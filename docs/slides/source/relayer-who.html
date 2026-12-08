@@ -2,21 +2,21 @@
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Who can be a relayer</h2>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">A Credits full node</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">Running the admitted relayer software, with its own Credits node and two independent BSC sources.</p>
+<h3 style="font-size:40px;font-weight:700">A full node in consensus</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">A Credits full node (not pruned) that was a trusted signer in the consensus rounds of the last 30 days.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">1M CS of delegations</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">Delegated to the node wallet for one year, from at least 2 wallets that are not the owner’s; none above 70 %.</p>
+<h3 style="font-size:40px;font-weight:700">500,000 CS of delegations</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">Delegated to the node wallet for one year (coefficient 1), by wallets other than the node’s own.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">A bond</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">CS locked in the Credits contract plus USDT in the vault. It is lost only if a false signature is proven.</p>
+<h3 style="font-size:40px;font-weight:700">A bond of 100,000 CS</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">Locked in the Credits contract. CS only, the same for everyone. Lost only if a false signature is proven.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">No one’s permission</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">The other relayers’ software checks the rules and confirms. Nobody votes on people.</p>
+<h3 style="font-size:40px;font-weight:700">Checked by the community</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">Community nodes check delegations, consensus and full history, and keep checking while the relayer is active.</p>
 </div>
 </div>
-<aside>The delegated CS stay with their owners and keep earning the normal one-year staking reward; the relayer earns an extra reward from the bridge fees, shared with those delegators. The delegations are read from the Credits node API by each relayer, because a contract cannot read them.</aside>
+<aside>The contract cannot see consensus, delegations or a node’s history, so community nodes check them: delegations from the node API, participation from reports computed from the chain, the full history by asking the node for a few random old blocks a pruned node no longer has. A relayer that stops meeting a condition for 30 days becomes inactive and keeps its bond.</aside>
 </section>

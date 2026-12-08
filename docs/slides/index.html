@@ -76,40 +76,40 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Who can be a relayer</h2>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">A Credits full node</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">Running the admitted relayer software, with its own Credits node and two independent BSC sources.</p>
+<h3 style="font-size:40px;font-weight:700">A full node in consensus</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">A Credits full node (not pruned) that was a trusted signer in the consensus rounds of the last 30 days.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">1M CS of delegations</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">Delegated to the node wallet for one year, from at least 2 wallets that are not the owner’s; none above 70 %.</p>
+<h3 style="font-size:40px;font-weight:700">500,000 CS of delegations</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">Delegated to the node wallet for one year (coefficient 1), by wallets other than the node’s own.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">A bond</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">CS locked in the Credits contract plus USDT in the vault. It is lost only if a false signature is proven.</p>
+<h3 style="font-size:40px;font-weight:700">A bond of 100,000 CS</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">Locked in the Credits contract. CS only, the same for everyone. Lost only if a false signature is proven.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border-radius:16px;padding:40px">
-<h3 style="font-size:40px;font-weight:700">No one’s permission</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">The other relayers’ software checks the rules and confirms. Nobody votes on people.</p>
+<h3 style="font-size:40px;font-weight:700">Checked by the community</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">Community nodes check delegations, consensus and full history, and keep checking while the relayer is active.</p>
 </div>
 </div>
-<aside>The delegated CS stay with their owners and keep earning the normal one-year staking reward; the relayer earns an extra reward from the bridge fees, shared with those delegators. The delegations are read from the Credits node API by each relayer, because a contract cannot read them.</aside>
+<aside>The contract cannot see consensus, delegations or a node’s history, so community nodes check them: delegations from the node API, participation from reports computed from the chain, the full history by asking the node for a few random old blocks a pruned node no longer has. A relayer that stops meeting a condition for 30 days becomes inactive and keeps its bond.</aside>
 </section></div>
 <div class="slide" id="s5"><section id="relayer-keys" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Two wallets, one on each chain</h2>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
 <div style="display:flex;flex-direction:column;gap:18px;background:#FFFFFF;border:2px solid #3A6EA5;border-radius:16px;padding:40px">
 <p style="font-size:26px;color:#3A6EA5;font-weight:600;text-transform:uppercase;letter-spacing:2px">Credits · the node wallet</p>
-<p style="font-size:30px;line-height:1.4"><b>Holds:</b> the CS bond (100,000 for founders), a little CS for fees, the 1M CS of delegations it receives.</p>
+<p style="font-size:30px;line-height:1.4"><b>Holds:</b> the 100,000 CS bond, a little CS for fees, the 500,000 CS of delegations it receives.</p>
 <p style="font-size:30px;line-height:1.4"><b>Pays rewards and the bond back</b> to a safe Credits address chosen with the BSC wallet.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:18px;background:#FFFFFF;border:2px solid #1F8A70;border-radius:16px;padding:40px">
 <p style="font-size:26px;color:#1F8A70;font-weight:600;text-transform:uppercase;letter-spacing:2px">BSC · the BSC wallet, kept offline</p>
-<p style="font-size:30px;line-height:1.4"><b>Holds:</b> a few cents of BNB and the USDT bond (50 for founders).</p>
+<p style="font-size:30px;line-height:1.4"><b>No bond.</b> A few cents of BNB at most, and it receives gas refunds.</p>
 <p style="font-size:30px;line-height:1.4"><b>Signs:</b> the link to the node, the safe Credits address, and the decision to leave.</p>
 </div>
 </div>
 <p style="font-size:30px;line-height:1.4;color:#3D4A63">The software adds its own signing key, with no funds. Whoever breaks into the server cannot leave, cannot move the bond and cannot redirect the rewards.</p>
-<aside>The node wallet must be the one receiving the delegations, so the contract sees bond and delegations together; but it lives on the server. For that reason the destination of the bond and of the rewards, and the decision to leave, need a signature from the BSC wallet, which stays offline. A thief with the server keys can at most get the relayer slashed; a successful appeal returns the bond to the safe address. The BSC wallet must be a normal wallet, not a contract, and losing its key loses the USDT bond.</aside>
+<aside>The node wallet receives the delegations, so the contract sees bond and delegations together; but it lives on the server. The destination of the bond and of the rewards, and the decision to leave, need a signature from the BSC wallet, which stays offline. A thief with the server keys can at most get the relayer slashed; a successful appeal returns the bond to the safe address. The BSC wallet must be a normal wallet, not a contract; losing its key blocks leaving and changing the safe address.</aside>
 </section></div>
 <div class="slide" id="s6"><section id="gas" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Who pays the BSC gas</h2>
@@ -136,7 +136,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <aside>Converting USDT to BNB inside the vault was considered and rejected: it would make the vault call an exchange, adding risk to the contract that holds everyone’s USDT. The BNB comes directly from depositors, who already hold BNB for their own gas.</aside>
 </section></div>
 <div class="slide" id="s7"><section id="relayer-founders" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
-<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Founders: starting the bridge</h2>
+<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Before activation: automatic</h2>
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:22px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#3A6EA5">1</p>
@@ -144,37 +144,36 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:22px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#E07A1F">2</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Each founder locks <b>100,000 CS</b> and applies. With no relayers yet, the applicants check each other’s delegations.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Whoever meets the four conditions locks <b>100,000 CS</b> and applies. The applicants check each other’s conditions: <b>no vote</b>.</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:22px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#3A6EA5">3</p>
-<p style="flex:1;font-size:30px;line-height:1.35">With <b>at least 3</b> confirmed founders, one of them activates the contract. Fewer than 3: nothing starts, bonds come back.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">With <b>at least 3</b> confirmed, one of them activates the contract. They are the founders. Fewer than 3: nothing starts, bonds come back.</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:22px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">4</p>
-<p style="flex:1;font-size:30px;line-height:1.35">The vault is published on BSC with the founders as signers; each adds <b>50 USDT</b>. The founders link it on Credits: deposits open.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The vault is published on BSC with the founders as signers; they link it on Credits and set the opening CS price. Deposits open.</p>
 </div>
 </div>
-<p style="font-size:28px;color:#3D4A63">Founders keep this low bond for good. The founder phase ends at the first CS purchase of 100 csUSDT or more, after 6 months, or at 7 relayers.</p>
-<aside>During the founder phase the vault holds at most 10,000 USDT at first, never more than 20,000, because the security rests on a few people who know each other. The official address is announced only after the link, together with the founders’ node wallets, so anyone can check them.</aside>
+<p style="font-size:28px;color:#3D4A63">While the founders can reach the threshold alone, the vault holds at most 20,000 USDT.</p>
+<aside>Founders are simply the relayers admitted before activation. They form the whitelist whose signatures let large withdrawals skip the 24-hour wait. The official address is announced only after the link, together with the founders’ node wallets, so anyone can check them.</aside>
 </section></div>
 <div class="slide" id="s8"><section id="relayer-later" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
-<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Joining once the bridge is running</h2>
+<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">After activation: the community votes</h2>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border:2px solid #3A6EA5;border-radius:16px;padding:40px">
 <p style="font-size:26px;color:#3A6EA5;font-weight:600;text-transform:uppercase;letter-spacing:2px">Joining</p>
-<p style="font-size:30px;line-height:1.4;color:#14213D"><b>Bond:</b> worth at least 1,000 USDT or 10 % of the vault, whichever is more; at least half in CS, at least 50 USDT in the vault.</p>
-<p style="font-size:30px;line-height:1.4;color:#14213D"><b>7-day wait</b>, then active automatically once enough relayers confirm the delegations. Nobody can object.</p>
-<p style="font-size:30px;line-height:1.4;color:#14213D">Refused only if its CS would leave the vault cap uncovered.</p>
+<p style="font-size:30px;line-height:1.4;color:#14213D">The same four conditions, the same <b>100,000 CS</b> bond.</p>
+<p style="font-size:30px;line-height:1.4;color:#14213D">Plus a <b>vote</b>: community nodes that were trusted in the last 30 days vote for 14 days. Approved with more yes than no, if at least a third of them voted.</p>
+<p style="font-size:30px;line-height:1.4;color:#14213D">Rejected: the bond comes back after 7 days.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border:2px solid #14213D;border-radius:16px;padding:40px">
 <p style="font-size:26px;color:#14213D;font-weight:600;text-transform:uppercase;letter-spacing:2px">Staying</p>
-<p style="font-size:30px;line-height:1.4;color:#14213D"><b>Inactive</b>, bond kept: below 50 % of the work in 14 days, or delegations under 1M for 30 days. Back to active once fixed.</p>
-<p style="font-size:30px;line-height:1.4;color:#14213D">A bond fixed at entry never rises later.</p>
+<p style="font-size:30px;line-height:1.4;color:#14213D"><b>Inactive</b>, bond kept: a condition missed for 30 days, or below 50 % of the work in 14 days. Back once fixed, with no new vote.</p>
 <p style="font-size:30px;line-height:1.4;color:#14213D">Rewards: an equal share of the hourly CS buyback, 20 % to the owner, 80 % to the delegators.</p>
 </div>
 </div>
-<aside>The entry bond grows with the vault, so a bigger bridge asks more of those who join it. A relayer that falls inactive keeps its bond and comes back when the cause is fixed.</aside>
+<aside>Each voter is a community node wallet registered for voting; one vote per application, never for itself. The vote decides who joins; the bond decides what a relayer would lose by cheating. The contract still refuses an entry if the relayers’ CS bonds would no longer cover the vault cap.</aside>
 </section></div>
 <div class="slide" id="s9"><section id="relayer-exit" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:36px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Leaving: getting the bond back</h2>
@@ -189,15 +188,15 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:20px 32px">
 <p style="font-size:28px;font-weight:600;width:150px;color:#14213D">30 days</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Waiting time: any false signature it made can still be proven. Then the <b>CS</b> come back to its wallet, and the <b>USDT</b> with the relayers’ signatures.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Waiting time: any false signature it made can still be proven.</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:20px 32px">
-<p style="font-size:28px;font-weight:600;width:150px;color:#E07A1F">60 days</p>
-<p style="flex:1;font-size:30px;line-height:1.35">If the signatures never came, the relayer takes its <b>USDT</b> back alone, with no one’s permission.</p>
+<p style="font-size:28px;font-weight:600;width:150px;color:#E07A1F">Then</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The <b>100,000 CS</b> go back to the safe Credits address the BSC wallet signed. Nobody can redirect them.</p>
 </div>
 </div>
-<p style="font-size:28px;color:#3D4A63">The CS go to the safe Credits address the BSC wallet signed, the USDT to the BSC wallet: nobody can redirect them.</p>
-<aside>The CS part is released by the Credits contract itself after the 30 days. The USDT part is released on BSC: normally with the signatures of the remaining relayers, which their software gives automatically; if they are withheld, after 60 days the vault pays it without signatures. The only exception is a proven false signature: then the bond goes to the reserve, with 30 days to appeal.</aside>
+<p style="font-size:28px;color:#3D4A63">The only exception: a proven false signature sends the bond to the reserve, with 30 days to appeal.</p>
+<aside>The bond is CS only, so the whole exit happens on Credits: the contract itself releases it after the 30 days, once the vault no longer accepts the relayer’s key. The reserve moves only with a two-thirds vote of the active relayers.</aside>
 </section></div>
 <div class="slide" id="s10"><section id="a-setup" data-transition="fade" style="background:#14213D;color:#F7F5EF;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <p style="font-size:28px;color:#7FC8A9;letter-spacing:4px;text-transform:uppercase">Scenario A · three relayers</p>
@@ -359,7 +358,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#1E2F52;border-radius:16px;padding:40px">
 <h3 style="font-size:40px;font-weight:700;color:#F7F5EF">R4 – R7</h3>
-<p style="font-size:30px;line-height:1.4;color:#C9D3E3">Joined later, each with 1M CS of delegations and a bond.</p>
+<p style="font-size:30px;line-height:1.4;color:#C9D3E3">Joined after activation: same conditions, 100,000 CS bond, approved by the community vote.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#1E2F52;border-radius:16px;padding:40px">
 <h3 style="font-size:40px;font-weight:700;color:#F7F5EF">The numbers</h3>
@@ -402,7 +401,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <p style="font-size:30px;line-height:1.4;color:#3D4A63">No founder signed: the claim waits a day. Every relayer can check it and pause if it is false.</p>
 </div>
 </div>
-<p style="font-size:32px;line-height:1.4">Over 24 hours the vault pays at most <b>2,000 USDT</b>. A bigger withdrawal is split into several smaller ones.</p>
+<p style="font-size:32px;line-height:1.4">Over 24 hours the vault pays at most <b>1,600 USDT</b> here (a fifth of an 8,000 cap). A bigger withdrawal is split into several smaller ones.</p>
 <aside>The 24-hour wait turns a theft by newcomers into something everyone can see and stop. The daily cap limits how much can leave the vault in one day, whatever happens.</aside>
 </section></div>
 <div class="slide" id="s20"><section id="b-false" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
@@ -418,7 +417,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#C05A12">3</p>
-<p style="flex:1;font-size:30px;line-height:1.35">R7 is removed at once and its bond (CS and USDT) goes to the reserve. Now 6 relayers: threshold 4, unpause 4.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">R7 is removed at once and its 100,000 CS bond goes to the reserve. Now 6 relayers: threshold 4, unpause 4.</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#C05A12">4</p>

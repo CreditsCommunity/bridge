@@ -1,12 +1,13 @@
 # USDT bridge for Credits: specification
 
-Status: draft, revision 3 (2026-11-06), after the security review in
-[reviews/2026-11-06-spec-security-review.md](reviews/2026-11-06-spec-security-review.md) and the
+Status: draft, revision 4 (2026-12-08), after the security review in
+[reviews/2026-11-06-spec-security-review.md](reviews/2026-11-06-spec-security-review.md), the
 re-review of the owner's decisions in
-[reviews/2026-11-06-decisions-re-review.md](reviews/2026-11-06-decisions-re-review.md), and the
-third review in [reviews/2026-11-06-third-review.md](reviews/2026-11-06-third-review.md);
-relayer admission and bonds rewritten by decision D18 (2026-12-08). All decisions D1–D18 are
-taken ([§14](#14-open-decisions)). No code is written against it yet.
+[reviews/2026-11-06-decisions-re-review.md](reviews/2026-11-06-decisions-re-review.md), the
+third review in [reviews/2026-11-06-third-review.md](reviews/2026-11-06-third-review.md), and the
+review of decision D18 in [reviews/2026-12-08-d18-review.md](reviews/2026-12-08-d18-review.md)
+(relayer admission and bonds rewritten by D18 on 2026-12-08). Decisions D1–D18 are taken; D19 and
+D20 are open ([§14](#14-open-decisions)). No code is written against it yet.
 
 This document specifies a bridge that carries USDT from BNB Smart Chain (BSC) to the Credits
 network as csUSDT, 1 to 1, and back; a CS ↔ csUSDT order book on Credits; and the relayer network
@@ -90,7 +91,7 @@ values of [§11](#11-parameters).
 
 | Term | Meaning |
 |---|---|
-| **Vault cap** | The most USDT of users the vault accepts. 10,000 at start, at most 20,000 while the founders can reach the threshold alone, later bounded by the relayers' CS bonds. |
+| **Vault cap** | The most USDT of users the vault accepts. 10,000 at start, at most 20,000 while the founders can reach the threshold alone; after that never above `T × 100,000 CS × conservative price`, so at most 700,000 CS worth (≈ 14,000 USDT at 0.020 csUSDT per CS): usually below 20,000 until the CS price rises (open decision D20). |
 | **Daily cap** | The most USDT the vault pays in any rolling 24 hours (2,000, at most a fifth of the vault cap); claims beyond it wait in the queue. |
 | **Delay threshold** | 1,000 USDT. Larger claims, or claims that would push the last 24 hours above it, wait 24 hours unless a majority of the whitelist signed them. |
 | **Undelayed window** | The amount paid in the last 24 hours without a whitelist majority; counts against the delay threshold. |
@@ -113,14 +114,14 @@ values of [§11](#11-parameters).
 | **`U`** | Agreement needed to lift a pause: `max(T, ceil(2N/3))`. |
 | **Signer set** | The list of relayers' BSC keys the vault accepts, with a **nonce** that grows at every change. It follows the active set on Credits. |
 | **Relayer conditions** | What every relayer must meet, before and after activation (D18): a bond of 100,000 CS; at least 500,000 CS of incoming one-year delegations to the node wallet from wallets other than the node wallet (at least 2 donors, none above 70 %, carried over); a real trusted signer in consensus rounds in the last 30 days; a full node. Checked by attestations, because a contract cannot read them. |
-| **Community node**, **voter** | A Credits node wallet registered in the contract with `registerVoter()`; it may vote on relayer applications while it was a real trusted signer in the last 30 days (D18). |
-| **Participation report** | A daily list, computed by every relayer from the chain (the `realTrusted` mask of each block), of the registered wallets that signed blocks as trusted nodes that day; accepted at `T` identical attestations (D18). |
-| **Full-node check** | Relayers ask the candidate's public node API for a few random old blocks that a pruned node no longer keeps and compare them with their own; they attest the result (D18). |
-| **Community vote** | After activation, an applicant meeting the conditions becomes a relayer only if the community nodes approve it: majority of votes cast within 14 days, with at least one third of eligible voters voting (D18). |
+| **Community node**, **voter** | A Credits node wallet registered in the contract with `registerVoter()`, accepted only if it appears in an accepted participation report of the last 30 days; it may vote on an application if it was registered before the application and was a real trusted signer in the 30 days before the vote's end (D18). |
+| **Participation report** | A daily list, computed by every relayer from the chain (the `realTrusted` mask of each block), of all the wallets that signed blocks as real trusted nodes that UTC day, unfiltered and sorted; accepted at `T` identical attestations; days are independent (D18, review 2026-12-08). |
+| **Full-node check** | Relayers ask the candidate's declared node API for 5 old blocks, the same for every relayer (derived from the day and the chain), that a pruned node no longer keeps, and compare them with their own; an unreachable API counts as unknown, not as a failure. It proves the operator can serve the full history, not that the node itself stores it (D18). |
+| **Community vote** | After activation, an applicant meeting the conditions becomes a relayer only if the community nodes approve it: more yes than no within 14 days (the clock stops while the contract is paused), with at least one third of eligible voters voting (D18; voter-set rules are open decision D19). |
 | **Delegation**, **one-year delegation** | CS that a wallet lends to a node's stake; a delegation of at least about 364 days has reward coefficient 1 (`coeff = Anni`, value 4 in the node) and cannot be withdrawn early. |
-| **Attestation** | A relayer's statement on Credits of a fact the contract cannot read itself (relayer conditions, participation reports, vault values, the vault address); it counts when `T` relayers attest the same value. |
+| **Attestation** | A relayer's statement on Credits of a fact the contract cannot read itself (relayer conditions, participation reports, vault values, the vault address); a value counts when `T` relayers attest it, but a negative outcome for someone (a condition false, a voter not trusted) needs more than half of the active relayers. |
 | **Digest** | An hourly fingerprint of what a relayer sees on both chains; a relayer that differs from the majority gets a **divergence mark**. |
-| **Participation** | Share of the epoch's approvals and digests a relayer took part in; at least 80 % to earn rewards, below 50 % in 14 days it becomes inactive. |
+| **Participation** | Share of the epoch's approvals, digests, condition attestations and participation reports a relayer took part in; at least 80 % to earn rewards, below 50 % in 14 days it becomes inactive. |
 | **Exit** | `leave()` on Credits, signed also by the BSC wallet (D15); the vault drops the key; 30 days later the 100,000 CS bond comes back to the CS return address with `withdrawBond`/`claimCs`. There is no USDT bond (D18). |
 | **Inactive** | A relayer temporarily out of the active set (offline, divergent, or a relayer condition failing for 30 days); reversible, no loss of bond. |
 | **Version hash** | The hash of an admitted relayer software build; approvals from builds not admitted are refused. |
@@ -269,11 +270,11 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 |---|---|---|
 | User | Deposit, withdraw, trade, migrate own funds, set own return address | Move anyone else's funds |
 | A single relayer | Approve, sign, pause both contracts within the pause limits ([§8.9](#89-pause-and-unpause)), propose, vote | Mint, pay a claim, unpause or change a setting alone |
-| A threshold `T` of relayers | Mint for a deposit, sign a claim, update the vault's signer set, attest values to the contract (relayer conditions, participation reports, vault view) | Change a hard cap; move user USDT other than through claims; change the 100,000 CS bond; release the bond of a relayer still in the vault's signer set; admit a relayer after activation without the community vote; unpause alone (needs `U`, [§8.9](#89-pause-and-unpause)) |
+| A threshold `T` of relayers | Mint for a deposit, sign a claim, update the vault's signer set, attest values to the contract (relayer conditions, participation reports, vault view); a positive outcome (a condition true, a wallet trusted on a day) counts at `T` | Deactivate a relayer or make a voter ineligible: a negative outcome needs more than half of the active relayers (review 2026-12-08, finding 1); change a hard cap; move user USDT other than through claims; change the 100,000 CS bond; release the bond of a relayer still in the vault's signer set; admit a relayer after activation without the community vote; unpause alone (needs `U`, [§8.9](#89-pause-and-unpause)) |
 | More than half of active relayers | Change parameters within hard caps (7-day delay), admit versions, block permanently, register migration targets | Change code; exceed hard caps; use the slash reserve; admit or reject an applicant |
 | Two thirds of active relayers (`yes ≥ ceil(2N/3)`) | Use the slash reserve: return a bond after an appeal, reimburse users, pay the prover (D4) | Anything else beyond a majority |
 | Majority of active founders | Change the trusted whitelist on the vault | Anything else beyond a normal relayer |
-| Community nodes (registered node wallets trusted in the last 30 days) | Vote on relayer applications after activation: approval by a majority of votes cast within 14 days, with at least one third of eligible voters voting (D18) | Anything else; they hold no key of the bridge |
+| Community nodes (registered node wallets trusted in the last 30 days) | Vote on relayer applications after activation: approval by more yes than no within 14 days, with at least one third of eligible voters voting; only voters registered before the application count (D18) | Anything else; they hold no key of the bridge |
 | Anyone | Submit signatures to the vault, trigger buyback slots (`buybackTick`), epoch closes and status updates, submit a fraud proof, deliver claimable CS | — |
 
 ### 3.2 What is protected
@@ -316,6 +317,10 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
      pausers below `T` cannot lock users out for good (F4);
    - **slashing by proof**: the CS bonds of every signer of a false claim are confiscated, and
      a signer cannot recover its bond while it is still in the vault's signer set (C1, C2).
+   - **attestations**: `T` relayers can attest positive facts (a condition met, a wallet trusted on
+     a day), but a negative outcome (deactivating a relayer, making a voter ineligible) needs more
+     than half of the active relayers, so a colluding `T` below a majority cannot shrink the active
+     set or the electorate (review 2026-12-08, finding 1).
 
    When the colluders include a majority of the whitelist, the delay does not apply: the bound
    is then the daily cap, the vault cap and the bonds.
@@ -357,16 +362,35 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    `csReturn`). The BSC wallet must be an ordinary key-held account: the Credits contract
    recovers its signature with secp256k1 and cannot check contract wallets.
 10. **Community vote** (D18). The voters are registered community nodes trusted in the last 30
-   days. An operator running many such nodes can weigh more in the vote; low turnout rejects an
-   applicant (quorum one third). The vote decides who joins, not what the threshold signs.
+   days. Measured on mainnet (knowledge base, trusted-seat concentration): a 30-day window has
+   about 24–30 distinct real trusted nodes; 17 of the stake-eligible nodes send their rewards to
+   one address and 7 are delegated by one holder; 11 nodes hold half of the seats. One operator
+   can therefore hold more than half of the eligible voters, and with the early pass approve its
+   own applicants at once and reject everyone else by quorum. Every relayer is itself a trusted
+   node and so an eligible voter: from about 15 relayers the incumbents are the majority of the
+   electorate. Whether relayers and applicants may vote, and the early pass, are open decision
+   D19. Low turnout rejects an applicant (quorum one third). The vote decides who joins, not what
+   the threshold signs.
+11. **Full-node check** (D18). The check proves that the operator can serve the full history from
+   the declared API, not that the node itself stores it: a pruned node behind a reverse proxy to
+   a public full node passes. Accepted residual; TO VERIFY whether the API can return the node's
+   own public key, so that a mismatch with the node wallet fails the check (a proxy that rewrites
+   it would still pass).
+12. **Capacity** (D18, open decision D20). With the same 100,000 CS bond for everyone, the vault
+   cap after the founder phase is never above `T × 100,000 CS × conservativePrice`, that is at
+   most 700,000 CS worth (`T ≤ 7`): ≈ 4,000 USDT with `T = 2`, 8,000 with `T = 4`, 14,000 with
+   `T = 7` at 0.020 csUSDT per CS. The bridge grows only with the conservative CS price (raised by
+   vote, at most ×2 per 7 days).
 
 The bound on the loss from (1), once the founders can no longer reach `T` alone:
 `vault cap ≤ Σ bondCs of the smallest set of active relayers able to reach T × conservative price`,
 which, with the same 100,000 CS bond for every relayer (D18), is `T × 100,000 CS × conservative price`,
 checked by the Credits contract at every activation of a relayer (I18: an activation that would
 break it is refused), at every cap proposal and execution, and lazily on every state change; a
-lazy check that fails (conservative price lowered, relayers leaving) creates a risk-lowering
-"lower cap" proposal automatically ([§8.7](#87-governance)). The cap is attested to the vault
+lazy check that fails (conservative price lowered, relayers leaving), or an `activate` refused
+for `cap` on an application the community passed, creates a risk-lowering "lower cap to the
+bound" proposal automatically ([§8.7](#87-governance)); the passed application keeps its vote and
+is re-checked daily until it can be activated (review 2026-12-08, finding 6). The cap is attested to the vault
 ([§6.3](#63-methods) `setCap`).
 
 ---
@@ -478,7 +502,7 @@ compaction), bounded in work per call ([§5.11](#511-bounded-state-and-work)).
 | `withdrawals` | Recent records by id: kind, from, BSC recipient, fallback, net amount, time, `hashStruct(Claim)` | the last 1,024 ids in full; older ids only in bucket roots |
 | `withdrawalRoots: List<bytes32>` | Merkle root of each completed bucket of 1,024 withdrawal hashes | 32 bytes per 1,024 withdrawals (C3) |
 | `nextWithdrawalId: long` | Sequential | — |
-| `relayers: Map<Long, Relayer>` | Relayer records ([§5.3](#53-relayer-record)), applicants included | ≤ 64 records that are not `Exited`, `Cancelled` or `Rejected`, of which at most 8 `Applied` at a time; `Exited` and `Cancelled` records compacted to `signerHistory`; `Slashed` records compacted 30 days after the slash once no reserve proposal concerning them is open (N10) |
+| `relayers: Map<Long, Relayer>` | Relayer records ([§5.3](#53-relayer-record)), applicants included | ≤ 64 records that are not `Exited`, `Cancelled` or `Rejected`, of which at most 8 `Applied` at a time; `Exited` and `Cancelled` records compacted to `signerHistory`, and `Rejected` records too once their bond is withdrawn (review 2026-12-08, finding 10); `Slashed` records compacted 30 days after the slash once no reserve proposal concerning them is open (N10) |
 | `signerHistory: Map<String, SignerUse>` | Every BSC signer key ever registered → relayer id, valid from/until (M1) | one per key; keys cannot be reused |
 | `signerSets: List<SignerSetRecord>` | Every vault signer set by nonce: signers with their node wallets (F3), founders to add, freeze flag, hash (underspecified 3) | the last 64 sets in full, older as hashes |
 | `asks`, `bids: TreeMap<PriceKey, Order>` | Order book, price then id | ≤ 2,000 open orders in total, ≤ 20 per wallet, minimum size 10 CS and 0.10 csUSDT (C3) |
@@ -495,8 +519,10 @@ compaction), bounded in work per call ([§5.11](#511-bounded-state-and-work)).
 | `digests` | Per relayer, digest of the current and previous period | 2 per relayer |
 | `proposals: Map<Long, Proposal>` | Governance | ≤ 32 open; closed ones removed after 21 days |
 | `admittedVersions: Map<String, Long>` | Version hash → retirement time (or max) | ≤ 16 |
-| `voters: Map<String, Voter>` | Registered community node wallets (`registerVoter`), each with its last day as a real trusted signer from accepted participation reports (D18) | ≤ 1,024 voters; a voter with no trusted day in 90 days is removed lazily |
-| `participationDay` | Last accepted participation report day | fixed |
+| `voters: Map<String, Voter>` | Registered community node wallets (`registerVoter`), each with a stable slot index (0–1,023, reused after eviction), its registration time and its last day as a real trusted signer (D18) | ≤ 1,024 voters; a voter with no trusted day in the last 90 days (counted from its last trusted day, or from registration if none) is evicted lazily, and when the map is full a new registration evicts the oldest such voter instead of being refused (review 2026-12-08, finding 3) |
+| `recentTrusted: Map<String, int>` | Every wallet that appears in an accepted participation report of the last 30 days → a 30-bit bitmap of the days it was a real trusted signer (D18, findings 2–4) | entries with an empty bitmap removed; ≤ 1,024 entries (mainnet has about 24–30 distinct trusted nodes per 30 days) |
+| `reportDays` | 30-bit bitmap of the last 30 UTC days that have an accepted participation report; days are independent, accepted in any order (finding 2) | fixed |
+| `pendingAttestations` | Per `(kind, period)`: at most 4 distinct payloads, each stored once with the list of its submitters; at most 2 periods pending per kind, older ones dropped; condition attestations kept for the current and previous day only (finding 10) | ≤ 4 payloads × 2 periods × kinds |
 | `pause` | none / paused(by relayer, reason, nonce, since) | — |
 | `pauseHistory: Map<Long, Long>` | Relayer id → time of its last pause | per relayer |
 | `blocked`, `blockedAt`, `blockDepositLimit` | Permanent block; `blockDepositLimit` attested after the vault block (H6) | — |
@@ -531,8 +557,8 @@ contract state under a sequential id and exposed by `@Getter` methods:
 | `bondCs` | CS held by this contract: exactly 100,000 for every relayer (D18) |
 | `appliedAt`, `activatedAt`, `exitAt`, `removedFromVaultAt` | Times; `removedFromVaultAt` set from the attested vault signer-set nonce (C2) |
 | `exitNonce` | Signer-set nonce of the first set without this relayer |
-| `conditionsOkSince`, `conditionsFailSince` | Status of the relayer conditions (delegations, trusted participation, full node) from attestations (D18) |
-| `voteEnd`, `votesYes`, `votesNo`, `voted` | Community vote on an application after activation: end of the 14-day window, tallies, voters who voted (D18) |
+| `conditionsOkSince`, `conditionsFailSince` | Status of the relayer conditions (delegations, trusted participation, full node) from attestations (D18): `conditionsOkSince` is the start of the current run of days on which all three were accepted true, `conditionsFailSince` the start of the current run on which at least one was accepted false; days with only `unknown` values extend neither run |
+| `voteEnd`, `votesYes`, `votesNo`, `voted`, `passedAt` | Community vote on an application after activation: end of the 14-day window (moved forward by the time the contract spends paused), tallies, a 1,024-bit bitmap of voter slots that voted (128 bytes, finding 10), and the time the vote passed when `activate` was refused for `cap` (finding 6) (D18) |
 | `version` | Last version hash used |
 | `participation`, `orphans`, `divergences` | Counters for the current windows; divergences include condition attestations (N5) |
 | `slashedAt`, `appealHash` | Slash time and the hash of the published appeal evidence (D4) |
@@ -574,15 +600,15 @@ relayer concerned, **A** anyone. All amounts are `BigDecimal` (Variant `v_big_de
 |---|---|---|
 | `applyRelayer(bscWallet, bscSigner, csReturn, signatureUrl, nodeApi, version, walletSig, signerSig)` | W | `walletSig` and `signerSig` are valid `Bind` signatures of `bscWallet` and `bscSigner` for this node wallet, `csReturn` and `bindNonce` (D14, D15); `csReturn` not a contract; `bscWallet` not bound to another relayer; not blocked; not already a relayer; `bscSigner` never registered before (M1); the record limits of [§5.1](#51-state); the 100,000 CS bond already paid by the same wallet ([§5.5](#55-incoming-cs-payable) `bond`, [§5.10](#510-bond)). Status `Applied`; in `Normal` the 14-day community vote opens (`voteEnd = now + 14 days`, D18); in `Bootstrap` the applicant is a founder candidate |
 | `attest(period, kind, payload, version)` | R (in `Bootstrap`: an `Applied` applicant, conditions of other applicants and participation reports only; in `AwaitingVault`: an active founder, `link` only) | Attestations of facts the contract cannot read ([§5.8](#58-attestations)): relayer conditions, participation reports, payee lists, reserve payees, vault view, signer set applied, block limit, link |
-| `registerVoter()` | any node wallet | Registers the caller as a community node voter (the call itself proves the key); refused when 1,024 voters are registered (D18) |
-| `voteApplication(relayerId, yes)` | registered voter | State `Normal`; the applicant is `Applied` and `now < voteEnd`; the voter was a real trusted signer within the last 30 days according to accepted participation reports; not the applicant's own node wallet; one vote, final (D18) |
-| `activate(relayerId)` | A | State `Normal`; `now ≥ voteEnd`, or earlier once `votesYes` exceeds half of the eligible voters. The vote passes when `votesYes + votesNo ≥ ceil(eligible / 3)` and `votesYes > votesNo` (eligible = registered voters trusted in the last 30 days, counted at `voteEnd`); otherwise status `Rejected`, bond withdrawable after 7 days. If it passes: the relayer conditions accepted by `T` attestations not older than one day, `N < 64`; **throws `cap`** if, with the applicant in the active set, `Σ bondCs of the smallest T-set × conservativePrice < vaultView` cap (I18, N1; while founders reach `T` alone the bound is the founder cap rule instead). Status `Active`; a new signer set is recorded (D18) |
-| `activateBootstrap()` | applicant (N6) | State `Bootstrap`; at least 3 applicants each meeting the relayer conditions as attested by more than half of the other applicants, each with the 100,000 CS bond paid: all of them become `Active` founders, with no vote (D18); state `AwaitingVault` ([§5.14](#514-bootstrap)) |
+| `registerVoter()` | any node wallet | Registers the caller as a community node voter (the call itself proves the key) only if the caller appears in `recentTrusted` (an accepted participation report of the last 30 days); when 1,024 voters are registered, evicts the oldest voter with no trusted day in 90 days, or is refused if there is none (D18, finding 3) |
+| `voteApplication(relayerId, yes)` | registered voter | State `Normal`, also while paused (a vote moves nothing; the 14-day clock stops while paused, finding 9); the applicant is `Applied` and `now < voteEnd`; the voter registered before the applicant's `appliedAt` (finding 5c) and has a trusted day in the last 30 days in `recentTrusted`; not the applicant's own node wallet; one vote, final; a vote stays counted if the voter later loses eligibility (D18) |
+| `activate(relayerId)` | A | State `Normal`, not paused. The tally is taken at the first call at or after `voteEnd + 2 days` (so the participation reports of the last days are in), or earlier once `votesYes` exceeds half of the eligible voters (early pass; open decision D19). Eligible = voters registered before `appliedAt` with a trusted day in `[voteEnd − 30 days, voteEnd]` in `recentTrusted`. The vote passes when `votesYes + votesNo ≥ ceil(eligible / 3)` and `votesYes > votesNo`; otherwise status `Rejected`, bond withdrawable after 7 days; a `Rejected` node wallet may apply again only after withdrawing its bond, with a new `bscSigner` (M1). If it passes: the relayer conditions accepted true not older than one day, `N < 64`; if, with the applicant in the active set, `Σ bondCs of the smallest T-set × conservativePrice < vaultView` cap (I18, N1; while founders reach `T` alone the bound is the founder cap rule instead), the call records `passedAt`, keeps the application `Applied` outside the vote window, creates the "lower cap to the bound" proposal automatically and returns `cap` (finding 6); the application is re-checked by later calls, and expires 90 days after `passedAt`. Otherwise status `Active`; a new signer set is recorded (D18) |
+| `activateBootstrap()` | applicant (N6) | State `Bootstrap`; at least 3 applicants each meeting the relayer conditions as attested by more than half of the other applicants (participation reports in `Bootstrap` are accepted when more than half of the applicants submit the same payload, and may cover the 30 days before the deploy, finding 11), each with the 100,000 CS bond paid: all of them become `Active` founders, with no vote (D18); state `AwaitingVault` ([§5.14](#514-bootstrap)) |
 | `cancelApplication()` | W | Status `Applied`, at least 7 days after `applyRelayer`, any state (N5): status `Cancelled`, `bondCs` to `csClaimable[csReturn]` |
 | `setSignatureUrl(url)`, `setReturnAddress(addr)` | W | Immediate. `setReturnAddress` is for ordinary wallets; it is refused for a relayer's node wallet, whose CS go to `csReturn` (D15) |
 | `setRelayerReturn(csReturn, walletSig)` | W | `walletSig` is a `Bind` signature of the registered `bscWallet` over the current `bscSigner`, the new `csReturn` and the next `bindNonce`; `csReturn` not a contract (D15) |
 | `rotateSigner(bscSigner, walletSig, signerSig)` | W | New `Bind` signatures by the registered `bscWallet` and the new key, over the unchanged `csReturn` and the next `bindNonce` (D14); new key never registered before; the old key stays in `signerHistory` and stays provable while any bond of this relayer is held; a new signer set is recorded, carrying the node wallet with the new key, so the vault keeps the bond attached to the node wallet (F3) |
-| `leave(walletSig)` | W | `walletSig` is a `Leave` signature of the registered `bscWallet` with the current `bindNonce` (D15); not paused (C1); status `Exiting`; a new signer set is recorded; `exitAt = now`, `exitNonce` = its nonce. In `AwaitingVault` (N7): open, no signer set exists yet; if active founders fall below 3 the state returns to `Bootstrap` and the remaining founders return to `Applied` |
+| `leave(walletSig)` | W | `walletSig` is a `Leave` signature of the registered `bscWallet` with the current `bindNonce` (D15); it may be empty when the relayer has been `Inactive` for at least 180 days, so a lost BSC wallet key does not lock the bond for ever: the CS still go only to `csReturn`, which a server thief cannot change (finding 12); not paused (C1); status `Exiting`; a new signer set is recorded; `exitAt = now`, `exitNonce` = its nonce. In `AwaitingVault` (N7): open, no signer set exists yet; if active founders fall below 3 the state returns to `Bootstrap` and the remaining founders return to `Applied` |
 | `withdrawBond()` | W | Not paused (C1). `Rejected`: 7 days after the rejection, no vault condition (never a signer, L2). `Exiting` that left in `AwaitingVault`: 7 days after `leave`, no vault condition (N7). Otherwise (`Exiting`, `Inactive`-and-leaving): `now ≥ exitAt + 30 days + Σ pauses it started`; `vaultView` shows a signer set with nonce ≥ `exitNonce` applied on the vault and `now ≥ removedFromVaultAt + 30 days` (C2); if blocked, the end-of-life rule of [§8.10](#810-permanent-block-migration-and-end-of-life). Credits `bondCs` to `csClaimable[csReturn]` (D15); marks `Exited`. There is no USDT bond (D18) |
 | `submitDigest(period, digestHash, version)` | R | Once per relayer per period ([§7.6](#76-state-digests)) |
 | `updateStatus(relayerId)` | A | Applies inactivity, relayer-condition and divergence rules ([§8.6](#86-inactivity-conditions-divergence)) |
@@ -690,30 +716,47 @@ The mint never fails because of the order book or of a CS delivery.
 The contract cannot read BSC, delegations, consensus participation nor a node's storage. Facts it needs are attested by relayers with
 `attest(period, kind, payload, version)`; a fact is accepted when `T` active relayers have
 submitted the same `(period, kind, payload)` (underspecified 2, 7), with the exceptions below.
-In `Bootstrap` the attesters are the applicants and in `AwaitingVault` the active founders
-([§5.14](#514-bootstrap)).
+In `Bootstrap` the attesters are the applicants and a payload is accepted when more than half of
+the applicants submit it (`T` is not defined there, finding 11); in `AwaitingVault` the attesters
+are the active founders ([§5.14](#514-bootstrap)). Pending payloads are bounded as in
+[§5.1](#51-state) `pendingAttestations`.
+
+**Negative outcomes need a majority** (review 2026-12-08, finding 1). A value that is good for
+someone (a relayer condition true, a wallet present in a participation report) is accepted at `T`
+identical submissions. A value that harms someone (a relayer condition false) is accepted only
+when more than half of the active relayers submitted it. A wallet is a real trusted signer on day
+D if it appears in **any** participation report for D accepted at `T`; absence from one report
+is not a proof of absence.
 
 | Kind | Payload | Period |
 |---|---|---|
 | `vault` | `userUsdt`, `nextDepositId`, `cap`, `dailyCap`, applied signer-set nonce, `withdrawOnly`, `nextDepositId` at block (F13) | digest period; values at the BSC finalized block with the greatest timestamp ≤ period start |
-| `conditions` | relayer id; delegations ok, trusted in the last 30 days, full node, each a bool (D18) | the day; delegations read at the Credits block with the greatest time ≤ day start; trusted days from accepted `participation` reports; the full-node check made that day ([§8.5](#85-relayer-admission)) |
-| `participation` | day; sorted list of the registered wallets (voters, applicants, relayers) that were real trusted signers in at least one block of that day, from the `realTrusted` mask of each block; deterministic (D18) | the UTC day of block time; submitted in chunks of ≤ 4 KB if needed |
+| `conditions` | relayer id; delegations, trusted in the last 30 days, full node, each `true`, `false` or `unknown` (D18) | the UTC day; read by each relayer in the first hour of the day (block time, 00:00–01:00 UTC); delegations at read time (the node API returns current delegations only, TO VERIFY whether a historical read exists, finding 8); trusted days from `recentTrusted`; the full-node check made that day ([§8.5](#85-relayer-admission)); `unknown` when the data could not be read (an unreachable API, a node out of sync) |
+| `participation` | day, chunk index, chunk count, hash of the whole list; the chunk of the sorted list of **all** wallets that were real trusted signers in at least one block of that day, from the `realTrusted` mask of each block, unfiltered (finding 4) | the UTC day of block time; any of the last 30 days, in any order (finding 2); the list is bounded to 128 wallets, chunks of ≤ 4 KB; each chunk is matched separately and the day is accepted when all chunks are |
 | `payees` | relayer id, list of ≤ 100 `wallet:amount` of the largest counted delegators, rounded down to whole CS | the epoch; read at the epoch start block |
 | `link` | vault address, BSC chain id, hash of the vault's initial signer set, the vault's initial `cap` and `dailyCap`, and the initial conservative CS price (F9, F13) | once, in `AwaitingVault`; accepted when more than half of the active founders submit it (N12) |
 | `reservePayees` | slashed relayer id, purpose, list of ≤ 100 `wallet:amount` | once per reserve-use proposal ([§8.8](#88-slashing-by-proof)) |
 
 If `T` identical payee lists are not reached by the epoch close, the relayer's whole share goes
-to its node wallet for that epoch. Payloads are capped at 4 KB.
+to its node wallet's `csReturn` for that epoch. Payloads are capped at 4 KB.
 
-Relayer conditions (D18): accepted at `T` identical attestations. After activation the decision
-on an applicant is the community vote, not the attestations: an applicant whose conditions are
-not accepted by the end of its vote cannot be activated, and fewer than `T` relayers cannot keep
-it out once the conditions hold. A condition attestation that differs from one accepted by `T`
-identical submitters for the same `(period, relayer)` earns a divergence mark, like a digest
-([§7.7](#77-code-verification)); condition attestations for open applications and active
-relayers count in participation ([§8.4](#84-fees-buyback-and-rewards)). Participation reports
-follow the same counting logic as the CCS design (daily, deterministic from `realTrusted`); the
-two contracts receive their own submissions, but the relayer software can compute them once.
+**Participation reports** (D18, findings 2–4). Every relayer submits the report for day D at its
+first cycle of day D+1 and retries until it is accepted; a report submission counts in
+participation ([§8.4](#84-fees-buyback-and-rewards)). Accepted days set a bit in `reportDays` and
+update `recentTrusted`. The trusted condition of a wallet is false only when at least 20 of the
+last 30 days have an accepted report and none of them contains the wallet; with fewer accepted
+days it is `unknown` ("missing data is not false"), so a stalled report channel never deactivates
+the relayers. Reports follow the same counting logic as the CCS design (daily, deterministic from
+`realTrusted`); the two contracts receive their own submissions, but the relayer software can
+compute them once.
+
+**Relayer conditions** (D18). After activation the decision on an applicant is the community
+vote, not the attestations: an applicant whose conditions are not accepted true by the end of its
+vote cannot be activated. Condition and report attestations that differ from the accepted value
+lower the submitter's participation (rewards) but do not count toward the divergence rule that
+makes a relayer inactive (finding 1b); a condition value counts as divergent only if it differs
+from the accepted one on two consecutive days (finding 8). Condition attestations for open
+applications and active relayers count in participation.
 
 ### 5.9 Order matching
 
@@ -762,6 +805,9 @@ price, or cancels.
 
 - Every collection has a bound in [§5.1](#51-state); a call that would exceed it throws.
 - Work per call: at most 50 fills, 50 lazy updates, 100 reward allocations, one emitted transfer.
+- Community vote and attestations (D18, finding 10): `voted` is a 1,024-bit bitmap per application
+  (128 bytes, ≤ 8 open applications); pending attestations as in `pendingAttestations`;
+  `recentTrusted` ≤ 1,024 entries of 4 bytes of bitmap each.
 - Long jobs (an epoch close with many relayers) are resumable: a second call continues.
 - Withdrawal records: when 2,048 records are kept, the oldest bucket of 1,024 is compacted into
   its Merkle root (leaves = `hashStruct(Claim)` in id order, keccak256, sorted-pair-free binary
@@ -782,7 +828,7 @@ Bootstrap states ([§5.14](#514-bootstrap)):
 | `payable` `bond`, `applyRelayer` | yes | no |
 | `deliverCs`, `claimCs`, `setReturnAddress`, `setRelayerReturn` | yes | yes |
 | `attest` | conditions of other applicants, participation reports | `link` only, by active founders |
-| `registerVoter` | yes | yes |
+| `registerVoter` | yes (only wallets in `recentTrusted`) | yes |
 | `activateBootstrap` | yes (an applicant) | — |
 | `cancelApplication` | yes, 7 days after applying | yes, for an applicant left in `Applied` |
 | `leave`, `withdrawBond` | — | yes (N7) |
@@ -799,8 +845,9 @@ After `Normal` is reached:
 | `migrate` | — | no | — | yes |
 | `deliverCs`, `claimCs`, `setReturnAddress`, `setRelayerReturn` | yes | yes | yes | yes |
 | `payable` `ask`/`sell`, `placeBid`, `buy` | yes | no | no | no |
-| `payable` `bond`, `applyRelayer`, `activate`, `voteApplication` | yes | no | no | no |
-| `registerVoter` | yes | yes | yes | yes |
+| `payable` `bond`, `applyRelayer`, `activate` | yes | no | no | no |
+| `voteApplication` | yes | yes (the vote clock stops while paused, finding 9) | no | no |
+| `registerVoter` | yes (only wallets in `recentTrusted`) | yes | yes | yes |
 | `cancelApplication` | yes | yes | yes | yes |
 | `appeal` | yes | yes | yes | yes |
 | `cancelAsk`, `cancelBid` | yes | yes | yes | yes |
@@ -856,7 +903,10 @@ holds privileges, and the bridge starts only with at least 3 relayers.
    500,000 CS of delegations each and the 100,000 CS bond (D18). The defence is operational: the Credits address is
    published only together with the vault address and the founders' node wallets, after the link;
    the release tells users to check the founders against `getRelayers()` and the vault's
-   constructor arguments. If a stranger activates first, the project redeploys and publishes the
+   constructor arguments. The intended founders pay their bonds and apply within minutes of the
+   deploy, before anything is announced (finding 11). Participation reports for the 30 days before
+   the deploy may be submitted in `Bootstrap`: they are deterministic from the chain, so founders
+   need not wait for a trusted day after the deploy. If a stranger activates first, the project redeploys and publishes the
    new address; nothing of value was ever deposited. Stronger in-contract options were declined
    (decision D10).
 
@@ -982,7 +1032,7 @@ deposits.
 
 ### 7.1 Components
 
-- Credits client: Thrift API of the operator's own node (never a shared gateway).
+- Credits client: Thrift API of the operator's own node (never a shared gateway). The `nodeApi` declared for the full-node check SHOULD be a rate-limited front or a second, API-only node, not the consensus node's own API, which would otherwise become a public DoS target (finding 7e).
 - BSC client: at least 2 independent RPC providers, queried for the same `finalized` block; a
   disagreement on a block hash or a log stops the cycle and raises an alarm.
 - Signer: holds the node wallet key (the node's own) and the BSC signing key it generated; never the BSC wallet ([§7.8](#78-keys)).
@@ -1067,8 +1117,8 @@ consumed the slot yet (the slot also runs lazily at the start of any state-chang
    what runs.
 2. **Consensus on outputs.** Honest relayers compute the same data from the same chains; the
    contract mints on identical approvals and compares digests.
-3. **Automatic consequences.** Divergence (digests, and condition attestations, [§5.8](#58-attestations))
-   in 3 of the last 24 digest periods, or more than 3
+3. **Automatic consequences.** Divergence of digests in 3 of the last 24 digest periods
+   (condition and report attestations only lower participation, [§5.8](#58-attestations), finding 1b), or more than 3
    orphan approvals in 7 days → `Inactive` until back in line. A relayer made `Inactive` by
    divergence keeps its pause right and stays in the vault signer set for 7 days (M7). No
    slashing without proof.
@@ -1162,8 +1212,8 @@ contracts treat as a duplicate.
 5. **`closeEpoch()`** (after the epoch end, resumable) splits the CS bought during the epoch
    equally among relayers active for the whole epoch with ≥ 80 % participation.
 6. **Participation** (underspecified 6) = approvals of the epoch's minted deposits within 10
-   minutes of the mint, digests submitted, and condition attestations for open applications and active relayers
-   (N5), over the number expected of each; an epoch without deposits counts the others only.
+   minutes of the mint, digests submitted, condition attestations for open applications and active
+   relayers (N5), and participation reports submitted (finding 2), over the number expected of each; an epoch without deposits counts the others only.
 7. Each relayer's share: `ownerShare` (20 %) to its CS return address (`csReturn`, D15), the rest
    to the payees attested for that epoch ([§5.8](#58-attestations)) pro rata; the remainder to
    `csReturn`. Credited to `csClaimable`.
@@ -1177,38 +1227,55 @@ contracts treat as a duplicate.
 2. The node wallet calls `applyRelayer(bscWallet, bscSigner, csReturn, signatureUrl, nodeApi, version, walletSig, signerSig)`; `csReturn` is the Credits address that will receive the CS bond and the rewards (D15); `nodeApi` is the public address of the node's API for the full-node check.
 3. Each relayer's software checks the relayer conditions every day and attests them
    (`conditions`, [§5.8](#58-attestations)):
-   - **delegations**, from its own node at the day's reference block (`DelegatedItem`: `wallet`,
-     `sum`, `validUntil`, `fromTime`, `coeff`): counted are incoming delegations with
+   - **delegations**, from its own node in the first hour of the UTC day (`DelegatedItem`:
+     `wallet`, `sum`, `validUntil`, `fromTime`, `coeff`; current state, since the API offers no
+     historical read, finding 8): counted are incoming delegations with
      `coeff = 4` (`Anni`, a term of at least ≈ 364 days, [§13.1](#131-verified)),
-     `validUntil > now + 30 days`, from wallets other than the node wallet (D14); total counted
+     `validUntil > now`, from wallets other than the node wallet (D14); the relayer console warns
+     the operator 30 days before a delegation expires (finding 13: the condition no longer flips
+     30 days early, and the 30-day rule of [§8.6](#86-inactivity-conditions-divergence) covers the
+     time a renewal takes); total counted
      ≥ 500,000 CS; at least 2 distinct donors and no donor above 70 % of the total (carried over
      from the earlier rule); warning only (not blocking): donors linked to each other or to the
      node wallet by direct transfers in the last 6 months;
-   - **trusted participation**: the node wallet appears in at least one accepted `participation`
-     report of the last 30 days, that is, it signed at least one block as a real trusted node
-     (the `realTrusted` mask of the block), computed deterministically from the chain as in the
-     CCS design;
-   - **full node**: the relayer asks the candidate's `nodeApi` for 5 blocks chosen at random among
-     those older than the history a pruned node keeps, and compares their hashes with its own
-     node; all 5 must match.
+   - **trusted participation**: the node wallet has a trusted day in `recentTrusted`, that is, it
+     appears in at least one accepted `participation` report of the last 30 days (it signed at
+     least one block as a real trusted node, from the `realTrusted` mask); false only when at
+     least 20 of the last 30 days have an accepted report and none contains it, otherwise
+     `unknown` ([§5.8](#58-attestations));
+   - **full node**: every relayer asks the candidate's `nodeApi` for the same 5 blocks, whose
+     sequences are derived from `(day, relayer id, hash of the first block of the day)` and are
+     uniform in `[1, head − 1,000,000]` (older than anything a pruned node keeps), with the API's
+     block-by-sequence call, and compares each block hash and previous-block hash with its own
+     node: all 5 match → `true`; a mismatch or a missing block → `false`; the API unreachable or
+     timing out → `unknown`, which never counts toward the 30-day rule nor as a divergence
+     (finding 7). The exact Thrift call is TO VERIFY ([§13.2](#132-to-verify)).
 4. **Before activation** (`Bootstrap`): the applicants attest each other's conditions; an
    applicant meeting them is a founder automatically, with no vote ([§5.14](#514-bootstrap)).
-5. **After activation**: the community vote runs for 14 days from `applyRelayer`. Voters are
-   registered community node wallets (`registerVoter`) that were real trusted signers in the last
-   30 days; one vote each, not for their own node. The application passes when the votes cast
-   reach one third of the eligible voters and the yes votes are more than the no votes; it can
-   pass earlier once yes votes exceed half of the eligible voters. Otherwise it is `Rejected` and
+5. **After activation**: the community vote runs for 14 days from `applyRelayer`, moved forward
+   by the time the contract spends paused (finding 9). Voters are community node wallets
+   registered before the application (`registerVoter`, which accepts only wallets present in an
+   accepted participation report of the last 30 days) that were real trusted signers in the 30
+   days before the vote's end; one vote each, final, not for their own node. The tally is taken
+   two days after the vote's end, when the last reports are in. The application passes when the
+   votes cast reach one third of the eligible voters and the yes votes are more than the no votes;
+   it can pass earlier once yes votes exceed half of the eligible voters (early pass and whether
+   relayers may vote: open decision D19). Otherwise it is `Rejected` and
    the bond is withdrawable after 7 days (L2). An applicant may also `cancelApplication()` 7
    days after applying.
-6. `activate` after a passed vote, with the conditions accepted by `T` attestations not older than
-   one day, refused while the applicant would break the cap bound (I18, N1). The relayers sign
+6. `activate` after a passed vote, with the conditions accepted true not older than one day.
+   While the applicant would break the cap bound (I18, N1) the passed application waits: the
+   contract creates the "lower cap to the bound" proposal, and the application is activated by a
+   later call once the cap fits, or expires 90 days after it passed (finding 6). The relayers sign
    the new `SignerSet`; anyone submits it to the vault.
 
 ### 8.6 Inactivity, conditions, divergence
 
 - Participation below 50 % over 14 days → `Inactive`.
 - Any relayer condition (delegations, trusted participation in the last 30 days, full node)
-  attested false for 30 consecutive days → `Inactive` (D18). When all conditions are attested
+  accepted false for 30 consecutive days → `Inactive` (D18); a negative value needs more than half
+  of the active relayers, and `unknown` values neither start nor extend the 30 days
+  ([§5.8](#58-attestations), findings 1, 2, 7). When all conditions are attested
   true again → `Active` with the same bond, without a new vote.
 - Divergence and orphan rule of [§7.7](#77-code-verification).
 - On every status change the cap bound of [§3.3](#33-what-is-not-protected) is re-checked
@@ -1230,7 +1297,7 @@ contracts treat as a duplicate.
   price, retiring a version (with its 14-day grace), a permanent block. These execute as soon as
   `passedAt` is set.
 - Proposals created by the contract itself: "lower cap" to the bound when the lazy bound check
-  fails (N1); "pay prover" 30 days after a slash without appeal (N10). They still need the votes.
+  fails (N1) or when `activate` is refused for `cap` on a passed application (finding 6); "pay prover" 30 days after a slash without appeal (N10). They still need the votes.
 - Two-thirds proposals (slash reserve, D4): pass when `yes ≥ ceil(2N/3)` of active relayers, `N`
   taken at execution (N = 2 → 2, 3 → 2, 4 → 3, 5 → 4, 7 → 5); same windows otherwise.
 - Hard caps are checked at proposal and at execution.
@@ -1380,8 +1447,14 @@ withdrawals, so a false alarm never locks users out.
 | Applicant never attested | Cannot be activated; `cancelApplication()` 7 days after applying; missing attestations lower the incumbents' participation (N5) |
 | Community vote without quorum or with more no than yes | Application `Rejected` at the end of the 14 days; bond withdrawable after 7 days (D18) |
 | Many community nodes run by one operator | They weigh more in the vote; accepted ([§3.3](#33-what-is-not-protected) item 10) |
-| A relayer stops being trusted or becomes a pruned node | Condition attested false; `Inactive` after 30 days, bond kept (D18) |
-| Applicant would break the cap bound | `activate` refused (I18); it waits for a lower cap or a higher conservative price, or cancels |
+| A relayer stops being trusted or becomes a pruned node | Condition accepted false by more than half of the active relayers; `Inactive` after 30 days, bond kept (D18, finding 1) |
+| `T` relayers attest honest relayers' conditions false, or omit them from reports | A negative value needs more than half of the active relayers; a wallet is trusted on a day if any report accepted at `T` contains it; condition and report divergences only lower rewards (finding 1) |
+| No participation report accepted for many days (bug, lazy relayers) | The trusted condition is `unknown`, not false, unless at least 20 of the last 30 days have an accepted report; nobody is deactivated by a stalled channel (finding 2) |
+| Voter registration spam | `registerVoter` accepts only wallets in an accepted participation report of the last 30 days; voters with no trusted day in 90 days are evicted when room is needed (finding 3) |
+| Candidate's `nodeApi` is a proxy to someone else's full node | Passes the full-node check (accepted residual, [§3.3](#33-what-is-not-protected) item 11); an unreachable API counts as `unknown` (finding 7) |
+| A pause during a community vote | Voting stays open and the 14-day clock stops while paused; `activate` waits for the unpause (finding 9) |
+| Lost BSC wallet key | The relayer cannot `leave` with a signature; after 180 days `Inactive` it may `leave` without it, the bond still goes to `csReturn` (finding 12) |
+| Applicant would break the cap bound | `activate` refused (I18); the passed application keeps its vote, the contract creates a "lower cap to the bound" proposal, and the application is activated once the cap fits or expires 90 days after passing (finding 6) |
 | Bootstrap taken over by strangers | Possible before the link (N6), but each stranger needs a trusted full node, 500,000 CS of delegations and the 100,000 CS bond (D18); the address is published only after the link with the founders' wallets; redeploy if needed |
 | Vault never linked after `activateBootstrap` | Founders `leave()` and withdraw 7 days later; below 3 founders back to `Bootstrap` (N7) |
 | Exchange addresses | Returns cannot carry a memo; UI warning; owners can change their return address |
@@ -1446,10 +1519,13 @@ withdrawals, so a false alarm never locks users out.
 | Delegation minimum | 500,000 CS (D18) | vote | ≥ 500,000 CS |
 | Delegation term | `coeff = 4` (`Anni`) | code | — |
 | Minimum donors / max share of one donor | 2 / 70 % (carried over) | vote | ≥ 2 / ≤ 90 % |
-| Trusted participation | at least one block as a real trusted signer in the last 30 days, from daily participation reports (D18) | code | — |
-| Full-node check | 5 random blocks older than a pruned node's history, hashes compared, daily (D18) | code | — |
+| Trusted participation | at least one block as a real trusted signer in the last 30 days, from daily participation reports (D18); `unknown` while fewer than 20 of the last 30 days have an accepted report | code | — |
+| Full-node check | 5 blocks, the same for every relayer, derived from the day and the chain, uniform in `[1, head − 1,000,000]`, hash and previous hash compared, daily; unreachable = `unknown` (D18, finding 7) | code | — |
+| Negative attestation outcome | more than half of the active relayers (finding 1) | code | — |
+| Voters | ≤ 1,024; registration only for wallets in an accepted report of the last 30 days; eviction after 90 days without a trusted day (finding 3) | code | — |
+| Lost-key exit | `leave` without the BSC wallet's signature after 180 days `Inactive` (finding 12) | code | — |
 | Relayer bond | 100,000 CS, every relayer, CS only (D18) | code | fixed |
-| Admission after activation | community vote: 14 days; passes with votes cast ≥ one third of eligible voters and more yes than no; early pass when yes > half of eligible voters (D18) | code | — |
+| Admission after activation | community vote: 14 days, clock stopped while paused; eligible = voters registered before the application and trusted in the 30 days before the vote's end; tally 2 days after the end; passes with votes cast ≥ one third of eligible voters and more yes than no; early pass when yes > half of eligible voters (D18; voter-set rules open in D19); a passed application refused for `cap` waits up to 90 days (finding 6) | code | — |
 | Admission before activation | automatic when the relayer conditions are attested by more than half of the other applicants (D18) | code | — |
 | Voters | registered community node wallets, trusted in the last 30 days; ≤ 1,024 registered; one vote per application | code | — |
 | Applications open at once | ≤ 8 | code | — |
@@ -1457,7 +1533,7 @@ withdrawals, so a false alarm never locks users out.
 | Bootstrap | ≥ 3 founders; conditions attested by more than half of the other applicants; link by more than half of active founders | code | — |
 | Founder cap rule (vault) | `cap ≤ 20,000 USDT` while `foundersInSet() ≥ threshold()` | code | — |
 | Whitelist fallback | 30 days below 2 founders in the set | code | — |
-| Vault cap | 10,000 USDT | vote + `T` | ≤ 20,000 while founders reach `T`; after, ≤ Σ `bondCs` of the smallest `T`-set × conservative price; increases ×2 max per 7 days |
+| Vault cap | 10,000 USDT | vote + `T` | ≤ 20,000 while founders reach `T`; after, ≤ `T × 100,000 CS × conservative price`, so never above 700,000 CS worth (≈ 14,000 USDT at 0.020; open decision D20); increases ×2 max per 7 days |
 | Conservative CS price | initial value set by the founders in the `link` attestation (F9) | vote | lowering immediate, raising after 7 days, at most ×2 per 7 days |
 | Daily claim cap (rolling 24 h) | 2,000 USDT | vote + `T` | ≤ cap / 5; increases after 7 days |
 | Large-claim threshold / delay | 1,000 USDT per rolling 24 h without whitelist majority / 24 h | code | — |
@@ -1532,7 +1608,13 @@ official 1518), every answer compared between the two (the comparison already ru
 - buyback slots: lazy execution at the first call of a slot, one slot per hour, 25-fill bound,
   epoch roll when `closeEpoch` is late, the stop at a permanent block;
 - admission (D18): the 100,000 CS bond (above refused, below refused at `applyRelayer`);
-  `conditions` and `participation` attestations at `T`; `registerVoter`, the voter limit;
+  `conditions` and `participation` attestations at `T`, negative values only at a majority,
+  `unknown` values, reports for any of the last 30 days in any order and in numbered chunks, the
+  "20 of 30 days" rule (findings 1, 2, 4); `registerVoter` only for wallets in `recentTrusted`,
+  eviction when full, the voter limit, the `voted` bitmap (findings 3, 10); voters registered
+  after the application not counted; the vote clock stopped while paused; a passed application
+  refused for `cap` creating the lower-cap proposal and waiting (findings 5c, 6, 9); `leave`
+  without the BSC wallet signature after 180 days `Inactive` (finding 12);
   `voteApplication` only by voters trusted in the last 30 days, never for their own node, once;
   pass, early pass, rejection without quorum or with more no than yes; activation refused when
   the cap bound would break (I18); `Inactive` after 30 days of a failing condition and back
@@ -1658,6 +1740,14 @@ emitted amounts and failed-call reporting are verified in [§13.1](#131-verified
 5. Credits reorganisation depths on mainnet over a longer period: the owner set `creditsConfirmations` = 10 from 100 block intervals and logs with no fork event (2026-11-06); a longer observation must confirm it, and `proofDepth` keeps a wider margin for proofs meanwhile (F12).
 6. Performance at the bounds of [§5.11](#511-bounded-state-and-work) on both executors.
 7. The token cache shows csUSDT balances after mints, burns, fills and internal moves.
+8. Whether the node API can read delegations at a given block; if not, `conditions` reflect the
+   state at read time (first hour of the UTC day), as specified (finding 8).
+9. The Thrift call the full-node check uses to read a block by sequence and the fields compared
+   (block hash, previous hash); whether the API can return the node's own public key, so that a
+   mismatch with the node wallet fails the check (finding 7).
+10. The history a community pruned node keeps (`prune_keep_blocks` and checkpoints; snapshot nodes
+    about 2–3 days), to confirm that blocks older than `head − 1,000,000` are absent from any
+    pruned node (finding 7).
 
 ---
 
@@ -1685,6 +1775,8 @@ These need a decision by the project owner. Until then the text follows the curr
 | D16 | Expiry of a full pause (F4, third review) | **Decided 2026-11-06: (A).** A full pause started by a second pauser lasts at most 72 hours, then falls back to the single-level pause of D2 unless a third distinct relayer renews it (counting as its one pause per 7 days); the `mint-mismatch` full pause is unchanged ([§8.9](#89-pause-and-unpause)) | — | — |
 | D17 | Band ratchet and decay (F7, F8, third review) | **Decided 2026-11-06.** Only the wallet check: a fill counts for `refPrice` only if taker and maker wallets differ. The band stays −5 % / +20 % and the anti-freeze decay stays as in D11. Accepted residual risks: with several wallets the reference can still be pushed up 20 % a day and honest asks parked; after a long quiet period the decay can bring the reference close to zero ([§3.3](#33-what-is-not-protected) item 8, [§5.9](#59-order-matching)) | — | — |
 | D18 | Relayer admission and bonds (owner, 2026-12-08) | **Decided 2026-12-08.** Every relayer, before and after activation, needs: a bond of exactly 100,000 CS on Credits (no USDT bond for anyone); at least 500,000 CS of incoming one-year delegations (`coeff` = `Anni`) from wallets other than the node wallet (2 donors, none above 70 %, carried over); to have been a real trusted signer in consensus rounds in the last 30 days; a full node. These are attested by relayers (delegations from the node API, participation from daily reports computed from the `realTrusted` mask as in the CCS design, full node by a random old-block check). Before activation anyone meeting them is a founder automatically. After activation the same conditions plus approval by the community nodes trusted in the last 30 days: majority of votes cast within 14 days, quorum one third of eligible voters; otherwise rejected, bond back after 7 days. The value-based bonds (1,000 USDT / 10 % of the vault / 5,000 USDT), the half-in-CS rule and all USDT bonds are dropped ([§5.10](#510-bond), [§8.5](#85-relayer-admission), [§5.14](#514-bootstrap)) | — | — |
+| D19 | Voter set of the community vote (review 2026-12-08, finding 5) | **Open.** Current text: every registered community node trusted in the last 30 days votes, relayers and applicants included; early pass when yes votes exceed half of the eligible voters. Applied meanwhile: only voters registered before the application count (5c); the mainnet numbers in [§3.3](#33-what-is-not-protected) item 10 | Mainnet has about 24–30 distinct trusted nodes per 30 days and one operator controls many of them, so one operator can hold more than half of the eligible voters and, with the early pass, approve its own applicants at once and reject others by quorum; every relayer is itself an eligible voter, so from about 15 relayers the incumbents are the majority of the electorate | (a) exclude active relayers' and applicants' node wallets from the eligible voters: the vote is the non-relayer community's; (b) keep them and state it. Separately: drop the early pass, or require the early majority to hold for 48 hours |
+| D20 | Capacity of the vault with fixed bonds (review 2026-12-08, finding 6) | **Open.** Current text: after the founder phase the vault cap is never above `T × 100,000 CS × conservativePrice` (I18) | With 100,000 CS for every relayer and `T ≤ 7`, the cap can never exceed 700,000 CS worth: ≈ 4,000 USDT at `T = 2`, 8,000 at `T = 4`, 14,000 at `T = 7` with a conservative price of 0.020 csUSDT per CS; it grows only with the CS price, raised by vote at most ×2 per 7 days | (a) accept a small bridge whose capacity grows only with the CS price; (b) let a vote raise the cap above the bond bound (trust-based, the owner's risk), with a hard maximum in code; (c) a higher bond for relayers joining when the cap would exceed the bound (contradicts D18's equal bond) |
 
 ---
 
@@ -1735,11 +1827,11 @@ hand-built transactions. To be designed after the spec is approved:
 | M9 `depositFromMigration` | §6.3 |
 | M10 founder arithmetic | §3.3(2), §11 |
 | L1 `double` | §4.2, §5.6 |
-| L2 rejected applicant | §5.4 `withdrawBond`, §8.5 step 4 |
+| L2 rejected applicant | §5.4 `withdrawBond`, §8.5 step 5 |
 | L3 minimum withdrawal | §11 |
 | L4 rolling window | §6.1 |
 | L5 three relayers | §6.3 `deposit` |
-| L6 `Pause` replay, `Bond(action 0)` | §6.2, §6.3 |
+| L6 `Pause` replay, `Bond(action 0)` | §6.2, §6.3 (the `Bond` part removed with the USDT bonds, D18) |
 | L7 urgent versions | §7.7 |
 | L8 staking off | §13.1 (on on mainnet) |
 | L9 50 USDT release | removed with the USDT bonds (D18) |
@@ -1754,7 +1846,7 @@ Re-review of the owner's decisions (`docs/reviews/2026-11-06-decisions-re-review
 | N3 buyback sweep and tick | §3.3 item 8, §5.1, §5.4 `buybackTick`, §7.6, §8.4 |
 | N4 reserve exit and reimbursement | §5.8 `reservePayees`, §8.8, I19 (the vault side is removed with the USDT bonds, D18) |
 | N5 abstention, stuck applicants, rejection | §5.4 `cancelApplication`, §5.8, §7.7, §8.4, §8.5 |
-| N6 bootstrap hijack | §5.4 `activateBootstrap`, §5.14 step 8, §9, D10 |
+| N6 bootstrap hijack | §5.4 `activateBootstrap`, §5.14 step 7, §9, D10 |
 | N7 `AwaitingVault` dead end | §5.4 `leave`/`withdrawBond`, §5.12, §5.14 step 6 |
 | N8 founder without USDT bond | no longer applies: no USDT bond (D18) |
 | N9 signing while paused | §7.4(3), §8.9 |
@@ -1769,11 +1861,11 @@ Owner's decisions after the re-review:
 |---|---|
 | D8 half of a new bond in CS | superseded by D18 |
 | D9 full pause by a second pauser | §3.3(1), §5.4 `pause`, §6.1, §6.3 `pause`, §8.9, §9, §12.1, §12.3, §12.4 |
-| D10 bootstrap protection | §5.14 step 8 |
+| D10 bootstrap protection | §5.14 step 7 |
 | D11 daily price band | §2.1, §5.1, §5.9, §11, §12.1 |
 | D12 return of the USDT bond | superseded by D18 (no USDT bond) |
 | D13 gas pool | §4, §6.1, §6.2 `GasParams`, §6.3, §7.1, §7.6, §11, I20 |
-| D14 relayer wallets | §0, §4.1, §5.3, §5.4, §7.8, §8.5, I21 |
+| D14 relayer wallets | §0, §4.1, §5.3, §5.4, §7.8, §8.5, I21; BSC wallet without bond since D18 |
 | D18 relayer admission and bonds (2026-12-08) | §0, §2.1, §2.2, §2.3, §3.1, §3.3 items 4, 5, 9, 10, §4, §4.1, §5.1, §5.3, §5.4 `applyRelayer`/`registerVoter`/`voteApplication`/`activate`/`activateBootstrap`, §5.5 `bond`, §5.8 `conditions`/`participation`, §5.10, §5.12, §5.14, §6 (bonds removed from the vault), §7.8, §8.5, §8.6, §8.8, §9, I6, I10, I14, I18, I19, I21, §11, §12, §16.2 |
 
 Third review (`docs/reviews/2026-11-06-third-review.md`):
@@ -1797,19 +1889,41 @@ Third review (`docs/reviews/2026-11-06-third-review.md`):
 | F15 EOA and key loss | §0, §3.3(9), §4.1, §7.8, §9 |
 | Inconsistencies 1–25 | §5.10 (1), §2.2 (2), §2.1/§11 (3), §0/§4/§6.3/§7.1/§7.8/§16.1 (4, 23), §3.2/§7.1 (5), §3.2/§9 (6), §5.4/§9 (7), I14/I21 (8), §6.1 (9), §5.8 (10), §6.3/§12.1/§12.3 (11), §3.3(1)/§9/§12.4 (12), §3.3(8)/§8.4 (13), §5.7.1 (14), §0 (15, 16), §16.2 (17, 18), §16.1 (19), §5.3/§5.4 (20), §12.3 (21), §6 (22), §11/§13.2 (24), this section (25) |
 
+
+Review of decision D18 ([reviews/2026-12-08-d18-review.md](reviews/2026-12-08-d18-review.md)):
+
+| Finding | Where addressed |
+|---|---|
+| 1 `T` controls attestations | §3.1, §3.3 item 1, §5.8 (negative outcomes at a majority, any accepted report counts), §7.7(3), §8.6, §9 |
+| 2 report liveness cliff | §5.1 `reportDays`/`recentTrusted`, §5.8 (days independent, "20 of 30" rule, `unknown`), §8.4(6), §9 |
+| 3 `registerVoter` spam | §5.1 `voters`, §5.4 `registerVoter`, §5.12, §9, §11 |
+| 4 report not deterministic | §5.8 `participation` (unfiltered, numbered chunks, ≤ 128 wallets) |
+| 5 voter-set capture | §3.3 item 10 (numbers), §5.4 `voteApplication` (registered before the application); rest open as D19 |
+| 6 cap ceiling | §0, §3.3 item 12, §5.4 `activate` (passed application waits, lower-cap proposal), §8.5(6), §8.7, §9, §11, §16; open as D20 |
+| 7 full-node check | §3.3 item 11, §5.8, §7.1, §8.5(3), §9, §11, §13.2 items 9–10 |
+| 8 no historical delegation read | §5.8 `conditions`, §8.5(3), §13.2 item 8 |
+| 9 vote mechanics | §5.4 `voteApplication`/`activate`, §5.12, §8.5(5), §9, §11 |
+| 10 state bounds | §5.1, §5.3 `voted`, §5.11 |
+| 11 bootstrap | §5.4 `activateBootstrap`, §5.8, §5.14 step 7 |
+| 12 BSC key loss | §5.4 `leave`, §9, §11 |
+| 13 delegation anniversary | §8.5(3) |
+| Inconsistencies 1–13 | header, §15 rows L2, L6, N6, D10, D14, §5.1, §5.3, §5.8, §0, §11, §8.5, §16 |
+
 ---
 
 ## 16. Worked scenarios
 
 Two short stories that follow the money. They use the initial parameters: bridge fee 0.05 csUSDT
 each way, conversion 2 % of a deposit (between 1 and 20 csUSDT), swap fee 0.1 % paid by the taker,
-price band −5 % / +20 %, delay threshold 1,000 USDT, daily cap 2,000 USDT. Amounts are rounded;
+price band −5 % / +20 %, delay threshold 1,000 USDT, daily cap 2,000 USDT in §16.1 (1,600 in §16.2, where the bond bound applies). Amounts are rounded;
 the contract keeps 8 decimals for csUSDT and 6 for CS. Transaction fees in CS and BSC gas are left
 out: every user pays their own.
 
 ### 16.1 Three relayers: the basic cycle
 
-**Cast.** Relayers R1, R2, R3 (the three founders; `N = 3`, so `T = 2` and `U = 2`). Bob holds CS
+**Cast.** Relayers R1, R2, R3 (the three founders; `N = 3`, so `T = 2` and `U = 2`). The founders
+reach `T` alone, so the founder cap rule applies: the vault cap is 10,000 USDT (≤ 20,000), not the
+bond bound. Bob holds CS
 and wants dollars. Alice and Carol hold USDT on BSC and want CS. The founders set an initial
 conservative price of 0.020 csUSDT per CS in the `link` attestation, so on day 1 the reference
 price is 0.020 and orders
@@ -1862,7 +1976,10 @@ little CS for each approval (≈ 0.02 CS), nothing for signatures.
 **Cast.** R1, R2, R3 are the founders and form the whitelist; R4–R7 joined later, each with the
 100,000 CS bond, 500,000 CS of one-year delegations, a full node that was a trusted signer in the
 last 30 days, and a passed community vote (D18). `N = 7`, so `T = 4` and `U = max(4, ceil(14/3)) = 5`; a whitelist majority is 2 of the 3
-founders. Erin and Frank are users; Grace sells CS.
+founders. Erin and Frank are users; Grace sells CS. The founders no longer reach `T` alone, so the
+bond bound applies (I18): `4 × 100,000 CS × 0.020 = 8,000 USDT`, and the relayers have lowered the
+vault cap to 8,000 USDT and the daily cap to 1,600 (a fifth of the cap; review 2026-12-08,
+finding 6; open decision D20).
 
 **A. A deposit with one relayer offline and one wrong.**
 
@@ -1876,14 +1993,14 @@ founders. Erin and Frank are users; Grace sells CS.
 
 **B. A large withdrawal.**
 
-1. Erin burns 1,200 csUSDT (≤ the 2,000 daily cap, so allowed as one withdrawal); net 1,199.95.
+1. Erin burns 1,200 csUSDT (≤ the 1,600 daily cap, so allowed as one withdrawal); net 1,199.95.
 2. If the signatures Erin presents include at least 2 founders (say R1, R2, R4, R6), the claim is
    paid at once: the whitelist vouches for it.
 3. If they come only from R4, R5, R6, R7, the claim waits 24 hours in the queue. Every relayer
    checks it against Credits during that time; nothing is wrong, so anyone calls `executeQueued`
    after 24 hours and Erin is paid.
-4. A withdrawal of 5,000 csUSDT would be refused on Credits: Erin splits it into three burns
-   within the daily cap.
+4. A withdrawal of 5,000 csUSDT would be refused on Credits: Erin splits it into four burns of
+   at most 1,600, paid over more than one day because of the daily cap.
 
 **C. A false signature.**
 

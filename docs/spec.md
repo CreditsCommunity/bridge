@@ -7,7 +7,7 @@ re-review of the owner's decisions in
 third review in [reviews/2026-11-06-third-review.md](reviews/2026-11-06-third-review.md), and the
 review of decision D18 in [reviews/2026-12-08-d18-review.md](reviews/2026-12-08-d18-review.md)
 (relayer admission and bonds rewritten by D18 on 2026-12-08; the community vote and the vault cap
-rewritten by D19 and D20 the same day). Decisions D1–D20 are taken ([§14](#14-open-decisions)).
+rewritten by D19 and D20 the same day). Decisions D1–D21 are taken ([§14](#14-open-decisions)).
 No code is written against it yet.
 
 This document specifies a bridge that carries USDT from BNB Smart Chain (BSC) to the Credits
@@ -134,7 +134,7 @@ values of [§11](#11-parameters).
 
 | Term | Meaning |
 |---|---|
-| **Bond** | What a relayer locks to answer for its behaviour: CS in the Credits contract (`bondCs`), 100,000 CS at start; no USDT bond (D18). The amount for new applicants can be changed by a relayer proposal approved by at least two thirds of the active relayers; a relayer keeps the bond it paid (D20). |
+| **Bond** | What a relayer locks to answer for its behaviour: CS in the Credits contract (`bondCs`), 100,000 CS at start; no USDT bond (D18). The amount for new applicants can be changed by a relayer proposal approved by at least two thirds of the active relayers; a relayer keeps the bond it paid (D20). If the amount is lowered by vote, the excess returns after 30 days; never below 50,000 CS. |
 | **Conservative price** | A cautious CS price in USDT set by relayer vote; used to value CS bonds against the vault cap and to open the market. |
 | **False signature** | A relayer's signature on a withdrawal that the Credits contract never recorded, or recorded with other data. |
 | **Proof** (`proveFalseSignature`) | Anyone presents a false signature; the Java contract checks it (secp256k1) and slashes the signer at once. |
@@ -610,6 +610,7 @@ relayer concerned, **A** anyone. All amounts are `BigDecimal` (Variant `v_big_de
 | `setRelayerReturn(csReturn, walletSig)` | W | `walletSig` is a `Bind` signature of the registered `bscWallet` over the current `bscSigner`, the new `csReturn` and the next `bindNonce`; `csReturn` not a contract (D15) |
 | `rotateSigner(bscSigner, walletSig, signerSig)` | W | New `Bind` signatures by the registered `bscWallet` and the new key, over the unchanged `csReturn` and the next `bindNonce` (D14); new key never registered before; the old key stays in `signerHistory` and stays provable while any bond of this relayer is held; a new signer set is recorded, carrying the node wallet with the new key, so the vault keeps the bond attached to the node wallet (F3) |
 | `leave(walletSig)` | W | `walletSig` is a `Leave` signature of the registered `bscWallet` with the current `bindNonce` (D15); it may be empty when the relayer has been `Inactive` for at least 180 days, so a lost BSC wallet key does not lock the bond for ever: the CS still go only to `csReturn`, which a server thief cannot change (finding 12); not paused (C1); status `Exiting`; a new signer set is recorded; `exitAt = now`, `exitNonce` = its nonce. In `AwaitingVault` (N7): open, no signer set exists yet; if active founders fall below 3 the state returns to `Bootstrap` and the remaining founders return to `Applied` |
+| `releaseExcessBond(relayerId)` | A | After a bond decrease (D21): 30 days after its execution plus the pauses the relayer started, not paused, relayer not slashed; credits `bondCs − bondAmount` to `csClaimable[csReturn]` and sets `bondCs = bondAmount` |
 | `withdrawBond()` | W | Not paused (C1). `Rejected`: 7 days after the rejection, no vault condition (never a signer, L2). `Exiting` that left in `AwaitingVault`: 7 days after `leave`, no vault condition (N7). Otherwise (`Exiting`, `Inactive`-and-leaving): `now ≥ exitAt + 30 days + Σ pauses it started`; `vaultView` shows a signer set with nonce ≥ `exitNonce` applied on the vault and `now ≥ removedFromVaultAt + 30 days` (C2); if blocked, the end-of-life rule of [§8.10](#810-permanent-block-migration-and-end-of-life). Credits `bondCs` to `csClaimable[csReturn]` (D15); marks `Exited`. There is no USDT bond (D18) |
 | `submitDigest(period, digestHash, version)` | R | Once per relayer per period ([§7.6](#76-state-digests)) |
 | `updateStatus(relayerId)` | A | Applies inactivity, relayer-condition and divergence rules ([§8.6](#86-inactivity-conditions-divergence)) |
@@ -799,9 +800,16 @@ or later, locks the current **bond amount** in `bondCs` through the `bond` comma
 `applyRelayer`: **100,000 CS** at deploy. There is no USDT bond and no bond on the vault.
 
 Any active relayer may propose a new bond amount; it passes with `yes ≥ ceil(2N/3)` of the active
-relayers ([§8.7](#87-governance)) and applies to applications made after it is executed. A
-relayer keeps the bond it paid: a change neither asks existing relayers for more nor returns any
-part of their bond. The bonds are not used to bound the vault cap (D20, [§3.3](#33-what-is-not-protected) item 12).
+relayers ([§8.7](#87-governance)) and applies to applications made after it is executed. The
+amount can never go below `MIN_BOND` = **50,000 CS**, fixed in code (D21).
+
+- **Raised:** existing relayers keep the bond they paid; nobody is asked for more.
+- **Lowered (D21):** every relayer whose `bondCs` exceeds the new amount gets the difference back
+  **30 days** after the change is executed, credited to `csClaimable[csReturn]`. During those 30
+  days the whole old bond still answers for any false signature (a proof slashes it in full), so a
+  coalition cannot vote the bond down and withdraw it before a theft. The release is lazy (at the
+  relayer's next call or a `releaseExcessBond()` by anyone), refused while paused, extended by the
+  pauses the relayer started, and void if the relayer is slashed before it. The bonds are not used to bound the vault cap (D20, [§3.3](#33-what-is-not-protected) item 12).
 
 ### 5.11 Bounded state and work
 
@@ -1523,7 +1531,7 @@ withdrawals, so a false alarm never locks users out.
 | Negative attestation outcome | more than half of the active relayers (finding 1) | code | — |
 | Voters | ≤ 1,024; eligible with ≥ 500,000 CS of active one-year delegations from other wallets, attested daily; eviction of ineligible voters when room is needed (finding 3, D19) | code | — |
 | Lost-key exit | `leave` without the BSC wallet's signature after 180 days `Inactive` (finding 12) | code | — |
-| Relayer bond | 100,000 CS at deploy, CS only (D18); applies to new applicants; existing relayers keep theirs | two-thirds vote (D20) | — |
+| Relayer bond | 100,000 CS at deploy, CS only (D18); a rise applies to new applicants only; a fall returns the excess to existing relayers after 30 days (D21) | two-thirds vote (D20) | ≥ `MIN_BOND` = 50,000 CS (code) |
 | Admission after activation | community vote: 14 days, clock stopped while paused; admitted as soon as yes ≥ ceil(N/3) of active relayers and yes ≥ ceil(E/3) of all eligible voters (registered before the application, relayers included); otherwise rejected at the end (D19); a passed application with stale conditions retries up to 90 days | code | — |
 | Admission before activation | automatic when the relayer conditions are attested by more than half of the other applicants (D18) | code | — |
 | Voters (who) | registered community node wallets with ≥ 500,000 CS of active one-year delegations from other wallets, plus the active relayers; one vote per application (D19) | code | — |
@@ -1556,6 +1564,7 @@ withdrawals, so a false alarm never locks users out.
 | Inactivity | < 50 % in 14 days | code | — |
 | Conditions grace | 30 days | code | — |
 | Bond lock after exit | 30 days after the vault removed the key, plus pauses started | code | — |
+| Excess bond release after a decrease (D21) | 30 days after the change, plus pauses started | code | — |
 | Pause limits | once per 7 days per relayer; deadline ≤ 1 h on `Pause` messages; withdrawals below `delayThreshold` continue under the undelayed test and the daily cap (D2); `mint-mismatch` is a full pause on Credits | code | — |
 | `fullPauseMax` (D16) | 72 h from the second pause; renewable only by a further distinct relayer | code | — |
 | Credits signing depth | 10 blocks (≈ 13 s at the measured 1.26 s per block; owner's decision 2026-11-06, to be confirmed over a longer period, §13.2) | vote | ≥ 10 |
@@ -1776,7 +1785,8 @@ These need a decision by the project owner. Until then the text follows the curr
 | D17 | Band ratchet and decay (F7, F8, third review) | **Decided 2026-11-06.** Only the wallet check: a fill counts for `refPrice` only if taker and maker wallets differ. The band stays −5 % / +20 % and the anti-freeze decay stays as in D11. Accepted residual risks: with several wallets the reference can still be pushed up 20 % a day and honest asks parked; after a long quiet period the decay can bring the reference close to zero ([§3.3](#33-what-is-not-protected) item 8, [§5.9](#59-order-matching)) | — | — |
 | D18 | Relayer admission and bonds (owner, 2026-12-08) | **Decided 2026-12-08.** Every relayer, before and after activation, needs: a bond of exactly 100,000 CS on Credits (no USDT bond for anyone); at least 500,000 CS of incoming one-year delegations (`coeff` = `Anni`) from wallets other than the node wallet (2 donors, none above 70 %, carried over); to have been a real trusted signer in consensus rounds in the last 30 days; a full node. These are attested by relayers (delegations from the node API, participation from daily reports computed from the `realTrusted` mask as in the CCS design, full node by a random old-block check). Before activation anyone meeting them is a founder automatically. After activation the same conditions plus approval by the community nodes trusted in the last 30 days: majority of votes cast within 14 days, quorum one third of eligible voters; otherwise rejected, bond back after 7 days. *The vote rule is replaced by D19 and the fixed bond made changeable by D20 (2026-12-08).* The value-based bonds (1,000 USDT / 10 % of the vault / 5,000 USDT), the half-in-CS rule and all USDT bonds are dropped ([§5.10](#510-bond), [§8.5](#85-relayer-admission), [§5.14](#514-bootstrap)) | — | — |
 | D19 | Voter set and approval rule of the community vote (owner, 2026-12-08; review 2026-12-08, finding 5) | **Decided 2026-12-08.** Replaces the D18 vote rule. Voters: registered community node wallets with at least 500,000 CS of active incoming one-year delegations (`coeff` = `Anni`) from other wallets, the same delegation rule as relayers, attested by the relayers (`voters` attestation); the "trusted in the last 30 days" requirement applies to relayers, not to voters. Active relayers vote too, because they were chosen already. An applicant meeting the relayer conditions is admitted as soon as it has yes votes from at least one third of the active relayers **and** yes votes from at least one third of all eligible voters (relayers included); no majority, quorum or early-pass rule. Not reached within 14 days (the clock stops while paused): rejected, bond back after 7 days. Only voters registered before the application count. The 500,000 CS delegation requirement is what makes voters costly to multiply; the residual risk is one holder backing several voters with 500,000 CS each ([§3.3](#33-what-is-not-protected) item 10, [§9](#9-failure-cases)) | — | — |
-| D20 | Bond amount and vault capacity (owner, 2026-12-08; review 2026-12-08, finding 6) | **Decided 2026-12-08.** The bond is 100,000 CS at deploy; any active relayer may propose a new amount, which passes with at least two thirds of the active relayers and applies to later applications (existing relayers keep their bond). The vault cap is no longer bound to the bonds (the I18 bound and its automatic "lower cap" proposals are removed): it changes by a relayer proposal passed by at least two thirds of the active relayers, decreases at once, increases at most ×2 per 7 days, ≤ 20,000 USDT while the founders reach `T` alone, never above `MAX_CAP` = 1,000,000 USDT in code (confirmed by the owner 2026-12-08); `dailyCap ≤ cap / 5` stays. Above the value of the bonds the vault rests on trust in the relayers plus the daily cap, the 24-hour delay, the pause and slashing ([§3.3](#33-what-is-not-protected) item 12) | — | — |
+| D20 | Bond amount and vault capacity (owner, 2026-12-08; review 2026-12-08, finding 6) | **Decided 2026-12-08.** The bond is 100,000 CS at deploy; any active relayer may propose a new amount, which passes with at least two thirds of the active relayers and applies to later applications (existing relayers keep their bond; a decrease returns the excess after 30 days, D21; never below 50,000 CS). The vault cap is no longer bound to the bonds (the I18 bound and its automatic "lower cap" proposals are removed): it changes by a relayer proposal passed by at least two thirds of the active relayers, decreases at once, increases at most ×2 per 7 days, ≤ 20,000 USDT while the founders reach `T` alone, never above `MAX_CAP` = 1,000,000 USDT in code (confirmed by the owner 2026-12-08); `dailyCap ≤ cap / 5` stays. Above the value of the bonds the vault rests on trust in the relayers plus the daily cap, the 24-hour delay, the pause and slashing ([§3.3](#33-what-is-not-protected) item 12) | — | — |
+| D21 | Lowering the bond (owner, 2026-12-08) | **Decided 2026-12-08.** When the bond amount is lowered, each relayer's excess over the new amount returns to its `csReturn` 30 days after the change, not while paused, void if slashed before; the bond can never go below 50,000 CS (`MIN_BOND`, code) ([§5.10](#510-bond)) | — | — |
 
 ---
 

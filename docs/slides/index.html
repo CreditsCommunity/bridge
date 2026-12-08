@@ -170,7 +170,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border:2px solid #14213D;border-radius:16px;padding:40px">
 <p style="font-size:26px;color:#14213D;font-weight:600;text-transform:uppercase;letter-spacing:2px">Staying</p>
 <p style="font-size:30px;line-height:1.4;color:#14213D"><b>Inactive</b>, bond kept: a condition missed for 30 days, or below 50 % of the work in 14 days. Back once fixed, with no new vote.</p>
-<p style="font-size:30px;line-height:1.4;color:#14213D">The bond and the vault cap change only if <b>2/3 of the relayers</b> approve a relayer’s proposal.</p>
+<p style="font-size:30px;line-height:1.4;color:#14213D">The bond and the vault cap change only if <b>2/3 of the relayers</b> approve a relayer’s proposal. A lower bond returns the excess after 30 days; never below 50,000 CS.</p>
 </div>
 </div>
 <aside>Relayers vote because they were already chosen and have a bond at stake. Voters need 500,000 CS of one-year delegations, so a single person cannot multiply voters cheaply. A new bond amount applies to new applicants. The vault cap is no longer tied to the bonds: above their value the vault relies on the relayers, plus the daily cap, the 24-hour wait, the pause and slashing; the code never allows more than 1,000,000 USDT.</aside>

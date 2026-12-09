@@ -198,9 +198,15 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         return _ps.paused && block.timestamp < _ps.fullPauseUntil;
     }
 
-    /// @notice Distinct signers that paused in the current episode, in order (empty when not paused).
+    /// @notice Signer keys that paused in the current episode, one per distinct node wallet, in order (empty when not
+    ///         paused).
     function episodePausers() external view returns (address[] memory) {
         return _ps.episodePausers;
+    }
+
+    /// @notice Node wallets that paused in the current episode, in the order of `episodePausers()`.
+    function episodePauserNodeWallets() external view returns (bytes32[] memory) {
+        return _ps.episodeNodeWallets;
     }
 
     function paused() external view returns (bool) {
@@ -224,12 +230,22 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         return _ps.nonces[signer];
     }
 
+    /// @notice Last pause of the relayer behind key `signer` (limits are per node wallet: see `lastPauseByNodeWallet`).
     function lastPauseBy(address signer) external view returns (uint64) {
-        return _ps.lastPauseBy[signer];
+        return _ps.lastPauseBy[nodeWalletOf[signer]];
     }
 
+    /// @notice Unfounded-pause ban of the relayer behind key `signer` (per node wallet).
     function pauseBannedUntil(address signer) external view returns (uint64) {
-        return _ps.bannedUntil[signer];
+        return _ps.bannedUntil[nodeWalletOf[signer]];
+    }
+
+    function lastPauseByNodeWallet(bytes32 nodeWallet) external view returns (uint64) {
+        return _ps.lastPauseBy[nodeWallet];
+    }
+
+    function pauseBannedUntilNodeWallet(bytes32 nodeWallet) external view returns (uint64) {
+        return _ps.bannedUntil[nodeWallet];
     }
 
     function domainSeparator() external view returns (bytes32) {
@@ -656,16 +672,18 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     /// @notice One signer's `Pause` signature, submitted by anyone (spec 6.3, 8.9). The first pause opens an
     ///         episode (single level, D2). A later pause by a signer distinct from all earlier pausers of the episode
     ///         sets or renews the full level until now + FULL_PAUSE_MAX (D9, D16). Limits: `deadline` within
-    ///         [now, now + MAX_PAUSE_DEADLINE] (L6); one pause per signer per episode; PAUSE_COOLDOWN since the
-    ///         signer's last pause and no unfounded-pause ban (H2, C1).
+    ///         [now, now + MAX_PAUSE_DEADLINE] (L6); one pause per relayer per episode; PAUSE_COOLDOWN since the
+    ///         relayer's last pause and no unfounded-pause ban (H2, C1). "Signer" and "relayer" here are the signer's
+    ///         node wallet (`nodeWalletOf`), not its key, so a key rotation does not reset any of these limits.
     function pause(Pause calldata p, bytes calldata sig) external nonReentrant refunded {
         _applyPending();
         if (p.deadline < block.timestamp || p.deadline > block.timestamp + MAX_PAUSE_DEADLINE) revert PauseDeadline();
-        PauseLib.pause(_ps, _recoverSigner(VaultHashes.hash(p), sig), p.nonce);
+        address signer = _recoverSigner(VaultHashes.hash(p), sig);
+        PauseLib.pause(_ps, signer, nodeWalletOf[signer], p.nonce);
     }
 
-    /// @notice `unpauseThreshold()` signatures clear both levels. `unfounded` bans every pauser of the episode from
-    ///         pausing for UNFOUNDED_PAUSE_BAN (H2, D9).
+    /// @notice `unpauseThreshold()` signatures clear both levels. `unfounded` bans every pausing node wallet of the
+    ///         episode from pausing for UNFOUNDED_PAUSE_BAN (H2, D9).
     function unpause(Unpause calldata u, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
         if (!_ps.paused) revert NotPaused();

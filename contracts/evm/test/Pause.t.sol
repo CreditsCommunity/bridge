@@ -370,6 +370,86 @@ contract PauseTest is VaultTestBase {
         assertFalse(vault.isFullyPaused());
     }
 
+    // ------------------------------------------- limits per node wallet, not per key
+
+    /// @dev Signs a pause with private key `pk` (its next nonce, deadline one hour ahead) and submits it.
+    function _pauseWithKey(uint256 pk) internal {
+        (Pause memory p, bytes memory sig) =
+            _signPause(pk, vault.pauseNonces(vm.addr(pk)) + 1, uint64(_now() + 1 hours));
+        vault.pause(p, sig);
+    }
+
+    function _expectPauseWithKeyRevert(uint256 pk, bytes4 sel) internal {
+        (Pause memory p, bytes memory sig) =
+            _signPause(pk, vault.pauseNonces(vm.addr(pk)) + 1, uint64(_now() + 1 hours));
+        vm.expectRevert(sel);
+        vault.pause(p, sig);
+    }
+
+    /// @dev Rotates R1 to its alternate key (same node wallet), signed by R4..R7 (not R1: its old key goes away).
+    function _rotateR1() internal {
+        uint256[] memory pks = _pksOf(_range(7));
+        pks[0] = altPkOf(1);
+        _setSignersKeys(pks, _range(7), _r(4, 5, 6, 7), _none(), false);
+        assertTrue(vault.isSigner(altKeyOf(1)));
+        assertFalse(vault.isSigner(keyOf(1)));
+        assertEq(vault.nodeWalletOf(altKeyOf(1)), nodeWalletOfR(1));
+    }
+
+    function test_Pause_keyRotationCannotEscalateToFull() public {
+        _pause(1);
+        _rotateR1();
+        // the same relayer with a fresh key is not a second distinct pauser
+        _expectPauseWithKeyRevert(altPkOf(1), IUsdcVault.AlreadyPausedInEpisode.selector);
+        assertTrue(vault.paused());
+        assertFalse(vault.isFullyPaused());
+        assertEq(vault.episodePausers().length, 1);
+        // a really distinct relayer still escalates
+        _pause(3);
+        assertTrue(vault.isFullyPaused());
+    }
+
+    function test_Pause_keyRotationCannotRenewFull() public {
+        _pause(1);
+        _pause(3);
+        _rotateR1();
+        vm.warp(T0 + 72 hours);
+        assertFalse(vault.isFullyPaused());
+        _expectPauseWithKeyRevert(altPkOf(1), IUsdcVault.AlreadyPausedInEpisode.selector);
+        assertFalse(vault.isFullyPaused());
+        // the third distinct relayer renews
+        _pause(5);
+        assertEq(vault.fullPauseUntil(), T0 + 144 hours);
+    }
+
+    function test_Pause_cooldownSurvivesKeyRotation() public {
+        _pause(1);
+        _unpause(_r(2, 3, 4, 5, 6), false);
+        _rotateR1();
+        assertEq(vault.lastPauseBy(altKeyOf(1)), T0);
+        assertEq(vault.lastPauseByNodeWallet(nodeWalletOfR(1)), T0);
+        vm.warp(T0 + 7 days - 1);
+        _expectPauseWithKeyRevert(altPkOf(1), IUsdcVault.PauseCooldown.selector);
+        vm.warp(T0 + 7 days);
+        _pauseWithKey(altPkOf(1));
+        assertEq(vault.pausedBy(), altKeyOf(1));
+        assertEq(vault.lastPauseByNodeWallet(nodeWalletOfR(1)), T0 + 7 days);
+    }
+
+    function test_Unpause_unfoundedBanSurvivesKeyRotation() public {
+        _pause(1);
+        _pause(3);
+        _unpause(_r(2, 4, 5, 6, 7), true);
+        _rotateR1();
+        assertEq(vault.pauseBannedUntil(altKeyOf(1)), T0 + 30 days);
+        assertEq(vault.pauseBannedUntilNodeWallet(nodeWalletOfR(1)), T0 + 30 days);
+        vm.warp(T0 + 30 days - 1);
+        _expectPauseWithKeyRevert(altPkOf(1), IUsdcVault.PauseCooldown.selector);
+        vm.warp(T0 + 30 days);
+        _pauseWithKey(altPkOf(1));
+        assertTrue(vault.paused());
+    }
+
     function test_Pause_highSSignatureRejected() public {
         (Pause memory p, bytes memory sig) = _signPause(pkOf(1), 1, uint64(T0 + 1 hours));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pkOf(1), vault.hashTypedData(VaultHashes.hash(p)));

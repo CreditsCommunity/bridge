@@ -187,18 +187,47 @@ contract MigrationTest is VaultTestBase {
         _expectFallback(address(t));
     }
 
-    function test_Migration_successorPartialPullReverts() public {
+    function test_Migration_directPartialPullQueuesThenFallback() public {
         PartialSuccessor t = new PartialSuccessor(usdc);
         _readyAt(address(t));
         Claim memory c = _k1(0, address(t), 300 * USDC);
         bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
-        vm.expectRevert(IUsdcVault.MigrationPartialPull.selector);
-        vault.claim(c, sigs);
-        assertFalse(vault.claimed(0));
+        vm.expectEmit(true, false, false, true);
+        emit IUsdcVault.ClaimQueued(0, 0, uint64(EFFECTIVE), false);
+        assertEq(uint8(vault.claim(c, sigs)), uint8(IUsdcVault.ClaimOutcome.Queued));
+        assertTrue(vault.claimed(0));
         assertEq(vault.userUsdc(), 5_000 * USDC);
         assertEq(usdc.balanceOf(address(vault)), 5_000 * USDC);
-        assertEq(usdc.balanceOf(address(t)), 0);
+        assertEq(usdc.balanceOf(address(t)), 0); // the partial pull was undone
         assertEq(vault.windowTotal(), 0);
+        _assertNoAllowance(address(t));
+        IUsdcVault.QueuedClaim memory q = vault.queued(0);
+        assertEq(q.firstSeen, EFFECTIVE);
+        assertEq(q.unlockTime, EFFECTIVE);
+        assertFalse(q.delayed);
+        assertFalse(q.paid);
+        assertEq(q.kind, 1);
+        assertEq(q.fallbackTo, user);
+
+        // before 30 days: the target is tried again and fails, the entry stays queued
+        vm.warp(EFFECTIVE + 1 days);
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimFailed(0, 0);
+        assertEq(vault.executeQueued(10), 0);
+        assertFalse(vault.queued(0).paid);
+        assertEq(vault.userUsdc(), 5_000 * USDC);
+        assertEq(usdc.balanceOf(address(t)), 0);
+        _assertNoAllowance(address(t));
+
+        // 30 days after it was queued: the fallback is paid
+        vm.warp(EFFECTIVE + 30 days);
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.MigrationFallbackPaid(0, user, 300 * USDC);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(usdc.balanceOf(user), 300 * USDC);
+        assertEq(usdc.balanceOf(address(t)), 0);
+        assertEq(vault.userUsdc(), 4_700 * USDC);
+        assertTrue(vault.queued(0).paid);
         _assertNoAllowance(address(t));
     }
 
@@ -208,16 +237,31 @@ contract MigrationTest is VaultTestBase {
         _expectFallback(address(t));
     }
 
-    function test_Migration_fallbackRefusedRevertsDirectClaim() public {
-        _block();
+    function test_Migration_directRefusedFallbackQueuesAndRetries() public {
+        _block(); // no target set: the fallback is the only route
         vm.warp(EFFECTIVE);
         vm.mockCallRevert(address(usdc), abi.encodeCall(IERC20.transfer, (user, 300 * USDC)), "blacklisted");
         Claim memory c = _k1(0, address(successor), 300 * USDC);
         bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
-        vm.expectRevert();
-        vault.claim(c, sigs);
-        assertFalse(vault.claimed(0));
+        assertEq(uint8(vault.claim(c, sigs)), uint8(IUsdcVault.ClaimOutcome.Queued));
+        assertTrue(vault.claimed(0));
+        assertEq(usdc.balanceOf(user), 0);
         assertEq(vault.userUsdc(), 5_000 * USDC);
+        assertEq(vault.windowTotal(), 0);
+        assertFalse(vault.queued(0).paid);
+
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimFailed(0, 0);
+        assertEq(vault.executeQueued(10), 0);
+        assertEq(usdc.balanceOf(user), 0);
+
+        vm.clearMockedCalls();
+        vm.warp(EFFECTIVE + 1 hours);
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.MigrationFallbackPaid(0, user, 300 * USDC);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(usdc.balanceOf(user), 300 * USDC);
+        assertEq(vault.userUsdc(), 4_700 * USDC);
     }
 
     function test_Migration_kind1RefusedWhilePaused() public {
@@ -363,8 +407,11 @@ contract MigrationTest is VaultTestBase {
     }
 
     function test_Migration_selfPayoutOnlyFromVault() public {
+        IUsdcVault.QueuedClaim memory q;
         vm.expectRevert(IUsdcVault.OnlyVault.selector);
-        vault.payQueuedMigration(0);
+        vault.payMigration(0, q);
+        vm.expectRevert(IUsdcVault.OnlyVault.selector);
+        vault.payMigration(type(uint256).max, q);
     }
 
     function test_Migration_allowanceAlwaysZeroAfter() public {
@@ -383,10 +430,12 @@ contract MigrationTest is VaultTestBase {
             vm.warp(ts);
             Claim memory c = _k1(uint64(i), targets[i], 100 * USDC);
             bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
-            if (i == 4) vm.expectRevert(IUsdcVault.MigrationPartialPull.selector);
-            vault.claim(c, sigs);
+            IUsdcVault.ClaimOutcome o = vault.claim(c, sigs);
+            // the partial pull is undone and the claim queued
+            assertEq(uint8(o), uint8(i == 4 ? IUsdcVault.ClaimOutcome.Queued : IUsdcVault.ClaimOutcome.Paid));
             _assertNoAllowance(targets[i]);
         }
+        assertEq(usdc.balanceOf(targets[4]), 0);
         assertEq(usdc.balanceOf(targets[0]), 100 * USDC);
         assertEq(usdc.balanceOf(user), 300 * USDC);
         assertEq(vault.userUsdc(), 4_600 * USDC);

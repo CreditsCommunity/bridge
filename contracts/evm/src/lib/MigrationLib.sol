@@ -19,8 +19,9 @@ library MigrationLib {
     ///      is set to `amount` for the call only and reset to 0; the pull is measured on the vault balance:
     ///      all of it → `MigratedToTarget`; nothing (target unset, not effective, refusing, reverting, approve
     ///      refused) → paid to `fallbackTo` as a normal claim, `MigrationFallbackPaid`; part of it → reverts
-    ///      `MigrationPartialPull`. A refused fallback transfer reverts.
-    function pay(IERC20 usdc, address target, uint64 migrationTime, IUsdcVault.QueuedClaim memory q) external {
+    ///      `MigrationPartialPull`. A refused fallback transfer reverts. The vault runs this in a call frame of its
+    ///      own (`payMigration`): a revert undoes everything and the claim is queued, or stays queued.
+    function pay(IERC20 usdc, address target, uint64 migrationTime, IUsdcVault.QueuedClaim calldata q) external {
         uint256 amount = q.amount;
         if (
             target != address(0) && q.to == target && block.timestamp >= migrationTime

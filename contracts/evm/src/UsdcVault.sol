@@ -363,21 +363,25 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             _enqueue(c, false);
             return ClaimOutcome.Queued;
         }
-        _pay(
-            QueuedClaim({
-                withdrawalId: c.withdrawalId,
-                kind: c.kind,
-                delayed: false,
-                paid: false,
-                unlockTime: uint64(block.timestamp),
-                firstSeen: uint64(block.timestamp),
-                to: c.to,
-                fallbackTo: c.fallbackTo,
-                amount: c.amount,
-                creditsTo: c.creditsTo
-            })
-        );
-        return ClaimOutcome.Paid;
+        if (c.kind == 0) {
+            _pay(c.withdrawalId, c.to, c.amount);
+            return ClaimOutcome.Paid;
+        }
+        if (c.amount > userUsdc) revert InsufficientUserFunds();
+        // the fields MigrationLib reads; a direct claim is first seen now
+        QueuedClaim memory q;
+        q.withdrawalId = c.withdrawalId;
+        q.kind = 1;
+        q.firstSeen = uint64(block.timestamp);
+        q.to = c.to;
+        q.fallbackTo = c.fallbackTo;
+        q.amount = c.amount;
+        q.creditsTo = c.creditsTo;
+        // A failed migration payout (partial pull, refused fallback) is undone by its own frame and the claim is
+        // queued: the 30-day fallback then counts from now (spec 6.3).
+        if (_tryMigrate(DIRECT, q)) return ClaimOutcome.Paid;
+        _enqueue(c, false);
+        return ClaimOutcome.Queued;
     }
 
     /// @notice Pays queued claims in FIFO order, examining at most `count` entries from `queueHead` (spec 6.3, F10).
@@ -438,42 +442,55 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         }
     }
 
-    /// @dev Pays a claim: effects (user funds, rolling window) before the transfer. Kind 1 through MigrationLib
-    ///      (Decision 15): to the migration target, or to the fallback; reverts on a partial pull.
-    function _pay(QueuedClaim memory q) internal {
-        if (q.amount > userUsdc) revert InsufficientUserFunds();
-        userUsdc -= q.amount;
-        _window.add(block.timestamp, q.amount);
-        if (q.kind != 0) {
-            MigrationLib.pay(usdc, migrationTarget, migrationTime, q);
-        } else {
-            emit Claimed(q.withdrawalId, 0, q.to, q.amount);
-            usdc.safeTransfer(q.to, q.amount);
-        }
+    /// @dev Pays a kind 0 claim: effects (user funds, rolling window) before the transfer.
+    function _pay(uint64 withdrawalId, address to, uint256 amount) internal {
+        _spend(amount);
+        emit Claimed(withdrawalId, 0, to, amount);
+        usdc.safeTransfer(to, amount);
     }
 
-    /// @notice Internal step of `executeQueued`, callable only by the vault itself: pays the queued kind 1 entry
-    ///         `index` in its own call frame, so that any failure (partial pull, refused fallback) reverts all of
-    ///         its effects, including a partial pull, while `executeQueued` goes on.
-    function payQueuedMigration(uint256 index) external {
+    function _spend(uint256 amount) internal {
+        if (amount > userUsdc) revert InsufficientUserFunds();
+        userUsdc -= amount;
+        _window.add(block.timestamp, amount);
+    }
+
+    /// @dev `index` of `payMigration` for a direct claim (not in the queue).
+    uint256 internal constant DIRECT = type(uint256).max;
+
+    /// @notice Internal step of `claim` and `executeQueued`, callable only by the vault itself: pays the kind 1 claim
+    ///         `q` (the queued entry `index`, or a direct claim with `index` = type(uint256).max) in its own call
+    ///         frame, so that any failure (partial pull, refused fallback) reverts all of its effects, including a
+    ///         partial pull, while the caller goes on.
+    function payMigration(uint256 index, QueuedClaim calldata q) external {
         if (msg.sender != address(this)) revert OnlyVault();
-        QueuedClaim storage q = _queue[index];
-        q.paid = true;
-        emit QueuedClaimPaid(index, q.withdrawalId);
-        _pay(q);
+        if (index != DIRECT) {
+            _queue[index].paid = true;
+            emit QueuedClaimPaid(index, q.withdrawalId);
+        }
+        // effects, then MigrationLib (Decision 15): to the migration target, or to the fallback; reverts on a
+        // partial pull
+        _spend(q.amount);
+        MigrationLib.pay(usdc, migrationTarget, migrationTime, q);
+    }
+
+    /// @dev `payMigration` in its own frame: false when it reverted, with all of its effects undone.
+    function _tryMigrate(uint256 index, QueuedClaim memory q) internal returns (bool) {
+        try this.payMigration(index, q) {
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     /// @dev Pays a queued entry without reverting on a refused transfer: effects first, then the transfer; on
     ///      failure the effects are undone exactly and `QueuedClaimFailed` is emitted. A kind 1 entry is paid by a
-    ///      call to `payQueuedMigration`, whose revert undoes its effects.
+    ///      call to `payMigration`, whose revert undoes its effects.
     function _tryPayQueued(uint256 index, QueuedClaim storage q) internal returns (bool ok) {
         if (q.kind != 0) {
-            try this.payQueuedMigration(index) {
-                return true;
-            } catch {
-                emit QueuedClaimFailed(index, q.withdrawalId);
-                return false;
-            }
+            if (_tryMigrate(index, q)) return true;
+            emit QueuedClaimFailed(index, q.withdrawalId);
+            return false;
         }
         uint256 amount = q.amount;
         address to = q.to;

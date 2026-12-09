@@ -8045,9 +8045,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * Fix round 1 of Task 15: a NEW csClaimable entry created by a user trade (buy, the unsold CS
-     * of a sell, cancelAsk) needs at least 1 CS (`amount`; a payable sell then throws and the
+     * of a sell) needs at least 1 CS (`amount`; a payable sell then throws and the
      * node returns the CS), so filling the 1,024-claim table costs at least 1,024 CS. Adding to an
-     * existing claim, and bond, reward, eviction and conversion claims are not affected.
+     * existing claim, cancelAsk (the maker's own escrow), and bond, reward, eviction and conversion
+     * claims are not affected.
      */
     private void tradeClaim(String wallet, BigDecimal cs) {
         if (cs.signum() > 0 && cs.compareTo(BigDecimal.ONE) < 0 && csBook.claimableOf(wallet).signum() == 0) {
@@ -8256,8 +8257,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         book.owned(id, initiator, true);
         csBook.checkCredit(initiator);
         Order o = book.cancel(id, initiator, true);
-        tradeClaim(initiator, o.remaining);
-        csBook.credit(initiator, o.remaining);
+        csBook.credit(initiator, o.remaining);     // the maker's own escrow: any remainder (no 1 CS minimum)
     }
 
     /**

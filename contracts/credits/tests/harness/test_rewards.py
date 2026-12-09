@@ -298,8 +298,9 @@ def test_payees_during_open_close_and_inactivity(ex, bytecode, recorder, clock, 
 
 
 def test_trade_claims_need_one_cs(bridge, clock, alice, bob, carol):
-    """Fix round 1: a NEW CS claim created by a trade (buy, sell remainder, cancelAsk) needs ≥ 1 CS
-    (`amount`; a payable sell is refunded); adding to an existing claim is not limited."""
+    """Fix round 1: a NEW CS claim created by a trade (buy, sell remainder) needs ≥ 1 CS (`amount`; a
+    payable sell is refunded); adding to an existing claim is not limited; cancelAsk (the maker's own
+    escrow) is exempt and returns any remainder."""
     mint_all(bridge, 0, alice, "100")                           # empty book: no conversion
     dave = key("dave2")
     bridge.ok(alice, "transfer", S(b58(dave)), D("20"))
@@ -308,12 +309,19 @@ def test_trade_claims_need_one_cs(bridge, clock, alice, bob, carol):
     assert bridge.ok(dave, "buy", D("0.180681"), D("0")) == "bought 9.500000 for 0.180681"
     left = Decimal(bridge.getj("getOrder", L(1))["remaining"])
     assert left == Decimal("0.5")
-    bridge.fails(carol, "cancelAsk", L(1), prefix="amount")     # Carol has no claim: 0.5 CS cannot open one
+    # cancelAsk returns the maker's own escrow: exempt, a remainder of 0.5 CS opens Carol's claim
+    bridge.ok(carol, "cancelAsk", L(1))
+    assert claimable(bridge, carol) == Decimal("0.5")
+    assert bridge.pay(carol, "10", "ask|0.019")["ret"] == "ask 2"
     assert bridge.ok(dave, "buy", D("0.009510"), D("0")) == "bought 0.500000 for 0.009510"   # existing claim
+    bridge.ok(carol, "cancelAsk", L(2))
+    assert claimable(bridge, carol) == Decimal("10")
+    erin = key("erin")
+    bridge.ok(alice, "transfer", S(b58(erin)), D("5"))
     # a sell whose unsold remainder (< 1 CS) would open a claim: refused, the CS go back
     bridge.ok(alice, "placeBid", D("0.10"), D("0.02"))         # buys 5 CS
-    r = bridge.pay(carol, "5.5", "sell|0")
+    r = bridge.pay(erin, "5.5", "sell|0")                       # Erin (a balance, no claim): 0.5 unsold
     assert not r["ok"] and bm.error_message(r["error"]).startswith("amount: a new CS claim"), r
-    assert bridge.pay(carol, "6", "sell|0")["ok"]                # 1 CS unsold: allowed
-    assert claimable(bridge, carol) == 1
+    assert bridge.pay(erin, "6", "sell|0")["ok"]                 # 1 CS unsold: allowed
+    assert claimable(bridge, erin) == 1
     bridge.accounts()

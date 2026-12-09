@@ -2001,6 +2001,11 @@ hand-built transactions. To be designed after the spec is approved:
   participation, divergence marks, bond lock dates); open proposals with one-click votes; pause
   and unpause with the evidence shown; admission, rotation, exit, bond withdrawal, appeal; the
   reward claims (`claimCs`) and the return address.
+  Now planned in the relayer plan (`2026-12-08-relayer.md`, owner request 2026-12-09): Task 34,
+  a command-line interface `relayer ctl` that covers every operation, and Task 35, a web console
+  with lower priority. Both are local only and talk to the running relayer. The cold Polygon
+  wallet signs `Leave` and `Bind` outside the server (`eth_signTypedData_v4`, for example in
+  MetaMask).
 - **Swap and bridge page** for users: deposit and withdrawal with the claim of the signatures,
   the order book (asks and bids), placing and cancelling orders, the CS to claim.
 - Both pages and the wallet warn about look-alike tokens on BSC, which are not part of the

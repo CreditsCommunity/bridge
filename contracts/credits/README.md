@@ -134,8 +134,11 @@ retried at every `closeEpoch` (see "Buyback slots, epochs and rewards"). A **new
 by a user trade (`buy`, the unsold CS of a `sell`) needs at least 1 CS (`amount`; a `sell` is then
 refunded by the node), so filling the table that way costs at least 1,024 CS; adding to an existing
 claim is not limited, and bond, reward, eviction and conversion claims are unaffected (Task 15 fix
-round 1). `cancelAsk` returns the maker's own escrow, so it is exempt: any remainder, also below
-1 CS, is credited (a free claim slot is still needed).
+round 1). `cancelAsk` of a maker **without** a claim entry and a remainder below 1 CS opens no claim:
+the remainder is emitted to the maker's return address in the same call (the one emitted transfer;
+L1 rounding of the double to the CS dust), or, below 0.001 CS, goes to the CS dust (§10 I4 exact). A
+remainder of 1 CS or more, or a maker who already holds a claim, takes the normal path (a claim; a
+free claim slot needed).
 
 **Withdrawal proofs.** A withdrawal id is proven leaf (its claim hash) → bucket root (`DEPTH` = 8
 siblings, index id mod 256) → fold root (`FOLD_DEPTH` = 10 siblings, index bucket mod 1,024).
@@ -342,8 +345,8 @@ the order shown; amounts are strings.
 - **Taker CS**: the CS bought by `buy` and the unsold CS of `sell` go to the caller's `csClaimable`;
   the caller's slot is checked before any change (`limit`; a `sell` then throws and the node returns
   the CS). `cancelAsk` checks the slot the same way. A new claim entry from `buy` or the unsold CS
-  of `sell` needs ≥ 1 CS (`amount`, Task 15 fix round 1; `cancelAsk` is exempt: the maker's own
-  escrow; see "Full claimable table").
+  of `sell` needs ≥ 1 CS (`amount`, Task 15 fix round 1); a `cancelAsk` remainder below 1 CS of a
+  maker without a claim is emitted directly instead (see "Full claimable table").
 - Self-fills (taker = maker) are allowed; each `Fill` carries `self`, and they never count as
   qualifying fills for the band (D17).
 

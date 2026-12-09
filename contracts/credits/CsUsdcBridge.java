@@ -8259,13 +8259,33 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return placed.id;
     }
 
-    /** Cancels the caller's ask: its remaining CS to the caller's csClaimable (a free slot checked first). */
+    /**
+     * Cancels the caller's ask: its remaining CS to the caller's csClaimable (a free slot checked
+     * first), or, for a remainder below 1 CS of a maker without a claim, emitted directly (below
+     * 0.001 CS: to the CS dust).
+     */
     public void cancelAsk(long id) {
         begin(M_CANCEL_ORDER);
-        book.owned(id, initiator, true);
-        csBook.checkCredit(initiator);
+        Order own = book.owned(id, initiator, true);
+        // Task 15 fix round 1: a remainder below 1 CS of a maker without a claim entry opens no claim
+        // (that would make filling the claim table cheap): it is emitted to the maker's return address
+        // in this call (≥ MIN_DELIVERY; the double rounding, L1, goes to the CS dust) or, below 0.001,
+        // goes to the CS dust (§10 I4 exact). Otherwise the normal path: a claim (a free slot needed).
+        boolean direct = own.remaining.compareTo(BigDecimal.ONE) < 0
+                && csBook.claimableOf(initiator).signum() == 0;
+        if (!direct) {
+            csBook.checkCredit(initiator);
+        }
         Order o = book.cancel(id, initiator, true);
-        csBook.credit(initiator, o.remaining);     // the maker's own escrow: any remainder (no 1 CS minimum)
+        if (!direct) {
+            csBook.credit(initiator, o.remaining);
+            return;
+        }
+        BigDecimal e = o.remaining.compareTo(MIN_DELIVERY) < 0 ? Amt.ZERO : Amt.emittable(o.remaining);
+        csBook.dust = csBook.dust.add(o.remaining.subtract(e));
+        if (e.signum() > 0) {
+            emit(csBook.returnOf(initiator), e);
+        }
     }
 
     /**

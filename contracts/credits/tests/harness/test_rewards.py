@@ -44,6 +44,11 @@ def claimable(b, who) -> Decimal:
     return Decimal(b.get("getCsClaimable", S(b58(who))))
 
 
+def emitted_cs(r) -> Decimal:
+    integral, fraction = r["emitted"][0][2], r["emitted"][0][3]           # Amount: fraction in 10^-18
+    return Decimal(integral) + Decimal(fraction) / Decimal(10) ** 18
+
+
 def floor6(v: Decimal) -> Decimal:
     return v.quantize(U6, rounding=ROUND_DOWN)
 
@@ -299,8 +304,8 @@ def test_payees_during_open_close_and_inactivity(ex, bytecode, recorder, clock, 
 
 def test_trade_claims_need_one_cs(bridge, clock, alice, bob, carol):
     """Fix round 1: a NEW CS claim created by a trade (buy, sell remainder) needs ≥ 1 CS (`amount`; a
-    payable sell is refunded); adding to an existing claim is not limited; cancelAsk (the maker's own
-    escrow) is exempt and returns any remainder."""
+    payable sell is refunded); adding to an existing claim is not limited; a cancelAsk remainder
+    below 1 CS of a maker without a claim is emitted directly (below 0.001 CS: to the CS dust)."""
     mint_all(bridge, 0, alice, "100")                           # empty book: no conversion
     dave = key("dave2")
     bridge.ok(alice, "transfer", S(b58(dave)), D("20"))
@@ -309,13 +314,27 @@ def test_trade_claims_need_one_cs(bridge, clock, alice, bob, carol):
     assert bridge.ok(dave, "buy", D("0.180681"), D("0")) == "bought 9.500000 for 0.180681"
     left = Decimal(bridge.getj("getOrder", L(1))["remaining"])
     assert left == Decimal("0.5")
-    # cancelAsk returns the maker's own escrow: exempt, a remainder of 0.5 CS opens Carol's claim
-    bridge.ok(carol, "cancelAsk", L(1))
-    assert claimable(bridge, carol) == Decimal("0.5")
+    # cancelAsk of 0.5 CS by Carol (no claim): no claim opened, the 0.5 CS are emitted to her at once
+    r = bridge.call(carol, "cancelAsk", L(1))
+    assert r["ok"] and len(r["emitted"]) == 1 and r["emitted"][0][1] == b58(carol), r
+    assert abs(emitted_cs(r) - Decimal("0.5")) < Decimal("0.000001")
+    assert claimable(bridge, carol) == 0
     assert bridge.pay(carol, "10", "ask|0.019")["ret"] == "ask 2"
     assert bridge.ok(dave, "buy", D("0.009510"), D("0")) == "bought 0.500000 for 0.009510"   # existing claim
-    bridge.ok(carol, "cancelAsk", L(2))
-    assert claimable(bridge, carol) == Decimal("10")
+    r = bridge.call(carol, "cancelAsk", L(2))                  # 9.5 CS ≥ 1: the normal path, a claim
+    assert r["ok"] and r["emitted"] == [], r
+    assert claimable(bridge, carol) == Decimal("9.5")
+    # a remainder below 0.001 CS of a maker without a claim goes to the CS dust
+    frank = key("frank2")
+    assert bridge.pay(frank, "10", "ask|0.019")["ret"] == "ask 3"
+    dust = Decimal(bridge.accounts()["dust"])
+    assert bridge.ok(dave, "buy", D("0.190180"), D("0")).startswith("bought 9.99")
+    rest = Decimal(bridge.getj("getOrder", L(3))["remaining"])
+    assert 0 < rest < Decimal("0.001"), rest
+    r = bridge.call(frank, "cancelAsk", L(3))
+    assert r["ok"] and r["emitted"] == [], r
+    assert Decimal(bridge.accounts()["dust"]) == dust + rest
+    assert claimable(bridge, frank) == 0
     erin = key("erin")
     bridge.ok(alice, "transfer", S(b58(erin)), D("5"))
     # a sell whose unsold remainder (< 1 CS) would open a claim: refused, the CS go back

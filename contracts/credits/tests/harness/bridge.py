@@ -169,11 +169,58 @@ def link(b: "Bridge", clock: "Clock", rels, *, vault=DEFAULT_VAULT, cap="10000",
 
 
 def normal(b: "Bridge", clock: "Clock", n: int, prefix="R") -> list:
-    """A contract (fresh, given as b) in Normal with n founders: bootstrap, activateBootstrap, link."""
+    """A contract (fresh, given as b) in Normal with n founders: bootstrap, activateBootstrap, link.
+    The founders are also kept as b.rels, the active relayers admit() uses."""
     rels = make_relayers(n, prefix)
     bootstrap(b, clock, rels)
     link(b, clock, rels)
+    b.rels = list(rels)
     return rels
+
+
+def voter_key(name: str) -> bytes:
+    """A community voter's node wallet (a Credits key), deterministic."""
+    return key(f"voter:{name}")
+
+
+def voters_payloads(entries: dict) -> list:
+    """The voters chunks (§5.8, Decision 10): `chunkIndex|chunkCount|wallet:E,...` of entries
+    (32-byte key -> "1", "0" or "u"), sorted by raw key, 64 per chunk."""
+    ks = sorted(bytes(k) for k in entries)
+    count = max(1, (len(ks) + 63) // 64)
+    return [f"{i}|{count}|" + ",".join(f"{b58(k)}:{entries[k]}" for k in ks[64 * i:64 * i + 64])
+            for i in range(count)]
+
+
+def attest_voters(b: "Bridge", rels, entries: dict, period: int = None) -> list:
+    """Each relayer of rels attests every voters chunk of entries for period (default today);
+    returns the answers of the last relayer."""
+    p = period if period is not None else day_of(b.get("getTime"))
+    out = []
+    for rel in rels:
+        out = [attest(b, rel, p, "voters", c) for c in voters_payloads(entries)]
+    return out
+
+
+def admit(b: "Bridge", clock: "Clock", rel: Relayer) -> None:
+    """Task 10 (F15): rel bonds and applies in Normal; on the next UTC day T active relayers of
+    b.rels attest every open relayer's conditions true; active relayers vote yes until the vote
+    passes (one third of the relayers and of all eligible voters, D19); activate → Active. rel is
+    appended to b.rels."""
+    actives = b.rels
+    apply_relayer(b, rel)
+    clock.advance(days=1)                       # a new UTC day: one conditions payload per relayer per day
+    today = day_of(clock.now)
+    ids = [r["id"] for r in b.getj("getRelayers") if r["status"] in ("Applied", "Active", "Inactive")]
+    t = b.getj("getThresholds")["t"]
+    for a in actives[:t]:
+        attest(b, a, today, "conditions", conditions_payload(ids, {i: "111" for i in ids}, a.id))
+    for a in actives:
+        if b.getj("getApplication", v_long(rel.id))["passes"]:
+            break
+        b.ok(a.node, "voteApplication", v_long(rel.id), v_bool(True))
+    assert b.ok(rel.node, "activate", v_long(rel.id)) == "Active"
+    actives.append(rel)
 
 
 HOUR_MS = 3_600_000

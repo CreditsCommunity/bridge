@@ -195,6 +195,19 @@ final class StateBudgetTest {
             System.arraycopy(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(i)), 0, older, 32 * i, 32);
         }
         reg.olderSetHashes = older;
+        for (int i = 0; i < CsUsdcBridge.MAX_APPLIED; i++) {   // the open applications with full vote data (Task 10)
+            CsUsdcBridge.Relayer r = live[live.length - 1 - i];
+            r.status = CsUsdcBridge.RS_APPLIED;
+            r.voteEnd = T0 + CsUsdcBridge.VOTE_MS;
+            r.passedAt = T0 + 1;
+            r.voted = new byte[CsUsdcBridge.MAX_VOTERS / 8];
+            java.util.Arrays.fill(r.voted, (byte) -1);
+            r.votedRelayerMask = -1L;
+            r.yesRelayerMask = -1L;
+            r.votesYesVoters = 600;
+            r.votesYesRelayers = 64;
+            r.votesNo = 424;
+        }
         Check.eq(CsUsdcBridge.MAX_SIGNER_HISTORY, reg.signerCount());
         Check.eq(churn, reg.nonceFloorCount());
         Check.eq(CsUsdcBridge.MAX_SIGNER_SETS, reg.setCount());
@@ -231,16 +244,20 @@ final class StateBudgetTest {
             subjects[i] = i;
             values[i] = new int[] {i % 2, 1, 0};
         }
-        long[] voters = new long[CsUsdcBridge.MAX_VOTERS];
-        int[][] votes = new int[voters.length][];
-        for (int i = 0; i < voters.length; i++) {
-            voters[i] = i;
-            votes[i] = new int[] {i % 2};
-        }
+        int per = CsUsdcBridge.REPORT_CHUNK;
+        int chunks = CsUsdcBridge.Attest.listChunks(CsUsdcBridge.K_VOTERS);
         for (long day = 50; day < 52; day++) {
             for (int s = 0; s < 64; s++) {
                 a.submitElements(CsUsdcBridge.K_CONDITIONS, day, s, subjects, values);
-                a.submitElements(CsUsdcBridge.K_VOTERS, day, s, voters, votes);
+                for (int c = 0; c < chunks; c++) {          // every voter in its chunk (Task 10)
+                    long[] voters = new long[per];
+                    int[] votes = new int[per];
+                    for (int i = 0; i < per; i++) {
+                        voters[i] = c * per + i;
+                        votes[i] = (c * per + i) % 2;
+                    }
+                    a.submitChunk(CsUsdcBridge.K_VOTERS, day, c, s, voters, votes);
+                }
             }
         }
         String[] kinds = {CsUsdcBridge.K_VAULT, CsUsdcBridge.K_LINK, CsUsdcBridge.K_RESERVE_PAYEES,
@@ -255,6 +272,17 @@ final class StateBudgetTest {
             }
         }
         return a;
+    }
+
+    /** MAX_VOTERS voters, each with a registration time and an accepted eligibility (Task 10). */
+    static CsUsdcBridge.Voters voters() {
+        CsUsdcBridge.Voters v = new CsUsdcBridge.Voters();
+        for (int i = 0; i < CsUsdcBridge.MAX_VOTERS; i++) {
+            int s = v.register(wallet(13, i), T0 + i);
+            v.setEligibility(s, i % 2, 20_000 + i);
+        }
+        Check.eq(CsUsdcBridge.MAX_VOTERS, v.count());
+        return v;
     }
 
     static CsUsdcBridge.Trust trust() {
@@ -308,7 +336,8 @@ final class StateBudgetTest {
         String ledgerName = "Ledger (" + HOLDERS + " holders = MAX_HOLDERS, " + ALLOWANCES + " allowances)";
         String regName = "Registry (64 relayers, " + CsUsdcBridge.MAX_SIGNER_HISTORY + " keys, "
                 + (CsUsdcBridge.MAX_SIGNER_HISTORY - CsUsdcBridge.MAX_RELAYERS - CsUsdcBridge.MAX_SIGNER_SETS + 1)
-                + " nonce floors, 64 sets of 64, " + CsUsdcBridge.MAX_OLD_SET_HASHES + " old set hashes)";
+                + " nonce floors, 64 sets of 64, " + CsUsdcBridge.MAX_OLD_SET_HASHES + " old set hashes, "
+                + CsUsdcBridge.MAX_APPLIED + " applications with vote data)";
         String wdName = "Withdrawals (" + (2 * CsUsdcBridge.WITHDRAWAL_BUCKET - 1) + " records, "
                 + (CsUsdcBridge.ROOT_FOLD - 1) + " bucket roots, " + CsUsdcBridge.MAX_ROOT_FOLDS + " fold roots)";
         String mintName = "Mints (" + CsUsdcBridge.MINT_WINDOW + " pending x 3 hashes, " + CsUsdcBridge.MAX_MINT_RECORDS
@@ -327,6 +356,7 @@ final class StateBudgetTest {
         parts.put("Attest (participation, conditions, voters, exact kinds at bounds)", attest());
         parts.put("Trust (1,024 wallets x 30 days)", trust());
         parts.put("Digests (2 snapshots, 2 periods x 64 hashes)", digests());
+        parts.put("Voters (1,024 voters)", voters());
         CsUsdcBridge.Ledger led = (CsUsdcBridge.Ledger) parts.get(ledgerName);
         CsUsdcBridge.Registry reg = (CsUsdcBridge.Registry) parts.get(regName);
         CsUsdcBridge.Withdrawals wd = (CsUsdcBridge.Withdrawals) parts.get(wdName);

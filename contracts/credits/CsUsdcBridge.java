@@ -61,7 +61,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9, M_BURN_FOR_EVM = 10,
             M_APPLY_RELAYER = 11, M_CANCEL_APPLICATION = 12, M_SET_SIGNATURE_URL = 13, M_SET_RELAYER_RETURN = 14,
             M_ROTATE_SIGNER = 15, M_ATTEST = 16, M_ACTIVATE_BOOTSTRAP = 17, M_LEAVE = 18, M_WITHDRAW_BOND = 19,
-            M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22;
+            M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22, M_REGISTER_VOTER = 23,
+            M_VOTE_APPLICATION = 24, M_ACTIVATE = 25;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -101,6 +102,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_NODE_API = 128;           // nodeApi length
     static final long APPLICATION_LOCK_MS = 7L * 24 * 3600 * 1000;   // cancelApplication 7 days after applying
     static final long VOTE_MS = 14L * 24 * 3600 * 1000;              // community vote window (D18)
+    static final long PASSED_RETRY_MS = 90L * 24 * 3600 * 1000;      // activate retries after a passed vote (§5.4)
     static final long DIVERGENT_MEMBER_MS = 7L * 24 * 3600 * 1000;   // Inactive for divergence: a member 7 days (§7.7)
     static final long DAY_MS = 24L * 3600 * 1000;  // attestation periods of conditions and reports: UTC days
     static final int MAX_PAYLOAD = 4096;           // characters (printable ASCII) of an attestation payload (§5.8)
@@ -2543,8 +2545,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long exitNonce = -1L;       // nonce of the first set recorded without it (Decision 14); -1 = none
         long conditionsOkSince;
         long conditionsFailSince;
-        long voteEnd;               // in Normal: appliedAt + 14 days, moved by paused time (Task 10)
-        long passedAt;
+        long voteEnd;               // in Normal: appliedAt + 14 days (or the start of Normal), moved by paused time
+        long passedAt;              // when the community vote passed (0 = not yet; D19, finding 6)
+        byte[] voted;               // 1,024-bit bitmap of the voter slots that voted (finding 10); null = none yet
+        long votedRelayerMask;      // relayer slots that voted: as Active relayers, or as voters holding a slot
+        long yesRelayerMask;        // relayer slots that voted yes as Active relayers (count while Active, D19)
+        int votesYesVoters;         // yes votes of voters: stay counted when the voter loses eligibility (D18)
+        int votesYesRelayers;       // yes votes cast by Active relayers
+        int votesNo;                // no votes (shown; the rule counts yes only, D19)
         String version;             // last version used
         String firstVersion;        // version declared in applyRelayer (Decision 15)
         long slashedAt;
@@ -3536,6 +3544,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final int subjects;
         final int indices;
         long submitted;                 // slots that submitted for this (kind, period)
+        long[] chunkMasks;              // voters: per chunk the slots that submitted it (null for conditions)
         final long[] cells;             // [2 * (subject * indices + index)] yes, [+1] no
         final byte[] decided;           // [subject * indices + index]: 0 open, Attest.YES, Attest.NO
 
@@ -3904,12 +3913,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          */
         void submitElements(String kind, long period, int slot, long[] subjects, int[][] values) {
             long bit = bit(slot);
-            int ns = subjects(kind);
-            int ni = indices(kind);
             ElemTally e = elems.get(elemKey(kind, period));
             if (e != null && (e.submitted & bit) != 0) {
                 throw err("limit", "one submission per relayer for " + kind + " " + period);
             }
+            checkElements(kind, subjects, values);
+            e = elemFor(kind, period);
+            e.submitted |= bit;
+            for (int i = 0; i < subjects.length; i++) {
+                for (int k = 0; k < e.indices; k++) {
+                    int cell = (int) subjects[i] * e.indices + k;
+                    if (values[i][k] == 1) {
+                        e.cells[2 * cell] |= bit;
+                    } else if (values[i][k] == 0) {
+                        e.cells[2 * cell + 1] |= bit;
+                    }
+                }
+            }
+        }
+
+        private static void checkElements(String kind, long[] subjects, int[][] values) {
+            int ns = subjects(kind);
+            int ni = indices(kind);
             if (subjects.length != values.length) {
                 throw err("mismatch", "subjects and values differ in length");
             }
@@ -3923,29 +3948,115 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     }
                 }
             }
-            if (e == null) {
-                TreeSet<Long> p = new TreeSet<>();
-                for (ElemTally x : ofKind(elems, kind).values()) {
-                    p.add(x.period);
-                }
-                if (p.size() >= MAX_ATTEST_PERIODS) {
-                    if (period < p.first()) {
-                        throw err("time", "period " + period + " is older than the pending ones");
-                    }
-                    elems.remove(elemKey(kind, p.first()));
-                }
-                e = new ElemTally(kind, period, ns, ni);
-                elems.put(elemKey(kind, period), e);
+        }
+
+        /** The element tally of (kind, period), made when absent (a third period drops the oldest; `time` below both). */
+        private ElemTally elemFor(String kind, long period) {
+            ElemTally e = elems.get(elemKey(kind, period));
+            if (e != null) {
+                return e;
             }
+            TreeSet<Long> p = new TreeSet<>();
+            for (ElemTally x : ofKind(elems, kind).values()) {
+                p.add(x.period);
+            }
+            if (p.size() >= MAX_ATTEST_PERIODS) {
+                if (period < p.first()) {
+                    throw err("time", "period " + period + " is older than the pending ones");
+                }
+                elems.remove(elemKey(kind, p.first()));
+            }
+            e = new ElemTally(kind, period, subjects(kind), indices(kind));
+            elems.put(elemKey(kind, period), e);
+            return e;
+        }
+
+        /** Chunks of a chunked list kind (voters: 1,024 voters, 64 per chunk). */
+        static int listChunks(String kind) {
+            return K_VOTERS.equals(kind) ? MAX_VOTERS / REPORT_CHUNK : 1;
+        }
+
+        /**
+         * A chunk of a chunked list kind (voters, Decision 9): values[i] (1, 0 or -1 for `u`) for
+         * subjects[i] (voter slots), one index each. One submission per slot and (kind, period,
+         * chunk). The same chunk again is a repeat when every value agrees with what slot recorded
+         * (1: its yes bit, 0: its no bit, u: neither): nothing is recorded and true is returned, so
+         * the caller re-evaluates the elements against the T of now (the threshold-drop rule of the
+         * exact kinds, Task 9 fix 1); any other payload is `limit`. A value opposite to the one slot
+         * gave the same subject in another chunk is `mismatch` (a wallet sits in one chunk). Returns
+         * false for a new submission. Changes nothing when it throws.
+         */
+        boolean submitChunk(String kind, long period, int chunk, int slot, long[] subjects, int[] values) {
+            long bit = bit(slot);
+            if (chunk < 0 || chunk >= listChunks(kind)) {
+                throw err("limit", "chunk " + chunk + " of " + kind);
+            }
+            int[][] vs = new int[values.length][];
+            for (int i = 0; i < values.length; i++) {
+                vs[i] = new int[] {values[i]};
+            }
+            checkElements(kind, subjects, vs);
+            if (indices(kind) != 1) {
+                throw err("state", "not a chunked list kind: " + kind);
+            }
+            ElemTally e = elems.get(elemKey(kind, period));
+            if (e != null && e.chunkMasks != null && (e.chunkMasks[chunk] & bit) != 0) {
+                for (int i = 0; i < subjects.length; i++) {
+                    int cell = (int) subjects[i];
+                    boolean yes = (e.cells[2 * cell] & bit) != 0;
+                    boolean no = (e.cells[2 * cell + 1] & bit) != 0;
+                    if (values[i] == 1 ? !yes : values[i] == 0 ? !no : yes || no) {
+                        throw err("limit", "one submission per relayer for " + kind + " " + period + " chunk " + chunk);
+                    }
+                }
+                return true;
+            }
+            for (int i = 0; e != null && i < subjects.length; i++) {
+                int cell = (int) subjects[i];
+                if (values[i] == 1 && (e.cells[2 * cell + 1] & bit) != 0
+                        || values[i] == 0 && (e.cells[2 * cell] & bit) != 0) {
+                    throw err("mismatch", "element " + i + " has the opposite value in another chunk");
+                }
+            }
+            e = elemFor(kind, period);
+            if (e.chunkMasks == null) {
+                e.chunkMasks = new long[listChunks(kind)];
+            }
+            e.chunkMasks[chunk] |= bit;
             e.submitted |= bit;
             for (int i = 0; i < subjects.length; i++) {
-                for (int k = 0; k < ni; k++) {
-                    int cell = (int) subjects[i] * ni + k;
-                    if (values[i][k] == 1) {
-                        e.cells[2 * cell] |= bit;
-                    } else if (values[i][k] == 0) {
-                        e.cells[2 * cell + 1] |= bit;
-                    }
+                int cell = (int) subjects[i];
+                if (values[i] == 1) {
+                    e.cells[2 * cell] |= bit;
+                } else if (values[i] == 0) {
+                    e.cells[2 * cell + 1] |= bit;
+                }
+            }
+            return false;
+        }
+
+        /** The slots that submitted chunk of (kind, period), 0 when none. */
+        long chunkSubmitted(String kind, long period, int chunk) {
+            ElemTally e = elems.get(elemKey(kind, period));
+            return e == null || e.chunkMasks == null || chunk < 0 || chunk >= e.chunkMasks.length ? 0L
+                    : e.chunkMasks[chunk];
+        }
+
+        /**
+         * A subject of a list kind changes hands (voters: a voter slot given to another wallet):
+         * its values and decisions leave every pending period, so nothing said about the previous
+         * holder counts for the new one.
+         */
+        void clearSubject(String kind, int subject) {
+            for (ElemTally e : ofKind(elems, kind).values()) {
+                if (subject < 0 || subject >= e.subjects) {
+                    continue;
+                }
+                for (int k = 0; k < e.indices; k++) {
+                    int cell = subject * e.indices + k;
+                    e.cells[2 * cell] = 0L;
+                    e.cells[2 * cell + 1] = 0L;
+                    e.decided[cell] = 0;
                 }
             }
         }
@@ -4013,6 +4124,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             for (ElemTally e : elems.values()) {
                 e.submitted &= keep;
+                for (int c = 0; e.chunkMasks != null && c < e.chunkMasks.length; c++) {
+                    e.chunkMasks[c] &= keep;
+                }
                 for (int i = 0; i < e.cells.length; i++) {
                     e.cells[i] &= keep;
                 }
@@ -4483,6 +4597,435 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 b[k] = (byte) (e[o + k / 8] >>> (56 - 8 * (k % 8)));
             }
             return Hex.of(b);
+        }
+    }
+
+    // =============================================================================================
+    // Voting: community voters and the admission vote after activation (§5.4, §8.5, D18, D19)
+    // =============================================================================================
+
+    /** One registered voter as a view of its Voters record (getVoter, getVoters). Not state. */
+    static final class Voter {
+        int slot;
+        String wallet;
+        long registeredAt;
+        int eligible;               // 1 true, 0 false, -1 unknown (the last accepted voters value)
+        long lastPositiveDay;       // UTC day of the last accepted positive value, -1 = none
+        long decidedDay;            // UTC day of the last accepted value, -1 = none
+
+        /** getVoters entry (Decision 26): {"slot","wallet","registeredAt","eligible"}. */
+        String json() {
+            return Json.obj().put("slot", slot).put("wallet", wallet).put("registeredAt", registeredAt)
+                    .put("eligible", eligible).end();
+        }
+
+        /** getVoter: the getVoters entry plus "lastPositiveDay". */
+        String jsonFull() {
+            return Json.obj().put("slot", slot).put("wallet", wallet).put("registeredAt", registeredAt)
+                    .put("eligible", eligible).put("lastPositiveDay", lastPositiveDay).end();
+        }
+    }
+
+    /**
+     * Registered community node voters (§5.1 voters, D19, finding 3), compact (D24): one VR-byte
+     * record per voter slot 0-1,023, indexed by slot (key32 ‖ registeredAt ‖ state ‖ lastPositiveDay
+     * (int) ‖ decidedDay (int); state 0 = free slot, 1 unknown, 2 false, 3 true). A slot is stable
+     * while its voter stays registered and is reused after an eviction; the attestation tallies of a
+     * reused slot are cleared by the caller (Attest.clearSubject).
+     *
+     * Eligibility (§5.8 voters): positive at T active relayers, negative at more than half of them;
+     * the latest decided day wins (a late acceptance of an older day changes nothing). A voter is
+     * eligible on a day when its last value is true and was accepted positive in the 90 days before.
+     * A voter accepted false, or without an accepted positive value for 90 days (counted from its
+     * registration when it never had one), is evictable: when all 1,024 slots are taken a
+     * registration evicts the oldest evictable voter (registration time, then slot), and with none
+     * it is refused (`limit`).
+     *
+     * The static methods run the vote on a Relayer record in Normal (voteApplication, activate,
+     * the vote clock); the outer class only adds the lifecycle state and the signer set.
+     */
+    static final class Voters implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int VR = 49;
+        static final byte FREE = 0, UNKNOWN = 1, FALSE = 2, TRUE = 3;
+        static final long STALE_DAYS = 90;
+
+        byte[] recs = Recs.EMPTY;
+        /** The wallet the last register evicted, or null. Not state. */
+        transient String evicted;
+
+        int slots() {
+            return recs.length / VR;
+        }
+
+        private byte state(int s) {
+            return s >= 0 && s < slots() ? recs[s * VR + 40] : FREE;
+        }
+
+        boolean used(int s) {
+            return state(s) != FREE;
+        }
+
+        int count() {
+            int n = 0;
+            for (int s = 0; s < slots(); s++) {
+                n += used(s) ? 1 : 0;
+            }
+            return n;
+        }
+
+        /** The slot of a registered key, or -1. */
+        int findKey(byte[] k) {
+            for (int s = 0; s < slots(); s++) {
+                if (recs[s * VR + 40] != FREE && Recs.cmp(recs, s * VR, k, 32) == 0) {
+                    return s;
+                }
+            }
+            return -1;
+        }
+
+        /** The slot of a registered wallet, or -1 (also for a malformed address). */
+        int find(String wallet) {
+            byte[] k = wallet == null ? null : Addr.keyOrNull(wallet);
+            return k == null ? -1 : findKey(k);
+        }
+
+        long registeredAt(int s) {
+            return Recs.getLong(recs, s * VR + 32);
+        }
+
+        /** 1 true, 0 false, -1 unknown (also for a free slot). */
+        int eligible(int s) {
+            byte st = state(s);
+            return st == TRUE ? 1 : st == FALSE ? 0 : -1;
+        }
+
+        long lastPositiveDay(int s) {
+            return Recs.getInt(recs, s * VR + 41);
+        }
+
+        private long decidedDay(int s) {
+            return Recs.getInt(recs, s * VR + 45);
+        }
+
+        /** Eligible on day: the last accepted value true, accepted positive in the 90 days before. */
+        boolean eligibleOn(int s, long day) {
+            return state(s) == TRUE && day - lastPositiveDay(s) < STALE_DAYS;
+        }
+
+        /** Accepted false, or no accepted positive value for 90 days (from its registration day if never). */
+        boolean evictable(int s, long day) {
+            byte st = state(s);
+            if (st == FREE) {
+                return false;
+            }
+            if (st == FALSE) {
+                return true;
+            }
+            long last = lastPositiveDay(s);
+            return (last < 0 ? registeredAt(s) / DAY_MS : last) + STALE_DAYS <= day;
+        }
+
+        /**
+         * registerVoter (§5.4): the wallet gets the lowest free slot, eligibility unknown; with all
+         * MAX_VOTERS slots taken the oldest evictable voter is evicted (`evicted` names it) and its
+         * slot reused; none → `limit`. A wallet registers once (`state`). Returns the slot.
+         */
+        int register(String w, long now) {
+            byte[] k = Addr.key(w);
+            evicted = null;
+            if (findKey(k) >= 0) {
+                throw err("state", "already a registered voter");
+            }
+            int slot = -1;
+            for (int s = 0; s < slots() && slot < 0; s++) {
+                if (!used(s)) {
+                    slot = s;
+                }
+            }
+            if (slot < 0 && slots() < MAX_VOTERS) {
+                slot = slots();
+                recs = Arrays.copyOf(recs, recs.length + VR);
+            }
+            if (slot < 0) {
+                long day = now / DAY_MS;
+                for (int s = 0; s < slots(); s++) {
+                    if (evictable(s, day) && (slot < 0 || registeredAt(s) < registeredAt(slot))) {
+                        slot = s;
+                    }
+                }
+                if (slot < 0) {
+                    throw err("limit", "all " + MAX_VOTERS + " voter slots are taken by voters not evictable yet");
+                }
+                evicted = Base58.encode(Recs.slice(recs, slot * VR, 32));
+            }
+            int o = slot * VR;
+            System.arraycopy(k, 0, recs, o, 32);
+            Recs.putLong(recs, o + 32, now);
+            recs[o + 40] = UNKNOWN;
+            Recs.putInt(recs, o + 41, -1);
+            Recs.putInt(recs, o + 45, -1);
+            return slot;
+        }
+
+        /** An accepted voters value of day for slot: 1 true, 0 false; a day before the last decided one changes nothing. */
+        void setEligibility(int s, int value, long day) {
+            if (!used(s) || day < decidedDay(s)) {
+                return;
+            }
+            int o = s * VR;
+            recs[o + 40] = value == 1 ? TRUE : FALSE;
+            Recs.putInt(recs, o + 45, (int) day);
+            if (value == 1 && day > lastPositiveDay(s)) {
+                Recs.putInt(recs, o + 41, (int) day);
+            }
+        }
+
+        /** The voter of slot s as a view, or null when the slot is free. */
+        Voter get(int s) {
+            if (!used(s)) {
+                return null;
+            }
+            Voter v = new Voter();
+            v.slot = s;
+            v.wallet = Base58.encode(Recs.slice(recs, s * VR, 32));
+            v.registeredAt = registeredAt(s);
+            v.eligible = eligible(s);
+            v.lastPositiveDay = lastPositiveDay(s);
+            v.decidedDay = decidedDay(s);
+            return v;
+        }
+
+        String json(int s) {
+            Voter v = get(s);
+            return v == null ? "" : v.jsonFull();
+        }
+
+        /** getVoters(from, count): the registered voters with slot ≥ from, by slot, at most count (≤ MAX_LIST). */
+        String list(int from, int count) {
+            StringBuilder sb = new StringBuilder("[");
+            int n = 0;
+            for (int s = Math.max(0, from); s < slots() && n < Math.min(count, MAX_LIST); s++) {
+                if (used(s)) {
+                    sb.append(n++ > 0 ? "," : "").append(get(s).json());
+                }
+            }
+            return sb.append(']').toString();
+        }
+
+        // ---- the vote on an application (static: the record lives in the Registry) --------------
+
+        private static boolean votedSlot(Relayer app, int v) {
+            return app.voted != null && (app.voted[v >> 3] & (1 << (v & 7))) != 0;
+        }
+
+        private static void markSlot(Relayer app, int v) {
+            if (app.voted == null) {
+                app.voted = new byte[MAX_VOTERS / 8];
+            }
+            app.voted[v >> 3] |= (byte) (1 << (v & 7));
+        }
+
+        /** The vote data of an application, dropped once it is decided (Active or Rejected). */
+        static void dropVotes(Relayer app) {
+            app.voted = null;
+            app.votedRelayerMask = 0L;
+            app.yesRelayerMask = 0L;
+        }
+
+        /**
+         * voteApplication (§5.4; the caller checks the lifecycle state): the applicant is Applied
+         * (`state`) and now < voteEnd (`time`); not the applicant's own node wallet (`vote`). An Active
+         * relayer votes as a relayer: its yes counts while it is Active (D19). Anyone else votes as
+         * a registered voter, registered before appliedAt (finding 5c) and eligible now (`vote`): its
+         * yes stays counted if it later loses eligibility (D18). One vote per wallet, final (`vote`):
+         * a wallet that is both a voter and a relayer holding a slot is marked on both sides. When
+         * the vote makes the rule hold, passedAt is recorded (the vote passes as soon as both thirds
+         * hold, D19).
+         */
+        static void vote(Relayer app, Voters vs, Registry reg, String wallet, boolean yes, long now) {
+            if (app == null || app.status != RS_APPLIED) {
+                throw err("state", "not an open application");
+            }
+            if (now >= app.voteEnd) {
+                throw err("time", "the vote ended at " + app.voteEnd);
+            }
+            if (wallet.equals(app.nodeWallet)) {
+                throw err("vote", "no vote on the own application");
+            }
+            Relayer r = reg.byNodeWallet(wallet);
+            long rbit = r != null && r.slot >= 0 ? 1L << r.slot : 0L;
+            int v = vs.find(wallet);
+            if ((app.votedRelayerMask & rbit) != 0 || (v >= 0 && votedSlot(app, v))) {
+                throw err("vote", "one vote per wallet, final");
+            }
+            if (r != null && r.status == RS_ACTIVE) {
+                app.votedRelayerMask |= rbit;
+                if (yes) {
+                    app.yesRelayerMask |= rbit;
+                    app.votesYesRelayers++;
+                }
+            } else {
+                if (v < 0) {
+                    throw err("vote", "not a registered voter nor an active relayer");
+                }
+                if (vs.registeredAt(v) >= app.appliedAt) {
+                    throw err("vote", "voter registered after the application");
+                }
+                if (!vs.eligibleOn(v, now / DAY_MS)) {
+                    throw err("vote", "voter not eligible (voters attestation)");
+                }
+                app.votedRelayerMask |= rbit;
+                if (yes) {
+                    app.votesYesVoters++;
+                }
+            }
+            if (v >= 0) {
+                markSlot(app, v);
+            }
+            if (!yes) {
+                app.votesNo++;
+            }
+            if (app.passedAt == 0L && passes(tally(app, vs, reg, now))) {
+                app.passedAt = now;
+            }
+        }
+
+        /**
+         * {yesRelayers, N, yesTotal, E} of §5.4 activate (D19): N the Active relayers, yesRelayers
+         * their yes votes; E the voters registered before appliedAt and eligible now, together with
+         * the Active relayers, each wallet once; yesTotal the voters' yes votes (kept, D18) plus
+         * yesRelayers (disjoint: a wallet votes once, on one side).
+         */
+        static int[] tally(Relayer app, Voters vs, Registry reg, long now) {
+            long day = now / DAY_MS;
+            long active = reg.activeMask();
+            int n = Long.bitCount(active);
+            int yesRelayers = Long.bitCount(app.yesRelayerMask & active);
+            int e = n;
+            for (int s = 0; s < vs.slots(); s++) {
+                if (vs.eligibleOn(s, day) && vs.registeredAt(s) < app.appliedAt) {
+                    e++;
+                }
+            }
+            for (Relayer r : reg.relayers.values()) {
+                if (r.status == RS_ACTIVE) {
+                    int s = vs.find(r.nodeWallet);
+                    if (s >= 0 && vs.eligibleOn(s, day) && vs.registeredAt(s) < app.appliedAt) {
+                        e--;
+                    }
+                }
+            }
+            return new int[] {yesRelayers, n, app.votesYesVoters + yesRelayers, e};
+        }
+
+        /**
+         * D19: yesRelayers ≥ ceil(N/3) and yesTotal ≥ ceil(E/3), with at least one relayer yes and
+         * one yes in all (so no admission without an Active relayer's yes, I18).
+         */
+        static boolean passes(int[] t) {
+            return t[0] >= Math.max(1, (t[1] + 2) / 3) && t[2] >= Math.max(1, (t[3] + 2) / 3);
+        }
+
+        /**
+         * activate(relayerId) (§5.4, §8.5 step 6; the caller checks Normal and not paused): Applied
+         * (`state`). Not passed: before voteEnd the rule is evaluated (passedAt when it holds, else
+         * `vote`); from voteEnd on the application is Rejected (bond withdrawable 7 days later). Passed:
+         * with the conditions accepted true on today or yesterday (the last decided day all true,
+         * Decision 23) and N < 64 the relayer is Active (the caller records the signer set);
+         * otherwise "passed" and later calls retry until passedAt + 90 days, then Rejected. No cap
+         * check (D20). Returns "Active", "passed" or "Rejected".
+         */
+        static String activate(Relayer app, Voters vs, Registry reg, long now) {
+            if (app == null || app.status != RS_APPLIED) {
+                throw err("state", "not an open application");
+            }
+            if (app.voteEnd == 0L) {                // requirement a: no application stays without a clock
+                app.voteEnd = now + VOTE_MS;
+            }
+            if (app.passedAt == 0L) {
+                if (now >= app.voteEnd) {
+                    reject(app, now);
+                    return "Rejected";
+                }
+                int[] t = tally(app, vs, reg, now);
+                if (!passes(t)) {
+                    throw err("vote", "not passed: relayers " + t[0] + " of " + t[1] + ", in all " + t[2] + " of "
+                            + t[3] + " (one third of each needed)");
+                }
+                app.passedAt = now;
+            }
+            if (now >= app.passedAt + PASSED_RETRY_MS) {
+                reject(app, now);
+                return "Rejected";
+            }
+            long today = now / DAY_MS;
+            boolean fresh = app.conditionsOkSince != 0L && app.conditionsFailSince == 0L
+                    && app.condAcceptedDay >= today - 1;
+            if (!fresh || reg.activeCount() >= MAX_RELAYERS) {
+                return "passed";
+            }
+            app.status = RS_ACTIVE;
+            app.activatedAt = now;
+            app.inactiveReasons = 0;
+            app.inactiveSince = 0L;
+            app.divergentSince = 0L;
+            dropVotes(app);
+            return "Active";
+        }
+
+        /** Rejected: terminal, the slot is free again (cleared when reused, Decision 8); the bond waits 7 days. */
+        static void reject(Relayer app, long now) {
+            app.status = RS_REJECTED;
+            app.rejectedAt = now;
+            app.slot = -1;
+            dropVotes(app);
+        }
+
+        /** Requirement a of Task 10: applicants left Applied by Bootstrap get their 14 days from the start of Normal. */
+        static void openVotes(Registry reg, long now) {
+            for (Relayer r : reg.relayers.values()) {
+                if (r.status == RS_APPLIED && r.voteEnd == 0L) {
+                    r.voteEnd = now + VOTE_MS;
+                }
+            }
+        }
+
+        /**
+         * The vote clock stops while paused (finding 9): at the end of a pause [start, end) every
+         * open application whose vote was still running at start gets voteEnd += end − start (Task
+         * 14 calls it).
+         */
+        static void onUnpause(Registry reg, long start, long end) {
+            if (end <= start) {
+                return;
+            }
+            for (Relayer r : reg.relayers.values()) {
+                if (r.status == RS_APPLIED && r.voteEnd > start) {
+                    r.voteEnd += end - start;
+                }
+            }
+        }
+
+        /** A relayer slot given to a new record (Decision 8): the old holder's votes leave every open application. */
+        static void clearRelayerSlot(Registry reg, int slot) {
+            long keep = ~(1L << slot);
+            for (Relayer r : reg.relayers.values()) {
+                r.votedRelayerMask &= keep;
+                r.yesRelayerMask &= keep;
+            }
+        }
+
+        /** getApplication(id) (Task 10): the vote of a relayer record at now. */
+        static String json(Relayer app, Voters vs, Registry reg, long now) {
+            int[] t = tally(app, vs, reg, now);
+            return Json.obj().put("id", app.id).put("status", Relayer.STATUS[app.status]).put("appliedAt", app.appliedAt)
+                    .put("voteEnd", app.voteEnd).put("passedAt", app.passedAt).put("rejectedAt", app.rejectedAt)
+                    .put("votesYesRelayers", app.votesYesRelayers).put("votesYesVoters", app.votesYesVoters)
+                    .put("votesNo", app.votesNo).put("yesRelayers", t[0]).put("n", t[1]).put("yesTotal", t[2])
+                    .put("e", t[3]).put("needRelayers", Math.max(1, (t[1] + 2) / 3))
+                    .put("needTotal", Math.max(1, (t[3] + 2) / 3)).put("passes", passes(t)).end();
         }
     }
 
@@ -4993,7 +5536,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case M_CANCEL_APPLICATION:      // any state (N5); the 7 days and the status are checked by the method
                 case M_SET_SIGNATURE_URL:       // §5.4 "immediate"; not in §5.12: open like setRelayerReturn
                 case M_ATTEST:                  // every state; kinds and attesters per state checked by attest
+                case M_REGISTER_VOTER:          // §5.12: every state (eligibility from the next voters attestation)
                     return ALL;
+                case M_VOTE_APPLICATION:        // §5.12: Normal, also paused (finding 9: the clock stops); not blocked
+                    return C_NORMAL | C_PAUSED | C_FULL;
+                case M_ACTIVATE:                // §5.12: Normal, not paused, not blocked
+                    return C_NORMAL;
                 case M_PAYABLE_BOND:            // §5.12: Bootstrap and Normal; not paused, not blocked
                 case M_APPLY_RELAYER:
                     return C_BOOTSTRAP | C_NORMAL;
@@ -5073,6 +5621,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Attest attestations = new Attest();
     private final Trust trust = new Trust();
     private final Digests digests = new Digests();
+    private final Voters voters = new Voters();
 
     public CsUsdcBridge() {
         super();
@@ -5214,7 +5763,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return registry.byNodeWallet(wallet) != null;
     }
 
-    /** True while a wallet has a relayer record: its application is pending or accepted. */
+    /**
+     * True while a wallet has a relayer record (the bond-deposit eviction skips it): any status until
+     * the record is compacted, so an application Applied (also passed and waiting for fresh
+     * conditions), Active, Inactive, Exiting or Rejected (bond not yet withdrawn). Such a wallet holds
+     * no bond deposit anyway (payable bond refuses a relayer wallet, applyRelayer consumes the deposit).
+     */
     private boolean hasApplication(String wallet) {
         return registry.byNodeWallet(wallet) != null;
     }
@@ -5501,6 +6055,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         mints.clearSlot(r.slot);
         attestations.clearSlot(r.slot);
         digests.clearSlot(r.slot);
+        Voters.clearRelayerSlot(registry, r.slot);
         if (life.state == ST_NORMAL) {
             r.voteEnd = now + VOTE_MS;
         }
@@ -5622,6 +6177,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         } else if (K_LINK.equals(kind)) {
             repeat[0] = attestations.slotState(K_LINK, period, 0, r.slot) == Attest.SLOT_COUNTED;
             ret = attestLink(r, period, payload, now);
+        } else if (K_VOTERS.equals(kind)) {
+            ret = attestVoters(r, period, payload, today, repeat);
         } else {
             repeat[0] = attestations.slotState(K_VAULT, period, 0, r.slot) == Attest.SLOT_COUNTED;
             ret = attestVault(r, period, payload, now);
@@ -5637,7 +6194,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /**
      * The caller's record if it may attest this kind now (§5.12): in Bootstrap an applicant,
      * conditions and participation; in AwaitingVault an active founder, link only; in Normal an
-     * active relayer, conditions, participation and vault (voters, payees, reservePayees with
+     * active relayer, conditions, participation, vault and voters (payees, reservePayees with
      * their tasks).
      */
     private Relayer attester(String kind) {
@@ -5653,7 +6210,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (life.state == ST_AWAITING) {
             open = K_LINK.equals(kind);
         } else {
-            open = K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind) || (!bootstrap && K_VAULT.equals(kind));
+            open = K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind)
+                    || (!bootstrap && (K_VAULT.equals(kind) || K_VOTERS.equals(kind)));
         }
         if (!open) {
             throw err("state", "kind " + kind + " is not open in this state");
@@ -5870,6 +6428,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         life.applyLink(p, now);
         attestations.removePeriod(K_LINK, 0L);
+        Voters.openVotes(registry, now);    // applicants left Applied by Bootstrap: 14 days from now
         return "accepted";
     }
 
@@ -5903,6 +6462,95 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         t.states[i] = Tally.DONE;
         applyVaultView(v, period, now);
         return "accepted";
+    }
+
+    /**
+     * voters = `chunkIndex|chunkCount|wallet:E,...` (§5.8, Decision 10), period = today or yesterday
+     * (`time`): chunkCount 1-16, chunk i the entries [64i, 64i + 64) of the list sorted by raw key
+     * (64 in every chunk but the last; an empty list is one empty chunk), E `1`, `0` or `u`
+     * (`mismatch` otherwise). Wallets that are not registered voters (a registration the relayer saw
+     * before an eviction, or one the contract has not seen) are skipped. Tallied per element with
+     * the voter slot as subject (Attest.submitChunk; the same chunk again re-evaluates): a value is
+     * decided once, positive at T active relayers, negative at more than half of them, and sets the
+     * voter's eligibility for that day (Voters.setEligibility). Returns "accepted" when every
+     * definite value of the payload is decided, else "pending k" (k: active submitters of the chunk).
+     */
+    private String attestVoters(Relayer me, long period, String payload, long today, boolean[] repeat) {
+        if (period != today && period != today - 1) {
+            throw err("time", "voters are attested for the current or the previous UTC day");
+        }
+        String[] f = payload.split("\\|", -1);
+        if (f.length != 3) {
+            throw err("mismatch", "chunkIndex|chunkCount|wallet:E,...");
+        }
+        long chunk = number(f[0]);
+        long count = number(f[1]);
+        if (count < 1 || count > Attest.listChunks(K_VOTERS) || chunk >= count) {
+            throw err("mismatch", "chunkIndex < chunkCount ≤ " + Attest.listChunks(K_VOTERS));
+        }
+        String[] items = f[2].isEmpty() ? new String[0] : f[2].split(",", -1);
+        int n = items.length;
+        if (n > REPORT_CHUNK || (chunk < count - 1 && n != REPORT_CHUNK) || (n == 0 && count != 1)) {
+            throw err("mismatch", "a chunk holds " + REPORT_CHUNK + " wallets, the last one 0 to " + REPORT_CHUNK);
+        }
+        byte[] keys = new byte[32 * n];
+        int[] vals = new int[n];
+        for (int i = 0; i < n; i++) {
+            String it = items[i];
+            int c = it.length() - 2;
+            if (c < 1 || it.charAt(c) != ':') {
+                throw err("mismatch", "an entry is wallet:E");
+            }
+            byte[] k = Addr.keyOrNull(it.substring(0, c));
+            if (k == null) {
+                throw err("mismatch", "not a canonical Credits address: " + it.substring(0, c));
+            }
+            System.arraycopy(k, 0, keys, 32 * i, 32);
+            char ch = it.charAt(c + 1);
+            if (ch != '1' && ch != '0' && ch != 'u') {
+                throw err("mismatch", "a value is 1, 0 or u");
+            }
+            vals[i] = ch == '1' ? 1 : ch == '0' ? 0 : -1;
+        }
+        if (!Attest.sortedKeys(keys)) {
+            throw err("mismatch", "wallets sorted by key, once each");
+        }
+        int m = 0;
+        long[] subjects = new long[n];
+        int[] values = new int[n];
+        for (int i = 0; i < n; i++) {
+            int s = voters.findKey(Arrays.copyOfRange(keys, 32 * i, 32 * i + 32));
+            if (s >= 0) {
+                subjects[m] = s;
+                values[m++] = vals[i];
+            }
+        }
+        subjects = Arrays.copyOf(subjects, m);
+        values = Arrays.copyOf(values, m);
+        attestations.removeBefore(K_VOTERS, today - 1);
+        repeat[0] = attestations.submitChunk(K_VOTERS, period, (int) chunk, me.slot, subjects, values);
+        int definite = 0;
+        int open = 0;
+        for (int i = 0; i < m; i++) {
+            int s = (int) subjects[i];
+            int d = attestations.decided(K_VOTERS, period, s, 0);
+            if (d == 0) {
+                long[] mk = attestations.masks(K_VOTERS, period, s, 0);
+                d = acceptedPositive(mk[0], -1) ? Attest.YES : acceptedNegative(mk[1], -1) ? Attest.NO : 0;
+                if (d != 0) {
+                    attestations.decide(K_VOTERS, period, s, 0, d);
+                    voters.setEligibility(s, d == Attest.YES ? 1 : 0, period);
+                }
+            }
+            if (values[i] >= 0) {
+                definite++;
+                open += d == 0 ? 1 : 0;
+            }
+        }
+        if (definite > 0 && open == 0) {
+            return "accepted";
+        }
+        return "pending " + Long.bitCount(attestations.chunkSubmitted(K_VOTERS, period, (int) chunk) & attesters());
     }
 
     private static byte[] payloadHash(String payload) {
@@ -6072,6 +6720,51 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         refresh(r, now);
         settleStatuses(0L, now);
         return Relayer.STATUS[r.status];
+    }
+
+    // ---- Community voters and admission (§5.4, §8.5, D18, D19) ------------------------------------
+
+    /**
+     * registerVoter() (§5.4, every state): the caller becomes a community voter with eligibility
+     * unknown until an accepted voters attestation (D19); when all 1,024 slots are taken the oldest
+     * evictable voter (accepted false, or no positive value for 90 days) is evicted, none → `limit`
+     * (finding 3). The slot's pending voters tallies are cleared (they spoke of its previous holder).
+     * Returns the voter slot.
+     */
+    public long registerVoter() {
+        long now = begin(M_REGISTER_VOTER);
+        int slot = voters.register(initiator, now);
+        attestations.clearSubject(K_VOTERS, slot);
+        return slot;
+    }
+
+    /**
+     * voteApplication(relayerId, yes) (§5.4): Normal, also while paused (the clock stops, finding 9);
+     * by an Active relayer or an eligible voter registered before the application, never the
+     * applicant's node wallet; one vote, final (Voters.vote: `vote`, `time`, `state`). The caller's
+     * relayer status is refreshed first, so an Active relayer that should be Inactive votes as a
+     * voter or not at all.
+     */
+    public void voteApplication(long relayerId, boolean yes) {
+        long now = begin(M_VOTE_APPLICATION);
+        refresh(registry.byNodeWallet(initiator), now);
+        Voters.vote(registry.byId(relayerId), voters, registry, initiator, yes, now);
+        settleStatuses(0L, now);
+    }
+
+    /**
+     * activate(relayerId) (§5.4, §8.5 step 6), by anyone, Normal and not paused: Voters.activate.
+     * "Active": the relayer's statuses are settled and a new signer set is recorded when it can be
+     * (Registry.syncSignerSet: at least 2 members, the next nonce, sorted by signer; Decision 14);
+     * "passed": conditions not fresh or N = 64, retry later; "Rejected": the vote did not pass by
+     * voteEnd, or 90 days passed since it did (withdrawBond 7 days later). Not passed yet: `vote`.
+     */
+    public String activate(long relayerId) {
+        long now = begin(M_ACTIVATE);
+        Relayer r = registry.byId(relayerId);
+        String ret = Voters.activate(r, voters, registry, now);
+        settleStatuses("Active".equals(ret) ? 1L << r.slot : 0L, now);
+        return ret;
     }
 
     /**
@@ -6286,6 +6979,34 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * today and yesterday are the accepted values of delegations, trusted and full node as `1`,
      * `0` or `u` (not decided). "" for an unknown id.
      */
+    /** getVoter(wallet): {"slot","wallet","registeredAt","eligible","lastPositiveDay"}, or "" when not registered. */
+    @Getter
+    public String getVoter(String wallet) {
+        Addr.key(wallet);
+        return voters.json(voters.find(wallet));
+    }
+
+    /**
+     * getVoters(from, count) (Decision 26): [{"slot","wallet","registeredAt","eligible"}] of the
+     * registered voters with slot ≥ from, by slot, at most count (≤ 100): the list the relayers
+     * attest (sorted by key in the payload).
+     */
+    @Getter
+    public String getVoters(int from, int count) {
+        return voters.list(from, count);
+    }
+
+    /**
+     * getApplication(id): {"id","status","appliedAt","voteEnd","passedAt","rejectedAt",
+     * "votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers",
+     * "needTotal","passes"}: the community vote of a relayer record evaluated now (D19), or "".
+     */
+    @Getter
+    public String getApplication(long id) {
+        Relayer r = registry.byId(id);
+        return r == null ? "" : Voters.json(r, voters, registry, Math.max(getBlockchainTimeMills(), life.lastTime));
+    }
+
     @Getter
     public String getConditions(long id) {
         Relayer r = registry.byId(id);

@@ -128,3 +128,21 @@ def r1():
     """The node wallet of a would-be relayer (a Credits key)."""
     import bridge as bm
     return bm.key("r1")
+
+
+@pytest.fixture
+def rels3(bridge, clock):
+    """Task 10 (F15): the bridge fixture in Normal with three founders R0-R2 (bridge.rels)."""
+    import bridge as bm
+    return bm.normal(bridge, clock, 3)
+
+
+@pytest.fixture
+def rels7(bridge, clock):
+    """Task 10 (F15): three founders R0-R2 plus R3-R6 admitted by the community vote (admit): seven
+    Active relayers (bridge.rels)."""
+    import bridge as bm
+    bm.normal(bridge, clock, 3)
+    for rel in bm.make_relayers(7)[3:]:
+        bm.admit(bridge, clock, rel)
+    return bridge.rels

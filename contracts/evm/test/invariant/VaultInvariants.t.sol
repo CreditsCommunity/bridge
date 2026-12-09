@@ -14,14 +14,14 @@ abstract contract VaultInvariantsBase is Test {
     UsdcVaultHarness internal vault;
     MockUsdc internal usdc;
 
-    function _endOfLife() internal pure virtual returns (bool);
+    function _mode() internal pure virtual returns (uint8);
 
     function setUp() public {
-        h = new VaultHandler(_endOfLife());
+        h = new VaultHandler(_mode());
         vault = h.v();
         usdc = h.token();
         targetContract(address(h));
-        bytes4[] memory sel = new bytes4[](17);
+        bytes4[] memory sel = new bytes4[](18);
         sel[0] = VaultHandler.deposit.selector;
         sel[1] = VaultHandler.burn.selector;
         sel[2] = VaultHandler.claim.selector;
@@ -39,6 +39,7 @@ abstract contract VaultInvariantsBase is Test {
         sel[14] = VaultHandler.gasParams.selector;
         sel[15] = VaultHandler.migrate.selector;
         sel[16] = VaultHandler.blacklist.selector;
+        sel[17] = VaultHandler.setWhitelist.selector;
         targetSelector(FuzzSelector(address(h), sel));
     }
 
@@ -159,13 +160,13 @@ abstract contract VaultInvariantsBase is Test {
 /// forge-config: default.invariant.fail-on-revert = true
 /// forge-config: ci.invariant.fail-on-revert = true
 contract VaultInvariantsTest is VaultInvariantsBase {
-    function _endOfLife() internal pure override returns (bool) {
-        return false;
+    function _mode() internal pure override returns (uint8) {
+        return 0;
     }
 
     // ------------------------------------------------------------- handler coverage
 
-    bytes32[17] internal ACTIONS = [
+    bytes32[18] internal ACTIONS = [
         bytes32("deposit"),
         "burn",
         "claim",
@@ -182,10 +183,11 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "blockVault",
         "gasParams",
         "migrate",
-        "blacklist"
+        "blacklist",
+        "setWhitelist"
     ];
 
-    bytes32[12] internal EVENTS = [
+    bytes32[15] internal EVENTS = [
         bytes32("claimOutcomePaid"),
         "claimOutcomeQueued",
         "Claimed",
@@ -197,7 +199,10 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         "RefundedOk",
         "RefundedFailed",
         "FounderRemoved",
-        "PauseApplied"
+        "PauseApplied",
+        "queuedFallbackAfter30d",
+        "founderRemovalFinalized",
+        "whitelistFallbackSet"
     ];
 
     mapping(bytes32 => uint256) internal _calls;
@@ -209,25 +214,25 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         return _claimErrs[sel];
     }
 
-    /// @dev Not an invariant: drives 32 sequences (odd ones from the end-of-life start) of 128 pseudo-random handler calls (the campaign's shape), checks
+    /// @dev Not an invariant: drives 32 sequences (start modes 0, 1, 2 in turn: open, end of life with the good target, with the partial target) of 128 pseudo-random handler calls (the campaign's shape), checks
     ///      the invariants after each call, and requires every action and every payout path to have succeeded at
     ///      least once, so that a handler whose calls all fail cannot pass silently. Logs the counts.
     function test_handlerCoverage() public {
         vm.pauseGasMetering(); // 3,072 calls exceed the block gas limit of a test
         for (uint256 run = 0; run < 32; run++) {
-            h = new VaultHandler(run % 2 == 1);
+            h = new VaultHandler(uint8(run % 3));
             vault = h.v();
             usdc = h.token();
             for (uint256 i = 0; i < 128; i++) {
                 uint256 s = uint256(keccak256(abi.encode(run, i)));
-                _drive(s % 17, uint256(keccak256(abi.encode(s, 1))), uint256(keccak256(abi.encode(s, 2))));
+                _drive(s % 18, uint256(keccak256(abi.encode(s, 1))), uint256(keccak256(abi.encode(s, 2))));
                 _checkAll();
             }
-            for (uint256 k = 0; k < 17; k++) {
+            for (uint256 k = 0; k < 18; k++) {
                 _calls[ACTIONS[k]] += h.calls(ACTIONS[k]);
                 _oks[ACTIONS[k]] += h.oks(ACTIONS[k]);
             }
-            for (uint256 k = 0; k < 12; k++) {
+            for (uint256 k = 0; k < 15; k++) {
                 _events[EVENTS[k]] += h.events_(EVENTS[k]);
             }
             _events["claimNothingBurned"] += h.events_("claimNothingBurned");
@@ -239,7 +244,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
             ] += h.claimErrors(IUsdcVault.InsufficientUserFunds.selector);
         }
         console.log("action          calls  ok");
-        for (uint256 k = 0; k < 17; k++) {
+        for (uint256 k = 0; k < 18; k++) {
             console.log(
                 string.concat(
                     _name(ACTIONS[k]), " ", vm.toString(_calls[ACTIONS[k]]), " ", vm.toString(_oks[ACTIONS[k]])
@@ -258,7 +263,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
             _errs(IUsdcVault.InsufficientUserFunds.selector)
         );
         console.log("events / outcomes");
-        for (uint256 k = 0; k < 12; k++) {
+        for (uint256 k = 0; k < 15; k++) {
             console.log(string.concat(_name(EVENTS[k]), " ", vm.toString(_events[EVENTS[k]])));
             assertGt(_events[EVENTS[k]], 0, _name(EVENTS[k]));
         }
@@ -266,7 +271,7 @@ contract VaultInvariantsTest is VaultInvariantsBase {
 
     function _drive(uint256 k, uint256 a, uint256 b) internal {
         if (k == 0) h.deposit(a, b);
-        else if (k == 1) h.burn(a, b % 3 == 0);
+        else if (k == 1) h.burn(a, b % 2 == 0);
         else if (k == 2) h.claim(a, b, b % 3 != 0);
         else if (k == 3) h.executeQueued(a);
         else if (k == 4) h.warp(a);
@@ -281,7 +286,8 @@ contract VaultInvariantsTest is VaultInvariantsBase {
         else if (k == 13) h.blockVault(a);
         else if (k == 14) h.gasParams(a);
         else if (k == 15) h.migrate(a);
-        else h.blacklist(a);
+        else if (k == 16) h.blacklist(a);
+        else h.setWhitelist(a);
     }
 
     function _name(bytes32 b) internal pure returns (string memory) {
@@ -301,7 +307,17 @@ contract VaultInvariantsTest is VaultInvariantsBase {
 /// forge-config: default.invariant.fail-on-revert = true
 /// forge-config: ci.invariant.fail-on-revert = true
 contract VaultEndOfLifeInvariantsTest is VaultInvariantsBase {
-    function _endOfLife() internal pure override returns (bool) {
-        return true;
+    function _mode() internal pure override returns (uint8) {
+        return 1;
+    }
+}
+
+/// @notice Campaign from the end of life with a partially pulling target: direct kind 1 claims to the target fail
+///         and are queued, queued retries fail, and after 30 days from enqueue the entry pays its fallback.
+/// forge-config: default.invariant.fail-on-revert = true
+/// forge-config: ci.invariant.fail-on-revert = true
+contract VaultEndOfLifePartialTargetInvariantsTest is VaultInvariantsBase {
+    function _mode() internal pure override returns (uint8) {
+        return 2;
     }
 }

@@ -14,6 +14,7 @@ import {
     FounderRemoval,
     Pause,
     Unpause,
+    Whitelist,
     Block,
     Migration,
     GasParams,
@@ -45,6 +46,8 @@ contract VaultHandler is VaultTestBase {
         address claimTo; // `to` of the accepted claim (kind 1: the target or another contract)
         bool submitted; // accepted by `claim` (paid or queued)
         bool paid;
+        uint256 acceptedAt; // ghost time of acceptance (= the vault's `firstSeen`)
+        bool toEffectiveTarget; // kind 1: `to` was the registered target, already effective, at acceptance
     }
 
     W[] internal _ws;
@@ -90,10 +93,22 @@ contract VaultHandler is VaultTestBase {
 
     // refund context, set by `refundedUpdate` before its call
     address internal _ctxSender;
-    bool internal _ctxEligible;
-    uint256 internal _ctxMaxPerTx;
-    uint256 internal _ctxPerHour;
-    uint256 internal _ctxWindow;
+    bool internal _ctxEligible; // from the handler's own model, never from the vault's views
+    bool internal _ctxCallOk; // the refunded call succeeded
+    uint256 internal _ctxRefunds; // Refunded events seen in this step
+    uint256 internal _ctxRefundedOk; // POL refunded (ok) in this step
+    uint64 internal _ctxQueuedPaidId; // withdrawal id + 1 of the last QueuedClaimPaid in this step
+
+    // independent refund model (I20): current set, submitters, gas params and the hourly bucket
+    mapping(uint256 => bool) internal _inSet; // relayer r => its node wallet is in the current set
+    address[11] internal _walletOf; // r => Polygon wallet evmWalletOfR(r)
+    mapping(address => address) internal _subOwner; // submitter account => wallet that registered it
+    mapping(address => address) internal _subOfWallet; // wallet => its current submitter
+    uint256 internal _gMaxPerTx = 0.5 ether;
+    uint256 internal _gPerHour = 2.5 ether;
+    uint256 internal _gRefundHour; // now_ / 1 hours of `_gRefundInHour`
+    uint256 internal _gRefundInHour;
+    address internal _stranger;
     bool internal _ctxPaused;
     bool internal _ctxFull;
 
@@ -103,9 +118,11 @@ contract VaultHandler is VaultTestBase {
     mapping(bytes32 => uint256) public events_;
     mapping(bytes4 => uint256) public claimErrors; // revert selector of refused claims
 
-    /// @param endOfLife start blocked, with deposits made and the well-behaved successor registered (effective
-    ///        after 7 days), so that a sequence reaches migration payouts to the target.
-    constructor(bool endOfLife) {
+    /// @param mode 0: open vault. 1 and 2: end of life, i.e. blocked with deposits made and a migration target
+    ///        registered (effective after 7 days): the well-behaved successor (1), so that sequences reach payouts
+    ///        to the target, or the partially pulling one (2), so that direct kind 1 claims to the target fail, are
+    ///        queued, and reach the 30-day fallback (MIGRATION_FALLBACK).
+    constructor(uint8 mode) {
         vm.warp(T0);
         now_ = T0;
         _setupSeven(); // founders R1..R3, signers R1..R7, cap 10,000, dailyCap 2,000
@@ -117,7 +134,12 @@ contract VaultHandler is VaultTestBase {
         }
         for (uint256 r = 1; r <= 7; r++) {
             everInSet[nodeWalletOfR(r)] = true;
+            _inSet[r] = true;
         }
+        for (uint256 r = 1; r <= NR; r++) {
+            _walletOf[r] = evmWalletOfR(r);
+        }
+        _stranger = makeAddr("stranger");
         for (uint256 i = 0; i < 4; i++) {
             _users[i] = makeAddr(string.concat("user", vm.toString(i)));
             _isUser[_users[i]] = true;
@@ -130,7 +152,7 @@ contract VaultHandler is VaultTestBase {
         vm.deal(address(vault), POOL0);
         vault.h_setGasPool(POOL0);
         ghostPolIn = POOL0;
-        if (endOfLife) {
+        if (mode != 0) {
             for (uint256 i = 0; i < 4; i++) {
                 uint256 fee = vault.currentGasFee();
                 _deposit(_users[i], 2_000 * USDC);
@@ -140,7 +162,7 @@ contract VaultHandler is VaultTestBase {
             }
             Block memory b = Block(1);
             vault.permanentBlock(b, _sigsBy(VaultHashes.hash(b), _pick(0, vault.threshold(), true)));
-            Migration memory m = Migration(1, address(good));
+            Migration memory m = Migration(1, mode == 2 ? address(partialTarget) : address(good));
             vault.setMigration(m, _sigsBy(VaultHashes.hash(m), _pick(0, vault.threshold(), true)));
         }
         appliedCap = vault.cap();
@@ -178,8 +200,13 @@ contract VaultHandler is VaultTestBase {
         _ctxPaused = vault.paused();
         _ctxFull = vault.isFullyPaused();
         _ctxSender = address(0);
+        _ctxCallOk = false;
+        _ctxRefunds = 0;
+        _ctxRefundedOk = 0;
+        _ctxQueuedPaidId = 0;
         _;
         _processLogs();
+        _checkRefundExpected();
         _checkCaps();
     }
 
@@ -237,7 +264,7 @@ contract VaultHandler is VaultTestBase {
         uint256 amount = _bound(amountSeed, 1, limit);
         modelSupply -= amount;
         unpaidNet += amount;
-        _ws.push(W(amount, kind1 ? 1 : 0, _users[(amountSeed >> 128) % 4], address(0), false, false));
+        _ws.push(W(amount, kind1 ? 1 : 0, _users[(amountSeed >> 128) % 4], address(0), false, false, 0, false));
         _ok("burn");
     }
 
@@ -281,6 +308,8 @@ contract VaultHandler is VaultTestBase {
             }
             w.submitted = true;
             w.claimTo = c.to;
+            w.acceptedAt = now_;
+            w.toEffectiveTarget = w.kind == 1 && c.to == vault.migrationTarget() && now_ >= vault.migrationTime();
             if (o == IUsdcVault.ClaimOutcome.Queued) events_["claimOutcomeQueued"]++;
             else events_["claimOutcomePaid"]++;
         } catch (bytes memory err) {
@@ -297,7 +326,9 @@ contract VaultHandler is VaultTestBase {
     // ------------------------------------------------------------- time and token
 
     function warp(uint256 secs) external step("warp") {
-        now_ += _bound(secs, 1, 3 days);
+        // 1 in 8 warps of 30 to 31 days, so the 30-day paths (migration fallback, founder removal, whitelist
+        // fallback) are reached; the rest up to 3 days
+        now_ += (secs >> 128) % 8 == 0 ? _bound(secs, 30 days, 31 days) : _bound(secs, 1, 3 days);
         vm.warp(now_);
         _ok("warp");
     }
@@ -489,6 +520,7 @@ contract VaultHandler is VaultTestBase {
         if (mode == 2) {
             try vault.finalizeFounderRemoval(a) {
                 _ok("removeFounder");
+                events_["founderRemovalFinalized"]++;
             } catch {}
             return;
         }
@@ -519,33 +551,32 @@ contract VaultHandler is VaultTestBase {
         if (kind <= 1 || kind == 3) {
             address sub =
                 kind == 3 ? address(refuser) : makeAddr(string.concat("submitter", vm.toString((seed >> 12) % 3)));
-            vm.prank(wallet);
-            try vault.setSubmitter(sub) {} catch {}
+            _setSubmitter(r, wallet, sub);
             sender = sub;
         } else if (kind == 2) {
-            sender = makeAddr("stranger");
+            sender = _stranger;
         }
         (uint256[] memory rs, uint256[] memory pks) = _currentSet();
         SignerSet memory s = _mkSetKeys(pks, rs, _none(), false);
         bytes[] memory sigs = _sigsBy(VaultHashes.hash(s), _pick(seed >> 32, vault.threshold(), true));
         _ctxSender = sender;
-        _ctxEligible = vault.isRefundEligible(sender);
-        _ctxMaxPerTx = vault.maxRefundPerTx();
-        _ctxPerHour = vault.maxRefundPerHour();
-        _ctxWindow = vault.refundedWindow();
+        _ctxEligible = _eligible(sender);
         vm.txGasPrice(_bound(seed >> 16, 1 gwei, 2_000 gwei));
         if (sender == address(refuser)) {
             try refuser.exec(address(vault), abi.encodeCall(vault.updateSigners, (s, sigs))) {
                 _ok("refundedUpdate");
-                _markInSet(s);
+                _ctxCallOk = true;
             } catch {}
         } else {
             vm.prank(sender);
             try vault.updateSigners(s, sigs) {
                 _ok("refundedUpdate");
-                _markInSet(s);
+                _ctxCallOk = true;
             } catch {}
         }
+        // eligibility is judged on the set before the call (the vault refunds at the end of the call, but the set
+        // is the same one again here)
+        if (_ctxCallOk) _markInSet(s);
         vm.txGasPrice(0);
     }
 
@@ -563,6 +594,102 @@ contract VaultHandler is VaultTestBase {
         bytes[] memory sigs = _sigsBy(VaultHashes.hash(g), _pick(seed >> 168, vault.threshold(), true));
         try vault.setGasParams(g, sigs) {
             _ok("gasParams");
+            (_gMaxPerTx, _gPerHour) = (g.maxRefundPerTx, g.maxRefundPerHour);
+        } catch {}
+    }
+
+    /// @dev `wallet` (relayer r's Polygon wallet) registers `sub`. Expected outcome from the model (F6): only the
+    ///      wallet of a node wallet in the current set, `sub` non-zero and not taken by another wallet; on success
+    ///      the wallet's previous submitter is released.
+    function _setSubmitter(uint256 r, address wallet, address sub) internal {
+        address owner = _subOwner[sub];
+        bool expect = _inSet[r] && sub != address(0) && (owner == address(0) || owner == wallet);
+        vm.prank(wallet);
+        bool ok;
+        try vault.setSubmitter(sub) {
+            ok = true;
+        } catch {}
+        if (ok != expect) {
+            violationRefund = true;
+            _violate("setSubmitter outcome differs from the model");
+        }
+        if (ok) {
+            delete _subOwner[_subOfWallet[wallet]];
+            _subOwner[sub] = wallet;
+            _subOfWallet[wallet] = sub;
+        }
+    }
+
+    /// @dev Refund eligibility from the handler's own model: the Polygon wallet of a relayer whose node wallet is
+    ///      in the current set, or the submitter such a wallet registered.
+    function _eligible(address a) internal view returns (bool) {
+        for (uint256 r = 1; r <= NR; r++) {
+            if (_inSet[r] && (a == _walletOf[r] || _subOwner[a] == _walletOf[r])) return true;
+        }
+        return false;
+    }
+
+    /// @dev After a successful refunded call: an eligible sender, with POL in the pool (ghost: POL in − refunds),
+    ///      room in the hourly bucket and a non-zero gas price, must have been refunded; anyone else never.
+    function _checkRefundExpected() internal {
+        if (_ctxSender == address(0)) {
+            if (_ctxRefunds != 0) {
+                violationRefund = true;
+                _violate("refund outside a refunded call of an eligible sender");
+            }
+            return;
+        }
+        // pool and hourly bucket as they were before this step's refund
+        uint256 hour = now_ / 1 hours;
+        uint256 used = (hour == _gRefundHour ? _gRefundInHour : 0) - _ctxRefundedOk;
+        uint256 poolBefore = ghostPolIn - (ghostRefunded - _ctxRefundedOk);
+        bool expect = _ctxCallOk && _ctxEligible && poolBefore > 0 && _gPerHour > used && _gMaxPerTx > 0;
+        if (expect != (_ctxRefunds > 0)) {
+            violationRefund = true;
+            _violate(expect ? "eligible sender not refunded" : "non-eligible sender refunded");
+        }
+    }
+
+    /// @notice A whitelist from a subset of the current signers, signed by every founder in the set plus other
+    ///         signers up to a majority of the set: valid in normal mode (founder majority, at once) and in the
+    ///         fallback mode (fewer than 2 founders for 30 days: majority of signers, after 7 days).
+    function setWhitelist(uint256 seed) external step("setWhitelist") {
+        address[] memory cur = vault.signers();
+        uint256 n = cur.length;
+        address[] memory list = new address[](n);
+        uint256 m;
+        for (uint256 i = 0; i < n; i++) {
+            if ((seed >> i) & 1 == 1) list[m++] = cur[i];
+        }
+        if (m == 0) list[m++] = cur[seed % n];
+        for (uint256 i = 1; i < m; i++) {
+            for (uint256 j = i; j > 0 && list[j - 1] > list[j]; j--) {
+                (list[j - 1], list[j]) = (list[j], list[j - 1]);
+            }
+        }
+        assembly {
+            mstore(list, m)
+        }
+        uint256 need = n / 2 + 1;
+        uint256[] memory pks = new uint256[](n);
+        uint256 k;
+        for (uint256 i = 0; i < n; i++) {
+            if (vault.isFounder(cur[i])) pks[k++] = _pkByAddr[cur[i]];
+        }
+        uint256 off = (seed >> 64) % n;
+        for (uint256 i = 0; i < n && k < need; i++) {
+            address a = cur[(i + off) % n];
+            if (!vault.isFounder(a)) pks[k++] = _pkByAddr[a];
+        }
+        assembly {
+            mstore(pks, k)
+        }
+        Whitelist memory w = Whitelist(vault.nonces(IUsdcVault.MsgKind.Whitelist) + 1, list);
+        bytes[] memory sigs = _sigsBy(VaultHashes.hash(w), pks);
+        try vault.setWhitelist(w, sigs) {
+            _ok("setWhitelist");
+            (, uint64 at) = vault.pendingWhitelist();
+            if (at != 0) events_["whitelistFallbackSet"]++;
         } catch {}
     }
 
@@ -607,12 +734,14 @@ contract VaultHandler is VaultTestBase {
                 events_["ClaimQueued"]++;
             } else if (t0 == IUsdcVault.QueuedClaimPaid.selector) {
                 events_["QueuedClaimPaid"]++;
+                _ctxQueuedPaidId = uint64(uint256(l.topics[2])) + 1;
             } else if (t0 == IUsdcVault.QueuedClaimFailed.selector) {
                 events_["QueuedClaimFailed"]++;
             } else if (t0 == IUsdcVault.MigratedToTarget.selector) {
                 events_["MigratedToTarget"]++;
             } else if (t0 == IUsdcVault.MigrationFallbackPaid.selector) {
                 events_["MigrationFallbackPaid"]++;
+                _onFallback(uint64(uint256(l.topics[1])));
             } else if (t0 == IUsdcVault.FounderRemoved.selector) {
                 events_["FounderRemoved"]++;
             } else if (t0 == IUsdcVault.PauseApplied.selector) {
@@ -646,16 +775,42 @@ contract VaultHandler is VaultTestBase {
         }
     }
 
-    /// @dev I20: refunds only to the eligible sender of the call, within the per-tx and per-hour limits in force.
+    /// @dev Counts a fallback payout of a queued kind 1 entry whose `to` was the effective target, paid 30 days
+    ///      or more after it was first seen (MIGRATION_FALLBACK).
+    function _onFallback(uint64 id) internal {
+        if (id >= _ws.length || _ctxQueuedPaidId != id + 1) return;
+        W storage w = _ws[id];
+        if (w.toEffectiveTarget && w.claimTo == vault.migrationTarget() && now_ >= w.acceptedAt + 30 days) {
+            events_["queuedFallbackAfter30d"]++;
+        }
+    }
+
+    /// @dev I20, all from the handler's own model: refunds only to the sender of a refunded call that is eligible
+    ///      (`_eligible`), never to a stranger, each within the `maxRefundPerTx` in force (ghost gas params), and the
+    ///      paid refunds of the fixed hourly bucket `now_ / 1 hours` within `maxRefundPerHour`.
     function _onRefunded(address to, bytes memory data) internal {
         (uint256 amount, bool ok) = abi.decode(data, (uint256, bool));
         events_[ok ? bytes32("RefundedOk") : bytes32("RefundedFailed")]++;
+        _ctxRefunds++;
         if (amount > maxRefundSeen) maxRefundSeen = amount;
-        if (to != _ctxSender || !_ctxEligible || amount > _ctxMaxPerTx || _ctxWindow + amount > _ctxPerHour) {
+        uint256 hour = now_ / 1 hours;
+        if (hour != _gRefundHour) (_gRefundHour, _gRefundInHour) = (hour, 0);
+        if (to == _stranger) {
+            violationRefund = true;
+            _violate("stranger refunded");
+        }
+        if (
+            to != _ctxSender || !_ctxEligible || amount == 0 || amount > _gMaxPerTx
+                || _gRefundInHour + amount > _gPerHour
+        ) {
             violationRefund = true;
             _violate("refund outside the rules");
         }
-        if (ok) ghostRefunded += amount;
+        if (ok) {
+            ghostRefunded += amount;
+            _gRefundInHour += amount;
+            _ctxRefundedOk += amount;
+        }
     }
 
     // ------------------------------------------------------------- signing helpers
@@ -717,8 +872,12 @@ contract VaultHandler is VaultTestBase {
     }
 
     function _markInSet(SignerSet memory s) internal {
+        for (uint256 r = 1; r <= NR; r++) {
+            _inSet[r] = false;
+        }
         for (uint256 i = 0; i < s.nodeWallets.length; i++) {
             everInSet[s.nodeWallets[i]] = true;
+            _inSet[uint256(s.nodeWallets[i]) - 0xC0DE00] = true;
         }
     }
 }

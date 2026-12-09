@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {VaultTestBase} from "./utils/VaultTestBase.sol";
 import {IUsdcVault} from "../src/interfaces/IUsdcVault.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {Claim, VaultHashes} from "../src/lib/VaultTypes.sol";
 
 /// @notice executeQueued (spec 6.3, F10). Setup: `_setupSeven` (cap 10,000, dailyCap 2,000, whitelist R1..R3).
@@ -10,6 +11,7 @@ contract QueueTest is VaultTestBase {
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
     address internal erin = makeAddr("erin");
+    address internal carol = makeAddr("carol"); // a recipient the token refuses in some tests
 
     uint64 internal nextId;
 
@@ -166,11 +168,13 @@ contract QueueTest is VaultTestBase {
         _queued(_nonWl(erin, 2 * USDC)); // index 1, delayed
         assertEq(vault.executeQueued(10), 0);
         assertEq(vault.executeQueued(type(uint256).max), 0); // count > queue length
+        assertEq(vault.windowTotal(), 1_000 * USDC);
         // count 0 with payable entries
         vm.warp(block.timestamp + 24 hours);
         assertEq(vault.executeQueued(0), 0);
         assertEq(vault.queueHead(), 0);
         assertEq(vault.userUsdc(), 4_000 * USDC);
+        assertEq(vault.windowTotal(), 0);
         // all paid
         assertEq(vault.executeQueued(type(uint256).max), 2);
         assertEq(vault.queueHead(), 2);
@@ -180,6 +184,7 @@ contract QueueTest is VaultTestBase {
         assertEq(vault.queueTail(), 2);
         assertEq(usdc.balanceOf(erin), balance);
         assertEq(vault.userUsdc(), 4_000 * USDC - 3 * USDC);
+        assertEq(vault.windowTotal(), 3 * USDC);
     }
 
     function test_ExecuteQueued_revertsWhilePaused() public {
@@ -213,7 +218,8 @@ contract QueueTest is VaultTestBase {
 
     // ----------------------------------------- never blocked by one entry (ruling 1)
 
-    function test_ExecuteQueued_underfundedEntryKeepsPlaceLaterOnesPaid() public {
+    function test_ExecuteQueued_underfundedEntryKeepsPlaceReservesNothing() public {
+        // an entry above userUsdc (I1 already broken) is skipped, keeps its place and reserves nothing
         _setupSeven();
         _deposit(alice, 1_000 * USDC);
         uint256 t = _start();
@@ -223,57 +229,126 @@ contract QueueTest is VaultTestBase {
         _queued(_wl(bob, 400 * USDC)); // index 2
         vault.h_setCaps(10_000 * USDC, 2_000 * USDC);
         vm.warp(t + 24 hours);
-        // index 0 cannot be paid (1,500 > userUsdc) and reserves 1,500; 600 + 1,500 > 2,000; 400 + 1,500 fits
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimPaid(1, 1);
         vm.expectEmit(true, true, false, true);
         emit IUsdcVault.QueuedClaimPaid(2, 2);
-        assertEq(vault.executeQueued(10), 1);
-        assertEq(usdc.balanceOf(bob), 400 * USDC);
-        assertEq(vault.userUsdc(), 600 * USDC);
+        assertEq(vault.executeQueued(10), 2);
+        assertEq(usdc.balanceOf(bob), 1_000 * USDC);
+        assertEq(vault.userUsdc(), 0);
         assertFalse(vault.queued(0).paid);
-        assertFalse(vault.queued(1).paid);
         assertEq(vault.queueHead(), 0);
-        // funded later, the head is paid and keeps its FIFO place before index 1
+        // funded later, the head is paid and the queue clears
         _deposit(alice, 2_000 * USDC);
         vm.warp(t + 48 hours);
         vm.expectEmit(true, true, false, true);
         emit IUsdcVault.QueuedClaimPaid(0, 0);
-        assertEq(vault.executeQueued(10), 1); // then 1,500 + 600 > 2,000: index 1 waits
-        assertEq(usdc.balanceOf(erin), 1_500 * USDC);
-        assertEq(vault.queueHead(), 1);
-        vm.warp(t + 72 hours);
         assertEq(vault.executeQueued(10), 1);
+        assertEq(usdc.balanceOf(erin), 1_500 * USDC);
         assertEq(vault.queueHead(), 3);
-        assertEq(usdc.balanceOf(bob), 1_000 * USDC);
     }
 
-    function test_ExecuteQueued_onlyFirstUnpaidEntryReserves() public {
-        // [1,500 underfunded, 600, 800]: 1,500 reserves; 600 does not fit and does not replace the reserve,
-        // so 800 + 1,500 > 2,000 is not paid either
-        _setupSeven();
-        _deposit(alice, 1_000 * USDC);
-        uint256 t = _start();
-        _queued(_nonWl(erin, 1_500 * USDC)); // index 0, delayed
-        vault.h_setCaps(10_000 * USDC, 50 * USDC);
-        _queued(_wl(bob, 600 * USDC)); // index 1
-        _queued(_wl(bob, 800 * USDC)); // index 2
-        vault.h_setCaps(10_000 * USDC, 2_000 * USDC);
-        vm.warp(t + 24 hours);
-        assertEq(vault.executeQueued(10), 0);
-        assertEq(vault.userUsdc(), 1_000 * USDC);
-    }
-
-    function test_ExecuteQueued_aboveDailyCapEntryNotPaidWhileSomethingReserved() public {
-        // window empty, but an earlier underfunded entry reserves: a later entry above dailyCap waits
+    function test_ExecuteQueued_underfundedEntryAboveDailyCapBlocksNothing() public {
         _setupSeven();
         _deposit(alice, 1_100 * USDC);
         uint256 t = _start();
         _queued(_nonWl(erin, 1_200 * USDC)); // index 0, delayed, more than userUsdc
-        _queued(_nonWl(bob, 1_050 * USDC)); // index 1, delayed
-        vault.h_setCaps(10_000 * USDC, 1_000 * USDC);
+        vault.h_setCaps(10_000 * USDC, 50 * USDC);
+        _queued(_wl(bob, 100 * USDC)); // index 1
+        vault.h_setCaps(10_000 * USDC, 1_000 * USDC); // index 0 is now also above dailyCap
         vm.warp(t + 24 hours);
-        assertEq(vault.windowTotal(), 0);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(usdc.balanceOf(bob), 100 * USDC);
+        assertFalse(vault.queued(0).paid);
+        assertEq(vault.queueHead(), 0);
+        // direct claims are not blocked by it either: 100 + 900 <= 1,000 with nothing reserved
+        _paid(_wl(bob, 900 * USDC));
+        assertEq(usdc.balanceOf(bob), 1_000 * USDC);
+    }
+
+    function test_ExecuteQueued_onlyFirstUnpaidEntryReserves() public {
+        // window 600, [1,500, 50, 100]: 1,500 reserves; 50 does not fit and does not replace the reserve,
+        // so 100 + 1,500 + 600 > 2,000 is not paid either
+        _setupSeven();
+        _deposit(alice, 3_000 * USDC);
+        _paid(_wl(erin, 600 * USDC));
+        _queued(_wl(bob, 1_500 * USDC)); // index 0
+        _queued(_wl(bob, 50 * USDC)); // index 1
+        _queued(_wl(bob, 100 * USDC)); // index 2
         assertEq(vault.executeQueued(10), 0);
-        assertEq(usdc.balanceOf(bob), 0);
+        assertEq(vault.userUsdc(), 2_400 * USDC);
+    }
+
+    // --------------------------------------------- a refused transfer blocks nothing
+
+    function _refuse(address to, uint256 amount) internal {
+        vm.mockCallRevert(address(usdc), abi.encodeCall(IERC20.transfer, (to, amount)), "blacklisted");
+    }
+
+    function test_ExecuteQueued_failedTransferSkippedAndRetried() public {
+        _setupSeven();
+        _deposit(alice, 5_000 * USDC);
+        uint256 t = _start();
+        _paid(_wl(erin, 2_000 * USDC));
+        _queued(_wl(carol, 1_900 * USDC)); // index 0, withdrawal 1
+        _queued(_wl(bob, 100 * USDC)); // index 1, withdrawal 2
+        _queued(_wl(bob, 100 * USDC)); // index 2, withdrawal 3
+        vm.warp(t + 24 hours);
+        _refuse(carol, 1_900 * USDC);
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimFailed(0, 1);
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimPaid(1, 2);
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimPaid(2, 3);
+        // the failed entry reserves nothing: as a reserve, 100 + 1,900 + 100 would not fit
+        assertEq(vault.executeQueued(10), 2);
+        IUsdcVault.QueuedClaim memory q = vault.queued(0);
+        assertFalse(q.paid);
+        assertEq(q.amount, 1_900 * USDC);
+        assertEq(usdc.balanceOf(carol), 0);
+        assertEq(usdc.balanceOf(bob), 200 * USDC);
+        assertEq(vault.userUsdc(), 2_800 * USDC); // only the two paid entries left
+        assertEq(vault.windowTotal(), 200 * USDC); // the failed attempt left no trace in the window
+        assertEq(vault.queueHead(), 0);
+        // the token accepts it again: retried and paid once it fits
+        vm.clearMockedCalls();
+        assertEq(vault.executeQueued(10), 0); // 200 + 1,900 > 2,000
+        assertEq(vault.userUsdc(), 2_800 * USDC);
+        vm.warp(t + 48 hours);
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimPaid(0, 1);
+        assertEq(vault.executeQueued(10), 1);
+        assertEq(usdc.balanceOf(carol), 1_900 * USDC);
+        assertEq(vault.userUsdc(), 900 * USDC);
+        assertEq(vault.windowTotal(), 1_900 * USDC);
+        assertEq(vault.queueHead(), 3);
+    }
+
+    function test_ExecuteQueued_transferReturningFalseCountsAsFailed() public {
+        _setupSeven();
+        _deposit(alice, 1_500 * USDC);
+        uint256 t = _start();
+        _queued(_nonWl(carol, 1_100 * USDC)); // index 0, delayed
+        vm.warp(t + 24 hours);
+        vm.mockCall(address(usdc), abi.encodeCall(IERC20.transfer, (carol, 1_100 * USDC)), abi.encode(false));
+        vm.expectEmit(true, true, false, true);
+        emit IUsdcVault.QueuedClaimFailed(0, 0);
+        assertEq(vault.executeQueued(10), 0);
+        assertFalse(vault.queued(0).paid);
+        assertEq(vault.userUsdc(), 1_500 * USDC);
+        assertEq(vault.windowTotal(), 0);
+    }
+
+    function test_Claim_directClaimStillRevertsOnFailedTransfer() public {
+        _setupSeven();
+        _deposit(alice, 1_000 * USDC);
+        _refuse(carol, 100 * USDC);
+        Claim memory c = _claim(0, carol, 100 * USDC);
+        bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2, 4, 6));
+        vm.expectRevert(bytes("blacklisted"));
+        vault.claim(c, sigs);
+        assertFalse(vault.claimed(0));
     }
 
     function test_ExecuteQueued_aboveDailyCapEntryReservesUntilWindowEmpty() public {

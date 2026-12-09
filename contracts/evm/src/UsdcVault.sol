@@ -303,11 +303,13 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     /// @notice Pays queued claims in FIFO order, examining at most `count` entries from `queueHead` (spec 6.3, F10).
-    ///         Skips paid and locked entries. The first unlocked unpaid entry that is not paid (it does not fit the
-    ///         rolling daily cap, or exceeds `userUsdc`) keeps its place and reserves its amount: a later entry is
-    ///         paid only if `window + amount + reserve <= dailyCap`. An entry above `dailyCap` is paid only when the
-    ///         window is empty and nothing is reserved. One entry never makes the call revert. Then `queueHead`
-    ///         advances over the leading paid entries among those examined.
+    ///         Skips paid and locked entries, and entries above `userUsdc` (invariant I1 already broken: they
+    ///         keep their place and reserve nothing). The first other unlocked unpaid entry that does not fit the
+    ///         rolling daily cap keeps its place and reserves its amount: a later entry is paid only if
+    ///         `window + amount + reserve <= dailyCap`. An entry above `dailyCap` is paid only when the window is
+    ///         empty and nothing is reserved. A refused transfer (e.g. a blacklisted recipient) is undone, emits
+    ///         `QueuedClaimFailed`, reserves nothing and is retried by later calls. One entry never makes the call
+    ///         revert. Then `queueHead` advances over the leading paid entries among those examined.
     function executeQueued(uint256 count) external nonReentrant returns (uint256 paid) {
         _applyPending();
         if (paused) revert VaultPaused();
@@ -321,18 +323,20 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             QueuedClaim storage q = _queue[i];
             if (q.paid || q.unlockTime > block.timestamp) continue;
             uint256 amount = q.amount;
+            if (amount > userUsdc) continue;
             bool fits = amount <= dailyCap ? window + amount + reserve <= dailyCap : window == 0 && reserve == 0;
-            if (fits && amount <= userUsdc) {
-                q.paid = true;
-                window += amount;
-                paid++;
-                emit QueuedClaimPaid(i, q.withdrawalId);
-                _pay(q);
+            if (fits) {
+                if (_tryPayQueued(i, q)) {
+                    window += amount;
+                    paid++;
+                }
             } else if (!reserved) {
                 reserve = amount;
                 reserved = true;
             }
         }
+        // Written after the transfers above; safe because every function that reads or moves the queue or
+        // USDC is nonReentrant, and the token is native USDC.
         while (head < end && _queue[head].paid) head++;
         if (head != queueHead) queueHead = head;
     }
@@ -360,6 +364,29 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         usdc.safeTransfer(q.to, q.amount);
     }
 
+    /// @dev Pays a queued entry without reverting on a refused transfer: effects first, then the transfer; on
+    ///      failure the effects are undone exactly and `QueuedClaimFailed` is emitted.
+    function _tryPayQueued(uint256 index, QueuedClaim storage q) internal returns (bool ok) {
+        uint256 amount = q.amount;
+        address to = q.to;
+        q.paid = true;
+        userUsdc -= amount;
+        _window.add(block.timestamp, amount);
+        (bool success, bytes memory ret) = address(usdc).call(abi.encodeCall(IERC20.transfer, (to, amount)));
+        // as OZ 5.2 trySafeTransfer: no return data only from a contract, else a single word equal to 1
+        ok = success
+            && (ret.length == 0 ? address(usdc).code.length > 0 : ret.length >= 32 && abi.decode(ret, (uint256)) == 1);
+        if (ok) {
+            emit QueuedClaimPaid(index, q.withdrawalId);
+            emit Claimed(q.withdrawalId, q.kind, to, amount);
+        } else {
+            q.paid = false;
+            userUsdc += amount;
+            _window.sub(block.timestamp, amount);
+            emit QueuedClaimFailed(index, q.withdrawalId);
+        }
+    }
+
     function _enqueue(Claim calldata c, bool delayed) internal {
         uint256 index = queueTail++;
         uint64 unlockTime = uint64(delayed ? block.timestamp + CLAIM_DELAY : block.timestamp);
@@ -378,13 +405,15 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         emit ClaimQueued(c.withdrawalId, index, unlockTime, delayed);
     }
 
-    /// @dev Amount of the oldest unlocked unpaid queued claim among the first RESERVE_SCAN from the head, else 0 (F10).
+    /// @dev Amount of the oldest unlocked unpaid queued claim within `userUsdc` among the first RESERVE_SCAN from the
+    ///      head, else 0 (F10).
     function _reservedHead() internal view returns (uint256) {
         uint256 end = queueHead + RESERVE_SCAN;
         if (end > queueTail) end = queueTail;
         for (uint256 i = queueHead; i < end; i++) {
             QueuedClaim storage q = _queue[i];
-            if (!q.paid && q.unlockTime <= block.timestamp) return q.amount;
+            // an entry above userUsdc (I1 already broken) reserves nothing, as in executeQueued
+            if (!q.paid && q.unlockTime <= block.timestamp && q.amount <= userUsdc) return q.amount;
         }
         return 0;
     }

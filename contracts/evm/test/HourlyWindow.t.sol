@@ -13,6 +13,10 @@ contract HourlyWindowHolder {
         w.add(nowTs, amount);
     }
 
+    function sub(uint256 nowTs, uint256 amount) external {
+        w.sub(nowTs, amount);
+    }
+
     function total(uint256 nowTs) external view returns (uint256) {
         return w.total(nowTs);
     }
@@ -24,6 +28,19 @@ contract HourlyWindowTest is Test {
 
     function setUp() public {
         h = new HourlyWindowHolder();
+    }
+
+    function test_Window_subUndoesAddInTheSameHour() public {
+        h.add(T0 - 1 hours, 7);
+        h.add(T0, 5);
+        h.sub(T0 + 30 minutes, 5);
+        assertEq(h.total(T0 + 30 minutes), 7);
+        vm.expectRevert(HourlyWindow.WindowUnderflow.selector);
+        h.sub(T0, 1); // the bucket of this hour is empty
+        vm.expectRevert(HourlyWindow.WindowUnderflow.selector);
+        h.sub(T0 + 1 hours, 1); // nothing added in this hour
+        vm.expectRevert(HourlyWindow.WindowUnderflow.selector);
+        h.sub(T0 + 24 hours - 1 hours, 7); // same slot as T0 - 1h, a day later: stale bucket
     }
 
     function test_Window_countsLast24Hours() public {

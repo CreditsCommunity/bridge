@@ -7,6 +7,7 @@ library HourlyWindow {
     uint256 internal constant HOURS = 24;
 
     error WindowOverflow();
+    error WindowUnderflow();
 
     struct Bucket {
         uint64 hour;
@@ -33,5 +34,13 @@ library HourlyWindow {
         if (next > type(uint192).max) revert WindowOverflow();
         bk.hour = uint64(nowHour);
         bk.amount = uint192(next);
+    }
+
+    /// @dev Undoes an `add` of `amount` made in the same hour (a failed payment attempt).
+    function sub(Window storage w, uint256 nowTs, uint256 amount) internal {
+        uint256 nowHour = nowTs / 1 hours;
+        Bucket storage bk = w.b[nowHour % HOURS];
+        if (bk.hour != nowHour || bk.amount < amount) revert WindowUnderflow();
+        bk.amount = uint192(bk.amount - amount);
     }
 }

@@ -1,0 +1,77 @@
+name: State size probe
+
+# How the time of one contract call grows with the serialized state size (0.25 to 8 MB), on the
+# official 1518 and the community executor. Results: artifact state-size-<run id> (state-size-*.csv, .md).
+
+on:
+  push:
+    paths:
+      - 'probes/state-size/**'
+      - '.github/workflows/state-size.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: state-size-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_REF: community-v4.2.532-community.16
+
+jobs:
+  state-size:
+    name: State size vs call time (official 1518 and community)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors (official 1518 and community)
+        uses: ./.github/actions/credits-executors
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages pytest thriftpy2 base58
+
+      - name: Compile check against the API stubs
+        run: |
+          mkdir -p "$RUNNER_TEMP/ss-classes"
+          javac --release 11 -Xlint:-options -d "$RUNNER_TEMP/ss-classes" \
+            $(find contracts/credits/tests/stubs -name '*.java') probes/state-size/StateSizeProbe.java
+
+      - name: Probe on the official executor
+        run: |
+          python3 -m pytest probes/state-size -q -s -p no:cacheprovider --node node \
+            --jar "$OFFICIAL_JAR" --jdk "$PROBE_JDK" --executor official --trace-dir out-official
+
+      - name: Probe on the community executor
+        if: success() || failure()
+        run: |
+          python3 -m pytest probes/state-size -q -s -p no:cacheprovider --node node \
+            --jar "$COMMUNITY_JAR" --jdk "$PROBE_JDK" --executor community --trace-dir out-community
+
+      - name: Summary
+        if: always()
+        run: cat out-*/state-size-*.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: state-size-${{ github.run_id }}
+          path: |
+            out-*/state-size-*.csv
+            out-*/state-size-*.md
+            out-*/harness-run/executor/executor.log
+          if-no-files-found: ignore

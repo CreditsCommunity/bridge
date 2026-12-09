@@ -4,3 +4,4 @@ broadcast/
 .env
 *.key
 /lib/
+deploy/dryrun-*.json

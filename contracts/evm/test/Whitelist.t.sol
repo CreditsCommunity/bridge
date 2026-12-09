@@ -102,6 +102,18 @@ contract WhitelistTest is VaultTestBase {
         assertTrue(vault.isWhitelisted(keyOf(5)));
     }
 
+    function test_Whitelist_pendingAppliedByUpdateSigners() public {
+        _setupSeven();
+        _setSigners(_r(1, 4, 5, 6, 7), _r(1, 2, 3, 4), _none(), false);
+        vm.warp(vault.foundersBelowTwoSince() + 30 days);
+        _set(1, _list(_r(5, 6)), _r(4, 5, 6));
+        vm.warp(block.timestamp + 7 days);
+        assertFalse(vault.isWhitelisted(keyOf(5)));
+        _setSigners(_r(1, 4, 5, 6, 7, 2), _r(4, 5, 6), _none(), false);
+        assertTrue(vault.isWhitelisted(keyOf(5)));
+        assertFalse(vault.isWhitelisted(keyOf(4)));
+    }
+
     function test_Whitelist_revertsUnsortedOrTooLong() public {
         _setupSeven();
         bytes[] memory none = new bytes[](0);

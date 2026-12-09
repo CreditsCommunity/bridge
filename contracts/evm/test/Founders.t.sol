@@ -66,7 +66,7 @@ contract FoundersTest is VaultTestBase {
         _remove(1, 1, _r(4, 5, 6, 7));
         vm.expectEmit(true, false, false, false);
         emit IUsdcVault.FounderRemovalCancelled(keyOf(1));
-        _cancel(2, 1, _r(2, 3));
+        _cancel(1, 1, _r(2, 3));
         assertEq(vault.pendingFounderRemoval(keyOf(1)), 0);
         assertTrue(vault.isFounder(keyOf(1)));
         vm.warp(block.timestamp + 31 days);
@@ -77,7 +77,7 @@ contract FoundersTest is VaultTestBase {
     function test_FounderRemoval_cancelNeedsFounderSigs() public {
         _setupSeven();
         _remove(1, 1, _r(4, 5, 6, 7));
-        FounderRemovalCancel memory m = FounderRemovalCancel(2, keyOf(1));
+        FounderRemovalCancel memory m = FounderRemovalCancel(1, keyOf(1));
         bytes[] memory sigs = _sigs(VaultHashes.hash(m), _r(4, 5, 6, 7));
         vm.expectRevert(abi.encodeWithSelector(IUsdcVault.NotEnoughSignatures.selector, 0, 2));
         vault.cancelFounderRemoval(m, sigs);
@@ -116,17 +116,22 @@ contract FoundersTest is VaultTestBase {
         vault.requestFounderRemoval(m, sigs);
     }
 
-    function test_FounderRemoval_selfAndThresholdShareNonce() public {
+    function test_FounderRemoval_cancelHasOwnNonce() public {
         _setupSeven();
-        assertEq(vault.nonces(IUsdcVault.MsgKind.FounderRemoval), 0);
+        IUsdcVault.MsgKind rk = IUsdcVault.MsgKind.FounderRemoval;
+        IUsdcVault.MsgKind ck = IUsdcVault.MsgKind.FounderRemovalCancel;
         _remove(1, 1, _r(4, 5, 6, 7));
-        assertEq(vault.nonces(IUsdcVault.MsgKind.FounderRemoval), 1);
-        _cancel(2, 1, _r(2, 3));
-        assertEq(vault.nonces(IUsdcVault.MsgKind.FounderRemoval), 2);
-        _remove(3, 2, _r(2));
-        assertEq(vault.nonces(IUsdcVault.MsgKind.FounderRemoval), 3);
+        assertEq(vault.nonces(rk), 1);
+        assertEq(vault.nonces(ck), 0);
+        // a cancel signed at the cancel counter (1) is not invalidated by the request at removal nonce 1
+        _cancel(1, 1, _r(2, 3));
+        assertEq(vault.nonces(rk), 1);
+        assertEq(vault.nonces(ck), 1);
+        _remove(2, 2, _r(2));
+        assertEq(vault.nonces(rk), 2);
+        assertEq(vault.nonces(ck), 1);
 
-        FounderRemoval memory m = FounderRemoval(3, keyOf(3));
+        FounderRemoval memory m = FounderRemoval(2, keyOf(3));
         bytes[] memory sigs = _sigs(VaultHashes.hash(m), _r(3));
         vm.expectRevert(IUsdcVault.BadNonce.selector);
         vault.requestFounderRemoval(m, sigs);

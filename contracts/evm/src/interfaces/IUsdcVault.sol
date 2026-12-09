@@ -11,7 +11,7 @@ interface IUsdcVault {
     event FounderRemoved(address indexed founder);
     event WhitelistSet(uint64 indexed nonce, uint64 effectiveAt);
 
-    /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemoval` is shared with its cancel.
+    /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemovalCancel` has its own counter so a removal request cannot front-run a cancel.
     enum MsgKind {
         FounderRemoval,
         Whitelist,
@@ -20,7 +20,8 @@ interface IUsdcVault {
         Block,
         Migration,
         GasParams,
-        MinDeposit
+        MinDeposit,
+        FounderRemovalCancel
     }
 
     error BadSignature(uint256 index);

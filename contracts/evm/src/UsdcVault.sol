@@ -239,6 +239,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     // ------------------------------------------------------- signer updates
 
     function updateSigners(SignerSet calldata s, bytes[] calldata sigs) external nonReentrant {
+        _applyPending();
         if (s.nonce != signerNonce + 1) revert BadNonce();
         _validateSet(s);
         _verifySigs(VaultHashes.hash(s), sigs, threshold());
@@ -348,7 +349,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     /// @notice A majority of the founders in the set cancels a pending threshold removal.
     function cancelFounderRemoval(FounderRemovalCancel calldata c, bytes[] calldata sigs) external nonReentrant {
         _applyPending();
-        _useNonce(MsgKind.FounderRemoval, c.nonce);
+        _useNonce(MsgKind.FounderRemovalCancel, c.nonce);
         if (_pendingRemoval[c.founder] == 0) revert RemovalNotPending();
         uint256 required = foundersInSet / 2 + 1;
         (, uint256 founderSigs) = _verifySigs(VaultHashes.hash(c), sigs, required);
@@ -358,6 +359,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     function finalizeFounderRemoval(address founder) external {
+        _applyPending();
         uint64 at = _pendingRemoval[founder];
         if (at == 0) revert RemovalNotPending();
         if (block.timestamp < at) revert RemovalNotMature();

@@ -2037,6 +2037,25 @@ hand-built transactions. To be designed after the spec is approved:
     current rules are TO VERIFY.
 
   Not part of the bridge contracts and not needed for the prototype; a separate project after it.
+- **Future direction: sharding csUSDC over several Credits contracts** (owner, 2026-12-09), if the
+  number of holders ever approaches what one contract can hold. The limit is the size of one
+  contract's state, which the executor reads and writes whole on every call (measured about 20 ms
+  per MB; D24 sets a 2 MB budget, about 15,000 holders after the compact encodings). Contracts
+  cannot call each other, but relayers can coordinate several identical contracts ("shards"):
+  - each user is assigned to one shard at the first deposit (for example from the address);
+  - the vault on Polygon stays one; each deposit and each withdrawal names its shard;
+  - relayers watch every shard and approve mints and sign claims for each.
+
+  Costs, to be weighed before adopting it:
+  - csUSDC is no longer fungible across shards: a transfer to a user of another shard becomes an
+    internal bridge (burn on one shard, mint on the other after the relayer threshold), slower
+    and relying on the relayers;
+  - the CS ↔ csUSDC order book is split (one book per shard, less depth) or kept on one shard,
+    which other users reach through an internal transfer;
+  - more attestations and fees for relayers.
+
+  Path: the vault's per-user migration (§8.10) can move users to a sharded version without
+  rewriting the existing contracts. Not needed for the prototype or the launch.
 
 ## 15. Review findings and where they are addressed
 

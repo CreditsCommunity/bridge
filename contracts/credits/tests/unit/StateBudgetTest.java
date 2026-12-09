@@ -331,15 +331,77 @@ final class StateBudgetTest {
         String[] kinds = {CsUsdcBridge.K_VAULT, CsUsdcBridge.K_LINK, CsUsdcBridge.K_RESERVE_PAYEES,
             CsUsdcBridge.K_PAYEES};
         for (String kind : kinds) {
+            // payees: chunk = relayer id (Task 15), large ids for the longest keys
+            int base = CsUsdcBridge.K_PAYEES.equals(kind) ? 1_000_000_000 : 0;
             for (long period = 0; period < 2; period++) {
                 for (int chunk = 0; chunk < CsUsdcBridge.Attest.maxChunks(kind); chunk++) {
                     for (int k = 0; k < CsUsdcBridge.MAX_ATTEST_HASHES; k++) {
-                        a.submitExact(kind, period, chunk, AttestTest.h(k + 1), k, all);
+                        a.submitExact(kind, period, base + chunk, AttestTest.h(k + 1), k, all);
                     }
                 }
             }
         }
         return a;
+    }
+
+    /**
+     * Rewards at their bound (Task 15): every slot's counters, 64 payee lists of MAX_PAYEES entries,
+     * MAX_POTS pots, an open close of 64 eligible relayers, large amounts.
+     */
+    static CsUsdcBridge.Rewards rewards() {
+        CsUsdcBridge.Rewards r = new CsUsdcBridge.Rewards();
+        BigDecimal big = new BigDecimal("123456789012.345678");
+        r.buybackFund = big;
+        r.epochFund = big;
+        r.sliceBudget = new BigDecimal("734861839.359200");
+        r.csBought = big;
+        r.carry = big;
+        r.slotCs = big;
+        r.slotSpent = big;
+        r.epochStart = T0;
+        r.epochIndex = 1L << 40;
+        r.lastSlot = T0 / 3_600_000L;
+        r.lastDay = T0 / 86_400_000L;
+        for (int i = 0; i < r.done.length; i++) {
+            r.done[i] = Long.MAX_VALUE / 3 - i;
+            r.expected[i] = Long.MAX_VALUE / 2 - i;
+        }
+        for (int i = 0; i < CsUsdcBridge.MAX_RELAYERS; i++) {
+            r.condDay[i] = r.lastDay;
+            r.repDay[i] = r.lastDay - 1;
+        }
+        int n = CsUsdcBridge.MAX_RELAYERS;
+        int m = CsUsdcBridge.Rewards.MAX_PAYEES;
+        for (int i = 0; i < n; i++) {
+            byte[] list = new byte[m * CsUsdcBridge.Rewards.PAYEE];
+            for (int j = 0; j < m; j++) {
+                System.arraycopy(Keys.key(14, i * 1000 + j), 0, list, j * CsUsdcBridge.Rewards.PAYEE, 32);
+                CsUsdcBridge.Recs.putLong(list, j * CsUsdcBridge.Rewards.PAYEE + 32,
+                        CsUsdcBridge.Rewards.MAX_PAYEE_CS - j);
+            }
+            r.acceptPayees(1_000_000_000L + i, r.epochIndex, list);
+        }
+        int pots = CsUsdcBridge.Rewards.MAX_POTS;
+        r.pots = new byte[pots * CsUsdcBridge.Rewards.POT];
+        for (int i = 0; i < pots; i++) {
+            CsUsdcBridge.Recs.putLong(r.pots, i * CsUsdcBridge.Rewards.POT, 1_000_000_000L + i);
+            System.arraycopy(Keys.key(15, i), 0, r.pots, i * CsUsdcBridge.Rewards.POT + 8, 32);
+            CsUsdcBridge.Recs.putLong(r.pots, i * CsUsdcBridge.Rewards.POT + 40, Long.MAX_VALUE / 7);
+        }
+        CsUsdcBridge.Closing c = new CsUsdcBridge.Closing();
+        c.epoch = r.epochIndex - 1;
+        c.pot = big;
+        c.share = new BigDecimal("1929012328.317901");
+        c.left = big;
+        c.elig = new byte[n * CsUsdcBridge.Closing.REC];
+        for (int i = 0; i < n; i++) {
+            CsUsdcBridge.Recs.putLong(c.elig, i * CsUsdcBridge.Closing.REC, 1_000_000_000L + i);
+            System.arraycopy(Keys.key(16, i), 0, c.elig, i * CsUsdcBridge.Closing.REC + 8, 32);
+        }
+        c.next = n - 1;
+        c.step = m - 1;
+        r.closing = c;
+        return r;
     }
 
     /** MAX_VOTERS voters, each with a registration time and an accepted eligibility (Task 10). */
@@ -430,6 +492,8 @@ final class StateBudgetTest {
                 + (CsUsdcBridge.ROOT_FOLD - 1) + " bucket roots, " + CsUsdcBridge.MAX_ROOT_FOLDS + " fold roots)";
         String mintName = "Mints (" + CsUsdcBridge.MINT_WINDOW + " pending x 3 hashes, " + CsUsdcBridge.MAX_MINT_RECORDS
                 + " records x 3)";
+        String rewardsName = "Rewards (64 x " + CsUsdcBridge.Rewards.MAX_PAYEES + " payees, "
+                + CsUsdcBridge.Rewards.MAX_POTS + " pots, a close of 64, Task 15)";
         Map<String, Object> parts = new LinkedHashMap<>();
         parts.put("Life (link, vaultView, 16 versions)", life());
         parts.put("Params", CsUsdcBridge.Params.initial());
@@ -438,7 +502,7 @@ final class StateBudgetTest {
         parts.put("CsBook (64 bond deposits, " + CLAIMABLE + " claimable, " + RETURN_ADDRESSES + " return addresses)",
                 csBook());
         parts.put(mintName, mints());
-        parts.put("Rewards", new CsUsdcBridge.Rewards());
+        parts.put(rewardsName, rewards());
         parts.put("Band (8 days of volumes, Task 13)", band());
         parts.put("Book (" + CsUsdcBridge.MAX_SIDE_ORDERS + " open + " + (CsUsdcBridge.MAX_BOOK_RECORDS
                 - CsUsdcBridge.MAX_SIDE_ORDERS) + " closed bids, all with filled CS)", book());
@@ -457,6 +521,9 @@ final class StateBudgetTest {
                 + ser(reg.byEvmWallet) + ", signerHistory " + ser(reg.signerHistory) + ", nonceFloor "
                 + ser(reg.nonceFloor) + ", sets " + ser(reg.sets) + ", member pool " + ser(reg.pool) + " + "
                 + ser(reg.poolRefs) + ", olderSetHashes " + ser(reg.olderSetHashes));
+        CsUsdcBridge.Rewards rw = (CsUsdcBridge.Rewards) parts.get(rewardsName);
+        System.out.println("    Rewards: payee lists " + ser(rw.lists) + ", pots " + ser(rw.pots) + ", close "
+                + ser(rw.closing) + ", counters " + (ser(rw.done) + ser(rw.expected) + ser(rw.condDay) + ser(rw.repDay)));
         System.out.println("    Withdrawals: recent " + ser(wd.recent) + ", roots " + ser(wd.roots)
                 + ", folds " + ser(wd.folds) + "; Mints: pending " + ser(mi.pending) + ", records " + ser(mi.records) + ", recentMintAt "
                 + ser(mi.recentMintAt));

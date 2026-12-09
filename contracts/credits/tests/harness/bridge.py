@@ -221,6 +221,31 @@ def admit(b: "Bridge", clock: "Clock", rel: Relayer) -> None:
         b.ok(a.node, "voteApplication", v_long(rel.id), v_bool(True))
     assert b.ok(rel.node, "activate", v_long(rel.id)) == "Active"
     actives.append(rel)
+    participate(b, clock)
+
+
+PARTICIPATION_DIGEST = "0x" + "ab" * 32
+
+
+def participate(b: "Bridge", clock: "Clock", rels=None) -> None:
+    """Task 15 (Decision 17): every relayer of rels (default b.rels) does what is expected of it now:
+    a digest of this hour (the same hash for all), today's conditions (every open relayer 111, its
+    own entry uuu; skipped when it already attested today) and yesterday's participation report (the node wallets of rels). Tests that cross
+    an epoch end call it in each hour and day with calls, so the participation rule (§8.6) keeps
+    the relayers Active; admit() calls it after the activation."""
+    rels = rels if rels is not None else b.rels
+    hour = clock.now // HOUR_MS
+    today = day_of(clock.now)
+    ids = [r["id"] for r in b.getj("getRelayers") if r["status"] in ("Applied", "Active", "Inactive")]
+    reports = participation_payloads(today - 1, [r.node for r in rels])
+    for rel in rels:
+        b.ok(rel.node, "submitDigest", v_long(hour), v_str(PARTICIPATION_DIGEST), v_str("v1"))
+        r = b.call(rel.node, "attest", v_long(today), v_str("conditions"),
+                   v_str(conditions_payload(ids, {i: "111" for i in ids}, rel.id)), v_str("v1"))
+        # conditions are submitted once per relayer and day: an earlier one today stands
+        assert r["ok"] or error_message(r["error"]).startswith("limit: one submission per relayer"), r
+        for c in reports:
+            attest(b, rel, today - 1, "participation", c)
 
 
 HOUR_MS = 3_600_000
@@ -323,7 +348,7 @@ class Bridge:
         dec = {k: Decimal(v) for k, v in a.items()}
         assert dec["balances"] + dec["bidEscrow"] + dec["fund"] + dec["usdcDust"] == dec["supply"], f"I5 broken: {a}"
         cs = (dec["csClaimable"] + dec["asksEscrow"] + dec["bidFilledCs"] + dec["bonds"] + dec["bondDeposits"]
-              + dec["reserve"] + dec["dust"])
+              + dec["reserve"] + dec["rewards"] + dec["dust"])
         assert cs == dec["csLiabilities"], f"I4 liabilities do not add up: {a}"
         return a
 

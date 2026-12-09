@@ -189,12 +189,26 @@ def condition_day(bridge, clock, rels, subject, value):
     return out
 
 
+def keep_up(bridge, clock, rels, subject):
+    """Task 15: what else is expected of the relayers today (Decision 17): this hour's digest,
+    yesterday's report and the subject's own conditions (all unknown), so that the participation
+    rule (§8.6) does not interfere with a test that spans epochs."""
+    hour = clock.now // HOUR_MS
+    today = day_of(clock.now)
+    [report] = bm.participation_payloads(today - 1, [x.node for x in rels])
+    for rel in rels:
+        submit(bridge, rel, hour, digest(7))
+        attest(bridge, rel, today - 1, "participation", report)
+    attest(bridge, subject, today, "conditions", conditions_payload([x.id for x in rels], {}, subject.id))
+
+
 def test_leave_without_sig_after_180_days_inactive(bridge, clock, rels4):
     """§8.6 and finding 12: R3's conditions are accepted false for 30 days (more than half of the
     active relayers) → Inactive (fail days counted); after 180 days Inactive it may leave with an
     empty signature; the bond still goes to csReturn only."""
     r = rels4[3]
     for d in range(30):
+        keep_up(bridge, clock, rels4, r)
         condition_day(bridge, clock, rels4, r, "000")
         rec = record(bridge, r)
         assert rec["status"] == ("Inactive" if d == 29 else "Active"), (d, rec)
@@ -221,6 +235,7 @@ def test_conditions_true_again_reactivates(bridge, clock, rels4):
     """§8.6: when all conditions are accepted true again → Active with the same bond, no vote."""
     r = rels4[3]
     for _ in range(30):
+        keep_up(bridge, clock, rels4, r)
         condition_day(bridge, clock, rels4, r, "000")
         clock.advance(days=1)
     assert record(bridge, r)["status"] == "Inactive"

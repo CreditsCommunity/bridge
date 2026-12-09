@@ -59,7 +59,9 @@ def test_apply_with_valid_bind(bridge, r1):
                    "evmSigner": r1.evm_signer.address.lower(), "csReturn": b58(r1.csreturn),
                    "signatureUrl": r1.url, "nodeApi": r1.api, "status": "Applied", "founder": False, "slot": 0,
                    "appliedAt": rec["appliedAt"], "bondCs": "100000.000000", "bindNonce": 1, "orphans": 0,
-                   "divergences": 0, "inactiveReasons": 0, "version": "v1"}
+                   "divergences": 0, "inactiveReasons": 0, "version": "v1",
+                   "participation": {"done": 0, "expected": 0}, "exitAt": 0, "removedFromVaultAt": 0,
+                   "excessReleaseAt": 0, "inactiveSince": 0}
     assert bridge.getj("getRelayers") == [rec]
     assert bridge.get("getRelayer", L(1)) == ""
     a = bridge.accounts()

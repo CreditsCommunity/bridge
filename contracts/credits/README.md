@@ -13,7 +13,8 @@ nothing.
 The contract is built task by task. The skeleton has the token core (`transfer`, `transferFrom`,
 `approve` and the getters), `getTime` and `getAccounts`. Incoming and outgoing CS: `payable` (`bond`,
 `ask`, `sell`), `deliverCs`, `claimCs`, `setReturnAddress`, `withdrawBondDeposit` and the getter
-`getCsClaimable`. The order book: see "Order book" below.
+`getCsClaimable`. The order book: see "Order book" below. The buyback and the rewards (`buybackTick`,
+`closeEpoch`, `getEpoch`): see "Buyback slots, epochs and rewards" below.
 
 Bond deposits (`payable` `bond` before `applyRelayer`) are kept for at most `MAX_BOND_DEPOSITS` (64)
 wallets. When the table is full a new depositor evicts the stalest deposit of a wallet with no relayer
@@ -85,8 +86,8 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Structure | Bytes |
 |---|---:|
 | Ledger: 15,000 balances (600,027) + 512 allowances (37,403) | 637,852 |
-| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 52,813 (8 of them applications with a full vote bitmap, all 64 with the slash-reserve fields of Task 11), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 245,412 |
-| Attest (the `voters` tallies: 2 days × 1,024 voters, 16 chunks) | 118,496 |
+| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 53,339 (8 of them applications with a full vote bitmap, all 64 with the slash-reserve fields of Task 11 and `activeSince` of Task 15), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 245,938 |
+| Attest (the `voters` tallies: 2 days × 1,024 voters, 16 chunks; `payees` keys with relayer ids of 10 digits) | 119,540 |
 | Voters: 1,024 voters × 49 bytes (Task 10) | 50,251 |
 | Mints: pending 45,217, records 45,217, recentMintAt 4,123, conflicts 2,770 | 97,117 |
 | Withdrawals: 511 records 53,700, 1,023 bucket roots 32,763, 256 fold roots 8,219 | 94,783 |
@@ -95,10 +96,13 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
 | Band: the current day and 7 complete days of volumes, all large (Task 13) | 2,631 |
-| Life, Params (with the band and conversion parameters of Task 13), PauseState (64 pausers, an 80-character reason; Task 14), Rewards | 5,324 |
-| **Total** (budget 1,638,400) | **1,533,075** |
+| Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (16) entries 43,169, 64 pots 3,099, an open close of 64 relayers 3,071, the participation counters of 64 slots 3,180 | 52,853 |
+| Life, Params (with the band and conversion parameters of Task 13 and `ownerShare`), PauseState (64 pausers, an 80-character reason; Task 14) | 5,025 |
+| **Total** (budget 1,638,400) | **1,587,199** |
 
-A balance costs 40 bytes; 105,325 bytes are left for Tasks 15–18. The holder slots the order book
+A balance costs 40 bytes; 51,201 bytes are left for Tasks 16–18. The payee bound of Task 15 is the
+lever: each payee per relayer costs 64 × 40 = 2,560 bytes (18 payees would leave 46,081 bytes, 20
+leave 40,961). The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
 `MAX_HOLDERS` entries is already their worst case.
 
@@ -126,8 +130,8 @@ ties: lowest key) goes to the CS `dust` and makes room; with none, the crediting
 cannot get a claim slot. `deliverCs` is open to anyone, so a slot can always be freed. Paths that
 must never fail check first: the conversion at mint (Task 13) credits `csClaimable[to]` only when
 `to` can get a claim slot and is skipped otherwise (the whole net is minted as csUSDC, as with an
-empty book); the rewards of Task 15 must deliver by an emitted transfer in the same call or keep the
-CS in their source account.
+empty book); the rewards of Task 15 keep a part no claim slot can take in the relayer's pot or in the
+next epoch's pot, retried at every `closeEpoch` (see "Buyback slots, epochs and rewards").
 
 **Withdrawal proofs.** A withdrawal id is proven leaf (its claim hash) → bucket root (`DEPTH` = 8
 siblings, index id mod 256) → fold root (`FOLD_DEPTH` = 10 siblings, index bucket mod 1,024).
@@ -250,7 +254,7 @@ the order shown; amounts are strings.
 | `getWithdrawalRoot(bucket)` | `0x`+64 hex: the Merkle root of withdrawals `[bucket × WITHDRAWAL_BUCKET, (bucket + 1) × WITHDRAWAL_BUCKET)` (keccak(left ‖ right), always full, depth `log2(WITHDRAWAL_BUCKET)`) while its fold is open, or `""` |
 | `getWithdrawalFoldRoot(fold)` | `0x`+64 hex: the Merkle root of the `ROOT_FOLD` (1,024) bucket roots of buckets `[fold × 1,024, (fold + 1) × 1,024)`, depth 10, or `""` (D24) |
 | `getNextWithdrawalId()` | the id the next withdrawal gets |
-| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`orphans` the marks of the last 7 days, `divergences` the digest periods with a mark among the last 24, `inactiveReasons` the IR bits: 1 participation, 2 conditions, 4 divergence, 8 orphans, 16 unfounded; `status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean, true only while the founder holds its set-0 signer key (Decision 14); `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
+| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version","participation":{"done","expected"},"exitAt","removedFromVaultAt","excessReleaseAt","inactiveSince"}` (`orphans` the marks of the last 7 days, `divergences` the digest periods with a mark among the last 24, `inactiveReasons` the IR bits: 1 participation, 2 conditions, 4 divergence, 8 orphans, 16 unfounded; `status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean, true only while the founder holds its set-0 signer key (Decision 14); `bindNonce` the nonce the next `Bind` or `Leave` signs; the last five keys are additive (Task 15, for the operator CLI): `participation` the done and expected counts of the current epoch (Decision 17; 0 without a slot), the times in ms, 0 = none); the list holds at most 100 records by id; `""` for an unknown or compacted id |
 | `getSignerSet(nonce)` | `{"nonce","signers","nodeWallets","evmWallets","foundersToAdd","freezeFounders","hash","recordedAt"}` (`-1` = latest; arrays parallel, sorted by signer; `nodeWallets` base58; `hash` = `hashStruct(SignerSet)`), or `""` when unknown or kept only as a hash (older than the last 64 sets) |
 | `getApplyNonce(nodeWallet)` | the `Bind` nonce the node wallet signs now: with a live relayer record its `bindNonce` (the next `Bind` or `Leave`), otherwise the nonce `applyRelayer` needs (0 for a new wallet, else the floor its compacted records left); a malformed address throws `address` |
 | `getConditions(id)` | `{"id","okSince","failSince","acceptedDay","today","yesterday","conditionDivergences"}`: `okSince`/`failSince` the start (ms, UTC midnight) of the current run of days whose conditions were accepted all true / with one false (0 = no run), `acceptedDay` the last such UTC day index (-1 = none); `today`/`yesterday` the accepted values of delegations, trusted, full node as three characters `1`, `0` or `u` (not decided); `conditionDivergences` the pairs of consecutive days the relayer's value differed from the decided one (rewards only); `""` for an unknown id |
@@ -258,7 +262,7 @@ the order shown; amounts are strings.
 | `getTrust(wallet)` | `{"wallet","trusted","trustedDays","reportDays"}`: `trusted` 1 (in an accepted report of the 30 days before today), 0 (not in any, with at least 20 of those days reported) or -1 (unknown); `trustedDays` the days it appears in, `reportDays` the days with an accepted report |
 | `getReportDays()` | `{"baseDay","days"}`: today's UTC day index and the accepted report days among the 30 before it, ascending |
 | `getThresholds()` | `{"n","t","u","twoThirds"}`: active relayers, `T = max(2, min(floor(N/2)+1, 7))`, `U = max(T, ceil(2N/3))`, `ceil(2N/3)` |
-| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit","nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}`; `link`/`vaultView` `null` before the link (otherwise as the two getters below); `signerNonce` the current set (-1 = none); `pause` as described under "Pause" (`by`/`second` relayer ids, -1 = none; `since`/`fullUntil` 0 when not paused; `full` evaluated at `now`); areas not built yet report their initial values (epoch fields 0) |
+| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit","nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}`; `link`/`vaultView` `null` before the link (otherwise as the two getters below); `signerNonce` the current set (-1 = none); `pause` as described under "Pause" (`by`/`second` relayer ids, -1 = none; `since`/`fullUntil` 0 when not paused; `full` evaluated at `now`); `lastSlot`, `epochIndex`, `epochStart` as stored (Task 15: lazy, 0 / -1 before the first call in Normal), `epochCloseDue` true while a close is open or an epoch end has passed that no call has rolled yet |
 | `getPause()` | `getState().pause` plus `"reason"` (of the latest pause of the episode), `"mismatchId"` (-1 = none), `"pausers"` (relayer ids, ascending), `"approvals"` and `"unfounded"` (counted among the Active relayers now), `"n"`, `"u"` |
 | `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
 | `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
@@ -269,7 +273,8 @@ the order shown; amounts are strings.
 | `getVoters(from, count)` | `[{"slot","wallet","registeredAt","eligible"}]`: the registered voters with slot ≥ `from`, by slot, at most `count` (≤ 100); the list the relayers attest (Decision 26) |
 | `getApplication(id)` | `{"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
 | `getReserve(relayerId)` | `{"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}`: the slash reserve of a slashed relayer whose record is kept (`appealHash` `""` = no appeal; `proverProposal` the automatic pay-prover proposal was created), or `""` |
-| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
+| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","rewards","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `fund` the buyback fund; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; `rewards` (Task 15): CS the slots bought and not yet credited (the epoch's, the open close, the carry, the pots); claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
+| `getEpoch()` | `{"epochIndex","epochStart","epochEnd","lastSlot","buybackFund","epochFund","sliceBudget","slotCs","slotSpent","csBought","carry","rollDue","closing","pots","payees"}` as stored (Task 15; the next state-changing call rolls when `rollDue`): `slotCs`/`slotSpent` what the last slot bought and paid; `csBought` the CS bought in the current epoch; `carry` CS for the next epoch's pot; `closing` `null` or `{"epoch","pot","share","left","eligible":[relayer ids],"next"}`; `pots` `[{"relayerId","csReturn","amount"}]` (rewards waiting for a claim slot); `payees` `[{"relayerId","epoch","count"}]` (accepted lists) |
 | `getAsks(count)`, `getBids(count)` | `[{"id","side","owner","price","remaining","filledCs","at"}]`: open orders best first (asks lowest price, bids highest, then id), at most `count` (≤ 100); a closed bid (remaining 0, CS to collect) is not listed |
 | `getOrder(id)` | `{"id","side":"ask\|bid","owner","price","remaining","filledCs","at"}` (`remaining` CS for an ask, csUSDC for a bid; `filledCs` 0 for an ask), also a closed bid, or `""` |
 | `getMarket()` | `{"refPrice","floor","ceil","refDay","idleDays","lastPrice","vwap7"}`: the daily band rolled to the current UTC day as the next call would (without changing the state); `floor`/`ceil` as the book uses them (clamped to [0, 10⁶]); `refDay` the UTC day index the reference applies to (-1 and all prices 0 before the link); `idleDays` consecutive days without a qualifying fill; `lastPrice` the last fill; `vwap7` the VWAP of all fills of the 7 complete days before `refDay` (0 without volume). `lastPrice` and `vwap7` are display values that include self-fills and small fills: clients must not use them as defaults for `maxCsPrice` (use `refPrice`/`ceil`) |
@@ -556,6 +561,69 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   `rotateSigner`, `pause`, `approveUnpause`. Refused with `paused`: `approveMint`, orders,
   `activate`, `applyRelayer` and the CS `bond`, `leave`, `withdrawBond`, `withdrawBondDeposit`.
 
+## Buyback slots, epochs and rewards (Task 15; §8.4, §5.8 `payees`, §8.6; D1; Decisions 17, 18, 26, 30)
+
+- **Fund.** Bridge fees and swap fees go to `buybackFund` (`getAccounts` `fund`). **Epochs** are 7
+  days of 168 hour slots from `epochStart`, the start of the hour of the first call in Normal. The
+  first call after an epoch ends rolls it (whole epochs, whether or not `closeEpoch` ran):
+  `epochFund` = the whole fund at that moment, `sliceBudget = floor6(epochFund / 168)`; fees that
+  arrive later wait for the next roll. Lazy order in every call (Decision 30): epoch roll (and the
+  status refresh of the relayers whose participation flag changed) → band roll of the UTC day →
+  digest snapshot → slot buyback → mint expiry → Gate → method body. A call that fails keeps none
+  of it.
+- **Slots** (D1 option d). The first call of each hour slot (block time; a regressing time is the
+  same hour, so two calls at the same `now` run one slot) runs its buyback before anything else:
+  it buys CS from the lowest asks, oldest first, **inside the day's band** (rolled first, F13), no
+  price limit, **no swap fee**, at most **25 fills**, for `min(sliceBudget, buybackFund)` csUSDC.
+  The makers are paid from the fund (`Ledger.settle`), the fills count in the band like any other
+  (qualifying only at ≥ `bandMinTrade`), the CS stay in the rewards (`getAccounts` `rewards`, part of
+  `csLiabilities`, §10 I4). The first call consumes the slot whether or not it bought: paused or
+  blocked, without a reference price, with an empty book or no budget it buys nothing and never
+  throws. Skipped slots are not caught up; an unspent slice stays in the fund (it is part of the
+  next epoch's fund). `buybackTick()` (anyone; Normal, not paused, not blocked: `paused`/`blocked`
+  otherwise) only triggers the slot and returns `slot <hour index> bought <cs> for <csUSDC>` of the
+  current hour's slot, whichever call ran it.
+- **Participation** (Decision 17, §8.4 step 6), per relayer slot and epoch, for the `Active`
+  relayers of the moment: **expected** one digest per hour slot (every hour with a call has a
+  snapshot), today's `conditions` and yesterday's `participation` report per UTC day (counted at the
+  first call of the day), one approval per minted deposit; **done**: a digest of an `Active`
+  submitter (once per period; an `Inactive` relayer's digest is compared, not credited), today's
+  `conditions` and yesterday's report (once per relayer and day; a repeat, the other chunk of a
+  report, another day's period count nothing, so old reports cannot pad the count), the approvals
+  of a minted deposit: the slots in the minted hash's mask at the mint and later approvers of the
+  same data within 10 minutes of the mint (once per slot and id; approvals of ids never minted
+  count nothing). Each `conditionDivergences` pair counted in the epoch takes one done away (never
+  below 0; rewards only). `vault`, `voters`, `link` and `payees` submissions are not counted.
+  `getRelayer` shows the current epoch's `participation`.
+- **Inactivity** (§8.6): at each roll, an `Active` or `Inactive` relayer whose done is below 50 % of
+  expected over the two complete epochs before the roll gets the participation reason (IR 1); one
+  that is not below (also with nothing expected) loses it. A relayer `Inactive` for participation
+  alone has nothing expected meanwhile, so the flag clears at the second roll after it was set.
+  The roll refreshes at most 15 statuses; the rest move at their next call or `updateStatus`.
+- **Eligibility** (§8.4 step 5, Decision 18), snapshot at the roll: `Active` for the whole epoch
+  (`activeSince`, the start of its current Active run, at or before the epoch start) and done ≥
+  80 % of expected (nothing expected counts as 100 %).
+- **Close.** The roll opens the close of the CS bought in the ended epoch plus `carry` plus what an
+  unfinished close left (a late close merges into the newer pot with the newer eligibility, Decision
+  18); with nobody eligible everything carries over. Each eligible relayer gets `share =
+  floor6(pot / n)`: `ownerShare` (20 %, rounded down) and the rounding of the payees to its
+  `csReturn`, the rest to the payees accepted for that epoch, pro rata of their amounts (rounded
+  down); without an accepted list (§5.8: not reached `T` by the close) the whole share to `csReturn`.
+  Credited to `csClaimable`. `closeEpoch()` (anyone; Normal, also paused or blocked) makes at most
+  **100 credits per call** and returns `done` or `more` (call again); `done` also when there is
+  nothing to close. The pot's rounding remainder joins `carry`.
+- **A full claim table never loses a reward nor fails a call** (ruling b): a `csReturn` part that
+  cannot get a claim slot stays in that relayer's **pot** (at most 64 pots; beyond, the CS join
+  `carry`), retried first at every `closeEpoch`; a payee's part that cannot be credited joins
+  `carry` (the next epoch's pot). `deliverCs` (anyone) frees claim slots.
+- **Payees** (`attest` kind `payees`, see the payload table): the period is the current epoch index,
+  the chunk the relayer id; at most `MAX_PAYEES` = **16** entries per relayer (the spec says up to
+  100; D24 budget: 2,560 bytes per payee step), the largest delegators first. One list per relayer
+  and epoch is accepted (at `T` active relayers). A list is refused (`state`) while the previous
+  epoch's close is open, so a list never replaces one the close still needs: **relayers call
+  `closeEpoch()` until `done` at the start of each epoch, then attest the payees.** Lists of
+  closed epochs are dropped.
+
 ## Withdrawals
 
 `burnForEvm(amount, evmAddress)` returns the withdrawal id. It needs `amount ≥ minWithdrawal`
@@ -612,7 +680,8 @@ stays current, and a relayer that left the set gets as `exitNonce` the first set
   and resets the count; an undecided (unknown) day neither counts nor ends the run. The rule counts
   decided-false days, never `now − failSince`, so a gap of unknown days adds nothing;
 - **unfounded**: 30 days after a pause declared unfounded (Task 14 sets `unfoundedUntil`);
-- **participation**: set and cleared at the epoch roll (Task 15).
+- **participation**: set and cleared at the epoch roll (Task 15; see "Buyback slots, epochs and
+  rewards"): done below 50 % of expected over the two complete epochs before the roll.
 
 The rules run lazily: for the caller's record at the start of every relayer method in Normal
 (`approveMint`, `attest`, `submitDigest`, `setSignatureUrl`, `setRelayerReturn`, `rotateSigner`,
@@ -773,9 +842,10 @@ passed as `long` are encoded as unsigned 64-bit, so `-1` is 2^64−1 (Decision 2
 `version` as for `applyRelayer` (from activation on, an admitted version). Who attests: in
 `Bootstrap` the `Applied` relayers (`conditions`, `participation`), in `AwaitingVault` the active
 founders (`link` only), in `Normal` the `Active` ones (`conditions`, `participation`, `vault`,
-`voters`); `not relayer` otherwise. `payees`, `reservePayees` answer `state` until their tasks; an
-unknown kind is `mismatch`. Every recorded submission counts for
-the submitter's participation (`evicted` records nothing).
+`voters`, `payees`); `not relayer` otherwise. `reservePayees` answers `state` until its task; an
+unknown kind is `mismatch`. Participation (Task 15) counts only today's `conditions` and yesterday's
+`participation` report, once per relayer and day (`evicted` records nothing); see "Buyback slots,
+epochs and rewards".
 
 Counting (plan Decision 9): each relayer submits once per `(kind, period, chunk)`: the same payload
 again is re-evaluated and records nothing (see "Threshold drops" above), another payload is `limit`. Exact-payload kinds keep `keccak256(payload)` with a mask of submitter slots, at most 4
@@ -827,7 +897,7 @@ holds entries `[64i, 64i+64)`.
 | `participation` | `day\|chunkIndex\|chunkCount\|listHash\|w1,w2,...` (≤ 128 wallets, so `chunkCount` ≤ 2; an empty list is one chunk with no wallets); `listHash` = `keccak256` of the concatenated raw keys of the whole sorted list (`keccak256("")` when empty) | `day`, one of the 30 days before today (`time` otherwise) |
 | `vault` | `userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId` | hour index `floor(t / 3,600,000)`, the current or the previous hour |
 | `voters` | `chunkIndex\|chunkCount\|wallet:E,...` sorted by key, `E` = `1`/`0`/`u`, ≤ 16 chunks of 64 | the UTC day, today or yesterday |
-| `payees` | `relayerId\|wallet:amount,...` whole CS, by amount descending then key | epoch index, chunk = relayer id (Task 15) |
+| `payees` | `relayerId\|wallet:amount,...` whole CS (1 to 10¹²), by amount descending then raw key, each wallet once, at most `MAX_PAYEES` (16; `limit`), `relayerId\|` = no payees; the relayer holds a slot | the current epoch index (`time` otherwise), chunk = relayer id (at most 64 lists per epoch); refused (`state`) while the previous epoch's close is open (Task 15) |
 | `link` | `vault\|chainId\|initialSignerSetHash\|cap\|dailyCap\|conservativePrice` | 0 only |
 | `reservePayees` | `relayerId\|purpose\|wallet:amount,...` CS with 6 decimals, by key | proposal id (Task 11) |
 

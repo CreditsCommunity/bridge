@@ -1,0 +1,280 @@
+"""Hourly buyback slots, epochs, participation and relayer rewards (§8.4, §5.8 payees, D1; Task 15).
+
+The contract is in Normal with three founders (normal(3)); the link set the conservative price
+0.02. Fees go to the buyback fund; an epoch is 7 days from the hour of the first call in Normal;
+the fund at the epoch roll is spent in 1/168 slices, one per hour slot, at the lowest asks inside
+the day's band, no fee, at most 25 fills. closeEpoch splits the CS bought in an epoch equally among
+the relayers Active for the whole epoch with at least 80 % participation (Decision 17)."""
+from decimal import Decimal, ROUND_DOWN
+
+import pytest
+
+import bridge as bm
+from bridge import D, L, S, attest, attest_vault, b58, key, normal, participate
+
+HOUR = bm.HOUR_MS
+DAY = 24 * HOUR
+EPOCH = 7 * DAY
+U6 = Decimal("0.000001")
+
+
+@pytest.fixture
+def bridge(ex, bytecode, recorder, clock, executor):
+    b = bm.deploy(ex, recorder, bytecode, executor=executor)
+    b.rels = normal(b, clock, 3)
+    attest_vault(b, b.rels, user_usdc="10000", next_deposit=20)
+    return b
+
+
+@pytest.fixture
+def carol():
+    return key("carol")
+
+
+@pytest.fixture
+def dave():
+    return key("dave")
+
+
+def epoch(b) -> dict:
+    return b.getj("getEpoch")
+
+
+def claimable(b, who) -> Decimal:
+    return Decimal(b.get("getCsClaimable", S(b58(who))))
+
+
+def floor6(v: Decimal) -> Decimal:
+    return v.quantize(U6, rounding=ROUND_DOWN)
+
+
+def approve(b, rel, dep_id, to, amount):
+    tx = "0x" + f"{dep_id:064x}"
+    return b.ok(rel.node, "approveMint", L(dep_id), S(b58(to)), D(amount), D("0"), S(tx), S("v1"))
+
+
+def mint_all(b, dep_id, to, amount):
+    """The three relayers approve: the second mints, the third approves late (counts within 10 minutes)."""
+    assert approve(b, b.rels[0], dep_id, to, amount) == "pending 1"
+    assert approve(b, b.rels[1], dep_id, to, amount) == "minted"
+    assert approve(b, b.rels[2], dep_id, to, amount) == "done"
+
+
+def fund_scenario_161(b, alice, bob, carol):
+    """§16.1 steps 1-8: the fund reaches 0.361988 csUSDC; Bob's ask at 0.020 keeps 39,400.6994 CS."""
+    assert b.pay(bob, "50000", "ask|0.020")["ret"] == "ask 1"
+    mint_all(b, 0, alice, "100")
+    mint_all(b, 1, carol, "500")
+    assert b.ok(carol, "buy", D("200.2"), D("0.02")) == "bought 10000.000000 for 200.200000"
+    assert int(b.ok(bob, "burnForEvm", D("200"), S("0x" + "b0" * 20))) == 0
+    assert b.accounts()["fund"] == "0.361988"
+
+
+def low_ask(b):
+    """An ask of 1,000 CS at 0.017 (placed in epoch 1: inside the band for the next days while the
+    idle reference decays; Bob's 0.020 leaves the band after midnight): later slots buy
+    0.002154 / 0.017 = 0.126705 CS from it."""
+    m = b.getj("getMarket")
+    assert Decimal(m["floor"]) <= Decimal("0.017") <= Decimal(m["ceil"]), m
+    assert b.pay(key("low"), "1000", "ask|0.017")["ok"]
+
+
+def to_epoch(b, clock, n):
+    """The clock at the start of epoch n (+1 ms)."""
+    clock.set(epoch(b)["epochStart"] + (n - epoch(b)["epochIndex"]) * EPOCH + 1)
+
+
+def test_slot_buys_from_lowest_ask(bridge, clock, alice, bob, carol, dave):
+    """§8.4 steps 2-3: the epoch roll fixes the slice (0.361988 / 168 = 0.002154); the first call of
+    each later hour buys at most the slice from the lowest ask inside the band, no fee, ≤ 25 fills."""
+    e = epoch(bridge)
+    assert e["epochIndex"] == 0 and e["sliceBudget"] == "0.000000"
+    assert e["epochStart"] == clock.now - clock.now % HOUR
+    fund_scenario_161(bridge, alice, bob, carol)
+    assert epoch(bridge)["csBought"] == "0.000000"              # epoch 0 has no slice: fees wait
+    to_epoch(bridge, clock, 1)
+    m = bridge.getj("getMarket")
+    assert Decimal(m["floor"]) <= Decimal("0.02") <= Decimal(m["ceil"])
+    e = epoch(bridge)                                           # a getter: the roll has not run yet
+    assert e["rollDue"] is True and e["epochIndex"] == 0
+    assert bridge.getj("getState")["epochCloseDue"] is True
+    fund = Decimal(bridge.accounts()["fund"])
+    r = bridge.pay(dave, "20", "ask|0.020")                     # the first call of the hour: roll, then slot
+    assert r["ok"], r
+    e = epoch(bridge)
+    assert e["epochIndex"] == 1 and e["epochFund"] == "0.361988" and e["sliceBudget"] == "0.002154"
+    assert e["lastSlot"] == clock.now // HOUR
+    # Bob's ask (id 1, at 0.020, the oldest) sold the slice: 0.002154 / 0.02 = 0.1077 CS
+    assert e["slotCs"] == "0.107700" and e["slotSpent"] == "0.002154" and e["csBought"] == "0.107700"
+    assert bridge.getj("getOrder", L(1))["remaining"] == "39400.591700"
+    a = bridge.accounts()
+    assert Decimal(a["fund"]) == fund - Decimal("0.002154")
+    assert a["rewards"] == "0.107700"
+    assert Decimal(bridge.get("balanceOf", S(b58(bob)))) == Decimal("11.986012") + Decimal("0.002154")
+    # the same hour: no second slot
+    bridge.ok(carol, "transfer", S(b58(alice)), D("1"))
+    assert epoch(bridge)["csBought"] == "0.107700"
+    # 30 asks of 0.1 CS at 0.019: the next hour's slot takes 25 of them (≤ 25 fills), cheapest first
+    for i in range(30):
+        w = key(f"seller{i}")
+        assert bridge.pay(w, "10", "ask|0.019")["ok"]
+    clock.advance(hours=1)
+    bridge.ok(carol, "transfer", S(b58(alice)), D("1"))
+    e = epoch(bridge)
+    assert e["slotSpent"] == "0.002154"                         # 0.002154 / 0.019 = 0.113368 CS from one ask
+    assert e["slotCs"] == "0.113368"
+    assert Decimal(e["csBought"]) == Decimal("0.107700") + Decimal("0.113368")
+    bridge.accounts()
+
+
+def test_buyback_tick_explicit(bridge, clock, alice, bob, carol):
+    """buybackTick only triggers the slot: the first call of the hour runs it, a second one buys nothing."""
+    fund_scenario_161(bridge, alice, bob, carol)
+    to_epoch(bridge, clock, 1)
+    hour = clock.now // HOUR
+    assert bridge.ok(alice, "buybackTick") == f"slot {hour} bought 0.107700 for 0.002154"
+    fund = bridge.accounts()["fund"]
+    assert bridge.ok(bob, "buybackTick") == f"slot {hour} bought 0.107700 for 0.002154"
+    assert bridge.accounts()["fund"] == fund
+    assert epoch(bridge)["csBought"] == "0.107700"
+    low_ask(bridge)
+    clock.advance(hours=3)                                      # skipped slots are not caught up
+    assert bridge.ok(bob, "buybackTick") == f"slot {hour + 3} bought 0.126705 for 0.002154"
+    assert epoch(bridge)["csBought"] == "0.234405"
+    clock.advance(ms=-HOUR)                                     # a block time going back: the same hour, no throw
+    assert bridge.ok(bob, "buybackTick") == f"slot {hour + 3} bought 0.126705 for 0.002154"
+    assert epoch(bridge)["csBought"] == "0.234405"
+    bridge.accounts()
+
+
+def test_buyback_stops_while_paused(bridge, clock, alice, bob, carol):
+    """§5.12: buybackTick is refused while paused; the lazy slot of a paused hour is consumed, nothing bought."""
+    fund_scenario_161(bridge, alice, bob, carol)
+    participate(bridge, clock)
+    to_epoch(bridge, clock, 1)
+    participate(bridge, clock)                                  # roll + the first slot of epoch 1
+    assert epoch(bridge)["csBought"] == "0.107700"
+    low_ask(bridge)
+    clock.advance(hours=1)
+    assert bridge.ok(bridge.rels[0].node, "pause", S("watchdog")) == "paused"
+    assert epoch(bridge)["csBought"] == "0.234405"              # the slot ran before the pause began
+    clock.advance(hours=1)
+    bridge.fails(alice, "buybackTick", prefix="paused")
+    bridge.ok(alice, "transfer", S(b58(bob)), D("1"))           # open while paused: its slot buys nothing
+    e = epoch(bridge)
+    assert e["lastSlot"] == clock.now // HOUR and e["slotCs"] == "0.000000"
+    assert e["csBought"] == "0.234405"
+    nonce = bridge.getj("getPause")["nonce"]
+    for rel in bridge.rels[:2]:
+        bridge.ok(rel.node, "approveUnpause", L(nonce), bm.v_bool(False))
+    assert bridge.getj("getPause")["on"] is False
+    clock.advance(hours=1)
+    assert bridge.ok(alice, "buybackTick").endswith("bought 0.126705 for 0.002154")
+    assert epoch(bridge)["csBought"] == "0.361110"
+    bridge.accounts()
+
+
+def test_day_boundary_buyback_uses_new_band(bridge, clock, alice, bob, carol, dave):
+    """F13, Decision 30: the first call of a new UTC day rolls the band before the slot buys, so the
+    slot never buys an ask the new band parks below its floor."""
+    fund_scenario_161(bridge, alice, bob, carol)
+    to_epoch(bridge, clock, 1)
+    bridge.ok(alice, "buybackTick")                             # roll + this hour's slot (Bob's ask)
+    ref = Decimal(bridge.getj("getMarket")["refPrice"])
+    ceil = Decimal(bridge.getj("getMarket")["ceil"])
+    floor = Decimal(bridge.getj("getMarket")["floor"])
+    # Bob's ask at 0.020 goes; a cheap ask at today's floor and one at today's ceiling stay
+    bridge.ok(bob, "cancelAsk", L(1))
+    cheap = int(bridge.pay(key("cheap"), "1000", f"ask|{floor:.6f}")["ret"].split()[1])
+    high = int(bridge.pay(key("high"), "1000", f"ask|{ceil:.6f}")["ret"].split()[1])
+    # a qualifying fill at the ceiling (≥ 100 csUSDC, two wallets): Carol bids, Dave sells into it
+    cs = (Decimal(110) / ceil).quantize(U6, rounding=ROUND_DOWN)
+    bridge.ok(carol, "placeBid", D("120"), D(f"{ceil:.6f}"))
+    r = bridge.pay(dave, f"{cs:.6f}", f"sell|{ceil:.6f}")
+    assert r["ok"], r
+    # the next UTC day: ref = the ceiling, the new floor is above the cheap ask
+    clock.set((bm.day_of(clock.now) + 1) * DAY + 5 * 60_000)
+    m = bridge.getj("getMarket")                                # the roll as the next call makes it
+    assert Decimal(m["refPrice"]) == ceil
+    assert Decimal(m["floor"]) > floor
+    before = bridge.getj("getOrder", L(cheap))["remaining"]
+    bridge.ok(alice, "buybackTick")
+    assert bridge.getj("getOrder", L(cheap))["remaining"] == before          # parked below the new floor
+    e = epoch(bridge)
+    assert e["slotSpent"] == "0.002154"
+    assert bridge.getj("getOrder", L(high))["remaining"] == f"{Decimal(1000) - Decimal(e['slotCs']):.6f}"
+    assert ref < ceil
+    bridge.accounts()
+
+
+def test_close_epoch_rewards_161(bridge, clock, alice, bob, carol):
+    """§8.4 steps 5-7 (§16.1 "rewards at the end of the epoch"): the three relayers took part in
+    everything expected of them, so they share the CS bought in epoch 1 equally; 20 % of R1's share
+    and the payees' rounding to its csReturn, the rest to its payees 3:1; R2 and R3 attested no list:
+    their whole share to csReturn."""
+    fund_scenario_161(bridge, alice, bob, carol)
+    participate(bridge, clock)
+    to_epoch(bridge, clock, 1)
+    participate(bridge, clock)                                  # roll (nothing bought in epoch 0) + slot 1
+    assert bridge.ok(alice, "closeEpoch") == "done"            # nothing to allocate
+    e = epoch(bridge)
+    assert e["closing"] is None and e["epochIndex"] == 1
+    for r in bridge.getj("getRelayers"):
+        assert r["status"] == "Active" and r["inactiveReasons"] == 0
+        assert r["participation"]["done"] == r["participation"]["expected"] > 0
+    # R1's payees for epoch 1 (whole CS, amount descending), accepted at T = 2
+    p1, p2 = key("payee1"), key("payee2")
+    payload = f"{bridge.rels[0].id}|{b58(p1)}:3,{b58(p2)}:1"
+    assert attest(bridge, bridge.rels[0], 1, "payees", payload) == "pending 1"
+    assert attest(bridge, bridge.rels[1], 1, "payees", payload) == "accepted"
+    assert epoch(bridge)["payees"] == [{"relayerId": bridge.rels[0].id, "epoch": 1, "count": 2}]
+    low_ask(bridge)
+    clock.advance(hours=1)
+    participate(bridge, clock)                                  # slot 2 of epoch 1
+    bought = Decimal(epoch(bridge)["csBought"])
+    assert bought == Decimal("0.234405")
+    to_epoch(bridge, clock, 2)
+    assert bridge.ok(alice, "closeEpoch") == "done"
+    share = floor6(bought / 3)
+    owner = floor6(share * Decimal("0.2"))
+    rest = share - owner
+    q1, q2 = floor6(rest * 3 / 4), floor6(rest * 1 / 4)
+    assert claimable(bridge, bridge.rels[0].csreturn) == share - q1 - q2
+    assert claimable(bridge, p1) == q1 and claimable(bridge, p2) == q2
+    assert claimable(bridge, bridge.rels[1].csreturn) == share
+    assert claimable(bridge, bridge.rels[2].csreturn) == share
+    e = epoch(bridge)
+    assert Decimal(e["carry"]) == bought - 3 * share            # the rounding, kept for the next pot
+    assert e["payees"] == []
+    a = bridge.accounts()
+    assert Decimal(a["rewards"]) == Decimal(e["carry"]) + Decimal(e["csBought"])
+    # a payee list for the closed epoch is refused (time), and while a close is open (state)
+    bridge.fails(bridge.rels[0].node, "attest", L(1), S("payees"), S(payload), S("v1"), prefix="time")
+
+
+def test_payees_wait_for_close_and_inactivity(bridge, clock, alice, bob, carol):
+    """A payee list is refused while the previous close is open (state); a relayer that did nothing
+    expected of it for 14 days is Inactive for participation (§8.6) and gets no share."""
+    fund_scenario_161(bridge, alice, bob, carol)
+    participate(bridge, clock)
+    to_epoch(bridge, clock, 1)
+    participate(bridge, clock, bridge.rels[:2])                 # R3 stops taking part
+    for _ in range(4):                                          # R3: 0 of at least 7 in epoch 1, 5 of 5 in epoch 0
+        clock.advance(hours=1)
+        participate(bridge, clock, bridge.rels[:2])
+    to_epoch(bridge, clock, 2)
+    bridge.ok(alice, "updateStatus", L(bridge.rels[2].id))
+    r3 = bridge.getj("getRelayer", L(bridge.rels[2].id))
+    assert r3["status"] == "Inactive" and r3["inactiveReasons"] == 1   # participation (IR 1)
+    assert r3["inactiveSince"] == clock.now
+    e = epoch(bridge)
+    assert e["closing"] is not None and len(e["closing"]["eligible"]) == 2
+    payload = f"{bridge.rels[0].id}|{b58(key('payee1'))}:3"
+    bridge.fails(bridge.rels[0].node, "attest", L(2), S("payees"), S(payload), S("v1"), prefix="state")
+    assert bridge.ok(alice, "closeEpoch") == "done"
+    share = Decimal(e["closing"]["share"])
+    assert claimable(bridge, bridge.rels[0].csreturn) == share
+    assert claimable(bridge, bridge.rels[1].csreturn) == share
+    assert claimable(bridge, bridge.rels[2].csreturn) == 0
+    assert attest(bridge, bridge.rels[0], 2, "payees", payload) == "pending 1"
+    bridge.accounts()

@@ -64,7 +64,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_ROTATE_SIGNER = 15, M_ATTEST = 16, M_ACTIVATE_BOOTSTRAP = 17, M_LEAVE = 18, M_WITHDRAW_BOND = 19,
             M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22, M_REGISTER_VOTER = 23,
             M_VOTE_APPLICATION = 24, M_ACTIVATE = 25, M_APPEAL = 26, M_PLACE_BID = 27, M_BUY = 28,
-            M_CANCEL_ORDER = 29, M_CLAIM_ORDER = 30, M_PAUSE = 31, M_APPROVE_UNPAUSE = 32;
+            M_CANCEL_ORDER = 29, M_CLAIM_ORDER = 30, M_PAUSE = 31, M_APPROVE_UNPAUSE = 32,
+            M_BUYBACK_TICK = 33, M_CLOSE_EPOCH = 34;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -1475,8 +1476,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * before any change. Callers check canCredit before they change anything, so the CS stay in
          * their source account (bond deposit, bond) and the call can be repeated once deliverCs
          * (open to anyone) has freed a slot. Paths that must never fail check canCredit first: the
-         * mint conversion (Task 13) is skipped when `to` has no slot; the rewards of Task 15 must
-         * deliver by emit in the same call, or keep the CS in their source account.
+         * mint conversion (Task 13) is skipped when `to` has no slot; the rewards (Task 15) keep
+         * such a part in a relayer's pot or carry it to the next epoch (Rewards).
          */
         void credit(String wallet, BigDecimal cs) {
             if (cs == null || cs.signum() < 0) {
@@ -2029,6 +2030,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         boolean recentlyMinted(long id, long now) {
             Long at = mintAt(id);
             return at != null && now - at <= MINT_PARTICIPATION_MS;
+        }
+
+        /** The approver slots of the minted hash of a minted id whose record is kept, else 0. */
+        long mintedApprovers(long id) {
+            long[] e = records.get(id);
+            return e != null && minted(e) ? mask(e, 0) : 0L;
         }
 
         /** The mint time of a recently minted id, or null. */
@@ -2645,6 +2652,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         BigDecimal bondCs;
         long appliedAt;
         long activatedAt;
+        long activeSince;           // start of the current Active run (activation or return to Active; Task 15)
         long exitAt;
         long removedFromVaultAt;
         long exitNonce = -1L;       // nonce of the first set recorded without it (Decision 14); -1 = none
@@ -3565,6 +3573,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             int old = r.status;
             if (reasons == 0) {
                 r.status = RS_ACTIVE;
+                if (old != RS_ACTIVE) {
+                    r.activeSince = now;        // a new Active run: rewards need a whole epoch of it (§8.4)
+                }
                 r.inactiveSince = 0L;
                 r.divergentSince = 0L;
             } else {
@@ -3863,11 +3874,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          */
         long submitExact(String kind, long period, int chunk, byte[] payloadHash, int slot, long counted) {
             long bit = bit(slot);
-            if (chunk < 0 || chunk >= maxChunks(kind)) {
+            boolean payees = K_PAYEES.equals(kind);     // chunk = relayer id: any id, ≤ 64 chunks per period
+            if (chunk < 0 || (!payees && chunk >= maxChunks(kind))) {
                 throw err("limit", "chunk " + chunk + " of " + kind);
             }
             String key = exactKey(kind, period, chunk);
             Tally t = exact.get(key);
+            if (t == null && payees && chunksOf(kind, period) >= maxChunks(kind)) {
+                throw err("limit", "at most " + maxChunks(kind) + " payee lists per epoch");
+            }
             long[] w = Mints.words(payloadHash);
             int i = t == null ? -1 : t.find(w);
             if (t != null && (t.seen() & bit) != 0) {
@@ -3901,6 +3916,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             t.masks[i] |= bit;
             return t.masks[i];
+        }
+
+        /** The keys of (kind, period). */
+        int chunksOf(String kind, long period) {
+            int n = 0;
+            for (Tally t : ofKind(exact, kind).values()) {
+                n += t.period == period ? 1 : 0;
+            }
+            return n;
         }
 
         /** The OPEN hash with the fewest counted submitters (ties: the newest), or -1. */
@@ -5205,6 +5229,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             app.status = RS_ACTIVE;
             app.activatedAt = now;
+            app.activeSince = now;
             app.inactiveReasons = 0;
             app.inactiveSince = 0L;
             app.divergentSince = 0L;
@@ -6282,28 +6307,571 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
-    // Rewards (the fund only; Task 15 completes it)
+    // Buyback slots, epochs, participation and rewards (§8.4, §5.8 payees, §8.6; D1; Decisions 17, 18; Task 15)
     // =============================================================================================
 
+    /**
+     * The allocation of one epoch's pot (§8.4 steps 5 and 7, Decision 18), resumable: closeEpoch
+     * makes at most MAX_ALLOCATIONS credits per call. elig holds the eligibility snapshot taken at
+     * the roll (REC bytes per relayer: relayer id ‖ csReturn key32, by id); every relayer gets
+     * share = floor6(pot / n); next and step are the cursor (step 0 the csReturn part, step j the
+     * j-th payee); left is what is not yet allocated (credited, kept in a pot or carried).
+     */
+    static final class Closing implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int REC = 40;
+
+        long epoch;                 // the epoch whose payee lists apply (the newer one after a merge)
+        BigDecimal pot;
+        BigDecimal share;
+        BigDecimal left;
+        byte[] elig = Recs.EMPTY;
+        int next;
+        int step;
+
+        int count() {
+            return elig.length / REC;
+        }
+
+        long relayerId(int i) {
+            return Recs.getLong(elig, i * REC);
+        }
+
+        String csReturn(int i) {
+            return Base58.encode(Recs.slice(elig, i * REC + 8, 32));
+        }
+
+        String json() {
+            StringBuilder ids = new StringBuilder("[");
+            for (int i = 0; i < count(); i++) {
+                ids.append(i == 0 ? "" : ",").append(relayerId(i));
+            }
+            return Json.obj().put("epoch", epoch).put("pot", pot).put("share", share).put("left", left)
+                    .raw("eligible", ids.append(']').toString()).put("next", next).end();
+        }
+    }
+
+    /**
+     * The buyback fund, the hourly slots, the epochs, participation and the relayer rewards (§8.4,
+     * D1 option d; plan Decisions 17, 18; Task 15).
+     *
+     * Epochs: 7 days of 168 hour slots from epochStart, which the first call in Normal sets to the
+     * start of its hour. roll (first in begin, Decision 30) moves epochStart by whole epochs once an
+     * epoch has ended: epochFund = the whole buybackFund (a sub-ledger of it), sliceBudget =
+     * floor6(epochFund / 168); fees arriving later wait for the next epoch. It also takes the
+     * eligibility snapshot of the ended epoch, applies the participation rule and opens the
+     * allocation (Closing) of the CS bought, merged with whatever an unfinished close left
+     * (Decision 18: the newer eligibility; with nobody eligible the pot carries over).
+     *
+     * Slots: the first call of each hour (block time; regressing time is the same hour) runs that
+     * slot: it buys CS from the lowest asks inside the day's band (the band is rolled first, F13), no
+     * price limit, no swap fee, at most MAX_SLOT_FILLS fills, for min(sliceBudget, buybackFund).
+     * Paused or blocked, without a reference price or with an empty book the slot is consumed
+     * without buying. Skipped slots are not caught up. The slot never throws.
+     *
+     * Participation (Decision 17, §8.4 step 6), per slot, for the current and the previous epoch:
+     * expected = for every Active slot one digest per hour slot (each hour with a call has a
+     * snapshot), one conditions and one report per UTC day, one approval per minted deposit; done
+     * = digests of Active submitters (once per period), today's conditions and yesterday's report
+     * (once per slot and day), approvals of minted deposits by the minted hash's approvers and by
+     * late approvers within 10 minutes (once per slot and id), less the conditionDivergences
+     * counted in the epoch (never below 0). Eligible for an epoch's share: Active for the whole
+     * epoch and done ≥ 80 % of expected (nothing expected counts as 100 %). Inactive (reason
+     * participation): done < 50 % of expected over the two complete epochs before the roll; the
+     * flag clears when it is no longer below (also when nothing was expected).
+     *
+     * Rewards: each eligible relayer's share = floor6(pot / n): ownerShare (rounded down) and the
+     * rounding of the payees to csReturn, the rest to the payees attested for that epoch pro rata
+     * of their amounts (rounded down); without a list the whole share to csReturn. Credited to
+     * csClaimable. A credit that cannot be made (full claim table, Ruling b) never fails the call:
+     * the csReturn part goes to the relayer's pot (pots, retried at every closeEpoch), a payee's
+     * part to carry (the next epoch's pot). The pot's rounding remainder is carried too.
+     *
+     * Storage (D24): counters as long arrays by slot, payee lists packed (PAYEE bytes each), pots
+     * packed (POT bytes each), the eligibility snapshot packed (Closing.REC).
+     */
     static final class Rewards implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
+        static final long EPOCH_MS = 7L * DAY_MS;
+        static final int EPOCH_SLOTS = 168;
+        static final int MAX_SLOT_FILLS = 25;       // fills of one buyback slot (§8.4 step 3)
+        static final int MAX_ALLOCATIONS = 100;     // reward credits per closeEpoch call (§5.11)
+        static final int MAX_PAYEES = 16;           // payees per relayer and epoch (D24 budget; spec: 100)
+        static final int MAX_POTS = 64;             // relayers with CS waiting for a claim slot
+        static final int PAYEE = 40;                // key32 ‖ whole CS (long)
+        static final int POT = 48;                  // relayer id ‖ csReturn key32 ‖ CS units
+        static final long MAX_PAYEE_CS = 1_000_000_000_000L;   // whole CS of one payee entry
+
         BigDecimal buybackFund = Amt.ZERO;      // csUSDC from fees, not yet spent (§5.1)
+        BigDecimal epochFund = Amt.ZERO;        // buybackFund at the epoch roll
+        BigDecimal sliceBudget = Amt.ZERO;      // floor6(epochFund / 168)
+        BigDecimal csBought = Amt.ZERO;         // CS the slots bought in the current epoch
+        BigDecimal carry = Amt.ZERO;            // CS for the next epoch's pot
+        BigDecimal slotCs = Amt.ZERO;           // what the last slot bought
+        BigDecimal slotSpent = Amt.ZERO;
+        long epochStart;                        // 0 = not started (before the first call in Normal)
+        long epochIndex;
+        long lastSlot = -1L;                    // the hour index of the last slot run
+        long lastDay = -1L;                     // the last UTC day counted in expected
+        final long[] done = new long[2 * MAX_RELAYERS];        // [2 slot] current epoch, [2 slot + 1] previous
+        final long[] expected = new long[2 * MAX_RELAYERS];
+        final long[] condDay = new long[MAX_RELAYERS];         // the last day whose conditions counted
+        final long[] repDay = new long[MAX_RELAYERS];          // the last day whose report counted
+        final TreeMap<Long, byte[]> lists = new TreeMap<>();   // relayer id -> epoch ‖ n × PAYEE
+        byte[] pots = Recs.EMPTY;               // POT records by relayer id
+        Closing closing;
+        transient long touched;                 // slots whose participation flag the last roll changed
+        private transient boolean noSlot;       // close: no new claim entry can be made in this call
 
         void addFee(BigDecimal v) {
             buybackFund = buybackFund.add(v);
         }
 
-        /** Participation of a mint approval (§5.7 step 1). Task 15 counts it in the epoch. */
-        void countApproval(int slot, long id, long now) {
+        /** CS held by the rewards (§10 I4): bought, carried, being allocated, in pots. */
+        BigDecimal csHeld() {
+            BigDecimal s = csBought.add(carry).add(closing == null ? Amt.ZERO : closing.left);
+            for (int off = 40; off < pots.length; off += POT) {
+                s = s.add(Ledger.amount(Recs.getLong(pots, off)));
+            }
+            return s;
         }
 
-        /** Participation of an attestation submission (§5.8, Decision 17). Task 15 counts it in the epoch. */
-        void countAttest(int slot, String kind) {
+        // ---- epochs ----------------------------------------------------------------------------
+
+        /**
+         * The epoch roll (§8.4 step 2, Decision 18; see the class comment). Returns true when it
+         * started the first epoch or rolled; touched = the slots whose participation flag changed.
+         */
+        boolean roll(long now, Registry reg) {
+            touched = 0L;
+            if (epochStart == 0L) {
+                epochStart = Math.max(HOUR_MS, now - now % HOUR_MS);
+                epochIndex = 0L;
+                newFund();
+                return true;
+            }
+            if (now < epochStart + EPOCH_MS) {
+                return false;
+            }
+            long k = (now - epochStart) / EPOCH_MS;
+            long ended = epochIndex;
+            byte[] elig = eligible(reg, epochStart);
+            participationRule(reg, k);
+            for (int i = 0; i < done.length; i += 2) {
+                done[i + 1] = k == 1L ? done[i] : 0L;
+                expected[i + 1] = k == 1L ? expected[i] : 0L;
+                done[i] = 0L;
+                expected[i] = 0L;
+            }
+            BigDecimal pot = csBought.add(carry).add(closing == null ? Amt.ZERO : closing.left);
+            csBought = Amt.ZERO;
+            carry = Amt.ZERO;
+            closing = null;
+            int n = elig.length / Closing.REC;
+            if (n > 0 && pot.signum() > 0) {
+                Closing c = new Closing();
+                c.epoch = ended;
+                c.pot = pot;
+                c.left = pot;
+                c.share = pot.divide(BigDecimal.valueOf(n), 6, RoundingMode.DOWN);
+                c.elig = elig;
+                closing = c;
+                dropLists(ended - 1);
+            } else {
+                carry = pot;
+                dropLists(ended);
+            }
+            epochStart += k * EPOCH_MS;
+            epochIndex += k;
+            newFund();
+            return true;
         }
 
-        /** Participation of a digest submission (§7.6, Decision 17). Task 15 counts it in the epoch. */
-        void countDigest(int slot, long period) {
+        private void newFund() {
+            epochFund = buybackFund;
+            sliceBudget = epochFund.divide(BigDecimal.valueOf(EPOCH_SLOTS), 6, RoundingMode.DOWN);
+        }
+
+        /** Active for the whole epoch (from start on) with done ≥ 80 % of expected; by relayer id. */
+        private byte[] eligible(Registry reg, long start) {
+            byte[] out = new byte[MAX_RELAYERS * Closing.REC];
+            int n = 0;
+            for (Relayer r : reg.relayers.values()) {
+                if (r.slot < 0 || r.status != RS_ACTIVE || Math.max(r.activatedAt, r.activeSince) > start
+                        || n >= MAX_RELAYERS) {
+                    continue;
+                }
+                long d = done[2 * r.slot];
+                long e = expected[2 * r.slot];
+                if (e > 0L && 5L * d < 4L * e) {
+                    continue;
+                }
+                Recs.putLong(out, n * Closing.REC, r.id);
+                System.arraycopy(Addr.key(r.csReturn), 0, out, n * Closing.REC + 8, 32);
+                n++;
+            }
+            return Arrays.copyOf(out, n * Closing.REC);
+        }
+
+        /**
+         * §8.6, Decision 17: done < 50 % of expected over the two complete epochs before the roll
+         * (k epochs ended: the current counters and, when k = 1, the previous ones) sets the
+         * participation reason of an Active or Inactive relayer, otherwise clears it.
+         */
+        private void participationRule(Registry reg, long k) {
+            for (Relayer r : reg.relayers.values()) {
+                if (r.slot < 0 || (r.status != RS_ACTIVE && r.status != RS_INACTIVE)) {
+                    continue;
+                }
+                int i = 2 * r.slot;
+                long d = k == 1L ? done[i] + done[i + 1] : k == 2L ? done[i] : 0L;
+                long e = k == 1L ? expected[i] + expected[i + 1] : k == 2L ? expected[i] : 0L;
+                int before = r.inactiveReasons;
+                r.inactiveReasons = e > 0L && 2L * d < e ? before | IR_PARTICIPATION : before & ~IR_PARTICIPATION;
+                if (r.inactiveReasons != before) {
+                    touched |= 1L << r.slot;
+                }
+            }
+        }
+
+        // ---- slots -----------------------------------------------------------------------------
+
+        boolean slotDue(long now) {
+            return now / HOUR_MS > lastSlot;
+        }
+
+        /**
+         * The buyback of the slot of now (§8.4 step 3), or null when the slot already ran. skip
+         * (paused or blocked) consumes the slot without buying; so do no reference price, no budget
+         * and an empty book. Moves the asks only: the caller pays the makers (Ledger.settle) and
+         * records the fills in the band. Never throws.
+         */
+        TakeResult runSlot(long now, boolean skip, Book book, Band band, Params p, String taker) {
+            if (!slotDue(now)) {
+                return null;
+            }
+            BigDecimal budget = sliceBudget.min(buybackFund);
+            TakeResult r;
+            if (skip || budget.signum() <= 0 || band.refPrice.signum() == 0) {
+                r = new TakeResult();
+            } else {
+                r = book.takeAsks(taker, budget, null, Book.clamp(band.floor(p)), Book.clamp(band.ceil(p)), Amt.ZERO,
+                        MAX_SLOT_FILLS);
+            }
+            afterSlot(r, now);
+            return r;
+        }
+
+        /** The slot of now is consumed; the fund pays what the fills cost, the CS join the epoch's. */
+        void afterSlot(TakeResult r, long now) {
+            lastSlot = Math.max(lastSlot, now / HOUR_MS);
+            BigDecimal spent = r.usdcGross.add(r.fee);
+            buybackFund = buybackFund.subtract(spent);
+            csBought = csBought.add(r.cs);
+            slotCs = r.cs.setScale(6, RoundingMode.DOWN);
+            slotSpent = spent.setScale(6, RoundingMode.DOWN);
+        }
+
+        // ---- participation ---------------------------------------------------------------------
+
+        /** One digest expected of every Active slot (the hour's snapshot, §7.6). */
+        void expectHour(long activeMask) {
+            for (long m = activeMask; m != 0L; m &= m - 1) {
+                expected[2 * Long.numberOfTrailingZeros(m)]++;
+            }
+        }
+
+        /** The first call of a UTC day: today's conditions and yesterday's report expected of every Active slot. */
+        boolean expectDay(long day, long activeMask) {
+            if (day <= lastDay) {
+                return false;
+            }
+            lastDay = day;
+            for (long m = activeMask; m != 0L; m &= m - 1) {
+                expected[2 * Long.numberOfTrailingZeros(m)] += 2L;
+            }
+            return true;
+        }
+
+        /** A mint: one approval expected of every Active slot, done by the approvers of the minted hash. */
+        void onMint(long approvers, long activeMask) {
+            for (long m = activeMask; m != 0L; m &= m - 1) {
+                int s = Long.numberOfTrailingZeros(m);
+                expected[2 * s]++;
+                if ((approvers & (1L << s)) != 0L) {
+                    done[2 * s]++;
+                }
+            }
+        }
+
+        void countDone(int slot) {
+            done[2 * slot]++;
+        }
+
+        /** Today's conditions, once per slot and day (a repeat or another day counts nothing). */
+        boolean countConditions(int slot, long day, long today) {
+            if (day != today || condDay[slot] >= day) {
+                return false;
+            }
+            condDay[slot] = day;
+            done[2 * slot]++;
+            return true;
+        }
+
+        /** Yesterday's participation report, once per slot and day (its other chunk or a repeat: nothing). */
+        boolean countReport(int slot, long day, long today) {
+            if (day != today - 1 || repDay[slot] >= day) {
+                return false;
+            }
+            repDay[slot] = day;
+            done[2 * slot]++;
+            return true;
+        }
+
+        /** conditionDivergences (§5.8, rewards only): n fewer done this epoch, never below 0. */
+        void penalize(int slot, int n) {
+            done[2 * slot] = Math.max(0L, done[2 * slot] - n);
+        }
+
+        /** {done, expected} of the current epoch. */
+        long[] participation(int slot) {
+            return new long[] {done[2 * slot], expected[2 * slot]};
+        }
+
+        /** Decision 8: the counters of a slot given to another relayer start empty. */
+        void clearSlot(int slot) {
+            done[2 * slot] = 0L;
+            done[2 * slot + 1] = 0L;
+            expected[2 * slot] = 0L;
+            expected[2 * slot + 1] = 0L;
+            condDay[slot] = 0L;
+            repDay[slot] = 0L;
+        }
+
+        // ---- payees (§5.8) ---------------------------------------------------------------------
+
+        /**
+         * The `wallet:amount,...` part of a payees payload: canonical Credits wallets, whole CS
+         * (1 to MAX_PAYEE_CS, no leading zeros), by amount descending then raw key ascending, each
+         * wallet once (`mismatch`), at most MAX_PAYEES (`limit`); "" is an empty list. Packed
+         * PAYEE bytes per entry.
+         */
+        static byte[] parsePayees(String body) {
+            if (body.isEmpty()) {
+                return Recs.EMPTY;
+            }
+            String[] items = body.split(",", -1);
+            if (items.length > MAX_PAYEES) {
+                throw err("limit", "at most " + MAX_PAYEES + " payees per relayer");
+            }
+            byte[] out = new byte[items.length * PAYEE];
+            TreeSet<String> seen = new TreeSet<>();
+            for (int i = 0; i < items.length; i++) {
+                String it = items[i];
+                int c = it.indexOf(':');
+                byte[] k = c < 1 ? null : Addr.keyOrNull(it.substring(0, c));
+                if (k == null || !seen.add(it.substring(0, c))) {
+                    throw err("mismatch", "a payee is wallet:amount, each wallet once");
+                }
+                long a = Life.number(it.substring(c + 1));
+                if (a == 0L || a > MAX_PAYEE_CS) {
+                    throw err("mismatch", "a payee amount is 1 to " + MAX_PAYEE_CS + " whole CS");
+                }
+                int off = i * PAYEE;
+                System.arraycopy(k, 0, out, off, 32);
+                Recs.putLong(out, off + 32, a);
+                if (i > 0) {
+                    long prev = Recs.getLong(out, off - PAYEE + 32);
+                    if (a > prev || (a == prev && Attest.compareKeys(out, off - PAYEE, out, off) >= 0)) {
+                        throw err("mismatch", "payees sorted by amount descending, then by key");
+                    }
+                }
+            }
+            return out;
+        }
+
+        /** An accepted payee list of relayerId for epoch (replaces the relayer's older one). */
+        void acceptPayees(long relayerId, long epoch, byte[] packed) {
+            byte[] v = new byte[8 + packed.length];
+            Recs.putLong(v, 0, epoch);
+            System.arraycopy(packed, 0, v, 8, packed.length);
+            lists.put(relayerId, v);
+        }
+
+        /** The accepted list of relayerId for epoch (epoch ‖ entries), or null. */
+        byte[] list(long relayerId, long epoch) {
+            byte[] v = lists.get(relayerId);
+            return v != null && Recs.getLong(v, 0) == epoch ? v : null;
+        }
+
+        private void dropLists(long upTo) {
+            java.util.Iterator<byte[]> it = lists.values().iterator();
+            while (it.hasNext()) {
+                if (Recs.getLong(it.next(), 0) <= upTo) {
+                    it.remove();
+                }
+            }
+        }
+
+        // ---- close -----------------------------------------------------------------------------
+
+        boolean closePending() {
+            return closing != null;
+        }
+
+        /**
+         * closeEpoch (§8.4 step 5, Decision 26): retries the pots, then allocates the open close, at
+         * most budget credits in all (a zero part costs nothing). Returns the credits made. Never
+         * throws for a full claim table (see the class comment).
+         */
+        int close(int budget, CsBook cs, Params p) {
+            noSlot = false;
+            int used = 0;
+            for (int i = 0; i < pots.length / POT && used < budget; ) {
+                String w = Base58.encode(Recs.slice(pots, i * POT + 8, 32));
+                used++;
+                if (creditable(cs, w)) {
+                    cs.credit(w, Ledger.amount(Recs.getLong(pots, i * POT + 40)));
+                    pots = Recs.remove(pots, POT, i);
+                } else {
+                    i++;
+                }
+            }
+            while (closing != null && used < budget) {
+                used += step(cs, p);
+            }
+            return used;
+        }
+
+        /** csClaimable[w] can be credited now; once no new entry can be made, none can in this call. */
+        private boolean creditable(CsBook cs, String w) {
+            if (cs.claimableOf(w).signum() > 0) {
+                return true;
+            }
+            if (noSlot || !cs.canCredit(w)) {
+                noSlot = true;
+                return false;
+            }
+            return true;
+        }
+
+        /** One part of the close (0 or 1 credit). */
+        private int step(CsBook cs, Params p) {
+            Closing c = closing;
+            if (c.next >= c.count()) {
+                finish();
+                return 0;
+            }
+            long id = c.relayerId(c.next);
+            byte[] list = list(id, c.epoch);
+            int m = list == null ? 0 : (list.length - 8) / PAYEE;
+            BigDecimal amt = split(c.share, list, p.ownerShare)[c.step];
+            int used = 0;
+            if (amt.signum() > 0) {
+                used = 1;
+                String w = c.step == 0 ? c.csReturn(c.next)
+                        : Base58.encode(Recs.slice(list, 8 + (c.step - 1) * PAYEE, 32));
+                if (creditable(cs, w)) {
+                    cs.credit(w, amt);
+                } else if (c.step == 0) {
+                    toPot(id, Recs.slice(c.elig, c.next * Closing.REC + 8, 32), amt);
+                } else {
+                    carry = carry.add(amt);
+                }
+                c.left = c.left.subtract(amt);
+            }
+            if (c.step >= m) {
+                c.next++;
+                c.step = 0;
+            } else {
+                c.step++;
+            }
+            if (c.next >= c.count()) {
+                finish();
+            }
+            return used;
+        }
+
+        /**
+         * A relayer's share (§8.4 step 7): [0] csReturn = floor6(share × ownerShare) plus the
+         * rounding of the payees, [j] payee j = floor6(rest × amount_j / Σ amounts); without a
+         * list (or an empty one) the whole share to csReturn.
+         */
+        static BigDecimal[] split(BigDecimal share, byte[] list, BigDecimal ownerShare) {
+            int m = list == null ? 0 : (list.length - 8) / PAYEE;
+            BigDecimal[] out = new BigDecimal[m + 1];
+            if (m == 0) {
+                out[0] = share;
+                return out;
+            }
+            BigDecimal owner = share.multiply(ownerShare).setScale(6, RoundingMode.DOWN);
+            BigDecimal rest = share.subtract(owner);
+            long sum = 0L;
+            for (int j = 0; j < m; j++) {
+                sum += Recs.getLong(list, 8 + j * PAYEE + 32);
+            }
+            BigDecimal total = BigDecimal.valueOf(sum);
+            BigDecimal paid = Amt.ZERO;
+            for (int j = 0; j < m; j++) {
+                out[j + 1] = rest.multiply(BigDecimal.valueOf(Recs.getLong(list, 8 + j * PAYEE + 32)))
+                        .divide(total, 6, RoundingMode.DOWN);
+                paid = paid.add(out[j + 1]);
+            }
+            out[0] = share.subtract(paid);
+            return out;
+        }
+
+        private void finish() {
+            carry = carry.add(closing.left);
+            dropLists(closing.epoch);
+            closing = null;
+        }
+
+        /** The csReturn part of relayerId kept until a claim slot frees (MAX_POTS; beyond: carried). */
+        private void toPot(long relayerId, byte[] ret, BigDecimal amt) {
+            byte[] k = new byte[8];
+            Recs.putLong(k, 0, relayerId);
+            int i = Recs.find(pots, POT, k, 8);
+            if (i < 0) {
+                if (pots.length / POT >= MAX_POTS) {
+                    carry = carry.add(amt);
+                    return;
+                }
+                i = -i - 1;
+                pots = Recs.insert(pots, POT, i, Recs.rec(POT, k));
+                System.arraycopy(ret, 0, pots, i * POT + 8, 32);
+            }
+            Recs.putLong(pots, i * POT + 40, Recs.getLong(pots, i * POT + 40) + Ledger.units(amt));
+        }
+
+        int potCount() {
+            return pots.length / POT;
+        }
+
+        // ---- getters ---------------------------------------------------------------------------
+
+        /** getEpoch (see the README). */
+        String json(long now) {
+            StringBuilder ps = new StringBuilder("[");
+            for (int i = 0; i < potCount(); i++) {
+                ps.append(i == 0 ? "" : ",").append(Json.obj().put("relayerId", Recs.getLong(pots, i * POT))
+                        .put("csReturn", Base58.encode(Recs.slice(pots, i * POT + 8, 32)))
+                        .put("amount", Ledger.amount(Recs.getLong(pots, i * POT + 40))).end());
+            }
+            StringBuilder ls = new StringBuilder("[");
+            for (Map.Entry<Long, byte[]> e : lists.entrySet()) {
+                ls.append(ls.length() == 1 ? "" : ",").append(Json.obj().put("relayerId", e.getKey())
+                        .put("epoch", Recs.getLong(e.getValue(), 0)).put("count", (e.getValue().length - 8) / PAYEE).end());
+            }
+            return Json.obj().put("epochIndex", epochIndex).put("epochStart", epochStart)
+                    .put("epochEnd", epochStart == 0L ? 0L : epochStart + EPOCH_MS).put("lastSlot", lastSlot)
+                    .put("buybackFund", buybackFund).put("epochFund", epochFund).put("sliceBudget", sliceBudget)
+                    .put("slotCs", slotCs).put("slotSpent", slotSpent).put("csBought", csBought).put("carry", carry)
+                    .put("rollDue", epochStart != 0L && now >= epochStart + EPOCH_MS)
+                    .raw("closing", closing == null ? "null" : closing.json()).raw("pots", ps.append(']').toString())
+                    .raw("payees", ls.append(']').toString()).end();
         }
     }
 
@@ -6326,6 +6894,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         BigDecimal bandUp;          // daily band above refPrice (D11: 20 %, 5-100 %)
         BigDecimal bandMinTrade;    // csUSDC value of a qualifying fill (D17: 100, 10-10,000)
         int bandIdleDays;           // idle days before the anti-freeze decay (D11: 3, 1-30)
+        BigDecimal ownerShare;      // of a relayer's reward to its csReturn, the rest to its payees (§8.4: 20 %, ≤ 50 %)
 
         static Params initial() {
             Params p = new Params();
@@ -6340,6 +6909,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             p.bandUp = new BigDecimal(BAND_UP);
             p.bandMinTrade = new BigDecimal("100.000000");
             p.bandIdleDays = 3;
+            p.ownerShare = new BigDecimal("0.20");
             return p;
         }
     }
@@ -6711,6 +7281,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 r.founder = true;
                 r.founderKey = r.evmSigner;
                 r.activatedAt = now;
+                r.activeSince = now;
                 r.inactiveReasons = 0;
                 mints.clearSlot(r.slot);    // no approval exists before Normal; kept for Decision 8's rule
             }
@@ -7008,7 +7579,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case M_VOTE_APPLICATION:        // §5.12: Normal, also paused (finding 9: the clock stops); not blocked
                     return C_NORMAL | C_PAUSED | C_FULL;
                 case M_ACTIVATE:                // §5.12: Normal, not paused, not blocked
+                case M_BUYBACK_TICK:            // §5.12: Normal; not paused, not blocked (the lazy slot skips then)
                     return C_NORMAL;
+                case M_CLOSE_EPOCH:             // §5.12: Normal, paused (allocation of what was bought), blocked
+                    return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 case M_PAYABLE_BOND:            // §5.12: Bootstrap and Normal; not paused, not blocked
                 case M_APPLY_RELAYER:
                     return C_BOOTSTRAP | C_NORMAL;
@@ -7110,15 +7684,44 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private long begin(int method) {
         long now = life.tick(getBlockchainTimeMills());
         if (life.state == ST_NORMAL) {
-            // Decision 30: (epoch roll, Task 15) → band roll → digest snapshot → (slot buyback, Task 15) → …
+            // Decision 30: epoch roll → band roll → digest snapshot → slot buyback (unless paused or blocked) → …
+            if (rewards.roll(now, registry)) {
+                settleStatuses(rewards.touched, now);   // the participation rule of the roll (§8.6)
+            }
             band.roll(now / DAY_MS, params, life.conservativePrice, Band.pausedFrom(pause));
             // §7.6: the digest snapshot at the first call of the hour
             digests.snapshot(now / HOUR_MS, ledger.totalSupply, withdrawals.next(), registry.currentNonce(),
                     mints.mintedBelow);
+            if (rewards.lastDay < now / DAY_MS) {
+                rewards.expectDay(now / DAY_MS, activeMask());
+            }
+            if (rewards.slotDue(now)) {
+                rewards.expectHour(activeMask());       // the hour's snapshot: one digest expected (Decision 17)
+                buybackSlot(now);
+            }
         }
         mints.expire(now, MAX_LAZY - MAX_STATUS_UPDATES);
         Gate.check(method, life, pause, now);
         return now;
+    }
+
+    /**
+     * The buyback of the hour slot (§8.4 step 3, D1): at most min(sliceBudget, buybackFund) csUSDC
+     * of the lowest asks inside the day's band, no price limit, no fee, at most 25 fills; skipped
+     * (the slot consumed) while paused or blocked. The fund pays the makers (Ledger.settle: they
+     * hold an entry or a reserved slot), the CS stay in the rewards (csBought, §10 I4), the fills
+     * count in the band like any other. Never throws.
+     */
+    private void buybackSlot(long now) {
+        boolean skip = (Gate.conditions(life, pause, now) & (Gate.C_PAUSED | Gate.C_BLOCKED)) != 0;
+        TakeResult r = rewards.runSlot(now, skip, book, band, params, contractAddress);
+        if (r == null || r.fills.isEmpty()) {
+            return;
+        }
+        band.recordAll(r, contractAddress, now / DAY_MS, params);
+        for (Fill f : r.fills) {
+            ledger.settle(f.maker, f.usdc);
+        }
     }
 
     /** A checked Credits address, returned unchanged (base58 of 32 bytes). */
@@ -7601,10 +8204,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         checkVersion(version, now);
         MintData d = MintData.of(depositId, to, amount, maxCsPrice, evmTxHash);
         long mask = activeMask();
+        long bit = 1L << slot;
+        boolean approvedMinted = (mints.mintedApprovers(depositId) & bit) != 0L;
         MintResult r = mints.approve(d, slot, mask, Registry.threshold(Long.bitCount(mask)), now,
                 attestedNextDepositId(), blockDepositLimit());
         if (r.minted != null) {
             mintFor(r.minted, now);
+            rewards.onMint(mints.mintedApprovers(depositId), mask);     // Decision 17: once per (slot, id)
         }
         if (r.newConflict) {                // the pause starts once, when the conflict appears
             pause.mismatch(now, depositId);
@@ -7622,8 +8228,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if ("evicted".equals(r.code)) {
             return r.code;                  // nothing recorded: re-send once the hash is back (README)
         }
-        if (!"done".equals(r.code) || mints.recentlyMinted(depositId, now)) {
-            rewards.countApproval(slot, depositId, now);
+        if ("done".equals(r.code) && !approvedMinted && (mints.mintedApprovers(depositId) & bit) != 0L
+                && mints.recentlyMinted(depositId, now)) {
+            rewards.countDone(slot);        // a late approval of the minted data within 10 minutes, once
         }
         return "pending".equals(r.code) ? "pending " + r.count : r.code;
     }
@@ -7737,6 +8344,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         pause.clearSlot(r.slot);
         attestations.clearSlot(r.slot);
         digests.clearSlot(r.slot);
+        rewards.clearSlot(r.slot);
         Voters.clearRelayerSlot(registry, r.slot);
         if (life.state == ST_NORMAL) {
             r.voteStart = now;
@@ -7830,7 +8438,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * key evicted the caller earlier and whose hash is absent: nothing recorded; re-send while
      * getAttestation does not count the slot, README). Open kinds: conditions and participation; in
      * Bootstrap the applicants attest, in AwaitingVault only link (Task 8), in Normal the active
-     * relayers. Every recorded submission counts for participation (Decision 17).
+     * relayers; payees (Task 15). Participation (Decision 17) counts today's conditions and yesterday's
+     * report, once per relayer and day (Rewards).
      */
     public String attest(long period, String kind, String payload, String version) {
         long now = begin(M_ATTEST);
@@ -7862,13 +8471,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             ret = attestLink(r, period, payload, now);
         } else if (K_VOTERS.equals(kind)) {
             ret = attestVoters(r, period, payload, today, repeat);
+        } else if (K_PAYEES.equals(kind)) {
+            ret = attestPayees(r, period, payload);
         } else {
             repeat[0] = attestations.slotState(K_VAULT, period, 0, r.slot) == Attest.SLOT_COUNTED;
             ret = attestVault(r, period, payload, now);
         }
         r.version = version;
-        if (!"evicted".equals(ret) && !repeat[0]) {
-            rewards.countAttest(r.slot, kind);
+        if (life.state == ST_NORMAL && !"evicted".equals(ret)) {     // Decision 17: once per slot and day
+            if (K_CONDITIONS.equals(kind)) {
+                rewards.countConditions(r.slot, period, today);
+            } else if (K_PARTICIPATION.equals(kind)) {
+                rewards.countReport(r.slot, period, today);
+            }
         }
         settleStatuses(touched[0], now);
         return ret;
@@ -7894,7 +8509,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             open = K_LINK.equals(kind);
         } else {
             open = K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind)
-                    || (!bootstrap && (K_VAULT.equals(kind) || K_VOTERS.equals(kind)));
+                    || (!bootstrap && (K_VAULT.equals(kind) || K_VOTERS.equals(kind) || K_PAYEES.equals(kind)));
         }
         if (!open) {
             throw err("state", "kind " + kind + " is not open in this state");
@@ -8024,7 +8639,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             int slot = Long.numberOfTrailingZeros(m);
             Relayer x = bySlot[slot];
             if (x != null) {
-                x.conditionDivergences += attestations.divergencePairs(K_CONDITIONS, day, slot, subjectSlot, index);
+                int pairs = attestations.divergencePairs(K_CONDITIONS, day, slot, subjectSlot, index);
+                x.conditionDivergences += pairs;
+                rewards.penalize(slot, pairs);  // rewards only (§5.8): fewer done in the epoch
             }
         }
     }
@@ -8145,6 +8762,55 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         t.states[i] = Tally.DONE;
         applyVaultView(v, period, now);
+        return "accepted";
+    }
+
+    /**
+     * payees = `relayerId|wallet:amount,...` (§5.8, Decision 10): period = the current epoch index
+     * (`time`), chunk = relayerId, a relayer holding a slot (`mismatch`); the list as
+     * Rewards.parsePayees (whole CS, by amount descending then key, at most MAX_PAYEES). Refused
+     * (`state`) while the close of the previous epoch is open: relayers call closeEpoch until "done"
+     * first, so a list never replaces one the close still needs. An exact payload: accepted at T
+     * active relayers (one accepted list per relayer and epoch); the accepted list is the relayer's
+     * payees at the close of this epoch.
+     */
+    private String attestPayees(Relayer me, long period, String payload) {
+        if (period != rewards.epochIndex) {
+            throw err("time", "payees are attested for the current epoch " + rewards.epochIndex);
+        }
+        if (rewards.closePending()) {
+            throw err("state", "closeEpoch first: the close of epoch " + rewards.closing.epoch + " is open");
+        }
+        int bar = payload.indexOf('|');
+        if (bar < 0 || payload.indexOf('|', bar + 1) >= 0) {
+            throw err("mismatch", "relayerId|wallet:amount,...");
+        }
+        long id = number(payload.substring(0, bar));
+        Relayer s = registry.byId(id);
+        if (s == null || s.slot < 0 || id > Integer.MAX_VALUE) {
+            throw err("mismatch", "relayer " + id + " holds no slot");
+        }
+        byte[] list = Rewards.parsePayees(payload.substring(bar + 1));
+        byte[] hash = payloadHash(payload);
+        long counted = attesters();
+        long mask = attestations.submitExact(K_PAYEES, period, (int) id, hash, me.slot, counted);
+        if (mask == 0L) {
+            return "evicted";
+        }
+        Tally t = attestations.tally(K_PAYEES, period, (int) id);
+        int i = t.find(Mints.words(hash));
+        if (t.states[i] == Tally.DONE) {
+            return "accepted";
+        }
+        boolean other = false;
+        for (byte st : t.states) {
+            other |= st == Tally.DONE;
+        }
+        if (other || !acceptedPositive(mask, -1)) {
+            return "pending " + Long.bitCount(mask & counted);
+        }
+        t.states[i] = Tally.DONE;
+        rewards.acceptPayees(id, period, list);
         return "accepted";
     }
 
@@ -8384,8 +9050,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
         me.version = version;
-        if (!repeat) {
-            rewards.countDigest(me.slot, period);
+        if (!repeat && me.status == RS_ACTIVE) {
+            rewards.countDone(me.slot);     // Decision 17; an Inactive relayer's digest is compared, not credited
         }
         settleStatuses(marks, now);
         return ret;
@@ -8578,6 +9244,37 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     private static final String[] STATE_NAMES = {"Bootstrap", "AwaitingVault", "Normal"};
 
+    // ---- Buyback and rewards (§8.4; Task 15) ----------------------------------------------------
+
+    /**
+     * buybackTick() (§5.4, anyone; Normal, not paused, not blocked): the slot buyback of §8.4 step 3
+     * runs at the start of every state-changing call (begin); this call only triggers it. Returns
+     * "slot <hour index> bought <cs> for <csUSDC>" of the current hour's slot, whichever call ran it.
+     */
+    public String buybackTick() {
+        begin(M_BUYBACK_TICK);
+        return "slot " + rewards.lastSlot + " bought " + rewards.slotCs.toPlainString() + " for "
+                + rewards.slotSpent.toPlainString();
+    }
+
+    /**
+     * closeEpoch() (§5.4, anyone; Normal, also paused or blocked): allocates the CS bought in the
+     * ended epoch (§8.4 steps 5 and 7), at most 100 credits per call, after retrying the pots of
+     * rewards no claim slot could take. Returns "done" (nothing left to allocate) or "more"
+     * (call again; Decision 26). Never fails for a full claim table (Rewards).
+     */
+    public String closeEpoch() {
+        begin(M_CLOSE_EPOCH);
+        rewards.close(Rewards.MAX_ALLOCATIONS, csBook, params);
+        return rewards.closePending() ? "more" : "done";
+    }
+
+    /** The epoch, the fund, the slot, the open close, the pots and the payee lists (README); stored values. */
+    @Getter
+    public String getEpoch() {
+        return rewards.json(Math.max(getBlockchainTimeMills(), life.lastTime));
+    }
+
     /**
      * The contract state (Decision 26): {"state","now","pause":{...},"blocked","blockDepositLimit",
      * "nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold",
@@ -8597,8 +9294,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("u", Registry.unpauseThreshold(n)).put("delayThreshold", DELAY_THRESHOLD)
                 .put("creditsConfirmations", CREDITS_CONFIRMATIONS)
                 .put("proofDepth", Proof.depthBlocks(CREDITS_CONFIRMATIONS))
-                .put("signerNonce", registry.currentNonce()).put("lastSlot", 0L).put("epochIndex", 0L)
-                .put("epochStart", 0L).put("epochCloseDue", false)
+                .put("signerNonce", registry.currentNonce()).put("lastSlot", rewards.lastSlot)
+                .put("epochIndex", rewards.epochIndex).put("epochStart", rewards.epochStart)
+                .put("epochCloseDue", rewards.closePending()
+                        || (rewards.epochStart != 0L && now >= rewards.epochStart + Rewards.EPOCH_MS))
                 .raw("link", life.link == null ? "null" : life.link.json())
                 .raw("vaultView", life.vaultView == null ? "null" : life.vaultView.json()).end();
     }
@@ -8704,7 +9403,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (sb.length() > 1) {
                 sb.append(',');
             }
-            sb.append(r.json(now));
+            sb.append(relayerJson(r, now));
         }
         return sb.append(']').toString();
     }
@@ -8713,7 +9412,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Getter
     public String getRelayer(long id) {
         Relayer r = registry.byId(id);
-        return r == null ? "" : r.json(Math.max(getBlockchainTimeMills(), life.lastTime));
+        return r == null ? "" : relayerJson(r, Math.max(getBlockchainTimeMills(), life.lastTime));
+    }
+
+    /**
+     * Relayer.json plus (additive, Task 15) participation {"done","expected"} of the current epoch
+     * (Decision 17, 0 without a slot), exitAt, removedFromVaultAt, excessReleaseAt, inactiveSince.
+     */
+    private String relayerJson(Relayer r, long now) {
+        long[] p = r.slot < 0 ? new long[2] : rewards.participation(r.slot);
+        String j = r.json(now);
+        return j.substring(0, j.length() - 1) + "," + Json.obj().raw("participation",
+                Json.obj().put("done", p[0]).put("expected", p[1]).end()).put("exitAt", r.exitAt)
+                .put("removedFromVaultAt", r.removedFromVaultAt).put("excessReleaseAt", r.excessReleaseAt)
+                .put("inactiveSince", r.inactiveSince).end().substring(1);
     }
 
     /**
@@ -8968,10 +9680,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("bonds", registry.sumBonds())
                 .put("bondDeposits", csBook.sumBondDeposits())
                 .put("reserve", registry.slashReserveCs)
+                .put("rewards", rewards.csHeld())
                 .put("dust", csBook.dust.setScale(6, RoundingMode.DOWN))
                 .put("csLiabilities", csBook.sumClaimable().setScale(6, RoundingMode.DOWN).add(book.asksEscrowCs)
                         .add(book.bidFilledCs).add(registry.sumBonds())
-                        .add(csBook.sumBondDeposits()).add(registry.slashReserveCs)
+                        .add(csBook.sumBondDeposits()).add(registry.slashReserveCs).add(rewards.csHeld())
                         .add(csBook.dust.setScale(6, RoundingMode.DOWN)))
                 .end();
     }

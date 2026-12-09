@@ -262,3 +262,58 @@ def test_appeal_within_30_days(bridge, clock, rels7, alice):
     assert bridge.getj("getReserve", L(r5.id))["proverProposal"] is False
     a = bridge.accounts()
     assert a["reserve"] == "200000.000000"
+
+
+NEW_VAULT = "0x" + "22" * 20
+FALLBACK = "0x" + "33" * 20
+
+
+def sign_claim1(account, wid, amount_units, credits_to: bytes, to=NEW_VAULT, fallback=FALLBACK) -> str:
+    msg = eip712.claim_message(wid, 1, to, amount_units, credits_to, fallback)
+    return "0x" + eip712.sign(account.key, "Claim", msg, vault_domain()).hex()
+
+
+def prove1(b, who, wid, amount, credits_to: bytes, sig, to=NEW_VAULT, fallback=FALLBACK, path=""):
+    return b.call(who, "proveFalseSignature", L(wid), I(1), S(to), D(amount), S(b58(credits_to)), S(fallback),
+                  S(sig), S(path))
+
+
+def test_kind1_proofs(bridge, clock, rels7, alice):
+    """Kind 1 (migration) claims, signed with eth-account: a false-amount kind-1 claim is proven; an
+    honest kind-1 signature (one that names the recorded data, or an id inside the margin) is never.
+    Recorded kind-1 withdrawals need migrate (Task 17): ProofTest.testKind1RecordHonestAndFalse
+    covers the honest kind-1 record kept and compacted."""
+    mint(bridge, rels7, 0, alice, "1000")
+    wid = int(bridge.ok(alice, "burnForEvm", D("100"), S(BOB_EVM)))           # a kind-0 record 99.95
+    clock.advance(ms=bridge.getj("getState")["proofDepth"] * 2000)
+    r2, r3 = rels7[2], rels7[3]
+    nxt = int(bridge.get("getNextWithdrawalId"))
+    inside = sign_claim1(r2.evm_signer, nxt + 10, 99_950_000, alice)
+    r = prove1(bridge, key("carol"), nxt + 10, "99.95", alice, inside)          # inside the margin: honest
+    assert not r["ok"] and bm.error_message(r["error"]).startswith("proof")
+    # kind 1 with another amount for the recorded id: false (the record is kind 0, 99.95)
+    false = sign_claim1(r3.evm_signer, wid, 500_000_000, alice)
+    r = prove1(bridge, key("carol"), wid, "500", alice, false, path="0x" + "00" * 32)   # no path when kept
+    assert not r["ok"] and bm.error_message(r["error"]).startswith("proof")
+    r = prove1(bridge, key("carol"), wid, "500", alice, false)
+    assert r["ok"], r["error"]
+    assert int(r["ret"]) == r3.id and relayer(bridge, r3)["status"] == "Slashed"
+    # kind 1 beyond the margin, signed with a high amount: false at once
+    far = nxt + 64
+    sig = sign_claim1(r2.evm_signer, far, 900_000_000, alice)
+    bad = prove1(bridge, key("carol"), far, "900", key("bob"), sig)             # other creditsTo: another signer
+    assert not bad["ok"] and bm.error_message(bad["error"]).startswith("proof")
+    r = prove1(bridge, key("carol"), far, "900", alice, sig)
+    assert r["ok"], r["error"]
+    assert int(r["ret"]) == r2.id
+    assert bridge.accounts()["reserve"] == "200000.000000"
+
+
+def test_huge_amount_refused_fast(bridge, rels3, alice):
+    """Fix round 1: an amount whose rescaling would cost seconds is refused from its magnitude."""
+    r0 = rels3[0]
+    sig = sign_claim(r0.evm_signer, 100, 1)
+    for amount in ("1e5000000", "1e-5000000", "1E+2147483647"):
+        prove_fails(bridge, alice, 100, amount, sig, prefix="amount")
+        bridge.fails(alice, "transfer", S(b58(key("bob"))), D(amount), prefix="amount")
+        bridge.fails(alice, "burnForEvm", D(amount), S(BOB_EVM), prefix="amount")

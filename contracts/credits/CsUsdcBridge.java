@@ -152,6 +152,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         private Amt() {
         }
 
+        /**
+         * The magnitude rules every argument passes before any rescaling (fix round 1: a setScale or
+         * a stripTrailingZeros of a value like 1E+5000000 or 1E-5000000 costs seconds and memory on
+         * the executor shared by every contract): a non-zero v with more than maxDigits integer
+         * digits, or with more than 6 decimals, is refused (`amount`) from its precision and scale
+         * alone (long arithmetic: the scale may be ±2^31). stripTrailingZeros runs only when the
+         * scale exceeds 6 by less than the precision, so its work is bounded by the digits given.
+         * Zero passes (its rescaling costs nothing; callers normalise it to ZERO).
+         */
+        static void sane(BigDecimal v, int maxDigits, String what) {
+            if (v.signum() == 0) {
+                return;
+            }
+            long precision = v.precision();
+            if (precision - v.scale() > maxDigits) {
+                throw err("amount", what + " too large");
+            }
+            if (v.scale() > 6 && ((long) v.scale() - precision >= 6 || v.stripTrailingZeros().scale() > 6)) {
+                throw err("amount", what + " has more than 6 decimals");
+            }
+        }
+
         /** v at scale 6 if 0 ≤ v ≤ max with at most 6 decimals (positive when positive is set). */
         private static BigDecimal checked(BigDecimal v, BigDecimal max, boolean positive, String what) {
             if (v == null) {
@@ -160,11 +182,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (positive ? v.signum() <= 0 : v.signum() < 0) {
                 throw err("amount", what + (positive ? " must be positive" : " must not be negative"));
             }
+            if (v.signum() == 0) {
+                return ZERO;
+            }
+            sane(v, 20, what);              // every max here is below 10^20
             if (v.compareTo(max) > 0) {
                 throw err("amount", what + " above " + max.toPlainString());
-            }
-            if (v.scale() > 6 && v.stripTrailingZeros().scale() > 6) {
-                throw err("amount", what + " has more than 6 decimals");
             }
             return v.setScale(6, RoundingMode.UNNECESSARY);
         }
@@ -5231,10 +5254,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (kind != Eip712.KIND_EVM && kind != Eip712.KIND_MIGRATION) {
                 throw err("proof", "claim kind " + kind + ": the vault refuses it");
             }
-            if (amount == null || amount.signum() <= 0
-                    || (amount.scale() > 6 && amount.stripTrailingZeros().scale() > 6)) {
+            if (amount == null || amount.signum() <= 0) {
                 throw err("amount", "a claim amount is positive with at most 6 decimals");
             }
+            Amt.sane(amount, 72, "claim amount");      // (2^256 - 1) / 10^6 has 72 integer digits
             BigInteger units = amount.setScale(6, RoundingMode.UNNECESSARY).unscaledValue();
             if (units.bitLength() > 256) {
                 throw err("amount", "not a uint256");

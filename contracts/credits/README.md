@@ -196,6 +196,13 @@ Each name must be declared exactly once as `static final long NAME = ...;` or
 
 ## Units and errors
 
+- **Magnitudes before rescaling** (`Amt.sane`): every `BigDecimal` argument is refused (`amount`)
+  from its precision and scale alone, before any `setScale` or `stripTrailingZeros`, when it is
+  non-zero with more integer digits than its bound (20 for csUSDC, CS and prices; 72 for a proved
+  claim amount, the digits of (2²⁵⁶ − 1)/10⁶) or more than 6 decimals; `stripTrailingZeros` runs
+  only when the scale exceeds 6 by less than the precision. Zero is normalised without rescaling.
+  So `1E+2147483647`, `1e5000000` and `1e-5000000` are refused in microseconds (they took seconds
+  and executor heap before, an executor every contract on the node shares).
 - csUSDC and CS amounts are `BigDecimal` at scale 6; prices are csUSDC per CS at scale 6. An
   argument with trailing zeros or an exponent (`5.000000000`, `1E+3`) is accepted and normalised;
   zero or negative amounts, more than 6 decimals, or values above the bounds (10¹⁵ csUSDC, 10⁸ CS
@@ -499,7 +506,11 @@ slashed relayer's id. Open in every state once linked (C1): Normal, paused, full
    or high-`s` signature or `v` ∉ {27, 28}).
 2. The signer is a key of `signerHistory`, current or rotated (M1), whose record is kept and still
    holds a bond: `bondCs > 0`, not `Exited`, `Slashed` or `Cancelled` (so an `Applied`, `Active`,
-   `Inactive`, `Exiting` or `Rejected`-with-bond record); otherwise `proof`.
+   `Inactive`, `Exiting` or `Rejected`-with-bond record); otherwise `proof`. A `Rejected` record is
+   terminal (no slot, not counted in the 64), but `Slashed` is not: each of the K `Rejected` records
+   still holding its bond can be slashed, so the non-terminal record count can exceed 64 by K
+   (`applyRelayer` then refuses `limit` until records are compacted). Task 16 must compact
+   `Slashed` records (Rejected-origin ones first) once their reserve is settled (N10).
 3. The prover (caller) is neither the relayer's node wallet nor its `csReturn` (`proof`). The
    relayer's `evmWallet` and `evmSigner` are Polygon keys and name no Credits wallet, so nothing
    more can be checked: a relayer proving its own signature from another wallet loses the whole

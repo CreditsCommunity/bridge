@@ -334,4 +334,87 @@ final class ProofTest {
         Check.eq(all, CsUsdcBridge.Gate.row(CsUsdcBridge.M_PROVE_FALSE));      // C1: paused, blocked, migration
         Check.eq(all, CsUsdcBridge.Gate.row(CsUsdcBridge.M_APPEAL));
     }
+
+    // ---- fix round 1: magnitudes bounded before any rescaling ------------------------------------
+
+    static final String[] HOSTILE = {"1e5000000", "1e-5000000", "1E+2147483647", "-1E+2147483647",
+        "1E-2147483647", "7E+5000000", "123456789E+100000"};
+
+    /** body must throw IllegalStateException (prefix) within 50 ms. */
+    static void fast(String prefix, Check.Body body) {
+        long t = System.nanoTime();
+        Check.throwsPrefix(prefix, body);
+        long ms = (System.nanoTime() - t) / 1_000_000;
+        Check.isTrue(ms < 50, "refused in " + ms + " ms");
+    }
+
+    static void testHugeAmountsRefusedFast() {
+        for (String h : HOSTILE) {
+            BigDecimal v = new BigDecimal(h);
+            fast("amount", () -> CsUsdcBridge.Proof.claimHash(7, 0, BOB, v, "", ""));
+            fast("amount", () -> CsUsdcBridge.Proof.claimHash(7, 1, BOB, v, wallet(3), BOB));
+            fast("amount", () -> CsUsdcBridge.Amt.usdc(v));
+            fast("amount", () -> CsUsdcBridge.Amt.usdcOrZero(v));
+            fast("amount", () -> CsUsdcBridge.Amt.cs(v));
+            fast("amount", () -> CsUsdcBridge.Amt.price(v));
+            fast("amount", () -> CsUsdcBridge.Amt.units(v));
+            fast("amount", () -> CsUsdcBridge.Eip712.hashClaim(7, 0, BOB, v, null, null));
+            fast("amount", () -> CsUsdcBridge.MintData.of(0, wallet(3), v, BigDecimal.ZERO, "0x" + "ab".repeat(32)));
+            fast("amount", () -> CsUsdcBridge.MintData.of(0, wallet(3), BigDecimal.ONE, v, "0x" + "ab".repeat(32)));
+            CsUsdcBridge.Ledger l = StateBudgetTest.balances(2);
+            fast("amount", () -> l.transfer(Keys.wallet(1, 0), Keys.wallet(1, 1), v));
+            fast("amount", () -> l.approve(Keys.wallet(1, 0), Keys.wallet(1, 1), v));
+        }
+        // zero with an extreme exponent: no rescaling work either
+        for (String z : new String[] {"0E+2147483647", "0E-2147483647"}) {
+            BigDecimal v = new BigDecimal(z);
+            long t = System.nanoTime();
+            Check.eq("0.000000", CsUsdcBridge.Amt.usdcOrZero(v).toPlainString());
+            Check.eq("0.000000", CsUsdcBridge.Amt.price(v).toPlainString());
+            Check.isTrue((System.nanoTime() - t) / 1_000_000 < 50, "zero fast");
+            fast("amount", () -> CsUsdcBridge.Proof.claimHash(7, 0, BOB, v, "", ""));
+            fast("amount", () -> CsUsdcBridge.Amt.usdc(v));
+        }
+        // the largest uint256 of units is still provable; one unit more is not
+        BigDecimal max = new BigDecimal(java.math.BigInteger.ONE.shiftLeft(256).subtract(java.math.BigInteger.ONE), 6);
+        Check.eq(32, CsUsdcBridge.Proof.claimHash(7, 0, BOB, max, "", "").length);
+        Check.throwsPrefix("amount", () -> CsUsdcBridge.Proof.claimHash(7, 0, BOB, max.add(CsUsdcBridge.Amt.UNIT), "", ""));
+        // trailing zeros still accepted
+        Check.eq(CsUsdcBridge.Hex.of(CsUsdcBridge.Proof.claimHash(7, 0, BOB, new BigDecimal("900"), "", "")),
+                CsUsdcBridge.Hex.of(CsUsdcBridge.Proof.claimHash(7, 0, BOB, new BigDecimal("900.000000000000"), "", "")));
+        Check.eq("5.000000", CsUsdcBridge.Amt.usdc(new BigDecimal("5.000000000")).toPlainString());
+        Check.eq("1000.000000", CsUsdcBridge.Amt.usdc(new BigDecimal("1E+3")).toPlainString());
+    }
+
+    /** Kind 1 (migration): an honest signature over a kind-1 record is never false; other data is. */
+    static void testKind1RecordHonestAndFalse() {
+        CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
+        String vault2 = "0x" + "22".repeat(20);
+        BigDecimal a = new BigDecimal("900.000000");
+        for (long i = 0; i < 2 * BUCKET; i++) {
+            w.add(1, wallet(1), vault2, wallet(3), BOB, a, T0 + i, CsUsdcBridge.Eip712.hashClaim(i, 1, vault2, a,
+                    CsUsdcBridge.Addr.credits(wallet(3)), BOB));
+        }
+        long late = T0 + 100 * DAY;
+        long recent = BUCKET + 3;
+        byte[] honest = CsUsdcBridge.Proof.claimHash(recent, 1, vault2, new BigDecimal("900"), wallet(3), BOB);
+        Check.isTrue(!CsUsdcBridge.Proof.isFalse(recent, honest, w, late, DEPTH_MS, ""), "honest kind 1, kept");
+        byte[] other = CsUsdcBridge.Proof.claimHash(recent, 1, vault2, a, wallet(4), BOB);    // another creditsTo
+        Check.isTrue(CsUsdcBridge.Proof.isFalse(recent, other, w, late, DEPTH_MS, ""), "kind 1, other data");
+        byte[] kind0 = CsUsdcBridge.Proof.claimHash(recent, 0, vault2, a, "", "");
+        Check.isTrue(CsUsdcBridge.Proof.isFalse(recent, kind0, w, late, DEPTH_MS, ""), "kind 0 over a kind-1 record");
+        // compacted
+        List<byte[]> l = new ArrayList<>();
+        for (long i = 0; i < BUCKET; i++) {
+            l.add(CsUsdcBridge.Eip712.hashClaim(i, 1, vault2, a, CsUsdcBridge.Addr.credits(wallet(3)), BOB));
+        }
+        byte[][] sib = WithdrawalsTest.path(l, 10);
+        byte[][] parts = new byte[1 + sib.length][];
+        parts[0] = l.get(10);
+        System.arraycopy(sib, 0, parts, 1, sib.length);
+        byte[] honest10 = CsUsdcBridge.Proof.claimHash(10, 1, vault2, a, wallet(3), BOB);
+        Check.isTrue(!CsUsdcBridge.Proof.isFalse(10, honest10, w, late, DEPTH_MS, hex(parts)), "honest kind 1, compacted");
+        byte[] fb = CsUsdcBridge.Proof.claimHash(10, 1, vault2, a, wallet(3), "0x" + "33".repeat(20));
+        Check.isTrue(CsUsdcBridge.Proof.isFalse(10, fb, w, late, DEPTH_MS, hex(parts)), "kind 1, other fallback");
+    }
 }

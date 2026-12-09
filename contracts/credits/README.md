@@ -635,12 +635,14 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   a part (csReturn or payee) that cannot get a claim slot is kept as **owed** to its wallet
   (`getEpoch` `owed`, at most `MAX_OWED` = 256 wallets, enforced, part of `rewards` in
   `getAccounts`), retried first at every `closeEpoch`; a retry is charged to the 100 credits only
-  when it credits (a wallet with a claim entry, or a free claim slot), so owed wallets that cannot
-  be paid never starve the close. A relayer is allocated only when all its parts fit, planned before
-  any change: a wallet without a claim entry takes a free claim slot (counted as the plan uses them,
-  owed wallets included; no displacement of small claims here), else its owed entry, else a new owed
-  entry within `MAX_OWED`. Otherwise the close stops before that relayer (`more`) and resumes once
-  claims are delivered (`deliverCs`, anyone).
+  when it credits (a wallet with a claim entry, or a new entry `canCredit` allows), so owed wallets
+  that cannot be paid never starve the close. A relayer is allocated only when all its parts fit,
+  planned before any change with its parts summed per wallet (one credit per wallet): a wallet
+  without a claim entry takes a new claim entry while the plan has some left (free slots plus the
+  claims below 0.001 CS of other wallets, which `CsBook.credit` displaces to the CS dust, as for any
+  credit), else its owed entry, else a new owed entry within `MAX_OWED`; existing claims are credited
+  first. Otherwise the close stops before that relayer (`more`) and resumes once claims are
+  delivered (`deliverCs`, anyone). A table full of sub-0.001 claims therefore never stalls a close.
   Meanwhile: slots keep buying (into the new epoch), payee lists are accepted (below), and the next
   roll merges only the shares not allocated yet, so a waiting close never holds owed CS hostage nor
   redistributes them.

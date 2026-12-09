@@ -498,6 +498,36 @@ final class RewardsTest {
         Check.eq(CsUsdcBridge.Rewards.MAX_OWED, r.owedCount());
     }
 
+    /**
+     * Fix round 1c: a claim table full of claims below 0.001 CS (displaceable by CsBook.credit) does
+     * not stall the close nor the owed retries: each new entry displaces one of them to the dust.
+     */
+    static void testDustClaimsDoNotStallClose() {
+        CsUsdcBridge.Registry reg = world(3);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        String payee = Keys.wallet(41, 0);
+        r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(payee + ":1"));
+        seedOwed(r, 82, 5);                                     // 5 owed wallets without claims
+        r.csBought = d("9.000000");
+        r.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        for (int i = 0; i < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            cs.credit(Keys.wallet(60, i), d("0.0005"));         // undeliverable, displaceable
+        }
+        BigDecimal before = cs.sumClaimable().add(cs.dust).add(r.csHeld());
+        Check.eq(5 + 4, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));   // 5 retries + 4 wallets paid
+        Check.isTrue(!r.closePending(), "the close made progress and ended");
+        Check.eq(0, r.owedCount());
+        Check.eq("0.600000", s(claim(cs, ret(0))));
+        Check.eq("2.400000", s(claim(cs, payee)));
+        Check.eq("3.000000", s(claim(cs, ret(1))));
+        Check.eq("3.000000", s(claim(cs, ret(2))));
+        Check.eq("1.000000", s(claim(cs, Keys.wallet(82, 4))));
+        Check.eq((int) CsUsdcBridge.MAX_CLAIMABLE, cs.claimableCount());
+        Check.eq(s(before), s(cs.sumClaimable().add(cs.dust).add(r.csHeld())));   // I4: displaced to dust
+    }
+
     /** Fix round 1: a close opened with ownerShare 0.2 keeps it when Params change mid-close. */
     static void testOwnerShareSnapshot() {
         CsUsdcBridge.Registry reg = world(2);

@@ -1531,6 +1531,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
 
+        /**
+         * Claims below MIN_DELIVERY (displaceable by credit) of wallets not in except: each lets one
+         * new entry in while the table is full (Task 15 fix round 1c).
+         */
+        int undeliverableExcept(java.util.Set<String> except) {
+            int n = 0;
+            for (int j = 0; j < claimableCount(); j++) {
+                if (claimAt(claim, j).compareTo(MIN_DELIVERY) < 0
+                        && !except.contains(Base58.encode(Recs.slice(claim, j * CLM, 32)))) {
+                    n++;
+                }
+            }
+            return n;
+        }
+
         /** The smallest claim below MIN_DELIVERY (ties: the lowest key), or -1. */
         private int undeliverable() {
             int best = -1;
@@ -6862,15 +6877,22 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /**
          * Retries the owed parts, charging the budget only for credits made (fix round 1b): a
-         * wallet with a claim entry is always credited; one without gets a new entry only while
-         * the claim table has a free slot (no displacement here). Failed retries cost nothing, so
-         * a full owed table of wallets that cannot be paid never starves the close.
+         * wallet with a claim entry is always credited; one without when CsBook.canCredit allows a
+         * new entry (a free slot or a displaceable claim below 0.001, fix round 1c); after the first
+         * refusal no new entry is tried in this call. Failed retries cost nothing, so a full owed
+         * table of wallets that cannot be paid never starves the close.
          */
         private int retryOwed(int budget, CsBook cs) {
             int used = 0;
+            boolean full = false;
             for (int i = 0; i < owed.length / OWED && used < budget; ) {
                 String w = Base58.encode(Recs.slice(owed, i * OWED, 32));
-                if (cs.claimableOf(w).signum() > 0 || cs.claimableCount() < MAX_CLAIMABLE) {
+                boolean ok = cs.claimableOf(w).signum() > 0;
+                if (!ok && !full) {
+                    ok = cs.canCredit(w);
+                    full = !ok;
+                }
+                if (ok) {
                     cs.credit(w, Ledger.amount(Recs.getLong(owed, i * OWED + 32)));
                     owed = Recs.remove(owed, OWED, i);
                     used++;
@@ -6882,66 +6904,70 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * Allocates elig entry i in one piece: its parts (split once, with the close's ownerShare).
-         * Planned before any change (fix round 1b): a part goes to csClaimable when its wallet has a
-         * claim entry (or gets one earlier in this plan) or a free claim slot is left (counted as
-         * the plan uses them; no displacement), otherwise to owed: an existing owed entry, or a new
-         * one while the plan stays within MAX_OWED. -1 with nothing changed when the nonzero parts
-         * exceed room credits or the owed table cannot take the plan; else the credits made.
+         * Allocates elig entry i in one piece: its parts (split once, with the close's ownerShare),
+         * summed per wallet. Planned before any change (fix rounds 1b, 1c): a wallet with a claim
+         * entry is credited; one without takes a new claim entry while the plan has new entries
+         * left (free slots plus the displaceable claims below 0.001 of other wallets, as CsBook.credit
+         * displaces them), otherwise its existing owed entry or a new one within MAX_OWED. Applied
+         * with the existing claims first, so a displacement never removes a claim the plan counts on.
+         * -1 with nothing changed when the wallets to pay exceed room credits or the owed table
+         * cannot take the plan; else the credits made (one per wallet paid).
          */
         private int allocate(int i, CsBook cs, int room) {
             Closing c = closing;
             long id = c.relayerId(i);
             byte[] list = list(id, c.epoch);
             BigDecimal[] parts = split(c.share, list, c.ownerShare);
-            String[] who = new String[parts.length];
-            who[0] = c.csReturn(i);
-            for (int j = 1; j < parts.length; j++) {
-                who[j] = Base58.encode(Recs.slice(list, 8 + (j - 1) * PAYEE, 32));
-            }
-            boolean[] toClaim = new boolean[parts.length];
-            TreeSet<String> claimed = new TreeSet<>();      // wallets with a claim entry in the plan
-            TreeSet<String> owing = new TreeSet<>();        // new owed entries of the plan
-            long freeClaims = MAX_CLAIMABLE - cs.claimableCount();
-            int freeOwed = MAX_OWED - owedCount();
-            int credits = 0;
+            TreeMap<String, BigDecimal> pay = new TreeMap<>();
+            java.util.List<String> order = new ArrayList<>();      // wallets in part order (determinism)
             for (int j = 0; j < parts.length; j++) {
                 if (parts[j].signum() == 0) {
                     continue;
                 }
-                credits++;
-                String w = who[j];
-                if (claimed.contains(w) || cs.claimableOf(w).signum() > 0) {
-                    toClaim[j] = true;
-                    claimed.add(w);
-                } else if (freeClaims > 0) {
-                    toClaim[j] = true;
-                    claimed.add(w);
-                    freeClaims--;
-                } else if (!owing.contains(w) && owedIndex(Addr.key(w)) < 0) {
-                    if (freeOwed == 0) {
-                        return -1;                          // the owed table cannot take it: no change
-                    }
-                    freeOwed--;
-                    owing.add(w);
+                String w = j == 0 ? c.csReturn(i) : Base58.encode(Recs.slice(list, 8 + (j - 1) * PAYEE, 32));
+                BigDecimal prev = pay.get(w);
+                if (prev == null) {
+                    order.add(w);
                 }
+                pay.put(w, prev == null ? parts[j] : prev.add(parts[j]));
             }
-            if (credits > room) {
+            if (order.size() > room) {
                 return -1;
             }
-            for (int j = 0; j < parts.length; j++) {
-                if (parts[j].signum() == 0) {
-                    continue;
-                }
-                if (toClaim[j]) {
-                    cs.credit(who[j], parts[j]);
+            TreeSet<String> plan = new TreeSet<>(order);
+            long newEntries = MAX_CLAIMABLE - cs.claimableCount() + cs.undeliverableExcept(plan);
+            int freeOwed = MAX_OWED - owedCount();
+            java.util.List<String> existing = new ArrayList<>();
+            java.util.List<String> fresh = new ArrayList<>();
+            java.util.List<String> toOwed = new ArrayList<>();
+            for (String w : order) {
+                if (cs.claimableOf(w).signum() > 0) {
+                    existing.add(w);
+                } else if (newEntries > 0) {
+                    fresh.add(w);
+                    newEntries--;
                 } else {
-                    addOwed(Addr.key(who[j]), parts[j]);
+                    if (owedIndex(Addr.key(w)) < 0) {
+                        if (freeOwed == 0) {
+                            return -1;                      // the owed table cannot take it: no change
+                        }
+                        freeOwed--;
+                    }
+                    toOwed.add(w);
                 }
+            }
+            for (String w : existing) {
+                cs.credit(w, pay.get(w));
+            }
+            for (String w : fresh) {
+                cs.credit(w, pay.get(w));
+            }
+            for (String w : toOwed) {
+                addOwed(Addr.key(w), pay.get(w));
             }
             c.left = c.left.subtract(c.share);
             c.done |= 1L << i;
-            return credits;
+            return order.size();
         }
 
         /**

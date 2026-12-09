@@ -58,6 +58,10 @@ Each test deploys a fresh contract (compiled once per session) on one executor p
 its steps (through `executor_harness.comparable`) to `<trace-dir>/<test>.jsonl`. The block time
 the contract sees is `executor_harness.BLOCK_TIME_MS`, set through the `clock` fixture.
 
+With `--executor official` a deploy that fails with `NullPointerException: contract constants is null` is
+retried (3 attempts, failed step dropped from the trace): the 1518 sc-api-support keeps per-call constants in a
+WeakHashMap keyed by a boxed thread id (~0.1-0.5% of deploys; fixed in community 7b3e0d32). The community jar never retries.
+
 Heavy runs (both jars, maximum state) belong to CI, not to a shared machine.
 
 ## CI

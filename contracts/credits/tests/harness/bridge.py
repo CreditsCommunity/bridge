@@ -5,6 +5,7 @@ conftest.py from --node. Shared interface: see the plan's "Shared interfaces" se
 """
 import json
 import os
+import sys
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -225,7 +226,7 @@ def compile_source(ex, src: str):
     return c.bco
 
 
-def deploy_variant(ex, recorder, constants: dict, cache: dict = None) -> Bridge:
+def deploy_variant(ex, recorder, constants: dict, cache: dict = None, executor=None) -> Bridge:
     """A fresh contract compiled with other compile-time constants (variants.with_constants). The
     address is the same as the default contract's (the harness derives it from the class name).
     The conftest fixture deploy_variant binds ex, recorder and a session cache: deploy_variant(constants)."""
@@ -236,15 +237,33 @@ def deploy_variant(ex, recorder, constants: dict, cache: dict = None) -> Bridge:
         bco = compile_source(ex, src)
         if cache is not None:
             cache[k] = bco
-    return deploy(ex, recorder, bco, src=src)
+    return deploy(ex, recorder, bco, src=src, executor=executor)
 
 
-def deploy(ex, recorder, bco=None, deployer=None, src=None) -> Bridge:
-    """A fresh contract on executor ex; bco reuses compiled byte code (compiling is slow)."""
-    c = h.Contract(ex, CLASS_NAME, src if src is not None else source(), deployer or key("deployer"), recorder)
-    if bco is not None:
-        c.bco = bco
-    r = c.deploy()
+RACE_ERROR = "java.lang.NullPointerException: contract constants is null."
+DEPLOY_ATTEMPTS = 3
+
+
+def deploy(ex, recorder, bco=None, deployer=None, src=None, executor=None) -> Bridge:
+    """A fresh contract on executor ex; bco reuses compiled byte code (compiling is slow).
+
+    On the official 1518 executor (executor == "official") a deploy that fails with the
+    WeakHashMap constants race (RACE_ERROR) is retried with a fresh contract, up to DEPLOY_ATTEMPTS
+    attempts; the failed step is removed from the recorder so the traces still compare step for
+    step. Any other executor (community, unknown) and any other error fail at once."""
+    for attempt in range(1, DEPLOY_ATTEMPTS + 1):
+        n = len(recorder.steps)
+        c = h.Contract(ex, CLASS_NAME, src if src is not None else source(), deployer or key("deployer"), recorder)
+        if bco is not None:
+            c.bco = bco
+        r = c.deploy()
+        if (r and not r["ok"] and executor == "official" and attempt < DEPLOY_ATTEMPTS
+                and str(r.get("error") or "").startswith(RACE_ERROR)):
+            del recorder.steps[n:]
+            print(f"official 1518 WeakHashMap constants race (fixed in community 7b3e0d32), "
+                  f"deploy retried (attempt {attempt + 1})", file=sys.stderr)
+            continue
+        break
     assert r and r["ok"], f"deploy failed: {r and r['error']}"
     c.get_methods()
     return Bridge(c)

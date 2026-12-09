@@ -83,9 +83,9 @@ def clock():
 
 
 @pytest.fixture
-def bridge(ex, bytecode, recorder, clock):
+def bridge(ex, bytecode, recorder, clock, executor):
     import bridge as bm
-    return bm.deploy(ex, recorder, bytecode)
+    return bm.deploy(ex, recorder, bytecode, executor=executor)
 
 
 @pytest.fixture
@@ -106,13 +106,13 @@ def _variant_bytecode():
 
 
 @pytest.fixture
-def deploy_variant(ex, recorder, clock, _variant_bytecode):
+def deploy_variant(ex, recorder, clock, _variant_bytecode, executor):
     """deploy_variant({"EVM_CHAIN_ID": "80002L"}) -> Bridge: a fresh contract with other constants
     (compiled once per set of constants in the session)."""
     import bridge as bm
 
     def make(constants):
-        return bm.deploy_variant(ex, recorder, constants, _variant_bytecode)
+        return bm.deploy_variant(ex, recorder, constants, _variant_bytecode, executor=executor)
     return make
 
 

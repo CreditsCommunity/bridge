@@ -1,13 +1,13 @@
 # USDT bridge for Credits: specification
 
-Status: draft, revision 5 (2026-12-08), after the security review in
+Status: draft, revision 6 (2026-12-09, gaps filled by the phase 2 plans folded in; D22), after the security review in
 [reviews/2026-11-06-spec-security-review.md](reviews/2026-11-06-spec-security-review.md), the
 re-review of the owner's decisions in
 [reviews/2026-11-06-decisions-re-review.md](reviews/2026-11-06-decisions-re-review.md), the
 third review in [reviews/2026-11-06-third-review.md](reviews/2026-11-06-third-review.md), and the
 review of decision D18 in [reviews/2026-12-08-d18-review.md](reviews/2026-12-08-d18-review.md)
 (relayer admission and bonds rewritten by D18 on 2026-12-08; the community vote and the vault cap
-rewritten by D19 and D20 the same day). Decisions D1–D21 are taken ([§14](#14-open-decisions)).
+rewritten by D19 and D20 the same day). Decisions D1–D22 are taken ([§14](#14-open-decisions)).
 No code is written against it yet.
 
 This document specifies a bridge that carries USDT from BNB Smart Chain (BSC) to the Credits
@@ -532,7 +532,11 @@ compaction), bounded in work per call ([§5.11](#511-bounded-state-and-work)).
 | `vaultView` | Last values attested by `T` relayers: `userUsdt`, `nextDepositId`, `cap`, `dailyCap`, signer-set nonce applied, block flag; `cap` and `dailyCap` start from the `link` attestation and keep their last value while attestations are stale (F13) | fixed |
 
 `PendingMint` data = `(to, amount, maxCsPrice, bscTxHash)`; its hash is
-`keccak256(depositId, to, amount, maxCsPrice, bscTxHash)` over a fixed encoding.
+`keccak256(pad32(depositId) ‖ to32 ‖ pad32(units(amount)) ‖ pad32(units(maxCsPrice)) ‖ bscTxHash32)`,
+where units are scale-8 integers (`maxCsPrice` 0 = no limit), `to32` is the 32-byte Credits key
+and `pad32` is big-endian, left-padded to 32 bytes. Relayers compute the same hash for their
+"never approve two data" record and `getMint(id)` shows it. The records of the last 1,024 minted
+ids are kept for `mint-mismatch` detection; older minted ids answer `done`.
 
 ### 5.2 Records instead of events
 
@@ -633,11 +637,44 @@ relayer concerned, **A** anyone. All amounts are `BigDecimal` (Variant `v_big_de
 | `buybackTick()` | A | Explicit trigger of the slot buyback, which also runs lazily at the start of every state-changing call when a new hour slot has begun; a slot is consumed by its first call ([§8.4](#84-fees-buyback-and-rewards), N3) |
 | `closeEpoch()` | A | After the epoch end; allocates the CS bought in the epoch; resumable ([§8.4](#84-fees-buyback-and-rewards)) |
 | `appeal(evidenceHash)` | W | Status `Slashed`, within 30 days of the slash; records the hash of the published evidence (D4) |
-| `propose(kind, key, value)` | R | Kinds: parameter, admit/retire version, conservative CS price, vault cap and daily cap (pass only with `yes ≥ ceil(2N/3)`, D20), bond amount for new applicants (passes only with `yes ≥ ceil(2N/3)`, D20), permanent block, migration target, conflict resolution, slash reserve use (passes only with `yes ≥ ceil(2N/3)`, D4; carries the payee list of a `reservePayees` attestation, ≤ 100 payees per proposal). Rejected if outside the hard caps. The contract itself creates a "pay prover" proposal 30 days after a slash without appeal (N10) |
+| `propose(kind, key, value)` | R | Kinds: parameter, admit/retire version, conservative CS price, vault cap and daily cap (pass only with `yes ≥ ceil(2N/3)`, D20), minimum deposit (passes only with `yes ≥ ceil(2N/3)`, applies on Credits at once and on the vault by a signed `MinDeposit`, within 1–1,000 USDT, D22), bond amount for new applicants (passes only with `yes ≥ ceil(2N/3)`, D20), permanent block, migration target, conflict resolution, slash reserve use (passes only with `yes ≥ ceil(2N/3)`, D4; carries the payee list of a `reservePayees` attestation, ≤ 100 payees per proposal). Rejected if outside the hard caps. The contract itself creates a "pay prover" proposal 30 days after a slash without appeal (N10) |
 | `vote(proposalId, yes)` | R | One vote per active relayer; changeable until the voting end |
 | `execute(proposalId)` | A | [§8.7](#87-governance) timing; pass condition re-checked at execution |
 | `pause(reason)` | R | Within the pause limits of [§8.9](#89-pause-and-unpause); a second distinct pauser while a pause is open makes it a full pause (D9) for at most `fullPauseMax` (72 h), after which it falls back to the single-level pause unless a third distinct relayer renews it (D16) |
 | `approveUnpause(nonce, unfounded)` | R | At `U` approvals the pause ends; `unfounded` true from at least `U` marks the pauser ([§8.9](#89-pause-and-unpause)) |
+
+#### Getters and formats for relayers
+
+Arguments use the Variant types above: ids `long`, amounts `BigDecimal`, everything else `String`.
+Signatures (`walletSig`, `signerSig`, `sigHex`) are `0x` + 130 hex with `v` ∈ {27, 28}; hashes and
+digests `0x` + 64 lowercase hex; `merklePath` as in [§8.8](#88-slashing-by-proof) (`""` when the id
+is not compacted); `creditsTo`/`fallback` of a kind-0 claim are `""`. Results that are not plain
+values are compact JSON with keys in the order listed (amounts as strings, csUSDT scale 8, CS scale
+6, BNB values as wei integer strings, times in ms, Credits keys base58, BSC addresses lowercase);
+list getters cap `count` at 100.
+
+| Call | Result |
+|---|---|
+| `approveMint` | `"pending k"`, `"minted"`, `"done"` or `"mismatch"` |
+| `attest` | `"pending k"` or `"accepted"` |
+| `closeEpoch()` | `"done"` or `"more"` |
+| `burnForBsc`, `migrate` | the withdrawal id |
+| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit" (-1 = none),"nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}` |
+| `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}` |
+| `getVaultView()` | `{"userUsdt","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` |
+| `getMint(id)` | `{"id","status":"none\|pending\|minted\|mismatch","hashes":[{"hash","count"}]}` |
+| `getWithdrawal(id)`, `getWithdrawalsFrom(id, n)` | `{"id","kind","from","to","creditsTo","fallback","amount" (net),"time","hash"}` or a list of them (compacted ids skipped) |
+| `getWithdrawalRoot(bucket)` | the bucket's Merkle root, or `""` |
+| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","bscWallet","bscSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` |
+| `getSignerSet(nonce)` (`-1` = latest) | `{"nonce","signers","nodeWallets","bscWallets","foundersToAdd","freezeFounders","hash","recordedAt"}`, or `""` |
+| `getSnapshot()` | `{"period","totalSupply","nextWithdrawalId","signerNonce","mintedBelow"}` |
+| `getApproved()` | executed vault actions still to sign: `[{"proposalId","kind":"cap\|block\|migration\|gasParams\|minDeposit","cap","dailyCap","target","gasFee","gasPoolTarget","maxRefundPerTx","maxRefundGasPrice","maxRefundPerHour","minDeposit","executedAt"}]` (unused keys `""`) |
+| `getVoters(from, count)` | `[{"slot","wallet","registeredAt","eligible":1\|0\|-1}]` |
+| `getTrust(wallet)` | `{"wallet","trusted":1\|0\|-1,"trustedDays","reportDays"}` |
+| `getReportDays()` | `{"baseDay","days":[...]}` (accepted report days of the last 30) |
+| `getCsClaimable(wallet)`, `getParams()`, `bindDigest(...)`, `leaveDigest(...)`, `claimHash(...)`, `pauseHash(...)`, `recover(...)`, `getTime()` | CS amount; `{key: value}`; digests and helpers for the relayer and the console |
+
+A change to these names or formats is a change to the relayer.
 
 ### 5.5 Incoming CS (`payable`)
 
@@ -739,6 +776,32 @@ is not a proof of absence.
 | `payees` | relayer id, list of ≤ 100 `wallet:amount` of the largest counted delegators, rounded down to whole CS | the epoch; read at the epoch start block |
 | `link` | vault address, BSC chain id, hash of the vault's initial signer set, the vault's initial `cap` and `dailyCap`, and the initial conservative CS price (F9, F13) | once, in `AwaitingVault`; accepted when more than half of the active founders submit it (N12) |
 | `reservePayees` | slashed relayer id, purpose, list of ≤ 100 `wallet:amount` | once per reserve-use proposal ([§8.8](#88-slashing-by-proof)) |
+
+**Payload text formats** (exact, so that honest relayers produce byte-identical payloads):
+decimals with `.` and no exponent; csUSDT amounts and prices with exactly 8 decimals; CS amounts
+with exactly 6 decimals unless whole CS is stated; booleans `1`/`0`; tri-state values `1`/`0`/`u`;
+integers in decimal; Credits wallets in base58; BSC addresses lowercase `0x` + 40 hex; hashes
+lowercase `0x` + 64 hex. Lists of wallets are sorted ascending by the raw 32-byte public key
+compared as unsigned bytes (not by the base58 text). A list cut for the 4 KB cap holds 64 entries
+per chunk: `chunkCount = max(1, ceil(n/64))`, chunk `i` (0-based) holds entries `[64i, 64i+64)`.
+List kinds (`conditions`, `voters`) are tallied per element; exact-payload kinds store only
+`keccak256(payload)` with a submitter mask. Each relayer submits once per `(kind, period, chunk)`.
+
+| Kind | Payload text |
+|---|---|
+| `vault` | `userUsdt\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId`, period = hour index `floor(t / 3,600,000)` |
+| `conditions` | `relayerId:DTF,...` sorted by id (D = delegations, T = trusted, F = full node, each `1`/`0`/`u`), every `Applied`/`Active`/`Inactive` relayer, the submitter's own entry `uuu`; period = UTC day index `floor(t / 86,400,000)` |
+| `voters` | `chunkIndex\|chunkCount\|wallet:E,...` sorted, period = day |
+| `participation` | `day\|chunkIndex\|chunkCount\|listHash\|w1,w2,...`; `listHash` = `keccak256` of the concatenated raw 32-byte keys of the whole sorted list (`keccak256("")` when empty) |
+| `payees` | `relayerId\|wallet:amount,...`, whole CS, sorted by amount descending then by key; period = epoch index, chunk = relayer id |
+| `link` | `vault\|chainId\|initialSignerSetHash\|cap\|dailyCap\|conservativePrice`, period 0 |
+| `reservePayees` | `relayerId\|purpose\|wallet:amount,...` (CS, 6 decimals, sorted by key), period = proposal id |
+
+`initialSignerSetHash` = `hashStruct(SignerSet{nonce 0, the vault constructor's signers sorted
+ascending, their nodeWallets, their bscWallets, foundersToAdd [], freezeFounders false})`. Signer
+set 0 is recorded by the contract at `activateBootstrap` (the founders, sorted by signer address),
+and a `link` payload whose hash differs is refused. Every later set carries `foundersToAdd = []`
+and `freezeFounders = true`.
 
 If `T` identical payee lists are not reached by the epoch close, the relayer's whole share goes
 to its node wallet's `csReturn` for that epoch. Payloads are capped at 4 KB.
@@ -878,6 +941,12 @@ harness).
 
 ### 5.14 Bootstrap
 
+**BSC chain id.** `Bind` signatures are verified already in `Bootstrap`, before any attestation
+can bring the chain id, so the chain id is a compile-time constant `BSC_CHAIN_ID` (56 for mainnet,
+97 for BSC testnet and the Anvil test chain), substituted by the build tooling for test variants;
+relayers check it before applying by comparing their own `Bind` digest with the `bindDigest`
+getter.
+
 (underspecified 15; decision D7, 2026-11-06, founder admission by D18) One person deploys, nobody
 holds privileges, and the bridge starts only with at least 3 relayers.
 
@@ -894,7 +963,11 @@ holds privileges, and the bridge starts only with at least 3 relayers.
    applicant can hold up the other two until a fourth applies or it cancels (N12, accepted).
 3. **Activation on Credits.** When at least 3 applicants meet the relayer conditions, an applicant (not anyone,
    N6) calls `activateBootstrap()`: they become `Active` founders, the state becomes
-   `AwaitingVault`. Fewer than 3: nothing starts; an applicant may `cancelApplication()` and take
+   `AwaitingVault`, signer set 0 is recorded (the founders sorted by signer address, `foundersToAdd
+   = []`, `freezeFounders = false`), and the version hashes the founders declared in
+   `applyRelayer`/`attest` (≤ 16) become the first admitted versions ([§7.7](#77-code-verification)).
+   Before that any version string of 1–80 characters is accepted; after it, other builds are
+   refused until governance admits them. Fewer than 3: nothing starts; an applicant may `cancelApplication()` and take
    its bond back 7 days after applying.
 4. **Vault deploy.** The vault is deployed after that. Its constructor takes the founders as
    `(signer, nodeWallet, bscWallet)` triples equal to the active set and the bindings recorded on
@@ -902,7 +975,8 @@ holds privileges, and the bridge starts only with at least 3 relayers.
    refuses deposits while it has fewer than 3 signers (L5).
 5. **Link.** More than half of the active founders attest `link` (vault address, BSC chain id,
    hash of the initial signer set, initial `cap` and `dailyCap`, initial conservative CS price)
-   on Credits; the contract stores the vault address and the
+   on Credits; the attested hash must equal the one of signer set 0 and the chain id must equal
+   the contract's `BSC_CHAIN_ID`; the contract stores the vault address and the
    EIP-712 domain separator from it, and the state becomes `Normal` (`normalSince` = now).
 6. **No vault ever linked (N7).** In `AwaitingVault` founders may `leave()` and withdraw their
    bond 7 days later, without the vault conditions. If active founders fall below 3, the state
@@ -941,7 +1015,7 @@ contract address (informational).
 | `nodeWalletOf[address]`, `signerOf[bytes32 nodeWallet]`, `removedAt[bytes32 nodeWallet]` | The node wallet of each signer key and the current key of each node wallet, from `SignerSet`; time the node wallet's last key left the set, set only when it has no key left and cleared when it is re-added (C2, F3, F11) |
 | `threshold()` | `max(2, min(n/2 + 1, 7))` |
 | `unpauseThreshold()` | `max(threshold(), ceil(2n/3))` |
-| `founders`, `isFounder`, `foundersFrozen` | Founder set; only shrinks once frozen |
+| `founders`, `isFounder`, `foundersFrozen` | Founder set (signer keys); only shrinks once frozen; a founder that rotates its key after the freeze is no longer a founder |
 | `foundersInSet()` | Founders that are signers |
 | `bscWalletOf[bytes32 nodeWallet]` | BSC wallet bound to each node wallet in the signer set, from the constructor triples and from `SignerSet` (D14); used only to accept `setSubmitter` (F6) |
 | `gasPool`, `gasFee`, `gasPoolTarget`, `maxRefundPerTx`, `maxRefundGasPrice`, `maxRefundPerHour` | BNB gas pool (an internal counter) and its parameters (D13, F14) |
@@ -959,7 +1033,9 @@ contract address (informational).
 | `undelayedWindow` | Claims without a whitelist majority in the last 24 h, hourly buckets (H3) |
 | `paused`, `pausedBy`, `secondPauser`, `fullPause`, `fullPauseUntil`, `lastPauseBy[address]`, `withdrawOnly`, `blockedDepositId` | `fullPause` set by a second distinct pauser (D9); it counts only while `block.timestamp < fullPauseUntil` (D16) |
 | `migrationTarget`, `migrationTime` | New vault, effective time |
-| `nonces[kind]` | Replay protection per message kind |
+| `nonces[kind]`, `pauseNonces[signer]` | Replay protection per message kind (§6.2), and per signer for `Pause` |
+| `minDeposit` | Minimum deposit, 5 USDT at deploy, changed by `setMinDeposit` within 1–1,000 USDT (D22) |
+| `pendingRemoval[founder]` | Time a threshold founder removal becomes effective (0 = none) |
 
 ### 6.2 EIP-712
 
@@ -971,6 +1047,7 @@ Domain: `EIP712Domain(string name,string version,uint256 chainId,address verifyi
 | `Claim(uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallback)` |
 | `SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] bscWallets,address[] foundersToAdd,bool freezeFounders)` (`nodeWallets` and `bscWallets` parallel to `signers`, F3, D14) |
 | `FounderRemoval(uint64 nonce,address founder)` |
+| `FounderRemovalCancel(uint64 nonce,address founder)` (cancels a pending threshold removal; signed by a majority of `foundersInSet()`; shares the `FounderRemoval` nonce) |
 | `Whitelist(uint64 nonce,address[] whitelist)` |
 | `Cap(uint64 nonce,uint256 cap,uint256 dailyCap)` |
 | `Pause(uint64 nonce,uint64 deadline)` |
@@ -978,13 +1055,31 @@ Domain: `EIP712Domain(string name,string version,uint256 chainId,address verifyi
 | `Block(uint64 nonce)` |
 | `Migration(uint64 nonce,address target)` |
 | `GasParams(uint64 nonce,uint256 gasFee,uint256 gasPoolTarget,uint256 maxRefundPerTx,uint256 maxRefundGasPrice,uint256 maxRefundPerHour)` (D13) |
+| `MinDeposit(uint64 nonce,uint256 amount)` (D22) |
+
+In Solidity the `Claim` field `fallback` is named `fallbackTo` (keyword); the type string, the
+vectors, Java and Go keep `fallback`.
+
+**Nonces.** Threshold messages require `nonce == nonces[kind] + 1`, with the kinds
+`0 FounderRemoval` (shared with `FounderRemovalCancel`), `1 Whitelist`, `2 Cap`, `3 Unpause`,
+`4 Block`, `5 Migration`, `6 GasParams`, `7 MinDeposit`, read as `nonces(uint8)`. `SignerSet` uses
+`signerNonce + 1` (the constructor set is nonce 0). `Pause` uses a per-signer counter
+`pauseNonces[signer] + 1`, so two relayers can pause at the same time.
 
 Java encoding of `hashStruct(Claim)` (used for the stored hash and in proofs):
 `keccak256(typeHash ‖ pad32(withdrawalId) ‖ pad32(kind) ‖ pad32(to) ‖ pad32(amountWei) ‖
 creditsTo ‖ pad32(fallback))`, each `pad32` big-endian left-padded to 32 bytes, `to` and
 `fallback` the 20-byte address (zero for `kind 0` fallback), `creditsTo` the 32-byte key (zero for
 `kind 0`), `amountWei = units × 10¹⁰`. The digest is `keccak256(0x19 0x01 ‖ domainSeparator ‖
-hashStruct)`. Test vectors are generated from the Solidity contract and checked in Java.
+hashStruct)`.
+
+**Test vectors.** `testvectors/eip712.json` (vault messages) is generated only by the vault's
+Foundry script `contracts/bsc/script/GenVectors.s.sol` (fixed test keys, chainId 97, fixed vault
+address, integers as decimal strings, deterministic signatures, one high-`s` negative case) and
+checked by `tools/vectors/verify_eip712.py`. `testvectors/bind.json` holds the `Bind`/`Leave`
+vectors of the Credits domain (§4.1), generated by the Credits contract's tooling in the same
+schema and checked by the same script. The Java contract and the Go relayer test against both
+files; `testvectors/README.md` documents the schema.
 
 Signatures are 65-byte `(r, s, v)`, low-`s` only, passed sorted by signer address with no
 duplicates; every signer MUST be in the current signer set.
@@ -993,18 +1088,22 @@ duplicates; every signer MUST be in the current signer set.
 
 | Method | Who | Rules |
 |---|---|---|
-| `deposit(amount, creditsTo, maxCsPrice)` payable | user | `currentGasFee() ≤ msg.value ≤ gasFee` (`currentGasFee()` is `gasFee`, or 0 while `gasPool ≥ gasPoolTarget`), else revert; all of it is added to `gasPool` (D13, F5). The deposit page sends `gasFee` unless the pool is at least 1.5 × the target. Not paused, not `withdrawOnly`; `signers.length ≥ 3` (L5); `amount` multiple of 10¹⁰ and ≥ `minDeposit`; `creditsTo ≠ 0`; `userUsdt + amount ≤ cap`. Pulls USDT measuring the balance delta. Emits `Deposit(id, from, amount, creditsTo, maxCsPrice)` |
+| `deposit(amount, creditsTo, maxCsPrice)` payable | user | `maxCsPrice` is `uint64` in units of 10⁻⁸ csUSDT per CS, 0 = no limit. `currentGasFee() ≤ msg.value ≤ gasFee` (`currentGasFee()` is `gasFee`, or 0 while `gasPool ≥ gasPoolTarget`), else revert; all of it is added to `gasPool` (D13, F5). The deposit page sends `gasFee` unless the pool is at least 1.5 × the target. Not paused, not `withdrawOnly`; `signers.length ≥ 3` (L5); `amount` multiple of 10¹⁰ and ≥ `minDeposit`; `creditsTo ≠ 0`; `userUsdt + amount ≤ cap`. Pulls USDT measuring the balance delta. Emits `Deposit(id, from, amount, creditsTo, maxCsPrice)` |
 | `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it; otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]` |
 | `executeQueued(count)` | anyone | Not paused; walks the queue in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap; the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty |
-| `updateSigners(SignerSet, sigs)` | anyone | `threshold()` of the current signers; `nonce = signerNonce + 1`; new set non-empty, sorted, ≤ 64, with a node wallet and a BSC wallet per signer; updates `nodeWalletOf`, `signerOf` and `bscWalletOf`; sets `removedAt[nodeWallet]` only for a node wallet with no key left in the new set and clears it for one that is re-added (F3, F11); `foundersToAdd` only while not `foundersFrozen`, each in the new set; `freezeFounders` sets `foundersFrozen`. Founders leave the founder set only by their own `FounderRemoval` or a matured removal |
-| `requestFounderRemoval(FounderRemoval, sigs)` | anyone | Signed by the founder alone: immediate. Signed by `threshold()` instead: effective after 30 days unless cancelled by a majority of founders |
+| `updateSigners(SignerSet, sigs)` | anyone | `threshold()` of the current signers; `nonce = signerNonce + 1`; new set non-empty, sorted, ≤ 64, with a node wallet and a BSC wallet per signer; updates `nodeWalletOf`, `signerOf` and `bscWalletOf`; sets `removedAt[nodeWallet]` only for a node wallet with no key left in the new set and clears it for one that is re-added (F3, F11); `foundersToAdd` only while not `foundersFrozen`, each in the new set (once frozen it must be empty); `freezeFounders` sets `foundersFrozen`, and `true` on an already frozen vault is a no-op (Credits sends it on every set from nonce 1). Founders are signer keys: a founder that rotates its key after the freeze stops counting as a founder, on both chains. Founders leave the founder set only by their own `FounderRemoval` or a matured removal. A key, once bound to a node wallet in `nodeWalletOf`, can never be bound to another |
+| `requestFounderRemoval(FounderRemoval, sigs)` | anyone | Signed by the founder alone: immediate. Signed by `threshold()` instead: effective after 30 days unless cancelled |
+| `cancelFounderRemoval(FounderRemovalCancel, sigs)` | anyone | A majority of `foundersInSet()`; cancels a pending threshold removal |
+| `finalizeFounderRemoval(founder)` | anyone | Applies a threshold removal whose 30 days have passed (not refunded) |
 | `setWhitelist(Whitelist, sigs)` | anyone | Normal mode: a majority of `foundersInSet()`, immediate. Fallback mode (`foundersBelowTwoSince` older than 30 days): more than half of all signers, effective after 7 days |
 | `setCap(Cap, sigs)` | anyone | `threshold()` signatures, signed only after the two-thirds proposal executed on Credits (D20). Decreases immediate. Increases after 7 days, at most ×2 per step, for `cap` and `dailyCap` both. Always `dailyCap ≤ cap / 5` and `cap ≤ MAX_CAP` (1,000,000 USDT in code, confirmed by the owner, D20). While `foundersInSet() ≥ threshold()`: `cap ≤ 20,000 USDT` (H4) |
 | `pause(Pause, sig)` | anyone, with one signer's signature | `deadline` not passed (L6); limits of [§8.9](#89-pause-and-unpause); a second signer distinct from the first, while a pause is open, sets `fullPause` with `fullPauseUntil = now + 72 h` (D9, D16); after that the pause is single-level again unless a third distinct signer renews it (another 72 h, counting as its one pause per 7 days). The signer signs, its gas wallet (or anyone) submits: the signer key never needs BNB |
 | `unpause(Unpause, sigs)` | anyone | `unpauseThreshold()` signatures; clears both pause levels |
 | `setSubmitter(account)` | a BSC wallet | Registers `account` as the submitter of the caller; refunds are paid only to a registered submitter (or the BSC wallet itself) of a node wallet that has a key in the current signer set, the BSC wallet being `bscWalletOf` that node wallet (F6, D14) |
 | `setGasParams(GasParams, sigs)` | anyone | `threshold()` signatures, after the Credits vote; hard caps in code: `gasFee ≤ 0.001 BNB`, `gasPoolTarget ≤ 1 BNB`, `maxRefundPerTx ≤ 0.01 BNB`, `maxRefundGasPrice ≤ 20 gwei`, `maxRefundPerHour ≤ 0.05 BNB` (D13) |
-| `block(Block, sigs)` | anyone | `threshold()` signatures. Sets `withdrawOnly` forever; records `blockedDepositId = nextDepositId` |
+| `permanentBlock(Block, sigs)` | anyone | The spec's `block` (a Solidity function cannot be named `block`). `threshold()` signatures. Sets `withdrawOnly` forever; records `blockedDepositId = nextDepositId` |
+| `setMinDeposit(MinDeposit, sigs)` | anyone | `threshold()` signatures, signed only after the two-thirds proposal executed on Credits (D22); `amount` a multiple of 10¹⁰ within `MIN_DEPOSIT_FLOOR` = 1 USDT and `MIN_DEPOSIT_CEIL` = 1,000 USDT (code); applies at once |
+| `pokePending()` | anyone | Applies pending cap values and a pending fallback whitelist whose delay has passed (they are also applied lazily at the start of every state-changing call) |
 | `setMigration(Migration, sigs)` | anyone | `threshold()` signatures; only while `withdrawOnly`; effective after 7 days; target a contract |
 
 `kind 1` claims (migration): paid to `migrationTarget` through
@@ -1014,13 +1113,27 @@ it is paid to `fallback` as a normal claim (H7). The new vault's `depositFromMig
 accept calls only from its registered predecessor and MUST pull the USDT with `transferFrom`
 measuring the balance delta (M9).
 
+**Events.** `Deposit(uint64 indexed id, address indexed from, uint256 amount, bytes32 creditsTo,
+uint64 maxCsPrice)`; `Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256
+amount)` when paid; `ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime,
+bool delayed)`; `QueuedClaimPaid(uint256 indexed index, uint64 indexed withdrawalId)`;
+`MigratedToTarget`, `MigrationFallbackPaid`; `SignersUpdated`, `PauseApplied`, `Unpaused`,
+`CapSet`, `VaultBlocked`, `MigrationSet`, `MinDepositSet`, `SubmitterSet`, `Refunded`. A claim's
+`creditsTo` and `fallback` are not in `Claimed`: readers take them from `queued(index)`, from the
+call data or from the migration events. Views the relayers read: `signers()`, `signerNonce()`,
+`nodeWalletOf`, `signerOf`, `bscWalletOf`, `threshold()`, `unpauseThreshold()`, `nonces(uint8)`,
+`pauseNonces(address)`, `userUsdt()`, `nextDepositId()`, `cap()`, `dailyCap()`, `minDeposit()`,
+`withdrawOnly()`, `blockedDepositId()`, `claimed(uint64)`, `queueHead()`, `queueTail()`,
+`queued(uint256)`, `paused()`, `isFullyPaused()`, `domainSeparator()`, `hashTypedData(bytes32)`,
+`gasPool()`. `claim` returns a `ClaimOutcome`; `executeQueued(count)` returns how many it paid.
+
 No function transfers user USDT except `claim`/`executeQueued`. The vault holds no bond and no slash reserve (D18).
 
 **Gas pool (D13).** The submitter (`msg.sender`) of a call that applies a signed update is
 refunded from `gasPool` at the end of the call, only if it is a relayer's BSC wallet or the
 submitter it registered, for a node wallet with a key in the current signer set (F6); anyone else
-may still submit, unrefunded, so a front-runner gains nothing. Refunded calls: `updateSigners`, `requestFounderRemoval`,
-`setWhitelist`, `setCap`, `pause`, `unpause`, `block`, `setMigration`, `setGasParams`. Refund = `min((gasleft at entry − gasleft before the refund + 21,000 + 16 × calldata bytes) ×
+may still submit, unrefunded, so a front-runner gains nothing. Refunded calls: `updateSigners`, `requestFounderRemoval`, `cancelFounderRemoval`,
+`setWhitelist`, `setCap`, `pause`, `unpause`, `permanentBlock`, `setMigration`, `setGasParams`, `setMinDeposit`. Refund = `min((gasleft at entry − gasleft before the refund + 21,000 + 16 × calldata bytes) ×
 min(tx.gasprice, maxRefundGasPrice), maxRefundPerTx, gasPool, maxRefundPerHour − refundedWindow)`;
 gas is measured before the transfer, `gasPool` and `refundedWindow` are updated before it
 (checks-effects-interactions), and the transfer forwards a fixed stipend of 50,000 gas (F6). Only a call that changes state is refunded (the first valid submission; a call
@@ -1102,8 +1215,12 @@ Credits records. On any failure: pause both contracts, publish the evidence, sto
 
 (M7) Every digest period (1 hour), the contract takes at the first call of the period a snapshot
 of its own `totalSupply`, `nextWithdrawalId`, signer-set nonce and mint watermark. Each relayer
-submits `hash(period, snapshot values, BSC values at the finalized block with the greatest
-timestamp ≤ period start, invariantOk)` and publishes the clear values, plus, outside the hash,
+submits `keccak256` of these 32-byte words: period, `totalSupply` units, `nextWithdrawalId`,
+signer-set nonce, mint watermark, `userUsdt` units, `nextDepositId`, `cap` units, `dailyCap` units,
+vault signer nonce, `withdrawOnly`, `invariantOk` (the BSC values at the finalized block with the
+greatest timestamp ≤ period start, found by a binary search on headers that every BSC source must
+agree on; a source without state there skips the period), as `0x` + 64 hex, and publishes the
+clear values, plus, outside the hash,
 the BNB balance of its BSC wallet and of its submitter account, so a relayer that cannot pay gas
 is visible (D13). The contract counts the
 most common digest; a relayer whose digest differs from one that has at least `T` submitters
@@ -1253,11 +1370,12 @@ contracts treat as a duplicate.
      least one block as a real trusted node, from the `realTrusted` mask); false only when at
      least 20 of the last 30 days have an accepted report and none contains it, otherwise
      `unknown` ([§5.8](#58-attestations));
-   - **full node**: every relayer asks the candidate's `nodeApi` for the same 5 blocks, whose
-     sequences are derived from `(day, relayer id, hash of the first block of the day)` and are
-     uniform in `[1, head − 1,000,000]` (older than anything a pruned node keeps), with the API's
-     block-by-sequence call, and compares each block hash and previous-block hash with its own
-     node: all 5 match → `true`; a mismatch or a missing block → `false`; the API unreachable or
+   - **full node**: every relayer asks the candidate's `nodeApi` for the same 5 blocks. `head` is
+     the first block of the UTC day and `seed = (day, relayer id, hash of head)`; block `k` (1–5)
+     is `seq_k = 1 + (keccak256(seed ‖ k) mod (head − minAge))`, with `minAge` = 1,000,000 blocks
+     (older than anything a pruned node keeps; configurable only so a private test network can use
+     50). The call is `PoolInfoGet`, and the relayer compares each block hash and previous-block
+     hash with its own node; a relayer never attests its own conditions: all 5 match → `true`; a mismatch or a missing block → `false`; the API unreachable or
      timing out → `unknown`, which never counts toward the 30-day rule nor as a divergence
      (finding 7). The exact Thrift call is TO VERIFY ([§13.2](#132-to-verify)).
 4. **Before activation** (`Bootstrap`): the applicants attest each other's conditions; an
@@ -1323,8 +1441,14 @@ state (C1):
 3. The signature is false if:
    - `id ≥ nextWithdrawalId + 64` (a margin beyond any plausible reorganisation, M2); or
    - `id` is in the recent window and `hashStruct` differs from the stored hash, and the stored
-     record is older than `proofDepth = max(100, 10 × creditsConfirmations)` blocks (F12); or
-   - `id` is in a compacted bucket and `merklePath` proves a different leaf for `id`.
+     record is older than `proofDepth = max(100, 10 × creditsConfirmations)` blocks (F12). The
+     contract cannot count blocks, so it applies this as time: `now − record.time ≥ proofDepth ×
+     2,000 ms` (2,000 s at the initial value, conservative against the measured 1.26 s per block);
+     `getState` exposes `proofDepth` so provers use the same rule; or
+   - `id` is in a compacted bucket and `merklePath` proves a different leaf for `id`. Format:
+     `merklePath` = hex of `trueLeaf(32) ‖ 10 siblings(32 each)`; buckets hold 1,024 leaves, leaf
+     index `id mod 1024`, always full; the proof is false when `trueLeaf` verifies against the
+     root and differs from `hashStruct(Claim)` of the signed data.
 4. Then: status `Slashed`, out of the active set, a new signer set recorded; the 100,000 CS
    `bondCs` to the slash reserve (`proverShare`, 10 %, earmarked for the prover, see below). There
    is no bond on the vault (D18). The prover's wallet must not be the slashed relayer's.
@@ -1544,7 +1668,10 @@ withdrawals, so a false alarm never locks users out.
 | Conservative CS price | initial value set by the founders in the `link` attestation (F9) | vote | lowering immediate, raising after 7 days, at most ×2 per 7 days |
 | Daily claim cap (rolling 24 h) | 2,000 USDT | two-thirds vote + `T` (D20) | ≤ cap / 5; increases after 7 days |
 | Large-claim threshold / delay | 1,000 USDT per rolling 24 h without whitelist majority / 24 h | code | — |
-| Minimum deposit / withdrawal | 5 USDT / 5 csUSDT | vote | ≥ 1; `minWithdrawal ≥ bridgeFee + 1` (L3) |
+| Minimum deposit / withdrawal | 5 USDT / 5 csUSDT | two-thirds vote; the deposit minimum also reaches the vault by a signed `MinDeposit` (D22) | deposit: 1–1,000 USDT in code on both chains, multiple of 10¹⁰, and a proposal is refused unless `minDeposit > bridgeFee`; `minWithdrawal ≥ bridgeFee + 1` (L3) |
+| `proofDepth` as time | `now − record.time ≥ proofDepth × 2,000 ms` | follows `creditsConfirmations` | — |
+| Full-node check `minAge` | 1,000,000 blocks | code (a private test network uses 50) | — |
+| `BSC_CHAIN_ID` | 56 (mainnet); 97 for BSC testnet and Anvil test variants | compile-time constant | — |
 | Bridge fee | 0.05 csUSDT per direction | vote | ≤ 1 csUSDT |
 | Swap fee | 0.1 % (taker) | vote | ≤ 1 % |
 | Gas fee on deposits (D13) | 0.0001 BNB, 0 while the pool ≥ target; a deposit may send between the current fee and `gasFee` (F5) | vote, then `GasParams` | ≤ 0.001 BNB |
@@ -1751,12 +1878,18 @@ emitted amounts and failed-call reporting are verified in [§13.1](#131-verified
 7. The token cache shows csUSDT balances after mints, burns, fills and internal moves.
 8. Whether the node API can read delegations at a given block; if not, `conditions` reflect the
    state at read time (first hour of the UTC day), as specified (finding 8).
-9. The Thrift call the full-node check uses to read a block by sequence and the fields compared
+9. That `PoolInfoGet` answers by sequence on full and pruned nodes as the full-node check assumes
    (block hash, previous hash); whether the API can return the node's own public key, so that a
    mismatch with the node wallet fails the check (finding 7).
 10. The history a community pruned node keeps (`prune_keep_blocks` and checkpoints; snapshot nodes
     about 2–3 days), to confirm that blocks older than `head − 1,000,000` are absent from any
     pruned node (finding 7).
+11. **csUSDT holder count against the state bound (open, not decided).** Holder balances are one
+    entry per holder with no bound in this spec, while the contract state must stay under 1 MB and
+    1 s per call (I16): the whole state is deserialised and serialised on every call. The Credits
+    contract plan (Task 19) measures the state size and call time with 20,000 holders on both
+    executors; the result, and a rule if one is needed (for example a minimum balance or freeing
+    zero balances), goes to the owner.
 
 ---
 
@@ -1787,6 +1920,7 @@ These need a decision by the project owner. Until then the text follows the curr
 | D19 | Voter set and approval rule of the community vote (owner, 2026-12-08; review 2026-12-08, finding 5) | **Decided 2026-12-08.** Replaces the D18 vote rule. Voters: registered community node wallets with at least 500,000 CS of active incoming one-year delegations (`coeff` = `Anni`) from other wallets, the same delegation rule as relayers, attested by the relayers (`voters` attestation); the "trusted in the last 30 days" requirement applies to relayers, not to voters. Active relayers vote too, because they were chosen already. An applicant meeting the relayer conditions is admitted as soon as it has yes votes from at least one third of the active relayers **and** yes votes from at least one third of all eligible voters (relayers included); no majority, quorum or early-pass rule. Not reached within 14 days (the clock stops while paused): rejected, bond back after 7 days. Only voters registered before the application count. The 500,000 CS delegation requirement is what makes voters costly to multiply; the residual risk is one holder backing several voters with 500,000 CS each ([§3.3](#33-what-is-not-protected) item 10, [§9](#9-failure-cases)) | — | — |
 | D20 | Bond amount and vault capacity (owner, 2026-12-08; review 2026-12-08, finding 6) | **Decided 2026-12-08.** The bond is 100,000 CS at deploy; any active relayer may propose a new amount, which passes with at least two thirds of the active relayers and applies to later applications (existing relayers keep their bond; a decrease returns the excess after 30 days, D21; never below 50,000 CS). The vault cap is no longer bound to the bonds (the I18 bound and its automatic "lower cap" proposals are removed): it changes by a relayer proposal passed by at least two thirds of the active relayers, decreases at once, increases at most ×2 per 7 days, ≤ 20,000 USDT while the founders reach `T` alone, never above `MAX_CAP` = 1,000,000 USDT in code (confirmed by the owner 2026-12-08); `dailyCap ≤ cap / 5` stays. Above the value of the bonds the vault rests on trust in the relayers plus the daily cap, the 24-hour delay, the pause and slashing ([§3.3](#33-what-is-not-protected) item 12) | — | — |
 | D21 | Lowering the bond (owner, 2026-12-08) | **Decided 2026-12-08.** When the bond amount is lowered, each relayer's excess over the new amount returns to its `csReturn` 30 days after the change, not while paused, void if slashed before; the bond can never go below 50,000 CS (`MIN_BOND`, code) ([§5.10](#510-bond)) | — | — |
+| D22 | Minimum deposit changeable (owner, 2026-12-09) | **Decided 2026-12-09.** `minDeposit` (5 USDT at deploy) changes by a relayer proposal passed by at least two thirds of the active relayers; it applies on Credits at once and on the vault through a signed `MinDeposit(uint64 nonce,uint256 amount)` (nonce kind 7, refunded like other updates); bounds in code 1–1,000 USDT, multiple of 10¹⁰, and greater than `bridgeFee` ([§6.2](#62-eip-712), [§6.3](#63-methods), [§11](#11-parameters)) | — | — |
 
 ---
 
@@ -1920,6 +2054,29 @@ Review of decision D18 ([reviews/2026-12-08-d18-review.md](reviews/2026-12-08-d1
 | 12 BSC key loss | §5.4 `leave`, §9, §11 |
 | 13 delegation anniversary | §8.5(3) |
 | Inconsistencies 1–13 | header, §15 rows L2, L6, N6, D10, D14, §5.1, §5.3, §5.8, §0, §11, §8.5, §16 |
+
+**Gaps filled by the phase 2 plans** (folded in 2026-12-09, revision 6; source: the "Decisions
+taken by this plan" and "Cross-plan interfaces" sections of `docs/superpowers/plans/2026-12-08-*.md`):
+
+| Gap | Where |
+|---|---|
+| `FounderRemovalCancel` message; `cancelFounderRemoval`, `finalizeFounderRemoval` | §6.2, §6.3 |
+| Founders are signer keys; rotation after the freeze loses founder status | §6.1, §6.3 `updateSigners` |
+| `freezeFounders = true` on a frozen vault is a no-op | §6.3 `updateSigners`, §5.8 |
+| `block` is `permanentBlock` in Solidity; `Claim.fallback` is `fallbackTo` | §6.2, §6.3 |
+| Per-signer `Pause` nonce; nonce kind numbering | §6.2 |
+| Vault events and views read by relayers | §6.3 |
+| Credits getters and result formats | §5.4 "Getters and formats for relayers" |
+| Attestation payload texts, sort order, chunking, `listHash` | §5.8 |
+| Digest encoding; deposit (mint) data hash | §7.6, §5.1 |
+| `proofDepth` applied as time; Merkle proof format | §8.8, §11 |
+| BSC chain id as a compile-time constant (needed for `Bind` in `Bootstrap`) | §5.14, §11 |
+| Initial admitted versions at `activateBootstrap` | §5.14 step 3 |
+| Initial signer-set hash in `link` (signer set 0) | §5.8, §5.14 |
+| Full-node check: `head`, block selection, `PoolInfoGet`, `minAge` | §8.5(3), §11, §13.2 item 9 |
+| Test vectors `eip712.json` and `bind.json`, their generators | §6.2 |
+| `minDeposit` changeable on the vault (D22) | §6.1, §6.2, §6.3, §11, §14 |
+| csUSDT holder count against the 1 MB state bound | §13.2 item 11 (open) |
 
 ---
 

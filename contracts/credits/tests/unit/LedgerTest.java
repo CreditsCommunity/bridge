@@ -334,4 +334,21 @@ final class LedgerTest {
         Check.isTrue(best < 20_000_000L, "two transfers at the cap under 20 ms");
         i5(l);
     }
+
+    /** D24: at most MAX_ALLOWANCE_ENTRIES non-zero allowances in all; changing or zeroing one is always fine. */
+    static void testGlobalAllowanceBound() {
+        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        int n = CsUsdcBridge.MAX_ALLOWANCE_ENTRIES;
+        for (int a = 0; a < n; a++) {
+            l.approve(Keys.wallet(8, a / 10), Keys.wallet(9, a), d("1"));
+        }
+        Check.eq(n, l.allowanceCount());
+        Check.eq("limit: at most " + n + " allowances in all",
+                Check.throwsPrefix("limit", () -> l.approve(A, S, d("1"))));
+        l.approve(A, S, d("0"));                     // a zero stores nothing: fine
+        l.approve(Keys.wallet(8, 0), Keys.wallet(9, 3), d("5"));   // changing an existing one: fine
+        l.approve(Keys.wallet(8, 0), Keys.wallet(9, 0), d("0"));   // room again
+        l.approve(A, S, d("1"));
+        Check.eq(n, l.allowanceCount());
+    }
 }

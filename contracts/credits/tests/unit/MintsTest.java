@@ -172,12 +172,16 @@ final class MintsTest {
 
     static void testWindowLimits() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
-        // id >= attestedNext + 256
-        Check.throwsPrefix("limit", () -> m.approve(data(266, "1"), 0, ALL3, 2, T0, 10, NONE));
-        Check.eq("pending", m.approve(data(265, "1"), 0, ALL3, 2, T0, 10, NONE).code);
-        // id >= mintedBelow + 1024, even with a far attested id
-        Check.throwsPrefix("limit", () -> m.approve(data(1024, "1"), 0, ALL3, 2, T0, 1_000_000, NONE));
-        Check.eq("pending", m.approve(data(1023, "1"), 0, ALL3, 2, T0, 1_000_000, NONE).code);
+        long ahead = CsUsdcBridge.MINT_AHEAD;
+        long w = CsUsdcBridge.MINT_WINDOW;
+        // id >= attestedNext + MINT_AHEAD (checked first)
+        Check.isTrue(Check.throwsPrefix("limit", () -> m.approve(data(ahead, "1"), 0, ALL3, 2, T0, 0, NONE))
+                .contains("attested"));
+        Check.eq("pending", m.approve(data(ahead - 56, "1"), 0, ALL3, 2, T0, 0, NONE).code);
+        // id >= mintedBelow + MINT_WINDOW, even with a far attested id
+        Check.isTrue(Check.throwsPrefix("limit", () -> m.approve(data(w, "1"), 0, ALL3, 2, T0, 1_000_000, NONE))
+                .contains("watermark"));
+        Check.eq("pending", m.approve(data(w - 1, "1"), 0, ALL3, 2, T0, 1_000_000, NONE).code);
         // blocked with blockDepositLimit = 10
         Check.throwsPrefix("blocked", () -> m.approve(data(10, "1"), 0, ALL3, 2, T0, NEXT, 10));
         Check.eq("pending", m.approve(data(9, "1"), 0, ALL3, 2, T0, NEXT, 10).code);
@@ -187,8 +191,8 @@ final class MintsTest {
             mint(m, id, T0);
         }
         Check.eq(5L, m.mintedBelow);
-        Check.eq("pending", m.approve(data(1028, "1"), 0, ALL3, 2, T0, 1_000_000, NONE).code);
-        Check.throwsPrefix("limit", () -> m.approve(data(1029, "1"), 0, ALL3, 2, T0, 1_000_000, NONE));
+        Check.eq("pending", m.approve(data(w + 4, "1"), 0, ALL3, 2, T0, 1_000_000, NONE).code);
+        Check.throwsPrefix("limit", () -> m.approve(data(w + 5, "1"), 0, ALL3, 2, T0, 1_000_000, NONE));
     }
 
     /** F19: data A minted by {0,1}; B later collects T approvals of other relayers -> mismatch. */
@@ -790,7 +794,7 @@ final class MintsTest {
         return bytes.size();
     }
 
-    static final int MINTS_BUDGET = 400 * 1024;
+    static final int MINTS_BUDGET = 110 * 1024;     // D24: MINT_WINDOW = MAX_MINT_RECORDS = 256
 
     static void testMintRecordsBounded() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();

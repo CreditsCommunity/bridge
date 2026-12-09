@@ -20,10 +20,11 @@ final class StateBudgetTest {
 
     static final int HOLDERS = CsUsdcBridge.MAX_HOLDERS;    // csUSDC balances: the cap (D24)
     // assumptions for the maps that have no bound in code
-    static final int ALLOWANCE_OWNERS = 100;        // owners with MAX_ALLOWANCES spenders each
-    static final int CLAIMABLE = 2_000;             // wallets with CS claimable
-    static final int RETURN_ADDRESSES = 500;        // wallets with a return address
-    static final int ROOT_BUCKETS = 2_048;          // ≈ 2.1 M withdrawals: ~11 years at 500 a day
+    static final int ALLOWANCES = CsUsdcBridge.MAX_ALLOWANCE_ENTRIES;      // bound in code (D24)
+    static final int CLAIMABLE = CsUsdcBridge.MAX_CLAIMABLE;                // bound in code (D24)
+    static final int RETURN_ADDRESSES = CsUsdcBridge.MAX_RETURN_ADDRESSES;  // bound in code (D24)
+    // the one assumption left: withdrawal roots grow by one per WITHDRAWAL_BUCKET withdrawals
+    static final int ROOT_BUCKETS = 4_096;          // ≈ 1.05 M withdrawals at 256: ~5.7 years at 500 a day
 
     static String wallet(int tag, int i) {
         byte[] k = new byte[32];
@@ -73,13 +74,14 @@ final class StateBudgetTest {
 
     static CsUsdcBridge.Ledger ledger() {
         CsUsdcBridge.Ledger l = balances(HOLDERS);
-        for (int o = 0; o < ALLOWANCE_OWNERS; o++) {
-            for (int s = 0; s < CsUsdcBridge.MAX_ALLOWANCES; s++) {
-                l.approve(Keys.wallet(1, o), wallet(2, o * 100 + s), new BigDecimal("1000.000001"));
-            }
+        for (int a = 0; a < ALLOWANCES; a++) {
+            int o = a / CsUsdcBridge.MAX_ALLOWANCES;
+            l.approve(Keys.wallet(1, o), wallet(2, o * 100 + a % CsUsdcBridge.MAX_ALLOWANCES),
+                    new BigDecimal("1000.000001"));
         }
+        Check.throwsPrefix("limit", () -> l.approve(Keys.wallet(1, 999), wallet(2, 99_999), BigDecimal.ONE));
         Check.eq(HOLDERS, l.holders());
-        Check.eq(ALLOWANCE_OWNERS * CsUsdcBridge.MAX_ALLOWANCES, l.allowanceCount());
+        Check.eq(ALLOWANCES, l.allowanceCount());
         return l;
     }
 
@@ -122,7 +124,7 @@ final class StateBudgetTest {
         return m;
     }
 
-    /** The largest record window (2,047 records, half of them kind 1) plus ROOT_BUCKETS roots. */
+    /** The largest record window (KEEP - 1 records, half of them kind 1) plus ROOT_BUCKETS roots. */
     static CsUsdcBridge.Withdrawals withdrawals() {
         CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
         int bucket = (int) CsUsdcBridge.WITHDRAWAL_BUCKET;
@@ -283,11 +285,14 @@ final class StateBudgetTest {
 
     /** D24: the whole state at the worst case of every structure, ≤ 1,600 KB. */
     static void testWholeStateBudget() throws Exception {
-        String ledgerName = "Ledger (" + HOLDERS + " holders = MAX_HOLDERS, " + ALLOWANCE_OWNERS + "x"
-                + CsUsdcBridge.MAX_ALLOWANCES + " allowances)";
-        String regName = "Registry (64 relayers, 4,096 keys, 3,969 nonce floors, 64 sets of 64, 1,024 old set hashes)";
-        String wdName = "Withdrawals (2,047 records, " + ROOT_BUCKETS + " roots)";
-        String mintName = "Mints (1,024 pending x 3 hashes, 1,024 records x 3)";
+        String ledgerName = "Ledger (" + HOLDERS + " holders = MAX_HOLDERS, " + ALLOWANCES + " allowances)";
+        String regName = "Registry (64 relayers, " + CsUsdcBridge.MAX_SIGNER_HISTORY + " keys, "
+                + (CsUsdcBridge.MAX_SIGNER_HISTORY - CsUsdcBridge.MAX_RELAYERS - CsUsdcBridge.MAX_SIGNER_SETS + 1)
+                + " nonce floors, 64 sets of 64, " + CsUsdcBridge.MAX_OLD_SET_HASHES + " old set hashes)";
+        String wdName = "Withdrawals (" + (2 * CsUsdcBridge.WITHDRAWAL_BUCKET - 1) + " records, " + ROOT_BUCKETS
+                + " roots)";
+        String mintName = "Mints (" + CsUsdcBridge.MINT_WINDOW + " pending x 3 hashes, " + CsUsdcBridge.MAX_MINT_RECORDS
+                + " records x 3)";
         Map<String, Object> parts = new LinkedHashMap<>();
         parts.put("Life (link, vaultView, 16 versions)", life());
         parts.put("Params", CsUsdcBridge.Params.initial());

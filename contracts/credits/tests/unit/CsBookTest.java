@@ -177,4 +177,55 @@ final class CsBookTest {
         System.arraycopy(b, b.length - n, k, 32 - n, n);
         return k;
     }
+
+    /**
+     * D24: a full claimable table never refuses a credit: the smallest claim gives way (to the
+     * overflow) when the new one is larger, else the new one goes to the overflow; existing
+     * entries always grow; the CS total (claims + overflow) is exact.
+     */
+    static void testFullClaimTableNeverRefuses() {
+        CsUsdcBridge.CsBook b = new CsUsdcBridge.CsBook();
+        int n = CsUsdcBridge.MAX_CLAIMABLE;
+        for (int i = 0; i < n; i++) {
+            b.credit(Keys.wallet(6, i), d("10").add(BigDecimal.valueOf(i)));
+        }
+        b.credit(Keys.wallet(6, 7), d("0.0005"));     // existing entry grows: 17.0005
+        BigDecimal total = b.sumClaimable();
+        Check.eq(n, b.claimableCount());
+        b.credit(A, d("5"));                          // smaller than every claim: overflow
+        Check.eq("5", b.overflow.stripTrailingZeros().toPlainString());
+        Check.eq("0.000000", b.claimableOf(A).toPlainString());
+        b.credit(W, d("100000"));                     // larger: the smallest (wallet 0, 10 CS) gives way
+        Check.eq("100000", b.claimableOf(W).toPlainString());
+        Check.eq("0.000000", b.claimableOf(Keys.wallet(6, 0)).toPlainString());
+        Check.eq("15", b.overflow.stripTrailingZeros().toPlainString());
+        Check.eq(n, b.claimableCount());
+        Check.eq(total.add(d("5")).add(d("100000")), b.sumClaimable().add(b.overflow));
+        // ties on the smallest amount: the lowest key gives way
+        b.credit(Keys.wallet(6, 0), d("11"));         // equals wallet 1's 11 CS: not larger -> overflow
+        Check.eq("26", b.overflow.stripTrailingZeros().toPlainString());
+        b.credit(X, d("11.5"));
+        Check.eq("0.000000", b.claimableOf(Keys.wallet(6, 1)).toPlainString());
+        Check.eq("11.5", b.claimableOf(X).toPlainString());
+        // a delivery frees an entry
+        b.takeForDelivery(W);
+        Check.eq(n - 1, b.claimableCount());
+        b.credit(N, d("0.000001"));
+        Check.eq(n, b.claimableCount());
+    }
+
+    static void testReturnAddressBound() {
+        CsUsdcBridge.CsBook b = new CsUsdcBridge.CsBook();
+        int n = CsUsdcBridge.MAX_RETURN_ADDRESSES;
+        for (int i = 0; i < n; i++) {
+            b.setReturn(Keys.wallet(6, i), A);
+        }
+        Check.throwsPrefix("limit", () -> b.setReturn(W, X));
+        b.setReturn(Keys.wallet(6, 3), X);           // changing an existing one: fine
+        Check.eq(X, b.returnOf(Keys.wallet(6, 3)));
+        b.setReturn(W, W);                           // the default: stores nothing
+        b.setReturn(Keys.wallet(6, 0), Keys.wallet(6, 0));
+        b.setReturn(W, X);                           // room again
+        Check.eq(X, b.returnOf(W));
+    }
 }

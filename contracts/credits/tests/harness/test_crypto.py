@@ -171,6 +171,8 @@ def test_recover_v_must_be_27_or_28(bridge):
 # Root of withdrawal bucket 0 when withdrawal i (0..1023) is Claim(i, 0, BOB, (i + 1) csUSDC, 0, 0): the same
 # constant is pinned in tests/unit/WithdrawalsTest.ROOT_REF_1024, which compacts 2,048 records in Withdrawals.
 WITHDRAWAL_ROOT_REF_1024 = "0x685d1a55615c17c7e2fc4db8ddd8eb2901750837ad7c885cc9cfc7d19ea242e0"
+# The same for the first 256 withdrawals: WITHDRAWAL_BUCKET = 256 (D24), WithdrawalsTest.ROOT_REF_256.
+WITHDRAWAL_ROOT_REF_256 = "0xf4176087e195986e4f479d1b3b37b95e052e6d2b646c2e42b3a6217abe0446f1"
 
 
 def merkle_root(leaves):
@@ -188,6 +190,7 @@ def test_withdrawal_root_reference(bridge):
     for i in (0, 1, 511, 1023):
         assert bridge.get("claimHash", L(i), I(0), S(BOB_EVM), usdc((i + 1) * 10 ** 6), S(""), S("")) == hx(leaves[i])
     assert hx(merkle_root(leaves)) == WITHDRAWAL_ROOT_REF_1024
+    assert hx(merkle_root(leaves[:256])) == WITHDRAWAL_ROOT_REF_256
     # the reference also agrees with CryptoTest's pinned small trees (leaf(i) = keccak(byte i))
     small = [keccak(bytes([i])) for i in range(4)]
     assert hx(merkle_root(small)) == "0xdd5115b5dcca3db0bffa31064a0d21f21362cd02e1263e47d69e38bbeec1d359"

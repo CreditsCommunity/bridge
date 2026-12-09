@@ -68,26 +68,43 @@ Heavy runs (both jars, maximum state) belong to CI, not to a shared machine.
 
 The serialized contract state must stay ≤ 2 MB (measured: about 20 ms per MB per call on both
 executors; the node runs the executor with `-Xmx768m`). `StateBudgetTest` (in the default
-`unit.sh` run, so CI enforces it) builds every bounded structure at its bound, the balances at
-`MAX_HOLDERS`, and the maps without a bound in code at stated assumptions (100 owners × 20
-allowances, 2,000 CS claims, 500 return addresses, 2,048 withdrawal roots), prints the size of each
-structure and fails above **1,600 KB** (2 MB − 20 %). At this commit:
+`unit.sh` run, so CI enforces it) builds every bounded structure at its bound and the balances at
+`MAX_HOLDERS`, prints the size of each structure and fails above **1,600 KB** (2 MB − 20 %). The
+only map without a bound in code is the withdrawal roots (one per `WITHDRAWAL_BUCKET` withdrawals),
+counted at 4,096 roots (≈ 1.05 M withdrawals, ≈ 5.7 years at 500 a day; 32 bytes per 256 more).
+
+Bounds (D24): `MAX_HOLDERS` 20,000; `MINT_WINDOW` and `MAX_MINT_RECORDS` 256; `WITHDRAWAL_BUCKET`
+256 (so 256–511 records kept in full); `MAX_SIGNER_HISTORY` 2,048 (which bounds the nonce floors);
+`MAX_OLD_SET_HASHES` 256; `MAX_ALLOWANCE_ENTRIES` 512 non-zero allowances in all (besides 20 per
+owner; `limit`); `MAX_RETURN_ADDRESSES` 512 (`setReturnAddress` refuses a new one with `limit`);
+`MAX_CLAIMABLE` 1,024 CS claims, never refusing a credit (below). At this commit:
 
 | Structure | Bytes |
 |---|---:|
-| Ledger: 2,500 balances (100,027) + 2,000 allowances (146,027) | 246,476 |
-| Registry: signer history 163,867, nonce floors 158,787, relayers 37,924, old set hashes 32,795, sets 13,150 + member pool 9,706, indexes 7,912 | 418,862 |
-| Mints: pending 180,385, records 180,385, recentMintAt 16,411, conflicts 2,770 | 379,741 |
-| Withdrawals: 2,047 records 214,980, 2,048 roots 65,563 | 280,648 |
-| CsBook: 2,000 claims, 500 return addresses, 64 bond deposits | 133,497 |
+| Ledger: 20,000 balances (800,027) + 512 allowances (37,403) | 837,852 |
+| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 37,924, sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 230,446 |
+| Withdrawals: 511 records 53,700, 4,096 roots 131,099 | 184,904 |
 | Attest | 118,200 |
+| Mints: pending 45,217, records 45,217, recentMintAt 4,123, conflicts 2,770 | 97,117 |
+| CsBook: 1,024 claims, 512 return addresses, 64 bond deposits | 86,462 |
 | Trust: 1,024 wallets | 36,982 |
 | Life, Params, PauseState, Rewards | 3,574 |
-| **Total** (budget 1,638,400) | **1,617,980** |
+| **Total** (budget 1,638,400) | **1,595,537** |
 
-A balance costs 40 bytes, so `MAX_HOLDERS` (2,500) is what the other bounds leave; raising it
-means lowering another bound (signer history, mint window and records, withdrawal bucket) or an
-assumption.
+A balance costs 40 bytes; 42,863 bytes are left (≈ 1,000 balances or later state).
+
+**Known risk.** Only the bridge mint can create holders beyond `MAX_HOLDERS` (it never fails, see
+the holder policy), and each such holder costs a real deposit of at least the vault's `minDeposit`.
+The state then grows past the budget, but the cost degrades gracefully: measured ≈ 20 ms per MB per
+call (≈ 80 ms per call at 4 MB), far below the executor's limits.
+
+**Full claimable table.** CS credits (bond returns, evicted bond deposits, later rewards and
+refunds) never fail. With `MAX_CLAIMABLE` claims and none for the wallet, the smallest claim (ties:
+lowest key) gives way when the new one is larger and its amount goes to `csOverflow`; otherwise the
+new amount goes to `csOverflow`. `csOverflow` is a CS liability (§10 I4, `getAccounts`), owed to no
+wallet any more; a later governance task may move it. So a claim is lost only while 1,024 larger
+ones wait, and undeliverable claims (below 0.001 CS) are the first to go; anyone may `deliverCs`
+any wallet, which frees its entry.
 
 Compact encodings (one sorted `byte[]` of fixed-length records per map, binary search, keys
 compared as unsigned bytes; `Recs`): Credits addresses are stored as their 32-byte key (only
@@ -121,7 +138,8 @@ still do (the bond-deposit eviction compares the base58 texts).
 - The rule covers `transfer`, `transferFrom` and `Ledger.credit` (escrow returns and order-book
   credits of later tasks go through `credit`). The bridge mint is exempt from the 1-csUSDC rule
   and from the cap (a refused mint would block that deposit id and the mint watermark for ever);
-  a minted new balance below 0.01 goes to dust. Holders created by mints count toward the cap.
+  a minted new balance below 0.01 goes to dust. Holders created by mints count toward the cap
+  (see the known risk above).
 
 ## CI
 
@@ -197,7 +215,7 @@ the order shown; amounts are strings.
 | `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
 | `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
 | `getVersions()` | `[{"version","retiresAt"}]`: the admitted versions (Decision 15), `retiresAt` -1 when not retiring; `[]` in Bootstrap, where any version of 1–80 characters passes |
-| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
+| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","csOverflow","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
 

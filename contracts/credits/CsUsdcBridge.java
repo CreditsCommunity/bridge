@@ -39,7 +39,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long MIN_BOND = 50000L;
     static final long BOND_MIN_PAYMENT = 10000L;
     static final long MAX_BOND_DEPOSITS = 64L;     // wallets with a bond paid before applyRelayer (Decision 7)
-    static final long WITHDRAWAL_BUCKET = 1024L;
+    static final long WITHDRAWAL_BUCKET = 256L;
     static final String USDC_TOKEN = "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359";
 
     static final String NAME = "Credits Bridged USDC";
@@ -70,16 +70,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
-    static final int MAX_HOLDERS = 2_500;          // csUSDC balance entries (D24: what fits 1,600 KB; mints exempt, see Ledger)
+    static final int MAX_ALLOWANCE_ENTRIES = 512;  // non-zero (owner, spender) allowances in all (D24)
+    static final int MAX_CLAIMABLE = 1024;         // wallets with CS claimable (D24; a full table never refuses a credit)
+    static final int MAX_RETURN_ADDRESSES = 512;   // wallets with a return address other than themselves (D24)
+    static final int MAX_HOLDERS = 20_000;         // csUSDC balance entries (D24: fits 1,600 KB; mints exempt, see Ledger)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
     static final int MAX_PAYABLE_DATA = 128;       // bytes of the payable text (§5.5)
     static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
     static final BigDecimal MIN_DELIVERY = new BigDecimal("0.001");
     static final int MAX_LAZY = 50;                // lazy updates per call (§5.11)
     static final long MINT_AHEAD = 256L;           // approvals for ids < attested nextDepositId + 256 (§5.4)
-    static final long MINT_WINDOW = 1024L;         // ids < mintedBelow + 1024: mintedAbove and pending bounded (C3)
+    static final long MINT_WINDOW = 256L;          // ids < mintedBelow + 256: mintedAbove and pending bounded (C3, D24)
     static final int MAX_MINT_HASHES = 3;          // distinct data hashes kept per id (Mints: eviction rule)
-    static final int MAX_MINT_RECORDS = 1024;      // mint records kept for mint-mismatch (Decision 12)
+    static final int MAX_MINT_RECORDS = 256;       // mint records kept for mint-mismatch (Decision 12, D24)
     static final int MAX_CONFLICTS = 16;           // mint-mismatch conflict records
     static final long MINT_EXPIRY_MS = 30L * 24 * 3600 * 1000;      // pending entries dropped after (§5.7 step 6)
     static final long MINT_PARTICIPATION_MS = 10L * 60 * 1000;      // a late approval still counts (§5.7 step 1)
@@ -88,9 +91,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_RELAYERS = 64;            // records not Exited, Cancelled or Rejected (§5.1); one slot each
     static final int MAX_APPLIED = 8;              // Applied at a time (§5.1)
     static final int MAX_SIGNER_SETS = 64;         // signer sets kept in full (§5.1); older ones as hashes
-    static final int MAX_OLD_SET_HASHES = 1024;    // hashes of older sets kept (the oldest dropped)
+    static final int MAX_OLD_SET_HASHES = 256;     // hashes of older sets kept (the oldest dropped; D24)
     static final int MAX_KEYS_PER_RELAYER = 16;    // signer keys one relayer record may register (rotations bounded)
-    static final int MAX_SIGNER_HISTORY = 4096;    // signer keys ever registered (M1: never reused)
+    static final int MAX_SIGNER_HISTORY = 2048;    // signer keys ever registered (M1: never reused; D24)
     static final int MAX_URL = 200;                // signatureUrl length
     static final int MAX_NODE_API = 128;           // nodeApi length
     static final long APPLICATION_LOCK_MS = 7L * 24 * 3600 * 1000;   // cancelApplication 7 days after applying
@@ -1231,13 +1234,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             putAllowance(Addr.key(from), Addr.key(spender), a.subtract(v));
         }
 
-        /** Sets (not adds) the allowance; zero removes it; at most MAX_ALLOWANCES spenders per owner. */
+        /**
+         * Sets (not adds) the allowance; zero removes it; at most MAX_ALLOWANCES spenders per owner
+         * and MAX_ALLOWANCE_ENTRIES non-zero allowances in all (`limit`; D24).
+         */
         void approve(String owner, String spender, BigDecimal v) {
             v = Amt.usdcOrZero(v);
             byte[] o = Addr.key(owner);
             byte[] sp = Addr.key(spender);
-            if (v.signum() != 0 && Recs.find(allow, ALW, pair(o, sp), 64) < 0 && spenders(owner) >= MAX_ALLOWANCES) {
+            boolean fresh = v.signum() != 0 && Recs.find(allow, ALW, pair(o, sp), 64) < 0;
+            if (fresh && spenders(owner) >= MAX_ALLOWANCES) {
                 throw err("limit", "at most " + MAX_ALLOWANCES + " spenders per owner");
+            }
+            if (fresh && allowanceCount() >= MAX_ALLOWANCE_ENTRIES) {
+                throw err("limit", "at most " + MAX_ALLOWANCE_ENTRIES + " allowances in all");
             }
             putAllowance(o, sp, v);
         }
@@ -1335,6 +1345,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         byte[] claim = Recs.EMPTY;
         byte[] ret = Recs.EMPTY;
         BigDecimal dust = Amt.ZERO;
+        /**
+         * CS of claims pushed out of a full claimable table (D24): a liability (§10 I4), reported by
+         * getAccounts as csOverflow; not owed to a wallet any more (a later governance task may
+         * move it, e.g. to the fund). Only the smallest claims ever end here (see credit).
+         */
+        BigDecimal overflow = Amt.ZERO;
         byte[] bonds = Recs.EMPTY;
 
         private static BigDecimal claimAt(byte[] a, int i) {
@@ -1354,6 +1370,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             System.arraycopy(b, 0, a, off + 49 - b.length, b.length);
         }
 
+        /**
+         * Adds CS owed to a wallet. Never refused for the table size (system credits: bond returns,
+         * rewards, refunds must not fail; D24): with MAX_CLAIMABLE entries and none for this wallet,
+         * the smallest claim (ties: lowest key) gives way when it is smaller than cs, its amount
+         * going to `overflow`; otherwise cs itself goes to `overflow`. So a claim is lost only when
+         * MAX_CLAIMABLE larger ones are waiting, and the claims that can never be delivered (below 0.001 CS)
+         * are the first to go. Anyone may deliverCs any wallet, which frees its entry.
+         */
         void credit(String wallet, BigDecimal cs) {
             if (cs == null || cs.signum() < 0) {
                 throw err("amount", "CS credit must not be negative");
@@ -1367,9 +1391,34 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 putClaim(claim, i, claimAt(claim, i).add(cs));      // checks before it writes
                 return;
             }
-            byte[] x = Recs.insert(claim, CLM, -i - 1, Recs.rec(CLM, k));
-            putClaim(x, -i - 1, cs);
-            claim = x;
+            byte[] rec = Recs.rec(CLM, k);
+            putClaim(rec, 0, cs);                                   // checks the encoding first
+            if (claimableCount() >= MAX_CLAIMABLE) {
+                int small = smallestClaim();
+                BigDecimal v = claimAt(claim, small);
+                if (v.compareTo(cs) >= 0) {
+                    overflow = overflow.add(cs);
+                    return;
+                }
+                overflow = overflow.add(v);
+                claim = Recs.remove(claim, CLM, small);
+                i = Recs.find(claim, CLM, k, 32);
+            }
+            claim = Recs.insert(claim, CLM, -i - 1, rec);
+        }
+
+        /** The index of the smallest claim (ties: the first, i.e. the lowest key). */
+        private int smallestClaim() {
+            int best = 0;
+            BigDecimal min = claimAt(claim, 0);
+            for (int j = 1; j < claimableCount(); j++) {
+                BigDecimal v = claimAt(claim, j);
+                if (v.compareTo(min) < 0) {
+                    best = j;
+                    min = v;
+                }
+            }
+            return best;
         }
 
         BigDecimal claimableOf(String wallet) {
@@ -1405,6 +1454,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             byte[] a = Addr.key(addr);
             if (i < 0) {
+                if (ret.length / RET >= MAX_RETURN_ADDRESSES) {
+                    throw err("limit", "at most " + MAX_RETURN_ADDRESSES + " return addresses");
+                }
                 i = -i - 1;
                 ret = Recs.insert(ret, RET, i, Recs.rec(RET, k));
             }
@@ -1691,8 +1743,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * Mint approval counting (§5.7, Decision 12). Approvals are slot masks; counts use the active
-     * mask of the call. Pending ids lie in [mintedBelow, min(attestedNext + 256, mintedBelow + 1024)),
-     * so pending entries and mintedAbove hold at most 1,024 ids each.
+     * mask of the call. Pending ids lie in [mintedBelow, min(attestedNext + MINT_AHEAD, mintedBelow +
+     * MINT_WINDOW)), so pending entries and mintedAbove hold at most MINT_WINDOW ids each.
      *
      * One entry per id is a long[] (compact, for the state bound, D24): time (first approval while
      * pending, mint time once minted), orphans (slots already marked for this id), evicted (slots
@@ -5490,7 +5542,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /**
      * Every account of the two ledgers (§10 I4, I5): csUSDC (supply, balances, bid escrow, fund, dust:
      * balances left below 0.01 csUSDC, D24) and
-     * CS (claimable, ask escrow, bonds, bond deposits, slash reserve, dust, liabilities). Areas not
+     * CS (claimable, overflow of a full claimable table, ask escrow, bonds, bond deposits, slash
+     * reserve, dust, liabilities). Areas not
      * built yet report 0. It iterates the balances, so it is a getter only.
      */
     @Getter
@@ -5502,13 +5555,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("fund", rewards.buybackFund)
                 .put("usdcDust", ledger.dust)
                 .put("csClaimable", csBook.sumClaimable().setScale(6, RoundingMode.DOWN))
+                .put("csOverflow", csBook.overflow.setScale(6, RoundingMode.DOWN))
                 .put("asksEscrow", Amt.ZERO)
                 .put("bonds", registry.sumBonds())
                 .put("bondDeposits", csBook.sumBondDeposits())
                 .put("reserve", Amt.ZERO)
                 .put("dust", csBook.dust)
-                .put("csLiabilities", csBook.sumClaimable().add(registry.sumBonds()).add(csBook.sumBondDeposits())
-                        .add(csBook.dust).setScale(6, RoundingMode.DOWN))
+                .put("csLiabilities", csBook.sumClaimable().add(csBook.overflow).add(registry.sumBonds())
+                        .add(csBook.sumBondDeposits()).add(csBook.dust).setScale(6, RoundingMode.DOWN))
                 .end();
     }
 }

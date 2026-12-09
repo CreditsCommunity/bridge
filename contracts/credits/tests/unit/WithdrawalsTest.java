@@ -19,6 +19,8 @@ final class WithdrawalsTest {
      * (eth-account's hashStruct, an independent Merkle implementation).
      */
     static final String ROOT_REF_1024 = "0x685d1a55615c17c7e2fc4db8ddd8eb2901750837ad7c885cc9cfc7d19ea242e0";
+    /** The same with 256 withdrawals (0..255), WITHDRAWAL_BUCKET = 256 (D24); also pinned in test_crypto.py. */
+    static final String ROOT_REF_256 = "0xf4176087e195986e4f479d1b3b37b95e052e6d2b646c2e42b3a6217abe0446f1";
 
     private static String wallet(int seed) {
         byte[] k = new byte[32];
@@ -100,11 +102,11 @@ final class WithdrawalsTest {
         Check.eq(BUCKET, 1 << CsUsdcBridge.Withdrawals.DEPTH);
     }
 
-    static void testCompactionAt2048() {
+    static void testCompactionAtTwoBuckets() {
         CsUsdcBridge.Withdrawals w = filled(2 * BUCKET - 1);
         Check.eq(0L, w.firstKept());
         Check.eq(0, w.buckets());
-        Check.isTrue(w.get(5) != null, "kept until the 2,048th record");
+        Check.isTrue(w.get(5) != null, "kept until the KEEP-th record");
         add(w, 2 * BUCKET - 1);
         Check.eq((long) BUCKET, w.firstKept());
         Check.eq(1, w.buckets());
@@ -117,18 +119,19 @@ final class WithdrawalsTest {
         Check.eq(CsUsdcBridge.Hex.of(CsUsdcBridge.Merkle.root(leaves)), CsUsdcBridge.Hex.of(w.root(0)));
         Check.isTrue(w.root(1) == null, "one bucket only");
         // a proof of the Decision 13 depth verifies against the stored root
-        byte[][] sib = path(leaves, 777);
+        int idx = BUCKET * 3 / 4 + 9;
+        byte[][] sib = path(leaves, idx);
         Check.eq(CsUsdcBridge.Withdrawals.DEPTH, sib.length);
-        Check.isTrue(CsUsdcBridge.Merkle.verify(leaf(777), 777, sib, w.root(0)), "proof of id 777");
+        Check.isTrue(CsUsdcBridge.Merkle.verify(leaf(idx), idx, sib, w.root(0)), "proof of id " + idx);
     }
 
-    static void testRecentWindowKeeps1024To2048() {
+    static void testRecentWindowKeepsBucketToTwoBuckets() {
         CsUsdcBridge.Withdrawals w = filled(2 * BUCKET);
         Check.eq((long) BUCKET, (long) w.kept());
         for (long i = BUCKET; i < 2 * BUCKET; i++) {
             Check.eq(i, w.get(i).id);
         }
-        // the window grows to 2,047 records, then the next bucket is compacted
+        // the window grows to KEEP - 1 records, then the next bucket is compacted
         for (long i = 2 * BUCKET; i < 3 * BUCKET - 1; i++) {
             add(w, i);
         }
@@ -148,7 +151,8 @@ final class WithdrawalsTest {
     }
 
     static void testGetFromCapsAt100() {
-        CsUsdcBridge.Withdrawals w = filled(2 * BUCKET + 300);
+        int extra = BUCKET / 2 + 44;                  // one compaction only: kept = BUCKET + extra
+        CsUsdcBridge.Withdrawals w = filled(2 * BUCKET + extra);
         List<CsUsdcBridge.WRecord> l = w.from(BUCKET + 10, 500);
         Check.eq(100, l.size());
         Check.eq((long) (BUCKET + 10), l.get(0).id);
@@ -158,9 +162,9 @@ final class WithdrawalsTest {
         Check.eq(3, l.size());
         Check.eq((long) BUCKET, l.get(0).id);
         // the end of the records
-        l = w.from(2 * BUCKET + 298, 100);
+        l = w.from(2 * BUCKET + extra - 2, 100);
         Check.eq(2, l.size());
-        Check.eq(0, w.from(2 * BUCKET + 300, 100).size());
+        Check.eq(0, w.from(2 * BUCKET + extra, 100).size());
         Check.eq(0, w.from(5, 0).size());
         Check.eq(0, w.from(5, -1).size());
         Check.eq(2, w.from(-7, 2).size());
@@ -183,11 +187,14 @@ final class WithdrawalsTest {
         if (BUCKET == 1024) {
             Check.eq(ROOT_REF_1024, CsUsdcBridge.Hex.of(w.root(0)));
         }
+        if (BUCKET == 256) {
+            Check.eq(ROOT_REF_256, CsUsdcBridge.Hex.of(w.root(0)));
+        }
     }
 
     /**
-     * §5.11 (every call < 1 s): the add that compacts hashes 1,024 claims... worst case measured
-     * here: recompute 1,024 hashClaim leaves and build the tree, plus the real compacting add.
+     * §5.11 (every call < 1 s): the add that compacts hashes BUCKET claims; worst case measured
+     * here: recompute BUCKET hashClaim leaves and build the tree, plus the real compacting add.
      */
     static void testCompactionCostPerCall() {
         CsUsdcBridge.Withdrawals w = filled(2 * BUCKET - 1);
@@ -209,12 +216,12 @@ final class WithdrawalsTest {
         long compact = System.nanoTime() - t0;
         Check.eq(1, w.buckets());
         System.out.println("  compaction: add() that compacts " + BUCKET + " leaves " + compact / 1000 + " us;"
-                + " 1,024 hashClaim + tree best " + best / 1000 + " us, worst (cold) " + worstRebuild / 1000 + " us");
+                + " " + BUCKET + " hashClaim + tree best " + best / 1000 + " us, worst (cold) " + worstRebuild / 1000 + " us");
         Check.isTrue(compact < 250_000_000L, "compacting add under 250 ms");
-        Check.isTrue(best < 250_000_000L, "1,024 hashClaim + tree under 250 ms");
+        Check.isTrue(best < 250_000_000L, "hashClaim + tree under 250 ms");
     }
 
-    /** The largest record window (2,047 records) serialised, with real-size addresses. */
+    /** The largest record window (KEEP - 1 records) serialised, with real-size addresses. */
     static void testSerialisedSizeAtMaximum() throws Exception {
         CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
         for (long i = 0; i < 3 * BUCKET - 1; i++) {

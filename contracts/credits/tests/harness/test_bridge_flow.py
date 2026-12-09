@@ -55,9 +55,12 @@ def test_deposit_minted_at_two_of_three(bridge, clock, rels, alice):
 
 
 def test_approve_mint_id_beyond_window_refused(bridge, rels, alice):
+    """ids < min(attested nextDepositId (2) + MINT_AHEAD (256), mintedBelow (0) + MINT_WINDOW (256, D24))."""
     bridge.fails(rels[0].node, "approveMint", L(2 + 256), S(b58(alice)), D("100"), D("0"), S(TX0), S("v1"),
                  prefix="limit")
-    assert approve(bridge, rels[0], 2 + 255, alice, "100", TX0) == "pending 1"
+    bridge.fails(rels[0].node, "approveMint", L(256), S(b58(alice)), D("100"), D("0"), S(TX0), S("v1"),
+                 prefix="limit")
+    assert approve(bridge, rels[0], 255, alice, "100", TX0) == "pending 1"
 
 
 def test_burn_records_withdrawal_0(bridge, rels, bob):

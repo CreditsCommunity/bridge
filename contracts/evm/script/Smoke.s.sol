@@ -20,10 +20,11 @@ contract Smoke is Script {
     uint256 public constant AMOY_CHAIN_ID = 80002;
     uint256 public constant AMOUNT = 100e6;
     uint256 public constant CLAIM_AMOUNT = 50e6;
-    /// @dev Gas the vault refunds for pause and unpause (measured on anvil: receipts 255,874 and 126,663), with margin.
-    uint256 public constant PAUSE_REFUND_GAS = 300_000;
-    uint256 public constant UNPAUSE_REFUND_GAS = 160_000;
-    /// @dev At most 10 deposits (0.1 POL of fees): the smoke run fits a gas price up to about 217 gwei.
+    /// @dev Gas the vault refunds for pause and unpause, with about 30% margin over the Polygon Amoy run of
+    ///      2026-12-09 (Refunded events: 245,600 and 154,020 gas; anvil measures less, about 205,000 and 109,000).
+    uint256 public constant PAUSE_REFUND_GAS = 320_000;
+    uint256 public constant UNPAUSE_REFUND_GAS = 200_000;
+    /// @dev At most 10 deposits (0.1 POL of fees): the smoke run fits a gas price up to about 192 gwei.
     uint256 public constant MAX_DEPOSITS = 10;
 
     struct Result {

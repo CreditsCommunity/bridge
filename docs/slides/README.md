@@ -1,6 +1,6 @@
-# Slides: how the csUSDT bridge works
+# Slides: how the csUSDC bridge works
 
-Open `index.html` in a browser: 23 slides that follow USDT, csUSDT and CS through the bridge,
+Open `index.html` in a browser: 23 slides that follow USDC, csUSDC and CS through the bridge,
 how one becomes a relayer, and two worked scenarios (3 and 7 relayers). The same numbers are in
 [§16 of the specification](../spec.md#16-worked-scenarios).
 

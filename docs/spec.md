@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 7 (2026-12-09: the bridge moves from BSC + USDT to Polygon PoS + USDC, decision D23; revision 6 folded in the gaps filled by the phase 2 plans and D22), after the security review in
+Status: draft, revision 8 (2026-12-09: folds in the rulings taken while building the vault and the pre-flight of the Credits contract plan, with the Polygon Amoy measurements; no owner decision changes; revision 7 moved the bridge from BSC + USDT to Polygon PoS + USDC, decision D23; revision 6 folded in the gaps filled by the phase 2 plans and D22), after the security review in
 [reviews/2026-11-06-spec-security-review.md](reviews/2026-11-06-spec-security-review.md), the
 re-review of the owner's decisions in
 [reviews/2026-11-06-decisions-re-review.md](reviews/2026-11-06-decisions-re-review.md), the
@@ -8,7 +8,7 @@ third review in [reviews/2026-11-06-third-review.md](reviews/2026-11-06-third-re
 review of decision D18 in [reviews/2026-12-08-d18-review.md](reviews/2026-12-08-d18-review.md)
 (relayer admission and bonds rewritten by D18 on 2026-12-08; the community vote and the vault cap
 rewritten by D19 and D20 the same day). Decisions D1–D23 are taken ([§14](#14-open-decisions)).
-No code is written against it yet.
+The vault is built against it (`contracts/evm/`, deployed on Polygon Amoy); the Credits contract and the relayer are not yet.
 
 This document specifies a bridge that carries USDC from Polygon PoS to the Credits
 network as csUSDC, 1 to 1, and back; a CS ↔ csUSDC order book on Credits; and the relayer network
@@ -94,7 +94,7 @@ values of [§11](#11-parameters).
 | Term | Meaning |
 |---|---|
 | **Vault cap** | The most USDC of users the vault accepts. 10,000 at start, at most 20,000 while the founders can reach the threshold alone; after that set by a relayer proposal approved by at least two thirds of the active relayers, raised at most ×2 per 7 days, never above the hard maximum in code (1,000,000 USDC, confirmed by the owner 2026-12-08). It is not bound to the value of the bonds (D20): above that value the vault relies on trust in the relayers plus the daily cap, the 24-hour delay, the pause and slashing. |
-| **Daily cap** | The most USDC the vault pays in any rolling 24 hours (2,000, at most a fifth of the vault cap); claims beyond it wait in the queue. |
+| **Daily cap** | The most USDC the vault pays in any rolling 24 hours (2,000, at most a fifth of the vault cap), counted in hourly buckets, so up to about twice that can pass within 24 hours across a bucket boundary ([§3.3](#33-what-is-not-protected)); claims beyond it wait in the queue. |
 | **Delay threshold** | 1,000 USDC. Larger claims, or claims that would push the last 24 hours above it, wait 24 hours unless a majority of the whitelist signed them. |
 | **Undelayed window** | The amount paid in the last 24 hours without a whitelist majority; counts against the delay threshold. |
 | **Queue** | Claims waiting for the daily cap or the 24-hour delay; any relayer can pause in the meantime. |
@@ -305,7 +305,10 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    prevents this. What actually bounds it (H3):
    - **the vault cap**: user USDC in the vault never exceeds it, so a theft never exceeds it;
    - **the rolling daily claim cap**: increases take 7 days and the daily cap is at most 20 % of
-     the vault cap, so draining the full cap takes at least 5 days;
+     the vault cap. The window is kept in 24 hourly buckets (L4): an amount counts for 23 to 24
+     hours, so up to about 2 × `dailyCap` can be paid within one 24-hour span that straddles a
+     bucket boundary (accepted). Draining the full cap still takes five payments of `dailyCap`,
+     the first and the last about 95 hours apart, so at least four days;
    - **the 24-hour delay**: claims not signed by a whitelist majority wait 24 h once their
      cumulative amount in a rolling 24 h exceeds 1,000 USDC, whatever the size of each claim;
    - **pause** (D2): any honest relayer can pause; a pause stops deposits, mints, claims of
@@ -517,7 +520,7 @@ compaction), bounded in work per call ([§5.11](#511-bounded-state-and-work)).
 | `nextWithdrawalId: long` | Sequential | — |
 | `relayers: Map<Long, Relayer>` | Relayer records ([§5.3](#53-relayer-record)), applicants included | ≤ 64 records that are not `Exited`, `Cancelled` or `Rejected`, of which at most 8 `Applied` at a time; `Exited` and `Cancelled` records compacted to `signerHistory`, and `Rejected` records too once their bond is withdrawn (review 2026-12-08, finding 10); `Slashed` records compacted 30 days after the slash once no reserve proposal concerning them is open (N10) |
 | `signerHistory: Map<String, SignerUse>` | Every Polygon signer key ever registered → relayer id, valid from/until (M1) | one per key; keys cannot be reused |
-| `signerSets: List<SignerSetRecord>` | Every vault signer set by nonce: signers with their node wallets (F3), founders to add, freeze flag, hash (underspecified 3) | the last 64 sets in full, older as hashes |
+| `signerSets: List<SignerSetRecord>` | Every vault signer set by nonce: signers with their node wallets (F3), founders to add, freeze flag, hash (underspecified 3); never a set with fewer than 2 members ([§5.14](#514-bootstrap)) | the last 64 sets in full, older as hashes |
 | `asks`, `bids: TreeMap<PriceKey, Order>` | Order book, price then id | ≤ 2,000 open orders in total, ≤ 20 per wallet, minimum size 10 CS and 0.10 csUSDC (C3) |
 | `lastPrice`, `dailyStats[8]` | Last fill price; per-day CS and csUSDC volumes for the 7-day VWAP | fixed |
 | `refPrice`, `refDay`, `idleDays` | Reference price of the daily price band, the UTC day it applies to, consecutive days without a qualifying fill (D11) | fixed |
@@ -545,7 +548,7 @@ compaction), bounded in work per call ([§5.11](#511-bounded-state-and-work)).
 
 `PendingMint` data = `(to, amount, maxCsPrice, evmTxHash)`; its hash is
 `keccak256(pad32(depositId) ‖ to32 ‖ pad32(units(amount)) ‖ pad32(units(maxCsPrice)) ‖ evmTxHash32)`,
-where units are scale-8 integers (`maxCsPrice` 0 = no limit), `to32` is the 32-byte Credits key
+where units are 10⁻⁶ integers, the same units as the EVM `amount` and the vault's `maxCsPrice` (D23; `maxCsPrice` 0 = no limit), `to32` is the 32-byte Credits key
 and `pad32` is big-endian, left-padded to 32 bytes. Relayers compute the same hash for their
 "never approve two data" record and `getMint(id)` shows it. The records of the last 1,024 minted
 ids are kept for `mint-mismatch` detection; older minted ids answer `done`.
@@ -607,8 +610,8 @@ relayer concerned, **A** anyone. All amounts are `BigDecimal` (Variant `v_big_de
 | `approveMint(depositId, to, amount, maxCsPrice, evmTxHash, version)` | R | [§5.7](#57-mint-approval-counting); `depositId < vaultView.nextDepositId + 256` and `< mintedBelow + 1024`; if blocked and `blockDepositLimit` is attested, `depositId < blockDepositLimit`. Returns `pending k`, `minted`, `done`, `mismatch` |
 | `deliverCs(wallet)` | A | Sends `csClaimable[wallet]` to `returnAddress(wallet)` in one emitted transfer (≤ 10⁸ CS); the caller pays the emitted transfer's fee through its `max_fee` (M8) |
 | `claimCs()` | U | `deliverCs(initiator)` |
-| `burnForEvm(amount, evmAddress)` | U | Not paused; `amount ≥ minWithdrawal`; `amount − bridgeFee ≤ vaultView.dailyCap` (a larger withdrawal is split by the user into several, so no single claim can exceed the daily cap); `evmAddress` valid, not zero, not the vault. `bridgeFee` to the fund, burns `amount − bridgeFee`, records withdrawal `kind=0`. Returns the id |
-| `migrate(amount, newCreditsAddress, fallbackBscAddress)` | U | Migration target effective; as `burnForEvm` with `kind=1`, recipient = registered new vault, `creditsTo` = `newCreditsAddress`, `fallback` = the user's own Polygon address (H7); no bridge fee |
+| `burnForEvm(amount, evmAddress)` | U | Not paused; `amount ≥ minWithdrawal`; `amount − bridgeFee ≤ vaultView.dailyCap` (a larger withdrawal is split by the user into several, so no single claim can exceed the daily cap); `evmAddress` valid, not zero, not the vault, not the USDC token (the vault refuses such a claim for ever). `bridgeFee` to the fund, burns `amount − bridgeFee`, records withdrawal `kind=0`. Returns the id |
+| `migrate(amount, newCreditsAddress, fallbackEvmAddress)` | U | Migration target effective (7 days after the `migration` proposal executed, [§8.10](#810-permanent-block-migration-and-end-of-life)); as `burnForEvm` with `kind=1`, recipient = registered new vault, `creditsTo` = `newCreditsAddress` (not all zero), `fallback` = the user's own Polygon address (H7), valid, not zero, not the vault, not the USDC token; no bridge fee |
 | `getWithdrawal(id)`, `getWithdrawalsFrom(id, n)`, `getWithdrawalRoot(bucket)` | A | `@Getter` |
 
 #### Relayers
@@ -625,7 +628,7 @@ relayer concerned, **A** anyone. All amounts are `BigDecimal` (Variant `v_big_de
 | `setSignatureUrl(url)`, `setReturnAddress(addr)` | W | Immediate. `setReturnAddress` is for ordinary wallets; it is refused for a relayer's node wallet, whose CS go to `csReturn` (D15) |
 | `setRelayerReturn(csReturn, walletSig)` | W | `walletSig` is a `Bind` signature of the registered `evmWallet` over the current `evmSigner`, the new `csReturn` and the next `bindNonce`; `csReturn` not a contract (D15) |
 | `rotateSigner(evmSigner, walletSig, signerSig)` | W | New `Bind` signatures by the registered `evmWallet` and the new key, over the unchanged `csReturn` and the next `bindNonce` (D14); new key never registered before; the old key stays in `signerHistory` and stays provable while any bond of this relayer is held; a new signer set is recorded, carrying the node wallet with the new key, so the vault keeps the bond attached to the node wallet (F3) |
-| `leave(walletSig)` | W | `walletSig` is a `Leave` signature of the registered `evmWallet` with the current `bindNonce` (D15); it may be empty when the relayer has been `Inactive` for at least 180 days, so a lost Polygon wallet key does not lock the bond for ever: the CS still go only to `csReturn`, which a server thief cannot change (finding 12); not paused (C1); status `Exiting`; a new signer set is recorded; `exitAt = now`, `exitNonce` = its nonce. In `AwaitingVault` (N7): open, no signer set exists yet; if active founders fall below 3 the state returns to `Bootstrap` and the remaining founders return to `Applied` |
+| `leave(walletSig)` | W | `walletSig` is a `Leave` signature of the registered `evmWallet` with the current `bindNonce` (D15); it may be empty when the relayer has been `Inactive` for at least 180 days, so a lost Polygon wallet key does not lock the bond for ever: the CS still go only to `csReturn`, which a server thief cannot change (finding 12); not paused (C1); refused if the signer set would fall below 2 members ([§5.14](#514-bootstrap)); status `Exiting`; a new signer set is recorded; `exitAt = now`, `exitNonce` = its nonce. In `AwaitingVault` (N7): open, no signer set exists yet; if active founders fall below 3 the state returns to `Bootstrap` and the remaining founders return to `Applied` |
 | `releaseExcessBond(relayerId)` | A | After a bond decrease (D21): 30 days after its execution plus the pauses the relayer started, not paused, relayer not slashed; credits `bondCs − bondAmount` to `csClaimable[csReturn]` and sets `bondCs = bondAmount` |
 | `withdrawBond()` | W | Not paused (C1). `Rejected`: 7 days after the rejection, no vault condition (never a signer, L2). `Exiting` that left in `AwaitingVault`: 7 days after `leave`, no vault condition (N7). Otherwise (`Exiting`, `Inactive`-and-leaving): `now ≥ exitAt + 30 days + Σ pauses it started`; `vaultView` shows a signer set with nonce ≥ `exitNonce` applied on the vault and `now ≥ removedFromVaultAt + 30 days` (C2); if blocked, the end-of-life rule of [§8.10](#810-permanent-block-migration-and-end-of-life). Credits `bondCs` to `csClaimable[csReturn]` (D15); marks `Exited`. There is no USDC bond (D18) |
 | `submitDigest(period, digestHash, version)` | R | Once per relayer per period ([§7.6](#76-state-digests)) |
@@ -843,6 +846,13 @@ applications and active relayers count in participation.
   rounded up. CS quantities are rounded down to 6 decimals. A fill that would give less than
   0.000001 CS stops the order.
 - A seller into bids receives `qty × price − swapFee`, rounded down.
+- **Fill size in closed form.** For a fill limited by the buyer's remaining budget, the contract
+  computes the largest 6-decimal cost `c` with `c + ceil6(c × swapFee) ≤ remaining` from
+  `floor6(remaining / (1 + swapFee))` with at most 2 corrective steps of 10⁻⁶, then
+  `qty = floor6(c / price)`, with at most 2 further corrective steps of 10⁻⁶ CS if the rounded-up
+  cost and fee still exceed `remaining`. It never steps down one unit at a time: lowering `qty` by
+  10⁻⁶ lowers the cost by only `price × 10⁻⁶`, so at a price of 10⁻⁶ (the band decay has no
+  floor) that would take 10⁶ steps per fill.
 - `lastPrice` = price of the last fill; `dailyStats` roll at UTC day boundaries of block time;
   the 7-day VWAP uses the last 7 complete days.
 - **Daily price band (decision D11).** Every ask and bid price MUST lie within
@@ -959,6 +969,14 @@ can bring the chain id, so the chain id is a compile-time constant `EVM_CHAIN_ID
 relayers check it before applying by comparing their own `Bind` digest with the `bindDigest`
 getter.
 
+**Signer sets of at least 2 members.** The vault refuses a `SignerSet` with fewer than 2 signers
+and applies sets only in nonce order ([§6.3](#63-methods)), so one such set would block every later
+set. The contract never records one: a voluntary `leave` that would take the set below 2 is
+refused (`state`); an involuntary removal (slash, inactivity, divergence) that would leave fewer
+than 2 changes the relayer's status but records no set, so the last valid set stays current until
+membership is back to at least 2, and the removed relayer's `exitNonce` is the first set recorded
+after it.
+
 (underspecified 15; decision D7, 2026-11-06, founder admission by D18) One person deploys, nobody
 holds privileges, and the bridge starts only with at least 3 relayers.
 
@@ -1014,7 +1032,10 @@ not have as a relayer.
 ## 6. Polygon contract `UsdcVault`
 
 Solidity ≥ 0.8.24, no proxy, no owner. Uses OpenZeppelin `SafeERC20`, `ECDSA`, `EIP712`,
-`ReentrancyGuard`. Constructor: USDC token address, the founders as `(signer, nodeWallet,
+`ReentrancyGuard`. To stay under the EIP-170 size limit, part of the code lives in four external
+libraries (`VaultSigLib`, `GasPoolLib`, `PauseLib`, `MigrationLib`): deployed and linked at deploy,
+stateless, reached by `DELEGATECALL` only from the vault, at addresses fixed in the vault's code
+(I11). Constructor: USDC token address, the founders as `(signer, nodeWallet,
 evmWallet)` triples (all initial signers are founders, [§5.14](#514-bootstrap); F2), initial cap and daily cap, Credits
 contract address (informational).
 
@@ -1031,7 +1052,7 @@ contract address (informational).
 | `foundersInSet()` | Founders that are signers |
 | `evmWalletOf[bytes32 nodeWallet]` | Polygon wallet bound to each node wallet in the signer set, from the constructor triples and from `SignerSet` (D14); used only to accept `setSubmitter` (F6) |
 | `gasPool`, `gasFee`, `gasPoolTarget`, `maxRefundPerTx`, `maxRefundGasPrice`, `maxRefundPerHour` | POL gas pool (an internal counter) and its parameters (D13, F14) |
-| `refundedWindow` | Refunds paid in the rolling hour, hourly buckets |
+| `refundedWindow` | Refunds paid in the current clock hour, one fixed bucket (`block.timestamp / 1 hour`); across a bucket boundary up to 2 × `maxRefundPerHour` can be paid within 60 minutes (accepted) |
 | `submitterOf[address]` | Submitter account → the Polygon wallet that registered it with `setSubmitter` (F6) |
 | `whitelist`, `isWhitelisted` | Trusted signers for immediate large claims |
 | `foundersBelowTwoSince` | Time `foundersInSet()` fell below 2 (0 otherwise) |
@@ -1041,7 +1062,7 @@ contract address (informational).
 | `queue` | FIFO of queued claims `(id, to, amount, kind, creditsTo, fallback, unlockTime)` |
 | `cap`, `pendingCap`, `pendingCapTime` | Vault cap on `userUsdc` |
 | `dailyCap`, `pendingDailyCap`, `pendingDailyCapTime` | Rolling 24-h claim cap |
-| `window` | Claims of the last 24 h, as hourly buckets (L4) |
+| `window` | Claims of the last 24 h, as 24 hourly buckets (L4): an amount counts for 23 to 24 hours, so up to about 2 × `dailyCap` can be paid within 24 h across a boundary ([§3.3](#33-what-is-not-protected)) |
 | `undelayedWindow` | Claims without a whitelist majority in the last 24 h, hourly buckets (H3) |
 | `paused`, `pausedBy`, `secondPauser`, `fullPause`, `fullPauseUntil`, `lastPauseBy[address]`, `withdrawOnly`, `blockedDepositId` | `fullPause` set by a second distinct pauser (D9); it counts only while `block.timestamp < fullPauseUntil` (D16) |
 | `migrationTarget`, `migrationTime` | New vault, effective time |
@@ -1059,7 +1080,7 @@ Domain: `EIP712Domain(string name,string version,uint256 chainId,address verifyi
 | `Claim(uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallback)` |
 | `SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)` (`nodeWallets` and `evmWallets` parallel to `signers`, F3, D14) |
 | `FounderRemoval(uint64 nonce,address founder)` |
-| `FounderRemovalCancel(uint64 nonce,address founder)` (cancels a pending threshold removal; signed by a majority of `foundersInSet()`; shares the `FounderRemoval` nonce) |
+| `FounderRemovalCancel(uint64 nonce,address founder)` (cancels a pending threshold removal; signed by a majority of `foundersInSet()`; its own nonce, kind 8, so a threshold coalition cannot use up the nonce of the founders' cancel) |
 | `Whitelist(uint64 nonce,address[] whitelist)` |
 | `Cap(uint64 nonce,uint256 cap,uint256 dailyCap)` |
 | `Pause(uint64 nonce,uint64 deadline)` |
@@ -1073,8 +1094,8 @@ In Solidity the `Claim` field `fallback` is named `fallbackTo` (keyword); the ty
 vectors, Java and Go keep `fallback`.
 
 **Nonces.** Threshold messages require `nonce == nonces[kind] + 1`, with the kinds
-`0 FounderRemoval` (shared with `FounderRemovalCancel`), `1 Whitelist`, `2 Cap`, `3 Unpause`,
-`4 Block`, `5 Migration`, `6 GasParams`, `7 MinDeposit`, read as `nonces(uint8)`. `SignerSet` uses
+`0 FounderRemoval`, `1 Whitelist`, `2 Cap`, `3 Unpause`, `4 Block`, `5 Migration`, `6 GasParams`,
+`7 MinDeposit`, `8 FounderRemovalCancel`, read as `nonces(uint8)`. `SignerSet` uses
 `signerNonce + 1` (the constructor set is nonce 0). `Pause` uses a per-signer counter
 `pauseNonces[signer] + 1`, so two relayers can pause at the same time.
 
@@ -1101,9 +1122,9 @@ duplicates; every signer MUST be in the current signer set.
 | Method | Who | Rules |
 |---|---|---|
 | `deposit(amount, creditsTo, maxCsPrice)` payable | user | `maxCsPrice` is `uint64` in units of 10⁻⁶ csUSDC per CS, 0 = no limit. `currentGasFee() ≤ msg.value ≤ gasFee` (`currentGasFee()` is `gasFee`, or 0 while `gasPool ≥ gasPoolTarget`), else revert; all of it is added to `gasPool` (D13, F5). The deposit page sends `gasFee` unless the pool is at least 1.5 × the target. Not paused, not `withdrawOnly`; `signers.length ≥ 3` (L5); `amount` > 0 and ≥ `minDeposit`; `creditsTo ≠ 0`; `userUsdc + amount ≤ cap`. Pulls USDC measuring the balance delta. Emits `Deposit(id, from, amount, creditsTo, maxCsPrice)` |
-| `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it; otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]` |
-| `executeQueued(count)` | anyone | Not paused; walks the queue in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap; the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty |
-| `updateSigners(SignerSet, sigs)` | anyone | `threshold()` of the current signers; `nonce = signerNonce + 1`; new set non-empty, sorted, ≤ 64, with a node wallet and a Polygon wallet per signer; updates `nodeWalletOf`, `signerOf` and `evmWalletOf`; sets `removedAt[nodeWallet]` only for a node wallet with no key left in the new set and clears it for one that is re-added (F3, F11); `foundersToAdd` only while not `foundersFrozen`, each in the new set (once frozen it must be empty); `freezeFounders` sets `foundersFrozen`, and `true` on an already frozen vault is a no-op (Credits sends it on every set from nonce 1). Founders are signer keys: a founder that rotates its key after the freeze stops counting as a founder, on both chains. Founders leave the founder set only by their own `FounderRemoval` or a matured removal. A key, once bound to a node wallet in `nodeWalletOf`, can never be bound to another |
+| `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it; otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]`. An id already claimed (paid or queued) reverts `AlreadyClaimed` in every mode, paused included (not `PausedClaimRefused`), and changes nothing |
+| `executeQueued(count)` | anyone | Not paused; walks at most `count` entries of the queue from `queueHead` in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap; the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty and nothing is reserved. One entry never makes the call revert: a queued payout uses a non-reverting transfer, and a refused one (for example to a recipient Circle has blacklisted) or a failed `kind 1` payout is undone exactly, emits `QueuedClaimFailed`, reserves nothing, keeps its place and is retried by later calls. An entry above `userUsdc` (reachable only once I1 is broken, when relayers pause) reserves nothing and is skipped, so FIFO is not kept in an insolvent vault. `queueHead` then advances over the leading paid entries. Returns how many it paid |
+| `updateSigners(SignerSet, sigs)` | anyone | `threshold()` of the current signers; `nonce = signerNonce + 1`; new set of at least 2 signers (with 1, every threshold action would be locked for ever, since `threshold()` is at least 2), sorted, ≤ 64, with a node wallet and a Polygon wallet per signer; updates `nodeWalletOf`, `signerOf` and `evmWalletOf`; sets `removedAt[nodeWallet]` only for a node wallet with no key left in the new set and clears it for one that is re-added (F3, F11); `foundersToAdd` only while not `foundersFrozen`, each in the new set (once frozen it must be empty); `freezeFounders` sets `foundersFrozen`, and `true` on an already frozen vault is a no-op (Credits sends it on every set from nonce 1). Founders are signer keys: a founder that rotates its key after the freeze stops counting as a founder, on both chains. Founders leave the founder set only by their own `FounderRemoval` or a matured removal. A key, once bound to a node wallet in `nodeWalletOf`, can never be bound to another |
 | `requestFounderRemoval(FounderRemoval, sigs)` | anyone | Signed by the founder alone: immediate. Signed by `threshold()` instead: effective after 30 days unless cancelled |
 | `cancelFounderRemoval(FounderRemovalCancel, sigs)` | anyone | A majority of `foundersInSet()`; cancels a pending threshold removal |
 | `finalizeFounderRemoval(founder)` | anyone | Applies a threshold removal whose 30 days have passed (not refunded) |
@@ -1116,19 +1137,31 @@ duplicates; every signer MUST be in the current signer set.
 | `permanentBlock(Block, sigs)` | anyone | The spec's `block` (a Solidity function cannot be named `block`). `threshold()` signatures. Sets `withdrawOnly` forever; records `blockedDepositId = nextDepositId` |
 | `setMinDeposit(MinDeposit, sigs)` | anyone | `threshold()` signatures, signed only after the two-thirds proposal executed on Credits (D22); `amount` within `MIN_DEPOSIT_FLOOR` = 1 USDC and `MIN_DEPOSIT_CEIL` = 1,000 USDC (code); applies at once |
 | `pokePending()` | anyone | Applies pending cap values and a pending fallback whitelist whose delay has passed (they are also applied lazily at the start of every state-changing call) |
-| `setMigration(Migration, sigs)` | anyone | `threshold()` signatures; only while `withdrawOnly`; effective after 7 days; target a contract |
+| `setMigration(Migration, sigs)` | anyone | `threshold()` signatures; only while `withdrawOnly` (`NotWithdrawOnly` otherwise); effective after 7 days (`migrationTime()`); target a contract |
+| `payMigration(index, QueuedClaim)` | the vault itself | Internal step of `claim` and `executeQueued`, reached by an external self-call (`OnlyVault` for any other caller) so that a failed `kind 1` payout (partial pull, refused fallback) reverts all of its own effects while the calling claim or queue walk goes on; `index` = `type(uint256).max` for a direct claim |
 
 `kind 1` claims (migration): paid to `migrationTarget` through
-`IUsdcVault(target).depositFromMigration(amount, creditsTo)` after `migrationTime`. If the target
-is unset, paused, reverts, or the claim has not been executed 30 days after it became claimable,
-it is paid to `fallback` as a normal claim (H7). The new vault's `depositFromMigration` MUST
+`IUsdcVault(target).depositFromMigration(amount, creditsTo)` only when the claim's `to` is the
+registered target, `migrationTime` has passed and the vault first accepted the claim (`firstSeen`)
+less than 30 days ago. Otherwise (target unset, not yet effective, or 30 days passed), and when the
+target pulls nothing (paused, refusing, reverting), it is paid to `fallback` as a normal claim
+(H7). A `kind 1` claim submitted before `migrationTime` is therefore paid to `fallback` at once:
+relayers and the claim page hold `kind 1` claims until `migrationTime()`
+([§8.10](#810-permanent-block-migration-and-end-of-life)). A payout that fails (a partial pull
+reverts `MigrationPartialPull`, or the fallback transfer is refused) never makes the call revert: a
+direct claim is queued (`firstSeen` = now) and returns `Queued`; a queued one stays queued with
+`QueuedClaimFailed`; `executeQueued` retries it, and it is paid to `fallback` once 30 days have
+passed since it was queued. Every claim's `to`, and a `kind 1` claim's `fallback`, is never zero,
+the vault or the USDC token, and a `kind 1` `creditsTo` is never zero: such a claim reverts
+`BadClaim` for ever, so Credits refuses these addresses before burning ([§5.4](#54-methods)). The new vault's `depositFromMigration` MUST
 accept calls only from its registered predecessor and MUST pull the USDC with `transferFrom`
 measuring the balance delta (M9).
 
 **Events.** `Deposit(uint64 indexed id, address indexed from, uint256 amount, bytes32 creditsTo,
 uint64 maxCsPrice)`; `Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256
-amount)` when paid; `ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime,
+amount)` when paid (for `kind 1`, `to` is the actual recipient: the target or the fallback); `ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime,
 bool delayed)`; `QueuedClaimPaid(uint256 indexed index, uint64 indexed withdrawalId)`;
+`QueuedClaimFailed(uint256 indexed index, uint64 indexed withdrawalId)` (a queued payout refused, retried later);
 `MigratedToTarget`, `MigrationFallbackPaid`; `SignersUpdated`, `PauseApplied`, `Unpaused`,
 `CapSet`, `VaultBlocked`, `MigrationSet`, `MinDepositSet`, `SubmitterSet`, `Refunded`. A claim's
 `creditsTo` and `fallback` are not in `Claimed`: readers take them from `queued(index)`, from the
@@ -1150,7 +1183,13 @@ min(tx.gasprice, maxRefundGasPrice), maxRefundPerTx, gasPool, maxRefundPerHour �
 gas is measured before the transfer, `gasPool` and `refundedWindow` are updated before it
 (checks-effects-interactions), and the transfer forwards a fixed stipend of 50,000 gas (F6). Only a call that changes state is refunded (the first valid submission; a call
 that reverts pays nothing and a replayed nonce reverts); the refund is sent under the reentrancy guard and, if that transfer fails, is credited back to
-the pool without reverting the update. Nothing is refunded when the pool is empty: the update still applies.
+the pool without reverting the update. Nothing is refunded when the pool is empty: the update still applies. The calldata term counts
+every byte of `msg.data` at 16 gas, and the 21,000 base is counted for every refunded call, so a
+submitter can pad the calldata (or batch calls) to be refunded somewhat more than it paid. This
+is accepted: only an eligible relayer's submitter is refunded, and the excess is bounded by
+`maxRefundPerTx` per call and `maxRefundPerHour` per clock hour (`refundedWindow` is one fixed
+hourly bucket, [§6.1](#61-state)). Measured on Polygon Amoy on 2026-12-09 at 60 gwei: a `pause` was
+refunded 0.014736 POL (245,600 gas) and an `unpause` 0.0092412 POL (154,020 gas).
 User calls (`deposit`, `claim`, `executeQueued`) and `setSubmitter` are not refunded. The vault rejects plain POL transfers (`receive` reverts). `gasPool` is an internal counter:
 refunds are paid from it only, and `address(this).balance ≥ gasPool` (POL forced in by
 `selfdestruct` stays unreachable, harmlessly; F14).
@@ -1438,6 +1477,8 @@ contracts treat as a duplicate.
   but executes as soon as it has passed (a risk-lowering change).
 - Hard caps are checked at proposal and at execution.
 - Changes needing the vault (cap, block, migration) are then signed by `T` relayers.
+- A `migration` proposal is accepted only while Credits is `blocked` and the attested vault view
+  shows `withdrawOnly` (the vault's `setMigration` reverts `NotWithdrawOnly` otherwise).
 - Conflict resolution (a deposit id whose mint is in `mint-mismatch`): the proposal must carry the
   data attested by `T` relayers; it cannot introduce data no relayer approved.
 
@@ -1552,10 +1593,14 @@ withdrawals, so a false alarm never locks users out.
    below 1 % of its value at the block, at most 24 months. After that, `withdrawBond` opens and
    the remaining holders are told to withdraw; the claim page and published records keep working
    while `T` relayers remain.
-6. Optional migration: governance registers new contracts; the vault target is effective after
-   7 days; each user may call `migrate` instead of `burnForEvm`, naming a fallback Polygon address;
-   the relayers sign `kind 1` claims, paid to the new vault, or to the fallback if the new vault
-   does not accept within 30 days.
+6. Optional migration, only after steps 1–3 (Credits `blocked`, the vault `withdrawOnly` as
+   attested): governance registers new contracts; on Credits `migrate` opens 7 days after the
+   proposal executes; the vault target is effective 7 days after `setMigration`
+   (`migrationTime()`, always later); each user may call `migrate` instead of `burnForEvm`,
+   naming a fallback Polygon address; the relayers sign `kind 1` claims, and relayers and the
+   claim page submit them on Polygon only from `migrationTime()`, because before it the vault pays
+   the fallback at once. A claim is paid to the new vault, or to the fallback if the new vault
+   does not accept it or 30 days have passed since the vault first accepted the claim.
 
 ---
 
@@ -1624,7 +1669,10 @@ withdrawals, so a false alarm never locks users out.
 8. `T ≥ 2` on both chains; every governable parameter is within its hard cap.
 9. Once `foundersFrozen`, the founder set only shrinks.
 10. Every relayer's bond is exactly 100,000 CS, fixed in code (D18).
-11. No method has an admin; no code can change after deploy.
+11. No method has an admin; no code can change after deploy. Linked external libraries are
+    allowed when they are stateless, reached by `DELEGATECALL` only from the contract and linked at
+    addresses fixed at deploy (the vault's `VaultSigLib`, `GasPoolLib`, `PauseLib`, `MigrationLib`,
+    which contain no `selfdestruct` or `delegatecall`).
 12. While `blocked`, no new deposit is accepted and every holder can still withdraw.
 13. Every deposit id below the vault's `blockedDepositId` is mintable (H6).
 14. A CS bond is never released while any key of its node wallet is in the vault's signer set
@@ -2155,15 +2203,14 @@ must lie between 0.019 and 0.024.
 | 8 | Bob calls `burnForEvm(200, 0xBob)`: withdrawal id 0 | — | 0.05 → fund; 199.95 burned | — |
 | 9 | Once the burn is 10 blocks deep (≈ 13 s), R1 and R3 sign `Claim(id 0, 0xBob, 199.95)` and publish the signatures | — | — | — |
 | 10 | Bob opens the claim page, which collects 2 signatures, and sends `claim` on Polygon. 199.95 is below 1,000: paid at once | vault → Bob: 199.95 | — | — |
-
-| 11 | R2 rotates its Polygon signing key. The three relayers sign the new signer list; R1's software sends it to the vault first from R1's registered submitter account, paying the gas, and the vault refunds it from the gas pool (≈ 0.006 POL, an estimate: about 150,000 gas at 40 gwei, to be measured on Polygon Amoy) | gas pool → R1's submitter account: ≈ 0.006 POL | — | — |
+| 11 | R2 rotates its Polygon signing key. The three relayers sign the new signer list; R1's software sends it to the vault first from R1's registered submitter account, paying the gas, and the vault refunds it from the gas pool (≈ 0.0135 POL at 40 gwei, about 340,000 refunded gas as the vault's scenario test measures; on Polygon Amoy on 2026-12-09, at 60 gwei, a signed `pause` was refunded 0.014736 POL and an `unpause` 0.0092412 POL) | gas pool → R1's submitter account: ≈ 0.0135 POL | — | — |
 
 **After step 11.**
 
 | Who | USDC (Polygon) | csUSDC | CS |
 |---|---|---|---|
 | Vault (users' USDC) | 400.05 | — | — |
-| Vault gas pool | ≈ 0.014 POL | — | — |
+| Vault gas pool | ≈ 0.0065 POL | — | — |
 | Alice | — | ≈ 97.95 | ≈ 99.85 |
 | Carol | — | ≈ 289.75 | ≈ 10,499.45 |
 | Bob | +199.95 | ≈ 11.99 | ask left: ≈ 39,400.70 in escrow |
@@ -2214,7 +2261,9 @@ the relayers (D20).
    checks it against Credits during that time; nothing is wrong, so anyone calls `executeQueued`
    after 24 hours and Erin is paid.
 4. A withdrawal of 5,000 csUSDC would be refused on Credits: Erin splits it into three burns of
-   at most 2,000, paid over more than one day because of the daily cap.
+   at most 2,000 (2,000 + 2,000 + 1,000). The vault pays the first at once and queues the parts
+   that do not fit the rolling daily cap (they are not refused); `executeQueued`, which anyone may
+   call, pays the second about 24 hours later and the third about 48 hours later.
 
 **C. A false signature.**
 

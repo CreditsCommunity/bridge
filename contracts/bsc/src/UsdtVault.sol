@@ -6,7 +6,8 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IUsdtVault} from "./interfaces/IUsdtVault.sol";
-import {Founder, VaultHashes} from "./lib/VaultTypes.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {Founder, SignerSet, VaultHashes} from "./lib/VaultTypes.sol";
 
 /// @notice Credits USDT vault on BSC (spec 6). No owner, no proxy, no admin function.
 contract UsdtVault is IUsdtVault, EIP712, ReentrancyGuard {
@@ -104,6 +105,7 @@ contract UsdtVault is IUsdtVault, EIP712, ReentrancyGuard {
         ) revert BadCapValues();
         cap = cap_;
         dailyCap = dailyCap_;
+        _updateFoundersBelowTwo();
     }
 
     // ---------------------------------------------------------------- views
@@ -184,4 +186,117 @@ contract UsdtVault is IUsdtVault, EIP712, ReentrancyGuard {
 
     /// @dev Applies matured pending cap and whitelist values. Filled in Task 9.
     function _applyPending() internal {}
+
+    // ----------------------------------------------------------- signatures
+
+    /// @dev Checks 65-byte low-s signatures over the EIP-712 digest of `structHash`: strictly ascending
+    ///      recovered signers, all in the current set. Returns how many are whitelisted and how many are founders.
+    function _verifySigs(bytes32 structHash, bytes[] calldata sigs, uint256 required)
+        internal
+        view
+        returns (uint256 whitelisted, uint256 founderSigs)
+    {
+        uint256 have = sigs.length;
+        if (have < required) revert NotEnoughSignatures(have, required);
+        if (have > _signers.length) revert TooManySignatures(have, _signers.length);
+        bytes32 digest = _hashTypedDataV4(structHash);
+        address prev;
+        for (uint256 i = 0; i < have; i++) {
+            bytes calldata sig = sigs[i];
+            if (sig.length != 65) revert BadSignature(i);
+            (address signer, ECDSA.RecoverError err,) =
+                ECDSA.tryRecover(digest, uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64]));
+            if (err != ECDSA.RecoverError.NoError) revert BadSignature(i);
+            if (signer <= prev) revert SignaturesNotSorted(i);
+            if (!isSigner[signer]) revert NotSigner(signer);
+            prev = signer;
+            if (isWhitelisted[signer]) whitelisted++;
+            if (isFounder[signer]) founderSigs++;
+        }
+    }
+
+    // ------------------------------------------------------- signer updates
+
+    function updateSigners(SignerSet calldata s, bytes[] calldata sigs) external nonReentrant {
+        if (s.nonce != signerNonce + 1) revert BadNonce();
+        _validateSet(s);
+        _verifySigs(VaultHashes.hash(s), sigs, threshold());
+        _applySet(s);
+    }
+
+    function _validateSet(SignerSet calldata s) internal view {
+        uint256 n = s.signers.length;
+        if (n == 0 || n > MAX_SIGNERS || s.nodeWallets.length != n || s.bscWallets.length != n) {
+            revert BadSignerSet();
+        }
+        for (uint256 i = 0; i < n; i++) {
+            address key = s.signers[i];
+            bytes32 nw = s.nodeWallets[i];
+            if (key == address(0) || nw == bytes32(0) || s.bscWallets[i] == address(0)) revert BadSignerSet();
+            if (i > 0 && key <= s.signers[i - 1]) revert BadSignerSet(); // sorted, no duplicate
+            for (uint256 j = 0; j < i; j++) {
+                if (s.nodeWallets[j] == nw) revert BadSignerSet();
+            }
+        }
+        for (uint256 i = 0; i < n; i++) {
+            bytes32 bound = nodeWalletOf[s.signers[i]];
+            if (bound != bytes32(0) && bound != s.nodeWallets[i]) revert KeyBoundElsewhere(s.signers[i]);
+        }
+        uint256 f = s.foundersToAdd.length;
+        if (f > 0 && foundersFrozen) revert FoundersFrozen();
+        for (uint256 i = 0; i < f; i++) {
+            address cand = s.foundersToAdd[i];
+            bool found;
+            for (uint256 j = 0; j < n && !found; j++) {
+                found = s.signers[j] == cand;
+            }
+            if (!found) revert FounderNotInSet(cand);
+        }
+    }
+
+    function _applySet(SignerSet calldata s) internal {
+        uint64 nowTs = uint64(block.timestamp);
+        address[] memory old = _signers;
+        for (uint256 i = 0; i < old.length; i++) {
+            bytes32 nw = nodeWalletOf[old[i]];
+            isSigner[old[i]] = false;
+            signerOf[nw] = address(0);
+            bscWalletOf[nw] = address(0);
+            removedAt[nw] = nowTs;
+        }
+        delete _signers;
+        uint256 founderCount;
+        for (uint256 i = 0; i < s.signers.length; i++) {
+            address key = s.signers[i];
+            bytes32 nw = s.nodeWallets[i];
+            nodeWalletOf[key] = nw;
+            signerOf[nw] = key;
+            bscWalletOf[nw] = s.bscWallets[i];
+            removedAt[nw] = 0;
+            isSigner[key] = true;
+            _signers.push(key);
+            if (isFounder[key]) founderCount++;
+        }
+        for (uint256 i = 0; i < s.foundersToAdd.length; i++) {
+            address cand = s.foundersToAdd[i];
+            if (!isFounder[cand]) {
+                isFounder[cand] = true;
+                _founders.push(cand);
+                founderCount++;
+            }
+        }
+        if (s.freezeFounders) foundersFrozen = true;
+        foundersInSet = founderCount;
+        signerNonce = s.nonce;
+        _updateFoundersBelowTwo();
+        emit SignersUpdated(s.nonce, s.signers);
+    }
+
+    function _updateFoundersBelowTwo() internal {
+        if (foundersInSet < 2) {
+            if (foundersBelowTwoSince == 0) foundersBelowTwoSince = uint64(block.timestamp);
+        } else {
+            foundersBelowTwoSince = 0;
+        }
+    }
 }

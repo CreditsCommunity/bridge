@@ -300,4 +300,182 @@ final class BookTest {
         Check.eq(1, b.list(false, 5).size());
         Check.isTrue(b.get(hi) != null, "closed with CS to collect");
     }
+    /** A ledger with n holders Keys.wallet(30, i) of 100 csUSDC each, built directly (keys ascending). */
+    static CsUsdcBridge.Ledger ledgerWith(int n) {
+        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        int len = CsUsdcBridge.Ledger.BAL;
+        byte[] bal = new byte[n * len];
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(Keys.key(30, i), 0, bal, i * len, 32);
+            CsUsdcBridge.Recs.putLong(bal, i * len + 32, 100_000_000L);
+        }
+        l.bal = bal;
+        l.totalSupply = new BigDecimal("100.000000").multiply(BigDecimal.valueOf(n));
+        return l;
+    }
+
+    static String h(int i) {
+        return Keys.wallet(30, i);
+    }
+
+    /**
+     * Fix round 1 (critical): entry-less ask makers reserve holder slots; transfers, new sellers and
+     * further entry-less makers respect them; the fills settle into the reserved slots, so holders()
+     * never passes MAX_HOLDERS.
+     */
+    static void testHolderBoundAsksAndSells() {
+        int max = CsUsdcBridge.MAX_HOLDERS;
+        CsUsdcBridge.Ledger led = ledgerWith(max - 2);
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        String m1 = Keys.wallet(31, 0), m2 = Keys.wallet(31, 1), m3 = Keys.wallet(31, 2), x = Keys.wallet(31, 3),
+                seller = Keys.wallet(31, 4);
+        CsUsdcBridge.Book.admitPayee(led, b, m1, null);
+        b.placeAsk(m1, d("10"), d("0.2"), T0);
+        CsUsdcBridge.Book.admitPayee(led, b, m1, null);              // its own slot: a second ask is fine
+        b.placeAsk(m1, d("10"), d("0.3"), T0);
+        CsUsdcBridge.Book.admitPayee(led, b, m2, null);
+        b.placeAsk(m2, d("10"), d("0.2"), T0);
+        Check.eq(2, b.reservedHolders(led, null, null));
+        Check.throwsPrefix("limit", () -> CsUsdcBridge.Book.admitPayee(led, b, m3, null));
+        Check.throwsPrefix("limit", () -> led.transfer(h(0), x, d("5"), b));
+        led.transfer(h(0), h(1), d("5"), b);                           // between holders: fine
+        b.placeAsk(h(3), d("10"), d("0.5"), T0);                       // a holder's ask: no reservation
+        Check.throwsPrefix("limit", () -> led.transfer(h(3), x, d("100"), b));  // emptied: its ask then reserves
+        b.placeBid(h(2), d("10"), d("0.01"), T0);
+        CsUsdcBridge.TakeResult pre = b.previewSell(seller, d("500"), ZERO, ZERO, null, FEE, 50);
+        Check.eq("5.000000", s(pre.usdcGross));
+        Check.eq("10.000000", s(b.bidEscrow));                         // the preview changed nothing
+        Check.eq(0, b.get(5).filledCs.signum());
+        Check.throwsPrefix("limit", () -> CsUsdcBridge.Book.admitPayee(led, b, seller,
+                pre.usdcGross.subtract(pre.fee)));
+        CsUsdcBridge.Book.admitPayee(led, b, h(5), d("0.5"));          // a holder may sell any amount
+        // the fills settle into the reserved slots
+        CsUsdcBridge.TakeResult r = b.takeAsks(h(0), d("20"), d("0.3"), ZERO, null, FEE, 50);
+        Check.eq(3, r.fills.size());
+        for (CsUsdcBridge.Fill f : r.fills) {
+            led.settle(f.maker, f.usdc);
+        }
+        led.debit(h(0), r.usdcGross.add(r.fee));
+        Check.eq(max, led.holders());
+        Check.eq(0, b.reservedHolders(led, null, null));
+        Check.throwsPrefix("limit", () -> CsUsdcBridge.Book.admitPayee(led, b, m3, null));
+        Check.isTrue(led.holders() <= max, "holders within the bound");
+    }
+
+    /** A new seller needs a net of at least 1 csUSDC; nothing sold needs nothing. */
+    static void testSellerNewHolderRule() {
+        CsUsdcBridge.Ledger led = ledgerWith(3);
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        String seller = Keys.wallet(31, 9);
+        Check.throwsPrefix("amount", () -> CsUsdcBridge.Book.admitPayee(led, b, seller, d("0.999999")));
+        CsUsdcBridge.Book.admitPayee(led, b, seller, d("1"));
+        CsUsdcBridge.Book.admitPayee(led, b, seller, ZERO);
+    }
+
+    /** Fix round 1: a full open book evicts its worst ask (highest price, then newest) for a strictly better one. */
+    static void testEvictWorstAskWhenFull() {
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        for (int i = 0; i < CsUsdcBridge.MAX_ORDERS; i++) {
+            BigDecimal p = d("0.01").add(BigDecimal.valueOf(Math.min(i, 1998), 6));   // the last two share the worst price
+            b.placeAsk(Keys.wallet(40, i / 20), d("10"), p, T0);
+        }
+        String worstOwner = Keys.wallet(40, 1999 / 20);
+        Check.throwsPrefix("limit", () -> b.placeAsk(DAVE, d("10"), d("0.011998"), T0));     // equal: not better
+        Check.throwsPrefix("limit", () -> b.placeAsk(DAVE, d("10"), d("0.5"), T0));
+        CsUsdcBridge.CsBook claims = new CsUsdcBridge.CsBook();
+        for (int i = 0; i < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            claims.credit(Keys.wallet(41, i), d("1"));
+        }
+        Check.throwsPrefix("limit", () -> b.ask(DAVE, d("10"), d("0.005"), T0, claims));  // no slot for the worst's CS
+        Check.eq(CsUsdcBridge.MAX_ORDERS, b.orderCount());
+        Check.eq("20000.000000", s(b.asksEscrowCs));
+        claims.takeForDelivery(Keys.wallet(41, 0));
+        CsUsdcBridge.Book.Placed p = b.ask(DAVE, d("10"), d("0.005"), T0, claims);
+        Check.eq(2000L, p.evicted.id);                                   // the newest of the two worst
+        Check.eq(worstOwner, p.evicted.owner);
+        Check.eq("10.000000", s(p.evicted.remaining));
+        Check.isTrue(p.evicted.ask && p.evictedClosed == null, "an ask evicted");
+        Check.eq(CsUsdcBridge.MAX_ORDERS, b.orderCount());
+        Check.eq("20000.000000", s(b.asksEscrowCs));
+        Check.isTrue(b.get(1999) != null && b.get(2000) == null, "tie broken by the newest id");
+        Check.eq(p.id, b.list(true, 1).get(0).id);
+    }
+
+    /** The worst bid (lowest price, then newest) is evicted: remaining refunded, filled CS kept as a closed bid. */
+    static void testEvictWorstBidRefundsAndKeepsFills() {
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        for (int i = 0; i < CsUsdcBridge.MAX_ORDERS; i++) {
+            b.placeBid(Keys.wallet(42, i / 20), d("1"), d("0.5").subtract(BigDecimal.valueOf(i, 6)), T0);
+        }
+        // the worst bid (id 2000, price 0.498001) gets 1 CS: 0.498001 left, 1 CS filled
+        int last = b.bids.length / CsUsdcBridge.Book.BID - 1;
+        CsUsdcBridge.Recs.putLong(b.bids, last * CsUsdcBridge.Book.BID + CsUsdcBridge.Book.FILLED, 1_000_000L);
+        CsUsdcBridge.Recs.putLong(b.bids, last * CsUsdcBridge.Book.BID + CsUsdcBridge.Book.REM, 501_999L);
+        b.bidEscrow = b.bidEscrow.subtract(d("0.498001"));
+        b.bidFilledCs = d("1.000000");
+        Check.throwsPrefix("limit", () -> b.placeBid(DAVE, d("1"), d("0.498001"), T0));
+        CsUsdcBridge.Book.Placed p = b.bid(DAVE, d("1"), d("0.6"), T0, null);
+        Check.eq(2000L, p.evicted.id);
+        Check.eq("0.501999", s(p.evicted.remaining));                    // refunded by the outer method
+        Check.eq("1.000000", s(p.evicted.filledCs));
+        CsUsdcBridge.Order closed = b.get(2000);
+        Check.eq("0.000000", s(closed.remaining));
+        Check.eq("1.000000", s(closed.filledCs));
+        Check.eq(CsUsdcBridge.MAX_ORDERS, b.orderCount());
+        Check.eq(CsUsdcBridge.MAX_ORDERS + 1, b.records());
+        Check.eq("2000.000000", s(b.bidEscrow));                         // 2,000 − 0.498001 − 0.501999 + 1
+        // a bid without fills is removed when evicted
+        CsUsdcBridge.Book.Placed q = b.bid(DAVE, d("1"), d("0.6"), T0, null);
+        Check.eq(1999L, q.evicted.id);
+        Check.isTrue(b.get(1999) == null, "removed");
+    }
+
+    /** Closed bids are off the open cap; at MAX_BOOK_RECORDS the oldest closed bid with a claim slot is evicted. */
+    static void testClosedBidsOffTheCap() {
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        int closedN = CsUsdcBridge.MAX_BOOK_RECORDS - CsUsdcBridge.MAX_ORDERS;
+        for (int i = 0; i < closedN; i++) {
+            b.placeBid(Keys.wallet(43, i / 20), d("0.1"), d("0.01"), T0);
+        }
+        b.sellIntoBids(ALICE, d("1000000"), ZERO, ZERO, null, FEE, 1000);
+        Check.eq(0, b.orderCount());
+        Check.eq(closedN, b.records());
+        for (int i = 0; i < CsUsdcBridge.MAX_ORDERS; i++) {
+            b.placeAsk(Keys.wallet(44, i / 20), d("10"), d("0.1"), T0);
+        }
+        Check.eq(CsUsdcBridge.MAX_BOOK_RECORDS, b.records());
+        Check.eq(CsUsdcBridge.MAX_ORDERS, b.orderCount());
+        b.cancel(1L + closedN, Keys.wallet(44, 0), true);                // open 1999, records 2099
+        long nb = b.placeBid(DAVE, d("0.1"), d("0.01"), T0);
+        b.sellIntoBids(ALICE, d("100"), ZERO, ZERO, null, FEE, 50);      // closes it: open 1999, records 2100
+        Check.eq(0, b.get(nb).remaining.signum());
+        CsUsdcBridge.CsBook claims = new CsUsdcBridge.CsBook();
+        for (int i = 0; i < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            claims.credit(Keys.wallet(45, i), d("1"));
+        }
+        claims.takeForDelivery(Keys.wallet(45, 0));
+        claims.credit(Keys.wallet(43, 1), d("1"));                       // wallet 43/1 has a claim; 43/0 none: full
+        BigDecimal filledBefore = b.bidFilledCs;
+        CsUsdcBridge.Book.Placed p = b.ask(DAVE, d("10"), d("0.1"), T0, claims);
+        Check.eq(21L, p.evictedClosed.id);                               // the oldest closed bid whose owner has a slot
+        Check.eq(Keys.wallet(43, 1), p.evictedClosed.owner);
+        Check.eq("10.000000", s(p.evictedClosed.filledCs));
+        Check.eq(filledBefore.subtract(d("10")), b.bidFilledCs);
+        Check.eq(CsUsdcBridge.MAX_BOOK_RECORDS, b.records());
+        Check.isTrue(p.evicted == null, "no open order evicted");
+        Check.eq(1L, b.get(1L).id);                                      // 43/0's closed bids stay
+    }
+
+    /** Fix round 1 item 3: band edges outside [0, MAX_PRICE] are clamped, not refused. */
+    static void testBandClampedToPriceRange() {
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        b.placeAsk(CAROL, d("100"), d("0.01"), T0);
+        b.placeBid(BOB, d("1"), d("0.01"), T0);
+        CsUsdcBridge.TakeResult r = b.takeAsks(ALICE, d("1"), null, d("-5"), d("1E+30"), FEE, 50);
+        Check.eq(1, r.fills.size());
+        CsUsdcBridge.TakeResult t = b.sellIntoBids(ALICE, d("10"), ZERO, d("-0.0000001"), d("99999999999.5"), FEE, 50);
+        Check.eq(1, t.fills.size());
+        CsUsdcBridge.TakeResult u = b.takeAsks(ALICE, d("1"), null, d("0.0000005"), d("0.0100004"), FEE, 50);
+        Check.eq(1, u.fills.size());
+    }
 }

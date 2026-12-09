@@ -262,3 +262,74 @@ def test_invariants_after_trades(bridge, clock, alice, bob, carol, dave):
     a = bridge.accounts()
     assert Decimal(a["bidEscrow"]) == 0 and Decimal(a["bidFilledCs"]) == 0
     assert Decimal(a["csLiabilities"]) == base + paid - delivered
+
+
+def variant_normal(deploy_variant, clock, constants):
+    t = deploy_variant(constants)
+    t.rels = normal(t, clock, 3)
+    attest_vault(t, t.rels, user_usdc="10000", next_deposit=10)
+    return t
+
+
+def test_new_seller_needs_one_csusdc(bridge, alice, bob, carol):
+    """Fix round 1: a wallet without a balance entry sells only for a net of at least 1 csUSDC (the
+    new-holder rule, checked before any change: the CS go back); a holder sells any amount."""
+    mint(bridge, 0, alice, "20.05")
+    mint(bridge, 1, bob, "5.05")
+    bridge.ok(alice, "placeBid", D("10"), D("0.02"))
+    bridge.pay_fails(carol, "10", "sell|0", "amount")               # 0.2 − 0.0002 for a new holder
+    assert bridge.pay(bob, "10", "sell|0")["ret"] == "sold 10.000000 for 0.199800"
+    assert bridge.pay(carol, "60", "sell|0")["ret"] == "sold 60.000000 for 1.198800"
+    bridge.accounts()
+
+
+def test_holder_bound_through_the_book(deploy_variant, clock, alice, bob, carol, dave):
+    """Fix round 1 (critical), HOLDER_CAP = 4: entry-less ask makers reserve holder slots, so
+    transfers, new sellers and further entry-less makers stop at the bound and the fills settle
+    into the reserved slots."""
+    t = variant_normal(deploy_variant, clock, {"HOLDER_CAP": "4L"})
+    erin, frank = key("erin"), key("frank")
+    mint(t, 0, alice, "50.05")
+    mint(t, 1, bob, "50.05")                                       # 2 holders
+    assert t.pay(carol, "100", "ask|0.02")["ok"]                   # reserves slot 3
+    assert t.pay(carol, "100", "ask|0.03")["ok"]                   # its own slot again
+    assert t.pay(dave, "100", "ask|0.02")["ok"]                    # reserves slot 4
+    t.pay_fails(erin, "100", "ask|0.02", "limit")
+    t.fails(alice, "transfer", S(b58(frank)), D("5"), prefix="limit")
+    t.ok(alice, "placeBid", D("2"), D("0.01"))
+    t.pay_fails(erin, "200", "sell|0", "limit")                    # net 1.998: a new holder, no slot
+    assert t.ok(bob, "buy", D("10"), D("0")) == "bought 300.000000 for 7.007000"
+    assert bal(t, carol) == Decimal("5") and bal(t, dave) == Decimal("2")
+    t.fails(alice, "transfer", S(b58(frank)), D("5"), prefix="limit")
+    t.ok(alice, "transfer", S(b58(carol)), D("5"))                 # between holders
+    t.accounts()
+
+
+def test_full_book_evicts_worst(deploy_variant, clock, alice, bob, carol, dave):
+    """Fix round 1, ORDER_CAP = 3, BOOK_RECORD_CAP = 4: a strictly better order evicts the worst
+    open order of its side (bid: remainder refunded; ask: CS to the owner's claim); closed bids are
+    off the open cap, and at the record bound the oldest closed bid's CS go to its owner's claim."""
+    t = variant_normal(deploy_variant, clock, {"ORDER_CAP": "3L", "BOOK_RECORD_CAP": "4L"})
+    mint(t, 0, alice, "20.05")
+    mint(t, 1, bob, "20.05")
+    assert int(t.ok(alice, "placeBid", D("1"), D("0.01"))) == 1
+    assert int(t.ok(alice, "placeBid", D("1"), D("0.02"))) == 2
+    assert t.pay(carol, "10", "ask|0.05")["ret"] == "ask 3"
+    t.fails(alice, "placeBid", D("1"), D("0.01"), prefix="limit")   # not better than the worst bid
+    assert int(t.ok(bob, "placeBid", D("1"), D("0.015"))) == 4      # evicts bid 1: 1 csUSDC back to Alice
+    assert t.get("getOrder", L(1)) == "" and bal(t, alice) == Decimal("19")
+    t.pay_fails(dave, "10", "ask|0.05", "limit")
+    assert t.pay(dave, "10", "ask|0.04")["ret"] == "ask 5"          # evicts ask 3: Carol's CS to her claim
+    assert claimable(t, carol) == 10 and t.get("getOrder", L(3)) == ""
+    assert t.pay(bob, "50", "sell|0")["ret"] == "sold 50.000000 for 0.999000"   # closes bid 2 (off the cap)
+    assert t.getj("getOrder", L(2))["remaining"] == "0.000000"
+    assert int(t.ok(bob, "placeBid", D("1"), D("0.001"))) == 6      # open 3, records 4
+    r = t.pay(bob, "2000", "sell|0.001")                           # closes bids 4 (self-fill) and 6
+    assert r["ret"] == "sold 1066.666666 for 1.998000", r
+    assert t.getj("getOrder", L(4))["remaining"] == "0.000000"
+    assert t.getj("getOrder", L(6))["remaining"] == "0.000000"
+    assert claimable(t, bob) == Decimal("933.333334")
+    assert t.pay(carol, "10", "ask|0.07")["ret"] == "ask 7"         # records full: the oldest closed bid (2) evicted
+    assert t.get("getOrder", L(2)) == "" and claimable(t, alice) == 50
+    a = t.accounts()
+    assert Decimal(a["bidFilledCs"]) == Decimal("1066.666666")

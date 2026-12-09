@@ -78,8 +78,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_ALLOWANCE_ENTRIES = 512;  // non-zero (owner, spender) allowances in all (D24)
     static final long MAX_CLAIMABLE = 1024L;       // wallets with CS claimable (D24; full: limit before any change)
     static final int MAX_RETURN_ADDRESSES = 512;   // wallets with a return address other than themselves (D24)
-    static final int MAX_HOLDERS = 15_000;         // csUSDC balance entries (D24: fits 1,600 KB with the book; mints exempt, see Ledger)
-    static final int MAX_ORDERS = 2000;            // open orders (asks + bids, closed bids awaiting collection) (§5.1, §11)
+    // the next three are longs so tests/variants.py can lower them (harness tests at the bounds); used as ints
+    static final long HOLDER_CAP = 15000L;         // csUSDC balance entries (D24: fits 1,600 KB with the book; mints exempt, see Ledger)
+    static final long ORDER_CAP = 2000L;           // open orders: asks + bids with csUSDC left (§5.1, §11); closed bids not counted
+    static final long BOOK_RECORD_CAP = 2100L;     // all book records: open orders + closed bids awaiting collection
+    static final int MAX_HOLDERS = (int) HOLDER_CAP;
+    static final int MAX_ORDERS = (int) ORDER_CAP;
+    static final int MAX_BOOK_RECORDS = (int) BOOK_RECORD_CAP;
     static final int MAX_ORDERS_PER_WALLET = 20;   // orders per wallet (§5.1, §11)
     static final int MAX_FILLS = 50;               // fills per call (§5.9, §5.11)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
@@ -1210,16 +1215,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return p;
         }
 
+        /** True when the key has a balance entry. */
+        boolean hasEntry(byte[] k) {
+            return Recs.find(bal, BAL, k, 32) >= 0;
+        }
+
         /**
          * The new-holder rule for crediting u units to key k (no entry yet), when the same
-         * operation removes `freed` entries: at least 1 csUSDC and below the cap. Changes nothing.
+         * operation removes `freed` entries: at least 1 csUSDC and below the cap, where the cap also
+         * counts the holder slots the order book reserves (`reserved`: wallets with open orders and
+         * no entry, which fills and refunds will settle to; Book.reservedHolders). Changes nothing.
          */
-        private void admitNew(long u, int freed) {
+        private void admitNew(long u, int freed, int reserved) {
             if (u < MIN_NEW_HOLDER) {
                 throw err("amount", "new holder needs at least 1 csUSDC");
             }
-            if (holders() - freed >= MAX_HOLDERS) {
-                throw err("limit", "at most " + MAX_HOLDERS + " csUSDC holders");
+            if (holders() - freed + reserved >= MAX_HOLDERS) {
+                throw err("limit", "at most " + MAX_HOLDERS + " csUSDC holders"
+                        + (reserved > 0 ? " (" + reserved + " reserved by open orders)" : ""));
             }
         }
 
@@ -1269,8 +1282,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return b;
         }
 
-        /** Moves v from one holder to another; supply unchanged. A self-transfer changes nothing. */
         void transfer(String from, String to, BigDecimal v) {
+            transfer(from, to, v, null);
+        }
+
+        /**
+         * Moves v from one holder to another; supply unchanged. A self-transfer changes nothing. A new
+         * holder also needs a slot not reserved by the book (book null: none reserved).
+         */
+        void transfer(String from, String to, BigDecimal v, Book book) {
             v = Amt.usdc(v);
             byte[] fk = Addr.key(from);
             long b = debitable(fk, v);
@@ -1282,7 +1302,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             long rest = b - u;
             long t = unitsOf(tk);
             if (t < 0) {
-                admitNew(u, rest < DUST_BELOW ? 1 : 0);
+                boolean freed = rest < DUST_BELOW;
+                admitNew(u, freed ? 1 : 0, book == null ? 0 : book.reservedHolders(this, tk, freed ? fk : null));
             }
             long nt = add(Math.max(0L, t), u);
             setUnits(fk, rest);
@@ -1291,6 +1312,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** transfer within the allowance the owner gave the spender; the allowance decreases by v. */
         void transferFrom(String spender, String from, String to, BigDecimal v) {
+            transferFrom(spender, from, to, v, null);
+        }
+
+        void transferFrom(String spender, String from, String to, BigDecimal v, Book book) {
             v = Amt.usdc(v);
             BigDecimal a = allowance(from, spender);
             if (a.compareTo(v) < 0) {
@@ -1302,7 +1327,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("amount", "would leave the owner " + amount(rest).toPlainString()
                         + " csUSDC, below 0.01: transferFrom never sweeps the owner");
             }
-            transfer(from, to, v);
+            transfer(from, to, v, book);
             if (unitsOf(fk) >= 0) {                 // an emptied owner's allowances are gone with its balance
                 putAllowance(fk, Addr.key(spender), a.subtract(v));
             }
@@ -5399,7 +5424,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * cancelBid; ruling b): no taker's call ever writes another wallet's csClaimable, so a full claim
      * table never blocks a trade. A bid whose remainder cannot buy 0.000001 CS is closed: the
      * remainder is refunded (Fill.refund) and the record stays, with remaining 0, until its CS are
-     * collected. Closed bids still count toward the limits (MAX_ORDERS, MAX_ORDERS_PER_WALLET).
+     * collected.
+     *
+     * Limits (fix round 1): MAX_ORDERS counts the OPEN orders (asks and bids with something left to
+     * spend); closed bids do not count. All records (open and closed) are at most MAX_BOOK_RECORDS,
+     * and a wallet has at most MAX_ORDERS_PER_WALLET records. When the open book is full, a new order
+     * strictly better priced than the worst open order of its side evicts it (worst price, then the
+     * newest id): an evicted bid's remainder is refunded (its filled CS stay as a closed bid), an
+     * evicted ask's CS go to its owner's csClaimable only if a claim slot is free (else `limit`).
+     * When the records are at their bound, the oldest closed bid whose owner has a claim slot gives
+     * its CS to that claim (else `limit`). At most one claim is credited per placement. Every check
+     * runs before any change (Placed reports what the outer method must pay out).
+     *
+     * Holder bound (fix round 1): every csUSDC the book pays out goes to a wallet that has a
+     * balance entry or holds a slot reserved by its open orders (reservedHolders: the distinct
+     * owners of open asks and open bids without an entry). New entries elsewhere (transfers, new
+     * sellers, entry-less ask makers) need holders() + reserved < MAX_HOLDERS (admitPayee), so fills
+     * and refunds never take holders() past MAX_HOLDERS.
      */
     static final class Book implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -5418,8 +5459,69 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         BigDecimal bidFilledCs = Amt.ZERO;      // Σ CS filled into bids, not yet collected (CS, §10 I4)
         long nextOrderId = 1L;
 
+        /** Open orders: asks and bids with something left to spend (MAX_ORDERS). */
         int orderCount() {
+            return asks.length / ASK + openBids();
+        }
+
+        int openBids() {
+            int n = 0;
+            for (int off = REM; off < bids.length; off += BID) {
+                n += Recs.getLong(bids, off) > 0 ? 1 : 0;
+            }
+            return n;
+        }
+
+        /** All records, open and closed (MAX_BOOK_RECORDS). */
+        int records() {
             return asks.length / ASK + bids.length / BID;
+        }
+
+        /**
+         * The holder slots the book reserves: distinct owners of open asks and open bids (remaining
+         * > 0: a fill or a refund settles csUSDC to them) with no balance entry, not counting `except`;
+         * `emptied` is counted as entry-less (its entry is being removed by the same operation).
+         */
+        int reservedHolders(Ledger led, byte[] except, byte[] emptied) {
+            TreeSet<BigInteger> seen = new TreeSet<>();
+            reserve(led, asks, ASK, except, emptied, seen);
+            reserve(led, bids, BID, except, emptied, seen);
+            return seen.size();
+        }
+
+        private static void reserve(Ledger led, byte[] a, int len, byte[] except, byte[] emptied,
+                                    TreeSet<BigInteger> seen) {
+            for (int off = 0; off < a.length; off += len) {
+                if (Recs.getLong(a, off + REM) == 0L
+                        || (except != null && Recs.cmp(a, off + OWNER, except, 32) == 0)) {
+                    continue;
+                }
+                byte[] o = Recs.slice(a, off + OWNER, 32);
+                boolean gone = emptied != null && Recs.cmp(a, off + OWNER, emptied, 32) == 0;
+                if (gone || !led.hasEntry(o)) {
+                    seen.add(new BigInteger(1, o));
+                }
+            }
+        }
+
+        /**
+         * The holder rule for a wallet the book is about to pay (a new seller, amount = its net) or
+         * to reserve a slot for (an entry-less ask maker, amount null): with no balance entry, the
+         * amount must be at least 1 csUSDC (`amount`) and holders() + the other reserved slots must
+         * stay below MAX_HOLDERS (`limit`). A wallet with an entry, or nothing to pay, passes.
+         * Changes nothing.
+         */
+        static void admitPayee(Ledger led, Book book, String wallet, BigDecimal amount) {
+            byte[] k = Addr.key(wallet);
+            if (led.hasEntry(k) || (amount != null && amount.signum() == 0)) {
+                return;
+            }
+            if (amount != null && amount.compareTo(BigDecimal.ONE) < 0) {
+                throw err("amount", "new holder needs at least 1 csUSDC");
+            }
+            if (led.holders() + book.reservedHolders(led, k, null) >= MAX_HOLDERS) {
+                throw err("limit", "at most " + MAX_HOLDERS + " csUSDC holders, counting the slots open orders reserve");
+            }
         }
 
         private static byte[] key(long first, long id) {
@@ -5447,11 +5549,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return p;
         }
 
-        /** The order limits of §5.1 (`limit`): MAX_ORDERS_PER_WALLET per wallet, MAX_ORDERS in all. */
-        private void checkLimits(byte[] owner) {
-            if (orderCount() >= MAX_ORDERS) {
-                throw err("limit", "at most " + MAX_ORDERS + " open orders");
-            }
+        /** What a placement did besides adding the order; the outer method pays the evicted owners. */
+        static final class Placed {
+            long id;
+            Order evicted;          // the worst open order evicted (ask: CS to its claim; bid: remaining refunded)
+            Order evictedClosed;    // the oldest closed bid evicted (its filled CS to its owner's claim)
+        }
+
+        /** The per-wallet limit (`limit`): MAX_ORDERS_PER_WALLET records, open or closed. */
+        private void checkWallet(byte[] owner) {
             int n = 0;
             for (int off = OWNER; off < asks.length; off += ASK) {
                 n += Recs.cmp(asks, off, owner, 32) == 0 ? 1 : 0;
@@ -5462,6 +5568,86 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (n >= MAX_ORDERS_PER_WALLET) {
                 throw err("limit", "at most " + MAX_ORDERS_PER_WALLET + " orders per wallet");
             }
+        }
+
+        /** The index of the worst open order of a side (asks: the last record; bids: the last open one), or -1. */
+        private int worstOpen(boolean ask) {
+            if (ask) {
+                return asks.length / ASK - 1;
+            }
+            for (int i = bids.length / BID - 1; i >= 0; i--) {
+                if (Recs.getLong(bids, i * BID + REM) > 0) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private static boolean canCredit(CsBook claims, String wallet) {
+            return claims == null || claims.canCredit(wallet);
+        }
+
+        /**
+         * Makes room for a new order of a side at priceUnits (fix round 1): decides every eviction
+         * first (`limit` before any change), then applies them. claims null: every claim slot free
+         * (unit tests).
+         */
+        private Placed makeRoom(boolean ask, long pu, CsBook claims) {
+            Placed p = new Placed();
+            int w = -1;
+            boolean removes = false;
+            if (orderCount() >= MAX_ORDERS) {
+                w = worstOpen(ask);
+                long wp = w < 0 ? 0L : priceAt(ask ? asks : bids, w * (ask ? ASK : BID), ask);
+                if (w < 0 || (ask ? pu >= wp : pu <= wp)) {
+                    throw err("limit", "at most " + MAX_ORDERS + " open orders, and the price is not better than"
+                            + " the worst " + (ask ? "ask" : "bid"));
+                }
+                Order o = order(ask, w);
+                if (ask && !canCredit(claims, o.owner)) {
+                    throw err("limit", "the worst ask cannot be evicted: no claim slot for its CS");
+                }
+                removes = ask || o.filledCs.signum() == 0;
+            }
+            int c = -1;
+            if (records() - (removes ? 1 : 0) >= MAX_BOOK_RECORDS) {
+                for (int i = 0; i < bids.length / BID; i++) {      // the oldest (lowest id) closed bid with a slot
+                    int off = i * BID;
+                    if (Recs.getLong(bids, off + REM) == 0L
+                            && (c < 0 || Recs.getLong(bids, off + ID) < Recs.getLong(bids, c * BID + ID))
+                            && canCredit(claims, Base58.encode(Recs.slice(bids, off + OWNER, 32)))) {
+                        c = i;
+                    }
+                }
+                if (c < 0) {
+                    throw err("limit", "at most " + MAX_BOOK_RECORDS + " orders and closed bids, and no closed bid"
+                            + " can be evicted: no claim slot");
+                }
+            }
+            if (w >= 0) {
+                Order o = order(ask, w);
+                if (ask) {
+                    asks = Recs.remove(asks, ASK, w);
+                    asksEscrowCs = asksEscrowCs.subtract(o.remaining);
+                } else {
+                    bidEscrow = bidEscrow.subtract(o.remaining);
+                    if (o.filledCs.signum() == 0) {
+                        bids = Recs.remove(bids, BID, w);
+                    } else {
+                        Recs.putLong(bids, w * BID + REM, 0L);     // closed: its CS wait for the maker
+                    }
+                }
+                p.evicted = o;
+            }
+            if (c >= 0) {
+                long cid = Recs.getLong(bids, c * BID + ID);
+                int ci = indexOf(false, cid);                   // the open eviction may have moved it
+                Order o = order(false, ci);
+                bids = Recs.remove(bids, BID, ci);
+                bidFilledCs = bidFilledCs.subtract(o.filledCs);
+                p.evictedClosed = o;
+            }
+            return p;
         }
 
         private long insert(boolean ask, byte[] owner, long first, long remUnits, long now) {
@@ -5483,22 +5669,32 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return id;
         }
 
-        /** An ask of cs CS at price (§5.5 `ask`): at least 10 CS. The CS are already in the contract. */
         long placeAsk(String owner, BigDecimal cs, BigDecimal price, long now) {
+            return ask(owner, cs, price, now, null).id;
+        }
+
+        /** An ask of cs CS at price (§5.5 `ask`): at least 10 CS. The CS are already in the contract. */
+        Placed ask(String owner, BigDecimal cs, BigDecimal price, long now, CsBook claims) {
             cs = Amt.cs(cs);
             BigDecimal p = positivePrice(price);
             if (cs.compareTo(MIN_ASK_CS) < 0) {
                 throw err("amount", "an ask is at least 10 CS");
             }
             byte[] o = Addr.key(owner);
-            checkLimits(o);
-            long id = insert(true, o, priceUnits(p), Ledger.units(cs), now);
+            long units = Ledger.units(cs);
+            checkWallet(o);
+            Placed r = makeRoom(true, priceUnits(p), claims);
+            r.id = insert(true, o, priceUnits(p), units, now);
             asksEscrowCs = asksEscrowCs.add(cs);
-            return id;
+            return r;
+        }
+
+        long placeBid(String owner, BigDecimal usdc, BigDecimal price, long now) {
+            return bid(owner, usdc, price, now, null).id;
         }
 
         /** A bid of usdc csUSDC at price: at least 0.10 csUSDC, buying at least 0.000001 CS. The caller escrows it. */
-        long placeBid(String owner, BigDecimal usdc, BigDecimal price, long now) {
+        Placed bid(String owner, BigDecimal usdc, BigDecimal price, long now, CsBook claims) {
             usdc = Amt.usdc(usdc);
             BigDecimal p = positivePrice(price);
             if (usdc.compareTo(MIN_BID_USDC) < 0) {
@@ -5513,10 +5709,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             long u = Ledger.units(usdc);
             byte[] o = Addr.key(owner);
-            checkLimits(o);
-            long id = insert(false, o, MAX_PRICE_UNITS - priceUnits(p), u, now);
+            checkWallet(o);
+            Placed r = makeRoom(false, priceUnits(p), claims);
+            r.id = insert(false, o, MAX_PRICE_UNITS - priceUnits(p), u, now);
             bidEscrow = bidEscrow.add(usdc);
-            return id;
+            return r;
         }
 
         /** The index of the record with this id in a side, or -1. */
@@ -5612,6 +5809,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return out;
         }
 
+        /** A band edge or price limit clamped to [0, Amt.MAX_PRICE] (Task 13 passes computed values). */
+        static BigDecimal clamp(BigDecimal v) {
+            return v.signum() < 0 ? Amt.ZERO : v.min(Amt.MAX_PRICE);
+        }
+
         static BigDecimal ceil6(BigDecimal v) {
             return v.setScale(6, RoundingMode.CEILING);
         }
@@ -5674,14 +5876,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                             BigDecimal feeRate, int maxFills) {
             TakeResult r = new TakeResult();
             BigDecimal rem = Amt.usdc(budget);
-            long top = MAX_PRICE_UNITS;
-            if (ceil != null) {
-                top = Math.min(top, priceUnits(floor6(ceil)));
-            }
+            long top = ceil == null ? MAX_PRICE_UNITS : priceUnits(floor6(clamp(ceil)));
             if (maxPrice != null && maxPrice.signum() > 0) {
-                top = Math.min(top, priceUnits(maxPrice));
+                top = Math.min(top, priceUnits(floor6(clamp(maxPrice))));
             }
-            long bottom = floor == null ? 0L : priceUnits(ceil6(floor));
+            long bottom = floor == null ? 0L : priceUnits(ceil6(clamp(floor)));
             int i = Recs.lower(asks, ASK, key(bottom, 0L), KEY);
             while (i < asks.length / ASK && r.fills.size() < maxFills) {
                 int off = i * ASK;
@@ -5725,13 +5924,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          */
         TakeResult sellIntoBids(String seller, BigDecimal cs, BigDecimal minPrice, BigDecimal floor, BigDecimal ceil,
                                 BigDecimal feeRate, int maxFills) {
+            return sell(seller, cs, minPrice, floor, ceil, feeRate, maxFills, true);
+        }
+
+        /** sellIntoBids computed without any change (the outer sell checks the seller's holder rule first). */
+        TakeResult previewSell(String seller, BigDecimal cs, BigDecimal minPrice, BigDecimal floor, BigDecimal ceil,
+                               BigDecimal feeRate, int maxFills) {
+            return sell(seller, cs, minPrice, floor, ceil, feeRate, maxFills, false);
+        }
+
+        private TakeResult sell(String seller, BigDecimal cs, BigDecimal minPrice, BigDecimal floor, BigDecimal ceil,
+                                BigDecimal feeRate, int maxFills, boolean apply) {
             TakeResult r = new TakeResult();
             BigDecimal left = Amt.cs(cs);
-            long bottom = floor == null ? 0L : priceUnits(ceil6(floor));
+            long bottom = floor == null ? 0L : priceUnits(ceil6(clamp(floor)));
             if (minPrice != null && minPrice.signum() > 0) {
-                bottom = Math.max(bottom, priceUnits(minPrice));
+                bottom = Math.max(bottom, priceUnits(ceil6(clamp(minPrice))));
             }
-            long top = ceil == null ? MAX_PRICE_UNITS : Math.min(MAX_PRICE_UNITS, priceUnits(floor6(ceil)));
+            long top = ceil == null ? MAX_PRICE_UNITS : priceUnits(floor6(clamp(ceil)));
             int i = Recs.lower(bids, BID, key(MAX_PRICE_UNITS - top, 0L), KEY);
             for (; i < bids.length / BID && r.fills.size() < maxFills && left.signum() > 0; i++) {
                 int off = i * BID;
@@ -5759,10 +5969,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
                 long id = Recs.getLong(bids, off + ID);
                 String maker = Base58.encode(Recs.slice(bids, off + OWNER, 32));
-                Recs.putLong(bids, off + REM, Ledger.units(after));
-                Recs.putLong(bids, off + FILLED, Recs.getLong(bids, off + FILLED) + Ledger.units(qty));
-                bidEscrow = bidEscrow.subtract(cost).subtract(refund);
-                bidFilledCs = bidFilledCs.add(qty);
+                if (apply) {
+                    Recs.putLong(bids, off + REM, Ledger.units(after));
+                    Recs.putLong(bids, off + FILLED, Recs.getLong(bids, off + FILLED) + Ledger.units(qty));
+                    bidEscrow = bidEscrow.subtract(cost).subtract(refund);
+                    bidFilledCs = bidFilledCs.add(qty);
+                }
                 left = left.subtract(qty);
                 r.cs = r.cs.add(qty);
                 r.usdcGross = r.usdcGross.add(cost);
@@ -6452,7 +6664,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Override
     public boolean transfer(String to, BigDecimal amount) {
         begin(M_TRANSFER);
-        ledger.transfer(initiator, target(to), amount);
+        ledger.transfer(initiator, target(to), amount, book);
         return true;
     }
 
@@ -6460,7 +6672,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public boolean transferFrom(String from, String to, BigDecimal amount) {
         begin(M_TRANSFER_FROM);
         String f = credits(from);
-        ledger.transferFrom(initiator, f, target(to), amount);
+        ledger.transferFrom(initiator, f, target(to), amount, book);
         return true;
     }
 
@@ -6515,10 +6727,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         if (cmd.kind == Payable.ASK) {
             requireMarket();
-            return "ask " + book.placeAsk(initiator, cs, cmd.price, now);
+            Book.admitPayee(ledger, book, initiator, null);     // an entry-less maker reserves a holder slot
+            Book.Placed placed = book.ask(initiator, cs, cmd.price, now, csBook);
+            payEvicted(placed);
+            return "ask " + placed.id;
         }
         // sell (§5.5): the unsold CS go to the seller's csClaimable, so its slot is checked before any change
         csBook.checkCredit(initiator);
+        TakeResult pre = book.previewSell(initiator, cs, cmd.price, Amt.ZERO, null, params.swapFee, MAX_FILLS);
+        Book.admitPayee(ledger, book, initiator, pre.usdcGross.subtract(pre.fee));   // new seller: ≥ 1 and a slot
         TakeResult r = book.sellIntoBids(initiator, cs, cmd.price, Amt.ZERO, null, params.swapFee, MAX_FILLS);
         BigDecimal net = r.usdcGross.subtract(r.fee);
         for (Fill f : r.fills) {
@@ -6704,6 +6921,25 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
+    /**
+     * Pays the owners of the orders a placement evicted (fix round 1): an ask's CS and a closed bid's
+     * filled CS to the owner's csClaimable (a slot was checked by the book), an open bid's remainder
+     * back to its owner (Ledger.settle; the owner held a reserved holder slot), its filled CS staying
+     * on the now closed bid.
+     */
+    private void payEvicted(Book.Placed p) {
+        if (p.evicted != null) {
+            if (p.evicted.ask) {
+                csBook.credit(p.evicted.owner, p.evicted.remaining);
+            } else if (p.evicted.remaining.signum() > 0) {
+                ledger.settle(p.evicted.owner, p.evicted.remaining);
+            }
+        }
+        if (p.evictedClosed != null) {
+            csBook.credit(p.evictedClosed.owner, p.evictedClosed.filledCs);
+        }
+    }
+
     /** A bid of csUsdcAmount csUSDC at price (§5.4): escrowed from the caller's balance. Returns the order id. */
     public long placeBid(BigDecimal csUsdcAmount, BigDecimal price) {
         long now = begin(M_PLACE_BID);
@@ -6713,9 +6949,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (b.compareTo(v) < 0) {
             throw err("amount", "balance " + b.toPlainString() + " below " + v.toPlainString());
         }
-        long id = book.placeBid(initiator, v, price, now);
+        Book.Placed placed = book.bid(initiator, v, price, now, csBook);
         ledger.debit(initiator, v);
-        return id;
+        payEvicted(placed);
+        return placed.id;
     }
 
     /** Cancels the caller's ask: its remaining CS to the caller's csClaimable (a free slot checked first). */

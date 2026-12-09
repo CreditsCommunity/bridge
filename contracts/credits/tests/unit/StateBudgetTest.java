@@ -99,20 +99,30 @@ final class StateBudgetTest {
     }
 
     /**
-     * The order book at its bound (Task 12): MAX_ORDERS bids (a bid record is the longest: it also
-     * holds the CS filled into it, ruling b), 20 per wallet, large amounts, distinct prices.
+     * The order book at its bound (Task 12, fix round 1): MAX_BOOK_RECORDS bid records (a bid record
+     * is the longest: it also holds the CS filled into it, ruling b): MAX_ORDERS open bids and the
+     * rest closed bids awaiting collection, 20 per wallet, large amounts, distinct prices. The holder
+     * slots the book reserves need no state of their own: holders() + reserved ≤ MAX_HOLDERS, so the
+     * ledger at MAX_HOLDERS entries is already the worst case of the balances they turn into.
      */
     static CsUsdcBridge.Book book() {
         CsUsdcBridge.Book b = new CsUsdcBridge.Book();
-        for (int i = 0; i < CsUsdcBridge.MAX_ORDERS; i++) {
+        int len = CsUsdcBridge.Book.BID;
+        for (int i = 0; i < CsUsdcBridge.MAX_BOOK_RECORDS; i++) {
+            if (i == CsUsdcBridge.MAX_ORDERS) {         // close the first 100 records: the rest stay open
+                for (int c = 0; c < CsUsdcBridge.MAX_BOOK_RECORDS - CsUsdcBridge.MAX_ORDERS; c++) {
+                    CsUsdcBridge.Recs.putLong(b.bids, c * len + CsUsdcBridge.Book.REM, 0L);
+                }
+            }
             b.placeBid(wallet(15, i / CsUsdcBridge.MAX_ORDERS_PER_WALLET), new BigDecimal("123456.789012"),
                     new BigDecimal("0.012345").add(BigDecimal.valueOf(i, 6)), T0 + i);
         }
-        for (int i = 0; i < CsUsdcBridge.MAX_ORDERS; i++) {
-            CsUsdcBridge.Recs.putLong(b.bids, i * CsUsdcBridge.Book.BID + CsUsdcBridge.Book.FILLED, 999_999_999_999_999L);
+        for (int i = 0; i < CsUsdcBridge.MAX_BOOK_RECORDS; i++) {
+            CsUsdcBridge.Recs.putLong(b.bids, i * len + CsUsdcBridge.Book.FILLED, 999_999_999_999_999L);
         }
-        b.bidFilledCs = new BigDecimal("1999999999999.998000");
+        b.bidFilledCs = new BigDecimal("2099999999999.997900");
         Check.eq(CsUsdcBridge.MAX_ORDERS, b.orderCount());
+        Check.eq(CsUsdcBridge.MAX_BOOK_RECORDS, b.records());
         return b;
     }
 
@@ -377,7 +387,8 @@ final class StateBudgetTest {
                 csBook());
         parts.put(mintName, mints());
         parts.put("Rewards", new CsUsdcBridge.Rewards());
-        parts.put("Book (" + CsUsdcBridge.MAX_ORDERS + " bids with filled CS)", book());
+        parts.put("Book (" + CsUsdcBridge.MAX_ORDERS + " open + " + (CsUsdcBridge.MAX_BOOK_RECORDS
+                - CsUsdcBridge.MAX_ORDERS) + " closed bids, all with filled CS)", book());
         parts.put(wdName, withdrawals());
         parts.put(regName, registry());
         parts.put("Attest (participation, conditions, voters, exact kinds at bounds)", attest());

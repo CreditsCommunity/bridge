@@ -73,7 +73,8 @@ executors; the node runs the executor with `-Xmx768m`). `StateBudgetTest` (in th
 Every map now has a bound in code.
 
 Bounds (D24): `MAX_HOLDERS` 15,000 (20,000 before Task 12: lowered so the order book fits with
-100 KB left for Tasks 13–18); `MAX_ORDERS` 2,000 orders of 64 (ask) or 72 (bid) bytes; `MINT_WINDOW` and `MAX_MINT_RECORDS` 256; `WITHDRAWAL_BUCKET`
+100 KB left for Tasks 13–18); `MAX_ORDERS` 2,000 open orders and `MAX_BOOK_RECORDS` 2,100 records
+(open orders and closed bids) of 64 (ask) or 72 (bid) bytes; `MINT_WINDOW` and `MAX_MINT_RECORDS` 256; `WITHDRAWAL_BUCKET`
 256 (so 256–511 records kept in full); bucket roots folded by `ROOT_FOLD` (1,024) into at most
 `MAX_ROOT_FOLDS` (256) fold roots, so at most `MAX_WITHDRAWALS` = 256 × 1,024 × 256 ≈ 67 M
 withdrawals ever (≈ 367 years at 500 a day; `limit` beyond); `MAX_SIGNER_HISTORY` 2,048 (which
@@ -92,11 +93,13 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | CsBook: 1,024 claims, 512 return addresses, 64 bond deposits | 86,441 |
 | Trust: 1,024 wallets | 36,982 |
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
-| Book: 2,000 bids of 72 bytes, each with filled CS (Task 12) | 144,576 |
+| Book: 2,100 bid records of 72 bytes (2,000 open, 100 closed), each with filled CS (Task 12) | 151,776 |
 | Life, Params, PauseState, Rewards | 3,638 |
-| **Total** (budget 1,638,400) | **1,521,558** |
+| **Total** (budget 1,638,400) | **1,528,758** |
 
-A balance costs 40 bytes; 116,842 bytes are left for Tasks 13–18.
+A balance costs 40 bytes; 109,642 bytes are left for Tasks 13–18. The holder slots the order book
+reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
+`MAX_HOLDERS` entries is already their worst case.
 
 **Liveness margins.** `MINT_WINDOW` 256: approvals are accepted for ids below `mintedBelow` + 256,
 so one deposit that never mints holds back the ones 256 ids later (deposits are minted within
@@ -191,7 +194,8 @@ python3 contracts/credits/tests/variants.py contracts/credits/CsUsdcBridge.java 
 ```
 
 Each name must be declared exactly once as `static final long NAME = ...;` or
-`static final String NAME = "...";`. Constants: `EVM_CHAIN_ID` (137 Polygon PoS, 80002 Amoy,
+`static final String NAME = "...";`. Constants: `HOLDER_CAP`, `ORDER_CAP`, `BOOK_RECORD_CAP` (the int
+`MAX_HOLDERS`, `MAX_ORDERS`, `MAX_BOOK_RECORDS`; harness tests at the bounds), `EVM_CHAIN_ID` (137 Polygon PoS, 80002 Amoy,
 31337 Anvil), `BOND_INITIAL`, `MIN_BOND`, `BOND_MIN_PAYMENT`, `WITHDRAWAL_BUCKET`, `USDC_TOKEN`
 (Polygon PoS `0x3c499c542cef5e3811e1192ce70d8cc03d5c3359`, Amoy MockUsdc
 `0x3ee03899ac4dac8e685852104c153131b1b36bf6`). The private-network and e2e set is
@@ -271,8 +275,34 @@ the order shown; amounts are strings.
   (0 = any; returns `sold <cs> for <net>`): Normal only, not paused (§5.12). Placing needs the
   conservative price > 0 (`state`; Task 13 replaces it by the band). `cancelAsk(id)`, `cancelBid(id)`,
   `claimOrder(id)`: every state, the owner only (`state`).
-- Limits: `MAX_ORDERS` 2,000 records in all (closed bids awaiting collection count), 20 per wallet
-  (`limit`); prices tick 10⁻⁶, > 0, ≤ 10⁶ (`amount`). At most 50 fills per call.
+- Limits (fix round 1): `MAX_ORDERS` 2,000 **open** orders (asks and bids with csUSDC left); closed
+  bids do not count. `MAX_BOOK_RECORDS` 2,100 records in all (open orders and closed bids), 20
+  records per wallet (`limit`); prices tick 10⁻⁶, > 0, ≤ 10⁶ (`amount`). At most 50 fills per call.
+  Band edges and price limits are clamped to [0, 10⁶] before matching.
+- **Eviction** (fix round 1): when the open book is full, a new order strictly better priced than the
+  worst open order of its side evicts it (worst price, then the newest id): an evicted bid's
+  remainder goes back to its owner (`Ledger.settle`) and its filled CS stay as a closed bid; an
+  evicted ask's CS go to its owner's `csClaimable` only if a claim slot is free, otherwise the new
+  ask is refused (`limit`). When the records are at `MAX_BOOK_RECORDS`, the oldest closed bid whose
+  owner has a claim slot gives its filled CS to that claim (none: `limit`). Every decision is taken
+  before any change; a placement credits at most one claim.
+- **Holder bound** (fix round 1): the book pays csUSDC only to wallets that hold a balance entry or a
+  **reserved holder slot**: the distinct owners of open asks and open bids without a balance entry
+  (computed on demand from the book, so always exact; a maker whose entry is emptied while its
+  orders are open holds one from then on). A new entry anywhere else needs
+  `holders + reserved < MAX_HOLDERS`: `transfer`/`transferFrom` to a new holder (counting a sender
+  the transfer empties as reserved when it has open orders), an `ask` by a wallet without an entry
+  (`limit`), and a `sell` by a wallet without an entry, which also needs a net of at least 1 csUSDC
+  (`amount`; computed by a preview of the matching before any change). Fills, bid refunds and
+  cancels then never take the holders past `MAX_HOLDERS`; only the bridge mint can (known risk 1).
+- **Residual griefing.** Far-from-market orders no longer block the book (a better order evicts
+  them), but 2,000 open orders at competitive prices (after Task 13: inside the daily band) still fill
+  it for whoever does not beat their price, and a side with no open order cannot evict the other
+  side's orders (eviction is per side): 2,000 asks block new bids until one is filled, evicted or
+  cancelled. An evicted ask needs a free claim slot, so filling the claim table (1,024 claims of at
+  least 0.001 CS, freed by anyone's `deliverCs`) makes asks non-evictable meanwhile. Reserved holder
+  slots: entry-less makers' asks (≥ 10 CS each, 20 per wallet) can hold holder slots and so stop
+  transfers to new holders, like holder griefing (known risk 2) but paid in escrowed CS.
 - Matching (§5.9): asks by price ascending then id, bids by price descending then id. A buyer pays
   `cost = ceil6(qty × price)` per fill plus `fee = ceil6(cost × swapFee)` (0.1 %) to the fund; `qty` is
   rounded down. A budget-limited fill is computed in closed form (F9): `cMax` from

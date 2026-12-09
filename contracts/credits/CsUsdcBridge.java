@@ -1480,6 +1480,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * such a part as owed to its wallet, retried at every close (Rewards).
          */
         void credit(String wallet, BigDecimal cs) {
+            credit(wallet, cs, Recs.EMPTY);
+        }
+
+        /**
+         * credit whose displacement skips the wallets in exclude (sorted 32-byte keys): the rewards
+         * close never displaces a wallet it credited in the same call (Task 15 fix round 2).
+         */
+        void credit(String wallet, BigDecimal cs, byte[] exclude) {
             if (cs == null || cs.signum() < 0) {
                 throw err("amount", "CS credit must not be negative");
             }
@@ -1495,7 +1503,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             byte[] rec = Recs.rec(CLM, k);
             putClaim(rec, 0, cs);                                   // checks the encoding first
             if (claimableCount() >= MAX_CLAIMABLE) {
-                int small = undeliverable();
+                int small = undeliverable(exclude);
                 if (small < 0) {
                     throw err("limit", "at most " + MAX_CLAIMABLE + " CS claims: deliverCs frees one");
                 }
@@ -1531,28 +1539,30 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
 
-        /**
-         * Claims below MIN_DELIVERY (displaceable by credit) of wallets not in except: each lets one
-         * new entry in while the table is full (Task 15 fix round 1c).
-         */
-        int undeliverableExcept(java.util.Set<String> except) {
+        /** The smallest claim below MIN_DELIVERY (ties: the lowest key), or -1. */
+        private int undeliverable() {
+            return undeliverable(Recs.EMPTY);
+        }
+
+        /** Claims below MIN_DELIVERY (displaceable by credit); keys compared raw, no encoding. */
+        int undeliverableCount() {
             int n = 0;
             for (int j = 0; j < claimableCount(); j++) {
-                if (claimAt(claim, j).compareTo(MIN_DELIVERY) < 0
-                        && !except.contains(Base58.encode(Recs.slice(claim, j * CLM, 32)))) {
+                if (claimAt(claim, j).compareTo(MIN_DELIVERY) < 0) {
                     n++;
                 }
             }
             return n;
         }
 
-        /** The smallest claim below MIN_DELIVERY (ties: the lowest key), or -1. */
-        private int undeliverable() {
+        /** undeliverable among the wallets not in exclude (sorted 32-byte keys). */
+        private int undeliverable(byte[] exclude) {
             int best = -1;
             BigDecimal min = MIN_DELIVERY;
             for (int j = 0; j < claimableCount(); j++) {
                 BigDecimal v = claimAt(claim, j);
-                if (v.compareTo(min) < 0) {
+                if (v.compareTo(min) < 0
+                        && (exclude.length == 0 || Recs.find(exclude, 32, Recs.slice(claim, j * CLM, 32), 32) < 0)) {
                     best = j;
                     min = v;
                 }
@@ -6337,75 +6347,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // =============================================================================================
 
     /**
-     * The allocation of one epoch's pot (§8.4 steps 5 and 7, Decision 18), resumable: closeEpoch
-     * makes at most MAX_ALLOCATIONS credits per call. elig holds the eligibility snapshot taken at
-     * the roll (REC bytes per relayer: relayer id ‖ csReturn key32, by id); every relayer gets
-     * share = floor6(pot / n), split with the ownerShare snapshot of the roll (a later Params change
-     * does not touch an open close). A relayer is allocated in one piece (all its parts, or none):
-     * done marks the allocated ones (bit i = elig entry i); left is the shares not yet allocated
-     * plus the rounding of the pot.
-     */
-    static final class Closing implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
-
-        static final int REC = 40;
-
-        long epoch;                 // the epoch whose payee lists apply (the newer one after a merge)
-        BigDecimal pot;
-        BigDecimal share;
-        BigDecimal left;
-        BigDecimal ownerShare;      // Params.ownerShare at the roll
-        byte[] elig = Recs.EMPTY;
-        long done;                  // bit i: elig entry i allocated
-
-        int count() {
-            return elig.length / REC;
-        }
-
-        /** The first entry not yet allocated, or -1. */
-        int nextOpen() {
-            for (int i = 0; i < count(); i++) {
-                if ((done & (1L << i)) == 0L) {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        /** The entry of relayerId still to allocate, or -1. */
-        int open(long relayerId) {
-            for (int i = 0; i < count(); i++) {
-                if (relayerId(i) == relayerId && (done & (1L << i)) == 0L) {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        long relayerId(int i) {
-            return Recs.getLong(elig, i * REC);
-        }
-
-        String csReturn(int i) {
-            return Base58.encode(Recs.slice(elig, i * REC + 8, 32));
-        }
-
-        String json() {
-            StringBuilder ids = new StringBuilder("[");
-            StringBuilder open = new StringBuilder("[");
-            for (int i = 0; i < count(); i++) {
-                ids.append(i == 0 ? "" : ",").append(relayerId(i));
-                if ((done & (1L << i)) == 0L) {
-                    open.append(open.length() == 1 ? "" : ",").append(relayerId(i));
-                }
-            }
-            return Json.obj().put("epoch", epoch).put("pot", pot).put("share", share).put("left", left)
-                    .put("ownerShare", ownerShare).raw("eligible", ids.append(']').toString())
-                    .raw("open", open.append(']').toString()).end();
-        }
-    }
-
-    /**
      * The buyback fund, the hourly slots, the epochs, participation and the relayer rewards (§8.4,
      * D1 option d; plan Decisions 17, 18; Task 15).
      *
@@ -6413,9 +6354,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * start of its hour. roll (first in begin, Decision 30) moves epochStart by whole epochs once an
      * epoch has ended: epochFund = the whole buybackFund (a sub-ledger of it), sliceBudget =
      * floor6(epochFund / 168); fees arriving later wait for the next epoch. It also takes the
-     * eligibility snapshot of the ended epoch, applies the participation rule and opens the
-     * allocation (Closing) of the CS bought, merged with whatever an unfinished close left
-     * (Decision 18: the newer eligibility; with nobody eligible the pot carries over).
+     * eligibility snapshot of the ended epoch, applies the participation rule and splits the CS
+     * bought (plus carry) among the eligible relayers: each share goes to the relayer's pending
+     * entry (with nobody eligible the pot carries over).
      *
      * Slots: the first call of each hour (block time; regressing time is the same hour) runs that
      * slot: it buys CS from the lowest asks inside the day's band (the band is rolled first, F13), no
@@ -6438,17 +6379,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * max(3, T of the current signer set) relayers stay Active; the flag clears when the measured
      * ratio is no longer below (or nothing was expected).
      *
-     * Rewards: each eligible relayer's share = floor6(pot / n): ownerShare (rounded down, the
-     * snapshot of the roll) and the rounding of the payees to csReturn, the rest to the payees
-     * attested for that epoch pro rata of their amounts (rounded down); without a list the whole
-     * share to csReturn. Credited to csClaimable. An owed part is never redistributed nor lost (fix
-     * round 1): a part that cannot get a claim slot goes to owed[wallet] (at most MAX_OWED wallets),
-     * retried first at every closeEpoch. A relayer is allocated in one piece, only when all its
-     * parts fit (claim slots, else owed entries) and the call's credit budget: otherwise the close
-     * stops there ("more") until claims are delivered. Only the pot's rounding is carried.
+     * Rewards (fix rounds 1-2): each eligible relayer's share = floor6(pot / n) goes to its pending
+     * entry, which keeps its own copy of the payee list of that epoch and the ownerShare of the roll
+     * (a later share of the same relayer is added to the entry it already has, paid with that
+     * list). closeEpoch pays pending entries in one piece each: ownerShare (rounded down) and the
+     * rounding of the payees to csReturn, the rest to the payees pro rata (rounded down); without a
+     * list the whole share to csReturn; parts summed per wallet. An entry that does not fit the
+     * claim and owed tables is skipped (kept) and the close goes on; unpaid shares are never merged
+     * or redistributed. A wallet's amount below MIN_DELIVERY, or one no claim slot takes, goes to
+     * owed[wallet] (at most MAX_OWED wallets), retried first at every closeEpoch. Only the pot's
+     * rounding is carried.
      *
-     * Storage (D24): counters as long arrays by slot, payee lists packed (PAYEE bytes each), owed
-     * packed (OWED bytes each, by key), the eligibility snapshot packed (Closing.REC).
+     * Storage (D24): counters as long arrays by slot, payee lists packed (PAYEE bytes each), pending
+     * entries packed (PE bytes + PAYEE bytes per payee), owed packed (OWED bytes each, by key).
      */
     static final class Rewards implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -6457,7 +6400,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         static final int EPOCH_SLOTS = 168;
         static final int MAX_SLOT_FILLS = 25;       // fills of one buyback slot (§8.4 step 3)
         static final int MAX_ALLOCATIONS = 100;     // reward credits per closeEpoch call (§5.11)
-        static final int MAX_PAYEES = 16;           // payees per relayer and epoch (D24 budget; spec: 100)
+        static final int MAX_PAYEES = 8;            // payees per relayer and epoch (D24 budget; spec: 100)
+        static final int MAX_PENDING = MAX_RELAYERS;   // relayers with a share not paid yet
+        static final int PE = 56;                   // pending: csReturn key32 ‖ share units ‖ ownerShare units ‖ epoch
         static final int MAX_OWED = 256;            // wallets with reward parts waiting for a claim slot
         static final int PAYEE = 40;                // key32 ‖ whole CS (long)
         static final int OWED = 40;                 // wallet key32 ‖ CS units
@@ -6479,9 +6424,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final long[] condDay = new long[MAX_RELAYERS];         // the last day whose conditions counted
         final long[] repDay = new long[MAX_RELAYERS];          // the last day whose report counted
         final TreeMap<Long, byte[]> lists = new TreeMap<>();   // relayer id -> epoch ‖ n × PAYEE
+        final TreeMap<Long, byte[]> pending = new TreeMap<>(); // relayer id -> PE head ‖ n × PAYEE
         byte[] owed = Recs.EMPTY;               // OWED records by wallet key
-        Closing closing;
         transient long touched;                 // slots whose participation flag the last roll changed
+        transient boolean more;                 // the last close stopped on its credit budget
+        private transient int displaceable;     // close call: claims below 0.001 a new entry may displace
+        private transient byte[] creditedKeys;  // close call: wallets credited (never displaced)
 
         void addFee(BigDecimal v) {
             buybackFund = buybackFund.add(v);
@@ -6489,7 +6437,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** CS held by the rewards (§10 I4): bought, carried, being allocated, owed. */
         BigDecimal csHeld() {
-            BigDecimal s = csBought.add(carry).add(closing == null ? Amt.ZERO : closing.left);
+            BigDecimal s = csBought.add(carry);
+            for (byte[] e : pending.values()) {
+                s = s.add(Ledger.amount(Recs.getLong(e, 32)));
+            }
             for (int off = 32; off < owed.length; off += OWED) {
                 s = s.add(Ledger.amount(Recs.getLong(owed, off)));
             }
@@ -6506,7 +6457,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return roll(now, reg, null);
         }
 
-        /** roll with the ownerShare of p for the close it opens (null: Params.initial's). */
+        /** roll with the ownerShare of p for the shares it adds (null: Params.initial's). */
         boolean roll(long now, Registry reg, Params p) {
             touched = 0L;
             if (epochStart == 0L) {
@@ -6520,7 +6471,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             long k = (now - epochStart) / EPOCH_MS;
             long ended = epochIndex;
-            byte[] elig = eligible(reg, epochStart);
+            List<Relayer> elig = eligible(reg, epochStart);
             participationRule(reg, k);
             for (int i = 0; i < done.length; i += 2) {
                 done[i + 1] = k == 1L ? done[i] : 0L;
@@ -6528,25 +6479,32 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 done[i] = 0L;
                 expected[i] = 0L;
             }
-            BigDecimal pot = csBought.add(carry).add(closing == null ? Amt.ZERO : closing.left);
+            BigDecimal pot = csBought.add(carry);       // pending shares never merge (fix round 2)
             csBought = Amt.ZERO;
             carry = Amt.ZERO;
-            closing = null;
-            int n = elig.length / Closing.REC;
+            // a relayer with a pending entry adds to it; a new entry only while MAX_PENDING allows
+            List<Relayer> paid = new ArrayList<>();
+            int free = MAX_PENDING - pending.size();
+            for (Relayer r : elig) {
+                if (pending.containsKey(r.id)) {
+                    paid.add(r);
+                } else if (free > 0) {
+                    paid.add(r);
+                    free--;
+                }
+            }
+            int n = paid.size();
             if (n > 0 && pot.signum() > 0) {
-                Closing c = new Closing();
-                c.epoch = ended;
-                c.pot = pot;
-                c.left = pot;
-                c.share = pot.divide(BigDecimal.valueOf(n), 6, RoundingMode.DOWN);
-                c.ownerShare = (p == null ? Params.initial() : p).ownerShare;
-                c.elig = elig;
-                closing = c;
-                dropLists(ended - 1);
+                BigDecimal share = pot.divide(BigDecimal.valueOf(n), 6, RoundingMode.DOWN);
+                BigDecimal os = (p == null ? Params.initial() : p).ownerShare;
+                for (Relayer r : paid) {
+                    addPending(r, share, ended, os);
+                }
+                carry = pot.subtract(share.multiply(BigDecimal.valueOf(n)));
             } else {
                 carry = pot;
-                dropLists(ended);
             }
+            dropLists(ended);                           // copied into the pending entries
             epochStart += k * EPOCH_MS;
             epochIndex += k;
             newFund();
@@ -6559,12 +6517,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /** Active for the whole epoch (from start on) with done ≥ 80 % of expected; by relayer id. */
-        private byte[] eligible(Registry reg, long start) {
-            byte[] out = new byte[MAX_RELAYERS * Closing.REC];
-            int n = 0;
+        private List<Relayer> eligible(Registry reg, long start) {
+            List<Relayer> out = new ArrayList<>();
             for (Relayer r : reg.relayers.values()) {
-                if (r.slot < 0 || r.status != RS_ACTIVE || Math.max(r.activatedAt, r.activeSince) > start
-                        || n >= MAX_RELAYERS) {
+                if (r.slot < 0 || r.status != RS_ACTIVE || Math.max(r.activatedAt, r.activeSince) > start) {
                     continue;
                 }
                 long d = done[2 * r.slot];
@@ -6572,11 +6528,32 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 if (e > 0L && 5L * d < 4L * e) {
                     continue;
                 }
-                Recs.putLong(out, n * Closing.REC, r.id);
-                System.arraycopy(Addr.key(r.csReturn), 0, out, n * Closing.REC + 8, 32);
-                n++;
+                out.add(r);
             }
-            return Arrays.copyOf(out, n * Closing.REC);
+            return out;
+        }
+
+        /**
+         * Adds share to r's pending entry; a new entry copies r's csReturn, the ownerShare of the
+         * roll and r's accepted payee list of epoch (none: the whole share to csReturn).
+         */
+        private void addPending(Relayer r, BigDecimal share, long epoch, BigDecimal ownerShare) {
+            byte[] e = pending.get(r.id);
+            if (e != null) {
+                Recs.putLong(e, 32, Recs.getLong(e, 32) + Ledger.units(share));
+                return;
+            }
+            byte[] l = list(r.id, epoch);
+            int m = l == null ? 0 : (l.length - 8) / PAYEE;
+            e = new byte[PE + m * PAYEE];
+            System.arraycopy(Addr.key(r.csReturn), 0, e, 0, 32);
+            Recs.putLong(e, 32, Ledger.units(share));
+            Recs.putLong(e, 40, Ledger.units(ownerShare));
+            Recs.putLong(e, 48, epoch);
+            if (m > 0) {
+                System.arraycopy(l, 8, e, PE, m * PAYEE);
+            }
+            pending.put(r.id, e);
         }
 
         /**
@@ -6826,74 +6803,85 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         // ---- close -----------------------------------------------------------------------------
 
         boolean closePending() {
-            return closing != null;
+            return !pending.isEmpty();
+        }
+
+        /** The share pending for a relayer (0 when none). */
+        BigDecimal pendingOf(long relayerId) {
+            byte[] e = pending.get(relayerId);
+            return e == null ? Amt.ZERO : Ledger.amount(Recs.getLong(e, 32));
         }
 
         /**
-         * closeEpoch (§8.4 step 5, Decision 26): retries the owed parts, then allocates the open
-         * close relayer by relayer, at most budget credits in all (a zero part costs nothing).
-         * Stops before a relayer whose parts do not fit the budget left or the claim and owed
-         * tables (it resumes at a later call). Returns the credits made. Never throws for a full
-         * claim table (see the class comment).
+         * closeEpoch (§8.4 step 5, Decision 26): retries the owed amounts, then pays the pending
+         * entries by relayer id, each in one piece, at most budget credits in all (one per wallet
+         * paid). An entry that does not fit the claim and owed tables is skipped and kept (fix round
+         * 2); more = the budget ran out with entries not visited. Returns the credits made. The
+         * displaceable claims are counted once per call (no per-claim encoding). Never throws.
          */
         int close(int budget, CsBook cs) {
+            displaceable = cs.undeliverableCount();
+            creditedKeys = Recs.EMPTY;
+            more = false;
             int used = retryOwed(budget, cs);
-            while (closing != null) {
-                int i = closing.nextOpen();
-                if (i < 0) {
-                    finish();
+            for (Long id : new ArrayList<>(pending.keySet())) {
+                if (used >= budget) {
+                    more = true;
                     break;
                 }
-                int n = allocate(i, cs, budget - used);
-                if (n < 0) {
+                int n = allocate(pending.get(id), cs, budget - used);
+                if (n == NO_ROOM) {
+                    more = true;
                     break;
                 }
-                used += n;
+                if (n >= 0) {
+                    used += n;
+                    pending.remove(id);
+                }
             }
             return used;
         }
 
-        /**
-         * Before relayerId's list for a later epoch replaces the one the open close still needs
-         * (attest payees): allocates that relayer's share now. False when it cannot (claim and owed
-         * tables full): the caller refuses the list (`limit`) and nothing changes.
-         */
-        boolean settleBeforeList(long relayerId, CsBook cs) {
-            if (closing == null) {
-                return true;
-            }
-            int i = closing.open(relayerId);
-            if (i < 0 || list(relayerId, closing.epoch) == null) {
-                return true;            // nothing pending, or no list of the close's epoch to keep
-            }
-            if (allocate(i, cs, MAX_ALLOCATIONS) < 0) {
-                return false;
-            }
-            if (closing.nextOpen() < 0) {
-                finish();
-            }
-            return true;
+        static final int NO_ROOM = -2;
+
+        /** A new claim entry can be made now (a free slot or a displaceable claim of this call's pool). */
+        private boolean newEntry(CsBook cs) {
+            return cs.claimableCount() < MAX_CLAIMABLE || displaceable > 0;
         }
 
         /**
-         * Retries the owed parts, charging the budget only for credits made (fix round 1b): a
-         * wallet with a claim entry is always credited; one without when CsBook.canCredit allows a
-         * new entry (a free slot or a displaceable claim below 0.001, fix round 1c); after the first
-         * refusal no new entry is tried in this call. Failed retries cost nothing, so a full owed
-         * table of wallets that cannot be paid never starves the close.
+         * Credits amt (≥ MIN_DELIVERY) to w, keeping the pool count: a claim below 0.001 of w
+         * leaves the pool when it grows; a new entry in a full table displaces one claim below
+         * 0.001 of a wallet not credited in this call (CsBook.credit with an exclusion set).
+         */
+        private void creditWallet(CsBook cs, String w, BigDecimal amt) {
+            BigDecimal had = cs.claimableOf(w);
+            if (had.signum() > 0 && had.compareTo(MIN_DELIVERY) < 0) {
+                displaceable--;
+            } else if (had.signum() == 0 && cs.claimableCount() >= MAX_CLAIMABLE) {
+                displaceable--;
+            }
+            byte[] k = Addr.key(w);
+            cs.credit(w, amt, creditedKeys);
+            int i = Recs.find(creditedKeys, 32, k, 32);
+            if (i < 0) {
+                creditedKeys = Recs.insert(creditedKeys, 32, -i - 1, k);
+            }
+        }
+
+        /**
+         * Retries the owed amounts of at least MIN_DELIVERY (smaller ones stay owed), charging the
+         * budget only for credits made: a wallet with a claim entry, or a new entry while the pool
+         * allows one. Failed retries cost nothing, so owed wallets that cannot be paid never
+         * starve the close.
          */
         private int retryOwed(int budget, CsBook cs) {
             int used = 0;
-            boolean full = false;
             for (int i = 0; i < owed.length / OWED && used < budget; ) {
+                BigDecimal amt = Ledger.amount(Recs.getLong(owed, i * OWED + 32));
                 String w = Base58.encode(Recs.slice(owed, i * OWED, 32));
-                boolean ok = cs.claimableOf(w).signum() > 0;
-                if (!ok && !full) {
-                    ok = cs.canCredit(w);
-                    full = !ok;
-                }
-                if (ok) {
-                    cs.credit(w, Ledger.amount(Recs.getLong(owed, i * OWED + 32)));
+                if (amt.compareTo(MIN_DELIVERY) >= 0 && (cs.claimableOf(w).signum() > 0 || newEntry(cs))) {
+                    creditWallet(cs, w, amt);
                     owed = Recs.remove(owed, OWED, i);
                     used++;
                 } else {
@@ -6904,27 +6892,25 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * Allocates elig entry i in one piece: its parts (split once, with the close's ownerShare),
-         * summed per wallet. Planned before any change (fix rounds 1b, 1c): a wallet with a claim
-         * entry is credited; one without takes a new claim entry while the plan has new entries
-         * left (free slots plus the displaceable claims below 0.001 of other wallets, as CsBook.credit
-         * displaces them), otherwise its existing owed entry or a new one within MAX_OWED. Applied
-         * with the existing claims first, so a displacement never removes a claim the plan counts on.
-         * -1 with nothing changed when the wallets to pay exceed room credits or the owed table
-         * cannot take the plan; else the credits made (one per wallet paid).
+         * Pays pending entry e in one piece, planned before any change: its parts (split with the
+         * entry's ownerShare) summed per wallet; an amount below MIN_DELIVERY goes to owed; a wallet
+         * with a claim entry is credited; one without takes a new entry while the pool allows
+         * (free slots plus displaceable claims, less the plan's own small claims it tops up),
+         * otherwise owed (its entry, or a new one within MAX_OWED). Existing claims are credited
+         * first. NO_ROOM when the wallets exceed room credits, -1 (nothing changed) when the owed
+         * table cannot take the plan, else the credits made.
          */
-        private int allocate(int i, CsBook cs, int room) {
-            Closing c = closing;
-            long id = c.relayerId(i);
-            byte[] list = list(id, c.epoch);
-            BigDecimal[] parts = split(c.share, list, c.ownerShare);
+        private int allocate(byte[] e, CsBook cs, int room) {
+            int m = (e.length - PE) / PAYEE;
+            BigDecimal[] parts = split(Ledger.amount(Recs.getLong(e, 32)), e, PE, m,
+                    Ledger.amount(Recs.getLong(e, 40)));
             TreeMap<String, BigDecimal> pay = new TreeMap<>();
-            java.util.List<String> order = new ArrayList<>();      // wallets in part order (determinism)
+            List<String> order = new ArrayList<>();
             for (int j = 0; j < parts.length; j++) {
                 if (parts[j].signum() == 0) {
                     continue;
                 }
-                String w = j == 0 ? c.csReturn(i) : Base58.encode(Recs.slice(list, 8 + (j - 1) * PAYEE, 32));
+                String w = Base58.encode(Recs.slice(e, j == 0 ? 0 : PE + (j - 1) * PAYEE, 32));
                 BigDecimal prev = pay.get(w);
                 if (prev == null) {
                     order.add(w);
@@ -6932,24 +6918,30 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 pay.put(w, prev == null ? parts[j] : prev.add(parts[j]));
             }
             if (order.size() > room) {
-                return -1;
+                return NO_ROOM;
             }
-            TreeSet<String> plan = new TreeSet<>(order);
-            long newEntries = MAX_CLAIMABLE - cs.claimableCount() + cs.undeliverableExcept(plan);
-            int freeOwed = MAX_OWED - owedCount();
-            java.util.List<String> existing = new ArrayList<>();
-            java.util.List<String> fresh = new ArrayList<>();
-            java.util.List<String> toOwed = new ArrayList<>();
+            long pool = MAX_CLAIMABLE - cs.claimableCount() + displaceable;
             for (String w : order) {
-                if (cs.claimableOf(w).signum() > 0) {
+                BigDecimal had = cs.claimableOf(w);
+                if (had.signum() > 0 && had.compareTo(MIN_DELIVERY) < 0 && pay.get(w).compareTo(MIN_DELIVERY) >= 0) {
+                    pool--;                             // topped up: no longer displaceable
+                }
+            }
+            int freeOwed = MAX_OWED - owedCount();
+            List<String> existing = new ArrayList<>();
+            List<String> fresh = new ArrayList<>();
+            List<String> toOwed = new ArrayList<>();
+            for (String w : order) {
+                BigDecimal amt = pay.get(w);
+                if (amt.compareTo(MIN_DELIVERY) >= 0 && cs.claimableOf(w).signum() > 0) {
                     existing.add(w);
-                } else if (newEntries > 0) {
+                } else if (amt.compareTo(MIN_DELIVERY) >= 0 && pool > 0) {
                     fresh.add(w);
-                    newEntries--;
+                    pool--;
                 } else {
                     if (owedIndex(Addr.key(w)) < 0) {
                         if (freeOwed == 0) {
-                            return -1;                      // the owed table cannot take it: no change
+                            return -1;                  // the owed table cannot take it: no change
                         }
                         freeOwed--;
                     }
@@ -6957,16 +6949,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             for (String w : existing) {
-                cs.credit(w, pay.get(w));
+                creditWallet(cs, w, pay.get(w));
             }
             for (String w : fresh) {
-                cs.credit(w, pay.get(w));
+                creditWallet(cs, w, pay.get(w));
             }
             for (String w : toOwed) {
                 addOwed(Addr.key(w), pay.get(w));
             }
-            c.left = c.left.subtract(c.share);
-            c.done |= 1L << i;
             return order.size();
         }
 
@@ -6976,7 +6966,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * list (or an empty one) the whole share to csReturn. The parts add up to share.
          */
         static BigDecimal[] split(BigDecimal share, byte[] list, BigDecimal ownerShare) {
-            int m = list == null ? 0 : (list.length - 8) / PAYEE;
+            return split(share, list, 8, list == null ? 0 : (list.length - 8) / PAYEE, ownerShare);
+        }
+
+        /** split over m payee records at off in a. */
+        static BigDecimal[] split(BigDecimal share, byte[] a, int off, int m, BigDecimal ownerShare) {
+            byte[] list = a;
             BigDecimal[] out = new BigDecimal[m + 1];
             if (m == 0) {
                 out[0] = share;
@@ -6986,23 +6981,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             BigDecimal rest = share.subtract(owner);
             long sum = 0L;
             for (int j = 0; j < m; j++) {
-                sum += Recs.getLong(list, 8 + j * PAYEE + 32);
+                sum += Recs.getLong(list, off + j * PAYEE + 32);
             }
             BigDecimal total = BigDecimal.valueOf(sum);
             BigDecimal paid = Amt.ZERO;
             for (int j = 0; j < m; j++) {
-                out[j + 1] = rest.multiply(BigDecimal.valueOf(Recs.getLong(list, 8 + j * PAYEE + 32)))
+                out[j + 1] = rest.multiply(BigDecimal.valueOf(Recs.getLong(list, off + j * PAYEE + 32)))
                         .divide(total, 6, RoundingMode.DOWN);
                 paid = paid.add(out[j + 1]);
             }
             out[0] = share.subtract(paid);
             return out;
-        }
-
-        private void finish() {
-            carry = carry.add(closing.left);    // the pot's rounding only: every share was allocated
-            dropLists(closing.epoch);
-            closing = null;
         }
 
         private int owedIndex(byte[] k) {
@@ -7042,6 +7031,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 ps.append(i == 0 ? "" : ",").append(Json.obj().put("wallet", Base58.encode(Recs.slice(owed, i * OWED, 32)))
                         .put("amount", Ledger.amount(Recs.getLong(owed, i * OWED + 32))).end());
             }
+            StringBuilder pe = new StringBuilder("[");
+            for (Map.Entry<Long, byte[]> en : pending.entrySet()) {
+                byte[] e = en.getValue();
+                pe.append(pe.length() == 1 ? "" : ",").append(Json.obj().put("relayerId", en.getKey())
+                        .put("csReturn", Base58.encode(Recs.slice(e, 0, 32)))
+                        .put("share", Ledger.amount(Recs.getLong(e, 32)))
+                        .put("ownerShare", Ledger.amount(Recs.getLong(e, 40))).put("epoch", Recs.getLong(e, 48))
+                        .put("payees", (e.length - PE) / PAYEE).end());
+            }
             StringBuilder ls = new StringBuilder("[");
             for (Map.Entry<Long, byte[]> e : lists.entrySet()) {
                 ls.append(ls.length() == 1 ? "" : ",").append(Json.obj().put("relayerId", e.getKey())
@@ -7052,7 +7050,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     .put("buybackFund", buybackFund).put("epochFund", epochFund).put("sliceBudget", sliceBudget)
                     .put("slotCs", slotCs).put("slotSpent", slotSpent).put("csBought", csBought).put("carry", carry)
                     .put("rollDue", epochStart != 0L && now >= epochStart + EPOCH_MS)
-                    .raw("closing", closing == null ? "null" : closing.json()).raw("owed", ps.append(']').toString())
+                    .raw("pending", pe.append(']').toString()).raw("owed", ps.append(']').toString())
                     .raw("payees", ls.append(']').toString()).end();
         }
     }
@@ -8258,16 +8256,53 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * on the now closed bid.
      */
     private void payEvicted(Book.Placed p) {
+        boolean emitted = false;
         if (p.evicted != null) {
             if (p.evicted.ask) {
-                csBook.credit(p.evicted.owner, p.evicted.remaining);
+                emitted = returnCs(p.evicted.owner, p.evicted.remaining, true);
             } else if (p.evicted.remaining.signum() > 0) {
                 ledger.settle(p.evicted.owner, p.evicted.remaining);
             }
         }
         if (p.evictedClosed != null) {
-            csBook.credit(p.evictedClosed.owner, p.evictedClosed.filledCs);
+            returnCs(p.evictedClosed.owner, p.evictedClosed.filledCs, !emitted);
         }
+    }
+
+    /** True when returnCs(wallet, cs, …) delivers directly: below 1 CS for a wallet without a claim. */
+    private boolean direct(String wallet, BigDecimal cs) {
+        return cs.signum() > 0 && cs.compareTo(BigDecimal.ONE) < 0 && csBook.claimableOf(wallet).signum() == 0;
+    }
+
+    /**
+     * Task 15 fix round 2: the CS a user-trade path returns to a wallet (claimOrder, cancelBid,
+     * cancelAsk, an evicted ask's remainder, an evicted closed bid's fills). Below 1 CS for a wallet
+     * without a claim entry no claim is opened: e = Amt.emittable(cs) is emitted to the wallet's
+     * return address when e ≥ MIN_DELIVERY (the rest to the CS dust), else all of it goes to the CS
+     * dust (§10 I4 exact). emitFree false (the call's one emitted transfer is used already; only
+     * the second eviction of one placement): a deliverable amount becomes a claim instead (the
+     * book checked the slot). Otherwise a claim (the caller checked the slot). True when it emitted.
+     */
+    private boolean returnCs(String wallet, BigDecimal cs, boolean emitFree) {
+        if (cs.signum() == 0) {
+            return false;
+        }
+        if (!direct(wallet, cs)) {
+            csBook.credit(wallet, cs);
+            return false;
+        }
+        BigDecimal e = Amt.emittable(cs);
+        if (e.compareTo(MIN_DELIVERY) < 0) {
+            csBook.dust = csBook.dust.add(cs);
+            return false;
+        }
+        if (!emitFree) {
+            csBook.credit(wallet, cs);
+            return false;
+        }
+        csBook.dust = csBook.dust.add(cs.subtract(e));
+        emit(csBook.returnOf(wallet), e);
+        return true;
     }
 
     /** A bid of csUsdcAmount csUSDC at price (§5.4): escrowed from the caller's balance. Returns the order id. */
@@ -8293,25 +8328,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public void cancelAsk(long id) {
         begin(M_CANCEL_ORDER);
         Order own = book.owned(id, initiator, true);
-        // Task 15 fix round 1: a remainder below 1 CS of a maker without a claim entry opens no claim
-        // (that would make filling the claim table cheap): it is emitted to the maker's return address
-        // in this call (≥ MIN_DELIVERY; the double rounding, L1, goes to the CS dust) or, below 0.001,
-        // goes to the CS dust (§10 I4 exact). Otherwise the normal path: a claim (a free slot needed).
-        boolean direct = own.remaining.compareTo(BigDecimal.ONE) < 0
-                && csBook.claimableOf(initiator).signum() == 0;
-        if (!direct) {
+        if (!direct(initiator, own.remaining)) {
             csBook.checkCredit(initiator);
         }
         Order o = book.cancel(id, initiator, true);
-        if (!direct) {
-            csBook.credit(initiator, o.remaining);
-            return;
-        }
-        BigDecimal e = o.remaining.compareTo(MIN_DELIVERY) < 0 ? Amt.ZERO : Amt.emittable(o.remaining);
-        csBook.dust = csBook.dust.add(o.remaining.subtract(e));
-        if (e.signum() > 0) {
-            emit(csBook.returnOf(initiator), e);
-        }
+        returnCs(initiator, o.remaining, true);    // below 1 CS without a claim: emitted or dust
     }
 
     /**
@@ -8321,14 +8342,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public void cancelBid(long id) {
         begin(M_CANCEL_ORDER);
         Order o = book.owned(id, initiator, false);
-        if (o.filledCs.signum() > 0) {
+        if (o.filledCs.signum() > 0 && !direct(initiator, o.filledCs)) {
             csBook.checkCredit(initiator);
         }
         book.cancel(id, initiator, false);
         if (o.remaining.signum() > 0) {
             ledger.settle(initiator, o.remaining);
         }
-        csBook.credit(initiator, o.filledCs);
+        returnCs(initiator, o.filledCs, true);    // below 1 CS without a claim: emitted or dust
     }
 
     /**
@@ -8337,10 +8358,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      */
     public BigDecimal claimOrder(long id) {
         begin(M_CLAIM_ORDER);
-        book.owned(id, initiator, false);
-        csBook.checkCredit(initiator);
+        Order own = book.owned(id, initiator, false);
+        if (!direct(initiator, own.filledCs)) {
+            csBook.checkCredit(initiator);
+        }
         BigDecimal cs = book.claimFills(id, initiator);
-        csBook.credit(initiator, cs);
+        returnCs(initiator, cs, true);              // below 1 CS without a claim: emitted or dust
         return cs;
     }
 
@@ -9010,10 +9033,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * (`time`), chunk = relayerId, a relayer holding a slot (`mismatch`); the list as
      * Rewards.parsePayees (whole CS, by amount descending then key, at most MAX_PAYEES). An exact
      * payload: accepted at T active relayers (one accepted list per relayer and epoch); the
-     * accepted list is the relayer's payees at the close of this epoch. When the open close of the
-     * previous epoch still has to pay that relayer with its previous list, the acceptance first
-     * allocates that share (Rewards.settleBeforeList); if the claim and owed tables cannot take it,
-     * the acceptance is refused (`limit`, nothing recorded) until claims are delivered.
+     * accepted list is the relayer's payees for this epoch's share (the roll copies it into the
+     * relayer's pending entry, so a list never waits for a pending share; fix round 2).
      */
     private String attestPayees(Relayer me, long period, String payload) {
         if (period != rewards.epochIndex) {
@@ -9046,10 +9067,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         if (other || !acceptedPositive(mask, -1)) {
             return "pending " + Long.bitCount(mask & counted);
-        }
-        if (!rewards.settleBeforeList(id, csBook)) {
-            throw err("limit", "the open close cannot allocate relayer " + id
-                    + "'s previous share yet (claim and owed tables full): deliverCs frees claims");
         }
         t.states[i] = Tally.DONE;
         rewards.acceptPayees(id, period, list);
@@ -9506,13 +9523,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /**
      * closeEpoch() (§5.4, anyone; Normal, also paused or blocked): allocates the CS bought in the
      * ended epoch (§8.4 steps 5 and 7), at most 100 credits per call, after retrying the owed parts of
-     * rewards no claim slot could take. Returns "done" (nothing left to allocate) or "more"
-     * (call again; Decision 26). Never fails for a full claim table (Rewards).
+     * rewards no claim slot could take. Returns "more" when the credit budget ran out before every
+     * pending share was visited (call again; Decision 26), else "done" (shares that did not fit
+     * the claim and owed tables stay pending for a later call). Never fails for a full claim table.
      */
     public String closeEpoch() {
         begin(M_CLOSE_EPOCH);
         rewards.close(Rewards.MAX_ALLOCATIONS, csBook);
-        return rewards.closePending() ? "more" : "done";
+        return rewards.more ? "more" : "done";
     }
 
     /** The epoch, the fund, the slot, the open close, the owed parts and the payee lists (README); stored values. */

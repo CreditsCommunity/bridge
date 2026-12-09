@@ -223,7 +223,7 @@ def test_close_epoch_rewards_161(bridge, clock, alice, bob, carol):
     participate(bridge, clock)                                  # roll (nothing bought in epoch 0) + slot 1
     assert bridge.ok(alice, "closeEpoch") == "done"            # nothing to allocate
     e = epoch(bridge)
-    assert e["closing"] is None and e["epochIndex"] == 1
+    assert e["pending"] == [] and e["epochIndex"] == 1
     for r in bridge.getj("getRelayers"):
         assert r["status"] == "Active" and r["inactiveReasons"] == 0
         assert r["participation"]["done"] == r["participation"]["expected"] > 0
@@ -284,13 +284,14 @@ def test_payees_during_open_close_and_inactivity(ex, bytecode, recorder, clock, 
     assert rec["status"] == "Inactive" and rec["inactiveReasons"] == 1   # participation (IR 1)
     assert rec["inactiveSince"] == clock.now
     e = epoch(bridge)
-    assert e["closing"] is not None and len(e["closing"]["eligible"]) == 3
-    assert e["closing"]["ownerShare"] == "0.20"
+    assert [p["relayerId"] for p in e["pending"]] == [r.id for r in active]
+    assert {p["ownerShare"] for p in e["pending"]} == {"0.200000"}
+    assert bridge.getj("getState")["epochCloseDue"] is True
     payload = f"{bridge.rels[0].id}|{b58(key('payee1'))}:3"
     assert attest(bridge, bridge.rels[0], 2, "payees", payload) == "pending 1"   # while the close is open
     assert attest(bridge, bridge.rels[1], 2, "payees", payload) == "accepted"
     assert bridge.ok(alice, "closeEpoch") == "done"
-    share = Decimal(e["closing"]["share"])
+    share = Decimal(e["pending"][0]["share"])
     for rel in active:
         assert claimable(bridge, rel.csreturn) == share
     assert claimable(bridge, r4.csreturn) == 0
@@ -343,4 +344,29 @@ def test_trade_claims_need_one_cs(bridge, clock, alice, bob, carol):
     assert not r["ok"] and bm.error_message(r["error"]).startswith("amount: a new CS claim"), r
     assert bridge.pay(erin, "6", "sell|0")["ok"]                 # 1 CS unsold: allowed
     assert claimable(bridge, erin) == 1
+    bridge.accounts()
+
+
+def test_bid_fills_below_one_cs_delivered(bridge, clock, alice, bob, carol):
+    """Fix round 2: claimOrder and cancelBid never open a claim below 1 CS for a wallet without one:
+    the CS are emitted to it in the same call (one transfer); 1 CS or more opens a claim."""
+    mint_all(bridge, 0, alice, "100")                           # empty book: no conversion
+    erin, dave = key("erin3"), key("dave3")
+    for w in (erin, carol, dave):
+        bridge.ok(alice, "transfer", S(b58(w)), D("1"))
+    bid = int(bridge.ok(alice, "placeBid", D("0.10"), D("0.02")))     # 5 CS
+    assert bridge.pay(erin, "2", "sell|0")["ok"]
+    assert bridge.pay(erin, "0.5", "sell|0")["ok"]
+    r = bridge.call(alice, "claimOrder", L(bid))                # 2.5 CS ≥ 1: a claim
+    assert r["ok"] and r["emitted"] == [] and claimable(bridge, alice) == Decimal("2.5"), r
+    bid2 = int(bridge.ok(carol, "placeBid", D("0.10"), D("0.02")))
+    assert bridge.pay(erin, "3.5", "sell|0")["ok"]            # Alice's 2.5 left, then 1 CS of Carol's
+    r = bridge.call(carol, "claimOrder", L(bid2))               # 1 CS: a claim
+    assert r["ok"] and r["emitted"] == [] and claimable(bridge, carol) == 1, r
+    bid3 = int(bridge.ok(dave, "placeBid", D("0.10"), D("0.02")))
+    assert bridge.pay(erin, "4.5", "sell|0")["ok"]            # Carol's 4 left, then 0.5 into Dave's
+    r = bridge.call(dave, "cancelBid", L(bid3))                 # 0.5 CS, no claim: emitted, csUSDC refunded
+    assert r["ok"] and len(r["emitted"]) == 1 and r["emitted"][0][1] == b58(dave), r
+    assert abs(emitted_cs(r) - Decimal("0.5")) < Decimal("0.000001")
+    assert claimable(bridge, dave) == 0
     bridge.accounts()

@@ -96,12 +96,13 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
 | Band: the current day and 7 complete days of volumes, all large (Task 13) | 2,631 |
-| Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (16) entries 43,169, 256 owed wallets 10,267, an open close of 64 relayers 3,131, the participation counters of 64 slots 3,180 | 60,081 |
+| Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (8) entries 22,689, 64 pending shares with their own lists 25,761, 256 owed wallets 10,267, the participation counters of 64 slots 3,180 | 62,377 |
 | Life, Params (with the band and conversion parameters of Task 13 and `ownerShare`), PauseState (64 pausers, an 80-character reason; Task 14) | 5,025 |
-| **Total** (budget 1,638,400) | **1,594,427** |
+| **Total** (budget 1,638,400) | **1,596,723** |
 
-A balance costs 40 bytes; 43,973 bytes are left for Tasks 16–18. The payee bound of Task 15 is the
-lever: each payee per relayer costs 64 × 40 = 2,560 bytes. The holder slots the order book
+A balance costs 40 bytes; 41,677 bytes are left for Tasks 16–18. The payee bound of Task 15 is the
+lever: each payee per relayer costs 2 × 64 × 40 = 5,120 bytes (the current list and the pending
+entry's copy). The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
 `MAX_HOLDERS` entries is already their worst case.
 
@@ -134,10 +135,13 @@ retried at every `closeEpoch` (see "Buyback slots, epochs and rewards"). A **new
 by a user trade (`buy`, the unsold CS of a `sell`) needs at least 1 CS (`amount`; a `sell` is then
 refunded by the node), so filling the table that way costs at least 1,024 CS; adding to an existing
 claim is not limited, and bond, reward, eviction and conversion claims are unaffected (Task 15 fix
-round 1). `cancelAsk` of a maker **without** a claim entry and a remainder below 1 CS opens no claim:
-the remainder is emitted to the maker's return address in the same call (the one emitted transfer;
-L1 rounding of the double to the CS dust), or, below 0.001 CS, goes to the CS dust (§10 I4 exact). A
-remainder of 1 CS or more, or a maker who already holds a claim, takes the normal path (a claim; a
+round 1). The other user-trade paths that return CS (`cancelAsk`, `cancelBid` and `claimOrder` of the
+CS filled into a bid, and an order eviction's evicted ask and closed bid) open **no claim below 1 CS
+for a wallet without one** (fix round 2): `e = emittable(cs)` is emitted to the wallet's return
+address in the same call when `e ≥ 0.001` (the L1 double rounding to the CS dust), otherwise all of it
+goes to the CS dust (§10 I4 exact). A call emits at most one transfer: when one placement evicts both
+an ask and a closed bid that would both be emitted, the second becomes a claim (the book has checked
+its slot). 1 CS or more, or a wallet that already holds a claim, takes the normal path (a claim; a
 free claim slot needed).
 
 **Withdrawal proofs.** A withdrawal id is proven leaf (its claim hash) → bucket root (`DEPTH` = 8
@@ -281,7 +285,7 @@ the order shown; amounts are strings.
 | `getApplication(id)` | `{"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
 | `getReserve(relayerId)` | `{"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}`: the slash reserve of a slashed relayer whose record is kept (`appealHash` `""` = no appeal; `proverProposal` the automatic pay-prover proposal was created), or `""` |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","rewards","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `fund` the buyback fund; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; `rewards` (Task 15): CS the slots bought and not yet credited (the epoch's, the open close, the carry, the owed parts); claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
-| `getEpoch()` | `{"epochIndex","epochStart","epochEnd","lastSlot","buybackFund","epochFund","sliceBudget","slotCs","slotSpent","csBought","carry","rollDue","closing","owed","payees"}` as stored (Task 15; the next state-changing call rolls when `rollDue`): `slotCs`/`slotSpent` what the last slot bought and paid; `csBought` the CS bought in the current epoch; `carry` CS for the next epoch's pot; `closing` `null` or `{"epoch","pot","share","left","ownerShare","eligible":[relayer ids],"open":[relayer ids not yet allocated]}`; `owed` `[{"wallet","amount"}]` (reward parts waiting for a claim slot); `payees` `[{"relayerId","epoch","count"}]` (accepted lists) |
+| `getEpoch()` | `{"epochIndex","epochStart","epochEnd","lastSlot","buybackFund","epochFund","sliceBudget","slotCs","slotSpent","csBought","carry","rollDue","pending","owed","payees"}` as stored (Task 15; the next state-changing call rolls when `rollDue`): `slotCs`/`slotSpent` what the last slot bought and paid; `csBought` the CS bought in the current epoch; `carry` CS for the next epoch's pot; `pending` `[{"relayerId","csReturn","share","ownerShare","epoch","payees"}]` (shares not paid yet, with the epoch of their payee list and its length); `owed` `[{"wallet","amount"}]` (reward parts waiting for a claim slot); `payees` `[{"relayerId","epoch","count"}]` (accepted lists) |
 | `getAsks(count)`, `getBids(count)` | `[{"id","side","owner","price","remaining","filledCs","at"}]`: open orders best first (asks lowest price, bids highest, then id), at most `count` (≤ 100); a closed bid (remaining 0, CS to collect) is not listed |
 | `getOrder(id)` | `{"id","side":"ask\|bid","owner","price","remaining","filledCs","at"}` (`remaining` CS for an ask, csUSDC for a bid; `filledCs` 0 for an ask), also a closed bid, or `""` |
 | `getMarket()` | `{"refPrice","floor","ceil","refDay","idleDays","lastPrice","vwap7"}`: the daily band rolled to the current UTC day as the next call would (without changing the state); `floor`/`ceil` as the book uses them (clamped to [0, 10⁶]); `refDay` the UTC day index the reference applies to (-1 and all prices 0 before the link); `idleDays` consecutive days without a qualifying fill; `lastPrice` the last fill; `vwap7` the VWAP of all fills of the 7 complete days before `refDay` (0 without volume). `lastPrice` and `vwap7` are display values that include self-fills and small fills: clients must not use them as defaults for `maxCsPrice` (use `refPrice`/`ceil`) |
@@ -345,8 +349,8 @@ the order shown; amounts are strings.
 - **Taker CS**: the CS bought by `buy` and the unsold CS of `sell` go to the caller's `csClaimable`;
   the caller's slot is checked before any change (`limit`; a `sell` then throws and the node returns
   the CS). `cancelAsk` checks the slot the same way. A new claim entry from `buy` or the unsold CS
-  of `sell` needs ≥ 1 CS (`amount`, Task 15 fix round 1); a `cancelAsk` remainder below 1 CS of a
-  maker without a claim is emitted directly instead (see "Full claimable table").
+  of `sell` needs ≥ 1 CS (`amount`, Task 15 fix round 1); below 1 CS without a claim, `cancelAsk`,
+  `cancelBid`, `claimOrder` and evictions emit the CS directly instead (see "Full claimable table").
 - Self-fills (taker = maker) are allowed; each `Fill` carries `self`, and they never count as
   qualifying fills for the band (D17).
 
@@ -619,41 +623,45 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
 - **Eligibility** (§8.4 step 5, Decision 18), snapshot at the roll: `Active` for the whole epoch
   (`activeSince`, the start of its current Active run, at or before the epoch start) and done ≥
   80 % of expected (nothing expected counts as 100 %).
-- **Close.** The roll opens the close of the CS bought in the ended epoch plus `carry` plus the
-  shares an unfinished close had not allocated yet (a late close merges into the newer pot with the
-  newer eligibility, Decision 18; allocated or owed parts never merge); with nobody eligible
-  everything carries over. Each eligible relayer gets `share = floor6(pot / n)`: `ownerShare`
-  (20 %, **snapshot at the roll**: a later `Params` change does not touch an open close; rounded
-  down) and the rounding of the payees to its `csReturn`, the rest to the payees accepted for that
-  epoch, pro rata of their amounts (rounded down); without an accepted list (§5.8: not reached `T`
-  by the close) the whole share to `csReturn`. Credited to `csClaimable`. A relayer is allocated
-  **in one piece** (its parts computed once). `closeEpoch()` (anyone; Normal, also paused or
-  blocked) makes at most **100 credits per call** (so 5 relayers with 16 payees) and returns `done`
-  or `more` (call again); `done` also when there is nothing to close. Only the pot's rounding
-  remainder joins `carry`.
-- **An owed part is never redistributed nor lost, and never fails a call** (ruling b, fix round 1):
-  a part (csReturn or payee) that cannot get a claim slot is kept as **owed** to its wallet
-  (`getEpoch` `owed`, at most `MAX_OWED` = 256 wallets, enforced, part of `rewards` in
-  `getAccounts`), retried first at every `closeEpoch`; a retry is charged to the 100 credits only
-  when it credits (a wallet with a claim entry, or a new entry `canCredit` allows), so owed wallets
-  that cannot be paid never starve the close. A relayer is allocated only when all its parts fit,
-  planned before any change with its parts summed per wallet (one credit per wallet): a wallet
-  without a claim entry takes a new claim entry while the plan has some left (free slots plus the
-  claims below 0.001 CS of other wallets, which `CsBook.credit` displaces to the CS dust, as for any
-  credit), else its owed entry, else a new owed entry within `MAX_OWED`; existing claims are credited
-  first. Otherwise the close stops before that relayer (`more`) and resumes once claims are
-  delivered (`deliverCs`, anyone). A table full of sub-0.001 claims therefore never stalls a close.
-  Meanwhile: slots keep buying (into the new epoch), payee lists are accepted (below), and the next
-  roll merges only the shares not allocated yet, so a waiting close never holds owed CS hostage nor
-  redistributes them.
+- **Shares** (fix round 2). At the roll each eligible relayer's `share = floor6(pot / n)` (pot = the
+  CS bought in the ended epoch plus `carry`; with nobody eligible everything carries over) goes to its
+  **pending entry** (`getEpoch` `pending`), which keeps its own copy of the payee list accepted for
+  that epoch and the `ownerShare` of the roll (a later `Params` change does not touch it). A later
+  share of a relayer that still has a pending entry is added to that entry and paid with its kept
+  list. At most 64 pending entries: an eligible relayer without an entry when all 64 are taken is left
+  out of that epoch's split. **Unpaid shares are never merged into a later pot nor redistributed.**
+  Only the pot's rounding remainder joins `carry`.
+- **Close.** `closeEpoch()` (anyone; Normal, also paused or blocked) first retries the owed amounts,
+  then pays the pending entries by relayer id, each **in one piece**: `ownerShare` (rounded down)
+  and the rounding of the payees to `csReturn`, the rest to the payees pro rata of their amounts
+  (rounded down), without a list the whole share to `csReturn`; the parts are summed per wallet.
+  At most **100 credits per call** (one per wallet paid: 11 relayers with 8 payees). An entry that
+  does not fit the claim and owed tables is **skipped and kept**, and the close goes on with the
+  others. Returns `more` when the budget ran out before every entry was visited, else `done`
+  (skipped entries wait for a later call; `getState` `epochCloseDue` stays true while any is
+  pending).
+- **An owed amount is never redistributed nor lost, and never fails a call** (ruling b, fix rounds
+  1–2). A wallet's amount below 0.001 CS never becomes a claim. Neither does an amount that no claim
+  slot takes. Both are kept as **owed** to the wallet (`getEpoch` `owed`, at most `MAX_OWED` = 256
+  wallets, enforced, part of `rewards` in `getAccounts`). Owed amounts of 0.001 CS or more are
+  retried first at every `closeEpoch`, and a retry uses one of the 100 credits only when it credits.
+  An entry is planned before any change:
+  - a wallet with a claim is credited;
+  - a wallet without one takes a new claim entry while the call's pool allows. The pool is the free
+    slots plus the claims below 0.001 CS that `CsBook.credit` may displace to the CS dust, counted
+    once per call without encoding any key, less the plan's own small claims it tops up;
+  - otherwise the amount goes to the wallet's owed entry, or to a new one within `MAX_OWED`.
+
+  Existing claims are credited first. Credits made in a close never displace a wallet credited in
+  the same call (`credit` with an exclusion set). A table full of sub-0.001 claims never stalls a
+  close. Measured: `close(100)` at maximum state ≈ 15–18 ms JIT-warm in the unit runner, 835 ms
+  with `-Xint`.
 - **Payees** (`attest` kind `payees`, see the payload table): the period is the current epoch index,
-  the chunk the relayer id; at most `MAX_PAYEES` = **16** entries per relayer (the spec says up to
-  100; D24 budget: 2,560 bytes per payee step), the largest delegators first. One list per relayer
-  and epoch is accepted (at `T` active relayers); it replaces the relayer's previous list. When an
-  open close still has to pay that relayer with its previous list, the accepting submission first
-  allocates that relayer's share (up to 17 credits in that call); if the claim and owed tables
-  cannot take it, that submission is refused (`limit`, nothing recorded) until claims are delivered,
-  and relayers re-send it. Lists of closed epochs are dropped.
+  the chunk the relayer id; at most `MAX_PAYEES` = **8** entries per relayer (the spec says up to
+  100; D24 budget, with the pending entries' copies: 5,120 bytes per payee step), the largest
+  delegators first. One list per relayer and epoch is accepted (at `T` active relayers); it replaces
+  the relayer's previous list and is never blocked: the roll copies a relayer's list into its pending
+  entry. Lists of ended epochs are dropped at the roll.
 
 ## Withdrawals
 
@@ -928,7 +936,7 @@ holds entries `[64i, 64i+64)`.
 | `participation` | `day\|chunkIndex\|chunkCount\|listHash\|w1,w2,...` (≤ 128 wallets, so `chunkCount` ≤ 2; an empty list is one chunk with no wallets); `listHash` = `keccak256` of the concatenated raw keys of the whole sorted list (`keccak256("")` when empty) | `day`, one of the 30 days before today (`time` otherwise) |
 | `vault` | `userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId` | hour index `floor(t / 3,600,000)`, the current or the previous hour |
 | `voters` | `chunkIndex\|chunkCount\|wallet:E,...` sorted by key, `E` = `1`/`0`/`u`, ≤ 16 chunks of 64 | the UTC day, today or yesterday |
-| `payees` | `relayerId\|wallet:amount,...` whole CS (1 to 10¹²), by amount descending then raw key, each wallet once, at most `MAX_PAYEES` (16; `limit`), `relayerId\|` = no payees; the relayer holds a slot | the current epoch index (`time` otherwise), chunk = relayer id (at most 64 lists per epoch); see "Buyback slots, epochs and rewards" for an open close (Task 15) |
+| `payees` | `relayerId\|wallet:amount,...` whole CS (1 to 10¹²), by amount descending then raw key, each wallet once, at most `MAX_PAYEES` (8; `limit`), `relayerId\|` = no payees; the relayer holds a slot | the current epoch index (`time` otherwise), chunk = relayer id (at most 64 lists per epoch); see "Buyback slots, epochs and rewards" for an open close (Task 15) |
 | `link` | `vault\|chainId\|initialSignerSetHash\|cap\|dailyCap\|conservativePrice` | 0 only |
 | `reservePayees` | `relayerId\|purpose\|wallet:amount,...` CS with 6 decimals, by key | proposal id (Task 11) |
 

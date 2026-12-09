@@ -305,15 +305,19 @@ final class RewardsTest {
         Check.eq(n + m, cs.claimableCount());                   // 64 csReturns and the m payees shared by all
     }
 
-    /** Decision 18: a second roll before the close finished merges the rest into the newer pot. */
-    static void testLateCloseMergesPots() {
+    /**
+     * Fix round 2: unpaid shares are never merged nor redistributed: they stay pending per relayer
+     * (a later share of the same relayer is added to its entry) and later closes pay them.
+     */
+    static void testUnpaidSharesStayPending() {
         CsUsdcBridge.Registry reg = world(3);
         CsUsdcBridge.Rewards r = started(reg);
         fullParticipation(r, reg.activeMask());
         r.csBought = d("9.000000");
         r.roll(T0 + EPOCH, reg);
         CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
-        Check.eq(1, r.close(1, cs));                         // one allocation: relayer 0 gets 3
+        Check.eq(1, r.close(1, cs));                            // one credit: relayer 0 gets 3
+        Check.isTrue(r.more, "the budget ran out");
         Check.eq("3.000000", s(claim(cs, ret(0))));
         Check.isTrue(r.closePending(), "two relayers left");
         // epoch 1: relayer 2 does nothing (0 %), the others everything; 3 CS bought
@@ -322,11 +326,14 @@ final class RewardsTest {
         r.countDone(1);
         r.csBought = d("3.000000");
         r.roll(T0 + 2 * EPOCH, reg);
-        Check.eq("9.000000", s(r.csHeld()));                   // 6 left of epoch 0 + 3 of epoch 1
+        Check.eq("4.500000", s(r.pendingOf(1L)));               // 3 of epoch 0 + 1.5 of epoch 1
+        Check.eq("3.000000", s(r.pendingOf(2L)));               // its epoch-0 share stays its own
+        Check.eq("1.500000", s(r.pendingOf(0L)));
+        Check.eq("9.000000", s(r.csHeld()));
         closeAll(r, cs);
-        Check.eq("7.500000", s(claim(cs, ret(0))));
+        Check.eq("4.500000", s(claim(cs, ret(0))));
         Check.eq("4.500000", s(claim(cs, ret(1))));
-        Check.eq("0.000000", s(claim(cs, ret(2))));
+        Check.eq("3.000000", s(claim(cs, ret(2))));
         Check.eq("0.000000", s(r.csHeld()));
     }
 
@@ -369,50 +376,61 @@ final class RewardsTest {
     }
 
     /**
-     * Fix round 1: with the claim table full and the owed table full, the close stops before the
-     * next relayer ("more") and resumes once claims are delivered; a payee list for the new epoch
-     * first settles that relayer (or is refused); the next roll merges only unallocated shares.
+     * Fix round 2: a pending share that does not fit the claim and owed tables is skipped and kept;
+     * the close goes on with the others (no head-of-line blocking). A new payee list of that relayer
+     * is accepted meanwhile; its pending share keeps the list it was computed with.
      */
-    static void testOwedFullStopsClose() {
-        int n = 20;
+    static void testCloseSkipsWhatDoesNotFit() {
         int m = CsUsdcBridge.Rewards.MAX_PAYEES;
-        CsUsdcBridge.Registry reg = world(n);
+        CsUsdcBridge.Registry reg = world(3);
         CsUsdcBridge.Rewards r = started(reg);
         fullParticipation(r, reg.activeMask());
-        for (int i = 0; i < n; i++) {
+        int[] tags = {60, 71, 60};                              // relayers 0 and 2: payees holding claims
+        for (int i = 0; i < 3; i++) {
             StringBuilder sb = new StringBuilder();
             for (int j = 0; j < m; j++) {
-                sb.append(sb.length() == 0 ? "" : ",").append(Keys.wallet(70 + i, j)).append(':').append(100 - j);
+                sb.append(sb.length() == 0 ? "" : ",").append(Keys.wallet(tags[i], i * 100 + j)).append(':')
+                        .append(100 - j);
             }
             r.acceptPayees(i, 0L, CsUsdcBridge.Rewards.parsePayees(sb.toString()));
         }
-        r.csBought = d("200.000000");
+        seedOwed(r, 82, CsUsdcBridge.Rewards.MAX_OWED - m);     // room for m new owed wallets, not m + 1
+        r.csBought = d("30.000000");
         r.roll(T0 + EPOCH, reg);
         CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
-        fill(cs);
-        // each relayer needs 17 owed entries: 15 relayers fit 255 of 256, the 16th does not
-        r.close(1000, cs);
-        Check.isTrue(r.closePending(), "stopped: the owed table cannot take the next relayer");
-        Check.eq(15 * (m + 1), r.owedCount());
-        Check.eq(-1L, (long) r.closing.open(14));
-        Check.eq(15, r.closing.nextOpen());
-        Check.eq("200.000000", s(r.csHeld()));
-        Check.eq("0.000000", s(r.carry));
-        // a list for epoch 1 of relayer 15 (still to pay with its epoch-0 list): refused for now
-        Check.isTrue(!r.settleBeforeList(15L, cs), "cannot settle relayer 15 yet");
-        Check.isTrue(r.settleBeforeList(3L, cs), "relayer 3 is paid already");
-        // claims delivered: the owed parts are retried, then the close goes on
-        for (int i = 0; i < 400; i++) {
-            cs.takeForDelivery(Keys.wallet(60, i));
+        cs.credit(ret(0), d("1"));
+        cs.credit(ret(2), d("1"));
+        for (int i = 0; cs.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            cs.credit(Keys.wallet(60, i), d("1"));
         }
-        Check.isTrue(r.settleBeforeList(15L, cs), "relayer 15 settled before its new list");
-        Check.eq(-1L, (long) r.closing.open(15));
+        Check.eq(2 * (m + 1), r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));
+        Check.isTrue(!r.more, "not stopped by the budget");
+        Check.eq("0.000000", s(r.pendingOf(0L)));
+        Check.eq("10.000000", s(r.pendingOf(1L)));              // skipped, kept
+        Check.eq("0.000000", s(r.pendingOf(2L)));               // paid after the skip
+        near(d("3"), claim(cs, ret(2)));                        // 1 + 20 % of 10 (+ the payees' rounding)
+        // a new list of relayer 1 for epoch 1 is accepted; its pending share keeps the epoch-0 list
+        r.acceptPayees(1L, 1L, CsUsdcBridge.Rewards.parsePayees(Keys.wallet(72, 0) + ":1"));
+        fullParticipation(r, reg.activeMask());
+        r.csBought = d("3.000000");
+        r.roll(T0 + 2 * EPOCH, reg);
+        Check.eq("11.000000", s(r.pendingOf(1L)));
+        Check.eq(0L, CsUsdcBridge.Recs.getLong(r.pending.get(1L), 48));   // still the epoch-0 list
+        Check.eq(m, (r.pending.get(1L).length - CsUsdcBridge.Rewards.PE) / CsUsdcBridge.Rewards.PAYEE);
+        for (int i = 0; i < 400; i++) {
+            cs.takeForDelivery(Keys.wallet(60, i + 300));
+        }
         closeAll(r, cs);
-        Check.isTrue(!r.closePending(), "done");
-        Check.eq("200.000000", s(cs.sumClaimable().subtract(d(String.valueOf(CsUsdcBridge.MAX_CLAIMABLE - 400)))
-                .add(r.csHeld())));
-        // the next roll merges only the shares not allocated (none here) and the rounding
-        Check.isTrue(r.owedCount() > 0 || r.csHeld().signum() == 0, "owed parts stay owed");
+        Check.isTrue(!r.closePending(), "everything paid");
+        near(d("2.2"), claim(cs, ret(1)));                      // 20 % of 11 (+ the payees' rounding)
+        Check.isTrue(claim(cs, Keys.wallet(71, 100)).signum() > 0, "an epoch-0 payee of relayer 1 paid");
+        Check.eq("0.000000", s(claim(cs, Keys.wallet(72, 0)))); // the epoch-1 list was for no share
+        Check.eq("0.000000", s(r.csHeld()));
+    }
+
+    /** v within [want, want + 0.00001) (the payees' rounding goes to csReturn). */
+    static void near(BigDecimal want, BigDecimal v) {
+        Check.isTrue(v.compareTo(want) >= 0 && v.compareTo(want.add(d("0.00001"))) < 0, v + " not near " + want);
     }
 
     /** n owed entries for wallets (tag, 0..n-1), 1 CS each, without claims. */
@@ -423,6 +441,93 @@ final class RewardsTest {
             System.arraycopy(Keys.key(tag, i), 0, r.owed, i * len, 32);
             CsUsdcBridge.Recs.putLong(r.owed, i * len + 32, 1_000_000L);
         }
+    }
+
+    /** Fix round 2 (N3): an amount below 0.001 CS never becomes a claim: it stays owed. */
+    static void testSubMinimumStaysOwed() {
+        CsUsdcBridge.Registry reg = world(1);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        String payee = Keys.wallet(41, 0);
+        r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(payee + ":1"));
+        r.csBought = d("0.001500");
+        r.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        Check.eq(2, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));
+        Check.eq("0.001200", s(claim(cs, payee)));
+        Check.eq("0", claim(cs, ret(0)).stripTrailingZeros().toPlainString());
+        Check.eq("0.000300", s(r.owedOf(ret(0))));
+        Check.eq(0, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));   // still below 0.001: stays owed
+        Check.eq("0.000300", s(r.csHeld()));
+    }
+
+    /** Fix round 2: CsBook.credit with an exclusion set never displaces an excluded wallet's claim. */
+    static void testCreditExclusionSet() {
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        int n = (int) CsUsdcBridge.MAX_CLAIMABLE;
+        byte[] ex = new byte[(n - 1) * 32];
+        for (int i = 0; i < n; i++) {
+            cs.credit(Keys.wallet(61, i), d("0.0005"));
+            if (i < n - 1) {
+                System.arraycopy(Keys.key(61, i), 0, ex, i * 32, 32);
+            }
+        }
+        cs.credit(Keys.wallet(62, 0), d("1"), ex);              // only wallet n-1 may be displaced
+        Check.eq("0", cs.claimableOf(Keys.wallet(61, n - 1)).stripTrailingZeros().toPlainString());
+        Check.eq("0.0005", cs.claimableOf(Keys.wallet(61, 0)).toPlainString());
+        byte[] all = new byte[n * 32];
+        for (int i = 0; i < n - 1; i++) {
+            System.arraycopy(Keys.key(61, i), 0, all, i * 32, 32);
+        }
+        System.arraycopy(Keys.key(62, 0), 0, all, (n - 1) * 32, 32);
+        byte[] sorted = all.clone();
+        java.util.List<byte[]> ks = new java.util.ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            ks.add(java.util.Arrays.copyOfRange(all, i * 32, i * 32 + 32));
+        }
+        ks.sort((x, y) -> CsUsdcBridge.Attest.compareKeys(x, 0, y, 0));
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(ks.get(i), 0, sorted, i * 32, 32);
+        }
+        Check.throwsPrefix("limit", () -> cs.credit(Keys.wallet(62, 1), d("1"), sorted));
+    }
+
+    /**
+     * Fix round 2 (N1): closeEpoch at maximum state: claims full (half below 0.001, displaceable),
+     * 256 owed wallets, 64 pending shares of MAX_PAYEES payees each with fresh wallets. JIT-warm
+     * < 300 ms per close(100) (unit runner); the -Xint figure is in the task report.
+     */
+    static void testCloseTimingAtMaxState() {
+        long best = Long.MAX_VALUE;
+        int rounds = Boolean.getBoolean("rewards.timing.once") ? 1 : 6;
+        for (int round = 0; round < rounds; round++) {
+            int m = CsUsdcBridge.Rewards.MAX_PAYEES;
+            CsUsdcBridge.Registry reg = world(CsUsdcBridge.MAX_RELAYERS);
+            CsUsdcBridge.Rewards r = started(reg);
+            fullParticipation(r, reg.activeMask());
+            for (int i = 0; i < CsUsdcBridge.MAX_RELAYERS; i++) {
+                StringBuilder sb = new StringBuilder();
+                for (int j = 0; j < m; j++) {
+                    sb.append(sb.length() == 0 ? "" : ",").append(Keys.wallet(90, i * 100 + j)).append(':')
+                            .append(100 - j);
+                }
+                r.acceptPayees(reg.bySlot(i).id, 0L, CsUsdcBridge.Rewards.parsePayees(sb.toString()));
+            }
+            seedOwed(r, 83, CsUsdcBridge.Rewards.MAX_OWED);
+            r.csBought = d("6400.000000");
+            r.roll(T0 + EPOCH, reg);
+            CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+            for (int i = 0; cs.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+                cs.credit(Keys.wallet(60, i), i % 2 == 0 ? d("0.0005") : d("1"));
+            }
+            long t = System.nanoTime();
+            int used = r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs);
+            long ms = (System.nanoTime() - t) / 1_000_000L;
+            best = Math.min(best, ms);
+            Check.isTrue(used > 0 && used <= CsUsdcBridge.Rewards.MAX_ALLOCATIONS, "used " + used);
+        }
+        System.out.println("    close(100) at max state: " + best + " ms (best of " + rounds + ")");
+        Check.isTrue(best < 300, "close(100) took " + best + " ms");
     }
 
     /**
@@ -604,7 +709,7 @@ final class RewardsTest {
         Check.eq(CsUsdcBridge.RS_ACTIVE, x.status);
         Check.eq(T0 + 4 * EPOCH, x.activeSince);
         // and it gets no share for epoch 3: not Active for the whole epoch
-        Check.isTrue(r.closing == null || r.closing.open(2L) < 0, "not eligible");
+        Check.eq("0.000000", s(r.pendingOf(2L)));               // not eligible
     }
 
     /** Fix round 1: participation flags never take the Active relayers below max(3, T of the set). */

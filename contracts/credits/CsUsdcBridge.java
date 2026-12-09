@@ -6,9 +6,11 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * CsUsdcBridge: csUSDC on Credits, issued against the USDC held by the UsdcVault on Polygon PoS.
@@ -54,7 +56,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // one id per public state-changing method, for the state matrix (Gate)
     static final int M_TRANSFER = 0, M_TRANSFER_FROM = 1, M_APPROVE = 2,
             M_PAYABLE_BOND = 3, M_PAYABLE_ORDER = 4, M_DELIVER_CS = 5, M_CLAIM_CS = 6,
-            M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8;
+            M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9;
 
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
@@ -62,6 +64,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_PAYABLE_DATA = 128;       // bytes of the payable text (§5.5)
     static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
     static final BigDecimal MIN_DELIVERY = new BigDecimal("0.001");
+    static final int MAX_LAZY = 50;                // lazy updates per call (§5.11)
+    static final long MINT_AHEAD = 256L;           // approvals for ids < attested nextDepositId + 256 (§5.4)
+    static final long MINT_WINDOW = 1024L;         // ids < mintedBelow + 1024: mintedAbove and pending bounded (C3)
+    static final int MAX_MINT_HASHES = 4;          // distinct data hashes kept per id (as Decision 9's payloads)
+    static final int MAX_MINT_RECORDS = 1024;      // mint records kept for mint-mismatch (Decision 12)
+    static final int MAX_CONFLICTS = 16;           // mint-mismatch conflict records
+    static final long MINT_EXPIRY_MS = 30L * 24 * 3600 * 1000;      // pending entries dropped after (§5.7 step 6)
+    static final long MINT_PARTICIPATION_MS = 10L * 60 * 1000;      // a late approval still counts (§5.7 step 1)
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -858,6 +868,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             totalSupply = totalSupply.add(v);
         }
 
+        /** The supply grows by v held outside the balances (the fund, §10 I5). */
+        void mintOutside(BigDecimal v) {
+            totalSupply = totalSupply.add(Amt.usdc(v));
+        }
+
         void burn(String from, BigDecimal v) {
             v = Amt.usdc(v);
             debit(from, v);
@@ -1118,6 +1133,309 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
+
+    // =============================================================================================
+    // Bridge: mint approvals (§5.7)
+    // =============================================================================================
+
+    /** One deposit as a relayer approves it (§5.1 PendingMint data), checked, with its hash (Decision 12). */
+    static final class MintData {
+        final long id;
+        final String to;
+        final BigDecimal amount;
+        final BigDecimal maxCsPrice;
+        final String txHash;
+        final String hashHex;
+
+        private MintData(long id, String to, BigDecimal amount, BigDecimal maxCsPrice, String txHash, String hashHex) {
+            this.id = id;
+            this.to = to;
+            this.amount = amount;
+            this.maxCsPrice = maxCsPrice;
+            this.txHash = txHash;
+            this.hashHex = hashHex;
+        }
+
+        /** Checks every field (amount, price: amount; to, tx hash: address) and computes the data hash. */
+        static MintData of(long id, String to, BigDecimal amount, BigDecimal maxCsPrice, String txHash) {
+            if (id < 0) {
+                throw err("limit", "negative deposit id");
+            }
+            BigDecimal a = Amt.usdc(amount);
+            BigDecimal p = Amt.price(maxCsPrice);
+            byte[] to32 = Addr.credits(to);
+            byte[] tx = Hex.bytes(txHash, 32, "address");
+            return new MintData(id, to, a, p, txHash, Hex.of(Eip712.mintDataHash(id, to32, a, p, tx)));
+        }
+    }
+
+    /** What one approval did: code pending|minted|done|mismatch, the count of its hash, new orphan marks. */
+    static final class MintResult {
+        final String code;
+        final int count;
+        final long orphanMask;
+        final MintData minted;
+
+        MintResult(String code, int count, long orphanMask, MintData minted) {
+            this.code = code;
+            this.count = count;
+            this.orphanMask = orphanMask;
+            this.minted = minted;
+        }
+    }
+
+    /** The approvals of one deposit id: pending, or the record of a minted id (Decision 12). */
+    static final class MintEntry implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        long firstAt;               // first approval (expiry, §5.7 step 6)
+        long seen;                  // slots whose first approval is recorded: only that one counts
+        long orphans;               // slots already marked orphan for this id
+        long seq;                   // insertion counter of the hashes (eviction tie-break)
+        String mintedHash;          // null while pending
+        long mintedAt;
+        /** data hash -> {approver slot mask, insertion seq}; at most MAX_MINT_HASHES. */
+        final TreeMap<String, long[]> hashes = new TreeMap<>();
+
+        int count(String hash, long activeMask) {
+            long[] h = hashes.get(hash);
+            return h == null ? 0 : Long.bitCount(h[0] & activeMask);
+        }
+    }
+
+    /**
+     * Mint approval counting (§5.7, Decision 12). Approvals are slot masks; counts use the active
+     * mask of the call. Pending ids lie in [mintedBelow, min(attestedNext + 256, mintedBelow + 1024)),
+     * so pending entries and mintedAbove hold at most 1,024 ids each.
+     */
+    static final class Mints implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        long mintedBelow;
+        final TreeSet<Long> mintedAbove = new TreeSet<>();
+        final TreeMap<Long, MintEntry> pending = new TreeMap<>();
+        /** Records of the last MAX_MINT_RECORDS minted ids, for mint-mismatch. */
+        final TreeMap<Long, MintEntry> records = new TreeMap<>();
+        /** Mint time of the ids minted in the last 10 minutes (≤ MAX_MINT_RECORDS). */
+        final TreeMap<Long, Long> recentMintAt = new TreeMap<>();
+        /** id -> {minted hash, conflicting hash} (≤ MAX_CONFLICTS). */
+        final TreeMap<Long, String[]> conflicts = new TreeMap<>();
+
+        boolean isMinted(long id) {
+            return id < mintedBelow || mintedAbove.contains(id);
+        }
+
+        /** An approval of a minted id counts for participation within 10 minutes of the mint (§5.7 step 1). */
+        boolean recentlyMinted(long id, long now) {
+            Long at = recentMintAt.get(id);
+            return at != null && now - at <= MINT_PARTICIPATION_MS;
+        }
+
+        /**
+         * Records slot's approval of d and counts it (§5.7). blockLimit is the attested
+         * blockDepositLimit while blocked, -1 otherwise. Throws before any change.
+         */
+        MintResult approve(MintData d, int slot, long activeMask, int threshold, long now, long attestedNext,
+                           long blockLimit) {
+            long id = d.id;
+            if (slot < 0 || slot > 63) {
+                throw err("not relayer", "no relayer slot");
+            }
+            if (blockLimit >= 0 && id >= blockLimit) {
+                throw err("blocked", "deposit id at or above the block limit " + blockLimit);
+            }
+            MintEntry e;
+            if (isMinted(id)) {
+                e = records.get(id);
+                if (e == null) {
+                    return new MintResult("done", 0, 0L, null);
+                }
+            } else {
+                if (id >= attestedNext + MINT_AHEAD) {
+                    throw err("limit", "deposit id beyond the attested next id + " + MINT_AHEAD);
+                }
+                if (id >= mintedBelow + MINT_WINDOW) {
+                    throw err("limit", "deposit id beyond the minted watermark + " + MINT_WINDOW);
+                }
+                e = pending.get(id);
+                if (e == null) {
+                    e = new MintEntry();
+                    e.firstAt = now;
+                    pending.put(id, e);
+                }
+            }
+            String hash = d.hashHex;
+            long bit = 1L << slot;
+            long marks = 0L;
+            if ((e.seen & bit) == 0) {
+                long[] h = e.hashes.get(hash);
+                if (h == null) {
+                    if (e.hashes.size() >= MAX_MINT_HASHES) {
+                        evict(e, activeMask);
+                    }
+                    h = new long[]{0L, e.seq++};
+                    e.hashes.put(hash, h);
+                }
+                h[0] |= bit;
+                e.seen |= bit;
+                if (e.mintedHash != null && !hash.equals(e.mintedHash)) {
+                    marks |= bit;                   // disagrees with the minted data
+                }
+            } else {
+                long[] h = e.hashes.get(hash);
+                if (h == null || (h[0] & bit) == 0) {
+                    marks |= bit;                   // a second hash: only the first counts (§5.7 step 2)
+                }
+            }
+            int count = e.count(hash, activeMask);
+            if (e.mintedHash != null) {
+                if (hash.equals(e.mintedHash)) {
+                    return result("done", count, e, marks, null);
+                }
+                if (count >= threshold) {
+                    if (!conflicts.containsKey(id)) {
+                        if (conflicts.size() >= MAX_CONFLICTS) {
+                            conflicts.remove(conflicts.firstKey());
+                        }
+                        conflicts.put(id, new String[]{e.mintedHash, hash});
+                    }
+                    return result("mismatch", count, e, marks, null);
+                }
+                return result("pending", count, e, marks, null);
+            }
+            if (count < threshold) {
+                return result("pending", count, e, marks, null);
+            }
+            for (Map.Entry<String, long[]> o : e.hashes.entrySet()) {
+                if (!o.getKey().equals(hash)) {
+                    marks |= o.getValue()[0];       // approvers of other hashes (§5.7 step 4)
+                }
+            }
+            e.mintedHash = hash;
+            e.mintedAt = now;
+            pending.remove(id);
+            records.put(id, e);
+            if (records.size() > MAX_MINT_RECORDS) {
+                records.remove(records.firstKey());
+            }
+            markMinted(id);
+            recentMintAt.put(id, now);
+            if (recentMintAt.size() > MAX_MINT_RECORDS) {
+                recentMintAt.remove(recentMintAt.firstKey());
+            }
+            return result("minted", count, e, marks, d);
+        }
+
+        private static MintResult result(String code, int count, MintEntry e, long marks, MintData minted) {
+            long fresh = marks & ~e.orphans;
+            e.orphans |= fresh;
+            return new MintResult(code, count, fresh, minted);
+        }
+
+        /**
+         * Frees room for a new hash: drops the hash with the fewest active approvers (ties: the
+         * newest), never the minted one; its approvers may approve again (Decision 9's rule).
+         */
+        private static void evict(MintEntry e, long activeMask) {
+            String victim = null;
+            int fewest = Integer.MAX_VALUE;
+            long newest = -1L;
+            for (Map.Entry<String, long[]> o : e.hashes.entrySet()) {
+                if (o.getKey().equals(e.mintedHash)) {
+                    continue;
+                }
+                int c = Long.bitCount(o.getValue()[0] & activeMask);
+                long seq = o.getValue()[1];
+                if (c < fewest || (c == fewest && seq > newest)) {
+                    victim = o.getKey();
+                    fewest = c;
+                    newest = seq;
+                }
+            }
+            long[] gone = e.hashes.remove(victim);
+            e.seen &= ~gone[0];
+        }
+
+        private void markMinted(long id) {
+            if (id != mintedBelow) {
+                mintedAbove.add(id);
+                return;
+            }
+            mintedBelow++;
+            while (mintedAbove.remove(mintedBelow)) {
+                mintedBelow++;
+            }
+        }
+
+        /**
+         * Lazy work: forgets mint times older than 10 minutes and drops pending entries whose
+         * first approval is more than 30 days old (their approvers get no mark). At most budget
+         * removals; returns how many were done.
+         */
+        int expire(long now, int budget) {
+            int used = 0;
+            Iterator<Map.Entry<Long, Long>> r = recentMintAt.entrySet().iterator();
+            while (used < budget && r.hasNext()) {
+                if (now - r.next().getValue() > MINT_PARTICIPATION_MS) {
+                    r.remove();
+                    used++;
+                }
+            }
+            Iterator<Map.Entry<Long, MintEntry>> p = pending.entrySet().iterator();
+            while (used < budget && p.hasNext()) {
+                if (now - p.next().getValue().firstAt > MINT_EXPIRY_MS) {
+                    p.remove();
+                    used++;
+                }
+            }
+            return used;
+        }
+
+        /** getMint (Decision 26): {"id","status":"none|pending|minted|mismatch","hashes":[{"hash","count"}]}. */
+        String json(long id, long activeMask) {
+            boolean minted = isMinted(id);
+            MintEntry e = minted ? records.get(id) : pending.get(id);
+            String status = conflicts.containsKey(id) ? "mismatch" : minted ? "minted" : e != null ? "pending" : "none";
+            StringBuilder list = new StringBuilder("[");
+            if (e != null) {
+                if (e.mintedHash != null) {
+                    appendHash(list, e, e.mintedHash, activeMask);
+                }
+                for (String h : e.hashes.keySet()) {
+                    if (!h.equals(e.mintedHash)) {
+                        appendHash(list, e, h, activeMask);
+                    }
+                }
+            }
+            return Json.obj().put("id", id).put("status", status).raw("hashes", list.append(']').toString()).end();
+        }
+
+        private static void appendHash(StringBuilder list, MintEntry e, String h, long activeMask) {
+            if (list.length() > 1) {
+                list.append(',');
+            }
+            list.append(Json.obj().put("hash", h).put("count", e.count(h, activeMask)).end());
+        }
+    }
+
+    // =============================================================================================
+    // Rewards (the fund only; Task 15 completes it)
+    // =============================================================================================
+
+    static final class Rewards implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        BigDecimal buybackFund = Amt.ZERO;      // csUSDC from fees, not yet spent (§5.1)
+
+        void addFee(BigDecimal v) {
+            buybackFund = buybackFund.add(v);
+        }
+
+        /** Participation of a mint approval (§5.7 step 1). Task 15 counts it in the epoch. */
+        void countApproval(int slot, long id, long now) {
+        }
+    }
+
     // =============================================================================================
     // Governance (parameters; Task 16 adds the rest)
     // =============================================================================================
@@ -1127,10 +1445,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         private static final long serialVersionUID = 1L;
 
         BigDecimal bondAmount;      // CS bond for new applicants (D20)
+        BigDecimal bridgeFee;       // csUSDC per direction, to the fund (§11: 0.05, ≤ 1)
 
         static Params initial() {
             Params p = new Params();
             p.bondAmount = BigDecimal.valueOf(BOND_INITIAL).setScale(6);
+            p.bridgeFee = new BigDecimal("0.050000");
             return p;
         }
     }
@@ -1144,6 +1464,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         boolean on;
         boolean full;
+        boolean mismatch;           // mint-mismatch full pause (§5.7 step 5)
+        long since;
+        long mismatchId = -1L;
+
+        /** The automatic full pause of §5.7 step 5: T relayers disagree with T others on a minted id. */
+        void mismatch(long now, long depositId) {
+            if (!on) {
+                since = now;
+            }
+            on = true;
+            full = true;
+            mismatch = true;
+            mismatchId = depositId;
+        }
     }
 
     // =============================================================================================
@@ -1200,6 +1534,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return C_NORMAL;
                 case M_WITHDRAW_BOND_DEPOSIT:   // Decision 7: any state, not while paused (C1)
                     return ALL & ~(C_PAUSED | C_FULL);
+                case M_APPROVE_MINT:            // Normal; blocked (ids < blockDepositLimit); not paused
+                    return C_NORMAL | C_BLOCKED | C_MIGRATION;
                 default:
                     return 0;
             }
@@ -1248,6 +1584,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Ledger ledger = new Ledger();
     private final PauseState pause = new PauseState();
     private final CsBook csBook = new CsBook();
+    private final Mints mints = new Mints();
+    private final Rewards rewards = new Rewards();
 
     public CsUsdcBridge() {
         super();
@@ -1258,6 +1596,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /** Start of every state-changing method: the time read once, lazy updates, the state matrix. */
     private long begin(int method) {
         long now = life.tick(getBlockchainTimeMills());
+        mints.expire(now, MAX_LAZY);
         Gate.check(method, life, pause, now);
         return now;
     }
@@ -1389,6 +1728,38 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return false;
     }
 
+    /** Slot of the caller if it is the node wallet of an Active relayer, else -1. Task 6. */
+    private int activeSlotOf(String wallet) {
+        return -1;
+    }
+
+    /** Slots of the Active relayers. Task 6. */
+    private long activeMask() {
+        return 0L;
+    }
+
+    /** T = max(2, min(floor(N/2) + 1, 7)) (Global Constraints). */
+    static int threshold(int n) {
+        return Math.max(2, Math.min(n / 2 + 1, 7));
+    }
+
+    /** vaultView.nextDepositId as attested. Task 8. */
+    private long attestedNextDepositId() {
+        return 0L;
+    }
+
+    /** The attested blockDepositLimit while blocked, -1 otherwise. Task 17. */
+    private long blockDepositLimit() {
+        return -1L;
+    }
+
+    /** Decision 15: before activateBootstrap any version of 1-80 characters. Task 8 adds the admitted set. */
+    static void checkVersion(String version) {
+        if (version == null || version.isEmpty() || version.length() > 80) {
+            throw err("version", "a version of 1 to 80 characters");
+        }
+    }
+
     /** The only place CS leave the contract (§5.6): one transfer, no user data. */
     private void emit(String to, BigDecimal cs) {
         sendTransaction(contractAddress, to, cs.doubleValue());
@@ -1437,7 +1808,63 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         csBook.credit(initiator, csBook.removeBondDeposit(initiator));
     }
 
+    // ---- Bridge (§5.4, §5.7) ------------------------------------------------------------------
+
+    /**
+     * A relayer's approval of a deposit (§5.7): "pending k", "minted", "done" or "mismatch". A
+     * mismatch starts the full mint-mismatch pause and is returned, not thrown.
+     */
+    public String approveMint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash,
+                              String version) {
+        long now = begin(M_APPROVE_MINT);
+        int slot = activeSlotOf(initiator);
+        if (slot < 0) {
+            throw err("not relayer", "the caller is not the node wallet of an active relayer");
+        }
+        checkVersion(version);
+        MintData d = MintData.of(depositId, to, amount, maxCsPrice, evmTxHash);
+        long mask = activeMask();
+        MintResult r = mints.approve(d, slot, mask, threshold(Long.bitCount(mask)), now, attestedNextDepositId(),
+                blockDepositLimit());
+        if (r.minted != null) {
+            mintFor(r.minted);
+        }
+        if ("mismatch".equals(r.code)) {
+            pause.mismatch(now, depositId);
+        }
+        if (!"done".equals(r.code) || mints.recentlyMinted(depositId, now)) {
+            rewards.countApproval(slot, depositId, now);
+        }
+        // r.orphanMask: Task 9 adds these marks to the relayers' orphan counters.
+        return "pending".equals(r.code) ? "pending " + r.count : r.code;
+    }
+
+    /** §5.7.1 without the conversion (Task 13 inserts it): amount − bridgeFee to `to`, the fee to the fund. */
+    private void mintFor(MintData d) {
+        BigDecimal fee = params.bridgeFee.min(d.amount);
+        BigDecimal net = d.amount.subtract(fee);
+        if (fee.signum() > 0) {
+            ledger.mintOutside(fee);
+            rewards.addFee(fee);
+        }
+        if (net.signum() > 0) {
+            ledger.mint(d.to, net);
+        }
+    }
+
     // ---- Getters for relayers and tests ----------------------------------------------------------
+
+    /** The approvals of a deposit id (Decision 26). */
+    @Getter
+    public String getMint(long id) {
+        return mints.json(id, activeMask());
+    }
+
+    /** Every deposit id below this is minted. */
+    @Getter
+    public long getMintedBelow() {
+        return mints.mintedBelow;
+    }
 
     /** The CS owed to a wallet, rounded down to 6 decimals (what deliverCs may send, up to 10^8). */
     @Getter
@@ -1534,7 +1961,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("supply", ledger.totalSupply)
                 .put("balances", ledger.sumBalances())
                 .put("bidEscrow", Amt.ZERO)
-                .put("fund", Amt.ZERO)
+                .put("fund", rewards.buybackFund)
                 .put("csClaimable", csBook.sumClaimable().setScale(6, RoundingMode.DOWN))
                 .put("asksEscrow", Amt.ZERO)
                 .put("bonds", Amt.ZERO)

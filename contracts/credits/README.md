@@ -126,6 +126,7 @@ the order shown; amounts are strings.
 | `getSignerSet(nonce)` | `{"nonce","signers","nodeWallets","evmWallets","foundersToAdd","freezeFounders","hash","recordedAt"}` (`-1` = latest; arrays parallel, sorted by signer; `nodeWallets` base58; `hash` = `hashStruct(SignerSet)`), or `""` when unknown or kept only as a hash (older than the last 64 sets) |
 | `getApplyNonce(nodeWallet)` | the `Bind` nonce the node wallet signs now: with a live relayer record its `bindNonce` (the next `Bind` or `Leave`), otherwise the nonce `applyRelayer` needs (0 for a new wallet, else the floor its compacted records left); a malformed address throws `address` |
 | `getConditions(id)` | `{"id","okSince","failSince","acceptedDay","today","yesterday"}`: `okSince`/`failSince` the start (ms, UTC midnight) of the current run of days whose conditions were accepted all true / with one false (0 = no run), `acceptedDay` the last such UTC day index (-1 = none); `today`/`yesterday` the accepted values of delegations, trusted, full node as three characters `1`, `0` or `u` (not decided); `""` for an unknown id |
+| `getAttestation(kind, period, chunk)` | `{"kind","period","chunk","hashes":[{"hash","count","slots","state"}],"evicted"}` for an exact-payload key (`count`: counted submitters; `state` `open`, `accepted` (a chunk waiting for the other chunk of its list) or `done`; `evicted`: slots evicted and not counted now), or `""` when nothing is pending; a relayer whose slot is in no `slots` re-sends |
 | `getTrust(wallet)` | `{"wallet","trusted","trustedDays","reportDays"}`: `trusted` 1 (in an accepted report of the 30 days before today), 0 (not in any, with at least 20 of those days reported) or -1 (unknown); `trustedDays` the days it appears in, `reportDays` the days with an accepted report |
 | `getReportDays()` | `{"baseDay","days"}`: today's UTC day index and the accepted report days among the 30 before it, ascending |
 | `getThresholds()` | `{"n","t","u","twoThirds"}`: active relayers, `T = max(2, min(floor(N/2)+1, 7))`, `U = max(T, ceil(2N/3))`, `ceil(2N/3)` |
@@ -220,29 +221,41 @@ passed as `long` are encoded as unsigned 64-bit, so `-1` is 2^64−1 (Decision 2
 
 ## Attestations
 
-`attest(period, kind, payload, version)` returns `pending k` or `accepted` (§5.8). The payload is
+`attest(period, kind, payload, version)` returns `pending k`, `accepted` or `evicted` (§5.8). The payload is
 1–4,096 printable ASCII characters without spaces (`limit` above, `mismatch` when malformed);
 `version` as for `applyRelayer`. Who attests: in `Bootstrap` the `Applied` relayers, in `Normal`
 the `Active` ones (`not relayer` otherwise); in `AwaitingVault` only `link` (Task 8). Open kinds
 now: `conditions`, `participation`; `vault`, `link`, `voters`, `payees`, `reservePayees` answer
-`state` until their tasks; an unknown kind is `mismatch`. Every accepted submission counts for
-the submitter's participation.
+`state` until their tasks; an unknown kind is `mismatch`. Every recorded submission counts for
+the submitter's participation (`evicted` records nothing).
 
 Counting (plan Decision 9): each relayer submits once per `(kind, period, chunk)` (`limit` on a
 repeat). Exact-payload kinds keep `keccak256(payload)` with a mask of submitter slots, at most 4
-hashes per key: a fifth evicts the hash with the fewest counted submitters (ties: the newest),
-whose submitters may submit again. At most 2 periods per kind: a new period drops the older one
-(a period older than both is refused with `time`); participation days come in any order, so
-there the period with the fewest counted submitters goes (ties: the lower day). List kinds are
-tallied per element with a yes-mask and a no-mask; `u` sets neither. Acceptance:
+hashes per key: a fifth evicts the open (not accepted) hash with the fewest counted submitters
+(ties: the newest); with no open hash a new one is refused (`limit`). As for mint approvals, a
+slot whose hash was evicted may rejoin a hash that is present but never add a new one: `attest`
+then records nothing and returns `evicted`. **Rule for relayers:** until its payload is accepted,
+once per round read `getAttestation(kind, period, chunk)`; if the slot is in no hash's `slots`,
+send the same payload again (`evicted` means its hash is absent for now: try next round). Each
+eviction of the honest hash needs an attacker slot that never added a hash, so fewer than `T`
+attackers run out of evictions and the re-sent honest payload reaches `T` (AttestTest liveness
+tests: the reviewer's churn schedule, a greedy adversary and 400 random ones).
+
+Periods: participation days stay pending while they are in the 30-day window (no day pushes out
+another; the day's tallies stay after acceptance, so further reports of the day can still be
+accepted); every other kind keeps at most 2 periods: a new period drops the older one (a period
+older than both is refused with `time`). List kinds are tallied per element with a yes-mask and a
+no-mask; `u` sets neither. Acceptance:
 
 - `Normal`: a value good for its subject (a condition true, a report chunk) at `T` active
   submitters; a value that harms it (a condition false) at more than half of the active relayers.
-  Below 14 active relayers `T` is the majority; from 14 on a positive value needs fewer.
-- `Bootstrap`: more than half of the applicants other than the subject (3 applicants: the two
-  others), for both; a report chunk: more than half of the applicants.
-
-An element is decided once, by the first rule it meets.
+  Below 14 active relayers `T` is the majority; from 14 on a positive value needs fewer. An
+  element is decided once, by the first rule it meets.
+- `Bootstrap`: nothing is accepted before at least 3 applicants are counted; then a value needs
+  at least 2 votes and more than half of the applicants other than the subject (3 applicants: the
+  two others), for both outcomes; a report chunk: 2 votes and more than half of the applicants.
+  Bootstrap outcomes of conditions are not final: they are re-evaluated against the current
+  applicants at every submission about the subject, and `getConditions` shows them evaluated now.
 
 ### Payload formats (plan Decision 10)
 
@@ -266,15 +279,21 @@ holds entries `[64i, 64i+64)`.
 
 Conditions: the runs of §5.3 move when a day of a relayer is decided: all three values accepted
 true continue (or start) the ok run and end the fail run; one value accepted false does the
-reverse; a day with undecided values extends neither. Kept for today and yesterday only. A
-submitted value that differs from the accepted one counts as a divergence of an `Active`
-relayer only on the second consecutive UTC day with such a difference (finding 8).
+reverse; a day with undecided values extends neither (a Bootstrap outcome overturned to undecided
+leaves the runs as they are). Kept for today and yesterday only. In `Normal`, a value an `Active`
+relayer submitted that differs from the decided one on the same element (subject, condition) on
+two consecutive UTC days adds one to its `conditionDivergences`, which lowers its rewards only
+(Task 15); it never counts toward the divergence rule that makes a relayer inactive (§5.8
+findings 1b and 8).
 
 Participation reports: every relayer submits the report of day D from its first cycle of D+1 and
-retries until `accepted`. Each chunk is matched separately (`accepted` when the chunk is); the day
-is accepted when all its chunks are, and then the chunks must form one sorted list whose keccak
-is their common `listHash` (`mismatch` otherwise; a single chunk is checked at submission). A
-submission for a day already accepted answers `accepted` and only counts for participation.
+retries until `accepted`. Each chunk is matched separately (`accepted` when the chunk is); a list
+of one chunk applies at once, a chunk of a two-chunk list waits (at most 8 such chunks in all,
+`limit`) until a chunk with the same `listHash` and `chunkCount` is accepted for the other index,
+and the two must form one sorted list whose keccak is `listHash` (`mismatch` otherwise; a single
+chunk is checked at submission). A wallet is trusted on a day when **any** report of that day
+accepted at `T` contains it: every accepted report is OR-ed into the trusted days, and the day
+counts once in `reportDays`. A submission joining an accepted report answers `accepted`.
 `recentTrusted` keeps at most 1,024 wallets over the 30-day window: a report that would add more
 is refused (`limit`) until older days leave the window, so the trusted condition is unknown, never
 false, meanwhile.

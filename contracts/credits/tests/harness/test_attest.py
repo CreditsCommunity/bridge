@@ -2,7 +2,7 @@
 other applicants, participation reports in chunks and in any order, getTrust/getReportDays."""
 import pytest
 
-from bridge import (DAY_MS, L, S, apply_relayer, attest, b58, bootstrap, conditions_payload, day_of, key,
+from bridge import (DAY_MS, I, L, S, apply_relayer, attest, b58, bootstrap, conditions_payload, day_of, key,
                     make_relayers, participation_payloads)
 
 
@@ -149,3 +149,65 @@ def test_attest_payload_over_4kb_refused(bridge, r1):
     bridge.fails(r1.node, "attest", L(today), S("conditions"), S(f"{r1.id}:uuu"), S(""), prefix="version")
     bridge.fails(r1.node, "attest", L(today), S("nonsense"), S(f"{r1.id}:uuu"), S("v1"), prefix="mismatch")
     bridge.fails(r1.node, "attest", L(0), S("vault"), S("1|2|3|4|5|0|0"), S("v1"), prefix="state")
+
+
+def test_bootstrap_nothing_accepted_below_three_applicants(bridge, clock, rels):
+    """Fix round 1: in Bootstrap nothing is accepted before 3 applicants are counted, 2 votes at least."""
+    a, b = rels[0], rels[1]
+    apply_relayer(bridge, a)
+    today = day_of(clock.now)
+    alone = participation_payloads(today - 1, [a.node])[0]
+    assert attest(bridge, a, today - 1, "participation", alone) == "pending 1"     # 1 applicant
+    assert bridge.getj("getReportDays")["days"] == []
+    apply_relayer(bridge, b)
+    ids = [a.id, b.id]
+    assert attest(bridge, b, today, "conditions", conditions_payload(ids, {a.id: "111"}, b.id)) == "pending 1"
+    assert conditions(bridge, a)["today"] == "uuu"                                # 2 applicants
+    both = participation_payloads(today - 2, [a.node, b.node])[0]
+    attest(bridge, a, today - 2, "participation", both)
+    assert attest(bridge, b, today - 2, "participation", both) == "pending 2"
+    assert bridge.getj("getReportDays")["days"] == []
+    att = bridge.getj("getAttestation", S("participation"), L(today - 2), I(0))
+    assert att["kind"] == "participation" and att["period"] == today - 2 and att["chunk"] == 0
+    assert len(att["hashes"]) == 1 and att["hashes"][0]["count"] == 2 and att["hashes"][0]["state"] == "open"
+    assert sorted(att["hashes"][0]["slots"]) == sorted([a.slot, b.slot]) and att["evicted"] == []
+    assert bridge.get("getAttestation", S("participation"), L(today - 3), I(0)) == ""
+    # a third applicant: quorum reached; its vote makes 2 of the 2 others for a
+    c = rels[2]
+    apply_relayer(bridge, c)
+    assert attest(bridge, c, today, "conditions",
+                  conditions_payload(ids + [c.id], {a.id: "111"}, c.id)) == "accepted"
+    assert conditions(bridge, a)["today"] == "111"
+    assert attest(bridge, c, today - 2, "participation", both) == "accepted"
+    assert bridge.getj("getReportDays")["days"] == [today - 2]
+    assert bridge.getj("getAttestation", S("participation"), L(today - 2), I(0))["hashes"][0]["state"] == "done"
+
+
+def test_bootstrap_conditions_overturned_by_later_applicants(bridge, clock):
+    """Fix round 1: a Bootstrap outcome is re-evaluated against the current applicants."""
+    rels = make_relayers(6)
+    for r in rels[:3]:
+        apply_relayer(bridge, r)
+    today = day_of(clock.now)
+    a = rels[0]
+    ids = [r.id for r in rels[:3]]
+    attest(bridge, rels[1], today, "conditions", conditions_payload(ids, {a.id: "111"}, rels[1].id))
+    assert attest(bridge, rels[2], today, "conditions",
+                  conditions_payload(ids, {a.id: "111"}, rels[2].id)) == "accepted"
+    assert conditions(bridge, a)["today"] == "111"
+    for r in rels[3:5]:
+        apply_relayer(bridge, r)
+    ids = [r.id for r in rels[:5]]
+    # 2 yes of 4 others is no longer more than half
+    assert conditions(bridge, a)["today"] == "uuu"
+    attest(bridge, rels[3], today, "conditions", conditions_payload(ids, {a.id: "000"}, rels[3].id))
+    assert attest(bridge, rels[4], today, "conditions",
+                  conditions_payload(ids, {a.id: "000"}, rels[4].id)).startswith("pending")
+    assert conditions(bridge, a)["today"] == "uuu"                         # 2 yes, 2 no: neither
+    # a sixth applicant voting no: 3 of 5 others say false
+    apply_relayer(bridge, rels[5])
+    ids = [r.id for r in rels]
+    assert attest(bridge, rels[5], today, "conditions",
+                  conditions_payload(ids, {a.id: "000"}, rels[5].id)) == "accepted"
+    c = conditions(bridge, a)
+    assert c["today"] == "000" and c["failSince"] == today * DAY_MS and c["okSince"] == 0

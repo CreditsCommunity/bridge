@@ -30,11 +30,12 @@ final class TrustTest {
         Check.eq(2, t.trustedDays(wallet(1), today));
         Check.eq(1, t.trustedDays(wallet(2), today));
         Check.eq(0, t.trustedDays(wallet(3), today));
-        // a day is accepted once; a later report for it changes nothing
+        // a further report of a day adds its wallets (any report counts, §5.8); the day bit is unchanged
         Check.isTrue(!t.acceptReport(95, list(3), today));
-        Check.eq(0, t.trustedDays(wallet(3), today));
+        Check.eq(1, t.trustedDays(wallet(3), today));
+        Check.eq(2, t.reportDayCount(today));
         // the next day: the bits moved with the window
-        Check.isTrue(t.acceptReport(100, list(3), 101));
+        Check.isTrue(t.acceptReport(100, list(4), 101));
         Check.eq("[92, 95, 100]", t.days(101).toString());
         Check.eq(2, t.trustedDays(wallet(1), 101));
     }

@@ -104,6 +104,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int TRUST_WINDOW = 30;            // days of recentTrusted and reportDays (§5.1)
     static final int TRUST_MIN_DAYS = 20;          // report days for "not trusted" (§5.8)
     static final int MAX_RECENT_TRUSTED = 1024;    // recentTrusted entries (§5.11)
+    static final int MAX_REPORT_BODIES = 8;        // participation chunks accepted and waiting for their other chunk
+    static final int BOOTSTRAP_QUORUM = 3;         // applicants needed before anything is accepted in Bootstrap
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -356,6 +358,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (int i = 0; i < 32; i++) {
                 out[i] = (byte) (a[i / 8] >>> (8 * (i % 8)));
             }
+            return out;
+        }
+
+        /** a ‖ b. */
+        static byte[] concat(byte[] a, byte[] b) {
+            byte[] out = Arrays.copyOf(a, a.length + b.length);
+            System.arraycopy(b, 0, out, a.length, b.length);
             return out;
         }
 
@@ -1648,7 +1657,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         static final int SLOT_NONE = -2, SLOT_EVICTED = -1;
 
-        private static String slots(long mask) {
+        static String slots(long mask) {
             StringBuilder b = new StringBuilder("[");
             for (int s = 0; s < 64; s++) {
                 if ((mask & (1L << s)) != 0) {
@@ -1951,7 +1960,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         boolean leftInAwaiting;
         int keys;                   // signer keys this record registered (≤ MAX_KEYS_PER_RELAYER)
         long condAcceptedDay = -1L; // last UTC day whose conditions were accepted all true or one false (§5.3)
-        long condDivergedDay = -1L; // last UTC day a condition value of this relayer differed from the accepted one
+        int conditionDivergences;   // pairs of consecutive days it differed on one condition value: rewards only (Task 15)
         boolean inSignerSet;        // a member of the last recorded signer set
 
         int orphans() {
@@ -2383,21 +2392,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * The submissions of one exact-payload key (kind, period, chunk): at most MAX_ATTEST_HASHES
-     * payload hashes in insertion order, each with the mask of its submitter slots. A participation
-     * chunk that reached acceptance keeps its hash alone with the body it supplied (Decision 9).
+     * payload hashes in insertion order, each with the mask of its submitter slots and a state
+     * (OPEN; ACCEPTED: a participation chunk waiting for the other chunk of its list; DONE). evicted:
+     * the slots whose hash was evicted; they may rejoin a present hash, never add one (the Mints
+     * rule, so fewer than T attackers cannot churn the honest hash out, AttestTest liveness tests).
      */
     static final class Tally implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
+
+        static final byte OPEN = 0, ACCEPTED = 1, DONE = 2;
 
         final String kind;
         final long period;
         final int chunk;
         long[] words = new long[0];     // 4 big-endian 64-bit words per hash
         long[] masks = new long[0];     // submitter slots per hash
-        boolean accepted;
-        byte[] body;                    // participation: the accepted chunk's 32-byte keys
-        byte[] listHash;                // participation: the accepted chunk's listHash
-        int parts;                      // participation: the accepted chunk's chunkCount
+        byte[] states = new byte[0];    // per hash: OPEN, ACCEPTED, DONE
+        byte[][] info = new byte[0][];  // per hash, participation: listHash ‖ chunkCount, then the keys while ACCEPTED
+        long evicted;
 
         Tally(String kind, long period, int chunk) {
             this.kind = kind;
@@ -2432,6 +2444,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             words = Arrays.copyOf(words, 4 * n + 4);
             System.arraycopy(w, 0, words, 4 * n, 4);
             masks = Arrays.copyOf(masks, n + 1);
+            states = Arrays.copyOf(states, n + 1);
+            info = Arrays.copyOf(info, n + 1);
         }
 
         void removeAt(int i) {
@@ -2439,21 +2453,31 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             long[] w = new long[4 * n - 4];
             System.arraycopy(words, 0, w, 0, 4 * i);
             System.arraycopy(words, 4 * i + 4, w, 4 * i, 4 * (n - i - 1));
-            long[] m = new long[n - 1];
-            System.arraycopy(masks, 0, m, 0, i);
-            System.arraycopy(masks, i + 1, m, i, n - i - 1);
             words = w;
-            masks = m;
+            masks = cut(masks, i);
+            byte[] s = new byte[n - 1];
+            System.arraycopy(states, 0, s, 0, i);
+            System.arraycopy(states, i + 1, s, i, n - i - 1);
+            states = s;
+            byte[][] f = new byte[n - 1][];
+            System.arraycopy(info, 0, f, 0, i);
+            System.arraycopy(info, i + 1, f, i, n - i - 1);
+            info = f;
         }
 
-        /** Hash i reached acceptance: it stays alone, with the body its submission supplied. */
-        void accept(int i, byte[] body, byte[] listHash, int parts) {
-            words = Arrays.copyOfRange(words, 4 * i, 4 * i + 4);
-            masks = new long[] {masks[i]};
-            accepted = true;
-            this.body = body;
-            this.listHash = listHash;
-            this.parts = parts;
+        private static long[] cut(long[] a, int i) {
+            long[] m = new long[a.length - 1];
+            System.arraycopy(a, 0, m, 0, i);
+            System.arraycopy(a, i + 1, m, i, a.length - i - 1);
+            return m;
+        }
+
+        String hashHex(int i) {
+            byte[] b = new byte[32];
+            for (int k = 0; k < 32; k++) {
+                b[k] = (byte) (words[4 * i + k / 8] >>> (56 - 8 * (k % 8)));
+            }
+            return Hex.of(b);
         }
     }
 
@@ -2485,16 +2509,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * Pending attestations (§5.1 pendingAttestations): exact-payload tallies by "kind|period|chunk"
-     * and element tallies by "kind|period". At most MAX_ATTEST_PERIODS periods per kind: a new
-     * period drops the oldest one (a period older than both is refused with `time`), except for
-     * participation, whose days come in any order (finding 2): there the period with the fewest
-     * counted submitters goes (ties: the lower period). Acceptance is decided by the caller with
-     * accepted(); this class only counts.
+     * and element tallies by "kind|period". Participation days stay pending while they are in the
+     * 30-day window (no day evicts another; one submission per slot and (day, chunk)); every other
+     * kind keeps at most MAX_ATTEST_PERIODS periods: a new period drops the oldest (a period older
+     * than both is refused with `time`). Acceptance is the rule of accepted(); the participation
+     * flow (report) applies it.
      */
     static final class Attest implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
         static final int YES = 1, NO = 2;
+        static final int SLOT_COUNTED = 1, SLOT_EVICTED = -1, SLOT_NONE = -2;
 
         final TreeMap<String, Tally> exact = new TreeMap<>();
         final TreeMap<String, ElemTally> elems = new TreeMap<>();
@@ -2543,13 +2568,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /**
          * The acceptance rule (§5.8, finding 1, finding 11). Normal: a positive value at
          * popcount(votes & attesters) ≥ T(N), a negative one at > N/2, N = popcount(attesters) (the
-         * active relayers). Bootstrap (attesters = the applicants): more than half of the applicants
-         * other than the subject (subjectSlot, -1 = none), for both.
+         * active relayers). Bootstrap (attesters = the applicants), for both: at least 3 applicants,
+         * at least 2 votes, and more than half of the applicants other than the subject
+         * (subjectSlot, -1 = none). Bootstrap outcomes are re-evaluated against the current
+         * applicants; Normal outcomes are final.
          */
         static boolean accepted(long votes, long attesters, int subjectSlot, boolean bootstrap, boolean positive) {
             if (bootstrap) {
+                if (Long.bitCount(attesters) < BOOTSTRAP_QUORUM) {
+                    return false;
+                }
                 long others = subjectSlot >= 0 ? attesters & ~(1L << subjectSlot) : attesters;
-                return 2 * Long.bitCount(votes & others) > Long.bitCount(others);
+                int c = Long.bitCount(votes & others);
+                return c >= 2 && 2 * c > Long.bitCount(others);
             }
             int n = Long.bitCount(attesters);
             int c = Long.bitCount(votes & attesters);
@@ -2570,9 +2601,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /**
          * Records slot's submission of payloadHash for (kind, period, chunk) and returns that hash's
-         * submitter mask. One submission per slot and key (`limit`); a fifth distinct hash evicts
-         * the one with the fewest `counted` submitters (ties: the newest), whose submitters may
-         * submit again (Decision 9).
+         * submitter mask, or 0 when nothing was recorded because slot was evicted from this key and
+         * the hash is absent (it may only rejoin a present hash: re-send while not counted). One
+         * submission per slot and key (`limit`). A fifth distinct hash evicts the OPEN hash with the
+         * fewest `counted` submitters (ties: the newest), whose submitters become evicted; with no
+         * OPEN hash to evict, `limit` (Decision 9).
          */
         long submitExact(String kind, long period, int chunk, byte[] payloadHash, int slot, long counted) {
             long bit = bit(slot);
@@ -2584,19 +2617,27 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (t != null && (t.seen() & bit) != 0) {
                 throw err("limit", "one submission per relayer for " + kind + " " + period + " chunk " + chunk);
             }
-            if (t != null && t.accepted) {
-                throw err("state", "already accepted");
-            }
             long[] w = Mints.words(payloadHash);
+            int i = t == null ? -1 : t.find(w);
+            if (i < 0 && t != null && (t.evicted & bit) != 0) {
+                return 0L;
+            }
+            int victim = -1;
+            if (i < 0 && t != null && t.n() >= MAX_ATTEST_HASHES) {
+                victim = weakest(t, counted);
+                if (victim < 0) {
+                    throw err("limit", "every payload of " + kind + " " + period + " chunk " + chunk + " is accepted");
+                }
+            }
             if (t == null) {
-                makeRoom(kind, period, counted);
+                makeRoom(kind, period);
                 t = new Tally(kind, period, chunk);
                 exact.put(key, t);
             }
-            int i = t.find(w);
             if (i < 0) {
-                if (t.n() >= MAX_ATTEST_HASHES) {
-                    t.removeAt(weakest(t, counted));
+                if (victim >= 0) {
+                    t.evicted |= t.masks[victim];
+                    t.removeAt(victim);
                 }
                 t.append(w);
                 i = t.n() - 1;
@@ -2605,12 +2646,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return t.masks[i];
         }
 
+        /** The OPEN hash with the fewest counted submitters (ties: the newest), or -1. */
         private static int weakest(Tally t, long counted) {
-            int best = 0;
+            int best = -1;
             int min = Integer.MAX_VALUE;
             for (int i = 0; i < t.n(); i++) {
                 int c = Long.bitCount(t.masks[i] & counted);
-                if (c <= min) {
+                if (t.states[i] == Tally.OPEN && c <= min) {
                     min = c;
                     best = i;
                 }
@@ -2619,36 +2661,128 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /** Room for a new period of an exact kind (see the class comment); changes nothing when it throws. */
-        private void makeRoom(String kind, long period, long counted) {
-            TreeMap<Long, Long> seen = new TreeMap<>();
+        private void makeRoom(String kind, long period) {
+            TreeSet<Long> seen = new TreeSet<>();
             for (Tally t : ofKind(exact, kind).values()) {
-                Long m = seen.get(t.period);
-                seen.put(t.period, (m == null ? 0L : m) | t.seen());
+                seen.add(t.period);
             }
-            if (seen.containsKey(period) || seen.size() < MAX_ATTEST_PERIODS) {
+            if (seen.contains(period)) {
                 return;
             }
-            long drop = seen.firstKey();
             if (K_PARTICIPATION.equals(kind)) {
-                int min = Integer.MAX_VALUE;
-                for (Map.Entry<Long, Long> e : seen.entrySet()) {
-                    int c = Long.bitCount(e.getValue() & counted);
-                    if (c < min) {
-                        min = c;
-                        drop = e.getKey();
-                    }
+                if (seen.size() >= TRUST_WINDOW) {
+                    throw err("limit", "at most " + TRUST_WINDOW + " report days pending");
                 }
-            } else if (period < drop) {
+                return;
+            }
+            if (seen.size() < MAX_ATTEST_PERIODS) {
+                return;
+            }
+            if (period < seen.first()) {
                 throw err("time", "period " + period + " is older than the pending ones");
             }
-            removePeriod(kind, drop);
+            removePeriod(kind, seen.first());
         }
 
-        /** Marks hash payloadHash of (kind, period, chunk) accepted with the body it supplied. */
-        void acceptExact(String kind, long period, int chunk, byte[] payloadHash, byte[] body, byte[] listHash,
-                         int parts) {
-            Tally t = exact.get(exactKey(kind, period, chunk));
-            t.accept(t.find(Mints.words(payloadHash)), body, listHash, parts);
+        /**
+         * A participation chunk (§5.8, Decision 10; the caller checked its format, the window and a
+         * single chunk's listHash): "evicted" (nothing recorded), "pending k" or "accepted". A chunk
+         * hash accepted (positive rule) applies at once when it is the whole list; otherwise it waits
+         * (ACCEPTED, its keys kept, at most MAX_REPORT_BODIES in all) until a chunk of the same
+         * (listHash, chunkCount) is accepted for the other index; the two must form one sorted list
+         * whose keccak is listHash (`mismatch`). Every accepted list is OR-ed into the trusted days:
+         * a wallet is trusted on a day if ANY accepted report contains it (§5.8). The day's tallies
+         * stay pending until the day leaves the window.
+         */
+        String report(Trust trust, long day, int chunk, int count, byte[] listHash, byte[] keys, byte[] payloadHash,
+                      int slot, long attesters, boolean bootstrap, long today) {
+            removeBefore(K_PARTICIPATION, today - TRUST_WINDOW);
+            long mask = submitExact(K_PARTICIPATION, day, chunk, payloadHash, slot, attesters);
+            if (mask == 0L) {
+                return "evicted";
+            }
+            Tally t = tally(K_PARTICIPATION, day, chunk);
+            int i = t.find(Mints.words(payloadHash));
+            if (t.states[i] != Tally.OPEN) {
+                return "accepted";
+            }
+            if (!accepted(mask, attesters, -1, bootstrap, true)) {
+                return "pending " + Long.bitCount(mask & attesters);
+            }
+            byte[] head = Arrays.copyOf(listHash, 33);
+            head[32] = (byte) count;
+            if (count == 1) {
+                trust.acceptReport(day, walletList(keys), today);
+                t.states[i] = Tally.DONE;
+                t.info[i] = head;
+                return "accepted";
+            }
+            Tally o = tally(K_PARTICIPATION, day, 1 - chunk);
+            boolean candidate = false;
+            for (int j = 0; o != null && j < o.n(); j++) {
+                if (o.states[j] != Tally.ACCEPTED || !Arrays.equals(Arrays.copyOf(o.info[j], 33), head)) {
+                    continue;
+                }
+                candidate = true;
+                byte[] mine = keys;
+                byte[] theirs = Arrays.copyOfRange(o.info[j], 33, o.info[j].length);
+                byte[] all = chunk == 0 ? Keccak.concat(mine, theirs) : Keccak.concat(theirs, mine);
+                if (sortedKeys(all) && Arrays.equals(Keccak.hash(all), listHash)) {
+                    trust.acceptReport(day, walletList(all), today);
+                    t.states[i] = Tally.DONE;
+                    t.info[i] = head;
+                    o.states[j] = Tally.DONE;
+                    o.info[j] = head;
+                    return "accepted";
+                }
+            }
+            if (candidate) {
+                throw err("mismatch", "the chunks of day " + day + " are not one list of keccak listHash");
+            }
+            if (waitingBodies() >= MAX_REPORT_BODIES) {
+                throw err("limit", "at most " + MAX_REPORT_BODIES + " report chunks waiting for their other chunk");
+            }
+            t.states[i] = Tally.ACCEPTED;
+            t.info[i] = Keccak.concat(head, keys);
+            return "accepted";
+        }
+
+        private int waitingBodies() {
+            int n = 0;
+            for (Tally t : ofKind(exact, K_PARTICIPATION).values()) {
+                for (byte s : t.states) {
+                    n += s == Tally.ACCEPTED ? 1 : 0;
+                }
+            }
+            return n;
+        }
+
+        /** Raw 32-byte keys compared as unsigned bytes (the order of wallet lists, Decision 10). */
+        static int compareKeys(byte[] a, int ao, byte[] b, int bo) {
+            for (int i = 0; i < 32; i++) {
+                int d = (a[ao + i] & 0xff) - (b[bo + i] & 0xff);
+                if (d != 0) {
+                    return d;
+                }
+            }
+            return 0;
+        }
+
+        static boolean sortedKeys(byte[] keys) {
+            for (int i = 32; i < keys.length; i += 32) {
+                if (compareKeys(keys, i - 32, keys, i) >= 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static List<String> walletList(byte[] keys) {
+            List<String> wallets = new java.util.ArrayList<>();
+            for (int i = 0; i < keys.length; i += 32) {
+                wallets.add(Base58.encode(Arrays.copyOfRange(keys, i, i + 32)));
+            }
+            return wallets;
         }
 
         Tally tally(String kind, long period, int chunk) {
@@ -2665,6 +2799,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         int hashes(String kind, long period, int chunk) {
             Tally t = tally(kind, period, chunk);
             return t == null ? 0 : t.n();
+        }
+
+        /** SLOT_COUNTED (in a hash), SLOT_EVICTED (re-send: it may rejoin a present hash) or SLOT_NONE. */
+        int slotState(String kind, long period, int chunk, int slot) {
+            Tally t = tally(kind, period, chunk);
+            long bit = bit(slot);
+            if (t != null && (t.seen() & bit) != 0) {
+                return SLOT_COUNTED;
+            }
+            return t != null && (t.evicted & bit) != 0 ? SLOT_EVICTED : SLOT_NONE;
         }
 
         /** Distinct pending periods of a kind (exact and element tallies). */
@@ -2788,13 +2932,33 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return e == null ? 0L : e.submitted;
         }
 
+        /** True when slot's value for a decided element of day differs from the decided one (`u` never does). */
+        boolean differs(String kind, long day, int slot, long subject, int index) {
+            int d = decided(kind, day, subject, index);
+            long[] m = masks(kind, day, subject, index);
+            long bit = 1L << slot;
+            return d == YES && (m[1] & bit) != 0 || d == NO && (m[0] & bit) != 0;
+        }
+
         /**
-         * A slot changes hands (Decision 8): its submissions leave every tally, and the element
-         * tallies whose subjects are relayer slots (conditions) forget that subject.
+         * A divergence of slot on element (subject, index) of day was just established: the number
+         * of neighbouring days (day - 1, day + 1, still kept) on which slot also differed on the same
+         * element. Each pair of consecutive days is so counted once, when its second divergence is
+         * established (§5.8 finding 8: a value is divergent only on two consecutive days).
+         */
+        int divergencePairs(String kind, long day, int slot, long subject, int index) {
+            return (differs(kind, day - 1, slot, subject, index) ? 1 : 0)
+                    + (differs(kind, day + 1, slot, subject, index) ? 1 : 0);
+        }
+
+        /**
+         * A slot changes hands (Decision 8): its submissions and evictions leave every tally, and the
+         * element tallies whose subjects are relayer slots (conditions) forget that subject.
          */
         void clearSlot(int slot) {
             long keep = ~bit(slot);
             for (Tally t : exact.values()) {
+                t.evicted &= keep;
                 for (int i = 0; i < t.n(); i++) {
                     t.masks[i] &= keep;
                 }
@@ -2814,13 +2978,37 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
         }
+
+        /**
+         * getAttestation: {"kind","period","chunk","hashes":[{"hash","count","slots","state"}],"evicted"}
+         * (count: counted submitters; state open|accepted|done; evicted: slots evicted and not
+         * counted now: they re-send), or "" when nothing is pending for the key.
+         */
+        String json(String kind, long period, int chunk, long counted) {
+            Tally t = tally(kind, period, chunk);
+            if (t == null) {
+                return "";
+            }
+            StringBuilder hs = new StringBuilder("[");
+            String[] st = {"open", "accepted", "done"};
+            for (int i = 0; i < t.n(); i++) {
+                if (i > 0) {
+                    hs.append(',');
+                }
+                hs.append(Json.obj().put("hash", t.hashHex(i)).put("count", Long.bitCount(t.masks[i] & counted))
+                        .raw("slots", Mints.slots(t.masks[i])).put("state", st[t.states[i]]).end());
+            }
+            return Json.obj().put("kind", kind).put("period", period).put("chunk", chunk)
+                    .raw("hashes", hs.append(']').toString()).raw("evicted", Mints.slots(t.evicted & ~t.seen())).end();
+        }
     }
 
     /**
      * Accepted participation reports (§5.1 recentTrusted and reportDays, §5.8): the window is the
      * TRUST_WINDOW days before baseDay; bit i of every bitmap is day baseDay - 1 - i. Days are
-     * accepted in any order (finding 2). The bitmaps move with the window lazily (shift) when a
-     * report is accepted; the getters compute the moved view without changing the state.
+     * accepted in any order (finding 2), and every accepted report of a day is OR-ed in. The
+     * bitmaps move with the window lazily (shift) when a report is accepted; the getters compute
+     * the moved view without changing the state.
      */
     static final class Trust implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -2863,30 +3051,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return Math.max(today, baseDay);
         }
 
-        private static void checkDay(long day, long base) {
-            if (day >= base || day < base - TRUST_WINDOW) {
-                throw err("time", "a report is for one of the " + TRUST_WINDOW + " days before today");
-            }
-        }
-
-        boolean hasReport(long day, long today) {
-            long b = base(today);
-            checkDay(day, b);
-            return (moved(reportDays, baseDay, b) & (1 << (int) (b - 1 - day))) != 0;
-        }
-
         /**
-         * Day `day` has an accepted report listing wallets: its bit in reportDays and in each wallet's
-         * entry. False (nothing changes) when the day already has one. `time` outside the window,
+         * An accepted report of day `day` listing wallets: the day's bit in reportDays and in each
+         * wallet's entry. Returns true when the day had no report before; a further report of the
+         * same day only adds its wallets (any report counts, §5.8). `time` outside the window,
          * `limit` when the new wallets would take recentTrusted above MAX_RECENT_TRUSTED.
          */
         boolean acceptReport(long day, List<String> wallets, long today) {
-            checkDay(day, base(today));
+            long b0 = base(today);
+            if (day >= b0 || day < b0 - TRUST_WINDOW) {
+                throw err("time", "a report is for one of the " + TRUST_WINDOW + " days before today");
+            }
             shift(today);
             int bit = 1 << (int) (baseDay - 1 - day);
-            if ((reportDays & bit) != 0) {
-                return false;
-            }
             int fresh = 0;
             for (String w : wallets) {
                 if (!recentTrusted.containsKey(w)) {
@@ -2897,12 +3074,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("limit", "at most " + MAX_RECENT_TRUSTED + " wallets in the reports of the last "
                         + TRUST_WINDOW + " days");
             }
+            boolean first = (reportDays & bit) == 0;
             reportDays |= bit;
             for (String w : wallets) {
                 Integer b = recentTrusted.get(w);
                 recentTrusted.put(w, (b == null ? 0 : b) | bit);
             }
-            return true;
+            return first;
         }
 
         int trustedDays(String wallet, long today) {
@@ -3558,21 +3736,25 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return life.state == ST_BOOTSTRAP ? registry.mask(RS_APPLIED) : activeMask();
     }
 
-    /** A value good for its subject: T active relayers; in Bootstrap more than half of the other applicants. */
+    /**
+     * A value good for its subject: T active relayers; in Bootstrap at least 3 applicants, 2 votes
+     * and more than half of the other applicants (Attest.accepted).
+     */
     private boolean acceptedPositive(long yesMask, int subjectSlot) {
         return Attest.accepted(yesMask, attesters(), subjectSlot, life.state == ST_BOOTSTRAP, true);
     }
 
-    /** A value that harms its subject: more than half of the active relayers (of the other applicants in Bootstrap). */
+    /** A value that harms its subject: more than half of the active relayers (Bootstrap: as positive). */
     private boolean acceptedNegative(long noMask, int subjectSlot) {
         return Attest.accepted(noMask, attesters(), subjectSlot, life.state == ST_BOOTSTRAP, false);
     }
 
     /**
-     * A relayer's attestation (§5.8): "pending k" (k counted submitters of the caller's hash, or of
-     * the period for conditions) or "accepted". Open kinds: conditions and participation; in
+     * A relayer's attestation (§5.8): "pending k", "accepted" or "evicted" (an exact payload whose
+     * key evicted the caller earlier and whose hash is absent: nothing recorded; re-send while
+     * getAttestation does not count the slot, README). Open kinds: conditions and participation; in
      * Bootstrap the applicants attest, in AwaitingVault only link (Task 8), in Normal the active
-     * relayers. Every submission counts for participation (Decision 17).
+     * relayers. Every recorded submission counts for participation (Decision 17).
      */
     public String attest(long period, String kind, String payload, String version) {
         long now = begin(M_ATTEST);
@@ -3594,7 +3776,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         String ret = K_CONDITIONS.equals(kind) ? attestConditions(r, period, payload, today)
                 : attestParticipation(r, period, payload, today);
         r.version = version;
-        rewards.countAttest(r.slot, kind);
+        if (!"evicted".equals(ret)) {
+            rewards.countAttest(r.slot, kind);
+        }
         return ret;
     }
 
@@ -3631,22 +3815,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return Long.parseLong(s);
     }
 
-    /** Raw 32-byte keys compared as unsigned bytes (the order of wallet lists, Decision 10). */
-    private static int compareKeys(byte[] a, int ao, byte[] b, int bo) {
-        for (int i = 0; i < 32; i++) {
-            int d = (a[ao + i] & 0xff) - (b[bo + i] & 0xff);
-            if (d != 0) {
-                return d;
-            }
+    /** The outcome of a conditions element by the rule now: Attest.YES, Attest.NO or 0. */
+    private int conditionOutcome(long period, int subjectSlot, int index) {
+        long[] m = attestations.masks(K_CONDITIONS, period, subjectSlot, index);
+        if (acceptedPositive(m[0], subjectSlot)) {
+            return Attest.YES;
         }
-        return 0;
+        return acceptedNegative(m[1], subjectSlot) ? Attest.NO : 0;
     }
 
     /**
      * conditions = `relayerId:DTF,...` sorted by id over Applied/Active/Inactive relayers, the
      * caller's own entry `uuu`; period = today or yesterday (UTC). Each value is tallied per
-     * element (Decision 9); an element is decided once, by the first rule it meets. A decided day
-     * (all three true, or one false) updates the subject's runs (§5.3).
+     * element (Decision 9). In Normal an element is decided once; in Bootstrap the elements of the
+     * payload are re-evaluated against the current applicants at every submission (a later
+     * majority can overturn an outcome). A decided day (all three true, or one false) updates the
+     * subject's runs (§5.3). In Normal a submitted value that differs from the decided one on two
+     * consecutive days counts in the submitter's conditionDivergences (rewards only, finding 1b).
      */
     private String attestConditions(Relayer me, long period, String payload, long today) {
         if (period != today && period != today - 1) {
@@ -3693,7 +3878,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         attestations.removeBefore(K_CONDITIONS, today - 1);
         attestations.submitElements(K_CONDITIONS, period, me.slot, subjects, values);
-        Relayer[] bySlot = life.state == ST_NORMAL ? registry.slotTable() : null;
+        boolean bootstrap = life.state == ST_BOOTSTRAP;
+        Relayer[] bySlot = bootstrap ? null : registry.slotTable();
+        long active = bootstrap ? 0L : activeMask();
         int definite = 0;
         int open = 0;
         for (int i = 0; i < rs.length; i++) {
@@ -3701,25 +3888,22 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             boolean changed = false;
             for (int k = 0; k < 3; k++) {
                 int d = attestations.decided(K_CONDITIONS, period, s.slot, k);
-                int v = values[i][k];
-                if (d == 0) {
-                    long[] m = attestations.masks(K_CONDITIONS, period, s.slot, k);
-                    if (acceptedPositive(m[0], s.slot)) {
-                        d = Attest.YES;
-                    } else if (acceptedNegative(m[1], s.slot)) {
-                        d = Attest.NO;
-                    }
-                    if (d != 0) {
-                        attestations.decide(K_CONDITIONS, period, s.slot, k, d);
+                if (bootstrap || d == 0) {
+                    int nd = conditionOutcome(period, s.slot, k);
+                    if (nd != d) {
+                        attestations.decide(K_CONDITIONS, period, s.slot, k, nd);
                         changed = true;
-                        if (bySlot != null) {
-                            markConditionDivergence(bySlot, d == Attest.YES ? m[1] : m[0], period);
+                        if (!bootstrap) {           // Normal: d was 0, nd is final
+                            long[] m = attestations.masks(K_CONDITIONS, period, s.slot, k);
+                            countConditionDivergences(bySlot, (nd == Attest.YES ? m[1] : m[0]) & active, period,
+                                    s.slot, k);
                         }
                     }
-                } else if (bySlot != null && v >= 0 && (v == 1) != (d == Attest.YES)) {
-                    markConditionDivergence(bySlot, 1L << me.slot, period);
+                    d = nd;
+                } else if (attestations.differs(K_CONDITIONS, period, me.slot, s.slot, k)) {
+                    countConditionDivergences(bySlot, (1L << me.slot) & active, period, s.slot, k);
                 }
-                if (v >= 0) {
+                if (values[i][k] >= 0) {
                     definite++;
                     if (d == 0) {
                         open++;
@@ -3737,24 +3921,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /**
-     * Active relayers of mask submitted a condition value that differs from the accepted one on
-     * this day. It counts as a divergence (§7.7) only on the second consecutive day (§5.8, finding 8).
+     * The Active relayers of mask now differ from the decided value of (subject, index) on day:
+     * each pair of consecutive days with such a difference on the same value adds one to the
+     * relayer's conditionDivergences, which lowers its rewards only (Task 15); it never feeds the
+     * divergence rule of §7.7 (§5.8 findings 1b and 8).
      */
-    private static void markConditionDivergence(Relayer[] bySlot, long mask, long day) {
+    private void countConditionDivergences(Relayer[] bySlot, long mask, long day, int subjectSlot, int index) {
         for (long m = mask; m != 0; m &= m - 1) {
-            Relayer x = bySlot[Long.numberOfTrailingZeros(m)];
-            if (x == null || x.status != RS_ACTIVE) {
-                continue;
-            }
-            long last = x.condDivergedDay;
-            if (day == last) {
-                continue;
-            }
-            if (last >= 0 && (day == last + 1 || day == last - 1)) {
-                x.divergenceBits |= 1;
-            }
-            if (day > last) {
-                x.condDivergedDay = day;
+            int slot = Long.numberOfTrailingZeros(m);
+            Relayer x = bySlot[slot];
+            if (x != null) {
+                x.conditionDivergences += attestations.divergencePairs(K_CONDITIONS, day, slot, subjectSlot, index);
             }
         }
     }
@@ -3762,7 +3939,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /**
      * The runs of §5.3 after a decision about subject s on day: all three true → the ok run goes
      * on (or starts) and the fail run ends; one false → the reverse. A day with undecided values
-     * extends neither; a day before the last decided one changes nothing.
+     * extends neither (an outcome overturned in Bootstrap to undecided leaves the runs as they
+     * are); a day before the last decided one changes nothing.
      */
     private void conditionsDay(Relayer s, long day) {
         int ok = 0;
@@ -3791,9 +3969,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * participation = `day|chunkIndex|chunkCount|listHash|w1,w2,...` (Decision 10), period = day,
-     * one of the 30 days before today, any order. Each chunk is matched separately at its keccak
-     * (positive rule); the day is accepted when every chunk is, with the union of the chunks'
-     * wallets, whose keccak must be listHash (`mismatch`). A day already accepted answers "accepted".
+     * one of the 30 days before today, any order; then Attest.report.
      */
     private String attestParticipation(Relayer me, long period, String payload, long today) {
         String[] f = payload.split("\\|", -1);
@@ -3818,9 +3994,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         byte[] keys = new byte[32 * n];
         for (int i = 0; i < n; i++) {
             System.arraycopy(Addr.credits(ws[i]), 0, keys, 32 * i, 32);
-            if (i > 0 && compareKeys(keys, 32 * (i - 1), keys, 32 * i) >= 0) {
-                throw err("mismatch", "wallets sorted by key, once each");
-            }
+        }
+        if (!Attest.sortedKeys(keys)) {
+            throw err("mismatch", "wallets sorted by key, once each");
         }
         if (day >= today || day < today - TRUST_WINDOW) {
             throw err("time", "a report is for one of the " + TRUST_WINDOW + " days before today");
@@ -3828,68 +4004,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (count == 1 && !Arrays.equals(Keccak.hash(keys), listHash)) {
             throw err("mismatch", "listHash is not the keccak of the list");
         }
-        if (trust.hasReport(day, today)) {
-            return "accepted";
-        }
-        Tally t = attestations.tally(K_PARTICIPATION, day, (int) chunk);
-        if (t != null && t.accepted) {
-            return "accepted";
-        }
-        attestations.removeBefore(K_PARTICIPATION, today - TRUST_WINDOW);
-        long counted = attesters();
         byte[] hash = Keccak.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-        long mask = attestations.submitExact(K_PARTICIPATION, day, (int) chunk, hash, me.slot, counted);
-        if (!acceptedPositive(mask, -1)) {
-            return "pending " + Long.bitCount(mask & counted);
-        }
-        attestations.acceptExact(K_PARTICIPATION, day, (int) chunk, hash, keys, listHash, (int) count);
-        completeReport(day, (int) count, listHash, today);
-        return "accepted";
-    }
-
-    /** The day's report once every chunk is accepted; the accepted chunks must agree (`mismatch`). */
-    private void completeReport(long day, int count, byte[] listHash, long today) {
-        int parts = Attest.maxChunks(K_PARTICIPATION);
-        byte[][] bodies = new byte[count][];
-        boolean complete = true;
-        for (int c = 0; c < parts; c++) {
-            Tally x = attestations.tally(K_PARTICIPATION, day, c);
-            if (x != null && x.accepted) {
-                if (x.parts != count || !Arrays.equals(x.listHash, listHash)) {
-                    throw err("mismatch", "the accepted chunks of day " + day + " disagree");
-                }
-                bodies[c] = x.body;
-            } else if (c < count) {
-                complete = false;
-            }
-        }
-        if (!complete) {
-            return;
-        }
-        int total = 0;
-        for (byte[] b : bodies) {
-            total += b.length;
-        }
-        byte[] all = new byte[total];
-        int off = 0;
-        for (byte[] b : bodies) {
-            System.arraycopy(b, 0, all, off, b.length);
-            off += b.length;
-        }
-        for (int i = 32; i < total; i += 32) {
-            if (compareKeys(all, i - 32, all, i) >= 0) {
-                throw err("mismatch", "the chunks of day " + day + " are not one sorted list");
-            }
-        }
-        if (!Arrays.equals(Keccak.hash(all), listHash)) {
-            throw err("mismatch", "listHash is not the keccak of the list");
-        }
-        List<String> wallets = new java.util.ArrayList<>();
-        for (int i = 0; i < total; i += 32) {
-            wallets.add(Base58.encode(Arrays.copyOfRange(all, i, i + 32)));
-        }
-        trust.acceptReport(day, wallets, today);
-        attestations.removePeriod(K_PARTICIPATION, day);
+        return attestations.report(trust, day, (int) chunk, (int) count, listHash, keys, hash, me.slot, attesters(),
+                life.state == ST_BOOTSTRAP, today);
     }
 
     // ---- Getters for relayers and tests ----------------------------------------------------------
@@ -4019,13 +4136,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("yesterday", conditionText(r, d - 1)).end();
     }
 
+    /** The outcomes as `1`/`0`/`u`; in Bootstrap by the rule against the current applicants (not final). */
     private String conditionText(Relayer r, long day) {
         char[] c = {'u', 'u', 'u'};
         for (int k = 0; k < 3 && r.slot >= 0; k++) {
-            int d = attestations.decided(K_CONDITIONS, day, r.slot, k);
+            int d = life.state == ST_BOOTSTRAP ? conditionOutcome(day, r.slot, k)
+                    : attestations.decided(K_CONDITIONS, day, r.slot, k);
             c[k] = d == Attest.YES ? '1' : d == Attest.NO ? '0' : 'u';
         }
         return new String(c);
+    }
+
+    /**
+     * The pending submissions of an exact-payload key (README): {"kind","period","chunk","hashes":
+     * [{"hash","count","slots","state"}],"evicted"}, or "" when nothing is pending. A relayer whose
+     * slot is in no hash's slots re-sends its payload.
+     */
+    @Getter
+    public String getAttestation(String kind, long period, int chunk) {
+        if (!Attest.isKind(kind)) {
+            throw err("mismatch", "unknown attestation kind");
+        }
+        return attestations.json(kind, period, chunk, attesters());
     }
 
     /** {"n","t","u","twoThirds"}: active relayers, mint threshold, unpause threshold, ceil(2N/3). */

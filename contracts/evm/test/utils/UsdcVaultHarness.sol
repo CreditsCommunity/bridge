@@ -13,7 +13,7 @@ contract UsdcVaultHarness is UsdcVault {
 
     function h_setGasPool(uint256 v) external {
         require(address(this).balance >= v, "harness: balance below gasPool");
-        gasPool = v;
+        _gas.pool = v;
     }
 
     function h_setCaps(uint256 cap_, uint256 dailyCap_) external {

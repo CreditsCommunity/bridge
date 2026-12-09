@@ -38,6 +38,18 @@ interface IUsdcVault {
     /// @notice `fullLevel`: this pause made or renewed the full level, until `fullPauseUntil` (0 for a single pause).
     event PauseApplied(address indexed signer, bool fullLevel, uint64 fullPauseUntil);
     event Unpaused(uint64 indexed nonce, bool unfounded);
+    event GasParamsSet(
+        uint64 indexed nonce,
+        uint256 gasFee,
+        uint256 gasPoolTarget,
+        uint256 maxRefundPerTx,
+        uint256 maxRefundGasPrice,
+        uint256 maxRefundPerHour
+    );
+    event MinDepositSet(uint256 amount);
+    event SubmitterSet(address indexed wallet, address indexed account);
+    /// @notice A gas refund of `amount` POL to `to`; `ok` false: the transfer failed and the amount stayed in the pool.
+    event Refunded(address indexed to, uint256 amount, bool ok);
 
     /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemovalCancel` has its own counter so a removal request cannot front-run a cancel.
     enum MsgKind {
@@ -88,4 +100,10 @@ interface IUsdcVault {
     error PauseDeadline();
     error PauseCooldown();
     error AlreadyPausedInEpisode();
+    /// @dev `field` is the index in `GasParams`: 1 gasFee, 2 gasPoolTarget, 3 maxRefundPerTx, 4 maxRefundGasPrice,
+    ///      5 maxRefundPerHour.
+    error GasParamAboveCap(uint8 field);
+    error NotEvmWallet();
+    error SubmitterTaken();
+    error BadAddress();
 }

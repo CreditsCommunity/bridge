@@ -7,10 +7,22 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IUsdcVault} from "./interfaces/IUsdcVault.sol";
 import {
-    Claim, Cap, Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, Pause, Unpause, VaultHashes
+    Claim,
+    Cap,
+    Founder,
+    SignerSet,
+    FounderRemoval,
+    FounderRemovalCancel,
+    Whitelist,
+    Pause,
+    Unpause,
+    GasParams,
+    MinDeposit,
+    VaultHashes
 } from "./lib/VaultTypes.sol";
 import {HourlyWindow} from "./lib/HourlyWindow.sol";
 import {VaultSigLib} from "./lib/VaultSigLib.sol";
+import {GasPoolLib, GasPoolState} from "./lib/GasPoolLib.sol";
 
 /// @notice Credits USDC vault on Polygon PoS (spec 6). No owner, no proxy, no admin function.
 contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
@@ -34,15 +46,15 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint256 public constant MIN_DEPOSIT_INITIAL = 5e6;
     uint256 public constant MIN_DEPOSIT_FLOOR = 1e6;
     uint256 public constant MIN_DEPOSIT_CEIL = 1_000e6;
-    uint256 public constant REFUND_STIPEND = 50_000;
+    uint256 public constant REFUND_STIPEND = GasPoolLib.REFUND_STIPEND;
     /// @dev Queue entries from `queueHead` searched for the oldest unlocked unpaid claim (F10).
     uint256 public constant RESERVE_SCAN = 16;
 
-    uint256 public constant MAX_GAS_FEE = 0.1 ether;
-    uint256 public constant MAX_GAS_POOL_TARGET = 500 ether;
-    uint256 public constant MAX_REFUND_PER_TX = 5 ether;
-    uint256 public constant MAX_REFUND_GAS_PRICE = 5_000 gwei;
-    uint256 public constant MAX_REFUND_PER_HOUR = 25 ether;
+    uint256 public constant MAX_GAS_FEE = GasPoolLib.MAX_GAS_FEE;
+    uint256 public constant MAX_GAS_POOL_TARGET = GasPoolLib.MAX_GAS_POOL_TARGET;
+    uint256 public constant MAX_REFUND_PER_TX = GasPoolLib.MAX_REFUND_PER_TX;
+    uint256 public constant MAX_REFUND_GAS_PRICE = GasPoolLib.MAX_REFUND_GAS_PRICE;
+    uint256 public constant MAX_REFUND_PER_HOUR = GasPoolLib.MAX_REFUND_PER_HOUR;
 
     IERC20 public immutable usdc;
     bytes32 public immutable creditsContract;
@@ -93,12 +105,8 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     mapping(address => uint64) public lastPauseBy;
     mapping(address => uint64) public pauseBannedUntil;
 
-    uint256 public gasPool;
-    uint256 public gasFee = 0.01 ether;
-    uint256 public gasPoolTarget = 50 ether;
-    uint256 public maxRefundPerTx = 0.5 ether;
-    uint256 public maxRefundGasPrice = 500 gwei;
-    uint256 public maxRefundPerHour = 2.5 ether;
+    /// @dev Gas pool, its parameters, submitters and the refund bucket (D13, F6); logic in GasPoolLib.
+    GasPoolState internal _gas;
 
     mapping(uint64 => bool) public claimed;
     HourlyWindow.Window internal _window;
@@ -126,15 +134,19 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             nodeWalletOf[f.signer] = f.nodeWallet;
             signerOf[f.nodeWallet] = f.signer;
             evmWalletOf[f.nodeWallet] = f.evmWallet;
+            _gas.nodeWalletOfEvmWallet[f.evmWallet] = f.nodeWallet;
             _founders.push(f.signer);
             isFounder[f.signer] = true;
             _whitelist.push(f.signer);
             isWhitelisted[f.signer] = true;
         }
         foundersInSet = n;
-        if (
-            cap_ > MAX_CAP || cap_ > FOUNDER_CAP || dailyCap_ > cap_ / 5
-        ) revert BadCapValues();
+        _gas.gasFee = 0.01 ether;
+        _gas.gasPoolTarget = 50 ether;
+        _gas.maxRefundPerTx = 0.5 ether;
+        _gas.maxRefundGasPrice = 500 gwei;
+        _gas.maxRefundPerHour = 2.5 ether;
+        if (cap_ > MAX_CAP || cap_ > FOUNDER_CAP || dailyCap_ > cap_ / 5) revert BadCapValues();
         cap = cap_;
         dailyCap = dailyCap_;
         _updateFoundersBelowTwo();
@@ -178,7 +190,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice Fee a depositor must send: `gasFee`, or 0 while the pool holds at least the target.
     function currentGasFee() public view returns (uint256) {
-        return gasPool >= gasPoolTarget ? 0 : gasFee;
+        return _gas.pool >= _gas.gasPoolTarget ? 0 : _gas.gasFee;
     }
 
     /// @notice Paused with the full level still running (D9, D16): small claims stop too.
@@ -208,8 +220,8 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         returns (uint64 id)
     {
         _applyPending();
-        if (msg.value < currentGasFee() || msg.value > gasFee) revert GasFeeOutOfRange();
-        gasPool += msg.value;
+        if (msg.value < currentGasFee() || msg.value > _gas.gasFee) revert GasFeeOutOfRange();
+        _gas.pool += msg.value;
         if (paused || withdrawOnly) revert DepositsClosed();
         if (_signers.length < MIN_SIGNERS_FOR_DEPOSIT) revert TooFewSigners();
         if (amount == 0) revert BadAmount();
@@ -457,7 +469,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     // ------------------------------------------------------- signer updates
 
-    function updateSigners(SignerSet calldata s, bytes[] calldata sigs) external nonReentrant {
+    function updateSigners(SignerSet calldata s, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
         if (s.nonce != signerNonce + 1) revert BadNonce();
         _validateSet(s);
@@ -476,6 +488,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             bytes32 nw = nodeWalletOf[old[i]];
             isSigner[old[i]] = false;
             signerOf[nw] = address(0);
+            delete _gas.nodeWalletOfEvmWallet[evmWalletOf[nw]];
             evmWalletOf[nw] = address(0);
             removedAt[nw] = nowTs;
         }
@@ -487,6 +500,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             nodeWalletOf[key] = nw;
             signerOf[nw] = key;
             evmWalletOf[nw] = s.evmWallets[i];
+            _gas.nodeWalletOfEvmWallet[s.evmWallets[i]] = nw;
             removedAt[nw] = 0;
             isSigner[key] = true;
             _signers.push(key);
@@ -523,7 +537,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice One signature of the founder itself: removed at once. Otherwise `threshold()` signatures:
     ///         removed after FOUNDER_REMOVAL_DELAY unless cancelled.
-    function requestFounderRemoval(FounderRemoval calldata r, bytes[] calldata sigs) external nonReentrant {
+    function requestFounderRemoval(FounderRemoval calldata r, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
         _useNonce(MsgKind.FounderRemoval, r.nonce);
         if (!isFounder[r.founder]) revert NotFounder(r.founder);
@@ -540,7 +554,11 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     /// @notice A majority of the founders in the set cancels a pending threshold removal.
-    function cancelFounderRemoval(FounderRemovalCancel calldata c, bytes[] calldata sigs) external nonReentrant {
+    function cancelFounderRemoval(FounderRemovalCancel calldata c, bytes[] calldata sigs)
+        external
+        nonReentrant
+        refunded
+    {
         _applyPending();
         _useNonce(MsgKind.FounderRemovalCancel, c.nonce);
         if (_pendingRemoval[c.founder] == 0) revert RemovalNotPending();
@@ -586,7 +604,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     ///         sets or renews the full level until now + FULL_PAUSE_MAX (D9, D16). Limits: `deadline` within
     ///         [now, now + MAX_PAUSE_DEADLINE] (L6); one pause per signer per episode; PAUSE_COOLDOWN since the
     ///         signer's last pause and no unfounded-pause ban (H2, C1).
-    function pause(Pause calldata p, bytes calldata sig) external nonReentrant {
+    function pause(Pause calldata p, bytes calldata sig) external nonReentrant refunded {
         _applyPending();
         if (p.deadline < block.timestamp || p.deadline > block.timestamp + MAX_PAUSE_DEADLINE) revert PauseDeadline();
         address signer = _recoverSigner(VaultHashes.hash(p), sig);
@@ -619,7 +637,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice `unpauseThreshold()` signatures clear both levels. `unfounded` bans every pauser of the episode from
     ///         pausing for UNFOUNDED_PAUSE_BAN (H2, D9).
-    function unpause(Unpause calldata u, bytes[] calldata sigs) external nonReentrant {
+    function unpause(Unpause calldata u, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
         if (!paused) revert NotPaused();
         _useNonce(MsgKind.Unpause, u.nonce);
@@ -659,7 +677,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     /// @notice `threshold()` signatures (Decision 18, D20). Decreases apply at once, increases after CHANGE_DELAY;
     ///         at most x2 the currently applied value. A new call clears both pending values. Lowering below
     ///         `userUsdc` only blocks deposits.
-    function setCap(Cap calldata c, bytes[] calldata sigs) external nonReentrant {
+    function setCap(Cap calldata c, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
         _useNonce(MsgKind.Cap, c.nonce);
         _verifySigs(VaultHashes.hash(c), sigs, threshold());
@@ -702,7 +720,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice Normal mode: a majority of the founders in the set, at once. Fallback mode (fewer than 2 founders
     ///         for WHITELIST_FALLBACK_AFTER): more than half of all signers, effective after CHANGE_DELAY.
-    function setWhitelist(Whitelist calldata w, bytes[] calldata sigs) external nonReentrant {
+    function setWhitelist(Whitelist calldata w, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
         _useNonce(MsgKind.Whitelist, w.nonce);
         uint256 len = w.whitelist.length;
@@ -742,5 +760,84 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             _whitelist.push(list[i]);
             isWhitelisted[list[i]] = true;
         }
+    }
+
+    // ------------------------------------------------------------ gas pool
+
+    /// @dev Refunds an eligible submitter at the end of the call (spec 6.3 gas pool, D13, F6). Inside `nonReentrant`.
+    modifier refunded() {
+        uint256 g0 = gasleft();
+        _;
+        _refund(g0);
+    }
+
+    /// @dev Gas measured here, before the refund; the rest in GasPoolLib.refund.
+    function _refund(uint256 g0) internal {
+        GasPoolLib.refund(_gas, g0 - gasleft() + 21_000 + 16 * msg.data.length);
+    }
+
+    function gasPool() external view returns (uint256) {
+        return _gas.pool;
+    }
+
+    function gasFee() external view returns (uint256) {
+        return _gas.gasFee;
+    }
+
+    function gasPoolTarget() external view returns (uint256) {
+        return _gas.gasPoolTarget;
+    }
+
+    function maxRefundPerTx() external view returns (uint256) {
+        return _gas.maxRefundPerTx;
+    }
+
+    function maxRefundGasPrice() external view returns (uint256) {
+        return _gas.maxRefundGasPrice;
+    }
+
+    function maxRefundPerHour() external view returns (uint256) {
+        return _gas.maxRefundPerHour;
+    }
+
+    /// @notice Submitter account => the Polygon wallet that registered it (F6).
+    function submitterOf(address account) external view returns (address wallet) {
+        return _gas.submitterOf[account];
+    }
+
+    /// @notice Refunds paid in the current hour.
+    function refundedWindow() external view returns (uint256) {
+        return GasPoolLib.refundedWindow(_gas);
+    }
+
+    /// @notice `account` is the Polygon wallet of a node wallet in the current signer set, or the submitter such a
+    ///         wallet registered.
+    function isRefundEligible(address account) external view returns (bool) {
+        return GasPoolLib.isEligible(_gas, account);
+    }
+
+    /// @notice The caller, the Polygon wallet of a node wallet in the current signer set, registers `account` as its
+    ///         submitter, replacing its previous one (F6). Not refunded.
+    function setSubmitter(address account) external {
+        _applyPending();
+        GasPoolLib.setSubmitter(_gas, account);
+    }
+
+    /// @notice `threshold()` signatures, applied at once, within the hard caps (D13).
+    function setGasParams(GasParams calldata g, bytes[] calldata sigs) external nonReentrant refunded {
+        _applyPending();
+        _useNonce(MsgKind.GasParams, g.nonce);
+        _verifySigs(VaultHashes.hash(g), sigs, threshold());
+        GasPoolLib.setParams(_gas, g);
+    }
+
+    /// @notice `threshold()` signatures after the two-thirds vote on Credits, applied at once (D22).
+    function setMinDeposit(MinDeposit calldata m, bytes[] calldata sigs) external nonReentrant refunded {
+        _applyPending();
+        _useNonce(MsgKind.MinDeposit, m.nonce);
+        if (m.amount < MIN_DEPOSIT_FLOOR || m.amount > MIN_DEPOSIT_CEIL) revert BadAmount();
+        _verifySigs(VaultHashes.hash(m), sigs, threshold());
+        minDeposit = m.amount;
+        emit MinDepositSet(m.amount);
     }
 }

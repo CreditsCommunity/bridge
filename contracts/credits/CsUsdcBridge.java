@@ -36,6 +36,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long BOND_INITIAL = 100000L;
     static final long MIN_BOND = 50000L;
     static final long BOND_MIN_PAYMENT = 10000L;
+    static final long MAX_BOND_DEPOSITS = 64L;     // wallets with a bond paid before applyRelayer (Decision 7)
     static final long WITHDRAWAL_BUCKET = 1024L;
     static final String USDC_TOKEN = "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359";
 
@@ -58,7 +59,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
-    static final int MAX_BOND_DEPOSITS = 16;       // wallets with a bond paid before applyRelayer (Decision 7)
     static final int MAX_PAYABLE_DATA = 128;       // bytes of the payable text (§5.5)
     static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
     static final BigDecimal MIN_DELIVERY = new BigDecimal("0.001");
@@ -958,22 +958,65 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return e;
         }
 
-        /** Adds a bond payment: each at least BOND_MIN_PAYMENT, the total never above bondAmount. */
+        /** Who a bond deposit was evicted from by the last addBondDeposit, or null. Not state. */
+        transient String evictedWallet;
+        transient BigDecimal evictedAmount;
+
+        /** Tells whether a wallet has a pending or accepted relayer application (Task 6/10). */
+        interface Applied {
+            boolean has(String wallet);
+        }
+
+        /** addBondDeposit for callers with no relayer applications (the unit tests). */
         BigDecimal addBondDeposit(String w, BigDecimal v, BigDecimal bondAmount, long now) {
+            return addBondDeposit(w, v, bondAmount, now, null);
+        }
+
+        /**
+         * Adds a bond payment: each at least BOND_MIN_PAYMENT, the total never above bondAmount.
+         * When the table is full, a new depositor evicts the stalest deposit of a wallet without an
+         * application whose last payment is 7 days old: the amount goes to that wallet's claimable
+         * (reported in evictedWallet/evictedAmount); with none to evict the call throws limit.
+         */
+        BigDecimal addBondDeposit(String w, BigDecimal v, BigDecimal bondAmount, long now, Applied applied) {
+            evictedWallet = null;
+            evictedAmount = null;
             BigDecimal old = bondDeposits.get(w);
             if (v.compareTo(BigDecimal.valueOf(BOND_MIN_PAYMENT)) < 0) {
                 throw err("bond", "a bond payment is at least " + BOND_MIN_PAYMENT + " CS");
-            }
-            if (old == null && bondDeposits.size() >= MAX_BOND_DEPOSITS) {
-                throw err("limit", "at most " + MAX_BOND_DEPOSITS + " bond deposits");
             }
             BigDecimal total = (old == null ? Amt.ZERO : old).add(v);
             if (total.compareTo(bondAmount) > 0) {
                 throw err("bond", "total " + total.toPlainString() + " above the bond " + bondAmount.toPlainString());
             }
+            if (old == null && bondDeposits.size() >= MAX_BOND_DEPOSITS) {
+                evictStalest(now, applied);
+            }
             bondDeposits.put(w, total);
             bondDepositAt.put(w, now);
             return total;
+        }
+
+        /** Oldest last payment first, then wallet order (TreeMap order, strict less-than keeps the first). */
+        private void evictStalest(long now, Applied applied) {
+            String pick = null;
+            long pickAt = 0;
+            for (Map.Entry<String, Long> e : bondDepositAt.entrySet()) {
+                long at = e.getValue();
+                if (now < at + BOND_DEPOSIT_LOCK_MS || (applied != null && applied.has(e.getKey()))) {
+                    continue;
+                }
+                if (pick == null || at < pickAt) {
+                    pick = e.getKey();
+                    pickAt = at;
+                }
+            }
+            if (pick == null) {
+                throw err("limit", "at most " + MAX_BOND_DEPOSITS + " bond deposits and none can be evicted");
+            }
+            evictedWallet = pick;
+            evictedAmount = removeBondDeposit(pick);
+            credit(pick, evictedAmount);
         }
 
         /** Takes the whole deposit of a wallet out and returns it. */
@@ -1321,14 +1364,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (isRelayerWallet(initiator)) {
                 throw err("state", "a relayer pays no bond deposit");
             }
-            BigDecimal total = csBook.addBondDeposit(initiator, cs, params.bondAmount, now);
-            return "bond " + total.toPlainString();
+            BigDecimal total = csBook.addBondDeposit(initiator, cs, params.bondAmount, now, new CsBook.Applied() {
+                @Override
+                public boolean has(String wallet) {
+                    return hasApplication(wallet);
+                }
+            });
+            String ret = "bond " + total.toPlainString();
+            if (csBook.evictedWallet != null) {
+                ret += " evicted " + csBook.evictedWallet + " " + csBook.evictedAmount.toPlainString();
+            }
+            return ret;
         }
         throw err("state", "not yet");
     }
 
     /** True for the node wallet of a relayer in any status that holds or may hold a bond. Task 6. */
     private boolean isRelayerWallet(String wallet) {
+        return false;
+    }
+
+    /** True while a wallet has a pending or accepted relayer application. Task 6/10. */
+    private boolean hasApplication(String wallet) {
         return false;
     }
 

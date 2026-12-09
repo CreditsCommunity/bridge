@@ -112,3 +112,25 @@ def test_set_return_address_refuses_contract(bridge, r1):
 
 def test_claimable_getter_of_unknown_wallet_is_zero(bridge, alice):
     assert claimable(bridge, alice) == 0
+
+
+def test_full_bond_table_evicts_stale_deposit(deploy_variant, clock, alice, bob, r1):
+    import bridge as bm
+    t = deploy_variant({"MAX_BOND_DEPOSITS": "3L"})
+    first = [alice, bob, r1]
+    for w in first:
+        assert t.pay(w, "10000", "bond")["ok"]
+    carol = bm.key("carol")
+    t.pay_fails(carol, "10000", "bond", "limit")
+    clock.advance(days=7, seconds=-1)
+    t.pay_fails(carol, "10000", "bond", "limit")            # still fresh
+    clock.advance(seconds=1)
+    victim = min(b58(w) for w in first)                      # same time: wallet order breaks the tie
+    r = t.pay(carol, "10000", "bond")
+    assert r["ok"] and r["ret"] == f"bond 10000.000000 evicted {victim} 10000.000000", r
+    assert Decimal(t.get("getCsClaimable", S(victim))) == 10000
+    a = t.accounts()
+    assert Decimal(a["bondDeposits"]) == 30000 and Decimal(a["csClaimable"]) == 10000
+    # the table is full again with a fresh deposit: the next newcomer evicts the next stale one
+    r = t.pay(bm.key("dave"), "10000", "bond")
+    assert r["ok"] and "evicted" in r["ret"]

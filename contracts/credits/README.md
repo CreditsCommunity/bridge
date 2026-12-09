@@ -15,6 +15,12 @@ The contract is built task by task. The skeleton has the token core (`transfer`,
 are refused until the order book), `deliverCs`, `claimCs`, `setReturnAddress`,
 `withdrawBondDeposit` and the getter `getCsClaimable`.
 
+Bond deposits (`payable` `bond` before `applyRelayer`) are kept for at most `MAX_BOND_DEPOSITS` (64)
+wallets. When the table is full a new depositor evicts the stalest deposit of a wallet with no relayer
+application and a last payment at least 7 days old (ties: oldest payment, then wallet order); the
+evicted amount goes to that wallet's `csClaimable`. The eviction is reported in the `payable` result:
+`bond <total> evicted <wallet> <amount>`. With nothing evictable the payment is refused (`limit`).
+
 ## Layout
 
 | Path | What |

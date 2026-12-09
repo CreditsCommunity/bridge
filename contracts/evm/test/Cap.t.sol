@@ -210,7 +210,9 @@ contract CapTest is VaultTestBase {
 
         // a queued claim (above the undelayed allowance, no whitelist majority) still runs after its delay
         Claim memory q = Claim(2, 0, alice, 1_500 * USDC, bytes32(0), address(0));
-        assertEq(uint8(vault.claim(q, _sigs(VaultHashes.hash(q), _r(4, 5, 6, 7)))), uint8(IUsdcVault.ClaimOutcome.Queued));
+        assertEq(
+            uint8(vault.claim(q, _sigs(VaultHashes.hash(q), _r(4, 5, 6, 7)))), uint8(IUsdcVault.ClaimOutcome.Queued)
+        );
         vm.warp(T0 + 2 days);
         vault.executeQueued(1);
         assertEq(usdc.balanceOf(alice), 1_500 * USDC);

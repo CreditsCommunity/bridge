@@ -52,10 +52,7 @@ contract SigFuzzTest is VaultTestBase {
         address prev;
         for (uint256 i = 0; i < n; i++) {
             address k = ecrecover(
-                vault.hashTypedData(VaultHashes.hash(s)),
-                uint8(sigs[i][64]),
-                _word(sigs[i], 0),
-                _word(sigs[i], 32)
+                vault.hashTypedData(VaultHashes.hash(s)), uint8(sigs[i][64]), _word(sigs[i], 0), _word(sigs[i], 32)
             );
             if (i > 0 && k <= prev) {
                 bad = i;

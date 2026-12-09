@@ -47,7 +47,8 @@ contract GenVectorsTest is Test {
             string memory p = string.concat(".vectors[", vm.toString(i), "]");
             bytes32 d = vm.parseJsonBytes32(j, string.concat(p, ".digest"));
             bytes[] memory sigs = abi.decode(vm.parseJson(j, string.concat(p, ".signatures[*].sig")), (bytes[]));
-            address[] memory signers = abi.decode(vm.parseJson(j, string.concat(p, ".signatures[*].signer")), (address[]));
+            address[] memory signers =
+                abi.decode(vm.parseJson(j, string.concat(p, ".signatures[*].signer")), (address[]));
             bool[] memory valid = abi.decode(vm.parseJson(j, string.concat(p, ".signatures[*].valid")), (bool[]));
             assertEq(sigs.length, valid.length);
             for (uint256 k = 0; k < sigs.length; k++) {

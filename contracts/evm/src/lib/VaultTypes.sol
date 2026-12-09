@@ -175,9 +175,7 @@ library VaultHashes {
     }
 
     function domainSeparator(uint256 chainId, address vault) internal pure returns (bytes32) {
-        return keccak256(
-            abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(NAME)), keccak256(bytes(VERSION)), chainId, vault)
-        );
+        return keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256(bytes(NAME)), keccak256(bytes(VERSION)), chainId, vault));
     }
 
     function digest(bytes32 domainSep, bytes32 structHash) internal pure returns (bytes32) {

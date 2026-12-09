@@ -23,8 +23,13 @@ contract VaultHashesTest is Test {
     function test_TypeHashes_matchSpecStrings() public pure {
         assertEq(VaultHashes.CLAIM_TYPEHASH, 0x0a12fd0df0f7ba9788bdea28c2f13c02ffbafeadbb7545499bdcff5b7e833061);
         assertEq(VaultHashes.SIGNER_SET_TYPEHASH, 0x2d0ec239e50d5f6bd8b53860ba48bc127972bafd03d1097922e6d91b7303a925);
-        assertEq(VaultHashes.FOUNDER_REMOVAL_TYPEHASH, 0x80fa336f4b5d0ec96cbbcadf464a1285e83bec917110dca6ea5151367529d710);
-        assertEq(VaultHashes.FOUNDER_REMOVAL_CANCEL_TYPEHASH, 0x7f37a623330fdbf15c96b11cd885779ef57cd32f8f0e5c9e05f8ec28a0ee96d3);
+        assertEq(
+            VaultHashes.FOUNDER_REMOVAL_TYPEHASH, 0x80fa336f4b5d0ec96cbbcadf464a1285e83bec917110dca6ea5151367529d710
+        );
+        assertEq(
+            VaultHashes.FOUNDER_REMOVAL_CANCEL_TYPEHASH,
+            0x7f37a623330fdbf15c96b11cd885779ef57cd32f8f0e5c9e05f8ec28a0ee96d3
+        );
         assertEq(VaultHashes.WHITELIST_TYPEHASH, 0x6778790e9189f641dcd8ef6006e0b25099a78dde5d7058bd917257f8a3b4b55e);
         assertEq(VaultHashes.CAP_TYPEHASH, 0xf1cb6231d8e091a65f1be69506851697faeaeb3c5bdb09c3c72b96af02a83586);
         assertEq(VaultHashes.PAUSE_TYPEHASH, 0x5385ed3c6011bac6888a1489bcdd8b12d8a6bcc446b148eaa3eeca51fc33adb1);

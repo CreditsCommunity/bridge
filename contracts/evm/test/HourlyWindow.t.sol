@@ -84,9 +84,7 @@ contract HourlyWindowTest is Test {
         h.add(T0, 1);
     }
 
-    function testFuzz_Window_matchesNaiveSum(uint8[8] memory hoursAfter, uint32[8] memory amounts, uint16 at)
-        public
-    {
+    function testFuzz_Window_matchesNaiveSum(uint8[8] memory hoursAfter, uint32[8] memory amounts, uint16 at) public {
         uint256 t = T0;
         uint256[] memory times = new uint256[](8);
         for (uint256 i = 0; i < 8; i++) {

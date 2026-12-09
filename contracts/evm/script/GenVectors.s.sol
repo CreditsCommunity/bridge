@@ -194,16 +194,19 @@ contract GenVectors is Script {
     function build() public pure returns (string memory json) {
         string[] memory v = new string[](18);
         uint256 n;
-        v[n++] = _claim("claim-kind0-16.1", Claim(0, 0, address(uint160(0xB0B)), 199_950_000, bytes32(0), address(0)), true);
+        v[n++] =
+            _claim("claim-kind0-16.1", Claim(0, 0, address(uint160(0xB0B)), 199_950_000, bytes32(0), address(0)), true);
         v[n++] = _claim(
             "claim-kind1",
-            Claim(7, 1, address(uint160(0xB0B)), 5e6, keccak256("credits-recipient"), address(uint160(0xFA11)))
-            , false
+            Claim(7, 1, address(uint160(0xB0B)), 5e6, keccak256("credits-recipient"), address(uint160(0xFA11))),
+            false
         );
         v[n++] = _claim(
             "claim-max", Claim(type(uint64).max, 0, address(uint160(0xB0B)), 1_000_000e6, bytes32(0), address(0)), false
         );
-        v[n++] = _signerSet("signerset-3", SignerSet(2, _addrs(0xA1, 3), _words(1, 3), _addrs(0xB1, 3), new address[](0), false));
+        v[n++] = _signerSet(
+            "signerset-3", SignerSet(2, _addrs(0xA1, 3), _words(1, 3), _addrs(0xB1, 3), new address[](0), false)
+        );
         v[n++] = _signerSet(
             "signerset-founders-freeze",
             SignerSet(3, _addrs(0xA1, 3), _words(1, 3), _addrs(0xB1, 3), _addrs(0xF1, 2), true)
@@ -374,7 +377,8 @@ contract GenVectors is Script {
                 _bool("freezeFounders", m.freezeFounders)
             )
         );
-        return _vector(name, "SignerSet", SIGNER_SET_TS, VaultHashes.SIGNER_SET_TYPEHASH, msg_, VaultHashes.hash(m), false);
+        return
+            _vector(name, "SignerSet", SIGNER_SET_TS, VaultHashes.SIGNER_SET_TYPEHASH, msg_, VaultHashes.hash(m), false);
     }
 
     function _fr(string memory name, bool cancel, address founder, uint64 nonce) internal pure returns (string memory) {
@@ -442,6 +446,9 @@ contract GenVectors is Script {
                 _u("maxRefundPerHour", m.maxRefundPerHour)
             )
         );
-        return _vector("gas-params", "GasParams", GAS_TS, VaultHashes.GAS_PARAMS_TYPEHASH, msg_, VaultHashes.hash(m), false);
+        return
+            _vector(
+                "gas-params", "GasParams", GAS_TS, VaultHashes.GAS_PARAMS_TYPEHASH, msg_, VaultHashes.hash(m), false
+            );
     }
 }

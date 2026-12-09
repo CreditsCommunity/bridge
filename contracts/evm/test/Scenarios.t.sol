@@ -21,7 +21,10 @@ contract ScenariosTest is VaultTestBase {
         return Claim(id, 0, to, amount, bytes32(0), address(0));
     }
 
-    function _do(uint64 id, address to, uint256 amount, uint256[] memory by) internal returns (IUsdcVault.ClaimOutcome) {
+    function _do(uint64 id, address to, uint256 amount, uint256[] memory by)
+        internal
+        returns (IUsdcVault.ClaimOutcome)
+    {
         Claim memory c = _claim(id, to, amount);
         return vault.claim(c, _sigs(VaultHashes.hash(c), by));
     }
@@ -142,6 +145,7 @@ contract ScenariosTest is VaultTestBase {
         // paid over more than one day
         assertGt(vm.getBlockTimestamp() - T0, 1 days);
     }
+
     function test_Scenario16_2_C_singleFalseSignatureCannotPay() public {
         _setupSeven();
         vm.warp(T0);

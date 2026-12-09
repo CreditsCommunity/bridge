@@ -11,8 +11,9 @@ no admin method: `burn` always throws `use burnForEvm`, `setFrozen` always throw
 nothing.
 
 The contract is built task by task. The skeleton has the token core (`transfer`, `transferFrom`,
-`approve` and the getters), `getTime` and `getAccounts`; `payable` refuses every payment until the
-incoming-CS task.
+`approve` and the getters), `getTime` and `getAccounts`. Incoming and outgoing CS: `payable` (`bond` only; `ask` and `sell`
+are refused until the order book), `deliverCs`, `claimCs`, `setReturnAddress`,
+`withdrawBondDeposit` and the getter `getCsClaimable`.
 
 ## Layout
 

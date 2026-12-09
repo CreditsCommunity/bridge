@@ -51,11 +51,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             RS_SLASHED = 5, RS_REJECTED = 6, RS_CANCELLED = 7;
 
     // one id per public state-changing method, for the state matrix (Gate)
-    static final int M_TRANSFER = 0, M_TRANSFER_FROM = 1, M_APPROVE = 2;
+    static final int M_TRANSFER = 0, M_TRANSFER_FROM = 1, M_APPROVE = 2,
+            M_PAYABLE_BOND = 3, M_PAYABLE_ORDER = 4, M_DELIVER_CS = 5, M_CLAIM_CS = 6,
+            M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8;
 
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
+    static final int MAX_BOND_DEPOSITS = 16;       // wallets with a bond paid before applyRelayer (Decision 7)
+    static final int MAX_PAYABLE_DATA = 128;       // bytes of the payable text (§5.5)
+    static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
+    static final BigDecimal MIN_DELIVERY = new BigDecimal("0.001");
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -884,6 +890,192 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Incoming and outgoing CS
+    // =============================================================================================
+
+    /**
+     * CS owed to wallets (§5.6 M8): every credit only adds here; CS leave through one delivery at
+     * a time. Also the return addresses and the bond deposits paid before applyRelayer (Decision 7).
+     * Amounts are kept exact (a price times a quantity may have more than 6 decimals); a delivery
+     * takes the part that rounds down to 6 decimals and leaves the rest.
+     */
+    static final class CsBook implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        final TreeMap<String, BigDecimal> claimable = new TreeMap<>();
+        final TreeMap<String, String> returnAddr = new TreeMap<>();
+        BigDecimal dust = Amt.ZERO;
+        final TreeMap<String, BigDecimal> bondDeposits = new TreeMap<>();
+        final TreeMap<String, Long> bondDepositAt = new TreeMap<>();
+
+        void credit(String wallet, BigDecimal cs) {
+            if (cs == null || cs.signum() < 0) {
+                throw err("amount", "CS credit must not be negative");
+            }
+            if (cs.signum() == 0) {
+                return;
+            }
+            BigDecimal old = claimable.get(wallet);
+            claimable.put(wallet, old == null ? cs : old.add(cs));
+        }
+
+        BigDecimal claimableOf(String wallet) {
+            BigDecimal c = wallet == null ? null : claimable.get(wallet);
+            return c == null ? Amt.ZERO : c;
+        }
+
+        /** Where the CS of this wallet are delivered: its return address, by default itself. */
+        String returnOf(String wallet) {
+            String r = returnAddr.get(wallet);
+            return r == null ? wallet : r;
+        }
+
+        void setReturn(String wallet, String addr) {
+            if (addr.equals(wallet)) {
+                returnAddr.remove(wallet);
+            } else {
+                returnAddr.put(wallet, addr);
+            }
+        }
+
+        /**
+         * Takes what one emitted transfer carries (Amt.emittable: at most 10^8, 6 decimals, L1)
+         * out of the wallet's claim and returns it; the rest stays claimable. Below 0.001 CS
+         * nothing is delivered (the emitted transfer would cost more than it moves).
+         */
+        BigDecimal takeForDelivery(String wallet) {
+            BigDecimal owed = claimableOf(wallet);
+            BigDecimal e = Amt.emittable(owed);
+            if (e.compareTo(MIN_DELIVERY) < 0) {
+                throw err("amount", "claimable " + owed.toPlainString() + " CS is below 0.001");
+            }
+            BigDecimal rest = owed.subtract(e);
+            if (rest.signum() == 0) {
+                claimable.remove(wallet);
+            } else {
+                claimable.put(wallet, rest);
+            }
+            return e;
+        }
+
+        /** Adds a bond payment: each at least BOND_MIN_PAYMENT, the total never above bondAmount. */
+        BigDecimal addBondDeposit(String w, BigDecimal v, BigDecimal bondAmount, long now) {
+            BigDecimal old = bondDeposits.get(w);
+            if (v.compareTo(BigDecimal.valueOf(BOND_MIN_PAYMENT)) < 0) {
+                throw err("bond", "a bond payment is at least " + BOND_MIN_PAYMENT + " CS");
+            }
+            if (old == null && bondDeposits.size() >= MAX_BOND_DEPOSITS) {
+                throw err("limit", "at most " + MAX_BOND_DEPOSITS + " bond deposits");
+            }
+            BigDecimal total = (old == null ? Amt.ZERO : old).add(v);
+            if (total.compareTo(bondAmount) > 0) {
+                throw err("bond", "total " + total.toPlainString() + " above the bond " + bondAmount.toPlainString());
+            }
+            bondDeposits.put(w, total);
+            bondDepositAt.put(w, now);
+            return total;
+        }
+
+        /** Takes the whole deposit of a wallet out and returns it. */
+        BigDecimal removeBondDeposit(String w) {
+            BigDecimal v = bondDeposits.remove(w);
+            if (v == null) {
+                throw err("bond", "no bond deposit");
+            }
+            bondDepositAt.remove(w);
+            return v;
+        }
+
+        BigDecimal sumClaimable() {
+            BigDecimal s = Amt.ZERO;
+            for (Map.Entry<String, BigDecimal> e : claimable.entrySet()) {
+                s = s.add(e.getValue());
+            }
+            return s;
+        }
+
+        BigDecimal sumBondDeposits() {
+            BigDecimal s = Amt.ZERO;
+            for (Map.Entry<String, BigDecimal> e : bondDeposits.entrySet()) {
+                s = s.add(e.getValue());
+            }
+            return s;
+        }
+    }
+
+    /** The text of a payable (§5.5): ASCII, at most 128 bytes, fields separated by '|'. */
+    static final class Payable {
+        static final int BOND = 0, ASK = 1, SELL = 2;
+
+        private Payable() {
+        }
+
+        static final class Cmd {
+            final int kind;
+            final BigDecimal price;     // csUSDC per CS at scale 6; null for bond
+
+            Cmd(int kind, BigDecimal price) {
+                this.kind = kind;
+                this.price = price;
+            }
+        }
+
+        static Cmd parse(byte[] data) {
+            if (data == null || data.length == 0) {
+                throw err("state", "empty payable text");
+            }
+            if (data.length > MAX_PAYABLE_DATA) {
+                throw err("state", "payable text above " + MAX_PAYABLE_DATA + " bytes");
+            }
+            StringBuilder sb = new StringBuilder();
+            for (byte b : data) {
+                if (b < 0x20 || b > 0x7e) {
+                    throw err("state", "payable text is not printable ASCII");
+                }
+                sb.append((char) b);
+            }
+            String text = sb.toString();
+            int bar = text.indexOf('|');
+            String cmd = bar < 0 ? text : text.substring(0, bar);
+            if (cmd.equals("bond")) {
+                if (bar >= 0) {
+                    throw err("state", "bond takes no fields");
+                }
+                return new Cmd(BOND, null);
+            }
+            boolean ask = cmd.equals("ask");
+            if (!ask && !cmd.equals("sell")) {
+                throw err("state", "unknown command");
+            }
+            if (bar < 0) {
+                throw err("amount", "price missing");
+            }
+            BigDecimal price = decimal(text.substring(bar + 1));
+            if (ask && price.signum() == 0) {
+                throw err("amount", "an ask needs a positive price");
+            }
+            return new Cmd(ask ? ASK : SELL, price);
+        }
+
+        /** digits, optionally '.' and 1 to 6 digits: no sign, exponent, space or second field. */
+        private static BigDecimal decimal(String s) {
+            int dot = s.indexOf('.');
+            String whole = dot < 0 ? s : s.substring(0, dot);
+            String frac = dot < 0 ? "" : s.substring(dot + 1);
+            if (whole.isEmpty() || (dot >= 0 && (frac.isEmpty() || frac.length() > 6))) {
+                throw err("amount", "price is not a decimal of at most 6 places");
+            }
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if ((c < '0' || c > '9') && !(c == '.' && i == dot)) {
+                    throw err("amount", "price is not a decimal of at most 6 places");
+                }
+            }
+            return Amt.price(new BigDecimal(s));
+        }
+    }
+
+    // =============================================================================================
     // Governance (parameters; Task 16 adds the rest)
     // =============================================================================================
 
@@ -955,7 +1147,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case M_TRANSFER:
                 case M_TRANSFER_FROM:
                 case M_APPROVE:
+                case M_DELIVER_CS:
+                case M_CLAIM_CS:
+                case M_SET_RETURN:
                     return ALL;
+                case M_PAYABLE_BOND:            // §5.12: Bootstrap and Normal; not paused, not blocked
+                    return C_BOOTSTRAP | C_NORMAL;
+                case M_PAYABLE_ORDER:           // ask/sell: Normal only
+                    return C_NORMAL;
+                case M_WITHDRAW_BOND_DEPOSIT:   // Decision 7: any state, not while paused (C1)
+                    return ALL & ~(C_PAUSED | C_FULL);
                 default:
                     return 0;
             }
@@ -1003,6 +1204,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Params params;
     private final Ledger ledger = new Ledger();
     private final PauseState pause = new PauseState();
+    private final CsBook csBook = new CsBook();
 
     public CsUsdcBridge() {
         super();
@@ -1106,13 +1308,85 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public void register() {
     }
 
-    /** Incoming CS (§5.5). Until Task 3 every payment is refused, so the node returns the CS. */
+    /**
+     * Incoming CS (§5.5). Every invalid payment throws, so the node returns the CS. Until Tasks
+     * 12-13 ask and sell are refused.
+     */
     @Override
     public String payable(BigDecimal amount, byte[] userData) {
+        Payable.Cmd cmd = Payable.parse(userData);
+        BigDecimal cs = Amt.cs(amount);
+        long now = begin(cmd.kind == Payable.BOND ? M_PAYABLE_BOND : M_PAYABLE_ORDER);
+        if (cmd.kind == Payable.BOND) {
+            if (isRelayerWallet(initiator)) {
+                throw err("state", "a relayer pays no bond deposit");
+            }
+            BigDecimal total = csBook.addBondDeposit(initiator, cs, params.bondAmount, now);
+            return "bond " + total.toPlainString();
+        }
         throw err("state", "not yet");
     }
 
+    /** True for the node wallet of a relayer in any status that holds or may hold a bond. Task 6. */
+    private boolean isRelayerWallet(String wallet) {
+        return false;
+    }
+
+    /** The only place CS leave the contract (§5.6): one transfer, no user data. */
+    private void emit(String to, BigDecimal cs) {
+        sendTransaction(contractAddress, to, cs.doubleValue());
+    }
+
+    /** Sends the wallet's claimable CS to its return address in one emitted transfer (§5.6). */
+    public void deliverCs(String wallet) {
+        begin(M_DELIVER_CS);
+        deliver(credits(wallet));
+    }
+
+    /** deliverCs for the caller. */
+    public void claimCs() {
+        begin(M_CLAIM_CS);
+        deliver(initiator);
+    }
+
+    private void deliver(String wallet) {
+        String to = csBook.returnOf(wallet);
+        emit(to, csBook.takeForDelivery(wallet));
+    }
+
+    /** Where the caller's CS are delivered; for ordinary wallets (a relayer's go to csReturn, D15). */
+    public void setReturnAddress(String addr) {
+        begin(M_SET_RETURN);
+        String a = target(addr);
+        if (isRelayerWallet(initiator)) {
+            throw err("state", "a relayer's CS go to its csReturn");
+        }
+        csBook.setReturn(initiator, a);
+    }
+
+    /** Takes back a bond deposit never used by an application: 7 days after the last payment (Decision 7). */
+    public void withdrawBondDeposit() {
+        long now = begin(M_WITHDRAW_BOND_DEPOSIT);
+        if (isRelayerWallet(initiator)) {
+            throw err("state", "a relayer's bond is withdrawn with withdrawBond");
+        }
+        Long at = csBook.bondDepositAt.get(initiator);
+        if (at == null) {
+            throw err("bond", "no bond deposit");
+        }
+        if (now < at + BOND_DEPOSIT_LOCK_MS) {
+            throw err("time", "a bond deposit is locked for 7 days after the last payment");
+        }
+        csBook.credit(initiator, csBook.removeBondDeposit(initiator));
+    }
+
     // ---- Getters for relayers and tests ----------------------------------------------------------
+
+    /** The CS owed to a wallet, rounded down to 6 decimals (what deliverCs may send, up to 10^8). */
+    @Getter
+    public BigDecimal getCsClaimable(String wallet) {
+        return csBook.claimableOf(wallet).setScale(6, RoundingMode.DOWN);
+    }
 
     /** The block time the contract sees (for tests and relayers). */
     @Getter
@@ -1204,13 +1478,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("balances", ledger.sumBalances())
                 .put("bidEscrow", Amt.ZERO)
                 .put("fund", Amt.ZERO)
-                .put("csClaimable", Amt.ZERO)
+                .put("csClaimable", csBook.sumClaimable().setScale(6, RoundingMode.DOWN))
                 .put("asksEscrow", Amt.ZERO)
                 .put("bonds", Amt.ZERO)
-                .put("bondDeposits", Amt.ZERO)
+                .put("bondDeposits", csBook.sumBondDeposits())
                 .put("reserve", Amt.ZERO)
-                .put("dust", Amt.ZERO)
-                .put("csLiabilities", Amt.ZERO)
+                .put("dust", csBook.dust)
+                .put("csLiabilities", csBook.sumClaimable().add(csBook.sumBondDeposits()).add(csBook.dust)
+                        .setScale(6, RoundingMode.DOWN))
                 .end();
     }
 }

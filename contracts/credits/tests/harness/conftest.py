@@ -121,3 +121,10 @@ def rel():
     """One relayer's identities (no contract state)."""
     import bridge as bm
     return bm.make_relayers(1)[0]
+
+
+@pytest.fixture
+def r1():
+    """The node wallet of a would-be relayer (a Credits key)."""
+    import bridge as bm
+    return bm.key("r1")

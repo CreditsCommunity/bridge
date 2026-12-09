@@ -39,11 +39,6 @@ def test_transfer_to_invalid_address_refused(bridge, alice):
     bridge.fails(alice, "transfer", S(b58(b"\x01" * 31)), D("1"), prefix="address")
 
 
-def test_payable_refused_until_task3(bridge, alice):
-    r = bridge.pay(alice, "1", "bond")
-    assert not r["ok"] and "state: not yet" in r["error"]
-
-
 def test_approve_and_getters(bridge, alice, bob):
     bridge.ok(alice, "approve", S(b58(bob)), D("2.5"))
     assert Decimal(bridge.get("allowance", S(b58(alice)), S(b58(bob)))) == Decimal("2.5")

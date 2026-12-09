@@ -128,6 +128,11 @@ class Bridge:
         data = text.encode() if isinstance(text, str) else bytes(text)
         return self.call(who, "payable", v_dec(amount), v_bytes(data))
 
+    def pay_fails(self, who: bytes, amount: str, text, prefix: str) -> str:
+        """A payable that must throw (the node then returns the CS): state unchanged, nothing emitted."""
+        data = text.encode() if isinstance(text, str) else bytes(text)
+        return self.fails(who, "payable", v_dec(amount), v_bytes(data), prefix=prefix)
+
     def accounts(self) -> dict:
         """getAccounts, with the two ledger identities checked (§10 I5 exactly; I4's sum of CS)."""
         a = self.getj("getAccounts")

@@ -1206,11 +1206,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      *
      * At most MAX_MINT_HASHES hashes per id. A new hash evicts the one with the fewest active
      * approvers (ties: the newest), never the minted one; the evicted approvers may rejoin an
-     * existing hash but never add a new one. So every slot adds at most one hash per id, and a
-     * minority (< T) cannot keep a hash with T honest active approvers out: each eviction of it
-     * costs the attackers a slot that never added a hash, and once they have none left the
-     * honest hash, re-added by an honest slot that never added one, stays and its evicted
-     * approvers rejoin it (MintsTest.testEvictionCannotBlockHonestMint, testAdversarialInterleavings).
+     * existing hash but never add a new one (approve returns "evicted"), so every slot adds at
+     * most one hash per id before the mint. Liveness needs the relayer rule of the README: a
+     * relayer re-sends its approval while getMint shows its slot evicted or absent. Then a
+     * minority (a < T ≤ 7) cannot keep out a hash that T honest active slots approve: each
+     * eviction of it costs the attackers a slot that never added a hash, so at most a − 2
+     * evictions happen, the i-th removing at most floor((2 + i) / 2) honest approvals; in total
+     * fewer than T, so an honest approver is always left in the hash, and once the attackers'
+     * fresh slots are spent the evicted honest slots rejoin it (MintsTest liveness tests). The
+     * evicted mask is cleared at the mint, so any slot may then record a dissenting hash.
      */
     static final class Mints implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -1370,8 +1374,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     }
                     e = append(e, d.words, bit);
                     i = hashes(e) - 1;
+                } else {
+                    // an evicted approver only rejoins an existing hash: not recorded, no mark; it
+                    // re-sends while getMint shows it evicted (README, relayer rule)
+                    where.put(id, e);
+                    return new MintResult("evicted", 0, 0L, null, false);
                 }
-                // else: an evicted approver only rejoins an existing hash; not recorded, no mark
                 if (i > 0 && minted(e)) {
                     marks |= bit;                   // disagrees with the minted data
                 }
@@ -1408,6 +1416,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             e = toFront(e, i);
             e[E_META] |= META_MINTED;
             e[E_TIME] = now;
+            e[E_EVICTED] = 0L;                      // after the mint any slot may record a dissenting hash
             pending.remove(id);
             records.put(id, e);
             if (records.size() > MAX_MINT_RECORDS) {
@@ -1511,7 +1520,45 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return used;
         }
 
-        /** getMint (Decision 26): {"id","status":"none|pending|minted|mismatch","hashes":[{"hash","count"}]}. */
+        /**
+         * Where a slot's approval of an id stands: the index of the hash it is counted for (≥ 0),
+         * SLOT_EVICTED (its approval was evicted: re-send), or SLOT_NONE (no approval recorded).
+         */
+        int slotState(long id, int slot) {
+            long[] e = isMinted(id) ? records.get(id) : pending.get(id);
+            if (e == null) {
+                return SLOT_NONE;
+            }
+            long bit = 1L << slot;
+            for (int j = 0; j < hashes(e); j++) {
+                if ((mask(e, j) & bit) != 0) {
+                    return j;
+                }
+            }
+            return (e[E_EVICTED] & bit) != 0 ? SLOT_EVICTED : SLOT_NONE;
+        }
+
+        static final int SLOT_NONE = -2, SLOT_EVICTED = -1;
+
+        private static String slots(long mask) {
+            StringBuilder b = new StringBuilder("[");
+            for (int s = 0; s < 64; s++) {
+                if ((mask & (1L << s)) != 0) {
+                    if (b.length() > 1) {
+                        b.append(',');
+                    }
+                    b.append(s);
+                }
+            }
+            return b.append(']').toString();
+        }
+
+        /**
+         * getMint (Decision 26, with the slots added for the relayer rule of the README):
+         * {"id","status":"none|pending|minted|mismatch","hashes":[{"hash","count","slots"}],"evicted"}.
+         * slots: the slots counted for that hash; evicted: the slots whose approval was evicted and
+         * that are not counted for any hash now.
+         */
         String json(long id, long activeMask) {
             boolean isMinted = isMinted(id);
             long[] e = isMinted ? records.get(id) : pending.get(id);
@@ -1523,9 +1570,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     list.append(',');
                 }
                 list.append(Json.obj().put("hash", hashHex(e, j))
-                        .put("count", Long.bitCount(mask(e, j) & activeMask)).end());
+                        .put("count", Long.bitCount(mask(e, j) & activeMask)).raw("slots", slots(mask(e, j))).end());
             }
-            return Json.obj().put("id", id).put("status", status).raw("hashes", list.append(']').toString()).end();
+            return Json.obj().put("id", id).put("status", status).raw("hashes", list.append(']').toString())
+                    .raw("evicted", slots(e == null ? 0L : e[E_EVICTED] & ~seen(e))).end();
         }
     }
 
@@ -1922,8 +1970,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // ---- Bridge (§5.4, §5.7) ------------------------------------------------------------------
 
     /**
-     * A relayer's approval of a deposit (§5.7): "pending k", "minted", "done" or "mismatch". A
-     * mismatch starts the full mint-mismatch pause and is returned, not thrown.
+     * A relayer's approval of a deposit (§5.7): "pending k", "minted", "done", "mismatch" or
+     * "evicted" (the caller's earlier approval was evicted and this hash is not present: nothing is
+     * recorded; re-send while getMint lists the slot as evicted, README). A mismatch starts the full
+     * mint-mismatch pause once and is returned, not thrown.
      */
     public String approveMint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash,
                               String version) {
@@ -1942,6 +1992,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         if (r.newConflict) {                // the pause starts once, when the conflict appears
             pause.mismatch(now, depositId);
+        }
+        if ("evicted".equals(r.code)) {
+            return r.code;                  // nothing recorded: re-send once the hash is back (README)
         }
         if (!"done".equals(r.code) || mints.recentlyMinted(depositId, now)) {
             rewards.countApproval(slot, depositId, now);

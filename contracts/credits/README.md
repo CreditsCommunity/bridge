@@ -116,7 +116,39 @@ the order shown; amounts are strings.
 | `pauseHash(nonce, deadline)` | `0x`+64 hex: `hashStruct(Pause)` |
 | `recover(digestHex, sigHex)` | the signer, lowercase `0x`+40 hex, or `""` for an invalid or high-`s` signature or a `v` other than 27/28 (as the vault: OpenZeppelin `tryRecover`); malformed hex throws `signature` |
 | `recoverMany(digestHex, sigsHex)` | `recover` for 1–16 concatenated signatures over one digest, in one call, the results joined by `,`; changes nothing; the harness times T = 7 recoveries per call with it (§5.11) |
+| `getMint(id)` | `{"id","status":"none\|pending\|minted\|mismatch","hashes":[{"hash","count","slots"}],"evicted"}`: per data hash (Decision 12; the minted hash first) the count of active approvers and the slots counted for it; `evicted`: the slots whose approval was evicted and that are counted nowhere now (cleared at the mint). An id below `getMintedBelow()` whose record was dropped answers `minted` with no hashes |
+| `getMintedBelow()` | every deposit id below it is minted |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund`, §10 I5) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
+
+## Mint approvals: the relayer rule
+
+`approveMint(depositId, to, amount, maxCsPrice, evmTxHash, version)` returns `pending k`,
+`minted`, `done`, `mismatch` or `evicted` (§5.7). The contract keeps at most 3 distinct data hashes
+per deposit id. A new hash evicts the one with the fewest active approvers (ties: the newest),
+never the minted one. An evicted slot may rejoin a hash that is present but never add a new one:
+if its hash is absent the call records nothing and returns `evicted`. A recorded approval
+(`pending k`) can therefore be evicted later, by other relayers' calls.
+
+**Rule for relayers:** an approval is final only when the id is minted. Until then, once per round
+(every poll of the deposit), read `getMint(id)`; if the relayer's slot is in no hash's `slots`
+(listed in `evicted`, or absent because the entry expired after 30 days or the slot was reused),
+send the same `approveMint` again. The answer `evicted` means the hash is absent for now: try again
+next round. A relayer never approves different data for the same id.
+
+Why it is needed and why it is enough (`MintsTest`): with one approval per relayer, `a < T`
+attackers can evict the honest hash and leave it below `T` for good (the review schedule N = 7,
+T = 4). With the rule they cannot:
+- every eviction of the honest hash needs an attacker slot that has never added a hash, so there
+  are at most `a − 2` such evictions;
+- the i-th of them removes at most floor((2 + i) / 2) honest approvals, because the two other
+  hashes must have at least as many active approvers, and those approvers are attackers;
+- in total that is fewer than `T ≤ 7` honest approvals (at most 6 for a = 6), so some honest
+  approval always remains in the hash, and the hash stays present;
+- once the attackers' fresh slots are spent, the evicted honest relayers rejoin it at their next
+  round, so it reaches `T` within `a + 2` rounds.
+
+After the mint the evicted mask is cleared, so any relayer may record a dissenting hash and
+`mint-mismatch` detection cannot be suppressed.
 
 ## EIP-712 and vectors
 

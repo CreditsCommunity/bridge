@@ -225,7 +225,8 @@ final class MintsTest {
         Check.isTrue(!r.newConflict, "a retry never pauses again");
         Check.eq(1, m.conflicts.size());
         Check.eq("{\"id\":4,\"status\":\"mismatch\",\"hashes\":[{\"hash\":\"" + a.hashHex
-                + "\",\"count\":2},{\"hash\":\"" + b.hashHex + "\",\"count\":2}]}", m.json(4, all4));
+                + "\",\"count\":2,\"slots\":[0,1]},{\"hash\":\"" + b.hashHex
+                + "\",\"count\":2,\"slots\":[2,3]}],\"evicted\":[]}", m.json(4, all4));
         Check.eq("done", m.approve(a, 3, all4, t, T0 + 5, NEXT, NONE).code);
     }
 
@@ -283,8 +284,9 @@ final class MintsTest {
         Check.eq(-1, CsUsdcBridge.Mints.find(e, data(0, "13").words));
         // an evicted slot never adds a hash again: not recorded, no mark
         CsUsdcBridge.MintResult r = m.approve(data(0, "99"), 2, all8, 5, T0, NEXT, NONE);
-        Check.eq("pending", r.code);
+        Check.eq("evicted", r.code);
         Check.eq(0, r.count);
+        Check.eq(CsUsdcBridge.Mints.SLOT_EVICTED, m.slotState(0, 2));
         Check.eq(0L, r.orphanMask);
         Check.eq(-1, CsUsdcBridge.Mints.find(m.pending.get(0L), data(0, "99").words));
         // but it may rejoin an existing hash; the honest hash collects the threshold
@@ -296,6 +298,270 @@ final class MintsTest {
         }
         Check.eq("minted", r.code);
         Check.eq(5, r.count);
+    }
+
+    // ---- liveness under eviction: the relayer rule (README) -----------------------------------
+
+    /**
+     * Fix round 2, reviewer's schedule (N = 7, T = 4, attackers 4, 5, 6; honest 0-3): with one
+     * approval per honest relayer the honest hash is stuck at pending 3; the relayer rule (re-send
+     * while getMint shows the slot evicted) is needed, and one re-send is enough.
+     */
+    static void testReviewerScheduleNeedsAndSufficesRetry() {
+        CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
+        long all7 = 0x7fL;
+        int t = CsUsdcBridge.threshold(7);
+        Check.eq(4, t);
+        CsUsdcBridge.MintData h = data(0, "1500");
+        CsUsdcBridge.MintData x = data(0, "2001");
+        CsUsdcBridge.MintData y = data(0, "2002");
+        CsUsdcBridge.MintData z = data(0, "2003");
+        Check.eq("pending 1", code(m.approve(x, 4, all7, t, T0, NEXT, NONE)));
+        Check.eq("pending 1", code(m.approve(y, 5, all7, t, T0, NEXT, NONE)));
+        Check.eq("pending 1", code(m.approve(h, 0, all7, t, T0, NEXT, NONE)));
+        Check.eq("pending 1", code(m.approve(z, 6, all7, t, T0, NEXT, NONE)));      // evicts H (tie, newest)
+        Check.eq(CsUsdcBridge.Mints.SLOT_EVICTED, m.slotState(0, 0));
+        Check.eq("pending 1", code(m.approve(h, 1, all7, t, T0, NEXT, NONE)));      // re-adds H, evicts Z
+        Check.eq("pending 2", code(m.approve(x, 6, all7, t, T0, NEXT, NONE)));      // a6 rejoins X
+        Check.eq("pending 2", code(m.approve(h, 2, all7, t, T0, NEXT, NONE)));
+        Check.eq("pending 3", code(m.approve(h, 3, all7, t, T0, NEXT, NONE)));
+        // approving once: stuck (the entry would expire after 30 days)
+        Check.isTrue(!m.isMinted(0), "one approval each is not enough");
+        Check.isTrue(m.json(0, all7).endsWith("\"evicted\":[0]}"), m.json(0, all7));
+        // the relayer rule: slot 0 sees itself evicted and re-sends once
+        CsUsdcBridge.MintResult r = m.approve(h, 0, all7, t, T0, NEXT, NONE);
+        Check.eq("minted", r.code);
+        Check.eq(4, r.count);
+        Check.eq(h.hashHex, CsUsdcBridge.Mints.hashHex(m.records.get(0L), 0));
+    }
+
+    /** A greedy adversary after every honest action; honest relayers follow the rule, or approve once. */
+    static void testRetryRuleLivenessGreedy() {
+        int[][] cases = {{7, 4, 6}, {13, 7, 7, 8, 9, 10, 11, 12}, {13, 7, 0, 1, 2, 3, 4, 5}, {64, 7, 58, 59, 60, 61, 62, 63},
+                {64, 7, 0, 1, 2, 3, 4, 5}};
+        for (int[] c : cases) {
+            int n = c[0];
+            int t = c[1];
+            int[] att = Arrays.copyOfRange(c, 2, c.length);
+            if (n == 7) {
+                att = new int[]{4, 5, 6};
+            }
+            Check.eq(t, CsUsdcBridge.threshold(n));
+            Sim retry = new Sim(n, t, att, true, null);
+            int rounds = retry.run(att.length + 2);
+            System.out.println("    greedy N=" + n + " T=" + t + " attackers=" + Arrays.toString(att) + ": minted in round "
+                    + rounds);
+            Check.isTrue(rounds > 0, "N=" + n + ": the rule makes the honest hash mint");
+            Check.isTrue(retry.mintedHonest(), "N=" + n + ": the honest hash is minted");
+        }
+        // the rule is needed: the same adversary blocks relayers that approve once
+        Check.isTrue(new Sim(7, 4, new int[]{4, 5, 6}, false, null).run(10) < 0, "N=7 once: stuck");
+        Check.isTrue(new Sim(13, 7, new int[]{7, 8, 9, 10, 11, 12}, false, null).run(10) < 0, "N=13 once: stuck");
+    }
+
+    /** Random adversaries (< T attackers, random moves after every honest action), the relayer rule. */
+    static void testRetryRuleLivenessRandom() {
+        for (int seed = 0; seed < 400; seed++) {
+            Random rnd = new Random(seed);
+            int n = 4 + rnd.nextInt(61);
+            int t = CsUsdcBridge.threshold(n);
+            int na = 1 + rnd.nextInt(Math.min(t - 1, n - t));
+            List<Integer> all = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                all.add(i);
+            }
+            java.util.Collections.shuffle(all, rnd);
+            int[] att = new int[na];
+            for (int i = 0; i < na; i++) {
+                att[i] = all.get(i);
+            }
+            Sim sim = new Sim(n, t, att, true, rnd);
+            int rounds = sim.run(na + 2);
+            Check.isTrue(rounds > 0 && sim.mintedHonest(), "seed " + seed + " N=" + n + " a=" + na + ": no honest mint");
+        }
+    }
+
+    private static String code(CsUsdcBridge.MintResult r) {
+        return "pending".equals(r.code) ? "pending " + r.count : r.code;
+    }
+
+    /**
+     * Rounds of honest relayers on deposit 0 (slots in order, the attackers left out). retry: a
+     * relayer sends when its slot is not counted (evicted or absent: the README rule); otherwise
+     * once, in round 1. After every honest send the adversary acts: random moves (rnd) or greedy
+     * (fill the table, add a hash whenever it would evict the honest one, rejoin the weakest bogus
+     * hash when evicted).
+     */
+    static final class Sim {
+        final CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
+        final long active;
+        final int n;
+        final int t;
+        final int[] att;
+        final boolean retry;
+        final Random rnd;
+        final CsUsdcBridge.MintData h = data(0, "1500");
+        final java.util.TreeMap<String, CsUsdcBridge.MintData> bogus = new java.util.TreeMap<>();
+        int next = 3000;
+
+        Sim(int n, int t, int[] att, boolean retry, Random rnd) {
+            this.n = n;
+            this.t = t;
+            this.att = att;
+            this.retry = retry;
+            this.rnd = rnd;
+            this.active = n == 64 ? -1L : (1L << n) - 1;
+        }
+
+        boolean mintedHonest() {
+            return m.isMinted(0) && h.hashHex.equals(CsUsdcBridge.Mints.hashHex(m.records.get(0L), 0));
+        }
+
+        boolean isAttacker(int s) {
+            for (int a : att) {
+                if (a == s) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** The round in which the honest hash was minted, or -1 after maxRounds. */
+        int run(int maxRounds) {
+            adversary();                                  // the attackers may move first
+            for (int round = 1; round <= maxRounds; round++) {
+                for (int s = 0; s < n; s++) {
+                    if (m.isMinted(0)) {
+                        return mintedHonest() ? round : -1;
+                    }
+                    if (isAttacker(s)) {
+                        continue;
+                    }
+                    boolean send = retry ? m.slotState(0, s) < 0 : round == 1;
+                    if (send) {
+                        m.approve(h, s, active, t, T0, NEXT, NONE);
+                        adversary();
+                    }
+                }
+                if (m.isMinted(0)) {
+                    return mintedHonest() ? round : -1;
+                }
+            }
+            return -1;
+        }
+
+        private void adversary() {
+            for (int pass = 0; pass < 3; pass++) {
+                for (int a : att) {
+                    if (m.isMinted(0)) {
+                        Check.isTrue(mintedHonest(), "a minority never mints");
+                        return;
+                    }
+                    if (rnd != null) {
+                        switch (rnd.nextInt(5)) {
+                            case 0:
+                                add(a);
+                                break;
+                            case 1:
+                                joinWeakest(a);
+                                break;
+                            case 2:
+                                greedy(a);
+                                break;
+                            default:
+                                break;
+                        }
+                    } else {
+                        greedy(a);
+                    }
+                }
+            }
+        }
+
+        private void greedy(int a) {
+            long[] e = m.pending.get(0L);
+            int st = m.slotState(0, a);
+            if (st == CsUsdcBridge.Mints.SLOT_EVICTED) {
+                joinWeakest(a);
+            } else if (st == CsUsdcBridge.Mints.SLOT_NONE) {
+                boolean full = e != null && CsUsdcBridge.Mints.hashes(e) >= CsUsdcBridge.MAX_MINT_HASHES;
+                if (bogusIn(e) < CsUsdcBridge.MAX_MINT_HASHES - 1 && !full || full && victimIsHonest(e)) {
+                    add(a);
+                }
+            }
+        }
+
+        private int bogusIn(long[] e) {
+            int b = 0;
+            for (int j = 0; e != null && j < CsUsdcBridge.Mints.hashes(e); j++) {
+                if (bogus.containsKey(CsUsdcBridge.Mints.hashHex(e, j))) {
+                    b++;
+                }
+            }
+            return b;
+        }
+
+        private boolean victimIsHonest(long[] e) {
+            int victim = -1;
+            int fewest = Integer.MAX_VALUE;
+            for (int j = 0; j < CsUsdcBridge.Mints.hashes(e); j++) {
+                int c = Long.bitCount(CsUsdcBridge.Mints.mask(e, j) & active);
+                if (c <= fewest) {
+                    victim = j;
+                    fewest = c;
+                }
+            }
+            return h.hashHex.equals(CsUsdcBridge.Mints.hashHex(e, victim));
+        }
+
+        private void add(int a) {
+            CsUsdcBridge.MintData d = data(0, String.valueOf(next++));
+            bogus.put(d.hashHex, d);
+            m.approve(d, a, active, t, T0, NEXT, NONE);
+        }
+
+        private void joinWeakest(int a) {
+            long[] e = m.pending.get(0L);
+            if (e == null) {
+                return;
+            }
+            CsUsdcBridge.MintData best = null;
+            int fewest = Integer.MAX_VALUE;
+            for (int j = 0; j < CsUsdcBridge.Mints.hashes(e); j++) {
+                CsUsdcBridge.MintData d = bogus.get(CsUsdcBridge.Mints.hashHex(e, j));
+                int c = Long.bitCount(CsUsdcBridge.Mints.mask(e, j) & active);
+                if (d != null && c < fewest) {
+                    best = d;
+                    fewest = c;
+                }
+            }
+            if (best != null) {
+                m.approve(best, a, active, t, T0, NEXT, NONE);
+            }
+        }
+    }
+
+    /** Security review B: evictions before the mint do not stop a slot from dissenting after it. */
+    static void testEvictedClearedAtMint() {
+        CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
+        long all8 = 0xffL;
+        CsUsdcBridge.MintData a = data(0, "100");
+        CsUsdcBridge.MintData c = data(0, "300");
+        m.approve(a, 0, all8, 2, T0, NEXT, NONE);
+        m.approve(data(0, "200"), 1, all8, 2, T0, NEXT, NONE);
+        m.approve(c, 2, all8, 2, T0, NEXT, NONE);
+        m.approve(data(0, "400"), 3, all8, 2, T0, NEXT, NONE);            // evicts C: slot 2 evicted
+        Check.eq(CsUsdcBridge.Mints.SLOT_EVICTED, m.slotState(0, 2));
+        Check.eq("evicted", m.approve(c, 2, all8, 2, T0, NEXT, NONE).code);
+        Check.eq("minted", m.approve(a, 4, all8, 2, T0, NEXT, NONE).code);
+        Check.eq(0L, m.records.get(0L)[CsUsdcBridge.Mints.E_EVICTED]);
+        CsUsdcBridge.MintResult r = m.approve(c, 2, all8, 2, T0, NEXT, NONE);   // recorded now
+        Check.eq("pending", r.code);
+        Check.eq(1, r.count);
+        r = m.approve(c, 5, all8, 2, T0, NEXT, NONE);
+        Check.eq("mismatch", r.code);
+        Check.isTrue(r.newConflict);
+        Check.eq(c.hashHex, m.conflicts.get(0L)[1]);
     }
 
     /** Reviewer's attack: attackers fill the table and react after every honest approval. */

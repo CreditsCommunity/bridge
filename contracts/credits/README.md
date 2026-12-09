@@ -142,7 +142,8 @@ is burnt and recorded as a kind-0 claim. When 2 × `WITHDRAWAL_BUCKET` records a
 `applyRelayer(evmWallet, evmSigner, csReturn, signatureUrl, nodeApi, version, walletSig, signerSig)`
 returns the relayer id. It needs a bond deposit (`payable` `bond`) of exactly the bond amount
 (`bond`), which becomes `bondCs`; `walletSig` and `signerSig` are the `Bind` signatures (§4.1) of
-`evmWallet` and `evmSigner` with nonce 0 (`signature`); an `evmWallet` bound to no other relayer and
+`evmWallet` and `evmSigner`, both mandatory (the signer proves it holds its key), with the node
+wallet's nonce: 0, or the `bindNonce` its last compacted record reached (`signature`); an `evmWallet` bound to no other relayer and
 not a registered signer key, an `evmSigner` different from `evmWallet`, never registered before (M1)
 and not a relayer's `evmWallet`, a `csReturn` other than the contract, an `https://` `signatureUrl`
 (≤ 200 characters) and a `nodeApi` of 1–128 printable characters (`address`). At most 8 `Applied`
@@ -154,10 +155,12 @@ Every later `Bind` and every `Leave` signs the record's current `bindNonce` (sho
 `getRelayer`), which then grows by one, so a used signature never passes again (`signature`):
 `setRelayerReturn(csReturn, walletSig)` (signed by `evmWallet` over the current `evmSigner`) and
 `rotateSigner(evmSigner, walletSig, signerSig)` (signed by `evmWallet` and the new key over the
-unchanged `csReturn`; at most 16 keys per record; open from `Normal` on). A rotation of a relayer
-in the current signer set records a new set. `cancelApplication()` (status `Applied`, 7 days after
+unchanged `csReturn`; both signatures mandatory; status `Active` or `Inactive`; at most 16 keys per
+record; open from `Normal` on). A rotation of a relayer in the current signer set records a new set,
+and is refused (`state`) when that set cannot be recorded (fewer than 2 members). `cancelApplication()` (status `Applied`, 7 days after
 applying, `time`) credits the bond to `csReturn` and removes the record: node wallet, Polygon wallet
-and slot are free again, the signer key never. `setSignatureUrl(url)` changes the URL at once. A
+and slot are free again, the signer key never; the record's `bindNonce` stays as the node wallet's
+nonce floor, so no `Bind` or `Leave` signed for the old record passes again. `setSignatureUrl(url)` changes the URL at once. A
 relayer's node wallet cannot `setReturnAddress` (`state`): its CS go to `csReturn`.
 
 Signer sets (Decision 14) hold the `Active` relayers and those `Inactive` for divergence alone for

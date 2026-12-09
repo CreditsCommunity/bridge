@@ -681,6 +681,64 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
+    /**
+     * Bind and Leave signatures (§4.1, D14, D15) in the domain CreditsUsdcBridgeBind/1 on chainId,
+     * creditsContract = contract. Every failure throws "signature" (a missing or malformed
+     * signature too).
+     */
+    static final class Bind {
+        private Bind() {
+        }
+
+        static byte[] bindDigest(long chainId, String contract, String node, String evmWallet, String evmSigner,
+                                 String csReturn, long nonce) {
+            byte[] s = Eip712.hashBind(Addr.credits(node), evmWallet, evmSigner, Addr.credits(csReturn), chainId,
+                    Addr.credits(contract), nonce);
+            return Eip712.digest(Eip712.domainBind(chainId), s);
+        }
+
+        static byte[] leaveDigest(long chainId, String contract, String node, long nonce) {
+            byte[] s = Eip712.hashLeave(Addr.credits(node), chainId, Addr.credits(contract), nonce);
+            return Eip712.digest(Eip712.domainBind(chainId), s);
+        }
+
+        private static boolean signedBy(byte[] digest, String sigHex, String who) {
+            return who.equals(Secp.recoverAddress(digest, Hex.bytes(sigHex, 65, "signature")));
+        }
+
+        /**
+         * Both keys signed the Bind (applyRelayer, rotateSigner): walletSig by evmWallet and signerSig
+         * by evmSigner, each mandatory, so a relayer proves it holds the signer key it registers.
+         */
+        static void verify(long chainId, String contract, String node, String evmWallet, String evmSigner,
+                           String csReturn, long nonce, String walletSig, String signerSig) {
+            byte[] d = bindDigest(chainId, contract, node, evmWallet, evmSigner, csReturn, nonce);
+            if (!signedBy(d, walletSig, evmWallet)) {
+                throw err("signature", "walletSig is not evmWallet's Bind signature with nonce " + nonce);
+            }
+            if (!signedBy(d, signerSig, evmSigner)) {
+                throw err("signature", "signerSig is not evmSigner's Bind signature with nonce " + nonce);
+            }
+        }
+
+        /** Only evmWallet signed the Bind (setRelayerReturn: the signer key is the registered one). */
+        static void verifyWallet(long chainId, String contract, String node, String evmWallet, String evmSigner,
+                                 String csReturn, long nonce, String walletSig) {
+            if (!signedBy(bindDigest(chainId, contract, node, evmWallet, evmSigner, csReturn, nonce), walletSig,
+                    evmWallet)) {
+                throw err("signature", "walletSig is not evmWallet's Bind signature with nonce " + nonce);
+            }
+        }
+
+        /** evmWallet signed Leave with this nonce. */
+        static void verifyLeave(long chainId, String contract, String node, String evmWallet, long nonce,
+                                String walletSig) {
+            if (!signedBy(leaveDigest(chainId, contract, node, nonce), walletSig, evmWallet)) {
+                throw err("signature", "walletSig is not evmWallet's Leave signature with nonce " + nonce);
+            }
+        }
+    }
+
     /** Merkle trees of keccak(left ‖ right) over 32-byte leaves (Decision 13). */
     static final class Merkle {
         private Merkle() {
@@ -1948,6 +2006,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final TreeMap<String, Long> byNode = new TreeMap<>();
         final TreeMap<String, Long> byEvmWallet = new TreeMap<>();
         final TreeMap<String, SignerUse> signerHistory = new TreeMap<>();
+        /**
+         * Node wallet of a compacted record → its bindNonce then: a reapplication signs from there,
+         * so no Bind or Leave signed for the old record passes again (a Leave names no signer). At
+         * most one entry per signer key in signerHistory (every compacted record registered one),
+         * so it is bounded by MAX_SIGNER_HISTORY; the entry is dropped when the wallet reapplies.
+         */
+        final TreeMap<String, Long> nonceFloor = new TreeMap<>();
         final java.util.ArrayList<SignerSetRecord> sets = new java.util.ArrayList<>();      // last MAX_SIGNER_SETS
         final java.util.ArrayList<String> olderSetHashes = new java.util.ArrayList<>();     // nonces olderFirst..
         long olderFirst;
@@ -2079,7 +2144,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             freeSlot();
         }
 
-        /** A new Applied record with the lowest free slot; Bind nonce 0 is used, so bindNonce = 1. */
+        /** The Bind nonce an application of this node wallet signs: 0, or what its compacted records used. */
+        long applyNonce(String node) {
+            Long f = nonceFloor.get(node);
+            return f == null ? 0L : f;
+        }
+
+        /** A new Applied record with the lowest free slot; it signed applyNonce(node), so bindNonce is one more. */
         Relayer add(String node, String evmWallet, String evmSigner, String csReturn, String url, String api,
                     String version, BigDecimal bond, long now) {
             checkNew(node, evmWallet, evmSigner);
@@ -2089,7 +2160,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             r.evmWallet = evmWallet;
             r.evmSigner = evmSigner;
             r.csReturn = csReturn;
-            r.bindNonce = 1L;
+            r.bindNonce = applyNonce(node) + 1;
             r.signatureUrl = url;
             r.nodeApi = api;
             r.status = RS_APPLIED;
@@ -2101,15 +2172,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             r.keys = 1;
             relayers.put(r.id, r);
             byNode.put(node, r.id);
+            nonceFloor.remove(node);
             byEvmWallet.put(evmWallet, r.id);
             signerHistory.put(evmSigner, new SignerUse(r.id, now));
             return r;
         }
 
-        /** The rules of rotate; changes nothing. */
-        void checkRotate(Relayer r, String evmSigner) {
-            if (r.status != RS_APPLIED && r.status != RS_ACTIVE && r.status != RS_INACTIVE) {
+        /**
+         * The rules of rotate; changes nothing. Active or Inactive only (an applicant is in no set and
+         * may cancel and reapply). In the current set, the set carrying the new key must be
+         * recordable: with fewer than 2 members the vault would keep the old key (F5).
+         */
+        void checkRotate(Relayer r, String evmSigner, long now) {
+            if (r.status != RS_ACTIVE && r.status != RS_INACTIVE) {
                 throw err("state", "status " + Relayer.STATUS[r.status]);
+            }
+            if (inCurrent(r) && memberCount(now) < 2) {
+                throw err("state", "no signer set of 2 members can carry the new key");
             }
             checkSigner(evmSigner, r.evmWallet);
             if (r.keys >= MAX_KEYS_PER_RELAYER) {
@@ -2119,7 +2198,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** Replaces the signer key; the old one stays in signerHistory with its end time. */
         void rotate(Relayer r, String evmSigner, long now) {
-            checkRotate(r, evmSigner);
+            checkRotate(r, evmSigner, now);
             SignerUse old = signerHistory.get(r.evmSigner);
             if (old != null && old.until == Long.MAX_VALUE) {
                 old.until = now;
@@ -2129,7 +2208,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             r.keys++;
         }
 
-        /** Removes a terminal record: node wallet, Polygon wallet and slot become free, the key stays (M1). */
+        /**
+         * Removes a terminal record: node wallet, Polygon wallet and slot become free; the key stays
+         * (M1) and the node wallet's bindNonce stays as its nonce floor.
+         */
         void compact(Relayer r, long now) {
             if (nonTerminal(r.status) || r.bondCs.signum() != 0) {
                 throw err("state", "only a terminal record without bond is compacted");
@@ -2139,6 +2221,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 u.until = now;
             }
             byNode.remove(r.nodeWallet);
+            nonceFloor.put(r.nodeWallet, r.bindNonce);
             byEvmWallet.remove(r.evmWallet);
             relayers.remove(r.id);
         }
@@ -2763,22 +2846,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     // ---- Relayers (§5.4) -------------------------------------------------------------------------
 
-    /**
-     * Throws "signature" unless walletSig (and signerSig, when not null) are Bind signatures (§4.1)
-     * of evmWallet (and evmSigner) over these values, chain EVM_CHAIN_ID and this contract.
-     */
+    /** Bind.verify on this contract and EVM_CHAIN_ID: both signatures mandatory ("signature"). */
     private void verifyBind(String node, String evmWallet, String evmSigner, String csReturn, long nonce,
                             String walletSig, String signerSig) {
-        byte[] s = Eip712.hashBind(Addr.credits(node), evmWallet, evmSigner, Addr.credits(csReturn), EVM_CHAIN_ID,
-                Addr.credits(contractAddress), nonce);
-        byte[] digest = Eip712.digest(Eip712.domainBind(EVM_CHAIN_ID), s);
-        if (!evmWallet.equals(Secp.recoverAddress(digest, Hex.bytes(walletSig, 65, "signature")))) {
-            throw err("signature", "walletSig is not evmWallet's Bind signature with nonce " + nonce);
-        }
-        if (signerSig != null
-                && !evmSigner.equals(Secp.recoverAddress(digest, Hex.bytes(signerSig, 65, "signature")))) {
-            throw err("signature", "signerSig is not evmSigner's Bind signature with nonce " + nonce);
-        }
+        Bind.verify(EVM_CHAIN_ID, contractAddress, node, evmWallet, evmSigner, csReturn, nonce, walletSig, signerSig);
     }
 
     /** Printable ASCII without spaces, 1 to max characters ("address" otherwise). */
@@ -2805,7 +2876,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * Applies as a relayer (§5.4): the caller's whole bond deposit (exactly the bond amount) becomes
-     * its bond; evmWallet and evmSigner sign Bind with nonce 0 (a node wallet with no record).
+     * its bond; evmWallet and evmSigner both sign Bind with the node wallet's nonce (0, or the floor
+     * its compacted records left, Registry.applyNonce).
      * Status Applied with the lowest free slot (its old approvals are cleared, Decision 8); in Normal
      * the 14-day vote opens. Returns the relayer id.
      */
@@ -2823,7 +2895,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (deposit == null || deposit.compareTo(params.bondAmount) != 0) {
             throw err("bond", "a bond deposit of exactly " + params.bondAmount.toPlainString() + " CS is needed");
         }
-        verifyBind(initiator, wallet, signer, ret, 0L, walletSig, signerSig);
+        verifyBind(initiator, wallet, signer, ret, registry.applyNonce(initiator), walletSig, signerSig);
         Relayer r = registry.add(initiator, wallet, signer, ret, signatureUrl, nodeApi, version,
                 csBook.removeBondDeposit(initiator), now);
         mints.clearSlot(r.slot);
@@ -2860,21 +2932,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         begin(M_SET_RELAYER_RETURN);
         Relayer r = callerRecord();
         String ret = target(csReturn);
-        verifyBind(r.nodeWallet, r.evmWallet, r.evmSigner, ret, r.bindNonce, walletSig, null);
+        Bind.verifyWallet(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.evmSigner, ret, r.bindNonce,
+                walletSig);
         r.csReturn = ret;
         r.bindNonce++;
     }
 
     /**
      * A new signer key (§5.4): Bind by the registered evmWallet and the new key over the unchanged
-     * csReturn and bindNonce; the key was never registered (M1). If the relayer is in the current
-     * signer set, a new set carrying the new key is recorded (F3).
+     * csReturn and bindNonce; the key was never registered (M1); status Active or Inactive. If the
+     * relayer is in the current signer set, a new set carrying the new key is recorded (F3); when
+     * that set cannot be recorded (fewer than 2 members) the rotation is refused (state).
      */
     public void rotateSigner(String evmSigner, String walletSig, String signerSig) {
         long now = begin(M_ROTATE_SIGNER);
         Relayer r = callerRecord();
         String signer = Addr.evm(evmSigner);
-        registry.checkRotate(r, signer);
+        registry.checkRotate(r, signer, now);
         verifyBind(r.nodeWallet, r.evmWallet, signer, r.csReturn, r.bindNonce, walletSig, signerSig);
         registry.rotate(r, signer, now);
         r.bindNonce++;
@@ -2987,16 +3061,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      */
     @Getter
     public String bindDigest(String nodeWallet, String evmWallet, String evmSigner, String csReturn, long nonce) {
-        byte[] s = Eip712.hashBind(Addr.credits(nodeWallet), evmWallet, evmSigner, Addr.credits(csReturn),
-                EVM_CHAIN_ID, Addr.credits(contractAddress), nonce);
-        return Hex.of(Eip712.digest(Eip712.domainBind(EVM_CHAIN_ID), s));
+        return Hex.of(Bind.bindDigest(EVM_CHAIN_ID, contractAddress, nodeWallet, evmWallet, evmSigner, csReturn,
+                nonce));
     }
 
     /** The EIP-712 digest evmWallet signs to leave (§4.1), same domain. 0x + 64 hex. */
     @Getter
     public String leaveDigest(String nodeWallet, long nonce) {
-        byte[] s = Eip712.hashLeave(Addr.credits(nodeWallet), EVM_CHAIN_ID, Addr.credits(contractAddress), nonce);
-        return Hex.of(Eip712.digest(Eip712.domainBind(EVM_CHAIN_ID), s));
+        return Hex.of(Bind.leaveDigest(EVM_CHAIN_ID, contractAddress, nodeWallet, nonce));
     }
 
     /**

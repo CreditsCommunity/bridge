@@ -1,5 +1,6 @@
 import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.Map;
 
 /** Relayer registry (§5.1, §5.3, Decisions 8 and 14): CsUsdcBridge.Registry driven without an executor. */
 final class RegistryTest {
@@ -267,18 +268,149 @@ final class RegistryTest {
         CsUsdcBridge.SignerSetRecord s1 = reg.recordSignerSet(T0 + 1);
         Check.isTrue(Arrays.asList(s1.signers).contains(fresh));
         Check.isTrue(!Arrays.asList(s1.signers).contains(signer(0)));
+        Check.throwsPrefix("state", () -> reg.rotate(c, evm(0x02, 0), T0 + 2));  // Applied: no rotation
         c.status = CsUsdcBridge.RS_EXITING;
         Check.throwsPrefix("state", () -> reg.rotate(c, evm(0x02, 0), T0 + 2));
+        Check.eq(signer(2), c.evmSigner);
+        Check.isTrue(!reg.signerHistory.containsKey(evm(0x02, 0)), "a refused rotation registers nothing");
+    }
+
+    /** Fix 4: in the current set, a rotation that cannot record a new set (members < 2) is refused. */
+    static void testRotateRefusedWithoutRecordableSet() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        CsUsdcBridge.Relayer a = active(reg, 0, T0);
+        CsUsdcBridge.Relayer b = active(reg, 1, T0);
+        reg.recordSignerSet(T0);
+        b.status = CsUsdcBridge.RS_INACTIVE;                                   // involuntary: members {a}
+        b.inactiveReasons = CsUsdcBridge.IR_PARTICIPATION;
+        String fresh = evm(0x05, 0);
+        Check.throwsPrefix("state", () -> reg.rotate(a, fresh, T0 + 1));
+        Check.eq(signer(0), a.evmSigner);
+        Check.eq(Long.MAX_VALUE, reg.signerHistory.get(signer(0)).until);
+        Check.isTrue(!reg.signerHistory.containsKey(fresh));
+        Check.eq(1, a.keys);
+        // b (in the current set, not a member) may not rotate either: the set cannot be recorded
+        Check.throwsPrefix("state", () -> reg.rotate(b, evm(0x05, 1), T0 + 1));
+        active(reg, 2, T0 + 2);                                                // members {a, c}: recordable
+        reg.rotate(a, fresh, T0 + 3);
+        Check.eq(fresh, a.evmSigner);
     }
 
     static void testKeysPerRelayerBounded() {
         CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
         CsUsdcBridge.Relayer a = active(reg, 0, T0);
+        active(reg, 1, T0);
         for (int i = 1; i < CsUsdcBridge.MAX_KEYS_PER_RELAYER; i++) {
             reg.rotate(a, evm(0x03, i), T0 + i);
         }
         Check.throwsPrefix("limit", () -> reg.rotate(a, evm(0x03, 999), T0 + 99));
-        Check.eq(CsUsdcBridge.MAX_KEYS_PER_RELAYER, reg.signerHistory.size());
+        Check.eq(CsUsdcBridge.MAX_KEYS_PER_RELAYER + 1, reg.signerHistory.size());   // + the second relayer's
+    }
+
+    // ---- Bind signatures against testvectors/bind.json (chain 80002, K1 wallet, K2/K3 signers) -----
+
+    static final long CHAIN = 80002L;
+
+    static Map<String, Object> vector(String name) {
+        for (Object o : TestJson.list(TestJson.vectors("bind.json").get("vectors"))) {
+            Map<String, Object> v = TestJson.obj(o);
+            if (name.equals(v.get("name"))) {
+                return v;
+            }
+        }
+        throw new AssertionError("no vector " + name);
+    }
+
+    static String msg(Map<String, Object> v, String field) {
+        return (String) TestJson.obj(v.get("message")).get(field);
+    }
+
+    static String b58(String hex32) {
+        return CsUsdcBridge.Base58.encode(CryptoTest.h(hex32));
+    }
+
+    static String sig(Map<String, Object> v, String key) {
+        for (Object o : TestJson.list(v.get("signatures"))) {
+            Map<String, Object> sg = TestJson.obj(o);
+            if (key.equals(sg.get("key"))) {
+                return (String) sg.get("sig");
+            }
+        }
+        throw new AssertionError("no signature by " + key);
+    }
+
+    /** Fix 1: the signer's proof of possession is mandatory (applyRelayer, rotateSigner). */
+    static void testSignerSigMandatory() {
+        Map<String, Object> v = vector("bind-apply");
+        String node = b58(msg(v, "nodeWallet"));
+        String ret = b58(msg(v, "csReturn"));
+        String contract = b58(msg(v, "creditsContract"));
+        String wallet = msg(v, "evmWallet");
+        String signer = msg(v, "evmSigner");
+        String ws = sig(v, "K1");
+        String ss = sig(v, "K2");
+        CsUsdcBridge.Bind.verify(CHAIN, contract, node, wallet, signer, ret, 0L, ws, ss);
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verify(CHAIN, contract, node, wallet, signer, ret, 0L,
+                ws, null));
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verify(CHAIN, contract, node, wallet, signer, ret, 0L,
+                ws, ""));
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verify(CHAIN, contract, node, wallet, signer, ret, 0L,
+                ws, ws));                                                       // the wallet's, not the signer's
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verify(CHAIN, contract, node, wallet, signer, ret, 0L,
+                null, ss));
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verify(CHAIN, contract, node, wallet, signer, ret, 1L,
+                ws, ss));                                                       // another nonce
+        CsUsdcBridge.Bind.verifyWallet(CHAIN, contract, node, wallet, signer, ret, 0L, ws);
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verifyWallet(CHAIN, contract, node, wallet, signer,
+                ret, 0L, ss));
+    }
+
+    /**
+     * Fix 2: a node wallet's nonce survives compaction. Apply (nonce 0), rotate (nonce 1), Leave
+     * signed at 2; the record is compacted; the reapplication signs the floor 3, so the old Leave
+     * at 2 and the old Binds never pass again.
+     */
+    static void testNonceFloorAcrossCompaction() {
+        Map<String, Object> apply = vector("bind-apply");
+        Map<String, Object> rotate = vector("bind-rotate");
+        Map<String, Object> leave = vector("leave");
+        String node = b58(msg(apply, "nodeWallet"));
+        String ret = b58(msg(apply, "csReturn"));
+        String contract = b58(msg(apply, "creditsContract"));
+        String k1 = msg(apply, "evmWallet");
+        String k2 = msg(apply, "evmSigner");
+        String k3 = msg(rotate, "evmSigner");
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        active(reg, 1, T0);                                                     // a second member
+        Check.eq(0L, reg.applyNonce(node));
+        CsUsdcBridge.Bind.verify(CHAIN, contract, node, k1, k2, ret, reg.applyNonce(node), sig(apply, "K1"),
+                sig(apply, "K2"));
+        CsUsdcBridge.Relayer r = reg.add(node, k1, k2, ret, "https://v.test", "v:1", "v1", BOND, T0);
+        Check.eq(1L, r.bindNonce);
+        r.status = CsUsdcBridge.RS_ACTIVE;
+        active(reg, 2, T0);
+        CsUsdcBridge.Bind.verify(CHAIN, contract, node, k1, k3, ret, r.bindNonce, sig(rotate, "K1"), sig(rotate, "K3"));
+        reg.rotate(r, k3, T0 + 1);
+        r.bindNonce++;
+        Check.eq(2L, r.bindNonce);
+        CsUsdcBridge.Bind.verifyLeave(CHAIN, contract, node, k1, r.bindNonce, sig(leave, "K1"));   // the leave at 2
+        r.bindNonce++;                                                          // as leave does (Task 9)
+        r.status = CsUsdcBridge.RS_EXITED;
+        r.bondCs = CsUsdcBridge.Amt.ZERO;
+        reg.compact(r, T0 + 40 * DAY);
+        Check.eq(3L, (long) reg.nonceFloor.get(node));
+        Check.eq(3L, reg.applyNonce(node));
+        // the old apply signature (nonce 0) is dead (and its signer is in the history anyway)
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verify(CHAIN, contract, node, k1, k2, ret,
+                reg.applyNonce(node), sig(apply, "K1"), sig(apply, "K2")));
+        CsUsdcBridge.Relayer again = reg.add(node, k1, evm(0x09, 0), ret, "https://v.test", "v:1", "v1", BOND,
+                T0 + 41 * DAY);
+        Check.eq(4L, again.bindNonce);                                          // signed 3, continues from it
+        Check.isTrue(!reg.nonceFloor.containsKey(node), "the record holds the nonce again");
+        Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verifyLeave(CHAIN, contract, node, k1,
+                again.bindNonce, sig(leave, "K1")));                           // old Leave at 2 refused
+        again.bindNonce = 2L;                                                   // (without the floor it would pass)
+        CsUsdcBridge.Bind.verifyLeave(CHAIN, contract, node, k1, again.bindNonce, sig(leave, "K1"));
     }
 
     static void testRelayerJson() {

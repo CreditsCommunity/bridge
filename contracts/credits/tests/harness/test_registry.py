@@ -78,6 +78,9 @@ def test_apply_bad_signer_sig_refused(bridge, r1):
     bridge.fails(r1.node, "applyRelayer", *apply_args(r1, sigs=(s, s)), prefix="signature")
     bridge.fails(r1.node, "applyRelayer", *apply_args(r1, 1), prefix="signature")  # nonce 1 for a new node wallet
     bridge.fails(r1.node, "applyRelayer", *apply_args(r1, sigs=(w, "0x12")), prefix="signature")
+    bridge.fails(r1.node, "applyRelayer", *apply_args(r1, sigs=(w, "")), prefix="signature")       # no signer proof
+    bridge.fails(r1.node, "applyRelayer", *apply_args(r1, sigs=(w, "0x")), prefix="signature")
+    bridge.fails(r1.node, "applyRelayer", *apply_args(r1, sigs=(w, w)), prefix="signature")
 
 
 def test_apply_wrong_node_wallet_refused(bridge, r1, r2):
@@ -119,9 +122,12 @@ def test_signer_key_never_reused(bridge, clock, r1, r2):
     bond(bridge, r1)
     bridge.fails(r1.node, "applyRelayer", *apply_args(r1), prefix="address")       # same signer (M1)
     fresh = other_key("r0-second-signer")
-    bridge.ok(r1.node, "applyRelayer", *apply_args(r1, evm_signer=fresh))
+    # the compacted record left its nonce (1) as the node wallet's floor: nonce 0 never passes again
+    bridge.fails(r1.node, "applyRelayer", *apply_args(r1, 0, evm_signer=fresh), prefix="signature")
+    bridge.ok(r1.node, "applyRelayer", *apply_args(r1, 1, evm_signer=fresh))
     rec = bridge.getj("getRelayer", L(2))
     assert rec["slot"] == 0 and rec["evmSigner"] == fresh.address.lower() and rec["status"] == "Applied"
+    assert rec["bindNonce"] == 2
     assert [r["id"] for r in bridge.getj("getRelayers")] == [1, 2]
 
 

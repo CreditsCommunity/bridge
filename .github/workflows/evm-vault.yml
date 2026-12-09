@@ -1,0 +1,58 @@
+name: Polygon vault
+
+on:
+  push:
+    branches: [main, 'feat/**']
+    paths: ['contracts/evm/**', 'testvectors/**', 'tools/vectors/**', '.github/workflows/evm-vault.yml']
+  pull_request:
+    paths: ['contracts/evm/**', 'testvectors/**', 'tools/vectors/**', '.github/workflows/evm-vault.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: evm-vault-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  foundry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: contracts/evm
+    env:
+      FOUNDRY_PROFILE: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Install dependencies (pinned, see contracts/evm/README.md)
+        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+      - name: Format
+        run: forge fmt --check
+      - name: Build and size gate
+        run: |
+          forge build --sizes
+          for c in UsdcVault VaultSigLib GasPoolLib PauseLib MigrationLib; do
+            size=$(( ($(forge inspect "$c" deployedBytecode | wc -c) - 3) / 2 ))
+            echo "$c runtime size: $size bytes"
+            test "$size" -le 24576
+          done
+      - name: Tests (unit, fuzz, invariant)
+        run: forge test -vv
+      - name: Vectors are up to date
+        run: |
+          forge script script/GenVectors.s.sol
+          git diff --exit-code -- ../../testvectors
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Vectors checked independently
+        working-directory: .
+        run: |
+          python -m pip install -r tools/vectors/requirements.txt
+          python -I tools/vectors/verify_eip712.py testvectors/eip712.json
+          if [ -f testvectors/bind.json ]; then python -I tools/vectors/verify_eip712.py testvectors/bind.json; fi

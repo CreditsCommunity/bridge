@@ -8,7 +8,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {IUsdcVault} from "./interfaces/IUsdcVault.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {
-    Claim, Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, VaultHashes
+    Claim, Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, Pause, Unpause, VaultHashes
 } from "./lib/VaultTypes.sol";
 import {HourlyWindow} from "./lib/HourlyWindow.sol";
 
@@ -77,6 +77,17 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     bool public paused;
     bool public withdrawOnly;
+
+    /// @dev Pause state (spec 6.1, 8.9; D9, D16). An episode runs from the first pause to the unpause.
+    address public pausedBy;
+    address public secondPauser;
+    uint64 public fullPauseUntil; // the full level counts only while block.timestamp < fullPauseUntil
+    address[] internal _episodePausers;
+    uint64 internal _pauseEpisode; // incremented when a new episode starts
+    mapping(address => uint64) internal _pausedInEpisode; // signer => episode it last paused in
+    mapping(address => uint64) public pauseNonces;
+    mapping(address => uint64) public lastPauseBy;
+    mapping(address => uint64) public pauseBannedUntil;
 
     uint256 public gasPool;
     uint256 public gasFee = 0.01 ether;
@@ -163,6 +174,16 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     /// @notice Fee a depositor must send: `gasFee`, or 0 while the pool holds at least the target.
     function currentGasFee() public view returns (uint256) {
         return gasPool >= gasPoolTarget ? 0 : gasFee;
+    }
+
+    /// @notice Paused with the full level still running (D9, D16): small claims stop too.
+    function isFullyPaused() public view returns (bool) {
+        return paused && block.timestamp < fullPauseUntil;
+    }
+
+    /// @notice Distinct signers that paused in the current episode, in order (empty when not paused).
+    function episodePausers() external view returns (address[] memory) {
+        return _episodePausers;
     }
 
     function domainSeparator() external view returns (bytes32) {
@@ -263,26 +284,35 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         return _queue[index];
     }
 
-    /// @notice Pays a withdrawal burned on Credits, or queues it (spec 6.3). Paused-mode rules: Task 8.
+    /// @notice Pays a withdrawal burned on Credits, or queues it (spec 6.3). While fully paused: refused
+    ///         (`FullyPaused`). While paused (D2, N2): paid only when it would be paid at once in normal mode and
+    ///         is kind 0 below DELAY_THRESHOLD; otherwise `PausedClaimRefused`, with nothing marked or queued.
     function claim(Claim calldata c, bytes[] calldata sigs) external nonReentrant returns (ClaimOutcome) {
         _applyPending();
-        if (paused) revert VaultPaused();
+        bool isPaused = paused;
+        if (isPaused) {
+            if (block.timestamp < fullPauseUntil) revert FullyPaused();
+            if (c.kind != 0 || c.amount >= DELAY_THRESHOLD) revert PausedClaimRefused();
+        }
         _validateClaim(c);
         if (claimed[c.withdrawalId]) revert AlreadyClaimed();
         (uint256 wl,) = _verifySigs(VaultHashes.hash(c), sigs, threshold());
         uint256 w = _whitelistedSigners();
         bool wlMajority = w > 0 && wl >= w / 2 + 1;
+        // H3: no whitelist majority above the undelayed allowance
+        bool overUndelayed = !wlMajority && _undelayedWindow.total(block.timestamp) + c.amount > DELAY_THRESHOLD;
+        // M4/F10: over the rolling daily cap, or would eat the oldest unlocked claim's room
+        bool overCap = _window.total(block.timestamp) + c.amount + _reservedHead() > dailyCap;
+        if (isPaused && (overUndelayed || overCap)) revert PausedClaimRefused();
         claimed[c.withdrawalId] = true;
 
-        if (!wlMajority) {
-            if (_undelayedWindow.total(block.timestamp) + c.amount > DELAY_THRESHOLD) {
-                _enqueue(c, true); // H3: no whitelist majority above the undelayed allowance
-                return ClaimOutcome.Queued;
-            }
-            _undelayedWindow.add(block.timestamp, c.amount);
+        if (overUndelayed) {
+            _enqueue(c, true);
+            return ClaimOutcome.Queued;
         }
-        if (_window.total(block.timestamp) + c.amount + _reservedHead() > dailyCap) {
-            _enqueue(c, false); // M4/F10: over the rolling daily cap, or would eat the oldest unlocked claim's room
+        if (!wlMajority) _undelayedWindow.add(block.timestamp, c.amount);
+        if (overCap) {
+            _enqueue(c, false);
             return ClaimOutcome.Queued;
         }
         _pay(
@@ -569,6 +599,77 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         (signer,,) = ECDSA.tryRecover(
             _hashTypedDataV4(structHash), uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])
         );
+    }
+
+    // ---------------------------------------------------------------- pause
+
+    /// @notice One signer's `Pause` signature, submitted by anyone (spec 6.3, 8.9). The first pause opens an
+    ///         episode (single level, D2). A later pause by a signer distinct from all earlier pausers of the episode
+    ///         sets or renews the full level until now + FULL_PAUSE_MAX (D9, D16). Limits: `deadline` within
+    ///         [now, now + MAX_PAUSE_DEADLINE] (L6); one pause per signer per episode; PAUSE_COOLDOWN since the
+    ///         signer's last pause and no unfounded-pause ban (H2, C1).
+    function pause(Pause calldata p, bytes calldata sig) external nonReentrant {
+        _applyPending();
+        if (p.deadline < block.timestamp || p.deadline > block.timestamp + MAX_PAUSE_DEADLINE) revert PauseDeadline();
+        address signer = _recoverSigner(VaultHashes.hash(p), sig);
+        if (p.nonce != pauseNonces[signer] + 1) revert BadNonce();
+        bool open = paused;
+        uint64 episode = _pauseEpisode;
+        if (open && _pausedInEpisode[signer] == episode) revert AlreadyPausedInEpisode();
+        uint64 last = lastPauseBy[signer];
+        if ((last != 0 && block.timestamp < last + PAUSE_COOLDOWN) || block.timestamp < pauseBannedUntil[signer]) {
+            revert PauseCooldown();
+        }
+
+        uint64 nowTs = uint64(block.timestamp);
+        pauseNonces[signer] = p.nonce;
+        lastPauseBy[signer] = nowTs;
+        uint64 until;
+        if (!open) {
+            episode = ++_pauseEpisode;
+            paused = true;
+            pausedBy = signer;
+        } else {
+            if (secondPauser == address(0)) secondPauser = signer;
+            until = nowTs + uint64(FULL_PAUSE_MAX);
+            fullPauseUntil = until;
+        }
+        _pausedInEpisode[signer] = episode;
+        _episodePausers.push(signer);
+        emit PauseApplied(signer, open, until);
+    }
+
+    /// @notice `unpauseThreshold()` signatures clear both levels. `unfounded` bans every pauser of the episode from
+    ///         pausing for UNFOUNDED_PAUSE_BAN (H2, D9).
+    function unpause(Unpause calldata u, bytes[] calldata sigs) external nonReentrant {
+        _applyPending();
+        if (!paused) revert NotPaused();
+        _useNonce(MsgKind.Unpause, u.nonce);
+        _verifySigs(VaultHashes.hash(u), sigs, unpauseThreshold());
+        if (u.unfounded) {
+            uint64 bannedUntil = uint64(block.timestamp + UNFOUNDED_PAUSE_BAN);
+            uint256 len = _episodePausers.length;
+            for (uint256 i = 0; i < len; i++) {
+                pauseBannedUntil[_episodePausers[i]] = bannedUntil;
+            }
+        }
+        paused = false;
+        pausedBy = address(0);
+        secondPauser = address(0);
+        fullPauseUntil = 0;
+        delete _episodePausers;
+        emit Unpaused(u.nonce, u.unfounded);
+    }
+
+    /// @dev One 65-byte low-s signature over the EIP-712 digest of `structHash`, from a current signer.
+    function _recoverSigner(bytes32 structHash, bytes calldata sig) internal view returns (address signer) {
+        if (sig.length != 65) revert BadSignature(0);
+        ECDSA.RecoverError err;
+        (signer, err,) = ECDSA.tryRecover(
+            _hashTypedDataV4(structHash), uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])
+        );
+        if (err != ECDSA.RecoverError.NoError) revert BadSignature(0);
+        if (!isSigner[signer]) revert NotSigner(signer);
     }
 
     // ------------------------------------------------------------ whitelist

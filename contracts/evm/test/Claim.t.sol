@@ -160,15 +160,17 @@ contract ClaimTest is VaultTestBase {
         assertTrue(vault.claimed(4));
     }
 
-    function test_Claim_revertsWhilePaused() public {
+    /// @dev Paused mode in detail: Pause.t.sol. Here: a claim not below DELAY_THRESHOLD is refused, not queued.
+    function test_Claim_largeClaimRefusedWhilePaused() public {
         _deploy(3, 10_000 * USDC, 2_000 * USDC);
-        _deposit(alice, 600 * USDC);
+        _deposit(alice, 1_000 * USDC);
         vault.h_setPaused(true);
-        Claim memory c = _claim(0, bob, 1 * USDC);
+        Claim memory c = _claim(0, bob, 1_000 * USDC);
         bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2));
-        vm.expectRevert(IUsdcVault.VaultPaused.selector);
+        vm.expectRevert(IUsdcVault.PausedClaimRefused.selector);
         vault.claim(c, sigs);
         assertFalse(vault.claimed(0));
+        assertEq(vault.queueTail(), 0);
     }
 
     function test_Claim_allowedWhileWithdrawOnly() public {

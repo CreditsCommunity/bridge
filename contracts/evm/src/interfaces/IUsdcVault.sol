@@ -34,6 +34,9 @@ interface IUsdcVault {
     event ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime, bool delayed);
     event QueuedClaimPaid(uint256 indexed index, uint64 indexed withdrawalId);
     event QueuedClaimFailed(uint256 indexed index, uint64 indexed withdrawalId);
+    /// @notice `fullLevel`: this pause made or renewed the full level, until `fullPauseUntil` (0 for a single pause).
+    event PauseApplied(address indexed signer, bool fullLevel, uint64 fullPauseUntil);
+    event Unpaused(uint64 indexed nonce, bool unfounded);
 
     /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemovalCancel` has its own counter so a removal request cannot front-run a cancel.
     enum MsgKind {
@@ -76,4 +79,10 @@ interface IUsdcVault {
     error BadClaim();
     error VaultPaused();
     error InsufficientUserFunds();
+    error NotPaused();
+    error FullyPaused();
+    error PausedClaimRefused();
+    error PauseDeadline();
+    error PauseCooldown();
+    error AlreadyPausedInEpisode();
 }

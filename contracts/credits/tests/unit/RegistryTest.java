@@ -467,6 +467,6 @@ final class RegistryTest {
                 + signer(0) + "\",\"csReturn\":\"" + node(1000) + "\",\"signatureUrl\":\"https://r0.test\","
                 + "\"nodeApi\":\"r0:9090\",\"status\":\"Applied\",\"founder\":false,\"slot\":0,\"appliedAt\":" + T0
                 + ",\"bondCs\":\"100000.000000\",\"bindNonce\":1,\"orphans\":0,\"divergences\":0,"
-                + "\"inactiveReasons\":0,\"version\":\"v1\"}", r.json());
+                + "\"inactiveReasons\":0,\"version\":\"v1\"}", r.json(T0));
     }
 }

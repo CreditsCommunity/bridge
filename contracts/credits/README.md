@@ -83,16 +83,17 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Structure | Bytes |
 |---|---:|
 | Ledger: 20,000 balances (800,027) + 512 allowances (37,403) | 837,852 |
-| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 37,924, sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 230,446 |
+| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 39,255, sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 231,777 |
 | Attest | 118,200 |
 | Mints: pending 45,217, records 45,217, recentMintAt 4,123, conflicts 2,770 | 97,117 |
 | Withdrawals: 511 records 53,700, 1,023 bucket roots 32,763, 256 fold roots 8,219 | 94,783 |
 | CsBook: 1,024 claims, 512 return addresses, 64 bond deposits | 86,441 |
 | Trust: 1,024 wallets | 36,982 |
+| Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Life, Params, PauseState, Rewards | 3,574 |
-| **Total** (budget 1,638,400) | **1,505,395** |
+| **Total** (budget 1,638,400) | **1,512,736** |
 
-A balance costs 40 bytes; 133,005 bytes are left (≈ 3,300 balances, or later state).
+A balance costs 40 bytes; 125,664 bytes are left (≈ 3,100 balances, or later state).
 
 **Liveness margins.** `MINT_WINDOW` 256: approvals are accepted for ids below `mintedBelow` + 256,
 so one deposit that never mints holds back the ones 256 ids later (deposits are minted within
@@ -226,7 +227,7 @@ the order shown; amounts are strings.
 | `getWithdrawalRoot(bucket)` | `0x`+64 hex: the Merkle root of withdrawals `[bucket × WITHDRAWAL_BUCKET, (bucket + 1) × WITHDRAWAL_BUCKET)` (keccak(left ‖ right), always full, depth `log2(WITHDRAWAL_BUCKET)`) while its fold is open, or `""` |
 | `getWithdrawalFoldRoot(fold)` | `0x`+64 hex: the Merkle root of the `ROOT_FOLD` (1,024) bucket roots of buckets `[fold × 1,024, (fold + 1) × 1,024)`, depth 10, or `""` (D24) |
 | `getNextWithdrawalId()` | the id the next withdrawal gets |
-| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean, true only while the founder holds its set-0 signer key (Decision 14); `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
+| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`orphans` the marks of the last 7 days, `divergences` the digest periods with a mark among the last 24, `inactiveReasons` the IR bits: 1 participation, 2 conditions, 4 divergence, 8 orphans, 16 unfounded; `status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean, true only while the founder holds its set-0 signer key (Decision 14); `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
 | `getSignerSet(nonce)` | `{"nonce","signers","nodeWallets","evmWallets","foundersToAdd","freezeFounders","hash","recordedAt"}` (`-1` = latest; arrays parallel, sorted by signer; `nodeWallets` base58; `hash` = `hashStruct(SignerSet)`), or `""` when unknown or kept only as a hash (older than the last 64 sets) |
 | `getApplyNonce(nodeWallet)` | the `Bind` nonce the node wallet signs now: with a live relayer record its `bindNonce` (the next `Bind` or `Leave`), otherwise the nonce `applyRelayer` needs (0 for a new wallet, else the floor its compacted records left); a malformed address throws `address` |
 | `getConditions(id)` | `{"id","okSince","failSince","acceptedDay","today","yesterday","conditionDivergences"}`: `okSince`/`failSince` the start (ms, UTC midnight) of the current run of days whose conditions were accepted all true / with one false (0 = no run), `acceptedDay` the last such UTC day index (-1 = none); `today`/`yesterday` the accepted values of delegations, trusted, full node as three characters `1`, `0` or `u` (not decided); `conditionDivergences` the pairs of consecutive days the relayer's value differed from the decided one (rewards only); `""` for an unknown id |
@@ -238,6 +239,8 @@ the order shown; amounts are strings.
 | `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
 | `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
 | `getVersions()` | `[{"version","retiresAt"}]`: the admitted versions (Decision 15), `retiresAt` -1 when not retiring; `[]` in Bootstrap, where any version of 1–80 characters passes |
+| `getSnapshot()` | `{"period","totalSupply","nextWithdrawalId","signerNonce","mintedBelow"}`: the digest snapshot (§7.6) the first call of the latest hour took in Normal, or `""` |
+| `getDigests()` | `[{"period","accepted","hashes":[{"hash","count","slots"}],"marked"}]` for the 2 kept digest periods (`accepted` the hash or `""`; `count` active submitters; `marked` the slots that got a divergence mark for the period) |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
@@ -263,7 +266,7 @@ the order shown; amounts are strings.
 - `withdrawBond()` (not paused): a founder that left in AwaitingVault takes its bond 7 days after
   `leave`, in any state (also after the return to Bootstrap); a `Rejected` applicant 7 days after the
   rejection. The bond goes to `csClaimable[csReturn]` and the record is compacted. The Normal exit
-  comes with Task 9.
+  is in "Relayer lifecycle in Normal" below.
 - `link` (period 0 only, `time` otherwise): `vault|chainId|initialSignerSetHash|cap|dailyCap|conservativePrice`;
   `vault` a Polygon address other than zero and `USDC_TOKEN` (`address`), `chainId = EVM_CHAIN_ID`
   and the hash of set 0 (`mismatch`), amounts with exactly 6 decimals and a positive price
@@ -277,9 +280,16 @@ the order shown; amounts are strings.
   one), accepted at `T`, applied only when newer than the view held. Values stay while no view is
   accepted (F13). A view with `signerNonce` ≥ a relayer's `exitNonce` sets its `removedFromVaultAt`
   once; `withdrawOnly = 1` records `blockedDepositId` as the limit of `approveMint` ids. `approveMint`
-  accepts ids below the attested `nextDepositId` + 256.
-- Founders (Decision 14): a founder is one only while it holds its set-0 key; `foundersReachT`
-  (active founders ≥ `T`) applies the 20,000 founder cap, as the vault does.
+  accepts ids below the attested `nextDepositId` + 256. A view whose `signerNonce` is above the last
+  recorded set, or (for an hour newer than the held view) below the held view's, is refused
+  `mismatch`, at submission and at acceptance: the vault applies only recorded sets, in order, so
+  every `exitNonce` is above the nonce of any view accepted before it (`withdrawBond` relies on it).
+- Founders (Decision 14): a founder is one only while it holds its set-0 key **and** is `Active` or
+  `Inactive` (an `Exiting` or terminal record is none; `getRelayer` `founder`). `foundersReachT`
+  applies the 20,000 founder cap as the vault counts it: the founders among the **signer-set members**
+  of now (`Active`, or `Inactive` for divergence alone for less than 7 days) against `T` of the member
+  count, which is what the next recorded set holds. It is used for the H4 cap rule only (the link, and
+  the cap proposals of Task 16); `N` and `T` of mints, attestations and digests count `Active` relayers.
 - `proveFalseSignature` is closed (`state`) until the link; Task 11 implements it.
 
 ## Withdrawals
@@ -323,6 +333,68 @@ Signer sets (Decision 14) hold the `Active` relayers and those `Inactive` for di
 less than 7 days, sorted by signer; set 0 has `freezeFounders = false`, every later set `true`,
 `foundersToAdd` is always empty. A set with fewer than 2 members is never recorded: the last one
 stays current, and a relayer that left the set gets as `exitNonce` the first set recorded after.
+
+## Relayer lifecycle in Normal (Task 9; §7.6, §7.7, §8.6)
+
+**Status rules** (`Status`): an `Active` or `Inactive` relayer is `Inactive` while it has a reason, and
+`Active` again, with the same bond and no vote, once none is left:
+
+- **orphans**: more than 3 orphan marks in the last 7 days (an approval of a deposit minted with other
+  data, or a second hash; `Mints` marks a slot once per id);
+- **divergence**: digest divergence marks in 3 of the last 24 digest periods (condition attestations
+  never count: they lower rewards only);
+- **conditions**: **30 fail days** in the current fail run of §5.3. A day decided false (one condition
+  accepted false by more than half of the active relayers) counts once; a day decided true ends the run
+  and resets the count; an undecided (unknown) day neither counts nor ends the run. The rule counts
+  decided-false days, never `now − failSince`, so a gap of unknown days adds nothing;
+- **unfounded**: 30 days after a pause declared unfounded (Task 14 sets `unfoundedUntil`);
+- **participation**: set and cleared at the epoch roll (Task 15).
+
+The rules run lazily: for the caller's record at the start of every relayer method in Normal
+(`approveMint`, `attest`, `submitDigest`, `setSignatureUrl`, `setRelayerReturn`, `rotateSigner`,
+`leave`), for the relayers a call marks (orphans, divergence, a decided conditions day) at its end, and
+for any relayer through `updateStatus(id)` (anyone; returns the status). A call refreshes at most 16
+records (`MAX_STATUS_UPDATES`, within the 50 lazy updates; mint expiry takes the other 34); the rest
+keep their marks and move at their next call or `updateStatus`. Relayers call `updateStatus` for the
+others each cycle, since membership also changes with time alone.
+
+`N`, `T` and every mask count the `Active` relayers of now (masks are derived from the statuses at
+evaluation time), so an `Inactive` relayer's approvals and attestations stop counting at once and
+count again when it is `Active`; mint and attestation records of a slot are cleared only when the slot
+is given to another relayer.
+
+**Signer set** (Decision 14): members are the `Active` relayers and those `Inactive` for divergence
+alone, for 7 days from the moment an `Active` relayer became so (`divergentSince`; any other reason
+ends that membership for the rest of the spell). At the end of each such call the contract compares
+the membership of now with the last recorded set and records a new set when it differs; with fewer
+than 2 members nothing is recorded, the last set stays current and a relayer that left gets the first
+later set as `exitNonce`. A relayer back in a set has its `exitNonce` and `removedFromVaultAt` cleared.
+
+**Digests** (§7.6): the first call of each hour in Normal takes the snapshot (`totalSupply`,
+`nextWithdrawalId`, signer nonce, `mintedBelow`; the last 2 kept, `getSnapshot`).
+`submitDigest(period, digestHash, version)` (`Active` or `Inactive` relayers: an `Inactive` relayer's
+digest is compared, not counted): `period` the current or the previous hour with a snapshot (`time`),
+one per relayer per period (`limit`), returns `pending k`, `accepted` or `divergent`. When a hash
+reaches `T` active submitters it is the period's digest; the submitters of every other hash get a
+divergence mark, and so does every later submitter of another hash (`divergent`). Every distinct hash
+is kept (at most one per slot, so at most 64 per period, 2 periods): nothing is evicted, so there is
+no churn to defend against.
+
+**leave(walletSig)** in Normal (not paused): an `Active` or `Inactive` relayer; the `Leave` signature of
+`evmWallet` over the current `bindNonce` (`Bind.verifyLeave`), which then grows by one; an empty
+signature is accepted after 180 days `Inactive` (`signature` otherwise). Refused (`state`) when the
+relayer is a member and the set would fall below 2 members. Status `Exiting`, `exitAt = now`, a new
+set is recorded and its nonce is the `exitNonce` (a relayer already out of the last set keeps its
+`exitNonce`).
+
+**withdrawBond()** of an `Exiting` relayer (not paused): the vault view shows `signerNonce ≥ exitNonce`
+(`state` before), `now ≥ exitAt + 30 days +` the pauses it started and `now ≥ removedFromVaultAt + 30
+days` (`time`). The bond goes to `csClaimable[csReturn]` only (a free claim slot checked first, skipped
+for a bond of 0), the record is `Exited` and compacted. The blocked end-of-life rule comes with Task 17.
+
+Known limit: when a relayer becomes `Inactive`, `T` may drop; a pending mint then mints at the next
+approval call (a repeated approval re-counts), but an exact-payload attestation whose submitters
+already all sent waits for the next period (repeats are refused `limit`).
 
 ## Mint approvals: the relayer rule
 

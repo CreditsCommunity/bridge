@@ -105,7 +105,7 @@ final class LifeTest {
         // stale Bootstrap condition tallies are gone (requirement a): nothing decided, nothing submitted
         Check.eq(0, w.att.periods(C));
         Check.eq(4, w.reg.founderCount());
-        Check.isTrue(w.reg.foundersReachT(), "4 founders reach T = 3");
+        Check.isTrue(w.reg.foundersReachT(T0 + 5), "4 founders reach T = 3");
     }
 
     static void testActivateUsesTalliesNotRuns() {
@@ -176,14 +176,14 @@ final class LifeTest {
         CsUsdcBridge.Relayer c = w.add(2);
         w.allYes(today, a, b, c);
         w.activate(a, T0);
-        Check.isTrue(a.json().contains("\"founder\":true"), a.json());
+        Check.isTrue(a.json(T0).contains("\"founder\":true"), a.json(T0));
         w.reg.rotate(a, RegistryTest.signer(50), T0 + 1);       // Decision 14: a rotated founder is no founder
         Check.isTrue(!a.isFounder(), "rotated");
-        Check.isTrue(a.json().contains("\"founder\":false"), a.json());
+        Check.isTrue(a.json(T0).contains("\"founder\":false"), a.json(T0));
         Check.eq(2, w.reg.founderCount());
-        Check.isTrue(w.reg.foundersReachT(), "2 founders reach T = 2 of N = 3");
+        Check.isTrue(w.reg.foundersReachT(T0 + 2), "2 founders reach T = 2 of N = 3");
         w.reg.rotate(b, RegistryTest.signer(51), T0 + 2);
-        Check.isTrue(!w.reg.foundersReachT(), "1 founder does not reach T = 2");
+        Check.isTrue(!w.reg.foundersReachT(T0 + 3), "1 founder does not reach T = 2");
     }
 
     static void testAwaitingBackToBootstrapBelowThree() {
@@ -319,7 +319,14 @@ final class LifeTest {
                 "0x" + "22".repeat(20), p, pause, w.life));
         // removedFromVaultAt: a relayer whose exitNonce the vault has applied (C2)
         CsUsdcBridge.Relayer x = w.reg.byId(2);
-        x.exitNonce = 1L;
+        x.status = CsUsdcBridge.RS_EXITING;                             // x leaves: set 1 without it
+        Check.eq(1L, w.reg.syncSignerSet(later).nonce);
+        Check.eq(1L, x.exitNonce);
+        w.reg.rotate(w.reg.byId(0), RegistryTest.signer(40), later);   // set 2: a new key
+        Check.eq(2L, w.reg.recordSignerSet(later).nonce);
+        // requirement e of Task 9: no view of a set never recorded (above the last one): mismatch
+        Check.throwsPrefix("mismatch", () -> w.life.applyVault(CsUsdcBridge.Life.parseVault(
+                "600.000000|2|8000.000000|1600.000000|3|0|0"), hour + 1, w.reg, later + HOUR));
         w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|2|8000.000000|1600.000000|0|0|0"), hour + 1,
                 w.reg, later + HOUR);
         Check.eq(0L, x.removedFromVaultAt);
@@ -329,6 +336,11 @@ final class LifeTest {
         w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|2|8000.000000|1600.000000|2|0|0"), hour + 3,
                 w.reg, later + 3 * HOUR);
         Check.eq(later + 2 * HOUR, x.removedFromVaultAt);              // set once
+        // a newer view with a lower signerNonce than the held one (2): mismatch; an older hour: ignored
+        Check.throwsPrefix("mismatch", () -> w.life.applyVault(CsUsdcBridge.Life.parseVault(
+                "600.000000|2|8000.000000|1600.000000|1|0|0"), hour + 4, w.reg, later + 4 * HOUR));
+        Check.isTrue(!w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|2|8000.000000|1600.000000|1|0|0"),
+                hour + 2, w.reg, later + 4 * HOUR), "an older hour with its own older nonce: ignored");
         Check.eq(-1L, w.life.blockDepositLimit);
         w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|9|8000.000000|1600.000000|2|1|7"), hour + 4,
                 w.reg, later + 4 * HOUR);

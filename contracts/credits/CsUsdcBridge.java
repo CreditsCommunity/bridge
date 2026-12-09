@@ -61,7 +61,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9, M_BURN_FOR_EVM = 10,
             M_APPLY_RELAYER = 11, M_CANCEL_APPLICATION = 12, M_SET_SIGNATURE_URL = 13, M_SET_RELAYER_RETURN = 14,
             M_ROTATE_SIGNER = 15, M_ATTEST = 16, M_ACTIVATE_BOOTSTRAP = 17, M_LEAVE = 18, M_WITHDRAW_BOND = 19,
-            M_PROVE_FALSE = 20;
+            M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -81,6 +81,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
     static final BigDecimal MIN_DELIVERY = new BigDecimal("0.001");
     static final int MAX_LAZY = 50;                // lazy updates per call (§5.11)
+    static final int MAX_STATUS_UPDATES = 16;      // of them: relayer status refreshes per call (the rest: mint expiry)
     static final long MINT_AHEAD = 256L;           // approvals for ids < attested nextDepositId + 256 (§5.4)
     static final long MINT_WINDOW = 256L;          // ids < mintedBelow + 256: mintedAbove and pending bounded (C3, D24)
     static final int MAX_MINT_HASHES = 3;          // distinct data hashes kept per id (Mints: eviction rule)
@@ -2556,8 +2557,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long inactiveSince;
         long divergentSince;
         long excessReleaseAt;
-        long[] orphanTimes = new long[0];     // ≤ 4 orphan marks of the last 7 days
-        int divergenceBits;         // divergences of the last 24 periods
+        long[] orphanTimes = new long[0];     // the last MAX_ORPHANS + 1 orphan marks (times), oldest first
+        int divergenceBits;         // bit i: a divergence mark in digest period divergencePeriod - i (24 bits)
+        long divergencePeriod;      // the digest period of bit 0 of divergenceBits
+        int condFailDays;           // days decided false in the current fail run (§8.6: 30 → Inactive)
+        long unfoundedUntil;        // Inactive until then after an unfounded pause (§8.9; set by Task 14)
         long rejectedAt;
         boolean leftInAwaiting;
         int keys;                   // signer keys this record registered (≤ MAX_KEYS_PER_RELAYER)
@@ -2565,26 +2569,67 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         int conditionDivergences;   // pairs of consecutive days it differed on one condition value: rewards only (Task 15)
         boolean inSignerSet;        // a member of the last recorded signer set
 
-        int orphans() {
-            return orphanTimes.length;
+        /** Orphan marks of the last 7 days at now (§7.7). */
+        int orphans(long now) {
+            int n = 0;
+            for (long t : orphanTimes) {
+                if (now - t < Status.ORPHAN_WINDOW_MS) {
+                    n++;
+                }
+            }
+            return n;
         }
 
-        /** Decision 14: a founder is one only while it holds its set-0 signer key (the vault's rule). */
+        /** One orphan mark at now; only the last MAX_ORPHANS + 1 are kept (enough for the rule). */
+        void addOrphan(long now) {
+            int keep = Math.min(orphanTimes.length, Status.MAX_ORPHANS);
+            long[] x = new long[keep + 1];
+            System.arraycopy(orphanTimes, orphanTimes.length - keep, x, 0, keep);
+            x[keep] = now;
+            orphanTimes = x;
+        }
+
+        /**
+         * Decision 14 and requirement d of Task 9: a founder is one only while it holds its set-0
+         * signer key (the vault's rule) and is Active or Inactive (an Exiting or terminal record is
+         * none).
+         */
         boolean isFounder() {
-            return founder && founderKey != null && founderKey.equals(evmSigner);
+            return founder && founderKey != null && founderKey.equals(evmSigner)
+                    && (status == RS_ACTIVE || status == RS_INACTIVE);
         }
 
-        int divergences() {
-            return Integer.bitCount(divergenceBits & 0xffffff);
+        /** Divergence marks of the last DIVERGENCE_PERIODS digest periods up to period (§7.7). */
+        int divergences(long period) {
+            long shift = period - divergencePeriod;
+            if (shift >= Status.DIVERGENCE_PERIODS) {
+                return 0;
+            }
+            int bits = shift <= 0 ? divergenceBits : divergenceBits << shift;
+            return Integer.bitCount(bits & Status.DIVERGENCE_MASK);
         }
 
-        /** getRelayer (Decision 26). */
-        String json() {
+        /** A divergence mark for digest period; a period older than the window changes nothing. */
+        void addDivergence(long period) {
+            if (period > divergencePeriod) {
+                long shift = period - divergencePeriod;
+                divergenceBits = shift >= Status.DIVERGENCE_PERIODS ? 0
+                        : (divergenceBits << shift) & Status.DIVERGENCE_MASK;
+                divergencePeriod = period;
+            }
+            long back = divergencePeriod - period;
+            if (back < Status.DIVERGENCE_PERIODS) {
+                divergenceBits |= 1 << back;
+            }
+        }
+
+        /** getRelayer (Decision 26); orphans and divergences in their windows at now. */
+        String json(long now) {
             return Json.obj().put("id", id).put("nodeWallet", nodeWallet).put("evmWallet", evmWallet)
                     .put("evmSigner", evmSigner).put("csReturn", csReturn).put("signatureUrl", signatureUrl)
                     .put("nodeApi", nodeApi).put("status", STATUS[status]).put("founder", isFounder()).put("slot", slot)
                     .put("appliedAt", appliedAt).put("bondCs", bondCs).put("bindNonce", bindNonce)
-                    .put("orphans", orphans()).put("divergences", divergences())
+                    .put("orphans", orphans(now)).put("divergences", divergences(now / HOUR_MS))
                     .put("inactiveReasons", inactiveReasons).put("version", version).end();
         }
     }
@@ -3153,6 +3198,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 if (members.get(r.evmSigner) == r) {
                     r.inSignerSet = true;
                     r.exitNonce = -1L;
+                    r.removedFromVaultAt = 0L;  // back in a set: a removal seen before is void (C2)
                 } else if (r.inSignerSet) {
                     r.inSignerSet = false;
                     r.exitNonce = s.nonce;
@@ -3173,6 +3219,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             return s;
+        }
+
+        /**
+         * Records a set when the membership of now (isMember) differs from the last recorded set
+         * (inSignerSet), and returns it; null when nothing changed or the set would have fewer than
+         * 2 members (Decision 14: the last set stays current; the relayers that left it get the
+         * first later set as exitNonce). Membership also changes with time alone (a relayer
+         * Inactive for divergence leaves 7 days after it began), so every call that touches a
+         * relayer in Normal runs this once at its end.
+         */
+        SignerSetRecord syncSignerSet(long now) {
+            for (Relayer r : relayers.values()) {
+                if (r.inSignerSet != isMember(r, now)) {
+                    return recordSignerSet(now);
+                }
+            }
+            return null;
         }
 
         /** Forgets every signer set (AwaitingVault: set 0 is re-recorded; back in Bootstrap: no set). */
@@ -3199,9 +3262,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return n;
         }
 
-        /** Active founders ≥ T: the H4 founder cap rule (≤ 20,000), as the vault counts it (Decision 14). */
-        boolean foundersReachT() {
-            return founderCount() >= threshold(activeCount());
+        /**
+         * The H4 founder cap rule (≤ 20,000) as the vault counts it (Decision 14): the founders among
+         * the signer-set members of now (isMember: Active, or Inactive for divergence alone for less
+         * than 7 days) still holding their set-0 key, against T of the member count. The vault counts
+         * the founder keys in its set against T of that set's size, and the members are what the next
+         * recorded set holds. (N, T for mints and attestations count the Active relayers only.)
+         */
+        boolean foundersReachT(long now) {
+            int members = 0;
+            int founders = 0;
+            for (Relayer r : relayers.values()) {
+                if (isMember(r, now)) {
+                    members++;
+                    founders += r.isFounder() ? 1 : 0;
+                }
+            }
+            return founders >= threshold(members);
         }
 
         BigDecimal sumBonds() {
@@ -3212,6 +3289,121 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             return s;
+        }
+    }
+
+    /**
+     * The automatic status rules of a relayer in Normal (§7.7, §8.6, §8.9): pure functions of the
+     * record and the time. Only Active and Inactive move between each other here; the reasons are
+     * the IR_* bits:
+     * <ul>
+     * <li>IR_ORPHANS: more than MAX_ORPHANS orphan approvals in the last 7 days;</li>
+     * <li>IR_DIVERGENCE: digest divergence marks in at least DIVERGENCE_LIMIT of the last
+     * DIVERGENCE_PERIODS digest periods (only digests: condition attestations lower rewards only);</li>
+     * <li>IR_CONDITIONS: CONDITION_FAIL_DAYS days decided false in the current fail run (fail days
+     * are counted; unknown days extend neither run and never count, so a gap does not add days);</li>
+     * <li>IR_UNFOUNDED: until unfoundedUntil (30 days after an unfounded pause, Task 14);</li>
+     * <li>IR_PARTICIPATION: set and cleared by the epoch roll (Task 15), kept as it is here.</li>
+     * </ul>
+     * With no reason left the relayer is Active again, with the same bond and no vote (§8.6).
+     */
+    static final class Status {
+        static final long ORPHAN_WINDOW_MS = 7L * 24 * 3600 * 1000;
+        static final int MAX_ORPHANS = 3;               // more than 3 in 7 days → Inactive (§7.7)
+        static final int DIVERGENCE_PERIODS = 24;       // the last 24 digest periods (§7.7)
+        static final int DIVERGENCE_MASK = (1 << DIVERGENCE_PERIODS) - 1;
+        static final int DIVERGENCE_LIMIT = 3;          // divergence in 3 of them → Inactive
+        static final int CONDITION_FAIL_DAYS = 30;      // a condition false for 30 days → Inactive (§8.6)
+        static final long UNFOUNDED_MS = 30L * 24 * 3600 * 1000;   // §8.9: Inactive 30 days
+        static final long LOST_KEY_MS = 180L * 24 * 3600 * 1000;   // leave without signature (§5.4, finding 12)
+        static final long EXIT_LOCK_MS = 30L * 24 * 3600 * 1000;   // withdrawBond after leave and vault removal (C2)
+
+        private Status() {
+        }
+
+        /**
+         * The reasons r is Inactive for at now (0 = none). p, T and activeMask are the inputs of the
+         * rules of later tasks (participation, Task 15); the rules of this one do not read them.
+         */
+        static int evaluate(Relayer r, long now, Params p, int T, long activeMask) {
+            int reasons = r.inactiveReasons & IR_PARTICIPATION;
+            if (r.orphans(now) > MAX_ORPHANS) {
+                reasons |= IR_ORPHANS;
+            }
+            if (r.divergences(now / HOUR_MS) >= DIVERGENCE_LIMIT) {
+                reasons |= IR_DIVERGENCE;
+            }
+            if (r.condFailDays >= CONDITION_FAIL_DAYS) {
+                reasons |= IR_CONDITIONS;
+            }
+            if (now < r.unfoundedUntil) {
+                reasons |= IR_UNFOUNDED;
+            }
+            return reasons;
+        }
+
+        /**
+         * Applies evaluate to an Active or Inactive relayer; returns true when its status changed.
+         * inactiveSince is the start of the Inactive spell (kept while the reasons change).
+         * divergentSince starts when an Active relayer becomes Inactive for divergence alone: it
+         * stays a signer-set member for 7 days from then (Decision 14, Registry.isMember); any other
+         * reason ends that membership for the rest of the spell (divergentSince = 0).
+         */
+        static boolean update(Relayer r, long now, Params p, int T, long activeMask) {
+            if (r.status != RS_ACTIVE && r.status != RS_INACTIVE) {
+                return false;
+            }
+            int reasons = evaluate(r, now, p, T, activeMask);
+            int old = r.status;
+            if (reasons == 0) {
+                r.status = RS_ACTIVE;
+                r.inactiveSince = 0L;
+                r.divergentSince = 0L;
+            } else {
+                r.status = RS_INACTIVE;
+                if (old == RS_ACTIVE) {
+                    r.inactiveSince = now;
+                    r.divergentSince = reasons == IR_DIVERGENCE ? now : 0L;
+                } else if (reasons != IR_DIVERGENCE) {
+                    r.divergentSince = 0L;
+                }
+            }
+            r.inactiveReasons = reasons;
+            return r.status != old;
+        }
+
+        /**
+         * The runs of §5.3 after day was decided for r: allTrue (all three conditions accepted
+         * true) continues or starts the ok run and ends the fail run; fail (one accepted false)
+         * continues or starts the fail run, counting the day once in condFailDays, and ends the ok
+         * run; neither (undecided values) changes nothing. A day before the last decided one changes
+         * nothing.
+         */
+        static void conditionsRun(Relayer r, long day, boolean allTrue, boolean fail) {
+            if ((!fail && !allTrue) || day < r.condAcceptedDay) {
+                return;
+            }
+            if (fail) {
+                if (r.conditionsFailSince == 0) {
+                    r.conditionsFailSince = day * DAY_MS;
+                    r.condFailDays = 1;
+                } else if (day > r.condAcceptedDay) {
+                    r.condFailDays++;
+                }
+                r.conditionsOkSince = 0;
+            } else {
+                if (r.conditionsOkSince == 0) {
+                    r.conditionsOkSince = day * DAY_MS;
+                }
+                r.conditionsFailSince = 0;
+                r.condFailDays = 0;
+            }
+            r.condAcceptedDay = day;
+        }
+
+        /** leave with an empty signature (§5.4, finding 12): Inactive for at least 180 days. */
+        static boolean leaveWithoutSignature(Relayer r, long now) {
+            return r.status == RS_INACTIVE && r.inactiveSince > 0 && now >= r.inactiveSince + LOST_KEY_MS;
         }
     }
 
@@ -3964,6 +4156,292 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // State digests (§7.6, §7.7)
+    // =============================================================================================
+
+    /** The snapshot of one digest period (§7.6): the contract's own values at the first call of it. */
+    static final class Snapshot implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        long period;                // hour index
+        BigDecimal totalSupply;
+        long nextWithdrawalId;
+        long signerNonce;           // the current signer set (-1 = none)
+        long mintedBelow;
+
+        /** getSnapshot (Decision 26). */
+        String json() {
+            return Json.obj().put("period", period).put("totalSupply", totalSupply)
+                    .put("nextWithdrawalId", nextWithdrawalId).put("signerNonce", signerNonce)
+                    .put("mintedBelow", mintedBelow).end();
+        }
+    }
+
+    /**
+     * State digests (§7.6): the snapshots of the last 2 periods and, per period (the last 2 kept),
+     * the submitted digest hashes with their submitter slots. Each slot submits once per period
+     * (`limit`), so a period holds at most MAX_RELAYERS hashes and none is ever evicted: there is
+     * no churn to defend against, and the bound is the slot count. One tally is a long[]:
+     * period, accepted hash index + 1 (0 = none), marked (slots that got a divergence mark for
+     * the period, earlier or later differing submitters), then per hash its four 64-bit words and
+     * its submitter mask (40 bytes a hash; 64 hashes x 2 periods ≈ 5 KB at most).
+     */
+    static final class Digests implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int D_PERIOD = 0, D_ACCEPTED = 1, D_MARKED = 2, D_HASHES = 3, D_LEN = 5;
+        static final int KEPT = 2;
+
+        final java.util.ArrayList<Snapshot> snapshots = new java.util.ArrayList<>();
+        final TreeMap<Long, long[]> tallies = new TreeMap<>();
+
+        // ---- snapshots ---------------------------------------------------------------------------
+
+        /** Takes the snapshot of period at its first call (a later call of the same period keeps it). */
+        void snapshot(long period, BigDecimal supply, long nextWid, long nonce, long mintedBelow) {
+            Snapshot last = latest();
+            if (last != null && last.period >= period) {
+                return;
+            }
+            Snapshot s = new Snapshot();
+            s.period = period;
+            s.totalSupply = supply;
+            s.nextWithdrawalId = nextWid;
+            s.signerNonce = nonce;
+            s.mintedBelow = mintedBelow;
+            snapshots.add(s);
+            if (snapshots.size() > KEPT) {
+                snapshots.remove(0);
+            }
+        }
+
+        Snapshot latest() {
+            return snapshots.isEmpty() ? null : snapshots.get(snapshots.size() - 1);
+        }
+
+        /** The snapshot of period while kept, else null. */
+        Snapshot snapshot(long period) {
+            for (Snapshot s : snapshots) {
+                if (s.period == period) {
+                    return s;
+                }
+            }
+            return null;
+        }
+
+        // ---- tallies -----------------------------------------------------------------------------
+
+        private static int hashCount(long[] e) {
+            return (e.length - D_HASHES) / D_LEN;
+        }
+
+        private static long maskOf(long[] e, int i) {
+            return e[D_HASHES + D_LEN * i + 4];
+        }
+
+        private static int find(long[] e, long[] w) {
+            for (int i = 0; i < hashCount(e); i++) {
+                int o = D_HASHES + D_LEN * i;
+                if (e[o] == w[0] && e[o + 1] == w[1] && e[o + 2] == w[2] && e[o + 3] == w[3]) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        /** Every slot that submitted for the period: the hash masks and the marked late submitters. */
+        long seen(long period) {
+            long[] e = tallies.get(period);
+            if (e == null) {
+                return 0L;
+            }
+            long s = e[D_MARKED];
+            for (int i = 0; i < hashCount(e); i++) {
+                s |= maskOf(e, i);
+            }
+            return s;
+        }
+
+        long marked(long period) {
+            long[] e = tallies.get(period);
+            return e == null ? 0L : e[D_MARKED];
+        }
+
+        int hashes(long period) {
+            long[] e = tallies.get(period);
+            return e == null ? 0 : hashCount(e);
+        }
+
+        int periods() {
+            return tallies.size();
+        }
+
+        /** True when hash is the accepted digest of period. */
+        boolean isAccepted(long period, byte[] hash) {
+            long[] e = tallies.get(period);
+            return e != null && e[D_ACCEPTED] > 0 && find(e, Mints.words(hash)) == e[D_ACCEPTED] - 1;
+        }
+
+        /** True when period has an accepted digest. */
+        boolean hasAccepted(long period) {
+            long[] e = tallies.get(period);
+            return e != null && e[D_ACCEPTED] > 0;
+        }
+
+        /** The tally of period, made when absent (the oldest of KEPT dropped; an older period: `time`). */
+        private long[] tally(long period) {
+            long[] e = tallies.get(period);
+            if (e != null) {
+                return e;
+            }
+            if (tallies.size() >= KEPT && period < tallies.firstKey()) {
+                throw err("time", "digest period " + period + " is older than the kept ones");
+            }
+            e = new long[D_HASHES];
+            e[D_PERIOD] = period;
+            return e;
+        }
+
+        private void put(long[] e) {
+            tallies.put(e[D_PERIOD], e);
+            while (tallies.size() > KEPT) {
+                tallies.remove(tallies.firstKey());
+            }
+        }
+
+        private static void checkOnce(long[] e, long bit) {
+            long s = e[D_MARKED];
+            for (int i = 0; i < hashCount(e); i++) {
+                s |= maskOf(e, i);
+            }
+            if ((s & bit) != 0) {
+                throw err("limit", "one digest per relayer per period");
+            }
+        }
+
+        /**
+         * Records slot's digest hash for period and returns the mask of the submitters of that hash
+         * (`limit` on a second submission of the slot in the period). Changes nothing on a throw.
+         */
+        long submit(long period, byte[] hash, int slot) {
+            long bit = Attest.bit(slot);
+            long[] e = tally(period);
+            checkOnce(e, bit);
+            long[] w = Mints.words(hash);
+            int i = find(e, w);
+            if (i < 0) {
+                i = hashCount(e);
+                e = Arrays.copyOf(e, e.length + D_LEN);
+                System.arraycopy(w, 0, e, D_HASHES + D_LEN * i, 4);
+            }
+            e[D_HASHES + D_LEN * i + 4] |= bit;
+            put(e);
+            return maskOf(e, i);
+        }
+
+        /**
+         * hash (present) reached T: it becomes the period's digest and the submitters of every other
+         * hash get a divergence mark (returned, each slot once per period). 0 when already accepted.
+         */
+        long accept(long period, byte[] hash) {
+            long[] e = tallies.get(period);
+            if (e == null || e[D_ACCEPTED] > 0) {
+                return 0L;
+            }
+            int i = find(e, Mints.words(hash));
+            if (i < 0) {
+                throw err("state", "digest hash not submitted");
+            }
+            e[D_ACCEPTED] = i + 1;
+            long others = 0L;
+            for (int j = 0; j < hashCount(e); j++) {
+                if (j != i) {
+                    others |= maskOf(e, j);
+                }
+            }
+            long fresh = others & ~maskOf(e, i) & ~e[D_MARKED];
+            e[D_MARKED] |= fresh;
+            return fresh;
+        }
+
+        /**
+         * A submission after acceptance that differs from the accepted digest: the slot is marked
+         * (returned) and counts as its one submission of the period; the hash is not kept.
+         */
+        long lateDiffering(long period, int slot) {
+            long bit = Attest.bit(slot);
+            long[] e = tallies.get(period);
+            if (e == null || e[D_ACCEPTED] == 0) {
+                throw err("state", "no accepted digest");
+            }
+            checkOnce(e, bit);
+            e[D_MARKED] |= bit;
+            return bit;
+        }
+
+        /** Forgets a slot before it is given to another relayer (Decision 8); empty hashes go. */
+        void clearSlot(int slot) {
+            long keep = ~(1L << slot);
+            for (Map.Entry<Long, long[]> me : tallies.entrySet()) {
+                long[] e = me.getValue();
+                e[D_MARKED] &= keep;
+                int acc = (int) e[D_ACCEPTED] - 1;
+                long[] accW = acc >= 0 ? Arrays.copyOfRange(e, D_HASHES + D_LEN * acc, D_HASHES + D_LEN * acc + 4)
+                        : null;
+                for (int j = hashCount(e) - 1; j >= 0; j--) {
+                    int o = D_HASHES + D_LEN * j;
+                    e[o + 4] &= keep;
+                    if (e[o + 4] == 0 && j != acc) {
+                        long[] x = new long[e.length - D_LEN];
+                        System.arraycopy(e, 0, x, 0, o);
+                        System.arraycopy(e, o + D_LEN, x, o, e.length - o - D_LEN);
+                        e = x;
+                    }
+                }
+                if (accW != null) {
+                    e[D_ACCEPTED] = find(e, accW) + 1;
+                }
+                me.setValue(e);
+            }
+        }
+
+        /**
+         * getDigests: [{"period","accepted","hashes":[{"hash","count","slots"}],"marked"}] for the
+         * kept periods (count: active submitters; accepted: the hash or "").
+         */
+        String json(long activeMask) {
+            StringBuilder sb = new StringBuilder("[");
+            for (long[] e : tallies.values()) {
+                if (sb.length() > 1) {
+                    sb.append(',');
+                }
+                StringBuilder hs = new StringBuilder("[");
+                for (int j = 0; j < hashCount(e); j++) {
+                    if (j > 0) {
+                        hs.append(',');
+                    }
+                    hs.append(Json.obj().put("hash", hashHex(e, j))
+                            .put("count", Long.bitCount(maskOf(e, j) & activeMask))
+                            .raw("slots", Mints.slots(maskOf(e, j))).end());
+                }
+                sb.append(Json.obj().put("period", e[D_PERIOD])
+                        .put("accepted", e[D_ACCEPTED] > 0 ? hashHex(e, (int) e[D_ACCEPTED] - 1) : "")
+                        .raw("hashes", hs.append(']').toString()).raw("marked", Mints.slots(e[D_MARKED])).end());
+            }
+            return sb.append(']').toString();
+        }
+
+        private static String hashHex(long[] e, int i) {
+            byte[] b = new byte[32];
+            int o = D_HASHES + D_LEN * i;
+            for (int k = 0; k < 32; k++) {
+                b[k] = (byte) (e[o + k / 8] >>> (56 - 8 * (k % 8)));
+            }
+            return Hex.of(b);
+        }
+    }
+
+    // =============================================================================================
     // Rewards (the fund only; Task 15 completes it)
     // =============================================================================================
 
@@ -3982,6 +4460,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** Participation of an attestation submission (§5.8, Decision 17). Task 15 counts it in the epoch. */
         void countAttest(int slot, String kind) {
+        }
+
+        /** Participation of a digest submission (§7.6, Decision 17). Task 15 counts it in the epoch. */
+        void countDigest(int slot, long period) {
         }
     }
 
@@ -4158,12 +4640,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     r.conditionsOkSince = day * DAY_MS;
                 }
                 r.conditionsFailSince = 0L;
+                r.condFailDays = 0;
                 r.condAcceptedDay = day;
             }
             for (Relayer r : reg.relayers.values()) {
                 if (r.status == RS_APPLIED && !founders.contains(r)) {
                     r.conditionsOkSince = 0L;
                     r.conditionsFailSince = 0L;
+                    r.condFailDays = 0;
                     r.condAcceptedDay = -1L;
                 }
             }
@@ -4216,6 +4700,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     x.activatedAt = 0L;
                     x.conditionsOkSince = 0L;
                     x.conditionsFailSince = 0L;
+                    x.condFailDays = 0;
                     x.condAcceptedDay = -1L;
                 }
             }
@@ -4331,6 +4816,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (vaultView == null) {
                 throw err("state", "the vault is not linked");
             }
+            checkVaultNonce(v, period, reg.currentNonce());
             if (period <= vaultView.period) {
                 return false;
             }
@@ -4346,6 +4832,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 blockDepositLimit = v.blockedDepositId;
             }
             return true;
+        }
+
+        /**
+         * Requirement e of Task 9: the vault applies only sets this contract recorded, in nonce order,
+         * so a view whose signerNonce is above the last recorded set is false, and a view newer than
+         * the held one (period) whose signerNonce is below the held view's is false too (`mismatch`).
+         * removedFromVaultAt and withdrawBond rely on it: an exitNonce is always above every nonce a
+         * view accepted before it could show.
+         */
+        void checkVaultNonce(VaultView v, long period, long lastRecorded) {
+            if (v.signerNonce > lastRecorded) {
+                throw err("mismatch", "signerNonce " + v.signerNonce + " above the last recorded set " + lastRecorded);
+            }
+            if (vaultView != null && period > vaultView.period && v.signerNonce < vaultView.signerNonce) {
+                throw err("mismatch", "signerNonce " + v.signerNonce + " below the held view's "
+                        + vaultView.signerNonce);
+            }
         }
 
         /** A decimal integer of 1-18 digits without sign or leading zeros (Decision 10); `mismatch` otherwise. */
@@ -4461,8 +4964,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return C_NORMAL | C_PAUSED | C_BLOCKED | C_MIGRATION;
                 case M_ACTIVATE_BOOTSTRAP:      // §5.12: Bootstrap only
                     return C_BOOTSTRAP;
-                case M_LEAVE:                   // §5.12: AwaitingVault (N7); Task 9 opens it in Normal, not paused
-                    return C_AWAITING;
+                case M_LEAVE:                   // §5.12: AwaitingVault (N7) and Normal, not paused (C1); blocked yes
+                    return C_AWAITING | C_NORMAL | C_BLOCKED | C_MIGRATION;
+                case M_SUBMIT_DIGEST:           // §5.12: every state after Normal is reached
+                case M_UPDATE_STATUS:
+                    return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 case M_WITHDRAW_BOND:           // not paused (C1); every state: a founder that left in AwaitingVault
                     return ALL & ~(C_PAUSED | C_FULL);  // withdraws in Bootstrap too (N7); branches in the method
                 case M_PROVE_FALSE:             // every state once the link is set (C1): no vault before
@@ -4521,6 +5027,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Registry registry = new Registry();
     private final Attest attestations = new Attest();
     private final Trust trust = new Trust();
+    private final Digests digests = new Digests();
 
     public CsUsdcBridge() {
         super();
@@ -4531,7 +5038,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /** Start of every state-changing method: the time read once, lazy updates, the state matrix. */
     private long begin(int method) {
         long now = life.tick(getBlockchainTimeMills());
-        mints.expire(now, MAX_LAZY);
+        if (life.state == ST_NORMAL) {              // §7.6: the digest snapshot at the first call of the hour
+            digests.snapshot(now / HOUR_MS, ledger.totalSupply, withdrawals.next(), registry.currentNonce(),
+                    mints.mintedBelow);
+        }
+        mints.expire(now, MAX_LAZY - MAX_STATUS_UPDATES);
         Gate.check(method, life, pause, now);
         return now;
     }
@@ -4707,9 +5218,51 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
-    /** Active founders ≥ T (Decision 14: founders still holding their set-0 key; the H4 cap rule). */
-    private boolean foundersReachT() {
-        return registry.foundersReachT();
+    /** The H4 founder cap rule (Registry.foundersReachT: founders among the signer-set members ≥ T). */
+    private boolean foundersReachT(long now) {
+        return registry.foundersReachT(now);
+    }
+
+    /**
+     * The status rules (Status.update) for r in Normal, with the active set of now; true when its
+     * status changed. Outside Normal, or for a record that is not Active or Inactive, nothing.
+     */
+    private boolean refresh(Relayer r, long now) {
+        if (life.state != ST_NORMAL || r == null) {
+            return false;
+        }
+        long mask = activeMask();
+        return Status.update(r, now, params, Registry.threshold(Long.bitCount(mask)), mask);
+    }
+
+    /**
+     * The end of a Normal call that touched relayers: refreshes the relayers holding the slots of
+     * touched (lowest slot first; with the caller's refresh at most MAX_STATUS_UPDATES per call,
+     * within the 50 lazy updates; the rest keep their marks and move at their next call or an
+     * updateStatus), then records a signer set if the membership changed (Registry.syncSignerSet).
+     */
+    private void settleStatuses(long touched, long now) {
+        if (life.state != ST_NORMAL) {
+            return;
+        }
+        if (touched != 0L) {
+            Relayer[] bySlot = registry.slotTable();
+            int n = 0;
+            for (long m = touched; m != 0L && n < MAX_STATUS_UPDATES - 1; m &= m - 1) {
+                Relayer x = bySlot[Long.numberOfTrailingZeros(m)];
+                if (x != null) {
+                    refresh(x, now);
+                    n++;
+                }
+            }
+        }
+        registry.syncSignerSet(now);
+    }
+
+    /** A status change by a method (leave): the status, then a signer set if the membership changed. */
+    private void setStatus(Relayer r, int status, long now) {
+        r.status = status;
+        registry.syncSignerSet(now);
     }
 
     /** An accepted vault view (§5.8): Life.applyVault on the registry, at now. */
@@ -4776,6 +5329,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public String approveMint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash,
                               String version) {
         long now = begin(M_APPROVE_MINT);
+        refresh(registry.byNodeWallet(initiator), now);
         int slot = activeSlotOf(initiator);
         if (slot < 0) {
             throw err("not relayer", "the caller is not the node wallet of an active relayer");
@@ -4791,13 +5345,22 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (r.newConflict) {                // the pause starts once, when the conflict appears
             pause.mismatch(now, depositId);
         }
+        if (r.orphanMask != 0L) {           // §7.7: one orphan mark per relayer and id (Mints marks each once)
+            Relayer[] bySlot = registry.slotTable();
+            for (long m = r.orphanMask; m != 0L; m &= m - 1) {
+                Relayer x = bySlot[Long.numberOfTrailingZeros(m)];
+                if (x != null && (x.status == RS_ACTIVE || x.status == RS_INACTIVE)) {
+                    x.addOrphan(now);
+                }
+            }
+        }
+        settleStatuses(r.orphanMask, now);
         if ("evicted".equals(r.code)) {
             return r.code;                  // nothing recorded: re-send once the hash is back (README)
         }
         if (!"done".equals(r.code) || mints.recentlyMinted(depositId, now)) {
             rewards.countApproval(slot, depositId, now);
         }
-        // r.orphanMask: Task 9 adds these marks to the relayers' orphan counters.
         return "pending".equals(r.code) ? "pending " + r.count : r.code;
     }
 
@@ -4892,6 +5455,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 csBook.removeBondDeposit(initiator), now);
         mints.clearSlot(r.slot);
         attestations.clearSlot(r.slot);
+        digests.clearSlot(r.slot);
         if (life.state == ST_NORMAL) {
             r.voteEnd = now + VOTE_MS;
         }
@@ -4917,19 +5481,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /** The https base URL where the caller's relayer publishes signatures and digests. */
     public void setSignatureUrl(String url) {
-        begin(M_SET_SIGNATURE_URL);
-        callerRecord().signatureUrl = signatureUrl(url);
+        long now = begin(M_SET_SIGNATURE_URL);
+        Relayer r = callerRecord();
+        refresh(r, now);
+        r.signatureUrl = signatureUrl(url);
+        settleStatuses(0L, now);
     }
 
     /** A new csReturn, signed by the registered evmWallet as Bind over the current signer and bindNonce (D15). */
     public void setRelayerReturn(String csReturn, String walletSig) {
-        begin(M_SET_RELAYER_RETURN);
+        long now = begin(M_SET_RELAYER_RETURN);
         Relayer r = callerRecord();
+        refresh(r, now);
         String ret = target(csReturn);
         Bind.verifyWallet(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.evmSigner, ret, r.bindNonce,
                 walletSig);
         r.csReturn = ret;
         r.bindNonce++;
+        settleStatuses(0L, now);
     }
 
     /**
@@ -4941,6 +5510,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public void rotateSigner(String evmSigner, String walletSig, String signerSig) {
         long now = begin(M_ROTATE_SIGNER);
         Relayer r = callerRecord();
+        refresh(r, now);
         String signer = Addr.evm(evmSigner);
         registry.checkRotate(r, signer, now);
         verifyBind(r.nodeWallet, r.evmWallet, signer, r.csReturn, r.bindNonce, walletSig, signerSig);
@@ -4949,6 +5519,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (registry.inCurrent(r)) {
             registry.recordSignerSet(now);
         }
+        settleStatuses(0L, now);
     }
 
     // ---- Attestations (§5.8) ---------------------------------------------------------------------
@@ -4980,6 +5551,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      */
     public String attest(long period, String kind, String payload, String version) {
         long now = begin(M_ATTEST);
+        refresh(registry.byNodeWallet(initiator), now);
         Relayer r = attester(kind);
         checkVersion(version, now);
         if (payload == null || payload.isEmpty()) {
@@ -4996,8 +5568,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         long today = now / DAY_MS;
         String ret;
+        long[] touched = {0L};
         if (K_CONDITIONS.equals(kind)) {
-            ret = attestConditions(r, period, payload, today);
+            ret = attestConditions(r, period, payload, today, touched);
         } else if (K_PARTICIPATION.equals(kind)) {
             ret = attestParticipation(r, period, payload, today);
         } else if (K_LINK.equals(kind)) {
@@ -5009,6 +5582,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (!"evicted".equals(ret)) {
             rewards.countAttest(r.slot, kind);
         }
+        settleStatuses(touched[0], now);
         return ret;
     }
 
@@ -5062,7 +5636,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * subject's runs (§5.3). In Normal a submitted value that differs from the decided one on two
      * consecutive days counts in the submitter's conditionDivergences (rewards only, finding 1b).
      */
-    private String attestConditions(Relayer me, long period, String payload, long today) {
+    private String attestConditions(Relayer me, long period, String payload, long today, long[] touched) {
         if (period != today && period != today - 1) {
             throw err("time", "conditions are attested for the current or the previous UTC day");
         }
@@ -5141,6 +5715,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             if (changed) {
                 conditionsDay(s, period);
+                touched[0] |= 1L << s.slot;
             }
         }
         if (definite > 0 && open == 0) {
@@ -5169,7 +5744,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * The runs of §5.3 after a decision about subject s on day: all three true → the ok run goes
      * on (or starts) and the fail run ends; one false → the reverse. A day with undecided values
      * extends neither (an outcome overturned in Bootstrap to undecided leaves the runs as they
-     * are); a day before the last decided one changes nothing.
+     * are); a day before the last decided one changes nothing (Status.conditionsRun, which also
+     * counts the fail days of the run for the 30-day rule of §8.6).
      */
     private void conditionsDay(Relayer s, long day) {
         int ok = 0;
@@ -5179,21 +5755,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             ok += d == Attest.YES ? 1 : 0;
             fail |= d == Attest.NO;
         }
-        if ((!fail && ok < 3) || day < s.condAcceptedDay) {
-            return;
-        }
-        if (fail) {
-            if (s.conditionsFailSince == 0) {
-                s.conditionsFailSince = day * DAY_MS;
-            }
-            s.conditionsOkSince = 0;
-        } else {
-            if (s.conditionsOkSince == 0) {
-                s.conditionsOkSince = day * DAY_MS;
-            }
-            s.conditionsFailSince = 0;
-        }
-        s.condAcceptedDay = day;
+        Status.conditionsRun(s, day, !fail && ok == 3, fail);
     }
 
     /**
@@ -5247,7 +5809,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (period != 0L) {
             throw err("time", "the link is attested for period 0");
         }
-        Life.LinkPayload p = Life.parseLink(payload, registry.set(0L), foundersReachT());
+        Life.LinkPayload p = Life.parseLink(payload, registry.set(0L), foundersReachT(now));
         long counted = attesters();
         long mask = attestations.submitExact(K_LINK, 0L, 0, payloadHash(payload), me.slot, counted);
         if (mask == 0L) {
@@ -5274,6 +5836,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             throw err("time", "a vault view is attested for the current or the previous hour");
         }
         VaultView v = Life.parseVault(payload);
+        life.checkVaultNonce(v, period, registry.currentNonce());
         byte[] hash = payloadHash(payload);
         long counted = attesters();
         long mask = attestations.submitExact(K_VAULT, period, 0, hash, me.slot, counted);
@@ -5312,25 +5875,47 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * leave(walletSig) (§5.4): the Leave signature of the registered evmWallet with the current
-     * bindNonce (then + 1). AwaitingVault (N7): an active founder becomes Exiting; below 3 founders
-     * the state returns to Bootstrap (Life.leaveAwaiting). Task 9 adds the Normal branch.
+     * bindNonce (Bind.verifyLeave), then bindNonce + 1. AwaitingVault (N7): an active founder
+     * becomes Exiting; below 3 founders the state returns to Bootstrap (Life.leaveAwaiting).
+     * Normal (not paused, C1): an Active or Inactive relayer; the signature may be empty after 180
+     * days Inactive (finding 12: the bond still goes only to csReturn); refused (`state`) when the
+     * signer set would fall below 2 members (Decision 14); status Exiting, exitAt = now, a new
+     * set is recorded and its nonce is the exitNonce (a relayer already out of the last recorded
+     * set keeps the exitNonce it got then).
      */
     public void leave(String walletSig) {
         long now = begin(M_LEAVE);
         Relayer r = callerRecord();
-        if (r.status != RS_ACTIVE) {
+        if (life.state == ST_AWAITING) {
+            if (r.status != RS_ACTIVE) {
+                throw err("state", "status " + Relayer.STATUS[r.status]);
+            }
+            Bind.verifyLeave(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.bindNonce, walletSig);
+            life.leaveAwaiting(registry, attestations, r, now);
+            r.bindNonce++;
+            return;
+        }
+        refresh(r, now);
+        if (r.status != RS_ACTIVE && r.status != RS_INACTIVE) {
             throw err("state", "status " + Relayer.STATUS[r.status]);
         }
-        Bind.verifyLeave(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.bindNonce, walletSig);
-        life.leaveAwaiting(registry, attestations, r, now);
+        boolean lostKey = (walletSig == null || walletSig.isEmpty()) && Status.leaveWithoutSignature(r, now);
+        if (!lostKey) {
+            Bind.verifyLeave(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.bindNonce, walletSig);
+        }
+        registry.checkVoluntaryLeave(r, now);
         r.bindNonce++;
+        r.exitAt = now;
+        setStatus(r, RS_EXITING, now);
     }
 
     /**
      * withdrawBond() (§5.4): not paused (C1). Rejected: 7 days after the rejection; Exiting after a
      * leave in AwaitingVault: 7 days after it, in any state (N7); no vault condition for either
      * (never a signer on a vault). The bond goes to csClaimable[csReturn] (D15) and the record is
-     * compacted (Exited, or Rejected). Task 9 adds the Exiting branch of Normal.
+     * compacted (Exited, or Rejected). Exiting from Normal (C2): the vault view shows a signer set
+     * with nonce ≥ exitNonce (`state` before), now ≥ exitAt + 30 days + the pauses it started and
+     * now ≥ removedFromVaultAt + 30 days (`time`). The blocked end-of-life rule comes with Task 17.
      */
     public void withdrawBond() {
         long now = begin(M_WITHDRAW_BOND);
@@ -5343,16 +5928,104 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (now < r.exitAt + AWAITING_EXIT_MS) {
                 throw err("time", "a founder that left in AwaitingVault withdraws 7 days after leaving");
             }
+        } else if (r.status == RS_EXITING) {
+            VaultView v = life.vaultView;
+            if (r.exitNonce < 0 || v == null || v.signerNonce < r.exitNonce) {
+                throw err("state", "the vault has not applied a signer set without this relayer (exitNonce "
+                        + r.exitNonce + ")");
+            }
+            if (now < r.exitAt + Status.EXIT_LOCK_MS + r.pausesMs) {
+                throw err("time", "the bond is withdrawn 30 days after leave, plus the pauses the relayer started");
+            }
+            if (r.removedFromVaultAt == 0L || now < r.removedFromVaultAt + Status.EXIT_LOCK_MS) {
+                throw err("time", "the bond is withdrawn 30 days after the vault applied a set without the relayer");
+            }
         } else {
             throw err("state", "status " + Relayer.STATUS[r.status] + ": no bond to withdraw now");
         }
-        csBook.checkCredit(r.csReturn);            // limit before any change: the bond stays (D24)
+        boolean some = r.bondCs.signum() > 0;      // a slashed bond (later task) may be 0: no claim slot needed
+        if (some) {
+            csBook.checkCredit(r.csReturn);        // limit before any change: the bond stays (D24)
+        }
         if (r.status == RS_EXITING) {
             r.status = RS_EXITED;
         }
-        csBook.credit(r.csReturn, r.bondCs);
+        if (some) {
+            csBook.credit(r.csReturn, r.bondCs);
+        }
         r.bondCs = Amt.ZERO;
         registry.compact(r, now);
+    }
+
+    /**
+     * A state digest (§7.6): period = the hour index of a snapshot, the current or the previous hour
+     * (`time`); digestHash = 0x + 64 hex of the keccak the relayer computed (`mismatch`); an
+     * admitted version. Open to Active and Inactive relayers (an Inactive one shows it is back in
+     * line; its digest is compared but not counted). One per relayer per period (`limit`). A hash
+     * reaching T active submitters is accepted; the submitters of every other hash, earlier and
+     * later, get a divergence mark for the period (§7.7: 3 of the last 24 → Inactive). Returns
+     * "pending k", "accepted" (the caller's hash is the accepted one) or "divergent".
+     */
+    public String submitDigest(long period, String digestHash, String version) {
+        long now = begin(M_SUBMIT_DIGEST);
+        Relayer me = callerRecord();
+        refresh(me, now);
+        if (me.status != RS_ACTIVE && me.status != RS_INACTIVE) {
+            throw err("not relayer", "the caller is not an Active or Inactive relayer");
+        }
+        checkVersion(version, now);
+        long hour = now / HOUR_MS;
+        if (period != hour && period != hour - 1) {
+            throw err("time", "a digest is submitted for the current or the previous hour");
+        }
+        if (digests.snapshot(period) == null) {
+            throw err("time", "no snapshot of period " + period);
+        }
+        byte[] hash = Hex.bytes(digestHash, 32, "mismatch");
+        long active = activeMask();
+        long marks = 0L;
+        String ret;
+        if (digests.hasAccepted(period) && !digests.isAccepted(period, hash)) {
+            marks = digests.lateDiffering(period, me.slot);
+            ret = "divergent";
+        } else {
+            long mask = digests.submit(period, hash, me.slot);
+            int count = Long.bitCount(mask & active);
+            if (digests.hasAccepted(period)) {
+                ret = "accepted";
+            } else if (count >= Registry.threshold(Long.bitCount(active))) {
+                marks = digests.accept(period, hash);
+                ret = "accepted";
+            } else {
+                ret = "pending " + count;
+            }
+        }
+        Relayer[] bySlot = registry.slotTable();
+        for (long m = marks; m != 0L; m &= m - 1) {
+            Relayer x = bySlot[Long.numberOfTrailingZeros(m)];
+            if (x != null) {
+                x.addDivergence(period);
+            }
+        }
+        me.version = version;
+        rewards.countDigest(me.slot, period);
+        settleStatuses(marks, now);
+        return ret;
+    }
+
+    /**
+     * updateStatus(relayerId) (§5.4, §8.6), by anyone: the status rules for that relayer at now
+     * (Status), then a signer set if the membership changed. Returns the status.
+     */
+    public String updateStatus(long relayerId) {
+        long now = begin(M_UPDATE_STATUS);
+        Relayer r = registry.byId(relayerId);
+        if (r == null) {
+            throw err("state", "unknown relayer " + relayerId);
+        }
+        refresh(r, now);
+        settleStatuses(0L, now);
+        return Relayer.STATUS[r.status];
     }
 
     /**
@@ -5476,6 +6149,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /** The relayer records (Decision 26), at most 100, by id. */
     @Getter
     public String getRelayers() {
+        long now = Math.max(getBlockchainTimeMills(), life.lastTime);
         StringBuilder sb = new StringBuilder("[");
         int n = 0;
         for (Relayer r : registry.relayers.values()) {
@@ -5485,7 +6159,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (sb.length() > 1) {
                 sb.append(',');
             }
-            sb.append(r.json());
+            sb.append(r.json(now));
         }
         return sb.append(']').toString();
     }
@@ -5494,7 +6168,26 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Getter
     public String getRelayer(long id) {
         Relayer r = registry.byId(id);
-        return r == null ? "" : r.json();
+        return r == null ? "" : r.json(Math.max(getBlockchainTimeMills(), life.lastTime));
+    }
+
+    /**
+     * The digest snapshot of the latest period taken (§7.6, Decision 26):
+     * {"period","totalSupply","nextWithdrawalId","signerNonce","mintedBelow"}, or "" before any.
+     */
+    @Getter
+    public String getSnapshot() {
+        Snapshot s = digests.latest();
+        return s == null ? "" : s.json();
+    }
+
+    /**
+     * The digest tallies of the kept periods (§7.6):
+     * [{"period","accepted","hashes":[{"hash","count","slots"}],"marked"}].
+     */
+    @Getter
+    public String getDigests() {
+        return digests.json(activeMask());
     }
 
     /** A signer set kept in full (-1 = the latest; Decision 26), or "". */

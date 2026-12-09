@@ -270,6 +270,22 @@ final class StateBudgetTest {
         return tr;
     }
 
+    /** Digests at their bound: 2 snapshots, 2 periods x 64 distinct hashes, one accepted, all marked. */
+    static CsUsdcBridge.Digests digests() {
+        CsUsdcBridge.Digests d = new CsUsdcBridge.Digests();
+        BigDecimal supply = new BigDecimal("999999999.999999");
+        for (long period = 1000; period < 1002; period++) {
+            d.snapshot(period, supply, Long.MAX_VALUE / 2, 1L << 40, Long.MAX_VALUE / 3);
+            for (int s = 0; s < CsUsdcBridge.MAX_RELAYERS; s++) {
+                d.submit(period, AttestTest.h(100 * (int) period + s), s);
+            }
+            d.accept(period, AttestTest.h(100 * (int) period));
+        }
+        Check.eq(2, d.periods());
+        Check.eq(CsUsdcBridge.MAX_RELAYERS, d.hashes(1001));
+        return d;
+    }
+
     static CsUsdcBridge.Life life() {
         CsUsdcBridge.Life l = new CsUsdcBridge.Life(T0);
         for (int i = 0; i < CsUsdcBridge.MAX_VERSIONS; i++) {
@@ -310,6 +326,7 @@ final class StateBudgetTest {
         parts.put(regName, registry());
         parts.put("Attest (participation, conditions, voters, exact kinds at bounds)", attest());
         parts.put("Trust (1,024 wallets x 30 days)", trust());
+        parts.put("Digests (2 snapshots, 2 periods x 64 hashes)", digests());
         CsUsdcBridge.Ledger led = (CsUsdcBridge.Ledger) parts.get(ledgerName);
         CsUsdcBridge.Registry reg = (CsUsdcBridge.Registry) parts.get(regName);
         CsUsdcBridge.Withdrawals wd = (CsUsdcBridge.Withdrawals) parts.get(wdName);

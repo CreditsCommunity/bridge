@@ -8,7 +8,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {IUsdcVault} from "./interfaces/IUsdcVault.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {
-    Claim, Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, Pause, Unpause, VaultHashes
+    Claim, Cap, Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, Pause, Unpause, VaultHashes
 } from "./lib/VaultTypes.sol";
 import {HourlyWindow} from "./lib/HourlyWindow.sol";
 
@@ -73,6 +73,10 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint256 public userUsdc;
     uint256 public cap;
     uint256 public dailyCap;
+    uint256 internal _pendingCap;
+    uint64 internal _pendingCapAt; // 0 = none
+    uint256 internal _pendingDailyCap;
+    uint64 internal _pendingDailyCapAt; // 0 = none
     uint256 public minDeposit = MIN_DEPOSIT_INITIAL;
 
     bool public paused;
@@ -166,9 +170,10 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         return u > t ? u : t;
     }
 
-    /// @notice Cap applied to deposits. Pending cap values are applied by `_applyPending` (Task 9).
+    /// @notice Cap applied to deposits: `cap`, or at most FOUNDER_CAP while the founders alone reach the threshold (H4).
     function effectiveCap() public view returns (uint256) {
-        return cap;
+        uint256 c = cap;
+        return (foundersInSet >= threshold() && c > FOUNDER_CAP) ? FOUNDER_CAP : c;
     }
 
     /// @notice Fee a depositor must send: `gasFee`, or 0 while the pool holds at least the target.
@@ -222,8 +227,24 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         emit Deposit(id, msg.sender, amount, creditsTo, maxCsPrice);
     }
 
-    /// @dev Applies matured pending cap (Task 9) and whitelist values.
+    /// @dev Applies matured pending cap, dailyCap and whitelist values.
     function _applyPending() internal {
+        uint64 capAt = _pendingCapAt;
+        if (capAt != 0 && block.timestamp >= capAt) {
+            uint256 pc = _pendingCap;
+            // dropped when the founder rule applies now and the value is above it
+            if (pc <= MAX_CAP && !(foundersInSet >= threshold() && pc > FOUNDER_CAP)) cap = pc;
+            _pendingCap = 0;
+            _pendingCapAt = 0;
+        }
+        uint64 dailyAt = _pendingDailyCapAt;
+        if (dailyAt != 0 && block.timestamp >= dailyAt) {
+            uint256 pd = _pendingDailyCap;
+            uint256 limit = cap / 5;
+            dailyCap = pd < limit ? pd : limit;
+            _pendingDailyCap = 0;
+            _pendingDailyCapAt = 0;
+        }
         uint64 at = _pendingWhitelistAt;
         if (at != 0 && block.timestamp >= at) {
             _replaceWhitelist(_pendingWhitelist);
@@ -670,6 +691,54 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         );
         if (err != ECDSA.RecoverError.NoError) revert BadSignature(0);
         if (!isSigner[signer]) revert NotSigner(signer);
+    }
+
+    // ------------------------------------------------------------------ cap
+
+    function pendingCap() external view returns (uint256 value, uint64 effectiveAt) {
+        return (_pendingCap, _pendingCapAt);
+    }
+
+    function pendingDailyCap() external view returns (uint256 value, uint64 effectiveAt) {
+        return (_pendingDailyCap, _pendingDailyCapAt);
+    }
+
+    /// @notice `threshold()` signatures (Decision 18, D20). Decreases apply at once, increases after CHANGE_DELAY;
+    ///         at most x2 the currently applied value. A new call clears both pending values. Lowering below
+    ///         `userUsdc` only blocks deposits.
+    function setCap(Cap calldata c, bytes[] calldata sigs) external nonReentrant {
+        _applyPending();
+        _useNonce(MsgKind.Cap, c.nonce);
+        _verifySigs(VaultHashes.hash(c), sigs, threshold());
+        if (c.cap == 0 || c.dailyCap == 0) revert CapRule(1);
+        if (c.dailyCap > c.cap / 5) revert CapRule(2);
+        if (c.cap > MAX_CAP) revert CapRule(3);
+        if (foundersInSet >= threshold() && c.cap > FOUNDER_CAP) revert CapRule(4);
+        uint256 curCap = cap;
+        uint256 curDaily = dailyCap;
+        if (c.cap > 2 * curCap || c.dailyCap > 2 * curDaily) revert CapRule(5);
+
+        delete _pendingCap;
+        delete _pendingCapAt;
+        delete _pendingDailyCap;
+        delete _pendingDailyCapAt;
+        uint64 effectiveAt = uint64(block.timestamp);
+        uint64 later = uint64(block.timestamp + CHANGE_DELAY);
+        if (c.cap > curCap) {
+            _pendingCap = c.cap;
+            _pendingCapAt = later;
+            effectiveAt = later;
+        } else {
+            cap = c.cap;
+        }
+        if (c.dailyCap > curDaily) {
+            _pendingDailyCap = c.dailyCap;
+            _pendingDailyCapAt = later;
+            effectiveAt = later;
+        } else {
+            dailyCap = c.dailyCap;
+        }
+        emit CapSet(c.nonce, c.cap, c.dailyCap, effectiveAt);
     }
 
     // ------------------------------------------------------------ whitelist

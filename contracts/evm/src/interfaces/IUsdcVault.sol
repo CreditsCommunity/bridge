@@ -29,6 +29,7 @@ interface IUsdcVault {
     event FounderRemovalRequested(address indexed founder, uint64 effectiveAt);
     event FounderRemovalCancelled(address indexed founder);
     event FounderRemoved(address indexed founder);
+    event CapSet(uint64 indexed nonce, uint256 cap, uint256 dailyCap, uint64 effectiveAt);
     event WhitelistSet(uint64 indexed nonce, uint64 effectiveAt);
     event Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256 amount);
     event ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime, bool delayed);
@@ -63,6 +64,8 @@ interface IUsdcVault {
     error FounderNotInSet(address founder);
     error BadFounders();
     error BadCapValues();
+    /// @dev 1 zero value, 2 dailyCap > cap/5, 3 cap > MAX_CAP, 4 founder rule, 5 more than x2.
+    error CapRule(uint8 code);
     error GasFeeOutOfRange();
     error DepositsClosed();
     error TooFewSigners();

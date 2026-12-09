@@ -349,7 +349,7 @@ final class RewardsTest {
         Check.eq("1.600000", s(r.owedOf(payee)));
         cs.takeForDelivery(Keys.wallet(60, 0));
         cs.takeForDelivery(Keys.wallet(60, 1));
-        Check.eq(3, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));      // 3 retried, 2 credited
+        Check.eq(2, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));      // 2 credited (failed retries cost nothing)
         Check.eq(1, r.owedCount());
         Check.eq("4.000000", s(claim(cs, ret(0)).add(claim(cs, ret(1))).add(claim(cs, payee)).add(r.csHeld())));
         cs.takeForDelivery(Keys.wallet(60, 2));
@@ -413,6 +413,89 @@ final class RewardsTest {
                 .add(r.csHeld())));
         // the next roll merges only the shares not allocated (none here) and the rounding
         Check.isTrue(r.owedCount() > 0 || r.csHeld().signum() == 0, "owed parts stay owed");
+    }
+
+    /** n owed entries for wallets (tag, 0..n-1), 1 CS each, without claims. */
+    static void seedOwed(CsUsdcBridge.Rewards r, int tag, int n) {
+        int len = CsUsdcBridge.Rewards.OWED;
+        r.owed = new byte[n * len];
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(Keys.key(tag, i), 0, r.owed, i * len, 32);
+            CsUsdcBridge.Recs.putLong(r.owed, i * len + 32, 1_000_000L);
+        }
+    }
+
+    /**
+     * Fix round 1b: the owed table never exceeds MAX_OWED, whatever mix of wallets with owed entries,
+     * claims and free claim slots the closes meet; nothing is lost (deterministic pseudo-random run).
+     */
+    static void testOwedNeverExceedsBound() {
+        int n = CsUsdcBridge.MAX_RELAYERS;
+        int m = CsUsdcBridge.Rewards.MAX_PAYEES;
+        CsUsdcBridge.Registry reg = world(n);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        long seed = 12345L;
+        for (int i = 0; i < n; i++) {
+            StringBuilder sb = new StringBuilder();
+            java.util.TreeSet<Integer> pick = new java.util.TreeSet<>();
+            while (pick.size() < m) {
+                seed = seed * 6364136223846793005L + 1442695040888963407L;
+                pick.add((int) ((seed >>> 33) % 600));          // payees shared between relayers
+            }
+            for (int j : pick) {
+                sb.append(sb.length() == 0 ? "" : ",").append(Keys.wallet(80, j)).append(":5");
+            }
+            r.acceptPayees(i, 0L, CsUsdcBridge.Rewards.parsePayees(sb.toString()));
+        }
+        seedOwed(r, 80, 250);                                  // owed entries of payee wallets, no claims
+        BigDecimal seeded = r.csHeld();
+        r.csBought = d("640.000000");
+        r.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        for (int i = 0; i < CsUsdcBridge.MAX_CLAIMABLE - 20; i++) {
+            cs.credit(Keys.wallet(60, i), d("1"));               // 20 free claim slots
+        }
+        BigDecimal before = cs.sumClaimable().add(r.csHeld());
+        int delivered = 0;
+        for (int call = 0; call < 500 && (r.closePending() || r.owedCount() > 0); call++) {
+            r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs);
+            Check.isTrue(r.owedCount() <= CsUsdcBridge.Rewards.MAX_OWED, "owed " + r.owedCount());
+            BigDecimal out = d(String.valueOf(delivered));
+            Check.eq(s(before), s(cs.sumClaimable().add(r.csHeld()).add(out)));
+            for (int k = 0; k < 3 && delivered < CsUsdcBridge.MAX_CLAIMABLE - 20; k++) {
+                cs.takeForDelivery(Keys.wallet(60, delivered++));   // a few claims delivered per call
+            }
+        }
+        Check.isTrue(!r.closePending(), "the close ends");
+        Check.eq(0, r.owedCount());
+        Check.isTrue(seeded.signum() > 0, "seeded");
+    }
+
+    /**
+     * Fix round 1b: failed owed retries cost no budget, so a full owed table of wallets that cannot
+     * be paid (claim table full) never starves the close: a relayer whose wallets all hold claims is
+     * still allocated.
+     */
+    static void testFailedRetriesDoNotStarveClose() {
+        CsUsdcBridge.Registry reg = world(1);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        String payee = Keys.wallet(60, 5);                      // holds a claim
+        r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(payee + ":1"));
+        seedOwed(r, 81, CsUsdcBridge.Rewards.MAX_OWED);         // 256 wallets that cannot get a claim
+        r.csBought = d("10.000000");
+        r.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        cs.credit(ret(0), d("1"));                              // csReturn holds a claim
+        for (int i = 0; cs.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            cs.credit(Keys.wallet(60, i), d("1"));
+        }
+        Check.eq(2, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));    // no retry charged, 2 parts paid
+        Check.isTrue(!r.closePending(), "the close made progress and ended");
+        Check.eq("3.000000", s(claim(cs, ret(0))));             // 1 + 2 (20 %)
+        Check.eq("9.000000", s(claim(cs, payee)));              // 1 + 8
+        Check.eq(CsUsdcBridge.Rewards.MAX_OWED, r.owedCount());
     }
 
     /** Fix round 1: a close opened with ownerShare 0.2 keeps it when Params change mid-close. */

@@ -6467,7 +6467,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         byte[] owed = Recs.EMPTY;               // OWED records by wallet key
         Closing closing;
         transient long touched;                 // slots whose participation flag the last roll changed
-        private transient boolean noSlot;       // close: no new claim entry can be made in this call
 
         void addFee(BigDecimal v) {
             buybackFund = buybackFund.add(v);
@@ -6823,7 +6822,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * claim table (see the class comment).
          */
         int close(int budget, CsBook cs) {
-            noSlot = false;
             int used = retryOwed(budget, cs);
             while (closing != null) {
                 int i = closing.nextOpen();
@@ -6853,7 +6851,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (i < 0 || list(relayerId, closing.epoch) == null) {
                 return true;            // nothing pending, or no list of the close's epoch to keep
             }
-            noSlot = false;
             if (allocate(i, cs, MAX_ALLOCATIONS) < 0) {
                 return false;
             }
@@ -6863,14 +6860,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return true;
         }
 
+        /**
+         * Retries the owed parts, charging the budget only for credits made (fix round 1b): a
+         * wallet with a claim entry is always credited; one without gets a new entry only while
+         * the claim table has a free slot (no displacement here). Failed retries cost nothing, so
+         * a full owed table of wallets that cannot be paid never starves the close.
+         */
         private int retryOwed(int budget, CsBook cs) {
             int used = 0;
             for (int i = 0; i < owed.length / OWED && used < budget; ) {
                 String w = Base58.encode(Recs.slice(owed, i * OWED, 32));
-                used++;
-                if (creditable(cs, w)) {
+                if (cs.claimableOf(w).signum() > 0 || cs.claimableCount() < MAX_CLAIMABLE) {
                     cs.credit(w, Ledger.amount(Recs.getLong(owed, i * OWED + 32)));
                     owed = Recs.remove(owed, OWED, i);
+                    used++;
                 } else {
                     i++;
                 }
@@ -6878,23 +6881,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return used;
         }
 
-        /** csClaimable[w] can be credited now; once no new entry can be made, none can in this call. */
-        private boolean creditable(CsBook cs, String w) {
-            if (cs.claimableOf(w).signum() > 0) {
-                return true;
-            }
-            if (noSlot || !cs.canCredit(w)) {
-                noSlot = true;
-                return false;
-            }
-            return true;
-        }
-
         /**
-         * Allocates elig entry i in one piece: its parts (split once, with the close's ownerShare)
-         * to csClaimable, or to owed when no claim slot takes them. -1 (nothing changed) when the
-         * nonzero parts exceed room credits, or when the wallets with neither a claim nor an owed
-         * entry outnumber both the free claim slots and the free owed entries; else the credits made.
+         * Allocates elig entry i in one piece: its parts (split once, with the close's ownerShare).
+         * Planned before any change (fix round 1b): a part goes to csClaimable when its wallet has a
+         * claim entry (or gets one earlier in this plan) or a free claim slot is left (counted as
+         * the plan uses them; no displacement), otherwise to owed: an existing owed entry, or a new
+         * one while the plan stays within MAX_OWED. -1 with nothing changed when the nonzero parts
+         * exceed room credits or the owed table cannot take the plan; else the credits made.
          */
         private int allocate(int i, CsBook cs, int room) {
             Closing c = closing;
@@ -6906,29 +6899,41 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (int j = 1; j < parts.length; j++) {
                 who[j] = Base58.encode(Recs.slice(list, 8 + (j - 1) * PAYEE, 32));
             }
+            boolean[] toClaim = new boolean[parts.length];
+            TreeSet<String> claimed = new TreeSet<>();      // wallets with a claim entry in the plan
+            TreeSet<String> owing = new TreeSet<>();        // new owed entries of the plan
+            long freeClaims = MAX_CLAIMABLE - cs.claimableCount();
+            int freeOwed = MAX_OWED - owedCount();
             int credits = 0;
-            int fresh = 0;
             for (int j = 0; j < parts.length; j++) {
                 if (parts[j].signum() == 0) {
                     continue;
                 }
                 credits++;
-                if (cs.claimableOf(who[j]).signum() == 0 && owedIndex(Addr.key(who[j])) < 0) {
-                    fresh++;
+                String w = who[j];
+                if (claimed.contains(w) || cs.claimableOf(w).signum() > 0) {
+                    toClaim[j] = true;
+                    claimed.add(w);
+                } else if (freeClaims > 0) {
+                    toClaim[j] = true;
+                    claimed.add(w);
+                    freeClaims--;
+                } else if (!owing.contains(w) && owedIndex(Addr.key(w)) < 0) {
+                    if (freeOwed == 0) {
+                        return -1;                          // the owed table cannot take it: no change
+                    }
+                    freeOwed--;
+                    owing.add(w);
                 }
             }
             if (credits > room) {
-                return -1;
-            }
-            long freeClaims = MAX_CLAIMABLE - cs.claimableCount();
-            if (fresh > freeClaims && fresh > MAX_OWED - owed.length / OWED) {
                 return -1;
             }
             for (int j = 0; j < parts.length; j++) {
                 if (parts[j].signum() == 0) {
                     continue;
                 }
-                if (creditable(cs, who[j])) {
+                if (toClaim[j]) {
                     cs.credit(who[j], parts[j]);
                 } else {
                     addOwed(Addr.key(who[j]), parts[j]);
@@ -6978,10 +6983,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return Recs.find(owed, OWED, k, 32);
         }
 
-        /** Adds a part to owed[k] (room checked by allocate). */
+        /** Adds a part to owed[k]; a new entry beyond MAX_OWED throws (`limit`; allocate plans within it). */
         private void addOwed(byte[] k, BigDecimal amt) {
             int i = owedIndex(k);
             if (i < 0) {
+                if (owedCount() >= MAX_OWED) {
+                    throw err("limit", "at most " + MAX_OWED + " owed reward wallets");
+                }
                 i = -i - 1;
                 owed = Recs.insert(owed, OWED, i, Recs.rec(OWED, k));
             }

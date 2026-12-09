@@ -83,7 +83,7 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Structure | Bytes |
 |---|---:|
 | Ledger: 20,000 balances (800,027) + 512 allowances (37,403) | 837,852 |
-| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 42,302 (8 of them applications with a full vote bitmap), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 234,824 |
+| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 42,826 (8 of them applications with a full vote bitmap), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 235,348 |
 | Attest (the `voters` tallies: 2 days × 1,024 voters, 16 chunks) | 118,496 |
 | Voters: 1,024 voters × 49 bytes (Task 10) | 50,251 |
 | Mints: pending 45,217, records 45,217, recentMintAt 4,123, conflicts 2,770 | 97,117 |
@@ -92,9 +92,9 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Trust: 1,024 wallets | 36,982 |
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Life, Params, PauseState, Rewards | 3,574 |
-| **Total** (budget 1,638,400) | **1,566,330** |
+| **Total** (budget 1,638,400) | **1,566,854** |
 
-A balance costs 40 bytes; 72,070 bytes are left (≈ 1,800 balances, or later state).
+A balance costs 40 bytes; 71,546 bytes are left (≈ 1,780 balances, or later state).
 
 **Liveness margins.** `MINT_WINDOW` 256: approvals are accepted for ids below `mintedBelow` + 256,
 so one deposit that never mints holds back the ones 256 ids later (deposits are minted within
@@ -140,7 +140,7 @@ canonical base58 is accepted: `address`), Polygon addresses as 20 bytes, hashes 
 | `Registry.sets` | per set: nonce, freeze, hash, time and 2-byte member indexes into a pool of signer20 ‖ node32 ‖ evm20 (a slot is reused once no kept set refers to it); `olderSetHashes` 32 bytes each |
 | `Trust.recentTrusted` | key32 ‖ day bits (int) |
 | `Voters` | per voter slot (indexed by slot, not sorted): key32 ‖ registeredAt ‖ state (0 free, 1 unknown, 2 false, 3 true) ‖ lastPositiveDay (int) ‖ decidedDay (int) |
-| `Relayer.voted` | 128 bytes: bit `v` = voter slot `v` voted (finding 10), only while the application is open |
+| `Relayer.voted` | 128 bytes: bit `v` = voter slot `v` voted (finding 10), only while the application is open; `voteStart` a long |
 | `Mints.recentMintAt` | id ‖ time |
 | `Withdrawals` | per record kind ‖ from32 ‖ to20 ‖ time ‖ amount units (long) [‖ creditsTo32 ‖ fallback20]; the claim hash is recomputed (`add` checks the caller's); roots 32 bytes each in one array |
 
@@ -246,7 +246,7 @@ the order shown; amounts are strings.
 | `getDigests()` | `[{"period","accepted","hashes":[{"hash","count","slots"}],"marked"}]` for the 2 kept digest periods (`accepted` the hash or `""`; `count` active submitters; `marked` the slots that got a divergence mark for the period) |
 | `getVoter(wallet)` | `{"slot","wallet","registeredAt","eligible","lastPositiveDay"}` (`eligible` 1, 0 or -1 = unknown, the last accepted `voters` value; `lastPositiveDay` the UTC day of the last accepted positive value, -1 = none), or `""` when not registered; a malformed address throws `address` |
 | `getVoters(from, count)` | `[{"slot","wallet","registeredAt","eligible"}]`: the registered voters with slot ≥ `from`, by slot, at most `count` (≤ 100); the list the relayers attest (Decision 26) |
-| `getApplication(id)` | `{"id","status","appliedAt","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
+| `getApplication(id)` | `{"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
@@ -304,7 +304,9 @@ the order shown; amounts are strings.
 community voter, eligibility unknown. At most `MAX_VOTERS` (1,024) slots; when all are taken a
 registration evicts the **oldest** (registration time, then slot) evictable voter: one accepted
 false, or one without an accepted positive value for 90 days (counted from its registration day
-when it never had one); with none it is refused (`limit`, finding 3). A wallet registers once
+when it never had one), and never one whose vote is marked on an open (`Applied`) application
+(evicted and later admitted as a relayer, it could otherwise vote twice on the same application);
+with none it is refused (`limit`, finding 3). A wallet registers once
 (`state`). The pending `voters` tallies of a reused slot are cleared.
 
 **The `voters` attestation** (Normal, Active relayers): `chunkIndex|chunkCount|wallet:E,...`, the
@@ -323,16 +325,19 @@ positive value was accepted in the 90 days before.
 **The vote** (`voteApplication(relayerId, yes)`, Normal, also paused): the applicant is `Applied`
 and `now < voteEnd` (`time`); never the applicant's own node wallet (`vote`). An `Active` relayer
 votes as a relayer: its yes counts while it is `Active` (D19). Anyone else votes as a voter
-registered **strictly before** `appliedAt` and eligible now (`vote`); its yes stays counted when it
+registered **strictly before** `voteStart` and eligible now (`vote`); its yes stays counted when it
 later loses eligibility (D18). One vote per wallet, final (`vote`): a wallet that is both a voter
 and a relayer holding a slot is marked on both sides (the bitmap of voter slots, 128 bytes, and a
 mask of relayer slots). The vote **passes** as soon as `yesRelayers ≥ max(1, ceil(N/3))` and
 `yesTotal ≥ max(1, ceil(E/3))`, where `N` is the Active relayers, `E` the voters registered before
-`appliedAt` and eligible now together with the Active relayers (each wallet once), `yesTotal` the
+`voteStart` and eligible now together with the Active relayers (each wallet once), `yesTotal` the
 voters' yes votes plus `yesRelayers`; `passedAt` is recorded by the vote (or the `activate`) that
 makes it hold, and a passed vote stays passed. The `max(1, …)` guard means no admission without at
-least one Active relayer's yes (I18). `voteEnd` = `appliedAt` + 14 days for an application made in
-Normal; an applicant left `Applied` by Bootstrap gets `voteEnd` = the link time + 14 days. Task 14
+least one Active relayer's yes (I18). `voteStart` = `appliedAt` and `voteEnd` = `appliedAt` + 14
+days for an application made in Normal; an applicant left `Applied` by Bootstrap gets `voteStart` =
+the link time and `voteEnd` = the link time + 14 days, so voters registered before Normal began
+count for it and it needs the community vote like any later applicant (D18; `getApplication` shows
+`voteStart`). Task 14
 calls `Voters.onUnpause(start, end)`: every open application whose `voteEnd > start` gets
 `voteEnd += end − start` (finding 9).
 
@@ -352,8 +357,8 @@ later calls retry until `passedAt` + 90 days, then `Rejected`. No check against 
 - *Sybil voters.* Registration is free, but a voter counts only once the relayers accept it
   eligible: 500,000 CS of one-year delegations from other wallets per voter (D19). One holder can
   still back several voters with 500,000 CS each (accepted residual, §9). Voters registered after
-  the application never count (neither in `E` nor as votes), so a holder must register them before
-  a target applies; to admit a relayer it also needs one third of the Active relayers' yes.
+  the vote started (`voteStart`) never count (neither in `E` nor as votes), so a holder must register
+  them before a target's vote opens; to admit a relayer it also needs one third of the Active relayers' yes.
 - *Inflating `E` to block admissions.* Eligible Sybil voters that do not vote raise `E` and so the
   one third of all voters an honest applicant needs. The cost is the same 500,000 CS per voter; the
   remedy is governance and the community, not the contract.
@@ -368,8 +373,6 @@ later calls retry until `passedAt` + 90 days, then `Rejected`. No check against 
 - *Relayer collusion.* `T` colluding relayers can accept Sybil voters as eligible (from N ≥ 14, `T`
   is below a majority) and can vote yes themselves, so they meet both thirds with fewer outside
   votes; they can already do worse (mint), and the rejection side (`false`) needs a majority.
-- *Applicants carried over from Bootstrap* count only voters registered before their (Bootstrap)
-  `appliedAt`; few voters exist then, so their vote is mostly the relayers'.
 - *A repeat after a registration.* A relayer's repeat of a `voters` chunk that now names a voter
   registered since its first submission is `limit` (it differs from what was recorded); the
   re-evaluation then waits for another relayer's submission or the next day.

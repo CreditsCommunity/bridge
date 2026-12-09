@@ -2547,6 +2547,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long conditionsFailSince;
         long voteEnd;               // in Normal: appliedAt + 14 days (or the start of Normal), moved by paused time
         long passedAt;              // when the community vote passed (0 = not yet; D19, finding 6)
+        long voteStart;             // start of the vote: appliedAt in Normal, the start of Normal for Bootstrap applicants
         byte[] voted;               // 1,024-bit bitmap of the voter slots that voted (finding 10); null = none yet
         long votedRelayerMask;      // relayer slots that voted: as Active relayers, or as voters holding a slot
         long yesRelayerMask;        // relayer slots that voted yes as Active relayers (count while Active, D19)
@@ -4652,8 +4653,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         static final long STALE_DAYS = 90;
 
         byte[] recs = Recs.EMPTY;
-        /** The wallet the last register evicted, or null. Not state. */
-        transient String evicted;
 
         int slots() {
             return recs.length / VR;
@@ -4727,14 +4726,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return (last < 0 ? registeredAt(s) / DAY_MS : last) + STALE_DAYS <= day;
         }
 
+        /** register without open applications (unit tests of the table alone). */
+        int register(String w, long now) {
+            return register(w, now, null);
+        }
+
         /**
          * registerVoter (§5.4): the wallet gets the lowest free slot, eligibility unknown; with all
-         * MAX_VOTERS slots taken the oldest evictable voter is evicted (`evicted` names it) and its
-         * slot reused; none → `limit`. A wallet registers once (`state`). Returns the slot.
+         * MAX_VOTERS slots taken the oldest evictable voter is evicted and its slot reused; none →
+         * `limit`. A voter whose vote is marked on an open (Applied) application of reg is never
+         * evicted (fix round 1: evicted and admitted as a relayer, it could vote again on the same
+         * application, since its voter bit would no longer be found). A wallet registers once
+         * (`state`). Returns the slot.
          */
-        int register(String w, long now) {
+        int register(String w, long now, Registry reg) {
             byte[] k = Addr.key(w);
-            evicted = null;
             if (findKey(k) >= 0) {
                 throw err("state", "already a registered voter");
             }
@@ -4750,15 +4756,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             if (slot < 0) {
                 long day = now / DAY_MS;
+                byte[] held = new byte[MAX_VOTERS / 8];     // voter slots with a vote on an open application
+                for (Relayer r : reg == null ? java.util.Collections.<Relayer>emptyList() : reg.relayers.values()) {
+                    if (r.status == RS_APPLIED && r.voted != null) {
+                        for (int i = 0; i < held.length; i++) {
+                            held[i] |= r.voted[i];
+                        }
+                    }
+                }
                 for (int s = 0; s < slots(); s++) {
-                    if (evictable(s, day) && (slot < 0 || registeredAt(s) < registeredAt(slot))) {
+                    if (evictable(s, day) && (held[s >> 3] & (1 << (s & 7))) == 0
+                            && (slot < 0 || registeredAt(s) < registeredAt(slot))) {
                         slot = s;
                     }
                 }
                 if (slot < 0) {
-                    throw err("limit", "all " + MAX_VOTERS + " voter slots are taken by voters not evictable yet");
+                    throw err("limit", "all " + MAX_VOTERS + " voter slots are taken by voters not evictable now");
                 }
-                evicted = Base58.encode(Recs.slice(recs, slot * VR, 32));
             }
             int o = slot * VR;
             System.arraycopy(k, 0, recs, o, 32);
@@ -4816,6 +4830,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         // ---- the vote on an application (static: the record lives in the Registry) --------------
 
+        /**
+         * Voters count when registered strictly before this (fix round 1): appliedAt for an
+         * application made in Normal, the start of Normal for one carried over from Bootstrap
+         * (openVotes), so every application after activation gets a community vote (D18).
+         */
+        static long voteStart(Relayer app) {
+            return app.voteStart != 0L ? app.voteStart : app.appliedAt;
+        }
+
         private static boolean votedSlot(Relayer app, int v) {
             return app.voted != null && (app.voted[v >> 3] & (1 << (v & 7))) != 0;
         }
@@ -4838,7 +4861,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * voteApplication (§5.4; the caller checks the lifecycle state): the applicant is Applied
          * (`state`) and now < voteEnd (`time`); not the applicant's own node wallet (`vote`). An Active
          * relayer votes as a relayer: its yes counts while it is Active (D19). Anyone else votes as
-         * a registered voter, registered before appliedAt (finding 5c) and eligible now (`vote`): its
+         * a registered voter, registered before voteStart (finding 5c) and eligible now (`vote`): its
          * yes stays counted if it later loses eligibility (D18). One vote per wallet, final (`vote`):
          * a wallet that is both a voter and a relayer holding a slot is marked on both sides. When
          * the vote makes the rule hold, passedAt is recorded (the vote passes as soon as both thirds
@@ -4870,7 +4893,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 if (v < 0) {
                     throw err("vote", "not a registered voter nor an active relayer");
                 }
-                if (vs.registeredAt(v) >= app.appliedAt) {
+                if (vs.registeredAt(v) >= voteStart(app)) {
                     throw err("vote", "voter registered after the application");
                 }
                 if (!vs.eligibleOn(v, now / DAY_MS)) {
@@ -4894,7 +4917,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /**
          * {yesRelayers, N, yesTotal, E} of §5.4 activate (D19): N the Active relayers, yesRelayers
-         * their yes votes; E the voters registered before appliedAt and eligible now, together with
+         * their yes votes; E the voters registered before voteStart and eligible now, together with
          * the Active relayers, each wallet once; yesTotal the voters' yes votes (kept, D18) plus
          * yesRelayers (disjoint: a wallet votes once, on one side).
          */
@@ -4903,16 +4926,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             long active = reg.activeMask();
             int n = Long.bitCount(active);
             int yesRelayers = Long.bitCount(app.yesRelayerMask & active);
+            long start = voteStart(app);
             int e = n;
             for (int s = 0; s < vs.slots(); s++) {
-                if (vs.eligibleOn(s, day) && vs.registeredAt(s) < app.appliedAt) {
+                if (vs.eligibleOn(s, day) && vs.registeredAt(s) < start) {
                     e++;
                 }
             }
             for (Relayer r : reg.relayers.values()) {
                 if (r.status == RS_ACTIVE) {
                     int s = vs.find(r.nodeWallet);
-                    if (s >= 0 && vs.eligibleOn(s, day) && vs.registeredAt(s) < app.appliedAt) {
+                    if (s >= 0 && vs.eligibleOn(s, day) && vs.registeredAt(s) < start) {
                         e--;
                     }
                 }
@@ -4942,6 +4966,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("state", "not an open application");
             }
             if (app.voteEnd == 0L) {                // requirement a: no application stays without a clock
+                app.voteStart = now;
                 app.voteEnd = now + VOTE_MS;
             }
             if (app.passedAt == 0L) {
@@ -4983,10 +5008,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             dropVotes(app);
         }
 
-        /** Requirement a of Task 10: applicants left Applied by Bootstrap get their 14 days from the start of Normal. */
+        /**
+         * Requirement a of Task 10 and fix round 1: applicants left Applied by Bootstrap get their
+         * vote from the start of Normal: voteStart = now (voters registered before now count), 14 days.
+         */
         static void openVotes(Registry reg, long now) {
             for (Relayer r : reg.relayers.values()) {
                 if (r.status == RS_APPLIED && r.voteEnd == 0L) {
+                    r.voteStart = now;
                     r.voteEnd = now + VOTE_MS;
                 }
             }
@@ -5021,7 +5050,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         static String json(Relayer app, Voters vs, Registry reg, long now) {
             int[] t = tally(app, vs, reg, now);
             return Json.obj().put("id", app.id).put("status", Relayer.STATUS[app.status]).put("appliedAt", app.appliedAt)
-                    .put("voteEnd", app.voteEnd).put("passedAt", app.passedAt).put("rejectedAt", app.rejectedAt)
+                    .put("voteStart", voteStart(app)).put("voteEnd", app.voteEnd).put("passedAt", app.passedAt).put("rejectedAt", app.rejectedAt)
                     .put("votesYesRelayers", app.votesYesRelayers).put("votesYesVoters", app.votesYesVoters)
                     .put("votesNo", app.votesNo).put("yesRelayers", t[0]).put("n", t[1]).put("yesTotal", t[2])
                     .put("e", t[3]).put("needRelayers", Math.max(1, (t[1] + 2) / 3))
@@ -6057,6 +6086,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         digests.clearSlot(r.slot);
         Voters.clearRelayerSlot(registry, r.slot);
         if (life.state == ST_NORMAL) {
+            r.voteStart = now;
             r.voteEnd = now + VOTE_MS;
         }
         return r.id;
@@ -6733,14 +6763,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      */
     public long registerVoter() {
         long now = begin(M_REGISTER_VOTER);
-        int slot = voters.register(initiator, now);
+        int slot = voters.register(initiator, now, registry);
         attestations.clearSubject(K_VOTERS, slot);
         return slot;
     }
 
     /**
      * voteApplication(relayerId, yes) (§5.4): Normal, also while paused (the clock stops, finding 9);
-     * by an Active relayer or an eligible voter registered before the application, never the
+     * by an Active relayer or an eligible voter registered before the vote started (voteStart), never the
      * applicant's node wallet; one vote, final (Voters.vote: `vote`, `time`, `state`). The caller's
      * relayer status is refreshed first, so an Active relayer that should be Inactive votes as a
      * voter or not at all.
@@ -6997,7 +7027,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /**
-     * getApplication(id): {"id","status","appliedAt","voteEnd","passedAt","rejectedAt",
+     * getApplication(id): {"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt",
      * "votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers",
      * "needTotal","passes"}: the community vote of a relayer record evaluated now (D19), or "".
      */

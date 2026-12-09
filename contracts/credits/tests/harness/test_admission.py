@@ -202,21 +202,40 @@ def test_new_signer_set_on_activation(bridge, clock):
 
 
 def test_bootstrap_applicant_gets_vote_end(bridge, clock):
-    """Requirement a: an applicant still Applied when the link makes the state Normal gets its 14 days
-    from then, and is Rejected after them without votes. registerVoter is open in Bootstrap."""
+    """Requirement a and fix round 1: an applicant still Applied when the link makes the state Normal
+    gets its vote from then (voteStart = link time, 14 days). Voters registered before the link count
+    even though they registered after its Bootstrap application, so the relayers alone do not admit it
+    (D18: after activation the community votes); a voter registered after the link does not count.
+    registerVoter is open in Bootstrap."""
     rels = bm.make_relayers(4)
     bm.bootstrap(bridge, clock, rels[:3], activate=False)
-    bridge.ok(voter_key("V1"), "registerVoter")
     clock.advance(minutes=1)
     apply_relayer(bridge, rels[3])
+    clock.advance(minutes=1)
+    for name in ("V1", "V2", "V3"):                             # after the application, before Normal
+        register(bridge, name)
     bridge.ok(rels[0].node, "activateBootstrap")
     assert bridge.getj("getRelayer", L(rels[3].id))["status"] == "Applied"
     assert application(bridge, rels[3])["voteEnd"] == 0
     clock.advance(hours=2)
     bm.link(bridge, clock, rels[:3])
-    assert application(bridge, rels[3])["voteEnd"] == clock.now + 14 * DAY_MS
-    clock.advance(days=14)
-    assert bridge.ok(rels[0].node, "activate", L(rels[3].id)) == "Rejected"
+    start = clock.now
+    a = application(bridge, rels[3])
+    assert (a["voteStart"], a["voteEnd"]) == (start, start + 14 * DAY_MS)
+    clock.advance(minutes=1)
+    register(bridge, "V4")                                     # after the vote started
+    entries = {voter_key(n): "1" for n in ("V1", "V2", "V3", "V4")}
+    assert attest_voters(bridge, rels[:2], entries) == ["accepted"]
+    a = application(bridge, rels[3])
+    assert (a["n"], a["e"], a["needRelayers"], a["needTotal"]) == (3, 6, 1, 2)
+    vote(bridge, rels[0].node, rels[3])
+    assert application(bridge, rels[3])["passes"] is False     # one relayer alone is not enough
+    bridge.fails(rels[1].node, "activate", L(rels[3].id), prefix="vote")
+    vote_fails(bridge, voter_key("V4"), rels[3], "vote")
+    vote(bridge, voter_key("V1"), rels[3])
+    assert application(bridge, rels[3])["passes"] is True
+    attest_conditions(bridge, rels[:3], rels[3])
+    assert bridge.ok(rels[1].node, "activate", L(rels[3].id)) == "Active"
 
 
 def test_voters_attestation_and_getters(bridge, clock):

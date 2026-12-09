@@ -25,6 +25,7 @@ final class VotersTest {
     /** An applicant in Normal at time at: Applied, vote open 14 days, conditions accepted true on its day. */
     static CsUsdcBridge.Relayer applicant(CsUsdcBridge.Registry reg, int i, long at) {
         CsUsdcBridge.Relayer r = RegistryTest.add(reg, i, at);
+        r.voteStart = at;
         r.voteEnd = at + CsUsdcBridge.VOTE_MS;
         r.conditionsOkSince = (at / DAY) * DAY;
         r.condAcceptedDay = at / DAY;
@@ -79,7 +80,6 @@ final class VotersTest {
         vs.setEligibility(300, 0, TODAY);
         int s = vs.register(voter(5000), T0 + DAY);
         Check.eq(300, s);                                   // the oldest ineligible one
-        Check.eq(voter(300), vs.evicted);
         Check.eq(-1, vs.find(voter(300)));
         Check.eq(300, vs.find(voter(5000)));
         Check.eq(-1, vs.eligible(300));                     // a fresh record
@@ -288,15 +288,62 @@ final class VotersTest {
         Check.eq("Rejected", CsUsdcBridge.Voters.activate(app, vs, reg, T0 + 1 + CsUsdcBridge.PASSED_RETRY_MS));
     }
 
-    /** Requirement a: an applicant left Applied by Bootstrap gets voteEnd at the start of Normal. */
+    /**
+     * Requirement a and fix 2: an applicant left Applied by Bootstrap gets its vote from the start of
+     * Normal (voteStart, voteEnd): voters registered before the start of Normal count, not only those
+     * before its Bootstrap appliedAt.
+     */
     static void testOpenVotesForCarriedApplicants() {
         CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
-        active(reg, 0);
+        CsUsdcBridge.Relayer r0 = active(reg, 0);
         CsUsdcBridge.Relayer carried = RegistryTest.add(reg, 1, T0);
         CsUsdcBridge.Relayer later = applicant(reg, 2, T0 + 5);
+        CsUsdcBridge.Voters vs = new CsUsdcBridge.Voters();
+        for (int i = 0; i < 3; i++) {                       // registered after the Bootstrap application
+            vs.register(voter(i), T0 + 10 + i);
+            vs.setEligibility(i, 1, TODAY + 1);
+        }
         CsUsdcBridge.Voters.openVotes(reg, T0 + DAY);
+        Check.eq(T0 + DAY, carried.voteStart);
         Check.eq(T0 + DAY + CsUsdcBridge.VOTE_MS, carried.voteEnd);
+        Check.eq(T0 + 5, later.voteStart);
         Check.eq(T0 + 5 + CsUsdcBridge.VOTE_MS, later.voteEnd);
+        long now = T0 + DAY + 1;
+        Check.eq("[0, 1, 0, 4]", java.util.Arrays.toString(CsUsdcBridge.Voters.tally(carried, vs, reg, now)));
+        CsUsdcBridge.Voters.vote(carried, vs, reg, r0.nodeWallet, true, now);
+        Check.eq(0L, carried.passedAt);                     // the relayer alone: 1 of ceil(4/3) = 2
+        CsUsdcBridge.Voters.vote(carried, vs, reg, voter(0), true, now);
+        Check.eq(now, carried.passedAt);
+    }
+
+    /**
+     * Fix 1: an eligible voter X votes yes as a voter, is accepted false; a registration on a full
+     * table must not evict it while it has a vote on an open application (else X, admitted as a
+     * relayer, could vote again: vs.find(X) = -1). Another evictable voter goes, or `limit`.
+     */
+    static void testVoterWithOpenVoteNotEvicted() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        active(reg, 0);
+        String x = RegistryTest.node(5);
+        CsUsdcBridge.Voters vs = new CsUsdcBridge.Voters();
+        int xs = vs.register(x, T0);
+        vs.setEligibility(xs, 1, TODAY);
+        for (int i = 1; i < CsUsdcBridge.MAX_VOTERS; i++) {
+            vs.register(voter(i), T0);
+        }
+        CsUsdcBridge.Relayer app = applicant(reg, 3, T0 + 1);
+        CsUsdcBridge.Voters.vote(app, vs, reg, x, true, T0 + 2);
+        vs.setEligibility(xs, 0, TODAY + 1);                // accepted false: evictable but for its vote
+        Check.throwsPrefix("limit", () -> vs.register(voter(5000), T0 + DAY + 1, reg));
+        vs.setEligibility(7, 0, TODAY + 1);
+        Check.eq(7, vs.register(voter(5000), T0 + DAY + 1, reg));
+        Check.eq(xs, vs.find(x));
+        CsUsdcBridge.Relayer rx = RegistryTest.add(reg, 5, T0 + 2 * DAY);   // X admitted as a relayer
+        rx.status = CsUsdcBridge.RS_ACTIVE;
+        Check.throwsPrefix("vote", () -> CsUsdcBridge.Voters.vote(app, vs, reg, x, true, T0 + 2 * DAY));
+        Check.eq(1, CsUsdcBridge.Voters.tally(app, vs, reg, T0 + 2 * DAY)[2]);
+        app.status = CsUsdcBridge.RS_ACTIVE;                // no open application holds X's vote any more
+        Check.eq(xs, vs.register(voter(5001), T0 + DAY + 2, reg));
     }
 
     /** Finding 9: the vote clock stops while paused (Task 14 calls onUnpause). */

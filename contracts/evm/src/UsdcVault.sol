@@ -6,11 +6,11 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IUsdcVault} from "./interfaces/IUsdcVault.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {
     Claim, Cap, Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, Pause, Unpause, VaultHashes
 } from "./lib/VaultTypes.sol";
 import {HourlyWindow} from "./lib/HourlyWindow.sol";
+import {VaultSigLib} from "./lib/VaultSigLib.sol";
 
 /// @notice Credits USDC vault on Polygon PoS (spec 6). No owner, no proxy, no admin function.
 contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
@@ -272,23 +272,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         view
         returns (uint256 whitelisted, uint256 founderSigs)
     {
-        uint256 have = sigs.length;
-        if (have < required) revert NotEnoughSignatures(have, required);
-        if (have > _signers.length) revert TooManySignatures(have, _signers.length);
-        bytes32 digest = _hashTypedDataV4(structHash);
-        address prev;
-        for (uint256 i = 0; i < have; i++) {
-            bytes calldata sig = sigs[i];
-            if (sig.length != 65) revert BadSignature(i);
-            (address signer, ECDSA.RecoverError err,) =
-                ECDSA.tryRecover(digest, uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64]));
-            if (err != ECDSA.RecoverError.NoError) revert BadSignature(i);
-            if (signer <= prev) revert SignaturesNotSorted(i);
-            if (!isSigner[signer]) revert NotSigner(signer);
-            prev = signer;
-            if (isWhitelisted[signer]) whitelisted++;
-            if (isFounder[signer]) founderSigs++;
-        }
+        return VaultSigLib.verify(
+            _hashTypedDataV4(structHash), sigs, required, _signers.length, isSigner, isWhitelisted, isFounder
+        );
     }
 
     // ---------------------------------------------------------------- claims
@@ -480,33 +466,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     function _validateSet(SignerSet calldata s) internal view {
-        uint256 n = s.signers.length;
-        if (n < 2 || n > MAX_SIGNERS || s.nodeWallets.length != n || s.evmWallets.length != n) {
-            revert BadSignerSet();
-        }
-        for (uint256 i = 0; i < n; i++) {
-            address key = s.signers[i];
-            bytes32 nw = s.nodeWallets[i];
-            if (key == address(0) || nw == bytes32(0) || s.evmWallets[i] == address(0)) revert BadSignerSet();
-            if (i > 0 && key <= s.signers[i - 1]) revert BadSignerSet(); // sorted, no duplicate
-            for (uint256 j = 0; j < i; j++) {
-                if (s.nodeWallets[j] == nw) revert BadSignerSet();
-            }
-        }
-        for (uint256 i = 0; i < n; i++) {
-            bytes32 bound = nodeWalletOf[s.signers[i]];
-            if (bound != bytes32(0) && bound != s.nodeWallets[i]) revert KeyBoundElsewhere(s.signers[i]);
-        }
-        uint256 f = s.foundersToAdd.length;
-        if (f > 0 && foundersFrozen) revert FoundersFrozen();
-        for (uint256 i = 0; i < f; i++) {
-            address cand = s.foundersToAdd[i];
-            bool found;
-            for (uint256 j = 0; j < n && !found; j++) {
-                found = s.signers[j] == cand;
-            }
-            if (!found) revert FounderNotInSet(cand);
-        }
+        VaultSigLib.validateSet(s, nodeWalletOf, foundersFrozen);
     }
 
     function _applySet(SignerSet calldata s) internal {
@@ -615,11 +575,8 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         emit FounderRemoved(founder);
     }
 
-    function _recoverOrZero(bytes32 structHash, bytes calldata sig) internal view returns (address signer) {
-        if (sig.length != 65) return address(0);
-        (signer,,) = ECDSA.tryRecover(
-            _hashTypedDataV4(structHash), uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])
-        );
+    function _recoverOrZero(bytes32 structHash, bytes calldata sig) internal view returns (address) {
+        return VaultSigLib.recoverOrZero(_hashTypedDataV4(structHash), sig);
     }
 
     // ---------------------------------------------------------------- pause
@@ -684,12 +641,8 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @dev One 65-byte low-s signature over the EIP-712 digest of `structHash`, from a current signer.
     function _recoverSigner(bytes32 structHash, bytes calldata sig) internal view returns (address signer) {
-        if (sig.length != 65) revert BadSignature(0);
-        ECDSA.RecoverError err;
-        (signer, err,) = ECDSA.tryRecover(
-            _hashTypedDataV4(structHash), uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])
-        );
-        if (err != ECDSA.RecoverError.NoError) revert BadSignature(0);
+        signer = _recoverOrZero(structHash, sig);
+        if (signer == address(0)) revert BadSignature(0);
         if (!isSigner[signer]) revert NotSigner(signer);
     }
 

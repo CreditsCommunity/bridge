@@ -124,6 +124,10 @@ the order shown; amounts are strings.
 | `getNextWithdrawalId()` | the id the next withdrawal gets |
 | `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean; `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
 | `getSignerSet(nonce)` | `{"nonce","signers","nodeWallets","evmWallets","foundersToAdd","freezeFounders","hash","recordedAt"}` (`-1` = latest; arrays parallel, sorted by signer; `nodeWallets` base58; `hash` = `hashStruct(SignerSet)`), or `""` when unknown or kept only as a hash (older than the last 64 sets) |
+| `getApplyNonce(nodeWallet)` | the `Bind` nonce the node wallet signs now: with a live relayer record its `bindNonce` (the next `Bind` or `Leave`), otherwise the nonce `applyRelayer` needs (0 for a new wallet, else the floor its compacted records left); a malformed address throws `address` |
+| `getConditions(id)` | `{"id","okSince","failSince","acceptedDay","today","yesterday"}`: `okSince`/`failSince` the start (ms, UTC midnight) of the current run of days whose conditions were accepted all true / with one false (0 = no run), `acceptedDay` the last such UTC day index (-1 = none); `today`/`yesterday` the accepted values of delegations, trusted, full node as three characters `1`, `0` or `u` (not decided); `""` for an unknown id |
+| `getTrust(wallet)` | `{"wallet","trusted","trustedDays","reportDays"}`: `trusted` 1 (in an accepted report of the 30 days before today), 0 (not in any, with at least 20 of those days reported) or -1 (unknown); `trustedDays` the days it appears in, `reportDays` the days with an accepted report |
+| `getReportDays()` | `{"baseDay","days"}`: today's UTC day index and the accepted report days among the 30 before it, ascending |
 | `getThresholds()` | `{"n","t","u","twoThirds"}`: active relayers, `T = max(2, min(floor(N/2)+1, 7))`, `U = max(T, ceil(2N/3))`, `ceil(2N/3)` |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund`, §10 I5) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
 
@@ -214,9 +218,63 @@ passed as `long` are encoded as unsigned 64-bit, so `-1` is 2^64−1 (Decision 2
   is checked in `CryptoTest.testBindVectors` (explicit chain id and contract key) and the getters
   in `test_bind_digest_live_80002` against eth-account at the live harness address.
 
-## Attestation payloads
+## Attestations
 
-The payload formats of plan Decision 10 (decimals with `.` and no exponent; csUSDC amounts and
-prices with exactly 6 decimals; booleans `1`/`0`; tri-state `1`/`0`/`u`; Credits wallets base58;
-Polygon addresses lowercase `0x`+40 hex; hashes lowercase `0x`+64 hex) are documented here by the
-attestation task.
+`attest(period, kind, payload, version)` returns `pending k` or `accepted` (§5.8). The payload is
+1–4,096 printable ASCII characters without spaces (`limit` above, `mismatch` when malformed);
+`version` as for `applyRelayer`. Who attests: in `Bootstrap` the `Applied` relayers, in `Normal`
+the `Active` ones (`not relayer` otherwise); in `AwaitingVault` only `link` (Task 8). Open kinds
+now: `conditions`, `participation`; `vault`, `link`, `voters`, `payees`, `reservePayees` answer
+`state` until their tasks; an unknown kind is `mismatch`. Every accepted submission counts for
+the submitter's participation.
+
+Counting (plan Decision 9): each relayer submits once per `(kind, period, chunk)` (`limit` on a
+repeat). Exact-payload kinds keep `keccak256(payload)` with a mask of submitter slots, at most 4
+hashes per key: a fifth evicts the hash with the fewest counted submitters (ties: the newest),
+whose submitters may submit again. At most 2 periods per kind: a new period drops the older one
+(a period older than both is refused with `time`); participation days come in any order, so
+there the period with the fewest counted submitters goes (ties: the lower day). List kinds are
+tallied per element with a yes-mask and a no-mask; `u` sets neither. Acceptance:
+
+- `Normal`: a value good for its subject (a condition true, a report chunk) at `T` active
+  submitters; a value that harms it (a condition false) at more than half of the active relayers.
+  Below 14 active relayers `T` is the majority; from 14 on a positive value needs fewer.
+- `Bootstrap`: more than half of the applicants other than the subject (3 applicants: the two
+  others), for both; a report chunk: more than half of the applicants.
+
+An element is decided once, by the first rule it meets.
+
+### Payload formats (plan Decision 10)
+
+Decimals with `.` and no exponent; csUSDC amounts and prices with exactly 6 decimals; CS amounts
+with exactly 6 decimals unless whole CS is stated; booleans `1`/`0`; tri-state `1`/`0`/`u`;
+integers in decimal without sign or leading zeros; Credits wallets base58; Polygon addresses
+lowercase `0x`+40 hex; hashes lowercase `0x`+64 hex. Lists of wallets are sorted ascending by the
+raw 32-byte key compared as unsigned bytes (not by the base58 text), each once. A list cut for
+the 4 KB cap holds 64 entries per chunk: `chunkCount = max(1, ceil(n/64))`, chunk `i` (0-based)
+holds entries `[64i, 64i+64)`.
+
+| Kind | Payload | Period |
+|---|---|---|
+| `conditions` | `relayerId:DTF,...` sorted by id, every `Applied`/`Active`/`Inactive` relayer once (D delegations, T trusted in the last 30 days, F full node, each `1`/`0`/`u`); the submitter's own entry `uuu` | the UTC day index `floor(t / 86,400,000)`, today or yesterday |
+| `participation` | `day\|chunkIndex\|chunkCount\|listHash\|w1,w2,...` (≤ 128 wallets, so `chunkCount` ≤ 2; an empty list is one chunk with no wallets); `listHash` = `keccak256` of the concatenated raw keys of the whole sorted list (`keccak256("")` when empty) | `day`, one of the 30 days before today (`time` otherwise) |
+| `vault` | `userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId` | hour index `floor(t / 3,600,000)` (Task 8) |
+| `voters` | `chunkIndex\|chunkCount\|wallet:E,...` sorted | day (Task 10) |
+| `payees` | `relayerId\|wallet:amount,...` whole CS, by amount descending then key | epoch index, chunk = relayer id (Task 15) |
+| `link` | `vault\|chainId\|initialSignerSetHash\|cap\|dailyCap\|conservativePrice` | 0 (Task 8) |
+| `reservePayees` | `relayerId\|purpose\|wallet:amount,...` CS with 6 decimals, by key | proposal id (Task 11) |
+
+Conditions: the runs of §5.3 move when a day of a relayer is decided: all three values accepted
+true continue (or start) the ok run and end the fail run; one value accepted false does the
+reverse; a day with undecided values extends neither. Kept for today and yesterday only. A
+submitted value that differs from the accepted one counts as a divergence of an `Active`
+relayer only on the second consecutive UTC day with such a difference (finding 8).
+
+Participation reports: every relayer submits the report of day D from its first cycle of D+1 and
+retries until `accepted`. Each chunk is matched separately (`accepted` when the chunk is); the day
+is accepted when all its chunks are, and then the chunks must form one sorted list whose keccak
+is their common `listHash` (`mismatch` otherwise; a single chunk is checked at submission). A
+submission for a day already accepted answers `accepted` and only counts for participation.
+`recentTrusted` keeps at most 1,024 wallets over the 30-day window: a report that would add more
+is refused (`limit`) until older days leave the window, so the trusted condition is unknown, never
+false, meanwhile.

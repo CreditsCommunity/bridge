@@ -58,7 +58,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_PAYABLE_BOND = 3, M_PAYABLE_ORDER = 4, M_DELIVER_CS = 5, M_CLAIM_CS = 6,
             M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9, M_BURN_FOR_EVM = 10,
             M_APPLY_RELAYER = 11, M_CANCEL_APPLICATION = 12, M_SET_SIGNATURE_URL = 13, M_SET_RELAYER_RETURN = 14,
-            M_ROTATE_SIGNER = 15;
+            M_ROTATE_SIGNER = 15, M_ATTEST = 16;
+
+    // attestation kinds (§5.8): the kind argument of attest, as given
+    static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
+            K_LINK = "link", K_VOTERS = "voters", K_PAYEES = "payees", K_RESERVE_PAYEES = "reservePayees";
 
     // why a relayer is Inactive (Relayer.inactiveReasons, §8.6)
     static final int IR_PARTICIPATION = 1, IR_CONDITIONS = 2, IR_DIVERGENCE = 4, IR_ORPHANS = 8, IR_UNFOUNDED = 16;
@@ -90,6 +94,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long APPLICATION_LOCK_MS = 7L * 24 * 3600 * 1000;   // cancelApplication 7 days after applying
     static final long VOTE_MS = 14L * 24 * 3600 * 1000;              // community vote window (D18)
     static final long DIVERGENT_MEMBER_MS = 7L * 24 * 3600 * 1000;   // Inactive for divergence: a member 7 days (§7.7)
+    static final long DAY_MS = 24L * 3600 * 1000;  // attestation periods of conditions and reports: UTC days
+    static final int MAX_PAYLOAD = 4096;           // characters (printable ASCII) of an attestation payload (§5.8)
+    static final int MAX_ATTEST_HASHES = 4;        // distinct payload hashes per (kind, period, chunk) (Decision 9)
+    static final int MAX_ATTEST_PERIODS = 2;       // periods pending per kind (§5.1 pendingAttestations)
+    static final int MAX_REPORT_WALLETS = 128;     // wallets of one participation report (§5.8)
+    static final int REPORT_CHUNK = 64;            // wallets per chunk (Decision 10)
+    static final int MAX_VOTERS = 1024;            // voter slots (§5.1), subjects of the voters attestation
+    static final int TRUST_WINDOW = 30;            // days of recentTrusted and reportDays (§5.1)
+    static final int TRUST_MIN_DAYS = 20;          // report days for "not trusted" (§5.8)
+    static final int MAX_RECENT_TRUSTED = 1024;    // recentTrusted entries (§5.11)
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -1936,6 +1950,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long rejectedAt;
         boolean leftInAwaiting;
         int keys;                   // signer keys this record registered (≤ MAX_KEYS_PER_RELAYER)
+        long condAcceptedDay = -1L; // last UTC day whose conditions were accepted all true or one false (§5.3)
+        long condDivergedDay = -1L; // last UTC day a condition value of this relayer differed from the accepted one
         boolean inSignerSet;        // a member of the last recorded signer set
 
         int orphans() {
@@ -2074,6 +2090,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         Relayer byNodeWallet(String w) {
             Long id = w == null ? null : byNode.get(w);
             return id == null ? null : relayers.get(id);
+        }
+
+        /** The records by slot (null where free), for loops over masks. */
+        Relayer[] slotTable() {
+            Relayer[] t = new Relayer[MAX_RELAYERS];
+            for (Relayer r : relayers.values()) {
+                if (r.slot >= 0) {
+                    t[r.slot] = r;
+                }
+            }
+            return t;
         }
 
         Relayer bySlot(int slot) {
@@ -2351,6 +2378,565 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Attestations (§5.8, plan Decisions 9 and 10)
+    // =============================================================================================
+
+    /**
+     * The submissions of one exact-payload key (kind, period, chunk): at most MAX_ATTEST_HASHES
+     * payload hashes in insertion order, each with the mask of its submitter slots. A participation
+     * chunk that reached acceptance keeps its hash alone with the body it supplied (Decision 9).
+     */
+    static final class Tally implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        final String kind;
+        final long period;
+        final int chunk;
+        long[] words = new long[0];     // 4 big-endian 64-bit words per hash
+        long[] masks = new long[0];     // submitter slots per hash
+        boolean accepted;
+        byte[] body;                    // participation: the accepted chunk's 32-byte keys
+        byte[] listHash;                // participation: the accepted chunk's listHash
+        int parts;                      // participation: the accepted chunk's chunkCount
+
+        Tally(String kind, long period, int chunk) {
+            this.kind = kind;
+            this.period = period;
+            this.chunk = chunk;
+        }
+
+        int n() {
+            return masks.length;
+        }
+
+        long seen() {
+            long s = 0L;
+            for (long m : masks) {
+                s |= m;
+            }
+            return s;
+        }
+
+        int find(long[] w) {
+            for (int i = 0; i < masks.length; i++) {
+                int o = 4 * i;
+                if (words[o] == w[0] && words[o + 1] == w[1] && words[o + 2] == w[2] && words[o + 3] == w[3]) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        void append(long[] w) {
+            int n = masks.length;
+            words = Arrays.copyOf(words, 4 * n + 4);
+            System.arraycopy(w, 0, words, 4 * n, 4);
+            masks = Arrays.copyOf(masks, n + 1);
+        }
+
+        void removeAt(int i) {
+            int n = masks.length;
+            long[] w = new long[4 * n - 4];
+            System.arraycopy(words, 0, w, 0, 4 * i);
+            System.arraycopy(words, 4 * i + 4, w, 4 * i, 4 * (n - i - 1));
+            long[] m = new long[n - 1];
+            System.arraycopy(masks, 0, m, 0, i);
+            System.arraycopy(masks, i + 1, m, i, n - i - 1);
+            words = w;
+            masks = m;
+        }
+
+        /** Hash i reached acceptance: it stays alone, with the body its submission supplied. */
+        void accept(int i, byte[] body, byte[] listHash, int parts) {
+            words = Arrays.copyOfRange(words, 4 * i, 4 * i + 4);
+            masks = new long[] {masks[i]};
+            accepted = true;
+            this.body = body;
+            this.listHash = listHash;
+            this.parts = parts;
+        }
+    }
+
+    /**
+     * The per-element tally of a list kind for one period (Decision 9): subjects are dense indices
+     * (conditions: the relayer's slot; voters: the voter slot), each with `indices` values; per
+     * (subject, index) a yes-mask, a no-mask and the decided outcome. `u` sets neither mask.
+     */
+    static final class ElemTally implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        final String kind;
+        final long period;
+        final int subjects;
+        final int indices;
+        long submitted;                 // slots that submitted for this (kind, period)
+        final long[] cells;             // [2 * (subject * indices + index)] yes, [+1] no
+        final byte[] decided;           // [subject * indices + index]: 0 open, Attest.YES, Attest.NO
+
+        ElemTally(String kind, long period, int subjects, int indices) {
+            this.kind = kind;
+            this.period = period;
+            this.subjects = subjects;
+            this.indices = indices;
+            cells = new long[2 * subjects * indices];
+            decided = new byte[subjects * indices];
+        }
+    }
+
+    /**
+     * Pending attestations (§5.1 pendingAttestations): exact-payload tallies by "kind|period|chunk"
+     * and element tallies by "kind|period". At most MAX_ATTEST_PERIODS periods per kind: a new
+     * period drops the oldest one (a period older than both is refused with `time`), except for
+     * participation, whose days come in any order (finding 2): there the period with the fewest
+     * counted submitters goes (ties: the lower period). Acceptance is decided by the caller with
+     * accepted(); this class only counts.
+     */
+    static final class Attest implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int YES = 1, NO = 2;
+
+        final TreeMap<String, Tally> exact = new TreeMap<>();
+        final TreeMap<String, ElemTally> elems = new TreeMap<>();
+
+        static boolean isKind(String kind) {
+            return K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind) || K_VAULT.equals(kind)
+                    || K_LINK.equals(kind) || K_VOTERS.equals(kind) || K_PAYEES.equals(kind)
+                    || K_RESERVE_PAYEES.equals(kind);
+        }
+
+        /** Chunks per period: participation 2 (128 wallets, 64 per chunk), payees one per relayer, others 1. */
+        static int maxChunks(String kind) {
+            if (K_PARTICIPATION.equals(kind)) {
+                return MAX_REPORT_WALLETS / REPORT_CHUNK;
+            }
+            return K_PAYEES.equals(kind) ? MAX_RELAYERS : 1;
+        }
+
+        static int subjects(String kind) {
+            if (K_CONDITIONS.equals(kind)) {
+                return MAX_RELAYERS;
+            }
+            if (K_VOTERS.equals(kind)) {
+                return MAX_VOTERS;
+            }
+            throw err("state", "not a list kind: " + kind);
+        }
+
+        static int indices(String kind) {
+            return K_CONDITIONS.equals(kind) ? 3 : 1;
+        }
+
+        static String exactKey(String kind, long period, int chunk) {
+            return kind + "|" + period + "|" + chunk;
+        }
+
+        static String elemKey(String kind, long period) {
+            return kind + "|" + period;
+        }
+
+        /** The entries of one kind: keys "kind|..." ('}' follows '|'). */
+        private static <V> java.util.SortedMap<String, V> ofKind(TreeMap<String, V> m, String kind) {
+            return m.subMap(kind + "|", kind + "}");
+        }
+
+        /**
+         * The acceptance rule (§5.8, finding 1, finding 11). Normal: a positive value at
+         * popcount(votes & attesters) ≥ T(N), a negative one at > N/2, N = popcount(attesters) (the
+         * active relayers). Bootstrap (attesters = the applicants): more than half of the applicants
+         * other than the subject (subjectSlot, -1 = none), for both.
+         */
+        static boolean accepted(long votes, long attesters, int subjectSlot, boolean bootstrap, boolean positive) {
+            if (bootstrap) {
+                long others = subjectSlot >= 0 ? attesters & ~(1L << subjectSlot) : attesters;
+                return 2 * Long.bitCount(votes & others) > Long.bitCount(others);
+            }
+            int n = Long.bitCount(attesters);
+            int c = Long.bitCount(votes & attesters);
+            return positive ? c >= Registry.threshold(n) : 2 * c > n;
+        }
+
+        private static long bit(int slot) {
+            if (slot < 0 || slot >= MAX_RELAYERS) {
+                throw err("not relayer", "no relayer slot");
+            }
+            return 1L << slot;
+        }
+
+        /** submitExact with every submitter counted for eviction. */
+        long submitExact(String kind, long period, int chunk, byte[] payloadHash, int slot) {
+            return submitExact(kind, period, chunk, payloadHash, slot, -1L);
+        }
+
+        /**
+         * Records slot's submission of payloadHash for (kind, period, chunk) and returns that hash's
+         * submitter mask. One submission per slot and key (`limit`); a fifth distinct hash evicts
+         * the one with the fewest `counted` submitters (ties: the newest), whose submitters may
+         * submit again (Decision 9).
+         */
+        long submitExact(String kind, long period, int chunk, byte[] payloadHash, int slot, long counted) {
+            long bit = bit(slot);
+            if (chunk < 0 || chunk >= maxChunks(kind)) {
+                throw err("limit", "chunk " + chunk + " of " + kind);
+            }
+            String key = exactKey(kind, period, chunk);
+            Tally t = exact.get(key);
+            if (t != null && (t.seen() & bit) != 0) {
+                throw err("limit", "one submission per relayer for " + kind + " " + period + " chunk " + chunk);
+            }
+            if (t != null && t.accepted) {
+                throw err("state", "already accepted");
+            }
+            long[] w = Mints.words(payloadHash);
+            if (t == null) {
+                makeRoom(kind, period, counted);
+                t = new Tally(kind, period, chunk);
+                exact.put(key, t);
+            }
+            int i = t.find(w);
+            if (i < 0) {
+                if (t.n() >= MAX_ATTEST_HASHES) {
+                    t.removeAt(weakest(t, counted));
+                }
+                t.append(w);
+                i = t.n() - 1;
+            }
+            t.masks[i] |= bit;
+            return t.masks[i];
+        }
+
+        private static int weakest(Tally t, long counted) {
+            int best = 0;
+            int min = Integer.MAX_VALUE;
+            for (int i = 0; i < t.n(); i++) {
+                int c = Long.bitCount(t.masks[i] & counted);
+                if (c <= min) {
+                    min = c;
+                    best = i;
+                }
+            }
+            return best;
+        }
+
+        /** Room for a new period of an exact kind (see the class comment); changes nothing when it throws. */
+        private void makeRoom(String kind, long period, long counted) {
+            TreeMap<Long, Long> seen = new TreeMap<>();
+            for (Tally t : ofKind(exact, kind).values()) {
+                Long m = seen.get(t.period);
+                seen.put(t.period, (m == null ? 0L : m) | t.seen());
+            }
+            if (seen.containsKey(period) || seen.size() < MAX_ATTEST_PERIODS) {
+                return;
+            }
+            long drop = seen.firstKey();
+            if (K_PARTICIPATION.equals(kind)) {
+                int min = Integer.MAX_VALUE;
+                for (Map.Entry<Long, Long> e : seen.entrySet()) {
+                    int c = Long.bitCount(e.getValue() & counted);
+                    if (c < min) {
+                        min = c;
+                        drop = e.getKey();
+                    }
+                }
+            } else if (period < drop) {
+                throw err("time", "period " + period + " is older than the pending ones");
+            }
+            removePeriod(kind, drop);
+        }
+
+        /** Marks hash payloadHash of (kind, period, chunk) accepted with the body it supplied. */
+        void acceptExact(String kind, long period, int chunk, byte[] payloadHash, byte[] body, byte[] listHash,
+                         int parts) {
+            Tally t = exact.get(exactKey(kind, period, chunk));
+            t.accept(t.find(Mints.words(payloadHash)), body, listHash, parts);
+        }
+
+        Tally tally(String kind, long period, int chunk) {
+            return exact.get(exactKey(kind, period, chunk));
+        }
+
+        /** The submitter mask of a hash, 0 when absent. */
+        long maskOf(String kind, long period, int chunk, byte[] payloadHash) {
+            Tally t = tally(kind, period, chunk);
+            int i = t == null ? -1 : t.find(Mints.words(payloadHash));
+            return i < 0 ? 0L : t.masks[i];
+        }
+
+        int hashes(String kind, long period, int chunk) {
+            Tally t = tally(kind, period, chunk);
+            return t == null ? 0 : t.n();
+        }
+
+        /** Distinct pending periods of a kind (exact and element tallies). */
+        int periods(String kind) {
+            TreeSet<Long> p = new TreeSet<>();
+            for (Tally t : ofKind(exact, kind).values()) {
+                p.add(t.period);
+            }
+            for (ElemTally e : ofKind(elems, kind).values()) {
+                p.add(e.period);
+            }
+            return p.size();
+        }
+
+        /** Drops every tally of (kind, period). */
+        void removePeriod(String kind, long period) {
+            Iterator<Tally> it = ofKind(exact, kind).values().iterator();
+            while (it.hasNext()) {
+                if (it.next().period == period) {
+                    it.remove();
+                }
+            }
+            elems.remove(elemKey(kind, period));
+        }
+
+        /** Drops every tally of a kind whose period is below min. */
+        void removeBefore(String kind, long min) {
+            Iterator<Tally> it = ofKind(exact, kind).values().iterator();
+            while (it.hasNext()) {
+                if (it.next().period < min) {
+                    it.remove();
+                }
+            }
+            Iterator<ElemTally> ie = ofKind(elems, kind).values().iterator();
+            while (ie.hasNext()) {
+                if (ie.next().period < min) {
+                    ie.remove();
+                }
+            }
+        }
+
+        /**
+         * Records slot's list submission for (kind, period): values[i][index] is 1, 0 or -1 (`u`,
+         * sets nothing) for subjects[i]. One submission per slot and (kind, period) (`limit`).
+         */
+        void submitElements(String kind, long period, int slot, long[] subjects, int[][] values) {
+            long bit = bit(slot);
+            int ns = subjects(kind);
+            int ni = indices(kind);
+            ElemTally e = elems.get(elemKey(kind, period));
+            if (e != null && (e.submitted & bit) != 0) {
+                throw err("limit", "one submission per relayer for " + kind + " " + period);
+            }
+            if (subjects.length != values.length) {
+                throw err("mismatch", "subjects and values differ in length");
+            }
+            for (int i = 0; i < subjects.length; i++) {
+                if (subjects[i] < 0 || subjects[i] >= ns || values[i] == null || values[i].length != ni) {
+                    throw err("mismatch", "element " + i);
+                }
+                for (int v : values[i]) {
+                    if (v < -1 || v > 1) {
+                        throw err("mismatch", "a value is 1, 0 or u");
+                    }
+                }
+            }
+            if (e == null) {
+                TreeSet<Long> p = new TreeSet<>();
+                for (ElemTally x : ofKind(elems, kind).values()) {
+                    p.add(x.period);
+                }
+                if (p.size() >= MAX_ATTEST_PERIODS) {
+                    if (period < p.first()) {
+                        throw err("time", "period " + period + " is older than the pending ones");
+                    }
+                    elems.remove(elemKey(kind, p.first()));
+                }
+                e = new ElemTally(kind, period, ns, ni);
+                elems.put(elemKey(kind, period), e);
+            }
+            e.submitted |= bit;
+            for (int i = 0; i < subjects.length; i++) {
+                for (int k = 0; k < ni; k++) {
+                    int cell = (int) subjects[i] * ni + k;
+                    if (values[i][k] == 1) {
+                        e.cells[2 * cell] |= bit;
+                    } else if (values[i][k] == 0) {
+                        e.cells[2 * cell + 1] |= bit;
+                    }
+                }
+            }
+        }
+
+        private ElemTally elem(String kind, long period, long subject, int index) {
+            ElemTally e = elems.get(elemKey(kind, period));
+            return e == null || subject < 0 || subject >= e.subjects || index < 0 || index >= e.indices ? null : e;
+        }
+
+        /** {yesMask, noMask} of one element; zeros when nothing was submitted. */
+        long[] masks(String kind, long period, long subject, int index) {
+            ElemTally e = elem(kind, period, subject, index);
+            if (e == null) {
+                return new long[2];
+            }
+            int cell = (int) subject * e.indices + index;
+            return new long[] {e.cells[2 * cell], e.cells[2 * cell + 1]};
+        }
+
+        int decided(String kind, long period, long subject, int index) {
+            ElemTally e = elem(kind, period, subject, index);
+            return e == null ? 0 : e.decided[(int) subject * e.indices + index];
+        }
+
+        void decide(String kind, long period, long subject, int index, int outcome) {
+            ElemTally e = elem(kind, period, subject, index);
+            e.decided[(int) subject * e.indices + index] = (byte) outcome;
+        }
+
+        long submitted(String kind, long period) {
+            ElemTally e = elems.get(elemKey(kind, period));
+            return e == null ? 0L : e.submitted;
+        }
+
+        /**
+         * A slot changes hands (Decision 8): its submissions leave every tally, and the element
+         * tallies whose subjects are relayer slots (conditions) forget that subject.
+         */
+        void clearSlot(int slot) {
+            long keep = ~bit(slot);
+            for (Tally t : exact.values()) {
+                for (int i = 0; i < t.n(); i++) {
+                    t.masks[i] &= keep;
+                }
+            }
+            for (ElemTally e : elems.values()) {
+                e.submitted &= keep;
+                for (int i = 0; i < e.cells.length; i++) {
+                    e.cells[i] &= keep;
+                }
+                if (K_CONDITIONS.equals(e.kind)) {
+                    for (int k = 0; k < e.indices; k++) {
+                        int cell = slot * e.indices + k;
+                        e.cells[2 * cell] = 0L;
+                        e.cells[2 * cell + 1] = 0L;
+                        e.decided[cell] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Accepted participation reports (§5.1 recentTrusted and reportDays, §5.8): the window is the
+     * TRUST_WINDOW days before baseDay; bit i of every bitmap is day baseDay - 1 - i. Days are
+     * accepted in any order (finding 2). The bitmaps move with the window lazily (shift) when a
+     * report is accepted; the getters compute the moved view without changing the state.
+     */
+    static final class Trust implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int WINDOW_MASK = (1 << TRUST_WINDOW) - 1;
+
+        final TreeMap<String, Integer> recentTrusted = new TreeMap<>();
+        int reportDays;
+        long baseDay;
+
+        /** bits relative to day from, seen from day to (≥ from). */
+        static int moved(int bits, long from, long to) {
+            long d = to - from;
+            if (d <= 0) {
+                return bits;
+            }
+            return d >= TRUST_WINDOW ? 0 : (bits << d) & WINDOW_MASK;
+        }
+
+        /** Moves the window to today (never back); entries left empty are removed. */
+        void shift(long today) {
+            if (today <= baseDay) {
+                return;
+            }
+            Iterator<Map.Entry<String, Integer>> it = recentTrusted.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Integer> e = it.next();
+                int b = moved(e.getValue(), baseDay, today);
+                if (b == 0) {
+                    it.remove();
+                } else {
+                    e.setValue(b);
+                }
+            }
+            reportDays = moved(reportDays, baseDay, today);
+            baseDay = today;
+        }
+
+        private long base(long today) {
+            return Math.max(today, baseDay);
+        }
+
+        private static void checkDay(long day, long base) {
+            if (day >= base || day < base - TRUST_WINDOW) {
+                throw err("time", "a report is for one of the " + TRUST_WINDOW + " days before today");
+            }
+        }
+
+        boolean hasReport(long day, long today) {
+            long b = base(today);
+            checkDay(day, b);
+            return (moved(reportDays, baseDay, b) & (1 << (int) (b - 1 - day))) != 0;
+        }
+
+        /**
+         * Day `day` has an accepted report listing wallets: its bit in reportDays and in each wallet's
+         * entry. False (nothing changes) when the day already has one. `time` outside the window,
+         * `limit` when the new wallets would take recentTrusted above MAX_RECENT_TRUSTED.
+         */
+        boolean acceptReport(long day, List<String> wallets, long today) {
+            checkDay(day, base(today));
+            shift(today);
+            int bit = 1 << (int) (baseDay - 1 - day);
+            if ((reportDays & bit) != 0) {
+                return false;
+            }
+            int fresh = 0;
+            for (String w : wallets) {
+                if (!recentTrusted.containsKey(w)) {
+                    fresh++;
+                }
+            }
+            if (recentTrusted.size() + fresh > MAX_RECENT_TRUSTED) {
+                throw err("limit", "at most " + MAX_RECENT_TRUSTED + " wallets in the reports of the last "
+                        + TRUST_WINDOW + " days");
+            }
+            reportDays |= bit;
+            for (String w : wallets) {
+                Integer b = recentTrusted.get(w);
+                recentTrusted.put(w, (b == null ? 0 : b) | bit);
+            }
+            return true;
+        }
+
+        int trustedDays(String wallet, long today) {
+            Integer b = recentTrusted.get(wallet);
+            return b == null ? 0 : Integer.bitCount(moved(b, baseDay, base(today)));
+        }
+
+        int reportDayCount(long today) {
+            return Integer.bitCount(moved(reportDays, baseDay, base(today)));
+        }
+
+        /** 1 trusted, 0 not (≥ 20 of the last 30 days reported without it), -1 unknown (§5.8). */
+        int trusted(String wallet, long today) {
+            if (trustedDays(wallet, today) > 0) {
+                return 1;
+            }
+            return reportDayCount(today) >= TRUST_MIN_DAYS ? 0 : -1;
+        }
+
+        /** The accepted report days of the window, ascending. */
+        List<Long> days(long today) {
+            long b = base(today);
+            int bits = moved(reportDays, baseDay, b);
+            List<Long> out = new java.util.ArrayList<>();
+            for (int i = TRUST_WINDOW - 1; i >= 0; i--) {
+                if ((bits & (1 << i)) != 0) {
+                    out.add(b - 1 - i);
+                }
+            }
+            return out;
+        }
+    }
+
+    // =============================================================================================
     // Rewards (the fund only; Task 15 completes it)
     // =============================================================================================
 
@@ -2365,6 +2951,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** Participation of a mint approval (§5.7 step 1). Task 15 counts it in the epoch. */
         void countApproval(int slot, long id, long now) {
+        }
+
+        /** Participation of an attestation submission (§5.8, Decision 17). Task 15 counts it in the epoch. */
+        void countAttest(int slot, String kind) {
         }
     }
 
@@ -2480,6 +3070,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case M_SET_RELAYER_RETURN:
                 case M_CANCEL_APPLICATION:      // any state (N5); the 7 days and the status are checked by the method
                 case M_SET_SIGNATURE_URL:       // §5.4 "immediate"; not in §5.12: open like setRelayerReturn
+                case M_ATTEST:                  // every state; kinds and attesters per state checked by attest
                     return ALL;
                 case M_PAYABLE_BOND:            // §5.12: Bootstrap and Normal; not paused, not blocked
                 case M_APPLY_RELAYER:
@@ -2546,6 +3137,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Rewards rewards = new Rewards();
     private final Withdrawals withdrawals = new Withdrawals();
     private final Registry registry = new Registry();
+    private final Attest attestations = new Attest();
+    private final Trust trust = new Trust();
 
     public CsUsdcBridge() {
         super();
@@ -2899,6 +3492,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         Relayer r = registry.add(initiator, wallet, signer, ret, signatureUrl, nodeApi, version,
                 csBook.removeBondDeposit(initiator), now);
         mints.clearSlot(r.slot);
+        attestations.clearSlot(r.slot);
         if (life.state == ST_NORMAL) {
             r.voteEnd = now + VOTE_MS;
         }
@@ -2955,6 +3549,347 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (registry.inCurrent(r)) {
             registry.recordSignerSet(now);
         }
+    }
+
+    // ---- Attestations (§5.8) ---------------------------------------------------------------------
+
+    /** The slots that attest now: the applicants in Bootstrap, the active relayers otherwise (§5.8). */
+    private long attesters() {
+        return life.state == ST_BOOTSTRAP ? registry.mask(RS_APPLIED) : activeMask();
+    }
+
+    /** A value good for its subject: T active relayers; in Bootstrap more than half of the other applicants. */
+    private boolean acceptedPositive(long yesMask, int subjectSlot) {
+        return Attest.accepted(yesMask, attesters(), subjectSlot, life.state == ST_BOOTSTRAP, true);
+    }
+
+    /** A value that harms its subject: more than half of the active relayers (of the other applicants in Bootstrap). */
+    private boolean acceptedNegative(long noMask, int subjectSlot) {
+        return Attest.accepted(noMask, attesters(), subjectSlot, life.state == ST_BOOTSTRAP, false);
+    }
+
+    /**
+     * A relayer's attestation (§5.8): "pending k" (k counted submitters of the caller's hash, or of
+     * the period for conditions) or "accepted". Open kinds: conditions and participation; in
+     * Bootstrap the applicants attest, in AwaitingVault only link (Task 8), in Normal the active
+     * relayers. Every submission counts for participation (Decision 17).
+     */
+    public String attest(long period, String kind, String payload, String version) {
+        long now = begin(M_ATTEST);
+        Relayer r = attester(kind);
+        checkVersion(version);
+        if (payload == null || payload.isEmpty()) {
+            throw err("mismatch", "empty payload");
+        }
+        if (payload.length() > MAX_PAYLOAD) {
+            throw err("limit", "a payload has at most " + MAX_PAYLOAD + " characters");
+        }
+        for (int i = 0; i < payload.length(); i++) {
+            char c = payload.charAt(i);
+            if (c <= 0x20 || c >= 0x7f) {
+                throw err("mismatch", "a payload is printable ASCII without spaces");
+            }
+        }
+        long today = now / DAY_MS;
+        String ret = K_CONDITIONS.equals(kind) ? attestConditions(r, period, payload, today)
+                : attestParticipation(r, period, payload, today);
+        r.version = version;
+        rewards.countAttest(r.slot, kind);
+        return ret;
+    }
+
+    /** The caller's record if it may attest this kind now. */
+    private Relayer attester(String kind) {
+        boolean open = K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind);
+        if (!open && !Attest.isKind(kind)) {
+            throw err("mismatch", "unknown attestation kind");
+        }
+        Relayer r = registry.byNodeWallet(initiator);
+        boolean bootstrap = life.state == ST_BOOTSTRAP;
+        if (r == null || r.status != (bootstrap ? RS_APPLIED : RS_ACTIVE)) {
+            throw err("not relayer", bootstrap ? "the caller is not an applicant" : "the caller is not an active relayer");
+        }
+        if (life.state == ST_AWAITING) {
+            throw err("state", "only link is attested in AwaitingVault");
+        }
+        if (!open) {
+            throw err("state", "kind " + kind + " is not open yet");
+        }
+        return r;
+    }
+
+    /** A decimal integer of 1-18 digits without sign or leading zeros (Decision 10); `mismatch` otherwise. */
+    private static long number(String s) {
+        if (s.isEmpty() || s.length() > 18 || (s.length() > 1 && s.charAt(0) == '0')) {
+            throw err("mismatch", "not a decimal integer: " + s);
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) < '0' || s.charAt(i) > '9') {
+                throw err("mismatch", "not a decimal integer: " + s);
+            }
+        }
+        return Long.parseLong(s);
+    }
+
+    /** Raw 32-byte keys compared as unsigned bytes (the order of wallet lists, Decision 10). */
+    private static int compareKeys(byte[] a, int ao, byte[] b, int bo) {
+        for (int i = 0; i < 32; i++) {
+            int d = (a[ao + i] & 0xff) - (b[bo + i] & 0xff);
+            if (d != 0) {
+                return d;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * conditions = `relayerId:DTF,...` sorted by id over Applied/Active/Inactive relayers, the
+     * caller's own entry `uuu`; period = today or yesterday (UTC). Each value is tallied per
+     * element (Decision 9); an element is decided once, by the first rule it meets. A decided day
+     * (all three true, or one false) updates the subject's runs (§5.3).
+     */
+    private String attestConditions(Relayer me, long period, String payload, long today) {
+        if (period != today && period != today - 1) {
+            throw err("time", "conditions are attested for the current or the previous UTC day");
+        }
+        String[] items = payload.split(",", -1);
+        if (items.length > MAX_RELAYERS) {
+            throw err("limit", "at most " + MAX_RELAYERS + " relayers");
+        }
+        Relayer[] rs = new Relayer[items.length];
+        long[] subjects = new long[items.length];
+        int[][] values = new int[items.length][];
+        long prev = -1L;
+        for (int i = 0; i < items.length; i++) {
+            String it = items[i];
+            int c = it.indexOf(':');
+            if (c < 0 || it.length() != c + 4) {
+                throw err("mismatch", "an entry is id:DTF");
+            }
+            long id = number(it.substring(0, c));
+            if (id <= prev) {
+                throw err("mismatch", "entries sorted by id, once each");
+            }
+            prev = id;
+            Relayer s = registry.byId(id);
+            if (s == null || s.slot < 0
+                    || (s.status != RS_APPLIED && s.status != RS_ACTIVE && s.status != RS_INACTIVE)) {
+                throw err("mismatch", "relayer " + id + " is not Applied, Active or Inactive");
+            }
+            int[] v = new int[3];
+            for (int k = 0; k < 3; k++) {
+                char ch = it.charAt(c + 1 + k);
+                if (ch != '1' && ch != '0' && ch != 'u') {
+                    throw err("mismatch", "a value is 1, 0 or u");
+                }
+                v[k] = ch == '1' ? 1 : ch == '0' ? 0 : -1;
+            }
+            if (s == me && (v[0] != -1 || v[1] != -1 || v[2] != -1)) {
+                throw err("mismatch", "the own entry is uuu");
+            }
+            rs[i] = s;
+            subjects[i] = s.slot;
+            values[i] = v;
+        }
+        attestations.removeBefore(K_CONDITIONS, today - 1);
+        attestations.submitElements(K_CONDITIONS, period, me.slot, subjects, values);
+        Relayer[] bySlot = life.state == ST_NORMAL ? registry.slotTable() : null;
+        int definite = 0;
+        int open = 0;
+        for (int i = 0; i < rs.length; i++) {
+            Relayer s = rs[i];
+            boolean changed = false;
+            for (int k = 0; k < 3; k++) {
+                int d = attestations.decided(K_CONDITIONS, period, s.slot, k);
+                int v = values[i][k];
+                if (d == 0) {
+                    long[] m = attestations.masks(K_CONDITIONS, period, s.slot, k);
+                    if (acceptedPositive(m[0], s.slot)) {
+                        d = Attest.YES;
+                    } else if (acceptedNegative(m[1], s.slot)) {
+                        d = Attest.NO;
+                    }
+                    if (d != 0) {
+                        attestations.decide(K_CONDITIONS, period, s.slot, k, d);
+                        changed = true;
+                        if (bySlot != null) {
+                            markConditionDivergence(bySlot, d == Attest.YES ? m[1] : m[0], period);
+                        }
+                    }
+                } else if (bySlot != null && v >= 0 && (v == 1) != (d == Attest.YES)) {
+                    markConditionDivergence(bySlot, 1L << me.slot, period);
+                }
+                if (v >= 0) {
+                    definite++;
+                    if (d == 0) {
+                        open++;
+                    }
+                }
+            }
+            if (changed) {
+                conditionsDay(s, period);
+            }
+        }
+        if (definite > 0 && open == 0) {
+            return "accepted";
+        }
+        return "pending " + Long.bitCount(attestations.submitted(K_CONDITIONS, period) & attesters());
+    }
+
+    /**
+     * Active relayers of mask submitted a condition value that differs from the accepted one on
+     * this day. It counts as a divergence (§7.7) only on the second consecutive day (§5.8, finding 8).
+     */
+    private static void markConditionDivergence(Relayer[] bySlot, long mask, long day) {
+        for (long m = mask; m != 0; m &= m - 1) {
+            Relayer x = bySlot[Long.numberOfTrailingZeros(m)];
+            if (x == null || x.status != RS_ACTIVE) {
+                continue;
+            }
+            long last = x.condDivergedDay;
+            if (day == last) {
+                continue;
+            }
+            if (last >= 0 && (day == last + 1 || day == last - 1)) {
+                x.divergenceBits |= 1;
+            }
+            if (day > last) {
+                x.condDivergedDay = day;
+            }
+        }
+    }
+
+    /**
+     * The runs of §5.3 after a decision about subject s on day: all three true → the ok run goes
+     * on (or starts) and the fail run ends; one false → the reverse. A day with undecided values
+     * extends neither; a day before the last decided one changes nothing.
+     */
+    private void conditionsDay(Relayer s, long day) {
+        int ok = 0;
+        boolean fail = false;
+        for (int k = 0; k < 3; k++) {
+            int d = attestations.decided(K_CONDITIONS, day, s.slot, k);
+            ok += d == Attest.YES ? 1 : 0;
+            fail |= d == Attest.NO;
+        }
+        if ((!fail && ok < 3) || day < s.condAcceptedDay) {
+            return;
+        }
+        if (fail) {
+            if (s.conditionsFailSince == 0) {
+                s.conditionsFailSince = day * DAY_MS;
+            }
+            s.conditionsOkSince = 0;
+        } else {
+            if (s.conditionsOkSince == 0) {
+                s.conditionsOkSince = day * DAY_MS;
+            }
+            s.conditionsFailSince = 0;
+        }
+        s.condAcceptedDay = day;
+    }
+
+    /**
+     * participation = `day|chunkIndex|chunkCount|listHash|w1,w2,...` (Decision 10), period = day,
+     * one of the 30 days before today, any order. Each chunk is matched separately at its keccak
+     * (positive rule); the day is accepted when every chunk is, with the union of the chunks'
+     * wallets, whose keccak must be listHash (`mismatch`). A day already accepted answers "accepted".
+     */
+    private String attestParticipation(Relayer me, long period, String payload, long today) {
+        String[] f = payload.split("\\|", -1);
+        if (f.length != 5) {
+            throw err("mismatch", "day|chunkIndex|chunkCount|listHash|wallets");
+        }
+        long day = number(f[0]);
+        if (day != period) {
+            throw err("mismatch", "the payload day differs from the period");
+        }
+        long chunk = number(f[1]);
+        long count = number(f[2]);
+        if (count < 1 || count > Attest.maxChunks(K_PARTICIPATION) || chunk >= count) {
+            throw err("mismatch", "chunkIndex < chunkCount ≤ " + Attest.maxChunks(K_PARTICIPATION));
+        }
+        byte[] listHash = Hex.bytes(f[3], 32, "mismatch");
+        String[] ws = f[4].isEmpty() ? new String[0] : f[4].split(",", -1);
+        int n = ws.length;
+        if (n > REPORT_CHUNK || (chunk < count - 1 && n != REPORT_CHUNK) || (n == 0 && count != 1)) {
+            throw err("mismatch", "a chunk holds " + REPORT_CHUNK + " wallets, the last one 1 to " + REPORT_CHUNK);
+        }
+        byte[] keys = new byte[32 * n];
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(Addr.credits(ws[i]), 0, keys, 32 * i, 32);
+            if (i > 0 && compareKeys(keys, 32 * (i - 1), keys, 32 * i) >= 0) {
+                throw err("mismatch", "wallets sorted by key, once each");
+            }
+        }
+        if (day >= today || day < today - TRUST_WINDOW) {
+            throw err("time", "a report is for one of the " + TRUST_WINDOW + " days before today");
+        }
+        if (count == 1 && !Arrays.equals(Keccak.hash(keys), listHash)) {
+            throw err("mismatch", "listHash is not the keccak of the list");
+        }
+        if (trust.hasReport(day, today)) {
+            return "accepted";
+        }
+        Tally t = attestations.tally(K_PARTICIPATION, day, (int) chunk);
+        if (t != null && t.accepted) {
+            return "accepted";
+        }
+        attestations.removeBefore(K_PARTICIPATION, today - TRUST_WINDOW);
+        long counted = attesters();
+        byte[] hash = Keccak.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        long mask = attestations.submitExact(K_PARTICIPATION, day, (int) chunk, hash, me.slot, counted);
+        if (!acceptedPositive(mask, -1)) {
+            return "pending " + Long.bitCount(mask & counted);
+        }
+        attestations.acceptExact(K_PARTICIPATION, day, (int) chunk, hash, keys, listHash, (int) count);
+        completeReport(day, (int) count, listHash, today);
+        return "accepted";
+    }
+
+    /** The day's report once every chunk is accepted; the accepted chunks must agree (`mismatch`). */
+    private void completeReport(long day, int count, byte[] listHash, long today) {
+        int parts = Attest.maxChunks(K_PARTICIPATION);
+        byte[][] bodies = new byte[count][];
+        boolean complete = true;
+        for (int c = 0; c < parts; c++) {
+            Tally x = attestations.tally(K_PARTICIPATION, day, c);
+            if (x != null && x.accepted) {
+                if (x.parts != count || !Arrays.equals(x.listHash, listHash)) {
+                    throw err("mismatch", "the accepted chunks of day " + day + " disagree");
+                }
+                bodies[c] = x.body;
+            } else if (c < count) {
+                complete = false;
+            }
+        }
+        if (!complete) {
+            return;
+        }
+        int total = 0;
+        for (byte[] b : bodies) {
+            total += b.length;
+        }
+        byte[] all = new byte[total];
+        int off = 0;
+        for (byte[] b : bodies) {
+            System.arraycopy(b, 0, all, off, b.length);
+            off += b.length;
+        }
+        for (int i = 32; i < total; i += 32) {
+            if (compareKeys(all, i - 32, all, i) >= 0) {
+                throw err("mismatch", "the chunks of day " + day + " are not one sorted list");
+            }
+        }
+        if (!Arrays.equals(Keccak.hash(all), listHash)) {
+            throw err("mismatch", "listHash is not the keccak of the list");
+        }
+        List<String> wallets = new java.util.ArrayList<>();
+        for (int i = 0; i < total; i += 32) {
+            wallets.add(Base58.encode(Arrays.copyOfRange(all, i, i + 32)));
+        }
+        trust.acceptReport(day, wallets, today);
+        attestations.removePeriod(K_PARTICIPATION, day);
     }
 
     // ---- Getters for relayers and tests ----------------------------------------------------------
@@ -3027,6 +3962,70 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public String getSignerSet(long nonce) {
         SignerSetRecord s = nonce == -1L ? registry.current() : registry.set(nonce);
         return s == null ? "" : s.json();
+    }
+
+    /**
+     * The Bind nonce a node wallet signs now: to apply, the floor its compacted records left (0
+     * for a new wallet); with a live record, that record's bindNonce (its next Bind or Leave).
+     */
+    @Getter
+    public long getApplyNonce(String nodeWallet) {
+        Relayer r = registry.byNodeWallet(credits(nodeWallet));
+        return r != null ? r.bindNonce : registry.applyNonce(nodeWallet);
+    }
+
+    /** The UTC day of the block time (never before the last seen time). */
+    private long today() {
+        return Math.max(getBlockchainTimeMills(), life.lastTime) / DAY_MS;
+    }
+
+    /** {"wallet","trusted":1|0|-1,"trustedDays","reportDays"} over the 30 days before today (§5.8). */
+    @Getter
+    public String getTrust(String wallet) {
+        credits(wallet);
+        long d = today();
+        return Json.obj().put("wallet", wallet).put("trusted", trust.trusted(wallet, d))
+                .put("trustedDays", trust.trustedDays(wallet, d)).put("reportDays", trust.reportDayCount(d)).end();
+    }
+
+    /** {"baseDay","days":[...]}: today and the accepted report days of the 30 days before it, ascending. */
+    @Getter
+    public String getReportDays() {
+        long d = today();
+        StringBuilder sb = new StringBuilder("[");
+        for (Long day : trust.days(d)) {
+            if (sb.length() > 1) {
+                sb.append(',');
+            }
+            sb.append(day);
+        }
+        return Json.obj().put("baseDay", d).raw("days", sb.append(']').toString()).end();
+    }
+
+    /**
+     * A relayer's conditions (§5.3): {"id","okSince","failSince","acceptedDay","today","yesterday"};
+     * today and yesterday are the accepted values of delegations, trusted and full node as `1`,
+     * `0` or `u` (not decided). "" for an unknown id.
+     */
+    @Getter
+    public String getConditions(long id) {
+        Relayer r = registry.byId(id);
+        if (r == null) {
+            return "";
+        }
+        long d = today();
+        return Json.obj().put("id", id).put("okSince", r.conditionsOkSince).put("failSince", r.conditionsFailSince)
+                .put("acceptedDay", r.condAcceptedDay).put("today", conditionText(r, d))
+                .put("yesterday", conditionText(r, d - 1)).end();
+    }
+
+    private String conditionText(Relayer r, long day) {
+        char[] c = {'u', 'u', 'u'};
+        for (int k = 0; k < 3 && r.slot >= 0; k++) {
+            int d = attestations.decided(K_CONDITIONS, day, r.slot, k);
+            c[k] = d == Attest.YES ? '1' : d == Attest.NO ? '0' : 'u';
+        }
+        return new String(c);
     }
 
     /** {"n","t","u","twoThirds"}: active relayers, mint threshold, unpause threshold, ceil(2N/3). */

@@ -180,3 +180,25 @@ def test_rotate_signer_closed_in_bootstrap(bridge, r1):
     fresh = other_key("r0-rotated")
     w, s = bind_sigs(r1, 1, evm_signer=fresh)
     bridge.fails(r1.node, "rotateSigner", S(fresh.address.lower()), S(w), S(s), prefix="state")
+
+
+def test_get_apply_nonce(bridge, clock, r1, r2):
+    """getApplyNonce: what a node wallet signs to apply (the floor of its compacted records, else 0),
+    or the live record's bindNonce (what its next Bind or Leave signs)."""
+    assert bridge.get("getApplyNonce", S(b58(r1.node))) == 0
+    apply(bridge, r1)
+    apply(bridge, r2)
+    assert bridge.get("getApplyNonce", S(b58(r1.node))) == 1      # the live record's bindNonce
+    w, _ = bind_sigs(r1, 1, cs_return=b"\x42" * 32)
+    bridge.ok(r1.node, "setRelayerReturn", S(b58(b"\x42" * 32)), S(w))
+    assert bridge.get("getApplyNonce", S(b58(r1.node))) == 2
+    clock.advance(days=7)
+    bridge.ok(r1.node, "cancelApplication")
+    assert bridge.get("getApplyNonce", S(b58(r1.node))) == 2      # the floor left by the compacted record
+    assert bridge.get("getApplyNonce", S(b58(r2.node))) == 1
+    fresh = other_key("r0-third-signer")
+    bond(bridge, r1)
+    bridge.ok(r1.node, "applyRelayer", *apply_args(r1, 2, evm_signer=fresh))
+    assert bridge.get("getApplyNonce", S(b58(r1.node))) == 3
+    r = bridge.contract.get("getApplyNonce", S("not-an-address"))
+    assert not r["ok"] and "address" in r["error"]

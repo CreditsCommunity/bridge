@@ -84,6 +84,62 @@ def bind_sigs(rel: Relayer, nonce: int, *, node: bytes = None, evm_signer: Local
             "0x" + eip712.sign(signer.key, "Bind", msg, dom).hex())
 
 
+DAY_MS = 86_400_000
+
+
+def day_of(ms: int) -> int:
+    """The UTC day index of a block time (attestation periods, §5.8)."""
+    return ms // DAY_MS
+
+
+def apply_relayer(b: "Bridge", rel: Relayer, version="v1") -> int:
+    """bond + applyRelayer with the nonce getApplyNonce gives; sets rel.id and rel.slot."""
+    r = b.pay(rel.node, "100000", "bond")
+    assert r["ok"], r["error"]
+    nonce = b.get("getApplyNonce", v_str(b58(rel.node)))
+    w, s = bind_sigs(rel, nonce)
+    rel.id = b.ok(rel.node, "applyRelayer", v_str(rel.evm_wallet.address.lower()),
+                  v_str(rel.evm_signer.address.lower()), v_str(b58(rel.csreturn)), v_str(rel.url), v_str(rel.api),
+                  v_str(version), v_str(w), v_str(s))
+    rel.slot = b.getj("getRelayer", v_long(rel.id))["slot"]
+    return rel.id
+
+
+def conditions_payload(ids, values: dict, own: int) -> str:
+    """The conditions payload (Decision 10): `id:DTF,...` sorted by id over ids, `uuu` for the
+    submitter's own id and for ids without a value in values (id -> "DTF")."""
+    return ",".join(f"{i}:{'uuu' if i == own else values.get(i, 'uuu')}" for i in sorted(ids))
+
+
+def participation_payloads(day: int, keys) -> list:
+    """The participation chunks (Decision 10) of the wallets keys (32-byte Credits keys) for day:
+    sorted by raw key, 64 per chunk, listHash = keccak of the concatenated keys."""
+    ks = sorted(set(bytes(k) for k in keys))
+    list_hash = "0x" + keccak(b"".join(ks)).hex()
+    count = max(1, (len(ks) + 63) // 64)
+    return [f"{day}|{i}|{count}|{list_hash}|" + ",".join(b58(k) for k in ks[64 * i:64 * i + 64])
+            for i in range(count)]
+
+
+def attest(b: "Bridge", rel: Relayer, period: int, kind: str, payload: str, version="v1") -> str:
+    return b.ok(rel.node, "attest", v_long(period), v_str(kind), v_str(payload), v_str(version))
+
+
+def bootstrap(b: "Bridge", clock: "Clock", rels: list) -> None:
+    """Bootstrap up to before activation: every relayer bonds and applies, attests the others'
+    conditions true for today and submits yesterday's participation report with every node
+    wallet. Task 8 adds activateBootstrap."""
+    for rel in rels:
+        apply_relayer(b, rel)
+    today = day_of(clock.now)
+    ids = [r.id for r in rels]
+    for rel in rels:
+        attest(b, rel, today, "conditions", conditions_payload(ids, {i: "111" for i in ids}, rel.id))
+    for rel in rels:
+        for chunk in participation_payloads(today - 1, [r.node for r in rels]):
+            attest(b, rel, today - 1, "participation", chunk)     # "accepted" once the day is
+
+
 class Clock:
     """The block time every executor sees: executor_harness.BLOCK_TIME_MS, read by the stub's
     GetDateTime on every call (plan Decision 4)."""

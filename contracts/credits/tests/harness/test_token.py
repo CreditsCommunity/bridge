@@ -1,0 +1,52 @@
+"""Token core of CsUsdcBridge (§5.4 Token) and the harness itself (Task 1)."""
+from decimal import Decimal
+
+from bridge import B, D, S, b58
+
+
+def test_clock_reaches_contract(bridge, clock):
+    clock.set(1_800_000_000_000)
+    assert int(bridge.get("getTime")) == 1_800_000_000_000
+
+
+def test_token_metadata(bridge):
+    assert bridge.get("getName") == "Credits Bridged USDC" and bridge.get("getSymbol") == "csUSDC"
+    assert bridge.get("getDecimal") == 6 and Decimal(bridge.get("totalSupply")) == 0
+
+
+def test_token_standard_detected(bridge, executor):   # §12.1: community 3 or 4; 1518 0, 3 or 4
+    allowed = {"community": (3, 4), "official": (0, 3, 4)}.get(executor, (0, 3, 4))
+    assert bridge.contract.token_standard in allowed
+
+
+def test_burn_and_setfrozen_always_throw(bridge, alice):
+    bridge.fails(alice, "burn", D("1"), prefix="use burnForEvm")
+    bridge.fails(alice, "setFrozen", B(True), prefix="state")
+
+
+def test_transfer_without_balance_fails_and_keeps_state(bridge, alice, bob):
+    before = bridge.contract.state
+    bridge.fails(alice, "transfer", S(b58(bob)), D("1"), prefix="amount")
+    assert bridge.contract.state == before
+
+
+def test_transfer_to_contract_refused(bridge, alice):
+    bridge.fails(alice, "transfer", S(bridge.address), D("1"), prefix="address")
+
+
+def test_transfer_to_invalid_address_refused(bridge, alice):
+    bridge.fails(alice, "transfer", S("not-base58-0OIl"), D("1"), prefix="address")
+    bridge.fails(alice, "transfer", S(b58(b"\x01" * 31)), D("1"), prefix="address")
+
+
+def test_payable_refused_until_task3(bridge, alice):
+    r = bridge.pay(alice, "1", "bond")
+    assert not r["ok"] and "state: not yet" in r["error"]
+
+
+def test_approve_and_getters(bridge, alice, bob):
+    bridge.ok(alice, "approve", S(b58(bob)), D("2.5"))
+    assert Decimal(bridge.get("allowance", S(b58(alice)), S(b58(bob)))) == Decimal("2.5")
+    bridge.fails(alice, "approve", S(b58(bob)), D("0.0000001"), prefix="amount")
+    assert Decimal(bridge.get("balanceOf", S(b58(alice)))) == 0
+    bridge.accounts()

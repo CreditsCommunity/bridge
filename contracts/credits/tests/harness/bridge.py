@@ -1,0 +1,118 @@
+"""Helpers for the CsUsdcBridge scenario tests on the node's executor harness.
+
+The harness module (CreditsCommunity/node ci/contracts/executor_harness.py) is put on sys.path by
+conftest.py from --node. Shared interface: see the plan's "Shared interfaces" section.
+"""
+import json
+import os
+from decimal import Decimal
+
+import executor_harness as h
+
+CONTRACT_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "CsUsdcBridge.java")
+CLASS_NAME = "CsUsdcBridge"
+DEFAULT_TIME_MS = 1_700_000_000_000
+
+
+# ---- argument constructors (Variants) -------------------------------------------------------
+def v_long(i):
+    return h.general.Variant(v_long=int(i))
+
+
+v_int = h.v_int
+v_str = h.v_str
+v_dec = h.v_dec
+v_bool = h.v_bool
+v_bytes = h.v_bytes
+L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
+b58 = h.b58
+key = h.key
+
+
+def source():
+    with open(CONTRACT_SOURCE) as f:
+        return f.read()
+
+
+class Clock:
+    """The block time every executor sees: executor_harness.BLOCK_TIME_MS, read by the stub's
+    GetDateTime on every call (plan Decision 4)."""
+
+    def set(self, ms: int) -> None:
+        h.BLOCK_TIME_MS = int(ms)
+
+    def advance(self, *, days=0, hours=0, minutes=0, seconds=0, ms=0) -> int:
+        h.BLOCK_TIME_MS += ((days * 24 + hours) * 60 + minutes) * 60_000 + seconds * 1000 + ms
+        return h.BLOCK_TIME_MS
+
+    @property
+    def now(self) -> int:
+        return h.BLOCK_TIME_MS
+
+
+def error_message(error: str) -> str:
+    """The contract's message out of the executor's first line, e.g.
+    'java.lang.IllegalStateException: amount: ...' -> 'amount: ...'."""
+    error = error or ""
+    marker = "IllegalStateException: "
+    i = error.find(marker)
+    return error[i + len(marker):] if i >= 0 else error
+
+
+class Bridge:
+    """A deployed CsUsdcBridge driven the way the node drives it."""
+
+    def __init__(self, contract):
+        self.contract = contract
+        self.address = b58(contract.address)
+
+    def call(self, who: bytes, method: str, *args) -> dict:
+        return self.contract.call(who, method, *args)
+
+    def ok(self, who: bytes, method: str, *args):
+        r = self.call(who, method, *args)
+        assert r["ok"], f"{method} failed: {r['error']}"
+        return r["ret"]
+
+    def fails(self, who: bytes, method: str, *args, prefix: str) -> str:
+        before = self.contract.state
+        r = self.call(who, method, *args)
+        assert not r["ok"], f"{method} succeeded, expected an error '{prefix}: ...'"
+        message = error_message(r["error"])
+        assert message.startswith(prefix), f"{method}: expected '{prefix}: ...', got '{r['error']}'"
+        assert self.contract.state == before, "a failed call changed the state"
+        assert not r.get("emitted"), "a failed call emitted transactions"
+        return message
+
+    def get(self, method: str, *args):
+        r = self.contract.get(method, *args)
+        assert r["ok"], f"getter {method} failed: {r['error']}"
+        return r["ret"]
+
+    def getj(self, method: str, *args):
+        return json.loads(self.get(method, *args))
+
+    def pay(self, who: bytes, amount: str, text) -> dict:
+        data = text.encode() if isinstance(text, str) else bytes(text)
+        return self.call(who, "payable", v_dec(amount), v_bytes(data))
+
+    def accounts(self) -> dict:
+        """getAccounts, with the two ledger identities checked (§10 I5 exactly; I4's sum of CS)."""
+        a = self.getj("getAccounts")
+        dec = {k: Decimal(v) for k, v in a.items()}
+        assert dec["balances"] + dec["bidEscrow"] + dec["fund"] == dec["supply"], f"I5 broken: {a}"
+        cs = (dec["csClaimable"] + dec["asksEscrow"] + dec["bonds"] + dec["bondDeposits"] + dec["reserve"]
+              + dec["dust"])
+        assert cs == dec["csLiabilities"], f"I4 liabilities do not add up: {a}"
+        return a
+
+
+def deploy(ex, recorder, bco=None, deployer=None, src=None) -> Bridge:
+    """A fresh contract on executor ex; bco reuses compiled byte code (compiling is slow)."""
+    c = h.Contract(ex, CLASS_NAME, src if src is not None else source(), deployer or key("deployer"), recorder)
+    if bco is not None:
+        c.bco = bco
+    r = c.deploy()
+    assert r and r["ok"], f"deploy failed: {r and r['error']}"
+    c.get_methods()
+    return Bridge(c)

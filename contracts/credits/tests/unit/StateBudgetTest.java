@@ -183,6 +183,13 @@ final class StateBudgetTest {
             live[i].founderKey = live[i].evmSigner;
             live[i].orphanTimes = new long[] {T0, T0 + 1, T0 + 2, T0 + 3};
             live[i].appealHash = "0x" + "e".repeat(64);
+            // Task 11: the reserve part of a slashed record, on every live record (an over-estimate: a
+            // slashed record holds no vote data and no bond, the reserve lives as long as the record)
+            live[i].reserveCs = new BigDecimal("99999999.999999");
+            live[i].proverShare = new BigDecimal("9999999.999999");
+            live[i].prover = wallet(14, i);
+            live[i].slashedAt = T0 + i;
+            live[i].proverProposal = true;
         }
         reg.recordSignerSet(T0);
         for (int k = 0; k < rotations; k++) {
@@ -195,6 +202,7 @@ final class StateBudgetTest {
             System.arraycopy(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(i)), 0, older, 32 * i, 32);
         }
         reg.olderSetHashes = older;
+        reg.slashReserveCs = new BigDecimal("6399999999.999936");
         for (int i = 0; i < CsUsdcBridge.MAX_APPLIED; i++) {   // the open applications with full vote data (Task 10)
             CsUsdcBridge.Relayer r = live[live.length - 1 - i];
             r.status = CsUsdcBridge.RS_APPLIED;
@@ -337,7 +345,7 @@ final class StateBudgetTest {
         String regName = "Registry (64 relayers, " + CsUsdcBridge.MAX_SIGNER_HISTORY + " keys, "
                 + (CsUsdcBridge.MAX_SIGNER_HISTORY - CsUsdcBridge.MAX_RELAYERS - CsUsdcBridge.MAX_SIGNER_SETS + 1)
                 + " nonce floors, 64 sets of 64, " + CsUsdcBridge.MAX_OLD_SET_HASHES + " old set hashes, "
-                + CsUsdcBridge.MAX_APPLIED + " applications with vote data)";
+                + CsUsdcBridge.MAX_APPLIED + " applications with vote data, 64 slash reserves)";
         String wdName = "Withdrawals (" + (2 * CsUsdcBridge.WITHDRAWAL_BUCKET - 1) + " records, "
                 + (CsUsdcBridge.ROOT_FOLD - 1) + " bucket roots, " + CsUsdcBridge.MAX_ROOT_FOLDS + " fold roots)";
         String mintName = "Mints (" + CsUsdcBridge.MINT_WINDOW + " pending x 3 hashes, " + CsUsdcBridge.MAX_MINT_RECORDS

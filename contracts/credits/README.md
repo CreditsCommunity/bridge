@@ -83,7 +83,7 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Structure | Bytes |
 |---|---:|
 | Ledger: 20,000 balances (800,027) + 512 allowances (37,403) | 837,852 |
-| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 42,826 (8 of them applications with a full vote bitmap), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 235,348 |
+| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 52,813 (8 of them applications with a full vote bitmap, all 64 with the slash-reserve fields of Task 11), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 245,412 |
 | Attest (the `voters` tallies: 2 days × 1,024 voters, 16 chunks) | 118,496 |
 | Voters: 1,024 voters × 49 bytes (Task 10) | 50,251 |
 | Mints: pending 45,217, records 45,217, recentMintAt 4,123, conflicts 2,770 | 97,117 |
@@ -92,9 +92,9 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Trust: 1,024 wallets | 36,982 |
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Life, Params, PauseState, Rewards | 3,574 |
-| **Total** (budget 1,638,400) | **1,566,854** |
+| **Total** (budget 1,638,400) | **1,576,918** |
 
-A balance costs 40 bytes; 71,546 bytes are left (≈ 1,780 balances, or later state).
+A balance costs 40 bytes; 61,482 bytes are left (≈ 1,530 balances, or later state).
 
 **Liveness margins.** `MINT_WINDOW` 256: approvals are accepted for ids below `mintedBelow` + 256,
 so one deposit that never mints holds back the ones 256 ids later (deposits are minted within
@@ -247,6 +247,7 @@ the order shown; amounts are strings.
 | `getVoter(wallet)` | `{"slot","wallet","registeredAt","eligible","lastPositiveDay"}` (`eligible` 1, 0 or -1 = unknown, the last accepted `voters` value; `lastPositiveDay` the UTC day of the last accepted positive value, -1 = none), or `""` when not registered; a malformed address throws `address` |
 | `getVoters(from, count)` | `[{"slot","wallet","registeredAt","eligible"}]`: the registered voters with slot ≥ `from`, by slot, at most `count` (≤ 100); the list the relayers attest (Decision 26) |
 | `getApplication(id)` | `{"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
+| `getReserve(relayerId)` | `{"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}`: the slash reserve of a slashed relayer whose record is kept (`appealHash` `""` = no appeal; `proverProposal` the automatic pay-prover proposal was created), or `""` |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
@@ -296,7 +297,7 @@ the order shown; amounts are strings.
   of now (`Active`, or `Inactive` for divergence alone for less than 7 days) against `T` of the member
   count, which is what the next recorded set holds. It is used for the H4 cap rule only (the link, and
   the cap proposals of Task 16); `N` and `T` of mints, attestations and digests count `Active` relayers.
-- `proveFalseSignature` is closed (`state`) until the link; Task 11 implements it.
+- `proveFalseSignature` is closed (`state`) until the link (see "Slashing by proof").
 
 ## Community voters and admission after activation (Task 10; §5.4, §8.5, D18, D19)
 
@@ -485,6 +486,57 @@ attestation payload including a participation chunk, digest) records nothing new
 re-evaluated against the `T` of now, so the hash is accepted (and the differing submitters marked);
 a different hash is still `limit`. The repeat counts once for participation. No new data enters, so
 it opens no churn. (A later differing digest is not kept, so its repeat is `limit`.)
+
+## Slashing by proof, slash reserve, appeal (Task 11; §8.8, D4, Decisions 11, 13, 14)
+
+`proveFalseSignature(id, kind, to, amount, creditsTo, fallback, sigHex, merklePath)` returns the
+slashed relayer's id. Open in every state once linked (C1): Normal, paused, full pause, blocked.
+
+1. The signed data is hashed as `hashStruct(Claim)` for every claim the vault's `_validateClaim`
+   accepts: kind 0 (`creditsTo`, `fallback` `""`) or 1 (other kinds `proof`), a positive amount with
+   at most 6 decimals up to a uint256 of 10⁻⁶ units (`amount`), checked addresses (`address`). The
+   digest uses the vault domain of the link; `sigHex` must recover a signer (`proof` for an invalid
+   or high-`s` signature or `v` ∉ {27, 28}).
+2. The signer is a key of `signerHistory`, current or rotated (M1), whose record is kept and still
+   holds a bond: `bondCs > 0`, not `Exited`, `Slashed` or `Cancelled` (so an `Applied`, `Active`,
+   `Inactive`, `Exiting` or `Rejected`-with-bond record); otherwise `proof`.
+3. The prover (caller) is neither the relayer's node wallet nor its `csReturn` (`proof`). The
+   relayer's `evmWallet` and `evmSigner` are Polygon keys and name no Credits wallet, so nothing
+   more can be checked: a relayer proving its own signature from another wallet loses the whole
+   bond and can at most get the 10 % share back, and only by a two-thirds vote.
+4. The signature is false (`Proof.isFalse`; otherwise `proof`) when:
+   - `id ≥ nextWithdrawalId + 64` (unsigned, as the vault's `uint64`); ids in `[next, next + 64)` are
+     not provable;
+   - `id` is kept in full, its hash differs and `now − record.time ≥ proofDepth × 2,000 ms`
+     (`proofDepth` = max(100, 10 × `creditsConfirmations`) blocks of `getState`: 100 blocks = 200 s
+     now); `merklePath` must be `""`;
+   - `id` is compacted and `merklePath` proves a different true leaf. **Format** (Decision 13 with
+     the D24 folds): `0x` + hex of `trueLeaf(32) ‖ log2(WITHDRAWAL_BUCKET) siblings` (8 at 256,
+     bottom first, index `id mod WITHDRAWAL_BUCKET`), verified against `getWithdrawalRoot(bucket)`
+     while the bucket's fold is open; once folded (`getWithdrawalRoot` `""`), followed by 10 more
+     siblings (index `bucket mod 1,024`) and verified against `getWithdrawalFoldRoot(bucket / 1,024)`
+     (one path of 18 siblings at index `id mod 262,144`). The length must be the one of the bucket's
+     case. A compacted record has no time rule.
+
+   A correct signature is never provable: its id is below `nextWithdrawalId`, its hash is the kept
+   record's, and for a compacted id the fixed-length path binds the leaf at that index to the stored
+   root (a different verifying leaf needs a keccak collision), whatever path a prover sends.
+5. **Slash**: status `Slashed` (out of every mask and of the signer set; the slot stays held until
+   the record is compacted, so mint, attestation and digest records are not cleared); the whole
+   `bondCs` goes to the slash reserve (`getAccounts` `reserve`, part of `csLiabilities`), 10 % of it
+   (rounded down) earmarked for the prover; an application's vote data is dropped. A new signer set
+   is recorded when one of at least 2 members can be (Decision 14); otherwise the last set stays
+   current and the relayer's `exitNonce` is the first later set.
+
+The reserve part of a record (`reserveCs`, `proverShare`, `prover`, `slashedAt`, `appealHash`,
+`proverProposal`; `getReserve`) lives on the relayer record, so it is bounded by the records and is
+compacted with them (§5.1); `Registry.slashReserveCs` is the total. Nothing is paid now: any use
+needs a two-thirds vote (Task 16), and every CS credit it makes must check a free claim slot first.
+
+`appeal(evidenceHash)` (caller's record `Slashed`, every state after the link): `0x` + 64 hex, not
+zero (`mismatch`), before `slashedAt + 30 days` (`time`), once (`state`). The slash stays in force.
+`updateStatus(id)` of a relayer slashed 30 days ago without an appeal calls the Task 16 stub
+`Gov.autoProverProposal(id)` once (N10; `proverProposal` true).
 
 ## Mint approvals: the relayer rule
 

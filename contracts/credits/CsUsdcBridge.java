@@ -62,7 +62,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_APPLY_RELAYER = 11, M_CANCEL_APPLICATION = 12, M_SET_SIGNATURE_URL = 13, M_SET_RELAYER_RETURN = 14,
             M_ROTATE_SIGNER = 15, M_ATTEST = 16, M_ACTIVATE_BOOTSTRAP = 17, M_LEAVE = 18, M_WITHDRAW_BOND = 19,
             M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22, M_REGISTER_VOTER = 23,
-            M_VOTE_APPLICATION = 24, M_ACTIVATE = 25;
+            M_VOTE_APPLICATION = 24, M_ACTIVATE = 25, M_APPEAL = 26;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -125,6 +125,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final BigDecimal MAX_CAP = new BigDecimal("1000000.000000");     // §11 MAX_CAP, the vault's too
     static final BigDecimal FOUNDER_CAP = new BigDecimal("20000.000000");   // cap while founders reach T (H4)
     static final long CREDITS_CONFIRMATIONS = 10L; // §11 initial creditsConfirmations (Task 16 makes it governable)
+    static final long PROOF_MARGIN = 64L;          // ids ≥ nextWithdrawalId + 64 are false at once (§8.8, M2)
+    static final long PROOF_BLOCK_MS = 2000L;      // proofDepth blocks counted as 2,000 ms each (Decision 11)
+    static final long APPEAL_MS = 30L * 24 * 3600 * 1000;           // appeal window after a slash (D4)
+    static final BigDecimal PROVER_SHARE = new BigDecimal("0.10");  // of the slashed bond, earmarked (§8.8)
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -808,11 +812,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * given. Kind 1: creditsTo 32 non-zero bytes, fallback a checked Polygon address.
          */
         static byte[] hashClaim(long id, int kind, String to, BigDecimal amount, byte[] creditsTo32, String fallback) {
+            return hashClaimUnits(id, kind, to, Amt.units(amount), creditsTo32, fallback);
+        }
+
+        /** hashClaim with the amount as a uint256 of 10^-6 units (Proof: any amount the vault accepts). */
+        static byte[] hashClaimUnits(long id, int kind, String to, BigInteger units, byte[] creditsTo32,
+                                     String fallback) {
             if (kind != KIND_EVM && kind != KIND_MIGRATION) {
                 throw err("amount", "claim kind " + kind);
             }
             byte[] toW = addr(Addr.evm20(to));
-            byte[] amountW = uint(Amt.units(amount));
+            byte[] amountW = uint(units);
             byte[] credW = new byte[32];
             byte[] fbW = new byte[32];
             if (kind == KIND_MIGRATION) {
@@ -2386,6 +2396,35 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return i < 0 || bucket >= buckets() ? null : Recs.slice(roots, 32 * (int) i, 32);
         }
 
+        /**
+         * The true leaf (claim hash) of a compacted id, proven by merklePath (Decision 13 adapted to
+         * D24): 0x + hex of trueLeaf(32) ‖ DEPTH siblings (bottom first, index id mod BUCKET) for a
+         * bucket whose fold is open, verified against its bucket root; for a folded bucket followed
+         * by FOLD_DEPTH siblings (index bucket mod ROOT_FOLD), verified against the fold root, i.e.
+         * one path of DEPTH + FOLD_DEPTH siblings at index id mod (BUCKET x ROOT_FOLD). The length
+         * must be exactly the one of the bucket's case. Anything that does not verify: `proof`.
+         */
+        byte[] provenLeaf(long id, String merklePath) {
+            if (id < 0 || id >= firstKept) {
+                throw err("proof", "withdrawal " + id + " is not compacted");
+            }
+            long bucket = id / BUCKET;
+            boolean folded = bucket < (long) folds() * ROOT_FOLD;
+            int depth = DEPTH + (folded ? FOLD_DEPTH : 0);
+            byte[] p = Hex.bytes(merklePath, 32 * (1 + depth), "proof");
+            byte[][] siblings = new byte[depth][];
+            for (int d = 0; d < depth; d++) {
+                siblings[d] = Arrays.copyOfRange(p, 32 * (1 + d), 32 * (2 + d));
+            }
+            byte[] leaf = Arrays.copyOf(p, 32);
+            byte[] top = folded ? foldRoot(bucket / ROOT_FOLD) : root(bucket);
+            long index = folded ? id % ((long) BUCKET * ROOT_FOLD) : id % BUCKET;
+            if (top == null || !Merkle.verify(leaf, (int) index, siblings, top)) {
+                throw err("proof", "merklePath does not verify for withdrawal " + id);
+            }
+            return leaf;
+        }
+
         /** Up to min(count, MAX_LIST) kept records from id on; compacted ids are skipped. */
         java.util.List<WRecord> from(long id, int count) {
             java.util.List<WRecord> out = new java.util.ArrayList<>();
@@ -2557,7 +2596,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         String version;             // last version used
         String firstVersion;        // version declared in applyRelayer (Decision 15)
         long slashedAt;
-        String appealHash;
+        String appealHash;          // the appeal evidence hash, 0x + 64 hex (D4); null = none
+        BigDecimal reserveCs;       // its slashed bond still in the slash reserve (null = never slashed; §8.8)
+        BigDecimal proverShare;     // of reserveCs, earmarked for the prover (10 %, paid by a 2/3 vote)
+        String prover;              // the wallet that proved the false signature
+        boolean proverProposal;     // the automatic pay-prover proposal was created (N10; Gov, Task 16)
         int slot = -1;              // 0-63 while it holds one (Decision 8)
         long pausesMs;              // Σ of the pauses it started
         long lastPauseAt;
@@ -2683,6 +2726,26 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /**
+     * The slash reserve of one slashed relayer (§5.1 reserveByRelayer, D4): a view of its record.
+     */
+    static final class Reserve {
+        long relayerId;
+        BigDecimal amount;          // CS of its bond in the reserve
+        BigDecimal proverShare;     // earmarked for the prover
+        String prover;
+        long slashedAt;
+        String appealHash;          // null = no appeal
+        boolean proverProposal;
+
+        /** getReserve: {"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}. */
+        String json() {
+            return Json.obj().put("relayerId", relayerId).put("amount", amount).put("proverShare", proverShare)
+                    .put("prover", prover).put("slashedAt", slashedAt).put("appealHash", appealHash == null ? "" : appealHash)
+                    .put("proverProposal", proverProposal).end();
+        }
+    }
+
+    /**
      * A recorded signer set as stored (D24): its members are 2-byte indexes into the Registry
      * member pool (signer ‖ node wallet ‖ Polygon wallet), in signer order.
      */
@@ -2742,6 +2805,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         byte[] olderSetHashes = Recs.EMPTY;
         long olderFirst;
         long nextId;
+        /** Confiscated CS in all (§8.8, D4): used only by a two-thirds vote (Task 16). */
+        BigDecimal slashReserveCs = Amt.ZERO;
 
         // ---- signer history and nonce floors (packed) ------------------------------------------
 
@@ -3288,6 +3353,74 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             return founders >= threshold(members);
+        }
+
+        /**
+         * The slash of §8.8 step 4 on the record (the caller then syncs the signer set, Decision 14):
+         * status Slashed (out of the set and of every mask; the slot stays held until the record is
+         * compacted, so nothing is cleared), the whole bond to the slash reserve, 10 % of it
+         * (rounded down) earmarked for the prover. An application's vote data is dropped. The
+         * reserve part of the record (reserveByRelayer of §5.1) lives as long as the record.
+         */
+        void slash(Relayer r, String prover, long now) {
+            if (r.bondCs == null || r.bondCs.signum() <= 0 || r.status == RS_SLASHED || r.status == RS_EXITED
+                    || r.status == RS_CANCELLED) {
+                throw err("proof", "relayer " + r.id + " holds no bond");
+            }
+            BigDecimal bond = r.bondCs;
+            r.reserveCs = bond;
+            r.proverShare = bond.multiply(PROVER_SHARE).setScale(6, RoundingMode.DOWN);
+            r.prover = prover;
+            r.slashedAt = now;
+            r.bondCs = Amt.ZERO;
+            if (r.status == RS_APPLIED) {
+                Voters.dropVotes(r);
+            }
+            r.status = RS_SLASHED;
+            slashReserveCs = slashReserveCs.add(bond);
+        }
+
+        /** The reserve of a slashed relayer whose record is kept, or null. */
+        Reserve reserve(long relayerId) {
+            Relayer r = relayers.get(relayerId);
+            if (r == null || r.reserveCs == null) {
+                return null;
+            }
+            Reserve v = new Reserve();
+            v.relayerId = r.id;
+            v.amount = r.reserveCs;
+            v.proverShare = r.proverShare;
+            v.prover = r.prover;
+            v.slashedAt = r.slashedAt;
+            v.appealHash = r.appealHash;
+            v.proverProposal = r.proverProposal;
+            return v;
+        }
+
+        /**
+         * appeal (D4): the record is Slashed (`state`), evidenceHash is 0x + 64 hex, not zero
+         * (`mismatch`), once (`state`), before slashedAt + 30 days (`time`).
+         */
+        void appeal(Relayer r, String evidenceHash, long now) {
+            if (r.status != RS_SLASHED) {
+                throw err("state", "status " + Relayer.STATUS[r.status] + ": only a slashed relayer appeals");
+            }
+            if (Addr.isZero(Hex.bytes(evidenceHash, 32, "mismatch"))) {
+                throw err("mismatch", "a zero evidence hash");
+            }
+            if (r.appealHash != null) {
+                throw err("state", "appealed already");
+            }
+            if (now >= r.slashedAt + APPEAL_MS) {
+                throw err("time", "an appeal is made within 30 days of the slash");
+            }
+            r.appealHash = evidenceHash;
+        }
+
+        /** True when the automatic pay-prover proposal is due (N10): 30 days after the slash, no appeal, once. */
+        boolean dueProverProposal(Relayer r, long now) {
+            return r.status == RS_SLASHED && r.reserveCs != null && r.appealHash == null && !r.proverProposal
+                    && now >= r.slashedAt + APPEAL_MS;
         }
 
         BigDecimal sumBonds() {
@@ -5059,6 +5192,128 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Proofs: slashing by proof of a false withdrawal signature (§8.8, Decisions 11, 13; D4)
+    // =============================================================================================
+
+    /**
+     * Pure rules of proveFalseSignature. A signature over Claim data is false when no withdrawal
+     * the contract recorded or may still record has that hash:
+     * <ol>
+     * <li>id ≥ nextWithdrawalId + PROOF_MARGIN (unsigned: the vault's uint64), M2;</li>
+     * <li>a kept record whose hash differs, once now − record.time ≥ proofDepthMs (Decision 11);</li>
+     * <li>a compacted id whose true leaf, proven by merklePath to the stored root, differs
+     * (Decision 13 with the D24 folds; Withdrawals.provenLeaf).</li>
+     * </ol>
+     * A correct signature is never provable: its hash is the record's (rule 2) or the leaf the
+     * root commits to at that index (rule 3, a path of fixed length: a different verifying leaf
+     * needs a keccak collision), and its id is below nextWithdrawalId (rule 1).
+     */
+    static final class Proof {
+        private Proof() {
+        }
+
+        /** proofDepth (blocks) = max(100, 10 x creditsConfirmations), §8.8 F12. */
+        static long depthBlocks(long creditsConfirmations) {
+            return Math.max(100L, 10L * creditsConfirmations);
+        }
+
+        /** proofDepth as time (Decision 11): blocks x 2,000 ms. */
+        static long depthMs(long creditsConfirmations) {
+            return depthBlocks(creditsConfirmations) * PROOF_BLOCK_MS;
+        }
+
+        /**
+         * hashStruct(Claim) of the signed data, for every claim the vault's _validateClaim accepts:
+         * kind 0 (creditsTo and fallback "", `address` otherwise) or 1 (`proof` for any other kind);
+         * amount positive with at most 6 decimals, any uint256 of 10^-6 units (`amount`).
+         */
+        static byte[] claimHash(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback) {
+            if (kind != Eip712.KIND_EVM && kind != Eip712.KIND_MIGRATION) {
+                throw err("proof", "claim kind " + kind + ": the vault refuses it");
+            }
+            if (amount == null || amount.signum() <= 0
+                    || (amount.scale() > 6 && amount.stripTrailingZeros().scale() > 6)) {
+                throw err("amount", "a claim amount is positive with at most 6 decimals");
+            }
+            BigInteger units = amount.setScale(6, RoundingMode.UNNECESSARY).unscaledValue();
+            if (units.bitLength() > 256) {
+                throw err("amount", "not a uint256");
+            }
+            if (kind == Eip712.KIND_EVM) {
+                if (!"".equals(creditsTo) || !"".equals(fallback)) {
+                    throw err("address", "creditsTo and fallback of a kind-0 claim are empty");
+                }
+                return Eip712.hashClaimUnits(id, kind, to, units, null, null);
+            }
+            return Eip712.hashClaimUnits(id, kind, to, units, Addr.credits(creditsTo), fallback);
+        }
+
+        /** The signer of digest (0x + 40 hex); a malformed, invalid or high-s signature, or v ∉ {27, 28}: `proof`. */
+        static String signer(byte[] digest, String sigHex) {
+            String s = Secp.recoverAddress(digest, Hex.bytes(sigHex, 65, "proof"));
+            if (s == null || s.isEmpty()) {
+                throw err("proof", "no signer recovered (invalid or high-s signature)");
+            }
+            return s;
+        }
+
+        /**
+         * The relayer whose signer key (current or rotated, M1) this is, while it holds a bond:
+         * bondCs > 0 and not Exited, Slashed or Cancelled (any record not yet compacted: Applied,
+         * Active, Inactive, Exiting, Rejected). Otherwise `proof`.
+         */
+        static Relayer slashable(Registry reg, String signer) {
+            SignerUse use = reg.signerUse(signer);
+            Relayer r = use == null ? null : reg.byId(use.relayerId);
+            if (r == null) {
+                throw err("proof", "signer " + signer + " belongs to no relayer record");
+            }
+            if (r.bondCs == null || r.bondCs.signum() <= 0 || r.status == RS_EXITED || r.status == RS_SLASHED
+                    || r.status == RS_CANCELLED) {
+                throw err("proof", "relayer " + r.id + " holds no bond");
+            }
+            return r;
+        }
+
+        /**
+         * The three rules (class comment). merklePath is "" unless id is compacted (`proof`
+         * otherwise); a compacted id needs a verifying path (`proof`). False = not shown false.
+         */
+        static boolean isFalse(long id, byte[] signedHash, Withdrawals w, long now, long proofDepthMs,
+                               String merklePath) {
+            long next = w.next();
+            if (Long.compareUnsigned(id, next + PROOF_MARGIN) >= 0) {
+                return true;
+            }
+            if (id >= next) {
+                return false;               // inside the margin: not provable
+            }
+            if (id >= w.firstKept()) {
+                if (merklePath != null && !merklePath.isEmpty()) {
+                    throw err("proof", "merklePath is given only for a compacted withdrawal");
+                }
+                WRecord r = w.get(id);
+                return !Arrays.equals(r.hash, signedHash) && now - r.time >= proofDepthMs;
+            }
+            return !Arrays.equals(w.provenLeaf(id, merklePath), signedHash);
+        }
+    }
+
+    /** Governance (Task 16). */
+    static final class Gov {
+        private Gov() {
+        }
+
+        /**
+         * Stub (Task 11): the automatic "pay prover" proposal (§8.8 D4 step 3, N10) for a relayer
+         * slashed 30 days ago without an appeal; Task 16 creates the proposal here. The record's
+         * proverProposal flag says it was called.
+         */
+        static void autoProverProposal(long relayerId) {
+        }
+    }
+
+    // =============================================================================================
     // Rewards (the fund only; Task 15 completes it)
     // =============================================================================================
 
@@ -5594,6 +5849,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case M_WITHDRAW_BOND:           // not paused (C1); every state: a founder that left in AwaitingVault
                     return ALL & ~(C_PAUSED | C_FULL);  // withdraws in Bootstrap too (N7); branches in the method
                 case M_PROVE_FALSE:             // every state once the link is set (C1): no vault before
+                case M_APPEAL:                  // §5.12: Normal, paused, blocked (a Slashed record exists only then)
                     return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 default:
                     return 0;
@@ -6747,6 +7003,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (r == null) {
             throw err("state", "unknown relayer " + relayerId);
         }
+        if (registry.dueProverProposal(r, now)) {   // N10: 30 days after a slash without an appeal
+            r.proverProposal = true;
+            Gov.autoProverProposal(r.id);
+        }
         refresh(r, now);
         settleStatuses(0L, now);
         return Relayer.STATUS[r.status];
@@ -6798,13 +7058,50 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /**
-     * proveFalseSignature (§8.8): open in every state once the link is set (C1: before it no vault
-     * exists and no claim can be signed). Task 11 implements the proof.
+     * proveFalseSignature(id, kind, to, amount, creditsTo, fallback, sigHex, merklePath) (§8.8), by
+     * anyone, in every state once the link is set (C1), also paused or blocked. sigHex signs the
+     * EIP-712 digest of Claim in the vault's domain (link); the recovered key (current or rotated,
+     * M1) must belong to a relayer that still holds a bond (Proof.slashable); the prover (the
+     * caller) is neither its node wallet nor its csReturn; Proof.isFalse must hold. Every refusal
+     * is `proof` (malformed claim fields: `address`, `amount`). Then slash; returns the relayer id.
      */
-    public void proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback,
+    public long proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback,
                                     String sigHex, String merklePath) {
-        begin(M_PROVE_FALSE);
-        throw err("state", "proofs are not implemented yet (Task 11)");
+        long now = begin(M_PROVE_FALSE);
+        byte[] signed = Proof.claimHash(id, kind, to, amount, creditsTo, fallback);
+        String signer = Proof.signer(Eip712.digest(life.link.domain, signed), sigHex);
+        Relayer r = Proof.slashable(registry, signer);
+        if (initiator.equals(r.nodeWallet) || initiator.equals(r.csReturn)) {
+            throw err("proof", "the prover is the slashed relayer's node wallet or csReturn");
+        }
+        if (!Proof.isFalse(id, signed, withdrawals, now, Proof.depthMs(CREDITS_CONFIRMATIONS), merklePath)) {
+            throw err("proof", "the signed claim " + id + " is not shown false (a recorded claim, inside the margin of "
+                    + PROOF_MARGIN + " ids, or a recent record younger than proofDepth)");
+        }
+        slash(r, initiator, now);
+        return r.id;
+    }
+
+    /**
+     * The slash (§8.8 step 4): Registry.slash (status Slashed, bond to the reserve, 10 % earmarked
+     * for the prover), then a new signer set without the relayer when one of at least 2 members can
+     * be recorded (Decision 14: otherwise the last set stays current and the relayer gets the first
+     * later set as exitNonce). Mint, attestation and digest records of its slot stay (they count
+     * only with the active mask) until the slot is reused.
+     */
+    private void slash(Relayer r, String prover, long now) {
+        registry.slash(r, prover, now);
+        registry.syncSignerSet(now);
+    }
+
+    /**
+     * appeal(evidenceHash) (§5.4, D4): the caller's record is Slashed, within 30 days of the slash,
+     * once; records the hash of the published evidence. The slash stays in force; only a
+     * two-thirds vote can return the bond (Task 16).
+     */
+    public void appeal(String evidenceHash) {
+        long now = begin(M_APPEAL);
+        registry.appeal(callerRecord(), evidenceHash, now);
     }
 
     // ---- Getters for relayers and tests ----------------------------------------------------------
@@ -6830,7 +7127,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("totalSupply", ledger.totalSupply).put("n", n).put("t", Registry.threshold(n))
                 .put("u", Registry.unpauseThreshold(n)).put("delayThreshold", DELAY_THRESHOLD)
                 .put("creditsConfirmations", CREDITS_CONFIRMATIONS)
-                .put("proofDepth", Math.max(100L, 10L * CREDITS_CONFIRMATIONS))
+                .put("proofDepth", Proof.depthBlocks(CREDITS_CONFIRMATIONS))
                 .put("signerNonce", registry.currentNonce()).put("lastSlot", 0L).put("epochIndex", 0L)
                 .put("epochStart", 0L).put("epochCloseDue", false)
                 .raw("link", life.link == null ? "null" : life.link.json())
@@ -6864,6 +7161,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     .put("retiresAt", e.getValue() == Long.MAX_VALUE ? -1L : e.getValue()).end());
         }
         return sb.append(']').toString();
+    }
+
+    /**
+     * The slash reserve of a slashed relayer whose record is kept: {"relayerId","amount",
+     * "proverShare","prover","slashedAt","appealHash","proverProposal"} (appealHash "" = none), or "".
+     */
+    @Getter
+    public String getReserve(long relayerId) {
+        Reserve v = registry.reserve(relayerId);
+        return v == null ? "" : v.json();
     }
 
     /** A withdrawal record (Decision 26), or "" if compacted or not yet used. */
@@ -7189,10 +7496,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("asksEscrow", Amt.ZERO)
                 .put("bonds", registry.sumBonds())
                 .put("bondDeposits", csBook.sumBondDeposits())
-                .put("reserve", Amt.ZERO)
+                .put("reserve", registry.slashReserveCs)
                 .put("dust", csBook.dust.setScale(6, RoundingMode.DOWN))
                 .put("csLiabilities", csBook.sumClaimable().setScale(6, RoundingMode.DOWN).add(registry.sumBonds())
-                        .add(csBook.sumBondDeposits()).add(csBook.dust.setScale(6, RoundingMode.DOWN)))
+                        .add(csBook.sumBondDeposits()).add(registry.slashReserveCs)
+                        .add(csBook.dust.setScale(6, RoundingMode.DOWN)))
                 .end();
     }
 }

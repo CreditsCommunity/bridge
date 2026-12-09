@@ -26,6 +26,14 @@ contract GenVectorsTest is Test {
         );
     }
 
+    function test_GenVectors_committedFileMatchesBuild() public view {
+        assertEq(
+            keccak256(bytes(vm.readFile("../../testvectors/eip712.json"))),
+            keccak256(bytes(gen.build())),
+            "testvectors/eip712.json is stale: run forge script script/GenVectors.s.sol"
+        );
+    }
+
     function test_GenVectors_has18Vectors() public view {
         string memory j = gen.build();
         assertEq(abi.decode(vm.parseJson(j, ".vectors[*].digest"), (bytes32[])).length, 18);
@@ -58,9 +66,12 @@ contract GenVectorsTest is Test {
                     assertEq(uint8(err), uint8(ECDSA.RecoverError.InvalidSignatureS));
                 }
             }
-            // sorted by signer address
-            for (uint256 k = 1; k < 3; k++) {
-                assertLt(uint160(signers[k - 1]), uint160(signers[k]));
+            // valid entries are sorted by signer address (the high-s twin is not part of the order)
+            address prev;
+            for (uint256 k = 0; k < sigs.length; k++) {
+                if (!valid[k]) continue;
+                assertLt(uint160(prev), uint160(signers[k]));
+                prev = signers[k];
             }
         }
         assertEq(validCount, n * 3);

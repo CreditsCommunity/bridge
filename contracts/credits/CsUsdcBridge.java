@@ -85,6 +85,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_HOLDERS = (int) HOLDER_CAP;
     static final int MAX_ORDERS = (int) ORDER_CAP;
     static final int MAX_BOOK_RECORDS = (int) BOOK_RECORD_CAP;
+    static final int MAX_SIDE_ORDERS = MAX_ORDERS / 2;     // open asks ≤ 1,000 and open bids ≤ 1,000: a full side never blocks the other
     static final int MAX_ORDERS_PER_WALLET = 20;   // orders per wallet (§5.1, §11)
     static final int MAX_FILLS = 50;               // fills per call (§5.9, §5.11)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
@@ -5426,10 +5427,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * remainder is refunded (Fill.refund) and the record stays, with remaining 0, until its CS are
      * collected.
      *
-     * Limits (fix round 1): MAX_ORDERS counts the OPEN orders (asks and bids with something left to
-     * spend); closed bids do not count. All records (open and closed) are at most MAX_BOOK_RECORDS,
-     * and a wallet has at most MAX_ORDERS_PER_WALLET records. When the open book is full, a new order
-     * strictly better priced than the worst open order of its side evicts it (worst price, then the
+     * Limits (fix round 1): at most MAX_SIDE_ORDERS open asks and MAX_SIDE_ORDERS open bids (bids
+     * with something left to spend; MAX_ORDERS in all), so a full side never blocks the other;
+     * closed bids do not count. All records (open and closed) are at most MAX_BOOK_RECORDS, and a
+     * wallet has at most MAX_ORDERS_PER_WALLET records. When a side is full, a new order strictly
+     * better priced than the worst open order of its side evicts it (worst price, then the
      * newest id): an evicted bid's remainder is refunded (its filled CS stay as a closed bid), an
      * evicted ask's CS go to its owner's csClaimable only if a claim slot is free (else `limit`).
      * When the records are at their bound, the oldest closed bid whose owner has a claim slot gives
@@ -5596,12 +5598,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             Placed p = new Placed();
             int w = -1;
             boolean removes = false;
-            if (orderCount() >= MAX_ORDERS) {
+            if ((ask ? asks.length / ASK : openBids()) >= MAX_SIDE_ORDERS) {
                 w = worstOpen(ask);
                 long wp = w < 0 ? 0L : priceAt(ask ? asks : bids, w * (ask ? ASK : BID), ask);
                 if (w < 0 || (ask ? pu >= wp : pu <= wp)) {
-                    throw err("limit", "at most " + MAX_ORDERS + " open orders, and the price is not better than"
-                            + " the worst " + (ask ? "ask" : "bid"));
+                    throw err("limit", "at most " + MAX_SIDE_ORDERS + " open " + (ask ? "asks" : "bids")
+                            + ", and the price is not better than the worst one");
                 }
                 Order o = order(ask, w);
                 if (ask && !canCredit(claims, o.owner)) {

@@ -306,30 +306,32 @@ def test_holder_bound_through_the_book(deploy_variant, clock, alice, bob, carol,
 
 
 def test_full_book_evicts_worst(deploy_variant, clock, alice, bob, carol, dave):
-    """Fix round 1, ORDER_CAP = 3, BOOK_RECORD_CAP = 4: a strictly better order evicts the worst
-    open order of its side (bid: remainder refunded; ask: CS to the owner's claim); closed bids are
-    off the open cap, and at the record bound the oldest closed bid's CS go to its owner's claim."""
-    t = variant_normal(deploy_variant, clock, {"ORDER_CAP": "3L", "BOOK_RECORD_CAP": "4L"})
+    """Fix round 1, ORDER_CAP = 4 (2 open asks and 2 open bids), BOOK_RECORD_CAP = 5: a full side
+    never blocks the other; a strictly better order evicts the worst open order of its side (bid:
+    remainder refunded; ask: CS to the owner's claim); closed bids are off the open caps, and at the
+    record bound the oldest closed bid's CS go to its owner's claim."""
+    t = variant_normal(deploy_variant, clock, {"ORDER_CAP": "4L", "BOOK_RECORD_CAP": "5L"})
     mint(t, 0, alice, "20.05")
     mint(t, 1, bob, "20.05")
     assert int(t.ok(alice, "placeBid", D("1"), D("0.01"))) == 1
-    assert int(t.ok(alice, "placeBid", D("1"), D("0.02"))) == 2
-    assert t.pay(carol, "10", "ask|0.05")["ret"] == "ask 3"
+    assert int(t.ok(alice, "placeBid", D("1"), D("0.02"))) == 2     # the bid side is full
+    assert t.pay(carol, "10", "ask|0.05")["ret"] == "ask 3"          # ... and asks are still open
+    assert t.pay(carol, "10", "ask|0.06")["ret"] == "ask 4"          # the ask side is full
     t.fails(alice, "placeBid", D("1"), D("0.01"), prefix="limit")   # not better than the worst bid
-    assert int(t.ok(bob, "placeBid", D("1"), D("0.015"))) == 4      # evicts bid 1: 1 csUSDC back to Alice
+    assert int(t.ok(bob, "placeBid", D("1"), D("0.015"))) == 5      # evicts bid 1: 1 csUSDC back to Alice
     assert t.get("getOrder", L(1)) == "" and bal(t, alice) == Decimal("19")
-    t.pay_fails(dave, "10", "ask|0.05", "limit")
-    assert t.pay(dave, "10", "ask|0.04")["ret"] == "ask 5"          # evicts ask 3: Carol's CS to her claim
-    assert claimable(t, carol) == 10 and t.get("getOrder", L(3)) == ""
+    t.pay_fails(dave, "10", "ask|0.06", "limit")
+    assert t.pay(dave, "10", "ask|0.04")["ret"] == "ask 6"          # evicts ask 4: Carol's CS to her claim
+    assert claimable(t, carol) == 10 and t.get("getOrder", L(4)) == ""
     assert t.pay(bob, "50", "sell|0")["ret"] == "sold 50.000000 for 0.999000"   # closes bid 2 (off the cap)
     assert t.getj("getOrder", L(2))["remaining"] == "0.000000"
-    assert int(t.ok(bob, "placeBid", D("1"), D("0.001"))) == 6      # open 3, records 4
-    r = t.pay(bob, "2000", "sell|0.001")                           # closes bids 4 (self-fill) and 6
+    assert int(t.ok(bob, "placeBid", D("1"), D("0.001"))) == 7      # records 5
+    r = t.pay(bob, "2000", "sell|0.001")                           # closes bids 5 (self-fill) and 7
     assert r["ret"] == "sold 1066.666666 for 1.998000", r
-    assert t.getj("getOrder", L(4))["remaining"] == "0.000000"
-    assert t.getj("getOrder", L(6))["remaining"] == "0.000000"
+    assert t.getj("getOrder", L(5))["remaining"] == "0.000000"
+    assert t.getj("getOrder", L(7))["remaining"] == "0.000000"
     assert claimable(t, bob) == Decimal("933.333334")
-    assert t.pay(carol, "10", "ask|0.07")["ret"] == "ask 7"         # records full: the oldest closed bid (2) evicted
+    assert int(t.ok(alice, "placeBid", D("1"), D("0.01"))) == 8     # records full: the oldest closed bid (2) evicted
     assert t.get("getOrder", L(2)) == "" and claimable(t, alice) == 50
     a = t.accounts()
     assert Decimal(a["bidFilledCs"]) == Decimal("1066.666666")

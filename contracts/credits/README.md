@@ -73,7 +73,7 @@ executors; the node runs the executor with `-Xmx768m`). `StateBudgetTest` (in th
 Every map now has a bound in code.
 
 Bounds (D24): `MAX_HOLDERS` 15,000 (20,000 before Task 12: lowered so the order book fits with
-100 KB left for Tasks 13–18); `MAX_ORDERS` 2,000 open orders and `MAX_BOOK_RECORDS` 2,100 records
+100 KB left for Tasks 13–18); `MAX_ORDERS` 2,000 open orders (`MAX_SIDE_ORDERS` 1,000 per side) and `MAX_BOOK_RECORDS` 2,100 records
 (open orders and closed bids) of 64 (ask) or 72 (bid) bytes; `MINT_WINDOW` and `MAX_MINT_RECORDS` 256; `WITHDRAWAL_BUCKET`
 256 (so 256–511 records kept in full); bucket roots folded by `ROOT_FOLD` (1,024) into at most
 `MAX_ROOT_FOLDS` (256) fold roots, so at most `MAX_WITHDRAWALS` = 256 × 1,024 × 256 ≈ 67 M
@@ -93,7 +93,7 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | CsBook: 1,024 claims, 512 return addresses, 64 bond deposits | 86,441 |
 | Trust: 1,024 wallets | 36,982 |
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
-| Book: 2,100 bid records of 72 bytes (2,000 open, 100 closed), each with filled CS (Task 12) | 151,776 |
+| Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
 | Life, Params, PauseState, Rewards | 3,638 |
 | **Total** (budget 1,638,400) | **1,528,758** |
 
@@ -275,11 +275,12 @@ the order shown; amounts are strings.
   (0 = any; returns `sold <cs> for <net>`): Normal only, not paused (§5.12). Placing needs the
   conservative price > 0 (`state`; Task 13 replaces it by the band). `cancelAsk(id)`, `cancelBid(id)`,
   `claimOrder(id)`: every state, the owner only (`state`).
-- Limits (fix round 1): `MAX_ORDERS` 2,000 **open** orders (asks and bids with csUSDC left); closed
-  bids do not count. `MAX_BOOK_RECORDS` 2,100 records in all (open orders and closed bids), 20
+- Limits (fix round 1): `MAX_SIDE_ORDERS` 1,000 **open** asks and 1,000 **open** bids (bids with
+  csUSDC left), so `MAX_ORDERS` 2,000 open orders in all and a full side never blocks the other;
+  closed bids do not count. `MAX_BOOK_RECORDS` 2,100 records in all (open orders and closed bids), 20
   records per wallet (`limit`); prices tick 10⁻⁶, > 0, ≤ 10⁶ (`amount`). At most 50 fills per call.
   Band edges and price limits are clamped to [0, 10⁶] before matching.
-- **Eviction** (fix round 1): when the open book is full, a new order strictly better priced than the
+- **Eviction** (fix round 1): when its side is full, a new order strictly better priced than the
   worst open order of its side evicts it (worst price, then the newest id): an evicted bid's
   remainder goes back to its owner (`Ledger.settle`) and its filled CS stay as a closed bid; an
   evicted ask's CS go to its owner's `csClaimable` only if a claim slot is free, otherwise the new
@@ -297,9 +298,8 @@ the order shown; amounts are strings.
   cancels then never take the holders past `MAX_HOLDERS`; only the bridge mint can (known risk 1).
 - **Residual griefing.** Far-from-market orders no longer block the book (a better order evicts
   them), but 2,000 open orders at competitive prices (after Task 13: inside the daily band) still fill
-  it for whoever does not beat their price, and a side with no open order cannot evict the other
-  side's orders (eviction is per side): 2,000 asks block new bids until one is filled, evicted or
-  cancelled. An evicted ask needs a free claim slot, so filling the claim table (1,024 claims of at
+  a side (1,000 orders) for whoever does not beat their price; the other side stays open (per-side
+  caps). An evicted ask needs a free claim slot, so filling the claim table (1,024 claims of at
   least 0.001 CS, freed by anyone's `deliverCs`) makes asks non-evictable meanwhile. Reserved holder
   slots: entry-less makers' asks (≥ 10 CS each, 20 per wallet) can hold holder slots and so stop
   transfers to new holders, like holder griefing (known risk 2) but paid in escrowed CS.

@@ -5,9 +5,15 @@ conftest.py from --node. Shared interface: see the plan's "Shared interfaces" se
 """
 import json
 import os
+from dataclasses import dataclass
 from decimal import Decimal
 
 import executor_harness as h
+from eth_account import Account
+from eth_account.signers.local import LocalAccount
+from eth_utils import keccak
+
+import variants
 
 CONTRACT_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "CsUsdcBridge.java")
 CLASS_NAME = "CsUsdcBridge"
@@ -32,6 +38,32 @@ key = h.key
 def source():
     with open(CONTRACT_SOURCE) as f:
         return f.read()
+
+
+@dataclass
+class Relayer:
+    """A relayer's identities (§4.1): Credits node wallet and csReturn, Polygon wallet and signer.
+    Keys are deterministic, so both executor runs see the same values (traces are compared)."""
+    name: str
+    node: bytes
+    csreturn: bytes
+    evm_wallet: LocalAccount
+    evm_signer: LocalAccount
+    url: str
+    api: str
+    slot: int = None
+    id: int = None
+
+
+def make_relayers(n: int, prefix="R") -> list:
+    out = []
+    for i in range(n):
+        name = f"{prefix}{i}"
+        out.append(Relayer(name=name, node=key(f"relayer:{name}:node"), csreturn=key(f"relayer:{name}:csreturn"),
+                           evm_wallet=Account.from_key(keccak(text=f"relayer:{name}:evm-wallet")),
+                           evm_signer=Account.from_key(keccak(text=f"relayer:{name}:evm-signer")),
+                           url=f"https://{name.lower()}.relayer.test", api=f"https://{name.lower()}.relayer.test/api"))
+    return out
 
 
 class Clock:
@@ -105,6 +137,27 @@ class Bridge:
               + dec["dust"])
         assert cs == dec["csLiabilities"], f"I4 liabilities do not add up: {a}"
         return a
+
+
+def compile_source(ex, src: str):
+    """Byte code of a contract source (slow: one compile per variant)."""
+    c = h.Contract(ex, CLASS_NAME, src, key("deployer"), h.Recorder())
+    assert c.compile(), "CsUsdcBridge variant does not compile: " + str(c.rec.steps[-1])
+    return c.bco
+
+
+def deploy_variant(ex, recorder, constants: dict, cache: dict = None) -> Bridge:
+    """A fresh contract compiled with other compile-time constants (variants.with_constants). The
+    address is the same as the default contract's (the harness derives it from the class name).
+    The conftest fixture deploy_variant binds ex, recorder and a session cache: deploy_variant(constants)."""
+    src = variants.with_constants(source(), constants)
+    k = tuple(sorted(constants.items()))
+    bco = cache.get(k) if cache is not None else None
+    if bco is None:
+        bco = compile_source(ex, src)
+        if cache is not None:
+            cache[k] = bco
+    return deploy(ex, recorder, bco, src=src)
 
 
 def deploy(ex, recorder, bco=None, deployer=None, src=None) -> Bridge:

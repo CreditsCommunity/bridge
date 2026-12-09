@@ -5,6 +5,8 @@ import com.credits.scapi.v3.SmartContract;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -137,7 +139,44 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
-    /** Base58 (Bitcoin alphabet) decoding of Credits addresses. Task 2 adds encoding and vectors. */
+    /** Lowercase hex with 0x (§4.2, Decision 10). */
+    static final class Hex {
+        private static final String DIGITS = "0123456789abcdef";
+
+        private Hex() {
+        }
+
+        /** "0x" + lowercase hex of b. */
+        static String of(byte[] b) {
+            char[] c = new char[2 + 2 * b.length];
+            c[0] = '0';
+            c[1] = 'x';
+            for (int i = 0; i < b.length; i++) {
+                c[2 + 2 * i] = DIGITS.charAt((b[i] >> 4) & 0xf);
+                c[3 + 2 * i] = DIGITS.charAt(b[i] & 0xf);
+            }
+            return new String(c);
+        }
+
+        /** The n bytes of "0x" + 2n lowercase hex digits; anything else throws "prefix: ...". */
+        static byte[] bytes(String s, int n, String prefix) {
+            if (s == null || s.length() != 2 + 2 * n || s.charAt(0) != '0' || s.charAt(1) != 'x') {
+                throw err(prefix, "expected 0x and " + (2 * n) + " lowercase hex digits");
+            }
+            byte[] out = new byte[n];
+            for (int i = 0; i < n; i++) {
+                int hi = DIGITS.indexOf(s.charAt(2 + 2 * i));
+                int lo = DIGITS.indexOf(s.charAt(3 + 2 * i));
+                if (hi < 0 || lo < 0) {
+                    throw err(prefix, "expected 0x and " + (2 * n) + " lowercase hex digits");
+                }
+                out[i] = (byte) ((hi << 4) | lo);
+            }
+            return out;
+        }
+    }
+
+    /** Base58 (Bitcoin alphabet) of Credits addresses. */
     static final class Base58 {
         static final String ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
         private static final BigInteger RADIX = BigInteger.valueOf(58);
@@ -171,20 +210,474 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             System.arraycopy(body, skip, out, zeros, body.length - skip);
             return out;
         }
+
+        /** base58 of b: one '1' per leading zero byte, then the digits of the unsigned rest. */
+        static String encode(byte[] b) {
+            int zeros = 0;
+            while (zeros < b.length && b[zeros] == 0) {
+                zeros++;
+            }
+            StringBuilder sb = new StringBuilder();
+            BigInteger n = new BigInteger(1, b);
+            while (n.signum() > 0) {
+                BigInteger[] qr = n.divideAndRemainder(RADIX);
+                sb.append(ALPHABET.charAt(qr[1].intValue()));
+                n = qr[0];
+            }
+            for (int i = 0; i < zeros; i++) {
+                sb.append('1');
+            }
+            return sb.reverse().toString();
+        }
     }
 
-    /** Address checks (§4.2). Task 2 adds the Polygon side and the edge cases. */
+    /** Address checks (§4.2): Credits base58 of 32 bytes, Polygon lowercase 0x + 40 hex, non-zero. */
     static final class Addr {
         private Addr() {
         }
 
-        /** A Credits address: base58 of exactly 32 bytes; returned unchanged. */
-        static String credits(String s) {
+        /** The 32-byte key of a Credits address (base58 of exactly 32 bytes). */
+        static byte[] credits(String s) {
             byte[] b = Base58.decode(s);
             if (b == null || b.length != 32) {
                 throw err("address", "not a Credits address");
             }
+            return b;
+        }
+
+        /** A Polygon address: lowercase 0x + 40 hex, not zero; returned unchanged. */
+        static String evm(String s) {
+            evm20(s);
             return s;
+        }
+
+        /** The 20 bytes of a Polygon address checked by evm. */
+        static byte[] evm20(String s) {
+            byte[] b = Hex.bytes(s, 20, "address");
+            if (isZero(b)) {
+                throw err("address", "zero Polygon address");
+            }
+            return b;
+        }
+
+        static boolean isZero(byte[] b) {
+            for (byte x : b) {
+                if (x != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /** Keccak-256 (Ethereum's, padding 0x01), pure Java; copied from probes/executor/SigProbe.java. */
+    static final class Keccak {
+        private static final long[] RC = {
+            0x0000000000000001L, 0x0000000000008082L, 0x800000000000808aL, 0x8000000080008000L,
+            0x000000000000808bL, 0x0000000080000001L, 0x8000000080008081L, 0x8000000000008009L,
+            0x000000000000008aL, 0x0000000000000088L, 0x0000000080008009L, 0x000000008000000aL,
+            0x000000008000808bL, 0x800000000000008bL, 0x8000000000008089L, 0x8000000000008003L,
+            0x8000000000008002L, 0x8000000000000080L, 0x000000000000800aL, 0x800000008000000aL,
+            0x8000000080008081L, 0x8000000000008080L, 0x0000000080000001L, 0x8000000080008008L};
+        private static final int[] ROT = {0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8,
+            18, 2, 61, 56, 14};
+
+        private Keccak() {
+        }
+
+        static byte[] hash(byte[] in) {
+            int rate = 136;
+            int padded = (in.length / rate + 1) * rate;
+            byte[] m = new byte[padded];
+            System.arraycopy(in, 0, m, 0, in.length);
+            m[in.length] ^= 0x01;
+            m[padded - 1] ^= (byte) 0x80;
+            long[] a = new long[25];
+            for (int off = 0; off < padded; off += rate) {
+                for (int i = 0; i < rate / 8; i++) {
+                    long v = 0;
+                    for (int j = 0; j < 8; j++) {
+                        v |= (m[off + 8 * i + j] & 0xffL) << (8 * j);
+                    }
+                    a[i] ^= v;
+                }
+                f(a);
+            }
+            byte[] out = new byte[32];
+            for (int i = 0; i < 32; i++) {
+                out[i] = (byte) (a[i / 8] >>> (8 * (i % 8)));
+            }
+            return out;
+        }
+
+        /** keccak of the concatenation of the parts. */
+        static byte[] hash(byte[]... parts) {
+            int n = 0;
+            for (byte[] p : parts) {
+                n += p.length;
+            }
+            byte[] all = new byte[n];
+            int off = 0;
+            for (byte[] p : parts) {
+                System.arraycopy(p, 0, all, off, p.length);
+                off += p.length;
+            }
+            return hash(all);
+        }
+
+        private static void f(long[] a) {
+            long[] c = new long[5];
+            long[] b = new long[25];
+            for (int round = 0; round < 24; round++) {
+                for (int x = 0; x < 5; x++) {
+                    c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+                }
+                for (int x = 0; x < 5; x++) {
+                    long d = c[(x + 4) % 5] ^ Long.rotateLeft(c[(x + 1) % 5], 1);
+                    for (int y = 0; y < 25; y += 5) {
+                        a[y + x] ^= d;
+                    }
+                }
+                for (int x = 0; x < 5; x++) {
+                    for (int y = 0; y < 5; y++) {
+                        b[y + 5 * ((2 * x + 3 * y) % 5)] = Long.rotateLeft(a[x + 5 * y], ROT[x + 5 * y]);
+                    }
+                }
+                for (int x = 0; x < 5; x++) {
+                    for (int y = 0; y < 25; y += 5) {
+                        a[y + x] = b[y + x] ^ (~b[y + (x + 1) % 5] & b[y + (x + 2) % 5]);
+                    }
+                }
+                a[0] ^= RC[round];
+            }
+        }
+    }
+
+    /**
+     * secp256k1 public key recovery (Ethereum ecrecover), pure Java; copied from
+     * probes/executor/SigProbe.java. Low-s only: a high-s signature recovers nothing.
+     */
+    static final class Secp {
+        static final BigInteger P = new BigInteger("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f", 16);
+        static final BigInteger N = new BigInteger("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141", 16);
+        static final BigInteger GX = new BigInteger("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", 16);
+        static final BigInteger GY = new BigInteger("483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8", 16);
+        static final BigInteger HALF_N = N.shiftRight(1);
+
+        private Secp() {
+        }
+
+        /** The signer's address (0x + 40 lowercase hex) of r(32) s(32) v(1: 27/28 or 0/1), or "". */
+        static String recoverAddress(byte[] digest, byte[] sig) {
+            if (digest == null || sig == null || digest.length != 32 || sig.length != 65) {
+                return "";
+            }
+            BigInteger r = new BigInteger(1, Arrays.copyOfRange(sig, 0, 32));
+            BigInteger s = new BigInteger(1, Arrays.copyOfRange(sig, 32, 64));
+            int v = sig[64] & 0xff;
+            if (v >= 27) {
+                v -= 27;
+            }
+            if (v > 1 || r.signum() == 0 || s.signum() == 0 || r.compareTo(N) >= 0 || s.compareTo(HALF_N) > 0) {
+                return "";
+            }
+            BigInteger x = r;
+            BigInteger alpha = x.pow(3).add(BigInteger.valueOf(7)).mod(P);
+            BigInteger y = alpha.modPow(P.add(BigInteger.ONE).shiftRight(2), P);
+            if (!y.multiply(y).mod(P).equals(alpha)) {
+                return "";
+            }
+            if (y.testBit(0) != (v == 1)) {
+                y = P.subtract(y);
+            }
+            BigInteger e = new BigInteger(1, digest);
+            BigInteger rInv = r.modInverse(N);
+            BigInteger u1 = e.negate().mod(N).multiply(rInv).mod(N);
+            BigInteger u2 = s.multiply(rInv).mod(N);
+            BigInteger[] q = add(mul(new BigInteger[]{GX, GY, BigInteger.ONE}, u1),
+                    mul(new BigInteger[]{x, y, BigInteger.ONE}, u2));
+            if (q[2].signum() == 0) {
+                return "";
+            }
+            BigInteger zInv = q[2].modInverse(P);
+            BigInteger z2 = zInv.multiply(zInv).mod(P);
+            BigInteger ax = q[0].multiply(z2).mod(P);
+            BigInteger ay = q[1].multiply(z2).multiply(zInv).mod(P);
+            byte[] pub = new byte[64];
+            Eip712.put32(pub, 0, ax);
+            Eip712.put32(pub, 32, ay);
+            byte[] h = Keccak.hash(pub);
+            return Hex.of(Arrays.copyOfRange(h, 12, 32));
+        }
+
+        // Jacobian coordinates (X, Y, Z); Z = 0 is the point at infinity
+        private static BigInteger[] dbl(BigInteger[] p) {
+            if (p[2].signum() == 0 || p[1].signum() == 0) {
+                return new BigInteger[]{BigInteger.ONE, BigInteger.ONE, BigInteger.ZERO};
+            }
+            BigInteger ysq = p[1].multiply(p[1]).mod(P);
+            BigInteger s = p[0].multiply(ysq).shiftLeft(2).mod(P);
+            BigInteger m = p[0].multiply(p[0]).multiply(BigInteger.valueOf(3)).mod(P);
+            BigInteger nx = m.multiply(m).subtract(s.shiftLeft(1)).mod(P);
+            BigInteger ny = m.multiply(s.subtract(nx)).subtract(ysq.multiply(ysq).shiftLeft(3)).mod(P);
+            BigInteger nz = p[1].multiply(p[2]).shiftLeft(1).mod(P);
+            return new BigInteger[]{nx, ny, nz};
+        }
+
+        private static BigInteger[] add(BigInteger[] p, BigInteger[] q) {
+            if (p[2].signum() == 0) {
+                return q;
+            }
+            if (q[2].signum() == 0) {
+                return p;
+            }
+            BigInteger pz2 = p[2].multiply(p[2]).mod(P);
+            BigInteger qz2 = q[2].multiply(q[2]).mod(P);
+            BigInteger u1 = p[0].multiply(qz2).mod(P);
+            BigInteger u2 = q[0].multiply(pz2).mod(P);
+            BigInteger s1 = p[1].multiply(qz2).multiply(q[2]).mod(P);
+            BigInteger s2 = q[1].multiply(pz2).multiply(p[2]).mod(P);
+            if (u1.equals(u2)) {
+                if (!s1.equals(s2)) {
+                    return new BigInteger[]{BigInteger.ONE, BigInteger.ONE, BigInteger.ZERO};
+                }
+                return dbl(p);
+            }
+            BigInteger h = u2.subtract(u1).mod(P);
+            BigInteger r = s2.subtract(s1).mod(P);
+            BigInteger h2 = h.multiply(h).mod(P);
+            BigInteger h3 = h2.multiply(h).mod(P);
+            BigInteger u1h2 = u1.multiply(h2).mod(P);
+            BigInteger nx = r.multiply(r).subtract(h3).subtract(u1h2.shiftLeft(1)).mod(P);
+            BigInteger ny = r.multiply(u1h2.subtract(nx)).subtract(s1.multiply(h3)).mod(P);
+            BigInteger nz = h.multiply(p[2]).multiply(q[2]).mod(P);
+            return new BigInteger[]{nx, ny, nz};
+        }
+
+        private static BigInteger[] mul(BigInteger[] p, BigInteger k) {
+            BigInteger[] r = {BigInteger.ONE, BigInteger.ONE, BigInteger.ZERO};
+            for (int i = k.bitLength() - 1; i >= 0; i--) {
+                r = dbl(r);
+                if (k.testBit(i)) {
+                    r = add(r, p);
+                }
+            }
+            return r;
+        }
+    }
+
+    /**
+     * EIP-712 hashes (§4.1, §6.2): the vault messages the contract stores or proves, and Bind/Leave.
+     * Type strings verbatim. Every uint is a big-endian 32-byte word; ids, nonces, deadlines and
+     * chain ids given as long are unsigned 64-bit, so -1 encodes 2^64-1 (Decision 29).
+     */
+    static final class Eip712 {
+        static final String DOMAIN_VAULT_TYPE =
+                "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+        static final String DOMAIN_BIND_TYPE = "EIP712Domain(string name,string version,uint256 chainId)";
+        static final String VAULT_NAME = "CreditsUsdcVault";
+        static final String BIND_NAME = "CreditsUsdcBridgeBind";
+        static final String VERSION = "1";
+        static final String CLAIM_TYPE =
+                "Claim(uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallback)";
+        static final String SIGNER_SET_TYPE = "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,"
+                + "address[] evmWallets,address[] foundersToAdd,bool freezeFounders)";
+        static final String BIND_TYPE = "Bind(bytes32 nodeWallet,address evmWallet,address evmSigner,bytes32 csReturn,"
+                + "uint256 chainId,bytes32 creditsContract,uint64 nonce)";
+        static final String LEAVE_TYPE = "Leave(bytes32 nodeWallet,uint256 chainId,bytes32 creditsContract,uint64 nonce)";
+        static final String PAUSE_TYPE = "Pause(uint64 nonce,uint64 deadline)";
+
+        static final int KIND_EVM = 0, KIND_MIGRATION = 1;
+
+        private Eip712() {
+        }
+
+        /** keccak of an ASCII string (type strings, names, versions). */
+        static byte[] text(String s) {
+            byte[] b = new byte[s.length()];
+            for (int i = 0; i < b.length; i++) {
+                b[i] = (byte) s.charAt(i);
+            }
+            return Keccak.hash(b);
+        }
+
+        /** v as an unsigned 64-bit big-endian word. */
+        static byte[] u64(long v) {
+            byte[] w = new byte[32];
+            for (int i = 0; i < 8; i++) {
+                w[31 - i] = (byte) (v >>> (8 * i));
+            }
+            return w;
+        }
+
+        /** A non-negative integer below 2^256 as a word. */
+        static byte[] uint(BigInteger v) {
+            if (v.signum() < 0 || v.bitLength() > 256) {
+                throw err("amount", "not a uint256");
+            }
+            byte[] w = new byte[32];
+            put32(w, 0, v);
+            return w;
+        }
+
+        /** Writes the low 32 bytes of a non-negative v big-endian at out[off..off+32). */
+        static void put32(byte[] out, int off, BigInteger v) {
+            byte[] b = v.toByteArray();                 // may carry a leading sign byte 0
+            int n = Math.min(b.length, 32);
+            System.arraycopy(b, b.length - n, out, off + 32 - n, n);
+        }
+
+        /** 20 bytes left-padded to a word. */
+        static byte[] addr(byte[] a20) {
+            byte[] w = new byte[32];
+            System.arraycopy(a20, 0, w, 12, 20);
+            return w;
+        }
+
+        static byte[] bool(boolean b) {
+            byte[] w = new byte[32];
+            w[31] = (byte) (b ? 1 : 0);
+            return w;
+        }
+
+        /** A 32-byte value (bytes32); anything else throws "address". */
+        static byte[] b32(byte[] b, String what) {
+            if (b == null || b.length != 32) {
+                throw err("address", what + " must be 32 bytes");
+            }
+            return b.clone();
+        }
+
+        /** keccak(concat(pad32(address_i))) of an address[] (EIP-712 arrays). */
+        static byte[] addrArray(String[] a) {
+            byte[][] w = new byte[a.length][];
+            for (int i = 0; i < a.length; i++) {
+                w[i] = addr(Addr.evm20(a[i]));
+            }
+            return Keccak.hash(w);
+        }
+
+        static byte[] bytes32Array(byte[][] a) {
+            byte[][] w = new byte[a.length][];
+            for (int i = 0; i < a.length; i++) {
+                w[i] = b32(a[i], "node wallet");
+            }
+            return Keccak.hash(w);
+        }
+
+        /** The vault's domain separator (§6.2). */
+        static byte[] domainVault(long chainId, String vault) {
+            return Keccak.hash(text(DOMAIN_VAULT_TYPE), text(VAULT_NAME), text(VERSION), u64(chainId),
+                    addr(Addr.evm20(vault)));
+        }
+
+        /** The Bind/Leave domain separator (§4.1): no verifyingContract. */
+        static byte[] domainBind(long chainId) {
+            return Keccak.hash(text(DOMAIN_BIND_TYPE), text(BIND_NAME), text(VERSION), u64(chainId));
+        }
+
+        /** keccak(0x19 0x01 ‖ domain ‖ struct). */
+        static byte[] digest(byte[] domain, byte[] struct) {
+            return Keccak.hash(new byte[]{0x19, 0x01}, b32(domain, "domain"), b32(struct, "struct hash"));
+        }
+
+        /**
+         * hashStruct(Claim) (§6.2). Kind 0: creditsTo and fallback are encoded as zero whatever is
+         * given. Kind 1: creditsTo 32 non-zero bytes, fallback a checked Polygon address.
+         */
+        static byte[] hashClaim(long id, int kind, String to, BigDecimal amount, byte[] creditsTo32, String fallback) {
+            if (kind != KIND_EVM && kind != KIND_MIGRATION) {
+                throw err("amount", "claim kind " + kind);
+            }
+            byte[] toW = addr(Addr.evm20(to));
+            byte[] amountW = uint(Amt.units(amount));
+            byte[] credW = new byte[32];
+            byte[] fbW = new byte[32];
+            if (kind == KIND_MIGRATION) {
+                credW = b32(creditsTo32, "creditsTo");
+                if (Addr.isZero(credW)) {
+                    throw err("address", "zero creditsTo");
+                }
+                fbW = addr(Addr.evm20(fallback));
+            }
+            return Keccak.hash(text(CLAIM_TYPE), u64(id), u64(kind), toW, amountW, credW, fbW);
+        }
+
+        /** hashStruct(SignerSet) (§6.2); arrays as keccak(concat(pad32(e_i))). */
+        static byte[] hashSignerSet(long nonce, String[] signers, byte[][] nodeWallets, String[] evmWallets,
+                                    String[] foundersToAdd, boolean freeze) {
+            return Keccak.hash(text(SIGNER_SET_TYPE), u64(nonce), addrArray(signers), bytes32Array(nodeWallets),
+                    addrArray(evmWallets), addrArray(foundersToAdd), bool(freeze));
+        }
+
+        /** hashStruct(Bind) (§4.1). */
+        static byte[] hashBind(byte[] node32, String evmWallet, String evmSigner, byte[] csReturn32, long chainId,
+                               byte[] contract32, long nonce) {
+            return Keccak.hash(text(BIND_TYPE), b32(node32, "nodeWallet"), addr(Addr.evm20(evmWallet)),
+                    addr(Addr.evm20(evmSigner)), b32(csReturn32, "csReturn"), u64(chainId),
+                    b32(contract32, "creditsContract"), u64(nonce));
+        }
+
+        /** hashStruct(Leave) (§4.1). */
+        static byte[] hashLeave(byte[] node32, long chainId, byte[] contract32, long nonce) {
+            return Keccak.hash(text(LEAVE_TYPE), b32(node32, "nodeWallet"), u64(chainId),
+                    b32(contract32, "creditsContract"), u64(nonce));
+        }
+
+        /** hashStruct(Pause) (§6.2). */
+        static byte[] hashPause(long nonce, long deadline) {
+            return Keccak.hash(text(PAUSE_TYPE), u64(nonce), u64(deadline));
+        }
+
+        /**
+         * The mint data hash (Decision 12): keccak(pad32(depositId) ‖ to32 ‖ pad32(units(amount)) ‖
+         * pad32(units(maxCsPrice)) ‖ evmTxHash32), units of 10^-6.
+         */
+        static byte[] mintDataHash(long id, byte[] to32, BigDecimal amount, BigDecimal maxCsPrice, byte[] txHash32) {
+            return Keccak.hash(u64(id), b32(to32, "to"), uint(Amt.units(amount)),
+                    uint(Amt.price(maxCsPrice).unscaledValue()), b32(txHash32, "tx hash"));
+        }
+    }
+
+    /** Merkle trees of keccak(left ‖ right) over 32-byte leaves (Decision 13). */
+    static final class Merkle {
+        private Merkle() {
+        }
+
+        /** The root; an odd last node is promoted to the next level unchanged. */
+        static byte[] root(List<byte[]> leaves) {
+            if (leaves == null || leaves.isEmpty()) {
+                throw err("proof", "no leaves");
+            }
+            byte[][] level = new byte[leaves.size()][];
+            for (int i = 0; i < level.length; i++) {
+                level[i] = Eip712.b32(leaves.get(i), "leaf");
+            }
+            while (level.length > 1) {
+                byte[][] up = new byte[(level.length + 1) / 2][];
+                for (int i = 0; i < up.length; i++) {
+                    up[i] = 2 * i + 1 < level.length ? Keccak.hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
+                }
+                level = up;
+            }
+            return level[0];
+        }
+
+        /** True when leaf at index, hashed up with the siblings (bottom first), gives root. */
+        static boolean verify(byte[] leaf, int index, byte[][] siblings, byte[] root) {
+            if (leaf == null || leaf.length != 32 || root == null || root.length != 32 || siblings == null
+                    || siblings.length > 30 || index < 0 || index >= (1 << siblings.length)) {
+                return false;
+            }
+            byte[] node = leaf;
+            for (int d = 0; d < siblings.length; d++) {
+                byte[] s = siblings[d];
+                if (s == null || s.length != 32) {
+                    return false;
+                }
+                node = ((index >> d) & 1) == 0 ? Keccak.hash(node, s) : Keccak.hash(s, node);
+            }
+            return Arrays.equals(node, root);
         }
     }
 
@@ -516,8 +1009,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return now;
     }
 
+    /** A checked Credits address, returned unchanged (base58 of 32 bytes). */
+    private static String credits(String s) {
+        Addr.credits(s);
+        return s;
+    }
+
     private String target(String to) {
-        String t = Addr.credits(to);
+        String t = credits(to);
         if (t.equals(contractAddress)) {
             throw err("address", "the contract itself");
         }
@@ -572,7 +1071,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Override
     public boolean transferFrom(String from, String to, BigDecimal amount) {
         begin(M_TRANSFER_FROM);
-        String f = Addr.credits(from);
+        String f = credits(from);
         ledger.transferFrom(initiator, f, target(to), amount);
         return true;
     }
@@ -580,7 +1079,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Override
     public void approve(String spender, BigDecimal amount) {
         begin(M_APPROVE);
-        ledger.approve(initiator, Addr.credits(spender), amount);
+        ledger.approve(initiator, credits(spender), amount);
     }
 
     /** Always refused: csUSDC is burnt only by burnForEvm, which records the withdrawal. */
@@ -611,6 +1110,54 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Getter
     public long getTime() {
         return getBlockchainTimeMills();
+    }
+
+    /**
+     * The EIP-712 digest a relayer's evmWallet and evmSigner sign to bind (§4.1): domain
+     * CreditsUsdcBridgeBind/1 on EVM_CHAIN_ID, creditsContract = this contract's key. 0x + 64 hex.
+     */
+    @Getter
+    public String bindDigest(String nodeWallet, String evmWallet, String evmSigner, String csReturn, long nonce) {
+        byte[] s = Eip712.hashBind(Addr.credits(nodeWallet), evmWallet, evmSigner, Addr.credits(csReturn),
+                EVM_CHAIN_ID, Addr.credits(contractAddress), nonce);
+        return Hex.of(Eip712.digest(Eip712.domainBind(EVM_CHAIN_ID), s));
+    }
+
+    /** The EIP-712 digest evmWallet signs to leave (§4.1), same domain. 0x + 64 hex. */
+    @Getter
+    public String leaveDigest(String nodeWallet, long nonce) {
+        byte[] s = Eip712.hashLeave(Addr.credits(nodeWallet), EVM_CHAIN_ID, Addr.credits(contractAddress), nonce);
+        return Hex.of(Eip712.digest(Eip712.domainBind(EVM_CHAIN_ID), s));
+    }
+
+    /**
+     * hashStruct(Claim) of §6.2 (the vault domain is not applied): amount in csUSDC (scale 6), id
+     * unsigned; creditsTo (base58) and fallback are "" for kind 0 (Decision 26). 0x + 64 hex.
+     */
+    @Getter
+    public String claimHash(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback) {
+        if (kind == Eip712.KIND_EVM) {
+            if (!"".equals(creditsTo) || !"".equals(fallback)) {
+                throw err("address", "creditsTo and fallback of a kind-0 claim are empty");
+            }
+            return Hex.of(Eip712.hashClaim(id, kind, to, amount, null, null));
+        }
+        return Hex.of(Eip712.hashClaim(id, kind, to, amount, Addr.credits(creditsTo), fallback));
+    }
+
+    /** hashStruct(Pause(nonce, deadline)) of §6.2. 0x + 64 hex. */
+    @Getter
+    public String pauseHash(long nonce, long deadline) {
+        return Hex.of(Eip712.hashPause(nonce, deadline));
+    }
+
+    /**
+     * The address (0x + 40 lowercase hex) that signed digestHex (0x + 64 hex) with sigHex (0x + 130
+     * hex, r ‖ s ‖ v), or "" when the signature is invalid or high-s. Malformed hex throws.
+     */
+    @Getter
+    public String recover(String digestHex, String sigHex) {
+        return Secp.recoverAddress(Hex.bytes(digestHex, 32, "signature"), Hex.bytes(sigHex, 65, "signature"));
     }
 
     /**

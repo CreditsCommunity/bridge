@@ -1,0 +1,128 @@
+"""Encodings and crypto of CsUsdcBridge (Task 2): EIP-712 getters against eth-account, secp256k1
+recovery, and the vault's shared vectors (testvectors/eip712.json, read only).
+
+Every input is deterministic: the official and community runs must produce the same trace."""
+import json
+import os
+from decimal import Decimal
+
+import eip712
+from bridge import D, I, L, S, b58, key
+from eth_account import Account
+from eth_utils import keccak
+
+BOB_EVM = "0x0000000000000000000000000000000000000b0b"
+ZERO_ADDR = eip712.ZERO_ADDR
+HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def hx(b):
+    return "0x" + bytes(b).hex()
+
+
+def usdc(units):
+    return D(str(Decimal(int(units)).scaleb(-6)))
+
+
+def bind_args(r, nonce):
+    return (S(b58(r.node)), S(r.evm_wallet.address.lower()), S(r.evm_signer.address.lower()), S(b58(r.csreturn)),
+            L(nonce))
+
+
+def test_claim_hash_matches_eth_account(bridge):          # §16.1 step 9: Claim(0, 0, 0xBob, 199950000, 0, 0)
+    ref = eip712.claim_struct(0, 0, BOB_EVM, 199_950_000, b"\0" * 32, ZERO_ADDR)
+    assert bridge.get("claimHash", L(0), I(0), S(BOB_EVM), D("199.95"), S(""), S("")) == "0x" + ref.hex()
+
+
+def test_claim_hash_kind1(bridge):                         # creditsTo and fallback filled
+    to32 = key("claim-kind1-credits-to")
+    fallback = "0x000000000000000000000000000000000000fa11"
+    ref = eip712.claim_struct(7, 1, BOB_EVM, 5_000_000, to32, fallback)
+    assert bridge.get("claimHash", L(7), I(1), S(BOB_EVM), D("5"), S(b58(to32)), S(fallback)) == hx(ref)
+    r = bridge.contract.get("claimHash", L(7), I(0), S(BOB_EVM), D("5"), S(b58(to32)), S(""))
+    assert not r["ok"] and "address" in r["error"]          # kind 0 takes "" for creditsTo and fallback
+    r = bridge.contract.get("claimHash", L(7), I(1), S(BOB_EVM), D("5"), S(b58(to32)), S(ZERO_ADDR))
+    assert not r["ok"] and "address" in r["error"]
+
+
+def test_bind_digest_matches_and_recovers(bridge, rel):   # full digest equals eth-account's; Secp recovers evm_wallet
+    contract = bridge.contract.address
+    ref = eip712.bind_digest(rel.node, rel.evm_wallet.address, rel.evm_signer.address, rel.csreturn, 137, contract, 0)
+    got = bridge.get("bindDigest", *bind_args(rel, 0))
+    assert got == hx(ref)
+    msg = eip712.bind_message(rel.node, rel.evm_wallet.address, rel.evm_signer.address, rel.csreturn, 137, contract, 0)
+    for acct in (rel.evm_wallet, rel.evm_signer):
+        sig = eip712.sign(acct.key, "Bind", msg, eip712.bind_domain(137))
+        assert bridge.get("recover", S(got), S(hx(sig))) == acct.address.lower()
+    r = bridge.contract.get("bindDigest", S(b58(rel.node)), S(rel.evm_wallet.address), S(rel.evm_signer.address.lower()),
+                            S(b58(rel.csreturn)), L(0))
+    assert not r["ok"] and "address" in r["error"]          # checksummed (mixed case) address refused
+
+
+def test_bind_digest_live_80002(rel, deploy_variant):     # the getters at the live harness address, chainId 80002
+    b = deploy_variant({"EVM_CHAIN_ID": "80002L"})
+    contract = b.contract.address
+    for nonce, arg in ((0, 0), (1, 1), (2 ** 64 - 1, -1)):
+        ref = eip712.bind_digest(rel.node, rel.evm_wallet.address, rel.evm_signer.address, rel.csreturn, 80002,
+                                 contract, nonce)
+        assert b.get("bindDigest", *bind_args(rel, arg)) == hx(ref)
+        assert b.get("leaveDigest", S(b58(rel.node)), L(arg)) == hx(eip712.leave_digest(rel.node, 80002, contract, nonce))
+
+
+def test_leave_digest_matches(bridge, rel):
+    contract = bridge.contract.address
+    got = bridge.get("leaveDigest", S(b58(rel.node)), L(3))
+    assert got == hx(eip712.leave_digest(rel.node, 137, contract, 3))
+    sig = eip712.sign(rel.evm_wallet.key, "Leave", eip712.leave_message(rel.node, 137, contract, 3),
+                      eip712.bind_domain(137))
+    assert bridge.get("recover", S(got), S(hx(sig))) == rel.evm_wallet.address.lower()
+
+
+def test_pause_hash_matches(bridge):
+    assert bridge.get("pauseHash", L(10), L(1_800_000_000)) == hx(eip712.pause_struct(10, 1_800_000_000))
+    assert bridge.get("pauseHash", L(-1), L(-1)) == hx(eip712.pause_struct(2 ** 64 - 1, 2 ** 64 - 1))
+
+
+def test_secp_50_random_signatures(bridge):                # like probes/executor/sig_probe.py: all recovered, high-s → ""
+    for i in range(50):                                    # deterministic "random" keys and digests
+        acct = Account.from_key(keccak(text=f"secp-probe-key-{i}"))
+        digest = keccak(text=f"secp-probe-digest-{i}")
+        sig = bytes(Account.unsafe_sign_hash(digest, acct.key).signature)
+        assert bridge.get("recover", S(hx(digest)), S(hx(sig))) == acct.address.lower(), i
+        if i % 10 == 0:
+            s = int.from_bytes(sig[32:64], "big")
+            assert s <= HALF_N
+            high = sig[:32] + (N - s).to_bytes(32, "big") + bytes([55 - sig[64]])
+            assert bridge.get("recover", S(hx(digest)), S(hx(high))) == ""
+    r = bridge.contract.get("recover", S("0x1234"), S("0x" + "00" * 65))
+    assert not r["ok"] and "signature" in r["error"]
+
+
+def test_vault_vectors_match(bridge):
+    with open(eip712.VAULT_VECTORS) as f:
+        data = json.load(f)
+    claims = pauses = sigs = high = 0
+    for v in data["vectors"]:
+        m = v["message"]
+        if v["primaryType"] == "Claim":
+            wid = int(m["withdrawalId"])
+            wid_arg = wid if wid < 2 ** 63 else wid - 2 ** 64     # 2^64-1 as L(-1), Decision 29
+            kind = int(m["kind"])
+            credits_to = "" if kind == 0 else b58(bytes.fromhex(m["creditsTo"][2:]))
+            fallback = "" if kind == 0 else m["fallback"]
+            got = bridge.get("claimHash", L(wid_arg), I(kind), S(m["to"]), usdc(m["amount"]), S(credits_to), S(fallback))
+            assert got == v["structHash"], v["name"]
+            claims += 1
+        elif v["primaryType"] == "Pause":
+            assert bridge.get("pauseHash", L(int(m["nonce"])), L(int(m["deadline"]))) == v["structHash"]
+            pauses += 1
+        for sg in v["signatures"]:
+            got = bridge.get("recover", S(v["digest"]), S(sg["sig"]))
+            if sg["valid"]:
+                assert got == sg["signer"], (v["name"], sg["key"])
+                sigs += 1
+            else:
+                assert got == "", (v["name"], sg["key"])
+                high += 1
+    assert claims == 3 and pauses == 1 and high == 1 and sigs > 0

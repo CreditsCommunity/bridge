@@ -27,6 +27,8 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     node = os.path.abspath(config.getoption("--node"))
     sys.path.insert(0, os.path.join(node, "ci", "contracts"))
+    # tests/variants.py (compile-time constants) for deploy_variant
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 
 @pytest.fixture(scope="session")
@@ -96,3 +98,26 @@ def alice():
 def bob():
     import bridge as bm
     return bm.key("bob")
+
+
+@pytest.fixture(scope="session")
+def _variant_bytecode():
+    return {}
+
+
+@pytest.fixture
+def deploy_variant(ex, recorder, clock, _variant_bytecode):
+    """deploy_variant({"EVM_CHAIN_ID": "80002L"}) -> Bridge: a fresh contract with other constants
+    (compiled once per set of constants in the session)."""
+    import bridge as bm
+
+    def make(constants):
+        return bm.deploy_variant(ex, recorder, constants, _variant_bytecode)
+    return make
+
+
+@pytest.fixture
+def rel():
+    """One relayer's identities (no contract state)."""
+    import bridge as bm
+    return bm.make_relayers(1)[0]

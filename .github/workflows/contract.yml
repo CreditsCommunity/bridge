@@ -7,6 +7,8 @@ on:
   push:
     paths:
       - 'contracts/**'
+      - 'testvectors/**'
+      - 'tools/vectors/**'
       - '.github/workflows/contract.yml'
       - '.github/actions/credits-executors/**'
   workflow_dispatch:
@@ -63,7 +65,15 @@ jobs:
         uses: ./.github/actions/credits-executors
 
       - name: Python packages
-        run: python3 -m pip install --user --quiet --break-system-packages pytest thriftpy2 base58 eth-account
+        run: python3 -m pip install --user --quiet --break-system-packages pytest thriftpy2 base58 -r tools/vectors/requirements.txt
+
+      - name: Bind vectors (regenerated, unchanged, independently checked)
+        run: |
+          python3 contracts/credits/tests/harness/eip712.py bind-vectors > testvectors/bind.json
+          git diff --exit-code testvectors/bind.json
+          # -P, not -I: -I would also hide the --user packages installed above (evm-vault.yml runs -I
+          # on its own setup-python); -P still keeps the script directory off sys.path
+          python3 -P tools/vectors/verify_eip712.py testvectors/bind.json
 
       - name: Harness on the official executor
         run: |

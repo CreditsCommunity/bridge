@@ -3,6 +3,9 @@
 # A key file is either a raw hex private key or a JSON object whose "key" field holds it.
 # The key is never echoed: read_key writes it to stdout for a command substitution only.
 
+# xtrace would print the key on every assignment that holds it: turn it off for the caller, and refuse in read_key.
+{ set +x; } 2>/dev/null
+
 # check_key_file FILE: mode 600 and outside the repository.
 check_key_file() {
   local f="$1"
@@ -15,6 +18,7 @@ check_key_file() {
 
 # read_key FILE: prints the key as 0x + 64 hex digits, or fails with a message that never contains it.
 read_key() {
+  if [[ $- == *x* ]]; then { set +x; } 2>/dev/null; echo "refusing to read a key with xtrace on" >&2; return 1; fi
   python3 -I -c '
 import json, re, sys
 raw = open(sys.argv[1], encoding="utf-8").read().strip()

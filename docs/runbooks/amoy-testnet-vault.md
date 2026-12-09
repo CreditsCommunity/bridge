@@ -1,11 +1,11 @@
 # Runbook: UsdcVault on Polygon Amoy (testnet)
 
 Deploys the four vault libraries, `MockUsdc` (tUSDC, 6 decimals) and `UsdcVault` to Polygon Amoy (chainId 80002),
-then runs one smoke pass: mint, deposit, claim, pause, unpause.
+then runs one smoke pass: mint, deposits, claim, pause, unpause.
 
-**The Deploy step and the Smoke step broadcast transactions. Run each of them only after the owner's explicit
+**The Deploy step and the Smoke step broadcast transactions when they run with `BROADCAST=1`. Run each of them only after the owner's explicit
 approval in the conversation**, given after the agent has said what will be sent, from which address, and the
-expected POL cost. Everything else here (keys, founders file, dry runs) sends nothing.
+expected POL cost. Everything else here (keys, founders file, dry runs, which are the scripts' default) sends nothing.
 
 All commands run from `contracts/evm/`.
 
@@ -17,7 +17,7 @@ All commands run from `contracts/evm/`.
 - A Polygon Amoy RPC URL in `AMOY_RPC`, e.g. `export AMOY_RPC=https://polygon-amoy.drpc.org` (the free drpc plan
   times out on some calls; any Amoy RPC works). The scripts refuse an RPC whose chain id is not 80002.
 - Test POL on the deployer address. The deployer is `0x0c1560A87de2D35cb826c5f3473D0362e0E9F149`, already funded
-  with 0.95 test POL. More test POL comes from the Polygon Amoy faucet; its requirements are TO VERIFY
+  with 0.95 test POL. Deploy plus smoke costs about 0.78 POL at 80 gwei (see Measured cost). More test POL comes from the Polygon Amoy faucet; its requirements are TO VERIFY
   (spec §13.2 item 12).
 - The owner's OK for the deployer address and for spending its test POL.
 - The CREATE2 deployer `0x4e59b44847b379578588920ca78fbf26c0b4956c` exists on Amoy (checked 2026-12-09). Forge uses
@@ -25,30 +25,51 @@ All commands run from `contracts/evm/`.
 
 ### Measured cost
 
-Measured on 2026-12-09 with a local anvil at chainId 80002 running the two scripts below (receipt `gasUsed`):
+Measured on 2026-12-09 on a local anvil at chainId 80002, running the two scripts below with `BROADCAST=1`. Gas is the
+receipt `gasUsed`. The smoke run was sent at exactly 80 gwei (`--legacy`).
 
-| Step | Transactions | Gas used | POL at 30 gwei | POL at 100 gwei |
-|---|---|---:|---:|---:|
-| Libraries (VaultSigLib, GasPoolLib, PauseLib, MigrationLib) | 4 (CREATE2) | 1,856,180 | 0.0557 | 0.1856 |
-| MockUsdc | 1 | 499,534 | 0.0150 | 0.0500 |
-| UsdcVault | 1 | 6,058,561 | 0.1818 | 0.6059 |
-| **Deploy total** | 6 | **8,414,275** | **0.2524** | **0.8414** |
-| Smoke (mint, approve, deposit, claim, pause, unpause) | 6 | 912,969 | 0.0274 | 0.0913 |
-| **Deploy + smoke** | 12 | **9,327,244** | **0.2798** | **0.9327** |
+| Step | Transactions | Gas used | POL at 80 gwei |
+|---|---|---:|---:|
+| Libraries (VaultSigLib, GasPoolLib, PauseLib, MigrationLib) | 4 (CREATE2) | 1,856,180 | 0.1485 |
+| MockUsdc | 1 | 499,534 | 0.0400 |
+| UsdcVault | 1 | 6,058,537 | 0.4847 |
+| **Deploy total** | 6 | **8,414,251** | **0.6731** |
+| Smoke: mint, approve, 4 deposits, claim, pause, unpause | 9 | 1,196,463 | 0.0957 |
+| Smoke: gas-pool fees (4 deposits x 0.01) | | | +0.0400 |
+| Smoke: refunds received (pause 205,280 gas, unpause 108,660 gas, both x 80 gwei) | | | -0.0251 |
+| **Smoke net** (balance difference measured on anvil) | | | **0.1106** |
+| **Deploy + smoke** | 15 | | **0.7837** |
 
-The smoke deposit also sends `currentGasFee()` = 0.01 POL into the vault's gas pool; the pause and unpause refunds
-pay most of it back to the deployer.
+**Why the smoke run makes several deposits.** The vault refunds pause and unpause from its gas pool:
+`min(gasUsed x price, maxRefundPerTx, pool, hourly room)`. The pool is fed only by deposit fees of at most
+`gasFee` = 0.01 POL each. At 80 gwei the two refunds need about 0.025 POL, so one deposit would let the pause empty
+the pool, and the unpause would get nothing. `Smoke` therefore sizes the pool before pausing, for
+`(300,000 + 160,000) x max(GAS_PRICE_GWEI, tx.gasprice)`. That is 4 deposits at 80 gwei, 2 at 30 gwei and 5 at
+100 gwei. Smoke refuses to pause when the pool is below that amount, and refuses a price that would need more than 10
+deposits (about 217 gwei). The refunds it measures are therefore `gasUsed x price`, not a pool limit. The POL left in
+the pool (0.0149 at 80 gwei) stays in the vault as its gas reserve.
 
-With 0.95 POL:
+Estimates at other prices (the same gas; deposits 2 or 5; refunds 313,940 gas x price):
 
-- At 30 gwei everything costs about 0.29 POL (0.28 gas + 0.01 fee): ample.
-- At 100 gwei the deploy alone (0.84 POL) fits, but deploy + smoke (0.94 POL with the fee) leaves almost nothing.
-  Also, before each transaction the node needs `gasLimit x maxFeePerGas` in the balance. Forge's default gas limit is
-  130% of the estimate, so at 100 gwei the vault transaction (about 7.9M gas) would need 0.79 POL. At that point only
-  about 0.71 POL is left, and the transaction would be refused.
-- Therefore: pass `--gas-estimate-multiplier 110` and an explicit `--with-gas-price` of at most **80 gwei**. On
-  2026-12-09 `cast gas-price` on Amoy answered about 80 gwei. If the price is higher, wait, or top up from the
-  faucet first.
+| Gas price | Deploy | Smoke net | Total | Fits in 0.95 POL |
+|---|---:|---:|---:|---|
+| 30 gwei | 0.2524 | about 0.041 | about 0.29 | yes |
+| 80 gwei | 0.6731 | 0.1106 (measured) | 0.7837 | yes, about 0.17 left |
+| 100 gwei | 0.8414 | about 0.148 | about 0.99 | **no** |
+
+**Gas-limit reservation.** Before each transaction the node needs `gasLimit x maxFeePerGas` in the balance. Forge's
+default gas limit is 130% of the estimate; with `--gas-estimate-multiplier 110`, the vault transaction's limit is
+6,664,390 gas.
+
+- At 80 gwei it reserves 0.5332 POL, and 0.7615 POL is left at that point: it passes.
+- At 100 gwei with the default 130%, it would need about 0.79 POL with only about 0.71 left: it is refused.
+
+**Rules.**
+
+- Deploy with `--gas-estimate-multiplier 110 --with-gas-price 80gwei`, and smoke with `GAS_PRICE_GWEI=80` (at most
+  80).
+- On 2026-12-09, `cast gas-price` on Amoy answered about 80 gwei.
+- If the network asks more than 80 gwei, wait, or top up from the faucet first.
 
 ## Keys
 
@@ -98,10 +119,14 @@ Optional environment: `USDC_ADDRESS` (an existing token; MockUsdc is deployed wh
 MockUsdc), `INITIAL_CAP` (default 10,000e6), `INITIAL_DAILY_CAP` (default 2,000e6), `CREDITS_CONTRACT` (bytes32,
 default 0).
 
+Both scripts are **dry runs by default**. They send nothing unless `BROADCAST=1` is set, exactly; any other value
+(`true`, `yes`, `DRY_RUN=…`) is still a dry run. Each script states on stderr which mode it is in. Both refuse to
+run with shell tracing on (`bash -x`, `set -x`, `SHELLOPTS=xtrace`), because tracing would print the key.
+
 1. **Dry run (sends nothing):** forge simulates against Amoy and writes `deploy/dryrun-deployment.json` (gitignored).
 
    ```bash
-   DRY_RUN=1 DEPLOYER_KEY_FILE=<deployer JSON key file> script/deploy-testnet.sh \
+   DEPLOYER_KEY_FILE=<deployer JSON key file> script/deploy-testnet.sh \
      --gas-estimate-multiplier 110 --with-gas-price 80gwei
    ```
 
@@ -110,7 +135,7 @@ default 0).
 2. **Broadcast (only with the owner's explicit approval in the conversation):**
 
    ```bash
-   DEPLOYER_KEY_FILE=<deployer JSON key file> POLYGONSCAN_API_KEY=<key> script/deploy-testnet.sh \
+   BROADCAST=1 DEPLOYER_KEY_FILE=<deployer JSON key file> POLYGONSCAN_API_KEY=<key> script/deploy-testnet.sh \
      --gas-estimate-multiplier 110 --with-gas-price 80gwei --slow --verify
    ```
 
@@ -151,30 +176,50 @@ default 0).
 
 ## Smoke
 
-Needs `deploy/testnet-deployment.json` with `usdcIsMock: true`.
+Needs `deploy/testnet-deployment.json` with `usdcIsMock: true`. `GAS_PRICE_GWEI` (default 80) is passed to forge as
+`--with-gas-price`, and the gas pool is sized for it. Do not also pass `--with-gas-price`.
 
 1. **Dry run (sends nothing):**
-   `DRY_RUN=1 DEPLOYER_KEY_FILE=<deployer JSON key file> SMOKE_KEYS_DIR=~/.config/credits-bridge/amoy script/smoke-testnet.sh --with-gas-price 80gwei`
-2. **Broadcast (only with the owner's explicit approval in the conversation):** the same command without `DRY_RUN=1`
-   and with `--slow`.
+   `DEPLOYER_KEY_FILE=<deployer JSON key file> SMOKE_KEYS_DIR=~/.config/credits-bridge/amoy GAS_PRICE_GWEI=80 script/smoke-testnet.sh`
+2. **Broadcast (only with the owner's explicit approval in the conversation):** the same command with `BROADCAST=1`
+   in front and `--slow` at the end.
 
-From the deployer it sends: `MockUsdc.mint(deployer, 100e6)` and `approve`. Then `deposit(100e6)` with
-`currentGasFee()` (0.01 POL). Then a kind-0 `claim` of 50e6 to the deployer, with withdrawal id = block timestamp,
-signed by founders 1 and 2. Then `pause`, signed by founder 3, and `unpause`, signed by founders 1 and 2.
+What the deployer sends:
 
-Expected output (from the anvil run; numbers vary):
+1. `MockUsdc.mint(deployer, 100e6)` and `approve`.
+2. The 100 tUSDC split over N deposits, each with `currentGasFee()` (0.01 POL); N = 4 at 80 gwei. These fill the gas
+   pool.
+3. A kind-0 `claim` of 50e6 to the deployer, with withdrawal id = block timestamp, signed by founders 1 and 2.
+4. A check that the pool covers the expected refunds.
+5. `pause`, signed by founder 3.
+6. `unpause`, signed by founders 1 and 2.
+
+Expected output (anvil, `BROADCAST=1`, 80 gwei; the simulated gas and refund values vary):
 
 ```
 deposit id      0
+deposits        4
 claim outcome   Paid
-pause gas       ...        pause refund   > 0
-unpause gas     ...        unpause refund > 0
+pool at pause   40000000000000000      (0.04 POL)
+refunds needed  36800000000000000      (0.0368 POL)
+pause refund    > 0
+unpause refund  > 0
 ```
 
-The vault must end with `paused() == false`, and with 50 tUSDC held by the deployer and 50 by the vault. The printed
-gas and refunds come from forge's simulation. The authoritative values are the receipts in
-`broadcast/Smoke.s.sol/80002/run-latest.json`, with the `Refunded(to, amount, ok)` events of the pause and unpause
-transactions. The smoke pass can run again only after `PAUSE_COOLDOWN` (7 days), because founder 3 has just paused.
+The vault must end with `paused() == false`, and with 50 tUSDC held by the deployer and 50 by the vault.
+
+**Where the real numbers are.** The printed gas and refunds come from forge's simulation, which runs at the RPC's
+simulated gas price, not at `GAS_PRICE_GWEI`. The authoritative values are in the receipts in
+`broadcast/Smoke.s.sol/80002/run-latest.json`. Take the two `Refunded(to, amount, ok)` events: on anvil at 80 gwei
+they were 0.0164224 and 0.0086928 POL, both `ok = true`, exactly `gasUsed x 80 gwei`. Read them with:
+
+```bash
+t=$(cast keccak "Refunded(address,uint256,bool)")
+jq -r --arg t "$t" '.receipts[].logs[] | select(.topics[0] == $t) | .data' broadcast/Smoke.s.sol/80002/run-latest.json |
+  while read -r d; do echo "amount=$(cast to-dec 0x${d:2:64}) ok=$(cast to-dec 0x${d:66:64})"; done
+```
+
+The smoke pass can run again only after `PAUSE_COOLDOWN` (7 days), because founder 3 has just paused.
 
 ## Record
 
@@ -189,5 +234,6 @@ transactions. The smoke pass can run again only after `PAUSE_COOLDOWN` (7 days),
 - Never use chainId 137 (Polygon PoS mainnet) or any mainnet RPC. `Deploy` and `Smoke` refuse any chain but 80002,
   and the shell scripts check the RPC's chain id.
 - Never let a key reach a log, the shell history, a chat or a commit. Never put a key on a command line, never
-  `cat` a key file, and never run the scripts with `set -x`.
-- No broadcast without the owner's explicit approval in the conversation.
+  `cat` a key file, and never trace the scripts: they refuse to run under `bash -x`, `set -x` or
+  `SHELLOPTS=xtrace`.
+- No `BROADCAST=1` without the owner's explicit approval in the conversation.

@@ -7,7 +7,7 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IUsdcVault} from "./interfaces/IUsdcVault.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import {Founder, SignerSet, VaultHashes} from "./lib/VaultTypes.sol";
+import {Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, VaultHashes} from "./lib/VaultTypes.sol";
 
 /// @notice Credits USDC vault on Polygon PoS (spec 6). No owner, no proxy, no admin function.
 contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
@@ -57,6 +57,11 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     address[] internal _whitelist;
     mapping(address => bool) public isWhitelisted;
+    address[] internal _pendingWhitelist;
+    uint64 internal _pendingWhitelistAt; // 0 = none
+
+    mapping(MsgKind => uint64) public nonces;
+    mapping(address => uint64) internal _pendingRemoval; // 0 = none
 
     uint64 public nextDepositId;
     uint256 public userUsdc;
@@ -183,8 +188,25 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         emit Deposit(id, msg.sender, amount, creditsTo, maxCsPrice);
     }
 
-    /// @dev Applies matured pending cap and whitelist values. Filled in Task 9.
-    function _applyPending() internal {}
+    /// @dev Applies matured pending cap (Task 9) and whitelist values.
+    function _applyPending() internal {
+        uint64 at = _pendingWhitelistAt;
+        if (at != 0 && block.timestamp >= at) {
+            _replaceWhitelist(_pendingWhitelist);
+            delete _pendingWhitelist;
+            _pendingWhitelistAt = 0;
+        }
+    }
+
+    /// @notice Applies pending values whose delay has passed (also done at the start of state-changing calls).
+    function pokePending() external {
+        _applyPending();
+    }
+
+    function _useNonce(MsgKind kind, uint64 nonce) internal {
+        if (nonce != nonces[kind] + 1) revert BadNonce();
+        nonces[kind] = nonce;
+    }
 
     // ----------------------------------------------------------- signatures
 
@@ -296,6 +318,122 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             if (foundersBelowTwoSince == 0) foundersBelowTwoSince = uint64(block.timestamp);
         } else {
             foundersBelowTwoSince = 0;
+        }
+    }
+
+    // ------------------------------------------------------------- founders
+
+    function pendingFounderRemoval(address founder) external view returns (uint64 effectiveAt) {
+        return _pendingRemoval[founder];
+    }
+
+    /// @notice One signature of the founder itself: removed at once. Otherwise `threshold()` signatures:
+    ///         removed after FOUNDER_REMOVAL_DELAY unless cancelled.
+    function requestFounderRemoval(FounderRemoval calldata r, bytes[] calldata sigs) external nonReentrant {
+        _applyPending();
+        _useNonce(MsgKind.FounderRemoval, r.nonce);
+        if (!isFounder[r.founder]) revert NotFounder(r.founder);
+        bytes32 structHash = VaultHashes.hash(r);
+        if (sigs.length == 1 && _recoverOrZero(structHash, sigs[0]) == r.founder) {
+            _verifySigs(structHash, sigs, 1); // the founder must be a current signer
+            _removeFounder(r.founder);
+            return;
+        }
+        _verifySigs(structHash, sigs, threshold());
+        uint64 effectiveAt = uint64(block.timestamp + FOUNDER_REMOVAL_DELAY);
+        _pendingRemoval[r.founder] = effectiveAt;
+        emit FounderRemovalRequested(r.founder, effectiveAt);
+    }
+
+    /// @notice A majority of the founders in the set cancels a pending threshold removal.
+    function cancelFounderRemoval(FounderRemovalCancel calldata c, bytes[] calldata sigs) external nonReentrant {
+        _applyPending();
+        _useNonce(MsgKind.FounderRemoval, c.nonce);
+        if (_pendingRemoval[c.founder] == 0) revert RemovalNotPending();
+        uint256 required = foundersInSet / 2 + 1;
+        (, uint256 founderSigs) = _verifySigs(VaultHashes.hash(c), sigs, required);
+        if (founderSigs < required) revert NotEnoughSignatures(founderSigs, required);
+        delete _pendingRemoval[c.founder];
+        emit FounderRemovalCancelled(c.founder);
+    }
+
+    function finalizeFounderRemoval(address founder) external {
+        uint64 at = _pendingRemoval[founder];
+        if (at == 0) revert RemovalNotPending();
+        if (block.timestamp < at) revert RemovalNotMature();
+        _removeFounder(founder);
+    }
+
+    function _removeFounder(address founder) internal {
+        isFounder[founder] = false;
+        uint256 len = _founders.length;
+        for (uint256 i = 0; i < len; i++) {
+            if (_founders[i] == founder) {
+                _founders[i] = _founders[len - 1];
+                _founders.pop();
+                break;
+            }
+        }
+        if (isSigner[founder]) foundersInSet--;
+        delete _pendingRemoval[founder];
+        _updateFoundersBelowTwo();
+        emit FounderRemoved(founder);
+    }
+
+    function _recoverOrZero(bytes32 structHash, bytes calldata sig) internal view returns (address signer) {
+        if (sig.length != 65) return address(0);
+        (signer,,) = ECDSA.tryRecover(
+            _hashTypedDataV4(structHash), uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])
+        );
+    }
+
+    // ------------------------------------------------------------ whitelist
+
+    function pendingWhitelist() external view returns (address[] memory list, uint64 effectiveAt) {
+        return (_pendingWhitelist, _pendingWhitelistAt);
+    }
+
+    /// @notice Normal mode: a majority of the founders in the set, at once. Fallback mode (fewer than 2 founders
+    ///         for WHITELIST_FALLBACK_AFTER): more than half of all signers, effective after CHANGE_DELAY.
+    function setWhitelist(Whitelist calldata w, bytes[] calldata sigs) external nonReentrant {
+        _applyPending();
+        _useNonce(MsgKind.Whitelist, w.nonce);
+        uint256 len = w.whitelist.length;
+        if (len > MAX_SIGNERS) revert BadWhitelist();
+        address prev;
+        for (uint256 i = 0; i < len; i++) {
+            address a = w.whitelist[i];
+            if (a <= prev) revert BadWhitelist(); // zero, unsorted or duplicate
+            prev = a;
+        }
+        bytes32 structHash = VaultHashes.hash(w);
+        uint64 since = foundersBelowTwoSince;
+        if (since != 0 && block.timestamp >= since + WHITELIST_FALLBACK_AFTER) {
+            _verifySigs(structHash, sigs, _signers.length / 2 + 1);
+            uint64 effectiveAt = uint64(block.timestamp + CHANGE_DELAY);
+            _pendingWhitelist = w.whitelist;
+            _pendingWhitelistAt = effectiveAt;
+            emit WhitelistSet(w.nonce, effectiveAt);
+        } else {
+            uint256 required = foundersInSet / 2 + 1;
+            (, uint256 founderSigs) = _verifySigs(structHash, sigs, required);
+            if (founderSigs < required) revert NotEnoughSignatures(founderSigs, required);
+            delete _pendingWhitelist; // a later normal change supersedes a pending fallback one
+            _pendingWhitelistAt = 0;
+            _replaceWhitelist(w.whitelist);
+            emit WhitelistSet(w.nonce, uint64(block.timestamp));
+        }
+    }
+
+    function _replaceWhitelist(address[] memory list) internal {
+        uint256 oldLen = _whitelist.length;
+        for (uint256 i = 0; i < oldLen; i++) {
+            isWhitelisted[_whitelist[i]] = false;
+        }
+        delete _whitelist;
+        for (uint256 i = 0; i < list.length; i++) {
+            _whitelist.push(list[i]);
+            isWhitelisted[list[i]] = true;
         }
     }
 }

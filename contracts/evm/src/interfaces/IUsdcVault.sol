@@ -6,6 +6,22 @@ interface IUsdcVault {
     event Deposit(uint64 indexed id, address indexed from, uint256 amount, bytes32 creditsTo, uint64 maxCsPrice);
 
     event SignersUpdated(uint64 indexed nonce, address[] signers);
+    event FounderRemovalRequested(address indexed founder, uint64 effectiveAt);
+    event FounderRemovalCancelled(address indexed founder);
+    event FounderRemoved(address indexed founder);
+    event WhitelistSet(uint64 indexed nonce, uint64 effectiveAt);
+
+    /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemoval` is shared with its cancel.
+    enum MsgKind {
+        FounderRemoval,
+        Whitelist,
+        Cap,
+        Unpause,
+        Block,
+        Migration,
+        GasParams,
+        MinDeposit
+    }
 
     error BadSignature(uint256 index);
     error SignaturesNotSorted(uint256 index);
@@ -27,4 +43,8 @@ interface IUsdcVault {
     error ZeroCreditsTo();
     error CapExceeded();
     error TransferMismatch();
+    error NotFounder(address founder);
+    error RemovalNotPending();
+    error RemovalNotMature();
+    error BadWhitelist();
 }

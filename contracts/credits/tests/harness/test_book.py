@@ -1,0 +1,264 @@
+"""The CS/csUSDC order book (Task 12; §5.4 order book, §5.5 ask/sell, §5.9, §8.3, §10 I4/I5).
+
+The contract is in Normal with three founders (normal(3)); csUSDC reach the users through the mint
+(two approvals of three), as in test_bridge_flow.py. The swap fee is 0.1 %."""
+from decimal import Decimal
+
+import pytest
+
+import bridge as bm
+from bridge import D, I, L, S, attest_vault, b58, key, normal
+
+
+@pytest.fixture
+def bridge(ex, bytecode, recorder, clock, executor):
+    b = bm.deploy(ex, recorder, bytecode, executor=executor)
+    b.rels = normal(b, clock, 3)
+    attest_vault(b, b.rels, user_usdc="10000", next_deposit=10)
+    return b
+
+
+@pytest.fixture
+def carol():
+    return key("carol")
+
+
+@pytest.fixture
+def dave():
+    return key("dave")
+
+
+def mint(b, dep_id, to, amount):
+    """amount − 0.05 bridge fee to `to` (deposit dep_id approved by two of the three founders)."""
+    tx = "0x" + f"{dep_id:064x}"
+    for i, want in ((0, "pending 1"), (1, "minted")):
+        assert b.ok(b.rels[i].node, "approveMint", L(dep_id), S(b58(to)), D(amount), D("0"), S(tx), S("v1")) == want
+
+
+def bal(b, who) -> Decimal:
+    return Decimal(b.get("balanceOf", S(b58(who))))
+
+
+def claimable(b, who) -> Decimal:
+    return Decimal(b.get("getCsClaimable", S(b58(who))))
+
+
+def test_ask_buy_claim_flow(bridge, clock, alice, carol):
+    """§8.3: Carol asks 10,000 CS at 0.01; Alice buy(101, 0) pays 100 to Carol and 0.1 to the fund,
+    gets 10,000 CS claimable, 0.9 unspent; claimCs delivers them."""
+    mint(bridge, 0, alice, "101.05")
+    assert bal(bridge, alice) == Decimal("101")
+    before = bridge.accounts()
+    r = bridge.pay(carol, "10000", "ask|0.01")
+    assert r["ok"] and r["ret"] == "ask 1", r
+    assert bridge.getj("getOrder", L(1)) == {"id": 1, "side": "ask", "owner": b58(carol), "price": "0.010000",
+                                             "remaining": "10000.000000", "filledCs": "0.000000", "at": clock.now}
+    assert [o["id"] for o in bridge.getj("getAsks", I(10))] == [1]
+    a = bridge.accounts()
+    assert Decimal(a["asksEscrow"]) == 10000
+    assert Decimal(a["csLiabilities"]) == Decimal(before["csLiabilities"]) + 10000
+    assert bridge.ok(alice, "buy", D("101"), D("0")) == "bought 10000.000000 for 100.100000"
+    assert bal(bridge, alice) == Decimal("0.9")
+    assert bal(bridge, carol) == Decimal("100")
+    assert claimable(bridge, alice) == 10000
+    assert bridge.get("getOrder", L(1)) == ""
+    a = bridge.accounts()
+    assert Decimal(a["fund"]) == Decimal(before["fund"]) + Decimal("0.1")
+    assert Decimal(a["asksEscrow"]) == 0 and Decimal(a["csClaimable"]) == 10000
+    r = bridge.call(alice, "claimCs")
+    assert r["ok"] and r["emitted"] == [(bridge.address, b58(alice), 10000, 0)]
+    assert Decimal(bridge.accounts()["csLiabilities"]) == Decimal(before["csLiabilities"])
+
+
+def test_buy_with_max_price_and_unspent(bridge, alice, carol, dave):
+    """Asks by price then id; maxPrice stops the matching; the rest stays with the buyer."""
+    mint(bridge, 0, alice, "50.05")
+    assert bridge.pay(carol, "1000", "ask|0.02")["ret"] == "ask 1"
+    assert bridge.pay(dave, "1000", "ask|0.01")["ret"] == "ask 2"
+    assert bridge.pay(carol, "1000", "ask|0.03")["ret"] == "ask 3"
+    assert [o["id"] for o in bridge.getj("getAsks", I(10))] == [2, 1, 3]
+    assert bridge.ok(alice, "buy", D("50"), D("0.02")) == "bought 2000.000000 for 30.030000"
+    assert bal(bridge, alice) == Decimal("19.97")
+    assert bal(bridge, dave) == Decimal("10") and bal(bridge, carol) == Decimal("20")
+    assert [o["id"] for o in bridge.getj("getAsks", I(10))] == [3]
+    bridge.accounts()
+
+
+def test_bid_sell_mirror(bridge, alice, carol):
+    """The mirror of §8.3: Alice bids 10 csUSDC at 0.02; Carol sells 500 CS: 9.99 to Carol, 0.01 to
+    the fund; the 500 CS stay on Alice's bid until she collects them (ruling b)."""
+    mint(bridge, 0, alice, "20.05")
+    before = bridge.accounts()
+    assert int(bridge.ok(alice, "placeBid", D("10"), D("0.02"))) == 1
+    assert bal(bridge, alice) == Decimal("10")
+    a = bridge.accounts()
+    assert Decimal(a["bidEscrow"]) == 10 and Decimal(a["balances"]) == Decimal(before["balances"]) - 10
+    r = bridge.pay(carol, "500", "sell|0")
+    assert r["ok"] and r["ret"] == "sold 500.000000 for 9.990000", r
+    assert bal(bridge, carol) == Decimal("9.99")
+    assert claimable(bridge, alice) == 0 and claimable(bridge, carol) == 0
+    o = bridge.getj("getOrder", L(1))
+    assert (o["side"], o["remaining"], o["filledCs"]) == ("bid", "0.000000", "500.000000")
+    assert bridge.getj("getBids", I(10)) == []                     # closed: not listed
+    a = bridge.accounts()
+    assert Decimal(a["bidEscrow"]) == 0 and Decimal(a["bidFilledCs"]) == 500
+    assert Decimal(a["fund"]) == Decimal(before["fund"]) + Decimal("0.01")
+    bridge.fails(carol, "claimOrder", L(1), prefix="state")         # not hers
+    assert Decimal(bridge.ok(alice, "claimOrder", L(1))) == 500
+    assert claimable(bridge, alice) == 500
+    assert bridge.get("getOrder", L(1)) == ""
+    bridge.fails(alice, "claimOrder", L(1), prefix="state")
+    a = bridge.accounts()
+    assert Decimal(a["bidFilledCs"]) == 0 and Decimal(a["csClaimable"]) == 500
+
+
+def test_sell_partly_unsold_to_claimable(bridge, alice, carol):
+    """sell|minPrice: bids below minPrice are not filled; the unsold CS go to the seller's claim."""
+    mint(bridge, 0, alice, "20.05")
+    bridge.ok(alice, "placeBid", D("2"), D("0.02"))                 # buys 100 CS
+    bridge.ok(alice, "placeBid", D("2"), D("0.01"))
+    r = bridge.pay(carol, "300", "sell|0.015")
+    assert r["ok"] and r["ret"] == "sold 100.000000 for 1.998000", r
+    assert claimable(bridge, carol) == 200
+    assert [b["price"] for b in bridge.getj("getBids", I(10))] == ["0.010000"]
+    bridge.ok(alice, "cancelBid", L(1))                             # closed, 100 CS filled
+    assert claimable(bridge, alice) == 100
+    bridge.ok(alice, "cancelBid", L(2))
+    assert bal(bridge, alice) == Decimal("18")
+    a = bridge.accounts()
+    assert Decimal(a["bidEscrow"]) == 0 and Decimal(a["bidFilledCs"]) == 0
+
+
+def test_cancel_ask_credits_claimable(bridge, alice, carol):
+    assert bridge.pay(carol, "10000", "ask|0.01")["ret"] == "ask 1"
+    bridge.fails(alice, "cancelAsk", L(1), prefix="state")         # not the owner
+    bridge.fails(carol, "cancelBid", L(1), prefix="state")         # not a bid
+    bridge.fails(carol, "cancelAsk", L(7), prefix="state")         # unknown
+    bridge.ok(carol, "cancelAsk", L(1))
+    assert claimable(bridge, carol) == 10000
+    a = bridge.accounts()
+    assert Decimal(a["asksEscrow"]) == 0 and Decimal(a["csClaimable"]) == 10000
+    bridge.fails(carol, "cancelAsk", L(1), prefix="state")
+
+
+def test_order_limits_and_inputs(bridge, alice, carol):
+    """§5.1/§11: 10 CS and 0.10 csUSDC minimum, 20 orders per wallet; bad inputs refunded."""
+    mint(bridge, 0, alice, "10.05")
+    bridge.pay_fails(carol, "9.999999", "ask|0.01", "amount")
+    bridge.fails(alice, "placeBid", D("0.099999"), D("0.01"), prefix="amount")
+    bridge.fails(alice, "placeBid", D("11"), D("0.01"), prefix="amount")              # above the balance
+    bridge.fails(alice, "placeBid", D("1"), D("0.0000001"), prefix="amount")
+    bridge.fails(alice, "placeBid", D("1"), D("0"), prefix="amount")
+    bridge.fails(alice, "buy", D("11"), D("0"), prefix="amount")
+    bridge.fails(alice, "buy", D("1E+5000000"), D("0"), prefix="amount")
+    for i in range(10):
+        assert bridge.pay(carol, "10", "ask|0.01")["ok"]
+        assert bridge.pay(carol, "10", "ask|0.02")["ok"]
+    bridge.pay_fails(carol, "10", "ask|0.01", "limit")
+    for i in range(20):
+        bridge.ok(alice, "placeBid", D("0.1"), D("0.01"))
+    bridge.fails(alice, "placeBid", D("0.1"), D("0.01"), prefix="limit")
+    assert len(bridge.getj("getAsks", I(1000))) == 20                # capped at 100, 20 exist
+    bridge.accounts()
+
+
+def test_self_fill_allowed(bridge, alice):
+    """Self-fills are allowed (marked inside the book for Task 13, D17)."""
+    mint(bridge, 0, alice, "10.05")
+    assert bridge.pay(alice, "100", "ask|0.01")["ret"] == "ask 1"
+    assert bridge.ok(alice, "buy", D("2"), D("0")) == "bought 100.000000 for 1.001000"
+    assert bal(bridge, alice) == Decimal("9.999")
+    assert claimable(bridge, alice) == 100
+    bridge.accounts()
+
+
+def test_full_claim_table_never_blocks_a_maker(deploy_variant, clock, alice, carol, dave):
+    """Ruling b/c with MAX_CLAIMABLE = 2: a taker needs a claim slot of its own (checked first,
+    `limit`, CS refunded); the CS filled into a bid stay on the bid, so a full table never blocks a
+    seller with a slot, and the maker collects them once a slot is free."""
+    t = deploy_variant({"MAX_CLAIMABLE": "2L"})
+    t.rels = normal(t, clock, 3)
+    attest_vault(t, t.rels, user_usdc="10000", next_deposit=10)
+    erin = key("erin")
+    mint(t, 0, alice, "20.05")
+    mint(t, 1, carol, "20.05")
+    assert int(t.ok(alice, "placeBid", D("10"), D("0.02"))) == 1
+    for who in (dave, erin):                                      # two claims of 10 CS: the table is full
+        n = t.pay(who, "10", "ask|0.01")["ret"].split()[1]
+        t.ok(who, "cancelAsk", L(int(n)))
+    t.pay_fails(carol, "500", "sell|0", "limit")                   # no slot for her unsold CS: refunded
+    t.fails(carol, "buy", D("1"), D("0"), prefix="limit")
+    r = t.pay(dave, "500", "sell|0")                               # dave has a slot: sells into Alice's bid
+    assert r["ok"] and r["ret"] == "sold 500.000000 for 9.990000", r
+    assert claimable(t, dave) == 10                                 # nothing unsold
+    t.fails(alice, "claimOrder", L(1), prefix="limit")             # Alice has no slot yet
+    t.fails(alice, "cancelBid", L(1), prefix="limit")
+    r = t.call(carol, "deliverCs", S(b58(dave)))
+    assert r["ok"] and r["emitted"] == [(t.address, b58(dave), 10, 0)]
+    assert Decimal(t.ok(alice, "claimOrder", L(1))) == 500
+    assert claimable(t, alice) == 500
+    t.accounts()
+
+
+@pytest.mark.skip(reason="pause comes with Task 14")
+def test_orders_refused_while_paused(bridge, alice, carol):
+    mint(bridge, 0, alice, "20.05")
+    assert bridge.pay(carol, "100", "ask|0.01")["ok"]
+    # Task 14: pause, then ask/sell/placeBid/buy → "paused"; cancelAsk/cancelBid/claimOrder still open
+    bridge.pay_fails(carol, "100", "ask|0.01", "paused")
+    bridge.pay_fails(carol, "100", "sell|0", "paused")
+    bridge.fails(alice, "placeBid", D("1"), D("0.01"), prefix="paused")
+    bridge.fails(alice, "buy", D("1"), D("0"), prefix="paused")
+    bridge.ok(carol, "cancelAsk", L(1))
+
+
+def test_orders_closed_before_normal(ex, bytecode, recorder, clock, executor, alice):
+    b = bm.deploy(ex, recorder, bytecode, executor=executor)
+    b.pay_fails(alice, "100", "ask|0.01", "state")
+    b.fails(alice, "placeBid", D("1"), D("0.01"), prefix="state")
+    b.fails(alice, "buy", D("1"), D("0"), prefix="state")
+    b.fails(alice, "cancelAsk", L(1), prefix="state")              # open in every state: no such ask
+
+
+def test_invariants_after_trades(bridge, clock, alice, bob, carol, dave):
+    """§10 I4/I5 after a mix of trades: accounts() checks I5 exactly and the CS liabilities sum
+    (claimable + asks escrow + bid fills + bonds + bond deposits + reserve + dust); the liabilities
+    move exactly by the CS paid in minus the CS delivered."""
+    mint(bridge, 0, alice, "300.05")
+    mint(bridge, 1, bob, "77.777777")
+    base = Decimal(bridge.accounts()["csLiabilities"])
+    paid = Decimal(0)
+    for who, amount, text in ((carol, "1234.567891", "ask|0.013"), (dave, "999.999999", "ask|0.017"),
+                              (carol, "50", "ask|0.000001"), (dave, "7777.7", "ask|0.021")):
+        assert bridge.pay(who, amount, text)["ok"]
+        paid += Decimal(amount)
+    assert bridge.ok(alice, "buy", D("12.345678"), D("0")).startswith("bought ")
+    assert bridge.ok(bob, "buy", D("33.333333"), D("0.02")).startswith("bought ")
+    bridge.ok(alice, "placeBid", D("3.333333"), D("0.019"))
+    bridge.ok(bob, "placeBid", D("1.000001"), D("0.03"))
+    bridge.ok(alice, "placeBid", D("0.7"), D("0.011"))
+    for who, amount, text in ((carol, "123.456789", "sell|0"), (dave, "1000", "sell|0.015")):
+        assert bridge.pay(who, amount, text)["ok"]
+        paid += Decimal(amount)
+    a = bridge.accounts()
+    assert Decimal(a["csLiabilities"]) == base + paid
+    delivered = Decimal(0)
+    for who in (alice, bob, carol, dave):
+        owed = claimable(bridge, who)
+        if owed >= Decimal("0.001"):
+            r = bridge.call(who, "claimCs")
+            assert r["ok"] and len(r["emitted"]) == 1
+            integral, fraction = r["emitted"][0][2], r["emitted"][0][3]       # Amount: fraction in 10^-18
+            sent = Decimal(integral) + Decimal(fraction) / Decimal(10) ** 18
+            assert abs(sent - owed) < Decimal("0.000001")                   # the double of the 6-decimal amount
+            delivered += owed - claimable(bridge, who)
+    a = bridge.accounts()
+    assert Decimal(a["csLiabilities"]) == base + paid - delivered
+    for oid in (5, 6, 7):                                         # the bids, also closed ones with CS filled
+        o = bridge.get("getOrder", L(oid))
+        if o:
+            owner = alice if bridge.getj("getOrder", L(oid))["owner"] == b58(alice) else bob
+            bridge.ok(owner, "cancelBid", L(oid))
+    a = bridge.accounts()
+    assert Decimal(a["bidEscrow"]) == 0 and Decimal(a["bidFilledCs"]) == 0
+    assert Decimal(a["csLiabilities"]) == base + paid - delivered

@@ -5,6 +5,7 @@ import com.credits.scapi.v3.SmartContract;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
@@ -62,7 +63,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_APPLY_RELAYER = 11, M_CANCEL_APPLICATION = 12, M_SET_SIGNATURE_URL = 13, M_SET_RELAYER_RETURN = 14,
             M_ROTATE_SIGNER = 15, M_ATTEST = 16, M_ACTIVATE_BOOTSTRAP = 17, M_LEAVE = 18, M_WITHDRAW_BOND = 19,
             M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22, M_REGISTER_VOTER = 23,
-            M_VOTE_APPLICATION = 24, M_ACTIVATE = 25, M_APPEAL = 26;
+            M_VOTE_APPLICATION = 24, M_ACTIVATE = 25, M_APPEAL = 26, M_PLACE_BID = 27, M_BUY = 28,
+            M_CANCEL_ORDER = 29, M_CLAIM_ORDER = 30;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -76,7 +78,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_ALLOWANCE_ENTRIES = 512;  // non-zero (owner, spender) allowances in all (D24)
     static final long MAX_CLAIMABLE = 1024L;       // wallets with CS claimable (D24; full: limit before any change)
     static final int MAX_RETURN_ADDRESSES = 512;   // wallets with a return address other than themselves (D24)
-    static final int MAX_HOLDERS = 20_000;         // csUSDC balance entries (D24: fits 1,600 KB; mints exempt, see Ledger)
+    static final int MAX_HOLDERS = 15_000;         // csUSDC balance entries (D24: fits 1,600 KB with the book; mints exempt, see Ledger)
+    static final int MAX_ORDERS = 2000;            // open orders (asks + bids, closed bids awaiting collection) (§5.1, §11)
+    static final int MAX_ORDERS_PER_WALLET = 20;   // orders per wallet (§5.1, §11)
+    static final int MAX_FILLS = 50;               // fills per call (§5.9, §5.11)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
     static final int MAX_PAYABLE_DATA = 128;       // bytes of the payable text (§5.5)
     static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
@@ -5337,6 +5342,441 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Order book (§5.9; Task 12)
+    // =============================================================================================
+
+    /** An order as the book shows it (not state: the book keeps packed records). */
+    static final class Order {
+        long id;
+        String owner;
+        BigDecimal price;
+        BigDecimal remaining;       // CS for asks, csUSDC for bids (0 for a closed bid)
+        long at;
+        boolean ask;
+        BigDecimal filledCs;        // bids: CS filled into the bid, not yet collected by its maker (ruling b)
+
+        String json() {
+            return Json.obj().put("id", id).put("side", ask ? "ask" : "bid").put("owner", owner)
+                    .put("price", price).put("remaining", remaining).put("filledCs", filledCs).put("at", at).end();
+        }
+    }
+
+    /** One fill (not state). usdc = the cost paid by the buyer side (ceil6), fee = ceil6(usdc × swapFee). */
+    static final class Fill {
+        long orderId;
+        String maker;
+        String taker;
+        BigDecimal price;
+        BigDecimal cs;
+        BigDecimal usdc;
+        BigDecimal fee;
+        BigDecimal refund = Amt.ZERO;   // bids: the remainder of a bid closed by this fill, back to its maker
+        boolean self;                   // taker == maker: allowed, never a qualifying fill (D17, Task 13)
+    }
+
+    /** What one matching call did (not state). unspent: csUSDC of the budget (takeAsks) or CS (sellIntoBids). */
+    static final class TakeResult {
+        BigDecimal cs = Amt.ZERO;
+        BigDecimal usdcGross = Amt.ZERO;
+        BigDecimal fee = Amt.ZERO;
+        BigDecimal unspent = Amt.ZERO;
+        final List<Fill> fills = new ArrayList<>();
+    }
+
+    /**
+     * The CS/csUSDC order book (§5.1, §5.9). Asks escrow CS, bids escrow csUSDC; the book only moves
+     * orders and returns what moved, the outer method applies the money (Ledger.settle for every
+     * csUSDC paid out, csBook.credit for the taker's CS, Rewards.addFee for fees).
+     *
+     * Storage (D24, compact; ruling a): two sorted byte[] of fixed-length records, no String key and
+     * no BigDecimal per order. Ask record (ASK = 64 bytes): priceUnits (long) ‖ id (long) ‖ owner32 ‖
+     * remaining CS units ‖ placed at. Bid record (BID = 72 bytes): (MAX_PRICE_UNITS − priceUnits) ‖
+     * id ‖ owner32 ‖ remaining csUSDC units ‖ placed at ‖ filled CS units. The 16-byte key sorts asks
+     * by price ascending then id and bids by price descending then id (§5.9). An id is found by a
+     * scan (≤ MAX_ORDERS records).
+     *
+     * A bid keeps the CS filled into it on its record until its maker collects them (claimOrder or
+     * cancelBid; ruling b): no taker's call ever writes another wallet's csClaimable, so a full claim
+     * table never blocks a trade. A bid whose remainder cannot buy 0.000001 CS is closed: the
+     * remainder is refunded (Fill.refund) and the record stays, with remaining 0, until its CS are
+     * collected. Closed bids still count toward the limits (MAX_ORDERS, MAX_ORDERS_PER_WALLET).
+     */
+    static final class Book implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int ASK = 64, BID = 72, KEY = 16, ID = 8, OWNER = 16, REM = 48, AT = 56, FILLED = 64;
+        static final long MAX_PRICE_UNITS = 1_000_000_000_000L;     // Amt.MAX_PRICE in 10^-6 units
+        static final BigDecimal MIN_ASK_CS = new BigDecimal("10.000000");
+        static final BigDecimal MIN_BID_USDC = new BigDecimal("0.100000");
+        /** A bid may buy at most 10^12 CS (far above the CS supply), so its filled CS fit a long. */
+        static final BigDecimal MAX_BID_CS = new BigDecimal("1000000000000");
+
+        byte[] asks = Recs.EMPTY;
+        byte[] bids = Recs.EMPTY;
+        BigDecimal asksEscrowCs = Amt.ZERO;     // Σ ask remainders (CS, §10 I4)
+        BigDecimal bidEscrow = Amt.ZERO;        // Σ bid remainders (csUSDC, §10 I5)
+        BigDecimal bidFilledCs = Amt.ZERO;      // Σ CS filled into bids, not yet collected (CS, §10 I4)
+        long nextOrderId = 1L;
+
+        int orderCount() {
+            return asks.length / ASK + bids.length / BID;
+        }
+
+        private static byte[] key(long first, long id) {
+            byte[] k = new byte[KEY];
+            Recs.putLong(k, 0, first);
+            Recs.putLong(k, ID, id);
+            return k;
+        }
+
+        private static long priceUnits(BigDecimal price) {
+            return price.setScale(6, RoundingMode.UNNECESSARY).unscaledValue().longValue();
+        }
+
+        private static long priceAt(byte[] a, int off, boolean ask) {
+            long k = Recs.getLong(a, off);
+            return ask ? k : MAX_PRICE_UNITS - k;
+        }
+
+        /** A positive price, at most 6 decimals, at most Amt.MAX_PRICE. */
+        private static BigDecimal positivePrice(BigDecimal price) {
+            BigDecimal p = Amt.price(price);
+            if (p.signum() == 0) {
+                throw err("amount", "an order needs a positive price");
+            }
+            return p;
+        }
+
+        /** The order limits of §5.1 (`limit`): MAX_ORDERS_PER_WALLET per wallet, MAX_ORDERS in all. */
+        private void checkLimits(byte[] owner) {
+            if (orderCount() >= MAX_ORDERS) {
+                throw err("limit", "at most " + MAX_ORDERS + " open orders");
+            }
+            int n = 0;
+            for (int off = OWNER; off < asks.length; off += ASK) {
+                n += Recs.cmp(asks, off, owner, 32) == 0 ? 1 : 0;
+            }
+            for (int off = OWNER; off < bids.length; off += BID) {
+                n += Recs.cmp(bids, off, owner, 32) == 0 ? 1 : 0;
+            }
+            if (n >= MAX_ORDERS_PER_WALLET) {
+                throw err("limit", "at most " + MAX_ORDERS_PER_WALLET + " orders per wallet");
+            }
+        }
+
+        private long insert(boolean ask, byte[] owner, long first, long remUnits, long now) {
+            long id = nextOrderId;
+            int len = ask ? ASK : BID;
+            byte[] r = Recs.rec(len, key(first, id));
+            System.arraycopy(owner, 0, r, OWNER, 32);
+            Recs.putLong(r, REM, remUnits);
+            Recs.putLong(r, AT, now);
+            byte[] a = ask ? asks : bids;
+            int at = -Recs.find(a, len, r, KEY) - 1;
+            a = Recs.insert(a, len, at, r);
+            if (ask) {
+                asks = a;
+            } else {
+                bids = a;
+            }
+            nextOrderId = id + 1;
+            return id;
+        }
+
+        /** An ask of cs CS at price (§5.5 `ask`): at least 10 CS. The CS are already in the contract. */
+        long placeAsk(String owner, BigDecimal cs, BigDecimal price, long now) {
+            cs = Amt.cs(cs);
+            BigDecimal p = positivePrice(price);
+            if (cs.compareTo(MIN_ASK_CS) < 0) {
+                throw err("amount", "an ask is at least 10 CS");
+            }
+            byte[] o = Addr.key(owner);
+            checkLimits(o);
+            long id = insert(true, o, priceUnits(p), Ledger.units(cs), now);
+            asksEscrowCs = asksEscrowCs.add(cs);
+            return id;
+        }
+
+        /** A bid of usdc csUSDC at price: at least 0.10 csUSDC, buying at least 0.000001 CS. The caller escrows it. */
+        long placeBid(String owner, BigDecimal usdc, BigDecimal price, long now) {
+            usdc = Amt.usdc(usdc);
+            BigDecimal p = positivePrice(price);
+            if (usdc.compareTo(MIN_BID_USDC) < 0) {
+                throw err("amount", "a bid is at least 0.10 csUSDC");
+            }
+            BigDecimal buys = usdc.divide(p, 6, RoundingMode.DOWN);
+            if (buys.signum() == 0) {
+                throw err("amount", "the bid buys less than 0.000001 CS");
+            }
+            if (buys.compareTo(MAX_BID_CS) > 0) {
+                throw err("amount", "a bid buys at most " + MAX_BID_CS.toPlainString() + " CS");
+            }
+            long u = Ledger.units(usdc);
+            byte[] o = Addr.key(owner);
+            checkLimits(o);
+            long id = insert(false, o, MAX_PRICE_UNITS - priceUnits(p), u, now);
+            bidEscrow = bidEscrow.add(usdc);
+            return id;
+        }
+
+        /** The index of the record with this id in a side, or -1. */
+        private int indexOf(boolean ask, long id) {
+            byte[] a = ask ? asks : bids;
+            int len = ask ? ASK : BID;
+            for (int i = 0; i < a.length / len; i++) {
+                if (Recs.getLong(a, i * len + ID) == id) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private Order order(boolean ask, int i) {
+            byte[] a = ask ? asks : bids;
+            int off = i * (ask ? ASK : BID);
+            Order o = new Order();
+            o.ask = ask;
+            o.id = Recs.getLong(a, off + ID);
+            o.owner = Base58.encode(Recs.slice(a, off + OWNER, 32));
+            o.price = Ledger.amount(priceAt(a, off, ask));
+            o.remaining = Ledger.amount(Recs.getLong(a, off + REM));
+            o.at = Recs.getLong(a, off + AT);
+            o.filledCs = ask ? Amt.ZERO : Ledger.amount(Recs.getLong(a, off + FILLED));
+            return o;
+        }
+
+        /** The order with this id (ask or bid, also a closed bid), or null. */
+        Order get(long id) {
+            int i = indexOf(true, id);
+            if (i >= 0) {
+                return order(true, i);
+            }
+            i = indexOf(false, id);
+            return i < 0 ? null : order(false, i);
+        }
+
+        /** An order of this side owned by owner (`state` otherwise); changes nothing. */
+        Order owned(long id, String owner, boolean ask) {
+            int i = indexOf(ask, id);
+            if (i < 0) {
+                throw err("state", "no " + (ask ? "ask" : "bid") + " " + id);
+            }
+            Order o = order(ask, i);
+            if (!o.owner.equals(owner)) {
+                throw err("state", "not the owner of order " + id);
+            }
+            return o;
+        }
+
+        /** Removes the owner's order and returns it (its remaining escrow and, for a bid, its filled CS). */
+        Order cancel(long id, String owner, boolean ask) {
+            Order o = owned(id, owner, ask);
+            int i = indexOf(ask, id);
+            if (ask) {
+                asks = Recs.remove(asks, ASK, i);
+                asksEscrowCs = asksEscrowCs.subtract(o.remaining);
+            } else {
+                bids = Recs.remove(bids, BID, i);
+                bidEscrow = bidEscrow.subtract(o.remaining);
+                bidFilledCs = bidFilledCs.subtract(o.filledCs);
+            }
+            return o;
+        }
+
+        /** Takes the CS filled into the owner's bid (`state` when none) and returns them; a closed bid is removed. */
+        BigDecimal claimFills(long id, String owner) {
+            Order o = owned(id, owner, false);
+            if (o.filledCs.signum() == 0) {
+                throw err("state", "no CS filled into bid " + id);
+            }
+            int i = indexOf(false, id);
+            if (o.remaining.signum() == 0) {
+                bids = Recs.remove(bids, BID, i);
+            } else {
+                Recs.putLong(bids, i * BID + FILLED, 0L);
+            }
+            bidFilledCs = bidFilledCs.subtract(o.filledCs);
+            return o.filledCs;
+        }
+
+        /** Open orders of a side, best first (asks lowest price, bids highest; then id), at most count. */
+        List<Order> list(boolean ask, int count) {
+            List<Order> out = new ArrayList<>();
+            byte[] a = ask ? asks : bids;
+            int len = ask ? ASK : BID;
+            for (int i = 0; i < a.length / len && out.size() < count; i++) {
+                if (Recs.getLong(a, i * len + REM) > 0) {
+                    out.add(order(ask, i));
+                }
+            }
+            return out;
+        }
+
+        static BigDecimal ceil6(BigDecimal v) {
+            return v.setScale(6, RoundingMode.CEILING);
+        }
+
+        static BigDecimal floor6(BigDecimal v) {
+            return v.setScale(6, RoundingMode.DOWN);
+        }
+
+        /**
+         * The closed-form fill of §5.9 (F9) for a buyer with `rem` csUSDC left (fee included) at
+         * `price`, at most maxQty CS: {qty, cost, fee, steps}. cost = ceil6(qty × price), fee =
+         * ceil6(cost × rate), cost + fee ≤ rem, qty the largest such 6-decimal quantity. cMax, the
+         * largest cost with cMax + ceil6(cMax × rate) ≤ rem, starts from floor6(rem / (1 + rate))
+         * with at most 2 steps of 0.000001; qty = floor6(cMax / price) with at most 2 further steps.
+         * No unbounded step-down loop (10^6 steps at a price of 0.000001). qty 0: nothing fits.
+         */
+        static BigDecimal[] budgetFill(BigDecimal rem, BigDecimal price, BigDecimal rate, BigDecimal maxQty) {
+            int steps = 0;
+            BigDecimal c = rem.divide(BigDecimal.ONE.add(rate), 6, RoundingMode.DOWN);
+            while (c.signum() > 0 && c.add(ceil6(c.multiply(rate))).compareTo(rem) > 0 && steps < 2) {
+                c = c.subtract(Amt.UNIT);
+                steps++;
+            }
+            BigDecimal qty = c.signum() > 0 ? c.divide(price, 6, RoundingMode.DOWN).min(maxQty) : Amt.ZERO;
+            BigDecimal cost = ceil6(qty.multiply(price));
+            BigDecimal fee = ceil6(cost.multiply(rate));
+            for (int k = 0; k < 2 && qty.signum() > 0 && cost.add(fee).compareTo(rem) > 0; k++) {
+                qty = qty.subtract(Amt.UNIT);
+                cost = ceil6(qty.multiply(price));
+                fee = ceil6(cost.multiply(rate));
+                steps++;
+            }
+            if (qty.signum() <= 0 || cost.add(fee).compareTo(rem) > 0) {
+                return new BigDecimal[] {Amt.ZERO, Amt.ZERO, Amt.ZERO, BigDecimal.valueOf(steps)};
+            }
+            return new BigDecimal[] {qty, cost, fee, BigDecimal.valueOf(steps)};
+        }
+
+        private static Fill fill(long id, String maker, String taker, BigDecimal price, BigDecimal cs, BigDecimal usdc,
+                                 BigDecimal fee) {
+            Fill f = new Fill();
+            f.orderId = id;
+            f.maker = maker;
+            f.taker = taker;
+            f.price = price;
+            f.cs = cs;
+            f.usdc = usdc;
+            f.fee = fee;
+            f.self = maker.equals(taker);
+            return f;
+        }
+
+        /**
+         * A buyer takes asks from the lowest price, then the oldest (§5.9), spending at most budget
+         * csUSDC including the fee, not above maxPrice (null = no limit), within [floor, ceil] of the
+         * band (ceil null = none): matching starts at the first ask ≥ floor and stops above ceil. At
+         * most maxFills fills; a fill below 0.000001 CS stops the order. The asks' CS leave the escrow.
+         */
+        TakeResult takeAsks(String taker, BigDecimal budget, BigDecimal maxPrice, BigDecimal floor, BigDecimal ceil,
+                            BigDecimal feeRate, int maxFills) {
+            TakeResult r = new TakeResult();
+            BigDecimal rem = Amt.usdc(budget);
+            long top = MAX_PRICE_UNITS;
+            if (ceil != null) {
+                top = Math.min(top, priceUnits(floor6(ceil)));
+            }
+            if (maxPrice != null && maxPrice.signum() > 0) {
+                top = Math.min(top, priceUnits(maxPrice));
+            }
+            long bottom = floor == null ? 0L : priceUnits(ceil6(floor));
+            int i = Recs.lower(asks, ASK, key(bottom, 0L), KEY);
+            while (i < asks.length / ASK && r.fills.size() < maxFills) {
+                int off = i * ASK;
+                long pu = Recs.getLong(asks, off);
+                if (pu > top) {
+                    break;
+                }
+                BigDecimal p = Ledger.amount(pu);
+                long remUnits = Recs.getLong(asks, off + REM);
+                BigDecimal[] f = budgetFill(rem, p, feeRate, Ledger.amount(remUnits));
+                if (f[0].signum() == 0) {
+                    break;
+                }
+                long id = Recs.getLong(asks, off + ID);
+                String maker = Base58.encode(Recs.slice(asks, off + OWNER, 32));
+                long left = remUnits - Ledger.units(f[0]);
+                if (left == 0L) {
+                    asks = Recs.remove(asks, ASK, i);
+                } else {
+                    Recs.putLong(asks, off + REM, left);
+                    i++;
+                }
+                asksEscrowCs = asksEscrowCs.subtract(f[0]);
+                rem = rem.subtract(f[1]).subtract(f[2]);
+                r.cs = r.cs.add(f[0]);
+                r.usdcGross = r.usdcGross.add(f[1]);
+                r.fee = r.fee.add(f[2]);
+                r.fills.add(fill(id, maker, taker, p, f[0], f[1], f[2]));
+            }
+            r.unspent = rem;
+            return r;
+        }
+
+        /**
+         * A seller sells cs CS into bids from the highest price, then the oldest (§5.5 `sell`), not
+         * below minPrice (0 = any), within [floor, ceil] of the band. Per fill: qty = min(CS left,
+         * floor6(bid remainder / price)), the bid pays cost = ceil6(qty × price) (≤ its remainder),
+         * the fee ceil6(cost × rate) comes from the seller's proceeds (§8.3), so the seller gets
+         * cost − fee = floor6(qty × price − fee). The CS stay on the bid record (filled CS, ruling b).
+         * unspent = the CS not sold.
+         */
+        TakeResult sellIntoBids(String seller, BigDecimal cs, BigDecimal minPrice, BigDecimal floor, BigDecimal ceil,
+                                BigDecimal feeRate, int maxFills) {
+            TakeResult r = new TakeResult();
+            BigDecimal left = Amt.cs(cs);
+            long bottom = floor == null ? 0L : priceUnits(ceil6(floor));
+            if (minPrice != null && minPrice.signum() > 0) {
+                bottom = Math.max(bottom, priceUnits(minPrice));
+            }
+            long top = ceil == null ? MAX_PRICE_UNITS : Math.min(MAX_PRICE_UNITS, priceUnits(floor6(ceil)));
+            int i = Recs.lower(bids, BID, key(MAX_PRICE_UNITS - top, 0L), KEY);
+            for (; i < bids.length / BID && r.fills.size() < maxFills && left.signum() > 0; i++) {
+                int off = i * BID;
+                long pu = MAX_PRICE_UNITS - Recs.getLong(bids, off);
+                if (pu < bottom) {
+                    break;
+                }
+                long remUnits = Recs.getLong(bids, off + REM);
+                if (remUnits == 0L) {
+                    continue;                       // closed, waiting for its maker to collect the CS
+                }
+                BigDecimal p = Ledger.amount(pu);
+                BigDecimal rem = Ledger.amount(remUnits);
+                BigDecimal qty = left.min(rem.divide(p, 6, RoundingMode.DOWN));
+                if (qty.signum() == 0) {
+                    continue;                       // never for an open bid: it is closed when it cannot buy
+                }
+                BigDecimal cost = ceil6(qty.multiply(p));
+                BigDecimal fee = ceil6(cost.multiply(feeRate));
+                BigDecimal after = rem.subtract(cost);
+                BigDecimal refund = Amt.ZERO;
+                if (after.signum() > 0 && after.divide(p, 6, RoundingMode.DOWN).signum() == 0) {
+                    refund = after;                 // cannot buy 0.000001 CS any more: closed, refunded
+                    after = Amt.ZERO;
+                }
+                long id = Recs.getLong(bids, off + ID);
+                String maker = Base58.encode(Recs.slice(bids, off + OWNER, 32));
+                Recs.putLong(bids, off + REM, Ledger.units(after));
+                Recs.putLong(bids, off + FILLED, Recs.getLong(bids, off + FILLED) + Ledger.units(qty));
+                bidEscrow = bidEscrow.subtract(cost).subtract(refund);
+                bidFilledCs = bidFilledCs.add(qty);
+                left = left.subtract(qty);
+                r.cs = r.cs.add(qty);
+                r.usdcGross = r.usdcGross.add(cost);
+                r.fee = r.fee.add(fee);
+                Fill f = fill(id, maker, seller, p, qty, cost, fee);
+                f.refund = refund;
+                r.fills.add(f);
+            }
+            r.unspent = left;
+            return r;
+        }
+    }
+
+    // =============================================================================================
     // Rewards (the fund only; Task 15 completes it)
     // =============================================================================================
 
@@ -5373,12 +5813,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         BigDecimal bondAmount;      // CS bond for new applicants (D20)
         BigDecimal bridgeFee;       // csUSDC per direction, to the fund (§11: 0.05, ≤ 1)
         BigDecimal minWithdrawal;   // csUSDC, burnForEvm minimum (§11: 5, ≥ bridgeFee + 1)
+        BigDecimal swapFee;         // taker fee rate of the order book (§11: 0.1 %, ≤ 1 %)
 
         static Params initial() {
             Params p = new Params();
             p.bondAmount = BigDecimal.valueOf(BOND_INITIAL).setScale(6);
             p.bridgeFee = new BigDecimal("0.050000");
             p.minWithdrawal = new BigDecimal("5.000000");
+            p.swapFee = new BigDecimal("0.001");
             return p;
         }
     }
@@ -5854,8 +6296,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return C_BOOTSTRAP | C_NORMAL;
                 case M_ROTATE_SIGNER:           // not in §5.12: closed before Normal (no vault, set 0 pending);
                     return ALL & ~(C_BOOTSTRAP | C_AWAITING);   // open in Normal, also paused or blocked
-                case M_PAYABLE_ORDER:           // ask/sell: Normal only
+                case M_PAYABLE_ORDER:           // §5.12: ask/sell, placeBid, buy: Normal only, not paused, not blocked
+                case M_PLACE_BID:
+                case M_BUY:
                     return C_NORMAL;
+                case M_CANCEL_ORDER:            // §5.12: cancelAsk, cancelBid in every state
+                case M_CLAIM_ORDER:             // collecting the CS filled into a bid: like a cancel (ruling b)
+                    return ALL;
                 case M_WITHDRAW_BOND_DEPOSIT:   // Decision 7: any state, not while paused (C1)
                     return ALL & ~(C_PAUSED | C_FULL);
                 case M_APPROVE_MINT:            // Normal; blocked (ids < blockDepositLimit); not paused
@@ -5930,6 +6377,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Trust trust = new Trust();
     private final Digests digests = new Digests();
     private final Voters voters = new Voters();
+    private final Book book = new Book();
 
     public CsUsdcBridge() {
         super();
@@ -6039,8 +6487,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /**
-     * Incoming CS (§5.5). Every invalid payment throws, so the node returns the CS. Until Tasks
-     * 12-13 ask and sell are refused.
+     * Incoming CS (§5.5). Every invalid payment throws, so the node returns the CS. `bond` (Decision
+     * 7), `ask|price` (an ask of the amount, returns "ask <id>"), `sell|minPrice` (into the bids,
+     * returns "sold <cs> for <net>"; the unsold CS to the caller's csClaimable, whose slot is checked
+     * first: with none the payment throws `limit` and the CS go back).
      */
     @Override
     public String payable(BigDecimal amount, byte[] userData) {
@@ -6063,7 +6513,27 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             return ret;
         }
-        throw err("state", "not yet");
+        if (cmd.kind == Payable.ASK) {
+            requireMarket();
+            return "ask " + book.placeAsk(initiator, cs, cmd.price, now);
+        }
+        // sell (§5.5): the unsold CS go to the seller's csClaimable, so its slot is checked before any change
+        csBook.checkCredit(initiator);
+        TakeResult r = book.sellIntoBids(initiator, cs, cmd.price, Amt.ZERO, null, params.swapFee, MAX_FILLS);
+        BigDecimal net = r.usdcGross.subtract(r.fee);
+        for (Fill f : r.fills) {
+            if (f.refund.signum() > 0) {
+                ledger.settle(f.maker, f.refund);       // the remainder of a closed bid, back to its maker
+            }
+        }
+        if (net.signum() > 0) {
+            ledger.settle(initiator, net);
+        }
+        if (r.fee.signum() > 0) {
+            rewards.addFee(r.fee);
+        }
+        csBook.credit(initiator, r.unspent);
+        return "sold " + r.cs.toPlainString() + " for " + net.toPlainString();
     }
 
     /** True for the node wallet of a relayer record (any status until compacted: it holds or may hold a bond). */
@@ -6223,6 +6693,129 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             throw err("time", "a bond deposit is locked for 7 days after the last payment");
         }
         csBook.bondToClaim(initiator);
+    }
+
+    // ---- Order book (§5.4, §5.9) --------------------------------------------------------------
+
+    /** Placing orders needs a reference price (§5.9: none while it is 0; Task 13 replaces it by the band). */
+    private void requireMarket() {
+        if (life.conservativePrice == null || life.conservativePrice.signum() <= 0) {
+            throw err("state", "no reference price: orders cannot be placed");
+        }
+    }
+
+    /** A bid of csUsdcAmount csUSDC at price (§5.4): escrowed from the caller's balance. Returns the order id. */
+    public long placeBid(BigDecimal csUsdcAmount, BigDecimal price) {
+        long now = begin(M_PLACE_BID);
+        requireMarket();
+        BigDecimal v = Amt.usdc(csUsdcAmount);
+        BigDecimal b = ledger.balance(initiator);
+        if (b.compareTo(v) < 0) {
+            throw err("amount", "balance " + b.toPlainString() + " below " + v.toPlainString());
+        }
+        long id = book.placeBid(initiator, v, price, now);
+        ledger.debit(initiator, v);
+        return id;
+    }
+
+    /** Cancels the caller's ask: its remaining CS to the caller's csClaimable (a free slot checked first). */
+    public void cancelAsk(long id) {
+        begin(M_CANCEL_ORDER);
+        book.owned(id, initiator, true);
+        csBook.checkCredit(initiator);
+        Order o = book.cancel(id, initiator, true);
+        csBook.credit(initiator, o.remaining);
+    }
+
+    /**
+     * Cancels the caller's bid (also a closed one): the remaining csUSDC back to its balance
+     * (Ledger.settle), the CS filled into it to its csClaimable (a free slot checked first).
+     */
+    public void cancelBid(long id) {
+        begin(M_CANCEL_ORDER);
+        Order o = book.owned(id, initiator, false);
+        if (o.filledCs.signum() > 0) {
+            csBook.checkCredit(initiator);
+        }
+        book.cancel(id, initiator, false);
+        if (o.remaining.signum() > 0) {
+            ledger.settle(initiator, o.remaining);
+        }
+        csBook.credit(initiator, o.filledCs);
+    }
+
+    /**
+     * Collects the CS filled into the caller's bid into its csClaimable (ruling b: fills never
+     * write the maker's claim); the bid stays open, or is removed when closed. Returns the CS.
+     */
+    public BigDecimal claimOrder(long id) {
+        begin(M_CLAIM_ORDER);
+        book.owned(id, initiator, false);
+        csBook.checkCredit(initiator);
+        BigDecimal cs = book.claimFills(id, initiator);
+        csBook.credit(initiator, cs);
+        return cs;
+    }
+
+    /**
+     * Buys CS from the asks (§5.4, §5.9): spends at most maxCsUsdc including the swap fee, not above
+     * maxPrice (0 = no limit), at most 50 fills. The sellers' csUSDC through Ledger.settle, the fee
+     * to the fund, the CS to the caller's csClaimable (its slot checked before any change).
+     * Returns "bought <cs> for <spent>".
+     */
+    public String buy(BigDecimal maxCsUsdc, BigDecimal maxPrice) {
+        begin(M_BUY);
+        BigDecimal budget = Amt.usdc(maxCsUsdc);
+        BigDecimal mp = Amt.price(maxPrice);
+        BigDecimal b = ledger.balance(initiator);
+        if (b.compareTo(budget) < 0) {
+            throw err("amount", "balance " + b.toPlainString() + " below " + budget.toPlainString());
+        }
+        csBook.checkCredit(initiator);
+        TakeResult r = book.takeAsks(initiator, budget, mp.signum() == 0 ? null : mp, Amt.ZERO, null,
+                params.swapFee, MAX_FILLS);
+        for (Fill f : r.fills) {
+            ledger.settle(f.maker, f.usdc);
+        }
+        BigDecimal spent = r.usdcGross.add(r.fee);
+        if (spent.signum() > 0) {
+            ledger.debit(initiator, spent);
+        }
+        if (r.fee.signum() > 0) {
+            rewards.addFee(r.fee);
+        }
+        csBook.credit(initiator, r.cs);
+        return "bought " + r.cs.toPlainString() + " for " + spent.toPlainString();
+    }
+
+    private static String orders(List<Order> list) {
+        StringBuilder sb = new StringBuilder("[");
+        for (Order o : list) {
+            if (sb.length() > 1) {
+                sb.append(',');
+            }
+            sb.append(o.json());
+        }
+        return sb.append(']').toString();
+    }
+
+    /** The open asks, lowest price first, then id; at most count (≤ 100). */
+    @Getter
+    public String getAsks(int count) {
+        return orders(book.list(true, Math.max(0, Math.min(count, MAX_LIST))));
+    }
+
+    /** The open bids, highest price first, then id; at most count (≤ 100). Closed bids are not listed. */
+    @Getter
+    public String getBids(int count) {
+        return orders(book.list(false, Math.max(0, Math.min(count, MAX_LIST))));
+    }
+
+    /** {"id","side","owner","price","remaining","filledCs","at"} of an order (also a closed bid), or "". */
+    @Getter
+    public String getOrder(long id) {
+        Order o = book.get(id);
+        return o == null ? "" : o.json();
     }
 
     // ---- Bridge (§5.4, §5.7) ------------------------------------------------------------------
@@ -7502,7 +8095,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /**
      * Every account of the two ledgers (§10 I4, I5): csUSDC (supply, balances, bid escrow, fund, dust:
      * balances left below 0.01 csUSDC, D24) and
-     * CS (claimable, ask escrow, bonds, bond deposits, slash reserve, dust, liabilities; claims
+     * CS (claimable, ask escrow, CS filled into bids not yet collected, bonds, bond deposits, slash
+     * reserve, dust, liabilities; claims
      * and dust may hold more than 6 decimals: each is shown rounded down and csLiabilities is the
      * sum of the shown values, so the identity is exact and the hidden part is below 2 x 10^-6). Areas not
      * built yet report 0. It iterates the balances, so it is a getter only.
@@ -7512,16 +8106,18 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return Json.obj()
                 .put("supply", ledger.totalSupply)
                 .put("balances", ledger.sumBalances())
-                .put("bidEscrow", Amt.ZERO)
+                .put("bidEscrow", book.bidEscrow)
                 .put("fund", rewards.buybackFund)
                 .put("usdcDust", ledger.dust)
                 .put("csClaimable", csBook.sumClaimable().setScale(6, RoundingMode.DOWN))
-                .put("asksEscrow", Amt.ZERO)
+                .put("asksEscrow", book.asksEscrowCs)
+                .put("bidFilledCs", book.bidFilledCs)
                 .put("bonds", registry.sumBonds())
                 .put("bondDeposits", csBook.sumBondDeposits())
                 .put("reserve", registry.slashReserveCs)
                 .put("dust", csBook.dust.setScale(6, RoundingMode.DOWN))
-                .put("csLiabilities", csBook.sumClaimable().setScale(6, RoundingMode.DOWN).add(registry.sumBonds())
+                .put("csLiabilities", csBook.sumClaimable().setScale(6, RoundingMode.DOWN).add(book.asksEscrowCs)
+                        .add(book.bidFilledCs).add(registry.sumBonds())
                         .add(csBook.sumBondDeposits()).add(registry.slashReserveCs)
                         .add(csBook.dust.setScale(6, RoundingMode.DOWN)))
                 .end();

@@ -11,9 +11,9 @@ no admin method: `burn` always throws `use burnForEvm`, `setFrozen` always throw
 nothing.
 
 The contract is built task by task. The skeleton has the token core (`transfer`, `transferFrom`,
-`approve` and the getters), `getTime` and `getAccounts`. Incoming and outgoing CS: `payable` (`bond` only; `ask` and `sell`
-are refused until the order book), `deliverCs`, `claimCs`, `setReturnAddress`,
-`withdrawBondDeposit` and the getter `getCsClaimable`.
+`approve` and the getters), `getTime` and `getAccounts`. Incoming and outgoing CS: `payable` (`bond`,
+`ask`, `sell`), `deliverCs`, `claimCs`, `setReturnAddress`, `withdrawBondDeposit` and the getter
+`getCsClaimable`. The order book: see "Order book" below.
 
 Bond deposits (`payable` `bond` before `applyRelayer`) are kept for at most `MAX_BOND_DEPOSITS` (64)
 wallets. When the table is full a new depositor evicts the stalest deposit of a wallet with no relayer
@@ -72,7 +72,8 @@ executors; the node runs the executor with `-Xmx768m`). `StateBudgetTest` (in th
 `MAX_HOLDERS`, prints the size of each structure and fails above **1,600 KB** (2 MB − 20 %).
 Every map now has a bound in code.
 
-Bounds (D24): `MAX_HOLDERS` 20,000; `MINT_WINDOW` and `MAX_MINT_RECORDS` 256; `WITHDRAWAL_BUCKET`
+Bounds (D24): `MAX_HOLDERS` 15,000 (20,000 before Task 12: lowered so the order book fits with
+100 KB left for Tasks 13–18); `MAX_ORDERS` 2,000 orders of 64 (ask) or 72 (bid) bytes; `MINT_WINDOW` and `MAX_MINT_RECORDS` 256; `WITHDRAWAL_BUCKET`
 256 (so 256–511 records kept in full); bucket roots folded by `ROOT_FOLD` (1,024) into at most
 `MAX_ROOT_FOLDS` (256) fold roots, so at most `MAX_WITHDRAWALS` = 256 × 1,024 × 256 ≈ 67 M
 withdrawals ever (≈ 367 years at 500 a day; `limit` beyond); `MAX_SIGNER_HISTORY` 2,048 (which
@@ -82,7 +83,7 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 
 | Structure | Bytes |
 |---|---:|
-| Ledger: 20,000 balances (800,027) + 512 allowances (37,403) | 837,852 |
+| Ledger: 15,000 balances (600,027) + 512 allowances (37,403) | 637,852 |
 | Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 52,813 (8 of them applications with a full vote bitmap, all 64 with the slash-reserve fields of Task 11), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 245,412 |
 | Attest (the `voters` tallies: 2 days × 1,024 voters, 16 chunks) | 118,496 |
 | Voters: 1,024 voters × 49 bytes (Task 10) | 50,251 |
@@ -91,10 +92,11 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | CsBook: 1,024 claims, 512 return addresses, 64 bond deposits | 86,441 |
 | Trust: 1,024 wallets | 36,982 |
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
-| Life, Params, PauseState, Rewards | 3,574 |
-| **Total** (budget 1,638,400) | **1,576,918** |
+| Book: 2,000 bids of 72 bytes, each with filled CS (Task 12) | 144,576 |
+| Life, Params, PauseState, Rewards | 3,638 |
+| **Total** (budget 1,638,400) | **1,521,558** |
 
-A balance costs 40 bytes; 61,482 bytes are left (≈ 1,530 balances, or later state).
+A balance costs 40 bytes; 116,842 bytes are left for Tasks 13–18.
 
 **Liveness margins.** `MINT_WINDOW` 256: approvals are accepted for ids below `mintedBelow` + 256,
 so one deposit that never mints holds back the ones 256 ids later (deposits are minted within
@@ -106,7 +108,7 @@ withdrawals, ≈ 12 h at 500 withdrawals a day; relayers must fetch the records 
 never fail, see the holder policy); each mint costs a real deposit of at least the vault's
 `minDeposit`. The state then grows past the budget, but the cost degrades gracefully: measured
 ≈ 20 ms per MB per call (≈ 80 ms per call at 4 MB). (2) Holder-cap griefing: anyone can hold
-20,000 entries at 1 csUSDC each (≈ 20,000 USDC tied up, recoverable) and so block new holders by
+15,000 entries at 1 csUSDC each (≈ 15,000 USDC tied up, recoverable) and so block new holders by
 transfer (`limit`) until entries empty; mints still reach new holders. The allowance and
 return-address tables cannot be filled by empty wallets: a new allowance needs a balance entry and
 goes with it; a return address needs a claim or a bond deposit and goes with them.
@@ -142,6 +144,8 @@ canonical base58 is accepted: `address`), Polygon addresses as 20 bytes, hashes 
 | `Voters` | per voter slot (indexed by slot, not sorted): key32 ‖ registeredAt ‖ state (0 free, 1 unknown, 2 false, 3 true) ‖ lastPositiveDay (int) ‖ decidedDay (int) |
 | `Relayer.voted` | 128 bytes: bit `v` = voter slot `v` voted (finding 10), only while the application is open; `voteStart` a long |
 | `Mints.recentMintAt` | id ‖ time |
+| `Book.asks` | priceUnits ‖ id ‖ owner32 ‖ remaining CS units ‖ placed at (64 bytes) |
+| `Book.bids` | (10¹² − priceUnits) ‖ id ‖ owner32 ‖ remaining csUSDC units ‖ placed at ‖ filled CS units (72 bytes) |
 | `Withdrawals` | per record kind ‖ from32 ‖ to20 ‖ time ‖ amount units (long) [‖ creditsTo32 ‖ fallback20]; the claim hash is recomputed (`add` checks the caller's); roots 32 bytes each in one array |
 
 Getters keep their output formats; ties that a former `TreeMap<String, …>` broke by text order
@@ -255,7 +259,40 @@ the order shown; amounts are strings.
 | `getVoters(from, count)` | `[{"slot","wallet","registeredAt","eligible"}]`: the registered voters with slot ≥ `from`, by slot, at most `count` (≤ 100); the list the relayers attest (Decision 26) |
 | `getApplication(id)` | `{"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
 | `getReserve(relayerId)` | `{"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}`: the slash reserve of a slashed relayer whose record is kept (`appealHash` `""` = no appeal; `proverProposal` the automatic pay-prover proposal was created), or `""` |
-| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
+| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
+| `getAsks(count)`, `getBids(count)` | `[{"id","side","owner","price","remaining","filledCs","at"}]`: open orders best first (asks lowest price, bids highest, then id), at most `count` (≤ 100); a closed bid (remaining 0, CS to collect) is not listed |
+| `getOrder(id)` | `{"id","side":"ask\|bid","owner","price","remaining","filledCs","at"}` (`remaining` CS for an ask, csUSDC for a bid; `filledCs` 0 for an ask), also a closed bid, or `""` |
+
+## Order book (Task 12; §5.4, §5.5, §5.9)
+
+- `payable` `ask|<price>` (≥ 10 CS; returns `ask <id>`), `placeBid(csUsdcAmount, price)` (≥ 0.10 csUSDC,
+  escrowed from the balance, must buy ≥ 0.000001 CS and ≤ 10¹² CS; returns the id), `buy(maxCsUsdc,
+  maxPrice)` (`maxPrice` 0 = no limit; returns `bought <cs> for <spent>`), `payable` `sell|<minPrice>`
+  (0 = any; returns `sold <cs> for <net>`): Normal only, not paused (§5.12). Placing needs the
+  conservative price > 0 (`state`; Task 13 replaces it by the band). `cancelAsk(id)`, `cancelBid(id)`,
+  `claimOrder(id)`: every state, the owner only (`state`).
+- Limits: `MAX_ORDERS` 2,000 records in all (closed bids awaiting collection count), 20 per wallet
+  (`limit`); prices tick 10⁻⁶, > 0, ≤ 10⁶ (`amount`). At most 50 fills per call.
+- Matching (§5.9): asks by price ascending then id, bids by price descending then id. A buyer pays
+  `cost = ceil6(qty × price)` per fill plus `fee = ceil6(cost × swapFee)` (0.1 %) to the fund; `qty` is
+  rounded down. A budget-limited fill is computed in closed form (F9): `cMax` from
+  `floor6(remaining / (1 + fee))` with at most 2 corrective steps, `qty = floor6(cMax / price)` with
+  at most 2 more, so no step-down loop at any price. A seller into a bid gets `cost − fee` (the fee
+  from its proceeds, §8.3); the bid pays `cost` from its escrow. A bid whose remainder cannot buy
+  0.000001 CS is closed and the remainder goes back to its maker (`Ledger.settle`).
+- Money: every csUSDC paid out (ask makers, sellers, bid refunds and cancels) goes through
+  `Ledger.settle` (exempt from the holder rule, never refused); the bid escrow is taken with
+  `Ledger.debit`. All amounts are 6-decimal, so I4/I5 hold exactly; a settled remainder below 0.01 on
+  a new entry goes to `usdcDust` (D24).
+- **CS of bid makers** (ruling b): the CS filled into a bid stay on the bid record (`filledCs`,
+  `getAccounts` `bidFilledCs`) until the maker calls `claimOrder(id)` (the bid stays open, or is
+  removed when closed) or `cancelBid(id)`, which credit its `csClaimable` after the free-slot check.
+  A trade never writes another wallet's claim, so a full claim table never blocks a taker or seller.
+- **Taker CS**: the CS bought by `buy` and the unsold CS of `sell` go to the caller's `csClaimable`;
+  the caller's slot is checked before any change (`limit`; a `sell` then throws and the node returns
+  the CS). `cancelAsk` checks the slot the same way.
+- Self-fills (taker = maker) are allowed; each `Fill` carries `self` so Task 13 can exclude them from
+  qualifying fills (D17).
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
 

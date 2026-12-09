@@ -98,6 +98,24 @@ final class StateBudgetTest {
         return b;
     }
 
+    /**
+     * The order book at its bound (Task 12): MAX_ORDERS bids (a bid record is the longest: it also
+     * holds the CS filled into it, ruling b), 20 per wallet, large amounts, distinct prices.
+     */
+    static CsUsdcBridge.Book book() {
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        for (int i = 0; i < CsUsdcBridge.MAX_ORDERS; i++) {
+            b.placeBid(wallet(15, i / CsUsdcBridge.MAX_ORDERS_PER_WALLET), new BigDecimal("123456.789012"),
+                    new BigDecimal("0.012345").add(BigDecimal.valueOf(i, 6)), T0 + i);
+        }
+        for (int i = 0; i < CsUsdcBridge.MAX_ORDERS; i++) {
+            CsUsdcBridge.Recs.putLong(b.bids, i * CsUsdcBridge.Book.BID + CsUsdcBridge.Book.FILLED, 999_999_999_999_999L);
+        }
+        b.bidFilledCs = new BigDecimal("1999999999999.998000");
+        Check.eq(CsUsdcBridge.MAX_ORDERS, b.orderCount());
+        return b;
+    }
+
     /** As MintsTest.testWorstCaseSerializedSize: full pending window and full records, 3 hashes each. */
     static CsUsdcBridge.Mints mints() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
@@ -359,6 +377,7 @@ final class StateBudgetTest {
                 csBook());
         parts.put(mintName, mints());
         parts.put("Rewards", new CsUsdcBridge.Rewards());
+        parts.put("Book (" + CsUsdcBridge.MAX_ORDERS + " bids with filled CS)", book());
         parts.put(wdName, withdrawals());
         parts.put(regName, registry());
         parts.put("Attest (participation, conditions, voters, exact kinds at bounds)", attest());

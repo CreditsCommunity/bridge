@@ -322,8 +322,8 @@ class Bridge:
         a = self.getj("getAccounts")
         dec = {k: Decimal(v) for k, v in a.items()}
         assert dec["balances"] + dec["bidEscrow"] + dec["fund"] + dec["usdcDust"] == dec["supply"], f"I5 broken: {a}"
-        cs = (dec["csClaimable"] + dec["asksEscrow"] + dec["bonds"] + dec["bondDeposits"] + dec["reserve"]
-              + dec["dust"])
+        cs = (dec["csClaimable"] + dec["asksEscrow"] + dec["bidFilledCs"] + dec["bonds"] + dec["bondDeposits"]
+              + dec["reserve"] + dec["dust"])
         assert cs == dec["csLiabilities"], f"I4 liabilities do not add up: {a}"
         return a
 

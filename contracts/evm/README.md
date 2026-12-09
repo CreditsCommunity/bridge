@@ -1,4 +1,4 @@
-# Credits USDT vault (BSC)
+# Credits USDC vault (Polygon PoS)
 
 Dependencies are not vendored (`lib/` is gitignored). Install them from this directory:
 

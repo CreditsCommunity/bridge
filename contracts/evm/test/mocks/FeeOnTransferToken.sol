@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
 /// @notice Token that burns 1% of every transfer between accounts.
-contract FeeOnTransferToken is ERC20("Fee USDT", "fUSDT") {
+contract FeeOnTransferToken is ERC20("Fee USDC", "fUSDC") {
     function mint(address to, uint256 amount) external {
         _mint(to, amount);
     }

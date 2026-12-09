@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {VaultTestBase} from "./utils/VaultTestBase.sol";
-import {IUsdtVault} from "../src/interfaces/IUsdtVault.sol";
+import {IUsdcVault} from "../src/interfaces/IUsdcVault.sol";
 import {SignerSet, VaultHashes} from "../src/lib/VaultTypes.sol";
 
 contract SigFuzzTest is VaultTestBase {
@@ -64,7 +64,7 @@ contract SigFuzzTest is VaultTestBase {
             prev = k;
         }
         vm.assume(bad != type(uint256).max);
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.SignaturesNotSorted.selector, bad));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.SignaturesNotSorted.selector, bad));
         vault.updateSigners(s, sigs);
     }
 
@@ -76,7 +76,7 @@ contract SigFuzzTest is VaultTestBase {
         bytes32 sv = _word(sigs[which], 32);
         uint8 v = uint8(sigs[which][64]);
         sigs[which] = abi.encodePacked(r, bytes32(ORDER - uint256(sv)), v == 27 ? uint8(28) : uint8(27));
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.BadSignature.selector, which));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.BadSignature.selector, which));
         vault.updateSigners(s, sigs);
     }
 

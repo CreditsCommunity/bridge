@@ -21,7 +21,7 @@ import {
 /// @notice Generates testvectors/eip712.json: shared EIP-712 vectors for the vault, the Java contract and the relayer.
 /// @dev The keys are public test keys on purpose. Never fund them.
 contract GenVectors is Script {
-    uint256 public constant VECTOR_CHAIN_ID = 97;
+    uint256 public constant VECTOR_CHAIN_ID = 80002;
     address public constant VECTOR_VAULT = address(uint160(0x5A017));
     uint256 internal constant N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
@@ -32,7 +32,7 @@ contract GenVectors is Script {
     }
 
     function vectorKey(uint256 i) public pure returns (uint256) {
-        return uint256(keccak256(abi.encodePacked("credits-usdt-vault-vector-key-", vm.toString(i))));
+        return uint256(keccak256(abi.encodePacked("credits-usdc-vault-vector-key-", vm.toString(i))));
     }
 
     function run() external {
@@ -194,14 +194,14 @@ contract GenVectors is Script {
     function build() public pure returns (string memory json) {
         string[] memory v = new string[](18);
         uint256 n;
-        v[n++] = _claim("claim-kind0-16.1", Claim(0, 0, address(uint160(0xB0B)), 19995e16, bytes32(0), address(0)), true);
+        v[n++] = _claim("claim-kind0-16.1", Claim(0, 0, address(uint160(0xB0B)), 199_950_000, bytes32(0), address(0)), true);
         v[n++] = _claim(
             "claim-kind1",
-            Claim(7, 1, address(uint160(0xB0B)), 5e18, keccak256("credits-recipient"), address(uint160(0xFA11)))
+            Claim(7, 1, address(uint160(0xB0B)), 5e6, keccak256("credits-recipient"), address(uint160(0xFA11)))
             , false
         );
         v[n++] = _claim(
-            "claim-max", Claim(type(uint64).max, 0, address(uint160(0xB0B)), 1_000_000e18, bytes32(0), address(0)), false
+            "claim-max", Claim(type(uint64).max, 0, address(uint160(0xB0B)), 1_000_000e6, bytes32(0), address(0)), false
         );
         v[n++] = _signerSet("signerset-3", SignerSet(2, _addrs(0xA1, 3), _words(1, 3), _addrs(0xB1, 3), new address[](0), false));
         v[n++] = _signerSet(
@@ -217,7 +217,7 @@ contract GenVectors is Script {
         v[n++] = _wl("whitelist-3", Whitelist(7, _addrs(0xC1, 3)));
         v[n++] = _wl("whitelist-empty", Whitelist(8, new address[](0)));
         {
-            Cap memory m = Cap(9, 1_000_000e18, 100_000e18);
+            Cap memory m = Cap(9, 10_000e6, 2_000e6);
             v[n++] = _vector(
                 "cap",
                 "Cap",
@@ -268,7 +268,7 @@ contract GenVectors is Script {
         }
         v[n++] = _gas();
         {
-            MinDeposit memory m = MinDeposit(16, 10e18);
+            MinDeposit memory m = MinDeposit(16, 5e6);
             v[n++] = _vector(
                 "min-deposit",
                 "MinDeposit",
@@ -335,7 +335,7 @@ contract GenVectors is Script {
     string internal constant CLAIM_TS =
         "Claim(uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallback)";
     string internal constant SIGNER_SET_TS =
-        "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] bscWallets,address[] foundersToAdd,bool freezeFounders)";
+        "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)";
     string internal constant GAS_TS =
         "GasParams(uint64 nonce,uint256 gasFee,uint256 gasPoolTarget,uint256 maxRefundPerTx,uint256 maxRefundGasPrice,uint256 maxRefundPerHour)";
 
@@ -367,7 +367,7 @@ contract GenVectors is Script {
                 ",",
                 _arrB("nodeWallets", m.nodeWallets),
                 ",",
-                _arrA("bscWallets", m.bscWallets),
+                _arrA("evmWallets", m.evmWallets),
                 ",",
                 _arrA("foundersToAdd", m.foundersToAdd),
                 ",",
@@ -426,7 +426,7 @@ contract GenVectors is Script {
     }
 
     function _gas() internal pure returns (string memory) {
-        GasParams memory m = GasParams(15, 2e18, 50e18, 1e18, 10 gwei, 20e18);
+        GasParams memory m = GasParams(15, 0.01 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether);
         string memory msg_ = _obj(
             string.concat(
                 _u("nonce", m.nonce),

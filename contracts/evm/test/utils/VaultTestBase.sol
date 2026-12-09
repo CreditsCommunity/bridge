@@ -2,15 +2,15 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {MockUsdt} from "../../src/mocks/MockUsdt.sol";
+import {MockUsdc} from "../../src/mocks/MockUsdc.sol";
 import {Founder, SignerSet, VaultHashes} from "../../src/lib/VaultTypes.sol";
-import {UsdtVaultHarness} from "./UsdtVaultHarness.sol";
+import {UsdcVaultHarness} from "./UsdcVaultHarness.sol";
 
 abstract contract VaultTestBase is Test {
-    uint256 internal constant USDT = 1e18;
+    uint256 internal constant USDC = 1e6;
 
-    MockUsdt internal usdt;
-    UsdtVaultHarness internal vault;
+    MockUsdc internal usdc;
+    UsdcVaultHarness internal vault;
 
     function pkOf(uint256 r) internal pure returns (uint256) {
         return uint256(keccak256(abi.encode("relayer", r)));
@@ -32,8 +32,8 @@ abstract contract VaultTestBase is Test {
         return bytes32(0xC0DE00 + r);
     }
 
-    function bscWalletOfR(uint256 r) internal returns (address) {
-        return makeAddr(string.concat("bscWallet-R", vm.toString(r)));
+    function evmWalletOfR(uint256 r) internal returns (address) {
+        return makeAddr(string.concat("evmWallet-R", vm.toString(r)));
     }
 
     function _r(uint256 a) internal pure returns (uint256[] memory v) {
@@ -92,7 +92,7 @@ abstract contract VaultTestBase is Test {
     function _founders(uint256 n) internal returns (Founder[] memory f) {
         f = new Founder[](n);
         for (uint256 i = 0; i < n; i++) {
-            f[i] = Founder(keyOf(i + 1), nodeWalletOfR(i + 1), bscWalletOfR(i + 1));
+            f[i] = Founder(keyOf(i + 1), nodeWalletOfR(i + 1), evmWalletOfR(i + 1));
         }
         for (uint256 i = 1; i < n; i++) {
             for (uint256 j = i; j > 0 && f[j - 1].signer > f[j].signer; j--) {
@@ -102,16 +102,16 @@ abstract contract VaultTestBase is Test {
     }
 
     function _deploy(uint256 nFounders, uint256 cap_, uint256 dailyCap_) internal {
-        usdt = new MockUsdt();
-        vault = new UsdtVaultHarness(usdt, _founders(nFounders), cap_, dailyCap_, bytes32(uint256(0xC0DE)));
+        usdc = new MockUsdc();
+        vault = new UsdcVaultHarness(usdc, _founders(nFounders), cap_, dailyCap_, bytes32(uint256(0xC0DE)));
     }
 
     function _deposit(address user, uint256 amount) internal returns (uint64) {
-        usdt.mint(user, amount);
+        usdc.mint(user, amount);
         uint256 fee = vault.currentGasFee();
         vm.deal(user, user.balance + fee);
         vm.startPrank(user);
-        usdt.approve(address(vault), amount);
+        usdc.approve(address(vault), amount);
         uint64 id = vault.deposit{value: fee}(amount, bytes32(uint256(uint160(user)) + 1), 0);
         vm.stopPrank();
         return id;
@@ -147,11 +147,11 @@ abstract contract VaultTestBase is Test {
         s.nonce = vault.signerNonce() + 1;
         s.signers = new address[](n);
         s.nodeWallets = new bytes32[](n);
-        s.bscWallets = new address[](n);
+        s.evmWallets = new address[](n);
         for (uint256 i = 0; i < n; i++) {
             s.signers[i] = vm.addr(pks[i]);
             s.nodeWallets[i] = nodeWalletOfR(rs[i]);
-            s.bscWallets[i] = bscWalletOfR(rs[i]);
+            s.evmWallets[i] = evmWalletOfR(rs[i]);
         }
         s.foundersToAdd = new address[](foundersToAddPks.length);
         for (uint256 i = 0; i < foundersToAddPks.length; i++) {
@@ -205,7 +205,7 @@ abstract contract VaultTestBase is Test {
 
     /// @dev 3 founders (R1..R3), cap 10,000, daily 2,000, then signers R1..R7 with R4..R7 not founders.
     function _setupSeven() internal {
-        _deploy(3, 10_000 * USDT, 2_000 * USDT);
+        _deploy(3, 10_000 * USDC, 2_000 * USDC);
         _setSigners(_range(7), _r(1, 2), _none(), false);
     }
 

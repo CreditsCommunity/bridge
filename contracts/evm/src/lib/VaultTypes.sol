@@ -14,7 +14,7 @@ struct SignerSet {
     uint64 nonce;
     address[] signers;
     bytes32[] nodeWallets;
-    address[] bscWallets;
+    address[] evmWallets;
     address[] foundersToAdd;
     bool freezeFounders;
 }
@@ -76,12 +76,12 @@ struct MinDeposit {
 struct Founder {
     address signer;
     bytes32 nodeWallet;
-    address bscWallet;
+    address evmWallet;
 }
 
-/// @notice EIP-712 type hashes and struct hashing for the Credits USDT vault messages (spec 6.2).
+/// @notice EIP-712 type hashes and struct hashing for the Credits USDC vault messages (spec 6.2).
 library VaultHashes {
-    string internal constant NAME = "CreditsUsdtVault";
+    string internal constant NAME = "CreditsUsdcVault";
     string internal constant VERSION = "1";
 
     bytes32 internal constant DOMAIN_TYPEHASH =
@@ -90,7 +90,7 @@ library VaultHashes {
     bytes32 internal constant CLAIM_TYPEHASH =
         keccak256("Claim(uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallback)");
     bytes32 internal constant SIGNER_SET_TYPEHASH = keccak256(
-        "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] bscWallets,address[] foundersToAdd,bool freezeFounders)"
+        "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)"
     );
     bytes32 internal constant FOUNDER_REMOVAL_TYPEHASH = keccak256("FounderRemoval(uint64 nonce,address founder)");
     bytes32 internal constant FOUNDER_REMOVAL_CANCEL_TYPEHASH =
@@ -117,7 +117,7 @@ library VaultHashes {
                 m.nonce,
                 keccak256(abi.encodePacked(m.signers)),
                 keccak256(abi.encodePacked(m.nodeWallets)),
-                keccak256(abi.encodePacked(m.bscWallets)),
+                keccak256(abi.encodePacked(m.evmWallets)),
                 keccak256(abi.encodePacked(m.foundersToAdd)),
                 m.freezeFounders
             )

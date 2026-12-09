@@ -13,16 +13,16 @@ contract VaultHashesTest is Test {
         s.nodeWallets = new bytes32[](2);
         s.nodeWallets[0] = bytes32(uint256(1));
         s.nodeWallets[1] = bytes32(uint256(2));
-        s.bscWallets = new address[](2);
-        s.bscWallets[0] = address(0xB1);
-        s.bscWallets[1] = address(0xB2);
+        s.evmWallets = new address[](2);
+        s.evmWallets[0] = address(0xB1);
+        s.evmWallets[1] = address(0xB2);
         s.foundersToAdd = new address[](0);
         s.freezeFounders = false;
     }
 
     function test_TypeHashes_matchSpecStrings() public pure {
         assertEq(VaultHashes.CLAIM_TYPEHASH, 0x0a12fd0df0f7ba9788bdea28c2f13c02ffbafeadbb7545499bdcff5b7e833061);
-        assertEq(VaultHashes.SIGNER_SET_TYPEHASH, 0xce1fbff8b6bef35d0ce5a18da872613ccf2b0450259c2629eabd5ba269550232);
+        assertEq(VaultHashes.SIGNER_SET_TYPEHASH, 0x2d0ec239e50d5f6bd8b53860ba48bc127972bafd03d1097922e6d91b7303a925);
         assertEq(VaultHashes.FOUNDER_REMOVAL_TYPEHASH, 0x80fa336f4b5d0ec96cbbcadf464a1285e83bec917110dca6ea5151367529d710);
         assertEq(VaultHashes.FOUNDER_REMOVAL_CANCEL_TYPEHASH, 0x7f37a623330fdbf15c96b11cd885779ef57cd32f8f0e5c9e05f8ec28a0ee96d3);
         assertEq(VaultHashes.WHITELIST_TYPEHASH, 0x6778790e9189f641dcd8ef6006e0b25099a78dde5d7058bd917257f8a3b4b55e);
@@ -35,26 +35,26 @@ contract VaultHashesTest is Test {
         assertEq(VaultHashes.MIN_DEPOSIT_TYPEHASH, 0xcc60fe18c6f81420a11f351bb4b8e08d1bfac50d5c0697d9a8adf50e0f2c6255);
     }
 
-    function test_DomainSeparator_chain97_fixedVault() public pure {
+    function test_DomainSeparator_amoy_fixedVault() public pure {
         assertEq(
-            VaultHashes.domainSeparator(97, address(uint160(0x5A017))),
-            0x23d298475fe487b42da940b134af6ea551ff950a2439c4c1b729fa041f35762c
+            VaultHashes.domainSeparator(80002, address(uint160(0x5A017))),
+            0xd8c43a7815a8c20a58cec9542860c91a2b7adc2c1a693f5d94b43a72925f618d
         );
     }
 
-    // §16.1 step 9: Claim(id 0, kind 0, to 0x…0B0B, 199.95 USDT, 0, 0)
+    // §16.1 step 9: Claim(id 0, kind 0, to 0x…0B0B, 199.95 USDC, 0, 0)
     function test_HashClaim_kind0_matchesJavaEncoding() public pure {
-        Claim memory c = Claim(0, 0, address(uint160(0xB0B)), 19995e16, bytes32(0), address(0));
-        assertEq(VaultHashes.hash(c), 0x9d2d25350d121000089a4cfe860a3e7550885f2674c1bdcbb69fae272683e10b);
+        Claim memory c = Claim(0, 0, address(uint160(0xB0B)), 199_950_000, bytes32(0), address(0));
+        assertEq(VaultHashes.hash(c), 0x57b8217747dabb6b6086fd0d158aaafe857d2c1b1b14b4a40e63a489b8ba4a49);
         assertEq(
-            VaultHashes.digest(VaultHashes.domainSeparator(97, address(uint160(0x5A017))), VaultHashes.hash(c)),
-            0x1991295e08e1c1953a422381929dc71fc4d80aa6a4f53e8cc259f47daa0a3999
+            VaultHashes.digest(VaultHashes.domainSeparator(80002, address(uint160(0x5A017))), VaultHashes.hash(c)),
+            0xa2bb5557117f7a0c3488e198347a87496bf9ecdc0a71f6cacb8a0d6939c7101b
         );
     }
 
     // arrays hash as keccak256 of the concatenated 32-byte words (EIP-712); empty array = keccak256("")
     function test_HashSignerSet_arrays() public pure {
-        assertEq(VaultHashes.hash(_set()), 0xd2118a488ba05d9ba5a324d58c5563160d7251b02ca0c8cf7bc977a0fa497673);
+        assertEq(VaultHashes.hash(_set()), 0x23a010881cb3ce83dc617ad2410ecf0d4151bda427abc5aaabde0d5cdfb020ac);
     }
 
     function testFuzz_HashClaim_distinctFieldsDistinctHashes(Claim memory a, Claim memory b) public pure {

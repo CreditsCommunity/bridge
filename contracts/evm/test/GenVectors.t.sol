@@ -22,7 +22,7 @@ contract GenVectorsTest is Test {
         string memory j = gen.build();
         assertEq(
             vm.parseJsonBytes32(j, ".vectors[0].digest"),
-            0x1991295e08e1c1953a422381929dc71fc4d80aa6a4f53e8cc259f47daa0a3999
+            0xa2bb5557117f7a0c3488e198347a87496bf9ecdc0a71f6cacb8a0d6939c7101b
         );
     }
 

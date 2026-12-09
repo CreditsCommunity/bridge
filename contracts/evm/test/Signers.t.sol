@@ -2,12 +2,12 @@
 pragma solidity 0.8.28;
 
 import {VaultTestBase} from "./utils/VaultTestBase.sol";
-import {IUsdtVault} from "../src/interfaces/IUsdtVault.sol";
+import {IUsdcVault} from "../src/interfaces/IUsdcVault.sol";
 import {SignerSet, VaultHashes} from "../src/lib/VaultTypes.sol";
 
 contract SignersTest is VaultTestBase {
     function setUp() public {
-        _deploy(3, 10_000 * USDT, 2_000 * USDT);
+        _deploy(3, 10_000 * USDC, 2_000 * USDC);
     }
 
     function _set(uint256[] memory rs) internal returns (SignerSet memory) {
@@ -47,7 +47,7 @@ contract SignersTest is VaultTestBase {
         assertEq(vault.signerOf(nodeWalletOfR(2)), altKeyOf(2));
         assertEq(vault.nodeWalletOf(altKeyOf(2)), nodeWalletOfR(2));
         assertEq(vault.removedAt(nodeWalletOfR(2)), 0);
-        assertEq(vault.bscWalletOf(nodeWalletOfR(2)), bscWalletOfR(2));
+        assertEq(vault.evmWalletOf(nodeWalletOfR(2)), evmWalletOfR(2));
         // rotation lost founder status of the new key, old key is no longer in the set
         assertFalse(vault.isFounder(altKeyOf(2)));
         assertEq(vault.foundersInSet(), 2);
@@ -60,7 +60,7 @@ contract SignersTest is VaultTestBase {
         _setSigners(_range(6), _r(1, 2, 3, 4), _none(), false);
         assertEq(vault.removedAt(nw7), block.timestamp);
         assertEq(vault.signerOf(nw7), address(0));
-        assertEq(vault.bscWalletOf(nw7), address(0));
+        assertEq(vault.evmWalletOf(nw7), address(0));
         assertFalse(vault.isSigner(keyOf(7)));
         vm.warp(block.timestamp + 1 days);
         _setSigners(_range(7), _r(1, 2, 3, 4), _none(), false);
@@ -79,7 +79,7 @@ contract SignersTest is VaultTestBase {
         pks[3] = pkOf(4);
         SignerSet memory s = _mkSetKeys(pks, _r(1, 2, 3, 9), _none(), false);
         bytes[] memory sigs = _sigs(VaultHashes.hash(s), _r(1, 2, 3, 5));
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.KeyBoundElsewhere.selector, keyOf(4)));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.KeyBoundElsewhere.selector, keyOf(4)));
         vault.updateSigners(s, sigs);
     }
 
@@ -92,46 +92,46 @@ contract SignersTest is VaultTestBase {
     function test_UpdateSigners_revertsBadSets() public {
         SignerSet memory s = _set(_r(1, 2, 3, 4));
         s.nonce = 0;
-        _expectBad(s, IUsdtVault.BadNonce.selector);
+        _expectBad(s, IUsdcVault.BadNonce.selector);
         s.nonce = 2;
-        _expectBad(s, IUsdtVault.BadNonce.selector);
+        _expectBad(s, IUsdcVault.BadNonce.selector);
 
         s = _set(_r(1, 2, 3));
         s.signers = new address[](0);
         s.nodeWallets = new bytes32[](0);
-        s.bscWallets = new address[](0);
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        s.evmWallets = new address[](0);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_range(65));
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_r(1, 2, 3));
         (s.signers[0], s.signers[1]) = (s.signers[1], s.signers[0]);
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_r(1, 2, 3));
         s.signers[1] = s.signers[0];
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_r(1, 2, 3));
         s.nodeWallets = new bytes32[](2);
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_r(1, 2, 3));
-        s.bscWallets = new address[](4);
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        s.evmWallets = new address[](4);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_r(1, 2, 3));
         s.nodeWallets[1] = bytes32(0);
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_r(1, 2, 3));
         s.nodeWallets[1] = s.nodeWallets[0];
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
 
         s = _set(_r(1, 2, 3));
-        s.bscWallets[2] = address(0);
-        _expectBad(s, IUsdtVault.BadSignerSet.selector);
+        s.evmWallets[2] = address(0);
+        _expectBad(s, IUsdcVault.BadSignerSet.selector);
     }
 
     function test_UpdateSigners_foundersToAdd() public {
@@ -143,7 +143,7 @@ contract SignersTest is VaultTestBase {
         // founder not in new set
         SignerSet memory s = _mkSet(_range(6), _r(7), false);
         bytes[] memory sigs = _sigs(VaultHashes.hash(s), _r(1, 2, 3, 4));
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.FounderNotInSet.selector, keyOf(7)));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.FounderNotInSet.selector, keyOf(7)));
         vault.updateSigners(s, sigs);
         // freeze
         _setSigners(_range(7), _r(1, 2, 3, 4), _none(), true);
@@ -151,7 +151,7 @@ contract SignersTest is VaultTestBase {
         // adding after the freeze fails
         s = _mkSet(_range(7), _r(5), false);
         sigs = _sigs(VaultHashes.hash(s), _r(1, 2, 3, 4));
-        vm.expectRevert(IUsdtVault.FoundersFrozen.selector);
+        vm.expectRevert(IUsdcVault.FoundersFrozen.selector);
         vault.updateSigners(s, sigs);
         // freeze again with no founders to add is a no-op that applies
         _setSigners(_range(7), _r(1, 2, 3, 4), _none(), true);
@@ -178,11 +178,11 @@ contract SignersTest is VaultTestBase {
 
     function test_Deposit_revertsWithFewerThan3Signers() public {
         _setSigners(_r(1, 2), _r(1, 2), _none(), false);
-        usdt.mint(address(this), 10 * USDT);
-        usdt.approve(address(vault), 10 * USDT);
+        usdc.mint(address(this), 10 * USDC);
+        usdc.approve(address(vault), 10 * USDC);
         uint256 fee = vault.currentGasFee();
-        vm.expectRevert(IUsdtVault.TooFewSigners.selector);
-        vault.deposit{value: fee}(10 * USDT, bytes32(uint256(1)), 0);
+        vm.expectRevert(IUsdcVault.TooFewSigners.selector);
+        vault.deposit{value: fee}(10 * USDC, bytes32(uint256(1)), 0);
     }
 
     function _flipS(bytes memory sig) internal pure returns (bytes memory out) {
@@ -206,40 +206,40 @@ contract SignersTest is VaultTestBase {
         // below threshold
         bytes[] memory one = new bytes[](1);
         one[0] = ok[0];
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.NotEnoughSignatures.selector, 1, 2));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.NotEnoughSignatures.selector, 1, 2));
         vault.updateSigners(s, one);
 
         // non-signer
         bytes[] memory ns = _sigs(h, _r(1, 9));
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.NotSigner.selector, keyOf(9)));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.NotSigner.selector, keyOf(9)));
         vault.updateSigners(s, ns);
 
         // unsorted
         bytes[] memory un = new bytes[](2);
         un[0] = ok[1];
         un[1] = ok[0];
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.SignaturesNotSorted.selector, 1));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.SignaturesNotSorted.selector, 1));
         vault.updateSigners(s, un);
 
         // duplicate
         bytes[] memory dup = new bytes[](2);
         dup[0] = ok[0];
         dup[1] = ok[0];
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.SignaturesNotSorted.selector, 1));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.SignaturesNotSorted.selector, 1));
         vault.updateSigners(s, dup);
 
         // high-s twin
         bytes[] memory hs = new bytes[](2);
         hs[0] = _flipS(ok[0]);
         hs[1] = ok[1];
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.BadSignature.selector, 0));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.BadSignature.selector, 0));
         vault.updateSigners(s, hs);
 
         // 64-byte signature
         bytes[] memory sh = new bytes[](2);
         sh[0] = new bytes(64);
         sh[1] = ok[1];
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.BadSignature.selector, 0));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.BadSignature.selector, 0));
         vault.updateSigners(s, sh);
 
         // bad v
@@ -247,7 +247,7 @@ contract SignersTest is VaultTestBase {
         bv[0] = ok[0];
         bv[0][64] = 0x05;
         bv[1] = ok[1];
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.BadSignature.selector, 0));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.BadSignature.selector, 0));
         vault.updateSigners(s, bv);
 
         // more signatures than signers
@@ -255,7 +255,7 @@ contract SignersTest is VaultTestBase {
         for (uint256 i = 0; i < 4; i++) {
             many[i] = ok[0];
         }
-        vm.expectRevert(abi.encodeWithSelector(IUsdtVault.TooManySignatures.selector, 4, 3));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.TooManySignatures.selector, 4, 3));
         vault.updateSigners(s, many);
 
         // signature over another chain's digest recovers an unknown address
@@ -265,13 +265,13 @@ contract SignersTest is VaultTestBase {
         vm.chainId(realChain);
         (bool okCall, bytes memory ret) = address(vault).call(abi.encodeCall(vault.updateSigners, (s, other)));
         assertFalse(okCall);
-        assertEq(bytes4(ret), IUsdtVault.NotSigner.selector);
+        assertEq(bytes4(ret), IUsdcVault.NotSigner.selector);
     }
 
     function test_UpdateSigners_revertsOneSignerSet() public {
         SignerSet memory s = _set(_r(1));
         bytes[] memory sigs = _sigs(VaultHashes.hash(s), _r(1, 2));
-        vm.expectRevert(IUsdtVault.BadSignerSet.selector);
+        vm.expectRevert(IUsdcVault.BadSignerSet.selector);
         vault.updateSigners(s, sigs);
     }
 
@@ -279,7 +279,7 @@ contract SignersTest is VaultTestBase {
         SignerSet memory s = _set(_r(1, 2, 3, 4));
         bytes[] memory sigs = _sigs(VaultHashes.hash(s), _r(1, 2));
         vault.updateSigners(s, sigs);
-        vm.expectRevert(IUsdtVault.BadNonce.selector);
+        vm.expectRevert(IUsdcVault.BadNonce.selector);
         vault.updateSigners(s, sigs);
     }
 }

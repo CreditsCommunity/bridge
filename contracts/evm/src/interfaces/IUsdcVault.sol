@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-/// @notice Events and errors of the Credits USDT vault (spec 6). Later tasks add theirs here.
-interface IUsdtVault {
+/// @notice Events and errors of the Credits USDC vault (spec 6). Later tasks add theirs here.
+interface IUsdcVault {
     event Deposit(uint64 indexed id, address indexed from, uint256 amount, bytes32 creditsTo, uint64 maxCsPrice);
 
     event SignersUpdated(uint64 indexed nonce, address[] signers);

@@ -66,6 +66,24 @@ def make_relayers(n: int, prefix="R") -> list:
     return out
 
 
+CONTRACT_KEY = key("contract:" + CLASS_NAME)   # the harness derives the address from the class name
+
+
+def bind_sigs(rel: Relayer, nonce: int, *, node: bytes = None, evm_signer: LocalAccount = None,
+              cs_return: bytes = None, contract: bytes = None, chain_id: int = 137) -> tuple:
+    """(walletSig, signerSig) as 0x + 130 hex: the Bind (§4.1) of rel's node wallet, evmWallet, evmSigner
+    and csReturn with bindNonce nonce (chain 137: the default contract), signed by rel's evmWallet and
+    by the signer key. Any part can be replaced (another signer for rotateSigner, another csReturn
+    for setRelayerReturn)."""
+    import eip712
+    signer = evm_signer or rel.evm_signer
+    msg = eip712.bind_message(node or rel.node, rel.evm_wallet.address, signer.address, cs_return or rel.csreturn,
+                              chain_id, contract or CONTRACT_KEY, nonce)
+    dom = eip712.bind_domain(chain_id)
+    return ("0x" + eip712.sign(rel.evm_wallet.key, "Bind", msg, dom).hex(),
+            "0x" + eip712.sign(signer.key, "Bind", msg, dom).hex())
+
+
 class Clock:
     """The block time every executor sees: executor_harness.BLOCK_TIME_MS, read by the stub's
     GetDateTime on every call (plan Decision 4)."""

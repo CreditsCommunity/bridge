@@ -310,7 +310,7 @@ final class MintsTest {
     static void testReviewerScheduleNeedsAndSufficesRetry() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
         long all7 = 0x7fL;
-        int t = CsUsdcBridge.threshold(7);
+        int t = CsUsdcBridge.Registry.threshold(7);
         Check.eq(4, t);
         CsUsdcBridge.MintData h = data(0, "1500");
         CsUsdcBridge.MintData x = data(0, "2001");
@@ -346,7 +346,7 @@ final class MintsTest {
             if (n == 7) {
                 att = new int[]{4, 5, 6};
             }
-            Check.eq(t, CsUsdcBridge.threshold(n));
+            Check.eq(t, CsUsdcBridge.Registry.threshold(n));
             Sim retry = new Sim(n, t, att, true, null);
             int rounds = retry.run(att.length + 2);
             System.out.println("    greedy N=" + n + " T=" + t + " attackers=" + Arrays.toString(att) + ": minted in round "
@@ -364,7 +364,7 @@ final class MintsTest {
         for (int seed = 0; seed < 400; seed++) {
             Random rnd = new Random(seed);
             int n = 4 + rnd.nextInt(61);
-            int t = CsUsdcBridge.threshold(n);
+            int t = CsUsdcBridge.Registry.threshold(n);
             int na = 1 + rnd.nextInt(Math.min(t - 1, n - t));
             List<Integer> all = new ArrayList<>();
             for (int i = 0; i < n; i++) {
@@ -567,7 +567,7 @@ final class MintsTest {
     /** Reviewer's attack: attackers fill the table and react after every honest approval. */
     static void testEvictionCannotBlockHonestMint() {
         long all64 = -1L;
-        int t = CsUsdcBridge.threshold(64);
+        int t = CsUsdcBridge.Registry.threshold(64);
         Check.eq(7, t);
         int[] attackers = {58, 59, 60, 61, 62, 63};
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
@@ -597,7 +597,7 @@ final class MintsTest {
         for (int seed = 0; seed < 300; seed++) {
             Random rnd = new Random(seed);
             int n = 4 + rnd.nextInt(61);
-            int t = CsUsdcBridge.threshold(n);
+            int t = CsUsdcBridge.Registry.threshold(n);
             int maxA = Math.min(t - 1, n - t);
             int na = 1 + rnd.nextInt(maxA);
             long active = n == 64 ? -1L : (1L << n) - 1;

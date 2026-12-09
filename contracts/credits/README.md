@@ -122,6 +122,9 @@ the order shown; amounts are strings.
 | `getWithdrawalsFrom(id, n)` | a list of up to `n` (≤ 100) records from `id` on; compacted ids are skipped, so a list from a compacted id starts at the first kept id |
 | `getWithdrawalRoot(bucket)` | `0x`+64 hex: the Merkle root of withdrawals `[bucket × WITHDRAWAL_BUCKET, (bucket + 1) × WITHDRAWAL_BUCKET)` (keccak(left ‖ right), always full, depth `log2(WITHDRAWAL_BUCKET)`), or `""` |
 | `getNextWithdrawalId()` | the id the next withdrawal gets |
+| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean; `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
+| `getSignerSet(nonce)` | `{"nonce","signers","nodeWallets","evmWallets","foundersToAdd","freezeFounders","hash","recordedAt"}` (`-1` = latest; arrays parallel, sorted by signer; `nodeWallets` base58; `hash` = `hashStruct(SignerSet)`), or `""` when unknown or kept only as a hash (older than the last 64 sets) |
+| `getThresholds()` | `{"n","t","u","twoThirds"}`: active relayers, `T = max(2, min(floor(N/2)+1, 7))`, `U = max(T, ceil(2N/3))`, `ceil(2N/3)` |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund`, §10 I5) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
 
 ## Withdrawals
@@ -133,6 +136,34 @@ and not `USDC_TOKEN` (`address`), and a balance of `amount`. While paused only n
 1,000 csUSDC pass, none during a full pause (`paused`). The bridge fee goes to the fund, the net
 is burnt and recorded as a kind-0 claim. When 2 × `WITHDRAWAL_BUCKET` records are kept, the oldest
 `WITHDRAWAL_BUCKET` become one root (`getWithdrawalRoot`); relayers keep the full records.
+
+## Relayer registry
+
+`applyRelayer(evmWallet, evmSigner, csReturn, signatureUrl, nodeApi, version, walletSig, signerSig)`
+returns the relayer id. It needs a bond deposit (`payable` `bond`) of exactly the bond amount
+(`bond`), which becomes `bondCs`; `walletSig` and `signerSig` are the `Bind` signatures (§4.1) of
+`evmWallet` and `evmSigner` with nonce 0 (`signature`); an `evmWallet` bound to no other relayer and
+not a registered signer key, an `evmSigner` different from `evmWallet`, never registered before (M1)
+and not a relayer's `evmWallet`, a `csReturn` other than the contract, an `https://` `signatureUrl`
+(≤ 200 characters) and a `nodeApi` of 1–128 printable characters (`address`). At most 8 `Applied`
+and 64 records that are not `Exited`, `Cancelled` or `Rejected` (`limit`). The record gets the
+lowest free slot (0–63); the mint approvals left by the slot's previous holder are cleared first
+(Decision 8).
+
+Every later `Bind` and every `Leave` signs the record's current `bindNonce` (shown by
+`getRelayer`), which then grows by one, so a used signature never passes again (`signature`):
+`setRelayerReturn(csReturn, walletSig)` (signed by `evmWallet` over the current `evmSigner`) and
+`rotateSigner(evmSigner, walletSig, signerSig)` (signed by `evmWallet` and the new key over the
+unchanged `csReturn`; at most 16 keys per record; open from `Normal` on). A rotation of a relayer
+in the current signer set records a new set. `cancelApplication()` (status `Applied`, 7 days after
+applying, `time`) credits the bond to `csReturn` and removes the record: node wallet, Polygon wallet
+and slot are free again, the signer key never. `setSignatureUrl(url)` changes the URL at once. A
+relayer's node wallet cannot `setReturnAddress` (`state`): its CS go to `csReturn`.
+
+Signer sets (Decision 14) hold the `Active` relayers and those `Inactive` for divergence alone for
+less than 7 days, sorted by signer; set 0 has `freezeFounders = false`, every later set `true`,
+`foundersToAdd` is always empty. A set with fewer than 2 members is never recorded: the last one
+stays current, and a relayer that left the set gets as `exitNonce` the first set recorded after.
 
 ## Mint approvals: the relayer rule
 

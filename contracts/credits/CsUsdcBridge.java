@@ -56,7 +56,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // one id per public state-changing method, for the state matrix (Gate)
     static final int M_TRANSFER = 0, M_TRANSFER_FROM = 1, M_APPROVE = 2,
             M_PAYABLE_BOND = 3, M_PAYABLE_ORDER = 4, M_DELIVER_CS = 5, M_CLAIM_CS = 6,
-            M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9, M_BURN_FOR_EVM = 10;
+            M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9, M_BURN_FOR_EVM = 10,
+            M_APPLY_RELAYER = 11, M_CANCEL_APPLICATION = 12, M_SET_SIGNATURE_URL = 13, M_SET_RELAYER_RETURN = 14,
+            M_ROTATE_SIGNER = 15;
+
+    // why a relayer is Inactive (Relayer.inactiveReasons, §8.6)
+    static final int IR_PARTICIPATION = 1, IR_CONDITIONS = 2, IR_DIVERGENCE = 4, IR_ORPHANS = 8, IR_UNFOUNDED = 16;
 
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
@@ -74,6 +79,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long MINT_PARTICIPATION_MS = 10L * 60 * 1000;      // a late approval still counts (§5.7 step 1)
     static final BigDecimal DELAY_THRESHOLD = new BigDecimal("1000.000000");  // §11: paused burns only below (D2)
     static final int MAX_LIST = 100;               // list getters cap their count (Decision 21)
+    static final int MAX_RELAYERS = 64;            // records not Exited, Cancelled or Rejected (§5.1); one slot each
+    static final int MAX_APPLIED = 8;              // Applied at a time (§5.1)
+    static final int MAX_SIGNER_SETS = 64;         // signer sets kept in full (§5.1); older ones as hashes
+    static final int MAX_OLD_SET_HASHES = 1024;    // hashes of older sets kept (the oldest dropped)
+    static final int MAX_KEYS_PER_RELAYER = 16;    // signer keys one relayer record may register (rotations bounded)
+    static final int MAX_SIGNER_HISTORY = 4096;    // signer keys ever registered (M1: never reused)
+    static final int MAX_URL = 200;                // signatureUrl length
+    static final int MAX_NODE_API = 128;           // nodeApi length
+    static final long APPLICATION_LOCK_MS = 7L * 24 * 3600 * 1000;   // cancelApplication 7 days after applying
+    static final long VOTE_MS = 14L * 24 * 3600 * 1000;              // community vote window (D18)
+    static final long DIVERGENT_MEMBER_MS = 7L * 24 * 3600 * 1000;   // Inactive for divergence: a member 7 days (§7.7)
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -738,6 +754,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             key(k);
             sb.append(v);
             return this;
+        }
+
+        Json put(String k, boolean v) {
+            key(k);
+            sb.append(v);
+            return this;
+        }
+
+        /** A JSON array of strings. */
+        static String strings(String[] a) {
+            StringBuilder out = new StringBuilder("[");
+            for (int i = 0; i < a.length; i++) {
+                if (i > 0) {
+                    out.append(',');
+                }
+                quote(out, a[i]);
+            }
+            return out.append(']').toString();
         }
 
         /** An amount as a string of its plain decimal form. */
@@ -1467,7 +1501,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /**
          * Forgets everything a relayer slot did, before the slot is given to another relayer
-         * (Decision 8; called by the registry's compaction, Task 6): its bit leaves every mask, the
+         * (Decision 8; called by applyRelayer when it assigns the slot): its bit leaves every mask, the
          * evicted and orphan masks; a pending hash left without approvers is dropped, and a pending
          * entry left without hashes too.
          */
@@ -1797,6 +1831,443 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Registry: relayers, signer keys, signer sets (§5.1, §5.3, Decisions 8 and 14)
+    // =============================================================================================
+
+    /** A relayer record (§5.3), applicants included. Times in ms; 0 = not set. */
+    static final class Relayer implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final String[] STATUS = {"Applied", "Active", "Inactive", "Exiting", "Exited", "Slashed", "Rejected",
+            "Cancelled"};
+
+        long id;
+        String nodeWallet;
+        String evmWallet;
+        String evmSigner;           // current key; every key stays in Registry.signerHistory (M1)
+        String csReturn;
+        long bindNonce;             // the nonce the next Bind or Leave signs; grows at each (§4.1)
+        String signatureUrl;
+        String nodeApi;
+        int status;
+        boolean founder;            // admitted in Bootstrap (Task 8)
+        BigDecimal bondCs;
+        long appliedAt;
+        long activatedAt;
+        long exitAt;
+        long removedFromVaultAt;
+        long exitNonce = -1L;       // nonce of the first set recorded without it (Decision 14); -1 = none
+        long conditionsOkSince;
+        long conditionsFailSince;
+        long voteEnd;               // in Normal: appliedAt + 14 days, moved by paused time (Task 10)
+        long passedAt;
+        String version;             // last version used
+        String firstVersion;        // version declared in applyRelayer (Decision 15)
+        long slashedAt;
+        String appealHash;
+        int slot = -1;              // 0-63 while it holds one (Decision 8)
+        long pausesMs;              // Σ of the pauses it started
+        long lastPauseAt;
+        long noPauseUntil;
+        int inactiveReasons;        // IR_* bits
+        long inactiveSince;
+        long divergentSince;
+        long excessReleaseAt;
+        long[] orphanTimes = new long[0];     // ≤ 4 orphan marks of the last 7 days
+        int divergenceBits;         // divergences of the last 24 periods
+        long rejectedAt;
+        boolean leftInAwaiting;
+        int keys;                   // signer keys this record registered (≤ MAX_KEYS_PER_RELAYER)
+        boolean inSignerSet;        // a member of the last recorded signer set
+
+        int orphans() {
+            return orphanTimes.length;
+        }
+
+        int divergences() {
+            return Integer.bitCount(divergenceBits & 0xffffff);
+        }
+
+        /** getRelayer (Decision 26). */
+        String json() {
+            return Json.obj().put("id", id).put("nodeWallet", nodeWallet).put("evmWallet", evmWallet)
+                    .put("evmSigner", evmSigner).put("csReturn", csReturn).put("signatureUrl", signatureUrl)
+                    .put("nodeApi", nodeApi).put("status", STATUS[status]).put("founder", founder).put("slot", slot)
+                    .put("appliedAt", appliedAt).put("bondCs", bondCs).put("bindNonce", bindNonce)
+                    .put("orphans", orphans()).put("divergences", divergences())
+                    .put("inactiveReasons", inactiveReasons).put("version", version).end();
+        }
+    }
+
+    /** One signer key ever registered (M1): its relayer and when it was in use (until MAX_VALUE = still). */
+    static final class SignerUse implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        final long relayerId;
+        final long from;
+        long until = Long.MAX_VALUE;
+
+        SignerUse(long relayerId, long from) {
+            this.relayerId = relayerId;
+            this.from = from;
+        }
+    }
+
+    /** A vault signer set (§6.2 SignerSet) with the parallel node wallets (base58, F3) and its hash. */
+    static final class SignerSetRecord implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        long nonce;
+        String[] signers;           // ascending by (lowercase) address
+        String[] nodeWallets;
+        String[] evmWallets;
+        String[] foundersToAdd;     // always empty (Decision 14)
+        boolean freeze;             // false for set 0 only
+        byte[] hash;                // hashStruct(SignerSet)
+        long recordedAt;
+
+        /** getSignerSet (Decision 26). */
+        String json() {
+            return Json.obj().put("nonce", nonce).raw("signers", Json.strings(signers))
+                    .raw("nodeWallets", Json.strings(nodeWallets)).raw("evmWallets", Json.strings(evmWallets))
+                    .raw("foundersToAdd", Json.strings(foundersToAdd)).put("freezeFounders", freeze)
+                    .put("hash", Hex.of(hash)).put("recordedAt", recordedAt).end();
+        }
+    }
+
+    /**
+     * The relayers by id with their indexes, the signer keys ever registered and the signer sets.
+     * Records leave only by compact() (Cancelled now; Exited, Rejected and Slashed later tasks),
+     * which frees the node wallet, the Polygon wallet and the slot but never the signer key (M1).
+     * Masks and counts are computed from the statuses on every call, so they cannot drift.
+     */
+    static final class Registry implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        final TreeMap<Long, Relayer> relayers = new TreeMap<>();
+        final TreeMap<String, Long> byNode = new TreeMap<>();
+        final TreeMap<String, Long> byEvmWallet = new TreeMap<>();
+        final TreeMap<String, SignerUse> signerHistory = new TreeMap<>();
+        final java.util.ArrayList<SignerSetRecord> sets = new java.util.ArrayList<>();      // last MAX_SIGNER_SETS
+        final java.util.ArrayList<String> olderSetHashes = new java.util.ArrayList<>();     // nonces olderFirst..
+        long olderFirst;
+        long nextId;
+
+        /** T = max(2, min(floor(N/2) + 1, 7)). */
+        static int threshold(int n) {
+            return Math.max(2, Math.min(n / 2 + 1, 7));
+        }
+
+        /** U = max(T, ceil(2N/3)). */
+        static int unpauseThreshold(int n) {
+            return Math.max(threshold(n), twoThirds(n));
+        }
+
+        /** ceil(2N/3). */
+        static int twoThirds(int n) {
+            return (2 * n + 2) / 3;
+        }
+
+        /** Not Exited, Cancelled or Rejected: counts for the 64 records and holds a slot (§5.1). */
+        static boolean nonTerminal(int status) {
+            return status != RS_EXITED && status != RS_CANCELLED && status != RS_REJECTED;
+        }
+
+        int activeCount() {
+            return Long.bitCount(activeMask());
+        }
+
+        long activeMask() {
+            return mask(RS_ACTIVE);
+        }
+
+        /** The slots of the relayers in a status. */
+        long mask(int status) {
+            long m = 0L;
+            for (Relayer r : relayers.values()) {
+                if (r.status == status && r.slot >= 0) {
+                    m |= 1L << r.slot;
+                }
+            }
+            return m;
+        }
+
+        private int count(int status) {
+            int n = 0;
+            for (Relayer r : relayers.values()) {
+                if (r.status == status) {
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        Relayer byId(long id) {
+            return relayers.get(id);
+        }
+
+        Relayer byNodeWallet(String w) {
+            Long id = w == null ? null : byNode.get(w);
+            return id == null ? null : relayers.get(id);
+        }
+
+        Relayer bySlot(int slot) {
+            for (Relayer r : relayers.values()) {
+                if (r.slot == slot) {
+                    return r;
+                }
+            }
+            return null;
+        }
+
+        /** The lowest slot no record holds. */
+        int freeSlot() {
+            long used = 0L;
+            for (Relayer r : relayers.values()) {
+                if (r.slot >= 0) {
+                    used |= 1L << r.slot;
+                }
+            }
+            if (used == -1L) {
+                throw err("limit", "all " + MAX_RELAYERS + " relayer slots are taken");
+            }
+            return Long.numberOfTrailingZeros(~used);
+        }
+
+        /** A signer key that may be registered now for a relayer with this Polygon wallet. */
+        private void checkSigner(String evmSigner, String evmWallet) {
+            Addr.evm(evmSigner);
+            if (evmSigner.equals(evmWallet)) {
+                throw err("address", "evmSigner must differ from evmWallet");
+            }
+            if (signerHistory.containsKey(evmSigner)) {
+                throw err("address", "signer key registered before (M1)");
+            }
+            if (byEvmWallet.containsKey(evmSigner)) {
+                throw err("address", "signer key is a relayer's evmWallet");
+            }
+            if (signerHistory.size() >= MAX_SIGNER_HISTORY) {
+                throw err("limit", "at most " + MAX_SIGNER_HISTORY + " signer keys");
+            }
+        }
+
+        /** Every rule of add that does not need the signatures; changes nothing. */
+        void checkNew(String node, String evmWallet, String evmSigner) {
+            if (byNode.containsKey(node)) {
+                throw err("state", "already a relayer");
+            }
+            Addr.evm(evmWallet);
+            if (byEvmWallet.containsKey(evmWallet)) {
+                throw err("address", "evmWallet bound to another relayer");
+            }
+            if (signerHistory.containsKey(evmWallet)) {
+                throw err("address", "evmWallet is a registered signer key");
+            }
+            checkSigner(evmSigner, evmWallet);
+            if (count(RS_APPLIED) >= MAX_APPLIED) {
+                throw err("limit", "at most " + MAX_APPLIED + " applications at a time");
+            }
+            int live = 0;
+            for (Relayer r : relayers.values()) {
+                if (nonTerminal(r.status)) {
+                    live++;
+                }
+            }
+            if (live >= MAX_RELAYERS) {
+                throw err("limit", "at most " + MAX_RELAYERS + " relayers");
+            }
+            freeSlot();
+        }
+
+        /** A new Applied record with the lowest free slot; Bind nonce 0 is used, so bindNonce = 1. */
+        Relayer add(String node, String evmWallet, String evmSigner, String csReturn, String url, String api,
+                    String version, BigDecimal bond, long now) {
+            checkNew(node, evmWallet, evmSigner);
+            Relayer r = new Relayer();
+            r.id = nextId++;
+            r.nodeWallet = node;
+            r.evmWallet = evmWallet;
+            r.evmSigner = evmSigner;
+            r.csReturn = csReturn;
+            r.bindNonce = 1L;
+            r.signatureUrl = url;
+            r.nodeApi = api;
+            r.status = RS_APPLIED;
+            r.bondCs = bond;
+            r.appliedAt = now;
+            r.version = version;
+            r.firstVersion = version;
+            r.slot = freeSlot();
+            r.keys = 1;
+            relayers.put(r.id, r);
+            byNode.put(node, r.id);
+            byEvmWallet.put(evmWallet, r.id);
+            signerHistory.put(evmSigner, new SignerUse(r.id, now));
+            return r;
+        }
+
+        /** The rules of rotate; changes nothing. */
+        void checkRotate(Relayer r, String evmSigner) {
+            if (r.status != RS_APPLIED && r.status != RS_ACTIVE && r.status != RS_INACTIVE) {
+                throw err("state", "status " + Relayer.STATUS[r.status]);
+            }
+            checkSigner(evmSigner, r.evmWallet);
+            if (r.keys >= MAX_KEYS_PER_RELAYER) {
+                throw err("limit", "at most " + MAX_KEYS_PER_RELAYER + " signer keys per relayer");
+            }
+        }
+
+        /** Replaces the signer key; the old one stays in signerHistory with its end time. */
+        void rotate(Relayer r, String evmSigner, long now) {
+            checkRotate(r, evmSigner);
+            SignerUse old = signerHistory.get(r.evmSigner);
+            if (old != null && old.until == Long.MAX_VALUE) {
+                old.until = now;
+            }
+            signerHistory.put(evmSigner, new SignerUse(r.id, now));
+            r.evmSigner = evmSigner;
+            r.keys++;
+        }
+
+        /** Removes a terminal record: node wallet, Polygon wallet and slot become free, the key stays (M1). */
+        void compact(Relayer r, long now) {
+            if (nonTerminal(r.status) || r.bondCs.signum() != 0) {
+                throw err("state", "only a terminal record without bond is compacted");
+            }
+            SignerUse u = signerHistory.get(r.evmSigner);
+            if (u != null && u.until == Long.MAX_VALUE) {
+                u.until = now;
+            }
+            byNode.remove(r.nodeWallet);
+            byEvmWallet.remove(r.evmWallet);
+            relayers.remove(r.id);
+        }
+
+        /** In the signer set: Active, or Inactive for divergence alone for less than 7 days (Decision 14). */
+        boolean isMember(Relayer r, long now) {
+            if (r.status == RS_ACTIVE) {
+                return true;
+            }
+            return r.status == RS_INACTIVE && r.inactiveReasons == IR_DIVERGENCE
+                    && now < r.divergentSince + DIVERGENT_MEMBER_MS;
+        }
+
+        int memberCount(long now) {
+            int n = 0;
+            for (Relayer r : relayers.values()) {
+                if (isMember(r, now)) {
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        /** F5: a voluntary leave that would take the signer set below 2 members is refused. */
+        void checkVoluntaryLeave(Relayer r, long now) {
+            if (isMember(r, now) && memberCount(now) - 1 < 2) {
+                throw err("state", "the signer set would fall below 2 members");
+            }
+        }
+
+        SignerSetRecord current() {
+            return sets.isEmpty() ? null : sets.get(sets.size() - 1);
+        }
+
+        /** The set with this nonce while kept in full, else null. */
+        SignerSetRecord set(long nonce) {
+            if (sets.isEmpty()) {
+                return null;
+            }
+            long i = nonce - sets.get(0).nonce;
+            return i < 0 || i >= sets.size() ? null : sets.get((int) i);
+        }
+
+        long nextSetNonce() {
+            SignerSetRecord c = current();
+            return c != null ? c.nonce + 1 : olderFirst + olderSetHashes.size();
+        }
+
+        /** True when the relayer's node wallet is in the current set. */
+        boolean inCurrent(Relayer r) {
+            SignerSetRecord c = current();
+            if (c == null) {
+                return false;
+            }
+            for (String w : c.nodeWallets) {
+                if (w.equals(r.nodeWallet)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Records the next signer set from the members, sorted by signer address (Decision 14), and
+         * returns it; with fewer than 2 members records nothing and returns null (F5), so the last
+         * set stays current. A relayer of the previous recorded set that is no member gets this
+         * nonce as exitNonce; a member's exitNonce is cleared.
+         */
+        SignerSetRecord recordSignerSet(long now) {
+            TreeMap<String, Relayer> members = new TreeMap<>();
+            for (Relayer r : relayers.values()) {
+                if (isMember(r, now)) {
+                    members.put(r.evmSigner, r);
+                }
+            }
+            if (members.size() < 2) {
+                return null;
+            }
+            int n = members.size();
+            SignerSetRecord s = new SignerSetRecord();
+            s.nonce = nextSetNonce();
+            s.signers = new String[n];
+            s.nodeWallets = new String[n];
+            s.evmWallets = new String[n];
+            s.foundersToAdd = new String[0];
+            s.freeze = s.nonce != 0;
+            s.recordedAt = now;
+            byte[][] nw = new byte[n][];
+            int i = 0;
+            for (Relayer r : members.values()) {
+                s.signers[i] = r.evmSigner;
+                s.nodeWallets[i] = r.nodeWallet;
+                s.evmWallets[i] = r.evmWallet;
+                nw[i] = Addr.credits(r.nodeWallet);
+                i++;
+            }
+            s.hash = Eip712.hashSignerSet(s.nonce, s.signers, nw, s.evmWallets, s.foundersToAdd, s.freeze);
+            for (Relayer r : relayers.values()) {
+                if (members.get(r.evmSigner) == r) {
+                    r.inSignerSet = true;
+                    r.exitNonce = -1L;
+                } else if (r.inSignerSet) {
+                    r.inSignerSet = false;
+                    r.exitNonce = s.nonce;
+                }
+            }
+            sets.add(s);
+            if (sets.size() > MAX_SIGNER_SETS) {
+                olderSetHashes.add(Hex.of(sets.remove(0).hash));
+                if (olderSetHashes.size() > MAX_OLD_SET_HASHES) {
+                    olderSetHashes.remove(0);
+                    olderFirst++;
+                }
+            }
+            return s;
+        }
+
+        BigDecimal sumBonds() {
+            BigDecimal s = Amt.ZERO;
+            for (Relayer r : relayers.values()) {
+                if (r.bondCs != null) {
+                    s = s.add(r.bondCs);
+                }
+            }
+            return s;
+        }
+    }
+
+    // =============================================================================================
     // Rewards (the fund only; Task 15 completes it)
     // =============================================================================================
 
@@ -1923,9 +2394,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case M_DELIVER_CS:
                 case M_CLAIM_CS:
                 case M_SET_RETURN:
+                case M_SET_RELAYER_RETURN:
+                case M_CANCEL_APPLICATION:      // any state (N5); the 7 days and the status are checked by the method
+                case M_SET_SIGNATURE_URL:       // §5.4 "immediate"; not in §5.12: open like setRelayerReturn
                     return ALL;
                 case M_PAYABLE_BOND:            // §5.12: Bootstrap and Normal; not paused, not blocked
+                case M_APPLY_RELAYER:
                     return C_BOOTSTRAP | C_NORMAL;
+                case M_ROTATE_SIGNER:           // not in §5.12: closed before Normal (no vault, set 0 pending);
+                    return ALL & ~(C_BOOTSTRAP | C_AWAITING);   // open in Normal, also paused or blocked
                 case M_PAYABLE_ORDER:           // ask/sell: Normal only
                     return C_NORMAL;
                 case M_WITHDRAW_BOND_DEPOSIT:   // Decision 7: any state, not while paused (C1)
@@ -1985,6 +2462,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Mints mints = new Mints();
     private final Rewards rewards = new Rewards();
     private final Withdrawals withdrawals = new Withdrawals();
+    private final Registry registry = new Registry();
 
     public CsUsdcBridge() {
         super();
@@ -2117,29 +2595,34 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         throw err("state", "not yet");
     }
 
-    /** True for the node wallet of a relayer in any status that holds or may hold a bond. Task 6. */
+    /** True for the node wallet of a relayer record (any status until compacted: it holds or may hold a bond). */
     private boolean isRelayerWallet(String wallet) {
-        return false;
+        return registry.byNodeWallet(wallet) != null;
     }
 
-    /** True while a wallet has a pending or accepted relayer application. Task 6/10. */
+    /** True while a wallet has a relayer record: its application is pending or accepted. */
     private boolean hasApplication(String wallet) {
-        return false;
+        return registry.byNodeWallet(wallet) != null;
     }
 
-    /** Slot of the caller if it is the node wallet of an Active relayer, else -1. Task 6. */
+    /** Slot of the caller if it is the node wallet of an Active relayer, else -1. */
     private int activeSlotOf(String wallet) {
-        return -1;
+        Relayer r = registry.byNodeWallet(wallet);
+        return r != null && r.status == RS_ACTIVE ? r.slot : -1;
     }
 
-    /** Slots of the Active relayers. Task 6. */
+    /** Slots of the Active relayers. */
     private long activeMask() {
-        return 0L;
+        return registry.activeMask();
     }
 
-    /** T = max(2, min(floor(N/2) + 1, 7)) (Global Constraints). */
-    static int threshold(int n) {
-        return Math.max(2, Math.min(n / 2 + 1, 7));
+    /** The caller's relayer record, or "not relayer". */
+    private Relayer callerRecord() {
+        Relayer r = registry.byNodeWallet(initiator);
+        if (r == null) {
+            throw err("not relayer", "the caller is not the node wallet of a relayer");
+        }
+        return r;
     }
 
     /** vaultView.nextDepositId as attested. Task 8. */
@@ -2225,8 +2708,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         checkVersion(version);
         MintData d = MintData.of(depositId, to, amount, maxCsPrice, evmTxHash);
         long mask = activeMask();
-        MintResult r = mints.approve(d, slot, mask, threshold(Long.bitCount(mask)), now, attestedNextDepositId(),
-                blockDepositLimit());
+        MintResult r = mints.approve(d, slot, mask, Registry.threshold(Long.bitCount(mask)), now,
+                attestedNextDepositId(), blockDepositLimit());
         if (r.minted != null) {
             mintFor(r.minted);
         }
@@ -2278,6 +2761,128 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return withdrawals.add(Eip712.KIND_EVM, initiator, evmAddress, "", "", net, now, hash);
     }
 
+    // ---- Relayers (§5.4) -------------------------------------------------------------------------
+
+    /**
+     * Throws "signature" unless walletSig (and signerSig, when not null) are Bind signatures (§4.1)
+     * of evmWallet (and evmSigner) over these values, chain EVM_CHAIN_ID and this contract.
+     */
+    private void verifyBind(String node, String evmWallet, String evmSigner, String csReturn, long nonce,
+                            String walletSig, String signerSig) {
+        byte[] s = Eip712.hashBind(Addr.credits(node), evmWallet, evmSigner, Addr.credits(csReturn), EVM_CHAIN_ID,
+                Addr.credits(contractAddress), nonce);
+        byte[] digest = Eip712.digest(Eip712.domainBind(EVM_CHAIN_ID), s);
+        if (!evmWallet.equals(Secp.recoverAddress(digest, Hex.bytes(walletSig, 65, "signature")))) {
+            throw err("signature", "walletSig is not evmWallet's Bind signature with nonce " + nonce);
+        }
+        if (signerSig != null
+                && !evmSigner.equals(Secp.recoverAddress(digest, Hex.bytes(signerSig, 65, "signature")))) {
+            throw err("signature", "signerSig is not evmSigner's Bind signature with nonce " + nonce);
+        }
+    }
+
+    /** Printable ASCII without spaces, 1 to max characters ("address" otherwise). */
+    private static String text(String s, int max, String what) {
+        if (s == null || s.isEmpty() || s.length() > max) {
+            throw err("address", what + " must have 1 to " + max + " characters");
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c >= 0x7f) {
+                throw err("address", what + " must be printable ASCII without spaces");
+            }
+        }
+        return s;
+    }
+
+    private static String signatureUrl(String url) {
+        text(url, MAX_URL, "signatureUrl");
+        if (!url.startsWith("https://") || url.length() == 8) {
+            throw err("address", "signatureUrl must be an https:// URL");
+        }
+        return url;
+    }
+
+    /**
+     * Applies as a relayer (§5.4): the caller's whole bond deposit (exactly the bond amount) becomes
+     * its bond; evmWallet and evmSigner sign Bind with nonce 0 (a node wallet with no record).
+     * Status Applied with the lowest free slot (its old approvals are cleared, Decision 8); in Normal
+     * the 14-day vote opens. Returns the relayer id.
+     */
+    public long applyRelayer(String evmWallet, String evmSigner, String csReturn, String signatureUrl, String nodeApi,
+                             String version, String walletSig, String signerSig) {
+        long now = begin(M_APPLY_RELAYER);
+        checkVersion(version);
+        String wallet = Addr.evm(evmWallet);
+        String signer = Addr.evm(evmSigner);
+        String ret = target(csReturn);
+        signatureUrl(signatureUrl);
+        text(nodeApi, MAX_NODE_API, "nodeApi");
+        registry.checkNew(initiator, wallet, signer);
+        BigDecimal deposit = csBook.bondDeposits.get(initiator);
+        if (deposit == null || deposit.compareTo(params.bondAmount) != 0) {
+            throw err("bond", "a bond deposit of exactly " + params.bondAmount.toPlainString() + " CS is needed");
+        }
+        verifyBind(initiator, wallet, signer, ret, 0L, walletSig, signerSig);
+        Relayer r = registry.add(initiator, wallet, signer, ret, signatureUrl, nodeApi, version,
+                csBook.removeBondDeposit(initiator), now);
+        mints.clearSlot(r.slot);
+        if (life.state == ST_NORMAL) {
+            r.voteEnd = now + VOTE_MS;
+        }
+        return r.id;
+    }
+
+    /** Withdraws an application 7 days after applying (§5.4): Cancelled, the bond to csClaimable[csReturn]. */
+    public void cancelApplication() {
+        long now = begin(M_CANCEL_APPLICATION);
+        Relayer r = callerRecord();
+        if (r.status != RS_APPLIED) {
+            throw err("state", "only an application in status Applied is cancelled");
+        }
+        if (now < r.appliedAt + APPLICATION_LOCK_MS) {
+            throw err("time", "an application is cancelled at least 7 days after applying");
+        }
+        csBook.credit(r.csReturn, r.bondCs);
+        r.bondCs = Amt.ZERO;
+        r.status = RS_CANCELLED;
+        registry.compact(r, now);
+    }
+
+    /** The https base URL where the caller's relayer publishes signatures and digests. */
+    public void setSignatureUrl(String url) {
+        begin(M_SET_SIGNATURE_URL);
+        callerRecord().signatureUrl = signatureUrl(url);
+    }
+
+    /** A new csReturn, signed by the registered evmWallet as Bind over the current signer and bindNonce (D15). */
+    public void setRelayerReturn(String csReturn, String walletSig) {
+        begin(M_SET_RELAYER_RETURN);
+        Relayer r = callerRecord();
+        String ret = target(csReturn);
+        verifyBind(r.nodeWallet, r.evmWallet, r.evmSigner, ret, r.bindNonce, walletSig, null);
+        r.csReturn = ret;
+        r.bindNonce++;
+    }
+
+    /**
+     * A new signer key (§5.4): Bind by the registered evmWallet and the new key over the unchanged
+     * csReturn and bindNonce; the key was never registered (M1). If the relayer is in the current
+     * signer set, a new set carrying the new key is recorded (F3).
+     */
+    public void rotateSigner(String evmSigner, String walletSig, String signerSig) {
+        long now = begin(M_ROTATE_SIGNER);
+        Relayer r = callerRecord();
+        String signer = Addr.evm(evmSigner);
+        registry.checkRotate(r, signer);
+        verifyBind(r.nodeWallet, r.evmWallet, signer, r.csReturn, r.bindNonce, walletSig, signerSig);
+        registry.rotate(r, signer, now);
+        r.bindNonce++;
+        if (registry.inCurrent(r)) {
+            registry.recordSignerSet(now);
+        }
+    }
+
     // ---- Getters for relayers and tests ----------------------------------------------------------
 
     /** A withdrawal record (Decision 26), or "" if compacted or not yet used. */
@@ -2317,6 +2922,45 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Getter
     public String getMint(long id) {
         return mints.json(id, activeMask());
+    }
+
+    /** The relayer records (Decision 26), at most 100, by id. */
+    @Getter
+    public String getRelayers() {
+        StringBuilder sb = new StringBuilder("[");
+        int n = 0;
+        for (Relayer r : registry.relayers.values()) {
+            if (n++ == MAX_LIST) {
+                break;
+            }
+            if (sb.length() > 1) {
+                sb.append(',');
+            }
+            sb.append(r.json());
+        }
+        return sb.append(']').toString();
+    }
+
+    /** One relayer record (Decision 26), or "". */
+    @Getter
+    public String getRelayer(long id) {
+        Relayer r = registry.byId(id);
+        return r == null ? "" : r.json();
+    }
+
+    /** A signer set kept in full (-1 = the latest; Decision 26), or "". */
+    @Getter
+    public String getSignerSet(long nonce) {
+        SignerSetRecord s = nonce == -1L ? registry.current() : registry.set(nonce);
+        return s == null ? "" : s.json();
+    }
+
+    /** {"n","t","u","twoThirds"}: active relayers, mint threshold, unpause threshold, ceil(2N/3). */
+    @Getter
+    public String getThresholds() {
+        int n = registry.activeCount();
+        return Json.obj().put("n", n).put("t", Registry.threshold(n)).put("u", Registry.unpauseThreshold(n))
+                .put("twoThirds", Registry.twoThirds(n)).end();
     }
 
     /** Every deposit id below this is minted. */
@@ -2423,12 +3067,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("fund", rewards.buybackFund)
                 .put("csClaimable", csBook.sumClaimable().setScale(6, RoundingMode.DOWN))
                 .put("asksEscrow", Amt.ZERO)
-                .put("bonds", Amt.ZERO)
+                .put("bonds", registry.sumBonds())
                 .put("bondDeposits", csBook.sumBondDeposits())
                 .put("reserve", Amt.ZERO)
                 .put("dust", csBook.dust)
-                .put("csLiabilities", csBook.sumClaimable().add(csBook.sumBondDeposits()).add(csBook.dust)
-                        .setScale(6, RoundingMode.DOWN))
+                .put("csLiabilities", csBook.sumClaimable().add(registry.sumBonds()).add(csBook.sumBondDeposits())
+                        .add(csBook.dust).setScale(6, RoundingMode.DOWN))
                 .end();
     }
 }

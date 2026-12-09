@@ -95,10 +95,10 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
 | Band: the current day and 7 complete days of volumes, all large (Task 13) | 2,631 |
-| Life, Params (with the band and conversion parameters of Task 13), PauseState, Rewards | 4,073 |
-| **Total** (budget 1,638,400) | **1,531,824** |
+| Life, Params (with the band and conversion parameters of Task 13), PauseState (64 pausers, an 80-character reason; Task 14), Rewards | 5,324 |
+| **Total** (budget 1,638,400) | **1,533,075** |
 
-A balance costs 40 bytes; 106,576 bytes are left for Tasks 14–18. The holder slots the order book
+A balance costs 40 bytes; 105,325 bytes are left for Tasks 15–18. The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
 `MAX_HOLDERS` entries is already their worst case.
 
@@ -258,7 +258,8 @@ the order shown; amounts are strings.
 | `getTrust(wallet)` | `{"wallet","trusted","trustedDays","reportDays"}`: `trusted` 1 (in an accepted report of the 30 days before today), 0 (not in any, with at least 20 of those days reported) or -1 (unknown); `trustedDays` the days it appears in, `reportDays` the days with an accepted report |
 | `getReportDays()` | `{"baseDay","days"}`: today's UTC day index and the accepted report days among the 30 before it, ascending |
 | `getThresholds()` | `{"n","t","u","twoThirds"}`: active relayers, `T = max(2, min(floor(N/2)+1, 7))`, `U = max(T, ceil(2N/3))`, `ceil(2N/3)` |
-| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit","nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}`; `link`/`vaultView` `null` before the link (otherwise as the two getters below); `signerNonce` the current set (-1 = none); areas not built yet report their initial values (pause nonce 0, `by`/`second` `""`, epoch fields 0) |
+| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit","nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}`; `link`/`vaultView` `null` before the link (otherwise as the two getters below); `signerNonce` the current set (-1 = none); `pause` as described under "Pause" (`by`/`second` relayer ids, -1 = none; `since`/`fullUntil` 0 when not paused; `full` evaluated at `now`); areas not built yet report their initial values (epoch fields 0) |
+| `getPause()` | `getState().pause` plus `"reason"` (of the latest pause of the episode), `"mismatchId"` (-1 = none), `"pausers"` (relayer ids, ascending), `"approvals"` and `"unfounded"` (counted among the Active relayers now), `"n"`, `"u"` |
 | `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
 | `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
 | `getVersions()` | `[{"version","retiresAt"}]`: the admitted versions (Decision 15), `retiresAt` -1 when not retiring; `[]` in Bootstrap, where any version of 1–80 characters passes |
@@ -271,7 +272,7 @@ the order shown; amounts are strings.
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 | `getAsks(count)`, `getBids(count)` | `[{"id","side","owner","price","remaining","filledCs","at"}]`: open orders best first (asks lowest price, bids highest, then id), at most `count` (≤ 100); a closed bid (remaining 0, CS to collect) is not listed |
 | `getOrder(id)` | `{"id","side":"ask\|bid","owner","price","remaining","filledCs","at"}` (`remaining` CS for an ask, csUSDC for a bid; `filledCs` 0 for an ask), also a closed bid, or `""` |
-| `getMarket()` | `{"refPrice","floor","ceil","refDay","idleDays","lastPrice","vwap7"}`: the daily band rolled to the current UTC day as the next call would (without changing the state); `floor`/`ceil` as the book uses them (clamped to [0, 10⁶]); `refDay` the UTC day index the reference applies to (-1 and all prices 0 before the link); `idleDays` consecutive days without a qualifying fill; `lastPrice` the last fill; `vwap7` the VWAP of all fills of the 7 complete days before `refDay` (0 without volume) |
+| `getMarket()` | `{"refPrice","floor","ceil","refDay","idleDays","lastPrice","vwap7"}`: the daily band rolled to the current UTC day as the next call would (without changing the state); `floor`/`ceil` as the book uses them (clamped to [0, 10⁶]); `refDay` the UTC day index the reference applies to (-1 and all prices 0 before the link); `idleDays` consecutive days without a qualifying fill; `lastPrice` the last fill; `vwap7` the VWAP of all fills of the 7 complete days before `refDay` (0 without volume). `lastPrice` and `vwap7` are display values that include self-fills and small fills: clients must not use them as defaults for `maxCsPrice` (use `refPrice`/`ceil`) |
 
 ## Order book (Task 12; §5.4, §5.5, §5.9)
 
@@ -338,7 +339,9 @@ the order shown; amounts are strings.
 ## Daily price band and conversion at mint (Task 13; §5.7.1, §5.9, D1, D11, D17)
 
 - **Band.** Every ask and bid price lies in `[floor, ceil]`, `floor = ceil6(refPrice × (1 − bandDown))`,
-  `ceil = floor6(refPrice × (1 + bandUp))` (5 % / 20 %; `limit` outside, `state` while `refPrice` is 0,
+  `ceil = max(floor6(refPrice × (1 + bandUp)), refPrice + 0.000001)` (5 % / 20 %; the ceiling is at
+  least one tick above the reference, so a market at a few ticks can still rise, Task 13 ruling
+  b(i); `limit` outside, `state` while `refPrice` is 0,
   i.e. before the link). Every match (buy, sell, the conversion, the buyback of Task 15) starts at
   the first order inside the band and stops at its edge (band values clamped to [0, 10⁶]), so orders
   left outside a new band stay in the book unfilled (parked) and can be cancelled as usual.
@@ -353,6 +356,16 @@ the order shown; amounts are strings.
   as one power (`MathContext.DECIMAL128`, then rounded down: within a few ticks of daily steps).
   `days` keeps the volumes of the current day and the 7 complete days before it (≤ 8 entries) for
   `vwap7`.
+- **Paused days** (Task 13 ruling b(ii), Task 14). A UTC day during which the contract was paused
+  **for the whole day** (every day from `ceil(pause.since / day)` while the pause is open) is
+  neutral: neither idle nor a reset (no order could be placed or filled). A day paused only in part
+  counts as usual, so the anti-freeze clock stops for at most the time paused, as the vote clock,
+  and short pauses cannot hold the reference up. Every pause starts and ends in a call that rolls
+  the band first, so only the open pause can cover a day still to be evaluated. `getMarket` rolls
+  its copy the same way.
+- **Display values.** `lastPrice` and `vwap7` include self-fills and fills below `bandMinTrade`:
+  anyone can move them cheaply. They are for display only; the deposit page and other clients must
+  not derive a `maxCsPrice` default from them (Task 13 ruling b(iii)).
 - **Conversion at mint** (§5.7.1). `budget = floor6(min(conversionRate × net, conversionMax))`, raised
   to `conversionMin` when below it and `net ≥ 10 × conversionMin`; smaller deposits keep the rate
   alone (M3): 2 %, 1, 20 csUSDC. The mint takes asks for `to` inside the band, not above `maxCsPrice`
@@ -459,9 +472,13 @@ least one Active relayer's yes (I18). `voteStart` = `appliedAt` and `voteEnd` = 
 days for an application made in Normal; an applicant left `Applied` by Bootstrap gets `voteStart` =
 the link time and `voteEnd` = the link time + 14 days, so voters registered before Normal began
 count for it and it needs the community vote like any later applicant (D18; `getApplication` shows
-`voteStart`). Task 14
-calls `Voters.onUnpause(start, end)`: every open application whose `voteEnd > start` gets
-`voteEnd += end − start` (finding 9).
+`voteStart`). At the end of a pause
+`Voters.onUnpause(start, end)` runs: every open application whose `voteEnd > start` gets
+`voteEnd += end − start` (finding 9), and a passed one whose 90 days of retries were still running
+gets `passedAt += end − max(start, passedAt)` (so `passedAt` shows the passing time moved by the
+pause). While the pause is open a vote is checked against the end it will have,
+`voteEnd + (now − since)` when `voteEnd > since`, so a vote is not refused just before the unpause
+extends it (Task 10 ruling).
 
 **activate(relayerId)** (anyone, Normal, not paused; returns `Active`, `passed` or `Rejected`): not
 passed and before `voteEnd` → `vote`; not passed at or after `voteEnd` → `Rejected` (`rejectedAt`;
@@ -498,6 +515,46 @@ later calls retry until `passedAt` + 90 days, then `Rejected`. No check against 
 - *A repeat after a registration.* A relayer's repeat of a `voters` chunk that now names a voter
   registered since its first submission is `limit` (it differs from what was recorded); the
   re-evaluation then waits for another relayer's submission or the next day.
+
+## Pause (Task 14; §8.9, §5.4 pause/approveUnpause, §5.12; D2, D9, D16, H2, C1)
+
+The same rules as the vault's `PauseLib`. An **episode** runs from the first pause to its end;
+`nonce` numbers the episodes (1, 2, …).
+
+- **pause(reason)** (`"paused"` or `"full"`), once linked, in every state: by a signer-set member
+  (Active, or Inactive for divergence alone for less than 7 days: it keeps its pause right, M7;
+  `not relayer` otherwise). `reason` at most 80 printable ASCII characters (`limit`, `mismatch`).
+  Checks in this order: once per episode (`state`), not before `noPauseUntil` (`time`: 7 days after
+  the relayer's last pause, 30 days after a pause declared unfounded), membership. The first pause
+  opens an episode (`by`; single level: `burnForEvm` passes for net amounts below 1,000, D2). A
+  second distinct relayer makes the **full** level (`second`, `fullUntil = now + 72 h`, D9): small
+  burns stop too. At `fullUntil` it falls back to the single level (lazily, by block time, D16);
+  every later distinct relayer renews it to its own `now + 72 h` (one pause per 7 days each). A
+  pauser can never renew its own. At most 64 pausers per episode (`limit`).
+- **Mint-mismatch** (§5.7 step 5): full, does not expire, `mismatch` true, opens an episode if none
+  is open (`by` -1). Approvals are refused with `mismatch`; it ends only through the conflict
+  proposal (Task 16 calls `PauseState.clearMismatch(now, registry)`: with no relayer pauser the
+  episode ends, with end effects; otherwise the relayers' pause stays at its own level). A relayer
+  pausing during it becomes `by` (no 72 h level).
+- **approveUnpause(nonce, unfounded)** by an Active relayer (`not relayer`): while paused another
+  nonce is `mismatch`; when nothing is paused, a nonce of an ended episode answers `"done"` (late
+  approvals record nothing) and any other `mismatch`. One approval per slot: a repeat records
+  nothing (the first `unfounded` stays) but counts again, so the pause can end after N dropped.
+  Approvals count among the Active relayers of now (`mask & activeMask`). Returns `"pending k"`;
+  at `U = max(T, ceil(2N/3))` the episode ends: `"unfounded"` when at least `U` declared it so,
+  else `"unpaused"`. Approvals are not reset by a later pauser in the same episode (as the vault's
+  `Unpause` signatures, which name only the nonce).
+- **End of an episode**: every pauser's `pausesMs += end − since` (the whole episode, also for a
+  later pauser; it extends the bond release after `leave` and the excess-bond release, C1), the
+  vote clock moves (`Voters.onUnpause`), and if unfounded every pauser gets `unfoundedUntil` and
+  `noPauseUntil` at least `end + 30 days` (status `Inactive`, reason 16, refreshed at once for up to
+  15 pausers, the rest at their next call or `updateStatus`; it leaves the signer set). Both levels,
+  the pausers and the approvals are cleared; `nonce` stays.
+- **While paused** (§5.12): open are transfers, `burnForEvm` (single level, below 1,000),
+  `deliverCs`/`claimCs`, return addresses, `voteApplication`, `registerVoter`, `cancelApplication`,
+  `appeal`, cancels, `attest`, `submitDigest`, `updateStatus`, `proveFalseSignature`,
+  `rotateSigner`, `pause`, `approveUnpause`. Refused with `paused`: `approveMint`, orders,
+  `activate`, `applyRelayer` and the CS `bond`, `leave`, `withdrawBond`, `withdrawBondDeposit`.
 
 ## Withdrawals
 

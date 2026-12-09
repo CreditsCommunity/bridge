@@ -298,9 +298,9 @@ final class LifeTest {
         // F13: no vault attestation for 10 days: cap and dailyCap keep the link's values
         long later = T0 + 10 * DAY;
         Check.eq(new BigDecimal("1999.950000"), CsUsdcBridge.Withdrawals.burnNet(new BigDecimal("2000"),
-                "0x" + "22".repeat(20), p, pause, w.life));
+                "0x" + "22".repeat(20), p, pause, w.life, T0));
         Check.throwsPrefix("cap", () -> CsUsdcBridge.Withdrawals.burnNet(new BigDecimal("2000.050001"),
-                "0x" + "22".repeat(20), p, pause, w.life));
+                "0x" + "22".repeat(20), p, pause, w.life, T0));
         // a view attested for hour H lowers the daily cap
         long hour = later / HOUR;
         CsUsdcBridge.VaultView v = CsUsdcBridge.Life.parseVault("600.000000|2|8000.000000|1600.000000|0|0|0");
@@ -316,7 +316,7 @@ final class LifeTest {
         Check.eq(new BigDecimal("1600.000000"), w.life.vaultView.dailyCap);
         // stale again: 30 days without a view keep 1600
         Check.throwsPrefix("cap", () -> CsUsdcBridge.Withdrawals.burnNet(new BigDecimal("1650"),
-                "0x" + "22".repeat(20), p, pause, w.life));
+                "0x" + "22".repeat(20), p, pause, w.life, T0));
         // removedFromVaultAt: a relayer whose exitNonce the vault has applied (C2)
         CsUsdcBridge.Relayer x = w.reg.byId(2);
         x.status = CsUsdcBridge.RS_EXITING;                             // x leaves: set 1 without it

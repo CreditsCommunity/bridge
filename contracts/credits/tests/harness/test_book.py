@@ -203,11 +203,11 @@ def test_full_claim_table_never_blocks_a_maker(deploy_variant, clock, alice, car
     t.accounts()
 
 
-@pytest.mark.skip(reason="pause comes with Task 14")
 def test_orders_refused_while_paused(bridge, alice, carol):
+    """§5.12: while paused ask/sell/placeBid/buy → "paused"; cancelAsk/cancelBid still open."""
     mint(bridge, 0, alice, "20.05")
     assert bridge.pay(carol, "100", "ask|0.01")["ok"]
-    # Task 14: pause, then ask/sell/placeBid/buy → "paused"; cancelAsk/cancelBid/claimOrder still open
+    assert bridge.ok(bridge.rels[0].node, "pause", S("test")) == "paused"
     bridge.pay_fails(carol, "100", "ask|0.01", "paused")
     bridge.pay_fails(carol, "100", "sell|0", "paused")
     bridge.fails(alice, "placeBid", D("1"), D("0.01"), prefix="paused")

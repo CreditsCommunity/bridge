@@ -176,7 +176,7 @@ final class BandTest {
         c.roll(DAY + 100_000L, p, d("0.02"));
         Check.eq("0.000001", s(c.refPrice));               // one tick: the band never closes
         Check.eq("0.000001", s(c.floor(p)));
-        Check.eq("0.000001", s(c.ceil(p)));
+        Check.eq("0.000002", s(c.ceil(p)));                 // ref + 1 tick (Task 13 ruling b(i))
         c.check(d("0.000001"), p);
         c.roll(Long.MAX_VALUE / 2, p, d("0.02"));
         Check.eq("0.000001", s(c.refPrice));
@@ -243,5 +243,53 @@ final class BandTest {
         b.roll(DAY + 40, p, d("0.02"));
         Check.eq("0.000000", s(b.vwap7()));
         Check.isTrue(b.days.size() <= 8, "days " + b.days.size());
+    }
+
+    /**
+     * Task 13 ruling b(ii): idle days do not count while paused. A UTC day counts as paused when the
+     * contract was paused for the whole of it (pausedFrom = the first such day of the open pause):
+     * neither idle nor a reset; a partly paused day counts as usual.
+     */
+    static void testIdleDaysStopWhileFullyPaused() {
+        CsUsdcBridge.Params p = params();
+        CsUsdcBridge.Band b = opened("0.02");
+        b.roll(DAY + 3, p, d("0.02"));                     // 3 idle days: no decay yet
+        Check.eq(3, b.idleDays);
+        // a pause from the middle of DAY + 3 on: DAY + 3 counts, DAY + 4 ... DAY + 9 are paused
+        b.roll(DAY + 10, p, d("0.02"), DAY + 4);
+        Check.eq(4, b.idleDays);
+        Check.eq("0.019000", s(b.refPrice));               // one decay (the 4th idle day), none for the pause
+        Check.eq(DAY + 10, b.refDay);
+        // still paused: the days since stay paused
+        b.roll(DAY + 12, p, d("0.02"), DAY + 4);
+        Check.eq(4, b.idleDays);
+        Check.eq("0.019000", s(b.refPrice));
+        // after the unpause (on DAY + 12) the days count again
+        b.roll(DAY + 13, p, d("0.02"));
+        Check.eq(5, b.idleDays);
+        Check.eq("0.018050", s(b.refPrice));
+        // the same with no pause decays every day
+        CsUsdcBridge.Band c = opened("0.02");
+        c.roll(DAY + 10, p, d("0.02"));
+        Check.eq(10, c.idleDays);
+        // a qualifying day before the pause still sets the reference
+        CsUsdcBridge.Band e = opened("0.02");
+        record(e, fill(GRACE, ALICE, "0.021", "10000"), DAY);
+        e.roll(DAY + 5, p, d("0.02"), DAY + 1);
+        Check.eq("0.021000", s(e.refPrice));
+        Check.eq(0, e.idleDays);
+    }
+
+    /** Task 13 ruling b(i): the ceiling is at least ref + 1 tick, so a market at ≤ 4 ticks can rise. */
+    static void testCeilAtLeastOneTickAboveRef() {
+        CsUsdcBridge.Params p = params();
+        for (String ref : new String[] {"0.000001", "0.000004", "0.000005", "0.000010"}) {
+            CsUsdcBridge.Band b = opened(ref);
+            Check.isTrue(b.ceil(p).compareTo(d(ref).add(CsUsdcBridge.Amt.UNIT)) >= 0, ref + " ceil " + s(b.ceil(p)));
+            b.check(d(ref).add(CsUsdcBridge.Amt.UNIT), p);
+        }
+        Check.eq("0.000002", s(opened("0.000001").ceil(p)));
+        Check.eq("0.024000", s(opened("0.02").ceil(p)));   // unchanged where the percentage is larger
+        Check.eq("0.000000", s(new CsUsdcBridge.Band().ceil(p)));     // 0 before the opening
     }
 }

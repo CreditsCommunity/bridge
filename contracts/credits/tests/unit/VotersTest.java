@@ -167,6 +167,25 @@ final class VotersTest {
     }
 
     /**
+     * Task 10 ruling (applied in Task 14): during a pause a vote is checked against the extended end,
+     * voteEnd + the time paused so far (when the vote was still running at the pause start), so a
+     * vote is not refused just before onUnpause moves voteEnd.
+     */
+    static void testVoteDuringPauseUsesExtendedEnd() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        active(reg, 0);
+        CsUsdcBridge.Voters vs = eligibleVoters(3);
+        CsUsdcBridge.Relayer app = applicant(reg, 3, T0 + 10);
+        long end = app.voteEnd;
+        long since = end - DAY;                             // paused one day before the end
+        CsUsdcBridge.Voters.vote(app, vs, reg, voter(0), true, end + DAY / 2, since);
+        Check.throwsPrefix("time", () -> CsUsdcBridge.Voters.vote(app, vs, reg, voter(1), true, end + DAY / 2));
+        // a pause that began after the end does not reopen it
+        Check.throwsPrefix("time", () -> CsUsdcBridge.Voters.vote(app, vs, reg, voter(1), true, end + 5, end));
+        Check.eq(end, app.voteEnd);  // the stored end moves only at the unpause
+    }
+
+    /**
      * D19: yesRelayers ≥ ceil(N/3) and yesTotal ≥ ceil(E/3), E = eligible voters registered before
      * appliedAt ∪ active relayers, each wallet once. N = 3, 6 voters: E = 9, so 1 relayer yes and 3
      * yes in all; passes at the third yes, not the second.

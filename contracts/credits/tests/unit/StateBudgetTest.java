@@ -399,6 +399,26 @@ final class StateBudgetTest {
         return l;
     }
 
+    /** PauseState at its bound: an episode with 64 distinct pausers, every slot approving, a long reason. */
+    static CsUsdcBridge.PauseState pause() {
+        CsUsdcBridge.PauseState p = new CsUsdcBridge.PauseState();
+        p.on = true;
+        p.nonce = Long.MAX_VALUE / 3;
+        p.since = T0;
+        p.by = 1_000_000_000L;
+        p.second = 1_000_000_001L;
+        p.fullUntil = T0 + CsUsdcBridge.PauseState.FULL_PAUSE_MAX_MS;
+        p.mismatch = true;
+        p.mismatchId = Long.MAX_VALUE / 5;
+        p.reason = "x".repeat(CsUsdcBridge.PauseState.MAX_REASON);
+        for (int i = 0; i < CsUsdcBridge.MAX_RELAYERS; i++) {
+            p.pausers.add(1_000_000_000L + i);
+        }
+        p.approveMask = -1L;
+        p.unfoundedMask = -1L;
+        return p;
+    }
+
     /** D24: the whole state at the worst case of every structure, ≤ 1,600 KB. */
     static void testWholeStateBudget() throws Exception {
         String ledgerName = "Ledger (" + HOLDERS + " holders = MAX_HOLDERS, " + ALLOWANCES + " allowances)";
@@ -414,7 +434,7 @@ final class StateBudgetTest {
         parts.put("Life (link, vaultView, 16 versions)", life());
         parts.put("Params", CsUsdcBridge.Params.initial());
         parts.put(ledgerName, ledger());
-        parts.put("PauseState", new CsUsdcBridge.PauseState());
+        parts.put("PauseState (64 pausers, a reason of " + CsUsdcBridge.PauseState.MAX_REASON + " characters)", pause());
         parts.put("CsBook (64 bond deposits, " + CLAIMABLE + " claimable, " + RETURN_ADDRESSES + " return addresses)",
                 csBook());
         parts.put(mintName, mints());

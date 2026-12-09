@@ -155,7 +155,6 @@ def test_rejected_after_14_days(bridge, clock):
                  S(b58(r4.csreturn)), S(r4.url), S(r4.api), S("v1"), S(w), S(s), prefix="address")
 
 
-@pytest.mark.skip(reason="needs pause and unpause (Task 14, Voters.onUnpause)")
 def test_vote_clock_stops_while_paused(bridge, clock):
     """Finding 9: a 2-day pause during the vote moves voteEnd by 2 days; activate is refused while
     paused, voteApplication is not."""

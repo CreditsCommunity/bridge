@@ -293,7 +293,7 @@ final class WithdrawalsTest {
     }
 
     private static BigDecimal net(String amount, String evm, CsUsdcBridge.PauseState p, CsUsdcBridge.Life life) {
-        return CsUsdcBridge.Withdrawals.burnNet(new BigDecimal(amount), evm, CsUsdcBridge.Params.initial(), p, life);
+        return CsUsdcBridge.Withdrawals.burnNet(new BigDecimal(amount), evm, CsUsdcBridge.Params.initial(), p, life, T0);
     }
 
     static void testBurnRules() {
@@ -332,7 +332,7 @@ final class WithdrawalsTest {
         Check.throwsPrefix("paused", () -> net("1000.05", BOB, p, life));
         Check.throwsPrefix("paused", () -> net("3000", BOB, p, life));
         // a full pause refuses everything
-        p.full = true;
+        p.fullUntil = T0 + 1;
         Check.throwsPrefix("paused", () -> net("10", BOB, p, life));
     }
 
@@ -342,7 +342,7 @@ final class WithdrawalsTest {
         CsUsdcBridge.Gate.check(CsUsdcBridge.M_BURN_FOR_EVM, life, p, T0);
         p.on = true;
         CsUsdcBridge.Gate.check(CsUsdcBridge.M_BURN_FOR_EVM, life, p, T0);     // the amount rule decides
-        p.full = true;
+        p.mismatch = true;
         Check.throwsPrefix("paused", () -> CsUsdcBridge.Gate.check(CsUsdcBridge.M_BURN_FOR_EVM, life, p, T0));
         CsUsdcBridge.PauseState none = new CsUsdcBridge.PauseState();
         CsUsdcBridge.Life boot = new CsUsdcBridge.Life(T0);

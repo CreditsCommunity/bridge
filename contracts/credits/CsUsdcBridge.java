@@ -64,7 +64,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_ROTATE_SIGNER = 15, M_ATTEST = 16, M_ACTIVATE_BOOTSTRAP = 17, M_LEAVE = 18, M_WITHDRAW_BOND = 19,
             M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22, M_REGISTER_VOTER = 23,
             M_VOTE_APPLICATION = 24, M_ACTIVATE = 25, M_APPEAL = 26, M_PLACE_BID = 27, M_BUY = 28,
-            M_CANCEL_ORDER = 29, M_CLAIM_ORDER = 30;
+            M_CANCEL_ORDER = 29, M_CLAIM_ORDER = 30, M_PAUSE = 31, M_APPROVE_UNPAUSE = 32;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -2586,11 +2586,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * net < DELAY_THRESHOLD and nothing in a full pause; evmAddress valid, not zero, not the
          * vault, not the USDC token (Decision 28: the vault refuses those claims for ever).
          */
-        static BigDecimal burnNet(BigDecimal amount, String evmAddress, Params p, PauseState pause, Life life) {
+        static BigDecimal burnNet(BigDecimal amount, String evmAddress, Params p, PauseState pause, Life life,
+                                  long now) {
             if (life.link == null || life.vaultView == null || life.vaultView.dailyCap == null) {
                 throw err("state", "the vault is not linked");
             }
-            if (pause.on && pause.full) {
+            if (pause.full(now)) {
                 throw err("paused", "no withdrawal during a full pause");
             }
             BigDecimal a = Amt.usdc(amount);
@@ -5066,11 +5067,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * hold, D19).
          */
         static void vote(Relayer app, Voters vs, Registry reg, String wallet, boolean yes, long now) {
+            vote(app, vs, reg, wallet, yes, now, -1L);
+        }
+
+        /**
+         * vote while a pause that began at pausedSince is open (-1 = not paused): the end is checked
+         * as extended by the time paused so far when the vote was still running at the pause start
+         * (Task 10 ruling), the end onUnpause will store.
+         */
+        static void vote(Relayer app, Voters vs, Registry reg, String wallet, boolean yes, long now, long pausedSince) {
             if (app == null || app.status != RS_APPLIED) {
                 throw err("state", "not an open application");
             }
-            if (now >= app.voteEnd) {
-                throw err("time", "the vote ended at " + app.voteEnd);
+            long end = app.voteEnd;
+            if (pausedSince >= 0L && end > pausedSince && now > pausedSince) {
+                end += now - pausedSince;
+            }
+            if (now >= end) {
+                throw err("time", "the vote ended at " + end);
             }
             if (wallet.equals(app.nodeWallet)) {
                 throw err("vote", "no vote on the own application");
@@ -5222,7 +5236,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /**
          * The vote clock stops while paused (finding 9): at the end of a pause [start, end) every
          * open application whose vote was still running at start gets voteEnd += end − start (Task
-         * 14 calls it).
+         * 14 calls it). The 90 days of activate retries after a passed vote stop too (Task 10
+         * ruling): passedAt moves by the paused time after max(start, passedAt).
          */
         static void onUnpause(Registry reg, long start, long end) {
             if (end <= start) {
@@ -5231,6 +5246,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (Relayer r : reg.relayers.values()) {
                 if (r.status == RS_APPLIED && r.voteEnd > start) {
                     r.voteEnd += end - start;
+                }
+                if (r.status == RS_APPLIED && r.passedAt != 0L && r.passedAt + PASSED_RETRY_MS > start) {
+                    r.passedAt += end - Math.max(start, r.passedAt);
                 }
             }
         }
@@ -6043,6 +6061,41 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** Brings the band to `day` (see the class comment); conservative opens it while unopened. */
         void roll(long day, Params p, BigDecimal conservative) {
+            roll(day, p, conservative, Long.MAX_VALUE);
+        }
+
+        /**
+         * The first UTC day the open pause covers in full (ceil(since / day)); Long.MAX_VALUE when
+         * not paused. Task 13 ruling b(ii): such a day is neither idle nor a reset.
+         */
+        static long pausedFrom(PauseState pause) {
+            return pause.on ? (pause.since + DAY_MS - 1) / DAY_MS : Long.MAX_VALUE;
+        }
+
+        /**
+         * roll with the days from pausedFrom on (fully paused: the market was closed all day) left
+         * out: only the days before them are evaluated, then refDay moves to `day`. Every pause starts
+         * and ends inside a call that rolls first, so the open pause is the only one that can cover
+         * a day still to be evaluated.
+         */
+        void roll(long day, Params p, BigDecimal conservative, long pausedFrom) {
+            if (refDay >= 0L && day > refDay) {
+                long until = Math.min(day, Math.max(refDay, pausedFrom));
+                if (until > refDay) {
+                    rollDays(until, p);
+                }
+                refDay = day;
+                days.headMap(day - (MAX_DAYS - 1)).clear();
+                return;
+            }
+            rollDays(day, p, conservative);
+        }
+
+        private void rollDays(long day, Params p) {
+            rollDays(day, p, null);
+        }
+
+        private void rollDays(long day, Params p, BigDecimal conservative) {
             if (refDay < 0L) {
                 if (conservative != null && conservative.signum() > 0) {
                     refPrice = conservative.setScale(6, RoundingMode.DOWN).max(Amt.UNIT);
@@ -6112,9 +6165,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return Book.ceil6(refPrice.multiply(BigDecimal.ONE.subtract(p.bandDown)));
         }
 
-        /** floor6(ref × (1 + bandUp)); 0 before the opening. */
+        /**
+         * floor6(ref × (1 + bandUp)), at least ref + 1 tick (Task 13 ruling b(i): a market at a few
+         * ticks can still rise); 0 before the opening.
+         */
         BigDecimal ceil(Params p) {
-            return Book.floor6(refPrice.multiply(BigDecimal.ONE.add(p.bandUp)));
+            if (refPrice.signum() == 0) {
+                return Amt.ZERO;
+            }
+            return Book.floor6(refPrice.multiply(BigDecimal.ONE.add(p.bandUp))).max(refPrice.add(Amt.UNIT));
         }
 
         /**
@@ -6286,27 +6345,226 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
-    // Pause (Task 14 fills it)
+    // Pause (§8.9; D2, D9, D16)
     // =============================================================================================
 
+    /**
+     * The pause (§8.9). An episode runs from the first pause to its end; nonce numbers the episodes
+     * (approveUnpause names it). Any signer-set member pauses (the caller checks it); one pause per
+     * relayer per 7 days and once per episode; a second distinct pauser makes the full level for 72
+     * hours (D9, D16), each later distinct pauser renews it from its own pause. The automatic
+     * mint-mismatch pause (§5.7 step 5) is full until the conflict proposal clears it (Task 16,
+     * clearMismatch); approvals never lift it. At U approvals of Active relayers the pause ends:
+     * every pauser's pausesMs grows by end − since (C1), the vote clock moves (Voters.onUnpause), and
+     * if at least U declared it unfounded every pauser is Inactive and may not pause for 30 days (H2,
+     * IR_UNFOUNDED). Same rules as the vault's PauseLib.
+     */
     static final class PauseState implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
+        static final long FULL_PAUSE_MAX_MS = 72L * 3600 * 1000;      // D16: fullPauseMax
+        static final long COOLDOWN_MS = 7L * 24 * 3600 * 1000;        // one pause per relayer per 7 days
+        static final int MAX_REASON = 80;                              // characters of printable ASCII
+        static final String MISMATCH_REASON = "mint-mismatch";
+
         boolean on;
-        boolean full;
-        boolean mismatch;           // mint-mismatch full pause (§5.7 step 5)
-        long since;
+        long nonce;                 // the episode number: 0 = never paused, then 1, 2, ...
+        long since;                 // start of the open episode
+        long by = -1L;              // first relayer pauser (id; -1 = none)
+        long second = -1L;          // second distinct relayer pauser (id; -1 = none)
+        long fullUntil;             // the full level of the pausers holds while now < fullUntil (D16)
+        boolean mismatch;           // mint-mismatch full pause (§5.7 step 5): ends only by the conflict proposal
         long mismatchId = -1L;
+        String reason = "";         // the reason of the latest pause of the episode
+        final TreeSet<Long> pausers = new TreeSet<>();   // ids of the relayers that paused in the episode
+        long approveMask;           // slots that approved the unpause of this episode
+        long unfoundedMask;         // of those, the slots that declared it unfounded
+
+        /** Full level: the mint-mismatch pause, or a second distinct pauser within 72 hours (D9, D16). */
+        boolean full(long now) {
+            return on && (mismatch || now < fullUntil);
+        }
+
+        private void open(long now) {
+            on = true;
+            nonce++;
+            since = now;
+            by = -1L;
+            second = -1L;
+            fullUntil = 0L;
+            pausers.clear();
+            approveMask = 0L;
+            unfoundedMask = 0L;
+        }
+
+        /**
+         * A pause by relayer r (the caller checks it may pause): reason of at most MAX_REASON
+         * printable ASCII characters (`limit`, `mismatch`); once per episode (`state`); not before
+         * r.noPauseUntil (7 days after its last pause, 30 days after an unfounded one: `time`).
+         * Returns "paused" (single level) or "full" (the full level set or renewed until now + 72 h).
+         */
+        String pause(Relayer r, String reason, long now) {
+            String why = reason == null ? "" : reason;
+            if (why.length() > MAX_REASON) {
+                throw err("limit", "a reason of at most " + MAX_REASON + " characters");
+            }
+            for (int i = 0; i < why.length(); i++) {
+                char c = why.charAt(i);
+                if (c < 0x20 || c > 0x7e) {
+                    throw err("mismatch", "a reason is printable ASCII");
+                }
+            }
+            if (on && pausers.contains(r.id)) {
+                throw err("state", "already paused in this episode");
+            }
+            if (now < r.noPauseUntil) {
+                throw err("time", "no pause by this relayer before " + r.noPauseUntil);
+            }
+            if (on && pausers.size() >= MAX_RELAYERS) {
+                throw err("limit", "pausers");
+            }
+            String level = "paused";
+            if (!on) {
+                open(now);
+                by = r.id;
+            } else if (by < 0L) {
+                by = r.id;                      // the first relayer pauser of a mint-mismatch episode
+            } else {
+                if (second < 0L) {
+                    second = r.id;
+                }
+                fullUntil = now + FULL_PAUSE_MAX_MS;
+                level = "full";
+            }
+            pausers.add(r.id);
+            this.reason = why;
+            r.lastPauseAt = now;
+            r.noPauseUntil = Math.max(r.noPauseUntil, now + COOLDOWN_MS);
+            return level;
+        }
 
         /** The automatic full pause of §5.7 step 5: T relayers disagree with T others on a minted id. */
         void mismatch(long now, long depositId) {
             if (!on) {
-                since = now;
+                open(now);
             }
-            on = true;
-            full = true;
             mismatch = true;
             mismatchId = depositId;
+            reason = MISMATCH_REASON;
+        }
+
+        /**
+         * An unpause approval of the Active relayer in slot (the caller checks the nonce): refused
+         * during the mint-mismatch pause (`mismatch`). Once per slot: a repeat records nothing (the
+         * first unfounded value stays) but counts again, so a drop of N lets the pause end. Returns
+         * true when the approvals of Active relayers reach U (the caller then ends the pause).
+         */
+        boolean approve(int slot, boolean unfounded, int u, long activeMask) {
+            if (mismatch) {
+                throw err("mismatch", "the mint-mismatch pause ends only through the conflict proposal");
+            }
+            long bit = 1L << slot;
+            if ((approveMask & bit) == 0L) {
+                approveMask |= bit;
+                if (unfounded) {
+                    unfoundedMask |= bit;
+                }
+            }
+            return approvals(activeMask) >= u;
+        }
+
+        int approvals(long activeMask) {
+            return Long.bitCount(approveMask & activeMask);
+        }
+
+        /** At least U Active relayers declared the pause unfounded (§8.9, H2). */
+        boolean unfounded(int u, long activeMask) {
+            return Long.bitCount(unfoundedMask & activeMask) >= u;
+        }
+
+        /**
+         * The end of the episode at now: every pauser still recorded gets pausesMs += now − since
+         * (C1); unfounded → unfoundedUntil and noPauseUntil at least now + 30 days (H2); the vote
+         * clock moves (Voters.onUnpause); both levels cleared, nonce kept. Returns the slots of the
+         * pausers, for the status refresh (IR_UNFOUNDED) and the signer set.
+         */
+        long end(long now, Registry reg, boolean unfounded) {
+            long slots = 0L;
+            long d = Math.max(0L, now - since);
+            for (Long id : pausers) {
+                Relayer r = reg.relayers.get(id);
+                if (r == null) {
+                    continue;
+                }
+                r.pausesMs += d;
+                if (unfounded) {
+                    r.unfoundedUntil = now + Status.UNFOUNDED_MS;
+                    r.noPauseUntil = Math.max(r.noPauseUntil, now + Status.UNFOUNDED_MS);
+                }
+                if (r.slot >= 0) {
+                    slots |= 1L << r.slot;
+                }
+            }
+            Voters.onUnpause(reg, since, now);
+            on = false;
+            by = -1L;
+            second = -1L;
+            fullUntil = 0L;
+            mismatch = false;
+            mismatchId = -1L;
+            reason = "";
+            pausers.clear();
+            approveMask = 0L;
+            unfoundedMask = 0L;
+            return slots;
+        }
+
+        /**
+         * Hook of the conflict proposal (Task 16, Decision 22): clears the mint-mismatch level. With no
+         * relayer pauser the episode ends (end effects included) and true is returned; otherwise the
+         * relayers' pause stays, approvals count again.
+         */
+        boolean clearMismatch(long now, Registry reg) {
+            if (!mismatch) {
+                return false;
+            }
+            mismatch = false;
+            mismatchId = -1L;
+            if (pausers.isEmpty()) {
+                end(now, reg, false);
+                return true;
+            }
+            return false;
+        }
+
+        /** A slot given to another relayer (Decision 8): the old holder's approval goes. */
+        void clearSlot(int slot) {
+            long keep = ~(1L << slot);
+            approveMask &= keep;
+            unfoundedMask &= keep;
+        }
+
+        /** getState().pause: {"on","full","mismatch","nonce","by","second","since","fullUntil"}. */
+        String stateJson(long now) {
+            return Json.obj().put("on", on).put("full", full(now)).put("mismatch", mismatch).put("nonce", nonce)
+                    .put("by", by).put("second", second).put("since", on ? since : 0L)
+                    .put("fullUntil", on ? fullUntil : 0L).end();
+        }
+
+        /** getPause(): stateJson plus reason, mismatchId, pausers, approvals, unfounded, n, u. */
+        String json(long now, int n, long activeMask) {
+            StringBuilder ids = new StringBuilder("[");
+            for (Long id : pausers) {
+                if (ids.length() > 1) {
+                    ids.append(',');
+                }
+                ids.append(id);
+            }
+            String st = stateJson(now);
+            return st.substring(0, st.length() - 1) + "," + Json.obj().put("reason", reason)
+                    .put("mismatchId", mismatchId).raw("pausers", ids.append(']').toString())
+                    .put("approvals", approvals(activeMask)).put("unfounded", Long.bitCount(unfoundedMask & activeMask))
+                    .put("n", n).put("u", Registry.unpauseThreshold(n)).end().substring(1);
         }
     }
 
@@ -6778,6 +7036,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 case M_WITHDRAW_BOND:           // not paused (C1); every state: a founder that left in AwaitingVault
                     return ALL & ~(C_PAUSED | C_FULL);  // withdraws in Bootstrap too (N7); branches in the method
+                case M_PAUSE:                   // §5.12: pause, approveUnpause in Normal, paused, blocked
+                case M_APPROVE_UNPAUSE:
                 case M_PROVE_FALSE:             // every state once the link is set (C1): no vault before
                 case M_APPEAL:                  // §5.12: Normal, paused, blocked (a Slashed record exists only then)
                     return ALL & ~(C_BOOTSTRAP | C_AWAITING);
@@ -6786,7 +7046,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
 
-        static int conditions(Life life, PauseState pause) {
+        static int conditions(Life life, PauseState pause, long now) {
             switch (life.state) {
                 case ST_BOOTSTRAP:
                     return C_BOOTSTRAP;
@@ -6795,7 +7055,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 default:
                     int c = C_NORMAL;
                     if (pause.on) {
-                        c |= pause.full ? C_PAUSED | C_FULL : C_PAUSED;
+                        c |= pause.full(now) ? C_PAUSED | C_FULL : C_PAUSED;
                     }
                     return c;
             }
@@ -6803,7 +7063,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         static void check(int method, Life life, PauseState pause, long now) {
             int row = row(method);
-            int c = conditions(life, pause);
+            int c = conditions(life, pause, now);
             int state = c & (C_BOOTSTRAP | C_AWAITING | C_NORMAL);
             if ((row & state) == 0) {
                 throw err("state", "not open in this state");
@@ -6851,7 +7111,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long now = life.tick(getBlockchainTimeMills());
         if (life.state == ST_NORMAL) {
             // Decision 30: (epoch roll, Task 15) → band roll → digest snapshot → (slot buyback, Task 15) → …
-            band.roll(now / DAY_MS, params, life.conservativePrice);
+            band.roll(now / DAY_MS, params, life.conservativePrice, Band.pausedFrom(pause));
             // §7.6: the digest snapshot at the first call of the hour
             digests.snapshot(now / HOUR_MS, ledger.totalSupply, withdrawals.next(), registry.currentNonce(),
                     mints.mintedBelow);
@@ -7307,7 +7567,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public String getMarket() {
         Band b = band.copy();
         if (life.state == ST_NORMAL) {
-            b.roll(Math.max(getBlockchainTimeMills(), life.lastTime) / DAY_MS, params, life.conservativePrice);
+            b.roll(Math.max(getBlockchainTimeMills(), life.lastTime) / DAY_MS, params, life.conservativePrice,
+                    Band.pausedFrom(pause));
         }
         return Json.obj().put("refPrice", b.refPrice).put("floor", Book.clamp(b.floor(params)).setScale(6))
                 .put("ceil", Book.clamp(b.ceil(params)).setScale(6)).put("refDay", b.refDay)
@@ -7402,7 +7663,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      */
     public long burnForEvm(BigDecimal amount, String evmAddress) {
         long now = begin(M_BURN_FOR_EVM);
-        BigDecimal net = Withdrawals.burnNet(amount, evmAddress, params, pause, life);
+        BigDecimal net = Withdrawals.burnNet(amount, evmAddress, params, pause, life, now);
         BigDecimal a = net.add(params.bridgeFee);
         BigDecimal b = ledger.balance(initiator);
         if (b.compareTo(a) < 0) {
@@ -7473,6 +7734,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         Relayer r = registry.add(initiator, wallet, signer, ret, signatureUrl, nodeApi, version,
                 csBook.removeBondDeposit(initiator), now);
         mints.clearSlot(r.slot);
+        pause.clearSlot(r.slot);
         attestations.clearSlot(r.slot);
         digests.clearSlot(r.slot);
         Voters.clearRelayerSlot(registry, r.slot);
@@ -8174,7 +8436,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public void voteApplication(long relayerId, boolean yes) {
         long now = begin(M_VOTE_APPLICATION);
         refresh(registry.byNodeWallet(initiator), now);
-        Voters.vote(registry.byId(relayerId), voters, registry, initiator, yes, now);
+        Voters.vote(registry.byId(relayerId), voters, registry, initiator, yes, now, pause.on ? pause.since : -1L);
         settleStatuses(0L, now);
     }
 
@@ -8240,6 +8502,78 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         registry.appeal(callerRecord(), evidenceHash, now);
     }
 
+    // ---- Pause (§8.9, §5.4 pause/approveUnpause; D2, D9, D16) ------------------------------------
+
+    /**
+     * pause(reason) (§5.4, §8.9), once the link is set, in every state (§5.12): by a signer-set member
+     * (Active, or Inactive for divergence for less than 7 days: it keeps its pause right, M7; `not
+     * relayer` otherwise). The first pause opens an episode (single level: burns with a net below
+     * delayThreshold continue, D2); a second distinct pauser makes the full level for 72 hours (D9,
+     * D16), each later distinct pauser renews it. Once per episode (`state`), one pause per 7 days
+     * and none for 30 days after an unfounded one (`time`). Returns "paused" or "full".
+     */
+    public String pause(String reason) {
+        long now = begin(M_PAUSE);
+        Relayer r = callerRecord();
+        refresh(r, now);
+        if (pause.on && pause.pausers.contains(r.id)) {
+            throw err("state", "already paused in this episode");
+        }
+        if (now < r.noPauseUntil) {             // before membership: an unfounded pauser is Inactive (H2)
+            throw err("time", "no pause by this relayer before " + r.noPauseUntil);
+        }
+        if (!registry.isMember(r, now)) {
+            throw err("not relayer", "only a signer-set member pauses");
+        }
+        String level = pause.pause(r, reason, now);
+        settleStatuses(0L, now);
+        return level;
+    }
+
+    /**
+     * approveUnpause(nonce, unfounded) (§5.4, §8.9) by an Active relayer (`not relayer`): nonce is
+     * getState().pause.nonce. While paused another nonce is `mismatch`; once that pause has ended
+     * a late approval of it answers "done" and records nothing (a nonce never used: `mismatch`).
+     * The mint-mismatch pause is not lifted by approvals (`mismatch`). Returns "pending k" (k
+     * approvals of Active relayers), or at U "unpaused" / "unfounded" (at least U declared it
+     * unfounded: every pauser Inactive and without pause for 30 days).
+     */
+    public String approveUnpause(long nonce, boolean unfounded) {
+        long now = begin(M_APPROVE_UNPAUSE);
+        refresh(registry.byNodeWallet(initiator), now);
+        int slot = activeSlotOf(initiator);
+        if (slot < 0) {
+            throw err("not relayer", "the caller is not the node wallet of an active relayer");
+        }
+        if (!pause.on && nonce >= 1L && nonce <= pause.nonce) {
+            settleStatuses(0L, now);
+            return "done";
+        }
+        if (!pause.on || nonce != pause.nonce) {
+            throw err("mismatch", "nonce " + nonce + ", the open pause is " + (pause.on ? pause.nonce : -1L));
+        }
+        long mask = activeMask();
+        int u = Registry.unpauseThreshold(Long.bitCount(mask));
+        if (!pause.approve(slot, unfounded, u, mask)) {
+            settleStatuses(0L, now);
+            return "pending " + pause.approvals(mask);
+        }
+        boolean unf = pause.unfounded(u, mask);
+        settleStatuses(pause.end(now, registry, unf), now);
+        return unf ? "unfounded" : "unpaused";
+    }
+
+    /**
+     * getPause(): getState().pause plus {"reason","mismatchId","pausers" (ids),"approvals",
+     * "unfounded" (of Active relayers),"n","u"}.
+     */
+    @Getter
+    public String getPause() {
+        long now = Math.max(getBlockchainTimeMills(), life.lastTime);
+        long mask = activeMask();
+        return pause.json(now, Long.bitCount(mask), mask);
+    }
+
     // ---- Getters for relayers and tests ----------------------------------------------------------
 
     private static final String[] STATE_NAMES = {"Bootstrap", "AwaitingVault", "Normal"};
@@ -8255,8 +8589,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public String getState() {
         long now = Math.max(getBlockchainTimeMills(), life.lastTime);
         int n = registry.activeCount();
-        String p = Json.obj().put("on", pause.on).put("full", pause.full).put("mismatch", pause.mismatch)
-                .put("nonce", 0L).put("by", "").put("second", "").put("since", pause.since).put("fullUntil", 0L).end();
+        String p = pause.stateJson(now);
         return Json.obj().put("state", STATE_NAMES[life.state]).put("now", now).raw("pause", p)
                 .put("blocked", false).put("blockDepositLimit", life.blockDepositLimit)
                 .put("nextWithdrawalId", withdrawals.next()).put("mintedBelow", mints.mintedBelow)

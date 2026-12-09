@@ -1964,6 +1964,31 @@ hand-built transactions. To be designed after the spec is approved:
 - The Credits wallet (`CreditsCommunity/wallet`) is maintained by another agent; what the bridge
   needs there (csUSDC display, contract calls with user data, the votes above) is to be
   requested from the project owner, not changed from this repository.
+- **Future direction: a MetaMask Snap for Credits** (owner, 2026-12-09), so that a user can do
+  both sides of the bridge from MetaMask: the Polygon side (deposit, claim) already works with
+  plain MetaMask; the Snap would add the Credits side. MetaMask cannot add Credits as an
+  ordinary network, because Credits is not EVM-compatible (ed25519 keys, its own transaction
+  format, Thrift API). A Snap would:
+  - keep the user's Credits key inside MetaMask and sign Credits transactions after a
+    confirmation dialog that shows what is signed (order, price, fee);
+  - show the CS and csUSDC balances on its own page inside MetaMask, with actions to convert
+    (buy or sell CS against csUSDC on the order book, cancel an order), send, and burn csUSDC to
+    withdraw USDC on Polygon;
+  - leave the full order book (depth, history) to the swap and bridge page above, which asks
+    the Snap only for signatures.
+
+  Prerequisites and limits, to be checked when it is designed:
+  - an HTTPS gateway in front of one or more Credits nodes, run by the community, because a
+    browser cannot reach the nodes' Thrift API (port 9090) directly; the swap page needs the
+    same gateway;
+  - Credits signing and the transaction format reimplemented in JavaScript, tested against the
+    nodes;
+  - a third-party Snap shows its data on its own page, not in MetaMask's main asset list, as far
+    as known on 2026-12-09;
+  - public distribution of a Snap has so far required MetaMask's review and allowlisting; the
+    current rules are TO VERIFY.
+
+  Not part of the bridge contracts and not needed for the prototype; a separate project after it.
 
 ## 15. Review findings and where they are addressed
 

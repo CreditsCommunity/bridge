@@ -63,9 +63,9 @@ final class TrustTest {
         t.acceptReport(99, list(1), 100);
         t.shift(129);                               // day 99 is the oldest of the window 99..128
         Check.eq(1, t.trustedDays(wallet(1), 129));
-        Check.isTrue(t.recentTrusted.containsKey(wallet(1)));
+        Check.isTrue(t.isRecent(wallet(1)));
         t.shift(130);                               // 31 days after the report: gone
-        Check.isTrue(!t.recentTrusted.containsKey(wallet(1)));
+        Check.isTrue(!t.isRecent(wallet(1)));
         Check.eq(0, t.reportDays);
         Check.eq(130L, t.baseDay);
         // the window: the 30 days before today
@@ -87,7 +87,7 @@ final class TrustTest {
             }
             t.acceptReport(today - 1 - d, l, today);
         }
-        Check.eq(CsUsdcBridge.MAX_RECENT_TRUSTED, t.recentTrusted.size());
+        Check.eq(CsUsdcBridge.MAX_RECENT_TRUSTED, t.recentCount());
         Check.throwsPrefix("limit", () -> t.acceptReport(today - 20, list(5, 2000), today));
         Check.isTrue((t.reportDays & (1 << 19)) == 0, "the refused report left no bit");
         Check.isTrue(t.acceptReport(today - 20, list(5, 6), today));     // known wallets only

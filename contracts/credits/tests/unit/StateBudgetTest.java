@@ -5,22 +5,21 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * The whole contract state at the worst case of every structure built so far, serialized (§5.11:
- * state < 1 MB; budget 800 KB = 1 MB − 20 %). Unbounded per-holder maps are filled with the
- * assumptions printed by the test (HOLDERS etc.); the per-holder cost is printed so the bound can
- * be read for other holder counts.
+ * The whole contract state at the worst case of every structure built so far, serialized (D24:
+ * state ≤ 2 MB; budget 1,600 KB = 2 MB − 20 %; about 20 ms per MB per call on both executors).
+ * The balances are at MAX_HOLDERS and every bounded structure at its bound; the maps that have no
+ * bound in code are filled with the assumptions below (printed by the test). The per-structure
+ * breakdown is printed so the bounds can be weighed against each other.
  *
- * Not a *Test class, so unit.sh does not run it by default: run it with `unit.sh StateBudget`. It
- * fails today (Task 8 measured ≈ 2.27 MB against 800 KB); the bounds are the owner's decision
- * (Task 8 report, options), so it stays out of the default run until they are settled.
+ * A regular *Test: unit.sh runs it by default, so CI enforces the budget from now on.
  */
-final class StateBudget {
+final class StateBudgetTest {
 
     static final long T0 = 1_700_000_000_000L;
-    static final int BUDGET = 800 * 1024;
+    static final int BUDGET = 1600 * 1024;
 
-    // assumptions for the maps that have no bound in code (one entry per holder, §5.1)
-    static final int HOLDERS = 2_000;               // csUSDC balances
+    static final int HOLDERS = CsUsdcBridge.MAX_HOLDERS;    // csUSDC balances: the cap (D24)
+    // assumptions for the maps that have no bound in code
     static final int ALLOWANCE_OWNERS = 100;        // owners with MAX_ALLOWANCES spenders each
     static final int CLAIMABLE = 2_000;             // wallets with CS claimable
     static final int RETURN_ADDRESSES = 500;        // wallets with a return address
@@ -58,24 +57,36 @@ final class StateBudget {
         return bytes.size();
     }
 
-    static CsUsdcBridge.Ledger ledger() {
+    /** n balances of 123,456.789012 csUSDC, built directly (keys ascending) instead of n inserts. */
+    static CsUsdcBridge.Ledger balances(int n) {
         CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
-        for (int i = 0; i < HOLDERS; i++) {
-            l.mint(wallet(1, i), new BigDecimal("123456.789012"));
+        int len = CsUsdcBridge.Ledger.BAL;
+        byte[] bal = new byte[n * len];
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(Keys.key(1, i), 0, bal, i * len, 32);
+            CsUsdcBridge.Recs.putLong(bal, i * len + 32, 123_456_789_012L);
         }
+        l.bal = bal;
+        l.totalSupply = new BigDecimal("123456.789012").multiply(BigDecimal.valueOf(n));
+        return l;
+    }
+
+    static CsUsdcBridge.Ledger ledger() {
+        CsUsdcBridge.Ledger l = balances(HOLDERS);
         for (int o = 0; o < ALLOWANCE_OWNERS; o++) {
             for (int s = 0; s < CsUsdcBridge.MAX_ALLOWANCES; s++) {
-                l.approve(wallet(1, o), wallet(2, o * 100 + s), new BigDecimal("1000.000001"));
+                l.approve(Keys.wallet(1, o), wallet(2, o * 100 + s), new BigDecimal("1000.000001"));
             }
         }
+        Check.eq(HOLDERS, l.holders());
+        Check.eq(ALLOWANCE_OWNERS * CsUsdcBridge.MAX_ALLOWANCES, l.allowanceCount());
         return l;
     }
 
     static CsUsdcBridge.CsBook csBook() {
         CsUsdcBridge.CsBook b = new CsUsdcBridge.CsBook();
         for (int i = 0; i < CsUsdcBridge.MAX_BOND_DEPOSITS; i++) {
-            b.bondDeposits.put(wallet(3, i), new BigDecimal("90000.000000"));
-            b.bondDepositAt.put(wallet(3, i), T0 + i);
+            b.putBondDeposit(wallet(3, i), new BigDecimal("90000.000000"), T0 + i);
         }
         for (int i = 0; i < CLAIMABLE; i++) {
             b.credit(wallet(4, i), new BigDecimal("12345.678901"));
@@ -115,26 +126,30 @@ final class StateBudget {
     static CsUsdcBridge.Withdrawals withdrawals() {
         CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
         int bucket = (int) CsUsdcBridge.WITHDRAWAL_BUCKET;
+        BigDecimal net = new BigDecimal("123456.789012");
         for (long i = 0; i < 3L * bucket - 1; i++) {
-            byte[] leaf = CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(i));
             if (i % 2 == 0) {
-                w.add(0, wallet(6, (int) i), evm(0x40, (int) i), "", "", new BigDecimal("123456.789012"), T0 + i, leaf);
+                w.add(0, wallet(6, (int) i), evm(0x40, (int) i), "", "", net, T0 + i,
+                        CsUsdcBridge.Eip712.hashClaim(i, 0, evm(0x40, (int) i), net, null, null));
             } else {
-                w.add(1, wallet(6, (int) i), evm(0x41, (int) i), wallet(7, (int) i), evm(0x42, (int) i),
-                        new BigDecimal("123456.789012"), T0 + i, leaf);
+                w.add(1, wallet(6, (int) i), evm(0x41, (int) i), wallet(7, (int) i), evm(0x42, (int) i), net, T0 + i,
+                        CsUsdcBridge.Eip712.hashClaim(i, 1, evm(0x41, (int) i),
+                                net, CsUsdcBridge.Addr.credits(wallet(7, (int) i)), evm(0x42, (int) i)));
             }
         }
-        while (w.roots.size() < ROOT_BUCKETS) {
-            w.roots.add(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(w.roots.size())));
+        byte[] roots = java.util.Arrays.copyOf(w.roots, 32 * ROOT_BUCKETS);
+        for (int b = w.buckets(); b < ROOT_BUCKETS; b++) {
+            System.arraycopy(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(b)), 0, roots, 32 * b, 32);
         }
+        w.roots = roots;
         return w;
     }
 
     /**
      * 64 live relayers with the longest URL and node API and 4 orphan marks; MAX_SIGNER_HISTORY
-     * keys (compacted records fill the history and the nonce floors; every live relayer rotates to
-     * its MAX_KEYS_PER_RELAYER keys, each rotation recording a set of 64); 64 sets in full, the
-     * older-set hashes at their bound.
+     * keys: 63 rotations (each recording a set of 64, so 64 sets are kept in full) and compacted
+     * records of one key each for the rest, which puts the nonce floors at their largest (a floor
+     * costs as much as a key, so churn beats rotations); the older-set hashes at their bound.
      */
     static CsUsdcBridge.Registry registry() {
         CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
@@ -142,7 +157,7 @@ final class StateBudget {
         String url = "https://" + "u".repeat(CsUsdcBridge.MAX_URL - 8);
         String api = "a".repeat(CsUsdcBridge.MAX_NODE_API);
         String version = "f".repeat(64);
-        int rotations = CsUsdcBridge.MAX_RELAYERS * (CsUsdcBridge.MAX_KEYS_PER_RELAYER - 1);
+        int rotations = CsUsdcBridge.MAX_SIGNER_SETS - 1;
         int churn = CsUsdcBridge.MAX_SIGNER_HISTORY - CsUsdcBridge.MAX_RELAYERS - rotations;
         int key = 0;
         for (int i = 0; i < churn; i++) {
@@ -169,13 +184,15 @@ final class StateBudget {
             reg.rotate(r, evm(0x60, key++), T0 + k);
             reg.recordSignerSet(T0 + k);
         }
-        while (reg.olderSetHashes.size() < CsUsdcBridge.MAX_OLD_SET_HASHES) {
-            reg.olderSetHashes.add(CsUsdcBridge.Hex.of(CsUsdcBridge.Keccak.hash(
-                    CsUsdcBridge.Eip712.u64(reg.olderSetHashes.size()))));
+        byte[] older = java.util.Arrays.copyOf(reg.olderSetHashes, 32 * CsUsdcBridge.MAX_OLD_SET_HASHES);
+        for (int i = reg.olderSetHashCount(); i < CsUsdcBridge.MAX_OLD_SET_HASHES; i++) {
+            System.arraycopy(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(i)), 0, older, 32 * i, 32);
         }
-        Check.eq(CsUsdcBridge.MAX_SIGNER_HISTORY, reg.signerHistory.size());
-        Check.eq(CsUsdcBridge.MAX_SIGNER_SETS, reg.sets.size());
-        Check.eq(CsUsdcBridge.MAX_RELAYERS, reg.sets.get(reg.sets.size() - 1).signers.length);
+        reg.olderSetHashes = older;
+        Check.eq(CsUsdcBridge.MAX_SIGNER_HISTORY, reg.signerCount());
+        Check.eq(churn, reg.nonceFloorCount());
+        Check.eq(CsUsdcBridge.MAX_SIGNER_SETS, reg.setCount());
+        Check.eq(CsUsdcBridge.MAX_RELAYERS, reg.current().signers.length);
         return reg;
     }
 
@@ -264,30 +281,35 @@ final class StateBudget {
         return l;
     }
 
-    /** Requirement g: the whole state at the worst case of every structure, ≤ 800 KB. */
+    /** D24: the whole state at the worst case of every structure, ≤ 1,600 KB. */
     static void testWholeStateBudget() throws Exception {
+        String ledgerName = "Ledger (" + HOLDERS + " holders = MAX_HOLDERS, " + ALLOWANCE_OWNERS + "x"
+                + CsUsdcBridge.MAX_ALLOWANCES + " allowances)";
+        String regName = "Registry (64 relayers, 4,096 keys, 3,969 nonce floors, 64 sets of 64, 1,024 old set hashes)";
+        String wdName = "Withdrawals (2,047 records, " + ROOT_BUCKETS + " roots)";
+        String mintName = "Mints (1,024 pending x 3 hashes, 1,024 records x 3)";
         Map<String, Object> parts = new LinkedHashMap<>();
         parts.put("Life (link, vaultView, 16 versions)", life());
         parts.put("Params", CsUsdcBridge.Params.initial());
-        parts.put("Ledger (" + HOLDERS + " holders, " + ALLOWANCE_OWNERS + "x" + CsUsdcBridge.MAX_ALLOWANCES
-                + " allowances)", ledger());
+        parts.put(ledgerName, ledger());
         parts.put("PauseState", new CsUsdcBridge.PauseState());
         parts.put("CsBook (64 bond deposits, " + CLAIMABLE + " claimable, " + RETURN_ADDRESSES + " return addresses)",
                 csBook());
-        parts.put("Mints (1,024 pending x 3 hashes, 1,024 records x 3)", mints());
+        parts.put(mintName, mints());
         parts.put("Rewards", new CsUsdcBridge.Rewards());
-        parts.put("Withdrawals (2,047 records, " + ROOT_BUCKETS + " roots)", withdrawals());
-        parts.put("Registry (64 relayers, 4,096 keys, 64 sets of 64, 1,024 old set hashes)", registry());
+        parts.put(wdName, withdrawals());
+        parts.put(regName, registry());
         parts.put("Attest (participation, conditions, voters, exact kinds at bounds)", attest());
         parts.put("Trust (1,024 wallets x 30 days)", trust());
-        CsUsdcBridge.Registry reg = (CsUsdcBridge.Registry) parts.get(
-                "Registry (64 relayers, 4,096 keys, 64 sets of 64, 1,024 old set hashes)");
-        CsUsdcBridge.Withdrawals wd = (CsUsdcBridge.Withdrawals) parts.get(
-                "Withdrawals (2,047 records, " + ROOT_BUCKETS + " roots)");
-        CsUsdcBridge.Mints mi = (CsUsdcBridge.Mints) parts.get("Mints (1,024 pending x 3 hashes, 1,024 records x 3)");
+        CsUsdcBridge.Ledger led = (CsUsdcBridge.Ledger) parts.get(ledgerName);
+        CsUsdcBridge.Registry reg = (CsUsdcBridge.Registry) parts.get(regName);
+        CsUsdcBridge.Withdrawals wd = (CsUsdcBridge.Withdrawals) parts.get(wdName);
+        CsUsdcBridge.Mints mi = (CsUsdcBridge.Mints) parts.get(mintName);
+        System.out.println("    Ledger: balances " + ser(led.bal) + ", allowances " + ser(led.allow));
         System.out.println("    Registry: relayers " + ser(reg.relayers) + ", byNode " + ser(reg.byNode) + ", byEvmWallet "
                 + ser(reg.byEvmWallet) + ", signerHistory " + ser(reg.signerHistory) + ", nonceFloor "
-                + ser(reg.nonceFloor) + ", sets " + ser(reg.sets) + ", olderSetHashes " + ser(reg.olderSetHashes));
+                + ser(reg.nonceFloor) + ", sets " + ser(reg.sets) + ", member pool " + ser(reg.pool) + " + "
+                + ser(reg.poolRefs) + ", olderSetHashes " + ser(reg.olderSetHashes));
         System.out.println("    Withdrawals: recent " + ser(wd.recent) + ", roots " + ser(wd.roots)
                 + "; Mints: pending " + ser(mi.pending) + ", records " + ser(mi.records) + ", recentMintAt "
                 + ser(mi.recentMintAt));
@@ -299,13 +321,10 @@ final class StateBudget {
             sb.append(String.format("      %8d  %s%n", n, e.getKey()));
         }
         int together = ser(parts.values().toArray());
-        CsUsdcBridge.Ledger balancesOnly = new CsUsdcBridge.Ledger();
-        for (int i = 0; i < HOLDERS; i++) {
-            balancesOnly.mint(wallet(1, i), new BigDecimal("123456.789012"));
-        }
-        int perHolder = (ser(balancesOnly) - ser(new CsUsdcBridge.Ledger())) / HOLDERS;
+        int perHolder = (ser(balances(1000)) - ser(new CsUsdcBridge.Ledger())) / 1000;
         sb.append(String.format("      %8d  sum of the parts; %d serialized together (shared strings)%n", sum, together));
-        sb.append("      budget " + BUDGET + " bytes; a balance holder costs about " + perHolder + " bytes");
+        sb.append("      budget " + BUDGET + " bytes (" + (BUDGET - sum) + " left); a balance holder costs "
+                + perHolder + " bytes");
         System.out.println(sb);
         Check.isTrue(sum <= BUDGET, "whole state " + sum + " bytes > " + BUDGET);
     }

@@ -64,9 +64,64 @@ WeakHashMap keyed by a boxed thread id (~0.1-0.5% of deploys; fixed in community
 
 Heavy runs (both jars, maximum state) belong to CI, not to a shared machine.
 
-`tests/unit.sh StateBudget` (not in the default run) builds the worst case of every structure and
-prints the serialized size per structure against the 800 KB budget (1 MB − 20 %). It fails today
-(≈ 2.27 MB, Task 8): the bounds are an open decision of the owner.
+## State budget and storage (D24)
+
+The serialized contract state must stay ≤ 2 MB (measured: about 20 ms per MB per call on both
+executors; the node runs the executor with `-Xmx768m`). `StateBudgetTest` (in the default
+`unit.sh` run, so CI enforces it) builds every bounded structure at its bound, the balances at
+`MAX_HOLDERS`, and the maps without a bound in code at stated assumptions (100 owners × 20
+allowances, 2,000 CS claims, 500 return addresses, 2,048 withdrawal roots), prints the size of each
+structure and fails above **1,600 KB** (2 MB − 20 %). At this commit:
+
+| Structure | Bytes |
+|---|---:|
+| Ledger: 2,500 balances (100,027) + 2,000 allowances (146,027) | 246,476 |
+| Registry: signer history 163,867, nonce floors 158,787, relayers 37,924, old set hashes 32,795, sets 13,150 + member pool 9,706, indexes 7,912 | 418,862 |
+| Mints: pending 180,385, records 180,385, recentMintAt 16,411, conflicts 2,770 | 379,741 |
+| Withdrawals: 2,047 records 214,980, 2,048 roots 65,563 | 280,648 |
+| CsBook: 2,000 claims, 500 return addresses, 64 bond deposits | 133,497 |
+| Attest | 118,200 |
+| Trust: 1,024 wallets | 36,982 |
+| Life, Params, PauseState, Rewards | 3,574 |
+| **Total** (budget 1,638,400) | **1,617,980** |
+
+A balance costs 40 bytes, so `MAX_HOLDERS` (2,500) is what the other bounds leave; raising it
+means lowering another bound (signer history, mint window and records, withdrawal bucket) or an
+assumption.
+
+Compact encodings (one sorted `byte[]` of fixed-length records per map, binary search, keys
+compared as unsigned bytes; `Recs`): Credits addresses are stored as their 32-byte key (only
+canonical base58 is accepted: `address`), Polygon addresses as 20 bytes, hashes as 32 bytes.
+
+| Map | Record |
+|---|---|
+| `Ledger.bal` | key32 ‖ balance in 10⁻⁶ units (long) |
+| `Ledger.allow` | owner32 ‖ spender32 ‖ allowance in 10⁻⁶ units (9 bytes: up to 10¹⁵ csUSDC) |
+| `CsBook.claim` | key32 ‖ scale (1 byte) ‖ unscaled (16 bytes): the exact `BigDecimal` |
+| `CsBook.ret`, `CsBook.bonds` | key32 ‖ return key32; key32 ‖ CS units ‖ last payment time |
+| `Registry.signerHistory` | signer20 ‖ relayer id (int) ‖ from ‖ until |
+| `Registry.nonceFloor` | node32 ‖ nonce |
+| `Registry.sets` | per set: nonce, freeze, hash, time and 2-byte member indexes into a pool of signer20 ‖ node32 ‖ evm20 (a slot is reused once no kept set refers to it); `olderSetHashes` 32 bytes each |
+| `Trust.recentTrusted` | key32 ‖ day bits (int) |
+| `Mints.recentMintAt` | id ‖ time |
+| `Withdrawals` | per record kind ‖ from32 ‖ to20 ‖ time ‖ amount units (long) [‖ creditsTo32 ‖ fallback20]; the claim hash is recomputed (`add` checks the caller's); roots 32 bytes each in one array |
+
+Getters keep their output formats; ties that a former `TreeMap<String, …>` broke by text order
+still do (the bond-deposit eviction compares the base58 texts).
+
+## csUSDC holder policy (D24)
+
+- A **new holder** (an address with no balance) is created only with a resulting balance of at
+  least 1 csUSDC (`amount: new holder needs at least 1 csUSDC`) and while fewer than `MAX_HOLDERS`
+  balances exist, counting the one the same transfer empties (`limit`). An existing holder may
+  receive any amount, also below 1.
+- When an operation leaves a balance **below 0.01 csUSDC**, the remainder goes to the csUSDC dust
+  account and the balance is removed. The supply does not change: §10 I5 reads
+  Σ balances + bid escrow + fund + `usdcDust` = supply, exactly.
+- The rule covers `transfer`, `transferFrom` and `Ledger.credit` (escrow returns and order-book
+  credits of later tasks go through `credit`). The bridge mint is exempt from the 1-csUSDC rule
+  and from the cap (a refused mint would block that deposit id and the mint watermark for ever);
+  a minted new balance below 0.01 goes to dust. Holders created by mints count toward the cap.
 
 ## CI
 
@@ -142,7 +197,7 @@ the order shown; amounts are strings.
 | `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
 | `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
 | `getVersions()` | `[{"version","retiresAt"}]`: the admitted versions (Decision 15), `retiresAt` -1 when not retiring; `[]` in Bootstrap, where any version of 1–80 characters passes |
-| `getAccounts()` | `{"supply","balances","bidEscrow","fund","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund`, §10 I5) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
+| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
 

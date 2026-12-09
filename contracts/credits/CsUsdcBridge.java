@@ -70,6 +70,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
+    static final int MAX_HOLDERS = 2_500;          // csUSDC balance entries (D24: what fits 1,600 KB; mints exempt, see Ledger)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
     static final int MAX_PAYABLE_DATA = 128;       // bytes of the payable text (§5.5)
     static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
@@ -328,6 +329,144 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             return true;
+        }
+
+        /** The 32-byte key of a canonical Credits address (the base58 of the key is s): the storage key (D24). */
+        static byte[] key(String s) {
+            byte[] k = keyOrNull(s);
+            if (k == null) {
+                throw err("address", "not a canonical Credits address");
+            }
+            return k;
+        }
+
+        /** key(s), or null when s is not a canonical Credits address (getters answer zero). */
+        static byte[] keyOrNull(String s) {
+            byte[] k = Base58.decode(s);
+            return k != null && k.length == 32 && Base58.encode(k).equals(s) ? k : null;
+        }
+    }
+
+    /**
+     * Sorted fixed-length records in one byte[] (D24 compact state). Record i is the bytes
+     * [i * len, (i + 1) * len); records are ordered by their first klen bytes compared unsigned, keys
+     * unique, and the array holds exactly the records (length = n * len), so the serialized size is
+     * n * len plus one array header. An insert or a removal copies the array once: 40 bytes per
+     * balance, well below a millisecond at MAX_HOLDERS (LedgerTest measures it).
+     */
+    static final class Recs {
+        static final byte[] EMPTY = new byte[0];
+
+        private Recs() {
+        }
+
+        static int count(byte[] a, int len) {
+            return a.length / len;
+        }
+
+        /** Unsigned comparison of record bytes a[off..off+klen) with key[0..klen). */
+        static int cmp(byte[] a, int off, byte[] key, int klen) {
+            for (int i = 0; i < klen; i++) {
+                int x = a[off + i] & 0xff;
+                int y = key[i] & 0xff;
+                if (x != y) {
+                    return x < y ? -1 : 1;
+                }
+            }
+            return 0;
+        }
+
+        /** The first record whose key (first klen bytes) is ≥ key; count when none. */
+        static int lower(byte[] a, int len, byte[] key, int klen) {
+            int lo = 0;
+            int hi = a.length / len;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (cmp(a, mid * len, key, klen) < 0) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+
+        /** The index of the record with this key, or -(insertion point) - 1. */
+        static int find(byte[] a, int len, byte[] key, int klen) {
+            int i = lower(a, len, key, klen);
+            return i < a.length / len && cmp(a, i * len, key, klen) == 0 ? i : -i - 1;
+        }
+
+        /** a with rec (len bytes) inserted as record at. */
+        static byte[] insert(byte[] a, int len, int at, byte[] rec) {
+            byte[] x = new byte[a.length + len];
+            System.arraycopy(a, 0, x, 0, at * len);
+            System.arraycopy(rec, 0, x, at * len, len);
+            System.arraycopy(a, at * len, x, at * len + len, a.length - at * len);
+            return x;
+        }
+
+        /** a without record at. */
+        static byte[] remove(byte[] a, int len, int at) {
+            byte[] x = new byte[a.length - len];
+            System.arraycopy(a, 0, x, 0, at * len);
+            System.arraycopy(a, at * len + len, x, at * len, a.length - at * len - len);
+            return x;
+        }
+
+        static byte[] slice(byte[] a, int off, int n) {
+            return Arrays.copyOfRange(a, off, off + n);
+        }
+
+        static long getLong(byte[] a, int off) {
+            long v = 0L;
+            for (int i = 0; i < 8; i++) {
+                v = (v << 8) | (a[off + i] & 0xffL);
+            }
+            return v;
+        }
+
+        static void putLong(byte[] a, int off, long v) {
+            for (int i = 0; i < 8; i++) {
+                a[off + i] = (byte) (v >>> (56 - 8 * i));
+            }
+        }
+
+        static int getInt(byte[] a, int off) {
+            int v = 0;
+            for (int i = 0; i < 4; i++) {
+                v = (v << 8) | (a[off + i] & 0xff);
+            }
+            return v;
+        }
+
+        static void putInt(byte[] a, int off, int v) {
+            for (int i = 0; i < 4; i++) {
+                a[off + i] = (byte) (v >>> (24 - 8 * i));
+            }
+        }
+
+        /** Unsigned big-endian n bytes at off. */
+        static BigInteger getUnsigned(byte[] a, int off, int n) {
+            return new BigInteger(1, slice(a, off, n));
+        }
+
+        /** v (0 ≤ v < 2^(8n)) as n unsigned big-endian bytes at off. */
+        static void putUnsigned(byte[] a, int off, int n, BigInteger v) {
+            if (v.signum() < 0 || v.bitLength() > 8 * n) {
+                throw err("amount", "not representable in " + n + " bytes");
+            }
+            byte[] b = v.toByteArray();
+            int skip = b.length > n ? b.length - n : 0;     // the sign byte
+            Arrays.fill(a, off, off + n, (byte) 0);
+            System.arraycopy(b, skip, a, off + n - (b.length - skip), b.length - skip);
+        }
+
+        /** A new record of len bytes starting with key. */
+        static byte[] rec(int len, byte[] key) {
+            byte[] r = new byte[len];
+            System.arraycopy(key, 0, r, 0, key.length);
+            return r;
         }
     }
 
@@ -907,47 +1046,178 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // =============================================================================================
 
     /**
-     * csUSDC balances and allowances (§5.1, §5.4 Token). Zero balances and allowances are removed.
-     * The caller validates addresses; amounts are validated here, before anything changes.
+     * csUSDC balances and allowances (§5.1, §5.4 Token). The caller validates addresses; amounts are
+     * validated here, before anything changes, so a refused call changes nothing.
+     *
+     * Storage (D24, compact): balances are one sorted byte[] of BAL-byte records, key32 (the
+     * Base58-decoded address) ‖ balance in 10^-6 units as a long; allowances one sorted byte[] of
+     * ALW-byte records, owner32 ‖ spender32 ‖ allowance in 10^-6 units as 9 unsigned bytes (an
+     * allowance may be as large as Amt.MAX_USDC = 10^21 units). A balance always fits a long: the
+     * supply is bounded by the vault cap (MAX_CAP = 10^12 units); a credit that would take a balance
+     * above BALANCE_BITS bits is refused (`amount`). Addresses must be canonical base58.
+     *
+     * Holder policy (D24), for every path that credits csUSDC to an address:
+     * - a NEW holder entry (an address with no balance) is created only if its resulting balance is
+     *   at least MIN_NEW_HOLDER (1 csUSDC), else `amount: new holder needs at least 1 csUSDC`; and
+     *   only while fewer than MAX_HOLDERS entries exist (counting the entry the same operation
+     *   removes), else `limit`. An existing holder may receive any amount.
+     * - when an operation leaves a balance below DUST_BELOW (0.01 csUSDC), the remainder goes to the
+     *   csUSDC dust account (`dust`) and the entry is removed. The supply is unchanged, so §10 I5
+     *   reads Σ balances + Σ bid escrow + buybackFund + dust = totalSupply, exactly (getAccounts
+     *   reports it as usdcDust). Every balance entry is therefore ≥ 0.01 csUSDC.
+     * - transfer, transferFrom and credit (escrow returns, order-book fills: later tasks call credit,
+     *   never setUnits directly) apply both rules. mint (the bridge mint, §5.7.1) is exempt from
+     *   the 1-csUSDC rule and the cap: a refused mint would refuse every approval of that deposit id
+     *   for ever and stop the mint watermark; a minted new entry below 0.01 csUSDC goes to dust.
+     *   Holders created by mints count toward the cap, so transfers to new holders stop there.
      */
     static final class Ledger implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
-        final TreeMap<String, BigDecimal> balances = new TreeMap<>();
-        final TreeMap<String, TreeMap<String, BigDecimal>> allowed = new TreeMap<>();
+        static final int BAL = 40, ALW = 73;
+        static final long MIN_NEW_HOLDER = 1_000_000L;      // 1 csUSDC in 10^-6 units
+        static final long DUST_BELOW = 10_000L;             // 0.01 csUSDC
+        static final int BALANCE_BITS = 62;                 // a balance or the sum of all stays a long
+
+        byte[] bal = Recs.EMPTY;
+        byte[] allow = Recs.EMPTY;
         BigDecimal totalSupply = Amt.ZERO;
+        /** csUSDC swept from balances left below DUST_BELOW (§10 I5 counts it). */
+        BigDecimal dust = Amt.ZERO;
+
+        int holders() {
+            return bal.length / BAL;
+        }
+
+        /** v (scale 6, ≥ 0) in 10^-6 units, refused above BALANCE_BITS bits. */
+        static long units(BigDecimal v) {
+            BigInteger u = v.setScale(6, RoundingMode.UNNECESSARY).unscaledValue();
+            if (u.signum() < 0 || u.bitLength() > BALANCE_BITS) {
+                throw err("amount", "above the ledger bound");
+            }
+            return u.longValue();
+        }
+
+        static BigDecimal amount(long units) {
+            return BigDecimal.valueOf(units, 6);
+        }
+
+        private static long add(long a, long b) {
+            long r = a + b;
+            if (r < 0 || r >= (1L << BALANCE_BITS)) {
+                throw err("amount", "above the ledger bound");
+            }
+            return r;
+        }
+
+        /** The balance in units of a key, or -1 when it has no entry. */
+        private long unitsOf(byte[] k) {
+            int i = Recs.find(bal, BAL, k, 32);
+            return i < 0 ? -1L : Recs.getLong(bal, i * BAL + 32);
+        }
 
         BigDecimal balance(String who) {
-            BigDecimal b = who == null ? null : balances.get(who);
-            return b == null ? Amt.ZERO : b;
+            byte[] k = Addr.keyOrNull(who);
+            long u = k == null ? -1L : unitsOf(k);
+            return u < 0 ? Amt.ZERO : amount(u);
         }
 
         BigDecimal allowance(String owner, String spender) {
-            TreeMap<String, BigDecimal> m = owner == null ? null : allowed.get(owner);
-            BigDecimal a = m == null || spender == null ? null : m.get(spender);
-            return a == null ? Amt.ZERO : a;
+            byte[] o = Addr.keyOrNull(owner);
+            byte[] sp = Addr.keyOrNull(spender);
+            if (o == null || sp == null) {
+                return Amt.ZERO;
+            }
+            int i = Recs.find(allow, ALW, pair(o, sp), 64);
+            return i < 0 ? Amt.ZERO : new BigDecimal(Recs.getUnsigned(allow, i * ALW + 64, 9), 6);
         }
 
-        private void setBalance(String who, BigDecimal v) {
-            if (v.signum() == 0) {
-                balances.remove(who);
-            } else {
-                balances.put(who, v);
+        /** Owners' allowance count (≤ MAX_ALLOWANCES). */
+        int spenders(String owner) {
+            byte[] o = Addr.keyOrNull(owner);
+            if (o == null) {
+                return 0;
             }
+            int n = 0;
+            for (int i = Recs.lower(allow, ALW, o, 32); i < allow.length / ALW && Recs.cmp(allow, i * ALW, o, 32) == 0;
+                 i++) {
+                n++;
+            }
+            return n;
+        }
+
+        int allowanceCount() {
+            return allow.length / ALW;
+        }
+
+        private static byte[] pair(byte[] o, byte[] sp) {
+            byte[] p = new byte[64];
+            System.arraycopy(o, 0, p, 0, 32);
+            System.arraycopy(sp, 0, p, 32, 32);
+            return p;
+        }
+
+        /**
+         * The new-holder rule for crediting u units to key k (no entry yet), when the same
+         * operation removes `freed` entries: at least 1 csUSDC and below the cap. Changes nothing.
+         */
+        private void admitNew(long u, int freed) {
+            if (u < MIN_NEW_HOLDER) {
+                throw err("amount", "new holder needs at least 1 csUSDC");
+            }
+            if (holders() - freed >= MAX_HOLDERS) {
+                throw err("limit", "at most " + MAX_HOLDERS + " csUSDC holders");
+            }
+        }
+
+        /** Writes u units for k: no entry at 0; below DUST_BELOW the remainder goes to dust. */
+        private void setUnits(byte[] k, long u) {
+            int i = Recs.find(bal, BAL, k, 32);
+            if (u < DUST_BELOW) {
+                if (u > 0) {
+                    dust = dust.add(amount(u));
+                }
+                if (i >= 0) {
+                    bal = Recs.remove(bal, BAL, i);
+                }
+                return;
+            }
+            if (i >= 0) {
+                Recs.putLong(bal, i * BAL + 32, u);
+                return;
+            }
+            byte[] r = Recs.rec(BAL, k);
+            Recs.putLong(r, 32, u);
+            bal = Recs.insert(bal, BAL, -i - 1, r);
+        }
+
+        /** The checked balance of from: at least v; returns it in units. */
+        private long debitable(byte[] fk, BigDecimal v) {
+            long b = Math.max(0L, unitsOf(fk));
+            if (amount(b).compareTo(v) < 0) {
+                throw err("amount", "balance " + amount(b).toPlainString() + " below " + v.toPlainString());
+            }
+            return b;
         }
 
         /** Moves v from one holder to another; supply unchanged. A self-transfer changes nothing. */
         void transfer(String from, String to, BigDecimal v) {
             v = Amt.usdc(v);
-            BigDecimal b = balance(from);
-            if (b.compareTo(v) < 0) {
-                throw err("amount", "balance " + b.toPlainString() + " below " + v.toPlainString());
-            }
+            byte[] fk = Addr.key(from);
+            long b = debitable(fk, v);
             if (from.equals(to)) {
                 return;
             }
-            setBalance(from, b.subtract(v));
-            setBalance(to, balance(to).add(v));
+            byte[] tk = Addr.key(to);
+            long u = units(v);
+            long rest = b - u;
+            long t = unitsOf(tk);
+            if (t < 0) {
+                admitNew(u, rest < DUST_BELOW ? 1 : 0);
+            }
+            long nt = add(Math.max(0L, t), u);
+            setUnits(fk, rest);
+            setUnits(tk, nt);
         }
 
         /** transfer within the allowance the owner gave the spender; the allowance decreases by v. */
@@ -958,46 +1228,52 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("amount", "allowance " + a.toPlainString() + " below " + v.toPlainString());
             }
             transfer(from, to, v);
-            putAllowance(from, spender, a.subtract(v));
+            putAllowance(Addr.key(from), Addr.key(spender), a.subtract(v));
         }
 
         /** Sets (not adds) the allowance; zero removes it; at most MAX_ALLOWANCES spenders per owner. */
         void approve(String owner, String spender, BigDecimal v) {
             v = Amt.usdcOrZero(v);
-            TreeMap<String, BigDecimal> m = allowed.get(owner);
-            if (v.signum() != 0 && m != null && !m.containsKey(spender) && m.size() >= MAX_ALLOWANCES) {
+            byte[] o = Addr.key(owner);
+            byte[] sp = Addr.key(spender);
+            if (v.signum() != 0 && Recs.find(allow, ALW, pair(o, sp), 64) < 0 && spenders(owner) >= MAX_ALLOWANCES) {
                 throw err("limit", "at most " + MAX_ALLOWANCES + " spenders per owner");
             }
-            putAllowance(owner, spender, v);
+            putAllowance(o, sp, v);
         }
 
-        private void putAllowance(String owner, String spender, BigDecimal v) {
-            TreeMap<String, BigDecimal> m = allowed.get(owner);
+        private void putAllowance(byte[] o, byte[] sp, BigDecimal v) {
+            byte[] p = pair(o, sp);
+            int i = Recs.find(allow, ALW, p, 64);
             if (v.signum() == 0) {
-                if (m != null) {
-                    m.remove(spender);
-                    if (m.isEmpty()) {
-                        allowed.remove(owner);
-                    }
+                if (i >= 0) {
+                    allow = Recs.remove(allow, ALW, i);
                 }
                 return;
             }
-            if (m == null) {
-                m = new TreeMap<>();
-                allowed.put(owner, m);
+            if (i < 0) {
+                allow = Recs.insert(allow, ALW, -i - 1, Recs.rec(ALW, p));
+                i = -i - 1;
             }
-            m.put(spender, v);
+            Recs.putUnsigned(allow, i * ALW + 64, 9, v.unscaledValue());
         }
 
+        /** The bridge mint (§5.7.1): exempt from the new-holder rule and the cap (see the class comment). */
         void mint(String to, BigDecimal v) {
             v = Amt.usdc(v);
-            setBalance(to, balance(to).add(v));
-            totalSupply = totalSupply.add(v);
+            byte[] k = Addr.key(to);
+            long nt = add(Math.max(0L, unitsOf(k)), units(v));
+            BigDecimal supply = totalSupply.add(v);
+            units(supply);
+            setUnits(k, nt);
+            totalSupply = supply;
         }
 
         /** The supply grows by v held outside the balances (the fund, §10 I5). */
         void mintOutside(BigDecimal v) {
-            totalSupply = totalSupply.add(Amt.usdc(v));
+            BigDecimal supply = totalSupply.add(Amt.usdc(v));
+            units(supply);
+            totalSupply = supply;
         }
 
         void burn(String from, BigDecimal v) {
@@ -1006,28 +1282,32 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             totalSupply = totalSupply.subtract(v);
         }
 
-        /** Takes v from a balance without changing the supply (escrow, fund moves). */
+        /** Takes v from a balance without changing the supply (escrow, fund moves); a rest below 0.01 goes to dust. */
         void debit(String from, BigDecimal v) {
             v = Amt.usdc(v);
-            BigDecimal b = balance(from);
-            if (b.compareTo(v) < 0) {
-                throw err("amount", "balance " + b.toPlainString() + " below " + v.toPlainString());
-            }
-            setBalance(from, b.subtract(v));
+            byte[] k = Addr.key(from);
+            long b = debitable(k, v);
+            setUnits(k, b - units(v));
         }
 
-        /** Adds v to a balance without changing the supply (escrow, fund moves). */
+        /** Adds v to a balance without changing the supply (escrow, fund moves): the holder policy applies. */
         void credit(String to, BigDecimal v) {
             v = Amt.usdc(v);
-            setBalance(to, balance(to).add(v));
+            byte[] k = Addr.key(to);
+            long u = units(v);
+            long t = unitsOf(k);
+            if (t < 0) {
+                admitNew(u, 0);
+            }
+            setUnits(k, add(Math.max(0L, t), u));
         }
 
         BigDecimal sumBalances() {
-            BigDecimal s = Amt.ZERO;
-            for (Map.Entry<String, BigDecimal> e : balances.entrySet()) {
-                s = s.add(e.getValue());
+            long s = 0L;
+            for (int off = 32; off < bal.length; off += BAL) {
+                s = add(s, Recs.getLong(bal, off));
             }
-            return s;
+            return amount(s);
         }
     }
 
@@ -1044,11 +1324,35 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final class CsBook implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
-        final TreeMap<String, BigDecimal> claimable = new TreeMap<>();
-        final TreeMap<String, String> returnAddr = new TreeMap<>();
+        /**
+         * Storage (D24, compact), sorted byte[] records keyed by the 32-byte wallet key:
+         * claim = key32 ‖ scale (1 signed byte) ‖ unscaled value (16 bytes, two's complement), so
+         * a claim keeps its exact BigDecimal (any scale −128..127, |unscaled| < 2^127);
+         * ret = key32 ‖ return address key32; bonds = key32 ‖ CS units (10^-6) ‖ last payment time.
+         */
+        static final int CLM = 49, RET = 64, BND = 48;
+
+        byte[] claim = Recs.EMPTY;
+        byte[] ret = Recs.EMPTY;
         BigDecimal dust = Amt.ZERO;
-        final TreeMap<String, BigDecimal> bondDeposits = new TreeMap<>();
-        final TreeMap<String, Long> bondDepositAt = new TreeMap<>();
+        byte[] bonds = Recs.EMPTY;
+
+        private static BigDecimal claimAt(byte[] a, int i) {
+            int off = i * CLM;
+            return new BigDecimal(new BigInteger(Recs.slice(a, off + 33, 16)), a[off + 32]);
+        }
+
+        private static void putClaim(byte[] a, int i, BigDecimal v) {
+            int off = i * CLM;
+            BigInteger u = v.unscaledValue();
+            if (v.scale() < Byte.MIN_VALUE || v.scale() > Byte.MAX_VALUE || u.bitLength() > 127) {
+                throw err("amount", "CS claim not representable: " + v.toPlainString());
+            }
+            a[off + 32] = (byte) v.scale();
+            byte[] b = u.toByteArray();
+            Arrays.fill(a, off + 33, off + 49, (byte) (u.signum() < 0 ? -1 : 0));
+            System.arraycopy(b, 0, a, off + 49 - b.length, b.length);
+        }
 
         void credit(String wallet, BigDecimal cs) {
             if (cs == null || cs.signum() < 0) {
@@ -1057,27 +1361,54 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (cs.signum() == 0) {
                 return;
             }
-            BigDecimal old = claimable.get(wallet);
-            claimable.put(wallet, old == null ? cs : old.add(cs));
+            byte[] k = Addr.key(wallet);
+            int i = Recs.find(claim, CLM, k, 32);
+            if (i >= 0) {
+                putClaim(claim, i, claimAt(claim, i).add(cs));      // checks before it writes
+                return;
+            }
+            byte[] x = Recs.insert(claim, CLM, -i - 1, Recs.rec(CLM, k));
+            putClaim(x, -i - 1, cs);
+            claim = x;
         }
 
         BigDecimal claimableOf(String wallet) {
-            BigDecimal c = wallet == null ? null : claimable.get(wallet);
-            return c == null ? Amt.ZERO : c;
+            byte[] k = Addr.keyOrNull(wallet);
+            int i = k == null ? -1 : Recs.find(claim, CLM, k, 32);
+            return i < 0 ? Amt.ZERO : claimAt(claim, i);
+        }
+
+        int claimableCount() {
+            return claim.length / CLM;
         }
 
         /** Where the CS of this wallet are delivered: its return address, by default itself. */
         String returnOf(String wallet) {
-            String r = returnAddr.get(wallet);
-            return r == null ? wallet : r;
+            byte[] k = Addr.keyOrNull(wallet);
+            int i = k == null ? -1 : Recs.find(ret, RET, k, 32);
+            return i < 0 ? wallet : Base58.encode(Recs.slice(ret, i * RET + 32, 32));
+        }
+
+        boolean hasReturn(String wallet) {
+            byte[] k = Addr.keyOrNull(wallet);
+            return k != null && Recs.find(ret, RET, k, 32) >= 0;
         }
 
         void setReturn(String wallet, String addr) {
+            byte[] k = Addr.key(wallet);
+            int i = Recs.find(ret, RET, k, 32);
             if (addr.equals(wallet)) {
-                returnAddr.remove(wallet);
-            } else {
-                returnAddr.put(wallet, addr);
+                if (i >= 0) {
+                    ret = Recs.remove(ret, RET, i);
+                }
+                return;
             }
+            byte[] a = Addr.key(addr);
+            if (i < 0) {
+                i = -i - 1;
+                ret = Recs.insert(ret, RET, i, Recs.rec(RET, k));
+            }
+            System.arraycopy(a, 0, ret, i * RET + 32, 32);
         }
 
         /**
@@ -1092,10 +1423,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("amount", "claimable " + owed.toPlainString() + " CS is below 0.001");
             }
             BigDecimal rest = owed.subtract(e);
+            int i = Recs.find(claim, CLM, Addr.key(wallet), 32);
             if (rest.signum() == 0) {
-                claimable.remove(wallet);
+                claim = Recs.remove(claim, CLM, i);
             } else {
-                claimable.put(wallet, rest);
+                putClaim(claim, i, rest);
             }
             return e;
         }
@@ -1107,6 +1439,37 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /** Tells whether a wallet has a pending or accepted relayer application (Task 6/10). */
         interface Applied {
             boolean has(String wallet);
+        }
+
+        /** The bond deposit of a wallet, or null. */
+        BigDecimal bondDeposit(String w) {
+            byte[] k = Addr.keyOrNull(w);
+            int i = k == null ? -1 : Recs.find(bonds, BND, k, 32);
+            return i < 0 ? null : Ledger.amount(Recs.getLong(bonds, i * BND + 32));
+        }
+
+        /** The time of the last bond payment of a wallet, or null. */
+        Long bondDepositAt(String w) {
+            byte[] k = Addr.keyOrNull(w);
+            int i = k == null ? -1 : Recs.find(bonds, BND, k, 32);
+            return i < 0 ? null : Recs.getLong(bonds, i * BND + 40);
+        }
+
+        int bondDepositCount() {
+            return bonds.length / BND;
+        }
+
+        /** Writes a wallet's deposit (CS, scale 6) and last payment time, adding the entry if needed. */
+        void putBondDeposit(String w, BigDecimal v, long at) {
+            byte[] k = Addr.key(w);
+            long u = Ledger.units(v);
+            int i = Recs.find(bonds, BND, k, 32);
+            if (i < 0) {
+                i = -i - 1;
+                bonds = Recs.insert(bonds, BND, i, Recs.rec(BND, k));
+            }
+            Recs.putLong(bonds, i * BND + 32, u);
+            Recs.putLong(bonds, i * BND + 40, at);
         }
 
         /** addBondDeposit for callers with no relayer applications (the unit tests). */
@@ -1123,7 +1486,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         BigDecimal addBondDeposit(String w, BigDecimal v, BigDecimal bondAmount, long now, Applied applied) {
             evictedWallet = null;
             evictedAmount = null;
-            BigDecimal old = bondDeposits.get(w);
+            BigDecimal old = bondDeposit(w);
             if (v.compareTo(BigDecimal.valueOf(BOND_MIN_PAYMENT)) < 0) {
                 throw err("bond", "a bond payment is at least " + BOND_MIN_PAYMENT + " CS");
             }
@@ -1131,25 +1494,30 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (total.compareTo(bondAmount) > 0) {
                 throw err("bond", "total " + total.toPlainString() + " above the bond " + bondAmount.toPlainString());
             }
-            if (old == null && bondDeposits.size() >= MAX_BOND_DEPOSITS) {
+            Ledger.units(total);
+            Addr.key(w);
+            if (old == null && bondDepositCount() >= MAX_BOND_DEPOSITS) {
                 evictStalest(now, applied);
             }
-            bondDeposits.put(w, total);
-            bondDepositAt.put(w, now);
+            putBondDeposit(w, total, now);
             return total;
         }
 
-        /** Oldest last payment first, then wallet order (TreeMap order, strict less-than keeps the first). */
+        /** Oldest last payment first, then wallet order (base58 text order, as the former TreeMap). */
         private void evictStalest(long now, Applied applied) {
             String pick = null;
             long pickAt = 0;
-            for (Map.Entry<String, Long> e : bondDepositAt.entrySet()) {
-                long at = e.getValue();
-                if (now < at + BOND_DEPOSIT_LOCK_MS || (applied != null && applied.has(e.getKey()))) {
+            for (int i = 0; i < bondDepositCount(); i++) {
+                long at = Recs.getLong(bonds, i * BND + 40);
+                if (now < at + BOND_DEPOSIT_LOCK_MS) {
                     continue;
                 }
-                if (pick == null || at < pickAt) {
-                    pick = e.getKey();
+                String w = Base58.encode(Recs.slice(bonds, i * BND, 32));
+                if (applied != null && applied.has(w)) {
+                    continue;
+                }
+                if (pick == null || at < pickAt || (at == pickAt && w.compareTo(pick) < 0)) {
+                    pick = w;
                     pickAt = at;
                 }
             }
@@ -1163,28 +1531,30 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** Takes the whole deposit of a wallet out and returns it. */
         BigDecimal removeBondDeposit(String w) {
-            BigDecimal v = bondDeposits.remove(w);
-            if (v == null) {
+            byte[] k = Addr.keyOrNull(w);
+            int i = k == null ? -1 : Recs.find(bonds, BND, k, 32);
+            if (i < 0) {
                 throw err("bond", "no bond deposit");
             }
-            bondDepositAt.remove(w);
+            BigDecimal v = Ledger.amount(Recs.getLong(bonds, i * BND + 32));
+            bonds = Recs.remove(bonds, BND, i);
             return v;
         }
 
         BigDecimal sumClaimable() {
             BigDecimal s = Amt.ZERO;
-            for (Map.Entry<String, BigDecimal> e : claimable.entrySet()) {
-                s = s.add(e.getValue());
+            for (int i = 0; i < claimableCount(); i++) {
+                s = s.add(claimAt(claim, i));
             }
             return s;
         }
 
         BigDecimal sumBondDeposits() {
-            BigDecimal s = Amt.ZERO;
-            for (Map.Entry<String, BigDecimal> e : bondDeposits.entrySet()) {
-                s = s.add(e.getValue());
+            long s = 0L;
+            for (int i = 0; i < bondDepositCount(); i++) {
+                s += Recs.getLong(bonds, i * BND + 32);
             }
-            return s;
+            return Ledger.amount(s);
         }
     }
 
@@ -1324,7 +1694,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * mask of the call. Pending ids lie in [mintedBelow, min(attestedNext + 256, mintedBelow + 1024)),
      * so pending entries and mintedAbove hold at most 1,024 ids each.
      *
-     * One entry per id is a long[] (compact, for the 1 MB state bound): time (first approval while
+     * One entry per id is a long[] (compact, for the state bound, D24): time (first approval while
      * pending, mint time once minted), orphans (slots already marked for this id), evicted (slots
      * whose approval was evicted), meta (hash count, minted flag, conflict flag), then per hash
      * four 64-bit words of the data hash and the approver mask, in insertion order; once minted the
@@ -1354,8 +1724,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final TreeMap<Long, long[]> pending = new TreeMap<>();
         /** Records of the last MAX_MINT_RECORDS minted ids, for mint-mismatch. */
         final TreeMap<Long, long[]> records = new TreeMap<>();
-        /** Mint time of the ids minted in the last 10 minutes (≤ MAX_MINT_RECORDS). */
-        final TreeMap<Long, Long> recentMintAt = new TreeMap<>();
+        /** Mint time of the ids minted in the last 10 minutes (≤ MAX_MINT_RECORDS): sorted id8 ‖ time8 records. */
+        static final int RM = 16;
+        byte[] recentMintAt = Recs.EMPTY;
         /** id -> {minted hash, conflicting hash} (≤ MAX_CONFLICTS). */
         final TreeMap<Long, String[]> conflicts = new TreeMap<>();
 
@@ -1450,8 +1821,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** An approval of a minted id counts for participation within 10 minutes of the mint (§5.7 step 1). */
         boolean recentlyMinted(long id, long now) {
-            Long at = recentMintAt.get(id);
+            Long at = mintAt(id);
             return at != null && now - at <= MINT_PARTICIPATION_MS;
+        }
+
+        /** The mint time of a recently minted id, or null. */
+        Long mintAt(long id) {
+            int i = id < 0 ? -1 : Recs.find(recentMintAt, RM, u64(id), 8);
+            return i < 0 ? null : Recs.getLong(recentMintAt, i * RM + 8);
+        }
+
+        int recentMintCount() {
+            return recentMintAt.length / RM;
+        }
+
+        private static byte[] u64(long v) {
+            byte[] b = new byte[8];
+            Recs.putLong(b, 0, v);
+            return b;
         }
 
         /**
@@ -1550,9 +1937,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 records.remove(records.firstKey());
             }
             markMinted(id);
-            recentMintAt.put(id, now);
-            if (recentMintAt.size() > MAX_MINT_RECORDS) {
-                recentMintAt.remove(recentMintAt.firstKey());
+            byte[] k = u64(id);                     // ids ≥ 0: unsigned byte order = numeric order
+            int at = Recs.find(recentMintAt, RM, k, 8);
+            if (at < 0) {
+                at = -at - 1;
+                recentMintAt = Recs.insert(recentMintAt, RM, at, Recs.rec(RM, k));
+            }
+            Recs.putLong(recentMintAt, at * RM + 8, now);
+            if (recentMintCount() > MAX_MINT_RECORDS) {
+                recentMintAt = Recs.remove(recentMintAt, RM, 0);
             }
             return result("minted", count, e, marks, d, false);
         }
@@ -1630,12 +2023,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          */
         int expire(long now, int budget) {
             int used = 0;
-            Iterator<Map.Entry<Long, Long>> r = recentMintAt.entrySet().iterator();
-            while (used < budget && r.hasNext()) {
-                if (now - r.next().getValue() > MINT_PARTICIPATION_MS) {
-                    r.remove();
+            int keep = 0;
+            int n = recentMintCount();
+            byte[] kept = new byte[recentMintAt.length];
+            for (int i = 0; i < n; i++) {
+                if (used < budget && now - Recs.getLong(recentMintAt, i * RM + 8) > MINT_PARTICIPATION_MS) {
                     used++;
+                } else {
+                    System.arraycopy(recentMintAt, i * RM, kept, keep * RM, RM);
+                    keep++;
                 }
+            }
+            if (keep < n) {
+                recentMintAt = Arrays.copyOf(kept, keep * RM);
             }
             Iterator<Map.Entry<Long, long[]>> p = pending.entrySet().iterator();
             while (used < budget && p.hasNext()) {
@@ -1736,10 +2136,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * buckets are always full, so the tree has depth DEPTH and no promoted leaf, Decision 13). So
      * between BUCKET and KEEP - 1 records are kept in full. Sizes derive from the constant (F12).
      *
-     * Records are stored packed (one byte[] per id, ids firstKept.. in order) so the largest window
-     * stays near 250 KB serialised instead of about 490 KB as objects (§5.11: state < 1 MB):
-     * kind(1) ‖ from32 ‖ to20 ‖ time(8) ‖ hash32 ‖ units(amount)(16), and for kind 1
-     * ‖ creditsTo32 ‖ fallback20. get() rebuilds a WRecord.
+     * Records are stored packed (one byte[] per id, ids firstKept.. in order; D24 state budget):
+     * kind(1) ‖ from32 ‖ to20 ‖ time(8) ‖ units(amount)(8), and for kind 1 ‖ creditsTo32 ‖
+     * fallback20. The claim hash is not stored: it is hashClaim of the record's own fields, so get()
+     * and compact() recompute it (add() checks that the caller's hash is that one). get() rebuilds a
+     * WRecord. The roots are one byte[] of 32 bytes per bucket.
      */
     static final class Withdrawals implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -1754,11 +2155,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
 
-        private static final int O_FROM = 1, O_TO = 33, O_TIME = 53, O_HASH = 61, O_AMOUNT = 93, LEN0 = 109,
-                O_CREDITS_TO = 109, O_FALLBACK = 141, LEN1 = 161;
+        private static final int O_FROM = 1, O_TO = 33, O_TIME = 53, O_AMOUNT = 61, LEN0 = 69,
+                O_CREDITS_TO = 69, O_FALLBACK = 101, LEN1 = 121;
 
         final java.util.ArrayList<byte[]> recent = new java.util.ArrayList<>();   // ids firstKept + i; < KEEP
-        final java.util.ArrayList<byte[]> roots = new java.util.ArrayList<>();    // 32 bytes per bucket (§5.1)
+        byte[] roots = Recs.EMPTY;      // 32 bytes per bucket (§5.1), bucket order
         private long next;
         private long firstKept;
 
@@ -1771,7 +2172,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         int buckets() {
-            return roots.size();
+            return roots.length / 32;
         }
 
         int kept() {
@@ -1794,8 +2195,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 t = (t << 8) | (p[O_TIME + i] & 0xffL);
             }
             r.time = t;
-            r.hash = Arrays.copyOfRange(p, O_HASH, O_HASH + 32);
-            r.amount = new BigDecimal(new BigInteger(1, Arrays.copyOfRange(p, O_AMOUNT, O_AMOUNT + 16)), 6);
+            r.amount = Ledger.amount(Recs.getLong(p, O_AMOUNT));
             if (r.kind == Eip712.KIND_MIGRATION) {
                 r.creditsTo = Base58.encode(Arrays.copyOfRange(p, O_CREDITS_TO, O_CREDITS_TO + 32));
                 r.fallback = Hex.of(Arrays.copyOfRange(p, O_FALLBACK, O_FALLBACK + 20));
@@ -1803,12 +2203,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 r.creditsTo = "";
                 r.fallback = "";
             }
+            r.hash = claimHash(id, p);
             return r;
+        }
+
+        /** hashStruct(Claim) of the packed record of id (§6.2). */
+        private static byte[] claimHash(long id, byte[] p) {
+            String to = Hex.of(Arrays.copyOfRange(p, O_TO, O_TO + 20));
+            BigDecimal amount = Ledger.amount(Recs.getLong(p, O_AMOUNT));
+            if (p[0] == Eip712.KIND_MIGRATION) {
+                return Eip712.hashClaim(id, p[0], to, amount, Arrays.copyOfRange(p, O_CREDITS_TO, O_CREDITS_TO + 32),
+                        Hex.of(Arrays.copyOfRange(p, O_FALLBACK, O_FALLBACK + 20)));
+            }
+            return Eip712.hashClaim(id, p[0], to, amount, null, null);
         }
 
         /** The root of a compacted bucket (ids [bucket x BUCKET, (bucket + 1) x BUCKET)), or null. */
         byte[] root(long bucket) {
-            return bucket < 0 || bucket >= roots.size() ? null : roots.get((int) bucket).clone();
+            return bucket < 0 || bucket >= buckets() ? null : Recs.slice(roots, 32 * (int) bucket, 32);
         }
 
         /** Up to min(count, MAX_LIST) kept records from id on; compacted ids are skipped. */
@@ -1824,7 +2236,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /**
          * Records the next withdrawal and returns its id; the KEEP-th kept record compacts a bucket.
          * from and creditsTo are canonical Credits addresses, to and fallback checked Polygon
-         * addresses (kind 0: creditsTo and fallback ""); net at most 6 decimals.
+         * addresses (kind 0: creditsTo and fallback ""); net at most 6 decimals and below 2^63 units;
+         * hash must be hashClaim of these fields with the next id (`state` otherwise, checked last).
          */
         long add(int kind, String from, String to, String creditsTo, String fallback, BigDecimal net, long now,
                  byte[] hash) {
@@ -1835,19 +2248,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (int i = 0; i < 8; i++) {
                 p[O_TIME + i] = (byte) (now >>> (8 * (7 - i)));
             }
-            put(p, O_HASH, Eip712.b32(hash, "claim hash"));
+            Eip712.b32(hash, "claim hash");
             BigInteger u = Amt.units(net);
-            if (u.bitLength() > 128) {
+            if (u.bitLength() > 63) {
                 throw err("amount", "too large");
             }
-            byte[] w = new byte[32];
-            Eip712.put32(w, 0, u);
-            System.arraycopy(w, 16, p, O_AMOUNT, 16);
+            Recs.putLong(p, O_AMOUNT, u.longValue());
             if (kind == Eip712.KIND_MIGRATION) {
                 put(p, O_CREDITS_TO, canonical(creditsTo));
                 put(p, O_FALLBACK, Addr.evm20(fallback));
             } else if (kind != Eip712.KIND_EVM || !"".equals(creditsTo) || !"".equals(fallback)) {
                 throw err("address", "a kind-0 withdrawal has no creditsTo or fallback");
+            }
+            if (!Arrays.equals(claimHash(next, p), hash)) {
+                throw err("state", "the claim hash is not hashClaim of the record");
             }
             recent.add(p);
             long id = next++;
@@ -1863,20 +2277,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** The 32-byte key of a Credits address that re-encodes to the same text. */
         private static byte[] canonical(String s) {
-            byte[] k = Addr.credits(s);
-            if (!Base58.encode(k).equals(s)) {
-                throw err("address", "not a canonical Credits address");
-            }
-            return k;
+            Addr.credits(s);
+            return Addr.key(s);
         }
 
-        /** The oldest BUCKET records become one root (work: BUCKET leaves, BUCKET - 1 hashes). */
+        /** The oldest BUCKET records become one root (work: BUCKET claim hashes, BUCKET - 1 tree hashes). */
         private void compact() {
             java.util.List<byte[]> leaves = new java.util.ArrayList<>(BUCKET);
             for (int i = 0; i < BUCKET; i++) {
-                leaves.add(Arrays.copyOfRange(recent.get(i), O_HASH, O_HASH + 32));
+                leaves.add(claimHash(firstKept + i, recent.get(i)));
             }
-            roots.add(Merkle.root(leaves));
+            byte[] x = Arrays.copyOf(roots, roots.length + 32);
+            System.arraycopy(Merkle.root(leaves), 0, x, roots.length, 32);
+            roots = x;
             recent.subList(0, BUCKET).clear();
             firstKept += BUCKET;
         }
@@ -1998,24 +2411,27 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
-    /** One signer key ever registered (M1): its relayer and when it was in use (until MAX_VALUE = still). */
-    static final class SignerUse implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
-
+    /**
+     * One signer key ever registered (M1): its relayer and when it was in use (until MAX_VALUE =
+     * still). A view: Registry keeps the history packed (Registry.SH).
+     */
+    static final class SignerUse {
         final long relayerId;
         final long from;
-        long until = Long.MAX_VALUE;
+        final long until;
 
-        SignerUse(long relayerId, long from) {
+        SignerUse(long relayerId, long from, long until) {
             this.relayerId = relayerId;
             this.from = from;
+            this.until = until;
         }
     }
 
-    /** A vault signer set (§6.2 SignerSet) with the parallel node wallets (base58, F3) and its hash. */
-    static final class SignerSetRecord implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
-
+    /**
+     * A vault signer set (§6.2 SignerSet) with the parallel node wallets (base58, F3) and its hash.
+     * A view built by Registry.set/current from the packed SetRec and the member pool.
+     */
+    static final class SignerSetRecord {
         long nonce;
         String[] signers;           // ascending by (lowercase) address
         String[] nodeWallets;
@@ -2035,6 +2451,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /**
+     * A recorded signer set as stored (D24): its members are 2-byte indexes into the Registry
+     * member pool (signer ‖ node wallet ‖ Polygon wallet), in signer order.
+     */
+    static final class SetRec implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        long nonce;
+        boolean freeze;
+        byte[] hash;
+        long recordedAt;
+        byte[] members;             // 2 bytes per member: pool slot, big-endian
+
+        int size() {
+            return members.length / 2;
+        }
+
+        int slot(int i) {
+            return ((members[2 * i] & 0xff) << 8) | (members[2 * i + 1] & 0xff);
+        }
+    }
+
+    /**
      * The relayers by id with their indexes, the signer keys ever registered and the signer sets.
      * Records leave only by compact() (Cancelled now; Exited, Rejected and Slashed later tasks),
      * which frees the node wallet, the Polygon wallet and the slot but never the signer key (M1).
@@ -2046,18 +2484,117 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final TreeMap<Long, Relayer> relayers = new TreeMap<>();
         final TreeMap<String, Long> byNode = new TreeMap<>();
         final TreeMap<String, Long> byEvmWallet = new TreeMap<>();
-        final TreeMap<String, SignerUse> signerHistory = new TreeMap<>();
+        /**
+         * Signer keys ever registered (M1), sorted SH-byte records (D24): signer20 ‖ relayer id
+         * (int: ids < MAX_SIGNER_HISTORY, every record registers a key) ‖ from ‖ until (MAX_VALUE =
+         * still in use).
+         */
+        static final int SH = 40;
+        byte[] signerHistory = Recs.EMPTY;
         /**
          * Node wallet of a compacted record → its bindNonce then: a reapplication signs from there,
          * so no Bind or Leave signed for the old record passes again (a Leave names no signer). At
          * most one entry per signer key in signerHistory (every compacted record registered one),
          * so it is bounded by MAX_SIGNER_HISTORY; the entry is dropped when the wallet reapplies.
+         * Sorted NF-byte records: node32 ‖ nonce.
          */
-        final TreeMap<String, Long> nonceFloor = new TreeMap<>();
-        final java.util.ArrayList<SignerSetRecord> sets = new java.util.ArrayList<>();      // last MAX_SIGNER_SETS
-        final java.util.ArrayList<String> olderSetHashes = new java.util.ArrayList<>();     // nonces olderFirst..
+        static final int NF = 40;
+        byte[] nonceFloor = Recs.EMPTY;
+        /** The last MAX_SIGNER_SETS sets; their members index the pool. */
+        final java.util.ArrayList<SetRec> sets = new java.util.ArrayList<>();
+        /** Member pool: PM-byte slots signer20 ‖ node32 ‖ evm20; poolRefs = kept sets using a slot (0 = free). */
+        static final int PM = 72;
+        byte[] pool = Recs.EMPTY;
+        int[] poolRefs = new int[0];
+        /** Hashes of older sets, 32 bytes each, nonces olderFirst.. (at most MAX_OLD_SET_HASHES). */
+        byte[] olderSetHashes = Recs.EMPTY;
         long olderFirst;
         long nextId;
+
+        // ---- signer history and nonce floors (packed) ------------------------------------------
+
+        private int signerIndex(String evmSigner) {
+            return Recs.find(signerHistory, SH, Hex.bytes(evmSigner, 20, "address"), 20);
+        }
+
+        /** True when the key was ever registered (M1). */
+        boolean hasSigner(String evmSigner) {
+            return signerIndex(evmSigner) >= 0;
+        }
+
+        int signerCount() {
+            return signerHistory.length / SH;
+        }
+
+        /** The use of a registered key, or null. */
+        SignerUse signerUse(String evmSigner) {
+            int i = signerIndex(evmSigner);
+            if (i < 0) {
+                return null;
+            }
+            int o = i * SH;
+            return new SignerUse(Recs.getInt(signerHistory, o + 20), Recs.getLong(signerHistory, o + 24),
+                    Recs.getLong(signerHistory, o + 32));
+        }
+
+        private void addSigner(String evmSigner, long relayerId, long now) {
+            byte[] k = Hex.bytes(evmSigner, 20, "address");
+            int i = Recs.find(signerHistory, SH, k, 20);
+            if (i >= 0 || relayerId < 0 || relayerId > Integer.MAX_VALUE) {
+                throw err("state", "signer history");
+            }
+            byte[] r = Recs.rec(SH, k);
+            Recs.putInt(r, 20, (int) relayerId);
+            Recs.putLong(r, 24, now);
+            Recs.putLong(r, 32, Long.MAX_VALUE);
+            signerHistory = Recs.insert(signerHistory, SH, -i - 1, r);
+        }
+
+        /** Ends the use of a key still in use. */
+        private void endSigner(String evmSigner, long now) {
+            int i = signerIndex(evmSigner);
+            if (i >= 0 && Recs.getLong(signerHistory, i * SH + 32) == Long.MAX_VALUE) {
+                Recs.putLong(signerHistory, i * SH + 32, now);
+            }
+        }
+
+        /** The nonce floor a compacted record left for this node wallet, or null. */
+        Long nonceFloor(String node) {
+            byte[] k = Addr.keyOrNull(node);
+            int i = k == null ? -1 : Recs.find(nonceFloor, NF, k, 32);
+            return i < 0 ? null : Recs.getLong(nonceFloor, i * NF + 32);
+        }
+
+        private void putNonceFloor(String node, long nonce) {
+            byte[] k = Addr.key(node);
+            int i = Recs.find(nonceFloor, NF, k, 32);
+            if (i < 0) {
+                i = -i - 1;
+                nonceFloor = Recs.insert(nonceFloor, NF, i, Recs.rec(NF, k));
+            }
+            Recs.putLong(nonceFloor, i * NF + 32, nonce);
+        }
+
+        private void removeNonceFloor(String node) {
+            byte[] k = Addr.keyOrNull(node);
+            int i = k == null ? -1 : Recs.find(nonceFloor, NF, k, 32);
+            if (i >= 0) {
+                nonceFloor = Recs.remove(nonceFloor, NF, i);
+            }
+        }
+
+        int nonceFloorCount() {
+            return nonceFloor.length / NF;
+        }
+
+        int olderSetHashCount() {
+            return olderSetHashes.length / 32;
+        }
+
+        /** The hash of set olderFirst + i, as 0x hex. */
+        String olderSetHash(int i) {
+            return Hex.of(Recs.slice(olderSetHashes, 32 * i, 32));
+        }
 
         /** T = max(2, min(floor(N/2) + 1, 7)). */
         static int threshold(int n) {
@@ -2157,13 +2694,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (evmSigner.equals(evmWallet)) {
                 throw err("address", "evmSigner must differ from evmWallet");
             }
-            if (signerHistory.containsKey(evmSigner)) {
+            if (hasSigner(evmSigner)) {
                 throw err("address", "signer key registered before (M1)");
             }
             if (byEvmWallet.containsKey(evmSigner)) {
                 throw err("address", "signer key is a relayer's evmWallet");
             }
-            if (signerHistory.size() >= MAX_SIGNER_HISTORY) {
+            if (signerCount() >= MAX_SIGNER_HISTORY) {
                 throw err("limit", "at most " + MAX_SIGNER_HISTORY + " signer keys");
             }
         }
@@ -2177,7 +2714,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (byEvmWallet.containsKey(evmWallet)) {
                 throw err("address", "evmWallet bound to another relayer");
             }
-            if (signerHistory.containsKey(evmWallet)) {
+            if (hasSigner(evmWallet)) {
                 throw err("address", "evmWallet is a registered signer key");
             }
             checkSigner(evmSigner, evmWallet);
@@ -2198,7 +2735,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** The Bind nonce an application of this node wallet signs: 0, or what its compacted records used. */
         long applyNonce(String node) {
-            Long f = nonceFloor.get(node);
+            Long f = nonceFloor(node);
             return f == null ? 0L : f;
         }
 
@@ -2224,9 +2761,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             r.keys = 1;
             relayers.put(r.id, r);
             byNode.put(node, r.id);
-            nonceFloor.remove(node);
+            removeNonceFloor(node);
             byEvmWallet.put(evmWallet, r.id);
-            signerHistory.put(evmSigner, new SignerUse(r.id, now));
+            addSigner(evmSigner, r.id, now);
             return r;
         }
 
@@ -2251,11 +2788,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /** Replaces the signer key; the old one stays in signerHistory with its end time. */
         void rotate(Relayer r, String evmSigner, long now) {
             checkRotate(r, evmSigner, now);
-            SignerUse old = signerHistory.get(r.evmSigner);
-            if (old != null && old.until == Long.MAX_VALUE) {
-                old.until = now;
-            }
-            signerHistory.put(evmSigner, new SignerUse(r.id, now));
+            endSigner(r.evmSigner, now);
+            addSigner(evmSigner, r.id, now);
             r.evmSigner = evmSigner;
             r.keys++;
         }
@@ -2268,12 +2802,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (nonTerminal(r.status) || r.bondCs.signum() != 0) {
                 throw err("state", "only a terminal record without bond is compacted");
             }
-            SignerUse u = signerHistory.get(r.evmSigner);
-            if (u != null && u.until == Long.MAX_VALUE) {
-                u.until = now;
-            }
+            putNonceFloor(r.nodeWallet, r.bindNonce);
+            endSigner(r.evmSigner, now);
             byNode.remove(r.nodeWallet);
-            nonceFloor.put(r.nodeWallet, r.bindNonce);
             byEvmWallet.remove(r.evmWallet);
             relayers.remove(r.id);
         }
@@ -2304,36 +2835,89 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
 
+        /** The latest set as a view, or null. */
         SignerSetRecord current() {
-            return sets.isEmpty() ? null : sets.get(sets.size() - 1);
+            return sets.isEmpty() ? null : view(sets.get(sets.size() - 1));
         }
 
-        /** The set with this nonce while kept in full, else null. */
+        /** The nonce of the latest set, or -1. */
+        long currentNonce() {
+            return sets.isEmpty() ? -1L : sets.get(sets.size() - 1).nonce;
+        }
+
+        int setCount() {
+            return sets.size();
+        }
+
+        /** The set with this nonce while kept in full (a view), else null. */
         SignerSetRecord set(long nonce) {
             if (sets.isEmpty()) {
                 return null;
             }
             long i = nonce - sets.get(0).nonce;
-            return i < 0 || i >= sets.size() ? null : sets.get((int) i);
+            return i < 0 || i >= sets.size() ? null : view(sets.get((int) i));
+        }
+
+        private SignerSetRecord view(SetRec r) {
+            int n = r.size();
+            SignerSetRecord s = new SignerSetRecord();
+            s.nonce = r.nonce;
+            s.signers = new String[n];
+            s.nodeWallets = new String[n];
+            s.evmWallets = new String[n];
+            for (int i = 0; i < n; i++) {
+                int o = r.slot(i) * PM;
+                s.signers[i] = Hex.of(Recs.slice(pool, o, 20));
+                s.nodeWallets[i] = Base58.encode(Recs.slice(pool, o + 20, 32));
+                s.evmWallets[i] = Hex.of(Recs.slice(pool, o + 52, 20));
+            }
+            s.foundersToAdd = new String[0];
+            s.freeze = r.freeze;
+            s.hash = r.hash.clone();
+            s.recordedAt = r.recordedAt;
+            return s;
         }
 
         long nextSetNonce() {
-            SignerSetRecord c = current();
-            return c != null ? c.nonce + 1 : olderFirst + olderSetHashes.size();
+            return sets.isEmpty() ? olderFirst + olderSetHashCount() : sets.get(sets.size() - 1).nonce + 1;
         }
 
         /** True when the relayer's node wallet is in the current set. */
         boolean inCurrent(Relayer r) {
-            SignerSetRecord c = current();
-            if (c == null) {
+            if (sets.isEmpty()) {
                 return false;
             }
-            for (String w : c.nodeWallets) {
-                if (w.equals(r.nodeWallet)) {
+            SetRec c = sets.get(sets.size() - 1);
+            byte[] k = Addr.credits(r.nodeWallet);
+            for (int i = 0; i < c.size(); i++) {
+                if (Recs.cmp(pool, c.slot(i) * PM + 20, k, 32) == 0) {
                     return true;
                 }
             }
             return false;
+        }
+
+        /** The pool slot of this member (signer ‖ node ‖ evm), reused or taken (lowest free slot, else appended). */
+        private int poolSlot(byte[] m) {
+            int free = -1;
+            for (int i = 0; i < poolRefs.length; i++) {
+                if (poolRefs[i] > 0 && Recs.cmp(pool, i * PM, m, PM) == 0) {
+                    return i;
+                }
+                if (poolRefs[i] == 0 && free < 0) {
+                    free = i;
+                }
+            }
+            if (free >= 0) {
+                System.arraycopy(m, 0, pool, free * PM, PM);
+                return free;
+            }
+            if (poolRefs.length >= 0xffff) {
+                throw err("limit", "signer set member pool");
+            }
+            pool = Recs.insert(pool, PM, poolRefs.length, m);
+            poolRefs = Arrays.copyOf(poolRefs, poolRefs.length + 1);
+            return poolRefs.length - 1;
         }
 
         /**
@@ -2371,6 +2955,22 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 i++;
             }
             s.hash = Eip712.hashSignerSet(s.nonce, s.signers, nw, s.evmWallets, s.foundersToAdd, s.freeze);
+            SetRec rec = new SetRec();
+            rec.nonce = s.nonce;
+            rec.freeze = s.freeze;
+            rec.hash = s.hash.clone();
+            rec.recordedAt = now;
+            rec.members = new byte[2 * n];
+            for (i = 0; i < n; i++) {
+                byte[] m = new byte[PM];
+                System.arraycopy(Hex.bytes(s.signers[i], 20, "address"), 0, m, 0, 20);
+                System.arraycopy(nw[i], 0, m, 20, 32);
+                System.arraycopy(Hex.bytes(s.evmWallets[i], 20, "address"), 0, m, 52, 20);
+                int slot = poolSlot(m);
+                poolRefs[slot]++;
+                rec.members[2 * i] = (byte) (slot >>> 8);
+                rec.members[2 * i + 1] = (byte) slot;
+            }
             for (Relayer r : relayers.values()) {
                 if (members.get(r.evmSigner) == r) {
                     r.inSignerSet = true;
@@ -2380,11 +2980,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     r.exitNonce = s.nonce;
                 }
             }
-            sets.add(s);
+            sets.add(rec);
             if (sets.size() > MAX_SIGNER_SETS) {
-                olderSetHashes.add(Hex.of(sets.remove(0).hash));
-                if (olderSetHashes.size() > MAX_OLD_SET_HASHES) {
-                    olderSetHashes.remove(0);
+                SetRec old = sets.remove(0);
+                for (i = 0; i < old.size(); i++) {
+                    poolRefs[old.slot(i)]--;
+                }
+                byte[] x = Arrays.copyOf(olderSetHashes, olderSetHashes.length + 32);
+                System.arraycopy(old.hash, 0, x, olderSetHashes.length, 32);
+                olderSetHashes = x;
+                if (olderSetHashCount() > MAX_OLD_SET_HASHES) {
+                    olderSetHashes = Arrays.copyOfRange(olderSetHashes, 32, olderSetHashes.length);
                     olderFirst++;
                 }
             }
@@ -2394,7 +3000,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /** Forgets every signer set (AwaitingVault: set 0 is re-recorded; back in Bootstrap: no set). */
         void resetSets() {
             sets.clear();
-            olderSetHashes.clear();
+            pool = Recs.EMPTY;
+            poolRefs = new int[0];
+            olderSetHashes = Recs.EMPTY;
             olderFirst = 0L;
             for (Relayer r : relayers.values()) {
                 r.inSignerSet = false;
@@ -3058,7 +3666,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         static final int WINDOW_MASK = (1 << TRUST_WINDOW) - 1;
 
-        final TreeMap<String, Integer> recentTrusted = new TreeMap<>();
+        /** Sorted TR-byte records (D24): wallet key32 ‖ day bits (int); entries are never 0. */
+        static final int TR = 36;
+        byte[] recentTrusted = Recs.EMPTY;
         int reportDays;
         long baseDay;
 
@@ -3076,16 +3686,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (today <= baseDay) {
                 return;
             }
-            Iterator<Map.Entry<String, Integer>> it = recentTrusted.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<String, Integer> e = it.next();
-                int b = moved(e.getValue(), baseDay, today);
-                if (b == 0) {
-                    it.remove();
-                } else {
-                    e.setValue(b);
+            byte[] x = new byte[recentTrusted.length];
+            int n = 0;
+            for (int off = 0; off < recentTrusted.length; off += TR) {
+                int b = moved(Recs.getInt(recentTrusted, off + 32), baseDay, today);
+                if (b != 0) {
+                    System.arraycopy(recentTrusted, off, x, n, 32);
+                    Recs.putInt(x, n + 32, b);
+                    n += TR;
                 }
             }
+            recentTrusted = Arrays.copyOf(x, n);
             reportDays = moved(reportDays, baseDay, today);
             baseDay = today;
         }
@@ -3108,27 +3719,44 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             shift(today);
             int bit = 1 << (int) (baseDay - 1 - day);
             int fresh = 0;
-            for (String w : wallets) {
-                if (!recentTrusted.containsKey(w)) {
+            byte[][] keys = new byte[wallets.size()][];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = Addr.key(wallets.get(i));
+                if (Recs.find(recentTrusted, TR, keys[i], 32) < 0) {
                     fresh++;
                 }
             }
-            if (recentTrusted.size() + fresh > MAX_RECENT_TRUSTED) {
+            if (recentCount() + fresh > MAX_RECENT_TRUSTED) {
                 throw err("limit", "at most " + MAX_RECENT_TRUSTED + " wallets in the reports of the last "
                         + TRUST_WINDOW + " days");
             }
             boolean first = (reportDays & bit) == 0;
             reportDays |= bit;
-            for (String w : wallets) {
-                Integer b = recentTrusted.get(w);
-                recentTrusted.put(w, (b == null ? 0 : b) | bit);
+            for (byte[] k : keys) {
+                int i = Recs.find(recentTrusted, TR, k, 32);
+                if (i < 0) {
+                    i = -i - 1;
+                    recentTrusted = Recs.insert(recentTrusted, TR, i, Recs.rec(TR, k));
+                }
+                Recs.putInt(recentTrusted, i * TR + 32, Recs.getInt(recentTrusted, i * TR + 32) | bit);
             }
             return first;
         }
 
+        int recentCount() {
+            return recentTrusted.length / TR;
+        }
+
+        /** True when the wallet is in an accepted report of the stored window. */
+        boolean isRecent(String wallet) {
+            byte[] k = Addr.keyOrNull(wallet);
+            return k != null && Recs.find(recentTrusted, TR, k, 32) >= 0;
+        }
+
         int trustedDays(String wallet, long today) {
-            Integer b = recentTrusted.get(wallet);
-            return b == null ? 0 : Integer.bitCount(moved(b, baseDay, base(today)));
+            byte[] k = Addr.keyOrNull(wallet);
+            int i = k == null ? -1 : Recs.find(recentTrusted, TR, k, 32);
+            return i < 0 ? 0 : Integer.bitCount(moved(Recs.getInt(recentTrusted, i * TR + 32), baseDay, base(today)));
         }
 
         int reportDayCount(long today) {
@@ -3949,7 +4577,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (isRelayerWallet(initiator)) {
             throw err("state", "a relayer's bond is withdrawn with withdrawBond");
         }
-        Long at = csBook.bondDepositAt.get(initiator);
+        Long at = csBook.bondDepositAt(initiator);
         if (at == null) {
             throw err("bond", "no bond deposit");
         }
@@ -4077,7 +4705,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         signatureUrl(signatureUrl);
         text(nodeApi, MAX_NODE_API, "nodeApi");
         registry.checkNew(initiator, wallet, signer);
-        BigDecimal deposit = csBook.bondDeposits.get(initiator);
+        BigDecimal deposit = csBook.bondDeposit(initiator);
         if (deposit == null || deposit.compareTo(params.bondAmount) != 0) {
             throw err("bond", "a bond deposit of exactly " + params.bondAmount.toPlainString() + " CS is needed");
         }
@@ -4570,7 +5198,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public String getState() {
         long now = Math.max(getBlockchainTimeMills(), life.lastTime);
         int n = registry.activeCount();
-        SignerSetRecord cur = registry.current();
         String p = Json.obj().put("on", pause.on).put("full", pause.full).put("mismatch", pause.mismatch)
                 .put("nonce", 0L).put("by", "").put("second", "").put("since", pause.since).put("fullUntil", 0L).end();
         return Json.obj().put("state", STATE_NAMES[life.state]).put("now", now).raw("pause", p)
@@ -4580,7 +5207,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("u", Registry.unpauseThreshold(n)).put("delayThreshold", DELAY_THRESHOLD)
                 .put("creditsConfirmations", CREDITS_CONFIRMATIONS)
                 .put("proofDepth", Math.max(100L, 10L * CREDITS_CONFIRMATIONS))
-                .put("signerNonce", cur == null ? -1L : cur.nonce).put("lastSlot", 0L).put("epochIndex", 0L)
+                .put("signerNonce", registry.currentNonce()).put("lastSlot", 0L).put("epochIndex", 0L)
                 .put("epochStart", 0L).put("epochCloseDue", false)
                 .raw("link", life.link == null ? "null" : life.link.json())
                 .raw("vaultView", life.vaultView == null ? "null" : life.vaultView.json()).end();
@@ -4861,7 +5488,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /**
-     * Every account of the two ledgers (§10 I4, I5): csUSDC (supply, balances, bid escrow, fund) and
+     * Every account of the two ledgers (§10 I4, I5): csUSDC (supply, balances, bid escrow, fund, dust:
+     * balances left below 0.01 csUSDC, D24) and
      * CS (claimable, ask escrow, bonds, bond deposits, slash reserve, dust, liabilities). Areas not
      * built yet report 0. It iterates the balances, so it is a getter only.
      */
@@ -4872,6 +5500,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("balances", ledger.sumBalances())
                 .put("bidEscrow", Amt.ZERO)
                 .put("fund", rewards.buybackFund)
+                .put("usdcDust", ledger.dust)
                 .put("csClaimable", csBook.sumClaimable().setScale(6, RoundingMode.DOWN))
                 .put("asksEscrow", Amt.ZERO)
                 .put("bonds", registry.sumBonds())

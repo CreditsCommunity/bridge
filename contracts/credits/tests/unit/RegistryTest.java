@@ -76,9 +76,9 @@ final class RegistryTest {
         Check.eq("v1", r.firstVersion);
         Check.isTrue(reg.byNodeWallet(node(0)) == r);
         Check.isTrue(reg.bySlot(0) == r);
-        Check.eq(0L, reg.signerHistory.get(signer(0)).relayerId);
-        Check.eq(T0, reg.signerHistory.get(signer(0)).from);
-        Check.eq(Long.MAX_VALUE, reg.signerHistory.get(signer(0)).until);
+        Check.eq(0L, reg.signerUse(signer(0)).relayerId);
+        Check.eq(T0, reg.signerUse(signer(0)).from);
+        Check.eq(Long.MAX_VALUE, reg.signerUse(signer(0)).until);
         Check.eq(BOND, reg.sumBonds());
         Check.throwsPrefix("state", () -> add(reg, 0, T0));                        // already a relayer
         Check.throwsPrefix("address", () -> reg.add(node(1), evm(0x0e, 0), signer(1), node(1001), "https://x.test",
@@ -105,7 +105,7 @@ final class RegistryTest {
         reg.compact(a, T0 + 7 * DAY);
         Check.isTrue(reg.byNodeWallet(node(0)) == null, "the compacted node wallet is free");
         Check.isTrue(reg.bySlot(0) == null, "slot 0 is free");
-        Check.eq(T0 + 7 * DAY, reg.signerHistory.get(signer(0)).until);
+        Check.eq(T0 + 7 * DAY, reg.signerUse(signer(0)).until);
         CsUsdcBridge.Relayer d = add(reg, 3, T0 + 7 * DAY);
         Check.eq(0, d.slot);
         Check.eq(3L, d.id);
@@ -177,15 +177,15 @@ final class RegistryTest {
         Check.isTrue(!s.freeze, "set 0 does not freeze the founders (Decision 14)");
         Check.eq(T0 + 5, s.recordedAt);
         Check.isTrue(Arrays.equals(setHash(s), s.hash), "hash = hashSignerSet of the parallel arrays");
-        Check.isTrue(reg.current() == s);
+        Check.eq(s.json(), reg.current().json());
         reg.byNodeWallet(node(2)).status = CsUsdcBridge.RS_ACTIVE;
         CsUsdcBridge.SignerSetRecord s1 = reg.recordSignerSet(T0 + 6);
         Check.eq(1L, s1.nonce);
         Check.isTrue(s1.freeze, "every later set freezes the founders (Decision 14)");
         Check.eq(Arrays.asList(signer(3), signer(2), signer(1), signer(0)), Arrays.asList(s1.signers));
         Check.isTrue(Arrays.equals(setHash(s1), s1.hash));
-        Check.isTrue(reg.current() == s1);
-        Check.isTrue(reg.set(0) == s);
+        Check.eq(s1.json(), reg.current().json());
+        Check.eq(s.json(), reg.set(0).json());
         Check.isTrue(reg.set(2) == null);
         Check.isTrue(reg.inCurrent(reg.byNodeWallet(node(2))));
         reg.checkVoluntaryLeave(reg.byNodeWallet(node(2)), T0 + 7);              // 4 → 3: allowed
@@ -200,11 +200,57 @@ final class RegistryTest {
             reg.recordSignerSet(T0 + i);
         }
         Check.eq(CsUsdcBridge.MAX_SIGNER_SETS, reg.sets.size());
-        Check.eq(3, reg.olderSetHashes.size());
-        Check.eq(CsUsdcBridge.Hex.of(first), reg.olderSetHashes.get(0));
+        Check.eq(3, reg.olderSetHashCount());
+        Check.eq(CsUsdcBridge.Hex.of(first), reg.olderSetHash(0));
         Check.isTrue(reg.set(0) == null, "set 0 kept as a hash only");
         Check.eq(3L, reg.sets.get(0).nonce);
         Check.eq((long) CsUsdcBridge.MAX_SIGNER_SETS + 2, reg.current().nonce);
+    }
+
+    /**
+     * D24 packed sets: members are slots of a pool; slots of sets dropped from the kept window are
+     * reused, so the pool stays near the distinct members of the kept sets; every kept view
+     * rebuilds the same strings and hash.
+     */
+    static void testSetMemberPoolReusesSlots() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        CsUsdcBridge.Relayer a = active(reg, 0, T0);
+        CsUsdcBridge.Relayer b = active(reg, 1, T0);
+        active(reg, 2, T0);
+        reg.recordSignerSet(T0);
+        int rotations = CsUsdcBridge.MAX_KEYS_PER_RELAYER - 1;
+        for (int i = 1; i <= rotations; i++) {
+            reg.rotate(a, evm(0x07, i), T0 + i);
+            reg.recordSignerSet(T0 + i);
+        }
+        for (int i = 0; i < 2 * CsUsdcBridge.MAX_SIGNER_SETS; i++) {
+            reg.recordSignerSet(T0 + 100 + i);       // same members: no new slot
+        }
+        Check.eq(CsUsdcBridge.MAX_SIGNER_SETS, reg.setCount());
+        Check.isTrue(reg.poolRefs.length <= 3 + rotations, "pool bounded by the distinct members ever kept");
+        int used = 0;
+        for (int r : reg.poolRefs) {
+            used += r > 0 ? 1 : 0;
+        }
+        Check.eq(3, used);                           // only the current members are still referenced
+        long first = reg.current().nonce - CsUsdcBridge.MAX_SIGNER_SETS + 1;
+        for (long n = first; n <= reg.current().nonce; n++) {
+            CsUsdcBridge.SignerSetRecord s = reg.set(n);
+            Check.isTrue(Arrays.equals(setHash(s), s.hash), "view of set " + n + " re-hashes");
+            Check.isTrue(Arrays.asList(s.signers).contains(a.evmSigner));
+            Check.isTrue(Arrays.asList(s.nodeWallets).contains(node(1)));
+        }
+        Check.eq(rotations + 1 + 2 * CsUsdcBridge.MAX_SIGNER_SETS - CsUsdcBridge.MAX_SIGNER_SETS,
+                reg.olderSetHashCount());
+        // a new member after the old slots were freed takes the lowest free slot
+        int before = reg.poolRefs.length;
+        reg.rotate(b, evm(0x08, 0), T0 + 1000);
+        reg.recordSignerSet(T0 + 1000);
+        Check.eq(before, reg.poolRefs.length);
+        reg.resetSets();
+        Check.eq(0, reg.setCount());
+        Check.eq(0, reg.poolRefs.length);
+        Check.eq(0, reg.olderSetHashCount());
     }
 
     static void testNoSignerSetBelowTwo() {
@@ -220,7 +266,8 @@ final class RegistryTest {
         b.inactiveReasons = CsUsdcBridge.IR_PARTICIPATION;
         b.inactiveSince = T0 + DAY;
         Check.isTrue(reg.recordSignerSet(T0 + DAY) == null, "no set with 1 member");
-        Check.isTrue(reg.current() == s0, "the last valid set stays current");
+        Check.isTrue(reg.current().nonce == s0.nonce && Arrays.equals(reg.current().hash, s0.hash),
+                "the last valid set stays current");
         Check.eq(1, reg.sets.size());
         Check.eq(-1L, b.exitNonce);
         // back to 2 members: the next nonce, which is b's exitNonce
@@ -260,9 +307,9 @@ final class RegistryTest {
         Check.throwsPrefix("address", () -> reg.rotate(a, a.evmWallet, T0 + 1)); // = evmWallet
         reg.rotate(a, fresh, T0 + 1);
         Check.eq(fresh, a.evmSigner);
-        Check.eq(T0 + 1, reg.signerHistory.get(signer(0)).until);
-        Check.eq(0L, reg.signerHistory.get(signer(0)).relayerId);
-        Check.eq(T0 + 1, reg.signerHistory.get(fresh).from);
+        Check.eq(T0 + 1, reg.signerUse(signer(0)).until);
+        Check.eq(0L, reg.signerUse(signer(0)).relayerId);
+        Check.eq(T0 + 1, reg.signerUse(fresh).from);
         Check.isTrue(reg.inCurrent(a), "a is in set 0: a new set is due");
         Check.isTrue(!reg.inCurrent(c), "an applicant is in no set");
         CsUsdcBridge.SignerSetRecord s1 = reg.recordSignerSet(T0 + 1);
@@ -272,7 +319,7 @@ final class RegistryTest {
         c.status = CsUsdcBridge.RS_EXITING;
         Check.throwsPrefix("state", () -> reg.rotate(c, evm(0x02, 0), T0 + 2));
         Check.eq(signer(2), c.evmSigner);
-        Check.isTrue(!reg.signerHistory.containsKey(evm(0x02, 0)), "a refused rotation registers nothing");
+        Check.isTrue(!reg.hasSigner(evm(0x02, 0)), "a refused rotation registers nothing");
     }
 
     /** Fix 4: in the current set, a rotation that cannot record a new set (members < 2) is refused. */
@@ -286,8 +333,8 @@ final class RegistryTest {
         String fresh = evm(0x05, 0);
         Check.throwsPrefix("state", () -> reg.rotate(a, fresh, T0 + 1));
         Check.eq(signer(0), a.evmSigner);
-        Check.eq(Long.MAX_VALUE, reg.signerHistory.get(signer(0)).until);
-        Check.isTrue(!reg.signerHistory.containsKey(fresh));
+        Check.eq(Long.MAX_VALUE, reg.signerUse(signer(0)).until);
+        Check.isTrue(!reg.hasSigner(fresh));
         Check.eq(1, a.keys);
         // b (in the current set, not a member) may not rotate either: the set cannot be recorded
         Check.throwsPrefix("state", () -> reg.rotate(b, evm(0x05, 1), T0 + 1));
@@ -304,7 +351,7 @@ final class RegistryTest {
             reg.rotate(a, evm(0x03, i), T0 + i);
         }
         Check.throwsPrefix("limit", () -> reg.rotate(a, evm(0x03, 999), T0 + 99));
-        Check.eq(CsUsdcBridge.MAX_KEYS_PER_RELAYER + 1, reg.signerHistory.size());   // + the second relayer's
+        Check.eq(CsUsdcBridge.MAX_KEYS_PER_RELAYER + 1, reg.signerCount());   // + the second relayer's
     }
 
     // ---- Bind signatures against testvectors/bind.json (chain 80002, K1 wallet, K2/K3 signers) -----
@@ -398,7 +445,7 @@ final class RegistryTest {
         r.status = CsUsdcBridge.RS_EXITED;
         r.bondCs = CsUsdcBridge.Amt.ZERO;
         reg.compact(r, T0 + 40 * DAY);
-        Check.eq(3L, (long) reg.nonceFloor.get(node));
+        Check.eq(3L, (long) reg.nonceFloor(node));
         Check.eq(3L, reg.applyNonce(node));
         // the old apply signature (nonce 0) is dead (and its signer is in the history anyway)
         Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verify(CHAIN, contract, node, k1, k2, ret,
@@ -406,7 +453,7 @@ final class RegistryTest {
         CsUsdcBridge.Relayer again = reg.add(node, k1, evm(0x09, 0), ret, "https://v.test", "v:1", "v1", BOND,
                 T0 + 41 * DAY);
         Check.eq(4L, again.bindNonce);                                          // signed 3, continues from it
-        Check.isTrue(!reg.nonceFloor.containsKey(node), "the record holds the nonce again");
+        Check.isTrue(reg.nonceFloor(node) == null, "the record holds the nonce again");
         Check.throwsPrefix("signature", () -> CsUsdcBridge.Bind.verifyLeave(CHAIN, contract, node, k1,
                 again.bindNonce, sig(leave, "K1")));                           // old Leave at 2 refused
         again.bindNonce = 2L;                                                   // (without the floor it would pass)

@@ -315,7 +315,7 @@ final class AttestTest {
             }
             tr.acceptReport(today - 1 - d, day, today);
         }
-        Check.eq(1024, tr.recentTrusted.size());
+        Check.eq(1024, tr.recentCount());
         int trustSize = ser(tr);
         System.out.println("    Attest worst case serialized: " + attestSize + " bytes (participation 30 days x 2"
                 + " chunks x 4 hashes, 8 waiting chunks; conditions 2 days x 64 relayers); later exact kinds at their"

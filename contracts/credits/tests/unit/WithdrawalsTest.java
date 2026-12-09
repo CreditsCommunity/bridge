@@ -26,8 +26,9 @@ final class WithdrawalsTest {
         return CsUsdcBridge.Base58.encode(k);
     }
 
+    /** The claim hash of the record add(w, id) writes: Claim(id, 0, BOB, 1 csUSDC). */
     private static byte[] leaf(long id) {
-        return CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(id));
+        return CsUsdcBridge.Eip712.hashClaim(id, 0, BOB, new BigDecimal("1.000000"), null, null);
     }
 
     private static long add(CsUsdcBridge.Withdrawals w, long id) {
@@ -72,13 +73,18 @@ final class WithdrawalsTest {
 
     static void testKind1RoundTripAndChecks() {
         CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
-        byte[] h = leaf(0);
-        long id = w.add(1, wallet(1), VAULT, wallet(2), BOB, new BigDecimal("1000000000000000"), T0, h);
+        BigDecimal big = new BigDecimal("9223372036854.775807");          // 2^63 - 1 units
+        byte[] h = CsUsdcBridge.Eip712.hashClaim(0, 1, VAULT, big, CsUsdcBridge.Addr.credits(wallet(2)), BOB);
+        Check.throwsPrefix("state", () -> w.add(1, wallet(1), VAULT, wallet(2), BOB, big, T0, leaf(0)));
+        Check.throwsPrefix("amount", () -> w.add(1, wallet(1), VAULT, wallet(2), BOB,
+                new BigDecimal("9223372036854.775808"), T0, h));
+        long id = w.add(1, wallet(1), VAULT, wallet(2), BOB, big, T0, h);
         CsUsdcBridge.WRecord r = w.get(id);
         Check.eq(1, r.kind);
         Check.eq(wallet(2), r.creditsTo);
         Check.eq(BOB, r.fallback);
-        Check.eq("1000000000000000.000000", r.amount.toPlainString());
+        Check.eq("9223372036854.775807", r.amount.toPlainString());
+        Check.eq(CsUsdcBridge.Hex.of(h), CsUsdcBridge.Hex.of(r.hash));
         Check.throwsPrefix("address", () -> w.add(0, wallet(1), BOB, wallet(2), "", BigDecimal.ONE, T0, h));
         Check.throwsPrefix("address", () -> w.add(0, wallet(1), BOB, "", BOB, BigDecimal.ONE, T0, h));
         Check.throwsPrefix("address", () -> w.add(0, "1" + wallet(1), BOB, "", "", BigDecimal.ONE, T0, h));
@@ -213,8 +219,9 @@ final class WithdrawalsTest {
         CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
         for (long i = 0; i < 3 * BUCKET - 1; i++) {
             BigDecimal net = new BigDecimal("123456.789012");
-            w.add(0, wallet((int) (i % 200)), "0x" + String.format("%040x", i + 1), "", "", net, T0 + i,
-                    leaf(i));
+            String to = "0x" + String.format("%040x", i + 1);
+            w.add(0, wallet((int) (i % 200)), to, "", "", net, T0 + i,
+                    CsUsdcBridge.Eip712.hashClaim(i, 0, to, net, null, null));
         }
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         try (ObjectOutputStream o = new ObjectOutputStream(bo)) {

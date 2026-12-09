@@ -262,11 +262,11 @@ final class MintsTest {
     static void testParticipationWindow() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
         mint(m, 0, T0);
-        Check.eq(T0, m.recentMintAt.get(0L));
+        Check.eq(T0, m.mintAt(0L));
         m.expire(T0 + 10 * MIN, 50);
-        Check.isTrue(m.recentMintAt.containsKey(0L), "kept at mint + 10 min");
+        Check.isTrue(m.mintAt(0L) != null, "kept at mint + 10 min");
         m.expire(T0 + 10 * MIN + 1, 50);
-        Check.isTrue(!m.recentMintAt.containsKey(0L), "dropped after");
+        Check.isTrue(m.mintAt(0L) == null, "dropped after");
         Check.isTrue(m.isMinted(0));
     }
 
@@ -769,7 +769,7 @@ final class MintsTest {
         }
         Check.eq(w, m.records.size());
         Check.eq(w, m.pending.size());
-        Check.eq(w, m.recentMintAt.size());
+        Check.eq(w, m.recentMintCount());
         Check.eq(CsUsdcBridge.MAX_CONFLICTS, m.conflicts.size());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
@@ -800,7 +800,7 @@ final class MintsTest {
         Check.eq(CsUsdcBridge.MAX_MINT_RECORDS, m.records.size());
         Check.isTrue(!m.records.containsKey(0L));
         Check.eq("done", ok(m, data(0, "999"), 2, ALL3, 2, T0).code);   // dropped record: done
-        Check.isTrue(m.recentMintAt.size() <= CsUsdcBridge.MAX_MINT_RECORDS);
+        Check.isTrue(m.recentMintCount() <= CsUsdcBridge.MAX_MINT_RECORDS);
     }
 
     static void testConflictsBounded() {

@@ -64,6 +64,10 @@ WeakHashMap keyed by a boxed thread id (~0.1-0.5% of deploys; fixed in community
 
 Heavy runs (both jars, maximum state) belong to CI, not to a shared machine.
 
+`tests/unit.sh StateBudget` (not in the default run) builds the worst case of every structure and
+prints the serialized size per structure against the 800 KB budget (1 MB − 20 %). It fails today
+(≈ 2.27 MB, Task 8): the bounds are an open decision of the owner.
+
 ## CI
 
 `.github/workflows/contract.yml`, on every push touching `contracts/**`:
@@ -126,15 +130,61 @@ the order shown; amounts are strings.
 | `getWithdrawalsFrom(id, n)` | a list of up to `n` (≤ 100) records from `id` on; compacted ids are skipped, so a list from a compacted id starts at the first kept id |
 | `getWithdrawalRoot(bucket)` | `0x`+64 hex: the Merkle root of withdrawals `[bucket × WITHDRAWAL_BUCKET, (bucket + 1) × WITHDRAWAL_BUCKET)` (keccak(left ‖ right), always full, depth `log2(WITHDRAWAL_BUCKET)`), or `""` |
 | `getNextWithdrawalId()` | the id the next withdrawal gets |
-| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean; `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
+| `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean, true only while the founder holds its set-0 signer key (Decision 14); `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
 | `getSignerSet(nonce)` | `{"nonce","signers","nodeWallets","evmWallets","foundersToAdd","freezeFounders","hash","recordedAt"}` (`-1` = latest; arrays parallel, sorted by signer; `nodeWallets` base58; `hash` = `hashStruct(SignerSet)`), or `""` when unknown or kept only as a hash (older than the last 64 sets) |
 | `getApplyNonce(nodeWallet)` | the `Bind` nonce the node wallet signs now: with a live relayer record its `bindNonce` (the next `Bind` or `Leave`), otherwise the nonce `applyRelayer` needs (0 for a new wallet, else the floor its compacted records left); a malformed address throws `address` |
-| `getConditions(id)` | `{"id","okSince","failSince","acceptedDay","today","yesterday"}`: `okSince`/`failSince` the start (ms, UTC midnight) of the current run of days whose conditions were accepted all true / with one false (0 = no run), `acceptedDay` the last such UTC day index (-1 = none); `today`/`yesterday` the accepted values of delegations, trusted, full node as three characters `1`, `0` or `u` (not decided); `""` for an unknown id |
+| `getConditions(id)` | `{"id","okSince","failSince","acceptedDay","today","yesterday","conditionDivergences"}`: `okSince`/`failSince` the start (ms, UTC midnight) of the current run of days whose conditions were accepted all true / with one false (0 = no run), `acceptedDay` the last such UTC day index (-1 = none); `today`/`yesterday` the accepted values of delegations, trusted, full node as three characters `1`, `0` or `u` (not decided); `conditionDivergences` the pairs of consecutive days the relayer's value differed from the decided one (rewards only); `""` for an unknown id |
 | `getAttestation(kind, period, chunk)` | `{"kind","period","chunk","hashes":[{"hash","count","slots","state"}],"evicted"}` for an exact-payload key (`count`: counted submitters; `state` `open`, `accepted` (a chunk waiting for the other chunk of its list) or `done`; `evicted`: slots evicted and not counted now), or `""` when nothing is pending; a relayer whose slot is in no `slots` re-sends |
 | `getTrust(wallet)` | `{"wallet","trusted","trustedDays","reportDays"}`: `trusted` 1 (in an accepted report of the 30 days before today), 0 (not in any, with at least 20 of those days reported) or -1 (unknown); `trustedDays` the days it appears in, `reportDays` the days with an accepted report |
 | `getReportDays()` | `{"baseDay","days"}`: today's UTC day index and the accepted report days among the 30 before it, ascending |
 | `getThresholds()` | `{"n","t","u","twoThirds"}`: active relayers, `T = max(2, min(floor(N/2)+1, 7))`, `U = max(T, ceil(2N/3))`, `ceil(2N/3)` |
+| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit","nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}`; `link`/`vaultView` `null` before the link (otherwise as the two getters below); `signerNonce` the current set (-1 = none); areas not built yet report their initial values (pause nonce 0, `by`/`second` `""`, epoch fields 0) |
+| `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
+| `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
+| `getVersions()` | `[{"version","retiresAt"}]`: the admitted versions (Decision 15), `retiresAt` -1 when not retiring; `[]` in Bootstrap, where any version of 1–80 characters passes |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund`, §10 I5) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
+
+## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
+
+- `activateBootstrap()` (Bootstrap only; the caller an `Applied` applicant, `not relayer` otherwise):
+  the applicants whose three conditions are accepted true **on today or yesterday** (Decision 23)
+  by the Bootstrap rule, evaluated at the call **from the tallies against the applicants of now**
+  (at least 3 applicants, at least 2 votes, more than half of the other applicants), never from
+  `okSince`/`failSince`; fewer than 3 → `state`. They become `Active` founders (`founder`, their
+  current signer key kept as their set-0 key), their runs restart on the day they qualified, the
+  runs of applicants left `Applied` are cleared, every `conditions` tally of Bootstrap is dropped
+  (Bootstrap outcomes are not final, so Normal never takes them as decided nor counts condition
+  divergences against them), signer set 0 is recorded (founders sorted by signer,
+  `freezeFounders = false`), the versions the founders declared (`applyRelayer` and the last
+  `attest`, ≤ 16) become the admitted ones, state `AwaitingVault`. An applicant not qualified
+  stays `Applied` and may cancel.
+- `AwaitingVault`: only `link` is attested, by the active founders. `leave(walletSig)` (the `Leave`
+  signature with the current `bindNonce`, then + 1) makes a founder `Exiting`. No vault holds a set
+  yet, so set 0 is always the founders of now: with 3 or more left it is recorded again (nonce 0,
+  pending `link` tallies dropped); with fewer the state returns to `Bootstrap`, the others become
+  `Applied` again (their `appliedAt` kept, so they may cancel 7 days after applying), no set exists
+  and any version passes again.
+- `withdrawBond()` (not paused): a founder that left in AwaitingVault takes its bond 7 days after
+  `leave`, in any state (also after the return to Bootstrap); a `Rejected` applicant 7 days after the
+  rejection. The bond goes to `csClaimable[csReturn]` and the record is compacted. The Normal exit
+  comes with Task 9.
+- `link` (period 0 only, `time` otherwise): `vault|chainId|initialSignerSetHash|cap|dailyCap|conservativePrice`;
+  `vault` a Polygon address other than zero and `USDC_TOKEN` (`address`), `chainId = EVM_CHAIN_ID`
+  and the hash of set 0 (`mismatch`), amounts with exactly 6 decimals and a positive price
+  (`mismatch`), the vault constructor's cap rules (`cap` ≤ 1,000,000 and ≤ 20,000 while the
+  founders reach `T`, `dailyCap` ≤ `cap`/5 in units; `cap`). Accepted when more than half of the
+  active founders submitted the same payload: the link (vault, chain id, the vault's domain
+  separator, set-0 hash) is stored, the vault view starts from its cap and daily cap, the
+  conservative price is kept, state `Normal`.
+- `vault` (Normal): the view at the hour index `floor(t / 3,600,000)`, **the current or the previous
+  hour only** (`time` otherwise, so one slot cannot push a pending honest hour out with a far-future
+  one), accepted at `T`, applied only when newer than the view held. Values stay while no view is
+  accepted (F13). A view with `signerNonce` ≥ a relayer's `exitNonce` sets its `removedFromVaultAt`
+  once; `withdrawOnly = 1` records `blockedDepositId` as the limit of `approveMint` ids. `approveMint`
+  accepts ids below the attested `nextDepositId` + 256.
+- Founders (Decision 14): a founder is one only while it holds its set-0 key; `foundersReachT`
+  (active founders ≥ `T`) applies the 20,000 founder cap, as the vault does.
+- `proveFalseSignature` is closed (`state`) until the link; Task 11 implements it.
 
 ## Withdrawals
 
@@ -227,10 +277,11 @@ passed as `long` are encoded as unsigned 64-bit, so `-1` is 2^64−1 (Decision 2
 
 `attest(period, kind, payload, version)` returns `pending k`, `accepted` or `evicted` (§5.8). The payload is
 1–4,096 printable ASCII characters without spaces (`limit` above, `mismatch` when malformed);
-`version` as for `applyRelayer`. Who attests: in `Bootstrap` the `Applied` relayers, in `Normal`
-the `Active` ones (`not relayer` otherwise); in `AwaitingVault` only `link` (Task 8). Open kinds
-now: `conditions`, `participation`; `vault`, `link`, `voters`, `payees`, `reservePayees` answer
-`state` until their tasks; an unknown kind is `mismatch`. Every recorded submission counts for
+`version` as for `applyRelayer` (from activation on, an admitted version). Who attests: in
+`Bootstrap` the `Applied` relayers (`conditions`, `participation`), in `AwaitingVault` the active
+founders (`link` only), in `Normal` the `Active` ones (`conditions`, `participation`, `vault`);
+`not relayer` otherwise. `voters`, `payees`, `reservePayees` answer `state` until their tasks; an
+unknown kind is `mismatch`. Every recorded submission counts for
 the submitter's participation (`evicted` records nothing).
 
 Counting (plan Decision 9): each relayer submits once per `(kind, period, chunk)` (`limit` on a
@@ -240,7 +291,11 @@ hashes per key: a fifth evicts the open (not accepted) hash with the fewest coun
 slot whose hash was evicted may rejoin a hash that is present but never add a new one: `attest`
 then records nothing and returns `evicted`. **Rule for relayers:** until its payload is accepted,
 once per round read `getAttestation(kind, period, chunk)`; if the slot is in no hash's `slots`,
-send the same payload again (`evicted` means its hash is absent for now: try next round). Each
+send the same payload again (`evicted` means its hash is absent for now: try next round).
+The same holds for `approveMint` (`evicted`, see above). A call that throws records nothing: when
+the submission that would accept a participation chunk throws `mismatch` (the two chunks do not
+form one list of keccak `listHash`) or `limit` (8 chunks already waiting, or `recentTrusted` full),
+the relayer keeps re-sending its payload in later rounds, as after `evicted`, until `accepted`. Each
 eviction of the honest hash needs an attacker slot that never added a hash, so fewer than `T`
 attackers run out of evictions and the re-sent honest payload reaches `T` (AttestTest liveness
 tests: the reviewer's churn schedule, a greedy adversary and 400 random ones).
@@ -248,7 +303,9 @@ tests: the reviewer's churn schedule, a greedy adversary and 400 random ones).
 Periods: participation days stay pending while they are in the 30-day window (no day pushes out
 another; the day's tallies stay after acceptance, so further reports of the day can still be
 accepted); every other kind keeps at most 2 periods: a new period drops the older one (a period
-older than both is refused with `time`). List kinds are tallied per element with a yes-mask and a
+older than both is refused with `time`). The period of `vault` is the hour index and only the
+current or the previous hour is accepted; `link` has the single period 0; `conditions` the
+current or the previous UTC day: no slot can push a pending period out with a future one. List kinds are tallied per element with a yes-mask and a
 no-mask; `u` sets neither. Acceptance:
 
 - `Normal`: a value good for its subject (a condition true, a report chunk) at `T` active
@@ -275,10 +332,10 @@ holds entries `[64i, 64i+64)`.
 |---|---|---|
 | `conditions` | `relayerId:DTF,...` sorted by id, every `Applied`/`Active`/`Inactive` relayer once (D delegations, T trusted in the last 30 days, F full node, each `1`/`0`/`u`); the submitter's own entry `uuu` | the UTC day index `floor(t / 86,400,000)`, today or yesterday |
 | `participation` | `day\|chunkIndex\|chunkCount\|listHash\|w1,w2,...` (≤ 128 wallets, so `chunkCount` ≤ 2; an empty list is one chunk with no wallets); `listHash` = `keccak256` of the concatenated raw keys of the whole sorted list (`keccak256("")` when empty) | `day`, one of the 30 days before today (`time` otherwise) |
-| `vault` | `userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId` | hour index `floor(t / 3,600,000)` (Task 8) |
+| `vault` | `userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId` | hour index `floor(t / 3,600,000)`, the current or the previous hour |
 | `voters` | `chunkIndex\|chunkCount\|wallet:E,...` sorted | day (Task 10) |
 | `payees` | `relayerId\|wallet:amount,...` whole CS, by amount descending then key | epoch index, chunk = relayer id (Task 15) |
-| `link` | `vault\|chainId\|initialSignerSetHash\|cap\|dailyCap\|conservativePrice` | 0 (Task 8) |
+| `link` | `vault\|chainId\|initialSignerSetHash\|cap\|dailyCap\|conservativePrice` | 0 only |
 | `reservePayees` | `relayerId\|purpose\|wallet:amount,...` CS with 6 decimals, by key | proposal id (Task 11) |
 
 Conditions: the runs of §5.3 move when a day of a relayer is decided: all three values accepted

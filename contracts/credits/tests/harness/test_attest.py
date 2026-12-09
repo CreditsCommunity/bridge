@@ -32,7 +32,8 @@ def test_conditions_accepted_by_majority_of_other_applicants(bridge, clock, rels
     # 2 of the 3 other applicants: more than half
     assert attest(bridge, rels[2], today, "conditions", conditions_payload(ids, values, rels[2].id)) == "accepted"
     assert conditions(bridge, subject) == {"id": subject.id, "okSince": today * DAY_MS, "failSince": 0,
-                                           "acceptedDay": today, "today": "111", "yesterday": "uuu"}
+                                           "acceptedDay": today, "today": "111", "yesterday": "uuu",
+                                           "conditionDivergences": 0}
     c = conditions(bridge, bad)
     assert c["today"] == "000" and c["failSince"] == today * DAY_MS and c["okSince"] == 0
     # one submission per relayer and day; the own entry is always uuu; today or yesterday only
@@ -115,7 +116,7 @@ def test_participation_report_chunks_and_any_order(bridge, clock, rels):
 
 def test_participation_report_for_30_days_before_deploy(bridge, clock, rels):
     three = rels[:3]
-    bootstrap(bridge, clock, three)                 # yesterday's report included
+    bootstrap(bridge, clock, three, activate=False)   # yesterday's report included
     today = day_of(clock.now)
     assert bridge.getj("getReportDays")["days"] == [today - 1]
     old = participation_payloads(today - 30, [r.node for r in three])[0]

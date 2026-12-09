@@ -126,10 +126,10 @@ def attest(b: "Bridge", rel: Relayer, period: int, kind: str, payload: str, vers
     return b.ok(rel.node, "attest", v_long(period), v_str(kind), v_str(payload), v_str(version))
 
 
-def bootstrap(b: "Bridge", clock: "Clock", rels: list) -> None:
-    """Bootstrap up to before activation: every relayer bonds and applies, attests the others'
-    conditions true for today and submits yesterday's participation report with every node
-    wallet. Task 8 adds activateBootstrap."""
+def bootstrap(b: "Bridge", clock: "Clock", rels: list, activate=True) -> None:
+    """Bootstrap: every relayer bonds and applies, attests the others' conditions true for today and
+    submits yesterday's participation report with every node wallet; then (activate) the first
+    relayer calls activateBootstrap: all become Active founders, state AwaitingVault, set 0."""
     for rel in rels:
         apply_relayer(b, rel)
     today = day_of(clock.now)
@@ -139,6 +139,67 @@ def bootstrap(b: "Bridge", clock: "Clock", rels: list) -> None:
     for rel in rels:
         for chunk in participation_payloads(today - 1, [r.node for r in rels]):
             attest(b, rel, today - 1, "participation", chunk)     # "accepted" once the day is
+    if activate:
+        b.ok(rels[0].node, "activateBootstrap")
+
+
+def usdc6(v) -> str:
+    """A csUSDC amount or price with exactly 6 decimals (Decision 10)."""
+    return f"{Decimal(str(v)):.6f}"
+
+
+DEFAULT_VAULT = "0x" + "11" * 20
+
+
+def link_payload(b: "Bridge", *, vault=DEFAULT_VAULT, chain_id=137, set_hash=None, cap="10000", daily="2000",
+                 price="0.02") -> str:
+    """The link payload (§5.8): vault|chainId|initialSignerSetHash|cap|dailyCap|conservativePrice,
+    the hash of signer set 0 as the contract recorded it unless given."""
+    h = set_hash or b.getj("getSignerSet", v_long(0))["hash"]
+    return f"{vault}|{chain_id}|{h}|{usdc6(cap)}|{usdc6(daily)}|{usdc6(price)}"
+
+
+def link(b: "Bridge", clock: "Clock", rels, *, vault=DEFAULT_VAULT, cap="10000", daily="2000", price="0.02") -> None:
+    """More than half of the founders attest link (period 0): state Normal."""
+    payload = link_payload(b, vault=vault, cap=cap, daily=daily, price=price)
+    need = len(rels) // 2 + 1
+    for i, rel in enumerate(rels[:need]):
+        r = attest(b, rel, 0, "link", payload)
+        assert r == ("accepted" if i == need - 1 else f"pending {i + 1}"), r
+
+
+def normal(b: "Bridge", clock: "Clock", n: int, prefix="R") -> list:
+    """A contract (fresh, given as b) in Normal with n founders: bootstrap, activateBootstrap, link."""
+    rels = make_relayers(n, prefix)
+    bootstrap(b, clock, rels)
+    link(b, clock, rels)
+    return rels
+
+
+HOUR_MS = 3_600_000
+
+
+def vault_payload(*, user_usdc, next_deposit, cap="10000", daily="2000", nonce=0, wo=0, blocked=0) -> str:
+    return f"{usdc6(user_usdc)}|{next_deposit}|{usdc6(cap)}|{usdc6(daily)}|{nonce}|{wo}|{blocked}"
+
+
+def attest_vault(b: "Bridge", rels, *, user_usdc, next_deposit, cap="10000", daily="2000", nonce=0, wo=0,
+                 blocked=0, period=None) -> None:
+    """T active relayers attest the vault view of the current hour (§5.8 vault)."""
+    t = b.getj("getThresholds")["t"]
+    p = period if period is not None else b.get("getTime") // HOUR_MS
+    payload = vault_payload(user_usdc=user_usdc, next_deposit=next_deposit, cap=cap, daily=daily, nonce=nonce,
+                            wo=wo, blocked=blocked)
+    for i, rel in enumerate(rels[:t]):
+        r = attest(b, rel, p, "vault", payload)
+        assert r == ("accepted" if i == t - 1 else f"pending {i + 1}"), r
+
+
+def leave_sig(rel: Relayer, nonce: int, chain_id=137, contract: bytes = None) -> str:
+    """The Leave signature (§4.1) of rel's evmWallet with bindNonce nonce."""
+    import eip712
+    msg = eip712.leave_message(rel.node, chain_id, contract or CONTRACT_KEY, nonce)
+    return "0x" + eip712.sign(rel.evm_wallet.key, "Leave", msg, eip712.bind_domain(chain_id)).hex()
 
 
 class Clock:

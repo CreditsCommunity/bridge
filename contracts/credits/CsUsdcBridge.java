@@ -58,7 +58,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_PAYABLE_BOND = 3, M_PAYABLE_ORDER = 4, M_DELIVER_CS = 5, M_CLAIM_CS = 6,
             M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9, M_BURN_FOR_EVM = 10,
             M_APPLY_RELAYER = 11, M_CANCEL_APPLICATION = 12, M_SET_SIGNATURE_URL = 13, M_SET_RELAYER_RETURN = 14,
-            M_ROTATE_SIGNER = 15, M_ATTEST = 16;
+            M_ROTATE_SIGNER = 15, M_ATTEST = 16, M_ACTIVATE_BOOTSTRAP = 17, M_LEAVE = 18, M_WITHDRAW_BOND = 19,
+            M_PROVE_FALSE = 20;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -106,6 +107,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_RECENT_TRUSTED = 1024;    // recentTrusted entries (§5.11)
     static final int MAX_REPORT_BODIES = 8;        // participation chunks accepted and waiting for their other chunk
     static final int BOOTSTRAP_QUORUM = 3;         // applicants needed before anything is accepted in Bootstrap
+    static final int MIN_FOUNDERS = 3;             // activateBootstrap needs 3; below 3 AwaitingVault returns to Bootstrap
+    static final long HOUR_MS = 3600L * 1000;      // vault attestation periods: hour index (§5.8)
+    static final long AWAITING_EXIT_MS = 7L * 24 * 3600 * 1000;      // bond of a founder that left in AwaitingVault (N7)
+    static final long REJECTED_EXIT_MS = 7L * 24 * 3600 * 1000;      // bond of a Rejected applicant (§5.4 withdrawBond)
+    static final int MAX_VERSIONS = 16;            // admitted versions (§5.1 admittedVersions)
+    static final int MAX_VERSION_LENGTH = 80;      // any version of 1-80 characters before activation (Decision 15)
+    static final BigDecimal MAX_CAP = new BigDecimal("1000000.000000");     // §11 MAX_CAP, the vault's too
+    static final BigDecimal FOUNDER_CAP = new BigDecimal("20000.000000");   // cap while founders reach T (H4)
+    static final long CREDITS_CONFIRMATIONS = 10L; // §11 initial creditsConfirmations (Task 16 makes it governable)
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -1931,7 +1941,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         String signatureUrl;
         String nodeApi;
         int status;
-        boolean founder;            // admitted in Bootstrap (Task 8)
+        boolean founder;            // admitted in Bootstrap by activateBootstrap
+        String founderKey;          // its signer key in set 0: a founder is one only while it holds it (Decision 14)
         BigDecimal bondCs;
         long appliedAt;
         long activatedAt;
@@ -1967,6 +1978,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return orphanTimes.length;
         }
 
+        /** Decision 14: a founder is one only while it holds its set-0 signer key (the vault's rule). */
+        boolean isFounder() {
+            return founder && founderKey != null && founderKey.equals(evmSigner);
+        }
+
         int divergences() {
             return Integer.bitCount(divergenceBits & 0xffffff);
         }
@@ -1975,7 +1991,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         String json() {
             return Json.obj().put("id", id).put("nodeWallet", nodeWallet).put("evmWallet", evmWallet)
                     .put("evmSigner", evmSigner).put("csReturn", csReturn).put("signatureUrl", signatureUrl)
-                    .put("nodeApi", nodeApi).put("status", STATUS[status]).put("founder", founder).put("slot", slot)
+                    .put("nodeApi", nodeApi).put("status", STATUS[status]).put("founder", isFounder()).put("slot", slot)
                     .put("appliedAt", appliedAt).put("bondCs", bondCs).put("bindNonce", bindNonce)
                     .put("orphans", orphans()).put("divergences", divergences())
                     .put("inactiveReasons", inactiveReasons).put("version", version).end();
@@ -2373,6 +2389,33 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             return s;
+        }
+
+        /** Forgets every signer set (AwaitingVault: set 0 is re-recorded; back in Bootstrap: no set). */
+        void resetSets() {
+            sets.clear();
+            olderSetHashes.clear();
+            olderFirst = 0L;
+            for (Relayer r : relayers.values()) {
+                r.inSignerSet = false;
+                r.exitNonce = -1L;
+            }
+        }
+
+        /** Active relayers that are founders by Decision 14 (still holding their set-0 key). */
+        int founderCount() {
+            int n = 0;
+            for (Relayer r : relayers.values()) {
+                if (r.status == RS_ACTIVE && r.isFounder()) {
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        /** Active founders ≥ T: the H4 founder cap rule (≤ 20,000), as the vault counts it (Decision 14). */
+        boolean foundersReachT() {
+            return founderCount() >= threshold(activeCount());
         }
 
         BigDecimal sumBonds() {
@@ -3186,14 +3229,25 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // Lifecycle
     // =============================================================================================
 
+    /**
+     * The lifecycle (§5.14): state, the link, the attested vault view and the admitted versions.
+     * Bootstrap → (activateBootstrap) AwaitingVault → (link) Normal; AwaitingVault returns to
+     * Bootstrap when fewer than 3 founders stay (N7). The methods take the registry and the
+     * attestations as parameters, so LifeTest drives them without an executor.
+     */
     static final class Life implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
         int state = ST_BOOTSTRAP;
         final long deployedAt;
         long lastTime;              // highest block time seen: time never goes back (Global Constraints)
-        Link link;                  // set once by the link attestation (§5.14, Task 8); null until then
-        VaultView vaultView;        // last attested vault values (§5.1, Task 8); null until linked
+        long normalSince;           // when the link was accepted (0 before)
+        Link link;                  // set once by the link attestation (§5.14 step 5); null until then
+        VaultView vaultView;        // last attested vault values (§5.1, F13); null until linked
+        BigDecimal conservativePrice;   // csUSDC per CS, from the link (F9); governance changes it (Task 16)
+        long blockDepositLimit = -1L;   // blockedDepositId of a vault view with withdrawOnly (H6); -1 = none
+        /** Admitted version → retirement time (Long.MAX_VALUE = none), ≤ MAX_VERSIONS (§5.1, Decision 15). */
+        final TreeMap<String, Long> versions = new TreeMap<>();
 
         Life(long deployedAt) {
             this.deployedAt = deployedAt;
@@ -3207,20 +3261,356 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             return lastTime;
         }
+
+        /**
+         * Decision 15: in Bootstrap any version of 1-80 characters; from activateBootstrap on only an
+         * admitted version not retired at now.
+         */
+        boolean admitted(String version, long now) {
+            if (version == null || version.isEmpty() || version.length() > MAX_VERSION_LENGTH) {
+                return false;
+            }
+            if (state == ST_BOOTSTRAP) {
+                return true;
+            }
+            Long retires = versions.get(version);
+            return retires != null && now < retires;
+        }
+
+        /**
+         * The applicants (Applied, with a slot and a bond) whose three conditions are accepted true
+         * on today or yesterday (Decision 23) by the Bootstrap rule, evaluated now from the tallies
+         * against the applicants of now (Attest.accepted: at least 3 applicants, at least 2 votes and
+         * more than half of the applicants other than the subject). The runs (okSince, failSince,
+         * condAcceptedDay) are never read: a Bootstrap outcome is not final. Sorted by id.
+         */
+        static List<Relayer> qualified(Registry reg, Attest att, long today) {
+            long applicants = reg.mask(RS_APPLIED);
+            List<Relayer> out = new java.util.ArrayList<>();
+            for (Relayer r : reg.relayers.values()) {
+                if (r.status != RS_APPLIED || r.slot < 0 || r.bondCs == null || r.bondCs.signum() <= 0) {
+                    continue;
+                }
+                if (qualifiedOn(att, applicants, r.slot, today) || qualifiedOn(att, applicants, r.slot, today - 1)) {
+                    out.add(r);
+                }
+            }
+            return out;
+        }
+
+        /** The day on which r qualifies (today first), or -1. */
+        private static long qualifyingDay(Attest att, long applicants, int slot, long today) {
+            if (qualifiedOn(att, applicants, slot, today)) {
+                return today;
+            }
+            return qualifiedOn(att, applicants, slot, today - 1) ? today - 1 : -1L;
+        }
+
+        private static boolean qualifiedOn(Attest att, long applicants, int slot, long day) {
+            for (int k = 0; k < 3; k++) {
+                long yes = att.masks(K_CONDITIONS, day, slot, k)[0];
+                if (!Attest.accepted(yes, applicants, slot, true, true)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * activateBootstrap (§5.4, §5.14 step 3): by an applicant (`not relayer` otherwise), in
+         * Bootstrap (`state`), with at least 3 qualified applicants (`state`). They become Active
+         * founders holding their set-0 key; their runs restart from the day they qualified and the
+         * runs of the applicants left Applied are cleared; the conditions tallies of Bootstrap are
+         * dropped (not final there, so never treated as decided in Normal, finding 8); signer set 0
+         * is recorded (founders sorted by signer, freezeFounders false); the versions the founders
+         * declared become the admitted ones; state AwaitingVault. Returns the founders.
+         */
+        List<Relayer> activateBootstrap(Registry reg, Attest att, Mints mints, Relayer caller, long now) {
+            if (state != ST_BOOTSTRAP) {
+                throw err("state", "not in Bootstrap");
+            }
+            if (caller == null || caller.status != RS_APPLIED) {
+                throw err("not relayer", "only an applicant activates");
+            }
+            long today = now / DAY_MS;
+            long applicants = reg.mask(RS_APPLIED);
+            List<Relayer> founders = qualified(reg, att, today);
+            if (founders.size() < MIN_FOUNDERS) {
+                throw err("state", founders.size() + " applicants meet the conditions, " + MIN_FOUNDERS + " needed");
+            }
+            TreeMap<String, Long> declared = new TreeMap<>();
+            for (Relayer r : founders) {
+                declared.put(r.firstVersion, Long.MAX_VALUE);
+                declared.put(r.version, Long.MAX_VALUE);
+            }
+            if (declared.size() > MAX_VERSIONS) {
+                throw err("limit", "at most " + MAX_VERSIONS + " versions");
+            }
+            for (Relayer r : founders) {
+                long day = qualifyingDay(att, applicants, r.slot, today);
+                if (r.conditionsFailSince != 0 || r.conditionsOkSince == 0 || r.conditionsOkSince > day * DAY_MS) {
+                    r.conditionsOkSince = day * DAY_MS;
+                }
+                r.conditionsFailSince = 0L;
+                r.condAcceptedDay = day;
+            }
+            for (Relayer r : reg.relayers.values()) {
+                if (r.status == RS_APPLIED && !founders.contains(r)) {
+                    r.conditionsOkSince = 0L;
+                    r.conditionsFailSince = 0L;
+                    r.condAcceptedDay = -1L;
+                }
+            }
+            for (Relayer r : founders) {
+                r.status = RS_ACTIVE;
+                r.founder = true;
+                r.founderKey = r.evmSigner;
+                r.activatedAt = now;
+                r.inactiveReasons = 0;
+                mints.clearSlot(r.slot);    // no approval exists before Normal; kept for Decision 8's rule
+            }
+            att.removeBefore(K_CONDITIONS, Long.MAX_VALUE);
+            att.removePeriod(K_LINK, 0L);
+            reg.resetSets();
+            reg.recordSignerSet(now);
+            versions.clear();
+            versions.putAll(declared);
+            state = ST_AWAITING;
+            return founders;
+        }
+
+        /**
+         * leave in AwaitingVault (N7), after the Leave signature was checked: an Active founder
+         * becomes Exiting (its bond withdrawable 7 days later, no vault condition). No vault holds a
+         * set yet, so set 0 is the founders of now: with at least 3 left it is recorded again (nonce
+         * 0) and the link attests that one; with fewer the state returns to Bootstrap, the remaining
+         * founders become applicants again (their applications keep appliedAt) and no set exists.
+         */
+        void leaveAwaiting(Registry reg, Attest att, Relayer r, long now) {
+            if (state != ST_AWAITING) {
+                throw err("state", "not in AwaitingVault");
+            }
+            if (r == null || r.status != RS_ACTIVE) {
+                throw err("state", "only an active founder leaves");
+            }
+            r.status = RS_EXITING;
+            r.exitAt = now;
+            r.leftInAwaiting = true;
+            att.removePeriod(K_LINK, 0L);
+            reg.resetSets();
+            if (reg.activeCount() >= MIN_FOUNDERS) {
+                reg.recordSignerSet(now);
+                return;
+            }
+            for (Relayer x : reg.relayers.values()) {
+                if (x.status == RS_ACTIVE) {
+                    x.status = RS_APPLIED;
+                    x.founder = false;
+                    x.founderKey = null;
+                    x.activatedAt = 0L;
+                    x.conditionsOkSince = 0L;
+                    x.conditionsFailSince = 0L;
+                    x.condAcceptedDay = -1L;
+                }
+            }
+            versions.clear();
+            state = ST_BOOTSTRAP;
+        }
+
+        /** The parsed link payload: the link and the initial cap, daily cap and conservative price. */
+        static final class LinkPayload {
+            Link link;
+            BigDecimal cap;
+            BigDecimal dailyCap;
+            BigDecimal price;
+        }
+
+        /**
+         * link = `vault|chainId|initialSignerSetHash|cap|dailyCap|conservativePrice` (§5.8): a
+         * Polygon address other than USDC_TOKEN (`address`), chainId = EVM_CHAIN_ID and the hash of
+         * signer set 0 (`mismatch`), csUSDC amounts and a positive price with 6 decimals (`mismatch`),
+         * and the vault constructor's cap rules (BadCapValues: cap ≤ MAX_CAP, ≤ 20,000 while the
+         * founders reach T, dailyCap ≤ cap/5 in units; `cap`). Changes nothing.
+         */
+        static LinkPayload parseLink(String payload, SignerSetRecord set0, boolean foundersReachT) {
+            if (set0 == null || set0.nonce != 0) {
+                throw err("state", "no signer set 0");
+            }
+            String[] f = payload.split("\\|", -1);
+            if (f.length != 6) {
+                throw err("mismatch", "vault|chainId|initialSignerSetHash|cap|dailyCap|conservativePrice");
+            }
+            String vault = Addr.evm(f[0]);
+            if (vault.equals(USDC_TOKEN)) {
+                throw err("address", "the vault is not the USDC token");
+            }
+            if (number(f[1]) != EVM_CHAIN_ID) {
+                throw err("mismatch", "chain id " + f[1] + ", the contract's is " + EVM_CHAIN_ID);
+            }
+            byte[] h = Hex.bytes(f[2], 32, "mismatch");
+            if (!Arrays.equals(h, set0.hash)) {
+                throw err("mismatch", "initialSignerSetHash differs from signer set 0");
+            }
+            LinkPayload p = new LinkPayload();
+            p.cap = decimal6(f[3], Amt.MAX_USDC);
+            p.dailyCap = decimal6(f[4], Amt.MAX_USDC);
+            p.price = decimal6(f[5], Amt.MAX_PRICE);
+            if (p.price.signum() <= 0) {
+                throw err("mismatch", "the conservative price is positive");
+            }
+            if (p.cap.compareTo(MAX_CAP) > 0 || (foundersReachT && p.cap.compareTo(FOUNDER_CAP) > 0)) {
+                throw err("cap", "cap " + p.cap.toPlainString() + " above the vault's limit");
+            }
+            if (Amt.units(p.dailyCap).compareTo(Amt.units(p.cap).divide(BigInteger.valueOf(5))) > 0) {
+                throw err("cap", "dailyCap above cap / 5");
+            }
+            Link l = new Link();
+            l.vault = vault;
+            l.chainId = EVM_CHAIN_ID;
+            l.domain = Eip712.domainVault(EVM_CHAIN_ID, vault);
+            l.initialSetHash = h;
+            p.link = l;
+            return p;
+        }
+
+        /** The link is accepted (§5.14 step 5): the vault view starts from its cap and daily cap; Normal. */
+        void applyLink(LinkPayload p, long now) {
+            if (state != ST_AWAITING) {
+                throw err("state", "the link is set once, in AwaitingVault");
+            }
+            link = p.link;
+            VaultView v = new VaultView();
+            v.cap = p.cap;
+            v.dailyCap = p.dailyCap;
+            v.at = now;
+            vaultView = v;
+            conservativePrice = p.price;
+            state = ST_NORMAL;
+            normalSince = now;
+        }
+
+        /**
+         * vault = `userUsdc|nextDepositId|cap|dailyCap|signerNonce|withdrawOnly|blockedDepositId`
+         * (§5.8, Decision 10): csUSDC with exactly 6 decimals, integers, withdrawOnly 0 or 1
+         * (`mismatch` otherwise).
+         */
+        static VaultView parseVault(String payload) {
+            String[] f = payload.split("\\|", -1);
+            if (f.length != 7) {
+                throw err("mismatch", "userUsdc|nextDepositId|cap|dailyCap|signerNonce|withdrawOnly|blockedDepositId");
+            }
+            VaultView v = new VaultView();
+            v.userUsdc = decimal6(f[0], Amt.MAX_USDC);
+            v.nextDepositId = number(f[1]);
+            v.cap = decimal6(f[2], Amt.MAX_USDC);
+            v.dailyCap = decimal6(f[3], Amt.MAX_USDC);
+            v.signerNonce = number(f[4]);
+            if (!"0".equals(f[5]) && !"1".equals(f[5])) {
+                throw err("mismatch", "withdrawOnly is 0 or 1");
+            }
+            v.withdrawOnly = "1".equals(f[5]);
+            v.blockedDepositId = number(f[6]);
+            return v;
+        }
+
+        /**
+         * An accepted vault view of hour `period` (§5.8, F13): applied only when newer than the
+         * current one (a late acceptance of an older hour changes nothing; returns false). The
+         * relayers that left a set the vault has applied (exitNonce ≤ signerNonce) get
+         * removedFromVaultAt = now once (C2); withdrawOnly records blockedDepositId as the block
+         * limit (H6). Values not attested again stay as they are: the cap and daily cap of the
+         * link (or of the last view) hold while attestations are stale.
+         */
+        boolean applyVault(VaultView v, long period, Registry reg, long now) {
+            if (vaultView == null) {
+                throw err("state", "the vault is not linked");
+            }
+            if (period <= vaultView.period) {
+                return false;
+            }
+            v.period = period;
+            v.at = now;
+            vaultView = v;
+            for (Relayer r : reg.relayers.values()) {
+                if (r.exitNonce >= 0 && r.exitNonce <= v.signerNonce && r.removedFromVaultAt == 0) {
+                    r.removedFromVaultAt = now;
+                }
+            }
+            if (v.withdrawOnly && blockDepositLimit < 0) {
+                blockDepositLimit = v.blockedDepositId;
+            }
+            return true;
+        }
+
+        /** A decimal integer of 1-18 digits without sign or leading zeros (Decision 10); `mismatch` otherwise. */
+        static long number(String s) {
+            if (s.isEmpty() || s.length() > 18 || (s.length() > 1 && s.charAt(0) == '0')) {
+                throw err("mismatch", "not a decimal integer: " + s);
+            }
+            for (int i = 0; i < s.length(); i++) {
+                if (s.charAt(i) < '0' || s.charAt(i) > '9') {
+                    throw err("mismatch", "not a decimal integer: " + s);
+                }
+            }
+            return Long.parseLong(s);
+        }
+
+        /** A non-negative decimal with exactly 6 decimals and no leading zeros, at most max (Decision 10). */
+        static BigDecimal decimal6(String s, BigDecimal max) {
+            int dot = s.indexOf('.');
+            if (dot < 1 || s.length() != dot + 7) {
+                throw err("mismatch", "not an amount with 6 decimals: " + s);
+            }
+            number(s.substring(0, dot));
+            for (int i = dot + 1; i < s.length(); i++) {
+                if (s.charAt(i) < '0' || s.charAt(i) > '9') {
+                    throw err("mismatch", "not an amount with 6 decimals: " + s);
+                }
+            }
+            BigDecimal v = new BigDecimal(s);
+            if (v.compareTo(max) > 0) {
+                throw err("mismatch", "amount above " + max.toPlainString());
+            }
+            return v;
+        }
     }
 
-    /** The vault link (§5.1 `link`). Task 8 adds the domain separator, chain id and initial set hash. */
+    /** The vault link (§5.1 `link`, §5.14 step 5): set once, never changed. */
     static final class Link implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
         String vault;               // lowercase 0x + 40 hex
+        long chainId;               // EVM_CHAIN_ID
+        byte[] domain;              // the vault's EIP-712 domain separator (§6.2)
+        byte[] initialSetHash;      // hashStruct(SignerSet) of set 0
+
+        /** getLink (Decision 26). */
+        String json() {
+            return Json.obj().put("vault", vault).put("chainId", chainId).put("domainSeparator", Hex.of(domain))
+                    .put("initialSetHash", Hex.of(initialSetHash)).end();
+        }
     }
 
-    /** The attested vault values (§5.1 `vaultView`). Task 8 adds the other fields. */
+    /** The attested vault values (§5.1 `vaultView`); cap and dailyCap keep their last value while stale (F13). */
     static final class VaultView implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
-        BigDecimal dailyCap;        // csUSDC scale 6; keeps its last value while attestations are stale (F13)
+        BigDecimal userUsdc = Amt.ZERO;     // USDC of users in the vault (= supply + unpaid withdrawals)
+        long nextDepositId;
+        BigDecimal cap;             // csUSDC scale 6
+        BigDecimal dailyCap;        // csUSDC scale 6
+        long signerNonce;           // the signer set the vault applied
+        boolean withdrawOnly;
+        long blockedDepositId;
+        long period = -1L;          // hour index of the view (-1: the link's values)
+        long at;                    // when it was accepted
+
+        /** getVaultView (Decision 26). */
+        String json() {
+            return Json.obj().put("userUsdc", userUsdc).put("nextDepositId", nextDepositId).put("cap", cap)
+                    .put("dailyCap", dailyCap).put("signerNonce", signerNonce).put("withdrawOnly", withdrawOnly ? 1 : 0)
+                    .put("blockedDepositId", blockedDepositId).put("period", period).put("at", at).end();
+        }
     }
 
     // =============================================================================================
@@ -3263,6 +3653,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return C_NORMAL | C_BLOCKED | C_MIGRATION;
                 case M_BURN_FOR_EVM:            // Normal, blocked; paused below delayThreshold (burnNet); no full pause
                     return C_NORMAL | C_PAUSED | C_BLOCKED | C_MIGRATION;
+                case M_ACTIVATE_BOOTSTRAP:      // §5.12: Bootstrap only
+                    return C_BOOTSTRAP;
+                case M_LEAVE:                   // §5.12: AwaitingVault (N7); Task 9 opens it in Normal, not paused
+                    return C_AWAITING;
+                case M_WITHDRAW_BOND:           // not paused (C1); every state: a founder that left in AwaitingVault
+                    return ALL & ~(C_PAUSED | C_FULL);  // withdraws in Bootstrap too (N7); branches in the method
+                case M_PROVE_FALSE:             // every state once the link is set (C1): no vault before
+                    return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 default:
                     return 0;
             }
@@ -3479,21 +3877,38 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return r;
     }
 
-    /** vaultView.nextDepositId as attested. Task 8. */
+    /** vaultView.nextDepositId as attested (0 before the link). */
     private long attestedNextDepositId() {
-        return 0L;
+        return life.vaultView == null ? 0L : life.vaultView.nextDepositId;
     }
 
-    /** The attested blockDepositLimit while blocked, -1 otherwise. Task 17. */
+    /**
+     * The blockedDepositId of a vault view with withdrawOnly (H6), -1 otherwise: approvals of ids at
+     * or above it are refused. Task 17 adds the Credits block.
+     */
     private long blockDepositLimit() {
-        return -1L;
+        return life.blockDepositLimit;
     }
 
-    /** Decision 15: before activateBootstrap any version of 1-80 characters. Task 8 adds the admitted set. */
-    static void checkVersion(String version) {
-        if (version == null || version.isEmpty() || version.length() > 80) {
-            throw err("version", "a version of 1 to 80 characters");
+    /**
+     * Decision 15: in Bootstrap any version of 1-80 characters; from activateBootstrap on an admitted
+     * version (the founders' declared builds, then governance).
+     */
+    private void checkVersion(String version, long now) {
+        if (!life.admitted(version, now)) {
+            throw err("version", life.state == ST_BOOTSTRAP ? "a version of 1 to " + MAX_VERSION_LENGTH + " characters"
+                    : "version not admitted");
         }
+    }
+
+    /** Active founders ≥ T (Decision 14: founders still holding their set-0 key; the H4 cap rule). */
+    private boolean foundersReachT() {
+        return registry.foundersReachT();
+    }
+
+    /** An accepted vault view (§5.8): Life.applyVault on the registry, at now. */
+    private boolean applyVaultView(VaultView v, long period, long now) {
+        return life.applyVault(v, period, registry, now);
     }
 
     /** The only place CS leave the contract (§5.6): one transfer, no user data. */
@@ -3559,7 +3974,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (slot < 0) {
             throw err("not relayer", "the caller is not the node wallet of an active relayer");
         }
-        checkVersion(version);
+        checkVersion(version, now);
         MintData d = MintData.of(depositId, to, amount, maxCsPrice, evmTxHash);
         long mask = activeMask();
         MintResult r = mints.approve(d, slot, mask, Registry.threshold(Long.bitCount(mask)), now,
@@ -3655,7 +4070,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public long applyRelayer(String evmWallet, String evmSigner, String csReturn, String signatureUrl, String nodeApi,
                              String version, String walletSig, String signerSig) {
         long now = begin(M_APPLY_RELAYER);
-        checkVersion(version);
+        checkVersion(version, now);
         String wallet = Addr.evm(evmWallet);
         String signer = Addr.evm(evmSigner);
         String ret = target(csReturn);
@@ -3759,7 +4174,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public String attest(long period, String kind, String payload, String version) {
         long now = begin(M_ATTEST);
         Relayer r = attester(kind);
-        checkVersion(version);
+        checkVersion(version, now);
         if (payload == null || payload.isEmpty()) {
             throw err("mismatch", "empty payload");
         }
@@ -3773,8 +4188,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
         long today = now / DAY_MS;
-        String ret = K_CONDITIONS.equals(kind) ? attestConditions(r, period, payload, today)
-                : attestParticipation(r, period, payload, today);
+        String ret;
+        if (K_CONDITIONS.equals(kind)) {
+            ret = attestConditions(r, period, payload, today);
+        } else if (K_PARTICIPATION.equals(kind)) {
+            ret = attestParticipation(r, period, payload, today);
+        } else if (K_LINK.equals(kind)) {
+            ret = attestLink(r, period, payload, now);
+        } else {
+            ret = attestVault(r, period, payload, now);
+        }
         r.version = version;
         if (!"evicted".equals(ret)) {
             rewards.countAttest(r.slot, kind);
@@ -3782,10 +4205,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return ret;
     }
 
-    /** The caller's record if it may attest this kind now. */
+    /**
+     * The caller's record if it may attest this kind now (§5.12): in Bootstrap an applicant,
+     * conditions and participation; in AwaitingVault an active founder, link only; in Normal an
+     * active relayer, conditions, participation and vault (voters, payees, reservePayees with
+     * their tasks).
+     */
     private Relayer attester(String kind) {
-        boolean open = K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind);
-        if (!open && !Attest.isKind(kind)) {
+        if (!Attest.isKind(kind)) {
             throw err("mismatch", "unknown attestation kind");
         }
         Relayer r = registry.byNodeWallet(initiator);
@@ -3793,26 +4220,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (r == null || r.status != (bootstrap ? RS_APPLIED : RS_ACTIVE)) {
             throw err("not relayer", bootstrap ? "the caller is not an applicant" : "the caller is not an active relayer");
         }
+        boolean open;
         if (life.state == ST_AWAITING) {
-            throw err("state", "only link is attested in AwaitingVault");
+            open = K_LINK.equals(kind);
+        } else {
+            open = K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind) || (!bootstrap && K_VAULT.equals(kind));
         }
         if (!open) {
-            throw err("state", "kind " + kind + " is not open yet");
+            throw err("state", "kind " + kind + " is not open in this state");
         }
         return r;
     }
 
     /** A decimal integer of 1-18 digits without sign or leading zeros (Decision 10); `mismatch` otherwise. */
     private static long number(String s) {
-        if (s.isEmpty() || s.length() > 18 || (s.length() > 1 && s.charAt(0) == '0')) {
-            throw err("mismatch", "not a decimal integer: " + s);
-        }
-        for (int i = 0; i < s.length(); i++) {
-            if (s.charAt(i) < '0' || s.charAt(i) > '9') {
-                throw err("mismatch", "not a decimal integer: " + s);
-            }
-        }
-        return Long.parseLong(s);
+        return Life.number(s);
     }
 
     /** The outcome of a conditions element by the rule now: Attest.YES, Attest.NO or 0. */
@@ -4009,7 +4431,189 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 life.state == ST_BOOTSTRAP, today);
     }
 
+    /**
+     * link (§5.8, §5.14 step 5), period 0 (the only one: the link is attested once; `time`
+     * otherwise): Life.parseLink, then the exact payload is counted; accepted when more than half
+     * of the active founders submitted it (N12): the link is set and the state becomes Normal.
+     */
+    private String attestLink(Relayer me, long period, String payload, long now) {
+        if (period != 0L) {
+            throw err("time", "the link is attested for period 0");
+        }
+        Life.LinkPayload p = Life.parseLink(payload, registry.set(0L), foundersReachT());
+        long counted = attesters();
+        long mask = attestations.submitExact(K_LINK, 0L, 0, payloadHash(payload), me.slot, counted);
+        if (mask == 0L) {
+            return "evicted";
+        }
+        int c = Long.bitCount(mask & counted);
+        if (2 * c <= Long.bitCount(counted)) {
+            return "pending " + c;
+        }
+        life.applyLink(p, now);
+        attestations.removePeriod(K_LINK, 0L);
+        return "accepted";
+    }
+
+    /**
+     * vault (§5.8): the hour index of the view, the current or the previous hour only (`time`), so
+     * one slot cannot push a pending honest hour out with a far-future one; accepted at T active
+     * submitters of the same payload, then applied if newer than the view held (applyVaultView).
+     * A submission joining an accepted payload answers "accepted".
+     */
+    private String attestVault(Relayer me, long period, String payload, long now) {
+        long hour = now / HOUR_MS;
+        if (period != hour && period != hour - 1) {
+            throw err("time", "a vault view is attested for the current or the previous hour");
+        }
+        VaultView v = Life.parseVault(payload);
+        byte[] hash = payloadHash(payload);
+        long counted = attesters();
+        long mask = attestations.submitExact(K_VAULT, period, 0, hash, me.slot, counted);
+        if (mask == 0L) {
+            return "evicted";
+        }
+        Tally t = attestations.tally(K_VAULT, period, 0);
+        int i = t.find(Mints.words(hash));
+        if (t.states[i] == Tally.DONE) {
+            return "accepted";
+        }
+        if (!acceptedPositive(mask, -1)) {
+            return "pending " + Long.bitCount(mask & counted);
+        }
+        t.states[i] = Tally.DONE;
+        applyVaultView(v, period, now);
+        return "accepted";
+    }
+
+    private static byte[] payloadHash(String payload) {
+        return Keccak.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    // ---- Lifecycle (§5.14, §5.4) ------------------------------------------------------------------
+
+    /**
+     * activateBootstrap (§5.4, §5.14 step 3): an applicant (N6) activates once at least 3
+     * applicants meet the conditions by the Bootstrap rule on today or yesterday (Decision 23);
+     * they become Active founders, signer set 0 is recorded, their versions are admitted and the
+     * state is AwaitingVault (Life.activateBootstrap).
+     */
+    public void activateBootstrap() {
+        long now = begin(M_ACTIVATE_BOOTSTRAP);
+        life.activateBootstrap(registry, attestations, mints, registry.byNodeWallet(initiator), now);
+    }
+
+    /**
+     * leave(walletSig) (§5.4): the Leave signature of the registered evmWallet with the current
+     * bindNonce (then + 1). AwaitingVault (N7): an active founder becomes Exiting; below 3 founders
+     * the state returns to Bootstrap (Life.leaveAwaiting). Task 9 adds the Normal branch.
+     */
+    public void leave(String walletSig) {
+        long now = begin(M_LEAVE);
+        Relayer r = callerRecord();
+        if (r.status != RS_ACTIVE) {
+            throw err("state", "status " + Relayer.STATUS[r.status]);
+        }
+        Bind.verifyLeave(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.bindNonce, walletSig);
+        life.leaveAwaiting(registry, attestations, r, now);
+        r.bindNonce++;
+    }
+
+    /**
+     * withdrawBond() (§5.4): not paused (C1). Rejected: 7 days after the rejection; Exiting after a
+     * leave in AwaitingVault: 7 days after it, in any state (N7); no vault condition for either
+     * (never a signer on a vault). The bond goes to csClaimable[csReturn] (D15) and the record is
+     * compacted (Exited, or Rejected). Task 9 adds the Exiting branch of Normal.
+     */
+    public void withdrawBond() {
+        long now = begin(M_WITHDRAW_BOND);
+        Relayer r = callerRecord();
+        if (r.status == RS_REJECTED) {
+            if (now < r.rejectedAt + REJECTED_EXIT_MS) {
+                throw err("time", "a rejected bond is withdrawn 7 days after the rejection");
+            }
+        } else if (r.status == RS_EXITING && r.leftInAwaiting) {
+            if (now < r.exitAt + AWAITING_EXIT_MS) {
+                throw err("time", "a founder that left in AwaitingVault withdraws 7 days after leaving");
+            }
+            r.status = RS_EXITED;
+        } else {
+            throw err("state", "status " + Relayer.STATUS[r.status] + ": no bond to withdraw now");
+        }
+        csBook.credit(r.csReturn, r.bondCs);
+        r.bondCs = Amt.ZERO;
+        registry.compact(r, now);
+    }
+
+    /**
+     * proveFalseSignature (§8.8): open in every state once the link is set (C1: before it no vault
+     * exists and no claim can be signed). Task 11 implements the proof.
+     */
+    public void proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback,
+                                    String sigHex, String merklePath) {
+        begin(M_PROVE_FALSE);
+        throw err("state", "proofs are not implemented yet (Task 11)");
+    }
+
     // ---- Getters for relayers and tests ----------------------------------------------------------
+
+    private static final String[] STATE_NAMES = {"Bootstrap", "AwaitingVault", "Normal"};
+
+    /**
+     * The contract state (Decision 26): {"state","now","pause":{...},"blocked","blockDepositLimit",
+     * "nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold",
+     * "creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart",
+     * "epochCloseDue","link","vaultView"}; link and vaultView null before the link; areas not
+     * built yet report their initial values.
+     */
+    @Getter
+    public String getState() {
+        long now = Math.max(getBlockchainTimeMills(), life.lastTime);
+        int n = registry.activeCount();
+        SignerSetRecord cur = registry.current();
+        String p = Json.obj().put("on", pause.on).put("full", pause.full).put("mismatch", pause.mismatch)
+                .put("nonce", 0L).put("by", "").put("second", "").put("since", pause.since).put("fullUntil", 0L).end();
+        return Json.obj().put("state", STATE_NAMES[life.state]).put("now", now).raw("pause", p)
+                .put("blocked", false).put("blockDepositLimit", life.blockDepositLimit)
+                .put("nextWithdrawalId", withdrawals.next()).put("mintedBelow", mints.mintedBelow)
+                .put("totalSupply", ledger.totalSupply).put("n", n).put("t", Registry.threshold(n))
+                .put("u", Registry.unpauseThreshold(n)).put("delayThreshold", DELAY_THRESHOLD)
+                .put("creditsConfirmations", CREDITS_CONFIRMATIONS)
+                .put("proofDepth", Math.max(100L, 10L * CREDITS_CONFIRMATIONS))
+                .put("signerNonce", cur == null ? -1L : cur.nonce).put("lastSlot", 0L).put("epochIndex", 0L)
+                .put("epochStart", 0L).put("epochCloseDue", false)
+                .raw("link", life.link == null ? "null" : life.link.json())
+                .raw("vaultView", life.vaultView == null ? "null" : life.vaultView.json()).end();
+    }
+
+    /** {"vault","chainId","domainSeparator","initialSetHash"}, or "" before the link. */
+    @Getter
+    public String getLink() {
+        return life.link == null ? "" : life.link.json();
+    }
+
+    /**
+     * {"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId",
+     * "period","at"} (period -1: the link's values), or "" before the link.
+     */
+    @Getter
+    public String getVaultView() {
+        return life.vaultView == null ? "" : life.vaultView.json();
+    }
+
+    /** The admitted versions (Decision 15): [{"version","retiresAt"}] (-1 = not retiring); [] in Bootstrap. */
+    @Getter
+    public String getVersions() {
+        StringBuilder sb = new StringBuilder("[");
+        for (Map.Entry<String, Long> e : life.versions.entrySet()) {
+            if (sb.length() > 1) {
+                sb.append(',');
+            }
+            sb.append(Json.obj().put("version", e.getKey())
+                    .put("retiresAt", e.getValue() == Long.MAX_VALUE ? -1L : e.getValue()).end());
+        }
+        return sb.append(']').toString();
+    }
 
     /** A withdrawal record (Decision 26), or "" if compacted or not yet used. */
     @Getter
@@ -4133,7 +4737,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long d = today();
         return Json.obj().put("id", id).put("okSince", r.conditionsOkSince).put("failSince", r.conditionsFailSince)
                 .put("acceptedDay", r.condAcceptedDay).put("today", conditionText(r, d))
-                .put("yesterday", conditionText(r, d - 1)).end();
+                .put("yesterday", conditionText(r, d - 1)).put("conditionDivergences", r.conditionDivergences).end();
     }
 
     /** The outcomes as `1`/`0`/`u`; in Bootstrap by the rule against the current applicants (not final). */

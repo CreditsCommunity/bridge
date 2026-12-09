@@ -267,4 +267,19 @@ contract SignersTest is VaultTestBase {
         assertFalse(okCall);
         assertEq(bytes4(ret), IUsdtVault.NotSigner.selector);
     }
+
+    function test_UpdateSigners_revertsOneSignerSet() public {
+        SignerSet memory s = _set(_r(1));
+        bytes[] memory sigs = _sigs(VaultHashes.hash(s), _r(1, 2));
+        vm.expectRevert(IUsdtVault.BadSignerSet.selector);
+        vault.updateSigners(s, sigs);
+    }
+
+    function test_UpdateSigners_replayRevertsBadNonce() public {
+        SignerSet memory s = _set(_r(1, 2, 3, 4));
+        bytes[] memory sigs = _sigs(VaultHashes.hash(s), _r(1, 2));
+        vault.updateSigners(s, sigs);
+        vm.expectRevert(IUsdtVault.BadNonce.selector);
+        vault.updateSigners(s, sigs);
+    }
 }

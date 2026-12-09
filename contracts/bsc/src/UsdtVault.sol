@@ -226,7 +226,7 @@ contract UsdtVault is IUsdtVault, EIP712, ReentrancyGuard {
 
     function _validateSet(SignerSet calldata s) internal view {
         uint256 n = s.signers.length;
-        if (n == 0 || n > MAX_SIGNERS || s.nodeWallets.length != n || s.bscWallets.length != n) {
+        if (n < 2 || n > MAX_SIGNERS || s.nodeWallets.length != n || s.bscWallets.length != n) {
             revert BadSignerSet();
         }
         for (uint256 i = 0; i < n; i++) {

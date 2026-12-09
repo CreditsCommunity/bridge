@@ -140,6 +140,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long PROOF_BLOCK_MS = 2000L;      // proofDepth blocks counted as 2,000 ms each (Decision 11)
     static final long APPEAL_MS = 30L * 24 * 3600 * 1000;           // appeal window after a slash (D4)
     static final BigDecimal PROVER_SHARE = new BigDecimal("0.10");  // of the slashed bond, earmarked (§8.8)
+    static final String BAND_DOWN = "0.05";        // initial bandDown (D11, §11); a String for tests/variants.py
+    static final String BAND_UP = "0.20";          // initial bandUp (D11, §11); a String for tests/variants.py
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -1472,9 +1474,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * key) goes to the CS dust and makes room; with none, the credit is refused (`limit`)
          * before any change. Callers check canCredit before they change anything, so the CS stay in
          * their source account (bond deposit, bond) and the call can be repeated once deliverCs
-         * (open to anyone) has freed a slot. Paths that must never fail (the mint conversion of
-         * Task 13, the rewards of Task 15) must deliver by emit in the same call, or keep the CS in
-         * their source account; they must not credit here.
+         * (open to anyone) has freed a slot. Paths that must never fail check canCredit first: the
+         * mint conversion (Task 13) is skipped when `to` has no slot; the rewards of Task 15 must
+         * deliver by emit in the same call, or keep the CS in their source account.
          */
         void credit(String wallet, BigDecimal cs) {
             if (cs == null || cs.signum() < 0) {
@@ -1508,8 +1510,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /** True when credit(wallet, any amount) would not be refused for the table size. */
         boolean canCredit(String wallet) {
             byte[] k = Addr.keyOrNull(wallet);
-            return k != null && (Recs.find(claim, CLM, k, 32) >= 0 || claimableCount() < MAX_CLAIMABLE
-                    || undeliverable() >= 0);
+            return k != null && (Recs.find(claim, CLM, k, 32) >= 0 || anySlot());
+        }
+
+        /** True when any wallet can get a new claim entry (a free slot or an undeliverable claim to displace). */
+        boolean anySlot() {
+            return claimableCount() < MAX_CLAIMABLE || undeliverable() >= 0;
+        }
+
+        /** True when the 32-byte key at off in a already has a claim entry. */
+        boolean hasClaim(byte[] a, int off) {
+            return Recs.find(claim, CLM, Recs.slice(a, off, 32), 32) >= 0;
         }
 
         /** credit's precondition for callers that change state first: `limit` before any change. */
@@ -5419,7 +5430,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * remaining CS units ‖ placed at. Bid record (BID = 72 bytes): (MAX_PRICE_UNITS − priceUnits) ‖
      * id ‖ owner32 ‖ remaining csUSDC units ‖ placed at ‖ filled CS units. The 16-byte key sorts asks
      * by price ascending then id and bids by price descending then id (§5.9). An id is found by a
-     * scan (≤ MAX_ORDERS records).
+     * scan (≤ MAX_BOOK_RECORDS records).
      *
      * A bid keeps the CS filled into it on its record until its maker collects them (claimOrder or
      * cancelBid; ruling b): no taker's call ever writes another wallet's csClaimable, so a full claim
@@ -5613,11 +5624,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             int c = -1;
             if (records() - (removes ? 1 : 0) >= MAX_BOOK_RECORDS) {
+                // the claim table is the same for every candidate: scanned once (Task 13, ruling e); with no
+                // slot for anyone, only owners that already hold a claim entry qualify
+                boolean any = claims == null || claims.anySlot();
                 for (int i = 0; i < bids.length / BID; i++) {      // the oldest (lowest id) closed bid with a slot
                     int off = i * BID;
                     if (Recs.getLong(bids, off + REM) == 0L
                             && (c < 0 || Recs.getLong(bids, off + ID) < Recs.getLong(bids, c * BID + ID))
-                            && canCredit(claims, Base58.encode(Recs.slice(bids, off + OWNER, 32)))) {
+                            && (any || claims.hasClaim(bids, off + OWNER))) {
                         c = i;
                     }
                 }
@@ -5991,6 +6005,224 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Daily price band and conversion at mint (§5.7.1, §5.9; D1, D11, D17; Task 13)
+    // =============================================================================================
+
+    /**
+     * The daily price band (§5.9, D11): every ask and bid price lies in [floor, ceil] of the day's
+     * reference price, and every match (buy, sell, the conversion at mint, the buyback of Task 15)
+     * starts at the first order inside the band and stops at its edge, so orders left outside a new
+     * band are parked, not filled.
+     *
+     * refPrice for a UTC day = the VWAP of the previous day's qualifying fills (value ≥ bandMinTrade
+     * and taker ≠ maker, D17), rounded down to 6 decimals; at the opening (no reference yet) the
+     * conservative price of the link. A day without a qualifying fill keeps the reference; after
+     * bandIdleDays such days in a row it falls by bandDown per further idle day (anti-freeze),
+     * rounded down, never below one tick (0.000001: a reference of 0 would close the market for
+     * ever, as no fill could then reset it).
+     *
+     * roll runs lazily at the first call of each UTC day (Decision 30: after the epoch roll, before
+     * the digest snapshot and the buyback). It is bounded and never throws: a regressing day is
+     * treated as the same day; a gap of more than 60 days takes 60 daily steps, then the remaining
+     * idle days as one power (MathContext.DECIMAL128, then rounded down; results within a few ticks
+     * of the daily steps). days keeps the volumes of the current day and the 7 complete days before
+     * it ({csAll, usdcAll, csQual, usdcQual}, ≤ 8 entries) for vwap7.
+     */
+    static final class Band implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int MAX_STEPS = 60;           // daily steps per roll; the rest as one power
+        static final int MAX_DAYS = 8;             // the current day and the 7 complete days of vwap7
+        static final int IDLE_MAX = 1_000_000_000; // idleDays saturates (no overflow on absurd gaps)
+
+        BigDecimal refPrice = Amt.ZERO;
+        BigDecimal lastPrice = Amt.ZERO;
+        long refDay = -1L;                         // the UTC day refPrice applies to; -1 = not opened
+        int idleDays;
+        final TreeMap<Long, BigDecimal[]> days = new TreeMap<>();
+
+        /** Brings the band to `day` (see the class comment); conservative opens it while unopened. */
+        void roll(long day, Params p, BigDecimal conservative) {
+            if (refDay < 0L) {
+                if (conservative != null && conservative.signum() > 0) {
+                    refPrice = conservative.setScale(6, RoundingMode.DOWN).max(Amt.UNIT);
+                    refDay = day;
+                    idleDays = 0;
+                }
+                return;
+            }
+            if (day <= refDay) {
+                return;
+            }
+            long gap = day - refDay;
+            BigDecimal[] s = days.get(refDay);
+            if (s != null && s[2].signum() > 0) {
+                refPrice = s[3].divide(s[2], 6, RoundingMode.DOWN).max(Amt.UNIT);
+                idleDays = 0;
+            } else {
+                idle(p);
+            }
+            long left = gap - 1;
+            for (int i = 1; i < MAX_STEPS && left > 0; i++) {
+                idle(p);
+                left--;
+            }
+            if (left > 0) {
+                long before = Math.max(0L, (long) idleDays - p.bandIdleDays);
+                long after = Math.min((long) IDLE_MAX, idleDays + left);
+                long steps = Math.max(0L, after - p.bandIdleDays) - before;
+                if (left > IDLE_MAX) {
+                    steps = Long.MAX_VALUE;        // saturated idleDays: decay all the way
+                }
+                idleDays = (int) after;
+                decay(p, steps);
+            }
+            refDay = day;
+            days.headMap(day - (MAX_DAYS - 1)).clear();
+        }
+
+        private void idle(Params p) {
+            if (idleDays < IDLE_MAX) {
+                idleDays++;
+            }
+            if (idleDays > p.bandIdleDays) {
+                decay(p, 1L);
+            }
+        }
+
+        /** refPrice × (1 − bandDown)^steps, rounded down, at least one tick. */
+        private void decay(Params p, long steps) {
+            if (steps <= 0L || refPrice.compareTo(Amt.UNIT) <= 0) {
+                return;
+            }
+            BigDecimal f = BigDecimal.ONE.subtract(p.bandDown);
+            BigDecimal v;
+            if (steps == 1L) {
+                v = refPrice.multiply(f);
+            } else if (f.signum() <= 0 || steps > 100_000L) {
+                v = Amt.ZERO;      // bandDown ≥ 1 %: 0.99^100,000 takes any price below one tick
+            } else {
+                v = refPrice.multiply(f.pow((int) steps, java.math.MathContext.DECIMAL128));
+            }
+            refPrice = v.setScale(6, RoundingMode.DOWN).max(Amt.UNIT);
+        }
+
+        /** ceil6(ref × (1 − bandDown)); 0 before the opening. Callers clamp it (Book.clamp) for the book. */
+        BigDecimal floor(Params p) {
+            return Book.ceil6(refPrice.multiply(BigDecimal.ONE.subtract(p.bandDown)));
+        }
+
+        /** floor6(ref × (1 + bandUp)); 0 before the opening. */
+        BigDecimal ceil(Params p) {
+            return Book.floor6(refPrice.multiply(BigDecimal.ONE.add(p.bandUp)));
+        }
+
+        /**
+         * An order price (§5.9): `state` while there is no reference, `amount` for a price that is
+         * not a positive 6-decimal price ≤ Amt.MAX_PRICE, `limit` outside [floor, ceil].
+         */
+        void check(BigDecimal price, Params p) {
+            if (refPrice.signum() == 0) {
+                throw err("state", "no reference price: orders cannot be placed");
+            }
+            BigDecimal v = Amt.price(price);
+            if (v.signum() == 0) {
+                throw err("amount", "an order needs a positive price");
+            }
+            if (v.compareTo(floor(p)) < 0 || v.compareTo(ceil(p)) > 0) {
+                throw err("limit", "price " + v.toPlainString() + " outside the daily band [" + floor(p).toPlainString()
+                        + ", " + ceil(p).toPlainString() + "]");
+            }
+        }
+
+        /**
+         * Counts a fill on `day` (the current day): every fill in the volumes and lastPrice; in the
+         * qualifying volumes only a fill worth at least minTrade csUSDC between two wallets (D17:
+         * neither the self flag nor taker = maker).
+         */
+        void record(Fill f, String taker, long day, BigDecimal minTrade) {
+            BigDecimal[] s = days.get(day);
+            if (s == null) {
+                if (days.size() >= MAX_DAYS) {
+                    days.remove(days.firstKey());
+                }
+                s = new BigDecimal[] {Amt.ZERO, Amt.ZERO, Amt.ZERO, Amt.ZERO};
+                days.put(day, s);
+            }
+            s[0] = s[0].add(f.cs);
+            s[1] = s[1].add(f.usdc);
+            if (!f.self && !f.maker.equals(taker) && f.usdc.compareTo(minTrade) >= 0) {
+                s[2] = s[2].add(f.cs);
+                s[3] = s[3].add(f.usdc);
+            }
+            lastPrice = f.price.setScale(6, RoundingMode.DOWN);
+        }
+
+        void recordAll(TakeResult r, String taker, long day, Params p) {
+            for (Fill f : r.fills) {
+                record(f, taker, day, p.bandMinTrade);
+            }
+        }
+
+        /** The VWAP of all fills of the 7 complete days before refDay (§5.9), rounded down; 0 without volume. */
+        BigDecimal vwap7() {
+            BigDecimal cs = Amt.ZERO;
+            BigDecimal usdc = Amt.ZERO;
+            for (Map.Entry<Long, BigDecimal[]> e : days.entrySet()) {
+                if (e.getKey() < refDay && e.getKey() >= refDay - (MAX_DAYS - 1)) {
+                    cs = cs.add(e.getValue()[0]);
+                    usdc = usdc.add(e.getValue()[1]);
+                }
+            }
+            return cs.signum() == 0 ? Amt.ZERO : usdc.divide(cs, 6, RoundingMode.DOWN);
+        }
+
+        /** A copy for getters (the roll of a day nobody has called yet, without changing the state). */
+        Band copy() {
+            Band b = new Band();
+            b.refPrice = refPrice;
+            b.lastPrice = lastPrice;
+            b.refDay = refDay;
+            b.idleDays = idleDays;
+            for (Map.Entry<Long, BigDecimal[]> e : days.entrySet()) {
+                b.days.put(e.getKey(), e.getValue().clone());
+            }
+            return b;
+        }
+
+        /**
+         * §5.7.1 step 2: min(conversionRate × net, conversionMax) rounded down; raised to
+         * conversionMin when below it and net ≥ 10 × conversionMin; for smaller deposits the rate
+         * alone (M3).
+         */
+        static BigDecimal conversionBudget(BigDecimal net, Params p) {
+            BigDecimal b = net.multiply(p.conversionRate).setScale(6, RoundingMode.DOWN).min(p.conversionMax);
+            if (b.compareTo(p.conversionMin) < 0 && net.compareTo(p.conversionMin.multiply(BigDecimal.TEN)) >= 0) {
+                b = p.conversionMin;
+            }
+            return b.setScale(6, RoundingMode.DOWN);
+        }
+
+        /**
+         * §5.7.1 step 3: the asks `to` takes for a deposit of net csUSDC (after the bridge fee):
+         * conversionBudget including the swap fee, inside the band (clamped to the price range), not
+         * above maxCsPrice (0 = none, D1), at most MAX_FILLS fills. Moves the asks only; the outer
+         * mint pays the makers, the fund and `to`. Never throws for the book's sake: with no
+         * reference or no budget nothing is taken.
+         */
+        TakeResult convert(Book book, Params p, String to, BigDecimal net, BigDecimal maxCsPrice) {
+            BigDecimal budget = conversionBudget(net, p);
+            if (refPrice.signum() == 0 || budget.signum() <= 0) {
+                TakeResult r = new TakeResult();
+                r.unspent = budget;
+                return r;
+            }
+            return book.takeAsks(to, budget, maxCsPrice == null || maxCsPrice.signum() == 0 ? null : maxCsPrice,
+                    Book.clamp(floor(p)), Book.clamp(ceil(p)), p.swapFee, MAX_FILLS);
+        }
+    }
+
+    // =============================================================================================
     // Rewards (the fund only; Task 15 completes it)
     // =============================================================================================
 
@@ -6028,6 +6260,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         BigDecimal bridgeFee;       // csUSDC per direction, to the fund (§11: 0.05, ≤ 1)
         BigDecimal minWithdrawal;   // csUSDC, burnForEvm minimum (§11: 5, ≥ bridgeFee + 1)
         BigDecimal swapFee;         // taker fee rate of the order book (§11: 0.1 %, ≤ 1 %)
+        BigDecimal conversionRate;  // share of a deposit's net bought as CS at mint (§5.7.1: 2 %, ≤ 10 %)
+        BigDecimal conversionMin;   // csUSDC (§11: 1)
+        BigDecimal conversionMax;   // csUSDC (§11: 20, ≤ 100)
+        BigDecimal bandDown;        // daily band below refPrice (D11: 5 %, 1-20 %)
+        BigDecimal bandUp;          // daily band above refPrice (D11: 20 %, 5-100 %)
+        BigDecimal bandMinTrade;    // csUSDC value of a qualifying fill (D17: 100, 10-10,000)
+        int bandIdleDays;           // idle days before the anti-freeze decay (D11: 3, 1-30)
 
         static Params initial() {
             Params p = new Params();
@@ -6035,6 +6274,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             p.bridgeFee = new BigDecimal("0.050000");
             p.minWithdrawal = new BigDecimal("5.000000");
             p.swapFee = new BigDecimal("0.001");
+            p.conversionRate = new BigDecimal("0.02");
+            p.conversionMin = new BigDecimal("1.000000");
+            p.conversionMax = new BigDecimal("20.000000");
+            p.bandDown = new BigDecimal(BAND_DOWN);
+            p.bandUp = new BigDecimal(BAND_UP);
+            p.bandMinTrade = new BigDecimal("100.000000");
+            p.bandIdleDays = 3;
             return p;
         }
     }
@@ -6592,6 +6838,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Digests digests = new Digests();
     private final Voters voters = new Voters();
     private final Book book = new Book();
+    private final Band band = new Band();
 
     public CsUsdcBridge() {
         super();
@@ -6602,7 +6849,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /** Start of every state-changing method: the time read once, lazy updates, the state matrix. */
     private long begin(int method) {
         long now = life.tick(getBlockchainTimeMills());
-        if (life.state == ST_NORMAL) {              // §7.6: the digest snapshot at the first call of the hour
+        if (life.state == ST_NORMAL) {
+            // Decision 30: (epoch roll, Task 15) → band roll → digest snapshot → (slot buyback, Task 15) → …
+            band.roll(now / DAY_MS, params, life.conservativePrice);
+            // §7.6: the digest snapshot at the first call of the hour
             digests.snapshot(now / HOUR_MS, ledger.totalSupply, withdrawals.next(), registry.currentNonce(),
                     mints.mintedBelow);
         }
@@ -6728,7 +6978,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return ret;
         }
         if (cmd.kind == Payable.ASK) {
-            requireMarket();
+            band.check(cmd.price, params);
             Book.admitPayee(ledger, book, initiator, null);     // an entry-less maker reserves a holder slot
             Book.Placed placed = book.ask(initiator, cs, cmd.price, now, csBook);
             payEvicted(placed);
@@ -6736,9 +6986,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
         // sell (§5.5): the unsold CS go to the seller's csClaimable, so its slot is checked before any change
         csBook.checkCredit(initiator);
-        TakeResult pre = book.previewSell(initiator, cs, cmd.price, Amt.ZERO, null, params.swapFee, MAX_FILLS);
+        BigDecimal floor = Book.clamp(band.floor(params));
+        BigDecimal ceil = Book.clamp(band.ceil(params));
+        TakeResult pre = book.previewSell(initiator, cs, cmd.price, floor, ceil, params.swapFee, MAX_FILLS);
         Book.admitPayee(ledger, book, initiator, pre.usdcGross.subtract(pre.fee));   // new seller: ≥ 1 and a slot
-        TakeResult r = book.sellIntoBids(initiator, cs, cmd.price, Amt.ZERO, null, params.swapFee, MAX_FILLS);
+        TakeResult r = book.sellIntoBids(initiator, cs, cmd.price, floor, ceil, params.swapFee, MAX_FILLS);
+        band.recordAll(r, initiator, now / DAY_MS, params);
         BigDecimal net = r.usdcGross.subtract(r.fee);
         for (Fill f : r.fills) {
             if (f.refund.signum() > 0) {
@@ -6916,13 +7169,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     // ---- Order book (§5.4, §5.9) --------------------------------------------------------------
 
-    /** Placing orders needs a reference price (§5.9: none while it is 0; Task 13 replaces it by the band). */
-    private void requireMarket() {
-        if (life.conservativePrice == null || life.conservativePrice.signum() <= 0) {
-            throw err("state", "no reference price: orders cannot be placed");
-        }
-    }
-
     /**
      * Pays the owners of the orders a placement evicted (fix round 1): an ask's CS and a closed bid's
      * filled CS to the owner's csClaimable (a slot was checked by the book), an open bid's remainder
@@ -6945,7 +7191,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /** A bid of csUsdcAmount csUSDC at price (§5.4): escrowed from the caller's balance. Returns the order id. */
     public long placeBid(BigDecimal csUsdcAmount, BigDecimal price) {
         long now = begin(M_PLACE_BID);
-        requireMarket();
+        band.check(price, params);
         BigDecimal v = Amt.usdc(csUsdcAmount);
         BigDecimal b = ledger.balance(initiator);
         if (b.compareTo(v) < 0) {
@@ -7003,7 +7249,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * Returns "bought <cs> for <spent>".
      */
     public String buy(BigDecimal maxCsUsdc, BigDecimal maxPrice) {
-        begin(M_BUY);
+        long now = begin(M_BUY);
         BigDecimal budget = Amt.usdc(maxCsUsdc);
         BigDecimal mp = Amt.price(maxPrice);
         BigDecimal b = ledger.balance(initiator);
@@ -7011,8 +7257,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             throw err("amount", "balance " + b.toPlainString() + " below " + budget.toPlainString());
         }
         csBook.checkCredit(initiator);
-        TakeResult r = book.takeAsks(initiator, budget, mp.signum() == 0 ? null : mp, Amt.ZERO, null,
-                params.swapFee, MAX_FILLS);
+        TakeResult r = book.takeAsks(initiator, budget, mp.signum() == 0 ? null : mp, Book.clamp(band.floor(params)),
+                Book.clamp(band.ceil(params)), params.swapFee, MAX_FILLS);
+        band.recordAll(r, initiator, now / DAY_MS, params);
         for (Fill f : r.fills) {
             ledger.settle(f.maker, f.usdc);
         }
@@ -7050,6 +7297,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return orders(book.list(false, Math.max(0, Math.min(count, MAX_LIST))));
     }
 
+    /**
+     * The daily band (§5.9, Decision 21): {"refPrice","floor","ceil","refDay","idleDays","lastPrice",
+     * "vwap7"}, rolled to the current day as the next call would (without changing the state);
+     * floor and ceil as the book uses them (clamped to the price range); all 0 and refDay -1 before
+     * the opening.
+     */
+    @Getter
+    public String getMarket() {
+        Band b = band.copy();
+        if (life.state == ST_NORMAL) {
+            b.roll(Math.max(getBlockchainTimeMills(), life.lastTime) / DAY_MS, params, life.conservativePrice);
+        }
+        return Json.obj().put("refPrice", b.refPrice).put("floor", Book.clamp(b.floor(params)).setScale(6))
+                .put("ceil", Book.clamp(b.ceil(params)).setScale(6)).put("refDay", b.refDay)
+                .put("idleDays", (long) b.idleDays).put("lastPrice", b.lastPrice).put("vwap7", b.vwap7()).end();
+    }
+
     /** {"id","side","owner","price","remaining","filledCs","at"} of an order (also a closed bid), or "". */
     @Getter
     public String getOrder(long id) {
@@ -7079,7 +7343,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         MintResult r = mints.approve(d, slot, mask, Registry.threshold(Long.bitCount(mask)), now,
                 attestedNextDepositId(), blockDepositLimit());
         if (r.minted != null) {
-            mintFor(r.minted);
+            mintFor(r.minted, now);
         }
         if (r.newConflict) {                // the pause starts once, when the conflict appears
             pause.mismatch(now, depositId);
@@ -7103,17 +7367,33 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return "pending".equals(r.code) ? "pending " + r.count : r.code;
     }
 
-    /** §5.7.1 without the conversion (Task 13 inserts it): amount − bridgeFee to `to`, the fee to the fund. */
-    private void mintFor(MintData d) {
+    /**
+     * The mint of §5.7.1: amount A = bridgeFee (to the fund) + the conversion (the sellers' csUSDC
+     * and the swap fee) + the rest to `to`. The conversion takes asks inside the daily band, not
+     * above maxCsPrice (0 = none), for conversionBudget(net) including the swap fee; the CS go to
+     * csClaimable[to]. A mint never fails (§5.7.1): when `to` cannot get a claim slot (full table,
+     * no entry, nothing undeliverable to displace) the conversion is skipped and the whole net is
+     * minted to `to`, as with an empty book. The ask makers are paid with Ledger.mint (exempt from
+     * the holder rule; their holder slots are reserved by the book anyway).
+     */
+    private void mintFor(MintData d, long now) {
         BigDecimal fee = params.bridgeFee.min(d.amount);
         BigDecimal net = d.amount.subtract(fee);
-        if (fee.signum() > 0) {
-            ledger.mintOutside(fee);
-            rewards.addFee(fee);
+        TakeResult r = csBook.canCredit(d.to) ? band.convert(book, params, d.to, net, d.maxCsPrice) : new TakeResult();
+        BigDecimal toFund = fee.add(r.fee);
+        if (toFund.signum() > 0) {
+            ledger.mintOutside(toFund);
+            rewards.addFee(toFund);
         }
-        if (net.signum() > 0) {
-            ledger.mint(d.to, net);
+        for (Fill f : r.fills) {
+            ledger.mint(f.maker, f.usdc);
         }
+        band.recordAll(r, d.to, now / DAY_MS, params);
+        BigDecimal rest = net.subtract(r.usdcGross).subtract(r.fee);
+        if (rest.signum() > 0) {
+            ledger.mint(d.to, rest);
+        }
+        csBook.credit(d.to, r.cs);
     }
 
     /**
@@ -7568,6 +7848,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return "pending " + c;
         }
         life.applyLink(p, now);
+        band.roll(now / DAY_MS, params, life.conservativePrice);    // the opening: ref = the conservative price
         attestations.removePeriod(K_LINK, 0L);
         Voters.openVotes(registry, now);    // applicants left Applied by Bootstrap: 14 days from now
         return "accepted";

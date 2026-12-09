@@ -130,6 +130,34 @@ final class StateBudgetTest {
         return b;
     }
 
+    /**
+     * The daily band at its bound (Task 13): the current day and 7 complete days of volumes, every
+     * BigDecimal large (qualifying fills of 10^8 CS at 999,999.999999), the last price and the
+     * reference large too.
+     */
+    static CsUsdcBridge.Band band() {
+        CsUsdcBridge.Params p = CsUsdcBridge.Params.initial();
+        CsUsdcBridge.Band b = new CsUsdcBridge.Band();
+        b.roll(T0 / CsUsdcBridge.DAY_MS - 40, p, new BigDecimal("999999.999999"));
+        for (int k = 0; k <= 40; k++) {                         // day 40: the current day
+            long day = T0 / CsUsdcBridge.DAY_MS - 40 + k;
+            for (int f = 0; f < 3; f++) {
+                CsUsdcBridge.Fill x = new CsUsdcBridge.Fill();
+                x.maker = wallet(16, f);
+                x.taker = wallet(17, f);
+                x.price = new BigDecimal("999999.999999");
+                x.cs = new BigDecimal("99999999.999999");
+                x.usdc = x.price.multiply(x.cs).setScale(6, java.math.RoundingMode.CEILING);
+                b.record(x, x.taker, day, p.bandMinTrade);
+            }
+            if (k < 40) {
+                b.roll(day + 1, p, null);
+            }
+        }
+        Check.eq(CsUsdcBridge.Band.MAX_DAYS, b.days.size());
+        return b;
+    }
+
     /** As MintsTest.testWorstCaseSerializedSize: full pending window and full records, 3 hashes each. */
     static CsUsdcBridge.Mints mints() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
@@ -391,6 +419,7 @@ final class StateBudgetTest {
                 csBook());
         parts.put(mintName, mints());
         parts.put("Rewards", new CsUsdcBridge.Rewards());
+        parts.put("Band (8 days of volumes, Task 13)", band());
         parts.put("Book (" + CsUsdcBridge.MAX_SIDE_ORDERS + " open + " + (CsUsdcBridge.MAX_BOOK_RECORDS
                 - CsUsdcBridge.MAX_SIDE_ORDERS) + " closed bids, all with filled CS)", book());
         parts.put(wdName, withdrawals());

@@ -1,6 +1,7 @@
-"""§16.1 with three founders: the first deposits and withdrawals end to end (no order book yet, so
-no conversion: a deposit mints amount − bridge fee). The contract is in Normal (normal(3)), the
-link set a conservative price of 0.02, and the vault view says userUsdc = 600, nextDepositId = 2."""
+"""§16.1 with three founders: the first deposits and withdrawals end to end (no asks in the book, so
+the conversion buys nothing and a deposit mints amount − bridge fee; with asks: test_band_conversion.py).
+The contract is in Normal (normal(3)), the link set a conservative price of 0.02, and the vault view
+says userUsdc = 600, nextDepositId = 2."""
 from decimal import Decimal
 
 import pytest

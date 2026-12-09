@@ -94,10 +94,11 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Trust: 1,024 wallets | 36,982 |
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
-| Life, Params, PauseState, Rewards | 3,638 |
-| **Total** (budget 1,638,400) | **1,528,758** |
+| Band: the current day and 7 complete days of volumes, all large (Task 13) | 2,631 |
+| Life, Params (with the band and conversion parameters of Task 13), PauseState, Rewards | 4,073 |
+| **Total** (budget 1,638,400) | **1,531,824** |
 
-A balance costs 40 bytes; 109,642 bytes are left for Tasks 13–18. The holder slots the order book
+A balance costs 40 bytes; 106,576 bytes are left for Tasks 14–18. The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
 `MAX_HOLDERS` entries is already their worst case.
 
@@ -107,9 +108,10 @@ minutes). `WITHDRAWAL_BUCKET` 256: a record stays readable in full for at least 
 withdrawals, ≈ 12 h at 500 withdrawals a day; relayers must fetch the records in time
 (`getWithdrawalsFrom`) or rebuild them from the `burnForEvm` call history of the chain.
 
-**Known risks.** (1) Only the bridge mint and `settle` create holders beyond `MAX_HOLDERS` (they
-never fail, see the holder policy); each mint costs a real deposit of at least the vault's
-`minDeposit`. The state then grows past the budget, but the cost degrades gracefully: measured
+**Known risks.** (1) Only the bridge mint creates holders beyond `MAX_HOLDERS` (it never fails, see
+the holder policy; `Ledger.settle` pays only wallets with a balance entry or a holder slot reserved by
+their open orders, so fills, refunds and the conversion's payments to ask makers stay within the
+bound); each mint costs a real deposit of at least the vault's `minDeposit`. The state then grows past the budget, but the cost degrades gracefully: measured
 ≈ 20 ms per MB per call (≈ 80 ms per call at 4 MB). (2) Holder-cap griefing: anyone can hold
 15,000 entries at 1 csUSDC each (≈ 15,000 USDC tied up, recoverable) and so block new holders by
 transfer (`limit`) until entries empty; mints still reach new holders. The allowance and
@@ -122,8 +124,10 @@ ties: lowest key) goes to the CS `dust` and makes room; with none, the crediting
 `limit` before any change, and the CS stay in their source: `withdrawBondDeposit` (the deposit),
 `cancelApplication` and `withdrawBond` (the bond); a bond-deposit eviction skips a wallet that
 cannot get a claim slot. `deliverCs` is open to anyone, so a slot can always be freed. Paths that
-must never fail (the mint conversion of Task 13, the rewards of Task 15) must deliver by an emitted
-transfer in the same call or keep the CS in their source account; they must not credit a claim.
+must never fail check first: the conversion at mint (Task 13) credits `csClaimable[to]` only when
+`to` can get a claim slot and is skipped otherwise (the whole net is minted as csUSDC, as with an
+empty book); the rewards of Task 15 must deliver by an emitted transfer in the same call or keep the
+CS in their source account.
 
 **Withdrawal proofs.** A withdrawal id is proven leaf (its claim hash) → bucket root (`DEPTH` = 8
 siblings, index id mod 256) → fold root (`FOLD_DEPTH` = 10 siblings, index bucket mod 1,024).
@@ -166,8 +170,9 @@ still do (the bond-deposit eviction compares the base58 texts).
 - The rule covers only `transfer` and `transferFrom`. The bridge mint and `Ledger.settle` (escrow
   returns and order-book fills of Tasks 12–13) are exempt from the 1-csUSDC rule and the cap (a
   refused mint would block that deposit id and the mint watermark for ever; a refused settlement
-  would trap an escrow or a fill); a new balance from them below 0.01 goes to dust. Their holders
-  count toward the cap (see the known risks above).
+  would trap an escrow or a fill); a new balance from them below 0.01 goes to dust. `settle` pays
+  only wallets with an entry or a slot reserved by the book (fix round 1 of Task 12), so it never
+  takes the holders past the cap; only the mint can (see the known risks above).
 - `transferFrom` never sweeps the owner: it refuses (`amount`) a transfer that would leave the
   owner 0 < rest < 0.01 csUSDC.
 - A new allowance needs an owner with a balance (`state`); the owner's allowances are dropped
@@ -266,14 +271,15 @@ the order shown; amounts are strings.
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 | `getAsks(count)`, `getBids(count)` | `[{"id","side","owner","price","remaining","filledCs","at"}]`: open orders best first (asks lowest price, bids highest, then id), at most `count` (≤ 100); a closed bid (remaining 0, CS to collect) is not listed |
 | `getOrder(id)` | `{"id","side":"ask\|bid","owner","price","remaining","filledCs","at"}` (`remaining` CS for an ask, csUSDC for a bid; `filledCs` 0 for an ask), also a closed bid, or `""` |
+| `getMarket()` | `{"refPrice","floor","ceil","refDay","idleDays","lastPrice","vwap7"}`: the daily band rolled to the current UTC day as the next call would (without changing the state); `floor`/`ceil` as the book uses them (clamped to [0, 10⁶]); `refDay` the UTC day index the reference applies to (-1 and all prices 0 before the link); `idleDays` consecutive days without a qualifying fill; `lastPrice` the last fill; `vwap7` the VWAP of all fills of the 7 complete days before `refDay` (0 without volume) |
 
 ## Order book (Task 12; §5.4, §5.5, §5.9)
 
 - `payable` `ask|<price>` (≥ 10 CS; returns `ask <id>`), `placeBid(csUsdcAmount, price)` (≥ 0.10 csUSDC,
   escrowed from the balance, must buy ≥ 0.000001 CS and ≤ 10¹² CS; returns the id), `buy(maxCsUsdc,
   maxPrice)` (`maxPrice` 0 = no limit; returns `bought <cs> for <spent>`), `payable` `sell|<minPrice>`
-  (0 = any; returns `sold <cs> for <net>`): Normal only, not paused (§5.12). Placing needs the
-  conservative price > 0 (`state`; Task 13 replaces it by the band). `cancelAsk(id)`, `cancelBid(id)`,
+  (0 = any; returns `sold <cs> for <net>`): Normal only, not paused (§5.12). An order price must lie
+  in the daily band (`limit`; below). `cancelAsk(id)`, `cancelBid(id)`,
   `claimOrder(id)`: every state, the owner only (`state`).
 - Limits (fix round 1): `MAX_SIDE_ORDERS` 1,000 **open** asks and 1,000 **open** bids (bids with
   csUSDC left), so `MAX_ORDERS` 2,000 open orders in all and a full side never blocks the other;
@@ -297,10 +303,15 @@ the order shown; amounts are strings.
   (`amount`; computed by a preview of the matching before any change). Fills, bid refunds and
   cancels then never take the holders past `MAX_HOLDERS`; only the bridge mint can (known risk 1).
 - **Residual griefing.** Far-from-market orders no longer block the book (a better order evicts
-  them), but 2,000 open orders at competitive prices (after Task 13: inside the daily band) still fill
+  them), but 2,000 open orders at competitive prices (inside the daily band) still fill
   a side (1,000 orders) for whoever does not beat their price; the other side stays open (per-side
   caps). An evicted ask needs a free claim slot, so filling the claim table (1,024 claims of at
-  least 0.001 CS, freed by anyone's `deliverCs`) makes asks non-evictable meanwhile. Reserved holder
+  least 0.001 CS, freed by anyone's `deliverCs`) makes asks non-evictable meanwhile. **Both sides
+  freeze** when the records are at `MAX_BOOK_RECORDS` and the claim table is full with no claim
+  below 0.001 CS and no closed-bid owner holding a claim entry: no closed bid can be evicted, so
+  every new ask and bid is refused (`limit`) until anyone's `deliverCs` frees a slot (cancels,
+  `claimOrder` of owners with a slot, fills and the conversion still work). The claim table is
+  scanned once per placement (Task 13), not once per closed bid. Reserved holder
   slots: entry-less makers' asks (≥ 10 CS each, 20 per wallet) can hold holder slots and so stop
   transfers to new holders, like holder griefing (known risk 2) but paid in escrowed CS.
 - Matching (§5.9): asks by price ascending then id, bids by price descending then id. A buyer pays
@@ -321,8 +332,44 @@ the order shown; amounts are strings.
 - **Taker CS**: the CS bought by `buy` and the unsold CS of `sell` go to the caller's `csClaimable`;
   the caller's slot is checked before any change (`limit`; a `sell` then throws and the node returns
   the CS). `cancelAsk` checks the slot the same way.
-- Self-fills (taker = maker) are allowed; each `Fill` carries `self` so Task 13 can exclude them from
-  qualifying fills (D17).
+- Self-fills (taker = maker) are allowed; each `Fill` carries `self`, and they never count as
+  qualifying fills for the band (D17).
+
+## Daily price band and conversion at mint (Task 13; §5.7.1, §5.9, D1, D11, D17)
+
+- **Band.** Every ask and bid price lies in `[floor, ceil]`, `floor = ceil6(refPrice × (1 − bandDown))`,
+  `ceil = floor6(refPrice × (1 + bandUp))` (5 % / 20 %; `limit` outside, `state` while `refPrice` is 0,
+  i.e. before the link). Every match (buy, sell, the conversion, the buyback of Task 15) starts at
+  the first order inside the band and stops at its edge (band values clamped to [0, 10⁶]), so orders
+  left outside a new band stay in the book unfilled (parked) and can be cancelled as usual.
+- **Reference.** The link opens the band at the conservative price. At the first call of each UTC
+  day (Decision 30: before the digest snapshot) `refPrice` becomes the VWAP of the previous day's
+  **qualifying fills** (value `usdc` ≥ `bandMinTrade` = 100 csUSDC and taker ≠ maker, D17), rounded
+  down to 6 decimals, and `idleDays` returns to 0. A day without a qualifying fill keeps the
+  reference; after `bandIdleDays` (3) such days in a row it falls by `bandDown` for each further
+  idle day (anti-freeze), rounded down, never below 0.000001 (a reference of 0 would close the
+  market for ever: no fill could reset it). The roll is bounded and never throws: a regressing
+  block time counts as the same day, a gap takes at most 60 daily steps and the remaining idle days
+  as one power (`MathContext.DECIMAL128`, then rounded down: within a few ticks of daily steps).
+  `days` keeps the volumes of the current day and the 7 complete days before it (≤ 8 entries) for
+  `vwap7`.
+- **Conversion at mint** (§5.7.1). `budget = floor6(min(conversionRate × net, conversionMax))`, raised
+  to `conversionMin` when below it and `net ≥ 10 × conversionMin`; smaller deposits keep the rate
+  alone (M3): 2 %, 1, 20 csUSDC. The mint takes asks for `to` inside the band, not above `maxCsPrice`
+  (0 = none, D1), spending at most the budget including the swap fee (closed-form fills, ≤ 50). The
+  bridge fee and the swap fee go to the fund, the ask makers' csUSDC to their balances (minted;
+  their holder slots are reserved by the book), the CS to `csClaimable[to]`, the rest of the net to
+  `to`. Example (§16.1): asks at 0.020, a deposit of 100 → 99.850100 CS, 1.997002 to the seller,
+  0.001998 fee, 97.951000 to the user; 500 → 499.450500 CS, 9.989010, 0.009990, 489.951000.
+- **A mint never fails** (§5.7.1, ruling a): with an empty book, no ask inside the band or under
+  `maxCsPrice`, or when `to` cannot get a claim slot (full table, no entry of its own, no claim below
+  0.001 CS to displace), the conversion buys nothing and the whole net is minted as csUSDC. A fill of
+  the conversion counts in the band like any other (it qualifies only at ≥ 100 csUSDC, so in
+  practice never: the budget is at most `conversionMax`).
+- **Parameters** (`Params`; governance in Task 16): `conversionRate` 0.02, `conversionMin` 1,
+  `conversionMax` 20, `bandDown` 0.05, `bandUp` 0.20, `bandMinTrade` 100, `bandIdleDays` 3. The initial
+  `bandDown`/`bandUp` are the String constants `BAND_DOWN`/`BAND_UP`, so `test_book.py` runs the book
+  tests on a variant with a band wide enough for their prices.
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
 

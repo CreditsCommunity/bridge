@@ -1,7 +1,12 @@
 """The CS/csUSDC order book (Task 12; §5.4 order book, §5.5 ask/sell, §5.9, §8.3, §10 I4/I5).
 
 The contract is in Normal with three founders (normal(3)); csUSDC reach the users through the mint
-(two approvals of three), as in test_bridge_flow.py. The swap fee is 0.1 %."""
+(two approvals of three), as in test_bridge_flow.py. The swap fee is 0.1 %.
+
+These tests exercise the book itself, at prices far from the conservative price 0.02, so they run
+on a variant whose daily band (Task 13) admits every price from 0.000001 to about 20
+(BAND_DOWN 0.99999, BAND_UP 1000; the real band is tested in test_band_conversion.py). The mints
+happen before any ask, so the conversion at mint buys nothing and the whole net is minted."""
 from decimal import Decimal
 
 import pytest
@@ -10,12 +15,12 @@ import bridge as bm
 from bridge import D, I, L, S, attest_vault, b58, key, normal
 
 
+WIDE = {"BAND_DOWN": "0.99999", "BAND_UP": "1000"}
+
+
 @pytest.fixture
-def bridge(ex, bytecode, recorder, clock, executor):
-    b = bm.deploy(ex, recorder, bytecode, executor=executor)
-    b.rels = normal(b, clock, 3)
-    attest_vault(b, b.rels, user_usdc="10000", next_deposit=10)
-    return b
+def bridge(deploy_variant, clock):
+    return variant_normal(deploy_variant, clock, {})
 
 
 @pytest.fixture
@@ -176,9 +181,7 @@ def test_full_claim_table_never_blocks_a_maker(deploy_variant, clock, alice, car
     """Ruling b/c with MAX_CLAIMABLE = 2: a taker needs a claim slot of its own (checked first,
     `limit`, CS refunded); the CS filled into a bid stay on the bid, so a full table never blocks a
     seller with a slot, and the maker collects them once a slot is free."""
-    t = deploy_variant({"MAX_CLAIMABLE": "2L"})
-    t.rels = normal(t, clock, 3)
-    attest_vault(t, t.rels, user_usdc="10000", next_deposit=10)
+    t = variant_normal(deploy_variant, clock, {"MAX_CLAIMABLE": "2L"})
     erin = key("erin")
     mint(t, 0, alice, "20.05")
     mint(t, 1, carol, "20.05")
@@ -265,7 +268,7 @@ def test_invariants_after_trades(bridge, clock, alice, bob, carol, dave):
 
 
 def variant_normal(deploy_variant, clock, constants):
-    t = deploy_variant(constants)
+    t = deploy_variant({**WIDE, **constants})
     t.rels = normal(t, clock, 3)
     attest_vault(t, t.rels, user_usdc="10000", next_deposit=10)
     return t

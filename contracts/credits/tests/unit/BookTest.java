@@ -478,6 +478,41 @@ final class BookTest {
         Check.eq(1L, b.get(1L).id);                                      // 43/0's closed bids stay
     }
 
+    /**
+     * Task 13 ruling e: at the record bound with a full claim table (no free slot, nothing
+     * undeliverable) and no closed-bid owner holding a claim entry, both sides refuse new orders
+     * (`limit`, the documented freeze until anyone's deliverCs frees a slot); the claim table is
+     * scanned once per placement, not once per closed bid.
+     */
+    static void testBothSidesFreezeAtRecordBoundWithFullClaims() {
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        int closedN = CsUsdcBridge.MAX_BOOK_RECORDS - CsUsdcBridge.MAX_SIDE_ORDERS;
+        for (int i = 0; i < closedN; i++) {
+            if (b.openBids() >= CsUsdcBridge.MAX_SIDE_ORDERS) {
+                b.sellIntoBids(ALICE, d("10000000"), ZERO, ZERO, null, FEE, 2000);
+            }
+            b.placeBid(Keys.wallet(47, i / 20), d("0.1"), d("0.01"), T0);
+        }
+        b.sellIntoBids(ALICE, d("10000000"), ZERO, ZERO, null, FEE, 2000);
+        Check.eq(0, b.openBids());
+        for (int i = 0; i < CsUsdcBridge.MAX_SIDE_ORDERS; i++) {
+            b.placeAsk(Keys.wallet(48, i / 20), d("10"), d("0.1"), T0);
+        }
+        Check.eq(CsUsdcBridge.MAX_BOOK_RECORDS, b.records());
+        CsUsdcBridge.CsBook claims = new CsUsdcBridge.CsBook();
+        for (int i = 0; i < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            claims.credit(Keys.wallet(49, i), d("1"));
+        }
+        long t = System.nanoTime();
+        Check.throwsPrefix("limit", () -> b.bid(DAVE, d("0.1"), d("0.01"), T0, claims));
+        Check.throwsPrefix("limit", () -> b.ask(DAVE, d("10"), d("0.01"), T0, claims));
+        System.out.println("    makeRoom at the record bound, full claim table: " + (System.nanoTime() - t) / 1000
+                + " us for two refused placements");
+        claims.takeForDelivery(Keys.wallet(49, 0));                     // a slot frees: the oldest closed bid goes
+        CsUsdcBridge.Book.Placed p = b.bid(DAVE, d("0.1"), d("0.01"), T0, claims);
+        Check.eq(1L, p.evictedClosed.id);
+    }
+
     /** Fix round 1 item 3: band edges outside [0, MAX_PRICE] are clamped, not refused. */
     static void testBandClampedToPriceRange() {
         CsUsdcBridge.Book b = new CsUsdcBridge.Book();

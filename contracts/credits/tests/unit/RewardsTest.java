@@ -67,7 +67,7 @@ final class RewardsTest {
         int calls = 0;
         do {
             calls++;
-            Check.isTrue(r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs, P) <= CsUsdcBridge.Rewards.MAX_ALLOCATIONS,
+            Check.isTrue(r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs) <= CsUsdcBridge.Rewards.MAX_ALLOCATIONS,
                     "at most 100 allocations per call");
         } while (r.closePending() && calls < 1000);
         return calls;
@@ -295,7 +295,9 @@ final class RewardsTest {
         CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
         int calls = closeAll(r, cs);
         int allocations = n * (1 + m);
-        Check.eq((allocations + 99) / 100, calls);
+        int perCall = CsUsdcBridge.Rewards.MAX_ALLOCATIONS / (1 + m);     // a relayer is allocated in one piece
+        Check.eq((n + perCall - 1) / perCall, calls);
+        Check.isTrue(allocations > 0, "allocations");
         Check.isTrue(calls > 1, "several calls");
         BigDecimal sum = cs.sumClaimable();
         Check.eq("6400.000000", s(sum.add(r.csHeld())));
@@ -311,7 +313,7 @@ final class RewardsTest {
         r.csBought = d("9.000000");
         r.roll(T0 + EPOCH, reg);
         CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
-        Check.eq(1, r.close(1, cs, P));                         // one allocation: relayer 0 gets 3
+        Check.eq(1, r.close(1, cs));                         // one allocation: relayer 0 gets 3
         Check.eq("3.000000", s(claim(cs, ret(0))));
         Check.isTrue(r.closePending(), "two relayers left");
         // epoch 1: relayer 2 does nothing (0 %), the others everything; 3 CS bought
@@ -328,7 +330,7 @@ final class RewardsTest {
         Check.eq("0.000000", s(r.csHeld()));
     }
 
-    /** Ruling b: a reward that cannot be credited (full claim table) stays in a pot and is retried. */
+    /** Ruling b, fix round 1: a part no claim slot takes is owed to its wallet, never redistributed. */
     static void testFullClaimTableKeepsPot() {
         CsUsdcBridge.Registry reg = world(2);
         CsUsdcBridge.Rewards r = started(reg);
@@ -338,63 +340,185 @@ final class RewardsTest {
         r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(payee + ":1"));
         r.roll(T0 + EPOCH, reg);
         CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        fill(cs);
+        closeAll(r, cs);                                        // never throws
+        Check.isTrue(!r.closePending(), "the close ends");
+        Check.eq("4.000000", s(r.csHeld()));                   // 0.4 + 1.6 + 2 owed
+        Check.eq("0.000000", s(r.carry));                       // nothing redistributed
+        Check.eq(3, r.owedCount());
+        Check.eq("1.600000", s(r.owedOf(payee)));
+        cs.takeForDelivery(Keys.wallet(60, 0));
+        cs.takeForDelivery(Keys.wallet(60, 1));
+        Check.eq(3, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));      // 3 retried, 2 credited
+        Check.eq(1, r.owedCount());
+        Check.eq("4.000000", s(claim(cs, ret(0)).add(claim(cs, ret(1))).add(claim(cs, payee)).add(r.csHeld())));
+        cs.takeForDelivery(Keys.wallet(60, 2));
+        r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs);
+        Check.eq(0, r.owedCount());
+        Check.eq("0.400000", s(claim(cs, ret(0))));
+        Check.eq("1.600000", s(claim(cs, payee)));
+        Check.eq("2.000000", s(claim(cs, ret(1))));
+        Check.eq("0.000000", s(r.csHeld()));
+    }
+
+    /** MAX_CLAIMABLE claims of 1 CS (none displaceable). */
+    static void fill(CsUsdcBridge.CsBook cs) {
         for (int i = 0; i < CsUsdcBridge.MAX_CLAIMABLE; i++) {
             cs.credit(Keys.wallet(60, i), d("1"));
         }
-        closeAll(r, cs);                                        // never throws
-        Check.isTrue(!r.closePending(), "the close ends");
-        Check.eq("4.000000", s(r.csHeld()));                   // 2 + 0.4 in pots, 1.6 of the payee carried
-        Check.eq("1.600000", s(r.carry));
-        Check.eq(2, r.potCount());
-        cs.takeForDelivery(Keys.wallet(60, 0));
-        cs.takeForDelivery(Keys.wallet(60, 1));
-        Check.eq(2, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs, P));   // the pots retried
-        Check.eq("0.400000", s(claim(cs, ret(0))));
-        Check.eq("2.000000", s(claim(cs, ret(1))));
-        Check.eq(0, r.potCount());
-        Check.eq("1.600000", s(r.csHeld()));
+    }
+
+    /**
+     * Fix round 1: with the claim table full and the owed table full, the close stops before the
+     * next relayer ("more") and resumes once claims are delivered; a payee list for the new epoch
+     * first settles that relayer (or is refused); the next roll merges only unallocated shares.
+     */
+    static void testOwedFullStopsClose() {
+        int n = 20;
+        int m = CsUsdcBridge.Rewards.MAX_PAYEES;
+        CsUsdcBridge.Registry reg = world(n);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        for (int i = 0; i < n; i++) {
+            StringBuilder sb = new StringBuilder();
+            for (int j = 0; j < m; j++) {
+                sb.append(sb.length() == 0 ? "" : ",").append(Keys.wallet(70 + i, j)).append(':').append(100 - j);
+            }
+            r.acceptPayees(i, 0L, CsUsdcBridge.Rewards.parsePayees(sb.toString()));
+        }
+        r.csBought = d("200.000000");
+        r.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        fill(cs);
+        // each relayer needs 17 owed entries: 15 relayers fit 255 of 256, the 16th does not
+        r.close(1000, cs);
+        Check.isTrue(r.closePending(), "stopped: the owed table cannot take the next relayer");
+        Check.eq(15 * (m + 1), r.owedCount());
+        Check.eq(-1L, (long) r.closing.open(14));
+        Check.eq(15, r.closing.nextOpen());
+        Check.eq("200.000000", s(r.csHeld()));
+        Check.eq("0.000000", s(r.carry));
+        // a list for epoch 1 of relayer 15 (still to pay with its epoch-0 list): refused for now
+        Check.isTrue(!r.settleBeforeList(15L, cs), "cannot settle relayer 15 yet");
+        Check.isTrue(r.settleBeforeList(3L, cs), "relayer 3 is paid already");
+        // claims delivered: the owed parts are retried, then the close goes on
+        for (int i = 0; i < 400; i++) {
+            cs.takeForDelivery(Keys.wallet(60, i));
+        }
+        Check.isTrue(r.settleBeforeList(15L, cs), "relayer 15 settled before its new list");
+        Check.eq(-1L, (long) r.closing.open(15));
+        closeAll(r, cs);
+        Check.isTrue(!r.closePending(), "done");
+        Check.eq("200.000000", s(cs.sumClaimable().subtract(d(String.valueOf(CsUsdcBridge.MAX_CLAIMABLE - 400)))
+                .add(r.csHeld())));
+        // the next roll merges only the shares not allocated (none here) and the rounding
+        Check.isTrue(r.owedCount() > 0 || r.csHeld().signum() == 0, "owed parts stay owed");
+    }
+
+    /** Fix round 1: a close opened with ownerShare 0.2 keeps it when Params change mid-close. */
+    static void testOwnerShareSnapshot() {
+        CsUsdcBridge.Registry reg = world(2);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        CsUsdcBridge.Params p = CsUsdcBridge.Params.initial();
+        String payee = Keys.wallet(41, 0);
+        r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(payee + ":1"));
+        r.acceptPayees(1L, 0L, CsUsdcBridge.Rewards.parsePayees(payee + ":1"));
+        r.csBought = d("10.000000");
+        r.roll(T0 + EPOCH, reg, p);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        Check.eq(2, r.close(2, cs));                            // relayer 0: 1 + 4
+        p.ownerShare = d("0.50");                               // a governance change mid-close
+        closeAll(r, cs);
+        Check.eq("1.000000", s(claim(cs, ret(0))));
+        Check.eq("1.000000", s(claim(cs, ret(1))));             // still 20 %
+        Check.eq("8.000000", s(claim(cs, payee)));
+        Check.eq("0.000000", s(r.csHeld()));
     }
 
     // ---- participation -------------------------------------------------------------------------
 
     /** §8.6, Decision 17: below 50 % over the current and the previous epoch → Inactive (participation). */
     static void testInactivityBelow50Over14Days() {
-        CsUsdcBridge.Registry reg = world(3);
+        CsUsdcBridge.Registry reg = world(5);
         CsUsdcBridge.Rewards r = started(reg);
         // epoch 0: relayer 2 does 4 of 10, the others all
         for (int h = 0; h < 10; h++) {
             r.expectHour(reg.activeMask());
-            r.countDone(0);
-            r.countDone(1);
-            if (h < 4) {
-                r.countDone(2);
+            for (int s = 0; s < 5; s++) {
+                if (s != 2 || h < 4) {
+                    r.countDone(s);
+                }
             }
         }
         r.roll(T0 + EPOCH, reg);
         CsUsdcBridge.Relayer x = reg.byId(2);
-        Check.eq(CsUsdcBridge.IR_PARTICIPATION, x.inactiveReasons & CsUsdcBridge.IR_PARTICIPATION);
+        Check.eq(CsUsdcBridge.IR_PARTICIPATION, x.inactiveReasons);
         Check.eq(1L << 2, r.touched);
         Check.eq(0, reg.byId(0).inactiveReasons);
         Check.isTrue(StatusTest.update(reg, x, T0 + EPOCH), "status changed");
         Check.eq(CsUsdcBridge.RS_INACTIVE, x.status);
-        // epoch 1: relayer 1 does 2 of 10 (6 % ... over 14 days 12 of 20 = 60 %: still Active)
+        Check.eq(1L << 2, reg.participationOnlyMask());
+        // epoch 1: relayer 1 does 2 of 10 (over 14 days 12 of 20 = 60 %: still Active); relayer 2,
+        // Inactive, has its digests expected and submits none
         for (int h = 0; h < 10; h++) {
-            r.expectHour(reg.activeMask());
+            r.expectHour(reg.activeMask() | reg.participationOnlyMask());
             r.countDone(0);
+            r.countDone(3);
+            r.countDone(4);
             if (h < 2) {
                 r.countDone(1);
             }
         }
         r.roll(T0 + 2 * EPOCH, reg);
         Check.eq(0, reg.byId(1).inactiveReasons);
-        // relayer 2 (Inactive, nothing expected for epoch 1) still below over 14 days: 4 of 10
-        Check.eq(CsUsdcBridge.IR_PARTICIPATION, x.inactiveReasons);
-        // epoch 2: nothing expected of relayer 2 for two epochs: the flag clears
+        Check.eq(CsUsdcBridge.IR_PARTICIPATION, x.inactiveReasons);     // 4 of 20
+        // epoch 2: still nothing from relayer 2: no self-clearing (fix round 1)
+        for (int h = 0; h < 10; h++) {
+            r.expectHour(reg.activeMask() | reg.participationOnlyMask());
+        }
         r.roll(T0 + 3 * EPOCH, reg);
+        Check.eq(CsUsdcBridge.IR_PARTICIPATION, x.inactiveReasons);
+        // epoch 3: relayer 2 submits its digests again: measured recovery clears the flag at the
+        // next roll (10 of 20 over the two epochs = 50 %, not below)
+        for (int h = 0; h < 10; h++) {
+            r.expectHour(reg.activeMask() | reg.participationOnlyMask());
+            r.countDone(2);
+        }
+        r.roll(T0 + 4 * EPOCH, reg);
         Check.eq(0, x.inactiveReasons);
-        Check.isTrue(StatusTest.update(reg, x, T0 + 3 * EPOCH), "back to Active");
+        Check.isTrue(StatusTest.update(reg, x, T0 + 4 * EPOCH), "back to Active");
         Check.eq(CsUsdcBridge.RS_ACTIVE, x.status);
-        Check.eq(T0 + 3 * EPOCH, x.activeSince);
+        Check.eq(T0 + 4 * EPOCH, x.activeSince);
+        // and it gets no share for epoch 3: not Active for the whole epoch
+        Check.isTrue(r.closing == null || r.closing.open(2L) < 0, "not eligible");
+    }
+
+    /** Fix round 1: participation flags never take the Active relayers below max(3, T of the set). */
+    static void testParticipationFloor() {
+        CsUsdcBridge.Registry reg = world(3);
+        CsUsdcBridge.Rewards r = started(reg);
+        r.expectHour(reg.activeMask());                         // nobody did anything
+        r.roll(T0 + EPOCH, reg);
+        for (int i = 0; i < 3; i++) {
+            Check.eq(0, reg.byId(i).inactiveReasons);           // a fleet-wide stop keeps 3 Active
+        }
+        CsUsdcBridge.Registry big = world(7);
+        Check.isTrue(big.recordSignerSet(T0) != null, "a set of 7: T = 4");
+        CsUsdcBridge.Rewards q = started(big);
+        for (int h = 0; h < 10; h++) {
+            q.expectHour(big.activeMask());
+            for (int s = 0; s < 7; s++) {
+                if (h < s) {
+                    q.countDone(s);                             // relayer s did s of 10
+                }
+            }
+        }
+        q.roll(T0 + EPOCH, big);
+        // low: slots 0-4 (0 %-40 %); max(3, T 4) = 4 must stay: the 3 lowest are flagged
+        for (int s = 0; s < 7; s++) {
+            Check.eq(s < 3 ? CsUsdcBridge.IR_PARTICIPATION : 0, big.byId(s).inactiveReasons);
+        }
     }
 
     /** Ruling c, Decision 17: conditions and reports once per slot and day; divergences lower done. */

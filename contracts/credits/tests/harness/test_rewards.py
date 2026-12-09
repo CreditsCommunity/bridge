@@ -10,7 +10,7 @@ from decimal import Decimal, ROUND_DOWN
 import pytest
 
 import bridge as bm
-from bridge import D, L, S, attest, attest_vault, b58, key, normal, participate
+from bridge import D, I, L, S, attest, attest_vault, b58, key, normal, participate
 
 HOUR = bm.HOUR_MS
 DAY = 24 * HOUR
@@ -252,29 +252,68 @@ def test_close_epoch_rewards_161(bridge, clock, alice, bob, carol):
     bridge.fails(bridge.rels[0].node, "attest", L(1), S("payees"), S(payload), S("v1"), prefix="time")
 
 
-def test_payees_wait_for_close_and_inactivity(bridge, clock, alice, bob, carol):
-    """A payee list is refused while the previous close is open (state); a relayer that did nothing
-    expected of it for 14 days is Inactive for participation (§8.6) and gets no share."""
-    fund_scenario_161(bridge, alice, bob, carol)
+def test_payees_during_open_close_and_inactivity(ex, bytecode, recorder, clock, executor, alice, bob, carol):
+    """Four founders (the floor max(3, T) lets one be flagged): R4 stops taking part and is
+    Inactive for participation at the next roll (§8.6) and gets no share; a payee list for the new
+    epoch is accepted while the previous close is still open (fix round 1)."""
+    bridge = bm.deploy(ex, recorder, bytecode, executor=executor)
+    bridge.rels = normal(bridge, clock, 4)
+    attest_vault(bridge, bridge.rels, user_usdc="10000", next_deposit=20)
+    assert bridge.pay(bob, "50000", "ask|0.020")["ret"] == "ask 1"
+    for dep, who in ((0, alice), (1, carol)):
+        tx = "0x" + f"{dep:064x}"
+        for rel in bridge.rels:
+            bridge.ok(rel.node, "approveMint", L(dep), S(b58(who)), D("100"), D("0"), S(tx), S("v1"))
     participate(bridge, clock)
     to_epoch(bridge, clock, 1)
-    participate(bridge, clock, bridge.rels[:2])                 # R3 stops taking part
-    for _ in range(4):                                          # R3: 0 of at least 7 in epoch 1, 5 of 5 in epoch 0
+    active = bridge.rels[:3]
+    participate(bridge, clock, active)                          # R4 stops taking part
+    low_ask(bridge)                                             # the idle band left Bob's 0.020 above it
+    for _ in range(4):                                          # R4: 0 of at least 7 in epoch 1
         clock.advance(hours=1)
-        participate(bridge, clock, bridge.rels[:2])
+        participate(bridge, clock, active)
     to_epoch(bridge, clock, 2)
-    bridge.ok(alice, "updateStatus", L(bridge.rels[2].id))
-    r3 = bridge.getj("getRelayer", L(bridge.rels[2].id))
-    assert r3["status"] == "Inactive" and r3["inactiveReasons"] == 1   # participation (IR 1)
-    assert r3["inactiveSince"] == clock.now
+    r4 = bridge.rels[3]
+    bridge.ok(alice, "updateStatus", L(r4.id))
+    rec = bridge.getj("getRelayer", L(r4.id))
+    assert rec["status"] == "Inactive" and rec["inactiveReasons"] == 1   # participation (IR 1)
+    assert rec["inactiveSince"] == clock.now
     e = epoch(bridge)
-    assert e["closing"] is not None and len(e["closing"]["eligible"]) == 2
+    assert e["closing"] is not None and len(e["closing"]["eligible"]) == 3
+    assert e["closing"]["ownerShare"] == "0.20"
     payload = f"{bridge.rels[0].id}|{b58(key('payee1'))}:3"
-    bridge.fails(bridge.rels[0].node, "attest", L(2), S("payees"), S(payload), S("v1"), prefix="state")
+    assert attest(bridge, bridge.rels[0], 2, "payees", payload) == "pending 1"   # while the close is open
+    assert attest(bridge, bridge.rels[1], 2, "payees", payload) == "accepted"
     assert bridge.ok(alice, "closeEpoch") == "done"
     share = Decimal(e["closing"]["share"])
-    assert claimable(bridge, bridge.rels[0].csreturn) == share
-    assert claimable(bridge, bridge.rels[1].csreturn) == share
-    assert claimable(bridge, bridge.rels[2].csreturn) == 0
-    assert attest(bridge, bridge.rels[0], 2, "payees", payload) == "pending 1"
+    for rel in active:
+        assert claimable(bridge, rel.csreturn) == share
+    assert claimable(bridge, r4.csreturn) == 0
+    # R4 is measured: its digests count toward recovery (never toward rewards)
+    clock.advance(hours=1)
+    bridge.ok(r4.node, "submitDigest", L(clock.now // HOUR), S(bm.PARTICIPATION_DIGEST), S("v1"))
+    # expected: the hour of the roll (already Inactive then) and this one
+    assert bridge.getj("getRelayer", L(r4.id))["participation"] == {"done": 1, "expected": 2}
+    bridge.accounts()
+
+
+def test_trade_claims_need_one_cs(bridge, clock, alice, bob, carol):
+    """Fix round 1: a NEW CS claim created by a trade (buy, sell remainder, cancelAsk) needs ≥ 1 CS
+    (`amount`; a payable sell is refunded); adding to an existing claim is not limited."""
+    mint_all(bridge, 0, alice, "100")                           # empty book: no conversion
+    dave = key("dave2")
+    bridge.ok(alice, "transfer", S(b58(dave)), D("20"))
+    assert bridge.pay(carol, "10", "ask|0.019")["ret"] == "ask 1"
+    bridge.fails(dave, "buy", D("0.009510"), D("0"), prefix="amount")   # 0.5 CS, Dave has no claim
+    assert bridge.ok(dave, "buy", D("0.180681"), D("0")) == "bought 9.500000 for 0.180681"
+    left = Decimal(bridge.getj("getOrder", L(1))["remaining"])
+    assert left == Decimal("0.5")
+    bridge.fails(carol, "cancelAsk", L(1), prefix="amount")     # Carol has no claim: 0.5 CS cannot open one
+    assert bridge.ok(dave, "buy", D("0.009510"), D("0")) == "bought 0.500000 for 0.009510"   # existing claim
+    # a sell whose unsold remainder (< 1 CS) would open a claim: refused, the CS go back
+    bridge.ok(alice, "placeBid", D("0.10"), D("0.02"))         # buys 5 CS
+    r = bridge.pay(carol, "5.5", "sell|0")
+    assert not r["ok"] and bm.error_message(r["error"]).startswith("amount: a new CS claim"), r
+    assert bridge.pay(carol, "6", "sell|0")["ok"]                # 1 CS unsold: allowed
+    assert claimable(bridge, carol) == 1
     bridge.accounts()

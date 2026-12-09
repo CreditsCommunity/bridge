@@ -5,9 +5,9 @@ import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IUsdcVault} from "../interfaces/IUsdcVault.sol";
 import {SignerSet} from "./VaultTypes.sol";
 
-/// @notice Signature checks and signer-set validation of `UsdcVault`, kept out of the vault to stay under the EIP-170
+/// @notice Signature checks, signer-set validation and application of `UsdcVault`, kept out of the vault to stay under the EIP-170
 ///         size limit. External functions, linked at deploy and reached by DELEGATECALL from the vault only: the
-///         code is fixed like the vault's, holds no state and reads only the mappings the vault passes in.
+///         code is fixed like the vault's, holds no state and touches only the storage the vault passes in.
 library VaultSigLib {
     /// @dev Checks 65-byte low-s signatures over `digest`: at least `required`, at most `signerCount`, strictly
     ///      ascending recovered signers, all in the current set. Returns how many are whitelisted and how many are
@@ -75,6 +75,61 @@ library VaultSigLib {
             }
             if (!found) revert IUsdcVault.FounderNotInSet(cand);
         }
+    }
+
+    /// @dev Replaces the signer set with `s`, already validated and signed (spec 6.3 `updateSigners`): unbinds every
+    ///      old key and node wallet (marking `removedAt`), binds the new ones (clearing `removedAt` of a re-added node
+    ///      wallet), adds `foundersToAdd` not yet founders, and emits `SignersUpdated`. Returns the founders in the new
+    ///      set.
+    function applySet(
+        SignerSet calldata s,
+        address[] storage signers,
+        address[] storage founders,
+        mapping(address => bool) storage isSigner,
+        mapping(address => bool) storage isFounder,
+        mapping(address => bytes32) storage nodeWalletOf,
+        mapping(bytes32 => address) storage signerOf,
+        mapping(bytes32 => address) storage evmWalletOf,
+        mapping(bytes32 => uint64) storage removedAt,
+        mapping(address => bytes32) storage nodeWalletOfEvmWallet
+    ) external returns (uint256 founderCount) {
+        uint64 nowTs = uint64(block.timestamp);
+        uint256 oldLen = signers.length;
+        for (uint256 i = 0; i < oldLen; i++) {
+            address old = signers[i];
+            bytes32 nw = nodeWalletOf[old];
+            isSigner[old] = false;
+            signerOf[nw] = address(0);
+            delete nodeWalletOfEvmWallet[evmWalletOf[nw]];
+            evmWalletOf[nw] = address(0);
+            removedAt[nw] = nowTs;
+        }
+        // `delete` cannot take a storage pointer: popping clears the same slots
+        for (uint256 i = 0; i < oldLen; i++) {
+            signers.pop();
+        }
+        uint256 n = s.signers.length;
+        for (uint256 i = 0; i < n; i++) {
+            address key = s.signers[i];
+            bytes32 nw = s.nodeWallets[i];
+            nodeWalletOf[key] = nw;
+            signerOf[nw] = key;
+            evmWalletOf[nw] = s.evmWallets[i];
+            nodeWalletOfEvmWallet[s.evmWallets[i]] = nw;
+            removedAt[nw] = 0;
+            isSigner[key] = true;
+            signers.push(key);
+            if (isFounder[key]) founderCount++;
+        }
+        for (uint256 i = 0; i < s.foundersToAdd.length; i++) {
+            address cand = s.foundersToAdd[i];
+            if (!isFounder[cand]) {
+                isFounder[cand] = true;
+                founders.push(cand);
+                founderCount++;
+            }
+        }
+        emit IUsdcVault.SignersUpdated(s.nonce, s.signers);
     }
 
     function _tryRecover(bytes32 digest, bytes calldata sig) private pure returns (address signer, bool ok) {

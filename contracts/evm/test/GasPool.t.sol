@@ -289,32 +289,35 @@ contract GasPoolTest is VaultTestBase {
         bytes memory data = _sameSetData();
         uint256 snap = vm.snapshotState();
 
-        _register(1, address(rev));
+        // The burning receiver runs first: a call measured after `vm.revertToState` can pay a few hundred gas of
+        // cold/warm accounting the first did not (seen once the signer-set code moved into VaultSigLib), which would
+        // blur the stipend bound below.
+        _register(1, address(burn));
         vm.recordLogs();
         uint256 g0 = gasleft();
-        _exec(address(rev), data);
-        uint256 gasRev = g0 - gasleft();
+        _exec(address(burn), data);
+        uint256 gasBurn = g0 - gasleft();
         (uint256 n, bool ok) = _countRefundedLogs(vm.getRecordedLogs());
         assertEq(n, 1);
         assertFalse(ok);
         assertEq(vault.signerNonce(), 2);
         assertEq(vault.gasPool(), 0.02 ether);
         assertEq(vault.refundedWindow(), 0);
-        assertEq(address(rev).balance, 0);
+        assertEq(address(burn).balance, 0);
 
         vm.revertToState(snap);
-        _register(1, address(burn));
+        _register(1, address(rev));
         vm.recordLogs();
         g0 = gasleft();
-        _exec(address(burn), data);
-        uint256 gasBurn = g0 - gasleft();
+        _exec(address(rev), data);
+        uint256 gasRev = g0 - gasleft();
         (n, ok) = _countRefundedLogs(vm.getRecordedLogs());
         assertEq(n, 1);
         assertFalse(ok);
         assertEq(vault.signerNonce(), 2);
         assertEq(vault.gasPool(), 0.02 ether);
         assertEq(vault.refundedWindow(), 0);
-        assertEq(address(burn).balance, 0);
+        assertEq(address(rev).balance, 0);
         // the receiver burned the stipend (plus the 2,300 added to a value transfer) and no more
         assertGt(gasBurn, gasRev + vault.REFUND_STIPEND() - 5_000);
         assertLe(gasBurn - gasRev, vault.REFUND_STIPEND() + 2_300);

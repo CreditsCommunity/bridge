@@ -23,6 +23,7 @@ import {
 import {HourlyWindow} from "./lib/HourlyWindow.sol";
 import {VaultSigLib} from "./lib/VaultSigLib.sol";
 import {GasPoolLib, GasPoolState} from "./lib/GasPoolLib.sol";
+import {PauseLib, PauseState} from "./lib/PauseLib.sol";
 
 /// @notice Credits USDC vault on Polygon PoS (spec 6). No owner, no proxy, no admin function.
 contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
@@ -39,9 +40,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint256 public constant FOUNDER_REMOVAL_DELAY = 30 days;
     uint256 public constant WHITELIST_FALLBACK_AFTER = 30 days;
     uint256 public constant MIGRATION_FALLBACK = 30 days;
-    uint256 public constant FULL_PAUSE_MAX = 72 hours;
-    uint256 public constant PAUSE_COOLDOWN = 7 days;
-    uint256 public constant UNFOUNDED_PAUSE_BAN = 30 days;
+    uint256 public constant FULL_PAUSE_MAX = PauseLib.FULL_PAUSE_MAX;
+    uint256 public constant PAUSE_COOLDOWN = PauseLib.PAUSE_COOLDOWN;
+    uint256 public constant UNFOUNDED_PAUSE_BAN = PauseLib.UNFOUNDED_PAUSE_BAN;
     uint256 public constant MAX_PAUSE_DEADLINE = 1 hours;
     uint256 public constant MIN_DEPOSIT_INITIAL = 5e6;
     uint256 public constant MIN_DEPOSIT_FLOOR = 1e6;
@@ -91,19 +92,10 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint64 internal _pendingDailyCapAt; // 0 = none
     uint256 public minDeposit = MIN_DEPOSIT_INITIAL;
 
-    bool public paused;
     bool public withdrawOnly;
 
-    /// @dev Pause state (spec 6.1, 8.9; D9, D16). An episode runs from the first pause to the unpause.
-    address public pausedBy;
-    address public secondPauser;
-    uint64 public fullPauseUntil; // the full level counts only while block.timestamp < fullPauseUntil
-    address[] internal _episodePausers;
-    uint64 internal _pauseEpisode; // incremented when a new episode starts
-    mapping(address => uint64) internal _pausedInEpisode; // signer => episode it last paused in
-    mapping(address => uint64) public pauseNonces;
-    mapping(address => uint64) public lastPauseBy;
-    mapping(address => uint64) public pauseBannedUntil;
+    /// @dev Pause state (spec 6.1, 8.9; D9, D16); logic in PauseLib.
+    PauseState internal _ps;
 
     /// @dev Gas pool, its parameters, submitters and the refund bucket (D13, F6); logic in GasPoolLib.
     GasPoolState internal _gas;
@@ -195,12 +187,41 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     /// @notice Paused with the full level still running (D9, D16): small claims stop too.
     function isFullyPaused() public view returns (bool) {
-        return paused && block.timestamp < fullPauseUntil;
+        return _ps.paused && block.timestamp < _ps.fullPauseUntil;
     }
 
     /// @notice Distinct signers that paused in the current episode, in order (empty when not paused).
     function episodePausers() external view returns (address[] memory) {
-        return _episodePausers;
+        return _ps.episodePausers;
+    }
+
+    function paused() external view returns (bool) {
+        return _ps.paused;
+    }
+
+    function pausedBy() external view returns (address) {
+        return _ps.pausedBy;
+    }
+
+    function secondPauser() external view returns (address) {
+        return _ps.secondPauser;
+    }
+
+    /// @notice The full level counts only while block.timestamp < fullPauseUntil.
+    function fullPauseUntil() external view returns (uint64) {
+        return _ps.fullPauseUntil;
+    }
+
+    function pauseNonces(address signer) external view returns (uint64) {
+        return _ps.nonces[signer];
+    }
+
+    function lastPauseBy(address signer) external view returns (uint64) {
+        return _ps.lastPauseBy[signer];
+    }
+
+    function pauseBannedUntil(address signer) external view returns (uint64) {
+        return _ps.bannedUntil[signer];
     }
 
     function domainSeparator() external view returns (bytes32) {
@@ -222,7 +243,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         _applyPending();
         if (msg.value < currentGasFee() || msg.value > _gas.gasFee) revert GasFeeOutOfRange();
         _gas.pool += msg.value;
-        if (paused || withdrawOnly) revert DepositsClosed();
+        if (_ps.paused || withdrawOnly) revert DepositsClosed();
         if (_signers.length < MIN_SIGNERS_FOR_DEPOSIT) revert TooFewSigners();
         if (amount == 0) revert BadAmount();
         if (amount < minDeposit) revert BelowMinDeposit();
@@ -308,9 +329,9 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     ///         is kind 0 below DELAY_THRESHOLD; otherwise `PausedClaimRefused`, with nothing marked or queued.
     function claim(Claim calldata c, bytes[] calldata sigs) external nonReentrant returns (ClaimOutcome) {
         _applyPending();
-        bool isPaused = paused;
+        bool isPaused = _ps.paused;
         if (isPaused) {
-            if (block.timestamp < fullPauseUntil) revert FullyPaused();
+            if (block.timestamp < _ps.fullPauseUntil) revert FullyPaused();
             if (c.kind != 0 || c.amount >= DELAY_THRESHOLD) revert PausedClaimRefused();
         }
         _validateClaim(c);
@@ -361,7 +382,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     ///         revert. Then `queueHead` advances over the leading paid entries among those examined.
     function executeQueued(uint256 count) external nonReentrant returns (uint256 paid) {
         _applyPending();
-        if (paused) revert VaultPaused();
+        if (_ps.paused) revert VaultPaused();
         uint256 head = queueHead;
         uint256 end = queueTail;
         if (count < end - head) end = head + count;
@@ -482,43 +503,21 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     }
 
     function _applySet(SignerSet calldata s) internal {
-        uint64 nowTs = uint64(block.timestamp);
-        address[] memory old = _signers;
-        for (uint256 i = 0; i < old.length; i++) {
-            bytes32 nw = nodeWalletOf[old[i]];
-            isSigner[old[i]] = false;
-            signerOf[nw] = address(0);
-            delete _gas.nodeWalletOfEvmWallet[evmWalletOf[nw]];
-            evmWalletOf[nw] = address(0);
-            removedAt[nw] = nowTs;
-        }
-        delete _signers;
-        uint256 founderCount;
-        for (uint256 i = 0; i < s.signers.length; i++) {
-            address key = s.signers[i];
-            bytes32 nw = s.nodeWallets[i];
-            nodeWalletOf[key] = nw;
-            signerOf[nw] = key;
-            evmWalletOf[nw] = s.evmWallets[i];
-            _gas.nodeWalletOfEvmWallet[s.evmWallets[i]] = nw;
-            removedAt[nw] = 0;
-            isSigner[key] = true;
-            _signers.push(key);
-            if (isFounder[key]) founderCount++;
-        }
-        for (uint256 i = 0; i < s.foundersToAdd.length; i++) {
-            address cand = s.foundersToAdd[i];
-            if (!isFounder[cand]) {
-                isFounder[cand] = true;
-                _founders.push(cand);
-                founderCount++;
-            }
-        }
+        foundersInSet = VaultSigLib.applySet(
+            s,
+            _signers,
+            _founders,
+            isSigner,
+            isFounder,
+            nodeWalletOf,
+            signerOf,
+            evmWalletOf,
+            removedAt,
+            _gas.nodeWalletOfEvmWallet
+        );
         if (s.freezeFounders) foundersFrozen = true;
-        foundersInSet = founderCount;
         signerNonce = s.nonce;
         _updateFoundersBelowTwo();
-        emit SignersUpdated(s.nonce, s.signers);
     }
 
     function _updateFoundersBelowTwo() internal {
@@ -607,54 +606,17 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     function pause(Pause calldata p, bytes calldata sig) external nonReentrant refunded {
         _applyPending();
         if (p.deadline < block.timestamp || p.deadline > block.timestamp + MAX_PAUSE_DEADLINE) revert PauseDeadline();
-        address signer = _recoverSigner(VaultHashes.hash(p), sig);
-        if (p.nonce != pauseNonces[signer] + 1) revert BadNonce();
-        bool open = paused;
-        uint64 episode = _pauseEpisode;
-        if (open && _pausedInEpisode[signer] == episode) revert AlreadyPausedInEpisode();
-        uint64 last = lastPauseBy[signer];
-        if ((last != 0 && block.timestamp < last + PAUSE_COOLDOWN) || block.timestamp < pauseBannedUntil[signer]) {
-            revert PauseCooldown();
-        }
-
-        uint64 nowTs = uint64(block.timestamp);
-        pauseNonces[signer] = p.nonce;
-        lastPauseBy[signer] = nowTs;
-        uint64 until;
-        if (!open) {
-            episode = ++_pauseEpisode;
-            paused = true;
-            pausedBy = signer;
-        } else {
-            if (secondPauser == address(0)) secondPauser = signer;
-            until = nowTs + uint64(FULL_PAUSE_MAX);
-            fullPauseUntil = until;
-        }
-        _pausedInEpisode[signer] = episode;
-        _episodePausers.push(signer);
-        emit PauseApplied(signer, open, until);
+        PauseLib.pause(_ps, _recoverSigner(VaultHashes.hash(p), sig), p.nonce);
     }
 
     /// @notice `unpauseThreshold()` signatures clear both levels. `unfounded` bans every pauser of the episode from
     ///         pausing for UNFOUNDED_PAUSE_BAN (H2, D9).
     function unpause(Unpause calldata u, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
-        if (!paused) revert NotPaused();
+        if (!_ps.paused) revert NotPaused();
         _useNonce(MsgKind.Unpause, u.nonce);
         _verifySigs(VaultHashes.hash(u), sigs, unpauseThreshold());
-        if (u.unfounded) {
-            uint64 bannedUntil = uint64(block.timestamp + UNFOUNDED_PAUSE_BAN);
-            uint256 len = _episodePausers.length;
-            for (uint256 i = 0; i < len; i++) {
-                pauseBannedUntil[_episodePausers[i]] = bannedUntil;
-            }
-        }
-        paused = false;
-        pausedBy = address(0);
-        secondPauser = address(0);
-        fullPauseUntil = 0;
-        delete _episodePausers;
-        emit Unpaused(u.nonce, u.unfounded);
+        PauseLib.unpause(_ps, u.nonce, u.unfounded);
     }
 
     /// @dev One 65-byte low-s signature over the EIP-712 digest of `structHash`, from a current signer.

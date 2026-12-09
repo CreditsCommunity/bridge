@@ -22,7 +22,7 @@ contract UsdcVaultHarness is UsdcVault {
     }
 
     function h_setPaused(bool v) external {
-        paused = v;
+        _ps.paused = v;
     }
 
     function h_setWithdrawOnly() external {

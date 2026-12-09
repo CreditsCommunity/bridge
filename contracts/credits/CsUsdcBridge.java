@@ -67,7 +67,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_LAZY = 50;                // lazy updates per call (§5.11)
     static final long MINT_AHEAD = 256L;           // approvals for ids < attested nextDepositId + 256 (§5.4)
     static final long MINT_WINDOW = 1024L;         // ids < mintedBelow + 1024: mintedAbove and pending bounded (C3)
-    static final int MAX_MINT_HASHES = 4;          // distinct data hashes kept per id (as Decision 9's payloads)
+    static final int MAX_MINT_HASHES = 3;          // distinct data hashes kept per id (Mints: eviction rule)
     static final int MAX_MINT_RECORDS = 1024;      // mint records kept for mint-mismatch (Decision 12)
     static final int MAX_CONFLICTS = 16;           // mint-mismatch conflict records
     static final long MINT_EXPIRY_MS = 30L * 24 * 3600 * 1000;      // pending entries dropped after (§5.7 step 6)
@@ -1146,14 +1146,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final BigDecimal maxCsPrice;
         final String txHash;
         final String hashHex;
+        final long[] words;         // the hash as four big-endian 64-bit words (Mints storage)
 
-        private MintData(long id, String to, BigDecimal amount, BigDecimal maxCsPrice, String txHash, String hashHex) {
+        private MintData(long id, String to, BigDecimal amount, BigDecimal maxCsPrice, String txHash, byte[] hash) {
             this.id = id;
             this.to = to;
             this.amount = amount;
             this.maxCsPrice = maxCsPrice;
             this.txHash = txHash;
-            this.hashHex = hashHex;
+            this.hashHex = Hex.of(hash);
+            this.words = Mints.words(hash);
         }
 
         /** Checks every field (amount, price: amount; to, tx hash: address) and computes the data hash. */
@@ -1165,41 +1167,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             BigDecimal p = Amt.price(maxCsPrice);
             byte[] to32 = Addr.credits(to);
             byte[] tx = Hex.bytes(txHash, 32, "address");
-            return new MintData(id, to, a, p, txHash, Hex.of(Eip712.mintDataHash(id, to32, a, p, tx)));
+            return new MintData(id, to, a, p, txHash, Eip712.mintDataHash(id, to32, a, p, tx));
         }
     }
 
-    /** What one approval did: code pending|minted|done|mismatch, the count of its hash, new orphan marks. */
+    /**
+     * What one approval did: code pending|minted|done|mismatch, the count of its hash, the orphan
+     * marks it gave (new ones only), the data to mint, and whether it created the conflict (the
+     * mint-mismatch pause starts only then).
+     */
     static final class MintResult {
         final String code;
         final int count;
         final long orphanMask;
         final MintData minted;
+        final boolean newConflict;
 
-        MintResult(String code, int count, long orphanMask, MintData minted) {
+        MintResult(String code, int count, long orphanMask, MintData minted, boolean newConflict) {
             this.code = code;
             this.count = count;
             this.orphanMask = orphanMask;
             this.minted = minted;
-        }
-    }
-
-    /** The approvals of one deposit id: pending, or the record of a minted id (Decision 12). */
-    static final class MintEntry implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
-
-        long firstAt;               // first approval (expiry, §5.7 step 6)
-        long seen;                  // slots whose first approval is recorded: only that one counts
-        long orphans;               // slots already marked orphan for this id
-        long seq;                   // insertion counter of the hashes (eviction tie-break)
-        String mintedHash;          // null while pending
-        long mintedAt;
-        /** data hash -> {approver slot mask, insertion seq}; at most MAX_MINT_HASHES. */
-        final TreeMap<String, long[]> hashes = new TreeMap<>();
-
-        int count(String hash, long activeMask) {
-            long[] h = hashes.get(hash);
-            return h == null ? 0 : Long.bitCount(h[0] & activeMask);
+            this.newConflict = newConflict;
         }
     }
 
@@ -1207,19 +1196,122 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * Mint approval counting (§5.7, Decision 12). Approvals are slot masks; counts use the active
      * mask of the call. Pending ids lie in [mintedBelow, min(attestedNext + 256, mintedBelow + 1024)),
      * so pending entries and mintedAbove hold at most 1,024 ids each.
+     *
+     * One entry per id is a long[] (compact, for the 1 MB state bound): time (first approval while
+     * pending, mint time once minted), orphans (slots already marked for this id), evicted (slots
+     * whose approval was evicted), meta (hash count, minted flag, conflict flag), then per hash
+     * four 64-bit words of the data hash and the approver mask, in insertion order; once minted the
+     * minted hash is first. A slot's first approval is the only one that counts (seen = the union
+     * of the masks).
+     *
+     * At most MAX_MINT_HASHES hashes per id. A new hash evicts the one with the fewest active
+     * approvers (ties: the newest), never the minted one; the evicted approvers may rejoin an
+     * existing hash but never add a new one. So every slot adds at most one hash per id, and a
+     * minority (< T) cannot keep a hash with T honest active approvers out: each eviction of it
+     * costs the attackers a slot that never added a hash, and once they have none left the
+     * honest hash, re-added by an honest slot that never added one, stays and its evicted
+     * approvers rejoin it (MintsTest.testEvictionCannotBlockHonestMint, testAdversarialInterleavings).
      */
     static final class Mints implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
+        static final int E_TIME = 0, E_ORPHANS = 1, E_EVICTED = 2, E_META = 3, E_HASHES = 4, H_LEN = 5;
+        static final long META_COUNT = 0xffL, META_MINTED = 1L << 8, META_CONFLICT = 1L << 9;
+
         long mintedBelow;
         final TreeSet<Long> mintedAbove = new TreeSet<>();
-        final TreeMap<Long, MintEntry> pending = new TreeMap<>();
+        final TreeMap<Long, long[]> pending = new TreeMap<>();
         /** Records of the last MAX_MINT_RECORDS minted ids, for mint-mismatch. */
-        final TreeMap<Long, MintEntry> records = new TreeMap<>();
+        final TreeMap<Long, long[]> records = new TreeMap<>();
         /** Mint time of the ids minted in the last 10 minutes (≤ MAX_MINT_RECORDS). */
         final TreeMap<Long, Long> recentMintAt = new TreeMap<>();
         /** id -> {minted hash, conflicting hash} (≤ MAX_CONFLICTS). */
         final TreeMap<Long, String[]> conflicts = new TreeMap<>();
+
+        // ---- entry layout ----------------------------------------------------------------------
+
+        static int hashes(long[] e) {
+            return (int) (e[E_META] & META_COUNT);
+        }
+
+        static boolean minted(long[] e) {
+            return (e[E_META] & META_MINTED) != 0;
+        }
+
+        private static int maskAt(int i) {
+            return E_HASHES + H_LEN * i + 4;
+        }
+
+        static long mask(long[] e, int i) {
+            return e[maskAt(i)];
+        }
+
+        static long seen(long[] e) {
+            long s = 0L;
+            for (int i = 0; i < hashes(e); i++) {
+                s |= mask(e, i);
+            }
+            return s;
+        }
+
+        static int find(long[] e, long[] w) {
+            for (int i = 0; i < hashes(e); i++) {
+                int o = E_HASHES + H_LEN * i;
+                if (e[o] == w[0] && e[o + 1] == w[1] && e[o + 2] == w[2] && e[o + 3] == w[3]) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        static String hashHex(long[] e, int i) {
+            byte[] b = new byte[32];
+            int o = E_HASHES + H_LEN * i;
+            for (int k = 0; k < 32; k++) {
+                b[k] = (byte) (e[o + k / 8] >>> (56 - 8 * (k % 8)));
+            }
+            return Hex.of(b);
+        }
+
+        /** The four big-endian 64-bit words of a 32-byte hash. */
+        static long[] words(byte[] h) {
+            long[] w = new long[4];
+            for (int k = 0; k < 32; k++) {
+                w[k / 8] = (w[k / 8] << 8) | (h[k] & 0xffL);
+            }
+            return w;
+        }
+
+        private static long[] append(long[] e, long[] w, long mask) {
+            int n = hashes(e);
+            long[] x = Arrays.copyOf(e, e.length + H_LEN);
+            int o = E_HASHES + H_LEN * n;
+            System.arraycopy(w, 0, x, o, 4);
+            x[o + 4] = mask;
+            x[E_META] = (x[E_META] & ~META_COUNT) | (n + 1);
+            return x;
+        }
+
+        private static long[] removeAt(long[] e, int i) {
+            int n = hashes(e);
+            long[] x = new long[e.length - H_LEN];
+            int o = E_HASHES + H_LEN * i;
+            System.arraycopy(e, 0, x, 0, o);
+            System.arraycopy(e, o + H_LEN, x, o, e.length - o - H_LEN);
+            x[E_META] = (x[E_META] & ~META_COUNT) | (n - 1);
+            return x;
+        }
+
+        /** Moves hash i first, the others keep their order. */
+        private static long[] toFront(long[] e, int i) {
+            long[] x = e.clone();
+            int o = E_HASHES + H_LEN * i;
+            System.arraycopy(e, o, x, E_HASHES, H_LEN);
+            System.arraycopy(e, E_HASHES, x, E_HASHES + H_LEN, H_LEN * i);
+            return x;
+        }
+
+        // ---- counting --------------------------------------------------------------------------
 
         boolean isMinted(long id) {
             return id < mintedBelow || mintedAbove.contains(id);
@@ -1244,11 +1336,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (blockLimit >= 0 && id >= blockLimit) {
                 throw err("blocked", "deposit id at or above the block limit " + blockLimit);
             }
-            MintEntry e;
+            TreeMap<Long, long[]> where;
+            long[] e;
             if (isMinted(id)) {
+                where = records;
                 e = records.get(id);
                 if (e == null) {
-                    return new MintResult("done", 0, 0L, null);
+                    return new MintResult("done", 0, 0L, null, false);
                 }
             } else {
                 if (id >= attestedNext + MINT_AHEAD) {
@@ -1257,62 +1351,63 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 if (id >= mintedBelow + MINT_WINDOW) {
                     throw err("limit", "deposit id beyond the minted watermark + " + MINT_WINDOW);
                 }
+                where = pending;
                 e = pending.get(id);
                 if (e == null) {
-                    e = new MintEntry();
-                    e.firstAt = now;
-                    pending.put(id, e);
+                    e = new long[E_HASHES];
+                    e[E_TIME] = now;
                 }
             }
-            String hash = d.hashHex;
             long bit = 1L << slot;
             long marks = 0L;
-            if ((e.seen & bit) == 0) {
-                long[] h = e.hashes.get(hash);
-                if (h == null) {
-                    if (e.hashes.size() >= MAX_MINT_HASHES) {
-                        evict(e, activeMask);
+            int i = find(e, d.words);
+            if ((seen(e) & bit) == 0) {
+                if (i >= 0) {
+                    e[maskAt(i)] |= bit;
+                } else if ((e[E_EVICTED] & bit) == 0) {
+                    if (hashes(e) >= MAX_MINT_HASHES) {
+                        e = evict(e, activeMask);
                     }
-                    h = new long[]{0L, e.seq++};
-                    e.hashes.put(hash, h);
+                    e = append(e, d.words, bit);
+                    i = hashes(e) - 1;
                 }
-                h[0] |= bit;
-                e.seen |= bit;
-                if (e.mintedHash != null && !hash.equals(e.mintedHash)) {
+                // else: an evicted approver only rejoins an existing hash; not recorded, no mark
+                if (i > 0 && minted(e)) {
                     marks |= bit;                   // disagrees with the minted data
                 }
-            } else {
-                long[] h = e.hashes.get(hash);
-                if (h == null || (h[0] & bit) == 0) {
-                    marks |= bit;                   // a second hash: only the first counts (§5.7 step 2)
-                }
+            } else if (i < 0 || (mask(e, i) & bit) == 0) {
+                marks |= bit;                       // a second hash: only the first counts (§5.7 step 2)
             }
-            int count = e.count(hash, activeMask);
-            if (e.mintedHash != null) {
-                if (hash.equals(e.mintedHash)) {
-                    return result("done", count, e, marks, null);
+            where.put(id, e);
+            int count = i < 0 ? 0 : Long.bitCount(mask(e, i) & activeMask);
+            if (minted(e)) {
+                if (i == 0) {
+                    return result("done", count, e, marks, null, false);
                 }
-                if (count >= threshold) {
-                    if (!conflicts.containsKey(id)) {
+                if (i > 0 && count >= threshold) {
+                    boolean fresh = (e[E_META] & META_CONFLICT) == 0;
+                    if (fresh) {
+                        e[E_META] |= META_CONFLICT;
                         if (conflicts.size() >= MAX_CONFLICTS) {
                             conflicts.remove(conflicts.firstKey());
                         }
-                        conflicts.put(id, new String[]{e.mintedHash, hash});
+                        conflicts.put(id, new String[]{hashHex(e, 0), hashHex(e, i)});
                     }
-                    return result("mismatch", count, e, marks, null);
+                    return result("mismatch", count, e, marks, null, fresh);
                 }
-                return result("pending", count, e, marks, null);
+                return result("pending", count, e, marks, null, false);
             }
             if (count < threshold) {
-                return result("pending", count, e, marks, null);
+                return result("pending", count, e, marks, null, false);
             }
-            for (Map.Entry<String, long[]> o : e.hashes.entrySet()) {
-                if (!o.getKey().equals(hash)) {
-                    marks |= o.getValue()[0];       // approvers of other hashes (§5.7 step 4)
+            for (int j = 0; j < hashes(e); j++) {
+                if (j != i) {
+                    marks |= mask(e, j);            // approvers of other hashes (§5.7 step 4)
                 }
             }
-            e.mintedHash = hash;
-            e.mintedAt = now;
+            e = toFront(e, i);
+            e[E_META] |= META_MINTED;
+            e[E_TIME] = now;
             pending.remove(id);
             records.put(id, e);
             if (records.size() > MAX_MINT_RECORDS) {
@@ -1323,37 +1418,29 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (recentMintAt.size() > MAX_MINT_RECORDS) {
                 recentMintAt.remove(recentMintAt.firstKey());
             }
-            return result("minted", count, e, marks, d);
+            return result("minted", count, e, marks, d, false);
         }
 
-        private static MintResult result(String code, int count, MintEntry e, long marks, MintData minted) {
-            long fresh = marks & ~e.orphans;
-            e.orphans |= fresh;
-            return new MintResult(code, count, fresh, minted);
+        private static MintResult result(String code, int count, long[] e, long marks, MintData minted,
+                                         boolean newConflict) {
+            long fresh = marks & ~e[E_ORPHANS];
+            e[E_ORPHANS] |= fresh;
+            return new MintResult(code, count, fresh, minted, newConflict);
         }
 
-        /**
-         * Frees room for a new hash: drops the hash with the fewest active approvers (ties: the
-         * newest), never the minted one; its approvers may approve again (Decision 9's rule).
-         */
-        private static void evict(MintEntry e, long activeMask) {
-            String victim = null;
+        /** Drops the hash with the fewest active approvers (ties: the newest), never the minted one. */
+        private static long[] evict(long[] e, long activeMask) {
+            int victim = -1;
             int fewest = Integer.MAX_VALUE;
-            long newest = -1L;
-            for (Map.Entry<String, long[]> o : e.hashes.entrySet()) {
-                if (o.getKey().equals(e.mintedHash)) {
-                    continue;
-                }
-                int c = Long.bitCount(o.getValue()[0] & activeMask);
-                long seq = o.getValue()[1];
-                if (c < fewest || (c == fewest && seq > newest)) {
-                    victim = o.getKey();
+            for (int j = minted(e) ? 1 : 0; j < hashes(e); j++) {
+                int c = Long.bitCount(mask(e, j) & activeMask);
+                if (c <= fewest) {
+                    victim = j;
                     fewest = c;
-                    newest = seq;
                 }
             }
-            long[] gone = e.hashes.remove(victim);
-            e.seen &= ~gone[0];
+            e[E_EVICTED] |= mask(e, victim);
+            return removeAt(e, victim);
         }
 
         private void markMinted(long id) {
@@ -1364,6 +1451,39 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             mintedBelow++;
             while (mintedAbove.remove(mintedBelow)) {
                 mintedBelow++;
+            }
+        }
+
+        /**
+         * Forgets everything a relayer slot did, before the slot is given to another relayer
+         * (Decision 8; called by the registry's compaction, Task 6): its bit leaves every mask, the
+         * evicted and orphan masks; a pending hash left without approvers is dropped, and a pending
+         * entry left without hashes too.
+         */
+        void clearSlot(int slot) {
+            long keep = ~(1L << slot);
+            clearSlot(pending, keep, true);
+            clearSlot(records, keep, false);
+        }
+
+        private static void clearSlot(TreeMap<Long, long[]> m, long keep, boolean dropEmpty) {
+            Iterator<Map.Entry<Long, long[]>> it = m.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Long, long[]> me = it.next();
+                long[] e = me.getValue();
+                e[E_ORPHANS] &= keep;
+                e[E_EVICTED] &= keep;
+                for (int j = hashes(e) - 1; j >= 0; j--) {
+                    e[maskAt(j)] &= keep;
+                    if (dropEmpty && e[maskAt(j)] == 0) {
+                        e = removeAt(e, j);
+                    }
+                }
+                if (dropEmpty && hashes(e) == 0) {
+                    it.remove();
+                } else {
+                    me.setValue(e);
+                }
             }
         }
 
@@ -1381,9 +1501,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     used++;
                 }
             }
-            Iterator<Map.Entry<Long, MintEntry>> p = pending.entrySet().iterator();
+            Iterator<Map.Entry<Long, long[]>> p = pending.entrySet().iterator();
             while (used < budget && p.hasNext()) {
-                if (now - p.next().getValue().firstAt > MINT_EXPIRY_MS) {
+                if (now - p.next().getValue()[E_TIME] > MINT_EXPIRY_MS) {
                     p.remove();
                     used++;
                 }
@@ -1393,28 +1513,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** getMint (Decision 26): {"id","status":"none|pending|minted|mismatch","hashes":[{"hash","count"}]}. */
         String json(long id, long activeMask) {
-            boolean minted = isMinted(id);
-            MintEntry e = minted ? records.get(id) : pending.get(id);
-            String status = conflicts.containsKey(id) ? "mismatch" : minted ? "minted" : e != null ? "pending" : "none";
+            boolean isMinted = isMinted(id);
+            long[] e = isMinted ? records.get(id) : pending.get(id);
+            boolean conflict = conflicts.containsKey(id) || (e != null && (e[E_META] & META_CONFLICT) != 0);
+            String status = conflict ? "mismatch" : isMinted ? "minted" : e != null ? "pending" : "none";
             StringBuilder list = new StringBuilder("[");
-            if (e != null) {
-                if (e.mintedHash != null) {
-                    appendHash(list, e, e.mintedHash, activeMask);
+            for (int j = 0; e != null && j < hashes(e); j++) {
+                if (j > 0) {
+                    list.append(',');
                 }
-                for (String h : e.hashes.keySet()) {
-                    if (!h.equals(e.mintedHash)) {
-                        appendHash(list, e, h, activeMask);
-                    }
-                }
+                list.append(Json.obj().put("hash", hashHex(e, j))
+                        .put("count", Long.bitCount(mask(e, j) & activeMask)).end());
             }
             return Json.obj().put("id", id).put("status", status).raw("hashes", list.append(']').toString()).end();
-        }
-
-        private static void appendHash(StringBuilder list, MintEntry e, String h, long activeMask) {
-            if (list.length() > 1) {
-                list.append(',');
-            }
-            list.append(Json.obj().put("hash", h).put("count", e.count(h, activeMask)).end());
         }
     }
 
@@ -1829,7 +1940,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (r.minted != null) {
             mintFor(r.minted);
         }
-        if ("mismatch".equals(r.code)) {
+        if (r.newConflict) {                // the pause starts once, when the conflict appears
             pause.mismatch(now, depositId);
         }
         if (!"done".equals(r.code) || mints.recentlyMinted(depositId, now)) {

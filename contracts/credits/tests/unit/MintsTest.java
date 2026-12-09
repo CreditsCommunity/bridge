@@ -1,5 +1,10 @@
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectOutputStream;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
 
 /** Mint approval counting (§5.7, Decision 12): CsUsdcBridge.Mints driven without an executor. */
 final class MintsTest {
@@ -207,12 +212,20 @@ final class MintsTest {
         r = m.approve(b, 3, all4, t, T0 + 3, NEXT, NONE);
         Check.eq("mismatch", r.code);
         Check.eq(2, r.count);
+        Check.isTrue(r.newConflict, "the approval that creates the conflict starts the pause");
         Check.isTrue(r.minted == null, "a mismatch never mints again");
         String[] c = m.conflicts.get(4L);
         Check.eq(a.hashHex, c[0]);
         Check.eq(b.hashHex, c[1]);
-        Check.eq("mismatch", m.approve(b, 0, all4, t, T0 + 4, NEXT, NONE).code);   // slot 0: an orphan, still mismatch
+        r = m.approve(b, 0, all4, t, T0 + 4, NEXT, NONE);   // slot 0: an orphan, still mismatch
+        Check.eq("mismatch", r.code);
+        Check.isTrue(!r.newConflict, "no second pause");
+        r = m.approve(b, 3, all4, t, T0 + 5, NEXT, NONE);   // a B approver retries (after the pause was cleared)
+        Check.eq("mismatch", r.code);
+        Check.isTrue(!r.newConflict, "a retry never pauses again");
         Check.eq(1, m.conflicts.size());
+        Check.eq("{\"id\":4,\"status\":\"mismatch\",\"hashes\":[{\"hash\":\"" + a.hashHex
+                + "\",\"count\":2},{\"hash\":\"" + b.hashHex + "\",\"count\":2}]}", m.json(4, all4));
         Check.eq("done", m.approve(a, 3, all4, t, T0 + 5, NEXT, NONE).code);
     }
 
@@ -259,16 +272,24 @@ final class MintsTest {
     static void testHashesPerIdBounded() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
         long all8 = 0xffL;
-        for (int s = 0; s < 6; s++) {
+        for (int s = 0; s < 5; s++) {
             m.approve(data(0, String.valueOf(10 + s)), s, all8, 5, T0, NEXT, NONE);
         }
-        Check.eq(CsUsdcBridge.MAX_MINT_HASHES, m.pending.get(0L).hashes.size());
-        // slots 3 and 4 were evicted (fewest approvals, newest first) and may approve again
-        Check.isTrue(!m.pending.get(0L).hashes.containsKey(data(0, "13").hashHex));
-        Check.isTrue(!m.pending.get(0L).hashes.containsKey(data(0, "14").hashHex));
+        long[] e = m.pending.get(0L);
+        Check.eq(CsUsdcBridge.MAX_MINT_HASHES, CsUsdcBridge.Mints.hashes(e));
+        // 12 then 13 were evicted (fewest approvers, newest first): slots 2 and 3 are evicted
+        Check.eq(0b1100L, e[CsUsdcBridge.Mints.E_EVICTED]);
+        Check.eq(-1, CsUsdcBridge.Mints.find(e, data(0, "12").words));
+        Check.eq(-1, CsUsdcBridge.Mints.find(e, data(0, "13").words));
+        // an evicted slot never adds a hash again: not recorded, no mark
+        CsUsdcBridge.MintResult r = m.approve(data(0, "99"), 2, all8, 5, T0, NEXT, NONE);
+        Check.eq("pending", r.code);
+        Check.eq(0, r.count);
+        Check.eq(0L, r.orphanMask);
+        Check.eq(-1, CsUsdcBridge.Mints.find(m.pending.get(0L), data(0, "99").words));
+        // but it may rejoin an existing hash; the honest hash collects the threshold
         CsUsdcBridge.MintData honest = data(0, "10");
-        int[] slots = {3, 4, 6, 7};
-        CsUsdcBridge.MintResult r = null;
+        int[] slots = {2, 3, 6, 7};
         for (int s : slots) {
             r = m.approve(honest, s, all8, 5, T0, NEXT, NONE);
             Check.eq(0L, r.orphanMask & (1L << s));
@@ -276,6 +297,234 @@ final class MintsTest {
         Check.eq("minted", r.code);
         Check.eq(5, r.count);
     }
+
+    /** Reviewer's attack: attackers fill the table and react after every honest approval. */
+    static void testEvictionCannotBlockHonestMint() {
+        long all64 = -1L;
+        int t = CsUsdcBridge.threshold(64);
+        Check.eq(7, t);
+        int[] attackers = {58, 59, 60, 61, 62, 63};
+        CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
+        CsUsdcBridge.MintData h = data(0, "1500");
+        Adversary adv = new Adversary(m, all64, t);
+        for (int a : attackers) {
+            adv.create(a);                                // every attacker holds or tried a hash
+        }
+        CsUsdcBridge.MintResult r = null;
+        for (int round = 0; round < 50 && !m.isMinted(0); round++) {
+            for (int s = 0; s < 10 && !m.isMinted(0); s++) {
+                r = m.approve(h, s, all64, t, T0, NEXT, NONE);
+                for (int a : attackers) {
+                    if (!m.isMinted(0)) {
+                        adv.react(a);
+                    }
+                }
+            }
+        }
+        Check.isTrue(m.isMinted(0), "the honest hash is minted");
+        Check.eq(h.hashHex, CsUsdcBridge.Mints.hashHex(m.records.get(0L), 0));
+        Check.isTrue(adv.created <= attackers.length, "each attacker added at most one hash");
+    }
+
+    /** Random interleavings: N active, a < T attackers, at least T honest slots retrying the true data. */
+    static void testAdversarialInterleavings() {
+        for (int seed = 0; seed < 300; seed++) {
+            Random rnd = new Random(seed);
+            int n = 4 + rnd.nextInt(61);
+            int t = CsUsdcBridge.threshold(n);
+            int maxA = Math.min(t - 1, n - t);
+            int na = 1 + rnd.nextInt(maxA);
+            long active = n == 64 ? -1L : (1L << n) - 1;
+            List<Integer> slots = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                slots.add(i);
+            }
+            java.util.Collections.shuffle(slots, rnd);
+            List<Integer> attackers = slots.subList(0, na);
+            List<Integer> honest = slots.subList(na, n);
+            CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
+            CsUsdcBridge.MintData h = data(0, "1500");
+            Adversary adv = new Adversary(m, active, t);
+            int steps = 0;
+            while (!m.isMinted(0)) {
+                Check.isTrue(++steps < 20_000, "seed " + seed + ": no mint after 20,000 steps");
+                if (rnd.nextInt(3) == 0) {
+                    m.approve(h, honest.get(rnd.nextInt(honest.size())), active, t, T0, NEXT, NONE);
+                    if (rnd.nextBoolean()) {
+                        for (int a : attackers) {         // the strategic reaction
+                            if (!m.isMinted(0)) {
+                                adv.react(a);
+                            }
+                        }
+                    }
+                } else {
+                    int a = attackers.get(rnd.nextInt(na));
+                    switch (rnd.nextInt(4)) {
+                        case 0:
+                            adv.create(a);
+                            break;
+                        case 1:
+                            adv.joinWeakest(a);
+                            break;
+                        case 2:
+                            adv.joinRandom(a, rnd);
+                            break;
+                        default:
+                            adv.react(a);
+                    }
+                }
+            }
+            Check.eq(h.hashHex, CsUsdcBridge.Mints.hashHex(m.records.get(0L), 0));
+        }
+    }
+
+    /** Attacker moves on deposit id 0 with bogus data (amounts 2000+). */
+    static final class Adversary {
+        final CsUsdcBridge.Mints m;
+        final long active;
+        final int t;
+        int created;
+        int next = 2000;
+        final java.util.TreeMap<String, CsUsdcBridge.MintData> bogus = new java.util.TreeMap<>();
+
+        Adversary(CsUsdcBridge.Mints m, long active, int t) {
+            this.m = m;
+            this.active = active;
+            this.t = t;
+        }
+
+        void create(int a) {
+            CsUsdcBridge.MintData d = data(0, String.valueOf(next++));
+            bogus.put(d.hashHex, d);
+            long[] before = m.pending.get(0L);
+            CsUsdcBridge.MintResult r = m.approve(d, a, active, t, T0, NEXT, NONE);
+            Check.isTrue(r.minted == null, "a minority never mints");
+            long[] e = m.pending.get(0L);
+            if (e != null && CsUsdcBridge.Mints.find(e, d.words) >= 0
+                    && (before == null || CsUsdcBridge.Mints.find(before, d.words) < 0)) {
+                created++;
+            }
+        }
+
+        /** Joins the bogus hash with the fewest approvers (to make the honest hash the weakest). */
+        void joinWeakest(int a) {
+            long[] e = m.pending.get(0L);
+            if (e == null) {
+                return;
+            }
+            CsUsdcBridge.MintData best = null;
+            int fewest = Integer.MAX_VALUE;
+            for (int j = 0; j < CsUsdcBridge.Mints.hashes(e); j++) {
+                CsUsdcBridge.MintData d = bogus.get(CsUsdcBridge.Mints.hashHex(e, j));
+                int c = Long.bitCount(CsUsdcBridge.Mints.mask(e, j) & active);
+                if (d != null && c < fewest) {
+                    best = d;
+                    fewest = c;
+                }
+            }
+            if (best != null) {
+                Check.isTrue(m.approve(best, a, active, t, T0, NEXT, NONE).minted == null, "a minority never mints");
+            }
+        }
+
+        void joinRandom(int a, Random rnd) {
+            long[] e = m.pending.get(0L);
+            if (e == null) {
+                return;
+            }
+            int j = rnd.nextInt(CsUsdcBridge.Mints.hashes(e));
+            CsUsdcBridge.MintData d = bogus.get(CsUsdcBridge.Mints.hashHex(e, j));
+            if (d != null) {
+                Check.isTrue(m.approve(d, a, active, t, T0, NEXT, NONE).minted == null, "a minority never mints");
+            }
+        }
+
+        /** Tries a new hash (to evict the honest one), else strengthens the bogus ones. */
+        void react(int a) {
+            create(a);
+            joinWeakest(a);
+        }
+    }
+
+    static void testClearSlot() {
+        CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
+        long all8 = 0xffL;
+        // pending: slot 5 alone on id 9 -> the entry goes; on id 8 with slot 6 the hash stays
+        m.approve(data(9, "1"), 5, all8, 2, T0, NEXT, NONE);
+        m.approve(data(8, "1"), 5, all8, 3, T0, NEXT, NONE);
+        m.approve(data(8, "1"), 6, all8, 3, T0, NEXT, NONE);
+        m.approve(data(8, "2"), 5, all8, 3, T0, NEXT, NONE);   // second hash: orphan mark
+        // record: A minted by {0,1}; slot 2 dissents with B
+        CsUsdcBridge.MintData a = data(4, "100");
+        CsUsdcBridge.MintData b = data(4, "200");
+        m.approve(a, 0, all8, 2, T0, NEXT, NONE);
+        m.approve(a, 1, all8, 2, T0, NEXT, NONE);
+        m.approve(b, 2, all8, 2, T0, NEXT, NONE);
+        m.clearSlot(5);
+        m.clearSlot(2);
+        Check.isTrue(!m.pending.containsKey(9L), "an entry left without approvers is dropped");
+        long[] e8 = m.pending.get(8L);
+        Check.eq(1L << 6, CsUsdcBridge.Mints.seen(e8));
+        Check.eq(0L, e8[CsUsdcBridge.Mints.E_ORPHANS]);
+        // a new relayer on slot 5 counts from scratch
+        CsUsdcBridge.MintResult r = m.approve(data(8, "1"), 5, all8, 3, T0, NEXT, NONE);
+        Check.eq(2, r.count);
+        Check.eq(0L, r.orphanMask);
+        // slot 2 reused: the old B bit no longer counts; the new relayer's A is its first approval
+        r = m.approve(b, 3, all8, 2, T0, NEXT, NONE);
+        Check.eq("pending", r.code);
+        Check.eq(1, r.count);
+        r = m.approve(a, 2, all8, 2, T0, NEXT, NONE);
+        Check.eq("done", r.code);
+        Check.eq(3, r.count);
+        Check.eq(0L, r.orphanMask);
+    }
+
+    /** The worst case of the Mints state: full pending window and full records, every hash slot used. */
+    static void testWorstCaseSerializedSize() throws Exception {
+        CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
+        long all = -1L;
+        int w = (int) CsUsdcBridge.MINT_WINDOW;
+        for (long id = 0; id < w; id++) {
+            CsUsdcBridge.MintData a = data(id, "100");
+            m.approve(a, 0, all, 2, T0, Long.MAX_VALUE / 2, NONE);
+            Check.eq("minted", m.approve(a, 1, all, 2, T0, Long.MAX_VALUE / 2, NONE).code);
+            for (int k = 1; k < CsUsdcBridge.MAX_MINT_HASHES; k++) {
+                m.approve(data(id, String.valueOf(100 + k)), 1 + k, all, 2, T0, Long.MAX_VALUE / 2, NONE);
+            }
+            if (id < CsUsdcBridge.MAX_CONFLICTS + 2) {
+                m.approve(data(id, "101"), 40, all, 2, T0, Long.MAX_VALUE / 2, NONE);
+            }
+        }
+        for (long id = w; id < 2L * w; id++) {
+            for (int k = 0; k < CsUsdcBridge.MAX_MINT_HASHES; k++) {
+                m.approve(data(id, String.valueOf(1 + k)), 50 + k, all, 7, T0 + id, Long.MAX_VALUE / 2, NONE);
+            }
+        }
+        Check.eq(w, m.records.size());
+        Check.eq(w, m.pending.size());
+        Check.eq(w, m.recentMintAt.size());
+        Check.eq(CsUsdcBridge.MAX_CONFLICTS, m.conflicts.size());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(m);
+        }
+        int size = bytes.size();
+        System.out.println("    Mints worst case serialized: " + size + " bytes (pending " + ser(m.pending)
+                + ", records " + ser(m.records) + ", recentMintAt " + ser(m.recentMintAt) + ", conflicts "
+                + ser(m.conflicts) + ")");
+        Check.isTrue(size <= MINTS_BUDGET, "Mints worst case " + size + " > " + MINTS_BUDGET);
+    }
+
+    private static int ser(Object o) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(o);
+        }
+        return bytes.size();
+    }
+
+    static final int MINTS_BUDGET = 400 * 1024;
 
     static void testMintRecordsBounded() {
         CsUsdcBridge.Mints m = new CsUsdcBridge.Mints();
@@ -297,5 +546,9 @@ final class MintsTest {
         }
         Check.eq(CsUsdcBridge.MAX_CONFLICTS, m.conflicts.size());
         Check.isTrue(m.conflicts.containsKey((long) CsUsdcBridge.MAX_CONFLICTS), "the newest is kept");
+        Check.isTrue(!m.conflicts.containsKey(0L));
+        CsUsdcBridge.MintResult r = ok(m, data(0, "5"), 3, 0b1100L, 2, T0);
+        Check.eq("mismatch", r.code);
+        Check.isTrue(!r.newConflict, "the record remembers its conflict after the map evicted it");
     }
 }

@@ -69,42 +69,59 @@ Heavy runs (both jars, maximum state) belong to CI, not to a shared machine.
 The serialized contract state must stay ≤ 2 MB (measured: about 20 ms per MB per call on both
 executors; the node runs the executor with `-Xmx768m`). `StateBudgetTest` (in the default
 `unit.sh` run, so CI enforces it) builds every bounded structure at its bound and the balances at
-`MAX_HOLDERS`, prints the size of each structure and fails above **1,600 KB** (2 MB − 20 %). The
-only map without a bound in code is the withdrawal roots (one per `WITHDRAWAL_BUCKET` withdrawals),
-counted at 4,096 roots (≈ 1.05 M withdrawals, ≈ 5.7 years at 500 a day; 32 bytes per 256 more).
+`MAX_HOLDERS`, prints the size of each structure and fails above **1,600 KB** (2 MB − 20 %).
+Every map now has a bound in code.
 
 Bounds (D24): `MAX_HOLDERS` 20,000; `MINT_WINDOW` and `MAX_MINT_RECORDS` 256; `WITHDRAWAL_BUCKET`
-256 (so 256–511 records kept in full); `MAX_SIGNER_HISTORY` 2,048 (which bounds the nonce floors);
-`MAX_OLD_SET_HASHES` 256; `MAX_ALLOWANCE_ENTRIES` 512 non-zero allowances in all (besides 20 per
-owner; `limit`); `MAX_RETURN_ADDRESSES` 512 (`setReturnAddress` refuses a new one with `limit`);
-`MAX_CLAIMABLE` 1,024 CS claims, never refusing a credit (below). At this commit:
+256 (so 256–511 records kept in full); bucket roots folded by `ROOT_FOLD` (1,024) into at most
+`MAX_ROOT_FOLDS` (256) fold roots, so at most `MAX_WITHDRAWALS` = 256 × 1,024 × 256 ≈ 67 M
+withdrawals ever (≈ 367 years at 500 a day; `limit` beyond); `MAX_SIGNER_HISTORY` 2,048 (which
+bounds the nonce floors); `MAX_OLD_SET_HASHES` 256; `MAX_ALLOWANCE_ENTRIES` 512 non-zero allowances
+in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMABLE` 1,024 CS claims
+(below). At this commit:
 
 | Structure | Bytes |
 |---|---:|
 | Ledger: 20,000 balances (800,027) + 512 allowances (37,403) | 837,852 |
 | Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 37,924, sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 230,446 |
-| Withdrawals: 511 records 53,700, 4,096 roots 131,099 | 184,904 |
 | Attest | 118,200 |
 | Mints: pending 45,217, records 45,217, recentMintAt 4,123, conflicts 2,770 | 97,117 |
-| CsBook: 1,024 claims, 512 return addresses, 64 bond deposits | 86,462 |
+| Withdrawals: 511 records 53,700, 1,023 bucket roots 32,763, 256 fold roots 8,219 | 94,783 |
+| CsBook: 1,024 claims, 512 return addresses, 64 bond deposits | 86,441 |
 | Trust: 1,024 wallets | 36,982 |
 | Life, Params, PauseState, Rewards | 3,574 |
-| **Total** (budget 1,638,400) | **1,595,537** |
+| **Total** (budget 1,638,400) | **1,505,395** |
 
-A balance costs 40 bytes; 42,863 bytes are left (≈ 1,000 balances or later state).
+A balance costs 40 bytes; 133,005 bytes are left (≈ 3,300 balances, or later state).
 
-**Known risk.** Only the bridge mint can create holders beyond `MAX_HOLDERS` (it never fails, see
-the holder policy), and each such holder costs a real deposit of at least the vault's `minDeposit`.
-The state then grows past the budget, but the cost degrades gracefully: measured ≈ 20 ms per MB per
-call (≈ 80 ms per call at 4 MB), far below the executor's limits.
+**Liveness margins.** `MINT_WINDOW` 256: approvals are accepted for ids below `mintedBelow` + 256,
+so one deposit that never mints holds back the ones 256 ids later (deposits are minted within
+minutes). `WITHDRAWAL_BUCKET` 256: a record stays readable in full for at least 256 more
+withdrawals, ≈ 12 h at 500 withdrawals a day; relayers must fetch the records in time
+(`getWithdrawalsFrom`) or rebuild them from the `burnForEvm` call history of the chain.
 
-**Full claimable table.** CS credits (bond returns, evicted bond deposits, later rewards and
-refunds) never fail. With `MAX_CLAIMABLE` claims and none for the wallet, the smallest claim (ties:
-lowest key) gives way when the new one is larger and its amount goes to `csOverflow`; otherwise the
-new amount goes to `csOverflow`. `csOverflow` is a CS liability (§10 I4, `getAccounts`), owed to no
-wallet any more; a later governance task may move it. So a claim is lost only while 1,024 larger
-ones wait, and undeliverable claims (below 0.001 CS) are the first to go; anyone may `deliverCs`
-any wallet, which frees its entry.
+**Known risks.** (1) Only the bridge mint and `settle` create holders beyond `MAX_HOLDERS` (they
+never fail, see the holder policy); each mint costs a real deposit of at least the vault's
+`minDeposit`. The state then grows past the budget, but the cost degrades gracefully: measured
+≈ 20 ms per MB per call (≈ 80 ms per call at 4 MB). (2) Holder-cap griefing: anyone can hold
+20,000 entries at 1 csUSDC each (≈ 20,000 USDC tied up, recoverable) and so block new holders by
+transfer (`limit`) until entries empty; mints still reach new holders. The allowance and
+return-address tables cannot be filled by empty wallets: a new allowance needs a balance entry and
+goes with it; a return address needs a claim or a bond deposit and goes with them.
+
+**Full claimable table.** A claim of at least 0.001 CS is never dropped or displaced. With
+`MAX_CLAIMABLE` claims and none for the wallet, the smallest claim below 0.001 CS (undeliverable;
+ties: lowest key) goes to the CS `dust` and makes room; with none, the crediting call refuses
+`limit` before any change, and the CS stay in their source: `withdrawBondDeposit` (the deposit),
+`cancelApplication` and `withdrawBond` (the bond); a bond-deposit eviction skips a wallet that
+cannot get a claim slot. `deliverCs` is open to anyone, so a slot can always be freed. Paths that
+must never fail (the mint conversion of Task 13, the rewards of Task 15) must deliver by an emitted
+transfer in the same call or keep the CS in their source account; they must not credit a claim.
+
+**Withdrawal proofs.** A withdrawal id is proven leaf (its claim hash) → bucket root (`DEPTH` = 8
+siblings, index id mod 256) → fold root (`FOLD_DEPTH` = 10 siblings, index bucket mod 1,024).
+`getWithdrawalRoot(bucket)` answers while the bucket's fold is open, `getWithdrawalFoldRoot(fold)`
+once folded; relayers keep the records and the bucket roots.
 
 Compact encodings (one sorted `byte[]` of fixed-length records per map, binary search, keys
 compared as unsigned bytes; `Recs`): Credits addresses are stored as their 32-byte key (only
@@ -135,11 +152,16 @@ still do (the bond-deposit eviction compares the base58 texts).
 - When an operation leaves a balance **below 0.01 csUSDC**, the remainder goes to the csUSDC dust
   account and the balance is removed. The supply does not change: §10 I5 reads
   Σ balances + bid escrow + fund + `usdcDust` = supply, exactly.
-- The rule covers `transfer`, `transferFrom` and `Ledger.credit` (escrow returns and order-book
-  credits of later tasks go through `credit`). The bridge mint is exempt from the 1-csUSDC rule
-  and from the cap (a refused mint would block that deposit id and the mint watermark for ever);
-  a minted new balance below 0.01 goes to dust. Holders created by mints count toward the cap
-  (see the known risk above).
+- The rule covers only `transfer` and `transferFrom`. The bridge mint and `Ledger.settle` (escrow
+  returns and order-book fills of Tasks 12–13) are exempt from the 1-csUSDC rule and the cap (a
+  refused mint would block that deposit id and the mint watermark for ever; a refused settlement
+  would trap an escrow or a fill); a new balance from them below 0.01 goes to dust. Their holders
+  count toward the cap (see the known risks above).
+- `transferFrom` never sweeps the owner: it refuses (`amount`) a transfer that would leave the
+  owner 0 < rest < 0.01 csUSDC.
+- A new allowance needs an owner with a balance (`state`); the owner's allowances are dropped
+  when its balance is emptied or swept. `setReturnAddress` needs a CS claim or a bond deposit
+  (`state`); the return address is dropped once the wallet has neither.
 
 ## CI
 
@@ -201,7 +223,8 @@ the order shown; amounts are strings.
 | `getMintedBelow()` | every deposit id below it is minted |
 | `getWithdrawal(id)` | `{"id","kind","from","to","creditsTo","fallback","amount","time","hash"}` (`amount` net csUSDC, `hash` = `hashStruct(Claim)`, `creditsTo`/`fallback` `""` for kind 0), or `""` when the id is compacted or not yet used |
 | `getWithdrawalsFrom(id, n)` | a list of up to `n` (≤ 100) records from `id` on; compacted ids are skipped, so a list from a compacted id starts at the first kept id |
-| `getWithdrawalRoot(bucket)` | `0x`+64 hex: the Merkle root of withdrawals `[bucket × WITHDRAWAL_BUCKET, (bucket + 1) × WITHDRAWAL_BUCKET)` (keccak(left ‖ right), always full, depth `log2(WITHDRAWAL_BUCKET)`), or `""` |
+| `getWithdrawalRoot(bucket)` | `0x`+64 hex: the Merkle root of withdrawals `[bucket × WITHDRAWAL_BUCKET, (bucket + 1) × WITHDRAWAL_BUCKET)` (keccak(left ‖ right), always full, depth `log2(WITHDRAWAL_BUCKET)`) while its fold is open, or `""` |
+| `getWithdrawalFoldRoot(fold)` | `0x`+64 hex: the Merkle root of the `ROOT_FOLD` (1,024) bucket roots of buckets `[fold × 1,024, (fold + 1) × 1,024)`, depth 10, or `""` (D24) |
 | `getNextWithdrawalId()` | the id the next withdrawal gets |
 | `getRelayers()`, `getRelayer(id)` | `{"id","nodeWallet","evmWallet","evmSigner","csReturn","signatureUrl","nodeApi","status","founder","slot","appliedAt","bondCs","bindNonce","orphans","divergences","inactiveReasons","version"}` (`status` one of `Applied`, `Active`, `Inactive`, `Exiting`, `Exited`, `Slashed`, `Rejected`, `Cancelled`; `founder` a JSON boolean, true only while the founder holds its set-0 signer key (Decision 14); `bindNonce` the nonce the next `Bind` or `Leave` signs); the list holds at most 100 records by id; `""` for an unknown or compacted id |
 | `getSignerSet(nonce)` | `{"nonce","signers","nodeWallets","evmWallets","foundersToAdd","freezeFounders","hash","recordedAt"}` (`-1` = latest; arrays parallel, sorted by signer; `nodeWallets` base58; `hash` = `hashStruct(SignerSet)`), or `""` when unknown or kept only as a hash (older than the last 64 sets) |
@@ -215,7 +238,7 @@ the order shown; amounts are strings.
 | `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
 | `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
 | `getVersions()` | `[{"version","retiresAt"}]`: the admitted versions (Decision 15), `retiresAt` -1 when not retiring; `[]` in Bootstrap, where any version of 1–80 characters passes |
-| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","csOverflow","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
+| `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 
 ## Lifecycle: Bootstrap, AwaitingVault, link (§5.14)
 
@@ -267,7 +290,8 @@ waits in the vault's queue), an `evmAddress` that is lowercase `0x`+40 hex, not 
 and not `USDC_TOKEN` (`address`), and a balance of `amount`. While paused only net amounts below
 1,000 csUSDC pass, none during a full pause (`paused`). The bridge fee goes to the fund, the net
 is burnt and recorded as a kind-0 claim. When 2 × `WITHDRAWAL_BUCKET` records are kept, the oldest
-`WITHDRAWAL_BUCKET` become one root (`getWithdrawalRoot`); relayers keep the full records.
+`WITHDRAWAL_BUCKET` become one root (`getWithdrawalRoot`); every 1,024 bucket roots fold into one
+fold root (`getWithdrawalFoldRoot`); relayers keep the full records.
 
 ## Relayer registry
 

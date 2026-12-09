@@ -134,3 +134,30 @@ def test_full_bond_table_evicts_stale_deposit(deploy_variant, clock, alice, bob,
     # the table is full again with a fresh deposit: the next newcomer evicts the next stale one
     r = t.pay(bm.key("dave"), "10000", "bond")
     assert r["ok"] and "evicted" in r["ret"]
+
+
+def test_full_claim_table_refuses_and_keeps_cs(deploy_variant, clock, alice, bob):
+    """D24: with the claim table full (variant MAX_CLAIMABLE = 1) withdrawBondDeposit and
+    cancelApplication refuse `limit` and the CS stay where they were; deliverCs (anyone) frees the slot."""
+    import bridge as bm
+    t = deploy_variant({"MAX_CLAIMABLE": "1L"})
+    rel = bm.make_relayers(1)[0]
+    assert t.pay(alice, "10000", "bond")["ok"]
+    assert t.pay(bob, "20000", "bond")["ok"]
+    bm.apply_relayer(t, rel)
+    clock.advance(days=7)
+    t.ok(alice, "withdrawBondDeposit")                       # the one slot
+    before = t.accounts()
+    t.fails(bob, "withdrawBondDeposit", prefix="limit")
+    t.fails(rel.node, "cancelApplication", prefix="limit")
+    after = t.accounts()                                     # I4 checked inside
+    assert after == before
+    assert Decimal(after["bondDeposits"]) == 20000 and Decimal(after["bonds"]) == 100000
+    assert t.getj("getRelayer", bm.L(0))["status"] == "Applied"
+    r = t.call(bob, "deliverCs", S(b58(alice)))              # anyone may deliver: frees the slot
+    assert r["ok"] and r["emitted"] == [(t.address, b58(alice), 10000, 0)]
+    t.ok(rel.node, "cancelApplication")
+    assert claimable(t, rel.csreturn) == 100000
+    t.fails(bob, "withdrawBondDeposit", prefix="limit")      # full again
+    a = t.accounts()
+    assert Decimal(a["csClaimable"]) == 100000 and Decimal(a["bondDeposits"]) == 20000

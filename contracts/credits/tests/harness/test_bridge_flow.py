@@ -130,13 +130,16 @@ def test_holder_policy(bridge, rels, alice, bob, erin):
     """D24: a new holder needs 1 csUSDC; a balance left below 0.01 goes to the dust (I5 exact)."""
     mint(bridge, rels, 0, alice, "10.05", TX0)                       # 10 net
     bridge.fails(alice, "transfer", S(b58(bob)), D("0.999999"), prefix="amount")
-    bridge.ok(alice, "approve", S(b58(erin)), D("5"))
+    bridge.ok(alice, "approve", S(b58(erin)), D("10"))
+    assert Decimal(bridge.get("allowance", S(b58(alice)), S(b58(erin)))) == Decimal("10")
     bridge.fails(erin, "transferFrom", S(b58(alice)), S(b58(bob)), D("0.5"), prefix="amount")
     bridge.ok(alice, "transfer", S(b58(bob)), D("1"))
     bridge.ok(alice, "transfer", S(b58(bob)), D("0.25"))              # an existing holder takes any amount
     assert Decimal(bridge.get("balanceOf", S(b58(bob)))) == Decimal("1.25")
+    bridge.fails(erin, "transferFrom", S(b58(alice)), S(b58(bob)), D("8.745"), prefix="amount")  # never sweeps
     bridge.ok(alice, "transfer", S(b58(bob)), D("8.745"))             # alice keeps 0.005: swept
     assert Decimal(bridge.get("balanceOf", S(b58(alice)))) == 0
+    assert Decimal(bridge.get("allowance", S(b58(alice)), S(b58(erin)))) == 0   # gone with the balance
     a = bridge.accounts()                                             # I5 with usdcDust, checked inside
     assert a["usdcDust"] == "0.005000" and a["supply"] == "10.050000"
     assert Decimal(a["balances"]) == Decimal("9.995")

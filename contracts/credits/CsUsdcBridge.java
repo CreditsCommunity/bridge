@@ -40,6 +40,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long BOND_MIN_PAYMENT = 10000L;
     static final long MAX_BOND_DEPOSITS = 64L;     // wallets with a bond paid before applyRelayer (Decision 7)
     static final long WITHDRAWAL_BUCKET = 256L;
+    static final int ROOT_FOLD = 1024;             // bucket roots folded into one fold root (D24)
+    static final int MAX_ROOT_FOLDS = 256;         // fold roots kept: 256 x 1,024 x 256 ≈ 67 M withdrawals
     static final String USDC_TOKEN = "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359";
 
     static final String NAME = "Credits Bridged USDC";
@@ -71,7 +73,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
     static final int MAX_ALLOWANCE_ENTRIES = 512;  // non-zero (owner, spender) allowances in all (D24)
-    static final int MAX_CLAIMABLE = 1024;         // wallets with CS claimable (D24; a full table never refuses a credit)
+    static final long MAX_CLAIMABLE = 1024L;       // wallets with CS claimable (D24; full: limit before any change)
     static final int MAX_RETURN_ADDRESSES = 512;   // wallets with a return address other than themselves (D24)
     static final int MAX_HOLDERS = 20_000;         // csUSDC balance entries (D24: fits 1,600 KB; mints exempt, see Ledger)
     static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
@@ -1068,11 +1070,18 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      *   csUSDC dust account (`dust`) and the entry is removed. The supply is unchanged, so §10 I5
      *   reads Σ balances + Σ bid escrow + buybackFund + dust = totalSupply, exactly (getAccounts
      *   reports it as usdcDust). Every balance entry is therefore ≥ 0.01 csUSDC.
-     * - transfer, transferFrom and credit (escrow returns, order-book fills: later tasks call credit,
-     *   never setUnits directly) apply both rules. mint (the bridge mint, §5.7.1) is exempt from
-     *   the 1-csUSDC rule and the cap: a refused mint would refuse every approval of that deposit id
-     *   for ever and stop the mint watermark; a minted new entry below 0.01 csUSDC goes to dust.
-     *   Holders created by mints count toward the cap, so transfers to new holders stop there.
+     * - Only transfer and transferFrom (the user's own moves) apply the 1-csUSDC rule and the cap.
+     *   mint (the bridge mint, §5.7.1) and settle (escrow returns and order-book fills of Tasks
+     *   12-13: they must use settle, never setUnits directly) are exempt: a refused mint would
+     *   refuse every approval of that deposit id for ever and stop the mint watermark, and a
+     *   refused settlement would trap an escrow or a fill. A new entry from them below 0.01
+     *   csUSDC goes to dust. Their holders count toward the cap, so transfers to new holders stop
+     *   there.
+     * - transferFrom never sweeps the owner: it is refused (`amount`) when it would leave the owner
+     *   0 < rest < 0.01 csUSDC (the owner did not consent to losing the rest).
+     * - A NEW allowance needs an owner with a balance entry (`state`), and the owner's allowances
+     *   are dropped when its balance entry is removed (emptied or swept), so the global allowance
+     *   bound cannot be filled by wallets that hold nothing.
      */
     static final class Ledger implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -1182,6 +1191,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
                 if (i >= 0) {
                     bal = Recs.remove(bal, BAL, i);
+                    dropAllowances(k);
                 }
                 return;
             }
@@ -1192,6 +1202,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             byte[] r = Recs.rec(BAL, k);
             Recs.putLong(r, 32, u);
             bal = Recs.insert(bal, BAL, -i - 1, r);
+        }
+
+        /** Removes every allowance of an owner (its balance entry is gone). */
+        private void dropAllowances(byte[] o) {
+            int from = Recs.lower(allow, ALW, o, 32);
+            int to = from;
+            while (to < allow.length / ALW && Recs.cmp(allow, to * ALW, o, 32) == 0) {
+                to++;
+            }
+            if (to > from) {
+                byte[] x = new byte[allow.length - (to - from) * ALW];
+                System.arraycopy(allow, 0, x, 0, from * ALW);
+                System.arraycopy(allow, to * ALW, x, from * ALW, allow.length - to * ALW);
+                allow = x;
+            }
         }
 
         /** The checked balance of from: at least v; returns it in units. */
@@ -1230,19 +1255,31 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (a.compareTo(v) < 0) {
                 throw err("amount", "allowance " + a.toPlainString() + " below " + v.toPlainString());
             }
+            byte[] fk = Addr.key(from);
+            long rest = debitable(fk, v) - units(v);
+            if (rest > 0 && rest < DUST_BELOW) {
+                throw err("amount", "would leave the owner " + amount(rest).toPlainString()
+                        + " csUSDC, below 0.01: transferFrom never sweeps the owner");
+            }
             transfer(from, to, v);
-            putAllowance(Addr.key(from), Addr.key(spender), a.subtract(v));
+            if (unitsOf(fk) >= 0) {                 // an emptied owner's allowances are gone with its balance
+                putAllowance(fk, Addr.key(spender), a.subtract(v));
+            }
         }
 
         /**
          * Sets (not adds) the allowance; zero removes it; at most MAX_ALLOWANCES spenders per owner
-         * and MAX_ALLOWANCE_ENTRIES non-zero allowances in all (`limit`; D24).
+         * and MAX_ALLOWANCE_ENTRIES non-zero allowances in all (`limit`; D24); a new one only from
+         * an owner with a balance (`state`).
          */
         void approve(String owner, String spender, BigDecimal v) {
             v = Amt.usdcOrZero(v);
             byte[] o = Addr.key(owner);
             byte[] sp = Addr.key(spender);
             boolean fresh = v.signum() != 0 && Recs.find(allow, ALW, pair(o, sp), 64) < 0;
+            if (fresh && unitsOf(o) < 0) {
+                throw err("state", "a new allowance needs a csUSDC balance");
+            }
             if (fresh && spenders(owner) >= MAX_ALLOWANCES) {
                 throw err("limit", "at most " + MAX_ALLOWANCES + " spenders per owner");
             }
@@ -1271,11 +1308,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /** The bridge mint (§5.7.1): exempt from the new-holder rule and the cap (see the class comment). */
         void mint(String to, BigDecimal v) {
             v = Amt.usdc(v);
-            byte[] k = Addr.key(to);
-            long nt = add(Math.max(0L, unitsOf(k)), units(v));
             BigDecimal supply = totalSupply.add(v);
             units(supply);
-            setUnits(k, nt);
+            settle(to, v);
             totalSupply = supply;
         }
 
@@ -1300,16 +1335,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             setUnits(k, b - units(v));
         }
 
-        /** Adds v to a balance without changing the supply (escrow, fund moves): the holder policy applies. */
-        void credit(String to, BigDecimal v) {
+        /**
+         * Adds v to a balance without changing the supply: escrow returns and order-book fills
+         * (Tasks 12-13). Never refused for the holder policy (no 1-csUSDC rule, no cap); a new
+         * entry below 0.01 csUSDC goes to dust.
+         */
+        void settle(String to, BigDecimal v) {
             v = Amt.usdc(v);
             byte[] k = Addr.key(to);
-            long u = units(v);
-            long t = unitsOf(k);
-            if (t < 0) {
-                admitNew(u, 0);
-            }
-            setUnits(k, add(Math.max(0L, t), u));
+            setUnits(k, add(Math.max(0L, unitsOf(k)), units(v)));
         }
 
         BigDecimal sumBalances() {
@@ -1345,12 +1379,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         byte[] claim = Recs.EMPTY;
         byte[] ret = Recs.EMPTY;
         BigDecimal dust = Amt.ZERO;
-        /**
-         * CS of claims pushed out of a full claimable table (D24): a liability (§10 I4), reported by
-         * getAccounts as csOverflow; not owed to a wallet any more (a later governance task may
-         * move it, e.g. to the fund). Only the smallest claims ever end here (see credit).
-         */
-        BigDecimal overflow = Amt.ZERO;
         byte[] bonds = Recs.EMPTY;
 
         private static BigDecimal claimAt(byte[] a, int i) {
@@ -1371,12 +1399,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * Adds CS owed to a wallet. Never refused for the table size (system credits: bond returns,
-         * rewards, refunds must not fail; D24): with MAX_CLAIMABLE entries and none for this wallet,
-         * the smallest claim (ties: lowest key) gives way when it is smaller than cs, its amount
-         * going to `overflow`; otherwise cs itself goes to `overflow`. So a claim is lost only when
-         * MAX_CLAIMABLE larger ones are waiting, and the claims that can never be delivered (below 0.001 CS)
-         * are the first to go. Anyone may deliverCs any wallet, which frees its entry.
+         * Adds CS owed to a wallet. At most MAX_CLAIMABLE claims (D24). A claim of at least
+         * MIN_DELIVERY is never dropped or displaced: with a full table and no entry for this
+         * wallet, the smallest claim below MIN_DELIVERY (which can never be delivered; ties: lowest
+         * key) goes to the CS dust and makes room; with none, the credit is refused (`limit`)
+         * before any change. Callers check canCredit before they change anything, so the CS stay in
+         * their source account (bond deposit, bond) and the call can be repeated once deliverCs
+         * (open to anyone) has freed a slot. Paths that must never fail (the mint conversion of
+         * Task 13, the rewards of Task 15) must deliver by emit in the same call, or keep the CS in
+         * their source account; they must not credit here.
          */
         void credit(String wallet, BigDecimal cs) {
             if (cs == null || cs.signum() < 0) {
@@ -1394,24 +1425,38 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             byte[] rec = Recs.rec(CLM, k);
             putClaim(rec, 0, cs);                                   // checks the encoding first
             if (claimableCount() >= MAX_CLAIMABLE) {
-                int small = smallestClaim();
-                BigDecimal v = claimAt(claim, small);
-                if (v.compareTo(cs) >= 0) {
-                    overflow = overflow.add(cs);
-                    return;
+                int small = undeliverable();
+                if (small < 0) {
+                    throw err("limit", "at most " + MAX_CLAIMABLE + " CS claims: deliverCs frees one");
                 }
-                overflow = overflow.add(v);
+                String gone = Base58.encode(Recs.slice(claim, small * CLM, 32));
+                dust = dust.add(claimAt(claim, small));
                 claim = Recs.remove(claim, CLM, small);
+                dropReturnIfIdle(gone);
                 i = Recs.find(claim, CLM, k, 32);
             }
             claim = Recs.insert(claim, CLM, -i - 1, rec);
         }
 
-        /** The index of the smallest claim (ties: the first, i.e. the lowest key). */
-        private int smallestClaim() {
-            int best = 0;
-            BigDecimal min = claimAt(claim, 0);
-            for (int j = 1; j < claimableCount(); j++) {
+        /** True when credit(wallet, any amount) would not be refused for the table size. */
+        boolean canCredit(String wallet) {
+            byte[] k = Addr.keyOrNull(wallet);
+            return k != null && (Recs.find(claim, CLM, k, 32) >= 0 || claimableCount() < MAX_CLAIMABLE
+                    || undeliverable() >= 0);
+        }
+
+        /** credit's precondition for callers that change state first: `limit` before any change. */
+        void checkCredit(String wallet) {
+            if (!canCredit(wallet)) {
+                throw err("limit", "at most " + MAX_CLAIMABLE + " CS claims: deliverCs frees one");
+            }
+        }
+
+        /** The smallest claim below MIN_DELIVERY (ties: the lowest key), or -1. */
+        private int undeliverable() {
+            int best = -1;
+            BigDecimal min = MIN_DELIVERY;
+            for (int j = 0; j < claimableCount(); j++) {
                 BigDecimal v = claimAt(claim, j);
                 if (v.compareTo(min) < 0) {
                     best = j;
@@ -1419,6 +1464,18 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             return best;
+        }
+
+        /** A wallet with neither a claim nor a bond deposit keeps no return address (D24). */
+        private void dropReturnIfIdle(String wallet) {
+            byte[] k = Addr.keyOrNull(wallet);
+            if (k == null || Recs.find(claim, CLM, k, 32) >= 0 || Recs.find(bonds, BND, k, 32) >= 0) {
+                return;
+            }
+            int i = Recs.find(ret, RET, k, 32);
+            if (i >= 0) {
+                ret = Recs.remove(ret, RET, i);
+            }
         }
 
         BigDecimal claimableOf(String wallet) {
@@ -1454,6 +1511,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             byte[] a = Addr.key(addr);
             if (i < 0) {
+                if (Recs.find(claim, CLM, k, 32) < 0 && Recs.find(bonds, BND, k, 32) < 0) {
+                    throw err("state", "a return address is set by a wallet with CS claimable or a bond deposit");
+                }
                 if (ret.length / RET >= MAX_RETURN_ADDRESSES) {
                     throw err("limit", "at most " + MAX_RETURN_ADDRESSES + " return addresses");
                 }
@@ -1478,6 +1538,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             int i = Recs.find(claim, CLM, Addr.key(wallet), 32);
             if (rest.signum() == 0) {
                 claim = Recs.remove(claim, CLM, i);
+                dropReturnIfIdle(wallet);
             } else {
                 putClaim(claim, i, rest);
             }
@@ -1565,8 +1626,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     continue;
                 }
                 String w = Base58.encode(Recs.slice(bonds, i * BND, 32));
-                if (applied != null && applied.has(w)) {
-                    continue;
+                if ((applied != null && applied.has(w)) || !canCredit(w)) {
+                    continue;                       // canCredit: the evicted deposit must find a claim slot
                 }
                 if (pick == null || at < pickAt || (at == pickAt && w.compareTo(pick) < 0)) {
                     pick = w;
@@ -1577,8 +1638,22 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("limit", "at most " + MAX_BOND_DEPOSITS + " bond deposits and none can be evicted");
             }
             evictedWallet = pick;
-            evictedAmount = removeBondDeposit(pick);
-            credit(pick, evictedAmount);
+            evictedAmount = bondToClaim(pick);
+        }
+
+        /**
+         * Moves a wallet's whole bond deposit to its claim and returns the amount; `limit` before
+         * any change when the claim table has no slot (checkCredit).
+         */
+        BigDecimal bondToClaim(String w) {
+            BigDecimal v = bondDeposit(w);
+            if (v == null) {
+                throw err("bond", "no bond deposit");
+            }
+            checkCredit(w);
+            credit(w, v);
+            removeBondDeposit(w);
+            return v;
         }
 
         /** Takes the whole deposit of a wallet out and returns it. */
@@ -1590,6 +1665,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             BigDecimal v = Ledger.amount(Recs.getLong(bonds, i * BND + 32));
             bonds = Recs.remove(bonds, BND, i);
+            dropReturnIfIdle(w);
             return v;
         }
 
@@ -2187,12 +2263,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * oldest WITHDRAWAL_BUCKET become one Merkle root (leaves = the claim hashes in id order;
      * buckets are always full, so the tree has depth DEPTH and no promoted leaf, Decision 13). So
      * between BUCKET and KEEP - 1 records are kept in full. Sizes derive from the constant (F12).
+     * Every ROOT_FOLD bucket roots are folded into one fold root (Merkle over the bucket roots in
+     * bucket order, depth FOLD_DEPTH, D24); at most MAX_ROOT_FOLDS folds, so at most
+     * MAX_WITHDRAWALS withdrawals ever (`limit` beyond). Proof of withdrawal id: leaf (its claim
+     * hash) → bucket root (DEPTH siblings, index id mod BUCKET) → fold root (FOLD_DEPTH siblings,
+     * index bucket mod ROOT_FOLD) for a folded bucket; relayers keep the records and bucket roots.
      *
      * Records are stored packed (one byte[] per id, ids firstKept.. in order; D24 state budget):
      * kind(1) ‖ from32 ‖ to20 ‖ time(8) ‖ units(amount)(8), and for kind 1 ‖ creditsTo32 ‖
      * fallback20. The claim hash is not stored: it is hashClaim of the record's own fields, so get()
      * and compact() recompute it (add() checks that the caller's hash is that one). get() rebuilds a
-     * WRecord. The roots are one byte[] of 32 bytes per bucket.
+     * WRecord. Bucket roots of the open fold and fold roots: one byte[] each, 32 bytes per root.
      */
     static final class Withdrawals implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -2210,8 +2291,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         private static final int O_FROM = 1, O_TO = 33, O_TIME = 53, O_AMOUNT = 61, LEN0 = 69,
                 O_CREDITS_TO = 69, O_FALLBACK = 101, LEN1 = 121;
 
+        /** Withdrawals ever recorded: a burn above it is refused (`limit`; ≈ 367 years at 500 a day). */
+        static final long MAX_WITHDRAWALS = (long) MAX_ROOT_FOLDS * ROOT_FOLD * WITHDRAWAL_BUCKET;
+        static final int FOLD_DEPTH = Integer.numberOfTrailingZeros(ROOT_FOLD);
+
+        static {
+            if (ROOT_FOLD < 2 || Integer.bitCount(ROOT_FOLD) != 1) {
+                throw new IllegalStateException("state: ROOT_FOLD must be a power of two");
+            }
+        }
+
         final java.util.ArrayList<byte[]> recent = new java.util.ArrayList<>();   // ids firstKept + i; < KEEP
-        byte[] roots = Recs.EMPTY;      // 32 bytes per bucket (§5.1), bucket order
+        /** Bucket roots of the open fold: buckets folds() x ROOT_FOLD.., 32 bytes each, < ROOT_FOLD. */
+        byte[] roots = Recs.EMPTY;
+        /** Fold roots: Merkle root of ROOT_FOLD consecutive bucket roots, 32 bytes each, ≤ MAX_ROOT_FOLDS. */
+        byte[] folds = Recs.EMPTY;
         private long next;
         private long firstKept;
 
@@ -2223,8 +2317,18 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return firstKept;
         }
 
+        /** Buckets compacted so far (folded or not). */
         int buckets() {
-            return roots.length / 32;
+            return folds() * ROOT_FOLD + roots.length / 32;
+        }
+
+        int folds() {
+            return folds.length / 32;
+        }
+
+        /** The root of fold f (buckets [f x ROOT_FOLD, (f + 1) x ROOT_FOLD)), or null. */
+        byte[] foldRoot(long f) {
+            return f < 0 || f >= folds() ? null : Recs.slice(folds, 32 * (int) f, 32);
         }
 
         int kept() {
@@ -2270,9 +2374,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return Eip712.hashClaim(id, p[0], to, amount, null, null);
         }
 
-        /** The root of a compacted bucket (ids [bucket x BUCKET, (bucket + 1) x BUCKET)), or null. */
+        /**
+         * The root of a compacted bucket (ids [bucket x BUCKET, (bucket + 1) x BUCKET)) while its fold
+         * is open, else null (the fold root covers it).
+         */
         byte[] root(long bucket) {
-            return bucket < 0 || bucket >= buckets() ? null : Recs.slice(roots, 32 * (int) bucket, 32);
+            long i = bucket - (long) folds() * ROOT_FOLD;      // folded buckets: their fold root only
+            return i < 0 || bucket >= buckets() ? null : Recs.slice(roots, 32 * (int) i, 32);
         }
 
         /** Up to min(count, MAX_LIST) kept records from id on; compacted ids are skipped. */
@@ -2293,6 +2401,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          */
         long add(int kind, String from, String to, String creditsTo, String fallback, BigDecimal net, long now,
                  byte[] hash) {
+            if (next >= MAX_WITHDRAWALS) {
+                throw err("limit", "at most " + MAX_WITHDRAWALS + " withdrawals");
+            }
             byte[] p = new byte[kind == Eip712.KIND_MIGRATION ? LEN1 : LEN0];
             p[0] = (byte) kind;
             put(p, O_FROM, canonical(from));
@@ -2344,6 +2455,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             roots = x;
             recent.subList(0, BUCKET).clear();
             firstKept += BUCKET;
+            if (roots.length / 32 == ROOT_FOLD) {
+                fold();
+            }
+        }
+
+        /** The ROOT_FOLD bucket roots of the open fold become one fold root (ROOT_FOLD − 1 hashes). */
+        private void fold() {
+            java.util.List<byte[]> leaves = new java.util.ArrayList<>(ROOT_FOLD);
+            for (int i = 0; i < ROOT_FOLD; i++) {
+                leaves.add(Recs.slice(roots, 32 * i, 32));
+            }
+            byte[] x = Arrays.copyOf(folds, folds.length + 32);
+            System.arraycopy(Merkle.root(leaves), 0, x, folds.length, 32);
+            folds = x;
+            roots = Recs.EMPTY;
         }
 
         /**
@@ -4636,7 +4762,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (now < at + BOND_DEPOSIT_LOCK_MS) {
             throw err("time", "a bond deposit is locked for 7 days after the last payment");
         }
-        csBook.credit(initiator, csBook.removeBondDeposit(initiator));
+        csBook.bondToClaim(initiator);
     }
 
     // ---- Bridge (§5.4, §5.7) ------------------------------------------------------------------
@@ -4782,6 +4908,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (now < r.appliedAt + APPLICATION_LOCK_MS) {
             throw err("time", "an application is cancelled at least 7 days after applying");
         }
+        csBook.checkCredit(r.csReturn);            // limit before any change: the bond stays (D24)
         csBook.credit(r.csReturn, r.bondCs);
         r.bondCs = Amt.ZERO;
         r.status = RS_CANCELLED;
@@ -5216,9 +5343,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (now < r.exitAt + AWAITING_EXIT_MS) {
                 throw err("time", "a founder that left in AwaitingVault withdraws 7 days after leaving");
             }
-            r.status = RS_EXITED;
         } else {
             throw err("state", "status " + Relayer.STATUS[r.status] + ": no bond to withdraw now");
+        }
+        csBook.checkCredit(r.csReturn);            // limit before any change: the bond stays (D24)
+        if (r.status == RS_EXITING) {
+            r.status = RS_EXITED;
         }
         csBook.credit(r.csReturn, r.bondCs);
         r.bondCs = Amt.ZERO;
@@ -5314,10 +5444,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         return sb.append(']').toString();
     }
 
-    /** The Merkle root of a compacted bucket of WITHDRAWAL_BUCKET withdrawals, or "". */
+    /**
+     * The Merkle root of a compacted bucket of WITHDRAWAL_BUCKET withdrawals while its fold is
+     * open, or "" (not compacted yet, or folded: see getWithdrawalFoldRoot).
+     */
     @Getter
     public String getWithdrawalRoot(long bucket) {
         byte[] r = withdrawals.root(bucket);
+        return r == null ? "" : Hex.of(r);
+    }
+
+    /** The Merkle root of the ROOT_FOLD bucket roots of fold f (buckets f x ROOT_FOLD..), or "". */
+    @Getter
+    public String getWithdrawalFoldRoot(long fold) {
+        byte[] r = withdrawals.foldRoot(fold);
         return r == null ? "" : Hex.of(r);
     }
 
@@ -5542,8 +5682,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /**
      * Every account of the two ledgers (§10 I4, I5): csUSDC (supply, balances, bid escrow, fund, dust:
      * balances left below 0.01 csUSDC, D24) and
-     * CS (claimable, overflow of a full claimable table, ask escrow, bonds, bond deposits, slash
-     * reserve, dust, liabilities). Areas not
+     * CS (claimable, ask escrow, bonds, bond deposits, slash reserve, dust, liabilities; claims
+     * and dust may hold more than 6 decimals: each is shown rounded down and csLiabilities is the
+     * sum of the shown values, so the identity is exact and the hidden part is below 2 x 10^-6). Areas not
      * built yet report 0. It iterates the balances, so it is a getter only.
      */
     @Getter
@@ -5555,14 +5696,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("fund", rewards.buybackFund)
                 .put("usdcDust", ledger.dust)
                 .put("csClaimable", csBook.sumClaimable().setScale(6, RoundingMode.DOWN))
-                .put("csOverflow", csBook.overflow.setScale(6, RoundingMode.DOWN))
                 .put("asksEscrow", Amt.ZERO)
                 .put("bonds", registry.sumBonds())
                 .put("bondDeposits", csBook.sumBondDeposits())
                 .put("reserve", Amt.ZERO)
-                .put("dust", csBook.dust)
-                .put("csLiabilities", csBook.sumClaimable().add(csBook.overflow).add(registry.sumBonds())
-                        .add(csBook.sumBondDeposits()).add(csBook.dust).setScale(6, RoundingMode.DOWN))
+                .put("dust", csBook.dust.setScale(6, RoundingMode.DOWN))
+                .put("csLiabilities", csBook.sumClaimable().setScale(6, RoundingMode.DOWN).add(registry.sumBonds())
+                        .add(csBook.sumBondDeposits()).add(csBook.dust.setScale(6, RoundingMode.DOWN)))
                 .end();
     }
 }

@@ -150,6 +150,47 @@ final class WithdrawalsTest {
         Check.eq((long) (3 * BUCKET), w.next());
     }
 
+    /**
+     * D24: the ROOT_FOLD-th bucket root folds the open bucket roots into one fold root; a folded
+     * bucket is proven leaf → bucket root → fold root. (The first ROOT_FOLD - 1 roots are set
+     * directly: 262,144 real withdrawals would be slow here.)
+     */
+    static void testBucketRootsFold() {
+        CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
+        int fold = CsUsdcBridge.ROOT_FOLD;
+        List<byte[]> roots = new ArrayList<>();
+        byte[] pre = new byte[32 * (fold - 1)];
+        for (int b = 0; b < fold - 1; b++) {
+            roots.add(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(5000 + b)));
+            System.arraycopy(roots.get(b), 0, pre, 32 * b, 32);
+        }
+        w.roots = pre;
+        Check.eq(fold - 1, w.buckets());
+        Check.isTrue(w.root(fold - 2) != null && w.foldRoot(0) == null, "open fold");
+        for (long i = 0; i < 2 * BUCKET; i++) {
+            add(w, i);                               // compacts ids 0..BUCKET-1 as bucket ROOT_FOLD - 1
+        }
+        Check.eq(fold, w.buckets());
+        Check.eq(1, w.folds());
+        Check.eq(0, w.roots.length);
+        Check.isTrue(w.root(0) == null && w.root(fold - 1) == null, "folded buckets have no bucket root");
+        List<byte[]> leaves = new ArrayList<>();
+        for (long i = 0; i < BUCKET; i++) {
+            leaves.add(leaf(i));
+        }
+        byte[] bucketRoot = CsUsdcBridge.Merkle.root(leaves);
+        roots.add(bucketRoot);
+        Check.eq(CsUsdcBridge.Hex.of(CsUsdcBridge.Merkle.root(roots)), CsUsdcBridge.Hex.of(w.foldRoot(0)));
+        // proof of the leaf at index 9 of that bucket: to its bucket root, then to the fold root
+        byte[][] up = path(leaves, 9);
+        Check.isTrue(CsUsdcBridge.Merkle.verify(leaf(9), 9, up, bucketRoot), "leaf -> bucket root");
+        byte[][] top = path(roots, fold - 1);
+        Check.eq(CsUsdcBridge.Withdrawals.FOLD_DEPTH, top.length);
+        Check.isTrue(CsUsdcBridge.Merkle.verify(bucketRoot, fold - 1, top, w.foldRoot(0)), "bucket root -> fold root");
+        Check.isTrue(w.foldRoot(1) == null && w.foldRoot(-1) == null, "one fold");
+        Check.eq((long) CsUsdcBridge.MAX_ROOT_FOLDS * fold * BUCKET, CsUsdcBridge.Withdrawals.MAX_WITHDRAWALS);
+    }
+
     static void testGetFromCapsAt100() {
         int extra = BUCKET / 2 + 44;                  // one compaction only: kept = BUCKET + extra
         CsUsdcBridge.Withdrawals w = filled(2 * BUCKET + extra);

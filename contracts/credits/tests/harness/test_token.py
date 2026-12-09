@@ -40,8 +40,10 @@ def test_transfer_to_invalid_address_refused(bridge, alice):
 
 
 def test_approve_and_getters(bridge, alice, bob):
-    bridge.ok(alice, "approve", S(b58(bob)), D("2.5"))
-    assert Decimal(bridge.get("allowance", S(b58(alice)), S(b58(bob)))) == Decimal("2.5")
+    """D24: a new allowance needs a csUSDC balance (test_bridge_flow.py::test_holder_policy sets one)."""
+    bridge.fails(alice, "approve", S(b58(bob)), D("2.5"), prefix="state")
+    bridge.ok(alice, "approve", S(b58(bob)), D("0"))                   # a zero stores nothing
+    assert Decimal(bridge.get("allowance", S(b58(alice)), S(b58(bob)))) == 0
     bridge.fails(alice, "approve", S(b58(bob)), D("0.0000001"), prefix="amount")
     assert Decimal(bridge.get("balanceOf", S(b58(alice)))) == 0
     bridge.accounts()

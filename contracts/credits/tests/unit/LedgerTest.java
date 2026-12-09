@@ -9,6 +9,15 @@ final class LedgerTest {
         return new BigDecimal(s);
     }
 
+    /** A ledger where each owner holds 100 csUSDC (a new allowance needs a balance, D24). */
+    private static CsUsdcBridge.Ledger funded(String... owners) {
+        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        for (String o : owners) {
+            l.mint(o, d("100"));
+        }
+        return l;
+    }
+
     /** I5 of the ledger alone: Σ balances + dust = supply (no fund here). */
     private static void i5(CsUsdcBridge.Ledger l) {
         Check.eq(l.totalSupply, l.sumBalances().add(l.dust));
@@ -53,7 +62,7 @@ final class LedgerTest {
     }
 
     static void testApproveSetsNotAdds() {
-        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        CsUsdcBridge.Ledger l = funded(A);
         l.approve(A, S, d("5"));
         l.approve(A, S, d("3"));
         Check.eq("3.000000", l.allowance(A, S).toPlainString());
@@ -64,7 +73,7 @@ final class LedgerTest {
     }
 
     static void testApproveZeroRemoves() {
-        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        CsUsdcBridge.Ledger l = funded(A);
         l.approve(A, S, d("5"));
         l.approve(A, T, d("1"));
         l.approve(A, S, d("0"));
@@ -76,7 +85,7 @@ final class LedgerTest {
     }
 
     static void testAllowanceLimit20() {
-        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        CsUsdcBridge.Ledger l = funded(A, B, Keys.wallet(0, 0));
         for (int i = 0; i < 20; i++) {
             l.approve(A, Keys.wallet(3, i), d("1"));
         }
@@ -94,7 +103,7 @@ final class LedgerTest {
 
     /** Allowances up to Amt.MAX_USDC (10^21 units, 9 bytes) round-trip exactly. */
     static void testLargeAllowanceRoundTrip() {
-        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        CsUsdcBridge.Ledger l = funded(A);
         l.approve(A, S, d("1000000000000000"));
         Check.eq("1000000000000000.000000", l.allowance(A, S).toPlainString());
         l.approve(A, S, d("999999999999999.999999"));
@@ -127,11 +136,11 @@ final class LedgerTest {
         Check.eq("3.000000", l.balance(A).toPlainString());
         Check.throwsPrefix("amount", () -> l.burn(A, d("3.000001")));
         Check.throwsPrefix("amount", () -> l.mint(A, d("0")));
-        // debit and credit move funds without changing the supply (escrow, fund)
+        // debit and settle move funds without changing the supply (escrow, fund)
         l.debit(A, d("1"));
         Check.eq("6.000000", l.totalSupply.toPlainString());
         Check.eq("2.000000", l.balance(A).toPlainString());
-        l.credit(C, d("1"));
+        l.settle(C, d("1"));
         Check.eq("1.000000", l.balance(C).toPlainString());
         Check.throwsPrefix("amount", () -> l.debit(A, d("2.000001")));
         l.burn(A, d("2"));
@@ -217,7 +226,6 @@ final class LedgerTest {
         Check.eq("amount: new holder needs at least 1 csUSDC",
                 Check.throwsPrefix("amount", () -> l.transfer(A, B, d("0.999999"))));
         Check.throwsPrefix("amount", () -> l.transferFrom(S, A, B, d("0.5")));
-        Check.throwsPrefix("amount", () -> l.credit(B, d("0.999999")));
         Check.eq("10.000000", l.balance(A).toPlainString());
         Check.eq("10.000000", l.allowance(A, S).toPlainString());
         Check.eq(1, l.holders());
@@ -247,13 +255,17 @@ final class LedgerTest {
         l.transfer(A, B, d("0.99"));                 // A keeps exactly 0.01: no sweep
         Check.eq("0.010000", l.balance(A).toPlainString());
         Check.eq("0.009999", l.dust.toPlainString());
-        // transferFrom, debit and burn sweep the same way
+        // transferFrom never sweeps the owner (D24): refused; emptying it is fine and drops its allowances
         l.approve(B, S, d("100"));
-        l.transferFrom(S, B, A, d("9.98"));          // B keeps 0.000001
+        Check.throwsPrefix("amount", () -> l.transferFrom(S, B, A, d("9.98")));     // would keep 0.000001
+        Check.eq("9.980001", l.balance(B).toPlainString());
+        l.transferFrom(S, B, A, d("9.980001"));
         Check.eq("0.000000", l.balance(B).toPlainString());
-        Check.eq("0.010000", l.dust.toPlainString());
-        Check.eq("90.020000", l.allowance(B, S).toPlainString());
-        l.debit(A, d("9.985"));                      // A had 9.99: keeps 0.005
+        Check.eq("0.009999", l.dust.toPlainString());
+        Check.eq("0.000000", l.allowance(B, S).toPlainString());
+        Check.eq(0, l.allowanceCount());
+        // debit and burn sweep
+        l.debit(A, d("9.985"));                      // A had 9.990001: keeps 0.005001
         Check.eq("0.015000", l.dust.toPlainString());
         Check.eq(0, l.holders());
         Check.eq("10.000000", l.totalSupply.toPlainString());
@@ -281,7 +293,6 @@ final class LedgerTest {
         String h1 = Keys.wallet(5, 1);
         Check.eq("limit: at most " + cap + " csUSDC holders",
                 Check.throwsPrefix("limit", () -> l.transfer(h0, A, d("1"))));
-        Check.throwsPrefix("limit", () -> l.credit(A, d("1")));
         Check.eq(cap, l.holders());
         l.transfer(h0, h1, d("1"));                  // between existing holders: fine
         l.transfer(h0, A, d("1"));                   // h0 leaves the table in the same transfer: room for A
@@ -337,8 +348,11 @@ final class LedgerTest {
 
     /** D24: at most MAX_ALLOWANCE_ENTRIES non-zero allowances in all; changing or zeroing one is always fine. */
     static void testGlobalAllowanceBound() {
-        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        CsUsdcBridge.Ledger l = funded(A);
         int n = CsUsdcBridge.MAX_ALLOWANCE_ENTRIES;
+        for (int a = 0; a < n / 10 + 1; a++) {
+            l.mint(Keys.wallet(8, a), d("1"));
+        }
         for (int a = 0; a < n; a++) {
             l.approve(Keys.wallet(8, a / 10), Keys.wallet(9, a), d("1"));
         }
@@ -350,5 +364,49 @@ final class LedgerTest {
         l.approve(Keys.wallet(8, 0), Keys.wallet(9, 0), d("0"));   // room again
         l.approve(A, S, d("1"));
         Check.eq(n, l.allowanceCount());
+    }
+
+    /** D24: a new allowance needs a balance entry; the owner's allowances go when the entry goes. */
+    static void testAllowancesBelongToHolders() {
+        CsUsdcBridge.Ledger l = funded(A);
+        Check.eq("state: a new allowance needs a csUSDC balance",
+                Check.throwsPrefix("state", () -> l.approve(B, S, d("1"))));
+        l.approve(B, S, d("0"));                     // a zero stores nothing: fine
+        l.approve(A, S, d("5"));
+        l.approve(A, T, d("6"));
+        l.mint(B, d("3"));
+        l.approve(B, S, d("1"));
+        l.transfer(A, C, d("99.995"));               // A keeps 0.005: swept, its allowances dropped
+        Check.eq("0.000000", l.allowance(A, S).toPlainString());
+        Check.eq("0.000000", l.allowance(A, T).toPlainString());
+        Check.eq("1.000000", l.allowance(B, S).toPlainString());
+        Check.eq(1, l.allowanceCount());
+        l.burn(B, d("3"));                           // emptied by burn: dropped too
+        Check.eq(0, l.allowanceCount());
+        Check.throwsPrefix("amount", () -> l.transferFrom(S, B, C, d("1")));
+    }
+
+    /** settle (escrow returns, fills): no 1-csUSDC rule, no cap; a new entry below 0.01 goes to dust. */
+    static void testSettleExemptFromHolderPolicy() {
+        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        int cap = CsUsdcBridge.MAX_HOLDERS;
+        byte[] bal = new byte[cap * CsUsdcBridge.Ledger.BAL];
+        for (int i = 0; i < cap; i++) {
+            System.arraycopy(Keys.key(5, i), 0, bal, i * CsUsdcBridge.Ledger.BAL, 32);
+            CsUsdcBridge.Recs.putLong(bal, i * CsUsdcBridge.Ledger.BAL + 32, 2_000_000L);
+        }
+        l.bal = bal;
+        l.totalSupply = d("2").multiply(BigDecimal.valueOf(cap)).setScale(6);
+        l.debit(Keys.wallet(5, 0), d("1"));          // 1 csUSDC in escrow
+        l.debit(Keys.wallet(5, 1), d("1"));
+        l.settle(A, d("0.5"));                       // at the cap, below 1: settled
+        Check.eq("0.500000", l.balance(A).toPlainString());
+        Check.eq(cap + 1, l.holders());
+        l.settle(B, d("0.005"));                     // below 0.01: dust, no entry
+        Check.eq("0.005000", l.dust.toPlainString());
+        Check.eq(cap + 1, l.holders());
+        l.settle(A, d("1.495"));
+        Check.eq("1.995000", l.balance(A).toPlainString());
+        Check.eq(l.totalSupply, l.sumBalances().add(l.dust));
     }
 }

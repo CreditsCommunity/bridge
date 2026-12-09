@@ -43,6 +43,9 @@ final class CsBookTest {
     static void testReturnAddressDefaultsToWallet() {
         CsUsdcBridge.CsBook b = new CsUsdcBridge.CsBook();
         Check.eq(W, b.returnOf(W));
+        Check.throwsPrefix("state", () -> b.setReturn(W, X));      // D24: needs a claim or a bond deposit
+        b.credit(W, d("1"));
+        b.credit(W2, d("1"));
         b.setReturn(W, X);
         Check.eq(X, b.returnOf(W));
         Check.eq(W2, b.returnOf(W2));
@@ -178,45 +181,86 @@ final class CsBookTest {
         return k;
     }
 
-    /**
-     * D24: a full claimable table never refuses a credit: the smallest claim gives way (to the
-     * overflow) when the new one is larger, else the new one goes to the overflow; existing
-     * entries always grow; the CS total (claims + overflow) is exact.
-     */
-    static void testFullClaimTableNeverRefuses() {
+    private static CsUsdcBridge.CsBook fullTable() {
         CsUsdcBridge.CsBook b = new CsUsdcBridge.CsBook();
-        int n = CsUsdcBridge.MAX_CLAIMABLE;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < (int) CsUsdcBridge.MAX_CLAIMABLE; i++) {
             b.credit(Keys.wallet(6, i), d("10").add(BigDecimal.valueOf(i)));
         }
-        b.credit(Keys.wallet(6, 7), d("0.0005"));     // existing entry grows: 17.0005
+        return b;
+    }
+
+    /**
+     * D24: a full claim table never drops or displaces a claim ≥ 0.001 CS: a credit to a new wallet
+     * is refused (limit) before any change; existing entries still grow; a delivery frees a slot;
+     * only undeliverable claims (< 0.001) are displaced, into the CS dust (I4 exact).
+     */
+    static void testFullClaimTableRefusesWithoutLoss() {
+        CsUsdcBridge.CsBook b = fullTable();
+        int n = (int) CsUsdcBridge.MAX_CLAIMABLE;
+        b.credit(Keys.wallet(6, 7), d("0.0005"));     // an existing entry grows
         BigDecimal total = b.sumClaimable();
+        Check.isTrue(!b.canCredit(A));
+        Check.throwsPrefix("limit", () -> b.checkCredit(A));
+        Check.throwsPrefix("limit", () -> b.credit(A, d("100000")));
+        Check.eq(total, b.sumClaimable());
         Check.eq(n, b.claimableCount());
-        b.credit(A, d("5"));                          // smaller than every claim: overflow
-        Check.eq("5", b.overflow.stripTrailingZeros().toPlainString());
-        Check.eq("0.000000", b.claimableOf(A).toPlainString());
-        b.credit(W, d("100000"));                     // larger: the smallest (wallet 0, 10 CS) gives way
-        Check.eq("100000", b.claimableOf(W).toPlainString());
-        Check.eq("0.000000", b.claimableOf(Keys.wallet(6, 0)).toPlainString());
-        Check.eq("15", b.overflow.stripTrailingZeros().toPlainString());
+        Check.eq("0.000000", b.dust.toPlainString());
+        // a delivery (deliverCs is open to anyone) frees the slot
+        Check.eq("10.000000", b.takeForDelivery(Keys.wallet(6, 0)).toPlainString());
+        Check.isTrue(b.canCredit(A));
+        b.credit(A, d("100000"));
         Check.eq(n, b.claimableCount());
-        Check.eq(total.add(d("5")).add(d("100000")), b.sumClaimable().add(b.overflow));
-        // ties on the smallest amount: the lowest key gives way
-        b.credit(Keys.wallet(6, 0), d("11"));         // equals wallet 1's 11 CS: not larger -> overflow
-        Check.eq("26", b.overflow.stripTrailingZeros().toPlainString());
-        b.credit(X, d("11.5"));
+        // an undeliverable leftover is displaced into the dust: the smallest, ties to the lowest key
+        b.takeForDelivery(Keys.wallet(6, 7));         // 17.0005 -> 17.000500 delivered, nothing left
+        b.credit(Keys.wallet(6, 7), d("0.0004"));
+        b.takeForDelivery(Keys.wallet(6, 1));
+        b.credit(Keys.wallet(6, 1), d("0.0004"));     // two claims of 0.0004: wallet 1 has the lower key
+        BigDecimal before = b.sumClaimable().add(b.dust);
+        b.credit(W, d("3"));
         Check.eq("0.000000", b.claimableOf(Keys.wallet(6, 1)).toPlainString());
-        Check.eq("11.5", b.claimableOf(X).toPlainString());
-        // a delivery frees an entry
-        b.takeForDelivery(W);
-        Check.eq(n - 1, b.claimableCount());
-        b.credit(N, d("0.000001"));
+        Check.eq("0.0004", b.claimableOf(Keys.wallet(6, 7)).toPlainString());
+        Check.eq(d("0.0004"), b.dust.stripTrailingZeros());
+        Check.eq(before.add(d("3")), b.sumClaimable().add(b.dust));
         Check.eq(n, b.claimableCount());
+    }
+
+    /** withdrawBondDeposit's move: a full table refuses `limit` and the deposit stays whole. */
+    static void testBondToClaimRefusesOnFullTable() {
+        CsUsdcBridge.CsBook b = fullTable();
+        b.addBondDeposit(W, d("10000"), d("100000"), 1L);
+        Check.throwsPrefix("limit", () -> b.bondToClaim(W));
+        Check.eq("10000.000000", b.bondDeposit(W).toPlainString());
+        Check.eq(1L, b.bondDepositAt(W));
+        b.takeForDelivery(Keys.wallet(6, 3));
+        Check.eq("10000.000000", b.bondToClaim(W).toPlainString());
+        Check.isTrue(b.bondDeposit(W) == null);
+        Check.eq("10000", b.claimableOf(W).stripTrailingZeros().toPlainString());
+    }
+
+    /** A full table: an eviction skips a deposit whose wallet cannot get a claim slot. */
+    static void testEvictionSkipsWalletWithoutClaimSlot() {
+        CsUsdcBridge.CsBook b = fullTable();
+        fill(b, 64, 1000L);
+        // no depositor holds a claim entry and no claim is undeliverable: nothing can be evicted
+        Check.throwsPrefix("limit", () -> b.addBondDeposit(N, d("10000"), d("100000"), 1000L + WEEK));
+        Check.eq(64, b.bondDepositCount());
+        // w(9) holds a claim entry: it is the one evicted (its deposit is added to that claim)
+        CsUsdcBridge.CsBook c = fullTable();
+        c.takeForDelivery(Keys.wallet(6, 0));
+        fill(c, 64, 1000L);
+        c.credit(w(9), d("1"));                       // takes the freed slot
+        c.addBondDeposit(N, d("10000"), d("100000"), 1000L + WEEK);
+        Check.eq(w(9), c.evictedWallet);
+        Check.eq("10001", c.claimableOf(w(9)).stripTrailingZeros().toPlainString());
     }
 
     static void testReturnAddressBound() {
         CsUsdcBridge.CsBook b = new CsUsdcBridge.CsBook();
         int n = CsUsdcBridge.MAX_RETURN_ADDRESSES;
+        for (int i = 0; i < n + 1; i++) {
+            b.credit(Keys.wallet(6, i), d("1"));
+        }
+        b.credit(W, d("1"));
         for (int i = 0; i < n; i++) {
             b.setReturn(Keys.wallet(6, i), A);
         }
@@ -228,4 +272,23 @@ final class CsBookTest {
         b.setReturn(W, X);                           // room again
         Check.eq(X, b.returnOf(W));
     }
+
+    /** D24: the return address is dropped once the wallet has neither a claim nor a bond deposit. */
+    static void testReturnAddressDroppedWhenIdle() {
+        CsUsdcBridge.CsBook b = new CsUsdcBridge.CsBook();
+        b.credit(W, d("5"));
+        b.setReturn(W, X);
+        b.addBondDeposit(W, d("10000"), d("100000"), 1L);
+        b.takeForDelivery(W);                         // claim gone, deposit left: kept
+        Check.eq(X, b.returnOf(W));
+        Check.eq("10000.000000", b.bondToClaim(W).toPlainString());   // deposit -> claim: kept
+        Check.eq(X, b.returnOf(W));
+        b.takeForDelivery(W);                         // neither: dropped
+        Check.isTrue(!b.hasReturn(W));
+        b.addBondDeposit(W2, d("10000"), d("100000"), 1L);
+        b.setReturn(W2, X);
+        b.removeBondDeposit(W2);                      // (applyRelayer) deposit gone, no claim: dropped
+        Check.isTrue(!b.hasReturn(W2));
+    }
+
 }

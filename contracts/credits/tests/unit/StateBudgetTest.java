@@ -21,10 +21,9 @@ final class StateBudgetTest {
     static final int HOLDERS = CsUsdcBridge.MAX_HOLDERS;    // csUSDC balances: the cap (D24)
     // assumptions for the maps that have no bound in code
     static final int ALLOWANCES = CsUsdcBridge.MAX_ALLOWANCE_ENTRIES;      // bound in code (D24)
-    static final int CLAIMABLE = CsUsdcBridge.MAX_CLAIMABLE;                // bound in code (D24)
+    static final int CLAIMABLE = (int) CsUsdcBridge.MAX_CLAIMABLE;               // bound in code (D24)
     static final int RETURN_ADDRESSES = CsUsdcBridge.MAX_RETURN_ADDRESSES;  // bound in code (D24)
-    // the one assumption left: withdrawal roots grow by one per WITHDRAWAL_BUCKET withdrawals
-    static final int ROOT_BUCKETS = 4_096;          // ≈ 1.05 M withdrawals at 256: ~5.7 years at 500 a day
+    // withdrawal roots: at most ROOT_FOLD - 1 open bucket roots and MAX_ROOT_FOLDS fold roots (in code)
 
     static String wallet(int tag, int i) {
         byte[] k = new byte[32];
@@ -124,7 +123,7 @@ final class StateBudgetTest {
         return m;
     }
 
-    /** The largest record window (KEEP - 1 records, half of them kind 1) plus ROOT_BUCKETS roots. */
+    /** The largest record window (KEEP - 1 records, half of them kind 1), ROOT_FOLD - 1 bucket roots, every fold root. */
     static CsUsdcBridge.Withdrawals withdrawals() {
         CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
         int bucket = (int) CsUsdcBridge.WITHDRAWAL_BUCKET;
@@ -139,11 +138,16 @@ final class StateBudgetTest {
                                 net, CsUsdcBridge.Addr.credits(wallet(7, (int) i)), evm(0x42, (int) i)));
             }
         }
-        byte[] roots = java.util.Arrays.copyOf(w.roots, 32 * ROOT_BUCKETS);
-        for (int b = w.buckets(); b < ROOT_BUCKETS; b++) {
+        byte[] roots = java.util.Arrays.copyOf(w.roots, 32 * (CsUsdcBridge.ROOT_FOLD - 1));
+        for (int b = w.roots.length / 32; b < CsUsdcBridge.ROOT_FOLD - 1; b++) {
             System.arraycopy(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(b)), 0, roots, 32 * b, 32);
         }
         w.roots = roots;
+        byte[] folds = new byte[32 * CsUsdcBridge.MAX_ROOT_FOLDS];
+        for (int f = 0; f < CsUsdcBridge.MAX_ROOT_FOLDS; f++) {
+            System.arraycopy(CsUsdcBridge.Keccak.hash(CsUsdcBridge.Eip712.u64(1_000_000 + f)), 0, folds, 32 * f, 32);
+        }
+        w.folds = folds;
         return w;
     }
 
@@ -289,8 +293,8 @@ final class StateBudgetTest {
         String regName = "Registry (64 relayers, " + CsUsdcBridge.MAX_SIGNER_HISTORY + " keys, "
                 + (CsUsdcBridge.MAX_SIGNER_HISTORY - CsUsdcBridge.MAX_RELAYERS - CsUsdcBridge.MAX_SIGNER_SETS + 1)
                 + " nonce floors, 64 sets of 64, " + CsUsdcBridge.MAX_OLD_SET_HASHES + " old set hashes)";
-        String wdName = "Withdrawals (" + (2 * CsUsdcBridge.WITHDRAWAL_BUCKET - 1) + " records, " + ROOT_BUCKETS
-                + " roots)";
+        String wdName = "Withdrawals (" + (2 * CsUsdcBridge.WITHDRAWAL_BUCKET - 1) + " records, "
+                + (CsUsdcBridge.ROOT_FOLD - 1) + " bucket roots, " + CsUsdcBridge.MAX_ROOT_FOLDS + " fold roots)";
         String mintName = "Mints (" + CsUsdcBridge.MINT_WINDOW + " pending x 3 hashes, " + CsUsdcBridge.MAX_MINT_RECORDS
                 + " records x 3)";
         Map<String, Object> parts = new LinkedHashMap<>();
@@ -316,7 +320,7 @@ final class StateBudgetTest {
                 + ser(reg.nonceFloor) + ", sets " + ser(reg.sets) + ", member pool " + ser(reg.pool) + " + "
                 + ser(reg.poolRefs) + ", olderSetHashes " + ser(reg.olderSetHashes));
         System.out.println("    Withdrawals: recent " + ser(wd.recent) + ", roots " + ser(wd.roots)
-                + "; Mints: pending " + ser(mi.pending) + ", records " + ser(mi.records) + ", recentMintAt "
+                + ", folds " + ser(wd.folds) + "; Mints: pending " + ser(mi.pending) + ", records " + ser(mi.records) + ", recentMintAt "
                 + ser(mi.recentMintAt));
         int sum = 0;
         StringBuilder sb = new StringBuilder("    whole-state budget (each structure serialized alone):\n");

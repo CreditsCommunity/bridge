@@ -50,6 +50,10 @@ interface IUsdcVault {
     event SubmitterSet(address indexed wallet, address indexed account);
     /// @notice A gas refund of `amount` POL to `to`; `ok` false: the transfer failed and the amount stayed in the pool.
     event Refunded(address indexed to, uint256 amount, bool ok);
+    event VaultBlocked(uint64 blockedDepositId);
+    event MigrationSet(address indexed target, uint64 effectiveAt);
+    event MigratedToTarget(uint64 indexed withdrawalId, address indexed target, uint256 amount, bytes32 creditsTo);
+    event MigrationFallbackPaid(uint64 indexed withdrawalId, address indexed fallbackTo, uint256 amount);
 
     /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemovalCancel` has its own counter so a removal request cannot front-run a cancel.
     enum MsgKind {
@@ -106,4 +110,16 @@ interface IUsdcVault {
     error NotEvmWallet();
     error SubmitterTaken();
     error BadAddress();
+    error AlreadyBlocked();
+    error NotWithdrawOnly();
+    error BadMigrationTarget();
+    error MigrationPartialPull();
+    /// @dev A function only the vault itself may call (the queued migration payout).
+    error OnlyVault();
+}
+
+/// @notice The new vault registered as migration target (spec 6.3, H7, M9). It MUST accept calls only from its
+///         predecessor and pull exactly `amount` USDC with `transferFrom`, measuring the balance delta.
+interface IUsdcVaultSuccessor {
+    function depositFromMigration(uint256 amount, bytes32 creditsTo) external;
 }

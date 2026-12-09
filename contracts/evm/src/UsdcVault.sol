@@ -18,12 +18,15 @@ import {
     Unpause,
     GasParams,
     MinDeposit,
+    Block,
+    Migration,
     VaultHashes
 } from "./lib/VaultTypes.sol";
 import {HourlyWindow} from "./lib/HourlyWindow.sol";
 import {VaultSigLib} from "./lib/VaultSigLib.sol";
 import {GasPoolLib, GasPoolState} from "./lib/GasPoolLib.sol";
 import {PauseLib, PauseState} from "./lib/PauseLib.sol";
+import {MigrationLib} from "./lib/MigrationLib.sol";
 
 /// @notice Credits USDC vault on Polygon PoS (spec 6). No owner, no proxy, no admin function.
 contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
@@ -39,7 +42,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint256 public constant CHANGE_DELAY = 7 days;
     uint256 public constant FOUNDER_REMOVAL_DELAY = 30 days;
     uint256 public constant WHITELIST_FALLBACK_AFTER = 30 days;
-    uint256 public constant MIGRATION_FALLBACK = 30 days;
+    uint256 public constant MIGRATION_FALLBACK = MigrationLib.MIGRATION_FALLBACK;
     uint256 public constant FULL_PAUSE_MAX = PauseLib.FULL_PAUSE_MAX;
     uint256 public constant PAUSE_COOLDOWN = PauseLib.PAUSE_COOLDOWN;
     uint256 public constant UNFOUNDED_PAUSE_BAN = PauseLib.UNFOUNDED_PAUSE_BAN;
@@ -93,6 +96,11 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint256 public minDeposit = MIN_DEPOSIT_INITIAL;
 
     bool public withdrawOnly;
+    /// @dev `nextDepositId` when the vault was blocked (spec 8.10, H6).
+    uint64 public blockedDepositId;
+    /// @dev Migration target registered after the block and the time it becomes effective (spec 6.3, H7).
+    address public migrationTarget;
+    uint64 public migrationTime;
 
     /// @dev Pause state (spec 6.1, 8.9; D9, D16); logic in PauseLib.
     PauseState internal _ps;
@@ -411,10 +419,15 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         if (head != queueHead) queueHead = head;
     }
 
-    /// @dev Kind 0 only for now; kind 1 (migration, Task 11) is refused until `_pay` handles it.
+    /// @dev Kind 0: no `creditsTo` and no fallback. Kind 1 (migration): both set, the fallback neither the vault nor
+    ///      the token. Other kinds are refused.
     function _validateClaim(Claim calldata c) internal view {
         if (c.amount == 0 || c.to == address(0) || c.to == address(this) || c.to == address(usdc)) revert BadClaim();
-        if (c.kind != 0 || c.creditsTo != bytes32(0) || c.fallbackTo != address(0)) revert BadClaim();
+        address fb = c.fallbackTo;
+        bool bad = c.kind == 0
+            ? c.creditsTo != bytes32(0) || fb != address(0)
+            : c.kind != 1 || c.creditsTo == bytes32(0) || fb == address(0) || fb == address(this) || fb == address(usdc);
+        if (bad) revert BadClaim();
     }
 
     /// @dev W of spec 6.3: whitelisted keys that are in the current signer set.
@@ -425,18 +438,43 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         }
     }
 
-    /// @dev Pays a claim: effects (user funds, rolling window) before the transfer.
+    /// @dev Pays a claim: effects (user funds, rolling window) before the transfer. Kind 1 through MigrationLib
+    ///      (Decision 15): to the migration target, or to the fallback; reverts on a partial pull.
     function _pay(QueuedClaim memory q) internal {
         if (q.amount > userUsdc) revert InsufficientUserFunds();
         userUsdc -= q.amount;
         _window.add(block.timestamp, q.amount);
-        emit Claimed(q.withdrawalId, q.kind, q.to, q.amount);
-        usdc.safeTransfer(q.to, q.amount);
+        if (q.kind != 0) {
+            MigrationLib.pay(usdc, migrationTarget, migrationTime, q);
+        } else {
+            emit Claimed(q.withdrawalId, 0, q.to, q.amount);
+            usdc.safeTransfer(q.to, q.amount);
+        }
+    }
+
+    /// @notice Internal step of `executeQueued`, callable only by the vault itself: pays the queued kind 1 entry
+    ///         `index` in its own call frame, so that any failure (partial pull, refused fallback) reverts all of
+    ///         its effects, including a partial pull, while `executeQueued` goes on.
+    function payQueuedMigration(uint256 index) external {
+        if (msg.sender != address(this)) revert OnlyVault();
+        QueuedClaim storage q = _queue[index];
+        q.paid = true;
+        emit QueuedClaimPaid(index, q.withdrawalId);
+        _pay(q);
     }
 
     /// @dev Pays a queued entry without reverting on a refused transfer: effects first, then the transfer; on
-    ///      failure the effects are undone exactly and `QueuedClaimFailed` is emitted.
+    ///      failure the effects are undone exactly and `QueuedClaimFailed` is emitted. A kind 1 entry is paid by a
+    ///      call to `payQueuedMigration`, whose revert undoes its effects.
     function _tryPayQueued(uint256 index, QueuedClaim storage q) internal returns (bool ok) {
+        if (q.kind != 0) {
+            try this.payQueuedMigration(index) {
+                return true;
+            } catch {
+                emit QueuedClaimFailed(index, q.withdrawalId);
+                return false;
+            }
+        }
         uint256 amount = q.amount;
         address to = q.to;
         q.paid = true;
@@ -791,6 +829,36 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         _useNonce(MsgKind.GasParams, g.nonce);
         _verifySigs(VaultHashes.hash(g), sigs, threshold());
         GasPoolLib.setParams(_gas, g);
+    }
+
+    // ---------------------------------------------------- block and migration
+
+    /// @notice The spec's `block` (spec 6.3, 8.10): `threshold()` signatures set `withdrawOnly` forever and record
+    ///         `blockedDepositId = nextDepositId`. Claims, pause, unpause and cap changes keep working.
+    function permanentBlock(Block calldata b, bytes[] calldata sigs) external nonReentrant refunded {
+        _applyPending();
+        if (withdrawOnly) revert AlreadyBlocked();
+        _useNonce(MsgKind.Block, b.nonce);
+        _verifySigs(VaultHashes.hash(b), sigs, threshold());
+        withdrawOnly = true;
+        uint64 id = nextDepositId;
+        blockedDepositId = id;
+        emit VaultBlocked(id);
+    }
+
+    /// @notice `threshold()` signatures, only while `withdrawOnly`; `target` a contract other than the vault;
+    ///         effective after CHANGE_DELAY. A later call replaces the target with a new delay.
+    function setMigration(Migration calldata m, bytes[] calldata sigs) external nonReentrant refunded {
+        _applyPending();
+        if (!withdrawOnly) revert NotWithdrawOnly();
+        _useNonce(MsgKind.Migration, m.nonce);
+        address target = m.target;
+        if (target.code.length == 0 || target == address(this)) revert BadMigrationTarget();
+        _verifySigs(VaultHashes.hash(m), sigs, threshold());
+        uint64 effectiveAt = uint64(block.timestamp + CHANGE_DELAY);
+        migrationTarget = target;
+        migrationTime = effectiveAt;
+        emit MigrationSet(target, effectiveAt);
     }
 
     /// @notice `threshold()` signatures after the two-thirds vote on Credits, applied at once (D22).

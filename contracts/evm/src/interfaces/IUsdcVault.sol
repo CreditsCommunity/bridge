@@ -32,6 +32,7 @@ interface IUsdcVault {
     event WhitelistSet(uint64 indexed nonce, uint64 effectiveAt);
     event Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256 amount);
     event ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime, bool delayed);
+    event QueuedClaimPaid(uint256 indexed index, uint64 indexed withdrawalId);
 
     /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemovalCancel` has its own counter so a removal request cannot front-run a cancel.
     enum MsgKind {

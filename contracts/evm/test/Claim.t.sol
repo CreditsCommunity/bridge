@@ -124,6 +124,20 @@ contract ClaimTest is VaultTestBase {
         assertFalse(vault.claimed(0));
     }
 
+    function test_Claim_revertsToVaultOrToken() public {
+        _deploy(3, 10_000 * USDC, 2_000 * USDC);
+        _deposit(alice, 600 * USDC);
+        address[2] memory bad = [address(vault), address(usdc)];
+        for (uint256 i = 0; i < 2; i++) {
+            Claim memory c = _claim(0, bad[i], 1 * USDC);
+            bytes[] memory sigs = _sigs(VaultHashes.hash(c), _r(1, 2));
+            vm.expectRevert(IUsdcVault.BadClaim.selector);
+            vault.claim(c, sigs);
+        }
+        assertFalse(vault.claimed(0));
+        assertEq(vault.userUsdc(), 600 * USDC);
+    }
+
     function test_Claim_revertsWithSignatureOfRotatedOutKey() public {
         _deploy(3, 10_000 * USDC, 2_000 * USDC);
         _deposit(alice, 600 * USDC);

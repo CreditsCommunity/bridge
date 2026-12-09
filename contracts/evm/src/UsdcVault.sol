@@ -302,9 +302,44 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         return ClaimOutcome.Paid;
     }
 
+    /// @notice Pays queued claims in FIFO order, examining at most `count` entries from `queueHead` (spec 6.3, F10).
+    ///         Skips paid and locked entries. The first unlocked unpaid entry that is not paid (it does not fit the
+    ///         rolling daily cap, or exceeds `userUsdc`) keeps its place and reserves its amount: a later entry is
+    ///         paid only if `window + amount + reserve <= dailyCap`. An entry above `dailyCap` is paid only when the
+    ///         window is empty and nothing is reserved. One entry never makes the call revert. Then `queueHead`
+    ///         advances over the leading paid entries among those examined.
+    function executeQueued(uint256 count) external nonReentrant returns (uint256 paid) {
+        _applyPending();
+        if (paused) revert VaultPaused();
+        uint256 head = queueHead;
+        uint256 end = queueTail;
+        if (count < end - head) end = head + count;
+        uint256 window = _window.total(block.timestamp);
+        uint256 reserve;
+        bool reserved;
+        for (uint256 i = head; i < end; i++) {
+            QueuedClaim storage q = _queue[i];
+            if (q.paid || q.unlockTime > block.timestamp) continue;
+            uint256 amount = q.amount;
+            bool fits = amount <= dailyCap ? window + amount + reserve <= dailyCap : window == 0 && reserve == 0;
+            if (fits && amount <= userUsdc) {
+                q.paid = true;
+                window += amount;
+                paid++;
+                emit QueuedClaimPaid(i, q.withdrawalId);
+                _pay(q);
+            } else if (!reserved) {
+                reserve = amount;
+                reserved = true;
+            }
+        }
+        while (head < end && _queue[head].paid) head++;
+        if (head != queueHead) queueHead = head;
+    }
+
     /// @dev Kind 0 only for now; kind 1 (migration, Task 11) is refused until `_pay` handles it.
-    function _validateClaim(Claim calldata c) internal pure {
-        if (c.amount == 0 || c.to == address(0)) revert BadClaim();
+    function _validateClaim(Claim calldata c) internal view {
+        if (c.amount == 0 || c.to == address(0) || c.to == address(this) || c.to == address(usdc)) revert BadClaim();
         if (c.kind != 0 || c.creditsTo != bytes32(0) || c.fallbackTo != address(0)) revert BadClaim();
     }
 

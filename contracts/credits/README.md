@@ -118,7 +118,21 @@ the order shown; amounts are strings.
 | `recoverMany(digestHex, sigsHex)` | `recover` for 1–16 concatenated signatures over one digest, in one call, the results joined by `,`; changes nothing; the harness times T = 7 recoveries per call with it (§5.11) |
 | `getMint(id)` | `{"id","status":"none\|pending\|minted\|mismatch","hashes":[{"hash","count","slots"}],"evicted"}`: per data hash (Decision 12; the minted hash first) the count of active approvers and the slots counted for it; `evicted`: the slots whose approval was evicted and that are counted nowhere now (cleared at the mint). An id below `getMintedBelow()` whose record was dropped answers `minted` with no hashes |
 | `getMintedBelow()` | every deposit id below it is minted |
+| `getWithdrawal(id)` | `{"id","kind","from","to","creditsTo","fallback","amount","time","hash"}` (`amount` net csUSDC, `hash` = `hashStruct(Claim)`, `creditsTo`/`fallback` `""` for kind 0), or `""` when the id is compacted or not yet used |
+| `getWithdrawalsFrom(id, n)` | a list of up to `n` (≤ 100) records from `id` on; compacted ids are skipped, so a list from a compacted id starts at the first kept id |
+| `getWithdrawalRoot(bucket)` | `0x`+64 hex: the Merkle root of withdrawals `[bucket × WITHDRAWAL_BUCKET, (bucket + 1) × WITHDRAWAL_BUCKET)` (keccak(left ‖ right), always full, depth `log2(WITHDRAWAL_BUCKET)`), or `""` |
+| `getNextWithdrawalId()` | the id the next withdrawal gets |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund`, §10 I5) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
+
+## Withdrawals
+
+`burnForEvm(amount, evmAddress)` returns the withdrawal id. It needs `amount ≥ minWithdrawal`
+(5 csUSDC), `amount − bridgeFee ≤ vaultView.dailyCap` (`cap`: split a larger withdrawal, so no claim
+waits in the vault's queue), an `evmAddress` that is lowercase `0x`+40 hex, not zero, not the vault
+and not `USDC_TOKEN` (`address`), and a balance of `amount`. While paused only net amounts below
+1,000 csUSDC pass, none during a full pause (`paused`). The bridge fee goes to the fund, the net
+is burnt and recorded as a kind-0 claim. When 2 × `WITHDRAWAL_BUCKET` records are kept, the oldest
+`WITHDRAWAL_BUCKET` become one root (`getWithdrawalRoot`); relayers keep the full records.
 
 ## Mint approvals: the relayer rule
 

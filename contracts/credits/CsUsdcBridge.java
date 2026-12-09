@@ -56,7 +56,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     // one id per public state-changing method, for the state matrix (Gate)
     static final int M_TRANSFER = 0, M_TRANSFER_FROM = 1, M_APPROVE = 2,
             M_PAYABLE_BOND = 3, M_PAYABLE_ORDER = 4, M_DELIVER_CS = 5, M_CLAIM_CS = 6,
-            M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9;
+            M_SET_RETURN = 7, M_WITHDRAW_BOND_DEPOSIT = 8, M_APPROVE_MINT = 9, M_BURN_FOR_EVM = 10;
 
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
@@ -72,6 +72,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_CONFLICTS = 16;           // mint-mismatch conflict records
     static final long MINT_EXPIRY_MS = 30L * 24 * 3600 * 1000;      // pending entries dropped after (§5.7 step 6)
     static final long MINT_PARTICIPATION_MS = 10L * 60 * 1000;      // a late approval still counts (§5.7 step 1)
+    static final BigDecimal DELAY_THRESHOLD = new BigDecimal("1000.000000");  // §11: paused burns only below (D2)
+    static final int MAX_LIST = 100;               // list getters cap their count (Decision 21)
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -1578,6 +1580,223 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Withdrawals (§5.1, §5.2, §5.4 burnForEvm, §5.11 compaction)
+    // =============================================================================================
+
+    /** One withdrawal record: what relayers sign as Claim (§6.2) and what the getters show. */
+    static final class WRecord implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        long id;
+        int kind;                   // Eip712.KIND_EVM or KIND_MIGRATION
+        String from;                // the Credits wallet that burnt
+        String to;                  // Polygon recipient (kind 1: the new vault)
+        String creditsTo;           // "" for kind 0
+        String fallback;            // "" for kind 0
+        BigDecimal amount;          // net csUSDC, scale 6 (the EVM amount in 10^-6 units)
+        long time;
+        byte[] hash;                // hashStruct(Claim)
+
+        /** Decision 26: {"id","kind","from","to","creditsTo","fallback","amount","time","hash"}. */
+        String json() {
+            return Json.obj().put("id", id).put("kind", kind).put("from", from).put("to", to)
+                    .put("creditsTo", creditsTo).put("fallback", fallback).put("amount", amount).put("time", time)
+                    .put("hash", Hex.of(hash)).end();
+        }
+    }
+
+    /**
+     * Withdrawal records by sequential id. When KEEP = 2 x WITHDRAWAL_BUCKET records are kept, the
+     * oldest WITHDRAWAL_BUCKET become one Merkle root (leaves = the claim hashes in id order;
+     * buckets are always full, so the tree has depth DEPTH and no promoted leaf, Decision 13). So
+     * between BUCKET and KEEP - 1 records are kept in full. Sizes derive from the constant (F12).
+     *
+     * Records are stored packed (one byte[] per id, ids firstKept.. in order) so the largest window
+     * stays near 250 KB serialised instead of about 490 KB as objects (§5.11: state < 1 MB):
+     * kind(1) ‖ from32 ‖ to20 ‖ time(8) ‖ hash32 ‖ units(amount)(16), and for kind 1
+     * ‖ creditsTo32 ‖ fallback20. get() rebuilds a WRecord.
+     */
+    static final class Withdrawals implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final int BUCKET = (int) WITHDRAWAL_BUCKET;
+        static final int KEEP = 2 * BUCKET;
+        static final int DEPTH = Long.numberOfTrailingZeros(WITHDRAWAL_BUCKET);
+
+        static {
+            if (WITHDRAWAL_BUCKET < 2 || WITHDRAWAL_BUCKET > (1L << 20) || Long.bitCount(WITHDRAWAL_BUCKET) != 1) {
+                throw new IllegalStateException("state: WITHDRAWAL_BUCKET must be a power of two");
+            }
+        }
+
+        private static final int O_FROM = 1, O_TO = 33, O_TIME = 53, O_HASH = 61, O_AMOUNT = 93, LEN0 = 109,
+                O_CREDITS_TO = 109, O_FALLBACK = 141, LEN1 = 161;
+
+        final java.util.ArrayList<byte[]> recent = new java.util.ArrayList<>();   // ids firstKept + i; < KEEP
+        final java.util.ArrayList<byte[]> roots = new java.util.ArrayList<>();    // 32 bytes per bucket (§5.1)
+        private long next;
+        private long firstKept;
+
+        long next() {
+            return next;
+        }
+
+        long firstKept() {
+            return firstKept;
+        }
+
+        int buckets() {
+            return roots.size();
+        }
+
+        int kept() {
+            return recent.size();
+        }
+
+        /** The record, or null if compacted or not yet used. */
+        WRecord get(long id) {
+            if (id < firstKept || id >= next) {
+                return null;
+            }
+            byte[] p = recent.get((int) (id - firstKept));
+            WRecord r = new WRecord();
+            r.id = id;
+            r.kind = p[0];
+            r.from = Base58.encode(Arrays.copyOfRange(p, O_FROM, O_FROM + 32));
+            r.to = Hex.of(Arrays.copyOfRange(p, O_TO, O_TO + 20));
+            long t = 0;
+            for (int i = 0; i < 8; i++) {
+                t = (t << 8) | (p[O_TIME + i] & 0xffL);
+            }
+            r.time = t;
+            r.hash = Arrays.copyOfRange(p, O_HASH, O_HASH + 32);
+            r.amount = new BigDecimal(new BigInteger(1, Arrays.copyOfRange(p, O_AMOUNT, O_AMOUNT + 16)), 6);
+            if (r.kind == Eip712.KIND_MIGRATION) {
+                r.creditsTo = Base58.encode(Arrays.copyOfRange(p, O_CREDITS_TO, O_CREDITS_TO + 32));
+                r.fallback = Hex.of(Arrays.copyOfRange(p, O_FALLBACK, O_FALLBACK + 20));
+            } else {
+                r.creditsTo = "";
+                r.fallback = "";
+            }
+            return r;
+        }
+
+        /** The root of a compacted bucket (ids [bucket x BUCKET, (bucket + 1) x BUCKET)), or null. */
+        byte[] root(long bucket) {
+            return bucket < 0 || bucket >= roots.size() ? null : roots.get((int) bucket).clone();
+        }
+
+        /** Up to min(count, MAX_LIST) kept records from id on; compacted ids are skipped. */
+        java.util.List<WRecord> from(long id, int count) {
+            java.util.List<WRecord> out = new java.util.ArrayList<>();
+            int n = Math.min(count, MAX_LIST);
+            for (long i = Math.max(id, firstKept); out.size() < n && i < next; i++) {
+                out.add(get(i));
+            }
+            return out;
+        }
+
+        /**
+         * Records the next withdrawal and returns its id; the KEEP-th kept record compacts a bucket.
+         * from and creditsTo are canonical Credits addresses, to and fallback checked Polygon
+         * addresses (kind 0: creditsTo and fallback ""); net at most 6 decimals.
+         */
+        long add(int kind, String from, String to, String creditsTo, String fallback, BigDecimal net, long now,
+                 byte[] hash) {
+            byte[] p = new byte[kind == Eip712.KIND_MIGRATION ? LEN1 : LEN0];
+            p[0] = (byte) kind;
+            put(p, O_FROM, canonical(from));
+            put(p, O_TO, Addr.evm20(to));
+            for (int i = 0; i < 8; i++) {
+                p[O_TIME + i] = (byte) (now >>> (8 * (7 - i)));
+            }
+            put(p, O_HASH, Eip712.b32(hash, "claim hash"));
+            BigInteger u = Amt.units(net);
+            if (u.bitLength() > 128) {
+                throw err("amount", "too large");
+            }
+            byte[] w = new byte[32];
+            Eip712.put32(w, 0, u);
+            System.arraycopy(w, 16, p, O_AMOUNT, 16);
+            if (kind == Eip712.KIND_MIGRATION) {
+                put(p, O_CREDITS_TO, canonical(creditsTo));
+                put(p, O_FALLBACK, Addr.evm20(fallback));
+            } else if (kind != Eip712.KIND_EVM || !"".equals(creditsTo) || !"".equals(fallback)) {
+                throw err("address", "a kind-0 withdrawal has no creditsTo or fallback");
+            }
+            recent.add(p);
+            long id = next++;
+            if (recent.size() >= KEEP) {
+                compact();
+            }
+            return id;
+        }
+
+        private static void put(byte[] p, int off, byte[] v) {
+            System.arraycopy(v, 0, p, off, v.length);
+        }
+
+        /** The 32-byte key of a Credits address that re-encodes to the same text. */
+        private static byte[] canonical(String s) {
+            byte[] k = Addr.credits(s);
+            if (!Base58.encode(k).equals(s)) {
+                throw err("address", "not a canonical Credits address");
+            }
+            return k;
+        }
+
+        /** The oldest BUCKET records become one root (work: BUCKET leaves, BUCKET - 1 hashes). */
+        private void compact() {
+            java.util.List<byte[]> leaves = new java.util.ArrayList<>(BUCKET);
+            for (int i = 0; i < BUCKET; i++) {
+                leaves.add(Arrays.copyOfRange(recent.get(i), O_HASH, O_HASH + 32));
+            }
+            roots.add(Merkle.root(leaves));
+            recent.subList(0, BUCKET).clear();
+            firstKept += BUCKET;
+        }
+
+        /**
+         * The burnForEvm rules of §5.4 and §5.12 apart from the balance: returns the net amount.
+         * amount ≥ minWithdrawal; net = amount − bridgeFee ≤ vaultView.dailyCap (a larger
+         * withdrawal is split, so one claim never waits for the vault's queue); while paused only
+         * net < DELAY_THRESHOLD and nothing in a full pause; evmAddress valid, not zero, not the
+         * vault, not the USDC token (Decision 28: the vault refuses those claims for ever).
+         */
+        static BigDecimal burnNet(BigDecimal amount, String evmAddress, Params p, PauseState pause, Life life) {
+            if (life.link == null || life.vaultView == null || life.vaultView.dailyCap == null) {
+                throw err("state", "the vault is not linked");
+            }
+            if (pause.on && pause.full) {
+                throw err("paused", "no withdrawal during a full pause");
+            }
+            BigDecimal a = Amt.usdc(amount);
+            if (a.compareTo(p.minWithdrawal) < 0) {
+                throw err("amount", "below the minimum withdrawal " + p.minWithdrawal.toPlainString());
+            }
+            BigDecimal net = a.subtract(p.bridgeFee);
+            if (net.signum() <= 0) {
+                throw err("amount", "nothing left after the bridge fee");
+            }
+            if (net.compareTo(life.vaultView.dailyCap) > 0) {
+                throw err("cap", "net " + net.toPlainString() + " above the daily cap "
+                        + life.vaultView.dailyCap.toPlainString() + ": split the withdrawal");
+            }
+            if (pause.on && net.compareTo(DELAY_THRESHOLD) >= 0) {
+                throw err("paused", "while paused only net amounts below " + DELAY_THRESHOLD.toPlainString());
+            }
+            String to = Addr.evm(evmAddress);
+            if (to.equals(life.link.vault)) {
+                throw err("address", "the vault itself");
+            }
+            if (to.equals(USDC_TOKEN)) {
+                throw err("address", "the USDC token");
+            }
+            return net;
+        }
+    }
+
+    // =============================================================================================
     // Rewards (the fund only; Task 15 completes it)
     // =============================================================================================
 
@@ -1605,11 +1824,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         BigDecimal bondAmount;      // CS bond for new applicants (D20)
         BigDecimal bridgeFee;       // csUSDC per direction, to the fund (§11: 0.05, ≤ 1)
+        BigDecimal minWithdrawal;   // csUSDC, burnForEvm minimum (§11: 5, ≥ bridgeFee + 1)
 
         static Params initial() {
             Params p = new Params();
             p.bondAmount = BigDecimal.valueOf(BOND_INITIAL).setScale(6);
             p.bridgeFee = new BigDecimal("0.050000");
+            p.minWithdrawal = new BigDecimal("5.000000");
             return p;
         }
     }
@@ -1649,6 +1870,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         int state = ST_BOOTSTRAP;
         final long deployedAt;
         long lastTime;              // highest block time seen: time never goes back (Global Constraints)
+        Link link;                  // set once by the link attestation (§5.14, Task 8); null until then
+        VaultView vaultView;        // last attested vault values (§5.1, Task 8); null until linked
 
         Life(long deployedAt) {
             this.deployedAt = deployedAt;
@@ -1662,6 +1885,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             return lastTime;
         }
+    }
+
+    /** The vault link (§5.1 `link`). Task 8 adds the domain separator, chain id and initial set hash. */
+    static final class Link implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        String vault;               // lowercase 0x + 40 hex
+    }
+
+    /** The attested vault values (§5.1 `vaultView`). Task 8 adds the other fields. */
+    static final class VaultView implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        BigDecimal dailyCap;        // csUSDC scale 6; keeps its last value while attestations are stale (F13)
     }
 
     // =============================================================================================
@@ -1695,6 +1932,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return ALL & ~(C_PAUSED | C_FULL);
                 case M_APPROVE_MINT:            // Normal; blocked (ids < blockDepositLimit); not paused
                     return C_NORMAL | C_BLOCKED | C_MIGRATION;
+                case M_BURN_FOR_EVM:            // Normal, blocked; paused below delayThreshold (burnNet); no full pause
+                    return C_NORMAL | C_PAUSED | C_BLOCKED | C_MIGRATION;
                 default:
                     return 0;
             }
@@ -1745,6 +1984,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final CsBook csBook = new CsBook();
     private final Mints mints = new Mints();
     private final Rewards rewards = new Rewards();
+    private final Withdrawals withdrawals = new Withdrawals();
 
     public CsUsdcBridge() {
         super();
@@ -2016,7 +2256,62 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
+    /**
+     * Burns csUSDC for USDC on Polygon (§5.4): the bridge fee to the fund, amount − fee burnt, a
+     * kind-0 withdrawal recorded whose Claim the relayers sign. Returns the withdrawal id.
+     */
+    public long burnForEvm(BigDecimal amount, String evmAddress) {
+        long now = begin(M_BURN_FOR_EVM);
+        BigDecimal net = Withdrawals.burnNet(amount, evmAddress, params, pause, life);
+        BigDecimal a = net.add(params.bridgeFee);
+        BigDecimal b = ledger.balance(initiator);
+        if (b.compareTo(a) < 0) {
+            throw err("amount", "balance " + b.toPlainString() + " below " + a.toPlainString());
+        }
+        long id = withdrawals.next();
+        byte[] hash = Eip712.hashClaim(id, Eip712.KIND_EVM, evmAddress, net, null, null);
+        if (params.bridgeFee.signum() > 0) {
+            ledger.debit(initiator, params.bridgeFee);
+            rewards.addFee(params.bridgeFee);
+        }
+        ledger.burn(initiator, net);
+        return withdrawals.add(Eip712.KIND_EVM, initiator, evmAddress, "", "", net, now, hash);
+    }
+
     // ---- Getters for relayers and tests ----------------------------------------------------------
+
+    /** A withdrawal record (Decision 26), or "" if compacted or not yet used. */
+    @Getter
+    public String getWithdrawal(long id) {
+        WRecord r = withdrawals.get(id);
+        return r == null ? "" : r.json();
+    }
+
+    /** Up to n (≤ 100) kept records from id on, compacted ids skipped (Decision 26). */
+    @Getter
+    public String getWithdrawalsFrom(long id, int n) {
+        StringBuilder sb = new StringBuilder("[");
+        for (WRecord r : withdrawals.from(id, n)) {
+            if (sb.length() > 1) {
+                sb.append(',');
+            }
+            sb.append(r.json());
+        }
+        return sb.append(']').toString();
+    }
+
+    /** The Merkle root of a compacted bucket of WITHDRAWAL_BUCKET withdrawals, or "". */
+    @Getter
+    public String getWithdrawalRoot(long bucket) {
+        byte[] r = withdrawals.root(bucket);
+        return r == null ? "" : Hex.of(r);
+    }
+
+    /** The id the next withdrawal will get. */
+    @Getter
+    public long getNextWithdrawalId() {
+        return withdrawals.next();
+    }
 
     /** The approvals of a deposit id (Decision 26). */
     @Getter

@@ -166,3 +166,38 @@ def test_recover_v_must_be_27_or_28(bridge):
     assert bridge.get("recover", S(hx(digest)), S(hx(sig))) == acct.address.lower()
     for v in (sig[64] - 27, 29, 0, 1, 255):
         assert bridge.get("recover", S(hx(digest)), S(hx(sig[:64] + bytes([v])))) == "", v
+
+
+# Root of withdrawal bucket 0 when withdrawal i (0..1023) is Claim(i, 0, BOB, (i + 1) csUSDC, 0, 0): the same
+# constant is pinned in tests/unit/WithdrawalsTest.ROOT_REF_1024, which compacts 2,048 records in Withdrawals.
+WITHDRAWAL_ROOT_REF_1024 = "0x685d1a55615c17c7e2fc4db8ddd8eb2901750837ad7c885cc9cfc7d19ea242e0"
+
+
+def merkle_root(leaves):
+    """Reference Merkle root (§5.11, Decision 13): keccak(left ‖ right), odd last node promoted."""
+    level = [bytes(x) for x in leaves]
+    while len(level) > 1:
+        level = [keccak(level[i] + level[i + 1]) if i + 1 < len(level) else level[i] for i in range(0, len(level), 2)]
+    return level[0]
+
+
+def test_withdrawal_root_reference(bridge):
+    """The contract's claim hashes are eth-account's, and the bucket root of those 1,024 hashes, computed by
+    an independent Python Merkle, is the root the Java Withdrawals compaction produces (unit test pin)."""
+    leaves = [eip712.claim_struct(i, 0, BOB_EVM, (i + 1) * 10 ** 6, b"\0" * 32, ZERO_ADDR) for i in range(1024)]
+    for i in (0, 1, 511, 1023):
+        assert bridge.get("claimHash", L(i), I(0), S(BOB_EVM), usdc((i + 1) * 10 ** 6), S(""), S("")) == hx(leaves[i])
+    assert hx(merkle_root(leaves)) == WITHDRAWAL_ROOT_REF_1024
+    # the reference also agrees with CryptoTest's pinned small trees (leaf(i) = keccak(byte i))
+    small = [keccak(bytes([i])) for i in range(4)]
+    assert hx(merkle_root(small)) == "0xdd5115b5dcca3db0bffa31064a0d21f21362cd02e1263e47d69e38bbeec1d359"
+    assert hx(merkle_root(small[:3])) == "0x16b3b61bbefc0f3ab09b396055fb28c3993e2deea748b4f4721866e1a2ed05eb"
+
+
+def test_withdrawal_getters_before_any_burn(bridge, alice):
+    """Fresh contract: no record, no root; burnForEvm is closed until Normal (Task 8 links the vault)."""
+    assert bridge.get("getNextWithdrawalId") == 0
+    assert bridge.get("getWithdrawal", L(0)) == ""
+    assert bridge.get("getWithdrawalsFrom", L(0), I(100)) == "[]"
+    assert bridge.get("getWithdrawalRoot", L(0)) == ""
+    bridge.fails(alice, "burnForEvm", D("10"), S(BOB_EVM), prefix="state")

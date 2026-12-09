@@ -374,7 +374,7 @@ later set as `exitNonce`. A relayer back in a set has its `exitNonce` and `remov
 `nextWithdrawalId`, signer nonce, `mintedBelow`; the last 2 kept, `getSnapshot`).
 `submitDigest(period, digestHash, version)` (`Active` or `Inactive` relayers: an `Inactive` relayer's
 digest is compared, not counted): `period` the current or the previous hour with a snapshot (`time`),
-one per relayer per period (`limit`), returns `pending k`, `accepted` or `divergent`. When a hash
+one per relayer per period (the same hash again is re-counted, another is `limit`), returns `pending k`, `accepted` or `divergent`. When a hash
 reaches `T` active submitters it is the period's digest; the submitters of every other hash get a
 divergence mark, and so does every later submitter of another hash (`divergent`). Every distinct hash
 is kept (at most one per slot, so at most 64 per period, 2 periods): nothing is evicted, so there is
@@ -389,12 +389,17 @@ set is recorded and its nonce is the `exitNonce` (a relayer already out of the l
 
 **withdrawBond()** of an `Exiting` relayer (not paused): the vault view shows `signerNonce ≥ exitNonce`
 (`state` before), `now ≥ exitAt + 30 days +` the pauses it started and `now ≥ removedFromVaultAt + 30
-days` (`time`). The bond goes to `csClaimable[csReturn]` only (a free claim slot checked first, skipped
+days` (`time`). A relayer that was never a vault signer (in no recorded set and none left, so
+`exitNonce` −1: it became `Active` only while no set of 2 could be recorded) has the time rule alone,
+so its bond is never locked for ever. The bond goes to `csClaimable[csReturn]` only (a free claim slot checked first, skipped
 for a bond of 0), the record is `Exited` and compacted. The blocked end-of-life rule comes with Task 17.
 
-Known limit: when a relayer becomes `Inactive`, `T` may drop; a pending mint then mints at the next
-approval call (a repeated approval re-counts), but an exact-payload attestation whose submitters
-already all sent waits for the next period (repeats are refused `limit`).
+**Threshold drops** (fix round 1): when a relayer becomes `Inactive`, `T` may drop below what a
+pending hash already has. A relayer re-sending the **same** hash it backs (mint approval, exact
+attestation payload including a participation chunk, digest) records nothing new and gets the tally
+re-evaluated against the `T` of now, so the hash is accepted (and the differing submitters marked);
+a different hash is still `limit`. The repeat counts once for participation. No new data enters, so
+it opens no churn. (A later differing digest is not kept, so its repeat is `limit`.)
 
 ## Mint approvals: the relayer rule
 
@@ -453,8 +458,8 @@ founders (`link` only), in `Normal` the `Active` ones (`conditions`, `participat
 unknown kind is `mismatch`. Every recorded submission counts for
 the submitter's participation (`evicted` records nothing).
 
-Counting (plan Decision 9): each relayer submits once per `(kind, period, chunk)` (`limit` on a
-repeat). Exact-payload kinds keep `keccak256(payload)` with a mask of submitter slots, at most 4
+Counting (plan Decision 9): each relayer submits once per `(kind, period, chunk)`: the same payload
+again is re-evaluated and records nothing (see "Threshold drops" above), another payload is `limit`. Exact-payload kinds keep `keccak256(payload)` with a mask of submitter slots, at most 4
 hashes per key: a fifth evicts the open (not accepted) hash with the fewest counted submitters
 (ties: the newest); with no open hash a new one is refused (`limit`). As for mint approvals, a
 slot whose hash was evicted may rejoin a hash that is present but never add a new one: `attest`

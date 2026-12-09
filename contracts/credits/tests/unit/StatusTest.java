@@ -349,7 +349,8 @@ final class StatusTest {
         CsUsdcBridge.Digests d = new CsUsdcBridge.Digests();
         Check.eq(1L, d.submit(10, h(1), 0));
         Check.eq(3L, d.submit(10, h(1), 1));
-        Check.throwsPrefix("limit", () -> d.submit(10, h(1), 0));
+        Check.eq(3L, d.submit(10, h(1), 0));                       // the same hash again: the mask (fix 1)
+        Check.isTrue(d.backs(10, h(1), 0) && !d.backs(10, h(2), 0), "backs");
         Check.throwsPrefix("limit", () -> d.submit(10, h(2), 1));
         Check.eq(1L, d.submit(11, h(2), 0));                       // another period
         d.submit(12, h(3), 0);                                      // a third period drops period 10
@@ -372,6 +373,72 @@ final class StatusTest {
         Check.throwsPrefix("limit", () -> d.submit(10, h(1), 4));   // it submitted once
         Check.eq(0x1fL, d.seen(10));
         Check.eq(0x18L, d.marked(10));
+    }
+
+    /** Task 9 fix 1: after a threshold drop the same hash again reaches the T of now. */
+    static void testDigestRepeatAfterThresholdDrop() {
+        CsUsdcBridge.Digests d = new CsUsdcBridge.Digests();
+        d.submit(10, h(1), 0);
+        d.submit(10, h(1), 1);
+        d.submit(10, h(2), 2);
+        long three = 0x7L;                                          // slot 3 became Inactive: T(3) = 2
+        long mask = d.submit(10, h(1), 0);
+        Check.isTrue(Long.bitCount(mask & three) >= CsUsdcBridge.Registry.threshold(3), "reaches T now");
+        Check.eq(1L << 2, d.accept(10, h(1)));
+        Check.throwsPrefix("limit", () -> d.submit(10, h(1), 2));   // another hash than its own
+    }
+
+    // ---- bond release (C2; Task 9 fix 2) ----------------------------------------------------------
+
+    static CsUsdcBridge.VaultView view(long signerNonce) {
+        return CsUsdcBridge.Life.parseVault("0.000000|0|10000.000000|2000.000000|" + signerNonce + "|0|0");
+    }
+
+    static void testExitReleaseNeedsVaultAndTime() {
+        CsUsdcBridge.Relayer r = new CsUsdcBridge.Relayer();
+        r.status = CsUsdcBridge.RS_EXITING;
+        r.exitAt = T0;
+        r.exitNonce = 3;
+        r.inSignerSet = false;
+        long t30 = CsUsdcBridge.Status.EXIT_LOCK_MS;
+        Check.throwsPrefix("state", () -> CsUsdcBridge.Status.checkExitRelease(r, view(2), T0 + 90 * DAY));
+        Check.throwsPrefix("state", () -> CsUsdcBridge.Status.checkExitRelease(r, null, T0 + 90 * DAY));
+        r.removedFromVaultAt = T0 + 10 * DAY;
+        Check.throwsPrefix("time", () -> CsUsdcBridge.Status.checkExitRelease(r, view(3), T0 + 10 * DAY + t30 - 1));
+        CsUsdcBridge.Status.checkExitRelease(r, view(3), T0 + 10 * DAY + t30);
+        r.pausesMs = 25 * DAY;                                      // the pauses it started extend the lock
+        Check.throwsPrefix("time", () -> CsUsdcBridge.Status.checkExitRelease(r, view(3), T0 + 55 * DAY - 1));
+        CsUsdcBridge.Status.checkExitRelease(r, view(3), T0 + 55 * DAY);
+    }
+
+    /**
+     * Task 9 fix 2: a relayer that became Active while no set of 2 could be recorded and left again
+     * was never a vault signer (exitNonce -1, in no recorded set): only the time rule applies.
+     */
+    static void testNeverSignerBondReleasedByTime() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        CsUsdcBridge.Relayer a = RegistryTest.active(reg, 0, T0);
+        CsUsdcBridge.Relayer b = RegistryTest.active(reg, 1, T0);
+        Check.isTrue(reg.recordSignerSet(T0) != null, "set 0 of a, b");
+        a.status = CsUsdcBridge.RS_INACTIVE;                        // involuntary: no member left, no set
+        b.status = CsUsdcBridge.RS_INACTIVE;
+        Check.isTrue(reg.syncSignerSet(T0 + 1) == null, "no set below 2");
+        CsUsdcBridge.Relayer c = RegistryTest.active(reg, 2, T0 + 2);   // Active as the only member
+        Check.isTrue(reg.syncSignerSet(T0 + 2) == null, "a set of 1 is never recorded");
+        c.status = CsUsdcBridge.RS_EXITING;                         // leaves before any set held it
+        c.exitAt = T0 + 3;
+        Check.isTrue(reg.syncSignerSet(T0 + 3) == null, "nothing recorded");
+        Check.isTrue(!c.inSignerSet && c.exitNonce < 0, "never a vault signer");
+        Check.throwsPrefix("time", () -> CsUsdcBridge.Status.checkExitRelease(c, view(0),
+                T0 + 3 + CsUsdcBridge.Status.EXIT_LOCK_MS - 1));
+        CsUsdcBridge.Status.checkExitRelease(c, view(0), T0 + 3 + CsUsdcBridge.Status.EXIT_LOCK_MS);
+        CsUsdcBridge.Status.checkExitRelease(c, null, T0 + 3 + CsUsdcBridge.Status.EXIT_LOCK_MS);
+        // b was in set 0 and is still in it (no set recorded since): the vault rule stays
+        b.status = CsUsdcBridge.RS_EXITING;
+        b.exitAt = T0 + 3;
+        Check.isTrue(b.inSignerSet && b.exitNonce < 0, "in the last recorded set");
+        Check.throwsPrefix("state", () -> CsUsdcBridge.Status.checkExitRelease(b, view(0), T0 + 365 * DAY));
+        Check.isTrue(a.inSignerSet, "a too");
     }
 
     static void testDigestBoundedNoEviction() {

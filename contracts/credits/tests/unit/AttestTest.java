@@ -76,7 +76,8 @@ final class AttestTest {
         CsUsdcBridge.Attest a = new CsUsdcBridge.Attest();
         long all = -1L;
         a.submitExact(P, 100, 0, h(1), 5, all);
-        Check.throwsPrefix("limit", () -> a.submitExact(P, 100, 0, h(1), 5, all));
+        // Task 9 fix 1: the same hash again records nothing and returns the mask (re-evaluated)
+        Check.eq(1L << 5, a.submitExact(P, 100, 0, h(1), 5, all));
         Check.throwsPrefix("limit", () -> a.submitExact(P, 100, 0, h(2), 5, all));
         Check.eq(1L << 5, a.maskOf(P, 100, 0, h(1)));
         Check.eq(0L, a.maskOf(P, 100, 0, h(2)));
@@ -637,6 +638,34 @@ final class AttestTest {
         byte[] one = keysOf(1);
         Check.eq("pending 1", c.report(tr, 80, 0, 1, CsUsdcBridge.Keccak.hash(one), one, h(1), 0, 3L, true, 100));
         Check.eq("pending 2", c.report(tr, 80, 0, 1, CsUsdcBridge.Keccak.hash(one), one, h(1), 1, 3L, true, 100));
+    }
+
+    /**
+     * Task 9 fix 1: N = 4, T = 3; slots 0 and 1 send report X, slot 2 sends Y, slot 3 nothing. Slot
+     * 3 becomes Inactive (N = 3, T = 2): X has 2 counted submitters but every active slot has sent.
+     * A repeat of X by a slot that backs it is re-evaluated against the T of now and accepts the
+     * day; a repeat with another hash is still `limit`.
+     */
+    static void testSameHashRepeatAfterThresholdDrop() {
+        CsUsdcBridge.Attest a = new CsUsdcBridge.Attest();
+        CsUsdcBridge.Trust tr = new CsUsdcBridge.Trust();
+        byte[] x = keysOf(2);
+        byte[] y = keysOf(3);
+        byte[] lx = CsUsdcBridge.Keccak.hash(x);
+        byte[] ly = CsUsdcBridge.Keccak.hash(y);
+        long four = slots(0, 4);
+        Check.eq("pending 1", a.report(tr, 99, 0, 1, lx, x, h(1), 0, four, false, 100));
+        Check.eq("pending 2", a.report(tr, 99, 0, 1, lx, x, h(1), 1, four, false, 100));
+        Check.eq("pending 1", a.report(tr, 99, 0, 1, ly, y, h(2), 2, four, false, 100));
+        Check.eq("pending 2", a.report(tr, 99, 0, 1, lx, x, h(1), 0, four, false, 100));   // repeat: no limit
+        Check.isTrue(tr.reportDayCount(100) == 0, "not accepted at T = 3");
+        long three = slots(0, 3);                                               // slot 3 Inactive
+        Check.throwsPrefix("limit", () -> a.report(tr, 99, 0, 1, lx, x, h(1), 2, three, false, 100));
+        Check.eq("accepted", a.report(tr, 99, 0, 1, lx, x, h(1), 1, three, false, 100));
+        Check.eq(1, tr.reportDayCount(100));
+        Check.eq("accepted", a.report(tr, 99, 0, 1, lx, x, h(1), 0, three, false, 100));   // idempotent
+        Check.eq(1, tr.reportDayCount(100));
+        Check.eq(slots(0, 2), a.maskOf(P, 99, 0, h(1)));
     }
 
     /** One slot sending junk for every other day of the window cannot push the honest day out. */

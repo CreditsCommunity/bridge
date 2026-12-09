@@ -237,3 +237,64 @@ def test_lifecycle_methods_closed_before_normal(ex, bytecode, recorder, clock, e
     bm.bootstrap(b, clock, rels)
     b.fails(rels[0].node, "updateStatus", L(0), prefix="state")
     b.fails(rels[0].node, "submitDigest", L(clock.now // HOUR_MS), S(digest(1)), S("v1"), prefix="state")
+
+
+def test_repeat_accepts_report_after_threshold_drop(bridge, clock, rels4):
+    """Task 9 fix 1: N = 4, T = 3. R0 and R1 report X for two days ago, R2 reports Y, R3 nothing. R3
+    becomes Inactive (digest divergence) → N = 3, T = 2: every active relayer has sent, but a repeat
+    of X by a relayer that backs it is re-evaluated and accepts the day; another hash stays `limit`."""
+    a, b, c, d = rels4
+    day = day_of(clock.now) - 2                                            # (yesterday's: Bootstrap's)
+    [x] = bm.participation_payloads(day, [r.node for r in rels4])
+    [y] = bm.participation_payloads(day, [a.node])
+    assert attest(bridge, a, day, "participation", x) == "pending 1"
+    assert attest(bridge, b, day, "participation", x) == "pending 2"
+    assert attest(bridge, c, day, "participation", y) == "pending 1"
+    assert attest(bridge, a, day, "participation", x) == "pending 2"      # a repeat: no `limit`
+    assert day not in bridge.getj("getReportDays")["days"]
+    for _ in range(3):                                                     # R3 diverges in 3 periods
+        bridge.ok(a.node, "updateStatus", L(d.id))
+        p = bridge.getj("getSnapshot")["period"]
+        submit(bridge, d, p, digest(9))
+        submit(bridge, a, p, digest(1))
+        submit(bridge, b, p, digest(1))
+        assert submit(bridge, b, p, digest(1)) == "pending 2"             # digest repeat: re-counted
+        assert submit(bridge, c, p, digest(1)) == "accepted"
+        assert submit(bridge, d, p, digest(9)) == "divergent"             # its own again: no new mark
+        clock.advance(hours=1)
+    assert record(bridge, d)["status"] == "Inactive" and record(bridge, d)["divergences"] == 3
+    assert bridge.getj("getThresholds")["t"] == 2
+    bridge.fails(c.node, "attest", L(day), S("participation"), S(x), S("v1"), prefix="limit")   # other hash
+    assert attest(bridge, a, day, "participation", x) == "accepted"
+    assert day in bridge.getj("getReportDays")["days"]
+    assert attest(bridge, b, day, "participation", x) == "accepted"       # idempotent
+
+
+def test_digest_repeat_accepts_after_threshold_drop(bridge, clock, rels4):
+    """Task 9 fix 1 for digests: in hour h R0 and R1 send X, R2 sends Y (T = 3: pending). In hour h+1
+    R3 gets its third divergence mark → Inactive, T = 2. R0's repeat of X for hour h (the previous
+    hour) is re-counted: accepted, and R2 gets its mark."""
+    a, b, c, d = rels4
+    for _ in range(2):                                                     # two marks for R3
+        bridge.ok(a.node, "updateStatus", L(d.id))
+        p = bridge.getj("getSnapshot")["period"]
+        for r in (a, b, c):
+            submit(bridge, r, p, digest(1))
+        submit(bridge, d, p, digest(9))
+        clock.advance(hours=1)
+    bridge.ok(a.node, "updateStatus", L(d.id))
+    h = bridge.getj("getSnapshot")["period"]
+    assert submit(bridge, a, h, digest(3)) == "pending 1"
+    assert submit(bridge, b, h, digest(3)) == "pending 2"
+    assert submit(bridge, c, h, digest(4)) == "pending 1"
+    clock.advance(hours=1)
+    bridge.ok(a.node, "updateStatus", L(d.id))
+    p = bridge.getj("getSnapshot")["period"]
+    for r in (a, b, c):
+        submit(bridge, r, p, digest(1))
+    submit(bridge, d, p, digest(9))                                        # third mark
+    assert record(bridge, d)["status"] == "Inactive"
+    assert record(bridge, c)["divergences"] == 0
+    assert submit(bridge, a, h, digest(3)) == "accepted"                  # re-counted at T = 2
+    assert record(bridge, c)["divergences"] == 1
+    bridge.fails(c.node, "submitDigest", L(h), S(digest(3)), S("v1"), prefix="limit")

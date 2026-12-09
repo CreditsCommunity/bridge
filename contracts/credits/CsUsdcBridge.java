@@ -3401,6 +3401,27 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             r.condAcceptedDay = day;
         }
 
+        /**
+         * withdrawBond of an Exiting relayer that left in Normal (C2): the vault view shows a set with
+         * nonce ≥ exitNonce (`state` before), now ≥ exitAt + 30 days + the pauses it started and
+         * now ≥ removedFromVaultAt + 30 days (`time`). A relayer that was never a vault signer (in no
+         * recorded set and none left, so exitNonce < 0: it became Active only while no set of 2
+         * could be recorded) has only the time rule (Task 9 fix 2); its bond is never locked for ever.
+         */
+        static void checkExitRelease(Relayer r, VaultView v, long now) {
+            boolean neverSigner = !r.inSignerSet && r.exitNonce < 0;
+            if (!neverSigner && (r.exitNonce < 0 || v == null || v.signerNonce < r.exitNonce)) {
+                throw err("state", "the vault has not applied a signer set without this relayer (exitNonce "
+                        + r.exitNonce + ")");
+            }
+            if (now < r.exitAt + EXIT_LOCK_MS + r.pausesMs) {
+                throw err("time", "the bond is withdrawn 30 days after leave, plus the pauses the relayer started");
+            }
+            if (!neverSigner && (r.removedFromVaultAt == 0L || now < r.removedFromVaultAt + EXIT_LOCK_MS)) {
+                throw err("time", "the bond is withdrawn 30 days after the vault applied a set without the relayer");
+            }
+        }
+
         /** leave with an empty signature (§5.4, finding 12): Inactive for at least 180 days. */
         static boolean leaveWithoutSignature(Relayer r, long now) {
             return r.status == RS_INACTIVE && r.inactiveSince > 0 && now >= r.inactiveSince + LOST_KEY_MS;
@@ -3624,7 +3645,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * Records slot's submission of payloadHash for (kind, period, chunk) and returns that hash's
          * submitter mask, or 0 when nothing was recorded because slot was evicted from this key and
          * the hash is absent (it may only rejoin a present hash: re-send while not counted). One
-         * submission per slot and key (`limit`). A fifth distinct hash evicts the OPEN hash with the
+         * submission per slot and key: a slot that backs a hash may send the same hash again, which
+         * records nothing and returns the mask, so the caller re-evaluates the tally against the T of
+         * now (a threshold drop after a relayer became Inactive, Task 9 fix 1); another hash is
+         * `limit`. A fifth distinct hash evicts the OPEN hash with the
          * fewest `counted` submitters (ties: the newest), whose submitters become evicted; with no
          * OPEN hash to evict, `limit` (Decision 9).
          */
@@ -3635,11 +3659,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             String key = exactKey(kind, period, chunk);
             Tally t = exact.get(key);
-            if (t != null && (t.seen() & bit) != 0) {
-                throw err("limit", "one submission per relayer for " + kind + " " + period + " chunk " + chunk);
-            }
             long[] w = Mints.words(payloadHash);
             int i = t == null ? -1 : t.find(w);
+            if (t != null && (t.seen() & bit) != 0) {
+                if (i >= 0 && (t.masks[i] & bit) != 0) {
+                    return t.masks[i];              // the same hash again: nothing new, re-evaluated by the caller
+                }
+                throw err("limit", "one submission per relayer for " + kind + " " + period + " chunk " + chunk);
+            }
             if (i < 0 && t != null && (t.evicted & bit) != 0) {
                 return 0L;
             }
@@ -4309,6 +4336,18 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
 
+        /** True when slot backs hash in period (a submission of that hash kept in its mask). */
+        boolean backs(long period, byte[] hash, int slot) {
+            long[] e = tallies.get(period);
+            return e != null && backed(e, Mints.words(hash), 1L << slot) != 0L;
+        }
+
+        /** The mask of the hash slot backs in e, or 0. */
+        private static long backed(long[] e, long[] w, long bit) {
+            int i = find(e, w);
+            return i >= 0 && (maskOf(e, i) & bit) != 0 ? maskOf(e, i) : 0L;
+        }
+
         private static void checkOnce(long[] e, long bit) {
             long s = e[D_MARKED];
             for (int i = 0; i < hashCount(e); i++) {
@@ -4320,14 +4359,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * Records slot's digest hash for period and returns the mask of the submitters of that hash
-         * (`limit` on a second submission of the slot in the period). Changes nothing on a throw.
+         * Records slot's digest hash for period and returns the mask of the submitters of that hash.
+         * One digest per slot and period: the same hash again records nothing and returns the mask
+         * (the caller re-counts it against the T of now, Task 9 fix 1); another hash is `limit`.
+         * Changes nothing on a throw.
          */
         long submit(long period, byte[] hash, int slot) {
             long bit = Attest.bit(slot);
             long[] e = tally(period);
-            checkOnce(e, bit);
             long[] w = Mints.words(hash);
+            long again = backed(e, w, bit);
+            if (again != 0L) {
+                return again;
+            }
+            checkOnce(e, bit);
             int i = find(e, w);
             if (i < 0) {
                 i = hashCount(e);
@@ -5569,17 +5614,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long today = now / DAY_MS;
         String ret;
         long[] touched = {0L};
+        boolean[] repeat = {false};         // the same exact payload again: re-evaluated, counted once
         if (K_CONDITIONS.equals(kind)) {
             ret = attestConditions(r, period, payload, today, touched);
         } else if (K_PARTICIPATION.equals(kind)) {
-            ret = attestParticipation(r, period, payload, today);
+            ret = attestParticipation(r, period, payload, today, repeat);
         } else if (K_LINK.equals(kind)) {
+            repeat[0] = attestations.slotState(K_LINK, period, 0, r.slot) == Attest.SLOT_COUNTED;
             ret = attestLink(r, period, payload, now);
         } else {
+            repeat[0] = attestations.slotState(K_VAULT, period, 0, r.slot) == Attest.SLOT_COUNTED;
             ret = attestVault(r, period, payload, now);
         }
         r.version = version;
-        if (!"evicted".equals(ret)) {
+        if (!"evicted".equals(ret) && !repeat[0]) {
             rewards.countAttest(r.slot, kind);
         }
         settleStatuses(touched[0], now);
@@ -5762,7 +5810,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * participation = `day|chunkIndex|chunkCount|listHash|w1,w2,...` (Decision 10), period = day,
      * one of the 30 days before today, any order; then Attest.report.
      */
-    private String attestParticipation(Relayer me, long period, String payload, long today) {
+    private String attestParticipation(Relayer me, long period, String payload, long today, boolean[] repeat) {
         String[] f = payload.split("\\|", -1);
         if (f.length != 5) {
             throw err("mismatch", "day|chunkIndex|chunkCount|listHash|wallets");
@@ -5796,6 +5844,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             throw err("mismatch", "listHash is not the keccak of the list");
         }
         byte[] hash = Keccak.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        repeat[0] = attestations.slotState(K_PARTICIPATION, day, (int) chunk, me.slot) == Attest.SLOT_COUNTED;
         return attestations.report(trust, day, (int) chunk, (int) count, listHash, keys, hash, me.slot, attesters(),
                 life.state == ST_BOOTSTRAP, today);
     }
@@ -5929,17 +5978,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("time", "a founder that left in AwaitingVault withdraws 7 days after leaving");
             }
         } else if (r.status == RS_EXITING) {
-            VaultView v = life.vaultView;
-            if (r.exitNonce < 0 || v == null || v.signerNonce < r.exitNonce) {
-                throw err("state", "the vault has not applied a signer set without this relayer (exitNonce "
-                        + r.exitNonce + ")");
-            }
-            if (now < r.exitAt + Status.EXIT_LOCK_MS + r.pausesMs) {
-                throw err("time", "the bond is withdrawn 30 days after leave, plus the pauses the relayer started");
-            }
-            if (r.removedFromVaultAt == 0L || now < r.removedFromVaultAt + Status.EXIT_LOCK_MS) {
-                throw err("time", "the bond is withdrawn 30 days after the vault applied a set without the relayer");
-            }
+            Status.checkExitRelease(r, life.vaultView, now);
         } else {
             throw err("state", "status " + Relayer.STATUS[r.status] + ": no bond to withdraw now");
         }
@@ -5985,9 +6024,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long active = activeMask();
         long marks = 0L;
         String ret;
+        boolean repeat = (digests.seen(period) & (1L << me.slot)) != 0L;   // the same hash again (else limit)
         if (digests.hasAccepted(period) && !digests.isAccepted(period, hash)) {
-            marks = digests.lateDiffering(period, me.slot);
-            ret = "divergent";
+            if (repeat && digests.backs(period, hash, me.slot)) {
+                ret = "divergent";          // its differing digest again: already marked, nothing new
+            } else {
+                marks = digests.lateDiffering(period, me.slot);
+                ret = "divergent";
+            }
         } else {
             long mask = digests.submit(period, hash, me.slot);
             int count = Long.bitCount(mask & active);
@@ -6008,7 +6052,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
         me.version = version;
-        rewards.countDigest(me.slot, period);
+        if (!repeat) {
+            rewards.countDigest(me.slot, period);
+        }
         settleStatuses(marks, now);
         return ret;
     }

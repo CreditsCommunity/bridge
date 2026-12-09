@@ -3,6 +3,26 @@ pragma solidity 0.8.28;
 
 /// @notice Events and errors of the Credits USDC vault (spec 6). Later tasks add theirs here.
 interface IUsdcVault {
+    /// @notice A claim waiting in the FIFO queue (spec 6.1). `delayed`: held 24 h for lack of a whitelist majority
+    ///         (H3); otherwise queued by the rolling daily cap (M4) with `unlockTime` = time queued.
+    struct QueuedClaim {
+        uint64 withdrawalId;
+        uint8 kind;
+        bool delayed;
+        bool paid;
+        uint64 unlockTime;
+        uint64 firstSeen;
+        address to;
+        address fallbackTo;
+        uint256 amount;
+        bytes32 creditsTo;
+    }
+
+    enum ClaimOutcome {
+        Paid,
+        Queued
+    }
+
     event Deposit(uint64 indexed id, address indexed from, uint256 amount, bytes32 creditsTo, uint64 maxCsPrice);
 
     event SignersUpdated(uint64 indexed nonce, address[] signers);
@@ -10,6 +30,8 @@ interface IUsdcVault {
     event FounderRemovalCancelled(address indexed founder);
     event FounderRemoved(address indexed founder);
     event WhitelistSet(uint64 indexed nonce, uint64 effectiveAt);
+    event Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256 amount);
+    event ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime, bool delayed);
 
     /// @dev Message kinds with their own replay nonce (spec 6.2). `FounderRemovalCancel` has its own counter so a removal request cannot front-run a cancel.
     enum MsgKind {
@@ -48,4 +70,8 @@ interface IUsdcVault {
     error RemovalNotPending();
     error RemovalNotMature();
     error BadWhitelist();
+    error AlreadyClaimed();
+    error BadClaim();
+    error VaultPaused();
+    error InsufficientUserFunds();
 }

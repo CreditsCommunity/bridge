@@ -7,11 +7,15 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IUsdcVault} from "./interfaces/IUsdcVault.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import {Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, VaultHashes} from "./lib/VaultTypes.sol";
+import {
+    Claim, Founder, SignerSet, FounderRemoval, FounderRemovalCancel, Whitelist, VaultHashes
+} from "./lib/VaultTypes.sol";
+import {HourlyWindow} from "./lib/HourlyWindow.sol";
 
 /// @notice Credits USDC vault on Polygon PoS (spec 6). No owner, no proxy, no admin function.
 contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
+    using HourlyWindow for HourlyWindow.Window;
 
     uint256 public constant MIN_SIGNERS_FOR_DEPOSIT = 3;
     uint256 public constant MAX_SIGNERS = 64;
@@ -31,6 +35,8 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint256 public constant MIN_DEPOSIT_FLOOR = 1e6;
     uint256 public constant MIN_DEPOSIT_CEIL = 1_000e6;
     uint256 public constant REFUND_STIPEND = 50_000;
+    /// @dev Queue entries from `queueHead` searched for the oldest unlocked unpaid claim (F10).
+    uint256 public constant RESERVE_SCAN = 16;
 
     uint256 public constant MAX_GAS_FEE = 0.1 ether;
     uint256 public constant MAX_GAS_POOL_TARGET = 500 ether;
@@ -78,6 +84,13 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
     uint256 public maxRefundPerTx = 0.5 ether;
     uint256 public maxRefundGasPrice = 500 gwei;
     uint256 public maxRefundPerHour = 2.5 ether;
+
+    mapping(uint64 => bool) public claimed;
+    HourlyWindow.Window internal _window;
+    HourlyWindow.Window internal _undelayedWindow;
+    mapping(uint256 => QueuedClaim) internal _queue;
+    uint256 public queueHead;
+    uint256 public queueTail;
 
     constructor(IERC20 usdc_, Founder[] memory founders_, uint256 cap_, uint256 dailyCap_, bytes32 creditsContract_)
         EIP712(VaultHashes.NAME, VaultHashes.VERSION)
@@ -234,6 +247,111 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             if (isWhitelisted[signer]) whitelisted++;
             if (isFounder[signer]) founderSigs++;
         }
+    }
+
+    // ---------------------------------------------------------------- claims
+
+    function windowTotal() external view returns (uint256) {
+        return _window.total(block.timestamp);
+    }
+
+    function undelayedWindowTotal() external view returns (uint256) {
+        return _undelayedWindow.total(block.timestamp);
+    }
+
+    function queued(uint256 index) external view returns (QueuedClaim memory) {
+        return _queue[index];
+    }
+
+    /// @notice Pays a withdrawal burned on Credits, or queues it (spec 6.3). Paused-mode rules: Task 8.
+    function claim(Claim calldata c, bytes[] calldata sigs) external nonReentrant returns (ClaimOutcome) {
+        _applyPending();
+        if (paused) revert VaultPaused();
+        _validateClaim(c);
+        if (claimed[c.withdrawalId]) revert AlreadyClaimed();
+        (uint256 wl,) = _verifySigs(VaultHashes.hash(c), sigs, threshold());
+        uint256 w = _whitelistedSigners();
+        bool wlMajority = w > 0 && wl >= w / 2 + 1;
+        claimed[c.withdrawalId] = true;
+
+        if (!wlMajority) {
+            if (_undelayedWindow.total(block.timestamp) + c.amount > DELAY_THRESHOLD) {
+                _enqueue(c, true); // H3: no whitelist majority above the undelayed allowance
+                return ClaimOutcome.Queued;
+            }
+            _undelayedWindow.add(block.timestamp, c.amount);
+        }
+        if (_window.total(block.timestamp) + c.amount + _reservedHead() > dailyCap) {
+            _enqueue(c, false); // M4/F10: over the rolling daily cap, or would eat the oldest unlocked claim's room
+            return ClaimOutcome.Queued;
+        }
+        _pay(
+            QueuedClaim({
+                withdrawalId: c.withdrawalId,
+                kind: c.kind,
+                delayed: false,
+                paid: false,
+                unlockTime: uint64(block.timestamp),
+                firstSeen: uint64(block.timestamp),
+                to: c.to,
+                fallbackTo: c.fallbackTo,
+                amount: c.amount,
+                creditsTo: c.creditsTo
+            })
+        );
+        return ClaimOutcome.Paid;
+    }
+
+    /// @dev Kind 0 only for now; kind 1 (migration, Task 11) is refused until `_pay` handles it.
+    function _validateClaim(Claim calldata c) internal pure {
+        if (c.amount == 0 || c.to == address(0)) revert BadClaim();
+        if (c.kind != 0 || c.creditsTo != bytes32(0) || c.fallbackTo != address(0)) revert BadClaim();
+    }
+
+    /// @dev W of spec 6.3: whitelisted keys that are in the current signer set.
+    function _whitelistedSigners() internal view returns (uint256 w) {
+        uint256 len = _whitelist.length;
+        for (uint256 i = 0; i < len; i++) {
+            if (isSigner[_whitelist[i]]) w++;
+        }
+    }
+
+    /// @dev Pays a claim: effects (user funds, rolling window) before the transfer.
+    function _pay(QueuedClaim memory q) internal {
+        if (q.amount > userUsdc) revert InsufficientUserFunds();
+        userUsdc -= q.amount;
+        _window.add(block.timestamp, q.amount);
+        emit Claimed(q.withdrawalId, q.kind, q.to, q.amount);
+        usdc.safeTransfer(q.to, q.amount);
+    }
+
+    function _enqueue(Claim calldata c, bool delayed) internal {
+        uint256 index = queueTail++;
+        uint64 unlockTime = uint64(delayed ? block.timestamp + CLAIM_DELAY : block.timestamp);
+        _queue[index] = QueuedClaim({
+            withdrawalId: c.withdrawalId,
+            kind: c.kind,
+            delayed: delayed,
+            paid: false,
+            unlockTime: unlockTime,
+            firstSeen: uint64(block.timestamp),
+            to: c.to,
+            fallbackTo: c.fallbackTo,
+            amount: c.amount,
+            creditsTo: c.creditsTo
+        });
+        emit ClaimQueued(c.withdrawalId, index, unlockTime, delayed);
+    }
+
+    /// @dev Amount of the oldest unlocked unpaid queued claim among the first RESERVE_SCAN from the head, else 0 (F10).
+    function _reservedHead() internal view returns (uint256) {
+        uint256 end = queueHead + RESERVE_SCAN;
+        if (end > queueTail) end = queueTail;
+        for (uint256 i = queueHead; i < end; i++) {
+            QueuedClaim storage q = _queue[i];
+            if (!q.paid && q.unlockTime <= block.timestamp) return q.amount;
+        }
+        return 0;
     }
 
     // ------------------------------------------------------- signer updates

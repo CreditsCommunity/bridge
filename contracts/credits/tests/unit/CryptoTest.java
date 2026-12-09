@@ -67,10 +67,12 @@ final class CryptoTest {
         byte[] digest = CsUsdcBridge.Keccak.hash(ascii("bridge"));
         Check.eq("0x0683d1c283a672fc58eb7940a0dba83ea98b96966a9ca1b030dec2c60cea4d1e", hx(digest));
         Check.eq("0x2c7536e3605d9c16a7a3d7b1898e529396a65c23", CsUsdcBridge.Secp.recoverAddress(digest, h(BRIDGE_SIG)));
-        // v as 0/1 is accepted like ecrecover's 27/28
-        byte[] sig = h(BRIDGE_SIG);
-        sig[64] = (byte) (sig[64] - 27);
-        Check.eq("0x2c7536e3605d9c16a7a3d7b1898e529396a65c23", CsUsdcBridge.Secp.recoverAddress(digest, sig));
+        // v must be 27 or 28, like the vault (OpenZeppelin tryRecover, ecrecover): 0/1 recover nothing
+        for (int v : new int[]{0, 1, 26, 29, 255}) {
+            byte[] sig = h(BRIDGE_SIG);
+            sig[64] = (byte) v;
+            Check.eq("", CsUsdcBridge.Secp.recoverAddress(digest, sig));
+        }
         // another digest recovers another address
         byte[] other = digest.clone();
         other[0] ^= 1;

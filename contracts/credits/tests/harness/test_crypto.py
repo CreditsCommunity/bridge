@@ -4,6 +4,7 @@ recovery, and the vault's shared vectors (testvectors/eip712.json, read only).
 Every input is deterministic: the official and community runs must produce the same trace."""
 import json
 import os
+import time
 from decimal import Decimal
 
 import eip712
@@ -126,3 +127,42 @@ def test_vault_vectors_match(bridge):
                 assert got == "", (v["name"], sg["key"])
                 high += 1
     assert claims == 3 and pauses == 1 and high == 1 and sigs > 0
+
+
+T_MAX = 7                      # the largest threshold T = max(2, min(floor(N/2)+1, 7))
+RECOVER_CALL_BOUND_MS = 500    # half of the §5.11 per-call bound of 1 s
+
+
+def test_secp_t_signatures_one_call_timed(bridge, request):
+    """T = 7 recoveries inside ONE executor call (what a threshold proof costs), timed per call."""
+    digest = keccak(text="secp-timing-digest")
+    accts = [Account.from_key(keccak(text=f"secp-timing-key-{i}")) for i in range(T_MAX)]
+    sigs = b"".join(bytes(Account.unsafe_sign_hash(digest, a.key).signature) for a in accts)
+    expected = ",".join(a.address.lower() for a in accts)
+    times = []
+    for _ in range(5):                                     # the first call is the coldest
+        t0 = time.perf_counter()
+        got = bridge.get("recoverMany", S(hx(digest)), S(hx(sigs)))
+        times.append((time.perf_counter() - t0) * 1000)
+        assert got == expected
+    report = f"recoverMany x{T_MAX} per call (ms): " + ", ".join(f"{t:.1f}" for t in times)
+    print(report)
+    trace_dir = request.config.getoption("--trace-dir")
+    if trace_dir:
+        os.makedirs(os.path.join(trace_dir, "timings"), exist_ok=True)
+        with open(os.path.join(trace_dir, "timings", "secp.txt"), "w") as f:
+            f.write(report + "\n")
+    assert max(times) < RECOVER_CALL_BOUND_MS, report
+    r = bridge.contract.get("recoverMany", S(hx(digest)), S(hx(sigs * 3)))      # 21 > 16
+    assert not r["ok"] and "signature" in r["error"]
+
+
+def test_recover_v_must_be_27_or_28(bridge):
+    """Like the vault (OpenZeppelin tryRecover, ecrecover): v 0/1 or any other value recovers nothing."""
+    acct = Account.from_key(keccak(text="secp-v-key"))
+    digest = keccak(text="secp-v-digest")
+    sig = bytes(Account.unsafe_sign_hash(digest, acct.key).signature)
+    assert sig[64] in (27, 28)
+    assert bridge.get("recover", S(hx(digest)), S(hx(sig))) == acct.address.lower()
+    for v in (sig[64] - 27, 29, 0, 1, 255):
+        assert bridge.get("recover", S(hx(digest)), S(hx(sig[:64] + bytes([v])))) == "", v

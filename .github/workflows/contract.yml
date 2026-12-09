@@ -98,5 +98,6 @@ jobs:
           path: |
             tr-official/*.jsonl
             tr-community/*.jsonl
+            tr-*/timings/*.txt
             tr-*/harness-run/executor/executor.log
           if-no-files-found: ignore

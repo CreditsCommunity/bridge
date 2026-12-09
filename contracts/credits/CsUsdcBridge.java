@@ -55,6 +55,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     // bounds
     static final int MAX_ALLOWANCES = 20;          // non-zero spenders per owner (Decision 20)
+    static final int MAX_RECOVER_MANY = 16;        // signatures per recoverMany call (above T = 7)
 
     static IllegalStateException err(String prefix, String detail) {
         return new IllegalStateException(prefix + ": " + detail);
@@ -367,18 +368,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         private Secp() {
         }
 
-        /** The signer's address (0x + 40 lowercase hex) of r(32) s(32) v(1: 27/28 or 0/1), or "". */
+        /** The signer's address (0x + 40 lowercase hex) of r(32) s(32) v(1: 27 or 28), or "". */
         static String recoverAddress(byte[] digest, byte[] sig) {
             if (digest == null || sig == null || digest.length != 32 || sig.length != 65) {
                 return "";
             }
             BigInteger r = new BigInteger(1, Arrays.copyOfRange(sig, 0, 32));
             BigInteger s = new BigInteger(1, Arrays.copyOfRange(sig, 32, 64));
-            int v = sig[64] & 0xff;
-            if (v >= 27) {
-                v -= 27;
-            }
-            if (v > 1 || r.signum() == 0 || s.signum() == 0 || r.compareTo(N) >= 0 || s.compareTo(HALF_N) > 0) {
+            int v = (sig[64] & 0xff) - 27;            // only 27 or 28, like the vault's ecrecover
+            if (v < 0 || v > 1 || r.signum() == 0 || s.signum() == 0 || r.compareTo(N) >= 0 || s.compareTo(HALF_N) > 0) {
                 return "";
             }
             BigInteger x = r;
@@ -394,8 +392,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             BigInteger rInv = r.modInverse(N);
             BigInteger u1 = e.negate().mod(N).multiply(rInv).mod(N);
             BigInteger u2 = s.multiply(rInv).mod(N);
-            BigInteger[] q = add(mul(new BigInteger[]{GX, GY, BigInteger.ONE}, u1),
-                    mul(new BigInteger[]{x, y, BigInteger.ONE}, u2));
+            BigInteger[] q = mul2(new BigInteger[]{GX, GY, BigInteger.ONE}, u1, new BigInteger[]{x, y, BigInteger.ONE}, u2);
             if (q[2].signum() == 0) {
                 return "";
             }
@@ -454,12 +451,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return new BigInteger[]{nx, ny, nz};
         }
 
-        private static BigInteger[] mul(BigInteger[] p, BigInteger k) {
+        /**
+         * a·p + b·q in one pass (Straus/Shamir): one doubling per bit of the longer scalar and at most
+         * one addition of p, q or p + q, instead of two separate multiplications.
+         */
+        private static BigInteger[] mul2(BigInteger[] p, BigInteger a, BigInteger[] q, BigInteger b) {
+            BigInteger[] pq = add(p, q);
             BigInteger[] r = {BigInteger.ONE, BigInteger.ONE, BigInteger.ZERO};
-            for (int i = k.bitLength() - 1; i >= 0; i--) {
+            for (int i = Math.max(a.bitLength(), b.bitLength()) - 1; i >= 0; i--) {
                 r = dbl(r);
-                if (k.testBit(i)) {
+                boolean ba = a.testBit(i);
+                boolean bb = b.testBit(i);
+                if (ba && bb) {
+                    r = add(r, pq);
+                } else if (ba) {
                     r = add(r, p);
+                } else if (bb) {
+                    r = add(r, q);
                 }
             }
             return r;
@@ -1158,6 +1166,30 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Getter
     public String recover(String digestHex, String sigHex) {
         return Secp.recoverAddress(Hex.bytes(digestHex, 32, "signature"), Hex.bytes(sigHex, 65, "signature"));
+    }
+
+    /**
+     * recover for up to MAX_RECOVER_MANY signatures over one digest in one call: sigsHex is 0x +
+     * 130 hex per signature, concatenated; the result is the addresses (or "") joined by ",". It
+     * changes nothing; it exists so the harness can time T recoveries inside one executor call
+     * (§5.11: every call < 1 s), the work a threshold proof does.
+     */
+    @Getter
+    public String recoverMany(String digestHex, String sigsHex) {
+        byte[] d = Hex.bytes(digestHex, 32, "signature");
+        int n = sigsHex == null || sigsHex.length() < 2 ? 0 : (sigsHex.length() - 2) / 130;
+        if (n < 1 || n > MAX_RECOVER_MANY || sigsHex.length() != 2 + 130 * n) {
+            throw err("signature", "expected 1 to " + MAX_RECOVER_MANY + " signatures of 65 bytes");
+        }
+        byte[] all = Hex.bytes(sigsHex, 65 * n, "signature");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(Secp.recoverAddress(d, Arrays.copyOfRange(all, 65 * i, 65 * i + 65)));
+        }
+        return sb.toString();
     }
 
     /**

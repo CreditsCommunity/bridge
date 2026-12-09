@@ -107,7 +107,8 @@ the order shown; amounts are strings.
 | `leaveDigest(nodeWallet, nonce)` | `0x`+64 hex: the `Leave` digest, same domain |
 | `claimHash(id, kind, to, amount, creditsTo, fallback)` | `0x`+64 hex: `hashStruct(Claim)` of §6.2 (no domain); `amount` in csUSDC; `creditsTo` (base58) and `fallback` are `""` for kind 0 |
 | `pauseHash(nonce, deadline)` | `0x`+64 hex: `hashStruct(Pause)` |
-| `recover(digestHex, sigHex)` | the signer, lowercase `0x`+40 hex, or `""` for an invalid or high-`s` signature; malformed hex throws `signature` |
+| `recover(digestHex, sigHex)` | the signer, lowercase `0x`+40 hex, or `""` for an invalid or high-`s` signature or a `v` other than 27/28 (as the vault: OpenZeppelin `tryRecover`); malformed hex throws `signature` |
+| `recoverMany(digestHex, sigsHex)` | `recover` for 1–16 concatenated signatures over one digest, in one call, the results joined by `,`; changes nothing; the harness times T = 7 recoveries per call with it (§5.11) |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","csClaimable","asksEscrow","bonds","bondDeposits","reserve","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund`, §10 I5) and CS (`csLiabilities` = the sum of the CS accounts, §10 I4); areas not built yet report `0.000000` |
 
 ## EIP-712 and vectors

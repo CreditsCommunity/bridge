@@ -324,132 +324,134 @@ days later). `activateBootstrap` and the completing `link` attestation run on a 
 applicants (the `Applied` bound), since the maximum state is in Normal. `releaseExcessBond` is timed on
 its refusal (a release pending needs a bond decrease executed 30 days before).
 
-**Results** (CI run 48572457833, commit 7576a8f, GitHub-hosted ubuntu-24.04; full scale, 20 timed
+**Results** (CI run 48607131176, commit a83693a, GitHub-hosted ubuntu-24.04; full scale, 20 timed
 repetitions per jar after 2 warm-ups; ms of the whole `executeByteCode` round trip). Gate: **pass** on both
-jars; 41,613 trace steps compared, none differs (the token-standard field excepted, F16). Serialized state:
-**1,276,468 B** at the maximum state, at most **1,276,727 B** in any state or after any timed
-call (limit 1,638,400 B). The run took 39 min, the build 33 min of it.
+jars; 41,629 trace steps per jar compared, none differs (the token-standard field excepted, F16); every
+labelled path answered as expected and its state check passed (after the `;` in the Result column).
+Serialized state: **1,276,468 B** at the maximum state, at most **1,276,727 B** in any state or
+after any timed call (limit 1,638,400 B). The run took 42 min, the build 35 min of it.
 
 Sizes at the maximum state (`getBounds`, size/bound; `withdrawalRecords` of the variant):
 `holders` 14,000/14,000, `allowances` 512/512, `claims` 1,024/1,024, `returnAddresses` 512/512, `bondDeposits` 64/64, `pendingMints` 256/256, `mintedAbove` 0/256, `mintRecords` 256/256, `recentMints` 256/256, `mintConflicts` 0/16, `withdrawalRecords` 3/3, `withdrawalRoots` 1,023/1,023, `withdrawalFolds` 3/256, `relayers` 64/64, `applications` 7/8, `signerKeys` 834/2,048, `nonceFloors` 0/2,048, `signerSets` 64/64, `olderSetHashes` 256/256, `setMembers` 118/2,048, `attestTallies` 146/194, `attestLists` 4/4, `reportBodies` 0/8, `recentTrusted` 1,024/1,024, `digestPeriods` 2/2, `voters` 1,024/1,024, `proposals` 48/48, `openProposals` 31/32, `autoProposals` 0/4, `reserveLists` 0/4, `reservePayees` 0/16, `versions` 1/16, `asks` 1,000/1,000, `bids` 1,000/1,000, `bookRecords` 2,100/2,100, `bandDays` 3/8, `payeeLists` 62/64, `payees` 16/16, `pendingShares` 55/64, `departedShares` 0/8, `owed` 256/256, `pausers` 0/64.
 
 | Call | State | Result | official median | official max | community median | community max |
 |---|---|---|---:|---:|---:|---:|
-| transfer (existing holder) | base | ok: True | 58 | 76 | 61 | 96 |
-| transferFrom (allowance) | base | ok: True | 57 | 169 | 59 | 87 |
-| approve (change an allowance) | base | ok: 0 | 57 | 84 | 57 | 95 |
-| burn (always throws) | base | error: use burnForEvm: burn records no withdrawal | 57 | 80 | 58 | 161 |
-| setFrozen (always throws) | base | error: state: no admin | 58 | 95 | 59 | 83 |
-| register (no-op) | base | ok: 0 | 59 | 82 | 68 | 99 |
-| payable bond (table full: evicts the stalest) | base | ok: bond 10000.000000 evicted 26iThnmsCBREQs1rkE… | 66 | 116 | 74 | 114 |
-| payable ask (side full, not better: limit) | base | error: limit: at most 1000 open asks, and the pr… | 65 | 116 | 73 | 101 |
-| payable ask (better price: evicts the worst ask) | base | ok: ask 2301 | 64 | 109 | 71 | 134 |
-| payable sell (fills 50 bids) | base | ok: sold 5000000.000000 for 4.995000 | 71 | 107 | 71 | 115 |
-| deliverCs | base | ok: 0 | 60 | 85 | 65 | 105 |
-| claimCs | base | ok: 0 | 61 | 89 | 66 | 109 |
-| setReturnAddress (change) | base | ok: 0 | 60 | 234 | 70 | 97 |
-| withdrawBondDeposit | base | ok: 0 | 56 | 69 | 61 | 215 |
-| placeBid (crosses the asks, then evicts the worst bid) | base | ok: 2301 | 56 | 83 | 56 | 89 |
-| placeBid (side full, not better: limit) | base | error: limit: at most 1000 open bids, and the pr… | 57 | 96 | 57 | 83 |
-| cancelAsk | base | ok: 0 | 56 | 83 | 56 | 86 |
-| cancelBid | base | ok: 0 | 57 | 94 | 56 | 91 |
-| claimOrder (closed bid) | base | ok: 100000.000000 | 56 | 87 | 56 | 76 |
-| buy (fills 50 asks) | base | ok: bought 500000.000000 for 1.001000 | 59 | 112 | 60 | 90 |
-| approveMint (mint, conversion fills 50 asks) | base | ok: minted | 62 | 113 | 70 | 116 |
-| approveMint (pending, new approval) | base | ok: pending 2 | 59 | 91 | 58 | 72 |
-| burnForEvm (bucket root and fold) | base | ok: 8193 | 78 | 97 | 79 | 125 |
-| applyRelayer (64 records: evicts the oldest Rejected) | base | ok: 64 | 64 | 116 | 66 | 94 |
-| cancelApplication | base | ok: 0 | 58 | 133 | 64 | 107 |
-| setSignatureUrl | base | ok: 0 | 60 | 209 | 67 | 99 |
-| setRelayerReturn | base | ok: 0 | 63 | 119 | 71 | 107 |
-| rotateSigner (new signer set) | base | ok: 0 | 69 | 92 | 69 | 91 |
-| submitDigest (new) | base | ok: accepted | 57 | 121 | 69 | 86 |
-| attest conditions (new, every open relayer) | base | ok: accepted | 56 | 75 | 57 | 149 |
-| attest participation (new chunk) | base | ok: accepted | 53 | 96 | 53 | 67 |
-| attest voters (repeat: re-evaluated) | base | ok: accepted | 54 | 91 | 53 | 65 |
-| attest voters (new, accepted chunk) | base | ok: accepted | 51 | 87 | 54 | 66 |
-| attest payees (16 payees) | base | ok: accepted | 47 | 67 | 49 | 63 |
-| attest vault (repeat) | base | ok: accepted | 48 | 70 | 50 | 76 |
-| leave | base | ok: 0 | 62 | 94 | 59 | 92 |
-| withdrawBond (Rejected) | base | ok: 0 | 55 | 86 | 64 | 109 |
-| updateStatus | base | ok: Active | 53 | 217 | 61 | 95 |
-| registerVoter (table full: evicts one accepted false) | base | ok: 40 | 51 | 87 | 57 | 109 |
-| voteApplication | base | ok: 0 | 54 | 80 | 57 | 180 |
-| activate (passed: Active, new signer set) | base | ok: Active | 55 | 135 | 62 | 85 |
-| proveFalseSignature (slash, new signer set) | base | ok: 1 | 77 | 106 | 66 | 78 |
-| pause | base | ok: paused | 61 | 103 | 68 | 98 |
-| buybackTick (slot already run) | base | ok: slot 472898 bought 250000.000000 for 0.500000 | 58 | 110 | 72 | 119 |
-| closeEpoch (owed retried, full claim table) | base | ok: more | 86 | 160 | 92 | 114 |
-| propose (last reserved slot, evicts a closed record) | base | ok: 48 | 77 | 130 | 80 | 178 |
-| vote | base | ok: pending 1 | 59 | 84 | 66 | 99 |
-| execute (cap lowering) | base | ok: executed | 58 | 78 | 68 | 106 |
-| releaseExcessBond (none pending) | base | error: state: no excess bond release pending | 57 | 132 | 65 | 98 |
-| migrate (not blocked) | base | error: state: not open in this state | 63 | 93 | 57 | 71 |
-| getName | base | ok | 51 | 114 | 58 | 120 |
-| getSymbol | base | ok | 50 | 104 | 59 | 84 |
-| getDecimal | base | ok | 50 | 104 | 51 | 92 |
-| totalSupply | base | ok: 960724.650000 | 49 | 88 | 51 | 145 |
-| balanceOf | base | ok: 52.000000 | 53 | 70 | 59 | 107 |
-| allowance | base | ok: 1.000000 | 49 | 63 | 50 | 180 |
-| getCsClaimable | base | ok | 42 | 53 | 43 | 60 |
-| getTime | base | ok | 57 | 224 | 59 | 86 |
-| getAccounts | base | ok | 55 | 107 | 63 | 74 |
-| getBounds | base | ok | 63 | 105 | 66 | 87 |
-| getState | base | ok | 49 | 83 | 53 | 73 |
-| getPause | base | ok | 51 | 65 | 58 | 96 |
-| getLink | base | ok | 52 | 103 | 61 | 89 |
-| getVaultView | base | ok | 53 | 67 | 56 | 118 |
-| getVersions | base | ok | 50 | 75 | 56 | 79 |
-| getParams | base | ok | 53 | 101 | 60 | 97 |
-| getApproved | base | ok | 52 | 87 | 59 | 80 |
-| getEpoch | base | ok | 65 | 94 | 70 | 108 |
-| getThresholds | base | ok | 51 | 75 | 61 | 78 |
-| getMintedBelow | base | ok | 51 | 248 | 52 | 95 |
-| getMint | base | ok | 48 | 67 | 51 | 83 |
-| getNextWithdrawalId | base | ok | 47 | 84 | 55 | 78 |
-| getWithdrawal | base | ok | 51 | 70 | 54 | 129 |
-| getWithdrawalsFrom | base | ok | 54 | 78 | 44 | 193 |
-| getWithdrawalRoot | base | ok | 54 | 89 | 43 | 91 |
-| getWithdrawalFoldRoot | base | ok | 50 | 84 | 71 | 101 |
-| getRelayers | base | ok | 65 | 129 | 55 | 88 |
-| getRelayer | base | ok | 60 | 96 | 58 | 115 |
-| getApplication | base | ok | 70 | 118 | 56 | 84 |
-| getConditions | base | ok | 56 | 101 | 49 | 93 |
-| getSignerSet | base | ok | 51 | 123 | 46 | 89 |
-| getApplyNonce | base | ok | 50 | 117 | 48 | 67 |
-| getSnapshot | base | ok | 50 | 86 | 56 | 112 |
-| getDigests | base | ok | 52 | 91 | 54 | 78 |
-| getTrust | base | ok | 56 | 91 | 57 | 108 |
-| getReportDays | base | ok | 53 | 125 | 72 | 113 |
-| getVoter | base | ok | 58 | 103 | 61 | 119 |
-| getVoters | base | ok | 56 | 121 | 65 | 127 |
-| getAttestation | base | ok | 54 | 80 | 57 | 98 |
-| getReserve | base | ok | 48 | 207 | 49 | 78 |
-| getProposal | base | ok | 47 | 86 | 49 | 73 |
-| getAsks | base | ok | 52 | 144 | 54 | 72 |
-| getBids | base | ok | 50 | 78 | 55 | 90 |
-| getMarket | base | ok | 48 | 105 | 50 | 101 |
-| getOrder | base | ok | 50 | 79 | 51 | 68 |
-| bindDigest | base | ok: 0x7e3762b6d059d2fbe4f7cba7f7f98f42075b17efda… | 47 | 72 | 50 | 81 |
-| leaveDigest | base | ok: 0x4244a31c46bf03bd911c232bd730d2cf5bdd55c84f… | 50 | 80 | 51 | 70 |
-| claimHash | base | ok: 0xdb07de406aeee2173ffb31236721c8149cd6f91c4c… | 50 | 73 | 52 | 110 |
-| pauseHash | base | ok: 0x83096b62eb6f5fa57ddd75474b77dde3850df79cd3… | 48 | 86 | 52 | 94 |
-| recover | base | ok: 0xd46cf06a4c5cdc39c1b12f3e73103d838b8f49e1 | 54 | 63 | 57 | 160 |
-| recoverMany | base | ok: 0xd46cf06a4c5cdc39c1b12f3e73103d838b8f49e1,0… | 109 | 155 | 99 | 165 |
-| buybackTick (lazy run at full budget) | base+31d | ok: slot 473642 bought 250000.000000 for 0.500000 | 77 | 161 | 78 | 139 |
-| updateStatus (lazy run at full budget) | base+31d | ok: Active | 80 | 126 | 86 | 133 |
-| closeEpoch (100 credits, 16-payee shares) | claims freed | ok: more | 91 | 111 | 67 | 127 |
-| appeal | slashed | ok: 0 | 59 | 97 | 60 | 93 |
-| approveUnpause (one) | paused | ok: pending 1 | 59 | 189 | 59 | 86 |
-| approveUnpause (ends the episode) | paused, U-1 approvals | ok: unpaused | 57 | 71 | 59 | 93 |
-| closeEpoch (blocked: freezes the fund) | blocked | ok: more | 76 | 149 | 84 | 174 |
-| burnForEvm (blocked, no fee) | blocked | ok: 8193 | 101 | 162 | 154 | 198 |
-| migrate | blocked+migration | ok: 8193 | 103 | 183 | 142 | 182 |
-| activateBootstrap (8 applicants) | bootstrap (8 applicants) | ok: 0 | 47 | 54 | 49 | 63 |
-| attest link (completes: Normal) | awaiting vault, link pending | ok: accepted | 45 | 54 | 48 | 57 |
+| transfer (existing holder) | base | ok: True | 70 | 103 | 64 | 107 |
+| transferFrom (allowance) | base | ok: True | 70 | 115 | 55 | 100 |
+| approve (change an allowance) | base | ok: 0 | 76 | 143 | 59 | 73 |
+| burn (always throws) | base | error: use burnForEvm: burn records no withdrawal | 79 | 100 | 51 | 139 |
+| setFrozen (always throws) | base | error: state: no admin | 80 | 109 | 51 | 63 |
+| register (no-op) | base | ok: 0 | 60 | 101 | 50 | 93 |
+| payable bond (table full: evicts the stalest) | base | ok: bond 10000.000000 evicted 26iThnmsCBREQs1rkE…; ok: bondDeposits stays 64 | 76 | 124 | 55 | 73 |
+| payable ask (side full, not better: limit) | base | error: limit: at most 1000 open asks, and the pr… | 67 | 118 | 72 | 119 |
+| payable ask (better price: evicts the worst ask) | base | ok: ask 2301; ok: asks stay 1,000 (the worst evicted), the new one is best | 65 | 108 | 69 | 110 |
+| payable sell (fills 50 bids) | base | ok: sold 5000000.000000 for 4.995000; ok: 50 bids filled: 950 open | 64 | 105 | 63 | 96 |
+| deliverCs | base | ok: 0 | 65 | 125 | 57 | 292 |
+| claimCs | base | ok: 0 | 54 | 66 | 60 | 71 |
+| setReturnAddress (change) | base | ok: 0 | 60 | 267 | 63 | 130 |
+| withdrawBondDeposit | base | ok: 0 | 55 | 87 | 61 | 95 |
+| placeBid (better price: evicts the worst bid) | base | ok: 2301; ok: 1000 bids open with the new best at 0.000002 (the worst evicted), 1000 asks untouched | 54 | 139 | 69 | 98 |
+| placeBid (side full, not better: limit) | base | error: limit: at most 1000 open bids, and the pr… | 54 | 137 | 70 | 90 |
+| cancelAsk | base | ok: 0 | 54 | 64 | 75 | 138 |
+| cancelBid | base | ok: 0 | 53 | 93 | 75 | 109 |
+| claimOrder (closed bid) | base | ok: 100000.000000 | 53 | 110 | 77 | 104 |
+| buy (fills 50 asks) | base | ok: bought 500000.000000 for 1.001000; ok: 50 asks filled: 950 open | 57 | 177 | 74 | 92 |
+| approveMint (mint, conversion fills 50 asks) | base | ok: minted; ok: claim +500000.000000 CS, 950 asks open (50 fills of 10000 CS) | 56 | 111 | 65 | 113 |
+| approveMint (pending, new approval) | base | ok: pending 2 | 59 | 101 | 63 | 89 |
+| burnForEvm (bucket root and fold) | base | ok: 8193; ok: root 1,024 folded: folds +1, open roots 0 | 79 | 150 | 108 | 151 |
+| applyRelayer (64 records: evicts the oldest Rejected) | base | ok: 64; ok: 64 records, 8 Applied, 1 Rejected, record 55 compacted, record 56 kept | 69 | 108 | 70 | 136 |
+| cancelApplication | base | ok: 0 | 60 | 102 | 59 | 112 |
+| setSignatureUrl | base | ok: 0 | 54 | 159 | 63 | 89 |
+| setRelayerReturn | base | ok: 0 | 58 | 109 | 68 | 94 |
+| rotateSigner (new signer set) | base | ok: 0 | 70 | 121 | 75 | 112 |
+| submitDigest (new) | base | ok: accepted | 54 | 140 | 66 | 108 |
+| attest conditions (new, every open relayer) | base | ok: accepted | 54 | 109 | 68 | 120 |
+| attest participation (new chunk) | base | ok: accepted | 52 | 87 | 54 | 152 |
+| attest voters (repeat: re-evaluated) | base | ok: accepted | 57 | 70 | 56 | 103 |
+| attest voters (new, accepted chunk) | base | ok: accepted | 56 | 78 | 55 | 74 |
+| attest payees (16 payees) | base | ok: accepted | 54 | 76 | 53 | 65 |
+| attest vault (repeat) | base | ok: accepted | 53 | 98 | 52 | 71 |
+| leave | base | ok: 0 | 62 | 82 | 61 | 90 |
+| withdrawBond (Rejected) | base | ok: 0 | 59 | 134 | 61 | 110 |
+| updateStatus | base | ok: Active | 54 | 76 | 64 | 102 |
+| registerVoter (table full: evicts one accepted false) | base | ok: 40; ok: voters stay 1,024 | 52 | 105 | 50 | 92 |
+| voteApplication | base | ok: 0 | 55 | 103 | 56 | 85 |
+| activate (passed: Active, new signer set) | base | ok: Active | 58 | 98 | 61 | 92 |
+| proveFalseSignature (slash, new signer set) | base | ok: 1 | 67 | 119 | 72 | 124 |
+| pause | base | ok: paused | 53 | 110 | 65 | 114 |
+| buybackTick (slot already run) | base | ok: slot 472898 bought 250000.000000 for 0.500000 | 52 | 83 | 54 | 146 |
+| closeEpoch (owed retried, full claim table) | base | ok: more | 70 | 112 | 71 | 112 |
+| propose (last reserved slot, evicts a closed record) | base | ok: 48 | 84 | 145 | 83 | 160 |
+| vote | base | ok: pending 1 | 74 | 123 | 78 | 186 |
+| execute (cap lowering) | base | ok: executed | 90 | 138 | 75 | 106 |
+| releaseExcessBond (none pending) | base | error: state: no excess bond release pending | 79 | 129 | 54 | 72 |
+| migrate (not blocked) | base | error: state: not open in this state | 63 | 102 | 55 | 161 |
+| getName | base | ok | 59 | 87 | 49 | 159 |
+| getSymbol | base | ok | 48 | 91 | 46 | 97 |
+| getDecimal | base | ok | 47 | 86 | 47 | 83 |
+| totalSupply | base | ok: 960724.650000 | 45 | 95 | 47 | 68 |
+| balanceOf | base | ok: 52.000000 | 49 | 98 | 49 | 85 |
+| allowance | base | ok: 1.000000 | 47 | 60 | 50 | 85 |
+| getCsClaimable | base | ok | 46 | 63 | 45 | 56 |
+| getTime | base | ok | 47 | 62 | 46 | 89 |
+| getAccounts | base | ok | 50 | 89 | 48 | 74 |
+| getBounds | base | ok | 48 | 115 | 47 | 64 |
+| getState | base | ok | 48 | 79 | 47 | 67 |
+| getPause | base | ok | 48 | 110 | 47 | 86 |
+| getLink | base | ok | 47 | 141 | 45 | 75 |
+| getVaultView | base | ok | 47 | 80 | 46 | 85 |
+| getVersions | base | ok | 46 | 74 | 46 | 67 |
+| getParams | base | ok | 48 | 61 | 49 | 82 |
+| getApproved | base | ok | 61 | 97 | 50 | 213 |
+| getEpoch | base | ok | 79 | 124 | 60 | 153 |
+| getThresholds | base | ok | 58 | 91 | 60 | 109 |
+| getMintedBelow | base | ok | 65 | 268 | 64 | 135 |
+| getMint | base | ok | 117 | 150 | 85 | 127 |
+| getNextWithdrawalId | base | ok | 128 | 150 | 68 | 132 |
+| getWithdrawal | base | ok | 69 | 147 | 89 | 136 |
+| getWithdrawalsFrom | base | ok | 60 | 141 | 81 | 135 |
+| getWithdrawalRoot | base | ok | 68 | 137 | 80 | 142 |
+| getWithdrawalFoldRoot | base | ok | 82 | 138 | 58 | 120 |
+| getRelayers | base | ok | 83 | 120 | 60 | 154 |
+| getRelayer | base | ok | 72 | 113 | 57 | 138 |
+| getApplication | base | ok | 69 | 136 | 62 | 130 |
+| getConditions | base | ok | 57 | 145 | 57 | 94 |
+| getSignerSet | base | ok | 66 | 145 | 58 | 82 |
+| getApplyNonce | base | ok | 69 | 111 | 51 | 83 |
+| getSnapshot | base | ok | 55 | 80 | 49 | 76 |
+| getDigests | base | ok | 49 | 97 | 52 | 114 |
+| getTrust | base | ok | 49 | 114 | 52 | 79 |
+| getReportDays | base | ok | 49 | 58 | 48 | 82 |
+| getVoter | base | ok | 49 | 73 | 53 | 81 |
+| getVoters | base | ok | 52 | 101 | 54 | 138 |
+| getAttestation | base | ok | 49 | 85 | 49 | 88 |
+| getReserve | base | ok | 50 | 102 | 51 | 87 |
+| getProposal | base | ok | 60 | 218 | 52 | 116 |
+| getAsks | base | ok | 61 | 120 | 63 | 129 |
+| getBids | base | ok | 66 | 110 | 61 | 143 |
+| getMarket | base | ok | 64 | 103 | 62 | 93 |
+| getOrder | base | ok | 68 | 101 | 58 | 148 |
+| bindDigest | base | ok: 0x7e3762b6d059d2fbe4f7cba7f7f98f42075b17efda… | 68 | 120 | 53 | 125 |
+| leaveDigest | base | ok: 0x4244a31c46bf03bd911c232bd730d2cf5bdd55c84f… | 70 | 145 | 59 | 91 |
+| claimHash | base | ok: 0xdb07de406aeee2173ffb31236721c8149cd6f91c4c… | 74 | 131 | 61 | 155 |
+| pauseHash | base | ok: 0x83096b62eb6f5fa57ddd75474b77dde3850df79cd3… | 69 | 172 | 57 | 96 |
+| recover | base | ok: 0xd46cf06a4c5cdc39c1b12f3e73103d838b8f49e1 | 86 | 139 | 84 | 343 |
+| recoverMany | base | ok: 0xd46cf06a4c5cdc39c1b12f3e73103d838b8f49e1,0… | 115 | 164 | 172 | 234 |
+| buybackTick (lazy run at full budget) | base+31d | ok: slot 473642 bought 250000.000000 for 0.500000 | 93 | 157 | 100 | 144 |
+| updateStatus (lazy run at full budget) | base+31d | ok: Active | 81 | 147 | 104 | 153 |
+| closeEpoch (100 credits, 16-payee shares) | claims freed | ok: more | 97 | 134 | 105 | 176 |
+| appeal | slashed | ok: 0 | 94 | 156 | 84 | 116 |
+| approveUnpause (one) | paused | ok: pending 1 | 89 | 147 | 83 | 163 |
+| approveUnpause (ends the episode) | paused, U-1 approvals | ok: unpaused | 72 | 147 | 94 | 160 |
+| closeEpoch (blocked: freezes the fund) | blocked | ok: more | 87 | 183 | 109 | 188 |
+| burnForEvm (blocked, no fee) | blocked | ok: 8193 | 90 | 263 | 83 | 136 |
+| migrate | blocked+migration | ok: 8193 | 74 | 88 | 77 | 125 |
+| activateBootstrap (8 applicants) | bootstrap (8 applicants) | ok: 0 | 46 | 61 | 46 | 79 |
+| attest link (completes: Normal) | awaiting vault, link pending | ok: accepted | 46 | 74 | 47 | 60 |
 
-Worst maximum: 248 ms (`getMintedBelow`, official, one repetition; its median is 51 ms, like every trivial call: the round trip and the (de)serialization of 1.28 MB
-dominate). Worst median: 154 ms (burnForEvm (blocked, no fee), state blocked, community).
+Worst maximum: 343 ms (`recover`, community, one repetition; its median is 84 ms: the round trip and the
+(de)serialization of 1.28 MB dominate every call). Worst median: 172 ms (`recoverMany`, community). Earlier green runs:
+48572457833 (worst max 248 ms) and 48584120824 (362 ms, a no-op `register`): the maximum varies with runner jitter.
 
 The gap to `StateBudgetTest`'s synthetic worst case (1,619,339 B) is what a CI run cannot fill (see the
 table above): the nonce floors (76,867 B there, 0 here), about 1,200 more signer keys (≈ 48 KB), 256–511 full
@@ -457,7 +459,7 @@ withdrawal records instead of 3 (≈ 51 KB), the departed shares, reserve lists 
 measured ≈ 20 ms per MB per call (D24) those 343 KB would add about 7 ms to every call above.
 
 **-Xint** (information only, not a gate; one call each on the community jar, the 5 heaviest by community
-median): burnForEvm (blocked, no fee) [blocked] 362 ms; migrate [blocked+migration] 210 ms; recoverMany [base] 1020 ms; closeEpoch (owed retried, full claim table) [base] 295 ms; updateStatus (lazy run at full budget) [base+31d] 138 ms.
+median): recoverMany [base] 1465 ms; closeEpoch (blocked: freezes the fund) [blocked] 393 ms; burnForEvm (bucket root and fold) [base] 258 ms; closeEpoch (100 credits, 16-payee shares) [claims freed] 280 ms; updateStatus (lazy run at full budget) [base+31d] 157 ms.
 
 ## csUSDC holder policy (D24)
 

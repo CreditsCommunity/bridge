@@ -149,6 +149,14 @@ def main(argv=None):
     import executor_harness as h
     import bridge as bm
 
+    # The node-API stub (executor_harness.NodeStub) is served by thriftpy2's make_server, which closes a
+    # client connection idle for 3 s (client_timeout=3000). The executor keeps pooled connections to the
+    # node API; after the long, uneven pauses of this run the official 1518 reused one the stub had closed
+    # and answered a call with TTransportException (run 48539409159), an artefact of the stub, not of the
+    # contract. The node does not cut executor connections that way: the stub keeps them open here.
+    make_server = h.make_server
+    h.make_server = lambda *args, **kw: make_server(*args, **{**kw, "client_timeout": None})
+
     jars = []
     for i, j in enumerate(a.jar):
         name, sep, path = j.partition("=")

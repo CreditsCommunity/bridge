@@ -98,11 +98,11 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
 | Band: the current day and 7 complete days of volumes, all large (Task 13) | 2,631 |
 | Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (16) entries 43,169, 64 pending shares (one per slot) with their own lists 46,753, 8 departed shares with their lists 5,985, 256 owed wallets 10,267, the participation counters of 64 slots 3,180 | 109,703 |
-| Life (with the block and migration fields of Task 16), Params (with the band and conversion parameters of Task 13, `ownerShare` and the governable keys of Task 16), PauseState (64 pausers, an 80-character reason; Task 14) | 5,476 |
-| Gov (Task 16): 48 proposals of the longest text a kind accepts (120 characters), 4 of them with 16 reserve payees | 12,639 |
-| **Total** (budget 1,638,400) | **1,617,139** |
+| Life (with the block and migration fields of Task 16), Params (with the band and conversion parameters of Task 13, `ownerShare` and the governable keys of Task 16), PauseState (64 pausers, an 80-character reason; Task 14) | 5,532 |
+| Gov (Task 16): 48 proposals of the longest text a kind accepts (120 characters), 4 of them with 16 reserve payees | 13,512 |
+| **Total** (budget 1,638,400) | **1,618,068** |
 
-A balance costs 40 bytes; 21,261 bytes are left for Tasks 17–18 (34,351 before Task 16). The payee bound of Task 15 costs
+A balance costs 40 bytes; 20,332 bytes are left for Tasks 17–18 (34,351 before Task 16). The payee bound of Task 15 costs
 about (2 × 64 + 8) × 40 = 5,440 bytes per payee step (the current lists and the copies kept by the
 pending and departed shares). The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
@@ -696,9 +696,9 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   | `cap` | `""` | `cap\|dailyCap` (csUSDC) | two thirds (D20) | when neither rises |
   | `bond` | `""` | CS for new applicants | two thirds (D20) | no |
   | `block` | `""` | `""` | majority | yes |
-  | `migration` | the new Credits contract | the new vault | majority; only while blocked and the vault view shows `withdrawOnly` (`state`, Decision 27) | no |
+  | `migration` | the new Credits contract (not zero, not this contract) | the new vault | majority; only while blocked and the vault view shows `withdrawOnly` (`state`, Decision 27) | no |
   | `conflict` | the deposit id | one of the two data hashes of `Mints.conflicts` for it (`mismatch`; Decision 22) | majority | no, but it executes while paused |
-  | `reserve` | the slashed relayer id | `return` (needs an appeal), `prover`, `reimburse` | two thirds (D4) | no |
+  | `reserve` | the slashed relayer id | `return` (needs an appeal), `prover`, `reimburse\|0x<keccak of the reservePayees payload>` | two thirds (D4) | no |
   | `gasParams` | `""` | `gasFee\|gasPoolTarget\|maxRefundPerTx\|maxRefundGasPrice\|maxRefundPerHour` in wei | majority | no |
   | `minDeposit` | `""` | USDC | two thirds (D22) | no |
 
@@ -716,7 +716,8 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   delegation minimum ≥ 500,000 CS, donors 2–64, max donor share ≤ 90 %, signing depth 10–10,000);
   `minDeposit` 2–1,000 USDC and above `bridgeFee` (the vault allows 1; 2 so that a mint to a new holder
   nets at least 1 csUSDC after the fee); bond ≥ `MIN_BOND`; cap ≤ `MAX_CAP`, ≤ 20,000 while the founders
-  reach `T`, `dailyCap ≤ cap/5` in units, both positive and at most twice the attested vault view, and
+  reach `T`, `dailyCap ≤ cap/5` in units, both positive and at most twice the stricter (lower) of the
+  attested vault view and the last executed cap proposal, which also decides raise or lowering, and
   a raise at most once per 7 days (from the last executed raise); price positive, at most twice the
   current, a raise at most once per 7 days; gas values ≤ 0.1 POL, 500 POL, 5 POL, 5,000 gwei, 25 POL
   in wei. `Params.validate` is applied to proposals only, never to the deployed initial values or a
@@ -734,9 +735,12 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
 - **Slash reserve** (D4, N4). `return` credits the whole remaining reserve to the slashed relayer's
   `csReturn` (an appeal is needed), `prover` the prover's 10 % to the prover, `reimburse` the list of
   an accepted `reservePayees` attestation (`relayerId|reimburse|wallet:amount,...`, CS with 6 decimals,
-  each ≥ 0.001, sorted by raw key, at most 16 entries, period = the proposal id; accepted at `T` and
-  attached to the open proposal; Σ ≤ reserve − prover share, `cap`; at most 4 lists held at once,
-  `limit`); no list at execution: `state`. Every credit checks its claim slots first (`limit`).
+  each ≥ 0.001, sorted by raw key, at most 16 entries, period = the proposal id). The list is fixed at
+  propose time: the proposal's value carries the keccak of that payload text, and a submission of any
+  other payload is refused (`mismatch`), so `T` attesters only confirm the proposed list and cannot
+  choose the payees (fix round 1). Accepted at `T`, it is attached to the open proposal (Σ ≤ reserve −
+  prover share, `cap`; at most 4 open proposals hold a list, `limit`); votes are refused (`state`)
+  until it is attached; its bytes are dropped at execution or when the proposal closes. Every credit checks its claim slots first (`limit`).
 - **Automatic pay-prover proposal** (N10): the lazy update (Decision 30: after the mint expiry) of any
   call in Normal creates a `reserve`/`prover` proposal (creator −1, `auto`) for every relayer slashed 30
   days ago without an appeal, at most 4 open at a time; the others wait for a later call.
@@ -745,9 +749,11 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   bondAmount` and sets `bondCs = bondAmount` (an excess gone after a later raise pays nothing). The
   relayer's own next call (not paused, a slot free) releases it lazily. Only the bond is read, never
   the rewards; a slash voids it (`excessReleaseAt = 0`).
-- **Bounds** (D24). At most 32 open relayer proposals (`limit`) and 4 open automatic ones; 48 records
-  in all, packed (60-byte header, the text, the reserve payees); a new one evicts a closed one (failed or
-  expired first, then the oldest executed). Closed proposals are removed 21 days after they closed
+- **Bounds** (D24). At most 32 open relayer proposals, 3 per creator, and the last 4 of the 32 only
+  for risk-lowering changes, `block` and `conflict` (`limit`; fix round 1: one relayer cannot hold the
+  table); 4 open automatic ones; 48 records in all, packed (68-byte header, the text, the reserve
+  payees); a new one evicts a closed one: the oldest failed, then expired, then executed, never the
+  latest executed vault action of its kind. Closed proposals are removed 21 days after they closed
   (executed, failed at `votingEnd`, expired at the window end). A slot given to another relayer loses
   its votes (Decision 8).
 - **Getters.** `getProposal(id)` → `{"id","kind","key","value","creator","auto","created","votingEnd",
@@ -755,10 +761,13 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   "twoThirds","riskLowering","windowStart","windowEnd","yesSlots","noSlots","payees":[{"wallet","amount"}]}`
   or `""`; `getParams()` → the keys of `Params.KEYS` in that order (decimals as strings; `bandIdleDays`,
   `minDonors`, `creditsConfirmations` numbers) then `bondAmount` and `conservativePrice` (additive);
-  `getApproved()` → `[{"proposalId","kind","cap","dailyCap","target","gasFee","gasPoolTarget",
-  "maxRefundPerTx","maxRefundGasPrice","maxRefundPerHour","minDeposit","executedAt"}]` for the executed
-  vault actions still kept (unused keys `""`; `cap`/`dailyCap` csUSDC with 6 decimals, `target` the new
-  vault, gas values in wei, `minDeposit` in 10⁻⁶ units; F14). `getState` `creditsConfirmations` and
+  `getApproved()` → `[{"proposalId","kind","seq","cap","dailyCap","target","gasFee","gasPoolTarget",
+  "maxRefundPerTx","maxRefundGasPrice","maxRefundPerHour","minDeposit","executedAt"}]` ordered by
+  `executedAt` (then id), `seq` the action's number among the executed ones of its kind (relayers map
+  it to the vault nonce of that kind); `cap`, `gasParams`, `minDeposit` while their record is kept (21
+  days, the latest of each kind never evicted), `block` and `migration` from the lifecycle state for as
+  long as the block and the migration hold (unused keys `""`; `cap`/`dailyCap` csUSDC with 6 decimals,
+  `target` the new vault, gas values in wei, `minDeposit` in 10⁻⁶ units; F14). `getState` `creditsConfirmations` and
   `proofDepth` follow the parameter.
 
 ## Withdrawals

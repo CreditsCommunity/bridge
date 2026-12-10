@@ -143,9 +143,9 @@ def test_cap_proposal_records_approved_values(bridge, clock, rels7):
     empty = {k: "" for k in ("target", "gasFee", "gasPoolTarget", "maxRefundPerTx", "maxRefundGasPrice",
                              "maxRefundPerHour")}
     assert bridge.getj("getApproved") == [
-        {"proposalId": cap, "kind": "cap", "cap": "15000.000000", "dailyCap": "3000.000000", **empty,
+        {"proposalId": cap, "kind": "cap", "seq": 1, "cap": "15000.000000", "dailyCap": "3000.000000", **empty,
          "minDeposit": "", "executedAt": t},
-        {"proposalId": md, "kind": "minDeposit", "cap": "", "dailyCap": "", **empty, "minDeposit": "20000000",
+        {"proposalId": md, "kind": "minDeposit", "seq": 1, "cap": "", "dailyCap": "", **empty, "minDeposit": "20000000",
          "executedAt": t}]
     low = propose(bridge, rels7[0], "cap", "", "5000|1000")
     assert prop(bridge, low)["riskLowering"] is True
@@ -160,9 +160,12 @@ def test_reserve_use_needs_two_thirds(bridge, clock, rels7, alice):
     accepted at T and passes with 4 of 6 (ceil(2N/3)), not 3."""
     slash(bridge, rels7[6], alice)
     live = rels7[:6]
-    pid = propose(bridge, live[0], "reserve", str(rels7[6].id), "reimburse")
     payee = key("victim")
     payload = f"{rels7[6].id}|reimburse|{b58(payee)}:50000.000000"
+    other = f"{rels7[6].id}|reimburse|{b58(key('thief'))}:50000.000000"
+    pid = propose(bridge, live[0], "reserve", str(rels7[6].id), "reimburse|0x" + eip712.keccak(payload.encode()).hex())
+    bridge.fails(live[1].node, "vote", L(pid), B(True), prefix="state")         # no list attached yet
+    bridge.fails(live[1].node, "attest", L(pid), S("reservePayees"), S(other), S("v1"), prefix="mismatch")
     t = bridge.getj("getThresholds")["t"]
     answers = [bm.attest(bridge, r, pid, "reservePayees", payload) for r in live[:t]]
     assert answers[-1] == "accepted"

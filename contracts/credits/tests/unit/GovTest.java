@@ -12,6 +12,7 @@ final class GovTest {
     static final String H1 = "0x" + "11".repeat(32);
     static final String H2 = "0x" + "22".repeat(32);
     static final String H3 = "0x" + "33".repeat(32);
+    static final String SELF = RegistryTest.node(999);       // this contract's address in the World
 
     static final class Env {
         CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
@@ -33,7 +34,7 @@ final class GovTest {
         e.life.vaultView = CsUsdcBridge.Life.parseVault("0.000000|0|10000.000000|2000.000000|0|0|0");
         e.life.conservativePrice = new BigDecimal("0.020000");
         e.life.versions.put("v1", Long.MAX_VALUE);
-        e.w = new CsUsdcBridge.World(e.params, e.life, e.reg, e.pause, e.mints, e.cs);
+        e.w = new CsUsdcBridge.World(e.params, e.life, e.reg, e.pause, e.mints, e.cs, SELF);
         return e;
     }
 
@@ -97,8 +98,9 @@ final class GovTest {
         e.reg.slash(slashed, RegistryTest.node(500), T0);       // N stays 7: the slashed one is out
         String[][] kinds = {{"cap", "", "15000|3000"}, {"bond", "", "60000"}, {"reserve", "7", "prover"},
             {"minDeposit", "", "20"}, {"param", "minWithdrawal", "6"}};
+        int c = 0;
         for (String[] k : kinds) {
-            long id = propose(e, k[0], k[1], k[2], T0);
+            long id = e.gov.propose(k[0], k[1], k[2], rel(e, c++ / 3), T0, e.w);
             Check.isTrue(e.gov.proposal(id).twoThirds, k[0] + " is a two-thirds kind");
             votes(e, id, 4, T0);
             Check.eq(0L, e.gov.proposal(id).passedAt);
@@ -106,7 +108,7 @@ final class GovTest {
             e.gov.vote(id, rel(e, 4).slot, true, T0 + DAY, e.w);    // 5 = ceil(14/3)
             Check.eq(T0 + DAY, e.gov.proposal(id).passedAt);
         }
-        long simple = propose(e, "param", "swapFee", "0.002", T0);
+        long simple = e.gov.propose("param", "swapFee", "0.002", rel(e, 2), T0, e.w);
         Check.isTrue(!e.gov.proposal(simple).twoThirds, "a plain parameter needs a majority");
         votes(e, simple, 4, T0);
         Check.eq(T0, e.gov.proposal(simple).passedAt);
@@ -125,7 +127,7 @@ final class GovTest {
         votes(e, id, 5, T0);
         e.gov.execute(id, T0 + 21 * DAY, e.w);
         Check.eq(0, new BigDecimal("20").compareTo(e.params.minDeposit));
-        String a = e.gov.approvedJson();
+        String a = e.gov.approvedJson(e.life);
         Check.isTrue(a.contains("{\"proposalId\":" + id + ",\"kind\":\"minDeposit\","), a);
         Check.isTrue(a.contains("\"minDeposit\":\"20000000\""), a);
         Check.isTrue(a.contains("\"cap\":\"\""), "unused keys empty: " + a);
@@ -149,8 +151,8 @@ final class GovTest {
         long id = propose(e, "gasParams", "", String.join("|", ok), T0);
         votes(e, id, 4, T0);
         e.gov.execute(id, T0 + 21 * DAY, e.w);
-        String a = e.gov.approvedJson();
-        Check.isTrue(a.contains("\"kind\":\"gasParams\",\"cap\":\"\",\"dailyCap\":\"\",\"target\":\"\","
+        String a = e.gov.approvedJson(e.life);
+        Check.isTrue(a.contains("\"kind\":\"gasParams\",\"seq\":1,\"cap\":\"\",\"dailyCap\":\"\",\"target\":\"\","
                 + "\"gasFee\":\"10000000000000000\",\"gasPoolTarget\":\"50000000000000000000\","
                 + "\"maxRefundPerTx\":\"500000000000000000\",\"maxRefundGasPrice\":\"500000000000\","
                 + "\"maxRefundPerHour\":\"2500000000000000000\",\"minDeposit\":\"\",\"executedAt\":"
@@ -172,8 +174,8 @@ final class GovTest {
         e.gov.execute(id, T0 + 21 * DAY, e.w);
         Check.eq(newVault, e.life.migrationVault);
         Check.eq(T0 + 21 * DAY, e.life.migrationAt);
-        Check.isTrue(e.gov.approvedJson().contains("\"kind\":\"migration\",\"cap\":\"\",\"dailyCap\":\"\",\"target\":\""
-                + newVault + "\""), e.gov.approvedJson());
+        Check.isTrue(e.gov.approvedJson(e.life).contains("\"kind\":\"migration\",\"seq\":1,\"cap\":\"\",\"dailyCap\":\"\",\"target\":\""
+                + newVault + "\""), e.gov.approvedJson(e.life));
         Check.throwsPrefix("state", () -> propose(e, "migration", newCredits, newVault, T0 + 21 * DAY));   // once
     }
 
@@ -182,8 +184,8 @@ final class GovTest {
         long id = propose(e, "cap", "", "15000|3000", T0);
         votes(e, id, 5, T0);
         e.gov.execute(id, T0 + 21 * DAY, e.w);
-        String a = e.gov.approvedJson();
-        Check.isTrue(a.contains("\"kind\":\"cap\",\"cap\":\"15000.000000\",\"dailyCap\":\"3000.000000\""), a);
+        String a = e.gov.approvedJson(e.life);
+        Check.isTrue(a.contains("\"kind\":\"cap\",\"seq\":1,\"cap\":\"15000.000000\",\"dailyCap\":\"3000.000000\""), a);
         Check.isTrue(e.life.vaultView.cap.compareTo(new BigDecimal("10000")) == 0, "the vault view stays attested");
     }
 
@@ -302,14 +304,18 @@ final class GovTest {
     }
 
     static void testOpenLimit() {
-        Env e = env(7);
-        for (int i = 0; i < CsUsdcBridge.Gov.MAX_OPEN; i++) {
-            propose(e, "param", "swapFee", "0.002", T0);
-        }
-        Check.throwsPrefix("limit", () -> propose(e, "param", "swapFee", "0.002", T0));
-        e.gov.lazy(T0 + 14 * DAY, e.w);                 // all failed: closed, no longer open
-        for (int i = 0; i < CsUsdcBridge.Gov.MAX_OPEN; i++) {
-            propose(e, "param", "swapFee", "0.002", T0 + 14 * DAY);
+        Env e = env(11);
+        for (int pass = 0; pass < 2; pass++) {
+            long t = T0 + pass * 14 * DAY;
+            int made = 0;
+            for (int i = 0; made < CsUsdcBridge.Gov.MAX_OPEN; i++) {
+                boolean reserved = made >= CsUsdcBridge.Gov.MAX_OPEN - CsUsdcBridge.Gov.RESERVED_OPEN;
+                e.gov.propose(reserved ? "block" : "param", reserved ? "" : "swapFee", reserved ? "" : "0.002",
+                        rel(e, i / CsUsdcBridge.Gov.MAX_OPEN_PER_CREATOR), t, e.w);
+                made++;
+            }
+            Check.throwsPrefix("limit", () -> e.gov.propose("block", "", "", rel(e, 10), t, e.w));
+            e.gov.lazy(t + 14 * DAY, e.w);              // all failed: closed, no longer open
         }
         Check.isTrue(e.gov.props.size() <= CsUsdcBridge.Gov.MAX_PROPOSALS, "stored proposals bounded");
         Check.throwsPrefix("not relayer", () -> e.gov.propose("param", "swapFee", "0.002", null, T0, e.w));
@@ -390,18 +396,22 @@ final class GovTest {
         Check.throwsPrefix("state", () -> propose(e, "reserve", "7", "return", T0));     // no appeal
         Check.throwsPrefix("mismatch", () -> propose(e, "reserve", "7", "steal", T0));
         Check.throwsPrefix("state", () -> propose(e, "reserve", "1", "prover", T0));    // not slashed
-        long re = propose(e, "reserve", "7", "reimburse", T0);
-        byte[] list = CsUsdcBridge.Gov.parseReservePayees(RegistryTest.node(601) + ":50000.000000,"
-                + RegistryTest.node(602) + ":40000.000000");
+        String body = RegistryTest.node(601) + ":50000.000000," + RegistryTest.node(602) + ":40000.000000";
+        String payload = "7|reimburse|" + body;
+        String over = "7|reimburse|" + RegistryTest.node(601) + ":90000.000001";       // above reserve − prover share
+        long big = propose(e, "reserve", "7", "reimburse|" + hash(over), T0);
+        Check.throwsPrefix("cap", () -> e.gov.attachPayees(big, 7L,
+                CsUsdcBridge.Gov.parseReservePayees(over.substring(12)), bytes(over), e.w));
+        long re = propose(e, "reserve", "7", "reimburse|" + hash(payload), T0);
+        byte[] list = CsUsdcBridge.Gov.parseReservePayees(body);
         Check.isTrue(list.length == 2 * CsUsdcBridge.Gov.RESERVE_PAYEE, "two payees");
-        Check.throwsPrefix("cap", () -> e.gov.attachPayees(re, 7L, CsUsdcBridge.Gov.parseReservePayees(
-                RegistryTest.node(601) + ":90000.000001"), e.w));                         // above reserve − prover share
+        Check.throwsPrefix("state", () -> e.gov.vote(re, rel(e, 0).slot, true, T0, e.w));  // no list yet
+        e.gov.attachPayees(re, 7L, list, bytes(payload), e.w);
         votes(e, re, 5, T0);
-        Check.throwsPrefix("state", () -> e.gov.execute(re, T0 + 21 * DAY, e.w));        // no list attached
-        e.gov.attachPayees(re, 7L, list, e.w);
         e.gov.execute(re, T0 + 21 * DAY, e.w);
         Check.eq(0, new BigDecimal("50000").compareTo(e.cs.claimableOf(RegistryTest.node(601))));
         Check.eq(0, new BigDecimal("10000").compareTo(a.reserveCs));
+        Check.isTrue(e.gov.proposal(re).payees == null, "the list's bytes are dropped at execution");
         a.appealHash = H1;
         long ret = propose(e, "reserve", "7", "return", T0 + 22 * DAY);
         votes(e, ret, 5, T0 + 22 * DAY);
@@ -424,5 +434,158 @@ final class GovTest {
         Check.isTrue(j.startsWith("{\"bridgeFee\":\"0.050000\",\"swapFee\":\"0.001\",\"minDeposit\":\"5.000000\","), j);
         Check.isTrue(j.contains("\"bandIdleDays\":3,"), j);
         Check.isTrue(j.contains("\"creditsConfirmations\":10,\"bondAmount\":\"100000.000000\""), j);
+    }
+
+    // ---- fix round 1 -----------------------------------------------------------------------------
+
+    static String hash(String payload) {
+        return CsUsdcBridge.Hex.of(bytes(payload));
+    }
+
+    static byte[] bytes(String payload) {
+        return CsUsdcBridge.Keccak.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    /** CRITICAL 1: the reimbursement list is the one hashed into the proposal; no vote before it is attached. */
+    static void testReimburseListBoundToVote() {
+        Env e = env(7);
+        CsUsdcBridge.Relayer a = RegistryTest.active(e.reg, 7, T0);
+        e.reg.slash(a, RegistryTest.node(500), T0);
+        Check.throwsPrefix("mismatch", () -> propose(e, "reserve", "7", "reimburse", T0));     // hash needed
+        Check.throwsPrefix("mismatch", () -> propose(e, "reserve", "7", "reimburse|0x12", T0));
+        String good = "7|reimburse|" + RegistryTest.node(601) + ":1000.000000";
+        String evil = "7|reimburse|" + RegistryTest.node(666) + ":1000.000000";
+        long id = propose(e, "reserve", "7", "reimburse|" + hash(good), T0);
+        Check.throwsPrefix("state", () -> e.gov.vote(id, rel(e, 0).slot, true, T0, e.w));
+        byte[] evilList = CsUsdcBridge.Gov.parseReservePayees(evil.substring(12));
+        Check.throwsPrefix("mismatch", () -> e.gov.attachPayees(id, 7L, evilList, bytes(evil), e.w));
+        Check.isTrue(e.gov.proposal(id).payees == null, "nothing attached");
+        Check.throwsPrefix("mismatch", () -> e.gov.checkReserveHash(id, bytes(evil)));
+        e.gov.checkReserveHash(id, bytes(good));
+        e.gov.attachPayees(id, 7L, CsUsdcBridge.Gov.parseReservePayees(good.substring(12)), bytes(good), e.w);
+        Check.eq("pending 1", e.gov.vote(id, rel(e, 0).slot, true, T0, e.w));
+        Check.throwsPrefix("state", () -> e.gov.attachPayees(id, 7L, evilList, bytes(evil), e.w));  // once
+    }
+
+    /** IMPORTANT 2: 3 open proposals per creator; the last 4 open slots only for risk-lowering, block, conflict. */
+    static void testPerCreatorLimitAndReservedRoom() {
+        Env e = env(11);
+        for (int i = 0; i < CsUsdcBridge.Gov.MAX_OPEN_PER_CREATOR; i++) {
+            e.gov.propose("param", "swapFee", "0.002", rel(e, 0), T0, e.w);
+        }
+        Check.throwsPrefix("limit", () -> e.gov.propose("block", "", "", rel(e, 0), T0, e.w));   // per creator: all kinds
+        int made = CsUsdcBridge.Gov.MAX_OPEN_PER_CREATOR;
+        for (int c = 1; made < CsUsdcBridge.Gov.MAX_OPEN - CsUsdcBridge.Gov.RESERVED_OPEN; c++) {
+            for (int i = 0; i < CsUsdcBridge.Gov.MAX_OPEN_PER_CREATOR
+                    && made < CsUsdcBridge.Gov.MAX_OPEN - CsUsdcBridge.Gov.RESERVED_OPEN; i++, made++) {
+                e.gov.propose("param", "swapFee", "0.002", rel(e, c), T0, e.w);
+            }
+        }
+        Check.throwsPrefix("limit", () -> e.gov.propose("param", "swapFee", "0.002", rel(e, 10), T0, e.w));
+        Check.throwsPrefix("limit", () -> e.gov.propose("price", "", "0.03", rel(e, 10), T0, e.w));   // a raise
+        e.gov.propose("cap", "", "5000|1000", rel(e, 10), T0, e.w);       // lowering: reserved room
+        e.gov.propose("price", "", "0.01", rel(e, 10), T0, e.w);
+        e.gov.propose("block", "", "", rel(e, 10), T0, e.w);
+        Check.throwsPrefix("limit", () -> e.gov.propose("retireVersion", "v1", "", rel(e, 10), T0, e.w));  // creator
+        e.gov.propose("retireVersion", "v1", "", rel(e, 9), T0, e.w);    // c 9 held 1: the 32nd
+        Check.throwsPrefix("limit", () -> e.gov.propose("block", "", "", rel(e, 9), T0, e.w));     // 32 open
+    }
+
+    /** IMPORTANT 3 and 5: block and migration approvals persist (Life); order by executedAt with a seq per kind. */
+    static void testBlockMigrationApprovalsPersist() {
+        Env e = env(7);
+        long cap1 = propose(e, "cap", "", "12000|2400", T0);
+        votes(e, cap1, 5, T0);
+        long b = propose(e, "block", "", "", T0);
+        votes(e, b, 4, T0 + 1);
+        e.gov.execute(b, T0 + 1, e.w);
+        e.gov.execute(cap1, T0 + 21 * DAY, e.w);
+        e.life.vaultView.withdrawOnly = true;
+        long m = propose(e, "migration", RegistryTest.node(900), "0x" + "22".repeat(20), T0 + 21 * DAY);
+        votes(e, m, 4, T0 + 21 * DAY);
+        e.life.vaultView.cap = new BigDecimal("12000.000000");      // the vault applied the first cap
+        e.life.vaultView.dailyCap = new BigDecimal("2400.000000");
+        long cap2 = propose(e, "cap", "", "11000|2200", T0 + 21 * DAY);
+        votes(e, cap2, 5, T0 + 21 * DAY);
+        e.gov.execute(cap2, T0 + 21 * DAY + 1, e.w);       // lowering vs the approved 12,000: at once
+        e.gov.execute(m, T0 + 42 * DAY, e.w);
+        String a = e.gov.approvedJson(e.life);
+        int ib = a.indexOf("\"kind\":\"block\",\"seq\":1");
+        int ic1 = a.indexOf("\"kind\":\"cap\",\"seq\":1");
+        int ic2 = a.indexOf("\"kind\":\"cap\",\"seq\":2");
+        int im = a.indexOf("\"kind\":\"migration\",\"seq\":1");
+        Check.isTrue(ib >= 0 && ib < ic1 && ic1 < ic2 && ic2 < im, "ordered by executedAt: " + a);
+        e.gov.lazy(T0 + 200 * DAY, e.w);
+        a = e.gov.approvedJson(e.life);
+        Check.isTrue(a.contains("\"kind\":\"block\"") && a.contains("\"kind\":\"migration\""),
+                "block and migration stay while blocked / set: " + a);
+        Check.isTrue(!a.contains("\"kind\":\"cap\""), "a cap approval goes 21 days after: " + a);
+    }
+
+    /** IMPORTANT 3: eviction order failed → expired → other executed; never the latest vault action of its kind. */
+    static void testEvictionKeepsLatestVaultAction() {
+        Env e = env(7);
+        long cap = propose(e, "cap", "", "12000|2400", T0);
+        long par = propose(e, "param", "swapFee", "0.002", T0);
+        long exp = propose(e, "param", "swapFee", "0.003", T0);
+        long fail = e.gov.propose("param", "swapFee", "0.004", rel(e, 1), T0 + 1, e.w);
+        votes(e, cap, 5, T0);
+        votes(e, par, 4, T0);
+        e.gov.vote(exp, rel(e, 1).slot, true, T0, e.w);
+        votes(e, exp, 4, T0);
+        e.gov.execute(cap, T0 + 21 * DAY, e.w);
+        e.gov.execute(par, T0 + 21 * DAY, e.w);
+        long now = T0 + 42 * DAY + 1;                        // exp expired, fail failed, both still kept
+        Check.eq("expired", status(e, exp, now));
+        Check.eq((Long) fail, e.gov.victim(now));
+        e.gov.props.remove(fail);
+        Check.eq((Long) exp, e.gov.victim(now));
+        e.gov.props.remove(exp);
+        Check.eq((Long) par, e.gov.victim(now));
+        e.gov.props.remove(par);
+        Check.isTrue(e.gov.victim(now) == null, "the latest cap approval is never evicted");
+    }
+
+    /** Security 3: raises, lowering and x2 against the stricter of the last approved cap and the attested view. */
+    static void testCapAgainstLastApproved() {
+        Env e = env(7);
+        long low = propose(e, "cap", "", "5000|1000", T0);
+        votes(e, low, 5, T0);
+        e.gov.execute(low, T0, e.w);                        // approved 5,000; the vault view still 10,000
+        long up = propose(e, "cap", "", "8000|1000", T0 + 1);
+        Check.isTrue(!e.gov.proposal(up).riskLowering, "8,000 raises the approved 5,000");
+        Check.throwsPrefix("cap", () -> propose(e, "cap", "", "10001|1000", T0 + 1));   // > 2 x 5,000
+        e.life.vaultView.cap = new BigDecimal("4000.000000");
+        Check.throwsPrefix("cap", () -> propose(e, "cap", "", "8001|1000", T0 + 1));    // > 2 x 4,000 (view)
+    }
+
+    /** 6: the migration key is not this contract. */
+    static void testMigrationKeyNotSelf() {
+        Env e = env(7);
+        e.life.blocked = true;
+        e.life.vaultView.withdrawOnly = true;
+        Check.throwsPrefix("address", () -> propose(e, "migration", SELF, "0x" + "22".repeat(20), T0));
+    }
+
+    /** 7: only open proposals count toward the reserve-list limit. */
+    static void testReserveListLimitCountsOpenOnly() {
+        Env e = env(9);
+        CsUsdcBridge.Relayer a = RegistryTest.active(e.reg, 9, T0);
+        e.reg.slash(a, RegistryTest.node(500), T0);
+        int n = CsUsdcBridge.Gov.MAX_RESERVE_LISTS;
+        long[] ids = new long[n + 1];
+        String[] pl = new String[n + 1];
+        for (int i = 0; i <= n; i++) {
+            pl[i] = "9|reimburse|" + RegistryTest.node(700 + i) + ":1.000000";
+            ids[i] = e.gov.propose("reserve", "9", "reimburse|" + hash(pl[i]), rel(e, i / 3), T0, e.w);
+        }
+        for (int i = 0; i < n; i++) {
+            e.gov.attachPayees(ids[i], 9L, CsUsdcBridge.Gov.parseReservePayees(pl[i].substring(12)), bytes(pl[i]), e.w);
+        }
+        int last = n;
+        Check.throwsPrefix("limit", () -> e.gov.attachPayees(ids[last], 9L,
+                CsUsdcBridge.Gov.parseReservePayees(pl[last].substring(12)), bytes(pl[last]), e.w));
+        e.gov.lazy(T0 + 14 * DAY, e.w);                      // all failed: closed, their lists no longer count
+        Check.isTrue(e.gov.listsOpen(T0 + 14 * DAY) == 0, "closed lists do not count");
     }
 }

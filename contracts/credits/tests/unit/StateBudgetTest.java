@@ -471,6 +471,8 @@ final class StateBudgetTest {
         l.migrationCredits = wallet(0x44, 1);
         l.migrationVault = evm(0x45, 1);
         l.migrationAt = T0;
+        l.blockProposalId = Long.MAX_VALUE / 11;
+        l.migrationProposalId = Long.MAX_VALUE / 13;
         return l;
     }
 
@@ -518,6 +520,9 @@ final class StateBudgetTest {
         g.nextId = Long.MAX_VALUE / 3;
         g.capRaisedAt = T0;
         g.priceRaisedAt = T0;
+        g.lastCap = new BigDecimal("1000000.000000");
+        g.lastDailyCap = new BigDecimal("200000.000000");
+        java.util.Arrays.fill(g.seq, Long.MAX_VALUE / 7);
         return g;
     }
 

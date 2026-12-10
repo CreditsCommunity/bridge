@@ -5456,14 +5456,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final PauseState pause;
         final Mints mints;
         final CsBook cs;
+        final String self;          // this contract's address (refused as a migration target)
 
-        World(Params params, Life life, Registry reg, PauseState pause, Mints mints, CsBook cs) {
+        World(Params params, Life life, Registry reg, PauseState pause, Mints mints, CsBook cs, String self) {
             this.params = params;
             this.life = life;
             this.reg = reg;
             this.pause = pause;
             this.mints = mints;
             this.cs = cs;
+            this.self = self;
         }
     }
 
@@ -5549,6 +5551,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         static final long VERSION_GRACE_MS = 14L * DAY_MS;  // retireVersion grace (Decision 16)
         static final long EXCESS_MS = 30L * DAY_MS;         // D21
         static final int MAX_OPEN = 32;                     // open relayer proposals (§5.1)
+        static final int MAX_OPEN_PER_CREATOR = 3;          // fix round 1: one relayer cannot hold the table
+        static final int RESERVED_OPEN = 4;                 // the last open slots: risk-lowering, block, conflict
         static final int MAX_AUTO_OPEN = 4;                 // open automatic pay-prover proposals
         static final int MAX_PROPOSALS = 48;                // records kept, open and closed
         static final int MAX_KEY = 80;
@@ -5571,13 +5575,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         // record layout
         static final int ID = 0, CREATOR = 8, CREATED = 16, PASSED = 24, EXECUTED = 32, YES = 40, NO = 48,
-                KIND = 56, FLAGS = 57, KLEN = 58, VLEN = 59, H = 60;
+                KIND = 56, FLAGS = 57, KLEN = 58, VLEN = 59, SEQ = 60, H = 68;
         static final int F_AUTO = 1, F_LOWER = 2, F_TWO = 4, F_FAILED = 8;
 
         final TreeMap<Long, byte[]> props = new TreeMap<>();
         long nextId;
         long capRaisedAt;           // last executed cap raise
         long priceRaisedAt;         // last executed conservative-price raise
+        BigDecimal lastCap;         // the last executed cap and daily cap (null = none): raises, lowering and
+        BigDecimal lastDailyCap;    // x2 compare to the stricter of them and the attested view (fix round 1)
+        final long[] seq = new long[KINDS.length];   // executed vault actions per kind (getApproved seq)
 
         /** A proposal's value parsed and checked against the hard caps now. */
         static final class Parsed {
@@ -5595,6 +5602,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
             }
             throw err("mismatch", "unknown proposal kind " + kind);
+        }
+
+        /** Kinds the vault must apply (getApproved). */
+        static boolean vaultKind(int kind) {
+            return kind == K_CAP || kind == K_BLOCK || kind == K_MIGRATION || kind == K_GAS || kind == K_MIN_DEPOSIT;
+        }
+
+        /** The purpose of a reserve value: return, prover, or reimburse (value `reimburse|0x<list hash>`). */
+        static String purpose(String value) {
+            int bar = value.indexOf('|');
+            return bar < 0 ? value : value.substring(0, bar);
+        }
+
+        static boolean reimburse(Proposal p) {
+            return p.kindCode == K_RESERVE && "reimburse".equals(purpose(p.value));
         }
 
         static boolean twoThirds(int kind, String key) {
@@ -5794,10 +5816,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     if (Amt.units(x.b).compareTo(Amt.units(x.a).divide(BigInteger.valueOf(5))) > 0) {
                         throw err("cap", "dailyCap above cap / 5");
                     }
-                    if (x.a.compareTo(vv.cap.add(vv.cap)) > 0 || x.b.compareTo(vv.dailyCap.add(vv.dailyCap)) > 0) {
-                        throw err("cap", "an increase is at most x2 of the attested cap and daily cap");
+                    BigDecimal bc = lastCap == null ? vv.cap : vv.cap.min(lastCap);
+                    BigDecimal bd = lastDailyCap == null ? vv.dailyCap : vv.dailyCap.min(lastDailyCap);
+                    if (x.a.compareTo(bc.add(bc)) > 0 || x.b.compareTo(bd.add(bd)) > 0) {
+                        throw err("cap", "an increase is at most x2 of the stricter of the attested and the last"
+                                + " approved cap and daily cap");
                     }
-                    boolean raise = x.a.compareTo(vv.cap) > 0 || x.b.compareTo(vv.dailyCap) > 0;
+                    boolean raise = x.a.compareTo(bc) > 0 || x.b.compareTo(bd) > 0;
                     if (raise && capRaisedAt > 0L && now < capRaisedAt + RAISE_MS) {
                         throw err("cap", "the cap is raised at most x2 per 7 days");
                     }
@@ -5829,8 +5854,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     if (w.life.migrationAt > 0L) {
                         throw err("state", "the migration is set");
                     }
-                    if (Addr.isZero(Addr.credits(key))) {
-                        throw err("address", "the new Credits contract is not all zero (Decision 28)");
+                    if (Addr.isZero(Addr.credits(key)) || key.equals(w.self)) {
+                        throw err("address", "the new Credits contract is neither all zero (Decision 28) nor this one");
                     }
                     String v = Addr.evm(value);
                     if (v.equals(USDC_TOKEN) || (w.life.link != null && v.equals(w.life.link.vault))) {
@@ -5863,12 +5888,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                         if (r.proverShare == null || r.proverShare.signum() <= 0 || r.prover == null) {
                             throw err("state", "no prover share left");
                         }
-                    } else if ("reimburse".equals(value)) {
+                    } else if ("reimburse".equals(purpose(value))) {
+                        if (value.length() != 10 + 66 || value.charAt(9) != '|') {
+                            throw err("mismatch", "reimburse|0x<keccak of the reservePayees payload>");
+                        }
+                        Hex.bytes(value.substring(10), 32, "mismatch");
                         if (r.reserveCs.subtract(r.proverShare).signum() <= 0) {
                             throw err("state", "nothing left besides the prover share");
                         }
                     } else {
-                        throw err("mismatch", "a reserve use is return, prover or reimburse");
+                        throw err("mismatch", "a reserve use is return, prover or reimburse|0x<list hash>");
                     }
                     return x;
                 }
@@ -5911,10 +5940,23 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             String v = value == null ? "" : value;
             text(ky, MAX_KEY, "key");
             text(v, MAX_VALUE, "value");
-            if (openCount(now, false) >= MAX_OPEN) {
-                throw err("limit", "at most " + MAX_OPEN + " open proposals");
-            }
             Parsed x = parse(k, ky, v, w, now);
+            int open = 0;
+            int mine = 0;
+            for (byte[] e : props.values()) {
+                if ((flags(e) & F_AUTO) == 0 && !decodeHead(e).closed(now)) {
+                    open++;
+                    mine += Recs.getLong(e, CREATOR) == creator.id ? 1 : 0;
+                }
+            }
+            if (mine >= MAX_OPEN_PER_CREATOR) {
+                throw err("limit", "at most " + MAX_OPEN_PER_CREATOR + " open proposals per relayer");
+            }
+            boolean reserved = x.lowering || k == K_BLOCK || k == K_CONFLICT;
+            if (open >= MAX_OPEN || (open >= MAX_OPEN - RESERVED_OPEN && !reserved)) {
+                throw err("limit", "at most " + MAX_OPEN + " open proposals, the last " + RESERVED_OPEN
+                        + " for risk-lowering changes, the block and the conflict resolution");
+            }
             return create(k, ky, v, creator.id, x.lowering, false, now);
         }
 
@@ -5957,27 +5999,42 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return p;
         }
 
+        /**
+         * The record a new one evicts (fix round 1): the oldest failed, else the oldest expired, else the
+         * oldest executed one that is not the latest executed vault action of its kind (getApproved
+         * keeps that one); null when none.
+         */
+        Long victim(long now) {
+            long[] latest = new long[KINDS.length];
+            Arrays.fill(latest, -1L);
+            for (byte[] e : props.values()) {
+                if (Recs.getLong(e, EXECUTED) > 0L && vaultKind(e[KIND])) {
+                    latest[e[KIND]] = Math.max(latest[e[KIND]], Recs.getLong(e, ID));
+                }
+            }
+            Long expired = null;
+            Long executed = null;
+            for (Map.Entry<Long, byte[]> en : props.entrySet()) {
+                Proposal p = decodeHead(en.getValue());
+                if (!p.closed(now)) {
+                    continue;
+                }
+                if (p.executedAt == 0L && (p.failed || p.passedAt == 0L)) {
+                    return en.getKey();
+                }
+                if (p.executedAt == 0L) {
+                    expired = expired == null ? en.getKey() : expired;
+                } else if (executed == null && !(vaultKind(p.kindCode) && latest[p.kindCode] == p.id)) {
+                    executed = en.getKey();
+                }
+            }
+            return expired != null ? expired : executed;
+        }
+
         /** A new record (room made by evicting a closed one; none closed: `limit`). Returns the id. */
         private long create(int kind, String key, String value, long creator, boolean lowering, boolean auto, long now) {
             if (props.size() >= MAX_PROPOSALS) {
-                Long victim = null;
-                Long executed = null;
-                for (Map.Entry<Long, byte[]> en : props.entrySet()) {
-                    Proposal p = decodeHead(en.getValue());
-                    if (!p.closed(now)) {
-                        continue;
-                    }
-                    if (p.executedAt == 0L) {
-                        victim = en.getKey();
-                        break;
-                    }
-                    if (executed == null) {
-                        executed = en.getKey();
-                    }
-                }
-                if (victim == null) {
-                    victim = executed;
-                }
+                Long victim = victim(now);
                 if (victim == null) {
                     throw err("limit", "at most " + MAX_PROPOSALS + " proposals kept");
                 }
@@ -6016,6 +6073,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             if (now >= p.votingEnd) {
                 throw err("time", "the vote ended at " + p.votingEnd);
+            }
+            if (p.kindCode == K_RESERVE && e.length == H + (e[KLEN] & 0xff) + (e[VLEN] & 0xff)
+                    && reimburse(decode(e))) {
+                throw err("state", "no vote before the reservePayees list hashed in the proposal is attached");
             }
             long bit = 1L << slot;
             long y = Recs.getLong(e, YES) & ~bit;
@@ -6078,6 +6139,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("paused", "only risk-lowering changes execute while paused");
             }
             apply(p, x, now, w);
+            if (vaultKind(p.kindCode)) {
+                Recs.putLong(e, SEQ, ++seq[p.kindCode]);
+            }
+            if (p.payees != null) {             // fix round 1: the list's bytes are not kept once paid
+                e = Arrays.copyOf(e, H + (e[KLEN] & 0xff) + (e[VLEN] & 0xff));
+                props.put(id, e);
+            }
             Recs.putLong(e, PASSED, p.passedAt);
             Recs.putLong(e, EXECUTED, now);
             return "executed";
@@ -6105,6 +6173,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     if (!x.lowering) {
                         capRaisedAt = now;
                     }
+                    lastCap = x.a;
+                    lastDailyCap = x.b;
                     return;                     // signed by T relayers for the vault (getApproved)
                 case K_BOND: {
                     BigDecimal old = w.params.bondAmount;
@@ -6122,8 +6192,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case K_BLOCK:
                     w.life.blocked = true;
                     w.life.blockedAt = now;
+                    w.life.blockProposalId = p.id;
                     return;
                 case K_MIGRATION:
+                    w.life.migrationProposalId = p.id;
                     w.life.migrationCredits = p.key;
                     w.life.migrationVault = p.value;
                     w.life.migrationAt = now;
@@ -6174,7 +6246,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (BigDecimal a : amt) {
                 sum = sum.add(a);
             }
-            if ("reimburse".equals(p.value) && sum.compareTo(r.reserveCs.subtract(r.proverShare)) > 0) {
+            if (reimburse(p) && sum.compareTo(r.reserveCs.subtract(r.proverShare)) > 0) {
                 throw err("cap", "the reimbursement exceeds the reserve less the prover share");
             }
             byte[] exclude = new byte[32 * to.length];
@@ -6200,7 +6272,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 w.cs.credit(to[i], amt[i], exclude);
             }
             r.reserveCs = r.reserveCs.subtract(sum);
-            if (!"reimburse".equals(p.value)) {
+            if (!reimburse(p)) {
                 r.proverShare = Amt.ZERO;
             }
             w.reg.slashReserveCs = w.reg.slashReserveCs.subtract(sum);
@@ -6255,18 +6327,35 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * An accepted reservePayees list (period = proposal id): the proposal is an open reserve
-         * reimbursement of relayerId without a list (`state`), Σ ≤ its reserve less the prover share
-         * (`cap`), at most MAX_RESERVE_LISTS proposals hold a list (`limit`).
+         * The payload hash of a reservePayees submission for proposal id (fix round 1, CRITICAL 1): the
+         * proposal is a reserve reimbursement (`state`) whose value carries exactly this keccak of the
+         * payload text (`mismatch`): attesters cannot choose another list than the one proposed.
          */
-        void attachPayees(long id, long relayerId, byte[] list, World w) {
+        void checkReserveHash(long id, byte[] payloadHash) {
+            Proposal p = proposal(id);
+            if (p == null || !reimburse(p)) {
+                throw err("state", "proposal " + id + " is no reserve reimbursement");
+            }
+            if (!Arrays.equals(Hex.bytes(p.value.substring(10), 32, "mismatch"), payloadHash)) {
+                throw err("mismatch", "the list differs from the one hashed in proposal " + id);
+            }
+        }
+
+        /**
+         * An accepted reservePayees list (period = proposal id): the proposal is an open reserve
+         * reimbursement of relayerId without a list (`state`), the list's payload hash is the one in
+         * its value (`mismatch`), Σ ≤ its reserve less the prover share (`cap`), at most
+         * MAX_RESERVE_LISTS open proposals hold a list (`limit`). Votes open once it is attached.
+         */
+        void attachPayees(long id, long relayerId, byte[] list, byte[] payloadHash, World w) {
             byte[] e = props.get(id);
             Proposal p = e == null ? null : decode(e);
-            if (p == null || p.kindCode != K_RESERVE || !"reimburse".equals(p.value) || p.executedAt > 0L
-                    || p.failed || !String.valueOf(relayerId).equals(p.key) || p.payees != null) {
+            if (p == null || !reimburse(p) || p.executedAt > 0L || p.failed
+                    || !String.valueOf(relayerId).equals(p.key) || p.payees != null) {
                 throw err("state", "proposal " + id + " is no open reimbursement of relayer " + relayerId
                         + " waiting for its list");
             }
+            checkReserveHash(id, payloadHash);
             Relayer r = w.reg.relayers.get(relayerId);
             BigDecimal sum = Amt.ZERO;
             for (int i = 0; i < list.length / RESERVE_PAYEE; i++) {
@@ -6277,7 +6366,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             int lists = 0;
             for (byte[] x : props.values()) {
-                lists += x.length > H + (x[KLEN] & 0xff) + (x[VLEN] & 0xff) ? 1 : 0;
+                lists += hasList(x) && Recs.getLong(x, EXECUTED) == 0L && (x[FLAGS] & F_FAILED) == 0 ? 1 : 0;
             }
             if (lists >= MAX_RESERVE_LISTS) {
                 throw err("limit", "at most " + MAX_RESERVE_LISTS + " reserve payee lists");
@@ -6285,6 +6374,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             byte[] n = Arrays.copyOf(e, e.length + list.length);
             System.arraycopy(list, 0, n, e.length, list.length);
             props.put(id, n);
+        }
+
+        private static boolean hasList(byte[] e) {
+            return e.length > H + (e[KLEN] & 0xff) + (e[VLEN] & 0xff);
+        }
+
+        /** Open proposals holding a reserve payee list (the MAX_RESERVE_LISTS bound). */
+        int listsOpen(long now) {
+            int n = 0;
+            for (byte[] e : props.values()) {
+                n += hasList(e) && !decodeHead(e).closed(now) ? 1 : 0;
+            }
+            return n;
         }
 
         /** A reserve proposal concerning relayerId is open (N10: its record is not compacted meanwhile). */
@@ -6316,7 +6418,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             int n = Long.bitCount(mask);
             Iterator<Map.Entry<Long, byte[]>> it = props.entrySet().iterator();
             while (it.hasNext()) {
-                byte[] e = it.next().getValue();
+                Map.Entry<Long, byte[]> en = it.next();
+                byte[] e = en.getValue();
                 Proposal p = decodeHead(e);
                 if (p.executedAt == 0L && !p.failed && p.passedAt == 0L) {
                     boolean pass = passes(p.yesMask, p.twoThirds, mask, n);
@@ -6335,6 +6438,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
                 if (p.closed(now) && now >= p.closedAt() + KEEP_CLOSED_MS) {
                     it.remove();
+                } else if (p.closed(now) && hasList(e)) {
+                    en.setValue(Arrays.copyOf(e, H + (e[KLEN] & 0xff) + (e[VLEN] & 0xff)));
                 }
             }
             int open = openCount(now, true);
@@ -6445,33 +6550,66 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * getApproved (Decision 26, F14): the executed vault actions still kept (21 days after
-         * execution), by id: [{"proposalId","kind":"cap|block|migration|gasParams|minDeposit","cap",
+         * getApproved (Decision 26, F14; fix round 1): the vault actions to sign, ordered by executedAt
+         * (then id): [{"proposalId","kind":"cap|block|migration|gasParams|minDeposit","seq","cap",
          * "dailyCap","target","gasFee","gasPoolTarget","maxRefundPerTx","maxRefundGasPrice",
-         * "maxRefundPerHour","minDeposit","executedAt"}], unused keys "": cap and dailyCap csUSDC with
-         * 6 decimals, target the new vault, gas values in wei, minDeposit in 10^-6 USDC units.
-         * Relayers sign each with the vault's next nonce of its kind and skip what the vault applied.
+         * "maxRefundPerHour","minDeposit","executedAt"}], unused keys "": cap and dailyCap csUSDC with 6
+         * decimals, target the new vault, gas values in wei, minDeposit in 10^-6 USDC units; seq the
+         * action's number among the executed ones of its kind (1, 2, ...), which relayers map to the
+         * vault's nonce of that kind. cap, gasParams and minDeposit are listed while their record is
+         * kept (21 days after execution; the latest of each kind is never evicted); block and
+         * migration come from Life and stay for as long as the block and the migration hold.
          */
-        String approvedJson() {
-            StringBuilder sb = new StringBuilder("[");
+        String approvedJson(Life life) {
+            List<long[]> order = new ArrayList<>();     // executedAt, id, source (0 record, 1 block, 2 migration)
             for (byte[] e : props.values()) {
                 int k = e[KIND];
-                if (Recs.getLong(e, EXECUTED) == 0L
-                        || (k != K_CAP && k != K_BLOCK && k != K_MIGRATION && k != K_GAS && k != K_MIN_DEPOSIT)) {
-                    continue;
+                if (Recs.getLong(e, EXECUTED) > 0L && (k == K_CAP || k == K_GAS || k == K_MIN_DEPOSIT)) {
+                    order.add(new long[]{Recs.getLong(e, EXECUTED), Recs.getLong(e, ID), 0L});
                 }
-                Proposal p = decode(e);
-                String[] f = k == K_CAP ? p.value.split("\\|", -1) : null;
-                String[] g = k == K_GAS ? p.value.split("\\|", -1) : null;
-                Json j = Json.obj().put("proposalId", p.id).put("kind", p.kind)
+            }
+            if (life.blocked && life.blockProposalId >= 0L) {
+                order.add(new long[]{life.blockedAt, life.blockProposalId, 1L});
+            }
+            if (life.migrationAt > 0L && life.migrationProposalId >= 0L) {
+                order.add(new long[]{life.migrationAt, life.migrationProposalId, 2L});
+            }
+            order.sort(new java.util.Comparator<long[]>() {
+                @Override
+                public int compare(long[] a, long[] b) {
+                    return a[0] != b[0] ? Long.compare(a[0], b[0]) : Long.compare(a[1], b[1]);
+                }
+            });
+            StringBuilder sb = new StringBuilder("[");
+            for (long[] o : order) {
+                String kind;
+                long sq = 1L;
+                String value = "";
+                int k;
+                if (o[2] == 1L) {
+                    k = K_BLOCK;
+                } else if (o[2] == 2L) {
+                    k = K_MIGRATION;
+                    value = life.migrationVault;
+                } else {
+                    byte[] e = props.get(o[1]);
+                    Proposal p = decode(e);
+                    k = p.kindCode;
+                    value = p.value;
+                    sq = Recs.getLong(e, SEQ);
+                }
+                kind = KINDS[k];
+                String[] f = k == K_CAP ? value.split("\\|", -1) : null;
+                String[] g = k == K_GAS ? value.split("\\|", -1) : null;
+                Json j = Json.obj().put("proposalId", o[1]).put("kind", kind).put("seq", sq)
                         .put("cap", f == null ? "" : new BigDecimal(f[0]).setScale(6).toPlainString())
                         .put("dailyCap", f == null ? "" : new BigDecimal(f[1]).setScale(6).toPlainString())
-                        .put("target", k == K_MIGRATION ? p.value : "");
+                        .put("target", k == K_MIGRATION ? value : "");
                 for (int i = 0; i < 5; i++) {
                     j.put(GAS_KEYS[i], g == null ? "" : g[i]);
                 }
-                j.put("minDeposit", k == K_MIN_DEPOSIT ? new BigDecimal(p.value).setScale(6).unscaledValue().toString() : "")
-                        .put("executedAt", p.executedAt);
+                j.put("minDeposit", k == K_MIN_DEPOSIT ? new BigDecimal(value).setScale(6).unscaledValue().toString() : "")
+                        .put("executedAt", o[0]);
                 if (sb.length() > 1) {
                     sb.append(',');
                 }
@@ -8643,6 +8781,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         String migrationCredits;    // the executed migration proposal (§8.10 step 6, Decision 27): new contract,
         String migrationVault;      // new vault (the vault's Migration target) and the execution time
         long migrationAt;           // (0 = none); migrate opens at migrationAt + 7 days (Task 17)
+        long blockProposalId = -1L;     // the executed block / migration proposals: getApproved lists them
+        long migrationProposalId = -1L; // for as long as the block / the migration holds (fix round 1)
         /** Admitted version → retirement time (Long.MAX_VALUE = none), ≤ MAX_VERSIONS (§5.1, Decision 15). */
         final TreeMap<String, Long> versions = new TreeMap<>();
 
@@ -9213,7 +9353,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /** The areas governance reads and changes (not state). */
     private World world() {
-        return new World(params, life, registry, pause, mints, csBook);
+        return new World(params, life, registry, pause, mints, csBook, contractAddress);
     }
 
     /**
@@ -10387,12 +10527,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long id = number(f[0]);
         byte[] list = Gov.parseReservePayees(f[2]);
         Proposal p = gov.proposal(period);
-        if (p == null || p.kindCode != Gov.K_RESERVE || !"reimburse".equals(p.value) || !f[0].equals(p.key)
-                || p.closed(now) || p.payees != null) {
+        if (p == null || !Gov.reimburse(p) || !f[0].equals(p.key) || p.closed(now) || p.payees != null) {
             throw err("state", "period " + period + " is no open reimbursement proposal of relayer " + id
                     + " waiting for its list");
         }
         byte[] hash = payloadHash(payload);
+        gov.checkReserveHash(period, hash);     // only the list hashed in the proposal (fix round 1)
         long counted = attesters();
         long mask = attestations.submitExact(K_RESERVE_PAYEES, period, 0, hash, me.slot, counted);
         if (mask == 0L) {
@@ -10406,7 +10546,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (!acceptedPositive(mask, -1)) {
             return "pending " + Long.bitCount(mask & counted);
         }
-        gov.attachPayees(period, id, list, world());
+        gov.attachPayees(period, id, list, hash, world());
         t.states[i] = Tally.DONE;
         return "accepted";
     }
@@ -10972,7 +11112,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /** getApproved() (Decision 26, F14): Gov.approvedJson. */
     @Getter
     public String getApproved() {
-        return gov.approvedJson();
+        return gov.approvedJson(life);
     }
 
     @Getter

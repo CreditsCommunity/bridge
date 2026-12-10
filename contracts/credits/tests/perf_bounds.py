@@ -513,10 +513,13 @@ class Run:
             self.final.append(rel)
         dep_want = self.target("deposits", "bondDeposits") - 1     # the last one: the timed applicant's
         self.depositors = []
-        i = 100
+        i = 100                             # past the wallets used elsewhere (relayers' csReturn, takers)
         while self.size("bondDeposits") < dep_want:
-            w = self.holder(self.claimers[-i])
+            w = self.holder(self.claimers[i])
             i += 1
+            # a depositor that holds a claim: its withdrawal or eviction can credit it with the table full
+            if Decimal(str(b.get("getCsClaimable", bm.S(bm.b58(w))))) <= 0:
+                continue
             r = b.pay(w, "10000", "bond")
             assert r["ok"], r["error"]
             self.depositors.append(w)

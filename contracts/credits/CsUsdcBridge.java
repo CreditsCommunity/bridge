@@ -8993,27 +8993,36 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * Fix round 2: the release of the members that cannot be removed (their removal would leave
-         * the recorded set below 2, so the vault keeps their keys): blocked, the end of life, and the
-         * latest attested userUsdc is zero or now ≥ blockedAt + 730 days.
+         * The final release (fix rounds 2-3), the fallback of every bound relayer: blocked, the end of
+         * life, and either now ≥ blockedAt + 730 days or the latest attested userUsdc is zero in a
+         * view accepted after the block. A zero counts only once a withdrawOnly view was attested while
+         * blocked (blockDepositLimit ≥ 0; the latest view is that one or newer), so the default zero
+         * of a view never attested or an old pre-block view never releases anyone early.
          */
         boolean finalRelease(long now) {
             if (!endOfLife(now)) {
                 return false;
             }
-            BigDecimal u = vaultView == null ? Amt.ZERO : vaultView.userUsdc;
-            return u.signum() == 0 || now >= blockedAt + END_OF_LIFE_MAX_MS;
+            if (now >= blockedAt + END_OF_LIFE_MAX_MS) {
+                return true;
+            }
+            return blockDepositLimit >= 0 && vaultView != null && vaultView.userUsdc.signum() == 0;
         }
 
         /**
          * Bond CS out of a relayer bound at the block (withdrawBond, releaseExcess, the lazy excess
-         * release; §8.10 step 5, fix round 2): the end of life (`time`), and either the vault applied
-         * a recorded set without it (it left while the set kept ≥ 2 members: exitNonce ≥ 0 and out of
-         * the last set; the view's signerNonce ≥ exitNonce, `state`, and removedFromVaultAt + 30 days,
-         * `time`) or, for a member that cannot be removed, finalRelease (`time`). Changes nothing.
+         * release; §8.10 step 5, fix rounds 2-3): the end of life (`time`), and either finalRelease,
+         * the fallback of every bound relayer (the last members have no reason to sign or attest the
+         * vault's set update, so it may never be applied), or, for a member the set could lose (it
+         * left while the set kept ≥ 2 members: exitNonce ≥ 0 and out of the last set), the vault
+         * applied a set without it (the view's signerNonce ≥ exitNonce, `state`) and removedFromVaultAt
+         * + 30 days (`time`). A member that cannot be removed needs finalRelease (`time`). Changes nothing.
          */
         void checkBoundRelease(Relayer r, long now) {
             checkEndOfLife(now);
+            if (finalRelease(now)) {
+                return;
+            }
             if (r.exitNonce >= 0 && !r.inSignerSet) {
                 if (vaultView == null || vaultView.signerNonce < r.exitNonce) {
                     throw err("state", "the vault has not applied a signer set without this relayer (exitNonce "
@@ -9022,9 +9031,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 if (r.removedFromVaultAt == 0L || now < r.removedFromVaultAt + Status.EXIT_LOCK_MS) {
                     throw err("time", "30 days after the vault applied a set without the relayer");
                 }
-            } else if (!finalRelease(now)) {
-                throw err("time", "a member the signer set cannot lose (below 2) is released when the attested "
-                        + "userUsdc is 0 or from " + (blockedAt + END_OF_LIFE_MAX_MS));
+            } else {
+                throw err("time", "a member the signer set cannot lose (below 2) is released when a view attested "
+                        + "after the block shows userUsdc 0, or from " + (blockedAt + END_OF_LIFE_MAX_MS));
             }
         }
 

@@ -298,6 +298,83 @@ def test_end_of_life_last_members_at_730_days(plain, clock):
     bridge.accounts()
 
 
+def test_end_of_life_vault_never_applies_set(plain, clock):
+    """Fix round 3: the vault never applies the sets recorded after the block (the last members have no
+    reason to sign them): the members the set could lose are refused (state) before the final release
+    and paid from blockedAt + 730 days, like the last two. Every relayer gets its bond."""
+    bridge = plain
+    rels = normal(bridge, clock, 4)
+    attest_vault(bridge, rels, user_usdc="100000", next_deposit=8)
+    block(bridge, rels)
+    blocked_at = clock.now
+    withdraw_only(bridge, rels, user_usdc="100000", nonce=0)           # the vault keeps set 0 for ever
+    at(bridge, clock, blocked_at + 365 * DAY_MS, rels)
+    attest_vault(bridge, rels, user_usdc="999.999999", next_deposit=8, wo=1, blocked=8, nonce=0)
+    leave(bridge, rels[3])                                              # set 1, never applied
+    leave(bridge, rels[2])                                              # set 2, never applied
+    stay = rels[:2]
+    at(bridge, clock, blocked_at + 400 * DAY_MS, stay)
+    bridge.fails(rels[3].node, "withdrawBond", prefix="state")
+    bridge.fails(rels[2].node, "withdrawBond", prefix="state")
+    at(bridge, clock, blocked_at + 730 * DAY_MS - 1, stay)
+    bridge.fails(rels[2].node, "withdrawBond", prefix="state")
+    at(bridge, clock, blocked_at + 730 * DAY_MS, stay)
+    bridge.ok(rels[3].node, "withdrawBond")                             # the final fallback
+    bridge.ok(rels[2].node, "withdrawBond")
+    leave(bridge, rels[1])
+    leave(bridge, rels[0])
+    clock.set(blocked_at + 760 * DAY_MS)
+    bridge.ok(rels[1].node, "withdrawBond")
+    bridge.ok(rels[0].node, "withdrawBond")
+    for rel in rels:
+        assert claimable(bridge, rel.csreturn) == Decimal("100000"), rel.name
+    bridge.accounts()
+
+
+def test_end_of_life_all_four_leave_in_any_order(plain, clock):
+    """Fix round 3: all four members are still in the set at the final release (a view attested after
+    the block shows an empty vault); they leave in any order and all four are paid 30 days later, with
+    no vault condition."""
+    bridge = plain
+    rels = normal(bridge, clock, 4)
+    attest_vault(bridge, rels, user_usdc="100000", next_deposit=8)
+    block(bridge, rels)
+    blocked_at = clock.now
+    withdraw_only(bridge, rels, user_usdc="100000", nonce=0)
+    at(bridge, clock, blocked_at + 365 * DAY_MS, rels)
+    attest_vault(bridge, rels, user_usdc="0", next_deposit=8, wo=1, blocked=8, nonce=0)
+    for i in (1, 3, 0, 2):
+        leave(bridge, rels[i])
+    left = clock.now
+    clock.set(left + 30 * DAY_MS - 1)
+    bridge.fails(rels[2].node, "withdrawBond", prefix="time")
+    clock.set(left + 30 * DAY_MS)
+    for i in (2, 0, 3, 1):
+        bridge.ok(rels[i].node, "withdrawBond")
+    for rel in rels:
+        assert claimable(bridge, rel.csreturn) == Decimal("100000"), rel.name
+    bridge.accounts()
+
+
+def test_end_of_life_zero_needs_post_block_view(bridge, clock, rels):
+    """Fix round 3: a userUsdc of 0 attested before the block (no view attested after it) does not
+    release anyone early: only blockedAt + 730 days does."""
+    clock.advance(hours=1)
+    attest_vault(bridge, rels, user_usdc="0", next_deposit=8)          # before the block
+    block(bridge, rels)
+    blocked_at = clock.now
+    at(bridge, clock, blocked_at + 365 * DAY_MS, rels)
+    leave(bridge, rels[2])                                              # 3 -> 2: a set is recorded
+    nonce = bridge.getj("getRelayer", L(rels[1].id))["bindNonce"]
+    bridge.fails(rels[1].node, "leave", S(bm.leave_sig(rels[1], nonce)), prefix="state")   # set below 2
+    at(bridge, clock, blocked_at + 400 * DAY_MS, rels[:2])
+    bridge.fails(rels[2].node, "withdrawBond", prefix="state")          # no vault update, no final release
+    at(bridge, clock, blocked_at + 730 * DAY_MS, rels[:2])
+    bridge.ok(rels[2].node, "withdrawBond")
+    leave(bridge, rels[1])
+    leave(bridge, rels[0])
+
+
 def test_close_epoch_distributes_remaining_fund_once(bridge, clock, rels, alice):
     """§8.10 step 4, fix round 1: the next closeEpoch after the block credits the remaining
     buybackFund once, in csUSDC, with the same split (no payee lists: all to csReturn), the rounding

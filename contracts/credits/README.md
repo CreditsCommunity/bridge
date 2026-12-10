@@ -808,16 +808,22 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   seen by `blockedAt`); the others (dropped by the vault before the block, never a signer, `Rejected`, a
   founder that left in `AwaitingVault`) keep the normal exit rule. The end of life is reached at
   `blockedAt + 365 days` when the attested `userUsdc` is below 1 % of `userUsdcAtBlock` (or zero), and
-  at `blockedAt + 730 days` in any case (`time` before). For a bound relayer (`Life.checkBoundRelease`,
-  fix round 2), besides `now ≥ exitAt + 30 days +` its pauses for `withdrawBond` (proofs stay possible
-  until then):
-  - **a member the set can lose** (its `leave` keeps the recorded set at ≥ 2 members and records a new
-    set): the end of life **and** the vault applied a set without it (view `signerNonce ≥ exitNonce`,
-    `state`; `removedFromVaultAt + 30 days`, `time`), as in Normal;
-  - **a member that cannot be removed** (the set would fall below 2, so the vault keeps its key): only
-    at its **final release**, the end of life with the latest attested `userUsdc` = 0, or `blockedAt +
-    730 days`. From then `leave` is allowed although no set below 2 is recorded, and `withdrawBond`
-    needs no vault condition, so every relayer, the last two included, gets its bond;
+  at `blockedAt + 730 days` in any case (`time` before). The **final release** (`Life.finalRelease`) is
+  the end of life and either `now ≥ blockedAt + 730 days` or a `userUsdc` of 0 in the latest view, counted
+  only once a `withdrawOnly` view was attested after the block (`blockDepositLimit ≥ 0`): neither the
+  default zero nor a view from before the block releases anyone early. For a bound relayer
+  (`Life.checkBoundRelease`, fix rounds 2–3), besides `now ≥ exitAt + 30 days +` its pauses for
+  `withdrawBond` (proofs stay possible until then), bond CS leaves only:
+  - at the **final release**, for every bound relayer (the fallback: the last members can exit by time
+    alone, so nobody may ever sign or attest the vault's set update); or
+  - for **a member the set can lose** (its `leave` kept the recorded set at ≥ 2 members and recorded a
+    new set), also earlier: the end of life **and** the vault applied a set without it (view
+    `signerNonce ≥ exitNonce`, `state`; `removedFromVaultAt + 30 days`, `time`), as in Normal.
+
+  **A member that cannot be removed** (the set would fall below 2, so the vault keeps its key) may
+  `leave` only from the final release (no set below 2 is recorded; `state` before). So each relayer
+  gets its bond either once the vault applied a set without it, or at the final release (a view attested
+  after the block showing an empty vault, or 730 days), the last two included;
   - **every path that moves bond CS out applies the same rule** while blocked: `withdrawBond`,
     `releaseExcessBond` and the lazy excess release (non-throwing guard in `begin`).
 

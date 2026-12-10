@@ -487,12 +487,42 @@ final class LifeTest {
         life.checkBoundRelease(gone, y1);
         Check.throwsPrefix("time", () -> life.checkBoundRelease(last, y1));
         Check.isTrue(!life.boundReleaseOk(last, y1), "not without throwing either");
-        life.vaultView.userUsdc = new BigDecimal("0.000000");             // (a) the vault is empty
+        life.vaultView.userUsdc = new BigDecimal("0.000000");             // (a) the vault is empty, but
+        Check.throwsPrefix("time", () -> life.checkBoundRelease(last, y1));   // no view attested after the block
+        life.blockDepositLimit = 9L;                                     // a withdrawOnly view while blocked
         life.checkBoundRelease(last, y1);
         Check.isTrue(life.finalRelease(y1), "final release");
         life.vaultView.userUsdc = new BigDecimal("5000.000000");          // (b) 730 days in any case
         Check.throwsPrefix("time", () -> life.checkBoundRelease(last, y2 - 1));
         life.checkBoundRelease(last, y2);
         Check.isTrue(life.boundReleaseOk(last, y2), "ok at 730 days");
+    }
+
+    /**
+     * Fix round 3: finalRelease is the fallback of every bound relayer, also one the set could lose
+     * whose set the vault never applies; the zero path needs a view attested after the block.
+     */
+    static void testFinalReleaseFallback() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        CsUsdcBridge.Life life = new CsUsdcBridge.Life(T0);
+        life.state = CsUsdcBridge.ST_NORMAL;
+        life.vaultView = CsUsdcBridge.Life.parseVault("0.000000|9|8000.000000|1600.000000|0|0|0");   // pre-block zero
+        life.block(T0, 1L);
+        long y1 = T0 + 365 * DAY, y2 = T0 + 730 * DAY;
+        Check.isTrue(life.endOfLife(y1), "zero: end of life at 365 days");
+        Check.isTrue(!life.finalRelease(y1), "a zero without a view attested after the block does not count");
+        Check.isTrue(life.finalRelease(y2), "730 days in any case");
+        CsUsdcBridge.Relayer gone = RegistryTest.active(reg, 0, T0);    // left with a set of 2: set 2
+        gone.exitNonce = 2L;                                             // the vault never applies it
+        Check.throwsPrefix("state", () -> life.checkBoundRelease(gone, y1));
+        Check.throwsPrefix("state", () -> life.checkBoundRelease(gone, y2 - 1));
+        life.checkBoundRelease(gone, y2);                               // the final fallback
+        CsUsdcBridge.Relayer last = RegistryTest.active(reg, 1, T0);
+        last.inSignerSet = true;
+        Check.throwsPrefix("time", () -> life.checkBoundRelease(last, y1));
+        life.blockDepositLimit = 9L;                                     // a withdrawOnly view attested while blocked
+        Check.isTrue(life.finalRelease(y1), "an attested empty vault after the block");
+        life.checkBoundRelease(last, y1);
+        life.checkBoundRelease(gone, y1);                               // the same fallback for both
     }
 }

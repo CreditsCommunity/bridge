@@ -34,7 +34,7 @@ final class WithdrawalsTest {
     }
 
     private static long add(CsUsdcBridge.Withdrawals w, long id) {
-        return w.add(0, wallet(1), BOB, "", "", new BigDecimal("1.000000"), T0 + id, leaf(id));
+        return w.add(0, wallet(1), BOB, "", "", new BigDecimal("1.000000"), T0 + id);
     }
 
     private static CsUsdcBridge.Withdrawals filled(long n) {
@@ -77,21 +77,27 @@ final class WithdrawalsTest {
         CsUsdcBridge.Withdrawals w = new CsUsdcBridge.Withdrawals();
         BigDecimal big = new BigDecimal("9223372036854.775807");          // 2^63 - 1 units
         byte[] h = CsUsdcBridge.Eip712.hashClaim(0, 1, VAULT, big, CsUsdcBridge.Addr.credits(wallet(2)), BOB);
-        Check.throwsPrefix("state", () -> w.add(1, wallet(1), VAULT, wallet(2), BOB, big, T0, leaf(0)));
+        // Task 17 ruling a: add computes the claim hash itself (no caller hash) and refuses net <= 0
+        Check.throwsPrefix("amount", () -> w.add(1, wallet(1), VAULT, wallet(2), BOB, BigDecimal.ZERO, T0));
+        Check.throwsPrefix("amount", () -> w.add(0, wallet(1), BOB, "", "", new BigDecimal("0.000000"), T0));
+        Check.throwsPrefix("amount", () -> w.add(0, wallet(1), BOB, "", "", new BigDecimal("-1"), T0));
+        Check.throwsPrefix("address", () -> w.add(1, wallet(1), VAULT, CsUsdcBridge.Base58.encode(new byte[32]), BOB,
+                big, T0));                                                     // all-zero creditsTo (Decision 28)
+        Check.eq(0L, w.next());
         Check.throwsPrefix("amount", () -> w.add(1, wallet(1), VAULT, wallet(2), BOB,
-                new BigDecimal("9223372036854.775808"), T0, h));
-        long id = w.add(1, wallet(1), VAULT, wallet(2), BOB, big, T0, h);
+                new BigDecimal("9223372036854.775808"), T0));
+        long id = w.add(1, wallet(1), VAULT, wallet(2), BOB, big, T0);
         CsUsdcBridge.WRecord r = w.get(id);
         Check.eq(1, r.kind);
         Check.eq(wallet(2), r.creditsTo);
         Check.eq(BOB, r.fallback);
         Check.eq("9223372036854.775807", r.amount.toPlainString());
         Check.eq(CsUsdcBridge.Hex.of(h), CsUsdcBridge.Hex.of(r.hash));
-        Check.throwsPrefix("address", () -> w.add(0, wallet(1), BOB, wallet(2), "", BigDecimal.ONE, T0, h));
-        Check.throwsPrefix("address", () -> w.add(0, wallet(1), BOB, "", BOB, BigDecimal.ONE, T0, h));
-        Check.throwsPrefix("address", () -> w.add(0, "1" + wallet(1), BOB, "", "", BigDecimal.ONE, T0, h));
-        Check.throwsPrefix("address", () -> w.add(1, wallet(1), BOB, wallet(2), "", BigDecimal.ONE, T0, h));
-        Check.throwsPrefix("amount", () -> w.add(0, wallet(1), BOB, "", "", new BigDecimal("0.0000001"), T0, h));
+        Check.throwsPrefix("address", () -> w.add(0, wallet(1), BOB, wallet(2), "", BigDecimal.ONE, T0));
+        Check.throwsPrefix("address", () -> w.add(0, wallet(1), BOB, "", BOB, BigDecimal.ONE, T0));
+        Check.throwsPrefix("address", () -> w.add(0, "1" + wallet(1), BOB, "", "", BigDecimal.ONE, T0));
+        Check.throwsPrefix("address", () -> w.add(1, wallet(1), BOB, wallet(2), "", BigDecimal.ONE, T0));
+        Check.throwsPrefix("amount", () -> w.add(0, wallet(1), BOB, "", "", new BigDecimal("0.0000001"), T0));
         Check.eq(1L, w.next());
     }
 
@@ -222,7 +228,7 @@ final class WithdrawalsTest {
             if (i < BUCKET) {
                 leaves.add(h);
             }
-            w.add(0, wallet(1), BOB, "", "", net, T0, h);
+            w.add(0, wallet(1), BOB, "", "", net, T0);
         }
         Check.eq(CsUsdcBridge.Hex.of(CsUsdcBridge.Merkle.root(leaves)), CsUsdcBridge.Hex.of(w.root(0)));
         if (BUCKET == 1024) {
@@ -268,8 +274,7 @@ final class WithdrawalsTest {
         for (long i = 0; i < 3 * BUCKET - 1; i++) {
             BigDecimal net = new BigDecimal("123456.789012");
             String to = "0x" + String.format("%040x", i + 1);
-            w.add(0, wallet((int) (i % 200)), to, "", "", net, T0 + i,
-                    CsUsdcBridge.Eip712.hashClaim(i, 0, to, net, null, null));
+            w.add(0, wallet((int) (i % 200)), to, "", "", net, T0 + i);
         }
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         try (ObjectOutputStream o = new ObjectOutputStream(bo)) {

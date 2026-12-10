@@ -97,12 +97,12 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Digests: 2 snapshots, 2 periods × 64 hashes (Task 9) | 6,010 |
 | Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
 | Band: the current day and 7 complete days of volumes, all large (Task 13) | 2,631 |
-| Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (16) entries 43,169, 64 pending shares (one per slot) with their own lists 46,753, 8 departed shares with their lists 5,985, 256 owed wallets 10,267, the participation counters of 64 slots 3,180 | 109,703 |
-| Life (with the block and migration fields of Task 16), Params (with the band and conversion parameters of Task 13, `ownerShare` and the governable keys of Task 16), PauseState (64 pausers, an 80-character reason; Task 14) | 5,532 |
+| Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (16) entries 43,169, 64 pending shares (one per slot) with their own lists 46,753, 8 departed shares with their lists 5,985, 256 owed wallets 10,267, the participation counters of 64 slots 3,180; the blocked fund distribution of Task 17 (a flag, a slot mask, a share) | 109,756 |
+| Life (with the block and migration fields of Task 16 and `userUsdcAtBlock` of Task 17), Params (with the band and conversion parameters of Task 13, `ownerShare` and the governable keys of Task 16), PauseState (64 pausers, an 80-character reason; Task 14) | 5,612 |
 | Gov (Task 16): 48 proposals of the longest text a kind accepts (120 characters), 4 of them with 16 reserve payees | 13,512 |
-| **Total** (budget 1,638,400) | **1,618,068** |
+| **Total** (budget 1,638,400) | **1,618,201** |
 
-A balance costs 40 bytes; 20,332 bytes are left for Tasks 17–18 (34,351 before Task 16). The payee bound of Task 15 costs
+A balance costs 40 bytes; 20,199 bytes are left for Task 18 (20,332 before Task 17, 34,351 before Task 16). The payee bound of Task 15 costs
 about (2 × 64 + 8) × 40 = 5,440 bytes per payee step (the current lists and the copies kept by the
 pending and departed shares). The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
@@ -114,7 +114,8 @@ minutes). `WITHDRAWAL_BUCKET` 256: a record stays readable in full for at least 
 withdrawals, ≈ 12 h at 500 withdrawals a day; relayers must fetch the records in time
 (`getWithdrawalsFrom`) or rebuild them from the `burnForEvm` call history of the chain.
 
-**Known risks.** (1) Only the bridge mint creates holders beyond `MAX_HOLDERS` (it never fails, see
+**Known risks.** (1) Only the bridge mint (and, once after a permanent block, the ≤ 64 `csReturn`
+wallets of the fund distribution, Task 17) creates holders beyond `MAX_HOLDERS` (the mint never fails, see
 the holder policy; `Ledger.settle` pays only wallets with a balance entry or a holder slot reserved by
 their open orders, so fills, refunds and the conversion's payments to ask makers stay within the
 bound); each mint costs a real deposit of at least the vault's `minDeposit`. The state then grows past the budget, but the cost degrades gracefully: measured
@@ -170,7 +171,7 @@ canonical base58 is accepted: `address`), Polygon addresses as 20 bytes, hashes 
 | `Mints.recentMintAt` | id ‖ time |
 | `Book.asks` | priceUnits ‖ id ‖ owner32 ‖ remaining CS units ‖ placed at (64 bytes) |
 | `Book.bids` | (10¹² − priceUnits) ‖ id ‖ owner32 ‖ remaining csUSDC units ‖ placed at ‖ filled CS units (72 bytes) |
-| `Withdrawals` | per record kind ‖ from32 ‖ to20 ‖ time ‖ amount units (long) [‖ creditsTo32 ‖ fallback20]; the claim hash is recomputed (`add` checks the caller's); roots 32 bytes each in one array |
+| `Withdrawals` | per record kind ‖ from32 ‖ to20 ‖ time ‖ amount units (long) [‖ creditsTo32 ‖ fallback20]; the claim hash is never stored nor taken from a caller: `add` (burnForEvm, migrate) and the getters recompute it from the record (Task 17); roots 32 bytes each in one array |
 
 Getters keep their output formats; ties that a former `TreeMap<String, …>` broke by text order
 still do (the bond-deposit eviction compares the base58 texts).
@@ -275,7 +276,7 @@ the order shown; amounts are strings.
 | `getTrust(wallet)` | `{"wallet","trusted","trustedDays","reportDays"}`: `trusted` 1 (in an accepted report of the 30 days before today), 0 (not in any, with at least 20 of those days reported) or -1 (unknown); `trustedDays` the days it appears in, `reportDays` the days with an accepted report |
 | `getReportDays()` | `{"baseDay","days"}`: today's UTC day index and the accepted report days among the 30 before it, ascending |
 | `getThresholds()` | `{"n","t","u","twoThirds"}`: active relayers, `T = max(2, min(floor(N/2)+1, 7))`, `U = max(T, ceil(2N/3))`, `ceil(2N/3)` |
-| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit","nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}`; `link`/`vaultView` `null` before the link (otherwise as the two getters below); `signerNonce` the current set (-1 = none); `pause` as described under "Pause" (`by`/`second` relayer ids, -1 = none; `since`/`fullUntil` 0 when not paused; `full` evaluated at `now`); `lastSlot`, `epochIndex`, `epochStart` as stored (Task 15: lazy, 0 / -1 before the first call in Normal), `epochCloseDue` true while a close is open or an epoch end has passed that no call has rolled yet |
+| `getState()` | `{"state":"Bootstrap\|AwaitingVault\|Normal","now","pause":{"on","full","mismatch","nonce","by","second","since","fullUntil"},"blocked","blockDepositLimit","nextWithdrawalId","mintedBelow","totalSupply","n","t","u","delayThreshold","creditsConfirmations","proofDepth","signerNonce","lastSlot","epochIndex","epochStart","epochCloseDue","link","vaultView"}`; `link`/`vaultView` `null` before the link (otherwise as the two getters below); `signerNonce` the current set (-1 = none); `pause` as described under "Pause" (`by`/`second` relayer ids, -1 = none; `since`/`fullUntil` 0 when not paused; `full` evaluated at `now`); `lastSlot`, `epochIndex`, `epochStart` as stored (Task 15: lazy, 0 / -1 before the first call in Normal), `epochCloseDue` true while a close is open or an epoch end has passed that no call has rolled yet (also while blocked: the remaining fund to distribute, Task 17); `blocked` the permanent block, `blockDepositLimit` the attested `blockedDepositId` once a `withdrawOnly` view was accepted while blocked (-1 = none, always -1 while not blocked) |
 | `getPause()` | `getState().pause` plus `"reason"` (of the latest pause of the episode), `"mismatchId"` (-1 = none), `"pausers"` (relayer ids, ascending), `"approvals"` and `"unfounded"` (counted among the Active relayers now), `"n"`, `"u"` |
 | `getLink()` | `{"vault","chainId","domainSeparator","initialSetHash"}`, or `""` before the link |
 | `getVaultView()` | `{"userUsdc","nextDepositId","cap","dailyCap","signerNonce","withdrawOnly","blockedDepositId","period","at"}` (`withdrawOnly` 0/1; `period` the hour index of the accepted view, -1 while it holds the link's cap and daily cap; `at` when accepted), or `""` before the link |
@@ -727,8 +728,8 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   `price` changes the conservative price only: the band's reference comes from trades, so an open band
   does not move (it is used only to open the band at the link); `retireVersion`/`admitVersion` the
   admitted versions; `block` sets `blocked` (`getState`; orders, bonds, applications, activation and the
-  buyback stop, §5.12; the rest of the block is Task 17); `migration` records the new contract and vault
-  (`migrate` is Task 17); `conflict` ends the mint-mismatch pause of that id (`PauseState.clearMismatch`)
+  buyback stop, §5.12; see "Permanent block, migration and end of life"); `migration` records the new
+  contract and vault (`migrate` opens 7 days later); `conflict` ends the mint-mismatch pause of that id (`PauseState.clearMismatch`)
   and keeps the conflict record; `cap` and `gasParams` change nothing on Credits: the vault actions
   (`cap`, `block`, `migration`, `gasParams`, `minDeposit`) are listed by `getApproved` for the relayers to
   sign.
@@ -753,7 +754,7 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   for risk-lowering changes, `block` and `conflict` (`limit`; fix round 1: one relayer cannot hold the
   table); 4 open automatic ones; 48 records in all, packed (68-byte header, the text, the reserve
   payees); a new one evicts a closed one: the oldest failed, then expired, then executed, never the
-  latest executed vault action of its kind. Closed proposals are removed 21 days after they closed
+  latest executed vault action of its kind (the highest `seq`, the last executed: Task 17). Closed proposals are removed 21 days after they closed
   (executed, failed at `votingEnd`, expired at the window end). A slot given to another relayer loses
   its votes (Decision 8).
 - **Getters.** `getProposal(id)` → `{"id","kind","key","value","creator","auto","created","votingEnd",
@@ -769,6 +770,64 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   long as the block and the migration hold (unused keys `""`; `cap`/`dailyCap` csUSDC with 6 decimals,
   `target` the new vault, gas values in wei, `minDeposit` in 10⁻⁶ units; F14). `getState` `creditsConfirmations` and
   `proofDepth` follow the parameter.
+
+## Permanent block, migration and end of life (Task 17; §8.10, §5.4 migrate/withdrawBond, §5.12; Decisions 19, 27, 28)
+
+- **Block** (`block` proposal, majority, risk-lowering: executes at `passedAt`): `blocked` at once
+  (`getState`), `blockedAt`, and `userUsdcAtBlock` = the held vault view's `userUsdc`. No new offers,
+  fills or relayers: orders, `payable` `bond`, `applyRelayer`, `activate`, `voteApplication` and the
+  buyback refuse `blocked`; cancels, `claimOrder`, `burnForEvm`, governance, attestations, pause and the
+  CS paths stay open (§5.12). A mint while blocked converts nothing (no fills): the whole net is minted.
+- **Deposits accepted before the vault's block** (H6, I13): approvals keep minting until `T` relayers
+  attest a vault view with `withdrawOnly = 1`; the first such view accepted **while blocked** sets
+  `blockDepositLimit = blockedDepositId` (approvals of ids at or above it: `blocked`) and replaces
+  `userUsdcAtBlock` with that view's `userUsdc` (the value at the vault's own block). A `withdrawOnly`
+  view before the Credits block records nothing, so `getState` shows `blockDepositLimit` -1 whenever
+  `blocked` is false.
+- **Remaining fund** (§8.10 step 4). The CS already bought are allocated by the normal closes (the epoch
+  rolls as before). While blocked and not paused, the first `closeEpoch` also freezes the whole
+  `buybackFund` into equal csUSDC shares of the relayers `Active` then (`floor6(fund / n)`, the rounding to
+  the csUSDC dust) and the closes pay them, whole relayers within the call's 100 credits, with the same
+  split as the CS shares: `ownerShare` (rounded down) and the payees' rounding to `csReturn`, the rest to
+  the relayer's payees pro rata (its accepted list, else the list its pending share keeps, else none),
+  credited to csUSDC balances (`Ledger.settle`, supply unchanged, I5). A payee without a balance while the
+  ledger is at `MAX_HOLDERS` gets nothing (its part joins `csReturn`'s), so at most the 64 `csReturn`
+  wallets pass the holder bound, once (≤ 2,560 bytes; `closeFund(100)` at maximum state ≈ 13–19 ms in
+  the unit runner); a slot emptied since the freeze
+  pays its share to the csUSDC dust; with no `Active` relayer nothing is frozen. **Once**: fees that arrive
+  later (mints up to `blockDepositLimit`, burns) stay in the fund. `getState` `epochCloseDue` is true
+  while the distribution has work; `closeEpoch` returns `more` until it is paid.
+- **End of life** (§8.10 step 5, Decision 19). While blocked, `withdrawBond` of an `Exiting` relayer
+  (after the usual `exitAt` + 30 days and vault-removal rules) also needs `now ≥ blockedAt + 365 days`
+  with the attested `userUsdc` below 1 % of `userUsdcAtBlock` (or zero), or `now ≥ blockedAt + 730 days`
+  (`time`). It applies to every `Exiting` relayer while blocked, also one that left before the block. A
+  `Rejected` applicant or a founder that left in `AwaitingVault` (never a vault signer) is not bound.
+- **migrate(amount, newCreditsAddress, fallbackEvmAddress)** (§5.4; Decisions 27, 28): Blocked +
+  migration only, not paused (`state` / `paused`); from the migration proposal's `executedAt` + 7 days
+  (`time`). `newCreditsAddress`: a canonical Credits address, not all zero, not this contract;
+  `fallbackEvmAddress`: the user's own Polygon address, valid, not zero, not `link.vault`, not
+  `USDC_TOKEN`, not the new vault (`address`); `amount ≥ minWithdrawal` (`amount`) and `≤
+  vaultView.dailyCap` (`cap`: split it), a balance of `amount` (`amount`). **No bridge fee**: the whole
+  amount is burnt and recorded as a kind-1 withdrawal (`to` = the new vault, `creditsTo`, `fallback`);
+  returns its id. The vault pays a kind-1 claim to its migration target only from its own
+  `migrationTime()` (its `setMigration` + 7 days, always later than `executedAt + 7 days`) and pays the
+  fallback at once before it: **relayers and the claim page hold every kind-1 claim until
+  `migrationTime()`** (Decision 27; carried to the relayer plan and the claim page). The contract does
+  not enforce the hold.
+
+## State matrix (§5.12; Task 17)
+
+`Gate.row` gives, per method, the columns (Bootstrap, AwaitingVault, Normal, Blocked, Blocked +
+migration) where it is open and whether the pause or the full pause closes it. A refused call answers
+`state` when the column is closed (a lifecycle state, or "—"), `blocked` for a Normal method closed by
+the block, then `paused`. `unit/GateTest.java` writes the two §5.12 tables from the spec text and
+compares every cell with `Gate.check` (also blocked + paused); `harness/test_state_matrix.py` calls
+every method once in each state. Reviewed deviations from the text (each can do nothing before Normal,
+so only the error differs): `transfer`, `transferFrom`, `approve`, `cancelAsk`, `cancelBid` and
+`claimOrder` are open in Bootstrap and AwaitingVault (no balance or order exists before the first
+mint), and `withdrawBond` is open in Bootstrap (N7). Methods outside §5.12: `setSignatureUrl` like
+`setRelayerReturn`; `rotateSigner` from Normal; `withdrawBondDeposit` in every state but paused
+(Decision 7); `releaseExcessBond` in Normal and blocked, not paused (D21).
 
 ## Withdrawals
 

@@ -190,12 +190,9 @@ final class StateBudgetTest {
         BigDecimal net = new BigDecimal("123456.789012");
         for (long i = 0; i < 3L * bucket - 1; i++) {
             if (i % 2 == 0) {
-                w.add(0, wallet(6, (int) i), evm(0x40, (int) i), "", "", net, T0 + i,
-                        CsUsdcBridge.Eip712.hashClaim(i, 0, evm(0x40, (int) i), net, null, null));
+                w.add(0, wallet(6, (int) i), evm(0x40, (int) i), "", "", net, T0 + i);
             } else {
-                w.add(1, wallet(6, (int) i), evm(0x41, (int) i), wallet(7, (int) i), evm(0x42, (int) i), net, T0 + i,
-                        CsUsdcBridge.Eip712.hashClaim(i, 1, evm(0x41, (int) i),
-                                net, CsUsdcBridge.Addr.credits(wallet(7, (int) i)), evm(0x42, (int) i)));
+                w.add(1, wallet(6, (int) i), evm(0x41, (int) i), wallet(7, (int) i), evm(0x42, (int) i), net, T0 + i);
             }
         }
         byte[] roots = java.util.Arrays.copyOf(w.roots, 32 * (CsUsdcBridge.ROOT_FOLD - 1));
@@ -362,6 +359,9 @@ final class StateBudgetTest {
         r.epochIndex = 1L << 40;
         r.lastSlot = T0 / 3_600_000L;
         r.lastDay = T0 / 86_400_000L;
+        r.fundClosed = true;                    // Task 17: a blocked fund distribution under way
+        r.fundMask = -1L;
+        r.fundShare = Long.MAX_VALUE / 7;
         for (int i = 0; i < r.done.length; i++) {
             r.done[i] = Long.MAX_VALUE / 3 - i;
             r.expected[i] = Long.MAX_VALUE / 2 - i;
@@ -468,6 +468,7 @@ final class StateBudgetTest {
         l.state = CsUsdcBridge.ST_NORMAL;
         l.blocked = true;
         l.blockedAt = T0;
+        l.userUsdcAtBlock = new BigDecimal("999999999999999.999999");       // Task 17
         l.migrationCredits = wallet(0x44, 1);
         l.migrationVault = evm(0x45, 1);
         l.migrationAt = T0;

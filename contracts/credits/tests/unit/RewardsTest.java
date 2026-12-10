@@ -951,4 +951,116 @@ final class RewardsTest {
         Check.eq(CsUsdcBridge.Rewards.MAX_DEPARTED, r.departed.size());
         Check.isTrue(r.departed.containsKey(77L), "the other relayer's entry moved to departed");
     }
+
+    /** I5 with the fund: balances + fund + usdc dust = supply (no escrow here). */
+    private static void i5(CsUsdcBridge.Ledger l, CsUsdcBridge.Rewards r) {
+        Check.eq(0, l.sumBalances().add(r.buybackFund).add(l.dust).compareTo(l.totalSupply));
+    }
+
+    /**
+     * §8.10 step 4 (Task 17): after the block, closeEpoch distributes the remaining buybackFund once,
+     * in csUSDC, with the same split as the CS shares (equal per Active relayer, ownerShare and the
+     * rounding to csReturn, the rest to the payees pro rata), credited to balances; whole relayers
+     * within the call's credit budget; the rounding of the per-relayer share to the csUSDC dust.
+     */
+    static void testBlockedFundDistributedOnce() {
+        CsUsdcBridge.Registry reg = world(3);
+        CsUsdcBridge.Rewards r = started(reg);
+        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        String p1 = Keys.wallet(40, 1), p2 = Keys.wallet(40, 2);
+        r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(p1 + ":3," + p2 + ":1"));
+        l.mintOutside(d("30.000001"));
+        r.addFee(d("30.000001"));
+        Check.isTrue(r.fundDue(), "the fund is due once blocked");
+        Check.eq(0, r.closeFund(2, reg, l, P.ownerShare));      // relayer 0 needs 3 credits: nothing paid
+        Check.isTrue(r.fundDue(), "still due");
+        i5(l, r);
+        Check.eq(5, r.closeFund(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, reg, l, P.ownerShare));
+        Check.eq("2.000000", s(l.balance(ret(0))));             // 20 % of 10
+        Check.eq("6.000000", s(l.balance(p1)));
+        Check.eq("2.000000", s(l.balance(p2)));
+        Check.eq("10.000000", s(l.balance(ret(1))));            // no payees: all to csReturn
+        Check.eq("10.000000", s(l.balance(ret(2))));
+        Check.eq("0.000000", s(r.buybackFund));
+        Check.eq("0.000001", s(l.dust));                        // 30.000001 / 3: the rounding
+        Check.isTrue(!r.fundDue(), "done");
+        i5(l, r);
+        // once: later fees stay in the fund
+        l.mintOutside(d("5"));
+        r.addFee(d("5"));
+        Check.isTrue(!r.fundDue(), "distributed once");
+        Check.eq(0, r.closeFund(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, reg, l, P.ownerShare));
+        Check.eq("5.000000", s(r.buybackFund));
+        i5(l, r);
+    }
+
+    /** Task 17: the fund waits (not consumed) while no relayer is Active; a slot emptied later pays to the dust. */
+    static void testBlockedFundEdges() {
+        CsUsdcBridge.Registry none = new CsUsdcBridge.Registry();
+        CsUsdcBridge.Rewards r = new CsUsdcBridge.Rewards();
+        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        l.mintOutside(d("9"));
+        r.addFee(d("9"));
+        Check.eq(0, r.closeFund(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, none, l, P.ownerShare));
+        Check.isTrue(r.fundDue(), "kept for a later close");
+        Check.eq("9.000000", s(r.buybackFund));
+        CsUsdcBridge.Registry reg = world(3);
+        Check.eq(1, r.closeFund(1, reg, l, P.ownerShare));      // frozen: 3 shares of 3; relayer 0 paid
+        Check.eq("3.000000", s(l.balance(ret(0))));
+        Check.eq("6.000000", s(r.buybackFund));
+        reg.relayers.get(2L).slot = -1;                          // relayer 2's slot is emptied (compaction)
+        reg.relayers.remove(2L);
+        Check.eq(1, r.closeFund(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, reg, l, P.ownerShare));
+        Check.eq("3.000000", s(l.balance(ret(0))));
+        Check.eq("3.000000", s(l.balance(ret(1))));
+        Check.eq("3.000000", s(l.dust));
+        Check.eq("0.000000", s(r.buybackFund));
+        i5(l, r);
+    }
+
+    /**
+     * Task 17 (§5.11): one closeFund call at maximum state: 64 relayers with 16 payees each, every
+     * payee a new holder in a ledger of MAX_HOLDERS - 500 entries (inserts copy the array): at most
+     * 100 credits, well below the 1 s call limit; at the holder cap payee parts join csReturn's (only
+     * the 64 csReturn wallets may pass the cap, once).
+     */
+    static void testCloseFundTimingAtMaxState() {
+        long best = Long.MAX_VALUE;
+        int rounds = Boolean.getBoolean("rewards.timing.once") ? 1 : 4;
+        for (int round = 0; round < rounds; round++) {
+            CsUsdcBridge.Registry reg = world(CsUsdcBridge.MAX_RELAYERS);
+            CsUsdcBridge.Rewards r = started(reg);
+            for (int i = 0; i < CsUsdcBridge.MAX_RELAYERS; i++) {
+                StringBuilder sb = new StringBuilder();
+                for (int j = 0; j < CsUsdcBridge.Rewards.MAX_PAYEES; j++) {
+                    sb.append(sb.length() == 0 ? "" : ",").append(Keys.wallet(91, i * 100 + j)).append(':')
+                            .append(100 - j);
+                }
+                r.acceptPayees(reg.bySlot(i).id, 0L, CsUsdcBridge.Rewards.parsePayees(sb.toString()));
+            }
+            CsUsdcBridge.Ledger l = BookTest.ledgerWith(CsUsdcBridge.MAX_HOLDERS - 500);
+            l.mintOutside(d("640000"));
+            r.addFee(d("640000"));
+            long t = System.nanoTime();
+            int used = r.closeFund(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, reg, l, P.ownerShare);
+            long ms = (System.nanoTime() - t) / 1_000_000L;
+            best = Math.min(best, ms);
+            Check.isTrue(used > 0 && used <= CsUsdcBridge.Rewards.MAX_ALLOCATIONS, "used " + used);
+            Check.isTrue(r.fundDue(), "more calls needed");
+            int calls = 1;
+            while (r.fundDue()) {
+                Check.isTrue(r.closeFund(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, reg, l, P.ownerShare) > 0, "progress");
+                calls++;
+            }
+            Check.isTrue(l.holders() <= CsUsdcBridge.MAX_HOLDERS + CsUsdcBridge.MAX_RELAYERS,
+                    "no payee beyond the holder cap: " + l.holders());
+            Check.eq("0.000000", s(r.buybackFund));
+            i5(l, r);
+            if (round == 0) {
+                System.out.println("    closeFund: " + calls + " calls for 64 relayers x 17 wallets");
+            }
+        }
+        System.out.println("    closeFund(100) at max state: " + best + " ms (best of " + rounds + ")");
+        Check.isTrue(best < 300, "closeFund(100) took " + best + " ms");
+    }
 }

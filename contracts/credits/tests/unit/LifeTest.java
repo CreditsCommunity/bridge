@@ -342,9 +342,20 @@ final class LifeTest {
         Check.isTrue(!w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|2|8000.000000|1600.000000|1|0|0"),
                 hour + 2, w.reg, later + 4 * HOUR), "an older hour with its own older nonce: ignored");
         Check.eq(-1L, w.life.blockDepositLimit);
-        w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|9|8000.000000|1600.000000|2|1|7"), hour + 4,
+        // Task 17 ruling b: a withdrawOnly view while Credits is not blocked records no block limit
+        w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|9|8000.000000|1600.000000|2|1|5"), hour + 4,
                 w.reg, later + 4 * HOUR);
+        Check.eq(-1L, w.life.blockDepositLimit);
+        w.life.block(later + 4 * HOUR, 3L);
+        Check.eq(new BigDecimal("600.000000"), w.life.userUsdcAtBlock);  // the held view at the block
+        w.life.applyVault(CsUsdcBridge.Life.parseVault("700.000000|9|8000.000000|1600.000000|2|1|7"), hour + 5,
+                w.reg, later + 5 * HOUR);
         Check.eq(7L, w.life.blockDepositLimit);                         // withdrawOnly: the block limit (H6)
+        Check.eq(new BigDecimal("700.000000"), w.life.userUsdcAtBlock);  // the vault's own block (§8.10 step 2)
+        w.life.applyVault(CsUsdcBridge.Life.parseVault("600.000000|9|8000.000000|1600.000000|2|1|8"), hour + 6,
+                w.reg, later + 6 * HOUR);
+        Check.eq(7L, w.life.blockDepositLimit);                         // recorded once
+        Check.eq(new BigDecimal("700.000000"), w.life.userUsdcAtBlock);
         Check.isTrue(w.life.vaultView.withdrawOnly, "withdrawOnly");
         Check.isTrue(w.life.vaultView.json().startsWith("{\"userUsdc\":\"600.000000\",\"nextDepositId\":9,"),
                 w.life.vaultView.json());
@@ -379,5 +390,38 @@ final class LifeTest {
         Check.isTrue(w.life.admitted("build-b2", T0), "build-b2");
         Check.eq(2, w.life.versions.size());
         Check.isTrue(!w.life.admitted("whatever", T0), "not admitted");
+    }
+
+    /**
+     * §8.10 step 5, Decision 19 (Task 17): bonds stay locked until 365 days after the block when the
+     * attested userUsdc is below 1 % of its value at the block (or zero), else until 730 days.
+     */
+    static void testEndOfLifeRule() {
+        CsUsdcBridge.Life life = new CsUsdcBridge.Life(T0);
+        life.state = CsUsdcBridge.ST_NORMAL;
+        life.vaultView = CsUsdcBridge.Life.parseVault("100000.000000|9|8000.000000|1600.000000|0|0|0");
+        life.checkEndOfLife(T0);                                // not blocked: no end-of-life rule
+        life.block(T0, 1L);
+        Check.isTrue(life.blocked, "blocked");
+        Check.eq(T0, life.blockedAt);
+        Check.eq(new BigDecimal("100000.000000"), life.userUsdcAtBlock);
+        long y1 = T0 + 365 * DAY, y2 = T0 + 730 * DAY;
+        life.vaultView.userUsdc = new BigDecimal("999.999999");  // below 1 % of 100,000
+        Check.throwsPrefix("time", () -> life.checkEndOfLife(y1 - 1));
+        life.checkEndOfLife(y1);
+        life.vaultView.userUsdc = new BigDecimal("1000.000000"); // exactly 1 %: not below
+        Check.throwsPrefix("time", () -> life.checkEndOfLife(y1));
+        Check.throwsPrefix("time", () -> life.checkEndOfLife(y2 - 1));
+        life.checkEndOfLife(y2);
+        life.vaultView.userUsdc = new BigDecimal("0.000000");
+        life.checkEndOfLife(y1);
+        // nothing at the block: only an empty vault opens at 365 days
+        CsUsdcBridge.Life empty = new CsUsdcBridge.Life(T0);
+        empty.vaultView = CsUsdcBridge.Life.parseVault("0.000000|0|8000.000000|1600.000000|0|0|0");
+        empty.block(T0, 1L);
+        empty.checkEndOfLife(y1);
+        empty.vaultView.userUsdc = new BigDecimal("0.000001");
+        Check.throwsPrefix("time", () -> empty.checkEndOfLife(y1));
+        empty.checkEndOfLife(y2);
     }
 }

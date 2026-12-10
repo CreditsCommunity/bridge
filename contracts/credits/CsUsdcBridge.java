@@ -66,7 +66,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_VOTE_APPLICATION = 24, M_ACTIVATE = 25, M_APPEAL = 26, M_PLACE_BID = 27, M_BUY = 28,
             M_CANCEL_ORDER = 29, M_CLAIM_ORDER = 30, M_PAUSE = 31, M_APPROVE_UNPAUSE = 32,
             M_BUYBACK_TICK = 33, M_CLOSE_EPOCH = 34, M_PROPOSE = 35, M_VOTE = 36, M_EXECUTE = 37,
-            M_RELEASE_EXCESS = 38;
+            M_RELEASE_EXCESS = 38, M_MIGRATE = 39;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -141,6 +141,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final long PROOF_MARGIN = 64L;          // ids ≥ nextWithdrawalId + 64 are false at once (§8.8, M2)
     static final long PROOF_BLOCK_MS = 2000L;      // proofDepth blocks counted as 2,000 ms each (Decision 11)
     static final long APPEAL_MS = 30L * 24 * 3600 * 1000;           // appeal window after a slash (D4)
+    static final long MIGRATE_DELAY_MS = 7L * DAY_MS;              // migrate opens 7 days after the proposal executed (Decision 27)
+    static final long END_OF_LIFE_MIN_MS = 365L * DAY_MS;          // bonds after a block: 12 months (§8.10 step 5, Decision 19)
+    static final long END_OF_LIFE_MAX_MS = 730L * DAY_MS;          // ... at most 24 months
     static final BigDecimal PROVER_SHARE = new BigDecimal("0.10");  // of the slashed bond, earmarked (§8.8)
     static final String BAND_DOWN = "0.05";        // initial bandDown (D11, §11); a String for tests/variants.py
     static final String BAND_UP = "0.20";          // initial bandUp (D11, §11); a String for tests/variants.py
@@ -2535,14 +2538,18 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /**
          * Records the next withdrawal and returns its id; the KEEP-th kept record compacts a bucket.
-         * from and creditsTo are canonical Credits addresses, to and fallback checked Polygon
-         * addresses (kind 0: creditsTo and fallback ""); net at most 6 decimals and below 2^63 units;
-         * hash must be hashClaim of these fields with the next id (`state` otherwise, checked last).
+         * from and creditsTo are canonical Credits addresses (creditsTo not all zero, Decision 28), to
+         * and fallback checked Polygon addresses (kind 0: creditsTo and fallback ""); net positive
+         * (`amount`), at most 6 decimals and below 2^63 units. The claim hash is never taken from the
+         * caller: it is hashClaim of the stored fields with the id (get, compact; Task 17 ruling a).
+         * Callers: burnForEvm (kind 0) and migrate (kind 1).
          */
-        long add(int kind, String from, String to, String creditsTo, String fallback, BigDecimal net, long now,
-                 byte[] hash) {
+        long add(int kind, String from, String to, String creditsTo, String fallback, BigDecimal net, long now) {
             if (next >= MAX_WITHDRAWALS) {
                 throw err("limit", "at most " + MAX_WITHDRAWALS + " withdrawals");
+            }
+            if (net == null || net.signum() <= 0) {
+                throw err("amount", "a withdrawal of nothing");
             }
             byte[] p = new byte[kind == Eip712.KIND_MIGRATION ? LEN1 : LEN0];
             p[0] = (byte) kind;
@@ -2551,20 +2558,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (int i = 0; i < 8; i++) {
                 p[O_TIME + i] = (byte) (now >>> (8 * (7 - i)));
             }
-            Eip712.b32(hash, "claim hash");
             BigInteger u = Amt.units(net);
             if (u.bitLength() > 63) {
                 throw err("amount", "too large");
             }
             Recs.putLong(p, O_AMOUNT, u.longValue());
             if (kind == Eip712.KIND_MIGRATION) {
-                put(p, O_CREDITS_TO, canonical(creditsTo));
+                byte[] ct = canonical(creditsTo);
+                if (Addr.isZero(ct)) {
+                    throw err("address", "creditsTo is all zero (Decision 28)");
+                }
+                put(p, O_CREDITS_TO, ct);
                 put(p, O_FALLBACK, Addr.evm20(fallback));
             } else if (kind != Eip712.KIND_EVM || !"".equals(creditsTo) || !"".equals(fallback)) {
                 throw err("address", "a kind-0 withdrawal has no creditsTo or fallback");
-            }
-            if (!Arrays.equals(claimHash(next, p), hash)) {
-                throw err("state", "the claim hash is not hashClaim of the record");
             }
             recent.add(p);
             long id = next++;
@@ -5848,7 +5855,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
                 case K_MIGRATION: {
                     VaultView vv = w.life.vaultView;
-                    if (!w.life.blocked || vv == null || !vv.withdrawOnly) {
+                    // §8.10 step 6: only after steps 1-3: blocked, and the vault's withdrawOnly attested
+                    // while blocked (blockDepositLimit recorded) and still shown
+                    if (!w.life.blocked || vv == null || !vv.withdrawOnly || w.life.blockDepositLimit < 0) {
                         throw err("state", "a migration needs the block and the vault in withdrawOnly (Decision 27)");
                     }
                     if (w.life.migrationAt > 0L) {
@@ -6002,14 +6011,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /**
          * The record a new one evicts (fix round 1): the oldest failed, else the oldest expired, else the
          * oldest executed one that is not the latest executed vault action of its kind (getApproved
-         * keeps that one); null when none.
+         * keeps that one); null when none. "Latest" is the highest seq, the last executed (Task 17
+         * ruling c): a younger proposal may execute before an older one.
          */
         Long victim(long now) {
-            long[] latest = new long[KINDS.length];
-            Arrays.fill(latest, -1L);
+            long[] latestSeq = new long[KINDS.length];
             for (byte[] e : props.values()) {
                 if (Recs.getLong(e, EXECUTED) > 0L && vaultKind(e[KIND])) {
-                    latest[e[KIND]] = Math.max(latest[e[KIND]], Recs.getLong(e, ID));
+                    latestSeq[e[KIND]] = Math.max(latestSeq[e[KIND]], Recs.getLong(e, SEQ));
                 }
             }
             Long expired = null;
@@ -6024,7 +6033,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
                 if (p.executedAt == 0L) {
                     expired = expired == null ? en.getKey() : expired;
-                } else if (executed == null && !(vaultKind(p.kindCode) && latest[p.kindCode] == p.id)) {
+                } else if (executed == null
+                        && !(vaultKind(p.kindCode) && latestSeq[p.kindCode] == Recs.getLong(en.getValue(), SEQ))) {
                     executed = en.getKey();
                 }
             }
@@ -6190,9 +6200,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return;
                 }
                 case K_BLOCK:
-                    w.life.blocked = true;
-                    w.life.blockedAt = now;
-                    w.life.blockProposalId = p.id;
+                    w.life.block(now, p.id);
                     return;
                 case K_MIGRATION:
                     w.life.migrationProposalId = p.id;
@@ -7607,6 +7615,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         final TreeMap<Long, byte[]> pending = new TreeMap<>(); // slot -> PE head ‖ n × PAYEE (≤ 64)
         final TreeMap<Long, byte[]> departed = new TreeMap<>(); // relayer id -> entry (≤ MAX_DEPARTED)
         byte[] owed = Recs.EMPTY;               // OWED records by wallet key
+        boolean fundClosed;                     // the blocked fund distribution has started (once, §8.10 step 4)
+        long fundMask;                          // slots whose csUSDC share of that distribution is unpaid
+        long fundShare;                         // that share, csUSDC units
         transient long touched;                 // slots whose participation flag the last roll changed
         transient boolean more;                 // the last close stopped on its credit budget
         private transient int displaceable;     // close call: claims below 0.001 a new entry may displace
@@ -8300,6 +8311,111 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return i < 0 ? Amt.ZERO : Ledger.amount(Recs.getLong(owed, i * OWED + 32));
         }
 
+        // ---- end of life: the remaining fund (§8.10 step 4; Task 17) -----------------------------
+
+        /** The blocked fund distribution has work: started and unfinished, or not started with a fund. */
+        boolean fundDue() {
+            return fundMask != 0L || (!fundClosed && buybackFund.signum() > 0);
+        }
+
+        /**
+         * After the block, closeEpoch credits the remaining buybackFund once, in csUSDC, with the same
+         * split as the CS shares: the first call freezes it into equal shares of the relayers Active
+         * then (floor6(fund / n); the rounding to the csUSDC dust) and every later call pays whole
+         * relayers within budget credits: ownerShare (rounded down) and the payees' rounding to
+         * csReturn, the rest to the relayer's payees pro rata (its accepted list, else the list kept by
+         * its pending share, else none: all to csReturn), summed per wallet and credited to balances
+         * (Ledger.settle: supply unchanged, I5). A payee without a balance entry while the ledger is
+         * at MAX_HOLDERS gets nothing: its part joins csReturn's. A slot emptied since the freeze pays
+         * its share to the csUSDC dust. Fees that arrive after the freeze stay in the fund. With no
+         * Active relayer nothing is frozen (a later close tries again). Returns the credits made;
+         * never throws.
+         */
+        int closeFund(int budget, Registry reg, Ledger ledger, BigDecimal ownerShare) {
+            if (!fundClosed) {
+                long mask = 0L;
+                for (Relayer r : reg.relayers.values()) {
+                    if (r.slot >= 0 && r.status == RS_ACTIVE) {
+                        mask |= 1L << r.slot;
+                    }
+                }
+                if (mask == 0L && buybackFund.signum() > 0) {
+                    return 0;
+                }
+                fundClosed = true;
+                int n = Long.bitCount(mask);
+                if (n == 0) {
+                    return 0;
+                }
+                BigDecimal share = buybackFund.divide(BigDecimal.valueOf(n), 6, RoundingMode.DOWN);
+                BigDecimal rest = buybackFund.subtract(share.multiply(BigDecimal.valueOf(n)));
+                ledger.dust = ledger.dust.add(rest);
+                buybackFund = buybackFund.subtract(rest);
+                fundShare = Ledger.units(share);
+                fundMask = share.signum() > 0 ? mask : 0L;
+            }
+            Relayer[] bySlot = reg.slotTable();
+            BigDecimal share = Ledger.amount(fundShare);
+            int used = 0;
+            while (fundMask != 0L) {
+                int slot = Long.numberOfTrailingZeros(fundMask);
+                Relayer r = bySlot[slot];
+                if (r == null) {
+                    ledger.dust = ledger.dust.add(share);
+                } else {
+                    TreeMap<String, BigDecimal> pay = fundParts(r, share, ledger, ownerShare);
+                    if (pay.size() > budget - used) {
+                        break;
+                    }
+                    for (Map.Entry<String, BigDecimal> en : pay.entrySet()) {
+                        ledger.settle(en.getKey(), en.getValue());
+                    }
+                    used += pay.size();
+                }
+                buybackFund = buybackFund.subtract(share);
+                fundMask &= ~(1L << slot);
+            }
+            return used;
+        }
+
+        /** The csUSDC parts of r's fund share by wallet (zero parts left out); see closeFund. */
+        private TreeMap<String, BigDecimal> fundParts(Relayer r, BigDecimal share, Ledger ledger, BigDecimal os) {
+            byte[] a = lists.get(r.id);
+            int off = 8;
+            if (a == null) {
+                byte[] e = pending.get((long) r.slot);
+                if (e != null && Recs.getLong(e, 56) == r.id) {
+                    a = e;
+                    off = PE;
+                }
+            }
+            int m = a == null ? 0 : (a.length - off) / PAYEE;
+            BigDecimal[] parts = split(share, a, off, m, os);
+            TreeMap<String, BigDecimal> pay = new TreeMap<>();
+            int fresh = 0;
+            for (int j = 1; j < parts.length; j++) {
+                byte[] k = Recs.slice(a, off + (j - 1) * PAYEE, 32);
+                if (parts[j].signum() == 0) {
+                    continue;
+                }
+                if (!ledger.hasEntry(k)) {
+                    if (ledger.holders() + fresh >= MAX_HOLDERS) {
+                        parts[0] = parts[0].add(parts[j]);   // no new holder beyond the cap
+                        continue;
+                    }
+                    fresh++;
+                }
+                String w = Base58.encode(k);
+                BigDecimal prev = pay.get(w);
+                pay.put(w, prev == null ? parts[j] : prev.add(parts[j]));
+            }
+            if (parts[0].signum() > 0) {
+                BigDecimal prev = pay.get(r.csReturn);
+                pay.put(r.csReturn, prev == null ? parts[0] : prev.add(parts[0]));
+            }
+            return pay;
+        }
+
         // ---- getters ---------------------------------------------------------------------------
 
         /** getEpoch (see the README). */
@@ -8775,9 +8891,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         Link link;                  // set once by the link attestation (§5.14 step 5); null until then
         VaultView vaultView;        // last attested vault values (§5.1, F13); null until linked
         BigDecimal conservativePrice;   // csUSDC per CS, from the link (F9); governance changes it (Task 16)
-        long blockDepositLimit = -1L;   // blockedDepositId of a vault view with withdrawOnly (H6); -1 = none
+        long blockDepositLimit = -1L;   // blockedDepositId of the first withdrawOnly view while blocked (H6); -1 = none
         boolean blocked;            // permanent block (§8.10 step 1), set by an executed block proposal (Task 16)
         long blockedAt;
+        BigDecimal userUsdcAtBlock; // the attested userUsdc at the block (end of life, Decision 19); null before
         String migrationCredits;    // the executed migration proposal (§8.10 step 6, Decision 27): new contract,
         String migrationVault;      // new vault (the vault's Migration target) and the execution time
         long migrationAt;           // (0 = none); migrate opens at migrationAt + 7 days (Task 17)
@@ -8789,6 +8906,38 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         Life(long deployedAt) {
             this.deployedAt = deployedAt;
             this.lastTime = deployedAt;
+        }
+
+        /**
+         * The executed block proposal (§8.10 step 1): blocked at once; userUsdcAtBlock = the held
+         * vault view's userUsdc (zero without a view). The first withdrawOnly view accepted later (the
+         * vault's own block, step 2) replaces it (applyVault).
+         */
+        void block(long now, long proposalId) {
+            blocked = true;
+            blockedAt = now;
+            blockProposalId = proposalId;
+            userUsdcAtBlock = vaultView == null ? Amt.ZERO : vaultView.userUsdc;
+        }
+
+        /**
+         * End of life (§8.10 step 5, Decision 19), while blocked: a bond is released only from
+         * blockedAt + 365 days when the attested userUsdc (= totalSupply + unpaid withdrawals) is
+         * below 1 % of its value at the block or zero, and from blockedAt + 730 days in any case
+         * (`time` before). Not blocked: no rule.
+         */
+        void checkEndOfLife(long now) {
+            if (!blocked || now >= blockedAt + END_OF_LIFE_MAX_MS) {
+                return;
+            }
+            BigDecimal u = vaultView == null ? Amt.ZERO : vaultView.userUsdc;
+            BigDecimal at = userUsdcAtBlock == null ? Amt.ZERO : userUsdcAtBlock;
+            boolean low = u.signum() == 0 || u.multiply(BigDecimal.valueOf(100)).compareTo(at) < 0;
+            if (now < blockedAt + END_OF_LIFE_MIN_MS || !low) {
+                throw err("time", "end of life: bonds from " + (blockedAt + END_OF_LIFE_MIN_MS)
+                        + " with userUsdc below 1 % of " + at.toPlainString() + ", else from "
+                        + (blockedAt + END_OF_LIFE_MAX_MS));
+            }
         }
 
         /** now = max(block time, last seen time); records it. */
@@ -9058,8 +9207,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * An accepted vault view of hour `period` (§5.8, F13): applied only when newer than the
          * current one (a late acceptance of an older hour changes nothing; returns false). The
          * relayers that left a set the vault has applied (exitNonce ≤ signerNonce) get
-         * removedFromVaultAt = now once (C2); withdrawOnly records blockedDepositId as the block
-         * limit (H6). Values not attested again stay as they are: the cap and daily cap of the
+         * removedFromVaultAt = now once (C2); the first withdrawOnly view accepted while blocked
+         * records blockedDepositId as the block limit (H6) and its userUsdc as the value at the block
+         * (Decision 19); a withdrawOnly view before the Credits block records nothing (Task 17 ruling b). Values not attested again stay as they are: the cap and daily cap of the
          * link (or of the last view) hold while attestations are stale.
          */
         boolean applyVault(VaultView v, long period, Registry reg, long now) {
@@ -9078,8 +9228,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     r.removedFromVaultAt = now;
                 }
             }
-            if (v.withdrawOnly && blockDepositLimit < 0) {
-                blockDepositLimit = v.blockedDepositId;
+            if (v.withdrawOnly && blocked && blockDepositLimit < 0) {
+                blockDepositLimit = v.blockedDepositId;     // ruling b: only after the Credits block
+                userUsdcAtBlock = v.userUsdc;               // the value at the vault's own block (§8.10 step 2)
             }
             return true;
         }
@@ -9240,6 +9391,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 case M_RELEASE_EXCESS:          // §5.4 releaseExcessBond: not paused (D21)
                     return C_NORMAL | C_BLOCKED | C_MIGRATION;
+                case M_MIGRATE:                 // §5.12: Blocked + migration only (— in Normal and Blocked); not paused
+                    return C_MIGRATION;
                 case M_PAUSE:                   // §5.12: pause, approveUnpause in Normal, paused, blocked
                 case M_APPROVE_UNPAUSE:
                 case M_PROVE_FALSE:             // every state once the link is set (C1): no vault before
@@ -9268,15 +9421,32 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
 
+        /**
+         * The column of §5.12 the conditions are in: Bootstrap, AwaitingVault, Normal, Blocked or
+         * Blocked + migration (the pause is a modifier of the last three).
+         */
+        static int column(int c) {
+            if ((c & (C_BOOTSTRAP | C_AWAITING)) != 0) {
+                return c & (C_BOOTSTRAP | C_AWAITING);
+            }
+            return (c & C_MIGRATION) != 0 ? C_MIGRATION : (c & C_BLOCKED) != 0 ? C_BLOCKED : C_NORMAL;
+        }
+
+        /**
+         * Refuses a method closed in the current state (§5.12; GateTest compares every cell with the
+         * spec text): `state` when its column is closed and it is not a Normal method closed by the
+         * block (a lifecycle state, or "—"), `blocked` for a Normal method closed by the block, then
+         * `paused` for a method closed by the pause or the full pause.
+         */
         static void check(int method, Life life, PauseState pause, long now) {
             int row = row(method);
             int c = conditions(life, pause, now);
-            int state = c & (C_BOOTSTRAP | C_AWAITING | C_NORMAL);
-            if ((row & state) == 0) {
+            int col = column(c);
+            if ((row & col) == 0) {
+                if ((col & (C_BLOCKED | C_MIGRATION)) != 0 && (row & C_NORMAL) != 0) {
+                    throw err("blocked", "not open while blocked");
+                }
                 throw err("state", "not open in this state");
-            }
-            if ((c & C_BLOCKED) != 0 && (row & C_BLOCKED) == 0) {
-                throw err("blocked", "not open while blocked");
             }
             if ((c & C_PAUSED) != 0 && (row & C_PAUSED) == 0) {
                 throw err("paused", "not open while paused");
@@ -9972,13 +10142,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * above maxCsPrice (0 = none), for conversionBudget(net) including the swap fee; the CS go to
      * csClaimable[to]. A mint never fails (§5.7.1): when `to` cannot get a claim slot (full table,
      * no entry, nothing undeliverable to displace) the conversion is skipped and the whole net is
-     * minted to `to`, as with an empty book. The ask makers are paid with Ledger.mint (exempt from
+     * minted to `to`, as with an empty book; so it is while blocked (no fills, §8.10 step 1; mints
+     * continue until blockDepositLimit, I13). The ask makers are paid with Ledger.mint (exempt from
      * the holder rule; their holder slots are reserved by the book anyway).
      */
     private void mintFor(MintData d, long now) {
         BigDecimal fee = params.bridgeFee.min(d.amount);
         BigDecimal net = d.amount.subtract(fee);
-        TakeResult r = csBook.canCredit(d.to) ? band.convert(book, params, d.to, net, d.maxCsPrice) : new TakeResult();
+        // no fills while blocked (§8.10 step 1): the whole net is minted, as with an empty book
+        TakeResult r = !life.blocked && csBook.canCredit(d.to) ? band.convert(book, params, d.to, net, d.maxCsPrice)
+                : new TakeResult();
         BigDecimal toFund = fee.add(r.fee);
         if (toFund.signum() > 0) {
             ledger.mintOutside(toFund);
@@ -10007,14 +10180,53 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (b.compareTo(a) < 0) {
             throw err("amount", "balance " + b.toPlainString() + " below " + a.toPlainString());
         }
-        long id = withdrawals.next();
-        byte[] hash = Eip712.hashClaim(id, Eip712.KIND_EVM, evmAddress, net, null, null);
         if (params.bridgeFee.signum() > 0) {
             ledger.debit(initiator, params.bridgeFee);
             rewards.addFee(params.bridgeFee);
         }
         ledger.burn(initiator, net);
-        return withdrawals.add(Eip712.KIND_EVM, initiator, evmAddress, "", "", net, now, hash);
+        return withdrawals.add(Eip712.KIND_EVM, initiator, evmAddress, "", "", net, now);
+    }
+
+    /**
+     * migrate(amount, newCreditsAddress, fallbackEvmAddress) (§5.4, §8.10 step 6; Decisions 27, 28):
+     * Blocked + migration only, not paused (Gate). Opens at the migration proposal's executedAt +
+     * 7 days (`time`). As burnForEvm with kind 1 and no bridge fee: amount ≥ minWithdrawal and ≤
+     * vaultView.dailyCap (`amount`, `cap`), the whole amount burnt and recorded as a kind-1
+     * withdrawal to the registered new vault, creditsTo = newCreditsAddress (a Credits address, not
+     * all zero, not this contract), fallback = the user's Polygon address (valid, not zero, not the
+     * vault, not the USDC token, not the new vault: `address`). The contract does not enforce the
+     * vault's migrationTime(): relayers and the claim page hold kind-1 claims until it (Decision 27).
+     * Returns the withdrawal id.
+     */
+    public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress) {
+        long now = begin(M_MIGRATE);
+        if (now < life.migrationAt + MIGRATE_DELAY_MS) {
+            throw err("time", "migrate opens at " + (life.migrationAt + MIGRATE_DELAY_MS));
+        }
+        byte[] ct = Addr.credits(newCreditsAddress);
+        if (Addr.isZero(ct) || newCreditsAddress.equals(contractAddress)) {
+            throw err("address", "the new Credits address is neither all zero nor this contract");
+        }
+        Addr.key(newCreditsAddress);                    // canonical base58
+        String fb = Addr.evm(fallbackEvmAddress);
+        if (fb.equals(life.link.vault) || fb.equals(USDC_TOKEN) || fb.equals(life.migrationVault)) {
+            throw err("address", "the fallback is the user's own Polygon address: not the vault, the USDC token "
+                    + "or the new vault");
+        }
+        BigDecimal a = Amt.usdc(amount);
+        if (a.compareTo(params.minWithdrawal) < 0) {
+            throw err("amount", "below the minimum withdrawal " + params.minWithdrawal.toPlainString());
+        }
+        if (a.compareTo(life.vaultView.dailyCap) > 0) {
+            throw err("cap", "above the daily cap " + life.vaultView.dailyCap.toPlainString() + ": split it");
+        }
+        BigDecimal b = ledger.balance(initiator);
+        if (b.compareTo(a) < 0) {
+            throw err("amount", "balance " + b.toPlainString() + " below " + a.toPlainString());
+        }
+        ledger.burn(initiator, a);
+        return withdrawals.add(Eip712.KIND_MIGRATION, initiator, life.migrationVault, newCreditsAddress, fb, a, now);
     }
 
     // ---- Relayers (§5.4) -------------------------------------------------------------------------
@@ -10736,7 +10948,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * (never a signer on a vault). The bond goes to csClaimable[csReturn] (D15) and the record is
      * compacted (Exited, or Rejected). Exiting from Normal (C2): the vault view shows a signer set
      * with nonce ≥ exitNonce (`state` before), now ≥ exitAt + 30 days + the pauses it started and
-     * now ≥ removedFromVaultAt + 30 days (`time`). The blocked end-of-life rule comes with Task 17.
+     * now ≥ removedFromVaultAt + 30 days (`time`); while blocked also the end-of-life rule (§8.10
+     * step 5, Decision 19: from blockedAt + 365 days when the attested userUsdc is below 1 % of its
+     * value at the block, else from blockedAt + 730 days; `time`). A Rejected applicant or a founder
+     * that left in AwaitingVault was never a signer on the vault: no end-of-life rule.
      */
     public void withdrawBond() {
         long now = begin(M_WITHDRAW_BOND);
@@ -10751,6 +10966,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         } else if (r.status == RS_EXITING) {
             Status.checkExitRelease(r, life.vaultView, now);
+            life.checkEndOfLife(now);               // §8.10 step 5: while blocked, bonds stay for the end of life
         } else {
             throw err("state", "status " + Relayer.STATUS[r.status] + ": no bond to withdraw now");
         }
@@ -11034,14 +11250,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /**
      * closeEpoch() (§5.4, anyone; Normal, also paused or blocked): allocates the CS bought in the
      * ended epoch (§8.4 steps 5 and 7), at most 100 credits per call, after retrying the owed parts of
-     * rewards no claim slot could take. Returns "more" when the credit budget ran out before every
+     * rewards no claim slot could take; while blocked and not paused, then the remaining buybackFund
+     * once, in csUSDC (§8.10 step 4, Rewards.closeFund), within the same 100 credits. Returns "more" when the credit budget ran out before every
      * pending share was visited (call again; Decision 26), else "done" (shares that did not fit
      * the claim and owed tables stay pending for a later call). Never fails for a full claim table.
      */
     public String closeEpoch() {
         begin(M_CLOSE_EPOCH);
-        rewards.close(Rewards.MAX_ALLOCATIONS, csBook);
-        return rewards.more ? "more" : "done";
+        int used = rewards.close(Rewards.MAX_ALLOCATIONS, csBook);
+        boolean fund = life.blocked && !pause.on;   // §5.12: while paused only the allocation of what was bought
+        if (fund && !rewards.more) {                // §8.10 step 4: the remaining fund, once, in csUSDC
+            rewards.closeFund(Rewards.MAX_ALLOCATIONS - used, registry, ledger, params.ownerShare);
+        }
+        return rewards.more || (fund && rewards.fundMask != 0L) ? "more" : "done";
+    }
+
+    /**
+     * A close has work: CS shares (closePending) or, while blocked and not paused, the remaining
+     * fund with someone to pay (started, or a fund and an Active relayer).
+     */
+    private boolean closeDue() {
+        return rewards.closePending() || (life.blocked && !pause.on && (rewards.fundMask != 0L
+                || (rewards.fundDue() && registry.activeCount() > 0)));
     }
 
     /** The epoch, the fund, the slot, the pending and departed shares, the owed amounts and the payee lists (README); stored values. */
@@ -11141,7 +11371,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 .put("proofDepth", Proof.depthBlocks(params.creditsConfirmations))
                 .put("signerNonce", registry.currentNonce()).put("lastSlot", rewards.lastSlot)
                 .put("epochIndex", rewards.epochIndex).put("epochStart", rewards.epochStart)
-                .put("epochCloseDue", rewards.closePending()
+                .put("epochCloseDue", closeDue()
                         || (rewards.epochStart != 0L && now >= rewards.epochStart + Rewards.EPOCH_MS))
                 .raw("link", life.link == null ? "null" : life.link.json())
                 .raw("vaultView", life.vaultView == null ? "null" : life.vaultView.json()).end();

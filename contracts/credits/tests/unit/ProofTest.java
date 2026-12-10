@@ -37,7 +37,7 @@ final class ProofTest {
     }
 
     static void add(CsUsdcBridge.Withdrawals w, long id) {
-        w.add(0, wallet(1), BOB, "", "", new BigDecimal("1.000000"), T0 + id, leaf(id));
+        w.add(0, wallet(1), BOB, "", "", new BigDecimal("1.000000"), T0 + id);
     }
 
     static CsUsdcBridge.Withdrawals filled(long n) {
@@ -392,8 +392,7 @@ final class ProofTest {
         String vault2 = "0x" + "22".repeat(20);
         BigDecimal a = new BigDecimal("900.000000");
         for (long i = 0; i < 2 * BUCKET; i++) {
-            w.add(1, wallet(1), vault2, wallet(3), BOB, a, T0 + i, CsUsdcBridge.Eip712.hashClaim(i, 1, vault2, a,
-                    CsUsdcBridge.Addr.credits(wallet(3)), BOB));
+            w.add(1, wallet(1), vault2, wallet(3), BOB, a, T0 + i);
         }
         long late = T0 + 100 * DAY;
         long recent = BUCKET + 3;

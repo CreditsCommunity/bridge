@@ -167,6 +167,8 @@ final class GovTest {
         e.life.blocked = true;
         Check.throwsPrefix("state", () -> propose(e, "migration", newCredits, newVault, T0));
         e.life.vaultView.withdrawOnly = true;
+        Check.throwsPrefix("state", () -> propose(e, "migration", newCredits, newVault, T0));     // not attested while blocked
+        e.life.blockDepositLimit = 0L;
         Check.throwsPrefix("address", () -> propose(e, "migration", newCredits, CsUsdcBridge.USDC_TOKEN, T0));
         Check.throwsPrefix("address", () -> propose(e, "migration", CsUsdcBridge.Base58.encode(new byte[32]), newVault, T0));
         long id = propose(e, "migration", newCredits, newVault, T0);
@@ -501,6 +503,7 @@ final class GovTest {
         e.gov.execute(b, T0 + 1, e.w);
         e.gov.execute(cap1, T0 + 21 * DAY, e.w);
         e.life.vaultView.withdrawOnly = true;
+        e.life.blockDepositLimit = 0L;
         long m = propose(e, "migration", RegistryTest.node(900), "0x" + "22".repeat(20), T0 + 21 * DAY);
         votes(e, m, 4, T0 + 21 * DAY);
         e.life.vaultView.cap = new BigDecimal("12000.000000");      // the vault applied the first cap
@@ -564,6 +567,7 @@ final class GovTest {
         Env e = env(7);
         e.life.blocked = true;
         e.life.vaultView.withdrawOnly = true;
+        e.life.blockDepositLimit = 0L;
         Check.throwsPrefix("address", () -> propose(e, "migration", SELF, "0x" + "22".repeat(20), T0));
     }
 
@@ -587,5 +591,28 @@ final class GovTest {
                 CsUsdcBridge.Gov.parseReservePayees(pl[last].substring(12)), bytes(pl[last]), e.w));
         e.gov.lazy(T0 + 14 * DAY, e.w);                      // all failed: closed, their lists no longer count
         Check.isTrue(e.gov.listsOpen(T0 + 14 * DAY) == 0, "closed lists do not count");
+    }
+
+    /**
+     * Task 16 minor (Task 17 ruling c): the latest vault action of a kind is the one executed last
+     * (highest seq), not the highest id: a younger proposal executed first is the one evicted.
+     */
+    static void testVictimLatestBySeq() {
+        Env e = env(7);
+        String[] ok = {"10000000000000000", "50000000000000000000", "500000000000000000", "500000000000",
+            "2500000000000000000"};
+        long older = propose(e, "gasParams", "", String.join("|", ok), T0);
+        ok[0] = "20000000000000000";
+        long younger = propose(e, "gasParams", "", String.join("|", ok), T0 + DAY);
+        votes(e, older, 4, T0 + DAY);
+        votes(e, younger, 4, T0 + DAY);
+        e.gov.execute(younger, T0 + 22 * DAY, e.w);         // seq 1
+        e.gov.execute(older, T0 + 23 * DAY, e.w);           // seq 2: the latest gasParams approval
+        long now = T0 + 23 * DAY + 1;
+        Check.eq((Long) younger, e.gov.victim(now));
+        String a = e.gov.approvedJson(e.life);
+        Check.isTrue(a.contains("\"proposalId\":" + older + ",\"kind\":\"gasParams\",\"seq\":2"), a);
+        e.gov.props.remove(younger);
+        Check.isTrue(e.gov.victim(now) == null, "the latest (seq 2) gasParams approval is never evicted");
     }
 }

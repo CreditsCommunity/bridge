@@ -443,8 +443,11 @@ final class RewardsTest {
         }
     }
 
-    /** Fix round 2 (N3): an amount below 0.001 CS never becomes a claim: it stays owed. */
-    static void testSubMinimumStaysOwed() {
+    /**
+     * Fix round 3: no amount below 0.001 CS is paid nor owed: a small csReturn part joins the first
+     * payee's, a small payee part the csReturn's; a whole share below 0.001 waits for more.
+     */
+    static void testSubMinimumMerged() {
         CsUsdcBridge.Registry reg = world(1);
         CsUsdcBridge.Rewards r = started(reg);
         fullParticipation(r, reg.activeMask());
@@ -453,12 +456,134 @@ final class RewardsTest {
         r.csBought = d("0.001500");
         r.roll(T0 + EPOCH, reg);
         CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        Check.eq(1, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));
+        Check.eq("0.001500", s(claim(cs, payee)));              // 0.0012 + csReturn's 0.0003
+        Check.eq(0, r.owedCount());
+        // a whole share below 0.001 waits in its pending entry and grows with later shares
+        fullParticipation(r, reg.activeMask());
+        r.csBought = d("0.000600");
+        r.roll(T0 + 2 * EPOCH, reg);
+        Check.eq(0, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));
+        Check.eq("0.000600", s(r.pendingOf(0L)));
+        fullParticipation(r, reg.activeMask());
+        r.csBought = d("0.000600");
+        r.roll(T0 + 3 * EPOCH, reg);
+        Check.eq(1, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));     // 0.0012: its epoch-1 list
+        Check.eq("0.000000", s(r.csHeld()));
+    }
+
+    /**
+     * Fix round 3, the reproduced case: owed and claim tables full, list {A:1000, B:1}, share 1 CS:
+     * B's part (below 0.001) joins csReturn's, so the share is paid (it stayed pending for ever).
+     */
+    static void testSmallPayeePartNeedsNoOwedEntry() {
+        CsUsdcBridge.Registry reg = world(1);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        String a = Keys.wallet(43, 0), b = Keys.wallet(43, 1);
+        r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(a + ":1000," + b + ":1"));
+        seedOwed(r, 84, CsUsdcBridge.Rewards.MAX_OWED);
+        r.csBought = d("1.000000");
+        r.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        cs.credit(ret(0), d("1"));
+        cs.credit(a, d("1"));
+        for (int i = 0; cs.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            cs.credit(Keys.wallet(60, i), d("1"));
+        }
         Check.eq(2, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));
-        Check.eq("0.001200", s(claim(cs, payee)));
-        Check.eq("0", claim(cs, ret(0)).stripTrailingZeros().toPlainString());
-        Check.eq("0.000300", s(r.owedOf(ret(0))));
-        Check.eq(0, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));   // still below 0.001: stays owed
-        Check.eq("0.000300", s(r.csHeld()));
+        Check.isTrue(!r.closePending(), "paid");
+        Check.eq("1.799200", s(claim(cs, a)));                  // 1 + 0.8 × 1000/1001
+        Check.eq("1.200800", s(claim(cs, ret(0))));             // 1 + 0.2 + rounding + B's 0.000799
+        Check.eq("0", claim(cs, b).stripTrailingZeros().toPlainString());
+    }
+
+    /** Fix round 3: a wallet credited while it has an owed entry gets the owed amount too. */
+    static void testOwedMergedIntoCredit() {
+        CsUsdcBridge.Registry reg = world(1);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        seedOwed(r, 85, 1);
+        String w = Keys.wallet(85, 0);
+        r.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(w + ":1"));
+        r.csBought = d("5.000000");
+        r.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        cs.credit(w, d("2"));                                   // w has a claim: the retry pays it anyway
+        r.owed = r.owed.clone();
+        Check.eq(1, r.owedCount());
+        Check.eq(3, r.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs));     // 1 retry + 2 wallets
+        Check.eq("7.000000", s(claim(cs, w)));                  // 2 + owed 1 + 4
+        // full claim table: w's part joins its owed entry (no second entry), paid in one credit later
+        CsUsdcBridge.Rewards q = started(reg);
+        fullParticipation(q, reg.activeMask());
+        seedOwed(q, 85, 1);
+        q.acceptPayees(0L, 0L, CsUsdcBridge.Rewards.parsePayees(w + ":1"));
+        q.csBought = d("5.000000");
+        q.roll(T0 + EPOCH, reg);
+        CsUsdcBridge.CsBook cs2 = new CsUsdcBridge.CsBook();
+        cs2.credit(ret(0), d("1"));
+        for (int i = 0; cs2.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            cs2.credit(Keys.wallet(60, i), d("1"));
+        }
+        Check.eq(2, q.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs2));
+        Check.eq(1, q.owedCount());
+        Check.eq("5.000000", s(q.owedOf(w)));                   // owed 1 + 4
+        cs2.takeForDelivery(Keys.wallet(60, 0));
+        Check.eq(1, q.close(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, cs2));
+        Check.eq("5.000000", s(claim(cs2, w)));
+        Check.eq(0, q.owedCount());
+    }
+
+    /**
+     * Fix round 3: pending entries are kept per slot, so every eligible relayer always has room;
+     * when a slot is reused the previous holder's entry is paid at once or moved to departed
+     * (at most MAX_DEPARTED: beyond, releaseSlot refuses until a close pays one); a departed share
+     * below 0.001 goes to the CS dust.
+     */
+    static void testSlotReuseKeepsPendingShares() {
+        int n = CsUsdcBridge.MAX_RELAYERS;
+        CsUsdcBridge.Registry reg = world(n);
+        CsUsdcBridge.Rewards r = started(reg);
+        fullParticipation(r, reg.activeMask());
+        r.csBought = d("64.000000");
+        r.roll(T0 + EPOCH, reg);
+        fullParticipation(r, reg.activeMask());
+        r.csBought = d("128.000000");
+        r.roll(T0 + 2 * EPOCH, reg);                            // no close in between: no crowd-out
+        for (int i = 0; i < n; i++) {
+            Check.eq("3.000000", s(r.pendingOf(reg.bySlot(i).id)));
+        }
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        Check.isTrue(r.releaseSlot(0, cs), "paid at once");
+        Check.eq("3.000000", s(claim(cs, ret(0))));
+        for (int i = 0; cs.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            cs.credit(Keys.wallet(60, i), d("1"));
+        }
+        seedOwed(r, 86, CsUsdcBridge.Rewards.MAX_OWED);
+        for (int s = 1; s <= CsUsdcBridge.Rewards.MAX_DEPARTED; s++) {
+            Check.isTrue(r.releaseSlot(s, cs), "moved to departed");
+        }
+        Check.eq(CsUsdcBridge.Rewards.MAX_DEPARTED, r.departed.size());
+        Check.isTrue(!r.releaseSlot(CsUsdcBridge.Rewards.MAX_DEPARTED + 1, cs), "departed full: refused");
+        Check.eq("3.000000", s(r.pendingOf(reg.bySlot(1).id)));   // still owed to relayer 1
+        for (int i = 0; i < 300; i++) {
+            cs.takeForDelivery(Keys.wallet(60, i));
+        }
+        closeAll(r, cs);
+        Check.eq(0, r.departed.size());
+        Check.eq("3.000000", s(claim(cs, ret(1))));
+        Check.isTrue(r.releaseSlot(CsUsdcBridge.Rewards.MAX_DEPARTED + 1, cs), "room again");
+        // a departed share below 0.001: to the CS dust
+        CsUsdcBridge.Registry one = world(2);
+        CsUsdcBridge.Rewards q = started(one);
+        fullParticipation(q, one.activeMask());
+        q.csBought = d("0.001000");
+        q.roll(T0 + EPOCH, one);
+        CsUsdcBridge.CsBook cs3 = new CsUsdcBridge.CsBook();
+        Check.isTrue(q.releaseSlot(0, cs3), "released");
+        Check.eq("0.000500", s(cs3.dust));
+        Check.eq("0.000500", s(q.csHeld()));
     }
 
     /** Fix round 2: CsBook.credit with an exclusion set never displaces an excluded wallet's claim. */

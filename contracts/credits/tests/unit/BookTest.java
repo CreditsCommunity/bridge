@@ -525,4 +525,34 @@ final class BookTest {
         CsUsdcBridge.TakeResult u = b.takeAsks(ALICE, d("1"), null, d("0.0000005"), d("0.0100004"), FEE, 50);
         Check.eq(1, u.fills.size());
     }
+
+    /**
+     * Task 15 fix round 3: an evicted ask whose remainder is below 1 CS and whose owner holds no
+     * claim is emitted (or dusted) by the outer method, so a full claim table no longer blocks
+     * the eviction; a larger remainder still needs a claim slot.
+     */
+    static void testSmallEvictedAskNeedsNoClaimSlot() {
+        CsUsdcBridge.Book b = new CsUsdcBridge.Book();
+        CsUsdcBridge.CsBook claims = new CsUsdcBridge.CsBook();
+        for (int i = 0; i < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            claims.credit(Keys.wallet(60, i), d("1"));
+        }
+        String small = Keys.wallet(21, 0);
+        b.placeAsk(small, d("10"), d("0.03"), T0);              // the worst ask, bought down to 0.5 CS
+        Check.eq("9.500000", s(b.takeAsks(ALICE, d("0.285"), null, ZERO, null, ZERO, 50).cs));
+        for (int i = 1; i < CsUsdcBridge.MAX_SIDE_ORDERS; i++) {
+            b.placeAsk(Keys.wallet(22, i), d("10"), d("0.02"), T0 + i);
+        }
+        CsUsdcBridge.Book.Placed p = b.ask(CAROL, d("10"), d("0.02"), T0 + 5000, claims);
+        Check.eq(small, p.evicted.owner);
+        Check.eq("0.500000", s(p.evicted.remaining));
+        // a worst ask with 2 CS of an owner without a claim still needs a slot
+        CsUsdcBridge.Book c = new CsUsdcBridge.Book();
+        c.placeAsk(small, d("10"), d("0.03"), T0);
+        Check.eq("8.000000", s(c.takeAsks(ALICE, d("0.24"), null, ZERO, null, ZERO, 50).cs));
+        for (int i = 1; i < CsUsdcBridge.MAX_SIDE_ORDERS; i++) {
+            c.placeAsk(Keys.wallet(22, i), d("10"), d("0.02"), T0 + i);
+        }
+        Check.throwsPrefix("limit", () -> c.ask(CAROL, d("10"), d("0.02"), T0 + 5000, claims));
+    }
 }

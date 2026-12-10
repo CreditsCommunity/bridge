@@ -808,18 +808,34 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   seen by `blockedAt`); the others (dropped by the vault before the block, never a signer, `Rejected`, a
   founder that left in `AwaitingVault`) keep the normal exit rule. The end of life is reached at
   `blockedAt + 365 days` when the attested `userUsdc` is below 1 % of `userUsdcAtBlock` (or zero), and
-  at `blockedAt + 730 days` in any case (`time` before). For a bound relayer:
-  - `withdrawBond` needs the end of life and `now ≥ exitAt + 30 days +` its pauses; the vault
-    conditions (a set without it applied, `removedFromVaultAt + 30 days`) are dropped, because the last
-    members' set (fewer than 2) can never be recorded nor applied; until `exitAt + 30 days` proofs stay possible;
-  - `leave` is allowed from the end of life even when the signer set would fall below 2 members (no set
-    is recorded), so every relayer, the last two included, gets its bond;
-  - **every path that moves bond CS out checks it**: `withdrawBond`, `releaseExcessBond` and the lazy
-    excess release (a bond decrease executed while blocked releases its excess only from the end of life).
+  at `blockedAt + 730 days` in any case (`time` before). For a bound relayer (`Life.checkBoundRelease`,
+  fix round 2), besides `now ≥ exitAt + 30 days +` its pauses for `withdrawBond` (proofs stay possible
+  until then):
+  - **a member the set can lose** (its `leave` keeps the recorded set at ≥ 2 members and records a new
+    set): the end of life **and** the vault applied a set without it (view `signerNonce ≥ exitNonce`,
+    `state`; `removedFromVaultAt + 30 days`, `time`), as in Normal;
+  - **a member that cannot be removed** (the set would fall below 2, so the vault keeps its key): only
+    at its **final release**, the end of life with the latest attested `userUsdc` = 0, or `blockedAt +
+    730 days`. From then `leave` is allowed although no set below 2 is recorded, and `withdrawBond`
+    needs no vault condition, so every relayer, the last two included, gets its bond;
+  - **every path that moves bond CS out applies the same rule** while blocked: `withdrawBond`,
+    `releaseExcessBond` and the lazy excess release (non-throwing guard in `begin`).
+
+  `removedFromVaultAt` is the acceptance time of the view that showed the removal, so a removal the
+  vault applied just before the block but attested after it binds the relayer: conservative, a longer
+  wait, never a loss.
+
+  **Residual risk (for the final security review).** At their final release the last two members
+  (or more, if relayers left only that way) still hold signer keys the vault cannot drop (a set needs 2
+  members) and get their bonds back. With userUsdc = 0 nothing is left to steal; at 730 days with
+  funds left, `T` of these keys can sign false claims over the **remaining vault funds** (userUsdc
+  under the vault's own cap and daily cap) with no bond at stake, and a false signature is no longer
+  slashable once the bond is gone (only until `exitAt + 30 days`). The holders are told to withdraw well
+  before 730 days (§8.10 step 5).
 - **migrate(amount, newCreditsAddress, fallbackEvmAddress)** (§5.4; Decisions 27, 28): Blocked +
   migration only, not paused (`state` / `paused`); from the migration proposal's `executedAt` + 7 days
   (`time`). `newCreditsAddress`: the user's canonical Credits address, not all zero, not this contract,
-not the new contract (`address`);
+  not the new contract (`address`);
   `fallbackEvmAddress`: the user's own Polygon address, valid, not zero, not `link.vault`, not
   `USDC_TOKEN`, not the new vault (`address`); `amount ≥ minWithdrawal` (`amount`) and `≤
   vaultView.dailyCap` (`cap`: split it), a balance of `amount` (`amount`). **No bridge fee**: the whole

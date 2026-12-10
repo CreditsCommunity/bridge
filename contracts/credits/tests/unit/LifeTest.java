@@ -459,4 +459,40 @@ final class LifeTest {
         Check.isTrue(!life.endOfLife(T0 + 365 * DAY), "700 is not below 1 % of 800");
         Check.isTrue(life.endOfLife(T0 + 730 * DAY), "730 days");
     }
+
+    /**
+     * Fix round 2: a bound relayer the set could lose (exitNonce, out of the last set) needs the end
+     * of life and the vault's removal (+ 30 days); a member that cannot be removed (the set would
+     * fall below 2) needs the end of life and userUsdc 0, or 730 days.
+     */
+    static void testBoundRelease() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        CsUsdcBridge.Life life = new CsUsdcBridge.Life(T0);
+        life.state = CsUsdcBridge.ST_NORMAL;
+        life.vaultView = CsUsdcBridge.Life.parseVault("100000.000000|9|8000.000000|1600.000000|1|1|9");
+        life.block(T0, 1L);
+        long y1 = T0 + 365 * DAY, y2 = T0 + 730 * DAY;
+        CsUsdcBridge.Relayer gone = RegistryTest.active(reg, 0, T0);    // left while the set kept 2: set 2
+        gone.exitNonce = 2L;
+        CsUsdcBridge.Relayer last = RegistryTest.active(reg, 1, T0);    // one of the last two members
+        last.inSignerSet = true;
+        Check.isTrue(life.boundAtBlock(gone) && life.boundAtBlock(last), "both bound");
+        life.vaultView.userUsdc = new BigDecimal("999.999999");           // below 1 %: end of life at 365 d
+        Check.isTrue(life.endOfLife(y1) && !life.finalRelease(y1), "end of life, but funds remain");
+        Check.throwsPrefix("time", () -> life.checkBoundRelease(gone, y1 - 1));
+        Check.throwsPrefix("state", () -> life.checkBoundRelease(gone, y1));   // the vault shows set 1 only
+        life.vaultView.signerNonce = 2L;
+        Check.throwsPrefix("time", () -> life.checkBoundRelease(gone, y1));    // no removal seen yet
+        gone.removedFromVaultAt = y1 - 30 * DAY;
+        life.checkBoundRelease(gone, y1);
+        Check.throwsPrefix("time", () -> life.checkBoundRelease(last, y1));
+        Check.isTrue(!life.boundReleaseOk(last, y1), "not without throwing either");
+        life.vaultView.userUsdc = new BigDecimal("0.000000");             // (a) the vault is empty
+        life.checkBoundRelease(last, y1);
+        Check.isTrue(life.finalRelease(y1), "final release");
+        life.vaultView.userUsdc = new BigDecimal("5000.000000");          // (b) 730 days in any case
+        Check.throwsPrefix("time", () -> life.checkBoundRelease(last, y2 - 1));
+        life.checkBoundRelease(last, y2);
+        Check.isTrue(life.boundReleaseOk(last, y2), "ok at 730 days");
+    }
 }

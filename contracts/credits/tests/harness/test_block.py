@@ -213,11 +213,11 @@ def leave(b, rel):
 
 
 def test_end_of_life_bond_rule(plain, clock):
-    """§8.10 step 5, Decision 19, fix round 1: while blocked the bond of a relayer that was in the vault
-    set at the block is withdrawn 365 days after the block when the attested userUsdc is below 1 % of
-    its value at the block, otherwise 730 days after it; then EVERY relayer gets its bond: the last two
-    may leave although no set of 2 can be recorded, and withdraw 30 days after leaving without the
-    vault applying a set. A relayer the vault had dropped before the block keeps the normal exit rule."""
+    """§8.10 step 5, Decision 19, fix rounds 1-2, the vault emptied: a relayer the vault dropped before
+    the block keeps the normal exit rule; a bound relayer the set could lose withdraws at the end of
+    life (365 days with userUsdc below 1 %) once the vault applied a set without it; the last two
+    members (no set of 2 without them) are refused while userUsdc > 0 before 730 days, and leave and
+    withdraw once the attested userUsdc is 0. Every relayer gets its bond."""
     bridge = plain
     rels = normal(bridge, clock, 4)
     attest_vault(bridge, rels, user_usdc="100000", next_deposit=8)
@@ -242,16 +242,54 @@ def test_end_of_life_bond_rule(plain, clock):
     at(bridge, clock, blocked_at + 365 * DAY_MS + HOUR_MS, stay)
     attest_vault(bridge, stay, user_usdc="999.999999", next_deposit=8, wo=1, blocked=8, nonce=2)
     bridge.ok(rels[2].node, "withdrawBond")
-    at(bridge, clock, blocked_at + 365 * DAY_MS + 2 * HOUR_MS, stay)
-    attest_vault(bridge, stay, user_usdc="5000", next_deposit=8, wo=1, blocked=8, nonce=2)   # 5 % again
     nonce = bridge.getj("getRelayer", L(rels[1].id))["bindNonce"]
-    bridge.fails(rels[1].node, "leave", S(bm.leave_sig(rels[1], nonce)), prefix="state")   # set below 2
-    at(bridge, clock, blocked_at + 730 * DAY_MS, stay)                 # end of life in any case
+    bridge.fails(rels[1].node, "leave", S(bm.leave_sig(rels[1], nonce)), prefix="state")   # set below 2, funds left
+    at(bridge, clock, blocked_at + 365 * DAY_MS + 2 * HOUR_MS, stay)
+    attest_vault(bridge, stay, user_usdc="0", next_deposit=8, wo=1, blocked=8, nonce=2)      # the vault is empty
     leave(bridge, rels[1])
     leave(bridge, rels[0])                                              # the last member too
     assert bridge.getj("getThresholds")["n"] == 0
-    clock.set(blocked_at + 760 * DAY_MS - 1)
+    left = clock.now
+    clock.set(left + 30 * DAY_MS - 1)
     bridge.fails(rels[0].node, "withdrawBond", prefix="time")           # 30 days after leaving
+    clock.set(left + 30 * DAY_MS)
+    bridge.ok(rels[1].node, "withdrawBond")
+    bridge.ok(rels[0].node, "withdrawBond")
+    for rel in rels:
+        assert claimable(bridge, rel.csreturn) == Decimal("100000"), rel.name
+    bridge.accounts()
+
+
+def test_end_of_life_last_members_at_730_days(plain, clock):
+    """Fix round 2: with funds left in the vault, the members the set could lose need the vault to
+    apply a set without them (state, then 30 days); the last two leave and withdraw only from
+    blockedAt + 730 days. Every relayer gets its bond."""
+    bridge = plain
+    rels = normal(bridge, clock, 4)
+    attest_vault(bridge, rels, user_usdc="100000", next_deposit=8)
+    block(bridge, rels)
+    blocked_at = clock.now
+    leave(bridge, rels[3])                                              # set 1
+    leave(bridge, rels[2])                                              # set 2
+    stay = rels[:2]
+    withdraw_only(bridge, stay, user_usdc="100000", nonce=1)           # the vault applied set 1 only
+    at(bridge, clock, blocked_at + 365 * DAY_MS, stay)
+    attest_vault(bridge, stay, user_usdc="999.999999", next_deposit=8, wo=1, blocked=8, nonce=1)
+    bridge.ok(rels[3].node, "withdrawBond")                             # out of set 1, applied
+    bridge.fails(rels[2].node, "withdrawBond", prefix="state")          # set 2 not applied by the vault
+    at(bridge, clock, blocked_at + 365 * DAY_MS + HOUR_MS, stay)
+    attest_vault(bridge, stay, user_usdc="999.999999", next_deposit=8, wo=1, blocked=8, nonce=2)
+    bridge.fails(rels[2].node, "withdrawBond", prefix="time")           # 30 days after the vault's removal
+    at(bridge, clock, blocked_at + 395 * DAY_MS + HOUR_MS, stay)
+    bridge.ok(rels[2].node, "withdrawBond")
+    at(bridge, clock, blocked_at + 730 * DAY_MS - 1, stay)
+    nonce = bridge.getj("getRelayer", L(rels[1].id))["bindNonce"]
+    bridge.fails(rels[1].node, "leave", S(bm.leave_sig(rels[1], nonce)), prefix="state")   # userUsdc > 0
+    at(bridge, clock, blocked_at + 730 * DAY_MS, stay)
+    leave(bridge, rels[1])
+    leave(bridge, rels[0])
+    clock.set(blocked_at + 760 * DAY_MS - 1)
+    bridge.fails(rels[1].node, "withdrawBond", prefix="time")
     clock.set(blocked_at + 760 * DAY_MS)
     bridge.ok(rels[1].node, "withdrawBond")
     bridge.ok(rels[0].node, "withdrawBond")

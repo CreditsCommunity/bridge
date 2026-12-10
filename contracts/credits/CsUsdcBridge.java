@@ -3430,6 +3430,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * relayer in Normal runs this once at its end.
          */
         SignerSetRecord syncSignerSet(long now) {
+            // Once the members fall below 2 (the last members' final release at end of life) every
+            // call finds a difference and recordSignerSet returns null: one pass over ≤ 64 relayers,
+            // nothing recorded, cheap; inSignerSet keeps the last recorded set (Decision 14).
             for (Relayer r : relayers.values()) {
                 if (r.inSignerSet != isMember(r, now)) {
                     return recordSignerSet(now);
@@ -6498,8 +6501,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * excessReleaseAt + the pauses it started (`time`); bondCs − bondAmount to csClaimable[csReturn]
          * after the free-slot check (`limit`); bondCs = bondAmount. An excess gone (the bond raised
          * since) clears the release and pays nothing. Only the bond is read (never the rewards).
-         * While blocked, a relayer bound by the end-of-life rule (Life.boundAtBlock) waits for the end
-         * of life (`time`; fix round 1: no bond CS leaves before it on any path). Returns the CS released.
+         * While blocked, a relayer bound by the end-of-life rule (Life.boundAtBlock) needs
+         * Life.checkBoundRelease (fix rounds 1-2: the same rule on every bond-out path). Returns the CS released.
          */
         BigDecimal releaseExcess(Relayer r, long now, World w) {
             if (r == null || r.status == RS_SLASHED || r.excessReleaseAt == 0L || r.bondCs == null) {
@@ -6509,7 +6512,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("time", "the excess is released at " + (r.excessReleaseAt + r.pausesMs));
             }
             if (w.life.boundAtBlock(r)) {
-                w.life.checkEndOfLife(now);     // fix round 1: no bond CS leaves a bound relayer before end of life
+                w.life.checkBoundRelease(r, now);   // fix rounds 1-2: the rule of every bond-out path while blocked
             }
             BigDecimal excess = r.bondCs.subtract(w.params.bondAmount);
             if (excess.signum() <= 0) {
@@ -8337,18 +8340,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * After the block, closeEpoch credits the remaining buybackFund once, in csUSDC, with the same
-         * split as the CS shares: the first call freezes it into equal shares of the relayers Active
-         * then (floor6(fund / n); the rounding to the csUSDC dust) and every later call pays whole
-         * relayers within budget credits, each only to the relayer recorded for its slot at the
-         * freeze; "the same split" is the ownerShare/payee split of a share: ownerShare (rounded down)
-         * and the payees' rounding to csReturn, the rest to the relayer's payees pro rata (its accepted list, else the list kept by
-         * its pending share, else none: all to csReturn), summed per wallet and credited to balances
-         * (Ledger.settle: supply unchanged, I5). A payee without a balance entry while the ledger is
-         * at MAX_HOLDERS gets nothing: its part joins csReturn's. A slot emptied or given to another
-         * relayer since the freeze pays its share to the csUSDC dust (counted in I5: nothing lost). Fees that arrive after the freeze stay in the fund. With no
-         * Active relayer nothing is frozen (a later close tries again). Returns the credits made;
-         * never throws.
+         * After the block, closeEpoch credits the remaining buybackFund once, in csUSDC: the first
+         * call freezes it into equal shares of the relayers Active then (floor6(fund / n); the
+         * rounding to the csUSDC dust) and records each slot's relayer id; every later call pays whole
+         * relayers within budget credits, each only to the relayer recorded for its slot. "The same
+         * split" is the ownerShare/payee split of a CS share: ownerShare (rounded down) and the
+         * payees' rounding to csReturn, the rest to the relayer's payees pro rata (its accepted list,
+         * else the list kept by its pending share, else none: all to csReturn), summed per wallet and
+         * credited to balances (Ledger.settle: supply unchanged, I5). A payee without a balance entry
+         * while the ledger is at MAX_HOLDERS gets nothing: its part joins csReturn's. A slot emptied
+         * or given to another relayer since the freeze pays its share to the csUSDC dust (counted in
+         * I5: nothing lost). No fee arrives after the block (no bridge fee while blocked, no
+         * conversion, no trade), so the freeze takes the whole remaining fund. With no Active relayer
+         * nothing is frozen (a later close tries again). Returns the credits made; never throws.
          */
         int closeFund(int budget, Registry reg, Ledger ledger, BigDecimal ownerShare) {
             if (!fundClosed) {
@@ -8982,7 +8986,56 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          */
         boolean boundAtBlock(Relayer r) {
             boolean signer = r.inSignerSet || r.exitNonce >= 0;
+            // removedFromVaultAt is when a view showing the removal was accepted, not when the vault
+            // applied it: a removal applied just before the block but attested after it binds the
+            // relayer. Conservative: a longer wait for its bond, never a loss.
             return blocked && signer && (r.removedFromVaultAt == 0L || r.removedFromVaultAt > blockedAt);
+        }
+
+        /**
+         * Fix round 2: the release of the members that cannot be removed (their removal would leave
+         * the recorded set below 2, so the vault keeps their keys): blocked, the end of life, and the
+         * latest attested userUsdc is zero or now ≥ blockedAt + 730 days.
+         */
+        boolean finalRelease(long now) {
+            if (!endOfLife(now)) {
+                return false;
+            }
+            BigDecimal u = vaultView == null ? Amt.ZERO : vaultView.userUsdc;
+            return u.signum() == 0 || now >= blockedAt + END_OF_LIFE_MAX_MS;
+        }
+
+        /**
+         * Bond CS out of a relayer bound at the block (withdrawBond, releaseExcess, the lazy excess
+         * release; §8.10 step 5, fix round 2): the end of life (`time`), and either the vault applied
+         * a recorded set without it (it left while the set kept ≥ 2 members: exitNonce ≥ 0 and out of
+         * the last set; the view's signerNonce ≥ exitNonce, `state`, and removedFromVaultAt + 30 days,
+         * `time`) or, for a member that cannot be removed, finalRelease (`time`). Changes nothing.
+         */
+        void checkBoundRelease(Relayer r, long now) {
+            checkEndOfLife(now);
+            if (r.exitNonce >= 0 && !r.inSignerSet) {
+                if (vaultView == null || vaultView.signerNonce < r.exitNonce) {
+                    throw err("state", "the vault has not applied a signer set without this relayer (exitNonce "
+                            + r.exitNonce + ")");
+                }
+                if (r.removedFromVaultAt == 0L || now < r.removedFromVaultAt + Status.EXIT_LOCK_MS) {
+                    throw err("time", "30 days after the vault applied a set without the relayer");
+                }
+            } else if (!finalRelease(now)) {
+                throw err("time", "a member the signer set cannot lose (below 2) is released when the attested "
+                        + "userUsdc is 0 or from " + (blockedAt + END_OF_LIFE_MAX_MS));
+            }
+        }
+
+        /** checkBoundRelease without throwing (the lazy excess release). */
+        boolean boundReleaseOk(Relayer r, long now) {
+            try {
+                checkBoundRelease(r, now);
+                return true;
+            } catch (IllegalStateException e) {
+                return false;
+            }
         }
 
         /** now = max(block time, last seen time); records it. */
@@ -9561,7 +9614,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             gov.lazy(now, w);
             Relayer me = registry.byNodeWallet(initiator);
             if (!pause.on && gov.releaseDue(me, now) && csBook.canCredit(me.csReturn)
-                    && (!life.boundAtBlock(me) || life.endOfLife(now))) {
+                    && (!life.boundAtBlock(me) || life.boundReleaseOk(me, now))) {
                 gov.releaseExcess(me, now, w);  // the caller's own release (D21); never throws here
             }
         }
@@ -10986,8 +11039,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (!lostKey) {
             Bind.verifyLeave(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.bindNonce, walletSig);
         }
-        if (!life.endOfLife(now)) {
-            registry.checkVoluntaryLeave(r, now);   // at end of life the last members leave too (no set below 2)
+        if (!life.finalRelease(now)) {
+            registry.checkVoluntaryLeave(r, now);   // the last members leave too at their final release (no set below 2)
         }
         r.bindNonce++;
         r.exitAt = now;
@@ -11017,10 +11070,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("time", "a founder that left in AwaitingVault withdraws 7 days after leaving");
             }
         } else if (r.status == RS_EXITING && life.boundAtBlock(r)) {
-            // §8.10 step 5 (fix round 1): bound by the end of life; once it is reached, the vault
-            // condition is dropped (the last members' set can never be applied, n < 2), the 30 days
+            // §8.10 step 5 (fix rounds 1-2): the end of life, and the vault applied a set without it,
+            // or for the last members (no set of 2 without them) userUsdc 0 or 730 days; the 30 days
             // after leave and the pauses stay, so proofs remain possible until then
-            life.checkEndOfLife(now);
+            life.checkBoundRelease(r, now);
             Status.checkExitTime(r, now);
         } else if (r.status == RS_EXITING) {
             Status.checkExitRelease(r, life.vaultView, now);

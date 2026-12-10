@@ -659,17 +659,21 @@ class Run:
         assert self.size("asks") == self.sc["side_orders"]
 
     def fill_claims(self):
-        """CS claims of at least 1 CS: a sell above every bid sells nothing, the CS go to the claim."""
+        """CS claims of at least 1 CS: a sell above every bid sells nothing, the CS go to the claim. The
+        makers first: with the table full, a cancel, a closed bid's CS or an evicted ask credit only a
+        wallet that holds a claim."""
         want = self.target("claims", "claims")
+        makers = self.ask_makers + self.closed_makers
+        wallets = [self.holder(i) for i in makers] + [self.holder(i) for i in self.claimers]
         i = 0
         while self.size("claims") < want:
-            w = self.holder(self.claimers[i])
+            w = wallets[i]
             i += 1
             if Decimal(str(self.b.get("getCsClaimable", self.bm.S(self.bm.b58(w))))) > 0:
                 continue
             r = self.b.pay(w, "10", f"sell|{ASK_PRICE}")
             assert r["ok"], r["error"]
-        self.claim_count = i
+        self.claim_count = i - len(makers)
 
     def close_all(self):
         for _ in range(60):
@@ -871,9 +875,9 @@ class Run:
         # CS in and out
         self.spec("payable bond (table full: evicts the stalest)", self.key("new-depositor"), "payable",
                   D("10000"), bm.v_bytes(b"bond"))
-        self.spec("payable ask (side full, not better: limit)", self.holder(self.ask_makers[-1]), "payable",
+        self.spec("payable ask (side full, not better: limit)", rich, "payable",
                   D(ASK_CS), bm.v_bytes(f"ask|{ASK_PRICE}".encode()), expect=self.full_limit)
-        self.spec("payable ask (better price: fills or evicts)", self.holder(self.ask_makers[-1]), "payable",
+        self.spec("payable ask (better price: evicts the worst ask)", rich, "payable",
                   D(ASK_CS), bm.v_bytes(f"ask|{BID_PRICE}".encode()), expect="any")
         self.spec("payable sell (fills 50 bids)", rich, "payable", D(str(100_000 * 50)),
                   bm.v_bytes(f"sell|{BID_PRICE}".encode()))

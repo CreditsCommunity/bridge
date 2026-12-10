@@ -1,7 +1,8 @@
 name: Credits contract
 
 # CsUsdcBridge (contracts/credits): Java unit tests, and the scenario tests on both executors
-# (official 1518 and community) with every trace step compared. See contracts/credits/README.md.
+# (official 1518 and community) with every trace step compared; the private Credits network job on
+# pushes to main and on a dispatch with network: true. See contracts/credits/README.md.
 
 on:
   push:
@@ -11,10 +12,11 @@ on:
       - 'tools/vectors/**'
       - '.github/workflows/contract.yml'
       - '.github/actions/credits-executors/**'
+      - '.github/actions/credits-testnet/**'
   workflow_dispatch:
     inputs:
       network:
-        description: Also run the private Credits network job (added by a later task)
+        description: Also run the private Credits network job (builds the node, about 1.5 hours)
         type: boolean
         default: false
 
@@ -154,4 +156,61 @@ jobs:
             bounds/bounds.md
             bounds/tr/*/perf_bounds.jsonl
             bounds/perf-run/*/executor/executor.log
+          if-no-files-found: ignore
+
+  network:
+    name: Private Credits network (5 nodes, mixed executors, a restart)
+    # pushes to main and dispatches with network: true; never a push to another branch
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.network)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node, executors and the bridge scenario as tokens.py
+        uses: ./.github/actions/credits-testnet
+        with:
+          node-ref: ${{ env.NODE_REF }}
+          hook: contracts/credits/tests/network/bridge_contract_net.py
+
+      # odd nodes run the community executor (EXECUTOR_JAR, set by the action), even nodes 1518; the
+      # restart test stops n5 at sequence 600 and the scenario's calls after it reach n5 through its
+      # sync (contract re-execution); tokens.py (the scenario) goes through n1
+      - name: Run private network
+        timeout-minutes: 130
+        working-directory: node
+        env:
+          NODES: '5'
+          TARGET_SEQ: '1500'
+          TIMEOUT_MIN: '100'
+          RESTART_AT: '600'
+          CONTRACTS: '1'
+          TOKENS: '1'
+          TOKENS_VIA: '1'
+          FUND: '1'
+          LOAD_SECONDS: '60'
+          BRIDGE_CONTRACT_SOURCE: ${{ github.workspace }}/contracts/credits/CsUsdcBridge.java
+          WORK: ${{ github.workspace }}/testnet-run
+        run: |
+          export EXECUTOR_JAR_ALT="$OFFICIAL_JAR" JAVA_HOME="$PROBE_JDK"
+          ci/testnet/run.sh build/client/node
+
+      - name: Scenario result
+        if: always()
+        run: |
+          cat testnet-run/tokens.log 2>/dev/null || echo "no tokens.log"
+          grep -h "contract states:" testnet-run/n*/log/* 2>/dev/null | tail -5 || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-network-${{ github.run_id }}
+          path: |
+            testnet-run/tokens.json
+            testnet-run/tokens.log
+            testnet-run/contracts.log
+            testnet-run/fund.log
+            testnet-run/n*/executor.log
+            testnet-run/n*/node.log
           if-no-files-found: ignore

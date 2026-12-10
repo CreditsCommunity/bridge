@@ -94,8 +94,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final int MAX_PAYABLE_DATA = 128;       // bytes of the payable text (§5.5)
     static final long BOND_DEPOSIT_LOCK_MS = 7L * 24 * 3600 * 1000;
     static final BigDecimal MIN_DELIVERY = new BigDecimal("0.001");
-    static final int MAX_LAZY = 50;                // lazy updates per call (§5.11)
-    static final int MAX_STATUS_UPDATES = 16;      // of them: relayer status refreshes per call (the rest: mint expiry)
+    static final int MAX_LAZY = 50;                // lazy updates per call (§5.11; Lazy.run, Decision 30)
+    static final int MAX_STATUS_UPDATES = 16;      // relayer status refreshes per call: the roll's (≤ 15, lazy) and the method's
     static final long MINT_AHEAD = 256L;           // approvals for ids < attested nextDepositId + 256 (§5.4)
     static final long MINT_WINDOW = 256L;          // ids < mintedBelow + 256: mintedAbove and pending bounded (C3, D24)
     static final int MAX_MINT_HASHES = 3;          // distinct data hashes kept per id (Mints: eviction rule)
@@ -1653,10 +1653,6 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return e;
         }
 
-        /** Who a bond deposit was evicted from by the last addBondDeposit, or null. Not state. */
-        transient String evictedWallet;
-        transient BigDecimal evictedAmount;
-
         /** Tells whether a wallet has a pending or accepted relayer application (Task 6/10). */
         interface Applied {
             boolean has(String wallet);
@@ -1695,18 +1691,21 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** addBondDeposit for callers with no relayer applications (the unit tests). */
         BigDecimal addBondDeposit(String w, BigDecimal v, BigDecimal bondAmount, long now) {
-            return addBondDeposit(w, v, bondAmount, now, null);
+            return payBond(w, v, bondAmount, now, null).total;
+        }
+
+        BigDecimal addBondDeposit(String w, BigDecimal v, BigDecimal bondAmount, long now, Applied applied) {
+            return payBond(w, v, bondAmount, now, applied).total;
         }
 
         /**
          * Adds a bond payment: each at least BOND_MIN_PAYMENT, the total never above bondAmount.
          * When the table is full, a new depositor evicts the stalest deposit of a wallet without an
          * application whose last payment is 7 days old: the amount goes to that wallet's claimable
-         * (reported in evictedWallet/evictedAmount); with none to evict the call throws limit.
+         * (reported in the result, Task 18: no transient field); with none to evict the call throws limit.
          */
-        BigDecimal addBondDeposit(String w, BigDecimal v, BigDecimal bondAmount, long now, Applied applied) {
-            evictedWallet = null;
-            evictedAmount = null;
+        BondPaid payBond(String w, BigDecimal v, BigDecimal bondAmount, long now, Applied applied) {
+            BondPaid out = new BondPaid();
             BigDecimal old = bondDeposit(w);
             if (v.compareTo(BigDecimal.valueOf(BOND_MIN_PAYMENT)) < 0) {
                 throw err("bond", "a bond payment is at least " + BOND_MIN_PAYMENT + " CS");
@@ -1718,14 +1717,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             Ledger.units(total);
             Addr.key(w);
             if (old == null && bondDepositCount() >= MAX_BOND_DEPOSITS) {
-                evictStalest(now, applied);
+                evictStalest(now, applied, out);
             }
             putBondDeposit(w, total, now);
-            return total;
+            out.total = total;
+            return out;
         }
 
         /** Oldest last payment first, then wallet order (base58 text order, as the former TreeMap). */
-        private void evictStalest(long now, Applied applied) {
+        private void evictStalest(long now, Applied applied, BondPaid out) {
             String pick = null;
             long pickAt = 0;
             for (int i = 0; i < bondDepositCount(); i++) {
@@ -1745,8 +1745,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (pick == null) {
                 throw err("limit", "at most " + MAX_BOND_DEPOSITS + " bond deposits and none can be evicted");
             }
-            evictedWallet = pick;
-            evictedAmount = bondToClaim(pick);
+            out.evictedWallet = pick;
+            out.evictedAmount = bondToClaim(pick);
         }
 
         /**
@@ -1792,6 +1792,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             return Ledger.amount(s);
         }
+    }
+
+    /** What a bond payment did (CsBook.payBond): the deposit's total and the deposit it evicted, if any. Not state. */
+    static final class BondPaid {
+        BigDecimal total;
+        String evictedWallet;           // null = none evicted
+        BigDecimal evictedAmount;
     }
 
     /** The text of a payable (§5.5): ASCII, at most 128 bytes, fields separated by '|'. */
@@ -2884,8 +2891,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
     /**
      * The relayers by id with their indexes, the signer keys ever registered and the signer sets.
-     * Records leave only by compact() (Cancelled now; Exited, Rejected and Slashed later tasks),
-     * which frees the node wallet, the Polygon wallet and the slot but never the signer key (M1).
+     * Records leave only by compact() (Cancelled and Exited at once, Rejected at withdrawBond or 30
+     * days after the rejection, Slashed 30 days after the slash once no reserve proposal concerns
+     * them: Lazy.compactRelayers, Task 18), which frees the node wallet, the Polygon wallet and the
+     * slot but never the signer key (M1). At most MAX_RELAYERS records are kept (Rejected included).
      * Masks and counts are computed from the statuses on every call, so they cannot drift.
      */
     static final class Registry implements java.io.Serializable {
@@ -3058,7 +3067,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return m;
         }
 
-        private int count(int status) {
+        int count(int status) {
             int n = 0;
             for (Relayer r : relayers.values()) {
                 if (r.status == status) {
@@ -3144,14 +3153,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (count(RS_APPLIED) >= MAX_APPLIED) {
                 throw err("limit", "at most " + MAX_APPLIED + " applications at a time");
             }
-            int live = 0;
-            for (Relayer r : relayers.values()) {
-                if (nonTerminal(r.status)) {
-                    live++;
-                }
-            }
-            if (live >= MAX_RELAYERS) {
-                throw err("limit", "at most " + MAX_RELAYERS + " relayers");
+            // Task 18: every kept record counts, Rejected ones too (they hold a bond and no slot until
+            // withdrawBond or the lazy compaction), so the map holds at most MAX_RELAYERS records
+            if (relayers.size() >= MAX_RELAYERS) {
+                throw err("limit", "at most " + MAX_RELAYERS + " relayer records (Rejected ones until compacted)");
             }
             freeSlot();
         }
@@ -3218,12 +3223,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * Removes a terminal record: node wallet, Polygon wallet and slot become free; the key stays
-         * (M1) and the node wallet's bindNonce stays as its nonce floor.
+         * Removes a terminal record (Exited, Cancelled, Rejected) or a Slashed one (Task 18, N10: the
+         * caller checks the 30 days and the reserve proposals), always without bond: node wallet,
+         * Polygon wallet and slot become free; the key stays (M1) and the node wallet's bindNonce
+         * stays as its nonce floor, so no Bind or Leave signed for the record passes again. The
+         * reserve left by a Slashed record stays in slashReserveCs (§10 I4 unchanged).
          */
         void compact(Relayer r, long now) {
-            if (nonTerminal(r.status) || r.bondCs.signum() != 0) {
-                throw err("state", "only a terminal record without bond is compacted");
+            if ((nonTerminal(r.status) && r.status != RS_SLASHED) || r.bondCs.signum() != 0) {
+                throw err("state", "only a terminal or slashed record without bond is compacted");
             }
             putNonceFloor(r.nodeWallet, r.bindNonce);
             endSigner(r.evmSigner, now);
@@ -3843,6 +3851,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         static final int YES = 1, NO = 2;
         static final int SLOT_COUNTED = 1, SLOT_EVICTED = -1, SLOT_NONE = -2;
+        /**
+         * Exact-payload keys kept (getBounds): participation 30 days x 2 chunks, payees 2 epochs x
+         * 64 lists, vault, link and reservePayees 2 periods x 1 chunk; list keys: conditions and
+         * voters, 2 periods each.
+         */
+        static final int MAX_TALLIES = TRUST_WINDOW * 2 + MAX_ATTEST_PERIODS * MAX_RELAYERS + 3 * MAX_ATTEST_PERIODS;
+        static final int MAX_LIST_TALLIES = 2 * MAX_ATTEST_PERIODS;
 
         final TreeMap<String, Tally> exact = new TreeMap<>();
         final TreeMap<String, ElemTally> elems = new TreeMap<>();
@@ -4089,7 +4104,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             return "accepted";
         }
 
-        private int waitingBodies() {
+        int waitingBodies() {
             int n = 0;
             for (Tally t : ofKind(exact, K_PARTICIPATION).values()) {
                 for (byte s : t.states) {
@@ -5040,14 +5055,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             if (slot < 0) {
                 long day = now / DAY_MS;
-                byte[] held = new byte[MAX_VOTERS / 8];     // voter slots with a vote on an open application
-                for (Relayer r : reg == null ? java.util.Collections.<Relayer>emptyList() : reg.relayers.values()) {
-                    if (r.status == RS_APPLIED && r.voted != null) {
-                        for (int i = 0; i < held.length; i++) {
-                            held[i] |= r.voted[i];
-                        }
-                    }
-                }
+                byte[] held = held(reg);
                 for (int s = 0; s < slots(); s++) {
                     if (evictable(s, day) && (held[s >> 3] & (1 << (s & 7))) == 0
                             && (slot < 0 || registeredAt(s) < registeredAt(slot))) {
@@ -5065,6 +5073,67 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             Recs.putInt(recs, o + 41, -1);
             Recs.putInt(recs, o + 45, -1);
             return slot;
+        }
+
+        /** The voter slots with a vote marked on an open (Applied) application of reg (none when reg is null). */
+        private static byte[] held(Registry reg) {
+            byte[] held = new byte[MAX_VOTERS / 8];
+            for (Relayer r : reg == null ? java.util.Collections.<Relayer>emptyList() : reg.relayers.values()) {
+                if (r.status == RS_APPLIED && r.voted != null) {
+                    for (int i = 0; i < held.length; i++) {
+                        held[i] |= r.voted[i];
+                    }
+                }
+            }
+            return held;
+        }
+
+        /** No accepted positive value for 90 days (from its registration day if never): stale, whatever its state. */
+        boolean stale(int s, long day) {
+            if (!used(s)) {
+                return false;
+            }
+            long last = lastPositiveDay(s);
+            return (last < 0 ? registeredAt(s) / DAY_MS : last) + STALE_DAYS <= day;
+        }
+
+        /**
+         * The lazy voter eviction (§5.1 voters, Decision 30; Task 18): frees, lowest slot first, at
+         * most budget stale voters (no accepted positive value for 90 days, so also one accepted
+         * false that long) whose vote is marked on no open application (the rule of register). A
+         * voter accepted false more recently stays registered (getVoter shows eligible 0) until a
+         * registration needs its slot (register evicts it then, as before). A freed slot is FREE
+         * (getVoter answers ""); its pending voters tallies are cleared when register reuses it.
+         * Free slots at the end of the table are dropped, so the table shrinks. Returns the voters
+         * evicted. Never throws.
+         */
+        int evictStale(long now, Registry reg, int budget) {
+            if (budget <= 0) {
+                return 0;
+            }
+            long day = now / DAY_MS;
+            byte[] held = null;
+            int used = 0;
+            for (int s = 0; s < slots() && used < budget; s++) {
+                if (!stale(s, day)) {
+                    continue;
+                }
+                if (held == null) {
+                    held = held(reg);
+                }
+                if ((held[s >> 3] & (1 << (s & 7))) == 0) {
+                    Arrays.fill(recs, s * VR, (s + 1) * VR, (byte) 0);     // FREE
+                    used++;
+                }
+            }
+            int keep = slots();
+            while (keep > 0 && !used(keep - 1)) {
+                keep--;
+            }
+            if (keep < slots()) {
+                recs = Arrays.copyOf(recs, keep * VR);
+            }
+            return used;
         }
 
         /** An accepted voters value of day for slot: 1 true, 0 false; a day before the last decided one changes nothing. */
@@ -6429,19 +6498,25 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         // ---- lazy update (Decision 30: proposals, then auto proposals) ----------------------------
 
-        /**
-         * The lazy governance step: an open proposal passing among the Active relayers of now gets
-         * passedAt = now (at or after its voting end it is decided once: passed at votingEnd, or
-         * failed); closed proposals are removed 21 days after they closed; then the automatic
-         * pay-prover proposals of relayers slashed 30 days ago without an appeal (N10), at most
-         * MAX_AUTO_OPEN open (the others wait for a later call; proverProposal is set only when
-         * created). Bounded: ≤ MAX_PROPOSALS records and the relayer records. Never throws.
-         */
+        /** Both lazy governance steps without a budget (the unit tests; Lazy.run budgets them). */
         void lazy(long now, World w) {
+            proposals(now, w, Integer.MAX_VALUE);
+            autoProposals(now, w, Integer.MAX_VALUE);
+        }
+
+        /**
+         * The lazy proposal step (Decision 30): an open proposal passing among the Active relayers of
+         * now gets passedAt = now (at or after its voting end it is decided once: passed at votingEnd,
+         * or failed); closed proposals are removed 21 days after they closed, and a closed one drops
+         * its reserve payee list. Each change takes one unit of budget; the rest wait for the next
+         * call (Task 18). Returns the units used. Bounded by MAX_PROPOSALS records. Never throws.
+         */
+        int proposals(long now, World w, int budget) {
             long mask = w.reg.activeMask();
             int n = Long.bitCount(mask);
+            int used = 0;
             Iterator<Map.Entry<Long, byte[]>> it = props.entrySet().iterator();
-            while (it.hasNext()) {
+            while (it.hasNext() && used < budget) {
                 Map.Entry<Long, byte[]> en = it.next();
                 byte[] e = en.getValue();
                 Proposal p = decodeHead(e);
@@ -6450,6 +6525,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     if (now < p.votingEnd) {
                         if (pass) {
                             Recs.putLong(e, PASSED, now);
+                            used++;
                         }
                         continue;
                     }
@@ -6458,25 +6534,41 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     } else {
                         e[FLAGS] = (byte) (e[FLAGS] | F_FAILED);
                     }
+                    used++;
                     p = decodeHead(e);
                 }
                 if (p.closed(now) && now >= p.closedAt() + KEEP_CLOSED_MS) {
                     it.remove();
+                    used++;
                 } else if (p.closed(now) && hasList(e)) {
                     en.setValue(Arrays.copyOf(e, H + (e[KLEN] & 0xff) + (e[VLEN] & 0xff)));
+                    used++;
                 }
             }
+            return used;
+        }
+
+        /**
+         * The lazy auto-proposal step (Decision 30, N10): the automatic pay-prover proposals of
+         * relayers slashed 30 days ago without an appeal, at most MAX_AUTO_OPEN open and at most
+         * budget created (the others wait for a later call; proverProposal is set only when created).
+         * Returns the units used (one per proposal created). Never throws.
+         */
+        int autoProposals(long now, World w, int budget) {
+            int used = 0;
             int open = openCount(now, true);
             for (Relayer r : w.reg.relayers.values()) {
-                if (open >= MAX_AUTO_OPEN || props.size() >= MAX_PROPOSALS && !roomFor(now)) {
+                if (used >= budget || open >= MAX_AUTO_OPEN || props.size() >= MAX_PROPOSALS && !roomFor(now)) {
                     break;
                 }
                 if (w.reg.dueProverProposal(r, now)) {
                     create(K_RESERVE, String.valueOf(r.id), "prover", -1L, false, true, now);
                     r.proverProposal = true;
                     open++;
+                    used++;
                 }
             }
+            return used;
         }
 
         private boolean roomFor(long now) {
@@ -9567,6 +9659,309 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     // =============================================================================================
+    // Lazy updates and bounds (Decision 30, §5.1, §5.11; Task 18)
+    // =============================================================================================
+
+    /**
+     * The lazy updates every state-changing call runs before its body (Decision 30, §5.11), in one
+     * fixed order: epoch roll (with the status refresh of at most 15 relayers whose participation
+     * flag changed) → band roll of the UTC day → digest snapshot → slot buyback (skipped while
+     * paused or blocked) → mint expiry → proposals → relayer compaction → voter eviction → auto
+     * proposals → the caller's excess bond release. The steps before the mint expiry are bounded by
+     * themselves (≤ 15 refreshes, one band roll of ≤ 60 steps, one snapshot, one slot of ≤ 25
+     * fills) and always run, so the band is rolled before the buyback (F13) and every hour has its
+     * snapshot; each charges its updates to the call's budget (MAX_LAZY = 50). The later steps take
+     * what is left, one unit per record changed, and stop when it runs out: nothing is lost, the
+     * next call resumes (each step works from the state, so no cursor is kept). Only the steps
+     * before the mint expiry and the mint expiry run outside Normal.
+     *
+     * A view over the areas, built per call (not state). getBounds is computed here too.
+     */
+    static final class Lazy {
+        static final int S_ROLL = 0, S_BAND = 1, S_SNAPSHOT = 2, S_SLOT = 3, S_MINTS = 4, S_PROPOSALS = 5,
+                S_COMPACT = 6, S_VOTERS = 7, S_AUTO = 8, S_EXCESS = 9, STEPS = 10;
+        /** A Slashed record is kept 30 days after the slash (N10), then while a reserve proposal on it is open. */
+        static final long SLASHED_KEEP_MS = APPEAL_MS;
+        /** A Rejected record whose owner did not withdraw its bond: compacted 30 days after the rejection. */
+        static final long REJECTED_KEEP_MS = 30L * DAY_MS;
+
+        final Life life;
+        final Params params;
+        final Ledger ledger;
+        final PauseState pause;
+        final CsBook cs;
+        final Mints mints;
+        final Rewards rewards;
+        final Withdrawals withdrawals;
+        final Registry reg;
+        final Attest attest;
+        final Trust trust;
+        final Digests digests;
+        final Voters voters;
+        final Book book;
+        final Band band;
+        final Gov gov;
+        final String self;          // this contract's address
+        final String caller;        // the initiator (its excess bond release); null = none
+        /** Units each step used in the last run (unit tests and the timing). */
+        final int[] spent = new int[STEPS];
+
+        Lazy(Life life, Params params, Ledger ledger, PauseState pause, CsBook cs, Mints mints, Rewards rewards,
+             Withdrawals withdrawals, Registry reg, Attest attest, Trust trust, Digests digests, Voters voters,
+             Book book, Band band, Gov gov, String self, String caller) {
+            this.life = life;
+            this.params = params;
+            this.ledger = ledger;
+            this.pause = pause;
+            this.cs = cs;
+            this.mints = mints;
+            this.rewards = rewards;
+            this.withdrawals = withdrawals;
+            this.reg = reg;
+            this.attest = attest;
+            this.trust = trust;
+            this.digests = digests;
+            this.voters = voters;
+            this.book = book;
+            this.band = band;
+            this.gov = gov;
+            this.self = self;
+            this.caller = caller;
+        }
+
+        World world() {
+            return new World(params, life, reg, pause, mints, cs, self);
+        }
+
+        private int take(int step, int n) {
+            spent[step] += n;
+            return n;
+        }
+
+        /**
+         * Runs the lazy steps at now with budget units (Decision 30, class comment); returns the
+         * units used (≤ budget, since the fixed steps use at most 18 of 50). Never throws.
+         */
+        int run(long now, int budget) {
+            Arrays.fill(spent, 0);
+            int used = 0;
+            if (life.state == ST_NORMAL) {
+                if (rewards.roll(now, reg, params)) {
+                    used += take(S_ROLL, refreshTouched(rewards.touched, now));    // the participation rule (§8.6)
+                }
+                long day = now / DAY_MS;
+                if (band.refDay < day) {
+                    used += take(S_BAND, 1);
+                }
+                band.roll(day, params, life.conservativePrice, Band.pausedFrom(pause));
+                // §7.6: the digest snapshot at the first call of the hour
+                Snapshot last = digests.latest();
+                if (last == null || last.period < now / HOUR_MS) {
+                    used += take(S_SNAPSHOT, 1);
+                }
+                digests.snapshot(now / HOUR_MS, ledger.totalSupply, withdrawals.next(), reg.currentNonce(),
+                        mints.mintedBelow);
+                if (rewards.lastDay < day) {
+                    rewards.expectDay(day, reg.activeMask());
+                }
+                if (rewards.slotDue(now)) {
+                    // the hour's snapshot: one digest expected of the Active relayers and of those Inactive
+                    // for participation alone (their recovery is measured, fix round 1; Decision 17)
+                    rewards.expectHour(reg.activeMask() | reg.participationOnlyMask());
+                    buybackSlot(now);
+                    used += take(S_SLOT, 1);
+                }
+            }
+            used += take(S_MINTS, mints.expire(now, Math.max(0, budget - used)));
+            if (life.state != ST_NORMAL) {
+                return used;
+            }
+            World w = world();
+            used += take(S_PROPOSALS, gov.proposals(now, w, budget - used));
+            used += take(S_COMPACT, compactRelayers(reg, gov, cs, now, budget - used));
+            used += take(S_VOTERS, voters.evictStale(now, reg, budget - used));
+            used += take(S_AUTO, gov.autoProposals(now, w, budget - used));
+            Relayer me = reg.byNodeWallet(caller);
+            if (used < budget && !pause.on && gov.releaseDue(me, now) && cs.canCredit(me.csReturn)
+                    && (!life.boundAtBlock(me) || life.boundReleaseOk(me, now))) {
+                gov.releaseExcess(me, now, w);  // the caller's own release (D21); never throws here
+                used += take(S_EXCESS, 1);
+            }
+            return used;
+        }
+
+        /**
+         * The status refresh after an epoch roll: the relayers holding the slots of touched (lowest
+         * slot first, at most MAX_STATUS_UPDATES - 1; the rest move at their next call or an
+         * updateStatus). No signer set is recorded here: the method's own end (settleStatuses,
+         * leave, rotateSigner) or the next such call records it, so a call records at most one set
+         * (fix round 1). Returns the refreshes made.
+         */
+        private int refreshTouched(long touched, long now) {
+            Relayer[] bySlot = reg.slotTable();
+            long mask = reg.activeMask();
+            int n = 0;
+            for (long m = touched; m != 0L && n < MAX_STATUS_UPDATES - 1; m &= m - 1) {
+                Relayer x = bySlot[Long.numberOfTrailingZeros(m)];
+                if (x != null) {
+                    Status.update(x, now, params, Registry.threshold(Long.bitCount(mask)), mask);
+                    mask = reg.activeMask();
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        /**
+         * The buyback of the hour slot (§8.4 step 3, D1): at most min(sliceBudget, buybackFund) csUSDC
+         * of the lowest asks inside the day's band, no price limit, no fee, at most 25 fills; skipped
+         * (the slot consumed) while paused or blocked. The fund pays the makers (Ledger.settle: they
+         * hold an entry or a reserved slot), the CS stay in the rewards (csBought, §10 I4), the fills
+         * count in the band like any other. Never throws.
+         */
+        private void buybackSlot(long now) {
+            boolean skip = (Gate.conditions(life, pause, now) & (Gate.C_PAUSED | Gate.C_BLOCKED)) != 0;
+            TakeResult r = rewards.runSlot(now, skip, book, band, params, self);
+            if (r == null || r.fills.isEmpty()) {
+                return;
+            }
+            band.recordAll(r, self, now / DAY_MS, params);
+            for (Fill f : r.fills) {
+                ledger.settle(f.maker, f.usdc);
+            }
+        }
+
+        /**
+         * The relayer compaction step (§5.1 relayers, N10; Task 18), at most budget records, each
+         * through Registry.compact (the node wallet's bindNonce stays as its nonce floor): first the
+         * Slashed records that were Rejected applications, then the other Slashed ones, then the
+         * Rejected ones, by id. A Slashed record goes SLASHED_KEEP_MS (30 days) after the slash once
+         * its automatic pay-prover proposal was created or it appealed (so the proposal is never
+         * skipped) and no reserve proposal concerning it is open (Gov.reserveOpen); what is left of
+         * its reserve stays in slashReserveCs. A Rejected record whose bond was not withdrawn goes
+         * REJECTED_KEEP_MS after the rejection, its bond credited to csReturn when a claim slot can
+         * take it (else it waits). Returns the records compacted. Never throws.
+         */
+        static int compactRelayers(Registry reg, Gov gov, CsBook cs, long now, int budget) {
+            if (budget <= 0) {
+                return 0;
+            }
+            List<Relayer> due = new ArrayList<>();
+            for (int rank = 0; rank < 3; rank++) {
+                for (Relayer r : reg.relayers.values()) {
+                    if (rank(r) == rank && due(r, gov, now)) {
+                        due.add(r);
+                    }
+                }
+            }
+            int used = 0;
+            for (Relayer r : due) {
+                if (used >= budget) {
+                    break;
+                }
+                if (r.status == RS_REJECTED && r.bondCs.signum() > 0) {
+                    if (!cs.canCredit(r.csReturn)) {
+                        continue;                   // no claim slot now: the bond stays, a later call retries
+                    }
+                    cs.credit(r.csReturn, r.bondCs);
+                    r.bondCs = Amt.ZERO;
+                }
+                reg.compact(r, now);
+                used++;
+            }
+            return used;
+        }
+
+        /** 0 a Slashed record that was a Rejected application, 1 another Slashed one, 2 a Rejected one, 3 none. */
+        private static int rank(Relayer r) {
+            if (r.status == RS_SLASHED) {
+                return r.rejectedAt > 0L ? 0 : 1;
+            }
+            return r.status == RS_REJECTED ? 2 : 3;
+        }
+
+        /** The record may be compacted now (compactRelayers). */
+        static boolean due(Relayer r, Gov gov, long now) {
+            if (r.status == RS_REJECTED) {
+                return now >= r.rejectedAt + REJECTED_KEEP_MS;
+            }
+            return r.status == RS_SLASHED && now >= r.slashedAt + SLASHED_KEEP_MS
+                    && (r.appealHash != null || r.proverProposal) && !gov.reserveOpen(r.id, now);
+        }
+
+        // ---- getBounds ------------------------------------------------------------------------------
+
+        private static String sb(long size, long bound) {
+            return Json.obj().put("size", size).put("bound", bound).end();
+        }
+
+        /**
+         * getBounds (Task 18): every bounded collection of the state with its current size and its
+         * bound, {"name":{"size","bound"},...} in the order of the README table.
+         */
+        String bounds(long now) {
+            int asks = book.asks.length / Book.ASK;
+            int pool = 0;
+            for (int r : reg.poolRefs) {
+                pool += r > 0 ? 1 : 0;
+            }
+            int maxReserve = 0;
+            for (byte[] e : gov.props.values()) {
+                Proposal p = Gov.decode(e);
+                maxReserve = Math.max(maxReserve, p.payees == null ? 0 : p.payees.length / Gov.RESERVE_PAYEE);
+            }
+            int maxPayees = 0;
+            for (byte[] l : rewards.lists.values()) {
+                maxPayees = Math.max(maxPayees, (l.length - 8) / Rewards.PAYEE);
+            }
+            return Json.obj()
+                    .raw("holders", sb(ledger.holders(), MAX_HOLDERS))
+                    .raw("allowances", sb(ledger.allowanceCount(), MAX_ALLOWANCE_ENTRIES))
+                    .raw("claims", sb(cs.claimableCount(), MAX_CLAIMABLE))
+                    .raw("returnAddresses", sb(cs.ret.length / CsBook.RET, MAX_RETURN_ADDRESSES))
+                    .raw("bondDeposits", sb(cs.bondDepositCount(), MAX_BOND_DEPOSITS))
+                    .raw("pendingMints", sb(mints.pending.size(), MINT_WINDOW))
+                    .raw("mintedAbove", sb(mints.mintedAbove.size(), MINT_WINDOW))
+                    .raw("mintRecords", sb(mints.records.size(), MAX_MINT_RECORDS))
+                    .raw("recentMints", sb(mints.recentMintCount(), MAX_MINT_RECORDS))
+                    .raw("mintConflicts", sb(mints.conflicts.size(), MAX_CONFLICTS))
+                    .raw("withdrawalRecords", sb(withdrawals.kept(), 2 * WITHDRAWAL_BUCKET - 1))
+                    .raw("withdrawalRoots", sb(withdrawals.roots.length / 32, ROOT_FOLD - 1))
+                    .raw("withdrawalFolds", sb(withdrawals.folds(), MAX_ROOT_FOLDS))
+                    .raw("relayers", sb(reg.relayers.size(), MAX_RELAYERS))
+                    .raw("applications", sb(reg.count(RS_APPLIED), MAX_APPLIED))
+                    .raw("signerKeys", sb(reg.signerCount(), MAX_SIGNER_HISTORY))
+                    .raw("nonceFloors", sb(reg.nonceFloorCount(), MAX_SIGNER_HISTORY))
+                    .raw("signerSets", sb(reg.setCount(), MAX_SIGNER_SETS))
+                    .raw("olderSetHashes", sb(reg.olderSetHashCount(), MAX_OLD_SET_HASHES))
+                    .raw("setMembers", sb(pool, MAX_SIGNER_HISTORY))
+                    .raw("attestTallies", sb(attest.exact.size(), Attest.MAX_TALLIES))
+                    .raw("attestLists", sb(attest.elems.size(), Attest.MAX_LIST_TALLIES))
+                    .raw("reportBodies", sb(attest.waitingBodies(), MAX_REPORT_BODIES))
+                    .raw("recentTrusted", sb(trust.recentCount(), MAX_RECENT_TRUSTED))
+                    .raw("digestPeriods", sb(digests.periods(), Digests.KEPT))
+                    .raw("voters", sb(voters.count(), MAX_VOTERS))
+                    .raw("proposals", sb(gov.props.size(), Gov.MAX_PROPOSALS))
+                    .raw("openProposals", sb(gov.openCount(now, false), Gov.MAX_OPEN))
+                    .raw("autoProposals", sb(gov.openCount(now, true), Gov.MAX_AUTO_OPEN))
+                    .raw("reserveLists", sb(gov.listsOpen(now), Gov.MAX_RESERVE_LISTS))
+                    .raw("reservePayees", sb(maxReserve, Gov.MAX_RESERVE_PAYEES))
+                    .raw("versions", sb(life.versions.size(), MAX_VERSIONS))
+                    .raw("asks", sb(asks, MAX_SIDE_ORDERS))
+                    .raw("bids", sb(book.openBids(), MAX_SIDE_ORDERS))
+                    .raw("bookRecords", sb(book.records(), MAX_BOOK_RECORDS))
+                    .raw("bandDays", sb(band.days.size(), Band.MAX_DAYS))
+                    .raw("payeeLists", sb(rewards.lists.size(), MAX_RELAYERS))
+                    .raw("payees", sb(maxPayees, Rewards.MAX_PAYEES))
+                    .raw("pendingShares", sb(rewards.pending.size(), MAX_RELAYERS))
+                    .raw("departedShares", sb(rewards.departed.size(), Rewards.MAX_DEPARTED))
+                    .raw("owed", sb(rewards.owedCount(), Rewards.MAX_OWED))
+                    .raw("pausers", sb(pause.pausers.size(), MAX_RELAYERS))
+                    .end();
+        }
+    }
+
+    // =============================================================================================
     // Outer contract: state and methods
     // =============================================================================================
 
@@ -9596,83 +9991,20 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     /** Start of every state-changing method: the time read once, lazy updates, the state matrix. */
     private long begin(int method) {
         long now = life.tick(getBlockchainTimeMills());
-        int lazy = 0;
-        if (life.state == ST_NORMAL) {
-            // Decision 30: epoch roll → band roll → digest snapshot → slot buyback (unless paused or blocked) → …
-            if (rewards.roll(now, registry, params)) {
-                lazy = refreshTouched(rewards.touched, now);    // the participation rule of the roll (§8.6)
-            }
-            band.roll(now / DAY_MS, params, life.conservativePrice, Band.pausedFrom(pause));
-            // §7.6: the digest snapshot at the first call of the hour
-            digests.snapshot(now / HOUR_MS, ledger.totalSupply, withdrawals.next(), registry.currentNonce(),
-                    mints.mintedBelow);
-            if (rewards.lastDay < now / DAY_MS) {
-                rewards.expectDay(now / DAY_MS, activeMask());
-            }
-            if (rewards.slotDue(now)) {
-                // the hour's snapshot: one digest expected of the Active relayers and of those Inactive
-                // for participation alone (their recovery is measured, fix round 1; Decision 17)
-                rewards.expectHour(activeMask() | registry.participationOnlyMask());
-                buybackSlot(now);
-            }
-        }
-        mints.expire(now, MAX_LAZY - MAX_STATUS_UPDATES - lazy);
-        if (life.state == ST_NORMAL) {
-            // Decision 30: … → mint expiry → proposals (and the auto proposals, N10) → excess bond releases
-            World w = world();
-            gov.lazy(now, w);
-            Relayer me = registry.byNodeWallet(initiator);
-            if (!pause.on && gov.releaseDue(me, now) && csBook.canCredit(me.csReturn)
-                    && (!life.boundAtBlock(me) || life.boundReleaseOk(me, now))) {
-                gov.releaseExcess(me, now, w);  // the caller's own release (D21); never throws here
-            }
-        }
+        lazy().run(now, MAX_LAZY);     // Decision 30: the fixed order, 50 updates (Lazy)
         Gate.check(method, life, pause, now);
         return now;
+    }
+
+    /** The lazy runner and getBounds over the areas of this contract (not state). */
+    private Lazy lazy() {
+        return new Lazy(life, params, ledger, pause, csBook, mints, rewards, withdrawals, registry, attestations,
+                trust, digests, voters, book, band, gov, contractAddress, initiator);
     }
 
     /** The areas governance reads and changes (not state). */
     private World world() {
         return new World(params, life, registry, pause, mints, csBook, contractAddress);
-    }
-
-    /**
-     * The status refresh after an epoch roll: the relayers holding the slots of touched (lowest
-     * slot first, at most MAX_STATUS_UPDATES - 1; the rest move at their next call or an
-     * updateStatus). No signer set is recorded here: the method's own end (settleStatuses,
-     * leave, rotateSigner) or the next such call records it, so a call records at most one set
-     * (fix round 1). Returns the refreshes made, taken from the call's lazy-update budget.
-     */
-    private int refreshTouched(long touched, long now) {
-        Relayer[] bySlot = registry.slotTable();
-        int n = 0;
-        for (long m = touched; m != 0L && n < MAX_STATUS_UPDATES - 1; m &= m - 1) {
-            Relayer x = bySlot[Long.numberOfTrailingZeros(m)];
-            if (x != null) {
-                refresh(x, now);
-                n++;
-            }
-        }
-        return n;
-    }
-
-    /**
-     * The buyback of the hour slot (§8.4 step 3, D1): at most min(sliceBudget, buybackFund) csUSDC
-     * of the lowest asks inside the day's band, no price limit, no fee, at most 25 fills; skipped
-     * (the slot consumed) while paused or blocked. The fund pays the makers (Ledger.settle: they
-     * hold an entry or a reserved slot), the CS stay in the rewards (csBought, §10 I4), the fills
-     * count in the band like any other. Never throws.
-     */
-    private void buybackSlot(long now) {
-        boolean skip = (Gate.conditions(life, pause, now) & (Gate.C_PAUSED | Gate.C_BLOCKED)) != 0;
-        TakeResult r = rewards.runSlot(now, skip, book, band, params, contractAddress);
-        if (r == null || r.fills.isEmpty()) {
-            return;
-        }
-        band.recordAll(r, contractAddress, now / DAY_MS, params);
-        for (Fill f : r.fills) {
-            ledger.settle(f.maker, f.usdc);
-        }
     }
 
     /** A checked Credits address, returned unchanged (base58 of 32 bytes). */
@@ -9779,15 +10111,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (isRelayerWallet(initiator)) {
                 throw err("state", "a relayer pays no bond deposit");
             }
-            BigDecimal total = csBook.addBondDeposit(initiator, cs, params.bondAmount, now, new CsBook.Applied() {
+            BondPaid paid = csBook.payBond(initiator, cs, params.bondAmount, now, new CsBook.Applied() {
                 @Override
                 public boolean has(String wallet) {
                     return hasApplication(wallet);
                 }
             });
-            String ret = "bond " + total.toPlainString();
-            if (csBook.evictedWallet != null) {
-                ret += " evicted " + csBook.evictedWallet + " " + csBook.evictedAmount.toPlainString();
+            String ret = "bond " + paid.total.toPlainString();
+            if (paid.evictedWallet != null) {
+                ret += " evicted " + paid.evictedWallet + " " + paid.evictedAmount.toPlainString();
             }
             return ret;
         }
@@ -11462,6 +11794,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     @Getter
     public String getApproved() {
         return gov.approvedJson(life);
+    }
+
+    /**
+     * Every bounded collection of the state with its current size and its bound (Task 18, §5.1):
+     * {"holders":{"size","bound"},"allowances":{...},...} in the order of the README's bounds table.
+     * Sizes as stored (the lazy updates of the next call may still shrink them).
+     */
+    @Getter
+    public String getBounds() {
+        return lazy().bounds(Math.max(getBlockchainTimeMills(), life.lastTime));
     }
 
     @Getter

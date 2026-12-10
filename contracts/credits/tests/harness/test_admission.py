@@ -155,6 +155,27 @@ def test_rejected_after_14_days(bridge, clock):
                  S(b58(r4.csreturn)), S(r4.url), S(r4.api), S("v1"), S(w), S(s), prefix="address")
 
 
+def test_rejected_bond_not_withdrawn_compacted_lazily(bridge, clock):
+    """Task 18: a Rejected record whose bond is not withdrawn is compacted by the lazy update of any
+    call 30 days after the rejection, its bond credited to csReturn; getBounds counts it until then."""
+    rels, r4 = setup(bridge, clock)
+    end = application(bridge, r4)["voteEnd"]
+    clock.set(end)
+    assert bridge.ok(rels[0].node, "activate", L(r4.id)) == "Rejected"
+    b = bridge.getj("getBounds")
+    assert b["relayers"] == {"size": 4, "bound": 64} and b["applications"] == {"size": 0, "bound": 8}
+    clock.set(end + 30 * DAY_MS - 1)
+    bridge.ok(rels[0].node, "updateStatus", L(rels[0].id))
+    assert bridge.getj("getRelayer", L(r4.id))["status"] == "Rejected"
+    clock.set(end + 30 * DAY_MS)
+    bridge.ok(rels[0].node, "updateStatus", L(rels[0].id))
+    assert bridge.get("getRelayer", L(r4.id)) == ""
+    assert bm.Decimal(bridge.get("getCsClaimable", S(b58(r4.csreturn)))) == bm.Decimal("100000")
+    assert bridge.getj("getBounds")["relayers"]["size"] == 3
+    bridge.fails(r4.node, "withdrawBond", prefix="not relayer")
+    bridge.accounts()
+
+
 def test_vote_clock_stops_while_paused(bridge, clock):
     """Finding 9: a 2-day pause during the vote moves voteEnd by 2 days; activate is refused while
     paused, voteApplication is not."""

@@ -258,8 +258,11 @@ def test_appeal_within_30_days(bridge, clock, rels7, alice):
     # N10: the automatic pay-prover proposal (Task 16 stub) 30 days after a slash without appeal
     assert bridge.ok(alice, "updateStatus", L(r6.id)) == "Slashed"
     assert bridge.getj("getReserve", L(r6.id))["proverProposal"] is True
-    assert bridge.ok(alice, "updateStatus", L(r5.id)) == "Slashed"
-    assert bridge.getj("getReserve", L(r5.id))["proverProposal"] is False
+    # Task 18 (N10): r5 appealed and no reserve proposal concerns it: compacted 30 days after the slash
+    # by the same lazy update (r6 is kept: its pay-prover proposal is open); the reserve stays in the total
+    bridge.fails(alice, "updateStatus", L(r5.id), prefix="state")
+    assert bridge.get("getReserve", L(r5.id)) == ""
+    assert bridge.get("getRelayer", L(r5.id)) == ""
     a = bridge.accounts()
     assert a["reserve"] == "200000.000000"
 

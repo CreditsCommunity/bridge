@@ -91,9 +91,10 @@ final class CsBookTest {
         fill(b, 64, 2000L);
         b.putBondDeposit(w(7), b.bondDeposit(w(7)), 1000L);
         long now = 1000L + WEEK;
-        Check.eq("10000.000000", b.addBondDeposit(N, d("10000"), d("100000"), now).toPlainString());
-        Check.eq(w(7), b.evictedWallet);
-        Check.eq("10000.000000", b.evictedAmount.toPlainString());
+        CsUsdcBridge.BondPaid paid = b.payBond(N, d("10000"), d("100000"), now, null);
+        Check.eq("10000.000000", paid.total.toPlainString());
+        Check.eq(w(7), paid.evictedWallet);
+        Check.eq("10000.000000", paid.evictedAmount.toPlainString());
         Check.eq("10000.000000", b.claimableOf(w(7)).toPlainString());
         Check.isTrue(b.bondDeposit(w(7)) == null && b.bondDepositAt(w(7)) == null);
         Check.eq(64, b.bondDepositCount());
@@ -112,7 +113,6 @@ final class CsBookTest {
         Check.throwsPrefix("limit", () -> b.addBondDeposit(N, d("10000"), d("100000"), 1000L + WEEK - 1));
         Check.eq(64, b.bondDepositCount());
         Check.isTrue(b.claimableCount() == 0);
-        Check.isTrue(b.evictedWallet == null);
     }
 
     static void testEvictionOrderAndApplicants() {
@@ -121,18 +121,13 @@ final class CsBookTest {
         b.putBondDeposit(w(10), b.bondDeposit(w(10)), 500L);
         CsUsdcBridge.CsBook.Applied applied = x -> x.equals(w(0)) || x.equals(w(1)) || x.equals(w(10));
         long now = 1000L + WEEK;
-        b.addBondDeposit(N1, d("10000"), d("100000"), now, applied);
-        Check.eq(w(2), b.evictedWallet);                 // W10 has an application; tie goes to wallet order, W00/W01 applied
-        b.addBondDeposit(N2, d("10000"), d("100000"), now, applied);
-        Check.eq(w(3), b.evictedWallet);
+        Check.eq(w(2), b.payBond(N1, d("10000"), d("100000"), now, applied).evictedWallet);                 // W10 has an application; tie goes to wallet order, W00/W01 applied
+        Check.eq(w(3), b.payBond(N2, d("10000"), d("100000"), now, applied).evictedWallet);
         CsUsdcBridge.CsBook.Applied none = x -> false;
-        b.addBondDeposit(N3, d("10000"), d("100000"), now, none);
-        Check.eq(w(10), b.evictedWallet);                 // oldest last payment first
-        b.addBondDeposit(N4, d("10000"), d("100000"), now, none);
-        Check.eq(w(0), b.evictedWallet);
+        Check.eq(w(10), b.payBond(N3, d("10000"), d("100000"), now, none).evictedWallet);                 // oldest last payment first
+        Check.eq(w(0), b.payBond(N4, d("10000"), d("100000"), now, none).evictedWallet);
         // an existing depositor never evicts anyone
-        b.addBondDeposit(w(5), d("10000"), d("100000"), now, none);
-        Check.isTrue(b.evictedWallet == null);
+        Check.isTrue(b.payBond(w(5), d("10000"), d("100000"), now, none).evictedWallet == null);
     }
 
     /** Claims keep their exact BigDecimal (scale and value) through the 49-byte record. */
@@ -169,8 +164,7 @@ final class CsBookTest {
         fill(b, 62, 2000L);
         b.addBondDeposit(sLo, d("10000"), d("100000"), 1000L);
         b.addBondDeposit(sHi, d("10000"), d("100000"), 1000L);
-        b.addBondDeposit(N, d("10000"), d("100000"), 1000L + WEEK);
-        Check.eq(sHi, b.evictedWallet);
+        Check.eq(sHi, b.payBond(N, d("10000"), d("100000"), 1000L + WEEK, null).evictedWallet);
     }
 
     private static byte[] key32(java.math.BigInteger v) {
@@ -249,8 +243,7 @@ final class CsBookTest {
         c.takeForDelivery(Keys.wallet(6, 0));
         fill(c, 64, 1000L);
         c.credit(w(9), d("1"));                       // takes the freed slot
-        c.addBondDeposit(N, d("10000"), d("100000"), 1000L + WEEK);
-        Check.eq(w(9), c.evictedWallet);
+        Check.eq(w(9), c.payBond(N, d("10000"), d("100000"), 1000L + WEEK, null).evictedWallet);
         Check.eq("10001", c.claimableOf(w(9)).stripTrailingZeros().toPlainString());
     }
 

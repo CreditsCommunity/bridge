@@ -102,7 +102,9 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Gov (Task 16): 48 proposals of the longest text a kind accepts (120 characters), 4 of them with 16 reserve payees | 13,512 |
 | **Total** (budget 1,638,400) | **1,618,738** |
 
-A balance costs 40 bytes; 19,662 bytes are left for Task 18 (20,332 before Task 17, 34,351 before Task 16). The payee bound of Task 15 costs
+A balance costs 40 bytes; 19,662 bytes are left (20,332 before Task 17, 34,351 before Task 16; Task 18
+adds no state: the lazy runner and `getBounds` are views, and counting `Rejected` records in the 64
+removes the records the worst case above did not count). The payee bound of Task 15 costs
 about (2 × 64 + 8) × 40 = 5,440 bytes per payee step (the current lists and the copies kept by the
 pending and departed shares). The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
@@ -175,6 +177,64 @@ canonical base58 is accepted: `address`), Polygon addresses as 20 bytes, hashes 
 
 Getters keep their output formats; ties that a former `TreeMap<String, …>` broke by text order
 still do (the bond-deposit eviction compares the base58 texts).
+
+## Bounded state, compaction and lazy work (Task 18; §5.1, §5.11, Decision 30)
+
+**Bounds.** Every collection of the state has a bound in code; a call that would exceed it throws
+`limit` before any change, or the collection evicts as documented. `getBounds()` reports each one
+(`unit/BoundsTest.java` asserts each bound):
+
+| `getBounds` key | Collection | Bound | Beyond it |
+|---|---|---:|---|
+| `holders` | csUSDC balances | 14,000 (`HOLDER_CAP`) | `limit` (transfers, new makers, sells); the mint and `settle` are exempt (known risk 1) |
+| `allowances` | non-zero allowances | 512 (20 per owner) | `limit` |
+| `claims` | CS claims | 1,024 | a claim below 0.001 CS goes to the dust, else `limit` (see "Full claimable table") |
+| `returnAddresses` | return addresses (canonical 32-byte base58 only, `address`) | 512 | `limit` |
+| `bondDeposits` | bond deposits | 64 | the stalest evictable deposit goes to its claim, else `limit` |
+| `pendingMints`, `mintedAbove` | approvals / minted ids above the watermark | `MINT_WINDOW` 256 | `limit` for ids ≥ `mintedBelow` + 256; pending entries expire after 30 days (lazy) |
+| `mintRecords`, `recentMints` | minted records, mint times of the last 10 minutes | 256 | the oldest dropped |
+| `mintConflicts` | mint-mismatch conflicts | 16 | the oldest dropped |
+| `withdrawalRecords`, `withdrawalRoots`, `withdrawalFolds` | full records, bucket roots, fold roots | 511, 1,023, 256 | compacted into a root every 256, roots folded every 1,024; `limit` after 256 folds |
+| `relayers`, `applications` | relayer records (Rejected included until compacted), Applied ones | 64, 8 | `limit` |
+| `signerKeys`, `nonceFloors`, `setMembers` | signer keys ever, nonce floors, member pool slots | 2,048 each | `limit` (keys; the others follow the keys) |
+| `signerSets`, `olderSetHashes` | sets in full, older set hashes | 64, 256 | older sets as hashes; the oldest hash dropped |
+| `attestTallies`, `attestLists`, `reportBodies` | exact-payload keys (4 hashes each), list keys, report chunks waiting | 194, 4, 8 | the open hash with the fewest counted submitters evicted, else `limit`; 2 periods per kind (30 report days), the older dropped; `limit` |
+| `recentTrusted` | trusted wallets of the 30-day window | 1,024 | `limit` |
+| `digestPeriods` | digest periods (64 hashes each) | 2 | the older dropped; one hash per slot (`limit`) |
+| `voters` | registered voters | 1,024 | stale voters evicted lazily; a registration evicts the oldest evictable one, else `limit` |
+| `proposals`, `openProposals`, `autoProposals`, `reserveLists`, `reservePayees` | records, open relayer proposals (3 per creator, the last 4 reserved), open automatic ones, open reserve lists, payees per list | 48, 32, 4, 4, 16 | a closed record evicted, else `limit`; `limit`; later calls |
+| `versions` | admitted versions | 16 | `limit` |
+| `asks`, `bids`, `bookRecords` | open asks, open bids, all records (20 per wallet) | 1,000, 1,000, 2,100 | a strictly better order evicts the worst; the oldest closed bid evicted; else `limit` |
+| `bandDays` | daily volumes | 8 | the oldest dropped |
+| `payeeLists`, `payees`, `pendingShares`, `departedShares`, `owed` | payee lists, payees per list, pending shares (one per slot), departed shares, owed wallets | 64, 16, 64, 8, 256 | `limit` (payees, departed: `applyRelayer`); a share that does not fit owed is kept for a later close |
+| `pausers` | pausers of the episode (reason ≤ 80 characters) | 64 | `limit` |
+
+`getBounds()` → `{"holders":{"size","bound"},"allowances":{"size","bound"},...}`, the keys in the order
+of the table (sizes as stored: the next call's lazy updates may lower them).
+
+**Lazy work** (`Lazy.run(now, 50)`, every state-changing call, before the state matrix): epoch roll
+(with the status refresh of at most 15 relayers) → band roll → digest snapshot → slot buyback (skipped
+while paused or blocked) → mint expiry → proposals → relayer compaction → voter eviction → auto
+proposals → the caller's excess bond release. The steps up to the buyback are bounded by themselves
+(≤ 15 refreshes, one band roll of ≤ 60 steps, one snapshot, ≤ 25 fills), always run and charge their
+updates (the refreshes, one each for a band roll, a snapshot and a slot) to the call's 50; the later
+steps take what is left, one unit per record changed (a mint entry or time dropped, a proposal decided,
+removed or stripped of its list, a record compacted, a voter evicted, a proposal created, the release),
+and stop when it runs out. Each works from the state, so the next call resumes where it stopped (200
+expired mint entries: 4 calls of 50). Outside Normal only the mint expiry runs. Measured at the bounds
+(the whole state of `StateBudgetTest`, a roll with 15 refreshes, a slot of 25 fills, the rest of the
+budget on each step in turn): 2–8 ms per call JIT-warm in the unit runner (15 ms on a loaded machine),
+≈ 107 ms with `-Xint` (`BoundsTest.testLazyWorstCallTiming`).
+
+**Compaction** (`Lazy.compactRelayers`, always through `Registry.compact`, which keeps the node wallet's
+`bindNonce` as its nonce floor and the signer key in the history): `Slashed` records that were
+`Rejected` applications first, then the other `Slashed` ones, then `Rejected` ones, by id. A `Slashed`
+record goes 30 days after the slash once its automatic pay-prover proposal was created or it appealed
+(so the N10 proposal is never skipped: compaction runs before the auto proposals) and no reserve
+proposal concerning it is open; the rest of its reserve stays in `slashReserveCs`. A `Rejected` record
+goes at `withdrawBond`, or 30 days after the rejection: its bond is credited to `csReturn` when a claim
+slot takes it (otherwise it waits). `Exited` and `Cancelled` records are compacted by the call that
+makes them so.
 
 ## csUSDC holder policy (D24)
 
@@ -287,6 +347,7 @@ the order shown; amounts are strings.
 | `getVoters(from, count)` | `[{"slot","wallet","registeredAt","eligible"}]`: the registered voters with slot ≥ `from`, by slot, at most `count` (≤ 100); the list the relayers attest (Decision 26) |
 | `getApplication(id)` | `{"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
 | `getReserve(relayerId)` | `{"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}`: the slash reserve of a slashed relayer whose record is kept (`appealHash` `""` = no appeal; `proverProposal` the automatic pay-prover proposal was created), or `""` |
+| `getBounds()` | `{"<collection>":{"size","bound"},...}`: every bounded collection of the state, as stored (see "Bounded state, compaction and lazy work") |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","rewards","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `fund` the buyback fund; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; `rewards` (Task 15): CS the slots bought and not yet credited (the current epoch's, the pending and departed shares, the carry, the owed amounts); claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 | `getEpoch()` | `{"epochIndex","epochStart","epochEnd","lastSlot","buybackFund","epochFund","sliceBudget","slotCs","slotSpent","csBought","carry","rollDue","pending","owed","payees"}` as stored (Task 15; the next state-changing call rolls when `rollDue`): `slotCs`/`slotSpent` what the last slot bought and paid; `csBought` the CS bought in the current epoch; `carry` CS for the next epoch's pot; `pending` `[{"relayerId","departed","csReturn","share","ownerShare","epoch","payees"}]` (shares not paid yet, by slot, then the departed ones, with the epoch of their payee list and its length); `owed` `[{"wallet","amount"}]` (reward parts waiting for a claim slot); `payees` `[{"relayerId","epoch","count"}]` (accepted lists) |
 | `getAsks(count)`, `getBids(count)` | `[{"id","side","owner","price","remaining","filledCs","at"}]`: open orders best first (asks lowest price, bids highest, then id), at most `count` (≤ 100); a closed bid (remaining 0, CS to collect) is not listed |
@@ -464,7 +525,11 @@ false, or one without an accepted positive value for 90 days (counted from its r
 when it never had one), and never one whose vote is marked on an open (`Applied`) application
 (evicted and later admitted as a relayer, it could otherwise vote twice on the same application);
 with none it is refused (`limit`, finding 3). A wallet registers once
-(`state`). The pending `voters` tallies of a reused slot are cleared.
+(`state`). The pending `voters` tallies of a reused slot are cleared. The lazy update (Task 18) also
+evicts **stale** voters, without an accepted positive value for 90 days (also one accepted false that
+long), never one whose vote is marked on an open application, and drops free slots at the end of the
+table; a voter accepted false more recently stays registered (`getVoter` `eligible` 0) until a
+registration needs its slot.
 
 **The `voters` attestation** (Normal, Active relayers): `chunkIndex|chunkCount|wallet:E,...`, the
 registered voters sorted by raw key, 64 per chunk (≤ 16 chunks), period today or yesterday. Each
@@ -506,7 +571,9 @@ extends it (Task 10 ruling).
 passed and before `voteEnd` → `vote`; not passed at or after `voteEnd` → `Rejected` (`rejectedAt`;
 the slot is freed at once, its approvals and attestations cleared when it is reused, Decision 8;
 `withdrawBond` 7 days later credits the bond to `csReturn` after the free-claim-slot check and
-compacts the record; then the node wallet may bond and apply again, with a new signer key, M1).
+compacts the record; a bond not withdrawn is credited to `csReturn` by the lazy compaction 30 days after
+the rejection, when a claim slot takes it, Task 18; then the node wallet may bond and apply again, with
+a new signer key, M1).
 Passed: with the conditions accepted true on today or yesterday (the last decided day all true,
 Decision 23) and `N < 64` → `Active`, the vote data dropped, and a new signer set recorded when the
 membership allows one (`Registry.syncSignerSet`: at least 2 members, the next nonce, sorted by
@@ -584,10 +651,11 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   days of 168 hour slots from `epochStart`, the start of the hour of the first call in Normal. The
   first call after an epoch ends rolls it (whole epochs, whether or not `closeEpoch` ran):
   `epochFund` = the whole fund at that moment, `sliceBudget = floor6(epochFund / 168)`; fees that
-  arrive later wait for the next roll. Lazy order in every call (Decision 30): epoch roll (and the
-  status refresh of at most 15 relayers whose participation flag changed, taken from the call's 50
-  lazy updates: the mint expiry gets 34 minus them) → band roll of the UTC day → digest snapshot →
-  slot buyback → mint expiry → Gate → method body. The roll records no signer set: the method's
+  arrive later wait for the next roll. Lazy order in every call (Decision 30, `Lazy.run`; see "Bounded
+  state, compaction and lazy work"): epoch roll (and the status refresh of at most 15 relayers whose
+  participation flag changed) → band roll of the UTC day → digest snapshot → slot buyback → mint
+  expiry → proposals → relayer compaction → voter eviction → auto proposals → excess bond release →
+  Gate → method body, within the call's 50 lazy updates. The roll records no signer set: the method's
   own end (`settleStatuses`, `leave`, `rotateSigner`) or the next such call does, so a call records
   at most one set. A call that fails keeps none of it.
 - **Slots** (D1 option d). The first call of each hour slot (block time; a regressing time is the
@@ -887,7 +955,9 @@ wallet's nonce: 0, or the `bindNonce` its last compacted record reached (`signat
 not a registered signer key, an `evmSigner` different from `evmWallet`, never registered before (M1)
 and not a relayer's `evmWallet`, a `csReturn` other than the contract, an `https://` `signatureUrl`
 (≤ 200 characters) and a `nodeApi` of 1–128 printable characters (`address`). At most 8 `Applied`
-and 64 records that are not `Exited`, `Cancelled` or `Rejected` (`limit`). The record gets the
+and 64 records in all (`limit`): `Exited` and `Cancelled` records are compacted at once, and a
+`Rejected` record counts until it is compacted (`withdrawBond`, or the lazy compaction 30 days after the
+rejection; Task 18, so the map never holds more than 64 records). The record gets the
 lowest free slot (0–63); the mint approvals left by the slot's previous holder are cleared first
 (Decision 8).
 
@@ -929,7 +999,8 @@ The rules run lazily: for the caller's record at the start of every relayer meth
 (`approveMint`, `attest`, `submitDigest`, `setSignatureUrl`, `setRelayerReturn`, `rotateSigner`,
 `leave`), for the relayers a call marks (orphans, divergence, a decided conditions day) at its end, and
 for any relayer through `updateStatus(id)` (anyone; returns the status). A call refreshes at most 16
-records (`MAX_STATUS_UPDATES`, within the 50 lazy updates; mint expiry takes the other 34); the rest
+records (`MAX_STATUS_UPDATES`: at most 15 by the lazy epoch roll, which charges them to the 50 lazy
+updates, and at most 16 by the method itself, the caller and the relayers it marked); the rest
 keep their marks and move at their next call or `updateStatus`. Relayers call `updateStatus` for the
 others each cycle, since membership also changes with time alone.
 
@@ -990,11 +1061,12 @@ slashed relayer's id. Open in every state once linked (C1): Normal, paused, full
 2. The signer is a key of `signerHistory`, current or rotated (M1), whose record is kept and still
    holds a bond: `bondCs > 0`, not `Exited`, `Slashed` or `Cancelled` (so an `Applied`, `Active`,
    `Inactive`, `Exiting` or `Rejected`-with-bond record); otherwise `proof`. A `Rejected` record is
-   terminal (no slot, not counted in the 64), but `Slashed` is not: each of the K `Rejected` records
-   still holding its bond can be slashed, so the non-terminal record count can exceed 64 by K
-   (`applyRelayer` then refuses `limit` until records are compacted). Task 18 compacts `Slashed`
-   records (Rejected-origin ones first) 30 days after the slash once no reserve proposal concerning
-   them is open (N10; `Gov.reserveOpen`, Task 16).
+   terminal (no slot) but counts in the 64 records until compacted (Task 18), so slashing one never
+   takes the map past 64. The lazy compaction (Task 18) removes `Slashed` records (Rejected-origin ones
+   first) 30 days after the slash once their automatic pay-prover proposal was created (or they
+   appealed) and no reserve proposal concerning them is open (N10; `Gov.reserveOpen`); what is left
+   of the reserve stays in `slashReserveCs` (`getAccounts` `reserve`), and no reserve proposal can
+   name the record any more (`state`).
 3. The prover (caller) is neither the relayer's node wallet nor its `csReturn` (`proof`). The
    relayer's `evmWallet` and `evmSigner` are Polygon keys and name no Credits wallet, so nothing
    more can be checked: a relayer proving its own signature from another wallet loses the whole

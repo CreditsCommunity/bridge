@@ -65,7 +65,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             M_PROVE_FALSE = 20, M_SUBMIT_DIGEST = 21, M_UPDATE_STATUS = 22, M_REGISTER_VOTER = 23,
             M_VOTE_APPLICATION = 24, M_ACTIVATE = 25, M_APPEAL = 26, M_PLACE_BID = 27, M_BUY = 28,
             M_CANCEL_ORDER = 29, M_CLAIM_ORDER = 30, M_PAUSE = 31, M_APPROVE_UNPAUSE = 32,
-            M_BUYBACK_TICK = 33, M_CLOSE_EPOCH = 34;
+            M_BUYBACK_TICK = 33, M_CLOSE_EPOCH = 34, M_PROPOSE = 35, M_VOTE = 36, M_EXECUTE = 37,
+            M_RELEASE_EXCESS = 38;
 
     // attestation kinds (§5.8): the kind argument of attest, as given
     static final String K_CONDITIONS = "conditions", K_PARTICIPATION = "participation", K_VAULT = "vault",
@@ -3483,6 +3484,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             r.prover = prover;
             r.slashedAt = now;
             r.bondCs = Amt.ZERO;
+            r.excessReleaseAt = 0L;     // D21: an excess release is void once slashed
             if (r.status == RS_APPLIED) {
                 Voters.dropVotes(r);
             }
@@ -5443,17 +5445,1048 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
     }
 
-    /** Governance (Task 16). */
-    static final class Gov {
-        private Gov() {
+    /**
+     * What governance reads and changes: the other areas, passed by the caller (not state: built per
+     * call by the contract, by hand in GovTest).
+     */
+    static final class World {
+        final Params params;
+        final Life life;
+        final Registry reg;
+        final PauseState pause;
+        final Mints mints;
+        final CsBook cs;
+
+        World(Params params, Life life, Registry reg, PauseState pause, Mints mints, CsBook cs) {
+            this.params = params;
+            this.life = life;
+            this.reg = reg;
+            this.pause = pause;
+            this.mints = mints;
+            this.cs = cs;
+        }
+    }
+
+    /** A proposal as Gov shows it (a view: Gov keeps packed records). */
+    static final class Proposal {
+        long id;
+        int kindCode;
+        String kind;
+        String key;
+        String value;
+        long creator;               // relayer id; -1 = created by the contract (auto)
+        long created;
+        long votingEnd;
+        long passedAt;
+        long executedAt;
+        long yesMask;
+        long noMask;
+        boolean twoThirds;
+        boolean riskLowering;       // at propose; re-checked at execution
+        boolean auto;
+        boolean failed;             // not passed at its voting end
+        byte[] payees;              // reserve reimbursement: key32 ‖ CS units, sorted by key (null = none)
+
+        long base() {
+            return Math.max(passedAt, votingEnd);
+        }
+
+        /** open, passed, executed, failed or expired at now (§8.7). */
+        String status(long now) {
+            if (executedAt > 0L) {
+                return "executed";
+            }
+            if (failed || (passedAt == 0L && now >= votingEnd)) {
+                return "failed";
+            }
+            if (passedAt == 0L) {
+                return "open";
+            }
+            return now > base() + Gov.DELAY_MS + Gov.EXEC_MS ? "expired" : "passed";
+        }
+
+        boolean closed(long now) {
+            String s = status(now);
+            return !"open".equals(s) && !"passed".equals(s);
+        }
+
+        /** When it closed (executed, failed at the voting end, expired at the window end). */
+        long closedAt() {
+            if (executedAt > 0L) {
+                return executedAt;
+            }
+            return passedAt == 0L ? votingEnd : base() + Gov.DELAY_MS + Gov.EXEC_MS;
+        }
+    }
+
+    /**
+     * Governance (§8.7, §5.4 propose/vote/execute, §5.10, §8.8 D4, §11; D20, D21, D22; Decisions 16,
+     * 22, 26, 27). Active relayers propose (at most MAX_OPEN open) and vote (slot masks, changeable
+     * until votingEnd = created + 14 days); passedAt is recorded at the first call where the yes
+     * votes of the Active relayers of that moment pass: more than half, or ceil(2N/3) for the
+     * two-thirds kinds (cap, bond, reserve, minDeposit, and the minWithdrawal parameter, §11). A
+     * proposal not passed at its voting end has failed. Execution (anyone) re-checks the votes and
+     * every hard cap, in [max(passedAt, votingEnd) + 7 d, + 21 d], or from passedAt for the
+     * risk-lowering kinds (a lower cap or price, a retired version, the block) and admitVersion
+     * (Decision 16). While paused only the risk-lowering kinds and the conflict resolution execute
+     * (the mint-mismatch pause ends only through it). Closed proposals are removed 21 days after
+     * they closed (lazy). The automatic pay-prover proposal (N10) is created by the lazy update.
+     *
+     * Storage (D24): one packed byte[] per proposal: H header bytes (id, creator, created, passedAt,
+     * executedAt, yes mask, no mask as longs; kind, flags, key and value lengths as bytes), the key
+     * and value text (ASCII), then the reserve payees (RESERVE_PAYEE bytes each). At most
+     * MAX_PROPOSALS records: a new one evicts a closed one (failed or expired first, then the oldest
+     * executed); MAX_OPEN relayer proposals and MAX_AUTO_OPEN automatic ones are open at a time.
+     */
+    static final class Gov implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final long VOTING_MS = 14L * DAY_MS;
+        static final long DELAY_MS = 7L * DAY_MS;
+        static final long EXEC_MS = 21L * DAY_MS;
+        static final long KEEP_CLOSED_MS = 21L * DAY_MS;
+        static final long RAISE_MS = 7L * DAY_MS;          // cap and price raises: at most x2 per 7 days (§11)
+        static final long VERSION_GRACE_MS = 14L * DAY_MS;  // retireVersion grace (Decision 16)
+        static final long EXCESS_MS = 30L * DAY_MS;         // D21
+        static final int MAX_OPEN = 32;                     // open relayer proposals (§5.1)
+        static final int MAX_AUTO_OPEN = 4;                 // open automatic pay-prover proposals
+        static final int MAX_PROPOSALS = 48;                // records kept, open and closed
+        static final int MAX_KEY = 80;
+        static final int MAX_VALUE = 120;
+        static final int MAX_RESERVE_PAYEES = 16;           // per reimbursement proposal (spec 100; D24)
+        static final int MAX_RESERVE_LISTS = 4;             // proposals holding a payee list
+        static final int RESERVE_PAYEE = 40;                // key32 ‖ CS units
+        static final int MAX_WEI_DIGITS = 30;
+
+        static final String[] KINDS = {"param", "admitVersion", "retireVersion", "price", "cap", "bond", "block",
+            "migration", "conflict", "reserve", "gasParams", "minDeposit"};
+        static final int K_PARAM = 0, K_ADMIT = 1, K_RETIRE = 2, K_PRICE = 3, K_CAP = 4, K_BOND = 5, K_BLOCK = 6,
+                K_MIGRATION = 7, K_CONFLICT = 8, K_RESERVE = 9, K_GAS = 10, K_MIN_DEPOSIT = 11;
+        static final String[] GAS_KEYS = {"gasFee", "gasPoolTarget", "maxRefundPerTx", "maxRefundGasPrice",
+            "maxRefundPerHour"};
+        /** The vault's GasPoolLib limits in wei: 0.1 POL, 500 POL, 5 POL, 5,000 gwei, 25 POL (§11, F3). */
+        static final BigInteger[] GAS_CAPS = {new BigInteger("100000000000000000"),
+            new BigInteger("500000000000000000000"), new BigInteger("5000000000000000000"),
+            new BigInteger("5000000000000"), new BigInteger("25000000000000000000")};
+
+        // record layout
+        static final int ID = 0, CREATOR = 8, CREATED = 16, PASSED = 24, EXECUTED = 32, YES = 40, NO = 48,
+                KIND = 56, FLAGS = 57, KLEN = 58, VLEN = 59, H = 60;
+        static final int F_AUTO = 1, F_LOWER = 2, F_TWO = 4, F_FAILED = 8;
+
+        final TreeMap<Long, byte[]> props = new TreeMap<>();
+        long nextId;
+        long capRaisedAt;           // last executed cap raise
+        long priceRaisedAt;         // last executed conservative-price raise
+
+        /** A proposal's value parsed and checked against the hard caps now. */
+        static final class Parsed {
+            BigDecimal a;
+            BigDecimal b;
+            BigInteger[] gas;
+            long ref;               // deposit id (conflict), relayer id (reserve)
+            boolean lowering;
+        }
+
+        static int kindCode(String kind) {
+            for (int i = 0; i < KINDS.length; i++) {
+                if (KINDS[i].equals(kind)) {
+                    return i;
+                }
+            }
+            throw err("mismatch", "unknown proposal kind " + kind);
+        }
+
+        static boolean twoThirds(int kind, String key) {
+            return kind == K_CAP || kind == K_BOND || kind == K_RESERVE || kind == K_MIN_DEPOSIT
+                    || (kind == K_PARAM && "minWithdrawal".equals(key));
+        }
+
+        // ---- the packed record --------------------------------------------------------------------
+
+        static Proposal decode(byte[] e) {
+            Proposal p = new Proposal();
+            p.id = Recs.getLong(e, ID);
+            p.creator = Recs.getLong(e, CREATOR);
+            p.created = Recs.getLong(e, CREATED);
+            p.votingEnd = p.created + VOTING_MS;
+            p.passedAt = Recs.getLong(e, PASSED);
+            p.executedAt = Recs.getLong(e, EXECUTED);
+            p.yesMask = Recs.getLong(e, YES);
+            p.noMask = Recs.getLong(e, NO);
+            p.kindCode = e[KIND];
+            p.kind = KINDS[p.kindCode];
+            int f = e[FLAGS];
+            p.auto = (f & F_AUTO) != 0;
+            p.riskLowering = (f & F_LOWER) != 0;
+            p.twoThirds = (f & F_TWO) != 0;
+            p.failed = (f & F_FAILED) != 0;
+            int kl = e[KLEN] & 0xff;
+            int vl = e[VLEN] & 0xff;
+            p.key = new String(e, H, kl, java.nio.charset.StandardCharsets.US_ASCII);
+            p.value = new String(e, H + kl, vl, java.nio.charset.StandardCharsets.US_ASCII);
+            int off = H + kl + vl;
+            p.payees = e.length > off ? Arrays.copyOfRange(e, off, e.length) : null;
+            return p;
+        }
+
+        private static int flags(byte[] e) {
+            return e[FLAGS];
+        }
+
+        private static long votingEnd(byte[] e) {
+            return Recs.getLong(e, CREATED) + VOTING_MS;
+        }
+
+        Proposal proposal(long id) {
+            byte[] e = props.get(id);
+            return e == null ? null : decode(e);
+        }
+
+        /** The yes votes of the Active relayers pass: > N/2, or ≥ ceil(2N/3) for a two-thirds kind (N ≥ 1). */
+        boolean passes(Proposal p, long activeMask, int n) {
+            return passes(p.yesMask, p.twoThirds, activeMask, n);
+        }
+
+        static boolean passes(long yesMask, boolean two, long activeMask, int n) {
+            if (n <= 0) {
+                return false;
+            }
+            int yes = Long.bitCount(yesMask & activeMask);
+            return two ? yes >= Registry.twoThirds(n) : 2 * yes > n;
+        }
+
+        /** The execution window {start, end} (inclusive) as decided at propose; {-1, -1} before passedAt. */
+        long[] window(Proposal p) {
+            if (p.passedAt == 0L) {
+                return new long[]{-1L, -1L};
+            }
+            long end = p.base() + DELAY_MS + EXEC_MS;
+            boolean now = p.riskLowering || p.kindCode == K_ADMIT;
+            return new long[]{now ? p.passedAt : p.base() + DELAY_MS, end};
+        }
+
+        // ---- values -------------------------------------------------------------------------------
+
+        /** A plain decimal (digits, at most one '.', ≤ 6 decimals, ≤ 20 integer digits); `mismatch` otherwise. */
+        static BigDecimal dec(String s, String what) {
+            int dot = -1;
+            if (s.isEmpty() || s.length() > 30) {
+                throw err("mismatch", what + ": a decimal number");
+            }
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '.' && dot < 0 && i > 0 && i < s.length() - 1) {
+                    dot = i;
+                } else if (c < '0' || c > '9') {
+                    throw err("mismatch", what + ": a decimal number without sign or exponent");
+                }
+            }
+            if ((dot >= 0 && s.length() - dot - 1 > 6) || (dot < 0 ? s.length() : dot) > 20) {
+                throw err("mismatch", what + ": at most 20 digits and 6 decimals");
+            }
+            BigDecimal v = new BigDecimal(s);
+            Amt.sane(v, 20, what);
+            return v;
+        }
+
+        /** A wei amount: a decimal integer of 1-30 digits without leading zeros; `mismatch` otherwise. */
+        static BigInteger wei(String s) {
+            if (s.isEmpty() || s.length() > MAX_WEI_DIGITS || (s.length() > 1 && s.charAt(0) == '0')) {
+                throw err("mismatch", "a wei amount is a decimal integer");
+            }
+            for (int i = 0; i < s.length(); i++) {
+                if (s.charAt(i) < '0' || s.charAt(i) > '9') {
+                    throw err("mismatch", "a wei amount is a decimal integer");
+                }
+            }
+            return new BigInteger(s);
+        }
+
+        private static void empty(String s, String what) {
+            if (!s.isEmpty()) {
+                throw err("mismatch", what + " is empty for this kind");
+            }
+        }
+
+        private static String[] split(String v, int n, String format) {
+            String[] f = v.split("\\|", -1);
+            if (f.length != n) {
+                throw err("mismatch", format);
+            }
+            return f;
         }
 
         /**
-         * Stub (Task 11): the automatic "pay prover" proposal (§8.8 D4 step 3, N10) for a relayer
-         * slashed 30 days ago without an appeal; Task 16 creates the proposal here. The record's
-         * proverProposal flag says it was called.
+         * The value of a proposal parsed and checked now, at propose and again at execute: every hard
+         * cap of §11 (`cap`), the state rules (`state`), the formats (`mismatch`, `address`, `limit`).
+         * Changes nothing.
          */
-        static void autoProverProposal(long relayerId) {
+        Parsed parse(int kind, String key, String value, World w, long now) {
+            Parsed x = new Parsed();
+            switch (kind) {
+                case K_PARAM: {
+                    if (!Params.isKey(key) || "minDeposit".equals(key)) {
+                        throw err("mismatch", "unknown parameter " + key + " (minDeposit has its own kind)");
+                    }
+                    x.a = dec(value, key);
+                    w.params.validate(key, x.a);
+                    return x;
+                }
+                case K_ADMIT: {
+                    empty(value, "value");
+                    if (key.isEmpty() || key.length() > MAX_VERSION_LENGTH) {
+                        throw err("mismatch", "a version of 1 to " + MAX_VERSION_LENGTH + " characters");
+                    }
+                    Long r = w.life.versions.get(key);
+                    if (r != null && r == Long.MAX_VALUE) {
+                        throw err("state", "version admitted already");
+                    }
+                    if (r == null && w.life.versions.size() >= MAX_VERSIONS) {
+                        throw err("limit", "at most " + MAX_VERSIONS + " versions");
+                    }
+                    return x;
+                }
+                case K_RETIRE: {
+                    empty(value, "value");
+                    Long r = w.life.versions.get(key);
+                    if (r == null || r != Long.MAX_VALUE) {
+                        throw err("state", "not an admitted version");
+                    }
+                    x.lowering = true;
+                    return x;
+                }
+                case K_PRICE: {
+                    empty(key, "key");
+                    x.a = dec(value, "price");
+                    BigDecimal cur = w.life.conservativePrice;
+                    if (cur == null) {
+                        throw err("state", "no conservative price before the link");
+                    }
+                    if (x.a.signum() <= 0 || x.a.compareTo(cur.add(cur)) > 0) {
+                        throw err("cap", "a price above 0 and at most twice the current " + cur.toPlainString());
+                    }
+                    boolean raise = x.a.compareTo(cur) > 0;
+                    if (raise && priceRaisedAt > 0L && now < priceRaisedAt + RAISE_MS) {
+                        throw err("cap", "the price is raised at most x2 per 7 days");
+                    }
+                    x.lowering = x.a.compareTo(cur) < 0;
+                    return x;
+                }
+                case K_CAP: {
+                    empty(key, "key");
+                    String[] f = split(value, 2, "cap|dailyCap");
+                    x.a = dec(f[0], "cap").setScale(6);
+                    x.b = dec(f[1], "dailyCap").setScale(6);
+                    VaultView vv = w.life.vaultView;
+                    if (vv == null) {
+                        throw err("state", "no vault before the link");
+                    }
+                    if (x.a.signum() <= 0 || x.b.signum() <= 0) {
+                        throw err("cap", "cap and dailyCap are positive");
+                    }
+                    if (x.a.compareTo(MAX_CAP) > 0) {
+                        throw err("cap", "cap above MAX_CAP");
+                    }
+                    if (x.a.compareTo(FOUNDER_CAP) > 0 && w.reg.foundersReachT(now)) {
+                        throw err("cap", "cap above 20,000 while the founders reach T (H4)");
+                    }
+                    if (Amt.units(x.b).compareTo(Amt.units(x.a).divide(BigInteger.valueOf(5))) > 0) {
+                        throw err("cap", "dailyCap above cap / 5");
+                    }
+                    if (x.a.compareTo(vv.cap.add(vv.cap)) > 0 || x.b.compareTo(vv.dailyCap.add(vv.dailyCap)) > 0) {
+                        throw err("cap", "an increase is at most x2 of the attested cap and daily cap");
+                    }
+                    boolean raise = x.a.compareTo(vv.cap) > 0 || x.b.compareTo(vv.dailyCap) > 0;
+                    if (raise && capRaisedAt > 0L && now < capRaisedAt + RAISE_MS) {
+                        throw err("cap", "the cap is raised at most x2 per 7 days");
+                    }
+                    x.lowering = !raise;
+                    return x;
+                }
+                case K_BOND: {
+                    empty(key, "key");
+                    x.a = dec(value, "bond");
+                    if (x.a.compareTo(BigDecimal.valueOf(MIN_BOND)) < 0 || x.a.compareTo(Amt.MAX_CS) > 0) {
+                        throw err("cap", "a bond of " + MIN_BOND + " to " + Amt.MAX_CS.toPlainString() + " CS");
+                    }
+                    return x;
+                }
+                case K_BLOCK: {
+                    empty(key, "key");
+                    empty(value, "value");
+                    if (w.life.blocked) {
+                        throw err("state", "blocked already");
+                    }
+                    x.lowering = true;
+                    return x;
+                }
+                case K_MIGRATION: {
+                    VaultView vv = w.life.vaultView;
+                    if (!w.life.blocked || vv == null || !vv.withdrawOnly) {
+                        throw err("state", "a migration needs the block and the vault in withdrawOnly (Decision 27)");
+                    }
+                    if (w.life.migrationAt > 0L) {
+                        throw err("state", "the migration is set");
+                    }
+                    if (Addr.isZero(Addr.credits(key))) {
+                        throw err("address", "the new Credits contract is not all zero (Decision 28)");
+                    }
+                    String v = Addr.evm(value);
+                    if (v.equals(USDC_TOKEN) || (w.life.link != null && v.equals(w.life.link.vault))) {
+                        throw err("address", "the new vault is neither the USDC token nor this vault");
+                    }
+                    return x;
+                }
+                case K_CONFLICT: {
+                    x.ref = Life.number(key);
+                    String[] c = w.mints.conflicts.get(x.ref);
+                    if (c == null) {
+                        throw err("state", "no mint conflict for deposit " + key);
+                    }
+                    if (!value.equals(c[0]) && !value.equals(c[1])) {
+                        throw err("mismatch", "the value is one of the data hashes approved by T relayers (Decision 22)");
+                    }
+                    return x;
+                }
+                case K_RESERVE: {
+                    x.ref = Life.number(key);
+                    Relayer r = w.reg.relayers.get(x.ref);
+                    if (r == null || r.status != RS_SLASHED || r.reserveCs == null) {
+                        throw err("state", "relayer " + key + " has no slash reserve");
+                    }
+                    if ("return".equals(value)) {
+                        if (r.appealHash == null || r.reserveCs.signum() <= 0) {
+                            throw err("state", "a return needs an appeal and a reserve");
+                        }
+                    } else if ("prover".equals(value)) {
+                        if (r.proverShare == null || r.proverShare.signum() <= 0 || r.prover == null) {
+                            throw err("state", "no prover share left");
+                        }
+                    } else if ("reimburse".equals(value)) {
+                        if (r.reserveCs.subtract(r.proverShare).signum() <= 0) {
+                            throw err("state", "nothing left besides the prover share");
+                        }
+                    } else {
+                        throw err("mismatch", "a reserve use is return, prover or reimburse");
+                    }
+                    return x;
+                }
+                case K_GAS: {
+                    empty(key, "key");
+                    String[] f = split(value, 5, "gasFee|gasPoolTarget|maxRefundPerTx|maxRefundGasPrice|maxRefundPerHour");
+                    x.gas = new BigInteger[5];
+                    for (int i = 0; i < 5; i++) {
+                        x.gas[i] = wei(f[i]);
+                    }
+                    for (int i = 0; i < 5; i++) {
+                        if (x.gas[i].compareTo(GAS_CAPS[i]) > 0) {
+                            throw err("cap", GAS_KEYS[i] + " above " + GAS_CAPS[i] + " wei");
+                        }
+                    }
+                    return x;
+                }
+                default: {                      // K_MIN_DEPOSIT (D22)
+                    empty(key, "key");
+                    x.a = dec(value, "minDeposit");
+                    w.params.validate("minDeposit", x.a);
+                    return x;
+                }
+            }
+        }
+
+        // ---- propose, vote, execute ---------------------------------------------------------------
+
+        /**
+         * propose (§5.4) by an Active relayer (`not relayer`): kind, key ≤ 80 and value ≤ 120
+         * printable ASCII characters (`limit`, `mismatch`), checked by parse; at most MAX_OPEN open
+         * relayer proposals (`limit`). Returns the id.
+         */
+        long propose(String kind, String key, String value, Relayer creator, long now, World w) {
+            if (creator == null || creator.status != RS_ACTIVE || creator.slot < 0) {
+                throw err("not relayer", "only an active relayer proposes");
+            }
+            int k = kindCode(kind);
+            String ky = key == null ? "" : key;
+            String v = value == null ? "" : value;
+            text(ky, MAX_KEY, "key");
+            text(v, MAX_VALUE, "value");
+            if (openCount(now, false) >= MAX_OPEN) {
+                throw err("limit", "at most " + MAX_OPEN + " open proposals");
+            }
+            Parsed x = parse(k, ky, v, w, now);
+            return create(k, ky, v, creator.id, x.lowering, false, now);
+        }
+
+        private static void text(String s, int max, String what) {
+            if (s.length() > max) {
+                throw err("limit", what + " of at most " + max + " characters");
+            }
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c < 0x20 || c > 0x7e) {
+                    throw err("mismatch", what + " is printable ASCII");
+                }
+            }
+        }
+
+        int openCount(long now, boolean auto) {
+            int n = 0;
+            for (byte[] e : props.values()) {
+                if (((flags(e) & F_AUTO) != 0) == auto && !decodeHead(e).closed(now)) {
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        /** The header fields only (no text), for the counts and the lazy step. */
+        private static Proposal decodeHead(byte[] e) {
+            Proposal p = new Proposal();
+            p.id = Recs.getLong(e, ID);
+            p.created = Recs.getLong(e, CREATED);
+            p.votingEnd = p.created + VOTING_MS;
+            p.passedAt = Recs.getLong(e, PASSED);
+            p.executedAt = Recs.getLong(e, EXECUTED);
+            p.yesMask = Recs.getLong(e, YES);
+            p.kindCode = e[KIND];
+            int f = e[FLAGS];
+            p.auto = (f & F_AUTO) != 0;
+            p.twoThirds = (f & F_TWO) != 0;
+            p.failed = (f & F_FAILED) != 0;
+            return p;
+        }
+
+        /** A new record (room made by evicting a closed one; none closed: `limit`). Returns the id. */
+        private long create(int kind, String key, String value, long creator, boolean lowering, boolean auto, long now) {
+            if (props.size() >= MAX_PROPOSALS) {
+                Long victim = null;
+                Long executed = null;
+                for (Map.Entry<Long, byte[]> en : props.entrySet()) {
+                    Proposal p = decodeHead(en.getValue());
+                    if (!p.closed(now)) {
+                        continue;
+                    }
+                    if (p.executedAt == 0L) {
+                        victim = en.getKey();
+                        break;
+                    }
+                    if (executed == null) {
+                        executed = en.getKey();
+                    }
+                }
+                if (victim == null) {
+                    victim = executed;
+                }
+                if (victim == null) {
+                    throw err("limit", "at most " + MAX_PROPOSALS + " proposals kept");
+                }
+                props.remove(victim);
+            }
+            byte[] kb = key.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] vb = value.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            byte[] e = new byte[H + kb.length + vb.length];
+            long id = nextId++;
+            Recs.putLong(e, ID, id);
+            Recs.putLong(e, CREATOR, creator);
+            Recs.putLong(e, CREATED, now);
+            e[KIND] = (byte) kind;
+            e[FLAGS] = (byte) ((auto ? F_AUTO : 0) | (lowering ? F_LOWER : 0) | (twoThirds(kind, key) ? F_TWO : 0));
+            e[KLEN] = (byte) kb.length;
+            e[VLEN] = (byte) vb.length;
+            System.arraycopy(kb, 0, e, H, kb.length);
+            System.arraycopy(vb, 0, e, H + kb.length, vb.length);
+            props.put(id, e);
+            return id;
+        }
+
+        /**
+         * vote (§5.4) of the Active relayer in slot (the caller checks it): yes or no, changeable
+         * until votingEnd (`time` from then on); unknown or closed proposal: `state`. Returns
+         * "passed" when passedAt is set, else "pending k" (the yes votes of Active relayers).
+         */
+        String vote(long id, int slot, boolean yes, long now, World w) {
+            byte[] e = props.get(id);
+            if (e == null) {
+                throw err("state", "unknown proposal " + id);
+            }
+            Proposal p = decodeHead(e);
+            if (p.executedAt > 0L || p.failed) {
+                throw err("state", "proposal " + id + " is closed");
+            }
+            if (now >= p.votingEnd) {
+                throw err("time", "the vote ended at " + p.votingEnd);
+            }
+            long bit = 1L << slot;
+            long y = Recs.getLong(e, YES) & ~bit;
+            long n = Recs.getLong(e, NO) & ~bit;
+            if (yes) {
+                y |= bit;
+            } else {
+                n |= bit;
+            }
+            Recs.putLong(e, YES, y);
+            Recs.putLong(e, NO, n);
+            long mask = w.reg.activeMask();
+            if (p.passedAt == 0L && passes(y, p.twoThirds, mask, Long.bitCount(mask))) {
+                Recs.putLong(e, PASSED, now);
+            }
+            return Recs.getLong(e, PASSED) > 0L ? "passed" : "pending " + Long.bitCount(y & mask);
+        }
+
+        /**
+         * execute (§5.4, §8.7) by anyone: not executed (`state`); the votes pass among the Active
+         * relayers of now (`vote`); inside the window (`time`); while paused only a risk-lowering
+         * change or the conflict resolution (`paused`); every hard cap again (parse); then the
+         * effect. Returns "executed".
+         */
+        String execute(long id, long now, World w) {
+            byte[] e = props.get(id);
+            if (e == null) {
+                throw err("state", "unknown proposal " + id);
+            }
+            Proposal p = decode(e);
+            if (p.executedAt > 0L) {
+                throw err("state", "executed already");
+            }
+            long mask = w.reg.activeMask();
+            if (p.failed || (p.passedAt == 0L && now >= p.votingEnd)) {
+                throw err("vote", "proposal " + id + " did not pass");
+            }
+            if (!passes(p, mask, Long.bitCount(mask))) {
+                throw err("vote", "the yes votes do not pass among the active relayers of now");
+            }
+            if (p.passedAt == 0L) {
+                p.passedAt = now;
+            }
+            long[] win = window(p);
+            Parsed x = null;
+            if (p.riskLowering) {
+                x = parse(p.kindCode, p.key, p.value, w, now);
+                if (!x.lowering && now < p.base() + DELAY_MS) {
+                    throw err("time", "no longer a risk-lowering change: executable from " + (p.base() + DELAY_MS));
+                }
+            }
+            if (now < win[0] || now > win[1]) {
+                throw err("time", "executable in [" + win[0] + ", " + win[1] + "]");
+            }
+            if (x == null) {
+                x = parse(p.kindCode, p.key, p.value, w, now);
+            }
+            boolean lowering = p.riskLowering && x.lowering;
+            if (w.pause.on && !lowering && p.kindCode != K_CONFLICT) {
+                throw err("paused", "only risk-lowering changes execute while paused");
+            }
+            apply(p, x, now, w);
+            Recs.putLong(e, PASSED, p.passedAt);
+            Recs.putLong(e, EXECUTED, now);
+            return "executed";
+        }
+
+        private void apply(Proposal p, Parsed x, long now, World w) {
+            switch (p.kindCode) {
+                case K_PARAM:
+                    w.params.set(p.key, x.a);
+                    return;
+                case K_ADMIT:
+                    w.life.versions.put(p.key, Long.MAX_VALUE);
+                    return;
+                case K_RETIRE:
+                    w.life.versions.put(p.key, now + VERSION_GRACE_MS);
+                    return;
+                case K_PRICE:
+                    if (x.a.compareTo(w.life.conservativePrice) > 0) {
+                        priceRaisedAt = now;
+                    }
+                    // the band's reference comes from trades: an open band does not move (Task 16 ruling g)
+                    w.life.conservativePrice = x.a.setScale(6);
+                    return;
+                case K_CAP:
+                    if (!x.lowering) {
+                        capRaisedAt = now;
+                    }
+                    return;                     // signed by T relayers for the vault (getApproved)
+                case K_BOND: {
+                    BigDecimal old = w.params.bondAmount;
+                    BigDecimal nb = x.a.setScale(6);
+                    w.params.bondAmount = nb;
+                    if (nb.compareTo(old) < 0) {        // D21: the excess returns 30 days later
+                        for (Relayer r : w.reg.relayers.values()) {
+                            if (r.status != RS_SLASHED && r.bondCs != null && r.bondCs.compareTo(nb) > 0) {
+                                r.excessReleaseAt = now + EXCESS_MS;
+                            }
+                        }
+                    }
+                    return;
+                }
+                case K_BLOCK:
+                    w.life.blocked = true;
+                    w.life.blockedAt = now;
+                    return;
+                case K_MIGRATION:
+                    w.life.migrationCredits = p.key;
+                    w.life.migrationVault = p.value;
+                    w.life.migrationAt = now;
+                    return;
+                case K_CONFLICT:
+                    if (w.pause.mismatch && w.pause.mismatchId == x.ref) {
+                        w.pause.clearMismatch(now, w.reg);
+                    }
+                    return;
+                case K_RESERVE:
+                    payReserve(p, x.ref, w);
+                    return;
+                case K_GAS:
+                    return;                     // signed by T relayers for the vault (getApproved)
+                default:
+                    w.params.set("minDeposit", x.a);
+            }
+        }
+
+        /**
+         * A reserve use (§8.8 D4, N4): return → the whole reserve to csReturn; prover → the prover's
+         * share to the prover; reimburse → the attached reservePayees list (Σ ≤ reserve − prover
+         * share, `cap`; none attached: `state`). Every claim slot is checked first (`limit`).
+         */
+        private void payReserve(Proposal p, long relayerId, World w) {
+            Relayer r = w.reg.relayers.get(relayerId);
+            String[] to;
+            BigDecimal[] amt;
+            if ("return".equals(p.value)) {
+                to = new String[]{r.csReturn};
+                amt = new BigDecimal[]{r.reserveCs};
+            } else if ("prover".equals(p.value)) {
+                to = new String[]{r.prover};
+                amt = new BigDecimal[]{r.proverShare};
+            } else {
+                if (p.payees == null) {
+                    throw err("state", "no reservePayees list accepted for proposal " + p.id);
+                }
+                int n = p.payees.length / RESERVE_PAYEE;
+                to = new String[n];
+                amt = new BigDecimal[n];
+                for (int i = 0; i < n; i++) {
+                    to[i] = Base58.encode(Recs.slice(p.payees, i * RESERVE_PAYEE, 32));
+                    amt[i] = Ledger.amount(Recs.getLong(p.payees, i * RESERVE_PAYEE + 32));
+                }
+            }
+            BigDecimal sum = Amt.ZERO;
+            for (BigDecimal a : amt) {
+                sum = sum.add(a);
+            }
+            if ("reimburse".equals(p.value) && sum.compareTo(r.reserveCs.subtract(r.proverShare)) > 0) {
+                throw err("cap", "the reimbursement exceeds the reserve less the prover share");
+            }
+            byte[] exclude = new byte[32 * to.length];
+            int newEntries = 0;
+            int ownSmall = 0;
+            for (int i = 0; i < to.length; i++) {
+                System.arraycopy(Addr.key(to[i]), 0, exclude, 32 * i, 32);
+                BigDecimal c = w.cs.claimableOf(to[i]);
+                if (c.signum() == 0) {
+                    newEntries++;
+                } else if (c.compareTo(MIN_DELIVERY) < 0) {
+                    ownSmall++;
+                }
+            }
+            if (to.length > 1) {
+                sortKeys(exclude);
+            }
+            long room = (MAX_CLAIMABLE - w.cs.claimableCount()) + w.cs.undeliverableCount() - ownSmall;
+            if (newEntries > room) {
+                throw err("limit", "not enough CS claim slots: deliverCs frees them");
+            }
+            for (int i = 0; i < to.length; i++) {
+                w.cs.credit(to[i], amt[i], exclude);
+            }
+            r.reserveCs = r.reserveCs.subtract(sum);
+            if (!"reimburse".equals(p.value)) {
+                r.proverShare = Amt.ZERO;
+            }
+            w.reg.slashReserveCs = w.reg.slashReserveCs.subtract(sum);
+        }
+
+        /** The 32-byte keys of a ascending as unsigned bytes (a few entries: insertion sort). */
+        private static void sortKeys(byte[] a) {
+            int n = a.length / 32;
+            for (int i = 1; i < n; i++) {
+                byte[] k = Recs.slice(a, 32 * i, 32);
+                int j = i - 1;
+                while (j >= 0 && Recs.cmp(a, 32 * j, k, 32) > 0) {
+                    System.arraycopy(a, 32 * j, a, 32 * (j + 1), 32);
+                    j--;
+                }
+                System.arraycopy(k, 0, a, 32 * (j + 1), 32);
+            }
+        }
+
+        /**
+         * reservePayees body (§5.8): `wallet:amount,...`, 1 to MAX_RESERVE_PAYEES entries (`limit`),
+         * CS with exactly 6 decimals, each at least 0.001, sorted by raw key, each wallet once
+         * (`mismatch`). Returns key32 ‖ CS units records.
+         */
+        static byte[] parseReservePayees(String body) {
+            String[] items = body.isEmpty() ? new String[0] : body.split(",", -1);
+            if (items.length == 0) {
+                throw err("mismatch", "at least one payee");
+            }
+            if (items.length > MAX_RESERVE_PAYEES) {
+                throw err("limit", "at most " + MAX_RESERVE_PAYEES + " payees per reserve proposal");
+            }
+            byte[] out = new byte[items.length * RESERVE_PAYEE];
+            for (int i = 0; i < items.length; i++) {
+                String it = items[i];
+                int c = it.indexOf(':');
+                byte[] k = c < 1 ? null : Addr.keyOrNull(it.substring(0, c));
+                if (k == null) {
+                    throw err("mismatch", "a payee is wallet:amount");
+                }
+                BigDecimal a = Life.decimal6(it.substring(c + 1), Amt.MAX_CS);
+                if (a.compareTo(MIN_DELIVERY) < 0) {
+                    throw err("mismatch", "a payee amount is at least 0.001 CS");
+                }
+                System.arraycopy(k, 0, out, i * RESERVE_PAYEE, 32);
+                Recs.putLong(out, i * RESERVE_PAYEE + 32, Ledger.units(a));
+                if (i > 0 && Recs.cmp(out, (i - 1) * RESERVE_PAYEE, k, 32) >= 0) {
+                    throw err("mismatch", "payees sorted by key, each once");
+                }
+            }
+            return out;
+        }
+
+        /**
+         * An accepted reservePayees list (period = proposal id): the proposal is an open reserve
+         * reimbursement of relayerId without a list (`state`), Σ ≤ its reserve less the prover share
+         * (`cap`), at most MAX_RESERVE_LISTS proposals hold a list (`limit`).
+         */
+        void attachPayees(long id, long relayerId, byte[] list, World w) {
+            byte[] e = props.get(id);
+            Proposal p = e == null ? null : decode(e);
+            if (p == null || p.kindCode != K_RESERVE || !"reimburse".equals(p.value) || p.executedAt > 0L
+                    || p.failed || !String.valueOf(relayerId).equals(p.key) || p.payees != null) {
+                throw err("state", "proposal " + id + " is no open reimbursement of relayer " + relayerId
+                        + " waiting for its list");
+            }
+            Relayer r = w.reg.relayers.get(relayerId);
+            BigDecimal sum = Amt.ZERO;
+            for (int i = 0; i < list.length / RESERVE_PAYEE; i++) {
+                sum = sum.add(Ledger.amount(Recs.getLong(list, i * RESERVE_PAYEE + 32)));
+            }
+            if (r == null || r.reserveCs == null || sum.compareTo(r.reserveCs.subtract(r.proverShare)) > 0) {
+                throw err("cap", "the reimbursement exceeds the reserve less the prover share");
+            }
+            int lists = 0;
+            for (byte[] x : props.values()) {
+                lists += x.length > H + (x[KLEN] & 0xff) + (x[VLEN] & 0xff) ? 1 : 0;
+            }
+            if (lists >= MAX_RESERVE_LISTS) {
+                throw err("limit", "at most " + MAX_RESERVE_LISTS + " reserve payee lists");
+            }
+            byte[] n = Arrays.copyOf(e, e.length + list.length);
+            System.arraycopy(list, 0, n, e.length, list.length);
+            props.put(id, n);
+        }
+
+        /** A reserve proposal concerning relayerId is open (N10: its record is not compacted meanwhile). */
+        boolean reserveOpen(long relayerId, long now) {
+            String key = String.valueOf(relayerId);
+            for (byte[] e : props.values()) {
+                if (e[KIND] == K_RESERVE) {
+                    Proposal p = decode(e);
+                    if (key.equals(p.key) && !p.closed(now)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // ---- lazy update (Decision 30: proposals, then auto proposals) ----------------------------
+
+        /**
+         * The lazy governance step: an open proposal passing among the Active relayers of now gets
+         * passedAt = now (at or after its voting end it is decided once: passed at votingEnd, or
+         * failed); closed proposals are removed 21 days after they closed; then the automatic
+         * pay-prover proposals of relayers slashed 30 days ago without an appeal (N10), at most
+         * MAX_AUTO_OPEN open (the others wait for a later call; proverProposal is set only when
+         * created). Bounded: ≤ MAX_PROPOSALS records and the relayer records. Never throws.
+         */
+        void lazy(long now, World w) {
+            long mask = w.reg.activeMask();
+            int n = Long.bitCount(mask);
+            Iterator<Map.Entry<Long, byte[]>> it = props.entrySet().iterator();
+            while (it.hasNext()) {
+                byte[] e = it.next().getValue();
+                Proposal p = decodeHead(e);
+                if (p.executedAt == 0L && !p.failed && p.passedAt == 0L) {
+                    boolean pass = passes(p.yesMask, p.twoThirds, mask, n);
+                    if (now < p.votingEnd) {
+                        if (pass) {
+                            Recs.putLong(e, PASSED, now);
+                        }
+                        continue;
+                    }
+                    if (pass) {
+                        Recs.putLong(e, PASSED, p.votingEnd);
+                    } else {
+                        e[FLAGS] = (byte) (e[FLAGS] | F_FAILED);
+                    }
+                    p = decodeHead(e);
+                }
+                if (p.closed(now) && now >= p.closedAt() + KEEP_CLOSED_MS) {
+                    it.remove();
+                }
+            }
+            int open = openCount(now, true);
+            for (Relayer r : w.reg.relayers.values()) {
+                if (open >= MAX_AUTO_OPEN || props.size() >= MAX_PROPOSALS && !roomFor(now)) {
+                    break;
+                }
+                if (w.reg.dueProverProposal(r, now)) {
+                    create(K_RESERVE, String.valueOf(r.id), "prover", -1L, false, true, now);
+                    r.proverProposal = true;
+                    open++;
+                }
+            }
+        }
+
+        private boolean roomFor(long now) {
+            for (byte[] e : props.values()) {
+                if (decodeHead(e).closed(now)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // ---- excess bond (D21) --------------------------------------------------------------------
+
+        /** The lazy release may run: not slashed, a release time, reached with its pauses, an excess. */
+        boolean releaseDue(Relayer r, long now) {
+            return r != null && r.status != RS_SLASHED && r.excessReleaseAt > 0L
+                    && now >= r.excessReleaseAt + r.pausesMs && r.bondCs != null;
+        }
+
+        /**
+         * releaseExcessBond (§5.4, D21): not slashed and a release pending (`state`), now ≥
+         * excessReleaseAt + the pauses it started (`time`); bondCs − bondAmount to csClaimable[csReturn]
+         * after the free-slot check (`limit`); bondCs = bondAmount. An excess gone (the bond raised
+         * since) clears the release and pays nothing. Only the bond is read (never the rewards).
+         * Returns the CS released.
+         */
+        BigDecimal releaseExcess(Relayer r, long now, World w) {
+            if (r == null || r.status == RS_SLASHED || r.excessReleaseAt == 0L || r.bondCs == null) {
+                throw err("state", "no excess bond release pending");
+            }
+            if (now < r.excessReleaseAt + r.pausesMs) {
+                throw err("time", "the excess is released at " + (r.excessReleaseAt + r.pausesMs));
+            }
+            BigDecimal excess = r.bondCs.subtract(w.params.bondAmount);
+            if (excess.signum() <= 0) {
+                r.excessReleaseAt = 0L;
+                return Amt.ZERO;
+            }
+            w.cs.checkCredit(r.csReturn);
+            w.cs.credit(r.csReturn, excess);
+            r.bondCs = w.params.bondAmount;
+            r.excessReleaseAt = 0L;
+            return excess;
+        }
+
+        // ---- getters ------------------------------------------------------------------------------
+
+        /**
+         * getProposal (Task 16): {"id","kind","key","value","creator","auto","created","votingEnd",
+         * "passedAt","executedAt","status","yes","no","n","need","twoThirds","riskLowering",
+         * "windowStart","windowEnd","yesSlots","noSlots","payees":[{"wallet","amount"}]}, evaluated
+         * at now as the lazy step would (yes, no, n, need among the Active relayers of now), or "".
+         */
+        String json(long id, long now, World w) {
+            byte[] e = props.get(id);
+            if (e == null) {
+                return "";
+            }
+            Proposal p = decode(e);
+            long mask = w.reg.activeMask();
+            int n = Long.bitCount(mask);
+            if (p.passedAt == 0L && !p.failed && p.executedAt == 0L
+                    && passes(p.yesMask, p.twoThirds, mask, n)) {
+                p.passedAt = Math.min(now, p.votingEnd);
+            }
+            long[] win = window(p);
+            int need = p.twoThirds ? Registry.twoThirds(n) : n / 2 + 1;
+            StringBuilder pay = new StringBuilder("[");
+            for (int i = 0; p.payees != null && i < p.payees.length / RESERVE_PAYEE; i++) {
+                if (i > 0) {
+                    pay.append(',');
+                }
+                pay.append(Json.obj().put("wallet", Base58.encode(Recs.slice(p.payees, i * RESERVE_PAYEE, 32)))
+                        .put("amount", Ledger.amount(Recs.getLong(p.payees, i * RESERVE_PAYEE + 32))).end());
+            }
+            return Json.obj().put("id", p.id).put("kind", p.kind).put("key", p.key).put("value", p.value)
+                    .put("creator", p.creator).put("auto", p.auto).put("created", p.created)
+                    .put("votingEnd", p.votingEnd).put("passedAt", p.passedAt).put("executedAt", p.executedAt)
+                    .put("status", p.status(now)).put("yes", Long.bitCount(p.yesMask & mask))
+                    .put("no", Long.bitCount(p.noMask & mask)).put("n", n).put("need", need)
+                    .put("twoThirds", p.twoThirds).put("riskLowering", p.riskLowering).put("windowStart", win[0])
+                    .put("windowEnd", win[1]).raw("yesSlots", slots(p.yesMask)).raw("noSlots", slots(p.noMask))
+                    .raw("payees", pay.append(']').toString()).end();
+        }
+
+        private static String slots(long m) {
+            StringBuilder sb = new StringBuilder("[");
+            for (long x = m; x != 0L; x &= x - 1) {
+                if (sb.length() > 1) {
+                    sb.append(',');
+                }
+                sb.append(Long.numberOfTrailingZeros(x));
+            }
+            return sb.append(']').toString();
+        }
+
+        /**
+         * getApproved (Decision 26, F14): the executed vault actions still kept (21 days after
+         * execution), by id: [{"proposalId","kind":"cap|block|migration|gasParams|minDeposit","cap",
+         * "dailyCap","target","gasFee","gasPoolTarget","maxRefundPerTx","maxRefundGasPrice",
+         * "maxRefundPerHour","minDeposit","executedAt"}], unused keys "": cap and dailyCap csUSDC with
+         * 6 decimals, target the new vault, gas values in wei, minDeposit in 10^-6 USDC units.
+         * Relayers sign each with the vault's next nonce of its kind and skip what the vault applied.
+         */
+        String approvedJson() {
+            StringBuilder sb = new StringBuilder("[");
+            for (byte[] e : props.values()) {
+                int k = e[KIND];
+                if (Recs.getLong(e, EXECUTED) == 0L
+                        || (k != K_CAP && k != K_BLOCK && k != K_MIGRATION && k != K_GAS && k != K_MIN_DEPOSIT)) {
+                    continue;
+                }
+                Proposal p = decode(e);
+                String[] f = k == K_CAP ? p.value.split("\\|", -1) : null;
+                String[] g = k == K_GAS ? p.value.split("\\|", -1) : null;
+                Json j = Json.obj().put("proposalId", p.id).put("kind", p.kind)
+                        .put("cap", f == null ? "" : new BigDecimal(f[0]).setScale(6).toPlainString())
+                        .put("dailyCap", f == null ? "" : new BigDecimal(f[1]).setScale(6).toPlainString())
+                        .put("target", k == K_MIGRATION ? p.value : "");
+                for (int i = 0; i < 5; i++) {
+                    j.put(GAS_KEYS[i], g == null ? "" : g[i]);
+                }
+                j.put("minDeposit", k == K_MIN_DEPOSIT ? new BigDecimal(p.value).setScale(6).unscaledValue().toString() : "")
+                        .put("executedAt", p.executedAt);
+                if (sb.length() > 1) {
+                    sb.append(',');
+                }
+                sb.append(j.end());
+            }
+            return sb.append(']').toString();
+        }
+
+        /** A slot given to another relayer (Decision 8): the old holder's votes go. */
+        void clearSlot(int slot) {
+            long keep = ~(1L << slot);
+            for (byte[] e : props.values()) {
+                Recs.putLong(e, YES, Recs.getLong(e, YES) & keep);
+                Recs.putLong(e, NO, Recs.getLong(e, NO) & keep);
+            }
         }
     }
 
@@ -6540,10 +7573,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * Adds share to r's pending entry; a new entry copies r's csReturn, the ownerShare of the
          * roll and r's accepted payee list of epoch (none: the whole share to csReturn).
          */
-        private void addPending(Relayer r, BigDecimal share, long epoch, BigDecimal ownerShare) {
+        void addPending(Relayer r, BigDecimal share, long epoch, BigDecimal ownerShare) {
             byte[] e = pending.get((long) r.slot);
             if (e != null && Recs.getLong(e, 56) != r.id) {
-                departed.put(Recs.getLong(e, 56), e);   // not reached: releaseSlot ran at the reuse
+                // not reached: releaseSlot ran at the reuse; the table bound holds anyway (fails closed)
+                if (departed.size() >= MAX_DEPARTED && !departed.containsKey(Recs.getLong(e, 56))) {
+                    throw err("limit", "at most " + MAX_DEPARTED + " departed shares");
+                }
+                departed.put(Recs.getLong(e, 56), e);
                 e = null;
             }
             if (e != null) {
@@ -6810,8 +7847,22 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         // ---- close -----------------------------------------------------------------------------
 
+        /**
+         * A close has work: a departed entry (paid, or to the dust below 0.001 CS), or a live share of
+         * at least 0.001 CS. A live share below it waits for later shares and is not due (Task 16,
+         * carried from the Task 15 review: epochCloseDue must not stay true for ever).
+         */
         boolean closePending() {
-            return !pending.isEmpty() || !departed.isEmpty();
+            if (!departed.isEmpty()) {
+                return true;
+            }
+            long min = Ledger.units(MIN_DELIVERY);
+            for (byte[] e : pending.values()) {
+                if (Recs.getLong(e, 32) >= min) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** The share pending for a relayer, live or departed (0 when none). */
@@ -7154,6 +8205,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     static final class Params implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
 
+        /** The governable keys (Task 16), in getParams order; minDeposit has its own kind (D22). */
+        static final String[] KEYS = {"bridgeFee", "swapFee", "minDeposit", "minWithdrawal", "conversionRate",
+            "conversionMin", "conversionMax", "bandDown", "bandUp", "bandMinTrade", "bandIdleDays", "ownerShare",
+            "delegationMin", "minDonors", "maxDonorShare", "creditsConfirmations"};
+        static final BigDecimal MAX_BRIDGE_FEE = new BigDecimal("1");
+        static final BigDecimal MAX_SWAP_FEE = new BigDecimal("0.01");
+        static final BigDecimal MIN_DEPOSIT_FLOOR = new BigDecimal("2");    // vault 1; controller: a new holder nets ≥ 1
+        static final BigDecimal MIN_DEPOSIT_CEIL = new BigDecimal("1000");
+        static final BigDecimal MAX_CONFIRMATIONS = new BigDecimal("10000");  // sanity: proofDepth stays a long
+
         BigDecimal bondAmount;      // CS bond for new applicants (D20)
         BigDecimal bridgeFee;       // csUSDC per direction, to the fund (§11: 0.05, ≤ 1)
         BigDecimal minWithdrawal;   // csUSDC, burnForEvm minimum (§11: 5, ≥ bridgeFee + 1)
@@ -7166,6 +8227,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         BigDecimal bandMinTrade;    // csUSDC value of a qualifying fill (D17: 100, 10-10,000)
         int bandIdleDays;           // idle days before the anti-freeze decay (D11: 3, 1-30)
         BigDecimal ownerShare;      // of a relayer's reward to its csReturn, the rest to its payees (§8.4: 20 %, ≤ 50 %)
+        BigDecimal minDeposit;      // USDC (D22: 5; the vault's too, by a signed MinDeposit)
+        BigDecimal delegationMin;   // CS of one-year delegations a relayer or voter needs (D18: 500,000, ≥ 500,000)
+        int minDonors;              // donors of those delegations (2, ≥ 2)
+        BigDecimal maxDonorShare;   // of one donor (70 %, ≤ 90 %)
+        long creditsConfirmations;  // Credits signing depth in blocks (10, ≥ 10); proofDepth follows it (F12)
 
         static Params initial() {
             Params p = new Params();
@@ -7181,7 +8247,149 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             p.bandMinTrade = new BigDecimal("100.000000");
             p.bandIdleDays = 3;
             p.ownerShare = new BigDecimal("0.20");
+            p.minDeposit = new BigDecimal("5.000000");
+            p.delegationMin = new BigDecimal("500000.000000");
+            p.minDonors = 2;
+            p.maxDonorShare = new BigDecimal("0.70");
+            p.creditsConfirmations = CREDITS_CONFIRMATIONS;
             return p;
+        }
+
+        static boolean isKey(String key) {
+            for (String k : KEYS) {
+                if (k.equals(key)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** The integer keys (a value with decimals is outside the caps). */
+        static boolean integral(String key) {
+            return "bandIdleDays".equals(key) || "minDonors".equals(key) || "creditsConfirmations".equals(key);
+        }
+
+        private static void range(BigDecimal v, String min, String max, String what) {
+            if ((min != null && v.compareTo(new BigDecimal(min)) < 0) || (max != null && v.compareTo(new BigDecimal(max)) > 0)) {
+                throw err("cap", what + " " + v.toPlainString() + " outside [" + (min == null ? "" : min) + ", "
+                        + (max == null ? "" : max) + "]");
+            }
+        }
+
+        /**
+         * The hard caps of §11 for a proposed value of key (`cap` outside; `mismatch` for an unknown
+         * key), against the other current values (minWithdrawal ≥ bridgeFee + 1, minDeposit >
+         * bridgeFee). Applied to proposals only, at propose and at execute: never to the deployed
+         * initial values or to a test variant's (a harness variant has bandDown 0.99999).
+         */
+        void validate(String key, BigDecimal v) {
+            if (!isKey(key)) {
+                throw err("mismatch", "unknown parameter " + key);
+            }
+            if (v.signum() < 0) {
+                throw err("cap", key + " is negative");
+            }
+            if (integral(key) && v.stripTrailingZeros().scale() > 0) {
+                throw err("cap", key + " is a whole number");
+            }
+            switch (key) {
+                case "bridgeFee":
+                    range(v, null, "1", key);
+                    if (minWithdrawal.compareTo(v.add(BigDecimal.ONE)) < 0) {
+                        throw err("cap", "minWithdrawal must stay at least bridgeFee + 1 (L3)");
+                    }
+                    if (minDeposit.compareTo(v) <= 0) {
+                        throw err("cap", "minDeposit must stay above bridgeFee (D22)");
+                    }
+                    return;
+                case "swapFee":
+                    range(v, null, "0.01", key);
+                    return;
+                case "minDeposit":
+                    range(v, MIN_DEPOSIT_FLOOR.toPlainString(), MIN_DEPOSIT_CEIL.toPlainString(), key);
+                    if (v.compareTo(bridgeFee) <= 0) {
+                        throw err("cap", "minDeposit must be above bridgeFee (D22)");
+                    }
+                    return;
+                case "minWithdrawal":
+                    range(v, "1", null, key);
+                    if (v.compareTo(bridgeFee.add(BigDecimal.ONE)) < 0) {
+                        throw err("cap", "minWithdrawal below bridgeFee + 1 (L3)");
+                    }
+                    return;
+                case "conversionRate":
+                    range(v, null, "0.10", key);
+                    return;
+                case "conversionMin":
+                    range(v, null, conversionMax.toPlainString(), key);
+                    return;
+                case "conversionMax":
+                    range(v, conversionMin.toPlainString(), "100", key);
+                    return;
+                case "bandDown":
+                    range(v, "0.01", "0.20", key);
+                    return;
+                case "bandUp":
+                    range(v, "0.05", "1", key);
+                    return;
+                case "bandMinTrade":
+                    range(v, "10", "10000", key);
+                    return;
+                case "bandIdleDays":
+                    range(v, "1", "30", key);
+                    return;
+                case "ownerShare":
+                    range(v, null, "0.50", key);
+                    return;
+                case "delegationMin":
+                    range(v, "500000", Amt.MAX_CS.toPlainString(), key);
+                    return;
+                case "minDonors":
+                    range(v, "2", "64", key);
+                    return;
+                case "maxDonorShare":
+                    range(v, "0.000001", "0.90", key);
+                    return;
+                default:                        // creditsConfirmations
+                    range(v, "10", MAX_CONFIRMATIONS.toPlainString(), key);
+            }
+        }
+
+        /** Sets key to v (validated by the caller); csUSDC and CS amounts at scale 6. */
+        void set(String key, BigDecimal v) {
+            switch (key) {
+                case "bridgeFee": bridgeFee = v.setScale(6); return;
+                case "swapFee": swapFee = v; return;
+                case "minDeposit": minDeposit = v.setScale(6); return;
+                case "minWithdrawal": minWithdrawal = v.setScale(6); return;
+                case "conversionRate": conversionRate = v; return;
+                case "conversionMin": conversionMin = v.setScale(6); return;
+                case "conversionMax": conversionMax = v.setScale(6); return;
+                case "bandDown": bandDown = v; return;
+                case "bandUp": bandUp = v; return;
+                case "bandMinTrade": bandMinTrade = v.setScale(6); return;
+                case "bandIdleDays": bandIdleDays = v.intValueExact(); return;
+                case "ownerShare": ownerShare = v; return;
+                case "delegationMin": delegationMin = v.setScale(6); return;
+                case "minDonors": minDonors = v.intValueExact(); return;
+                case "maxDonorShare": maxDonorShare = v; return;
+                default: creditsConfirmations = v.longValueExact();
+            }
+        }
+
+        /**
+         * getParams (Decision 26): {key: value} in KEYS order, then bondAmount and conservativePrice
+         * (additive); decimals as strings, the whole-number keys as numbers.
+         */
+        String json(BigDecimal conservativePrice) {
+            return Json.obj().put("bridgeFee", bridgeFee).put("swapFee", swapFee).put("minDeposit", minDeposit)
+                    .put("minWithdrawal", minWithdrawal).put("conversionRate", conversionRate)
+                    .put("conversionMin", conversionMin).put("conversionMax", conversionMax).put("bandDown", bandDown)
+                    .put("bandUp", bandUp).put("bandMinTrade", bandMinTrade).put("bandIdleDays", bandIdleDays)
+                    .put("ownerShare", ownerShare).put("delegationMin", delegationMin).put("minDonors", minDonors)
+                    .put("maxDonorShare", maxDonorShare).put("creditsConfirmations", creditsConfirmations)
+                    .put("bondAmount", bondAmount)
+                    .put("conservativePrice", conservativePrice == null ? "" : conservativePrice.toPlainString()).end();
         }
     }
 
@@ -7430,6 +8638,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         VaultView vaultView;        // last attested vault values (§5.1, F13); null until linked
         BigDecimal conservativePrice;   // csUSDC per CS, from the link (F9); governance changes it (Task 16)
         long blockDepositLimit = -1L;   // blockedDepositId of a vault view with withdrawOnly (H6); -1 = none
+        boolean blocked;            // permanent block (§8.10 step 1), set by an executed block proposal (Task 16)
+        long blockedAt;
+        String migrationCredits;    // the executed migration proposal (§8.10 step 6, Decision 27): new contract,
+        String migrationVault;      // new vault (the vault's Migration target) and the execution time
+        long migrationAt;           // (0 = none); migrate opens at migrationAt + 7 days (Task 17)
         /** Admitted version → retirement time (Long.MAX_VALUE = none), ≤ MAX_VERSIONS (§5.1, Decision 15). */
         final TreeMap<String, Long> versions = new TreeMap<>();
 
@@ -7881,6 +9094,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 case M_WITHDRAW_BOND:           // not paused (C1); every state: a founder that left in AwaitingVault
                     return ALL & ~(C_PAUSED | C_FULL);  // withdraws in Bootstrap too (N7); branches in the method
+                case M_PROPOSE:                 // §5.12: propose, vote, execute in Normal, paused, blocked;
+                case M_VOTE:                    // while paused only risk-lowering kinds (and the conflict
+                case M_EXECUTE:                 // resolution) execute: Gov.execute checks it
+                    return ALL & ~(C_BOOTSTRAP | C_AWAITING);
+                case M_RELEASE_EXCESS:          // §5.4 releaseExcessBond: not paused (D21)
+                    return C_NORMAL | C_BLOCKED | C_MIGRATION;
                 case M_PAUSE:                   // §5.12: pause, approveUnpause in Normal, paused, blocked
                 case M_APPROVE_UNPAUSE:
                 case M_PROVE_FALSE:             // every state once the link is set (C1): no vault before
@@ -7899,6 +9118,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return C_AWAITING;
                 default:
                     int c = C_NORMAL;
+                    if (life.blocked) {
+                        c |= life.migrationAt > 0L ? C_BLOCKED | C_MIGRATION : C_BLOCKED;
+                    }
                     if (pause.on) {
                         c |= pause.full(now) ? C_PAUSED | C_FULL : C_PAUSED;
                     }
@@ -7944,6 +9166,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     private final Voters voters = new Voters();
     private final Book book = new Book();
     private final Band band = new Band();
+    private final Gov gov = new Gov();
 
     public CsUsdcBridge() {
         super();
@@ -7975,8 +9198,22 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
         }
         mints.expire(now, MAX_LAZY - MAX_STATUS_UPDATES - lazy);
+        if (life.state == ST_NORMAL) {
+            // Decision 30: … → mint expiry → proposals (and the auto proposals, N10) → excess bond releases
+            World w = world();
+            gov.lazy(now, w);
+            Relayer me = registry.byNodeWallet(initiator);
+            if (!pause.on && gov.releaseDue(me, now) && csBook.canCredit(me.csReturn)) {
+                gov.releaseExcess(me, now, w);  // the caller's own release (D21); never throws here
+            }
+        }
         Gate.check(method, life, pause, now);
         return now;
+    }
+
+    /** The areas governance reads and changes (not state). */
+    private World world() {
+        return new World(params, life, registry, pause, mints, csBook);
     }
 
     /**
@@ -8698,6 +9935,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         pause.clearSlot(r.slot);
         attestations.clearSlot(r.slot);
         digests.clearSlot(r.slot);
+        gov.clearSlot(r.slot);
         if (!rewards.releaseSlot(r.slot, csBook)) {
             throw err("limit", "the slot's previous relayer has rewards pending and the departed table is full:"
                     + " closeEpoch after deliverCs frees claim slots");
@@ -8831,6 +10069,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             ret = attestVoters(r, period, payload, today, repeat);
         } else if (K_PAYEES.equals(kind)) {
             ret = attestPayees(r, period, payload);
+        } else if (K_RESERVE_PAYEES.equals(kind)) {
+            ret = attestReservePayees(r, period, payload, now);
         } else {
             repeat[0] = attestations.slotState(K_VAULT, period, 0, r.slot) == Attest.SLOT_COUNTED;
             ret = attestVault(r, period, payload, now);
@@ -8867,7 +10107,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             open = K_LINK.equals(kind);
         } else {
             open = K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind)
-                    || (!bootstrap && (K_VAULT.equals(kind) || K_VOTERS.equals(kind) || K_PAYEES.equals(kind)));
+                    || (!bootstrap && (K_VAULT.equals(kind) || K_VOTERS.equals(kind) || K_PAYEES.equals(kind)
+                    || K_RESERVE_PAYEES.equals(kind)));
         }
         if (!open) {
             throw err("state", "kind " + kind + " is not open in this state");
@@ -9131,6 +10372,45 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * accepted list is the relayer's payees for this epoch's share (the roll copies it into the
      * relayer's pending entry, so a list never waits for a pending share; fix round 2).
      */
+    /**
+     * reservePayees = `relayerId|reimburse|wallet:amount,...` (§5.8, §8.8 N4), period = the id of an
+     * open reserve reimbursement proposal of that relayer (`state` otherwise): CS with 6 decimals,
+     * at least 0.001 each, sorted by raw key, at most Gov.MAX_RESERVE_PAYEES (`limit`). Accepted at
+     * T active relayers: the list is attached to the proposal (Gov.attachPayees), which pays it at
+     * execution.
+     */
+    private String attestReservePayees(Relayer me, long period, String payload, long now) {
+        String[] f = payload.split("\\|", -1);
+        if (f.length != 3 || !"reimburse".equals(f[1])) {
+            throw err("mismatch", "relayerId|reimburse|wallet:amount,...");
+        }
+        long id = number(f[0]);
+        byte[] list = Gov.parseReservePayees(f[2]);
+        Proposal p = gov.proposal(period);
+        if (p == null || p.kindCode != Gov.K_RESERVE || !"reimburse".equals(p.value) || !f[0].equals(p.key)
+                || p.closed(now) || p.payees != null) {
+            throw err("state", "period " + period + " is no open reimbursement proposal of relayer " + id
+                    + " waiting for its list");
+        }
+        byte[] hash = payloadHash(payload);
+        long counted = attesters();
+        long mask = attestations.submitExact(K_RESERVE_PAYEES, period, 0, hash, me.slot, counted);
+        if (mask == 0L) {
+            return "evicted";
+        }
+        Tally t = attestations.tally(K_RESERVE_PAYEES, period, 0);
+        int i = t.find(Mints.words(hash));
+        if (t.states[i] == Tally.DONE) {
+            return "accepted";
+        }
+        if (!acceptedPositive(mask, -1)) {
+            return "pending " + Long.bitCount(mask & counted);
+        }
+        gov.attachPayees(period, id, list, world());
+        t.states[i] = Tally.DONE;
+        return "accepted";
+    }
+
     private String attestPayees(Relayer me, long period, String payload) {
         if (period != rewards.epochIndex) {
             throw err("time", "payees are attested for the current epoch " + rewards.epochIndex);
@@ -9425,11 +10705,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (r == null) {
             throw err("state", "unknown relayer " + relayerId);
         }
-        if (registry.dueProverProposal(r, now)) {   // N10: 30 days after a slash without an appeal
-            r.proverProposal = true;
-            Gov.autoProverProposal(r.id);
-        }
-        refresh(r, now);
+        refresh(r, now);       // the pay-prover proposal (N10) is the lazy update's (Gov.lazy, in begin)
         settleStatuses(0L, now);
         return Relayer.STATUS[r.status];
     }
@@ -9496,7 +10772,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (initiator.equals(r.nodeWallet) || initiator.equals(r.csReturn)) {
             throw err("proof", "the prover is the slashed relayer's node wallet or csReturn");
         }
-        if (!Proof.isFalse(id, signed, withdrawals, now, Proof.depthMs(CREDITS_CONFIRMATIONS), merklePath)) {
+        if (!Proof.isFalse(id, signed, withdrawals, now, Proof.depthMs(params.creditsConfirmations), merklePath)) {
             throw err("proof", "the signed claim " + id + " is not shown false (a recorded claim, inside the margin of "
                     + PROOF_MARGIN + " ids, or a recent record younger than proofDepth)");
         }
@@ -9629,6 +10905,76 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     }
 
     /** The epoch, the fund, the slot, the pending and departed shares, the owed amounts and the payee lists (README); stored values. */
+    // ---- Governance (§5.4 propose/vote/execute, §8.7, §5.10, D4, D20, D21, D22; Task 16) ---------
+
+    /**
+     * propose(kind, key, value) (§5.4) by an Active relayer: Normal, also paused or blocked. Kinds
+     * and formats: param (key a Params key, value a decimal), admitVersion / retireVersion (key the
+     * version), price (value), cap (value `cap|dailyCap`), bond (value CS), block, migration (key the
+     * new Credits contract, value the new vault; only while blocked and the vault withdrawOnly),
+     * conflict (key the deposit id, value one of its approved data hashes), reserve (key the
+     * slashed relayer id, value return, prover or reimburse), gasParams (value the five wei values
+     * `gasFee|gasPoolTarget|maxRefundPerTx|maxRefundGasPrice|maxRefundPerHour`), minDeposit (value
+     * USDC). Every hard cap of §11 is checked (`cap`). Returns the proposal id.
+     */
+    public long propose(String kind, String key, String value) {
+        long now = begin(M_PROPOSE);
+        Relayer r = registry.byNodeWallet(initiator);
+        refresh(r, now);
+        long id = gov.propose(kind, key, value, r, now, world());
+        settleStatuses(0L, now);
+        return id;
+    }
+
+    /** vote(proposalId, yes) (§5.4) by an Active relayer, changeable until the voting end: "pending k" or "passed". */
+    public String vote(long proposalId, boolean yes) {
+        long now = begin(M_VOTE);
+        refresh(registry.byNodeWallet(initiator), now);
+        int slot = activeSlotOf(initiator);
+        if (slot < 0) {
+            throw err("not relayer", "the caller is not the node wallet of an active relayer");
+        }
+        String ret = gov.vote(proposalId, slot, yes, now, world());
+        settleStatuses(0L, now);
+        return ret;
+    }
+
+    /** execute(proposalId) (§5.4, §8.7) by anyone: "executed" (Gov.execute has the rules). */
+    public String execute(long proposalId) {
+        long now = begin(M_EXECUTE);
+        String ret = gov.execute(proposalId, now, world());
+        settleStatuses(0L, now);
+        return ret;
+    }
+
+    /**
+     * releaseExcessBond(relayerId) (§5.4, D21) by anyone, not paused: the excess over the bond amount
+     * 30 days after a decrease (plus the pauses the relayer started) to csClaimable[csReturn].
+     * Returns the CS released.
+     */
+    public BigDecimal releaseExcessBond(long relayerId) {
+        long now = begin(M_RELEASE_EXCESS);
+        return gov.releaseExcess(registry.byId(relayerId), now, world());
+    }
+
+    /** getProposal(id): Gov.json at now, or "". */
+    @Getter
+    public String getProposal(long id) {
+        return gov.json(id, Math.max(getBlockchainTimeMills(), life.lastTime), world());
+    }
+
+    /** getParams() (Decision 26): Params.json. */
+    @Getter
+    public String getParams() {
+        return params.json(life.conservativePrice);
+    }
+
+    /** getApproved() (Decision 26, F14): Gov.approvedJson. */
+    @Getter
+    public String getApproved() {
+        return gov.approvedJson();
+    }
+
     @Getter
     public String getEpoch() {
         return rewards.json(Math.max(getBlockchainTimeMills(), life.lastTime));
@@ -9647,12 +10993,12 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         int n = registry.activeCount();
         String p = pause.stateJson(now);
         return Json.obj().put("state", STATE_NAMES[life.state]).put("now", now).raw("pause", p)
-                .put("blocked", false).put("blockDepositLimit", life.blockDepositLimit)
+                .put("blocked", life.blocked).put("blockDepositLimit", life.blockDepositLimit)
                 .put("nextWithdrawalId", withdrawals.next()).put("mintedBelow", mints.mintedBelow)
                 .put("totalSupply", ledger.totalSupply).put("n", n).put("t", Registry.threshold(n))
                 .put("u", Registry.unpauseThreshold(n)).put("delayThreshold", DELAY_THRESHOLD)
-                .put("creditsConfirmations", CREDITS_CONFIRMATIONS)
-                .put("proofDepth", Proof.depthBlocks(CREDITS_CONFIRMATIONS))
+                .put("creditsConfirmations", params.creditsConfirmations)
+                .put("proofDepth", Proof.depthBlocks(params.creditsConfirmations))
                 .put("signerNonce", registry.currentNonce()).put("lastSlot", rewards.lastSlot)
                 .put("epochIndex", rewards.epochIndex).put("epochStart", rewards.epochStart)
                 .put("epochCloseDue", rewards.closePending()

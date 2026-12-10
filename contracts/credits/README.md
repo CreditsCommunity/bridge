@@ -98,10 +98,11 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Book: 2,100 bid records of 72 bytes (1,000 open, 1,100 closed), each with filled CS (Task 12) | 151,776 |
 | Band: the current day and 7 complete days of volumes, all large (Task 13) | 2,631 |
 | Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (16) entries 43,169, 64 pending shares (one per slot) with their own lists 46,753, 8 departed shares with their lists 5,985, 256 owed wallets 10,267, the participation counters of 64 slots 3,180 | 109,703 |
-| Life, Params (with the band and conversion parameters of Task 13 and `ownerShare`), PauseState (64 pausers, an 80-character reason; Task 14) | 5,025 |
-| **Total** (budget 1,638,400) | **1,604,049** |
+| Life (with the block and migration fields of Task 16), Params (with the band and conversion parameters of Task 13, `ownerShare` and the governable keys of Task 16), PauseState (64 pausers, an 80-character reason; Task 14) | 5,476 |
+| Gov (Task 16): 48 proposals of the longest text a kind accepts (120 characters), 4 of them with 16 reserve payees | 12,639 |
+| **Total** (budget 1,638,400) | **1,617,139** |
 
-A balance costs 40 bytes; 34,351 bytes are left for Tasks 16–18. The payee bound of Task 15 costs
+A balance costs 40 bytes; 21,261 bytes are left for Tasks 17–18 (34,351 before Task 16). The payee bound of Task 15 costs
 about (2 × 64 + 8) × 40 = 5,440 bytes per payee step (the current lists and the copies kept by the
 pending and departed shares). The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
@@ -651,7 +652,8 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   At most **100 credits per call**, one per wallet paid. An entry that does not fit the claim and
   owed tables is **skipped and kept**, and the close goes on with the others. Returns `more` when
   the budget ran out before every entry was visited, else `done` (skipped entries wait for a later
-  call; `getState` `epochCloseDue` stays true while any is pending).
+  call; `getState` `epochCloseDue` stays true while any departed entry or live share of at least 0.001
+  CS is pending; a live share below 0.001 waits for later shares and keeps nothing due, Task 16).
 - **Owed** (fix rounds 1–3): an amount no claim slot takes is kept as **owed** to its wallet
   (`getEpoch` `owed`, at most `MAX_OWED` = 256 wallets, enforced, part of `rewards` in
   `getAccounts`). Owed holds only amounts of at least 0.001 CS, so it never fills with dust.
@@ -674,6 +676,90 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   largest delegators first. One list per relayer and epoch is accepted (at `T` active relayers); it replaces
   the relayer's previous list and is never blocked: the roll copies a relayer's list into its pending
   entry. Lists of ended epochs are dropped at the roll.
+
+## Governance (Task 16; §8.7, §5.4, §5.10, §8.8 D4, §11; D20, D21, D22; Decisions 16, 22, 26, 27)
+
+- **Methods.** `propose(kind, key, value)` (an `Active` relayer, `not relayer` otherwise; returns the
+  id), `vote(proposalId, yes)` (an `Active` relayer; `"pending k"` or `"passed"`; changeable until
+  `votingEnd = created + 14 days`, `time` after), `execute(proposalId)` (anyone; `"executed"`),
+  `releaseExcessBond(relayerId)` (anyone; the CS released). `propose`, `vote`, `execute` are open in
+  Normal, paused and blocked; `releaseExcessBond` not while paused (§5.12).
+- **Kinds** (key, value; text ≤ 80 / ≤ 120 printable ASCII, `limit`/`mismatch`; decimals plain, no
+  sign or exponent, ≤ 6 decimals, `mismatch`):
+
+  | Kind | Key | Value | Pass | Immediate |
+  |---|---|---|---|---|
+  | `param` | a `getParams` key except `minDeposit` | decimal (whole number for `bandIdleDays`, `minDonors`, `creditsConfirmations`) | majority; two thirds for `minWithdrawal` (§11) | no |
+  | `admitVersion` | the version | `""` | majority | at `passedAt` (Decision 16), not while paused |
+  | `retireVersion` | an admitted version | `""` | majority | yes; retires 14 days after execution |
+  | `price` | `""` | the conservative price | majority | when lower |
+  | `cap` | `""` | `cap\|dailyCap` (csUSDC) | two thirds (D20) | when neither rises |
+  | `bond` | `""` | CS for new applicants | two thirds (D20) | no |
+  | `block` | `""` | `""` | majority | yes |
+  | `migration` | the new Credits contract | the new vault | majority; only while blocked and the vault view shows `withdrawOnly` (`state`, Decision 27) | no |
+  | `conflict` | the deposit id | one of the two data hashes of `Mints.conflicts` for it (`mismatch`; Decision 22) | majority | no, but it executes while paused |
+  | `reserve` | the slashed relayer id | `return` (needs an appeal), `prover`, `reimburse` | two thirds (D4) | no |
+  | `gasParams` | `""` | `gasFee\|gasPoolTarget\|maxRefundPerTx\|maxRefundGasPrice\|maxRefundPerHour` in wei | majority | no |
+  | `minDeposit` | `""` | USDC | two thirds (D22) | no |
+
+- **Passing.** Yes votes are slot masks counted among the `Active` relayers of now: majority `yes > N/2`,
+  two thirds `yes ≥ ceil(2N/3)`. `passedAt` is set by the first call (a vote, an `execute`, or any
+  call's lazy update) at which it passes before `votingEnd`; the first call at or after `votingEnd`
+  decides it once (passed, `passedAt = votingEnd`, or failed). `execute` re-checks the votes among the
+  Active relayers of now (`vote`) and every hard cap (below).
+- **Window.** `[max(passedAt, votingEnd) + 7 days, + 21 days]` (`time` outside); the immediate kinds
+  from `passedAt` (re-checked: a cap or price change that no longer lowers waits for the normal
+  window). While paused only a risk-lowering change and the conflict resolution execute (`paused`).
+- **Hard caps (§11) at propose and execute** (`cap`): `Params.validate` (bridge fee ≤ 1, swap fee ≤
+  1 %, `minWithdrawal ≥ 1` and `≥ bridgeFee + 1`, conversion rate ≤ 10 %, conversion min ≤ max ≤ 100,
+  band down 1–20 %, up 5–100 %, qualifying fill 10–10,000, idle days 1–30, owner share ≤ 50 %,
+  delegation minimum ≥ 500,000 CS, donors 2–64, max donor share ≤ 90 %, signing depth 10–10,000);
+  `minDeposit` 2–1,000 USDC and above `bridgeFee` (the vault allows 1; 2 so that a mint to a new holder
+  nets at least 1 csUSDC after the fee); bond ≥ `MIN_BOND`; cap ≤ `MAX_CAP`, ≤ 20,000 while the founders
+  reach `T`, `dailyCap ≤ cap/5` in units, both positive and at most twice the attested vault view, and
+  a raise at most once per 7 days (from the last executed raise); price positive, at most twice the
+  current, a raise at most once per 7 days; gas values ≤ 0.1 POL, 500 POL, 5 POL, 5,000 gwei, 25 POL
+  in wei. `Params.validate` is applied to proposals only, never to the deployed initial values or a
+  test variant's.
+- **Effects.** `param`, `minDeposit`, `bond` change `getParams` (a bond decrease sets every unslashed
+  relayer's `excessReleaseAt = executedAt + 30 days` when its `bondCs` is above the new amount, D21);
+  `price` changes the conservative price only: the band's reference comes from trades, so an open band
+  does not move (it is used only to open the band at the link); `retireVersion`/`admitVersion` the
+  admitted versions; `block` sets `blocked` (`getState`; orders, bonds, applications, activation and the
+  buyback stop, §5.12; the rest of the block is Task 17); `migration` records the new contract and vault
+  (`migrate` is Task 17); `conflict` ends the mint-mismatch pause of that id (`PauseState.clearMismatch`)
+  and keeps the conflict record; `cap` and `gasParams` change nothing on Credits: the vault actions
+  (`cap`, `block`, `migration`, `gasParams`, `minDeposit`) are listed by `getApproved` for the relayers to
+  sign.
+- **Slash reserve** (D4, N4). `return` credits the whole remaining reserve to the slashed relayer's
+  `csReturn` (an appeal is needed), `prover` the prover's 10 % to the prover, `reimburse` the list of
+  an accepted `reservePayees` attestation (`relayerId|reimburse|wallet:amount,...`, CS with 6 decimals,
+  each ≥ 0.001, sorted by raw key, at most 16 entries, period = the proposal id; accepted at `T` and
+  attached to the open proposal; Σ ≤ reserve − prover share, `cap`; at most 4 lists held at once,
+  `limit`); no list at execution: `state`. Every credit checks its claim slots first (`limit`).
+- **Automatic pay-prover proposal** (N10): the lazy update (Decision 30: after the mint expiry) of any
+  call in Normal creates a `reserve`/`prover` proposal (creator −1, `auto`) for every relayer slashed 30
+  days ago without an appeal, at most 4 open at a time; the others wait for a later call.
+- **Excess bond** (D21). `releaseExcessBond(id)`: not slashed and a release pending (`state`), `now ≥
+  excessReleaseAt + pausesMs` (`time`), a free claim slot for `csReturn` (`limit`); credits `bondCs −
+  bondAmount` and sets `bondCs = bondAmount` (an excess gone after a later raise pays nothing). The
+  relayer's own next call (not paused, a slot free) releases it lazily. Only the bond is read, never
+  the rewards; a slash voids it (`excessReleaseAt = 0`).
+- **Bounds** (D24). At most 32 open relayer proposals (`limit`) and 4 open automatic ones; 48 records
+  in all, packed (60-byte header, the text, the reserve payees); a new one evicts a closed one (failed or
+  expired first, then the oldest executed). Closed proposals are removed 21 days after they closed
+  (executed, failed at `votingEnd`, expired at the window end). A slot given to another relayer loses
+  its votes (Decision 8).
+- **Getters.** `getProposal(id)` → `{"id","kind","key","value","creator","auto","created","votingEnd",
+  "passedAt","executedAt","status":"open|passed|executed|failed|expired","yes","no","n","need",
+  "twoThirds","riskLowering","windowStart","windowEnd","yesSlots","noSlots","payees":[{"wallet","amount"}]}`
+  or `""`; `getParams()` → the keys of `Params.KEYS` in that order (decimals as strings; `bandIdleDays`,
+  `minDonors`, `creditsConfirmations` numbers) then `bondAmount` and `conservativePrice` (additive);
+  `getApproved()` → `[{"proposalId","kind","cap","dailyCap","target","gasFee","gasPoolTarget",
+  "maxRefundPerTx","maxRefundGasPrice","maxRefundPerHour","minDeposit","executedAt"}]` for the executed
+  vault actions still kept (unused keys `""`; `cap`/`dailyCap` csUSDC with 6 decimals, `target` the new
+  vault, gas values in wei, `minDeposit` in 10⁻⁶ units; F14). `getState` `creditsConfirmations` and
+  `proofDepth` follow the parameter.
 
 ## Withdrawals
 
@@ -800,8 +886,9 @@ slashed relayer's id. Open in every state once linked (C1): Normal, paused, full
    `Inactive`, `Exiting` or `Rejected`-with-bond record); otherwise `proof`. A `Rejected` record is
    terminal (no slot, not counted in the 64), but `Slashed` is not: each of the K `Rejected` records
    still holding its bond can be slashed, so the non-terminal record count can exceed 64 by K
-   (`applyRelayer` then refuses `limit` until records are compacted). Task 16 must compact
-   `Slashed` records (Rejected-origin ones first) once their reserve is settled (N10).
+   (`applyRelayer` then refuses `limit` until records are compacted). Task 18 compacts `Slashed`
+   records (Rejected-origin ones first) 30 days after the slash once no reserve proposal concerning
+   them is open (N10; `Gov.reserveOpen`, Task 16).
 3. The prover (caller) is neither the relayer's node wallet nor its `csReturn` (`proof`). The
    relayer's `evmWallet` and `evmSigner` are Polygon keys and name no Credits wallet, so nothing
    more can be checked: a relayer proving its own signature from another wallet loses the whole
@@ -837,8 +924,8 @@ needs a two-thirds vote (Task 16), and every CS credit it makes must check a fre
 
 `appeal(evidenceHash)` (caller's record `Slashed`, every state after the link): `0x` + 64 hex, not
 zero (`mismatch`), before `slashedAt + 30 days` (`time`), once (`state`). The slash stays in force.
-`updateStatus(id)` of a relayer slashed 30 days ago without an appeal calls the Task 16 stub
-`Gov.autoProverProposal(id)` once (N10; `proverProposal` true).
+30 days after a slash without an appeal the lazy update of any call in Normal creates the automatic
+pay-prover proposal (N10; `proverProposal` true once created; see "Governance").
 
 ## Mint approvals: the relayer rule
 
@@ -893,8 +980,7 @@ passed as `long` are encoded as unsigned 64-bit, so `-1` is 2^64−1 (Decision 2
 `version` as for `applyRelayer` (from activation on, an admitted version). Who attests: in
 `Bootstrap` the `Applied` relayers (`conditions`, `participation`), in `AwaitingVault` the active
 founders (`link` only), in `Normal` the `Active` ones (`conditions`, `participation`, `vault`,
-`voters`, `payees`); `not relayer` otherwise. `reservePayees` answers `state` until its task; an
-unknown kind is `mismatch`. Participation (Task 15) counts only today's `conditions` and yesterday's
+`voters`, `payees`, `reservePayees`); `not relayer` otherwise; an unknown kind is `mismatch`. Participation (Task 15) counts only today's `conditions` and yesterday's
 `participation` report, once per relayer and day (`evicted` records nothing); see "Buyback slots,
 epochs and rewards".
 

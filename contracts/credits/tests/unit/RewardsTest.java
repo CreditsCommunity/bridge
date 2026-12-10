@@ -912,4 +912,43 @@ final class RewardsTest {
         }
         Check.throwsPrefix("limit", () -> CsUsdcBridge.Rewards.parsePayees(sb.toString()));
     }
+    // ---- Task 16 carried items (Task 15 review) --------------------------------------------------
+
+    /** A pending entry of relayerId with share units (no payee list). */
+    static byte[] entry(long relayerId, long units) {
+        byte[] e = new byte[CsUsdcBridge.Rewards.PE];
+        System.arraycopy(CsUsdcBridge.Addr.key(ret((int) relayerId)), 0, e, 0, 32);
+        CsUsdcBridge.Recs.putLong(e, 32, units);
+        CsUsdcBridge.Recs.putLong(e, 56, relayerId);
+        return e;
+    }
+
+    /** A live pending share below 0.001 CS waits for later shares: it does not keep the close due for ever. */
+    static void testClosePendingIgnoresSmallLiveShares() {
+        CsUsdcBridge.Rewards r = new CsUsdcBridge.Rewards();
+        r.pending.put(0L, entry(0, 999L));
+        Check.isTrue(!r.closePending(), "a live share below 0.001 CS is not a pending close");
+        r.pending.put(1L, entry(1, 1000L));
+        Check.isTrue(r.closePending(), "0.001 CS is");
+        r.pending.remove(1L);
+        r.departed.put(5L, entry(5, 1L));
+        Check.isTrue(r.closePending(), "a departed entry is always closed (paid or to the dust)");
+    }
+
+    /** The departed table never grows past MAX_DEPARTED, even on the path that should not be reached. */
+    static void testDepartedWriteFailsClosed() {
+        CsUsdcBridge.Registry reg = world(1);
+        CsUsdcBridge.Rewards r = new CsUsdcBridge.Rewards();
+        r.pending.put(0L, entry(77, 5000L));        // slot 0 held by another relayer's entry
+        for (int i = 0; i < CsUsdcBridge.Rewards.MAX_DEPARTED; i++) {
+            r.departed.put(100L + i, entry(100 + i, 5000L));
+        }
+        CsUsdcBridge.Relayer x = reg.relayers.get(0L);
+        Check.throwsPrefix("limit", () -> r.addPending(x, new BigDecimal("1.000000"), 0L, new BigDecimal("0.20")));
+        Check.eq(CsUsdcBridge.Rewards.MAX_DEPARTED, r.departed.size());
+        r.departed.remove(100L);
+        r.addPending(x, new BigDecimal("1.000000"), 0L, new BigDecimal("0.20"));
+        Check.eq(CsUsdcBridge.Rewards.MAX_DEPARTED, r.departed.size());
+        Check.isTrue(r.departed.containsKey(77L), "the other relayer's entry moved to departed");
+    }
 }

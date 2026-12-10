@@ -466,6 +466,11 @@ final class StateBudgetTest {
         l.vaultView = CsUsdcBridge.Life.parseVault("999999.999999|123456|1000000.000000|200000.000000|961|1|123456");
         l.conservativePrice = new BigDecimal("0.020000");
         l.state = CsUsdcBridge.ST_NORMAL;
+        l.blocked = true;
+        l.blockedAt = T0;
+        l.migrationCredits = wallet(0x44, 1);
+        l.migrationVault = evm(0x45, 1);
+        l.migrationAt = T0;
         return l;
     }
 
@@ -487,6 +492,33 @@ final class StateBudgetTest {
         p.approveMask = -1L;
         p.unfoundedMask = -1L;
         return p;
+    }
+
+    /**
+     * Gov at its bound (Task 16): MAX_PROPOSALS records, each with the longest text a kind accepts
+     * (Gov.parse: admitVersion has a key of ≤ 80 and no value, gasParams no key and a value of ≤ 120,
+     * migration 44 + 42, the others shorter; so key + value ≤ MAX_VALUE), MAX_RESERVE_LISTS of them
+     * with MAX_RESERVE_PAYEES reserve payees.
+     */
+    static CsUsdcBridge.Gov gov() {
+        CsUsdcBridge.Gov g = new CsUsdcBridge.Gov();
+        int text = Math.max(CsUsdcBridge.Gov.MAX_KEY, CsUsdcBridge.Gov.MAX_VALUE);
+        for (int i = 0; i < CsUsdcBridge.Gov.MAX_PROPOSALS; i++) {
+            int pay = i < CsUsdcBridge.Gov.MAX_RESERVE_LISTS
+                    ? CsUsdcBridge.Gov.MAX_RESERVE_PAYEES * CsUsdcBridge.Gov.RESERVE_PAYEE : 0;
+            byte[] e = new byte[CsUsdcBridge.Gov.H + text + pay];
+            java.util.Arrays.fill(e, (byte) 0x5a);
+            long id = 1_000_000_000L + i;
+            CsUsdcBridge.Recs.putLong(e, CsUsdcBridge.Gov.ID, id);
+            e[CsUsdcBridge.Gov.KIND] = (byte) CsUsdcBridge.Gov.K_RESERVE;
+            e[CsUsdcBridge.Gov.KLEN] = 0;
+            e[CsUsdcBridge.Gov.VLEN] = (byte) text;
+            g.props.put(id, e);
+        }
+        g.nextId = Long.MAX_VALUE / 3;
+        g.capRaisedAt = T0;
+        g.priceRaisedAt = T0;
+        return g;
     }
 
     /** D24: the whole state at the worst case of every structure, ≤ 1,600 KB. */
@@ -521,6 +553,9 @@ final class StateBudgetTest {
         parts.put("Trust (1,024 wallets x 30 days)", trust());
         parts.put("Digests (2 snapshots, 2 periods x 64 hashes)", digests());
         parts.put("Voters (1,024 voters)", voters());
+        parts.put("Gov (" + CsUsdcBridge.Gov.MAX_PROPOSALS + " proposals of the longest text, "
+                + CsUsdcBridge.Gov.MAX_RESERVE_LISTS + " with " + CsUsdcBridge.Gov.MAX_RESERVE_PAYEES
+                + " reserve payees, Task 16)", gov());
         CsUsdcBridge.Ledger led = (CsUsdcBridge.Ledger) parts.get(ledgerName);
         CsUsdcBridge.Registry reg = (CsUsdcBridge.Registry) parts.get(regName);
         CsUsdcBridge.Withdrawals wd = (CsUsdcBridge.Withdrawals) parts.get(wdName);

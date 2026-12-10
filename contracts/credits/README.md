@@ -541,6 +541,27 @@ The deploy is a large transaction (about 576 KB of source and 350 KB of byte cod
 it by size (`csnode/src/fee.cpp`, 5,732.42 CS between 768 KB and 1 MB), so the script signs it with
 a maximum fee of 9,000 CS and records what the deployer paid.
 
+**Result (CI run 48632229939, 2026-12-10): blocked, the contract cannot be deployed.** The network
+ran (5 nodes, 1.88 blocks/s, n5 restarted at sequence 637, contracts.py's states equal on all nodes),
+but `SmartContractCompile` of the source dropped the connection on every attempt for 10 minutes, with
+nothing in the node or executor logs. The cause is a platform limit, the same in
+CREDITSCOM/node and CreditsCommunity/node:
+
+- `Consensus::MaxTransactionSize` = 100 KiB (`solver/src/consensus.cpp:88`); a transaction above it
+  is refused by prevalidation (`solver/src/smartcontracts.cpp:1145`, `LimitExceeded`), by
+  `trustedstage1state.cpp:174` and by `itervalidator.cpp`. Special order 26 (`csnode/src/node.cpp:5063`)
+  changes it, for consensus only, by the network's admin key;
+- the node API's Thrift protocol has the same string limit (`api/src/csconnector.cpp:32`,
+  `kStringLimit`, set once at start), so `SmartContractCompile` and `TransactionFlow` refuse a
+  longer source or deploy and drop the connection.
+
+The contract is 576 KB of source and 353 KB of byte code (60 classes, `javac --release 11`): the
+deploy transaction, which carries both, is about 9 times the limit, and the byte code alone 3.5 times.
+No §13.2 item is answered by this run (1, 2, 4 and 7 stay TO VERIFY). The script now fails at once
+with this reason instead of retrying. Deploying needs a contract (source and byte code together)
+under 100 KiB, or a network whose limit is raised by order 26 and whose API is rebuilt with a
+larger string limit: an owner's decision (contract source unchanged in Task 20).
+
 ## Variants
 
 ```sh

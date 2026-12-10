@@ -81,6 +81,10 @@ TX_TYPE_TRANSFER = 0
 # A deploy pays by size (csnode/src/fee.cpp): the bridge (about 930 KB of source and byte code) is in
 # the 768 KB - 1 MB level, 5,732.42 CS; above 1 MB, 5,732.42 CS per MB
 DEPLOY_MAX_FEE = encode_max_fee(9000.0)
+# Consensus::MaxTransactionSize (solver/src/consensus.cpp, 100 KiB; special order 26 changes it for
+# consensus only): also the Thrift string limit of the node API (api/src/csconnector.cpp kStringLimit),
+# so SmartContractCompile and TransactionFlow drop the connection on a longer source or deploy
+MAX_TRANSACTION_SIZE = 100 * 1024
 
 SINK = """import com.credits.scapi.v3.SmartContract;
 
@@ -331,6 +335,13 @@ class Net:
 def deploy_big(net, master, name, source):
     """contracts.deploy with the deploy fee of a large contract; waits longer for it to land."""
     c = net.api
+    if len(source.encode()) > MAX_TRANSACTION_SIZE:
+        # the API's Thrift protocol refuses a longer string and drops the connection (CI run 48632229939)
+        net.facts["deploy"] = {"source_bytes": len(source.encode()), "limit": MAX_TRANSACTION_SIZE}
+        net.run.check(False, f"{name}: the source alone ({len(source.encode())} bytes) is above the node's "
+                             f"transaction size limit ({MAX_TRANSACTION_SIZE} bytes, Consensus::MaxTransactionSize): "
+                             f"the API refuses SmartContractCompile and consensus would refuse the deploy")
+        return None
     deadline = time.time() + 600
     while True:
         compiled = c.SmartContractCompile(source)

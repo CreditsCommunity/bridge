@@ -841,7 +841,8 @@ class Run:
                 rs = [s.c.get(method, *args, state=p_) for s, p_ in zip(self.sides, post)]
                 self.pair.check("check " + method)
                 assert rs[0]["ok"], rs[0]["error"]
-                return json.loads(rs[0]["ret"]) if str(rs[0]["ret"])[:1] in "[{" else rs[0]["ret"]
+                text = str(rs[0]["ret"])
+                return json.loads(text) if text[:1] in ("[", "{") else rs[0]["ret"]     # "" for none
             verdict = sp["check"](get)
         for s, st, c in zip(self.sides, states, saved):
             s.c.state = st

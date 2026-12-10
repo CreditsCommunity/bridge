@@ -240,6 +240,7 @@ final class StateBudgetTest {
             live[i].founderKey = live[i].evmSigner;
             live[i].orphanTimes = new long[] {T0, T0 + 1, T0 + 2, T0 + 3};
             live[i].appealHash = "0x" + "e".repeat(64);
+            live[i].appealAt = T0 + i;                          // Task 18 fix round 1
             // Task 11: the reserve part of a slashed record, on every live record (an over-estimate: a
             // slashed record holds no vote data and no bond, the reserve lives as long as the record)
             live[i].reserveCs = new BigDecimal("99999999.999999");
@@ -260,6 +261,7 @@ final class StateBudgetTest {
         }
         reg.olderSetHashes = older;
         reg.slashReserveCs = new BigDecimal("6399999999.999936");
+        reg.pooledReserveCs = new BigDecimal("6399999999.999936");     // the pooled reserve (Task 18 fix round 1)
         for (int i = 0; i < CsUsdcBridge.MAX_APPLIED; i++) {   // the open applications with full vote data (Task 10)
             CsUsdcBridge.Relayer r = live[live.length - 1 - i];
             r.status = CsUsdcBridge.RS_APPLIED;

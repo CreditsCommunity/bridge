@@ -87,7 +87,7 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Structure | Bytes |
 |---|---:|
 | Ledger: 14,000 balances + 512 allowances (37,403) | 597,852 |
-| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 53,339 (8 of them applications with a full vote bitmap, all 64 with the slash-reserve fields of Task 11 and `activeSince` of Task 15), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912 | 245,938 |
+| Registry: signer history 81,947, nonce floors (1,921) 76,867, relayers 53,339 (8 of them applications with a full vote bitmap, all 64 with the slash-reserve fields of Task 11 and `activeSince` of Task 15), sets 13,150 + member pool 9,706, old set hashes 8,219, indexes 7,912; `appealAt` and the pooled reserve of Task 18 | 246,539 |
 | Attest (the `voters` tallies: 2 days × 1,024 voters, 16 chunks; `payees` keys with relayer ids of 10 digits) | 119,540 |
 | Voters: 1,024 voters × 49 bytes (Task 10) | 50,251 |
 | Mints: pending 45,217, records 45,217, recentMintAt 4,123, conflicts 2,770 | 97,117 |
@@ -100,11 +100,12 @@ in all (besides 20 per owner; `limit`); `MAX_RETURN_ADDRESSES` 512; `MAX_CLAIMAB
 | Rewards (Task 15): 64 payee lists of `MAX_PAYEES` (16) entries 43,169, 64 pending shares (one per slot) with their own lists 46,753, 8 departed shares with their lists 5,985, 256 owed wallets 10,267, the participation counters of 64 slots 3,180; the blocked fund distribution of Task 17 (a flag, a slot mask, a share, the 64 relayer ids of the freeze) | 110,293 |
 | Life (with the block and migration fields of Task 16 and `userUsdcAtBlock` of Task 17), Params (with the band and conversion parameters of Task 13, `ownerShare` and the governable keys of Task 16), PauseState (64 pausers, an 80-character reason; Task 14) | 5,612 |
 | Gov (Task 16): 48 proposals of the longest text a kind accepts (120 characters), 4 of them with 16 reserve payees | 13,512 |
-| **Total** (budget 1,638,400) | **1,618,738** |
+| **Total** (budget 1,638,400) | **1,619,339** |
 
-A balance costs 40 bytes; 19,662 bytes are left (20,332 before Task 17, 34,351 before Task 16; Task 18
-adds no state: the lazy runner and `getBounds` are views, and counting `Rejected` records in the 64
-removes the records the worst case above did not count). The payee bound of Task 15 costs
+A balance costs 40 bytes; 19,061 bytes are left (19,662 before Task 18, 20,332 before Task 17, 34,351
+before Task 16; Task 18 adds `Relayer.appealAt` and `Registry.pooledReserveCs`, 601 bytes; the lazy
+runner and `getBounds` are views, and counting `Rejected` records in the 64 removes the records the
+worst case above did not count). The payee bound of Task 15 costs
 about (2 × 64 + 8) × 40 = 5,440 bytes per payee step (the current lists and the copies kept by the
 pending and departed shares). The holder slots the order book
 reserves (below) need no state of their own: `holders + reserved ≤ MAX_HOLDERS`, so the ledger at
@@ -220,21 +221,36 @@ proposals → the caller's excess bond release. The steps up to the buyback are 
 updates (the refreshes, one each for a band roll, a snapshot and a slot) to the call's 50; the later
 steps take what is left, one unit per record changed (a mint entry or time dropped, a proposal decided,
 removed or stripped of its list, a record compacted, a voter evicted, a proposal created, the release),
-and stop when it runs out. Each works from the state, so the next call resumes where it stopped (200
+and stop when it runs out; each unit is charged before its change, so a step never exceeds what is left
+(fix round 1, M1). Each works from the state, so the next call resumes where it stopped (200
 expired mint entries: 4 calls of 50). Outside Normal only the mint expiry runs. Measured at the bounds
 (the whole state of `StateBudgetTest`, a roll with 15 refreshes, a slot of 25 fills, the rest of the
 budget on each step in turn): 2–8 ms per call JIT-warm in the unit runner (15 ms on a loaded machine),
-≈ 107 ms with `-Xint` (`BoundsTest.testLazyWorstCallTiming`).
+≈ 107 ms with `-Xint` (`BoundsTest.testLazyWorstCallTiming`). The method body's own status refreshes
+(`settleStatuses` and the caller's refresh, ≤ 16, `MAX_STATUS_UPDATES`) are the method's work, outside
+the 50 lazy updates (M4). Because the proposal step is budgeted, a proposal's `passedAt` is recorded by
+the first call that reaches that step within its budget (or by a vote or an `execute`), possibly a
+later call than the first one after the votes passed (M3).
 
 **Compaction** (`Lazy.compactRelayers`, always through `Registry.compact`, which keeps the node wallet's
 `bindNonce` as its nonce floor and the signer key in the history): `Slashed` records that were
-`Rejected` applications first, then the other `Slashed` ones, then `Rejected` ones, by id. A `Slashed`
-record goes 30 days after the slash once its automatic pay-prover proposal was created or it appealed
-(so the N10 proposal is never skipped: compaction runs before the auto proposals) and no reserve
-proposal concerning it is open; the rest of its reserve stays in `slashReserveCs`. A `Rejected` record
-goes at `withdrawBond`, or 30 days after the rejection: its bond is credited to `csReturn` when a claim
-slot takes it (otherwise it waits). `Exited` and `Cancelled` records are compacted by the call that
-makes them so.
+`Rejected` applications first, then the other `Slashed` ones, then `Rejected` ones, by id; never the
+caller's own record (its call may be its `withdrawBond`). A `Slashed` record goes once 30 days passed
+since the slash, its automatic pay-prover proposal was created or it appealed (so the N10 proposal is
+never skipped: compaction runs before the auto proposals), no reserve proposal concerning it is open,
+and its reserve is empty or `max(slashedAt, appealAt) + 90 days` is reached (fix round 1: an appeal on
+day 29 can still propose `return` for 60 days). What is left of its reserve then moves to the **pooled
+reserve** (`Registry.pooledReserveCs`, part of `slashReserveCs`, so `getAccounts` `reserve` and §10 I4 do
+not change; an unpaid prover share goes with it): nothing is stranded. A `reserve` proposal with key
+`pool` and value `reimburse|0x<list hash>` (two thirds, its `reservePayees` list `pool|reimburse|...`)
+spends the pool; `return` and `prover` need the record. `getReserve(-1)` shows the pool.
+A `Rejected` record goes at `withdrawBond`, or 30 days after the rejection, not while paused: its bond
+is credited to `csReturn` when a claim slot takes it (otherwise it waits). **SPEC-AMEND** (§5.1,
+finding 10: the spec compacts a `Rejected` record only once its owner withdrew the bond). When
+`applyRelayer` finds the 64 records taken, it first evicts the oldest `Rejected` record whose bond may
+leave (7 days after the rejection, as `withdrawBond`, so a proof keeps its target; not paused; a claim
+slot for `csReturn`): bond to `csReturn`, record compacted with its nonce floor; with none, `limit`
+(fix round 1). `Exited` and `Cancelled` records are compacted by the call that makes them so.
 
 ## csUSDC holder policy (D24)
 
@@ -346,7 +362,7 @@ the order shown; amounts are strings.
 | `getVoter(wallet)` | `{"slot","wallet","registeredAt","eligible","lastPositiveDay"}` (`eligible` 1, 0 or -1 = unknown, the last accepted `voters` value; `lastPositiveDay` the UTC day of the last accepted positive value, -1 = none), or `""` when not registered; a malformed address throws `address` |
 | `getVoters(from, count)` | `[{"slot","wallet","registeredAt","eligible"}]`: the registered voters with slot ≥ `from`, by slot, at most `count` (≤ 100); the list the relayers attest (Decision 26) |
 | `getApplication(id)` | `{"id","status","appliedAt","voteStart","voteEnd","passedAt","rejectedAt","votesYesRelayers","votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"}`: the community vote of a relayer record evaluated now (`n`, `e`, `yesRelayers`, `yesTotal` as in §5.4 `activate`; `needRelayers` = max(1, ceil(n/3)), `needTotal` = max(1, ceil(e/3))), or `""` |
-| `getReserve(relayerId)` | `{"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}`: the slash reserve of a slashed relayer whose record is kept (`appealHash` `""` = no appeal; `proverProposal` the automatic pay-prover proposal was created), or `""` |
+| `getReserve(relayerId)` | `{"relayerId","amount","proverShare","prover","slashedAt","appealHash","proverProposal"}`: the slash reserve of a slashed relayer whose record is kept (`appealHash` `""` = no appeal; `proverProposal` the automatic pay-prover proposal was created), or `""`; `-1`: the pooled reserve of compacted records (Task 18) |
 | `getBounds()` | `{"<collection>":{"size","bound"},...}`: every bounded collection of the state, as stored (see "Bounded state, compaction and lazy work") |
 | `getAccounts()` | `{"supply","balances","bidEscrow","fund","usdcDust","csClaimable","asksEscrow","bidFilledCs","bonds","bondDeposits","reserve","rewards","dust","csLiabilities"}`: csUSDC (`supply = balances + bidEscrow + fund + usdcDust`, §10 I5; `fund` the buyback fund; `usdcDust`: balances left below 0.01, D24) and CS (`csLiabilities` = the sum of the CS accounts as shown, §10 I4; `bidFilledCs`: CS filled into bids, not yet collected by their makers; `rewards` (Task 15): CS the slots bought and not yet credited (the current epoch's, the pending and departed shares, the carry, the owed amounts); claims and dust may hold more than 6 decimals, each is shown rounded down); areas not built yet report `0.000000` |
 | `getEpoch()` | `{"epochIndex","epochStart","epochEnd","lastSlot","buybackFund","epochFund","sliceBudget","slotCs","slotSpent","csBought","carry","rollDue","pending","owed","payees"}` as stored (Task 15; the next state-changing call rolls when `rollDue`): `slotCs`/`slotSpent` what the last slot bought and paid; `csBought` the CS bought in the current epoch; `carry` CS for the next epoch's pot; `pending` `[{"relayerId","departed","csReturn","share","ownerShare","epoch","payees"}]` (shares not paid yet, by slot, then the departed ones, with the epoch of their payee list and its length); `owed` `[{"wallet","amount"}]` (reward parts waiting for a claim slot); `payees` `[{"relayerId","epoch","count"}]` (accepted lists) |
@@ -572,7 +588,8 @@ passed and before `voteEnd` → `vote`; not passed at or after `voteEnd` → `Re
 the slot is freed at once, its approvals and attestations cleared when it is reused, Decision 8;
 `withdrawBond` 7 days later credits the bond to `csReturn` after the free-claim-slot check and
 compacts the record; a bond not withdrawn is credited to `csReturn` by the lazy compaction 30 days after
-the rejection, when a claim slot takes it, Task 18; then the node wallet may bond and apply again, with
+the rejection, when a claim slot takes it and not while paused, or earlier (from 7 days) when a new
+application needs its record slot, Task 18, SPEC-AMEND; then the node wallet may bond and apply again, with
 a new signer key, M1).
 Passed: with the conditions accepted true on today or yesterday (the last decided day all true,
 Decision 23) and `N < 64` → `Active`, the vote data dropped, and a new signer set recorded when the
@@ -767,13 +784,13 @@ The same rules as the vault's `PauseLib`. An **episode** runs from the first pau
   | `block` | `""` | `""` | majority | yes |
   | `migration` | the new Credits contract (not zero, not this contract) | the new vault | majority; only while blocked and the vault view shows `withdrawOnly` (`state`, Decision 27) | no |
   | `conflict` | the deposit id | one of the two data hashes of `Mints.conflicts` for it (`mismatch`; Decision 22) | majority | no, but it executes while paused |
-  | `reserve` | the slashed relayer id | `return` (needs an appeal), `prover`, `reimburse\|0x<keccak of the reservePayees payload>` | two thirds (D4) | no |
+  | `reserve` | the slashed relayer id, or `pool` (the pooled reserve of compacted records, Task 18: `reimburse` only) | `return` (needs an appeal), `prover`, `reimburse\|0x<keccak of the reservePayees payload>` | two thirds (D4) | no |
   | `gasParams` | `""` | `gasFee\|gasPoolTarget\|maxRefundPerTx\|maxRefundGasPrice\|maxRefundPerHour` in wei | majority | no |
   | `minDeposit` | `""` | USDC | two thirds (D22) | no |
 
 - **Passing.** Yes votes are slot masks counted among the `Active` relayers of now: majority `yes > N/2`,
   two thirds `yes ≥ ceil(2N/3)`. `passedAt` is set by the first call (a vote, an `execute`, or any
-  call's lazy update) at which it passes before `votingEnd`; the first call at or after `votingEnd`
+  call's lazy update that reaches the proposal step within its budget, Task 18) at which it passes before `votingEnd`; the first call at or after `votingEnd`
   decides it once (passed, `passedAt = votingEnd`, or failed). `execute` re-checks the votes among the
   Active relayers of now (`vote`) and every hard cap (below).
 - **Window.** `[max(passedAt, votingEnd) + 7 days, + 21 days]` (`time` outside); the immediate kinds
@@ -1064,9 +1081,10 @@ slashed relayer's id. Open in every state once linked (C1): Normal, paused, full
    terminal (no slot) but counts in the 64 records until compacted (Task 18), so slashing one never
    takes the map past 64. The lazy compaction (Task 18) removes `Slashed` records (Rejected-origin ones
    first) 30 days after the slash once their automatic pay-prover proposal was created (or they
-   appealed) and no reserve proposal concerning them is open (N10; `Gov.reserveOpen`); what is left
-   of the reserve stays in `slashReserveCs` (`getAccounts` `reserve`), and no reserve proposal can
-   name the record any more (`state`).
+   appealed), no reserve proposal concerning them is open (N10; `Gov.reserveOpen`) and their reserve
+   is empty or `max(slashedAt, appealAt) + 90 days` passed; what is left of the reserve moves to the
+   pooled reserve, spent by `reserve`/`pool` reimbursements (see "Bounded state, compaction and lazy
+   work").
 3. The prover (caller) is neither the relayer's node wallet nor its `csReturn` (`proof`). The
    relayer's `evmWallet` and `evmSigner` are Polygon keys and name no Credits wallet, so nothing
    more can be checked: a relayer proving its own signature from another wallet loses the whole

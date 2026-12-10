@@ -2719,6 +2719,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         String firstVersion;        // version declared in applyRelayer (Decision 15)
         long slashedAt;
         String appealHash;          // the appeal evidence hash, 0x + 64 hex (D4); null = none
+        long appealAt;              // when it appealed (0 = none): the record is kept to appealAt + 90 days (Task 18)
         BigDecimal reserveCs;       // its slashed bond still in the slash reserve (null = never slashed; §8.8)
         BigDecimal proverShare;     // of reserveCs, earmarked for the prover (10 %, paid by a 2/3 vote)
         String prover;              // the wallet that proved the false signature
@@ -2931,6 +2932,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         long nextId;
         /** Confiscated CS in all (§8.8, D4): used only by a two-thirds vote (Task 16). */
         BigDecimal slashReserveCs = Amt.ZERO;
+        /**
+         * Of slashReserveCs, the part left by compacted Slashed records (Task 18 fix round 1): no record
+         * id; only a two-thirds `reserve` proposal with key `pool` (reimburse) spends it.
+         */
+        BigDecimal pooledReserveCs = Amt.ZERO;
 
         // ---- signer history and nonce floors (packed) ------------------------------------------
 
@@ -3227,11 +3233,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * caller checks the 30 days and the reserve proposals), always without bond: node wallet,
          * Polygon wallet and slot become free; the key stays (M1) and the node wallet's bindNonce
          * stays as its nonce floor, so no Bind or Leave signed for the record passes again. The
-         * reserve left by a Slashed record stays in slashReserveCs (§10 I4 unchanged).
+         * reserve left by a Slashed record moves to pooledReserveCs, part of slashReserveCs (§10 I4
+         * unchanged; fix round 1).
          */
         void compact(Relayer r, long now) {
             if ((nonTerminal(r.status) && r.status != RS_SLASHED) || r.bondCs.signum() != 0) {
                 throw err("state", "only a terminal or slashed record without bond is compacted");
+            }
+            if (r.reserveCs != null && r.reserveCs.signum() > 0) {
+                pooledReserveCs = pooledReserveCs.add(r.reserveCs);    // nothing stranded: the pool (fix round 1)
+                r.reserveCs = Amt.ZERO;
+                r.proverShare = Amt.ZERO;
             }
             putNonceFloor(r.nodeWallet, r.bindNonce);
             endSigner(r.evmSigner, now);
@@ -3520,6 +3532,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
 
         /** The reserve of a slashed relayer whose record is kept, or null. */
         Reserve reserve(long relayerId) {
+            if (relayerId == POOL) {
+                Reserve v = new Reserve();
+                v.relayerId = POOL;
+                v.amount = pooledReserveCs;
+                v.proverShare = Amt.ZERO;
+                v.prover = "";
+                return v;
+            }
             Relayer r = relayers.get(relayerId);
             if (r == null || r.reserveCs == null) {
                 return null;
@@ -3553,6 +3573,41 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("time", "an appeal is made within 30 days of the slash");
             }
             r.appealHash = evidenceHash;
+            r.appealAt = now;
+        }
+
+        /** The relayer id of the pooled reserve in reserve proposals and getReserve (key `pool`). */
+        static final long POOL = -1L;
+
+        /**
+         * The oldest Rejected record (rejectedAt, then id) whose bond may leave now: 7 days after the
+         * rejection (withdrawBond's rule, so proofs keep their target), not paused, and a claim slot
+         * for csReturn (or no bond); null when none (Task 18 fix round 1: a new application on a full
+         * table evicts it).
+         */
+        Relayer rejectedVictim(long now, boolean paused, CsBook cs) {
+            if (paused) {
+                return null;
+            }
+            Relayer best = null;
+            for (Relayer r : relayers.values()) {
+                if (r.status == RS_REJECTED && now >= r.rejectedAt + REJECTED_EXIT_MS
+                        && (r.bondCs.signum() == 0 || cs.canCredit(r.csReturn))
+                        && (best == null || r.rejectedAt < best.rejectedAt)) {
+                    best = r;
+                }
+            }
+            return best;
+        }
+
+        /** Credits a Rejected record's bond to csReturn and compacts it (the caller checked rejectedVictim). */
+        void evictRejected(Relayer r, CsBook cs, long now) {
+            if (r.bondCs.signum() > 0) {
+                cs.checkCredit(r.csReturn);
+                cs.credit(r.csReturn, r.bondCs);
+                r.bondCs = Amt.ZERO;
+            }
+            compact(r, now);
         }
 
         /** True when the automatic pay-prover proposal is due (N10): 30 days after the slash, no appeal, once. */
@@ -5969,6 +6024,17 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     return x;
                 }
                 case K_RESERVE: {
+                    if ("pool".equals(key)) {           // the pooled reserve of compacted records (fix round 1)
+                        x.ref = Registry.POOL;
+                        if (!"reimburse".equals(purpose(value)) || value.length() != 10 + 66 || value.charAt(9) != '|') {
+                            throw err("mismatch", "the pooled reserve is spent by reimburse|0x<list hash> only");
+                        }
+                        Hex.bytes(value.substring(10), 32, "mismatch");
+                        if (w.reg.pooledReserveCs.signum() <= 0) {
+                            throw err("state", "the pooled reserve is empty");
+                        }
+                        return x;
+                    }
                     x.ref = Life.number(key);
                     Relayer r = w.reg.relayers.get(x.ref);
                     if (r == null || r.status != RS_SLASHED || r.reserveCs == null) {
@@ -6315,15 +6381,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          */
         private void payReserve(Proposal p, long relayerId, World w) {
             Relayer r = w.reg.relayers.get(relayerId);
-            String[] to;
-            BigDecimal[] amt;
-            if ("return".equals(p.value)) {
+            boolean pool = relayerId == Registry.POOL;
+            String[] to = null;
+            BigDecimal[] amt = null;
+            if (pool) {
+                to = null;                      // the pool pays a reservePayees list only
+            } else if ("return".equals(p.value)) {
                 to = new String[]{r.csReturn};
                 amt = new BigDecimal[]{r.reserveCs};
             } else if ("prover".equals(p.value)) {
                 to = new String[]{r.prover};
                 amt = new BigDecimal[]{r.proverShare};
-            } else {
+            }
+            if (pool || reimburse(p)) {
                 if (p.payees == null) {
                     throw err("state", "no reservePayees list accepted for proposal " + p.id);
                 }
@@ -6339,7 +6409,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (BigDecimal a : amt) {
                 sum = sum.add(a);
             }
-            if (reimburse(p) && sum.compareTo(r.reserveCs.subtract(r.proverShare)) > 0) {
+            BigDecimal avail = pool ? w.reg.pooledReserveCs : r.reserveCs.subtract(r.proverShare);
+            if (reimburse(p) && sum.compareTo(avail) > 0) {
                 throw err("cap", "the reimbursement exceeds the reserve less the prover share");
             }
             byte[] exclude = new byte[32 * to.length];
@@ -6364,9 +6435,13 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (int i = 0; i < to.length; i++) {
                 w.cs.credit(to[i], amt[i], exclude);
             }
-            r.reserveCs = r.reserveCs.subtract(sum);
-            if (!reimburse(p)) {
-                r.proverShare = Amt.ZERO;
+            if (pool) {
+                w.reg.pooledReserveCs = w.reg.pooledReserveCs.subtract(sum);
+            } else {
+                r.reserveCs = r.reserveCs.subtract(sum);
+                if (!reimburse(p)) {
+                    r.proverShare = Amt.ZERO;
+                }
             }
             w.reg.slashReserveCs = w.reg.slashReserveCs.subtract(sum);
         }
@@ -6443,8 +6518,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         void attachPayees(long id, long relayerId, byte[] list, byte[] payloadHash, World w) {
             byte[] e = props.get(id);
             Proposal p = e == null ? null : decode(e);
-            if (p == null || !reimburse(p) || p.executedAt > 0L || p.failed
-                    || !String.valueOf(relayerId).equals(p.key) || p.payees != null) {
+            String k = relayerId == Registry.POOL ? "pool" : String.valueOf(relayerId);
+            if (p == null || !reimburse(p) || p.executedAt > 0L || p.failed || !k.equals(p.key) || p.payees != null) {
                 throw err("state", "proposal " + id + " is no open reimbursement of relayer " + relayerId
                         + " waiting for its list");
             }
@@ -6454,7 +6529,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             for (int i = 0; i < list.length / RESERVE_PAYEE; i++) {
                 sum = sum.add(Ledger.amount(Recs.getLong(list, i * RESERVE_PAYEE + 32)));
             }
-            if (r == null || r.reserveCs == null || sum.compareTo(r.reserveCs.subtract(r.proverShare)) > 0) {
+            BigDecimal avail = relayerId == Registry.POOL ? w.reg.pooledReserveCs
+                    : r == null || r.reserveCs == null ? null : r.reserveCs.subtract(r.proverShare);
+            if (avail == null || sum.compareTo(avail) > 0) {
                 throw err("cap", "the reimbursement exceeds the reserve less the prover share");
             }
             int lists = 0;
@@ -6508,8 +6585,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * The lazy proposal step (Decision 30): an open proposal passing among the Active relayers of
          * now gets passedAt = now (at or after its voting end it is decided once: passed at votingEnd,
          * or failed); closed proposals are removed 21 days after they closed, and a closed one drops
-         * its reserve payee list. Each change takes one unit of budget; the rest wait for the next
-         * call (Task 18). Returns the units used. Bounded by MAX_PROPOSALS records. Never throws.
+         * its reserve payee list. Each change takes one unit of budget, charged before it (never more
+         * than budget); the rest wait for the next call (Task 18). So passedAt is recorded by the
+         * first call that reaches this step within its budget (or by a vote or an execute), which may
+         * be a later call than the first one after the votes passed (M3). Returns the units used.
+         * Bounded by MAX_PROPOSALS records. Never throws.
          */
         int proposals(long now, World w, int budget) {
             long mask = w.reg.activeMask();
@@ -6536,6 +6616,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                     }
                     used++;
                     p = decodeHead(e);
+                }
+                if (used >= budget) {           // fix round 1 (M1): the budget is charged before each change
+                    break;
                 }
                 if (p.closed(now) && now >= p.closedAt() + KEEP_CLOSED_MS) {
                     it.remove();
@@ -9682,6 +9765,11 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 S_COMPACT = 6, S_VOTERS = 7, S_AUTO = 8, S_EXCESS = 9, STEPS = 10;
         /** A Slashed record is kept 30 days after the slash (N10), then while a reserve proposal on it is open. */
         static final long SLASHED_KEEP_MS = APPEAL_MS;
+        /**
+         * ... and while its reserve is not empty, up to max(slashedAt, appealAt) + 90 days (fix round 1):
+         * then the rest moves to the pooled reserve (Registry.compact).
+         */
+        static final long SLASHED_CAP_MS = 90L * DAY_MS;
         /** A Rejected record whose owner did not withdraw its bond: compacted 30 days after the rejection. */
         static final long REJECTED_KEEP_MS = 30L * DAY_MS;
 
@@ -9778,7 +9866,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             World w = world();
             used += take(S_PROPOSALS, gov.proposals(now, w, budget - used));
-            used += take(S_COMPACT, compactRelayers(reg, gov, cs, now, budget - used));
+            used += take(S_COMPACT, compactRelayers(reg, gov, cs, now, budget - used, pause.on, caller));
             used += take(S_VOTERS, voters.evictStale(now, reg, budget - used));
             used += take(S_AUTO, gov.autoProposals(now, w, budget - used));
             Relayer me = reg.byNodeWallet(caller);
@@ -9832,24 +9920,28 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
-         * The relayer compaction step (§5.1 relayers, N10; Task 18), at most budget records, each
-         * through Registry.compact (the node wallet's bindNonce stays as its nonce floor): first the
-         * Slashed records that were Rejected applications, then the other Slashed ones, then the
-         * Rejected ones, by id. A Slashed record goes SLASHED_KEEP_MS (30 days) after the slash once
-         * its automatic pay-prover proposal was created or it appealed (so the proposal is never
-         * skipped) and no reserve proposal concerning it is open (Gov.reserveOpen); what is left of
-         * its reserve stays in slashReserveCs. A Rejected record whose bond was not withdrawn goes
-         * REJECTED_KEEP_MS after the rejection, its bond credited to csReturn when a claim slot can
-         * take it (else it waits). Returns the records compacted. Never throws.
+         * The relayer compaction step (§5.1 relayers, N10; Task 18 and its fix round 1), at most budget
+         * records, each through Registry.compact (the node wallet's bindNonce stays as its nonce floor,
+         * a Slashed record's leftover reserve moves to the pooled reserve): first the Slashed records
+         * that were Rejected applications, then the other Slashed ones, then the Rejected ones, by id;
+         * never the caller's own record (its call may be withdrawBond). A Slashed record goes once
+         * SLASHED_KEEP_MS (30 days) after the slash, its automatic pay-prover proposal created or an
+         * appeal made (so the N10 proposal is never skipped), no reserve proposal concerning it open
+         * (Gov.reserveOpen), and its reserve empty or max(slashedAt, appealAt) + SLASHED_CAP_MS (90
+         * days) reached, so an appeal on day 29 can still propose `return` for 60 days. A Rejected
+         * record whose bond was not withdrawn goes REJECTED_KEEP_MS after the rejection, not while
+         * paused (withdrawBond's rule), its bond credited to csReturn when a claim slot can take it
+         * (else it waits). Returns the records compacted. Never throws.
          */
-        static int compactRelayers(Registry reg, Gov gov, CsBook cs, long now, int budget) {
+        static int compactRelayers(Registry reg, Gov gov, CsBook cs, long now, int budget, boolean paused,
+                                   String caller) {
             if (budget <= 0) {
                 return 0;
             }
             List<Relayer> due = new ArrayList<>();
             for (int rank = 0; rank < 3; rank++) {
                 for (Relayer r : reg.relayers.values()) {
-                    if (rank(r) == rank && due(r, gov, now)) {
+                    if (rank(r) == rank && !r.nodeWallet.equals(caller) && due(r, gov, now, paused)) {
                         due.add(r);
                     }
                 }
@@ -9881,12 +9973,19 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /** The record may be compacted now (compactRelayers). */
-        static boolean due(Relayer r, Gov gov, long now) {
+        static boolean due(Relayer r, Gov gov, long now, boolean paused) {
             if (r.status == RS_REJECTED) {
-                return now >= r.rejectedAt + REJECTED_KEEP_MS;
+                return !paused && now >= r.rejectedAt + REJECTED_KEEP_MS;
             }
-            return r.status == RS_SLASHED && now >= r.slashedAt + SLASHED_KEEP_MS
-                    && (r.appealHash != null || r.proverProposal) && !gov.reserveOpen(r.id, now);
+            if (r.status != RS_SLASHED || now < r.slashedAt + SLASHED_KEEP_MS
+                    || (r.appealHash == null && !r.proverProposal)) {
+                return false;
+            }
+            boolean empty = r.reserveCs == null || r.reserveCs.signum() == 0;
+            if (!empty && now < Math.max(r.slashedAt, r.appealAt) + SLASHED_CAP_MS) {
+                return false;
+            }
+            return !gov.reserveOpen(r.id, now);
         }
 
         // ---- getBounds ------------------------------------------------------------------------------
@@ -10719,6 +10818,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         String ret = target(csReturn);
         signatureUrl(signatureUrl);
         text(nodeApi, MAX_NODE_API, "nodeApi");
+        if (registry.relayers.size() >= MAX_RELAYERS) {
+            // fix round 1: a full table evicts the oldest Rejected record whose bond may leave (7 days
+            // after the rejection, not paused, a claim slot for csReturn); none: checkNew refuses `limit`
+            Relayer victim = registry.rejectedVictim(now, pause.on, csBook);
+            if (victim != null && !victim.nodeWallet.equals(initiator)) {
+                registry.evictRejected(victim, csBook, now);
+            }
+        }
         registry.checkNew(initiator, wallet, signer);
         BigDecimal deposit = csBook.bondDeposit(initiator);
         if (deposit == null || deposit.compareTo(params.bondAmount) != 0) {
@@ -11180,7 +11287,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (f.length != 3 || !"reimburse".equals(f[1])) {
             throw err("mismatch", "relayerId|reimburse|wallet:amount,...");
         }
-        long id = number(f[0]);
+        long id = "pool".equals(f[0]) ? Registry.POOL : number(f[0]);
         byte[] list = Gov.parseReservePayees(f[2]);
         Proposal p = gov.proposal(period);
         if (p == null || !Gov.reimburse(p) || !f[0].equals(p.key) || p.closed(now) || p.payees != null) {

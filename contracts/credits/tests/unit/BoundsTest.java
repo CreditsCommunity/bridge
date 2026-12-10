@@ -418,11 +418,29 @@ final class BoundsTest {
 
     // ---- compaction -----------------------------------------------------------------------------------
 
+    /** Every record not Slashed or Rejected back to Active (the lazy epoch rolls of a test may flag participation). */
+    static void revive(Areas x) {
+        for (CsUsdcBridge.Relayer r : x.reg.relayers.values()) {
+            if (r.status == CsUsdcBridge.RS_INACTIVE) {
+                r.status = CsUsdcBridge.RS_ACTIVE;
+                r.inactiveReasons = 0;
+            }
+        }
+    }
+
+    /** Relayers 0 .. n-1 vote yes on proposal id at now. */
+    static void yes(Areas x, long id, int n, long now) {
+        for (int i = 0; i < n; i++) {
+            x.gov.vote(id, x.reg.byId(i).slot, true, now, x.world());
+        }
+    }
+
     /**
-     * N10: a Slashed record stays 30 days after the slash and while a reserve proposal concerning it
-     * is open; the automatic pay-prover proposal (created after the compaction step, Decision 30) is
-     * never skipped; then Registry.compact: slot and wallets free, the nonce floor kept, the reserve
-     * left in slashReserveCs.
+     * N10 and fix round 1: a Slashed record stays 30 days after the slash, until its automatic
+     * pay-prover proposal exists (created after the compaction step, Decision 30), while a reserve
+     * proposal concerning it is open, and while its reserve is not empty up to max(slashedAt,
+     * appealAt) + 90 days; then Registry.compact: slot and wallets free, the nonce floor kept, the
+     * leftover reserve in the pool (slashReserveCs unchanged, nothing stranded).
      */
     static void testSlashedCompactedAfter30DaysWithoutOpenReserveProposal() {
         Areas x = new Areas().normal(7);
@@ -440,38 +458,83 @@ final class BoundsTest {
         Check.isTrue(s.proverProposal, "the automatic proposal");
         x.lazy().run(T0 + 31 * DAY, CsUsdcBridge.MAX_LAZY);
         Check.isTrue(x.reg.byId(7L) != null, "kept while the reserve proposal is open");
+        x.lazy().run(T0 + 60 * DAY, CsUsdcBridge.MAX_LAZY);         // the proposal failed at day 44
+        Check.isTrue(x.reg.byId(7L) != null, "a reserve is left: kept up to slashedAt + 90 days");
+        x.lazy().run(T0 + 90 * DAY - 1, CsUsdcBridge.MAX_LAZY);
+        Check.isTrue(x.reg.byId(7L) != null, "kept");
         l = x.lazy();
-        l.run(T0 + 44 * DAY, CsUsdcBridge.MAX_LAZY);                // the proposal failed at its voting end
+        l.run(T0 + 90 * DAY, CsUsdcBridge.MAX_LAZY);
         Check.eq(1, l.spent[CsUsdcBridge.Lazy.S_COMPACT]);
         Check.isTrue(x.reg.byId(7L) == null, "compacted");
         Check.eq(41L, (long) x.reg.nonceFloor(s.nodeWallet));
         Check.eq(0, reserve.compareTo(x.reg.slashReserveCs));
+        Check.eq(0, reserve.compareTo(x.reg.pooledReserveCs));     // nothing stranded: the pool holds it
         Check.isTrue(x.reg.byNodeWallet(s.nodeWallet) == null, "node wallet free");
         Check.isTrue(x.reg.bySlot(slot) == null, "slot free");
         Check.isTrue(x.reg.hasSigner(s.evmSigner), "the key stays (M1)");
-        // an appealed record without a reserve proposal goes at 30 days; with an open one it waits
-        Areas y = new Areas().normal(7);
-        CsUsdcBridge.Relayer p = RegistryTest.active(y.reg, 7, T0 - DAY);
-        CsUsdcBridge.Relayer q = RegistryTest.active(y.reg, 8, T0 - DAY);
-        y.reg.slash(p, RegistryTest.node(500), T0);
-        y.reg.slash(q, RegistryTest.node(500), T0);
-        y.reg.appeal(p, "0x" + "ab".repeat(32), T0 + DAY);
-        y.reg.appeal(q, "0x" + "cd".repeat(32), T0 + DAY);
-        y.gov.propose("reserve", "8", "return", y.reg.byId(0L), T0 + 20 * DAY, y.world());
-        y.lazy().run(T0 + 30 * DAY, CsUsdcBridge.MAX_LAZY);
-        Check.isTrue(y.reg.byId(7L) == null, "appealed, no reserve proposal: compacted");
-        Check.isTrue(y.reg.byId(8L) != null, "a return proposal is open");
-        y.lazy().run(T0 + 34 * DAY - 1, CsUsdcBridge.MAX_LAZY);
-        Check.isTrue(y.reg.byId(8L) != null, "still open");
-        y.lazy().run(T0 + 34 * DAY, CsUsdcBridge.MAX_LAZY);
-        Check.isTrue(y.reg.byId(8L) == null, "the proposal failed at its voting end: compacted");
-        Check.throwsPrefix("state", () -> y.reg.compact(y.reg.byId(0L), T0));    // a live record never
+        Check.throwsPrefix("state", () -> x.reg.compact(x.reg.byId(0L), T0));    // a live record never
     }
 
     /**
-     * Finding 10: a Rejected record is compacted once its bond is withdrawn (withdrawBond, here the
-     * bond set to 0) and keeps the nonce floor; a bond never withdrawn goes to csReturn 30 days after
-     * the rejection (lazy, when a claim slot takes it), and the record is compacted.
+     * Fix round 1: an appeal on day 29 can still propose `return` until appealAt + 90 days (60 days
+     * after the 30); executed, the reserve is empty and the record goes at the next call. A record is
+     * kept while a reserve proposal concerning it is open, even past the cap.
+     */
+    static void testAppealOnDay29KeepsTheReturnPossible() {
+        Areas x = new Areas().normal(7);
+        CsUsdcBridge.Relayer p = RegistryTest.active(x.reg, 7, T0 - DAY);
+        CsUsdcBridge.Relayer q = RegistryTest.active(x.reg, 8, T0 - DAY);
+        x.reg.slash(p, RegistryTest.node(500), T0);
+        x.reg.slash(q, RegistryTest.node(500), T0);
+        x.reg.appeal(p, "0x" + "ab".repeat(32), T0 + 29 * DAY);
+        x.reg.appeal(q, "0x" + "cd".repeat(32), T0 + 29 * DAY);
+        x.lazy().run(T0 + 88 * DAY, CsUsdcBridge.MAX_LAZY);
+        Check.isTrue(x.reg.byId(7L) != null && x.reg.byId(8L) != null, "both kept: reserve left, before the cap");
+        revive(x);
+        long id = x.gov.propose("reserve", "7", "return", x.reg.byId(0L), T0 + 88 * DAY, x.world());
+        yes(x, id, 5, T0 + 88 * DAY);
+        long q2 = x.gov.propose("reserve", "8", "return", x.reg.byId(1L), T0 + 110 * DAY, x.world());
+        x.gov.execute(id, T0 + 109 * DAY, x.world());
+        Check.eq(0, RegistryTest.BOND.compareTo(x.cs.claimableOf(p.csReturn)));
+        Check.eq(0, p.reserveCs.signum());
+        x.lazy().run(T0 + 110 * DAY, CsUsdcBridge.MAX_LAZY);
+        Check.isTrue(x.reg.byId(7L) == null, "reserve empty: compacted");
+        x.lazy().run(T0 + 119 * DAY + 1, CsUsdcBridge.MAX_LAZY);   // past q's cap, its return proposal open
+        Check.isTrue(x.reg.byId(8L) != null, "kept while a reserve proposal is open");
+        Check.eq(0, x.reg.pooledReserveCs.signum());
+        x.lazy().run(T0 + 124 * DAY, CsUsdcBridge.MAX_LAZY);        // failed at its voting end
+        Check.isTrue(x.reg.byId(8L) == null, "compacted");
+        Check.eq(0, RegistryTest.BOND.compareTo(x.reg.pooledReserveCs));
+        Check.eq(0, RegistryTest.BOND.compareTo(x.reg.slashReserveCs));
+        Check.isTrue(q2 > id, "two proposals");
+    }
+
+    /** Fix round 1: the pooled reserve is spent by a two-thirds `reserve`/`pool` reimbursement of an attested list. */
+    static void testPooledReserveSpentByProposal() {
+        GovTest.Env e = GovTest.env(7);
+        BigDecimal pool = d("100000.000000");
+        e.reg.pooledReserveCs = pool;
+        e.reg.slashReserveCs = pool;
+        Check.throwsPrefix("mismatch", () -> GovTest.propose(e, "reserve", "pool", "return", T0));
+        String payee = Keys.wallet(85, 0);
+        String payload = "pool|reimburse|" + payee + ":60000.000000";
+        byte[] h = CsUsdcBridge.Keccak.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        long id = GovTest.propose(e, "reserve", "pool", "reimburse|" + CsUsdcBridge.Hex.of(h), T0);
+        byte[] list = CsUsdcBridge.Gov.parseReservePayees(payee + ":60000.000000");
+        e.gov.attachPayees(id, CsUsdcBridge.Registry.POOL, list, h, e.w);
+        GovTest.votes(e, id, 5, T0 + DAY);
+        e.gov.execute(id, T0 + 21 * DAY, e.w);
+        Check.eq(0, d("60000").compareTo(e.cs.claimableOf(payee)));
+        Check.eq(0, d("40000").compareTo(e.reg.pooledReserveCs));
+        Check.eq(0, d("40000").compareTo(e.reg.slashReserveCs));      // I4: claims + reserve unchanged in all
+        Check.isTrue(e.reg.reserve(CsUsdcBridge.Registry.POOL).json().contains("\"amount\":\"40000.000000\""),
+                "getReserve(-1) shows the pool");
+    }
+
+    /**
+     * Finding 10 and fix round 1: a Rejected record is compacted once its bond is withdrawn and keeps
+     * the nonce floor; a bond never withdrawn goes to csReturn 30 days after the rejection (lazy, when
+     * a claim slot takes it, never while paused, never by the record's own call).
      */
     static void testRejectedCompactedAfterBondWithdrawn() {
         Areas x = new Areas().normal(3);
@@ -488,6 +551,16 @@ final class BoundsTest {
         CsUsdcBridge.Voters.reject(q, T0 + 14 * DAY);
         x.lazy().run(T0 + 44 * DAY - 1, CsUsdcBridge.MAX_LAZY);
         Check.isTrue(x.reg.byId(q.id) != null, "kept for 30 days");
+        // M2: never in the record's own call (its withdrawBond on day 30 or later must find it)
+        x.caller = q.nodeWallet;
+        x.lazy().run(T0 + 44 * DAY, CsUsdcBridge.MAX_LAZY);
+        Check.isTrue(x.reg.byId(q.id) != null && q.bondCs.signum() > 0, "the caller's own record");
+        x.caller = null;
+        // I2: not while paused
+        x.pause.on = true;
+        x.lazy().run(T0 + 44 * DAY, CsUsdcBridge.MAX_LAZY);
+        Check.isTrue(x.reg.byId(q.id) != null && q.bondCs.signum() > 0, "paused: kept");
+        x.pause.on = false;
         // a full claim table without room: the bond stays, the record waits
         for (int i = 0; x.cs.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
             x.cs.credit(Keys.wallet(61, i), ONE);
@@ -501,6 +574,57 @@ final class BoundsTest {
         Check.isTrue(x.reg.byId(q.id) == null, "compacted");
         Check.eq(0, RegistryTest.BOND.compareTo(x.cs.claimableOf(q.csReturn)));
         Check.eq(1L, (long) x.reg.nonceFloor(q.nodeWallet));
+    }
+
+    /**
+     * Fix round 1 (security): a new application on a full table evicts the oldest Rejected record
+     * whose bond may leave (7 days after the rejection, not paused, a claim slot for csReturn): the
+     * bond to csReturn, the record compacted with its nonce floor; none such: `limit`.
+     */
+    static void testFullTableEvictsOldestRejected() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        for (int i = 0; i < CsUsdcBridge.MAX_RELAYERS; i++) {
+            RegistryTest.active(reg, i, T0);
+        }
+        CsUsdcBridge.Relayer a = reg.byId(3L);
+        CsUsdcBridge.Relayer b = reg.byId(9L);
+        a.status = CsUsdcBridge.RS_APPLIED;
+        b.status = CsUsdcBridge.RS_APPLIED;
+        a.bindNonce = 5L;
+        CsUsdcBridge.Voters.reject(b, T0 + DAY);
+        CsUsdcBridge.Voters.reject(a, T0 + 2 * DAY);
+        CsUsdcBridge.CsBook cs = new CsUsdcBridge.CsBook();
+        long t = T0 + 2 * DAY + CsUsdcBridge.REJECTED_EXIT_MS;
+        Check.isTrue(reg.rejectedVictim(T0 + DAY + CsUsdcBridge.REJECTED_EXIT_MS - 1, false, cs) == null,
+                "not before 7 days (proofs keep their target)");
+        Check.isTrue(reg.rejectedVictim(t, true, cs) == null, "never while paused");
+        Check.eq(9L, reg.rejectedVictim(t, false, cs).id);          // the oldest rejection first
+        for (int i = 0; cs.claimableCount() < CsUsdcBridge.MAX_CLAIMABLE; i++) {
+            cs.credit(Keys.wallet(62, i), ONE);
+        }
+        Check.isTrue(reg.rejectedVictim(t, false, cs) == null, "no claim slot: none (applyRelayer refuses limit)");
+        Check.throwsPrefix("limit", () -> RegistryTest.add(reg, 100, t));
+        cs.takeForDelivery(Keys.wallet(62, 0));
+        CsUsdcBridge.Relayer v = reg.rejectedVictim(t, false, cs);
+        reg.evictRejected(v, cs, t);
+        Check.eq(CsUsdcBridge.MAX_RELAYERS - 1, reg.relayers.size());
+        Check.eq(0, RegistryTest.BOND.compareTo(cs.claimableOf(b.csReturn)));
+        Check.eq(1L, (long) reg.nonceFloor(b.nodeWallet));
+        RegistryTest.add(reg, 100, t);                              // the application fits now
+        Check.eq(CsUsdcBridge.MAX_RELAYERS, reg.relayers.size());
+    }
+
+    /** M1: the proposal step never exceeds its budget (each change charged before it is made). */
+    static void testProposalStepNeverExceedsBudget() {
+        for (int budget : new int[] {49, 50}) {
+            GovTest.Env e = GovTest.env(16);
+            for (int i = 0; i < 25; i++) {          // 25 proposals, each decided then removed: 2 units
+                e.gov.propose("param", "swapFee", "0.002", GovTest.rel(e, i / 3), T0 + i, e.w);
+            }
+            int used = e.gov.proposals(T0 + 60 * DAY, e.w, budget);
+            Check.eq(budget, used);
+            Check.eq(25 - budget / 2, e.gov.props.size());
+        }
     }
 
     // ---- getBounds -----------------------------------------------------------------------------------
@@ -583,7 +707,7 @@ final class BoundsTest {
             x.rewards.done[2 * i + 1] = 0;
             x.rewards.expected[2 * i + 1] = 10;
             bySlot[i].proverProposal = true;
-            bySlot[i].slashedAt = now - 60 * DAY;
+            bySlot[i].slashedAt = now - 120 * DAY;
             if (bySlot[i].status == CsUsdcBridge.RS_APPLIED) {
                 bySlot[i].status = CsUsdcBridge.RS_ACTIVE;
             }

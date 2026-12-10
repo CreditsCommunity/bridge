@@ -252,6 +252,73 @@ leave (7 days after the rejection, as `withdrawBond`, so a proof keeps its targe
 slot for `csReturn`): bond to `csReturn`, record compacted with its nonce floor; with none, `limit`
 (fix round 1). `Exited` and `Cancelled` records are compacted by the call that makes them so.
 
+## Performance at the bounds (Task 19; §5.1, §5.11, §12.1)
+
+`tests/perf_bounds.py` (CI job `bounds`) builds the maximum state through public calls and times every
+state-changing method and every getter at it, on both executors:
+
+```sh
+python3 contracts/credits/tests/perf_bounds.py --node $S/node --jar official=$S/official.jar \
+    --jar community=$S/community.jar --jdk $S/java-11-openjdk-11.0.4 --reps 20 --xint \
+    --json bounds/bounds.json --trace-dir bounds/tr
+python3 contracts/credits/tests/perf_bounds.py --small --reps 3 --node ... --jar community=... --jdk ...   # local smoke
+```
+
+- **Lockstep on both jars.** Every call of the build and of the timing goes to both executor processes;
+  its trace step (`executor_harness.comparable`: answer, error, state hash, emitted transfers) must be
+  identical at once, or the run stops (the deploy-time token standard is the one field left out, F16).
+  The build calls run on the two executors in parallel, the timed calls one after the other. The
+  traces are also written per jar and compared by `compare_traces.py`.
+- **Gate** (exit 1): a call above 1,000 ms on either jar (the maximum of the repetitions), a serialized
+  state above 1,638,400 B (D24, the design budget of `StateBudgetTest`), a differing trace step, or a
+  measured call that did not take its intended path (it fails where it must succeed, or the reverse).
+- **Timing.** Each timed call starts from the same saved state bytes and block time (the harness keeps
+  the state the node would pass; it is reset before every repetition), so its 2 warm-up and 20 timed
+  repetitions are the same execution; the jars alternate within each repetition. The time is the wall
+  time of the whole `executeByteCode` round trip (deserialize, method, serialize), as the node waits for
+  it. `--xint` runs the 5 heaviest calls (community median) once on the community jar with `-Xint`:
+  information only, the node runs the executor with the JIT on.
+- `--small` scales the filled sizes down (a smoke run of the script in minutes on one jar); the gate is
+  meaningful only at full scale, which runs on CI only (heavy runs never on the shared server).
+
+**The maximum state** (bounds as implemented, `getBounds`), on a fixed calendar of block times (days
+0–28) so that the time-dependent structures exist together:
+
+| Structure | Filled to | How |
+|---|---|---|
+| relayers | 64 records: 55 `Active` (8 founders, 47 admitted in batches of 8 by the community vote), 2 `Rejected` (vote ended on day 20, evictable from day 27), 7 `Applied` (open vote, one of them passed) | public calls |
+| signer keys / sets | 14 rotations per Active relayer: 825 keys, 64 sets in full, 256 older set hashes | public calls; the 2,048 keys and nonce floors of `StateBudgetTest` need about 70 relayer lifecycles (keys outlive compacted records), not reachable in a CI run: **shortcut, not filled** |
+| holders | 14,000 (`HOLDER_CAP`) | the distributor's mint, then transfers of 1 csUSDC |
+| book | 1,000 open asks (10,000 CS at 0.000002, the band's ceiling at the link price 0.000001), 1,000 open bids (0.1 csUSDC at 0.000001), 100 closed bids: 2,100 records | public calls; the asks the hourly buyback took are placed again on day 28 |
+| claims / owed | 1,024 claims of at least 1 CS (a sell above every bid), then the close of day 14 routes the payees' parts to owed | public calls |
+| rewards | 64 payee lists of 16 (all slot holders), pending shares with their 16-payee lists for every eligible relayer (the closes keep what the full tables cannot take) | public calls |
+| mints | 256 minted in the last 10 minutes (`MINT_WINDOW`, `recentMints`, `mintRecords`), the next 256 ids pending (one of them one approval short: the timed mint) | public calls |
+| withdrawals | 3 fold roots, 1,023 open bucket roots (the largest open-root list) and 3 kept records | **variant** `WITHDRAWAL_BUCKET = 2` (below) |
+| voters / trusted | 1,024 voters (16 accepted false), the `voters` tallies of 2 days; 1,024 trusted wallets (8 reports of 128) | public calls |
+| proposals | 48 records: 17 failed (closed day 21, kept 21 days), 31 open (27 `admitVersion` with 80-character keys, 4 cap lowerings, one passed); one open slot left so `propose` can be timed | public calls |
+| allowances, return addresses, bond deposits | 512, 512, 64 | public calls |
+| not filled | departed shares (need a slot taken from a relayer with a share), automatic and reserve proposals and reserve payees (need slashed relayers), mint conflicts, pausers | the timed `proveFalseSignature`, `pause` and the derived states exercise the paths |
+
+**Withdrawals (variant).** At `WITHDRAWAL_BUCKET` 256, one million withdrawals are 3,906 buckets: 3
+folds of `ROOT_FOLD` (1,024) bucket roots and 834 open roots. The bounds allow up to 1,023 open roots
+before a fold, so the run takes 3 folds and 1,023 open roots (4,095 buckets, 1,048,320 withdrawals at
+256 per bucket). With `WITHDRAWAL_BUCKET = 2` (`variants.with_constants`; `DEPTH`, the kept count and
+the proof length follow the constant, F12) that is (3 × 1,024 + 1,023) × 2 + 3 = **8,193 burns**: the
+root and fold lists have their real sizes (32 bytes per root whatever the bucket), and the next burn
+(the timed `burnForEvm`) closes root 1,024 and folds it. The variant keeps 2–3 full records instead of
+256–511 (about 53 KB less than `StateBudgetTest`'s worst case) and hashes a bucket of 2 leaves instead
+of 256 at a compaction (255 keccaks more in the real contract, well under a millisecond).
+
+**Derived states.** Methods that need another state are timed on a state derived from the maximum one
+by public calls: `base+31d` (the lazy run at full budget: epoch rolls, a band roll of 31 days, the
+snapshot, a buyback slot of up to 25 fills, 256 expired mint entries, 31 proposals decided at
+`votingEnd`), `claims freed` (120 claims delivered: a close that credits 100 parts of 16-payee
+shares), `slashed` (`appeal`), `paused` and `paused, U-1 approvals` (`approveUnpause`, the one that ends
+the episode), `blocked` (the fund distribution of `closeEpoch`), `blocked+migration` (`migrate`, 50
+days later). `activateBootstrap` and the completing `link` attestation run on a second contract with 8
+applicants (the `Applied` bound), since the maximum state is in Normal. `releaseExcessBond` is timed on
+its refusal (a release pending needs a bond decrease executed 30 days before).
+
 ## csUSDC holder policy (D24)
 
 - A **new holder** (an address with no balance) is created only with a resulting balance of at
@@ -284,6 +351,8 @@ slot for `csReturn`): bond to `csReturn`, record compacted with its nonce floor;
   `compare_traces.py tr-official tr-community` fails the job on any differing step. The only field
   ignored is the deploy-time token standard reported by `getContractMethods` (§12.1, F16): the API
   reads it, contract execution never does. The traces are uploaded as an artifact.
+- `bounds` (`needs: harness`): `tests/perf_bounds.py` on both jars, see "Performance at the bounds"
+  above; results in the job summary and the artifact `contract-bounds-<run id>`.
 
 ## Variants
 

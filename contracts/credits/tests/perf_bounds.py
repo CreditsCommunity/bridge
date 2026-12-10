@@ -221,7 +221,7 @@ def markdown(r):
     if st:
         out.append(f"Serialized state: base {st.get('base', 0):,} B, largest seen {st.get('max', 0):,} B "
                    f"(limit {r['stateLimit']:,} B). Wall time {r.get('wallSeconds', 0)} s, "
-                   f"{r.get('steps', 0):,} steps compared per jar.\n")
+                   f"{r.get('steps', 0):,} trace steps per jar.\n")
     if r.get("bounds"):
         out.append("| bound | size | bound |\n|---|---:|---:|")
         for k, v in r["bounds"].items():
@@ -231,14 +231,15 @@ def markdown(r):
     out.append(hdr)
     out.append("|---|---|---|" + "---:|---:|" * len(names))
     for c in r["calls"]:
-        res = c.get("result", "")
+        res = c.get("result", "") + (f"; {c['check']}" if c.get("check") else "")
         out.append(f"| {c['name']} | {c['state']} | {res} | "
                    + " | ".join(f"{fmt(c['ms'].get(n, {}).get('median'))} | {fmt(c['ms'].get(n, {}).get('max'))}"
                                 for n in names) + " |")
     if r["xint"]:
-        out.append("\n-Xint, one call each (information only):\n\n| call | state | ms |\n|---|---|---:|")
+        out.append("\n-Xint, one call each (information only):\n\n| call | state | ok | ms | note |\n|---|---|---|---:|---|")
         for x in r["xint"]:
-            out.append(f"| {x['name']} | {x['state']} | {fmt(x['ms'])} |")
+            out.append(f"| {x['name']} | {x['state']} | {'yes' if x['ok'] else 'no'} | {fmt(x['ms'])} | "
+                       f"{x.get('note', '').replace('|', '/')} |")
     if r["failures"]:
         out.append("\nFailures:\n" + "\n".join("- " + f for f in r["failures"]))
     return "\n".join(out) + "\n"
@@ -783,9 +784,12 @@ class Run:
         self.pair.set_state(states)
         self.clock.set(now)
 
-    def spec(self, name, who, method, *args, state="base", expect="ok", getter=False):
+    def spec(self, name, who, method, *args, state="base", expect="ok", getter=False, ret=None, check=None):
+        """expect: "ok", "err:<message prefix>" or "any" (small scale only). At full scale, ret is the
+        expected start of the answer and check(get) inspects the state the call left (get runs a getter
+        on it, on every jar)."""
         self.specs.append(dict(name=name, who=who, method=method, args=args, state=state, expect=expect,
-                               getter=getter))
+                               getter=getter, ret=ret, check=check))
 
     def measure(self):
         self.phase("specs")
@@ -798,6 +802,8 @@ class Run:
         for sp in self.specs:
             self.time_spec(sp)
         self.phase("done")
+        # every trace step of a jar (build, specs, timing, checks), as compare_traces.py counts them
+        self.r["steps"] = sum(1 for st in self.sides[0].rec.steps if self.h.comparable(st) is not None)
         st = self.r["state"]
         st["max"] = max([v for k, v in st.items() if isinstance(v, int)] + [self.pair.max_state])
         if st["max"] > STATE_LIMIT:
@@ -828,6 +834,15 @@ class Run:
                     self.pair.max_state = max(self.pair.max_state, len(s.c.state))
                 outcome = r
             self.pair.check(sp["name"])
+        post = [s.c.state for s in self.sides]          # the state the last repetition left
+        verdict = None
+        if sp.get("check") and outcome.get("ok"):         # recorded at any scale, a gate at full scale
+            def get(method, *args):
+                rs = [s.c.get(method, *args, state=p_) for s, p_ in zip(self.sides, post)]
+                self.pair.check("check " + method)
+                assert rs[0]["ok"], rs[0]["error"]
+                return json.loads(rs[0]["ret"]) if str(rs[0]["ret"])[:1] in "[{" else rs[0]["ret"]
+            verdict = sp["check"](get)
         for s, st, c in zip(self.sides, states, saved):
             s.c.state = st
             s.c = c
@@ -838,6 +853,12 @@ class Run:
                  "result": ("ok: " if ok else "error: ") + text[:60].replace("|", "/"),
                  "ms": {n: {"median": round(statistics.median(v), 2), "max": round(max(v), 2),
                             "min": round(min(v), 2)} for n, v in res.items()}}
+        if verdict is not None:
+            entry["check"] = verdict[1]
+            if not verdict[0] and not self.a.small:
+                self.r["failures"].append(f"{sp['name']} ({sp['state']}): check failed: {verdict[1]}")
+        if not self.a.small and sp.get("ret") is not None and ok and not text.startswith(str(sp["ret"])):
+            self.r["failures"].append(f"{sp['name']} ({sp['state']}): answered {text[:120]}, expected {sp['ret']}")
         self.r["calls"].append(entry)
         if sp["expect"] == "ok" and not ok:
             self.r["failures"].append(f"{sp['name']} ({sp['state']}) failed: {text[:200]}")
@@ -853,13 +874,51 @@ class Run:
         self.spec_results = getattr(self, "spec_results", [])
         self.spec_results.append((sp, entry))
 
+    @staticmethod
+    def chk(cond, text):
+        return bool(cond), ("ok: " if cond else "FAILED: ") + text
+
+    def check_conversion(self):
+        """The mint's conversion: 50 asks of 10,000 CS filled into the recipient's claim."""
+        before = Decimal(str(self.b.get("getCsClaimable", self.bm.S(self.bm.b58(self.x_to)))))
+
+        def check(get):
+            after = Decimal(str(get("getCsClaimable", self.bm.S(self.bm.b58(self.x_to)))))
+            asks = get("getBounds")["asks"]["size"]
+            return self.chk(after - before == Decimal(50 * int(ASK_CS)) and asks == 950,
+                            f"claim +{after - before} CS, {asks} asks open (50 fills of {ASK_CS} CS)")
+        return check
+
+    def check_cross(self):
+        def check(get):
+            bd = get("getBounds")
+            best = get("getBids", self.bm.I(1))[0]
+            ok = bd["asks"]["size"] == 1000 and bd["bids"]["size"] == 1000 and best["price"] == ASK_PRICE
+            return self.chk(ok, f"{bd['bids']['size']} bids open with the new best at {best['price']} (the worst "
+                                f"evicted), {bd['asks']['size']} asks untouched")
+        return check
+
+    def check_eviction(self):
+        """applyRelayer on 64 records: the oldest Rejected record (the lower id) compacted, 8 Applied."""
+        gone, kept = self.doomed[0].id, self.doomed[1].id
+
+        def check(get):
+            rs = get("getRelayers")
+            st = [r["status"] for r in rs]
+            g, k = get("getRelayer", self.bm.L(gone)) == "", get("getRelayer", self.bm.L(kept)) != ""
+            ok = len(rs) == 64 and st.count("Applied") == 8 and st.count("Rejected") == 1 and g and k
+            return self.chk(ok, f"{len(rs)} records, {st.count('Applied')} Applied, {st.count('Rejected')} Rejected, "
+                                f"record {gone} {'compacted' if g else 'still kept'}, record {kept} {'kept' if k else 'gone'}")
+        return check
+
     def base_specs(self):
         bm = self.bm
         L, S, D, B, I = bm.L, bm.S, bm.D, bm.B, bm.I
         b58 = bm.b58
         acts = self.actives(skip=(self.timer_rel.id,))
         member = acts[0]
-        self.full_limit = "any" if self.a.small else "err:limit"     # the sides are full only at full scale
+        small = self.a.small
+        full_ok = "any" if small else "ok"          # eviction paths: the sides and tables are full only at full scale
         claimer = self.holder(self.claimers[1])            # holds a claim and a balance
         self.transfer(self.dist, claimer, "50")
         rich = self.holder(self.claimers[2])
@@ -872,49 +931,62 @@ class Run:
         self.spec("transfer (existing holder)", rich, "transfer", S(b58(claimer)), D("1"))
         self.spec("transferFrom (allowance)", spender, "transferFrom", S(b58(self.allow_owner)), S(b58(claimer)), D("0.5"))
         self.spec("approve (change an allowance)", self.allow_owner, "approve", S(b58(spender)), D("2"))
-        self.spec("burn (always throws)", rich, "burn", D("1"), expect="err")
-        self.spec("setFrozen (always throws)", rich, "setFrozen", B(True), expect="err")
+        self.spec("burn (always throws)", rich, "burn", D("1"), expect="err:use burnForEvm")
+        self.spec("setFrozen (always throws)", rich, "setFrozen", B(True), expect="err:state: no admin")
         self.spec("register (no-op)", rich, "register")
         # CS in and out
         self.spec("payable bond (table full: evicts the stalest)", self.key("new-depositor"), "payable",
-                  D("10000"), bm.v_bytes(b"bond"))
+                  D("10000"), bm.v_bytes(b"bond"), ret="bond 10000.000000 evicted ",
+                  check=lambda get: self.chk(get("getBounds")["bondDeposits"]["size"] == 64, "bondDeposits stays 64"))
         self.spec("payable ask (side full, not better: limit)", rich, "payable",
-                  D(ASK_CS), bm.v_bytes(f"ask|{ASK_PRICE}".encode()), expect=self.full_limit)
+                  D(ASK_CS), bm.v_bytes(f"ask|{ASK_PRICE}".encode()),
+                  expect="any" if small else "err:limit: at most 1000 open asks")
         self.spec("payable ask (better price: evicts the worst ask)", rich, "payable",
-                  D(ASK_CS), bm.v_bytes(f"ask|{BID_PRICE}".encode()), expect="any")
+                  D(ASK_CS), bm.v_bytes(f"ask|{BID_PRICE}".encode()), expect=full_ok, ret="ask ",
+                  check=lambda get: self.chk(get("getBounds")["asks"]["size"] == 1000 and get("getAsks", I(1))[0]["price"] == BID_PRICE,
+                                             "asks stay 1,000 (the worst evicted), the new one is best"))
         self.spec("payable sell (fills 50 bids)", rich, "payable", D(str(100_000 * 50)),
-                  bm.v_bytes(f"sell|{BID_PRICE}".encode()))
+                  bm.v_bytes(f"sell|{BID_PRICE}".encode()), ret="sold 5000000.000000 ",
+                  check=lambda get: self.chk(get("getBounds")["bids"]["size"] == 950, "50 bids filled: 950 open"))
         self.spec("deliverCs", rich, "deliverCs", S(b58(claimer)))
         self.spec("claimCs", claimer, "claimCs")
         ret_w = self.ret_wallets[0]
         self.spec("setReturnAddress (change)", ret_w, "setReturnAddress", S(b58(self.key("ret-new"))))
         self.spec("withdrawBondDeposit", self.depositors[0], "withdrawBondDeposit")
         # book
-        self.spec("placeBid (crosses the asks, then evicts the worst bid)", rich, "placeBid", D("1"), D(ASK_PRICE),
-                  expect="any")
+        # placeBid only places (makers never match, the asks stay): one tick above every bid, it evicts the
+        # worst bid of the full side
+        self.spec("placeBid (better price: evicts the worst bid)", rich, "placeBid", D("1"), D(ASK_PRICE),
+                  expect=full_ok, check=self.check_cross())
         self.spec("placeBid (side full, not better: limit)", rich, "placeBid", D(BID_USDC), D(BID_PRICE),
-                  expect=self.full_limit)
+                  expect="any" if small else "err:limit: at most 1000 open bids")
         aid, aw = self.asks[-1]
         bid, bw = self.bids[-1]
         cid, cw = self.closed[0]
         self.spec("cancelAsk", aw, "cancelAsk", L(aid))
         self.spec("cancelBid", bw, "cancelBid", L(bid))
         self.spec("claimOrder (closed bid)", cw, "claimOrder", L(cid))
-        self.spec("buy (fills 50 asks)", claimer, "buy", D("20"), D("0"))
+        self.spec("buy (fills 50 asks)", claimer, "buy", D("20"), D("0"), ret="bought 500000.000000 for 1.001000",
+                  check=lambda get: self.chk(get("getBounds")["asks"]["size"] == 950, "50 asks filled: 950 open"))
         # mint and burn
         x = self.x_last
         self.spec("approveMint (mint, conversion fills 50 asks)", x.node, "approveMint", L(self.x_id),
-                  S(b58(self.x_to)), D("1000.05"), D("0"), S("0x" + f"{self.x_id + 1:064x}"), S("v1"))
+                  S(b58(self.x_to)), D("1000.05"), D("0"), S("0x" + f"{self.x_id + 1:064x}"), S("v1"), ret="minted",
+                  check=self.check_conversion())
         self.spec("approveMint (pending, new approval)", x.node, "approveMint", L(self.x_id + 1),
                   S(b58(self.plain_holders[1])), D("5"), D(BID_PRICE), S("0x" + f"{self.x_id + 2:064x}"), S("v1"))
-        self.spec("burnForEvm (bucket root and fold)", rich, "burnForEvm", D("5"), S(EVM_TO))
+        burns = (self.sc["folds"] * ROOT_FOLD + self.sc["roots"]) * WB + (2 * WB - 1)
+        self.spec("burnForEvm (bucket root and fold)", rich, "burnForEvm", D("5"), S(EVM_TO), ret=str(burns),
+                  check=lambda get: self.chk(
+                      (get("getBounds")["withdrawalFolds"]["size"], get("getBounds")["withdrawalRoots"]["size"])
+                      == (self.sc["folds"] + 1, 0), "root 1,024 folded: folds +1, open roots 0"))
         # registry
         nr = self.new_applicant
         nonce = self.b.get("getApplyNonce", S(b58(nr.node)))
         w, s = bm.bind_sigs(nr, nonce)
         self.spec("applyRelayer (64 records: evicts the oldest Rejected)", nr.node, "applyRelayer",
                   S(nr.evm_wallet.address.lower()), S(nr.evm_signer.address.lower()), S(b58(nr.csreturn)), S(nr.url),
-                  S(nr.api), S("v1"), S(w), S(s))
+                  S(nr.api), S("v1"), S(w), S(s), check=self.check_eviction())
         self.spec("cancelApplication", self.final[2].node, "cancelApplication")
         self.spec("setSignatureUrl", member.node, "setSignatureUrl", S("https://perf.relayer.test/sigs"))
         w, _ = bm.bind_sigs(member, self.nonce[member.id], cs_return=self.holder(self.claimers[3]))
@@ -948,7 +1020,8 @@ class Run:
         self.spec("leave", member.node, "leave", S(bm.leave_sig(member, self.nonce[member.id])))
         self.spec("withdrawBond (Rejected)", self.doomed[0].node, "withdrawBond")
         self.spec("updateStatus", rich, "updateStatus", L(member.id))
-        self.spec("registerVoter (table full: evicts one accepted false)", self.key("new-voter"), "registerVoter")
+        self.spec("registerVoter (table full: evicts one accepted false)", self.key("new-voter"), "registerVoter",
+                  check=lambda get: self.chk(get("getBounds")["voters"]["size"] == 1024, "voters stay 1,024"))
         self.spec("voteApplication", acts[-1].node, "voteApplication", L(self.final[1].id), B(True))
         self.spec("activate (passed: Active, new signer set)", rich, "activate", L(self.final[0].id))
         # proofs, pause
@@ -968,9 +1041,10 @@ class Run:
                   "propose", S("cap"), S(""), S("1000.000000|200.000000"))
         self.spec("vote", acts[-1].node, "vote", L(self.last_proposal), B(True))
         self.spec("execute (cap lowering)", rich, "execute", L(self.cap_ids[0]))
-        self.spec("releaseExcessBond (none pending)", rich, "releaseExcessBond", L(member.id), expect="err:state")
+        self.spec("releaseExcessBond (none pending)", rich, "releaseExcessBond", L(member.id),
+                  expect="err:state: no excess bond release pending")
         self.spec("migrate (not blocked)", rich, "migrate", D("5"), S(b58(self.key("newc"))), S(EVM_TO),
-                  expect="err:state")
+                  expect="err:state: not open in this state")
 
     def getter_specs(self):
         bm = self.bm
@@ -1163,20 +1237,29 @@ class Run:
         key = last.name
         ranked = sorted(self.spec_results, key=lambda se: -se[1]["ms"][key]["median"])[:5]
         side = Side(h, key + "-xint", last.jar, jdk, work, java_opts=("-Xint",))
-        side.ex.start()
         try:
+            side.ex.start()
             for sp, entry in ranked:
-                c = h.Contract(side.ex, self.bm.CLASS_NAME, self.src, self.bm.key("deployer"), side.rec)
-                c.bco = last.bco
-                states, now = self.snap[sp["state"]]
-                c.state = states[-1]
-                self.clock.set(now)
-                t0 = time.perf_counter()
-                r = c.get(sp["method"], *sp["args"]) if sp["getter"] else c.call(sp["who"], sp["method"], *sp["args"])
-                ms = (time.perf_counter() - t0) * 1000
-                self.r["xint"].append({"name": sp["name"], "state": sp["state"], "ms": round(ms, 1),
-                                       "ok": bool(r.get("ok")), "jar": key})
-                self.log(f"-Xint {sp['name']}: {ms:.0f} ms")
+                src = sp["contracts"][-1] if sp.get("contracts") else last.c     # the second contract's specs
+                try:
+                    c = h.Contract(side.ex, self.bm.CLASS_NAME, src.source, self.bm.key("deployer"), side.rec)
+                    c.bco = src.bco
+                    states, now = self.snap[sp["state"]]
+                    c.state = states[-1]
+                    self.clock.set(now)
+                    t0 = time.perf_counter()
+                    r = c.get(sp["method"], *sp["args"]) if sp["getter"] else c.call(sp["who"], sp["method"], *sp["args"])
+                    ms = (time.perf_counter() - t0) * 1000
+                    self.r["xint"].append({"name": sp["name"], "state": sp["state"], "ms": round(ms, 1),
+                                           "ok": bool(r.get("ok")), "jar": key,
+                                           "note": "" if r.get("ok") else self.bm.error_message(r.get("error"))[:120]})
+                    self.log(f"-Xint {sp['name']}: {ms:.0f} ms")
+                except Exception as e:                      # noqa: BLE001 - information only, never a gate
+                    self.r["xint"].append({"name": sp["name"], "state": sp["state"], "ms": None, "ok": False,
+                                           "jar": key, "note": f"{type(e).__name__}: {e}"[:200]})
+        except Exception as e:                              # noqa: BLE001 - the -Xint executor itself
+            self.r["xint"].append({"name": "-Xint executor", "state": "", "ms": None, "ok": False, "jar": key,
+                                   "note": f"{type(e).__name__}: {e}"[:200]})
         finally:
             side.ex.stop()
 

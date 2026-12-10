@@ -271,7 +271,12 @@ python3 contracts/credits/tests/perf_bounds.py --small --reps 3 --node ... --jar
   traces are also written per jar and compared by `compare_traces.py`.
 - **Gate** (exit 1): a call above 1,000 ms on either jar (the maximum of the repetitions), a serialized
   state above 1,638,400 B (D24, the design budget of `StateBudgetTest`), a differing trace step, or a
-  measured call that did not take its intended path (it fails where it must succeed, or the reverse).
+  measured call that did not take its intended path: every refusal is expected with its exact message,
+  every labelled path with its answer (`bond … evicted`, `bought 500000.000000 for 1.001000`, `sold
+  5000000.000000`, the burn's id) and a check of the state it left, read with getters on both jars (50
+  asks gone and 500,000 CS in the recipient's claim after the mint, the fold after the burn, the Rejected
+  record compacted and 8 `Applied` after `applyRelayer`, the evictions keeping each table at its bound).
+  The `-Xint` pass never fails the run: an error there is recorded as a note.
 - **Timing.** Each timed call starts from the same saved state bytes and block time (the harness keeps
   the state the node would pass; it is reset before every repetition), so its 2 warm-up and 20 timed
   repetitions are the same execution; the jars alternate within each repetition. The time is the wall

@@ -24,7 +24,7 @@ NEW_CONTRACT = b58(key("new-credits-contract"))
 COLS = "BANPFKM"
 
 # method label -> (§5.12 cells over B A N P F K M, caller, method, args); 'y' open, 'n' closed.
-# Bootstrap table: "everything else: no". Cells marked * in DEVIATIONS are open in the contract on
+# Bootstrap table: "everything else: no". The one cell in DEVIATIONS is open in the contract on
 # purpose (see unit/GateTest.java and the README "State matrix").
 CALLS = [
     ("transfer",            "nnyyyyy", "alice", "transfer", lambda: (S(b58(key("bob"))), D("1"))),
@@ -72,12 +72,9 @@ CALLS = [
     ("execute",             "nnyyyyy", "alice", "execute", lambda: (L(0),)),
     ("releaseExcessBond",   "nnynnyy", "alice", "releaseExcessBond", lambda: (L(0),)),
 ]
-# open in the contract although the spec text closes them before Normal (no balance, order or
-# Bootstrap bond exists there; N7 for withdrawBond): reviewed deviations, README "State matrix"
-DEVIATIONS = {("transfer", "B"), ("transfer", "A"), ("transferFrom", "B"), ("transferFrom", "A"),
-              ("approve", "B"), ("approve", "A"), ("cancelAsk", "B"), ("cancelAsk", "A"),
-              ("cancelBid", "B"), ("cancelBid", "A"), ("claimOrder", "B"), ("claimOrder", "A"),
-              ("withdrawBond", "B")}
+# open in the contract although the spec text closes it: withdrawBond in Bootstrap (N7: a founder that
+# left in AwaitingVault after the state went back to Bootstrap; the spec is being amended)
+DEVIATIONS = {("withdrawBond", "B")}
 PAYABLE = {"payable bond": ("10000", "bond"), "payable ask": ("100", "ask|0.02")}
 
 

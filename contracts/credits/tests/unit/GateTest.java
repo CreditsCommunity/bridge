@@ -8,6 +8,7 @@ import java.util.TreeMap;
  *   B  Bootstrap         A  AwaitingVault      N  Normal            P  Paused (single level)
  *   F  Full pause        K  Blocked            M  Blocked + migration
  *   KP Blocked + paused  MP Blocked + migration + paused
+ *   KF Blocked + full pause  MF Blocked + migration + full pause
  *
  * 'y' open, 'n' closed. A closed cell answers the prefix of the first rule that refuses it: the
  * lifecycle state (`state`: closed before Normal, or "—" in the Normal table), then the block
@@ -77,21 +78,12 @@ final class GateTest {
     }
 
     /**
-     * The cells where Gate differs from the spec text on purpose (reviewed; the README lists them).
-     * Each is a method that can do nothing before Normal (no csUSDC, no order, no bond to release
-     * in a way the spec forbids), so the difference is only the error prefix:
-     *  - transfer/transferFrom/approve in Bootstrap and AwaitingVault: open (no balance exists before
-     *    the first mint, so they fail with `amount`/`state` in the method; the token standard's calls stay open);
-     *  - cancelAsk/cancelBid/claimOrder before Normal: open (no order exists before Normal);
-     *  - withdrawBond in Bootstrap: open (N7: a founder that left in AwaitingVault after the state went
-     *    back to Bootstrap withdraws 7 days later; Task 8 SPEC-AMEND).
+     * The cell where Gate differs from the spec text on purpose (reviewed; the README lists it):
+     * withdrawBond in Bootstrap is open (N7: a founder that left in AwaitingVault after the state
+     * went back to Bootstrap withdraws 7 days later; Task 8 SPEC-AMEND, the spec is being amended).
+     * Fix round 1 closed the token methods and the order cancels before Normal, as the text says.
      */
     static final String[][] DEVIATIONS = {
-        {"" + CsUsdcBridge.M_TRANSFER, "B"}, {"" + CsUsdcBridge.M_TRANSFER, "A"},
-        {"" + CsUsdcBridge.M_TRANSFER_FROM, "B"}, {"" + CsUsdcBridge.M_TRANSFER_FROM, "A"},
-        {"" + CsUsdcBridge.M_APPROVE, "B"}, {"" + CsUsdcBridge.M_APPROVE, "A"},
-        {"" + CsUsdcBridge.M_CANCEL_ORDER, "B"}, {"" + CsUsdcBridge.M_CANCEL_ORDER, "A"},
-        {"" + CsUsdcBridge.M_CLAIM_ORDER, "B"}, {"" + CsUsdcBridge.M_CLAIM_ORDER, "A"},
         {"" + CsUsdcBridge.M_WITHDRAW_BOND, "B"},
     };
 
@@ -116,10 +108,10 @@ final class GateTest {
             return new Object[]{life, p};
         }
         life.state = CsUsdcBridge.ST_NORMAL;
-        if (col.contains("P") || col.equals("F")) {
+        if (col.contains("P") || col.contains("F")) {
             p.on = true;
         }
-        if (col.equals("F")) {
+        if (col.contains("F")) {
             p.fullUntil = T0 + 1;
         }
         if (col.startsWith("K") || col.startsWith("M")) {
@@ -140,11 +132,11 @@ final class GateTest {
         char c = col.charAt(0);
         boolean normalOpen = cells.charAt(COLS.indexOf('N')) == 'y';
         boolean open = cells.charAt(COLS.indexOf(c)) == 'y' || deviation(m, c);
-        if (col.length() == 2) {                    // blocked (+ migration) and paused
+        if (col.length() == 2) {                    // blocked (+ migration) and paused (P) or fully paused (F)
             if (!open) {
                 return normalOpen ? "blocked" : "state";
             }
-            return cells.charAt(COLS.indexOf('P')) == 'y' ? null : "paused";
+            return cells.charAt(COLS.indexOf(col.charAt(1))) == 'y' ? null : "paused";
         }
         if (open) {
             return null;
@@ -164,7 +156,7 @@ final class GateTest {
 
     /** Every method of §5.12 (and the others) in every state: Gate.check against the table above. */
     static void testMatrix() {
-        String[] cols = {"B", "A", "N", "P", "F", "K", "M", "KP", "MP"};
+        String[] cols = {"B", "A", "N", "P", "F", "K", "M", "KP", "MP", "KF", "MF"};
         StringBuilder bad = new StringBuilder();
         int cells = 0;
         for (int m : SPEC.keySet()) {

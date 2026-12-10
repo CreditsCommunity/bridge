@@ -615,4 +615,30 @@ final class GovTest {
         e.gov.props.remove(younger);
         Check.isTrue(e.gov.victim(now) == null, "the latest (seq 2) gasParams approval is never evicted");
     }
+
+    /**
+     * Fix round 1 (security): no bond CS leaves a relayer bound by the end-of-life rule before it,
+     * on the excess path too (releaseExcess and the lazy release check it).
+     */
+    static void testExcessReleaseWaitsForEndOfLifeWhileBlocked() {
+        Env e = env(7);
+        long id = propose(e, "bond", "", "60000", T0);
+        votes(e, id, 5, T0);
+        long ex = T0 + 21 * DAY;
+        e.gov.execute(id, ex, e.w);
+        for (int i = 0; i < 7; i++) {
+            rel(e, i).inSignerSet = true;                       // vault signers at the block
+        }
+        long b = propose(e, "block", "", "", ex);
+        votes(e, b, 4, ex);
+        e.gov.execute(b, ex, e.w);
+        Check.isTrue(e.life.boundAtBlock(rel(e, 1)), "a vault signer at the block is bound");
+        Check.throwsPrefix("time", () -> e.gov.releaseExcess(rel(e, 1), ex + 30 * DAY, e.w));
+        Check.isTrue(!e.life.endOfLife(ex + 30 * DAY), "not yet");
+        Check.eq(0, new BigDecimal("100000").compareTo(rel(e, 1).bondCs));
+        Check.eq(0, new BigDecimal("40000").compareTo(e.gov.releaseExcess(rel(e, 1), ex + 730 * DAY, e.w)));
+        rel(e, 2).removedFromVaultAt = ex - 1;                  // the vault dropped it before the block
+        Check.isTrue(!e.life.boundAtBlock(rel(e, 2)), "not bound");
+        Check.eq(0, new BigDecimal("40000").compareTo(e.gov.releaseExcess(rel(e, 2), ex + 30 * DAY, e.w)));
+    }
 }

@@ -124,12 +124,12 @@ def test_mints_until_block_deposit_limit(bridge, clock, rels, alice, bob):
     assert claimable(bridge, alice) > 0                                 # the conversion bought CS
     block(bridge, rels)
     mint(bridge, 1, bob, "100")                                         # not attested yet: mints
-    assert bal(bridge, bob) == Decimal("99.95") and claimable(bridge, bob) == 0
+    assert bal(bridge, bob) == Decimal("100") and claimable(bridge, bob) == 0     # no fee, no conversion
     asks = bridge.getj("getAsks", bm.I(10))
     withdraw_only(bridge, rels, blocked=7)
     assert bridge.getj("getState")["blockDepositLimit"] == 7
     mint(bridge, 6, bob, "50")
-    assert bal(bridge, bob) == Decimal("149.90")
+    assert bal(bridge, bob) == Decimal("150")
     bridge.fails(rels[0].node, "approveMint", L(7), S(b58(bob)), D("50"), D("0"), S("0x" + f"{8:064x}"), S("v1"),
                  prefix="blocked")
     assert bridge.getj("getAsks", bm.I(10)) == asks
@@ -142,7 +142,7 @@ def test_burn_open_when_blocked(bridge, clock, rels, alice):
     withdraw_only(bridge, rels)
     wid = int(bridge.ok(alice, "burnForEvm", D("20"), S(ALICE_EVM)))
     w = bridge.getj("getWithdrawal", L(wid))
-    assert w["kind"] == 0 and w["amount"] == "19.950000" and w["to"] == ALICE_EVM
+    assert w["kind"] == 0 and w["amount"] == "20.000000" and w["to"] == ALICE_EVM     # no bridge fee while blocked
     bridge.fails(alice, "migrate", D("10"), S(NEW_CREDITS), S(ALICE_EVM), prefix="state")   # no migration yet
     bridge.accounts()
 
@@ -199,7 +199,7 @@ def test_migrate_address_edges(bridge, clock, rels, alice):
     at(bridge, clock, executed + 7 * DAY_MS)
     for fb in (USDC_TOKEN, bm.DEFAULT_VAULT, ZERO_EVM, NEW_VAULT, "0x" + "A1" * 20, "0x" + "a1" * 19):
         bridge.fails(alice, "migrate", D("10"), S(NEW_CREDITS), S(fb), prefix="address")
-    for to in (b58(bytes(32)), bridge.address, "not-base58-0OIl", b58(b"\x01" * 31)):
+    for to in (b58(bytes(32)), bridge.address, NEW_CONTRACT, "not-base58-0OIl", b58(b"\x01" * 31)):
         bridge.fails(alice, "migrate", D("10"), S(to), S(ALICE_EVM), prefix="address")
     bridge.fails(alice, "migrate", D("0"), S(NEW_CREDITS), S(ALICE_EVM), prefix="amount")
     bridge.fails(alice, "migrate", D("10.0000001"), S(NEW_CREDITS), S(ALICE_EVM), prefix="amount")
@@ -213,42 +213,57 @@ def leave(b, rel):
 
 
 def test_end_of_life_bond_rule(plain, clock):
-    """§8.10 step 5, Decision 19: while blocked a bond is withdrawn 365 days after the block when the
-    attested userUsdc is below 1 % of its value at the block, otherwise 730 days after it."""
+    """§8.10 step 5, Decision 19, fix round 1: while blocked the bond of a relayer that was in the vault
+    set at the block is withdrawn 365 days after the block when the attested userUsdc is below 1 % of
+    its value at the block, otherwise 730 days after it; then EVERY relayer gets its bond: the last two
+    may leave although no set of 2 can be recorded, and withdraw 30 days after leaving without the
+    vault applying a set. A relayer the vault had dropped before the block keeps the normal exit rule."""
     bridge = plain
     rels = normal(bridge, clock, 4)
     attest_vault(bridge, rels, user_usdc="100000", next_deposit=8)
-    block(bridge, rels)
+    leave(bridge, rels[3])                                              # before the block: set 1
+    clock.advance(hours=1)
+    attest_vault(bridge, rels[:3], user_usdc="100000", next_deposit=8, nonce=1)   # the vault dropped R3
+    clock.advance(hours=1)
+    block(bridge, rels[:3])
     blocked_at = clock.now
-    leave(bridge, rels[3])                                              # signer set 1
-    leave(bridge, rels[2])                                              # signer set 2
+    leave(bridge, rels[2])                                              # after the block: set 2
     stay = rels[:2]
     withdraw_only(bridge, stay, user_usdc="100000", nonce=2)           # the vault applied set 2
+    at(bridge, clock, blocked_at + 31 * DAY_MS, stay)
+    bridge.ok(rels[3].node, "withdrawBond")                             # not bound: the normal exit rule
+    bridge.fails(rels[2].node, "withdrawBond", prefix="time")           # bound: end of life
     at(bridge, clock, blocked_at + 364 * DAY_MS, stay)
     attest_vault(bridge, stay, user_usdc="999.999999", next_deposit=8, wo=1, blocked=8, nonce=2)
-    bridge.fails(rels[3].node, "withdrawBond", prefix="time")
+    bridge.fails(rels[2].node, "withdrawBond", prefix="time")
     at(bridge, clock, blocked_at + 365 * DAY_MS, stay)
     attest_vault(bridge, stay, user_usdc="1000", next_deposit=8, wo=1, blocked=8, nonce=2)    # exactly 1 %
-    bridge.fails(rels[3].node, "withdrawBond", prefix="time")
+    bridge.fails(rels[2].node, "withdrawBond", prefix="time")
     at(bridge, clock, blocked_at + 365 * DAY_MS + HOUR_MS, stay)
     attest_vault(bridge, stay, user_usdc="999.999999", next_deposit=8, wo=1, blocked=8, nonce=2)
-    bridge.ok(rels[3].node, "withdrawBond")
-    assert claimable(bridge, rels[3].csreturn) == Decimal("100000")
-    at(bridge, clock, blocked_at + 365 * DAY_MS + 2 * HOUR_MS, stay)
-    attest_vault(bridge, stay, user_usdc="5000", next_deposit=8, wo=1, blocked=8, nonce=2)
-    bridge.fails(rels[2].node, "withdrawBond", prefix="time")
-    at(bridge, clock, blocked_at + 730 * DAY_MS - 1, stay)
-    bridge.fails(rels[2].node, "withdrawBond", prefix="time")
-    at(bridge, clock, blocked_at + 730 * DAY_MS, stay)
     bridge.ok(rels[2].node, "withdrawBond")
-    assert claimable(bridge, rels[2].csreturn) == Decimal("100000")
+    at(bridge, clock, blocked_at + 365 * DAY_MS + 2 * HOUR_MS, stay)
+    attest_vault(bridge, stay, user_usdc="5000", next_deposit=8, wo=1, blocked=8, nonce=2)   # 5 % again
+    nonce = bridge.getj("getRelayer", L(rels[1].id))["bindNonce"]
+    bridge.fails(rels[1].node, "leave", S(bm.leave_sig(rels[1], nonce)), prefix="state")   # set below 2
+    at(bridge, clock, blocked_at + 730 * DAY_MS, stay)                 # end of life in any case
+    leave(bridge, rels[1])
+    leave(bridge, rels[0])                                              # the last member too
+    assert bridge.getj("getThresholds")["n"] == 0
+    clock.set(blocked_at + 760 * DAY_MS - 1)
+    bridge.fails(rels[0].node, "withdrawBond", prefix="time")           # 30 days after leaving
+    clock.set(blocked_at + 760 * DAY_MS)
+    bridge.ok(rels[1].node, "withdrawBond")
+    bridge.ok(rels[0].node, "withdrawBond")
+    for rel in rels:
+        assert claimable(bridge, rel.csreturn) == Decimal("100000"), rel.name
     bridge.accounts()
 
 
 def test_close_epoch_distributes_remaining_fund_once(bridge, clock, rels, alice):
-    """§8.10 step 4: the next closeEpoch after the block credits the remaining buybackFund once, in
-    csUSDC, with the same split (no payee lists: all to csReturn), the rounding to the csUSDC dust;
-    fees that arrive later stay in the fund."""
+    """§8.10 step 4, fix round 1: the next closeEpoch after the block credits the remaining
+    buybackFund once, in csUSDC, with the same split (no payee lists: all to csReturn), the rounding
+    to the csUSDC dust. No bridge fee is charged while blocked, so nothing is stranded later."""
     mint(bridge, 0, alice, "1000")
     bridge.ok(alice, "burnForEvm", D("100"), S(ALICE_EVM))
     assert bridge.accounts()["fund"] == "0.100000"
@@ -261,8 +276,25 @@ def test_close_epoch_distributes_remaining_fund_once(bridge, clock, rels, alice)
     a = bridge.accounts()
     assert a["fund"] == "0.000000" and Decimal(a["usdcDust"]) == dust + Decimal("0.000001")
     assert bridge.getj("getState")["epochCloseDue"] is False
-    bridge.ok(alice, "burnForEvm", D("100"), S(ALICE_EVM))
+    wid = int(bridge.ok(alice, "burnForEvm", D("100"), S(ALICE_EVM)))
+    assert bridge.getj("getWithdrawal", L(wid))["amount"] == "100.000000"    # no bridge fee while blocked
+    mint(bridge, 1, alice, "50")
+    assert bal(bridge, alice) == Decimal("1000") - Decimal("0.05") - Decimal("200") + Decimal("50")
     assert bridge.ok(key("anyone"), "closeEpoch") == "done"
-    assert bridge.accounts()["fund"] == "0.050000"                     # once
+    assert bridge.accounts()["fund"] == "0.000000"
     for rel in rels:
         assert bal(bridge, rel.csreturn) == Decimal("0.033333")
+
+
+def test_close_epoch_blocked_with_an_empty_fund(bridge, clock, rels, alice):
+    """Fix round 1: blocked with nothing in the fund, the distribution closes with nothing; no fee
+    arrives later, so nothing is ever due."""
+    block(bridge, rels)
+    assert bridge.getj("getState")["epochCloseDue"] is False
+    assert bridge.ok(key("anyone"), "closeEpoch") == "done"
+    mint(bridge, 0, alice, "100")
+    assert bal(bridge, alice) == Decimal("100")
+    bridge.ok(alice, "burnForEvm", D("10"), S(ALICE_EVM))
+    assert bridge.accounts()["fund"] == "0.000000"
+    assert bridge.ok(key("anyone"), "closeEpoch") == "done"
+    assert bridge.getj("getState")["epochCloseDue"] is False

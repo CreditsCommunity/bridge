@@ -220,7 +220,9 @@ def test_orders_closed_before_normal(ex, bytecode, recorder, clock, executor, al
     b.pay_fails(alice, "100", "ask|0.01", "state")
     b.fails(alice, "placeBid", D("1"), D("0.01"), prefix="state")
     b.fails(alice, "buy", D("1"), D("0"), prefix="state")
-    b.fails(alice, "cancelAsk", L(1), prefix="state")              # open in every state: no such ask
+    b.fails(alice, "cancelAsk", L(1), prefix="state")              # closed before Normal (§5.12)
+    b.fails(alice, "cancelBid", L(1), prefix="state")
+    b.fails(alice, "claimOrder", L(1), prefix="state")
 
 
 def test_invariants_after_trades(bridge, clock, alice, bob, carol, dave):

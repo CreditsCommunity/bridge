@@ -1063,4 +1063,25 @@ final class RewardsTest {
         System.out.println("    closeFund(100) at max state: " + best + " ms (best of " + rounds + ")");
         Check.isTrue(best < 300, "closeFund(100) took " + best + " ms");
     }
+
+    /** Fix round 1, ruling 7: a slot given to another relayer since the freeze pays its occupant nothing (dust). */
+    static void testBlockedFundPaysOnlyFrozenRelayers() {
+        CsUsdcBridge.Registry reg = world(2);
+        CsUsdcBridge.Rewards r = started(reg);
+        CsUsdcBridge.Ledger l = new CsUsdcBridge.Ledger();
+        l.mintOutside(d("4"));
+        r.addFee(d("4"));
+        Check.eq(0, r.closeFund(0, reg, l, P.ownerShare));      // frozen: slots 0 and 1, 2 each; nothing paid
+        Check.isTrue(r.fundIds != null && r.fundIds[1] == 1L, "the ids of the freeze are kept");
+        reg.relayers.get(1L).slot = -1;
+        reg.relayers.remove(1L);
+        CsUsdcBridge.Relayer n = RegistryTest.active(reg, 5, T0);
+        n.slot = 1;                                             // another relayer in slot 1
+        Check.eq(1, r.closeFund(CsUsdcBridge.Rewards.MAX_ALLOCATIONS, reg, l, P.ownerShare));
+        Check.eq("2.000000", s(l.balance(ret(0))));
+        Check.eq("0.000000", s(l.balance(ret(5))));
+        Check.eq("2.000000", s(l.dust));
+        Check.isTrue(r.fundIds == null && !r.fundDue(), "done; the ids are dropped");
+        i5(l, r);
+    }
 }

@@ -362,6 +362,10 @@ final class StateBudgetTest {
         r.fundClosed = true;                    // Task 17: a blocked fund distribution under way
         r.fundMask = -1L;
         r.fundShare = Long.MAX_VALUE / 7;
+        r.fundIds = new long[CsUsdcBridge.MAX_RELAYERS];        // fix round 1: the relayer ids of the freeze
+        for (int i = 0; i < r.fundIds.length; i++) {
+            r.fundIds[i] = Long.MAX_VALUE - i;
+        }
         for (int i = 0; i < r.done.length; i++) {
             r.done[i] = Long.MAX_VALUE / 3 - i;
             r.expected[i] = Long.MAX_VALUE / 2 - i;

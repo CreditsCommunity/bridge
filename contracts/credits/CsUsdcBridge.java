@@ -2620,6 +2620,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         }
 
         /**
+         * The bridge fee of a mint or a burn: none while blocked (fix round 1: nothing enters the fund
+         * after the block, so the single fund distribution of closeEpoch leaves nothing stranded).
+         */
+        static BigDecimal fee(Params p, Life life) {
+            return life.blocked ? Amt.ZERO : p.bridgeFee;
+        }
+
+        /**
          * The burnForEvm rules of §5.4 and §5.12 apart from the balance: returns the net amount.
          * amount ≥ minWithdrawal; net = amount − bridgeFee ≤ vaultView.dailyCap (a larger
          * withdrawal is split, so one claim never waits for the vault's queue); while paused only
@@ -2638,7 +2646,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (a.compareTo(p.minWithdrawal) < 0) {
                 throw err("amount", "below the minimum withdrawal " + p.minWithdrawal.toPlainString());
             }
-            BigDecimal net = a.subtract(p.bridgeFee);
+            BigDecimal net = a.subtract(fee(p, life));
             if (net.signum() <= 0) {
                 throw err("amount", "nothing left after the bridge fee");
             }
@@ -3678,11 +3686,16 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 throw err("state", "the vault has not applied a signer set without this relayer (exitNonce "
                         + r.exitNonce + ")");
             }
-            if (now < r.exitAt + EXIT_LOCK_MS + r.pausesMs) {
-                throw err("time", "the bond is withdrawn 30 days after leave, plus the pauses the relayer started");
-            }
+            checkExitTime(r, now);
             if (!neverSigner && (r.removedFromVaultAt == 0L || now < r.removedFromVaultAt + EXIT_LOCK_MS)) {
                 throw err("time", "the bond is withdrawn 30 days after the vault applied a set without the relayer");
+            }
+        }
+
+        /** now ≥ exitAt + 30 days + the pauses the relayer started (`time`). */
+        static void checkExitTime(Relayer r, long now) {
+            if (now < r.exitAt + EXIT_LOCK_MS + r.pausesMs) {
+                throw err("time", "the bond is withdrawn 30 days after leave, plus the pauses the relayer started");
             }
         }
 
@@ -6485,7 +6498,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * excessReleaseAt + the pauses it started (`time`); bondCs − bondAmount to csClaimable[csReturn]
          * after the free-slot check (`limit`); bondCs = bondAmount. An excess gone (the bond raised
          * since) clears the release and pays nothing. Only the bond is read (never the rewards).
-         * Returns the CS released.
+         * While blocked, a relayer bound by the end-of-life rule (Life.boundAtBlock) waits for the end
+         * of life (`time`; fix round 1: no bond CS leaves before it on any path). Returns the CS released.
          */
         BigDecimal releaseExcess(Relayer r, long now, World w) {
             if (r == null || r.status == RS_SLASHED || r.excessReleaseAt == 0L || r.bondCs == null) {
@@ -6493,6 +6507,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             if (now < r.excessReleaseAt + r.pausesMs) {
                 throw err("time", "the excess is released at " + (r.excessReleaseAt + r.pausesMs));
+            }
+            if (w.life.boundAtBlock(r)) {
+                w.life.checkEndOfLife(now);     // fix round 1: no bond CS leaves a bound relayer before end of life
             }
             BigDecimal excess = r.bondCs.subtract(w.params.bondAmount);
             if (excess.signum() <= 0) {
@@ -7618,6 +7635,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         boolean fundClosed;                     // the blocked fund distribution has started (once, §8.10 step 4)
         long fundMask;                          // slots whose csUSDC share of that distribution is unpaid
         long fundShare;                         // that share, csUSDC units
+        long[] fundIds;                         // the relayer id of each slot at the freeze (null when none open)
         transient long touched;                 // slots whose participation flag the last roll changed
         transient boolean more;                 // the last close stopped on its credit budget
         private transient int displaceable;     // close call: claims below 0.001 a new entry may displace
@@ -8322,21 +8340,24 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * After the block, closeEpoch credits the remaining buybackFund once, in csUSDC, with the same
          * split as the CS shares: the first call freezes it into equal shares of the relayers Active
          * then (floor6(fund / n); the rounding to the csUSDC dust) and every later call pays whole
-         * relayers within budget credits: ownerShare (rounded down) and the payees' rounding to
-         * csReturn, the rest to the relayer's payees pro rata (its accepted list, else the list kept by
+         * relayers within budget credits, each only to the relayer recorded for its slot at the
+         * freeze; "the same split" is the ownerShare/payee split of a share: ownerShare (rounded down)
+         * and the payees' rounding to csReturn, the rest to the relayer's payees pro rata (its accepted list, else the list kept by
          * its pending share, else none: all to csReturn), summed per wallet and credited to balances
          * (Ledger.settle: supply unchanged, I5). A payee without a balance entry while the ledger is
-         * at MAX_HOLDERS gets nothing: its part joins csReturn's. A slot emptied since the freeze pays
-         * its share to the csUSDC dust. Fees that arrive after the freeze stay in the fund. With no
+         * at MAX_HOLDERS gets nothing: its part joins csReturn's. A slot emptied or given to another
+         * relayer since the freeze pays its share to the csUSDC dust (counted in I5: nothing lost). Fees that arrive after the freeze stay in the fund. With no
          * Active relayer nothing is frozen (a later close tries again). Returns the credits made;
          * never throws.
          */
         int closeFund(int budget, Registry reg, Ledger ledger, BigDecimal ownerShare) {
             if (!fundClosed) {
                 long mask = 0L;
+                long[] ids = new long[MAX_RELAYERS];
                 for (Relayer r : reg.relayers.values()) {
                     if (r.slot >= 0 && r.status == RS_ACTIVE) {
                         mask |= 1L << r.slot;
+                        ids[r.slot] = r.id;
                     }
                 }
                 if (mask == 0L && buybackFund.signum() > 0) {
@@ -8353,6 +8374,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 buybackFund = buybackFund.subtract(rest);
                 fundShare = Ledger.units(share);
                 fundMask = share.signum() > 0 ? mask : 0L;
+                fundIds = fundMask != 0L ? ids : null;
             }
             Relayer[] bySlot = reg.slotTable();
             BigDecimal share = Ledger.amount(fundShare);
@@ -8360,7 +8382,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             while (fundMask != 0L) {
                 int slot = Long.numberOfTrailingZeros(fundMask);
                 Relayer r = bySlot[slot];
-                if (r == null) {
+                if (r == null || r.id != fundIds[slot]) {   // emptied or reused since the freeze: no new occupant
                     ledger.dust = ledger.dust.add(share);
                 } else {
                     TreeMap<String, BigDecimal> pay = fundParts(r, share, ledger, ownerShare);
@@ -8374,6 +8396,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 }
                 buybackFund = buybackFund.subtract(share);
                 fundMask &= ~(1L << slot);
+            }
+            if (fundMask == 0L) {
+                fundIds = null;
             }
             return used;
         }
@@ -8911,7 +8936,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /**
          * The executed block proposal (§8.10 step 1): blocked at once; userUsdcAtBlock = the held
          * vault view's userUsdc (zero without a view). The first withdrawOnly view accepted later (the
-         * vault's own block, step 2) replaces it (applyVault).
+         * vault's own block, step 2) raises it to the larger of the two (applyVault; fix round 1).
          */
         void block(long now, long proposalId) {
             blocked = true;
@@ -8927,17 +8952,37 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * (`time` before). Not blocked: no rule.
          */
         void checkEndOfLife(long now) {
-            if (!blocked || now >= blockedAt + END_OF_LIFE_MAX_MS) {
+            if (!blocked || endOfLife(now)) {
                 return;
+            }
+            throw err("time", "end of life: bonds from " + (blockedAt + END_OF_LIFE_MIN_MS)
+                    + " with userUsdc below 1 % of " + userUsdcAtBlock + ", else from "
+                    + (blockedAt + END_OF_LIFE_MAX_MS));
+        }
+
+        /** Blocked and the end-of-life time reached (checkEndOfLife passes). */
+        boolean endOfLife(long now) {
+            if (!blocked) {
+                return false;
+            }
+            if (now >= blockedAt + END_OF_LIFE_MAX_MS) {
+                return true;
             }
             BigDecimal u = vaultView == null ? Amt.ZERO : vaultView.userUsdc;
             BigDecimal at = userUsdcAtBlock == null ? Amt.ZERO : userUsdcAtBlock;
             boolean low = u.signum() == 0 || u.multiply(BigDecimal.valueOf(100)).compareTo(at) < 0;
-            if (now < blockedAt + END_OF_LIFE_MIN_MS || !low) {
-                throw err("time", "end of life: bonds from " + (blockedAt + END_OF_LIFE_MIN_MS)
-                        + " with userUsdc below 1 % of " + at.toPlainString() + ", else from "
-                        + (blockedAt + END_OF_LIFE_MAX_MS));
-            }
+            return now >= blockedAt + END_OF_LIFE_MIN_MS && low;
+        }
+
+        /**
+         * The end-of-life rule binds r (fix round 1, ruling 3): blocked and r was in the vault's
+         * signer set at the block: a vault signer (in a recorded set, or one it left) whose removal by
+         * the vault was not yet seen at blockedAt. A relayer the vault had already dropped keeps the
+         * normal exit rule.
+         */
+        boolean boundAtBlock(Relayer r) {
+            boolean signer = r.inSignerSet || r.exitNonce >= 0;
+            return blocked && signer && (r.removedFromVaultAt == 0L || r.removedFromVaultAt > blockedAt);
         }
 
         /** now = max(block time, last seen time); records it. */
@@ -9208,8 +9253,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
          * current one (a late acceptance of an older hour changes nothing; returns false). The
          * relayers that left a set the vault has applied (exitNonce ≤ signerNonce) get
          * removedFromVaultAt = now once (C2); the first withdrawOnly view accepted while blocked
-         * records blockedDepositId as the block limit (H6) and its userUsdc as the value at the block
-         * (Decision 19); a withdrawOnly view before the Credits block records nothing (Task 17 ruling b). Values not attested again stay as they are: the cap and daily cap of the
+         * records blockedDepositId as the block limit (H6) and raises the value at the block to its
+         * userUsdc when larger (Decision 19, fix round 1); a withdrawOnly view before the Credits block records nothing (Task 17 ruling b). Values not attested again stay as they are: the cap and daily cap of the
          * link (or of the last view) hold while attestations are stale.
          */
         boolean applyVault(VaultView v, long period, Registry reg, long now) {
@@ -9230,7 +9275,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             }
             if (v.withdrawOnly && blocked && blockDepositLimit < 0) {
                 blockDepositLimit = v.blockedDepositId;     // ruling b: only after the Credits block
-                userUsdcAtBlock = v.userUsdc;               // the value at the vault's own block (§8.10 step 2)
+                userUsdcAtBlock = userUsdcAtBlock == null ? v.userUsdc     // max of the Credits block and the
+                        : userUsdcAtBlock.max(v.userUsdc);                  // vault's own block (§8.10 step 2)
             }
             return true;
         }
@@ -9339,9 +9385,10 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         /** The conditions under which a method is open. Each task adds the rows of its methods. */
         static int row(int method) {
             switch (method) {
-                case M_TRANSFER:
-                case M_TRANSFER_FROM:
+                case M_TRANSFER:                // §5.12: every state after Normal is reached ("everything
+                case M_TRANSFER_FROM:           // else: no" in Bootstrap and AwaitingVault; fix round 1)
                 case M_APPROVE:
+                    return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 case M_DELIVER_CS:
                 case M_CLAIM_CS:
                 case M_SET_RETURN:
@@ -9367,9 +9414,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
                 case M_PLACE_BID:
                 case M_BUY:
                     return C_NORMAL;
-                case M_CANCEL_ORDER:            // §5.12: cancelAsk, cancelBid in every state
+                case M_CANCEL_ORDER:            // §5.12: cancelAsk, cancelBid in every state from Normal on
                 case M_CLAIM_ORDER:             // collecting the CS filled into a bid: like a cancel (ruling b)
-                    return ALL;
+                    return ALL & ~(C_BOOTSTRAP | C_AWAITING);
                 case M_WITHDRAW_BOND_DEPOSIT:   // Decision 7: any state, not while paused (C1)
                     return ALL & ~(C_PAUSED | C_FULL);
                 case M_APPROVE_MINT:            // Normal; blocked (ids < blockDepositLimit); not paused
@@ -9513,7 +9560,8 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             World w = world();
             gov.lazy(now, w);
             Relayer me = registry.byNodeWallet(initiator);
-            if (!pause.on && gov.releaseDue(me, now) && csBook.canCredit(me.csReturn)) {
+            if (!pause.on && gov.releaseDue(me, now) && csBook.canCredit(me.csReturn)
+                    && (!life.boundAtBlock(me) || life.endOfLife(now))) {
                 gov.releaseExcess(me, now, w);  // the caller's own release (D21); never throws here
             }
         }
@@ -10147,7 +10195,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * the holder rule; their holder slots are reserved by the book anyway).
      */
     private void mintFor(MintData d, long now) {
-        BigDecimal fee = params.bridgeFee.min(d.amount);
+        BigDecimal fee = Withdrawals.fee(params, life).min(d.amount);     // none while blocked (fix round 1)
         BigDecimal net = d.amount.subtract(fee);
         // no fills while blocked (§8.10 step 1): the whole net is minted, as with an empty book
         TakeResult r = !life.blocked && csBook.canCredit(d.to) ? band.convert(book, params, d.to, net, d.maxCsPrice)
@@ -10175,14 +10223,15 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
     public long burnForEvm(BigDecimal amount, String evmAddress) {
         long now = begin(M_BURN_FOR_EVM);
         BigDecimal net = Withdrawals.burnNet(amount, evmAddress, params, pause, life, now);
-        BigDecimal a = net.add(params.bridgeFee);
+        BigDecimal bridgeFee = Withdrawals.fee(params, life);       // none while blocked (fix round 1)
+        BigDecimal a = net.add(bridgeFee);
         BigDecimal b = ledger.balance(initiator);
         if (b.compareTo(a) < 0) {
             throw err("amount", "balance " + b.toPlainString() + " below " + a.toPlainString());
         }
-        if (params.bridgeFee.signum() > 0) {
-            ledger.debit(initiator, params.bridgeFee);
-            rewards.addFee(params.bridgeFee);
+        if (bridgeFee.signum() > 0) {
+            ledger.debit(initiator, bridgeFee);
+            rewards.addFee(bridgeFee);
         }
         ledger.burn(initiator, net);
         return withdrawals.add(Eip712.KIND_EVM, initiator, evmAddress, "", "", net, now);
@@ -10194,7 +10243,7 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
      * 7 days (`time`). As burnForEvm with kind 1 and no bridge fee: amount ≥ minWithdrawal and ≤
      * vaultView.dailyCap (`amount`, `cap`), the whole amount burnt and recorded as a kind-1
      * withdrawal to the registered new vault, creditsTo = newCreditsAddress (a Credits address, not
-     * all zero, not this contract), fallback = the user's Polygon address (valid, not zero, not the
+     * all zero, not this contract, not the new contract), fallback = the user's Polygon address (valid, not zero, not the
      * vault, not the USDC token, not the new vault: `address`). The contract does not enforce the
      * vault's migrationTime(): relayers and the claim page hold kind-1 claims until it (Decision 27).
      * Returns the withdrawal id.
@@ -10205,8 +10254,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             throw err("time", "migrate opens at " + (life.migrationAt + MIGRATE_DELAY_MS));
         }
         byte[] ct = Addr.credits(newCreditsAddress);
-        if (Addr.isZero(ct) || newCreditsAddress.equals(contractAddress)) {
-            throw err("address", "the new Credits address is neither all zero nor this contract");
+        if (Addr.isZero(ct) || newCreditsAddress.equals(contractAddress)
+                || newCreditsAddress.equals(life.migrationCredits)) {
+            throw err("address", "the user's new Credits address is neither all zero, this contract nor the new one");
         }
         Addr.key(newCreditsAddress);                    // canonical base58
         String fb = Addr.evm(fallbackEvmAddress);
@@ -10936,7 +10986,9 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
         if (!lostKey) {
             Bind.verifyLeave(EVM_CHAIN_ID, contractAddress, r.nodeWallet, r.evmWallet, r.bindNonce, walletSig);
         }
-        registry.checkVoluntaryLeave(r, now);
+        if (!life.endOfLife(now)) {
+            registry.checkVoluntaryLeave(r, now);   // at end of life the last members leave too (no set below 2)
+        }
         r.bindNonce++;
         r.exitAt = now;
         setStatus(r, RS_EXITING, now);
@@ -10964,9 +11016,14 @@ public class CsUsdcBridge extends SmartContract implements ExtensionTokenStandar
             if (now < r.exitAt + AWAITING_EXIT_MS) {
                 throw err("time", "a founder that left in AwaitingVault withdraws 7 days after leaving");
             }
+        } else if (r.status == RS_EXITING && life.boundAtBlock(r)) {
+            // §8.10 step 5 (fix round 1): bound by the end of life; once it is reached, the vault
+            // condition is dropped (the last members' set can never be applied, n < 2), the 30 days
+            // after leave and the pauses stay, so proofs remain possible until then
+            life.checkEndOfLife(now);
+            Status.checkExitTime(r, now);
         } else if (r.status == RS_EXITING) {
             Status.checkExitRelease(r, life.vaultView, now);
-            life.checkEndOfLife(now);               // §8.10 step 5: while blocked, bonds stay for the end of life
         } else {
             throw err("state", "status " + Relayer.STATUS[r.status] + ": no bond to withdraw now");
         }

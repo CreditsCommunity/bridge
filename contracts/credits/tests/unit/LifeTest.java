@@ -424,4 +424,39 @@ final class LifeTest {
         Check.throwsPrefix("time", () -> empty.checkEndOfLife(y1));
         empty.checkEndOfLife(y2);
     }
+
+    /**
+     * Fix round 1, rulings 3 and 4: the 1 % base is the larger of the view held at the Credits block
+     * and the first withdrawOnly view attested while blocked; the rule binds the relayers in the vault
+     * set at the block only.
+     */
+    static void testEndOfLifeBaseAndBinding() {
+        CsUsdcBridge.Registry reg = new CsUsdcBridge.Registry();
+        CsUsdcBridge.Life life = new CsUsdcBridge.Life(T0);
+        life.state = CsUsdcBridge.ST_NORMAL;
+        life.vaultView = CsUsdcBridge.Life.parseVault("800.000000|9|8000.000000|1600.000000|0|0|0");
+        life.vaultView.period = 1;
+        life.block(T0, 1L);
+        CsUsdcBridge.Registry sets = new CsUsdcBridge.Registry();     // a recorded set 0 for the view's nonce
+        RegistryTest.active(sets, 0, T0);
+        RegistryTest.active(sets, 1, T0);
+        sets.recordSignerSet(T0);
+        life.applyVault(CsUsdcBridge.Life.parseVault("700.000000|9|8000.000000|1600.000000|0|1|9"), 2, sets, T0 + HOUR);
+        Check.eq(new BigDecimal("800.000000"), life.userUsdcAtBlock);  // the larger: the Credits block
+        Check.eq(9L, life.blockDepositLimit);
+        CsUsdcBridge.Relayer a = RegistryTest.active(reg, 0, T0);
+        Check.isTrue(!life.boundAtBlock(a), "never a vault signer: not bound");
+        a.inSignerSet = true;
+        Check.isTrue(life.boundAtBlock(a), "in the set at the block");
+        a.inSignerSet = false;
+        a.exitNonce = 3L;
+        a.removedFromVaultAt = T0 - 1;
+        Check.isTrue(!life.boundAtBlock(a), "dropped by the vault before the block");
+        a.removedFromVaultAt = T0 + 1;
+        Check.isTrue(life.boundAtBlock(a), "dropped after the block");
+        a.removedFromVaultAt = 0L;
+        Check.isTrue(life.boundAtBlock(a), "left, not yet dropped");
+        Check.isTrue(!life.endOfLife(T0 + 365 * DAY), "700 is not below 1 % of 800");
+        Check.isTrue(life.endOfLife(T0 + 730 * DAY), "730 days");
+    }
 }

@@ -142,6 +142,55 @@ final class CertTest {
         Check.eq(CsUsdcLib.Cert.C_MINT, parse(v).type);
     }
 
+    /** Task 6b review: a nulled type entry throws `state` in decls and hashStruct, never a NullPointerException. */
+    static void testNulledTypeIsStateEverywhere() {
+        Map<String, Object> v = TestJson.vector(certs(), "mint");
+        CsUsdcLib.Cert p = parse(v);
+        String saved = CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_MINT];
+        try {
+            CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_MINT] = null;
+            Check.throwsPrefix("state", () -> CsUsdcLib.Cert.decls(CsUsdcLib.Cert.C_MINT));
+            Check.throwsPrefix("state", () -> CsUsdcLib.Cert.hashStruct(p));
+            Check.throwsPrefix("state", () -> CsUsdcLib.Cert.digest(CHAIN, p));
+        } finally {
+            CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_MINT] = saved;
+        }
+        Check.eq(v.get("structHash"), hx(CsUsdcLib.Cert.hashStruct(p)));
+    }
+
+    /** The contract-task helper TypesCheck.covers: exactly the received and emitted types, plus SignerSet and Genesis. */
+    static void testTypesCheckHelper() {
+        String[] all = CsUsdcLib.Cert.TYPES.clone();
+        String[] rest = Arrays.copyOfRange(NAMES, 2, NAMES.length);
+        TypesCheck.covers(all, rest, new String[0]);
+        TypesCheck.covers(all, Arrays.copyOfRange(rest, 0, 5), Arrays.copyOfRange(rest, 5, rest.length));
+        // a listed type that is nulled, or a carried type nobody listed, fails
+        String[] sub = new String[all.length];
+        sub[0] = all[0];
+        sub[1] = all[1];
+        sub[CsUsdcLib.Cert.C_MINT] = all[CsUsdcLib.Cert.C_MINT];
+        sub[CsUsdcLib.Cert.C_BURN] = all[CsUsdcLib.Cert.C_BURN];
+        TypesCheck.covers(sub, new String[]{"Mint"}, new String[]{"Burn"});
+        expectFail(() -> TypesCheck.covers(sub, new String[]{"Mint"}, new String[0]));
+        expectFail(() -> TypesCheck.covers(sub, new String[]{"Mint", "Payout"}, new String[]{"Burn"}));
+        expectFail(() -> TypesCheck.covers(sub, new String[]{"Mint"}, new String[]{"Burn", "Nope"}));
+        String[] noGenesis = sub.clone();
+        noGenesis[1] = null;
+        expectFail(() -> TypesCheck.covers(noGenesis, new String[]{"Mint"}, new String[]{"Burn"}));
+        String[] wrong = sub.clone();
+        wrong[CsUsdcLib.Cert.C_MINT] = all[CsUsdcLib.Cert.C_BURN];
+        expectFail(() -> TypesCheck.covers(wrong, new String[]{"Mint"}, new String[]{"Burn"}));
+    }
+
+    static void expectFail(Runnable r) {
+        try {
+            r.run();
+        } catch (AssertionError e) {
+            return;
+        }
+        throw new AssertionError("TypesCheck.covers should have failed");
+    }
+
     static void testVectors() {
         Map<String, Object> f = certs();
         Map<String, Object> d = TestJson.obj(f.get("domain"));

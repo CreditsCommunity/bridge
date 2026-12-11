@@ -918,6 +918,8 @@ final class CsUsdcLib {
      * uint256 relay field is at most 2^63-1; a uint256 is 10^-6 units.
      */
     static final class Cert {
+        // Each type string stays on ONE line, followed by its marker comment (type, colon, Name):
+        // tools/assemble.py (TYPE_LINE) nulls the lines of the types a contract does not list.
         static final String[] TYPES = {
             "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)", // type:SignerSet
             "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
@@ -1010,9 +1012,18 @@ final class CsUsdcLib {
             if (t == C_SIGNER_SET) {
                 return new String[]{"uint64 nonce", "bool freezeFounders"};
             }
-            String s = TYPES[t];
+            String s = type(t);
             String[] d = s.substring(s.indexOf('(') + 1, s.length() - 1).split(",");
             return Arrays.copyOfRange(d, 1, d.length);
+        }
+
+        /** TYPES[t]; a type this contract does not carry (nulled by its "types" list) throws `state`. */
+        static String type(int t) {
+            String s = TYPES[t];
+            if (s == null) {
+                throw Err.err("state", "certificate type not accepted");
+            }
+            return s;
         }
 
         static IllegalStateException bad() {
@@ -1111,7 +1122,7 @@ final class CsUsdcLib {
             }
             String[] d = decls(p.type);
             byte[][] w = new byte[d.length + 2][];
-            w[0] = Eip712.text(TYPES[p.type]);
+            w[0] = Eip712.text(type(p.type));
             w[1] = Eip712.b32(p.bridge);
             for (int i = 0; i < d.length; i++) {
                 String kind = d[i].substring(0, d[i].indexOf(' '));
@@ -1356,6 +1367,375 @@ final class CsUsdcLib {
                 throw Err.err("limit", "too many subjects");
             }
             last.put(key, seq);
+        }
+    }
+
+//! module: Budget
+    /**
+     * The lazy-work budget of one call (plan Task 7, B1; §5.11: at most 50 lazy updates per call).
+     * The caller charges it before each change (take) and stops when take answers false, so the
+     * budget is never exceeded. Not stored in state: one per call.
+     */
+    static final class Budget {
+        final int max;
+        int used;
+
+        Budget(int max) {
+            this.max = max;
+        }
+
+        boolean take() {
+            if (used >= max) {
+                return false;
+            }
+            used++;
+            return true;
+        }
+
+        int used() {
+            return used;
+        }
+    }
+
+//! module: Copy
+//! requires: Cert Eip712 Err
+    /**
+     * A contract's copy of the signer set (§5.3, plan Task 7): set 0 from the genesis, then every
+     * SignerSet the vault accepts, in nonce order. The copy counts only its own members (Lag): a
+     * member removed by a newer set still counts until the copy applies that set, a new member only
+     * after. Thresholds are those of the copy's N. Rendered as text only (no Json: Custody, S15).
+     */
+    static final class Copy implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        long nonce;
+        long appliedAt;
+        Members members;
+
+        Members members() {
+            if (members == null) {
+                throw Err.err("state", "no signer set");
+            }
+            return members;
+        }
+
+        int n() {
+            return members().signers.length;
+        }
+
+        int t() {
+            return Cert.threshold(n());
+        }
+
+        int majority() {
+            return Cert.majority(n());
+        }
+
+        int twoThirds() {
+            return Cert.twoThirds(n());
+        }
+
+        int u() {
+            return Cert.unpause(n());
+        }
+
+        /** Set 0 of the genesis (§5.14 step 6), once. */
+        void genesis(Members set0, long now) {
+            if (members != null) {
+                throw Err.err("done", "signer set 0 is held");
+            }
+            members = set0;
+            nonce = 0;
+            appliedAt = now;
+        }
+
+        /**
+         * Applies set nonce + 1 exactly as the vault does (§5.3): the vault's SignerSet message, hashed
+         * in the vault's domain (vaultDomain, from the genesis) through Members.hashStruct, signed by T
+         * of the current members. An older or equal nonce throws `done`, a later one `state`. excluded
+         * is a mask of member indexes of this copy that never count (Custody's slashed keys, M7; 0
+         * elsewhere); a set is never refused for listing an excluded key. chainId is the relay's chain
+         * (the vault's chain id is already in vaultDomain); payload must be the certificate's.
+         */
+        String applySignerSet(long chainId, byte[] vaultDomain, Cert setFields, String payload, String sigs, long now,
+                              long excluded) {
+            Members m = members();
+            if (setFields.type != Cert.C_SIGNER_SET) {
+                throw Err.err("state", "not a signer set");
+            }
+            long next = setFields.u64(0);
+            if (next <= nonce) {
+                throw Err.err("done", "signer set applied");
+            }
+            if (next != nonce + 1) {
+                throw Err.err("state", "signer set nonce ahead");
+            }
+            if (!setFields.payload.equals(payload)) {
+                throw Cert.bad();
+            }
+            byte[] digest = Eip712.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
+            Cert.need(Cert.signers(digest, sigs, m, excluded), t());
+            members = setFields.members;
+            nonce = next;
+            appliedAt = now;
+            return "applied";
+        }
+
+        /** nonce|appliedAt|members (the SignerSet payload form). */
+        String text() {
+            return String.join("|", Long.toString(nonce), Long.toString(appliedAt), members().text());
+        }
+    }
+
+//! module: Genesis
+//! requires: Cert Eip712 Enc Err
+    /**
+     * What a contract keeps of the applied Genesis (§5.14 step 6): the seven keys, the vault, the hash
+     * of set 0, the vault's initial cap and daily cap and the conservative price (10^-6 units), t0, the
+     * versions, and hash = hashStruct(Genesis) (getGenesis, plan Decision 13). Set 0 itself goes to the
+     * copy (Copy.genesis), not here.
+     */
+    static final class GenesisData implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        byte[] bridge;
+        byte[] token;
+        byte[] custody;
+        byte[] exchange;
+        byte[] attest;
+        byte[] tally;
+        byte[] gov;
+        String vault;
+        byte[] initialSetHash;
+        long cap;
+        long dailyCap;
+        long conservativePrice;
+        long t0;
+        String[] versions;
+        byte[] hash;
+    }
+
+    /** The checks every contract makes on a Genesis (§5.14 step 6, N4); the contract adds its own. */
+    static final class Genesis {
+        static final int MAX_VERSIONS = 16;
+        static final int MAX_VERSION_LENGTH = 80;
+
+        private Genesis() {
+        }
+
+        /**
+         * Checks Genesis p (payload `signer:nodeWallet:evmWallet,...|v1,v2,...`, the certificate's) and
+         * returns its data; set 0 is left in p.members for the copy. registryKey is REGISTRY_KEY, or
+         * Registry's own key (N4): empty throws `state` (a broken build). set0Hash is SET0_HASH, or the
+         * hash Registry recorded; empty (Custody) skips that one comparison. Every check must pass:
+         * the payload set hashes (nonce 0, freezeFounders false) to initialSetHash and the versions
+         * (1-16, sorted, distinct, 1-80 characters) to versionsHash (`mismatch`); bridge = registryKey
+         * (`mismatch`); initialSetHash = set0Hash when given (`mismatch`); more than half of set 0
+         * signed, in the certificate domain of chainId (`signature`).
+         */
+        static GenesisData check(long chainId, Cert p, String payload, String sigs, String registryKey, String set0Hash) {
+            if (p.type != Cert.C_GENESIS) {
+                throw Err.err("state", "not a genesis");
+            }
+            if (registryKey.isEmpty()) {
+                throw Err.err("state", "REGISTRY_KEY is empty");
+            }
+            int bar = payload.indexOf('|');
+            if (!p.payload.equals(payload) || bar < 0) {
+                throw Cert.bad();
+            }
+            Members set0 = Members.parse(payload.substring(0, bar));
+            String vs = payload.substring(bar + 1);
+            String[] versions = vs.split(",", -1);
+            boolean ok = versions.length <= MAX_VERSIONS
+                    && java.util.Arrays.equals(p.b32(12), Eip712.text(vs));
+            for (int i = 0; ok && i < versions.length; i++) {
+                int len = versions[i].length();
+                ok = len > 0 && len <= MAX_VERSION_LENGTH && (i == 0 || versions[i].compareTo(versions[i - 1]) > 0);
+            }
+            byte[] h0 = set0.hashStruct(0, false);
+            if (!ok || !java.util.Arrays.equals(h0, p.b32(7))
+                    || !java.util.Arrays.equals(p.bridge, Enc.credits(registryKey))
+                    || !set0Hash.isEmpty() && !set0Hash.equals(Enc.of(h0))) {
+                throw Cert.bad();
+            }
+            Cert.need(Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L), Cert.majority(set0.signers.length));
+            p.members = set0;
+            GenesisData g = new GenesisData();
+            g.bridge = p.bridge.clone();
+            g.token = p.b32(0);
+            g.custody = p.b32(1);
+            g.exchange = p.b32(2);
+            g.attest = p.b32(3);
+            g.tally = p.b32(4);
+            g.gov = p.b32(5);
+            g.vault = p.addr(6);
+            g.initialSetHash = h0;
+            g.cap = p.units(8);
+            g.dailyCap = p.units(9);
+            g.conservativePrice = p.units(10);
+            g.t0 = p.u64(11);
+            g.versions = versions;
+            g.hash = Cert.hashStruct(p);
+            return g;
+        }
+    }
+
+//! module: Decisions
+//! requires: Budget Cert Eip712 Err
+    /**
+     * Gov's decisions in a target (§5.4 "Delays and caps in the target", plan Task 7, N4, N6, L4). A
+     * Decision certificate carries `key|value`, bound by keyHash and valueHash. Per (kind, key) only a
+     * newer seq is accepted; a newer one replaces a pending one (its delay restarts from its own
+     * arrival). The target classifies each decision (Target.risk): RISK_LOWER and RISK_NOW apply at
+     * once, RISK_RAISE 7 days after arrival, -1 refuses it (`state`, L4). The block (kind 9) is
+     * always RISK_NOW. While the target is paused only risk-lowering decisions, the block (N6) and
+     * the conflict resolution (kind 11) apply; the others wait, at most MAX_PENDING of them
+     * (`limit`), and runDue applies them once due and unpaused, charged to the lazy budget.
+     */
+    static final class Decisions implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int RISK_LOWER = 0, RISK_RAISE = 1, RISK_NOW = 2;
+        static final int K_BLOCK = 9, K_CONFLICT = 11;
+        static final long DELAY_MS = 7L * 86_400_000L;
+        static final int MAX_PENDING = 16;
+        /** Bound of the (kind, key) seq table; the subject executed earliest is evicted beyond it. */
+        static final int MAX_SUBJECTS = 64;
+
+        /** What a target supplies (N4): its risk class of a decision, its threshold for N members, the change. */
+        interface Target {
+            /** RISK_LOWER, RISK_RAISE or RISK_NOW; -1 for a key the target does not hold. May throw to refuse (cap). */
+            int risk(int kind, String key, String value);
+
+            /** The signers needed among n members (the kind's majority or ceil(2N/3)). */
+            int threshold(int kind, String key, int n);
+
+            /** Applies the decision (re-checking the target's hard caps; a failed check skips it, never throws). */
+            void apply(int kind, String key, String value, long executedAt, long now);
+        }
+
+        /** A decision waiting for its time or for the unpause. */
+        static final class Pending implements java.io.Serializable {
+            private static final long serialVersionUID = 1L;
+            int kind;
+            int risk;
+            String key;
+            String value;
+            long proposalId;
+            long seq;
+            long executedAt;
+            long due;
+        }
+
+        /** Pending decisions, in arrival order. */
+        final java.util.ArrayList<Pending> pending = new java.util.ArrayList<>();
+        /** "kind:key" -> {last accepted seq, its executedAt}. */
+        final java.util.TreeMap<String, long[]> seqs = new java.util.TreeMap<>();
+        /** The executedAt of the latest evicted subject: an unknown subject executed by then is done. */
+        long floor = -1;
+
+        static boolean allowedPaused(int kind, int risk) {
+            return risk == RISK_LOWER || kind == K_BLOCK || kind == K_CONFLICT;
+        }
+
+        private int find(int kind, String key) {
+            for (int i = 0; i < pending.size(); i++) {
+                Pending p = pending.get(i);
+                if (p.kind == kind && p.key.equals(key)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        /**
+         * Receives Decision d (payload `key|value`, the certificate's), counted by the caller against
+         * its n members as the mask signed; answers `applied` or `pending <ms>` (the time it becomes
+         * due). Throws `mismatch` (payload), `signature` (below Target.threshold), `done` (seq not
+         * newer for its (kind, key)), `state` (not held, L4) or `limit` (MAX_PENDING), before any change.
+         */
+        String receive(Cert d, String payload, long signed, int n, long now, boolean paused, Target t) {
+            if (d.type != Cert.C_DECISION) {
+                throw Err.err("state", "not a decision");
+            }
+            int bar = payload.indexOf('|');
+            if (!d.payload.equals(payload) || bar < 0) {
+                throw Cert.bad();
+            }
+            String key = payload.substring(0, bar);
+            String value = payload.substring(bar + 1);
+            if (!java.util.Arrays.equals(d.b32(3), Eip712.text(key)) || !java.util.Arrays.equals(d.b32(4), Eip712.text(value))) {
+                throw Cert.bad();
+            }
+            int kind = d.u8(1);
+            long seq = d.u64(2);
+            long executedAt = d.u64(5);
+            Cert.need(signed, t.threshold(kind, key, n));
+            String sk = String.join(":", Integer.toString(kind), key);
+            long[] last = seqs.get(sk);
+            if (last != null ? seq <= last[0] : executedAt <= floor) {
+                throw Err.err("done", "decision seq not newer");
+            }
+            int risk = kind == K_BLOCK ? RISK_NOW : t.risk(kind, key, value);
+            if (risk < RISK_LOWER || risk > RISK_NOW) {
+                throw Err.err("state", "decision key not held");
+            }
+            int i = find(kind, key);
+            boolean now0 = risk != RISK_RAISE && (!paused || allowedPaused(kind, risk));
+            if (!now0 && i < 0 && pending.size() >= MAX_PENDING) {
+                throw Err.err("limit", "too many pending decisions");
+            }
+            if (last == null && seqs.size() >= MAX_SUBJECTS) {
+                String oldest = null;
+                long min = Long.MAX_VALUE;
+                for (java.util.Map.Entry<String, long[]> e : seqs.entrySet()) {
+                    if (e.getValue()[1] < min) {
+                        min = e.getValue()[1];
+                        oldest = e.getKey();
+                    }
+                }
+                seqs.remove(oldest);
+                floor = Math.max(floor, min);
+            }
+            seqs.put(sk, new long[]{seq, executedAt});
+            if (i >= 0) {
+                pending.remove(i);
+            }
+            if (now0) {
+                t.apply(kind, key, value, executedAt, now);
+                return "applied";
+            }
+            Pending p = new Pending();
+            p.kind = kind;
+            p.risk = risk;
+            p.key = key;
+            p.value = value;
+            p.proposalId = d.u64(0);
+            p.seq = seq;
+            p.executedAt = executedAt;
+            p.due = risk == RISK_RAISE ? now + DELAY_MS : now;
+            pending.add(p);
+            return "pending ".concat(Long.toString(p.due));
+        }
+
+        /**
+         * Applies the pending decisions that are due (and, while paused, allowed), in arrival order,
+         * each charged to b before its change; stops when b is spent. Returns how many it applied.
+         */
+        int runDue(long now, boolean paused, Target t, Budget b) {
+            int done = 0;
+            for (int i = 0; i < pending.size(); ) {
+                Pending p = pending.get(i);
+                if (p.due > now || paused && !allowedPaused(p.kind, p.risk)) {
+                    i++;
+                    continue;
+                }
+                if (!b.take()) {
+                    break;
+                }
+                pending.remove(i);
+                t.apply(p.kind, p.key, p.value, p.executedAt, now);
+                done++;
+            }
+            return done;
         }
     }
 }

@@ -22,10 +22,11 @@ and checked against its sha256; never a system javac. tests/stubs is compiled on
 tests/stubs-classes (again when the stubs or the JDK change).
 
 Deploy size. tools/deploy_tx.py builds the real deploy transaction (pointer source, classes sorted by
-name) and gives its two sizes; "deploy" is the larger. It needs the Thrift IDL of a
-CreditsCommunity/node checkout ($CREDITS_NODE, or node/ at the repository root).
+name) and gives its two sizes; "deploy" is the stream size, the node's to_byte_stream(), which is what
+the node limits (102,400 B). It needs the Thrift IDL of a CreditsCommunity/node checkout
+($CREDITS_NODE, or node/ at the repository root).
 
---report prints the sizes against the 70,000 B byte-code target and the 76,800 B gate (Decision 19).
+--report prints the sizes against the 90,000 B byte-code target and the 100,352 B gate (Decision 19).
 --gate BYTES exits 1 when "deploy" is above BYTES (the outputs are still written).
 --deploy builds for a real deploy: it needs --commit (40 hex) naming a commit whose
 gen/NAME.java is the one built, and it refuses a test-only contract (manifest "test": true) and an
@@ -55,8 +56,8 @@ import assemble  # noqa: E402
 import deploy_tx  # noqa: E402
 import variants  # noqa: E402
 
-BYTECODE_TARGET = 70_000      # design target per contract (-g:none), Decision 19
-DEPLOY_GATE = 76_800          # CI gate on the serialized deploy transaction
+BYTECODE_TARGET = 90_000      # design target per contract (-g:none), Decision 19 (owner, 2026-12-11)
+DEPLOY_GATE = 100_352         # CI gate (98 KiB) on deploy_stream, the node's to_byte_stream() (limit 102,400)
 NETWORKS = {
     "polygon": {"EVM_CHAIN_ID": "137", "USDC_TOKEN": "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"},
 }
@@ -323,7 +324,7 @@ def build(name, consts=None, out=None, network=None, deploy=False, commit=None, 
     tx = deploy_tx.deploy_transaction(name, classes, pointer, token_standard(text, name), DEPLOYER, INNER_ID)
     s = deploy_tx.sizes(tx)
     report = {"bytecode": sum(len(b) for _, b in classes), "classes": len(classes), "deploy_api": s["api"],
-              "deploy_stream": s["stream"], "deploy": max(s["api"], s["stream"]), "sha256_java": sha_java,
+              "deploy_stream": s["stream"], "deploy": s["stream"], "sha256_java": sha_java,
               "sha256_classes": sha256_classes(classes)}
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report

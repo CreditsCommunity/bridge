@@ -117,8 +117,9 @@ applied), `classes/*.class`, `pointer.txt` and `report.json` (`bytecode`, `class
   - `api`: the Thrift-binary `api.Transaction`, about 78 B more. The API limits each Thrift string to
     102,400 B, not the whole message, so `api` is only a conservative bound.
 
-  `deploy` is the larger of the two. `--report` prints them against the 70,000 B byte-code target and the
-  76,800 B gate; `--gate BYTES` exits 1 above `BYTES`.
+  `deploy` is the `stream` size, what the node limits (Decision 19, owner 2026-12-11; until Task 7 it was the
+  larger of the two). `--report` prints the sizes against the 90,000 B byte-code target and the 100,352 B
+  (98 KiB) gate; `--gate BYTES` exits 1 when `stream` is above `BYTES`.
 - **`sha256_classes`** is the sha256, over the classes sorted by name, of name, a zero byte, the 8-byte
   big-endian length and the bytes; CI compares it between two runner images.
 
@@ -136,6 +137,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcLib` (test) | 6 | 41,755 | 18 | 43,389 (43,389 / 43,311) |
 | `CsUsdcLib` (test) | 6b | 36,825 | 15 | 38,366 (38,366 / 38,288) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 6b | 7,133 | 5 | 8,137 (8,137 / 8,059) |
+| `CsUsdcLib` (test) | 7 | 48,702 | 22 | 50,410 (50,488 / 50,410) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`) | 7 | 7,133 | 5 | 8,059 (8,137 / 8,059) |
 
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -146,6 +149,13 @@ its core and `Claims`, for Custody only (L2); `Parsed` folded into `Cert` and `E
 member indexes (L4); fixed error details without string concatenation (L5); a per-contract certificate type
 subset (L3, below). The lib aggregate went from 41,755 to 36,825 B (`Cert` 8,671, `Members` 2,267, `Seqs` 1,186,
 `Done` 1,044). `CsUsdcProbe` grew by 1,559 B because `Enc` replaces the smaller `Hex`.
+
+Task 7 added `lib/Budget` 396, `lib/Copy` 2,303, `lib/Genesis` 3,378 (`Genesis` 2,757, `GenesisData` 621) and
+`lib/Decisions` 5,409 (`Decisions` 4,538, `Pending` 509, `Target` 362): +11,877 B with the longer InnerClasses
+table. From Task 7 `deploy` is the `stream` size (the gate's measure), so `CsUsdcProbe`'s `deploy` reads 78 B
+less with the same classes. `Genesis` is a module of its own so that Registry, which has no copy, does not carry
+`Copy`; `Budget` goes to every contract (Task 8 `Core`), `Decisions` to the six targets of Gov's decisions,
+`Copy` to the six copies.
 
 ### Minimal manifests (Task 6b, L1)
 
@@ -189,8 +199,9 @@ runs 48779517950 and 48784317583:
   not limit the Thrift message as a whole; the API's limit is per Thrift string (the largest class here is
   96,093 B). `stream` is exactly `csdb::Transaction::to_byte_stream()`, which the API's validator checks
   (`csnode/src/itervalidator.cpp:530`) before anything is sent.
-- `deploy` (the gate's measure) stays the larger of `stream` and `api`: 78 B of margin.
-- At the 76,800 B gate a deploy has 25,600 B of headroom below the node's limit. A deploy of about
+- Since Task 7 the gate measures `stream` alone (`deploy` = `stream`), the size the node checks; `api` is
+  reported for reference only.
+- At the 100,352 B gate a deploy has 2,048 B of headroom below the node's limit. A deploy of about
   100 KiB costs about 72 CS (`csnode/src/fee.cpp`, the 100–256 KiB level).
 - `verify_deploy.py` matched A: its 5 classes equal `SmartContractGet`'s, the stored `sourceCode` is the
   pointer source, and the address is `blake2s(deployer ‖ innerID ‖ byte code)` with the classes sorted by
@@ -244,7 +255,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `assemble` | `assemble.py --check` and `test_assemble.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
 | `unit` | `unit.sh` per group (matrix; `lib` for now) |
-| `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract above 76,800 B fails, byte code above 70,000 B is flagged; table in the job summary |
+| `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
 | `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py`. The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; no rows yet: "0 rows, skipped") |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |

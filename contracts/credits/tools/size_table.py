@@ -6,8 +6,8 @@
 Each contract is built with tools/build.py at its largest constants: the Polygon network
 (EVM_CHAIN_ID, USDC_TOKEN), a 44-character REGISTRY_KEY and a 66-character SET0_HASH where it
 declares them; the pointer names git HEAD. A contract that is not test-only (manifest "test") fails
-the run above the 76,800 B gate; byte code above 70,000 B is flagged (Decision 19), not failed.
-Test-only contracts are measured and listed, never gated.
+the run above the 100,352 B gate on the stream size; byte code above 90,000 B is flagged (Decision
+19), not failed. Test-only contracts are measured and listed, never gated.
 
 --summary appends a Markdown table (the job summary); --hashes writes one line per contract,
 "NAME sha256_classes", in manifest order (the reproducible job compares two runner images).
@@ -54,19 +54,22 @@ def main(argv):
             failed = True
         verdict = []
         if over_target:
-            verdict.append("byte code ABOVE 70,000 (Decision 19)")
+            verdict.append(f"byte code ABOVE {build.BYTECODE_TARGET:,} (Decision 19)")
         if over_gate:
-            verdict.append("deploy ABOVE 76,800" + (" (test only, not gated)" if test else ": FAIL"))
-        rows.append(f"| {name}{' (test)' if test else ''} | {r['bytecode']:,} | {r['bytecode'] / 70_000:.1%} | "
+            verdict.append(f"deploy ABOVE {build.DEPLOY_GATE:,}" + (" (test only, not gated)" if test else ": FAIL"))
+        rows.append(f"| {name}{' (test)' if test else ''} | {r['bytecode']:,} | "
+                    f"{r['bytecode'] / build.BYTECODE_TARGET:.1%} | "
                     f"{r['deploy']:,} ({r['deploy_api']:,} / {r['deploy_stream']:,}) | "
                     f"{r['deploy'] / build.DEPLOY_GATE:.1%} | {'; '.join(verdict) or 'ok'} |")
     if a.summary:
         with open(a.summary, "a") as f:
             f.write("### Deploy size\n\n"
-                    "| Contract | Byte code (B) | of 70,000 | Deploy (B; api / stream) | of 76,800 | Verdict |\n"
+                    f"| Contract | Byte code (B) | of {build.BYTECODE_TARGET:,} | Deploy (B; api / stream) | "
+                    f"of {build.DEPLOY_GATE:,} | Verdict |\n"
                     "|---|---:|---:|---:|---:|---|\n" + "\n".join(rows) + "\n\n"
-                    "Byte code with `-g:none`; deploy = the larger of the Thrift `api.Transaction` and the node's "
-                    "byte stream, with the pointer source. Test-only contracts are not gated.\n")
+                    "Byte code with `-g:none`; deploy = the node's byte stream (`to_byte_stream`, what the node "
+                    "limits), with the pointer source; the Thrift `api.Transaction` size is shown for reference. "
+                    "Test-only contracts are not gated.\n")
     if a.hashes:
         pathlib.Path(a.hashes).write_text("".join(line + "\n" for line in hashes))
     return 1 if failed else 0

@@ -20,6 +20,7 @@ import pytest
 CREDITS = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(CREDITS / "tools"))
 
+import build  # noqa: E402
 import deploy_tx  # noqa: E402
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -160,15 +161,32 @@ def test_deploy_refuses_placeholders(tmp_path):
     assert m and m["commit"] == head and "--deploy" in m["command"]
 
 
-def test_gate_fails_above_76800(tmp_path):
+def test_gate_constants():
+    """Decision 19 after Task 6b (owner, 2026-12-11): byte-code target 90,000 B, deploy gate 100,352 B (98 KiB)."""
+    assert build.BYTECODE_TARGET == 90_000
+    assert build.DEPLOY_GATE == 100_352
+
+
+def test_gate_fails_above_100352(tmp_path):
+    """The gate is on the node's to_byte_stream (deploy_stream): above 100,352 B fails, at the gate passes."""
     out = str(tmp_path / "out")
-    r = run_build(CREDITS, "CsUsdcProbe", "--const", "PROBE_PAD=90000", "--gate", "76800", "--out", out)
+    r = run_build(CREDITS, "CsUsdcProbe", "--const", "PROBE_PAD=100000", "--gate", "100352", "--out", out)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "76800" in r.stdout + r.stderr
-    assert report(tmp_path / "out", "CsUsdcProbe")["deploy"] > 76800
-    r = run_build(CREDITS, "CsUsdcProbe", "--const", "PROBE_PAD=1000", "--gate", "76800", "--report", "--out", out)
+    assert "100352" in r.stdout + r.stderr
+    rep = report(tmp_path / "out", "CsUsdcProbe")
+    assert rep["deploy"] == rep["deploy_stream"] > 100352
+    r = run_build(CREDITS, "CsUsdcProbe", "--const", "PROBE_PAD=1000", "--gate", "100352", "--report", "--out", out)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert report(tmp_path / "out", "CsUsdcProbe")["deploy"] <= 76800
+    assert "gate 100352" in r.stdout and "target 90000" in r.stdout
+    rep = report(tmp_path / "out", "CsUsdcProbe")
+    assert rep["deploy"] <= 100352
+    # exactly at the gate passes, one byte below it fails; the api size is not what is gated
+    at = rep["deploy_stream"]
+    assert rep["deploy_api"] > at
+    r = run_build(CREDITS, "CsUsdcProbe", "--const", "PROBE_PAD=1000", "--gate", str(at), "--out", out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = run_build(CREDITS, "CsUsdcProbe", "--const", "PROBE_PAD=1000", "--gate", str(at - 1), "--out", out)
+    assert r.returncode == 1, r.stdout + r.stderr
 
 
 def test_sizes_consistent(tmp_path):
@@ -186,7 +204,7 @@ def test_sizes_consistent(tmp_path):
         # timeCreation, balance, type and the Thrift field headers)
         assert rep["deploy_stream"] < rep["deploy_api"]
         assert rep["deploy_api"] > rep["bytecode"] and rep["deploy_stream"] > rep["bytecode"]
-        assert rep["deploy"] == max(rep["deploy_api"], rep["deploy_stream"])
+        assert rep["deploy"] == rep["deploy_stream"]     # the gate is on to_byte_stream (Decision 19)
         if pad == "20000":
             assert rep["bytecode"] > 20000
     # the PROBE_PAD class grows the byte code by the pad plus about 3 % (one field per 1,000 characters)
@@ -212,7 +230,7 @@ def test_size_table(tmp_path):
         name, sha = line.split()
         assert sha == report(tmp_path / "out", name)["sha256_classes"]
     table = summary.read_text()
-    assert "| CsUsdcProbe (test) |" in table and "76,800" in table and "70,000" in table
+    assert "| CsUsdcProbe (test) |" in table and "100,352" in table and "90,000" in table
     pointer = (tmp_path / "out" / "CsUsdcProbe" / "pointer.txt").read_text()
     assert f"USDC_TOKEN={USDC}" in pointer
 
@@ -269,14 +287,14 @@ def test_pointer_command_reproduces_the_bytes(tmp_path):
 
 
 def test_size_table_gate_fails(tmp_path):
-    """m3: a gated (non-test) contract above 76,800 B makes size_table.py exit 1 with a FAIL row."""
+    """m3: a gated (non-test) contract above 100,352 B makes size_table.py exit 1 with a FAIL row."""
     root = tree(tmp_path / "repo")
     m = json.loads((root / "manifest.json").read_text())
     m["contracts"]["CsUsdcProbe"]["test"] = False
-    m["consts"]["PROBE_PAD"]["default"] = "90000L"
+    m["consts"]["PROBE_PAD"]["default"] = "100000L"
     (root / "manifest.json").write_text(json.dumps(m, indent=2) + "\n")
     outer = root / "src" / "lib" / "ProbeOuter.java"
-    outer.write_text(outer.read_text().replace("PROBE_PAD = 0L;", "PROBE_PAD = 90000L;"))
+    outer.write_text(outer.read_text().replace("PROBE_PAD = 0L;", "PROBE_PAD = 100000L;"))
     r = subprocess.run([sys.executable, str(root / "tools" / "assemble.py")], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     summary = tmp_path / "summary.md"
@@ -284,6 +302,6 @@ def test_size_table_gate_fails(tmp_path):
                         "--summary", str(summary)], capture_output=True, text=True)
     assert r.returncode == 1, r.stdout + r.stderr
     row = next(line for line in summary.read_text().splitlines() if line.startswith("| CsUsdcProbe |"))
-    assert "FAIL" in row and "ABOVE 76,800" in row
+    assert "FAIL" in row and "ABOVE 100,352" in row
     lib = next(line for line in summary.read_text().splitlines() if line.startswith("| CsUsdcLib (test) |"))
     assert "FAIL" not in lib

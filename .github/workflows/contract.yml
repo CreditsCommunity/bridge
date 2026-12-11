@@ -2,9 +2,9 @@ name: Credits contract
 
 # The seven Credits contracts (contracts/credits): gen/ regenerated and compared with the committed
 # files (assemble), the Java unit tests per group (unit), every contract built with tools/build.py and
-# its deploy transaction gated at 76,800 B (size), the build compared across two runner images
-# (reproducible), and the scenario tests per group on the deployable bytes on both executors, traces
-# compared (harness). See contracts/credits/README.md.
+# its deploy transaction gated at 100,352 B on the node's byte stream (size), the build compared
+# across two runner images (reproducible), and the scenario tests per group on the deployable bytes
+# on both executors, traces compared (harness). See contracts/credits/README.md.
 #
 # The frozen single-contract CsUsdcBridge (contracts/credits/legacy/) runs only on a dispatch with
 # legacy: true: its unit tests (legacy), its harness on both executors (legacy-harness), its bounds
@@ -114,7 +114,7 @@ jobs:
         run: contracts/credits/tests/unit.sh ${{ matrix.group }}
 
   size:
-    name: Deploy size (gate 76,800 B, byte code against 70,000 B)
+    name: Deploy size (gate 100,352 B, byte code against 90,000 B)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -147,7 +147,7 @@ jobs:
 
       # every contract of manifest.json at its largest constants (Polygon network, a 44-character
       # REGISTRY_KEY, a 66-character SET0_HASH), the pointer naming this commit; a non-test contract
-      # above 76,800 B fails the job, byte code above 70,000 B is flagged (Decision 19)
+      # above 100,352 B (to_byte_stream) fails the job, byte code above 90,000 B is flagged (Decision 19)
       - name: Build, measure and gate every contract
         run: python3 contracts/credits/tools/size_table.py --out size --summary "$GITHUB_STEP_SUMMARY"
 

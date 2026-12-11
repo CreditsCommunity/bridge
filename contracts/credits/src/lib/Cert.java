@@ -10,6 +10,8 @@
      * uint256 relay field is at most 2^63-1; a uint256 is 10^-6 units.
      */
     static final class Cert {
+        // Each type string stays on ONE line, followed by its marker comment (type, colon, Name):
+        // tools/assemble.py (TYPE_LINE) nulls the lines of the types a contract does not list.
         static final String[] TYPES = {
             "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)", // type:SignerSet
             "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
@@ -102,9 +104,18 @@
             if (t == C_SIGNER_SET) {
                 return new String[]{"uint64 nonce", "bool freezeFounders"};
             }
-            String s = TYPES[t];
+            String s = type(t);
             String[] d = s.substring(s.indexOf('(') + 1, s.length() - 1).split(",");
             return Arrays.copyOfRange(d, 1, d.length);
+        }
+
+        /** TYPES[t]; a type this contract does not carry (nulled by its "types" list) throws `state`. */
+        static String type(int t) {
+            String s = TYPES[t];
+            if (s == null) {
+                throw Err.err("state", "certificate type not accepted");
+            }
+            return s;
         }
 
         static IllegalStateException bad() {
@@ -203,7 +214,7 @@
             }
             String[] d = decls(p.type);
             byte[][] w = new byte[d.length + 2][];
-            w[0] = Eip712.text(TYPES[p.type]);
+            w[0] = Eip712.text(type(p.type));
             w[1] = Eip712.b32(p.bridge);
             for (int i = 0; i < d.length; i++) {
                 String kind = d[i].substring(0, d[i].indexOf(' '));

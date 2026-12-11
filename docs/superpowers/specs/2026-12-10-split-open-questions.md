@@ -32,3 +32,5 @@ All eight defaults accepted: Q1 asks only in version 1 (bids later in their own 
 | # | Question | Recommended default | Why |
 |---|---|---|---|
 | Q9 | After a false Exchange credit, the makers' debits become shortfalls in Token that no real csUSDC should cover, and a full table (256) stops the debit channel. Add a `Decision` kind `voidShortfall` that drops named shortfall ids? It would pass by two thirds of the members, apply in Token 7 days after arrival, and could only remove entries of Token's shortfall table: no csUSDC moves, and no balance, burn request, withdrawal record or credit is touched. | Yes, with exactly those limits | It confirms a loss the false credit already caused to the makers who sold into it, bounded by the credit caps, and lets the channel resume. Token stays paused meanwhile (I23 broken), so no new user money fills the hole. Without it the debit channel can stop for good after one false credit (re-review N3, spec §3.3 item 28). |
+
+Q9 (owner, 2026-12-11): accepted — `voidShortfall` at two thirds, applied in Token 7 days after arrival, only named entries of the shortfall table.

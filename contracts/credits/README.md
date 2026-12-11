@@ -164,6 +164,10 @@ runs 48779517950 and 48784317583:
 - `verify_deploy.py` matched A: its 5 classes equal `SmartContractGet`'s, the stored `sourceCode` is the
   pointer source, and the address is `blake2s(deployer ‖ innerID ‖ byte code)` with the classes sorted by
   class name.
+- Both runs gave the same sizes, verdicts and fees. No 1518 constants race occurred, so no deploy was re-run.
+- `SmartContractGet` of an address that was never created makes the API drop the connection
+  (`TTransportException`, "TSocket read 0 bytes") rather than answer a status. The probe therefore
+  checks a refused deploy by the deployer's inner id, which did not advance.
 
 ```sh
 python3 contracts/credits/tools/verify_deploy.py --api HOST:PORT --address B58 --deployer B58 \

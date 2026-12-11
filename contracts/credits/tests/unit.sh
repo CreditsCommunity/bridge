@@ -1,14 +1,37 @@
 #!/usr/bin/env bash
-# Compile the contract against the API stubs with the unit tests, then run them.
-# Usage: unit.sh [Class[.method] ...]   (no argument: every unit/*Test.java)
+# Compile one group's generated contract against the API stubs with its unit tests, then run them.
+# Usage: unit.sh lib|token|custody|exchange|registry|attest|tally|gov [Class[.method] ...]
+#   (no Class: every unit/<group>/*Test.java). lib tests the aggregate gen/CsUsdcLib.java.
+# Compiles tests/stubs, gen/<Contract>.java, unit/common/*.java and unit/<group>/*.java.
 set -euo pipefail
 cd "$(dirname "$0")"
-OUT=${TMPDIR:-/tmp}/csusdc-unit
+usage() {
+  echo "usage: unit.sh lib|token|custody|exchange|registry|attest|tally|gov [Class[.method] ...]" >&2
+  exit 2
+}
+[ "$#" -ge 1 ] || usage
+group=$1
+shift
+case "$group" in
+  lib) gen=CsUsdcLib ;;
+  token) gen=CsUsdcToken ;;
+  custody) gen=CsUsdcCustody ;;
+  exchange) gen=CsUsdcExchange ;;
+  registry) gen=CsUsdcRegistry ;;
+  attest) gen=CsUsdcAttest ;;
+  tally) gen=CsUsdcTally ;;
+  gov) gen=CsUsdcGov ;;
+  *) usage ;;
+esac
+[ -f "../gen/$gen.java" ] || { echo "unit.sh: ../gen/$gen.java missing (run tools/assemble.py)" >&2; exit 1; }
+[ -d "unit/$group" ] || { echo "unit.sh: no tests in unit/$group" >&2; exit 1; }
+OUT=${TMPDIR:-/tmp}/csusdc-unit-$group
 rm -rf "$OUT"
 mkdir -p "$OUT"
 mapfile -t stubs < <(find stubs -name '*.java' | sort)
-javac --release 11 -Xlint:-options -d "$OUT" "${stubs[@]}" ../CsUsdcBridge.java unit/*.java
+javac --release 11 -encoding UTF-8 -Xlint:-options -d "$OUT" "${stubs[@]}" "../gen/$gen.java" \
+  unit/common/*.java "unit/$group"/*.java
 if [ "$#" -eq 0 ]; then
-  set -- $(cd unit && ls *Test.java | sed 's/\.java$//')
+  set -- $(cd "unit/$group" && ls *Test.java | sed 's/\.java$//')
 fi
 exec java -cp "$OUT" UnitTests "$@"

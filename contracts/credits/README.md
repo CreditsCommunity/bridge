@@ -17,6 +17,8 @@ The single-contract `CsUsdcBridge` of spec revision 8 is frozen, unchanged, in [
 | `tools/assemble.py` | Writes `gen/` from `manifest.json` and `src/`; `--check` compares |
 | `tools/build.py`, `tools/deploy_tx.py`, `tools/jdk.lock` | The deploy build: pinned JDK, constants applied, class files, pointer source, deploy transaction and its size |
 | `tools/size_table.py` | Builds and measures every contract (CI `size` and `reproducible`) |
+| `tools/verify_deploy.py` | Checks a deployed contract against the rebuild of `gen/NAME.java` at its commit |
+| `tests/network/deploy_probe_net.py` | The size calibration on the private network (CI `deploy-probe`) |
 | `tests/unit.sh`, `tests/unit/common/`, `tests/unit/<group>/` | Java unit tests per group (zero-dependency runner) |
 | `tests/stubs/` | Compile-only stubs of the executor API (`v3.SmartContract`, `v1` token interfaces, `@Getter`), built into `tests/stubs-classes` |
 | `tests/test_assemble.py`, `tests/test_build.py` | Tests of the assembler and of the build |
@@ -134,6 +136,44 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 
+## Deploy (private network, Task 3)
+
+The CI job `deploy-probe` (dispatch with `deploy_probe: true`) runs
+`tests/network/deploy_probe_net.py` on the private network of CreditsCommunity/node (`ci/testnet/run.sh`,
+5 nodes, the official 1518 executor on the even ones). It deploys `CsUsdcProbe` from the bytes of
+`build.py`, with its one-line pointer source, from the wallet of n5 through n1. After each landed deploy it
+checks the state on every node and calls a getter on every node; a node that differs on an even node is the
+1518 constants race (N14) and the deploy is re-run. It then runs `verify_deploy.py` on the first deploy.
+
+**The node limits `stream` to 102,400 B, and only `stream`** (§13.2 item 14). Measured on 2026-12-11, CI
+runs 48779517950 and 48784317583:
+
+| Deploy | `PROBE_PAD` | Byte code | `stream` | `api` | Verdict | Fee paid |
+|---|---:|---:|---:|---:|---|---:|
+| A (gate about 75,000) | 66,509 | 73,988 | 74,922 | 75,000 | landed on 5 nodes, equal state, callable | 14.30 CS |
+| B (`stream` = limit) | 93,231 | 101,466 | 102,400 | 102,478 | landed on 5 nodes, equal state, callable | 71.64 CS |
+| C (`stream` = limit + 1) | 93,232 | 101,467 | 102,401 | 102,479 | refused by the API: "Transaction is too large." | — |
+
+- B and C differ by one byte of byte code. B lands although its `api` is above 102,400 B, so the node does
+  not limit the Thrift message as a whole; the API's limit is per Thrift string (the largest class here is
+  96,093 B). `stream` is exactly `csdb::Transaction::to_byte_stream()`, which the API's validator checks
+  (`csnode/src/itervalidator.cpp:530`) before anything is sent.
+- `deploy` (the gate's measure) stays the larger of `stream` and `api`: 78 B of margin.
+- At the 76,800 B gate a deploy has 25,600 B of headroom below the node's limit. A deploy of about
+  100 KiB costs about 72 CS (`csnode/src/fee.cpp`, the 100–256 KiB level).
+- `verify_deploy.py` matched A: its 5 classes equal `SmartContractGet`'s, the stored `sourceCode` is the
+  pointer source, and the address is `blake2s(deployer ‖ innerID ‖ byte code)` with the classes sorted by
+  class name.
+
+```sh
+python3 contracts/credits/tools/verify_deploy.py --api HOST:PORT --address B58 --deployer B58 \
+    --inner-id N --commit SHA NAME [--const K=V ...]
+```
+
+It rebuilds `gen/NAME.java` at the commit with the constants (the pinned JDK) and exits 0 when every class
+equals the node's `byteCodeObjects`, the stored `sourceCode` equals the pointer source, and the address
+derives from the deployer, the inner id and the byte code sorted by class name.
+
 ## Harness on the deployable bytes
 
 ```sh
@@ -171,6 +211,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract above 76,800 B fails, byte code above 70,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
 | `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py` |
+| `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |
 | `legacy-network` | Dispatch with `legacy: true` and `network: true`; blocked (above the 100 KiB deploy limit) |
 

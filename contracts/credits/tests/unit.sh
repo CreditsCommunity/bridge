@@ -25,13 +25,12 @@ case "$group" in
 esac
 [ -f "../gen/$gen.java" ] || { echo "unit.sh: ../gen/$gen.java missing (run tools/assemble.py)" >&2; exit 1; }
 [ -d "unit/$group" ] || { echo "unit.sh: no tests in unit/$group" >&2; exit 1; }
-OUT=${TMPDIR:-/tmp}/csusdc-unit-$group
-rm -rf "$OUT"
-mkdir -p "$OUT"
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/csusdc-unit-$group.XXXXXX")
+trap 'rm -rf "$OUT"' EXIT
 mapfile -t stubs < <(find stubs -name '*.java' | sort)
 javac --release 11 -encoding UTF-8 -Xlint:-options -d "$OUT" "${stubs[@]}" "../gen/$gen.java" \
   unit/common/*.java "unit/$group"/*.java
 if [ "$#" -eq 0 ]; then
   set -- $(cd "unit/$group" && ls *Test.java | sed 's/\.java$//')
 fi
-exec java -cp "$OUT" UnitTests "$@"
+java -cp "$OUT" UnitTests "$@"

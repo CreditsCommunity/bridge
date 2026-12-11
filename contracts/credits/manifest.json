@@ -3,7 +3,8 @@
     "EVM_CHAIN_ID": {"type": "long", "default": "137L"},
     "REGISTRY_KEY": {"type": "String", "default": "\"\""},
     "SET0_HASH": {"type": "String", "default": "\"\""},
-    "USDC_TOKEN": {"type": "String", "default": "\"\""}
+    "USDC_TOKEN": {"type": "String", "default": "\"\""},
+    "PROBE_PAD": {"type": "long", "default": "0L"}
   },
   "contracts": {
     "CsUsdcLib": {
@@ -12,6 +13,13 @@
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
       "modules": ["Err", "Amt", "Hex", "Base58", "Addr", "Recs", "Keccak", "Secp", "Eip712", "Json", "Merkle"],
       "forbid": []
+    },
+    "CsUsdcProbe": {
+      "outer": "src/lib/ProbeOuter.java",
+      "test": true,
+      "consts": ["EVM_CHAIN_ID", "USDC_TOKEN", "PROBE_PAD"],
+      "modules": ["Err", "Hex", "Keccak"],
+      "forbid": ["Json"]
     }
   }
 }

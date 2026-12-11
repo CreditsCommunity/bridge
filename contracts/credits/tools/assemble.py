@@ -13,9 +13,14 @@ with a header at the top of the file:
 manifest.json holds the constant table ("consts": NAME -> type and default) and, per contract,
 "outer" (a file under src/ with exactly one line "    //@MODULES"), "consts" (the constants it
 declares), "modules" (in order), "forbid" (modules it must not include, directly or through
-"requires") and optionally "test" (true for test-only aggregates). The outer file declares each of
-its constants on one line, `static final <type> <NAME> = <default>;`, and no other constant of
-the table.
+"requires") and optionally "test": true marks a test-only contract (the aggregate CsUsdcLib, the
+probe CsUsdcProbe), which tools/build.py builds and measures but refuses to build for a deploy
+(--deploy). The outer file declares each of its constants on one line,
+`static final <type> <NAME> = <default>;`, and no other constant of the table.
+
+Every .java file under src/ is exactly one level deep (src/<dir>/<Name>.java), and "outer" must
+resolve to such a file. The outer file and the generated file each have exactly one top-level type
+at column 0, the contract's class: module code stays nested at 4-space indent.
 
 gen/<Contract>.java is the banner line, then the outer file with the marker line replaced by every
 listed module's file, verbatim, in manifest order, separated by one empty line. Files are UTF-8
@@ -42,6 +47,9 @@ CONST = re.compile(r"[A-Z][A-Z0-9_]*")
 TYPES = ("long", "String")
 CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test"}
 REQUIRED_KEYS = {"outer", "consts", "modules", "forbid"}
+# a top-level type declaration: at column 0 (module code is indented by 4)
+TOP_LEVEL = re.compile(r"^(?:(?:public|final|abstract|strictfp)\s+)*(?:class|interface|enum|@interface)\s+\w+",
+                       re.MULTILINE)
 
 
 class Fail(Exception):
@@ -107,6 +115,10 @@ def load_manifest():
             raise Fail(f"{where}: expected the keys {sorted(REQUIRED_KEYS)} (and optionally \"test\")")
         if not isinstance(c["outer"], str) or not c["outer"].startswith("src/") or not c["outer"].endswith(".java"):
             raise Fail(f'{where}: "outer" must be a src/.../*.java path')
+        src = (ROOT / "src").resolve()
+        resolved = (ROOT / c["outer"]).resolve()
+        if resolved.parent.parent != src:
+            raise Fail(f'{where}: "outer" {c["outer"]} resolves outside src/<dir>/ (to {rel(resolved)})')
         if "test" in c and not isinstance(c["test"], bool):
             raise Fail(f'{where}: "test" must be true or false')
         for k in ("consts", "modules", "forbid"):
@@ -160,7 +172,9 @@ def parse_module(p, table):
 def index_modules(table, outers):
     """Every module under src/*/ (every .java file that is not an outer file)."""
     mods = {}
-    for p in sorted((ROOT / "src").glob("*/*.java")):
+    for p in sorted((ROOT / "src").rglob("*.java")):
+        if p.parent.parent != ROOT / "src":
+            raise Fail(f"{rel(p)}: a .java file must be exactly one level under src/ (src/<dir>/<Name>.java)")
         if rel(p) in outers:
             continue
         name, requires, consts, text = parse_module(p, table)
@@ -222,6 +236,9 @@ def assemble(name, c, table, mods):
         raise Fail(f"{where}: needs exactly one marker line '{MARKER.rstrip()}'")
     if not re.search(r"^(?:public )?(?:final )?class " + name + r"\b", outer, re.MULTILINE):
         raise Fail(f"{where}: no top-level class {name}")
+    tops = TOP_LEVEL.findall(outer)
+    if len(tops) != 1:
+        raise Fail(f"{where}: {len(tops)} top-level types at column 0 ({'; '.join(tops)}), expected only {name}")
     for k, spec in table.items():
         found = declarations(outer, k)
         if k in c["consts"]:
@@ -233,7 +250,12 @@ def assemble(name, c, table, mods):
             raise Fail(f"{where}: declares constant {k}, which {name} does not list in manifest.json")
 
     body = "\n".join(mods[m]["text"] for m in c["modules"])
-    return BANNER + outer.replace(MARKER, body, 1)
+    out = BANNER + outer.replace(MARKER, body, 1)
+    tops = TOP_LEVEL.findall(out)
+    if len(tops) != 1:
+        raise Fail(f"{name}: the generated file has {len(tops)} top-level types at column 0 ({'; '.join(tops)}); "
+                   f"module code must stay nested at 4-space indent")
+    return out
 
 
 def generate(only):

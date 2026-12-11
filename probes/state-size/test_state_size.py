@@ -18,7 +18,7 @@ TOUCHES = 5
 GROW_MAX = 5000                      # entries per grow() call (the contract's bound)
 BLOB_KB = 16                         # a small blob first, so state = map + blob
 RACE_ERROR = "java.lang.NullPointerException: contract constants is null."
-DEPLOY_ATTEMPTS = 3                  # official 1518 WeakHashMap constants race (contracts/credits/README.md)
+DEPLOY_ATTEMPTS = 3                  # official 1518 WeakHashMap constants race (contracts/credits/legacy/README.md)
 
 
 def deploy(h, ex, rec, executor):

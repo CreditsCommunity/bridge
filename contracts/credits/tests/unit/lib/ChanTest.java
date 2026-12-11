@@ -113,4 +113,12 @@ final class ChanTest {
         byte[] key = CsUsdcLib.Keccak.hash("1".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         Check.eq(CsUsdcLib.Enc.of(CsUsdcLib.Keccak.hash(id, key, rec(1))), acc(one));
     }
+
+    static void testRecordHashIs32Bytes() {
+        CsUsdcLib.Chan c = new CsUsdcLib.Chan("burns");
+        Check.throwsPrefix("state", () -> c.add("1", new byte[31]));
+        Check.throwsPrefix("state", () -> c.add("1", new byte[33]));
+        Check.eq(0L, c.count);
+        Check.eq("0x" + "00".repeat(32), acc(c));
+    }
 }

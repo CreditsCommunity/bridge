@@ -73,4 +73,21 @@ final class CoreTest {
         Check.eq("", c.signerSet(1));                        // only the copy's current set is held
         Check.eq("", c.signerSet(-2));
     }
+
+    static void testSnapshotDueBeforeTake() {
+        CsUsdcLib.Snap s = new CsUsdcLib.Snap();
+        CsUsdcLib.Chan[] none = new CsUsdcLib.Chan[0];
+        Check.isTrue(s.due(T0), "due before any snapshot");
+        Check.eq("", s.text());                              // due() changes nothing
+        // the runner: due, then charge, then take
+        CsUsdcLib.Budget b = new CsUsdcLib.Budget(1);
+        Check.isTrue(s.due(T0) && b.take(), "charged");
+        Check.isTrue(s.take(T0, new long[] {1}, none), "taken");
+        Check.isTrue(!s.due(T0 + H - 1), "not due again in the hour");
+        Check.isTrue(!s.due(T0 - H), "not due for an earlier hour");
+        Check.isTrue(s.due(T0 + H), "due the next hour");
+        // out of budget: not taken, still due at the next call
+        Check.isTrue(!(s.due(T0 + H) && b.take()), "no budget left");
+        Check.isTrue(s.due(T0 + H + 1), "still due");
+    }
 }

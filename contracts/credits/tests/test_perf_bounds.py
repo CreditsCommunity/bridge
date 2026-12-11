@@ -185,3 +185,55 @@ def test_matrix_changed_files_unknown_before():
     assert bmx.changed_files("0" * 40, "HEAD") is None
     assert bmx.changed_files("", "HEAD") is None
     assert bmx.changed_files("f" * 40, "HEAD") is None                  # not in this clone
+
+
+# ---- fix round 1: the gate never passes with nothing measured ----------------------------------------
+def measured_run(calls, target, at_bounds):
+    run = make_run({"relay": OK})
+    run.b = types.SimpleNamespace(__name__="bounds.fake", state_target=target, calls=lambda env: calls)
+    run.env = None
+    run.r["state"]["max"] = at_bounds
+    return run
+
+
+def test_zero_calls_fail():
+    run = measured_run([], 1000, 10)
+    run.measure()
+    assert any("no call to time" in f for f in run.r["failures"]), run.r["failures"]
+
+
+def test_state_target_missing_or_zero_fails():
+    for bad in (None, 0, -5, "1000", True):
+        b = types.SimpleNamespace(__name__="bounds.fake", state_target=bad)
+        try:
+            pb.state_target(b)
+        except pb.PathError:
+            pass
+        else:
+            raise AssertionError(f"state_target {bad!r} accepted")
+    assert pb.state_target(types.SimpleNamespace(__name__="x", state_target=7)) == 7
+    run = measured_run([Call("relay", b"k", "relay", (), Answer("applied"))], 0, 10)
+    try:
+        run.measure()
+    except pb.PathError:
+        pass
+    else:
+        raise AssertionError("a zero state_target must fail the run")
+
+
+def test_state_above_target_fails():
+    ok = measured_run([Call("relay", b"k", "relay", (), Answer("applied"))], 1000, 1000)
+    ok.measure()
+    assert ok.r["failures"] == []
+    over = measured_run([Call("relay", b"k", "relay", (), Answer("applied"))], 1000, 1001)
+    over.measure()
+    assert any("> the synthetic 1,000 B" in f for f in over.r["failures"]), over.r["failures"]
+
+
+def test_matrix_missing_builder_fails(tmp_path):
+    (tmp_path / "tests" / "bounds").mkdir(parents=True)
+    (tmp_path / "manifest.json").write_text(json.dumps({"contracts": {
+        "CsUsdcLib": {"test": True}, "CsUsdcProbe": {"test": True}, "CsUsdcToken": {}, "CsUsdcGov": {}}}))
+    (tmp_path / "tests" / "bounds" / "gov.py").write_text("state_target = 1\n")
+    assert bmx.missing_builders(tmp_path) == ["CsUsdcToken"]
+    assert bmx.missing_builders() == []             # the repository today: no non-test contract yet

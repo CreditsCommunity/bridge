@@ -1,5 +1,5 @@
 //! module: Chan
-//! requires: Enc Keccak
+//! requires: Enc Err Keccak
     /**
      * One channel end (plan Decision 18, spec §7.11): a count and an order-independent accumulator acc =
      * (acc + uint256(keccak256(channelId ‖ keccak256(key text) ‖ recordHash))) mod 2^256, channelId =
@@ -18,8 +18,11 @@
             id = Keccak.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
 
-        /** Adds one record: its key text (Decision 7) and its 32-byte recordHash. */
+        /** Adds one record: its key text (Decision 7) and its 32-byte recordHash (`state` otherwise). */
         void add(String keyText, byte[] recordHash) {
+            if (recordHash.length != 32) {
+                throw Err.err("state", "record hash");
+            }
             byte[] t = Keccak.hash(id, Keccak.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
             int c = 0;
             for (int i = 31; i >= 0; i--) {
@@ -129,12 +132,20 @@
         String last;
         String prev;
 
-        /** Takes the snapshot of now's hour if not taken yet; true when taken (one lazy update). */
+        /**
+         * Whether now's hour has no snapshot yet. The lazy runner asks due(), charges its budget (one
+         * update), then calls take(): every lazy update is charged before its change.
+         */
+        boolean due(long now) {
+            return last == null || now / HOUR_MS > period;
+        }
+
+        /** Takes the snapshot of now's hour if due; true when taken. */
         boolean take(long now, long[] values, Chan[] chans) {
-            long p = now / HOUR_MS;
-            if (last != null && p <= period) {
+            if (!due(now)) {
                 return false;
             }
+            long p = now / HOUR_MS;
             StringBuilder b = new StringBuilder(Long.toString(p));
             for (long v : values) {
                 b.append('|').append(v);

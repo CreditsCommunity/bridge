@@ -1772,7 +1772,7 @@ final class CsUsdcLib {
     }
 
 //! module: Chan
-//! requires: Enc Keccak
+//! requires: Enc Err Keccak
     /**
      * One channel end (plan Decision 18, spec §7.11): a count and an order-independent accumulator acc =
      * (acc + uint256(keccak256(channelId ‖ keccak256(key text) ‖ recordHash))) mod 2^256, channelId =
@@ -1791,8 +1791,11 @@ final class CsUsdcLib {
             id = Keccak.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
 
-        /** Adds one record: its key text (Decision 7) and its 32-byte recordHash. */
+        /** Adds one record: its key text (Decision 7) and its 32-byte recordHash (`state` otherwise). */
         void add(String keyText, byte[] recordHash) {
+            if (recordHash.length != 32) {
+                throw Err.err("state", "record hash");
+            }
             byte[] t = Keccak.hash(id, Keccak.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
             int c = 0;
             for (int i = 31; i >= 0; i--) {
@@ -1902,12 +1905,20 @@ final class CsUsdcLib {
         String last;
         String prev;
 
-        /** Takes the snapshot of now's hour if not taken yet; true when taken (one lazy update). */
+        /**
+         * Whether now's hour has no snapshot yet. The lazy runner asks due(), charges its budget (one
+         * update), then calls take(): every lazy update is charged before its change.
+         */
+        boolean due(long now) {
+            return last == null || now / HOUR_MS > period;
+        }
+
+        /** Takes the snapshot of now's hour if due; true when taken. */
         boolean take(long now, long[] values, Chan[] chans) {
-            long p = now / HOUR_MS;
-            if (last != null && p <= period) {
+            if (!due(now)) {
                 return false;
             }
+            long p = now / HOUR_MS;
             StringBuilder b = new StringBuilder(Long.toString(p));
             for (long v : values) {
                 b.append('|').append(v);
@@ -2044,6 +2055,15 @@ final class CsUsdcLib {
      * than 30 days with the oldest change (ties by key order); when none is, `limit` (an entry on is never
      * evicted, so its off change can always be recorded and relayed). Each change is one record of the
      * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json: Custody).
+     *
+     * USER PATHS (spec N1/N2: a mint, a burn or any user call is never refused by a table): a caller that
+     * raises a flag inside a user call checks room() first, or uses trySet(), and when there is no room it
+     * DEFERS the flag (re-evaluated by its lazy step at a later call) instead of failing the call. set()
+     * throwing `limit` is only for paths where refusing is correct.
+     *
+     * RELAY DUTY: an `off` must be relayed to Registry within 30 days (OFF_KEEP_MS). After that the entry
+     * may be evicted and its record is no longer shown by getFlag, while Registry still shows the flag on;
+     * the relayers' watchdog must alarm on an `off` not applied in Registry within that time.
      */
     static final class Flags implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -2067,6 +2087,34 @@ final class CsUsdcLib {
             return e == null ? new long[3] : e;
         }
 
+        /** The key of the entry a new pair evicts at now, or null when none may be evicted. */
+        private String victim(long now) {
+            String victim = null;
+            long oldest = Long.MAX_VALUE;
+            for (java.util.Map.Entry<String, long[]> x : entries.entrySet()) {
+                long[] v = x.getValue();
+                if (v[1] == 0 && now - v[2] > OFF_KEEP_MS && v[2] < oldest) {
+                    victim = x.getKey();
+                    oldest = v[2];
+                }
+            }
+            return victim;
+        }
+
+        /**
+         * Whether a change of (node32, reason) can be recorded at now without `limit`: its entry exists,
+         * the table is below MAX, or an entry off for more than 30 days can be evicted. Never changes or
+         * throws.
+         */
+        boolean room(byte[] node32, int reason, long now) {
+            return entries.containsKey(id(node32, reason)) || entries.size() < MAX || victim(now) != null;
+        }
+
+        /** set() for user paths: false, with nothing changed, when there is no room (the caller defers). */
+        boolean trySet(byte[] node32, int reason, boolean on, long now) {
+            return room(node32, reason, now) && set(node32, reason, on, now);
+        }
+
         /**
          * Sets the flag; true when `on` changed (a new seq, at = now, one record for the channel), false
          * when it already was (nothing changes). A new entry on a full table evicts or throws `limit`.
@@ -2079,15 +2127,7 @@ final class CsUsdcLib {
             }
             if (e == null) {
                 if (entries.size() >= MAX) {
-                    String victim = null;
-                    long oldest = Long.MAX_VALUE;
-                    for (java.util.Map.Entry<String, long[]> x : entries.entrySet()) {
-                        long[] v = x.getValue();
-                        if (v[1] == 0 && now - v[2] > OFF_KEEP_MS && v[2] < oldest) {
-                            victim = x.getKey();
-                            oldest = v[2];
-                        }
-                    }
+                    String victim = victim(now);
                     if (victim == null) {
                         throw Err.err("limit", "flags full");
                     }

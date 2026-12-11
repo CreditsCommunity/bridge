@@ -142,6 +142,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 7 | 7,133 | 5 | 8,059 (8,137 / 8,059) |
 | `CsUsdcLib` (test) | 8 | 60,316 | 29 | 62,239 (62,317 / 62,239) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 8 | 14,425 | 8 | 15,446 (15,524 / 15,446) |
+| `CsUsdcLib` (test) | 8 fix 1 | 60,887 | 29 | 62,810 (62,888 / 62,810) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`) | 8 fix 1 | 14,669 | 8 | 15,690 (15,768 / 15,690) |
 
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -276,7 +278,9 @@ exact `Answer(value)` or `Refused("prefix: detail")`, and `state_target`, the sy
 contract's `StateBudgetTest`, which the run prints against the measured state. Exit 1 on a call above
 1,000 ms, a state above 1,638,400 B, a differing trace step or a call that did not take its path; `--xint`
 runs the 5 heaviest calls once under `-Xint` on the last jar, as notes only. `--small` is for a local run on
-one jar; the gate is meaningful at full scale in CI. `tests/test_perf_bounds.py` tests the framework and
+one jar; the gate is meaningful at full scale in CI. The run also fails when the builder names no call, has
+no positive `state_target`, or measures a state at the bounds above `state_target` (the StateBudgetTest then
+misses a structure); `bounds_matrix.py` fails when a non-test contract of `manifest.json` has no builder. `tests/test_perf_bounds.py` tests the framework and
 `tools/bounds_matrix.py` without an executor.
 
 **State budget.** Every contract's `tests/unit/<contract>/StateBudgetTest.java` builds its whole state with

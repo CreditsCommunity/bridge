@@ -96,4 +96,28 @@ final class FlagsTest {
         // turning an absent flag off needs no room
         Check.isTrue(!f.set(node(100), 8, false, T0 + 40 * DAY), "nothing to turn off");
     }
+
+    static void testRoomNeverThrows() {
+        CsUsdcLib.Flags f = new CsUsdcLib.Flags(1);
+        Check.isTrue(f.room(node(0), 8, T0), "an empty table has room");
+        fill(f, CsUsdcLib.Flags.MAX, T0);
+        long seq = f.seq;
+        // full of entries on: no room for a new entry, but room for every change that needs no entry
+        Check.isTrue(!f.room(node(0), 8, T0 + 100 * DAY), "a new entry on a full table: no room");
+        Check.isTrue(!f.room(node(0), 8, T0), "room() answers without changing or throwing");
+        Check.eq(CsUsdcLib.Flags.MAX, f.entries.size());
+        Check.isTrue(!f.trySet(node(0), 8, true, T0 + 100 * DAY), "trySet defers instead of throwing");
+        Check.eq(seq, f.seq);
+        Check.eq("0|0|0", f.text(node(0), 8));
+        Check.isTrue(f.room(node(100), 8, T0 + DAY), "an existing entry always has room");
+        Check.isTrue(!f.room(node(5), 16, T0 + DAY), "a new pair: none");
+        // off on a flag never set needs no room
+        Check.isTrue(!f.trySet(node(0), 8, false, T0 + DAY), "nothing to turn off");
+        // an entry off for more than 30 days makes room; trySet then sets as set would
+        Check.isTrue(f.trySet(node(100), 8, false, T0 + DAY), "off");
+        Check.isTrue(!f.room(node(0), 8, T0 + 31 * DAY), "off for exactly 30 days: no room yet");
+        Check.isTrue(f.room(node(0), 8, T0 + 31 * DAY + 1), "now evictable: room");
+        Check.isTrue(f.trySet(node(0), 8, true, T0 + 31 * DAY + 1), "set");
+        Check.eq((seq + 2) + "|1|" + (T0 + 31 * DAY + 1), f.text(node(0), 8));
+    }
 }

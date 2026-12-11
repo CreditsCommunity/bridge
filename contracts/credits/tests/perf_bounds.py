@@ -16,9 +16,10 @@ bounded structure to its bound (build_max) and names the calls to time with thei
 state bytes. --xint also runs the 5 heaviest calls once on the last jar under -Xint: information
 only, a failure there is a note, never a gate.
 
-Exit 1 when a call takes more than 1,000 ms on any jar, the serialized state exceeds 1,638,400 B, any
-trace step differs between the jars, or a call does not take its path (its answer or refusal message
-is not exactly the expected one, or a build step fails). The measured state is printed against the
+Exit 1 when a call takes more than 1,000 ms on any jar, the serialized state exceeds 1,638,400 B, the
+state at the bounds exceeds the builder's state_target (missing or zero is an error too), the builder
+names no call, any trace step differs between the jars, or a call does not take its path (its answer or
+refusal message is not exactly the expected one, or a build step fails). The measured state is printed against the
 builder's synthetic size (state_target, from the contract's StateBudgetTest). Writes OUT, OUT's .md
 beside it and, with --trace-dir, DIR/<jar name>/perf_bounds.jsonl per jar for compare_traces.py.
 
@@ -160,6 +161,14 @@ class Env:
         self._run.save(label)
 
 
+def state_target(builder) -> int:
+    """The builder's synthetic size; a missing or non-positive one is an error (nothing to compare)."""
+    t = getattr(builder, "state_target", None)
+    if not isinstance(t, int) or isinstance(t, bool) or t <= 0:
+        raise PathError(f"builder {builder.__name__}: state_target must be a positive int, not {t!r}")
+    return t
+
+
 def outcome_text(cm, r):
     return ("ok: " + str(r.get("ret"))) if r.get("ok") else ("error: " + cm.error_message(r.get("error")))
 
@@ -205,13 +214,19 @@ class Run:
                  f"{self.pair.steps:,} trace steps")
 
     def measure(self):
-        for call in self.b.calls(self.env):
+        calls = list(self.b.calls(self.env))
+        if not calls:
+            self.r["failures"].append("no call to time: the builder's calls() is empty")
+        for call in calls:
             self.time_call(call)
         st = self.r["state"]
         st["largest"] = max([v for v in st.values()] + [self.pair.max_state])
-        st["target"] = int(self.b.state_target)
+        st["target"] = state_target(self.b)
         if st["largest"] > STATE_LIMIT:
             self.r["failures"].append(f"state {st['largest']:,} B > {STATE_LIMIT:,} B")
+        if st.get("max", 0) > st["target"]:
+            self.r["failures"].append(f"state at the bounds {st['max']:,} B > the synthetic {st['target']:,} B "
+                                      f"(state_target: the StateBudgetTest misses a structure)")
         self.r["steps"] = self.pair.steps
 
     def time_call(self, call):
@@ -349,6 +364,11 @@ def main(argv=None):
 
     import contract as cm
     builder = importlib.import_module("bounds." + builder_name(a.contract))
+    try:
+        state_target(builder)
+    except PathError as e:
+        print("FAIL: " + str(e), flush=True)
+        return 1
 
     jars = []
     for i, j in enumerate(a.jar):

@@ -34,9 +34,14 @@ on:
         description: Deploy CsUsdcProbe at three sizes on the private network (about 1.5 hours; the size calibration)
         type: boolean
         default: false
+      shrinker:
+        description: Shrinker probe per contract (ProGuard variants a and b, size only; information, Q5)
+        type: boolean
+        default: false
 
+# the event name is in the group: a push never cancels a long dispatch run (deploy-probe, about 1.5 h)
 concurrency:
-  group: contract-${{ github.ref }}
+  group: contract-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -247,6 +252,54 @@ jobs:
             tr-community/*.jsonl
             tr-*/harness-run/executor/executor.log
           if-no-files-found: ignore
+
+  shrinker:
+    name: Shrinker probe (ProGuard, size only, information)
+    # dispatch with shrinker: true only. Not a gate and not part of the deploy build (Q5): the shrunk
+    # byte code is measured per contract, never run (tools/shrink_probe.py)
+    if: github.event_name == 'workflow_dispatch' && inputs.shrinker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CREDITS_NODE: ${{ github.workspace }}/node
+      PIP_BREAK_SYSTEM_PACKAGES: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (Thrift IDL of the deploy transaction)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet thriftpy2 base58
+
+      - name: Shrinker probe tests
+        run: python3 -m pip install --user --quiet pytest && python3 -m pytest contracts/credits/tests/test_shrink_probe.py -q -p no:cacheprovider
+
+      - name: ProGuard per contract (jars verified by SHA-1; serialized-form check)
+        run: python3 contracts/credits/tools/shrink_probe.py --out work --summary "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shrunk-jars
+          path: |
+            work/report.md
+            work/work/*/before.jar
+            work/work/*/shrunk-*.jar
+            work/work/*/*.mapping
 
   deploy-probe:
     name: Deploy probe (private network, 5 nodes, mixed executors; the 102,400 B limit)

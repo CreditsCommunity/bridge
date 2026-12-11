@@ -1,5 +1,5 @@
-# ProGuard configuration for the shrinker size probe (see .github/workflows/shrinker-probe.yml).
-# Paths come from -include'd per-variant files and from the workflow (-injars, -outjars, -libraryjars).
+# ProGuard configuration for the shrinker size probe (see tools/shrink_probe.py).
+# Paths come from -include'd per-variant files and from shrink_probe.py (-injars, -outjars, -libraryjars).
 
 -optimizationpasses 3
 -allowaccessmodification
@@ -11,12 +11,12 @@
 
 # Entry point: the contract class, its public methods, fields and constructor (public API and
 # @Getter methods, which are public).
--keep public class CsUsdcBridge {
+-keep public class * extends com.credits.scapi.v3.SmartContract {
     public <init>(...);
     public *;
 }
 # State of the contract itself is Java-serialized: keep every instance field, with its name.
--keepclassmembers class CsUsdcBridge {
+-keepclassmembers class * extends com.credits.scapi.v3.SmartContract {
     !static <fields>;
     static final long serialVersionUID;
 }

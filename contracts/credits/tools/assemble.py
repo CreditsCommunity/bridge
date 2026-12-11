@@ -13,9 +13,14 @@ with a header at the top of the file:
 manifest.json holds the constant table ("consts": NAME -> type and default) and, per contract,
 "outer" (a file under src/ with exactly one line "    //@MODULES"), "consts" (the constants it
 declares), "modules" (in order), "forbid" (modules it must not include, directly or through
-"requires") and optionally "test": true marks a test-only contract (the aggregate CsUsdcLib, the
+"requires"), optionally "test": true marks a test-only contract (the aggregate CsUsdcLib, the
 probe CsUsdcProbe), which tools/build.py builds and measures but refuses to build for a deploy
-(--deploy). The outer file declares each of its constants on one line,
+(--deploy), and optionally "types": the certificate types the contract accepts (plan Task 6b, L3).
+With "types", every module line `<indent>"<type string>", // type:<Name>` whose <Name> is not
+listed (SignerSet and Genesis are always kept) becomes `<indent>null, // type:<Name>`, so the array
+keeps its indexes (Cert.C_*) and carries only the accepted strings; every listed name must have
+such a line. Without "types" the modules are copied verbatim.
+The outer file declares each of its constants on one line,
 `static final <type> <NAME> = <default>;`, and no other constant of the table.
 
 Every .java file under src/ is exactly one level deep (src/<dir>/<Name>.java), and "outer" must
@@ -45,7 +50,9 @@ MARKER = "    //@MODULES\n"
 NAME = re.compile(r"[A-Z][A-Za-z0-9]*")
 CONST = re.compile(r"[A-Z][A-Z0-9_]*")
 TYPES = ("long", "String")
-CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test"}
+CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test", "types"}
+TYPE_LINE = re.compile(r'^(\s*)"[^"]*", // type:([A-Z][A-Za-z0-9]*)$', re.MULTILINE)
+ALWAYS_TYPES = {"SignerSet", "Genesis"}
 REQUIRED_KEYS = {"outer", "consts", "modules", "forbid"}
 # a top-level type declaration: at column 0 (module code is indented by 4)
 TOP_LEVEL = re.compile(r"^(?:(?:public|final|abstract|strictfp)\s+)*(?:class|interface|enum|@interface)\s+\w+",
@@ -112,7 +119,7 @@ def load_manifest():
         if not NAME.fullmatch(name):
             raise Fail(f"{where}: not a class name")
         if not isinstance(c, dict) or not REQUIRED_KEYS <= set(c) <= CONTRACT_KEYS:
-            raise Fail(f"{where}: expected the keys {sorted(REQUIRED_KEYS)} (and optionally \"test\")")
+            raise Fail(f"{where}: expected the keys {sorted(REQUIRED_KEYS)} (and optionally \"test\", \"types\")")
         if not isinstance(c["outer"], str) or not c["outer"].startswith("src/") or not c["outer"].endswith(".java"):
             raise Fail(f'{where}: "outer" must be a src/.../*.java path')
         src = (ROOT / "src").resolve()
@@ -123,6 +130,10 @@ def load_manifest():
             raise Fail(f'{where}: "test" must be true or false')
         for k in ("consts", "modules", "forbid"):
             names(c[k], where, f'"{k}"')
+        if "types" in c:
+            if not isinstance(c["types"], list) or len(set(c["types"])) != len(c["types"]) \
+                    or not all(isinstance(t, str) and NAME.fullmatch(t) for t in c["types"]):
+                raise Fail(f'{where}: "types" must be a list of distinct type names')
         for k in c["consts"]:
             if k not in table:
                 raise Fail(f"{where}: constant {k} is not in the constant table")
@@ -250,6 +261,14 @@ def assemble(name, c, table, mods):
             raise Fail(f"{where}: declares constant {k}, which {name} does not list in manifest.json")
 
     body = "\n".join(mods[m]["text"] for m in c["modules"])
+    if "types" in c:
+        present = set(t for _, t in TYPE_LINE.findall(body))
+        missing = [t for t in c["types"] if t not in present]
+        if missing:
+            raise Fail(f"{name}: types {missing} have no '// type:<Name>' line in its modules")
+        keep = set(c["types"]) | ALWAYS_TYPES
+        body = TYPE_LINE.sub(lambda m: m.group(0) if m.group(2) in keep else f"{m.group(1)}null, // type:{m.group(2)}",
+                             body)
     out = BANNER + outer.replace(MARKER, body, 1)
     tops = TOP_LEVEL.findall(out)
     if len(tops) != 1:

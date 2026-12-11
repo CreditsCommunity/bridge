@@ -18,7 +18,7 @@ final class CertTest {
         "BootstrapConditions", "Participation", "Payees", "Payout", "Decision"};
 
     static String hx(byte[] b) {
-        return CsUsdcLib.Hex.of(b);
+        return CsUsdcLib.Enc.of(b);
     }
 
     static byte[] h(String s) {
@@ -61,14 +61,14 @@ final class CertTest {
         return sb.toString();
     }
 
-    static CsUsdcLib.Parsed parse(Map<String, Object> v) {
+    static CsUsdcLib.Cert parse(Map<String, Object> v) {
         return CsUsdcLib.Cert.parse((String) v.get("primaryType"), (String) v.get("fields"), (String) v.get("payload"), bridge());
     }
 
     /** Members counted, or -1 when the signatures are refused (`signature`). */
     static int counted(byte[] digest, String sigs, CsUsdcLib.Members m) {
         try {
-            return Long.bitCount(CsUsdcLib.Cert.signers(digest, sigs, m, null));
+            return Long.bitCount(CsUsdcLib.Cert.signers(digest, sigs, m, 0L));
         } catch (IllegalStateException e) {
             Check.isTrue(e.getMessage().startsWith("signature:"), e.getMessage());
             return -1;
@@ -128,6 +128,20 @@ final class CertTest {
         }
     }
 
+    /** A contract's type subset (L3: the assembler nulls the types it does not accept): those throw `state`. */
+    static void testTypeSubset() {
+        Map<String, Object> v = TestJson.vector(certs(), "mint");
+        String saved = CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_MINT];
+        try {
+            CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_MINT] = null;
+            Check.throwsPrefix("state", () -> parse(v));
+            Check.eq(CsUsdcLib.Cert.C_BURN, parse(TestJson.vector(certs(), "burn")).type);
+        } finally {
+            CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_MINT] = saved;
+        }
+        Check.eq(CsUsdcLib.Cert.C_MINT, parse(v).type);
+    }
+
     static void testVectors() {
         Map<String, Object> f = certs();
         Map<String, Object> d = TestJson.obj(f.get("domain"));
@@ -139,14 +153,15 @@ final class CertTest {
         int n = 0;
         for (Object o : TestJson.list(f.get("vectors"))) {
             Map<String, Object> v = TestJson.obj(o);
-            CsUsdcLib.Parsed p = parse(v);
+            CsUsdcLib.Cert p = parse(v);
             Check.eq(Arrays.asList(NAMES).indexOf((String) v.get("primaryType")), p.type);
             byte[] s = CsUsdcLib.Cert.hashStruct(p);
             Check.eq(v.get("structHash"), hx(s));
-            byte[] digest = CsUsdcLib.Cert.digest(CHAIN, s);
+            byte[] digest = CsUsdcLib.Cert.digest(CHAIN, p);
+            Check.eq(hx(CsUsdcLib.Eip712.digest(CsUsdcLib.Cert.domain(CHAIN), s)), hx(digest));
             Check.eq(v.get("digest"), hx(digest));
             Check.eq(v.get("key"), CsUsdcLib.Cert.key(p));
-            long mask = CsUsdcLib.Cert.signers(digest, sigsOf(v), m, null);
+            long mask = CsUsdcLib.Cert.signers(digest, sigsOf(v), m, 0L);
             Check.eq(7L, mask);
             CsUsdcLib.Cert.need(mask, 3);
             // every accessor reads the message value
@@ -211,14 +226,14 @@ final class CertTest {
         List<String> addrs = new ArrayList<>(by.keySet());
         List<byte[]> sigs = new ArrayList<>(by.values());
         String all = Sign.text(sigs.toArray(new byte[0][]));
-        Check.eq(7L, CsUsdcLib.Cert.signers(digest, all, m, null));
+        Check.eq(7L, CsUsdcLib.Cert.signers(digest, all, m, 0L));
 
         String nonMember = Sign.address(Sign.key(3));
         int at = addrs.indexOf(nonMember);
         Check.isTrue(at >= 0);
         // each member's signature sets its member index
         for (int i = 0; i < 4; i++) {
-            long mask = CsUsdcLib.Cert.signers(digest, Sign.text(sigs.get(i)), m, null);
+            long mask = CsUsdcLib.Cert.signers(digest, Sign.text(sigs.get(i)), m, 0L);
             int idx = m.indexOfSigner(addrs.get(i));
             Check.eq(idx < 0 ? 0L : 1L << idx, mask);
         }
@@ -234,54 +249,57 @@ final class CertTest {
                 List<byte[]> l = new ArrayList<>(sigs);
                 l.set(i, bad);
                 long want = 7L & ~(m.indexOfSigner(addrs.get(i)) < 0 ? 0L : 1L << m.indexOfSigner(addrs.get(i)));
-                Check.eq(want, CsUsdcLib.Cert.signers(digest, Sign.text(l.toArray(new byte[0][])), m, null));
+                Check.eq(want, CsUsdcLib.Cert.signers(digest, Sign.text(l.toArray(new byte[0][])), m, 0L));
                 l.add(0, bad);              // also before the first
-                Check.eq(want, CsUsdcLib.Cert.signers(digest, Sign.text(l.toArray(new byte[0][])), m, null));
+                Check.eq(want, CsUsdcLib.Cert.signers(digest, Sign.text(l.toArray(new byte[0][])), m, 0L));
             }
         }
         // duplicates and disorder are refused, also of non-members
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, Sign.text(sigs.get(0), sigs.get(0)), m, null));
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, Sign.text(sigs.get(1), sigs.get(0)), m, null));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, Sign.text(sigs.get(0), sigs.get(0)), m, 0L));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, Sign.text(sigs.get(1), sigs.get(0)), m, 0L));
         Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest,
-                Sign.text(sigs.get(0), sigs.get(1), sigs.get(3), sigs.get(2)), m, null));
+                Sign.text(sigs.get(0), sigs.get(1), sigs.get(3), sigs.get(2)), m, 0L));
         Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest,
-                Sign.text(sigs.get(at), sigs.get(at)), m, null));
-        // an excluded key never counts
+                Sign.text(sigs.get(at), sigs.get(at)), m, 0L));
+        // an excluded member index never counts, a recovered excluded member still takes part in the order
         String excluded = addrs.get(at == 0 ? 1 : 0);
-        CsUsdcLib.Excluder ex = s20 -> hx(s20).equals(excluded);
-        long mask = CsUsdcLib.Cert.signers(digest, all, m, ex);
-        Check.eq(7L & ~(1L << m.indexOfSigner(excluded)), mask);
+        long ex = 1L << m.indexOfSigner(excluded);
+        Check.eq(7L & ~ex, CsUsdcLib.Cert.signers(digest, all, m, ex));
+        Check.eq(0L, CsUsdcLib.Cert.signers(digest, all, m, -1L));
         // malformed text
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, all + "00", m, null));
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, all.substring(2), m, null));
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, "0X" + all.substring(2), m, null));
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, all.toUpperCase().replace("0X", "0x"), m, null));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, all + "00", m, 0L));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, all.substring(2), m, 0L));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, "0X" + all.substring(2), m, 0L));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest, all.toUpperCase().replace("0X", "0x"), m, 0L));
         Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.signers(digest,
-                all.substring(0, 132) + all.substring(134, 264) + "0x", m, null));
-        Check.eq(0L, CsUsdcLib.Cert.signers(digest, "", m, null));
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.need(CsUsdcLib.Cert.signers(digest, "", m, null), 2));
+                all.substring(0, 132) + all.substring(134, 264) + "0x", m, 0L));
+        Check.eq(0L, CsUsdcLib.Cert.signers(digest, "", m, 0L));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.need(CsUsdcLib.Cert.signers(digest, "", m, 0L), 2));
     }
 
     static void testReplayOtherBridgeChainType() {
         CsUsdcLib.Members m = vectorMembers();
         Map<String, Object> v = TestJson.vector(certs(), "conditionsday");
         String sigs = sigsOf(v);
-        CsUsdcLib.Parsed p = parse(v);
-        Check.eq(3, counted(CsUsdcLib.Cert.digest(CHAIN, CsUsdcLib.Cert.hashStruct(p)), sigs, m));
+        CsUsdcLib.Cert p = parse(v);
+        Check.eq(3, counted(CsUsdcLib.Cert.digest(CHAIN, p), sigs, m));
         // another bridge
         byte[] other = bridge().clone();
         other[31] ^= 1;
-        CsUsdcLib.Parsed pb = CsUsdcLib.Cert.parse("ConditionsDay", (String) v.get("fields"), (String) v.get("payload"), other);
-        Check.isTrue(counted(CsUsdcLib.Cert.digest(CHAIN, CsUsdcLib.Cert.hashStruct(pb)), sigs, m) <= 0, "other bridge");
+        CsUsdcLib.Cert pb = CsUsdcLib.Cert.parse("ConditionsDay", (String) v.get("fields"), (String) v.get("payload"), other);
+        Check.isTrue(counted(CsUsdcLib.Cert.digest(CHAIN, pb), sigs, m) <= 0, "other bridge");
         // another chain id
-        Check.isTrue(counted(CsUsdcLib.Cert.digest(137L, CsUsdcLib.Cert.hashStruct(p)), sigs, m) <= 0, "other chain");
+        Check.isTrue(counted(CsUsdcLib.Cert.digest(137L, p), sigs, m) <= 0, "other chain");
         // another type with the same fields (BootstrapConditions has the same layout)
-        CsUsdcLib.Parsed pt = CsUsdcLib.Cert.parse("BootstrapConditions", (String) v.get("fields"), (String) v.get("payload"), bridge());
-        Check.isTrue(counted(CsUsdcLib.Cert.digest(CHAIN, CsUsdcLib.Cert.hashStruct(pt)), sigs, m) <= 0, "other type");
+        CsUsdcLib.Cert pt = CsUsdcLib.Cert.parse("BootstrapConditions", (String) v.get("fields"), (String) v.get("payload"), bridge());
+        Check.isTrue(counted(CsUsdcLib.Cert.digest(CHAIN, pt), sigs, m) <= 0, "other type");
         // the vault's domain is not the certificate's
         byte[] vault = CsUsdcLib.Eip712.domainVault(CHAIN, "0x000000000000000000000000000000000005a017");
         Check.isTrue(counted(CsUsdcLib.Eip712.digest(vault, CsUsdcLib.Cert.hashStruct(p)), sigs, m) <= 0, "vault domain");
         Check.isTrue(!Arrays.equals(CsUsdcLib.Cert.domain(CHAIN), CsUsdcLib.Eip712.domainBind(CHAIN)), "not the Bind domain");
+        // SignerSet is the vault's message: no certificate-domain digest
+        CsUsdcLib.Cert set = CsUsdcLib.Cert.parse("SignerSet", "1|1", MembersTest.set(0, 3), bridge());
+        Check.throwsPrefix("state", () -> CsUsdcLib.Cert.digest(CHAIN, set));
         // unknown types
         Check.throwsPrefix("state", () -> CsUsdcLib.Cert.parse("Claim", "1", "", bridge()));
         Check.throwsPrefix("state", () -> CsUsdcLib.Cert.parse("conditionsDay", (String) v.get("fields"), (String) v.get("payload"), bridge()));
@@ -323,7 +341,7 @@ final class CertTest {
                 f[0] + "|" + f[1] + "|9223372036854775808|" + f[3] + "|" + f[4], "", bridge()));
         Check.throwsPrefix("amount", () -> CsUsdcLib.Cert.parse("Mint",
                 f[0] + "|" + f[1] + "|18446744073709551616000|" + f[3] + "|" + f[4], "", bridge()));
-        CsUsdcLib.Parsed max = CsUsdcLib.Cert.parse("Mint", f[0] + "|" + f[1] + "|9223372036854775807|" + f[3] + "|" + f[4], "", bridge());
+        CsUsdcLib.Cert max = CsUsdcLib.Cert.parse("Mint", f[0] + "|" + f[1] + "|9223372036854775807|" + f[3] + "|" + f[4], "", bridge());
         Check.eq(Long.MAX_VALUE, max.units(2));
         CsUsdcLib.Cert.parse("Mint", "0|" + f[1] + "|0|0|" + f[4], "", bridge());
         // a type without a payload takes none
@@ -356,7 +374,7 @@ final class CertTest {
         Check.throwsPrefix("mismatch", () -> CsUsdcLib.Cert.parse("ConditionsDay", cf, cp.replace(',', 'é'), bridge()));
         // SignerSet: nonce|freezeFounders
         String set = MembersTest.set(0, 3);
-        CsUsdcLib.Parsed s = CsUsdcLib.Cert.parse("SignerSet", "1|1", set, bridge());
+        CsUsdcLib.Cert s = CsUsdcLib.Cert.parse("SignerSet", "1|1", set, bridge());
         Check.eq(3, s.members.signers.length);
         Check.eq(hx(s.members.hashStruct(1, true)), hx(CsUsdcLib.Cert.hashStruct(s)));
         for (String b : new String[]{"01|1", "1|", "1", "1|1|", "1|2", "9223372036854775808|1"}) {
@@ -384,13 +402,13 @@ final class CertTest {
         CsUsdcLib.Members m = CsUsdcLib.Members.parse(set64);
         byte[] digest = kec("sixty-four");
         String sigs64 = signSorted(digest, range(0, 64));
-        long mask = CsUsdcLib.Cert.signers(digest, sigs64, m, null);
+        long mask = CsUsdcLib.Cert.signers(digest, sigs64, m, 0L);
         Check.eq(-1L, mask);
         CsUsdcLib.Cert.need(mask, CsUsdcLib.Cert.twoThirds(64));
         String sigs65 = signSorted(digest, range(0, 65));
-        Check.throwsPrefix("limit", () -> CsUsdcLib.Cert.signers(digest, sigs65, m, null));
-        Check.throwsPrefix("limit", () -> CsUsdcLib.Cert.signers(digest, sigs64 + "0x" + "00".repeat(65), m, null));
-        Check.throwsPrefix("limit", () -> CsUsdcLib.Cert.signers(digest, sigs64 + "0", m, null));
+        Check.throwsPrefix("limit", () -> CsUsdcLib.Cert.signers(digest, sigs65, m, 0L));
+        Check.throwsPrefix("limit", () -> CsUsdcLib.Cert.signers(digest, sigs64 + "0x" + "00".repeat(65), m, 0L));
+        Check.throwsPrefix("limit", () -> CsUsdcLib.Cert.signers(digest, sigs64 + "0", m, 0L));
     }
 
     // ---- done-sets and keys ------------------------------------------------------------------------

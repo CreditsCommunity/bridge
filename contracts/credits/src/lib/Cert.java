@@ -1,38 +1,34 @@
 //! module: Cert
-//! requires: Addr Base58 Eip712 Err Hex Keccak Secp
+//! requires: Eip712 Enc Err Keccak Secp
     /**
-     * Certificates (spec §5.4; plan Decisions 6 and 7, Task 6): the 17 type strings of the catalogue,
-     * the canonical relay text, struct hashes in the domain CreditsUsdcBridgeCert (SignerSet: the
-     * vault's, through Members), keys, and signature counting against a copy. A uint64 or uint256
-     * relay field is at most 2^63-1; a uint256 is 10^-6 units.
+     * Certificates (spec §5.4; plan Decisions 6 and 7, Tasks 6 and 6b). The statics hold the 17 type
+     * strings of the catalogue (a contract with a manifest "types" list carries only its own, plus
+     * SignerSet and Genesis; the others are null at the same index), the canonical relay text, struct
+     * hashes in the domain CreditsUsdcBridgeCert (SignerSet: the vault's, through Members), keys, and
+     * signature counting against a copy. An instance is one parsed certificate: type, the canonical
+     * field texts after bridge (f), payload, bridge and, for SignerSet, its members. A uint64 or
+     * uint256 relay field is at most 2^63-1; a uint256 is 10^-6 units.
      */
     static final class Cert {
         static final String[] TYPES = {
-            "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,"
-                + "address[] foundersToAdd,bool freezeFounders)",
-            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,"
-                + "bytes32 gov,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,"
-                + "uint256 conservativePrice,uint64 t0,bytes32 versionsHash)",
-            "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,"
-                + "uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)",
-            "Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)",
-            "Burn(bytes32 bridge,uint64 withdrawalId,uint8 kind,bytes32 from,address to,uint256 amount,"
-                + "bytes32 creditsTo,address fallback)",
-            "ExchangeCredit(bytes32 bridge,uint64 creditId,uint8 kind,bytes32 wallet,uint256 amount,uint64 price)",
-            "ExchangeDebits(bytes32 bridge,uint64 fromId,uint64 toId,bytes32 payloadHash)",
-            "Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,"
-                + "bytes32 prover,uint256 reserveCs)",
-            "RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)",
-            "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,"
-                + "bytes32 csReturn,uint64 voteStart,uint64 voteEnd)",
-            "ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)",
-            "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)",
-            "BootstrapConditions(bytes32 bridge,uint64 day,bytes32 payloadHash)",
-            "Participation(bytes32 bridge,uint64 epoch,uint8 source,bytes32 payloadHash)",
-            "Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)",
-            "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)",
-            "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,"
-                + "uint64 executedAt)"};
+            "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)", // type:SignerSet
+            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
+            "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)", // type:VaultView
+            "Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)", // type:Mint
+            "Burn(bytes32 bridge,uint64 withdrawalId,uint8 kind,bytes32 from,address to,uint256 amount,bytes32 creditsTo,address fallback)", // type:Burn
+            "ExchangeCredit(bytes32 bridge,uint64 creditId,uint8 kind,bytes32 wallet,uint256 amount,uint64 price)", // type:ExchangeCredit
+            "ExchangeDebits(bytes32 bridge,uint64 fromId,uint64 toId,bytes32 payloadHash)", // type:ExchangeDebits
+            "Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,bytes32 prover,uint256 reserveCs)", // type:Slashed
+            "RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)", // type:RelayerFlag
+            "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,uint64 voteStart,uint64 voteEnd)", // type:RelayerStatus
+            "ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)", // type:ConditionsDay
+            "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)", // type:VoteOutcome
+            "BootstrapConditions(bytes32 bridge,uint64 day,bytes32 payloadHash)", // type:BootstrapConditions
+            "Participation(bytes32 bridge,uint64 epoch,uint8 source,bytes32 payloadHash)", // type:Participation
+            "Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)", // type:Payees
+            "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)", // type:Payout
+            "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
+        };
         static final int C_SIGNER_SET = 0, C_GENESIS = 1, C_VAULT_VIEW = 2, C_MINT = 3, C_BURN = 4,
                 C_EXCHANGE_CREDIT = 5, C_EXCHANGE_DEBITS = 6, C_SLASHED = 7, C_RELAYER_FLAG = 8,
                 C_RELAYER_STATUS = 9, C_CONDITIONS_DAY = 10, C_VOTE_OUTCOME = 11, C_BOOTSTRAP_CONDITIONS = 12,
@@ -44,7 +40,42 @@
         static final int MAX_SIGS = 64;
         private static final int SIG_TEXT = 132;
 
-        private Cert() {
+        final int type;
+        final String[] f;
+        final String payload;
+        final byte[] bridge;
+        /** SignerSet: its members. */
+        Members members;
+
+        private Cert(int type, String[] f, String payload, byte[] bridge) {
+            this.type = type;
+            this.f = f;
+            this.payload = payload;
+            this.bridge = bridge;
+        }
+
+        long u64(int i) {
+            return Long.parseLong(f[i]);
+        }
+
+        int u8(int i) {
+            return Integer.parseInt(f[i]);
+        }
+
+        long units(int i) {
+            return Long.parseLong(f[i]);
+        }
+
+        byte[] b32(int i) {
+            return Enc.bytes(f[i], 32, "mismatch");
+        }
+
+        String addr(int i) {
+            return f[i];
+        }
+
+        boolean bool(int i) {
+            return f[i].equals("1");
         }
 
         /** T = max(2, min(floor(N/2) + 1, 7)). */
@@ -76,8 +107,8 @@
             return Arrays.copyOfRange(d, 1, d.length);
         }
 
-        static IllegalStateException bad(String detail) {
-            return Err.err("mismatch", detail);
+        static IllegalStateException bad() {
+            return Err.err("mismatch", "not canonical");
         }
 
         /**
@@ -92,95 +123,92 @@
                 ok = v.charAt(i) >= '0' && v.charAt(i) <= '9';
             }
             if (!ok) {
-                throw bad("not a canonical integer");
+                throw bad();
             }
             if (n > 19 || n == 19 && v.compareTo("9223372036854775807") > 0) {
-                throw Err.err(kind.equals("uint256") ? "amount" : "mismatch", "above 2^63-1");
+                throw kind.equals("uint256") ? Err.err("amount", "above 2^63-1 units") : bad();
             }
             long x = Long.parseLong(v);
             int bits = Integer.parseInt(kind.substring(4));
             if (bits < 63 && x >>> bits != 0) {
-                throw bad("above " + kind);
+                throw bad();
             }
             return x;
         }
 
         /**
-         * The relay of one certificate, checked for canonical text: an unknown type throws `state`; a
-         * payload above 4,096 B (SignerSet: MAX_SET_PAYLOAD) `limit`; any other text than the one
-         * canonical form, a uint64 above 2^63-1, a payload on a type without one or a payloadHash
-         * that is not keccak256(payload) `mismatch`; a uint256 above 2^63-1 units `amount`. The
-         * Genesis and Decision payloads are checked against their hashes by Genesis and Decisions.
+         * The relay of one certificate, checked for canonical text: an unknown type (or one this
+         * contract does not carry) throws `state`; a payload above 4,096 B (SignerSet:
+         * MAX_SET_PAYLOAD) `limit`; any other text than the one canonical form, a uint64 above 2^63-1,
+         * a payload on a type without one or a payloadHash that is not keccak256(payload) `mismatch`;
+         * a uint256 above 2^63-1 units `amount`. The Genesis and Decision payloads are checked
+         * against their hashes by Genesis and Decisions.
          */
-        static Parsed parse(String type, String fields, String payload, byte[] bridge32) {
+        static Cert parse(String type, String fields, String payload, byte[] bridge32) {
             int t = TYPES.length - 1;
-            while (t >= 0 && (type == null || !TYPES[t].startsWith(type + "("))) {
+            while (t >= 0 && (type == null || TYPES[t] == null || !TYPES[t].startsWith(type.concat("(")))) {
                 t--;
             }
             if (t < 0) {
-                throw Err.err("state", "unknown certificate type");
+                throw Err.err("state", "certificate type not accepted");
             }
             if (fields == null || payload == null) {
-                throw bad("missing text");
+                throw bad();
             }
-            int cap = t == C_SIGNER_SET ? MAX_SET_PAYLOAD : MAX_PAYLOAD;
-            if (payload.length() > cap) {
-                throw Err.err("limit", "payload above " + cap + " B");
+            if (payload.length() > (t == C_SIGNER_SET ? MAX_SET_PAYLOAD : MAX_PAYLOAD)) {
+                throw Err.err("limit", "payload too large");
             }
             for (int i = 0; i < payload.length(); i++) {
                 if (payload.charAt(i) < 0x20 || payload.charAt(i) > 0x7e) {
-                    throw bad("payload not printable ASCII");
+                    throw bad();
                 }
             }
             String[] d = decls(t);
             String[] f = fields.split("\\|", -1);
             if (f.length != d.length) {
-                throw bad(d.length + " fields expected");
+                throw bad();
             }
             byte[] ph = null;
             for (int i = 0; i < d.length; i++) {
                 String kind = d[i].substring(0, d[i].indexOf(' '));
                 if (kind.equals("bytes32")) {
-                    byte[] b = Hex.bytes(f[i], 32, "mismatch");
+                    byte[] b = Enc.bytes(f[i], 32, "mismatch");
                     if (d[i].endsWith(" payloadHash")) {
                         ph = b;
                     }
                 } else if (kind.equals("address")) {
-                    Hex.bytes(f[i], 20, "mismatch");
+                    Enc.bytes(f[i], 20, "mismatch");
                 } else if (kind.equals("bool")) {
                     if (!f[i].equals("0") && !f[i].equals("1")) {
-                        throw bad("bool is 1 or 0");
+                        throw bad();
                     }
                 } else {
                     uint(f[i], kind);
                 }
             }
-            Parsed p = new Parsed(t, f, payload, bridge32);
+            Cert p = new Cert(t, f, payload, bridge32);
             if (t == C_SIGNER_SET) {
                 p.members = Members.parse(payload);
-            } else if (ph != null) {
-                if (!Arrays.equals(ph, Eip712.text(payload))) {
-                    throw bad("payload hash");
-                }
-            } else if (t != C_GENESIS && t != C_DECISION && !payload.isEmpty()) {
-                throw bad("no payload expected");
+            } else if (ph != null ? !Arrays.equals(ph, Eip712.text(payload))
+                    : t != C_GENESIS && t != C_DECISION && !payload.isEmpty()) {
+                throw bad();
             }
             return p;
         }
 
         /** hashStruct of a parsed certificate; SignerSet: the vault's (Members.hashStruct). */
-        static byte[] hashStruct(Parsed p) {
+        static byte[] hashStruct(Cert p) {
             if (p.type == C_SIGNER_SET) {
                 return p.members.hashStruct(p.u64(0), p.bool(1));
             }
             String[] d = decls(p.type);
             byte[][] w = new byte[d.length + 2][];
             w[0] = Eip712.text(TYPES[p.type]);
-            w[1] = Eip712.b32(p.bridge, "bridge");
+            w[1] = Eip712.b32(p.bridge);
             for (int i = 0; i < d.length; i++) {
                 String kind = d[i].substring(0, d[i].indexOf(' '));
                 w[i + 2] = kind.equals("bytes32") ? p.b32(i)
-                        : kind.equals("address") ? Eip712.addr(Hex.bytes(p.f[i], 20, "mismatch"))
+                        : kind.equals("address") ? Eip712.addr(Enc.bytes(p.f[i], 20, "mismatch"))
                         : kind.equals("bool") ? Eip712.bool(p.bool(i)) : Eip712.u64(p.u64(i));
             }
             return Keccak.hash(w);
@@ -192,49 +220,57 @@
                     Eip712.u64(chainId));
         }
 
-        static byte[] digest(long chainId, byte[] structHash) {
-            return Eip712.digest(domain(chainId), structHash);
+        /**
+         * The digest the signers of p signed, in the certificate domain. SignerSet is the vault's message
+         * (vault domain, from the genesis): `state` here; its copy digests it with Eip712.domainVault.
+         */
+        static byte[] digest(long chainId, Cert p) {
+            if (p.type == C_SIGNER_SET) {
+                throw Err.err("state", "SignerSet is in the vault domain");
+            }
+            return Eip712.digest(domain(chainId), hashStruct(p));
         }
 
         /** The key of Decision 7: wallets base58, integers decimal. */
-        static String key(Parsed p) {
+        static String key(Cert p) {
             String[] f = p.f;
             switch (p.type) {
                 case C_GENESIS:
                     return "0";
                 case C_RELAYER_FLAG:
-                    return f[0] + ":" + Base58.encode(p.b32(2)) + ":" + f[3] + ":" + f[1];
+                    return String.join(":", f[0], Enc.encode(p.b32(2)), f[3], f[1]);
                 case C_RELAYER_STATUS:
-                    return Base58.encode(p.b32(2)) + ":" + f[0];
+                    return String.join(":", Enc.encode(p.b32(2)), f[0]);
                 case C_PAYEES:
-                    return f[0] + ":" + Base58.encode(p.b32(1));
+                    return String.join(":", f[0], Enc.encode(p.b32(1)));
                 case C_VOTE_OUTCOME:
                 case C_PARTICIPATION:
                 case C_PAYOUT:
-                    return f[0] + ":" + f[1];
+                    return String.join(":", f[0], f[1]);
                 default:
                     return f[0];
             }
         }
 
         /**
-         * The members of m that signed digest, as a bitmask of member indexes. sigs is 0x + 130 hex per
-         * signature, concatenated, sorted by recovered signer with no duplicates (`signature`
-         * otherwise, also for a bad length or bad hex); more than 64 throw `limit` before any recovery.
-         * Every signature is recovered (no early exit); one that recovers nothing (high s, v not 27/28),
-         * a non-member and an excluded key are ignored.
+         * The members of m that signed digest, as a bitmask of member indexes, without the members in
+         * excluded (a mask of member indexes that never count, e.g. Custody's slashed keys). sigs is
+         * 0x + 130 hex per signature, concatenated, sorted by recovered signer with no duplicates
+         * (`signature` otherwise, also for a bad length or bad hex); more than 64 throw `limit` before
+         * any recovery. Every signature is recovered (no early exit); one that recovers nothing (high
+         * s, v not 27/28) and a non-member are ignored.
          */
-        static long signers(byte[] digest, String sigs, Members m, Excluder ex) {
+        static long signers(byte[] digest, String sigs, Members m, long excluded) {
             int len = sigs == null ? 0 : sigs.length();
             if (len > MAX_SIGS * SIG_TEXT) {
-                throw Err.err("limit", "at most " + MAX_SIGS + " signatures");
+                throw Err.err("limit", "more than 64 signatures");
             }
             if (len % SIG_TEXT != 0) {
-                throw Err.err("signature", "0x and 130 hex per signature");
+                throw Err.err("signature", "malformed signatures");
             }
             byte[][] all = new byte[len / SIG_TEXT][];
             for (int i = 0; i < all.length; i++) {
-                all[i] = Hex.bytes(sigs.substring(i * SIG_TEXT, (i + 1) * SIG_TEXT), 65, "signature");
+                all[i] = Enc.bytes(sigs.substring(i * SIG_TEXT, (i + 1) * SIG_TEXT), 65, "signature");
             }
             long mask = 0;
             String prev = null;
@@ -248,63 +284,17 @@
                 }
                 prev = a;
                 int i = m.indexOfSigner(a);
-                if (i >= 0 && (ex == null || !ex.excluded(Hex.bytes(a, 20, "signature")))) {
+                if (i >= 0) {
                     mask |= 1L << i;
                 }
             }
-            return mask;
+            return mask & ~excluded;
         }
 
         static void need(long mask, int threshold) {
             if (Long.bitCount(mask) < threshold) {
-                throw Err.err("signature", Long.bitCount(mask) + " of " + threshold + " signers");
+                throw Err.err("signature", "below the threshold");
             }
-        }
-    }
-
-    /** Keys a target never counts (Custody: slashed node wallets' keys, §5.3). */
-    interface Excluder {
-        boolean excluded(byte[] signer20);
-    }
-
-    /** A certificate as relayed: f holds the canonical field texts after bridge (Cert.parse). */
-    static final class Parsed {
-        final int type;
-        final String[] f;
-        final String payload;
-        final byte[] bridge;
-        /** SignerSet: its members. */
-        Members members;
-
-        Parsed(int type, String[] f, String payload, byte[] bridge) {
-            this.type = type;
-            this.f = f;
-            this.payload = payload;
-            this.bridge = bridge;
-        }
-
-        long u64(int i) {
-            return Long.parseLong(f[i]);
-        }
-
-        int u8(int i) {
-            return Integer.parseInt(f[i]);
-        }
-
-        long units(int i) {
-            return Long.parseLong(f[i]);
-        }
-
-        byte[] b32(int i) {
-            return Hex.bytes(f[i], 32, "mismatch");
-        }
-
-        String addr(int i) {
-            return f[i];
-        }
-
-        boolean bool(int i) {
-            return f[i].equals("1");
         }
     }
 
@@ -326,8 +316,8 @@
         }
 
         private static String evm(String s) {
-            if (Addr.isZero(Hex.bytes(s, 20, "mismatch"))) {
-                throw Cert.bad("zero address");
+            if (Enc.isZero(Enc.bytes(s, 20, "mismatch"))) {
+                throw Cert.bad();
             }
             return s;
         }
@@ -337,24 +327,24 @@
             String[] e = payload.split(",", -1);
             int n = e.length;
             if (n < 2 || n > 64) {
-                throw Cert.bad("a set has 2 to 64 members");
+                throw Cert.bad();
             }
             Members m = new Members(new String[n], new byte[n][], new String[n]);
             for (int i = 0; i < n; i++) {
                 String[] p = e[i].split(":", -1);
                 if (p.length != 3) {
-                    throw Cert.bad("signer:nodeWallet:evmWallet");
+                    throw Cert.bad();
                 }
                 m.signers[i] = evm(p[0]);
-                m.nodes[i] = Addr.keyOrNull(p[1]);
+                m.nodes[i] = Enc.keyOrNull(p[1]);
                 m.evms[i] = evm(p[2]);
-                if (m.nodes[i] == null || Addr.isZero(m.nodes[i])
+                if (m.nodes[i] == null || Enc.isZero(m.nodes[i])
                         || i > 0 && m.signers[i].compareTo(m.signers[i - 1]) <= 0) {
-                    throw Cert.bad("member " + i);
+                    throw Cert.bad();
                 }
                 for (int j = 0; j < i; j++) {
                     if (Arrays.equals(m.nodes[j], m.nodes[i])) {
-                        throw Cert.bad("node wallet twice");
+                        throw Cert.bad();
                     }
                 }
             }
@@ -384,7 +374,7 @@
         String text() {
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < signers.length; i++) {
-                sb.append(i == 0 ? "" : ",").append(signers[i]).append(':').append(Base58.encode(nodes[i]))
+                sb.append(i == 0 ? "" : ",").append(signers[i]).append(':').append(Enc.encode(nodes[i]))
                         .append(':').append(evms[i]);
             }
             return sb.toString();
@@ -415,7 +405,7 @@
             }
             long o = id - below;
             if (o >= WINDOW) {
-                throw Err.err("limit", "id at or above " + (below + WINDOW));
+                throw Err.err("limit", "id beyond the window");
             }
             w[(int) (o >>> 6)] |= 1L << o;
             int k = 0;
@@ -455,7 +445,7 @@
 
         void set(String key, long seq) {
             if (!last.containsKey(key) && last.size() >= max) {
-                throw Err.err("limit", "at most " + max + " subjects");
+                throw Err.err("limit", "too many subjects");
             }
             last.put(key, seq);
         }

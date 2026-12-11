@@ -49,7 +49,7 @@
             }
             sane(v, 20, what);              // every max here is below 10^20
             if (v.compareTo(max) > 0) {
-                throw Err.err("amount", what + " above " + max.toPlainString());
+                throw Err.err("amount", what + " above the maximum");
             }
             return v.setScale(6, RoundingMode.UNNECESSARY);
         }
@@ -92,7 +92,7 @@
                 e = e.subtract(UNIT);
             }
             if (e.signum() > 0 && BigDecimal.valueOf(e.doubleValue()).compareTo(e) > 0) {
-                throw Err.err("amount", "not representable as a double: " + e.toPlainString());
+                throw Err.err("amount", "not representable as a double");
             }
             return e.signum() > 0 ? e : ZERO;
         }

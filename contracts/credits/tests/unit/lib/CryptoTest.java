@@ -16,11 +16,11 @@ final class CryptoTest {
     }
 
     static byte[] h(String hex) {
-        return CsUsdcLib.Hex.bytes(hex, (hex.length() - 2) / 2, "test");
+        return CsUsdcLib.Enc.bytes(hex, (hex.length() - 2) / 2, "test");
     }
 
     static String hx(byte[] b) {
-        return CsUsdcLib.Hex.of(b);
+        return CsUsdcLib.Enc.of(b);
     }
 
     static byte[] k(byte[] a, byte[] b) {
@@ -205,7 +205,7 @@ final class CryptoTest {
 
     static byte[] claim(Map<String, Object> m, long id) {
         int kind = Integer.parseInt((String) m.get("kind"));
-        return CsUsdcLib.Eip712.hashClaim(id, kind, (String) m.get("to"), usdcOfUnits((String) m.get("amount")),
+        return CsUsdcLib.Claims.hashClaim(id, kind, (String) m.get("to"), usdcOfUnits((String) m.get("amount")),
                 kind == 0 ? null : h((String) m.get("creditsTo")), kind == 0 ? "" : (String) m.get("fallback"));
     }
 
@@ -248,13 +248,13 @@ final class CryptoTest {
         Map<String, Object> v = TestJson.vector(TestJson.vectors("eip712.json"), "claim-kind0-16.1");
         String expected = (String) v.get("structHash");
         String bob = "0x0000000000000000000000000000000000000b0b";
-        Check.eq(expected, hx(CsUsdcLib.Eip712.hashClaim(0, 0, bob, new BigDecimal("199.95"), null, null)));
-        Check.eq(expected, hx(CsUsdcLib.Eip712.hashClaim(0, 0, bob, new BigDecimal("199.95"), new byte[32], "")));
-        Check.throwsPrefix("address", () -> CsUsdcLib.Eip712.hashClaim(0, 0, "0x" + "00".repeat(20), BigDecimal.ONE, null, ""));
-        Check.throwsPrefix("address", () -> CsUsdcLib.Eip712.hashClaim(0, 1, bob, BigDecimal.ONE, null, bob));
-        Check.throwsPrefix("address", () -> CsUsdcLib.Eip712.hashClaim(0, 1, bob, BigDecimal.ONE, new byte[32], ""));
-        Check.throwsPrefix("amount", () -> CsUsdcLib.Eip712.hashClaim(0, 2, bob, BigDecimal.ONE, null, ""));
-        Check.throwsPrefix("amount", () -> CsUsdcLib.Eip712.hashClaim(0, 0, bob, new BigDecimal("0.0000001"), null, ""));
+        Check.eq(expected, hx(CsUsdcLib.Claims.hashClaim(0, 0, bob, new BigDecimal("199.95"), null, null)));
+        Check.eq(expected, hx(CsUsdcLib.Claims.hashClaim(0, 0, bob, new BigDecimal("199.95"), new byte[32], "")));
+        Check.throwsPrefix("address", () -> CsUsdcLib.Claims.hashClaim(0, 0, "0x" + "00".repeat(20), BigDecimal.ONE, null, ""));
+        Check.throwsPrefix("address", () -> CsUsdcLib.Claims.hashClaim(0, 1, bob, BigDecimal.ONE, null, bob));
+        Check.throwsPrefix("address", () -> CsUsdcLib.Claims.hashClaim(0, 1, bob, BigDecimal.ONE, new byte[32], ""));
+        Check.throwsPrefix("amount", () -> CsUsdcLib.Claims.hashClaim(0, 2, bob, BigDecimal.ONE, null, ""));
+        Check.throwsPrefix("amount", () -> CsUsdcLib.Claims.hashClaim(0, 0, bob, new BigDecimal("0.0000001"), null, ""));
     }
 
     // ---- Bind domain against testvectors/bind.json (hashBind and hashLeave: shared/Bind, Task 9) ---

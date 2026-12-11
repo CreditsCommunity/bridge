@@ -107,7 +107,7 @@
         /** v (0 ≤ v < 2^(8n)) as n unsigned big-endian bytes at off. */
         static void putUnsigned(byte[] a, int off, int n, BigInteger v) {
             if (v.signum() < 0 || v.bitLength() > 8 * n) {
-                throw Err.err("amount", "not representable in " + n + " bytes");
+                throw Err.err("amount", "not representable");
             }
             byte[] b = v.toByteArray();
             int skip = b.length > n ? b.length - n : 0;     // the sign byte

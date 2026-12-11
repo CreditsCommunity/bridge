@@ -1,4 +1,5 @@
 import com.credits.scapi.annotations.Getter;
+import java.math.BigInteger;
 import com.credits.scapi.v3.SmartContract;
 
 import java.util.Arrays;
@@ -23,7 +24,7 @@ public class CsUsdcProbe extends SmartContract {
     /** keccak256("abc") as 0x + 64 hex: the lib modules run on the executor. */
     @Getter
     public String getKeccakAbc() {
-        return Hex.of(Keccak.hash("abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+        return Enc.of(Keccak.hash("abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
     }
 
     @Getter

@@ -12,7 +12,7 @@
             }
             byte[][] level = new byte[leaves.size()][];
             for (int i = 0; i < level.length; i++) {
-                level[i] = Eip712.b32(leaves.get(i), "leaf");
+                level[i] = Eip712.b32(leaves.get(i));
             }
             while (level.length > 1) {
                 byte[][] up = new byte[(level.length + 1) / 2][];

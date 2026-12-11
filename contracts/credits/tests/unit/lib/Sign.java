@@ -3,7 +3,7 @@ import java.math.BigInteger;
 /**
  * Test-only secp256k1 signer (plan Task 6): deterministic keys and Ethereum-style signatures
  * (r ‖ s ‖ v, low-s, v 27/28) over a 32-byte digest, so the unit tests can build sets of up to 65
- * members. Affine arithmetic, independent of CsUsdcLib.Secp; only Keccak and Hex come from the lib.
+ * members. Affine arithmetic, independent of CsUsdcLib.Secp; only Keccak and Enc come from the lib.
  * Never part of a contract.
  */
 final class Sign {
@@ -70,7 +70,7 @@ final class Sign {
         byte[] h = CsUsdcLib.Keccak.hash(pub);
         byte[] a = new byte[20];
         System.arraycopy(h, 12, a, 0, 20);
-        return CsUsdcLib.Hex.of(a);
+        return CsUsdcLib.Enc.of(a);
     }
 
     /** 65 bytes r ‖ s ‖ v of d over digest: deterministic nonce, low-s, v 27 or 28. */
@@ -116,7 +116,7 @@ final class Sign {
     static String text(byte[]... sigs) {
         StringBuilder sb = new StringBuilder();
         for (byte[] s : sigs) {
-            sb.append(CsUsdcLib.Hex.of(s));
+            sb.append(CsUsdcLib.Enc.of(s));
         }
         return sb.toString();
     }

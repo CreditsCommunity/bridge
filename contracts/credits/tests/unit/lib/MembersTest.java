@@ -9,7 +9,7 @@ import java.util.TreeMap;
 final class MembersTest {
 
     static String hx(byte[] b) {
-        return CsUsdcLib.Hex.of(b);
+        return CsUsdcLib.Enc.of(b);
     }
 
     /** evm wallet of test member i: 0x + 40 hex of i + 1 (non-zero). */
@@ -46,7 +46,7 @@ final class MembersTest {
         String[] e = TestJson.strings(m.get("evmWallets"));
         List<String> out = new ArrayList<>();
         for (int i = 0; i < s.length; i++) {
-            out.add(s[i] + ":" + CsUsdcLib.Base58.encode(CryptoTest.h(w[i])) + ":" + e[i]);
+            out.add(s[i] + ":" + CsUsdcLib.Enc.encode(CryptoTest.h(w[i])) + ":" + e[i]);
         }
         return String.join(",", out);
     }

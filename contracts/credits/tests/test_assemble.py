@@ -186,6 +186,8 @@ def test_module_copied_verbatim():
         assert "//@MODULES" not in gen, name
         for mod in c["modules"]:
             src = next(CREDITS.glob(f"src/*/{mod}.java")).read_bytes().decode("utf-8")
+            if "types" in c and "// type:" in src:      # the type subset (L3): test_types_subset
+                continue
             assert gen.count(src) == 1, f"{mod} not verbatim exactly once in gen/{name}.java"
 
 
@@ -248,3 +250,49 @@ def test_one_top_level_type(tmp_path):
     assert r.returncode == 1
     out = r.stdout + r.stderr
     assert "top-level" in out and "CsUsdcLib" in out
+
+
+def sub_contract(root, types):
+    """A test contract CsUsdcSub: CsUsdcLib's outer and modules, with "types" (plan Task 6b, L3)."""
+    m = manifest(root)
+    lib = m["contracts"]["CsUsdcLib"]
+    text = (root / "src" / "lib" / "LibOuter.java").read_text().replace("final class CsUsdcLib", "final class CsUsdcSub")
+    text = text.replace("private CsUsdcLib()", "private CsUsdcSub()")
+    (root / "src" / "lib" / "SubOuter.java").write_text(text)
+    m["contracts"]["CsUsdcSub"] = {**lib, "outer": "src/lib/SubOuter.java", "types": types}
+    save(root, m)
+
+
+def test_types_subset(tmp_path):
+    root = tree(tmp_path)
+    sub_contract(root, ["Mint", "Burn"])
+    r = run(root)
+    assert r.returncode == 0, r.stdout + r.stderr
+    gen = (root / "gen" / "CsUsdcSub.java").read_text()
+    lines = [l for l in gen.splitlines() if "// type:" in l]
+    assert len(lines) == 17
+    kept = {l.split("// type:")[1] for l in lines if l.strip().startswith('"')}
+    assert kept == {"SignerSet", "Genesis", "Mint", "Burn"}
+    for l in lines:
+        name = l.split("// type:")[1]
+        assert l.strip().startswith('"' + name + "(") if name in kept else l.strip() == f"null, // type:{name}"
+    # the aggregate keeps every string, verbatim
+    lib = (root / "gen" / "CsUsdcLib.java").read_text()
+    assert sum(1 for l in lib.splitlines() if "// type:" in l and l.strip().startswith('"')) == 17
+    # it compiles (when a JDK is at hand)
+    javac = shutil.which("javac")
+    if javac:
+        stubs = sorted(str(p) for p in (CREDITS / "tests" / "stubs").rglob("*.java"))
+        out = tmp_path / "classes"
+        c = subprocess.run([javac, "--release", "11", "-encoding", "UTF-8", "-d", str(out), *stubs,
+                            str(root / "gen" / "CsUsdcSub.java")], capture_output=True, text=True)
+        assert c.returncode == 0, c.stderr
+
+
+@pytest.mark.parametrize("types", [["Nope"], ["Mint", "Mint"], "Mint"])
+def test_types_subset_refused(tmp_path, types):
+    root = tree(tmp_path)
+    sub_contract(root, types)
+    r = run(root)
+    assert r.returncode == 1, types
+    assert "types" in r.stdout + r.stderr

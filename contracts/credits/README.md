@@ -77,7 +77,7 @@ the CI `size` job lists it without gating it. There are two:
 
 - `CsUsdcLib` (`src/lib/LibOuter.java`): the aggregate of every `lib` and `shared` module, for the unit
   tests. It declares all four bridge constants and is not a `SmartContract`.
-- `CsUsdcProbe` (`src/lib/ProbeOuter.java`): a small deployable `SmartContract` (`Err`, `Hex`, `Keccak`)
+- `CsUsdcProbe` (`src/lib/ProbeOuter.java`): a small deployable `SmartContract` (`Err`, `Enc`, `Keccak`)
   for the harness and for Task 3's size probe on the private network. Its constant `PROBE_PAD` sizes the
   nested class `Pad`, which `build.py` writes in place of the line `    //@PROBE_PAD`: `PROBE_PAD`
   characters of distinct string constants, 1,000 per constant (about 1.03 B of byte code per character).
@@ -134,10 +134,38 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcLib` (test) | 3 | 25,187 | 12 | 26,638 (26,638 / 26,560) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 3 | 5,574 | 5 | 6,578 (6,578 / 6,500) |
 | `CsUsdcLib` (test) | 6 | 41,755 | 18 | 43,389 (43,389 / 43,311) |
+| `CsUsdcLib` (test) | 6b | 36,825 | 15 | 38,366 (38,366 / 38,288) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`) | 6b | 7,133 | 5 | 8,137 (8,137 / 8,059) |
 
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
 `Excluder` 173 (the rest is the outer class's longer InnerClasses table). `CsUsdcProbe` is unchanged.
+
+Task 6b (size levers, no feature change): `Hex`, `Base58` and `Addr` merged into `Enc` (L4); `Eip712` split into
+its core and `Claims`, for Custody only (L2); `Parsed` folded into `Cert` and `Excluder` replaced by a mask of
+member indexes (L4); fixed error details without string concatenation (L5); a per-contract certificate type
+subset (L3, below). The lib aggregate went from 41,755 to 36,825 B (`Cert` 8,671, `Members` 2,267, `Seqs` 1,186,
+`Done` 1,044). `CsUsdcProbe` grew by 1,559 B because `Enc` replaces the smaller `Hex`.
+
+### Minimal manifests (Task 6b, L1)
+
+Each contract lists only the lib modules it uses (the assembler refuses a missing `requires`; `forbid` keeps `Json`
+out of Custody) and, with `"types"`, only the certificate type strings it accepts or emits (L3: the others become
+`null` at their index, `Cert.C_*` unchanged; `SignerSet` and `Genesis` are always kept). The intended lists, for
+the contract tasks to write into `manifest.json` (shared modules of Tasks 7-8 come on top):
+
+| Contract | lib modules | `"types"` (targets, then the types it emits as records) |
+|---|---|---|
+| Token | `Err Amt Enc Recs Keccak Secp Eip712 Json Merkle Cert` | `VaultView Mint ExchangeDebits Decision`; `Burn ExchangeCredit RelayerFlag Participation` |
+| Custody | `Err Amt Enc Recs Keccak Secp Eip712 Claims Merkle Cert` (forbid `Json`) | `VaultView Burn RelayerStatus Decision`; `Slashed RelayerFlag` |
+| Exchange | `Err Amt Enc Recs Keccak Secp Eip712 Json Merkle Cert` | `ExchangeCredit Payout Decision` |
+| Registry | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `Slashed RelayerFlag ConditionsDay VoteOutcome BootstrapConditions Decision`; `RelayerStatus` |
+| Attest | `Err Enc Keccak Secp Eip712 Json Cert` | `RelayerStatus Decision`; `ConditionsDay RelayerFlag Participation` |
+| Tally | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `RelayerStatus Participation Payees Decision`; `VoteOutcome RelayerFlag Payout` |
+| Gov | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `Slashed`; `Decision` |
+
+`Recs` and `Amt` are listed only where the contract's own records or amounts need them; a port that still pulls
+them elsewhere (the legacy code uses `Recs` widely) should be rewritten rather than the module added.
 
 ## Deploy (private network, Task 3)
 

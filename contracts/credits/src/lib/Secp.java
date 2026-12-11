@@ -1,5 +1,5 @@
 //! module: Secp
-//! requires: Eip712 Hex Keccak
+//! requires: Eip712 Enc Keccak
     /**
      * secp256k1 public key recovery (Ethereum ecrecover), pure Java; copied from
      * probes/executor/SigProbe.java. Low-s only: a high-s signature recovers nothing.
@@ -50,7 +50,7 @@
             Eip712.put32(pub, 0, ax);
             Eip712.put32(pub, 32, ay);
             byte[] h = Keccak.hash(pub);
-            return Hex.of(Arrays.copyOfRange(h, 12, 32));
+            return Enc.of(Arrays.copyOfRange(h, 12, 32));
         }
 
         // Jacobian coordinates (X, Y, Z); Z = 0 is the point at infinity

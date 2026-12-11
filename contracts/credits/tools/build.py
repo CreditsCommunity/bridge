@@ -242,8 +242,8 @@ def head_commit():
     return r.stdout.decode().strip() if r.returncode == 0 else "0" * 40
 
 
-def check_commit(name, commit):
-    """--deploy: commit exists and its gen/NAME.java is the file built."""
+def check_commit(name, commit, gen_text=None):
+    """--deploy: commit exists and its gen/NAME.java is the file built (gen_text, else the working file)."""
     prefix = git("rev-parse", "--show-prefix")
     if prefix.returncode != 0:
         raise Fail(f"--deploy needs a git checkout to check --commit {commit}")
@@ -254,7 +254,8 @@ def check_commit(name, commit):
     r = git("show", f"{commit}:{path}")
     if r.returncode != 0:
         raise Fail(f"--commit {commit} has no {path}")
-    if r.stdout != (ROOT / "gen" / f"{name}.java").read_bytes():
+    built = gen_text.encode("utf-8") if gen_text is not None else (ROOT / "gen" / f"{name}.java").read_bytes()
+    if r.stdout != built:
         raise Fail(f"gen/{name}.java differs from {path} at {commit}: the pointer would name other text")
 
 
@@ -266,8 +267,11 @@ def sha256_classes(classes):
     return h.hexdigest()
 
 
-def build(name, consts=None, out=None, network=None, deploy=False, commit=None):
-    """Build NAME into out/NAME (see the module doc); returns the report dict. Raises Fail."""
+def build(name, consts=None, out=None, network=None, deploy=False, commit=None, gen_text=None):
+    """Build NAME into out/NAME (see the module doc); returns the report dict. Raises Fail.
+
+    gen_text replaces gen/NAME.java (tools/verify_deploy.py: the file at a commit); it is not compared
+    with what src/ produces now."""
     table, contracts = assemble.load_manifest()
     if name not in contracts:
         raise Fail(f"{name}: no such contract in manifest.json")
@@ -279,21 +283,22 @@ def build(name, consts=None, out=None, network=None, deploy=False, commit=None):
     if deploy and commit is None:
         raise Fail("--deploy needs --commit SHA")
     values = resolve_consts(name, c, table, network, consts)
-    gen = ROOT / "gen" / f"{name}.java"
-    if not gen.is_file():
-        raise Fail(f"gen/{name}.java missing (run tools/assemble.py)")
-    try:
-        fresh = assemble.generate(name)[f"{name}.java"]
-    except assemble.Fail as e:
-        raise Fail(str(e))
-    gen_text = gen.read_bytes().decode("utf-8")
-    if fresh != gen_text:
-        raise Fail(f"gen/{name}.java differs from what manifest.json and src/ produce (run tools/assemble.py)")
+    if gen_text is None:
+        gen = ROOT / "gen" / f"{name}.java"
+        if not gen.is_file():
+            raise Fail(f"gen/{name}.java missing (run tools/assemble.py)")
+        try:
+            fresh = assemble.generate(name)[f"{name}.java"]
+        except assemble.Fail as e:
+            raise Fail(str(e))
+        gen_text = gen.read_bytes().decode("utf-8")
+        if fresh != gen_text:
+            raise Fail(f"gen/{name}.java differs from what manifest.json and src/ produce (run tools/assemble.py)")
     if deploy:
         empty = [k for k, v in values.items() if v == ""]
         if empty:
             raise Fail(f"{name}: empty placeholder {' '.join(empty)}: give a value with --const (Decision 3)")
-        check_commit(name, commit)
+        check_commit(name, commit, gen_text)
     text = apply_consts(name, gen_text, values, table)
 
     out = pathlib.Path(out or ROOT / "build") / name

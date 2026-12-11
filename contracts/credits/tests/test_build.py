@@ -182,7 +182,9 @@ def test_sizes_consistent(tmp_path):
         classes = sorted((out / "CsUsdcProbe" / "classes").glob("*.class"))
         assert rep["classes"] == len(classes)
         assert rep["bytecode"] == sum(p.stat().st_size for p in classes)
-        assert rep["deploy_stream"] <= rep["deploy_api"] + 64
+        # the node's to_byte_stream() is smaller than the Thrift api.Transaction (which also carries
+        # timeCreation, balance, type and the Thrift field headers)
+        assert rep["deploy_stream"] < rep["deploy_api"]
         assert rep["deploy_api"] > rep["bytecode"] and rep["deploy_stream"] > rep["bytecode"]
         assert rep["deploy"] == max(rep["deploy_api"], rep["deploy_stream"])
         if pad == "20000":
@@ -213,3 +215,75 @@ def test_size_table(tmp_path):
     assert "| CsUsdcProbe (test) |" in table and "76,800" in table and "70,000" in table
     pointer = (tmp_path / "out" / "CsUsdcProbe" / "pointer.txt").read_text()
     assert f"USDC_TOKEN={USDC}" in pointer
+
+
+def node_byte_stream(tx):
+    """An independent model of csdb::Transaction::to_byte_stream() (node csdb/src/transaction.cpp put():
+    innerID 6 B, source and target as public keys, amount int32 + uint64, max fee uint16, currency
+    uint8, the user-field map as count uint8 then per field id int32, type char, uint32 size and the
+    bytes, the 64-byte signature, counted_fee uint16), for the deploy with one user field (id 0, the
+    serialized SmartContractInvocation)."""
+    import struct
+    code = deploy_tx._serialize(tx.smartContract)
+    return b"".join([
+        tx.id.to_bytes(6, "little"), tx.source, tx.target,
+        struct.pack("<iQ", tx.amount.integral, tx.amount.fraction), struct.pack("<H", tx.fee.commission),
+        struct.pack("<B", tx.currency),
+        struct.pack("<B", 1) + struct.pack("<i", 0) + struct.pack("<b", 2) + struct.pack("<I", len(code)) + code,
+        bytes(tx.signature), struct.pack("<H", 0),
+    ])
+
+
+def test_stream_is_the_node_byte_stream(tmp_path):
+    out = tmp_path / "out"
+    r = run_build(CREDITS, "CsUsdcProbe", "--const", "PROBE_PAD=1234", "--out", str(out))
+    assert r.returncode == 0, r.stdout + r.stderr
+    classes = [(p.stem, p.read_bytes()) for p in (out / "CsUsdcProbe" / "classes").glob("*.class")]
+    pointer = (out / "CsUsdcProbe" / "pointer.txt").read_text()
+    tx = deploy_tx.deploy_transaction("CsUsdcProbe", classes, pointer, 0, bytes(range(32)), 7)
+    s = deploy_tx.sizes(tx)
+    assert s["stream"] == len(node_byte_stream(tx)) == len(deploy_tx.signed_payload(tx)) + 71
+    assert report(out, "CsUsdcProbe")["deploy_stream"] == s["stream"]
+    # the deploy's address derives from the deployer, the inner id and the byte code sorted by class name
+    code = b"".join(b for _, b in sorted(classes))
+    assert tx.target == hashlib.blake2s(bytes(range(32)) + (7).to_bytes(6, "little") + code).digest()
+
+
+def test_pointer_command_reproduces_the_bytes(tmp_path):
+    """m2: the build: command of pointer.txt, run again with another --out, gives the same bytes."""
+    repo = CREDITS.parent.parent
+    out1 = tmp_path / "one"
+    r = run_build(CREDITS, "CsUsdcProbe", "--const", f"USDC_TOKEN={USDC}", "--const", "PROBE_PAD=777",
+                  "--commit", COMMIT, "--out", str(out1))
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = POINTER.fullmatch((out1 / "CsUsdcProbe" / "pointer.txt").read_text())
+    assert m, "pointer"
+    out2 = tmp_path / "two"
+    argv = m["command"].split()
+    assert argv[:2] == ["python3", "contracts/credits/tools/build.py"]
+    r = subprocess.run([sys.executable, *argv[1:], "--out", str(out2)], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    a, b = report(out1, "CsUsdcProbe"), report(out2, "CsUsdcProbe")
+    assert (a["sha256_java"], a["sha256_classes"]) == (b["sha256_java"], b["sha256_classes"])
+    assert m["sha"] == b["sha256_java"]
+
+
+def test_size_table_gate_fails(tmp_path):
+    """m3: a gated (non-test) contract above 76,800 B makes size_table.py exit 1 with a FAIL row."""
+    root = tree(tmp_path / "repo")
+    m = json.loads((root / "manifest.json").read_text())
+    m["contracts"]["CsUsdcProbe"]["test"] = False
+    m["consts"]["PROBE_PAD"]["default"] = "90000L"
+    (root / "manifest.json").write_text(json.dumps(m, indent=2) + "\n")
+    outer = root / "src" / "lib" / "ProbeOuter.java"
+    outer.write_text(outer.read_text().replace("PROBE_PAD = 0L;", "PROBE_PAD = 90000L;"))
+    r = subprocess.run([sys.executable, str(root / "tools" / "assemble.py")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    summary = tmp_path / "summary.md"
+    r = subprocess.run([sys.executable, str(root / "tools" / "size_table.py"), "--out", str(tmp_path / "out"),
+                        "--summary", str(summary)], capture_output=True, text=True)
+    assert r.returncode == 1, r.stdout + r.stderr
+    row = next(line for line in summary.read_text().splitlines() if line.startswith("| CsUsdcProbe |"))
+    assert "FAIL" in row and "ABOVE 76,800" in row
+    lib = next(line for line in summary.read_text().splitlines() if line.startswith("| CsUsdcLib (test) |"))
+    assert "FAIL" not in lib

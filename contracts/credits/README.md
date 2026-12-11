@@ -108,10 +108,15 @@ applied), `classes/*.class`, `pointer.txt` and `report.json` (`bytecode`, `class
   command. The node only checks that the source is not empty, and derives the address from the byte code
   alone, so the pointer and a reproducible build stand in for the source.
 - **Deploy size.** `deploy_tx.py` builds the real deploy transaction (pointer source, classes sorted by
-  class name, `hashState ""`, `lang 0`, the token standard) and gives two sizes: the Thrift-binary
-  `api.Transaction` and the node's byte stream (the signed payload plus the 64-byte signature). `deploy` is
-  the larger; Task 3 calibrates which one the node applies. `--report` prints them against the 70,000 B
-  byte-code target and the 76,800 B gate; `--gate BYTES` exits 1 above `BYTES`.
+  class name, `hashState ""`, `lang 0`, the token standard) and gives two sizes:
+  - `stream`: exactly the node's `csdb::Transaction::to_byte_stream()`, the signed payload plus 71 B (the
+    user field's id and type, the 64-byte signature and `counted_fee`). The node limits this size to
+    102,400 B (see Deploy below);
+  - `api`: the Thrift-binary `api.Transaction`, about 78 B more. The API limits each Thrift string to
+    102,400 B, not the whole message, so `api` is only a conservative bound.
+
+  `deploy` is the larger of the two. `--report` prints them against the 70,000 B byte-code target and the
+  76,800 B gate; `--gate BYTES` exits 1 above `BYTES`.
 - **`sha256_classes`** is the sha256, over the classes sorted by name, of name, a zero byte, the 8-byte
   big-endian length and the bytes; CI compares it between two runner images.
 
@@ -124,6 +129,10 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 |---|---|---:|---:|---:|
 | `CsUsdcLib` (test) | 2 | 25,187 | 12 | 26,638 (26,638 / 26,553) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 2 | 5,574 | 5 | 6,578 (6,578 / 6,493) |
+| `CsUsdcLib` (test) | 3 | 25,187 | 12 | 26,638 (26,638 / 26,560) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`) | 3 | 5,574 | 5 | 6,578 (6,578 / 6,500) |
+
+Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 
 ## Harness on the deployable bytes
 
@@ -159,7 +168,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 |---|---|
 | `assemble` | `assemble.py --check` and `test_assemble.py` |
 | `unit` | `unit.sh` per group (matrix; `lib` for now) |
-| `size` | `test_build.py`, then every contract built and measured; a non-test contract above 76,800 B fails, byte code above 70,000 B is flagged; table in the job summary |
+| `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract above 76,800 B fails, byte code above 70,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
 | `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py` |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

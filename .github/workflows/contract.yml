@@ -30,6 +30,10 @@ on:
         description: Run the jobs of the frozen CsUsdcBridge in contracts/credits/legacy (with network, its network job too)
         type: boolean
         default: false
+      deploy_probe:
+        description: Deploy CsUsdcProbe at three sizes on the private network (about 1.5 hours; the size calibration)
+        type: boolean
+        default: false
 
 concurrency:
   group: contract-${{ github.ref }}
@@ -107,7 +111,7 @@ jobs:
         run: python3 -m pip install --user --quiet pytest thriftpy2 base58
 
       - name: Build tests
-        run: python3 -m pytest contracts/credits/tests/test_build.py -q -p no:cacheprovider
+        run: python3 -m pytest contracts/credits/tests/test_build.py contracts/credits/tests/test_verify_deploy.py -q -p no:cacheprovider
 
       # every contract of manifest.json at its largest constants (Polygon network, a 44-character
       # REGISTRY_KEY, a 66-character SET0_HASH), the pointer naming this commit; a non-test contract
@@ -242,6 +246,81 @@ jobs:
             tr-official/*.jsonl
             tr-community/*.jsonl
             tr-*/harness-run/executor/executor.log
+          if-no-files-found: ignore
+
+  deploy-probe:
+    name: Deploy probe (private network, 5 nodes, mixed executors; the 102,400 B limit)
+    # dispatch with deploy_probe: true only. CsUsdcProbe at three pads (gate about 75,000 B; stream
+    # 102,400 B; stream 102,401 B), deployed with its pointer source from the bytes of tools/build.py,
+    # checked on every node, verify_deploy.py on the first (contracts/credits/README.md, Deploy)
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node, executors and the deploy probe as tokens.py
+        uses: ./.github/actions/credits-testnet
+        with:
+          node-ref: ${{ env.NODE_REF }}
+          hook: contracts/credits/tests/network/deploy_probe_net.py
+
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      # odd nodes run the community executor (EXECUTOR_JAR, set by the action), even nodes 1518; the
+      # probe goes through n1 and is deployed from the wallet of n5; no restart test
+      - name: Run private network
+        timeout-minutes: 130
+        working-directory: node
+        env:
+          NODES: '5'
+          TARGET_SEQ: '1500'
+          TIMEOUT_MIN: '100'
+          RESTART_AT: '0'
+          CONTRACTS: '1'
+          TOKENS: '1'
+          TOKENS_VIA: '1'
+          FUND: '1'
+          LOAD_SECONDS: '60'
+          CREDITS_CONTRACTS: ${{ github.workspace }}/contracts/credits
+          CREDITS_NODE: ${{ github.workspace }}/node
+          WORK: ${{ github.workspace }}/testnet-run
+        run: |
+          export EXECUTOR_JAR_ALT="$OFFICIAL_JAR" JAVA_HOME="$PROBE_JDK"
+          ci/testnet/run.sh build/client/node
+
+      - name: Probe result
+        if: always()
+        run: |
+          cat testnet-run/tokens.log 2>/dev/null || echo "no tokens.log"
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY" || true
+          import json
+          d = json.load(open("testnet-run/deploy_probe.json"))["facts"]
+          print("### Deploy probe\n\n| Deploy | Pad | Byte code | stream | api | Verdict | Fee paid |")
+          print("|---|---:|---:|---:|---:|---|---:|")
+          for e in d["deploys"]:
+              print(f"| {e['label']} | {e['pad']} | {e['bytecode']} | {e.get('stream')} | {e.get('api')} | "
+                    f"{e.get('verdict')} {e.get('refusal', '')} | {e.get('fee_paid', '')} |")
+          print(f"\ncalibration: `{json.dumps(d.get('calibration'))}`")
+          EOF
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-deploy-probe-${{ github.run_id }}
+          path: |
+            testnet-run/deploy_probe.json
+            testnet-run/tokens.json
+            testnet-run/tokens.log
+            testnet-run/contracts.log
+            testnet-run/fund.log
+            testnet-run/n*/executor.log
+            testnet-run/n*/node.log
           if-no-files-found: ignore
 
   # ---- frozen CsUsdcBridge (contracts/credits/legacy): dispatch with legacy: true only ----------------

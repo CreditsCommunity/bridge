@@ -16,9 +16,17 @@ hashState "", lang 0 and the contract's token standard, in a SmartContractInvoca
 non-optional field set (ci/testnet/contracts.py invocation()). Its signature is 64 zero bytes:
 signed_payload(tx) gives the bytes a deployer signs (the legacy smart_transaction payload).
 
-Two sizes; the gate takes the larger (Task 3 calibrates which one the node applies):
-- api: the Thrift-binary api.Transaction, what the API's string limit sees;
-- stream: the node's byte stream, the signed payload plus the 64-byte signature.
+Two sizes; the gate ("deploy" in build.py) takes the larger:
+- stream: exactly csdb::Transaction::to_byte_stream(), the size the node limits to
+  Consensus::MaxTransactionSize = 102,400 B (the API's validator, csnode/src/itervalidator.cpp:530,
+  answers "Transaction is too large."; consensus checks it again, solver/src/smartcontracts.cpp:1193
+  and solver/src/states/trustedstage1state.cpp:222). It is the signed payload plus STREAM_EXTRA = 71 B:
+  the user field's int32 id and char type (5 B), which the signed form leaves out, the 64-byte
+  signature and the uint16 counted_fee (csdb/src/transaction.cpp put()). Calibrated on the private
+  network by Task 3 (contracts/credits/README.md, Deploy).
+- api: the Thrift-binary api.Transaction. The API limits each Thrift string separately
+  (api/src/csconnector.cpp kStringLimit, the same 102,400 B), not the whole message, so this is only a
+  conservative bound: it is about 78 B above stream and is kept in the gate for that margin.
 """
 import hashlib
 import os
@@ -35,6 +43,8 @@ POINTER_MAX = 1024          # ruling B2
 CURRENCY_CS = 1
 TT_DEPLOY = 1               # api.TransactionType: contract deployment
 SIGNATURE_BYTES = 64
+# to_byte_stream() beyond the signed payload: user field id (int32) + type (char), signature, counted_fee
+STREAM_EXTRA = 4 + 1 + SIGNATURE_BYTES + 2
 DEPLOY_MAX_FEE = 9000.0     # CS; the legacy network deploy's (a large contract costs far more than 10 CS)
 
 _thrift = {}
@@ -134,8 +144,9 @@ def signed_payload(tx) -> bytes:
 
 
 def sizes(tx) -> dict:
-    """{"api": Thrift-binary api.Transaction, "stream": signed payload + 64-byte signature}."""
-    return {"api": len(_serialize(tx)), "stream": len(signed_payload(tx)) + SIGNATURE_BYTES}
+    """{"api": Thrift-binary api.Transaction (a conservative bound), "stream": the node's
+    to_byte_stream(), the size it limits to 102,400 B}. The deploy has one user field (id 0)."""
+    return {"api": len(_serialize(tx)), "stream": len(signed_payload(tx)) + STREAM_EXTRA}
 
 
 def const_text(value) -> str:

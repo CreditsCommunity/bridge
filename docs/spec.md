@@ -15,7 +15,7 @@ Decisions D1–D25 are taken ([§14](#14-open-decisions)); the questions revisio
 document (`contracts/evm/`, deployed on Polygon Amoy) and needs no change for revision 9. The single Credits
 contract of revision 8 is built (`contracts/credits/legacy/`, Tasks 1–19) but cannot be deployed; the seven contracts
 of revision 9 and the relayer are not built yet. The owner accepted the defaults of Q1–Q8 on 2026-12-11
-(Q7 was then superseded by the `SET0_HASH` genesis of revision 9.1). **Revision 9.1** (2026-12-11) answers the
+(Q7 was then superseded by the `SET0_HASH` genesis of revision 9.1, and Q2 changed from (A) to (B) in revision 9.5). **Revision 9.1** (2026-12-11) answers the
 security review of revision 9 (1 Critical, 6 High, 10 Medium, 8 Low; `notes/2026-12-11-spec-rev9-security-review.md`,
 local): where each finding is handled is in [§15](#15-review-findings-and-where-they-are-addressed). **Revision
 9.2** answers the re-review of 9.1 (N1–N10) and **revision 9.3** the re-review of 9.2 (P1–P5), in the same
@@ -23,11 +23,17 @@ file, both mapped in §15. The re-review of 9.2 found no Critical or High findin
 **Revision 9.4** answers the check of revision 9.3 (R1–R4, same file), adds the per-channel checksums, an
 order-independent accumulator at each end (owner decision 2026-12-11, an alarm, never a gate: [§7.11](#711-channel-checksums)) and folds in the wording that
 the split plan (`docs/superpowers/plans/2026-12-11-credits-split.md`) and its pre-flight scan relied on.
+**Revision 9.5** (owner decisions of 2026-12-11, after the size spike of the split plan's Task 6b) raises the
+byte-code target to 90,000 B and the deploy gate to 100,352 B (98 KiB, measured as the node's `to_byte_stream`),
+replaces the size estimates with the spike's measured live code ([§5.15](#515-size-budgets-and-deploy)), and adopts
+Q2 option (B): Custody applies end-of-life bond releases from Gov decisions of kind `bondRelease`, still refusing
+any release that breaks a condition it can check itself ([§5.6.5](#565-end-of-life)).
 
 **Revision history.**
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.5 | 2026-12-11 | Owner decisions after the Task 6b size spike: byte-code target 90,000 B per contract (`-g:none`, no shrinker; was 70,000), deploy gate 100,352 B = 98 KiB measured as `to_byte_stream` (was 76,800), node limit 102,400 B; the stop rule (§5.15); the estimates replaced by the spike's live code (Token ≈ 97, Custody ≈ 107, Exchange ≈ 98, Registry ≈ 81, Attest ≈ 77, Tally ≈ 78, Gov ≈ 82 KB) with the remaining feature-neutral levers (5–10 KB). Q2 changed from (A) to (B): end-of-life bond releases are Gov decisions of the new kind `bondRelease` (14, majority, 7 days), which Custody applies only when its own hard checks hold; Custody drops `userUsdcAtBlock` (§5.1, §5.4, §5.6, §5.9.3, §5.12, §3.3 items 22 and 31, §8.10, I14, I27, I30). No shrinker in version 1 (Q5 unchanged) |
 | 9.4 | 2026-12-11 | Fixes from the check of revision 9.3: at most 8 open credits per wallet and the last 256 of the 1,024 open slots only for wallets with no open credit, minimum swap fee 0.05 csUSDC (R1); `ExchangeCredit` at a majority in §3.1 and §7.10, the swap fee of conversions as a debit of kind 2, `swapFee` and `conversionMax` in Token and Exchange (R2); source roots hash each record as created and are computed when the bucket's last id is created (R3); relayers deliver every claim untouched for 30 days, up to 16 per cycle, eviction after 180 days (R4). Per-channel order-independent checksums (counter and accumulator at each end) in every contract, `getChannels()`, the channel words in the snapshots and the digest of all seven contracts, I29 (owner decision 2026-12-11). Wording from the split plan: `ExchangeDebits` payload with `creditId`, orphan flag cleared at a majority, `bindUpdate`/`leaveBond` with `nodeWallet`, `Burn` at a majority in §5.6.2, deposits 2–1,000 USDC, Custody's `bondAmount` from kind `bond` only, the community vote in block time, Tally's 0.001 reading, Registry's `inactiveSince`, §3.3 order |
 | 9.3 | 2026-12-11 | Fixes from the re-review of revision 9.2: Custody counts keys per bond record like Registry, `slashUnbound` refused while `signerKeys` is full (P1); swap fee on every `toExchange`, at least 0.01 csUSDC (P2); every debit names its credit, Token pays it only up to that credit's residual, a false credit's debits are void and create no shortfall, `ExchangeCredit` at a majority, `voidShortfall` only for bugs (P3); relayers deliver claims untouched for 30 days, eviction of undeliverable claims after 90 days, Exchange's CS dust to the next pot (P4); wording (P5) |
 | 9.2 | 2026-12-11 | Fixes from the re-review of revision 9.1: no global throttle, a mint never refused by any table or cap (N1, N2); `voidShortfall` at two thirds to recover the debit channel after a false credit (N3, Q9); folded record roots (N4); Registry keeps every key's `Bind`, Custody binds keys in any order, sets with superseded unbound keys may be signed, `slashUnbound` against a key bound elsewhere (N5); the real source of a reimbursement (N6); Custody's status counters survive compaction (N7); conversions skip contract addresses, stale claims evicted after 90 days (N8); N9, N10 |
@@ -250,7 +256,7 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 | Topic | Decision |
 |---|---|
 | Asset | Native USDC on Polygon PoS (6 decimals) ↔ csUSDC on Credits (6 decimals), 1 to 1, same units on both sides (D23) |
-| Credits contracts | Seven contracts (D25): Token, Custody, Exchange, Registry, Attest, Tally, Gov, coordinated by relayer certificates; each ≤ 70 KB of byte code, deployed with a pointer source and a reproducible build |
+| Credits contracts | Seven contracts (D25): Token, Custody, Exchange, Registry, Attest, Tally, Gov, coordinated by relayer certificates; each ≤ 90 KB (90,000 B) of byte code and ≤ 100,352 B per deploy (revision 9.5), deployed with a pointer source and a reproducible build |
 | Polygon contract | `UsdcVault`: deposits, claims with EIP-712 threshold signatures, signer set, founders, whitelist, caps, gas pool; no bonds (D18) |
 | Relayer conditions | 100,000 CS bond; ≥ 500,000 CS of incoming 1-year delegations to the node wallet from other wallets; a real trusted signer in the last 30 days; a full node (D18) |
 | Admission | Before activation: automatic for anyone meeting the conditions, attested by the other applicants ([§5.14](#514-bootstrap-and-genesis)). After activation: the same conditions, attested by `T` relayers, plus the community vote: yes from at least one third of the active relayers and from at least one third of all eligible voters (community nodes with ≥ 500,000 CS of one-year delegations, relayers included) within 14 days (D18, D19) |
@@ -485,8 +491,9 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    to link it first, the project then redeploys Custody alone before the second wave, and nobody else's bond
    is locked by that genesis. Sybil founders who activate Registry in `Bootstrap` force a redeploy of
    Registry and Custody before anything else exists (N6, D10).
-22. **The last members at end of life** (Task 17). At their final release the last two members still hold
-   signer keys the vault cannot drop (a set needs 2) and get their bonds back. With `userUsdc` = 0 nothing is
+22. **The last members at end of life** (Task 17). At their final release (since revision 9.5 a `bondRelease`
+   decision of key `final`, which Custody applies only after 730 days or a view of an empty vault, item 31) the
+   last two members still hold signer keys the vault cannot drop (a set needs 2) and get their bonds back. With `userUsdc` = 0 nothing is
    left; at 730 days with funds left, `T` of these keys could sign false claims over the remaining funds with
    no bond at stake. Holders are told to withdraw well before.
 23. **The build is part of what users trust** (D25). The deploy carries a pointer source; users rely on the
@@ -525,6 +532,17 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    Custody applied the set (possible only if the key is bound to another node wallet, which only its holder
    can arrange) is slashed by anyone with `slashUnbound`; so no relayer can hold the set chain or keep an
    unslashable key.
+31. **End-of-life releases by Gov decision** (Q2 option B, owner decision 2026-12-11, revision 9.5, for size).
+   After a block, a bond of a member at the block leaves Custody only on a `bondRelease` decision passed and
+   certified at a **majority** ([§5.6.5](#565-end-of-life)). Custody refuses any release that breaks a condition
+   it checks itself (the final release before 730 days without a view of an empty vault after the block; an early
+   release before 365 days, of a member still in its copy, or less than 30 days after the vault dropped it; a
+   slashed bond). What it no longer checks is the 1 % condition (`userUsdc` below 1 % of its value at the block)
+   for an early release between 365 and 730 days: a colluding majority can release a member that **already left
+   the set and the vault** while funds above 1 % remain. That key signs nothing the vault accepts any more; what is
+   lost is the bond behind the false signatures it made while it was a member and that are proven only after the
+   release. A majority can also **withhold** releases, which keeps bonds locked and harms no user. Relayers check
+   the whole rule before voting and signing.
 
 The bound on the loss from (1) is the vault cap itself, spread over time by the daily cap and the
 24-hour delay (item 1). The vault cap is no longer bound to the bonds (D20; the former rule I18
@@ -556,7 +574,8 @@ proposal ([§8.7](#87-governance)) and signed to the vault by `T` relayers ([§6
 - **Seven Credits contracts** (Java, `SmartContract` v3; decision D25, [§5](#5-credits-contracts)).
   A Credits transaction, deploys included, is refused above 100 KiB, and the single contract of
   revision 8 is about 300 KB of byte code ([§13.1](#131-verified)). Each of the seven is designed for
-  at most about 70 KB of byte code without any shrinker ([§5.15](#515-size-budgets-and-deploy)).
+  at most 90,000 B of byte code without any shrinker (revision 9.5; 70 KB until 9.4), with each deploy at most
+  100,352 B ([§5.15](#515-size-budgets-and-deploy)).
   Credits contracts cannot call or pay each other, so the seven never interact on chain: **relayers
   carry facts between them as certificates** ([§5.4](#54-certificates)).
   - **Token** (`CsUsdcToken`, token standard v1): the csUSDC ledger, mints by certificate, burn
@@ -638,7 +657,8 @@ relayers with certificates, each deployed as byte code with a pointer source and
 build ([§5.15](#515-size-budgets-and-deploy)). The study proposed five; a measured shrinker gain of
 only 4–10 % (ProGuard 7.7.0, 2026-12-10, [§13.1](#131-verified)) left its Token at about 89–95 KB,
 too close to the hard limit, so revision 9 uses **seven**, each designed for at most about 70 KB of
-byte code with `javac -g:none` and no shrinker. Revision 8's rules for the single contract
+byte code with `javac -g:none` and no shrinker; revision 9.5 raises the target to **90,000 B** after the
+measured spike of the split plan's Task 6b ([§5.15](#515-size-budgets-and-deploy)). Revision 8's rules for the single contract
 `CsUsdcBridge` apply unchanged unless this section moves them, splits them or says otherwise; the
 contract built in Tasks 1–19 of the Credits contract plan is the reference implementation of those
 rules (`contracts/credits/legacy/README.md`).
@@ -651,13 +671,17 @@ rules (`contracts/credits/legacy/README.md`).
    `Addr`, `Recs`, `Json` 12.3 KB; `Keccak` 2.0; `Secp` 3.6; the certificate engine and signer-set copy
    about 6.3; the state gate and lazy runner about 3), so about 43 KB of features fit in each. Revision
    8's features are about 276 KB, plus the certificate code: seven contracts at the least
-   ([§5.15](#515-size-budgets-and-deploy)).
+   ([§5.15](#515-size-budgets-and-deploy)). **Measured (revision 9.5):** the size spike of the split plan's
+   Task 6b found the live base at about **40–45 KB** per contract (the slimmed lib 26.5–32.2 KB live, of which the
+   certificate engine alone is 11.5–12.5 KB, plus about 13 KB of shared modules: core, copy, genesis, decisions,
+   snapshot, channels, relay dispatch), so the 70 KB target was off by about 15 KB per contract; the owner raised
+   it to 90,000 B rather than move features.
 2. **Slashing by proof stays trustless for direct false claims (S1).** `proveFalseSignature` needs
    the withdrawal records and the CS bonds in the same contract, so that a proof slashes at once,
    whatever the relayers do. That core is about **54 KB** with its share of the base (records, roots
    and folds 11.1, proof 5.3, Merkle 1.2, `Bind` 2.5, EIP-712 for `Claim`, `Bind` and certificates
-   4, bonds 9, reserve and key history 2.5, helpers and crypto 17.9) and cannot also hold the csUSDC
-   ledger and the mints (about 20 KB more) within 70 KB. Custody therefore holds records, proofs and
+   4, bonds 9, reserve and key history 2.5, helpers and crypto 17.9; revision 9 estimates) and cannot also hold
+   the csUSDC ledger and the mints (about 20 KB more) within one contract. Custody therefore holds records, proofs and
    bonds, and Token holds the ledger; **Custody creates each withdrawal record from a `Burn`
    certificate of Token's burn request** ([§5.6.2](#562-withdrawal-records)). The trust cost is set
    out below the table.
@@ -667,15 +691,15 @@ rules (`contracts/credits/legacy/README.md`).
    unspent rest, swap fees) goes back to Token as a debit ([§5.7](#57-exchange)). The csUSDC that
    backs Exchange sits in one reserved account, `EXCHANGE`, in Token's ledger.
 
-| Contract | State it holds | Methods | CS held | Byte code, `-g:none` (est., ±15 %) |
+| Contract | State it holds | Methods | CS held | Byte code, `-g:none`: live code of the Task 6b spike (revision 9.5) |
 |---|---|---|---|---:|
-| **Token** `CsUsdcToken` (token standard v1) | csUSDC ledger with `EXCHANGE`, allowances, supply, dust, `buybackFund`; minted ids and mint records; burn requests and credit records to Exchange (in full, then bucket roots); applied debits and shortfalls; Token parameters; vault view; copy; pause (two levels); block | token methods, `mint`, `reportMintSigs`, `burnForEvm`, `migrate`, `toExchange`, `pause`, `approveUnpause`, `relay`, getters | none (`payable` throws) | ≈ 64 KB |
-| **Custody** `CsUsdcCustody` | withdrawal records, bucket and fold roots; bond deposits; bonds with their `Bind` data and signer keys; slash reserve and appeals; Custody parameters; vault view; copy; pause (one level); block and end of life | `payable` `bond`, `bindBond`, `bindUpdate(nodeWallet, …)`, `lockBond`, `leaveBond(nodeWallet, …)`, `withdrawBondDeposit`, `withdrawBond`, `releaseExcessBond`, `proveFalseSignature`, `slashUnbound`, `appeal`, `payReserve`, `pause`, `approveUnpause`, `relay`, getters (text, not JSON) | bond deposits, bonds, reserve | ≈ 68–71 KB |
-| **Exchange** `CsUsdcExchange` | asks, band, daily statistics; applied credits and the credit caps' window; debit records (in full, then bucket roots); reward pots and payout lists; CS claims; Exchange parameters; copy | `payable` `ask`, `cancelAsk`, `deliverCs`, `claimCs`, `relay`, getters | ask escrow, CS bought, rewards, claims | ≈ 70 KB (≈ 78 with bids) |
-| **Registry** `CsUsdcRegistry` | relayer records and statuses with the `Bind` signatures of every key they had, key history and nonce floors (M1), signer sets (source of truth), versions, Bootstrap conditions, genesis | `applyRelayer`, `cancelApplication`, `setSignatureUrl`, `setRelayerReturn`, `rotateSigner`, `leave`, `activate`, `activateBootstrap`, `updateStatus`, `post`, `relay`, getters | none | ≈ 68 KB |
-| **Attest** `CsUsdcAttest` | attestation tallies (`conditions`, `participation`), condition runs, trusted days, a mirror of the relayer records, versions, copy | `attest`, `relay`, getters | none | ≈ 62 KB |
-| **Tally** `CsUsdcTally` | voters and votes, digests and the snapshots they cover, participation per epoch, payee lists, reward shares, copy | `registerVoter`, `submitVoters`, `voteApplication`, `submitDigest`, `closeAccounting`, `relay`, getters | none | ≈ 65 KB |
-| **Gov** `CsUsdcGov` | proposals and votes, the parameter master copy, versions, executed vault actions, slash records, copy | `propose`, `vote`, `execute`, `attachReserveList`, `relay`, getters | none | ≈ 65 KB |
+| **Token** `CsUsdcToken` (token standard v1) | csUSDC ledger with `EXCHANGE`, allowances, supply, dust, `buybackFund`; minted ids and mint records; burn requests and credit records to Exchange (in full, then bucket roots); applied debits and shortfalls; Token parameters; vault view; copy; pause (two levels); block | token methods, `mint`, `reportMintSigs`, `burnForEvm`, `migrate`, `toExchange`, `pause`, `approveUnpause`, `relay`, getters | none (`payable` throws) | ≈ 97 KB |
+| **Custody** `CsUsdcCustody` | withdrawal records, bucket and fold roots; bond deposits; bonds with their `Bind` data and signer keys; slash reserve and appeals; Custody parameters; vault view; copy; pause (one level); block; the end-of-life releases applied from `bondRelease` decisions (Q2-B) | `payable` `bond`, `bindBond`, `bindUpdate(nodeWallet, …)`, `lockBond`, `leaveBond(nodeWallet, …)`, `withdrawBondDeposit`, `withdrawBond`, `releaseExcessBond`, `proveFalseSignature`, `slashUnbound`, `appeal`, `payReserve`, `pause`, `approveUnpause`, `relay`, getters (text, not JSON) | bond deposits, bonds, reserve | ≈ 107 KB (≈ 103 with Q2-B) |
+| **Exchange** `CsUsdcExchange` | asks, band, daily statistics; applied credits and the credit caps' window; debit records (in full, then bucket roots); reward pots and payout lists; CS claims; Exchange parameters; copy | `payable` `ask`, `cancelAsk`, `deliverCs`, `claimCs`, `relay`, getters | ask escrow, CS bought, rewards, claims | ≈ 98 KB (without bids) |
+| **Registry** `CsUsdcRegistry` | relayer records and statuses with the `Bind` signatures of every key they had, key history and nonce floors (M1), signer sets (source of truth), versions, Bootstrap conditions, genesis | `applyRelayer`, `cancelApplication`, `setSignatureUrl`, `setRelayerReturn`, `rotateSigner`, `leave`, `activate`, `activateBootstrap`, `updateStatus`, `post`, `relay`, getters | none | ≈ 81 KB |
+| **Attest** `CsUsdcAttest` | attestation tallies (`conditions`, `participation`), condition runs, trusted days, a mirror of the relayer records, versions, copy | `attest`, `relay`, getters | none | ≈ 77 KB |
+| **Tally** `CsUsdcTally` | voters and votes, digests and the snapshots they cover, participation per epoch, payee lists, reward shares, copy | `registerVoter`, `submitVoters`, `voteApplication`, `submitDigest`, `closeAccounting`, `relay`, getters | none | ≈ 78 KB |
+| **Gov** `CsUsdcGov` | proposals and votes, the parameter master copy, versions, executed vault actions, slash records, copy | `propose`, `vote`, `execute`, `attachReserveList`, `relay`, getters | none | ≈ 82 KB |
 
 Every contract: Java 11, one top-level class (nested static classes allowed), `extends
 com.credits.scapi.v3.SmartContract`; only Token implements
@@ -683,12 +707,13 @@ com.credits.scapi.v3.SmartContract`; only Token implements
 decimals). No owner field, no admin method, no constructor privileges.
 
 **Where slashing could live, and what each choice costs** (the owner decides between the first
-two, Q2; the owner chose (A) on 2026-12-11):
+two, Q2; the owner chose (A) on 2026-12-11 and **changed it to (B)** the same day, revision 9.5, for size; the
+sizes in this table are revision 9's estimates, the measured ones are in [§5.15](#515-size-budgets-and-deploy)):
 
 | Option | Size | Trust cost |
 |---|---|---|
-| **(A) Custody: records, proofs and bonds together; ledger in Token; records from `Burn` certificates** (this revision) | core ≈ 54 KB, Custody ≈ 67–71 KB | A signature on a claim the records do not hold is slashed at once, with no certificate, as in revision 8. New: a colluding **majority** (equal to `T` for N ≤ 13) can certify a `Burn` that differs from Token's request: either an invented withdrawal (the power of an invented mint) or, by taking the id of a real request first, the **destruction of that user's withdrawal** (at most `dailyCap`, the largest single withdrawal); unslashable, caught by the watchdog (I1, I3), and the victim is reimbursable from the reserve because reimbursements are keyed to Token's burn requests ([§8.8](#88-slashing-by-proof)). Withdrawals need one relay more; withholding it equals withholding claim signatures ([§3.3](#33-what-is-not-protected) item 18) |
-| (B) As (A), with the end-of-life bond rules moved to Gov decisions | Custody ≈ 62–68 KB (−4 KB) | The final release of bonds after a block becomes a majority decision instead of a rule Custody applies by itself: a colluding majority could release its own bonds early and then sign over the remaining funds bond-free |
+| (A) Custody: records, proofs and bonds together; ledger in Token; records from `Burn` certificates (revisions 9 to 9.4) | core ≈ 54 KB, Custody ≈ 67–71 KB | A signature on a claim the records do not hold is slashed at once, with no certificate, as in revision 8. New: a colluding **majority** (equal to `T` for N ≤ 13) can certify a `Burn` that differs from Token's request: either an invented withdrawal (the power of an invented mint) or, by taking the id of a real request first, the **destruction of that user's withdrawal** (at most `dailyCap`, the largest single withdrawal); unslashable, caught by the watchdog (I1, I3), and the victim is reimbursable from the reserve because reimbursements are keyed to Token's burn requests ([§8.8](#88-slashing-by-proof)). Withdrawals need one relay more; withholding it equals withholding claim signatures ([§3.3](#33-what-is-not-protected) item 18) |
+| **(B) As (A), with the end-of-life bond rules moved to Gov decisions** (revision 9.5, adopted 2026-12-11) | Custody ≈ 62–68 KB (−4 KB) | Everything of (A). The release of a bond held by the end of life becomes a **majority** decision (`bondRelease`, [§5.6.5](#565-end-of-life)) instead of a rule Custody applies by itself. Custody still refuses a release that breaks a condition it can check itself: the final release before `blockedAt + 730 days` without a vault view after the block showing `userUsdc` = 0, or the release of a member still in its copy, not yet off the vault for 30 days, or before `blockedAt + 365 days`. What the majority adds: it can **withhold** releases (bonds stay locked; no user loses), and it can release a member that left the set once 365 days have passed although `userUsdc` is still at or above 1 % of its value at the block, which only the voters check ([§3.3](#33-what-is-not-protected) item 31). It cannot release bonds early at the final release, so the colluding-majority case of revision 9 (release its own bonds early, then sign bond-free) is closed by Custody's hard checks |
 | (C) Bonds in their own contract, proofs with the records, slashes carried at a majority | saves ≈ 9 KB in Custody | **Slashing is no longer trustless**: the slash reaches the bonds only by a certificate that the coalition that signed the false claim (a majority for N ≤ 13) can withhold |
 | (D) Proofs and bonds together, records certified to them (roots, next id) | saves ≈ 12 KB in Custody | The coalition can withhold or inflate the certified roots and next id, so its false claims stop being provable. Rejected |
 | (E) Everything in Token (the study's five-contract Token) | ≈ 99 KB, ≈ 89–95 KB with the measured shrinker | No new trust cost, but no safe margin under the 101 KB limit. Rejected |
@@ -838,6 +863,19 @@ version admissions and retirements, the bond amount and the conflict resolution 
 | `Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)` + payload `wallet:amount,...` (≤ 16) | relayers' delegation reads → Tally | `T` | `(epoch, nodeWallet)` once | a member of the copy; rev 8 `payees` list format; no `csReturn` (M3) |
 | `Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)` + payload `wallet:ppb,...` (shares of the pot in parts per 10⁹) | Tally accounting → Exchange | `T` | `(epoch, part)` once | Σ of the epoch's parts ≤ 10⁹ |
 | `Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)` + payload `key\|value` | Gov executed proposal → the contracts its kind names ([§5.9](#593-gov)) | the kind's: majority or `ceil(2N/3)` | `proposalId` once; per `(kind, key)` `seq` greater than the last applied | hard caps; delay if risk-raising |
+
+**End-of-life releases** (Q2 option B, revision 9.5). After a block, Custody releases the bond of a node wallet
+that was a member at `blockedAt` only on a `Decision` of kind **`bondRelease`** (kind 14), the existing `Decision`
+certificate with no new type:
+
+| Kind | Key / value | Pass (Gov) | Certified at | Key, order | In Custody |
+|---|---|---|---|---|---|
+| `bondRelease` | a node wallet (base58): the early release of a member the set could lose; or `final`: the final release of every bound bond / `—` | majority, only while Gov's block flag is set | majority | `proposalId` once; per `(bondRelease, key)` `seq` greater than the last applied | risk-raising: applied 7 days after arrival, waits while paused; refused `state` at arrival and skipped at application when a hard condition of [§5.6.5](#565-end-of-life) fails |
+
+Relayers vote for and sign a `bondRelease` only when the whole end-of-life rule of [§5.6.5](#565-end-of-life)
+holds in their own reading of the vault and of Custody, including the 1 % condition that Custody no longer
+checks. A refused certificate is not recorded, so the same one can be relayed again once Custody's conditions
+hold, within Gov's execution window.
 
 **Payload formats** (revision 8 §5.8 rules: decimals with `.` and no exponent, 6 decimals for csUSDC, CS and
 prices unless whole CS is stated, `1`/`0`/`u`, Credits wallets base58, Polygon addresses and hashes lowercase;
@@ -1023,7 +1061,8 @@ blockedDepositId`.
 | `signerKeys` | every signer key bound in Custody → node wallet, valid from/until (M1) | 2,048 |
 | `statusSeq` | the last applied `RelayerStatus` `seq` per node wallet, kept after the bond record is compacted, so an old status cannot replay against a later bond (N7) | 2,048, like `signerKeys` |
 | `slashReserveCs`, `pooledReserveCs`, `reservePayouts` | total reserve; reserve of compacted slashed records; executed payout lists still to pay | 4 lists × 16 |
-| `blocked`, `blockedAt`, `userUsdcAtBlock` | the block and the 1 % base | fixed |
+| `blocked`, `blockedAt` | the block (`userUsdcAtBlock`, the 1 % base, is gone in revision 9.5: the voters check the 1 % rule, Q2-B) | fixed |
+| `releases` | applied `bondRelease` decisions: the node wallets released early and the `final` flag; pending ones wait in the decisions table | 64 + 1 |
 
 #### 5.6.2 Withdrawal records
 
@@ -1111,7 +1150,8 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
      the pauses it started in Custody;
    - the vault view shows `signerNonce ≥ exitNonce`, and 30 days have passed since the view that first
      showed it (`removedFromVaultAt`); a node wallet never in any copy has the time rule alone;
-   - not slashed; while blocked, the end-of-life rule ([§5.6.5](#565-end-of-life)).
+   - not slashed; while blocked, the end-of-life rule ([§5.6.5](#565-end-of-life)): for a member at the block,
+     an applied `bondRelease`.
 5. **Amount (D20, D21).** `bondAmount` comes only from a `Decision` of kind `bond` (two thirds, at once; ≥
    `MIN_BOND` = 50,000 CS in code; a `param` of key `bondAmount` is refused `state`, since it would bypass the
    two thirds) and applies to later `bindBond` calls; existing bonds keep what they paid. A decrease sets
@@ -1159,18 +1199,34 @@ conversion, L1; no memo; the caller pays the fee through its `max_fee`, M8). Cus
 
 #### 5.6.5 End of life
 
-As built in Task 17 (SPEC-AMEND §8.10), with Custody's copy and vault view: the end of life binds the
-node wallets that were members at `blockedAt` = the `executedAt` carried by the `block` decision, the same
-in every target (L4); `userUsdcAtBlock` is
-the larger of the view held at the block and the first `withdrawOnly` view accepted after it. Reached at
-`blockedAt + 365 days` when the latest `userUsdc` is below 1 % of that base, and at `blockedAt + 730
-days` in any case. **Final release**: the end of life and either `now ≥ blockedAt + 730 days` or a
-`userUsdc` of 0 in a view accepted after the block. A bound bond leaves only at the final release, or
-earlier for a member the set could lose (a later set without it, the vault view showing it applied,
-`removedFromVaultAt + 30 days`) once the end of life is reached; `withdrawBond`, `releaseExcessBond` and
-the lazy release all apply this rule. At the final release Custody releases every bound bond by time
-alone, without any status from Registry: the last two members, whom no set can drop, leave this way
-(residual risk of [§3.3](#33-what-is-not-protected) item 22).
+**The rules** (as built in Task 17, SPEC-AMEND §8.10; unchanged in revision 9.5). The end of life binds the node
+wallets that were members of Custody's copy at `blockedAt` = the `executedAt` carried by the `block` decision, the
+same in every target (L4). The 1 % base is the larger of the `userUsdc` of the view held at the block and of the
+first `withdrawOnly` view accepted after it. The end of life is reached at `blockedAt + 365 days` when the latest
+`userUsdc` is below 1 % of that base, and at `blockedAt + 730 days` in any case. **Final release**: the end of life
+and either `now ≥ blockedAt + 730 days` or a `userUsdc` of 0 in a view accepted after the block. A bound bond of
+such a node wallet leaves only at the final release, or earlier for a member the set could lose (a later set
+without it, the vault view showing it applied, `removedFromVaultAt + 30 days`) once the end of life is reached.
+At the final release every bound bond is released by time alone, without any status from Registry: the last two
+members, whom no set can drop, leave this way (residual risk of [§3.3](#33-what-is-not-protected) item 22).
+
+**Who decides (Q2 option B, revision 9.5).** Custody no longer decides by itself when these rules hold: Gov does,
+by a `Decision` of kind `bondRelease` at a majority ([§5.4](#54-certificates), [§5.9.3](#593-gov)), which Custody
+applies 7 days after arrival. Custody keeps the **hard checks** it can make from its own state (block, copy, vault
+view, bond record), refuses (`state`) a certificate that fails them at arrival, and skips at application one that
+fails them then:
+
+- **key = a node wallet** (early release): blocked; `now ≥ blockedAt + 365 days`; the node wallet is not in
+  Custody's copy, the vault view shows `signerNonce ≥ exitNonce`, and `now ≥ removedFromVaultAt + 30 days`; its bond
+  is bound and not slashed. The 1 % condition is the voters' check only (Custody keeps no 1 % base).
+- **key = `final`**: blocked; and either `now ≥ blockedAt + 730 days`, or Custody's held vault view, of an hour
+  after `blockedAt`, shows `userUsdc` = 0. Every bound, unslashed bond becomes releasable, by time alone, the last
+  members included.
+
+An applied `bondRelease` only lifts the end-of-life hold. `withdrawBond`, `releaseExcessBond` and the lazy release
+then pay as before, under the other rules of [§5.6.3](#563-bonds) (not paused, not slashed, one emission per
+call). A bond slashed after the decision arrived is never released by it. Bonds of node wallets that were not
+members at `blockedAt` keep the rules of [§5.6.3](#563-bonds) items 3 and 4.
 
 ### 5.7 Exchange
 
@@ -1405,6 +1461,7 @@ so the users' window is unchanged and also holds against a coalition that bypass
 | `conflict` | deposit id / one of the two mint hashes | majority | Token | at once (ends the `mint-mismatch` pause) |
 | `reserve` | slashed node wallet or `pool` / `return`, `prover`, `reimburse\|0x<list hash>` | two thirds (D4) | Custody | 7 days |
 | `voidShortfall` | — / shortfall ids (≤ 64) | two thirds (N3, Q9) | Token | 7 days; only drops named entries of Token's shortfall table |
+| `bondRelease` | a node wallet or `final` / — | majority; only while Gov's block flag is set (Q2-B, revision 9.5) | Custody | 7 days; only when Custody's hard checks of [§5.6.5](#565-end-of-life) hold (relayers check the whole end-of-life rule before voting and signing) |
 
 **Reserve lists, appeals, pay-prover.** A `reimburse` proposal carries the keccak of its list text at
 propose time; `attachReserveList(proposalId, payload)` (A) attaches the list whose hash matches; votes are
@@ -1495,7 +1552,7 @@ of `Normal`. Getters, `relay`, `deliverCs`/`claimCs` and `post` are open in ever
 | Custody `proveFalseSignature`, applied `Burn` | yes | yes | — | yes |
 | Custody `payable` `bond`, `bindBond` | yes | no | — | no |
 | Custody `bindUpdate`, `lockBond`, `leaveBond`, `appeal`, `slashUnbound` | yes | yes | — | yes |
-| Custody `withdrawBond`, `withdrawBondDeposit`, `releaseExcessBond`, `payReserve` | yes | no | — | yes (end-of-life rule for bonds) |
+| Custody `withdrawBond`, `withdrawBondDeposit`, `releaseExcessBond`, `payReserve` | yes | no | — | yes (end-of-life rule for bonds: a member at the block needs an applied `bondRelease`, §5.6.5) |
 | Exchange `payable` `ask` | yes | — | — | no |
 | Exchange `cancelAsk`, `deliverCs`, `claimCs` | yes | — | — | yes |
 | Exchange applied `ExchangeCredit` | yes | — | — | yes (buys nothing) |
@@ -1588,33 +1645,64 @@ The deployer gains nothing: no key in any contract, no fee, no vote it would not
 `MaxTransactionSize` = 100 KiB (102,400 B), deploys included, with no compression; the API also caps each
 Thrift string (each class) at the same value. A deploy's overhead besides the classes is about 1–1.2 KB.
 
-**Budgets per contract.** Design target **≤ 70 KB (70,000 B) of byte code per contract with `javac
---release 11 -g:none`, without any shrinker**. CI gate: each deploy transaction (classes, pointer source,
-framing) **≤ 76,800 B (75 KiB)**, failing the build above it, which keeps at least 25 KiB under the limit
-for fixes. A shrinker is not part of the build (Q5); it may be added later only as extra margin (measured on the
-revision-8 contract: −4 % shrinking and optimizing, −10 % with renaming of non-serialized members,
-ProGuard 7.7.0, 2026-12-10).
+**Budgets per contract** (owner decision 2026-12-11, revision 9.5; revision 9 had 70,000 B and a 76,800 B gate).
+Design target **≤ 90,000 B of byte code per contract with `javac --release 11 -g:none`, without any shrinker**.
+CI gate: each deploy transaction (classes, pointer source, framing) **≤ 100,352 B (98 KiB)**, measured as the
+node's `csdb::Transaction::to_byte_stream()` (the only size the node checks, [§13.1](#131-verified)), failing
+the build above it; that keeps 2,048 B under the node's limit. With about 1–1.2 KB of deploy overhead, a contract
+at the target has about 9 KB of room below the gate for fixes. No shrinker is part of the build in version 1
+(Q5, unchanged); it may be added later only as extra margin (−4 % to −10 % on the revision-8 contract; 5–20 % on
+the spike's live code, ProGuard 7.7.0).
 
-Estimates, byte code with `-g:none`, ±15 % (study per-subsystem measurements; base ≈ 26–27 KB per contract;
-unmeasured until the plan builds them, [§13.2](#132-to-verify) item 13):
+**Stop rule** (plan Decision 19). Above 90,000 B of **measured** byte code after the feature-neutral levers below,
+work on that contract stops and the owner decides. If Custody's measured deploy size is above the 100,352 B gate at
+the split plan's Task 9 (its port, the first measure of live code), work stops and the owner decides; the option
+there is an **eighth contract**. No feature moves or goes without the owner.
 
-| Contract | Features (KB) | Total | Status |
+**Estimates** (revision 9.5): the live code of the size spike of the split plan's Task 6b (legacy code mapped to
+each contract, the slimmed lib with its per-contract type subset, stand-ins for the shared modules and new rules
+still to build, unused legacy methods removed by a shrink-only pass; the stand-ins are ±30 %, [§13.2](#132-to-verify)
+item 13). The fixed base is about 40–45 KB per contract (lib 26.5–32.2 KB live, shared modules about 13 KB), not
+the 26–27 KB revision 9 assumed.
+
+| Contract | Live byte code (KB) | lib / stand-ins / legacy (KB) | After the remaining levers (−5 to −10 KB) | Status against 90,000 B |
+|---|---:|---|---:|---|
+| Token | ≈ 97 | 32.1 / 27.2 / 37.6 | ≈ 87–92 | **close to the target**: may stay above it |
+| Custody | ≈ 107 | 32.2 / 28.4 / 46.7 | ≈ 93–98 with Q2-B (−4) | **close, at or above the target**; the spike overcounts about 8 KB (a second pause level, the claims of `CsBook`, `Json` getters), which would give ≈ 85–90 |
+| Exchange | ≈ 98 | 29.5 / 25.7 / 43.1 | ≈ 88–93 | **close to the target** (about 2 KB of bid code still counted) |
+| Registry | ≈ 81 | 29.5 / 14.9 / 36.8 | ≈ 71–76 | fits |
+| Attest | ≈ 77 | 26.5 / 17.7 / 32.8 | ≈ 67–72 | fits |
+| Tally | ≈ 78 (≈ 83 with accounting at the spec's 14 KB) | 27.8 / 17.7 / 32.9 | ≈ 68–78 | fits |
+| Gov | ≈ 82 | 28.4 / 14.2 / 39.3 | ≈ 72–77 (+ `bondRelease`, under 0.5) | fits |
+
+Token, Exchange and Custody are close to the target: the levers may not be enough, and the measured code of their
+port tasks decides. The channel checksums ([§7.11](#711-channel-checksums)) are counted in the spike's stand-ins.
+
+**Per-feature estimates of revision 9** (study per-subsystem measurements, ±15 %, on the 26–27 KB base that the
+spike disproved). The totals are superseded by the table above; the feature figures stay the estimate of a rule
+not yet built, which plan Decision 19 adds to a measured size to project it (plus 1 KB for the channel checksums):
+
+| Contract | Features (KB) | Total (rev 9) | Status (rev 9) |
 |---|---|---:|---|
 | Token | ledger 8, mints with reports 5, burn requests, credits and debits 5, credit residuals and void debits 1, record roots and folds 2, debit shortfalls and `voidShortfall` 1.3, genesis-address check 0.1, fee on `toExchange` 0.1, slices 2, vault view 1.5, two-level pause 6, block 2, EIP-712 for its types 2.5 | ≈ 64 | fits |
-| Custody | records 11.1, proof 5.3, Merkle 1.2, `Bind` and `Leave` 3.3, EIP-712 4, bonds 9 (with `lockBond`, `leaveBond`, binding in any order), `slashUnbound` 0.5, status counters 0.2, reserve, keys and appeals 3, end of life 4, emission 3, pause 2.5; getters as `\|`-separated text, without the `Json` helper (−2.4) | ≈ 68–71 | at the target, at its edge; the trustless core is ≈ 54 KB. If the measured size exceeds 70 KB, the proposed cut is Q2's option (B): the end-of-life bond rules move to Gov decisions (−4 KB), which needs the owner |
+| Custody | records 11.1, proof 5.3, Merkle 1.2, `Bind` and `Leave` 3.3, EIP-712 4, bonds 9 (with `lockBond`, `leaveBond`, binding in any order), `slashUnbound` 0.5, status counters 0.2, reserve, keys and appeals 3, end of life 4, emission 3, pause 2.5; getters as `\|`-separated text, without the `Json` helper (−2.4) | ≈ 68–71 | the trustless core is ≈ 54 KB. Q2's option (B), adopted in revision 9.5, moves the end-of-life decision to Gov (−4 KB of the "end of life 4"; the hard checks stay) |
 | Exchange | asks and matching 13, band 7.1, CS claims without return addresses 8, credits and debit records with their `creditId` 4.1, debit roots and folds 1.3, credit caps 1, untouched-claim eviction and dust to the pot 0.5, instructions 3 (no swap fee on kind-0 fills), payouts 2 | ≈ 70 (≈ 78 with bids) | at the target without bids (Q1, decided) |
 | Registry | registry and statuses ≈ 28, stored `Bind` signatures of every key 0.8, global status counter 0.3, bootstrap 7.9, `Bind` and EIP-712 5.5 | ≈ 68 | fits (its state grows by ≈ 133 KB, N5) |
 | Attest | attestations and trust 34.5 | ≈ 62 | fits |
 | Tally | voters and vote 14.6, digests 9.6, accounting 14 | ≈ 65 | fits |
 | Gov | governance without parameter validation, pause and appeals ≈ 35.5, decisions 3 (with `voidShortfall`) | ≈ 65 | fits |
 
-The channel checksums ([§7.11](#711-channel-checksums)) add under 1 KB of byte code per contract (the accumulator,
-the received-`seq` mask where needed, `getChannels()` and the snapshot words); the estimates above do not include it, so
-each projection adds 1 KB (Custody, at its edge, is the contract to watch).
+**Feature-neutral levers** still available (Task 6b already applied: minimal manifests, merged `Enc`, `Eip712`
+split from `Claims`, `Parsed` folded into `Cert`, per-contract type subsets, fixed error details), about **5–10 KB
+per contract** together:
 
-Levers if a contract comes out above 70 KB, in this order: shorter error details and getter keys (constant
-pools are 57 % of the byte code); merging small nested classes; moving a getter-only view to another
-contract that holds the same data. No feature moves or goes without the owner.
+1. pruning lib methods a contract never calls, in the assembler: 2–6 KB;
+2. merging more lib classes (`Cert` + `Members` + `Done` + `Seqs`; `Enc` + `Eip712` + `Keccak`): about 2–3 KB;
+3. inline string concatenation (`-XDstringConcat=inline`): 1–3 KB; it changes the pinned build command, so the
+   owner decides it;
+4. shorter error details and getter keys, merging small nested classes (constant pools are 57 % of the byte code).
+
+Moving a getter-only view to another contract, or any feature move or cut, needs the owner.
 
 **Deploy method.**
 
@@ -2357,7 +2445,11 @@ false alarm never locks users out.
 5. End of life (H7): bonds of the members at the block stay locked in Custody until the end of life and the
    final release of [§5.6.5](#565-end-of-life) (12 months and `userUsdc` below 1 % of its value at the block,
    24 months at most; a member the set can lose may leave earlier once the vault applied a set without it); the
-   claim page and published records keep working while `T` relayers remain.
+   claim page and published records keep working while `T` relayers remain. Since revision 9.5 (Q2-B) each of
+   these releases is a Gov `bondRelease` decision at a majority, carried to Custody by the relayers like any
+   `Decision`: key `final` for the final release, a node wallet for an early one. Custody applies it 7 days after
+   arrival and only when its own hard checks hold (730 days or an empty vault in a view after the block for
+   `final`; 365 days, out of its copy and 30 days off the vault for a node wallet).
 6. Optional migration, only after steps 1–3: governance registers new contracts; on Credits `migrate` opens 7
    days after the decision reached Token; the vault target is effective 7 days after `setMigration`
    (`migrationTime()`, later); each user may call `migrate` instead of `burnForEvm`, naming a fallback Polygon
@@ -2466,7 +2558,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
     30 days after it left it (plus the pauses it started), before the vault view shows a set without it
     applied and 30 more days, or before it is leaving (its `Leave` signature in `leaveBond`, a `RelayerStatus`
     `Exiting`, `Rejected` or `Cancelled`, or a `Slashed` status for a slash Custody never made, which counts
-    as `Exiting`) (C1, C2, F3, M5, H5); while blocked, the end-of-life rule. Every key of a member of
+    as `Exiting`) (C1, C2, F3, M5, H5); while blocked, the end-of-life rule (I30). Every key of a member of
     Custody's copy is bound in Custody, or the watchdog pauses (H1).
 15. **Custody:** `proveFalseSignature` is callable in every state once linked, for every key Custody bound
     whose bond is held (C1, M1), and slashes without any certificate.
@@ -2502,7 +2594,8 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
     `csReturn` in Custody; harmful facts need a majority and two-thirds decisions `ceil(2N/3)`.
 26. **Delays:** a risk-raising decision takes effect in its target no earlier than 7 days after the
     certificate arrived (a replacing decision restarts the 7 days), and every hard cap is checked again there.
-27. **Deploys:** each contract's deploy transaction is at most 76,800 B, and its byte code equals the
+27. **Deploys:** each contract's deploy transaction is at most 100,352 B as the node measures it
+    (`to_byte_stream`, revision 9.5), and its byte code equals the
     reproducible build of the commit and constants named by its pointer source; the five contracts deployed
     after `activateBootstrap` accept only the genesis of `SET0_HASH` (H6).
 28. **Exchange:** the debits recorded while applying a credit sum exactly to its amount; each credit stays
@@ -2513,6 +2606,11 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
     its source end (for `mints`, as the accumulator over the finalized deposits), that is, it received the same
     set of records. **Alarm only**: a breach is published
     and investigated; no contract refuses anything and the watchdog does not pause because of it.
+30. **Custody, end of life** (Q2-B, revision 9.5): while blocked, the bond of a node wallet that was a member at
+    `blockedAt` is released only after a `bondRelease` decision, certified at a majority, has applied 7 days after
+    arrival; never before `blockedAt + 730 days` unless a vault view of an hour after `blockedAt` shows `userUsdc`
+    = 0 (key `final`), and never, for an early release, before `blockedAt + 365 days`, while the node wallet is in
+    Custody's copy, or before `removedFromVaultAt + 30 days`; a slashed bond never.
 
 ---
 
@@ -2598,7 +2696,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Applicant bond safety valve | released 180 days after binding with no membership | code | — |
 | Copy lag | alarm 1 h, pause 24 h | relayer software | — |
 | `post` fallback | after 2 minutes without a peer's signature | relayer software | — |
-| Byte code per contract | ≤ 70 KB with `javac --release 11 -g:none`, no shrinker (design target); deploy ≤ 76,800 B (CI gate) | build | hard limit 102,400 B per transaction |
+| Byte code per contract | ≤ 90,000 B with `javac --release 11 -g:none`, no shrinker (design target, revision 9.5); deploy ≤ 100,352 B as `to_byte_stream` (CI gate) | build | hard limit 102,400 B per transaction (`to_byte_stream`) |
 | State per contract | ≤ 2 MB; gate 1,638,400 B; 1 s per call at the maximum state (D24) | code | — |
 
 **Where each governable parameter lives** (the `Decision` of a `param` goes to that contract; Gov keeps the
@@ -2655,7 +2753,7 @@ the contract that now holds the code. New for revision 9:
 
 `ci/testnet` of the community node with `CONTRACTS=1`, mixed executors (`EXECUTOR_JAR_ALT`):
 
-- the seven deploys by local compilation with the pointer source, each below 76,800 B, and the verification
+- the seven deploys by local compilation with the pointer source, each at most 100,352 B, and the verification
   script run against them (address formula, byte code equal to the build);
 - the TO VERIFY items of [§13.2](#132-to-verify);
 - the genesis; mints, burns with their `Burn` relays, asks and buys, `deliverCs`, state identical on all nodes;
@@ -2700,7 +2798,8 @@ fork), with faults. Revision 8's scenarios stay, with these added:
 
 GitHub Actions in this repository: per contract, unit tests, the harness on both executors with trace
 comparison, the state budget test, the **deploy-size gate** (the serialized deploy transaction of each
-contract ≤ 76,800 B; the byte-code size with `-g:none` reported against the 70 KB target), and the bounds run;
+contract ≤ 100,352 B as `to_byte_stream`; the byte-code size with `-g:none` reported against the 90,000 B target),
+and the bounds run;
 the multi-contract harness on every push; the private network on demand and on `main`; the Polygon-fork
 end-to-end tests nightly. Heavy jobs never run on the shared server.
 
@@ -2781,9 +2880,10 @@ emitted amounts and failed-call reporting are verified in [§13.1](#131-verified
     update and deposit on Amoy, to confirm the POL gas-pool values of [§11](#11-parameters); USDC
     and POL withdrawal on Polygon from EU exchanges other than Kraken.
 13. **Byte code per contract** with `javac --release 11 -g:none`: the estimates of [§5.15](#515-size-budgets-and-deploy)
-    (±15 %) are not measured; the implementation plan measures each contract as it is built, against the
-    70 KB target, and reports what an optional shrinker would add (−4 % to −10 % on the single contract;
-    the study's −25 % to −40 % did not hold).
+    come from the Task 6b spike (compiled, but with stand-ins of ±30 % for the shared modules and new rules); the
+    implementation plan measures each contract as it is built, against the 90,000 B target (revision 9.5), and
+    reports what an optional shrinker would add (−4 % to −10 % on the single contract, 5–20 % on the spike's live
+    code; the study's −25 % to −40 % did not hold). Custody, measured at the plan's Task 9, is the first check.
 14. A deploy of about 75 KB with a pointer source on the private network; `SmartContractGet` returning the
     pointer source and the classes; the address formula recomputed by the verification script.
 15. The reproducible build: the same bytes from the same commit on two machines with the pinned JDK.
@@ -2828,7 +2928,7 @@ These need a decision by the project owner. Until then the text follows the curr
 | D22 | Minimum deposit changeable (owner, 2026-12-09) | **Decided 2026-12-09.** `minDeposit` (5 USDC at deploy) changes by a relayer proposal passed by at least two thirds of the active relayers; it applies on Credits at once and on the vault through a signed `MinDeposit(uint64 nonce,uint256 amount)` (nonce kind 7, refunded like other updates); bounds in code 1–1,000 USDC and greater than `bridgeFee` ([§6.2](#62-eip-712), [§6.3](#63-methods), [§11](#11-parameters)) | — | — |
 | D23 | Chain and stablecoin (owner, 2026-12-09) | **Decided 2026-12-09.** The bridge moves from BSC + USDT to **Polygon PoS + native USDC** (`0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359`, 6 decimals). Reason: in the EU, after MiCA, retail users can no longer easily obtain USDT (delisted on regulated exchanges) or BNB (Binance restricted its EU service), while USDC is MiCA-compliant and Kraken lists USDC and POL withdrawals on Polygon. Polygon `finalized` lags 1–3 s (Base, the other candidate, lags 19–25 min). Consequences: Credits token **csUSDC** "Credits Bridged USDC", 6 decimals, same units as USDC (no ×10¹⁰ scaling, no multiple-of-10¹⁰ rule); contracts `UsdcVault` (EIP-712 domain `CreditsUsdcVault`, version 1) and `CsUsdcBridge`; gas and the gas pool in POL with new values ([§11](#11-parameters)); `EVM_CHAIN_ID` 137 on mainnet, 80002 on Polygon Amoy, 31337 on Anvil; identifiers renamed `evmWallet`, `evmSigner`, `burnForEvm`, `evmAddress`, `evmTxHash`; new accepted risks: issuer freeze and Polygon validator set ([§3.3](#33-what-is-not-protected) items 13–14). Earlier decision rows have been rewritten in Polygon/USDC terms; BSC measurements and the BSC look-alike token note are kept as history | — | — |
 | D24 | Contract state budget and holders (owner, 2026-12-09; amended 2026-12-10) | **Decided 2026-12-09.** State budget 2 MB (was 1 MB; measured ≈ 20 ms per MB per call, executor `-Xmx768m`), applied per contract since D25; compact binary encodings (Credits keys as 32 raw bytes, amounts as `long` 10⁻⁶ units); csUSDC holder policy: a new holder entry needs a resulting balance of at least 1 csUSDC, balances below 0.01 go to dust and the entry is removed; the holder cap is set by the budget. **2026-12-10:** 16 payees per relayer and `MAX_HOLDERS` 14,000 ([§5.5.2](#552-ledger-holders-and-the-exchange-account), [§5.11](#511-bounded-state-and-work)) | — | — |
-| D25 | Size of the Credits side (owner, 2026-12-10) | **Decided 2026-12-10.** The single contract (≈ 300 KB of byte code) cannot be deployed under the node's 100 KiB transaction limit; the owner chose to split it rather than ask the official team for special order 26. The contracts are coordinated by relayers with EIP-712 certificates signed at `T` (majority and two thirds where the decision needs them), each keeps its own copy of the signer set updated by nonce as the vault, and every deploy carries byte code with a pointer source verified by a reproducible build. The study proposed five contracts; after the measured shrinker gain (−4 % to −10 %), revision 9 uses seven of at most about 70 KB each without a shrinker: Token, Custody, Exchange, Registry, Attest, Tally, Gov ([§5](#5-credits-contracts)). Owner questions left: Q1–Q8 | — | — |
+| D25 | Size of the Credits side (owner, 2026-12-10) | **Decided 2026-12-10.** The single contract (≈ 300 KB of byte code) cannot be deployed under the node's 100 KiB transaction limit; the owner chose to split it rather than ask the official team for special order 26. The contracts are coordinated by relayers with EIP-712 certificates signed at `T` (majority and two thirds where the decision needs them), each keeps its own copy of the signer set updated by nonce as the vault, and every deploy carries byte code with a pointer source verified by a reproducible build. The study proposed five contracts; after the measured shrinker gain (−4 % to −10 %), revision 9 uses seven of at most about 70 KB each without a shrinker: Token, Custody, Exchange, Registry, Attest, Tally, Gov ([§5](#5-credits-contracts)). Owner questions left: Q1–Q8. Revision 9.5 (owner, 2026-12-11, after the measured spike): target 90,000 B, gate 100,352 B, Q2 option (B) | — | — |
 
 ---
 
@@ -3166,6 +3266,17 @@ taken by this plan" and "Cross-plan interfaces" sections of `docs/superpowers/pl
 | The channel words in each hourly snapshot; the digest over all seven contracts | §7.6 |
 | An alarm, never a gate; a reorder never alarms; relayers relay every change of a superseding channel and re-send what a target lacks | §5.2, §7.5, §7.11, I29 |
 | Cost: about 32 B of state per channel end, under 1 KB of code per contract | §5.11, §5.15 |
+
+**Owner decisions of 2026-12-11 after the Task 6b size spike** (`.superpowers/sdd/2026-12-11-credits-split/task-6b-report.md`,
+local; revision 9.5):
+
+| Point | Where |
+|---|---|
+| Byte-code target 90,000 B (`-g:none`, no shrinker), deploy gate 100,352 B measured as `to_byte_stream`, node limit 102,400 B | header, §2.1, §4, §5, §5.15, §11, §12.2, §12.5, §13.2 item 13, I27 |
+| Stop rule: above 90,000 B measured after the feature-neutral levers, or Custody's deploy above the gate at Task 9 (option: an eighth contract) | §5.15 (plan Decision 19) |
+| Estimates replaced by the spike's live code; the remaining levers (5–10 KB); Token, Exchange and Custody close to the target | §5.1, §5.15 |
+| Q2 changed from (A) to (B): end-of-life releases by Gov `bondRelease` decisions (kind 14, majority, 7 days) that Custody applies only when its own hard checks hold; `userUsdcAtBlock` dropped | §5.1, §5.4, §5.6.1, §5.6.3 item 4, §5.6.5, §5.9.3, §5.12, §3.3 items 22 and 31, §8.10, I14, I30 |
+| No shrinker in version 1 (Q5 unchanged) | §5.15 |
 
 ---
 

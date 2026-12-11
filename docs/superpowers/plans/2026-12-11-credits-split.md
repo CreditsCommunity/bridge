@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the seven Credits contracts of decision D25 (Token, Custody, Exchange, Registry, Attest, Tally, Gov), each deployable below 76,800 B with a pointer source and coordinated by relayer certificates. They are built by moving the logic of the built single contract `CsUsdcBridge` into a shared module tree, then proven on both executors, at each contract's bounds, in a multi-contract harness and on the private Credits network.
+**Goal:** Build the seven Credits contracts of decision D25 (Token, Custody, Exchange, Registry, Attest, Tally, Gov), each deployable at or below 100,352 B (revision 9.5; 76,800 B before) with a pointer source and coordinated by relayer certificates. They are built by moving the logic of the built single contract `CsUsdcBridge` into a shared module tree, then proven on both executors, at each contract's bounds, in a multi-contract harness and on the private Credits network.
 
 **Architecture:**
 - **One module tree.** Source lives in `contracts/credits/src/`; a manifest lists each contract's modules.
@@ -19,12 +19,12 @@
 - GitHub Actions: `contract.yml`, and the composite actions `credits-executors` and `credits-testnet`.
 - ProGuard 7.7.0, for an information-only probe.
 
-**Spec:** `docs/spec.md` revision 9.3 (commit `de431dc`) is the authority; Task 5 raises it to revision 9.4. The sections used most are:
+**Spec:** `docs/spec.md` revision 9.3 (commit `de431dc`) is the authority; Task 5 raised it to revision 9.4, and the owner decisions after Task 6b to revision 9.5 (size target 90,000 B, gate 100,352 B, Q2 option B). The sections used most are:
 - §5: §5.4 certificates, §5.11 budgets, §5.14 genesis, §5.15 deploy;
 - §7.6, §7.10, §10, §11, §12, §13.
 
 Also:
-- **Owner decisions:** Q1–Q9 in `docs/superpowers/specs/2026-12-10-split-open-questions.md`, plus the owner's per-channel checksum decision of 2026-12-11.
+- **Owner decisions:** Q1–Q9 in `docs/superpowers/specs/2026-12-10-split-open-questions.md` (Q2 changed from (A) to (B) on 2026-12-11), plus the owner's per-channel checksum decision and the size decisions after Task 6b, both of 2026-12-11.
 - **Review findings:** R1–R4 of `notes/2026-12-11-spec-rev9-security-review.md`, section "Check of revision 9.3" (local, outside the repository).
 - **Pre-flight:** the rulings B1–B3, S1–S19 and N1–N16 of `.superpowers/sdd/2026-12-11-credits-split/preflight.md`.
 - **Code base reused:** `contracts/credits/CsUsdcBridge.java` (Tasks 1–19 of `docs/superpowers/plans/2026-12-08-credits-contract.md`), with its README, tests and CI.
@@ -39,7 +39,7 @@ Also:
   - Every other class is `static final` and nested; it implements `java.io.Serializable` when it is stored in state.
   - No owner field, no admin method, no constructor privileges.
 - **Size and the stop rule.**
-  - Limits: design target ≤ 70,000 B of byte code per contract (`-g:none`); CI gate ≤ 76,800 B for the serialized deploy transaction including its pointer source; hard limit 102,400 B (§5.15).
+  - Limits (owner decision 2026-12-11, spec 9.5): design target ≤ **90,000 B** of byte code per contract (`-g:none`, no shrinker); CI gate ≤ **100,352 B** (98 KiB) for the deploy transaction including its pointer source, measured as the node's `to_byte_stream` (`deploy_stream`); hard limit 102,400 B, measured on the network (§5.15, Task 3). They replace 70,000 B and 76,800 B.
   - The stop rule is Decision 19. It applies to every contract whose `gen/` file a task changes.
 - **Generated files.**
   - `contracts/credits/gen/*.java` is written only by `tools/assemble.py`. A module exists once under `contracts/credits/src/`.
@@ -187,10 +187,10 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
    - The pointer lists only the declared constants (S19). `verify_deploy.py` re-applies them to `gen/<C>.java` at the commit and compares.
 4. **Deploy size.**
    - `tools/deploy_tx.py` builds the real deploy transaction: the pointer source, the `byteCodeObjects` sorted by class name, `hashState ""`, `lang 0`, and the contract's `tokenStandard`.
-   - It reports two sizes: the Thrift-binary `api.Transaction`, and the node's byte stream (the signed payload of the legacy `smart_transaction` plus the 64-byte signature). The gate takes the larger. Task 3 calibrates both.
+   - It reports two sizes: the Thrift-binary `api.Transaction`, and the node's byte stream (the signed payload of the legacy `smart_transaction` plus the 64-byte signature). Task 3 calibrated both and found that the node checks only the stream. Since spec 9.5 the gate is on the stream (`deploy_stream`), the size the owner's 100,352 B gate names; until the gate change lands, `build.py` gates the larger of the two.
 5. **Numeric codes.**
    - **Contract ids** (`RelayerFlag.source`, `Participation.source`): 1 Token, 2 Custody, 3 Exchange, 4 Registry, 5 Attest, 6 Tally, 7 Gov.
-   - **Decision kinds:** 1 `param`, 2 `admitVersion`, 3 `retireVersion`, 4 `price`, 5 `cap`, 6 `gasParams`, 7 `minDeposit`, 8 `bond`, 9 `block`, 10 `migration`, 11 `conflict`, 12 `reserve`, 13 `voidShortfall`.
+   - **Decision kinds:** 1 `param`, 2 `admitVersion`, 3 `retireVersion`, 4 `price`, 5 `cap`, 6 `gasParams`, 7 `minDeposit`, 8 `bond`, 9 `block`, 10 `migration`, 11 `conflict`, 12 `reserve`, 13 `voidShortfall`, 14 `bondRelease` (Q2-B, spec 9.5: key a node wallet or `final`, value empty; majority; Custody only; 7 days).
    - **Flag reasons:** 1 participation, 2 conditions, 4 divergence, 8 orphans, 16 unfounded.
    - **Statuses:** `RS_*` as built (0 Applied … 7 Cancelled).
 6. **`relay` wire format.**
@@ -266,7 +266,7 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
     | Job | What it runs, and when |
     |---|---|
     | `assemble` | Regenerates `gen/` and compares; runs `check_interface.py` from Task 36. |
-    | `size` | Per contract: gate at 76,800 B, report against 70,000 B. |
+    | `size` | Per contract: gate at 100,352 B (`to_byte_stream`), report against 90,000 B. |
     | `reproducible` | Builds on two runner images and compares. |
     | `unit` | Matrix: `lib` and the seven contracts. |
     | `harness` | Matrix: the seven contracts plus `multi`, on both jars, traces compared. |
@@ -317,14 +317,22 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
       | `decisions.<target>` | Gov → each of its six targets, one source end per target [`proposalId`; `hashStruct(Decision)`] |
 
       Key texts are the Decision 7 keys (wallets base58, integers decimal). Genesis, `BootstrapConditions`, `VaultView` and `Payees` have no channel: they are one-off, applicant-signed, Polygon-hourly or read from the node API.
-19. **Size stop rule** (S8, S9).
+19. **Size stop rule** (S8, S9; owner decision 2026-12-11 after Task 6b, spec 9.5 §5.15).
+    - **Constants.** Byte-code target **90,000 B** per contract (`-g:none`, no shrinker). Deploy gate **100,352 B** (98 KiB) on `deploy_stream`, the node's `to_byte_stream`; the node refuses above 102,400 B (Task 3). They replace 70,000 B and 76,800 B.
     - **Report.** At the end of every task that changes a contract's `gen/` file, including changes to shared modules, `build.py --report` is run for each changed contract and recorded in the README.
-    - **Projection.** The measured byte code plus the §5.15 estimate of the rules still to build, plus 1 KB for channels (the accumulator, `SeqWin` where needed, the getter and the snapshot words; no window state since the accumulator ruling). A projection above 70,000 B is only a **warning** to the controller.
-    - **Levers.** Above 70,000 B *measured*, the implementer applies levers 1–2 of §5.15 without the owner:
-      1. shorter error details and getter keys;
-      2. merged small nested classes.
-    - **Stop.** Execution stops for the owner only when the **measured** byte code is still above 70,000 B after levers 1–2. For Custody, the owner's question is Q2 option (B). Lever 3 (moving a getter-only view) and any feature move need the owner (N13).
-    - **CI flag.** The `size` job flags any contract above 70,000 B.
+    - **Projection.** The measured byte code plus the §5.15 estimate of the rules still to build, plus 1 KB for channels (the accumulator, `SeqWin` where needed, the getter and the snapshot words; no window state since the accumulator ruling). A projection above 90,000 B is only a **warning** to the controller.
+    - **Levers.** Above 90,000 B *measured*, the implementer applies the feature-neutral levers of §5.15 without the owner:
+      1. pruning lib methods the contract never calls (2–6 KB);
+      2. merging more lib classes (`Cert` + `Members` + `Done` + `Seqs`; `Enc` + `Eip712` + `Keccak`; about 2–3 KB);
+      3. shorter error details and getter keys; merged small nested classes.
+
+      Inline string concatenation (`-XDstringConcat=inline`, 1–3 KB) changes the pinned build command, so it needs the owner.
+    - **Stop.**
+      - If a contract's **measured** byte code is still above 90,000 B after the levers, execution stops and the owner decides.
+      - If Custody's **measured** deploy size is above the 100,352 B gate at Task 9, execution stops and the owner decides; the option there is an **eighth contract**.
+      - Moving a getter-only view and any feature move or cut need the owner (N13). Q2 option (B) is already adopted (Tasks 9–12, 30–31); the shrinker stays out of version 1 (Q5).
+    - **Expected sizes** (Task 6b spike, live code, KB): Token ≈ 97, Custody ≈ 107 (≈ 103 with Q2-B; ≈ 99 without and ≈ 95 with Q2-B after the spike's known overcounts of about 8 KB), Exchange ≈ 98, Registry ≈ 81, Attest ≈ 77, Tally ≈ 78, Gov ≈ 82. The levers above save about 5–10 KB per contract. **Token, Exchange and Custody are close to the target** and may stay above it after the levers; their port tasks (9, 13, 19) are the first measures of real code and the stop rule applies there.
+    - **CI flag.** The `size` job flags any contract above 90,000 B and fails any non-test contract above 100,352 B.
 20. **Pause split** (S7).
     - `shared/Pause`: one level, used by Token and Custody.
     - `token/PauseFull`: the second level, the 72 h expiry, the renewal by a further distinct pauser, and the `mint-mismatch` full pause.
@@ -379,8 +387,8 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
 
 | Path | Responsibility |
 |---|---|
-| `contracts/credits/manifest.json` | Contract → outer file, modules in order, forbidden modules |
-| `contracts/credits/src/lib/` | `Err`, `Amt`, `Hex`, `Base58`, `Addr`, `Recs`, `Keccak`, `Secp`, `Eip712`, `Json` (never in Custody), `Merkle`, `Roots`, `Cert` (with `Members`), `Copy`, `Budget`, `Decisions`, `Core`, `Chan` |
+| `contracts/credits/manifest.json` | Contract → outer file, modules in order, forbidden modules, and the certificate `"types"` it accepts or emits (Task 6b) |
+| `contracts/credits/src/lib/` | `Err`, `Amt`, `Enc` (`Hex`, `Base58` and `Addr` merged in Task 6b), `Recs`, `Keccak`, `Secp`, `Eip712`, `Claims` (Custody only), `Json` (never in Custody), `Merkle`, `Roots`, `Cert` (with `Members`, `Done`, `Seqs`), `Copy`, `Budget`, `Decisions`, `Core`, `Chan` |
 | `contracts/credits/src/shared/` | `Bind` (Registry, Custody), `Pause` (Token, Custody), `Emit` (Custody, Exchange), `VaultView` (Token, Custody), `Flags` (Token, Custody, Attest, Tally), `Tallies` (Attest, Tally), `Mirror` (Attest, Tally) |
 | `contracts/credits/src/<contract>/` | That contract's modules and `Outer.java` |
 | `contracts/credits/gen/` | Generated `CsUsdc*.java` (seven), `CsUsdcLib.java` and `CsUsdcProbe.java` (tests) |
@@ -433,6 +441,36 @@ def acc(channel: str, records: list[tuple[str, bytes]]) -> tuple[int, bytes]   #
 def check_channel(contract, channel: str, role: str, records, *, resend, superseded=None) -> None   # Decision 18 channel tests (a)–(c)
 L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 ```
+
+**Lib interfaces after Task 6b** (commit `ee6922c`; `.superpowers/sdd/2026-12-11-credits-split/task-6b-report.md`). The texts of Tasks 1 and 6 describe the modules as first built; where they differ, this block wins, and Tasks 7–36 use these names:
+
+- **`Enc`** replaces `Hex`, `Base58` and `Addr`, with the same methods: `of`, `bytes`, `decode`, `encode`, `credits`, `evm`, `evm20`, `isZero`, `key`, `keyOrNull`.
+- **`Eip712`** keeps its core only: the words (`text`, `u64`, `addr`, `bool`, `b32(byte[])`, the arrays), `domainVault`, `domainBind`, `digest(domain, struct)` and `hashSignerSet`. **`Claims`** holds `CLAIM_TYPE`, `KIND_*`, `uint`, `hashClaim` and `hashClaimUnits`; only Custody lists it. The `Bind` and `Leave` hashes live in `shared/Bind`.
+- **`Cert`** is the parsed certificate (`Parsed` is folded into it): `int type; String[] f; String payload; byte[] bridge; Members members` and the accessors `u64`, `u8`, `units`, `b32`, `addr`, `bool`.
+  ```java
+  static Cert parse(String type, String fields, String payload, byte[] bridge32)  // a type nulled by the contract's "types" list throws state
+  static byte[] hashStruct(Cert p)
+  static byte[] digest(long chainId, Cert p)     // cert domain; throws state for C_SIGNER_SET (vault domain, Members.hashStruct)
+  static String key(Cert p)                      // Decision 7
+  static long signers(byte[] digest, String sigs, Members m, long excluded)  // member-index mask; excluded = mask of member indexes never counted (they still take part in the order check)
+  static void need(long mask, int threshold)
+  ```
+  `Members`, `Done` and `Seqs` are in the same module. `Excluder` is gone: a caller that must not count some keys (Custody's slashed keys, M7) passes their member indexes in the copy as `long excluded`.
+- **`"types"` per contract** in `manifest.json`: the assembler rewrites the type string of every type not listed to `null` (`SignerSet` and `Genesis` are always kept, so the `C_*` indexes hold); `Cert.parse` refuses a nulled type with `state`. The list holds the types a contract accepts **and** the types it emits as records (a source computes `hashStruct` of its own records, Decisions 8 and 18). A contract task that adds a type to a contract adds it to that list.
+- **Per-contract lib modules** (README "Minimal manifests"; the shared modules of Tasks 7–8 come on top):
+
+  | Contract | lib modules | `"types"` (accepted; emitted) |
+  |---|---|---|
+  | Token | `Err Amt Enc Recs Keccak Secp Eip712 Json Merkle Cert` | `VaultView Mint ExchangeDebits Decision`; `Burn ExchangeCredit RelayerFlag Participation` |
+  | Custody | `Err Amt Enc Recs Keccak Secp Eip712 Claims Merkle Cert` (forbid `Json`) | `VaultView Burn RelayerStatus Decision`; `Slashed RelayerFlag` |
+  | Exchange | `Err Amt Enc Recs Keccak Secp Eip712 Json Merkle Cert` | `ExchangeCredit Payout Decision` |
+  | Registry | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `Slashed RelayerFlag ConditionsDay VoteOutcome BootstrapConditions Decision`; `RelayerStatus` |
+  | Attest | `Err Enc Keccak Secp Eip712 Json Cert` | `RelayerStatus Decision`; `ConditionsDay RelayerFlag Participation` |
+  | Tally | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `RelayerStatus Participation Payees Decision`; `VoteOutcome RelayerFlag Payout` |
+  | Gov | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `Slashed`; `Decision` |
+
+  `Recs` only in Token, Exchange and Custody, `Merkle` only in Token, Custody and Exchange, `Json` never in Custody. A port that meets legacy code using a module its list leaves out (the legacy Registry and Attest use `Recs` widely) rewrites that code rather than adding the module.
+- **Relayer note** (for the relayer plan): `Cert.signers` ignores a signature that recovers nothing, but a signature that recovers to any other address still takes part in the sort-and-duplicate check, so the relayer recovers every collected signature itself and sends only members of the target's copy, sorted by address, without duplicates, at most 64.
 
 ---
 
@@ -519,7 +557,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_pointer_source_format`: the exact regex, one line, at most 1,024 B (B2). Checked for Registry (`EVM_CHAIN_ID USDC_TOKEN`), Custody (`+ REGISTRY_KEY`) and Token (`+ SET0_HASH`); the sha256 is that of `<NAME>.java` with the constants applied (S19).
   - `test_same_bytes_twice`.
   - `test_deploy_refuses_placeholders`.
-  - `test_gate_fails_above_76800`: `--const PROBE_PAD=90000 --gate 76800` exits 1.
+  - `test_gate_fails_above_76800`: `--const PROBE_PAD=90000 --gate 76800` exits 1. Since spec 9.5 the default gate is 100,352 B on `deploy_stream`; the follow-up that changes `DEPLOY_GATE` and `BYTECODE_TARGET` in `tools/build.py` (and the literals of `tools/size_table.py`, `contract.yml` and the README) renames this test to the new gate and adds one that a probe with `stream` above 100,352 B fails and one at or below it passes.
   - `test_sizes_consistent`: `stream ≤ api + 64`, and both sizes are above the byte code.
 
   In `test_lib_probe.py`, `test_probe_runs_deployable_bytes`: deploys `CsUsdcProbe` from `build/`; a getter returns `Keccak("abc")` = `4e03657a…`.
@@ -529,7 +567,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `CsUsdcProbe` has the long constant `PROBE_PAD`, which sizes one nested class made of distinct string constants.
 - [ ] **Step 4: Run, expect PASS.** Run the harness locally on one jar: `python3 -m pytest contracts/credits/tests/harness/lib -q --node $S/node --jar $S/contract-executor.jar --jdk $S/jdk --trace-dir $S/tr`.
 - [ ] **Step 5: CI.**
-  - `size` job: builds every non-test contract and fails on `deploy > 76800`. Its summary table shows `bytecode` against 70,000 and `deploy` against 76,800, and flags byte code above 70,000 (Decision 19). It needs a node checkout for the Thrift IDL.
+  - `size` job: builds every non-test contract and fails on a deploy above the gate. Its summary table shows `bytecode` against the target and `deploy` against the gate, and flags byte code above the target (Decision 19). As built: gate 76,800 B on the larger of `api` and `stream`, target 70,000 B; **since spec 9.5: gate 100,352 B on `stream`, target 90,000 B**. It needs a node checkout for the Thrift IDL.
   - `reproducible` job: builds on `ubuntu-24.04` and on `ubuntu-22.04` and compares `sha256_classes` (§13.2 item 15).
   - `harness` matrix: the `lib` group for now. Each group runs pytest on both jars and then `compare_traces.py`.
   - Push; green.
@@ -645,6 +683,8 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 
 ### Task 6: Certificate engine, members and the test signer
 
+> **Changed by Task 6b** (`ee6922c`): `Parsed` is folded into `Cert`, `Excluder` became `long excluded`, `Cert.digest` takes the parsed `Cert` and refuses `SignerSet`, `Hex`/`Base58`/`Addr` are `Enc`, the claim hashes are in `Claims`. The text below is the Task 6 brief as built; "Lib interfaces after Task 6b" in Shared interfaces is current.
+
 **Files:**
 - Create:
   - `contracts/credits/src/lib/Cert.java` (with `Members`), `contracts/credits/tests/unit/lib/{CertTest,MembersTest}.java`;
@@ -719,7 +759,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 
 **Interfaces:**
 - **Consumes:**
-  - `Cert`, `Members`, `Parsed`, `Excluder` (Task 6);
+  - `Cert` (the parsed certificate; `Parsed` folded in) and `Members` (Tasks 6 and 6b; see "Lib interfaces after Task 6b");
   - from legacy: the `Registry` set records and the risk classes of `Params`.
 - **Produces:**
   - **`Budget`** (B1): `Budget(int max)`, `boolean take()`, `int used()`. It is charged before each change and never exceeded.
@@ -727,10 +767,10 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
     - `long nonce; long appliedAt; Members members()`;
     - `int n(), t(), majority(), twoThirds(), u()`;
     - `void genesis(Members set0, long now)`;
-    - `String applySignerSet(long chainId, byte[] vaultDomain, Parsed setFields, String payload, String sigs, long now, Excluder ex)`. The nonce must be exactly `nonce + 1`: an older one throws `done`, a later one `state`. The set must carry `T` of the current members. A valid set is never refused for an excluded key (M7).
+    - `String applySignerSet(long chainId, byte[] vaultDomain, Cert setFields, String payload, String sigs, long now, long excluded)`. `excluded` is a mask of member indexes of the current copy that never count (Custody's slashed keys; `0` elsewhere). The nonce must be exactly `nonce + 1`: an older one throws `done`, a later one `state`. The set must carry `T` of the current members. A valid set is never refused for an excluded key (M7). The set is hashed in the vault's domain through `Members.hashStruct` and `Eip712.digest(vaultDomain, …)`, never through `Cert.digest`, which throws `state` for `SignerSet`.
     - `String text()`.
   - **`GenesisData implements Serializable`:** the seven keys, the vault, `initialSetHash`, `cap`, `dailyCap`, `conservativePrice`, `t0`, the versions, and `hash`.
-  - **`static GenesisData Genesis.check(Parsed p, String payload, String registryKey, String set0Hash)`.** Registry passes its own key and its recorded set-0 hash (N4). Every check must pass:
+  - **`static GenesisData Genesis.check(Cert p, String payload, String registryKey, String set0Hash)`.** Registry passes its own key and its recorded set-0 hash (N4). Every check must pass:
     - the payload set hashes to `initialSetHash`, and the versions hash to `versionsHash`;
     - `bridge = registryKey`;
     - `set0Hash` matches when it is not empty;
@@ -738,7 +778,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 
     An empty required constant throws `state`.
   - **`Decisions implements Serializable`** (at most 16 pending):
-    - `String receive(Parsed d, String payload, long now, boolean paused, Target t)` returns `applied` or `pending <t>`;
+    - `String receive(Cert d, String payload, long now, boolean paused, Target t)` returns `applied` or `pending <t>`;
     - `int runDue(long now, boolean paused, Target t, Budget b)`;
     - `interface Target { int risk(int kind, String key, String value); int threshold(int kind, String key, int n); void apply(int kind, String key, String value, long executedAt, long now); }` (N4);
     - risk classes: `RISK_LOWER = 0`, `RISK_RAISE = 1`, `RISK_NOW = 2`; `-1` means refused (`state`, L4);
@@ -846,9 +886,9 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   | buckets and folds of `Withdrawals` | `lib/Roots` (`void add(long id, byte[] leaf)`, `byte[] root(long bucket)`, `byte[] fold(long f)`, the keep rule passed in) |
   | `Withdrawals`, `WRecord` (on `Roots`) | `custody/Withdrawals` |
   | `Proof` | `custody/Proof` |
-  | `Bind` with `Eip712.hashBind`/`hashLeave` | `shared/Bind` (`creditsContract` as a parameter, N3) |
+  | `Bind` with the legacy `Eip712.hashBind`/`hashLeave` (lib `Eip712` now gives only `domainBind`, `digest` and the words) | `shared/Bind`, which holds the two hashes (`creditsContract` as a parameter, N3) |
   | first level of `PauseState` | `shared/Pause` |
-  | end-of-life rules of `Life` | `custody/Life` |
+  | end-of-life rules of `Life`: only the hard checks of spec 9.5 §5.6.5 (Q2-B); the 1 % base and Custody's own end-of-life decision are not ported | `custody/Life` |
   | bond fields of `Relayer`; bond deposits, `BondPaid` and bond parsing of `CsBook` and `Payable.Cmd` | `custody/Bonds` |
   | `Reserve`, reserve parts of legacy `Registry` and `Gov` | `custody/Reserve` |
   | `Link`, `VaultView` | `shared/VaultView` |
@@ -865,8 +905,10 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - Implement `StateBudgetTest.testCustodyWorstCase` over every ported structure: 64 bonds, 2,048 keys, 2,048 `statusSeq`, 511 records, 1,023 roots, 256 folds, 64 deposits, 4 × 16 payouts, a copy of 64 members, 2 × 64 flags, 16 pending decisions, channel ends with the `statuses` `SeqWin`. It stays at or below 400 KB.
 - [ ] **Step 3: Run, expect PASS** — `unit.sh custody`, `unit.sh lib`.
 - [ ] **Step 4: Size** (Decision 19). Run `build.py CsUsdcCustody --report` and write into the README the measured byte code, the deploy size and the projection (measured + the §5.15 estimates of the `todo` rules + 1 KB for channels).
-  - A projection above 70,000 B: warn the controller and continue.
-  - Measured above 70,000 B: apply levers 1–2, measure again, and stop for the owner (Q2 option B) only if it is still above.
+  - A projection above 90,000 B: warn the controller and continue.
+  - Measured byte code above 90,000 B: apply the levers of Decision 19, measure again, and stop for the owner only if it is still above. The Task 6b spike expects Custody at about 103 KB live with Q2-B (about 95 after its known overcounts), so this is likely: report the measured and projected sizes with the lever savings.
+  - **Measured deploy above 100,352 B: stop for the owner** (Decision 19); the option there is an eighth contract.
+  - Q2 option (B) is adopted: port no end-of-life decision logic of legacy `Life` (the 1 % base `userUsdcAtBlock`, the end-of-life clock, the release of every bond at the final release by Custody's own check). `custody/Life` keeps only the hard checks of spec §5.6.5 and the `bondRelease` hold (Task 12).
 - [ ] **Step 5: CI.** Add `custody` to `unit` and `harness`. Push; green.
 - [ ] **Step 6: Commit** — `feat(custody): port withdrawals, roots, proofs, bonds, reserve and pause; size measured`.
 
@@ -1006,7 +1048,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 
 ---
 
-### Task 12: Custody pause, vault view, `param` and `block`, end of life; the moved pause/block tests; Custody bounds
+### Task 12: Custody pause, vault view, `param` and `block`, end of life by `bondRelease` (Q2-B); the moved pause/block tests; Custody bounds
 
 **Files:**
 - Modify: `contracts/credits/src/custody/{Outer,Life,Gate}.java`, `contracts/credits/src/shared/{Pause,VaultView}.java`, `tests/unit/custody/StateBudgetTest.java`, manifest/gen, `matrix/rows_custody.py`.
@@ -1023,7 +1065,9 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **`relay` types:**
     - `VaultView` (`T`);
     - `Decision` `param`: `creditsConfirmations` only; `param bondAmount` throws `state` (S2);
-    - `Decision` `block`: at once, also while paused.
+    - `Decision` `block`: at once, also while paused;
+    - `Decision` `bondRelease` (kind 14, Q2-B, spec 9.5 §5.4 and §5.6.5): majority; risk-raising, applied 7 days after arrival and waiting while paused; key a node wallet (early release) or `final`. At arrival and again at application, Custody checks only its hard conditions: blocked; for a node wallet, `now ≥ blockedAt + 365 days`, not in the copy, vault view `signerNonce ≥ exitNonce`, `now ≥ removedFromVaultAt + 30 days`, bond bound and not slashed; for `final`, `now ≥ blockedAt + 730 days` or a held vault view of an hour after `blockedAt` with `userUsdc` = 0. A failure at arrival throws `state` (not recorded, relayable again); at application the decision is skipped. No 1 % base is kept.
+  - **State:** `releases` (the node wallets released early and the `final` flag; 64 + 1). `blocked`, `blockedAt` stay; `userUsdcAtBlock` is not ported.
 
 - [ ] **Step 1: Failing tests.**
 
@@ -1044,23 +1088,29 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_param_credits_confirmations_proof_depth`;
   - `test_param_bond_amount_refused`;
   - `test_block_at_once_bond_and_releases_follow_end_of_life`;
-  - `test_end_of_life_365_with_1_percent_and_730`;
-  - `test_final_release_last_two_members` (§3.3 item 22; ruling: accepted residual);
+  - `test_no_release_without_bond_release_even_after_730_days`: a member at the block keeps its bond until a `bondRelease` applies;
+  - `test_bond_release_majority_7_days_waits_while_paused`;
+  - `test_bond_release_early_hard_checks`: refused `state` before 365 days, while in the copy, before the vault view shows the set applied, before `removedFromVaultAt + 30 days`; applied once they hold, whatever `userUsdc` (the 1 % rule is the voters' check);
+  - `test_bond_release_final_730_or_empty_view`: refused before 730 days without a post-block view with `userUsdc` = 0; applied with either;
   - `test_zero_path_needs_post_block_view`;
-  - `test_end_of_life_on_every_bond_out_path`.
+  - `test_final_release_last_two_members` (§3.3 item 22; ruling: accepted residual);
+  - `test_bond_release_refused_relayed_again_later`;
+  - `test_bond_release_skipped_when_slashed_meanwhile`;
+  - `test_bond_release_non_member_at_block_keeps_normal_rules`;
+  - `test_end_of_life_on_every_bond_out_path`: `withdrawBond`, `releaseExcessBond` and the lazy release all need the applied `bondRelease`.
 
   `test_state_matrix.py`: every state column of §5.12 for Custody.
 
-  Rows (S12): `VaultView`, `Decision(block)`, `Decision(param)`.
+  Rows (S12): `VaultView`, `Decision(block)`, `Decision(param)`, `Decision(bondRelease)`.
 
-  Extend the worst case.
+  Extend the worst case (`releases` at 64 + 1).
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Bounds builder** `tests/bounds/custody.py`.
   - It fills every bounded structure: keys, `statusSeq`, the copy, flags, pending decisions, channels. Roots use the `WITHDRAWAL_BUCKET=4L` variant.
   - Timed calls: `relay SignerSet` with **43 and 64** signatures at N = 64 (S13); `Burn` with 33 and 64; `proveFalseSignature` with a fold path; `withdrawBond`; `payReserve`; every getter.
   - Dispatch `bounds: CsUsdcCustody`. Expected: PASS, with the 1 s gate at 64 signatures. Record the medians and the measured against the synthetic size in the README. Note there that a single pause does not expire, and the case of fewer than 2 members during a pause.
 - [ ] **Step 6: Size** (Decision 19).
-- [ ] **Step 7: Commit** — `feat(custody): pause, vault view, param and block, end of life; bounds`.
+- [ ] **Step 7: Commit** — `feat(custody): pause, vault view, param and block, end of life by bondRelease; bounds`.
 
 ---
 
@@ -1640,7 +1690,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
     - `RelayerStatus` (majority; on `statuses`). The mirror supplies the subjects.
   - **Getters:** `getAttestation(String kind, long period, int chunk)`, `getConditions(long id)`, `getTrust(String wallet)`, `getReportDays()`.
   - **`Mirror implements Serializable`:**
-    - `void apply(Parsed status)`;
+    - `void apply(Cert status)`;
     - `int status(long relayerId)`, `byte[] node(long relayerId)`;
     - `long seq(byte[] node32)`: the last applied `seq` per node wallet;
     - bounded at 64 records.
@@ -1849,7 +1899,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 
 ---
 
-### Task 31: Gov inputs, block and vault actions; Gov bounds
+### Task 31: Gov inputs, block, `bondRelease` and vault actions; Gov bounds
 
 **Files:**
 - Modify: `contracts/credits/src/gov/{Outer,Gov}.java`, `StateBudgetTest`, manifest/gen, `matrix/rows_gov.py`.
@@ -1862,6 +1912,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **The automatic `prover` proposal:** created by the lazy update 30 days after a `Slashed` arrived. Relayers sign its decision only when Custody's `getSlash` shows no appeal.
   - **Getter:** `@Getter getApproved()`, in the legacy format, ordered by `executedAt`, with a per-kind `seq`.
   - **`block`:** executing it sets Gov's own flag.
+  - **`bondRelease`** (kind 14, Q2-B, spec 9.5 §5.9.3): `propose("bondRelease", key, "")` with key a node wallet (base58) or `final`; refused `state` unless Gov's block flag is set; passes at a majority; execution window of the delayed kinds (`[max(passedAt, votingEnd), + 21 days]`); its decision targets Custody only and is added on `decisions.custody`. Gov checks only the format and the block flag: the end-of-life rule is the voters' check and Custody's hard checks (§5.6.5).
 
 - [ ] **Step 1: Failing tests** (`test_slashed.py`):
   - `test_slashed_majority_creates_reserve_record`;
@@ -1869,6 +1920,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_manual_prover_when_slashed_withheld`;
   - `test_get_approved_cap_gas_min_deposit_block_migration_seq`;
   - `test_migration_only_while_blocked` (moved here from Task 30, B3);
+  - `test_bond_release_only_while_blocked_majority_custody_only`: refused before `block`; key `final` or a base58 node wallet, anything else refused; passes at a majority; delayed window; `getDecision(...).targets` is Custody alone;
   - `test_slashes_channel_target_acc`.
 
   `test_state_matrix.py`. Row: `Slashed`.
@@ -1878,7 +1930,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - Timed: `vote`, `execute`, `propose`, and `relay Slashed` with 33 and 64 signatures.
   - Dispatch. Expected: PASS.
 - [ ] **Step 6: Size.**
-- [ ] **Step 7: Commit** — `feat(gov): slashes, automatic prover proposal, block and vault actions; bounds`.
+- [ ] **Step 7: Commit** — `feat(gov): slashes, automatic prover proposal, block, bondRelease and vault actions; bounds`.
 
 ---
 

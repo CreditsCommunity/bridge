@@ -23,7 +23,7 @@ Attest, Tally, Gov (spec §5.1, §5.15).
 
 ## Owner decisions (2026-12-11)
 
-All eight defaults accepted: Q1 asks only in version 1 (bids later in their own contract); Q2 layout (A), slashing core in Custody; Q3 the 7-day delay applies in the target contracts; Q4 `MAX_HOLDERS` raised to about 20,000 with Token state ≤ 1.2 MB; Q5 no shrinker in the version 1 deploy build (CI measurement only); Q6 pause only in Token and Custody (plus the vault); Q7 operational defence against an early `Genesis`; Q8 relays on Credits paid by the submitting relayer, no refund.
+All eight defaults accepted: Q1 asks only in version 1 (bids later in their own contract); Q2 layout (A), slashing core in Custody (**changed to (B) on 2026-12-11, spec revision 9.5: size**, see below); Q3 the 7-day delay applies in the target contracts; Q4 `MAX_HOLDERS` raised to about 20,000 with Token state ≤ 1.2 MB; Q5 no shrinker in the version 1 deploy build (CI measurement only); Q6 pause only in Token and Custody (plus the vault); Q7 operational defence against an early `Genesis`; Q8 relays on Credits paid by the submitting relayer, no refund.
 
 **Q7 superseded (2026-12-11, spec revision 9.1, review finding H6):** Token, Exchange, Attest, Tally and Gov are now deployed after `activateBootstrap` with `SET0_HASH` compiled in and accept no other genesis. This defence needs no privilege and is strictly safer than the operational one, which a watcher could defeat for a few cents during the hours before the genesis.
 
@@ -36,3 +36,9 @@ All eight defaults accepted: Q1 asks only in version 1 (bids later in their own 
 Q9 (owner, 2026-12-11): accepted — `voidShortfall` at two thirds, applied in Token 7 days after arrival, only named entries of the shortfall table.
 
 **Q9 premise corrected in spec revision 9.3 (2026-12-11, re-review finding P3).** As first written, a shortfall could hold a real user's rest or proceeds (Token paid debits in arrival order, so phantom debits from a false credit could consume other users' in-flight csUSDC), and dropping shortfalls would have chosen which users bear the loss. Since 9.3 every debit names its credit and Token pays it only up to that credit's residual, so a false credit's debits are void and create no shortfall. A shortfall can now arise only from a bug, and `voidShortfall` is a bug-only remedy that moves no csUSDC and touches no balance, burn request, withdrawal record or credit. It extinguishes only what `EXCHANGE` could not pay because of that bug, after the bug and the amounts are published. The owner's acceptance (two thirds, 7 days, Token only) stands on this corrected premise.
+
+## Changed with spec revision 9.5 (2026-12-11)
+
+**Q2 changed from (A) to (B) on 2026-12-11.** Reason: size (the Task 6b spike measured Custody at about 107 KB of live byte code, above the new 90,000 B target; (B) saves about 4 KB). The end-of-life rules themselves are unchanged; Gov now decides each end-of-life bond release by a `Decision` of kind `bondRelease` (majority, applied in Custody 7 days after arrival), and Custody still refuses any release that breaks a condition it can check itself (spec §5.6.5, §3.3 item 31).
+
+Also on 2026-12-11, not a change of these answers: the byte-code target is 90,000 B per contract and the deploy gate 100,352 B (98 KiB, `to_byte_stream`); Q5 is unchanged (no shrinker in version 1); Q1 is unchanged.

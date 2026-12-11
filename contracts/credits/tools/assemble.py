@@ -23,7 +23,8 @@ such a line. Without "types" the modules are copied verbatim.
 A contract that lists the Genesis module and is not test-only names its "wave" (spec §5.14 step 1,
 H6): wave 1 is CsUsdcRegistry or CsUsdcCustody and declares no SET0_HASH; wave 2 declares SET0_HASH.
 Genesis.checkBonded, the only genesis without a set-0 hash, may be called by CsUsdcCustody alone,
-which in turn may not call Genesis.check.
+which in turn may not call Genesis.check; a wave-2 Genesis.check passes SET0_HASH as its last
+argument; Genesis.verify is called by no contract (calls are found through any spacing).
 The outer file declares each of its constants on one line,
 `static final <type> <NAME> = <default>;`, and no other constant of the table.
 
@@ -233,14 +234,46 @@ def declarations(text, const):
     return pattern.findall(text)
 
 
+GENESIS_CALL = re.compile(r"\bGenesis\s*\.\s*(check|checkBonded|verify)\s*\(")
+
+
+def call_args(code, start):
+    """The top-level argument texts of the call whose '(' ends at code[start - 1] (strings and nesting skipped)."""
+    args, depth, cur, i = [], 1, [], start
+    while i < len(code) and depth:
+        ch = code[i]
+        if ch in "\"'":
+            j = i + 1
+            while j < len(code) and code[j] != ch:
+                j += 2 if code[j] == "\\" else 1
+            cur.append(code[i:j + 1])
+            i = j + 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if depth == 0 or (ch == "," and depth == 1):
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    return args
+
+
 def genesis_waves(name, c, outer, mods):
     """The genesis rules of spec §5.14 step 1 (H6) for a non-test contract that lists Genesis:
     it names its "wave"; wave 1 is Registry or Custody and declares no SET0_HASH, wave 2 declares it
-    (build --deploy refuses it empty, Decision 3); Genesis.checkBonded (a set 0 attested by its own
-    payload, anchored by the set-0 bonds) is called by Custody only, and Custody uses nothing else."""
+    (build --deploy refuses it empty, Decision 3) and passes it as the last argument of every
+    Genesis.check; Genesis.checkBonded (a set 0 attested by its own payload, anchored by the set-0
+    bonds) is called by Custody only, and Custody uses nothing else; Genesis.verify is Genesis's own."""
     code = outer + "\n".join(mods[m]["text"] for m in c["modules"] if m != "Genesis")
-    bonded = "Genesis.checkBonded(" in code
-    if bonded and name != BONDED:
+    calls = [(m.group(1), call_args(code, m.end())) for m in GENESIS_CALL.finditer(code)]
+    kinds = {k for k, _ in calls}
+    if "verify" in kinds:
+        raise Fail(f"{name}: calls Genesis.verify, which only Genesis itself may use (spec §5.14, H6)")
+    if "checkBonded" in kinds and name != BONDED:
         raise Fail(f"{name}: calls Genesis.checkBonded, which only {BONDED} may use (spec §5.14, H6)")
     if c.get("test") or "Genesis" not in c["modules"]:
         return
@@ -252,8 +285,13 @@ def genesis_waves(name, c, outer, mods):
     if (wave == 2) != ("SET0_HASH" in c["consts"]):
         raise Fail(f"{name}: wave {wave} " + ("must declare SET0_HASH" if wave == 2 else "declares no SET0_HASH")
                    + " (spec §5.14 step 1, H6)")
-    if name == BONDED and "Genesis.check(" in code:
+    if name == BONDED and "check" in kinds:
         raise Fail(f"{name}: its genesis goes through Genesis.checkBonded only (spec §5.14 step 6)")
+    if wave == 2:
+        for k, args in calls:
+            if k == "check" and (not args or args[-1] != "SET0_HASH"):
+                raise Fail(f"{name}: a wave-2 Genesis.check must pass SET0_HASH as its last argument, "
+                           f"not {args[-1] if args else 'nothing'!r} (spec §5.14 step 1, H6)")
 
 
 def assemble(name, c, table, mods):

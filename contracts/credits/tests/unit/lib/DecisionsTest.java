@@ -265,4 +265,51 @@ final class DecisionsTest {
         Check.eq("applied", receive(d, dec(1, K_PARAM, 1, "b", "1", 1L), 10L, false, t));
         Check.eq("applied", receive(d, dec(0, K_PARAM, 1, "b0", "1", 0L), 10L, false, t.risk("b0", 0)));
     }
+
+    /** Fix round 1: key ≤ 80 and value ≤ MAX_VALUE characters, refused `mismatch` before any change. */
+    static void testKeyAndValueBounded() {
+        T t = new T();
+        CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
+        String k80 = "k".repeat(80);
+        String v = "v".repeat(CsUsdcLib.Decisions.MAX_VALUE);
+        t.risk(k80, CsUsdcLib.Decisions.RISK_LOWER).risk("k".repeat(81), CsUsdcLib.Decisions.RISK_LOWER)
+                .risk("r", CsUsdcLib.Decisions.RISK_RAISE);
+        Check.eq("applied", receive(d, dec(1, K_PARAM, 1, k80, "1", 1L), 10L, false, t));
+        Check.throwsPrefix("mismatch", () -> receive(d, dec(2, K_PARAM, 1, "k".repeat(81), "1", 1L), 10L, false, t));
+        Check.eq("pending " + (10L + WEEK), receive(d, dec(3, K_PARAM, 1, "r", v, 1L), 10L, false, t));
+        Check.throwsPrefix("mismatch", () -> receive(d, dec(4, K_PARAM, 2, "r", v + "v", 1L), 10L, false, t));
+        // the block too: its key is bounded before anything is recorded
+        t.risk("k".repeat(81), CsUsdcLib.Decisions.RISK_NOW);
+        Check.throwsPrefix("mismatch", () -> receive(d, dec(5, K_BLOCK, 1, "k".repeat(81), "", 1L), 10L, false, t));
+        Check.eq(2, d.seqs.last.size());
+        Check.eq(1, d.pending.size());
+        Check.eq(1, t.applied.size());
+    }
+
+    /** Fix round 1: the block goes through Target.risk; -1 (a target that holds no block) is refused, only the class is forced. */
+    static void testBlockHonoursNotHeld() {
+        T t = new T();
+        CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
+        Check.throwsPrefix("state", () -> receive(d, dec(1, K_BLOCK, 1, "", "", 1L), 10L, false, t));
+        Check.throwsPrefix("state", () -> receive(d, dec(1, K_BLOCK, 1, "junk", "", 1L), 10L, true, t));
+        Check.eq(0, d.seqs.last.size());
+        Check.eq(0, t.applied.size());
+        t.risk("", CsUsdcLib.Decisions.RISK_RAISE);
+        Check.eq("applied", receive(d, dec(1, K_BLOCK, 1, "", "", 1L), 10L, true, t));
+    }
+
+    /** Fix round 1: an allowed entry (a conflict the target classed as raising) that becomes due during a pause applies then. */
+    static void testRunDueWhilePausedAppliesAllowed() {
+        T t = new T().risk("7", CsUsdcLib.Decisions.RISK_RAISE).risk("bridgeFee", CsUsdcLib.Decisions.RISK_RAISE);
+        CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
+        Check.eq("pending " + (100L + WEEK), receive(d, dec(1, K_CONFLICT, 1, "7", "0x" + "ab".repeat(32), 1L), 100L, false, t));
+        Check.eq("pending " + (100L + WEEK), receive(d, dec(2, K_PARAM, 1, "bridgeFee", "0.5", 2L), 100L, false, t));
+        Check.eq(0, d.runDue(100L + WEEK - 1, true, t, budget()));
+        CsUsdcLib.Budget b = budget();
+        Check.eq(1, d.runDue(100L + WEEK, true, t, b));
+        Check.eq(1, b.used());
+        Check.eq("11:7=0x" + "ab".repeat(32) + "@1/" + (100L + WEEK), t.applied.get(0));
+        Check.eq(1, d.pending.size());
+        Check.eq(1, d.runDue(100L + WEEK, false, t, budget()));
+    }
 }

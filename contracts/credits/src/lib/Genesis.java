@@ -31,6 +31,8 @@
      * the five contracts of wave 2, Registry's recorded set 0), and checkBonded, Custody's only (wave 1,
      * no SET0_HASH; tools/assemble.py allows no other caller), needs the Bonds hook that requires and
      * locks the bond of every set-0 member, so a hijacked genesis locks nobody else's bond.
+     * Genesis is applied once: each caller throws `done` when it already holds a genesis, before it
+     * calls check or checkBonded (so a second genesis never reaches the Bonds hook and locks nothing).
      */
     static final class Genesis {
         static final int MAX_VERSIONS = 16;

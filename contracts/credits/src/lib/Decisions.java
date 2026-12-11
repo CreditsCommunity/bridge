@@ -4,11 +4,15 @@
      * Gov's decisions in a target (§5.4 "Delays and caps in the target", plan Task 7, N4, N6, L4). A
      * Decision certificate carries `key|value`, bound by keyHash and valueHash. Per (kind, key) only a
      * newer seq is accepted; a newer one replaces a pending one (its delay restarts from its own
-     * arrival). The target classifies each decision (Target.risk): RISK_LOWER and RISK_NOW apply at
-     * once, RISK_RAISE 7 days after arrival, -1 refuses it (`state`, L4). The block (kind 9) is
-     * always RISK_NOW. While the target is paused only risk-lowering decisions, the block (N6) and
-     * the conflict resolution (kind 11) apply; the others wait, at most MAX_PENDING of them
-     * (`limit`), and runDue applies them once due and unpaused, charged to the lazy budget.
+     * arrival). The per-(kind, key) seq also covers "proposalId once" (§5.4): Gov gives each executed
+     * decision of a (kind, key) a greater seq, so a replayed proposal is never newer (the spec's
+     * wording is carried to Task 36). Keys are at most MAX_KEY and values MAX_VALUE characters
+     * (`mismatch`). The target classifies each decision (Target.risk): RISK_LOWER and RISK_NOW apply
+     * at once, RISK_RAISE 7 days after arrival, -1 refuses it (`state`, L4), the block (kind 9)
+     * included; a block the target holds is always RISK_NOW. While the target is paused only
+     * risk-lowering decisions, the block (N6) and the conflict resolution (kind 11) apply; the others
+     * wait, at most MAX_PENDING of them (`limit`), and runDue applies them once due (and, while
+     * paused, allowed), charged to the lazy budget.
      */
     static final class Decisions implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -16,6 +20,14 @@
         static final int K_BLOCK = 9, K_CONFLICT = 11;
         static final long DELAY_MS = 7L * 86_400_000L;
         static final int MAX_PENDING = 16;
+        /** A decision key: Gov's proposal key text, at most 80 characters (§5.9.3). */
+        static final int MAX_KEY = 80;
+        /**
+         * A decision value: Gov's proposal value is at most 120 characters (§5.9.3), except a reserve
+         * `reimburse` value, which carries its attached list (§5.9.3 "Reserve lists", §5.6.4 item 4: at
+         * most 16 `wallet:amount` entries, about 1,070 characters with the list hash): 1,200 bounds both.
+         */
+        static final int MAX_VALUE = 1200;
         /**
          * Bound of the (kind, key) seq table. Nothing is ever evicted (Gov's seq is per (kind, key), so an
          * evicted subject could not be told from a new one without refusing valid decisions or re-applying
@@ -84,7 +96,8 @@
             }
             String key = payload.substring(0, bar);
             String value = payload.substring(bar + 1);
-            if (!java.util.Arrays.equals(d.b32(3), Eip712.text(key)) || !java.util.Arrays.equals(d.b32(4), Eip712.text(value))) {
+            if (key.length() > MAX_KEY || value.length() > MAX_VALUE || !java.util.Arrays.equals(d.b32(3), Eip712.text(key))
+                    || !java.util.Arrays.equals(d.b32(4), Eip712.text(value))) {
                 throw Cert.bad();
             }
             int kind = d.u8(1);
@@ -95,9 +108,12 @@
             if (!seqs.newer(sk, seq)) {
                 throw Err.err("done", "decision seq not newer");
             }
-            int risk = kind == K_BLOCK ? RISK_NOW : t.risk(kind, key, value);
+            int risk = t.risk(kind, key, value);
             if (risk < RISK_LOWER || risk > RISK_NOW) {
                 throw Err.err("state", "decision key not held");
+            }
+            if (kind == K_BLOCK) {
+                risk = RISK_NOW;
             }
             int i = find(kind, key);
             boolean now0 = risk != RISK_RAISE && (!paused || allowedPaused(kind, risk));

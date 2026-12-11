@@ -322,10 +322,11 @@ def genesis_contract(root, name, consts, wave=None, call=None):
 
 BONDED_CALL = "Genesis.checkBonded(1L, null, \"\", \"\", \"\", null)"
 PLAIN_CALL = "Genesis.check(1L, null, \"\", \"\", \"\", \"\")"
+WAVE2_CALL = "Genesis.check(EVM_CHAIN_ID, f(g(1), 2), \"a,b\", \"\", REGISTRY_KEY, SET0_HASH )"
 
 
 @pytest.mark.parametrize("name,consts,wave,call", [
-    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2, PLAIN_CALL),
+    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2, WAVE2_CALL),
     ("CsUsdcGov", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2, None),
     ("CsUsdcRegistry", ["EVM_CHAIN_ID"], 1, PLAIN_CALL),
     ("CsUsdcCustody", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 1, BONDED_CALL),
@@ -352,6 +353,20 @@ def test_genesis_wave_accepted(tmp_path, name, consts, wave, call):
     # Custody must anchor its genesis on the bonds: Genesis.check (needs a set-0 hash it does not have) is refused
     ("CsUsdcCustody", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 1, PLAIN_CALL, "checkBonded"),
     ("CsUsdcExchange", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 3, None, "wave"),
+    # fix round 1: calls found through any spacing; verify is Genesis's own; wave 2 passes SET0_HASH last
+    ("CsUsdcTally", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
+     "Genesis . checkBonded (1L, null, \"\", \"\", \"\", null)", "checkBonded"),
+    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
+     "Genesis.verify(1L, null, \"\", \"\", \"\", SET0_HASH, null)", "verify"),
+    ("CsUsdcRegistry", ["EVM_CHAIN_ID"], 1, "Genesis\n            .verify(1L, null, \"\", \"\", \"\", \"x\", null)", "verify"),
+    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
+     "Genesis.check(1L, null, \"\", \"\", REGISTRY_KEY, \"\")", "SET0_HASH"),
+    ("CsUsdcGov", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
+     "Genesis.check(1L, null, \"\", \"\", REGISTRY_KEY, SET0_HASH + \"\")", "SET0_HASH"),
+    ("CsUsdcAttest", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
+     "Genesis .check(1L, null, SET0_HASH, \"\", REGISTRY_KEY, other)", "SET0_HASH"),
+    ("CsUsdcCustody", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 1, BONDED_CALL + " == Genesis .check (1L, null, \"\", \"\", \"\", \"\")",
+     "checkBonded"),
 ])
 def test_genesis_wave_refused(tmp_path, name, consts, wave, call, what):
     root = tree(tmp_path)

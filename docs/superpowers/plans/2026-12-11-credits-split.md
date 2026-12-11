@@ -94,9 +94,9 @@ Also:
   - two thirds = `ceil(2N/3)`;
   - `U = max(T, ceil(2N/3))`.
 - **Channel checksums (owner decision 2026-12-11; Decision 18).**
-  - Every channel of the channel table has a running `keccak256(previous ‖ recordHash)` at its source and at each target, each with a counter.
+  - Every channel of the channel table has, at its source and at each target, a counter and an order-independent accumulator `acc = (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256` (spec 9.4 §7.11). The source adds a record on emission, the target on first receipt (also a record it counts without applying).
   - Both appear in each contract's hourly snapshot and in the digest.
-  - They are an alarm, never a gate: no call is refused because of a channel hash.
+  - They are an alarm, never a gate: no call is refused because of a channel accumulator.
 - **Hard caps (§11), re-checked in the target.**
   - Fees: bridge fee ≤ 1 csUSDC; swap fee ≤ 1 %.
   - Withdrawals and deposits: `minWithdrawal ≥ bridgeFee + 1`; `minDeposit` 2–1,000 and above `bridgeFee`.
@@ -277,37 +277,39 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
 
     - **`bounds`:** all contracts run when `github.event.before` is zero or unknown, and on `main`. The dispatch input `bounds` takes a contract name, `all`, or `all-heap` (Task 34, same job, N9). `needs: [harness]`, timeout 240. The controller batches pushes that change `lib` or `shared`.
     - **`shrinker-probe.yml`:** dispatch only.
-18. **Channel checksums** (owner decision 2026-12-11, N16; SPEC-AMEND §7.6 in Task 5).
+18. **Channel checksums** (owner decision 2026-12-11, N16; accumulator form by the controller's ruling of the same day; spec 9.4 §5.2, §7.6, §7.11, I29).
     - **Module.** `lib/Chan.java`:
-      - `Chan` keeps `long count` and `byte[32] hash`; `add(recordHash)` sets `hash = keccak256(hash ‖ recordHash)` and increments `count`.
-      - `ChanWin` is the variant for window channels. It holds the hashes applied above the watermark (at most 256 × 32 B) and chains them in id order as the watermark advances, so the result does not depend on arrival order.
-    - **Where they show.** Every contract exposes `@Getter getChannels()`: a JSON list with one entry per channel end it holds, in the fixed table order, `[{"channel","role","counter","hash"}]`. `channel` is the name in the table (`decisions.token`, `flags.custody`, …); `role` is `source` or `target`; `counter` is the last-emitted (source) or last-applied (target) count; `hash` is the running hash, `0x` + 64 hex. Custody returns the same fields as `|`-separated text, one `channel|role|counter|hash` line per end. Its hourly snapshot (`Snap`) appends the same words. The digest of §7.6 covers all seven contracts in the order Token, Custody, Exchange, Registry, Attest, Tally, Gov.
-    - **Alarm.** Relayers compare a source end with each target end. Equal counters with different hashes, or a counter gap older than the relay SLA, raise an alarm. Nothing is refused.
-    - **Relayer duty.** Relayers relay every change of a superseding channel (`RelayerStatus`, `RelayerFlag`) in source order, so a withheld or skipped change shows as misalignment.
-    - **Recording.** A record is chained when it is emitted at the source and when it is applied at the target. A void debit is chained too, because it was applied. A `pending` decision is chained on arrival.
-    - **Cost.** About 32 B of state per channel end and under 1 KB of code per contract; the projections include it.
-    - **Channel table** (`recordHash` in brackets):
+      - `Chan` keeps `long count` and a 256-bit `acc` (`byte[32]`, big-endian). `add(byte[] channelId, byte[] recordKey, byte[] recordHash)` sets `acc = (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256` and increments `count`. `channelId = keccak256(UTF-8 channel name)` (a constant per end), `recordKey = keccak256(UTF-8 key text)`.
+      - Addition is commutative, so equal `(count, acc)` means the same set of records whatever the order: a reorder never alarms, re-sending the missing records repairs a gap, and a missing, extra or forged record is detected. There is no window variant: every end is 32 B plus a counter.
+      - `SeqWin` (≈ 40 B) is the dedup state of a superseding target (`statuses`, `flags.<source>`): a received-`seq` watermark with a 256-bit mask above it. `boolean first(long seq)` answers whether the `seq` is received for the first time; below the window it answers false. It relies on dense `seq` values (Registry's global status counter; one counter per flag source, Decision 14).
+    - **First receipt.** A target adds a record the first time it accepts a valid certificate of that key: applied, `pending`, or counted without being applied (a superseded status or flag, or a record it ignores, such as a status for a node wallet it holds nothing for). A void debit is added (its range was applied); a replacing decision on its own arrival; a `Payout` part once, not on the relays that retry its pending entries. A `done` for a key already received adds nothing. Strict and window channels know first receipt from their watermark and window, keyed channels from their done-sets, superseding channels from `SeqWin`. A record never delivered that has fallen out of the target's dedup window stays missing for good: a permanent alarm is the correct signal for that delivery failure.
+    - **Where they show.** Every contract exposes `@Getter getChannels()`: a JSON list with one entry per channel end it holds, in the fixed table order, `[{"channel","role","counter","acc"}]`. `channel` is the name in the table (`decisions.token`, `flags.custody`, …); `role` is `source` or `target`; `counter` is `count` (records emitted at a source, records received at a target); `acc` is `0x` + 64 hex, big-endian. Custody returns the same fields as `|`-separated text, one `channel|role|counter|acc` line per end. Its hourly snapshot (`Snap`) appends a `count` word and an `acc` word per end, after its existing values. The digest of §7.6 covers all seven contracts in the order Token, Custody, Exchange, Registry, Attest, Tally, Gov.
+    - **Alarm.** Relayers compare a source end with each target end. Equal counters with different `acc`, or a counter gap older than the relay SLA, raise an alarm. Nothing is refused.
+    - **Relayer duty.** Relayers relay every change of a superseding channel (`RelayerStatus`, `RelayerFlag`), not only the latest per subject, so a withheld change shows; they re-send the keys a target lacks. No submission order is required.
+    - **Cost.** About 32 B of state per channel end, plus `SeqWin` (≈ 40 B) at each superseding target, and under 1 KB of code per contract; the projections include it.
+    - **Channel tests.** Every channel's test in its source or target task checks, through `certs.check_channel`, that the end equals `certs.acc` of its records and that: (a) the same records added in another order give the same `(count, acc)`; (b) a withheld record shows as a counter gap and its re-send repairs it; (c) on a superseding channel, a superseded record is counted once and a repeat of it adds nothing.
+    - **Channel table** (key text, then `recordHash`, in brackets):
 
       | Channel | Source → targets |
       |---|---|
-      | `mints` | Polygon deposits → Token, target end only, `ChanWin`, chained at `mintedBelow` [`hashStruct(Mint)`] |
-      | `burns` | Token → Custody [`hashStruct(Burn)`] |
-      | `credits` | Token → Exchange; Exchange end is `ChanWin` [`hashStruct(ExchangeCredit)`] |
-      | `debits` | Exchange → Token, per debit in id order [Decision 8 leaf] |
-      | `sets` | Registry → Token, Custody, Exchange, Attest, Tally, Gov [`Members.hashStruct`] |
-      | `slashes` | Custody → Registry, Gov [`hashStruct(Slashed)`] |
-      | `statuses` | Registry → Custody, Attest, Tally [`hashStruct(RelayerStatus)`] |
-      | `flags.<source>` | Token, Custody, Attest, Tally → Registry [`hashStruct(RelayerFlag)`] |
-      | `conditionsDays` | Attest → Registry [`hashStruct(ConditionsDay)`] |
-      | `voteOutcomes` | Tally → Registry [`hashStruct(VoteOutcome)`] |
-      | `participation.<source>` | Token, Attest → Tally [`hashStruct(Participation)`] |
-      | `payouts` | Tally → Exchange [`hashStruct(Payout)`] |
-      | `decisions.<target>` | Gov → each of its six targets, one source end per target [`hashStruct(Decision)`] |
+      | `mints` | Polygon deposits → Token, target end only [`depositId`; `hashStruct(Mint)`] |
+      | `burns` | Token → Custody [`withdrawalId`; `hashStruct(Burn)`] |
+      | `credits` | Token → Exchange [`creditId`; `hashStruct(ExchangeCredit)`] |
+      | `debits` | Exchange → Token, per debit [`debitId`; Decision 8 leaf] |
+      | `sets` | Registry → Token, Custody, Exchange, Attest, Tally, Gov; from nonce 1 [`nonce`; `Members.hashStruct`] |
+      | `slashes` | Custody → Registry, Gov [`slashId`; `hashStruct(Slashed)`] |
+      | `statuses` | Registry → Custody, Attest, Tally [`nodeWallet:seq`; `hashStruct(RelayerStatus)`] |
+      | `flags.<source>` | Token, Custody, Attest, Tally → Registry [`source:nodeWallet:reason:seq`; `hashStruct(RelayerFlag)`] |
+      | `conditionsDays` | Attest → Registry [`day`; `hashStruct(ConditionsDay)`] |
+      | `voteOutcomes` | Tally → Registry [`relayerId:voteStart`; `hashStruct(VoteOutcome)`] |
+      | `participation.<source>` | Token, Attest → Tally [`epoch:source`; `hashStruct(Participation)`] |
+      | `payouts` | Tally → Exchange [`epoch:part`; `hashStruct(Payout)`] |
+      | `decisions.<target>` | Gov → each of its six targets, one source end per target [`proposalId`; `hashStruct(Decision)`] |
 
-      Genesis, `BootstrapConditions`, `VaultView` and `Payees` have no channel: they are one-off, applicant-signed, Polygon-hourly or read from the node API.
+      Key texts are the Decision 7 keys (wallets base58, integers decimal). Genesis, `BootstrapConditions`, `VaultView` and `Payees` have no channel: they are one-off, applicant-signed, Polygon-hourly or read from the node API.
 19. **Size stop rule** (S8, S9).
     - **Report.** At the end of every task that changes a contract's `gen/` file, including changes to shared modules, `build.py --report` is run for each changed contract and recorded in the README.
-    - **Projection.** The measured byte code plus the §5.15 estimate of the rules still to build, plus 1 KB for channels. A projection above 70,000 B is only a **warning** to the controller.
+    - **Projection.** The measured byte code plus the §5.15 estimate of the rules still to build, plus 1 KB for channels (the accumulator, `SeqWin` where needed, the getter and the snapshot words; no window state since the accumulator ruling). A projection above 70,000 B is only a **warning** to the controller.
     - **Levers.** Above 70,000 B *measured*, the implementer applies levers 1–2 of §5.15 without the owner:
       1. shorter error details and getter keys;
       2. merged small nested classes.
@@ -396,7 +398,7 @@ public String relay(String type, String fields, String payload, String sigs)  //
 @Getter public String getSignerSet(long nonce)   // -1 = the copy's current set
 @Getter public String getGenesis()    @Getter public String getSnapshot()   @Getter public String getParams()
 @Getter public String getCertDone(String type, String key)   // "none" | "applied" | "pending <ms>"
-@Getter public String getChannels()   // [{"channel","role","counter","hash"}]; Custody: channel|role|counter|hash lines (Decision 18)
+@Getter public String getChannels()   // [{"channel","role","counter","acc"}]; Custody: channel|role|counter|acc lines (Decision 18)
 @Getter public long getTime()
 private long begin(int method)        // now = core.now(getBlockchainTimeMills()); lazy(now, new Budget(MAX_LAZY)); Gate.check
 ```
@@ -409,7 +411,7 @@ class Contract:                     # replaces legacy Bridge
     name: str; address: str
     call(who, method, *args) -> dict; ok(who, method, *args); fails(who, method, *args, prefix) -> str
     get(method, *args); getj(method, *args); gett(method, *args) -> list[str]   # Custody text
-    pay(who, amount, text) -> dict; relay(who, cert) -> str; channels() -> dict[str, tuple[int, str]]
+    pay(who, amount, text) -> dict; relay(who, cert) -> str; channels() -> dict[str, tuple[int, str]]   # (counter, acc)
 def deploy_contract(ex, recorder, name: str, consts: dict, executor=None) -> Contract  # local build bytes, race retry
 @dataclass class Cert: type: str; fields: str; payload: str; sigs: str
 class TestSigner:
@@ -417,7 +419,8 @@ class TestSigner:
     def cert(self, type_name: str, values: list, payload: str = "", signers: list[int] | None = None) -> Cert
     def signer_set(self, nonce: int, members: list["Member"], signers: list[int] | None = None) -> Cert
 def fields_text(type_name: str, values: list) -> str; def struct_hash(type_name, values) -> bytes
-def chain(hashes: list[bytes]) -> bytes   # reference of Chan
+def acc(channel: str, records: list[tuple[str, bytes]]) -> tuple[int, bytes]   # reference of Chan: (count, acc) over (key text, recordHash)
+def check_channel(contract, channel: str, role: str, records, *, resend, superseded=None) -> None   # Decision 18 channel tests (a)–(c)
 L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 ```
 
@@ -608,13 +611,12 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 - [ ] **Step 5: Channel checksums** (owner decision 2026-12-11).
   - **§5.2:** a new rule common to all seven contracts.
   - **New §7.11:** the channel table, the record encoding, the alarm rule and the relayers' duty, taken from Decision 18:
-    - `recordHash` per channel;
-    - `hash' = keccak256(hash ‖ recordHash)`, starting from 32 zero bytes;
-    - window channels chained in id order at the watermark;
+    - `recordHash` and key text per channel;
+    - `acc = (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256` with a counter, the target adding on first receipt (fix round 1);
     - superseding channels relayed change by change.
-  - **Getter:** `getChannels()` in every contract, with the format of Decision 18 (JSON list `{"channel","role","counter","hash"}`; Custody `|` text), the fixed channel names and the channel list of the table.
-  - **§7.6, digest layout:** each contract's snapshot appends, after its existing values, a 32-byte word for `count` and one for `hash` for every channel end it holds, in table order. The digest covers Token, Custody, Exchange, Registry, Attest, Tally, Gov in that order; a contract with no snapshot contributes zeros.
-  - **§5.11 and §5.15:** about 32 B of state per channel end, under 1 KB of code per contract.
+  - **Getter:** `getChannels()` in every contract, with the format of Decision 18 (JSON list `{"channel","role","counter","acc"}`; Custody `|` text), the fixed channel names and the channel list of the table.
+  - **§7.6, digest layout:** each contract's snapshot appends, after its existing values, a 32-byte word for `count` and one for `acc` for every channel end it holds, in table order. The digest covers Token, Custody, Exchange, Registry, Attest, Tally, Gov in that order; a contract with no snapshot contributes zeros.
+  - **§5.11 and §5.15:** about 32 B of state per channel end (plus `SeqWin` at superseding targets), under 1 KB of code per contract.
   - **§10:** a new invariant I29: the channel ends of a settled bridge are equal (alarm only).
 - [ ] **Step 6: Wording found by the plan and the pre-flight scan.**
   - §5.4 payload formats: `ExchangeDebits` is `debitId:creditId:kind:wallet:amount`, amounts with 6 decimals.
@@ -764,7 +766,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 **Files:**
 - Create:
   - `contracts/credits/src/lib/{Core,Chan}.java`, `contracts/credits/src/shared/{Flags,Emit}.java`;
-  - `contracts/credits/tests/unit/lib/{CoreTest,ChanTest,FlagsTest,EmitTest}.java`, `contracts/credits/tests/unit/common/BudgetSupport.java` (S5);
+  - `contracts/credits/tests/unit/lib/{CoreTest,ChanTest,SeqWinTest,FlagsTest,EmitTest}.java`, `contracts/credits/tests/unit/common/BudgetSupport.java` (S5);
   - `contracts/credits/tests/perf_bounds.py` (copied from legacy and generalized), `contracts/credits/tests/bounds/{__init__.py,probe.py}`.
 - Modify:
   - `contracts/credits/src/lib/Amt.java`: `emittable` is removed (S6);
@@ -779,9 +781,9 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
     - `long lastTime; int state`, with `ST_UNLINKED = 0`, `ST_BOOTSTRAP = 1`, `ST_AWAITING = 2`, `ST_NORMAL = 3`;
     - `long now(long blockTime)`;
     - `GenesisData genesis; Copy copy`.
-  - **`Snap implements Serializable`:** `void take(long now, long[] values, Chan[] chans)` once per hour; `String text()`.
-  - **`Chan implements Serializable`** (Decision 18): `long count; byte[] hash; void add(byte[] recordHash); String word()`; `static String json(String[] names, int[] roles, Chan[] ends)` and `static String text(…)` (Custody) render `getChannels()`, built by hand so that no Custody module requires `Json`.
-  - **`ChanWin implements Serializable`:** `void applied(long id, byte[] recordHash)`, `void advance(long newBelow)` (chains in id order), bounded at 256 pending.
+  - **`Snap implements Serializable`:** `void take(long now, long[] values, Chan[] chans)` once per hour (values, then `count` and `acc` per end); `String text()`.
+  - **`Chan implements Serializable`** (Decision 18): `long count; byte[] acc; Chan(String name); void add(String keyText, byte[] recordHash)` (adds `keccak256(channelId ‖ keccak256(keyText) ‖ recordHash)` mod 2^256); `String[] words()` (count, acc); `static String json(String[] names, int[] roles, Chan[] ends)` and `static String text(…)` (Custody) render `getChannels()`, built by hand so that no Custody module requires `Json`.
+  - **`SeqWin implements Serializable`** (Decision 18): `long below; long[] mask` (256 bits); `boolean first(long seq)`: true once per `seq` inside the window, false below it or on a repeat.
   - **`Flags implements Serializable`:**
     - `boolean set(byte[] node32, int reason, boolean on, long now)` takes `seq` from the per-source monotonic counter, only when `on` changes (S1), and also returns the record for the `flags` channel;
     - `String text(byte[] node32, int reason)`;
@@ -799,10 +801,12 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 - [ ] **Step 1: Failing tests.**
   - `CoreTest.testTimeNeverGoesBack`.
   - `CoreTest.testSnapshotOncePerHour`: two calls in one hour, and one with an earlier block time, give one snapshot that includes the channel words.
-  - `ChanTest.testChainMatchesPython`: equal to `certs.chain`.
-  - `ChanTest.testWindowOrderIndependent`: ids 3, 1, 2 applied and the watermark advanced give the chain of 1, 2, 3.
-  - `ChanTest.testWindowBound256`.
-  - `ChanTest.testGetterFormats`: the JSON entry `{"channel","role","counter","hash"}` and Custody's `channel|role|counter|hash` line.
+  - `ChanTest.testAccMatchesPython`: equal to `certs.acc`, including a sum that wraps mod 2^256.
+  - `ChanTest.testOrderIndependent`: records 3, 1, 2 and 1, 2, 3 give the same `(count, acc)`.
+  - `ChanTest.testResendRepairsGap`: an end missing record 2 differs from the source; adding it makes them equal.
+  - `ChanTest.testChannelIdSeparates`: the same key and `recordHash` on two channel names give different terms.
+  - `ChanTest.testGetterFormats`: the JSON entry `{"channel","role","counter","acc"}` (`acc` `0x` + 64 hex, big-endian) and Custody's `channel|role|counter|acc` line.
+  - `SeqWinTest.testFirstOncePerSeq`: a `seq` is first once; a repeat and a `seq` below the window are not; the window slides past 256.
   - `FlagsTest.testSeqOnlyOnChange`.
   - `FlagsTest.testSeqMonotonicAcrossEviction` (S1).
   - `FlagsTest.testBound`.
@@ -848,7 +852,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - Adapt to `long` units and 32-byte keys; no transient scratch fields; `Amt.sane` on every `BigDecimal` input.
   - Getters render `|` text.
   - Wire `Outer` and the §5.12 `Gate` rows for Custody.
-  - Implement `StateBudgetTest.testCustodyWorstCase` over every ported structure: 64 bonds, 2,048 keys, 2,048 `statusSeq`, 511 records, 1,023 roots, 256 folds, 64 deposits, 4 × 16 payouts, a copy of 64 members, 2 × 64 flags, 16 pending decisions, channel ends. It stays at or below 400 KB.
+  - Implement `StateBudgetTest.testCustodyWorstCase` over every ported structure: 64 bonds, 2,048 keys, 2,048 `statusSeq`, 511 records, 1,023 roots, 256 folds, 64 deposits, 4 × 16 payouts, a copy of 64 members, 2 × 64 flags, 16 pending decisions, channel ends with the `statuses` `SeqWin`. It stays at or below 400 KB.
 - [ ] **Step 3: Run, expect PASS** — `unit.sh custody`, `unit.sh lib`.
 - [ ] **Step 4: Size** (Decision 19). Run `build.py CsUsdcCustody --report` and write into the README the measured byte code, the deploy size and the projection (measured + the §5.15 estimates of the `todo` rules + 1 KB for channels).
   - A projection above 70,000 B: warn the controller and continue.
@@ -884,8 +888,8 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
     - `getState()` lists `unbonded` and `unboundKeys`.
   - **`relay` types:**
     - `Genesis`;
-    - `SignerSet`, chained on channel `sets` (target end);
-    - `RelayerStatus`: majority; the per-wallet `seq` kept in `statusSeq` (at most 2,048) survives compaction (N7); chained on channel `statuses` (target end).
+    - `SignerSet`, added on channel `sets` (target end);
+    - `RelayerStatus`: majority; the per-wallet `seq` kept in `statusSeq` (at most 2,048) survives compaction (N7); added on channel `statuses` (target end, `SeqWin`) on first receipt, also when superseded or for a wallet with no bond.
   - **Test constants:** `BOND_INITIAL`, `MIN_BOND`, `BOND_MIN_PAYMENT`, as in legacy Decision 5.
 
 - [ ] **Step 1: Failing tests** (`test_bonds.py`):
@@ -906,7 +910,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_withdraw_bond_rules`;
   - `test_slashed_status_without_custody_slash_releases_as_exiting` (H5);
   - `test_inactive_keeps_bond`;
-  - `test_channels_sets_and_statuses_chain_applied_certs`: `getChannels` equals `certs.chain` of the applied struct hashes.
+  - `test_channels_sets_and_statuses_acc`: `getChannels` equals `certs.acc` of the received certificates; `certs.check_channel` (a)–(c), with a superseded status counted once.
 
   `test_genesis.py`:
   - `test_genesis_requires_every_set0_bond_with_set0_key`;
@@ -936,14 +940,14 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 - **Consumes:** Task 10; `Roots`, `Decisions`, `Chan`.
 - **Produces** (Custody):
   - **`relay` types:**
-    - `Burn`: majority, strict `withdrawalId = nextWithdrawalId`; chained on channel `burns` (target end);
-    - `Decision` kinds `bond` (two thirds, at once) and `reserve` (two thirds, 7 days) (S2); chained on `decisions.custody` (target end).
+    - `Burn`: majority, strict `withdrawalId = nextWithdrawalId`; added on channel `burns` (target end);
+    - `Decision` kinds `bond` (two thirds, at once) and `reserve` (two thirds, 7 days) (S2); added on `decisions.custody` (target end).
   - **Methods:**
     - `public long proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback, String sigHex, String merklePath)`;
     - `public long slashUnbound(String nodeWallet)`;
     - `public void appeal(String evidenceHash)`;
     - `public BigDecimal payReserve(long proposalId, int index)`.
-  - **Slashes channel:** every slash record is chained at the source of channel `slashes`.
+  - **Slashes channel:** every slash record is added at the source of channel `slashes`.
   - **Getters:**
     - `getWithdrawal(long id)`: `id|kind|from|to|creditsTo|fallback|amount|time|hash`;
     - `getWithdrawalsFrom(long id, int n)`;
@@ -960,7 +964,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_record_hash_equals_vault_claim`;
   - `test_compaction_buckets_folds_and_limit` (variant `WITHDRAWAL_BUCKET=4L`);
   - `test_record_hash_recomputed_net_le_0_refused`;
-  - `test_burns_channel_target_chain`.
+  - `test_burns_channel_target_acc`.
 
   `test_proofs.py`:
   - `test_false_cases`: kept record, bucket path, fold path; kind 1 included; `proofDepth` 200 s;
@@ -973,7 +977,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_slash_unbound_not_when_bound_in_time`;
   - `test_double_rotation_neither_bound_set_chain_moves` (N5);
   - `test_slash_getter_matches_slashed_cert`;
-  - `test_slashes_channel_source_chain`.
+  - `test_slashes_channel_source_acc`.
 
   `test_reserve.py`:
   - `test_reserve_two_thirds_7_days_any_order`;
@@ -1003,7 +1007,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **Methods:** `public String pause(String reason)`, `public String approveUnpause(long nonce, boolean unfounded)`.
   - **Getters:**
     - `@Getter getPause()`: `by` and `second` are `-1` when there is none;
-    - `@Getter getFlag(String nodeWallet, int reason)`; flags chained on `flags.custody` (source end);
+    - `@Getter getFlag(String nodeWallet, int reason)`; flags added on `flags.custody` (source end);
     - `getVaultView()`.
   - **`relay` types:**
     - `VaultView` (`T`);
@@ -1108,16 +1112,16 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 **Interfaces:**
 - **Consumes:**
   - from legacy: `Mints`, `MintData`, `MintResult`, and the orphan counting of `Status`;
-  - `Flags`, `ChanWin`, `Chan`.
+  - `Flags`, `Chan`.
 - **Produces** (Token):
   - **Methods:**
-    - `public String mint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)`. Applied mints are chained on `mints` (`ChanWin`, advanced at `mintedBelow`).
+    - `public String mint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)`. Applied mints are added on `mints` (target end) when applied.
     - `public String reportMintSigs(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)`. It returns `ok <joined> <orphans>` or `mismatch`; the mismatch sets the mismatch flag that Task 18 turns into the full pause.
   - **Getters:**
     - `getMint(long id)`: `{"id","status","hash","mask","time","other","otherMask"}`;
     - `getMintedBelow()`;
-    - `getFlag(String nodeWallet, int reason)` (8), chained on `flags.token`;
-    - `getParticipation(long epoch)`, chained on `participation.token` when the epoch ends.
+    - `getFlag(String nodeWallet, int reason)` (8), added on `flags.token`;
+    - `getParticipation(long epoch)`, added on `participation.token` when the epoch ends.
   - **`Credits`:** `open(int kind, byte[] wallet, long units, long price, long now) -> long creditId`; `openCount()`.
 
 - [ ] **Step 1: Failing tests** (`test_mint.py`):
@@ -1131,7 +1135,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_orphans_and_mismatch_at_t_flag_once`: a second other hash marks orphans and raises no second mismatch;
   - `test_orphan_flag_more_than_3_in_7_days`;
   - `test_participation_payload_exact`;
-  - `test_mints_channel_order_independent`: deposits 2, 0, 1 minted give the chain of 0, 1, 2.
+  - `test_mints_channel_order_independent`: deposits 2, 0, 1 minted give `certs.acc` of 0, 1, 2; `certs.check_channel` (a)–(b).
 
   Extend the worst case (256 mint records, open credits).
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** §5.5.3, then **Step 4: Run, expect PASS.**
@@ -1149,7 +1153,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 **Interfaces:**
 - **Consumes:** `lib/Roots` (Task 9), `Chan`; the checks of the legacy `burnForEvm`.
 - **Produces** (Token):
-  - **Method:** `public long burnForEvm(BigDecimal amount, String evmAddress)`. Every burn request is chained at the source of `burns`.
+  - **Method:** `public long burnForEvm(BigDecimal amount, String evmAddress)`. Every burn request is added at the source of `burns`.
   - **Getters:**
     - `getBurn(long id)`: the `Burn` fields plus `time`;
     - `getBurnsFrom(long id, int n)`;
@@ -1163,7 +1167,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_512_burns_one_block_all_accepted` (N2);
   - `test_burn_root_leaf_is_hash_struct_burn`;
   - `test_fold_after_1024_roots` (bucket variant);
-  - `test_burns_channel_source_chain`.
+  - `test_burns_channel_source_acc`.
 
   `BurnsTest.testRootComputedAtLastIdOfBucket`. Extend the worst case (512 burns in full, roots, folds).
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** §5.5.4 (`burnForEvm`) and the C1 rules with Decision 8, then **Step 4: Run, expect PASS.**
@@ -1181,7 +1185,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 **Interfaces:**
 - **Consumes:** Tasks 14–15; the epoch and slot logic of the legacy `Rewards`; `Chan`.
 - **Produces** (Token):
-  - **Method:** `public long toExchange(BigDecimal amount, BigDecimal maxPrice)`. Every credit record (kinds 0, 1, 2) is chained at the source of `credits`.
+  - **Method:** `public long toExchange(BigDecimal amount, BigDecimal maxPrice)`. Every credit record (kinds 0, 1, 2) is added at the source of `credits`.
   - **Getters:**
     - `getCredit(long id)`: the `ExchangeCredit` fields plus `time` and `residual`;
     - `getCreditsFrom(long id, int n)`;
@@ -1201,7 +1205,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_skipped_slots_not_caught_up`;
   - `test_fees_wait_next_roll`;
   - `test_slice_skipped_when_table_full`;
-  - `test_credits_channel_source_chain`.
+  - `test_credits_channel_source_acc`.
 
   `CreditsTest.testResidualAndSettle`. Extend the worst case: 1,024 open credits plus 512 kept, roots, folds (N11).
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** with Decision 11, then **Step 4: Run, expect PASS.**
@@ -1219,15 +1223,15 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 **Interfaces:**
 - **Consumes:** `Credits`, `Ledger`, `Decisions`, `Chan`; the legacy `Params` validation (test variants and initial values accepted) and the conflict resolution.
 - **Produces** (Token):
-  - **`relay ExchangeDebits`:** `T`, strict `fromId = nextDebitId`, at most 64 ids, payload amounts with 6 decimals (N7). Each debit, void ones included, is chained on `debits` (target end).
-  - **`relay Decision`:** chained on `decisions.token`. Kinds:
+  - **`relay ExchangeDebits`:** `T`, strict `fromId = nextDebitId`, at most 64 ids, payload amounts with 6 decimals (N7). Each debit, void ones included, is added on `debits` (target end).
+  - **`relay Decision`:** added on `decisions.token`. Kinds:
     - `param`: `bridgeFee`, `minWithdrawal` (two thirds), `conversionRate`, `conversionMin`, `conversionMax`, `swapFee`; a no-op change counts as lowering;
     - `minDeposit`;
     - `conflict`;
     - `migration`;
     - `block`;
     - `voidShortfall`.
-  - **Method:** `public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress)`. Its burn requests are chained on `burns`.
+  - **Method:** `public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress)`. Its burn requests are added on `burns`.
   - **Getters:**
     - `getShortfalls()`: `[{"id","debitId","wallet","units"}]`;
     - `getDebits()`: `{"next","void","paid"}`;
@@ -1244,7 +1248,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_kind2_to_fund`;
   - `test_settle_exempt_from_holder_rule`;
   - `test_i23_exchange_equals_open_residuals`;
-  - `test_debits_channel_target_chains_void_too`.
+  - `test_debits_channel_target_acc_void_too`.
 
   `DebitsTest.testShortfallOnlyOnInjectedBug`.
 
@@ -1284,7 +1288,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 - **Consumes:** Tasks 13–17, `shared/Pause`; the legacy tests of Task 14.
 - **Produces** (Token):
   - **Methods:** `public String pause(String reason)`, `public String approveUnpause(long nonce, boolean unfounded)`.
-  - **Getters:** `getPause()` (`-1` for none); `getFlag(node, 16)`, chained on `flags.token`.
+  - **Getters:** `getPause()` (`-1` for none); `getFlag(node, 16)`, added on `flags.token`.
   - **Final `MAX_HOLDERS`.**
   - Pause episodes are keyed by node wallet.
 
@@ -1387,10 +1391,10 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 - Modify: `contracts/credits/src/exchange/Outer.java`, `StateBudgetTest`, manifest/gen (adds `Roots`), `matrix/rows_exchange.py`.
 
 **Interfaces:**
-- **Consumes:** `Book` (closed-form fills, F9), `Band.floor/ceil`, `Claims`, `Roots`, `Done`, `ChanWin`, `Chan`.
+- **Consumes:** `Book` (closed-form fills, F9), `Band.floor/ceil`, `Claims`, `Roots`, `Done`, `Chan`.
 - **Produces** (Exchange):
-  - **`relay ExchangeCredit`:** majority, window 256. Chained on `credits` (`ChanWin`, target end, at the applied watermark).
-  - **Debit records:** chained at the source of `debits`.
+  - **`relay ExchangeCredit`:** majority, window 256. Added on `credits` (target end) on first receipt.
+  - **Debit records:** added at the source of `debits`.
   - **Getters:**
     - `getDebit(long id)`: `{"id","creditId","kind","wallet","units","time"}`;
     - `getDebitsFrom(long id, int n)`;
@@ -1412,7 +1416,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_debit_records_512_roots_folds`;
   - `test_false_credit_bounded_by_caps`;
   - `test_credits_channel_target_order_independent`;
-  - `test_debits_channel_source_chain`.
+  - `test_debits_channel_source_acc`.
 
   Row: `ExchangeCredit`. Extend the worst case: 512 debits and roots, 256 pending window hashes.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** §5.7.2, then **Step 4: Run, expect PASS.**
@@ -1430,8 +1434,8 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 **Interfaces:**
 - **Consumes:** the pot and part payment of the legacy `Rewards` (a part is never redistributed; an entry with no slot stays pending); `Decisions`, `Chan`.
 - **Produces** (Exchange):
-  - **`relay Payout`:** `T`; it answers `pending` until every entry of the part is paid. Chained on `payouts` (target end) when the part is first accepted.
-  - **`relay Decision`:** chained on `decisions.exchange`. Kinds:
+  - **`relay Payout`:** `T`; it answers `pending` until every entry of the part is paid. Added on `payouts` (target end) when the part is first accepted.
+  - **`relay Decision`:** added on `decisions.exchange`. Kinds:
     - `param`: `swapFee`, `bandDown`, `bandUp`, `bandMinTrade`, `bandIdleDays`, `conversionMax`;
     - `price`: a raise does not move an open band until the next roll (the legacy T13 question, decided here);
     - `block`.
@@ -1447,7 +1451,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_epoch_closed_after_4_joins_next_done`;
   - `test_rounding_and_dust_to_next_pot`;
   - `test_slices_while_blocked_still_pot`;
-  - `test_payouts_channel_target_chain`.
+  - `test_payouts_channel_target_acc`.
 
   `test_decisions.py`:
   - `test_band_caps`;
@@ -1496,7 +1500,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **Getters (legacy names):** `getRelayers()`, `getRelayer(long id)` (with the legacy keys that remain; `inactiveSince` is required: the time in ms since the relayer became `Inactive`, 0 when it is not, needed by the relayer CLI), `getSignerSet(long nonce)`, `getApplyNonce(String nodeWallet)`, `getVersions()`. New:
     - `getBind(long id, int keyIndex)`: `{"nodeWallet","evmWallet","evmSigner","csReturn","nonce","walletSig","signerSig"}`;
     - `getRelayerStatus(String nodeWallet)`: the `RelayerStatus` fields in catalogue order.
-  - **Channels:** every recorded set is chained at the source of `sets`, and every status change at the source of `statuses`.
+  - **Channels:** every recorded set from nonce 1 is added at the source of `sets`, and every status change at the source of `statuses`.
 
 - [ ] **Step 1: Failing tests** (legacy registry tests moved, plus `test_registry.py`):
   - `test_apply_no_bond_check_both_signatures`;
@@ -1507,10 +1511,10 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_leave_rules`;
   - `test_64_records_evicts_oldest_rejected_7_days`;
   - `test_set_recorded_on_membership_change_only_one_per_call`;
-  - `test_sets_and_statuses_channel_source_chains`.
+  - `test_sets_and_statuses_channel_source_acc`.
   - `test_get_relayer_inactive_since`: 0 while `Active`; the block time of the change once `Inactive`; 0 again when `Active` (completed by the status rules of Task 24).
 
-  `StateBudgetTest.testRegistryWorstCase`: 64 records × 16 `Bind`s, 2,048 of history, nonce floors, 64 sets plus 256 hashes, flags and `seq`s, channel ends. It stays at or below 550 KB.
+  `StateBudgetTest.testRegistryWorstCase`: 64 records × 16 `Bind`s, 2,048 of history, nonce floors, 64 sets plus 256 hashes, flags and `seq`s, channel ends with the four `flags` `SeqWin`s. It stays at or below 550 KB.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** §5.8, then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Size** (Decision 19); the projection includes `inactiveSince` and the channel getter.
 - [ ] **Step 6: CI.**
@@ -1558,7 +1562,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_rejected_on_failed_outcome_and_at_vote_end_90`;
   - `test_64_active_limit`;
   - `test_post_records_nothing`;
-  - `test_conditions_and_votes_channel_target_chains`.
+  - `test_conditions_and_votes_channel_target_acc`.
 
   Rows: `BootstrapConditions`, `Genesis`, `ConditionsDay`, `VoteOutcome`. Extend the worst case.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** §5.14 steps 3–9 and `activate`, then **Step 4: Run, expect PASS.**
@@ -1576,7 +1580,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 **Interfaces:**
 - **Consumes:** the legacy `Status` rules.
 - **Produces** (Registry):
-  - **`relay RelayerFlag`:** majority, on and off. Allowed pairs: source 1 with reasons 8 and 16; source 2 with 16; source 5 with 2; source 6 with 1 and 4; any other pair throws `state`. Chained on `flags.<source>` (target ends).
+  - **`relay RelayerFlag`:** majority, on and off. Allowed pairs: source 1 with reasons 8 and 16; source 2 with 16; source 5 with 2; source 6 with 1 and 4; any other pair throws `state`. Added on `flags.<source>` (target ends, one `SeqWin` per source) on first receipt, also when superseded.
   - **`relay Slashed`:** majority; on `slashes` (target end).
   - **`relay Decision`:** `admitVersion`, `retireVersion`, `block`; on `decisions.registry`.
   - Thresholds come from the latest recorded set, as a member count.
@@ -1593,7 +1597,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_block_closes_apply_activate`;
   - `test_status_published_with_next_seq`;
   - `test_refreshes_at_most_16_per_call`;
-  - `test_flag_slash_decision_channel_target_chains`.
+  - `test_flag_slash_decision_channel_target_acc`.
 
   `test_state_matrix.py`. Rows: `RelayerFlag`, `Slashed`, `Decision`.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
@@ -1660,7 +1664,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 - **Produces** (Attest):
   - **`relay Decision`:** `admitVersion`, `retireVersion`, `param` (delegation minimum, donors, maximum donor share), `block`; on `decisions.attest`.
   - **Getters:**
-    - `getConditionsDay(long day)`, chained on `conditionsDays` (source end) when the day ends;
+    - `getConditionsDay(long day)`, added on `conditionsDays` (source end) when the day ends;
     - `getFlag(String nodeWallet, int reason)` (2), on `flags.attest`;
     - `getParticipation(long epoch)`, on `participation.attest`.
 
@@ -1670,12 +1674,12 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_participation_less_one_per_divergence`;
   - `test_delegation_param_caps`;
   - `test_block`;
-  - `test_attest_channels_source_chains`.
+  - `test_attest_channels_source_acc`.
 
   `test_state_matrix.py`. Row: `Decision`.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Bounds builder.**
-  - State: 64 subjects, 1,024 trusted wallets, 30 report days, 4 hashes per key, flags, channels.
+  - State: 64 subjects, 1,024 trusted wallets, 30 report days, 4 hashes per key, flags, channels with the `statuses` `SeqWin`.
   - Timed: `attest` of a 128-wallet report; conditions for 64 subjects; `relay RelayerStatus` with 64 signatures.
   - Dispatch. Expected: PASS.
 - [ ] **Step 6: Size.**
@@ -1700,7 +1704,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **Getters:**
     - `getVoter(String)`, `getVoters(int from, int count)`;
     - `getApplication(long relayerId)`;
-    - `getVoteOutcome(long relayerId)`: the `VoteOutcome` fields, or `""`. Chained on `voteOutcomes` (source end) when decided.
+    - `getVoteOutcome(long relayerId)`: the `VoteOutcome` fields, or `""`. Added on `voteOutcomes` (source end) when decided.
   - The vote runs in block time (S14). The rule behind `vote closed while blocked` is gated by the flag that Task 29 wires (B3).
 
 - [ ] **Step 1: Failing tests** (legacy voter tests moved, plus `test_vote.py`):
@@ -1711,9 +1715,9 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_passes_third_of_members_and_third_of_eligible_max1_guard`;
   - `test_rejected_at_vote_end`;
   - `test_outcome_getter_matches_vote_outcome_cert`;
-  - `test_vote_outcomes_channel_source_chain`.
+  - `test_vote_outcomes_channel_source_acc`.
 
-  Rows: `Genesis`, `SignerSet`, `RelayerStatus`. Start `StateBudgetTest.testTallyWorstCase` (voters, mirror, copy, channels).
+  Rows: `Genesis`, `SignerSet`, `RelayerStatus`. Start `StateBudgetTest.testTallyWorstCase` (voters, mirror, copy, channels with the `statuses` `SeqWin`).
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Size:** Tally and Attest.
 - [ ] **Step 6: CI.**
@@ -1740,7 +1744,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_inactive_compared_not_counted`;
   - `test_divergence_3_of_24_flag_seq`;
   - `test_same_hash_repeat_recounts_after_t_drop`;
-  - `test_snapshot_carries_channel_words`: every contract's `getSnapshot` ends with its channel `count|hash` words in table order;
+  - `test_snapshot_carries_channel_words`: every contract's `getSnapshot` ends with its channel `count|acc` words in table order;
   - `test_digest_reference_covers_seven_in_order`: `certs.digest_words` over the seven snapshots equals the spec 9.4 layout, and a changed channel word changes the digest.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Size.**
@@ -1764,7 +1768,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **Method:** `public String closeAccounting(long epoch)` returns `done` or `more`.
   - **Getters:**
     - `getAccounting(long epoch)`: `{"epoch","sources","closed","parts","eligible"}`;
-    - `getPayout(long epoch, int part)`: chained on `payouts` (source end) when the part is recorded;
+    - `getPayout(long epoch, int part)`: added on `payouts` (source end) when the part is recorded;
     - `getFlag(node, 1)`.
 
 - [ ] **Step 1: Failing tests** (`test_accounting.py`):
@@ -1780,7 +1784,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_low_participation_flag_two_epochs_cleared_on_recovery`;
   - `test_owner_share_cap_50`;
   - `test_vote_closed_while_blocked` (moved here from Task 27, B3);
-  - `test_participation_and_payouts_channel_chains`.
+  - `test_participation_and_payouts_channel_acc`.
 
   `test_state_matrix.py`. Rows: `Participation`, `Payees`, `Decision`. Complete the worst case.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
@@ -1811,7 +1815,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **Getters:**
     - `getProposal(long id)`;
     - `getDecision(long proposalId)`: `{"proposalId","kind","seq","key","value","executedAt","targets"}`.
-  - **Decisions channel:** each executed decision is chained at the source of `decisions.<target>`, for each target of its kind.
+  - **Decisions channel:** each executed decision is added at the source of `decisions.<target>`, for each target of its kind.
 
 - [ ] **Step 1: Failing tests** (legacy governance tests moved, plus `test_gov.py`):
   - `test_propose_member_text_limits`;
@@ -1854,7 +1858,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_manual_prover_when_slashed_withheld`;
   - `test_get_approved_cap_gas_min_deposit_block_migration_seq`;
   - `test_migration_only_while_blocked` (moved here from Task 30, B3);
-  - `test_slashes_channel_target_chain`.
+  - `test_slashes_channel_target_acc`.
 
   `test_state_matrix.py`. Row: `Slashed`.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
@@ -1886,7 +1890,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
     - `multi/conftest.py` keeps the parent's `client_timeout=None` wrap.
   - **`class RelaySim`:** `__init__(self, bridge7, relayers, vault: VaultModel, *, transport)`.
     - `pump(max_rounds=20) -> list[str]` reads every source getter and signs every true fact.
-    - Submission order follows §7.10: sets to the six copies first; then `Burn` and `ExchangeDebits` in order; then every superseding change in `seq` order; then the rest.
+    - Submission order follows §7.10: sets to the six copies first; then `Burn` and `ExchangeDebits` in order; then every superseding change (each one, not only the latest); then the rest. Channel alignment does not depend on the order.
   - **Transports:** `HarnessTransport` here; `NetworkTransport` in Task 35.
   - **`VaultModel`:** `deposit(to, amount, max_cs_price) -> deposit_id`, `claim(withdrawal_id)`, `view(hour) -> list`.
   - **`invariants.check(bridge7, vault) -> None`:** asserts I1, I5 and I23, equal copy nonces, and **every channel aligned** (source and target ends equal) once the relays settle.
@@ -1930,14 +1934,15 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_t_minus_1_offline_nothing_moves_then_resumes`;
   - `test_withhold_each_type_nothing_moves_wrongly`: parametrized over the catalogue; `alignment` shows a lag on that channel (§3.3 item 20);
   - `test_copy_lag_counts_own_members_then_catches_up` (item 15);
-  - `test_reorder_duplicate_replay_done_and_state_equal`: window channels stay aligned under reorder;
+  - `test_reorder_duplicate_replay_done_and_state_equal`: every channel stays aligned under reorder, and a duplicate adds nothing;
   - `test_512_burns_512_credits_520_debits_one_minute` (N2, C1);
   - `test_512_to_exchange_then_deposit` (N1);
   - `test_1000_to_exchange_fee_and_limit` (R1, P2);
-  - `test_skipped_status_change_shows_misalignment` (Decision 18).
+  - `test_skipped_status_change_shows_misalignment` (Decision 18): a withheld status shows a counter gap; its re-send repairs it, even after a later status of the same wallet was applied;
+  - `test_never_delivered_record_out_of_window_stays_misaligned` (Decision 18): a status withheld past 256 later `seq`s is answered `done` on re-send and the alarm stays.
 
   `test_attacks.py`:
-  - `test_majority_false_burn_records_differ_request_kept`: item 18; the `burns` counters are equal and the hashes differ, which is the alarm;
+  - `test_majority_false_burn_records_differ_request_kept`: item 18; the `burns` counters are equal and the `acc` values differ, which is the alarm;
   - `test_majority_false_credit_void_debits_no_shortfall`: item 17; `credits` is misaligned;
   - `test_t_false_debits_bounded_by_exchange_balance`;
   - `test_vote_outcome_at_t_below_majority_refused`;
@@ -2095,7 +2100,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
 | N1–N16 | As cited in each task (N13 accepted as written) |
 
 **Type consistency.**
-- These names are the same in every task that uses them: `Cert.parse/hashStruct/signers/need/key`, `Members.parse/hashStruct`, `Budget.take`, `Copy.applySignerSet`, `Decisions.receive/runDue` with `Target.threshold(kind, key, int n)`, `Roots.add/root/fold`, `Chan.add/word`, `ChanWin.applied/advance`, `Flags.set/text`, `Credits.open/residual/settle`, `deploy_contract`, `TestSigner.cert`, `certs.chain`, `RelaySim.pump`, `invariants.check/alignment`.
+- These names are the same in every task that uses them: `Cert.parse/hashStruct/signers/need/key`, `Members.parse/hashStruct`, `Budget.take`, `Copy.applySignerSet`, `Decisions.receive/runDue` with `Target.threshold(kind, key, int n)`, `Roots.add/root/fold`, `Chan.add/words`, `SeqWin.first`, `Flags.set/text`, `Credits.open/residual/settle`, `deploy_contract`, `TestSigner.cert`, `certs.acc`, `certs.check_channel`, `RelaySim.pump`, `invariants.check/alignment`.
 - `bindUpdate` and `leaveBond` carry `nodeWallet` in Tasks 5 and 10. Channel names follow Decision 18 in every task.
 
 **Proportion.** Code blocks are signatures only; tests are named with their assertions; bodies are moved from the legacy classes each task names. The plan stays well below the spec's length.

@@ -2065,6 +2065,10 @@ channel.
   done-sets. Superseding channels (`statuses`, `flags.<source>`) carry dense sequence numbers (Registry's global
   status counter; one counter per flag source), so the target keeps a received-`seq` watermark with a 256-bit
   mask above it (≈ 40 B); a `seq` below that window answers `done` and adds nothing.
+- **Out of the window.** A record that was never delivered and has fallen out of its target's dedup window
+  (a superseding `seq` more than 256 behind, a key a keyed done-set no longer holds) can no longer be added:
+  the channel stays misaligned **for good**. This is intended: such a record is a real delivery failure, and a
+  permanent alarm is the correct signal for it.
 - `debits` adds each debit of a range under its own `debitId`. Set 0 reaches the copies by the genesis, not by
   a channel: `sets` starts with nonce 1 at both ends.
 

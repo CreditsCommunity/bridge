@@ -67,6 +67,33 @@ jobs:
       - name: Assembler tests
         run: python3 -m pytest contracts/credits/tests/test_assemble.py -q -p no:cacheprovider
 
+  vectors:
+    name: Certificate vectors (regenerated, independently checked) and certs.py
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet pytest -r tools/vectors/requirements.txt
+
+      # testvectors/certs.json (plan Task 6) comes from gen_certs.py (eth-account), never from the contract
+      - name: certs.json regenerated and unchanged
+        run: |
+          python3 tools/vectors/gen_certs.py > testvectors/certs.json
+          git diff --exit-code testvectors/certs.json
+
+      - name: Vectors checked by verify_eip712.py (certs.json; eip712.json and bind.json as before)
+        run: |
+          python3 -P tools/vectors/verify_eip712.py testvectors/certs.json
+          python3 -P tools/vectors/verify_eip712.py testvectors/eip712.json
+          python3 -P tools/vectors/verify_eip712.py testvectors/bind.json
+
+      - name: certs.py, gen_certs.py and the matrix plumbing
+        run: python3 -m pytest contracts/credits/tests/test_certs.py -q -p no:cacheprovider
+
   unit:
     name: Unit tests (${{ matrix.group }})
     runs-on: ubuntu-24.04
@@ -227,15 +254,17 @@ jobs:
       - name: Python packages
         run: python3 -m pip install --user --quiet pytest thriftpy2 base58 -r tools/vectors/requirements.txt
 
+      # the certificate matrix (harness/matrix, plan Task 6) runs with the lib group until its rows
+      # move to the contract groups; with no rows it reports "0 rows, skipped"
       - name: Harness on the official executor
         run: |
-          python3 -m pytest contracts/credits/tests/harness/${{ matrix.group }} -q -p no:cacheprovider --node node \
+          python3 -m pytest contracts/credits/tests/harness/${{ matrix.group }} ${{ matrix.group == 'lib' && 'contracts/credits/tests/harness/matrix' || '' }} -q -p no:cacheprovider --node node \
             --jar "$OFFICIAL_JAR" --jdk "$PROBE_JDK" --executor official --trace-dir tr-official
 
       - name: Harness on the community executor
         if: success() || failure()
         run: |
-          python3 -m pytest contracts/credits/tests/harness/${{ matrix.group }} -q -p no:cacheprovider --node node \
+          python3 -m pytest contracts/credits/tests/harness/${{ matrix.group }} ${{ matrix.group == 'lib' && 'contracts/credits/tests/harness/matrix' || '' }} -q -p no:cacheprovider --node node \
             --jar "$COMMUNITY_JAR" --jdk "$PROBE_JDK" --executor community --trace-dir tr-community
 
       - name: Compare traces

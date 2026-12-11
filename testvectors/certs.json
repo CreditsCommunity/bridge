@@ -1,0 +1,655 @@
+{
+  "format": 1,
+  "domain": {
+    "name": "CreditsUsdcBridgeCert",
+    "version": "1",
+    "chainId": "80002",
+    "separator": "0xa0a192f254ad5206cfcc193d68cd050fec2506f088c8e47c20ce5ccd529a0d0c"
+  },
+  "keys": [
+    {
+      "name": "K1",
+      "privateKey": "0xa1b71be5962217a34dfcadeca8f2f2cbc5c00098d47bb4de4ba5ff725df4c6ca",
+      "address": "0x080c5931ee01f80229fef2909a92607f1947f887"
+    },
+    {
+      "name": "K2",
+      "privateKey": "0x00fb09765f36999ec7a845d5e5ecaf0f74dde67917f123d2c7e9465e779c943b",
+      "address": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2"
+    },
+    {
+      "name": "K3",
+      "privateKey": "0xefedd250985faf16ba0e596a1fbff2669c4cc04d54a7c698b06a51f1e995bc98",
+      "address": "0x1aa1b79753f142e59003696e46e8661e545e2fd0"
+    }
+  ],
+  "vectors": [
+    {
+      "name": "genesis",
+      "primaryType": "Genesis",
+      "typeString": "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)",
+      "typeHash": "0x15c1bc9867402b2e9e8b6985314e671330f0a3642a8c77f904148456b81cab56",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "token": "0x42f81bd18d026e84e2f745b8a7665e0260ec1e30cead13c73f988904c778deab",
+        "custody": "0xb16d1bb5daf6a4a947c84f41b18539fbe06d4d4d61e15189b622ac1455a0b5bf",
+        "exchange": "0xf95a2d0bbc3197ff726ae750abc402e6b8fc9ae16fbd1b306c3e32c1ab8dbefb",
+        "attest": "0x3f96d733b8ce25e1113fce99699287b6aa8c377ca1e90321f78e3f610f25fef9",
+        "tally": "0xef89f6768e5349e7ce2829145e17c9ad45486f0a9b907aaba627ff23c3d77c25",
+        "gov": "0xd3c91d0fc57b01d3229b93d19b8a5dd18d4f2db0432f3ead49b18d4e56a00cca",
+        "vault": "0x000000000000000000000000000000000005a017",
+        "initialSetHash": "0x00a62e732696dedfb8d02c83ea9e326f9a2773782b04e61441818bc3167d343c",
+        "cap": "20000000000",
+        "dailyCap": "4000000000",
+        "conservativePrice": "30000",
+        "t0": "1767225600",
+        "versionsHash": "0x4b0d959a7e410bbc992aac8b2e5fa3255b65015d55decdbb85a1b3188e5ab553"
+      },
+      "fields": "0x42f81bd18d026e84e2f745b8a7665e0260ec1e30cead13c73f988904c778deab|0xb16d1bb5daf6a4a947c84f41b18539fbe06d4d4d61e15189b622ac1455a0b5bf|0xf95a2d0bbc3197ff726ae750abc402e6b8fc9ae16fbd1b306c3e32c1ab8dbefb|0x3f96d733b8ce25e1113fce99699287b6aa8c377ca1e90321f78e3f610f25fef9|0xef89f6768e5349e7ce2829145e17c9ad45486f0a9b907aaba627ff23c3d77c25|0xd3c91d0fc57b01d3229b93d19b8a5dd18d4f2db0432f3ead49b18d4e56a00cca|0x000000000000000000000000000000000005a017|0x00a62e732696dedfb8d02c83ea9e326f9a2773782b04e61441818bc3167d343c|20000000000|4000000000|30000|1767225600|0x4b0d959a7e410bbc992aac8b2e5fa3255b65015d55decdbb85a1b3188e5ab553",
+      "payload": "0x080c5931ee01f80229fef2909a92607f1947f887:D43sf5zFouZcZH4WWsPkmb2CT6DDoQUevkNJuCz4DNzT:0x436efe06af0d0f2444e4308810684e20dafd7f1c,0x1aa1b79753f142e59003696e46e8661e545e2fd0:Egq2Kd3hJsyutJnZ1iNvZD16FtVSvqCm5LqKU1WTJftL:0x57bc07fd9e76ac82fba81e96e9ffe735d5479376,0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2:6FVHpunx5WXVNdwUHyYLFPnEkSUK4pem786YD2szwnQ4:0x556064ddded11a578537de63964e6471b868871d|1.0.0,1.1.0",
+      "key": "0",
+      "structHash": "0x35c7c196f9facc672072995aae4197e87a7f04122dd61f4b23857e3fa8395327",
+      "digest": "0x804a936cc7a8298cc5e134a692039681dd3a316e919c8f916d74a1e527e139a9",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xa1b8b68272ca67152e940f2eb6cd4421e666590f3b1664f4c3b1ebe2f92f3d424a70a9feebe335cd0ba81a5d0452ce2a7206e08561b9e6b27c2667450622d5b31b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x319adf5acbf25d9eaea2700f7f84d8ce8920218dfc4124c4ca0f492177cb962263f7d9738e8a308954841f8ea8c748c69035636e061c82edfa80360301063f821b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0xaf674eac798dcb2a0f731fe055559646785454c8a21e01808fd370562fb6f2087059344203e394d0e3bfda08eab1afabfcbb40ed8c17133e863f5148c00ddeee1b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "vaultview",
+      "primaryType": "VaultView",
+      "typeString": "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)",
+      "typeHash": "0xc7fde7d4a25a40042466de1249ddb37a0236db8e418ef407d0ff0ec2e686fa82",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "hour": "493712",
+        "userUsdc": "1250000000000",
+        "nextDepositId": "42",
+        "cap": "1000000000000",
+        "dailyCap": "200000000000",
+        "signerNonce": "3",
+        "withdrawOnly": "false",
+        "blockedDepositId": "9223372036854775807"
+      },
+      "fields": "493712|1250000000000|42|1000000000000|200000000000|3|0|9223372036854775807",
+      "payload": "",
+      "key": "493712",
+      "structHash": "0xd9062fb0c3ba6eb05114c4d1fc1f42dcb532f9059239f510c59815bdc536e56f",
+      "digest": "0x684ba919e8f3a979ffcc12f9bb2fa3f62531a0604f62d48ab7e243b1e0b80543",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xf25f5bbcd3ae858abe053fdea606e0733c749e6edc383103a03fa25a231cbae213029c6c54925d5ab7851662d68533885a1bd90c3bd6003fb4a39eece44abb321b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x9cd190c818451b6919dc32c53b62ba7de8471d9da2c7593d9871586b6a68f7e323d7ba9d12cba06928f2264763e881fb387cbf35b724cdece0abe1e448a5fcde1c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x8e4c77addf09a9210a83c54d4df8bd7a9e56a97dae3761de9ec7827becaef2484a2430e1fb8e704761732f7c0af861a8df9c3d15d663493bb0ddc763cb018fb21c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "mint",
+      "primaryType": "Mint",
+      "typeString": "Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)",
+      "typeHash": "0x563e0cd0ea5c893296935e97ac1fffecaec0aec16b8d65e94b3bd612fcbf5652",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "depositId": "7",
+        "to": "0xcbba59b2d7de2bbcd94ad117bf28afba9867946f792709c8ac39f852a37a5ef3",
+        "amount": "100000000",
+        "maxCsPrice": "30000",
+        "evmTxHash": "0x36a115567a022ffdc65fcca89533703708afb41f4e70ddbac317fd7727d4b501"
+      },
+      "fields": "7|0xcbba59b2d7de2bbcd94ad117bf28afba9867946f792709c8ac39f852a37a5ef3|100000000|30000|0x36a115567a022ffdc65fcca89533703708afb41f4e70ddbac317fd7727d4b501",
+      "payload": "",
+      "key": "7",
+      "structHash": "0xcdcd2c7670b9f24f0cc4fc0d6de9d63d9c408f9f05f53275039a21bf8254477c",
+      "digest": "0x42b933c53156c55db574fc569de2d3fe625d2385a807ef7b221db2918728f13d",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xaadd16703ddf3be37ef16a569ff0c59a92a760c9f03f89968787faeb4940f0b22aafcda6767916b1b71ec768a75da392e7c627f6ebf615810b80ecf5ad1fb1ae1b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x08d5cd06cdf242e37967321401e507e3c539e7e4ebb591259bd9469b50e22ef11f832a5ed32cd780afddc7c5cd32b437f5060de292aacfd056fedb6f814cd7001b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0xd090f883f7c4f88362330be5f6c273c23a1a44385a3097dfab0da21cbb5fbf2918f0e52006ec4e1090b84efc402f594fa2f6a863a06878c59b354c12c66a2ab41c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "burn",
+      "primaryType": "Burn",
+      "typeString": "Burn(bytes32 bridge,uint64 withdrawalId,uint8 kind,bytes32 from,address to,uint256 amount,bytes32 creditsTo,address fallback)",
+      "typeHash": "0xfead87abc0e0baef24cddacaf762dd35546348e75567df37c7a6bfb94b4e0de1",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "withdrawalId": "4",
+        "kind": "1",
+        "from": "0xcbba59b2d7de2bbcd94ad117bf28afba9867946f792709c8ac39f852a37a5ef3",
+        "to": "0x436efe06af0d0f2444e4308810684e20dafd7f1c",
+        "amount": "5000000",
+        "creditsTo": "0xd0b60847ad78d55e01cb5302611560420c4417b459e08c2102a86b4e83d733a2",
+        "fallback": "0x556064ddded11a578537de63964e6471b868871d"
+      },
+      "fields": "4|1|0xcbba59b2d7de2bbcd94ad117bf28afba9867946f792709c8ac39f852a37a5ef3|0x436efe06af0d0f2444e4308810684e20dafd7f1c|5000000|0xd0b60847ad78d55e01cb5302611560420c4417b459e08c2102a86b4e83d733a2|0x556064ddded11a578537de63964e6471b868871d",
+      "payload": "",
+      "key": "4",
+      "structHash": "0xd6bf74ab1b87d8103f455efccc3ec101b7290cff43788fa465b9b783e22207f6",
+      "digest": "0x109ead1bc1ed76f6088af0fa0506392d6c33963ee88302dfce041d95cb742a6b",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xa159d87bd212da0eb3a15858c6fce7125a5d1832aa58a90ada5aa0899c04a9a46cdb76190d2f2a6ce53e79c54a0897473c6b74fa205e67ea09e4ea064e95f5ec1c",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x2a2cb269dc4f10c86f90b264b1d4ad01b2e9447cf068b8bf148968b8ded8f69e26c619846b02f97f66e575c51467851837af616d22a62291749cfc525b566b3d1c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x16f85005e7dadb33e99fc7f0990f270ea0a06a82c4a85d9355c23693251acf51162ace03f72d8a96ca0ba851a16a5d46b9fa02120746b986f6c1289fa44ba62f1c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "exchangecredit",
+      "primaryType": "ExchangeCredit",
+      "typeString": "ExchangeCredit(bytes32 bridge,uint64 creditId,uint8 kind,bytes32 wallet,uint256 amount,uint64 price)",
+      "typeHash": "0x988bd8ec173b1f79d38d487a539fa20c7b5dcb16932a5bbf94a3df95f415f286",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "creditId": "6",
+        "kind": "0",
+        "wallet": "0x83c1b6885816feb476c44208c89c9d6117b8edcf1b6f55af521cee060d823fe6",
+        "amount": "25000000",
+        "price": "31000"
+      },
+      "fields": "6|0|0x83c1b6885816feb476c44208c89c9d6117b8edcf1b6f55af521cee060d823fe6|25000000|31000",
+      "payload": "",
+      "key": "6",
+      "structHash": "0x4c583c1da02acf1dd0a6061b6029e6a34a1e86e4f407e66879120a9b65f5d4c9",
+      "digest": "0xfef4d4bacf432e718c433bae152c3ebfccb9fcf713042671cd302bb0a708f332",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xd020e3108000b3eb45dc55021e9568b2f775b03687ceadc2a87c1030b9d6939a2bf1e4108783f0b787efc6628153861babb1e8fc392caa2201cd686816bfe79e1b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0xff6e51c526bbc3d414b620067643f197167495ba1f3062266fba95660929d5346693638084f65f32b647af5cb395afc676eaa3f78103731a4162329c8b0b6bb61c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0xea6c0cdda87521522b8d797ba97b9f1823148caf1e984634c3f44e7de5325948661b36d7bbaf2df2e33e2e7aab18201f84d7d834fa89cab0301fa1cf19a2ebf61c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "exchangedebits",
+      "primaryType": "ExchangeDebits",
+      "typeString": "ExchangeDebits(bytes32 bridge,uint64 fromId,uint64 toId,bytes32 payloadHash)",
+      "typeHash": "0x28fc69a8184dbaadc25e22534b9d491f1d52297b5c5ff230298ac9fd6970e285",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "fromId": "11",
+        "toId": "13",
+        "payloadHash": "0x4b0f0f7ef420d4dfea7e5f6cb124c58afc3bab84e2d5fbf6fa73c9be8b7ab09a"
+      },
+      "fields": "11|13|0x4b0f0f7ef420d4dfea7e5f6cb124c58afc3bab84e2d5fbf6fa73c9be8b7ab09a",
+      "payload": "11:7:0:EiGaAmsPyYAvvxG9Ns2E4J93E7v4WBqgiR443FJXc8C2:12.500000,12:7:1:F3inuUiZ26X8vVh4BkxemHqrb9FsgeUbkWUx19PnbkpH:3.000000,13:8:2:9sKjHy7vMRvMy9ppT1JUS6of3wkmzuWumrT3b62aQ2UV:0.120000",
+      "key": "11",
+      "structHash": "0xcfcb1e22b0acab3ef89f55b024dce1fd33be42f0630688caf6b442d92a7cdf32",
+      "digest": "0xaf302ad6a20315de3befd16c0663491fda8e162cec5814ce3930c9f590987920",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xdb59be3a47649266afd3f75f9f375057d9b5e6ccb4c6f52d6a440b4cfe716321635d592a3959ee8ebeb048f91fc1b3bb8a56b6c402117316316883be8a40f93b1c",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x32088ace31a6eff683e021cedfee2b0a56dafc15f99c420a8cff0d799de2d84c78e1dadc9e6c60200a0817f53ad92085064ebbaccb2bc3b8bb9c04c47cf84b8c1c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x54b1f9c34d7a4364620d5ccd71c6039d16fd0bc8fa3dce9d499e559afd046e006c8c56a5e5a15cab8cdd7ab5a3b66d3d635b549d2b1d0d30938c49fbff106f0f1b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "slashed",
+      "primaryType": "Slashed",
+      "typeString": "Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,bytes32 prover,uint256 reserveCs)",
+      "typeHash": "0x3295be3c711f6b5f45f4487b0f2ab457ddb0d327ac3723785acaae509b5e2483",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "slashId": "2",
+        "nodeWallet": "0x4e008dbe122c268c5518e50062d5be5d0e26613794c94910f67a18fbfd08ac0d",
+        "signer": "0x57bc07fd9e76ac82fba81e96e9ffe735d5479376",
+        "slashedAt": "1767229200000",
+        "prover": "0x2d8eb4fc7ac8c5767c3df9e3635713a01538ac9323a8dfd18e6bdf8b326a4484",
+        "reserveCs": "50000000000"
+      },
+      "fields": "2|0x4e008dbe122c268c5518e50062d5be5d0e26613794c94910f67a18fbfd08ac0d|0x57bc07fd9e76ac82fba81e96e9ffe735d5479376|1767229200000|0x2d8eb4fc7ac8c5767c3df9e3635713a01538ac9323a8dfd18e6bdf8b326a4484|50000000000",
+      "payload": "",
+      "key": "2",
+      "structHash": "0xc7bd2dd45831ce73a28b461058cfeecd7439187f3e0b889624a08bad1f4fcb89",
+      "digest": "0x8521bbdcf5b05b116e5d289c28521a4460219f063b38d86134a6adb4bf766b13",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0x50a7592aa0e0d9cc9b0f105d717bffb47991d3b59eccf23753335a78494db15a2dbf32f631c51c3c8ffa2687c300c06a2f66f98127f14438b2f5cf34641263f71c",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x2a32f342a6e4efc3c9b5fa1f5faa0d6614d24d1f62f1d6fa386e5d1bda1395b2301dfc17b7191567b19d750821e489e6d208ca0564b698039445e252abd1c7be1c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x3546ab0bc4844e481876a8e878afe82d020e94bdc21aa67e7cc0ca663ed1953d0a07afb7a7fa193b6e59d4d4a3360d218c021d9b7b4a5a41a2354ff36c391cd31b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "relayerflag",
+      "primaryType": "RelayerFlag",
+      "typeString": "RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)",
+      "typeHash": "0xb987f46451c074b7726643d1478227c79611a860a5fb86e5afa355358d7f0cf8",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "source": "1",
+        "seq": "3",
+        "nodeWallet": "0xcb5be1914e92d451a5ef4253e07edc30a15bc3667d0e2b65405b5d9ad9db5be1",
+        "reason": "8",
+        "on": "true",
+        "at": "1767232800000"
+      },
+      "fields": "1|3|0xcb5be1914e92d451a5ef4253e07edc30a15bc3667d0e2b65405b5d9ad9db5be1|8|1|1767232800000",
+      "payload": "",
+      "key": "1:Egq2Kd3hJsyutJnZ1iNvZD16FtVSvqCm5LqKU1WTJftL:8:3",
+      "structHash": "0xbdfc8c221a7fa7b2e1f0aa5226d3b3fb4f55b440d3c789b0ee42dcf516bfcd9a",
+      "digest": "0x59c583754c776b4c19672a2629f9203103a7402a0e3b6a7ad8db95bf57cd721e",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xf20b539b2262952cc8487ff5847a5d9b3b3910c056eeecb4229e0440a00a979b76fc31d9078237f89e86c51cdb297e4fa8e06a675d3bb4ae1162811b3b9ee8df1c",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x40c6bd9bed59a2932f1bc8f20d50e1c23032437a3a47dad87e05b5d786f391307b8a0cd5d7c6516675f02381215dbfbbc0c4af7f98b8e50997e0c57ac88d7dad1b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x3027cbe6efe3a6bf7d29ac3bcc509877dab649c780dc05930dcfd2eff8e0ab9a208bf1829d82ed6e5b9ffdbf8ef7f7b6f75dc3fbda8fee6db3e0e2aba4f0ce341b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "relayerstatus",
+      "primaryType": "RelayerStatus",
+      "typeString": "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,uint64 voteStart,uint64 voteEnd)",
+      "typeHash": "0xabf5d3cd4c41ff06c72d367b39f40bc57bbbbca2a3d944c9666578329fe80a40",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "seq": "9",
+        "relayerId": "4",
+        "nodeWallet": "0xb3143c07f786e9d6bf196d5ebbc5780ad671513d835aace2f60426db95729068",
+        "status": "1",
+        "csReturn": "0x2d8eb4fc7ac8c5767c3df9e3635713a01538ac9323a8dfd18e6bdf8b326a4484",
+        "voteStart": "1767225600000",
+        "voteEnd": "1768435200000"
+      },
+      "fields": "9|4|0xb3143c07f786e9d6bf196d5ebbc5780ad671513d835aace2f60426db95729068|1|0x2d8eb4fc7ac8c5767c3df9e3635713a01538ac9323a8dfd18e6bdf8b326a4484|1767225600000|1768435200000",
+      "payload": "",
+      "key": "D43sf5zFouZcZH4WWsPkmb2CT6DDoQUevkNJuCz4DNzT:9",
+      "structHash": "0xaaaa50bc230c581ded32bf9905c46a9e187cfd24ce9668b902ebabf31d5b4ca1",
+      "digest": "0x00671830956646037e94675befadbb02703b6d3d0539aaa66e36128f0241b98d",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xd75393bed1ec1e26092b208d2c94e2bb08cc4d66d560099ffe4a78d728be574576f053317c9bff886e033ae3adc78f8b71cc0eb04b87b583fa34e0886b5395e21c",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0xf5e0a74b28c3993f97e31ab6396503f7d67c86216bb6ddfcdc01a0187dd8c94a614633e824d284ffd17ee4e94f9ff2ce64c3cc265e43af0f6460969d3efa7a001b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0xb1ec596022e194974fb044eeafcb337ccd2b408a74850218c414770b5e0b9c1d67e0e66782ef111dde7917154b69bcdf36ed747a89cb68d29e590dcffd33ab8f1c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "conditionsday",
+      "primaryType": "ConditionsDay",
+      "typeString": "ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)",
+      "typeHash": "0x69a54f4cd39f7dcc9b7958ddd6e9fbdca7b6781a52781fb6bf9080545fadab6d",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "day": "20454",
+        "payloadHash": "0x6d98dfa56d68590f5b28732eacac00d480ebb8e9a803c1bf04d0e0b9d26f5f6a"
+      },
+      "fields": "20454|0x6d98dfa56d68590f5b28732eacac00d480ebb8e9a803c1bf04d0e0b9d26f5f6a",
+      "payload": "1,2,5",
+      "key": "20454",
+      "structHash": "0x49f0785649de6a105e7a46212962e51675dabb22ac4ad0a92297db92655f9cf3",
+      "digest": "0x9e847872d82be0f5d411ae718d8fc54fe2030cfd9487a00f23af5c2e28b925db",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xf88c92412737a66006a688c5875f27ba21342feb8579d8b08b979a328ef3ae6664df60f664f4ffd052669887519c0832167edc6e30b411202064489b0ff09e811b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x52b6fc82c79e4641b75c556b36a7ff0d8346fe9fe7ec8c9b65fb2932579b43633b337f506da0f35ee40b6948007082e2ef217977f80cd59afcb7ee98f9575a741c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x86c47aabf7ecd63574ed4a7ad95ea4a42e51d9b14c3675f06bf3f964962ff47a0c19de8ea19f44849fe003cd8ed303f4699eb3aed5a0a834a9d77f6d1ab1e17e1b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "voteoutcome",
+      "primaryType": "VoteOutcome",
+      "typeString": "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)",
+      "typeHash": "0xac601884044e06fb4eee06a699cc2a2706a46d5e06121d94e01aab4d511b7d60",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "relayerId": "3",
+        "voteStart": "1767225600000",
+        "passed": "true",
+        "passedAt": "1768435200000"
+      },
+      "fields": "3|1767225600000|1|1768435200000",
+      "payload": "",
+      "key": "3:1767225600000",
+      "structHash": "0xc880a1c62d4c0614e210c647bc6b699d290bdff6ca277d5dd9e2c03e02996fd9",
+      "digest": "0x6e0006e1b97836ab86671b327861af376de478b4196f88c1cbdf4f054ff7a05b",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xcb25453aa5d4e721793ed83f7431dabca97b863ffcf9b73dfe0c03cdb492337f7dd5429899311740efe32754527e09539bd6c476b22f4a50413a0df0513e00cf1b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0xaa570c7de27952e0158ecdd3d4f835695ed366c7b55eef9a5b417a28c29fcec849cdd47bedf57bd7950f966d94ea88b06e378cf9d6a3b9698953fc0806752b001b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x736bed5543b2e90ab01fc25e9f8c7927ce66d361c82962c6bb5716189bf45d7927aa6f14eced74411802821e87601993cba4d3fc5d5f5a5a7cf9ed907dd729721c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "bootstrapconditions",
+      "primaryType": "BootstrapConditions",
+      "typeString": "BootstrapConditions(bytes32 bridge,uint64 day,bytes32 payloadHash)",
+      "typeHash": "0xc3c1018e5a651696b2d1debbc16a2dd7a373ffcdd48e4d1eb9a39634143dd590",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "day": "20453",
+        "payloadHash": "0x33a57fde748839448148ad152ce2c9eae1763fdaf6440d80ea8ad485d236e9a1"
+      },
+      "fields": "20453|0x33a57fde748839448148ad152ce2c9eae1763fdaf6440d80ea8ad485d236e9a1",
+      "payload": "1:1111,2:1101,3:11u1",
+      "key": "20453",
+      "structHash": "0xd8e8287156a8efb5efb26b4e2e2941b8aa07fbd1346e4ff43058f6b1681c22fd",
+      "digest": "0x0239bef3d07114109fdb80b4e1fbe792986a583c85f60d3d4c3cf6764bf89c42",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xbc57d22c60c0a2a872ea6687d2c65f40bf45d1d0dbd26f378e73c6f597776ca63df260b23868119d799dde25a4c42eb52f49892a564cebd3e35bb690766455f31b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x373cd1e6ce977a34872801b55968bf7b8b1a8ae4dcc5ab2e4a08b788befb26653233e7c890814d02e0ae9ee08418774895d1174d0878bab08dfd90cdc44cf7301b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x9216425ef3f9879322bab78e1d6ee2f022852a3fa7879dd7e01455535128106e2fddcdd1bc73dfd8ff6a30d3bac3c063f7e4222628939e9ac4f51956610e91a71b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "participation",
+      "primaryType": "Participation",
+      "typeString": "Participation(bytes32 bridge,uint64 epoch,uint8 source,bytes32 payloadHash)",
+      "typeHash": "0xc269f3b7ca4fa85985f36276b4bfe39b52bfc2c4404ae297a8244e4d67a1e7ed",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "epoch": "12",
+        "source": "5",
+        "payloadHash": "0x8dc8a6e9ccf477a7031a974868b6a3cc8a4c7965e072b9a0d7712ab445ab4b31"
+      },
+      "fields": "12|5|0x8dc8a6e9ccf477a7031a974868b6a3cc8a4c7965e072b9a0d7712ab445ab4b31",
+      "payload": "9sKjHy7vMRvMy9ppT1JUS6of3wkmzuWumrT3b62aQ2UV:6:6,EiGaAmsPyYAvvxG9Ns2E4J93E7v4WBqgiR443FJXc8C2:5:6,F3inuUiZ26X8vVh4BkxemHqrb9FsgeUbkWUx19PnbkpH:6:6",
+      "key": "12:5",
+      "structHash": "0xfe6057ce86609f01ed9a5fd9e41066880ff3dc4c234623c6d9e60860adb3d188",
+      "digest": "0xb0a0ccb6484db1147e41d1da32624c4fb1dff8d172f241d8886604c0f46d3b29",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0x2b8194a45e0e87ec6d82451fb50805a493bcee0f485ac0c1039e1dee834eb8fc49473e7c821d28d8bd96d0b956d8fe06a550483cbe64bf2b4f1dd624fb88f5551c",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x9944ec00e58ccf9d86cde1922e69da26524d79c8b525c153566b55bc2d5cd94d595b1e1f0cb57e68b4b11b5961fe69493a26f581662afffed427cdb58e25c7391b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x1f4de8b7c937e5310cbc6fe7a3b83195dac1af3321470a309f08347a107c2c11138235ad12c7f0325e06c19a6e9f5b15e87b867ec2d2c980478b3d31d59348891c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "payees",
+      "primaryType": "Payees",
+      "typeString": "Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)",
+      "typeHash": "0x53f3790d89ecc893550e6708105622bccf4480d383cba60559cb1fbc47789656",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "epoch": "12",
+        "nodeWallet": "0x4e008dbe122c268c5518e50062d5be5d0e26613794c94910f67a18fbfd08ac0d",
+        "payloadHash": "0xb6c0247899f42165c42dd44ec7305d18a67699b90f74a01fbe5ca4c6bc8bcb98"
+      },
+      "fields": "12|0x4e008dbe122c268c5518e50062d5be5d0e26613794c94910f67a18fbfd08ac0d|0xb6c0247899f42165c42dd44ec7305d18a67699b90f74a01fbe5ca4c6bc8bcb98",
+      "payload": "F3inuUiZ26X8vVh4BkxemHqrb9FsgeUbkWUx19PnbkpH:600000,EiGaAmsPyYAvvxG9Ns2E4J93E7v4WBqgiR443FJXc8C2:400000",
+      "key": "12:6FVHpunx5WXVNdwUHyYLFPnEkSUK4pem786YD2szwnQ4",
+      "structHash": "0x5f3326ce8f3e2ae3521796c209881643ad9656c8613c5241235747a745688b5d",
+      "digest": "0x9db69c301b6269dcd674f57ba5ce1c0b7561c9834566ce51d99fdd03d81e61c0",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xc680b9b9928c73df619c64ca1cf4bd844caf7b9dca97d1c5da2af8280a2b26116c73ff12214316c5814ea0a85e8a674a88430cf632e4db3c3ad61d11937d133c1b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0xb4bd0a583d89c5422292694818600009659d9c3ffc85926a0bd6783d6be4d29b71af1153b23da0a03c5c60cfd9d2d491a3f8c58a2ce114ab3490abd345ce4b801b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x139bf96facfe28b4d038f0a4026d61f80c9499f52820802e5e5d519b824ffaeb664f85d0fd29eabfd8e83eae6750731da934dad825eb8b41198cafc618510ddd1b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "payout",
+      "primaryType": "Payout",
+      "typeString": "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)",
+      "typeHash": "0x97cc2513aa915d9ff9e86fc0cb4474a1d1f2dd3d2bdf53d70865c463d8dfadce",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "epoch": "12",
+        "part": "0",
+        "payloadHash": "0x7e416fdff51a97e77b86b6566d438422681b7ba63cc4a47b25fbdb4bfc4ea077"
+      },
+      "fields": "12|0|0x7e416fdff51a97e77b86b6566d438422681b7ba63cc4a47b25fbdb4bfc4ea077",
+      "payload": "9sKjHy7vMRvMy9ppT1JUS6of3wkmzuWumrT3b62aQ2UV:500000000,EiGaAmsPyYAvvxG9Ns2E4J93E7v4WBqgiR443FJXc8C2:300000000,F3inuUiZ26X8vVh4BkxemHqrb9FsgeUbkWUx19PnbkpH:200000000",
+      "key": "12:0",
+      "structHash": "0x6896318fd670d6574239283202e30a39e3ad93633a80435ae4df8a821c4405a0",
+      "digest": "0xc991ab6f2f76fb7a73f90ed991f535f3435c59308a80595a4b5b87ab4c75c768",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0x10e0e0395b3421b2d1cba82dd76c4397453333817171267bd60a6a4c2084197a314a5c0a49fe3372b7f541cbfc93e83873dca185aebe9a1401e35409c599ccb31b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x95ce67840e76308d3592353bec890390f671d1e38ee9b50a00834c596717392c60a99d333157d4e5bfcd6799fd710a65585020deaf06424c55fed3aec37321c81c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x4282272fda9525692cf0ba1cffd825089fc79cb50c06b7b43718bfcc98e0eb2e3a201c819854f74226c6a2d5d079f6122a9e055dcf7b5296dfe2f2a23594b0fc1b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "decision",
+      "primaryType": "Decision",
+      "typeString": "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)",
+      "typeHash": "0x5dfd9f1fb818ceff44fdd897de828b7f909f1a3c95ea348d251dcc5462a782dd",
+      "message": {
+        "bridge": "0xb936557e532eb6b068e91dc32d7507269e7891e22f361c15cfef0fe6dcac8f72",
+        "proposalId": "77",
+        "kind": "1",
+        "seq": "2",
+        "keyHash": "0xeec1433bb6ae338e9fcd51cd3b65f78fb50a5ec0a14b6b032876cd47dd4ee909",
+        "valueHash": "0x4f2d235c9e54d3c1b6dc57bedad9277892228669d1db2dac4ce9d1c09965e9b7",
+        "executedAt": "1767312000000"
+      },
+      "fields": "77|1|2|0xeec1433bb6ae338e9fcd51cd3b65f78fb50a5ec0a14b6b032876cd47dd4ee909|0x4f2d235c9e54d3c1b6dc57bedad9277892228669d1db2dac4ce9d1c09965e9b7|1767312000000",
+      "payload": "swapFee|0.003000",
+      "key": "77",
+      "structHash": "0x2afcc2d47ce1187ae3a1d051b609a113722e3aeeb0f5012787fc60729cf7a951",
+      "digest": "0x3bd5831b94bf6c503d4e61b6e9870b658735bbdfb24e131062e3e68749fe9796",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0x58cd7171f8333274c651d047af0d26954452f04895b3b02796b6248d69b092bc37fcea51bbc42fbefe93640460539e121cd02fa03f453016605066003684fd961b",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x26f67bffd09e3fa3de2340960db48ded2b1691abf6a0ea827cc321008ff2a14f39b43f1ecfa01681432d845ddecf793ec4e90454d424a875fdb24d971d53512e1c",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0xdc09b73dd41afa07c7568c5eb148cf31676dd5fd98686ae3048555ed25b61d203e83b064e35f0f1fe5caa3573beff014d01269147b5f0d34e253392361f6406b1c",
+          "valid": true
+        }
+      ]
+    }
+  ]
+}

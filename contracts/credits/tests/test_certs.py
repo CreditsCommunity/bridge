@@ -1,0 +1,162 @@
+"""certs.py, gen_certs.py and the matrix plumbing (plan Task 6), without an executor:
+
+    python3 -m pytest contracts/credits/tests/test_certs.py -q    (needs tools/vectors/requirements.txt)
+"""
+import json
+import pathlib
+import re
+import sys
+
+import pytest
+
+CREDITS = pathlib.Path(__file__).resolve().parent.parent
+REPO = CREDITS.parent.parent
+sys.path.insert(0, str(CREDITS / "tests" / "harness"))
+sys.path.insert(0, str(CREDITS / "tests" / "harness" / "matrix"))
+sys.path.insert(0, str(REPO / "tools" / "vectors"))
+
+import certs  # noqa: E402
+import checks  # noqa: E402
+import gen_certs  # noqa: E402
+from eth_account import Account  # noqa: E402
+
+
+def vault_vectors():
+    return json.loads((REPO / "testvectors" / "eip712.json").read_text())
+
+
+def keys_k123():
+    return [Account.from_key(k["privateKey"]) for k in vault_vectors()["keys"]]
+
+
+def test_types_equal_java_and_catalogue():
+    src = (CREDITS / "src" / "lib" / "Cert.java").read_text()
+    block = src[src.index("TYPES = {"):src.index("};", src.index("TYPES = {"))]
+    java = re.findall(r'"([^"]*)"', re.sub(r'"\s*\+\s*"', "", block))
+    assert java == certs.TYPES
+    plan = (REPO / "docs" / "superpowers" / "plans" / "2026-12-11-credits-split.md").read_text()
+    for t in certs.TYPES:
+        assert "| `" + t + "`" in plan, t
+    assert certs.TYPES[0] == vault_vectors()["vectors"][3]["typeString"]
+
+
+def test_certs_json_is_generated():
+    assert json.loads((REPO / "testvectors" / "certs.json").read_text()) == gen_certs.cert_vectors()
+
+
+def test_signer_set_reproduces_vault_vector():
+    v = next(x for x in vault_vectors()["vectors"] if x["name"] == "signerset-3")
+    m = v["message"]
+    members = [certs.Member(s, bytes.fromhex(n[2:]), e) for s, n, e in
+               zip(m["signers"], m["nodeWallets"], m["evmWallets"])]
+    signer = certs.TestSigner(keys_k123(), chain_id=80002, bridge=b"\1" * 32,
+                              vault=vault_vectors()["domain"]["verifyingContract"])
+    c = signer.signer_set(2, members, freeze=False)
+    assert c.fields == "2|0"
+    assert c.payload == certs.members_text(members)
+    assert signer.digest_of(c).hex() == v["digest"][2:]
+    assert c.sigs == "".join(s["sig"] for s in v["signatures"])        # RFC 6979 in both
+    assert certs.TestSigner(keys_k123(), bridge=b"\1" * 32, vault="0x" + "11" * 20).signer_set(1, members).fields == "1|1"
+
+
+def test_cert_vector_signatures_and_resign():
+    f = json.loads((REPO / "testvectors" / "certs.json").read_text())
+    v = next(x for x in f["vectors"] if x["name"] == "mint")
+    bridge = bytes.fromhex(v["message"]["bridge"][2:])
+    signer = certs.TestSigner(keys_k123(), chain_id=80002, bridge=bridge)
+    c = signer.cert("Mint", certs.parse_fields("Mint", v["fields"]))
+    assert c.fields == v["fields"] and c.payload == ""
+    assert c.sigs == "".join(s["sig"] for s in v["signatures"])
+    two = signer.resign(c, [0, 2])
+    assert len(two.sigs) == 2 * 132
+    addrs = [signer.recover(signer.digest_of(c), two.sigs[i:i + 132]) for i in (0, 132)]
+    assert addrs == sorted(addrs) and set(addrs) == {signer.addresses()[0], signer.addresses()[2]}
+    # payloadHash given as None is filled from the payload
+    d = signer.cert("ConditionsDay", [5, None], "1,2")
+    assert d.fields == "5|0x" + certs.payload_hash("1,2").hex()
+
+
+def test_fields_text_canonical():
+    node = bytes(range(32))
+    assert certs.fields_text("RelayerFlag", [1, 3, node, 8, True, 0]) == f"1|3|0x{node.hex()}|8|1|0"
+    assert certs.fields_text("Burn", [0, 0, node, "0x" + "AB" * 20, 0, b"\0" * 32, "0x" + "00" * 20]) == \
+        f"0|0|0x{node.hex()}|0x{'ab' * 20}|0|0x{'00' * 32}|0x{'00' * 20}"
+    assert certs.parse_fields("RelayerFlag", f"1|3|0x{node.hex()}|8|1|0") == [1, 3, node, 8, True, 0]
+    for bad in ([1, 3, node, 8, 1, 0], [-1, 3, node, 8, True, 0], [1, 3, node[:31], 8, True, 0], [1, 3, node, 8, True]):
+        with pytest.raises(ValueError):
+            certs.fields_text("RelayerFlag", bad)
+
+
+def test_keys_decision7():
+    node = bytes(range(32))
+    w = certs.b58(node)
+    assert certs.key("RelayerFlag", [1, 3, node, 8, True, 0]) == f"1:{w}:8:3"
+    assert certs.key("RelayerStatus", [9, 4, node, 1, b"\0" * 32, 0, 0]) == f"{w}:9"
+    assert certs.key("Payees", [12, node, b"\0" * 32]) == f"12:{w}"
+    assert certs.key("Payout", [12, 0, b"\0" * 32]) == "12:0"
+    assert certs.key("Genesis", [b"\0" * 32] * 6) == "0"
+    assert certs.key("Mint", [7, node, 1, 1, node]) == "7"
+    assert certs.b58decode(w) == node and certs.b58(b"\0" + node[1:]).startswith("1")
+
+
+# ---- channel accumulator (Decision 18) ---------------------------------------------------------------
+RECS = [(str(i), certs.keccak(bytes([i]))) for i in range(6)]
+
+
+def test_acc_order_free_and_wraps():
+    n, a = certs.acc("burns", RECS)
+    assert n == 6 and certs.acc("burns", RECS[::-1]) == (n, a)
+    total = sum(certs.acc_term("burns", k, h) for k, h in RECS)
+    assert total >= 1 << 256 and int.from_bytes(a, "big") == total % (1 << 256)
+    assert certs.acc("credits", RECS) != (n, a)                  # the channel id separates
+    assert certs.acc("burns", []) == (0, b"\0" * 32)
+
+
+class FakeEnd:
+    """A channel end: counts each key once; superseded keys repeat without effect unless broken."""
+
+    def __init__(self, held, every, broken=False):
+        self.held = list(held)
+        self.every = dict(every)
+        self.broken = broken
+
+    def channels(self):
+        n, a = certs.acc("statuses", self.held)
+        return {"statuses:target": (n, "0x" + a.hex())}
+
+    def resend(self, keys):
+        for k in keys:
+            if self.broken or k not in [x for x, _ in self.held]:
+                self.held.append((k, self.every[k]))
+
+
+def test_check_channel():
+    every = RECS[:4] + RECS[4:]
+    end = FakeEnd(every, every)
+    certs.check_channel(end, "statuses", "target", RECS[:4], resend=end.resend, superseded=RECS[4:])
+    gap = FakeEnd([RECS[0], RECS[2], RECS[3], RECS[4], RECS[5]], every)      # record 1 withheld
+    sent = []
+    certs.check_channel(gap, "statuses", "target", RECS[:4], superseded=RECS[4:],
+                        resend=lambda ks: (sent.extend(ks), gap.resend(ks)))
+    assert sent[0] == "1"
+    forged = FakeEnd(every[:-1] + [("5", b"\1" * 32)], every)
+    with pytest.raises(AssertionError):
+        certs.check_channel(forged, "statuses", "target", RECS[:4], resend=forged.resend, superseded=RECS[4:])
+    broken = FakeEnd(every, every, broken=True)
+    with pytest.raises(AssertionError):
+        certs.check_channel(broken, "statuses", "target", RECS[:4], resend=broken.resend, superseded=RECS[4:])
+
+
+# ---- matrix plumbing (S12, N8) ---------------------------------------------------------------------
+def test_matrix_declared_checks_only():
+    assert [f.__name__ for f in checks.CHECKS] == checks.CHECK_NAMES == [
+        "threshold_edge", "replay", "replay_same_block", "wrong_target", "stale_set", "lag", "before_genesis",
+        "noncanonical", "superseded_seq"]
+    r = checks.Row("Mint", "Token", lambda env: None, {"replay", "noncanonical"})
+    p = checks.plan([r])
+    assert len(p) == 9 and {c for _, c, runs in p if runs} == {"replay", "noncanonical"}
+    with pytest.raises(ValueError):
+        checks.Row("Mint", "Token", lambda env: None, {"replays"})
+    with pytest.raises(ValueError):
+        checks.Row("RelayerStatus", "Custody", lambda env: None, {"superseded_seq"})
+    assert checks.plan([]) == []

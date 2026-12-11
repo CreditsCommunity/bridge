@@ -11,7 +11,7 @@
       "outer": "src/lib/LibOuter.java",
       "test": true,
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
-      "modules": ["Err", "Amt", "Hex", "Base58", "Addr", "Recs", "Keccak", "Secp", "Eip712", "Json", "Merkle"],
+      "modules": ["Err", "Amt", "Hex", "Base58", "Addr", "Recs", "Keccak", "Secp", "Eip712", "Json", "Merkle", "Cert"],
       "forbid": []
     },
     "CsUsdcProbe": {

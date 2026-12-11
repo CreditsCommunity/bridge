@@ -1,0 +1,400 @@
+"""Certificates for the Credits contracts (plan Task 6, "Shared interfaces"; spec §5.4).
+
+The reference side of lib/Cert, built with eth-account (never with the contract's code):
+
+- TYPES: the 17 type strings of the certificate catalogue, verbatim, in catalogue order (SignerSet
+  first, in the vault's domain; the other 16 in the domain CreditsUsdcBridgeCert).
+- fields_text: the canonical `relay` fields of a certificate (Decision 6); parse_fields reads them back.
+- struct_hash / digest: EIP-712 hashStruct and digest of a type's full values.
+- TestSigner: signs certificates and SignerSet messages with test keys, signatures sorted by signer.
+- key: the certificate key of Decision 7 (wallets base58, integers decimal).
+- acc / check_channel: the channel accumulator of Decision 18 and the channel tests (a)-(c).
+
+Nothing here imports the executor harness: tools/vectors/gen_certs.py and the pure-Python tests use
+it without a node checkout.
+"""
+import dataclasses
+import itertools
+
+from eth_account import Account
+from eth_account.messages import encode_typed_data
+from eth_utils import keccak
+
+CERT_NAME, VAULT_NAME, VERSION = "CreditsUsdcBridgeCert", "CreditsUsdcVault", "1"
+U63 = 2 ** 63 - 1                       # Decision 6: every uint64 and uint256 of a relay is at most Long.MAX_VALUE
+PAYLOAD_MAX = 4096                      # Decision 6, spec §5.4 (cert-domain types)
+SET_PAYLOAD_MAX = 64 * 131 - 1          # SignerSet: 64 entries of signer(42):node(<=44):evm(42), comma-joined
+MAX_SIGS = 64
+
+TYPES = [
+    "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,"
+    "bool freezeFounders)",
+    "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,"
+    "address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,"
+    "bytes32 versionsHash)",
+    "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,"
+    "uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)",
+    "Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)",
+    "Burn(bytes32 bridge,uint64 withdrawalId,uint8 kind,bytes32 from,address to,uint256 amount,bytes32 creditsTo,"
+    "address fallback)",
+    "ExchangeCredit(bytes32 bridge,uint64 creditId,uint8 kind,bytes32 wallet,uint256 amount,uint64 price)",
+    "ExchangeDebits(bytes32 bridge,uint64 fromId,uint64 toId,bytes32 payloadHash)",
+    "Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,bytes32 prover,"
+    "uint256 reserveCs)",
+    "RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)",
+    "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,"
+    "uint64 voteStart,uint64 voteEnd)",
+    "ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)",
+    "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)",
+    "BootstrapConditions(bytes32 bridge,uint64 day,bytes32 payloadHash)",
+    "Participation(bytes32 bridge,uint64 epoch,uint8 source,bytes32 payloadHash)",
+    "Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)",
+    "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)",
+    "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,"
+    "uint64 executedAt)",
+]
+NAMES = [t[:t.index("(")] for t in TYPES]
+TYPE_STRINGS = dict(zip(NAMES, TYPES))
+(C_SIGNER_SET, C_GENESIS, C_VAULT_VIEW, C_MINT, C_BURN, C_EXCHANGE_CREDIT, C_EXCHANGE_DEBITS, C_SLASHED,
+ C_RELAYER_FLAG, C_RELAYER_STATUS, C_CONDITIONS_DAY, C_VOTE_OUTCOME, C_BOOTSTRAP_CONDITIONS, C_PARTICIPATION,
+ C_PAYEES, C_PAYOUT, C_DECISION) = range(17)
+
+# The relayed fields of SignerSet (Decision 6): nonce|freezeFounders; the members are the payload.
+SIGNER_SET_RELAY_FIELDS = [("uint64", "nonce"), ("bool", "freezeFounders")]
+
+
+def fields(type_name):
+    """[(type, name)] of a type string, in order (bridge first for the cert-domain types)."""
+    ts = TYPE_STRINGS[type_name]
+    return [tuple(p.rsplit(" ", 1)) for p in ts[ts.index("(") + 1:-1].split(",")]
+
+
+def relay_fields(type_name):
+    """The fields a `relay` carries: those after bridge (SignerSet: nonce, freezeFounders)."""
+    return list(SIGNER_SET_RELAY_FIELDS) if type_name == "SignerSet" else fields(type_name)[1:]
+
+
+# ---- base58 (Credits keys) --------------------------------------------------------------------------
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def b58(b: bytes) -> str:
+    n = int.from_bytes(bytes(b), "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = B58[r] + out
+    return "1" * (len(b) - len(bytes(b).lstrip(b"\0"))) + out
+
+
+def b58decode(s: str) -> bytes:
+    n = 0
+    for c in s:
+        n = n * 58 + B58.index(c)
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + body
+
+
+# ---- canonical text (Decision 6) --------------------------------------------------------------------
+def _hex(b) -> str:
+    return "0x" + bytes(b).hex()
+
+
+def _b32(v) -> bytes:
+    if isinstance(v, str):
+        v = bytes.fromhex(v[2:] if v.startswith("0x") else v)
+    v = bytes(v)
+    if len(v) != 32:
+        raise ValueError("bytes32 must be 32 bytes")
+    return v
+
+
+def _addr(v) -> str:
+    v = v.lower()
+    if len(v) != 42 or not v.startswith("0x"):
+        raise ValueError("address must be 0x + 40 hex")
+    int(v[2:], 16)
+    return v
+
+
+def _uint(v) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise ValueError(f"not a uint: {v!r}")
+    return v
+
+
+def value_text(typ: str, v) -> str:
+    """One field as relay text: integers decimal, bytes32 and addresses 0x lowercase, bool 1/0."""
+    if typ == "bytes32":
+        return _hex(_b32(v))
+    if typ == "address":
+        return _addr(v)
+    if typ == "bool":
+        if not isinstance(v, bool):
+            raise ValueError("bool expected")
+        return "1" if v else "0"
+    return str(_uint(v))
+
+
+def fields_text(type_name: str, values: list) -> str:
+    """The canonical `relay` fields: the values after bridge (SignerSet: [nonce, freeze]), `|`-joined."""
+    decl = relay_fields(type_name)
+    if len(values) != len(decl):
+        raise ValueError(f"{type_name} takes {len(decl)} relay fields, got {len(values)}")
+    return "|".join(value_text(t, v) for (t, _), v in zip(decl, values))
+
+
+def parse_fields(type_name: str, text: str) -> list:
+    """fields_text read back: ints, bytes, address strings, bools."""
+    out = []
+    for (t, _), s in zip(relay_fields(type_name), text.split("|"), strict=True):
+        if t == "bytes32":
+            out.append(bytes.fromhex(s[2:]))
+        elif t == "address":
+            out.append(s)
+        elif t == "bool":
+            out.append(s == "1")
+        else:
+            out.append(int(s))
+    return out
+
+
+# ---- EIP-712 ------------------------------------------------------------------------------------------
+def cert_domain(chain_id: int) -> dict:
+    return {"name": CERT_NAME, "version": VERSION, "chainId": int(chain_id)}
+
+
+def vault_domain(chain_id: int, vault: str) -> dict:
+    return {"name": VAULT_NAME, "version": VERSION, "chainId": int(chain_id), "verifyingContract": _addr(vault)}
+
+
+def message(type_name: str, values: list) -> dict:
+    """The EIP-712 message of a type from its full values in type-string order (bridge included)."""
+    decl = fields(type_name)
+    if len(values) != len(decl):
+        raise ValueError(f"{type_name} has {len(decl)} fields, got {len(values)}")
+    msg = {}
+    for (t, name), v in zip(decl, values):
+        if t == "bytes32":
+            v = _b32(v)
+        elif t == "bytes32[]":
+            v = [_b32(x) for x in v]
+        elif t == "address":
+            v = _addr(v)
+        elif t == "address[]":
+            v = [_addr(x) for x in v]
+        elif t == "bool":
+            v = bool(v)
+        else:
+            v = _uint(v)
+        msg[name] = v
+    return msg
+
+
+def _full(type_name, values, domain):
+    dom = [{"name": "name", "type": "string"}, {"name": "version", "type": "string"},
+           {"name": "chainId", "type": "uint256"}]
+    if "verifyingContract" in domain:
+        dom.append({"name": "verifyingContract", "type": "address"})
+    return {"types": {"EIP712Domain": dom, type_name: [{"name": n, "type": t} for t, n in fields(type_name)]},
+            "primaryType": type_name, "domain": domain, "message": message(type_name, values)}
+
+
+def _signable(type_name, values, domain):
+    return encode_typed_data(full_message=_full(type_name, values, domain))
+
+
+def struct_hash(type_name: str, values: list) -> bytes:
+    """hashStruct of the full values in type-string order (bridge first; SignerSet: nonce, signers,
+    nodeWallets, evmWallets, foundersToAdd, freezeFounders). The domain does not enter it."""
+    return bytes(_signable(type_name, values, cert_domain(1)).body)
+
+
+def separator(domain: dict) -> bytes:
+    return bytes(_signable("ConditionsDay", [b"\0" * 32, 0, b"\0" * 32], domain).header)
+
+
+def digest(type_name: str, values: list, domain: dict) -> bytes:
+    s = _signable(type_name, values, domain)
+    return keccak(b"\x19\x01" + bytes(s.header) + bytes(s.body))
+
+
+def payload_hash(payload: str) -> bytes:
+    return keccak(payload.encode("utf-8"))
+
+
+# ---- members and certificates -----------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class Member:
+    signer: str            # Polygon signing key (evmSigner), 0x + 40 lowercase hex
+    node: bytes            # node wallet, 32 bytes
+    evm: str               # Polygon wallet
+
+    def text(self) -> str:
+        return f"{_addr(self.signer)}:{b58(self.node)}:{_addr(self.evm)}"
+
+
+def members_text(members) -> str:
+    """The SignerSet payload: signer:nodeWallet:evmWallet,... sorted by signer (node wallet base58)."""
+    return ",".join(m.text() for m in sorted(members, key=lambda m: _addr(m.signer)))
+
+
+def signer_set_values(nonce: int, members, freeze: bool) -> list:
+    ms = sorted(members, key=lambda m: _addr(m.signer))
+    return [nonce, [m.signer for m in ms], [bytes(m.node) for m in ms], [m.evm for m in ms], [], bool(freeze)]
+
+
+@dataclasses.dataclass
+class Cert:
+    type: str
+    fields: str
+    payload: str
+    sigs: str
+
+
+class TestSigner:
+    """Signs certificates with test keys (eth-account LocalAccount). `signers` are indexes into keys;
+    None means every key. Signatures are 0x + 130 hex each, concatenated, sorted by signer."""
+    __test__ = False                    # not a pytest class
+
+    def __init__(self, keys: list, *, chain_id=137, bridge: bytes, vault: str | None = None):
+        self.keys = list(keys)
+        self.chain_id = int(chain_id)
+        self.bridge = _b32(bridge)
+        self.vault = vault
+
+    def addresses(self) -> list:
+        return [k.address.lower() for k in self.keys]
+
+    def sign(self, digest_: bytes, signers=None) -> str:
+        idx = range(len(self.keys)) if signers is None else signers
+        sigs = sorted((self.keys[i].address.lower(), bytes(self.keys[i].unsafe_sign_hash(digest_).signature))
+                      for i in idx)
+        return "".join(_hex(s) for _, s in sigs)
+
+    @staticmethod
+    def recover(digest_: bytes, sig_text: str) -> str:
+        """The signer (0x + 40 lowercase hex) of one 0x + 130 hex signature."""
+        return Account._recover_hash(digest_, signature=bytes.fromhex(sig_text[2:])).lower()
+
+    def domain(self, type_name: str) -> dict:
+        if type_name == "SignerSet":
+            if self.vault is None:
+                raise ValueError("SignerSet needs the vault address")
+            return vault_domain(self.chain_id, self.vault)
+        return cert_domain(self.chain_id)
+
+    def values(self, type_name: str, relay_values: list, payload: str = "") -> list:
+        """The full values of a cert-domain type: bridge, then relay_values; a payloadHash given as
+        None is filled with keccak256(payload)."""
+        vals = list(relay_values)
+        for i, (t, name) in enumerate(relay_fields(type_name)):
+            if name == "payloadHash" and vals[i] is None:
+                vals[i] = payload_hash(payload)
+        return [self.bridge] + vals
+
+    def cert(self, type_name: str, values: list, payload: str = "", signers=None) -> Cert:
+        if type_name == "SignerSet":
+            raise ValueError("use signer_set")
+        full = self.values(type_name, values, payload)
+        d = digest(type_name, full, self.domain(type_name))
+        return Cert(type_name, fields_text(type_name, full[1:]), payload, self.sign(d, signers))
+
+    def signer_set(self, nonce: int, members: list, signers=None, *, freeze: bool | None = None) -> Cert:
+        """The vault's SignerSet message as a relay (Decision 6): fields nonce|freezeFounders, payload the
+        members sorted by signer, foundersToAdd empty. freeze defaults to the spec's rule: set 0 false,
+        every later set true."""
+        freeze = nonce > 0 if freeze is None else freeze
+        d = digest("SignerSet", signer_set_values(nonce, members, freeze), self.domain("SignerSet"))
+        return Cert("SignerSet", fields_text("SignerSet", [nonce, freeze]), members_text(members), self.sign(d, signers))
+
+    def digest_of(self, cert: Cert) -> bytes:
+        """The digest a target verifies for cert (from its text)."""
+        vals = parse_fields(cert.type, cert.fields)
+        if cert.type == "SignerSet":
+            ms = [Member(s, b58decode(n), e) for s, n, e in (x.split(":") for x in cert.payload.split(","))]
+            return digest("SignerSet", signer_set_values(vals[0], ms, vals[1]), self.domain("SignerSet"))
+        return digest(cert.type, [self.bridge] + vals, self.domain(cert.type))
+
+    def resign(self, cert: Cert, signers=None) -> Cert:
+        """The same certificate signed by other keys (threshold edges, stale sets)."""
+        return Cert(cert.type, cert.fields, cert.payload, self.sign(self.digest_of(cert), signers))
+
+
+def make_keys(n: int, label: str = "member") -> list:
+    """n deterministic LocalAccounts (keccak256 of label-i): public test keys, never funded."""
+    return [Account.from_key(keccak(text=f"{label}-{i}")) for i in range(n)]
+
+
+# ---- keys (Decision 7) ------------------------------------------------------------------------------
+def key(type_name: str, values: list) -> str:
+    """The certificate key of Decision 7 from the relay values (after bridge)."""
+    v = values
+    if type_name == "Genesis":
+        return "0"
+    if type_name == "RelayerFlag":                       # source, seq, nodeWallet, reason
+        return f"{v[0]}:{b58(v[2])}:{v[3]}:{v[1]}"
+    if type_name == "RelayerStatus":                     # seq, relayerId, nodeWallet
+        return f"{b58(v[2])}:{v[0]}"
+    if type_name in ("VoteOutcome", "Participation", "Payout"):
+        return f"{v[0]}:{v[1]}"
+    if type_name == "Payees":
+        return f"{v[0]}:{b58(v[1])}"
+    return str(v[0])
+
+
+# ---- channel checksums (Decision 18) ----------------------------------------------------------------
+def acc_term(channel: str, key_text: str, record_hash: bytes) -> int:
+    return int.from_bytes(keccak(keccak(channel.encode()) + keccak(key_text.encode()) + _b32(record_hash)), "big")
+
+
+def acc(channel: str, records: list) -> tuple:
+    """The reference of Chan: (count, acc) over [(key text, recordHash)], acc = Σ keccak256(channelId ‖
+    recordKey ‖ recordHash) mod 2^256 as 32 big-endian bytes, channelId = keccak256(channel name),
+    recordKey = keccak256(key text)."""
+    total = sum(acc_term(channel, k, h) for k, h in records) % (1 << 256)
+    return len(records), total.to_bytes(32, "big")
+
+
+def check_channel(contract, channel: str, role: str, records, *, resend, superseded=None) -> None:
+    """The channel tests (a)-(c) of Decision 18 on one end (`getChannels` "<channel>:<role>").
+
+    records: [(key text, recordHash)] the end must count, applied ones; superseded: those counted
+    without being applied (superseding channels). resend(keys) re-sends the records of the given keys
+    to the contract.
+    (a) the end equals acc of the records in any order (the accumulator is order-free, so the order
+        the test relayed in does not matter);
+    (b) an end short of records differs from acc by a counter gap only: the missing keys (at most 3)
+        are found, re-sent, and the end then equals acc;
+    (c) each superseded record re-sent once more adds nothing.
+    """
+    records = list(records)
+    superseded = list(superseded or [])
+    every = records + superseded
+    end = f"{channel}:{role}"
+    want_n, want = acc(channel, every)
+    assert acc(channel, list(reversed(every))) == (want_n, want)
+    assert acc(channel, sorted(every)) == (want_n, want)
+
+    def held():
+        n, a = contract.channels()[end]
+        return int(n), bytes.fromhex(a[2:]) if isinstance(a, str) else bytes(a)
+
+    n, a = held()
+    if (n, a) != (want_n, want):
+        gap = want_n - n
+        assert 0 < gap <= 3, f"{end}: counter {n} against {want_n} records: not a gap of 1-3 records"
+        missing = None
+        for combo in itertools.combinations(every, gap):
+            rest = list(every)
+            for r in combo:
+                rest.remove(r)
+            if acc(channel, rest) == (n, a):
+                missing = combo
+                break
+        assert missing is not None, f"{end}: the end differs from every subset short of {gap} records"
+        resend([k for k, _ in missing])
+        assert held() == (want_n, want), f"{end}: re-sending {[k for k, _ in missing]} did not repair the gap"
+    for k, _ in superseded:
+        resend([k])
+        assert held() == (want_n, want), f"{end}: a repeat of superseded {k} changed the end"

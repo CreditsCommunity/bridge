@@ -6,6 +6,7 @@ Consumed by the Polygon `UsdcVault` tests, the Java Credits contract and the Go 
 |------|-------|--------------|
 | `eip712.json` | USDC vault plan | `cd contracts/evm && forge script script/GenVectors.s.sol` |
 | `bind.json` | Credits contract plan | `python3 contracts/credits/tests/harness/eip712.py bind-vectors > testvectors/bind.json` |
+| `certs.json` | Credits split plan (Task 6) | `python3 tools/vectors/gen_certs.py > testvectors/certs.json` |
 
 Check any file with `python -I tools/vectors/verify_eip712.py <file>` (needs `tools/vectors/requirements.txt`, eth-account 0.13.4).
 
@@ -18,3 +19,16 @@ All integers are decimal strings; all bytes and addresses are `0x` lowercase hex
 - `vectors[]`: `name`, `primaryType`, `typeString` (the exact string whose keccak is `typeHash`), `typeHash`, `message` (field name to value; bool as `"true"`/`"false"`; arrays as arrays of strings), `structHash`, `digest` (`keccak256(0x1901 || separator || structHash)`), `signatures[]`.
 - `signatures[]`: `key`, `signer`, `sig` (65 bytes `r||s||v`, v is 27/28), `valid`. Sorted by signer address. `valid: true` means low-`s` and recovers to `signer`; `valid: false` is the high-`s` twin (`s' = n - s`, `v` flipped), which must be rejected (carried by `claim-kind0-16.1` only).
 - Note: the Claim field `fallbackTo` in Solidity is named `fallback` in the type string and in `message`.
+
+## `certs.json` (format 1): certificates of the Credits contracts
+
+The schema above, with:
+
+- `domain`: the three-field domain `CreditsUsdcBridgeCert`, version `1`, chainId `80002` (no `verifyingContract`).
+- `keys`: K1–K3 of `eip712.json`. Every vector carries their three valid signatures, sorted by signer.
+- `vectors[]`: one per cert-domain type of the Credits split plan's certificate catalogue (16 types; `SignerSet` is the vault's message and is checked against `eip712.json`). Every struct starts with `bytes32 bridge`. Three more fields:
+  - `fields`: the `relay` text of the values after `bridge` (plan Decision 6): `|`-separated, integers decimal with no sign or leading zero and at most 2^63−1, `bytes32` and addresses `0x` lowercase, bool `1`/`0`, `uint256` amounts in 10⁻⁶ units;
+  - `payload`: the `relay` payload (spec §5.4 payload formats), `""` when the type has none. Its `keccak256` (UTF-8) is the message's `payloadHash`; for `Genesis` the set part hashes (`hashStruct(SignerSet)`, nonce 0, no freeze) to `initialSetHash` and the versions to `versionsHash`; for `Decision` `key|value` hash to `keyHash` and `valueHash`;
+  - `key`: the certificate key (plan Decision 7; wallets base58, integers decimal).
+
+`verify_eip712.py` checks these three fields only for vectors that carry `fields`, so its checks of `eip712.json` and `bind.json` are unchanged. `gen_certs.py` builds the file with eth-account through `contracts/credits/tests/harness/certs.py` (RFC 6979 signatures, deterministic); CI regenerates it and diffs.

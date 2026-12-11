@@ -98,6 +98,87 @@ def check_vector(vec, domain):
             raise Mismatch("invalid signature of %s has low s" % sg["key"])
 
 
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+U63 = 2 ** 63 - 1
+
+
+def b58(b):
+    n = int.from_bytes(b, "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = B58[r] + out
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + out
+
+
+def relay_text(typ, value):
+    """One message value as Credits relay text (Credits split plan Decision 6)."""
+    if typ.startswith("uint"):
+        if int(value, 10) > U63:
+            raise Mismatch("uint above 2^63-1 cannot be relayed")
+        return value
+    if typ == "bool":
+        return "1" if value == "true" else "0"
+    return value
+
+
+def relay_key(primary, vals):
+    """The certificate key of Credits split plan Decision 7 from the relay values (after bridge)."""
+    node = lambda h: b58(bytes.fromhex(h[2:]))  # noqa: E731
+    if primary == "Genesis":
+        return "0"
+    if primary == "RelayerFlag":
+        return "%s:%s:%s:%s" % (vals[0], node(vals[2]), vals[3], vals[1])
+    if primary == "RelayerStatus":
+        return "%s:%s" % (node(vals[2]), vals[0])
+    if primary in ("VoteOutcome", "Participation", "Payout"):
+        return "%s:%s" % (vals[0], vals[1])
+    if primary == "Payees":
+        return "%s:%s" % (vals[0], node(vals[1]))
+    return vals[0]
+
+
+def check_relay(vec):
+    """Certificate vectors (testvectors/certs.json) only: the relay `fields`, `payload` and `key` agree
+    with the message. Vectors without `fields` (eip712.json, bind.json) never reach this check."""
+    fields = parse_type_string(vec["typeString"], vec["primaryType"])
+    if not fields or fields[0] != {"name": "bridge", "type": "bytes32"}:
+        raise Mismatch("a certificate starts with bytes32 bridge")
+    msg = vec["message"]
+    vals = [relay_text(f["type"], msg[f["name"]]) for f in fields[1:]]
+    if vec["fields"] != "|".join(vals):
+        raise Mismatch("relay fields differ from the message")
+    payload = vec["payload"]
+    names = [f["name"] for f in fields]
+    if "payloadHash" in names:
+        if hexb(keccak(payload.encode("utf-8"))) != msg["payloadHash"]:
+            raise Mismatch("payloadHash")
+    elif vec["primaryType"] == "Genesis":
+        set_part, versions = payload.split("|", 1)
+        if hexb(keccak(versions.encode())) != msg["versionsHash"]:
+            raise Mismatch("versionsHash")
+        entries = [e.split(":") for e in set_part.split(",")]
+        b58val = lambda s: sum(B58.index(c) * 58 ** i for i, c in enumerate(reversed(s)))  # noqa: E731
+        ss = {"signers": [e[0] for e in entries],
+              "nodeWallets": [b58val(e[1]).to_bytes(32, "big") for e in entries],
+              "evmWallets": [e[2] for e in entries], "foundersToAdd": [], "nonce": 0, "freezeFounders": False}
+        ss_types = {"SignerSet": parse_type_string(
+            "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,"
+            "address[] foundersToAdd,bool freezeFounders)", "SignerSet")}
+        if hexb(hash_struct("SignerSet", ss_types, ss)) != msg["initialSetHash"]:
+            raise Mismatch("initialSetHash")
+    elif vec["primaryType"] == "Decision":
+        k, v = payload.split("|", 1)
+        if hexb(keccak(k.encode())) != msg["keyHash"] or hexb(keccak(v.encode())) != msg["valueHash"]:
+            raise Mismatch("keyHash/valueHash")
+    elif payload != "":
+        raise Mismatch("payload on a type without one")
+    if len(payload.encode("utf-8")) > 4096:
+        raise Mismatch("payload above 4,096 B")
+    if vec["key"] != relay_key(vec["primaryType"], vals):
+        raise Mismatch("key")
+
+
 def main(path):
     with open(path) as f:
         data = json.load(f)
@@ -111,6 +192,8 @@ def main(path):
     for vec in data["vectors"]:
         try:
             check_vector(vec, data["domain"])
+            if "fields" in vec:  # certs.json only (additive, N1)
+                check_relay(vec)
         except Exception as e:  # first mismatch stops the run
             print("FAIL %s: %s" % (vec["name"], e), file=sys.stderr)
             return 1

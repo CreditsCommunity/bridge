@@ -112,13 +112,13 @@ class Contract:
         return self.ok(who, "relay", v_str(cert.type), v_str(cert.fields), v_str(cert.payload), v_str(cert.sigs))
 
     def channels(self) -> dict:
-        """getChannels (Decision 18) as {"<channel>:<role>": (counter, hash)}; Custody's text lines too."""
+        """getChannels (Decision 18) as {"<channel>:<role>": (counter, acc)}; Custody's text lines too."""
         text = self.get("getChannels")
         if text.lstrip().startswith("["):
-            rows = [(e["channel"], e["role"], e["counter"], e["hash"]) for e in json.loads(text)]
+            rows = [(e["channel"], e["role"], e["counter"], e["acc"]) for e in json.loads(text)]
         else:
             rows = [tuple(line.split("|")) for line in text.splitlines() if line]
-        return {f"{c}:{role}": (int(n), hsh) for c, role, n, hsh in rows}
+        return {f"{c}:{role}": (int(n), a) for c, role, n, a in rows}
 
 
 # ---- builds and deploys ---------------------------------------------------------------------------

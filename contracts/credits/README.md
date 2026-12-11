@@ -133,8 +133,11 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 2 | 5,574 | 5 | 6,578 (6,578 / 6,493) |
 | `CsUsdcLib` (test) | 3 | 25,187 | 12 | 26,638 (26,638 / 26,560) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 3 | 5,574 | 5 | 6,578 (6,578 / 6,500) |
+| `CsUsdcLib` (test) | 6 | 41,755 | 18 | 43,389 (43,389 / 43,311) |
 
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
+Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
+`Excluder` 173 (the rest is the outer class's longer InnerClasses table). `CsUsdcProbe` is unchanged.
 
 ## Deploy (private network, Task 3)
 
@@ -211,10 +214,11 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | Job | What |
 |---|---|
 | `assemble` | `assemble.py --check` and `test_assemble.py` |
+| `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
 | `unit` | `unit.sh` per group (matrix; `lib` for now) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract above 76,800 B fails, byte code above 70,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py` |
+| `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py`. The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; no rows yet: "0 rows, skipped") |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |
 | `legacy-network` | Dispatch with `legacy: true` and `network: true`; blocked (above the 100 KiB deploy limit) |

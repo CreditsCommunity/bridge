@@ -711,7 +711,7 @@ two, Q2; the owner chose (A) on 2026-12-11):
   keeps its name and format in the contract that now holds its data; each contract also has
   `getState()`, `getBounds()`, `getAccounts()` (its own ledgers), `getSignerSet(nonce)` (its copy),
   `getGenesis()`, `getSnapshot()`, `getParams()`, `getCertDone(type, key)` (whether a certificate
-  was applied, or waits for its delay; on a channel target also `received` or `stale`, [§7.11](#711-channel-checksums)) and `getChannels()` (its channel ends, [§7.11](#711-channel-checksums)).
+  was applied, or waits for its delay; on a channel target the answer set of [§7.11](#711-channel-checksums): `none`, `pending`, `applied`, `late`, `received`, `stale`) and `getChannels()` (its channel ends, [§7.11](#711-channel-checksums)).
   A change to these names or formats is a change to the relayer.
 - **Channel checksums** (owner decision 2026-12-11, [§7.11](#711-channel-checksums)). For every channel end
   of the channel table that a contract holds, it keeps a counter and an order-independent accumulator `acc =
@@ -802,9 +802,11 @@ keeps a bounded record: a watermark with a window above it for sequential ids (a
 subject where a later certificate supersedes an earlier one. **Sequence numbers** (M6): Registry keeps one
 global status counter, increased at every status or `csReturn` change of any record, and `RelayerStatus` is
 keyed by node wallet (a relayer id is a slot, reused after compaction, so it is data, not the key); each
-flag source keeps a counter per `(nodeWallet, reason)` shown by a getter, and relayers sign exactly the
-value the source shows. A target accepts a sequence number greater than the last it applied for that key,
-so a reused slot or a new holder of it is never refused. No set nonce is carried: signers are
+flag source keeps **one** monotonic `seq` counter for all its flags (its `flags.<source>` channel, S1), shown per
+`(nodeWallet, reason)` by a getter, and relayers sign exactly the value the source shows. A target applies a
+sequence number greater than the last it applied for that subject (a node wallet for statuses, a `(nodeWallet,
+reason)` pair of that source for flags, the values drawn from the single counter), so a reused slot or a new
+holder of it is never refused. No set nonce is carried: signers are
 counted against the copy at submission, so a certificate signed earlier by members removed since counts
 only its signers who are still members, and nothing pending must be signed again after a set change.
 
@@ -827,7 +829,7 @@ version admissions and retirements, the bond amount and the conflict resolution 
 | `ExchangeCredit(bytes32 bridge,uint64 creditId,uint8 kind,bytes32 wallet,uint256 amount,uint64 price)` (kind 0 buy with `price` = maximum price, 1 conversion with `price` = `maxCsPrice`, 2 buyback slice) | Token credit record → Exchange | **majority** (P3: it decides whose in-flight csUSDC an id spends) | `creditId` once (watermark, window 256) | the credit caps of [§5.7.2](#572-credits-in-debits-out) (H2): a credit above them buys nothing and returns its amount (N1) |
 | `ExchangeDebits(bytes32 bridge,uint64 fromId,uint64 toId,bytes32 payloadHash)` + payload `debitId:creditId:kind:wallet:amount,...` (kind 0 unspent rest, 1 maker proceeds, 2 swap fees to the fund) | Exchange debit records → Token | `T` | `fromId` = Token's next debit id, strict; a range of ≤ 64 ids | each debit paid only for an open credit Token recorded and only up to its residual; any other debit is **void** (ignored, counted, never a shortfall) and the range still applies (P3); not during a full pause |
 | `Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,bytes32 prover,uint256 reserveCs)` | Custody slash record → Registry, Gov | majority | `slashId` once | Registry: status `Slashed` with its `slashId`, out of the next set; Gov: reserve record, automatic pay-prover proposal. Custody releases the bond of a node wallet that Registry calls `Slashed` without a Custody slash as for `Exiting` (H5) |
-| `RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)` | Token (8 orphans, 16 unfounded), Custody (16), Attest (2 conditions), Tally (1 participation, 4 divergence) → Registry | majority, `on` and `off` (M1) | per `(source, nodeWallet, reason)`: `seq` = the source's counter for that pair, greater than the last applied (M6) | the source may set that reason ([§5.8](#58-registry)) |
+| `RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)` | Token (8 orphans, 16 unfounded), Custody (16), Attest (2 conditions), Tally (1 participation, 4 divergence) → Registry | majority, `on` and `off` (M1) | per `(source, nodeWallet, reason)`: `seq` drawn from the source's single flag counter (S1), applied when greater than the last applied for that pair (M6) | the source may set that reason ([§5.8](#58-registry)) |
 | `RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,uint64 voteStart,uint64 voteEnd)` | Registry record → Custody, Attest, Tally | majority | per `nodeWallet`: `seq` = Registry's global status counter, greater than the last applied for that wallet (M6) | Custody: bond lock and release; Attest, Tally: their mirrors; Tally takes `csReturn` (from `Bind`) for owner shares (M3) |
 | `ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)` + payload: relayer ids with all four conditions accepted true that day | Attest → Registry | `T` | `day` once | [§5.8](#58-registry) `activate` |
 | `VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)` | Tally → Registry | **majority** (H4) | per `(relayerId, voteStart)` once | `voteStart` equals the application's own; [§5.8](#58-registry) `activate` |
@@ -2063,11 +2065,11 @@ channel, plus the `seq` mask at superseding targets.
   (`mints`, `credits` at Exchange) know it from their watermark and window, as today; keyed channels (`slashes`,
   `conditionsDays`, `voteOutcomes`, `participation.<source>`, `payouts`, `decisions.<target>`) from their
   done-sets. Superseding channels (`statuses`, `flags.<source>`) carry dense sequence numbers (Registry's global
-  status counter; one counter per flag source), so the target keeps a received-`seq` watermark with a 256-bit
+  status counter; one monotonic counter per flag source, S1), so the target keeps a received-`seq` watermark with a 256-bit
   mask above it (≈ 40 B). **The mask governs counting only**: a `seq` below the window adds nothing to `acc`,
   but whether the certificate is **applied** is decided exactly as before, by the per-subject `seq` (Custody's
-  `statusSeq`, N7, and the mirrors of Attest and Tally for statuses; the per-`(source, nodeWallet, reason)` flag
-  `seq` in Registry). A status that is still the newest for its node wallet is applied however far it lies
+  `statusSeq`, N7, and the mirrors of Attest and Tally for statuses; for flags, the last `seq` applied per
+  `(nodeWallet, reason)` of that source, drawn from the source's single counter, in Registry). A status that is still the newest for its node wallet is applied however far it lies
   behind the highest global `seq`, so a backlog released newest-first never drops an `Exiting`, `Rejected` or
   `Cancelled` status (C1, H5).
 - **Out of the window.** A record that was never delivered and has fallen out of its target's dedup window
@@ -2075,14 +2077,26 @@ channel, plus the `seq` mask at superseding targets.
   (it may still be applied, as above):
   the channel stays misaligned **for good**. This is intended: such a record is a real delivery failure, and a
   permanent alarm is the correct signal for it.
-- **Receipt in `getCertDone`.** On a channel target, `getCertDone(type, key)` answers `received` for a record
-  counted at first receipt but not applied (a superseded status or flag, or a record the target ignores), in
-  addition to `none`, `applied` and `pending <time>`; on a superseding target it answers `stale` for a `seq`
-  below the mask that was not applied (it can no longer be counted: the permanent case above). So `none` means
-  exactly "not received", which is what re-sending needs.
+- **Keyed done-sets that evict.** `decisions.<target>` keeps its received proposal ids as a watermark with a
+  256-bit mask above it, like the superseding targets; a decision below the window is still applied when its
+  `(kind, key)` `seq` is above the last applied, but is no longer counted. `payouts` keeps the parts of Exchange's
+  open epochs; a `Payout` of a closed epoch is never paid (M10) and never counted. The other keyed channels keep
+  their done-sets as today.
+- **`getCertDone` on a channel target** answers exactly one of:
+  - `none`: not received, and it would still be applied or counted if it arrived (including a status, flag or
+    decision below the window whose `seq` is above the subject's last applied); relayers re-send it;
+  - `pending <time>`: received, waiting for its delay (counted);
+  - `applied`: applied and counted;
+  - `late`: applied but **not** counted, because it was below the window when it arrived; never re-sent; it
+    explains a permanent counter gap;
+  - `received`: counted, not applied (superseded or ignored); never re-sent;
+  - `stale`: can never be applied nor counted: a superseded record below the window, a key evicted from a keyed
+    done-set (a `Payout` of a closed epoch; a decision below the window whose `(kind, key)` `seq` is not above
+    the last applied); never re-sent.
 - `debits` adds each debit of a range under its own `debitId`; its certificate key is the range's `fromId`, so a
   target's missing debits are found from the counter gap (Token's next debit id against Exchange's
-  `nextDebitId`), not by querying `getCertDone` per `debitId`. Set 0 reaches the copies by the genesis, not by
+  `nextDebitId`), not by querying `getCertDone` per `debitId`. Token's next debit id is always the start of a
+  range; the missing debits are re-sent **only as the archived ranges, exactly as signed**, never regrouped (N3). Set 0 reaches the copies by the genesis, not by
   a channel: `sets` starts with nonce 1 at both ends.
 
 **Channel table.** The order of the rows, and inside a row the order of `<source>` (Token, Custody, Attest,
@@ -2138,8 +2152,8 @@ their own accumulator over the finalized deposits). An alarm is raised when the 
 accumulators differ (a missing record and an extra or altered one), or when the counters differ and the oldest
 record not yet received is older than the relay SLA (relayer setting, 1 hour by default). Nothing is refused or
 paused because of it: the alarm and its evidence are published. The relayer finds the records a target lacks
-by comparing the source's keys (its archive) with the target's `getCertDone` (`none` = not received; for
-`debits`, from the counter gap, by range), and re-sends them; an extra or
+by comparing the source's keys (its archive) with the target's `getCertDone` (`none` = to re-send; `late`, `received` and
+`stale` are never re-sent; for `debits`, from the counter gap, as the archived ranges), and re-sends them; an extra or
 altered record is found by recomputing the source's terms from its archive.
 
 **Relayers' duty.** Relayers relay every change of a superseding channel (not only the latest per subject),

@@ -711,7 +711,7 @@ two, Q2; the owner chose (A) on 2026-12-11):
   keeps its name and format in the contract that now holds its data; each contract also has
   `getState()`, `getBounds()`, `getAccounts()` (its own ledgers), `getSignerSet(nonce)` (its copy),
   `getGenesis()`, `getSnapshot()`, `getParams()`, `getCertDone(type, key)` (whether a certificate
-  was applied, or waits for its delay) and `getChannels()` (its channel ends, [§7.11](#711-channel-checksums)).
+  was applied, or waits for its delay; on a channel target also `received` or `stale`, [§7.11](#711-channel-checksums)) and `getChannels()` (its channel ends, [§7.11](#711-channel-checksums)).
   A change to these names or formats is a change to the relayer.
 - **Channel checksums** (owner decision 2026-12-11, [§7.11](#711-channel-checksums)). For every channel end
   of the channel table that a contract holds, it keeps a counter and an order-independent accumulator `acc =
@@ -2047,7 +2047,7 @@ the channel table (the record's unique key in its channel), and `recordHash` as 
 part 32 bytes. Addition is commutative, so **equal `(count, acc)` means the same set of records** whatever
 the order in which they were added: a reorder never raises an alarm, a missing, extra or forged record does,
 and re-sending the missing records repairs a gap. Every end holds 32 B plus a counter, the same on every
-channel.
+channel, plus the `seq` mask at superseding targets.
 
 - **Source.** A source adds a record when it emits it (creates the record a certificate will carry).
 - **Target.** A target adds a record **on first receipt**: the first time it accepts a valid certificate of
@@ -2064,12 +2064,25 @@ channel.
   `conditionsDays`, `voteOutcomes`, `participation.<source>`, `payouts`, `decisions.<target>`) from their
   done-sets. Superseding channels (`statuses`, `flags.<source>`) carry dense sequence numbers (Registry's global
   status counter; one counter per flag source), so the target keeps a received-`seq` watermark with a 256-bit
-  mask above it (≈ 40 B); a `seq` below that window answers `done` and adds nothing.
+  mask above it (≈ 40 B). **The mask governs counting only**: a `seq` below the window adds nothing to `acc`,
+  but whether the certificate is **applied** is decided exactly as before, by the per-subject `seq` (Custody's
+  `statusSeq`, N7, and the mirrors of Attest and Tally for statuses; the per-`(source, nodeWallet, reason)` flag
+  `seq` in Registry). A status that is still the newest for its node wallet is applied however far it lies
+  behind the highest global `seq`, so a backlog released newest-first never drops an `Exiting`, `Rejected` or
+  `Cancelled` status (C1, H5).
 - **Out of the window.** A record that was never delivered and has fallen out of its target's dedup window
-  (a superseding `seq` more than 256 behind, a key a keyed done-set no longer holds) can no longer be added:
+  (a superseding `seq` more than 256 behind, a key a keyed done-set no longer holds) can no longer be added
+  (it may still be applied, as above):
   the channel stays misaligned **for good**. This is intended: such a record is a real delivery failure, and a
   permanent alarm is the correct signal for it.
-- `debits` adds each debit of a range under its own `debitId`. Set 0 reaches the copies by the genesis, not by
+- **Receipt in `getCertDone`.** On a channel target, `getCertDone(type, key)` answers `received` for a record
+  counted at first receipt but not applied (a superseded status or flag, or a record the target ignores), in
+  addition to `none`, `applied` and `pending <time>`; on a superseding target it answers `stale` for a `seq`
+  below the mask that was not applied (it can no longer be counted: the permanent case above). So `none` means
+  exactly "not received", which is what re-sending needs.
+- `debits` adds each debit of a range under its own `debitId`; its certificate key is the range's `fromId`, so a
+  target's missing debits are found from the counter gap (Token's next debit id against Exchange's
+  `nextDebitId`), not by querying `getCertDone` per `debitId`. Set 0 reaches the copies by the genesis, not by
   a channel: `sets` starts with nonce 1 at both ends.
 
 **Channel table.** The order of the rows, and inside a row the order of `<source>` (Token, Custody, Attest,
@@ -2125,7 +2138,8 @@ their own accumulator over the finalized deposits). An alarm is raised when the 
 accumulators differ (a missing record and an extra or altered one), or when the counters differ and the oldest
 record not yet received is older than the relay SLA (relayer setting, 1 hour by default). Nothing is refused or
 paused because of it: the alarm and its evidence are published. The relayer finds the records a target lacks
-by comparing the source's keys (its archive) with the target's `getCertDone`, and re-sends them; an extra or
+by comparing the source's keys (its archive) with the target's `getCertDone` (`none` = not received; for
+`debits`, from the counter gap, by range), and re-sends them; an extra or
 altered record is found by recomputing the source's terms from its archive.
 
 **Relayers' duty.** Relayers relay every change of a superseding channel (not only the latest per subject),

@@ -224,7 +224,7 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
    | `Payout` | `epoch:part` |
    | `Decision` | proposalId |
 
-   - `getCertDone` answers `none`, `applied` or `pending <time>`.
+   - `getCertDone` answers `none`, `applied` or `pending <time>`; on a channel target also `received` (counted, not applied) and, on a superseding target, `stale` (Decision 18).
    - These throw `state`:
      - a type not listed for the contract;
      - any type other than `Genesis` (and Registry's `BootstrapConditions`) before the genesis;
@@ -281,8 +281,9 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
     - **Module.** `lib/Chan.java`:
       - `Chan` keeps `long count` and a 256-bit `acc` (`byte[32]`, big-endian). `add(byte[] channelId, byte[] recordKey, byte[] recordHash)` sets `acc = (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256` and increments `count`. `channelId = keccak256(UTF-8 channel name)` (a constant per end), `recordKey = keccak256(UTF-8 key text)`.
       - Addition is commutative, so equal `(count, acc)` means the same set of records whatever the order: a reorder never alarms, re-sending the missing records repairs a gap, and a missing, extra or forged record is detected. There is no window variant: every end is 32 B plus a counter.
-      - `SeqWin` (≈ 40 B) is the dedup state of a superseding target (`statuses`, `flags.<source>`): a received-`seq` watermark with a 256-bit mask above it. `boolean first(long seq)` answers whether the `seq` is received for the first time; below the window it answers false. It relies on dense `seq` values (Registry's global status counter; one counter per flag source, Decision 14).
-    - **First receipt.** A target adds a record the first time it accepts a valid certificate of that key: applied, `pending`, or counted without being applied (a superseded status or flag, or a record it ignores, such as a status for a node wallet it holds nothing for). A void debit is added (its range was applied); a replacing decision on its own arrival; a `Payout` part once, not on the relays that retry its pending entries. A `done` for a key already received adds nothing. Strict and window channels know first receipt from their watermark and window, keyed channels from their done-sets, superseding channels from `SeqWin`. A record never delivered that has fallen out of the target's dedup window stays missing for good: a permanent alarm is the correct signal for that delivery failure.
+      - `SeqWin` (≈ 40 B) is the dedup state of a superseding target (`statuses`, `flags.<source>`): a received-`seq` watermark with a 256-bit mask above it. `boolean first(long seq)` answers whether the `seq` is received for the first time; below the window it answers false. Its result feeds `Chan.add` only: **`SeqWin` governs counting, never application**. Whether a status or flag is applied is decided exactly as before, by the per-subject `seq` (`statusSeq`, N7, and the mirrors; the per-`(source, nodeWallet, reason)` flag `seq`), so a status still the newest for its node wallet is applied however far it lies behind the highest global `seq` (no `Exiting`, `Rejected` or `Cancelled` is dropped from a backlog released newest-first, C1, H5). It relies on dense `seq` values (Registry's global status counter; one counter per flag source, Decision 14).
+    - **First receipt.** A target adds a record the first time it accepts a valid certificate of that key: applied, `pending`, or counted without being applied (a superseded status or flag, or a record it ignores, such as a status for a node wallet it holds nothing for). A void debit is added (its range was applied); a replacing decision on its own arrival; a `Payout` part once, not on the relays that retry its pending entries. A `done` for a key already received adds nothing. Strict and window channels know first receipt from their watermark and window, keyed channels from their done-sets, superseding channels from `SeqWin`. A record never delivered that has fallen out of the target's dedup window cannot be counted any more (it may still be applied) and stays missing for good: a permanent alarm is the correct signal for that delivery failure.
+    - **Receipt in `getCertDone`.** On a channel target `getCertDone` also answers `received` (counted at first receipt, not applied: superseded or ignored) and, on a superseding target, `stale` (a `seq` below `SeqWin`, not applied), so `none` means exactly "not received". Debits are keyed by `debitId` in the channel but by the range's `fromId` as a certificate: their missing records come from the counter gap (Token's next debit id against Exchange's `nextDebitId`), not from per-`debitId` queries.
     - **Where they show.** Every contract exposes `@Getter getChannels()`: a JSON list with one entry per channel end it holds, in the fixed table order, `[{"channel","role","counter","acc"}]`. `channel` is the name in the table (`decisions.token`, `flags.custody`, …); `role` is `source` or `target`; `counter` is `count` (records emitted at a source, records received at a target); `acc` is `0x` + 64 hex, big-endian. Custody returns the same fields as `|`-separated text, one `channel|role|counter|acc` line per end. Its hourly snapshot (`Snap`) appends a `count` word and an `acc` word per end, after its existing values. The digest of §7.6 covers all seven contracts in the order Token, Custody, Exchange, Registry, Attest, Tally, Gov.
     - **Alarm.** Relayers compare a source end with each target end. Equal counters with different `acc`, or a counter gap older than the relay SLA, raise an alarm. Nothing is refused.
     - **Relayer duty.** Relayers relay every change of a superseding channel (`RelayerStatus`, `RelayerFlag`), not only the latest per subject, so a withheld change shows; they re-send the keys a target lacks. No submission order is required.
@@ -783,7 +784,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
     - `GenesisData genesis; Copy copy`.
   - **`Snap implements Serializable`:** `void take(long now, long[] values, Chan[] chans)` once per hour (values, then `count` and `acc` per end); `String text()`.
   - **`Chan implements Serializable`** (Decision 18): `long count; byte[] acc; Chan(String name); void add(String keyText, byte[] recordHash)` (adds `keccak256(channelId ‖ keccak256(keyText) ‖ recordHash)` mod 2^256); `String[] words()` (count, acc); `static String json(String[] names, int[] roles, Chan[] ends)` and `static String text(…)` (Custody) render `getChannels()`, built by hand so that no Custody module requires `Json`.
-  - **`SeqWin implements Serializable`** (Decision 18): `long below; long[] mask` (256 bits); `boolean first(long seq)`: true once per `seq` inside the window, false below it or on a repeat.
+  - **`SeqWin implements Serializable`** (Decision 18): `long below; long[] mask` (256 bits); `boolean first(long seq)`: true once per `seq` inside the window, false below it or on a repeat; its result feeds `Chan.add` only, never the decision to apply; `int receipt(long seq)` serves `getCertDone` (`received` inside the window, `stale` below it).
   - **`Flags implements Serializable`:**
     - `boolean set(byte[] node32, int reason, boolean on, long now)` takes `seq` from the per-source monotonic counter, only when `on` changes (S1), and also returns the record for the `flags` channel;
     - `String text(byte[] node32, int reason)`;
@@ -889,7 +890,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - **`relay` types:**
     - `Genesis`;
     - `SignerSet`, added on channel `sets` (target end);
-    - `RelayerStatus`: majority; the per-wallet `seq` kept in `statusSeq` (at most 2,048) survives compaction (N7); added on channel `statuses` (target end, `SeqWin`) on first receipt, also when superseded or for a wallet with no bond.
+    - `RelayerStatus`: majority; the per-wallet `seq` kept in `statusSeq` (at most 2,048) survives compaction (N7); added on channel `statuses` (target end, `SeqWin`) on first receipt, also when superseded or for a wallet with no bond; application is decided by `statusSeq` alone, never by `SeqWin`.
   - **Test constants:** `BOND_INITIAL`, `MIN_BOND`, `BOND_MIN_PAYMENT`, as in legacy Decision 5.
 
 - [ ] **Step 1: Failing tests** (`test_bonds.py`):
@@ -910,6 +911,7 @@ L, I, S, D, B = v_long, v_int, v_str, v_dec, v_bool
   - `test_withdraw_bond_rules`;
   - `test_slashed_status_without_custody_slash_releases_as_exiting` (H5);
   - `test_inactive_keeps_bond`;
+  - `test_old_newest_status_applied_below_seqwin`: 300 statuses of other wallets, then a wallet's `Exiting` with a `seq` 300 behind → applied (bond released per §5.6.3), not counted, `getCertDone` `stale`;
   - `test_channels_sets_and_statuses_acc`: `getChannels` equals `certs.acc` of the received certificates; `certs.check_channel` (a)–(c), with a superseded status counted once.
 
   `test_genesis.py`:

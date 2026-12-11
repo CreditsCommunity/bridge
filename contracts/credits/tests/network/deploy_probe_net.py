@@ -129,7 +129,7 @@ class Probe:
         try:
             r = self.clients[i].call("SmartContractGet", address, retry=False)
         except Exception as e:
-            return f"unreachable ({type(e).__name__})"
+            return f"unreachable ({type(e).__name__}: {str(e)[:80]})"
         if r.status.code != 0 or r.smartContract is None:
             return "absent"
         return hashlib.sha256(r.smartContract.objectState or b"").hexdigest()[:16]
@@ -185,10 +185,17 @@ class Probe:
                   f"{rep['bytecode']} B -> status {status} {message[:160]!r}", flush=True)
             if status not in (0, None):
                 time.sleep(30)
-                landed = self.contract_get(self.args.via, address) not in ("absent",)
+                # a lookup of an address that was never created may answer an error rather than a status:
+                # only a state hash means the contract exists; the deployer's inner id must not advance
+                lookup = self.contract_get(self.args.via, address)
+                last = int(self.api.WalletTransactionsCountGet(self.master.pk).lastTransactionInnerId or 0)
+                landed = lookup != "absent" and not lookup.startswith("unreachable")
                 entry["verdict"] = "refused"
                 entry["refusal"] = message[:300]
-                self.run.check(not landed, f"{label}: refused by the API, nothing landed ({message[:80]!r})")
+                entry["after_refusal"] = {"lookup": lookup, "last_inner_id": last}
+                self.run.check(not landed and last == inner - 1,
+                               f"{label}: refused by the API, nothing landed ({message[:80]!r}; lookup {lookup!r}, "
+                               f"last inner id {last}, refused id {inner})")
                 return entry
             if not self.wait_landed(address):
                 entry["verdict"] = "not landed in 600 s"

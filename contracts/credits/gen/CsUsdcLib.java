@@ -111,24 +111,6 @@ final class CsUsdcLib {
         static BigInteger units(BigDecimal v) {
             return checked(v, MAX_USDC, false, "amount").unscaledValue();
         }
-
-        /**
-         * What one emitted transfer may carry of owed CS (L1): at most 10^8, rounded down to 6
-         * decimals, lowered by 10^-6 while the double would carry more than intended.
-         */
-        static BigDecimal emittable(BigDecimal owed) {
-            if (owed == null || owed.signum() <= 0) {
-                return ZERO;
-            }
-            BigDecimal e = owed.min(MAX_CS).setScale(6, RoundingMode.DOWN);
-            for (int i = 0; i < 3 && e.signum() > 0 && BigDecimal.valueOf(e.doubleValue()).compareTo(e) > 0; i++) {
-                e = e.subtract(UNIT);
-            }
-            if (e.signum() > 0 && BigDecimal.valueOf(e.doubleValue()).compareTo(e) > 0) {
-                throw Err.err("amount", "not representable as a double");
-            }
-            return e.signum() > 0 ? e : ZERO;
-        }
     }
 
 //! module: Enc
@@ -1786,6 +1768,371 @@ final class CsUsdcLib {
                 done++;
             }
             return done;
+        }
+    }
+
+//! module: Chan
+//! requires: Enc Keccak
+    /**
+     * One channel end (plan Decision 18, spec §7.11): a count and an order-independent accumulator acc =
+     * (acc + uint256(keccak256(channelId ‖ keccak256(key text) ‖ recordHash))) mod 2^256, channelId =
+     * keccak256(UTF-8 channel name). A source adds each record it emits, a target each record on first
+     * receipt (also one it counts without applying). Equal (count, acc) means the same set of records in
+     * any order. An alarm only: nothing is ever refused because of it. Rendered by hand (no Json: Custody).
+     */
+    static final class Chan implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int SOURCE = 0, TARGET = 1;
+        final byte[] id;
+        long count;
+        final byte[] acc = new byte[32];
+
+        Chan(String name) {
+            id = Keccak.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+
+        /** Adds one record: its key text (Decision 7) and its 32-byte recordHash. */
+        void add(String keyText, byte[] recordHash) {
+            byte[] t = Keccak.hash(id, Keccak.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
+            int c = 0;
+            for (int i = 31; i >= 0; i--) {
+                c += (acc[i] & 0xff) + (t[i] & 0xff);
+                acc[i] = (byte) c;
+                c >>>= 8;
+            }
+            count++;
+        }
+
+        /** count (decimal) and acc (0x + 64 hex, big-endian): getChannels and the snapshot words. */
+        String[] words() {
+            return new String[] {Long.toString(count), Enc.of(acc)};
+        }
+
+        /** getChannels: [{"channel","role","counter","acc"}] in the given (table) order. */
+        static String json(String[] names, int[] roles, Chan[] ends) {
+            StringBuilder b = new StringBuilder("[");
+            for (int i = 0; i < ends.length; i++) {
+                String[] w = ends[i].words();
+                b.append(i == 0 ? "{\"channel\":\"" : ",{\"channel\":\"").append(names[i]).append("\",\"role\":\"")
+                        .append(roles[i] == SOURCE ? "source" : "target").append("\",\"counter\":").append(w[0])
+                        .append(",\"acc\":\"").append(w[1]).append("\"}");
+            }
+            return b.append(']').toString();
+        }
+
+        /** Custody's getChannels: one channel|role|counter|acc line per end, joined by \n. */
+        static String text(String[] names, int[] roles, Chan[] ends) {
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < ends.length; i++) {
+                String[] w = ends[i].words();
+                b.append(i == 0 ? "" : "\n").append(names[i]).append(roles[i] == SOURCE ? "|source|" : "|target|")
+                        .append(w[0]).append('|').append(w[1]);
+            }
+            return b.toString();
+        }
+    }
+
+    /**
+     * The received-seq dedup window of a superseding target (plan Decision 18, spec §7.11: statuses,
+     * flags.<source>, and the proposal ids of decisions.<target>): a window of 256 seqs [below, below +
+     * 256) with one bit per received seq; a seq past the top slides the window up to it. It governs
+     * COUNTING only: first() feeds Chan.add and never the decision to apply, which stays with the
+     * subject's own seq (statusSeq, the flag seq per (nodeWallet, reason), the (kind, key) seq), so a
+     * status still newest for its wallet is applied however far behind it lies.
+     */
+    static final class SeqWin implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int WINDOW = 256;
+        long below;
+        final long[] mask = new long[4];
+
+        /** True once per seq inside the window (a first receipt: count it); false below it or on a repeat. */
+        boolean first(long seq) {
+            if (seq < below) {
+                return false;
+            }
+            if (seq - below >= WINDOW) {
+                long d = seq - WINDOW + 1 - below;
+                below += d;
+                int words = d >= WINDOW ? 4 : (int) (d >>> 6);
+                int bits = (int) (d & 63);
+                for (int j = 0; j < 4; j++) {
+                    int k = j + words;
+                    long lo = k < 4 ? mask[k] : 0;
+                    long hi = k + 1 < 4 ? mask[k + 1] : 0;
+                    mask[j] = bits == 0 ? lo : lo >>> bits | hi << (64 - bits);
+                }
+            }
+            long o = seq - below;
+            long bit = 1L << o;
+            if ((mask[(int) (o >>> 6)] & bit) != 0) {
+                return false;
+            }
+            mask[(int) (o >>> 6)] |= bit;
+            return true;
+        }
+
+        /**
+         * getCertDone of a key that is not pending (spec §7.11): inside the window, `applied` or `received`
+         * (counted, not applied) when received, else `none`; below it, `late` when applied (applied, may
+         * not have been counted: below the window the receipt is forgotten, so a record counted while
+         * inside answers `late` too once the window has passed it), `none` when still appliable (re-sent)
+         * and `stale` otherwise (never re-sent). appliedNow and appliable are the target's own answer by
+         * the subject's seq.
+         */
+        String receipt(long seq, boolean appliedNow, boolean appliable) {
+            if (seq < below) {
+                return appliedNow ? "late" : appliable ? "none" : "stale";
+            }
+            long o = seq - below;
+            boolean got = o < WINDOW && (mask[(int) (o >>> 6)] >>> o & 1) != 0;
+            return got ? appliedNow ? "applied" : "received" : "none";
+        }
+    }
+
+    /**
+     * The hourly snapshot (spec §7.6, M7): at the first call of each hour the contract's digest values,
+     * then count and acc per channel end in table order, kept as text for the latest two hours (relayers
+     * digest the previous period while the current one has begun). A line is period|values|count|acc...
+     */
+    static final class Snap implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final long HOUR_MS = 3_600_000L;
+        long period = -1;
+        String last;
+        String prev;
+
+        /** Takes the snapshot of now's hour if not taken yet; true when taken (one lazy update). */
+        boolean take(long now, long[] values, Chan[] chans) {
+            long p = now / HOUR_MS;
+            if (last != null && p <= period) {
+                return false;
+            }
+            StringBuilder b = new StringBuilder(Long.toString(p));
+            for (long v : values) {
+                b.append('|').append(v);
+            }
+            for (Chan c : chans) {
+                String[] w = c.words();
+                b.append('|').append(w[0]).append('|').append(w[1]);
+            }
+            prev = last;
+            last = b.toString();
+            period = p;
+            return true;
+        }
+
+        /** getSnapshot (Custody): the kept lines, oldest first, joined by \n; "" before any. */
+        String text() {
+            return last == null ? "" : prev == null ? last : prev + "\n" + last;
+        }
+
+        /** getSnapshot: [{"period","words":[...]}], oldest first, the words as strings. */
+        String json() {
+            StringBuilder b = new StringBuilder("[");
+            String t = text();
+            if (!t.isEmpty()) {
+                for (String line : t.split("\n")) {
+                    String[] w = line.split("\\|");
+                    b.append(b.length() == 1 ? "{\"period\":" : ",{\"period\":").append(w[0]).append(",\"words\":[");
+                    for (int i = 1; i < w.length; i++) {
+                        b.append(i == 1 ? "\"" : ",\"").append(w[i]).append('"');
+                    }
+                    b.append("]}");
+                }
+            }
+            return b.append(']').toString();
+        }
+    }
+
+//! module: Core
+//! requires: Budget Copy Enc Genesis
+    /**
+     * The core every contract keeps (plan Task 8; Global "Time" and "Bounds per call"): the last time
+     * seen, the lifecycle state, the applied genesis and the signer-set copy. now() is read once per call:
+     * max(block time, last time), so time never goes back and never throws. Each call's lazy work gets
+     * budget() (50 updates, each charged before its change); method-body status refreshes (at most
+     * MAX_REFRESH) are outside it. Every contract except Registry is ST_UNLINKED until its genesis, then
+     * ST_NORMAL; Registry goes ST_BOOTSTRAP, ST_AWAITING, ST_NORMAL (§5.12).
+     */
+    static final class Core implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int ST_UNLINKED = 0, ST_BOOTSTRAP = 1, ST_AWAITING = 2, ST_NORMAL = 3;
+        static final int MAX_LAZY = 50;
+        static final int MAX_REFRESH = 16;
+        long lastTime;
+        int state;
+        GenesisData genesis;
+        Copy copy;
+
+        /** max(blockTime, lastTime), recorded: the call's now. */
+        long now(long blockTime) {
+            if (blockTime > lastTime) {
+                lastTime = blockTime;
+            }
+            return lastTime;
+        }
+
+        /** The lazy budget of one call. */
+        Budget budget() {
+            return new Budget(MAX_LAZY);
+        }
+
+        /** getGenesis (Decision 13): 0x + hashStruct(Genesis) of the applied genesis, "" before. */
+        String genesisHash() {
+            return genesis == null ? "" : Enc.of(genesis.hash);
+        }
+
+        /** getSignerSet(nonce): the copy's current set (nonce -1 or its own), else "" (no older set is kept). */
+        String signerSet(long nonce) {
+            return copy == null || copy.members == null || nonce != -1 && nonce != copy.nonce ? "" : copy.text();
+        }
+    }
+
+//! module: Emit
+//! requires: Amt Err
+    /**
+     * The one emitted CS transfer of a call (Global "Moving CS", spec §4.2 and §5.6; L1; moved here from
+     * Amt, S6): at most 10^8 CS, rounded down to 6 decimals, and the double handed to sendTransaction
+     * must read back no larger than intended: BigDecimal.valueOf(d) <= intended, else the amount is
+     * lowered by 0.000001. Note (kept from the legacy contract): BigDecimal.valueOf(d) is
+     * new BigDecimal(Double.toString(d)), and JDK 11's Double.toString is not always the shortest
+     * decimal that reads back as d (JDK-4511638, fixed in JDK 19); the check uses exactly the text the
+     * executor's JDK 11 produces, so it is deterministic on every node, and a later JDK may print a
+     * shorter text for the same double (never a larger value: both read back as d).
+     */
+    static final class Emit {
+        private Emit() {
+        }
+
+        /** What one emitted transfer may carry of owed CS (L1); ZERO for nothing. */
+        static BigDecimal emittable(BigDecimal owed) {
+            if (owed == null || owed.signum() <= 0) {
+                return Amt.ZERO;
+            }
+            BigDecimal e = owed.min(Amt.MAX_CS).setScale(6, RoundingMode.DOWN);
+            for (int i = 0; i < 3 && e.signum() > 0 && BigDecimal.valueOf(e.doubleValue()).compareTo(e) > 0; i++) {
+                e = e.subtract(Amt.UNIT);
+            }
+            if (e.signum() > 0 && BigDecimal.valueOf(e.doubleValue()).compareTo(e) > 0) {
+                throw Err.err("amount", "not representable as a double");
+            }
+            return e.signum() > 0 ? e : Amt.ZERO;
+        }
+
+        /**
+         * The double for sendTransaction of an emittable v: positive, at most 10^8, and
+         * BigDecimal.valueOf(d) <= v (L1), else `amount` (never a larger transfer than intended).
+         */
+        static double toDouble(BigDecimal v) {
+            double d = v.doubleValue();
+            if (v.signum() <= 0 || v.compareTo(Amt.MAX_CS) > 0 || BigDecimal.valueOf(d).compareTo(v) > 0) {
+                throw Err.err("amount", "not emittable");
+            }
+            return d;
+        }
+    }
+
+//! module: Flags
+//! requires: Cert Chan Enc Err
+    /**
+     * The relayer flags a source contract raises (spec §5.4 RelayerFlag; plan Decision 14, S1): per
+     * (nodeWallet, reason) the seq, on and at of its last change. Every seq is drawn from ONE monotonic
+     * counter of the source, only when `on` changes, so an entry evicted and re-created continues above
+     * every value used before and Registry (which applies a seq above the last for that pair) never
+     * refuses it. At most MAX = 2 x 64 entries: a new entry on a full table evicts the entry off for more
+     * than 30 days with the oldest change (ties by key order); when none is, `limit` (an entry on is never
+     * evicted, so its off change can always be recorded and relayed). Each change is one record of the
+     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json: Custody).
+     */
+    static final class Flags implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int MAX = 128;
+        static final long OFF_KEEP_MS = 30L * 86_400_000L;
+        final int source;
+        long seq;
+        /** "<nodeWallet hex>:<reason>" -> {seq, on (1/0), at}. */
+        final java.util.TreeMap<String, long[]> entries = new java.util.TreeMap<>();
+
+        Flags(int source) {
+            this.source = source;
+        }
+
+        private static String id(byte[] node32, int reason) {
+            return Enc.of(node32) + ":" + reason;
+        }
+
+        private long[] entry(byte[] node32, int reason) {
+            long[] e = entries.get(id(node32, reason));
+            return e == null ? new long[3] : e;
+        }
+
+        /**
+         * Sets the flag; true when `on` changed (a new seq, at = now, one record for the channel), false
+         * when it already was (nothing changes). A new entry on a full table evicts or throws `limit`.
+         */
+        boolean set(byte[] node32, int reason, boolean on, long now) {
+            String k = id(node32, reason);
+            long[] e = entries.get(k);
+            if ((e != null && e[1] == 1) == on) {
+                return false;
+            }
+            if (e == null) {
+                if (entries.size() >= MAX) {
+                    String victim = null;
+                    long oldest = Long.MAX_VALUE;
+                    for (java.util.Map.Entry<String, long[]> x : entries.entrySet()) {
+                        long[] v = x.getValue();
+                        if (v[1] == 0 && now - v[2] > OFF_KEEP_MS && v[2] < oldest) {
+                            victim = x.getKey();
+                            oldest = v[2];
+                        }
+                    }
+                    if (victim == null) {
+                        throw Err.err("limit", "flags full");
+                    }
+                    entries.remove(victim);
+                }
+                e = new long[3];
+                entries.put(k, e);
+            }
+            e[0] = ++seq;
+            e[1] = on ? 1 : 0;
+            e[2] = now;
+            return true;
+        }
+
+        /** getFlag (Custody): seq|on|at, 0|0|0 for a flag never set. */
+        String text(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return e[0] + "|" + e[1] + "|" + e[2];
+        }
+
+        /** getFlag: {"seq","on","at"}. */
+        String json(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return "{\"seq\":" + e[0] + ",\"on\":" + e[1] + ",\"at\":" + e[2] + "}";
+        }
+
+        /** The certificate key of the flag's last change (Decision 7): source:nodeWallet:reason:seq. */
+        String key(byte[] node32, int reason) {
+            return source + ":" + Enc.encode(node32) + ":" + reason + ":" + entry(node32, reason)[0];
+        }
+
+        /** The relay fields of its RelayerFlag (after bridge): source|seq|nodeWallet|reason|on|at. */
+        String fields(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return source + "|" + e[0] + "|" + Enc.of(node32) + "|" + reason + "|" + e[1] + "|" + e[2];
+        }
+
+        /** hashStruct(RelayerFlag) of the last change, bridge = Registry's key: the channel's recordHash. */
+        byte[] recordHash(byte[] node32, int reason, byte[] bridge) {
+            return Cert.hashStruct(Cert.parse("RelayerFlag", fields(node32, reason), "", bridge));
+        }
+
+        /** Adds the last change to the source end of flags.<source> (call after a set that answered true). */
+        void emit(Chan c, byte[] node32, int reason, byte[] bridge) {
+            c.add(key(node32, reason), recordHash(node32, reason, bridge));
         }
     }
 }

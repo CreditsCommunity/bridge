@@ -7,7 +7,8 @@ Format 1, the schema of testvectors/eip712.json with the three-field domain Cred
 (chainId 80002, no verifyingContract) and three more fields per vector: `fields` (the relay text of
 the values after bridge, Decision 6), `payload` (the relay payload, "" when the type has none) and
 `key` (Decision 7). Signatures by K1-K3 of eip712.json, sorted by signer. SignerSet is not here: it
-is the vault's message, checked against eip712.json. Built with eth-account through
+is the vault's message, checked against eip712.json. `channels` holds the references of the channel
+accumulator (Decision 18, certs.acc) that the Java Chan must match. Built with eth-account through
 contracts/credits/tests/harness/certs.py, never with the contract's code. Deterministic (RFC 6979):
 CI regenerates the file and diffs it.
 """
@@ -118,6 +119,21 @@ def vector(type_name, values, payload, keys):
             "structHash": "0x" + s.hex(), "digest": "0x" + d.hex(), "signatures": sigs}
 
 
+def channel_vectors():
+    """Decision 18: references of the channel accumulator (certs.acc, the model of the contracts' Chan):
+    per vector the channel name, its records [(key text, recordHash)], count and acc. The six records of
+    "burns" sum past 2^256 (wraps), the same records on "credits" show the channel id separating them."""
+    recs = [(str(i), certs.keccak(bytes([i]))) for i in range(6)]
+    flag = [(f"1:{b58(NODE[0])}:8:3", label("cert-vector-flag"))]
+    out = []
+    for ch, rs in (("burns", recs), ("credits", recs), ("burns", recs[:1]), ("flags.token", flag), ("sets", [])):
+        n, a = certs.acc(ch, rs)
+        out.append({"channel": ch, "records": [{"key": k, "recordHash": "0x" + bytes(h).hex()} for k, h in rs],
+                    "count": n, "acc": "0x" + a.hex(),
+                    "wraps": sum(certs.acc_term(ch, k, h) for k, h in rs) >= 1 << 256})
+    return out
+
+
 def cert_vectors():
     with open(os.path.join(REPO, "testvectors", "eip712.json")) as f:
         keys = json.load(f)["keys"]
@@ -129,7 +145,8 @@ def cert_vectors():
             "domain": {"name": certs.CERT_NAME, "version": certs.VERSION, "chainId": str(CHAIN_ID),
                        "separator": "0x" + certs.separator(certs.cert_domain(CHAIN_ID)).hex()},
             "keys": [{"name": k["name"], "privateKey": k["privateKey"], "address": k["address"]} for k in keys],
-            "vectors": vectors}
+            "vectors": vectors,
+            "channels": channel_vectors()}
 
 
 def main(argv):

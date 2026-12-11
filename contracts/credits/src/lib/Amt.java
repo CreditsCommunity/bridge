@@ -78,22 +78,4 @@
         static BigInteger units(BigDecimal v) {
             return checked(v, MAX_USDC, false, "amount").unscaledValue();
         }
-
-        /**
-         * What one emitted transfer may carry of owed CS (L1): at most 10^8, rounded down to 6
-         * decimals, lowered by 10^-6 while the double would carry more than intended.
-         */
-        static BigDecimal emittable(BigDecimal owed) {
-            if (owed == null || owed.signum() <= 0) {
-                return ZERO;
-            }
-            BigDecimal e = owed.min(MAX_CS).setScale(6, RoundingMode.DOWN);
-            for (int i = 0; i < 3 && e.signum() > 0 && BigDecimal.valueOf(e.doubleValue()).compareTo(e) > 0; i++) {
-                e = e.subtract(UNIT);
-            }
-            if (e.signum() > 0 && BigDecimal.valueOf(e.doubleValue()).compareTo(e) > 0) {
-                throw Err.err("amount", "not representable as a double");
-            }
-            return e.signum() > 0 ? e : ZERO;
-        }
     }

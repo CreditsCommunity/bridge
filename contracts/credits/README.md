@@ -24,6 +24,7 @@ The single-contract `CsUsdcBridge` of spec revision 8 is frozen, unchanged, in [
 | `tests/test_assemble.py`, `tests/test_build.py` | Tests of the assembler and of the build |
 | `tests/harness/` | Scenario tests on the executor harness, per group (`lib/`, later one per contract), on the deployable bytes |
 | `tests/variants.py`, `tests/compare_traces.py` | Constants applied to a source; traces of two executor jars compared |
+| `tests/perf_bounds.py`, `tests/bounds/<contract>.py`, `tools/bounds_matrix.py` | Each contract at its bounds on both executors (CI `bounds`); the per-contract builders; which contracts a push measures |
 | `legacy/` | The frozen `CsUsdcBridge`, its README and its tests |
 
 ## Modules and the assembler
@@ -139,6 +140,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 6b | 7,133 | 5 | 8,137 (8,137 / 8,059) |
 | `CsUsdcLib` (test) | 7 | 49,012 | 23 | 50,758 (50,836 / 50,758) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 7 | 7,133 | 5 | 8,059 (8,137 / 8,059) |
+| `CsUsdcLib` (test) | 8 | 60,316 | 29 | 62,239 (62,317 / 62,239) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`) | 8 | 14,425 | 8 | 15,446 (15,524 / 15,446) |
 
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -156,6 +159,14 @@ longer InnerClasses table. From Task 7 `deploy` is the `stream` size (the gate's
 less with the same classes. `Genesis` is a module of its own so that Registry, which has no copy, does not carry
 `Copy`; `Budget` goes to every contract (Task 8 `Core`), `Decisions` to the six targets of Gov's decisions,
 `Copy` to the six copies.
+
+Task 8 added `lib/Chan` 5,485 (`Chan` 2,121, `SeqWin` 1,056, `Snap` 2,308), `lib/Core` 1,412, `shared/Emit` 1,229
+and `shared/Flags` 3,298, and moved `emittable` from `Amt` to `Emit` (S6): +11,304 B. A contract carries `Chan`
+(every one), `Core` (with `Budget`, `Copy` and `Genesis`, which it names: Registry, which has no copy, would carry
+`Copy` through `Core`; Task 22 decides), `Emit` (Custody, Exchange) and `Flags` (Token, Custody, Attest, Tally). The channel code (the accumulator, the dedup window where needed, the getter and the
+snapshot words) is about 3–5 KB per contract as built, both renderers included, against Decision 19's 1 KB: each
+contract uses only one of `json`/`text`, which lever 1 (pruning uncalled methods) removes. `CsUsdcProbe` carries
+`Chan` and a small bounded state for the bounds framework (below): +7,292 B.
 
 **Genesis waves** (spec §5.14 step 1, H6; Task 7). A non-test contract that lists `Genesis` names its `"wave"` in
 `manifest.json`, and `assemble.py` enforces it:
@@ -247,6 +258,36 @@ WeakHashMap constants race) is retried at most 3 times, the failed step removed 
 failure fails at once. `conftest.py` serves the node-API stub without thriftpy2's 3 s client idle timeout
 for the whole session. `compare_traces.py` ignores only the deploy-time token standard (F16).
 
+## Bounds (performance at the maximum state, Task 8)
+
+```sh
+python3 contracts/credits/tests/perf_bounds.py --contract CsUsdcProbe --node NODE_CHECKOUT \
+    --jar official=OFFICIAL.jar --jar community=COMMUNITY.jar --jdk JDK11_DIR \
+    [--reps 20] [--xint] [--small] --json bounds/bounds.json [--trace-dir bounds/tr]
+```
+
+`perf_bounds.py` (generalized from the legacy one) deploys the contract through `contract.deploy_contract`
+(race retry; the node-API stub without its idle timeout) on every jar, and drives it in lockstep: every trace
+step must be identical on all jars. Its builder `tests/bounds/<contract>.py` (`CsUsdcToken` → `token.py`;
+contract `tests/bounds/__init__.py`) has `build_max(env)`, which fills every bounded structure to its bound
+(S16: keys, nonce floors, a copy of 64 members, flags, pending decisions, channel ends; `env.small` for a
+local smoke run), `calls(env)`, the calls to time as `Call(label, who, method, args, expect, state)` with an
+exact `Answer(value)` or `Refused("prefix: detail")`, and `state_target`, the synthetic size of the
+contract's `StateBudgetTest`, which the run prints against the measured state. Exit 1 on a call above
+1,000 ms, a state above 1,638,400 B, a differing trace step or a call that did not take its path; `--xint`
+runs the 5 heaviest calls once under `-Xint` on the last jar, as notes only. `--small` is for a local run on
+one jar; the gate is meaningful at full scale in CI. `tests/test_perf_bounds.py` tests the framework and
+`tools/bounds_matrix.py` without an executor.
+
+**State budget.** Every contract's `tests/unit/<contract>/StateBudgetTest.java` builds its whole state with
+every bounded structure at its bound and calls `BudgetSupport.assertBudget(contract, serializedSize(state),
+target)` (`tests/unit/common/BudgetSupport.java`, S5): it fails above the gate 1,638,400 B and above the
+contract's §5.11 target. Each task that adds a bounded structure extends that test (S16). The lib's share,
+built by `tests/unit/lib/StateBudgetTest.java` (whose static builders the contract tests reuse), is 75,682 B at
+Task 8: the core with a full genesis and a copy of 64 members 10,902 B, the decisions table at 256 subjects and
+16 pending values 47,410 B, 2 × 64 flags 13,692 B, 10 channel ends 1,089 B, 6 dedup windows 440 B, two
+snapshots of 10 values and 10 ends 2,270 B.
+
 ## Unit tests (local, seconds)
 
 ```sh
@@ -263,12 +304,13 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 
 | Job | What |
 |---|---|
-| `assemble` | `assemble.py --check` and `test_assemble.py` |
+| `assemble` | `assemble.py --check`, `test_assemble.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
 | `unit` | `unit.sh` per group (matrix; `lib` for now) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
 | `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py`. The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; no rows yet: "0 rows, skipped") |
+| `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |
 | `legacy-network` | Dispatch with `legacy: true` and `network: true`; blocked (above the 100 KiB deploy limit) |

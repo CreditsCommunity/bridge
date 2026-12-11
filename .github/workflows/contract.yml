@@ -3,8 +3,9 @@ name: Credits contract
 # The seven Credits contracts (contracts/credits): gen/ regenerated and compared with the committed
 # files (assemble), the Java unit tests per group (unit), every contract built with tools/build.py and
 # its deploy transaction gated at 100,352 B on the node's byte stream (size), the build compared
-# across two runner images (reproducible), and the scenario tests per group on the deployable bytes
-# on both executors, traces compared (harness). See contracts/credits/README.md.
+# across two runner images (reproducible), the scenario tests per group on the deployable bytes
+# on both executors, traces compared (harness), and the changed contracts at their bounds on both
+# executors (bounds-plan, bounds). See contracts/credits/README.md.
 #
 # The frozen single-contract CsUsdcBridge (contracts/credits/legacy/) runs only on a dispatch with
 # legacy: true: its unit tests (legacy), its harness on both executors (legacy-harness), its bounds
@@ -38,6 +39,10 @@ on:
         description: Shrinker probe per contract (ProGuard variants a and b, size only; information, Q5)
         type: boolean
         default: false
+      bounds:
+        description: Bounds job on a dispatch - a contract (CsUsdcToken, ...), all, or all-heap (Task 34); empty = none
+        type: string
+        default: ''
 
 # the event name is in the group: a push never cancels a long dispatch run (deploy-probe, about 1.5 h)
 concurrency:
@@ -66,6 +71,9 @@ jobs:
 
       - name: Assembler tests
         run: python3 -m pytest contracts/credits/tests/test_assemble.py -q -p no:cacheprovider
+
+      - name: Bounds framework and its CI selection (no executor)
+        run: python3 -m pytest contracts/credits/tests/test_perf_bounds.py -q -p no:cacheprovider
 
   vectors:
     name: Certificate vectors (regenerated, independently checked) and certs.py
@@ -280,6 +288,99 @@ jobs:
             tr-official/*.jsonl
             tr-community/*.jsonl
             tr-*/harness-run/executor/executor.log
+          if-no-files-found: ignore
+
+  bounds-plan:
+    name: Bounds (which contracts)
+    # S17: the contracts whose gen/<C>.java or tests/bounds/<c>.py changed (every one when
+    # perf_bounds.py or tests/bounds/__init__.py changed, on main, or when github.event.before is zero
+    # or unknown); a dispatch measures its bounds input (a contract, all, all-heap) or nothing
+    needs: [harness]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      contracts: ${{ steps.pick.outputs.contracts }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: pick
+        name: Changed contracts with a bounds builder
+        env:
+          BEFORE: ${{ github.event.before }}
+          REQUEST: ${{ inputs.bounds }}
+        run: |
+          python3 contracts/credits/tools/bounds_matrix.py --event "${{ github.event_name }}" --ref "${{ github.ref }}" \
+            --before "$BEFORE" --after "${{ github.sha }}" --request "$REQUEST" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  bounds:
+    name: Bounds (${{ matrix.contract }}; both executors, parity gate)
+    # the harness must pass first: this job only measures contracts that already behave alike on both jars
+    needs: [harness, bounds-plan]
+    if: needs.bounds-plan.outputs.contracts != '[]' && needs.bounds-plan.outputs.contracts != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        contract: ${{ fromJSON(needs.bounds-plan.outputs.contracts) }}
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors (official 1518 and community)
+        uses: ./.github/actions/credits-executors
+
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet thriftpy2 base58 -r tools/vectors/requirements.txt
+
+      # builds the contract's maximum state (tests/bounds/<c>.py) in lockstep on both jars (every step
+      # compared), times every listed call 20 times per jar with its exact expected outcome, then the 5
+      # heaviest once with -Xint (notes only); exit 1 on a call > 1 s, a state > 1,638,400 B, a differing
+      # trace step or a call that did not take its path
+      - name: Maximum state, timings and parity
+        run: |
+          python3 contracts/credits/tests/perf_bounds.py --contract ${{ matrix.contract }} --node node \
+            --jar official="$OFFICIAL_JAR" --jar community="$COMMUNITY_JAR" --jdk "$PROBE_JDK" \
+            --reps 20 --xint --json bounds/bounds.json --trace-dir bounds/tr
+
+      - name: Compare traces
+        if: success() || failure()
+        run: python3 contracts/credits/tests/compare_traces.py bounds/tr/official bounds/tr/community
+
+      - name: Summary
+        if: always()
+        run: cat bounds/bounds.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-bounds-${{ matrix.contract }}-${{ github.run_id }}
+          path: |
+            bounds/bounds.json
+            bounds/bounds.md
+            bounds/tr/*/perf_bounds.jsonl
+            bounds/perf-run/*/executor/executor.log
           if-no-files-found: ignore
 
   shrinker:

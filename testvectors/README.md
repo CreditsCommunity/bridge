@@ -32,3 +32,9 @@ The schema above, with:
   - `key`: the certificate key (plan Decision 7; wallets base58, integers decimal).
 
 `verify_eip712.py` checks these three fields only for vectors that carry `fields`, so its checks of `eip712.json` and `bind.json` are unchanged. `gen_certs.py` builds the file with eth-account through `contracts/credits/tests/harness/certs.py` (RFC 6979 signatures, deterministic); CI regenerates it and diffs.
+
+`certs.json` also has `channels[]` (plan Task 8, Decision 18): references of the channel accumulator, each with
+`channel` (the channel name), `records[]` (`key`: the key text, `recordHash`: `0x` + 64 hex), `count` (a number),
+`acc` (`0x` + 64 hex, big-endian: `Σ keccak256(keccak256(channel) ‖ keccak256(key) ‖ recordHash) mod 2^256`) and
+`wraps` (the sum of the terms reached 2^256). Made by `certs.acc` in `gen_certs.py`; the Java `Chan` must match
+(`ChanTest.testAccMatchesPython`).

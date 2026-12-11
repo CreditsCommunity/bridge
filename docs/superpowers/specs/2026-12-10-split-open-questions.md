@@ -24,3 +24,5 @@ Attest, Tally, Gov (spec §5.1, §5.15).
 ## Owner decisions (2026-12-11)
 
 All eight defaults accepted: Q1 asks only in version 1 (bids later in their own contract); Q2 layout (A), slashing core in Custody; Q3 the 7-day delay applies in the target contracts; Q4 `MAX_HOLDERS` raised to about 20,000 with Token state ≤ 1.2 MB; Q5 no shrinker in the version 1 deploy build (CI measurement only); Q6 pause only in Token and Custody (plus the vault); Q7 operational defence against an early `Genesis`; Q8 relays on Credits paid by the submitting relayer, no refund.
+
+**Q7 superseded (2026-12-11, spec revision 9.1, review finding H6):** Token, Exchange, Attest, Tally and Gov are now deployed after `activateBootstrap` with `SET0_HASH` compiled in and accept no other genesis. This defence needs no privilege and is strictly safer than the operational one, which a watcher could defeat for a few cents during the hours before the genesis.

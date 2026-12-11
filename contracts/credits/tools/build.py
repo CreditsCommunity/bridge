@@ -44,7 +44,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import urllib.request
 
@@ -117,8 +116,11 @@ def jdk_home():
         os.replace(part, archive)
     tmp = pathlib.Path(tempfile.mkdtemp(dir=cache, prefix=".extract-"))
     try:
-        with tarfile.open(archive) as t:
-            t.extractall(tmp, filter="data") if hasattr(tarfile, "data_filter") else t.extractall(tmp)
+        # the archive is pinned by its sha256; tar itself, since the tarfile "data" filter of some
+        # Python 3.10 builds refuses the JDK's relative legal/ symlinks (CI run 48776370946)
+        r = subprocess.run(["tar", "-xzf", str(archive), "-C", str(tmp)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Fail(f"{archive}: tar failed: {r.stderr.strip()}")
         if len(list(tmp.glob("*/bin/javac"))) != 1:
             raise Fail(f"{archive}: no single */bin/javac inside")
         try:

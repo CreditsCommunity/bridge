@@ -43,8 +43,8 @@ final class CopyTest {
         return String.join(",", by.values());
     }
 
-    static String apply(CsUsdcLib.Copy c, byte[] dom, CsUsdcLib.Cert s, long now, long excluded, int... signers) {
-        return c.applySignerSet(80002L, dom, s, s.payload, CertTest.signSorted(digest(dom, s), signers), now, excluded);
+    static String apply(CsUsdcLib.Copy c, byte[] dom, CsUsdcLib.Cert s, long now, int... signers) {
+        return c.applySignerSet(80002L, dom, s, s.payload, CertTest.signSorted(digest(dom, s), signers), now);
     }
 
     // ---- the vault's own vectors --------------------------------------------------------------------
@@ -84,7 +84,7 @@ final class CopyTest {
             sig.put(k.getKey(), Sign.sign(k.getValue(), d1));
         }
         sig.remove(TestJson.obj(keys.get(1)).get("address"));       // K2 does not sign: T = 2 of 3
-        Check.eq("applied", c.applySignerSet(80002L, dom, s1, set0, Sign.text(sig.values().toArray(new byte[0][])), 2_000L, 0L));
+        Check.eq("applied", c.applySignerSet(80002L, dom, s1, set0, Sign.text(sig.values().toArray(new byte[0][])), 2_000L));
         Check.eq(1L, c.nonce);
         Check.eq(2_000L, c.appliedAt);
 
@@ -94,7 +94,7 @@ final class CopyTest {
         String p3 = MembersTest.payloadOf(m);
         CsUsdcLib.Cert s3 = set(Long.parseLong((String) m.get("nonce")), "true".equals(m.get("freezeFounders")), p3);
         Check.eq(v.get("digest"), hx(digest(dom, s3)));
-        Check.eq("applied", c.applySignerSet(80002L, dom, s3, p3, CertTest.sigsOf(v), 3_000L, 0L));
+        Check.eq("applied", c.applySignerSet(80002L, dom, s3, p3, CertTest.sigsOf(v), 3_000L));
         Check.eq(2L, c.nonce);
         Check.eq(3_000L, c.appliedAt);
         Check.eq(p3, c.members().text());
@@ -106,7 +106,7 @@ final class CopyTest {
         Map<String, Object> ff = TestJson.vector(f, "signerset-founders-freeze");
         Map<String, Object> fm = TestJson.obj(ff.get("message"));
         CsUsdcLib.Cert s4 = set(3, true, MembersTest.payloadOf(fm));
-        Check.throwsPrefix("signature", () -> c2.applySignerSet(80002L, dom, s4, s4.payload, CertTest.sigsOf(ff), 4_000L, 0L));
+        Check.throwsPrefix("signature", () -> c2.applySignerSet(80002L, dom, s4, s4.payload, CertTest.sigsOf(ff), 4_000L));
         // the empty set of the vectors never parses as a relayed SignerSet
         Map<String, Object> em = TestJson.obj(TestJson.vector(f, "signerset-empty-arrays").get("message"));
         Check.throwsPrefix("mismatch", () -> set(3, false, MembersTest.payloadOf(em)));
@@ -117,30 +117,30 @@ final class CopyTest {
         byte[] dom = vaultDomain();
         CsUsdcLib.Copy none = new CsUsdcLib.Copy();
         CsUsdcLib.Cert s1 = set(1, true, members(0, 1, 2));
-        Check.throwsPrefix("state", () -> apply(none, dom, s1, 5L, 0L, 0, 1));    // no genesis yet
+        Check.throwsPrefix("state", () -> apply(none, dom, s1, 5L, 0, 1));    // no genesis yet
         Check.throwsPrefix("state", () -> none.n());
 
         CsUsdcLib.Copy c = copy(0, 3, 100L);
         Check.throwsPrefix("done", () -> c.genesis(CsUsdcLib.Members.parse(MembersTest.set(0, 3)), 200L));
-        Check.throwsPrefix("state", () -> apply(c, dom, set(2, true, members(0, 1, 2)), 5L, 0L, 0, 1));
-        Check.throwsPrefix("done", () -> apply(c, dom, set(0, true, members(0, 1, 2)), 5L, 0L, 0, 1));
+        Check.throwsPrefix("state", () -> apply(c, dom, set(2, true, members(0, 1, 2)), 5L, 0, 1));
+        Check.throwsPrefix("done", () -> apply(c, dom, set(0, true, members(0, 1, 2)), 5L, 0, 1));
         // the payload argument must be the certificate's
         Check.throwsPrefix("mismatch", () -> c.applySignerSet(80002L, dom, s1, members(0, 1, 3),
-                CertTest.signSorted(digest(dom, s1), 0, 1), 5L, 0L));
+                CertTest.signSorted(digest(dom, s1), 0, 1), 5L));
         // another type is not a signer set
         CsUsdcLib.Cert other = CsUsdcLib.Cert.parse("VoteOutcome", "1|2|1|3", "", new byte[32]);
-        Check.throwsPrefix("state", () -> c.applySignerSet(80002L, dom, other, "", "", 5L, 0L));
-        Check.throwsPrefix("signature", () -> apply(c, dom, s1, 5L, 0L, 0));
+        Check.throwsPrefix("state", () -> c.applySignerSet(80002L, dom, other, "", "", 5L));
+        Check.throwsPrefix("signature", () -> apply(c, dom, s1, 5L, 0));
         Check.eq(0L, c.nonce);
         Check.eq(100L, c.appliedAt);
 
-        Check.eq("applied", apply(c, dom, s1, 300L, 0L, 0, 1));
+        Check.eq("applied", apply(c, dom, s1, 300L, 0, 1));
         Check.eq(1L, c.nonce);
         Check.eq(300L, c.appliedAt);
-        Check.throwsPrefix("done", () -> apply(c, dom, s1, 400L, 0L, 0, 1, 2));
-        Check.throwsPrefix("done", () -> apply(c, dom, set(0, false, members(0, 1, 2)), 400L, 0L, 0, 1, 2));
-        Check.throwsPrefix("state", () -> apply(c, dom, set(3, true, members(0, 1, 2)), 400L, 0L, 0, 1, 2));
-        Check.eq("applied", apply(c, dom, set(2, true, members(0, 1, 2, 3)), 400L, 0L, 0, 2));
+        Check.throwsPrefix("done", () -> apply(c, dom, s1, 400L, 0, 1, 2));
+        Check.throwsPrefix("done", () -> apply(c, dom, set(0, false, members(0, 1, 2)), 400L, 0, 1, 2));
+        Check.throwsPrefix("state", () -> apply(c, dom, set(3, true, members(0, 1, 2)), 400L, 0, 1, 2));
+        Check.eq("applied", apply(c, dom, set(2, true, members(0, 1, 2, 3)), 400L, 0, 2));
         Check.eq(2L, c.nonce);
         Check.eq(4, c.n());
         Check.eq(3, c.t());
@@ -149,7 +149,7 @@ final class CopyTest {
         byte[] other2 = CsUsdcLib.Eip712.domainVault(80002L, "0x00000000000000000000000000000000000000ff");
         CsUsdcLib.Cert s3 = set(3, true, members(0, 1, 2));
         Check.throwsPrefix("signature", () -> c.applySignerSet(80002L, dom, s3, s3.payload,
-                CertTest.signSorted(digest(other2, s3), 0, 1, 2, 3), 500L, 0L));
+                CertTest.signSorted(digest(other2, s3), 0, 1, 2, 3), 500L));
     }
 
     /** §5.3 Lag: a copy counts its own members only, until it applies the newer set. */
@@ -158,13 +158,13 @@ final class CopyTest {
         CsUsdcLib.Copy c = copy(0, 3, 1L);                          // set 0: {0, 1, 2}
         CsUsdcLib.Cert s1 = set(1, true, members(1, 2, 3));        // the vault's set 1: 0 out, 3 in
         // the new member 3 does not count yet: only 1 of {1, 3} is a member of the copy
-        Check.throwsPrefix("signature", () -> apply(c, dom, s1, 2L, 0L, 1, 3));
+        Check.throwsPrefix("signature", () -> apply(c, dom, s1, 2L, 1, 3));
         // the removed member 0 still counts in the copy at nonce 0
-        Check.eq("applied", apply(c, dom, s1, 2L, 0L, 0, 1));
+        Check.eq("applied", apply(c, dom, s1, 2L, 0, 1));
         // after set 1: 0 no longer counts, 3 does
         CsUsdcLib.Cert s2 = set(2, true, members(1, 2, 3, 4));
-        Check.throwsPrefix("signature", () -> apply(c, dom, s2, 3L, 0L, 0, 1));
-        Check.eq("applied", apply(c, dom, s2, 3L, 0L, 1, 3));
+        Check.throwsPrefix("signature", () -> apply(c, dom, s2, 3L, 0, 1));
+        Check.eq("applied", apply(c, dom, s2, 3L, 1, 3));
 
         // thresholds follow the copy's own N, not the newer set's
         CsUsdcLib.Copy big = copy(0, 14, 1L);
@@ -174,22 +174,28 @@ final class CopyTest {
         Check.eq(10, big.twoThirds());
         Check.eq(10, big.u());
         CsUsdcLib.Cert small = set(1, true, members(0, 1));
-        Check.throwsPrefix("signature", () -> apply(big, dom, small, 2L, 0L, 0, 1, 2, 3, 4, 5));
-        Check.eq("applied", apply(big, dom, small, 2L, 0L, 0, 1, 2, 3, 4, 5, 6));
+        Check.throwsPrefix("signature", () -> apply(big, dom, small, 2L, 0, 1, 2, 3, 4, 5));
+        Check.eq("applied", apply(big, dom, small, 2L, 0, 1, 2, 3, 4, 5, 6));
         Check.eq(2, big.n());
         Check.eq(2, big.t());
     }
 
-    /** M7: a key the caller excludes (Custody's slashed keys) never counts, but a valid set listing it applies. */
-    static void testExcludedKeyNeverCountsButSetApplies() {
+    /**
+     * M7 (controller ruling, Task 7): Custody applies every SignerSet exactly as the vault does, so a slashed key
+     * counts for a SignerSet; it is excluded only when Custody counts the other certificate types.
+     */
+    static void testSlashedKeyCountsForSignerSet() {
         byte[] dom = vaultDomain();
-        CsUsdcLib.Copy c = copy(0, 3, 1L);
-        long ex = 1L << c.members().indexOfSigner(Sign.address(Sign.key(0)));
-        CsUsdcLib.Cert s1 = set(1, true, members(0, 1, 2));        // still lists the excluded key
-        Check.throwsPrefix("signature", () -> apply(c, dom, s1, 2L, ex, 0, 1));
-        Check.eq(0L, c.nonce);
-        Check.eq("applied", apply(c, dom, s1, 2L, ex, 0, 1, 2));
+        CsUsdcLib.Copy c = copy(0, 3, 1L);                          // T = 2
+        long slashed = 1L << c.members().indexOfSigner(Sign.address(Sign.key(0)));
+        CsUsdcLib.Cert s1 = set(1, true, members(0, 1, 2));        // still lists the slashed key, as the vault may
+        // for another certificate the slashed key does not count: exactly T signers is not enough
+        byte[] other = CsUsdcLib.Keccak.hash(new byte[]{1});
+        String sigs = CertTest.signSorted(other, 0, 1);
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.need(CsUsdcLib.Cert.signers(other, sigs, c.members(), slashed), c.t()));
+        // for the SignerSet the vault accepted with exactly T signers, one of them slashed, the copy applies it
+        Check.eq("applied", apply(c, dom, s1, 2L, 0, 1));
         Check.eq(1L, c.nonce);
-        Check.isTrue(c.members().indexOfSigner(Sign.address(Sign.key(0))) >= 0, "the excluded key stays in the set");
+        Check.isTrue(c.members().indexOfSigner(Sign.address(Sign.key(0))) >= 0, "the slashed key stays in the set");
     }
 }

@@ -20,6 +20,10 @@ With "types", every module line `<indent>"<type string>", // type:<Name>` whose 
 listed (SignerSet and Genesis are always kept) becomes `<indent>null, // type:<Name>`, so the array
 keeps its indexes (Cert.C_*) and carries only the accepted strings; every listed name must have
 such a line. Without "types" the modules are copied verbatim.
+A contract that lists the Genesis module and is not test-only names its "wave" (spec §5.14 step 1,
+H6): wave 1 is CsUsdcRegistry or CsUsdcCustody and declares no SET0_HASH; wave 2 declares SET0_HASH.
+Genesis.checkBonded, the only genesis without a set-0 hash, may be called by CsUsdcCustody alone,
+which in turn may not call Genesis.check.
 The outer file declares each of its constants on one line,
 `static final <type> <NAME> = <default>;`, and no other constant of the table.
 
@@ -50,7 +54,13 @@ MARKER = "    //@MODULES\n"
 NAME = re.compile(r"[A-Z][A-Za-z0-9]*")
 CONST = re.compile(r"[A-Z][A-Z0-9_]*")
 TYPES = ("long", "String")
-CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test", "types"}
+CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test", "types", "wave"}
+# Genesis waves (spec §5.14 step 1, H6): Registry and Custody are deployed first, without SET0_HASH;
+# the other five after activateBootstrap, with SET0_HASH compiled in. Only Custody may accept a genesis
+# whose set 0 is attested by its own payload, and only through Genesis.checkBonded (every set-0 member's
+# bond bound and locked); Registry checks its recorded set 0 through Genesis.check.
+WAVE1 = {"CsUsdcRegistry", "CsUsdcCustody"}
+BONDED = "CsUsdcCustody"
 TYPE_LINE = re.compile(r'^(\s*)"[^"]*", // type:([A-Z][A-Za-z0-9]*)$', re.MULTILINE)
 ALWAYS_TYPES = {"SignerSet", "Genesis"}
 REQUIRED_KEYS = {"outer", "consts", "modules", "forbid"}
@@ -119,7 +129,8 @@ def load_manifest():
         if not NAME.fullmatch(name):
             raise Fail(f"{where}: not a class name")
         if not isinstance(c, dict) or not REQUIRED_KEYS <= set(c) <= CONTRACT_KEYS:
-            raise Fail(f"{where}: expected the keys {sorted(REQUIRED_KEYS)} (and optionally \"test\", \"types\")")
+            raise Fail(f"{where}: expected the keys {sorted(REQUIRED_KEYS)} (and optionally \"test\", \"types\", "
+                       f"\"wave\")")
         if not isinstance(c["outer"], str) or not c["outer"].startswith("src/") or not c["outer"].endswith(".java"):
             raise Fail(f'{where}: "outer" must be a src/.../*.java path')
         src = (ROOT / "src").resolve()
@@ -130,6 +141,8 @@ def load_manifest():
             raise Fail(f'{where}: "test" must be true or false')
         for k in ("consts", "modules", "forbid"):
             names(c[k], where, f'"{k}"')
+        if "wave" in c and (isinstance(c["wave"], bool) or c["wave"] not in (1, 2)):
+            raise Fail(f'{where}: "wave" must be 1 or 2 (spec §5.14 step 1)')
         if "types" in c:
             if not isinstance(c["types"], list) or len(set(c["types"])) != len(c["types"]) \
                     or not all(isinstance(t, str) and NAME.fullmatch(t) for t in c["types"]):
@@ -220,6 +233,29 @@ def declarations(text, const):
     return pattern.findall(text)
 
 
+def genesis_waves(name, c, outer, mods):
+    """The genesis rules of spec §5.14 step 1 (H6) for a non-test contract that lists Genesis:
+    it names its "wave"; wave 1 is Registry or Custody and declares no SET0_HASH, wave 2 declares it
+    (build --deploy refuses it empty, Decision 3); Genesis.checkBonded (a set 0 attested by its own
+    payload, anchored by the set-0 bonds) is called by Custody only, and Custody uses nothing else."""
+    code = outer + "\n".join(mods[m]["text"] for m in c["modules"] if m != "Genesis")
+    bonded = "Genesis.checkBonded(" in code
+    if bonded and name != BONDED:
+        raise Fail(f"{name}: calls Genesis.checkBonded, which only {BONDED} may use (spec §5.14, H6)")
+    if c.get("test") or "Genesis" not in c["modules"]:
+        return
+    wave = c.get("wave")
+    if wave is None:
+        raise Fail(f'{name}: lists Genesis and must name its "wave" (1 or 2, spec §5.14 step 1)')
+    if wave == 1 and name not in WAVE1:
+        raise Fail(f"{name}: wave 1 is only {' and '.join(sorted(WAVE1))} (spec §5.14 step 1, H6)")
+    if (wave == 2) != ("SET0_HASH" in c["consts"]):
+        raise Fail(f"{name}: wave {wave} " + ("must declare SET0_HASH" if wave == 2 else "declares no SET0_HASH")
+                   + " (spec §5.14 step 1, H6)")
+    if name == BONDED and "Genesis.check(" in code:
+        raise Fail(f"{name}: its genesis goes through Genesis.checkBonded only (spec §5.14 step 6)")
+
+
 def assemble(name, c, table, mods):
     for f in c["forbid"]:
         if f not in mods:
@@ -260,6 +296,7 @@ def assemble(name, c, table, mods):
         elif found:
             raise Fail(f"{where}: declares constant {k}, which {name} does not list in manifest.json")
 
+    genesis_waves(name, c, outer, mods)
     body = "\n".join(mods[m]["text"] for m in c["modules"])
     if "types" in c:
         present = set(t for _, t in TYPE_LINE.findall(body))

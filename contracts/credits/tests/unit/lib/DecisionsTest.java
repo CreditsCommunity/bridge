@@ -225,24 +225,44 @@ final class DecisionsTest {
     }
 
     /**
-     * The (kind, key) seq table is bounded: the subject executed earliest is evicted, and a decision of an
-     * unknown subject executed at or before the evicted one is refused `done` (never re-applied).
+     * The (kind, key) seq table is bounded without eviction (Task 7 security review): a full table refuses a
+     * new subject with `limit` (nothing recorded, relayable again), never `done`; known subjects keep
+     * working whatever their executedAt, and a replay is still `done`.
      */
-    static void testSeqTableBoundedByExecutedAt() {
+    static void testSeqTableFullRefusesNewSubjectsNeverCensors() {
         T t = new T();
         CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
         int max = CsUsdcLib.Decisions.MAX_SUBJECTS;
-        for (int i = 0; i <= max; i++) {
+        for (int i = 0; i < max; i++) {
             t.risk("k" + i, CsUsdcLib.Decisions.RISK_LOWER);
-            Check.eq("applied", receive(d, dec(i, K_PARAM, 1, "k" + i, "1", 1_000L + i), 10L, false, t));
+            Check.eq("applied", receive(d, dec(i, K_PARAM, 1, "k" + i, "1", 1_000_000L + i), 10L, false, t));
         }
-        Check.eq(max, d.seqs.size());
-        // k0 (executed at 1000) was evicted: its replay and anything else executed by then is done
-        Check.throwsPrefix("done", () -> receive(d, dec(0, K_PARAM, 1, "k0", "1", 1_000L), 20L, false, t));
-        t.risk("old", CsUsdcLib.Decisions.RISK_LOWER);
-        Check.throwsPrefix("done", () -> receive(d, dec(99, K_PARAM, 1, "old", "1", 999L), 20L, false, t));
-        // a later decision of the evicted subject is accepted
-        Check.eq("applied", receive(d, dec(100, K_PARAM, 2, "k0", "2", 5_000L), 20L, false, t));
-        Check.eq(max + 2, t.applied.size());
+        Check.eq(max, d.seqs.last.size());
+        t.risk("new", CsUsdcLib.Decisions.RISK_LOWER);
+        Check.throwsPrefix("limit", () -> receive(d, dec(900, K_PARAM, 1, "new", "1", 5L), 20L, false, t));
+        Check.throwsPrefix("limit", () -> receive(d, dec(901, K_PARAM, 1, "new", "1", 9_000_000L), 20L, false, t));
+        Check.eq(max, d.seqs.last.size());
+        Check.eq(max, t.applied.size());
+        // a known subject: a newer seq applies even with an executedAt older than every other subject's
+        Check.eq("applied", receive(d, dec(902, K_PARAM, 2, "k0", "2", 1L), 20L, false, t));
+        // replays stay done
+        Check.throwsPrefix("done", () -> receive(d, dec(902, K_PARAM, 2, "k0", "2", 1L), 30L, false, t));
+        Check.throwsPrefix("done", () -> receive(d, dec(0, K_PARAM, 1, "k0", "1", 1_000_000L), 30L, false, t));
+        Check.throwsPrefix("done", () -> receive(d, dec(5, K_PARAM, 1, "k5", "1", 1_000_005L), 30L, false, t));
+        // a pending decision keeps its subject: its replacement still works when the table is full
+        t.risk("k7", CsUsdcLib.Decisions.RISK_RAISE);
+        Check.eq("pending " + (40L + WEEK), receive(d, dec(903, K_PARAM, 2, "k7", "x", 2L), 40L, false, t));
+        Check.eq("pending " + (50L + WEEK), receive(d, dec(904, K_PARAM, 3, "k7", "y", 3L), 50L, false, t));
+        Check.eq(1, d.runDue(50L + WEEK, false, t, budget()));
+        Check.eq("1:k7=y@3/" + (50L + WEEK), t.applied.get(max + 1));
+    }
+
+    /** Below the bound, a new subject is accepted whatever its executedAt (no executedAt rule at all). */
+    static void testOldExecutedAtNeverRefused() {
+        T t = new T().risk("a", CsUsdcLib.Decisions.RISK_LOWER).risk("b", CsUsdcLib.Decisions.RISK_LOWER);
+        CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
+        Check.eq("applied", receive(d, dec(2, K_PARAM, 1, "a", "1", 9_000L), 10L, false, t));
+        Check.eq("applied", receive(d, dec(1, K_PARAM, 1, "b", "1", 1L), 10L, false, t));
+        Check.eq("applied", receive(d, dec(0, K_PARAM, 1, "b0", "1", 0L), 10L, false, t.risk("b0", 0)));
     }
 }

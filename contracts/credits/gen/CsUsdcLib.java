@@ -1451,13 +1451,14 @@ final class CsUsdcLib {
         /**
          * Applies set nonce + 1 exactly as the vault does (§5.3): the vault's SignerSet message, hashed
          * in the vault's domain (vaultDomain, from the genesis) through Members.hashStruct, signed by T
-         * of the current members. An older or equal nonce throws `done`, a later one `state`. excluded
-         * is a mask of member indexes of this copy that never count (Custody's slashed keys, M7; 0
-         * elsewhere); a set is never refused for listing an excluded key. chainId is the relay's chain
-         * (the vault's chain id is already in vaultDomain); payload must be the certificate's.
+         * of the current members. An older or equal nonce throws `done`, a later one `state`. No key is
+         * ever excluded here (M7, controller ruling of Task 7): Custody applies every set exactly as the
+         * vault does, so its slashed keys count for a SignerSet and are excluded only when it counts the
+         * other certificate types (Cert.signers with its mask); a set listing a slashed key is applied,
+         * so the copy never stalls behind the vault. chainId is the relay's chain (the vault's chain id
+         * is already in vaultDomain); payload must be the certificate's.
          */
-        String applySignerSet(long chainId, byte[] vaultDomain, Cert setFields, String payload, String sigs, long now,
-                              long excluded) {
+        String applySignerSet(long chainId, byte[] vaultDomain, Cert setFields, String payload, String sigs, long now) {
             Members m = members();
             if (setFields.type != Cert.C_SIGNER_SET) {
                 throw Err.err("state", "not a signer set");
@@ -1473,7 +1474,7 @@ final class CsUsdcLib {
                 throw Cert.bad();
             }
             byte[] digest = Eip712.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
-            Cert.need(Cert.signers(digest, sigs, m, excluded), t());
+            Cert.need(Cert.signers(digest, sigs, m, 0L), t());
             members = setFields.members;
             nonce = next;
             appliedAt = now;
@@ -1513,25 +1514,63 @@ final class CsUsdcLib {
         byte[] hash;
     }
 
-    /** The checks every contract makes on a Genesis (§5.14 step 6, N4); the contract adds its own. */
+    /**
+     * The checks every contract makes on a Genesis (§5.14 step 6, N4, H6); the contract adds its own.
+     * A set 0 is never accepted on its own payload's word alone: check needs a set-0 hash (SET0_HASH in
+     * the five contracts of wave 2, Registry's recorded set 0), and checkBonded, Custody's only (wave 1,
+     * no SET0_HASH; tools/assemble.py allows no other caller), needs the Bonds hook that requires and
+     * locks the bond of every set-0 member, so a hijacked genesis locks nobody else's bond.
+     */
     static final class Genesis {
         static final int MAX_VERSIONS = 16;
         static final int MAX_VERSION_LENGTH = 80;
+
+        /** Custody's anchor of a genesis without SET0_HASH (§5.14 step 6, §5.6.3 step 3; Task 10). */
+        interface Bonds {
+            /**
+             * Called once, after every other check passed and before the data is returned: throws (`bond`)
+             * unless every member of set0 has a bond of bondAmount bound in Custody with its set-0 key,
+             * and locks exactly those bonds.
+             */
+            void lock(Members set0);
+        }
 
         private Genesis() {
         }
 
         /**
-         * Checks Genesis p (payload `signer:nodeWallet:evmWallet,...|v1,v2,...`, the certificate's) and
-         * returns its data; set 0 is left in p.members for the copy. registryKey is REGISTRY_KEY, or
-         * Registry's own key (N4): empty throws `state` (a broken build). set0Hash is SET0_HASH, or the
-         * hash Registry recorded; empty (Custody) skips that one comparison. Every check must pass:
-         * the payload set hashes (nonce 0, freezeFounders false) to initialSetHash and the versions
-         * (1-16, sorted, distinct, 1-80 characters) to versionsHash (`mismatch`); bridge = registryKey
-         * (`mismatch`); initialSetHash = set0Hash when given (`mismatch`); more than half of set 0
-         * signed, in the certificate domain of chainId (`signature`).
+         * Checks Genesis p and returns its data; set 0 is left in p.members for the copy. registryKey is
+         * REGISTRY_KEY, or Registry's own key (N4); set0Hash is SET0_HASH, or the hash of the set 0
+         * Registry recorded at activateBootstrap. Either empty throws `state` (a broken build, or a
+         * Registry with no recorded set 0). See verify for the other checks.
          */
         static GenesisData check(long chainId, Cert p, String payload, String sigs, String registryKey, String set0Hash) {
+            if (set0Hash.isEmpty()) {
+                throw Err.err("state", "no set-0 hash");
+            }
+            return verify(chainId, p, payload, sigs, registryKey, set0Hash, null);
+        }
+
+        /**
+         * Custody's genesis (wave 1, no SET0_HASH): the checks of check without the set-0 hash, then
+         * bonds.lock(set 0), which cannot be skipped (null throws `state`).
+         */
+        static GenesisData checkBonded(long chainId, Cert p, String payload, String sigs, String registryKey, Bonds bonds) {
+            if (bonds == null) {
+                throw Err.err("state", "no bond check");
+            }
+            return verify(chainId, p, payload, sigs, registryKey, "", bonds);
+        }
+
+        /**
+         * Genesis p, payload `signer:nodeWallet:evmWallet,...|v1,v2,...` (the certificate's): not a
+         * Genesis or an empty registryKey `state`; the payload set hashes (nonce 0, freezeFounders false)
+         * to initialSetHash and the versions (1-16, sorted, distinct, 1-80 characters) to versionsHash,
+         * bridge = registryKey, initialSetHash = set0Hash unless it is empty (checkBonded): `mismatch`;
+         * more than half of set 0 signed, in the certificate domain of chainId: `signature`. Then bonds.
+         */
+        private static GenesisData verify(long chainId, Cert p, String payload, String sigs, String registryKey,
+                                          String set0Hash, Bonds bonds) {
             if (p.type != Cert.C_GENESIS) {
                 throw Err.err("state", "not a genesis");
             }
@@ -1558,6 +1597,9 @@ final class CsUsdcLib {
                 throw Cert.bad();
             }
             Cert.need(Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L), Cert.majority(set0.signers.length));
+            if (bonds != null) {
+                bonds.lock(set0);
+            }
             p.members = set0;
             GenesisData g = new GenesisData();
             g.bridge = p.bridge.clone();
@@ -1597,8 +1639,12 @@ final class CsUsdcLib {
         static final int K_BLOCK = 9, K_CONFLICT = 11;
         static final long DELAY_MS = 7L * 86_400_000L;
         static final int MAX_PENDING = 16;
-        /** Bound of the (kind, key) seq table; the subject executed earliest is evicted beyond it. */
-        static final int MAX_SUBJECTS = 64;
+        /**
+         * Bound of the (kind, key) seq table. Nothing is ever evicted (Gov's seq is per (kind, key), so an
+         * evicted subject could not be told from a new one without refusing valid decisions or re-applying
+         * old ones): a full table refuses a new subject with `limit`, never `done`.
+         */
+        static final int MAX_SUBJECTS = 256;
 
         /** What a target supplies (N4): its risk class of a decision, its threshold for N members, the change. */
         interface Target {
@@ -1627,10 +1673,8 @@ final class CsUsdcLib {
 
         /** Pending decisions, in arrival order. */
         final java.util.ArrayList<Pending> pending = new java.util.ArrayList<>();
-        /** "kind:key" -> {last accepted seq, its executedAt}. */
-        final java.util.TreeMap<String, long[]> seqs = new java.util.TreeMap<>();
-        /** The executedAt of the latest evicted subject: an unknown subject executed by then is done. */
-        long floor = -1;
+        /** "kind:key" -> the last accepted seq. */
+        final Seqs seqs = new Seqs(MAX_SUBJECTS);
 
         static boolean allowedPaused(int kind, int risk) {
             return risk == RISK_LOWER || kind == K_BLOCK || kind == K_CONFLICT;
@@ -1650,7 +1694,8 @@ final class CsUsdcLib {
          * Receives Decision d (payload `key|value`, the certificate's), counted by the caller against
          * its n members as the mask signed; answers `applied` or `pending <ms>` (the time it becomes
          * due). Throws `mismatch` (payload), `signature` (below Target.threshold), `done` (seq not
-         * newer for its (kind, key)), `state` (not held, L4) or `limit` (MAX_PENDING), before any change.
+         * newer for its (kind, key)), `state` (not held, L4) or `limit` (MAX_PENDING pending, or a new
+         * subject with MAX_SUBJECTS known), before any change.
          */
         String receive(Cert d, String payload, long signed, int n, long now, boolean paused, Target t) {
             if (d.type != Cert.C_DECISION) {
@@ -1670,8 +1715,7 @@ final class CsUsdcLib {
             long executedAt = d.u64(5);
             Cert.need(signed, t.threshold(kind, key, n));
             String sk = String.join(":", Integer.toString(kind), key);
-            long[] last = seqs.get(sk);
-            if (last != null ? seq <= last[0] : executedAt <= floor) {
+            if (!seqs.newer(sk, seq)) {
                 throw Err.err("done", "decision seq not newer");
             }
             int risk = kind == K_BLOCK ? RISK_NOW : t.risk(kind, key, value);
@@ -1683,19 +1727,7 @@ final class CsUsdcLib {
             if (!now0 && i < 0 && pending.size() >= MAX_PENDING) {
                 throw Err.err("limit", "too many pending decisions");
             }
-            if (last == null && seqs.size() >= MAX_SUBJECTS) {
-                String oldest = null;
-                long min = Long.MAX_VALUE;
-                for (java.util.Map.Entry<String, long[]> e : seqs.entrySet()) {
-                    if (e.getValue()[1] < min) {
-                        min = e.getValue()[1];
-                        oldest = e.getKey();
-                    }
-                }
-                seqs.remove(oldest);
-                floor = Math.max(floor, min);
-            }
-            seqs.put(sk, new long[]{seq, executedAt});
+            seqs.set(sk, seq);
             if (i >= 0) {
                 pending.remove(i);
             }

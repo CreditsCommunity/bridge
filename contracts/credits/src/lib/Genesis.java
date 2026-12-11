@@ -25,25 +25,63 @@
         byte[] hash;
     }
 
-    /** The checks every contract makes on a Genesis (§5.14 step 6, N4); the contract adds its own. */
+    /**
+     * The checks every contract makes on a Genesis (§5.14 step 6, N4, H6); the contract adds its own.
+     * A set 0 is never accepted on its own payload's word alone: check needs a set-0 hash (SET0_HASH in
+     * the five contracts of wave 2, Registry's recorded set 0), and checkBonded, Custody's only (wave 1,
+     * no SET0_HASH; tools/assemble.py allows no other caller), needs the Bonds hook that requires and
+     * locks the bond of every set-0 member, so a hijacked genesis locks nobody else's bond.
+     */
     static final class Genesis {
         static final int MAX_VERSIONS = 16;
         static final int MAX_VERSION_LENGTH = 80;
+
+        /** Custody's anchor of a genesis without SET0_HASH (§5.14 step 6, §5.6.3 step 3; Task 10). */
+        interface Bonds {
+            /**
+             * Called once, after every other check passed and before the data is returned: throws (`bond`)
+             * unless every member of set0 has a bond of bondAmount bound in Custody with its set-0 key,
+             * and locks exactly those bonds.
+             */
+            void lock(Members set0);
+        }
 
         private Genesis() {
         }
 
         /**
-         * Checks Genesis p (payload `signer:nodeWallet:evmWallet,...|v1,v2,...`, the certificate's) and
-         * returns its data; set 0 is left in p.members for the copy. registryKey is REGISTRY_KEY, or
-         * Registry's own key (N4): empty throws `state` (a broken build). set0Hash is SET0_HASH, or the
-         * hash Registry recorded; empty (Custody) skips that one comparison. Every check must pass:
-         * the payload set hashes (nonce 0, freezeFounders false) to initialSetHash and the versions
-         * (1-16, sorted, distinct, 1-80 characters) to versionsHash (`mismatch`); bridge = registryKey
-         * (`mismatch`); initialSetHash = set0Hash when given (`mismatch`); more than half of set 0
-         * signed, in the certificate domain of chainId (`signature`).
+         * Checks Genesis p and returns its data; set 0 is left in p.members for the copy. registryKey is
+         * REGISTRY_KEY, or Registry's own key (N4); set0Hash is SET0_HASH, or the hash of the set 0
+         * Registry recorded at activateBootstrap. Either empty throws `state` (a broken build, or a
+         * Registry with no recorded set 0). See verify for the other checks.
          */
         static GenesisData check(long chainId, Cert p, String payload, String sigs, String registryKey, String set0Hash) {
+            if (set0Hash.isEmpty()) {
+                throw Err.err("state", "no set-0 hash");
+            }
+            return verify(chainId, p, payload, sigs, registryKey, set0Hash, null);
+        }
+
+        /**
+         * Custody's genesis (wave 1, no SET0_HASH): the checks of check without the set-0 hash, then
+         * bonds.lock(set 0), which cannot be skipped (null throws `state`).
+         */
+        static GenesisData checkBonded(long chainId, Cert p, String payload, String sigs, String registryKey, Bonds bonds) {
+            if (bonds == null) {
+                throw Err.err("state", "no bond check");
+            }
+            return verify(chainId, p, payload, sigs, registryKey, "", bonds);
+        }
+
+        /**
+         * Genesis p, payload `signer:nodeWallet:evmWallet,...|v1,v2,...` (the certificate's): not a
+         * Genesis or an empty registryKey `state`; the payload set hashes (nonce 0, freezeFounders false)
+         * to initialSetHash and the versions (1-16, sorted, distinct, 1-80 characters) to versionsHash,
+         * bridge = registryKey, initialSetHash = set0Hash unless it is empty (checkBonded): `mismatch`;
+         * more than half of set 0 signed, in the certificate domain of chainId: `signature`. Then bonds.
+         */
+        private static GenesisData verify(long chainId, Cert p, String payload, String sigs, String registryKey,
+                                          String set0Hash, Bonds bonds) {
             if (p.type != Cert.C_GENESIS) {
                 throw Err.err("state", "not a genesis");
             }
@@ -70,6 +108,9 @@
                 throw Cert.bad();
             }
             Cert.need(Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L), Cert.majority(set0.signers.length));
+            if (bonds != null) {
+                bonds.lock(set0);
+            }
             p.members = set0;
             GenesisData g = new GenesisData();
             g.bridge = p.bridge.clone();

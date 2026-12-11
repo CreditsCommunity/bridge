@@ -52,13 +52,14 @@
         /**
          * Applies set nonce + 1 exactly as the vault does (§5.3): the vault's SignerSet message, hashed
          * in the vault's domain (vaultDomain, from the genesis) through Members.hashStruct, signed by T
-         * of the current members. An older or equal nonce throws `done`, a later one `state`. excluded
-         * is a mask of member indexes of this copy that never count (Custody's slashed keys, M7; 0
-         * elsewhere); a set is never refused for listing an excluded key. chainId is the relay's chain
-         * (the vault's chain id is already in vaultDomain); payload must be the certificate's.
+         * of the current members. An older or equal nonce throws `done`, a later one `state`. No key is
+         * ever excluded here (M7, controller ruling of Task 7): Custody applies every set exactly as the
+         * vault does, so its slashed keys count for a SignerSet and are excluded only when it counts the
+         * other certificate types (Cert.signers with its mask); a set listing a slashed key is applied,
+         * so the copy never stalls behind the vault. chainId is the relay's chain (the vault's chain id
+         * is already in vaultDomain); payload must be the certificate's.
          */
-        String applySignerSet(long chainId, byte[] vaultDomain, Cert setFields, String payload, String sigs, long now,
-                              long excluded) {
+        String applySignerSet(long chainId, byte[] vaultDomain, Cert setFields, String payload, String sigs, long now) {
             Members m = members();
             if (setFields.type != Cert.C_SIGNER_SET) {
                 throw Err.err("state", "not a signer set");
@@ -74,7 +75,7 @@
                 throw Cert.bad();
             }
             byte[] digest = Eip712.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
-            Cert.need(Cert.signers(digest, sigs, m, excluded), t());
+            Cert.need(Cert.signers(digest, sigs, m, 0L), t());
             members = setFields.members;
             nonce = next;
             appliedAt = now;

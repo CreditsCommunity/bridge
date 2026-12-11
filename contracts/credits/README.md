@@ -137,7 +137,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcLib` (test) | 6 | 41,755 | 18 | 43,389 (43,389 / 43,311) |
 | `CsUsdcLib` (test) | 6b | 36,825 | 15 | 38,366 (38,366 / 38,288) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 6b | 7,133 | 5 | 8,137 (8,137 / 8,059) |
-| `CsUsdcLib` (test) | 7 | 48,702 | 22 | 50,410 (50,488 / 50,410) |
+| `CsUsdcLib` (test) | 7 | 48,911 | 23 | 50,657 (50,735 / 50,657) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 7 | 7,133 | 5 | 8,059 (8,137 / 8,059) |
 
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
@@ -150,12 +150,22 @@ member indexes (L4); fixed error details without string concatenation (L5); a pe
 subset (L3, below). The lib aggregate went from 41,755 to 36,825 B (`Cert` 8,671, `Members` 2,267, `Seqs` 1,186,
 `Done` 1,044). `CsUsdcProbe` grew by 1,559 B because `Enc` replaces the smaller `Hex`.
 
-Task 7 added `lib/Budget` 396, `lib/Copy` 2,303, `lib/Genesis` 3,378 (`Genesis` 2,757, `GenesisData` 621) and
-`lib/Decisions` 5,409 (`Decisions` 4,538, `Pending` 509, `Target` 362): +11,877 B with the longer InnerClasses
-table. From Task 7 `deploy` is the `stream` size (the gate's measure), so `CsUsdcProbe`'s `deploy` reads 78 B
+Task 7 added `lib/Budget` 396, `lib/Copy` 2,301, `lib/Genesis` 4,221 (`Genesis` 3,330, `Bonds` 270,
+`GenesisData` 621) and `lib/Decisions` 4,730 (`Decisions` 3,859, `Pending` 509, `Target` 362): +12,086 B with the
+longer InnerClasses table. From Task 7 `deploy` is the `stream` size (the gate's measure), so `CsUsdcProbe`'s `deploy` reads 78 B
 less with the same classes. `Genesis` is a module of its own so that Registry, which has no copy, does not carry
 `Copy`; `Budget` goes to every contract (Task 8 `Core`), `Decisions` to the six targets of Gov's decisions,
 `Copy` to the six copies.
+
+**Genesis waves** (spec §5.14 step 1, H6; Task 7). A non-test contract that lists `Genesis` names its `"wave"` in
+`manifest.json`, and `assemble.py` enforces it:
+- wave 1 is `CsUsdcRegistry` or `CsUsdcCustody` and declares no `SET0_HASH`;
+- wave 2 (Token, Exchange, Attest, Tally, Gov) declares `SET0_HASH`, which `build.py --deploy` refuses empty.
+
+`Genesis.check` refuses an empty set-0 hash (`state`): wave 2 passes `SET0_HASH`, Registry passes the hash of the
+set 0 it recorded at `activateBootstrap`. Only Custody may call `Genesis.checkBonded`, and it may not call
+`Genesis.check`. `checkBonded` takes no set-0 hash and needs the `Genesis.Bonds` hook, which requires and locks
+every set-0 member's bond (Task 10). A null hook throws `state`.
 
 ### Minimal manifests (Task 6b, L1)
 

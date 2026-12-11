@@ -16,8 +16,12 @@
         static final int K_BLOCK = 9, K_CONFLICT = 11;
         static final long DELAY_MS = 7L * 86_400_000L;
         static final int MAX_PENDING = 16;
-        /** Bound of the (kind, key) seq table; the subject executed earliest is evicted beyond it. */
-        static final int MAX_SUBJECTS = 64;
+        /**
+         * Bound of the (kind, key) seq table. Nothing is ever evicted (Gov's seq is per (kind, key), so an
+         * evicted subject could not be told from a new one without refusing valid decisions or re-applying
+         * old ones): a full table refuses a new subject with `limit`, never `done`.
+         */
+        static final int MAX_SUBJECTS = 256;
 
         /** What a target supplies (N4): its risk class of a decision, its threshold for N members, the change. */
         interface Target {
@@ -46,10 +50,8 @@
 
         /** Pending decisions, in arrival order. */
         final java.util.ArrayList<Pending> pending = new java.util.ArrayList<>();
-        /** "kind:key" -> {last accepted seq, its executedAt}. */
-        final java.util.TreeMap<String, long[]> seqs = new java.util.TreeMap<>();
-        /** The executedAt of the latest evicted subject: an unknown subject executed by then is done. */
-        long floor = -1;
+        /** "kind:key" -> the last accepted seq. */
+        final Seqs seqs = new Seqs(MAX_SUBJECTS);
 
         static boolean allowedPaused(int kind, int risk) {
             return risk == RISK_LOWER || kind == K_BLOCK || kind == K_CONFLICT;
@@ -69,7 +71,8 @@
          * Receives Decision d (payload `key|value`, the certificate's), counted by the caller against
          * its n members as the mask signed; answers `applied` or `pending <ms>` (the time it becomes
          * due). Throws `mismatch` (payload), `signature` (below Target.threshold), `done` (seq not
-         * newer for its (kind, key)), `state` (not held, L4) or `limit` (MAX_PENDING), before any change.
+         * newer for its (kind, key)), `state` (not held, L4) or `limit` (MAX_PENDING pending, or a new
+         * subject with MAX_SUBJECTS known), before any change.
          */
         String receive(Cert d, String payload, long signed, int n, long now, boolean paused, Target t) {
             if (d.type != Cert.C_DECISION) {
@@ -89,8 +92,7 @@
             long executedAt = d.u64(5);
             Cert.need(signed, t.threshold(kind, key, n));
             String sk = String.join(":", Integer.toString(kind), key);
-            long[] last = seqs.get(sk);
-            if (last != null ? seq <= last[0] : executedAt <= floor) {
+            if (!seqs.newer(sk, seq)) {
                 throw Err.err("done", "decision seq not newer");
             }
             int risk = kind == K_BLOCK ? RISK_NOW : t.risk(kind, key, value);
@@ -102,19 +104,7 @@
             if (!now0 && i < 0 && pending.size() >= MAX_PENDING) {
                 throw Err.err("limit", "too many pending decisions");
             }
-            if (last == null && seqs.size() >= MAX_SUBJECTS) {
-                String oldest = null;
-                long min = Long.MAX_VALUE;
-                for (java.util.Map.Entry<String, long[]> e : seqs.entrySet()) {
-                    if (e.getValue()[1] < min) {
-                        min = e.getValue()[1];
-                        oldest = e.getKey();
-                    }
-                }
-                seqs.remove(oldest);
-                floor = Math.max(floor, min);
-            }
-            seqs.put(sk, new long[]{seq, executedAt});
+            seqs.set(sk, seq);
             if (i >= 0) {
                 pending.remove(i);
             }

@@ -26,3 +26,9 @@ Attest, Tally, Gov (spec §5.1, §5.15).
 All eight defaults accepted: Q1 asks only in version 1 (bids later in their own contract); Q2 layout (A), slashing core in Custody; Q3 the 7-day delay applies in the target contracts; Q4 `MAX_HOLDERS` raised to about 20,000 with Token state ≤ 1.2 MB; Q5 no shrinker in the version 1 deploy build (CI measurement only); Q6 pause only in Token and Custody (plus the vault); Q7 operational defence against an early `Genesis`; Q8 relays on Credits paid by the submitting relayer, no refund.
 
 **Q7 superseded (2026-12-11, spec revision 9.1, review finding H6):** Token, Exchange, Attest, Tally and Gov are now deployed after `activateBootstrap` with `SET0_HASH` compiled in and accept no other genesis. This defence needs no privilege and is strictly safer than the operational one, which a watcher could defeat for a few cents during the hours before the genesis.
+
+## Added with spec revision 9.2 (2026-12-11)
+
+| # | Question | Recommended default | Why |
+|---|---|---|---|
+| Q9 | After a false Exchange credit, the makers' debits become shortfalls in Token that no real csUSDC should cover, and a full table (256) stops the debit channel. Add a `Decision` kind `voidShortfall` that drops named shortfall ids? It would pass by two thirds of the members, apply in Token 7 days after arrival, and could only remove entries of Token's shortfall table: no csUSDC moves, and no balance, burn request, withdrawal record or credit is touched. | Yes, with exactly those limits | It confirms a loss the false credit already caused to the makers who sold into it, bounded by the credit caps, and lets the channel resume. Token stays paused meanwhile (I23 broken), so no new user money fills the hole. Without it the debit channel can stop for good after one false credit (re-review N3, spec §3.3 item 28). |

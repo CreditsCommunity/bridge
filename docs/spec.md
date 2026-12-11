@@ -20,15 +20,15 @@ security review of revision 9 (1 Critical, 6 High, 10 Medium, 8 Low; `notes/2026
 local): where each finding is handled is in [§15](#15-review-findings-and-where-they-are-addressed). **Revision
 9.2** answers the re-review of 9.1 (N1–N10) and **revision 9.3** the re-review of 9.2 (P1–P5), in the same
 file, both mapped in §15. The re-review of 9.2 found no Critical or High finding; Q9 was accepted by the owner.
-**Revision 9.4** answers the check of revision 9.3 (R1–R4, same file), adds the per-channel chained checksums
-(owner decision 2026-12-11, an alarm, never a gate: [§7.11](#711-channel-checksums)) and folds in the wording that
+**Revision 9.4** answers the check of revision 9.3 (R1–R4, same file), adds the per-channel checksums, an
+order-independent accumulator at each end (owner decision 2026-12-11, an alarm, never a gate: [§7.11](#711-channel-checksums)) and folds in the wording that
 the split plan (`docs/superpowers/plans/2026-12-11-credits-split.md`) and its pre-flight scan relied on.
 
 **Revision history.**
 
 | Rev | Date | Change |
 |---|---|---|
-| 9.4 | 2026-12-11 | Fixes from the check of revision 9.3: at most 8 open credits per wallet and the last 256 of the 1,024 open slots only for wallets with no open credit, minimum swap fee 0.05 csUSDC (R1); `ExchangeCredit` at a majority in §3.1 and §7.10, the swap fee of conversions as a debit of kind 2, `swapFee` and `conversionMax` in Token and Exchange (R2); source roots hash each record as created and are computed when the bucket's last id is created (R3); relayers deliver every claim untouched for 30 days, up to 16 per cycle, eviction after 180 days (R4). Per-channel chained checksums in every contract, `getChannels()`, the channel words in the snapshots and the digest of all seven contracts, I29 (owner decision 2026-12-11). Wording from the split plan: `ExchangeDebits` payload with `creditId`, orphan flag cleared at a majority, `bindUpdate`/`leaveBond` with `nodeWallet`, `Burn` at a majority in §5.6.2, deposits 2–1,000 USDC, Custody's `bondAmount` from kind `bond` only, the community vote in block time, Tally's 0.001 reading, Registry's `inactiveSince`, §3.3 order |
+| 9.4 | 2026-12-11 | Fixes from the check of revision 9.3: at most 8 open credits per wallet and the last 256 of the 1,024 open slots only for wallets with no open credit, minimum swap fee 0.05 csUSDC (R1); `ExchangeCredit` at a majority in §3.1 and §7.10, the swap fee of conversions as a debit of kind 2, `swapFee` and `conversionMax` in Token and Exchange (R2); source roots hash each record as created and are computed when the bucket's last id is created (R3); relayers deliver every claim untouched for 30 days, up to 16 per cycle, eviction after 180 days (R4). Per-channel order-independent checksums (counter and accumulator at each end) in every contract, `getChannels()`, the channel words in the snapshots and the digest of all seven contracts, I29 (owner decision 2026-12-11). Wording from the split plan: `ExchangeDebits` payload with `creditId`, orphan flag cleared at a majority, `bindUpdate`/`leaveBond` with `nodeWallet`, `Burn` at a majority in §5.6.2, deposits 2–1,000 USDC, Custody's `bondAmount` from kind `bond` only, the community vote in block time, Tally's 0.001 reading, Registry's `inactiveSince`, §3.3 order |
 | 9.3 | 2026-12-11 | Fixes from the re-review of revision 9.2: Custody counts keys per bond record like Registry, `slashUnbound` refused while `signerKeys` is full (P1); swap fee on every `toExchange`, at least 0.01 csUSDC (P2); every debit names its credit, Token pays it only up to that credit's residual, a false credit's debits are void and create no shortfall, `ExchangeCredit` at a majority, `voidShortfall` only for bugs (P3); relayers deliver claims untouched for 30 days, eviction of undeliverable claims after 90 days, Exchange's CS dust to the next pot (P4); wording (P5) |
 | 9.2 | 2026-12-11 | Fixes from the re-review of revision 9.1: no global throttle, a mint never refused by any table or cap (N1, N2); `voidShortfall` at two thirds to recover the debit channel after a false credit (N3, Q9); folded record roots (N4); Registry keeps every key's `Bind`, Custody binds keys in any order, sets with superseded unbound keys may be signed, `slashUnbound` against a key bound elsewhere (N5); the real source of a reimbursement (N6); Custody's status counters survive compaction (N7); conversions skip contract addresses, stale claims evicted after 90 days (N8); N9, N10 |
 | 9.1 | 2026-12-11 | Fixes from the security review of revision 9: source records never lost (roots, relayer archives, back-pressure, debit shortfalls, C1); keys relayed to and checked in Custody before a set (H1); caps on Exchange credits and the real bound of a false credit (H2); `Burn`, `VoteOutcome`, `Participation` and flag clearing at a majority (H3, H4, M1, M2); Custody releases a bond on a `Slashed` status it did not issue (H5); `SET0_HASH` compiled into the contracts deployed after the bootstrap (H6, replaces Q7); `appeal` and `leaveBond` in Custody (M4, M5); `seq` and copy semantics (M6, M7); Mediums and Lows of §15 |
@@ -714,10 +714,11 @@ two, Q2; the owner chose (A) on 2026-12-11):
   was applied, or waits for its delay) and `getChannels()` (its channel ends, [§7.11](#711-channel-checksums)).
   A change to these names or formats is a change to the relayer.
 - **Channel checksums** (owner decision 2026-12-11, [§7.11](#711-channel-checksums)). For every channel end
-  of the channel table that a contract holds, it keeps a counter and a running hash `hash' =
-  keccak256(hash ‖ recordHash)` from 32 zero bytes: a source chains each record when it emits it, a target each
-  certificate when it applies it. They show in `getChannels()`, in the hourly snapshot and so in the digest.
-  They are an **alarm, never a gate**: no call is refused, delayed or changed because of a channel hash.
+  of the channel table that a contract holds, it keeps a counter and an order-independent accumulator `acc =
+  (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256`: a source adds each record when it
+  emits it, a target each record on first receipt (also one it counts without applying). They show in
+  `getChannels()`, in the hourly snapshot and so in the digest. They are an **alarm, never a gate**: no call is
+  refused, delayed or changed because of a channel accumulator.
 - **Errors** ([§5.13](#513-errors)). A failed call keeps the previous state and emits nothing.
 - **Bounded state** ([§5.11](#511-bounded-state-and-work)): every collection has a bound in code; a call
   that would exceed it throws `limit` before any change, or the collection evicts as stated.
@@ -1454,10 +1455,10 @@ The watchdog pauses the vault, Token and Custody (three transactions, [§7.5](#7
   [§13.2](#132-to-verify) item 20). Design targets, leaving room for fixes: Token ≤ 1.2 MB (the ledger at
   `MAX_HOLDERS` dominates: about 20,000 × 40 B ≈ 800 KB; ≤ 1.2 MB by Q4), Custody ≤ 400 KB, Exchange ≤ 500 KB, Registry ≤
   550 KB (with the `Bind` of every key, N5), Attest ≤ 300 KB, Tally ≤ 400 KB, Gov ≤ 200 KB.
-- **Channel checksums** ([§7.11](#711-channel-checksums)): about 32 B of state per channel end (a counter and
-  a 32-byte hash; at most 10 ends per contract, Registry), plus, at a window target (`mints` in Token, `credits`
-  in Exchange), the hashes applied above the watermark, at most 256 × 32 B ≈ 8 KB. Each contract's state test
-  includes them.
+- **Channel checksums** ([§7.11](#711-channel-checksums)): about 32 B of state per channel end (a 32-byte
+  accumulator and a counter; at most 10 ends per contract, Registry), the same on every channel; a superseding
+  target (`statuses`, `flags.<source>`) adds a received-`seq` watermark and 256-bit mask (≈ 40 B). Each
+  contract's state test includes them.
 - **Liveness margins** (as built): `MINT_WINDOW` 256; `WITHDRAWAL_BUCKET` 256 (a record stays in full for
   at least 256 more withdrawals, ≈ 12 h at 500 a day); burn, credit and debit records 512, windows 256.
 
@@ -1605,8 +1606,8 @@ unmeasured until the plan builds them, [§13.2](#132-to-verify) item 13):
 | Tally | voters and vote 14.6, digests 9.6, accounting 14 | ≈ 65 | fits |
 | Gov | governance without parameter validation, pause and appeals ≈ 35.5, decisions 3 (with `voidShortfall`) | ≈ 65 | fits |
 
-The channel checksums ([§7.11](#711-channel-checksums)) add under 1 KB of byte code per contract (the chain, the
-window variant where needed, `getChannels()` and the snapshot words); the estimates above do not include it, so
+The channel checksums ([§7.11](#711-channel-checksums)) add under 1 KB of byte code per contract (the accumulator,
+the received-`seq` mask where needed, `getChannels()` and the snapshot words); the estimates above do not include it, so
 each projection adds 1 KB (Custody, at its edge, is the contract to watch).
 
 Levers if a contract comes out above 70 KB, in this order: shorter error details and getter keys (constant
@@ -1911,14 +1912,14 @@ copy nonce), Custody (`nextWithdrawalId`, bond total, reserve, copy nonce), Exch
 applied-credit watermark, ask escrow, copy nonce), Registry (signer-set nonce, `Active` count), Attest, Tally
 and Gov (copy nonce). **Channel words** (owner decision 2026-12-11): after these existing values, each
 snapshot appends, for every channel end the contract holds ([§7.11](#711-channel-checksums)), in the order of
-the channel table, one 32-byte word for its `count` and one for its `hash`. Each relayer submits to Tally, for
+the channel table, one 32-byte word for its `count` and one for its `acc`. Each relayer submits to Tally, for
 the **previous** period only and only after it has ended (L3), `keccak256` of the 32-byte words: period; then,
 for **Token, Custody, Exchange, Registry, Attest, Tally and Gov** in that order, the words of each contract's
 latest snapshot with period ≤ the digest period (a contract without one contributes as many zero words as
 its snapshot has); then the vault values at the finalized block with the greatest timestamp ≤ period start
 (`userUsdc` units, `nextDepositId`, `cap` units, `dailyCap` units, vault signer nonce, `withdrawOnly`) and
 `invariantOk`. Every value is one 32-byte big-endian word (amounts in 10⁻⁶ units, booleans 1/0); a channel
-hash is its 32 bytes. It publishes the clear values, plus the POL balance of its Polygon wallet and of its
+`acc` is its 256-bit value, big-endian. It publishes the clear values, plus the POL balance of its Polygon wallet and of its
 submitter account (D13). Tally counts the digests ([§5.9.2](#592-tally)).
 
 In the same loop each relayer calls `deliverCs` on Exchange for **every** claim untouched for 30 days, up to 16
@@ -2030,56 +2031,63 @@ The relayers' operator console shows every pending certificate with its signers.
 
 ### 7.11 Channel checksums
 
-(Owner decision 2026-12-11.) Every channel that carries records from one contract (or from Polygon) to
-another has a **running hash at each end**, so that a withheld, skipped, reordered or altered record shows as a
-difference between the source and a target. The checksums are an **alarm, never a gate**: no contract refuses,
-delays or changes a call because of a channel hash, and no relayer withholds a signature or a submission
-because of one.
+(Owner decision 2026-12-11; order-independent form, controller ruling of the same day.) Every channel that
+carries records from one contract (or from Polygon) to another keeps an **accumulator at each end**, so that a
+withheld, extra or altered record shows as a difference between the source and a target. The checksums are an
+**alarm, never a gate**: no contract refuses, delays or changes a call because of a channel accumulator, and no
+relayer withholds a signature or a submission because of one.
 
-**Chain.** Each channel end keeps a counter `count` and a 32-byte `hash`, both starting at zero (`hash` = 32
-zero bytes). Adding a record sets `hash' = keccak256(hash ‖ recordHash)` (64 bytes in) and `count' = count +
-1`. A **source** adds a record when it emits it (creates the record a certificate will carry), in its own id or
-sequence order; a **target** adds it when it applies the certificate. Further rules:
+**Accumulator.** Each channel end keeps a counter `count` and a 256-bit `acc`, both starting at 0. Adding a
+record does
 
-- **Applied, not paid.** A target chains what it applied: a void debit is chained, because its range was
-  applied; a `pending` decision is chained on arrival, and a later decision of the same key that replaces it is
-  chained on its own arrival; a `Payout` part is chained when it is first accepted, not again on the relays
-  that retry its pending entries.
-- **Window channels** (`mints` in Token, `credits` in Exchange) accept ids in any order inside their window. The
-  target keeps the `recordHash` of each id applied above its watermark (at most 256) and chains them in **id
-  order as the watermark advances**, so the result does not depend on arrival order; `count` is then the
-  watermark.
-- **Strict channels** (`burns`, `debits`, `sets`) are applied in id order, so arrival order is id order; `debits`
-  chains each debit of a range in id order. Set 0 reaches the copies by the genesis, not by a channel: `sets`
-  starts with nonce 1 at both ends.
-- **Superseding channels** (`statuses`, `flags.<source>`) let a target accept any sequence number above the last
-  it applied for a subject. Their source chains every change in sequence order; **relayers relay every change,
-  in source order** (not only the latest per subject), so a withheld or skipped change shows as misalignment.
-- **Keyed channels** (`slashes`, `conditionsDays`, `voteOutcomes`, `participation.<source>`, `payouts`,
-  `decisions.<target>`) apply each key once, in arrival order, and the target chains them in that order.
-  Relayers therefore submit them in source order too; a record applied out of order leaves the hashes different
-  at equal counters, which is the alarm working as intended (the operators read it as a reorder, not a forgery,
-  by comparing the records).
+`acc = (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256`, `count = count + 1`,
+
+where `channelId = keccak256(UTF-8 channel name)`, `recordKey = keccak256(UTF-8 key text)` with the key text of
+the channel table (the record's unique key in its channel), and `recordHash` as in the table: 96 bytes in, each
+part 32 bytes. Addition is commutative, so **equal `(count, acc)` means the same set of records** whatever
+the order in which they were added: a reorder never raises an alarm, a missing, extra or forged record does,
+and re-sending the missing records repairs a gap. Every end holds 32 B plus a counter, the same on every
+channel.
+
+- **Source.** A source adds a record when it emits it (creates the record a certificate will carry).
+- **Target.** A target adds a record **on first receipt**: the first time it accepts a valid certificate of
+  that key (signatures at the threshold), whether it applies it, holds it `pending`, or counts it without
+  applying it. So a void debit is added (its range was applied); a `pending` decision is added on arrival, and a
+  later decision that replaces it is added on its own arrival; a `Payout` part is added when first accepted,
+  not again on the relays that retry its pending entries; a superseded `RelayerStatus` or `RelayerFlag` (its
+  `seq` not above the last applied for its subject) is added though not applied; a record the target ignores
+  (for example a status for a node wallet it holds nothing for) is added. An answer `done` for a key already
+  received adds nothing, so a duplicate is never counted twice. A certificate refused for its signatures, a
+  hard cap or its format adds nothing.
+- **First receipt, per kind of channel.** Strict channels (`burns`, `debits`, `sets`) and window channels
+  (`mints`, `credits` at Exchange) know it from their watermark and window, as today; keyed channels (`slashes`,
+  `conditionsDays`, `voteOutcomes`, `participation.<source>`, `payouts`, `decisions.<target>`) from their
+  done-sets. Superseding channels (`statuses`, `flags.<source>`) carry dense sequence numbers (Registry's global
+  status counter; one counter per flag source), so the target keeps a received-`seq` watermark with a 256-bit
+  mask above it (≈ 40 B); a `seq` below that window answers `done` and adds nothing.
+- `debits` adds each debit of a range under its own `debitId`. Set 0 reaches the copies by the genesis, not by
+  a channel: `sets` starts with nonce 1 at both ends.
 
 **Channel table.** The order of the rows, and inside a row the order of `<source>` (Token, Custody, Attest,
 Tally) and of `<target>` (Token, Custody, Exchange, Registry, Attest, Tally), is the **table order** used by
-`getChannels()` and by the snapshot words. `recordHash` is in the last column.
+`getChannels()` and by the snapshot words. Key texts are those of the certificate keys (wallets base58,
+integers decimal).
 
-| Channel | Source → targets | `recordHash` |
-|---|---|---|
-| `mints` | Polygon deposits → Token; target end only, window, chained at `mintedBelow` | `hashStruct(Mint)` |
-| `burns` | Token → Custody | `hashStruct(Burn)` of the request as created |
-| `credits` | Token → Exchange; the Exchange end is a window | `hashStruct(ExchangeCredit)` of the record as created, residual excluded |
-| `debits` | Exchange → Token, per debit in id order | the debit leaf of [§5.7.2](#572-credits-in-debits-out) |
-| `sets` | Registry → Token, Custody, Exchange, Attest, Tally, Gov | `hashStruct(SignerSet)` (vault domain struct) |
-| `slashes` | Custody → Registry, Gov | `hashStruct(Slashed)` |
-| `statuses` | Registry → Custody, Attest, Tally | `hashStruct(RelayerStatus)` |
-| `flags.<source>` | Token, Custody, Attest, Tally → Registry; one channel per source | `hashStruct(RelayerFlag)` |
-| `conditionsDays` | Attest → Registry | `hashStruct(ConditionsDay)` |
-| `voteOutcomes` | Tally → Registry | `hashStruct(VoteOutcome)` |
-| `participation.<source>` | Token, Attest → Tally; one channel per source | `hashStruct(Participation)` |
-| `payouts` | Tally → Exchange | `hashStruct(Payout)` |
-| `decisions.<target>` | Gov → each of Token, Custody, Exchange, Registry, Attest, Tally; one source end per target, chaining the decisions whose kind names that target | `hashStruct(Decision)` |
+| Channel | Source → targets | Key text | `recordHash` |
+|---|---|---|---|
+| `mints` | Polygon deposits → Token; target end only | `depositId` | `hashStruct(Mint)` |
+| `burns` | Token → Custody | `withdrawalId` | `hashStruct(Burn)` of the request as created |
+| `credits` | Token → Exchange | `creditId` | `hashStruct(ExchangeCredit)` of the record as created, residual excluded |
+| `debits` | Exchange → Token, per debit | `debitId` | the debit leaf of [§5.7.2](#572-credits-in-debits-out) |
+| `sets` | Registry → Token, Custody, Exchange, Attest, Tally, Gov | `nonce` | `hashStruct(SignerSet)` (vault domain struct) |
+| `slashes` | Custody → Registry, Gov | `slashId` | `hashStruct(Slashed)` |
+| `statuses` | Registry → Custody, Attest, Tally | `nodeWallet:seq` | `hashStruct(RelayerStatus)` |
+| `flags.<source>` | Token, Custody, Attest, Tally → Registry; one channel per source | `source:nodeWallet:reason:seq` | `hashStruct(RelayerFlag)` |
+| `conditionsDays` | Attest → Registry | `day` | `hashStruct(ConditionsDay)` |
+| `voteOutcomes` | Tally → Registry | `relayerId:voteStart` | `hashStruct(VoteOutcome)` |
+| `participation.<source>` | Token, Attest → Tally; one channel per source | `epoch:source` | `hashStruct(Participation)` |
+| `payouts` | Tally → Exchange | `epoch:part` | `hashStruct(Payout)` |
+| `decisions.<target>` | Gov → each of Token, Custody, Exchange, Registry, Attest, Tally; one source end per target, adding the decisions whose kind names that target | `proposalId` | `hashStruct(Decision)` |
 
 `hashStruct` is the EIP-712 struct hash of the certificate the record is carried by (with `bytes32 bridge`),
 the same value the signers sign. `Genesis`, `BootstrapConditions`, `VaultView` and `Payees` have no channel:
@@ -2098,28 +2106,28 @@ they are one-off, signed by applicants, hourly views of Polygon, or read from th
 | Gov | `sets` t, `slashes` t, `decisions.token` s, `decisions.custody` s, `decisions.exchange` s, `decisions.registry` s, `decisions.attest` s, `decisions.tally` s |
 
 **Getter.** Every contract exposes `@Getter getChannels()`: a compact JSON list with one entry per channel end
-it holds, in table order, `[{"channel","role","counter","hash"}]`. `channel` is the fixed name of the table
+it holds, in table order, `[{"channel","role","counter","acc"}]`. `channel` is the fixed name of the table
 (`mints`, `burns`, `credits`, `debits`, `sets`, `slashes`, `statuses`, `flags.token`, `flags.custody`,
 `flags.attest`, `flags.tally`, `conditionsDays`, `voteOutcomes`, `participation.token`,
 `participation.attest`, `payouts`, `decisions.token`, `decisions.custody`, `decisions.exchange`,
 `decisions.registry`, `decisions.attest`, `decisions.tally`); `role` is `source` or `target`; `counter` is
-the last-emitted (source) or last-applied (target) `count`, a JSON number; `hash` is `0x` + 64 lowercase hex.
-Custody returns the same fields as `|`-separated text, one `channel|role|counter|hash` line per end, lines
-joined by `\n` ([§5.2](#52-rules-common-to-the-seven-contracts), N9). The hourly snapshot carries the same
-values as words ([§7.6](#76-state-digests)).
+`count` (records emitted at a source, records received at a target), a JSON number; `acc` is `0x` + 64
+lowercase hex, big-endian. Custody returns the same fields as `|`-separated text, one
+`channel|role|counter|acc` line per end, lines joined by `\n` ([§5.2](#52-rules-common-to-the-seven-contracts),
+N9). The hourly snapshot carries the same values as words ([§7.6](#76-state-digests)).
 
 **Alarm rule.** Relayers compare each source end with each of its target ends (for `mints`, the target with
-their own chain of the finalized deposits). An alarm is raised when the counters are equal and the hashes
-differ, or when the source's counter is ahead of a target's and the oldest record not yet applied is older than
-the relay SLA (relayer setting, 1 hour by default). Nothing is refused or paused because of it: the alarm and
-its evidence are published, and the operators look for the first record where the chains diverge (the
-relayer recomputes the source chain from its archive) and re-send from there.
+their own accumulator over the finalized deposits). An alarm is raised when the counters are equal and the
+accumulators differ (a missing record and an extra or altered one), or when the counters differ and the oldest
+record not yet received is older than the relay SLA (relayer setting, 1 hour by default). Nothing is refused or
+paused because of it: the alarm and its evidence are published. The relayer finds the records a target lacks
+by comparing the source's keys (its archive) with the target's `getCertDone`, and re-sends them; an extra or
+altered record is found by recomputing the source's terms from its archive.
 
-**Relayers' duty.** Besides relaying every change of a superseding channel, and the records of every channel,
-in source order, relayers put the
-channel words into their digest (through the snapshots), show each channel's alignment (source and target
-counters, lag, hash match, first id to re-send) in the operator console, and re-send the certificates a target
-is missing.
+**Relayers' duty.** Relayers relay every change of a superseding channel (not only the latest per subject),
+so that a withheld change shows; they put the channel words into their digest (through the snapshots), show
+each channel's alignment (source and target counters, lag, accumulator match, records to re-send) in the
+operator console, and re-send the certificates a target is missing. No order of submission is required.
 
 ---
 
@@ -2469,8 +2477,9 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
     within its caps (H2); the `Payout` credits of an epoch never exceed its pot, and a closed epoch pays
     nothing (M10).
 29. **Channels** (owner decision 2026-12-11, [§7.11](#711-channel-checksums)): in a settled bridge (no
-    certificate signed and not yet applied), every target end of a channel has the same `count` and `hash` as
-    its source end (for `mints`, as the chain of the finalized deposits). **Alarm only**: a breach is published
+    certificate signed and not yet applied), every target end of a channel has the same `count` and `acc` as
+    its source end (for `mints`, as the accumulator over the finalized deposits), that is, it received the same
+    set of records. **Alarm only**: a breach is published
     and investigated; no contract refuses anything and the watchdog does not pause because of it.
 
 ---
@@ -2551,7 +2560,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
 | Token shortfalls | ≤ 256, only after a bug; extinguished only by `voidShortfall` (two thirds, 7 days; C1, N3, P3) | code | — |
 | Claims (Exchange) | relayers deliver every claim untouched for 30 days, up to 16 per cycle, oldest first; a claim untouched for 180 days may be evicted to the CS dust when the table is full; the dust joins the next pot (N8, P4, R4) | code / relayer software | — |
-| Channel checksums | one counter and running hash per channel end; alarm when the hashes differ at equal counters, or when a target lags behind its source beyond the relay SLA (1 h by default); never a gate ([§7.11](#711-channel-checksums)) | code / relayer software | — |
+| Channel checksums | one counter and order-independent accumulator per channel end; alarm when the accumulators differ at equal counters, or when a target lags behind its source beyond the relay SLA (1 h by default); never a gate ([§7.11](#711-channel-checksums)) | code / relayer software | — |
 | `slashUnbound` grace | 7 days after Custody applied the set (N5) | code | — |
 | Risk-raising delay in the target | 7 days after the certificate arrives | code | — |
 | Applicant bond safety valve | released 180 days after binding with no membership | code | — |
@@ -3116,14 +3125,14 @@ taken by this plan" and "Cross-plan interfaces" sections of `docs/superpowers/pl
 | `inactiveSince` in Registry's relayer getter (relayer plan) | §5.8 |
 | Leftover `Allocation`; §3.3 numbering; references to the legacy README | §5.4, §7.10; §3.3 items 26–30; header, §5, §5.2, §15 |
 
-**Owner decision of 2026-12-11: per-channel chained checksums** (plan Decision 18, pre-flight N16; revision 9.4):
+**Owner decision of 2026-12-11: per-channel checksums** (plan Decision 18, pre-flight N16; revision 9.4):
 
 | Point | Where |
 |---|---|
-| A running `keccak256(hash ‖ recordHash)` with a counter at the source and at each target of every channel | §5.2, §7.11 (chain, window, strict and superseding channels, the channel table, the ends per contract) |
-| `getChannels()` in every contract (Custody as `\|` text) | §5.2, §7.11 |
+| A counter and an order-independent accumulator `acc = (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256` at the source and at each target of every channel; the target adds on first receipt, also a record it counts without applying (controller ruling, fix round 1, replacing the ordered chain of plan Decision 18) | §5.2, §7.11 (accumulator, first receipt per kind of channel, the channel table with key texts, the ends per contract) |
+| `getChannels()` in every contract, `{"channel","role","counter","acc"}` (Custody as `\|` text) | §5.2, §7.11 |
 | The channel words in each hourly snapshot; the digest over all seven contracts | §7.6 |
-| An alarm, never a gate; relayers relay every change of a superseding channel in source order | §5.2, §7.5, §7.11, I29 |
+| An alarm, never a gate; a reorder never alarms; relayers relay every change of a superseding channel and re-send what a target lacks | §5.2, §7.5, §7.11, I29 |
 | Cost: about 32 B of state per channel end, under 1 KB of code per contract | §5.11, §5.15 |
 
 ---

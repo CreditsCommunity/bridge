@@ -1,5 +1,5 @@
 //! module: Secp
-//! requires: Eip712 Enc Keccak
+//! requires: Enc
     /**
      * secp256k1 public key recovery (Ethereum ecrecover), pure Java; copied from
      * probes/executor/SigProbe.java. Low-s only: a high-s signature recovers nothing.
@@ -47,9 +47,9 @@
             BigInteger ax = q[0].multiply(z2).mod(P);
             BigInteger ay = q[1].multiply(z2).multiply(zInv).mod(P);
             byte[] pub = new byte[64];
-            Eip712.put32(pub, 0, ax);
-            Eip712.put32(pub, 32, ay);
-            byte[] h = Keccak.hash(pub);
+            Enc.put32(pub, 0, ax);
+            Enc.put32(pub, 32, ay);
+            byte[] h = Enc.hash(pub);
             return Enc.of(Arrays.copyOfRange(h, 12, 32));
         }
 

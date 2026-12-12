@@ -18,7 +18,7 @@ final class Sign {
 
     /** The private key of test member i (keccak of "member-" + i, reduced mod n). */
     static BigInteger key(int i) {
-        return new BigInteger(1, CsUsdcLib.Keccak.hash(("member-" + i).getBytes())).mod(N);
+        return new BigInteger(1, CsUsdcLib.Enc.hash(("member-" + i).getBytes())).mod(N);
     }
 
     static BigInteger[] add(BigInteger[] a, BigInteger[] b) {
@@ -67,7 +67,7 @@ final class Sign {
         byte[] pub = new byte[64];
         System.arraycopy(word(q[0]), 0, pub, 0, 32);
         System.arraycopy(word(q[1]), 0, pub, 32, 32);
-        byte[] h = CsUsdcLib.Keccak.hash(pub);
+        byte[] h = CsUsdcLib.Enc.hash(pub);
         byte[] a = new byte[20];
         System.arraycopy(h, 12, a, 0, 20);
         return CsUsdcLib.Enc.of(a);
@@ -77,7 +77,7 @@ final class Sign {
     static byte[] sign(BigInteger d, byte[] digest) {
         BigInteger e = new BigInteger(1, digest);
         for (int c = 0; ; c++) {
-            BigInteger k = new BigInteger(1, CsUsdcLib.Keccak.hash(word(d), digest, new byte[]{(byte) c})).mod(N);
+            BigInteger k = new BigInteger(1, CsUsdcLib.Enc.hash(word(d), digest, new byte[]{(byte) c})).mod(N);
             if (k.signum() == 0) {
                 continue;
             }

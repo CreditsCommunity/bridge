@@ -1,5 +1,5 @@
 //! module: Merkle
-//! requires: Eip712 Err Keccak
+//! requires: Enc Err
     /** Merkle trees of keccak(left ‖ right) over 32-byte leaves (Decision 13). */
     static final class Merkle {
         private Merkle() {
@@ -12,12 +12,12 @@
             }
             byte[][] level = new byte[leaves.size()][];
             for (int i = 0; i < level.length; i++) {
-                level[i] = Eip712.b32(leaves.get(i));
+                level[i] = Enc.b32(leaves.get(i));
             }
             while (level.length > 1) {
                 byte[][] up = new byte[(level.length + 1) / 2][];
                 for (int i = 0; i < up.length; i++) {
-                    up[i] = 2 * i + 1 < level.length ? Keccak.hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
+                    up[i] = 2 * i + 1 < level.length ? Enc.hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
                 }
                 level = up;
             }
@@ -40,7 +40,7 @@
                 if (s == null || s.length != 32) {
                     return false;
                 }
-                node = ((index >> d) & 1) == 0 ? Keccak.hash(node, s) : Keccak.hash(s, node);
+                node = ((index >> d) & 1) == 0 ? Enc.hash(node, s) : Enc.hash(s, node);
             }
             return Arrays.equals(node, root);
         }

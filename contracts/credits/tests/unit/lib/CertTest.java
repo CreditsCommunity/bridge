@@ -26,7 +26,7 @@ final class CertTest {
     }
 
     static byte[] kec(String ascii) {
-        return CsUsdcLib.Keccak.hash(CryptoTest.ascii(ascii));
+        return CsUsdcLib.Enc.hash(CryptoTest.ascii(ascii));
     }
 
     static Map<String, Object> certs() {
@@ -207,7 +207,7 @@ final class CertTest {
             byte[] s = CsUsdcLib.Cert.hashStruct(p);
             Check.eq(v.get("structHash"), hx(s));
             byte[] digest = CsUsdcLib.Cert.digest(CHAIN, p);
-            Check.eq(hx(CsUsdcLib.Eip712.digest(CsUsdcLib.Cert.domain(CHAIN), s)), hx(digest));
+            Check.eq(hx(CsUsdcLib.Enc.digest(CsUsdcLib.Cert.domain(CHAIN), s)), hx(digest));
             Check.eq(v.get("digest"), hx(digest));
             Check.eq(v.get("key"), CsUsdcLib.Cert.key(p));
             long mask = CsUsdcLib.Cert.signers(digest, sigsOf(v), m, 0L);
@@ -343,9 +343,9 @@ final class CertTest {
         CsUsdcLib.Cert pt = CsUsdcLib.Cert.parse("BootstrapConditions", (String) v.get("fields"), (String) v.get("payload"), bridge());
         Check.isTrue(counted(CsUsdcLib.Cert.digest(CHAIN, pt), sigs, m) <= 0, "other type");
         // the vault's domain is not the certificate's
-        byte[] vault = CsUsdcLib.Eip712.domainVault(CHAIN, "0x000000000000000000000000000000000005a017");
-        Check.isTrue(counted(CsUsdcLib.Eip712.digest(vault, CsUsdcLib.Cert.hashStruct(p)), sigs, m) <= 0, "vault domain");
-        Check.isTrue(!Arrays.equals(CsUsdcLib.Cert.domain(CHAIN), CsUsdcLib.Eip712.domainBind(CHAIN)), "not the Bind domain");
+        byte[] vault = CsUsdcLib.Enc.domainVault(CHAIN, "0x000000000000000000000000000000000005a017");
+        Check.isTrue(counted(CsUsdcLib.Enc.digest(vault, CsUsdcLib.Cert.hashStruct(p)), sigs, m) <= 0, "vault domain");
+        Check.isTrue(!Arrays.equals(CsUsdcLib.Cert.domain(CHAIN), CsUsdcLib.Enc.domainBind(CHAIN)), "not the Bind domain");
         // SignerSet is the vault's message: no certificate-domain digest
         CsUsdcLib.Cert set = CsUsdcLib.Cert.parse("SignerSet", "1|1", MembersTest.set(0, 3), bridge());
         Check.throwsPrefix("state", () -> CsUsdcLib.Cert.digest(CHAIN, set));

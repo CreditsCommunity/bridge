@@ -1,5 +1,5 @@
 //! module: Chan
-//! requires: Enc Err Keccak
+//! requires: Enc Err
     /**
      * One channel end (plan Decision 18, spec §7.11): a count and an order-independent accumulator acc =
      * (acc + uint256(keccak256(channelId ‖ keccak256(key text) ‖ recordHash))) mod 2^256, channelId =
@@ -9,13 +9,14 @@
      */
     static final class Chan implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-        static final int SOURCE = 0, TARGET = 1;
+        static final int SOURCE = 0;
+        static final int TARGET = 1;
         final byte[] id;
         long count;
         final byte[] acc = new byte[32];
 
         Chan(String name) {
-            id = Keccak.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            id = Enc.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
 
         /** Adds one record: its key text (Decision 7) and its 32-byte recordHash (`state` otherwise). */
@@ -23,7 +24,7 @@
             if (recordHash.length != 32) {
                 throw Err.err("state", "record hash");
             }
-            byte[] t = Keccak.hash(id, Keccak.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
+            byte[] t = Enc.hash(id, Enc.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
             int c = 0;
             for (int i = 31; i >= 0; i--) {
                 c += (acc[i] & 0xff) + (t[i] & 0xff);

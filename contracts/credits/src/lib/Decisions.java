@@ -1,5 +1,5 @@
 //! module: Decisions
-//! requires: Budget Cert Eip712 Err
+//! requires: Budget Cert Enc Err
     /**
      * Gov's decisions in a target (§5.4 "Delays and caps in the target", plan Task 7, N4, N6, L4). A
      * Decision certificate carries `key|value`, bound by keyHash and valueHash. Per (kind, key) only a
@@ -16,8 +16,11 @@
      */
     static final class Decisions implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-        static final int RISK_LOWER = 0, RISK_RAISE = 1, RISK_NOW = 2;
-        static final int K_BLOCK = 9, K_CONFLICT = 11;
+        static final int RISK_LOWER = 0;
+        static final int RISK_RAISE = 1;
+        static final int RISK_NOW = 2;
+        static final int K_BLOCK = 9;
+        static final int K_CONFLICT = 11;
         static final long DELAY_MS = 7L * 86_400_000L;
         static final int MAX_PENDING = 16;
         /** A decision key: Gov's proposal key text, at most 80 characters (§5.9.3). */
@@ -96,8 +99,8 @@
             }
             String key = payload.substring(0, bar);
             String value = payload.substring(bar + 1);
-            if (key.length() > MAX_KEY || value.length() > MAX_VALUE || !java.util.Arrays.equals(d.b32(3), Eip712.text(key))
-                    || !java.util.Arrays.equals(d.b32(4), Eip712.text(value))) {
+            if (key.length() > MAX_KEY || value.length() > MAX_VALUE || !java.util.Arrays.equals(d.b32(3), Enc.text(key))
+                    || !java.util.Arrays.equals(d.b32(4), Enc.text(value))) {
                 throw Cert.bad();
             }
             int kind = d.u8(1);

@@ -48,7 +48,7 @@ final class AssembleTest {
     static void testLibAggregateHasEveryModule() throws Exception {
         TreeSet<String> expected = modulesIn("lib");
         expected.addAll(modulesIn("shared"));
-        Check.isTrue(expected.contains("Err") && expected.contains("Keccak"), "src/lib modules found: " + expected);
+        Check.isTrue(expected.contains("Err") && expected.contains("Enc"), "src/lib modules found: " + expected);
 
         Map<String, Object> manifest = TestJson.obj(TestJson.parse(read(ROOT.resolve("manifest.json"))));
         Map<String, Object> lib = TestJson.obj(TestJson.obj(manifest.get("contracts")).get("CsUsdcLib"));

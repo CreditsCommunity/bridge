@@ -1,5 +1,5 @@
 //! module: Cert
-//! requires: Eip712 Enc Err Keccak Secp
+//! requires: Enc Err Secp
     /**
      * Certificates (spec §5.4; plan Decisions 6 and 7, Tasks 6 and 6b). The statics hold the 17 type
      * strings of the catalogue (a contract with a manifest "types" list carries only its own, plus
@@ -31,10 +31,23 @@
             "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)", // type:Payout
             "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
         };
-        static final int C_SIGNER_SET = 0, C_GENESIS = 1, C_VAULT_VIEW = 2, C_MINT = 3, C_BURN = 4,
-                C_EXCHANGE_CREDIT = 5, C_EXCHANGE_DEBITS = 6, C_SLASHED = 7, C_RELAYER_FLAG = 8,
-                C_RELAYER_STATUS = 9, C_CONDITIONS_DAY = 10, C_VOTE_OUTCOME = 11, C_BOOTSTRAP_CONDITIONS = 12,
-                C_PARTICIPATION = 13, C_PAYEES = 14, C_PAYOUT = 15, C_DECISION = 16;
+        static final int C_SIGNER_SET = 0;
+        static final int C_GENESIS = 1;
+        static final int C_VAULT_VIEW = 2;
+        static final int C_MINT = 3;
+        static final int C_BURN = 4;
+        static final int C_EXCHANGE_CREDIT = 5;
+        static final int C_EXCHANGE_DEBITS = 6;
+        static final int C_SLASHED = 7;
+        static final int C_RELAYER_FLAG = 8;
+        static final int C_RELAYER_STATUS = 9;
+        static final int C_CONDITIONS_DAY = 10;
+        static final int C_VOTE_OUTCOME = 11;
+        static final int C_BOOTSTRAP_CONDITIONS = 12;
+        static final int C_PARTICIPATION = 13;
+        static final int C_PAYEES = 14;
+        static final int C_PAYOUT = 15;
+        static final int C_DECISION = 16;
         static final String NAME = "CreditsUsdcBridgeCert";
         static final int MAX_PAYLOAD = 4096;
         /** SignerSet payload: 64 entries signer(42):nodeWallet(<=44):evmWallet(42), comma-joined. */
@@ -200,7 +213,7 @@
             Cert p = new Cert(t, f, payload, bridge32);
             if (t == C_SIGNER_SET) {
                 p.members = Members.parse(payload);
-            } else if (ph != null ? !Arrays.equals(ph, Eip712.text(payload))
+            } else if (ph != null ? !Arrays.equals(ph, Enc.text(payload))
                     : t != C_GENESIS && t != C_DECISION && !payload.isEmpty()) {
                 throw bad();
             }
@@ -214,32 +227,32 @@
             }
             String[] d = decls(p.type);
             byte[][] w = new byte[d.length + 2][];
-            w[0] = Eip712.text(type(p.type));
-            w[1] = Eip712.b32(p.bridge);
+            w[0] = Enc.text(type(p.type));
+            w[1] = Enc.b32(p.bridge);
             for (int i = 0; i < d.length; i++) {
                 String kind = d[i].substring(0, d[i].indexOf(' '));
                 w[i + 2] = kind.equals("bytes32") ? p.b32(i)
-                        : kind.equals("address") ? Eip712.addr(Enc.bytes(p.f[i], 20, "mismatch"))
-                        : kind.equals("bool") ? Eip712.bool(p.bool(i)) : Eip712.u64(p.u64(i));
+                        : kind.equals("address") ? Enc.addr(Enc.bytes(p.f[i], 20, "mismatch"))
+                        : kind.equals("bool") ? Enc.bool(p.bool(i)) : Enc.u64(p.u64(i));
             }
-            return Keccak.hash(w);
+            return Enc.hash(w);
         }
 
         /** The domain separator: EIP712Domain(string name,string version,uint256 chainId), no verifyingContract. */
         static byte[] domain(long chainId) {
-            return Keccak.hash(Eip712.text(Eip712.DOMAIN_BIND_TYPE), Eip712.text(NAME), Eip712.text(Eip712.VERSION),
-                    Eip712.u64(chainId));
+            return Enc.hash(Enc.text(Enc.DOMAIN_BIND_TYPE), Enc.text(NAME), Enc.text(Enc.VERSION),
+                    Enc.u64(chainId));
         }
 
         /**
          * The digest the signers of p signed, in the certificate domain. SignerSet is the vault's message
-         * (vault domain, from the genesis): `state` here; its copy digests it with Eip712.domainVault.
+         * (vault domain, from the genesis): `state` here; its copy digests it with Enc.domainVault.
          */
         static byte[] digest(long chainId, Cert p) {
             if (p.type == C_SIGNER_SET) {
                 throw Err.err("state", "SignerSet is in the vault domain");
             }
-            return Eip712.digest(domain(chainId), hashStruct(p));
+            return Enc.digest(domain(chainId), hashStruct(p));
         }
 
         /** The key of Decision 7: wallets base58, integers decimal. */
@@ -364,7 +377,7 @@
 
         /** hashStruct(SignerSet) of this set with nonce and freezeFounders, foundersToAdd empty. */
         byte[] hashStruct(long nonce, boolean freeze) {
-            return Eip712.hashSignerSet(nonce, signers, nodes, evms, new String[0], freeze);
+            return Enc.hashSignerSet(nonce, signers, nodes, evms, new String[0], freeze);
         }
 
         int indexOfSigner(String signer) {

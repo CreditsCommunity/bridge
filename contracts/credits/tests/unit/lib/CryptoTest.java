@@ -27,30 +27,30 @@ final class CryptoTest {
         byte[] c = new byte[a.length + b.length];
         System.arraycopy(a, 0, c, 0, a.length);
         System.arraycopy(b, 0, c, a.length, b.length);
-        return CsUsdcLib.Keccak.hash(c);
+        return CsUsdcLib.Enc.hash(c);
     }
 
     static byte[] leaf(int i) {
-        return CsUsdcLib.Keccak.hash(new byte[]{(byte) i});
+        return CsUsdcLib.Enc.hash(new byte[]{(byte) i});
     }
 
     // ---- Keccak ---------------------------------------------------------------------------------
 
     static void testKeccakEmpty() {
-        Check.eq("0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470", hx(CsUsdcLib.Keccak.hash(new byte[0])));
+        Check.eq("0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470", hx(CsUsdcLib.Enc.hash(new byte[0])));
     }
 
     static void testKeccakAbc() {
-        Check.eq("0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45", hx(CsUsdcLib.Keccak.hash(ascii("abc"))));
+        Check.eq("0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45", hx(CsUsdcLib.Enc.hash(ascii("abc"))));
     }
 
     static void testKeccakRateBoundaries() {
         // 135, 136 and 137 bytes straddle the padding block (rate 136)
         for (int n : new int[]{135, 136, 137, 272}) {
             byte[] a = new byte[n];
-            Check.eq(32, CsUsdcLib.Keccak.hash(a).length);
+            Check.eq(32, CsUsdcLib.Enc.hash(a).length);
         }
-        Check.isTrue(!Arrays.equals(CsUsdcLib.Keccak.hash(new byte[135]), CsUsdcLib.Keccak.hash(new byte[136])));
+        Check.isTrue(!Arrays.equals(CsUsdcLib.Enc.hash(new byte[135]), CsUsdcLib.Enc.hash(new byte[136])));
     }
 
     static byte[] counting(int n) {
@@ -65,9 +65,9 @@ final class CryptoTest {
         // bytes 0, 1, ..., n-1: one block with the pad, a full block plus a pad block, and one byte over;
         // expected values from an independent Keccak-256 (Python, checked against hashlib.sha3_256 with
         // the SHA-3 pad and against the empty and "abc" vectors with Ethereum's pad)
-        Check.eq("0xcbdfd9dee5faad3818d6b06f95a219fd290b0e1706f6a82e5a595b9ce9faca62", hx(CsUsdcLib.Keccak.hash(counting(135))));
-        Check.eq("0x7ce759f1ab7f9ce437719970c26b0a66ff11fe3e38e17df89cf5d29c7d7f807e", hx(CsUsdcLib.Keccak.hash(counting(136))));
-        Check.eq("0xac73d4fae68b8453f764007c1a20ce95994187861f0c3227a3a8e99a73a3b1db", hx(CsUsdcLib.Keccak.hash(counting(137))));
+        Check.eq("0xcbdfd9dee5faad3818d6b06f95a219fd290b0e1706f6a82e5a595b9ce9faca62", hx(CsUsdcLib.Enc.hash(counting(135))));
+        Check.eq("0x7ce759f1ab7f9ce437719970c26b0a66ff11fe3e38e17df89cf5d29c7d7f807e", hx(CsUsdcLib.Enc.hash(counting(136))));
+        Check.eq("0xac73d4fae68b8453f764007c1a20ce95994187861f0c3227a3a8e99a73a3b1db", hx(CsUsdcLib.Enc.hash(counting(137))));
     }
 
     // ---- secp256k1 --------------------------------------------------------------------------------
@@ -81,7 +81,7 @@ final class CryptoTest {
             + "8c42b1af6f1efc720447dcb15834af88ee179e409e0c85412da5dc3722be28ad1b";
 
     static void testRecoverKnownVector() {
-        byte[] digest = CsUsdcLib.Keccak.hash(ascii("bridge"));
+        byte[] digest = CsUsdcLib.Enc.hash(ascii("bridge"));
         Check.eq("0x0683d1c283a672fc58eb7940a0dba83ea98b96966a9ca1b030dec2c60cea4d1e", hx(digest));
         Check.eq("0x2c7536e3605d9c16a7a3d7b1898e529396a65c23", CsUsdcLib.Secp.recoverAddress(digest, h(BRIDGE_SIG)));
         // v must be 27 or 28, like the vault (OpenZeppelin tryRecover, ecrecover): 0/1 recover nothing
@@ -97,7 +97,7 @@ final class CryptoTest {
     }
 
     static void testHighSRejected() {
-        byte[] digest = CsUsdcLib.Keccak.hash(ascii("bridge"));
+        byte[] digest = CsUsdcLib.Enc.hash(ascii("bridge"));
         Check.eq("", CsUsdcLib.Secp.recoverAddress(digest, h(BRIDGE_SIG_HIGH_S)));
         byte[] badV = h(BRIDGE_SIG);
         badV[64] = 29;
@@ -136,7 +136,7 @@ final class CryptoTest {
     static void testMerkleVerify1024() {
         List<byte[]> l = new ArrayList<>();
         for (int i = 0; i < 1024; i++) {
-            l.add(CsUsdcLib.Keccak.hash(new byte[]{(byte) (i >> 8), (byte) i}));
+            l.add(CsUsdcLib.Enc.hash(new byte[]{(byte) (i >> 8), (byte) i}));
         }
         byte[] root = CsUsdcLib.Merkle.root(l);
         int index = 777;
@@ -181,19 +181,19 @@ final class CryptoTest {
         Map<String, Object> f = TestJson.vectors("eip712.json");
         Map<String, Object> d = TestJson.obj(f.get("domain"));
         Check.eq("80002", d.get("chainId"));
-        Check.eq(d.get("separator"), hx(CsUsdcLib.Eip712.domainVault(80002L, (String) d.get("verifyingContract"))));
+        Check.eq(d.get("separator"), hx(CsUsdcLib.Enc.domainVault(80002L, (String) d.get("verifyingContract"))));
     }
 
     static void checkSignerSet(Map<String, Object> f, String name) {
         Map<String, Object> v = TestJson.vector(f, name);
         Map<String, Object> m = TestJson.obj(v.get("message"));
-        byte[] s = CsUsdcLib.Eip712.hashSignerSet(Long.parseUnsignedLong((String) m.get("nonce")),
+        byte[] s = CsUsdcLib.Enc.hashSignerSet(Long.parseUnsignedLong((String) m.get("nonce")),
                 TestJson.strings(m.get("signers")), bytes32s(m.get("nodeWallets")), TestJson.strings(m.get("evmWallets")),
                 TestJson.strings(m.get("foundersToAdd")), "true".equals(m.get("freezeFounders")));
         Check.eq(v.get("structHash"), hx(s));
         Map<String, Object> d = TestJson.obj(f.get("domain"));
-        byte[] dom = CsUsdcLib.Eip712.domainVault(80002L, (String) d.get("verifyingContract"));
-        Check.eq(v.get("digest"), hx(CsUsdcLib.Eip712.digest(dom, s)));
+        byte[] dom = CsUsdcLib.Enc.domainVault(80002L, (String) d.get("verifyingContract"));
+        Check.eq(v.get("digest"), hx(CsUsdcLib.Enc.digest(dom, s)));
     }
 
     static void testSignerSetVector() {
@@ -220,7 +220,7 @@ final class CryptoTest {
     static void testClaimVectors() {
         Map<String, Object> f = TestJson.vectors("eip712.json");
         Map<String, Object> d = TestJson.obj(f.get("domain"));
-        byte[] dom = CsUsdcLib.Eip712.domainVault(80002L, (String) d.get("verifyingContract"));
+        byte[] dom = CsUsdcLib.Enc.domainVault(80002L, (String) d.get("verifyingContract"));
         int claims = 0;
         for (Object o : TestJson.list(f.get("vectors"))) {
             Map<String, Object> v = TestJson.obj(o);
@@ -233,7 +233,7 @@ final class CryptoTest {
                 continue;
             }
             Check.eq(v.get("structHash"), hx(s));
-            byte[] digest = CsUsdcLib.Eip712.digest(dom, s);
+            byte[] digest = CsUsdcLib.Enc.digest(dom, s);
             Check.eq(v.get("digest"), hx(digest));
             for (Object so : TestJson.list(v.get("signatures"))) {
                 Map<String, Object> sg = TestJson.obj(so);
@@ -265,6 +265,6 @@ final class CryptoTest {
         Check.eq("CreditsUsdcBridgeBind", d.get("name"));
         Check.eq("80002", d.get("chainId"));
         Check.isTrue(!d.containsKey("verifyingContract"), "three-field domain");
-        Check.eq(d.get("separator"), hx(CsUsdcLib.Eip712.domainBind(80002L)));
+        Check.eq(d.get("separator"), hx(CsUsdcLib.Enc.domainBind(80002L)));
     }
 }

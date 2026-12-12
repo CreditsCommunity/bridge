@@ -35,7 +35,7 @@ public class CsUsdcProbe extends SmartContract {
     /** keccak256("abc") as 0x + 64 hex: the lib modules run on the executor. */
     @Getter
     public String getKeccakAbc() {
-        return Enc.of(Keccak.hash("abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+        return Enc.of(Enc.hash("abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
     }
 
     /**
@@ -52,7 +52,7 @@ public class CsUsdcProbe extends SmartContract {
         snap.take(now, new long[] {records.size()}, new Chan[] {chan});
         for (long k = 0; k < n; k++) {
             long i = records.size() + 1;
-            byte[] h = Keccak.hash(java.nio.ByteBuffer.allocate(8).putLong(i).array());
+            byte[] h = Enc.hash(java.nio.ByteBuffer.allocate(8).putLong(i).array());
             records.add(h);
             if (window.first(i)) {
                 chan.add(Long.toString(i), h);

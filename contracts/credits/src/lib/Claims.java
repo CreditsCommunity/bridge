@@ -1,5 +1,5 @@
 //! module: Claims
-//! requires: Amt Eip712 Enc Err Keccak
+//! requires: Amt Enc Err
     /**
      * hashStruct(Claim) of the vault (§6.2), for the withdrawal records and proofs of Custody (Task 6b
      * L2: split from Eip712 so that the other contracts do not carry it).
@@ -7,7 +7,8 @@
     static final class Claims {
         static final String CLAIM_TYPE =
                 "Claim(uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallback)";
-        static final int KIND_EVM = 0, KIND_MIGRATION = 1;
+        static final int KIND_EVM = 0;
+        static final int KIND_MIGRATION = 1;
 
         private Claims() {
         }
@@ -18,7 +19,7 @@
                 throw Err.err("amount", "not a uint256");
             }
             byte[] w = new byte[32];
-            Eip712.put32(w, 0, v);
+            Enc.put32(w, 0, v);
             return w;
         }
 
@@ -36,7 +37,7 @@
             if (kind != KIND_EVM && kind != KIND_MIGRATION) {
                 throw Err.err("amount", "bad claim kind");
             }
-            byte[] toW = Eip712.addr(Enc.evm20(to));
+            byte[] toW = Enc.addr(Enc.evm20(to));
             byte[] amountW = uint(units);
             byte[] credW = new byte[32];
             byte[] fbW = new byte[32];
@@ -45,8 +46,8 @@
                     throw Err.err("address", "bad creditsTo");
                 }
                 credW = creditsTo32.clone();
-                fbW = Eip712.addr(Enc.evm20(fallback));
+                fbW = Enc.addr(Enc.evm20(fallback));
             }
-            return Keccak.hash(Eip712.text(CLAIM_TYPE), Eip712.u64(id), Eip712.u64(kind), toW, amountW, credW, fbW);
+            return Enc.hash(Enc.text(CLAIM_TYPE), Enc.u64(id), Enc.u64(kind), toW, amountW, credW, fbW);
         }
     }

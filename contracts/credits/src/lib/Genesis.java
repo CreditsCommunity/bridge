@@ -1,5 +1,5 @@
 //! module: Genesis
-//! requires: Cert Eip712 Enc Err
+//! requires: Cert Enc Err
     /**
      * What a contract keeps of the applied Genesis (§5.14 step 6): the seven keys, the vault, the hash
      * of set 0, the vault's initial cap and daily cap and the conservative price (10^-6 units), t0, the
@@ -98,7 +98,7 @@
             String vs = payload.substring(bar + 1);
             String[] versions = vs.split(",", -1);
             boolean ok = versions.length <= MAX_VERSIONS
-                    && java.util.Arrays.equals(p.b32(12), Eip712.text(vs));
+                    && java.util.Arrays.equals(p.b32(12), Enc.text(vs));
             for (int i = 0; ok && i < versions.length; i++) {
                 int len = versions[i].length();
                 ok = len > 0 && len <= MAX_VERSION_LENGTH && (i == 0 || versions[i].compareTo(versions[i - 1]) > 0);

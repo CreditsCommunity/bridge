@@ -10,7 +10,10 @@
      */
     static final class Core implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-        static final int ST_UNLINKED = 0, ST_BOOTSTRAP = 1, ST_AWAITING = 2, ST_NORMAL = 3;
+        static final int ST_UNLINKED = 0;
+        static final int ST_BOOTSTRAP = 1;
+        static final int ST_AWAITING = 2;
+        static final int ST_NORMAL = 3;
         static final int MAX_LAZY = 50;
         static final int MAX_REFRESH = 16;
         long lastTime;

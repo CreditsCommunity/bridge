@@ -13,7 +13,7 @@ final class CopyTest {
     /** The vault domain of eip712.json (Polygon Amoy, the vectors' vault). */
     static byte[] vaultDomain() {
         Map<String, Object> d = TestJson.obj(TestJson.vectors("eip712.json").get("domain"));
-        return CsUsdcLib.Eip712.domainVault(Long.parseLong((String) d.get("chainId")), (String) d.get("verifyingContract"));
+        return CsUsdcLib.Enc.domainVault(Long.parseLong((String) d.get("chainId")), (String) d.get("verifyingContract"));
     }
 
     /** The relayed SignerSet: fields nonce|freezeFounders, payload the members. */
@@ -23,7 +23,7 @@ final class CopyTest {
 
     /** The vault's digest of a relayed SignerSet. */
     static byte[] digest(byte[] dom, CsUsdcLib.Cert c) {
-        return CsUsdcLib.Eip712.digest(dom, c.members.hashStruct(c.u64(0), c.bool(1)));
+        return CsUsdcLib.Enc.digest(dom, c.members.hashStruct(c.u64(0), c.bool(1)));
     }
 
     /** A copy holding test members from..from+n-1 (MembersTest.set) as set 0. */
@@ -146,7 +146,7 @@ final class CopyTest {
         Check.eq(3, c.t());
 
         // a set signed in another vault domain is not this vault's
-        byte[] other2 = CsUsdcLib.Eip712.domainVault(80002L, "0x00000000000000000000000000000000000000ff");
+        byte[] other2 = CsUsdcLib.Enc.domainVault(80002L, "0x00000000000000000000000000000000000000ff");
         CsUsdcLib.Cert s3 = set(3, true, members(0, 1, 2));
         Check.throwsPrefix("signature", () -> c.applySignerSet(80002L, dom, s3, s3.payload,
                 CertTest.signSorted(digest(other2, s3), 0, 1, 2, 3), 500L));
@@ -190,7 +190,7 @@ final class CopyTest {
         long slashed = 1L << c.members().indexOfSigner(Sign.address(Sign.key(0)));
         CsUsdcLib.Cert s1 = set(1, true, members(0, 1, 2));        // still lists the slashed key, as the vault may
         // for another certificate the slashed key does not count: exactly T signers is not enough
-        byte[] other = CsUsdcLib.Keccak.hash(new byte[]{1});
+        byte[] other = CsUsdcLib.Enc.hash(new byte[]{1});
         String sigs = CertTest.signSorted(other, 0, 1);
         Check.throwsPrefix("signature", () -> CsUsdcLib.Cert.need(CsUsdcLib.Cert.signers(other, sigs, c.members(), slashed), c.t()));
         // for the SignerSet the vault accepted with exactly T signers, one of them slashed, the copy applies it

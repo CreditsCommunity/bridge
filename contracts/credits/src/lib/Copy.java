@@ -1,5 +1,5 @@
 //! module: Copy
-//! requires: Cert Eip712 Err
+//! requires: Cert Enc Err
     /**
      * A contract's copy of the signer set (§5.3, plan Task 7): set 0 from the genesis, then every
      * SignerSet the vault accepts, in nonce order. The copy counts only its own members (Lag): a
@@ -74,7 +74,7 @@
             if (!setFields.payload.equals(payload)) {
                 throw Cert.bad();
             }
-            byte[] digest = Eip712.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
+            byte[] digest = Enc.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
             Cert.need(Cert.signers(digest, sigs, m, 0L), t());
             members = setFields.members;
             nonce = next;

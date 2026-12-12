@@ -13,7 +13,7 @@ final class ChanTest {
     }
 
     static byte[] rec(int i) {
-        return CsUsdcLib.Keccak.hash(new byte[] {(byte) i});
+        return CsUsdcLib.Enc.hash(new byte[] {(byte) i});
     }
 
     static CsUsdcLib.Chan end(String name, int... recs) {
@@ -109,9 +109,9 @@ final class ChanTest {
         // big-endian: a single term is the keccak itself
         CsUsdcLib.Chan one = new CsUsdcLib.Chan("burns");
         one.add("1", rec(1));
-        byte[] id = CsUsdcLib.Keccak.hash("burns".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        byte[] key = CsUsdcLib.Keccak.hash("1".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        Check.eq(CsUsdcLib.Enc.of(CsUsdcLib.Keccak.hash(id, key, rec(1))), acc(one));
+        byte[] id = CsUsdcLib.Enc.hash("burns".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        byte[] key = CsUsdcLib.Enc.hash("1".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Check.eq(CsUsdcLib.Enc.of(CsUsdcLib.Enc.hash(id, key, rec(1))), acc(one));
     }
 
     static void testRecordHashIs32Bytes() {

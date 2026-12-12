@@ -36,7 +36,7 @@ public class CsUsdcProbe extends SmartContract {
     /** keccak256("abc") as 0x + 64 hex: the lib modules run on the executor. */
     @Getter
     public String getKeccakAbc() {
-        return Enc.of(Keccak.hash("abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+        return Enc.of(Enc.hash("abc".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
     }
 
     /**
@@ -53,7 +53,7 @@ public class CsUsdcProbe extends SmartContract {
         snap.take(now, new long[] {records.size()}, new Chan[] {chan});
         for (long k = 0; k < n; k++) {
             long i = records.size() + 1;
-            byte[] h = Keccak.hash(java.nio.ByteBuffer.allocate(8).putLong(i).array());
+            byte[] h = Enc.hash(java.nio.ByteBuffer.allocate(8).putLong(i).array());
             records.add(h);
             if (window.first(i)) {
                 chan.add(Long.toString(i), h);
@@ -117,6 +117,12 @@ public class CsUsdcProbe extends SmartContract {
      * Encodings and address checks (§4.2, Decision 10; Task 6b L4 merges the former Hex, Base58 and
      * Addr): lowercase hex with 0x, base58 (Bitcoin alphabet) of Credits keys, Credits addresses as
      * base58 of 32 bytes, Polygon addresses as lowercase 0x + 40 hex, not zero.
+     *
+     * Also the EIP-712 core (§4.1, §6.2: the domains, the digest, words, the vault's SignerSet; the Claim
+     * struct is in Claims, hashBind and hashLeave in shared/Bind; every uint is a big-endian 32-byte word,
+     * ids, nonces, deadlines and chain ids given as long are unsigned 64-bit, so -1 encodes 2^64-1,
+     * Decision 29) and Keccak-256 (Ethereum's, padding 0x01, pure Java; from probes/executor/SigProbe.java).
+     * One class since Task 8b lever 2: the former Eip712 and Keccak (Decision 19).
      */
     static final class Enc {
         private static final String DIGITS = "0123456789abcdef";
@@ -134,11 +140,10 @@ public class CsUsdcProbe extends SmartContract {
             }
             return new String(c);
         }
-    }
 
-//! module: Keccak
-    /** Keccak-256 (Ethereum's, padding 0x01), pure Java; copied from probes/executor/SigProbe.java. */
-    static final class Keccak {
+        // ---- EIP-712 (the former Eip712) ----
+        // ---- Keccak-256 (the former Keccak) ----
+
         private static final long[] RC = {
             0x0000000000000001L, 0x0000000000008082L, 0x800000000000808aL, 0x8000000080008000L,
             0x000000000000808bL, 0x0000000080000001L, 0x8000000080008081L, 0x8000000000008009L,
@@ -148,9 +153,6 @@ public class CsUsdcProbe extends SmartContract {
             0x8000000080008081L, 0x8000000000008080L, 0x0000000080000001L, 0x8000000080008008L};
         private static final int[] ROT = {0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8,
             18, 2, 61, 56, 14};
-
-        private Keccak() {
-        }
 
         static byte[] hash(byte[] in) {
             int rate = 136;
@@ -221,7 +223,7 @@ public class CsUsdcProbe extends SmartContract {
     }
 
 //! module: Chan
-//! requires: Enc Err Keccak
+//! requires: Enc Err
     /**
      * One channel end (plan Decision 18, spec §7.11): a count and an order-independent accumulator acc =
      * (acc + uint256(keccak256(channelId ‖ keccak256(key text) ‖ recordHash))) mod 2^256, channelId =
@@ -231,13 +233,14 @@ public class CsUsdcProbe extends SmartContract {
      */
     static final class Chan implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-        static final int SOURCE = 0, TARGET = 1;
+        static final int SOURCE = 0;
+        static final int TARGET = 1;
         final byte[] id;
         long count;
         final byte[] acc = new byte[32];
 
         Chan(String name) {
-            id = Keccak.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            id = Enc.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
 
         /** Adds one record: its key text (Decision 7) and its 32-byte recordHash (`state` otherwise). */
@@ -245,7 +248,7 @@ public class CsUsdcProbe extends SmartContract {
             if (recordHash.length != 32) {
                 throw Err.err("state", "record hash");
             }
-            byte[] t = Keccak.hash(id, Keccak.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
+            byte[] t = Enc.hash(id, Enc.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
             int c = 0;
             for (int i = 31; i >= 0; i--) {
                 c += (acc[i] & 0xff) + (t[i] & 0xff);

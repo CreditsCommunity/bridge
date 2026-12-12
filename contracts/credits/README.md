@@ -78,7 +78,7 @@ the CI `size` job lists it without gating it. There are two:
 
 - `CsUsdcLib` (`src/lib/LibOuter.java`): the aggregate of every `lib` and `shared` module, for the unit
   tests. It declares all four bridge constants and is not a `SmartContract`.
-- `CsUsdcProbe` (`src/lib/ProbeOuter.java`): a small deployable `SmartContract` (`Err`, `Enc`, `Keccak`)
+- `CsUsdcProbe` (`src/lib/ProbeOuter.java`): a small deployable `SmartContract` (`Err`, `Enc`, `Chan`)
   for the harness and for Task 3's size probe on the private network. Its constant `PROBE_PAD` sizes the
   nested class `Pad`, which `build.py` writes in place of the line `    //@PROBE_PAD`: `PROBE_PAD`
   characters of distinct string constants, 1,000 per constant (about 1.03 B of byte code per character).
@@ -112,8 +112,7 @@ Roots, and the conservative rules (when in doubt, keep):
   `serialVersionUID`, every member.
 
 Granularity: a method goes with all its overloads, a field declaration with all its names (`static final int A = 1,
-B = 2;` stays whole while either is used: declare one constant per statement where size matters, e.g. Gate's
-`M_*`, about 0.6 KB in the Bonds probe). A member is cut only when it fills whole lines; the comment lines just
+B = 2;` stays whole while either is used). The modules therefore declare one constant per statement (lever 2). A member is cut only when it fills whole lines; the comment lines just
 above it go with it, a `//!` header or a `//@` marker never does. A module whose classes are all cut keeps its
 `//! module:` header lines, so the file still shows every listed module.
 
@@ -143,6 +142,23 @@ against ProGuard 7.7.0 shrink-only, the study's upper bound of lever 1):
 | `ExpRec` (Custody, records and proofs) | 63,441 | 54,029 | 54,587 | 8,854 | 94 % |
 | `ExpBonds` (Bonds, everything else) | 93,116 | 85,201 | 87,195 | 5,921 | 75 % |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 14,387 | — | 10,586 | 3,801 | — |
+
+**Lever 2** (Task 8b Step 7, feature-neutral, Decision 19): `Eip712` and `Keccak` merged into `Enc` (one static
+class, same methods; callers write `Enc.hash`, `Enc.digest`, ...), and every multi-name constant declaration split
+into one constant per statement. Pruned byte code, same scratch builds:
+
+| Build | Lever 1 only | Lever 1 + 2 | Change | ProGuard shrink-only (before lever 2) |
+|---|---:|---:|---:|---:|
+| `ExpBase` (base probe) | 37,324 | 35,571 | −1,753 | 36,459 |
+| `CsUsdcCustody` (Task 9 WIP) | 102,870 | 100,860 | −2,010 | 100,808 |
+| `ExpRec` (Custody, records and proofs) | 54,587 | 52,766 | −1,821 | 54,029 |
+| `ExpBonds` (Bonds, everything else) | 87,195 | 85,382 | −1,813 | 85,201 |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`) | 10,586 | 10,277 | −309 | — |
+
+The split of the constants alone gives −259 B on `ExpBonds`; the rest is the merge (two class files fewer: their
+headers, constant pools and `InnerClasses` entries). The other merges the study listed (`Cert` + `Members` + `Done` +
+`Seqs`, `Chan` + `SeqWin` + `Snap`) join classes that are stored in state with different fields: a merged class
+would carry every field in every stored instance, so they are not done.
 
 The rest of ProGuard's saving is what source pruning cannot or must not take: fields of `Serializable` classes
 and the classes they name (kept by design), multi-name declarations, and class-file overhead (constant-pool and
@@ -212,6 +228,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 8 fix 1 | 14,669 | 8 | 15,690 (15,768 / 15,690) |
 | `CsUsdcLib` (test, not pruned) | 8b | 60,887 | 29 | 62,810 (62,888 / 62,810) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b | 10,868 | 8 | 11,889 (11,967 / 11,889) |
+| `CsUsdcLib` (test, not pruned) | 8b lever 2 | 59,249 | 27 | 61,110 (61,188 / 61,110) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b lever 2 | 10,559 | 7 | 11,547 (11,625 / 11,547) |
 
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
@@ -255,18 +273,19 @@ every set-0 member's bond (Task 10). A null hook throws `state`.
 
 Each contract lists only the lib modules it uses (the assembler refuses a missing `requires`; `forbid` keeps `Json`
 out of Custody) and, with `"types"`, only the certificate type strings it accepts or emits (L3: the others become
-`null` at their index, `Cert.C_*` unchanged; `SignerSet` and `Genesis` are always kept). The intended lists, for
+`null` at their index, `Cert.C_*` unchanged; `SignerSet` and `Genesis` are always kept). Since Task 8b's lever 2, `Keccak` and
+`Eip712` are part of `Enc`. The intended lists, for
 the contract tasks to write into `manifest.json` (shared modules of Tasks 7-8 come on top):
 
 | Contract | lib modules | `"types"` (targets, then the types it emits as records) |
 |---|---|---|
-| Token | `Err Amt Enc Recs Keccak Secp Eip712 Json Merkle Cert` | `VaultView Mint ExchangeDebits Decision`; `Burn ExchangeCredit RelayerFlag Participation` |
-| Custody | `Err Amt Enc Recs Keccak Secp Eip712 Claims Merkle Cert` (forbid `Json`) | `VaultView Burn RelayerStatus Decision`; `Slashed RelayerFlag` |
-| Exchange | `Err Amt Enc Recs Keccak Secp Eip712 Json Merkle Cert` | `ExchangeCredit Payout Decision` |
-| Registry | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `Slashed RelayerFlag ConditionsDay VoteOutcome BootstrapConditions Decision`; `RelayerStatus` |
-| Attest | `Err Enc Keccak Secp Eip712 Json Cert` | `RelayerStatus Decision`; `ConditionsDay RelayerFlag Participation` |
-| Tally | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `RelayerStatus Participation Payees Decision`; `VoteOutcome RelayerFlag Payout` |
-| Gov | `Err Amt Enc Keccak Secp Eip712 Json Cert` | `Slashed`; `Decision` |
+| Token | `Err Amt Enc Recs Secp Json Merkle Cert` | `VaultView Mint ExchangeDebits Decision`; `Burn ExchangeCredit RelayerFlag Participation` |
+| Custody | `Err Amt Enc Recs Secp Claims Merkle Cert` (forbid `Json`) | `VaultView Burn RelayerStatus Decision`; `Slashed RelayerFlag` |
+| Exchange | `Err Amt Enc Recs Secp Json Merkle Cert` | `ExchangeCredit Payout Decision` |
+| Registry | `Err Amt Enc Secp Json Cert` | `Slashed RelayerFlag ConditionsDay VoteOutcome BootstrapConditions Decision`; `RelayerStatus` |
+| Attest | `Err Enc Secp Json Cert` | `RelayerStatus Decision`; `ConditionsDay RelayerFlag Participation` |
+| Tally | `Err Amt Enc Secp Json Cert` | `RelayerStatus Participation Payees Decision`; `VoteOutcome RelayerFlag Payout` |
+| Gov | `Err Amt Enc Secp Json Cert` | `Slashed`; `Decision` |
 
 `Recs` and `Amt` are listed only where the contract's own records or amounts need them; a port that still pulls
 them elsewhere (the legacy code uses `Recs` widely) should be rewritten rather than the module added.

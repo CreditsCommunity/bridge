@@ -119,6 +119,12 @@ final class CsUsdcLib {
      * Encodings and address checks (§4.2, Decision 10; Task 6b L4 merges the former Hex, Base58 and
      * Addr): lowercase hex with 0x, base58 (Bitcoin alphabet) of Credits keys, Credits addresses as
      * base58 of 32 bytes, Polygon addresses as lowercase 0x + 40 hex, not zero.
+     *
+     * Also the EIP-712 core (§4.1, §6.2: the domains, the digest, words, the vault's SignerSet; the Claim
+     * struct is in Claims, hashBind and hashLeave in shared/Bind; every uint is a big-endian 32-byte word,
+     * ids, nonces, deadlines and chain ids given as long are unsigned 64-bit, so -1 encodes 2^64-1,
+     * Decision 29) and Keccak-256 (Ethereum's, padding 0x01, pure Java; from probes/executor/SigProbe.java).
+     * One class since Task 8b lever 2: the former Eip712 and Keccak (Decision 19).
      */
     static final class Enc {
         private static final String DIGITS = "0123456789abcdef";
@@ -250,6 +256,189 @@ final class CsUsdcLib {
             byte[] k = decode(s);
             return k != null && k.length == 32 && encode(k).equals(s) ? k : null;
         }
+
+        // ---- EIP-712 (the former Eip712) ----
+
+        static final String DOMAIN_VAULT_TYPE =
+                "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+        static final String DOMAIN_BIND_TYPE = "EIP712Domain(string name,string version,uint256 chainId)";
+        static final String VAULT_NAME = "CreditsUsdcVault";
+        static final String BIND_NAME = "CreditsUsdcBridgeBind";
+        static final String VERSION = "1";
+        static final String SIGNER_SET_TYPE = "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,"
+                + "address[] evmWallets,address[] foundersToAdd,bool freezeFounders)";
+
+        /** keccak of an ASCII string (type strings, names, versions, relay payloads). */
+        static byte[] text(String s) {
+            byte[] b = new byte[s.length()];
+            for (int i = 0; i < b.length; i++) {
+                b[i] = (byte) s.charAt(i);
+            }
+            return Enc.hash(b);
+        }
+
+        /** v as an unsigned 64-bit big-endian word. */
+        static byte[] u64(long v) {
+            byte[] w = new byte[32];
+            for (int i = 0; i < 8; i++) {
+                w[31 - i] = (byte) (v >>> (8 * i));
+            }
+            return w;
+        }
+
+        /** Writes the low 32 bytes of a non-negative v big-endian at out[off..off+32). */
+        static void put32(byte[] out, int off, BigInteger v) {
+            byte[] b = v.toByteArray();                 // may carry a leading sign byte 0
+            int n = Math.min(b.length, 32);
+            System.arraycopy(b, b.length - n, out, off + 32 - n, n);
+        }
+
+        /** 20 bytes left-padded to a word. */
+        static byte[] addr(byte[] a20) {
+            byte[] w = new byte[32];
+            System.arraycopy(a20, 0, w, 12, 20);
+            return w;
+        }
+
+        static byte[] bool(boolean b) {
+            byte[] w = new byte[32];
+            w[31] = (byte) (b ? 1 : 0);
+            return w;
+        }
+
+        /** A 32-byte value (bytes32); anything else throws "address". */
+        static byte[] b32(byte[] b) {
+            if (b == null || b.length != 32) {
+                throw Err.err("address", "not 32 bytes");
+            }
+            return b.clone();
+        }
+
+        /** keccak(concat(pad32(address_i))) of an address[] (EIP-712 arrays). */
+        static byte[] addrArray(String[] a) {
+            byte[][] w = new byte[a.length][];
+            for (int i = 0; i < a.length; i++) {
+                w[i] = addr(Enc.evm20(a[i]));
+            }
+            return Enc.hash(w);
+        }
+
+        static byte[] bytes32Array(byte[][] a) {
+            byte[][] w = new byte[a.length][];
+            for (int i = 0; i < a.length; i++) {
+                w[i] = b32(a[i]);
+            }
+            return Enc.hash(w);
+        }
+
+        /** The vault's domain separator (§6.2). */
+        static byte[] domainVault(long chainId, String vault) {
+            return Enc.hash(text(DOMAIN_VAULT_TYPE), text(VAULT_NAME), text(VERSION), u64(chainId),
+                    addr(Enc.evm20(vault)));
+        }
+
+        /** The Bind/Leave domain separator (§4.1): no verifyingContract. */
+        static byte[] domainBind(long chainId) {
+            return Enc.hash(text(DOMAIN_BIND_TYPE), text(BIND_NAME), text(VERSION), u64(chainId));
+        }
+
+        /** keccak(0x19 0x01 ‖ domain ‖ struct). */
+        static byte[] digest(byte[] domain, byte[] struct) {
+            return Enc.hash(new byte[]{0x19, 0x01}, b32(domain), b32(struct));
+        }
+
+        /** hashStruct(SignerSet) (§6.2); arrays as keccak(concat(pad32(e_i))). */
+        static byte[] hashSignerSet(long nonce, String[] signers, byte[][] nodeWallets, String[] evmWallets,
+                                    String[] foundersToAdd, boolean freeze) {
+            return Enc.hash(text(SIGNER_SET_TYPE), u64(nonce), addrArray(signers), bytes32Array(nodeWallets),
+                    addrArray(evmWallets), addrArray(foundersToAdd), bool(freeze));
+        }
+
+        // ---- Keccak-256 (the former Keccak) ----
+
+        private static final long[] RC = {
+            0x0000000000000001L, 0x0000000000008082L, 0x800000000000808aL, 0x8000000080008000L,
+            0x000000000000808bL, 0x0000000080000001L, 0x8000000080008081L, 0x8000000000008009L,
+            0x000000000000008aL, 0x0000000000000088L, 0x0000000080008009L, 0x000000008000000aL,
+            0x000000008000808bL, 0x800000000000008bL, 0x8000000000008089L, 0x8000000000008003L,
+            0x8000000000008002L, 0x8000000000000080L, 0x000000000000800aL, 0x800000008000000aL,
+            0x8000000080008081L, 0x8000000000008080L, 0x0000000080000001L, 0x8000000080008008L};
+        private static final int[] ROT = {0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8,
+            18, 2, 61, 56, 14};
+
+        static byte[] hash(byte[] in) {
+            int rate = 136;
+            int padded = (in.length / rate + 1) * rate;
+            byte[] m = new byte[padded];
+            System.arraycopy(in, 0, m, 0, in.length);
+            m[in.length] ^= 0x01;
+            m[padded - 1] ^= (byte) 0x80;
+            long[] a = new long[25];
+            for (int off = 0; off < padded; off += rate) {
+                for (int i = 0; i < rate / 8; i++) {
+                    long v = 0;
+                    for (int j = 0; j < 8; j++) {
+                        v |= (m[off + 8 * i + j] & 0xffL) << (8 * j);
+                    }
+                    a[i] ^= v;
+                }
+                f(a);
+            }
+            byte[] out = new byte[32];
+            for (int i = 0; i < 32; i++) {
+                out[i] = (byte) (a[i / 8] >>> (8 * (i % 8)));
+            }
+            return out;
+        }
+
+        /** a ‖ b. */
+        static byte[] concat(byte[] a, byte[] b) {
+            byte[] out = Arrays.copyOf(a, a.length + b.length);
+            System.arraycopy(b, 0, out, a.length, b.length);
+            return out;
+        }
+
+        /** keccak of the concatenation of the parts. */
+        static byte[] hash(byte[]... parts) {
+            int n = 0;
+            for (byte[] p : parts) {
+                n += p.length;
+            }
+            byte[] all = new byte[n];
+            int off = 0;
+            for (byte[] p : parts) {
+                System.arraycopy(p, 0, all, off, p.length);
+                off += p.length;
+            }
+            return hash(all);
+        }
+
+        private static void f(long[] a) {
+            long[] c = new long[5];
+            long[] b = new long[25];
+            for (int round = 0; round < 24; round++) {
+                for (int x = 0; x < 5; x++) {
+                    c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+                }
+                for (int x = 0; x < 5; x++) {
+                    long d = c[(x + 4) % 5] ^ Long.rotateLeft(c[(x + 1) % 5], 1);
+                    for (int y = 0; y < 25; y += 5) {
+                        a[y + x] ^= d;
+                    }
+                }
+                for (int x = 0; x < 5; x++) {
+                    for (int y = 0; y < 5; y++) {
+                        b[y + 5 * ((2 * x + 3 * y) % 5)] = Long.rotateLeft(a[x + 5 * y], ROT[x + 5 * y]);
+                    }
+                }
+                for (int x = 0; x < 5; x++) {
+                    for (int y = 0; y < 25; y += 5) {
+                        a[y + x] = b[y + x] ^ (~b[y + (x + 1) % 5] & b[y + (x + 2) % 5]);
+                    }
+                }
+                a[0] ^= RC[round];
+            }
+        }
     }
 
 //! module: Recs
@@ -377,99 +566,8 @@ final class CsUsdcLib {
         }
     }
 
-//! module: Keccak
-    /** Keccak-256 (Ethereum's, padding 0x01), pure Java; copied from probes/executor/SigProbe.java. */
-    static final class Keccak {
-        private static final long[] RC = {
-            0x0000000000000001L, 0x0000000000008082L, 0x800000000000808aL, 0x8000000080008000L,
-            0x000000000000808bL, 0x0000000080000001L, 0x8000000080008081L, 0x8000000000008009L,
-            0x000000000000008aL, 0x0000000000000088L, 0x0000000080008009L, 0x000000008000000aL,
-            0x000000008000808bL, 0x800000000000008bL, 0x8000000000008089L, 0x8000000000008003L,
-            0x8000000000008002L, 0x8000000000000080L, 0x000000000000800aL, 0x800000008000000aL,
-            0x8000000080008081L, 0x8000000000008080L, 0x0000000080000001L, 0x8000000080008008L};
-        private static final int[] ROT = {0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8,
-            18, 2, 61, 56, 14};
-
-        private Keccak() {
-        }
-
-        static byte[] hash(byte[] in) {
-            int rate = 136;
-            int padded = (in.length / rate + 1) * rate;
-            byte[] m = new byte[padded];
-            System.arraycopy(in, 0, m, 0, in.length);
-            m[in.length] ^= 0x01;
-            m[padded - 1] ^= (byte) 0x80;
-            long[] a = new long[25];
-            for (int off = 0; off < padded; off += rate) {
-                for (int i = 0; i < rate / 8; i++) {
-                    long v = 0;
-                    for (int j = 0; j < 8; j++) {
-                        v |= (m[off + 8 * i + j] & 0xffL) << (8 * j);
-                    }
-                    a[i] ^= v;
-                }
-                f(a);
-            }
-            byte[] out = new byte[32];
-            for (int i = 0; i < 32; i++) {
-                out[i] = (byte) (a[i / 8] >>> (8 * (i % 8)));
-            }
-            return out;
-        }
-
-        /** a ‖ b. */
-        static byte[] concat(byte[] a, byte[] b) {
-            byte[] out = Arrays.copyOf(a, a.length + b.length);
-            System.arraycopy(b, 0, out, a.length, b.length);
-            return out;
-        }
-
-        /** keccak of the concatenation of the parts. */
-        static byte[] hash(byte[]... parts) {
-            int n = 0;
-            for (byte[] p : parts) {
-                n += p.length;
-            }
-            byte[] all = new byte[n];
-            int off = 0;
-            for (byte[] p : parts) {
-                System.arraycopy(p, 0, all, off, p.length);
-                off += p.length;
-            }
-            return hash(all);
-        }
-
-        private static void f(long[] a) {
-            long[] c = new long[5];
-            long[] b = new long[25];
-            for (int round = 0; round < 24; round++) {
-                for (int x = 0; x < 5; x++) {
-                    c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-                }
-                for (int x = 0; x < 5; x++) {
-                    long d = c[(x + 4) % 5] ^ Long.rotateLeft(c[(x + 1) % 5], 1);
-                    for (int y = 0; y < 25; y += 5) {
-                        a[y + x] ^= d;
-                    }
-                }
-                for (int x = 0; x < 5; x++) {
-                    for (int y = 0; y < 5; y++) {
-                        b[y + 5 * ((2 * x + 3 * y) % 5)] = Long.rotateLeft(a[x + 5 * y], ROT[x + 5 * y]);
-                    }
-                }
-                for (int x = 0; x < 5; x++) {
-                    for (int y = 0; y < 25; y += 5) {
-                        a[y + x] = b[y + x] ^ (~b[y + (x + 1) % 5] & b[y + (x + 2) % 5]);
-                    }
-                }
-                a[0] ^= RC[round];
-            }
-        }
-    }
-
 //! module: Secp
-//! requires: Eip712 Enc Keccak
+//! requires: Enc
     /**
      * secp256k1 public key recovery (Ethereum ecrecover), pure Java; copied from
      * probes/executor/SigProbe.java. Low-s only: a high-s signature recovers nothing.
@@ -517,9 +615,9 @@ final class CsUsdcLib {
             BigInteger ax = q[0].multiply(z2).mod(P);
             BigInteger ay = q[1].multiply(z2).multiply(zInv).mod(P);
             byte[] pub = new byte[64];
-            Eip712.put32(pub, 0, ax);
-            Eip712.put32(pub, 32, ay);
-            byte[] h = Keccak.hash(pub);
+            Enc.put32(pub, 0, ax);
+            Enc.put32(pub, 32, ay);
+            byte[] h = Enc.hash(pub);
             return Enc.of(Arrays.copyOfRange(h, 12, 32));
         }
 
@@ -590,116 +688,8 @@ final class CsUsdcLib {
         }
     }
 
-//! module: Eip712
-//! requires: Enc Err Keccak
-    /**
-     * EIP-712 core (§4.1, §6.2): the domains, the digest, words, and the vault's SignerSet. The Claim
-     * struct is in Claims (Custody only, Task 6b L2); hashBind and hashLeave are in shared/Bind
-     * (Task 9). Every uint is a big-endian 32-byte word; ids, nonces, deadlines and chain ids given
-     * as long are unsigned 64-bit, so -1 encodes 2^64-1 (Decision 29).
-     */
-    static final class Eip712 {
-        static final String DOMAIN_VAULT_TYPE =
-                "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
-        static final String DOMAIN_BIND_TYPE = "EIP712Domain(string name,string version,uint256 chainId)";
-        static final String VAULT_NAME = "CreditsUsdcVault";
-        static final String BIND_NAME = "CreditsUsdcBridgeBind";
-        static final String VERSION = "1";
-        static final String SIGNER_SET_TYPE = "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,"
-                + "address[] evmWallets,address[] foundersToAdd,bool freezeFounders)";
-
-        private Eip712() {
-        }
-
-        /** keccak of an ASCII string (type strings, names, versions, relay payloads). */
-        static byte[] text(String s) {
-            byte[] b = new byte[s.length()];
-            for (int i = 0; i < b.length; i++) {
-                b[i] = (byte) s.charAt(i);
-            }
-            return Keccak.hash(b);
-        }
-
-        /** v as an unsigned 64-bit big-endian word. */
-        static byte[] u64(long v) {
-            byte[] w = new byte[32];
-            for (int i = 0; i < 8; i++) {
-                w[31 - i] = (byte) (v >>> (8 * i));
-            }
-            return w;
-        }
-
-        /** Writes the low 32 bytes of a non-negative v big-endian at out[off..off+32). */
-        static void put32(byte[] out, int off, BigInteger v) {
-            byte[] b = v.toByteArray();                 // may carry a leading sign byte 0
-            int n = Math.min(b.length, 32);
-            System.arraycopy(b, b.length - n, out, off + 32 - n, n);
-        }
-
-        /** 20 bytes left-padded to a word. */
-        static byte[] addr(byte[] a20) {
-            byte[] w = new byte[32];
-            System.arraycopy(a20, 0, w, 12, 20);
-            return w;
-        }
-
-        static byte[] bool(boolean b) {
-            byte[] w = new byte[32];
-            w[31] = (byte) (b ? 1 : 0);
-            return w;
-        }
-
-        /** A 32-byte value (bytes32); anything else throws "address". */
-        static byte[] b32(byte[] b) {
-            if (b == null || b.length != 32) {
-                throw Err.err("address", "not 32 bytes");
-            }
-            return b.clone();
-        }
-
-        /** keccak(concat(pad32(address_i))) of an address[] (EIP-712 arrays). */
-        static byte[] addrArray(String[] a) {
-            byte[][] w = new byte[a.length][];
-            for (int i = 0; i < a.length; i++) {
-                w[i] = addr(Enc.evm20(a[i]));
-            }
-            return Keccak.hash(w);
-        }
-
-        static byte[] bytes32Array(byte[][] a) {
-            byte[][] w = new byte[a.length][];
-            for (int i = 0; i < a.length; i++) {
-                w[i] = b32(a[i]);
-            }
-            return Keccak.hash(w);
-        }
-
-        /** The vault's domain separator (§6.2). */
-        static byte[] domainVault(long chainId, String vault) {
-            return Keccak.hash(text(DOMAIN_VAULT_TYPE), text(VAULT_NAME), text(VERSION), u64(chainId),
-                    addr(Enc.evm20(vault)));
-        }
-
-        /** The Bind/Leave domain separator (§4.1): no verifyingContract. */
-        static byte[] domainBind(long chainId) {
-            return Keccak.hash(text(DOMAIN_BIND_TYPE), text(BIND_NAME), text(VERSION), u64(chainId));
-        }
-
-        /** keccak(0x19 0x01 ‖ domain ‖ struct). */
-        static byte[] digest(byte[] domain, byte[] struct) {
-            return Keccak.hash(new byte[]{0x19, 0x01}, b32(domain), b32(struct));
-        }
-
-        /** hashStruct(SignerSet) (§6.2); arrays as keccak(concat(pad32(e_i))). */
-        static byte[] hashSignerSet(long nonce, String[] signers, byte[][] nodeWallets, String[] evmWallets,
-                                    String[] foundersToAdd, boolean freeze) {
-            return Keccak.hash(text(SIGNER_SET_TYPE), u64(nonce), addrArray(signers), bytes32Array(nodeWallets),
-                    addrArray(evmWallets), addrArray(foundersToAdd), bool(freeze));
-        }
-    }
-
 //! module: Claims
-//! requires: Amt Eip712 Enc Err Keccak
+//! requires: Amt Enc Err
     /**
      * hashStruct(Claim) of the vault (§6.2), for the withdrawal records and proofs of Custody (Task 6b
      * L2: split from Eip712 so that the other contracts do not carry it).
@@ -707,7 +697,8 @@ final class CsUsdcLib {
     static final class Claims {
         static final String CLAIM_TYPE =
                 "Claim(uint64 withdrawalId,uint8 kind,address to,uint256 amount,bytes32 creditsTo,address fallback)";
-        static final int KIND_EVM = 0, KIND_MIGRATION = 1;
+        static final int KIND_EVM = 0;
+        static final int KIND_MIGRATION = 1;
 
         private Claims() {
         }
@@ -718,7 +709,7 @@ final class CsUsdcLib {
                 throw Err.err("amount", "not a uint256");
             }
             byte[] w = new byte[32];
-            Eip712.put32(w, 0, v);
+            Enc.put32(w, 0, v);
             return w;
         }
 
@@ -736,7 +727,7 @@ final class CsUsdcLib {
             if (kind != KIND_EVM && kind != KIND_MIGRATION) {
                 throw Err.err("amount", "bad claim kind");
             }
-            byte[] toW = Eip712.addr(Enc.evm20(to));
+            byte[] toW = Enc.addr(Enc.evm20(to));
             byte[] amountW = uint(units);
             byte[] credW = new byte[32];
             byte[] fbW = new byte[32];
@@ -745,9 +736,9 @@ final class CsUsdcLib {
                     throw Err.err("address", "bad creditsTo");
                 }
                 credW = creditsTo32.clone();
-                fbW = Eip712.addr(Enc.evm20(fallback));
+                fbW = Enc.addr(Enc.evm20(fallback));
             }
-            return Keccak.hash(Eip712.text(CLAIM_TYPE), Eip712.u64(id), Eip712.u64(kind), toW, amountW, credW, fbW);
+            return Enc.hash(Enc.text(CLAIM_TYPE), Enc.u64(id), Enc.u64(kind), toW, amountW, credW, fbW);
         }
     }
 
@@ -841,7 +832,7 @@ final class CsUsdcLib {
     }
 
 //! module: Merkle
-//! requires: Eip712 Err Keccak
+//! requires: Enc Err
     /** Merkle trees of keccak(left ‖ right) over 32-byte leaves (Decision 13). */
     static final class Merkle {
         private Merkle() {
@@ -854,12 +845,12 @@ final class CsUsdcLib {
             }
             byte[][] level = new byte[leaves.size()][];
             for (int i = 0; i < level.length; i++) {
-                level[i] = Eip712.b32(leaves.get(i));
+                level[i] = Enc.b32(leaves.get(i));
             }
             while (level.length > 1) {
                 byte[][] up = new byte[(level.length + 1) / 2][];
                 for (int i = 0; i < up.length; i++) {
-                    up[i] = 2 * i + 1 < level.length ? Keccak.hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
+                    up[i] = 2 * i + 1 < level.length ? Enc.hash(level[2 * i], level[2 * i + 1]) : level[2 * i];
                 }
                 level = up;
             }
@@ -882,14 +873,14 @@ final class CsUsdcLib {
                 if (s == null || s.length != 32) {
                     return false;
                 }
-                node = ((index >> d) & 1) == 0 ? Keccak.hash(node, s) : Keccak.hash(s, node);
+                node = ((index >> d) & 1) == 0 ? Enc.hash(node, s) : Enc.hash(s, node);
             }
             return Arrays.equals(node, root);
         }
     }
 
 //! module: Cert
-//! requires: Eip712 Enc Err Keccak Secp
+//! requires: Enc Err Secp
     /**
      * Certificates (spec §5.4; plan Decisions 6 and 7, Tasks 6 and 6b). The statics hold the 17 type
      * strings of the catalogue (a contract with a manifest "types" list carries only its own, plus
@@ -921,10 +912,23 @@ final class CsUsdcLib {
             "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)", // type:Payout
             "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
         };
-        static final int C_SIGNER_SET = 0, C_GENESIS = 1, C_VAULT_VIEW = 2, C_MINT = 3, C_BURN = 4,
-                C_EXCHANGE_CREDIT = 5, C_EXCHANGE_DEBITS = 6, C_SLASHED = 7, C_RELAYER_FLAG = 8,
-                C_RELAYER_STATUS = 9, C_CONDITIONS_DAY = 10, C_VOTE_OUTCOME = 11, C_BOOTSTRAP_CONDITIONS = 12,
-                C_PARTICIPATION = 13, C_PAYEES = 14, C_PAYOUT = 15, C_DECISION = 16;
+        static final int C_SIGNER_SET = 0;
+        static final int C_GENESIS = 1;
+        static final int C_VAULT_VIEW = 2;
+        static final int C_MINT = 3;
+        static final int C_BURN = 4;
+        static final int C_EXCHANGE_CREDIT = 5;
+        static final int C_EXCHANGE_DEBITS = 6;
+        static final int C_SLASHED = 7;
+        static final int C_RELAYER_FLAG = 8;
+        static final int C_RELAYER_STATUS = 9;
+        static final int C_CONDITIONS_DAY = 10;
+        static final int C_VOTE_OUTCOME = 11;
+        static final int C_BOOTSTRAP_CONDITIONS = 12;
+        static final int C_PARTICIPATION = 13;
+        static final int C_PAYEES = 14;
+        static final int C_PAYOUT = 15;
+        static final int C_DECISION = 16;
         static final String NAME = "CreditsUsdcBridgeCert";
         static final int MAX_PAYLOAD = 4096;
         /** SignerSet payload: 64 entries signer(42):nodeWallet(<=44):evmWallet(42), comma-joined. */
@@ -1090,7 +1094,7 @@ final class CsUsdcLib {
             Cert p = new Cert(t, f, payload, bridge32);
             if (t == C_SIGNER_SET) {
                 p.members = Members.parse(payload);
-            } else if (ph != null ? !Arrays.equals(ph, Eip712.text(payload))
+            } else if (ph != null ? !Arrays.equals(ph, Enc.text(payload))
                     : t != C_GENESIS && t != C_DECISION && !payload.isEmpty()) {
                 throw bad();
             }
@@ -1104,32 +1108,32 @@ final class CsUsdcLib {
             }
             String[] d = decls(p.type);
             byte[][] w = new byte[d.length + 2][];
-            w[0] = Eip712.text(type(p.type));
-            w[1] = Eip712.b32(p.bridge);
+            w[0] = Enc.text(type(p.type));
+            w[1] = Enc.b32(p.bridge);
             for (int i = 0; i < d.length; i++) {
                 String kind = d[i].substring(0, d[i].indexOf(' '));
                 w[i + 2] = kind.equals("bytes32") ? p.b32(i)
-                        : kind.equals("address") ? Eip712.addr(Enc.bytes(p.f[i], 20, "mismatch"))
-                        : kind.equals("bool") ? Eip712.bool(p.bool(i)) : Eip712.u64(p.u64(i));
+                        : kind.equals("address") ? Enc.addr(Enc.bytes(p.f[i], 20, "mismatch"))
+                        : kind.equals("bool") ? Enc.bool(p.bool(i)) : Enc.u64(p.u64(i));
             }
-            return Keccak.hash(w);
+            return Enc.hash(w);
         }
 
         /** The domain separator: EIP712Domain(string name,string version,uint256 chainId), no verifyingContract. */
         static byte[] domain(long chainId) {
-            return Keccak.hash(Eip712.text(Eip712.DOMAIN_BIND_TYPE), Eip712.text(NAME), Eip712.text(Eip712.VERSION),
-                    Eip712.u64(chainId));
+            return Enc.hash(Enc.text(Enc.DOMAIN_BIND_TYPE), Enc.text(NAME), Enc.text(Enc.VERSION),
+                    Enc.u64(chainId));
         }
 
         /**
          * The digest the signers of p signed, in the certificate domain. SignerSet is the vault's message
-         * (vault domain, from the genesis): `state` here; its copy digests it with Eip712.domainVault.
+         * (vault domain, from the genesis): `state` here; its copy digests it with Enc.domainVault.
          */
         static byte[] digest(long chainId, Cert p) {
             if (p.type == C_SIGNER_SET) {
                 throw Err.err("state", "SignerSet is in the vault domain");
             }
-            return Eip712.digest(domain(chainId), hashStruct(p));
+            return Enc.digest(domain(chainId), hashStruct(p));
         }
 
         /** The key of Decision 7: wallets base58, integers decimal. */
@@ -1254,7 +1258,7 @@ final class CsUsdcLib {
 
         /** hashStruct(SignerSet) of this set with nonce and freezeFounders, foundersToAdd empty. */
         byte[] hashStruct(long nonce, boolean freeze) {
-            return Eip712.hashSignerSet(nonce, signers, nodes, evms, new String[0], freeze);
+            return Enc.hashSignerSet(nonce, signers, nodes, evms, new String[0], freeze);
         }
 
         int indexOfSigner(String signer) {
@@ -1380,7 +1384,7 @@ final class CsUsdcLib {
     }
 
 //! module: Copy
-//! requires: Cert Eip712 Err
+//! requires: Cert Enc Err
     /**
      * A contract's copy of the signer set (§5.3, plan Task 7): set 0 from the genesis, then every
      * SignerSet the vault accepts, in nonce order. The copy counts only its own members (Lag): a
@@ -1455,7 +1459,7 @@ final class CsUsdcLib {
             if (!setFields.payload.equals(payload)) {
                 throw Cert.bad();
             }
-            byte[] digest = Eip712.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
+            byte[] digest = Enc.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
             Cert.need(Cert.signers(digest, sigs, m, 0L), t());
             members = setFields.members;
             nonce = next;
@@ -1470,7 +1474,7 @@ final class CsUsdcLib {
     }
 
 //! module: Genesis
-//! requires: Cert Eip712 Enc Err
+//! requires: Cert Enc Err
     /**
      * What a contract keeps of the applied Genesis (§5.14 step 6): the seven keys, the vault, the hash
      * of set 0, the vault's initial cap and daily cap and the conservative price (10^-6 units), t0, the
@@ -1569,7 +1573,7 @@ final class CsUsdcLib {
             String vs = payload.substring(bar + 1);
             String[] versions = vs.split(",", -1);
             boolean ok = versions.length <= MAX_VERSIONS
-                    && java.util.Arrays.equals(p.b32(12), Eip712.text(vs));
+                    && java.util.Arrays.equals(p.b32(12), Enc.text(vs));
             for (int i = 0; ok && i < versions.length; i++) {
                 int len = versions[i].length();
                 ok = len > 0 && len <= MAX_VERSION_LENGTH && (i == 0 || versions[i].compareTo(versions[i - 1]) > 0);
@@ -1606,7 +1610,7 @@ final class CsUsdcLib {
     }
 
 //! module: Decisions
-//! requires: Budget Cert Eip712 Err
+//! requires: Budget Cert Enc Err
     /**
      * Gov's decisions in a target (§5.4 "Delays and caps in the target", plan Task 7, N4, N6, L4). A
      * Decision certificate carries `key|value`, bound by keyHash and valueHash. Per (kind, key) only a
@@ -1623,8 +1627,11 @@ final class CsUsdcLib {
      */
     static final class Decisions implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-        static final int RISK_LOWER = 0, RISK_RAISE = 1, RISK_NOW = 2;
-        static final int K_BLOCK = 9, K_CONFLICT = 11;
+        static final int RISK_LOWER = 0;
+        static final int RISK_RAISE = 1;
+        static final int RISK_NOW = 2;
+        static final int K_BLOCK = 9;
+        static final int K_CONFLICT = 11;
         static final long DELAY_MS = 7L * 86_400_000L;
         static final int MAX_PENDING = 16;
         /** A decision key: Gov's proposal key text, at most 80 characters (§5.9.3). */
@@ -1703,8 +1710,8 @@ final class CsUsdcLib {
             }
             String key = payload.substring(0, bar);
             String value = payload.substring(bar + 1);
-            if (key.length() > MAX_KEY || value.length() > MAX_VALUE || !java.util.Arrays.equals(d.b32(3), Eip712.text(key))
-                    || !java.util.Arrays.equals(d.b32(4), Eip712.text(value))) {
+            if (key.length() > MAX_KEY || value.length() > MAX_VALUE || !java.util.Arrays.equals(d.b32(3), Enc.text(key))
+                    || !java.util.Arrays.equals(d.b32(4), Enc.text(value))) {
                 throw Cert.bad();
             }
             int kind = d.u8(1);
@@ -1772,7 +1779,7 @@ final class CsUsdcLib {
     }
 
 //! module: Chan
-//! requires: Enc Err Keccak
+//! requires: Enc Err
     /**
      * One channel end (plan Decision 18, spec §7.11): a count and an order-independent accumulator acc =
      * (acc + uint256(keccak256(channelId ‖ keccak256(key text) ‖ recordHash))) mod 2^256, channelId =
@@ -1782,13 +1789,14 @@ final class CsUsdcLib {
      */
     static final class Chan implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-        static final int SOURCE = 0, TARGET = 1;
+        static final int SOURCE = 0;
+        static final int TARGET = 1;
         final byte[] id;
         long count;
         final byte[] acc = new byte[32];
 
         Chan(String name) {
-            id = Keccak.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            id = Enc.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
 
         /** Adds one record: its key text (Decision 7) and its 32-byte recordHash (`state` otherwise). */
@@ -1796,7 +1804,7 @@ final class CsUsdcLib {
             if (recordHash.length != 32) {
                 throw Err.err("state", "record hash");
             }
-            byte[] t = Keccak.hash(id, Keccak.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
+            byte[] t = Enc.hash(id, Enc.hash(keyText.getBytes(java.nio.charset.StandardCharsets.UTF_8)), recordHash);
             int c = 0;
             for (int i = 31; i >= 0; i--) {
                 c += (acc[i] & 0xff) + (t[i] & 0xff);
@@ -1968,7 +1976,10 @@ final class CsUsdcLib {
      */
     static final class Core implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
-        static final int ST_UNLINKED = 0, ST_BOOTSTRAP = 1, ST_AWAITING = 2, ST_NORMAL = 3;
+        static final int ST_UNLINKED = 0;
+        static final int ST_BOOTSTRAP = 1;
+        static final int ST_AWAITING = 2;
+        static final int ST_NORMAL = 3;
         static final int MAX_LAZY = 50;
         static final int MAX_REFRESH = 16;
         long lastTime;

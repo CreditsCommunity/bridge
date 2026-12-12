@@ -54,7 +54,7 @@ final class MembersTest {
     static void testSignerSetVectorsOfEip712() {
         Map<String, Object> f = TestJson.vectors("eip712.json");
         Map<String, Object> d = TestJson.obj(f.get("domain"));
-        byte[] dom = CsUsdcLib.Eip712.domainVault(80002L, (String) d.get("verifyingContract"));
+        byte[] dom = CsUsdcLib.Enc.domainVault(80002L, (String) d.get("verifyingContract"));
 
         Map<String, Object> v = TestJson.vector(f, "signerset-3");
         Map<String, Object> m = TestJson.obj(v.get("message"));
@@ -62,7 +62,7 @@ final class MembersTest {
         Check.eq(3, set.signers.length);
         byte[] s = set.hashStruct(Long.parseLong((String) m.get("nonce")), "true".equals(m.get("freezeFounders")));
         Check.eq(v.get("structHash"), hx(s));
-        Check.eq(v.get("digest"), hx(CsUsdcLib.Eip712.digest(dom, s)));
+        Check.eq(v.get("digest"), hx(CsUsdcLib.Enc.digest(dom, s)));
         Check.eq(payloadOf(m), set.text());
 
         // relayed SignerSet messages never carry foundersToAdd (Decision 6): that vector is not a copy's
@@ -116,7 +116,7 @@ final class MembersTest {
         CsUsdcLib.Members m = CsUsdcLib.Members.parse(set(0, 3));
         Check.isTrue(!Arrays.equals(m.hashStruct(1, true), m.hashStruct(2, true)));
         Check.isTrue(!Arrays.equals(m.hashStruct(1, true), m.hashStruct(1, false)));
-        Check.eq(hx(CsUsdcLib.Eip712.hashSignerSet(1, m.signers, m.nodes, m.evms, new String[0], true)), hx(m.hashStruct(1, true)));
+        Check.eq(hx(CsUsdcLib.Enc.hashSignerSet(1, m.signers, m.nodes, m.evms, new String[0], true)), hx(m.hashStruct(1, true)));
         Check.isTrue(new BigInteger(1, m.hashStruct(0, false)).signum() != 0);
     }
 }

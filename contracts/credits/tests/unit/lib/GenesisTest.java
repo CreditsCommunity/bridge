@@ -27,7 +27,7 @@ final class GenesisTest {
     static String[] values(String s, String v) {
         return new String[]{hx(Keys.key(4, 1)), hx(Keys.key(4, 2)), hx(Keys.key(4, 3)), hx(Keys.key(4, 4)),
             hx(Keys.key(4, 5)), hx(Keys.key(4, 6)), VAULT, set0Hash(s), "20000000000", "4000000000", "50000",
-            "1765000800000", hx(CsUsdcLib.Eip712.text(v))};
+            "1765000800000", hx(CsUsdcLib.Enc.text(v))};
     }
 
     static CsUsdcLib.Cert cert(String[] values, String payload) {

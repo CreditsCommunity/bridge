@@ -7,7 +7,12 @@ final class DecisionsTest {
 
     static final long DAY = 86_400_000L;
     static final long WEEK = 7 * DAY;
-    static final int K_PARAM = 1, K_ADMIT = 2, K_BOND = 8, K_BLOCK = 9, K_CONFLICT = 11, K_RESERVE = 12;
+    static final int K_PARAM = 1;
+    static final int K_ADMIT = 2;
+    static final int K_BOND = 8;
+    static final int K_BLOCK = 9;
+    static final int K_CONFLICT = 11;
+    static final int K_RESERVE = 12;
     static final long ALL = (1L << 3) - 1;     // 3 of a 3-member copy
 
     /** A target whose risk classes are a table by key (absent: -1, not held), recording what it applies. */
@@ -45,8 +50,8 @@ final class DecisionsTest {
 
     /** A Decision certificate (proposalId, kind, seq, key, value, executedAt). */
     static CsUsdcLib.Cert dec(long proposalId, int kind, long seq, String key, String value, long executedAt) {
-        String f = proposalId + "|" + kind + "|" + seq + "|" + hx(CsUsdcLib.Eip712.text(key)) + "|"
-                + hx(CsUsdcLib.Eip712.text(value)) + "|" + executedAt;
+        String f = proposalId + "|" + kind + "|" + seq + "|" + hx(CsUsdcLib.Enc.text(key)) + "|"
+                + hx(CsUsdcLib.Enc.text(value)) + "|" + executedAt;
         return CsUsdcLib.Cert.parse("Decision", f, key + "|" + value, Keys.key(3, 1));
     }
 
@@ -153,7 +158,7 @@ final class DecisionsTest {
         CsUsdcLib.Cert c = dec(2, K_PARAM, 2, "bondAmount", "1", 1L);
         Check.throwsPrefix("mismatch", () -> d.receive(c, "bondAmount|2", ALL, 3, 30L, false, t));
         Check.throwsPrefix("mismatch", () -> d.receive(c, "bondAmount", ALL, 3, 30L, false, t));
-        String f = "2|1|2|" + hx(CsUsdcLib.Eip712.text("bondAmount")) + "|" + hx(CsUsdcLib.Eip712.text("1")) + "|1";
+        String f = "2|1|2|" + hx(CsUsdcLib.Enc.text("bondAmount")) + "|" + hx(CsUsdcLib.Enc.text("1")) + "|1";
         CsUsdcLib.Cert swapped = CsUsdcLib.Cert.parse("Decision", f, "1|bondAmount", Keys.key(3, 1));
         Check.throwsPrefix("mismatch", () -> d.receive(swapped, swapped.payload, ALL, 3, 30L, false, t));
         CsUsdcLib.Cert vo = CsUsdcLib.Cert.parse("VoteOutcome", "1|2|1|3", "", Keys.key(3, 1));

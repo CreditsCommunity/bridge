@@ -77,7 +77,7 @@ def test_hand_edit_detected(tmp_path):
     root = tree(tmp_path)
     g = root / "gen" / "CsUsdcLib.java"
     b = bytearray(g.read_bytes())
-    i = b.index(b"static final class Keccak")
+    i = b.index(b"static final class Enc")
     b[i] = ord("S")
     g.write_bytes(bytes(b))
     r = run(root, "--check")
@@ -99,12 +99,12 @@ def test_stale_and_missing_gen_detected(tmp_path):
 def test_missing_required_module_fails(tmp_path):
     root = tree(tmp_path)
     m = manifest(root)
-    m["contracts"]["CsUsdcLib"]["modules"].remove("Keccak")
+    m["contracts"]["CsUsdcLib"]["modules"].remove("Enc")
     save(root, m)
     r = run(root)
     assert r.returncode == 1
     out = r.stdout + r.stderr
-    assert "Keccak" in out and "requires" in out
+    assert "Enc" in out and "requires" in out
     assert (root / "gen" / "CsUsdcLib.java").read_bytes() == (CREDITS / "gen" / "CsUsdcLib.java").read_bytes()
 
 
@@ -286,7 +286,7 @@ def test_types_subset_refused(tmp_path, types):
 
 # ---- genesis waves (spec §5.14 step 1, H6; Task 7 security review; spec 9.6: Bonds replaces Custody) ----------
 
-GENESIS_MODULES = ["Err", "Enc", "Keccak", "Secp", "Eip712", "Cert", "Genesis"]
+GENESIS_MODULES = ["Err", "Enc", "Secp", "Cert", "Genesis"]
 CONST_DECLS = {"EVM_CHAIN_ID": ("long", "137L"), "REGISTRY_KEY": ("String", '""'), "SET0_HASH": ("String", '""')}
 
 

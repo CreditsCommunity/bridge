@@ -259,15 +259,19 @@
          * A later Bind of b's evmWallet (bindUpdate, §5.6.3 item 2), in any order: nonce below the life's first
          * (`state`); a key never seen is bound (`limit` at 16 per record or a full table) and becomes the current
          * key when its nonce is above the current key's; a key bound to another wallet or life `state` (M1);
-         * csReturn changes only from a nonce above the last applied for it. Nothing new: `done`.
+         * csReturn changes only from a nonce above the last applied for it, and only when ownRet (the node wallet's own
+         * call: a third party only records keys). Nothing new: `done`.
          */
-        void update(Bond b, String signer, byte[] ret, long nonce, long now) {
+        void update(Bond b, String signer, byte[] ret, long nonce, long now, boolean ownRet) {
             if (nonce < b.startNonce) {
                 throw Err.err("state", "nonce");
             }
             boolean changed = false;
             int k = keyIndex(signer);
             if (k < 0) {
+                if (b.keys >= MAX_KEYS_PER_BOND || keys.length / KEY >= MAX_KEYS) {
+                    throw Err.err("limit", "keys");
+                }
                 boolean cur = nonce > b.keyNonce;
                 if (cur) {
                     Recs.putLong(keys, keyIndex(b.signer) * KEY + 60, now);
@@ -281,7 +285,7 @@
             } else if (Recs.cmp(keys, k * KEY + 20, b.node, 32) != 0 || Recs.getInt(keys, k * KEY + 68) != b.life) {
                 throw Err.err("state", "key bound");
             }
-            if (nonce > b.retNonce) {
+            if (ownRet && nonce > b.retNonce) {
                 b.ret = ret;
                 b.retNonce = nonce;
                 changed = true;
@@ -291,6 +295,22 @@
             }
             b.bindNonce = Math.max(b.bindNonce, nonce);
             seen(b.node, nonce);
+        }
+
+        /**
+         * Frees the keys of a bond withdrawn while inert (security review of Task 12). Safe: an inert bond was never
+         * locked, so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
+         * without recording anything, and no done-set holds them); a freed key can be bound again only with its own
+         * signature and by the node wallet's own call. Without this a depositor could fill the 2,048 keys for good by
+         * binding and withdrawing inert bonds. Keys of a bond that was ever locked stay forever (M1). The wallet
+         * record stays: it holds the nonce floor (M5) and statusSeq (N7).
+         */
+        void free(Bond b) {
+            for (int i = keys.length / KEY - 1; i >= 0; i--) {
+                if (Recs.cmp(keys, i * KEY + 20, b.node, 32) == 0 && Recs.getInt(keys, i * KEY + 68) == b.life) {
+                    keys = Recs.remove(keys, KEY, i);
+                }
+            }
         }
 
         // ---- the copy (§5.3, §5.6.3 items 3 and 6, §5.14 step 6) ----

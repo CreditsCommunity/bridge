@@ -88,15 +88,17 @@ class Env:
                 cm.S(ws if wallet_sig is None else wallet_sig), cm.S(ss if signer_sig is None else signer_sig))
 
     def bind(self, r, key=0, nonce=0, ret=None):
-        return self.c.ok(self.relayer, "bindBond", *self.bind_args(r, key, nonce, ret))
+        """bindBond by the node wallet itself (security review of Task 12: nobody else may bind its deposit)."""
+        return self.c.ok(r.node, "bindBond", *self.bind_args(r, key, nonce, ret))
 
     def update_args(self, r, key, nonce, ret=None, wallet_only=False):
         ws, ss = r.bind_sigs(key, nonce, ret)
         return (cm.S(r.b58), cm.S(r.signer(key)), cm.S(cm.b58(ret or r.ret)), cm.L(nonce), cm.S(ws),
                 cm.S("" if wallet_only else ss))
 
-    def update(self, r, key, nonce, ret=None, wallet_only=False):
-        return self.c.ok(self.relayer, "bindUpdate", *self.update_args(r, key, nonce, ret, wallet_only))
+    def update(self, r, key, nonce, ret=None, wallet_only=False, who=None):
+        """bindUpdate by the node wallet itself, or by who (a third party records keys only)."""
+        return self.c.ok(who or r.node, "bindUpdate", *self.update_args(r, key, nonce, ret, wallet_only))
 
     def bonded(self, r, key=0, nonce=0):
         self.pay(r)

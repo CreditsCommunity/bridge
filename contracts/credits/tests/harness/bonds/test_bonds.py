@@ -4,7 +4,8 @@ from decimal import Decimal
 
 import certs
 import contract as cm
-from benv import (Env, Relayer, emitted, DAY, AMOUNT, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_SLASHED, RS_REJECTED,
+import eip712
+from benv import (Env, Relayer, emitted, sig, REG, CHAIN, AMOUNT, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_SLASHED, RS_REJECTED,
                   RS_CANCELLED)
 
 CS = Decimal(AMOUNT)
@@ -114,13 +115,13 @@ def test_bind_bond_both_signatures_exact_deposit(deploy, clock):
     b = Env(deploy, clock)
     a = Relayer("a0")
     b.pay(a, "90000")
-    b.c.fails(b.relayer, "bindBond", *b.bind_args(a), prefix="bond")                       # not the exact amount
+    b.c.fails(a.node, "bindBond", *b.bind_args(a), prefix="bond")                       # not the exact amount
     b.pay(a, "10000")
     ws, ss = a.bind_sigs(0, 0)
-    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, signer_sig=""), prefix="signature")    # both mandatory
-    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, wallet_sig=ss, signer_sig=ws), prefix="signature")
-    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, nonce=1, wallet_sig=ws, signer_sig=ss), prefix="signature")
-    assert b.bind(a) == "bound"                                   # anyone relays it (A)
+    b.c.fails(a.node, "bindBond", *b.bind_args(a, signer_sig=""), prefix="signature")    # both mandatory
+    b.c.fails(a.node, "bindBond", *b.bind_args(a, wallet_sig=ss, signer_sig=ws), prefix="signature")
+    b.c.fails(a.node, "bindBond", *b.bind_args(a, nonce=1, wallet_sig=ws, signer_sig=ss), prefix="signature")
+    assert b.bind(a) == "bound"                                   # by the node wallet itself
     bond = b.bond(a)
     assert (bond["evmWallet"], bond["csReturn"], bond["bondCs"], bond["locked"]) == (a.evm, cm.b58(a.ret),
                                                                                        "100000.000000", "0")
@@ -140,13 +141,13 @@ def test_bind_any_order(deploy, clock):
     k1 = b.c.get("getKey", cm.S(a.signer(1))).split("|")
     assert k1[0] == a.b58 and k1[1] == k1[2]                      # bound, already replaced when it arrived
     assert b.c.get("getKey", cm.S(a.signer(2))).split("|")[2] == "0"   # current
-    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 1, 1), prefix="done")
-    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 1, 3, ret3, wallet_only=True), prefix="signature")
+    b.c.fails(a.node, "bindUpdate", *b.update_args(a, 1, 1), prefix="done")
+    b.c.fails(a.node, "bindUpdate", *b.update_args(a, 1, 3, ret3, wallet_only=True), prefix="signature")
     assert b.update(a, 2, 3, ret3, wallet_only=True) == "applied"  # setRelayerReturn: walletSig alone, current key
     assert b.bond(a)["csReturn"] == cm.b58(ret3)
     other = b.bonded(Relayer("a1"))
     ws, ss = a.bind_sigs(1, 9)
-    b.c.fails(b.relayer, "bindUpdate", cm.S(other.b58), cm.S(a.signer(1)), cm.S(cm.b58(other.ret)), cm.L(9),
+    b.c.fails(other.node, "bindUpdate", cm.S(other.b58), cm.S(a.signer(1)), cm.S(cm.b58(other.ret)), cm.L(9),
               cm.S(ws), cm.S(ss), prefix="signature")             # signed by another evmWallet
 
 
@@ -155,14 +156,14 @@ def test_keys_per_bond_record_16_new_life_resets(deploy, clock):
     a = b.bonded(Relayer("a0"))
     for k in range(1, 16):
         b.update(a, k, k)
-    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 16, 16), prefix="limit")
+    b.c.fails(a.node, "bindUpdate", *b.update_args(a, 16, 16), prefix="limit")
     withdraws(b, a)                                               # before the genesis: at any time
     b.pay(a)
-    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, 16, 15), prefix="state")   # below the nonces seen
+    b.c.fails(a.node, "bindBond", *b.bind_args(a, 16, 15), prefix="state")   # below the nonces seen
     b.bind(a, 16, 16)
     assert b.c.get("getKey", cm.S(a.signer(16))).endswith("|1")  # life 1
     b.update(a, 17, 17)
-    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 3, 18), prefix="state")   # a key of life 0 (M1)
+    assert b.c.get("getKey", cm.S(a.signer(3))) == ""              # life 0 was inert: its keys were freed
 
 
 def test_certificate_never_binds(deploy, clock):
@@ -183,13 +184,13 @@ def test_csreturn_bridge_address_refused(deploy, clock):
     b.pay(a)
     own = b.c.address
     for bad in (own, cm.b58(bytes(32))):
-        b.c.fails(b.relayer, "bindBond", *b.bind_args(a, ret=certs.b58decode(bad)), prefix="address")
+        b.c.fails(a.node, "bindBond", *b.bind_args(a, ret=certs.b58decode(bad)), prefix="address")
     b.bind(a)
     f = b.founders(3)
     b.genesis(f)
     token = cm.key("b-token")
-    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 0, 1, token, wallet_only=True), prefix="address")
-    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 0, 1, cm.key("bonds-registry"), wallet_only=True),
+    b.c.fails(a.node, "bindUpdate", *b.update_args(a, 0, 1, token, wallet_only=True), prefix="address")
+    b.c.fails(a.node, "bindUpdate", *b.update_args(a, 0, 1, cm.key("bonds-registry"), wallet_only=True),
               prefix="address")
 
 
@@ -271,7 +272,7 @@ def test_leave_bond_highest_nonce_seen(deploy, clock):
     clock.advance(ms=1)
     withdraws(b, a)
     b.pay(a)
-    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, 6, 3), prefix="state")   # the Leave's nonce was seen
+    b.c.fails(a.node, "bindBond", *b.bind_args(a, 6, 3), prefix="state")   # the Leave's nonce was seen
     b.bind(a, 6, 4)
 
 
@@ -360,3 +361,84 @@ def test_types_cover_received_and_emitted(deploy, clock):
     assert b.refused(clear, "state") == "state: todo"
     flag = s.cert("RelayerFlag", [1, 1, f[0].node, 16, True, clock.now])
     assert b.refused(flag, "state") == "state: certificate type not accepted"
+
+
+# ---- security review of Task 12: only the node wallet binds its deposit; others only record keys ----
+
+def test_third_party_bind_bond_refused(deploy, clock):
+    """Nobody but the node wallet may bind its deposit, even with a valid Bind of its own wallet and key; the owner
+    binds."""
+    b = Env(deploy, clock)
+    victim, attacker = Relayer("v0"), Relayer("x0")
+    b.pay(victim)
+    d = eip712.bind_digest(victim.node, attacker.evm, attacker.signer(0), attacker.ret, CHAIN, REG, 0)
+    forged = (cm.S(victim.b58), cm.S(attacker.evm), cm.S(attacker.signer(0)), cm.S(cm.b58(attacker.ret)), cm.L(0),
+              cm.S(sig(attacker.wallet, d)), cm.S(sig(attacker.keys[0], d)))
+    for who in (attacker.node, b.relayer):
+        assert b.c.fails(who, "bindBond", *forged, prefix="state") == "state: not the node wallet"
+        b.c.fails(who, "bindBond", *b.bind_args(victim), prefix="state")   # even the owner's own Bind
+    assert b.bond(victim) == {} and b.c.get("getBondDeposit", cm.S(victim.b58)).startswith("100000.000000|")
+    assert b.bind(victim) == "bound"
+    assert b.bond(victim)["evmWallet"] == victim.evm and b.bond(victim)["csReturn"] == cm.b58(victim.ret)
+
+
+def test_third_party_bind_update_records_keys_only(deploy, clock):
+    """A relayed Bind (H1, N5, M-1) records a key under the bound evmWallet and csReturn; it never sets a csReturn.
+    The node wallet changes its csReturn itself."""
+    b = Env(deploy, clock)
+    a = b.bonded(Relayer("a0"))
+    x = cm.key("x-relayer")
+    new = cm.key("b-ret-new")
+    b.c.fails(x, "bindUpdate", *b.update_args(a, 1, 1, new), prefix="state")                   # a new csReturn
+    b.c.fails(x, "bindUpdate", *b.update_args(a, 0, 1, new, wallet_only=True), prefix="state")  # setRelayerReturn
+    b.c.fails(x, "bindUpdate", *b.update_args(a, 0, 1, wallet_only=True), prefix="state")
+    assert b.update(a, 1, 1, who=x) == "applied"                   # a key under the bound csReturn
+    assert b.c.get("getKey", cm.S(a.signer(1))).startswith(a.b58 + "|")
+    assert b.bond(a)["csReturn"] == cm.b58(a.ret)
+    assert b.update(a, 1, 2, new, wallet_only=True) == "applied"   # the owner's own csReturn change
+    assert b.bond(a)["csReturn"] == cm.b58(new)
+    assert b.update(a, 2, 1, who=x) == "applied"                   # an older Bind (old csReturn): key only
+    assert b.bond(a)["csReturn"] == cm.b58(new)
+    b.c.fails(x, "bindUpdate", *b.update_args(a, 3, 3), prefix="state")   # a newer Bind with an old csReturn
+    assert b.update(a, 3, 3, new, who=x) == "applied"
+    assert b.bond(a)["csReturn"] == cm.b58(new)
+
+
+def test_third_party_lock_and_withdraw_touch_only_the_caller(deploy, clock):
+    """lockBond and withdrawBond act on the caller's own bond: a third party changes nothing of another's."""
+    b, f = linked(deploy, clock)
+    a = b.bonded(Relayer("a0"))
+    x = Relayer("x0")
+    b.c.fails(x.node, "lockBond", prefix="state")
+    b.c.fails(x.node, "withdrawBond", prefix="state")
+    assert b.bond(a)["locked"] == "0"
+    b.c.ok(a.node, "lockBond")
+    assert b.bond(a)["locked"] == "1"
+
+
+def test_inert_withdraw_frees_keys(deploy, clock):
+    """Security review of Task 12: bind 16 keys and withdraw while inert, again and again: the key table does not grow;
+    a bond that was ever locked keeps its keys after its withdrawal."""
+    b, f = linked(deploy, clock)
+    a = Relayer("a0", nkeys=40)
+
+    def keys():
+        return int(b.c.get("getBounds").split("|")[2].split("/")[0])
+
+    k0 = keys()
+    nonce = 0
+    for rnd in range(2):
+        b.bonded(a, 16 * rnd, nonce)
+        for k in range(1, 16):
+            b.update(a, 16 * rnd + k, nonce + k)
+        nonce += 16
+        assert keys() == k0 + 16
+        withdraws(b, a)
+        assert keys() == k0
+    b.bonded(a, 32, nonce)
+    b.c.ok(a.node, "lockBond")
+    assert b.status(a, 1, RS_CANCELLED) == "applied"
+    clock.advance(days=7)
+    withdraws(b, a)
+    assert keys() == k0 + 1
+    assert b.c.get("getKey", cm.S(a.signer(32))).startswith(a.b58 + "|")

@@ -322,14 +322,16 @@ public class CsUsdcBonds extends SmartContract {
     }
 
     /**
-     * bindBond (A, §5.6.3 item 2): the Bind of nodeWallet signed by evmWallet and evmSigner (creditsContract =
-     * REGISTRY_KEY), nonce above every nonce Bonds saw for the wallet, a key never bound, a deposit of exactly
-     * bondAmount that becomes bondCs. Not while blocked. The bond is inert until locked.
+     * bindBond (§5.6.3 item 2; security review of Task 12): called by nodeWallet itself (`state` otherwise: the CS
+     * are its deposit, so the node wallet's call is its consent, as Registry's applyRelayer); the Bind signed by
+     * evmWallet and evmSigner (creditsContract = REGISTRY_KEY, the Polygon-side consent), nonce above every nonce
+     * Bonds saw for the wallet, a key never bound, a deposit of exactly bondAmount that becomes bondCs. Not while
+     * blocked. The bond is inert until locked.
      */
     public String bindBond(String nodeWallet, String evmWallet, String evmSigner, String csReturn, long nonce,
                            String walletSig, String signerSig) {
         long now = begin(BondGate.M_BIND);
-        byte[] node = Enc.key(nodeWallet);
+        byte[] node = owner(nodeWallet);
         byte[] r = ret(csReturn);
         Bind.verify(EVM_CHAIN_ID, bridge(), node, evmWallet, evmSigner, r, nonce, walletSig, signerSig);
         Bond b = bonds.bind(node, evmWallet, evmSigner, r, nonce, now);
@@ -339,24 +341,41 @@ public class CsUsdcBonds extends SmartContract {
         return "bound";
     }
 
+    /** The node wallet's key when the caller is that node wallet (`state` otherwise). */
+    private byte[] owner(String nodeWallet) {
+        byte[] node = Enc.key(nodeWallet);
+        if (!Arrays.equals(node, Enc.key(initiator))) {
+            throw Err.err("state", "not the node wallet");
+        }
+        return node;
+    }
+
     /**
-     * bindUpdate (A, §5.6.3 item 2): a later Bind of the bond's evmWallet, in any order: a new key (both signatures)
-     * and/or a new csReturn (signerSig "" only on the bound current key, walletSig alone).
+     * bindUpdate (§5.6.3 item 2): a later Bind of the bond's bound evmWallet, in any order. The node wallet itself
+     * may bind a new key (both signatures) and/or change csReturn (signerSig "" only on the bound current key,
+     * walletSig alone). Anyone else may only record a new key (H1, N5, M-1: relayers relay the keys' Binds), never a
+     * csReturn: both signatures, and the Bind's csReturn must be the bound one or older than the last applied
+     * (`state` otherwise); its csReturn is never taken.
      */
     public String bindUpdate(String nodeWallet, String evmSigner, String csReturn, long nonce, String walletSig,
                              String signerSig) {
         long now = begin(BondGate.M_BIND_UPDATE);
-        Bond b = bonds.bond(Enc.key(nodeWallet));
+        byte[] node = Enc.key(nodeWallet);
+        Bond b = bonds.bond(node);
         if (b == null) {
             throw Err.err("state", "no bond");
         }
         byte[] r = ret(csReturn);
+        boolean own = Arrays.equals(node, Enc.key(initiator));
         boolean walletOnly = signerSig == null || signerSig.isEmpty();
+        if (!own && (walletOnly || !Arrays.equals(r, b.ret) && nonce >= b.retNonce)) {
+            throw Err.err("state", "not the node wallet");
+        }
         if (walletOnly && !evmSigner.equals(b.signer)) {
             throw Err.err("signature", "signerSig");
         }
         Bind.verify(EVM_CHAIN_ID, bridge(), b.node, b.evm, evmSigner, r, nonce, walletSig, walletOnly ? null : signerSig);
-        bonds.update(b, evmSigner, r, nonce, now);
+        bonds.update(b, evmSigner, r, nonce, now, own);
         return "applied";
     }
 
@@ -396,10 +415,11 @@ public class CsUsdcBonds extends SmartContract {
 
     /**
      * withdrawBond() (W, §5.6.3 items 3-4, §5.6.5): emits the caller's bond to csReturn and compacts the record.
-     * Before the genesis and for an inert bond: at any time. A locked bond, not slashed, and not held by the end of
-     * life: a node wallet never in Bonds' copy 7 days after Cancelled or Rejected, 180 days after its lock, or 30
-     * days after it started leaving; a former member after leaving, out of the copy since exitNonce for 30 days, the
-     * vault view showing it (removedFromVaultAt + 30 days) and its BondClear (Task 14).
+     * Before the genesis and for an inert bond: at any time, and its keys are freed (Bonds.free). A locked bond, not
+     * slashed, and not held by the end of life: a node wallet never in Bonds' copy 7 days after Cancelled or
+     * Rejected, 180 days after its lock, or 30 days after it started leaving; a former member after leaving, out of
+     * the copy since exitNonce for 30 days, the vault view showing it (removedFromVaultAt + 30 days) and its
+     * BondClear (Task 14).
      */
     public void withdrawBond() {
         long now = begin(BondGate.M_WITHDRAW_BOND);
@@ -430,6 +450,9 @@ public class CsUsdcBonds extends SmartContract {
             }
         }
         bonds.bonds.remove(Enc.of(node));
+        if (!b.locked) {
+            bonds.free(b);
+        }
         emit(b.ret, b.cs);
     }
 

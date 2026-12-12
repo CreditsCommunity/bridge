@@ -250,6 +250,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`; complete) | 11 | **73,262** | 23 | **75,104** (75,182 / 75,104) |
 | `CsUsdcBonds` (unpruned text, for comparison; `build.py` Polygon constants) | 12 | 87,404 | 33 | 89,381 |
 | **`CsUsdcBonds`** (pruned, the deployable `gen/`) | 12 | **81,431** | 31 | **83,465** (83,543 / 83,465) |
+| **`CsUsdcBonds`** (pruned; security fixes: owner-only binding, inert keys freed) | 12 fix | **81,893** | 31 | **83,927** (84,005 / 83,927) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -423,8 +424,13 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
 - **Deposits** (`payable` `bond`): each payment ≥ `BOND_MIN_PAYMENT`, the total ≤ `bondAmount` (`bond`), none for a
   bound wallet, not while blocked; 64 deposits, a new depositor evicting the stalest of at least 7 days (emitted to its
   wallet in the same call), else `limit`. `withdrawBondDeposit()` at any time (spec 9.7: the WIP's 7-day lock is gone).
-- **Binding** (`bindBond`, `bindUpdate`; anyone relays them): the relayer's own `Bind` signatures, both mandatory but
-  for a `csReturn` change on the current key (`signerSig` `""`). `bindBond` needs a nonce at or above the wallet's
+- **Binding** (security review of Task 12): `bindBond` is called by the node wallet itself (`state` otherwise: its
+  deposit, its consent), with the relayer's own `Bind` signatures (the Polygon-side consent), both mandatory.
+  `bindUpdate` by the node wallet binds keys and changes `csReturn` (`signerSig` `""` only for a `csReturn` change on
+  the current key); anyone else may only record a key (H1, N5, M-1: relayers relay the keys' Binds), with both
+  signatures and a `Bind` whose `csReturn` is the bound one or older than the last applied (`state` otherwise); a
+  third party never sets a `csReturn`. `lockBond`, `withdrawBond` and `withdrawBondDeposit` act on the caller's own
+  bond; `leaveBond` stays open to anyone (the `Leave` signature of the bound wallet is the consent). `bindBond` needs a nonce at or above the wallet's
   floor (every `Bind` and `Leave` nonce Bonds saw, kept after compaction, M5), a key never bound (M1) and a deposit of
   exactly `bondAmount`. `bindUpdate` binds any key not seen, in any order: a higher nonce than the current key's makes
   it current, a lower one binds it as already replaced (`getKey` `until` = `from`); `csReturn` changes only from a nonce
@@ -436,7 +442,9 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   `bondAmount`, with its set-0 key bound in its current life (`bond`), and locks only the members whose signature the
   engine recovered (the hook gets the member-index mask). Every other bond is inert until its owner's `lockBond()`:
   membership locks nothing, a `FalseClaim` or `slashUnbound` naming it throws `state: inert`, a `RelayerStatus` updates
-  only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. `getState` lists `unbonded` (members without a
+  only the wallet's `statusSeq`, and `withdrawBond` pays it at any time and frees its keys (an inert bond's keys were
+  never reachable by any certificate; without this, bind-and-withdraw cycles would fill the 2,048 keys for good; keys
+  of a bond ever locked stay forever, and the wallet record, with its nonce floor and `statusSeq`, always stays). `getState` lists `unbonded` (members without a
   locked held bond) and `unboundKeys` (members whose key in the copy is not bound to them). A second genesis is `done`
   before the hook.
 - **Statuses** (`RelayerStatus`, majority): applied when its `seq` is above the wallet's `statusSeq` (2,048 wallets,

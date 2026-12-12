@@ -75,3 +75,29 @@ def setup(deploy, clock, n=3, price=PRICE):
 def emitted_cs(r):
     """The CS of the call's emitted transfers, as (target, Decimal)."""
     return [(t, Decimal(i) + Decimal(f) / Decimal(10 ** 18)) for _, t, i, f in r["emitted"]]
+
+
+def audit(x):
+    """Counts the CS x's contract receives (asks placed by x.ask) and emits (every successful call), for I4
+    (spec §10, §5.7.3): CS received − CS emitted = asks escrow + claims + dust + pots. x.i4() asserts it."""
+    seen = {"in": Decimal(0), "out": Decimal(0)}
+    call, ask = x.c.call, x.ask
+
+    def counted_call(who, method, *args):
+        r = call(who, method, *args)
+        if r["ok"]:
+            seen["out"] += sum((cs for _, cs in emitted_cs(r)), Decimal(0))
+        return r
+
+    def counted_ask(who, cs, price):
+        ret = ask(who, cs, price)
+        seen["in"] += Decimal(str(cs))
+        return ret
+
+    def i4():
+        held = sum(Decimal(v) for v in x.c.get("getAccounts").split("|"))
+        assert seen["in"] - seen["out"] == held, f"I4: received {seen['in']} - emitted {seen['out']} != held {held}"
+        return held
+
+    x.c.call, x.ask, x.i4 = counted_call, counted_ask, i4
+    return x

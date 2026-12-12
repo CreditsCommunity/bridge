@@ -210,11 +210,22 @@ public class CsUsdcExchange extends SmartContract {
             Arrays.fill(win, 0, (int) d, 0L);
             winHour = h;
         }
+        return MAX_CREDIT - applied24h(h);
+    }
+
+    /** The applied volume of the hours h - 23 .. h (the buckets not yet rolled out at hour h). Changes nothing. */
+    long applied24h(long h) {
         long s = 0;
-        for (long v : win) {
-            s += v;
+        for (int i = 0; i < 24; i++) {
+            s += i + h - winHour < 24 ? win[i] : 0;
         }
-        return Math.max(0, MAX_CREDIT - s);
+        return s;
+    }
+
+    /** getCreditWindow at hour h: applied24h|room. */
+    String window(long h) {
+        long s = applied24h(h);
+        return Amt.dec(s) + "|" + Amt.dec(MAX_CREDIT - s);
     }
 
     /**
@@ -222,9 +233,10 @@ public class CsUsdcExchange extends SmartContract {
      * or for a wallet with no claim room, buys nothing; kinds 0 and 1 spend at most the window's room; a buy
      * that would open a claim below 1 CS is skipped. The asks are taken inside the band, at most price (kinds 0
      * and 1, 0 = none); the CS go to the wallet's claim, or to the epoch's pot for a slice (taker: the zero
-     * wallet). One debit of kind 1 per maker, the rest one debit of kind 0 to the wallet: they sum to amount.
+     * wallet). One debit of kind 1 per maker; the rest one debit of kind 0 to the wallet, or of kind 2 for a slice
+     * (Task 10 ruling: the fund's csUSDC goes back to the fund, never to a wallet). They sum to amount (L7).
      */
-    private void credit(long id, int kind, byte[] wallet, long amount, long price, long now) {
+    void credit(long id, int kind, byte[] wallet, long amount, long price, long now) {
         long cap = kind == 0 ? MAX_CREDIT : kind == 1 ? CONVERSION_MAX_HARD : SLICE_MAX;
         long budget = amount > cap || kind < 2 && !claims.room(wallet, now) ? 0 : amount;
         if (kind < 2) {
@@ -268,8 +280,10 @@ public class CsUsdcExchange extends SmartContract {
             sums.get(j)[0] += f[3];
         }
         if (kind == 2) {
-            long e = epoch(now);
-            pots.put(e, pots.getOrDefault(e, 0L) + cs);
+            if (cs > 0) {
+                long e = epoch(now);
+                pots.put(e, pots.getOrDefault(e, 0L) + cs);
+            }
         } else {
             if (!claims.credit(wallet, BigDecimal.valueOf(cs, 6), now, true)) {
                 throw Err.err("state", "claim");          // never: room was checked before the matching
@@ -281,7 +295,7 @@ public class CsUsdcExchange extends SmartContract {
             debit(id, 1, payees.get(j), sums.get(j)[0], now);
         }
         if (amount > spent) {
-            debit(id, 0, wallet, amount - spent, now);
+            debit(id, kind == 2 ? 2 : 0, wallet, amount - spent, now);
         }
         applied.put(id, new long[] {amount, spent, from, nextDebitId - 1});
         while (applied.size() > Done.WINDOW) {
@@ -290,7 +304,7 @@ public class CsUsdcExchange extends SmartContract {
     }
 
     /** Records debit nextDebitId (spec §5.7.2) and adds its leaf to the source end of `debits`. */
-    private void debit(long creditId, int kind, byte[] wallet, long units, long now) {
+    void debit(long creditId, int kind, byte[] wallet, long units, long now) {
         long id = nextDebitId++;
         byte[] r = new byte[72];
         Recs.putLong(r, 0, id);
@@ -537,14 +551,10 @@ public class CsUsdcExchange extends SmartContract {
         return a == null ? "" : Amt.dec(a[0]) + "|" + Amt.dec(a[1]) + "|" + a[2] + "|" + a[3];
     }
 
-    /** applied24h|room of the kind-0 and kind-1 window (H2), as at the latest call. */
+    /** applied24h|room of the kind-0 and kind-1 window (H2) at the current hour. */
     @Getter
     public String getCreditWindow() {
-        long s = 0;
-        for (long v : win) {
-            s += v;
-        }
-        return Amt.dec(s) + "|" + Amt.dec(Math.max(0, MAX_CREDIT - s));
+        return window(getTime() / HOUR_MS);
     }
 
     /** epoch|pot|paid|parts|closed (Task 11 adds the payouts). */

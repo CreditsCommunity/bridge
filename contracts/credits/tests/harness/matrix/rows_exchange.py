@@ -1,5 +1,5 @@
-"""Exchange's rows of the certificate matrix (plan Task 9): Genesis and SignerSet. Tasks 10-11 add
-ExchangeCredit, BandDay and Payout.
+"""Exchange's rows of the certificate matrix (plan Tasks 9-10): Genesis, SignerSet and ExchangeCredit (majority,
+window 256). Task 11 adds BandDay and Payout.
 
 Targets: "Exchange" is the contract after its genesis; "Exchange(unlinked)" a fresh one, for the Genesis row
 (replaying a genesis needs a contract that has not applied one).
@@ -37,7 +37,7 @@ class Env:
 
     def need(self, row):
         n = len(self.members)
-        return n // 2 + 1 if row.type == "Genesis" else max(2, min(n // 2 + 1, 7))
+        return n // 2 + 1 if row.type in ("Genesis", "ExchangeCredit") else max(2, min(n // 2 + 1, 7))
 
     def state(self, c):
         return c.get("getState") + "#" + c.get("getSignerSet", cm.L(-1)) + "#" + c.get("getGenesis")
@@ -52,10 +52,17 @@ def next_set(env):
     return env.signer.signer_set(1, xenv.members(keys))
 
 
+def credit(env):
+    """Credit 0, a buy of 1 csUSDC that finds no ask: applied, its amount back as one debit."""
+    return env.signer.cert("ExchangeCredit", [0, 0, cm.key("x-matrix-buyer"), 1_000_000, 0])
+
+
 ROWS = [
     Row("Genesis", "Exchange(unlinked)",
         lambda env: xenv.genesis_cert(env.signer, env.members, env.set_hash),
         {"threshold_edge", "replay", "replay_same_block", "noncanonical"}),
     Row("SignerSet", "Exchange", next_set,
+        {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}),
+    Row("ExchangeCredit", "Exchange", credit,
         {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}),
 ]

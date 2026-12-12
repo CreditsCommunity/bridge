@@ -2,7 +2,8 @@
  * Exchange's whole state at its bounds (plan Task 9, S16; spec §5.11, target 500 KB): a copy of 64 members
  * and a full genesis, 1,000 asks, 1,024 claims, 512 debit records, 256 applied credits, 4 epoch pots, the
  * band with three days of accumulators and eight days of display volume, four channel ends and two
- * snapshots. No decision table (revision 9.6). Tasks 10-11 extend it (payout parts, pending entries).
+ * snapshots. No decision table (revision 9.6). Task 10: the 512 debit records, the 256 applied credits with the
+ * credit window (Done) and the 24 hourly buckets at their maxima. Task 11 extends it (payout parts, pending entries).
  */
 final class StateBudgetTest {
 
@@ -57,6 +58,8 @@ final class StateBudgetTest {
             x.applied.put(Long.MAX_VALUE - i, new long[] {Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE});
             x.credits.add(i);
         }
+        java.util.Arrays.fill(x.win, Long.MAX_VALUE);
+        x.winHour = Long.MAX_VALUE;
         for (long e = 0; e < 4; e++) {
             x.pots.put(Long.MAX_VALUE - e, Long.MAX_VALUE);
         }
@@ -82,7 +85,8 @@ final class StateBudgetTest {
         BudgetSupport.part("asks (1,000)", x.book);
         BudgetSupport.part("claims (1,024)", x.claims);
         BudgetSupport.part("debits (512)", x.debits);
-        BudgetSupport.part("applied credits (256) and window", x.applied);
+        BudgetSupport.part("applied credits (256), Done window, 24 hourly buckets", new Object[] {x.applied, x.credits,
+                x.win});
         BudgetSupport.part("band (3 days, 8 display days)", x.band);
         BudgetSupport.part("channel ends (4) and snapshots", new Object[] {x.ends, x.snap});
         BudgetSupport.assertBudget("CsUsdcExchange", BudgetSupport.serializedSize(x), 500 * 1024);

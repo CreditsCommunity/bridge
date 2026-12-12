@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Certificate vectors of the Credits contracts (plan Task 6): one vector per cert-domain type.
+"""Certificate vectors of the Credits contracts (plan Tasks 6 and 9): one vector per cert-domain type (20).
 
     python3 tools/vectors/gen_certs.py > testvectors/certs.json
 
@@ -71,7 +71,8 @@ def relay_values(p):
     key, value = p["Decision"].split("|", 1)
     ph = certs.payload_hash
     return {
-        "Genesis": ([label(f"cert-vector-{c}") for c in ("token", "custody", "exchange", "attest", "tally", "gov")]
+        "Genesis": ([label(f"cert-vector-{c}") for c in ("token", "custody", "exchange", "attest", "tally", "gov",
+                                                          "bonds", "mint")]
                     + ["0x000000000000000000000000000000000005a017", set_hash, 20000000000, 4000000000, 30000,
                        1767225600, versions_hash],
                     certs.members_text(set0) + "|" + p["versions"]),
@@ -90,6 +91,12 @@ def relay_values(p):
         "Payees": ([12, NODE[1], ph(p["Payees"])], p["Payees"]),
         "Payout": ([12, 0, ph(p["Payout"])], p["Payout"]),
         "Decision": ([77, 1, 2, certs.payload_hash(key), certs.payload_hash(value), 1767312000000], p["Decision"]),
+        # revision 9.6 (Task 9): the four appended types; BondClear's `at` is a whole hour (spec 9.7, review H-2),
+        # BandDay a ref with floor = ceil6(ref x 0.95) and ceil = floor6(ref x 1.2) (review M-7)
+        "FalseClaim": ([3, ADDR[2], 41, label("cert-vector-claim"), WALLET[3], 1767240000000], ""),
+        "BondClear": ([NODE[1], 2, 1770001200000], ""),
+        "BandDay": ([20455, 31000, 29450, 37200], ""),
+        "MintOrder": ([7, WALLET[0], 96500000, 3500000, 20000000, 30000], ""),
     }
 
 

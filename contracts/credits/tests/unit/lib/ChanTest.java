@@ -79,7 +79,7 @@ final class ChanTest {
     }
 
     static void testChannelIdSeparates() {
-        Check.isTrue(!acc(end("flags.token", 7)).equals(acc(end("flags.custody", 7))), "the channel id separates");
+        Check.isTrue(!acc(end("flags.token", 7)).equals(acc(end("flags.mint", 7))), "the channel id separates");
         // the key text is hashed in: the same recordHash under another key differs
         CsUsdcLib.Chan a = new CsUsdcLib.Chan("burns");
         a.add("7", rec(7));

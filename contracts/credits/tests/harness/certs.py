@@ -2,8 +2,9 @@
 
 The reference side of lib/Cert, built with eth-account (never with the contract's code):
 
-- TYPES: the 17 type strings of the certificate catalogue, verbatim, in catalogue order (SignerSet
-  first, in the vault's domain; the other 16 in the domain CreditsUsdcBridgeCert).
+- TYPES: the 21 type strings of the certificate catalogue, verbatim, in catalogue order (SignerSet
+  first, in the vault's domain; the other 20 in the domain CreditsUsdcBridgeCert; the four of
+  revision 9.6 appended as 17-20).
 - fields_text: the canonical `relay` fields of a certificate (Decision 6); parse_fields reads them back.
 - struct_hash / digest: EIP-712 hashStruct and digest of a type's full values.
 - TestSigner: signs certificates and SignerSet messages with test keys, signatures sorted by signer.
@@ -30,8 +31,8 @@ TYPES = [
     "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,"
     "bool freezeFounders)",
     "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,"
-    "address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,"
-    "bytes32 versionsHash)",
+    "bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,"
+    "uint256 conservativePrice,uint64 t0,bytes32 versionsHash)",
     "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,"
     "uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)",
     "Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)",
@@ -52,12 +53,18 @@ TYPES = [
     "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)",
     "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,"
     "uint64 executedAt)",
+    "FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,"
+    "uint64 provedAt)",
+    "BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)",
+    "BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)",
+    "MintOrder(bytes32 bridge,uint64 depositId,bytes32 to,uint256 net,uint256 fee,uint256 conversion,"
+    "uint64 maxCsPrice)",
 ]
 NAMES = [t[:t.index("(")] for t in TYPES]
 TYPE_STRINGS = dict(zip(NAMES, TYPES))
 (C_SIGNER_SET, C_GENESIS, C_VAULT_VIEW, C_MINT, C_BURN, C_EXCHANGE_CREDIT, C_EXCHANGE_DEBITS, C_SLASHED,
  C_RELAYER_FLAG, C_RELAYER_STATUS, C_CONDITIONS_DAY, C_VOTE_OUTCOME, C_BOOTSTRAP_CONDITIONS, C_PARTICIPATION,
- C_PAYEES, C_PAYOUT, C_DECISION) = range(17)
+ C_PAYEES, C_PAYOUT, C_DECISION, C_FALSE_CLAIM, C_BOND_CLEAR, C_BAND_DAY, C_MINT_ORDER) = range(21)
 
 # The relayed fields of SignerSet (Decision 6): nonce|freezeFounders; the members are the payload.
 SIGNER_SET_RELAY_FIELDS = [("uint64", "nonce"), ("bool", "freezeFounders")]
@@ -340,6 +347,8 @@ def key(type_name: str, values: list) -> str:
         return f"{v[0]}:{v[1]}"
     if type_name == "Payees":
         return f"{v[0]}:{b58(v[1])}"
+    if type_name == "BondClear":                         # nodeWallet, exitNonce
+        return f"{b58(v[0])}:{v[1]}"
     return str(v[0])
 
 

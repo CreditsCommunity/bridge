@@ -1,8 +1,8 @@
 //! module: Cert
 //! requires: Enc Err Secp
     /**
-     * Certificates (spec §5.4; plan Decisions 6 and 7, Tasks 6 and 6b). The statics hold the 17 type
-     * strings of the catalogue (a contract with a manifest "types" list carries only its own, plus
+     * Certificates (spec §5.4; plan Decisions 6 and 7, Tasks 6 and 6b). The statics hold the 21 type
+     * strings of the catalogue (the four of revision 9.6 appended as 17-20) (a contract with a manifest "types" list carries only its own, plus
      * SignerSet and Genesis; the others are null at the same index), the canonical relay text, struct
      * hashes in the domain CreditsUsdcBridgeCert (SignerSet: the vault's, through Members), keys, and
      * signature counting against a copy. An instance is one parsed certificate: type, the canonical
@@ -14,7 +14,7 @@
         // tools/assemble.py (TYPE_LINE) nulls the lines of the types a contract does not list.
         static final String[] TYPES = {
             "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)", // type:SignerSet
-            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
+            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
             "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)", // type:VaultView
             "Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)", // type:Mint
             "Burn(bytes32 bridge,uint64 withdrawalId,uint8 kind,bytes32 from,address to,uint256 amount,bytes32 creditsTo,address fallback)", // type:Burn
@@ -30,6 +30,10 @@
             "Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)", // type:Payees
             "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)", // type:Payout
             "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
+            "FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,uint64 provedAt)", // type:FalseClaim
+            "BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)", // type:BondClear
+            "BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)", // type:BandDay
+            "MintOrder(bytes32 bridge,uint64 depositId,bytes32 to,uint256 net,uint256 fee,uint256 conversion,uint64 maxCsPrice)", // type:MintOrder
         };
         static final int C_SIGNER_SET = 0;
         static final int C_GENESIS = 1;
@@ -48,6 +52,10 @@
         static final int C_PAYEES = 14;
         static final int C_PAYOUT = 15;
         static final int C_DECISION = 16;
+        static final int C_FALSE_CLAIM = 17;
+        static final int C_BOND_CLEAR = 18;
+        static final int C_BAND_DAY = 19;
+        static final int C_MINT_ORDER = 20;
         static final String NAME = "CreditsUsdcBridgeCert";
         static final int MAX_PAYLOAD = 4096;
         /** SignerSet payload: 64 entries signer(42):nodeWallet(<=44):evmWallet(42), comma-joined. */
@@ -267,6 +275,8 @@
                     return String.join(":", Enc.encode(p.b32(2)), f[0]);
                 case C_PAYEES:
                     return String.join(":", f[0], Enc.encode(p.b32(1)));
+                case C_BOND_CLEAR:
+                    return String.join(":", Enc.encode(p.b32(0)), f[1]);
                 case C_VOTE_OUTCOME:
                 case C_PARTICIPATION:
                 case C_PAYOUT:

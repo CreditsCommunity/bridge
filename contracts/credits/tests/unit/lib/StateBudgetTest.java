@@ -30,6 +30,8 @@ final class StateBudgetTest {
         g.attest = Keys.key(1, 4);
         g.tally = Keys.key(1, 5);
         g.gov = Keys.key(1, 6);
+        g.bonds = Keys.key(1, 9);
+        g.mint = Keys.key(1, 10);
         g.vault = MembersTest.evm(99);
         g.initialSetHash = Keys.key(1, 7);
         g.cap = Long.MAX_VALUE;
@@ -126,6 +128,23 @@ final class StateBudgetTest {
         // at most half of Gov's target (200 KB, the smallest of §5.11): room for each contract's own state.
         // Measured at Task 8: 75,682 B, decisions 47 KB of it (256 keys of 80 and 16 values of 1,200)
         BudgetSupport.assertBudget("lib share", whole, 100 * 1024);
+    }
+
+    /**
+     * Revision 9.6 (spec §5.7, §5.9.3): Exchange and Gov receive no Decision, so their lib share has no
+     * decision table and no decisions dedup window: the core, 4 channel ends (Exchange: sets, credits,
+     * debits, payouts) and two snapshots. Exchange's StateBudgetTest adds its own structures to these.
+     */
+    static void testShareWithoutDecisions() {
+        CsUsdcLib.Chan[] ends = ends(4);
+        Object[] noDecisions = {core(), ends, snap(ends)};
+        int share = BudgetSupport.serializedSize(noDecisions);
+        CsUsdcLib.Chan[] all = ends(10);
+        int full = BudgetSupport.serializedSize(new Object[] {core(), decisions(), flags(), all, windows(6), snap(all)});
+        int table = BudgetSupport.serializedSize(decisions());
+        Check.isTrue(share + table <= full, "the share without decisions leaves the decision table out");
+        // the 47 KB decision table is gone: what is left is the core (copy of 64, genesis) and the ends
+        BudgetSupport.assertBudget("lib share without decisions (Exchange, Gov)", share, 32 * 1024);
     }
 
     static void testAssertBudgetFails() {

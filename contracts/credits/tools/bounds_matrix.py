@@ -14,7 +14,10 @@ file gen/<C>.java and a builder tests/bounds/<c>.py. Then:
 - any other push measures the contracts whose gen/<C>.java or tests/bounds/<c>.py changed, and every
   one when tests/perf_bounds.py or tests/bounds/__init__.py changed.
 
-Exit 1 when a non-test contract of manifest.json has no builder: its bounds would never be measured.
+Exit 1 when a non-test contract of manifest.json has no builder: its bounds would never be measured,
+unless its manifest entry carries the exemption "bounds": "pending:T<n>" (the task that adds the builder;
+Task 9 ruling). Every exemption is printed on every run, never silent, and an exemption on a contract
+whose builder exists also exits 1: the builder task must remove it.
 The controller batches pushes that change lib or shared modules (each changes every gen/ file).
 """
 import argparse
@@ -39,11 +42,30 @@ def measurable(root: pathlib.Path = CREDITS) -> list:
                   if (root / "tests" / "bounds" / f"{short(p.stem)}.py").is_file())
 
 
+def _contracts(root: pathlib.Path) -> dict:
+    return json.loads((root / "manifest.json").read_text())["contracts"]
+
+
+def _has_builder(root: pathlib.Path, contract: str) -> bool:
+    return (root / "tests" / "bounds" / f"{short(contract)}.py").is_file()
+
+
+def pending(root: pathlib.Path = CREDITS) -> dict:
+    """{contract: "pending:T<n>"}: the non-test contracts exempted until their bounds task."""
+    return {c: e["bounds"] for c, e in sorted(_contracts(root).items()) if not e.get("test") and "bounds" in e}
+
+
 def missing_builders(root: pathlib.Path = CREDITS) -> list:
-    """Non-test contracts of manifest.json without tests/bounds/<c>.py: the gate would measure nothing."""
-    m = json.loads((root / "manifest.json").read_text())
-    return sorted(c for c, e in m["contracts"].items()
-                  if not e.get("test") and not (root / "tests" / "bounds" / f"{short(c)}.py").is_file())
+    """Non-test contracts of manifest.json without tests/bounds/<c>.py and without an exemption: the gate
+    would measure nothing."""
+    exempt = pending(root)
+    return sorted(c for c, e in _contracts(root).items()
+                  if not e.get("test") and c not in exempt and not _has_builder(root, c))
+
+
+def stale_exemptions(root: pathlib.Path = CREDITS) -> list:
+    """Exempted contracts whose builder exists: the exemption must go (Task 9 ruling)."""
+    return sorted(c for c in pending(root) if _has_builder(root, c))
 
 
 def select(available: list, *, event: str, ref: str, changed, request: str = "") -> list:
@@ -78,7 +100,7 @@ def changed_files(before: str, after: str):
     return [line for line in out.stdout.splitlines() if line]
 
 
-def main(argv=None):
+def main(argv=None, root: pathlib.Path = CREDITS):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--event", required=True)
     ap.add_argument("--ref", required=True)
@@ -86,14 +108,21 @@ def main(argv=None):
     ap.add_argument("--after", default="HEAD")
     ap.add_argument("--request", default="")
     a = ap.parse_args(argv)
-    missing = missing_builders()
-    if missing:
-        print(f"bounds: no builder tests/bounds/<c>.py for {missing}: every non-test contract needs one",
+    for c, why in pending(root).items():
+        print(f"bounds: {c} {why}: no bounds builder yet, not measured", file=sys.stderr)
+    stale = stale_exemptions(root)
+    if stale:
+        print(f"bounds: {stale} have a builder and still an exemption \"bounds\": \"pending:T<n>\": remove it",
               file=sys.stderr)
+        return 1
+    missing = missing_builders(root)
+    if missing:
+        print(f"bounds: no builder tests/bounds/<c>.py for {missing}: every non-test contract needs one "
+              f"(or the exemption \"bounds\": \"pending:T<n>\" until its bounds task)", file=sys.stderr)
         return 1
     changed = None if a.event == "workflow_dispatch" else changed_files(a.before, a.after)
     try:
-        out = select(measurable(), event=a.event, ref=a.ref, changed=changed, request=a.request)
+        out = select(measurable(root), event=a.event, ref=a.ref, changed=changed, request=a.request)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 1

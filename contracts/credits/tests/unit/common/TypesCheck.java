@@ -9,7 +9,8 @@ final class TypesCheck {
     /** The catalogue order of Cert.C_* (plan "Certificate catalogue"). */
     static final String[] NAMES = {"SignerSet", "Genesis", "VaultView", "Mint", "Burn", "ExchangeCredit",
         "ExchangeDebits", "Slashed", "RelayerFlag", "RelayerStatus", "ConditionsDay", "VoteOutcome",
-        "BootstrapConditions", "Participation", "Payees", "Payout", "Decision"};
+        "BootstrapConditions", "Participation", "Payees", "Payout", "Decision", "FalseClaim", "BondClear", "BandDay",
+        "MintOrder"};
 
     private TypesCheck() {
     }

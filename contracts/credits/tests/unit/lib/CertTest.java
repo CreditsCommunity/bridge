@@ -15,7 +15,8 @@ final class CertTest {
     static final long CHAIN = 80002L;
     static final String[] NAMES = {"SignerSet", "Genesis", "VaultView", "Mint", "Burn", "ExchangeCredit",
         "ExchangeDebits", "Slashed", "RelayerFlag", "RelayerStatus", "ConditionsDay", "VoteOutcome",
-        "BootstrapConditions", "Participation", "Payees", "Payout", "Decision"};
+        "BootstrapConditions", "Participation", "Payees", "Payout", "Decision", "FalseClaim", "BondClear", "BandDay",
+        "MintOrder"};
 
     static String hx(byte[] b) {
         return CsUsdcLib.Enc.of(b);
@@ -95,7 +96,7 @@ final class CertTest {
     // ---- type strings and vectors -------------------------------------------------------------------
 
     static void testTypeStringsVerbatim() {
-        Check.eq(17, CsUsdcLib.Cert.TYPES.length);
+        Check.eq(21, CsUsdcLib.Cert.TYPES.length);
         for (int i = 0; i < NAMES.length; i++) {
             Check.isTrue(CsUsdcLib.Cert.TYPES[i].startsWith(NAMES[i] + "("), NAMES[i] + " at " + i);
         }
@@ -105,14 +106,26 @@ final class CertTest {
         Check.eq(8, CsUsdcLib.Cert.C_RELAYER_FLAG);
         Check.eq(12, CsUsdcLib.Cert.C_BOOTSTRAP_CONDITIONS);
         Check.eq(16, CsUsdcLib.Cert.C_DECISION);
+        // revision 9.6: the four new types appended, the first 17 indexes unchanged
+        Check.eq(17, CsUsdcLib.Cert.C_FALSE_CLAIM);
+        Check.eq(18, CsUsdcLib.Cert.C_BOND_CLEAR);
+        Check.eq(19, CsUsdcLib.Cert.C_BAND_DAY);
+        Check.eq(20, CsUsdcLib.Cert.C_MINT_ORDER);
+        Check.eq("BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)",
+                CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_BOND_CLEAR]);
+        Check.eq("BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)",
+                CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_BAND_DAY]);
+        Check.eq("Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,"
+                + "bytes32 gov,bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,"
+                + "uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_GENESIS]);
 
         // SignerSet: the vault's type string (eip712.json, vault plan)
         Map<String, Object> ss = TestJson.vector(TestJson.vectors("eip712.json"), "signerset-3");
         Check.eq(ss.get("typeString"), CsUsdcLib.Cert.TYPES[0]);
         Check.eq(ss.get("typeHash"), hx(kec(CsUsdcLib.Cert.TYPES[0])));
 
-        // the 16 cert-domain types: one vector each in certs.json, same string, same typeHash
-        boolean[] seen = new boolean[17];
+        // the 20 cert-domain types: one vector each in certs.json, same string, same typeHash
+        boolean[] seen = new boolean[21];
         for (Object o : TestJson.list(certs().get("vectors"))) {
             Map<String, Object> v = TestJson.obj(o);
             int t = Arrays.asList(NAMES).indexOf((String) v.get("primaryType"));
@@ -123,7 +136,7 @@ final class CertTest {
             Check.eq(v.get("typeHash"), hx(kec(CsUsdcLib.Cert.TYPES[t])));
             Check.isTrue(CsUsdcLib.Cert.TYPES[t].startsWith(NAMES[t] + "(bytes32 bridge,"), "bridge first");
         }
-        for (int t = 1; t < 17; t++) {
+        for (int t = 1; t < 21; t++) {
             Check.isTrue(seen[t], "vector of " + NAMES[t]);
         }
     }
@@ -236,7 +249,7 @@ final class CertTest {
             }
             n++;
         }
-        Check.eq(16, n);
+        Check.eq(20, n);
     }
 
     // ---- thresholds and signatures ------------------------------------------------------------------
@@ -432,6 +445,42 @@ final class CertTest {
         Check.throwsPrefix("mismatch", () -> CsUsdcLib.Cert.parse("SignerSet", "1|1", MembersTest.set(0, 1), bridge()));
     }
 
+    /**
+     * Task 9 (revision 9.6): the matrix's noncanonical rewrites (harness matrix/checks.py noncanonical: a trailing
+     * '|', a leading space, 0X, a leading 0 or '+' on each integer, upper-case hex, a missing last field) of the
+     * four appended types' vectors are each refused `mismatch`; the vector itself parses.
+     */
+    static void testNoncanonicalNewTypes() {
+        for (String name : new String[]{"falseclaim", "bondclear", "bandday", "mintorder"}) {
+            Map<String, Object> v = TestJson.vector(certs(), name);
+            String type = (String) v.get("primaryType");
+            String fields = (String) v.get("fields");
+            CsUsdcLib.Cert.parse(type, fields, "", bridge());
+            String[] fs = fields.split("\\|", -1);
+            List<String> variants = new ArrayList<>(Arrays.asList(fields + "|", " " + fields,
+                    fields.replaceFirst("0x", "0X"), String.join("|", Arrays.copyOf(fs, fs.length - 1))));
+            for (int i = 0; i < fs.length; i++) {
+                String[] g = fs.clone();
+                if (fs[i].matches("[0-9]+")) {
+                    g[i] = "0" + fs[i];
+                    variants.add(String.join("|", g));
+                    g[i] = "+" + fs[i];
+                    variants.add(String.join("|", g));
+                } else if (fs[i].startsWith("0x") && fs[i].substring(2).matches(".*[a-f].*")) {
+                    g[i] = "0x" + fs[i].substring(2).toUpperCase();
+                    variants.add(String.join("|", g));
+                }
+            }
+            for (String b : variants) {
+                if (!b.equals(fields)) {
+                    Check.throwsPrefix("mismatch", () -> CsUsdcLib.Cert.parse(type, b, "", bridge()));
+                }
+            }
+            // none of the four carries a payload
+            Check.throwsPrefix("mismatch", () -> CsUsdcLib.Cert.parse(type, fields, "x", bridge()));
+        }
+    }
+
     static void testPayloadAndSignatureCaps() {
         String p4096 = "1".repeat(4096);
         CsUsdcLib.Cert.parse("ConditionsDay", "5|" + hx(kec(p4096)), p4096, bridge());
@@ -546,7 +595,7 @@ final class CertTest {
         String a = "0x" + "ab".repeat(20);
         Check.eq("5", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("SignerSet", "5|1", MembersTest.set(0, 2), b)));
         Check.eq("0", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Genesis",
-                z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + a + "|" + z + "|1|1|1|1|" + z, "", b)));
+                z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + a + "|" + z + "|1|1|1|1|" + z, "", b)));
         Check.eq("1700", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("VaultView", "1700|1|2|3|4|5|0|9223372036854775807", "", b)));
         Check.eq("7", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Mint", "7|" + node + "|1|1|" + z, "", b)));
         Check.eq("4", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Burn", "4|0|" + node + "|" + a + "|1|" + z + "|" + a, "", b)));
@@ -562,6 +611,11 @@ final class CertTest {
         Check.eq("12:" + w, CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Payees", "12|" + node + "|" + ph, "", b)));
         Check.eq("12:0", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Payout", "12|0|" + ph, "", b)));
         Check.eq("77", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Decision", "77|9|1|" + z + "|" + z + "|1700", "k|v", b)));
+        // revision 9.6 (Decision 7): falseId; nodeWallet:exitNonce; day; depositId
+        Check.eq("5", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("FalseClaim", "5|" + a + "|4|" + z + "|" + node + "|1700", "", b)));
+        Check.eq(w + ":3", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("BondClear", node + "|3|1700", "", b)));
+        Check.eq("20454", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("BandDay", "20454|50000|40000|100000", "", b)));
+        Check.eq("8", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("MintOrder", "8|" + node + "|1|2|3|0", "", b)));
         // the vectors' keys (checked in testVectors too)
         for (Object o : TestJson.list(certs().get("vectors"))) {
             Map<String, Object> v = TestJson.obj(o);

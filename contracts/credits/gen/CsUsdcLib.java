@@ -882,8 +882,8 @@ final class CsUsdcLib {
 //! module: Cert
 //! requires: Enc Err Secp
     /**
-     * Certificates (spec §5.4; plan Decisions 6 and 7, Tasks 6 and 6b). The statics hold the 17 type
-     * strings of the catalogue (a contract with a manifest "types" list carries only its own, plus
+     * Certificates (spec §5.4; plan Decisions 6 and 7, Tasks 6 and 6b). The statics hold the 21 type
+     * strings of the catalogue (the four of revision 9.6 appended as 17-20) (a contract with a manifest "types" list carries only its own, plus
      * SignerSet and Genesis; the others are null at the same index), the canonical relay text, struct
      * hashes in the domain CreditsUsdcBridgeCert (SignerSet: the vault's, through Members), keys, and
      * signature counting against a copy. An instance is one parsed certificate: type, the canonical
@@ -895,7 +895,7 @@ final class CsUsdcLib {
         // tools/assemble.py (TYPE_LINE) nulls the lines of the types a contract does not list.
         static final String[] TYPES = {
             "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)", // type:SignerSet
-            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
+            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
             "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)", // type:VaultView
             "Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)", // type:Mint
             "Burn(bytes32 bridge,uint64 withdrawalId,uint8 kind,bytes32 from,address to,uint256 amount,bytes32 creditsTo,address fallback)", // type:Burn
@@ -911,6 +911,10 @@ final class CsUsdcLib {
             "Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)", // type:Payees
             "Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)", // type:Payout
             "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
+            "FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,uint64 provedAt)", // type:FalseClaim
+            "BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)", // type:BondClear
+            "BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)", // type:BandDay
+            "MintOrder(bytes32 bridge,uint64 depositId,bytes32 to,uint256 net,uint256 fee,uint256 conversion,uint64 maxCsPrice)", // type:MintOrder
         };
         static final int C_SIGNER_SET = 0;
         static final int C_GENESIS = 1;
@@ -929,6 +933,10 @@ final class CsUsdcLib {
         static final int C_PAYEES = 14;
         static final int C_PAYOUT = 15;
         static final int C_DECISION = 16;
+        static final int C_FALSE_CLAIM = 17;
+        static final int C_BOND_CLEAR = 18;
+        static final int C_BAND_DAY = 19;
+        static final int C_MINT_ORDER = 20;
         static final String NAME = "CreditsUsdcBridgeCert";
         static final int MAX_PAYLOAD = 4096;
         /** SignerSet payload: 64 entries signer(42):nodeWallet(<=44):evmWallet(42), comma-joined. */
@@ -1148,6 +1156,8 @@ final class CsUsdcLib {
                     return String.join(":", Enc.encode(p.b32(2)), f[0]);
                 case C_PAYEES:
                     return String.join(":", f[0], Enc.encode(p.b32(1)));
+                case C_BOND_CLEAR:
+                    return String.join(":", Enc.encode(p.b32(0)), f[1]);
                 case C_VOTE_OUTCOME:
                 case C_PARTICIPATION:
                 case C_PAYOUT:
@@ -1476,7 +1486,7 @@ final class CsUsdcLib {
 //! module: Genesis
 //! requires: Cert Enc Err
     /**
-     * What a contract keeps of the applied Genesis (§5.14 step 6): the seven keys, the vault, the hash
+     * What a contract keeps of the applied Genesis (§5.14 step 6): the nine keys (revision 9.6: bonds, mint), the vault, the hash
      * of set 0, the vault's initial cap and daily cap and the conservative price (10^-6 units), t0, the
      * versions, and hash = hashStruct(Genesis) (getGenesis, plan Decision 13). Set 0 itself goes to the
      * copy (Copy.genesis), not here.
@@ -1490,6 +1500,8 @@ final class CsUsdcLib {
         byte[] attest;
         byte[] tally;
         byte[] gov;
+        byte[] bonds;
+        byte[] mint;
         String vault;
         byte[] initialSetHash;
         long cap;
@@ -1573,13 +1585,13 @@ final class CsUsdcLib {
             String vs = payload.substring(bar + 1);
             String[] versions = vs.split(",", -1);
             boolean ok = versions.length <= MAX_VERSIONS
-                    && java.util.Arrays.equals(p.b32(12), Enc.text(vs));
+                    && java.util.Arrays.equals(p.b32(14), Enc.text(vs));
             for (int i = 0; ok && i < versions.length; i++) {
                 int len = versions[i].length();
                 ok = len > 0 && len <= MAX_VERSION_LENGTH && (i == 0 || versions[i].compareTo(versions[i - 1]) > 0);
             }
             byte[] h0 = set0.hashStruct(0, false);
-            if (!ok || !java.util.Arrays.equals(h0, p.b32(7))
+            if (!ok || !java.util.Arrays.equals(h0, p.b32(9))
                     || !java.util.Arrays.equals(p.bridge, Enc.credits(registryKey))
                     || !set0Hash.isEmpty() && !set0Hash.equals(Enc.of(h0))) {
                 throw Cert.bad();
@@ -1597,12 +1609,14 @@ final class CsUsdcLib {
             g.attest = p.b32(3);
             g.tally = p.b32(4);
             g.gov = p.b32(5);
-            g.vault = p.addr(6);
+            g.bonds = p.b32(6);
+            g.mint = p.b32(7);
+            g.vault = p.addr(8);
             g.initialSetHash = h0;
-            g.cap = p.units(8);
-            g.dailyCap = p.units(9);
-            g.conservativePrice = p.units(10);
-            g.t0 = p.u64(11);
+            g.cap = p.units(10);
+            g.dailyCap = p.units(11);
+            g.conservativePrice = p.units(12);
+            g.t0 = p.u64(13);
             g.versions = versions;
             g.hash = Cert.hashStruct(p);
             return g;

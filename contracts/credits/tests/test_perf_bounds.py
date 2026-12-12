@@ -181,6 +181,34 @@ def test_matrix_dispatch_request():
         raise AssertionError("an unknown contract is refused")
 
 
+def _tree(tmp_path, contracts, builders):
+    (tmp_path / "tests" / "bounds").mkdir(parents=True)
+    (tmp_path / "manifest.json").write_text(json.dumps({"contracts": contracts}))
+    for b in builders:
+        (tmp_path / "tests" / "bounds" / f"{b}.py").write_text("")
+    return tmp_path
+
+
+def test_exemption_printed_never_silent(tmp_path, capsys):
+    root = _tree(tmp_path, {"CsUsdcExchange": {"bounds": "pending:T11"}, "CsUsdcProbe": {"test": True}}, [])
+    assert bmx.pending(root) == {"CsUsdcExchange": "pending:T11"}
+    assert bmx.missing_builders(root) == []
+    assert bmx.main(["--event", "workflow_dispatch", "--ref", "refs/heads/x"], root=root) == 0
+    assert "CsUsdcExchange pending:T11" in capsys.readouterr().err
+
+
+def test_exemption_refused_when_builder_exists(tmp_path):
+    root = _tree(tmp_path, {"CsUsdcExchange": {"bounds": "pending:T11"}, "CsUsdcToken": {}}, ["exchange"])
+    assert bmx.stale_exemptions(root) == ["CsUsdcExchange"]
+    assert bmx.missing_builders(root) == ["CsUsdcToken"]          # no exemption, no builder: still refused
+    assert bmx.main(["--event", "workflow_dispatch", "--ref", "refs/heads/x"], root=root) == 1
+
+
+def test_exemption_in_this_manifest_has_no_builder():
+    assert bmx.stale_exemptions() == []
+    assert bmx.missing_builders() == []
+
+
 def test_matrix_changed_files_unknown_before():
     assert bmx.changed_files("0" * 40, "HEAD") is None
     assert bmx.changed_files("", "HEAD") is None

@@ -28,6 +28,8 @@
         long lockedAt;
         boolean member;
         boolean everMember;
+        /** Its node wallet or any key of this life was in an applied copy (genesis or SignerSet): its keys stay (M1). */
+        boolean listed;
         long leftAt;
         long exitNonce = -1;
         long exitAt;
@@ -298,8 +300,9 @@
         }
 
         /**
-         * Frees the keys of a bond withdrawn while inert (security review of Task 12). Safe: an inert bond was never
-         * locked, so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
+         * Frees the keys of a bond withdrawn while inert and never listed (security review of Task 12; the caller
+         * checks !locked && !listed). Safe: the bond was never locked and neither its node wallet nor any of its keys
+         * was ever in an applied copy, so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
          * without recording anything, and no done-set holds them); a freed key can be bound again only with its own
          * signature and by the node wallet's own call. Without this a depositor could fill the 2,048 keys for good by
          * binding and withdrawing inert bonds. Keys of a bond that was ever locked stay forever (M1). The wallet
@@ -344,6 +347,7 @@
         static void track(Bond b, Members m, long nonce, long now) {
             int i = m.indexOfNode(b.node);
             if (i >= 0) {
+                b.listed = true;
                 if (!b.member) {
                     b.member = true;
                     b.everMember = true;
@@ -364,10 +368,21 @@
             }
         }
 
-        /** track for every bond, after the copy applied set m (the genesis or a SignerSet). */
+        /**
+         * track for every bond, after the copy applied set m (the genesis or a SignerSet), and marks `listed` the bond
+         * of this life of every key m lists. Idempotent for the same copy: bindBond and bindUpdate call it again so a
+         * key bound while it is already in the copy is marked too.
+         */
         void members(Members m, long nonce, long now) {
             for (Bond b : bonds.values()) {
                 track(b, m, nonce, now);
+            }
+            for (String signer : m.signers) {
+                int k = Recs.find(keys, KEY, Enc.evm20(signer), 20);
+                Bond b = k < 0 ? null : bond(Recs.slice(keys, k * KEY + 20, 32));
+                if (b != null && Recs.getInt(keys, k * KEY + 68) == b.life) {
+                    b.listed = true;
+                }
             }
         }
 

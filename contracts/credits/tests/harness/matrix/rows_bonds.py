@@ -55,6 +55,10 @@ def next_set(env):
     return env.signer.signer_set(1, [r.member(1) for r in env.founders])
 
 
+def older_status(env):
+    return env.signer.cert("RelayerStatus", [6, 0, env.founders[0].node, benv.RS_ACTIVE, env.founders[0].ret, 0, 0])
+
+
 def status(env):
     return env.signer.cert("RelayerStatus", [7, 0, env.founders[0].node, benv.RS_INACTIVE, env.founders[0].ret, 0, 0])
 
@@ -64,9 +68,7 @@ ROWS = [
         {"threshold_edge", "replay", "replay_same_block", "noncanonical"}),
     Row("SignerSet", "Bonds", next_set,
         {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}),
-    # superseded_seq is not declared: on a superseding channel target an older seq is counted on its first receipt
-    # and answers `received` (spec §7.11, Decision 18), `done` only when repeated (test_bonds.py
-    # test_status_seq_survives_compaction and test_old_newest_status_applied_below_seqwin cover both)
     Row("RelayerStatus", "Bonds", status,
-        {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}),
+        {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis", "superseded_seq"},
+        older=older_status, superseding=True),
 ]

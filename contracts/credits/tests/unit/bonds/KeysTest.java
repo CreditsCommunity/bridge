@@ -133,4 +133,18 @@ final class KeysTest {
         Check.eq(9L, s.statusSeq(node));                     // N7 and the nonce floor (M5) survive the free
         Check.eq(nonce + 1, s.nextNonce(node));
     }
+
+    /** A bond is listed when its node wallet or any key of its life is in an applied copy (coordinator ruling). */
+    static void testListedByNodeOrKey() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond a = BondsTest.bound(s, 0, T0);
+        CsUsdcBonds.Bond b = BondsTest.bound(s, 1, T0);
+        CsUsdcBonds.Bond c = BondsTest.bound(s, 2, T0);
+        // node 3's slot lists b's key (signer(1)); node 0 is listed by itself
+        String set = BondsTest.members(0) + "," + BondsTest.signer(1) + ":" + Keys.wallet(2, 3) + ":"
+                + String.format("0x%040x", 1003);
+        s.members(CsUsdcBonds.Members.parse(set), 1, T0);
+        Check.isTrue(a.listed && b.listed && !c.listed, "listed by node or by key");
+        Check.isTrue(!b.member, "a key listing is not membership");
+    }
 }

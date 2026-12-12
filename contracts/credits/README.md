@@ -250,7 +250,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`; complete) | 11 | **73,262** | 23 | **75,104** (75,182 / 75,104) |
 | `CsUsdcBonds` (unpruned text, for comparison; `build.py` Polygon constants) | 12 | 87,404 | 33 | 89,381 |
 | **`CsUsdcBonds`** (pruned, the deployable `gen/`) | 12 | **81,431** | 31 | **83,465** (83,543 / 83,465) |
-| **`CsUsdcBonds`** (pruned; security fixes: owner-only binding, inert keys freed) | 12 fix | **81,893** | 31 | **83,927** (84,005 / 83,927) |
+| `CsUsdcBonds` (pruned; security fixes: owner-only binding, inert keys freed) | 12 fix | 81,893 | 31 | 83,927 (84,005 / 83,927) |
+| **`CsUsdcBonds`** (pruned; fix 2: listed keys kept, no lazy emission) | 12 fix 2 | **81,696** | 31 | **83,730** (83,808 / 83,730) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -442,22 +443,25 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   `bondAmount`, with its set-0 key bound in its current life (`bond`), and locks only the members whose signature the
   engine recovered (the hook gets the member-index mask). Every other bond is inert until its owner's `lockBond()`:
   membership locks nothing, a `FalseClaim` or `slashUnbound` naming it throws `state: inert`, a `RelayerStatus` updates
-  only the wallet's `statusSeq`, and `withdrawBond` pays it at any time and frees its keys (an inert bond's keys were
-  never reachable by any certificate; without this, bind-and-withdraw cycles would fill the 2,048 keys for good; keys
-  of a bond ever locked stay forever, and the wallet record, with its nonce floor and `statusSeq`, always stays). `getState` lists `unbonded` (members without a
+  only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
+  locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
+  keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
+  good. Keys of a bond ever locked or listed stay forever (M1); the wallet record (nonce floor, `statusSeq`) stays. `getState` lists `unbonded` (members without a
   locked held bond) and `unboundKeys` (members whose key in the copy is not bound to them). A second genesis is `done`
   before the hook.
 - **Statuses** (`RelayerStatus`, majority): applied when its `seq` is above the wallet's `statusSeq` (2,048 wallets,
   kept after compaction, N7; seqs start at 1), also for a wallet with no bond. A locked bond mirrors it and starts
   leaving on `Exiting`, `Exited`, `Rejected`, `Cancelled`, or `Slashed` without a slash here (H5); `Inactive` keeps the
-  bond. An older `seq` is counted on its first receipt and answers `received` (spec §7.11), then `done`; the `statuses`
+  bond. An older `seq` is counted on its first receipt and answers `received` (spec §7.11), then `done` (the matrix
+  check `superseded_seq` expects this for rows marked `superseding`; Review Focus 2 is read against §7.11); the `statuses`
   `SeqWin` governs counting only (`getCertDone`: `applied`, `received`, `late`, `stale`, `none`).
 - **Releases of a locked bond** (`withdrawBond`, to `csReturn`, the record compacted): a wallet never in Bonds' copy 7
-  days after `Cancelled`/`Rejected`, 180 days after its lock (the valve), or 30 days after it started leaving; a
-  `Rejected` one not withdrawn is emitted by the lazy update 30 days after, one per call, only in a method that emits
-  nothing itself and is not `relay` (`BondGate.LAZY`: `bindBond`, `bindUpdate`, `lockBond`, `leaveBond`, `slashUnbound`,
-  `appeal`). A former member needs its leave, the exit from the copy, 30 days after it and after the vault view showing
-  it, and its `BondClear` (Task 14); while blocked, a member at the block needs a `bondRelease`.
+  days after `Cancelled`/`Rejected`, 180 days after its lock (the valve), or 30 days after it started leaving. **No lazy
+  emission** (coordinator ruling): an emitted transfer to a contract fails the whole call at the node after the contract
+  ran, so a lazy release to a contract `csReturn` would fail other users' calls; a `Rejected` bond stays withdrawable
+  by its owner (SPEC-AMEND §5.6.3 item 3, Task 38). A former member needs its leave, the exit from the copy, 30 days
+  after it and after the vault view showing it, and its `BondClear` (Task 14); while blocked, a member at the block
+  needs a `bondRelease`.
 - **Copy and decisions.** `SignerSet` is applied as the vault does, with no exclusion (M7); the slashed mask (wallets
   Bonds slashed, Task 13) is computed from the current copy at each count, for the other types only. Bonds tracks
   each bond's membership (exitNonce, exitAt, the key the copy lists and since when). `Decision` goes through

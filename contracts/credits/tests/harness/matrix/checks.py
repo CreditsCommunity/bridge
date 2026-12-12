@@ -33,6 +33,9 @@ class Row:
     build: Callable
     checks: set
     older: Callable | None = None
+    # a superseding channel target (spec §7.11: statuses, flags.<source>): an older seq is counted on its first
+    # receipt and answers `received`, then `done` on a repeat (Review Focus 2 read against §7.11, Task 12)
+    superseding: bool = False
 
     def __post_init__(self):
         unknown = set(self.checks) - set(CHECK_NAMES)
@@ -152,10 +155,14 @@ def noncanonical(env, row):
 
 
 def superseded_seq(env, row):
-    """The newer certificate first, then one with an older seq for the same subject: `done`."""
+    """The newer certificate first, then one with an older seq for the same subject: `done`. On a superseding channel
+    target the older one is first counted, not applied (`received`, spec §7.11), and `done` when repeated."""
     c = env.contract(row.target)
     c.relay(env.who, row.build(env))
-    _refused(env, c, row.older(env), "done")
+    older = row.older(env)
+    if row.superseding:
+        assert c.relay(env.who, older) == "received"
+    _refused(env, c, older, "done")
 
 
 CHECKS = [threshold_edge, replay, replay_same_block, wrong_target, stale_set, lag, before_genesis, noncanonical,

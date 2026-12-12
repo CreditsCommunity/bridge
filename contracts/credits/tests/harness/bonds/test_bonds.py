@@ -230,22 +230,30 @@ def test_released_7_days_after_cancelled_or_rejected(deploy, clock):
         withdraws(b, a)
 
 
-def test_rejected_emitted_after_30_days(deploy, clock):
-    """A Rejected bond not withdrawn is emitted to csReturn by the lazy update 30 days after (one per call, only in
-    a method that emits nothing itself and is not relay)."""
+def test_rejected_bond_never_emitted_lazily_contract_csreturn(deploy, clock):
+    """Coordinator ruling (Task 12): a lazy emission must never fail a user's call. An emitted transfer to a contract
+    fails the whole call at the node, after the contract ran, so Bonds never emits lazily: 30 days after a Rejected
+    status other users' calls succeed and emit nothing, and the bond stays for its owner's withdrawBond."""
     b, f = linked(deploy, clock)
-    a = locked_applicant(b)
+    probe = deploy("CsUsdcProbe")                                  # a contract address as the csReturn
+    a = Relayer("a0")
+    a.ret = certs.b58decode(probe.address)
+    b.bonded(a)
+    b.c.ok(a.node, "lockBond")
     other = b.bonded(Relayer("a1"))
     b.status(a, 1, RS_REJECTED)
-    clock.advance(days=30, ms=-1)
-    res = b.c.call(other.node, "lockBond")
+    clock.advance(days=30)
+    for who, method, args in ((other.node, "lockBond", ()),
+                              (b.relayer, "leaveBond", (cm.S(other.b58), cm.L(1), cm.S(other.leave_sig(1))))):
+        res = b.c.call(who, method, *args)
+        assert res["ok"] and not res["emitted"], res["error"]
+    late = Relayer("a2")
+    b.pay(late)
+    res = b.c.call(late.node, "bindBond", *b.bind_args(late))
     assert res["ok"] and not res["emitted"]
-    clock.advance(ms=1)
-    assert b.status(f[0], 2, RS_ACTIVE) == "applied"              # relay never emits
-    assert b.bond(a) != {}
-    res = b.c.call(f[1].node, "leaveBond", cm.S(other.b58), cm.L(1), cm.S(other.leave_sig(1)))
-    assert res["ok"] and emitted(res) == [(cm.b58(a.ret), CS)]
-    assert b.bond(a) == {}
+    assert b.bond(a)["bondCs"] == "100000.000000"
+    res = b.c.call(a.node, "withdrawBond")                         # the explicit path (the executor harness does not
+    assert res["ok"] and emitted(res) == [(probe.address, CS)]     # refuse a transfer to a contract; the node does)
 
 
 def test_valve_180_days_never_member(deploy, clock):
@@ -442,3 +450,20 @@ def test_inert_withdraw_frees_keys(deploy, clock):
     withdraws(b, a)
     assert keys() == k0 + 1
     assert b.c.get("getKey", cm.S(a.signer(32))).startswith(a.b58 + "|")
+
+
+def test_listed_inert_bond_keeps_keys(deploy, clock):
+    """Coordinator ruling (Task 12): an inert bond whose node wallet or key was in an applied copy keeps its keys after
+    its withdrawal (M1): a set-0 founder that did not sign, and a bond added by a SignerSet. A never-listed one frees."""
+    b = Env(deploy, clock)
+    f = b.founders(3)
+    b.genesis(f, signers=[0, 1])
+    added = b.bonded(Relayer("a0"))
+    never = b.bonded(Relayer("a1"))
+    b.signer_set(1, [r.member() for r in f + [added]], [r.keys[0] for r in f + [added]])
+    for r in (f[2], added):
+        assert b.bond(r)["locked"] == "0"
+        withdraws(b, r)
+        assert b.c.get("getKey", cm.S(r.signer(0))).startswith(r.b58 + "|")
+    withdraws(b, never)
+    assert b.c.get("getKey", cm.S(never.signer(0))) == ""

@@ -25,7 +25,6 @@ public class CsUsdcBonds extends SmartContract {
     static final long BOND_MIN_PAYMENT = 10000L;
     static final long DAY_MS = 86_400_000L;
     static final long APPLICANT_MS = 7L * DAY_MS;
-    static final long REJECTED_EMIT_MS = 30L * DAY_MS;
     static final long VALVE_MS = 180L * DAY_MS;
     static final long EXIT_MS = 30L * DAY_MS;
     static final int MAX_FALSE_ID = 2048;
@@ -89,9 +88,11 @@ public class CsUsdcBonds extends SmartContract {
     }
 
     /**
-     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken), the
-     * decisions that are due, and, in a method that emits nothing itself and is not relay (BondGate.LAZY), the
-     * emission of one Rejected applicant's bond 30 days after its status (§5.6.3 item 3). Then the gate (§5.12).
+     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken) and the
+     * decisions that are due. Then the gate (§5.12). No lazy emission (coordinator ruling, Task 12): an emitted
+     * transfer to a contract fails the whole call at the node, after the contract ran, so a lazy release of a
+     * Rejected bond to a contract csReturn would fail other users' calls; a Rejected bond stays withdrawable by its
+     * owner (withdrawBond, from 7 days after the status).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
@@ -102,18 +103,6 @@ public class CsUsdcBonds extends SmartContract {
         }
         if (linked()) {
             decisions.runDue(now, false, new Target(now), b);
-            if (BondGate.lazy(method)) {
-                for (Bond x : bonds.bonds.values()) {
-                    if (x.locked && !x.everMember && x.status == RS_REJECTED && x.held()
-                            && now >= x.statusAt + REJECTED_EMIT_MS) {
-                        if (b.take()) {
-                            bonds.bonds.remove(Enc.of(x.node));
-                            emit(x.ret, x.cs);
-                        }
-                        break;
-                    }
-                }
-            }
         }
         BondGate.check(method, linked(), life.blocked);
         return now;
@@ -336,7 +325,7 @@ public class CsUsdcBonds extends SmartContract {
         Bind.verify(EVM_CHAIN_ID, bridge(), node, evmWallet, evmSigner, r, nonce, walletSig, signerSig);
         Bond b = bonds.bind(node, evmWallet, evmSigner, r, nonce, now);
         if (linked()) {
-            Bonds.track(b, members(), core.copy.nonce, now);
+            bonds.members(members(), core.copy.nonce, now);
         }
         return "bound";
     }
@@ -376,6 +365,9 @@ public class CsUsdcBonds extends SmartContract {
         }
         Bind.verify(EVM_CHAIN_ID, bridge(), b.node, b.evm, evmSigner, r, nonce, walletSig, walletOnly ? null : signerSig);
         bonds.update(b, evmSigner, r, nonce, now, own);
+        if (linked()) {
+            bonds.members(members(), core.copy.nonce, now);
+        }
         return "applied";
     }
 
@@ -415,7 +407,7 @@ public class CsUsdcBonds extends SmartContract {
 
     /**
      * withdrawBond() (W, §5.6.3 items 3-4, §5.6.5): emits the caller's bond to csReturn and compacts the record.
-     * Before the genesis and for an inert bond: at any time, and its keys are freed (Bonds.free). A locked bond, not
+     * Before the genesis and for an inert bond: at any time, and its keys are freed when it was never listed in an applied copy (Bonds.free). A locked bond, not
      * slashed, and not held by the end of life: a node wallet never in Bonds' copy 7 days after Cancelled or
      * Rejected, 180 days after its lock, or 30 days after it started leaving; a former member after leaving, out of
      * the copy since exitNonce for 30 days, the vault view showing it (removedFromVaultAt + 30 days) and its
@@ -450,7 +442,7 @@ public class CsUsdcBonds extends SmartContract {
             }
         }
         bonds.bonds.remove(Enc.of(node));
-        if (!b.locked) {
+        if (!b.locked && !b.listed) {
             bonds.free(b);
         }
         emit(b.ret, b.cs);

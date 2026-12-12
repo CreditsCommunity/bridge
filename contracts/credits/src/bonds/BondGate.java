@@ -4,13 +4,11 @@
      * Bonds' rows of the state matrix (spec §5.12; a per-contract name, Task 9 ruling): Unlinked before the
      * genesis, then Normal, with the block on top. Bonds has no pause. Getters and relay are open in every state
      * (relay accepts only Genesis before Normal, in the contract). A closed column throws `state`, a Normal
-     * method closed by the block `blocked`. LAZY marks the methods that emit nothing themselves and are not relay:
-     * only they run the lazy emission of a Rejected bond (one emitted transfer per call).
+     * method closed by the block `blocked`.
      */
     static final class BondGate {
         static final int UNLINKED = 1;
         static final int NOT_BLOCKED = 2;
-        static final int LAZY = 4;
         static final int M_RELAY = 0;
         static final int M_BOND = 1;
         static final int M_BIND = 2;
@@ -28,15 +26,15 @@
         static final int[] ROWS = {
             UNLINKED,                           // relay
             UNLINKED | NOT_BLOCKED,             // payable bond
-            UNLINKED | NOT_BLOCKED | LAZY,      // bindBond
-            UNLINKED | LAZY,                    // bindUpdate
-            LAZY,                               // lockBond
-            LAZY,                               // leaveBond
+            UNLINKED | NOT_BLOCKED,             // bindBond
+            UNLINKED,                           // bindUpdate
+            0,                                  // lockBond
+            0,                                  // leaveBond
             UNLINKED,                           // withdrawBondDeposit
             UNLINKED,                           // withdrawBond
             0,                                  // releaseExcessBond
-            LAZY,                               // slashUnbound
-            LAZY,                               // appeal
+            0,                                  // slashUnbound
+            0,                                  // appeal
             0,                                  // returnSlash
             0,                                  // payReserve
         };
@@ -52,9 +50,5 @@
             if (blocked && (row & NOT_BLOCKED) != 0) {
                 throw Err.err("blocked", "closed");
             }
-        }
-
-        static boolean lazy(int method) {
-            return (ROWS[method] & LAZY) != 0;
         }
     }

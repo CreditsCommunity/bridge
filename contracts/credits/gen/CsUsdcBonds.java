@@ -26,7 +26,6 @@ public class CsUsdcBonds extends SmartContract {
     static final long BOND_MIN_PAYMENT = 10000L;
     static final long DAY_MS = 86_400_000L;
     static final long APPLICANT_MS = 7L * DAY_MS;
-    static final long REJECTED_EMIT_MS = 30L * DAY_MS;
     static final long VALVE_MS = 180L * DAY_MS;
     static final long EXIT_MS = 30L * DAY_MS;
     static final int MAX_FALSE_ID = 2048;
@@ -90,9 +89,11 @@ public class CsUsdcBonds extends SmartContract {
     }
 
     /**
-     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken), the
-     * decisions that are due, and, in a method that emits nothing itself and is not relay (BondGate.LAZY), the
-     * emission of one Rejected applicant's bond 30 days after its status (§5.6.3 item 3). Then the gate (§5.12).
+     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken) and the
+     * decisions that are due. Then the gate (§5.12). No lazy emission (coordinator ruling, Task 12): an emitted
+     * transfer to a contract fails the whole call at the node, after the contract ran, so a lazy release of a
+     * Rejected bond to a contract csReturn would fail other users' calls; a Rejected bond stays withdrawable by its
+     * owner (withdrawBond, from 7 days after the status).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
@@ -103,18 +104,6 @@ public class CsUsdcBonds extends SmartContract {
         }
         if (linked()) {
             decisions.runDue(now, false, new Target(now), b);
-            if (BondGate.lazy(method)) {
-                for (Bond x : bonds.bonds.values()) {
-                    if (x.locked && !x.everMember && x.status == RS_REJECTED && x.held()
-                            && now >= x.statusAt + REJECTED_EMIT_MS) {
-                        if (b.take()) {
-                            bonds.bonds.remove(Enc.of(x.node));
-                            emit(x.ret, x.cs);
-                        }
-                        break;
-                    }
-                }
-            }
         }
         BondGate.check(method, linked(), life.blocked);
         return now;
@@ -337,7 +326,7 @@ public class CsUsdcBonds extends SmartContract {
         Bind.verify(EVM_CHAIN_ID, bridge(), node, evmWallet, evmSigner, r, nonce, walletSig, signerSig);
         Bond b = bonds.bind(node, evmWallet, evmSigner, r, nonce, now);
         if (linked()) {
-            Bonds.track(b, members(), core.copy.nonce, now);
+            bonds.members(members(), core.copy.nonce, now);
         }
         return "bound";
     }
@@ -377,6 +366,9 @@ public class CsUsdcBonds extends SmartContract {
         }
         Bind.verify(EVM_CHAIN_ID, bridge(), b.node, b.evm, evmSigner, r, nonce, walletSig, walletOnly ? null : signerSig);
         bonds.update(b, evmSigner, r, nonce, now, own);
+        if (linked()) {
+            bonds.members(members(), core.copy.nonce, now);
+        }
         return "applied";
     }
 
@@ -416,7 +408,7 @@ public class CsUsdcBonds extends SmartContract {
 
     /**
      * withdrawBond() (W, §5.6.3 items 3-4, §5.6.5): emits the caller's bond to csReturn and compacts the record.
-     * Before the genesis and for an inert bond: at any time, and its keys are freed (Bonds.free). A locked bond, not
+     * Before the genesis and for an inert bond: at any time, and its keys are freed when it was never listed in an applied copy (Bonds.free). A locked bond, not
      * slashed, and not held by the end of life: a node wallet never in Bonds' copy 7 days after Cancelled or
      * Rejected, 180 days after its lock, or 30 days after it started leaving; a former member after leaving, out of
      * the copy since exitNonce for 30 days, the vault view showing it (removedFromVaultAt + 30 days) and its
@@ -451,7 +443,7 @@ public class CsUsdcBonds extends SmartContract {
             }
         }
         bonds.bonds.remove(Enc.of(node));
-        if (!b.locked) {
+        if (!b.locked && !b.listed) {
             bonds.free(b);
         }
         emit(b.ret, b.cs);
@@ -2428,6 +2420,8 @@ public class CsUsdcBonds extends SmartContract {
         long lockedAt;
         boolean member;
         boolean everMember;
+        /** Its node wallet or any key of this life was in an applied copy (genesis or SignerSet): its keys stay (M1). */
+        boolean listed;
         long leftAt;
         long exitNonce = -1;
         long exitAt;
@@ -2698,8 +2692,9 @@ public class CsUsdcBonds extends SmartContract {
         }
 
         /**
-         * Frees the keys of a bond withdrawn while inert (security review of Task 12). Safe: an inert bond was never
-         * locked, so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
+         * Frees the keys of a bond withdrawn while inert and never listed (security review of Task 12; the caller
+         * checks !locked && !listed). Safe: the bond was never locked and neither its node wallet nor any of its keys
+         * was ever in an applied copy, so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
          * without recording anything, and no done-set holds them); a freed key can be bound again only with its own
          * signature and by the node wallet's own call. Without this a depositor could fill the 2,048 keys for good by
          * binding and withdrawing inert bonds. Keys of a bond that was ever locked stay forever (M1). The wallet
@@ -2744,6 +2739,7 @@ public class CsUsdcBonds extends SmartContract {
         static void track(Bond b, Members m, long nonce, long now) {
             int i = m.indexOfNode(b.node);
             if (i >= 0) {
+                b.listed = true;
                 if (!b.member) {
                     b.member = true;
                     b.everMember = true;
@@ -2764,10 +2760,21 @@ public class CsUsdcBonds extends SmartContract {
             }
         }
 
-        /** track for every bond, after the copy applied set m (the genesis or a SignerSet). */
+        /**
+         * track for every bond, after the copy applied set m (the genesis or a SignerSet), and marks `listed` the bond
+         * of this life of every key m lists. Idempotent for the same copy: bindBond and bindUpdate call it again so a
+         * key bound while it is already in the copy is marked too.
+         */
         void members(Members m, long nonce, long now) {
             for (Bond b : bonds.values()) {
                 track(b, m, nonce, now);
+            }
+            for (String signer : m.signers) {
+                int k = Recs.find(keys, KEY, Enc.evm20(signer), 20);
+                Bond b = k < 0 ? null : bond(Recs.slice(keys, k * KEY + 20, 32));
+                if (b != null && Recs.getInt(keys, k * KEY + 68) == b.life) {
+                    b.listed = true;
+                }
             }
         }
 
@@ -2957,13 +2964,11 @@ public class CsUsdcBonds extends SmartContract {
      * Bonds' rows of the state matrix (spec §5.12; a per-contract name, Task 9 ruling): Unlinked before the
      * genesis, then Normal, with the block on top. Bonds has no pause. Getters and relay are open in every state
      * (relay accepts only Genesis before Normal, in the contract). A closed column throws `state`, a Normal
-     * method closed by the block `blocked`. LAZY marks the methods that emit nothing themselves and are not relay:
-     * only they run the lazy emission of a Rejected bond (one emitted transfer per call).
+     * method closed by the block `blocked`.
      */
     static final class BondGate {
         static final int UNLINKED = 1;
         static final int NOT_BLOCKED = 2;
-        static final int LAZY = 4;
         static final int M_RELAY = 0;
         static final int M_BOND = 1;
         static final int M_BIND = 2;
@@ -2981,15 +2986,15 @@ public class CsUsdcBonds extends SmartContract {
         static final int[] ROWS = {
             UNLINKED,                           // relay
             UNLINKED | NOT_BLOCKED,             // payable bond
-            UNLINKED | NOT_BLOCKED | LAZY,      // bindBond
-            UNLINKED | LAZY,                    // bindUpdate
-            LAZY,                               // lockBond
-            LAZY,                               // leaveBond
+            UNLINKED | NOT_BLOCKED,             // bindBond
+            UNLINKED,                           // bindUpdate
+            0,                                  // lockBond
+            0,                                  // leaveBond
             UNLINKED,                           // withdrawBondDeposit
             UNLINKED,                           // withdrawBond
             0,                                  // releaseExcessBond
-            LAZY,                               // slashUnbound
-            LAZY,                               // appeal
+            0,                                  // slashUnbound
+            0,                                  // appeal
             0,                                  // returnSlash
             0,                                  // payReserve
         };
@@ -3005,10 +3010,6 @@ public class CsUsdcBonds extends SmartContract {
             if (blocked && (row & NOT_BLOCKED) != 0) {
                 throw Err.err("blocked", "closed");
             }
-        }
-
-        static boolean lazy(int method) {
-            return (ROWS[method] & LAZY) != 0;
         }
     }
 }

@@ -20,7 +20,7 @@
 - GitHub Actions: `contract.yml`, and the composite actions `credits-executors` and `credits-testnet`.
 - ProGuard 7.7.0, for an information-only probe and as the upper bound the pruner is compared with.
 
-**Spec:** `docs/spec.md` revision 9.6 is the authority (owner decision 2026-12-12: nine contracts). Revisions 9.3 to 9.5 came from Tasks 5 and 6b; revision 9.6 from the Task 9 stop and the re-partition study (`notes/2026-12-11-bridge-repartition-study.md`, local). The sections used most are:
+**Spec:** `docs/spec.md` revision 9.7 is the authority (nine contracts since revision 9.6, owner decision 2026-12-12; revision 9.7 fixes the review of 9.6, `notes/2026-12-12-spec-rev96-review.md`, local, with the owner's option (b) for H-1). Revisions 9.3 to 9.5 came from Tasks 5 and 6b; revision 9.6 from the Task 9 stop and the re-partition study (`notes/2026-12-11-bridge-repartition-study.md`, local). The sections used most are:
 - §5: §5.1 the nine contracts, §5.4 certificates, §5.5 Token, §5.5b Mint, §5.6 Custody and Bonds, §5.7 Exchange, §5.11 budgets, §5.14 genesis and waves, §5.15 sizes and the pruner;
 - §3.3 items 25 and 32–37 (the accepted costs of revision 9.6);
 - §7.6, §7.10, §7.11, §10, §11, §12, §13.
@@ -160,10 +160,10 @@ Also:
      - Task 11, `test_payout_part_64_and_65_wallets`;
      - Task 31, `test_payees_16_and_17`;
      - Task 14, `test_reserve_list_16_and_17`.
-6. **The trust boundaries of revision 9.6.**
-   - Inputs: a `FalseClaim` at `T` below the majority (N = 14); a `BondClear` one signature below `ceil(2N/3)`; a `BondClear` of an earlier `exitNonce`; a self-proof; a `BandDay` one tick beyond the ratchet; a `MintOrder` above a hard cap or with a fee while blocked.
-   - Expected: each refused (`signature`, `state` or `cap`) or, for the self-proof, a slash without a prover share.
-   - Pinned in: Task 13 (`test_false_claim_majority_n14`, `test_self_proof_still_slashes_no_share`), Task 14 (`test_bond_clear_two_thirds`, `test_bond_clear_earlier_exit_releases_nothing`), Task 11 (`test_band_day_ratchet_edges`), Task 15 (`test_mint_order_hard_caps`).
+6. **The trust boundaries of revisions 9.6 and 9.7.**
+   - Inputs: a `FalseClaim` at `T` below the majority (N = 14); a `FalseClaim` or `slashUnbound` against an inert bond or an unbound key; a hijacked first-wave genesis followed by `FalseClaim` and `SignerSet`; a `BondClear` one signature below `ceil(2N/3)`; a `BondClear` of an earlier `exitNonce` or with a non-canonical `at`; a self-proof; an appealed slash with and without `uphold`; a reserve payout above the free reserve; a `BandDay` one tick beyond the ratchet or the 10⁶ cap; a `MintOrder` above a hard cap, beyond Token's window, or pending at the block.
+   - Expected: each refused (`signature`, `state`, `cap` or `limit`, never `done` for an unapplied order) or, for the self-proof, a slash without a prover share; the appealed slash returned at 60 days without `uphold`; the pending order credited in full.
+   - Pinned in: Task 12 (`test_hijacked_genesis_reaches_only_its_own_bonds`), Task 13 (`test_false_claim_majority_n14`, `test_self_proof_still_slashes_no_share`, `test_false_claim_unbound_or_inert_refused_state`), Task 14 (`test_bond_clear_two_thirds`, `test_bond_clear_earlier_exit_releases_nothing`, `test_bond_clear_at_canonical`, `test_appeal_returns_after_60_days_unless_upheld`, `test_payouts_capped_at_free_reserve`), Task 11 (`test_band_day_ratchet_edges`), Task 15 (`test_mint_order_hard_caps`, `test_mint_order_beyond_window_limit_not_done`, `test_mint_order_pending_at_block_credited_in_full`).
 
 ---
 
@@ -357,10 +357,13 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
     - **What it checks.** The pruned file compiles; a second prune of it changes nothing (fixed point); the serialized form of every stored class equals the unpruned one (the Task 4 `Uids` helper). `assemble.py --check` compares against the pruned output.
     - **Not a shrinker.** No bytecode is rewritten, renamed or optimised: the pruned source is plain Java, committed and reviewed, and `javac` compiles it. The deploy pointer hashes the pruned file.
 24. **Choices inside the four certificates of revision 9.6** (spec §5.4, §5.5b, §5.6.4, §5.7.3).
-    - **`FalseClaim`.** Custody accepts a proof only for a key of its `signerHistory` (every key of its copy since set 0, ≤ 2,048, with its node wallet) and records one false claim per key; it refuses a prover equal to the key's node wallet. Bonds slashes on arrival; if the prover is the node wallet or its `csReturn`, the whole bond stays in the reserve (a self-proof must not stop the slash).
-    - **`BondClear`.** Key `(nodeWallet, exitNonce)`; Bonds applies it only for the bond's own last `exitNonce`, with `exitAt + 30 days ≤ at ≤ now`, the vault view `signerNonce ≥ exitNonce`, not slashed. `withdrawBond` of a former member and an early `bondRelease` need it; the final release does not.
-    - **`BandDay`.** Exchange checks `ref` within `held.ref × [(1 − BAND_DOWN_MAX)^d, (1 + BAND_UP_MAX)^d]` (never below 0.000001) and `floor`, `ceil` within `[ceil6(ref × 0.8), ref]` and `[ref + 0.000001, floor6(ref × 2)]`; the accumulator keeps four thresholds (10, 100, 1,000, 10,000 csUSDC) for today and yesterday.
-    - **`MintOrder`.** Mint's order is `fee = bridge + swap`, `conversion = budget − swap`, `net = amount − bridge − budget`; Token checks `MAX_DEPOSIT`, `MAX_ORDER_FEE` = 2 csUSDC, `CONVERSION_MAX_HARD`, `to`, the pause and the block.
+    - **`FalseClaim`.** Custody accepts a proof only for a key of its `signerHistory` (every key of its copy since set 0, ≤ 2,048, with its node wallet; it cannot fill, Registry registers at most 2,048 keys) and records one false claim per key; it refuses a prover equal to the key's node wallet. Bonds slashes a **locked** bond on arrival; if the prover is the node wallet or its `csReturn`, the whole bond stays in the reserve (a self-proof must not stop the slash). For a key Bonds has not bound, or an inert bond, Bonds refuses `state` (not recorded, relayed again: review M-1); for a released or slashed bond it answers `received`. The slash keeps its `falseId` for the watchdog's reverse check (review H-1).
+    - **Appeal and automatic return** (revision 9.7, review H-1, owner option (b)). `appeal(slashId, evidenceHash)` in Bonds within 30 days of `slashedAt`; `returnSlash(slashId)` pays what is left of the slash (prover share included) to `csReturn` from `appealAt + 60 days` unless a `reserve` decision of value `uphold` (two thirds, applied at once) arrived first. Payouts: the free reserve is `slashReserveCs` less unpaid prover shares less the leftovers of slashes under appeal and not upheld; every payout is capped at it at payment time; `reimburse` lowers leftovers oldest first, never below an unpaid prover share, never a slash under appeal (review M-6).
+    - **Inert bonds** (revision 9.7, review C-1). Only the genesis's set-0 bonds and bonds their owner locked with `lockBond()` are reachable by certificates; every other bond is inert: never locked by membership, `FalseClaim`/`slashUnbound` refused `state`, `RelayerStatus` updates only `statusSeq`, withdrawable at any time.
+    - **`BondClear`.** `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)` (revision 9.7, review H-2: `throughWithdrawalId` dropped); key `(nodeWallet, exitNonce)`; `at` canonical = `ceilHour(max(exitAt, removedFromVaultAt) + 30 days + Σ closed pause lengths the node wallet started on Token and the vault while its bond was bound)`; Bonds applies it only for the bond's own last `exitNonce`, with `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the vault view `signerNonce ≥ exitNonce`, not slashed. `withdrawBond` of a former member's locked bond and an early `bondRelease` need it; the final release and inert bonds do not.
+    - **`BandDay`.** Exchange checks `ref` within `held.ref × [(1 − BAND_DOWN_MAX)^d, (1 + BAND_UP_MAX)^d]`, never below 0.000001 nor above 10⁶, and `floor`, `ceil` within `[ceil6(ref × 0.8), ref]` and `[ref + 0.000001, floor6(ref × 2)]`; the accumulator keeps four thresholds (10, 100, 1,000, 10,000 csUSDC) for today and yesterday and, per threshold, the last qualifying day. The relayers' value is the pure function of spec §5.7.3 (review M-7).
+    - **`MintOrder`.** Mint's order is `fee = bridge + swap`, `conversion = budget − swap`, `net = amount − bridge − budget`; Mint keeps 1,024 orders (review H-3). Token checks `MAX_DEPOSIT`, `MAX_ORDER_FEE` = 2 csUSDC, `CONVERSION_MAX_HARD`, `to` and the pause; it refuses `limit` (never `done`) beyond its window; **while blocked it credits the whole amount to `to`** (review C-2).
+25. **Token's debit backing** (revision 9.7, review M-4, M-5). A debit is paid only when `EXCHANGE − Σ residuals of the other open credits ≥ amount` (Token keeps `Σ residuals` as a counter); otherwise the range is refused `limit` and counted as a shortfall; `voidShortfall` voids named debit ids and writes off their amounts from their credits' residuals (total kept in `getShortfalls()`); `EXCHANGE` is exempt from the dust sweep and the holder rules.
 
 ## Cross-plan interfaces
 
@@ -403,7 +406,7 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
 | `Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)` | `wallet:ppb,...` (≤ 64) | Exchange | `T` | once (pending until paid) |
 | `Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)` | `key\|value` | per kind (Decision 5) | majority or `ceil(2N/3)` | once; `seq` per `(kind,key)` |
 | `FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,uint64 provedAt)` | — | Bonds | majority | window 256 |
-| `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 throughWithdrawalId,uint64 at)` | — | Bonds | `ceil(2N/3)` | once per `(nodeWallet, exitNonce)` |
+| `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)` | — | Bonds | `ceil(2N/3)` | once per `(nodeWallet, exitNonce)` |
 | `BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)` | — | Exchange | majority | newer day; today or yesterday |
 | `MintOrder(bytes32 bridge,uint64 depositId,bytes32 to,uint256 net,uint256 fee,uint256 conversion,uint64 maxCsPrice)` | — | Token | `T` | window 256 |
 
@@ -929,7 +932,8 @@ The precondition of every contract task (owner decision 2026-12-12, spec 9.6 §5
 - [ ] **Step 2: Failing tests** (`test_prune.py`, on fixtures):
   - `test_drops_uncalled_method` and `test_drops_unused_static_field`;
   - `test_keeps_transitively_called`;
-  - `test_keeps_public_api_of_outer_and_getters`;
+  - `test_keeps_public_api_of_outer_and_getters` (the roots of Decision 23 and spec §5.15: every public method of the contract class, `@Getter`s, `relay`, `payable`, the `ExtensionTokenStandard` methods, constructors and initialisers, serialization hooks, interface implementations);
+  - `test_check_fails_when_reference_getter_missing` (review L-2: `--check` fails if a getter of the contract's interface reference is absent from the pruned file; the reference is the README table of Task 38, a stub list until then);
   - `test_keeps_interface_impl_and_overrides` (`Decisions.Target`, `Comparable.compareTo`, `Serializable` hooks);
   - `test_keeps_serialized_fields_and_uid`: a field of a stored class read by nobody stays; the serialized form equals the unpruned one (`Uids`);
   - `test_drops_empty_unreferenced_nested_class`;
@@ -970,12 +974,12 @@ Exchange has the least headroom (spec §5.15: ≈ 85 KB pruned, 79–91) and can
 - **Produces:**
   - **Lib, revision 9.6:** `Cert.C_FALSE_CLAIM = 17`, `C_BOND_CLEAR = 18`, `C_BAND_DAY = 19`, `C_MINT_ORDER = 20` with the catalogue's type strings verbatim; `Cert.key` for them (Decision 7); `GenesisData` with nine addresses and the `Genesis` type string of the catalogue; `certs.json` vectors for the 20 cert-domain types.
   - **Exchange methods:** `public String payable(BigDecimal amount, byte[] userData)`; `public void cancelAsk(long id)`; `public void deliverCs(String wallet)` (anyone); `public void claimCs()`.
-  - **Getters (text):** `getAsks(int count)`, `getAsk(long id)`, `getMarket()` (`ref|floor|ceil|day|lastPrice|vwap7`), `getBandDay(long day)` (`day|cs10|usdc10|n10|cs100|usdc100|n100|cs1000|usdc1000|n1000|cs10000|usdc10000|n10000`), `getCsClaimable(String wallet)`, `getClaims(int from, int count)` (`wallet|cs|untouchedSince` lines).
+  - **Getters (text):** `getAsks(int count)`, `getAsk(long id)`, `getMarket()` (`ref|floor|ceil|day|lastPrice|vwap7`), `getBandDay(long day)` (`day|cs10|usdc10|n10|last10|cs100|usdc100|n100|last100|cs1000|usdc1000|n1000|last1000|cs10000|usdc10000|n10000|last10000`, `last` = the last qualifying day), `getCsClaimable(String wallet)`, `getClaims(int from, int count)` (`wallet|cs|untouchedSince` lines).
   - **`relay` types:** `Genesis` (opens the band at the conservative price with the initial 5 % / 20 % in code); `SignerSet` (on `sets`, target end).
   - **`Claims`:** `boolean credit(byte[] wallet, BigDecimal cs, long now, boolean exempt)`; `CLAIM_EVICT_MS = 180 days`.
-  - **`Band`:** `void addFill(long day, byte[] taker, byte[] maker, long cs, long usdc)` (the four thresholds, taker ≠ maker); `int[] floorCeil()`; `apply(BandDayFields)` comes in Task 11.
+  - **`Band`:** `void addFill(long day, byte[] taker, byte[] maker, long cs, long usdc)` (the four thresholds, taker ≠ maker; the last qualifying day per threshold, spec 9.7); `int[] floorCeil()`; `apply(BandDayFields)` comes in Task 11.
 - [ ] **Step 1: The lib edits of revision 9.6** (Tasks 6–8 outputs; a separate commit first):
-  - append the four types; `CertTest.testTypeStringsVerbatim`, `testVectors`, `testKeys` cover them; the matrix `noncanonical` check gains the four;
+  - append the four types, with `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)` (spec 9.7); `CertTest.testTypeStringsVerbatim`, `testVectors`, `testKeys` cover them, with a `BandDay` vector and a `BondClear` vector (review M-7, H-2); the matrix `noncanonical` check gains the four;
   - `GenesisTest.testNineAddresses`; the `Genesis` vector with nine addresses;
   - the channel names of the revision 9.6 table as constants where `Chan` users name them;
   - `bounds_matrix.py`: an exemption `"bounds": "pending:T<n>"` is printed, never silent; `test_exemption_refused_when_builder_exists` (Task 9 ruling of the ledger);
@@ -984,7 +988,7 @@ Exchange has the least headroom (spec §5.15: ≈ 85 KB pruned, 79–91) and can
 - [ ] **Step 2: Failing tests.** Legacy book tests for asks, plus `test_asks.py`:
   - `test_ask_rules`; `test_cancel_every_state`; `test_small_returns_emitted_or_dust`; `test_payable_other_text_throws`;
   - `test_ask_open_while_blocked` (spec 9.6 §5.7.3: no decisions, so asks stay open);
-  - `test_fill_accumulator_four_thresholds_taker_ne_maker`;
+  - `test_fill_accumulator_four_thresholds_taker_ne_maker`; `test_last_qualifying_day_per_threshold`;
   - `test_claim_slot_check_hoisted`;
   - `test_types_cover_received_and_emitted`.
 
@@ -1045,13 +1049,14 @@ Exchange has the least headroom (spec §5.15: ≈ 85 KB pruned, 79–91) and can
   - **`relay BandDay`:** majority; `day` newer than the held day and today or yesterday (`time`); the ratchet of spec §5.7.3 (`cap`); no channel.
   - **`relay Payout`:** `T`; answers `pending` until every entry of the part is paid; on `payouts` (target end) when first accepted.
   - **Getters (text):** `getPot(long epoch)` (`epoch|pot|paid|parts|closed`); `getEpoch()`.
-  - **`certs.band_day(held, day_sums, params)`:** the reference computation of the relayers' `BandDay` (VWAP at the governed threshold, idle decay, neutral days while Gov's block flag is set, floor and ceiling), used by the harness and by the relayer plan.
+  - **`certs.band_day(held, day_sums, last_qualifying, params_at_t0, blocked_at_t0)`:** the reference computation of the relayers' `BandDay`, the pure function of spec 9.7 §5.7.3 (VWAP at the governed threshold, `decayDays`, neutral days while Gov's block flag was set by 00:00 UTC, risk-raising parameters only after 7 days, `floor6`/`ceil6` rounding, the 10⁶ cap), used by the harness and by the relayer plan; its output is a vector in `certs.json`.
 - [ ] **Step 1: Failing tests.**
 
   `test_band_day.py`:
   - `test_band_day_majority` (N = 14: 7 refused `signature`, 8 applied);
   - `test_band_day_today_or_yesterday_at_utc_midnight`;
-  - `test_band_day_ratchet_edges`: `ref` at `held × 0.8^d` and `held × 2^d` applied, one tick beyond each refused `cap`; `ref` never below 0.000001; `floor` and `ceil` at their bounds applied, one tick beyond refused;
+  - `test_band_day_ratchet_edges`: `ref` at `held × 0.8^d` and `held × 2^d` applied, one tick beyond each refused `cap`; `ref` never below 0.000001 nor above 10⁶ (review L-5); `floor` and `ceil` at their bounds applied, one tick beyond refused;
+  - `test_band_day_after_missing_days_continues_from_held` (review M-7: two withheld days, then one certificate from the held band and the last qualifying day);
   - `test_missing_day_keeps_band_no_decay`;
   - `test_older_day_done_same_day_done`;
   - `test_matching_uses_new_band_parked_asks`;
@@ -1093,13 +1098,15 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
     - `public void lockBond()`;
     - `public String leaveBond(String nodeWallet, long nonce, String walletSig)`;
     - `public void withdrawBondDeposit()`; `public void withdrawBond()`; `public BigDecimal releaseExcessBond(String nodeWallet)`;
-    - `public long slashUnbound(String nodeWallet)` and `public BigDecimal payReserve(long proposalId, int index)` (Tasks 13–14).
+    - `public long slashUnbound(String nodeWallet)`, `public BigDecimal payReserve(long proposalId, int index)`, `public void appeal(long slashId, String evidenceHash)` and `public BigDecimal returnSlash(long slashId)` (Tasks 13–14).
   - **Getters (text):** `getBond(String nodeWallet)`: `nodeWallet|evmWallet|csReturn|bindNonce|bondCs|status|statusSeq|locked|exitNonce|exitAt|removedFromVaultAt|clearedExitNonce|excessReleaseAt|slashId`; `getBondDeposit(String)`; `getKey(String evmSigner)`: `nodeWallet|from|until|lifeIndex`; `getState()` lists `unbonded` and `unboundKeys`. No `bindDigest`/`leaveDigest` (the relayer computes them, study §2.2).
   - **`relay` types:** `Genesis` (wave 1: `Genesis.check` with `checkBonded`); `SignerSet` (on `sets`, target end; no exclusion, M7); `RelayerStatus` (majority; `statusSeq` ≤ 2,048, kept after compaction, N7; on `statuses`, target end, `SeqWin`, also when superseded or for a wallet with no bond; application by `statusSeq` alone).
   - **Test constants:** `BOND_INITIAL`, `MIN_BOND`, `BOND_MIN_PAYMENT`, as in legacy Decision 5.
 - [ ] **Step 1: Failing tests** (`test_bonds.py`):
   - `test_bond_refused_above_amount`; `test_deposit_table_64_stale_eviction_emits`;
   - `test_withdraw_bond_deposit_any_time` (the WIP's 7-day lock on `withdrawBondDeposit` is not in the spec: drop it);
+  - `test_bond_inert_until_lock_bond` (review C-1: a bond bound before or after the genesis, not a set-0 bond, is not locked by membership; `FalseClaim` and `slashUnbound` naming its key throw `state`; a `RelayerStatus` updates only `statusSeq`; withdrawable at any time; `lockBond()` makes it reachable);
+  - `test_member_with_inert_bond_listed_unbonded`;
   - `test_bind_bond_both_signatures_exact_deposit`; `test_bind_any_order`; `test_keys_per_bond_record_16_new_life_resets` (P1);
   - `test_certificate_never_binds`; `test_csreturn_bridge_address_refused`;
   - `test_withdraw_before_genesis_any_time`; `test_status_seq_survives_compaction`;
@@ -1110,7 +1117,7 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
   - `test_channels_sets_and_statuses_acc` (`certs.check_channel` (a)–(c));
   - `test_types_cover_received_and_emitted`.
 
-  `test_genesis.py`: `test_genesis_requires_every_set0_bond_with_set0_key`; `test_genesis_locks_only_set0`; `test_lock_bond_after_genesis`; `test_stranger_genesis_needs_own_bonds`; `test_genesis_once` (Task 7 carry).
+  `test_genesis.py`: `test_genesis_requires_every_set0_bond_with_set0_key`; `test_genesis_locks_only_set0`; `test_lock_bond_after_genesis`; `test_stranger_genesis_needs_own_bonds`; `test_hijacked_genesis_reaches_only_its_own_bonds` (review C-1: a stranger's genesis, then its `FalseClaim` for a founder's key and a `SignerSet` adding honest node wallets: refused or without effect; the founders withdraw); `test_genesis_once` (Task 7 carry).
 
   `BindTest`: the `Bind` and `Leave` vectors of `testvectors/bind.json` (Task 1 review M7 carry).
 
@@ -1134,12 +1141,13 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
   - **`relay FalseClaim`:** majority; `falseId` once (window 256); on `falseClaims` (target end) on first receipt; slashes per spec §5.6.4, else answers `received`.
   - **`slashUnbound(nodeWallet)`:** spec §5.6.3 item 2 (refused `limit` while `signerKeys` is full, P1).
   - **Slash records** (the last 256): each added at the source of `slashes`.
-  - **Getter:** `getSlash(long slashId)`: the `Slashed` fields in catalogue order, plus `reserveLeft|proverShare|proverPaid`.
+  - **Getter:** `getSlash(long slashId)`: the `Slashed` fields in catalogue order, plus `reserveLeft|proverShare|proverPaid|falseId|appealAt|evidenceHash|upheld`.
 - [ ] **Step 1: Failing tests** (`test_slash.py`):
   - `test_false_claim_majority_n14` (7 refused `signature`, 8 applied);
   - `test_slash_at_once_bond_to_reserve_10_percent_earmarked`;
   - `test_self_proof_still_slashes_no_share` (prover = node wallet, prover = `csReturn`);
-  - `test_unknown_signer_received_not_applied`; `test_released_bond_received`; `test_second_false_claim_same_wallet_received`;
+  - `test_false_claim_unbound_or_inert_refused_state` (review M-1: not recorded; after the `Bind` or `lockBond` the same certificate slashes); `test_released_bond_received`; `test_second_false_claim_same_wallet_received`;
+  - `test_slash_keeps_false_id` (the watchdog's reverse check, review H-1);
   - `test_false_claim_once_window_256_any_order`;
   - `test_slash_stops_every_key_at_once_copy_still_applies` (M7: the slashed keys never count for any type but `SignerSet`; a set listing them still applies, counting every member);
   - `test_key_bound_only_by_set_not_slashable_framing_slashes_nobody`;
@@ -1163,9 +1171,10 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
 **Interfaces:**
 - **Consumes:** Tasks 12–13; `Decisions` (Bonds is the first decision target: wire `decisions.bonds` with a `SeqWin` over `proposalId`, the Task 8 carry), `shared/VaultView`.
 - **Produces** (Bonds):
-  - **`relay BondClear`:** `ceil(2N/3)`; key `nodeWallet:exitNonce`; spec §5.6.3 item 4 (`state` when the exit, the time, the vault view or the slash check fails); no channel.
+  - **`relay BondClear`:** `ceil(2N/3)`; key `nodeWallet:exitNonce`; fields `nodeWallet|exitNonce|at` (spec 9.7: canonical `at`, no `throughWithdrawalId`); spec §5.6.3 item 4 (`state` when the exit, `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the vault view or the slash check fails); no channel.
+  - **Methods** (revision 9.7, review H-1): `public void appeal(long slashId, String evidenceHash)` (the slashed node wallet, within 30 days of `slashedAt`); `public BigDecimal returnSlash(long slashId)` (A; from `appealAt + 60 days` unless upheld).
   - **`relay VaultView`:** `T` (`signerNonce` for `removedFromVaultAt`; `userUsdc` for the final release).
-  - **`relay Decision`** (on `decisions.bonds`): `bond` (two thirds, at once; `excessReleaseAt`), `reserve` (two thirds, 7 days; `return`, `prover`, `reimburse` with Bonds' amount and recipient checks only), `bondRelease` (majority, 7 days, the hard checks of spec §5.6.5), `block` (at once). `param` throws `state` (Decision 21).
+  - **`relay Decision`** (on `decisions.bonds`): `bond` (two thirds, at once; `excessReleaseAt`), `reserve` (two thirds, 7 days; `return`, `prover`, `reimburse` with the payout rules of Decision 24: free reserve, caps at payment time, leftovers oldest first; `uphold` at once), `bondRelease` (majority, 7 days, the hard checks of spec §5.6.5), `block` (at once). `param` throws `state` (Decision 21).
   - **Methods:** `withdrawBond`, `releaseExcessBond`, the lazy releases and `payReserve` complete.
   - **Getters:** `getReserve()` (`total|unpaidProverShares|payouts`); `getVaultView()`; `getRelease(String key)`.
 - [ ] **Step 1: Failing tests.**
@@ -1176,12 +1185,17 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
   - `test_bond_clear_earlier_exit_releases_nothing` (rejoin, leave again: the old `exitNonce` refused `state`);
   - `test_bond_clear_refused_before_exit_at_plus_30_days_or_at_in_future`;
   - `test_bond_clear_refused_vault_view_behind_or_slashed`;
+  - `test_bond_clear_at_canonical` (review H-2: three signers a minute apart sign the same struct; an `at` below `max(exitAt, removedFromVaultAt) + 30 days` or above now refused);
   - `test_never_member_needs_no_bond_clear`; `test_excess_release_needs_no_bond_clear`;
   - `test_vault_view_hour_boundary`;
   - `test_no_pause_methods` (Bonds has no `pause`; releases open in every state but the end-of-life hold).
 
   `test_reserve.py`:
   - `test_reserve_two_thirds_7_days_any_order`;
+  - `test_appeal_within_30_days_by_slashed_node_only`;
+  - `test_appeal_returns_after_60_days_unless_upheld` (review H-1: `returnSlash` refused before 60 days, pays at 60 days, refused after an `uphold` applied at once);
+  - `test_slash_under_appeal_not_spent_by_reimburse_or_prover`;
+  - `test_payouts_capped_at_free_reserve` (review M-6: a `pool` reimbursement then a `return` of the same CS pays only what is left; four pending lists never exceed the reserve at payment time);
   - `test_return_to_slashed_csreturn_only`; `test_prover_ten_percent_only`; `test_reimburse_sum_within_total_less_unpaid_shares`;
   - `test_reserve_list_16_and_17`; `test_payouts_only_list_bound_by_hash`;
   - `test_bond_decision_two_thirds_at_once_lowering_releases_excess`;
@@ -1226,12 +1240,13 @@ Token is the third size risk (spec §5.15: ≈ 84.5 KB pruned, 78–90, with lev
   - **Getters (text):** `getOrdersApplied()` (`mintedBelow|mintedAbove`); `getVaultView()`.
 - [ ] **Step 1: Failing tests.**
   - `LedgerTest`: moved from legacy, plus `testExchangeKeyNeverAnArgument` and `testCreditBeyondMaxHolders`.
-  - `test_token.py`: the legacy token tests; `test_transfer_to_bridge_contract_refused` (the nine addresses and `EXCHANGE`); `test_new_holder_needs_1_csusdc`; `test_rest_below_001_to_dust`; `test_transfer_from_rest_rule_and_from_eq_to`; `test_allowances_512_20_owner_with_balance`; `test_payable_throws_returns_cs`; `test_types_cover_received_and_emitted`.
+  - `test_token.py`: the legacy token tests; `test_exchange_never_swept_to_dust` (review M-5); `test_transfer_to_bridge_contract_refused` (the nine addresses and `EXCHANGE`); `test_new_holder_needs_1_csusdc`; `test_rest_below_001_to_dust`; `test_transfer_from_rest_rule_and_from_eq_to`; `test_allowances_512_20_owner_with_balance`; `test_payable_throws_returns_cs`; `test_types_cover_received_and_emitted`.
   - `test_mint_order.py`:
     - `test_mint_order_t_members_of_token_copy`;
     - `test_mint_order_credits_net_fee_conversion` (net to `to`, fee to `buybackFund`, conversion as a kind-1 credit);
     - `test_mint_order_hard_caps` (`MAX_DEPOSIT`, `MAX_ORDER_FEE` 2 csUSDC, `CONVERSION_MAX_HARD` 100, `to` = `EXCHANGE` or zero: refused, nothing changed);
-    - `test_mint_order_blocked_needs_zero_fee_and_conversion`;
+    - `test_mint_order_pending_at_block_credited_in_full` (review C-2: `block` reaches Token first; an order with fee and conversion is credited in full to `to`, nothing to the fund or `EXCHANGE`);
+    - `test_mint_order_beyond_window_limit_not_done` (review H-3: refused `limit`, not recorded, `getCertDone` `none`; applied once the window moves);
     - `test_mint_order_once_any_order_window_256`;
     - `test_mint_order_never_refused_by_holder_table`;
     - `test_mint_orders_channel_target_order_independent` (`certs.check_channel` (a)–(b)).
@@ -1310,12 +1325,12 @@ Token is the third size risk (spec §5.15: ≈ 84.5 KB pruned, 78–90, with lev
   - **`relay ExchangeDebits`:** `T`, strict `fromId = nextDebitId`, at most 64 ids, payload amounts with 6 decimals (N7). Each debit, void ones included, is added on `debits` (target end). A range with a valid debit that does not fit `EXCHANGE` is refused `limit` and counted (spec 9.6 §5.5.2), until `EXCHANGE` covers it or a `voidShortfall` voids its named debits.
   - **`relay Decision`** (on `decisions.token`, `SeqWin` over `proposalId`): `param` (`bridgeFee`, `minWithdrawal` (two thirds), `swapFee`; a no-op change counts as lowering), `migration`, `block`, `voidShortfall` (≤ 64 debit ids).
   - **Method:** `public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress)`. Its burn requests are added on `burns`.
-  - **Getters (text):** `getShortfalls()` (`count|fromId|debitId|voided`); `getDebits()` (`next|void|paid`); `getState()` with `blocked`.
+  - **Getters (text):** `getShortfalls()` (`count|fromId|debitId|voided|writtenOff`); `getDebits()` (`next|void|paid`); `getState()` with `blocked`.
 - [ ] **Step 1: Failing tests.**
 
-  `test_debits.py`: `test_strict_from_id`; `test_debits_range_64_and_65`; `test_paid_up_to_residual_credit_settles`; `test_void_debits_counted_no_shortfall` (P3); `test_real_rest_paid_after_false_credit`; `test_settle_exempt_from_holder_rule`; `test_i23_exchange_equals_open_residuals`; `test_debits_channel_target_acc_void_too`; `test_shortfall_refuses_range_counts_and_stops_channel` (an injected bug); `test_shortfall_range_applies_once_exchange_covers`.
+  `test_debits.py`: `test_strict_from_id`; `test_debits_range_64_and_65`; `test_paid_up_to_residual_credit_settles`; `test_void_debits_counted_no_shortfall` (P3); `test_real_rest_paid_after_false_credit`; `test_settle_exempt_from_holder_rule`; `test_i23_exchange_equals_open_residuals`; `test_debits_channel_target_acc_void_too`; `test_shortfall_refuses_range_counts_and_stops_channel` (an injected bug); `test_debit_paid_only_from_own_credit_backing` (review M-4: a new user's `toExchange` never pays a stuck range); `test_void_shortfall_writes_off_residual_and_credit_settles`; `test_credit_rest_below_001_across_two_ranges` (review M-5).
 
-  `test_decisions.py`: `test_hard_caps_refused_cap`; `test_raising_param_waits_7_days_lowering_at_once`; `test_min_withdrawal_needs_two_thirds`; `test_bridge_fee_and_swap_fee_param_also_targets_mint` (the decision's targets list); `test_void_shortfall_two_thirds_7_days_named_ids_only`; `test_void_shortfall_64_and_65_ids` (carry: the `voidShortfall` value of 64 ids is about 1,300 characters, above the 1,200 of Task 7's `Decisions` value bound: raise that bound to the measured maximum, `MAX_VALUE`, with its test, or cap the list at the count that fits, and write which into the README); `test_forged_decision_still_capped_and_delayed` (§3.3 item 19); `test_block_target_answers_risk_class`; `test_conflict_kind_refused_state` (it targets Mint).
+  `test_decisions.py`: `test_hard_caps_refused_cap`; `test_raising_param_waits_7_days_lowering_at_once`; `test_min_withdrawal_needs_two_thirds`; `test_bridge_fee_and_swap_fee_param_also_targets_mint` (the decision's targets list); `test_void_shortfall_two_thirds_7_days_named_ids_only` (with the 21-day minimum of spec 9.7 item 28 in the README); `test_void_shortfall_64_and_65_ids` (carry: the `voidShortfall` value of 64 ids is about 1,300 characters, above the 1,200 of Task 7's `Decisions` value bound: raise that bound to the measured maximum, `MAX_VALUE`, with its test, or cap the list at the count that fits, and write which into the README); `test_forged_decision_still_capped_and_delayed` (§3.3 item 19); `test_block_target_answers_risk_class`; `test_conflict_kind_refused_state` (it targets Mint).
 
   `test_block.py` (B3): `test_burn_fee_none_while_blocked`; `test_to_exchange_refused_blocked`; `test_slices_continue_while_blocked`; `test_mint_order_with_fee_refused_while_blocked`; `test_migrate_rules` (only while blocked with a target, 7 days after arrival, no fee, kind 1, `to` = the new vault); `test_migrate_new_address_bridge_refused`.
 
@@ -1372,21 +1387,21 @@ Mint is new in revision 9.6 (spec §5.5b; ≈ 63 KB pruned). The port has **ever
 - **Produces** (Mint):
   - **Method:** `public String mint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)`. Each mint is added on `mints` (target end) and its order at the source of `mintOrders`.
   - **`relay` types:** `Genesis`; `SignerSet` (on `sets`); `VaultView` (`T`; `blockDepositLimit` from the first `withdrawOnly` view while blocked).
-  - **Getters (text):** `getMint(long id)` (`id|status|hash|mask|time|other|otherMask`); `getMintedBelow()`; `getOrder(long id)` (the `MintOrder` fields in catalogue order); `getOrdersFrom(long id, int n)`; `getVaultView()`.
+  - **Getters (text):** `getMint(long id)` (`id|status|hash|mask|time|other|otherMask`); `getMintedBelow()`; `getOrder(long id)` (the `MintOrder` fields in catalogue order); `getOrdersFrom(long id, int n)`; `getVaultView()`. Mint keeps the last **1,024** orders (spec 9.7, review H-3) and the last 256 mint records.
   - **`certs.mint_order(amount, params, to_is_genesis, blocked)`:** the reference `(net, fee, conversion)`.
 - [ ] **Step 1: Failing tests** (`test_mint.py`):
   - `test_mint_window`; `test_mint_once_done`; `test_mint_needs_t_members_of_mint_copy`;
   - `test_order_arithmetic_matches_certs` (`net + fee + conversion = amount`; the swap fee on the budget, R2 as amended);
   - `test_conversion_skipped_to_each_genesis_address` (N8, nine addresses);
   - `test_blocked_ids_below_limit_no_fee_no_conversion`;
-  - `test_mint_never_refused_by_a_table` (N1);
+  - `test_mint_never_refused_by_a_table` (N1); `test_orders_kept_1024`;
   - `test_order_getter_matches_mint_order_cert`;
   - `test_mints_channel_order_independent` (deposits 2, 0, 1 give `certs.acc` of 0, 1, 2); `test_mint_orders_channel_source_acc`;
   - `test_types_cover_received_and_emitted`.
 
   `test_genesis.py`: `test_wrong_set0_hash_refused`; `test_genesis_once`.
 
-  Rows: `Genesis`, `SignerSet`, `VaultView`, `Mint` (through `mint`). `StateBudgetTest.testMintWorstCase`: 256 records and orders, the copy, channels; at most 250 KB.
+  Rows: `Genesis`, `SignerSet`, `VaultView`, `Mint` (through `mint`). `StateBudgetTest.testMintWorstCase`: 256 records, 1,024 orders, the copy, channels; at most 250 KB.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** spec §5.5b ("Mints", "Vault view and block"), then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Size.** Expected after Task 21: ≈ 63 KB pruned, ≈ 73 raw (fits without the pruner). Above 90,000 B measured: stop.
 - [ ] **Step 6: CI:** add `mint` to `unit` and `harness`.
@@ -1473,7 +1488,7 @@ Custody keeps the records and proofs (spec §5.6; ≈ 61 KB pruned; the study me
   - `test_one_false_claim_per_key_done`;
   - `test_prover_not_node_wallet_of_key`;
   - `test_proof_open_in_every_state_and_blocked`;
-  - `test_history_bound_2048`;
+  - `test_history_bound_2048_set_still_applies` (review L-6: Registry registers at most 2,048 keys; Custody applies every set);
   - `test_false_claim_getter_matches_cert`;
   - `test_false_claims_channel_source_acc`.
 
@@ -1707,31 +1722,30 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
 
 ---
 
-### Task 33: Gov inputs: `Slashed`, appeals and the per-slash reserve rules, block, `bondRelease`, vault actions; Gov bounds
+### Task 33: Gov inputs: `Slashed`, the per-slash reserve rules, block, `bondRelease`, vault actions; Gov bounds
 
 **Files:**
 - Modify: `contracts/credits/src/gov/{Outer,Gov}.java`, `StateBudgetTest`, manifest/gen (remove `"bounds": "pending:T33"`), `matrix/rows_gov.py`.
-- Create: `contracts/credits/tests/harness/gov/{test_slashed.py,test_appeal.py,test_state_matrix.py}`, `contracts/credits/tests/bounds/gov.py`.
+- Create: `contracts/credits/tests/harness/gov/{test_slashed.py,test_reserve_rules.py,test_state_matrix.py}`, `contracts/credits/tests/bounds/gov.py`.
 
 **Interfaces:**
-- **Consumes:** Task 32; the legacy appeal and reserve compaction rules (from the WIP's `Reserve`, the part Bonds left out).
+- **Consumes:** Task 32; the legacy reserve compaction rules (from the WIP's `Reserve`, the part Bonds left out). Appeals live in Bonds since spec 9.7 (Task 14).
 - **Produces** (Gov):
   - **`relay Slashed`:** majority, from Bonds; creates a slash record (≤ 64, the oldest pooled one evicted first); on `slashes` (target end).
-  - **`public void appeal(long slashId, String evidenceHash)`:** the slashed node wallet itself, within 30 days of the later of `slashedAt` and the `Slashed` arrival (M4, spec §5.9.3).
-  - **Reserve rules:** a `return` proposal refused (`state`) unless the slash has an appeal; `prover` unless it has none; the automatic `prover` proposal 30 days after the `Slashed` arrival without an appeal; pooling 30 days after arrival once the executed decisions took all of it, or at `max(arrival, appealAt) + 90 days`; `return`/`prover` for a pooled slash refused; `pool` reimbursements allowed.
-  - **Getter:** `getSlash(long slashId)` (JSON: the `Slashed` fields, `arrivedAt`, `appealAt`, `evidenceHash`, `pooled`); `@Getter getApproved()` in the legacy format, ordered by `executedAt`, with a per-kind `seq`.
+  - **Reserve rules:** `uphold` (value of kind `reserve`, two thirds, an immediate kind) refused for a slash Gov does not hold; `return` allowed (an early return); the automatic `prover` proposal 30 days after the `Slashed` arrival (relayers sign it only when Bonds shows no appeal or an applied `uphold`); pooling 30 days after arrival once the executed decisions took all of it, or at `max(arrival, appealAt) + 90 days`; `return`/`prover` for a pooled slash refused; `pool` reimbursements allowed.
+  - **Getter:** `getSlash(long slashId)` (JSON: the `Slashed` fields, `arrivedAt`, `pooled`); `@Getter getApproved()` in the legacy format, ordered by `executedAt`, with a per-kind `seq`.
   - **`block`:** executing it sets Gov's own flag. **`bondRelease`** (kind 14): refused `state` unless Gov's block flag is set; majority; delayed window; targets Bonds only.
 - [ ] **Step 1: Failing tests.**
 
   `test_slashed.py`: `test_slashed_majority_creates_reserve_record`; `test_auto_prover_proposal_30_days_after_arrival`; `test_manual_prover_when_slashed_withheld`; `test_get_approved_cap_gas_min_deposit_block_migration_seq`; `test_migration_only_while_blocked` (B3); `test_bond_release_only_while_blocked_majority_bonds_only`; `test_slashes_channel_target_acc`.
 
-  `test_appeal.py`: `test_appeal_by_slashed_node_only`; `test_appeal_window_from_later_of_slash_and_arrival` (a `Slashed` withheld 40 days: the appeal still opens on arrival); `test_return_needs_appeal_prover_needs_none`; `test_pooling_rules_and_pool_reimburse`.
+  `test_reserve_rules.py`: `test_uphold_immediate_two_thirds_known_slash_only`; `test_early_return_allowed`; `test_pooling_rules_and_pool_reimburse`.
 
   `test_state_matrix.py`. Row: `Slashed`.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
-- [ ] **Step 5: Bounds builder.** State: 32 open proposals, 48 records, 64 slash records, 4 reserve lists, channels. Timed: `vote`, `execute`, `propose`, `appeal`, `relay Slashed` with 33 and 64 signatures. Dispatch. Expected: PASS.
+- [ ] **Step 5: Bounds builder.** State: 32 open proposals, 48 records, 64 slash records, 4 reserve lists, channels. Timed: `vote`, `execute`, `propose`, `relay Slashed` with 33 and 64 signatures. Dispatch. Expected: PASS.
 - [ ] **Step 6: Size.** Gov is complete: expected ≈ 83 KB pruned; stop rule as Task 24.
-- [ ] **Step 7: Commit** — `feat(gov): slashes, appeals and reserve rules, block, bondRelease and vault actions; bounds`.
+- [ ] **Step 7: Commit** — `feat(gov): slashes and reserve rules, block, bondRelease and vault actions; bounds`.
 
 ---
 
@@ -1757,7 +1771,10 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
   - `test_deposit_two_hops_with_conversion` (`Mint` to Mint, `MintOrder` to Token, the credit to Exchange, the debits back);
   - `test_withdrawal_through_burn`;
   - `test_buy_through_to_exchange`;
-  - `test_proof_false_claim_slash_then_slashed_to_registry_and_gov_appeal_in_gov` (§3.3 item 25);
+  - `test_proof_false_claim_slash_then_slashed_to_registry_and_gov_appeal_in_bonds` (§3.3 item 25);
+  - `test_fabricated_false_claim_reverse_check_and_return_after_60_days` (§3.3 item 38);
+  - `test_block_with_pending_mint_orders_credited_in_full` (C-2);
+  - `test_token_pause_300_deposits_then_unpause_all_credited` (H-3);
   - `test_leaver_bond_by_bond_clear` (§3.3 item 32);
   - `test_band_day_from_a_day_of_fills` (§3.3 item 34);
   - `test_admission_end_to_end` (`B` read from Bonds);
@@ -1796,7 +1813,10 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
   - `test_skipped_status_change_shows_misalignment` (Decision 18);
   - `test_never_delivered_record_out_of_window_stays_misaligned` (Decision 18: `late` and `stale`);
   - `test_band_day_withheld_band_frozen`;
-  - `test_bond_clear_withheld_by_n_minus_two_thirds_plus_1`.
+  - `test_bond_clear_withheld_by_n_minus_two_thirds_plus_1`;
+  - `test_burst_above_512_in_one_block_rebuilt_by_replay` (review M-3; the sim's replay against the deployed bytes);
+  - `test_false_claim_evicted_before_signing_from_archive` (review M-2);
+  - `test_false_claim_before_bind_refused_then_applies` (review M-1).
 
   `test_attacks.py`:
   - `test_majority_false_burn_records_differ_request_kept` (item 18);
@@ -1817,7 +1837,9 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
   - `test_self_proof_slashes_without_share`;
   - `test_bond_clear_of_earlier_exit_refused`;
   - `test_majority_band_day_within_ratchet_applied_beyond_refused` (item 34);
-  - `test_mint_conflict_stops_orders_relayers_pause_token` (item 33: two distinct relayers fully pause Token; a third renews after 72 h).
+  - `test_mint_conflict_stops_orders_relayers_pause_token` (item 33: two distinct relayers fully pause Token; a third renews after 72 h);
+  - `test_hijacked_bonds_genesis_false_claim_and_signer_set` (C-1);
+  - `test_majority_fabricated_false_claim_two_thirds_upholds_bounded_by_reserve` (item 38: at N = 3 two colluders uphold and reimburse themselves at most the reserve; at N = 7 four colluders cannot uphold and the bond returns).
 
   README "Residual risks": rulings for items 18, 22, 23 and 26; the accepted costs of revision 9.6 (items 25, 32–37) with their numbers; carried from legacy: holder-cap griefing, the last vault signers released at 730 days, conversion wash trades.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** the fault options, then **Step 4: Run, expect PASS** (CI on both jars).
@@ -1892,7 +1914,8 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
   - **the `late` wording** (Task 5 carry m1): `late` means applied when it arrived below the window, so not counted; the Task 8 `SeqWin` Javadoc says the same;
   - **the off-relay alarm** (Task 8 carry): flag entries off for 30 days are evicted, so an `off` change must be relayed before; the relayer's watchdog alarms when one is still unrelayed near that age;
   - **`voidShortfall`'s value bound** as Task 18 settled it;
-  - **the 256-subject ceiling** of `Decisions` per target and what Tasks 14 and 32 decided.
+  - **the 256-subject ceiling** of `Decisions` per target and what Tasks 14 and 32 decided;
+  - **revision 9.7** (review of 9.6): inert bonds and `lockBond` after the genesis check; `BondClear`'s canonical `at`; `MintOrder` `limit` beyond the window and archive signing; `returnSlash` and `uphold`; the free-reserve cap; the `BandDay` function and its vector; the debit backing test and `writtenOff`; the replay inputs of spec §7.10.
 - [ ] **Step 1: Failing check.** `check_interface.py` parses the README tables and compares names and parameter types with `javap -public` of each class in `build/`.
 - [ ] **Step 2: Write the tables.** `python3 contracts/credits/tests/check_interface.py` → PASS.
 - [ ] **Step 3: Spec §13** updated with the evidence (run ids, commits): the pruner's measured saving (§13.2 item 13), the nine-heap run (item 20), the network items.

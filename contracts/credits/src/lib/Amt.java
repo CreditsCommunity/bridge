@@ -74,6 +74,11 @@
             return checked(v, MAX_PRICE, false, "price");
         }
 
+        /** 10^-6 units as 6-decimal text (the `|` getters of Token, Mint, Custody, Bonds and Exchange). */
+        static String dec(long units) {
+            return BigDecimal.valueOf(units, 6).toPlainString();
+        }
+
         /** csUSDC (or a price) in 10^-6 units: the EVM amount, no rescaling (D23). */
         static BigInteger units(BigDecimal v) {
             return checked(v, MAX_USDC, false, "amount").unscaledValue();

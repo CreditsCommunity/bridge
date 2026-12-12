@@ -135,6 +135,8 @@ def relay_key(primary, vals):
         return "%s:%s" % (vals[0], vals[1])
     if primary == "Payees":
         return "%s:%s" % (vals[0], node(vals[1]))
+    if primary == "BondClear":                                       # nodeWallet:exitNonce (revision 9.6)
+        return "%s:%s" % (node(vals[0]), vals[1])
     return vals[0]
 
 

@@ -21,6 +21,15 @@
       "consts": ["EVM_CHAIN_ID", "USDC_TOKEN", "PROBE_PAD"],
       "modules": ["Err", "Enc", "Chan"],
       "forbid": ["Json"]
+    },
+    "CsUsdcExchange": {
+      "outer": "src/exchange/Outer.java",
+      "wave": 2,
+      "bounds": "pending:T11",
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Emit", "Book", "Band", "CsClaims", "Gate"],
+      "forbid": ["Json", "Decisions"],
+      "types": ["ExchangeCredit", "Payout", "BandDay", "ExchangeDebits"]
     }
   }
 }

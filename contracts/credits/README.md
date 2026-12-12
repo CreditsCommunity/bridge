@@ -241,7 +241,20 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcLib` (test, not pruned) | 8b lever 2 | 59,249 | 27 | 61,110 (61,188 / 61,110) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b lever 2 | 10,559 | 7 | 11,547 (11,625 / 11,547) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b fix 2 | 10,702 | 7 | 11,690 (11,768 / 11,690) |
+| `CsUsdcLib` (test, not pruned) | 9 | 60,139 | 27 | 62,000 (62,078 / 62,000) |
+| `CsUsdcExchange` (unpruned text, for comparison) | 9 | 71,149 | 24 | 73,027 (73,105 / 73,027) |
+| **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 9 | **65,442** | 22 | **67,250** (67,328 / 67,250) |
 
+Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
+copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
+records and the `debits` source end) is wired so that the book's matching is in the measure; `relay` of `BandDay` and
+`Payout` still throws `state: todo`. Pruned 65,442 B, 27 % under the 90,000 B target; stream 67,250 B against the
+100,352 B gate; no lever beyond lever 1 (lever 2 was done in Task 8b). **Projection** after Tasks 10-11 (spec §5.15
+estimates of the rules left): `BandDay` ratchet check and apply ≈ 1.5 KB, `Payout` parts, pending entries, the four
+open epochs, closure and rounding ≈ 4-5 KB, the channel-target answers of `getCertDone` and the Task 10 checks ≈ 0.5-1
+KB: **≈ 72-74 KB pruned, stream ≈ 74-76 KB**, against the spec's 85 KB (79-91), which started from the spike's book
+with bids, decisions, roots and JSON getters. The lib share grew by 552 B (the nine-address genesis, four type
+strings, `Amt.dec`).
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -410,10 +423,10 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 |---|---|
 | `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
-| `unit` | `unit.sh` per group (matrix; `lib` for now) |
+| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; no rows yet: "0 rows, skipped") |
+| `harness` | Per group (matrix; `lib`, `exchange`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

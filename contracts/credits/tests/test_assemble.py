@@ -256,7 +256,7 @@ def test_types_subset(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     gen = (root / "gen" / "CsUsdcSub.java").read_text()
     lines = [l for l in gen.splitlines() if "// type:" in l]
-    assert len(lines) == 17
+    assert len(lines) == 21                         # the catalogue of revision 9.6 (Task 9)
     kept = {l.split("// type:")[1] for l in lines if l.strip().startswith('"')}
     assert kept == {"SignerSet", "Genesis", "Mint", "Burn"}
     for l in lines:
@@ -264,7 +264,7 @@ def test_types_subset(tmp_path):
         assert l.strip().startswith('"' + name + "(") if name in kept else l.strip() == f"null, // type:{name}"
     # the aggregate keeps every string, verbatim
     lib = (root / "gen" / "CsUsdcLib.java").read_text()
-    assert sum(1 for l in lib.splitlines() if "// type:" in l and l.strip().startswith('"')) == 17
+    assert sum(1 for l in lib.splitlines() if "// type:" in l and l.strip().startswith('"')) == 21
     # it compiles (when a JDK is at hand)
     javac = shutil.which("javac")
     if javac:
@@ -299,6 +299,9 @@ def genesis_contract(root, name, consts, wave=None, call=None):
     p.write_text(f"import java.math.BigInteger;\nimport java.util.Arrays;\n\nfinal class {name} {{\n{decl}{use}\n"
                  f"    //@MODULES\n}}\n")
     m = manifest(root)
+    if name in m["contracts"]:
+        # a real contract replaced by the stand-in: its own outer would be read as a module (Task 9)
+        (root / m["contracts"][name]["outer"]).unlink()
     c = {"outer": f"src/w/{name}Outer.java", "consts": list(consts), "modules": GENESIS_MODULES, "forbid": []}
     if wave is not None:
         c["wave"] = wave
@@ -420,9 +423,10 @@ def test_genesis_wave_refused(tmp_path, name, consts, wave, call, what):
 # ---- "bounds": "pending:T<n>" (plan Decision 1, 17; the Task 9 WIP's key) ------------------------------
 
 def bounds_contract(root, value):
-    genesis_contract(root, "CsUsdcExchange", WAVE2, 2, None)
+    """A stand-in wave-2 contract with "bounds": value (a name no real contract takes: the real ones have outers)."""
+    genesis_contract(root, "CsUsdcStandin", WAVE2, 2, None)
     m = manifest(root)
-    m["contracts"]["CsUsdcExchange"]["bounds"] = value
+    m["contracts"]["CsUsdcStandin"]["bounds"] = value
     save(root, m)
 
 
@@ -431,7 +435,7 @@ def test_bounds_pending_accepted_and_printed(tmp_path):
     bounds_contract(root, "pending:T11")
     r = run_rules(root)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "CsUsdcExchange: bounds pending:T11" in r.stdout
+    assert "CsUsdcStandin: bounds pending:T11" in r.stdout
 
 
 @pytest.mark.parametrize("value", ["pending", "pending:11", "done", "pending:T", 11, "pending:T11 "])

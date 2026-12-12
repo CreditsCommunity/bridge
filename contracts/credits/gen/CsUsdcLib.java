@@ -1520,7 +1520,7 @@ final class CsUsdcLib {
     /**
      * The checks every contract makes on a Genesis (§5.14 step 6, N4, H6); the contract adds its own.
      * A set 0 is never accepted on its own payload's word alone: check needs a set-0 hash (SET0_HASH in
-     * the five contracts of wave 2, Registry's recorded set 0), and checkBonded, Custody's only (wave 1,
+     * the seven contracts of wave 2, Registry's recorded set 0), and checkBonded, Bonds' only (wave 1,
      * no SET0_HASH; tools/assemble.py allows no other caller), needs the Bonds hook that requires and
      * locks the bond of every set-0 member, so a hijacked genesis locks nobody else's bond.
      * Genesis is applied once: each caller throws `done` when it already holds a genesis, before it
@@ -1530,14 +1530,15 @@ final class CsUsdcLib {
         static final int MAX_VERSIONS = 16;
         static final int MAX_VERSION_LENGTH = 80;
 
-        /** Custody's anchor of a genesis without SET0_HASH (§5.14 step 6, §5.6.3 step 3; Task 10). */
+        /** Bonds' anchor of a genesis without SET0_HASH (§5.14 step 6, §5.6.3 item 3; plan Task 12). */
         interface Bonds {
             /**
              * Called once, after every other check passed and before the data is returned: throws (`bond`)
-             * unless every member of set0 has a bond of bondAmount bound in Custody with its set-0 key,
-             * and locks exactly those bonds.
+             * unless every member of set0 has a bond of bondAmount bound in Bonds with its set-0 key, and
+             * locks the bonds of the members in signed only, the member-index mask of set 0 whose signatures
+             * the certificate engine recovered (spec 9.8, review N-1: the owner approves the lock by signing).
              */
-            void lock(Members set0);
+            void lock(Members set0, long signed);
         }
 
         private Genesis() {
@@ -1557,8 +1558,8 @@ final class CsUsdcLib {
         }
 
         /**
-         * Custody's genesis (wave 1, no SET0_HASH): the checks of check without the set-0 hash, then
-         * bonds.lock(set 0), which cannot be skipped (null throws `state`).
+         * Bonds' genesis (wave 1, no SET0_HASH): the checks of check without the set-0 hash, then
+         * bonds.lock(set 0, the recovered signers), which cannot be skipped (null throws `state`).
          */
         static GenesisData checkBonded(long chainId, Cert p, String payload, String sigs, String registryKey, Bonds bonds) {
             if (bonds == null) {
@@ -1601,9 +1602,10 @@ final class CsUsdcLib {
                     || !set0Hash.isEmpty() && !set0Hash.equals(Enc.of(h0))) {
                 throw Cert.bad();
             }
-            Cert.need(Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L), Cert.majority(set0.signers.length));
+            long signed = Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L);
+            Cert.need(signed, Cert.majority(set0.signers.length));
             if (bonds != null) {
-                bonds.lock(set0);
+                bonds.lock(set0, signed);
             }
             p.members = set0;
             GenesisData g = new GenesisData();
@@ -2203,6 +2205,123 @@ final class CsUsdcLib {
         /** Adds the last change to the source end of flags.<source> (call after a set that answered true). */
         void emit(Chan c, byte[] node32, int reason, byte[] bridge) {
             c.add(key(node32, reason), recordHash(node32, reason, bridge));
+        }
+    }
+
+//! module: Bind
+//! requires: Enc Err Secp
+    /**
+     * The Bind and Leave messages of a relayer (§4.1; testvectors/bind.json), in the Bind domain
+     * (Enc.domainBind, no verifyingContract). creditsContract is a parameter (N3, plan Decision 9): Bonds passes
+     * REGISTRY_KEY, Registry its own address, so both check the same signatures. The relayer computes the
+     * digests itself (no bindDigest getter, study §2.2).
+     */
+    static final class Bind {
+        static final String BIND_TYPE = "Bind(bytes32 nodeWallet,address evmWallet,address evmSigner,bytes32 csReturn,"
+                + "uint256 chainId,bytes32 creditsContract,uint64 nonce)";
+        static final String LEAVE_TYPE = "Leave(bytes32 nodeWallet,uint256 chainId,bytes32 creditsContract,uint64 nonce)";
+
+        private Bind() {
+        }
+
+        /** hashStruct(Bind) (§4.1); the addresses are checked by Enc.evm20 (`address`). */
+        static byte[] hashBind(byte[] node32, String evmWallet, String evmSigner, byte[] csReturn32, long chainId,
+                               byte[] contract32, long nonce) {
+            return Enc.hash(Enc.text(BIND_TYPE), Enc.b32(node32), Enc.addr(Enc.evm20(evmWallet)),
+                    Enc.addr(Enc.evm20(evmSigner)), Enc.b32(csReturn32), Enc.u64(chainId), Enc.b32(contract32),
+                    Enc.u64(nonce));
+        }
+
+        /** hashStruct(Leave) (§4.1). */
+        static byte[] hashLeave(byte[] node32, long chainId, byte[] contract32, long nonce) {
+            return Enc.hash(Enc.text(LEAVE_TYPE), Enc.b32(node32), Enc.u64(chainId), Enc.b32(contract32), Enc.u64(nonce));
+        }
+
+        /** sig (0x + 130 hex) recovers to who (`signature` otherwise, also for a bad text). */
+        static void need(byte[] digest, String sig, String who) {
+            if (!who.equals(Secp.recoverAddress(digest, Enc.bytes(sig, 65, "signature")))) {
+                throw Err.err("signature", "bind");
+            }
+        }
+
+        /**
+         * evmWallet signed the Bind (walletSig), and evmSigner too (signerSig) unless signerSig is null (plan
+         * Decision 9: a csReturn change on the bound current key carries walletSig alone; the caller decides).
+         */
+        static void verify(long chainId, byte[] contract32, byte[] node32, String evmWallet, String evmSigner,
+                           byte[] csReturn32, long nonce, String walletSig, String signerSig) {
+            byte[] d = Enc.digest(Enc.domainBind(chainId),
+                    hashBind(node32, evmWallet, evmSigner, csReturn32, chainId, contract32, nonce));
+            need(d, walletSig, evmWallet);
+            if (signerSig != null) {
+                need(d, signerSig, evmSigner);
+            }
+        }
+
+        /** evmWallet signed Leave with this nonce. */
+        static void verifyLeave(long chainId, byte[] contract32, byte[] node32, String evmWallet, long nonce,
+                                String walletSig) {
+            need(Enc.digest(Enc.domainBind(chainId), hashLeave(node32, chainId, contract32, nonce)), walletSig,
+                    evmWallet);
+        }
+    }
+
+//! module: VaultView
+//! requires: Cert Err
+    /**
+     * The held vault view (spec §5.4 VaultView, §5.5.1, §5.6.1; legacy Link + VaultView + applyVault):
+     * the latest hour accepted, with userUsdc, nextDepositId, cap and dailyCap (10^-6 units),
+     * signerNonce, withdrawOnly and blockedDepositId, and when it was accepted. The vault address and
+     * its domain come from the genesis (the legacy Link is gone).
+     */
+    static final class VaultView implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final long HOUR_MS = 3_600_000L;
+        long hour = -1;
+        long userUsdc;
+        long nextDepositId;
+        long cap;
+        long dailyCap;
+        long signerNonce;
+        boolean withdrawOnly;
+        long blockedDepositId;
+        long at;
+
+        /**
+         * A VaultView certificate (fields after bridge: hour|userUsdc|nextDepositId|cap|dailyCap|
+         * signerNonce|withdrawOnly|blockedDepositId) at now: its hour is the current or the previous one
+         * (`time`); its signerNonce is not above the copy's nonce nor below the held view's (`mismatch`,
+         * legacy requirement e). An hour not newer than the held one changes nothing (false).
+         */
+        boolean apply(Cert v, long copyNonce, long now) {
+            long h = v.u64(0);
+            long cur = now / HOUR_MS;
+            if (h != cur && h != cur - 1) {
+                throw Err.err("time", "hour");
+            }
+            long sn = v.u64(5);
+            if (sn > copyNonce || hour >= 0 && h > hour && sn < signerNonce) {
+                throw Err.err("mismatch", "signerNonce");
+            }
+            if (h <= hour) {
+                return false;
+            }
+            hour = h;
+            userUsdc = v.units(1);
+            nextDepositId = v.u64(2);
+            cap = v.units(3);
+            dailyCap = v.units(4);
+            signerNonce = sn;
+            withdrawOnly = v.bool(6);
+            blockedDepositId = v.u64(7);
+            at = now;
+            return true;
+        }
+
+        /** getVaultView: hour|userUsdc|nextDepositId|cap|dailyCap|signerNonce|withdrawOnly|blockedDepositId|at. */
+        String text() {
+            return hour + "|" + userUsdc + "|" + nextDepositId + "|" + cap + "|" + dailyCap + "|" + signerNonce + "|"
+                    + (withdrawOnly ? 1 : 0) + "|" + blockedDepositId + "|" + at;
         }
     }
 }

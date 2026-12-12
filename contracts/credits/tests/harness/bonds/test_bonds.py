@@ -1,0 +1,362 @@
+"""Bonds: deposits, binding in any order, keys, the lock, statuses and the applicant releases (plan Task 12; spec
+§5.6.3 items 1-3 and 6, §5.4 RelayerStatus, §7.11 channels)."""
+from decimal import Decimal
+
+import certs
+import contract as cm
+from benv import (Env, Relayer, emitted, DAY, AMOUNT, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_SLASHED, RS_REJECTED,
+                  RS_CANCELLED)
+
+CS = Decimal(AMOUNT)
+
+
+def linked(deploy, clock, n=3):
+    b = Env(deploy, clock)
+    f = b.founders(n)
+    b.genesis(f)
+    return b, f
+
+
+def locked_applicant(b, label="a0"):
+    a = b.bonded(Relayer(label))
+    b.c.ok(a.node, "lockBond")
+    return a
+
+
+def withdraws(b, r, amount=CS):
+    res = b.c.call(r.node, "withdrawBond")
+    assert res["ok"], res["error"]
+    assert emitted(res) == [(cm.b58(r.ret), amount)]
+    assert b.bond(r) == {}
+
+
+def test_bond_refused_above_amount(deploy, clock):
+    b = Env(deploy, clock)
+    a = Relayer("a0")
+    b.c.fails(a.node, "payable", cm.D("100000.000001"), cm.h.v_bytes(b"bond"), prefix="bond")
+    b.c.fails(a.node, "payable", cm.D("9999.999999"), cm.h.v_bytes(b"bond"), prefix="bond")   # below the minimum
+    b.c.fails(a.node, "payable", cm.D("10000"), cm.h.v_bytes(b"ask|1"), prefix="state")
+    assert b.pay(a, "90000") == "bond 90000.000000"
+    b.c.fails(a.node, "payable", cm.D("10000.000001"), cm.h.v_bytes(b"bond"), prefix="bond")
+    assert b.pay(a, "10000") == "bond 100000.000000"
+    assert b.c.get("getBondDeposit", cm.S(a.b58)) == f"100000.000000|{clock.now}"
+    assert b.c.get("getAccounts") == "0.000000|100000.000000|0.000000"
+
+
+def test_deposit_table_64_stale_eviction_emits(deploy, clock):
+    b = Env(deploy, clock)
+    rs = [Relayer(f"d{i}") for i in range(65)]
+    for i, r in enumerate(rs[:64]):
+        b.pay(r, "10000")
+        clock.advance(ms=1)
+    b.c.fails(rs[64].node, "payable", cm.D("10000"), cm.h.v_bytes(b"bond"), prefix="limit")
+    clock.advance(days=7)
+    res = b.c.call(rs[64].node, "payable", cm.D("10000"), cm.h.v_bytes(b"bond"))
+    assert res["ok"] and emitted(res) == [(rs[0].b58, Decimal(10000))]
+    assert b.c.get("getBondDeposit", cm.S(rs[0].b58)) == ""
+    assert b.state()["deposits"] == 64
+
+
+def test_withdraw_bond_deposit_any_time(deploy, clock):
+    b = Env(deploy, clock)
+    a = Relayer("a0")
+    b.pay(a, "50000")
+    res = b.c.call(a.node, "withdrawBondDeposit")                # at once: no 7-day lock (spec 9.7)
+    assert res["ok"] and emitted(res) == [(a.b58, Decimal(50000))]
+    b.c.fails(a.node, "withdrawBondDeposit", prefix="bond")
+    f = b.founders(3)
+    b.genesis(f)
+    b.pay(a, "20000")
+    res = b.c.call(a.node, "withdrawBondDeposit")
+    assert res["ok"] and emitted(res) == [(a.b58, Decimal(20000))]
+
+
+def test_bond_inert_until_lock_bond(deploy, clock):
+    """Review C-1: a bond bound before or after the genesis, not a set-0 bond, is not locked by membership; a
+    FalseClaim and slashUnbound naming it throw `state`; a RelayerStatus updates only statusSeq; withdrawable at any
+    time; lockBond() makes it reachable."""
+    b = Env(deploy, clock)
+    f = b.founders(3)
+    before = b.bonded(Relayer("a0"))
+    b.genesis(f)
+    after = b.bonded(Relayer("a1"))
+    ms = [r.member() for r in f + [before, after]]
+    assert b.signer_set(1, ms, [r.keys[0] for r in f + [before, after]])[0] == "applied"
+    for a in (before, after):
+        assert b.bond(a)["locked"] == "0"                         # membership locks nothing
+        assert b.refused(b.false_claim(a.signer(0)), "state") == "state: inert"
+        assert b.c.fails(b.relayer, "slashUnbound", cm.S(a.b58), prefix="state") == "state: inert"
+        assert b.status(a, 10 + len(a.label), RS_ACTIVE) == "applied"
+        assert b.bond(a)["status"] == "-1" and b.bond(a)["statusSeq"] == str(10 + len(a.label))
+    withdraws(b, before)                                          # inert: at any time, even a member
+    b.c.ok(after.node, "lockBond")
+    assert b.refused(b.false_claim(after.signer(0)), "state") == "state: todo"     # reachable (Task 13 slashes)
+    assert b.c.fails(b.relayer, "slashUnbound", cm.S(after.b58), prefix="state") == "state: todo"
+    assert b.status(after, 20, RS_ACTIVE) == "applied"
+    assert b.bond(after)["status"] == str(RS_ACTIVE)
+    b.c.fails(after.node, "withdrawBond", prefix="state")         # a locked member keeps its bond
+
+
+def test_member_with_inert_bond_listed_unbonded(deploy, clock):
+    b = Env(deploy, clock)
+    f = b.founders(3)
+    b.genesis(f, signers=[0, 1])                                  # spec 9.8: the third did not sign
+    assert b.state()["unbonded"] == [f[2].b58]
+    a = b.bonded(Relayer("a0"))
+    b.signer_set(1, [r.member() for r in f + [a]], [r.keys[0] for r in f + [a]])
+    assert sorted(b.state()["unbonded"]) == sorted([f[2].b58, a.b58])
+    b.c.ok(a.node, "lockBond")
+    assert b.state()["unbonded"] == [f[2].b58]
+    assert b.state()["unboundKeys"] == []
+
+
+def test_bind_bond_both_signatures_exact_deposit(deploy, clock):
+    b = Env(deploy, clock)
+    a = Relayer("a0")
+    b.pay(a, "90000")
+    b.c.fails(b.relayer, "bindBond", *b.bind_args(a), prefix="bond")                       # not the exact amount
+    b.pay(a, "10000")
+    ws, ss = a.bind_sigs(0, 0)
+    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, signer_sig=""), prefix="signature")    # both mandatory
+    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, wallet_sig=ss, signer_sig=ws), prefix="signature")
+    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, nonce=1, wallet_sig=ws, signer_sig=ss), prefix="signature")
+    assert b.bind(a) == "bound"                                   # anyone relays it (A)
+    bond = b.bond(a)
+    assert (bond["evmWallet"], bond["csReturn"], bond["bondCs"], bond["locked"]) == (a.evm, cm.b58(a.ret),
+                                                                                       "100000.000000", "0")
+    assert b.c.get("getBondDeposit", cm.S(a.b58)) == ""
+    assert b.c.get("getKey", cm.S(a.signer(0))) == f"{a.b58}|{clock.now}|0|0"
+    assert b.c.get("getAccounts") == "100000.000000|0.000000|0.000000"
+
+
+def test_bind_any_order(deploy, clock):
+    """H1, N5: Registry's Binds reach Bonds in any order; a key is bound once; csReturn only from a newer nonce."""
+    b = Env(deploy, clock)
+    a = b.bonded(Relayer("a0"))                                   # nonce 0, key 0
+    ret2, ret3 = cm.key("b-ret-2"), cm.key("b-ret-3")
+    assert b.update(a, 2, 2, ret2) == "applied"                   # the later rotation first
+    assert b.update(a, 1, 1) == "applied"                         # the earlier one after
+    assert b.bond(a)["csReturn"] == cm.b58(ret2) and b.bond(a)["bindNonce"] == "2"
+    k1 = b.c.get("getKey", cm.S(a.signer(1))).split("|")
+    assert k1[0] == a.b58 and k1[1] == k1[2]                      # bound, already replaced when it arrived
+    assert b.c.get("getKey", cm.S(a.signer(2))).split("|")[2] == "0"   # current
+    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 1, 1), prefix="done")
+    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 1, 3, ret3, wallet_only=True), prefix="signature")
+    assert b.update(a, 2, 3, ret3, wallet_only=True) == "applied"  # setRelayerReturn: walletSig alone, current key
+    assert b.bond(a)["csReturn"] == cm.b58(ret3)
+    other = b.bonded(Relayer("a1"))
+    ws, ss = a.bind_sigs(1, 9)
+    b.c.fails(b.relayer, "bindUpdate", cm.S(other.b58), cm.S(a.signer(1)), cm.S(cm.b58(other.ret)), cm.L(9),
+              cm.S(ws), cm.S(ss), prefix="signature")             # signed by another evmWallet
+
+
+def test_keys_per_bond_record_16_new_life_resets(deploy, clock):
+    b = Env(deploy, clock)
+    a = b.bonded(Relayer("a0"))
+    for k in range(1, 16):
+        b.update(a, k, k)
+    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 16, 16), prefix="limit")
+    withdraws(b, a)                                               # before the genesis: at any time
+    b.pay(a)
+    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, 16, 15), prefix="state")   # below the nonces seen
+    b.bind(a, 16, 16)
+    assert b.c.get("getKey", cm.S(a.signer(16))).endswith("|1")  # life 1
+    b.update(a, 17, 17)
+    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 3, 18), prefix="state")   # a key of life 0 (M1)
+
+
+def test_certificate_never_binds(deploy, clock):
+    b, f = linked(deploy, clock)
+    stranger = Relayer("x0")
+    assert b.status(f[0], 1, RS_ACTIVE, ret=cm.key("b-evil")) == "applied"
+    assert b.bond(f[0])["csReturn"] == cm.b58(f[0].ret)
+    # a set naming a key Bonds never bound: applied (the vault's rule) but the key stays unbound
+    ms = [f[0].member(5)] + [r.member() for r in f[1:]] + [stranger.member()]
+    b.signer_set(1, ms, [f[0].keys[5]] + [r.keys[0] for r in f[1:]] + [stranger.keys[0]])
+    assert b.c.get("getKey", cm.S(f[0].signer(5))) == ""
+    assert sorted(b.state()["unboundKeys"]) == sorted([f[0].b58, stranger.b58])
+
+
+def test_csreturn_bridge_address_refused(deploy, clock):
+    b = Env(deploy, clock)
+    a = Relayer("a0")
+    b.pay(a)
+    own = b.c.address
+    for bad in (own, cm.b58(bytes(32))):
+        b.c.fails(b.relayer, "bindBond", *b.bind_args(a, ret=certs.b58decode(bad)), prefix="address")
+    b.bind(a)
+    f = b.founders(3)
+    b.genesis(f)
+    token = cm.key("b-token")
+    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 0, 1, token, wallet_only=True), prefix="address")
+    b.c.fails(b.relayer, "bindUpdate", *b.update_args(a, 0, 1, cm.key("bonds-registry"), wallet_only=True),
+              prefix="address")
+
+
+def test_withdraw_before_genesis_any_time(deploy, clock):
+    b = Env(deploy, clock)
+    a = b.bonded(Relayer("a0"))
+    withdraws(b, a)
+    b.c.fails(a.node, "withdrawBond", prefix="state")
+    assert b.c.get("getAccounts") == "0.000000|0.000000|0.000000"
+
+
+def test_status_seq_survives_compaction(deploy, clock):
+    """N7: the wallet's statusSeq outlives its bond record, so an old status never replays against a later bond."""
+    b, f = linked(deploy, clock)
+    a = locked_applicant(b)
+    assert b.status(a, 5, RS_CANCELLED) == "applied"
+    clock.advance(days=7)
+    withdraws(b, a)
+    b.bonded(a, 1, 1)
+    b.c.ok(a.node, "lockBond")
+    assert b.bond(a)["statusSeq"] == "5"
+    assert b.status(a, 3, RS_ACTIVE) == "received"                # counted once, never applied
+    b.refused(b.status_cert(a, 3, RS_ACTIVE), "done")
+    b.refused(b.status_cert(a, 5, RS_CANCELLED), "done")
+    assert b.bond(a)["status"] == "-1"
+
+
+def test_released_7_days_after_cancelled_or_rejected(deploy, clock):
+    for st in (RS_CANCELLED, RS_REJECTED):
+        b, f = linked(deploy, clock)
+        a = locked_applicant(b)
+        b.c.fails(a.node, "withdrawBond", prefix="time")
+        assert b.status(a, 1, st) == "applied"
+        clock.advance(days=7, ms=-1)
+        b.c.fails(a.node, "withdrawBond", prefix="time")
+        clock.advance(ms=1)
+        withdraws(b, a)
+
+
+def test_rejected_emitted_after_30_days(deploy, clock):
+    """A Rejected bond not withdrawn is emitted to csReturn by the lazy update 30 days after (one per call, only in
+    a method that emits nothing itself and is not relay)."""
+    b, f = linked(deploy, clock)
+    a = locked_applicant(b)
+    other = b.bonded(Relayer("a1"))
+    b.status(a, 1, RS_REJECTED)
+    clock.advance(days=30, ms=-1)
+    res = b.c.call(other.node, "lockBond")
+    assert res["ok"] and not res["emitted"]
+    clock.advance(ms=1)
+    assert b.status(f[0], 2, RS_ACTIVE) == "applied"              # relay never emits
+    assert b.bond(a) != {}
+    res = b.c.call(f[1].node, "leaveBond", cm.S(other.b58), cm.L(1), cm.S(other.leave_sig(1)))
+    assert res["ok"] and emitted(res) == [(cm.b58(a.ret), CS)]
+    assert b.bond(a) == {}
+
+
+def test_valve_180_days_never_member(deploy, clock):
+    b, f = linked(deploy, clock)
+    a = locked_applicant(b)
+    clock.advance(days=180, ms=-1)
+    b.c.fails(a.node, "withdrawBond", prefix="time")
+    clock.advance(ms=1)
+    withdraws(b, a)
+
+
+def test_leave_bond_highest_nonce_seen(deploy, clock):
+    """M5: a Leave above every nonce Bonds saw for the wallet; a never-member leaves on the time rule (30 days)."""
+    b, f = linked(deploy, clock)
+    a = locked_applicant(b)
+    b.update(a, 1, 2)
+    for n in (0, 2):
+        b.c.fails(b.relayer, "leaveBond", cm.S(a.b58), cm.L(n), cm.S(a.leave_sig(n)), prefix="state")
+    b.c.fails(b.relayer, "leaveBond", cm.S(a.b58), cm.L(3), cm.S(a.leave_sig(4)), prefix="signature")
+    assert b.c.ok(b.relayer, "leaveBond", cm.S(a.b58), cm.L(3), cm.S(a.leave_sig(3))) == "leaving"
+    b.c.fails(b.relayer, "leaveBond", cm.S(a.b58), cm.L(4), cm.S(a.leave_sig(4)), prefix="done")
+    clock.advance(days=30, ms=-1)
+    b.c.fails(a.node, "withdrawBond", prefix="time")
+    clock.advance(ms=1)
+    withdraws(b, a)
+    b.pay(a)
+    b.c.fails(b.relayer, "bindBond", *b.bind_args(a, 6, 3), prefix="state")   # the Leave's nonce was seen
+    b.bind(a, 6, 4)
+
+
+def test_slashed_status_without_slash_releases_as_exiting(deploy, clock):
+    """H5: Registry's Slashed for a wallet Bonds never slashed starts it leaving as Exiting; the release of a former
+    member then waits for its exit, the vault and its BondClear (Task 14)."""
+    b, f = linked(deploy, clock)
+    b.c.fails(f[0].node, "withdrawBond", prefix="state")
+    assert b.status(f[0], 1, RS_SLASHED) == "applied"
+    b.c.fails(f[0].node, "withdrawBond", prefix="state")          # still a member of the copy
+    b.signer_set(1, [r.member() for r in f[1:]], [r.keys[0] for r in f[1:]])
+    assert b.bond(f[0])["exitNonce"] == "1"
+    clock.advance(days=30)
+    b.c.fails(f[0].node, "withdrawBond", prefix="time")           # no vault view yet (Task 14)
+
+
+def test_inactive_keeps_bond(deploy, clock):
+    b, f = linked(deploy, clock)
+    assert b.status(f[0], 1, RS_INACTIVE) == "applied"
+    b.signer_set(1, [r.member() for r in f[1:]], [r.keys[0] for r in f[1:]])
+    clock.advance(days=60)
+    assert b.c.fails(f[0].node, "withdrawBond", prefix="state") == "state: member"
+    assert b.bond(f[0])["status"] == str(RS_INACTIVE)
+    b.status(f[1], 2, RS_EXITING)
+    b.signer_set(2, [f[2].member(), f[0].member()], [f[2].keys[0], f[0].keys[0]])
+    assert b.c.fails(f[1].node, "withdrawBond", prefix="time") == "time: bond"
+
+
+def test_old_newest_status_applied_below_seqwin(deploy, clock):
+    """Decision 18: the SeqWin governs counting only. A status still newest for its wallet is applied below the
+    window, not counted (`late`); a superseded one below the window `stale`; an unreceived newer one `none`."""
+    b, f = linked(deploy, clock)
+    x, y = f[0], f[1]
+    assert b.status(y, 1000, RS_ACTIVE) == "applied"              # the window is now [745, 1000]
+    assert b.status(x, 5, RS_INACTIVE) == "applied"
+    assert b.bond(x)["status"] == str(RS_INACTIVE)
+    assert b.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{x.b58}:5")) == "late"
+    b.refused(b.status_cert(x, 3, RS_ACTIVE), "done")
+    assert b.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{x.b58}:3")) == "stale"
+    assert b.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{x.b58}:7")) == "none"
+    assert b.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{y.b58}:1000")) == "applied"
+    assert b.status(y, 999, RS_INACTIVE) == "received"
+    assert b.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{y.b58}:999")) == "received"
+    n, _ = b.c.channels()["statuses:target"]
+    assert n == 2                                                  # 1000 and 999; seq 5 was below the window
+
+
+def test_channels_sets_and_statuses_acc(deploy, clock):
+    """Decision 18 (a)-(c) on the `sets` and `statuses` target ends."""
+    b, f = linked(deploy, clock)
+    sets = []
+    for nonce, ms in ((1, f[:2]), (2, f), (3, f[1:])):
+        _, cert = b.signer_set(nonce, [r.member() for r in ms], [r.keys[0] for r in ms])
+        sets.append((str(nonce), certs.struct_hash("SignerSet", certs.signer_set_values(nonce, [r.member() for r in ms],
+                                                                                         True))))
+    certs.check_channel(b.c, "sets", "target", sets, resend=lambda keys: None)
+    sent = {}
+    for seq, r, st in ((1, f[1], RS_ACTIVE), (2, f[2], RS_ACTIVE), (4, f[1], RS_INACTIVE)):
+        sent[seq] = b.status_cert(r, seq, st)
+    held = b.status_cert(f[2], 3, RS_INACTIVE)                     # withheld at first
+    old = b.status_cert(f[1], 0 + 1, RS_ACTIVE)
+    for seq in (4, 2):
+        b.c.relay(b.relayer, sent[seq])
+    assert b.c.relay(b.relayer, sent[1]) == "received"             # superseded by seq 4: counted, not applied
+
+    def rec(cert):
+        v = certs.parse_fields("RelayerStatus", cert.fields)
+        return (f"{cm.b58(v[2])}:{v[0]}", certs.struct_hash("RelayerStatus", [b.signer.bridge] + v))
+
+    by_key = {rec(c)[0]: c for c in (sent[1], sent[2], sent[4], held)}
+    certs.check_channel(b.c, "statuses", "target", [rec(sent[2]), rec(sent[4]), rec(held)], superseded=[rec(old)],
+                        resend=lambda keys: [b.c.call(b.relayer, "relay", cm.S(by_key[k].type), cm.S(by_key[k].fields),
+                                                      cm.S(by_key[k].payload), cm.S(by_key[k].sigs)) for k in keys])
+    assert b.bond(f[2])["status"] == str(RS_INACTIVE)               # the re-sent seq 3 applied
+
+
+def test_types_cover_received_and_emitted(deploy, clock):
+    """The types Bonds receives parse; every other type is refused `state` (Task 6b carry)."""
+    b, f = linked(deploy, clock)
+    s = b.signer
+    burn = s.cert("Burn", [0, 0, cm.key("x"), "0x" + "11" * 20, 1, bytes(32), "0x" + "22" * 20])
+    assert b.refused(burn, "state") == "state: certificate type not accepted"
+    view = s.cert("VaultView", [clock.now // 3_600_000, 0, 0, 0, 0, 0, False, 0])
+    assert b.refused(view, "state") == "state: todo"
+    clear = s.cert("BondClear", [f[0].node, 1, clock.now])
+    assert b.refused(clear, "state") == "state: todo"
+    flag = s.cert("RelayerFlag", [1, 1, f[0].node, 16, True, clock.now])
+    assert b.refused(flag, "state") == "state: certificate type not accepted"

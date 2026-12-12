@@ -65,7 +65,7 @@ final class GenesisTest {
         Check.throwsPrefix("mismatch", () -> check(ok, registryKey(), set0Hash(MembersTest.set(1, 3))));
         Check.throwsPrefix("mismatch", () -> check(ok, registryKey(), "0x" + "ab".repeat(32)));
         // Genesis.check never accepts a set 0 attested only by its own payload (H6): an empty set-0
-        // hash is a broken build or an unrecorded set 0; Custody alone goes through checkBonded
+        // hash is a broken build or an unrecorded set 0; Bonds alone goes through checkBonded
         Check.throwsPrefix("state", () -> check(ok, registryKey(), ""));
         // REGISTRY_KEY is required: an empty constant is a broken build
         Check.throwsPrefix("state", () -> check(ok, "", set0Hash(s)));
@@ -182,18 +182,28 @@ final class GenesisTest {
         Check.throwsPrefix("mismatch", () -> cert(eight, s + "|" + VERSIONS));
     }
 
-    /** Custody (wave 1, no SET0_HASH, §5.14 step 6, H6): its genesis is anchored on the set-0 bonds through the hook. */
-    static void testCustodyGenesisAnchoredOnBonds() {
+    /**
+     * Bonds (wave 1, no SET0_HASH, §5.14 step 6, H6): its genesis is anchored on the set-0 bonds through the hook,
+     * which also gets the member-index mask of the recovered signers (spec 9.8, review N-1; plan Task 12).
+     */
+    static void testBondsGenesisAnchoredOnBonds() {
         String s = MembersTest.set(0, 3);
         Object[] ok = signed(3, VERSIONS, 0, 1);
         CsUsdcLib.Cert p = (CsUsdcLib.Cert) ok[0];
         java.util.List<String> locked = new java.util.ArrayList<>();
-        CsUsdcLib.Genesis.Bonds lockAll = set0 -> locked.add(set0.text());
+        long[] seen = {-1};
+        CsUsdcLib.Genesis.Bonds lockAll = (set0, signed) -> {
+            locked.add(set0.text());
+            seen[0] = signed;
+        };
         CsUsdcLib.GenesisData g = CsUsdcLib.Genesis.checkBonded(CHAIN, p, p.payload, (String) ok[1], registryKey(), lockAll);
         Check.eq(set0Hash(s), hx(g.initialSetHash));
         Check.eq(java.util.Arrays.asList(s), locked);           // the hook saw exactly set 0, once
+        // the mask is the engine's own count of the recovered members of set 0: two of the three signed
+        Check.eq(CsUsdcLib.Cert.signers(CsUsdcLib.Cert.digest(CHAIN, p), (String) ok[1], p.members, 0L), seen[0]);
+        Check.eq(2, Long.bitCount(seen[0]));
         // a member without a bond: the hook refuses and the genesis fails
-        CsUsdcLib.Genesis.Bonds missing = set0 -> {
+        CsUsdcLib.Genesis.Bonds missing = (set0, signed) -> {
             throw CsUsdcLib.Err.err("bond", "a set-0 member has no bond");
         };
         Check.throwsPrefix("bond", () -> CsUsdcLib.Genesis.checkBonded(CHAIN, p, p.payload, (String) ok[1], registryKey(), missing));

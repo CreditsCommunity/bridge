@@ -248,6 +248,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 9 fix 1 | **66,147** | 22 | **67,955** (68,033 / 67,955) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 10 | **66,321** | 22 | **68,129** (68,207 / 68,129) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`; complete) | 11 | **73,262** | 23 | **75,104** (75,182 / 75,104) |
+| `CsUsdcBonds` (unpruned text, for comparison; `build.py` Polygon constants) | 12 | 87,404 | 33 | 89,381 |
+| **`CsUsdcBonds`** (pruned, the deployable `gen/`) | 12 | **81,431** | 31 | **83,465** (83,543 / 83,465) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -278,6 +280,17 @@ all) and retried by the same part (`pending` until paid), four open epochs (an e
 roll, its uncredited rest joining the current pot; an epoch whose parts reach 10^9 with nothing pending closes at once,
 its rounding joining the current pot), `payouts` target end on first acceptance. The relayers' `BandDay` is
 `harness/certs.band_day`, the pure function of §5.7.3, with ten vectors in `testvectors/certs.json` (`bandDays`).
+Task 12 (Bonds, the second size probe of Decision 19): deposits, binding in any order, keys, the lock, statuses,
+the copy, the wave-1 genesis, the decision table with the block, and every method of Tasks 13-14 present (their rules
+throw `state: todo`). Pruned 81,431 B (90.5 % of the target), stream 83,465 B (83.2 % of the gate); the pruner cuts 30
+members, all confirmed by ProGuard; no lever beyond levers 1-2. The largest classes: the outer 16.5 KB, `Bonds` 8.5,
+`Cert` 7.7, `Enc` 6.4, `Decisions` 4.0, `Reserve` 3.6 (its two getters), `Secp` 3.5, `Genesis` 3.2. **Projection** after
+Tasks 13-14 (the rules still to build): `FalseClaim` slashing with the 2,048-bit done-set and the `slashes` source ≈ 2,
+`slashUnbound` ≈ 0.6, `VaultView` ≈ 1.3, `BondClear` ≈ 1.2, the `bond`, `reserve` (payout rules, `uphold`) and
+`bondRelease` decisions with `Life.holds` ≈ 4, `releaseExcessBond`, `payReserve`, `appeal`, `returnSlash` ≈ 2.2, getters
+and `getCertDone` answers ≈ 0.7: **≈ 93-95 KB pruned, stream ≈ 95-97 KB**, above the 90,000 B target (a warning,
+Decision 19; the stop rule applies to the measure), below the gate. The spec's 77.5 KB assumed the ProGuard saving and
+lever 2/L6. The lib share grew by 11 B in Exchange (the genesis hook takes the recovered-signer mask).
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -396,6 +409,58 @@ WeakHashMap constants race) is retried at most 3 times, the failed step removed 
 failure fails at once. `conftest.py` serves the node-API stub without thriftpy2's 3 s client idle timeout
 for the whole session. `compare_traces.py` ignores only the deploy-time token standard (F16).
 
+## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
+
+Relayer CS bonds (spec §5.6.3-§5.6.5, §5.14 step 6). Modules: `shared/Bind` (the `Bind` and `Leave` messages,
+`creditsContract` a parameter: `REGISTRY_KEY` here), `shared/VaultView`, `bonds/Bonds` (`Bond` records and the packed
+deposits, keys and wallet tables), `bonds/Reserve` (`Slash` and the reserve, slimmed: no pool, no compaction),
+`bonds/Life` (the block and the releases), `bonds/BondGate` (the state matrix; a per-contract module name). Wave 1, no
+`SET0_HASH`, forbids `Json`, types `VaultView RelayerStatus Decision FalseClaim BondClear` received and `Slashed`
+emitted, `"bounds": "pending:T14"`. Constants `BOND_INITIAL` 100,000, `MIN_BOND` 50,000 and `BOND_MIN_PAYMENT` 10,000
+CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant changes them
+(`--const BOND_INITIAL=100`).
+
+- **Deposits** (`payable` `bond`): each payment ≥ `BOND_MIN_PAYMENT`, the total ≤ `bondAmount` (`bond`), none for a
+  bound wallet, not while blocked; 64 deposits, a new depositor evicting the stalest of at least 7 days (emitted to its
+  wallet in the same call), else `limit`. `withdrawBondDeposit()` at any time (spec 9.7: the WIP's 7-day lock is gone).
+- **Binding** (`bindBond`, `bindUpdate`; anyone relays them): the relayer's own `Bind` signatures, both mandatory but
+  for a `csReturn` change on the current key (`signerSig` `""`). `bindBond` needs a nonce at or above the wallet's
+  floor (every `Bind` and `Leave` nonce Bonds saw, kept after compaction, M5), a key never bound (M1) and a deposit of
+  exactly `bondAmount`. `bindUpdate` binds any key not seen, in any order: a higher nonce than the current key's makes
+  it current, a lower one binds it as already replaced (`getKey` `until` = `from`); `csReturn` changes only from a nonce
+  above the last applied for it; a nonce below the life's first, or a key of another wallet or life, `state`; nothing
+  new `done`. 16 keys per bond record (P1; a new life starts a new count, `getKey` shows the life index), 2,048 keys.
+  `csReturn` is never zero, Bonds' own address or (once linked) a genesis address (`address`). No certificate binds or
+  changes a key, a wallet or a `csReturn`.
+- **Lock** (revisions 9.7 and 9.8). The genesis (`Genesis.checkBonded`) needs every set-0 member's bond held, at least
+  `bondAmount`, with its set-0 key bound in its current life (`bond`), and locks only the members whose signature the
+  engine recovered (the hook gets the member-index mask). Every other bond is inert until its owner's `lockBond()`:
+  membership locks nothing, a `FalseClaim` or `slashUnbound` naming it throws `state: inert`, a `RelayerStatus` updates
+  only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. `getState` lists `unbonded` (members without a
+  locked held bond) and `unboundKeys` (members whose key in the copy is not bound to them). A second genesis is `done`
+  before the hook.
+- **Statuses** (`RelayerStatus`, majority): applied when its `seq` is above the wallet's `statusSeq` (2,048 wallets,
+  kept after compaction, N7; seqs start at 1), also for a wallet with no bond. A locked bond mirrors it and starts
+  leaving on `Exiting`, `Exited`, `Rejected`, `Cancelled`, or `Slashed` without a slash here (H5); `Inactive` keeps the
+  bond. An older `seq` is counted on its first receipt and answers `received` (spec §7.11), then `done`; the `statuses`
+  `SeqWin` governs counting only (`getCertDone`: `applied`, `received`, `late`, `stale`, `none`).
+- **Releases of a locked bond** (`withdrawBond`, to `csReturn`, the record compacted): a wallet never in Bonds' copy 7
+  days after `Cancelled`/`Rejected`, 180 days after its lock (the valve), or 30 days after it started leaving; a
+  `Rejected` one not withdrawn is emitted by the lazy update 30 days after, one per call, only in a method that emits
+  nothing itself and is not `relay` (`BondGate.LAZY`: `bindBond`, `bindUpdate`, `lockBond`, `leaveBond`, `slashUnbound`,
+  `appeal`). A former member needs its leave, the exit from the copy, 30 days after it and after the vault view showing
+  it, and its `BondClear` (Task 14); while blocked, a member at the block needs a `bondRelease`.
+- **Copy and decisions.** `SignerSet` is applied as the vault does, with no exclusion (M7); the slashed mask (wallets
+  Bonds slashed, Task 13) is computed from the current copy at each count, for the other types only. Bonds tracks
+  each bond's membership (exitNonce, exitAt, the key the copy lists and since when). `Decision` goes through
+  `Decisions` with `decisions.bonds` counted by a `SeqWin` over `proposalId`: the block applies at once (`Life`);
+  `bond`, `reserve` and `bondRelease` throw `state: todo` until Task 14, `param` `state`.
+- **Executor finding.** The executor defines a contract's classes in name order: an anonymous `CsUsdcBonds$1`
+  implementing `Genesis$Bonds` fails the deploy (`ClassNotFoundException: CsUsdcBonds$Genesis$Bonds`, official 1518),
+  so the inner `Target` (sorted after it) is the genesis hook too.
+- Getters (text): `getBond`, `getBondDeposit`, `getKey`, `getSlash`, `getReserve` and the common ones. Worst-case state
+  (`unit/bonds/StateBudgetTest`): 353,954 B against 400 KB (keys 147 KB, wallets 115 KB, decisions 47 KB, bonds 28 KB).
+
 ## Bounds (performance at the maximum state, Task 8)
 
 ```sh
@@ -458,10 +523,10 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 |---|---|
 | `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
-| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`) |
+| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11) |
+| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

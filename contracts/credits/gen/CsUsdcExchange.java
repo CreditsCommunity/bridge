@@ -1741,7 +1741,7 @@ public class CsUsdcExchange extends SmartContract {
     /**
      * The checks every contract makes on a Genesis (§5.14 step 6, N4, H6); the contract adds its own.
      * A set 0 is never accepted on its own payload's word alone: check needs a set-0 hash (SET0_HASH in
-     * the five contracts of wave 2, Registry's recorded set 0), and checkBonded, Custody's only (wave 1,
+     * the seven contracts of wave 2, Registry's recorded set 0), and checkBonded, Bonds' only (wave 1,
      * no SET0_HASH; tools/assemble.py allows no other caller), needs the Bonds hook that requires and
      * locks the bond of every set-0 member, so a hijacked genesis locks nobody else's bond.
      * Genesis is applied once: each caller throws `done` when it already holds a genesis, before it
@@ -1751,14 +1751,15 @@ public class CsUsdcExchange extends SmartContract {
         static final int MAX_VERSIONS = 16;
         static final int MAX_VERSION_LENGTH = 80;
 
-        /** Custody's anchor of a genesis without SET0_HASH (§5.14 step 6, §5.6.3 step 3; Task 10). */
+        /** Bonds' anchor of a genesis without SET0_HASH (§5.14 step 6, §5.6.3 item 3; plan Task 12). */
         interface Bonds {
             /**
              * Called once, after every other check passed and before the data is returned: throws (`bond`)
-             * unless every member of set0 has a bond of bondAmount bound in Custody with its set-0 key,
-             * and locks exactly those bonds.
+             * unless every member of set0 has a bond of bondAmount bound in Bonds with its set-0 key, and
+             * locks the bonds of the members in signed only, the member-index mask of set 0 whose signatures
+             * the certificate engine recovered (spec 9.8, review N-1: the owner approves the lock by signing).
              */
-            void lock(Members set0);
+            void lock(Members set0, long signed);
         }
 
         private Genesis() {
@@ -1811,9 +1812,10 @@ public class CsUsdcExchange extends SmartContract {
                     || !set0Hash.isEmpty() && !set0Hash.equals(Enc.of(h0))) {
                 throw Cert.bad();
             }
-            Cert.need(Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L), Cert.majority(set0.signers.length));
+            long signed = Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L);
+            Cert.need(signed, Cert.majority(set0.signers.length));
             if (bonds != null) {
-                bonds.lock(set0);
+                bonds.lock(set0, signed);
             }
             p.members = set0;
             GenesisData g = new GenesisData();

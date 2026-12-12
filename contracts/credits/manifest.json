@@ -4,6 +4,9 @@
     "REGISTRY_KEY": {"type": "String", "default": "\"\""},
     "SET0_HASH": {"type": "String", "default": "\"\""},
     "USDC_TOKEN": {"type": "String", "default": "\"\""},
+    "BOND_INITIAL": {"type": "long", "default": "100000L"},
+    "MIN_BOND": {"type": "long", "default": "50000L"},
+    "BOND_MIN_PAYMENT": {"type": "long", "default": "10000L"},
     "PROBE_PAD": {"type": "long", "default": "0L"}
   },
   "contracts": {
@@ -12,7 +15,7 @@
       "test": true,
       "prune": false,
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
-      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Claims", "Json", "Merkle", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Flags"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Claims", "Json", "Merkle", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Flags", "Bind", "VaultView"],
       "forbid": []
     },
     "CsUsdcProbe": {
@@ -29,6 +32,15 @@
       "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Emit", "Book", "Band", "CsClaims", "Pots", "Gate"],
       "forbid": ["Json", "Decisions"],
       "types": ["ExchangeCredit", "Payout", "BandDay", "ExchangeDebits"]
+    },
+    "CsUsdcBonds": {
+      "outer": "src/bonds/Outer.java",
+      "wave": 1,
+      "bounds": "pending:T14",
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "USDC_TOKEN", "BOND_INITIAL", "MIN_BOND", "BOND_MIN_PAYMENT"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Bind", "VaultView", "Bonds", "Reserve", "Life", "BondGate"],
+      "forbid": ["Json"],
+      "types": ["VaultView", "RelayerStatus", "Decision", "FalseClaim", "BondClear", "Slashed"]
     }
   }
 }

@@ -1,8 +1,8 @@
-# Credits contracts (csUSDC, seven contracts)
+# Credits contracts (csUSDC, nine contracts)
 
-The Credits side of the bridge is being split into seven Java 11 contracts, `CsUsdcToken`, `CsUsdcCustody`,
-`CsUsdcExchange`, `CsUsdcRegistry`, `CsUsdcAttest`, `CsUsdcTally` and `CsUsdcGov`, because the Credits node
-refuses deploys above 100 KiB. Implementation plan:
+The Credits side of the bridge is being split into nine Java 11 contracts (spec revision 9.6), `CsUsdcToken`,
+`CsUsdcMint`, `CsUsdcCustody`, `CsUsdcBonds`, `CsUsdcExchange`, `CsUsdcRegistry`, `CsUsdcAttest`, `CsUsdcTally` and
+`CsUsdcGov`, because the Credits node refuses deploys above 100 KiB. Implementation plan:
 [`docs/superpowers/plans/2026-12-11-credits-split.md`](../../docs/superpowers/plans/2026-12-11-credits-split.md).
 
 The single-contract `CsUsdcBridge` of spec revision 8 is frozen, unchanged, in [`legacy/`](legacy/README.md).
@@ -244,6 +244,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcLib` (test, not pruned) | 9 | 60,139 | 27 | 62,000 (62,078 / 62,000) |
 | `CsUsdcExchange` (unpruned text, for comparison) | 9 | 71,149 | 24 | 73,027 (73,105 / 73,027) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 9 | **65,442** | 22 | **67,250** (67,328 / 67,250) |
+| `CsUsdcExchange` (unpruned text, for comparison) | 9 fix 1 | 71,854 | 24 | 73,732 (73,810 / 73,732) |
+| **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 9 fix 1 | **66,147** | 22 | **67,955** (68,033 / 67,955) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -255,6 +257,8 @@ open epochs, closure and rounding ≈ 4-5 KB, the channel-target answers of `get
 KB: **≈ 72-74 KB pruned, stream ≈ 74-76 KB**, against the spec's 85 KB (79-91), which started from the spike's book
 with bids, decisions, roots and JSON getters. The lib share grew by 552 B (the nine-address genesis, four type
 strings, `Amt.dec`).
+Task 9 fix round 1 (+705 B): the last qualifying day is kept per accumulator day as of its end and carried
+forward (a pure on-chain input of `BandDay`), and `getBandDay` answers every day of [today - 2, today].
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,

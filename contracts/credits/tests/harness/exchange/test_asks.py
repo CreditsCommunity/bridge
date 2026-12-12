@@ -7,6 +7,7 @@ import xenv
 
 S1, S2, BUYER = cm.key("x-seller-1"), cm.key("x-seller-2"), cm.key("x-buyer")
 DAY = 86_400_000
+NONE = "|0.000000|0.000000|0|-1" * 4
 
 
 def debits(x):
@@ -90,7 +91,8 @@ def test_fill_accumulator_four_thresholds_taker_ne_maker(deploy, clock):
     assert x.c.get("getBandDay", cm.L(day)) == (
         f"{day}|222200.000000|11110.000000|4|{day}|222000.000000|11100.000000|3|{day}"
         f"|220000.000000|11000.000000|2|{day}|200000.000000|10000.000000|1|{day}")
-    assert x.c.get("getBandDay", cm.L(day - 1)) == ""
+    assert x.c.get("getBandDay", cm.L(day - 1)) == f"{day - 1}" + NONE     # in range: zeros, nothing before
+    assert x.c.get("getBandDay", cm.L(day - 3)) == ""
     # conservation: each credit's debits name it and sum to its amount
     ds = debits(x)
     assert all(Decimal(d[4]) > 0 for d in ds)
@@ -110,6 +112,8 @@ def test_last_qualifying_day_per_threshold(deploy, clock):
         f"{d2}|200.000000|10.000000|1|{d2}|0.000000|0.000000|0|{d0}|0.000000|0.000000|0|{d0}"
         f"|0.000000|0.000000|0|{d0}")
     assert x.c.get("getBandDay", cm.L(d0)).startswith(f"{d0}|200000.000000|")       # the day before still kept
+    # an idle day carries the last qualifying days as of the day before
+    assert x.c.get("getBandDay", cm.L(d0 + 1)) == f"{d0 + 1}" + f"|0.000000|0.000000|0|{d0}" * 4
     clock.advance(days=1)
     x.credit(2, 0, BUYER, 10 * 10 ** 6)
     assert x.c.get("getBandDay", cm.L(d0)) == ""                                      # a fourth day back is gone
@@ -146,3 +150,21 @@ def fill_claims(x, cs_each_units=100):
     for i in range(1024):
         x.credit(i, 1, cm.key(f"x-claim-{i}"), cs_each_units)
     assert x.c.get("getBounds").split("|")[1] == "1024/1024"
+
+
+def test_qualifying_today_leaves_earlier_days(deploy, clock):
+    """Fix round 1: lastQualifying is a pure on-chain input. A qualifying fill today changes neither
+    getBandDay(today - 1) nor getBandDay(today - 2); an idle day answers its carried value."""
+    x = xenv.setup(deploy, clock)
+    x.ask(S1, "1000000", "0.05")
+    d0 = clock.now // DAY
+    x.credit(0, 0, BUYER, 10 * 10 ** 6)                            # day d0 qualifies at 10
+    clock.advance(days=2)
+    d2 = d0 + 2
+    y1 = x.c.get("getBandDay", cm.L(d2 - 1))
+    y2 = x.c.get("getBandDay", cm.L(d2 - 2))
+    assert y1 == f"{d2 - 1}|0.000000|0.000000|0|{d0}" + "|0.000000|0.000000|0|-1" * 3
+    x.credit(1, 0, BUYER, 10_000 * 10 ** 6)                        # today qualifies at every threshold
+    assert x.c.get("getBandDay", cm.L(d2 - 1)) == y1
+    assert x.c.get("getBandDay", cm.L(d2 - 2)) == y2
+    assert x.c.get("getBandDay", cm.L(d2)).endswith(f"|{d2}")

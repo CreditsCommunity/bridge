@@ -30,7 +30,6 @@ final class ClaimsTest {
         Check.eq(1_500_001L, c.of(w(1)));
         Check.isTrue(c.credit(w(2), cs("0"), T0, false), "zero credits nothing");
         Check.eq(1, c.count());
-        Check.eq(w(1).length + 0, 32);
     }
 
     /** A new claim from a buy needs at least 1 CS; conversions, rewards and returns are exempt. */

@@ -32,8 +32,10 @@ final class BandTest {
         b.addFill(D, A, B, 200_000_000_000L, 10_000_000_000L); // all four
         b.addFill(D, A, A, 200_000_000_000L, 10_000_000_000L); // self: none
         Check.eq(D + "|222200.000000|11110.000000|4|" + D + "|222000.000000|11100.000000|3|" + D
-                + "|220000.000000|11000.000000|2|" + D + "|200000.000000|10000.000000|1|" + D, b.dayText(D));
-        Check.eq("", b.dayText(D - 1));
+                + "|220000.000000|11000.000000|2|" + D + "|200000.000000|10000.000000|1|" + D, b.dayText(D, D));
+        Check.eq(D - 1 + NONE, b.dayText(D - 1, D));          // in range, no fill, nothing qualified before
+        Check.eq("", b.dayText(D - 3, D));
+        Check.eq("", b.dayText(D + 1, D));
     }
 
     /** The last qualifying day is kept per threshold, also after its day left the three days kept. */
@@ -43,7 +45,7 @@ final class BandTest {
         b.addFill(D + 2, A, B, 1, 100_000_000L);
         b.addFill(D + 5, A, B, 1, 5_000_000L);
         Check.eq(D + 5 + "|0.000000|0.000000|0|" + (D + 2) + "|0.000000|0.000000|0|" + (D + 2)
-                + "|0.000000|0.000000|0|" + D + "|0.000000|0.000000|0|" + D, b.dayText(D + 5));
+                + "|0.000000|0.000000|0|" + D + "|0.000000|0.000000|0|" + D, b.dayText(D + 5, D + 5));
     }
 
     /** Today, yesterday and the day before are kept (spec 9.8, review L-a); a fourth day back is gone. */
@@ -52,13 +54,45 @@ final class BandTest {
         for (int k = 0; k < 4; k++) {
             b.addFill(D + k, A, B, 1_000_000L, 10_000_000L * (k + 1));
         }
-        Check.eq("", b.dayText(D));
-        Check.isTrue(b.dayText(D + 1).startsWith(D + 1 + "|1.000000|20.000000|1|"), b.dayText(D + 1));
-        Check.isTrue(b.dayText(D + 3).startsWith(D + 3 + "|1.000000|40.000000|1|"), b.dayText(D + 3));
-        // a gap clears the days in between
+        Check.eq("", b.dayText(D, D + 3));
+        Check.isTrue(b.dayText(D + 1, D + 3).startsWith(D + 1 + "|1.000000|20.000000|1|"), b.dayText(D + 1, D + 3));
+        Check.isTrue(b.dayText(D + 3, D + 3).startsWith(D + 3 + "|1.000000|40.000000|1|"), b.dayText(D + 3, D + 3));
+        // a gap: the days in between carry D + 3, which is out of range
         b.addFill(D + 10, A, B, 1_000_000L, 10_000_000L);
-        Check.eq("", b.dayText(D + 3));
-        Check.isTrue(b.dayText(D + 10).startsWith(D + 10 + "|1.000000|10.000000|1|"), b.dayText(D + 10));
+        Check.eq("", b.dayText(D + 3, D + 10));
+        Check.isTrue(b.dayText(D + 9, D + 10).startsWith(D + 9 + "|0.000000|0.000000|0|" + (D + 3)), b.dayText(D + 9, D + 10));
+        Check.isTrue(b.dayText(D + 10, D + 10).startsWith(D + 10 + "|1.000000|10.000000|1|" + (D + 10)),
+                b.dayText(D + 10, D + 10));
+    }
+
+    static final String NONE = "|0.000000|0.000000|0|-1|0.000000|0.000000|0|-1|0.000000|0.000000|0|-1|0.000000|0.000000|0|-1";
+
+    /** Fix round 1: lastQualifying is a pure on-chain input; a fill today never changes yesterday's answer. */
+    static void testLaterFillDoesNotChangeEarlierDays() {
+        CsUsdcExchange.Band b = new CsUsdcExchange.Band();
+        b.addFill(D, A, B, 1, 10_000_000L);                   // day D qualifies at 10
+        b.addFill(D + 1, A, B, 1, 1_000_000L);                // D + 1: a fill below every threshold
+        String before2 = b.dayText(D, D + 2);
+        String before1 = b.dayText(D + 1, D + 2);
+        b.addFill(D + 2, A, B, 1, 10_000_000_000L);           // today qualifies at every threshold
+        Check.eq(before2, b.dayText(D, D + 2));
+        Check.eq(before1, b.dayText(D + 1, D + 2));
+        Check.eq(D + 1 + "|0.000000|0.000000|0|" + D + "|0.000000|0.000000|0|-1|0.000000|0.000000|0|-1"
+                + "|0.000000|0.000000|0|-1", before1);
+        Check.isTrue(b.dayText(D + 2, D + 2).endsWith("|" + (D + 2)), b.dayText(D + 2, D + 2));
+    }
+
+    /** An idle day (no fill, not even a written slot) answers zero sums and the carried value. */
+    static void testIdleDayCarries() {
+        CsUsdcExchange.Band b = new CsUsdcExchange.Band();
+        b.addFill(D, A, B, 2, 100_000_000L);
+        String idle = D + 2 + "|0.000000|0.000000|0|" + D + "|0.000000|0.000000|0|" + D
+                + "|0.000000|0.000000|0|-1|0.000000|0.000000|0|-1";
+        Check.eq(idle, b.dayText(D + 2, D + 2));              // not yet rolled to: answered from the newest slot
+        Check.eq(idle.replaceFirst("^" + (D + 2), Long.toString(D + 1)), b.dayText(D + 1, D + 2));
+        b.addFill(D + 3, A, B, 1, 1L);                        // rolls: D + 2 is now a written slot
+        Check.eq(idle, b.dayText(D + 2, D + 3));
+        Check.eq("", b.dayText(D + 5, D + 3));
     }
 
     static void testDisplayValues() {

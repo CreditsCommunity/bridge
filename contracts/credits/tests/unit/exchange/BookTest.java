@@ -84,8 +84,6 @@ final class BookTest {
     }
 
     static void testPreviewAndMaxFills() {
-        long[] p = new long[60];
-        java.util.Arrays.fill(p, 1_000L);
         CsUsdcExchange.Book b = new CsUsdcExchange.Book();
         for (int i = 0; i < 60; i++) {
             b.add(w(i / 20 + 20), 10_000_000L, 1_000L, i);

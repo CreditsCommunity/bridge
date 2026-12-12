@@ -271,7 +271,9 @@ public class CsUsdcExchange extends SmartContract {
             long e = epoch(now);
             pots.put(e, pots.getOrDefault(e, 0L) + cs);
         } else {
-            claims.credit(wallet, BigDecimal.valueOf(cs, 6), now, true);
+            if (!claims.credit(wallet, BigDecimal.valueOf(cs, 6), now, true)) {
+                throw Err.err("state", "claim");          // never: room was checked before the matching
+            }
             win[0] += spent;
         }
         long from = nextDebitId;
@@ -484,7 +486,7 @@ public class CsUsdcExchange extends SmartContract {
 
     @Getter
     public String getBandDay(long day) {
-        return band.dayText(day);
+        return band.dayText(day, today());
     }
 
     @Getter

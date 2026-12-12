@@ -352,6 +352,18 @@ def key(type_name: str, values: list) -> str:
     return str(v[0])
 
 
+# ---- record leaves (Decision 8) ----------------------------------------------------------------------
+def pad32(v: int) -> bytes:
+    """An unsigned integer as one 32-byte big-endian word (EIP-712 uint256 encoding)."""
+    return _uint(v).to_bytes(32, "big")
+
+
+def debit_leaf(debit_id: int, credit_id: int, kind: int, wallet: bytes, units: int) -> bytes:
+    """Exchange's debit leaf (R3, spec §5.7.2): keccak256(pad32(debitId) ‖ pad32(creditId) ‖ pad32(kind) ‖
+    wallet32 ‖ pad32(units)), the recordHash of the `debits` channel."""
+    return keccak(pad32(debit_id) + pad32(credit_id) + pad32(kind) + _b32(wallet) + pad32(units))
+
+
 # ---- channel checksums (Decision 18) ----------------------------------------------------------------
 def acc_term(channel: str, key_text: str, record_hash: bytes) -> int:
     return int.from_bytes(keccak(keccak(channel.encode()) + keccak(key_text.encode()) + _b32(record_hash)), "big")

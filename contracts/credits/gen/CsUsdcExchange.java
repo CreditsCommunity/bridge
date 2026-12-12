@@ -272,7 +272,9 @@ public class CsUsdcExchange extends SmartContract {
             long e = epoch(now);
             pots.put(e, pots.getOrDefault(e, 0L) + cs);
         } else {
-            claims.credit(wallet, BigDecimal.valueOf(cs, 6), now, true);
+            if (!claims.credit(wallet, BigDecimal.valueOf(cs, 6), now, true)) {
+                throw Err.err("state", "claim");          // never: room was checked before the matching
+            }
             win[0] += spent;
         }
         long from = nextDebitId;
@@ -485,7 +487,7 @@ public class CsUsdcExchange extends SmartContract {
 
     @Getter
     public String getBandDay(long day) {
-        return band.dayText(day);
+        return band.dayText(day, today());
     }
 
     @Getter
@@ -2167,8 +2169,10 @@ public class CsUsdcExchange extends SmartContract {
      * relayers: Exchange holds day, ref, floor and ceil of the last applied BandDay (at the genesis: the
      * conservative price with the initial 5 % down and 20 % up) and, for today, yesterday and the day before,
      * the Σ CS, Σ csUSDC and count of the fills with taker ≠ maker of at least each of the four thresholds
-     * 10, 100, 1,000 and 10,000 csUSDC, plus per threshold the last day with a qualifying fill. lastPrice and
-     * the 7-day VWAP of every fill (vwap7) are display values only. Units of 10^-6.
+     * 10, 100, 1,000 and 10,000 csUSDC, plus per threshold the last day with a qualifying fill as of that day's
+     * end (lastQualifying, a pure on-chain input of the relayers' BandDay: a later fill never changes an earlier
+     * day's answer; an idle day carries the value of the day before it). lastPrice and the 7-day VWAP of every
+     * fill (vwap7) are display values only. Units of 10^-6.
      */
     static final class Band implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -2176,15 +2180,15 @@ public class CsUsdcExchange extends SmartContract {
         static final long[] THRESHOLDS = {10_000_000L, 100_000_000L, 1_000_000_000L, 10_000_000_000L};
         /** Days of accumulators kept (spec 9.8, review L-a) and days of display volume (vwap7: 7 before today). */
         static final int DAYS = 3, VOL = 8;
-        /** One accumulator day: day, then cs, usdc, n per threshold. */
-        static final int SLOT = 13;
+        /** One accumulator day: day, then per threshold cs, usdc, n and the last qualifying day as of its end. */
+        static final int SLOT = 17;
 
         long day = -1;
         long ref;
         long floor;
         long ceil;
+        /** DAYS slots, newest first; slot day -1 = never written. */
         final long[] acc = new long[DAYS * SLOT];
-        final long[] last = {-1, -1, -1, -1};
         long lastPrice;
         /** [day, cs, usdc] of every fill, VOL days, newest first. */
         final long[] vol = new long[VOL * 3];
@@ -2192,6 +2196,9 @@ public class CsUsdcExchange extends SmartContract {
         Band() {
             for (int d = 0; d < DAYS; d++) {
                 acc[d * SLOT] = -1;
+                for (int t = 0; t < 4; t++) {
+                    acc[d * SLOT + 4 + 4 * t] = -1;
+                }
             }
             for (int d = 0; d < VOL; d++) {
                 vol[d * 3] = -1;
@@ -2211,62 +2218,90 @@ public class CsUsdcExchange extends SmartContract {
             return new long[] {floor, ceil};
         }
 
-        /** Shifts a table of days (width w longs, n entries, newest first, day -1 = empty) so that entry 0 is day d. */
-        private static void roll(long[] a, int w, int n, long d) {
-            if (a[0] == d) {
+        /** Shifts the display table (newest first, day -1 = empty) so that entry 0 is day d. */
+        private void rollVol(long d) {
+            if (vol[0] == d) {
                 return;
             }
-            long shift = a[0] < 0 ? n : Math.min(n, d - a[0]);
-            for (int i = n - 1; i >= 0; i--) {
+            long shift = vol[0] < 0 ? VOL : Math.min(VOL, d - vol[0]);
+            for (int i = VOL - 1; i >= 0; i--) {
                 long src = i - shift;
-                for (int j = 0; j < w; j++) {
-                    a[i * w + j] = src < 0 ? (j == 0 ? -1 : 0) : a[(int) src * w + j];
+                for (int j = 0; j < 3; j++) {
+                    vol[i * 3 + j] = src < 0 ? (j == 0 ? -1 : 0) : vol[(int) src * 3 + j];
                 }
             }
-            a[0] = d;
+            vol[0] = d;
+        }
+
+        /**
+         * Shifts the accumulator slots so that slot 0 is day d. Every new slot is a day after the newest kept
+         * (d, d-1, ... down to it): zero sums and the newest slot's last qualifying days, carried forward.
+         */
+        private void rollAcc(long d) {
+            long top = acc[0];
+            if (top == d) {
+                return;
+            }
+            long[] carry = {acc[4], acc[8], acc[12], acc[16]};
+            long shift = top < 0 ? DAYS : Math.min(DAYS, d - top);
+            for (int i = DAYS - 1; i >= 0; i--) {
+                long src = i - shift;
+                for (int j = 0; j < SLOT; j++) {
+                    acc[i * SLOT + j] = src >= 0 ? acc[(int) src * SLOT + j]
+                            : j == 0 ? d - i : j % 4 == 0 ? carry[j / 4 - 1] : 0;
+                }
+            }
         }
 
         /**
          * One fill on day d (today: time never goes back in a call, so d is never before the newest day kept):
-         * the display values always (lastPrice: floor6 of the fill's csUSDC per CS); for each threshold the fill reaches, Σ CS, Σ csUSDC, count and the last
-         * qualifying day, only when taker ≠ maker (the taker of a slice is the zero wallet).
+         * the display values always (lastPrice: floor6 of the fill's csUSDC per CS); for each threshold the
+         * fill reaches, Σ CS, Σ csUSDC, count and the day's last qualifying day, only when taker ≠ maker (the
+         * taker of a slice is the zero wallet).
          */
         void addFill(long d, byte[] taker, byte[] maker, long cs, long usdc) {
-            roll(vol, 3, VOL, d);
+            rollVol(d);
             vol[1] += cs;
             vol[2] += usdc;
             lastPrice = cs > 0 ? usdc * 1_000_000L / cs : lastPrice;
-            roll(acc, SLOT, DAYS, d);
+            rollAcc(d);
             if (java.util.Arrays.equals(taker, maker)) {
                 return;
             }
             for (int t = 0; t < 4; t++) {
                 if (usdc >= THRESHOLDS[t]) {
-                    acc[1 + 3 * t] += cs;
-                    acc[2 + 3 * t] += usdc;
-                    acc[3 + 3 * t]++;
-                    last[t] = d;
+                    acc[1 + 4 * t] += cs;
+                    acc[2 + 4 * t] += usdc;
+                    acc[3 + 4 * t]++;
+                    acc[4 + 4 * t] = d;
                 }
             }
         }
 
         /**
-         * getBandDay(d): d|cs10|usdc10|n10|last10|cs100|...|last10000 for a day still kept (today, yesterday,
-         * the day before), "" otherwise; last is the last qualifying day per threshold (-1: none yet).
+         * getBandDay(d) for d in [today - 2, today]: d|cs10|usdc10|n10|last10|cs100|...|last10000, last the
+         * last qualifying day per threshold as of d's end (-1: none yet); a day without fills answers zero sums
+         * and the value carried from the day before. "" outside that range. A pure function of the fills up to
+         * d's end: later fills never change it.
          */
-        String dayText(long d) {
-            for (int k = 0; k < DAYS; k++) {
-                if (acc[k * SLOT] == d && d >= 0) {
-                    StringBuilder b = new StringBuilder(Long.toString(d));
-                    for (int t = 0; t < 4; t++) {
-                        int o = k * SLOT + 1 + 3 * t;
-                        b.append('|').append(Amt.dec(acc[o])).append('|').append(Amt.dec(acc[o + 1])).append('|')
-                                .append(acc[o + 2]).append('|').append(last[t]);
-                    }
-                    return b.toString();
-                }
+        String dayText(long d, long today) {
+            if (d < 0 || d < today - 2 || d > today) {
+                return "";
             }
-            return "";
+            int k = 0;
+            while (k < DAYS && acc[k * SLOT] != d) {
+                k++;
+            }
+            StringBuilder b = new StringBuilder(Long.toString(d));
+            for (int t = 0; t < 4; t++) {
+                int o = 1 + 4 * t;
+                boolean kept = k < DAYS;
+                long last = kept ? acc[k * SLOT + o + 3] : acc[0] >= 0 && acc[0] < d ? acc[o + 3] : -1;
+                b.append('|').append(Amt.dec(kept ? acc[k * SLOT + o] : 0)).append('|')
+                        .append(Amt.dec(kept ? acc[k * SLOT + o + 1] : 0)).append('|')
+                        .append(kept ? acc[k * SLOT + o + 2] : 0).append('|').append(last);
+            }
+            return b.toString();
         }
 
         /** The VWAP of every fill of the 7 days before today, floor6; 0 without volume. */

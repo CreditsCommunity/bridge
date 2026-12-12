@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent reachability check of the pruner (plan Task 8b, review fix round 1).
 
-    python3 contracts/credits/tools/prune_check.py [--only NAME]
+    python3 contracts/credits/tools/prune_check.py [--only NAME] [--fetch]
 
 For every contract that tools/assemble.py prunes: compile its unpruned text, run ProGuard 7.7.0 (the
 pinned jars of tools/shrink_probe.py) in shrink-only mode (-dontoptimize -dontobfuscate), keeping the
@@ -17,7 +17,8 @@ removes too:
 Exit 1, naming the contract and the member, on any cut ProGuard does not confirm.
 
 ProGuard's jars come from $CREDITS_PROGUARD_LIB, else ~/.cache/credits-proguard, checked against the
-SHA-1s pinned in tools/shrink_probe.py and downloaded from Maven Central when missing.
+SHA-1s pinned in tools/shrink_probe.py and downloaded from Maven Central when missing (--fetch does only
+that).
 """
 import argparse
 import hashlib
@@ -27,6 +28,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -37,11 +40,31 @@ import shrink_probe  # noqa: E402
 
 
 def proguard_lib():
+    """The directory of ProGuard's jars, each checked against its pinned SHA-1; a missing or different jar
+    is downloaded from Maven Central (only the jar: its SHA-1 is pinned), retried with backoff (HTTP 429)."""
     lib = pathlib.Path(os.environ.get("CREDITS_PROGUARD_LIB") or pathlib.Path.home() / ".cache" / "credits-proguard")
-    names = [rel.rsplit("/", 1)[-1] for rel in shrink_probe.JARS]
-    if not all((lib / n).is_file() and hashlib.sha1((lib / n).read_bytes()).hexdigest() == shrink_probe.PINNED_SHA1[n]
-               for n in names):
-        shrink_probe.fetch_jars(lib)
+    lib.mkdir(parents=True, exist_ok=True)
+    for rel in shrink_probe.JARS:
+        dest = lib / rel.rsplit("/", 1)[-1]
+        pinned = shrink_probe.PINNED_SHA1[dest.name]
+        for attempt in range(6):
+            if dest.is_file() and hashlib.sha1(dest.read_bytes()).hexdigest() == pinned:
+                break
+            if attempt:
+                time.sleep(10 * 2 ** (attempt - 1))
+            try:
+                with urllib.request.urlopen(f"{shrink_probe.MAVEN}/{rel}", timeout=300) as r:
+                    data = r.read()
+            except OSError as e:
+                print(f"prune_check.py: {dest.name}: {e} (attempt {attempt + 1})", file=sys.stderr)
+                continue
+            if hashlib.sha1(data).hexdigest() != pinned:
+                raise prune.Fail(f"{dest.name}: SHA-1 differs from the one pinned in tools/shrink_probe.py")
+            tmp = dest.with_suffix(f".part{os.getpid()}")
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+        else:
+            raise prune.Fail(f"{dest.name}: cannot download it from Maven Central")
     return lib
 
 
@@ -164,7 +187,11 @@ def crosscheck(name, unpruned_text, jdk, report=None, lib=None):
 def main(argv):
     ap = argparse.ArgumentParser(description="Check every cut of tools/prune.py against ProGuard shrink-only")
     ap.add_argument("--only", metavar="NAME")
+    ap.add_argument("--fetch", action="store_true", help="only make sure ProGuard's pinned jars are present")
     a = ap.parse_args(argv)
+    if a.fetch:
+        print(f"prune_check.py: ProGuard jars in {proguard_lib()}")
+        return 0
     import assemble
     _, contracts = assemble.load_manifest()
     jdk = build.jdk_home()

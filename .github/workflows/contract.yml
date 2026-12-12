@@ -75,6 +75,16 @@ jobs:
       - name: Python packages
         run: python3 -m pip install --user --quiet --break-system-packages pytest
 
+      # ProGuard 7.7.0 for the pruner's independent check (tools/prune_check.py); jars pinned by SHA-1
+      - name: ProGuard jars (pinned in tools/shrink_probe.py)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-proguard
+          key: credits-proguard-${{ hashFiles('contracts/credits/tools/shrink_probe.py') }}
+
+      - name: Fetch the ProGuard jars when not cached
+        run: python3 contracts/credits/tools/prune_check.py --fetch
+
       - name: gen/ matches manifest.json and src/, pruned
         run: python3 contracts/credits/tools/assemble.py --check
 

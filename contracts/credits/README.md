@@ -425,6 +425,11 @@ of 64 members does not fit the 4,096 B `Genesis` payload, then `SignerSet` 1), 1
 asks at 0.000001, a slice of 25 fills, a credit with 64 signatures, `Payout` of 64 wallets with 64 signatures and its
 retry, `BandDay` with 33 and 64 signatures, `SignerSet` with 43 and 64 signatures, `deliverCs`, `claimCs`, an ask
 evicting the worst of the full book, `cancelAsk`, a credit for a wallet with no claim slot, and every getter.
+**Measured** (CI run 49008984608, `c66f789`, `--reps 20`, both jars in lockstep): **PASS**. The state at the bounds is
+193,201 B (the synthetic 196,000 B; target 500 KB); the slowest call is a credit with 64 signatures, `Payout` of 64
+wallets with 64 signatures, `BandDay` or `SignerSet` with 64 signatures at ≈ 124-132 ms median, at most 158 ms on any
+jar; getters 6-12 ms median; 2,874 trace steps, 0 differ. Under `-Xint` (information only) the 64-signature relays take
+4.4-4.8 s.
 
 **State budget.** Every contract's `tests/unit/<contract>/StateBudgetTest.java` builds its whole state with
 every bounded structure at its bound and calls `BudgetSupport.assertBudget(contract, serializedSize(state),

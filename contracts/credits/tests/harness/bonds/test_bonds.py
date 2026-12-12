@@ -397,19 +397,31 @@ def test_third_party_bind_update_records_keys_only(deploy, clock):
     a = b.bonded(Relayer("a0"))
     x = cm.key("x-relayer")
     new = cm.key("b-ret-new")
-    b.c.fails(x, "bindUpdate", *b.update_args(a, 1, 1, new), prefix="state")                   # a new csReturn
     b.c.fails(x, "bindUpdate", *b.update_args(a, 0, 1, new, wallet_only=True), prefix="state")  # setRelayerReturn
     b.c.fails(x, "bindUpdate", *b.update_args(a, 0, 1, wallet_only=True), prefix="state")
-    assert b.update(a, 1, 1, who=x) == "applied"                   # a key under the bound csReturn
+    assert b.update(a, 1, 1, new, who=x) == "applied"              # a key whatever csReturn it carries
     assert b.c.get("getKey", cm.S(a.signer(1))).startswith(a.b58 + "|")
     assert b.bond(a)["csReturn"] == cm.b58(a.ret)
     assert b.update(a, 1, 2, new, wallet_only=True) == "applied"   # the owner's own csReturn change
     assert b.bond(a)["csReturn"] == cm.b58(new)
     assert b.update(a, 2, 1, who=x) == "applied"                   # an older Bind (old csReturn): key only
     assert b.bond(a)["csReturn"] == cm.b58(new)
-    b.c.fails(x, "bindUpdate", *b.update_args(a, 3, 3), prefix="state")   # a newer Bind with an old csReturn
-    assert b.update(a, 3, 3, new, who=x) == "applied"
+    assert b.update(a, 3, 3, who=x) == "applied"                   # a newer Bind with an old csReturn: key only
+    assert b.c.get("getKey", cm.S(a.signer(3))).startswith(a.b58 + "|")
     assert b.bond(a)["csReturn"] == cm.b58(new)
+
+
+def test_third_party_records_a_rotated_key_whatever_csreturn(deploy, clock):
+    """The operator changes csReturn in a new Bind; a third party relays the Bind of the new key: the key is recorded
+    (slashUnbound must find it) and the bonded csReturn stays the old one."""
+    b = Env(deploy, clock)
+    a = b.bonded(Relayer("a0"))
+    x = cm.key("x-relayer")
+    new = cm.key("b-ret-rotated")
+    assert b.update(a, 1, 1, new, who=x) == "applied"
+    assert b.c.get("getKey", cm.S(a.signer(1))).startswith(a.b58 + "|")
+    assert b.bond(a)["csReturn"] == cm.b58(a.ret)
+    b.c.fails(x, "bindUpdate", *b.update_args(a, 2, 2, new, wallet_only=True), prefix="state")   # still no setRelayerReturn
 
 
 def test_third_party_lock_and_withdraw_touch_only_the_caller(deploy, clock):

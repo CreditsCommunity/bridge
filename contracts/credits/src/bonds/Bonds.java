@@ -161,11 +161,16 @@
             if (i >= 0 || !create) {
                 return i < 0 ? -1 : i;
             }
-            if (wallets.length / WAL >= MAX_WALLETS) {
-                throw Err.err("limit", "wallets");
-            }
+            walletRoom(node);
             wallets = Recs.insert(wallets, WAL, -i - 1, Recs.rec(WAL, node));
             return -i - 1;
+        }
+
+        /** `limit` when node has no wallet record and the table is full: checked before any change. */
+        void walletRoom(byte[] node) {
+            if (wallets.length / WAL >= MAX_WALLETS && Recs.find(wallets, WAL, node, 32) < 0) {
+                throw Err.err("limit", "wallets");
+            }
         }
 
         /** The last applied RelayerStatus seq of node (0: none). */
@@ -238,6 +243,10 @@
             if (bonds.size() >= MAX_BONDS) {
                 throw Err.err("limit", "bonds");
             }
+            if (keys.length / KEY >= MAX_KEYS) {
+                throw Err.err("limit", "keys");
+            }
+            walletRoom(node);
             int w = wallet(node, true);
             Bond b = new Bond();
             b.node = node;

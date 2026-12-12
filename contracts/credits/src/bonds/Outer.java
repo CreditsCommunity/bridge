@@ -258,6 +258,9 @@ public class CsUsdcBonds extends SmartContract {
         if (st > RS_CANCELLED) {
             throw Cert.bad();
         }
+        if (seq > bonds.statusSeq(node)) {
+            bonds.walletRoom(node);
+        }
         boolean first = statusWin.first(seq);
         if (seq > bonds.statusSeq(node)) {
             bonds.setStatusSeq(node, seq);
@@ -343,8 +346,8 @@ public class CsUsdcBonds extends SmartContract {
      * bindUpdate (§5.6.3 item 2): a later Bind of the bond's bound evmWallet, in any order. The node wallet itself
      * may bind a new key (both signatures) and/or change csReturn (signerSig "" only on the bound current key,
      * walletSig alone). Anyone else may only record a new key (H1, N5, M-1: relayers relay the keys' Binds), never a
-     * csReturn: both signatures, and the Bind's csReturn must be the bound one or older than the last applied
-     * (`state` otherwise); its csReturn is never taken.
+     * csReturn: both signatures, whatever csReturn the Bind carries (the key of a rotated
+     * csReturn must be recordable by anyone, or slashUnbound would slash an honest member); its csReturn is never taken.
      */
     public String bindUpdate(String nodeWallet, String evmSigner, String csReturn, long nonce, String walletSig,
                              String signerSig) {
@@ -357,7 +360,7 @@ public class CsUsdcBonds extends SmartContract {
         byte[] r = ret(csReturn);
         boolean own = Arrays.equals(node, Enc.key(initiator));
         boolean walletOnly = signerSig == null || signerSig.isEmpty();
-        if (!own && (walletOnly || !Arrays.equals(r, b.ret) && nonce >= b.retNonce)) {
+        if (!own && walletOnly) {
             throw Err.err("state", "not the node wallet");
         }
         if (walletOnly && !evmSigner.equals(b.signer)) {

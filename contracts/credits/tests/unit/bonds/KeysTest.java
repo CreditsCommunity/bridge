@@ -96,6 +96,72 @@ final class KeysTest {
         Check.isTrue(java.util.Arrays.equals(before, s.keys), "a refusal changes nothing");
     }
 
+    /** A table of n records of size rec, keys ascending from the first bytes (all below the test wallets' keys). */
+    static byte[] filled(int n, int rec, int keyLen) {
+        byte[] t = new byte[n * rec];
+        for (int i = 0; i < n; i++) {
+            CsUsdcBonds.Recs.putInt(t, i * rec + keyLen - 4 - (keyLen == 20 ? 0 : 28), 0x10000 + i);
+        }
+        return t;
+    }
+
+    /** Review of Task 12, minor: bind checks both tables before it creates the wallet record or bumps the life. */
+    static void testBindFullTablesChangeNothing() {
+        // the wallet table full, the wallet absent
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        byte[] node = Keys.key(2, 0);
+        s.pay(node, AMOUNT, T0);
+        s.wallets = filled(CsUsdcBonds.Bonds.MAX_WALLETS, CsUsdcBonds.Bonds.WAL, 32);
+        byte[] w0 = s.wallets.clone();
+        byte[] k0 = s.keys.clone();
+        Check.throwsPrefix("limit", () -> s.bind(node, String.format("0x%040x", 1000), BondsTest.signer(0), Keys.key(9, 0), 0, T0));
+        Check.isTrue(java.util.Arrays.equals(w0, s.wallets), "wallets unchanged");
+        Check.isTrue(java.util.Arrays.equals(k0, s.keys), "keys unchanged");
+        Check.eq(0, s.bonds.size());
+        Check.eq(AMOUNT, s.deposit(node));
+        // the key table full, the wallet absent: no wallet record is created
+        CsUsdcBonds.Bonds t = new CsUsdcBonds.Bonds();
+        t.pay(node, AMOUNT, T0);
+        t.keys = filled(CsUsdcBonds.Bonds.MAX_KEYS, CsUsdcBonds.Bonds.KEY, 20);
+        byte[] kk = t.keys.clone();
+        Check.throwsPrefix("limit", () -> t.bind(node, String.format("0x%040x", 1000), BondsTest.signer(0), Keys.key(9, 0), 0, T0));
+        Check.eq(0, t.wallets.length);
+        Check.isTrue(java.util.Arrays.equals(kk, t.keys), "keys unchanged");
+        Check.eq(0, t.bonds.size());
+        Check.eq(AMOUNT, t.deposit(node));
+        // the key table full, the wallet known (a past life): the life counter is not bumped
+        CsUsdcBonds.Bonds u = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond b = BondsTest.bound(u, 0, T0);
+        u.bonds.remove(CsUsdcBonds.Enc.of(b.node));
+        u.keys = filled(CsUsdcBonds.Bonds.MAX_KEYS, CsUsdcBonds.Bonds.KEY, 20);
+        u.pay(b.node, AMOUNT, T0);
+        byte[] w1 = u.wallets.clone();
+        Check.throwsPrefix("limit", () -> u.bind(b.node, b.evm, BondsTest.signer(5), Keys.key(9, 0), 5, T0));
+        Check.isTrue(java.util.Arrays.equals(w1, u.wallets), "life and nonce floor unchanged");
+    }
+
+    /** Review of Task 12, minor: status() checks the wallet table's room before it counts the seq in the window. */
+    static void testStatusFullWalletTableChangesNothing() throws Exception {
+        CsUsdcBonds x = new CsUsdcBonds();
+        x.bonds.wallets = filled(CsUsdcBonds.Bonds.MAX_WALLETS, CsUsdcBonds.Bonds.WAL, 32);
+        byte[] w0 = x.bonds.wallets.clone();
+        String fields = "5|1|" + CsUsdcBonds.Enc.of(Keys.key(2, 0)) + "|1|" + CsUsdcBonds.Enc.of(Keys.key(9, 0)) + "|0|0";
+        CsUsdcBonds.Cert c = CsUsdcBonds.Cert.parse("RelayerStatus", fields, "", Keys.key(9, 9));
+        java.lang.reflect.Method m = CsUsdcBonds.class.getDeclaredMethod("status", CsUsdcBonds.Cert.class, String.class, long.class);
+        m.setAccessible(true);
+        Check.throwsPrefix("limit", () -> {
+            try {
+                m.invoke(x, c, CsUsdcBonds.Cert.key(c), T0);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                throw (Exception) e.getCause();
+            }
+        });
+        Check.eq(0L, x.statusWin.below);
+        Check.eq(0L, x.statusWin.mask[0] | x.statusWin.mask[1] | x.statusWin.mask[2] | x.statusWin.mask[3]);
+        Check.eq(0L, x.ends[CsUsdcBonds.STATUSES].count);
+        Check.isTrue(java.util.Arrays.equals(w0, x.bonds.wallets), "wallets unchanged");
+    }
+
     /**
      * Security review of Task 12: deposit, bind 16 keys, withdraw while inert, 200 times: the key and wallet tables do
      * not grow. A bond that was ever locked keeps its keys after its withdrawal; the wallet record (nonce floor, statusSeq) stays.

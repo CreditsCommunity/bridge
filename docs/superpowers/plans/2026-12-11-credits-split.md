@@ -20,7 +20,7 @@
 - GitHub Actions: `contract.yml`, and the composite actions `credits-executors` and `credits-testnet`.
 - ProGuard 7.7.0, for an information-only probe and as the upper bound the pruner is compared with.
 
-**Spec:** `docs/spec.md` revision 9.7 is the authority (nine contracts since revision 9.6, owner decision 2026-12-12; revision 9.7 fixes the review of 9.6, `notes/2026-12-12-spec-rev96-review.md`, local, with the owner's option (b) for H-1). Revisions 9.3 to 9.5 came from Tasks 5 and 6b; revision 9.6 from the Task 9 stop and the re-partition study (`notes/2026-12-11-bridge-repartition-study.md`, local). The sections used most are:
+**Spec:** `docs/spec.md` revision 9.8 is the authority (nine contracts since revision 9.6, owner decision 2026-12-12; revision 9.7 fixes the review of 9.6, `notes/2026-12-12-spec-rev96-review.md`, local, with the owner's option (b) for H-1; revision 9.8 fixes the check of 9.7 in the same file: the genesis locks only its signers' bonds, a 2,048-bit `falseIds` done-set, the reverse check against the archive). Revisions 9.3 to 9.5 came from Tasks 5 and 6b; revision 9.6 from the Task 9 stop and the re-partition study (`notes/2026-12-11-bridge-repartition-study.md`, local). The sections used most are:
 - §5: §5.1 the nine contracts, §5.4 certificates, §5.5 Token, §5.5b Mint, §5.6 Custody and Bonds, §5.7 Exchange, §5.11 budgets, §5.14 genesis and waves, §5.15 sizes and the pruner;
 - §3.3 items 25 and 32–37 (the accepted costs of revision 9.6);
 - §7.6, §7.10, §7.11, §10, §11, §12, §13.
@@ -160,10 +160,10 @@ Also:
      - Task 11, `test_payout_part_64_and_65_wallets`;
      - Task 31, `test_payees_16_and_17`;
      - Task 14, `test_reserve_list_16_and_17`.
-6. **The trust boundaries of revisions 9.6 and 9.7.**
-   - Inputs: a `FalseClaim` at `T` below the majority (N = 14); a `FalseClaim` or `slashUnbound` against an inert bond or an unbound key; a hijacked first-wave genesis followed by `FalseClaim` and `SignerSet`; a `BondClear` one signature below `ceil(2N/3)`; a `BondClear` of an earlier `exitNonce` or with a non-canonical `at`; a self-proof; an appealed slash with and without `uphold`; a reserve payout above the free reserve; a `BandDay` one tick beyond the ratchet or the 10⁶ cap; a `MintOrder` above a hard cap, beyond Token's window, or pending at the block.
+6. **The trust boundaries of revisions 9.6 to 9.8.**
+   - Inputs: a `FalseClaim` at `T` below the majority (N = 14); a `FalseClaim` or `slashUnbound` against an inert bond or an unbound key; a hijacked first-wave genesis followed by `FalseClaim` and `SignerSet`, also one whose set 0 names a founder's real key (spec 9.8, review N-1); a refused `FalseClaim` followed by 300 others (review N-3); a `BondClear` one signature below `ceil(2N/3)`; a `BondClear` of an earlier `exitNonce` or with a non-canonical `at`; a self-proof; an appealed slash with and without `uphold`; a reserve payout above the free reserve; a `BandDay` one tick beyond the ratchet or the 10⁶ cap; a `MintOrder` above a hard cap, beyond Token's window, or pending at the block.
    - Expected: each refused (`signature`, `state`, `cap` or `limit`, never `done` for an unapplied order) or, for the self-proof, a slash without a prover share; the appealed slash returned at 60 days without `uphold`; the pending order credited in full.
-   - Pinned in: Task 12 (`test_hijacked_genesis_reaches_only_its_own_bonds`), Task 13 (`test_false_claim_majority_n14`, `test_self_proof_still_slashes_no_share`, `test_false_claim_unbound_or_inert_refused_state`), Task 14 (`test_bond_clear_two_thirds`, `test_bond_clear_earlier_exit_releases_nothing`, `test_bond_clear_at_canonical`, `test_appeal_returns_after_60_days_unless_upheld`, `test_payouts_capped_at_free_reserve`), Task 11 (`test_band_day_ratchet_edges`), Task 15 (`test_mint_order_hard_caps`, `test_mint_order_beyond_window_limit_not_done`, `test_mint_order_pending_at_block_credited_in_full`).
+   - Pinned in: Task 12 (`test_hijacked_genesis_reaches_only_its_own_bonds`, `test_stranger_genesis_naming_founder_does_not_lock_founder_bond`), Task 13 (`test_false_claim_majority_n14`, `test_refused_false_id_blocks_nothing`, `test_self_proof_still_slashes_no_share`, `test_false_claim_unbound_or_inert_refused_state`), Task 14 (`test_bond_clear_two_thirds`, `test_bond_clear_earlier_exit_releases_nothing`, `test_bond_clear_at_canonical`, `test_appeal_returns_after_60_days_unless_upheld`, `test_payouts_capped_at_free_reserve`), Task 11 (`test_band_day_ratchet_edges`), Task 15 (`test_mint_order_hard_caps`, `test_mint_order_beyond_window_limit_not_done`, `test_mint_order_pending_at_block_credited_in_full`).
 
 ---
 
@@ -235,7 +235,7 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
    | `Payees` | `epoch:nodeWallet` |
    | `Payout` | `epoch:part` |
    | `Decision` | proposalId |
-   | `FalseClaim` | falseId |
+   | `FalseClaim` | falseId (a 2,048-bit done-set in Bonds, spec 9.8) |
    | `BondClear` | `nodeWallet:exitNonce` |
    | `BandDay` | day |
    | `MintOrder` | depositId |
@@ -357,11 +357,11 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
     - **What it checks.** The pruned file compiles; a second prune of it changes nothing (fixed point); the serialized form of every stored class equals the unpruned one (the Task 4 `Uids` helper). `assemble.py --check` compares against the pruned output.
     - **Not a shrinker.** No bytecode is rewritten, renamed or optimised: the pruned source is plain Java, committed and reviewed, and `javac` compiles it. The deploy pointer hashes the pruned file.
 24. **Choices inside the four certificates of revision 9.6** (spec §5.4, §5.5b, §5.6.4, §5.7.3).
-    - **`FalseClaim`.** Custody accepts a proof only for a key of its `signerHistory` (every key of its copy since set 0, ≤ 2,048, with its node wallet; it cannot fill, Registry registers at most 2,048 keys) and records one false claim per key; it refuses a prover equal to the key's node wallet. Bonds slashes a **locked** bond on arrival; if the prover is the node wallet or its `csReturn`, the whole bond stays in the reserve (a self-proof must not stop the slash). For a key Bonds has not bound, or an inert bond, Bonds refuses `state` (not recorded, relayed again: review M-1); for a released or slashed bond it answers `received`. The slash keeps its `falseId` for the watchdog's reverse check (review H-1).
-    - **Appeal and automatic return** (revision 9.7, review H-1, owner option (b)). `appeal(slashId, evidenceHash)` in Bonds within 30 days of `slashedAt`; `returnSlash(slashId)` pays what is left of the slash (prover share included) to `csReturn` from `appealAt + 60 days` unless a `reserve` decision of value `uphold` (two thirds, applied at once) arrived first. Payouts: the free reserve is `slashReserveCs` less unpaid prover shares less the leftovers of slashes under appeal and not upheld; every payout is capped at it at payment time; `reimburse` lowers leftovers oldest first, never below an unpaid prover share, never a slash under appeal (review M-6).
-    - **Inert bonds** (revision 9.7, review C-1). Only the genesis's set-0 bonds and bonds their owner locked with `lockBond()` are reachable by certificates; every other bond is inert: never locked by membership, `FalseClaim`/`slashUnbound` refused `state`, `RelayerStatus` updates only `statusSeq`, withdrawable at any time.
+    - **`FalseClaim`.** Custody accepts a proof only for a key of its `signerHistory` (every key of its copy since set 0, ≤ 2,048, with its node wallet; it cannot fill, Registry registers at most 2,048 keys) and records one false claim per key; it refuses a prover equal to the key's node wallet. Bonds slashes a **locked** bond on arrival; if the prover is the node wallet or its `csReturn`, the whole bond stays in the reserve (a self-proof must not stop the slash). For a key Bonds has not bound, or an inert bond, Bonds refuses `state` (not recorded, relayed again: review M-1); for a released or slashed bond it answers `received`. The slash keeps its `falseId` for the watchdog's reverse check (review H-1). **Bonds' replay key** (spec 9.8, review N-3): a done-set of 2,048 bits over `falseId` (256 B; `falseId ≥ 2,048` throws `cap`), no watermark and no window, since Custody records at most one false claim per key of its 2,048-key history: a refused id holds back nothing.
+    - **Appeal and automatic return** (revision 9.7, review H-1, owner option (b)). `appeal(slashId, evidenceHash)` in Bonds within 30 days of `slashedAt`; `returnSlash(slashId)` pays what is left of the slash (prover share included) to `csReturn` from `appealAt + 60 days` unless a `reserve` decision of value `uphold` (key the `slashId`, spec 9.8 review L-b; two thirds, applied at once) arrived first. Payouts: the free reserve is `slashReserveCs` less unpaid prover shares less the leftovers of slashes under appeal and not upheld; every payout is capped at it at payment time; `reimburse` lowers leftovers oldest first, never below an unpaid prover share, never a slash under appeal (review M-6).
+    - **Inert bonds** (revision 9.7, review C-1; revision 9.8, review N-1). Only the bonds of the set-0 members whose set-0 key is **among the genesis signatures Bonds recovered** and bonds their owner locked with `lockBond()` are reachable by certificates (a set-0 member that did not sign is inert and listed `unbonded` until `lockBond()`); every other bond is inert: never locked by membership, `FalseClaim`/`slashUnbound` refused `state`, `RelayerStatus` updates only `statusSeq`, withdrawable at any time.
     - **`BondClear`.** `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)` (revision 9.7, review H-2: `throughWithdrawalId` dropped); key `(nodeWallet, exitNonce)`; `at` canonical = `ceilHour(max(exitAt, removedFromVaultAt) + 30 days + Σ closed pause lengths the node wallet started on Token and the vault while its bond was bound)`; Bonds applies it only for the bond's own last `exitNonce`, with `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the vault view `signerNonce ≥ exitNonce`, not slashed. `withdrawBond` of a former member's locked bond and an early `bondRelease` need it; the final release and inert bonds do not.
-    - **`BandDay`.** Exchange checks `ref` within `held.ref × [(1 − BAND_DOWN_MAX)^d, (1 + BAND_UP_MAX)^d]`, never below 0.000001 nor above 10⁶, and `floor`, `ceil` within `[ceil6(ref × 0.8), ref]` and `[ref + 0.000001, floor6(ref × 2)]`; the accumulator keeps four thresholds (10, 100, 1,000, 10,000 csUSDC) for today and yesterday and, per threshold, the last qualifying day. The relayers' value is the pure function of spec §5.7.3 (review M-7).
+    - **`BandDay`.** Exchange checks `ref` within `held.ref × [(1 − BAND_DOWN_MAX)^d, (1 + BAND_UP_MAX)^d]`, never below 0.000001 nor above 10⁶, and `floor`, `ceil` within `[ceil6(ref × 0.8), ref]` and `[ref + 0.000001, floor6(ref × 2)]`; the accumulator keeps four thresholds (10, 100, 1,000, 10,000 csUSDC) for today, yesterday and the day before (three days, spec 9.8 review L-a: a `BandDay` for yesterday reads the day before) and, per threshold, the last qualifying day. The relayers' value is the pure function of spec §5.7.3 (review M-7).
     - **`MintOrder`.** Mint's order is `fee = bridge + swap`, `conversion = budget − swap`, `net = amount − bridge − budget`; Mint keeps 1,024 orders (review H-3). Token checks `MAX_DEPOSIT`, `MAX_ORDER_FEE` = 2 csUSDC, `CONVERSION_MAX_HARD`, `to` and the pause; it refuses `limit` (never `done`) beyond its window; **while blocked it credits the whole amount to `to`** (review C-2).
 25. **Token's debit backing** (revision 9.7, review M-4, M-5). A debit is paid only when `EXCHANGE − Σ residuals of the other open credits ≥ amount` (Token keeps `Σ residuals` as a counter); otherwise the range is refused `limit` and counted as a shortfall; `voidShortfall` voids named debit ids and writes off their amounts from their credits' residuals (total kept in `getShortfalls()`); `EXCHANGE` is exempt from the dust sweep and the holder rules.
 
@@ -405,7 +405,7 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
 | `Payees(bytes32 bridge,uint64 epoch,bytes32 nodeWallet,bytes32 payloadHash)` | `wallet:amount,...` (whole CS, ≤ 16) | Tally | `T` | once |
 | `Payout(bytes32 bridge,uint64 epoch,uint32 part,bytes32 payloadHash)` | `wallet:ppb,...` (≤ 64) | Exchange | `T` | once (pending until paid) |
 | `Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)` | `key\|value` | per kind (Decision 5) | majority or `ceil(2N/3)` | once; `seq` per `(kind,key)` |
-| `FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,uint64 provedAt)` | — | Bonds | majority | window 256 |
+| `FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,uint64 provedAt)` | — | Bonds | majority | done-set 2,048 (spec 9.8) |
 | `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)` | — | Bonds | `ceil(2N/3)` | once per `(nodeWallet, exitNonce)` |
 | `BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)` | — | Exchange | majority | newer day; today or yesterday |
 | `MintOrder(bytes32 bridge,uint64 depositId,bytes32 to,uint256 net,uint256 fee,uint256 conversion,uint64 maxCsPrice)` | — | Token | `T` | window 256 |
@@ -977,7 +977,7 @@ Exchange has the least headroom (spec §5.15: ≈ 85 KB pruned, 79–91) and can
   - **Getters (text):** `getAsks(int count)`, `getAsk(long id)`, `getMarket()` (`ref|floor|ceil|day|lastPrice|vwap7`), `getBandDay(long day)` (`day|cs10|usdc10|n10|last10|cs100|usdc100|n100|last100|cs1000|usdc1000|n1000|last1000|cs10000|usdc10000|n10000|last10000`, `last` = the last qualifying day), `getCsClaimable(String wallet)`, `getClaims(int from, int count)` (`wallet|cs|untouchedSince` lines).
   - **`relay` types:** `Genesis` (opens the band at the conservative price with the initial 5 % / 20 % in code); `SignerSet` (on `sets`, target end).
   - **`Claims`:** `boolean credit(byte[] wallet, BigDecimal cs, long now, boolean exempt)`; `CLAIM_EVICT_MS = 180 days`.
-  - **`Band`:** `void addFill(long day, byte[] taker, byte[] maker, long cs, long usdc)` (the four thresholds, taker ≠ maker; the last qualifying day per threshold, spec 9.7); `int[] floorCeil()`; `apply(BandDayFields)` comes in Task 11.
+  - **`Band`:** `void addFill(long day, byte[] taker, byte[] maker, long cs, long usdc)` (the four thresholds, taker ≠ maker, three days kept (spec 9.8, review L-a); the last qualifying day per threshold, spec 9.7); `int[] floorCeil()`; `apply(BandDayFields)` comes in Task 11.
 - [ ] **Step 1: The lib edits of revision 9.6** (Tasks 6–8 outputs; a separate commit first):
   - append the four types, with `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)` (spec 9.7); `CertTest.testTypeStringsVerbatim`, `testVectors`, `testKeys` cover them, with a `BandDay` vector and a `BondClear` vector (review M-7, H-2); the matrix `noncanonical` check gains the four;
   - `GenesisTest.testNineAddresses`; the `Genesis` vector with nine addresses;
@@ -1057,6 +1057,7 @@ Exchange has the least headroom (spec §5.15: ≈ 85 KB pruned, 79–91) and can
   - `test_band_day_today_or_yesterday_at_utc_midnight`;
   - `test_band_day_ratchet_edges`: `ref` at `held × 0.8^d` and `held × 2^d` applied, one tick beyond each refused `cap`; `ref` never below 0.000001 nor above 10⁶ (review L-5); `floor` and `ceil` at their bounds applied, one tick beyond refused;
   - `test_band_day_after_missing_days_continues_from_held` (review M-7: two withheld days, then one certificate from the held band and the last qualifying day);
+  - `test_band_day_for_yesterday_reads_day_before_on_chain` (spec 9.8, review L-a: `getBandDay(day − 1)` still answers for yesterday's `BandDay`; a fourth day back is evicted);
   - `test_missing_day_keeps_band_no_decay`;
   - `test_older_day_done_same_day_done`;
   - `test_matching_uses_new_band_parked_asks`;
@@ -1100,13 +1101,13 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
     - `public void withdrawBondDeposit()`; `public void withdrawBond()`; `public BigDecimal releaseExcessBond(String nodeWallet)`;
     - `public long slashUnbound(String nodeWallet)`, `public BigDecimal payReserve(long proposalId, int index)`, `public void appeal(long slashId, String evidenceHash)` and `public BigDecimal returnSlash(long slashId)` (Tasks 13–14).
   - **Getters (text):** `getBond(String nodeWallet)`: `nodeWallet|evmWallet|csReturn|bindNonce|bondCs|status|statusSeq|locked|exitNonce|exitAt|removedFromVaultAt|clearedExitNonce|excessReleaseAt|slashId`; `getBondDeposit(String)`; `getKey(String evmSigner)`: `nodeWallet|from|until|lifeIndex`; `getState()` lists `unbonded` and `unboundKeys`. No `bindDigest`/`leaveDigest` (the relayer computes them, study §2.2).
-  - **`relay` types:** `Genesis` (wave 1: `Genesis.check` with `checkBonded`); `SignerSet` (on `sets`, target end; no exclusion, M7); `RelayerStatus` (majority; `statusSeq` ≤ 2,048, kept after compaction, N7; on `statuses`, target end, `SeqWin`, also when superseded or for a wallet with no bond; application by `statusSeq` alone).
+  - **`relay` types:** `Genesis` (wave 1: `Genesis.check` with `checkBonded`; locks **only** the bonds of the set-0 members whose set-0 key is among the signatures the engine recovered, spec 9.8 §5.14 step 6, review N-1: Bonds takes the signer set from the certificate engine's recovered members, and if `Genesis.check` does not expose it, this task adds the recovered-signer mask to its result without changing its checks); `SignerSet` (on `sets`, target end; no exclusion, M7); `RelayerStatus` (majority; `statusSeq` ≤ 2,048, kept after compaction, N7; on `statuses`, target end, `SeqWin`, also when superseded or for a wallet with no bond; application by `statusSeq` alone).
   - **Test constants:** `BOND_INITIAL`, `MIN_BOND`, `BOND_MIN_PAYMENT`, as in legacy Decision 5.
 - [ ] **Step 1: Failing tests** (`test_bonds.py`):
   - `test_bond_refused_above_amount`; `test_deposit_table_64_stale_eviction_emits`;
   - `test_withdraw_bond_deposit_any_time` (the WIP's 7-day lock on `withdrawBondDeposit` is not in the spec: drop it);
   - `test_bond_inert_until_lock_bond` (review C-1: a bond bound before or after the genesis, not a set-0 bond, is not locked by membership; `FalseClaim` and `slashUnbound` naming its key throw `state`; a `RelayerStatus` updates only `statusSeq`; withdrawable at any time; `lockBond()` makes it reachable);
-  - `test_member_with_inert_bond_listed_unbonded`;
+  - `test_member_with_inert_bond_listed_unbonded` (also a set-0 member whose key did not sign the genesis, spec 9.8);
   - `test_bind_bond_both_signatures_exact_deposit`; `test_bind_any_order`; `test_keys_per_bond_record_16_new_life_resets` (P1);
   - `test_certificate_never_binds`; `test_csreturn_bridge_address_refused`;
   - `test_withdraw_before_genesis_any_time`; `test_status_seq_survives_compaction`;
@@ -1117,12 +1118,12 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
   - `test_channels_sets_and_statuses_acc` (`certs.check_channel` (a)–(c));
   - `test_types_cover_received_and_emitted`.
 
-  `test_genesis.py`: `test_genesis_requires_every_set0_bond_with_set0_key`; `test_genesis_locks_only_set0`; `test_lock_bond_after_genesis`; `test_stranger_genesis_needs_own_bonds`; `test_hijacked_genesis_reaches_only_its_own_bonds` (review C-1: a stranger's genesis, then its `FalseClaim` for a founder's key and a `SignerSet` adding honest node wallets: refused or without effect; the founders withdraw); `test_genesis_once` (Task 7 carry).
+  `test_genesis.py`: `test_genesis_requires_every_set0_bond_with_set0_key`; `test_genesis_locks_only_set0`; `test_genesis_locks_only_signers_bonds` (spec 9.8, review N-1: 2 of 3 founders sign; the third's bond stays inert, `getState` lists it `unbonded`, `withdrawBond` works; after its `lockBond()` it is locked and listed no more); `test_stranger_genesis_naming_founder_does_not_lock_founder_bond` (review N-1: a stranger's set 0 is its two keys plus a founder's real set-0 key and wallets, signed by the stranger's two keys; Bonds applies it and locks only the stranger's two bonds; the founder's bond is inert, a `FalseClaim` for the founder's key throws `state`, the founder withdraws at once); `test_lock_bond_after_genesis`; `test_stranger_genesis_needs_own_bonds`; `test_hijacked_genesis_reaches_only_its_own_bonds` (review C-1: a stranger's genesis, then its `FalseClaim` for a founder's key and a `SignerSet` adding honest node wallets: refused or without effect; the founders withdraw); `test_genesis_once` (Task 7 carry).
 
   `BindTest`: the `Bind` and `Leave` vectors of `testvectors/bind.json` (Task 1 review M7 carry).
 
   Rows: `Genesis`, `SignerSet`, `RelayerStatus`. `StateBudgetTest.testBondsWorstCase`: 64 bonds, 2,048 keys, 2,048 `statusSeq`, 64 deposits, the copy, channels with the `statuses` `SeqWin`; at most 400 KB.
-- [ ] **Step 2: Run, expect FAIL**, then **Step 3: Port and implement** spec §5.6.3 items 1–3 and 6 and §5.14 step 6 (Bonds); every method of Tasks 13–14 present, the new rules `state: todo`; then **Step 4: Run, expect PASS.**
+- [ ] **Step 2: Run, expect FAIL**, then **Step 3: Port and implement** spec §5.6.3 items 1–3 and 6 and §5.14 step 6 (Bonds; the lock by signature of revision 9.8); every method of Tasks 13–14 present, the new rules `state: todo`; then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Size** (Decision 19). Expected after Task 14: ≈ 77.5 KB pruned with lever 2 (≈ 81 without), deploy ≈ 79 KB; the measured half was 85.2 KB pruned *with* the pause, the flags and the full reserve, which this port leaves out (−10.1 and −3.0 KB). Above 90,000 B measured after levers 2–3: **stop for the owner**. Deploy above 100,352 B: stop.
 - [ ] **Step 6: CI:** add `bonds` to `unit` and `harness`.
 - [ ] **Step 7: Commit** — `feat(bonds): bond deposits, binding in any order, statuses and the wave-1 genesis; size measured`.
@@ -1136,9 +1137,9 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
 - Create: `contracts/credits/tests/harness/bonds/test_slash.py`.
 
 **Interfaces:**
-- **Consumes:** Task 12; `Done` (the `falseClaims` window), `Chan`.
+- **Consumes:** Task 12; a 2,048-bit done-set over `falseId` (spec 9.8 §5.6.1, review N-3; `Done`'s bitmap without the watermark, or 32 `long`s in Bonds), `Chan`.
 - **Produces** (Bonds):
-  - **`relay FalseClaim`:** majority; `falseId` once (window 256); on `falseClaims` (target end) on first receipt; slashes per spec §5.6.4, else answers `received`.
+  - **`relay FalseClaim`:** majority; `falseId` once in the done-set of 2,048 bits (no watermark, no window; `falseId ≥ 2,048` throws `cap`; spec 9.8, review N-3); on `falseClaims` (target end, keyed by the done-set) on first receipt; slashes per spec §5.6.4, else answers `received`; a `state` refusal (unbound key, inert bond) sets no bit.
   - **`slashUnbound(nodeWallet)`:** spec §5.6.3 item 2 (refused `limit` while `signerKeys` is full, P1).
   - **Slash records** (the last 256): each added at the source of `slashes`.
   - **Getter:** `getSlash(long slashId)`: the `Slashed` fields in catalogue order, plus `reserveLeft|proverShare|proverPaid|falseId|appealAt|evidenceHash|upheld`.
@@ -1148,14 +1149,15 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
   - `test_self_proof_still_slashes_no_share` (prover = node wallet, prover = `csReturn`);
   - `test_false_claim_unbound_or_inert_refused_state` (review M-1: not recorded; after the `Bind` or `lockBond` the same certificate slashes); `test_released_bond_received`; `test_second_false_claim_same_wallet_received`;
   - `test_slash_keeps_false_id` (the watchdog's reverse check, review H-1);
-  - `test_false_claim_once_window_256_any_order`;
+  - `test_false_claim_once_done_set_any_order` (spec 9.8: ids 0 and 2,047 applied in any order, a repeat throws `done`, 2,048 throws `cap`);
+  - `test_refused_false_id_blocks_nothing` (review N-3: a former member re-bonds and leaves the new bond inert; its old key's `FalseClaim` throws `state` and sets no bit; 300 padding `FalseClaim`s with keys of released bonds answer `received`; a later real `FalseClaim` still slashes);
   - `test_slash_stops_every_key_at_once_copy_still_applies` (M7: the slashed keys never count for any type but `SignerSet`; a set listing them still applies, counting every member);
   - `test_key_bound_only_by_set_not_slashable_framing_slashes_nobody`;
   - `test_slash_unbound_after_7_days`; `test_slash_unbound_refused_while_signer_keys_full` (P1); `test_slash_unbound_not_when_bound_in_time`; `test_double_rotation_neither_bound_set_chain_moves` (N5);
   - `test_slash_getter_matches_slashed_cert`;
   - `test_false_claims_channel_target_acc`; `test_slashes_channel_source_acc`.
 
-  Rows: `FalseClaim`. Extend the worst case (256 slash records, the `falseClaims` window).
+  Rows: `FalseClaim`. Extend the worst case (256 slash records, the 2,048-bit `falseIds` done-set, 256 B).
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement** spec §5.6.4 (the Bonds part), then **Step 4: Run, expect PASS.**
 - [ ] **Step 5: Size.** Expected ≈ 77.5–81 KB pruned; stop rule as Task 12.
 - [ ] **Step 6: Commit** — `feat(bonds): slashing by FalseClaim and slashUnbound; Slashed source`.
@@ -1174,7 +1176,7 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
   - **`relay BondClear`:** `ceil(2N/3)`; key `nodeWallet:exitNonce`; fields `nodeWallet|exitNonce|at` (spec 9.7: canonical `at`, no `throughWithdrawalId`); spec §5.6.3 item 4 (`state` when the exit, `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the vault view or the slash check fails); no channel.
   - **Methods** (revision 9.7, review H-1): `public void appeal(long slashId, String evidenceHash)` (the slashed node wallet, within 30 days of `slashedAt`); `public BigDecimal returnSlash(long slashId)` (A; from `appealAt + 60 days` unless upheld).
   - **`relay VaultView`:** `T` (`signerNonce` for `removedFromVaultAt`; `userUsdc` for the final release).
-  - **`relay Decision`** (on `decisions.bonds`): `bond` (two thirds, at once; `excessReleaseAt`), `reserve` (two thirds, 7 days; `return`, `prover`, `reimburse` with the payout rules of Decision 24: free reserve, caps at payment time, leftovers oldest first; `uphold` at once), `bondRelease` (majority, 7 days, the hard checks of spec §5.6.5), `block` (at once). `param` throws `state` (Decision 21).
+  - **`relay Decision`** (on `decisions.bonds`): `bond` (two thirds, at once; `excessReleaseAt`), `reserve` (two thirds, 7 days; `return`, `prover`, `reimburse` with the payout rules of Decision 24: free reserve, caps at payment time, leftovers oldest first; `uphold` at once, keyed by `slashId` and refused `state` unless that slash exists and is under appeal, spec 9.8 review L-b), `bondRelease` (majority, 7 days, the hard checks of spec §5.6.5), `block` (at once). `param` throws `state` (Decision 21).
   - **Methods:** `withdrawBond`, `releaseExcessBond`, the lazy releases and `payReserve` complete.
   - **Getters:** `getReserve()` (`total|unpaidProverShares|payouts`); `getVaultView()`; `getRelease(String key)`.
 - [ ] **Step 1: Failing tests.**
@@ -1194,6 +1196,8 @@ Bonds is the other size risk (spec §5.15: ≈ 77.5 KB pruned with lever 2, ≈ 
   - `test_reserve_two_thirds_7_days_any_order`;
   - `test_appeal_within_30_days_by_slashed_node_only`;
   - `test_appeal_returns_after_60_days_unless_upheld` (review H-1: `returnSlash` refused before 60 days, pays at 60 days, refused after an `uphold` applied at once);
+  - `test_uphold_keyed_by_slash_id` (spec 9.8, review L-b: a node wallet slashed in two bond lives; an `uphold` of the second `slashId` leaves the first slash's appeal untouched; an `uphold` for a slash not under appeal throws `state`);
+  - `test_self_slash_and_appeal_returns_whole_bond` (spec 9.8 §3.3 item 32, the M-8 valve: a held leaver's old key is proven by a friend, Bonds slashes with a 10 % prover share earmarked, the leaver appeals, no `uphold`; at 60 days `returnSlash` pays the whole bond, the prover share included, to `csReturn`, and the bond needs no `BondClear`);
   - `test_slash_under_appeal_not_spent_by_reimburse_or_prover`;
   - `test_payouts_capped_at_free_reserve` (review M-6: a `pool` reimbursement then a `return` of the same CS pays only what is left; four pending lists never exceed the reserve at payment time);
   - `test_return_to_slashed_csreturn_only`; `test_prover_ten_percent_only`; `test_reimburse_sum_within_total_less_unpaid_shares`;
@@ -1732,14 +1736,14 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
 - **Consumes:** Task 32; the legacy reserve compaction rules (from the WIP's `Reserve`, the part Bonds left out). Appeals live in Bonds since spec 9.7 (Task 14).
 - **Produces** (Gov):
   - **`relay Slashed`:** majority, from Bonds; creates a slash record (≤ 64, the oldest pooled one evicted first); on `slashes` (target end).
-  - **Reserve rules:** `uphold` (value of kind `reserve`, two thirds, an immediate kind) refused for a slash Gov does not hold; `return` allowed (an early return); the automatic `prover` proposal 30 days after the `Slashed` arrival (relayers sign it only when Bonds shows no appeal or an applied `uphold`); pooling 30 days after arrival once the executed decisions took all of it, or at `max(arrival, appealAt) + 90 days`; `return`/`prover` for a pooled slash refused; `pool` reimbursements allowed.
+  - **Reserve rules:** `uphold` (key the `slashId`, value of kind `reserve`, two thirds, an immediate kind) proposable for any `slashId`, whether or not Gov holds its `Slashed` (spec 9.8, review L-b: Bonds checks the slash); `return` allowed (an early return); the automatic `prover` proposal 30 days after the `Slashed` arrival (relayers sign it only when Bonds shows no appeal or an applied `uphold`); pooling 30 days after arrival once the executed decisions took all of it, or at `max(arrival, appealAt) + 90 days`; `return`/`prover` for a pooled slash refused; `pool` reimbursements allowed.
   - **Getter:** `getSlash(long slashId)` (JSON: the `Slashed` fields, `arrivedAt`, `pooled`); `@Getter getApproved()` in the legacy format, ordered by `executedAt`, with a per-kind `seq`.
   - **`block`:** executing it sets Gov's own flag. **`bondRelease`** (kind 14): refused `state` unless Gov's block flag is set; majority; delayed window; targets Bonds only.
 - [ ] **Step 1: Failing tests.**
 
   `test_slashed.py`: `test_slashed_majority_creates_reserve_record`; `test_auto_prover_proposal_30_days_after_arrival`; `test_manual_prover_when_slashed_withheld`; `test_get_approved_cap_gas_min_deposit_block_migration_seq`; `test_migration_only_while_blocked` (B3); `test_bond_release_only_while_blocked_majority_bonds_only`; `test_slashes_channel_target_acc`.
 
-  `test_reserve_rules.py`: `test_uphold_immediate_two_thirds_known_slash_only`; `test_early_return_allowed`; `test_pooling_rules_and_pool_reimburse`.
+  `test_reserve_rules.py`: `test_uphold_immediate_two_thirds_by_slash_id_without_slashed`; `test_early_return_allowed`; `test_pooling_rules_and_pool_reimburse`.
 
   `test_state_matrix.py`. Row: `Slashed`.
 - [ ] **Step 2: Run, expect FAIL**, then **Step 3: Implement**, then **Step 4: Run, expect PASS.**
@@ -1838,7 +1842,7 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
   - `test_bond_clear_of_earlier_exit_refused`;
   - `test_majority_band_day_within_ratchet_applied_beyond_refused` (item 34);
   - `test_mint_conflict_stops_orders_relayers_pause_token` (item 33: two distinct relayers fully pause Token; a third renews after 72 h);
-  - `test_hijacked_bonds_genesis_false_claim_and_signer_set` (C-1);
+  - `test_hijacked_bonds_genesis_false_claim_and_signer_set` (C-1; and spec 9.8, review N-1: the stranger's set 0 names a founder's real key, and the founder's bond is still untouched);
   - `test_majority_fabricated_false_claim_two_thirds_upholds_bounded_by_reserve` (item 38: at N = 3 two colluders uphold and reimburse themselves at most the reserve; at N = 7 four colluders cannot uphold and the bond returns).
 
   README "Residual risks": rulings for items 18, 22, 23 and 26; the accepted costs of revision 9.6 (items 25, 32–37) with their numbers; carried from legacy: holder-cap griefing, the last vault signers released at 730 days, conversion wash trades.
@@ -1915,6 +1919,7 @@ Registry is wave 1 with Bonds (≈ 80–85 KB pruned projected; no `Copy`).
   - **the off-relay alarm** (Task 8 carry): flag entries off for 30 days are evicted, so an `off` change must be relayed before; the relayer's watchdog alarms when one is still unrelayed near that age;
   - **`voidShortfall`'s value bound** as Task 18 settled it;
   - **the 256-subject ceiling** of `Decisions` per target and what Tasks 14 and 32 decided;
+  - **revision 9.8** (check of 9.7): the genesis locks only its signers' bonds; the `falseIds` done-set; `uphold` by `slashId`; three accumulator days in Exchange; the self-slash and appeal valve of item 32;
   - **revision 9.7** (review of 9.6): inert bonds and `lockBond` after the genesis check; `BondClear`'s canonical `at`; `MintOrder` `limit` beyond the window and archive signing; `returnSlash` and `uphold`; the free-reserve cap; the `BandDay` function and its vector; the debit backing test and `writtenOff`; the replay inputs of spec §7.10.
 - [ ] **Step 1: Failing check.** `check_interface.py` parses the README tables and compares names and parameter types with `javap -public` of each class in `build/`.
 - [ ] **Step 2: Write the tables.** `python3 contracts/credits/tests/check_interface.py` → PASS.

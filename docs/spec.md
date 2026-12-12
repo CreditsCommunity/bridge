@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.7 (2026-12-12: fixes from the review of revision 9.6, below; nine Credits contracts since revision 9.6). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.8 (2026-12-12: fixes from the check of revision 9.7, below; nine Credits contracts since revision 9.6). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -43,11 +43,17 @@ Critical, 3 High, 8 Medium, 7 Low): bonds are inert until their owner locks them
 order in full when blocked (C-2), an appealed slash returns after 60 days unless two thirds `uphold` it (H-1, owner
 decision option (b)), `BondClear` and `BandDay` are pure functions of on-chain values (H-2, M-7), mint orders are never
 dropped (H-3), and the Mediums and Lows of §15.
+**Revision 9.8** (2026-12-12) answers the check of revision 9.7 (same file, section "Check of 9.7": 1 Critical, 2
+Medium, 5 Low): the genesis locks a set-0 bond only when that member's set-0 key signed it (N-1), the reverse
+watchdog check compares against Custody's record or the archive checked by replay (N-2), Bonds keeps a 2,048-bit
+done-set of `FalseClaim` ids instead of a window (N-3), and §3.3 item 32 states the self-slash and appeal route as
+the bound on a held leaver's bond (M-8, L-c).
 
 **Revision history.**
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.8 | 2026-12-12 | Fixes from the check of revision 9.7: N-1 the genesis locks a set-0 member's bond only when that member's set-0 key is among the genesis signatures, every other set-0 bond stays inert until `lockBond()` (§5.6.3 item 3, §5.14 steps 6, 8 and 10, §3.3 item 21, I31, §12.1, §12.4); N-2 the reverse watchdog check (`fabricated-slash`) and the `uphold` vote compare against Custody's record or, once evicted, the archive checked by replay (§7.5, §5.6.4, §5.9.3, §3.3 item 38, I32); N-3 Bonds' `falseIds` window replaced by a 2,048-bit done-set over `falseId`, 256 B (§5.4, §5.6.1, §5.6.4, §5.11, §7.11, §12.1); M-8/L-c the self-slash and appeal route (≈ 90 days) stated in §3.3 item 32 as the bound on the hold; L-a Exchange keeps three days of accumulators (§5.7.1, §5.7.3); L-b `uphold` keyed by `slashId` and proposable from Bonds' `getSlash` (§5.6.4, §5.9.3); L-d `B` read as "bound" in `Bootstrap` (§5.14 step 3, §5.9.1); L-e §11 `BondClear` row |
 | 9.7 | 2026-12-12 | Fixes from the review of revision 9.6: C-1 bonds inert until their owner locks them (§5.6.3 item 3, §5.14, §3.3 item 21, I31); C-2 a mint order applied in full while Token is blocked (§5.5.3, §5.5.5, §5.12, §11, I2); H-1 appeal in Bonds with automatic return after 60 days unless a two-thirds `uphold` (owner decision option (b)), the reverse watchdog check, payout caps at the free reserve (§5.6.4, §5.9.3, §7.5, §8.8, §3.3 item 38, I32); H-2 `BondClear` without `throughWithdrawalId` and with a canonical `at`; H-3 mint orders signed from the archive, `limit` beyond Token's window, 1,024 orders in Mint; M-1 `FalseClaim` for an unbound key refused `state`; M-2 false claims archived; M-3 the replay specified (§7.10, §13.2 item 22, §3.3 item 39); M-4 per-credit backing and write-off, 21 days stated; M-5 `EXCHANGE` never swept; M-6 the reserve payout rules; M-7 `BandDay` as a pure function; M-8 ruled (no time bound, item 32); L-1–L-3, L-5–L-7 fixed, L-4 accepted (item 36) |
 | 9.6 | 2026-12-12 | Owner decision after the Task 9 stop (Custody measured 109,103 B, 100,808 B with lever 1) and the re-partition study: nine contracts. **Custody** keeps withdrawal records, roots and proofs and emits `FalseClaim`; **Bonds** (new, wave 1) holds bond deposits, bonds, keys, the slash reserve and the end of life, has no pause and releases a former member's bond only on a `BondClear` at `ceil(2N/3)`; **Mint** (new) takes `mint`, the mint records, `reportMintSigs`, the orphan flag, the mint participation and the conflict state, and issues `MintOrder` at `T` to **Token**, which keeps the ledger; **Exchange** applies `BandDay` (majority, ratchet hard caps checked on chain) and receives no `Decision`; Token and Exchange keep no source roots (archives and replay) and Token's shortfall table becomes a counter; `\|` text getters in Token, Mint, Custody, Bonds and Exchange; Gov takes `appeal` and the per-slash reserve rules. New types `FalseClaim`, `BondClear`, `BandDay`, `MintOrder`; `Mint`, `Slashed`, `RelayerStatus`, `RelayerFlag`, `Participation`, `VaultView`, `Decision` re-targeted; `Genesis` names nine addresses; set changes relayed to 8 copies; waves: Registry + Bonds, then seven. Sizes: measured base and Custody/Bonds halves, projections with the source-level pruner as a precondition (§5.15). §3.3 items 1, 15, 17, 18, 21, 22, 24, 25, 29–31 amended and items 32–37 added; I2–I4, I14, I15, I19, I21, I24–I27, I30 re-homed, I31–I33 added; §5.1–§5.15, §7, §8, §9, §10, §11, §12, §13 and §15 follow |
 
@@ -516,12 +522,14 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    `activateBootstrap` (Token, Mint, Custody, Exchange, Attest, Tally, Gov) carry `SET0_HASH` and accept no other
    genesis. Bonds, deployed earlier with Registry for the bonds, cannot know Registry's set 0. It accepts a genesis
    only with a bond bound for every set-0 member, and since revision 9.7 (review C-1) **no certificate reaches a bond
-   that its owner has not locked**: the genesis locks only the bonds of its own set-0 members, and every other bond,
-   bound before or after the genesis, stays **inert** until its owner calls `lockBond()`, which the relayer software
+   that its owner has not locked**: the genesis locks only the bonds of the set-0 members whose set-0 key **signed
+   that genesis** (revision 9.8, review N-1: a genesis can name any bound key in its set 0, since every bound key and
+   wallet is public in Bonds), and every other bond, bound before or after the genesis and named in a set 0 or not,
+   stays **inert** until its owner calls `lockBond()`, which the relayer software
    does only after checking Bonds' `getGenesis()` against the published hash ([§5.6.3](#563-bonds) item 3). An inert
    bond is not locked by membership in any copy and is not touched by `FalseClaim`, `slashUnbound`, `RelayerStatus`
-   or `BondClear`; its owner withdraws it at any time. A stranger who links Bonds first with its own two bonds
-   therefore reaches only those two bonds, for as long as its genesis stands: there is no window before the real
+   or `BondClear`; its owner withdraws it at any time. A stranger who links Bonds first with its own two bonds, even
+   with a set 0 that also names a founder's real key and wallets, therefore reaches only its own bonds, for as long as its genesis stands: there is no window before the real
    genesis in which anyone else's bond can be locked, slashed or paid out. The project redeploys Bonds alone, the
    founders withdraw and bind again there. Sybil founders who activate Registry in `Bootstrap` force a redeploy of
    Registry and Bonds before anything else exists (N6, D10). Custody is in the second wave since revision 9.6, so a
@@ -638,9 +646,30 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
      *all* releases.
    - **Liveness cost.** An honest leaver's bond waits for `ceil(2N/3)` signers: `N − ceil(2N/3) + 1` silent relayers
      hold it (2 of 3 or 5, 3 of 7, 4 of 10, 5 of 14, 7 of 20, 22 of 64), harming only that relayer's operator. The
-     hold has **no time bound** (review M-8, ruled in revision 9.7): such a minority can withhold one chosen
-     operator's `BondClear` for ever while signing everything else, so its participation never drops. A time valve
-     (a majority `BondClear` after a year) would add trust and is left to the owner.
+     `BondClear` alone has **no time bound** (review M-8, ruled in revision 9.7): such a minority can withhold one
+     chosen operator's `BondClear` for ever while signing everything else, so its participation never drops. A time
+     valve (a majority `BondClear` after a year) would add trust and is not adopted.
+   - **The bound on the hold: self-slash and appeal, about 90 days** (revision 9.8, review M-8 and L-c; an intended
+     valve). A held leaver recovers its bond without any `BondClear`:
+     1. it signs, with one of its own keys, a junk `Claim` for an id ≥ `nextWithdrawalId + 64`. The key is still in
+        Custody's `signerHistory`, and since the leaver is out of the vault's set the claim harms no one;
+     2. anyone other than its node wallet proves it in Custody, and the majority relays the `FalseClaim`: Bonds
+        slashes the bond (locked and held) into the reserve, which also ends the need for a `BondClear`;
+     3. the leaver appeals within 30 days (at once, so that no payout can spend the slash meanwhile); 60 days after the appeal `returnSlash` pays what is left of the slash to its
+        `csReturn`, unless an `uphold` at `ceil(2N/3)` arrived first.
+
+     **Conditions.** The route works when an **honest majority** relays the `FalseClaim` (it is a real record in
+     Custody), and when the minority that blocks the `BondClear` (more than `N − ceil(2N/3)`) is the same that then
+     blocks the `uphold`: both need `ceil(2N/3)`. If the relayers willing to sign are two thirds, they sign the
+     `BondClear` anyway and the leaver needs no valve (honest software votes `uphold` for every appealed slash whose
+     record exists, so a leaver who takes the route while two thirds would uphold loses the bond). **Prover share.**
+     The 10 % earmarked for the prover is not paid while the slash is under appeal, and `returnSlash` pays it back
+     with the rest: on a return the leaver gets the whole bond and the prover nothing (a prover that is the leaver's
+     `csReturn` earns no share anyway, [§5.6.4](#564-slashing-by-proof-and-slash-reserve)). So the hold is bounded at
+     about 90 days after the slash (the appeal within 30 days, the return 60 days after it; about 60 days if the
+     leaver appeals at once), plus the proof and relay times. The valve is intended (ruling of
+     revision 9.8): it moves CS only back to the leaver's own `csReturn`, and only when a two-thirds `uphold` is
+     missing, which is exactly what the minority that withholds the `BondClear` causes.
    - **Not needed** by unbound deposits, bonds of applicants that never became members, the excess of
      `releaseExcessBond` (already a two-thirds `bond` decision) and the final end-of-life release.
 33. **Two relays per deposit; Token's full stop on a mint conflict is relayer-driven** (revision 9.6).
@@ -703,7 +732,8 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    then pay the reserve to itself with `reimburse`: at most **every honest bond** (64 × 100,000 CS at the bounds), and
    never more than the reserve holds (the payout cap of §5.6.4). Such a coalition already controls the reserve, the
    caps and the end of life in every revision. The watchdog checks the reverse direction too: every Bonds slash made
-   from a `FalseClaim` must have its Custody record ([§7.5](#75-watchdog-every-cycle)); a slash without one is a
+   from a `FalseClaim` must have its Custody record, or, once Custody has evicted it, the relayer's archived record
+   checked by replay (revision 9.8, review N-2; [§7.5](#75-watchdog-every-cycle)); a slash with neither is a
    critical failure that pauses the vault and Token and is published, and honest relayers never vote `uphold` for it.
    **Cost of option (b):** when the honest relayers are between half and two thirds, an appealing slashed coalition
    gets its real slash back after 60 days.
@@ -1041,7 +1071,7 @@ version admissions and retirements, the bond amount and the conflict resolution 
 | `ExchangeCredit(bytes32 bridge,uint64 creditId,uint8 kind,bytes32 wallet,uint256 amount,uint64 price)` (kind 0 buy with `price` = maximum price, 1 conversion with `price` = `maxCsPrice`, 2 buyback slice) | Token credit record → Exchange | **majority** (P3: it decides whose in-flight csUSDC an id spends) | `creditId` once (watermark, window 256) | the credit caps of [§5.7.2](#572-credits-in-debits-out) (H2): a credit above them buys nothing and returns its amount (N1) |
 | `ExchangeDebits(bytes32 bridge,uint64 fromId,uint64 toId,bytes32 payloadHash)` + payload `debitId:creditId:kind:wallet:amount,...` (kind 0 unspent rest, 1 maker proceeds, 2 swap fees to the fund) | Exchange debit records → Token | `T` | `fromId` = Token's next debit id, strict; a range of ≤ 64 ids | each debit paid only for an open credit Token recorded and only up to its residual; any other debit is **void** (ignored, counted, never a shortfall) and the range still applies (P3); not during a full pause |
 | `BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)` (new in 9.6; prices in 10⁻⁶ csUSDC per CS) | relayers' reading of Exchange's day accumulator and Gov's band parameters → Exchange | **majority** (it decides what conversions and the buyback pay, as `ExchangeCredit`) | `day` newer than the held band; today or yesterday only | the hard ratchet of [§5.7.3](#573-asks-and-band) |
-| `FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,uint64 provedAt)` (new in 9.6) | Custody false-claim record → Bonds | **majority** (it harms a relayer) | `falseId` once (watermark, window 256) | [§5.6.4](#564-slashing-by-proof-and-slash-reserve) |
+| `FalseClaim(bytes32 bridge,uint64 falseId,address signer,uint64 withdrawalId,bytes32 claimHash,bytes32 prover,uint64 provedAt)` (new in 9.6) | Custody false-claim record → Bonds | **majority** (it harms a relayer) | `falseId` once (a done-set of 2,048 bits, one per possible `falseId`, revision 9.8; `falseId ≥ 2,048` refused `cap`) | [§5.6.4](#564-slashing-by-proof-and-slash-reserve) |
 | `Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,bytes32 prover,uint256 reserveCs)` | **Bonds** slash record → Registry, Gov | majority | `slashId` once | Registry: status `Slashed` with its `slashId`, out of the next set; Gov: reserve record, appeal window, automatic pay-prover proposal. Bonds releases the bond of a node wallet that Registry calls `Slashed` without a slash in Bonds as for `Exiting` (H5) |
 | `BondClear(bytes32 bridge,bytes32 nodeWallet,uint64 exitNonce,uint64 at)` (new in 9.6; `throughWithdrawalId` dropped in 9.7, its fields canonical) | relayers' reading of Custody and of the vault's paid claims → Bonds | **`ceil(2N/3)`** (equal to `U` for every N ≥ 2) | `(nodeWallet, exitNonce)` once; no order between node wallets | [§5.6.3](#563-bonds) item 4 |
 | `RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)` | Token (16 unfounded), **Mint** (8 orphans), Attest (2 conditions), Tally (1 participation, 4 divergence) → Registry; Custody and Bonds emit none | majority, `on` and `off` (M1) | per `(source, nodeWallet, reason)`: `seq` drawn from the source's single flag counter (S1), applied when greater than the last applied for that pair (M6) | the source may set that reason ([§5.8](#58-registry)) |
@@ -1068,7 +1098,8 @@ version admissions and retirements, the bond amount and the conflict resolution 
   depth, or from their archive checked by replay once Custody has evicted it (revision 9.7, review M-2): a
   deterministic on-chain fact, read, not judged. Before submitting it they relay any missing `Bind` of the signer's
   key to Bonds. Bonds refuses (`state`, not recorded) a `FalseClaim` for a key it has not bound or a bond that is
-  inert, so it is relayed again later (review M-1); one for a node wallet already slashed, or a bond already
+  inert, so it is relayed again later (review M-1); since revision 9.8 (review N-3) Bonds records applied ids in a
+  done-set of 2,048 bits with no window, so a refused id never holds back the ids after it; one for a node wallet already slashed, or a bond already
   released, is counted and answers `received` (not applied): the public record in Custody stays as evidence for the
   reserve vote. The payload does not carry the claim and its signature for Bonds to re-verify: real claim signatures
   of honest keys are public on Polygon, so it would not stop a lying majority, and it would cost Bonds the `Claims`
@@ -1371,7 +1402,7 @@ signature reaches Bonds as a `FalseClaim` certificate ([§5.1](#51-the-nine-cont
 | `bonds` | per bound node wallet: `evmWallet`, `csReturn`, `bindNonce`, `bondCs`, `locked` (inert until locked, revision 9.7), status mirror (`RelayerStatus` seq, status), membership (`exitNonce`, `exitAt`, `removedFromVaultAt`), the `exitNonce` of its applied `BondClear`, `excessReleaseAt`, `slashId` | 64 records |
 | `signerKeys` | every signer key bound in Bonds → node wallet, valid from/until (M1) | 2,048 |
 | `statusSeq` | the last applied `RelayerStatus` `seq` per node wallet, kept after the bond record is compacted, so an old status cannot replay against a later bond (N7) | 2,048, like `signerKeys` |
-| `falseIds` | the `FalseClaim` ids received (watermark, window 256) | window 256 |
+| `falseIds` | the `FalseClaim` ids received: a done-set of 2,048 bits, one per possible `falseId` (revision 9.8, review N-3: Custody records at most one false claim per key of its `signerHistory`, which holds at most 2,048 keys, M1, so every real `falseId` is below 2,048); no watermark and no window | 2,048 bits (256 B) |
 | `slashes` | slash records, the source of `Slashed`: `slashId`, node wallet, signer, prover, `slashedAt`, `reserveCs`, `proverShare`, what is left of them, the `falseId` they came from (or `slashUnbound`), the appeal (`appealAt`, `evidenceHash`) and whether an `uphold` applied (revision 9.7) | the last 256 (each needs a slashed bond) |
 | `slashReserveCs`, `reservePayouts` | total reserve; executed payout lists still to pay | 4 lists × 16 |
 | `blocked`, `blockedAt` | the block (no 1 % base: the voters check the 1 % rule, Q2-B) | fixed |
@@ -1438,17 +1469,22 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
    any relayer may still relay it).
 3. **Lock** (revision 9.7, review C-1: no certificate reaches a bond its owner has not locked).
    - Before the genesis nothing is locked: `withdrawBond` returns a bound bond at any time, since no
-     vault exists and nothing can be signed. The genesis locks and requires every set-0 member's bond, bound with its
-     set-0 key ([§5.14](#514-bootstrap-and-genesis)); this also settles N7 without any certificate. The genesis locks
-     **only** those bonds (N9).
+     vault exists and nothing can be signed. The genesis requires every set-0 member's bond, bound with its set-0 key,
+     and **locks a set-0 member's bond only when that member's set-0 key is among the genesis signatures** that
+     Bonds recovered (revision 9.8, review N-1: an owner approves the lock by signing; a genesis can name any bound
+     key, since bound keys and wallets are public). A set-0 member that did not sign stays inert, is listed
+     `unbonded` (item 6) and locks with `lockBond()` like any other owner ([§5.14](#514-bootstrap-and-genesis) steps
+     6 and 10); this also settles N7 without any certificate. The genesis locks **only** the signers' bonds (N9).
    - **Every other bond is inert until its owner locks it**, whether bound before or after the genesis: its owner calls
      `lockBond()` (W), and the relayer software calls it only after checking that Bonds' `getGenesis()` equals the
      published genesis hash ([§5.14](#514-bootstrap-and-genesis) step 10). An **inert** bond is not locked by
      membership in any copy; a `FalseClaim` or `slashUnbound` naming one of its keys is refused (`state`, not
      recorded, so a real one applies once the bond is locked); a `RelayerStatus` updates only its `statusSeq`; it needs
      no `BondClear`; and its owner withdraws it at any time. So a hijacked genesis, whose copy is the stranger's,
-     reaches only the stranger's own set-0 bonds: no founder or applicant bond can be locked, slashed or paid out
-     before the real genesis (H6). The `B` condition requires a locked bond ([§5.9.1](#591-attest)), and a member of
+     reaches only the bonds of the keys that signed it, the stranger's own, even when its set 0 names a founder's
+     key: no founder or applicant bond can be locked, slashed or paid out
+     before the real genesis (H6). The `B` condition requires a locked bond ([§5.9.1](#591-attest); in `Bootstrap`, before
+     any bond can be locked, a bound one, [§5.14](#514-bootstrap-and-genesis) step 3, review L-d), and a member of
      Bonds' copy whose bond is not locked is listed `unbonded` (item 6).
    - A locked bond of a node wallet never in Bonds' copy (an applicant's) is released 7 days after a `RelayerStatus`
      `Cancelled` or `Rejected` arrives for its node wallet (a `Rejected` bond not withdrawn is emitted to
@@ -1486,7 +1522,8 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
    `releaseExcessBond(nodeWallet)` (A) then emits the excess to `csReturn` from `excessReleaseAt`, void if
    slashed before; while blocked it follows the end-of-life rule.
 6. **Unbonded members.** A member of Bonds' copy without a bound and locked bond (possible only if `T` relayers
-   attested its bond condition falsely) is listed by `getState` `unbonded`; the watchdog pauses the vault and
+   attested its bond condition falsely, or for a founder whose set-0 key did not sign the genesis until it calls
+   `lockBond()`, revision 9.8) is listed by `getState` `unbonded`; the watchdog pauses the vault and
    Token on it.
 
 CS leave Bonds only by emitted transfers in the call that releases them (as revision 8 §5.6: one
@@ -1519,7 +1556,11 @@ built (revision 8 §8.8 with the D24 folds), open in every state once linked (C1
    Registry registers at most 2,048 keys in the bridge's life (M1), and Custody applies every set whatever its
    history holds (review L-6).
 
-**Slash, in Bonds.** `relay` of `FalseClaim` (majority, `falseId` once, window 256):
+**Slash, in Bonds.** `relay` of `FalseClaim` (majority, `falseId` once; since revision 9.8, review N-3, the ids
+received are a **done-set of 2,048 bits**, one per possible `falseId`, 256 B, with no watermark or window: Custody
+records at most one false claim per key of its `signerHistory` (≤ 2,048 keys, M1), so every real id is below 2,048,
+and a `falseId ≥ 2,048` is refused `cap`. A refused id, never recorded, holds back no other id, so padding proofs with
+keys of released bonds cannot stop later slashes):
 - If the signer is in Bonds' `signerKeys` and its node wallet's bond is **locked** and held (bound, not released, not
   slashed), Bonds **slashes at once**: `bondCs` to the reserve, 10 % earmarked for the prover unless the prover is that
   node wallet or its `csReturn` (then the whole bond stays in the reserve: a self-proof must not stop the slash, and
@@ -1539,15 +1580,17 @@ majority. Until the vault applies a set without the key, it still lists it, as t
 `appeal(slashId, evidenceHash)` (the slashed node wallet itself, every state) records an appeal within 30 days of
 `slashedAt` (D4; Bonds holds the slash, so the clock needs no certificate, M4). From then the slash is **under appeal**:
 no reserve payout may spend it (below), and its prover share is not paid. If a `reserve` decision of kind **`uphold`**
-for that slash (key the slashed node wallet, two thirds, applied at once: it only keeps CS where they are) arrives
+for that slash (key the `slashId`, since revision 9.8, review L-b: a node wallet can be slashed again in a later bond
+life; two thirds, applied at once: it only keeps CS where they are) arrives
 before `appealAt + 60 days`, the slash stays in the reserve as an ordinary slash. Otherwise, from `appealAt + 60 days`,
 `returnSlash(slashId)` (A) emits what is left of that slash, prover share included, to the slashed node wallet's
 `csReturn` (one emission per call; a `csReturn` that is a contract fails the call, and the operator changes it with
-`bindUpdate`). Relayers vote and sign `uphold` only when Custody holds the false-claim record the slash came from
-(or the slash came from `slashUnbound` and its conditions held).
+`bindUpdate`). Relayers vote and sign `uphold` only when the false-claim record the slash came from is in Custody, or,
+once Custody has evicted it, in their archive checked by replay ([§7.10](#710-certificates-and-relays); revision 9.8,
+review N-2), with the same fields (or the slash came from `slashUnbound` and its conditions held).
 
 **Reserve use (D4), in Bonds.** Only by a `Decision` of kind `reserve` at `ceil(2N/3)`, applied 7 days after arrival
-(`uphold` at once), key the slashed node wallet or `pool`: `return` (what is left of that slash, less any unpaid prover
+(`uphold` at once), key the slashed node wallet or `pool` (`uphold`: the `slashId`, revision 9.8): `return` (what is left of that slash, less any unpaid prover
 share, to the slashed node wallet's `csReturn`), `prover` (that slash's 10 %, to its prover; not while under appeal),
 `reimburse` (the list bound to the proposal by hash, ≤ 16 entries, each ≥ 0.001 CS). `payReserve(proposalId, index)`
 (A) emits one entry per call; entries can be paid in any order. **Payout rules** (revision 9.7, review M-6), checked
@@ -1608,7 +1651,7 @@ takes its daily band by certificate (`BandDay`), keeps no debit roots and answer
 | constants | `EVM_CHAIN_ID`, `REGISTRY_KEY`, `SET0_HASH`, `USDC_TOKEN`; the hard caps `MAX_CREDIT`, `SLICE_MAX`, `CONVERSION_MAX_HARD`, `BAND_DOWN_MAX`, `BAND_UP_MAX` | fixed |
 | `state`, `genesis`, `copy`, `snapshot` | as in Token; no parameters, no pending decisions | — |
 | `asks` | as built (Tasks 12–13): packed records, open asks, 20 per wallet | 1,000 open asks; 1,100 records |
-| `band`, `days` | the held band (`day`, `ref`, `floor`, `ceil` of the last applied `BandDay`; at the genesis the conservative price as `ref`); the accumulator of fills with taker ≠ maker (Σ CS, Σ csUSDC, count at the four size thresholds of [§5.7.3](#573-asks-and-band)) of today and yesterday; `lastPrice`, `vwap7` for display | 2 days |
+| `band`, `days` | the held band (`day`, `ref`, `floor`, `ceil` of the last applied `BandDay`; at the genesis the conservative price as `ref`); the accumulator of fills with taker ≠ maker (Σ CS, Σ csUSDC, count at the four size thresholds of [§5.7.3](#573-asks-and-band)) of today, yesterday and the day before (revision 9.8, review L-a: a `BandDay` for yesterday reads the day before it); `lastPrice`, `vwap7` for display | 3 days |
 | `credits` | applied `ExchangeCredit` ids; kind-0 and kind-1 volume of the last 24 hourly buckets (H2) | watermark, window 256 |
 | `debits` | debit records to Token: id, `creditId`, kind, wallet, amount, time; `nextDebitId` | the last 512 in full; **no roots** (revision 9.6); never lost (C1: archives and replay, [§3.3](#33-what-is-not-protected) item 37) |
 | `rewards` | CS bought by the buyback per epoch (`pot`), what each `Payout` part paid, closed epochs | 4 open epochs |
@@ -1671,11 +1714,12 @@ returns its CS. Rules as built in Tasks 12–13:
   `[floor, ceil]`. Matching starts at the first ask ≥ the floor and stops at the ceiling; asks outside a new band
   stay parked. The band opens at `conservativePrice` from the genesis (`ref` = that price, `floor` and `ceil` by the
   formulas below with the initial `bandDown` 5 % and `bandUp` 20 %, constants in code).
-  - **Accumulator.** Exchange receives no parameter, so it does not know the governed `bandMinTrade`. For today and
-    yesterday it keeps, for each of the four thresholds 10, 100, 1,000 and 10,000 csUSDC, the Σ CS, the Σ csUSDC
+  - **Accumulator.** Exchange receives no parameter, so it does not know the governed `bandMinTrade`. For today,
+    yesterday and the day before (three days since revision 9.8, review L-a, so that `day − 1` of a `BandDay` for
+    yesterday is still on chain) it keeps, for each of the four thresholds 10, 100, 1,000 and 10,000 csUSDC, the Σ CS, the Σ csUSDC
     and the count of the fills of at least that size whose taker and maker differ (the taker of a credit is its
     wallet, of a slice the zero wallet), and per threshold the last day that had a qualifying fill
-    (`lastQualifying`, revision 9.7): about 230 B of state. Since revision 9.6 `bandMinTrade` takes one of these
+    (`lastQualifying`, revision 9.7): about 330 B of state. Since revision 9.6 `bandMinTrade` takes one of these
     four values ([§11](#11-parameters)), and relayers read the matching sums with `getBandDay(day)`.
   - **What the relayers compute** ([§5.4](#54-certificates); a pure function of on-chain values since revision 9.7,
     review M-7). For `day` (today or yesterday, after the held band's day `h`), with `T0` = 00:00 UTC of `day`:
@@ -1784,7 +1828,8 @@ copy (members = who attests in `Normal`); `RelayerStatus` (its mirror: id, node 
   payload while `getAttestation` shows their slot uncounted** (SPEC-AMEND §7.3, Tasks 4 and 7);
 - `conditions` (today or yesterday; `relayerId:DTFB,...`): **D** delegations, **T** trusted in the last
   30 days, **F** full node and **B** (new) a bond of `bondAmount` bound and locked in Bonds for the
-  relayer's node wallet **with the key Registry currently records for it** (H1), read from Bonds' getter; each `1`/`0`/`u`; every `Applied`/`Active`/`Inactive`
+  relayer's node wallet **with the key Registry currently records for it** (H1), read from Bonds' getter (in
+  `Bootstrap`, before any bond can be locked, "bound" only: [§5.14](#514-bootstrap-and-genesis) step 3); each `1`/`0`/`u`; every `Applied`/`Active`/`Inactive`
   record of the mirror; the submitter's own entry `uuuu`. Tallied per element: positive at `T`, negative
   at a majority, decided once. Runs: a day with the four accepted true continues the ok run; one
   accepted false continues the fail run; an undecided day extends neither. A value that differs from the
@@ -1862,7 +1907,7 @@ so the users' window is unchanged and also holds against a coalition that bypass
 | `block` | — | majority | Token, Mint, Bonds, Registry, Attest, Tally (revision 9.6: not Custody, whose records and proofs never stop, nor Exchange, which receives no decision); Gov sets its own flag | at once |
 | `migration` | the new bridge's Token / new vault | majority; only while blocked and the vault view in Token shows `withdrawOnly` (relayers check before signing) | Token; `getApproved` for `Migration` | `migrate` opens 7 days after arrival |
 | `conflict` | deposit id / one of the two mint hashes | majority | Mint | at once (ends Mint's `mismatch`; Token's full pause is lifted by `U` relayers) |
-| `reserve` | slashed node wallet or `pool` / `return`, `prover`, `uphold`, `reimburse\|0x<list hash>` | two thirds (D4); `uphold` only for a slash under appeal whose Custody record exists (relayers check); `pool` only for slashes Gov has pooled | Bonds | 7 days; `uphold` at once (it keeps CS in the reserve) |
+| `reserve` | slashed node wallet or `pool` / `return`, `prover`, `reimburse\|0x<list hash>`; `slashId` / `uphold` (revision 9.8, review L-b) | two thirds (D4); `uphold` only for a slash under appeal whose false-claim record is in Custody or in the archive checked by replay (relayers check, review N-2); `pool` only for slashes Gov has pooled | Bonds | 7 days; `uphold` at once (it keeps CS in the reserve) |
 | `voidShortfall` | — / debit ids (≤ 64) | two thirds (N3, Q9) | Token | 7 days; only voids the named debits of a refused range (revision 9.6) |
 | `bondRelease` | a node wallet or `final` / — | majority; only while Gov's block flag is set (Q2-B, revision 9.5) | Bonds | 7 days; only when Bonds' hard checks of [§5.6.5](#565-end-of-life) hold (relayers check the whole end-of-life rule before voting and signing) |
 
@@ -1875,8 +1920,11 @@ bound by hash, so `T` attesters can no longer choose the payees).
 per `Slashed` it received (`slashId`, node wallet, prover, `reserveCs`, arrival, pooled), bounded at 64 records with the
 oldest pooled one evicted first. Appeals are made in Bonds ([§5.6.4](#564-slashing-by-proof-and-slash-reserve)), which
 returns an appealed slash automatically 60 days after the appeal unless an `uphold` arrives; relayers read the appeal
-from Bonds' `getSlash`. An `uphold` proposal (value `uphold`, two thirds, an immediate kind) is refused (`state`) for a
-slash Gov does not hold; relayers vote and sign it only when Custody holds the false-claim record the slash came from.
+from Bonds' `getSlash`. An `uphold` proposal (key the `slashId`, value `uphold`, two thirds, an immediate kind) may be
+proposed for any `slashId` that Bonds' `getSlash` shows, whether or not Gov holds its `Slashed` (revision 9.8, review
+L-b: a withheld `Slashed` must not force the return; Bonds checks at arrival that the slash exists and is under
+appeal); relayers vote and sign it only when the false-claim record the slash came from is in Custody or, once
+evicted, in their archive checked by replay (review N-2).
 A `return` proposal is allowed for any slash (an early return); a `prover` proposal only for a slash with no appeal or
 an upheld one (relayers check Bonds). The automatic pay-prover proposal (N10) is created by Gov's lazy update 30 days
 after the `Slashed` arrived; relayers sign its decision only when Bonds shows no appeal, or an applied `uphold`; if
@@ -1936,7 +1984,10 @@ The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-
   target (`statuses`, `flags.<source>`) adds a received-`seq` watermark and 256-bit mask (≈ 40 B). Each
   contract's state test includes them.
 - **Liveness margins** (as built): `MINT_WINDOW` 256; `WITHDRAWAL_BUCKET` 256 (a record stays in full for
-  at least 256 more withdrawals, ≈ 12 h at 500 a day); burn, credit and debit records 512, windows 256.
+  at least 256 more withdrawals, ≈ 12 h at 500 a day); burn, credit and debit records 512, windows 256. Bonds'
+  `falseIds` is a done-set of 2,048 bits (256 B, revision 9.8, review N-3) with no window, so no refused `FalseClaim`
+  can hold back the later ones; Bonds' state test counts it (it replaces the window's watermark and 256-bit mask,
+  about the same size).
 
 ### 5.12 Methods by contract state
 
@@ -2011,7 +2062,9 @@ One person deploys, nobody holds privileges, and the bridge starts only with at 
    applies in Registry (`applyRelayer`) with the same `Bind` signatures.
 3. **Conditions in `Bootstrap`.** Applicants sign `BootstrapConditions` for today or yesterday with their
    values `DTFB` for every applicant (trusted read from the chain by each of them, the bond from Bonds'
-   getter); anyone relays it to Registry. Registry counts, per subject, the signers that are `Applied`
+   getter); anyone relays it to Registry. In `Bootstrap` no bond can be locked yet (`lockBond` opens with the
+   genesis), so **`B` reads "bound"** here: a bond of `bondAmount` bound in Bonds with the applicant's current key
+   (revision 9.8, review L-d); "bound and locked" applies from the genesis on ([§5.9.1](#591-attest)). Registry counts, per subject, the signers that are `Applied`
    applicants other than the subject: a value counts when at least 3 applicants exist, at least 2 signers
    carry it and more than half of the other applicants carry it, for both outcomes (SPEC-AMEND Task 7).
    Values are re-evaluated against the applicants of now. (No participation reports are needed in
@@ -2032,8 +2085,13 @@ One person deploys, nobody holds privileges, and the bridge starts only with at 
    - **Registry** checks set 0 against its own and its state `AwaitingVault`; stores the vault and its
      domain separator; `Normal`. Applicants left `Applied` get `voteStart` = now.
    - **Bonds** checks `REGISTRY_KEY`, `EVM_CHAIN_ID`, and that **every set-0 member has a bond of
-     `bondAmount` bound in Bonds with its set-0 key**, and locks them; `Normal`. The CS bond is the Sybil
-     cost of a takeover, as N6 set it.
+     `bondAmount` bound in Bonds with its set-0 key**, and **locks the bond of each set-0 member whose set-0 key is
+     among the genesis signatures it recovered**, and no other (revision 9.8, review N-1: a genesis can name any
+     bound key, since bound keys and wallets are public in Bonds, so only the owner's own signature approves the
+     lock); `Normal`. A set-0 member that did not sign stays inert and is listed `unbonded` until it calls
+     `lockBond()` (step 10), and the watchdog pauses the vault and Token meanwhile ([§7.5](#75-watchdog-every-cycle)),
+     so the founders' software submits the `Genesis` to Bonds with **every founder's signature**, not just more
+     than half. The CS bond is the Sybil cost of a takeover, as N6 set it.
    - **Token** checks the cap rules of revision 8's `link` (`cap` ≤ 1,000,000, ≤ 20,000 while the founders
      reach `T`, `dailyCap ≤ cap/5`); the others check the struct against its payload; the seven of the
      second wave also check `SET0_HASH`. Each takes set 0 as its copy (the eight copies), and Custody also starts
@@ -2048,7 +2106,8 @@ One person deploys, nobody holds privileges, and the bridge starts only with at 
    operational defence). Bonds, deployed before set 0 exists, accepts a genesis only when every set-0
    member has a bond bound in it: a stranger who wants to link it first must bind at least two bonds of
    100,000 CS of its own, which stay in that Bonds under its own copy. Every other bond in that Bonds is inert
-   (revision 9.7, step 3 of [§5.6.3](#563-bonds)): the hijacker's copy can sign certificates, but none of them
+   (revision 9.7, step 3 of [§5.6.3](#563-bonds)), including the bond of a founder whose key the stranger names in its
+   set 0, since that founder did not sign the stranger's genesis (revision 9.8, review N-1): the hijacker's copy can sign certificates, but none of them
    locks, slashes or pays out a bond its owner has not locked, and owners lock only after checking the published
    genesis hash. This holds for as long as the hijacked genesis stands, not only until the second wave. The project
    redeploys Bonds alone and the founders withdraw and bind again there (L8, [§3.3](#33-what-is-not-protected) item
@@ -2058,8 +2117,9 @@ One person deploys, nobody holds privileges, and the bridge starts only with at 
 9. **No vault ever linked (N7).** In `AwaitingVault` founders may `leave`; Bonds has locked nothing, so
    their bonds can be withdrawn at once. Below 3 founders Registry returns to `Bootstrap`; a later set 0
    needs a new second wave (its `SET0_HASH` differs).
-10. **Locking.** Every applicant, founders included, binds its bond inert; the founders' bonds are locked by the real
-    genesis (step 6). Every other applicant, those left `Applied` by the bootstrap and every later one, calls
+10. **Locking.** Every applicant, founders included, binds its bond inert; the bonds of the founders whose set-0 key
+    signed the real genesis are locked by it (step 6), and a founder that did not sign calls `lockBond()` after the
+    same check as below. Every other applicant, those left `Applied` by the bootstrap and every later one, calls
     `lockBond()` in Bonds to meet its `B` condition, and its relayer software does so only after checking that Bonds'
     `getGenesis()` equals the published genesis hash (revision 9.7, review C-1).
 11. **Deploy cost.** Nine deploys of 60–90 KB, each at the 50–100 KiB fee level (≈ 14–18 CS each; 14.30 CS measured
@@ -2130,6 +2190,10 @@ spike's live code + 5.4 KB of measured base calibration + 25 % on its stand-ins,
 test, the write-off, the blocked order); Exchange +0.3 KB (the last qualifying day per threshold, the 10⁶ cap); Mint
 and Custody state only (1,024 orders; nothing for Custody, whose evicted false claims are signed from the archives);
 Gov −0.8 KB (the appeal moved back to Bonds). No contract's projection crosses 90,000 B.
+
+**Revision 9.8 additions** (estimates): Bonds about +0.2 KB (the genesis lock by signer mask, the `falseIds` done-set
+in place of the window, `uphold` keyed by `slashId`); Exchange a third accumulator day (state only, ≈ 100 B); Gov
+about −0.1 KB (`uphold` no longer checks its own slash table). The projections above stand.
 
 **Token's projection** includes the study's Token reductions, adopted in revision 9.6: text getters
 ([§5.2](#52-rules-common-to-the-nine-contracts)), no burn or credit roots ([§3.3](#33-what-is-not-protected) item 37) and
@@ -2441,9 +2505,14 @@ first), so a restart never repeats an action with different data.
   are evicted, Task 8 ruling) raises an alarm.
 - **Slashes**: every false-claim record in Custody has its `FalseClaim` applied in Bonds within the relay SLA (an
   alarm otherwise, with the evidence: a withheld slash, [§3.3](#33-what-is-not-protected) item 25). **Reverse check**
-  (revision 9.7, review H-1): every Bonds slash made from a `FalseClaim` (`getSlash` shows its `falseId`) has the
-  same record in Custody; a slash without one is a **failure** (a fabricated `FalseClaim`, item 38): the vault and
-  Token are paused, the evidence is published, and the relayer never votes or signs `uphold` for that slash.
+  (revision 9.7, review H-1; `fabricated-slash`): every Bonds slash made from a `FalseClaim` (`getSlash` shows its
+  `falseId`) has the same record (signer, withdrawal id, claim hash, prover, time) in Custody, or, once Custody has
+  evicted that `falseId`, in the relayer's archive checked by replay ([§7.10](#710-certificates-and-relays); revision
+  9.8, review N-2). Only a slash with a matching record in **neither** is a **failure** (a fabricated `FalseClaim`,
+  item 38): the vault and Token are paused, the evidence is published, and the relayer never votes or signs `uphold`
+  for that slash. The eviction of a genuine record never fires the check: an evicted `falseId` is read from the
+  archive, and a relayer whose archive lacks it replays Custody (or checks a peer's copy by replay) before deciding;
+  until the replay answers, the check waits and raises no alarm. The same rule decides the `uphold` vote.
 - **Unlocked members**: a member of Bonds' copy whose bond is inert is listed `unbonded` (revision 9.7) and pauses.
 - **Genesis**: the nine contracts answer the same `getGenesis()` hash.
 - **Channels** ([§7.11](#711-channel-checksums)): every source end and its target ends aligned. A mismatch or
@@ -2589,8 +2658,8 @@ sigHex)`, which stores nothing: peers read it from the transaction history of Re
 **Submission.** With enough signatures of members of the target's copy, a relayer submits `relay` (or
 `mint`) after a random delay of 0–60 s, unless `getCertDone` already shows it applied; a `done` answer is
 success. Order: each new signer set first, to the vault and the eight copies; then the certificates whose key
-is strict (`Burn`, `ExchangeDebits`) in order; then the others (`MintOrder` and `FalseClaim` are window-keyed and
-need no order). Credits fees (≈ 0.02 CS per relay) are paid
+is strict (`Burn`, `ExchangeDebits`) in order; then the others (`MintOrder` is window-keyed and `FalseClaim` keyed by a
+done-set; neither needs an order). Credits fees (≈ 0.02 CS per relay) are paid
 by the submitter, not refunded (Q8).
 
 **Liveness.** A certificate at `T` is blocked only by `N − T + 1` silent relayers (a majority for N ≤ 13,
@@ -2642,8 +2711,8 @@ channel, plus the `seq` mask at superseding targets.
   received adds nothing, so a duplicate is never counted twice. A certificate refused for its signatures, a
   hard cap or its format adds nothing.
 - **First receipt, per kind of channel.** Strict channels (`burns`, `debits`, `sets`) and window channels
-  (`mints` at Mint, `mintOrders` at Token, `credits` at Exchange, `falseClaims` at Bonds) know it from their watermark
-  and window, as today; keyed channels (`slashes`,
+  (`mints` at Mint, `mintOrders` at Token, `credits` at Exchange) know it from their watermark
+  and window, as today; keyed channels (`falseClaims` at Bonds, a 2,048-bit done-set since revision 9.8, `slashes`,
   `conditionsDays`, `voteOutcomes`, `participation.<source>`, `payouts`, `decisions.<target>`) from their
   done-sets. Superseding channels (`statuses`, `flags.<source>`) carry dense sequence numbers (Registry's global
   status counter; one monotonic counter per flag source, S1), so the target keeps a received-`seq` watermark with a 256-bit
@@ -2707,8 +2776,8 @@ integers decimal). Out since revision 9.5: `flags.custody`, `participation.token
 `hashStruct` is the EIP-712 struct hash of the certificate the record is carried by (with `bytes32 bridge`),
 the same value the signers sign. `Genesis`, `BootstrapConditions`, `VaultView`, `Payees`, `BandDay` and `BondClear`
 have no channel: they are one-off, signed by applicants, hourly views of Polygon, read from the node API, or facts
-the relayers derive themselves. `mintOrders` and `falseClaims` are window channels (watermark and window 256 at the
-target), like `credits`.
+the relayers derive themselves. `mintOrders` is a window channel (watermark and window 256 at the target), like
+`credits`; `falseClaims` is keyed at Bonds by its 2,048-bit done-set (revision 9.8, review N-3).
 
 **Channel ends per contract**, in table order (`s` source, `t` target); 59 ends in all:
 
@@ -3025,7 +3094,7 @@ false alarm never locks users out.
 | 512 burns, credits or debits in a minute (C1, N2) | Accepted; older records leave the source and stay in the relayers' archives and the call history, certified after a replay; nothing is lost and nobody is refused |
 | Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim untouched for 30 days (up to 16 per cycle); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
 | A bug leaves a shortfall (N3, P3) | The debit range is refused and the channel stops; Token paused by the watchdog; the channel resumes when the bug is repaired or after a `voidShortfall` decision (at least 21 days), once the bug and the owed amounts are published |
-| A stranger links a first-wave Bonds and relays `FalseClaim`s or a `SignerSet` adding honest node wallets (review C-1) | Refused or without effect: every bond but the stranger's own set-0 bonds is inert until its owner locks it; owners withdraw; Bonds is redeployed |
+| A stranger links a first-wave Bonds and relays `FalseClaim`s or a `SignerSet` adding honest node wallets (review C-1) | Refused or without effect: every bond but the bonds of the keys that signed the stranger's genesis is inert until its owner locks it, a founder that its set 0 names included (review N-1); owners withdraw; Bonds is redeployed |
 | `block` reaches Token before Mint with mint orders pending (review C-2) | Each order is credited in full to its `to` when it reaches Token |
 | Token paused while more than 256 deposits arrive (review H-3) | Orders beyond Token's window answer `limit` and are relayed again, from Mint's 1,024 orders or the archives; none is lost |
 | A majority certifies a `FalseClaim` Custody never recorded (review H-1) | Bonds slashes; the watchdog's reverse check pauses; the slashed relayer appeals and gets the bond back 60 days later unless two thirds uphold (item 38) |
@@ -3147,12 +3216,16 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
     `ceil(2N/3)`, with the canonical `at ≥ max(exitAt, removedFromVaultAt) + 30 days`, the vault view showing
     `signerNonce ≥ exitNonce`, and the bond not slashed; only the final end-of-life release, the excess of a lowered
     bond, inert bonds and bonds of node wallets never members need none. **Inert bonds** (revision 9.7): a bond its
-    owner has not locked, other than a set-0 bond locked by the genesis, is never locked by membership, slashed,
-    released by a status or touched by any certificate, and its owner can always withdraw it.
+    owner has not locked, other than the bond of a set-0 member whose set-0 key signed the genesis Bonds applied
+    (revision 9.8, review N-1: a set-0 member that did not sign stays inert), is never locked by membership, slashed,
+    released by a status or touched by any certificate, and its owner can always withdraw it. No genesis, however
+    its set 0 is written, locks the bond of a key that did not sign it.
 32. **Custody and Bonds, slashing** (revision 9.6): every false claim Custody records names a key that was a member of
     its copy and is recorded once per key; Bonds slashes a locked bond only on a `FalseClaim` at a majority or by
     `slashUnbound`, and every slash it makes is the source of exactly one `Slashed`. Revision 9.7: every slash made
-    from a `FalseClaim` should match a Custody record (checked by the watchdog, item 38 of §3.3, since Bonds cannot);
+    from a `FalseClaim` should match a Custody record, or, once evicted, the archived record checked by replay (checked
+    by the watchdog, item 38 of §3.3, since Bonds cannot; revision 9.8, review N-2); Bonds applies each `falseId` at
+    most once, in a 2,048-bit done-set with no window, so no refused id blocks a later slash (revision 9.8, review N-3);
     an appealed slash leaves the reserve back to its `csReturn` 60 days after the appeal unless an `uphold` applied
     first; no reserve payout spends a slash under appeal, and the sum of the payouts never exceeds the free reserve at
     payment time, so Bonds' CS never falls below its liabilities (I4).
@@ -3236,7 +3309,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | `toExchange` | 1 csUSDC to `dailyCap` per credit; swap fee on the whole amount, at least 0.05 csUSDC (P2, R1); ≤ 1,024 open credits (P3), ≤ 8 per wallet, the last 256 only for wallets with no open credit (R1; mints and slices take any free slot) | code | — |
 | Exchange credit caps (H2) | kind 0 and 1: `MAX_CREDIT` = 200,000 csUSDC per credit and per rolling 24 hours; kind 1 ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (revision 9.6); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC | code | — |
 | Mint order caps (Token, revision 9.6) | `net + fee + conversion ≤ MAX_DEPOSIT` = 1,000,000 USDC; `fee ≤ MAX_ORDER_FEE` = 2 csUSDC; `conversion ≤ CONVERSION_MAX_HARD`; while Token is blocked the whole amount goes to `to` (revision 9.7); beyond the window `limit`, relayed again | code | — |
-| `BondClear` (Bonds, revision 9.6) | `ceil(2N/3)`; `at ≥ exitAt + 30 days` (plus the pauses the node wallet started, checked by the signers) | code / relayer software | — |
+| `BondClear` (Bonds, revision 9.6) | `ceil(2N/3)`; the canonical `at = ceilHour(max(exitAt, removedFromVaultAt) + 30 days + Σ closed pauses the node wallet started)` (revision 9.7; Bonds checks `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the signers the pauses; review L-e of revision 9.8) | code / relayer software | — |
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
 | Token shortfalls | only after a bug: the debit range is refused and counted, the channel stops until `EXCHANGE` covers it or `voidShortfall` (two thirds, 7 days; ≤ 64 debit ids) voids the named debits (C1, N3, P3; revision 9.6) | code | — |
@@ -3292,9 +3365,15 @@ the contract that now holds the code. New for revision 9 (nine contracts since 9
   `received`; a framing attempt (a set naming the attacker's key for an honest node wallet, then a false claim with
   that key) slashes nobody; an `Inactive` relayer's bond is not released without `Exiting`; a former member's bond
   is not released without its `BondClear` at two thirds, and a `BondClear` of an earlier `exitNonce` releases
-  nothing; a self-proof (the prover is the node wallet or its `csReturn`) still slashes, with no prover share.
+  nothing; a self-proof (the prover is the node wallet or its `csReturn`) still slashes, with no prover share;
+  **genesis lock by signature** (revision 9.8, review N-1): a genesis signed by more than half of set 0 locks only the
+  signers' bonds, a set-0 member that did not sign stays inert (listed `unbonded`) until `lockBond()`, and a
+  stranger's genesis whose set 0 names a founder's real key and wallets does not lock that founder's bond (a
+  `FalseClaim` for the founder's key is then refused `state`, and the founder withdraws).
 - **The four certificates of revision 9.6**: `FalseClaim` at a majority (at N = 14, 7 signatures refused, 8
-  applied), once per `falseId`, `received` for a released or slashed bond; `BondClear` at `ceil(2N/3)` (N = 7: 4
+  applied), once per `falseId` in the 2,048-bit done-set (revision 9.8: ids applied in any order, an id refused
+  `state` holds back none of the 300 ids after it, `falseId` 2,048 refused `cap`), `received` for a released or
+  slashed bond; `BondClear` at `ceil(2N/3)` (N = 7: 4
   refused, 5 applied); `BandDay` refused `cap` one tick beyond the ratchet, for an older day or a day before
   yesterday, applied at the edge, the band unchanged on a missing day; `MintOrder` at `T`, once per `depositId`, in
   any order, refused while Token is paused, refused `cap` above the hard caps and with a fee or a conversion while
@@ -3371,6 +3450,11 @@ fork), with faults. Revision 8's scenarios stay, with these added:
 | 257 proofs inside the signing depth (M-2) | The first false claim is evicted from Custody before it is signed; it is signed from the archive and applies |
 | A burst of more than 512 burns in one block (M-3) | The records no getter showed are rebuilt by replay and certified in order |
 | A credit's rest below 0.01 csUSDC across two debit ranges (M-5) | `EXCHANGE` keeps it; the second range applies; no shortfall |
+| A stranger links a first-wave Bonds with a set 0 of its own two keys plus a founder's real set-0 key, signed by its two keys (N-1) | Bonds applies the genesis but locks only the stranger's two bonds; the founder's bond stays inert; the stranger's `FalseClaim` for the founder's key is refused `state`; no `uphold` or `reimburse` can reach it; the founder withdraws |
+| The real genesis reaches Bonds with the signatures of 2 of 3 founders (N-1) | The third founder's bond stays inert and is listed `unbonded`; the watchdog pauses; the founder's software calls `lockBond()` after the genesis check; the pause is lifted |
+| 257 false claims, then a genuine slash's record evicted from Custody (N-2) | Every honest watchdog reads the evicted `falseId` from its archive checked by replay; no `fabricated-slash`, no pause; `uphold` is voted from the archive |
+| A former member re-bonds and leaves the new bond inert, its old key proven in Custody, then 300 padding proofs with keys of released bonds (N-3) | The old key's `FalseClaim` is refused `state` each time; the padding ones answer `received`; a coalition's real `FalseClaim` after them still slashes |
+| A leaver held by 3 of 7 silent relayers signs a junk claim with its old key, a friend proves it (M-8, L-c) | The honest majority relays the `FalseClaim`; Bonds slashes; the leaver appeals; the 3 block the `uphold`; 60 days later `returnSlash` pays the whole bond, prover share included, to its `csReturn` |
 
 ### 12.5 CI
 
@@ -3942,6 +4026,22 @@ local, after the split plan's Task 9 stop; revision 9.6):
 | L-5 ratchet compounding and the 10⁶ cap | §3.3 item 34, §5.7.3, I33 |
 | L-6 full `signerHistory` | §5.6.4 |
 | L-7 missing test scenarios | §12.4 |
+
+**Check of 9.7** (`notes/2026-12-12-spec-rev96-review.md`, section "Check of 9.7", local; revision 9.8):
+
+| Finding | Status | Where addressed |
+|---|---|---|
+| N-1 (Critical) a hijacked genesis locks the bond of a founder it names in its set 0 | Fixed | §5.14 step 6 (Bonds locks only the set-0 members whose set-0 key signed the genesis; the founders submit it to Bonds with every founder's signature), steps 3, 8 and 10, §5.6.3 items 3 and 6, §3.3 item 21, §9, I31, §12.1, §12.4 |
+| N-2 (Medium) the reverse watchdog check fires when Custody evicts a genuine record | Fixed | §7.5 (`fabricated-slash` against Custody's record or the archive checked by replay; never on an eviction), §5.6.4 and §5.9.3 (the `uphold` vote by the same rule), §3.3 item 38, I32, §12.4 |
+| N-3 (Medium) a refused `FalseClaim` holds Bonds' 256-id window | Fixed | §5.4, §5.6.1, §5.6.4 (a 2,048-bit done-set over `falseId`, 256 B, no window; `falseId ≥ 2,048` refused `cap`), §5.11, §7.10, §7.11, I32, §12.1, §12.4 |
+| M-8 (with L-c) the leaver's hold and the 90-day route | Ruled and documented | §3.3 item 32: the self-slash and appeal route is the intended bound on the hold (about 90 days), with its conditions (an honest majority slashes; the minority that blocks `BondClear` also blocks `uphold`) and the prover share returned to the leaver |
+| L-a (M-7 residual) `BandDay` for yesterday needs the accumulator of the day before | Fixed | §5.7.1, §5.7.3: Exchange keeps three days |
+| L-b `uphold` keyed by node wallet; Gov refuses it without its `Slashed` | Fixed | §5.6.4, §5.9.3: `uphold` keyed by `slashId` and proposable from Bonds' `getSlash`; Bonds checks the slash |
+| L-c the 90-day route undocumented | Fixed | with M-8, §3.3 item 32 |
+| L-d `B` "bound and locked" before any lock is possible | Fixed | §5.14 step 3, §5.9.1, §5.6.3 item 3: in `Bootstrap` `B` reads "bound" |
+| L-e §11 `BondClear` row stale | Fixed | §11 |
+
+Accepted with no change: none.
 
 ---
 

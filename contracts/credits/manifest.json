@@ -25,9 +25,8 @@
     "CsUsdcExchange": {
       "outer": "src/exchange/Outer.java",
       "wave": 2,
-      "bounds": "pending:T11",
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
-      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Emit", "Book", "Band", "CsClaims", "Gate"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Emit", "Book", "Band", "CsClaims", "Pots", "Gate"],
       "forbid": ["Json", "Decisions"],
       "types": ["ExchangeCredit", "Payout", "BandDay", "ExchangeDebits"]
     }

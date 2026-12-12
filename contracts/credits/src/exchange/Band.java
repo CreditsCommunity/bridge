@@ -18,6 +18,7 @@
         static final int DAYS = 3, VOL = 8;
         /** One accumulator day: day, then per threshold cs, usdc, n and the last qualifying day as of its end. */
         static final int SLOT = 17;
+        static final long MAX_PRICE = 1_000_000_000_000L;
 
         long day = -1;
         long ref;
@@ -26,6 +27,8 @@
         /** DAYS slots, newest first; slot day -1 = never written. */
         final long[] acc = new long[DAYS * SLOT];
         long lastPrice;
+        /** Applied BandDay days: bit i set = day - i was applied (the genesis band is not). */
+        long applied;
         /** [day, cs, usdc] of every fill, VOL days, newest first. */
         final long[] vol = new long[VOL * 3];
 
@@ -47,6 +50,47 @@
             ref = Math.max(1L, Math.min(conservative, 1_000_000_000_000L));
             floor = (ref * 95 + 99) / 100;
             ceil = Math.max(ref * 120 / 100, ref + 1);
+        }
+
+        /**
+         * relay BandDay(d, r, f, c) at today (spec §5.7.3): `done` for a day not newer than the held one; `time`
+         * unless today or yesterday; `cap` outside the ratchet: with n = d - day, r within [held ref × (1 - down)^n
+         * floored day by day, at least 10^-6; held ref × (1 + up)^n, at most 10^6], ceil6(r × (1 - down)) ≤ f ≤ r
+         * and r + 10^-6 ≤ c ≤ floor6(r × (1 + up)); down and up in percent (BAND_DOWN_MAX, BAND_UP_MAX). Applies it.
+         */
+        void certify(long d, long today, long r, long f, long c, int down, int up) {
+            if (d <= day) {
+                throw Err.err("done", "band day");
+            }
+            if (d > today || d < today - 1) {
+                throw Err.err("time", "band day");
+            }
+            long n = d - day;
+            long lo = ref;
+            long hi = ref;
+            for (long i = 0; i < n && lo > 1; i++) {
+                lo = lo * (100 - down) / 100;
+            }
+            for (long i = 0; i < n && hi < MAX_PRICE; i++) {
+                hi = Math.min(MAX_PRICE, hi * (100 + up) / 100);
+            }
+            if (r < Math.max(1L, lo) || r > hi || f < (r * (100 - down) + 99) / 100 || f > r || c < r + 1
+                    || c > r * (100 + up) / 100) {
+                throw Err.err("cap", "band ratchet");
+            }
+            applied = n >= 64 ? 1L : applied << n | 1L;
+            day = d;
+            ref = r;
+            floor = f;
+            ceil = c;
+        }
+
+        /** getCertDone("BandDay", d) at today: applied, none (still possible) or stale. */
+        String done(long d, long today) {
+            if (d > day) {
+                return d >= today - 1 ? "none" : "stale";
+            }
+            return day - d < 64 && (applied >>> (day - d) & 1) != 0 ? "applied" : "stale";
         }
 
         /** {floor, ceil} of the held band (the asks' price range and the matching range). */

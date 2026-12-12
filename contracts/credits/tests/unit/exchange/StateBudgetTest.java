@@ -3,7 +3,8 @@
  * and a full genesis, 1,000 asks, 1,024 claims, 512 debit records, 256 applied credits, 4 epoch pots, the
  * band with three days of accumulators and eight days of display volume, four channel ends and two
  * snapshots. No decision table (revision 9.6). Task 10: the 512 debit records, the 256 applied credits with the
- * credit window (Done) and the 24 hourly buckets at their maxima. Task 11 extends it (payout parts, pending entries).
+ * credit window (Done) and the 24 hourly buckets at their maxima. Task 11: 4 open epochs with their parts and
+ * 256 pending payout entries.
  */
 final class StateBudgetTest {
 
@@ -60,9 +61,14 @@ final class StateBudgetTest {
         }
         java.util.Arrays.fill(x.win, Long.MAX_VALUE);
         x.winHour = Long.MAX_VALUE;
-        for (long e = 0; e < 4; e++) {
-            x.pots.put(Long.MAX_VALUE - e, Long.MAX_VALUE);
+        for (long e = 0; e < CsUsdcExchange.Pots.OPEN; e++) {
+            x.pots.ep.put(Long.MAX_VALUE / 128 - e, new long[] {Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, -1L, 0L});
+            byte[] b = new byte[CsUsdcExchange.Pots.MAX_ENTRIES * CsUsdcExchange.Pots.PE];
+            java.util.Arrays.fill(b, (byte) 0x7f);
+            x.pots.pend.put(Long.MAX_VALUE - e, b);                 // 4 parts × 64 entries = MAX_PENDING
         }
+        x.pots.closedBelow = Long.MAX_VALUE;
+        x.pots.rolled = Long.MAX_VALUE;
         long d = T0 / CsUsdcExchange.Band.DAY_MS;
         for (int k = 0; k < 8; k++) {
             x.band.addFill(d + k, Keys.key(5, 1), Keys.key(5, 2), 1_000_000_000L, 10_000_000_000L);
@@ -81,12 +87,14 @@ final class StateBudgetTest {
         CsUsdcExchange x = worstCase();
         Check.eq(CsUsdcExchange.Book.MAX_ASKS, x.book.count());
         Check.eq(CsUsdcExchange.CsClaims.MAX, x.claims.count());
+        Check.eq(CsUsdcExchange.Pots.MAX_PENDING, x.pots.pending());
         BudgetSupport.part("core (genesis, copy of 64)", x.core);
         BudgetSupport.part("asks (1,000)", x.book);
         BudgetSupport.part("claims (1,024)", x.claims);
         BudgetSupport.part("debits (512)", x.debits);
         BudgetSupport.part("applied credits (256), Done window, 24 hourly buckets", new Object[] {x.applied, x.credits,
                 x.win});
+        BudgetSupport.part("pots (4 open epochs, 256 pending payout entries)", x.pots);
         BudgetSupport.part("band (3 days, 8 display days)", x.band);
         BudgetSupport.part("channel ends (4) and snapshots", new Object[] {x.ends, x.snap});
         BudgetSupport.assertBudget("CsUsdcExchange", BudgetSupport.serializedSize(x), 500 * 1024);

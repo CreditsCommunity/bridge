@@ -52,7 +52,7 @@ final class XCreditsTest {
             Check.eq(0L, x.applied.get((long) id)[1]);
         }
         Check.eq(0L, x.claims.of(w(1)));
-        Check.eq(0, x.pots.size());
+        Check.eq(0, x.pots.ep.size());
         Check.eq("0.000000|200000.000000", x.window(T0 / H));
         // at the caps they spend
         x.credit(3, 1, w(1), CsUsdcExchange.CONVERSION_MAX_HARD, 0, T0);
@@ -91,7 +91,7 @@ final class XCreditsTest {
             x.book.add(w(10 + i / 20), 10_000_000L, 50_000L, T0);
         }
         x.credit(0, 2, CsUsdcExchange.ZERO, 1000 * U, 1, T0);
-        Check.eq(250_000_000L, (long) x.pots.get(0L));
+        Check.eq(250_000_000L, x.pots.ep.get(0L)[0]);
         long[][] d = debits(x, 0);
         Check.eq(3, d.length);
         Check.eq(10 * U, d[0][2]);

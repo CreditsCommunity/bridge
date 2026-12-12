@@ -905,5 +905,357 @@
       "acc": "0x0000000000000000000000000000000000000000000000000000000000000000",
       "wraps": false
     }
+  ],
+  "bandDays": [
+    {
+      "name": "vwap",
+      "held": [
+        20454,
+        50000
+      ],
+      "daySums": [
+        20455,
+        4000000000,
+        220000000
+      ],
+      "lastQualifying": 20454,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        55000,
+        52250,
+        66000
+      ]
+    },
+    {
+      "name": "idle, no decay yet",
+      "held": [
+        20454,
+        50000
+      ],
+      "daySums": [
+        20455,
+        0,
+        0
+      ],
+      "lastQualifying": 20452,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        50000,
+        47500,
+        60000
+      ]
+    },
+    {
+      "name": "decay one day",
+      "held": [
+        20454,
+        50000
+      ],
+      "daySums": [
+        20455,
+        0,
+        0
+      ],
+      "lastQualifying": 20451,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        47500,
+        45125,
+        57000
+      ]
+    },
+    {
+      "name": "decay after missing days",
+      "held": [
+        20452,
+        50000
+      ],
+      "daySums": [
+        20455,
+        0,
+        0
+      ],
+      "lastQualifying": 20446,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        42868,
+        40725,
+        51441
+      ]
+    },
+    {
+      "name": "no qualifying day ever",
+      "held": [
+        20453,
+        33333
+      ],
+      "daySums": [
+        20455,
+        0,
+        0
+      ],
+      "lastQualifying": -1,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        30082,
+        28578,
+        36098
+      ]
+    },
+    {
+      "name": "neutral while blocked",
+      "held": [
+        20454,
+        50000
+      ],
+      "daySums": [
+        20455,
+        4000000000,
+        220000000
+      ],
+      "lastQualifying": 20454,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": true,
+      "bandDay": [
+        20455,
+        50000,
+        47500,
+        60000
+      ]
+    },
+    {
+      "name": "risk-raising change under 7 days",
+      "held": [
+        20454,
+        50000
+      ],
+      "daySums": [
+        20455,
+        0,
+        0
+      ],
+      "lastQualifying": 20451,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.1",
+          "bandUp": "0.2",
+          "bandMinTrade": 10000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 1766793600000
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        47500,
+        45125,
+        57000
+      ]
+    },
+    {
+      "name": "risk-raising change after 7 days",
+      "held": [
+        20454,
+        50000
+      ],
+      "daySums": [
+        20455,
+        0,
+        0
+      ],
+      "lastQualifying": 20451,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.1",
+          "bandUp": "0.2",
+          "bandMinTrade": 10000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 1766707200000
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        45000,
+        40500,
+        54000
+      ]
+    },
+    {
+      "name": "at the price cap",
+      "held": [
+        20454,
+        1000000000000
+      ],
+      "daySums": [
+        20455,
+        1,
+        1000000000000
+      ],
+      "lastQualifying": 20454,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        1000000000000,
+        950000000000,
+        1200000000000
+      ]
+    },
+    {
+      "name": "at the price floor",
+      "held": [
+        20454,
+        1
+      ],
+      "daySums": [
+        20455,
+        0,
+        0
+      ],
+      "lastQualifying": 20445,
+      "params": {
+        "previous": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "current": {
+          "bandDown": "0.05",
+          "bandUp": "0.2",
+          "bandMinTrade": 100000000,
+          "bandIdleDays": 3
+        },
+        "executedAt": 0
+      },
+      "blocked": false,
+      "bandDay": [
+        20455,
+        1,
+        1,
+        2
+      ]
+    }
   ]
 }

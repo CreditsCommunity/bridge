@@ -12,8 +12,8 @@ import java.util.List;
 /**
  * CsUsdcExchange (spec §5.7; plan Tasks 9-11): the asks and their CS escrow, the held band with the
  * accumulator of qualifying fills, the credits from Token and the debit records back to it (the last 512, no
- * roots), the reward pots and CS claims. No Decision, no pause, no block; getters answer `|` text. Task 9
- * ports the book and wires every method; BandDay and Payout still throw `state: todo` (Task 11).
+ * roots), the band by BandDay certificate, the reward pots with their Payout parts, and CS claims. No Decision, no
+ * pause, no block; getters answer `|` text.
  */
 public class CsUsdcExchange extends SmartContract {
 
@@ -57,10 +57,8 @@ public class CsUsdcExchange extends SmartContract {
     long nextDebitId;
     /** Per applied credit of the window: creditId → {amount, spent, fromDebit, toDebit}. */
     final java.util.TreeMap<Long, long[]> applied = new java.util.TreeMap<>();
-    /** CS bought by the buyback per epoch (spec §5.7.4). */
-    final java.util.TreeMap<Long, Long> pots = new java.util.TreeMap<>();
-    /** The epoch the CS dust last joined the pot of. */
-    long dustEpoch;
+    /** CS bought by the buyback per epoch and their Payout parts (spec §5.7.4). */
+    final Pots pots = new Pots();
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
 
@@ -69,10 +67,6 @@ public class CsUsdcExchange extends SmartContract {
         for (int i = 0; i < ends.length; i++) {
             ends[i] = new Chan(CHANNELS[i]);
         }
-    }
-
-    static IllegalStateException todo() {
-        return Err.err("state", "todo");
     }
 
     private static byte[] bridge() {
@@ -88,33 +82,24 @@ public class CsUsdcExchange extends SmartContract {
 
     /**
      * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken),
-     * then at an epoch roll the CS dust joins the new epoch's pot (§5.7.3, I4); then the gate (§5.12).
+     * then at an epoch roll the epochs below the four open ones close into the new epoch's pot and the CS dust
+     * joins it (§5.7.3, §5.7.4, I4); then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
-            snap.take(now, new long[] {nextDebitId, book.escrow, claims.sum(), claims.dust, potSum(), band.ref,
+            snap.take(now, new long[] {nextDebitId, book.escrow, claims.sum(), claims.dust, pots.held(), band.ref,
                 core.copy == null ? -1 : core.copy.nonce}, ends);
         }
         long e = epoch(now);
-        if (linked() && e > dustEpoch && b.take()) {
-            if (claims.dust > 0) {
-                pots.put(e, pots.getOrDefault(e, 0L) + claims.dust);
-                claims.dust = 0;
-            }
-            dustEpoch = e;
+        if (linked() && e > pots.rolled && b.take()) {
+            pots.roll(e);
+            pots.add(e, claims.dust);
+            claims.dust = 0;
         }
         Gate.check(method, linked());
         return now;
-    }
-
-    private long potSum() {
-        long s = 0;
-        for (long v : pots.values()) {
-            s += v;
-        }
-        return s;
     }
 
     private long epoch(long now) {
@@ -150,7 +135,8 @@ public class CsUsdcExchange extends SmartContract {
 
     /**
      * relay(type, fields, payload, sigs) (§5.4): Genesis before Normal; then SignerSet (`sets` target end),
-     * ExchangeCredit (majority, window 256, `credits` target end), BandDay and Payout (Task 11).
+     * ExchangeCredit (majority, window 256, `credits` target end), BandDay (majority, the ratchet, no channel) and
+     * Payout (T, `pending` until its part is paid, `payouts` target end on first acceptance).
      */
     public String relay(String type, String fields, String payload, String sigs) {
         long now = begin(Gate.M_RELAY);
@@ -193,10 +179,18 @@ public class CsUsdcExchange extends SmartContract {
                 return "applied";
             case Cert.C_BAND_DAY:
                 Cert.need(mask, core.copy.majority());
-                throw todo();
+                band.certify(c.u64(0), now / Band.DAY_MS, c.u64(1), c.u64(2), c.u64(3), BAND_DOWN_MAX, BAND_UP_MAX);
+                return "applied";
             case Cert.C_PAYOUT:
                 Cert.need(mask, core.copy.t());
-                throw todo();
+                long ep = c.u64(0);
+                int part = (int) Math.min(c.u64(1), Pots.MAX_PARTS);
+                boolean first = !pots.received(ep, part);
+                String r = pots.payout(now, epoch(now), ep, part, c.payload, claims);
+                if (first) {
+                    ends[PAYOUTS].add(key, Cert.hashStruct(c));
+                }
+                return r;
             default:
                 throw Err.err("state", "type");
         }
@@ -281,10 +275,7 @@ public class CsUsdcExchange extends SmartContract {
             sums.get(j)[0] += f[3];
         }
         if (kind == 2) {
-            if (cs > 0) {
-                long e = epoch(now);
-                pots.put(e, pots.getOrDefault(e, 0L) + cs);
-            }
+            pots.add(epoch(now), cs);
         } else {
             if (!claims.credit(wallet, BigDecimal.valueOf(cs, 6), now, true)) {
                 throw Err.err("state", "claim");          // never: room was checked before the matching
@@ -405,17 +396,18 @@ public class CsUsdcExchange extends SmartContract {
                 + nextDebitId + "|" + band.day;
     }
 
-    /** asks|claims|debits|credits (applied kept)|pots, each n/bound. */
+    /** asks|claims|debits|credits (applied kept)|pots (open epochs)|pending payout entries, each n/bound. */
     @Getter
     public String getBounds() {
         return book.count() + "/" + Book.MAX_ASKS + "|" + claims.count() + "/" + CsClaims.MAX + "|" + debits.size() + "/"
-                + MAX_DEBITS + "|" + applied.size() + "/" + Done.WINDOW + "|" + pots.size() + "/4";
+                + MAX_DEBITS + "|" + applied.size() + "/" + Done.WINDOW + "|" + pots.ep.size() + "/" + Pots.OPEN + "|"
+                + pots.pending() + "/" + Pots.MAX_PENDING;
     }
 
     /** Exchange's CS: asksEscrow|claims|dust|pots (§10 I4). */
     @Getter
     public String getAccounts() {
-        return Amt.dec(book.escrow) + "|" + Amt.dec(claims.sum()) + "|" + Amt.dec(claims.dust) + "|" + Amt.dec(potSum());
+        return Amt.dec(book.escrow) + "|" + Amt.dec(claims.sum()) + "|" + Amt.dec(claims.dust) + "|" + Amt.dec(pots.held());
     }
 
     /** No parameters (no Decision): the hard caps MAX_CREDIT|SLICE_MAX|CONVERSION_MAX_HARD|BAND_DOWN_MAX|BAND_UP_MAX. */
@@ -450,7 +442,11 @@ public class CsUsdcExchange extends SmartContract {
         return Math.max(getBlockchainTimeMills(), core.lastTime);
     }
 
-    /** none | applied (Decision 7 keys); ExchangeCredit by its window (a channel target). */
+    /**
+     * By Decision 7 keys: none | applied; BandDay (day) also stale (a day at or below the held one never applied,
+     * or older than yesterday); Payout (epoch:part) also pending (an entry waits for a claim slot) and stale (a
+     * closed epoch).
+     */
     @Getter
     public String getCertDone(String type, String key) {
         long n = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
@@ -466,11 +462,14 @@ public class CsUsdcExchange extends SmartContract {
                 done = n >= 0 && credits.has(n);
                 break;
             case "BandDay":
-                done = n >= 0 && n <= band.day;
-                break;
+                return n < 0 ? "none" : band.done(n, today());
             case "Payout":
-                done = false;
-                break;
+                if (!key.matches("[0-9]{1,18}:[0-9]{1,2}")) {
+                    return "none";
+                }
+                int c = key.indexOf(':');
+                int part = Integer.parseInt(key.substring(c + 1));
+                return part >= Pots.MAX_PARTS ? "none" : pots.done(Long.parseLong(key.substring(0, c)), part);
             default:
                 throw Err.err("state", "type");
         }
@@ -558,10 +557,10 @@ public class CsUsdcExchange extends SmartContract {
         return window(getTime() / HOUR_MS);
     }
 
-    /** epoch|pot|paid|parts|closed (Task 11 adds the payouts). */
+    /** epoch|pot|paid|parts|closed. */
     @Getter
     public String getPot(long epoch) {
-        return epoch + "|" + Amt.dec(pots.getOrDefault(epoch, 0L)) + "|0|0|0";
+        return pots.text(epoch);
     }
 
     @Getter
@@ -2192,6 +2191,7 @@ public class CsUsdcExchange extends SmartContract {
         static final int DAYS = 3, VOL = 8;
         /** One accumulator day: day, then per threshold cs, usdc, n and the last qualifying day as of its end. */
         static final int SLOT = 17;
+        static final long MAX_PRICE = 1_000_000_000_000L;
 
         long day = -1;
         long ref;
@@ -2200,6 +2200,8 @@ public class CsUsdcExchange extends SmartContract {
         /** DAYS slots, newest first; slot day -1 = never written. */
         final long[] acc = new long[DAYS * SLOT];
         long lastPrice;
+        /** Applied BandDay days: bit i set = day - i was applied (the genesis band is not). */
+        long applied;
         /** [day, cs, usdc] of every fill, VOL days, newest first. */
         final long[] vol = new long[VOL * 3];
 
@@ -2221,6 +2223,47 @@ public class CsUsdcExchange extends SmartContract {
             ref = Math.max(1L, Math.min(conservative, 1_000_000_000_000L));
             floor = (ref * 95 + 99) / 100;
             ceil = Math.max(ref * 120 / 100, ref + 1);
+        }
+
+        /**
+         * relay BandDay(d, r, f, c) at today (spec §5.7.3): `done` for a day not newer than the held one; `time`
+         * unless today or yesterday; `cap` outside the ratchet: with n = d - day, r within [held ref × (1 - down)^n
+         * floored day by day, at least 10^-6; held ref × (1 + up)^n, at most 10^6], ceil6(r × (1 - down)) ≤ f ≤ r
+         * and r + 10^-6 ≤ c ≤ floor6(r × (1 + up)); down and up in percent (BAND_DOWN_MAX, BAND_UP_MAX). Applies it.
+         */
+        void certify(long d, long today, long r, long f, long c, int down, int up) {
+            if (d <= day) {
+                throw Err.err("done", "band day");
+            }
+            if (d > today || d < today - 1) {
+                throw Err.err("time", "band day");
+            }
+            long n = d - day;
+            long lo = ref;
+            long hi = ref;
+            for (long i = 0; i < n && lo > 1; i++) {
+                lo = lo * (100 - down) / 100;
+            }
+            for (long i = 0; i < n && hi < MAX_PRICE; i++) {
+                hi = Math.min(MAX_PRICE, hi * (100 + up) / 100);
+            }
+            if (r < Math.max(1L, lo) || r > hi || f < (r * (100 - down) + 99) / 100 || f > r || c < r + 1
+                    || c > r * (100 + up) / 100) {
+                throw Err.err("cap", "band ratchet");
+            }
+            applied = n >= 64 ? 1L : applied << n | 1L;
+            day = d;
+            ref = r;
+            floor = f;
+            ceil = c;
+        }
+
+        /** getCertDone("BandDay", d) at today: applied, none (still possible) or stale. */
+        String done(long d, long today) {
+            if (d > day) {
+                return d >= today - 1 ? "none" : "stale";
+            }
+            return day - d < 64 && (applied >>> (day - d) & 1) != 0 ? "applied" : "stale";
         }
 
         /** {floor, ceil} of the held band (the asks' price range and the matching range). */
@@ -2458,6 +2501,202 @@ public class CsUsdcExchange extends SmartContract {
                         .append(Amt.dec(Recs.getLong(claims, o + 32))).append('|').append(Recs.getLong(claims, o + 40));
             }
             return b.toString();
+        }
+    }
+
+//! module: Pots
+//! requires: Amt Enc Err Recs CsClaims
+    /**
+     * The reward pots and their payouts (spec §5.7.4; plan Task 11). The slices bought in an epoch, and the CS dust
+     * at each roll, form that epoch's pot. Tally's split arrives as Payout parts (epoch, part < MAX_PARTS) of at most
+     * MAX_ENTRIES `wallet:ppb` entries, sorted by key; each wallet's claim gets floor6(pot × ppb / 10^9). An entry no
+     * claim slot takes stays pending in its part (at most MAX_PENDING entries in all) and is retried by later relays
+     * of the same part; a part is never redistributed. Σ ppb of an epoch ≤ 10^9 (`cap`), so its credits never exceed
+     * its pot (M10, I28).
+     *
+     * Closing (OPEN = 4 open epochs, the current one included): an epoch whose parts reach 10^9 with nothing pending
+     * is closed at once and its rounding joins the current pot; at the roll to epoch e every epoch below e - 3 is
+     * closed and what it has not credited (its whole pot if its payout never started, else its rounding and any
+     * pending entry) joins pot e. A Payout of a closed epoch answers `done`: nothing is paid twice. Records are kept
+     * for the open epochs only. Units of 10^-6 CS.
+     */
+    static final class Pots implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int OPEN = 4, MAX_PARTS = 64, MAX_ENTRIES = 64, MAX_PENDING = 256, PE = 40;
+        static final long PPB = 1_000_000_000L;
+        /** Per open epoch: {pot, paid, Σ ppb, parts accepted (bit per part), closed}. */
+        final java.util.TreeMap<Long, long[]> ep = new java.util.TreeMap<>();
+        /** Pending entries per part (key epoch × MAX_PARTS + part): wallet32 ‖ units each. */
+        final java.util.TreeMap<Long, byte[]> pend = new java.util.TreeMap<>();
+        /** Every epoch below is closed. */
+        long closedBelow;
+        /** The epoch of the last roll. */
+        long rolled;
+
+        private long[] at(long e) {
+            long[] r = ep.get(e);
+            if (r == null) {
+                r = new long[5];
+                ep.put(e, r);
+            }
+            return r;
+        }
+
+        /** Adds cs to the pot of epoch e (nothing for 0). */
+        void add(long e, long cs) {
+            if (cs > 0) {
+                at(e)[0] += cs;
+            }
+        }
+
+        /** The CS the pots hold (§10 I4): of every open epoch, its pot less what it credited. */
+        long held() {
+            long s = 0;
+            for (long[] r : ep.values()) {
+                s += r[4] == 0 ? r[0] - r[1] : 0;
+            }
+            return s;
+        }
+
+        int pending() {
+            int n = 0;
+            for (byte[] b : pend.values()) {
+                n += b.length / PE;
+            }
+            return n;
+        }
+
+        /** Closes epoch k: what it did not credit joins pot e; its pending entries are dropped. */
+        private void close(long k, long e) {
+            long[] r = ep.get(k);
+            if (r != null && r[4] == 0) {
+                r[4] = 1;
+                long rest = r[0] - r[1];
+                pend.subMap(k * MAX_PARTS, (k + 1) * MAX_PARTS).clear();
+                add(e, rest);
+            }
+        }
+
+        /** The roll to epoch e (one lazy update): the epochs below e - 3 close, their rest joins pot e. */
+        void roll(long e) {
+            rolled = e;
+            long lo = e - (OPEN - 1);
+            while (!ep.isEmpty() && ep.firstKey() < lo) {
+                long k = ep.firstKey();
+                close(k, e);
+                ep.remove(k);
+            }
+            closedBelow = Math.max(closedBelow, lo);
+        }
+
+        boolean closed(long epoch) {
+            long[] r = ep.get(epoch);
+            return epoch < closedBelow || r != null && r[4] != 0;
+        }
+
+        /** True when part (epoch, part) was accepted (first receipt). */
+        boolean received(long epoch, int part) {
+            long[] r = ep.get(epoch);
+            return r != null && (r[3] >>> part & 1) != 0;
+        }
+
+        /**
+         * relay Payout (epoch, part, payload) at now in epoch cur: `time` for an epoch not yet ended, `limit` for a
+         * part ≥ MAX_PARTS, more than MAX_ENTRIES entries or no room for them pending, `done` for a closed epoch or a
+         * part with nothing left to pay, `mismatch` for a payload that is not canonical, `cap` above 10^9 in the
+         * epoch. Returns "pending" while an entry of the part waits for a claim slot, else "applied".
+         */
+        String payout(long now, long cur, long epoch, int part, String payload, CsClaims claims) {
+            if (epoch >= cur) {
+                throw Err.err("time", "epoch not ended");
+            }
+            if (part < 0 || part >= MAX_PARTS) {
+                throw Err.err("limit", "part");
+            }
+            if (closed(epoch)) {
+                throw Err.err("done", "epoch closed");
+            }
+            long key = epoch * MAX_PARTS + part;
+            long[] r = at(epoch);
+            if (received(epoch, part)) {
+                if (!pend.containsKey(key)) {
+                    throw Err.err("done", "part paid");
+                }
+                byte[] b = pend.remove(key);
+                for (int o = 0; o < b.length; o += PE) {
+                    pay(r, key, Recs.slice(b, o, 32), Recs.getLong(b, o + 32), now, claims);
+                }
+            } else {
+                String[] es = payload.split(",", -1);
+                if (es.length > MAX_ENTRIES) {
+                    throw Err.err("limit", "entries");
+                }
+                if (pending() + es.length > MAX_PENDING) {
+                    throw Err.err("limit", "pending");
+                }
+                byte[][] w = new byte[es.length][];
+                long[] ppb = new long[es.length];
+                long sum = 0;
+                for (int i = 0; i < es.length; i++) {
+                    int c = es[i].indexOf(':');
+                    w[i] = c < 0 ? null : Enc.keyOrNull(es[i].substring(0, c));
+                    String p = c < 0 ? "" : es[i].substring(c + 1);
+                    if (w[i] == null || !p.matches("[1-9][0-9]{0,9}")
+                            || i > 0 && Recs.cmp(w[i], 0, w[i - 1], 32) <= 0) {
+                        throw Err.err("mismatch", "payout entry");
+                    }
+                    ppb[i] = Long.parseLong(p);
+                    sum += ppb[i];
+                }
+                if (r[2] + sum > PPB) {
+                    throw Err.err("cap", "parts above 10^9");
+                }
+                r[2] += sum;
+                r[3] |= 1L << part;
+                for (int i = 0; i < es.length; i++) {
+                    pay(r, key, w[i], java.math.BigInteger.valueOf(r[0]).multiply(java.math.BigInteger.valueOf(ppb[i]))
+                            .divide(java.math.BigInteger.valueOf(PPB)).longValue(), now, claims);
+                }
+            }
+            if (r[2] == PPB && pend.subMap(epoch * MAX_PARTS, (epoch + 1) * MAX_PARTS).isEmpty()) {
+                close(epoch, cur);
+            }
+            return pend.containsKey(key) ? "pending" : "applied";
+        }
+
+        /** Credits u to wallet's claim, or keeps it pending in part key. */
+        private void pay(long[] r, long key, byte[] wallet, long u, long now, CsClaims claims) {
+            if (u <= 0) {
+                return;
+            }
+            if (claims.credit(wallet, java.math.BigDecimal.valueOf(u, 6), now, true)) {
+                r[1] += u;
+                return;
+            }
+            byte[] e = new byte[PE];
+            System.arraycopy(wallet, 0, e, 0, 32);
+            Recs.putLong(e, 32, u);
+            byte[] b = pend.get(key);
+            pend.put(key, b == null ? e : Recs.insert(b, PE, b.length / PE, e));
+        }
+
+        /** getCertDone("Payout", "epoch:part"): stale (closed), pending, applied or none. */
+        String done(long epoch, int part) {
+            if (closed(epoch)) {
+                return "stale";
+            }
+            if (!received(epoch, part)) {
+                return "none";
+            }
+            return pend.containsKey(epoch * MAX_PARTS + part) ? "pending" : "applied";
+        }
+
+        /** getPot: epoch|pot|paid|parts|closed. */
+        String text(long epoch) {
+            long[] r = ep.get(epoch);
+            r = r == null ? new long[5] : r;
+            return epoch + "|" + Amt.dec(r[0]) + "|" + Amt.dec(r[1]) + "|" + Long.bitCount(r[3]) + "|"
+                    + (closed(epoch) ? 1 : 0);
         }
     }
 

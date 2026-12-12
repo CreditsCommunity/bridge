@@ -141,6 +141,41 @@ def channel_vectors():
     return out
 
 
+def band_day_vectors():
+    """The relayers' BandDay (spec §5.7.3, certs.band_day, plan Task 11): inputs and the certified values."""
+    base = {"bandDown": "0.05", "bandUp": "0.2", "bandMinTrade": 100_000_000, "bandIdleDays": 3}
+    wider = dict(base, bandDown="0.1", bandMinTrade=10_000_000)
+    day = 20_455
+    t0 = day * 86_400_000
+    cases = [
+        ("vwap", (day - 1, 50_000), (day, 4_000_000_000, 220_000_000), day - 1, base, base, 0, False),
+        ("idle, no decay yet", (day - 1, 50_000), (day, 0, 0), day - 3, base, base, 0, False),
+        ("decay one day", (day - 1, 50_000), (day, 0, 0), day - 4, base, base, 0, False),
+        ("decay after missing days", (day - 3, 50_000), (day, 0, 0), day - 9, base, base, 0, False),
+        ("no qualifying day ever", (day - 2, 33_333), (day, 0, 0), -1, base, base, 0, False),
+        ("neutral while blocked", (day - 1, 50_000), (day, 4_000_000_000, 220_000_000), day - 1, base, base, 0, True),
+        ("risk-raising change under 7 days", (day - 1, 50_000), (day, 0, 0), day - 4, base, wider,
+         t0 - 6 * 86_400_000, False),
+        ("risk-raising change after 7 days", (day - 1, 50_000), (day, 0, 0), day - 4, base, wider,
+         t0 - 7 * 86_400_000, False),
+        ("at the price cap", (day - 1, 10 ** 12), (day, 1, 10 ** 12), day - 1, base, base, 0, False),
+        ("at the price floor", (day - 1, 1), (day, 0, 0), day - 10, base, base, 0, False),
+    ]
+    out = []
+    for name, held, sums, lq, prev, cur, at, blocked in cases:
+        params = {"previous": {k: _param(v) for k, v in prev.items()}, "current": {k: _param(v) for k, v in cur.items()},
+                  "executedAt": at}
+        out.append({"name": name, "held": list(held), "daySums": list(sums), "lastQualifying": lq,
+                    "params": {"previous": prev, "current": cur, "executedAt": at}, "blocked": blocked,
+                    "bandDay": certs.band_day(held, sums, lq, params, blocked)})
+    return out
+
+
+def _param(v):
+    from decimal import Decimal
+    return Decimal(v) if isinstance(v, str) else v
+
+
 def cert_vectors():
     with open(os.path.join(REPO, "testvectors", "eip712.json")) as f:
         keys = json.load(f)["keys"]
@@ -153,7 +188,8 @@ def cert_vectors():
                        "separator": "0x" + certs.separator(certs.cert_domain(CHAIN_ID)).hex()},
             "keys": [{"name": k["name"], "privateKey": k["privateKey"], "address": k["address"]} for k in keys],
             "vectors": vectors,
-            "channels": channel_vectors()}
+            "channels": channel_vectors(),
+            "bandDays": band_day_vectors()}
 
 
 def main(argv):

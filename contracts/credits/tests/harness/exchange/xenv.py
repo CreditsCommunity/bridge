@@ -79,8 +79,10 @@ def emitted_cs(r):
 
 def audit(x):
     """Counts the CS x's contract receives (asks placed by x.ask) and emits (every successful call), for I4
-    (spec §10, §5.7.3): CS received − CS emitted = asks escrow + claims + dust + pots. x.i4() asserts it."""
-    seen = {"in": Decimal(0), "out": Decimal(0)}
+    (spec §10, §5.7.3): CS received − CS emitted = asks escrow + claims + dust + pots. x.i4() asserts it, and that
+    getAccounts' escrow is the Σ remaining of the open asks (each ask placed, read with getAsk) and its claims the
+    Σ of getClaims, paged by 100."""
+    seen = {"in": Decimal(0), "out": Decimal(0), "asks": []}
     call, ask = x.c.call, x.ask
 
     def counted_call(who, method, *args):
@@ -92,10 +94,22 @@ def audit(x):
     def counted_ask(who, cs, price):
         ret = ask(who, cs, price)
         seen["in"] += Decimal(str(cs))
+        seen["asks"].append(int(ret.split(" ")[1]))
         return ret
 
     def i4():
-        held = sum(Decimal(v) for v in x.c.get("getAccounts").split("|"))
+        escrow, claims, dust, pots = (Decimal(v) for v in x.c.get("getAccounts").split("|"))
+        open_asks = [x.c.get("getAsk", cm.L(i)) for i in seen["asks"]]
+        assert escrow == sum((Decimal(a.split("|")[3]) for a in open_asks if a), Decimal(0)), "escrow != Σ asks"
+        total, start = Decimal(0), 0
+        while True:
+            page = x.c.gett("getClaims", cm.I(start), cm.I(100))
+            total += sum((Decimal(line.split("|")[1]) for line in page), Decimal(0))
+            if len(page) < 100:
+                break
+            start += 100
+        assert claims == total, f"claims {claims} != Σ getClaims {total}"
+        held = escrow + claims + dust + pots
         assert seen["in"] - seen["out"] == held, f"I4: received {seen['in']} - emitted {seen['out']} != held {held}"
         return held
 

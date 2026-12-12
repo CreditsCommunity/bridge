@@ -247,6 +247,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcExchange` (unpruned text, for comparison) | 9 fix 1 | 71,854 | 24 | 73,732 (73,810 / 73,732) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 9 fix 1 | **66,147** | 22 | **67,955** (68,033 / 67,955) |
 | **`CsUsdcExchange`** (pruned, the deployable `gen/`) | 10 | **66,321** | 22 | **68,129** (68,207 / 68,129) |
+| **`CsUsdcExchange`** (pruned, the deployable `gen/`; complete) | 11 | **73,262** | 23 | **75,104** (75,182 / 75,104) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -268,6 +269,15 @@ its debits from 0; Token (Task 17) numbers its credits from 0 and its strict `Ex
 `buybackFund`): the fund's csUSDC goes back to the fund, never to a wallet; buys and conversions record kinds 0 and 1
 only. `getCreditWindow` answers at the current hour (buckets rolled out are not counted, without a call); a slice that
 buys nothing adds no pot entry.
+Task 11 (+6,941 B; **Exchange complete**, 81.4 % of the target, 74.8 % of the gate): `relay BandDay` (majority; a day
+newer than the held one, today or yesterday; the compounding ratchet of `BAND_DOWN_MAX`/`BAND_UP_MAX`, `cap`; no
+channel; `getCertDone` answers `stale` for a day at or below the held one that was never applied, or older than
+yesterday) and the module `Pots` (§5.7.4): `relay Payout` at `T` credits `floor6(pot × ppb / 10^9)`, at most 64
+entries and 64 parts per epoch, Σ ppb ≤ 10^9 (`cap`), an entry without a claim slot pending in its part (at most 256 in
+all) and retried by the same part (`pending` until paid), four open epochs (an epoch below the current − 3 closes at the
+roll, its uncredited rest joining the current pot; an epoch whose parts reach 10^9 with nothing pending closes at once,
+its rounding joining the current pot), `payouts` target end on first acceptance. The relayers' `BandDay` is
+`harness/certs.band_day`, the pure function of §5.7.3, with ten vectors in `testvectors/certs.json` (`bandDays`).
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -409,6 +419,13 @@ no positive `state_target`, or measures a state at the bounds above `state_targe
 misses a structure); `bounds_matrix.py` fails when a non-test contract of `manifest.json` has no builder. `tests/test_perf_bounds.py` tests the framework and
 `tools/bounds_matrix.py` without an executor.
 
+**Exchange at its bounds** (`tests/bounds/exchange.py`, Task 11): a copy of 64 (a genesis of 16 founders, since a set 0
+of 64 members does not fit the 4,096 B `Genesis` payload, then `SignerSet` 1), 1,024 claims, a full book of 1,000 asks,
+512 debit records, 256 applied credits, four open epochs and 256 pending payout entries. Timed: a credit filling 50
+asks at 0.000001, a slice of 25 fills, a credit with 64 signatures, `Payout` of 64 wallets with 64 signatures and its
+retry, `BandDay` with 33 and 64 signatures, `SignerSet` with 43 and 64 signatures, `deliverCs`, `claimCs`, an ask
+evicting the worst of the full book, `cancelAsk`, a credit for a wallet with no claim slot, and every getter.
+
 **State budget.** Every contract's `tests/unit/<contract>/StateBudgetTest.java` builds its whole state with
 every bounded structure at its bound and calls `BudgetSupport.assertBudget(contract, serializedSize(state),
 target)` (`tests/unit/common/BudgetSupport.java`, S5): it fails above the gate 1,638,400 B and above the
@@ -439,7 +456,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `unit` | `unit.sh` per group (matrix; `lib`, `exchange`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10) |
+| `harness` | Per group (matrix; `lib`, `exchange`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

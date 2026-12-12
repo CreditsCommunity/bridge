@@ -147,6 +147,47 @@ def test_check_channel():
         certs.check_channel(broken, "statuses", "target", RECS[:4], resend=broken.resend, superseded=RECS[4:])
 
 
+# ---- the relayers' BandDay (spec §5.7.3; plan Task 11) -----------------------------------------------
+def _band_params(prev, cur=None, at=0):
+    from decimal import Decimal
+    conv = lambda d: {k: Decimal(v) if isinstance(v, str) else v for k, v in d.items()}
+    return {"previous": conv(prev), "current": conv(cur or prev), "executedAt": at}
+
+
+BASE = {"bandDown": "0.05", "bandUp": "0.2", "bandMinTrade": 100_000_000, "bandIdleDays": 3}
+
+
+def test_band_day_reference_hand_computed():
+    d = 20_455
+    p = _band_params(BASE)
+    assert certs.band_day((d - 1, 50_000), (d, 4_000_000_000, 220_000_000), d - 1, p, False) == [d, 55_000, 52_250, 66_000]
+    assert certs.band_day((d - 1, 50_000), (d, 0, 0), d - 3, p, False) == [d, 50_000, 47_500, 60_000]     # idle 2 days
+    assert certs.band_day((d - 1, 50_000), (d, 0, 0), d - 4, p, False)[1] == 47_500                      # decays
+    # two withheld days: decay continues from the held band, day by day, floored (50,000 → 47,500 → 45,125 → 42,868)
+    assert certs.band_day((d - 3, 50_000), (d, 0, 0), d - 9, p, False)[1] == 42_868
+    assert certs.band_day((d - 1, 50_000), (d, 4_000_000_000, 220_000_000), d - 1, p, True)[1] == 50_000  # neutral
+    assert certs.band_day((d - 1, 1), (d, 0, 0), d - 10, p, False) == [d, 1, 1, 2]
+    assert certs.band_day((d - 1, 10 ** 12), (d, 1, 10 ** 12), d - 1, p, False)[1] == 10 ** 12
+    wider = dict(BASE, bandDown="0.1", bandMinTrade=10_000_000)
+    t0 = d * 86_400_000
+    assert certs.band_day((d - 1, 50_000), (d, 0, 0), d - 4, _band_params(BASE, wider, t0 - 6 * 86_400_000),
+                          False)[1] == 47_500                     # risk-raising: not yet
+    assert certs.band_day((d - 1, 50_000), (d, 0, 0), d - 4, _band_params(BASE, wider, t0 - 7 * 86_400_000),
+                          False)[1] == 45_000
+    narrower = dict(BASE, bandDown="0.02")
+    assert certs.band_day((d - 1, 50_000), (d, 0, 0), d - 4, _band_params(BASE, narrower, t0), False)[1] == 49_000
+
+
+def test_band_day_vectors_match_reference():
+    import json
+    import pathlib
+    data = json.loads((pathlib.Path(__file__).resolve().parents[3] / "testvectors" / "certs.json").read_text())
+    assert len(data["bandDays"]) == 10
+    for v in data["bandDays"]:
+        p = _band_params(v["params"]["previous"], v["params"]["current"], v["params"]["executedAt"])
+        assert certs.band_day(tuple(v["held"]), tuple(v["daySums"]), v["lastQualifying"], p, v["blocked"]) == v["bandDay"]
+
+
 # ---- matrix plumbing (S12, N8) ---------------------------------------------------------------------
 def test_matrix_declared_checks_only():
     assert [f.__name__ for f in checks.CHECKS] == checks.CHECK_NAMES == [

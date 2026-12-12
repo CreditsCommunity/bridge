@@ -364,6 +364,58 @@ def debit_leaf(debit_id: int, credit_id: int, kind: int, wallet: bytes, units: i
     return keccak(pad32(debit_id) + pad32(credit_id) + pad32(kind) + _b32(wallet) + pad32(units))
 
 
+# ---- the relayers' BandDay (spec §5.7.3, revision 9.7 review M-7) -----------------------------------------
+BAND_THRESHOLDS = (10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000)   # bandMinTrade's four values (units)
+MAX_PRICE = 10 ** 12                                                        # 10^6 csUSDC per CS in 10^-6 units
+WEEK_MS = 7 * 86_400_000
+RISK_UP = ("bandDown", "bandUp")            # a larger value raises the risk
+RISK_DOWN = ("bandMinTrade", "bandIdleDays")  # a smaller value raises the risk
+
+
+def band_params(params_at_t0, t0):
+    """Gov's band parameters as they count at T0 = 00:00 UTC of the day: params_at_t0 is {"previous": {...},
+    "current": {...}, "executedAt": ms}; the current values count if executed by T0, a risk-raising one (a larger
+    bandDown or bandUp, a smaller bandMinTrade or bandIdleDays) only if executed by T0 − 7 days."""
+    prev, cur, at = params_at_t0["previous"], params_at_t0["current"], params_at_t0["executedAt"]
+    out = {}
+    for k in RISK_UP + RISK_DOWN:
+        raises = cur[k] > prev[k] if k in RISK_UP else cur[k] < prev[k]
+        out[k] = cur[k] if at <= (t0 - WEEK_MS if raises else t0) else prev[k]
+    assert out["bandMinTrade"] in BAND_THRESHOLDS
+    return out
+
+
+def band_day(held, day_sums, last_qualifying, params_at_t0, blocked_at_t0):
+    """The relayers' BandDay for a day, a pure function of on-chain values (§5.7.3): returns [day, ref, floor,
+    ceil] in 10^-6 units, the values of the certificate after bridge.
+
+    held: (day h, ref) of Exchange's held band; day_sums: (day, Σ CS, Σ csUSDC) where day is the certified day
+    and the sums are getBandDay(day − 1) at the threshold equal to bandMinTrade; last_qualifying: Exchange's last
+    qualifying day at that threshold (−1: none); params_at_t0: see band_params (bandDown, bandUp as Fractions or
+    Decimals of 1, e.g. Decimal("0.05")); blocked_at_t0: Gov's block flag set by T0 (a neutral day: the held ref).
+    """
+    from fractions import Fraction
+    h, held_ref = held
+    day, cs, usdc = day_sums
+    assert day > h
+    p = band_params(params_at_t0, day * 86_400_000)
+    down, up = Fraction(str(p["bandDown"])), Fraction(str(p["bandUp"]))
+    if blocked_at_t0:
+        ref = held_ref
+    elif cs > 0:
+        ref = usdc * 10 ** 6 // cs                                    # floor6(Σ csUSDC / Σ CS)
+    else:
+        decay = min(day - h, max(0, (day - 1) - last_qualifying - p["bandIdleDays"] + 1))
+        ref = held_ref
+        for _ in range(decay):                                        # each day's factor applied and floored
+            ref = int(ref * (1 - down))
+        ref = max(1, ref)
+    ref = min(ref, MAX_PRICE)
+    floor = -(-ref * (1 - down).numerator // (1 - down).denominator)  # ceil6(ref × (1 − down))
+    ceil = max(int(ref * (1 + up)), ref + 1)                          # floor6(ref × (1 + up))
+    return [day, ref, floor, ceil]
+
+
 # ---- channel checksums (Decision 18) ----------------------------------------------------------------
 def acc_term(channel: str, key_text: str, record_hash: bytes) -> int:
     return int.from_bytes(keccak(keccak(channel.encode()) + keccak(key_text.encode()) + _b32(record_hash)), "big")

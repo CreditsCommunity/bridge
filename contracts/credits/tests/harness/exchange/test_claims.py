@@ -88,7 +88,7 @@ def test_dust_joins_next_pot(deploy, clock):
     x.ask(S1, "10", "0.05")                                       # any call rolls
     assert x.c.get("getEpoch") == 1
     assert x.c.get("getAccounts").endswith("|0.000000|0.000500")
-    assert x.c.get("getPot", cm.L(1)) == "1|0.000500|0|0|0"
+    assert x.c.get("getPot", cm.L(1)) == "1|0.000500|0.000000|0|0"
 
 
 def test_claims_credited_at_scale_6(deploy, clock):

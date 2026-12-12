@@ -123,7 +123,7 @@ def test_kind2_slice_no_fee_25_fills_to_pot(deploy, clock):
     for i in range(10):
         x.ask(S2, "10", "0.05")
     assert x.credit(0, 2, ZERO, 1000 * U, 1) == "applied"          # a price on a slice is ignored
-    assert x.c.get("getPot", cm.L(0)) == "0|250.000000|0|0|0"
+    assert x.c.get("getPot", cm.L(0)) == "0|250.000000|0.000000|0|0"
     assert x.claimable(ZERO) == 0 and x.c.get("getClaims", cm.I(0), cm.I(10)) == ""
     assert debits_of(x, 0) == [(1, cm.b58(S1), Decimal("10")), (1, cm.b58(S2), Decimal("2.5")),
                                (2, cm.b58(ZERO), Decimal("987.5"))]
@@ -182,8 +182,8 @@ def test_slice_rest_returns_to_the_fund(deploy, clock):
     x.ask(S1, "100", "0.05")
     x.credit(2, 2, ZERO, 1000 * U + 1)                              # above SLICE_MAX: buys nothing
     assert debits_of(x, 2) == [(2, cm.b58(ZERO), Decimal("1000.000001"))]
-    assert x.c.get("getPot", cm.L(0)) == "0|0.000000|0|0|0"
-    assert x.c.get("getBounds").endswith("|0/4"), "a slice that bought nothing adds no pot entry"
+    assert x.c.get("getPot", cm.L(0)) == "0|0.000000|0.000000|0|0"
+    assert x.c.get("getBounds").split("|")[4] == "0/4", "a slice that bought nothing adds no pot entry"
     x.i4()
 
 
@@ -215,7 +215,7 @@ def test_per_credit_caps_buy_nothing(deploy, clock):
     x.credit(2, 0, BUYER, 200_000 * U)
     assert x.claimable(BUYER) == Decimal("4000000")
     x.credit(3, 2, ZERO, 1000 * U)
-    assert x.c.get("getPot", cm.L(0)) == "0|20000.000000|0|0|0"
+    assert x.c.get("getPot", cm.L(0)) == "0|20000.000000|0.000000|0|0"
     assert debits_of(x, 3) == [(1, cm.b58(S1), Decimal("1000"))]
     x.i4()
 
@@ -286,7 +286,7 @@ def test_no_claim_slot_buys_nothing(deploy, clock):
     assert debits_of(x, 1025) == [(0, cm.b58(BUYER), Decimal("1"))]
     assert x.claimable(BUYER) == 0 and x.c.get("getClaims", cm.I(0), cm.I(100)) == before
     x.credit(1026, 2, ZERO, U)
-    assert x.c.get("getPot", cm.L(0)) == "0|20.000000|0|0|0"
+    assert x.c.get("getPot", cm.L(0)) == "0|20.000000|0.000000|0|0"
     # a wallet with a claim still buys
     x.credit(1027, 0, cm.key("x-claim-5"), U)
     assert x.claimable(cm.key("x-claim-5")) == Decimal("20.002")

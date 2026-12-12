@@ -11,8 +11,8 @@ import java.util.List;
 /**
  * CsUsdcExchange (spec §5.7; plan Tasks 9-11): the asks and their CS escrow, the held band with the
  * accumulator of qualifying fills, the credits from Token and the debit records back to it (the last 512, no
- * roots), the reward pots and CS claims. No Decision, no pause, no block; getters answer `|` text. Task 9
- * ports the book and wires every method; BandDay and Payout still throw `state: todo` (Task 11).
+ * roots), the band by BandDay certificate, the reward pots with their Payout parts, and CS claims. No Decision, no
+ * pause, no block; getters answer `|` text.
  */
 public class CsUsdcExchange extends SmartContract {
 
@@ -56,10 +56,8 @@ public class CsUsdcExchange extends SmartContract {
     long nextDebitId;
     /** Per applied credit of the window: creditId → {amount, spent, fromDebit, toDebit}. */
     final java.util.TreeMap<Long, long[]> applied = new java.util.TreeMap<>();
-    /** CS bought by the buyback per epoch (spec §5.7.4). */
-    final java.util.TreeMap<Long, Long> pots = new java.util.TreeMap<>();
-    /** The epoch the CS dust last joined the pot of. */
-    long dustEpoch;
+    /** CS bought by the buyback per epoch and their Payout parts (spec §5.7.4). */
+    final Pots pots = new Pots();
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
 
@@ -68,10 +66,6 @@ public class CsUsdcExchange extends SmartContract {
         for (int i = 0; i < ends.length; i++) {
             ends[i] = new Chan(CHANNELS[i]);
         }
-    }
-
-    static IllegalStateException todo() {
-        return Err.err("state", "todo");
     }
 
     private static byte[] bridge() {
@@ -87,33 +81,24 @@ public class CsUsdcExchange extends SmartContract {
 
     /**
      * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken),
-     * then at an epoch roll the CS dust joins the new epoch's pot (§5.7.3, I4); then the gate (§5.12).
+     * then at an epoch roll the epochs below the four open ones close into the new epoch's pot and the CS dust
+     * joins it (§5.7.3, §5.7.4, I4); then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
-            snap.take(now, new long[] {nextDebitId, book.escrow, claims.sum(), claims.dust, potSum(), band.ref,
+            snap.take(now, new long[] {nextDebitId, book.escrow, claims.sum(), claims.dust, pots.held(), band.ref,
                 core.copy == null ? -1 : core.copy.nonce}, ends);
         }
         long e = epoch(now);
-        if (linked() && e > dustEpoch && b.take()) {
-            if (claims.dust > 0) {
-                pots.put(e, pots.getOrDefault(e, 0L) + claims.dust);
-                claims.dust = 0;
-            }
-            dustEpoch = e;
+        if (linked() && e > pots.rolled && b.take()) {
+            pots.roll(e);
+            pots.add(e, claims.dust);
+            claims.dust = 0;
         }
         Gate.check(method, linked());
         return now;
-    }
-
-    private long potSum() {
-        long s = 0;
-        for (long v : pots.values()) {
-            s += v;
-        }
-        return s;
     }
 
     private long epoch(long now) {
@@ -149,7 +134,8 @@ public class CsUsdcExchange extends SmartContract {
 
     /**
      * relay(type, fields, payload, sigs) (§5.4): Genesis before Normal; then SignerSet (`sets` target end),
-     * ExchangeCredit (majority, window 256, `credits` target end), BandDay and Payout (Task 11).
+     * ExchangeCredit (majority, window 256, `credits` target end), BandDay (majority, the ratchet, no channel) and
+     * Payout (T, `pending` until its part is paid, `payouts` target end on first acceptance).
      */
     public String relay(String type, String fields, String payload, String sigs) {
         long now = begin(Gate.M_RELAY);
@@ -192,10 +178,18 @@ public class CsUsdcExchange extends SmartContract {
                 return "applied";
             case Cert.C_BAND_DAY:
                 Cert.need(mask, core.copy.majority());
-                throw todo();
+                band.certify(c.u64(0), now / Band.DAY_MS, c.u64(1), c.u64(2), c.u64(3), BAND_DOWN_MAX, BAND_UP_MAX);
+                return "applied";
             case Cert.C_PAYOUT:
                 Cert.need(mask, core.copy.t());
-                throw todo();
+                long ep = c.u64(0);
+                int part = (int) Math.min(c.u64(1), Pots.MAX_PARTS);
+                boolean first = !pots.received(ep, part);
+                String r = pots.payout(now, epoch(now), ep, part, c.payload, claims);
+                if (first) {
+                    ends[PAYOUTS].add(key, Cert.hashStruct(c));
+                }
+                return r;
             default:
                 throw Err.err("state", "type");
         }
@@ -280,10 +274,7 @@ public class CsUsdcExchange extends SmartContract {
             sums.get(j)[0] += f[3];
         }
         if (kind == 2) {
-            if (cs > 0) {
-                long e = epoch(now);
-                pots.put(e, pots.getOrDefault(e, 0L) + cs);
-            }
+            pots.add(epoch(now), cs);
         } else {
             if (!claims.credit(wallet, BigDecimal.valueOf(cs, 6), now, true)) {
                 throw Err.err("state", "claim");          // never: room was checked before the matching
@@ -404,17 +395,18 @@ public class CsUsdcExchange extends SmartContract {
                 + nextDebitId + "|" + band.day;
     }
 
-    /** asks|claims|debits|credits (applied kept)|pots, each n/bound. */
+    /** asks|claims|debits|credits (applied kept)|pots (open epochs)|pending payout entries, each n/bound. */
     @Getter
     public String getBounds() {
         return book.count() + "/" + Book.MAX_ASKS + "|" + claims.count() + "/" + CsClaims.MAX + "|" + debits.size() + "/"
-                + MAX_DEBITS + "|" + applied.size() + "/" + Done.WINDOW + "|" + pots.size() + "/4";
+                + MAX_DEBITS + "|" + applied.size() + "/" + Done.WINDOW + "|" + pots.ep.size() + "/" + Pots.OPEN + "|"
+                + pots.pending() + "/" + Pots.MAX_PENDING;
     }
 
     /** Exchange's CS: asksEscrow|claims|dust|pots (§10 I4). */
     @Getter
     public String getAccounts() {
-        return Amt.dec(book.escrow) + "|" + Amt.dec(claims.sum()) + "|" + Amt.dec(claims.dust) + "|" + Amt.dec(potSum());
+        return Amt.dec(book.escrow) + "|" + Amt.dec(claims.sum()) + "|" + Amt.dec(claims.dust) + "|" + Amt.dec(pots.held());
     }
 
     /** No parameters (no Decision): the hard caps MAX_CREDIT|SLICE_MAX|CONVERSION_MAX_HARD|BAND_DOWN_MAX|BAND_UP_MAX. */
@@ -449,7 +441,11 @@ public class CsUsdcExchange extends SmartContract {
         return Math.max(getBlockchainTimeMills(), core.lastTime);
     }
 
-    /** none | applied (Decision 7 keys); ExchangeCredit by its window (a channel target). */
+    /**
+     * By Decision 7 keys: none | applied; BandDay (day) also stale (a day at or below the held one never applied,
+     * or older than yesterday); Payout (epoch:part) also pending (an entry waits for a claim slot) and stale (a
+     * closed epoch).
+     */
     @Getter
     public String getCertDone(String type, String key) {
         long n = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
@@ -465,11 +461,14 @@ public class CsUsdcExchange extends SmartContract {
                 done = n >= 0 && credits.has(n);
                 break;
             case "BandDay":
-                done = n >= 0 && n <= band.day;
-                break;
+                return n < 0 ? "none" : band.done(n, today());
             case "Payout":
-                done = false;
-                break;
+                if (!key.matches("[0-9]{1,18}:[0-9]{1,2}")) {
+                    return "none";
+                }
+                int c = key.indexOf(':');
+                int part = Integer.parseInt(key.substring(c + 1));
+                return part >= Pots.MAX_PARTS ? "none" : pots.done(Long.parseLong(key.substring(0, c)), part);
             default:
                 throw Err.err("state", "type");
         }
@@ -557,10 +556,10 @@ public class CsUsdcExchange extends SmartContract {
         return window(getTime() / HOUR_MS);
     }
 
-    /** epoch|pot|paid|parts|closed (Task 11 adds the payouts). */
+    /** epoch|pot|paid|parts|closed. */
     @Getter
     public String getPot(long epoch) {
-        return epoch + "|" + Amt.dec(pots.getOrDefault(epoch, 0L)) + "|0|0|0";
+        return pots.text(epoch);
     }
 
     @Getter

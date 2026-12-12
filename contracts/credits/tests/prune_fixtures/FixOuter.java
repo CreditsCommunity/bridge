@@ -57,7 +57,8 @@ public class CsUsdcFix extends SmartContract {
         return b.g() + "," + FixLam.run() + "," + FixOvl.h(1) + "," + FixBlk.v + "," + FixBlk.w + ","
                 + FixColor.GREEN.code() + "," + FixAnon.anon() + "," + FixAnon.local() + "," + g.make() + ","
                 + new FixHolder().get() + "," + FixSwitch.pick(3) + "," + FixHide.ARR[0] + "," + FixHide.LIST
-                + "," + FixHide.TABLE.length + "," + new FixNoUid(3).v;
+                + "," + FixHide.TABLE.length + "," + new FixNoUid(3).v + "," + FixHide.Cnt.C.n + " "
+                + FixHide.Pr.R.nextInt(1000);
     }
 
     //@MODULES

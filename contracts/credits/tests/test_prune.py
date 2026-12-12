@@ -94,8 +94,10 @@ def test_drops_uncalled_method(fix):
 
 def test_drops_unused_static_field(fix):
     calls = members(fix["pruned"], "FixCalls")
-    for gone in ("UNUSED_CONST", "UNUSED_TABLE", "unusedCounter"):
+    for gone in ("UNUSED_CONST", "unusedCounter"):
         assert gone not in calls, gone
+    # a field its class's static initialiser writes stays (fix round 2: that initialiser is never cut)
+    assert "static final byte[] UNUSED_TABLE" in calls
     # a constant javac inlines is kept while kept code names it
     assert "static final int USED_CONST = 5;" in calls
     # a static initializer that calls contract code stays, with its field, though nobody reads TABLE
@@ -296,7 +298,7 @@ def test_module_text_identical_before_pruning(tmp_path):
 
 # ---- review fix round 1: adversarial cases, the static-initialiser whitelist, the ProGuard cross-check ----
 
-ADV_EXPECTED = "2,7,10,5,7,2,6,9,gen,9,1,5,[x],2,3"
+ADV_EXPECTED = "2,7,10,5,7,2,6,9,gen,9,1,5,[x],2,3,2 731"
 
 
 def run_fix(tmp, text):
@@ -322,13 +324,13 @@ def test_adversarial_behaviour_identical(fix, tmp_path):
 
 
 def test_static_initialiser_side_effects_kept(fix):
-    """The review's repro: SIDE writes ARR[0] and ADDED adds to LIST; nobody reads SIDE or ADDED, but their
-    initialisers have effects on what is read, so they stay. A pure initialiser (UNUSED_BIG) goes."""
+    """The reviews' repros: SIDE writes ARR[0], ADDED adds to LIST, Cnt.S and Cnt.S2 run C.toString, Pr.P
+    advances R. Nobody reads them; the static initialiser of a class in use stays whole (fix round 2)."""
     hide = members(fix["pruned"], "FixHide")
-    assert "static final int SIDE = (int) (ARR[0] = 5);" in hide
-    assert "static final boolean ADDED = LIST.add(\"x\");" in hide
-    assert "UNUSED_BIG" not in hide
-    assert "static final String[] TABLE" in hide
+    for kept in ("static final int SIDE = (int) (ARR[0] = 5);", "static final boolean ADDED = LIST.add(\"x\");",
+                 "UNUSED_BIG", "static final String[] TABLE", 'static final String S = "" + C;',
+                 "static final String S2 = String.valueOf(C);", "static final java.math.BigInteger P ="):
+        assert kept in hide, kept
 
 
 def test_adversarial_cuts(fix):
@@ -415,3 +417,14 @@ def test_assemble_names_contract_on_prune_crash(monkeypatch):
     monkeypatch.setattr(prune, "prune_cached", boom)
     with pytest.raises(assemble.Fail, match="CsUsdcProbe: prune"):
         assemble.pruned("CsUsdcProbe", "x")
+
+
+def test_proguard_check_has_no_exemption(fix):
+    """Fix round 2: no exemption. A cut of a field ProGuard keeps (FixHide.UNUSED_BIG, written only by its
+    own static initialiser) is reported."""
+    import prune_check
+    jdk = build.jdk_home()
+    report = prune.prune("CsUsdcFix", fix["unpruned"], jdk)
+    report.removed.append(("CsUsdcFix$FixHide", "field", "UNUSED_BIG"))
+    problems, _ = prune_check.crosscheck("CsUsdcFix", fix["unpruned"], jdk, report=report)
+    assert any("UNUSED_BIG" in p for p in problems), problems

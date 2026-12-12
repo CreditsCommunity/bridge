@@ -28,11 +28,9 @@ Roots (Decision 23, and the conservative rules: when in doubt, keep):
 - the outer class: every member (its public methods are the contract API, `payable`, the @Getters,
   the token-standard methods; the executor reaches them by reflection), its constructor and its
   initialisers;
-- for every class reached: its constructors and instance initialisers; its static initialiser,
-  except the part that only computes the value of one static field (no call into contract code, no
-  write of anything else, no lambda), which goes with that field; the whole static initialiser of a
-  class whose source has a `static { }` block; every method that overrides or implements a method of
-  a supertype (contract or library: Decisions.Target, Comparable.compareTo, Object.toString, ...),
+- for every class reached: its constructors, its instance initialisers and its whole static
+  initialiser (never cut, whatever it writes: review fix round 2); every method that overrides or implements
+  a method of a supertype (contract or library: Decisions.Target, Comparable.compareTo, Object.toString, ...),
   matched by name; abstract methods; bridges;
 - interfaces, enums, annotations, anonymous and local classes: every member;
 - Serializable classes (through any supertype; SmartContract is one): every field, serialVersionUID,
@@ -64,30 +62,6 @@ CACHE = ROOT / "build" / "prune-cache"
 Member = collections.namedtuple("Member", "cls kind name")   # kind: "class" (name ""), "method", "field"
 
 SER_HOOKS = {"writeObject", "readObject", "readObjectNoData", "writeReplace", "readResolve"}
-INVOKES = {"invokevirtual", "invokespecial", "invokestatic", "invokeinterface"}
-# the static-initialiser whitelist (Graph.pure_segment)
-PURE_CONST1 = {"aconst_null", "iconst_m1", "iconst_0", "iconst_1", "iconst_2", "iconst_3", "iconst_4", "iconst_5",
-               "fconst_0", "fconst_1", "fconst_2", "bipush", "sipush"}
-PURE_CONST2 = {"lconst_0", "lconst_1", "dconst_0", "dconst_1"}
-STORE1 = {"iastore", "bastore", "castore", "sastore", "aastore", "fastore"}
-STORE2 = {"lastore", "dastore"}
-PURE_STATIC_OWNERS = {"java/math/BigInteger", "java/math/BigDecimal", "java/lang/String"}
-
-
-def _size(desc):
-    """Operand-stack slots of a value of type desc (0 for V)."""
-    return 0 if desc == "V" else 2 if desc in ("J", "D") else 1
-
-
-def _desc_sizes(desc):
-    """([slots of each argument], slots of the result) of a method descriptor."""
-    m = re.match(r"\((.*)\)(.+)$", desc.strip())
-    if not m:
-        raise ValueError(desc)
-    args = re.findall(r"\[*(?:L[^;]+;|[ZBCSIFJD])", m.group(1))
-    return [2 if a in ("J", "D") else 1 for a in args], _size(m.group(2))
-
-
 class Fail(Exception):
     pass
 
@@ -367,126 +341,8 @@ class Graph:
     def method_refs(self, ci, m):
         return self.code_refs(ci, m.code) | self.classes_named(m.text)
 
-    def clinit_segments(self, ci):
-        key = ("clinit", ci.name)
-        if key not in self._memo:
-            self._memo[key] = self._clinit_segments(ci)
-        return self._memo[key]
-
-    def _clinit_segments(self, ci):
-        """(per-field segments {field: refs}, refs of the rest) of ci's static initialiser. A segment ends
-        at a putstatic of one of ci's own fields; it goes with that field only when pure_segment accepts
-        it (fail-closed whitelist). Every other instruction is the rest, a root of the class."""
-        clinit = [m for m in ci.methods if m.name == "<clinit>"]
-        if not clinit:
-            return {}, set()
-        own = {f.name for f in ci.fields}
-        segs, rest, cur, code = collections.defaultdict(set), set(), set(), []
-        for op, idx in clinit[0].code:
-            refs = self.ref(ci, idx) if idx is not None else set()
-            if op == "putstatic":
-                kind, text = ci.cp.get(idx, ("", ""))
-                m = REF.match(text)
-                if m and m.group(1) == ci.name and m.group(2) in own:
-                    refs = {r for r in refs if r != Member(ci.name, "field", m.group(2))}
-                    if self.pure_segment(ci, code + [(op, idx)]):
-                        segs[m.group(2)] |= cur | refs
-                    else:
-                        rest |= cur | refs | {Member(ci.name, "field", m.group(2))}
-                    cur, code = set(), []
-                    continue
-            cur |= refs
-            code.append((op, idx))
-        rest |= cur | self.classes_named(clinit[0].text)
-        return dict(segs), rest
-
-    def pure_segment(self, ci, code):
-        """Whether code, a static-initialiser segment ending with a putstatic of ci's own field, has no
-        effect but that value. Fail-closed (review fix round 1): the operand stack is simulated and only
-        these are allowed: constants and ldc; new arrays and stores into an array this segment just
-        created; `new` and `<init>` of library classes; static calls of BigInteger, BigDecimal and String
-        (immutable values); string concatenation (invokedynamic makeConcatWithConstants without method
-        handles); getstatic of ci's own fields. Anything else, or a stack that does not end empty, is
-        impure."""
-        stack = []          # (tag, size): F = an array created here, U = an uninitialised `new`, V = a value
-
-        def pop(size=1, tag=None):
-            if not stack or stack[-1][1] != size or (tag is not None and stack[-1][0] != tag):
-                raise ValueError
-            return stack.pop()
-
-        try:
-            for k, (op, idx) in enumerate(code):
-                kind, text = ci.cp.get(idx, ("", "")) if idx is not None else ("", "")
-                if op in PURE_CONST1:
-                    stack.append(("V", 1))
-                elif op in PURE_CONST2:
-                    stack.append(("V", 2))
-                elif op in ("ldc", "ldc_w"):
-                    if kind not in ("String", "Integer", "Float", "Class"):
-                        return False
-                    stack.append(("V", 1))
-                elif op == "ldc2_w":
-                    if kind not in ("Long", "Double"):
-                        return False
-                    stack.append(("V", 2))
-                elif op in ("newarray", "anewarray"):
-                    pop(1, "V")
-                    stack.append(("F", 1))
-                elif op == "dup":
-                    if not stack or stack[-1][1] != 1:
-                        return False
-                    stack.append(stack[-1])
-                elif op in STORE1 or op in STORE2:
-                    pop(2 if op in STORE2 else 1)
-                    pop(1, "V")
-                    pop(1, "F")
-                elif op == "getstatic":
-                    m = REF.match(text)
-                    if not (kind == "Fieldref" and m and m.group(1) == ci.name):
-                        return False
-                    stack.append(("V", _size(text.rsplit(":", 1)[1])))
-                elif op == "new":
-                    if kind != "Class" or text.strip('"') in self.classes:
-                        return False
-                    stack.append(("U", 1))
-                elif op == "invokespecial":
-                    m = REF.match(text)
-                    if not (kind == "Methodref" and m and m.group(2) == "<init>" and m.group(1) not in self.classes):
-                        return False
-                    args, _ = _desc_sizes(text.split(":", 1)[1])
-                    for s in reversed(args):
-                        pop(s)
-                    pop(1, "U")
-                    if stack and stack[-1] == ("U", 1):
-                        stack[-1] = ("V", 1)
-                elif op == "invokestatic":
-                    m = REF.match(text)
-                    if not (kind == "Methodref" and m and m.group(1) in PURE_STATIC_OWNERS):
-                        return False
-                    args, ret = _desc_sizes(text.split(":", 1)[1])
-                    for s in reversed(args):
-                        pop(s)
-                    if ret:
-                        stack.append(("V", ret))
-                elif op == "invokedynamic":
-                    b = re.match(r"#(\d+):makeConcatWithConstants:(\(.*)$", text)
-                    if not b or ci.bsm.get(int(b.group(1))):
-                        return False
-                    args, ret = _desc_sizes(b.group(2))
-                    for s in reversed(args):
-                        pop(s)
-                    stack.append(("V", ret))
-                elif op == "putstatic" and k == len(code) - 1:
-                    pop(_size(text.rsplit(":", 1)[1]))
-                else:
-                    return False
-        except ValueError:
-            return False
-        return not stack
-
     # -- roots of a class reached
-    def class_successors(self, c, whole_clinit):
+    def class_successors(self, c):
         ci = self.classes[c]
         out = {Member(s, "class", "") for s in ci.supers if s in self.classes}
         if "$" in c:
@@ -502,27 +358,26 @@ class Graph:
                     or (m.name in inherited and not {"STATIC", "PRIVATE"} & m.flags)
                     or (ser and m.name in SER_HOOKS)):
                 out.add(Member(c, "method", m.name))
-            if m.name == "<clinit>" and (keep_all or c in whole_clinit):
+            if m.name == "<clinit>":
+                # the whole static initialiser of a class in use: never cut, whatever it writes (review
+                # fix round 2: a per-field cut can drop effects ProGuard does not confirm)
                 out.add(Member(c, "method", "<clinit>"))
         for f in ci.fields:
             if keep_all or ser or "SYNTHETIC" in f.flags:
                 out.add(Member(c, "field", f.name))
-        if not (keep_all or c in whole_clinit):
-            out |= self.clinit_segments(ci)[1]
         return out
 
-    def successors(self, m, whole_clinit):
-        key = (m, whole_clinit)
-        if key not in self._memo:
-            self._memo[key] = self._successors(m, whole_clinit)
-        return self._memo[key]
+    def successors(self, m):
+        if m not in self._memo:
+            self._memo[m] = self._successors(m)
+        return self._memo[m]
 
-    def _successors(self, m, whole_clinit):
+    def _successors(self, m):
         if m.cls not in self.classes:
             return set()
         ci = self.classes[m.cls]
         if m.kind == "class":
-            return self.class_successors(m.cls, whole_clinit)
+            return self.class_successors(m.cls)
         out = {Member(m.cls, "class", "")}
         # a member named through a subclass may be declared in a supertype
         out |= {Member(a, m.kind, m.name) for a in self.ancestors(m.cls) if a in self.classes}
@@ -534,7 +389,6 @@ class Graph:
             for f in ci.fields:
                 if f.name == m.name:
                     out |= self.classes_named(f.text)
-            out |= self.clinit_segments(ci)[0].get(m.name, set())
         return out
 
 
@@ -549,18 +403,17 @@ def roots(classes_dir, outer, jdk=None, graph=None):
             | {Member(outer, "field", f.name) for f in ci.fields})
 
 
-def reachable(classes_dir, roots, jdk=None, graph=None, whole_clinit=frozenset()):
+def reachable(classes_dir, roots, jdk=None, graph=None):
     """Every member reached from roots: invocations, field reads and writes, constants, `new`, class
     literals and names, bootstrap arguments; with the roots of each class reached (module doc)."""
     g = graph or Graph(classes_dir, jdk)
-    whole_clinit = frozenset(whole_clinit)
     seen, todo = set(), list(roots)
     while todo:
         m = todo.pop()
         if m in seen:
             continue
         seen.add(m)
-        todo += [s for s in g.successors(m, whole_clinit) if s not in seen]
+        todo += [s for s in g.successors(m) if s not in seen]
     return seen
 
 
@@ -775,18 +628,6 @@ class Source:
                 hi = mid - 1
         return lo
 
-    def static_blocks(self):
-        out = set()
-
-        def walk(ms, binary):
-            for m in ms:
-                if m.kind == "init" and m.static_init:
-                    out.add(binary)
-                if m.kind == "type":
-                    walk(m.children, m.binary)
-        walk(self.members, self.outer)
-        return out
-
 
 def _display(binary, name=None):
     parts = binary.split("$")[1:]
@@ -914,7 +755,6 @@ def _round(name, text, jdk, work, before=None):
     if src.outer != name:
         raise Fail(f"the top-level class is {src.outer}, not {name}")
     base = roots(before, name, graph=g)
-    whole = src.static_blocks()
     # the source rules: a constant javac inlined stays while the kept text names it (never making its
     # class live: a class stays only when referenced or named itself); a class the kept text names is live
     consts = {}
@@ -928,7 +768,7 @@ def _round(name, text, jdk, work, before=None):
             simple.setdefault(c.rsplit("$", 1)[-1], set()).add(Member(c, "class", ""))
     named_classes, named_consts = set(), set()
     for _ in range(100):
-        keep = reachable(before, base | named_classes, graph=g, whole_clinit=whole) | named_consts
+        keep = reachable(before, base | named_classes, graph=g) | named_consts
         cut, dropped, kept, removed = _cut(text, keep, g.serializable)
         ids = identifiers(cut)
         new_classes = set().union(*(simple.get(i, set()) for i in ids))

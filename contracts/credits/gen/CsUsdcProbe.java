@@ -126,6 +126,8 @@ public class CsUsdcProbe extends SmartContract {
      */
     static final class Enc {
         private static final String DIGITS = "0123456789abcdef";
+        private static final BigInteger RADIX = BigInteger.valueOf(58);
+
         private Enc() {
         }
 

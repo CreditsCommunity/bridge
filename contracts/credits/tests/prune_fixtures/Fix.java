@@ -316,8 +316,9 @@
     }
 
     /**
-     * Static initialisers with side effects on what is used (review fix round 1): SIDE writes ARR,
-     * ADDED adds to LIST; both stay though nobody reads them. UNUSED_BIG has a pure initialiser: it goes.
+     * Static initialisers with effects on what is used (review fix rounds 1 and 2): SIDE writes ARR, ADDED
+     * adds to LIST, Cnt.S and Cnt.S2 run C's toString, Pr.P advances R. Nobody reads them, but the static
+     * initialiser of a class in use stays whole, so they all stay (UNUSED_BIG too).
      */
     static final class FixHide {
         static final long[] ARR = new long[2];
@@ -326,4 +327,25 @@
         static final boolean ADDED = LIST.add("x");
         static final java.math.BigInteger UNUSED_BIG = java.math.BigInteger.valueOf(7);
         static final String[] TABLE = {"a", "b"};
+
+        /** Review fix round 2, hole A: concatenation and String.valueOf run C's toString, which counts. */
+        static final class Cnt {
+            int n;
+
+            @Override
+            public String toString() {
+                n++;
+                return "c";
+            }
+
+            static final Cnt C = new Cnt();
+            static final String S = "" + C;
+            static final String S2 = String.valueOf(C);
+        }
+
+        /** Hole B: probablePrime advances the shared Random R. */
+        static final class Pr {
+            static final java.util.Random R = new java.util.Random(1);
+            static final java.math.BigInteger P = java.math.BigInteger.probablePrime(16, R);
+        }
     }

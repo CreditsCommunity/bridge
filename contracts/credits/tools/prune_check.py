@@ -9,11 +9,8 @@ outer class whole, with -printusage, and require that every member tools/prune.p
 removes too:
 - a class cut whole: ProGuard removes the class;
 - a method: ProGuard removes every overload of that name in that class;
-- a field: ProGuard removes it, or, the one exemption, it is a static field that its own class's static
-  initialiser writes once and that every other instruction using it sits in a method ProGuard removes.
-  ProGuard's shrinker counts that write as a use, so it keeps such a field; the pruner cuts it with its initialiser only when its
-  fail-closed whitelist (prune.Graph.pure_segment) finds no effect but the value. The exemption is
-  checked here from `javap -c -p`, without the pruner's graph.
+- a field: ProGuard removes it. There is no exemption (review fix round 2): the pruner never cuts a
+  static initialiser, so a field one writes is never cut either.
 Exit 1, naming the contract and the member, on any cut ProGuard does not confirm.
 
 ProGuard's jars come from $CREDITS_PROGUARD_LIB, else ~/.cache/credits-proguard, checked against the
@@ -171,16 +168,8 @@ def crosscheck(name, unpruned_text, jdk, report=None, lib=None):
             if member not in fields:
                 continue                      # a name the source reader over-collected, not a field
             n += 1
-            if ("field", member) in pg:
-                continue
-            uses = [r for r in refs if r[0] == cls and r[1] == member]
-            init = [u for u in uses if u[2] == "putstatic" and u[3] == cls and u[4] == "<clinit>"]
-            # every other use sits in a method ProGuard removes (or in a class it removes whole)
-            dead = all(u[3] in whole or ("method", u[4]) in removed.get(u[3], []) for u in uses if u not in init)
-            write_only = fields[member] and len(init) == 1 and dead
-            if not write_only:
-                problems.append(f"{name}: {cls}.{member}: cut, ProGuard keeps it and it is not written only by "
-                                f"its own static initialiser ({len(uses)} references)")
+            if ("field", member) not in pg:
+                problems.append(f"{name}: {cls}.{member}: cut, ProGuard keeps it")
     return problems, n
 
 

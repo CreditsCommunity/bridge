@@ -101,14 +101,10 @@ a compile-time constant stays while the kept text names it, and a class stays wh
 Roots, and the conservative rules (when in doubt, keep):
 - every member of the outer class: the API, `payable`, the `@Getter`s and token-standard methods the executor
   reaches by reflection, the constructor, the initialisers;
-- for every class reached: its constructors and instance initialisers; its static initialiser, except the part
-  that only computes one static field's value, which goes with that field. That part is checked by a fail-closed
-  whitelist over a simulated operand stack: constants and `ldc`, new arrays and stores into the array just
-  created, `new` and `<init>` of library classes, static calls of `BigInteger`, `BigDecimal` and `String`, string
-  concatenation, `getstatic` of the class's own fields, and nothing left on the stack; anything else keeps the
-  field and its initialiser (a store into another array, a library instance call such as `List.add`, contract
-  code). A class with a `static { }` block keeps all of it; every override or implementation of a
-  supertype's method, by name (`Decisions.Target`, `Comparable.compareTo`, `toString`, `equals`, ...), abstract
+- for every class reached: its constructors, its instance initialisers and its whole static initialiser, never cut
+  whatever it writes, so every static field it writes stays (review fix round 2: string concatenation can run a
+  contract `toString`, a library call can advance a shared `Random`; a field-by-field cut cannot be checked); every
+  override or implementation of a supertype's method, by name (`Decisions.Target`, `Comparable.compareTo`, `toString`, `equals`, ...), abstract
   methods and bridges;
 - interfaces, enums, annotations, anonymous and local classes: whole;
 - every `Serializable` class (through any supertype): every field, `serialVersionUID` and the hooks
@@ -122,13 +118,11 @@ above it go with it, a `//!` header or a `//@` marker never does. A module whose
 
 **Independent check** (`tools/prune_check.py`, CI `assemble` job and `test_prune.py`): ProGuard 7.7.0 (the pinned
 jars of `shrink_probe.py`) runs shrink-only on the unpruned classes, keeping the outer class, with `-printusage`;
-every class, method (all overloads) and field the pruner cuts must be one ProGuard removes. The one exemption is a
-static field its own static initialiser writes once while every other use is in a method ProGuard removes:
-ProGuard's shrinker counts the write as a use. The check reads that from `javap -c -p`, not from the pruner's graph.
+every class, method (all overloads) and field the pruner cuts must be one ProGuard removes, with no exemption.
 The fixture (`tests/prune_fixtures/`) covers overrides reached through the base type, anonymous and local classes, a
 lambda and a method reference, overloads, a `static { }` block, `Serializable` without a UID, an enum and a nested
 interface, a generic bridge, an inner class, a constant used only in a switch label, and static initialisers with
-effects on what is used; `test_prune.py` runs it pruned and unpruned and compares the answers.
+effects on what is used (an array store, `List.add`, a `toString` run by concatenation, a shared `Random`); `test_prune.py` runs it pruned and unpruned and compares the answers.
 
 Checks, each a failure of `assemble.py`: the cut text compiles; the serialized form (declared or computed
 `serialVersionUID` and instance fields, Task 4's `Uids` helper) of every `Serializable` class left is the
@@ -169,6 +163,8 @@ into one constant per statement. Pruned byte code, same scratch builds:
 | `ExpBonds` (Bonds, everything else) | 87,195 | 85,382 | −1,813 | 85,201 |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 10,586 | 10,277 | −309 | — |
 
+Review fix round 2 (static initialisers never cut) costs +193 B on Custody and Bonds and +332 B on `ExpRec`
+(after: 101,053, 85,575, 53,251; `ExpBase` unchanged, `CsUsdcProbe` 10,420 with `Enc.RADIX` back).
 The split of the constants alone gives −259 B on `ExpBonds`; the rest is the merge (two class files fewer: their
 headers, constant pools and `InnerClasses` entries). The other merges the study listed (`Cert` + `Members` + `Done` +
 `Seqs`, `Chan` + `SeqWin` + `Snap`) join classes that are stored in state with different fields: a merged class
@@ -244,6 +240,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b | 10,868 | 8 | 11,889 (11,967 / 11,889) |
 | `CsUsdcLib` (test, not pruned) | 8b lever 2 | 59,249 | 27 | 61,110 (61,188 / 61,110) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b lever 2 | 10,559 | 7 | 11,547 (11,625 / 11,547) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b fix 2 | 10,702 | 7 | 11,690 (11,768 / 11,690) |
 
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.

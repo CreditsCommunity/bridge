@@ -1,8 +1,8 @@
-/** Bonds' end of life as Task 12 holds it (spec §5.6.5): the block once, and the hold on the members at the block. */
+/** Bonds' end of life as Task 12 holds it (merged into Bonds, Task 13) (spec §5.6.5): the block once, and the hold on the members at the block. */
 final class LifeTest {
 
     static void testBlockOnceHoldsMembersAtBlock() {
-        CsUsdcBonds.Life l = new CsUsdcBonds.Life();
+        CsUsdcBonds.Bonds l = new CsUsdcBonds.Bonds();
         String a = CsUsdcBonds.Enc.of(Keys.key(2, 0));
         String c = CsUsdcBonds.Enc.of(Keys.key(2, 2));
         Check.isTrue(!l.holdsBond(a), "not blocked");

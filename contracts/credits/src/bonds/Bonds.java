@@ -1,5 +1,5 @@
 //! module: Bonds
-//! requires: Amt Cert Enc Err Recs
+//! requires: Amt Cert Enc Err Recs VaultView
 //! consts: BOND_INITIAL BOND_MIN_PAYMENT
     /**
      * A bound bond (spec §5.6.1 `bonds`, §5.6.3): one life of a node wallet. Its Polygon wallet, csReturn, the
@@ -196,6 +196,11 @@
             }
         }
 
+        /** Marks node slashed (M7: none of its keys counts again but for SignerSet). */
+        void markSlashed(byte[] node) {
+            Recs.putInt(wallets, wallet(node, true) * WAL + 52, 1);
+        }
+
         /** Whether Bonds ever slashed node (M7). */
         boolean slashed(byte[] node) {
             int i = wallet(node, false);
@@ -206,6 +211,16 @@
 
         private int keyIndex(String evm) {
             return Recs.find(keys, KEY, Enc.evm20(evm), 20);
+        }
+
+        /**
+         * The bond whose current life the key evm is bound to (its node wallet's bond record and key life == b.life),
+         * or null: a key of an earlier life never reaches a later bond (Task 13 carry).
+         */
+        Bond current(String evm) {
+            int i = keyIndex(evm);
+            Bond b = i < 0 ? null : bond(Recs.slice(keys, i * KEY + 20, 32));
+            return b != null && Recs.getInt(keys, i * KEY + 68) == b.life ? b : null;
         }
 
         /** The node wallet a key is bound to, or null. */
@@ -335,11 +350,8 @@
         void lockSet0(Members set0, long signed, long now) {
             Bond[] bs = new Bond[set0.nodes.length];
             for (int i = 0; i < bs.length; i++) {
-                int k = Recs.find(keys, KEY, Enc.evm20(set0.signers[i]), 20);
                 Bond b = bond(set0.nodes[i]);
-                if (k < 0 || b == null || !b.held() || b.cs < bondAmount
-                        || Recs.cmp(keys, k * KEY + 20, set0.nodes[i], 32) != 0
-                        || Recs.getInt(keys, k * KEY + 68) != b.life) {
+                if (b == null || current(set0.signers[i]) != b || !b.held() || b.cs < bondAmount) {
                     throw Err.err("bond", "set 0");
                 }
                 bs[i] = b;
@@ -387,9 +399,8 @@
                 track(b, m, nonce, now);
             }
             for (String signer : m.signers) {
-                int k = Recs.find(keys, KEY, Enc.evm20(signer), 20);
-                Bond b = k < 0 ? null : bond(Recs.slice(keys, k * KEY + 20, 32));
-                if (b != null && Recs.getInt(keys, k * KEY + 68) == b.life) {
+                Bond b = current(signer);
+                if (b != null) {
                     b.listed = true;
                 }
             }
@@ -411,17 +422,181 @@
             return x;
         }
 
-        /** getState's lists: members of m without a locked, held bond (keys false), or whose key is not bound to them (keys true). */
+        /**
+         * getState's lists: members of m without a locked, held bond (keys false), or whose key is not bound to their
+         * current bond's life (keys true: an unbound key, a key of another wallet or of an earlier life, Task 13).
+         */
         String unbonded(Members m, boolean keysToo) {
             StringBuilder s = new StringBuilder();
             for (int i = 0; i < m.nodes.length; i++) {
                 Bond b = bond(m.nodes[i]);
-                byte[] k = keyNode(m.signers[i]);
-                if (keysToo ? k == null || !java.util.Arrays.equals(k, m.nodes[i]) : b == null || !b.locked || !b.held()) {
+                if (keysToo ? b == null || current(m.signers[i]) != b : b == null || !b.locked || !b.held()) {
                     s.append(s.length() == 0 ? "" : ",").append(Enc.encode(m.nodes[i]));
                 }
             }
             return s.toString();
+        }
+
+        // ---- slash reserve (the former Reserve module, merged here for size, lever 3) ----
+        // The slash reserve (spec §5.6.1, §5.6.4), slimmed for revision 9.6 (no pooled reserve here): the total, the slash
+        // records (the source of Slashed) and the executed reserve payout lists still to pay (at most 4 lists of 16
+        // entries node32 ‖ units(8) ‖ paid(1), Task 14).
+        // 
+        // Slash records (Task 13, packed for the state budget): the last 256 in slashId order, record i holding slashId
+        // nextId − n + i, each SL bytes node32 ‖ signer20 ‖ slashedAt(8) ‖ prover32 ‖ reserveCs(8) ‖ left(8) ‖
+        // falseId(4, -1: slashUnbound) ‖ appealAt(8) ‖ evidence32 ‖ flags(1: 1 self-proof, no prover share; 2 prover
+        // share paid; 4 upheld). The prover share is 10 % of reserveCs rounded down, 0 for a self-proof.
+        static final int MAX_SLASHES = 256;
+        static final int MAX_LISTS = 4;
+        static final int MAX_ENTRIES = 16;
+        static final int PAY = 41;
+        static final int SL = 153;
+        static final int SELF = 1;
+        static final int PAID = 2;
+        static final int UPHELD = 4;
+        /** The reserve total (10^-6 CS) and the next slashId. */
+        long total;
+        long nextId;
+        byte[] slashes = Recs.EMPTY;
+        /** proposalId -> packed entries. */
+        final java.util.TreeMap<Long, byte[]> payouts = new java.util.TreeMap<>();
+
+        /** The offset of slash id's record, or -1 (never made, or older than the last 256). */
+        int slashAt(long id) {
+            long i = id - nextId + slashes.length / SL;
+            return id < nextId && i >= 0 ? (int) i * SL : -1;
+        }
+
+        /**
+         * Records a new slash (its CS added to total) and returns its slashId; the 257th evicts the oldest record.
+         * self: the prover is the slashed node wallet or its csReturn (no prover share).
+         */
+        long addSlash(byte[] node, byte[] signer20, long now, byte[] prover, long cs, boolean self, long falseId) {
+            byte[] r = Recs.rec(SL, node);
+            System.arraycopy(signer20, 0, r, 32, 20);
+            Recs.putLong(r, 52, now);
+            System.arraycopy(prover, 0, r, 60, 32);
+            Recs.putLong(r, 92, cs);
+            Recs.putLong(r, 100, cs);
+            Recs.putInt(r, 108, (int) falseId);
+            r[152] = (byte) (self ? SELF : 0);
+            byte[] s = slashes.length / SL >= MAX_SLASHES ? Recs.remove(slashes, SL, 0) : slashes;
+            slashes = Recs.insert(s, SL, s.length / SL, r);
+            total += cs;
+            return nextId++;
+        }
+
+        /** The prover share of the record at o: 10 % of reserveCs rounded down, 0 for a self-proof. */
+        long share(int o) {
+            return (slashes[o + 152] & SELF) != 0 ? 0 : Recs.getLong(slashes, o + 92) / 10;
+        }
+
+        /** The prover shares not yet paid. */
+        long unpaidShares() {
+            long s = 0;
+            for (int o = 0; o < slashes.length; o += SL) {
+                s += (slashes[o + 152] & PAID) != 0 ? 0 : share(o);
+            }
+            return s;
+        }
+
+        /**
+         * getSlash: the Slashed fields in catalogue order (slashId|nodeWallet|signer|slashedAt|prover|reserveCs), then
+         * reserveLeft|proverShare|proverPaid|falseId|appealAt|evidenceHash|upheld ("" none; evidenceHash "" before
+         * an appeal).
+         */
+        String slashText(long id) {
+            int o = slashAt(id);
+            if (o < 0) {
+                return "";
+            }
+            byte[] s = slashes;
+            int f = s[o + 152];
+            long appeal = Recs.getLong(s, o + 112);
+            return String.join("|", Long.toString(id), Enc.encode(Recs.slice(s, o, 32)), Enc.of(Recs.slice(s, o + 32, 20)),
+                    Long.toString(Recs.getLong(s, o + 52)), Enc.encode(Recs.slice(s, o + 60, 32)),
+                    Amt.dec(Recs.getLong(s, o + 92)), Amt.dec(Recs.getLong(s, o + 100)), Amt.dec(share(o)),
+                    (f & PAID) != 0 ? "1" : "0", Integer.toString(Recs.getInt(s, o + 108)), Long.toString(appeal),
+                    appeal == 0 ? "" : Enc.of(Recs.slice(s, o + 120, 32)), (f & UPHELD) != 0 ? "1" : "0");
+        }
+
+        /** getReserve: total|unpaidProverShares|payouts (proposalId:paid/entries, comma-joined). */
+        String reserveText() {
+            StringBuilder b = new StringBuilder();
+            for (java.util.Map.Entry<Long, byte[]> e : payouts.entrySet()) {
+                int paid = 0;
+                byte[] l = e.getValue();
+                for (int i = 0; i < l.length / PAY; i++) {
+                    paid += l[i * PAY + 40];
+                }
+                b.append(b.length() == 0 ? "" : ",").append(e.getKey()).append(':').append(paid).append('/')
+                        .append(l.length / PAY);
+            }
+            return Amt.dec(total) + "|" + Amt.dec(unpaidShares()) + "|" + b;
+        }
+
+        // ---- end of life (spec §5.6.5, Q2-B; the former Life module, merged here for size, lever 3) ----
+        // The block (blocked, blockedAt = the executedAt of the block decision, the members of Bonds' copy at the
+        // block) and the applied bondRelease decisions (node wallets released early, at most 64, and `final`). Gov
+        // decides when the end-of-life rules hold; Bonds keeps only its hard checks (holds, at a bondRelease's arrival
+        // and again at its application, Task 14). An applied bondRelease only lifts the end-of-life hold of the
+        // bond-out paths, which keep their other rules.
+        static final long DAY_MS = 86_400_000L;
+        static final long EARLY_MS = 365L * DAY_MS;
+        static final long FINAL_MS = 730L * DAY_MS;
+        static final long VAULT_MS = 30L * DAY_MS;
+        static final int MAX_RELEASES = 64;
+        static final String FINAL = "final";
+        boolean blocked;
+        long blockedAt;
+        boolean released;
+        /** Node wallets (0x + 64 hex) released early. */
+        final java.util.TreeSet<String> releases = new java.util.TreeSet<>();
+        /** Node wallets (0x + 64 hex) members of the copy at the block: the end of life binds them. */
+        final java.util.TreeSet<String> atBlock = new java.util.TreeSet<>();
+
+        /** The block decision (at once): blockedAt = executedAt; the members of the copy m at the block. Once. */
+        void block(long executedAt, Members m) {
+            if (blocked) {
+                return;
+            }
+            blocked = true;
+            blockedAt = executedAt;
+            for (byte[] n : m.nodes) {
+                atBlock.add(Enc.of(n));
+            }
+        }
+
+        /**
+         * The hard checks of a bondRelease of key (a node wallet as 0x + 64 hex, or `final`) at now (§5.6.5):
+         * blocked; for a node wallet, now ≥ blockedAt + 365 days, not in the copy m, the vault view shows
+         * signerNonce ≥ exitNonce and now ≥ removedFromVaultAt + 30 days, its bond held; for `final`, now ≥
+         * blockedAt + 730 days or a view of an hour after blockedAt with userUsdc 0.
+         */
+        boolean holds(String key, Members m, VaultView v, long now) {
+            if (!blocked) {
+                return false;
+            }
+            if (FINAL.equals(key)) {
+                return now >= blockedAt + FINAL_MS || v.hour * VaultView.HOUR_MS > blockedAt && v.userUsdc == 0;
+            }
+            Bond b = bonds.get(key);
+            return now >= blockedAt + EARLY_MS && b != null && b.held() && m.indexOfNode(b.node) < 0
+                    && b.exitNonce >= 0 && v.signerNonce >= b.exitNonce && b.removedAt > 0 && now >= b.removedAt + VAULT_MS;
+        }
+
+        /** An applied bondRelease (the caller checked holds at application). */
+        void release(String key) {
+            if (FINAL.equals(key)) {
+                released = true;
+            } else if (releases.size() < MAX_RELEASES) {
+                releases.add(key);
+            }
+        }
+
+        /** Whether the end of life holds the bond of node (0x + 64 hex): blocked, a member at the block, no release. */
+        boolean holdsBond(String node) {
+            return blocked && atBlock.contains(node) && !released && !releases.contains(node);
         }
 
         // ---- getters ----

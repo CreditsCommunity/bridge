@@ -125,4 +125,29 @@ final class BondsTest {
         b0.locked = true;
         Check.eq(Keys.wallet(2, 1) + "," + Keys.wallet(2, 2), s.unbonded(m, false));
     }
+
+    /**
+     * Task 13 carry: a key reaches only the bond of its own life. After the node wallet's life 0 ends (its locked
+     * keys stay, M1) and life 1 is bound, current() answers null for the life-0 key and life 1's bond for the new
+     * key; a copy listing the life-0 key lists the member in unboundKeys; lockSet0 refuses it.
+     */
+    static void testOldLifeKeyReachesNoLaterBond() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond b0 = bound(s, 0, T0);
+        b0.locked = true;
+        Check.isTrue(s.current(signer(0)) == b0, "life 0");
+        s.bonds.remove(CsUsdcBonds.Enc.of(Keys.key(2, 0)));               // released, keys kept (ever locked)
+        Check.isTrue(s.current(signer(0)) == null, "no bond");
+        s.pay(Keys.key(2, 0), AMOUNT, T0);
+        CsUsdcBonds.Bond b1 = s.bind(Keys.key(2, 0), String.format("0x%040x", 1000), signer(50), Keys.key(9, 0), 1, T0);
+        Check.eq(1, b1.life);
+        Check.isTrue(s.current(signer(0)) == null, "a life-0 key never reaches life 1");
+        Check.isTrue(s.current(signer(50)) == b1, "life 1");
+        bound(s, 1, T0);
+        CsUsdcBonds.Members old = CsUsdcBonds.Members.parse(members(0, 1));
+        Check.eq(Keys.wallet(2, 0), s.unbonded(old, true));
+        Check.throwsPrefix("bond", () -> s.lockSet0(old, 3L, T0));
+        CsUsdcBonds.Members cur = CsUsdcBonds.Members.parse(members(1) + "," + members(0).replace(signer(0), signer(50)));
+        Check.eq("", s.unbonded(cur, true));
+    }
 }

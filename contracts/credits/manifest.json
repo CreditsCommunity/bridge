@@ -38,7 +38,7 @@
       "wave": 1,
       "bounds": "pending:T14",
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "USDC_TOKEN", "BOND_INITIAL", "MIN_BOND", "BOND_MIN_PAYMENT"],
-      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Bind", "VaultView", "Bonds", "Reserve", "Life", "BondGate"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Bind", "VaultView", "Bonds"],
       "forbid": ["Json"],
       "types": ["VaultView", "RelayerStatus", "Decision", "FalseClaim", "BondClear", "Slashed"]
     }

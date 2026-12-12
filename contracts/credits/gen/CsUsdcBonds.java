@@ -13,7 +13,8 @@ import java.util.Arrays;
  * keys (M1, P1), the lock by the owner or by its signature on the genesis (revisions 9.7 and 9.8: every other bond
  * is inert), the RelayerStatus mirror and the releases of applicants, the signer-set copy, the slash reserve and
  * the end of life. No pause; getters answer `|` text (no Json). Task 12 builds deposits, binding, keys, statuses,
- * the lock, the copy, the genesis and the block; the rules of Tasks 13-14 throw `state: todo`.
+ * the lock, the copy, the genesis and the block; Task 13 the slashing (FalseClaim, slashUnbound, the Slashed
+ * source); the rules of Task 14 throw `state: todo`.
  */
 public class CsUsdcBonds extends SmartContract {
 
@@ -29,6 +30,13 @@ public class CsUsdcBonds extends SmartContract {
     static final long VALVE_MS = 180L * DAY_MS;
     static final long EXIT_MS = 30L * DAY_MS;
     static final int MAX_FALSE_ID = 2048;
+    /**
+     * Bonds' rows of the state matrix (spec §5.12; inlined from BondGate, lever 3): OPEN also before the genesis
+     * (relay, bond, bindBond, bindUpdate, withdrawBondDeposit, withdrawBond), NOT_BLOCKED closed by the block (bond,
+     * bindBond); every other method needs the genesis. A closed column throws `state`, the block `blocked`.
+     */
+    static final int OPEN = 1;
+    static final int NOT_BLOCKED = 2;
     /** RelayerStatus codes (plan Decision 5). */
     static final int RS_EXITING = 3;
     static final int RS_EXITED = 4;
@@ -52,8 +60,6 @@ public class CsUsdcBonds extends SmartContract {
 
     final Core core = new Core();
     final Bonds bonds = new Bonds();
-    final Reserve reserve = new Reserve();
-    final Life life = new Life();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -61,6 +67,8 @@ public class CsUsdcBonds extends SmartContract {
     final SeqWin statusWin = new SeqWin();
     final SeqWin decisionWin = new SeqWin();
     final Snap snap = new Snap();
+    /** The FalseClaim ids received: a done-set of 2,048 bits, no watermark, no window (spec 9.8 §5.6.1, review N-3). */
+    final long[] falseIds = new long[MAX_FALSE_ID / 64];
 
     public CsUsdcBonds() {
         super();
@@ -90,22 +98,27 @@ public class CsUsdcBonds extends SmartContract {
 
     /**
      * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken) and the
-     * decisions that are due. Then the gate (§5.12). No lazy emission (coordinator ruling, Task 12): an emitted
+     * decisions that are due. Then the gate (§5.12; row: OPEN, NOT_BLOCKED). No lazy emission (coordinator ruling, Task 12): an emitted
      * transfer to a contract fails the whole call at the node, after the contract ran, so a lazy release of a
      * Rejected bond to a contract csReturn would fail other users' calls; a Rejected bond stays withdrawable by its
      * owner (withdrawBond, from 7 days after the status).
      */
-    private long begin(int method) {
+    private long begin(int row) {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
-            snap.take(now, new long[] {bonds.bondTotal(), bonds.depositTotal(), reserve.total, reserve.nextId,
+            snap.take(now, new long[] {bonds.bondTotal(), bonds.depositTotal(), bonds.total, bonds.nextId,
                 linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
             decisions.runDue(now, false, new Target(now), b);
         }
-        BondGate.check(method, linked(), life.blocked);
+        if (!linked() && (row & OPEN) == 0) {
+            throw Err.err("state", "closed");
+        }
+        if (bonds.blocked && (row & NOT_BLOCKED) != 0) {
+            throw Err.err("blocked", "closed");
+        }
         return now;
     }
 
@@ -177,7 +190,7 @@ public class CsUsdcBonds extends SmartContract {
         @Override
         public void apply(int kind, String key, String value, long executedAt, long now) {
             if (kind == K_BLOCK) {
-                life.block(executedAt, members());
+                bonds.block(executedAt, members());
             }
         }
     }
@@ -189,11 +202,17 @@ public class CsUsdcBonds extends SmartContract {
      * with its set-0 key; locks only the bonds of the set-0 members whose key signed, spec 9.8 N-1); then SignerSet
      * (applied as the vault does, no exclusion, M7; `sets` target end), RelayerStatus (majority; applied by the
      * wallet's statusSeq alone, N7; `statuses` target end with its SeqWin, also superseded or for a wallet with no
-     * bond: answers `received`), Decision (`decisions.bonds` target end), FalseClaim, BondClear and VaultView
-     * (Tasks 13-14).
+     * bond: answers `received`), Decision (`decisions.bonds` target end), FalseClaim (majority, Task 13: below),
+     * BondClear and VaultView (Task 14).
+     *
+     * FalseClaim (spec 9.8 §5.6.4, §5.4): falseId ≥ 2,048 `cap`; an id in the done-set `done`; a key Bonds never
+     * bound, or the bond of its node wallet inert (never locked), `state`, not recorded (review M-1: relayed again
+     * after the Bind or the lock), so it holds back no other id (N-3). Otherwise the id is recorded and counted
+     * (`falseClaims` target end): the locked held bond of the key's current life is slashed (`applied`); a released
+     * or slashed bond, or a key of an earlier life, answers `received`.
      */
     public String relay(String type, String fields, String payload, String sigs) {
-        long now = begin(BondGate.M_RELAY);
+        long now = begin(OPEN);
         Cert c = Cert.parse(type, fields, payload, bridge());
         if (c.type == Cert.C_GENESIS) {
             if (core.genesis != null) {
@@ -231,15 +250,26 @@ public class CsUsdcBonds extends SmartContract {
                 return r;
             case Cert.C_FALSE_CLAIM:
                 Cert.need(mask, core.copy.majority());
-                if (c.u64(0) >= MAX_FALSE_ID) {
+                long id = c.u64(0);
+                if (id >= MAX_FALSE_ID) {
                     throw Err.err("cap", "falseId");
                 }
-                byte[] node = bonds.keyNode(c.addr(1));
-                Bond b = node == null ? null : bonds.bond(node);
-                if (b == null || !b.locked) {
-                    throw Err.err("state", "inert");
+                if (falseDone(id)) {
+                    throw Err.err("done", "falseId");
                 }
-                throw todo();
+                String signer = c.addr(1);
+                byte[] node = bonds.keyNode(signer);
+                Bond b = node == null ? null : bonds.bond(node);
+                if (node == null || b != null && !b.locked) {
+                    throw Err.err("state", node == null ? "unbound" : "inert");
+                }
+                falseIds[(int) (id >>> 6)] |= 1L << id;
+                ends[FALSE_CLAIMS].add(key, Cert.hashStruct(c));
+                if (b == null || !b.held() || bonds.current(signer) != b) {
+                    return "received";
+                }
+                slash(b, signer, c.b32(4), id, now);
+                return "applied";
             default:
                 throw todo();
         }
@@ -298,7 +328,7 @@ public class CsUsdcBonds extends SmartContract {
             throw Err.err("state", "payable");
         }
         long units = Amt.cs(amount).unscaledValue().longValueExact();
-        long now = begin(BondGate.M_BOND);
+        long now = begin(OPEN | NOT_BLOCKED);
         byte[] w = Enc.key(initiator);
         byte[] ev = bonds.pay(w, units, now);
         if (ev != null) {
@@ -309,7 +339,7 @@ public class CsUsdcBonds extends SmartContract {
 
     /** withdrawBondDeposit(): emits the caller's unbound deposit back, at any time (spec 9.7: no lock). */
     public void withdrawBondDeposit() {
-        begin(BondGate.M_WITHDRAW_DEPOSIT);
+        begin(OPEN);
         byte[] w = Enc.key(initiator);
         emit(w, bonds.take(w));
     }
@@ -323,7 +353,7 @@ public class CsUsdcBonds extends SmartContract {
      */
     public String bindBond(String nodeWallet, String evmWallet, String evmSigner, String csReturn, long nonce,
                            String walletSig, String signerSig) {
-        long now = begin(BondGate.M_BIND);
+        long now = begin(OPEN | NOT_BLOCKED);
         byte[] node = owner(nodeWallet);
         byte[] r = ret(csReturn);
         Bind.verify(EVM_CHAIN_ID, bridge(), node, evmWallet, evmSigner, r, nonce, walletSig, signerSig);
@@ -352,7 +382,7 @@ public class CsUsdcBonds extends SmartContract {
      */
     public String bindUpdate(String nodeWallet, String evmSigner, String csReturn, long nonce, String walletSig,
                              String signerSig) {
-        long now = begin(BondGate.M_BIND_UPDATE);
+        long now = begin(OPEN);
         byte[] node = Enc.key(nodeWallet);
         Bond b = bonds.bond(node);
         if (b == null) {
@@ -377,7 +407,7 @@ public class CsUsdcBonds extends SmartContract {
 
     /** lockBond() (W, revision 9.7): the caller's held bond becomes reachable by certificates. */
     public void lockBond() {
-        long now = begin(BondGate.M_LOCK);
+        long now = begin(0);
         Bond b = bonds.bond(Enc.key(initiator));
         if (b == null || b.locked || !b.held()) {
             throw Err.err("state", "lock");
@@ -391,7 +421,7 @@ public class CsUsdcBonds extends SmartContract {
      * above every nonce Bonds saw for the wallet (M5); the bond starts leaving. Already leaving: `done`.
      */
     public String leaveBond(String nodeWallet, long nonce, String walletSig) {
-        long now = begin(BondGate.M_LEAVE);
+        long now = begin(0);
         byte[] node = Enc.key(nodeWallet);
         Bond b = bonds.bond(node);
         if (b == null) {
@@ -418,14 +448,14 @@ public class CsUsdcBonds extends SmartContract {
      * BondClear (Task 14).
      */
     public void withdrawBond() {
-        long now = begin(BondGate.M_WITHDRAW_BOND);
+        long now = begin(OPEN);
         byte[] node = Enc.key(initiator);
         Bond b = bonds.bond(node);
         if (b == null || !b.held()) {
             throw Err.err("state", "no bond");
         }
         if (linked() && b.locked) {
-            if (life.holdsBond(Enc.of(node))) {
+            if (bonds.holdsBond(Enc.of(node))) {
                 throw Err.err("blocked", "end of life");
             }
             if (!b.everMember) {
@@ -454,15 +484,45 @@ public class CsUsdcBonds extends SmartContract {
 
     /** releaseExcessBond (A, §5.6.3 item 5; Task 14). */
     public BigDecimal releaseExcessBond(String nodeWallet) {
-        begin(BondGate.M_RELEASE_EXCESS);
+        begin(0);
         throw todo();
     }
 
     // ---- slashing and reserve (§5.6.4; Tasks 13-14) --------------------------------------------
 
-    /** slashUnbound (A, §5.6.3 item 2; Task 13): an inert or missing bond throws `state` (revision 9.7). */
+    /** Whether FalseClaim id (0 ≤ id < 2,048) was received. */
+    private boolean falseDone(long id) {
+        return (falseIds[(int) (id >>> 6)] >>> id & 1) != 0;
+    }
+
+    /**
+     * Slashes b at once (spec §5.6.4): bondCs to the reserve, its 10 % earmarked for the prover unless the prover is
+     * the node wallet or its csReturn (a self-proof still slashes, no share); every key of the node wallet stops
+     * counting (M7); the slash record (falseId, -1 for slashUnbound) is the source of Slashed (`slashes` source end,
+     * key slashId, recordHash = hashStruct(Slashed) with bridge = Registry's key). Returns the slashId.
+     */
+    private long slash(Bond b, String signer, byte[] prover, long falseId, long now) {
+        byte[] s20 = Enc.evm20(signer);
+        long cs = b.cs;
+        long id = bonds.addSlash(b.node, s20, now, prover, cs, Arrays.equals(prover, b.node) || Arrays.equals(prover, b.ret),
+                falseId);
+        ends[SLASHES].add(Long.toString(id), Enc.hash(Enc.text(Cert.type(Cert.C_SLASHED)), bridge(), Enc.u64(id), b.node,
+                Enc.addr(s20), Enc.u64(now), prover, Enc.u64(cs)));
+        b.slashId = id;
+        b.cs = 0;
+        bonds.markSlashed(b.node);
+        return id;
+    }
+
+    /**
+     * slashUnbound (A, §5.6.3 item 2, N5): slashes, with the caller as prover, the locked held bond of a member of
+     * Bonds' copy whose current key in the copy is not bound to its current life 7 days after the set that made it
+     * current applied (or after the bond was bound, if later). An inert or missing bond throws `state` (revision
+     * 9.7); a full signerKeys table `limit` (P1: nothing could be bound); a bound key or a non-member `state`;
+     * before the 7 days `time`. Returns the slashId.
+     */
     public long slashUnbound(String nodeWallet) {
-        begin(BondGate.M_SLASH_UNBOUND);
+        long now = begin(0);
         Bond b = bonds.bond(Enc.key(nodeWallet));
         if (b == null || !b.locked) {
             throw Err.err("state", "inert");
@@ -470,24 +530,30 @@ public class CsUsdcBonds extends SmartContract {
         if (bonds.keys.length / Bonds.KEY >= Bonds.MAX_KEYS) {
             throw Err.err("limit", "keys");
         }
-        throw todo();
+        if (!b.held() || !b.member || bonds.current(b.setKey) == b) {
+            throw Err.err("state", "bound");
+        }
+        if (now < b.setKeyAt + APPLICANT_MS) {
+            throw Err.err("time", "unbound");
+        }
+        return slash(b, b.setKey, Enc.key(initiator), -1, now);
     }
 
     /** appeal (the slashed node wallet, within 30 days; Task 14). */
     public void appeal(long slashId, String evidenceHash) {
-        begin(BondGate.M_APPEAL);
+        begin(0);
         throw todo();
     }
 
     /** returnSlash (A, from appealAt + 60 days unless upheld; Task 14). */
     public BigDecimal returnSlash(long slashId) {
-        begin(BondGate.M_RETURN_SLASH);
+        begin(0);
         throw todo();
     }
 
     /** payReserve (A, one entry of an executed reserve decision; Task 14). */
     public BigDecimal payReserve(long proposalId, int index) {
-        begin(BondGate.M_PAY_RESERVE);
+        begin(0);
         throw todo();
     }
 
@@ -497,7 +563,7 @@ public class CsUsdcBonds extends SmartContract {
     @Getter
     public String getState() {
         boolean l = linked();
-        return core.state + "|" + (life.blocked ? 1 : 0) + "|" + (l ? core.copy.nonce : -1) + "|" + bonds.bonds.size() + "|"
+        return core.state + "|" + (bonds.blocked ? 1 : 0) + "|" + (l ? core.copy.nonce : -1) + "|" + bonds.bonds.size() + "|"
                 + bonds.deps.length / Bonds.DEP + "|" + (l ? bonds.unbonded(members(), false) : "") + "|"
                 + (l ? bonds.unbonded(members(), true) : "");
     }
@@ -507,16 +573,16 @@ public class CsUsdcBonds extends SmartContract {
     public String getBounds() {
         return bonds.bonds.size() + "/" + Bonds.MAX_BONDS + "|" + bonds.deps.length / Bonds.DEP + "/" + Bonds.MAX_DEPOSITS
                 + "|" + bonds.keys.length / Bonds.KEY + "/" + Bonds.MAX_KEYS + "|" + bonds.wallets.length / Bonds.WAL + "/"
-                + Bonds.MAX_WALLETS + "|" + reserve.slashes.size() + "/" + Reserve.MAX_SLASHES + "|"
-                + reserve.payouts.size() + "/" + Reserve.MAX_LISTS + "|" + decisions.pending.size() + "/"
+                + Bonds.MAX_WALLETS + "|" + bonds.slashes.length / Bonds.SL + "/" + Bonds.MAX_SLASHES + "|"
+                + bonds.payouts.size() + "/" + Bonds.MAX_LISTS + "|" + decisions.pending.size() + "/"
                 + Decisions.MAX_PENDING + "|" + decisions.seqs.last.size() + "/" + Decisions.MAX_SUBJECTS + "|"
-                + life.releases.size() + "/" + Life.MAX_RELEASES;
+                + bonds.releases.size() + "/" + Bonds.MAX_RELEASES;
     }
 
     /** Bonds' CS: bonds|deposits|reserve (§10 I4: CS received − CS emitted). */
     @Getter
     public String getAccounts() {
-        return Amt.dec(bonds.bondTotal()) + "|" + Amt.dec(bonds.depositTotal()) + "|" + Amt.dec(reserve.total);
+        return Amt.dec(bonds.bondTotal()) + "|" + Amt.dec(bonds.depositTotal()) + "|" + Amt.dec(bonds.total);
     }
 
     /** bondAmount|MIN_BOND (no param key, Decision 21). */
@@ -551,7 +617,7 @@ public class CsUsdcBonds extends SmartContract {
     }
 
     /**
-     * By Decision 7 keys: Genesis, SignerSet none|applied; RelayerStatus (nodeWallet:seq) the channel answers of
+     * By Decision 7 keys: Genesis, SignerSet, FalseClaim (falseId: received, slashed or counted) none|applied; RelayerStatus (nodeWallet:seq) the channel answers of
      * §7.11 by the wallet's statusSeq (applied, received, late, stale, none); Decision (proposalId) pending <ms>,
      * applied (received in the window) or none.
      */
@@ -563,6 +629,8 @@ public class CsUsdcBonds extends SmartContract {
                 return core.genesis != null ? "applied" : "none";
             case "SignerSet":
                 return linked() && n >= 0 && n <= core.copy.nonce ? "applied" : "none";
+            case "FalseClaim":
+                return n >= 0 && n < MAX_FALSE_ID && falseDone(n) ? "applied" : "none";
             case "RelayerStatus":
                 int c = key.indexOf(':');
                 byte[] node = c < 0 ? null : Enc.keyOrNull(key.substring(0, c));
@@ -603,12 +671,12 @@ public class CsUsdcBonds extends SmartContract {
 
     @Getter
     public String getSlash(long slashId) {
-        return reserve.text(slashId);
+        return bonds.slashText(slashId);
     }
 
     @Getter
     public String getReserve() {
-        return reserve.text();
+        return bonds.reserveText();
     }
 
 //! module: Err
@@ -1276,6 +1344,7 @@ public class CsUsdcBonds extends SmartContract {
         };
         static final int C_SIGNER_SET = 0;
         static final int C_GENESIS = 1;
+        static final int C_SLASHED = 7;
         static final int C_RELAYER_FLAG = 8;
         static final int C_RELAYER_STATUS = 9;
         static final int C_VOTE_OUTCOME = 11;
@@ -2394,7 +2463,7 @@ public class CsUsdcBonds extends SmartContract {
     }
 
 //! module: Bonds
-//! requires: Amt Cert Enc Err Recs
+//! requires: Amt Cert Enc Err Recs VaultView
 //! consts: BOND_INITIAL BOND_MIN_PAYMENT
     /**
      * A bound bond (spec §5.6.1 `bonds`, §5.6.3): one life of a node wallet. Its Polygon wallet, csReturn, the
@@ -2591,6 +2660,11 @@ public class CsUsdcBonds extends SmartContract {
             }
         }
 
+        /** Marks node slashed (M7: none of its keys counts again but for SignerSet). */
+        void markSlashed(byte[] node) {
+            Recs.putInt(wallets, wallet(node, true) * WAL + 52, 1);
+        }
+
         /** Whether Bonds ever slashed node (M7). */
         boolean slashed(byte[] node) {
             int i = wallet(node, false);
@@ -2601,6 +2675,16 @@ public class CsUsdcBonds extends SmartContract {
 
         private int keyIndex(String evm) {
             return Recs.find(keys, KEY, Enc.evm20(evm), 20);
+        }
+
+        /**
+         * The bond whose current life the key evm is bound to (its node wallet's bond record and key life == b.life),
+         * or null: a key of an earlier life never reaches a later bond (Task 13 carry).
+         */
+        Bond current(String evm) {
+            int i = keyIndex(evm);
+            Bond b = i < 0 ? null : bond(Recs.slice(keys, i * KEY + 20, 32));
+            return b != null && Recs.getInt(keys, i * KEY + 68) == b.life ? b : null;
         }
 
         /** The node wallet a key is bound to, or null. */
@@ -2730,11 +2814,8 @@ public class CsUsdcBonds extends SmartContract {
         void lockSet0(Members set0, long signed, long now) {
             Bond[] bs = new Bond[set0.nodes.length];
             for (int i = 0; i < bs.length; i++) {
-                int k = Recs.find(keys, KEY, Enc.evm20(set0.signers[i]), 20);
                 Bond b = bond(set0.nodes[i]);
-                if (k < 0 || b == null || !b.held() || b.cs < bondAmount
-                        || Recs.cmp(keys, k * KEY + 20, set0.nodes[i], 32) != 0
-                        || Recs.getInt(keys, k * KEY + 68) != b.life) {
+                if (b == null || current(set0.signers[i]) != b || !b.held() || b.cs < bondAmount) {
                     throw Err.err("bond", "set 0");
                 }
                 bs[i] = b;
@@ -2782,9 +2863,8 @@ public class CsUsdcBonds extends SmartContract {
                 track(b, m, nonce, now);
             }
             for (String signer : m.signers) {
-                int k = Recs.find(keys, KEY, Enc.evm20(signer), 20);
-                Bond b = k < 0 ? null : bond(Recs.slice(keys, k * KEY + 20, 32));
-                if (b != null && Recs.getInt(keys, k * KEY + 68) == b.life) {
+                Bond b = current(signer);
+                if (b != null) {
                     b.listed = true;
                 }
             }
@@ -2806,113 +2886,106 @@ public class CsUsdcBonds extends SmartContract {
             return x;
         }
 
-        /** getState's lists: members of m without a locked, held bond (keys false), or whose key is not bound to them (keys true). */
+        /**
+         * getState's lists: members of m without a locked, held bond (keys false), or whose key is not bound to their
+         * current bond's life (keys true: an unbound key, a key of another wallet or of an earlier life, Task 13).
+         */
         String unbonded(Members m, boolean keysToo) {
             StringBuilder s = new StringBuilder();
             for (int i = 0; i < m.nodes.length; i++) {
                 Bond b = bond(m.nodes[i]);
-                byte[] k = keyNode(m.signers[i]);
-                if (keysToo ? k == null || !java.util.Arrays.equals(k, m.nodes[i]) : b == null || !b.locked || !b.held()) {
+                if (keysToo ? b == null || current(m.signers[i]) != b : b == null || !b.locked || !b.held()) {
                     s.append(s.length() == 0 ? "" : ",").append(Enc.encode(m.nodes[i]));
                 }
             }
             return s.toString();
         }
 
-        // ---- getters ----
-
-        /**
-         * getBond: nodeWallet|evmWallet|csReturn|bindNonce|bondCs|status|statusSeq|locked|exitNonce|exitAt|
-         * removedFromVaultAt|clearedExitNonce|excessReleaseAt|slashId ("" none).
-         */
-        String text(byte[] node) {
-            Bond b = bond(node);
-            return b == null ? "" : String.join("|", Enc.encode(node), b.evm, Enc.encode(b.ret), Long.toString(b.bindNonce),
-                    Amt.dec(b.cs), Integer.toString(b.status), Long.toString(statusSeq(node)), b.locked ? "1" : "0",
-                    Long.toString(b.exitNonce), Long.toString(b.exitAt), Long.toString(b.removedAt),
-                    Long.toString(b.clearedExit), Long.toString(b.excessAt), Long.toString(b.slashId));
-        }
-
-        /** getBondDeposit: amount|at ("" none). */
-        String depositText(byte[] w) {
-            int i = Recs.find(deps, DEP, w, 32);
-            return i < 0 ? "" : Amt.dec(Recs.getLong(deps, i * DEP + 32)) + "|" + Recs.getLong(deps, i * DEP + 40);
-        }
-
-        /** getKey: nodeWallet|from|until|lifeIndex ("" none). */
-        String keyText(String evm) {
-            byte[] e = Enc.bytes(evm, 20, "address");
-            int i = Recs.find(keys, KEY, e, 20);
-            return i < 0 ? "" : Enc.encode(Recs.slice(keys, i * KEY + 20, 32)) + "|" + Recs.getLong(keys, i * KEY + 52) + "|"
-                    + Recs.getLong(keys, i * KEY + 60) + "|" + Recs.getInt(keys, i * KEY + 68);
-        }
-    }
-
-//! module: Reserve
-//! requires: Amt Enc
-    /**
-     * One slash (spec §5.6.1 `slashes`, §5.6.4; the source of the Slashed certificate): its node wallet, the key,
-     * when, the prover, the CS that went to the reserve and what is left of it, the prover's 10 % and whether it
-     * was paid, the falseId it came from (-1: slashUnbound), the appeal (time, evidence hash) and whether an
-     * `uphold` applied (revision 9.7).
-     */
-    static final class Slash implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
-        long id;
-        byte[] node;
-        String signer;
-        long at;
-        byte[] prover;
-        long cs;
-        long left;
-        long proverShare;
-        boolean proverPaid;
-        long falseId = -1;
-        long appealAt;
-        byte[] evidence;
-        boolean upheld;
-    }
-
-    /**
-     * The slash reserve (spec §5.6.1, §5.6.4), slimmed for revision 9.6 (no pooled reserve, no compaction here):
-     * the total, the slash records (the last 256, Task 13) and the executed reserve payout lists still to pay (at
-     * most 4 lists of 16 entries node32 ‖ units(8) ‖ paid(1), Task 14). Task 12 holds the state and the getters.
-     */
-    static final class Reserve implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
+        // ---- slash reserve (the former Reserve module, merged here for size, lever 3) ----
+        // The slash reserve (spec §5.6.1, §5.6.4), slimmed for revision 9.6 (no pooled reserve here): the total, the slash
+        // records (the source of Slashed) and the executed reserve payout lists still to pay (at most 4 lists of 16
+        // entries node32 ‖ units(8) ‖ paid(1), Task 14).
+        // 
+        // Slash records (Task 13, packed for the state budget): the last 256 in slashId order, record i holding slashId
+        // nextId − n + i, each SL bytes node32 ‖ signer20 ‖ slashedAt(8) ‖ prover32 ‖ reserveCs(8) ‖ left(8) ‖
+        // falseId(4, -1: slashUnbound) ‖ appealAt(8) ‖ evidence32 ‖ flags(1: 1 self-proof, no prover share; 2 prover
+        // share paid; 4 upheld). The prover share is 10 % of reserveCs rounded down, 0 for a self-proof.
         static final int MAX_SLASHES = 256;
         static final int MAX_LISTS = 4;
         static final int MAX_ENTRIES = 16;
         static final int PAY = 41;
+        static final int SL = 153;
+        static final int SELF = 1;
+        static final int PAID = 2;
+        static final int UPHELD = 4;
+        /** The reserve total (10^-6 CS) and the next slashId. */
         long total;
         long nextId;
-        final java.util.TreeMap<Long, Slash> slashes = new java.util.TreeMap<>();
+        byte[] slashes = Recs.EMPTY;
         /** proposalId -> packed entries. */
         final java.util.TreeMap<Long, byte[]> payouts = new java.util.TreeMap<>();
+
+        /** The offset of slash id's record, or -1 (never made, or older than the last 256). */
+        int slashAt(long id) {
+            long i = id - nextId + slashes.length / SL;
+            return id < nextId && i >= 0 ? (int) i * SL : -1;
+        }
+
+        /**
+         * Records a new slash (its CS added to total) and returns its slashId; the 257th evicts the oldest record.
+         * self: the prover is the slashed node wallet or its csReturn (no prover share).
+         */
+        long addSlash(byte[] node, byte[] signer20, long now, byte[] prover, long cs, boolean self, long falseId) {
+            byte[] r = Recs.rec(SL, node);
+            System.arraycopy(signer20, 0, r, 32, 20);
+            Recs.putLong(r, 52, now);
+            System.arraycopy(prover, 0, r, 60, 32);
+            Recs.putLong(r, 92, cs);
+            Recs.putLong(r, 100, cs);
+            Recs.putInt(r, 108, (int) falseId);
+            r[152] = (byte) (self ? SELF : 0);
+            byte[] s = slashes.length / SL >= MAX_SLASHES ? Recs.remove(slashes, SL, 0) : slashes;
+            slashes = Recs.insert(s, SL, s.length / SL, r);
+            total += cs;
+            return nextId++;
+        }
+
+        /** The prover share of the record at o: 10 % of reserveCs rounded down, 0 for a self-proof. */
+        long share(int o) {
+            return (slashes[o + 152] & SELF) != 0 ? 0 : Recs.getLong(slashes, o + 92) / 10;
+        }
 
         /** The prover shares not yet paid. */
         long unpaidShares() {
             long s = 0;
-            for (Slash x : slashes.values()) {
-                s += x.proverPaid ? 0 : x.proverShare;
+            for (int o = 0; o < slashes.length; o += SL) {
+                s += (slashes[o + 152] & PAID) != 0 ? 0 : share(o);
             }
             return s;
         }
 
         /**
          * getSlash: the Slashed fields in catalogue order (slashId|nodeWallet|signer|slashedAt|prover|reserveCs), then
-         * reserveLeft|proverShare|proverPaid|falseId|appealAt|evidenceHash|upheld ("" none).
+         * reserveLeft|proverShare|proverPaid|falseId|appealAt|evidenceHash|upheld ("" none; evidenceHash "" before
+         * an appeal).
          */
-        String text(long id) {
-            Slash s = slashes.get(id);
-            return s == null ? "" : String.join("|", Long.toString(s.id), Enc.encode(s.node), s.signer,
-                    Long.toString(s.at), Enc.encode(s.prover), Amt.dec(s.cs), Amt.dec(s.left), Amt.dec(s.proverShare),
-                    s.proverPaid ? "1" : "0", Long.toString(s.falseId), Long.toString(s.appealAt),
-                    s.evidence == null ? "" : Enc.of(s.evidence), s.upheld ? "1" : "0");
+        String slashText(long id) {
+            int o = slashAt(id);
+            if (o < 0) {
+                return "";
+            }
+            byte[] s = slashes;
+            int f = s[o + 152];
+            long appeal = Recs.getLong(s, o + 112);
+            return String.join("|", Long.toString(id), Enc.encode(Recs.slice(s, o, 32)), Enc.of(Recs.slice(s, o + 32, 20)),
+                    Long.toString(Recs.getLong(s, o + 52)), Enc.encode(Recs.slice(s, o + 60, 32)),
+                    Amt.dec(Recs.getLong(s, o + 92)), Amt.dec(Recs.getLong(s, o + 100)), Amt.dec(share(o)),
+                    (f & PAID) != 0 ? "1" : "0", Integer.toString(Recs.getInt(s, o + 108)), Long.toString(appeal),
+                    appeal == 0 ? "" : Enc.of(Recs.slice(s, o + 120, 32)), (f & UPHELD) != 0 ? "1" : "0");
         }
 
         /** getReserve: total|unpaidProverShares|payouts (proposalId:paid/entries, comma-joined). */
-        String text() {
+        String reserveText() {
             StringBuilder b = new StringBuilder();
             for (java.util.Map.Entry<Long, byte[]> e : payouts.entrySet()) {
                 int paid = 0;
@@ -2925,19 +2998,13 @@ public class CsUsdcBonds extends SmartContract {
             }
             return Amt.dec(total) + "|" + Amt.dec(unpaidShares()) + "|" + b;
         }
-    }
 
-//! module: Life
-//! requires: Bonds Cert Enc VaultView
-    /**
-     * Bonds' end of life (spec §5.6.5, Q2-B): the block (blocked, blockedAt = the executedAt of the block decision,
-     * the members of Bonds' copy at the block) and the applied bondRelease decisions (node wallets released early,
-     * at most 64, and `final`). Gov decides when the end-of-life rules hold; Bonds keeps only its hard checks
-     * (holds, at a bondRelease's arrival and again at its application, Task 14). An applied bondRelease only lifts
-     * the end-of-life hold of the bond-out paths, which keep their other rules.
-     */
-    static final class Life implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
+        // ---- end of life (spec §5.6.5, Q2-B; the former Life module, merged here for size, lever 3) ----
+        // The block (blocked, blockedAt = the executedAt of the block decision, the members of Bonds' copy at the
+        // block) and the applied bondRelease decisions (node wallets released early, at most 64, and `final`). Gov
+        // decides when the end-of-life rules hold; Bonds keeps only its hard checks (holds, at a bondRelease's arrival
+        // and again at its application, Task 14). An applied bondRelease only lifts the end-of-life hold of the
+        // bond-out paths, which keep their other rules.
         static final long DAY_MS = 86_400_000L;
         static final long EARLY_MS = 365L * DAY_MS;
         static final long FINAL_MS = 730L * DAY_MS;
@@ -2968,60 +3035,33 @@ public class CsUsdcBonds extends SmartContract {
         boolean holdsBond(String node) {
             return blocked && atBlock.contains(node) && !released && !releases.contains(node);
         }
-    }
 
-//! module: BondGate
-//! requires: Err
-    /**
-     * Bonds' rows of the state matrix (spec §5.12; a per-contract name, Task 9 ruling): Unlinked before the
-     * genesis, then Normal, with the block on top. Bonds has no pause. Getters and relay are open in every state
-     * (relay accepts only Genesis before Normal, in the contract). A closed column throws `state`, a Normal
-     * method closed by the block `blocked`.
-     */
-    static final class BondGate {
-        static final int UNLINKED = 1;
-        static final int NOT_BLOCKED = 2;
-        static final int M_RELAY = 0;
-        static final int M_BOND = 1;
-        static final int M_BIND = 2;
-        static final int M_BIND_UPDATE = 3;
-        static final int M_LOCK = 4;
-        static final int M_LEAVE = 5;
-        static final int M_WITHDRAW_DEPOSIT = 6;
-        static final int M_WITHDRAW_BOND = 7;
-        static final int M_RELEASE_EXCESS = 8;
-        static final int M_SLASH_UNBOUND = 9;
-        static final int M_APPEAL = 10;
-        static final int M_RETURN_SLASH = 11;
-        static final int M_PAY_RESERVE = 12;
-        /** Per method, the bits above. */
-        static final int[] ROWS = {
-            UNLINKED,                           // relay
-            UNLINKED | NOT_BLOCKED,             // payable bond
-            UNLINKED | NOT_BLOCKED,             // bindBond
-            UNLINKED,                           // bindUpdate
-            0,                                  // lockBond
-            0,                                  // leaveBond
-            UNLINKED,                           // withdrawBondDeposit
-            UNLINKED,                           // withdrawBond
-            0,                                  // releaseExcessBond
-            0,                                  // slashUnbound
-            0,                                  // appeal
-            0,                                  // returnSlash
-            0,                                  // payReserve
-        };
+        // ---- getters ----
 
-        private BondGate() {
+        /**
+         * getBond: nodeWallet|evmWallet|csReturn|bindNonce|bondCs|status|statusSeq|locked|exitNonce|exitAt|
+         * removedFromVaultAt|clearedExitNonce|excessReleaseAt|slashId ("" none).
+         */
+        String text(byte[] node) {
+            Bond b = bond(node);
+            return b == null ? "" : String.join("|", Enc.encode(node), b.evm, Enc.encode(b.ret), Long.toString(b.bindNonce),
+                    Amt.dec(b.cs), Integer.toString(b.status), Long.toString(statusSeq(node)), b.locked ? "1" : "0",
+                    Long.toString(b.exitNonce), Long.toString(b.exitAt), Long.toString(b.removedAt),
+                    Long.toString(b.clearedExit), Long.toString(b.excessAt), Long.toString(b.slashId));
         }
 
-        static void check(int method, boolean linked, boolean blocked) {
-            int row = ROWS[method];
-            if (!linked && (row & UNLINKED) == 0) {
-                throw Err.err("state", "closed");
-            }
-            if (blocked && (row & NOT_BLOCKED) != 0) {
-                throw Err.err("blocked", "closed");
-            }
+        /** getBondDeposit: amount|at ("" none). */
+        String depositText(byte[] w) {
+            int i = Recs.find(deps, DEP, w, 32);
+            return i < 0 ? "" : Amt.dec(Recs.getLong(deps, i * DEP + 32)) + "|" + Recs.getLong(deps, i * DEP + 40);
+        }
+
+        /** getKey: nodeWallet|from|until|lifeIndex ("" none). */
+        String keyText(String evm) {
+            byte[] e = Enc.bytes(evm, 20, "address");
+            int i = Recs.find(keys, KEY, e, 20);
+            return i < 0 ? "" : Enc.encode(Recs.slice(keys, i * KEY + 20, 32)) + "|" + Recs.getLong(keys, i * KEY + 52) + "|"
+                    + Recs.getLong(keys, i * KEY + 60) + "|" + Recs.getInt(keys, i * KEY + 68);
         }
     }
 }

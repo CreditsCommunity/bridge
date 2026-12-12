@@ -91,8 +91,8 @@ def test_bond_inert_until_lock_bond(deploy, clock):
         assert b.bond(a)["status"] == "-1" and b.bond(a)["statusSeq"] == str(10 + len(a.label))
     withdraws(b, before)                                          # inert: at any time, even a member
     b.c.ok(after.node, "lockBond")
-    assert b.refused(b.false_claim(after.signer(0)), "state") == "state: todo"     # reachable (Task 13 slashes)
-    assert b.c.fails(b.relayer, "slashUnbound", cm.S(after.b58), prefix="state") == "state: todo"
+    assert b.c.fails(b.relayer, "slashUnbound", cm.S(after.b58), prefix="state") == "state: bound"   # reachable
+    assert b.c.relay(b.relayer, b.false_claim(after.signer(0))) == "applied"     # reachable: slashed (Task 13)
     assert b.status(after, 20, RS_ACTIVE) == "applied"
     assert b.bond(after)["status"] == str(RS_ACTIVE)
     b.c.fails(after.node, "withdrawBond", prefix="state")         # a locked member keeps its bond

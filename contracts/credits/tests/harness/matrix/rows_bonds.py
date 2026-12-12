@@ -1,5 +1,6 @@
-"""Bonds' rows of the certificate matrix (plan Task 12): Genesis (more than half of set 0, every set-0 bond bound),
-SignerSet (T of the copy, the vault's rule) and RelayerStatus (majority, per-wallet seq).
+"""Bonds' rows of the certificate matrix (plan Tasks 12-13): Genesis (more than half of set 0, every set-0 bond bound),
+SignerSet (T of the copy, the vault's rule), RelayerStatus (majority, per-wallet seq) and FalseClaim (majority,
+falseId once in a 2,048-bit done-set; the genesis locked every founder, so it slashes).
 
 Targets: "Bonds" is the contract after its genesis; "Bonds(unlinked)" a fresh one whose founders are bonded and
 bound, for the Genesis row.
@@ -40,7 +41,7 @@ class Env:
 
     def need(self, row):
         n = len(self.founders)
-        return n // 2 + 1 if row.type in ("Genesis", "RelayerStatus") else max(2, min(n // 2 + 1, 7))
+        return n // 2 + 1 if row.type in ("Genesis", "RelayerStatus", "FalseClaim") else max(2, min(n // 2 + 1, 7))
 
     def state(self, c):
         return c.get("getState") + "#" + c.get("getSignerSet", cm.L(-1)) + "#" + c.get("getGenesis") + "#" + \
@@ -63,6 +64,10 @@ def status(env):
     return env.signer.cert("RelayerStatus", [7, 0, env.founders[0].node, benv.RS_INACTIVE, env.founders[0].ret, 0, 0])
 
 
+def false_claim(env):
+    return env.signer.cert("FalseClaim", [5, env.founders[0].signer(), 3, b"\x11" * 32, cm.key("b-prover"), env.clock.now])
+
+
 ROWS = [
     Row("Genesis", "Bonds(unlinked)", lambda env: env.genesis,
         {"threshold_edge", "replay", "replay_same_block", "noncanonical"}),
@@ -71,4 +76,6 @@ ROWS = [
     Row("RelayerStatus", "Bonds", status,
         {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis", "superseded_seq"},
         older=older_status, superseding=True),
+    Row("FalseClaim", "Bonds", false_claim,
+        {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}),
 ]

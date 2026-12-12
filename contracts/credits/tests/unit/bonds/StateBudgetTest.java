@@ -2,8 +2,8 @@
  * Bonds' whole state at its bounds (plan Task 12, S16; spec §5.11, target 400 KB): a full genesis and a copy of 64
  * members, 64 bond records with every field set, 2,048 signer keys, 2,048 wallet records (statusSeq, nonce floor,
  * lives, slashed), 64 deposits, the decision table (256 subjects of 80 characters, 16 pending of 1,200), five
- * channel ends with the statuses and decisions SeqWins, two snapshots. Tasks 13-14 add the slashes, the falseIds
- * done-set, the payout lists and the releases.
+ * channel ends with the statuses and decisions SeqWins, two snapshots; Task 13: 256 packed slash records and the
+ * 2,048-bit falseIds done-set (256 B). Task 14 adds the payout lists and the releases.
  */
 final class StateBudgetTest {
 
@@ -68,6 +68,11 @@ final class StateBudgetTest {
         for (CsUsdcBonds.Chan c : x.ends) {
             c.add("9223372036854775807", Keys.key(8, 1));
         }
+        byte[] sl = new byte[CsUsdcBonds.Bonds.MAX_SLASHES * CsUsdcBonds.Bonds.SL];
+        java.util.Arrays.fill(sl, (byte) 0x7f);
+        s.slashes = sl;
+        s.total = s.nextId = Long.MAX_VALUE;
+        java.util.Arrays.fill(x.falseIds, -1L);
         x.statusWin.first(Long.MAX_VALUE - 1);
         x.decisionWin.first(Long.MAX_VALUE - 1);
         long[] v = new long[5];
@@ -86,6 +91,8 @@ final class StateBudgetTest {
         BudgetSupport.part("signer keys (2,048)", x.bonds.keys);
         BudgetSupport.part("wallets: statusSeq, nonce floor (2,048)", x.bonds.wallets);
         BudgetSupport.part("deposits (64)", x.bonds.deps);
+        BudgetSupport.part("slash records (256, packed)", x.bonds.slashes);
+        BudgetSupport.part("falseIds done-set (2,048 bits)", x.falseIds);
         BudgetSupport.part("decisions (256 subjects, 16 pending)", x.decisions);
         BudgetSupport.part("channel ends (5), SeqWins (2), snapshots", new Object[] {x.ends, x.statusWin, x.decisionWin,
             x.snap});

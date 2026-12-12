@@ -293,6 +293,11 @@ Tasks 13-14 (the rules still to build): `FalseClaim` slashing with the 2,048-bit
 and `getCertDone` answers ≈ 0.7: **≈ 93-95 KB pruned, stream ≈ 95-97 KB**, above the 90,000 B target (a warning,
 Decision 19; the stop rule applies to the measure), below the gate. The spec's 77.5 KB assumed the ProGuard saving and
 lever 2/L6. The lib share grew by 11 B in Exchange (the genesis hook takes the recovered-signer mask).
+Task 13 (Bonds slashing): with `FalseClaim`, `slashUnbound`, the `Slashed` source, the done-set and lever 3 (the
+`Reserve` and `Life` modules merged into `Bonds`, `BondGate` into the outer class, the `Slash` object replaced by packed
+records, one current-life key lookup shared by the genesis lock, the copy marks and the lists): **79,218 B pruned** (27
+classes, 88.0 % of the target), **stream 81,120 B** (80.8 % of the gate); no L6. Projection after Task 14 (≈ 8.5-10.5
+KB of rules left): ≈ 87.7-89.7 KB pruned, stream ≈ 89.6-91.6 KB.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -414,9 +419,9 @@ for the whole session. `compare_traces.py` ignores only the deploy-time token st
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 
 Relayer CS bonds (spec §5.6.3-§5.6.5, §5.14 step 6). Modules: `shared/Bind` (the `Bind` and `Leave` messages,
-`creditsContract` a parameter: `REGISTRY_KEY` here), `shared/VaultView`, `bonds/Bonds` (`Bond` records and the packed
-deposits, keys and wallet tables), `bonds/Reserve` (`Slash` and the reserve, slimmed: no pool, no compaction),
-`bonds/Life` (the block and the releases), `bonds/BondGate` (the state matrix; a per-contract module name). Wave 1, no
+`creditsContract` a parameter: `REGISTRY_KEY` here), `shared/VaultView`, `bonds/Bonds` (`Bond` records, the packed
+deposits, keys and wallet tables, the packed slash records and the reserve, the block and the releases; Task 13 merged
+the former `Reserve` and `Life` modules into it and the state matrix `BondGate` into the outer class, lever 3). Wave 1, no
 `SET0_HASH`, forbids `Json`, types `VaultView RelayerStatus Decision FalseClaim BondClear` received and `Slashed`
 emitted, `"bounds": "pending:T14"`. Constants `BOND_INITIAL` 100,000, `MIN_BOND` 50,000 and `BOND_MIN_PAYMENT` 10,000
 CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant changes them
@@ -442,12 +447,13 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
 - **Lock** (revisions 9.7 and 9.8). The genesis (`Genesis.checkBonded`) needs every set-0 member's bond held, at least
   `bondAmount`, with its set-0 key bound in its current life (`bond`), and locks only the members whose signature the
   engine recovered (the hook gets the member-index mask). Every other bond is inert until its owner's `lockBond()`:
-  membership locks nothing, a `FalseClaim` or `slashUnbound` naming it throws `state: inert`, a `RelayerStatus` updates
+  membership locks nothing, a `FalseClaim` or `slashUnbound` naming it throws `state: inert` (not recorded), a `RelayerStatus` updates
   only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
   locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
   good. Keys of a bond ever locked or listed stay forever (M1); the wallet record (nonce floor, `statusSeq`) stays. `getState` lists `unbonded` (members without a
-  locked held bond) and `unboundKeys` (members whose key in the copy is not bound to them). A second genesis is `done`
+  locked held bond) and `unboundKeys` (members whose key in the copy is not bound to their current bond's life: a key of an earlier life
+  counts as unbound, Task 13). A second genesis is `done`
   before the hook.
 - **Statuses** (`RelayerStatus`, majority): applied when its `seq` is above the wallet's `statusSeq` (2,048 wallets,
   kept after compaction, N7; seqs start at 1), also for a wallet with no bond. A locked bond mirrors it and starts
@@ -465,13 +471,29 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
 - **Copy and decisions.** `SignerSet` is applied as the vault does, with no exclusion (M7); the slashed mask (wallets
   Bonds slashed, Task 13) is computed from the current copy at each count, for the other types only. Bonds tracks
   each bond's membership (exitNonce, exitAt, the key the copy lists and since when). `Decision` goes through
-  `Decisions` with `decisions.bonds` counted by a `SeqWin` over `proposalId`: the block applies at once (`Life`);
+  `Decisions` with `decisions.bonds` counted by a `SeqWin` over `proposalId`: the block applies at once;
   `bond`, `reserve` and `bondRelease` throw `state: todo` until Task 14, `param` `state`.
+- **Slashing** (Task 13; spec 9.8 §5.6.4, §5.6.3 item 2). `FalseClaim` (majority): `falseId` ≥ 2,048 `cap`; an id
+  in the 2,048-bit done-set (`falseIds`, 32 `long`s, no watermark or window) `done`; a key never bound `state:
+  unbound`, the key's wallet bond inert `state: inert`, neither recorded (review M-1, N-3: a refused id holds back
+  nothing). Otherwise the id is recorded and counted (`falseClaims` target end, key `falseId`): the locked held bond of
+  the key's **current life** is slashed (`applied`); a released or slashed bond, or a key of an earlier life, answers
+  `received` (a key never reaches a later life). A slash moves `bondCs` to the reserve (`bondCs` 0, `slashId` set),
+  earmarks 10 % (rounded down) for the prover unless the prover is the node wallet or its `csReturn`, marks the wallet
+  slashed (M7: none of its keys counts again but for `SignerSet`), and adds the record to the `slashes` source end (key
+  `slashId`, `hashStruct(Slashed)` with bridge = Registry's key). `slashUnbound(nodeWallet)` (anyone, the caller the
+  prover): a locked held bond of a member whose key in the copy is not bound to its current life, 7 days after the set
+  that made it current applied (or after the bond was bound, if later) (`time` before; `state` when bound, not a
+  member or inert; `limit` while the 2,048 keys are full, P1). Slash records: the last 256, packed (153 B: node,
+  signer, time, prover, reserveCs, left, falseId or -1, appeal time and evidence, flags self-proof/paid/upheld);
+  `getSlash` shows the `Slashed` fields then `reserveLeft|proverShare|proverPaid|falseId|appealAt|evidenceHash|upheld`.
+  `getCertDone("FalseClaim", id)`: `applied` once received (slashed or counted), else `none`.
 - **Executor finding.** The executor defines a contract's classes in name order: an anonymous `CsUsdcBonds$1`
   implementing `Genesis$Bonds` fails the deploy (`ClassNotFoundException: CsUsdcBonds$Genesis$Bonds`, official 1518),
   so the inner `Target` (sorted after it) is the genesis hook too.
 - Getters (text): `getBond`, `getBondDeposit`, `getKey`, `getSlash`, `getReserve` and the common ones. Worst-case state
-  (`unit/bonds/StateBudgetTest`): 353,954 B against 400 KB (keys 147 KB, wallets 115 KB, decisions 47 KB, bonds 28 KB).
+  (`unit/bonds/StateBudgetTest`): 393,342 B against 400 KB (keys 147 KB, wallets 115 KB, decisions 47 KB, slash
+  records 39 KB, bonds 28 KB; Task 13: 256 packed slash records and the 256-B done-set).
 
 ## Bounds (performance at the maximum state, Task 8)
 

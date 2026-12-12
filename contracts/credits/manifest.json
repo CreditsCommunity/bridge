@@ -10,6 +10,7 @@
     "CsUsdcLib": {
       "outer": "src/lib/LibOuter.java",
       "test": true,
+      "prune": false,
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
       "modules": ["Err", "Amt", "Enc", "Recs", "Keccak", "Secp", "Eip712", "Claims", "Json", "Merkle", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Flags"],
       "forbid": []

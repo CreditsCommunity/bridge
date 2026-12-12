@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble each contract's single Java file from its modules (plan Decision 1).
 
-    python3 contracts/credits/tools/assemble.py [--check] [--only NAME]
+    python3 contracts/credits/tools/assemble.py [--check] [--only NAME] [--no-prune]
 
 Modules live in contracts/credits/src/<dir>/<Name>.java, one module per file, at 4-space indent,
 with a header at the top of the file:
@@ -15,14 +15,17 @@ manifest.json holds the constant table ("consts": NAME -> type and default) and,
 declares), "modules" (in order), "forbid" (modules it must not include, directly or through
 "requires"), optionally "test": true marks a test-only contract (the aggregate CsUsdcLib, the
 probe CsUsdcProbe), which tools/build.py builds and measures but refuses to build for a deploy
-(--deploy), and optionally "types": the certificate types the contract accepts (plan Task 6b, L3).
+(--deploy), optionally "prune": false (the test aggregate CsUsdcLib only, which a test contract alone
+may carry: its modules stay verbatim), optionally "bounds": "pending:T<n>" (the contract has no
+bounds builder until Task n; printed on every run, never silent: plan Decision 17), and optionally
+"types": the certificate types the contract accepts (plan Task 6b, L3).
 With "types", every module line `<indent>"<type string>", // type:<Name>` whose <Name> is not
 listed (SignerSet and Genesis are always kept) becomes `<indent>null, // type:<Name>`, so the array
 keeps its indexes (Cert.C_*) and carries only the accepted strings; every listed name must have
 such a line. Without "types" the modules are copied verbatim.
 A contract that lists the Genesis module and is not test-only names its "wave" (spec §5.14 step 1,
-H6): wave 1 is CsUsdcRegistry or CsUsdcCustody and declares no SET0_HASH; wave 2 declares SET0_HASH.
-Genesis.checkBonded, the only genesis without a set-0 hash, may be called by CsUsdcCustody alone,
+H6; spec 9.6): wave 1 is CsUsdcRegistry or CsUsdcBonds and declares no SET0_HASH; wave 2 declares
+SET0_HASH. Genesis.checkBonded, the only genesis without a set-0 hash, may be called by CsUsdcBonds alone,
 which in turn may not call Genesis.check; a wave-2 Genesis.check passes SET0_HASH as its last
 argument; Genesis.verify is called by no contract (calls are found through any spacing).
 The outer file declares each of its constants on one line,
@@ -33,7 +36,11 @@ resolve to such a file. The outer file and the generated file each have exactly 
 at column 0, the contract's class: module code stays nested at 4-space indent.
 
 gen/<Contract>.java is the banner line, then the outer file with the marker line replaced by every
-listed module's file, verbatim, in manifest order, separated by one empty line. Files are UTF-8
+listed module's file, verbatim, in manifest order, separated by one empty line, then pruned by
+tools/prune.py (plan Decision 23: the members nothing reaches are cut from the module text; the
+outer file is never cut), except with "prune": false. The outer file of a pruned contract has nothing
+but its closing brace after the marker line, so the module text is everything from the first
+'//! module:' line. Pruning compiles with the pinned JDK (tools/build.py). Files are UTF-8
 with LF endings. The assembler fails (exit 1, naming the file or the chain) on a module that
 requires a module the contract does not list, a constant the contract does not declare, a
 forbidden module reached from a listed one, or any malformed header, manifest or outer file.
@@ -41,6 +48,8 @@ forbidden module reached from a listed one, or any malformed header, manifest or
 Without --check it writes gen/ (and, without --only, removes gen/*.java no contract produces).
 With --check it regenerates into a temporary directory and fails on any byte difference with gen/,
 a missing file or (without --only) a file no contract produces. gen/ is written only by this tool.
+With --no-prune it writes the unpruned text into build/unpruned/ (diagnostics, and the harness's
+pruned-against-unpruned comparison), never into gen/; it does not combine with --check.
 """
 import argparse
 import json
@@ -55,13 +64,14 @@ MARKER = "    //@MODULES\n"
 NAME = re.compile(r"[A-Z][A-Za-z0-9]*")
 CONST = re.compile(r"[A-Z][A-Z0-9_]*")
 TYPES = ("long", "String")
-CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test", "types", "wave"}
-# Genesis waves (spec §5.14 step 1, H6): Registry and Custody are deployed first, without SET0_HASH;
-# the other five after activateBootstrap, with SET0_HASH compiled in. Only Custody may accept a genesis
-# whose set 0 is attested by its own payload, and only through Genesis.checkBonded (every set-0 member's
-# bond bound and locked); Registry checks its recorded set 0 through Genesis.check.
-WAVE1 = {"CsUsdcRegistry", "CsUsdcCustody"}
-BONDED = "CsUsdcCustody"
+CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test", "types", "wave", "bounds", "prune"}
+# Genesis waves (spec §5.14 step 1, H6; spec 9.6): Registry and Bonds are deployed first, without
+# SET0_HASH; the other seven after activateBootstrap, with SET0_HASH compiled in. Only Bonds may accept a
+# genesis whose set 0 is attested by its own payload, and only through Genesis.checkBonded (every set-0
+# member's bond bound and locked); Registry checks its recorded set 0 through Genesis.check.
+WAVE1 = {"CsUsdcRegistry", "CsUsdcBonds"}
+BONDED = "CsUsdcBonds"
+BOUNDS = re.compile(r"pending:T[1-9][0-9]*")
 TYPE_LINE = re.compile(r'^(\s*)"[^"]*", // type:([A-Z][A-Za-z0-9]*)$', re.MULTILINE)
 ALWAYS_TYPES = {"SignerSet", "Genesis"}
 REQUIRED_KEYS = {"outer", "consts", "modules", "forbid"}
@@ -130,8 +140,8 @@ def load_manifest():
         if not NAME.fullmatch(name):
             raise Fail(f"{where}: not a class name")
         if not isinstance(c, dict) or not REQUIRED_KEYS <= set(c) <= CONTRACT_KEYS:
-            raise Fail(f"{where}: expected the keys {sorted(REQUIRED_KEYS)} (and optionally \"test\", \"types\", "
-                       f"\"wave\")")
+            raise Fail(f"{where}: expected the keys {sorted(REQUIRED_KEYS)} (and optionally "
+                       f"{', '.join(sorted(CONTRACT_KEYS - REQUIRED_KEYS))})")
         if not isinstance(c["outer"], str) or not c["outer"].startswith("src/") or not c["outer"].endswith(".java"):
             raise Fail(f'{where}: "outer" must be a src/.../*.java path')
         src = (ROOT / "src").resolve()
@@ -140,6 +150,11 @@ def load_manifest():
             raise Fail(f'{where}: "outer" {c["outer"]} resolves outside src/<dir>/ (to {rel(resolved)})')
         if "test" in c and not isinstance(c["test"], bool):
             raise Fail(f'{where}: "test" must be true or false')
+        if "prune" in c and (c["prune"] is not False or c.get("test") is not True):
+            raise Fail(f'{where}: "prune" may only be false, and only in a test contract (Decision 23: every '
+                       f'deployable contract is pruned)')
+        if "bounds" in c and not (isinstance(c["bounds"], str) and BOUNDS.fullmatch(c["bounds"])):
+            raise Fail(f'{where}: "bounds" must be "pending:T<n>" (the task that adds its bounds builder)')
         for k in ("consts", "modules", "forbid"):
             names(c[k], where, f'"{k}"')
         if "wave" in c and (isinstance(c["wave"], bool) or c["wave"] not in (1, 2)):
@@ -334,6 +349,9 @@ def assemble(name, c, table, mods):
         elif found:
             raise Fail(f"{where}: declares constant {k}, which {name} does not list in manifest.json")
 
+    if c.get("prune", True) and outer.split(MARKER, 1)[1].strip() != "}":
+        raise Fail(f"{where}: text after //@MODULES other than the closing brace; the pruner cuts the module "
+                   f"text, from the first '//! module:' line on, so the outer's code must come before the marker")
     genesis_waves(name, c, outer, mods)
     body = "\n".join(mods[m]["text"] for m in c["modules"])
     if "types" in c:
@@ -352,7 +370,25 @@ def assemble(name, c, table, mods):
     return out
 
 
-def generate(only):
+def pruned(name, text, reports=None):
+    """text pruned by tools/prune.py (cached under build/prune-cache/); the report goes into reports."""
+    tools = str(ROOT / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import build
+    import prune
+    try:
+        r = prune.prune_cached(name, text, build.jdk_home())
+    except (prune.Fail, build.Fail, OSError) as e:      # also a JDK that cannot be fetched: named, exit 1
+        raise Fail(f"{name}: prune: {e}")
+    if reports is not None:
+        reports[name] = r
+    return r.text
+
+
+def generate(only, prune=True, reports=None):
+    """{"<Contract>.java": text} for every contract (or only one), pruned unless prune is false or the
+    contract says "prune": false. reports, a dict, receives each prune report by contract name."""
     table, contracts = load_manifest()
     if only is not None and only not in contracts:
         raise Fail(f"--only {only}: no such contract in manifest.json")
@@ -367,7 +403,8 @@ def generate(only):
         if only is not None and name != only:
             continue
         try:
-            out[f"{name}.java"] = assemble(name, c, table, mods)
+            text = assemble(name, c, table, mods)
+            out[f"{name}.java"] = pruned(name, text, reports) if prune and c.get("prune", True) else text
         except Fail as e:
             errors.append(str(e))
     if errors:
@@ -386,14 +423,34 @@ def main(argv):
     ap = argparse.ArgumentParser(description="Assemble contracts/credits/gen/*.java from src/ and manifest.json")
     ap.add_argument("--check", action="store_true", help="regenerate into a temporary directory and compare with gen/")
     ap.add_argument("--only", metavar="NAME", help="only this contract")
+    ap.add_argument("--no-prune", action="store_true",
+                    help="write the unpruned text into build/unpruned/ (diagnostics; never gen/)")
     a = ap.parse_args(argv)
+    if a.check and a.no_prune:
+        ap.error("--no-prune does not combine with --check (gen/ holds the pruned text)")
     gen = ROOT / "gen"
+    reports = {}
     try:
-        files = generate(a.only)
+        files = generate(a.only, prune=not a.no_prune, reports=reports)
+        _, contracts = load_manifest()
     except Fail as e:
         for line in str(e).split("\n"):
             print(f"assemble.py: {line}", file=sys.stderr)
         return 1
+    for name, c in contracts.items():
+        if "bounds" in c and (a.only is None or a.only == name):
+            print(f"assemble.py: {name}: bounds {c['bounds']} (no bounds builder yet; the bounds job prints it "
+                  f"as pending)")
+    for name, r in reports.items():
+        print(f"assemble.py: {name}: pruned {r.bytes_before} -> {r.bytes_after} B of byte code, "
+              f"{len(r.dropped)} members cut, {r.kept} kept")
+
+    if a.no_prune:
+        out = ROOT / "build" / "unpruned"
+        write(out, files)
+        for fname in sorted(files):
+            print(f"assemble.py: wrote build/unpruned/{fname} (unpruned, diagnostics only)")
+        return 0
 
     if a.check:
         bad = []

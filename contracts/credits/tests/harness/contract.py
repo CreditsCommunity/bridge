@@ -5,9 +5,14 @@ Every test runs the deployable bytes: deploy_contract builds the contract with t
 (the pinned JDK, the constants given) and deploys its build/ classes as ByteCodeObjects sorted by
 name; the executor's own compile is never used. executor_harness (CreditsCommunity/node
 ci/contracts) is put on sys.path by conftest.py from --node.
+
+With CREDITS_UNPRUNED=1 in the environment every contract is built from its unpruned text
+(tools/assemble.py --no-prune) instead of the pruned gen/ file: CI runs the harness both ways and
+compares the traces, the proof that pruning changes no behaviour (plan Task 8b, Decision 23).
 """
 import hashlib
 import json
+import os
 import pathlib
 import sys
 
@@ -16,6 +21,7 @@ import executor_harness as h
 CREDITS = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(CREDITS / "tools"))
 
+import assemble  # noqa: E402
 import build  # noqa: E402
 
 DEFAULT_TIME_MS = 1_700_000_000_000
@@ -125,8 +131,14 @@ class Contract:
 _built = {}
 
 
+def unpruned():
+    """True when the harness builds the unpruned text (CREDITS_UNPRUNED=1)."""
+    return os.environ.get("CREDITS_UNPRUNED") == "1"
+
+
 def _key(name, consts):
-    return hashlib.sha256(json.dumps([name, sorted((consts or {}).items())]).encode()).hexdigest()[:12]
+    parts = [name, sorted((consts or {}).items())] + (["unpruned"] if unpruned() else [])
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:12]
 
 
 def build_dir(name: str, consts: dict = None) -> pathlib.Path:
@@ -140,7 +152,9 @@ def load_classes(name: str, consts: dict = None) -> list:
     k = (name, _key(name, consts))
     if k not in _built:
         out = build_dir(name, consts)
-        build.build(name, {kk: str(v) for kk, v in (consts or {}).items()}, out.parent, network=NETWORK_NAME)
+        text = assemble.generate(name, prune=False)[f"{name}.java"] if unpruned() else None
+        build.build(name, {kk: str(v) for kk, v in (consts or {}).items()}, out.parent, network=NETWORK_NAME,
+                    gen_text=text)
         files = sorted((out / "classes").glob("*.class"), key=lambda p: p.stem)   # class name, not file name
         _built[k] = [h.general.ByteCodeObject(name=p.stem, byteCode=p.read_bytes()) for p in files]
     return _built[k]

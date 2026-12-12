@@ -22,12 +22,14 @@ def run(root, *args):
 
 
 def tree(tmp_path):
-    """A copy of manifest.json, src/, gen/ and tools/ under tmp_path/contracts/credits."""
+    """A copy of manifest.json, src/, gen/, tools/ and tests/stubs (the pruner compiles against the API
+    stubs, Decision 23) under tmp_path/contracts/credits."""
     root = tmp_path / "contracts" / "credits"
     root.mkdir(parents=True)
     shutil.copy(CREDITS / "manifest.json", root / "manifest.json")
-    for d in ("src", "gen", "tools"):
+    for d in ("src", "gen", "tools", "tests/stubs"):
         shutil.copytree(CREDITS / d, root / d, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(CREDITS / "tests" / "variants.py", root / "tests" / "variants.py")   # build.py imports it
     return root
 
 
@@ -175,22 +177,6 @@ def test_header_grammar_enforced(tmp_path):
         assert "Bad.java" in r.stdout + r.stderr, what
 
 
-def test_module_copied_verbatim():
-    m = manifest(CREDITS)
-    assert m["contracts"], "no contract in manifest.json"
-    for name, c in m["contracts"].items():
-        # read_bytes: read_text() would turn CR LF into LF and hide a carriage return
-        gen = (CREDITS / "gen" / f"{name}.java").read_bytes().decode("utf-8")
-        assert gen.startswith(BANNER), name
-        assert "\r" not in gen, name
-        assert "//@MODULES" not in gen, name
-        for mod in c["modules"]:
-            src = next(CREDITS.glob(f"src/*/{mod}.java")).read_bytes().decode("utf-8")
-            if "types" in c and "// type:" in src:      # the type subset (L3): test_types_subset
-                continue
-            assert gen.count(src) == 1, f"{mod} not verbatim exactly once in gen/{name}.java"
-
-
 @pytest.mark.parametrize("case", ["extra key", "missing forbid", "type int", "test yes"])
 def test_manifest_schema_enforced(tmp_path, case):
     root = tree(tmp_path)
@@ -298,7 +284,7 @@ def test_types_subset_refused(tmp_path, types):
     assert "types" in r.stdout + r.stderr
 
 
-# ---- genesis waves (spec §5.14 step 1, H6; Task 7 security review) ------------------------------------
+# ---- genesis waves (spec §5.14 step 1, H6; Task 7 security review; spec 9.6: Bonds replaces Custody) ----------
 
 GENESIS_MODULES = ["Err", "Enc", "Keccak", "Secp", "Eip712", "Cert", "Genesis"]
 CONST_DECLS = {"EVM_CHAIN_ID": ("long", "137L"), "REGISTRY_KEY": ("String", '""'), "SET0_HASH": ("String", '""')}
@@ -320,57 +306,138 @@ def genesis_contract(root, name, consts, wave=None, call=None):
     save(root, m)
 
 
+def run_rules(root):
+    """The assembler's rule checks only: --no-prune (the stand-in outers above are not meant to compile)."""
+    return run(root, "--no-prune")
+
+
 BONDED_CALL = "Genesis.checkBonded(1L, null, \"\", \"\", \"\", null)"
 PLAIN_CALL = "Genesis.check(1L, null, \"\", \"\", \"\", \"\")"
 WAVE2_CALL = "Genesis.check(EVM_CHAIN_ID, f(g(1), 2), \"a,b\", \"\", REGISTRY_KEY, SET0_HASH )"
+WAVE1 = ["EVM_CHAIN_ID", "REGISTRY_KEY"]
+WAVE2 = ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"]
 
 
 @pytest.mark.parametrize("name,consts,wave,call", [
-    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2, WAVE2_CALL),
-    ("CsUsdcGov", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2, None),
+    ("CsUsdcToken", WAVE2, 2, WAVE2_CALL),
+    ("CsUsdcGov", WAVE2, 2, None),
+    ("CsUsdcMint", WAVE2, 2, WAVE2_CALL),
+    ("CsUsdcCustody", WAVE2, 2, WAVE2_CALL),
     ("CsUsdcRegistry", ["EVM_CHAIN_ID"], 1, PLAIN_CALL),
-    ("CsUsdcCustody", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 1, BONDED_CALL),
+    ("CsUsdcBonds", WAVE1, 1, BONDED_CALL),
 ])
 def test_genesis_wave_accepted(tmp_path, name, consts, wave, call):
     root = tree(tmp_path)
     genesis_contract(root, name, consts, wave, call)
-    r = run(root)
+    r = run_rules(root)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("name,consts,wave", [
+    ("CsUsdcRegistry", ["EVM_CHAIN_ID"], 1),
+    ("CsUsdcBonds", WAVE1, 1),
+    ("CsUsdcCustody", WAVE1, 1),      # Custody is wave 2 since spec 9.6
+    ("CsUsdcToken", WAVE1, 1),
+    ("CsUsdcMint", WAVE1, 1),
+    ("CsUsdcExchange", WAVE1, 1),
+])
+def test_wave1_is_registry_and_bonds(tmp_path, name, consts, wave):
+    root = tree(tmp_path)
+    genesis_contract(root, name, consts, wave, BONDED_CALL if name == "CsUsdcBonds" else None)
+    r = run_rules(root)
+    out = r.stdout + r.stderr
+    if name in ("CsUsdcRegistry", "CsUsdcBonds"):
+        assert r.returncode == 0, out
+    else:
+        assert r.returncode == 1 and name in out and "wave 1 is only CsUsdcBonds and CsUsdcRegistry" in out, out
+
+
+@pytest.mark.parametrize("name,consts,wave,call,ok", [
+    ("CsUsdcBonds", WAVE1, 1, BONDED_CALL, True),
+    # the self-attested genesis anchored by set-0 bonds is Bonds' alone
+    ("CsUsdcCustody", WAVE2, 2, BONDED_CALL, False),
+    ("CsUsdcRegistry", ["EVM_CHAIN_ID"], 1, BONDED_CALL, False),
+    ("CsUsdcTally", WAVE2, 2, BONDED_CALL, False),
+    ("CsUsdcTally", WAVE2, 2, "Genesis . checkBonded (1L, null, \"\", \"\", \"\", null)", False),
+    # Bonds anchors its genesis on the bonds: Genesis.check (needs a set-0 hash it does not have) is refused
+    ("CsUsdcBonds", WAVE1, 1, PLAIN_CALL, False),
+    ("CsUsdcBonds", WAVE1, 1, BONDED_CALL + " == Genesis .check (1L, null, \"\", \"\", \"\", \"\")", False),
+    # wave 1 has no SET0_HASH (Decision 3)
+    ("CsUsdcBonds", WAVE2, 1, BONDED_CALL, False),
+])
+def test_bonded_genesis_only_in_bonds(tmp_path, name, consts, wave, call, ok):
+    root = tree(tmp_path)
+    genesis_contract(root, name, consts, wave, call)
+    r = run_rules(root)
+    out = r.stdout + r.stderr
+    if ok:
+        assert r.returncode == 0, out
+    else:
+        assert r.returncode == 1 and name in out, out
+        assert ("checkBonded" in out) or ("SET0_HASH" in out), out
+        if "checkBonded" in call and name != "CsUsdcBonds":
+            assert "only CsUsdcBonds may use" in out, out
+
+
+@pytest.mark.parametrize("name,consts,call,ok", [
+    ("CsUsdcToken", WAVE2, WAVE2_CALL, True),
+    ("CsUsdcCustody", WAVE2, WAVE2_CALL, True),
+    ("CsUsdcToken", WAVE2, "Genesis.check(1L, null, \"\", \"\", REGISTRY_KEY, \"\")", False),
+    ("CsUsdcGov", WAVE2, "Genesis.check(1L, null, \"\", \"\", REGISTRY_KEY, SET0_HASH + \"\")", False),
+    ("CsUsdcAttest", WAVE2, "Genesis .check(1L, null, SET0_HASH, \"\", REGISTRY_KEY, other)", False),
+    ("CsUsdcCustody", WAVE2, "Genesis.check(1L, null, \"\", \"\", REGISTRY_KEY, SET0_HASH, x)", False),
+    # wave 2 must have SET0_HASH compiled in
+    ("CsUsdcAttest", WAVE1, None, False),
+    ("CsUsdcMint", WAVE1, None, False),
+])
+def test_second_wave_needs_set0_hash_last_arg(tmp_path, name, consts, call, ok):
+    root = tree(tmp_path)
+    genesis_contract(root, name, consts, 2, call)
+    r = run_rules(root)
+    out = r.stdout + r.stderr
+    if ok:
+        assert r.returncode == 0, out
+    else:
+        assert r.returncode == 1 and name in out and "SET0_HASH" in out, out
 
 
 @pytest.mark.parametrize("name,consts,wave,call,what", [
     # every non-test contract listing Genesis names its wave
-    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], None, None, "wave"),
-    # only Registry and Custody are wave 1
-    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 1, None, "wave 1"),
-    # wave 2 must have SET0_HASH compiled in
-    ("CsUsdcAttest", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 2, None, "SET0_HASH"),
-    # wave 1 has no SET0_HASH (Decision 3)
-    ("CsUsdcCustody", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 1, BONDED_CALL, "SET0_HASH"),
-    # the self-attested genesis anchored by set-0 bonds is Custody's alone
-    ("CsUsdcRegistry", ["EVM_CHAIN_ID"], 1, BONDED_CALL, "checkBonded"),
-    ("CsUsdcTally", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2, BONDED_CALL, "checkBonded"),
-    # Custody must anchor its genesis on the bonds: Genesis.check (needs a set-0 hash it does not have) is refused
-    ("CsUsdcCustody", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 1, PLAIN_CALL, "checkBonded"),
-    ("CsUsdcExchange", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 3, None, "wave"),
-    # fix round 1: calls found through any spacing; verify is Genesis's own; wave 2 passes SET0_HASH last
-    ("CsUsdcTally", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
-     "Genesis . checkBonded (1L, null, \"\", \"\", \"\", null)", "checkBonded"),
-    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
-     "Genesis.verify(1L, null, \"\", \"\", \"\", SET0_HASH, null)", "verify"),
+    ("CsUsdcToken", WAVE2, None, None, "wave"),
+    ("CsUsdcExchange", WAVE2, 3, None, "wave"),
+    # verify is Genesis's own; calls found through any spacing
+    ("CsUsdcToken", WAVE2, 2, "Genesis.verify(1L, null, \"\", \"\", \"\", SET0_HASH, null)", "verify"),
     ("CsUsdcRegistry", ["EVM_CHAIN_ID"], 1, "Genesis\n            .verify(1L, null, \"\", \"\", \"\", \"x\", null)", "verify"),
-    ("CsUsdcToken", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
-     "Genesis.check(1L, null, \"\", \"\", REGISTRY_KEY, \"\")", "SET0_HASH"),
-    ("CsUsdcGov", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
-     "Genesis.check(1L, null, \"\", \"\", REGISTRY_KEY, SET0_HASH + \"\")", "SET0_HASH"),
-    ("CsUsdcAttest", ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"], 2,
-     "Genesis .check(1L, null, SET0_HASH, \"\", REGISTRY_KEY, other)", "SET0_HASH"),
-    ("CsUsdcCustody", ["EVM_CHAIN_ID", "REGISTRY_KEY"], 1, BONDED_CALL + " == Genesis .check (1L, null, \"\", \"\", \"\", \"\")",
-     "checkBonded"),
 ])
 def test_genesis_wave_refused(tmp_path, name, consts, wave, call, what):
     root = tree(tmp_path)
     genesis_contract(root, name, consts, wave, call)
-    r = run(root)
+    r = run_rules(root)
     assert r.returncode == 1, r.stdout + r.stderr
     assert name in r.stdout + r.stderr and what in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+# ---- "bounds": "pending:T<n>" (plan Decision 1, 17; the Task 9 WIP's key) ------------------------------
+
+def bounds_contract(root, value):
+    genesis_contract(root, "CsUsdcExchange", WAVE2, 2, None)
+    m = manifest(root)
+    m["contracts"]["CsUsdcExchange"]["bounds"] = value
+    save(root, m)
+
+
+def test_bounds_pending_accepted_and_printed(tmp_path):
+    root = tree(tmp_path)
+    bounds_contract(root, "pending:T11")
+    r = run_rules(root)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "CsUsdcExchange: bounds pending:T11" in r.stdout
+
+
+@pytest.mark.parametrize("value", ["pending", "pending:11", "done", "pending:T", 11, "pending:T11 "])
+def test_bounds_malformed_refused(tmp_path, value):
+    root = tree(tmp_path)
+    bounds_contract(root, value)
+    r = run_rules(root)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "bounds" in r.stdout + r.stderr and "manifest.json" in r.stdout + r.stderr

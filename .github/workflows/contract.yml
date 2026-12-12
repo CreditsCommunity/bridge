@@ -1,10 +1,12 @@
 name: Credits contract
 
-# The seven Credits contracts (contracts/credits): gen/ regenerated and compared with the committed
-# files (assemble), the Java unit tests per group (unit), every contract built with tools/build.py and
+# The Credits contracts (contracts/credits): gen/ regenerated, pruned (tools/prune.py, Decision 23) and
+# compared with the committed files, with the assembler and pruner tests (assemble), the Java unit
+# tests per group (unit), every contract built with tools/build.py and
 # its deploy transaction gated at 100,352 B on the node's byte stream (size), the build compared
 # across two runner images (reproducible), the scenario tests per group on the deployable bytes
-# on both executors, traces compared (harness), and the changed contracts at their bounds on both
+# on both executors, traces compared, and again on the unpruned text, traces compared with the pruned
+# run's (harness), and the changed contracts at their bounds on both
 # executors (bounds-plan, bounds). See contracts/credits/README.md.
 #
 # The frozen single-contract CsUsdcBridge (contracts/credits/legacy/) runs only on a dispatch with
@@ -57,20 +59,30 @@ env:
 
 jobs:
   assemble:
-    name: Assemble (gen/ up to date, assembler tests)
+    name: Assemble (gen/ up to date and pruned, assembler and pruner tests)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      # the pruner compiles with the pinned JDK (Decision 23)
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
 
       - name: Python packages
         run: python3 -m pip install --user --quiet --break-system-packages pytest
 
-      - name: gen/ matches manifest.json and src/
+      - name: gen/ matches manifest.json and src/, pruned
         run: python3 contracts/credits/tools/assemble.py --check
 
       - name: Assembler tests
         run: python3 -m pytest contracts/credits/tests/test_assemble.py -q -p no:cacheprovider
+
+      - name: Pruner tests (tools/prune.py, plan Task 8b)
+        run: python3 -m pytest contracts/credits/tests/test_prune.py -q -p no:cacheprovider
 
       - name: Bounds framework and its CI selection (no executor)
         run: python3 -m pytest contracts/credits/tests/test_perf_bounds.py -q -p no:cacheprovider
@@ -279,14 +291,37 @@ jobs:
         if: success() || failure()
         run: python3 contracts/credits/tests/compare_traces.py tr-official tr-community
 
+      # Decision 23: the pruned gen/ behaves as the unpruned text; the same tests on the unpruned
+      # build (tools/assemble.py --no-prune), on both executors, traces compared with the pruned run's
+      - name: Harness on the official executor, unpruned text
+        if: success() || failure()
+        env:
+          CREDITS_UNPRUNED: '1'
+        run: |
+          python3 -m pytest contracts/credits/tests/harness/${{ matrix.group }} ${{ matrix.group == 'lib' && 'contracts/credits/tests/harness/matrix' || '' }} -q -p no:cacheprovider --node node \
+            --jar "$OFFICIAL_JAR" --jdk "$PROBE_JDK" --executor official --trace-dir tr-official-unpruned
+
+      - name: Harness on the community executor, unpruned text
+        if: success() || failure()
+        env:
+          CREDITS_UNPRUNED: '1'
+        run: |
+          python3 -m pytest contracts/credits/tests/harness/${{ matrix.group }} ${{ matrix.group == 'lib' && 'contracts/credits/tests/harness/matrix' || '' }} -q -p no:cacheprovider --node node \
+            --jar "$COMMUNITY_JAR" --jdk "$PROBE_JDK" --executor community --trace-dir tr-community-unpruned
+
+      - name: Compare traces, pruned against unpruned
+        if: success() || failure()
+        run: |
+          python3 contracts/credits/tests/compare_traces.py tr-official tr-official-unpruned
+          python3 contracts/credits/tests/compare_traces.py tr-community tr-community-unpruned
+
       - name: Upload traces
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: contract-harness-${{ matrix.group }}-${{ github.run_id }}
           path: |
-            tr-official/*.jsonl
-            tr-community/*.jsonl
+            tr-*/*.jsonl
             tr-*/harness-run/executor/executor.log
           if-no-files-found: ignore
 

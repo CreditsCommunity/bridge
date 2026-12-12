@@ -120,9 +120,6 @@ public class CsUsdcProbe extends SmartContract {
      */
     static final class Enc {
         private static final String DIGITS = "0123456789abcdef";
-        static final String ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-        private static final BigInteger RADIX = BigInteger.valueOf(58);
-
         private Enc() {
         }
 
@@ -136,117 +133,6 @@ public class CsUsdcProbe extends SmartContract {
                 c[3 + 2 * i] = DIGITS.charAt(b[i] & 0xf);
             }
             return new String(c);
-        }
-
-        /** The n bytes of "0x" + 2n lowercase hex digits; anything else throws "prefix: ...". */
-        static byte[] bytes(String s, int n, String prefix) {
-            if (s == null || s.length() != 2 + 2 * n || s.charAt(0) != '0' || s.charAt(1) != 'x') {
-                throw Err.err(prefix, "expected 0x and lowercase hex");
-            }
-            byte[] out = new byte[n];
-            for (int i = 0; i < n; i++) {
-                int hi = DIGITS.indexOf(s.charAt(2 + 2 * i));
-                int lo = DIGITS.indexOf(s.charAt(3 + 2 * i));
-                if (hi < 0 || lo < 0) {
-                    throw Err.err(prefix, "expected 0x and lowercase hex");
-                }
-                out[i] = (byte) ((hi << 4) | lo);
-            }
-            return out;
-        }
-
-        /** The bytes of base58 s, or null when s is not base58. */
-        static byte[] decode(String s) {
-            if (s == null || s.isEmpty() || s.length() > 64) {
-                return null;
-            }
-            BigInteger n = BigInteger.ZERO;
-            int zeros = 0;
-            boolean leading = true;
-            for (int i = 0; i < s.length(); i++) {
-                int d = ALPHABET.indexOf(s.charAt(i));
-                if (d < 0) {
-                    return null;
-                }
-                if (leading && d == 0) {
-                    zeros++;
-                } else {
-                    leading = false;
-                }
-                n = n.multiply(RADIX).add(BigInteger.valueOf(d));
-            }
-            byte[] body = n.signum() == 0 ? new byte[0] : n.toByteArray();
-            int skip = body.length > 1 && body[0] == 0 ? 1 : 0;     // BigInteger sign byte
-            byte[] out = new byte[zeros + body.length - skip];
-            System.arraycopy(body, skip, out, zeros, body.length - skip);
-            return out;
-        }
-
-        /** base58 of b: one '1' per leading zero byte, then the digits of the unsigned rest. */
-        static String encode(byte[] b) {
-            int zeros = 0;
-            while (zeros < b.length && b[zeros] == 0) {
-                zeros++;
-            }
-            StringBuilder sb = new StringBuilder();
-            BigInteger n = new BigInteger(1, b);
-            while (n.signum() > 0) {
-                BigInteger[] qr = n.divideAndRemainder(RADIX);
-                sb.append(ALPHABET.charAt(qr[1].intValue()));
-                n = qr[0];
-            }
-            for (int i = 0; i < zeros; i++) {
-                sb.append('1');
-            }
-            return sb.reverse().toString();
-        }
-
-        /** The 32-byte key of a Credits address (base58 of exactly 32 bytes). */
-        static byte[] credits(String s) {
-            byte[] b = decode(s);
-            if (b == null || b.length != 32) {
-                throw Err.err("address", "not a Credits address");
-            }
-            return b;
-        }
-
-        /** A Polygon address: lowercase 0x + 40 hex, not zero; returned unchanged. */
-        static String evm(String s) {
-            evm20(s);
-            return s;
-        }
-
-        /** The 20 bytes of a Polygon address checked by evm. */
-        static byte[] evm20(String s) {
-            byte[] b = bytes(s, 20, "address");
-            if (isZero(b)) {
-                throw Err.err("address", "zero Polygon address");
-            }
-            return b;
-        }
-
-        static boolean isZero(byte[] b) {
-            for (byte x : b) {
-                if (x != 0) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        /** The 32-byte key of a canonical Credits address (the base58 of the key is s): the storage key (D24). */
-        static byte[] key(String s) {
-            byte[] k = keyOrNull(s);
-            if (k == null) {
-                throw Err.err("address", "not a canonical Credits address");
-            }
-            return k;
-        }
-
-        /** key(s), or null when s is not a canonical Credits address (getters answer zero). */
-        static byte[] keyOrNull(String s) {
-            byte[] k = decode(s);
-            return k != null && k.length == 32 && encode(k).equals(s) ? k : null;
         }
     }
 
@@ -288,13 +174,6 @@ public class CsUsdcProbe extends SmartContract {
             for (int i = 0; i < 32; i++) {
                 out[i] = (byte) (a[i / 8] >>> (8 * (i % 8)));
             }
-            return out;
-        }
-
-        /** a ‖ b. */
-        static byte[] concat(byte[] a, byte[] b) {
-            byte[] out = Arrays.copyOf(a, a.length + b.length);
-            System.arraycopy(b, 0, out, a.length, b.length);
             return out;
         }
 
@@ -381,18 +260,6 @@ public class CsUsdcProbe extends SmartContract {
             return new String[] {Long.toString(count), Enc.of(acc)};
         }
 
-        /** getChannels: [{"channel","role","counter","acc"}] in the given (table) order. */
-        static String json(String[] names, int[] roles, Chan[] ends) {
-            StringBuilder b = new StringBuilder("[");
-            for (int i = 0; i < ends.length; i++) {
-                String[] w = ends[i].words();
-                b.append(i == 0 ? "{\"channel\":\"" : ",{\"channel\":\"").append(names[i]).append("\",\"role\":\"")
-                        .append(roles[i] == SOURCE ? "source" : "target").append("\",\"counter\":").append(w[0])
-                        .append(",\"acc\":\"").append(w[1]).append("\"}");
-            }
-            return b.append(']').toString();
-        }
-
         /** Custody's getChannels: one channel|role|counter|acc line per end, joined by \n. */
         static String text(String[] names, int[] roles, Chan[] ends) {
             StringBuilder b = new StringBuilder();
@@ -444,23 +311,6 @@ public class CsUsdcProbe extends SmartContract {
             mask[(int) (o >>> 6)] |= bit;
             return true;
         }
-
-        /**
-         * getCertDone of a key that is not pending (spec §7.11): inside the window, `applied` or `received`
-         * (counted, not applied) when received, else `none`; below it, `late` when applied (applied, may
-         * not have been counted: below the window the receipt is forgotten, so a record counted while
-         * inside answers `late` too once the window has passed it), `none` when still appliable (re-sent)
-         * and `stale` otherwise (never re-sent). appliedNow and appliable are the target's own answer by
-         * the subject's seq.
-         */
-        String receipt(long seq, boolean appliedNow, boolean appliable) {
-            if (seq < below) {
-                return appliedNow ? "late" : appliable ? "none" : "stale";
-            }
-            long o = seq - below;
-            boolean got = o < WINDOW && (mask[(int) (o >>> 6)] >>> o & 1) != 0;
-            return got ? appliedNow ? "applied" : "received" : "none";
-        }
     }
 
     /**
@@ -506,23 +356,6 @@ public class CsUsdcProbe extends SmartContract {
         /** getSnapshot (Custody): the kept lines, oldest first, joined by \n; "" before any. */
         String text() {
             return last == null ? "" : prev == null ? last : prev + "\n" + last;
-        }
-
-        /** getSnapshot: [{"period","words":[...]}], oldest first, the words as strings. */
-        String json() {
-            StringBuilder b = new StringBuilder("[");
-            String t = text();
-            if (!t.isEmpty()) {
-                for (String line : t.split("\n")) {
-                    String[] w = line.split("\\|");
-                    b.append(b.length() == 1 ? "{\"period\":" : ",{\"period\":").append(w[0]).append(",\"words\":[");
-                    for (int i = 1; i < w.length; i++) {
-                        b.append(i == 1 ? "\"" : ",\"").append(w[i]).append('"');
-                    }
-                    b.append("]}");
-                }
-            }
-            return b.append(']').toString();
         }
     }
 }

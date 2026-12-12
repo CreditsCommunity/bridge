@@ -83,6 +83,72 @@ the CI `size` job lists it without gating it. There are two:
   nested class `Pad`, which `build.py` writes in place of the line `    //@PROBE_PAD`: `PROBE_PAD`
   characters of distinct string constants, 1,000 per constant (about 1.03 B of byte code per character).
 
+## Pruning (lever 1; Task 8b, Decision 23)
+
+`assemble.py` prunes every generated contract with `tools/prune.py` before writing `gen/`, except the test
+aggregate `CsUsdcLib` (`"prune": false`, allowed only on a test contract). The committed `gen/<Contract>.java` is
+the pruned text: plain Java, reviewed like any other file, compiled by the pinned `javac`, named by the deploy
+pointer. Nothing is renamed, rewritten or optimised and no shrinker runs in the build; whole members are removed
+from the generated text, never from `src/`.
+
+How it works: compile the assembled text; read every class with `javap -c -p -v`; walk a member graph
+(invocations, field reads and writes, `new`, class constants, bootstrap arguments, class names in descriptors,
+signatures and stack maps) from the roots; cut what is not reached, in the module text only (from the first
+`//! module:` line; the outer file is never cut, so the outer has nothing after its `//@MODULES` line but its
+closing brace); recompile; repeat until nothing more is cut. Two source rules cover what javac leaves no trace of:
+a compile-time constant stays while the kept text names it, and a class stays while the kept text names it.
+
+Roots, and the conservative rules (when in doubt, keep):
+- every member of the outer class: the API, `payable`, the `@Getter`s and token-standard methods the executor
+  reaches by reflection, the constructor, the initialisers;
+- for every class reached: its constructors and instance initialisers; its static initialiser, except the part
+  that only computes one static field's value (no call into contract code, no other write, no lambda), which goes
+  with that field (a class with a `static { }` block keeps all of it); every override or implementation of a
+  supertype's method, by name (`Decisions.Target`, `Comparable.compareTo`, `toString`, `equals`, ...), abstract
+  methods and bridges;
+- interfaces, enums, annotations, anonymous and local classes: whole;
+- every `Serializable` class (through any supertype): every field, `serialVersionUID` and the hooks
+  (`writeObject`, `readObject`, `readObjectNoData`, `writeReplace`, `readResolve`); without a declared
+  `serialVersionUID`, every member.
+
+Granularity: a method goes with all its overloads, a field declaration with all its names (`static final int A = 1,
+B = 2;` stays whole while either is used: declare one constant per statement where size matters, e.g. Gate's
+`M_*`, about 0.6 KB in the Bonds probe). A member is cut only when it fills whole lines; the comment lines just
+above it go with it, a `//!` header or a `//@` marker never does. A module whose classes are all cut keeps its
+`//! module:` header lines, so the file still shows every listed module.
+
+Checks, each a failure of `assemble.py`: the cut text compiles; the serialized form (declared or computed
+`serialVersionUID` and instance fields, Task 4's `Uids` helper) of every `Serializable` class left is the
+unpruned one; the result is a fixed point. `--check` compares `gen/` with the pruned output, so an unpruned file
+in `gen/` fails CI. Results are cached under `build/prune-cache/` by the sha256 of the text, the tools, the JDK
+and the stubs, since `build.py` regenerates on every build.
+
+```sh
+python3 contracts/credits/tools/assemble.py --no-prune     # unpruned text into build/unpruned/ (never gen/)
+python3 contracts/credits/tools/prune.py FILE.java         # the report: bytes before and after, members cut
+python3 -m pytest contracts/credits/tests/test_prune.py -q # rules on tests/prune_fixtures/ and the probe
+```
+
+Same behaviour: CI runs the harness on the pruned build and again with `CREDITS_UNPRUNED=1` (the unpruned text),
+on both executors, and compares the traces. Unit tests of a contract group compile `gen/<Contract>.java`, so they
+see the pruned text: a test of a module method the contract never reaches belongs in `unit/lib` (on `CsUsdcLib`).
+
+**Measured** (Task 8b; byte code, `-g:none`; the study's probes and the Task 9 WIP Custody in a scratch tree,
+against ProGuard 7.7.0 shrink-only, the study's upper bound of lever 1):
+
+| Build | Unpruned | ProGuard shrink-only | Pruned | Saved | Share of ProGuard's saving |
+|---|---:|---:|---:|---:|---:|
+| `ExpBase` (base probe) | 42,816 | 36,459 | 37,324 | 5,492 | 86 % |
+| `CsUsdcCustody` (Task 9 WIP) | 109,103 | 100,808 | 102,870 | 6,233 | 75 % |
+| `ExpRec` (Custody, records and proofs) | 63,441 | 54,029 | 54,587 | 8,854 | 94 % |
+| `ExpBonds` (Bonds, everything else) | 93,116 | 85,201 | 87,195 | 5,921 | 75 % |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`) | 14,387 | — | 10,586 | 3,801 | — |
+
+The rest of ProGuard's saving is what source pruning cannot or must not take: fields of `Serializable` classes
+and the classes they name (kept by design), multi-name declarations, and class-file overhead (constant-pool and
+`InnerClasses` entries) that only a bytecode tool trims. The spec §5.15 projections assumed the full ProGuard
+saving: the pruner leaves 0.6 KB (records) and 0.9 KB (base) to 2.0 KB (Bonds, the Custody WIP) of it per contract.
+
 ## Build, pointer source and deploy size
 
 ```sh
@@ -144,7 +210,10 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 8 | 14,425 | 8 | 15,446 (15,524 / 15,446) |
 | `CsUsdcLib` (test) | 8 fix 1 | 60,887 | 29 | 62,810 (62,888 / 62,810) |
 | `CsUsdcProbe` (test, `PROBE_PAD=0`) | 8 fix 1 | 14,669 | 8 | 15,690 (15,768 / 15,690) |
+| `CsUsdcLib` (test, not pruned) | 8b | 60,887 | 29 | 62,810 (62,888 / 62,810) |
+| `CsUsdcProbe` (test, `PROBE_PAD=0`, pruned) | 8b | 10,868 | 8 | 11,889 (11,967 / 11,889) |
 
+Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
 `Excluder` 173 (the rest is the outer class's longer InnerClasses table). `CsUsdcProbe` is unchanged.
@@ -170,13 +239,14 @@ snapshot words) is about 3–5 KB per contract as built, both renderers included
 contract uses only one of `json`/`text`, which lever 1 (pruning uncalled methods) removes. `CsUsdcProbe` carries
 `Chan` and a small bounded state for the bounds framework (below): +7,292 B.
 
-**Genesis waves** (spec §5.14 step 1, H6; Task 7). A non-test contract that lists `Genesis` names its `"wave"` in
-`manifest.json`, and `assemble.py` enforces it:
-- wave 1 is `CsUsdcRegistry` or `CsUsdcCustody` and declares no `SET0_HASH`;
-- wave 2 (Token, Exchange, Attest, Tally, Gov) declares `SET0_HASH`, which `build.py --deploy` refuses empty.
+**Genesis waves** (spec §5.14 step 1, H6; Task 7; spec 9.6, Task 8b). A non-test contract that lists `Genesis` names
+its `"wave"` in `manifest.json`, and `assemble.py` enforces it:
+- wave 1 is `CsUsdcRegistry` or `CsUsdcBonds` and declares no `SET0_HASH`;
+- wave 2 (Token, Mint, Custody, Exchange, Attest, Tally, Gov) declares `SET0_HASH`, which `build.py --deploy`
+  refuses empty.
 
 `Genesis.check` refuses an empty set-0 hash (`state`): wave 2 passes `SET0_HASH`, Registry passes the hash of the
-set 0 it recorded at `activateBootstrap`. Only Custody may call `Genesis.checkBonded`, and it may not call
+set 0 it recorded at `activateBootstrap`. Only Bonds may call `Genesis.checkBonded`, and it may not call
 `Genesis.check`. A wave-2 `Genesis.check` must pass `SET0_HASH` as its last argument. No contract may call
 `Genesis.verify`. Calls are found through any spacing. `checkBonded` takes no set-0 hash and needs the `Genesis.Bonds` hook, which requires and locks
 every set-0 member's bond (Task 10). A null hook throws `state`.
@@ -308,12 +378,12 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 
 | Job | What |
 |---|---|
-| `assemble` | `assemble.py --check`, `test_assemble.py` and `test_perf_bounds.py` |
+| `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
 | `unit` | `unit.sh` per group (matrix; `lib` for now) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py`. The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; no rows yet: "0 rows, skipped") |
+| `harness` | Per group (matrix; `lib` for now): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; no rows yet: "0 rows, skipped") |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

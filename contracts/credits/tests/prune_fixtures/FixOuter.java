@@ -50,5 +50,15 @@ public class CsUsdcFix extends SmartContract {
         return items.isEmpty() ? "" : items.first().toString();
     }
 
+    /** The adversarial cases (review fix round 1): each value, pruned and unpruned alike. */
+    public String adv() {
+        FixBase b = new FixSub();
+        FixGen<String> g = new FixStr();
+        return b.g() + "," + FixLam.run() + "," + FixOvl.h(1) + "," + FixBlk.v + "," + FixBlk.w + ","
+                + FixColor.GREEN.code() + "," + FixAnon.anon() + "," + FixAnon.local() + "," + g.make() + ","
+                + new FixHolder().get() + "," + FixSwitch.pick(3) + "," + FixHide.ARR[0] + "," + FixHide.LIST
+                + "," + FixHide.TABLE.length + "," + new FixNoUid(3).v;
+    }
+
     //@MODULES
 }

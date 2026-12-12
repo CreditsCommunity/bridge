@@ -84,6 +84,10 @@ jobs:
       - name: Pruner tests (tools/prune.py, plan Task 8b)
         run: python3 -m pytest contracts/credits/tests/test_prune.py -q -p no:cacheprovider
 
+      # every cut of every pruned contract confirmed by ProGuard 7.7.0 shrink-only (independent check)
+      - name: Pruner cross-checked against ProGuard shrink-only
+        run: python3 contracts/credits/tools/prune_check.py
+
       - name: Bounds framework and its CI selection (no executor)
         run: python3 -m pytest contracts/credits/tests/test_perf_bounds.py -q -p no:cacheprovider
 

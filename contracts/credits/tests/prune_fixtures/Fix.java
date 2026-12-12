@@ -124,3 +124,206 @@
         static final int USED_CONST = 9;
         long x;
     }
+
+    /** An override reached only through the base type: FixSub.f stays, the base's dead method goes. */
+    static class FixBase {
+        int f() {
+            return 1;
+        }
+
+        int g() {
+            return f();
+        }
+
+        int baseDead() {
+            return 0;
+        }
+    }
+
+    static final class FixSub extends FixBase {
+        @Override
+        int f() {
+            return 2;
+        }
+    }
+
+    /** A lambda and a method reference: viaRef is reached only through a method handle. */
+    static final class FixLam {
+        static int run() {
+            java.util.function.IntSupplier s = FixLam::viaRef;
+            java.util.function.IntSupplier t = () -> viaLambda();
+            return s.getAsInt() + t.getAsInt();
+        }
+
+        static int viaRef() {
+            return 3;
+        }
+
+        static int viaLambda() {
+            return helper();
+        }
+
+        static int helper() {
+            return 4;
+        }
+
+        static int dead() {
+            return 5;
+        }
+    }
+
+    /** Same-name overloads stay together. */
+    static final class FixOvl {
+        static int h(int x) {
+            return 10;
+        }
+
+        static int h(long x) {
+            return 20;
+        }
+
+        static int h(Object x) {
+            return 30;
+        }
+    }
+
+    /** A static {} block keeps its whole initialiser, w included. */
+    static final class FixBlk {
+        static int v;
+        static int w;
+
+        static {
+            v = init();
+            w = 7;
+        }
+
+        static int init() {
+            return 5;
+        }
+    }
+
+    /** Serializable without a declared UID: every member stays (the computed UID depends on them). */
+    static final class FixNoUid implements java.io.Serializable {
+        long v;
+
+        FixNoUid(long v) {
+            this.v = v;
+        }
+
+        long unused() {
+            return v;
+        }
+    }
+
+    /** An enum and a nested interface: kept whole. */
+    enum FixColor {
+        RED, GREEN;
+
+        int code() {
+            return ordinal() + 1;
+        }
+
+        int unusedEnum() {
+            return 2;
+        }
+    }
+
+    interface FixShape {
+        int area();
+    }
+
+    /** Anonymous and local classes live inside the method that declares them. */
+    static final class FixAnon {
+        static int anon() {
+            FixShape s = new FixShape() {
+                public int area() {
+                    return 6;
+                }
+            };
+            return s.area();
+        }
+
+        static int local() {
+            class Sq implements FixShape {
+                public int area() {
+                    return 9;
+                }
+
+                int deadLocal() {
+                    return 0;
+                }
+            }
+            return new Sq().area();
+        }
+    }
+
+    /** A generic bridge: FixStr has a synthetic Object make() calling String make(). */
+    abstract static class FixGen<T> {
+        abstract T make();
+    }
+
+    static final class FixStr extends FixGen<String> {
+        @Override
+        String make() {
+            return "gen";
+        }
+
+        String deadStr() {
+            return "";
+        }
+    }
+
+    /** An inner (non-static) class. */
+    static final class FixHolder {
+        final Inner in = new Inner();
+
+        int get() {
+            return in.val();
+        }
+
+        int outerHelp() {
+            return 9;
+        }
+
+        int dead() {
+            return 1;
+        }
+
+        final class Inner {
+            int val() {
+                return outerHelp();
+            }
+
+            int deadInner() {
+                return 0;
+            }
+        }
+    }
+
+    /** A constant used only in a switch label stays; its unused neighbour goes. */
+    static final class FixSwitch {
+        static final int LABEL = 3;
+        static final int NOT_USED = 4;
+
+        static int pick(int x) {
+            switch (x) {
+                case LABEL:
+                    return 1;
+                default:
+                    return 0;
+            }
+        }
+    }
+
+    /**
+     * Static initialisers with side effects on what is used (review fix round 1): SIDE writes ARR,
+     * ADDED adds to LIST; both stay though nobody reads them. UNUSED_BIG has a pure initialiser: it goes.
+     */
+    static final class FixHide {
+        static final long[] ARR = new long[2];
+        static final int SIDE = (int) (ARR[0] = 5);
+        static final java.util.ArrayList<String> LIST = new java.util.ArrayList<>();
+        static final boolean ADDED = LIST.add("x");
+        static final java.math.BigInteger UNUSED_BIG = java.math.BigInteger.valueOf(7);
+        static final String[] TABLE = {"a", "b"};
+    }

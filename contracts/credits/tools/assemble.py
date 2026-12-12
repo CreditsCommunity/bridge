@@ -278,11 +278,11 @@ def call_args(code, start):
 
 
 def genesis_waves(name, c, outer, mods):
-    """The genesis rules of spec §5.14 step 1 (H6) for a non-test contract that lists Genesis:
-    it names its "wave"; wave 1 is Registry or Custody and declares no SET0_HASH, wave 2 declares it
+    """The genesis rules of spec §5.14 step 1 (H6; spec 9.6) for a non-test contract that lists Genesis:
+    it names its "wave"; wave 1 is Registry or Bonds and declares no SET0_HASH, wave 2 declares it
     (build --deploy refuses it empty, Decision 3) and passes it as the last argument of every
     Genesis.check; Genesis.checkBonded (a set 0 attested by its own payload, anchored by the set-0
-    bonds) is called by Custody only, and Custody uses nothing else; Genesis.verify is Genesis's own."""
+    bonds) is called by Bonds only, and Bonds uses nothing else; Genesis.verify is Genesis's own."""
     code = outer + "\n".join(mods[m]["text"] for m in c["modules"] if m != "Genesis")
     calls = [(m.group(1), call_args(code, m.end())) for m in GENESIS_CALL.finditer(code)]
     kinds = {k for k, _ in calls}
@@ -381,6 +381,8 @@ def pruned(name, text, reports=None):
         r = prune.prune_cached(name, text, build.jdk_home())
     except (prune.Fail, build.Fail, OSError) as e:      # also a JDK that cannot be fetched: named, exit 1
         raise Fail(f"{name}: prune: {e}")
+    except (ValueError, IndexError, KeyError, StopIteration, AttributeError) as e:   # a text or javap output
+        raise Fail(f"{name}: prune: cannot read it ({type(e).__name__}: {e})")       # the pruner cannot parse
     if reports is not None:
         reports[name] = r
     return r.text

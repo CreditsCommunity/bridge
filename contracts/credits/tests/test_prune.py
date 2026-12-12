@@ -292,3 +292,126 @@ def test_module_text_identical_before_pruning(tmp_path):
             assert gen.count(src) == 1, f"{mod} not verbatim exactly once in {name}"
         if not c.get("prune", True):
             assert (CREDITS / "gen" / f"{name}.java").read_bytes() == gen.encode(), name
+
+
+# ---- review fix round 1: adversarial cases, the static-initialiser whitelist, the ProGuard cross-check ----
+
+ADV_EXPECTED = "2,7,10,5,7,2,6,9,gen,9,1,5,[x],2,3"
+
+
+def run_fix(tmp, text):
+    """CsUsdcFix compiled from text, then adv() and calls() printed by a small main."""
+    jdk, classes = compile_text(tmp, "CsUsdcFix", text)
+    (tmp / "RunFix.java").write_text(
+        "public class RunFix {\n    public static void main(String[] a) {\n"
+        "        CsUsdcFix c = new CsUsdcFix();\n"
+        "        System.out.print(c.adv() + \"|\" + c.calls() + \"|\" + c.target(5) + \"|\" + c.getHits());\n"
+        "    }\n}\n")
+    cp = f"{classes}:{build.stubs_classes(jdk)}"
+    build.javac(jdk, "-cp", cp, "-d", str(classes), str(tmp / "RunFix.java"))
+    r = subprocess.run([str(jdk / "bin" / "java"), "-cp", cp, "RunFix"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def test_adversarial_behaviour_identical(fix, tmp_path):
+    before = run_fix(tmp_path / "u", fix["unpruned"])
+    after = run_fix(tmp_path / "p", fix["pruned"])
+    assert before.startswith(ADV_EXPECTED + "|"), before
+    assert after == before
+
+
+def test_static_initialiser_side_effects_kept(fix):
+    """The review's repro: SIDE writes ARR[0] and ADDED adds to LIST; nobody reads SIDE or ADDED, but their
+    initialisers have effects on what is read, so they stay. A pure initialiser (UNUSED_BIG) goes."""
+    hide = members(fix["pruned"], "FixHide")
+    assert "static final int SIDE = (int) (ARR[0] = 5);" in hide
+    assert "static final boolean ADDED = LIST.add(\"x\");" in hide
+    assert "UNUSED_BIG" not in hide
+    assert "static final String[] TABLE" in hide
+
+
+def test_adversarial_cuts(fix):
+    p = fix["pruned"]
+    assert "int baseDead()" not in members(p, "FixBase") and "int f()" in members(p, "FixSub")
+    lam = members(p, "FixLam")
+    assert "static int viaRef()" in lam and "static int helper()" in lam and "static int dead()" not in lam
+    assert members(p, "FixOvl").count("static int h(") == 3
+    blk = members(p, "FixBlk")
+    assert "static int w;" in blk and "static {" in blk
+    assert "long unused()" in members(p, "FixNoUid")
+    assert "int unusedEnum()" in p and "interface FixShape" in p
+    assert "int deadLocal()" in p                       # inside local(), which is kept
+    assert "String deadStr()" not in members(p, "FixStr") and "String make()" in members(p, "FixStr")
+    holder = members(p, "FixHolder")
+    assert "int dead()" not in holder and "int deadInner()" not in holder and "int outerHelp()" in holder
+    sw = members(p, "FixSwitch")
+    assert "LABEL = 3" in sw and "NOT_USED" not in sw
+
+
+def test_proguard_agrees_fixture(fix):
+    """Every member the pruner cuts from the fixture, ProGuard 7.7.0 shrink-only removes too (the one
+    exemption: a static field written only by its own pure initialiser, checked independently)."""
+    import prune_check
+    problems, n = prune_check.crosscheck("CsUsdcFix", fix["unpruned"], build.jdk_home())
+    assert problems == [], problems
+    assert n >= 20
+
+
+def test_proguard_agrees_probe():
+    import prune_check
+    sys.path.insert(0, str(CREDITS / "tools"))
+    import assemble
+    text = assemble.generate("CsUsdcProbe", prune=False)["CsUsdcProbe.java"]
+    problems, n = prune_check.crosscheck("CsUsdcProbe", text, build.jdk_home())
+    assert problems == [], problems
+    assert n > 10
+
+
+def test_proguard_check_catches_a_wrong_cut(fix):
+    """The cross-check is not vacuous: a cut of a member ProGuard keeps (FixCalls.helper) is reported."""
+    import prune_check
+    jdk = build.jdk_home()
+    report = prune.prune("CsUsdcFix", fix["unpruned"], jdk)
+    report.removed.append(("CsUsdcFix$FixCalls", "method", "helper"))
+    problems, _ = prune_check.crosscheck("CsUsdcFix", fix["unpruned"], jdk, report=report)
+    assert any("FixCalls" in p and "helper" in p for p in problems), problems
+
+
+def test_library_unreadable_fails():
+    jdk = build.jdk_home()
+    with pytest.raises(prune.Fail):
+        prune._library(jdk, build.stubs_classes(jdk), "no/such/Klass")
+
+
+def test_unreadable_constant_pool_line_fails():
+    text = ("Classfile /x/A.class\n  MD5 checksum 0\nfinal class A\n  minor version: 0\n  major version: 55\n"
+            "  flags: (0x0030) ACC_FINAL, ACC_SUPER\nConstant pool:\n   #1 = Methodref          #2.#3\n"
+            "   #2 =\n{\n}\n")
+    with pytest.raises(prune.Fail):
+        prune.parse_javap(text)
+
+
+def test_cache_entry_checked_against_input(tmp_path, monkeypatch):
+    """A cache entry whose recorded input sha differs from the text is not used."""
+    jdk = build.jdk_home()
+    gen = (CREDITS / "gen" / "CsUsdcProbe.java").read_text()
+    monkeypatch.setattr(prune, "CACHE", tmp_path)
+    key = prune.cache_key("CsUsdcProbe", gen, jdk)
+    entry = tmp_path / f"{key}.json"
+    entry.write_text(json.dumps({"input": "0" * 64, "kept": 1, "dropped": [], "removed": [], "bytes_before": 1,
+                                 "bytes_after": 1, "text": "bogus"}))
+    r = prune.prune_cached("CsUsdcProbe", gen, jdk)
+    assert r.text == gen
+    assert json.loads(entry.read_text())["input"] == hashlib.sha256(gen.encode()).hexdigest()
+
+
+def test_assemble_names_contract_on_prune_crash(monkeypatch):
+    sys.path.insert(0, str(CREDITS / "tools"))
+    import assemble
+
+    def boom(*a, **k):
+        raise IndexError("list index out of range")
+    monkeypatch.setattr(prune, "prune_cached", boom)
+    with pytest.raises(assemble.Fail, match="CsUsdcProbe: prune"):
+        assemble.pruned("CsUsdcProbe", "x")

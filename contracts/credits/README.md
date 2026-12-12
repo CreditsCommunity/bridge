@@ -102,8 +102,12 @@ Roots, and the conservative rules (when in doubt, keep):
 - every member of the outer class: the API, `payable`, the `@Getter`s and token-standard methods the executor
   reaches by reflection, the constructor, the initialisers;
 - for every class reached: its constructors and instance initialisers; its static initialiser, except the part
-  that only computes one static field's value (no call into contract code, no other write, no lambda), which goes
-  with that field (a class with a `static { }` block keeps all of it); every override or implementation of a
+  that only computes one static field's value, which goes with that field. That part is checked by a fail-closed
+  whitelist over a simulated operand stack: constants and `ldc`, new arrays and stores into the array just
+  created, `new` and `<init>` of library classes, static calls of `BigInteger`, `BigDecimal` and `String`, string
+  concatenation, `getstatic` of the class's own fields, and nothing left on the stack; anything else keeps the
+  field and its initialiser (a store into another array, a library instance call such as `List.add`, contract
+  code). A class with a `static { }` block keeps all of it; every override or implementation of a
   supertype's method, by name (`Decisions.Target`, `Comparable.compareTo`, `toString`, `equals`, ...), abstract
   methods and bridges;
 - interfaces, enums, annotations, anonymous and local classes: whole;
@@ -115,6 +119,16 @@ Granularity: a method goes with all its overloads, a field declaration with all 
 B = 2;` stays whole while either is used). The modules therefore declare one constant per statement (lever 2). A member is cut only when it fills whole lines; the comment lines just
 above it go with it, a `//!` header or a `//@` marker never does. A module whose classes are all cut keeps its
 `//! module:` header lines, so the file still shows every listed module.
+
+**Independent check** (`tools/prune_check.py`, CI `assemble` job and `test_prune.py`): ProGuard 7.7.0 (the pinned
+jars of `shrink_probe.py`) runs shrink-only on the unpruned classes, keeping the outer class, with `-printusage`;
+every class, method (all overloads) and field the pruner cuts must be one ProGuard removes. The one exemption is a
+static field its own static initialiser writes once while every other use is in a method ProGuard removes:
+ProGuard's shrinker counts the write as a use. The check reads that from `javap -c -p`, not from the pruner's graph.
+The fixture (`tests/prune_fixtures/`) covers overrides reached through the base type, anonymous and local classes, a
+lambda and a method reference, overloads, a `static { }` block, `Serializable` without a UID, an enum and a nested
+interface, a generic bridge, an inner class, a constant used only in a switch label, and static initialisers with
+effects on what is used; `test_prune.py` runs it pruned and unpruned and compares the answers.
 
 Checks, each a failure of `assemble.py`: the cut text compiles; the serialized form (declared or computed
 `serialVersionUID` and instance fields, Task 4's `Uids` helper) of every `Serializable` class left is the

@@ -59,11 +59,33 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
 MAX_ROUNDS = 8
+CACHE = ROOT / "build" / "prune-cache"
 
 Member = collections.namedtuple("Member", "cls kind name")   # kind: "class" (name ""), "method", "field"
 
 SER_HOOKS = {"writeObject", "readObject", "readObjectNoData", "writeReplace", "readResolve"}
 INVOKES = {"invokevirtual", "invokespecial", "invokestatic", "invokeinterface"}
+# the static-initialiser whitelist (Graph.pure_segment)
+PURE_CONST1 = {"aconst_null", "iconst_m1", "iconst_0", "iconst_1", "iconst_2", "iconst_3", "iconst_4", "iconst_5",
+               "fconst_0", "fconst_1", "fconst_2", "bipush", "sipush"}
+PURE_CONST2 = {"lconst_0", "lconst_1", "dconst_0", "dconst_1"}
+STORE1 = {"iastore", "bastore", "castore", "sastore", "aastore", "fastore"}
+STORE2 = {"lastore", "dastore"}
+PURE_STATIC_OWNERS = {"java/math/BigInteger", "java/math/BigDecimal", "java/lang/String"}
+
+
+def _size(desc):
+    """Operand-stack slots of a value of type desc (0 for V)."""
+    return 0 if desc == "V" else 2 if desc in ("J", "D") else 1
+
+
+def _desc_sizes(desc):
+    """([slots of each argument], slots of the result) of a method descriptor."""
+    m = re.match(r"\((.*)\)(.+)$", desc.strip())
+    if not m:
+        raise ValueError(desc)
+    args = re.findall(r"\[*(?:L[^;]+;|[ZBCSIFJD])", m.group(1))
+    return [2 if a in ("J", "D") else 1 for a in args], _size(m.group(2))
 
 
 class Fail(Exception):
@@ -77,6 +99,7 @@ class PruneReport:
     bytes_before: int          # byte code (sum of the class files, -g:none) of the text given
     bytes_after: int           # byte code of the pruned text
     text: str = ""             # the pruned text
+    removed: list = dataclasses.field(default_factory=list)   # (binary class, kind, name): class, method, field
 
 
 def _build():
@@ -117,7 +140,7 @@ class ClassInfo:
 
 
 HEADER = re.compile(r"^(?:[\w ]*?\b)?(class|interface|enum)\s+(\S+)(?:\s+extends\s+(.+?))?(?:\s+implements\s+(.+))?\s*$")
-CP_LINE = re.compile(r"^\s+#(\d+) = (\w+)\s+(\S.*?)?\s*(?://\s?(.*))?$")
+CP_LINE = re.compile(r"^\s+#(\d+) = (\w+)(?:\s+(\S.*?))?\s*(?://\s?(.*))?$")
 INSN = re.compile(r"^\s+\d+: (\w+)(?:\s+#(\d+))?")
 REF = re.compile(r'^"?([^".:]+?)"?\."?([\w$<>]+)"?:')
 HANDLE = re.compile(r'REF_\w+ ([\w/$\[;]+)\."?([\w$<>]+)"?:')
@@ -160,10 +183,11 @@ def parse_javap(out):
         flags = _flags(next(l for l in lines[k:] if l.startswith("  flags:")))
         cp = {}
         i = next(i for i, l in enumerate(lines) if l.startswith("Constant pool:")) + 1
-        while i < len(lines) and lines[i].startswith(" ") and "= " in lines[i]:
+        while i < len(lines) and re.match(r"^\s+#\d+ =", lines[i]):
             c = CP_LINE.match(lines[i])
-            if c:
-                cp[int(c.group(1))] = (c.group(2), (c.group(4) or c.group(3) or "").strip())
+            if not c:
+                raise Fail(f"javap: cannot read the constant-pool line {lines[i]!r} of {name}")
+            cp[int(c.group(1))] = (c.group(2), (c.group(4) or c.group(3) or "").strip())
             i += 1
         while lines[i] != "{":
             i += 1
@@ -220,29 +244,34 @@ _LIB_CACHE = {}
 
 
 def _library(jdk, stubs, name):
-    """(supers, {non-static non-private method names}) of a library class, from `javap -p` (cached). An
-    unreadable class gives nothing (the other rules still keep what they keep)."""
-    if name not in _LIB_CACHE:
+    """(supers, {non-static non-private method names}) of a library class, from `javap -p`, cached per
+    (JDK, stubs, class). A class javap cannot read, or whose header does not parse, raises Fail: the
+    override rule must never silently miss a supertype."""
+    key = (str(jdk), str(stubs), name)
+    if key not in _LIB_CACHE:
         r = subprocess.run([str(jdk / "bin" / "javap"), "-p", "-cp", str(stubs), name.replace("/", ".")],
                            capture_output=True, text=True)
         lines = [l for l in r.stdout.split("\n") if l.strip() and not l.startswith("Compiled from")]
+        if r.returncode != 0 or not lines:
+            raise Fail(f"javap cannot read the library class {name}: {(r.stdout + r.stderr).strip()[-500:]}")
+        m = HEADER.match(_strip_generics(lines[0]).rstrip(" {"))
+        if not m:
+            raise Fail(f"javap: cannot read the header of the library class {name}: {lines[0]!r}")
         supers, meths = [], set()
-        m = HEADER.match(_strip_generics(lines[0]).rstrip(" {")) if r.returncode == 0 and lines else None
-        if m:
-            if m.group(1) == "interface":
-                supers += [_internal(s) for s in (m.group(3) or "").split(",") if s.strip()]
-            else:
-                supers += [_internal(m.group(3))] if m.group(3) else ([] if name == "java/lang/Object"
-                                                                       else ["java/lang/Object"])
-                supers += [_internal(s) for s in (m.group(4) or "").split(",") if s.strip()]
-            for l in lines[1:]:
-                l = _strip_generics(l.strip())
-                if "(" in l and l.endswith(";"):
-                    mods = l.split("(", 1)[0].split()
-                    if "static" not in mods and "private" not in mods:
-                        meths.add(mods[-1])
-        _LIB_CACHE[name] = (supers, meths)
-    return _LIB_CACHE[name]
+        if m.group(1) == "interface":
+            supers += [_internal(s) for s in (m.group(3) or "").split(",") if s.strip()]
+        else:
+            supers += [_internal(m.group(3))] if m.group(3) else ([] if name == "java/lang/Object"
+                                                                   else ["java/lang/Object"])
+            supers += [_internal(s) for s in (m.group(4) or "").split(",") if s.strip()]
+        for l in lines[1:]:
+            l = _strip_generics(l.strip())
+            if "(" in l and l.endswith(";"):
+                mods = l.split("(", 1)[0].split()
+                if "static" not in mods and "private" not in mods:
+                    meths.add(mods[-1])
+        _LIB_CACHE[key] = (supers, meths)
+    return _LIB_CACHE[key]
 
 
 class Graph:
@@ -346,13 +375,13 @@ class Graph:
 
     def _clinit_segments(self, ci):
         """(per-field segments {field: refs}, refs of the rest) of ci's static initialiser. A segment ends
-        at a putstatic of ci's own field and goes with that field when it calls no contract code, writes
-        nothing else and makes no lambda; every other instruction is the rest (a root)."""
+        at a putstatic of one of ci's own fields; it goes with that field only when pure_segment accepts
+        it (fail-closed whitelist). Every other instruction is the rest, a root of the class."""
         clinit = [m for m in ci.methods if m.name == "<clinit>"]
         if not clinit:
             return {}, set()
         own = {f.name for f in ci.fields}
-        segs, rest, cur, pure = collections.defaultdict(set), set(), set(), True
+        segs, rest, cur, code = collections.defaultdict(set), set(), set(), []
         for op, idx in clinit[0].code:
             refs = self.ref(ci, idx) if idx is not None else set()
             if op == "putstatic":
@@ -360,28 +389,101 @@ class Graph:
                 m = REF.match(text)
                 if m and m.group(1) == ci.name and m.group(2) in own:
                     refs = {r for r in refs if r != Member(ci.name, "field", m.group(2))}
-                    if pure:
+                    if self.pure_segment(ci, code + [(op, idx)]):
                         segs[m.group(2)] |= cur | refs
                     else:
                         rest |= cur | refs | {Member(ci.name, "field", m.group(2))}
-                    cur, pure = set(), True
+                    cur, code = set(), []
                     continue
-                pure = False
-            elif op in INVOKES:
-                kind, text = ci.cp.get(idx, ("", ""))
-                m = REF.match(text)
-                if m and (m.group(1) in self.classes or m.group(1).startswith("[")):
-                    pure = False
-            elif op == "invokedynamic":
-                kind, text = ci.cp.get(idx, ("", ""))
-                b = re.match(r"#(\d+):", text)
-                if not (b and text.split(":")[1] == "makeConcatWithConstants" and not ci.bsm.get(int(b.group(1)))):
-                    pure = False
-            elif op in ("putfield", "monitorenter"):
-                pure = False
             cur |= refs
+            code.append((op, idx))
         rest |= cur | self.classes_named(clinit[0].text)
         return dict(segs), rest
+
+    def pure_segment(self, ci, code):
+        """Whether code, a static-initialiser segment ending with a putstatic of ci's own field, has no
+        effect but that value. Fail-closed (review fix round 1): the operand stack is simulated and only
+        these are allowed: constants and ldc; new arrays and stores into an array this segment just
+        created; `new` and `<init>` of library classes; static calls of BigInteger, BigDecimal and String
+        (immutable values); string concatenation (invokedynamic makeConcatWithConstants without method
+        handles); getstatic of ci's own fields. Anything else, or a stack that does not end empty, is
+        impure."""
+        stack = []          # (tag, size): F = an array created here, U = an uninitialised `new`, V = a value
+
+        def pop(size=1, tag=None):
+            if not stack or stack[-1][1] != size or (tag is not None and stack[-1][0] != tag):
+                raise ValueError
+            return stack.pop()
+
+        try:
+            for k, (op, idx) in enumerate(code):
+                kind, text = ci.cp.get(idx, ("", "")) if idx is not None else ("", "")
+                if op in PURE_CONST1:
+                    stack.append(("V", 1))
+                elif op in PURE_CONST2:
+                    stack.append(("V", 2))
+                elif op in ("ldc", "ldc_w"):
+                    if kind not in ("String", "Integer", "Float", "Class"):
+                        return False
+                    stack.append(("V", 1))
+                elif op == "ldc2_w":
+                    if kind not in ("Long", "Double"):
+                        return False
+                    stack.append(("V", 2))
+                elif op in ("newarray", "anewarray"):
+                    pop(1, "V")
+                    stack.append(("F", 1))
+                elif op == "dup":
+                    if not stack or stack[-1][1] != 1:
+                        return False
+                    stack.append(stack[-1])
+                elif op in STORE1 or op in STORE2:
+                    pop(2 if op in STORE2 else 1)
+                    pop(1, "V")
+                    pop(1, "F")
+                elif op == "getstatic":
+                    m = REF.match(text)
+                    if not (kind == "Fieldref" and m and m.group(1) == ci.name):
+                        return False
+                    stack.append(("V", _size(text.rsplit(":", 1)[1])))
+                elif op == "new":
+                    if kind != "Class" or text.strip('"') in self.classes:
+                        return False
+                    stack.append(("U", 1))
+                elif op == "invokespecial":
+                    m = REF.match(text)
+                    if not (kind == "Methodref" and m and m.group(2) == "<init>" and m.group(1) not in self.classes):
+                        return False
+                    args, _ = _desc_sizes(text.split(":", 1)[1])
+                    for s in reversed(args):
+                        pop(s)
+                    pop(1, "U")
+                    if stack and stack[-1] == ("U", 1):
+                        stack[-1] = ("V", 1)
+                elif op == "invokestatic":
+                    m = REF.match(text)
+                    if not (kind == "Methodref" and m and m.group(1) in PURE_STATIC_OWNERS):
+                        return False
+                    args, ret = _desc_sizes(text.split(":", 1)[1])
+                    for s in reversed(args):
+                        pop(s)
+                    if ret:
+                        stack.append(("V", ret))
+                elif op == "invokedynamic":
+                    b = re.match(r"#(\d+):makeConcatWithConstants:(\(.*)$", text)
+                    if not b or ci.bsm.get(int(b.group(1))):
+                        return False
+                    args, ret = _desc_sizes(b.group(2))
+                    for s in reversed(args):
+                        pop(s)
+                    stack.append(("V", ret))
+                elif op == "putstatic" and k == len(code) - 1:
+                    pop(_size(text.rsplit(":", 1)[1]))
+                else:
+                    return False
+        except ValueError:
+            return False
+        return not stack
 
     # -- roots of a class reached
     def class_successors(self, c, whole_clinit):
@@ -695,7 +797,7 @@ def _cut(text, keep, serialized):
     """(pruned text, dropped, kept count): see prune_source."""
     src = Source(text)
     lines = text.split("\n")
-    drop_lines, dropped, kept = set(), [], [0]
+    drop_lines, dropped, kept, removed = set(), [], [0], []
 
     def is_comment(l):
         s = l.strip()
@@ -737,6 +839,10 @@ def _cut(text, keep, serialized):
             if span is not None:
                 drop_lines.update(span)
                 dropped.append(_display(m.binary) if m.kind == "type" else _display(binary, m.names[0] if m.names else "?"))
+                if m.kind == "type":
+                    removed.append((m.binary, "class", ""))
+                else:
+                    removed.extend((binary, m.kind, n) for n in m.names)
                 prev_end = max(span)
                 continue
             if in_modules:
@@ -747,7 +853,7 @@ def _cut(text, keep, serialized):
 
     walk(src.members, src.outer, src.body)
     out = "\n".join(l for k, l in enumerate(lines) if k not in drop_lines)
-    return out, dropped, kept[0]
+    return out, dropped, kept[0], removed
 
 
 def prune_source(java_text, keep, serialized):
@@ -823,7 +929,7 @@ def _round(name, text, jdk, work, before=None):
     named_classes, named_consts = set(), set()
     for _ in range(100):
         keep = reachable(before, base | named_classes, graph=g, whole_clinit=whole) | named_consts
-        cut, dropped, kept = _cut(text, keep, g.serializable)
+        cut, dropped, kept, removed = _cut(text, keep, g.serializable)
         ids = identifiers(cut)
         new_classes = set().union(*(simple.get(i, set()) for i in ids))
         new_consts = set().union(*(consts.get(i, set()) for i in ids))
@@ -834,27 +940,28 @@ def _round(name, text, jdk, work, before=None):
     else:
         raise Fail("the source rules did not settle")
     if cut == text:
-        return cut, [], kept, before, before
+        return cut, [], [], kept, before, before
     try:
         after = _compile(jdk, name, cut, work / "b")
     except Fail as e:
         raise Fail(f"the pruned text does not compile (dropped {', '.join(dropped)}):\n{e}")
-    return cut, dropped, kept, before, after
+    return cut, dropped, removed, kept, before, after
 
 
 def prune(name, java_text, jdk=None):
     """Prune java_text (the generated file of contract name) to its fixed point; returns the report
     with the pruned text. Raises Fail when a cut text does not compile or changes a serialized form."""
     jdk = pathlib.Path(jdk) if jdk else _build().jdk_home()
-    text, dropped, first, kept, after = java_text, [], None, 0, None
+    text, dropped, removed, first, kept, after = java_text, [], [], None, 0, None
     with tempfile.TemporaryDirectory(prefix="prune-") as tmp:
         tmp = pathlib.Path(tmp)
         for r in range(MAX_ROUNDS):
-            cut, d, kept, before, after = _round(name, text, jdk, tmp / f"r{r}", after)
+            cut, d, rm, kept, before, after = _round(name, text, jdk, tmp / f"r{r}", after)
             if first is None:
                 first = before
                 bytes_before = _bytes(before)
             dropped += d
+            removed += rm
             if cut == text:
                 bytes_after = _bytes(after)
                 break
@@ -867,7 +974,7 @@ def prune(name, java_text, jdk=None):
                 raise Fail("the pruned text changes a serialized form: " + ", ".join(res["bad"]))
             if res["contracts"] == 0 and "SmartContract" in java_text:
                 raise Fail("the serialized-form check found no contract class")
-    return PruneReport(kept, dropped, bytes_before, bytes_after, text)
+    return PruneReport(kept, dropped, bytes_before, bytes_after, text, removed)
 
 
 def cache_key(name, java_text, jdk):
@@ -888,16 +995,19 @@ def prune_cached(name, java_text, jdk=None):
     """prune(), remembered under build/prune-cache/ (git-ignored) by cache_key: tools/build.py and the
     harness regenerate gen/ on every build, so the same text is pruned once per checkout."""
     jdk = pathlib.Path(jdk) if jdk else _build().jdk_home()
-    cache = ROOT / "build" / "prune-cache" / f"{cache_key(name, java_text, jdk)}.json"
+    cache = CACHE / f"{cache_key(name, java_text, jdk)}.json"
+    sha = hashlib.sha256(java_text.encode("utf-8")).hexdigest()
     try:
         d = json.loads(cache.read_text(encoding="utf-8"))
-        return PruneReport(d["kept"], d["dropped"], d["bytes_before"], d["bytes_after"], d["text"])
-    except (OSError, ValueError, KeyError):
+        if d["input"] == sha:       # the entry records the text it was pruned from
+            return PruneReport(d["kept"], d["dropped"], d["bytes_before"], d["bytes_after"], d["text"],
+                               [tuple(x) for x in d["removed"]])
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     r = prune(name, java_text, jdk)
     cache.parent.mkdir(parents=True, exist_ok=True)
     tmp = cache.with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(dataclasses.asdict(r)), encoding="utf-8")
+    tmp.write_text(json.dumps({"input": sha, **dataclasses.asdict(r)}), encoding="utf-8")
     os.replace(tmp, cache)
     return r
 

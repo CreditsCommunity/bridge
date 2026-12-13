@@ -632,8 +632,8 @@ public class CsUsdcBonds extends SmartContract {
      * Rejected, 180 days after its lock, or 30 days after it started leaving; a former member after leaving, out of
      * the copy since exitNonce for 30 days, the vault view showing it (removedFromVaultAt + 30 days) and its
      * BondClear. While blocked, a member at the block is held until a bondRelease: an early one keeps these rules,
-     * the final one releases it by time alone (§5.6.5), as it does every held bond still in the copy (a member since
-     * the block included: no set can drop the last members).
+     * the final one releases by time alone every held, locked bond (§5.6.5; coordinator ruling 2026-12-13: also a
+     * member since the block, in the copy or dropped from it, as BondClear may be unreachable at the end of life).
      */
     public void withdrawBond() {
         long now = begin(OPEN);
@@ -642,7 +642,7 @@ public class CsUsdcBonds extends SmartContract {
         if (b == null || !b.held()) {
             throw Err.err("state", "no bond");
         }
-        if (linked() && b.locked && !(bonds.released && (b.member || Bonds.has(bonds.atBlock, node)))) {
+        if (linked() && b.locked && !bonds.released) {
             if (bonds.holdsBond(node)) {
                 throw Err.err("blocked", "end of life");
             }

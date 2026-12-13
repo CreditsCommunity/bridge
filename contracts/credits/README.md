@@ -256,7 +256,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcBonds` (pruned; first compile with every Task 14 rule) | 14 | 90,121 | 27 | 92,023 (92,101 / 92,023) |
 | `CsUsdcBonds` (pruned; Bonds complete, lever 3: the reserve decision checks moved out of `Target`) | 14 | 89,120 | 27 | 91,022 (91,100 / 91,022) |
 | **`CsUsdcBonds`** (pruned; fix: a new wallet record's statusSeq kept) | 14 fix | **89,126** | 27 | **91,028** (91,106 / 91,028) |
-| **`CsUsdcBonds`** (pruned; fix round 1: reserve `cancel`, the final release of every bond in the copy) | 14 fix 1 | **89,237** | 27 | **91,139** (91,217 / 91,139) |
+| `CsUsdcBonds` (pruned; fix round 1: reserve `cancel`, the final release of every bond in the copy) | 14 fix 1 | 89,237 | 27 | 91,139 (91,217 / 91,139) |
+| **`CsUsdcBonds`** (pruned; the final release frees every held, locked bond) | 14 fix 1b | **89,214** | 27 | **91,116** (91,194 / 91,116) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -316,7 +317,9 @@ L6 (owner-authorised) not used; it stays the reserve lever (−0.9 to −2.8 KB)
 Task 14 fix round 1 (+111 B): a two-thirds `reserve` `cancel` keyed by a payout list's proposalId (at once) drops the
 list's unpaid entries (a list paying a contract could never be paid and kept one of the 4 slots); the final release
 frees by time alone every held bond still in the copy, members since the block included. **89,237 B pruned** (99.2 %
-of the target, 763 B left), **stream 91,139 B**; L6 still not used.
+of the target, 763 B left), **stream 91,139 B**; L6 still not used. Then (coordinator ruling, −23 B) the final release
+frees every held, locked bond by time alone, a member since the block dropped from the copy included (BondClear may be
+unreachable at the end of life): **89,214 B pruned** (786 B left), **stream 91,116 B**.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -527,8 +530,8 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   `bondRelease` (majority, 7 days; refused `state` at arrival and skipped at application when Bonds' hard checks fail):
   a node wallet (a member at the block, 365 days after it, out of the copy, the view showing it and 30 days, its bond
   held) or `final` (730 days, or a view of an hour after the block with `userUsdc` 0). The final release frees by time
-  alone (no exit, no BondClear) every held bond at the block or still in the copy, members since the block included
-  (fix round 1). `getRelease(key)`:
+  alone (no exit, no BondClear) every held, locked bond: members at the block, members since it (in the copy or dropped
+  from it, as BondClear may be unreachable at the end of life) and applicants (fix round 1). `getRelease(key)`:
   `blocked|blockedAt|atBlock|released`.
 - **Decision subjects over the bridge's life** (Task 7 carry): 256 `(kind, key)` subjects, never evicted (the 257th
   `limit`). Bonds' families: `bond` 1, `block` 1, `bondRelease` at most 65 (the members at the block and `final`),

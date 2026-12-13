@@ -141,6 +141,26 @@ def test_final_release_frees_member_added_after_block(deploy, clock):
     assert b.accounts() == "0.000000|0.000000|100000.000000"
 
 
+def test_final_release_frees_member_added_after_block_then_dropped(deploy, clock):
+    """Coordinator ruling on Task 14 fix round 1: at the final release every held, locked bond leaves by time alone,
+    also a relayer that joined after the block and was dropped from the copy again, with no BondClear (it may be
+    unreachable at the end of life)."""
+    b, f = linked(deploy, clock, 3)
+    a = b.bonded(Relayer("a0"))
+    b.c.ok(a.node, "lockBond")
+    assert b.decide(1, K_BLOCK, "", "") == "applied"
+    at = clock.now
+    b.signer_set(1, [r.member() for r in f + [a]], [r.keys[0] for r in f + [a]])
+    b.exit(f + [a], [a])                                            # dropped again, left, the view shows it
+    assert b.bond(a)["clearedExitNonce"] == "-1"
+    clock.set(at + 730 * DAY)
+    assert b.c.fails(a.node, "withdrawBond", prefix="state") == "state: no BondClear"   # before it: BondClear path
+    assert release(b, 2, "final").startswith("pending")
+    clock.advance(days=7)
+    res = b.c.call(a.node, "withdrawBond")
+    assert res["ok"] and emitted(res) == [(cm.b58(a.ret), Decimal(100000))], res["error"]
+
+
 def test_bond_release_refused_relayed_again_later(deploy, clock):
     b, f, at = blocked(deploy, clock)
     b.exit(f, [f[0]])

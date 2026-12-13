@@ -2,7 +2,8 @@
  * Token's whole state at its bounds (plan Task 15, S16; spec §5.11, target 1.2 MB): MAX_HOLDERS balances, 512
  * allowances, the full mint-order window, 1,024 open credit records plus 512 kept, a copy of 64 members and a full
  * genesis, the last 512 burn requests, 16 pending decisions with their subjects, the decisions window and late ring, the vault view, seven channel
- * ends and two snapshots. Tasks 17-19 add the debits and shortfalls, the pause and the flags.
+ * ends and two snapshots; the credit records (65 B each since Task 17) and the buyback epoch fields are in the ledger
+ * since Task 17 (N11). Tasks 18-19 add the debits and shortfalls, the pause and the flags.
  */
 final class StateBudgetTest {
 
@@ -69,6 +70,10 @@ final class StateBudgetTest {
         x.ledger.open = CsUsdcToken.Ledger.MAX_OPEN;
         x.ledger.nextCredit = Long.MAX_VALUE / 2;
         x.ledger.residuals = Long.MAX_VALUE / 4;
+        // the buyback epoch, slot and slice (Task 17)
+        x.ledger.epoch = Long.MAX_VALUE;
+        x.ledger.slot = Long.MAX_VALUE;
+        x.ledger.slice = Long.MAX_VALUE;
         // the last 512 burn requests in full (Task 16; no roots, revision 9.6)
         x.ledger.ring = new byte[CsUsdcToken.Ledger.KEPT * CsUsdcToken.Ledger.BURN];
         java.util.Arrays.fill(x.ledger.ring, (byte) 0x7f);

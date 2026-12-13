@@ -267,6 +267,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcToken` (pruned; lever 3: `Orders`, `TokenParams`, the gate and `Target` folded, a shared pipe-join, shorter details) | 16 | 68,482 | 25 | 70,388 (70,466 / 70,388) |
 | `CsUsdcToken` (pruned; burn requests, without L6) | 16 | 71,257 | 26 | 73,195 (73,273 / 73,195) |
 | **`CsUsdcToken`** (pruned; burn requests, L6) | 16 | **69,808** | 26 | **71,751** (71,829 / 71,751) |
+| `CsUsdcToken` (pruned; `Burns` and `Credits` folded into `Ledger`, compact credit records) | 17 | 68,015 | 24 | 69,892 (69,970 / 69,892) |
+| **`CsUsdcToken`** (pruned; `toExchange`, R1 room, credit records of kinds 0-2, buyback slices) | 17 | **69,964** | 24 | **71,841** (71,919 / 71,841) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -357,6 +359,13 @@ B because the pipe-join helper already replaced most concatenation sites. **Proj
 90-94.5 KB pruned (69.8 + 20.5-25 − a further 0.3-0.5 of L6 on the new getters), stream ≈ 2 KB more: around the
 target, below the gate; owner cuts (allowances that throw −2.5 KB, the vault view moved to Mint −2 KB) stay the
 reserve.
+Task 17 (Token `toExchange`, credit records, buyback slices): first the fold of Task 16's concern 1, behaviour
+unchanged: `Burns` and `Credits` become part of `Ledger` (two classes fewer) and the credit record drops its 8 unused
+bytes and keeps its kind in one byte (80 → 65 B): **68,015 B pruned** (−1,793 B), stream 69,892 B. Then `toExchange`
+(the swap fee on the whole amount, the R1 room), one credit-recording path for kinds 0, 1 and 2, the slices in the lazy
+work, `getCreditsFrom`, `getOpenCredits` and `getEpoch` (+1,949 B, against 4-5 KB estimated): **69,964 B pruned**
+(77.7 % of the target), **stream 71,841 B** (71.6 % of the gate). **Projection** after Task 19 (Task 15's table: Task
+18 8-10 KB, Task 19 8.5-10 KB): ≈ 86.5-90 KB pruned, stream ≈ 88.5-92 KB; below the gate, at most at the target.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -521,14 +530,34 @@ table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harn
   `getBurn(id)` = the `Burn` relay fields `withdrawalId|kind|from|to|amount|creditsTo|fallback` (0x hex, amount in
   10^-6 units, so a relayer signs them as they are) then `|time`; `getBurnsFrom(id, n)` ≤ 100 lines. The pause rows
   (open while paused below `delayThreshold`, closed in a full pause) come with Task 19; `migrate` (kind 1) with Task 18.
+- **`toExchange(amount, maxPrice)`** (Task 17; §5.5.2, R1, P2, Decision 11): `1 ≤ amount ≤ dailyCap` of the held
+  vault view and `maxPrice` 0-10^6 (0 = any), at most 6 decimals (`amount`); refused `limit` when the caller already
+  has 8 open credits (any kind naming it), when 768 or more are open and it has one, or when 1,024 are open; a balance
+  of `amount` (`amount`); `blocked` while blocked; every check before any change. The swap fee `max(swapFee × amount
+  rounded up, 0.05)` on the whole amount to `buybackFund`, the rest from the caller to `EXCHANGE` (once, I5), credit
+  `k` of kind 0 (the caller, the rest, `maxPrice`) returned. Ids from 0.
+- **Credit records** (§5.5.1 `credits`): kind byte ‖ wallet32 ‖ amount ‖ price ‖ time ‖ residual (65 B), kept while open
+  and among the last 512; kind and wallet carry the debit rules of Task 18 (kind-0 debits only against a kind-0 or
+  kind-1 credit and to its wallet, kind-2 debits only against a kind-2 credit and to `buybackFund`). Kinds 1 (a mint
+  order's conversion, to `net` at 1,024 open, N1) and 2 (a slice, wallet zero, price 0) take any free slot up to 1,024.
+  Every record goes on the `credits` source end with `hashStruct(ExchangeCredit)` of the record as created (R3), the
+  same recordHash Exchange's target end adds. `getCredit(id)` = the `ExchangeCredit` relay fields
+  `creditId|kind|wallet|amount|price` (wallet 0x hex, amount and price in 10^-6 units) then `|time|residual`;
+  `getCreditsFrom(id, n)` ≤ 100 lines; `getOpenCredits()` = `open|reservedFree|perWallet`.
+- **Buyback slices** (D1, N3; the legacy `Rewards` epochs): epochs of 168 hour slots from the genesis `t0`; at the roll
+  `sliceBudget = floor6(buybackFund / 168)`; the first call of each hour slot (lazy work, one budget unit) moves
+  `min(sliceBudget, fund, SLICE_MAX)` to `EXCHANGE` with a credit of kind 2, also while blocked (§5.5.5); while 1,024
+  credits are open the slot is consumed without a slice. Skipped slots are not caught up; fees arriving during an
+  epoch wait for the next roll. `getEpoch()` = `epoch|slot|sliceBudget|fund` as of the last call (slot −1: none yet).
+  The pause (Task 19) will skip the slice.
 - **`EXCHANGE` is a system account, not a holder** (controller ruling, Task 16): it is left out of the holder cap and
   of the holder count of `getState` and `getBounds`, so users get the whole `MAX_HOLDERS`.
 - Getters (text): the token standard, `getState` (`state|blocked|blockedAt|copyNonce|holders|t0`), `getBounds`,
   `getAccounts` (`supply|exchange|dust|fund|residuals`), `getParams` (`bridgeFee|minWithdrawal|swapFee|delayThreshold`),
-  `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getBurn`, `getBurnsFrom`,
-  `getNextWithdrawalId`, `getCertDone` and the common ones.
-  Worst-case state (`unit/token/StateBudgetTest`): 1,121,078 B against 1.2 MB (balances 800 KB, credit records 160 KB,
-  burn requests 62 KB, decisions 48 KB, allowances 37 KB).
+  `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getCreditsFrom`, `getOpenCredits`,
+  `getEpoch`, `getBurn`, `getBurnsFrom`, `getNextWithdrawalId`, `getCertDone` and the common ones.
+  Worst-case state (`unit/token/StateBudgetTest`): 1,097,961 B against 1.2 MB (balances 800 KB, credit records 137 KB
+  for 1,024 open and 512 kept, burn requests 62 KB, decisions 48 KB, allowances 37 KB).
 
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 

@@ -12,8 +12,9 @@ import java.util.Arrays;
  * supply, dust and buybackFund; the applied mint orders; the credit records to Exchange; Token's parameters; the vault
  * view; the signer-set copy; the block. Token standard v1; getters answer `|` text (no Json). Task 15 builds the
  * ledger and the holder policy, the genesis, the vault view, MintOrder (with its kind-1 credit) and the block;
- * Task 16 burnForEvm and the burn requests; toExchange (Task 17), ExchangeDebits, the other decisions and migrate (Task 18), pause and
- * approveUnpause (Task 19) answer `state: todo` until then (B3).
+ * Task 16 burnForEvm and the burn requests; Task 17 toExchange, the credit records of kinds 0-2 and the buyback slices;
+ * ExchangeDebits, the other decisions and migrate (Task 18), pause and approveUnpause (Task 19) answer `state: todo`
+ * until then (B3).
  */
 public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard {
 
@@ -77,8 +78,10 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final int NOT_BLOCKED = 2;
 
     /**
-     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken) and the
-     * decisions that are due. Then the gate (§5.12; row: OPEN, NOT_BLOCKED).
+     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken), the
+     * buyback slot of the hour (charged, then Ledger.slot: one slice of kind 2 to EXCHANGE, D1, also while blocked,
+     * §5.5.5) and the decisions that are due. Then the gate (§5.12; row: OPEN, NOT_BLOCKED). The pause (Task 19) will
+     * skip the slice.
      */
     private long begin(int row) {
         long now = core.now(getBlockchainTimeMills());
@@ -88,6 +91,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 ledger.residuals, ledger.nextCredit, linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
+            long s = (now - core.genesis.t0) / Ledger.HOUR;
+            if (s > ledger.slot && b.take()) {
+                long u = ledger.slot(s);
+                if (u > 0) {
+                    ledger.fund -= u;
+                    ledger.settle(Ledger.EXCHANGE, u);
+                    record(2, Ledger.EXCHANGE, u, 0, now);
+                }
+            }
             decisions.runDue(now, false, ledger, b);
         } else if ((row & OPEN) == 0) {
             throw Err.err("state", "closed");
@@ -260,9 +272,33 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         throw todo();
     }
 
+    /**
+     * toExchange(amount, maxPrice) (U; spec §5.5.2, R1, P2, P3; Normal, not blocked, the pause with Task 19): 1 ≤ amount ≤
+     * vaultView.dailyCap and maxPrice 0-10^6 (0 = any), at most 6 decimals (`amount`); the R1 room (`limit`, Decision
+     * 11); a balance of amount (`amount`). Every check before any change. The swap fee max(swapFee × amount, 0.05) on
+     * the whole amount to buybackFund, the rest from the caller to EXCHANGE (I5: once), recorded as credit k of kind 0
+     * (the caller, the rest, maxPrice) on the `credits` source end. Returns k.
+     */
     public long toExchange(BigDecimal amount, BigDecimal maxPrice) {
-        begin(NOT_BLOCKED);
-        throw todo();
+        long now = begin(NOT_BLOCKED);
+        byte[] w = Enc.key(initiator);
+        long a = Ledger.units(amount);
+        if (a < Ledger.ONE || a > view.dailyCap) {
+            throw Err.err("amount", "bounds");
+        }
+        long p = Amt.price(maxPrice).unscaledValue().longValue();
+        ledger.room(w);
+        long fee = ledger.swapFee(a);
+        ledger.burn(w, a, fee);
+        ledger.credit(Ledger.EXCHANGE, a - fee);
+        return record(0, w, a - fee, p, now);
+    }
+
+    /** Opens credit k (kind, wallet, units, price) and adds it to the `credits` source end: hashStruct(ExchangeCredit) of the record as created (R3). */
+    private long record(int kind, byte[] w, long u, long price, long now) {
+        long k = ledger.open(kind, w, u, price, now);
+        ends[CREDITS].add(Long.toString(k), Cert.hashStruct(Cert.parse("ExchangeCredit", ledger.creditFields(k), "", bridge())));
+        return k;
     }
 
     public String pause(String reason) {
@@ -350,9 +386,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 ledger.toFund(fee);
                 if (conv > 0) {
                     ledger.credit(Ledger.EXCHANGE, conv);
-                    long id = ledger.open(1, to, conv, c.u64(5), now);
-                    ends[CREDITS].add(Long.toString(id), Cert.hashStruct(Cert.parse("ExchangeCredit",
-                            ledger.creditFields(id), "", bridge())));
+                    record(1, to, conv, c.u64(5), now);
                 }
                 ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
                 return "applied";
@@ -486,9 +520,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     /** The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. */
     @Getter
     public String getBurnsFrom(long id, int n) {
+        return from(false, id, n);
+    }
+
+    /** The kept records (credits or burn requests) among the ids id to id + min(n, 100), one line each, joined by \n. */
+    private String from(boolean credits, long id, int n) {
         StringBuilder b = new StringBuilder();
-        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < ledger.nextBurn; k++) {
-            String t = ledger.burnText(k);
+        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < (credits ? ledger.nextCredit
+                : ledger.nextBurn); k++) {
+            String t = credits ? ledger.creditText(k) : ledger.burnText(k);
             if (!t.isEmpty()) {
                 b.append(b.length() == 0 ? "" : "\n").append(t);
             }
@@ -501,10 +541,33 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return ledger.nextBurn;
     }
 
-    /** id|kind|wallet|amount|price|time|residual of a kept credit record, or "". */
+    /**
+     * Credit id (spec §5.5.2): its ExchangeCredit relay fields creditId|kind|wallet|amount|price (wallet 0x hex, amount
+     * and price in 10^-6 units, as a relayer signs them), then |time|residual; "" when not kept (open, or among the
+     * last 512; older ones: the archives and replay, C1).
+     */
     @Getter
     public String getCredit(long id) {
         return ledger.creditText(id);
+    }
+
+    /** The kept credits from id, at most n (≤ 100), one getCredit line each, joined by \n. */
+    @Getter
+    public String getCreditsFrom(long id, int n) {
+        return from(true, id, n);
+    }
+
+    /** open|reservedFree|perWallet: the open credits, the free slots of the last 256, the per-wallet bound (R1). */
+    @Getter
+    public String getOpenCredits() {
+        int o = ledger.openCount();
+        return bar(o, Math.min(Ledger.RESERVED, Ledger.MAX_OPEN - o), Ledger.PER_WALLET);
+    }
+
+    /** epoch|slot|sliceBudget|fund: the buyback epoch and last slot consumed (-1: none), as of the last call. */
+    @Getter
+    public String getEpoch() {
+        return bar(ledger.epoch, ledger.slot, Amt.dec(ledger.slice), Amt.dec(ledger.fund));
     }
 
     //@MODULES

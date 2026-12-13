@@ -36,6 +36,13 @@
      *   MAX_OPEN are open. residuals is Σ residual of the open credits, the backing counter (Decision 25, review M-4).
      *   The record carries what the debit rules of Task 18 need: its kind and its wallet (a kind-0 debit only against
      *   a credit of kind 0 or 1 and only to its wallet; a kind-2 debit only against a kind-2 credit, to buybackFund).
+     *   R1 (Decision 11): toExchange is refused `limit` when its wallet has PER_WALLET open credits (of any kind naming
+     *   it), when MAX_OPEN − RESERVED or more are open and it has one, or when MAX_OPEN are open; kinds 1 and 2 take any
+     *   free slot up to MAX_OPEN. Its swap fee is max(swapFee × amount rounded up, 0.05) on the whole amount (P2).
+     * - Buyback slices (§5.5.2, D1, N3; the epoch and slot logic of the legacy Rewards): epochs of SLOTS hour slots from
+     *   the genesis t0. At the roll sliceBudget (slice) = floor6(buybackFund / 168); the first call of each slot moves
+     *   min(slice, fund, SLICE_MAX) to EXCHANGE with a credit of kind 2 (none while MAX_OPEN are open: the slot is
+     *   consumed). Skipped slots are not caught up; fees arriving during an epoch wait for the next roll.
      */
     static final class Ledger implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
@@ -384,8 +391,55 @@
         int open;
         long residuals;
 
+        static final int PER_WALLET = 8;
+        static final int RESERVED = 256;
+        static final long MIN_SWAP_FEE = 50_000L;
+
         boolean full() {
             return open >= MAX_OPEN;
+        }
+
+        int openCount() {
+            return open;
+        }
+
+        /** The residual of credit id, 0 when it is settled or not kept. */
+        long residual(long id) {
+            byte[] r = recs.get(id);
+            return r == null ? 0 : Recs.getLong(r, RESIDUAL);
+        }
+
+        boolean open(long id) {
+            return residual(id) > 0;
+        }
+
+        /** Lowers the residual of open credit id by u ≤ its residual (an applied debit, Task 18); at 0 it is settled. */
+        void settle(long id, long u) {
+            byte[] r = recs.get(id);
+            long left = Recs.getLong(r, RESIDUAL) - u;
+            Recs.putLong(r, RESIDUAL, left);
+            residuals -= u;
+            if (left == 0) {
+                open--;
+            }
+        }
+
+        /** R1 (Decision 11): room for a toExchange credit of wallet w (`limit`). */
+        void room(byte[] w) {
+            int mine = 0;
+            for (long id : recs.keySet()) {
+                if (open(id) && Recs.cmp(recs.get(id), 1, w, 32) == 0) {
+                    mine++;
+                }
+            }
+            if (mine >= PER_WALLET || full() || mine > 0 && open >= MAX_OPEN - RESERVED) {
+                throw Err.err("limit", "open credits");
+            }
+        }
+
+        /** max(swapFee × u rounded up, 0.05) (R1, P2), without overflow below the ledger bound. */
+        long swapFee(long u) {
+            return Math.max(MIN_SWAP_FEE, u / ONE * swapFeePpm + (u % ONE * swapFeePpm + ONE - 1) / ONE);
         }
 
         /** Records credit nextCredit of kind for wallet (units, price at now), open; evicts settled records out of KEPT. */
@@ -415,10 +469,31 @@
             return bar(id, r[0], Enc.of(Recs.slice(r, 1, 32)), Recs.getLong(r, AMOUNT), Recs.getLong(r, 41));
         }
 
-        /** getCredit: id|kind|wallet|amount|price|time|residual, "" when not kept. */
+        /** getCredit: the ExchangeCredit fields (creditId|kind|wallet|amount|price), then |time|residual; "" when not kept. */
         String creditText(long id) {
             byte[] r = recs.get(id);
-            return r == null ? "" : bar(id, r[0], Enc.encode(Recs.slice(r, 1, 32)), Amt.dec(Recs.getLong(r, AMOUNT)),
-                    Amt.dec(Recs.getLong(r, 41)), Recs.getLong(r, 49), Amt.dec(Recs.getLong(r, RESIDUAL)));
+            return r == null ? "" : bar(creditFields(id), Recs.getLong(r, 49), Recs.getLong(r, RESIDUAL));
+        }
+
+        // ---- buyback slices (Task 17) -----------------------------------------------------------
+
+        static final long HOUR = 3_600_000L;
+        static final int SLOTS = 168;
+        static final long SLICE_MAX = 1_000_000_000L;
+        long epoch;
+        long slot = -1;
+        long slice;
+
+        /**
+         * Consumes slot s (> slot, hours from t0), rolling the epoch first when s is in a later one (slice = floor6(fund /
+         * 168)); returns the slice to move: min(slice, fund, SLICE_MAX), 0 while MAX_OPEN credits are open.
+         */
+        long slot(long s) {
+            if (s / SLOTS > epoch) {
+                epoch = s / SLOTS;
+                slice = fund / SLOTS;
+            }
+            slot = s;
+            return full() ? 0 : Math.min(Math.min(slice, fund), SLICE_MAX);
         }
     }

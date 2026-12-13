@@ -48,8 +48,8 @@ final class OrdersTest {
         Check.eq(1L, c.open(1, TO, 1L, 0L, 2_000L));
         Check.eq(2, c.open);
         Check.eq(5_000_001L, c.residuals);
-        Check.eq(Keys.wallet(1, 0), c.creditText(0).split("\\|")[2]);
-        Check.eq("0|1|" + Keys.wallet(1, 0) + "|5.000000|0.070000|1000|5.000000", c.creditText(0));
+        Check.eq("0x" + hex(TO), c.creditText(0).split("\\|")[2]);
+        Check.eq("0|1|0x" + hex(TO) + "|5000000|70000|1000|5000000", c.creditText(0));
         Check.eq("", c.creditText(2));
         Check.eq("1|1|0x" + hex(TO) + "|1|0", c.creditFields(1));
         Check.isTrue(!c.full());

@@ -46,7 +46,7 @@
       "outer": "src/token/Outer.java",
       "wave": 2,
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN", "HOLDER_CAP"],
-      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "VaultView", "Ledger", "Orders", "Credits", "TokenParams", "TokenGate"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "VaultView", "Ledger", "Credits"],
       "forbid": ["Json"],
       "types": ["VaultView", "MintOrder", "ExchangeDebits", "Decision", "Burn", "ExchangeCredit", "RelayerFlag"],
       "bounds": "pending:T19"

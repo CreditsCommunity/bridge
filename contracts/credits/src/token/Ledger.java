@@ -1,5 +1,5 @@
 //! module: Ledger
-//! requires: Amt Err Recs
+//! requires: Amt Cert Decisions Err Recs
 //! consts: HOLDER_CAP
     /**
      * The csUSDC ledger (spec §5.5.1, §5.5.2; legacy Ledger, D24 packing): balances key32 ‖ units (BAL bytes), sorted
@@ -14,8 +14,15 @@
      *
      * EXCHANGE, the key of 32 zero bytes, holds the csUSDC in flight to and inside Exchange: no user method accepts
      * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5).
+     *
+     * Lever 3 (Task 16) folds into this class, one serialized object: Token's parameters (spec §5.5.1 `params`, §11;
+     * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause; `param` decisions
+     * from Task 18), the applied mint orders (spec §5.5.3, Decision 24: the Done window of 256 over depositId and
+     * mintedAbove), the block (blocked, blockedAt) and Token's decision target (§5.4, §5.5.5; Decisions 5 and 22): block
+     * at a majority, at once (RISK_NOW); param, migration and voidShortfall `state: todo` until Task 18; every other
+     * kind is not held (-1).
      */
-    static final class Ledger implements java.io.Serializable {
+    static final class Ledger implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
         static final int BAL = 40;
         static final int ALW = 73;
@@ -28,12 +35,27 @@
         /** A balance, the supply and every sum of them stay below 2^62 units. */
         static final long BOUND = 1L << 62;
         static final byte[] EXCHANGE = new byte[32];
+        /** Burns of net amounts at or above it wait for the unpause (1,000 csUSDC, D2). */
+        static final long DELAY_THRESHOLD = 1_000_000_000L;
+        /** 1,000,000 USDC, the vault's MAX_CAP (spec §11). */
+        static final long MAX_DEPOSIT = 1_000_000_000_000L;
+        /** 2 csUSDC: the bridge fee's hard cap of 1 plus 1 % of CONVERSION_MAX_HARD. */
+        static final long MAX_ORDER_FEE = 2_000_000L;
+        static final long CONVERSION_MAX_HARD = 100_000_000L;
 
         byte[] bal = Recs.EMPTY;
         byte[] allow = Recs.EMPTY;
         long supply;
         long dust;
         long fund;
+        long bridgeFee = 50_000L;
+        long minWithdrawal = 5_000_000L;
+        long swapFeePpm = 1_000L;
+        /** The applied mint orders: mintedBelow is done.below, mintedAbove the highest applied depositId + 1. */
+        final Done done = new Done();
+        long above;
+        boolean blocked;
+        long blockedAt;
 
         /** A positive csUSDC argument (at most 6 decimals) in units, below the ledger bound (`amount`). */
         static long units(BigDecimal v) {
@@ -143,7 +165,7 @@
             long b = of(t);
             if (b < 0) {
                 if (u < ONE) {
-                    throw Err.err("amount", "new holder needs 1 csUSDC");
+                    throw Err.err("amount", "new holder");
                 }
                 if (holders() - (rest < DUST_BELOW ? 1 : 0) >= MAX_HOLDERS) {
                     throw Err.err("limit", "holders");
@@ -168,7 +190,7 @@
             }
             long rest = debitable(f, u) - u;
             if (rest > 0 && rest < DUST_BELOW) {
-                throw Err.err("amount", "rest below 0.01");
+                throw Err.err("amount", "rest");
             }
             transfer(f, t, u);
             if (of(f) >= 0) {
@@ -227,8 +249,63 @@
             fund += u;
         }
 
+        /**
+         * Checks mint order id with its net, fee and conversion and its to (before any change): applied `done`; at or
+         * beyond mintedBelow + 256 `limit`, never recorded (review H-3); the hard caps `cap`; to EXCHANGE (zero)
+         * `address`. Then records it (no strict order, N1).
+         */
+        void order(long id, byte[] to, long net, long fee, long conv) {
+            if (done.has(id)) {
+                throw Err.err("done", "order");
+            }
+            if (id - done.below >= Done.WINDOW) {
+                throw Err.err("limit", "window");
+            }
+            if (fee > MAX_ORDER_FEE || conv > CONVERSION_MAX_HARD || net > MAX_DEPOSIT || net + fee + conv > MAX_DEPOSIT
+                    || net + fee + conv == 0) {
+                throw Err.err("cap", "order");
+            }
+            arg(to);
+            done.add(id);
+            above = Math.max(above, id + 1);
+        }
+
+        @Override
+        public int risk(int kind, String key, String value) {
+            if (kind == K_BLOCK) {
+                return Decisions.RISK_NOW;
+            }
+            if (kind == K_PARAM || kind == K_MIGRATION || kind == K_VOID_SHORTFALL) {
+                throw Err.err("state", "todo");
+            }
+            return -1;
+        }
+
+        @Override
+        public int threshold(int kind, String key, int n) {
+            return Cert.majority(n);
+        }
+
+        @Override
+        public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
+            if (kind == K_BLOCK && !blocked) {
+                blocked = true;
+                blockedAt = executedAt;
+            }
+        }
+
+        /** getOrdersApplied: mintedBelow|mintedAbove. */
+        String ordersText() {
+            return bar(done.below, above);
+        }
+
+        /** getParams: bridgeFee|minWithdrawal|swapFee|delayThreshold (swapFee as a fraction, 6 decimals). */
+        String paramsText() {
+            return decs(bridgeFee, minWithdrawal, swapFeePpm, DELAY_THRESHOLD);
+        }
+
         /** getAccounts: supply|exchange|dust|fund. */
         String text() {
-            return Amt.dec(supply) + "|" + Amt.dec(Math.max(0, of(EXCHANGE))) + "|" + Amt.dec(dust) + "|" + Amt.dec(fund);
+            return decs(supply, Math.max(0, of(EXCHANGE)), dust, fund);
         }
     }

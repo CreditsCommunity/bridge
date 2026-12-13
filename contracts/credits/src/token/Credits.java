@@ -47,15 +47,14 @@
 
         /** The ExchangeCredit fields after bridge (creditId|kind|wallet|amount|price) of record r, as created (R3). */
         static String fields(long id, byte[] r) {
-            return id + "|" + Recs.getLong(r, 0) + "|" + Enc.of(Recs.slice(r, 8, 32)) + "|" + Recs.getLong(r, AMOUNT) + "|"
-                    + Recs.getLong(r, 48);
+            return bar(id, Recs.getLong(r, 0), Enc.of(Recs.slice(r, 8, 32)), Recs.getLong(r, AMOUNT), Recs.getLong(r, 48));
         }
 
         /** getCredit: id|kind|wallet|amount|price|time|residual, "" when not kept. */
         String text(long id) {
             byte[] r = recs.get(id);
-            return r == null ? "" : id + "|" + Recs.getLong(r, 0) + "|" + Enc.encode(Recs.slice(r, 8, 32)) + "|"
-                    + Amt.dec(Recs.getLong(r, AMOUNT)) + "|" + Amt.dec(Recs.getLong(r, 48)) + "|" + Recs.getLong(r, 56) + "|"
-                    + Amt.dec(Recs.getLong(r, RESIDUAL));
+            return r == null ? "" : bar(id, Recs.getLong(r, 0), Enc.encode(Recs.slice(r, 8, 32)),
+                    Amt.dec(Recs.getLong(r, AMOUNT)), Amt.dec(Recs.getLong(r, 48)), Recs.getLong(r, 56),
+                    Amt.dec(Recs.getLong(r, RESIDUAL)));
         }
     }

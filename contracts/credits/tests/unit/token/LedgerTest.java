@@ -194,7 +194,7 @@ final class LedgerTest {
         CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();
         l.credit(A, u("10"));
         l.approve(A, S, bi("10"));
-        Check.eq("amount: new holder needs 1 csUSDC", Check.throwsPrefix("amount", () -> l.transfer(A, B, u("0.999999"))));
+        Check.eq("amount: new holder", Check.throwsPrefix("amount", () -> l.transfer(A, B, u("0.999999"))));
         Check.throwsPrefix("amount", () -> l.transferFrom(S, A, B, u("0.5")));
         Check.eq("10.000000", bal(l, A));
         Check.eq(bi("10"), l.allowance(A, S));

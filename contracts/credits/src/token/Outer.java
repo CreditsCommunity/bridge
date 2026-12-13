@@ -39,9 +39,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     final Core core = new Core();
     final Ledger ledger = new Ledger();
-    final Orders orders = new Orders();
     final Credits credits = new Credits();
-    final TokenParams params = new TokenParams();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -51,8 +49,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     /** The last 16 proposal ids (+1) applied below the decisions window, so not counted (getCertDone: late). */
     final long[] late = new long[16];
     int lateAt;
-    boolean blocked;
-    long blockedAt;
 
     public CsUsdcToken() {
         super();
@@ -63,7 +59,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     private static byte[] bridge() {
         if (REGISTRY_KEY.isEmpty()) {
-            throw Err.err("state", "REGISTRY_KEY is empty");
+            throw Err.err("state", "registry");
         }
         return Enc.credits(REGISTRY_KEY);
     }
@@ -73,8 +69,16 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     }
 
     /**
+     * Token's rows of the state matrix (spec §5.12): Unlinked before the genesis, then Normal, with the block on top
+     * (the two pause levels come with Task 19). OPEN: open before the genesis (relay, which accepts only Genesis
+     * there); NOT_BLOCKED: closed by the block (toExchange). Every other method needs the genesis (`state`).
+     */
+    static final int OPEN = 1;
+    static final int NOT_BLOCKED = 2;
+
+    /**
      * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken) and the
-     * decisions that are due. Then the gate (§5.12).
+     * decisions that are due. Then the gate (§5.12; row: OPEN, NOT_BLOCKED).
      */
     private long begin(int row) {
         long now = core.now(getBlockchainTimeMills());
@@ -84,9 +88,13 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 credits.residuals, credits.next, linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
-            decisions.runDue(now, false, new Target(), b);
+            decisions.runDue(now, false, ledger, b);
+        } else if ((row & OPEN) == 0) {
+            throw Err.err("state", "closed");
         }
-        Gate.check(row, linked(), blocked);
+        if (ledger.blocked && (row & NOT_BLOCKED) != 0) {
+            throw Err.err("blocked", "closed");
+        }
         return now;
     }
 
@@ -97,10 +105,28 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         for (byte[] x : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint,
             Enc.key(contractAddress)}) {
             if (Arrays.equals(k, x)) {
-                throw Err.err("address", "a bridge contract");
+                throw Err.err("address", "bridge");
             }
         }
         return k;
+    }
+
+    /** The `|`-join of parts: Token's text getters and record fields (lever 3). */
+    static String bar(Object... a) {
+        StringBuilder b = new StringBuilder();
+        for (Object x : a) {
+            b.append('|').append(x);
+        }
+        return b.substring(1);
+    }
+
+    /** The `|`-join of amounts in 10^-6 units as decimals. */
+    static String decs(long... v) {
+        Object[] a = new Object[v.length];
+        for (int i = 0; i < v.length; i++) {
+            a[i] = Amt.dec(v[i]);
+        }
+        return bar(a);
     }
 
     /** A rule of Tasks 16-19 not built yet (B3). */
@@ -178,7 +204,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     /** Always refused: there is no admin. */
     @Override
     public boolean setFrozen(boolean frozen) {
-        throw Err.err("state", "no admin");
+        throw Err.err("state", "admin");
     }
 
     @Override
@@ -204,7 +230,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     }
 
     public long toExchange(BigDecimal amount, BigDecimal maxPrice) {
-        begin(Gate.NOT_BLOCKED);
+        begin(NOT_BLOCKED);
         throw todo();
     }
 
@@ -221,50 +247,19 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     // ---- relay ---------------------------------------------------------------------------------
 
     /**
-     * Token's decisions (§5.4, §5.5.5; plan Decisions 5 and 22): block (majority, at once; every block target
-     * answers a risk class for kind 9); param, migration and voidShortfall `state: todo` until Task 18; every other
-     * kind is not held (-1, `state`).
-     */
-    final class Target implements Decisions.Target {
-        @Override
-        public int risk(int kind, String key, String value) {
-            if (kind == K_BLOCK) {
-                return Decisions.RISK_NOW;
-            }
-            if (kind == K_PARAM || kind == K_MIGRATION || kind == K_VOID_SHORTFALL) {
-                throw todo();
-            }
-            return -1;
-        }
-
-        @Override
-        public int threshold(int kind, String key, int n) {
-            return Cert.majority(n);
-        }
-
-        @Override
-        public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
-            if (kind == K_BLOCK && !blocked) {
-                blocked = true;
-                blockedAt = executedAt;
-            }
-        }
-    }
-
-    /**
      * relay(type, fields, payload, sigs) (§5.4): Genesis before Normal (SET0_HASH, then the cap rules: cap ≤ 20,000
      * while the founders reach T, as every set 0 does, dailyCap ≤ cap / 5, `cap`; the vault view starts from its cap
      * and daily cap, L7); then SignerSet (`sets` target end), VaultView (T, the held view), MintOrder (T, below) and
      * Decision (`decisions.token` target end; one applied below its proposalId window answers `late` in getCertDone).
      * ExchangeDebits answers `state: todo` until Task 18; Mint and every other type `state` (N15).
      *
-     * MintOrder (spec §5.5.3): Orders.apply checks the window (`done`, `limit` beyond it, never recorded), the hard caps
+     * MintOrder (spec §5.5.3): Ledger.order checks the window (`done`, `limit` beyond it, never recorded), the hard caps
      * (`cap`) and to (`address`). Then net to `to`, fee to buybackFund, conversion to EXCHANGE with a credit of kind 1
      * (to, conversion, maxCsPrice), or with the net while MAX_OPEN credits are open (N1); while blocked the whole
      * amount to `to` (review C-2). Never refused by a table (N1). `mintOrders` target end.
      */
     public String relay(String type, String fields, String payload, String sigs) {
-        long now = begin(Gate.OPEN);
+        long now = begin(OPEN);
         Cert c = Cert.parse(type, fields, payload, bridge());
         if (c.type == Cert.C_GENESIS) {
             if (core.genesis != null) {
@@ -272,7 +267,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             }
             GenesisData g = Genesis.check(EVM_CHAIN_ID, c, payload, sigs, REGISTRY_KEY, SET0_HASH);
             if (g.cap > FOUNDER_CAP || g.dailyCap > g.cap / 5) {
-                throw Err.err("cap", "genesis cap");
+                throw Err.err("cap", "genesis");
             }
             core.genesis = g;
             core.copy = new Copy();
@@ -284,7 +279,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             return "applied";
         }
         if (!linked()) {
-            throw Err.err("state", "no genesis");
+            throw Err.err("state", "genesis");
         }
         String key = Cert.key(c);
         if (c.type == Cert.C_SIGNER_SET) {
@@ -311,8 +306,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 long net = c.units(2);
                 long fee = c.units(3);
                 long conv = c.units(4);
-                orders.apply(c.u64(0), to, net, fee, conv);
-                if (blocked) {
+                ledger.order(c.u64(0), to, net, fee, conv);
+                if (ledger.blocked) {
                     net += fee + conv;
                     fee = 0;
                     conv = 0;
@@ -331,7 +326,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
                 return "applied";
             case Cert.C_DECISION:
-                String r = decisions.receive(c, payload, mask, m.signers.length, now, false, new Target());
+                String r = decisions.receive(c, payload, mask, m.signers.length, now, false, ledger);
                 if (decisionWin.first(c.u64(0))) {
                     ends[DECISIONS].add(key, Cert.hashStruct(c));
                 } else {
@@ -349,8 +344,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public String getState() {
         boolean l = linked();
-        return core.state + "|" + (blocked ? 1 : 0) + "|" + blockedAt + "|" + (l ? core.copy.nonce : -1) + "|"
-                + ledger.holders() + "|" + (l ? core.genesis.t0 : -1);
+        return bar(core.state, ledger.blocked ? 1 : 0, ledger.blockedAt, l ? core.copy.nonce : -1, ledger.holders(),
+                l ? core.genesis.t0 : -1);
     }
 
     /** holders|allowances|openCredits|keptCredits|pending|subjects, each n/bound. */
@@ -365,13 +360,13 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     /** Token's ledgers: supply|exchange|dust|fund|residuals (I5: supply = Σ balances + dust + fund). */
     @Getter
     public String getAccounts() {
-        return ledger.text() + "|" + Amt.dec(credits.residuals);
+        return bar(ledger.text(), Amt.dec(credits.residuals));
     }
 
     /** bridgeFee|minWithdrawal|swapFee|delayThreshold. */
     @Getter
     public String getParams() {
-        return params.text();
+        return ledger.paramsText();
     }
 
     @Getter
@@ -415,7 +410,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             case "VaultView":
                 return n >= 0 && n <= view.hour ? "applied" : "none";
             case "MintOrder":
-                return n >= 0 && orders.done.has(n) ? "applied" : "none";
+                return n >= 0 && ledger.done.has(n) ? "applied" : "none";
             case "Decision":
                 for (Decisions.Pending p : decisions.pending) {
                     if (p.proposalId == n) {
@@ -439,7 +434,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     /** mintedBelow|mintedAbove. */
     @Getter
     public String getOrdersApplied() {
-        return orders.text();
+        return ledger.ordersText();
     }
 
     /** The held vault view: hour|userUsdc|nextDepositId|cap|dailyCap|signerNonce|withdrawOnly|blockedDepositId|at. */

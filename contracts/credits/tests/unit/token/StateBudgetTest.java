@@ -55,11 +55,11 @@ final class StateBudgetTest {
         x.ledger.dust = Long.MAX_VALUE / 8;
         x.ledger.fund = Long.MAX_VALUE / 8;
         // the mint-order window: every id of the window applied but the first, so the watermark cannot move
-        x.orders.done.below = Long.MAX_VALUE / 2;
+        x.ledger.done.below = Long.MAX_VALUE / 2;
         for (long i = 1; i < CsUsdcToken.Done.WINDOW; i++) {
-            x.orders.done.add(Long.MAX_VALUE / 2 + i);
+            x.ledger.done.add(Long.MAX_VALUE / 2 + i);
         }
-        x.orders.above = Long.MAX_VALUE / 2 + CsUsdcToken.Done.WINDOW;
+        x.ledger.above = Long.MAX_VALUE / 2 + CsUsdcToken.Done.WINDOW;
         // 1,024 open credit records and 512 settled ones kept
         for (int i = 0; i < CsUsdcToken.Credits.MAX_OPEN + CsUsdcToken.Credits.KEPT; i++) {
             byte[] r = new byte[CsUsdcToken.Credits.REC];
@@ -92,8 +92,8 @@ final class StateBudgetTest {
         x.view.nextDepositId = Long.MAX_VALUE;
         x.view.cap = Long.MAX_VALUE;
         x.view.dailyCap = Long.MAX_VALUE;
-        x.blocked = true;
-        x.blockedAt = Long.MAX_VALUE;
+        x.ledger.blocked = true;
+        x.ledger.blockedAt = Long.MAX_VALUE;
         for (CsUsdcToken.Chan c : x.ends) {
             c.add("9223372036854775807", Keys.key(8, 1));
         }
@@ -110,12 +110,12 @@ final class StateBudgetTest {
         Check.eq(CsUsdcToken.Decisions.MAX_SUBJECTS, x.decisions.seqs.last.size());
         BudgetSupport.part("core (genesis, copy of 64)", x.core);
         BudgetSupport.part("balances (" + CsUsdcToken.Ledger.MAX_HOLDERS + " and EXCHANGE)", x.ledger.bal);
+        BudgetSupport.part("mint-order window", x.ledger.done);
         BudgetSupport.part("allowances (512)", x.ledger.allow);
-        BudgetSupport.part("mint-order window", x.orders);
-        BudgetSupport.part("credit records (1,024 open, 512 kept)", x.credits);
+                BudgetSupport.part("credit records (1,024 open, 512 kept)", x.credits);
         BudgetSupport.part("decisions (16 pending, 256 subjects), window, late ring", new Object[] {x.decisions,
             x.decisionWin, x.late});
-        BudgetSupport.part("params, vault view", new Object[] {x.params, x.view});
+        BudgetSupport.part("vault view", x.view);
         BudgetSupport.part("channel ends (7) and snapshots", new Object[] {x.ends, x.snap});
         BudgetSupport.assertBudget("CsUsdcToken", BudgetSupport.serializedSize(x), 1_200 * 1024);
     }
@@ -129,7 +129,7 @@ final class StateBudgetTest {
     /** Task 7 carry: every block target answers a risk class for the block, never -1; Task 18's kinds `state: todo`. */
     static void testBlockTargetAnswersRiskClass() {
         CsUsdcToken x = new CsUsdcToken();
-        CsUsdcToken.Target t = x.new Target();
+        CsUsdcToken.Ledger t = x.ledger;
         Check.eq(CsUsdcToken.Decisions.RISK_NOW, t.risk(9, "", ""));
         Check.eq("state: todo", Check.throwsPrefix("state", () -> t.risk(1, "bridgeFee", "0.1")));
         Check.throwsPrefix("state", () -> t.risk(10, "x", "y"));
@@ -138,9 +138,9 @@ final class StateBudgetTest {
         Check.eq(-1, t.risk(8, "", ""));             // bond targets Bonds
         Check.eq(4, t.threshold(9, "", 7));
         t.apply(9, "", "", 3, 1234L, 5678L);
-        Check.isTrue(x.blocked, "blocked");
-        Check.eq(1234L, x.blockedAt);
+        Check.isTrue(x.ledger.blocked, "blocked");
+        Check.eq(1234L, x.ledger.blockedAt);
         t.apply(9, "", "", 4, 9999L, 9999L);         // a second block keeps the first blockedAt
-        Check.eq(1234L, x.blockedAt);
+        Check.eq(1234L, x.ledger.blockedAt);
     }
 }

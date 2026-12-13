@@ -258,7 +258,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcBonds`** (pruned; fix: a new wallet record's statusSeq kept) | 14 fix | **89,126** | 27 | **91,028** (91,106 / 91,028) |
 | `CsUsdcBonds` (pruned; fix round 1: reserve `cancel`, the final release of every bond in the copy) | 14 fix 1 | 89,237 | 27 | 91,139 (91,217 / 91,139) |
 | **`CsUsdcBonds`** (pruned; the final release frees every held, locked bond) | 14 fix 1b | **89,214** | 27 | **91,116** (91,194 / 91,116) |
-| **`CsUsdcToken`** (pruned, the deployable `gen/`; every method of Tasks 16-19 present) | 15 | **71,907** | 29 | **73,948** (74,026 / 73,948) |
+| **`CsUsdcToken`** (pruned, the deployable `gen/`; every method of Tasks 16-19 present) | 15 | **71,915** | 29 | **73,956** (74,034 / 73,956) |
+| `CsUsdcToken` (pruned; lever 3: `Orders`, `TokenParams`, the gate and `Target` folded, a shared `|`-join, shorter details) | 16 | 68,482 | 25 | 70,388 (70,466 / 70,388) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -325,9 +326,9 @@ Task 15 (Token, the third size probe of Decision 19): the ledger with `EXCHANGE`
 the genesis with the cap rules, the vault view, `MintOrder` with its kind-1 credit record (a minimal `Credits` module,
 the `credits` source end), the block decision, the seven channel ends, and every method of Tasks 16-19 present
 (`burnForEvm`, `migrate`, `toExchange`, `pause`, `approveUnpause`, `relay ExchangeDebits` and the `param`, `migration`
-and `voidShortfall` decisions answer `state: todo`). **71,907 B pruned** (29 classes, 79.9 % of the target), **stream
-73,948 B** (73.7 % of the gate); the pruner cuts 28 members; no lever beyond levers 1-2; L6 would take 2,529 B
-(69,378 B). The largest classes: the outer 13.5 KB, `Cert` 7.8, `Enc` 6.2, `Ledger` 4.9, `Decisions` 4.0, `Secp` 3.5,
+and `voidShortfall` decisions answer `state: todo`). **71,915 B pruned** (29 classes, 79.9 % of the target), **stream
+73,956 B** (73.7 % of the gate); the pruner cuts 28 members; no lever beyond levers 1-2; L6 would take 2,529 B
+(69,378 B, measured by Task 15). The largest classes: the outer 13.5 KB, `Cert` 7.8, `Enc` 6.2, `Ledger` 4.9, `Decisions` 4.0, `Secp` 3.5,
 `Genesis` 3.2, `Credits` 2.7. **Projection** after Tasks 16-19 (the rules still to build): burn requests with the 512
 records, the `Burn` leaf and their getters ≈ 3-3.5 KB (T16); `toExchange` with the per-wallet and reserved limits, the
 buyback slices and their getters ≈ 4-5 KB (T17); `ExchangeDebits` (payload, payment rules, backing, shortfall counter,
@@ -459,10 +460,13 @@ for the whole session. `compare_traces.py` ignores only the deploy-time token st
 ## Token (`CsUsdcToken`, wave 2; Tasks 15-19)
 
 The csUSDC ledger (spec §5.5, §5.14 step 6). Modules: `token/Ledger` (balances key32 ‖ units, allowances owner32 ‖
-spender32 ‖ 9-byte units, supply, dust and buybackFund in 10^-6 units, D24), `token/Orders` (the mint-order window),
-`token/Credits` (credit records to Exchange; Task 15 opens the kind-1 credit of a conversion, Task 17 adds the others),
-`token/TokenParams` (`bridgeFee`, `minWithdrawal`, `swapFee`, the fixed `delayThreshold`), `token/TokenGate` (the state
-matrix; module names are global, so not `Gate`), `shared/VaultView` and `lib/Decisions`. Wave 2 (`SET0_HASH`), forbids
+spender32 ‖ 9-byte units, supply, dust and buybackFund in 10^-6 units, D24; since Task 16's lever 3 also the
+parameters `bridgeFee`, `minWithdrawal`, `swapFee` and the fixed `delayThreshold`, the mint-order window, the block and
+Token's decision target), `token/Credits` (credit records to Exchange; Task 15 opens the kind-1 credit of a conversion,
+Task 17 adds the others), `shared/VaultView` and `lib/Decisions`. The state matrix is two row bits of the outer class
+(`OPEN`, `NOT_BLOCKED`). Task 15's `Orders`, `TokenParams`, `TokenGate` and the inner `Target` were folded in Task 16
+(lever 3); the ledger implements `Decisions.Target` (a nested class whose name sorts after the interface: the executor
+defines classes in name order, so the outer class could not). Wave 2 (`SET0_HASH`), forbids
 `Json`, types `VaultView MintOrder ExchangeDebits Decision` received and `Burn ExchangeCredit RelayerFlag` emitted,
 bounds `pending:T19`. The constant `HOLDER_CAP` (`MAX_HOLDERS`, 20,000 until Task 19 fixes it) is in the manifest's
 table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harness's full-table tests).

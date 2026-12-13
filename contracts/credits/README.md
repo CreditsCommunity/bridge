@@ -254,7 +254,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcBonds`** (pruned; fix 2: listed keys kept, no lazy emission) | 12 fix 2 | **81,696** | 31 | **83,730** (83,808 / 83,730) |
 | `CsUsdcBonds` (pruned; slashing, lever 3) | 13 | 79,218 | 27 | 81,120 (81,198 / 81,120) |
 | `CsUsdcBonds` (pruned; first compile with every Task 14 rule) | 14 | 90,121 | 27 | 92,023 (92,101 / 92,023) |
-| **`CsUsdcBonds`** (pruned; Bonds complete, lever 3: the reserve decision checks moved out of `Target`) | 14 | **89,120** | 27 | **91,022** (91,100 / 91,022) |
+| `CsUsdcBonds` (pruned; Bonds complete, lever 3: the reserve decision checks moved out of `Target`) | 14 | 89,120 | 27 | 91,022 (91,100 / 91,022) |
+| **`CsUsdcBonds`** (pruned; fix: a new wallet record's statusSeq kept) | 14 fix | **89,126** | 27 | **91,028** (91,106 / 91,028) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -305,7 +306,11 @@ Task 14 (Bonds complete: `VaultView`, `BondClear`, the appeal and `returnSlash`,
 decisions, `payReserve`, `releaseExcessBond`, the end of life, the table-stuffing fixes and the settled-slash
 compaction): the first compile measured **90,121 B**, above the target, so lever 3 came first: the reserve decision
 checks moved from the inner `Target` into the outer class (−1,001 B; the inner class paid an outer-instance access for
-every field). **Final: 89,120 B pruned** (27 classes, 99.0 % of the target), **stream 91,022 B** (90.7 % of the gate).
+every field). 89,120 B pruned, stream 91,022 B; then the fix below (+6 B): **final 89,126 B pruned** (27 classes,
+99.0 % of the target), **stream 91,028 B** (90.7 % of the gate). The bounds builder found a Task 12 bug:
+`Recs.putLong(wallets, wallet(node, true) * WAL + 32, seq)` read the `wallets` field before `wallet()` replaced the
+array, so a status for a wallet with no record wrote its seq into the old array (lost, N7) or out of its bounds when
+the record sorted last; `setStatusSeq` and `markSlashed` now call `wallet()` first.
 L6 (owner-authorised) not used; it stays the reserve lever (−0.9 to −2.8 KB) for later Bonds changes.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.

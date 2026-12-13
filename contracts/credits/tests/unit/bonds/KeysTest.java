@@ -230,4 +230,23 @@ final class KeysTest {
         Check.isTrue(a.listed && b.listed && !c.listed, "listed by node or by key");
         Check.isTrue(!b.member, "a key listing is not membership");
     }
+
+    /**
+     * Task 14 finding (a Task 12 bug): a status for a wallet with no record creates the record and keeps its seq, for
+     * a record inserted first, in the middle or last (the array was read before wallet() replaced it: the seq went
+     * into the old array, or out of its bounds when appended last).
+     */
+    static void testStatusSeqOfNewWalletKept() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        int[] order = {5, 1, 9, 3, 12, 0};
+        for (int k = 0; k < order.length; k++) {
+            s.setStatusSeq(Keys.key(4, order[k]), 100 + k);
+            for (int j = 0; j <= k; j++) {
+                Check.eq(100L + j, s.statusSeq(Keys.key(4, order[j])));
+            }
+        }
+        Check.eq(order.length * CsUsdcBonds.Bonds.WAL, s.wallets.length);
+        s.markSlashed(Keys.key(4, 77));
+        Check.isTrue(s.slashed(Keys.key(4, 77)), "a new record marked slashed");
+    }
 }

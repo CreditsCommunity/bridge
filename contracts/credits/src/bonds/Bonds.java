@@ -183,7 +183,8 @@
         }
 
         void setStatusSeq(byte[] node, long seq) {
-            Recs.putLong(wallets, wallet(node, true) * WAL + 32, seq);
+            int i = wallet(node, true);                             // first: it may replace the wallets array
+            Recs.putLong(wallets, i * WAL + 32, seq);
         }
 
         /** The lowest Bind or Leave nonce node has not used yet (M5). */
@@ -201,7 +202,8 @@
 
         /** Marks node slashed (M7: none of its keys counts again but for SignerSet). */
         void markSlashed(byte[] node) {
-            wallets[wallet(node, true) * WAL + 52] = 1;
+            int i = wallet(node, true);
+            wallets[i * WAL + 52] = 1;
         }
 
         /** Whether Bonds ever slashed node (M7). */

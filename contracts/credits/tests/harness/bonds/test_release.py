@@ -276,3 +276,7 @@ def test_wallet_table_stuffing_with_fresh_wallets_frees_records(deploy, clock):
     b.status(a, 1, RS_CANCELLED)
     b.c.ok(a.node, "withdrawBond")
     assert b.bounds()[3] != w0
+    lone = Relayer("lone", 1)                                      # no bond: the status makes the record (N7)
+    for i, r in enumerate([Relayer(f"z{i}", 1) for i in range(3)] + [lone]):
+        assert b.status(r, 5 + i, RS_CANCELLED) == "applied"
+    assert b.status(lone, 4, RS_CANCELLED) == "received"           # not newer than the stored 8

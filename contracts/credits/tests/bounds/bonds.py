@@ -162,16 +162,17 @@ def build_max(env):
             b.ok(RELAYER, "returnSlash", cm.L(sid))
     _s["fid"] = fid
     # 4. locked lives withdrawn after leaving: their keys stay (M1)
-    lives = [b.bonded(benv.Relayer(f"bbw{i}"), n["keys"]) for i in range(n["lives"])]
-    done = 0
-    while done < len(lives):
-        batch = lives[done:done + 30]
+    #    (in batches of 30: the founders and the 4 unsettled slashed bonds hold 34 of the 64 records)
+    lives = []
+    while len(lives) < n["lives"]:
+        batch = [b.bonded(benv.Relayer(f"bbw{len(lives) + i}"), n["keys"])
+                 for i in range(min(30, n["lives"] - len(lives)))]
         for r in batch:
             b.ok(RELAYER, "leaveBond", *b.leave_args(r, n["keys"]))
         clock.advance(days=30)
         for r in batch:
             b.ok(r.node, "withdrawBond")
-        done += len(batch)
+        lives += batch
     # 5. 29 bonded applicants (locked) and one inert bond never listed
     others = [b.bonded(benv.Relayer(f"bbo{i}"), n["keys"]) for i in range(OTHERS)]
     inert = b.bonded(benv.Relayer("bbi"), n["keys"], lock=False)

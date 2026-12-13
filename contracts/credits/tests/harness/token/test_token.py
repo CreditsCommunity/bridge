@@ -154,7 +154,7 @@ def test_allowances_512_20_owner_with_balance(deploy, clock):
 
 
 def test_types_cover_received_and_emitted(deploy, clock):
-    """Token accepts Genesis, SignerSet, VaultView, MintOrder, Decision (and ExchangeDebits from Task 18); Mint (N15)
+    """Token accepts Genesis, SignerSet, VaultView, MintOrder, ExchangeDebits and Decision; Mint (N15)
     and every type it neither receives nor emits is refused `state`."""
     t = tenv.setup(deploy, clock)
     s = t.signer
@@ -163,18 +163,20 @@ def test_types_cover_received_and_emitted(deploy, clock):
     status = s.cert("RelayerStatus", [1, 0, ALICE, 1, BOB, 0, 0])
     assert t.refused(status, "state") == "state: certificate type not accepted"
     debits = s.cert("ExchangeDebits", [0, 0, None], f"0:0:0:{cm.b58(ALICE)}:1.000000")
-    assert t.refused(debits, "state") == "state: todo"
+    assert t.c.relay(t.relayer, debits) == "applied"                        # Task 18: a void debit
     burn = s.cert("Burn", [0, 0, ALICE, "0x" + "11" * 20, 1, bytes(32), "0x" + "22" * 20])
     assert t.refused(burn, "state") == "state: type"                       # emitted, never received
-    t.refused(t.decision(1, tenv.K_PARAM, "bridgeFee", "0.100000"), "state")  # Task 18
+    t.refused(t.decision(1, tenv.K_PARAM, "minDeposit", "5.000000"), "state")  # Mint's key (L4)
     t.refused(t.decision(2, tenv.K_CONFLICT, "", "0x" + "00" * 32), "state")  # not a Token kind
 
 
 def test_methods_of_later_tasks_present(deploy, clock):
-    """B3: migrate, pause and approveUnpause exist and answer `state: todo` (burnForEvm: Task 16; toExchange: Task 17)."""
+    """B3: pause and approveUnpause exist and answer `state: todo` (burnForEvm: Task 16; toExchange: Task 17; migrate:
+    Task 18, `state` until a migration target)."""
     t = tenv.setup(deploy, clock)
     t.fund(ALICE, "10")
-    for m, args in (("migrate", (cm.D("5"), cm.S(cm.b58(BOB)), cm.S("0x" + "11" * 20))),
-                    ("pause", (cm.S("x"),)),
+    assert t.c.fails(ALICE, "migrate", cm.D("5"), cm.S(cm.b58(BOB)), cm.S("0x" + "11" * 20), prefix="state") \
+        == "state: migration"
+    for m, args in (("pause", (cm.S("x"),)),
                     ("approveUnpause", (cm.L(1), cm.B(False)))):
         assert t.c.fails(ALICE, m, *args, prefix="state") == "state: todo"

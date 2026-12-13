@@ -9,8 +9,9 @@
      * Holder policy (D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than MAX_HOLDERS
      * entries exist (`limit`); a balance left below 0.01 goes to the dust and its entry (with its allowances) is
      * removed; transferFrom never leaves its owner 0 < rest < 0.01 (`amount`); a new allowance needs an owner with a
-     * balance, at most 20 per owner and 512 in all. credit (a mint order) and settle (an applied debit) are exempt
-     * from the holder rules (N1).
+     * balance, at most 20 per owner and 512 in all. credit (a mint order) and pay (an applied debit) are exempt
+     * from the holder rules (N1): a payout below 0.01 to a wallet with no entry goes to the dust like any balance left
+     * below 0.01 (Task 18, the holder policy's consequence).
      *
      * EXCHANGE, the key of 32 zero bytes, holds the csUSDC in flight to and inside Exchange: no user method accepts
      * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5). It is a
@@ -18,11 +19,18 @@
      * holder count of getState and getBounds count users only.
      *
      * Lever 3 (Task 16) folds into this class, one serialized object: Token's parameters (spec §5.5.1 `params`, §11;
-     * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause; `param` decisions
-     * from Task 18), the applied mint orders (spec §5.5.3, Decision 24: the Done window of 256 over depositId and
-     * mintedAbove), the block (blocked, blockedAt) and Token's decision target (§5.4, §5.5.5; Decisions 5 and 22): block
-     * at a majority, at once (RISK_NOW); param, migration and voidShortfall `state: todo` until Task 18; every other
-     * kind is not held (-1).
+     * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause), the applied mint
+     * orders (spec §5.5.3, Decision 24: the Done window of 256 over depositId and mintedAbove), the block (blocked,
+     * blockedAt) and Token's decision target (§5.4, §5.5.5, §5.9.3, §11; Decisions 5 and 22, Task 18):
+     * - block (majority) and migration (majority; the new Token, canonical and not zero, and the new vault; once; it
+     *   blocks too, §5.5.5) at once (RISK_NOW); migrate opens 7 days after the migration arrived;
+     * - param (majority; two thirds for minWithdrawal) for bridgeFee, minWithdrawal and swapFee, a decimal of at most 6
+     *   decimals (`mismatch`), within the hard caps (`cap`: bridgeFee ≤ 1 and minWithdrawal ≥ bridgeFee + 1, swapFee ≤
+     *   1 %) at arrival and again at application (skipped then if no longer within); a raise 7 days after arrival, a
+     *   lowering or a no-op at once; any other key -1 (`state`, L4);
+     * - voidShortfall (two thirds, 7 days): 1 to RANGE canonical debit ids, comma-joined (`limit` above, `mismatch`
+     *   otherwise); applied, they replace the voided list;
+     * - every other kind is not held (-1).
      *
      * Task 17 folds in the burn requests (spec §5.5.1 `burns`, §5.5.4; Task 16) and the credit records to Exchange
      * (§5.5.1 `credits`, §5.5.2), one serialized object (Task 16 concern 1, size):
@@ -258,11 +266,11 @@
         /** A mint (mint order, N1): the supply grows by u, credited to t; exempt from the holder rules. */
         void credit(byte[] t, long u) {
             supply = add(supply, u);
-            settle(t, u);
+            pay(t, u);
         }
 
         /** Adds u to t's balance, supply unchanged (an applied debit; credit): exempt from the holder rules. */
-        void settle(byte[] t, long u) {
+        void pay(byte[] t, long u) {
             put(t, add(Math.max(0, of(t)), u));
         }
 
@@ -306,26 +314,99 @@
 
         @Override
         public int risk(int kind, String key, String value) {
-            if (kind == K_BLOCK) {
-                return Decisions.RISK_NOW;
+            if (kind == K_PARAM) {
+                long cur = param(key);
+                if (cur < 0) {
+                    return -1;
+                }
+                long v = amount(value);
+                if (!fits(key, v)) {
+                    throw Err.err("cap", key);
+                }
+                return v > cur ? Decisions.RISK_RAISE : Decisions.RISK_LOWER;
             }
-            if (kind == K_PARAM || kind == K_MIGRATION || kind == K_VOID_SHORTFALL) {
-                throw Err.err("state", "todo");
+            if (kind == K_MIGRATION) {
+                if (migrationAt > 0) {
+                    throw Err.err("state", "migration set");
+                }
+                if (Enc.isZero(Enc.key(key))) {
+                    throw Err.err("address", "zero");
+                }
+                Enc.evm20(value);
+            } else if (kind == K_VOID_SHORTFALL) {
+                ids(value);
+                return Decisions.RISK_RAISE;
+            } else if (kind != K_BLOCK) {
+                return -1;
             }
-            return -1;
+            return Decisions.RISK_NOW;
         }
 
         @Override
         public int threshold(int kind, String key, int n) {
-            return Cert.majority(n);
+            return kind == K_VOID_SHORTFALL || kind == K_PARAM && key.equals("minWithdrawal") ? Cert.twoThirds(n)
+                    : Cert.majority(n);
         }
 
         @Override
         public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
-            if (kind == K_BLOCK && !blocked) {
-                blocked = true;
-                blockedAt = executedAt;
+            if (kind == K_PARAM) {
+                long v = amount(value);
+                if (fits(key, v)) {
+                    if (key.equals("bridgeFee")) {
+                        bridgeFee = v;
+                    } else if (key.equals("swapFee")) {
+                        swapFeePpm = v;
+                    } else {
+                        minWithdrawal = v;
+                    }
+                }
+            } else if (kind == K_VOID_SHORTFALL) {
+                voided = ids(value);
+            } else {
+                if (!blocked) {
+                    blocked = true;
+                    blockedAt = executedAt;
+                }
+                if (kind == K_MIGRATION) {
+                    migrationToken = Enc.key(key);
+                    migrationVault = Enc.evm20(value);
+                    migrationAt = now;
+                }
             }
+        }
+
+        /** The value of Token's parameter key, -1 for a key Token does not hold. */
+        long param(String key) {
+            return key.equals("bridgeFee") ? bridgeFee : key.equals("minWithdrawal") ? minWithdrawal
+                    : key.equals("swapFee") ? swapFeePpm : -1;
+        }
+
+        /** The hard caps of §11 for v as key's new value, against the other current values. */
+        boolean fits(String key, long v) {
+            return key.equals("bridgeFee") ? v <= ONE && minWithdrawal - v >= ONE
+                    : key.equals("swapFee") ? v <= SWAP_FEE_CAP : v - bridgeFee >= ONE;
+        }
+
+        /** A decision's decimal value with at most 6 decimals, in 10^-6 units (`mismatch`). */
+        static long amount(String v) {
+            if (!v.matches("[0-9]{1,12}(\\.[0-9]{1,6})?")) {
+                throw Cert.bad();
+            }
+            return new BigDecimal(v).movePointRight(6).longValue();
+        }
+
+        /** A voidShortfall value: 1 to RANGE canonical uint64 debit ids, comma-joined (`limit`, `mismatch`). */
+        static long[] ids(String v) {
+            String[] p = v.split(",", -1);
+            if (p.length > RANGE) {
+                throw Err.err("limit", "ids");
+            }
+            long[] x = new long[p.length];
+            for (int i = 0; i < p.length; i++) {
+                x[i] = Cert.uint(p[i], "uint64");
+            }
+            return x;
         }
 
         /** getOrdersApplied: mintedBelow|mintedAbove. */
@@ -413,10 +494,16 @@
             return residual(id) > 0;
         }
 
-        /** Lowers the residual of open credit id by u ≤ its residual (an applied debit, Task 18); at 0 it is settled. */
+        /**
+         * Lowers the residual of open credit id by u ≤ its residual (an applied or written-off debit); at 0 it is
+         * settled. Anything else throws `state` before any change (Task 17 review).
+         */
         void settle(long id, long u) {
+            long left = residual(id) - u;
+            if (!open(id) || left < 0) {
+                throw Err.err("state", "settle");
+            }
             byte[] r = recs.get(id);
-            long left = Recs.getLong(r, RESIDUAL) - u;
             Recs.putLong(r, RESIDUAL, left);
             residuals -= u;
             if (left == 0) {
@@ -495,5 +582,113 @@
             }
             slot = s;
             return full() ? 0 : Math.min(Math.min(slice, fund), SLICE_MAX);
+        }
+    
+        // ---- debits and shortfalls (Task 18) ---------------------------------------------------
+
+        static final int RANGE = 64;
+        static final long SWAP_FEE_CAP = 10_000L;
+        /** The next debit id to apply (strict ExchangeDebits fromId), the void and the paid debits counted. */
+        long nextDebit;
+        long voids;
+        long paid;
+        /** The shortfall counter, the last refused range's fromId and debit id (-1: none), the total written off. */
+        long shortfalls;
+        long sfFrom = -1;
+        long sfDebit = -1;
+        long writtenOff;
+        /** The debit ids the last applied voidShortfall named, kept while at or above nextDebit (≤ RANGE). */
+        long[] voided = new long[0];
+        /** The migration target (new Token, new vault) and when its decision arrived (0: none). */
+        byte[] migrationToken;
+        byte[] migrationVault;
+        long migrationAt;
+
+        /**
+         * Runs debit range d (each {debitId, creditId, kind, units}, wallet w[i]; spec §5.5.2, H2, P3, review M-4) over
+         * the residuals as each earlier debit of the range leaves them. A debit is valid when its credit is open, 0 <
+         * units ≤ its residual and the kinds match: kind 0 only against a credit of kind 0 or 1 and only to its wallet,
+         * kind 1 to a maker (not the zero key), kind 2 only against a kind-2 credit (to buybackFund). A valid debit not
+         * named by voidShortfall must fit its own credit's backing, EXCHANGE − the residuals of the other open credits;
+         * the first that does not is a shortfall, returned with nothing changed. With apply false nothing ever changes;
+         * with apply true (after a dry run gave -1) each valid debit lowers its credit's residual and is paid from
+         * EXCHANGE to its wallet or to buybackFund, or written off when named; the others are void, counted. Returns -1.
+         */
+        long debits(long[][] d, byte[][] w, boolean apply) {
+            java.util.TreeMap<Long, Long> left = new java.util.TreeMap<>();
+            long ex = Math.max(0, of(EXCHANGE));
+            long rs = residuals;
+            for (int i = 0; i < d.length; i++) {
+                long c = d[i][1];
+                long k = d[i][2];
+                long u = d[i][3];
+                byte[] r = recs.get(c);
+                long l = left.containsKey(c) ? left.get(c) : residual(c);
+                boolean ok = l > 0 && u > 0 && u <= l && (k == 0 ? r[0] < 2 && Recs.cmp(r, 1, w[i], 32) == 0
+                        : k == 1 ? !Arrays.equals(w[i], EXCHANGE) : r[0] == 2);
+                boolean v = false;
+                for (long x : voided) {
+                    v |= ok && x == d[i][0];
+                }
+                if (ok && !v && ex - (rs - l) < u) {
+                    return d[i][0];
+                }
+                if (ok) {
+                    left.put(c, l - u);
+                    rs -= u;
+                    ex -= v ? 0 : u;
+                }
+                if (apply) {
+                    if (ok) {
+                        settle(c, u);
+                    }
+                    if (ok && !v) {
+                        put(EXCHANGE, ex);
+                        if (k == 2) {
+                            fund += u;
+                        } else {
+                            pay(w[i], u);
+                        }
+                        paid++;
+                    } else {
+                        voids++;
+                        writtenOff += v ? u : 0;
+                    }
+                }
+            }
+            if (apply) {
+                nextDebit = d[d.length - 1][0] + 1;
+                int n = 0;
+                for (long x : voided) {
+                    n += x >= nextDebit ? 1 : 0;
+                }
+                long[] keep = new long[n];
+                n = 0;
+                for (long x : voided) {
+                    if (x >= nextDebit) {
+                        keep[n++] = x;
+                    }
+                }
+                voided = keep;
+            }
+            return -1;
+        }
+
+        /** Counts the shortfall of range from at debit id, once per (fromId, debitId) in a row. */
+        void shortfall(long from, long id) {
+            if (from != sfFrom || id != sfDebit) {
+                shortfalls++;
+                sfFrom = from;
+                sfDebit = id;
+            }
+        }
+
+        /** getShortfalls: count|fromId|debitId|voided (comma-joined)|writtenOff. */
+        String shortfallsText() {
+            StringBuilder b = new StringBuilder();
+            for (long x : voided) {
+                b.append(b.length() == 0 ? "" : ",").append(x);
+            }
+            return bar(shortfalls, sfFrom, sfDebit, b, Amt.dec(writtenOff));
         }
     }

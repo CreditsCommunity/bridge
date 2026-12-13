@@ -87,9 +87,10 @@ def clock():
 
 @pytest.fixture
 def deploy(ex, recorder, clock, executor):
-    """deploy(name, consts=None) -> Contract: a fresh contract from its build with consts."""
+    """deploy(name, consts=None, patch=None) -> Contract: a fresh contract from its build with consts (patch: an
+    injected bug, contract.load_classes)."""
     import contract as cm
 
-    def make(name, consts=None):
-        return cm.deploy_contract(ex, recorder, name, consts, executor)
+    def make(name, consts=None, patch=None):
+        return cm.deploy_contract(ex, recorder, name, consts, executor, patch=patch)
     return make

@@ -3,6 +3,7 @@
     t = setup(deploy, clock)                  # deployed, genesis applied (cap 20,000, dailyCap 4,000)
     t.order(0, to, net, fee, conv, price)     # a MintOrder at T of the copy
     t.fund(who, "10")                         # a mint order of net 10 csUSDC to who (the next depositId)
+    t.debits([(id, creditId, kind, wallet, units), ...])   # an ExchangeDebits range at T (Task 18)
 
 Amounts in the certificates are 10^-6 units; csUSDC on the executor are decimals.
 """
@@ -22,6 +23,10 @@ DAILY = 4_000_000_000
 EXCHANGE = cm.b58(bytes(32))
 NAMES = ("token", "custody", "exchange", "attest", "tally", "gov", "bonds", "mint")
 K_PARAM, K_BLOCK, K_MIGRATION, K_CONFLICT, K_VOID_SHORTFALL = 1, 9, 10, 11, 13
+WEEK = 7 * 86_400_000
+# The injected bug of the shortfall tests (spec §5.5.2: a shortfall exists only after a bug): a mint order's
+# conversion credits EXCHANGE one unit short of the credit it records.
+SHORT_BUG = ("ledger.credit(Ledger.EXCHANGE, conv);", "ledger.credit(Ledger.EXCHANGE, conv - 1);")
 
 
 def addr(name):
@@ -90,6 +95,21 @@ class T:
     def decide(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
         return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
 
+    def debits_cert(self, rows, signers=None, from_id=None, to_id=None):
+        """ExchangeDebits of rows (debitId, creditId, kind, wallet bytes, units): payload
+        debitId:creditId:kind:wallet:amount (base58, 6 decimals), fromId and toId from the rows unless given."""
+        payload = ",".join(f"{d}:{c}:{k}:{cm.b58(w)}:{dec(u)}" for d, c, k, w, u in rows)
+        f = rows[0][0] if from_id is None else from_id
+        to = rows[-1][0] if to_id is None else to_id
+        return self.signer.cert("ExchangeDebits", [f, to, None], payload, signers=signers)
+
+    def debits(self, rows, **kw):
+        return self.c.relay(self.relayer, self.debits_cert(rows, **kw))
+
+    def counters(self):
+        """getDebits as (next, void, paid)."""
+        return tuple(int(v) for v in self.c.get("getDebits").split("|"))
+
     def balance(self, who):
         return Decimal(str(self.c.get("balanceOf", cm.S(cm.b58(who) if isinstance(who, bytes) else who))))
 
@@ -105,10 +125,10 @@ class T:
         return self.c.ok(who, "transfer", cm.S(cm.b58(to) if isinstance(to, bytes) else to), cm.D(amount))
 
 
-def setup(deploy, clock, n=3, **extra):
+def setup(deploy, clock, n=3, patch=None, **extra):
     keys, ms, h = set0(n)
     consts = consts_for(h, **extra)
-    c = deploy("CsUsdcToken", consts)
+    c = deploy("CsUsdcToken", consts, patch) if patch else deploy("CsUsdcToken", consts)
     signer = certs.TestSigner(keys, chain_id=137, bridge=REG, vault=VAULT)
     assert c.relay(cm.key("t-relayer"), genesis_cert(signer, ms, h)) == "applied"
     return T(c, signer, ms, consts)

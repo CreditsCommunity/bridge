@@ -14,8 +14,8 @@ import java.util.Arrays;
  * view; the signer-set copy; the block. Token standard v1; getters answer `|` text (no Json). Task 15 builds the
  * ledger and the holder policy, the genesis, the vault view, MintOrder (with its kind-1 credit) and the block;
  * Task 16 burnForEvm and the burn requests; Task 17 toExchange, the credit records of kinds 0-2 and the buyback slices;
- * ExchangeDebits, the other decisions and migrate (Task 18), pause and approveUnpause (Task 19) answer `state: todo`
- * until then (B3).
+ * Task 18 ExchangeDebits, the shortfall counter, the param, migration and voidShortfall decisions and migrate; pause
+ * and approveUnpause (Task 19) answer `state: todo` until then (B3).
  */
 public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard {
 
@@ -37,6 +37,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final int MINT_ORDERS = 0;
     static final int BURNS = 1;
     static final int CREDITS = 2;
+    static final int DEBITS = 3;
     static final int SETS = 4;
     static final int DECISIONS = 6;
 
@@ -79,25 +80,26 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final int NOT_BLOCKED = 2;
 
     /**
-     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken), the
-     * buyback slot of the hour (charged, then Ledger.slot: one slice of kind 2 to EXCHANGE, D1, also while blocked,
-     * §5.5.5) and the decisions that are due. Then the gate (§5.12; row: OPEN, NOT_BLOCKED). The pause (Task 19) will
+     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken; the values
+     * of §7.6: totalSupply, nextWithdrawalId, mintedBelow, nextCreditId, next debit, EXCHANGE, copy nonce), the buyback
+     * slot of the hour (floorDiv from t0, charged, then Ledger.slot: one slice of kind 2 to EXCHANGE, D1, also while
+     * blocked, §5.5.5) and the decisions that are due. Then the gate (§5.12; row: OPEN, NOT_BLOCKED). The pause (Task 19) will
      * skip the slice.
      */
     private long begin(int row) {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
-            snap.take(now, new long[] {ledger.supply, Math.max(0, ledger.of(Ledger.EXCHANGE)), ledger.dust, ledger.fund,
-                ledger.residuals, ledger.nextCredit, linked() ? core.copy.nonce : -1}, ends);
+            snap.take(now, new long[] {ledger.supply, ledger.nextBurn, ledger.done.below, ledger.nextCredit,
+                ledger.nextDebit, Math.max(0, ledger.of(Ledger.EXCHANGE)), linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
-            long s = (now - core.genesis.t0) / Ledger.HOUR;
+            long s = Math.floorDiv(now - core.genesis.t0, Ledger.HOUR);
             if (s > ledger.slot && b.take()) {
                 long u = ledger.slot(s);
                 if (u > 0) {
                     ledger.fund -= u;
-                    ledger.settle(Ledger.EXCHANGE, u);
+                    ledger.pay(Ledger.EXCHANGE, u);
                     record(2, Ledger.EXCHANGE, u, 0, now);
                 }
             }
@@ -260,7 +262,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return burn(0, from, to, a - fee, new byte[32], new byte[20], now);
     }
 
-    /** Records burn request w (burnForEvm; migrate in Task 18) and adds it to the `burns` source end (R3 leaf). */
+    /** Records burn request w (burnForEvm, migrate) and adds it to the `burns` source end (R3 leaf). */
     private long burn(int kind, byte[] from, byte[] to, long net, byte[] creditsTo, byte[] fallback, long now) {
         long w = ledger.addBurn(kind, from, to, net, creditsTo, fallback, now);
         String t = ledger.burnText(w);
@@ -268,9 +270,39 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return w;
     }
 
+    /**
+     * migrate(amount, newCreditsAddress, fallbackEvmAddress) (U; spec §5.5.4, §8.10): only while blocked with a migration
+     * target (`state`), from 7 days after the migration decision arrived (`time`); the caller first (its key);
+     * newCreditsAddress canonical, not all zero, not a contract of this bridge, not the new bridge's Token, and
+     * fallbackEvmAddress valid, not zero, not the vault, not USDC_TOKEN, not the new vault (`address`); minWithdrawal ≤
+     * amount (`amount`) ≤ vaultView.dailyCap (`cap`); a balance of amount (`amount`). Every check before any change.
+     * No bridge fee: the whole amount burnt, burn request of kind 1 (to = the new vault, creditsTo, fallback) on the
+     * `burns` source end. The pause row comes with Task 19. Returns w.
+     */
     public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress) {
-        begin(0);
-        throw todo();
+        long now = begin(0);
+        if (!ledger.blocked || ledger.migrationAt == 0) {
+            throw Err.err("state", "migration");
+        }
+        if (now < ledger.migrationAt + Decisions.DELAY_MS) {
+            throw Err.err("time", "migrate");
+        }
+        byte[] from = Enc.key(initiator);
+        byte[] ct = to(newCreditsAddress);
+        byte[] fb = Enc.evm20(fallbackEvmAddress);
+        if (Enc.isZero(ct) || Arrays.equals(ct, ledger.migrationToken) || fallbackEvmAddress.equals(core.genesis.vault)
+                || fallbackEvmAddress.equals(USDC_TOKEN) || Arrays.equals(fb, ledger.migrationVault)) {
+            throw Err.err("address", "migrate");
+        }
+        long a = Ledger.units(amount);
+        if (a < ledger.minWithdrawal) {
+            throw Err.err("amount", "minimum");
+        }
+        if (a > view.dailyCap) {
+            throw Err.err("cap", "daily cap");
+        }
+        ledger.burn(from, a, 0);
+        return burn(1, from, ledger.migrationVault, a, ct, fb, now);
     }
 
     /**
@@ -317,9 +349,10 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     /**
      * relay(type, fields, payload, sigs) (§5.4): Genesis before Normal (SET0_HASH, then the cap rules: cap ≤ 20,000
      * while the founders reach T, as every set 0 does, dailyCap ≤ cap / 5, `cap`; the vault view starts from its cap
-     * and daily cap, L7); then SignerSet (`sets` target end), VaultView (T, the held view), MintOrder (T, below) and
-     * Decision (`decisions.token` target end; one applied below its proposalId window answers `late` in getCertDone).
-     * ExchangeDebits answers `state: todo` until Task 18; Mint and every other type `state` (N15).
+     * and daily cap, L7); then SignerSet (`sets` target end), VaultView (T, the held view), MintOrder (T, below),
+     * ExchangeDebits (T, debits below) and Decision (`decisions.token` target end; one applied below its proposalId
+     * window answers `late` in getCertDone; a migration's new Token must not be a contract of this bridge and its new
+     * vault neither this vault nor USDC_TOKEN, `address`). Mint and every other type `state` (N15).
      *
      * MintOrder (spec §5.5.3): Ledger.order checks the window (`done`, `limit` beyond it, never recorded), the hard caps
      * (`cap`) and to (`address`). Then net to `to`, fee to buybackFund, conversion to EXCHANGE with a credit of kind 1
@@ -356,9 +389,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             ends[SETS].add(key, Cert.hashStruct(c));
             return r;
         }
-        if (c.type == Cert.C_EXCHANGE_DEBITS) {
-            throw todo();
-        }
         Members m = core.copy.members();
         long mask = Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L);
         switch (c.type) {
@@ -391,7 +421,18 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 }
                 ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
                 return "applied";
+            case Cert.C_EXCHANGE_DEBITS:
+                Cert.need(mask, core.copy.t());
+                return debits(c);
             case Cert.C_DECISION:
+                if (c.u8(1) == K_MIGRATION) {
+                    int bar = Math.max(0, payload.indexOf('|'));
+                    to(payload.substring(0, bar));
+                    String v = payload.substring(bar + 1);
+                    if (v.equals(core.genesis.vault) || v.equals(USDC_TOKEN)) {
+                        throw Err.err("address", "vault");
+                    }
+                }
                 String r = decisions.receive(c, payload, mask, m.signers.length, now, false, ledger);
                 if (decisionWin.first(c.u64(0))) {
                     ends[DECISIONS].add(key, Cert.hashStruct(c));
@@ -404,14 +445,77 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         }
     }
 
+    /**
+     * ExchangeDebits(fromId, toId) + payload debitId:creditId:kind:wallet:amount,... (spec §5.4, §5.5.2, N7): fromId =
+     * the next debit id (`done` below, `state` above), at most RANGE ids (`limit`); the payload exactly the ids fromId..
+     * toId in order, kinds 0-2, canonical base58 wallets, amounts with exactly 6 decimals (`mismatch`). A valid debit
+     * its credit's backing does not cover (a bug, P3) refuses the range: the answer `limit: shortfall <debitId>`, the
+     * shortfall counted, nothing else changed (a thrown error would undo the count). Otherwise Ledger.debits pays and
+     * voids, and each debit, void ones included, is added on the `debits` target end with the leaf of §5.7.2.
+     */
+    private String debits(Cert c) {
+        long from = c.u64(0);
+        long n = c.u64(1) - from + 1;
+        if (from != ledger.nextDebit) {
+            throw Err.err(from < ledger.nextDebit ? "done" : "state", "fromId");
+        }
+        if (n > Ledger.RANGE) {
+            throw Err.err("limit", "range");
+        }
+        String[] p = c.payload.split(",", -1);
+        if (n < 1 || p.length != n) {
+            throw Cert.bad();
+        }
+        long[][] d = new long[p.length][];
+        byte[][] w = new byte[p.length][];
+        for (int i = 0; i < p.length; i++) {
+            String[] e = p[i].split(":", -1);
+            if (e.length != 5 || !e[4].matches("(0|[1-9][0-9]{0,11})\\.[0-9]{6}") || (w[i] = Enc.keyOrNull(e[3])) == null) {
+                throw Cert.bad();
+            }
+            d[i] = new long[] {Cert.uint(e[0], "uint64"), Cert.uint(e[1], "uint64"), Cert.uint(e[2], "uint8"),
+                Long.parseLong(e[4].replace(".", ""))};
+            if (d[i][0] != from + i || d[i][2] > 2) {
+                throw Cert.bad();
+            }
+        }
+        long s = ledger.debits(d, w, false);
+        if (s >= 0) {
+            ledger.shortfall(from, s);
+            return "limit: shortfall " + s;
+        }
+        ledger.debits(d, w, true);
+        for (int i = 0; i < d.length; i++) {
+            ends[DEBITS].add(Long.toString(d[i][0]), Enc.hash(Enc.u64(d[i][0]), Enc.u64(d[i][1]), Enc.u64(d[i][2]), w[i],
+                    Enc.u64(d[i][3])));
+        }
+        return "applied";
+    }
+
     // ---- getters -------------------------------------------------------------------------------
 
-    /** state|blocked|blockedAt|copyNonce|holders|t0. */
+    /** state|blocked|blockedAt|copyNonce|holders|t0|migrationAt (0: no migration target; migrate opens 7 days later). */
     @Getter
     public String getState() {
         boolean l = linked();
         return bar(core.state, ledger.blocked ? 1 : 0, ledger.blockedAt, l ? core.copy.nonce : -1, ledger.holders(),
-                l ? core.genesis.t0 : -1);
+                l ? core.genesis.t0 : -1, ledger.migrationAt);
+    }
+
+    /** next|void|paid: the next debit id to apply (ExchangeDebits fromId), the void and the paid debits counted. */
+    @Getter
+    public String getDebits() {
+        return bar(ledger.nextDebit, ledger.voids, ledger.paid);
+    }
+
+    /**
+     * count|fromId|debitId|voided|writtenOff (spec §5.5.2): the ranges refused for a shortfall (counted once per
+     * (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids a voidShortfall named
+     * still at or above the next debit id (comma-joined), the total written off from residuals (csUSDC).
+     */
+    @Getter
+    public String getShortfalls() {
+        return ledger.shortfallsText();
     }
 
     /** holders|allowances|openCredits|keptCredits|pending|subjects, each n/bound. */
@@ -462,7 +566,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /**
      * By Decision 7 keys: Genesis, SignerSet none|applied; VaultView (hour) applied up to the held hour; MintOrder
-     * (depositId) applied or none (also beyond the window: relayed again, H-3); Decision (proposalId) pending <ms>,
+     * (depositId) applied or none (also beyond the window: relayed again, H-3); ExchangeDebits (fromId) applied below
+     * the next debit id, else none (re-sent as the archived ranges, §7.11); Decision (proposalId) pending <ms>,
      * applied (received in the window), late (applied below the window, one of the last 16) or none.
      */
     @Getter
@@ -477,6 +582,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 return n >= 0 && n <= view.hour ? "applied" : "none";
             case "MintOrder":
                 return n >= 0 && ledger.done.has(n) ? "applied" : "none";
+            case "ExchangeDebits":
+                return n >= 0 && n < ledger.nextDebit ? "applied" : "none";
             case "Decision":
                 for (Decisions.Pending p : decisions.pending) {
                     if (p.proposalId == n) {
@@ -1301,6 +1408,11 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             return n / 2 + 1;
         }
 
+        /** ceil(2N/3). */
+        static int twoThirds(int n) {
+            return (2 * n + 2) / 3;
+        }
+
         /** The relayed field declarations ("type name") of type t: after bridge; SignerSet nonce|freezeFounders. */
         static String[] decls(int t) {
             if (t == C_SIGNER_SET) {
@@ -1919,9 +2031,11 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         /**
          * A decision value: Gov's proposal value is at most 120 characters (§5.9.3), except a reserve
          * `reimburse` value, which carries its attached list (§5.9.3 "Reserve lists", §5.6.4 item 4: at
-         * most 16 `wallet:amount` entries, about 1,070 characters with the list hash): 1,200 bounds both.
+         * most 16 `wallet:amount` entries, about 1,070 characters with the list hash), and a voidShortfall
+         * value, at most 64 debit ids of up to 19 digits, comma-joined: 1,279 characters (Task 18; it was
+         * 1,200 before). 1,280 bounds all three.
          */
-        static final int MAX_VALUE = 1200;
+        static final int MAX_VALUE = 1280;
         /**
          * Bound of the (kind, key) seq table. Nothing is ever evicted (Gov's seq is per (kind, key), so an
          * evicted subject could not be told from a new one without refusing valid decisions or re-applying
@@ -2334,8 +2448,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * Holder policy (D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than MAX_HOLDERS
      * entries exist (`limit`); a balance left below 0.01 goes to the dust and its entry (with its allowances) is
      * removed; transferFrom never leaves its owner 0 < rest < 0.01 (`amount`); a new allowance needs an owner with a
-     * balance, at most 20 per owner and 512 in all. credit (a mint order) and settle (an applied debit) are exempt
-     * from the holder rules (N1).
+     * balance, at most 20 per owner and 512 in all. credit (a mint order) and pay (an applied debit) are exempt
+     * from the holder rules (N1): a payout below 0.01 to a wallet with no entry goes to the dust like any balance left
+     * below 0.01 (Task 18, the holder policy's consequence).
      *
      * EXCHANGE, the key of 32 zero bytes, holds the csUSDC in flight to and inside Exchange: no user method accepts
      * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5). It is a
@@ -2343,11 +2458,18 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * holder count of getState and getBounds count users only.
      *
      * Lever 3 (Task 16) folds into this class, one serialized object: Token's parameters (spec §5.5.1 `params`, §11;
-     * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause; `param` decisions
-     * from Task 18), the applied mint orders (spec §5.5.3, Decision 24: the Done window of 256 over depositId and
-     * mintedAbove), the block (blocked, blockedAt) and Token's decision target (§5.4, §5.5.5; Decisions 5 and 22): block
-     * at a majority, at once (RISK_NOW); param, migration and voidShortfall `state: todo` until Task 18; every other
-     * kind is not held (-1).
+     * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause), the applied mint
+     * orders (spec §5.5.3, Decision 24: the Done window of 256 over depositId and mintedAbove), the block (blocked,
+     * blockedAt) and Token's decision target (§5.4, §5.5.5, §5.9.3, §11; Decisions 5 and 22, Task 18):
+     * - block (majority) and migration (majority; the new Token, canonical and not zero, and the new vault; once; it
+     *   blocks too, §5.5.5) at once (RISK_NOW); migrate opens 7 days after the migration arrived;
+     * - param (majority; two thirds for minWithdrawal) for bridgeFee, minWithdrawal and swapFee, a decimal of at most 6
+     *   decimals (`mismatch`), within the hard caps (`cap`: bridgeFee ≤ 1 and minWithdrawal ≥ bridgeFee + 1, swapFee ≤
+     *   1 %) at arrival and again at application (skipped then if no longer within); a raise 7 days after arrival, a
+     *   lowering or a no-op at once; any other key -1 (`state`, L4);
+     * - voidShortfall (two thirds, 7 days): 1 to RANGE canonical debit ids, comma-joined (`limit` above, `mismatch`
+     *   otherwise); applied, they replace the voided list;
+     * - every other kind is not held (-1).
      *
      * Task 17 folds in the burn requests (spec §5.5.1 `burns`, §5.5.4; Task 16) and the credit records to Exchange
      * (§5.5.1 `credits`, §5.5.2), one serialized object (Task 16 concern 1, size):
@@ -2583,11 +2705,11 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         /** A mint (mint order, N1): the supply grows by u, credited to t; exempt from the holder rules. */
         void credit(byte[] t, long u) {
             supply = add(supply, u);
-            settle(t, u);
+            pay(t, u);
         }
 
         /** Adds u to t's balance, supply unchanged (an applied debit; credit): exempt from the holder rules. */
-        void settle(byte[] t, long u) {
+        void pay(byte[] t, long u) {
             put(t, add(Math.max(0, of(t)), u));
         }
 
@@ -2631,26 +2753,99 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
         @Override
         public int risk(int kind, String key, String value) {
-            if (kind == K_BLOCK) {
-                return Decisions.RISK_NOW;
+            if (kind == K_PARAM) {
+                long cur = param(key);
+                if (cur < 0) {
+                    return -1;
+                }
+                long v = amount(value);
+                if (!fits(key, v)) {
+                    throw Err.err("cap", key);
+                }
+                return v > cur ? Decisions.RISK_RAISE : Decisions.RISK_LOWER;
             }
-            if (kind == K_PARAM || kind == K_MIGRATION || kind == K_VOID_SHORTFALL) {
-                throw Err.err("state", "todo");
+            if (kind == K_MIGRATION) {
+                if (migrationAt > 0) {
+                    throw Err.err("state", "migration set");
+                }
+                if (Enc.isZero(Enc.key(key))) {
+                    throw Err.err("address", "zero");
+                }
+                Enc.evm20(value);
+            } else if (kind == K_VOID_SHORTFALL) {
+                ids(value);
+                return Decisions.RISK_RAISE;
+            } else if (kind != K_BLOCK) {
+                return -1;
             }
-            return -1;
+            return Decisions.RISK_NOW;
         }
 
         @Override
         public int threshold(int kind, String key, int n) {
-            return Cert.majority(n);
+            return kind == K_VOID_SHORTFALL || kind == K_PARAM && key.equals("minWithdrawal") ? Cert.twoThirds(n)
+                    : Cert.majority(n);
         }
 
         @Override
         public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
-            if (kind == K_BLOCK && !blocked) {
-                blocked = true;
-                blockedAt = executedAt;
+            if (kind == K_PARAM) {
+                long v = amount(value);
+                if (fits(key, v)) {
+                    if (key.equals("bridgeFee")) {
+                        bridgeFee = v;
+                    } else if (key.equals("swapFee")) {
+                        swapFeePpm = v;
+                    } else {
+                        minWithdrawal = v;
+                    }
+                }
+            } else if (kind == K_VOID_SHORTFALL) {
+                voided = ids(value);
+            } else {
+                if (!blocked) {
+                    blocked = true;
+                    blockedAt = executedAt;
+                }
+                if (kind == K_MIGRATION) {
+                    migrationToken = Enc.key(key);
+                    migrationVault = Enc.evm20(value);
+                    migrationAt = now;
+                }
             }
+        }
+
+        /** The value of Token's parameter key, -1 for a key Token does not hold. */
+        long param(String key) {
+            return key.equals("bridgeFee") ? bridgeFee : key.equals("minWithdrawal") ? minWithdrawal
+                    : key.equals("swapFee") ? swapFeePpm : -1;
+        }
+
+        /** The hard caps of §11 for v as key's new value, against the other current values. */
+        boolean fits(String key, long v) {
+            return key.equals("bridgeFee") ? v <= ONE && minWithdrawal - v >= ONE
+                    : key.equals("swapFee") ? v <= SWAP_FEE_CAP : v - bridgeFee >= ONE;
+        }
+
+        /** A decision's decimal value with at most 6 decimals, in 10^-6 units (`mismatch`). */
+        static long amount(String v) {
+            if (!v.matches("[0-9]{1,12}(\\.[0-9]{1,6})?")) {
+                throw Cert.bad();
+            }
+            return new BigDecimal(v).movePointRight(6).longValue();
+        }
+
+        /** A voidShortfall value: 1 to RANGE canonical uint64 debit ids, comma-joined (`limit`, `mismatch`). */
+        static long[] ids(String v) {
+            String[] p = v.split(",", -1);
+            if (p.length > RANGE) {
+                throw Err.err("limit", "ids");
+            }
+            long[] x = new long[p.length];
+            for (int i = 0; i < p.length; i++) {
+                x[i] = Cert.uint(p[i], "uint64");
+            }
+            return x;
         }
 
         /** getOrdersApplied: mintedBelow|mintedAbove. */
@@ -2738,10 +2933,16 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             return residual(id) > 0;
         }
 
-        /** Lowers the residual of open credit id by u ≤ its residual (an applied debit, Task 18); at 0 it is settled. */
+        /**
+         * Lowers the residual of open credit id by u ≤ its residual (an applied or written-off debit); at 0 it is
+         * settled. Anything else throws `state` before any change (Task 17 review).
+         */
         void settle(long id, long u) {
+            long left = residual(id) - u;
+            if (!open(id) || left < 0) {
+                throw Err.err("state", "settle");
+            }
             byte[] r = recs.get(id);
-            long left = Recs.getLong(r, RESIDUAL) - u;
             Recs.putLong(r, RESIDUAL, left);
             residuals -= u;
             if (left == 0) {
@@ -2820,6 +3021,114 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             }
             slot = s;
             return full() ? 0 : Math.min(Math.min(slice, fund), SLICE_MAX);
+        }
+    
+        // ---- debits and shortfalls (Task 18) ---------------------------------------------------
+
+        static final int RANGE = 64;
+        static final long SWAP_FEE_CAP = 10_000L;
+        /** The next debit id to apply (strict ExchangeDebits fromId), the void and the paid debits counted. */
+        long nextDebit;
+        long voids;
+        long paid;
+        /** The shortfall counter, the last refused range's fromId and debit id (-1: none), the total written off. */
+        long shortfalls;
+        long sfFrom = -1;
+        long sfDebit = -1;
+        long writtenOff;
+        /** The debit ids the last applied voidShortfall named, kept while at or above nextDebit (≤ RANGE). */
+        long[] voided = new long[0];
+        /** The migration target (new Token, new vault) and when its decision arrived (0: none). */
+        byte[] migrationToken;
+        byte[] migrationVault;
+        long migrationAt;
+
+        /**
+         * Runs debit range d (each {debitId, creditId, kind, units}, wallet w[i]; spec §5.5.2, H2, P3, review M-4) over
+         * the residuals as each earlier debit of the range leaves them. A debit is valid when its credit is open, 0 <
+         * units ≤ its residual and the kinds match: kind 0 only against a credit of kind 0 or 1 and only to its wallet,
+         * kind 1 to a maker (not the zero key), kind 2 only against a kind-2 credit (to buybackFund). A valid debit not
+         * named by voidShortfall must fit its own credit's backing, EXCHANGE − the residuals of the other open credits;
+         * the first that does not is a shortfall, returned with nothing changed. With apply false nothing ever changes;
+         * with apply true (after a dry run gave -1) each valid debit lowers its credit's residual and is paid from
+         * EXCHANGE to its wallet or to buybackFund, or written off when named; the others are void, counted. Returns -1.
+         */
+        long debits(long[][] d, byte[][] w, boolean apply) {
+            java.util.TreeMap<Long, Long> left = new java.util.TreeMap<>();
+            long ex = Math.max(0, of(EXCHANGE));
+            long rs = residuals;
+            for (int i = 0; i < d.length; i++) {
+                long c = d[i][1];
+                long k = d[i][2];
+                long u = d[i][3];
+                byte[] r = recs.get(c);
+                long l = left.containsKey(c) ? left.get(c) : residual(c);
+                boolean ok = l > 0 && u > 0 && u <= l && (k == 0 ? r[0] < 2 && Recs.cmp(r, 1, w[i], 32) == 0
+                        : k == 1 ? !Arrays.equals(w[i], EXCHANGE) : r[0] == 2);
+                boolean v = false;
+                for (long x : voided) {
+                    v |= ok && x == d[i][0];
+                }
+                if (ok && !v && ex - (rs - l) < u) {
+                    return d[i][0];
+                }
+                if (ok) {
+                    left.put(c, l - u);
+                    rs -= u;
+                    ex -= v ? 0 : u;
+                }
+                if (apply) {
+                    if (ok) {
+                        settle(c, u);
+                    }
+                    if (ok && !v) {
+                        put(EXCHANGE, ex);
+                        if (k == 2) {
+                            fund += u;
+                        } else {
+                            pay(w[i], u);
+                        }
+                        paid++;
+                    } else {
+                        voids++;
+                        writtenOff += v ? u : 0;
+                    }
+                }
+            }
+            if (apply) {
+                nextDebit = d[d.length - 1][0] + 1;
+                int n = 0;
+                for (long x : voided) {
+                    n += x >= nextDebit ? 1 : 0;
+                }
+                long[] keep = new long[n];
+                n = 0;
+                for (long x : voided) {
+                    if (x >= nextDebit) {
+                        keep[n++] = x;
+                    }
+                }
+                voided = keep;
+            }
+            return -1;
+        }
+
+        /** Counts the shortfall of range from at debit id, once per (fromId, debitId) in a row. */
+        void shortfall(long from, long id) {
+            if (from != sfFrom || id != sfDebit) {
+                shortfalls++;
+                sfFrom = from;
+                sfDebit = id;
+            }
+        }
+
+        /** getShortfalls: count|fromId|debitId|voided (comma-joined)|writtenOff. */
+        String shortfallsText() {
+            StringBuilder b = new StringBuilder();
+            for (long x : voided) {
+                b.append(b.length() == 0 ? "" : ",").append(x);
+            }
+            return bar(shortfalls, sfFrom, sfDebit, b, Amt.dec(writtenOff));
         }
     }
 }

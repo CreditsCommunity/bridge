@@ -136,23 +136,30 @@ def unpruned():
     return os.environ.get("CREDITS_UNPRUNED") == "1"
 
 
-def _key(name, consts):
-    parts = [name, sorted((consts or {}).items())] + (["unpruned"] if unpruned() else [])
+def _key(name, consts, patch=None):
+    parts = [name, sorted((consts or {}).items())] + (["unpruned"] if unpruned() else []) + ([list(patch)] if patch else [])
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:12]
 
 
-def build_dir(name: str, consts: dict = None) -> pathlib.Path:
+def build_dir(name: str, consts: dict = None, patch=None) -> pathlib.Path:
     """build/harness/<name>-<key of consts>/<name>: where deploy_contract builds name with consts."""
-    return CREDITS / "build" / "harness" / f"{name}-{_key(name, consts)}" / name
+    return CREDITS / "build" / "harness" / f"{name}-{_key(name, consts, patch)}" / name
 
 
-def load_classes(name: str, consts: dict = None) -> list:
+def load_classes(name: str, consts: dict = None, patch=None) -> list:
     """The build's classes of name as ByteCodeObjects sorted by name, built once per session (the
-    harness network's EVM_CHAIN_ID and USDC_TOKEN for the constants name declares, then consts)."""
-    k = (name, _key(name, consts))
+    harness network's EVM_CHAIN_ID and USDC_TOKEN for the constants name declares, then consts).
+
+    patch (old, new), for a test that injects a bug only (Task 18: a shortfall can only come from a bug): the
+    contract text with its one occurrence of old replaced by new; never a deployable build."""
+    k = (name, _key(name, consts, patch))
     if k not in _built:
-        out = build_dir(name, consts)
+        out = build_dir(name, consts, patch)
         text = assemble.generate(name, prune=False)[f"{name}.java"] if unpruned() else None
+        if patch:
+            text = text if text is not None else (CREDITS / "gen" / f"{name}.java").read_text()
+            assert text.count(patch[0]) == 1, f"patch: {patch[0]!r} must occur once in {name}"
+            text = text.replace(patch[0], patch[1])
         build.build(name, {kk: str(v) for kk, v in (consts or {}).items()}, out.parent, network=NETWORK_NAME,
                     gen_text=text)
         files = sorted((out / "classes").glob("*.class"), key=lambda p: p.stem)   # class name, not file name
@@ -164,14 +171,14 @@ RACE_ERROR = "java.lang.NullPointerException: contract constants is null."
 DEPLOY_ATTEMPTS = 3
 
 
-def deploy_contract(ex, recorder, name: str, consts: dict = None, executor=None, deployer=None) -> Contract:
+def deploy_contract(ex, recorder, name: str, consts: dict = None, executor=None, deployer=None, patch=None) -> Contract:
     """A fresh contract name on executor ex, from the bytes build.py makes with consts.
 
     On the official 1518 executor (executor == "official") a deploy that fails with the WeakHashMap
     constants race (RACE_ERROR) is retried, up to DEPLOY_ATTEMPTS attempts; the failed step is
     removed from the recorder so the traces still compare step for step. Any other executor and any
     other error fail at once. The address is the harness's, derived from the class name."""
-    bco = load_classes(name, consts)
+    bco = load_classes(name, consts, patch)
     for attempt in range(1, DEPLOY_ATTEMPTS + 1):
         n = len(recorder.steps)
         c = h.Contract(ex, name, "", deployer or key("deployer"), recorder)

@@ -264,14 +264,14 @@ final class LedgerTest {
         return l;
     }
 
-    /** credit (a mint order, N1) and settle (a debit) never refuse for the holder policy; below 0.01 to the dust. */
+    /** credit (a mint order, N1) and pay (a debit) never refuse for the holder policy; below 0.01 to the dust. */
     static void testCreditBeyondMaxHolders() {
         CsUsdcToken.Ledger l = full();
         int cap = CsUsdcToken.Ledger.MAX_HOLDERS;
         Check.eq(20_000, cap);                       // MAX_HOLDERS starts at 20,000 (Task 19 fixes the final value)
         l.credit(B, u("0.5"));                       // beyond the cap and below 1: created
         Check.eq(cap + 1, l.holders());
-        l.settle(C, u("3"));                         // a debit's payment (supply unchanged: Task 18 takes it from EXCHANGE)
+        l.pay(C, u("3"));                            // a debit's payment (supply unchanged: Task 18 takes it from EXCHANGE)
         l.supply += u("3");
         Check.eq(cap + 2, l.holders());
         l.credit(X, u("0.009999"));                  // below 0.01: dust, no entry
@@ -299,7 +299,7 @@ final class LedgerTest {
         Check.eq("105.000000|5.000000|0.000000|0.000000", l.text());
         CsUsdcToken.Ledger m = new CsUsdcToken.Ledger();
         m.credit(EX, u("0.005"));                    // a few thousandths stay in EXCHANGE
-        m.settle(EX, 1);
+        m.pay(EX, 1);
         m.supply += 1;
         Check.eq(5_001L, m.of(EX));
         Check.eq(0L, m.dust);

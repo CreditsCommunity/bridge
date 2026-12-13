@@ -3,7 +3,7 @@
  * allowances, the full mint-order window, 1,024 open credit records plus 512 kept, a copy of 64 members and a full
  * genesis, the last 512 burn requests, 16 pending decisions with their subjects, the decisions window and late ring, the vault view, seven channel
  * ends and two snapshots; the credit records (65 B each since Task 17) and the buyback epoch fields are in the ledger
- * since Task 17 (N11). Tasks 18-19 add the debits and shortfalls, the pause and the flags.
+ * since Task 17 (N11). Task 18 adds the debits, the shortfalls (64 voided ids) and the migration target; Task 19 the pause and the flags.
  */
 final class StateBudgetTest {
 
@@ -103,6 +103,19 @@ final class StateBudgetTest {
         x.view.dailyCap = Long.MAX_VALUE;
         x.ledger.blocked = true;
         x.ledger.blockedAt = Long.MAX_VALUE;
+        // the debits and shortfalls (Task 18): 64 voided ids, the counters, the migration target
+        x.ledger.voided = new long[CsUsdcToken.Ledger.RANGE];
+        java.util.Arrays.fill(x.ledger.voided, Long.MAX_VALUE);
+        x.ledger.nextDebit = Long.MAX_VALUE;
+        x.ledger.voids = Long.MAX_VALUE;
+        x.ledger.paid = Long.MAX_VALUE;
+        x.ledger.shortfalls = Long.MAX_VALUE;
+        x.ledger.sfFrom = Long.MAX_VALUE;
+        x.ledger.sfDebit = Long.MAX_VALUE;
+        x.ledger.writtenOff = Long.MAX_VALUE;
+        x.ledger.migrationToken = Keys.key(1, 11);
+        x.ledger.migrationVault = new byte[20];
+        x.ledger.migrationAt = Long.MAX_VALUE;
         for (CsUsdcToken.Chan c : x.ends) {
             c.add("9223372036854775807", Keys.key(8, 1));
         }
@@ -123,6 +136,7 @@ final class StateBudgetTest {
         BudgetSupport.part("allowances (512)", x.ledger.allow);
         BudgetSupport.part("credit records (1,024 open, 512 kept)", x.ledger.recs);
         BudgetSupport.part("burn requests (512)", x.ledger.ring);
+        BudgetSupport.part("voided debit ids (64)", x.ledger.voided);
         BudgetSupport.part("decisions (16 pending, 256 subjects), window, late ring", new Object[] {x.decisions,
             x.decisionWin, x.late});
         BudgetSupport.part("vault view", x.view);
@@ -136,14 +150,11 @@ final class StateBudgetTest {
                 new String[] {"Burn", "ExchangeCredit", "RelayerFlag"});
     }
 
-    /** Task 7 carry: every block target answers a risk class for the block, never -1; Task 18's kinds `state: todo`. */
+    /** Task 7 carry: every block target answers a risk class for the block, never -1 (Token's other kinds: DebitsTest). */
     static void testBlockTargetAnswersRiskClass() {
         CsUsdcToken x = new CsUsdcToken();
         CsUsdcToken.Ledger t = x.ledger;
         Check.eq(CsUsdcToken.Decisions.RISK_NOW, t.risk(9, "", ""));
-        Check.eq("state: todo", Check.throwsPrefix("state", () -> t.risk(1, "bridgeFee", "0.1")));
-        Check.throwsPrefix("state", () -> t.risk(10, "x", "y"));
-        Check.throwsPrefix("state", () -> t.risk(13, "", "1"));
         Check.eq(-1, t.risk(11, "", ""));            // conflict targets Mint
         Check.eq(-1, t.risk(8, "", ""));             // bond targets Bonds
         Check.eq(4, t.threshold(9, "", 7));

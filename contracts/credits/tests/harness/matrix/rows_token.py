@@ -1,9 +1,11 @@
-"""Token's rows of the certificate matrix (plan Task 15): Genesis (more than half of set 0, SET0_HASH, the cap rules),
-SignerSet (T of the copy, the vault's rule), VaultView (T, a newer hour), MintOrder (T, window 256 over depositId),
-Decision of kind block (majority, at once), and Mint refused `state` (N15: Mint applies it, Token never does).
+"""Token's rows of the certificate matrix (plan Tasks 15, 18): Genesis (more than half of set 0, SET0_HASH, the cap
+rules), SignerSet (T of the copy, the vault's rule), VaultView (T, a newer hour), MintOrder (T, window 256 over
+depositId), ExchangeDebits (T, strict fromId, a void debit here), Decision of each Token kind (block, param, migration
+at a majority; voidShortfall at two thirds), and Mint refused `state` (N15: Mint applies it, Token never does).
 
-Three founders: every threshold is 2. Targets: "Token" is the contract after its genesis; "Token(unlinked)" a fresh one,
-for the Genesis row; "Token(block)" after the genesis, for the Decision row (a row is one (type, target) pair).
+Three founders: every threshold is 2 (majority and ceil(2N/3) alike). Targets: "Token" is the contract after its
+genesis; "Token(unlinked)" a fresh one, for the Genesis row; "Token(<kind>)" after the genesis, one per Decision kind
+(a row is one (type, target) pair).
 """
 import pathlib
 import sys
@@ -73,6 +75,17 @@ def block(env):
                                         env.clock.now], "|")
 
 
+def decision(kind, key, value):
+    def build(env):
+        return env.signer.cert("Decision", [7, kind, 1, certs.payload_hash(key), certs.payload_hash(value),
+                                            env.clock.now], f"{key}|{value}")
+    return build
+
+
+def debits(env):
+    return env.signer.cert("ExchangeDebits", [0, 0, None], f"0:5:0:{cm.b58(cm.key('t-matrix-to'))}:1.000000")
+
+
 CHECKS = {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}
 
 ROWS = [
@@ -81,6 +94,11 @@ ROWS = [
     Row("SignerSet", "Token", next_set, CHECKS),
     Row("VaultView", "Token", vault_view, CHECKS),
     Row("MintOrder", "Token", mint_order, CHECKS),
+    Row("ExchangeDebits", "Token", debits, CHECKS),
     Row("Decision", "Token(block)", block, CHECKS),
+    Row("Decision", "Token(param)", decision(tenv.K_PARAM, "bridgeFee", "0.1"), CHECKS),
+    Row("Decision", "Token(migration)", decision(tenv.K_MIGRATION, cm.b58(cm.key("t-new-token")), "0x" + "9e" * 20),
+        CHECKS),
+    Row("Decision", "Token(voidShortfall)", decision(tenv.K_VOID_SHORTFALL, "", "3,4"), CHECKS),
     Row("Mint", "Token", mint, {"wrong_target"}),
 ]

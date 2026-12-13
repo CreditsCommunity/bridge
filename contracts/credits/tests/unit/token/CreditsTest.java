@@ -34,6 +34,20 @@ final class CreditsTest {
         Check.eq(65, CsUsdcToken.Ledger.CREDIT);       // kind byte ‖ wallet32 ‖ amount ‖ price ‖ time ‖ residual
     }
 
+    /** Task 17 review: settle(id, u) throws `state` unless id is open and u ≤ its residual, before any change. */
+    static void testSettleGuard() {
+        CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();
+        l.open(0, A, 5_000_000L, 0L, 0L);
+        Check.throwsPrefix("state", () -> l.settle(0L, 5_000_001L));      // above the residual
+        Check.throwsPrefix("state", () -> l.settle(1L, 1L));              // never recorded
+        Check.eq(5_000_000L, l.residual(0));
+        Check.eq(5_000_000L, l.residuals);
+        l.settle(0L, 5_000_000L);
+        Check.throwsPrefix("state", () -> l.settle(0L, 1L));              // settled
+        Check.eq(0, l.openCount());
+        Check.eq(0L, l.residuals);
+    }
+
     /** R1 (Decision 11): 8 open per wallet; from 768 open only wallets with none; 1,024 for everyone. */
     static void testRoom() {
         CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();

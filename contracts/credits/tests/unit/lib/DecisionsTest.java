@@ -277,6 +277,7 @@ final class DecisionsTest {
         CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
         String k80 = "k".repeat(80);
         String v = "v".repeat(CsUsdcLib.Decisions.MAX_VALUE);
+        Check.eq(1280, CsUsdcLib.Decisions.MAX_VALUE);   // Task 18: 64 voidShortfall ids of 19 digits, 1,279 characters
         t.risk(k80, CsUsdcLib.Decisions.RISK_LOWER).risk("k".repeat(81), CsUsdcLib.Decisions.RISK_LOWER)
                 .risk("r", CsUsdcLib.Decisions.RISK_RAISE);
         Check.eq("applied", receive(d, dec(1, K_PARAM, 1, k80, "1", 1L), 10L, false, t));

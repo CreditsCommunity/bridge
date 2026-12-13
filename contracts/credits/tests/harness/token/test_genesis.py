@@ -74,4 +74,4 @@ def test_before_genesis_only_genesis(deploy, clock):
     c.fails(who, "approve", cm.S(cm.b58(cm.key("t-bob"))), cm.D("0"), prefix="state")
     order = s.cert("MintOrder", [0, cm.key("t-bob"), 1_000_000, 0, 0, 0])
     c.fails(who, "relay", *relay_args(order), prefix="state")
-    assert c.get("getState") == "0|0|0|-1|0|-1"
+    assert c.get("getState") == "0|0|0|-1|0|-1|0"

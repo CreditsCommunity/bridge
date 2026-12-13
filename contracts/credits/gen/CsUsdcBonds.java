@@ -2305,9 +2305,11 @@ public class CsUsdcBonds extends SmartContract {
         /**
          * A decision value: Gov's proposal value is at most 120 characters (§5.9.3), except a reserve
          * `reimburse` value, which carries its attached list (§5.9.3 "Reserve lists", §5.6.4 item 4: at
-         * most 16 `wallet:amount` entries, about 1,070 characters with the list hash): 1,200 bounds both.
+         * most 16 `wallet:amount` entries, about 1,070 characters with the list hash), and a voidShortfall
+         * value, at most 64 debit ids of up to 19 digits, comma-joined: 1,279 characters (Task 18; it was
+         * 1,200 before). 1,280 bounds all three.
          */
-        static final int MAX_VALUE = 1200;
+        static final int MAX_VALUE = 1280;
         /**
          * Bound of the (kind, key) seq table. Nothing is ever evicted (Gov's seq is per (kind, key), so an
          * evicted subject could not be told from a new one without refusing valid decisions or re-applying

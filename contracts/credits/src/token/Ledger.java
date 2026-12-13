@@ -13,7 +13,9 @@
      * from the holder rules (N1).
      *
      * EXCHANGE, the key of 32 zero bytes, holds the csUSDC in flight to and inside Exchange: no user method accepts
-     * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5).
+     * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5). It is a
+     * system account, not a holder (controller ruling, Task 16): holders() leaves it out, so the holder cap and the
+     * holder count of getState and getBounds count users only.
      *
      * Lever 3 (Task 16) folds into this class, one serialized object: Token's parameters (spec §5.5.1 `params`, §11;
      * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause; `param` decisions
@@ -80,8 +82,9 @@
             }
         }
 
+        /** The balance entries of users: EXCHANGE, a system account, is not counted (controller ruling, Task 16). */
         int holders() {
-            return bal.length / BAL;
+            return bal.length / BAL - (of(EXCHANGE) < 0 ? 0 : 1);
         }
 
         /** The units of key k, or -1 when it has no entry. */
@@ -241,6 +244,17 @@
         /** Adds u to t's balance, supply unchanged (an applied debit; credit): exempt from the holder rules. */
         void settle(byte[] t, long u) {
             put(t, add(Math.max(0, of(t)), u));
+        }
+
+        /**
+         * A burn request's debit (spec §5.5.4): u units from f (`amount` above its balance; f not EXCHANGE), fee of them
+         * to the buybackFund, the rest burnt from the supply; a balance left below 0.01 goes to the dust.
+         */
+        void burn(byte[] f, long u, long fee) {
+            arg(f);
+            put(f, debitable(f, u) - u);
+            fund += fee;
+            supply -= u - fee;
         }
 
         /** A mint into the buybackFund (a mint order's fee): the supply grows by u. */

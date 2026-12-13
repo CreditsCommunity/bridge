@@ -177,10 +177,13 @@ def ordered_consts(consts: dict) -> list:
     return out
 
 
-def build_command(name, consts: dict, commit=None, deploy=False) -> str:
-    """The build.py command that rebuilds these bytes, run from the repository root."""
+def build_command(name, consts: dict, commit=None, deploy=False, l6=False) -> str:
+    """The build.py command that rebuilds these bytes, run from the repository root; --l6 records lever L6
+    (javac -XDstringConcat=inline) for a contract whose manifest entry has "l6": true."""
     parts = ["python3 contracts/credits/tools/build.py", name]
     parts += [f"--const {k}={v}" for k, v in ordered_consts(consts)]
+    if l6:
+        parts.append("--l6")
     if deploy:
         parts.append("--deploy")
     if commit:

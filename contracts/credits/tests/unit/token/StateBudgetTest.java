@@ -1,8 +1,8 @@
 /**
  * Token's whole state at its bounds (plan Task 15, S16; spec §5.11, target 1.2 MB): MAX_HOLDERS balances, 512
  * allowances, the full mint-order window, 1,024 open credit records plus 512 kept, a copy of 64 members and a full
- * genesis, 16 pending decisions with their subjects, the decisions window and late ring, the vault view, seven channel
- * ends and two snapshots. Tasks 16-19 add the burns, the debits and shortfalls, the pause and the flags.
+ * genesis, the last 512 burn requests, 16 pending decisions with their subjects, the decisions window and late ring, the vault view, seven channel
+ * ends and two snapshots. Tasks 17-19 add the debits and shortfalls, the pause and the flags.
  */
 final class StateBudgetTest {
 
@@ -69,6 +69,10 @@ final class StateBudgetTest {
         x.credits.open = CsUsdcToken.Credits.MAX_OPEN;
         x.credits.next = Long.MAX_VALUE / 2;
         x.credits.residuals = Long.MAX_VALUE / 4;
+        // the last 512 burn requests in full (Task 16; no roots, revision 9.6)
+        x.burns.ring = new byte[CsUsdcToken.Burns.KEPT * CsUsdcToken.Burns.REC];
+        java.util.Arrays.fill(x.burns.ring, (byte) 0x7f);
+        x.burns.next = Long.MAX_VALUE / 2;
         // 16 pending decisions and the subject table full
         for (int i = 0; i < CsUsdcToken.Decisions.MAX_PENDING; i++) {
             CsUsdcToken.Decisions.Pending p = new CsUsdcToken.Decisions.Pending();
@@ -106,13 +110,14 @@ final class StateBudgetTest {
 
     static void testTokenWorstCase() {
         CsUsdcToken x = worstCase();
-        Check.eq(CsUsdcToken.Ledger.MAX_HOLDERS + 1, x.ledger.holders());
+        Check.eq(CsUsdcToken.Ledger.MAX_HOLDERS, x.ledger.holders());   // EXCHANGE is not a holder (Task 16)
         Check.eq(CsUsdcToken.Decisions.MAX_SUBJECTS, x.decisions.seqs.last.size());
         BudgetSupport.part("core (genesis, copy of 64)", x.core);
         BudgetSupport.part("balances (" + CsUsdcToken.Ledger.MAX_HOLDERS + " and EXCHANGE)", x.ledger.bal);
         BudgetSupport.part("mint-order window", x.ledger.done);
         BudgetSupport.part("allowances (512)", x.ledger.allow);
                 BudgetSupport.part("credit records (1,024 open, 512 kept)", x.credits);
+        BudgetSupport.part("burn requests (512)", x.burns);
         BudgetSupport.part("decisions (16 pending, 256 subjects), window, late ring", new Object[] {x.decisions,
             x.decisionWin, x.late});
         BudgetSupport.part("vault view", x.view);

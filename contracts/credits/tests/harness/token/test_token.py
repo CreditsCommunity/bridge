@@ -171,11 +171,10 @@ def test_types_cover_received_and_emitted(deploy, clock):
 
 
 def test_methods_of_later_tasks_present(deploy, clock):
-    """B3: burnForEvm, migrate, toExchange, pause and approveUnpause exist and answer `state: todo`."""
+    """B3: migrate, toExchange, pause and approveUnpause exist and answer `state: todo` (burnForEvm: Task 16)."""
     t = tenv.setup(deploy, clock)
     t.fund(ALICE, "10")
-    for m, args in (("burnForEvm", (cm.D("5"), cm.S("0x" + "11" * 20))),
-                    ("migrate", (cm.D("5"), cm.S(cm.b58(BOB)), cm.S("0x" + "11" * 20))),
+    for m, args in (("migrate", (cm.D("5"), cm.S(cm.b58(BOB)), cm.S("0x" + "11" * 20))),
                     ("toExchange", (cm.D("5"), cm.D("0"))), ("pause", (cm.S("x"),)),
                     ("approveUnpause", (cm.L(1), cm.B(False)))):
         assert t.c.fails(ALICE, m, *args, prefix="state") == "state: todo"

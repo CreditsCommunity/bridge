@@ -130,7 +130,7 @@ def test_mint_order_once_any_order_window_256(deploy, clock):
 
 def test_mint_order_never_refused_by_holder_table(deploy, clock):
     """N1: with the holder table full (HOLDER_CAP 3 in this variant) a mint order still creates its holder, even below
-    1 csUSDC; a transfer to a new holder is refused `limit`."""
+    1 csUSDC; a transfer to a new holder is refused `limit`; EXCHANGE's entry is not counted (Task 16 ruling)."""
     t = tenv.setup(deploy, clock, HOLDER_CAP="3")
     for i in range(3):
         t.fund(cm.key(f"t-holder-{i}"), "2")
@@ -141,6 +141,7 @@ def test_mint_order_never_refused_by_holder_table(deploy, clock):
     t.c.fails(cm.key("t-holder-0"), "transfer", cm.S(cm.b58(BOB)), cm.D("1"), prefix="limit")
     assert t.order(t.next_id, BOB, 3_000_000, 0, 1_000_000) == "applied"   # its conversion: EXCHANGE, beyond the cap
     assert t.balance(BOB) == 3 and t.accounts()["exchange"] == 1
+    assert t.c.get("getBounds").startswith("5/3|")         # EXCHANGE is a system account, not a holder (Task 16)
 
 
 def test_mint_orders_channel_target_order_independent(deploy, clock):

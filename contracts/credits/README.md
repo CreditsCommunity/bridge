@@ -191,6 +191,11 @@ applied), `classes/*.class`, `pointer.txt` and `report.json` (`bytecode`, `class
 - **JDK.** Only Temurin 11.0.25+9 of `tools/jdk.lock`, downloaded once into `~/.cache/credits-jdk` and checked
   against its sha256; `javac --release 11 -g:none`, never a system `javac`, never the executor's compile.
   `tests/stubs` is compiled into `tests/stubs-classes` when the stubs or the JDK change.
+- **L6** (owner decision 2026-12-13). A contract whose manifest entry has `"l6": true` (Token since Task 16) is
+  compiled with `javac -XDstringConcat=inline`: string concatenation becomes `StringBuilder` chains instead of
+  `invokedynamic` call sites (smaller, and no bootstrap at run time). Same pinned JDK, so the bytes are reproducible on
+  both CI images. Its pointer's build command ends with `--l6`; `build.py --l6` for a contract without `"l6"` fails,
+  so a pointer cannot claim a build it did not have.
 - **Constants.** Each declared constant takes its default, then the `--network` value (`polygon`:
   `EVM_CHAIN_ID` 137 and the Polygon PoS USDC), then `--const K=V`. A constant the contract does not
   declare is refused. `variants.py` checks the shapes of `USDC_TOKEN`, `REGISTRY_KEY` and `SET0_HASH`.
@@ -259,7 +264,9 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcBonds` (pruned; fix round 1: reserve `cancel`, the final release of every bond in the copy) | 14 fix 1 | 89,237 | 27 | 91,139 (91,217 / 91,139) |
 | **`CsUsdcBonds`** (pruned; the final release frees every held, locked bond) | 14 fix 1b | **89,214** | 27 | **91,116** (91,194 / 91,116) |
 | **`CsUsdcToken`** (pruned, the deployable `gen/`; every method of Tasks 16-19 present) | 15 | **71,915** | 29 | **73,956** (74,034 / 73,956) |
-| `CsUsdcToken` (pruned; lever 3: `Orders`, `TokenParams`, the gate and `Target` folded, a shared `|`-join, shorter details) | 16 | 68,482 | 25 | 70,388 (70,466 / 70,388) |
+| `CsUsdcToken` (pruned; lever 3: `Orders`, `TokenParams`, the gate and `Target` folded, a shared pipe-join, shorter details) | 16 | 68,482 | 25 | 70,388 (70,466 / 70,388) |
+| `CsUsdcToken` (pruned; burn requests, without L6) | 16 | 71,257 | 26 | 73,195 (73,273 / 73,195) |
+| **`CsUsdcToken`** (pruned; burn requests, L6) | 16 | **69,808** | 26 | **71,751** (71,829 / 71,751) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -339,6 +346,17 @@ above the 90,000 B target (a warning, Decision 19; the stop rule applies to the 
 near the 100,352 B gate. Levers left: lever 3 (fold `Orders`, `TokenParams` and `TokenGate` into the outer or the
 ledger, shorter details: ≈ 1-2 KB), L6, then the study's Token cuts for the owner (allowances that throw −2.5 KB, the
 vault view moved to Mint −2 KB).
+Task 16 (Token burn requests): lever 3 first, behaviour unchanged: `Orders`, `TokenParams`, `TokenGate` and the inner
+`Target` folded into `Ledger` and the outer class, a shared pipe-join (`bar`, `decs`) for the text getters and the
+record fields, shorter error details: **68,482 B pruned** (−3,433 B, 25 classes), stream 70,388 B. Then `burnForEvm`,
+the `Burns` ring (the last 512 requests in full, no roots), the `burns` source end and `getBurn`, `getBurnsFrom`,
+`getNextWithdrawalId` (+2,775 B): 71,257 B without L6. The projection after Task 19 was still above the target (+20.5-25
+KB for Tasks 17-19, Task 15's table), so L6 is applied now: **69,808 B pruned** (77.6 % of the target), **stream
+71,751 B** (71.5 % of the gate). L6 saves 1,381 B after lever 3 and 1,449 B after the burns, less than Task 15's 2,529
+B because the pipe-join helper already replaced most concatenation sites. **Projection** after Task 19 with L6: ≈
+90-94.5 KB pruned (69.8 + 20.5-25 − a further 0.3-0.5 of L6 on the new getters), stream ≈ 2 KB more: around the
+target, below the gate; owner cuts (allowances that throw −2.5 KB, the vault view moved to Mint −2 KB) stay the
+reserve.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -463,12 +481,12 @@ The csUSDC ledger (spec §5.5, §5.14 step 6). Modules: `token/Ledger` (balances
 spender32 ‖ 9-byte units, supply, dust and buybackFund in 10^-6 units, D24; since Task 16's lever 3 also the
 parameters `bridgeFee`, `minWithdrawal`, `swapFee` and the fixed `delayThreshold`, the mint-order window, the block and
 Token's decision target), `token/Credits` (credit records to Exchange; Task 15 opens the kind-1 credit of a conversion,
-Task 17 adds the others), `shared/VaultView` and `lib/Decisions`. The state matrix is two row bits of the outer class
+Task 17 adds the others), `token/Burns` (the burn requests, Task 16), `shared/VaultView` and `lib/Decisions`. The state matrix is two row bits of the outer class
 (`OPEN`, `NOT_BLOCKED`). Task 15's `Orders`, `TokenParams`, `TokenGate` and the inner `Target` were folded in Task 16
 (lever 3); the ledger implements `Decisions.Target` (a nested class whose name sorts after the interface: the executor
 defines classes in name order, so the outer class could not). Wave 2 (`SET0_HASH`), forbids
 `Json`, types `VaultView MintOrder ExchangeDebits Decision` received and `Burn ExchangeCredit RelayerFlag` emitted,
-bounds `pending:T19`. The constant `HOLDER_CAP` (`MAX_HOLDERS`, 20,000 until Task 19 fixes it) is in the manifest's
+bounds `pending:T19`, `"l6": true` (L6 since Task 16). The constant `HOLDER_CAP` (`MAX_HOLDERS`, 20,000 until Task 19 fixes it) is in the manifest's
 table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harness's full-table tests).
 
 - **Ledger** (§5.5.2, D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than `MAX_HOLDERS`
@@ -491,11 +509,26 @@ table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harn
 - **Decisions**: `block` (majority, at once; `blockedAt` = `executedAt`; `toExchange` then answers `blocked`); `param`,
   `migration`, `voidShortfall` `state: todo` (Task 18); every other kind `state` (not held). `Mint` is refused `state`
   (N15).
+- **Burn requests** (Task 16; §5.5.4): `burnForEvm(amount, evmAddress)`: the caller's key first; `amount ≥
+  minWithdrawal` and above the fee (`amount`); `amount − bridgeFee ≤ dailyCap` of the held vault view (`cap`: split a
+  larger withdrawal); `evmAddress` lowercase `0x` + 40 hex, not zero, not the vault, not `USDC_TOKEN` (`address`); a
+  balance of `amount` (`amount`); every check before any change. The bridge fee to `buybackFund` (none while blocked),
+  the net burnt (a rest below 0.01 to the dust); request `w` of kind 0 recorded (`from` the caller, `to`, the net,
+  `creditsTo` and `fallback` zero, time) and returned. Ids from 0 (`getNextWithdrawalId`). The last 512 requests in
+  full (a ring of 121-byte records that grows to 62 KB), **no roots** (revision 9.6): an older one answers `""` and is
+  kept by the relayers' archives, rebuilt by replaying Token's calls (C1); never refused for the relayers' sake (N2).
+  The `burns` source end's recordHash is `hashStruct(Burn)` of the record as created, computed by Token (R3).
+  `getBurn(id)` = the `Burn` relay fields `withdrawalId|kind|from|to|amount|creditsTo|fallback` (0x hex, amount in
+  10^-6 units, so a relayer signs them as they are) then `|time`; `getBurnsFrom(id, n)` ≤ 100 lines. The pause rows
+  (open while paused below `delayThreshold`, closed in a full pause) come with Task 19; `migrate` (kind 1) with Task 18.
+- **`EXCHANGE` is a system account, not a holder** (controller ruling, Task 16): it is left out of the holder cap and
+  of the holder count of `getState` and `getBounds`, so users get the whole `MAX_HOLDERS`.
 - Getters (text): the token standard, `getState` (`state|blocked|blockedAt|copyNonce|holders|t0`), `getBounds`,
   `getAccounts` (`supply|exchange|dust|fund|residuals`), `getParams` (`bridgeFee|minWithdrawal|swapFee|delayThreshold`),
-  `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getCertDone` and the common ones.
-  Worst-case state (`unit/token/StateBudgetTest`): 1,059,169 B against 1.2 MB (balances 800 KB, credit records 160 KB,
-  decisions 48 KB, allowances 37 KB).
+  `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getBurn`, `getBurnsFrom`,
+  `getNextWithdrawalId`, `getCertDone` and the common ones.
+  Worst-case state (`unit/token/StateBudgetTest`): 1,121,078 B against 1.2 MB (balances 800 KB, credit records 160 KB,
+  burn requests 62 KB, decisions 48 KB, allowances 37 KB).
 
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 

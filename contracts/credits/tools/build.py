@@ -56,6 +56,10 @@ import assemble  # noqa: E402
 import deploy_tx  # noqa: E402
 import variants  # noqa: E402
 
+# Lever L6 (owner decision 2026-12-13): string concatenation compiled inline (StringBuilder chains) instead of
+# invokedynamic call sites, for the contracts whose manifest entry has "l6": true; recorded as --l6 in the
+# pointer's build command. Same JDK, so reproducible on both CI images.
+L6_FLAG = "-XDstringConcat=inline"
 BYTECODE_TARGET = 90_000      # design target per contract (-g:none), Decision 19 (owner, 2026-12-11)
 DEPLOY_GATE = 100_352         # CI gate (98 KiB) on deploy_stream, the node's to_byte_stream() (limit 102,400)
 NETWORKS = {
@@ -268,15 +272,18 @@ def sha256_classes(classes):
     return h.hexdigest()
 
 
-def build(name, consts=None, out=None, network=None, deploy=False, commit=None, gen_text=None):
+def build(name, consts=None, out=None, network=None, deploy=False, commit=None, gen_text=None, l6=None):
     """Build NAME into out/NAME (see the module doc); returns the report dict. Raises Fail.
 
     gen_text replaces gen/NAME.java (tools/verify_deploy.py: the file at a commit); it is not compared
-    with what src/ produces now."""
+    with what src/ produces now. l6 (the --l6 option) must match the manifest's "l6" when given."""
     table, contracts = assemble.load_manifest()
     if name not in contracts:
         raise Fail(f"{name}: no such contract in manifest.json")
     c = contracts[name]
+    use_l6 = bool(c.get("l6"))
+    if l6 is not None and bool(l6) != use_l6:
+        raise Fail(f"{name}: --l6 given, but manifest.json has no \"l6\": true for it (lever L6 is the manifest's)")
     if deploy and c.get("test"):
         raise Fail(f"{name} is a test-only contract (manifest.json \"test\": true): no deploy build")
     if commit is not None and not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -310,7 +317,7 @@ def build(name, consts=None, out=None, network=None, deploy=False, commit=None, 
     with open(java, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     jdk = jdk_home()
-    javac(jdk, "-cp", str(stubs_classes(jdk)), "-d", str(classes_dir), str(java))
+    javac(jdk, *([L6_FLAG] if use_l6 else []), "-cp", str(stubs_classes(jdk)), "-d", str(classes_dir), str(java))
     classes = sorted((p.stem, p.read_bytes()) for p in classes_dir.glob("*.class"))
     if list(classes_dir.rglob("*.class")) != list(classes_dir.glob("*.class")):
         raise Fail(f"{name}: classes in packages; a contract is in the default package")
@@ -319,7 +326,7 @@ def build(name, consts=None, out=None, network=None, deploy=False, commit=None, 
     commit = commit or head_commit()
     pointer = deploy_tx.pointer_source(name, commit, f"contracts/credits/gen/{name}.java", sha_java, values,
                                        jdk_label(), deploy_tx.build_command(name, values, commit if deploy else None,
-                                                                            deploy))
+                                                                            deploy, use_l6))
     (out / "pointer.txt").write_bytes(pointer.encode("utf-8"))
     tx = deploy_tx.deploy_transaction(name, classes, pointer, token_standard(text, name), DEPLOYER, INNER_ID)
     s = deploy_tx.sizes(tx)
@@ -351,6 +358,8 @@ def main(argv):
     ap.add_argument("--gate", type=int, metavar="BYTES", help="exit 1 when the deploy is above BYTES")
     ap.add_argument("--deploy", action="store_true", help="build for a real deploy (needs --commit)")
     ap.add_argument("--commit", help="the commit the pointer names (40 hex)")
+    ap.add_argument("--l6", action="store_true", default=None,
+                    help="lever L6 (javac -XDstringConcat=inline); must match the manifest's \"l6\" when given")
     a = ap.parse_args(argv)
     consts = {}
     for kv in a.const:
@@ -361,7 +370,7 @@ def main(argv):
             ap.error(f"--const {k} given twice")
         consts[k] = v
     try:
-        r = build(a.name, consts, a.out, a.network, a.deploy, a.commit)
+        r = build(a.name, consts, a.out, a.network, a.deploy, a.commit, l6=a.l6)
     except (Fail, ValueError, RuntimeError) as e:
         for line in str(e).split("\n"):
             print(f"build.py: {line}", file=sys.stderr)

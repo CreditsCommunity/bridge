@@ -305,3 +305,27 @@ def test_size_table_gate_fails(tmp_path):
     assert "FAIL" in row and "ABOVE 100,352" in row
     lib = next(line for line in summary.read_text().splitlines() if line.startswith("| CsUsdcLib (test) |"))
     assert "FAIL" not in lib
+
+
+def test_l6_recorded_in_pointer_and_checked(tmp_path):
+    """Lever L6 (owner decision 2026-12-13): a contract with "l6": true is compiled with -XDstringConcat=inline and its
+    pointer's build command carries --l6, which rebuilds the same bytes; --l6 for a contract without it fails."""
+    consts = {"EVM_CHAIN_ID": "137", "REGISTRY_KEY": REGISTRY_KEY, "SET0_HASH": SET0_HASH, "USDC_TOKEN": USDC}
+    assert "--l6" in deploy_tx.build_command("CsUsdcToken", consts, COMMIT, l6=True).split()
+    assert "--l6" not in deploy_tx.build_command("CsUsdcToken", consts, COMMIT)
+    repo = CREDITS.parent.parent
+    out1 = tmp_path / "one"
+    r = run_build(CREDITS, "CsUsdcToken", "--const", f"REGISTRY_KEY={REGISTRY_KEY}", "--const", f"SET0_HASH={SET0_HASH}",
+                  "--network", "polygon", "--commit", COMMIT, "--out", str(out1))
+    assert r.returncode == 0, r.stdout + r.stderr
+    m = POINTER.fullmatch((out1 / "CsUsdcToken" / "pointer.txt").read_text())
+    assert m and "--l6" in m["command"].split(), "pointer"
+    classes = b"".join(p.read_bytes() for p in (out1 / "CsUsdcToken" / "classes").glob("*.class"))
+    assert b"makeConcatWithConstants" not in classes                # no invokedynamic concatenation left
+    out2 = tmp_path / "two"
+    argv = m["command"].split()
+    r = subprocess.run([sys.executable, *argv[1:], "--out", str(out2)], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert report(out1, "CsUsdcToken")["sha256_classes"] == report(out2, "CsUsdcToken")["sha256_classes"]
+    r = run_build(CREDITS, "CsUsdcProbe", "--const", f"USDC_TOKEN={USDC}", "--l6", "--out", str(tmp_path / "p"))
+    assert r.returncode == 1 and "--l6 given" in r.stderr

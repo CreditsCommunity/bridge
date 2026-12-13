@@ -12,7 +12,7 @@ import java.util.Arrays;
  * supply, dust and buybackFund; the applied mint orders; the credit records to Exchange; Token's parameters; the vault
  * view; the signer-set copy; the block. Token standard v1; getters answer `|` text (no Json). Task 15 builds the
  * ledger and the holder policy, the genesis, the vault view, MintOrder (with its kind-1 credit) and the block;
- * burnForEvm (Task 16), toExchange (Task 17), ExchangeDebits, the other decisions and migrate (Task 18), pause and
+ * Task 16 burnForEvm and the burn requests; toExchange (Task 17), ExchangeDebits, the other decisions and migrate (Task 18), pause and
  * approveUnpause (Task 19) answer `state: todo` until then (B3).
  */
 public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard {
@@ -33,6 +33,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final String[] CHANNELS = {"mintOrders", "burns", "credits", "debits", "sets", "flags.token", "decisions.token"};
     static final int[] ROLES = {Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.TARGET};
     static final int MINT_ORDERS = 0;
+    static final int BURNS = 1;
     static final int CREDITS = 2;
     static final int SETS = 4;
     static final int DECISIONS = 6;
@@ -40,6 +41,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     final Core core = new Core();
     final Ledger ledger = new Ledger();
     final Credits credits = new Credits();
+    final Burns burns = new Burns();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -219,9 +221,40 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     // ---- methods of Tasks 16-19 (B3) -----------------------------------------------------------
 
+    /**
+     * burnForEvm(amount, evmAddress) (U; spec §5.5.4, revision 8's checks): the caller first (its key); amount ≥
+     * minWithdrawal and above the fee (`amount`); net = amount − bridgeFee (no fee while blocked) ≤ vaultView.dailyCap
+     * (`cap`: a larger withdrawal is split); evmAddress lowercase 0x + 40 hex, not zero, not the vault, not USDC_TOKEN
+     * (`address`); a balance of amount (`amount`). Every check before any change. The fee to buybackFund, the net
+     * burnt; burn request w of kind 0 (from = the caller, creditsTo and fallback zero) recorded and added to the
+     * `burns` source end, its leaf hashStruct(Burn) computed here from the stored record (R3). Never refused for the
+     * relayers' sake (N2). The pause rows come with Task 19. Returns w, the withdrawal id.
+     */
     public long burnForEvm(BigDecimal amount, String evmAddress) {
-        begin(0);
-        throw todo();
+        long now = begin(0);
+        byte[] from = Enc.key(initiator);
+        long a = Ledger.units(amount);
+        long fee = ledger.blocked ? 0 : ledger.bridgeFee;
+        if (a < ledger.minWithdrawal || a <= fee) {
+            throw Err.err("amount", "minimum");
+        }
+        if (a - fee > view.dailyCap) {
+            throw Err.err("cap", "daily cap");
+        }
+        byte[] to = Enc.evm20(evmAddress);
+        if (evmAddress.equals(core.genesis.vault) || evmAddress.equals(USDC_TOKEN)) {
+            throw Err.err("address", "vault");
+        }
+        ledger.burn(from, a, fee);
+        return burn(0, from, to, a - fee, new byte[32], new byte[20], now);
+    }
+
+    /** Records burn request w (burnForEvm; migrate in Task 18) and adds it to the `burns` source end (R3 leaf). */
+    private long burn(int kind, byte[] from, byte[] to, long net, byte[] creditsTo, byte[] fallback, long now) {
+        long w = burns.add(kind, from, to, net, creditsTo, fallback, now);
+        String t = burns.text(w);
+        ends[BURNS].add(Long.toString(w), Cert.hashStruct(Cert.parse("Burn", t.substring(0, t.lastIndexOf('|')), "", bridge())));
+        return w;
     }
 
     public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress) {
@@ -441,6 +474,33 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public String getVaultView() {
         return view.text();
+    }
+
+    /**
+     * Burn request id (spec §5.5.2): its Burn relay fields withdrawalId|kind|from|to|amount|creditsTo|fallback (0x hex,
+     * amount in 10^-6 units), then |time; "" when not among the last 512 (no roots: the archives and replay, C1).
+     */
+    @Getter
+    public String getBurn(long id) {
+        return burns.text(id);
+    }
+
+    /** The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. */
+    @Getter
+    public String getBurnsFrom(long id, int n) {
+        StringBuilder b = new StringBuilder();
+        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < burns.next; k++) {
+            String t = burns.text(k);
+            if (!t.isEmpty()) {
+                b.append(b.length() == 0 ? "" : "\n").append(t);
+            }
+        }
+        return b.toString();
+    }
+
+    @Getter
+    public long getNextWithdrawalId() {
+        return burns.next;
     }
 
     /** id|kind|wallet|amount|price|time|residual of a kept credit record, or "". */

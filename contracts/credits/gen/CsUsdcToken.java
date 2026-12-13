@@ -13,7 +13,7 @@ import java.util.Arrays;
  * supply, dust and buybackFund; the applied mint orders; the credit records to Exchange; Token's parameters; the vault
  * view; the signer-set copy; the block. Token standard v1; getters answer `|` text (no Json). Task 15 builds the
  * ledger and the holder policy, the genesis, the vault view, MintOrder (with its kind-1 credit) and the block;
- * burnForEvm (Task 16), toExchange (Task 17), ExchangeDebits, the other decisions and migrate (Task 18), pause and
+ * Task 16 burnForEvm and the burn requests; toExchange (Task 17), ExchangeDebits, the other decisions and migrate (Task 18), pause and
  * approveUnpause (Task 19) answer `state: todo` until then (B3).
  */
 public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard {
@@ -34,6 +34,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final String[] CHANNELS = {"mintOrders", "burns", "credits", "debits", "sets", "flags.token", "decisions.token"};
     static final int[] ROLES = {Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.TARGET};
     static final int MINT_ORDERS = 0;
+    static final int BURNS = 1;
     static final int CREDITS = 2;
     static final int SETS = 4;
     static final int DECISIONS = 6;
@@ -41,6 +42,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     final Core core = new Core();
     final Ledger ledger = new Ledger();
     final Credits credits = new Credits();
+    final Burns burns = new Burns();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -220,9 +222,40 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     // ---- methods of Tasks 16-19 (B3) -----------------------------------------------------------
 
+    /**
+     * burnForEvm(amount, evmAddress) (U; spec §5.5.4, revision 8's checks): the caller first (its key); amount ≥
+     * minWithdrawal and above the fee (`amount`); net = amount − bridgeFee (no fee while blocked) ≤ vaultView.dailyCap
+     * (`cap`: a larger withdrawal is split); evmAddress lowercase 0x + 40 hex, not zero, not the vault, not USDC_TOKEN
+     * (`address`); a balance of amount (`amount`). Every check before any change. The fee to buybackFund, the net
+     * burnt; burn request w of kind 0 (from = the caller, creditsTo and fallback zero) recorded and added to the
+     * `burns` source end, its leaf hashStruct(Burn) computed here from the stored record (R3). Never refused for the
+     * relayers' sake (N2). The pause rows come with Task 19. Returns w, the withdrawal id.
+     */
     public long burnForEvm(BigDecimal amount, String evmAddress) {
-        begin(0);
-        throw todo();
+        long now = begin(0);
+        byte[] from = Enc.key(initiator);
+        long a = Ledger.units(amount);
+        long fee = ledger.blocked ? 0 : ledger.bridgeFee;
+        if (a < ledger.minWithdrawal || a <= fee) {
+            throw Err.err("amount", "minimum");
+        }
+        if (a - fee > view.dailyCap) {
+            throw Err.err("cap", "daily cap");
+        }
+        byte[] to = Enc.evm20(evmAddress);
+        if (evmAddress.equals(core.genesis.vault) || evmAddress.equals(USDC_TOKEN)) {
+            throw Err.err("address", "vault");
+        }
+        ledger.burn(from, a, fee);
+        return burn(0, from, to, a - fee, new byte[32], new byte[20], now);
+    }
+
+    /** Records burn request w (burnForEvm; migrate in Task 18) and adds it to the `burns` source end (R3 leaf). */
+    private long burn(int kind, byte[] from, byte[] to, long net, byte[] creditsTo, byte[] fallback, long now) {
+        long w = burns.add(kind, from, to, net, creditsTo, fallback, now);
+        String t = burns.text(w);
+        ends[BURNS].add(Long.toString(w), Cert.hashStruct(Cert.parse("Burn", t.substring(0, t.lastIndexOf('|')), "", bridge())));
+        return w;
     }
 
     public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress) {
@@ -442,6 +475,33 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public String getVaultView() {
         return view.text();
+    }
+
+    /**
+     * Burn request id (spec §5.5.2): its Burn relay fields withdrawalId|kind|from|to|amount|creditsTo|fallback (0x hex,
+     * amount in 10^-6 units), then |time; "" when not among the last 512 (no roots: the archives and replay, C1).
+     */
+    @Getter
+    public String getBurn(long id) {
+        return burns.text(id);
+    }
+
+    /** The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. */
+    @Getter
+    public String getBurnsFrom(long id, int n) {
+        StringBuilder b = new StringBuilder();
+        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < burns.next; k++) {
+            String t = burns.text(k);
+            if (!t.isEmpty()) {
+                b.append(b.length() == 0 ? "" : "\n").append(t);
+            }
+        }
+        return b.toString();
+    }
+
+    @Getter
+    public long getNextWithdrawalId() {
+        return burns.next;
     }
 
     /** id|kind|wallet|amount|price|time|residual of a kept credit record, or "". */
@@ -2212,7 +2272,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * from the holder rules (N1).
      *
      * EXCHANGE, the key of 32 zero bytes, holds the csUSDC in flight to and inside Exchange: no user method accepts
-     * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5).
+     * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5). It is a
+     * system account, not a holder (controller ruling, Task 16): holders() leaves it out, so the holder cap and the
+     * holder count of getState and getBounds count users only.
      *
      * Lever 3 (Task 16) folds into this class, one serialized object: Token's parameters (spec §5.5.1 `params`, §11;
      * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause; `param` decisions
@@ -2279,8 +2341,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             }
         }
 
+        /** The balance entries of users: EXCHANGE, a system account, is not counted (controller ruling, Task 16). */
         int holders() {
-            return bal.length / BAL;
+            return bal.length / BAL - (of(EXCHANGE) < 0 ? 0 : 1);
         }
 
         /** The units of key k, or -1 when it has no entry. */
@@ -2442,6 +2505,17 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             put(t, add(Math.max(0, of(t)), u));
         }
 
+        /**
+         * A burn request's debit (spec §5.5.4): u units from f (`amount` above its balance; f not EXCHANGE), fee of them
+         * to the buybackFund, the rest burnt from the supply; a balance left below 0.01 goes to the dust.
+         */
+        void burn(byte[] f, long u, long fee) {
+            arg(f);
+            put(f, debitable(f, u) - u);
+            fund += fee;
+            supply -= u - fee;
+        }
+
         /** A mint into the buybackFund (a mint order's fee): the supply grows by u. */
         void toFund(long u) {
             supply = add(supply, u);
@@ -2567,6 +2641,53 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             return r == null ? "" : bar(id, Recs.getLong(r, 0), Enc.encode(Recs.slice(r, 8, 32)),
                     Amt.dec(Recs.getLong(r, AMOUNT)), Amt.dec(Recs.getLong(r, 48)), Recs.getLong(r, 56),
                     Amt.dec(Recs.getLong(r, RESIDUAL)));
+        }
+    }
+
+//! module: Burns
+//! requires: Enc Recs
+    /**
+     * Token's burn requests (spec §5.5.1 `burns`, §5.5.4; plan Task 16): id = withdrawal id, from 0 (`next` is
+     * nextWithdrawalId). The last KEPT requests are kept in full in a ring that grows to its bound; there are no bucket
+     * or fold roots (revision 9.6): an older request is kept by the relayers' archives and can always be rebuilt by
+     * replaying Token's calls (C1). Never refused for the relayers' sake (N2, no throttle). Record: kind ‖ from32 ‖ to20
+     * ‖ amount ‖ creditsTo32 ‖ fallback20 ‖ time (REC bytes); a kind-0 request has creditsTo and fallback zero.
+     */
+    static final class Burns implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int KEPT = 512;
+        static final int REC = 121;
+        byte[] ring = Recs.EMPTY;
+        long next;
+
+        /** Records request next (kind, from, to, the net units, creditsTo, fallback, at now) and returns its id. */
+        long add(int kind, byte[] from, byte[] to, long units, byte[] creditsTo, byte[] fallback, long now) {
+            int o = (int) (next % KEPT) * REC;
+            if (o == ring.length) {
+                ring = Arrays.copyOf(ring, o + REC);
+            }
+            ring[o] = (byte) kind;
+            System.arraycopy(from, 0, ring, o + 1, 32);
+            System.arraycopy(to, 0, ring, o + 33, 20);
+            Recs.putLong(ring, o + 53, units);
+            System.arraycopy(creditsTo, 0, ring, o + 61, 32);
+            System.arraycopy(fallback, 0, ring, o + 93, 20);
+            Recs.putLong(ring, o + 113, now);
+            return next++;
+        }
+
+        /**
+         * getBurn: the Burn relay fields after bridge (withdrawalId|kind|from|to|amount|creditsTo|fallback; bytes32 and
+         * address as 0x hex, amount in 10^-6 units) of request id as created (R3), then |time; "" when not kept.
+         */
+        String text(long id) {
+            if (id < Math.max(0, next - KEPT) || id >= next) {
+                return "";
+            }
+            int o = (int) (id % KEPT) * REC;
+            return bar(id, ring[o], Enc.of(Recs.slice(ring, o + 1, 32)), Enc.of(Recs.slice(ring, o + 33, 20)),
+                    Recs.getLong(ring, o + 53), Enc.of(Recs.slice(ring, o + 61, 32)), Enc.of(Recs.slice(ring, o + 93, 20)),
+                    Recs.getLong(ring, o + 113));
         }
     }
 }

@@ -39,7 +39,7 @@ final class DecisionsTest {
         }
 
         @Override
-        public void apply(int kind, String key, String value, long executedAt, long now) {
+        public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
             applied.add(kind + ":" + key + "=" + value + "@" + executedAt + "/" + now);
         }
     }

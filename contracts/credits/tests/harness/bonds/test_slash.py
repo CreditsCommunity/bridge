@@ -131,7 +131,7 @@ def test_released_bond_received(deploy, clock):
     cert = fc(b, a.signer(), 3)
     assert b.c.relay(b.relayer, cert) == "received"                # counted: Custody's record stays as evidence
     assert accounts(b) == "300000.000000|0.000000|0.000000"
-    assert done(b, 3) == "applied"
+    assert done(b, 3) == "received"                                # counted only (Task 13 minor 2)
     assert b.c.channels()["falseClaims:target"][0] == 1
     assert b.refused(cert, "done") == "done: falseId"
 
@@ -215,9 +215,12 @@ def test_slash_stops_every_key_at_once_copy_still_applies(deploy, clock):
     assert b.c.relay(b.relayer, nxt) == "applied"
 
 
-def test_key_bound_only_by_set_not_slashable_framing_slashes_nobody(deploy, clock):
+def test_set_framing_false_claim_slashes_stranger_only_slash_unbound_frames_member_appeal_returns(deploy, clock):
     """A set naming an honest node wallet with a stranger's key: that key is not bound in Bonds, so its FalseClaim
-    is refused `state` and slashes nobody; bound to the stranger's own locked bond it slashes the stranger only."""
+    is refused `state` and slashes nobody; bound to the stranger's own locked bond it slashes the stranger only.
+    slashUnbound, though, slashes the framed member 7 days later: its key in the set is not bound to it (Task 13 minor
+    1, the accepted cost of §5.6.3 for Task 38: it needs T colluders signing the vault's set, and the appeal returns
+    the whole bond unless two thirds uphold)."""
     b, f = linked(deploy, clock)
     x = Relayer("x0")
     framed = certs.Member(x.signer(), f[1].node, f[1].evm)
@@ -230,6 +233,13 @@ def test_key_bound_only_by_set_not_slashable_framing_slashes_nobody(deploy, cloc
     assert b.c.relay(b.relayer, cert) == "applied"
     assert slash_rec(b, 0)["nodeWallet"] == x.b58
     assert b.bond(f[1])["bondCs"] == "100000.000000" and b.bond(f[1])["slashId"] == "-1"
+    clock.advance(days=7)
+    assert b.c.ok(b.relayer, "slashUnbound", cm.S(f[1].b58)) == 1
+    assert (slash_rec(b, 1)["nodeWallet"], slash_rec(b, 1)["signer"]) == (f[1].b58, x.signer())
+    b.c.ok(f[1].node, "appeal", cm.L(1), cm.S("0x" + "ab" * 32))
+    clock.advance(days=60)
+    res = b.c.call(b.relayer, "returnSlash", cm.L(1))
+    assert res["ok"] and emitted(res) == [(cm.b58(f[1].ret), Decimal(100000))]
 
 
 # ---- slashUnbound ----------------------------------------------------------------------------------------
@@ -338,7 +348,7 @@ def test_false_claims_channel_target_acc(deploy, clock):
     by_key = {fc_record(b, c)[0]: c for c in sent + [held]}
     certs.check_channel(b.c, "falseClaims", "target", [fc_record(b, c) for c in sent + [held]],
                         resend=lambda keys: [b.c.relay(b.relayer, by_key[k]) for k in keys])
-    assert done(b, 2) == "applied" and done(b, 50) == "none"
+    assert done(b, 3) == "applied" and done(b, 2) == done(b, 1) == "received" and done(b, 50) == "none"
 
 
 def test_slashes_channel_source_acc(deploy, clock):

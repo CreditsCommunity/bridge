@@ -252,6 +252,9 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcBonds`** (pruned, the deployable `gen/`) | 12 | **81,431** | 31 | **83,465** (83,543 / 83,465) |
 | `CsUsdcBonds` (pruned; security fixes: owner-only binding, inert keys freed) | 12 fix | 81,893 | 31 | 83,927 (84,005 / 83,927) |
 | **`CsUsdcBonds`** (pruned; fix 2: listed keys kept, no lazy emission) | 12 fix 2 | **81,696** | 31 | **83,730** (83,808 / 83,730) |
+| `CsUsdcBonds` (pruned; slashing, lever 3) | 13 | 79,218 | 27 | 81,120 (81,198 / 81,120) |
+| `CsUsdcBonds` (pruned; first compile with every Task 14 rule) | 14 | 90,121 | 27 | 92,023 (92,101 / 92,023) |
+| **`CsUsdcBonds`** (pruned; Bonds complete, lever 3: the reserve decision checks moved out of `Target`) | 14 | **89,120** | 27 | **91,022** (91,100 / 91,022) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -298,6 +301,12 @@ Task 13 (Bonds slashing): with `FalseClaim`, `slashUnbound`, the `Slashed` sourc
 records, one current-life key lookup shared by the genesis lock, the copy marks and the lists): **79,218 B pruned** (27
 classes, 88.0 % of the target), **stream 81,120 B** (80.8 % of the gate); no L6. Projection after Task 14 (≈ 8.5-10.5
 KB of rules left): ≈ 87.7-89.7 KB pruned, stream ≈ 89.6-91.6 KB.
+Task 14 (Bonds complete: `VaultView`, `BondClear`, the appeal and `returnSlash`, the `bond`, `reserve` and `bondRelease`
+decisions, `payReserve`, `releaseExcessBond`, the end of life, the table-stuffing fixes and the settled-slash
+compaction): the first compile measured **90,121 B**, above the target, so lever 3 came first: the reserve decision
+checks moved from the inner `Target` into the outer class (−1,001 B; the inner class paid an outer-instance access for
+every field). **Final: 89,120 B pruned** (27 classes, 99.0 % of the target), **stream 91,022 B** (90.7 % of the gate).
+L6 (owner-authorised) not used; it stays the reserve lever (−0.9 to −2.8 KB) for later Bonds changes.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -423,7 +432,7 @@ Relayer CS bonds (spec §5.6.3-§5.6.5, §5.14 step 6). Modules: `shared/Bind` (
 deposits, keys and wallet tables, the packed slash records and the reserve, the block and the releases; Task 13 merged
 the former `Reserve` and `Life` modules into it and the state matrix `BondGate` into the outer class, lever 3). Wave 1, no
 `SET0_HASH`, forbids `Json`, types `VaultView RelayerStatus Decision FalseClaim BondClear` received and `Slashed`
-emitted, `"bounds": "pending:T14"`. Constants `BOND_INITIAL` 100,000, `MIN_BOND` 50,000 and `BOND_MIN_PAYMENT` 10,000
+emitted, bounds builder `tests/bounds/bonds.py` (Task 14). Constants `BOND_INITIAL` 100,000, `MIN_BOND` 50,000 and `BOND_MIN_PAYMENT` 10,000
 CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant changes them
 (`--const BOND_INITIAL=100`).
 
@@ -451,7 +460,12 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
   locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
-  good. Keys of a bond ever locked or listed stay forever (M1); the wallet record (nonce floor, `statusSeq`) stays. `getState` lists `unbonded` (members without a
+  good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14):** the wallet record goes
+  with the last key of its wallet when no status arrived (`statusSeq` 0) and the wallet was never slashed, so a
+  bind/withdraw loop over fresh node wallets leaves nothing behind; the lost nonce floor is safe, since a later life
+  starts only by the node wallet's own `bindBond`, which sets the floor above its first nonce (an old `Bind` or `Leave`
+  reaches a later life only if the node wallet itself binds again below it, and touches only its own bond). The wallet
+  record is 53 B (`slashed` one byte). `getState` lists `unbonded` (members without a
   locked held bond) and `unboundKeys` (members whose key in the copy is not bound to their current bond's life: a key of an earlier life
   counts as unbound, Task 13). A second genesis is `done`
   before the hook.
@@ -466,13 +480,52 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   emission** (coordinator ruling): an emitted transfer to a contract fails the whole call at the node after the contract
   ran, so a lazy release to a contract `csReturn` would fail other users' calls; a `Rejected` bond stays withdrawable
   by its owner (SPEC-AMEND §5.6.3 item 3, Task 38). A former member needs its leave, the exit from the copy, 30 days
-  after it and after the vault view showing it, and its `BondClear` (Task 14); while blocked, a member at the block
-  needs a `bondRelease`.
+  after it and after the vault view showing it, and its `BondClear`; while blocked, a member at the block needs a
+  `bondRelease` (an early one keeps these rules, the final one releases by time alone).
+- **Vault view and `BondClear`** (Task 14). `relay VaultView` (`T`) holds the latest hour (current or previous hour,
+  newer than the held one, `signerNonce` not above the copy's); every former member whose `exitNonce` it shows gets
+  `removedFromVaultAt` = the arrival. `relay BondClear(nodeWallet, exitNonce, at)` (two thirds, no channel): the bond's
+  own last `exitNonce` (a clear of an earlier exit `state`), out of the copy, `max(exitAt, removedFromVaultAt) + 30
+  days ≤ at ≤ now` (relayers sign the canonical `ceilHour(... + Σ closed pauses)`, §5.4), the view showing it, locked
+  and not slashed, else `state`; once `done`. Never-members, inert bonds, the excess and the final release need none.
+- **Bond table eviction** (table stuffing 1b, owner ruling 2026-12-13, SPEC-AMEND §5.6.3 for Task 38): on a full
+  table `bindBond` evicts the idle bond bound earliest and takes its slot in the same call, emitting its CS to its
+  **node wallet** (never to `csReturn`, which may be a contract). Idle: never listed in an applied copy and not slashed,
+  and (i) inert and bound at least 7 days ago, or (ii) locked and already withdrawable by its owner as an
+  applicant's (7 days after `Rejected` or `Cancelled`, 180 days after the lock). Current and past members (listed) and
+  slashed bonds are never evicted; with no idle bond `limit`, nothing changed.
+- **Appeal and reserve** (Task 14; spec 9.8 §5.6.4, Decision 24). `appeal(slashId, evidenceHash)` by the slashed node
+  wallet within 30 days, once; `returnSlash(slashId)` (anyone) from `appealAt + 60 days` pays all that is left, the
+  prover share included, to the bond's `csReturn`, unless an `uphold` (`reserve`, key the `slashId`, two thirds, at
+  once, only for a slash under appeal before its 60 days) applied. `reserve` decisions (two thirds, 7 days; key a
+  slashed node wallet, its latest slash, or `pool`): `return` (what is left less the unpaid prover share, to the
+  bond's `csReturn` at payment time), `prover` (the unpaid 10 %, not while under appeal),
+  `reimburse|0x<keccak of list>|<list>` (`wallet:CS` sorted by key, 1-16 entries of at least 0.001 CS, Σ at most the
+  total less the unpaid shares, `cap`); at most 4 lists paid or pending (`limit`). `payReserve(proposalId, index)`
+  re-checks each entry at payment time: a reimbursement is capped at the **free reserve** (what is left of every slash
+  not under appeal, less its unpaid share) and spends the slashes oldest first, never below an unpaid share. A slash
+  is **settled** when nothing is left: its bond record is then compacted (the wallet may bond again) and its record
+  may be evicted; an unsettled slash keeps its bond record, so at most 64 are unsettled and the 257th slash always
+  evicts the oldest settled record. `bond` (two thirds, at once, key `""`, CS with 6 decimals, ≥ `MIN_BOND` `cap`): a
+  decrease sets `excessReleaseAt` 30 days on for every held bond above it; `releaseExcessBond` (anyone) then pays the
+  excess to `csReturn`.
+- **End of life** (§5.6.5, Q2-B). `block` at once records `blockedAt` and the members at the block (packed, 64);
+  `payable bond` and `bindBond` close; a member at the block is held on `withdrawBond` and `releaseExcessBond` until a
+  `bondRelease` (majority, 7 days; refused `state` at arrival and skipped at application when Bonds' hard checks fail):
+  a node wallet (a member at the block, 365 days after it, out of the copy, the view showing it and 30 days, its bond
+  held) or `final` (730 days, or a view of an hour after the block with `userUsdc` 0). `getRelease(key)`:
+  `blocked|blockedAt|atBlock|released`.
+- **Decision subjects over the bridge's life** (Task 7 carry): 256 `(kind, key)` subjects, never evicted (the 257th
+  `limit`). Bonds' families: `bond` 1, `block` 1, `bondRelease` at most 65 (the members at the block and `final`),
+  `reserve` up to two per slash (the node wallet, the `slashId` of an `uphold`) plus `pool`. So the table can reach 256
+  only after about 94 slashes with reserve decisions (each a forfeited bond of 100,000 CS); `bondRelease` alone cannot.
+  Reported to the controller (the alternative, a global decision `seq` in Gov, is Task 32's).
 - **Copy and decisions.** `SignerSet` is applied as the vault does, with no exclusion (M7); the slashed mask (wallets
   Bonds slashed, Task 13) is computed from the current copy at each count, for the other types only. Bonds tracks
   each bond's membership (exitNonce, exitAt, the key the copy lists and since when). `Decision` goes through
   `Decisions` with `decisions.bonds` counted by a `SeqWin` over `proposalId`: the block applies at once;
-  `bond`, `reserve` and `bondRelease` throw `state: todo` until Task 14, `param` `state`.
+  `bond`, `reserve` and `bondRelease` as below, `param` `state`. A decision applied below the `proposalId` window is
+  not counted and answers `late` in `getCertDone` (the last 16 such ids are kept).
 - **Slashing** (Task 13; spec 9.8 §5.6.4, §5.6.3 item 2). `FalseClaim` (majority): `falseId` ≥ 2,048 `cap`; an id
   in the 2,048-bit done-set (`falseIds`, 32 `long`s, no watermark or window) `done`; a key never bound `state:
   unbound`, the key's wallet bond inert `state: inert`, neither recorded (review M-1, N-3: a refused id holds back
@@ -484,16 +537,18 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   `slashId`, `hashStruct(Slashed)` with bridge = Registry's key). `slashUnbound(nodeWallet)` (anyone, the caller the
   prover): a locked held bond of a member whose key in the copy is not bound to its current life, 7 days after the set
   that made it current applied (or after the bond was bound, if later) (`time` before; `state` when bound, not a
-  member or inert; `limit` while the 2,048 keys are full, P1). Slash records: the last 256, packed (153 B: node,
-  signer, time, prover, reserveCs, left, falseId or -1, appeal time and evidence, flags self-proof/paid/upheld);
+  member or inert; `limit` while the 2,048 keys are full, P1). Slash records: 256, packed (161 B: slashId, node,
+  signer, time, prover, reserveCs, left, falseId or -1, appeal time and evidence, flags self-proof/paid/upheld/returned);
   `getSlash` shows the `Slashed` fields then `reserveLeft|proverShare|proverPaid|falseId|appealAt|evidenceHash|upheld`.
-  `getCertDone("FalseClaim", id)`: `applied` once received (slashed or counted), else `none`.
+  `getCertDone("FalseClaim", id)`: `applied` when it slashed, `received` when only counted (Task 14, a second
+  2,048-bit set), else `none`.
 - **Executor finding.** The executor defines a contract's classes in name order: an anonymous `CsUsdcBonds$1`
   implementing `Genesis$Bonds` fails the deploy (`ClassNotFoundException: CsUsdcBonds$Genesis$Bonds`, official 1518),
   so the inner `Target` (sorted after it) is the genesis hook too.
-- Getters (text): `getBond`, `getBondDeposit`, `getKey`, `getSlash`, `getReserve` and the common ones. Worst-case state
-  (`unit/bonds/StateBudgetTest`): 393,342 B against 400 KB (keys 147 KB, wallets 115 KB, decisions 47 KB, slash
-  records 39 KB, bonds 28 KB; Task 13: 256 packed slash records and the 256-B done-set).
+- Getters (text): `getBond`, `getBondDeposit`, `getKey`, `getSlash`, `getReserve` (`total|unpaidProverShares|payouts`),
+  `getVaultView`, `getRelease` and the common ones. Worst-case state (`unit/bonds/StateBudgetTest`): 397,016 B against
+  400 KB (keys 147 KB, wallets 109 KB, decisions 47 KB, slash records 41 KB, bonds 28 KB, payout lists 3 KB, releases
+  and the members at the block 4 KB; Task 14 shrank the wallet record by 3 B).
 
 ## Bounds (performance at the maximum state, Task 8)
 
@@ -560,7 +615,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12) |
+| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

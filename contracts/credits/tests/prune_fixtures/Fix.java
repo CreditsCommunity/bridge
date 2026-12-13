@@ -57,7 +57,7 @@
             return n / 2 + 1;
         }
 
-        public void apply(int kind, String key, String value, long executedAt, long now) {
+        public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
         }
 
         int unusedHelper() {

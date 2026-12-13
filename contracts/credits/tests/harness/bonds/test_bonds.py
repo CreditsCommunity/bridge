@@ -159,9 +159,11 @@ def test_keys_per_bond_record_16_new_life_resets(deploy, clock):
     b.c.fails(a.node, "bindUpdate", *b.update_args(a, 16, 16), prefix="limit")
     withdraws(b, a)                                               # before the genesis: at any time
     b.pay(a)
-    b.c.fails(a.node, "bindBond", *b.bind_args(a, 16, 15), prefix="state")   # below the nonces seen
-    b.bind(a, 16, 16)
-    assert b.c.get("getKey", cm.S(a.signer(16))).endswith("|1")  # life 1
+    # table stuffing 1a (Task 14): the inert life's keys went and its wallet record with them, nonce floor included;
+    # a new life starts at the node wallet's own bindBond, at life 0
+    assert b.c.get("getBounds").split("|")[3] == "0/2048"
+    b.bind(a, 16, 15)
+    assert b.c.get("getKey", cm.S(a.signer(16))).endswith("|0")
     b.update(a, 17, 17)
     assert b.c.get("getKey", cm.S(a.signer(3))) == ""              # life 0 was inert: its keys were freed
 
@@ -364,9 +366,9 @@ def test_types_cover_received_and_emitted(deploy, clock):
     burn = s.cert("Burn", [0, 0, cm.key("x"), "0x" + "11" * 20, 1, bytes(32), "0x" + "22" * 20])
     assert b.refused(burn, "state") == "state: certificate type not accepted"
     view = s.cert("VaultView", [clock.now // 3_600_000, 0, 0, 0, 0, 0, False, 0])
-    assert b.refused(view, "state") == "state: todo"
+    assert b.c.relay(b.relayer, view) == "applied"
     clear = s.cert("BondClear", [f[0].node, 1, clock.now])
-    assert b.refused(clear, "state") == "state: todo"
+    assert b.refused(clear, "state") == "state: BondClear"
     flag = s.cert("RelayerFlag", [1, 1, f[0].node, 16, True, clock.now])
     assert b.refused(flag, "state") == "state: certificate type not accepted"
 

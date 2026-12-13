@@ -3,7 +3,9 @@
  * members, 64 bond records with every field set, 2,048 signer keys, 2,048 wallet records (statusSeq, nonce floor,
  * lives, slashed), 64 deposits, the decision table (256 subjects of 80 characters, 16 pending of 1,200), five
  * channel ends with the statuses and decisions SeqWins, two snapshots; Task 13: 256 packed slash records and the
- * 2,048-bit falseIds done-set (256 B). Task 14 adds the payout lists and the releases.
+ * 2,048-bit falseIds done-set (256 B). Task 14: the second done-set (falseSlashed), the late ring, 4 payout lists of 16
+ * entries, 64 releases + final, the 64 members at the block, the held vault view, boundAt; the wallet record is 53 B
+ * (slashed in one byte).
  */
 final class StateBudgetTest {
 
@@ -43,7 +45,8 @@ final class StateBudgetTest {
             b.status = 7;
             b.statusAt = b.lockedAt = b.leftAt = b.exitAt = b.removedAt = b.excessAt = b.setKeyAt = Long.MAX_VALUE;
             b.exitNonce = b.clearedExit = b.slashId = b.bindNonce = b.keyNonce = b.retNonce = Long.MAX_VALUE;
-            b.locked = b.member = b.everMember = true;
+            b.locked = b.member = b.everMember = b.listed = true;
+            b.boundAt = Long.MAX_VALUE;
             b.setKey = String.format("0x%040x", 5000 + i);
             b.keys = 16;
         }
@@ -73,6 +76,22 @@ final class StateBudgetTest {
         s.slashes = sl;
         s.total = s.nextId = Long.MAX_VALUE;
         java.util.Arrays.fill(x.falseIds, -1L);
+        java.util.Arrays.fill(x.falseSlashed, -1L);
+        java.util.Arrays.fill(x.late, Long.MAX_VALUE);
+        x.lateAt = Integer.MAX_VALUE;
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_LISTS; i++) {
+            byte[] l = new byte[CsUsdcBonds.Bonds.HEAD + CsUsdcBonds.Bonds.MAX_ENTRIES * CsUsdcBonds.Bonds.PAY];
+            java.util.Arrays.fill(l, (byte) 0x7f);
+            s.payouts.put(Long.MAX_VALUE - i, l);
+        }
+        s.blocked = s.released = true;
+        s.blockedAt = Long.MAX_VALUE;
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_RELEASES; i++) {
+            s.release(Keys.key(6, i));
+            s.atBlock = CsUsdcBonds.Bonds.add(s.atBlock, Keys.key(7, i));
+        }
+        x.view.hour = x.view.userUsdc = x.view.nextDepositId = x.view.cap = x.view.dailyCap = Long.MAX_VALUE;
+        x.view.signerNonce = x.view.blockedDepositId = x.view.at = Long.MAX_VALUE;
         x.statusWin.first(Long.MAX_VALUE - 1);
         x.decisionWin.first(Long.MAX_VALUE - 1);
         long[] v = new long[5];
@@ -92,7 +111,13 @@ final class StateBudgetTest {
         BudgetSupport.part("wallets: statusSeq, nonce floor (2,048)", x.bonds.wallets);
         BudgetSupport.part("deposits (64)", x.bonds.deps);
         BudgetSupport.part("slash records (256, packed)", x.bonds.slashes);
-        BudgetSupport.part("falseIds done-set (2,048 bits)", x.falseIds);
+        BudgetSupport.part("falseIds done-sets (2 x 2,048 bits), late ring", new Object[] {x.falseIds, x.falseSlashed,
+            x.late});
+        BudgetSupport.part("payout lists (4 x 16)", x.bonds.payouts);
+        BudgetSupport.part("releases (64 + final), members at the block (64)", new Object[] {x.bonds.releases,
+            x.bonds.atBlock});
+        BudgetSupport.part("vault view", x.view);
+        Check.isTrue(BudgetSupport.serializedSize(x.decisions) <= 50 * 1024, "decision table within 50 KB");
         BudgetSupport.part("decisions (256 subjects, 16 pending)", x.decisions);
         BudgetSupport.part("channel ends (5), SeqWins (2), snapshots", new Object[] {x.ends, x.statusWin, x.decisionWin,
             x.snap});
@@ -114,5 +139,7 @@ final class StateBudgetTest {
         Check.eq(-1, t.risk(4, "", ""));
         Check.eq(5, t.threshold(8, "", 7));
         Check.eq(4, t.threshold(9, "", 7));
+        Check.eq(5, t.threshold(12, "pool", 7));
+        Check.eq(4, t.threshold(14, "final", 7));
     }
 }

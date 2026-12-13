@@ -25,7 +25,7 @@ final class BondsTest {
     /** A bond for wallet (2, i) with key signer(i), bound at now. */
     static CsUsdcBonds.Bond bound(CsUsdcBonds.Bonds s, int i, long now) {
         s.pay(Keys.key(2, i), AMOUNT, now);
-        return s.bind(Keys.key(2, i), String.format("0x%040x", i + 1000), signer(i), Keys.key(9, i), 0, now);
+        return s.bind(Keys.key(2, i), String.format("0x%040x", i + 1000), signer(i), Keys.key(9, i), 0, now, null);
     }
 
     static void testPaymentRules() {
@@ -108,7 +108,7 @@ final class BondsTest {
         CsUsdcBonds.Members m = CsUsdcBonds.Members.parse(members(0, 1, 2));
         Check.eq(0L, s.excluded(m));
         int w = s.wallet(Keys.key(2, 1), false);
-        CsUsdcBonds.Recs.putInt(s.wallets, w * CsUsdcBonds.Bonds.WAL + 52, 1);
+        s.wallets[w * CsUsdcBonds.Bonds.WAL + 52] = 1;
         Check.isTrue(s.slashed(Keys.key(2, 1)), "slashed");
         Check.eq(0b010L, s.excluded(m));
         Check.eq(0b001L, s.excluded(CsUsdcBonds.Members.parse(members(1, 3))));   // rebuilt on the new copy
@@ -139,7 +139,7 @@ final class BondsTest {
         s.bonds.remove(CsUsdcBonds.Enc.of(Keys.key(2, 0)));               // released, keys kept (ever locked)
         Check.isTrue(s.current(signer(0)) == null, "no bond");
         s.pay(Keys.key(2, 0), AMOUNT, T0);
-        CsUsdcBonds.Bond b1 = s.bind(Keys.key(2, 0), String.format("0x%040x", 1000), signer(50), Keys.key(9, 0), 1, T0);
+        CsUsdcBonds.Bond b1 = s.bind(Keys.key(2, 0), String.format("0x%040x", 1000), signer(50), Keys.key(9, 0), 1, T0, null);
         Check.eq(1, b1.life);
         Check.isTrue(s.current(signer(0)) == null, "a life-0 key never reaches life 1");
         Check.isTrue(s.current(signer(50)) == b1, "life 1");
@@ -149,5 +149,59 @@ final class BondsTest {
         Check.throwsPrefix("bond", () -> s.lockSet0(old, 3L, T0));
         CsUsdcBonds.Members cur = CsUsdcBonds.Members.parse(members(1) + "," + members(0).replace(signer(0), signer(50)));
         Check.eq("", s.unbonded(cur, true));
+    }
+
+    /**
+     * Table stuffing 1b (owner ruling 2026-12-13): on a full table bindBond evicts the idle bond bound earliest, never
+     * a listed (member or past member) or slashed one; (i) inert for 7 days; (ii) locked, withdrawable as an
+     * applicant's (7 days after Rejected or Cancelled, 180 days after the lock). An evicted inert bond frees its keys.
+     */
+    static void testIdleEviction() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond[] b = new CsUsdcBonds.Bond[64];
+        for (int i = 0; i < 64; i++) {
+            b[i] = bound(s, i, T0 + i);
+            b[i].listed = true;
+        }
+        Check.eq(null, s.idle(T0 + 1000 * DAY));
+        b[10].listed = false;                                       // inert, bound at T0 + 10
+        Check.eq(null, s.idle(T0 + 10 + 7 * DAY - 1));
+        Check.isTrue(s.idle(T0 + 10 + 7 * DAY) == b[10], "inert for 7 days");
+        b[20].listed = false;
+        b[20].locked = true;                                        // locked, Rejected at T0 + 5 days
+        b[20].lockedAt = T0;
+        b[20].status = CsUsdcBonds.RS_REJECTED;
+        b[20].statusAt = T0 + 5 * DAY;
+        b[30].listed = false;
+        b[30].locked = true;
+        b[30].lockedAt = T0;
+        b[30].status = 1;
+        b[40].listed = false;
+        b[40].slashId = 3;                                           // slashed: never
+        b[40].locked = true;
+        b[40].lockedAt = T0;
+        b[40].status = CsUsdcBonds.RS_CANCELLED;
+        Check.isTrue(s.idle(T0 + 12 * DAY - 1) == b[10], "the Rejected one waits 7 days");
+        b[10].listed = true;
+        Check.eq(null, s.idle(T0 + 12 * DAY - 1));
+        Check.isTrue(s.idle(T0 + 12 * DAY) == b[20], "7 days after Rejected");
+        b[20].listed = true;
+        Check.eq(null, s.idle(T0 + 180 * DAY - 1));
+        Check.isTrue(s.idle(T0 + 180 * DAY) == b[30], "180 days after the lock");
+        b[30].listed = true;
+        b[10].listed = false;
+        CsUsdcBonds.Bond ev = s.idle(T0 + 180 * DAY);
+        Check.isTrue(ev == b[10], "the earliest bound first");
+        byte[] node = Keys.key(1, 99);
+        s.pay(node, AMOUNT, T0);
+        Check.throwsPrefix("limit", () -> s.bind(node, String.format("0x%040x", 9999), signer(999), Keys.key(9, 99), 0, T0,
+                null));
+        int keys = s.keys.length;
+        s.bind(node, String.format("0x%040x", 9999), signer(999), Keys.key(9, 99), 0, T0 + 180 * DAY, ev);
+        Check.eq(64, s.bonds.size());
+        Check.isTrue(s.bond(Keys.key(2, 10)) == null, "evicted");
+        Check.eq("", s.keyText(signer(10)));                         // its keys freed, the new one bound
+        Check.eq(keys, s.keys.length);
+        Check.eq(-1, s.wallet(Keys.key(2, 10), false));              // and its wallet record
     }
 }

@@ -21,7 +21,10 @@ CHAIN = 137
 AMOUNT = "100000"
 T0 = cm.DEFAULT_TIME_MS - cm.DEFAULT_TIME_MS % 3_600_000
 DAY = 86_400_000
+HOUR = 3_600_000
 RS_APPLIED, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_EXITED, RS_SLASHED, RS_REJECTED, RS_CANCELLED = range(8)
+K_PARAM, K_BOND, K_BLOCK, K_RESERVE, K_BOND_RELEASE = 1, 8, 9, 12, 14
+PROVER = cm.key("b-prover")
 
 
 def sig(account, digest):
@@ -63,7 +66,7 @@ class Relayer:
 def emitted(r):
     """The call's emitted transfers as [(target base58, Decimal CS)]."""
     return [(cm.b58(t) if isinstance(t, (bytes, bytearray)) else t, Decimal(i) + Decimal(f) / Decimal(10 ** 18))
-            for _, t, i, f in r["emitted"]]
+            for _, t, i, f in r.get("emitted") or []]
 
 
 @dataclasses.dataclass
@@ -154,8 +157,80 @@ class Env:
         return self.c.fails(self.relayer, "relay", cm.S(cert.type), cm.S(cert.fields), cm.S(cert.payload),
                             cm.S(cert.sigs), prefix=prefix)
 
-    def false_claim(self, signer, fid=0):
-        return self.signer.cert("FalseClaim", [fid, signer, 0, b"\x11" * 32, cm.key("b-prover"), self.clock.now])
+    def false_claim(self, signer, fid=0, prover=PROVER, signers=None):
+        return self.signer.cert("FalseClaim", [fid, signer, 3, b"\x11" * 32, prover, self.clock.now], signers=signers)
+
+    def slash(self, r, fid, key=0, prover=PROVER):
+        """A FalseClaim of r's key `key` by prover, signed by the whole copy: answers applied or received."""
+        return self.c.relay(self.relayer, self.false_claim(r.signer(key), fid, prover))
+
+    # ---- Task 14: decisions, vault views, BondClear, leaves ----
+    def decision_cert(self, pid, kind, key, value, seq=1, signers=None, executed_at=None):
+        """Decision pid of kind with payload key|value (keyHash, valueHash: keccak of each text)."""
+        at = self.clock.now if executed_at is None else executed_at
+        return self.signer.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value), at],
+                                f"{key}|{value}", signers=signers)
+
+    def decide(self, *a, **k):
+        return self.c.relay(self.relayer, self.decision_cert(*a, **k))
+
+    def view_cert(self, signer_nonce, user_usdc=1, hour=None, signers=None):
+        h = self.clock.now // HOUR if hour is None else hour
+        return self.signer.cert("VaultView", [h, user_usdc, 0, 0, 0, signer_nonce, False, 0], signers=signers)
+
+    def view(self, *a, **k):
+        return self.c.relay(self.relayer, self.view_cert(*a, **k))
+
+    def clear_cert(self, r, exit_nonce, at, signers=None):
+        return self.signer.cert("BondClear", [r.node, exit_nonce, at], signers=signers)
+
+    def clear(self, r, exit_nonce=None, at=None, signers=None):
+        """BondClear of r for its exitNonce at the canonical at (§5.4), unless given."""
+        bond = self.bond(r)
+        en = int(bond["exitNonce"]) if exit_nonce is None else exit_nonce
+        return self.c.relay(self.relayer, self.clear_cert(r, en, canonical_at(bond) if at is None else at, signers))
+
+    def leave(self, r, nonce=1):
+        return self.c.ok(self.relayer, "leaveBond", cm.S(r.b58), cm.L(nonce), cm.S(r.leave_sig(nonce)))
+
+    def exit(self, f, out, nonce=None):
+        """A SignerSet without the relayers `out` (the copy is f less out; the signer follows), their Leave, then a
+        vault view of the new nonce an hour later. Returns the remaining relayers."""
+        rest = [r for r in f if r not in out]
+        n = self.state()["nonce"] + 1 if nonce is None else nonce
+        self.signer_set(n, [r.member() for r in rest], [r.keys[0] for r in rest])
+        for r in out:
+            if self.bond(r) and self.bond(r)["locked"] == "1":
+                self.leave(r, int(self.bond(r)["bindNonce"]) + 1)
+        self.clock.advance(hours=1)
+        assert self.view(n) == "applied"
+        return rest
+
+    def slash_rec(self, sid):
+        names = ("slashId nodeWallet signer slashedAt prover reserveCs reserveLeft proverShare proverPaid falseId "
+                 "appealAt evidenceHash upheld").split()
+        t = self.c.get("getSlash", cm.L(sid))
+        return dict(zip(names, t.split("|"))) if t else {}
+
+    def accounts(self):
+        return self.c.get("getAccounts")
+
+    def bounds(self):
+        return self.c.get("getBounds").split("|")
+
+
+def canonical_at(bond):
+    """BondClear's canonical at (§5.4, no pause): ceilHour(max(exitAt, removedFromVaultAt) + 30 days)."""
+    t = max(int(bond["exitAt"]), int(bond["removedAt"])) + 30 * DAY
+    return -(-t // HOUR) * HOUR
+
+
+def linked(deploy, clock, n=3, signers=None):
+    """A Bonds with the genesis of n founders (every one signs unless signers): (Env, founders)."""
+    b = Env(deploy, clock)
+    f = b.founders(n)
+    b.genesis(f, signers=signers)
+    return b, f
 
 
 def consts():

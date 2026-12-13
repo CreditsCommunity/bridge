@@ -46,8 +46,10 @@
             /** The signers needed among n members (the kind's majority or ceil(2N/3)). */
             int threshold(int kind, String key, int n);
 
-            /** Applies the decision (re-checking the target's hard caps; a failed check skips it, never throws). */
-            void apply(int kind, String key, String value, long executedAt, long now);
+            /**
+             * Applies decision proposalId (re-checking the target's hard caps; a failed check skips it, never throws).
+             */
+            void apply(int kind, String key, String value, long proposalId, long executedAt, long now);
         }
 
         /** A decision waiting for its time or for the unpause. */
@@ -128,7 +130,7 @@
                 pending.remove(i);
             }
             if (now0) {
-                t.apply(kind, key, value, executedAt, now);
+                t.apply(kind, key, value, d.u64(0), executedAt, now);
                 return "applied";
             }
             Pending p = new Pending();
@@ -160,7 +162,7 @@
                     break;
                 }
                 pending.remove(i);
-                t.apply(p.kind, p.key, p.value, p.executedAt, now);
+                t.apply(p.kind, p.key, p.value, p.proposalId, p.executedAt, now);
                 done++;
             }
             return done;

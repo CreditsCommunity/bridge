@@ -15,25 +15,25 @@ final class KeysTest {
         CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
         byte[] node = Keys.key(2, 0);
         String evm = String.format("0x%040x", 1000);
-        Check.throwsPrefix("bond", () -> s.bind(node, evm, key(0), Keys.key(9, 0), 0, T0));     // no deposit
+        Check.throwsPrefix("bond", () -> s.bind(node, evm, key(0), Keys.key(9, 0), 0, T0, null));     // no deposit
         s.pay(node, AMOUNT / 2, T0);
-        Check.throwsPrefix("bond", () -> s.bind(node, evm, key(0), Keys.key(9, 0), 0, T0));     // not exact
+        Check.throwsPrefix("bond", () -> s.bind(node, evm, key(0), Keys.key(9, 0), 0, T0, null));     // not exact
         s.pay(node, AMOUNT / 2, T0);
-        CsUsdcBonds.Bond b = s.bind(node, evm, key(0), Keys.key(9, 0), 3, T0);
+        CsUsdcBonds.Bond b = s.bind(node, evm, key(0), Keys.key(9, 0), 3, T0, null);
         Check.eq(AMOUNT, b.cs);
         Check.eq(-1L, s.deposit(node));                                    // the deposit became bondCs
         Check.eq(Keys.wallet(2, 0) + "|" + T0 + "|0|0", s.keyText(key(0)));
         Check.eq(4L, s.nextNonce(node));
         Check.isTrue(s.text(node).startsWith(Keys.wallet(2, 0) + "|" + evm + "|" + Keys.wallet(9, 0) + "|3|100000.000000|-1|0|0|-1|"),
                 s.text(node));
-        Check.throwsPrefix("state", () -> s.bind(node, evm, key(1), Keys.key(9, 0), 9, T0));    // already bound
+        Check.throwsPrefix("state", () -> s.bind(node, evm, key(1), Keys.key(9, 0), 9, T0, null));    // already bound
         // another wallet cannot take a bound key (M1), nor bind below its own nonce floor
         byte[] other = Keys.key(2, 1);
         s.pay(other, AMOUNT, T0);
-        Check.throwsPrefix("state", () -> s.bind(other, evm, key(0), Keys.key(9, 1), 0, T0));
+        Check.throwsPrefix("state", () -> s.bind(other, evm, key(0), Keys.key(9, 1), 0, T0, null));
         s.seen(other, 7);
-        Check.throwsPrefix("state", () -> s.bind(other, evm, key(5), Keys.key(9, 1), 7, T0));
-        s.bind(other, evm, key(5), Keys.key(9, 1), 8, T0);
+        Check.throwsPrefix("state", () -> s.bind(other, evm, key(5), Keys.key(9, 1), 7, T0, null));
+        s.bind(other, evm, key(5), Keys.key(9, 1), 8, T0, null);
     }
 
     /** Binds in any order (H1, N5): an older Bind binds its key without making it current; csReturn by nonce only. */
@@ -69,7 +69,7 @@ final class KeysTest {
         Check.throwsPrefix("limit", () -> s.update(b, key(99), Keys.key(9, 0), 99, T0, true));
         s.bonds.remove(CsUsdcBonds.Enc.of(b.node));                       // withdrawn: the record is compacted
         s.pay(b.node, AMOUNT, T0);
-        CsUsdcBonds.Bond n = s.bind(b.node, b.evm, key(20), Keys.key(9, 0), 20, T0);
+        CsUsdcBonds.Bond n = s.bind(b.node, b.evm, key(20), Keys.key(9, 0), 20, T0, null);
         Check.eq(1, n.life);
         Check.eq(1, n.keys);
         Check.isTrue(s.keyText(key(20)).endsWith("|1"), "life index 1");
@@ -114,7 +114,7 @@ final class KeysTest {
         s.wallets = filled(CsUsdcBonds.Bonds.MAX_WALLETS, CsUsdcBonds.Bonds.WAL, 32);
         byte[] w0 = s.wallets.clone();
         byte[] k0 = s.keys.clone();
-        Check.throwsPrefix("limit", () -> s.bind(node, String.format("0x%040x", 1000), BondsTest.signer(0), Keys.key(9, 0), 0, T0));
+        Check.throwsPrefix("limit", () -> s.bind(node, String.format("0x%040x", 1000), BondsTest.signer(0), Keys.key(9, 0), 0, T0, null));
         Check.isTrue(java.util.Arrays.equals(w0, s.wallets), "wallets unchanged");
         Check.isTrue(java.util.Arrays.equals(k0, s.keys), "keys unchanged");
         Check.eq(0, s.bonds.size());
@@ -124,7 +124,7 @@ final class KeysTest {
         t.pay(node, AMOUNT, T0);
         t.keys = filled(CsUsdcBonds.Bonds.MAX_KEYS, CsUsdcBonds.Bonds.KEY, 20);
         byte[] kk = t.keys.clone();
-        Check.throwsPrefix("limit", () -> t.bind(node, String.format("0x%040x", 1000), BondsTest.signer(0), Keys.key(9, 0), 0, T0));
+        Check.throwsPrefix("limit", () -> t.bind(node, String.format("0x%040x", 1000), BondsTest.signer(0), Keys.key(9, 0), 0, T0, null));
         Check.eq(0, t.wallets.length);
         Check.isTrue(java.util.Arrays.equals(kk, t.keys), "keys unchanged");
         Check.eq(0, t.bonds.size());
@@ -136,7 +136,7 @@ final class KeysTest {
         u.keys = filled(CsUsdcBonds.Bonds.MAX_KEYS, CsUsdcBonds.Bonds.KEY, 20);
         u.pay(b.node, AMOUNT, T0);
         byte[] w1 = u.wallets.clone();
-        Check.throwsPrefix("limit", () -> u.bind(b.node, b.evm, BondsTest.signer(5), Keys.key(9, 0), 5, T0));
+        Check.throwsPrefix("limit", () -> u.bind(b.node, b.evm, BondsTest.signer(5), Keys.key(9, 0), 5, T0, null));
         Check.isTrue(java.util.Arrays.equals(w1, u.wallets), "life and nonce floor unchanged");
     }
 
@@ -163,41 +163,58 @@ final class KeysTest {
     }
 
     /**
-     * Security review of Task 12: deposit, bind 16 keys, withdraw while inert, 200 times: the key and wallet tables do
-     * not grow. A bond that was ever locked keeps its keys after its withdrawal; the wallet record (nonce floor, statusSeq) stays.
+     * Security review of Task 12 and table stuffing 1a (Task 14): deposit, bind 16 keys, withdraw while inert, 200
+     * times: neither the key table nor the wallet table grows (the record goes with the last key: every life inert and
+     * never listed, no status). A bond that was ever locked keeps its keys after its withdrawal, and its wallet keeps
+     * its record; a wallet with a status keeps its record, its statusSeq (N7) and its nonce floor (M5).
      */
     static void testInertWithdrawFreesKeys() {
         CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
         CsUsdcBonds.Bond kept = BondsTest.bound(s, 1, T0);
         kept.locked = true;
-        s.bonds.remove(CsUsdcBonds.Enc.of(kept.node));              // a locked bond withdrawn: withdrawBond frees nothing
+        s.drop(kept);                                               // a locked bond withdrawn: nothing freed
         int keys0 = s.keys.length;
         int wallets0 = s.wallets.length;
+        Check.eq(CsUsdcBonds.Bonds.WAL, wallets0);
         byte[] node = Keys.key(2, 0);
         long nonce = 0;
         for (int round = 0; round < 200; round++) {
             s.pay(node, AMOUNT, T0);
             CsUsdcBonds.Bond b = s.bind(node, String.format("0x%040x", 1000), key(1000 + round * 16), Keys.key(9, 0),
-                    nonce++, T0);
+                    nonce++, T0, null);
             for (int k = 1; k < CsUsdcBonds.Bonds.MAX_KEYS_PER_BOND; k++) {
                 s.update(b, key(1000 + round * 16 + k), Keys.key(9, 0), nonce++, T0, true);
             }
             Check.eq(keys0 + 16 * CsUsdcBonds.Bonds.KEY, s.keys.length);
-            s.bonds.remove(CsUsdcBonds.Enc.of(node));
-            s.free(b);
+            Check.eq(wallets0 + CsUsdcBonds.Bonds.WAL, s.wallets.length);
+            s.drop(b);
             Check.eq(keys0, s.keys.length);
-            Check.eq(wallets0 + CsUsdcBonds.Bonds.WAL, s.wallets.length);   // one record for the wallet, kept
+            Check.eq(wallets0, s.wallets.length);                  // the record went with the last key
+            Check.eq(0L, s.nextNonce(node));
         }
         Check.eq(Keys.wallet(2, 1) + "|" + T0 + "|0|0", s.keyText(BondsTest.signer(1)));
         s.pay(node, AMOUNT, T0);
-        Check.throwsPrefix("state", () -> s.bind(node, String.format("0x%040x", 1000), key(1), Keys.key(9, 0), 0, T0));
-        CsUsdcBonds.Bond b = s.bind(node, String.format("0x%040x", 1000), key(1), Keys.key(9, 0), nonce, T0);
+        CsUsdcBonds.Bond b = s.bind(node, String.format("0x%040x", 1000), key(1), Keys.key(9, 0), nonce, T0, null);
+        Check.eq(0, b.life);                                       // lives start again: no key of an old life is left
         s.setStatusSeq(node, 9);
-        s.bonds.remove(CsUsdcBonds.Enc.of(node));
-        s.free(b);
+        s.drop(b);
         Check.eq(keys0, s.keys.length);
-        Check.eq(9L, s.statusSeq(node));                     // N7 and the nonce floor (M5) survive the free
+        Check.eq(9L, s.statusSeq(node));                           // N7 and the nonce floor (M5) survive the free
         Check.eq(nonce + 1, s.nextNonce(node));
+        Check.eq(wallets0 + CsUsdcBonds.Bonds.WAL, s.wallets.length);
+        // a wallet whose earlier life is listed keeps its record when a later inert life is freed
+        byte[] n2 = Keys.key(2, 5);
+        s.pay(n2, AMOUNT, T0);
+        CsUsdcBonds.Bond l0 = s.bind(n2, String.format("0x%040x", 1005), key(1500), Keys.key(9, 5), 0, T0, null);
+        l0.listed = true;
+        s.drop(l0);
+        s.pay(n2, AMOUNT, T0);
+        CsUsdcBonds.Bond l1 = s.bind(n2, String.format("0x%040x", 1005), key(1501), Keys.key(9, 5), 1, T0, null);
+        Check.eq(1, l1.life);
+        s.drop(l1);
+        Check.eq(2L, s.nextNonce(n2));
+        Check.isTrue(s.keyText(key(1500)).endsWith("|0"), "the listed life's key stays");
+        Check.eq("", s.keyText(key(1501)));
     }
 
     /** A bond is listed when its node wallet or any key of its life is in an applied copy (coordinator ruling). */

@@ -258,6 +258,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcBonds`** (pruned; fix: a new wallet record's statusSeq kept) | 14 fix | **89,126** | 27 | **91,028** (91,106 / 91,028) |
 | `CsUsdcBonds` (pruned; fix round 1: reserve `cancel`, the final release of every bond in the copy) | 14 fix 1 | 89,237 | 27 | 91,139 (91,217 / 91,139) |
 | **`CsUsdcBonds`** (pruned; the final release frees every held, locked bond) | 14 fix 1b | **89,214** | 27 | **91,116** (91,194 / 91,116) |
+| **`CsUsdcToken`** (pruned, the deployable `gen/`; every method of Tasks 16-19 present) | 15 | **71,907** | 29 | **73,948** (74,026 / 73,948) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -320,6 +321,23 @@ frees by time alone every held bond still in the copy, members since the block i
 of the target, 763 B left), **stream 91,139 B**; L6 still not used. Then (coordinator ruling, −23 B) the final release
 frees every held, locked bond by time alone, a member since the block dropped from the copy included (BondClear may be
 unreachable at the end of life): **89,214 B pruned** (786 B left), **stream 91,116 B**.
+Task 15 (Token, the third size probe of Decision 19): the ledger with `EXCHANGE` and the holder policy, allowances,
+the genesis with the cap rules, the vault view, `MintOrder` with its kind-1 credit record (a minimal `Credits` module,
+the `credits` source end), the block decision, the seven channel ends, and every method of Tasks 16-19 present
+(`burnForEvm`, `migrate`, `toExchange`, `pause`, `approveUnpause`, `relay ExchangeDebits` and the `param`, `migration`
+and `voidShortfall` decisions answer `state: todo`). **71,907 B pruned** (29 classes, 79.9 % of the target), **stream
+73,948 B** (73.7 % of the gate); the pruner cuts 28 members; no lever beyond levers 1-2; L6 would take 2,529 B
+(69,378 B). The largest classes: the outer 13.5 KB, `Cert` 7.8, `Enc` 6.2, `Ledger` 4.9, `Decisions` 4.0, `Secp` 3.5,
+`Genesis` 3.2, `Credits` 2.7. **Projection** after Tasks 16-19 (the rules still to build): burn requests with the 512
+records, the `Burn` leaf and their getters ≈ 3-3.5 KB (T16); `toExchange` with the per-wallet and reserved limits, the
+buyback slices and their getters ≈ 4-5 KB (T17); `ExchangeDebits` (payload, payment rules, backing, shortfall counter,
+`debits` target), the `param`, `migration` and `voidShortfall` decisions, `migrate` and their getters ≈ 8-10 KB (T18);
+the two-level pause (the legacy `PauseState` is 5.5 KB), `Flags` with the unfounded flag and the `flags.token` source,
+`getPause`, `getFlag` ≈ 8.5-10 KB (T19): **≈ 95-100 KB pruned without L6, ≈ 92-97 KB with it, stream ≈ 2 KB more**,
+above the 90,000 B target (a warning, Decision 19; the stop rule applies to the measure) and, at the top of the range,
+near the 100,352 B gate. Levers left: lever 3 (fold `Orders`, `TokenParams` and `TokenGate` into the outer or the
+ledger, shorter details: ≈ 1-2 KB), L6, then the study's Token cuts for the owner (allowances that throw −2.5 KB, the
+vault view moved to Mint −2 KB).
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -437,6 +455,43 @@ the official 1518 executor with exactly `java.lang.NullPointerException: contrac
 WeakHashMap constants race) is retried at most 3 times, the failed step removed from the trace; any other
 failure fails at once. `conftest.py` serves the node-API stub without thriftpy2's 3 s client idle timeout
 for the whole session. `compare_traces.py` ignores only the deploy-time token standard (F16).
+
+## Token (`CsUsdcToken`, wave 2; Tasks 15-19)
+
+The csUSDC ledger (spec §5.5, §5.14 step 6). Modules: `token/Ledger` (balances key32 ‖ units, allowances owner32 ‖
+spender32 ‖ 9-byte units, supply, dust and buybackFund in 10^-6 units, D24), `token/Orders` (the mint-order window),
+`token/Credits` (credit records to Exchange; Task 15 opens the kind-1 credit of a conversion, Task 17 adds the others),
+`token/TokenParams` (`bridgeFee`, `minWithdrawal`, `swapFee`, the fixed `delayThreshold`), `token/TokenGate` (the state
+matrix; module names are global, so not `Gate`), `shared/VaultView` and `lib/Decisions`. Wave 2 (`SET0_HASH`), forbids
+`Json`, types `VaultView MintOrder ExchangeDebits Decision` received and `Burn ExchangeCredit RelayerFlag` emitted,
+bounds `pending:T19`. The constant `HOLDER_CAP` (`MAX_HOLDERS`, 20,000 until Task 19 fixes it) is in the manifest's
+table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harness's full-table tests).
+
+- **Ledger** (§5.5.2, D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than `MAX_HOLDERS`
+  entries exist (counting the entry the same transfer frees; `amount`, `limit`); a balance left below 0.01 goes to the
+  dust with its allowances; `transferFrom` never leaves its owner 0 < rest < 0.01 (`amount`), and from = to moves
+  nothing but spends the allowance (legacy); allowances 20 per owner, 512 in all, a new one only from an owner with a
+  balance (`state`). Mint orders (`credit`) and debits (`settle`) are exempt (N1). Balances, the supply and their sums
+  stay below 2^62 units (`amount`).
+- **`EXCHANGE`** (the zero key): never a `to`, `from`, spender or owner argument (`address`; `balanceOf` answers 0),
+  never swept to the dust (review M-5). No transfer reaches the nine genesis addresses (Registry's included) or Token's
+  own (`address`).
+- **Genesis**: `SET0_HASH` (H6), `cap ≤ 20,000` (every set 0 is the founders, who reach `T`) and `dailyCap ≤ cap / 5`
+  (`cap`); the vault view starts from them on the founders' word (hour -1, L7) until the first `VaultView`; `t0` in
+  `getState`. Once (`done`).
+- **`MintOrder`** (`T`; §5.5.3): applied id `done`; at or beyond `mintedBelow + 256` `limit`, not recorded (`getCertDone`
+  `none`, H-3); `fee > 2`, `conversion > 100`, `net + fee + conversion` 0 or above 1,000,000 csUSDC `cap`; `to` =
+  `EXCHANGE` `address`. Net to `to`, fee to `buybackFund`, conversion to `EXCHANGE` with a credit of kind 1 (`to`,
+  `conversion`, `maxCsPrice`; `credits` source end, `hashStruct(ExchangeCredit)` of the record as created), or with the
+  net while 1,024 credits are open; while blocked the whole amount to `to` (C-2). `mintOrders` target end.
+- **Decisions**: `block` (majority, at once; `blockedAt` = `executedAt`; `toExchange` then answers `blocked`); `param`,
+  `migration`, `voidShortfall` `state: todo` (Task 18); every other kind `state` (not held). `Mint` is refused `state`
+  (N15).
+- Getters (text): the token standard, `getState` (`state|blocked|blockedAt|copyNonce|holders|t0`), `getBounds`,
+  `getAccounts` (`supply|exchange|dust|fund|residuals`), `getParams` (`bridgeFee|minWithdrawal|swapFee|delayThreshold`),
+  `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getCertDone` and the common ones.
+  Worst-case state (`unit/token/StateBudgetTest`): 1,059,169 B against 1.2 MB (balances 800 KB, credit records 160 KB,
+  decisions 48 KB, allowances 37 KB).
 
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 
@@ -631,10 +686,10 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 |---|---|
 | `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
-| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`) |
+| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14) |
+| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

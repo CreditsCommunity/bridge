@@ -40,7 +40,7 @@ REPO = CREDITS.parent.parent
 # The order of the constants in the pointer (global constraints): the bond constants are Bonds' (test
 # variants, plan Task 12); PROBE_PAD is the test probe's.
 CONST_ORDER = ("EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN", "BOND_INITIAL", "MIN_BOND", "BOND_MIN_PAYMENT",
-               "PROBE_PAD")
+               "PROBE_PAD", "HOLDER_CAP")
 POINTER_MAX = 1024          # ruling B2
 CURRENCY_CS = 1
 TT_DEPLOY = 1               # api.TransactionType: contract deployment

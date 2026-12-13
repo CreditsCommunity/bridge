@@ -1,0 +1,234 @@
+//! module: Ledger
+//! requires: Amt Err Recs
+//! consts: HOLDER_CAP
+    /**
+     * The csUSDC ledger (spec §5.5.1, §5.5.2; legacy Ledger, D24 packing): balances key32 ‖ units (BAL bytes), sorted
+     * by key; allowances owner32 ‖ spender32 ‖ units (9 bytes, up to Amt.MAX_USDC); the supply, the dust swept from
+     * balances left below 0.01 and the buybackFund, all in 10^-6 units. I5: supply = Σ balances + dust + fund.
+     *
+     * Holder policy (D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than MAX_HOLDERS
+     * entries exist (`limit`); a balance left below 0.01 goes to the dust and its entry (with its allowances) is
+     * removed; transferFrom never leaves its owner 0 < rest < 0.01 (`amount`); a new allowance needs an owner with a
+     * balance, at most 20 per owner and 512 in all. credit (a mint order) and settle (an applied debit) are exempt
+     * from the holder rules (N1).
+     *
+     * EXCHANGE, the key of 32 zero bytes, holds the csUSDC in flight to and inside Exchange: no user method accepts
+     * it as an argument (`address`), and it is exempt from the dust sweep and the holder rules (review M-5).
+     */
+    static final class Ledger implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int BAL = 40;
+        static final int ALW = 73;
+        /** Balance entries a transfer may create (spec §11; Task 19 fixes the final value). */
+        static final int MAX_HOLDERS = (int) HOLDER_CAP;
+        static final int MAX_SPENDERS = 20;
+        static final int MAX_ALLOWANCES = 512;
+        static final long ONE = 1_000_000L;
+        static final long DUST_BELOW = 10_000L;
+        /** A balance, the supply and every sum of them stay below 2^62 units. */
+        static final long BOUND = 1L << 62;
+        static final byte[] EXCHANGE = new byte[32];
+
+        byte[] bal = Recs.EMPTY;
+        byte[] allow = Recs.EMPTY;
+        long supply;
+        long dust;
+        long fund;
+
+        /** A positive csUSDC argument (at most 6 decimals) in units, below the ledger bound (`amount`). */
+        static long units(BigDecimal v) {
+            BigInteger u = Amt.usdc(v).unscaledValue();
+            if (u.bitLength() > 62) {
+                throw Err.err("amount", "too large");
+            }
+            return u.longValue();
+        }
+
+        private static long add(long a, long b) {
+            if (b >= BOUND - a) {
+                throw Err.err("amount", "too large");
+            }
+            return a + b;
+        }
+
+        /** No user argument names EXCHANGE (spec §5.5.2). */
+        private static void arg(byte[] k) {
+            if (Arrays.equals(k, EXCHANGE)) {
+                throw Err.err("address", "EXCHANGE");
+            }
+        }
+
+        int holders() {
+            return bal.length / BAL;
+        }
+
+        /** The units of key k, or -1 when it has no entry. */
+        long of(byte[] k) {
+            int i = Recs.find(bal, BAL, k, 32);
+            return i < 0 ? -1L : Recs.getLong(bal, i * BAL + 32);
+        }
+
+        /** balanceOf: 0 for no entry and for EXCHANGE, which is not an owner argument. */
+        long balance(byte[] k) {
+            return Arrays.equals(k, EXCHANGE) ? 0 : Math.max(0, of(k));
+        }
+
+        private static byte[] pair(byte[] o, byte[] sp) {
+            byte[] p = new byte[64];
+            System.arraycopy(o, 0, p, 0, 32);
+            System.arraycopy(sp, 0, p, 32, 32);
+            return p;
+        }
+
+        BigInteger allowance(byte[] o, byte[] sp) {
+            int i = Recs.find(allow, ALW, pair(o, sp), 64);
+            return i < 0 ? BigInteger.ZERO : Recs.getUnsigned(allow, i * ALW + 64, 9);
+        }
+
+        /** The non-zero allowances of owner o. */
+        int spenders(byte[] o) {
+            int n = 0;
+            for (int i = Recs.lower(allow, ALW, o, 32); i < allow.length / ALW && Recs.cmp(allow, i * ALW, o, 32) == 0; i++) {
+                n++;
+            }
+            return n;
+        }
+
+        /**
+         * Writes u units for k. Below 0.01 the units go to the dust and the entry and its allowances go, except for
+         * EXCHANGE, which keeps any non-zero amount (review M-5).
+         */
+        private void put(byte[] k, long u) {
+            int i = Recs.find(bal, BAL, k, 32);
+            if (u < DUST_BELOW && (u == 0 || !Arrays.equals(k, EXCHANGE))) {
+                dust += u;
+                if (i >= 0) {
+                    bal = Recs.remove(bal, BAL, i);
+                    int from = Recs.lower(allow, ALW, k, 32);
+                    int to = from + spenders(k);
+                    byte[] x = new byte[allow.length - (to - from) * ALW];
+                    System.arraycopy(allow, 0, x, 0, from * ALW);
+                    System.arraycopy(allow, to * ALW, x, from * ALW, allow.length - to * ALW);
+                    allow = x;
+                }
+                return;
+            }
+            if (i < 0) {
+                i = -i - 1;
+                bal = Recs.insert(bal, BAL, i, Recs.rec(BAL, k));
+            }
+            Recs.putLong(bal, i * BAL + 32, u);
+        }
+
+        /** The balance of f, at least u (`amount`). */
+        private long debitable(byte[] f, long u) {
+            long b = Math.max(0, of(f));
+            if (b < u) {
+                throw Err.err("amount", "balance");
+            }
+            return b;
+        }
+
+        /**
+         * Moves u from f to t (supply unchanged); a self-transfer changes nothing. A new holder needs 1 csUSDC and an
+         * entry below MAX_HOLDERS, counting the entry the same transfer frees (`amount`, `limit`).
+         */
+        void transfer(byte[] f, byte[] t, long u) {
+            arg(f);
+            arg(t);
+            long rest = debitable(f, u) - u;
+            if (Arrays.equals(f, t)) {
+                return;
+            }
+            long b = of(t);
+            if (b < 0) {
+                if (u < ONE) {
+                    throw Err.err("amount", "new holder needs 1 csUSDC");
+                }
+                if (holders() - (rest < DUST_BELOW ? 1 : 0) >= MAX_HOLDERS) {
+                    throw Err.err("limit", "holders");
+                }
+            }
+            long nb = add(Math.max(0, b), u);
+            put(f, rest);
+            put(t, nb);
+        }
+
+        /**
+         * transfer by spender sp within the allowance f gave it, which decreases by u; never leaves f 0 < rest < 0.01
+         * (`amount`). An emptied owner's allowances go with its entry.
+         */
+        void transferFrom(byte[] sp, byte[] f, byte[] t, long u) {
+            arg(sp);
+            arg(f);
+            arg(t);
+            BigInteger a = allowance(f, sp);
+            if (a.compareTo(BigInteger.valueOf(u)) < 0) {
+                throw Err.err("amount", "allowance");
+            }
+            long rest = debitable(f, u) - u;
+            if (rest > 0 && rest < DUST_BELOW) {
+                throw Err.err("amount", "rest below 0.01");
+            }
+            transfer(f, t, u);
+            if (of(f) >= 0) {
+                setAllowance(f, sp, a.subtract(BigInteger.valueOf(u)));
+            }
+        }
+
+        /**
+         * Sets the allowance of o to sp (zero removes it). A new one needs a balance entry (`state`), at most
+         * MAX_SPENDERS per owner and MAX_ALLOWANCES in all (`limit`).
+         */
+        void approve(byte[] o, byte[] sp, BigInteger u) {
+            arg(o);
+            arg(sp);
+            if (u.signum() != 0 && Recs.find(allow, ALW, pair(o, sp), 64) < 0) {
+                if (of(o) < 0) {
+                    throw Err.err("state", "no balance");
+                }
+                if (spenders(o) >= MAX_SPENDERS || allow.length / ALW >= MAX_ALLOWANCES) {
+                    throw Err.err("limit", "allowances");
+                }
+            }
+            setAllowance(o, sp, u);
+        }
+
+        private void setAllowance(byte[] o, byte[] sp, BigInteger u) {
+            byte[] p = pair(o, sp);
+            int i = Recs.find(allow, ALW, p, 64);
+            if (u.signum() == 0) {
+                if (i >= 0) {
+                    allow = Recs.remove(allow, ALW, i);
+                }
+                return;
+            }
+            if (i < 0) {
+                i = -i - 1;
+                allow = Recs.insert(allow, ALW, i, Recs.rec(ALW, p));
+            }
+            Recs.putUnsigned(allow, i * ALW + 64, 9, u);
+        }
+
+        /** A mint (mint order, N1): the supply grows by u, credited to t; exempt from the holder rules. */
+        void credit(byte[] t, long u) {
+            supply = add(supply, u);
+            settle(t, u);
+        }
+
+        /** Adds u to t's balance, supply unchanged (an applied debit; credit): exempt from the holder rules. */
+        void settle(byte[] t, long u) {
+            put(t, add(Math.max(0, of(t)), u));
+        }
+
+        /** A mint into the buybackFund (a mint order's fee): the supply grows by u. */
+        void toFund(long u) {
+            supply = add(supply, u);
+            fund += u;
+        }
+
+        /** getAccounts: supply|exchange|dust|fund. */
+        String text() {
+            return Amt.dec(supply) + "|" + Amt.dec(Math.max(0, of(EXCHANGE))) + "|" + Amt.dec(dust) + "|" + Amt.dec(fund);
+        }
+    }

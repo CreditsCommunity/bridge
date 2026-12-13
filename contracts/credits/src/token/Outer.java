@@ -1,0 +1,458 @@
+import com.credits.scapi.annotations.Getter;
+import com.credits.scapi.v1.ExtensionTokenStandard;
+import com.credits.scapi.v3.SmartContract;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
+import java.util.Arrays;
+
+/**
+ * CsUsdcToken (spec §5.5, §5.10, §5.14; plan Tasks 15-19): the csUSDC ledger with the EXCHANGE account, allowances,
+ * supply, dust and buybackFund; the applied mint orders; the credit records to Exchange; Token's parameters; the vault
+ * view; the signer-set copy; the block. Token standard v1; getters answer `|` text (no Json). Task 15 builds the
+ * ledger and the holder policy, the genesis, the vault view, MintOrder (with its kind-1 credit) and the block;
+ * burnForEvm (Task 16), toExchange (Task 17), ExchangeDebits, the other decisions and migrate (Task 18), pause and
+ * approveUnpause (Task 19) answer `state: todo` until then (B3).
+ */
+public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard {
+
+    static final long EVM_CHAIN_ID = 137L;
+    static final String REGISTRY_KEY = "";
+    static final String SET0_HASH = "";
+    static final String USDC_TOKEN = "";
+    static final long HOLDER_CAP = 20000L;
+    /** The genesis cap while the founders reach T (spec §5.14 step 6, legacy LinkPayload; MAX_CAP is above it). */
+    static final long FOUNDER_CAP = 20_000_000_000L;
+    /** Decision kinds Token receives (plan Decision 5). */
+    static final int K_PARAM = 1;
+    static final int K_BLOCK = 9;
+    static final int K_MIGRATION = 10;
+    static final int K_VOID_SHORTFALL = 13;
+    /** Channel ends in table order (spec §7.11): mintOrders t, burns s, credits s, debits t, sets t, flags.token s, decisions.token t. */
+    static final String[] CHANNELS = {"mintOrders", "burns", "credits", "debits", "sets", "flags.token", "decisions.token"};
+    static final int[] ROLES = {Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.TARGET};
+    static final int MINT_ORDERS = 0;
+    static final int CREDITS = 2;
+    static final int SETS = 4;
+    static final int DECISIONS = 6;
+
+    final Core core = new Core();
+    final Ledger ledger = new Ledger();
+    final Orders orders = new Orders();
+    final Credits credits = new Credits();
+    final TokenParams params = new TokenParams();
+    final VaultView view = new VaultView();
+    final Decisions decisions = new Decisions();
+    final Chan[] ends = new Chan[CHANNELS.length];
+    /** Received Decision proposal ids (counting only, Decision 18). */
+    final SeqWin decisionWin = new SeqWin();
+    final Snap snap = new Snap();
+    /** The last 16 proposal ids (+1) applied below the decisions window, so not counted (getCertDone: late). */
+    final long[] late = new long[16];
+    int lateAt;
+    boolean blocked;
+    long blockedAt;
+
+    public CsUsdcToken() {
+        super();
+        for (int i = 0; i < ends.length; i++) {
+            ends[i] = new Chan(CHANNELS[i]);
+        }
+    }
+
+    private static byte[] bridge() {
+        if (REGISTRY_KEY.isEmpty()) {
+            throw Err.err("state", "REGISTRY_KEY is empty");
+        }
+        return Enc.credits(REGISTRY_KEY);
+    }
+
+    private boolean linked() {
+        return core.state == Core.ST_NORMAL;
+    }
+
+    /**
+     * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken) and the
+     * decisions that are due. Then the gate (§5.12).
+     */
+    private long begin(int row) {
+        long now = core.now(getBlockchainTimeMills());
+        Budget b = core.budget();
+        if (snap.due(now) && b.take()) {
+            snap.take(now, new long[] {ledger.supply, Math.max(0, ledger.of(Ledger.EXCHANGE)), ledger.dust, ledger.fund,
+                credits.residuals, credits.next, linked() ? core.copy.nonce : -1}, ends);
+        }
+        if (linked()) {
+            decisions.runDue(now, false, new Target(), b);
+        }
+        Gate.check(row, linked(), blocked);
+        return now;
+    }
+
+    /** A recipient: a canonical Credits key, not EXCHANGE, not one of the nine bridge contracts (`address`). */
+    private byte[] to(String s) {
+        byte[] k = Enc.key(s);
+        GenesisData g = core.genesis;
+        for (byte[] x : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint,
+            Enc.key(contractAddress)}) {
+            if (Arrays.equals(k, x)) {
+                throw Err.err("address", "a bridge contract");
+            }
+        }
+        return k;
+    }
+
+    /** A rule of Tasks 16-19 not built yet (B3). */
+    private static IllegalStateException todo() {
+        return Err.err("state", "todo");
+    }
+
+    // ---- token standard (§5.5.2) ---------------------------------------------------------------
+
+    @Override
+    @Getter
+    public String getName() {
+        return "Credits Bridged USDC";
+    }
+
+    @Override
+    @Getter
+    public String getSymbol() {
+        return "csUSDC";
+    }
+
+    @Override
+    @Getter
+    public int getDecimal() {
+        return 6;
+    }
+
+    @Override
+    @Getter
+    public BigDecimal totalSupply() {
+        return BigDecimal.valueOf(ledger.supply, 6);
+    }
+
+    @Override
+    @Getter
+    public BigDecimal balanceOf(String owner) {
+        byte[] k = Enc.keyOrNull(owner);
+        return BigDecimal.valueOf(k == null ? 0 : ledger.balance(k), 6);
+    }
+
+    @Override
+    @Getter
+    public BigDecimal allowance(String owner, String spender) {
+        byte[] o = Enc.keyOrNull(owner);
+        byte[] s = Enc.keyOrNull(spender);
+        return new BigDecimal(o == null || s == null ? BigInteger.ZERO : ledger.allowance(o, s), 6);
+    }
+
+    @Override
+    public boolean transfer(String to, BigDecimal amount) {
+        begin(0);
+        ledger.transfer(Enc.key(initiator), to(to), Ledger.units(amount));
+        return true;
+    }
+
+    @Override
+    public boolean transferFrom(String from, String to, BigDecimal amount) {
+        begin(0);
+        ledger.transferFrom(Enc.key(initiator), Enc.key(from), to(to), Ledger.units(amount));
+        return true;
+    }
+
+    @Override
+    public void approve(String spender, BigDecimal amount) {
+        begin(0);
+        ledger.approve(Enc.key(initiator), Enc.key(spender), Amt.usdcOrZero(amount).unscaledValue());
+    }
+
+    /** Always refused: csUSDC is burnt only by burnForEvm, which records the withdrawal. */
+    @Override
+    public boolean burn(BigDecimal amount) {
+        throw Err.err("use burnForEvm", "burn");
+    }
+
+    /** Always refused: there is no admin. */
+    @Override
+    public boolean setFrozen(boolean frozen) {
+        throw Err.err("state", "no admin");
+    }
+
+    @Override
+    public void register() {
+    }
+
+    /** Token holds no CS: every payment throws, so the node returns it (§5.2). */
+    @Override
+    public String payable(BigDecimal amount, byte[] userData) {
+        throw Err.err("state", "payable");
+    }
+
+    // ---- methods of Tasks 16-19 (B3) -----------------------------------------------------------
+
+    public long burnForEvm(BigDecimal amount, String evmAddress) {
+        begin(0);
+        throw todo();
+    }
+
+    public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress) {
+        begin(0);
+        throw todo();
+    }
+
+    public long toExchange(BigDecimal amount, BigDecimal maxPrice) {
+        begin(Gate.NOT_BLOCKED);
+        throw todo();
+    }
+
+    public String pause(String reason) {
+        begin(0);
+        throw todo();
+    }
+
+    public String approveUnpause(long nonce, boolean unfounded) {
+        begin(0);
+        throw todo();
+    }
+
+    // ---- relay ---------------------------------------------------------------------------------
+
+    /**
+     * Token's decisions (§5.4, §5.5.5; plan Decisions 5 and 22): block (majority, at once; every block target
+     * answers a risk class for kind 9); param, migration and voidShortfall `state: todo` until Task 18; every other
+     * kind is not held (-1, `state`).
+     */
+    final class Target implements Decisions.Target {
+        @Override
+        public int risk(int kind, String key, String value) {
+            if (kind == K_BLOCK) {
+                return Decisions.RISK_NOW;
+            }
+            if (kind == K_PARAM || kind == K_MIGRATION || kind == K_VOID_SHORTFALL) {
+                throw todo();
+            }
+            return -1;
+        }
+
+        @Override
+        public int threshold(int kind, String key, int n) {
+            return Cert.majority(n);
+        }
+
+        @Override
+        public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
+            if (kind == K_BLOCK && !blocked) {
+                blocked = true;
+                blockedAt = executedAt;
+            }
+        }
+    }
+
+    /**
+     * relay(type, fields, payload, sigs) (§5.4): Genesis before Normal (SET0_HASH, then the cap rules: cap ≤ 20,000
+     * while the founders reach T, as every set 0 does, dailyCap ≤ cap / 5, `cap`; the vault view starts from its cap
+     * and daily cap, L7); then SignerSet (`sets` target end), VaultView (T, the held view), MintOrder (T, below) and
+     * Decision (`decisions.token` target end; one applied below its proposalId window answers `late` in getCertDone).
+     * ExchangeDebits answers `state: todo` until Task 18; Mint and every other type `state` (N15).
+     *
+     * MintOrder (spec §5.5.3): Orders.apply checks the window (`done`, `limit` beyond it, never recorded), the hard caps
+     * (`cap`) and to (`address`). Then net to `to`, fee to buybackFund, conversion to EXCHANGE with a credit of kind 1
+     * (to, conversion, maxCsPrice), or with the net while MAX_OPEN credits are open (N1); while blocked the whole
+     * amount to `to` (review C-2). Never refused by a table (N1). `mintOrders` target end.
+     */
+    public String relay(String type, String fields, String payload, String sigs) {
+        long now = begin(Gate.OPEN);
+        Cert c = Cert.parse(type, fields, payload, bridge());
+        if (c.type == Cert.C_GENESIS) {
+            if (core.genesis != null) {
+                throw Err.err("done", "genesis");
+            }
+            GenesisData g = Genesis.check(EVM_CHAIN_ID, c, payload, sigs, REGISTRY_KEY, SET0_HASH);
+            if (g.cap > FOUNDER_CAP || g.dailyCap > g.cap / 5) {
+                throw Err.err("cap", "genesis cap");
+            }
+            core.genesis = g;
+            core.copy = new Copy();
+            core.copy.genesis(c.members, now);
+            core.state = Core.ST_NORMAL;
+            view.cap = g.cap;
+            view.dailyCap = g.dailyCap;
+            view.at = now;
+            return "applied";
+        }
+        if (!linked()) {
+            throw Err.err("state", "no genesis");
+        }
+        String key = Cert.key(c);
+        if (c.type == Cert.C_SIGNER_SET) {
+            String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c,
+                    payload, sigs, now);
+            ends[SETS].add(key, Cert.hashStruct(c));
+            return r;
+        }
+        if (c.type == Cert.C_EXCHANGE_DEBITS) {
+            throw todo();
+        }
+        Members m = core.copy.members();
+        long mask = Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L);
+        switch (c.type) {
+            case Cert.C_VAULT_VIEW:
+                Cert.need(mask, core.copy.t());
+                if (!view.apply(c, core.copy.nonce, now)) {
+                    throw Err.err("done", "hour");
+                }
+                return "applied";
+            case Cert.C_MINT_ORDER:
+                Cert.need(mask, core.copy.t());
+                byte[] to = c.b32(1);
+                long net = c.units(2);
+                long fee = c.units(3);
+                long conv = c.units(4);
+                orders.apply(c.u64(0), to, net, fee, conv);
+                if (blocked) {
+                    net += fee + conv;
+                    fee = 0;
+                    conv = 0;
+                } else if (credits.full()) {
+                    net += conv;
+                    conv = 0;
+                }
+                ledger.credit(to, net);
+                ledger.toFund(fee);
+                if (conv > 0) {
+                    ledger.credit(Ledger.EXCHANGE, conv);
+                    long id = credits.open(1, to, conv, c.u64(5), now);
+                    ends[CREDITS].add(Long.toString(id), Cert.hashStruct(Cert.parse("ExchangeCredit",
+                            Credits.fields(id, credits.recs.get(id)), "", bridge())));
+                }
+                ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
+                return "applied";
+            case Cert.C_DECISION:
+                String r = decisions.receive(c, payload, mask, m.signers.length, now, false, new Target());
+                if (decisionWin.first(c.u64(0))) {
+                    ends[DECISIONS].add(key, Cert.hashStruct(c));
+                } else {
+                    late[lateAt++ & 15] = c.u64(0) + 1;
+                }
+                return r;
+            default:
+                throw Err.err("state", "type");
+        }
+    }
+
+    // ---- getters -------------------------------------------------------------------------------
+
+    /** state|blocked|blockedAt|copyNonce|holders|t0. */
+    @Getter
+    public String getState() {
+        boolean l = linked();
+        return core.state + "|" + (blocked ? 1 : 0) + "|" + blockedAt + "|" + (l ? core.copy.nonce : -1) + "|"
+                + ledger.holders() + "|" + (l ? core.genesis.t0 : -1);
+    }
+
+    /** holders|allowances|openCredits|keptCredits|pending|subjects, each n/bound. */
+    @Getter
+    public String getBounds() {
+        return ledger.holders() + "/" + Ledger.MAX_HOLDERS + "|" + ledger.allow.length / Ledger.ALW + "/"
+                + Ledger.MAX_ALLOWANCES + "|" + credits.open + "/" + Credits.MAX_OPEN + "|" + credits.recs.size() + "/"
+                + (Credits.MAX_OPEN + Credits.KEPT) + "|" + decisions.pending.size() + "/" + Decisions.MAX_PENDING + "|"
+                + decisions.seqs.last.size() + "/" + Decisions.MAX_SUBJECTS;
+    }
+
+    /** Token's ledgers: supply|exchange|dust|fund|residuals (I5: supply = Σ balances + dust + fund). */
+    @Getter
+    public String getAccounts() {
+        return ledger.text() + "|" + Amt.dec(credits.residuals);
+    }
+
+    /** bridgeFee|minWithdrawal|swapFee|delayThreshold. */
+    @Getter
+    public String getParams() {
+        return params.text();
+    }
+
+    @Getter
+    public String getSignerSet(long nonce) {
+        return core.signerSet(nonce);
+    }
+
+    @Getter
+    public String getGenesis() {
+        return core.genesisHash();
+    }
+
+    @Getter
+    public String getSnapshot() {
+        return snap.text();
+    }
+
+    @Getter
+    public String getChannels() {
+        return Chan.text(CHANNELS, ROLES, ends);
+    }
+
+    @Getter
+    public long getTime() {
+        return Math.max(getBlockchainTimeMills(), core.lastTime);
+    }
+
+    /**
+     * By Decision 7 keys: Genesis, SignerSet none|applied; VaultView (hour) applied up to the held hour; MintOrder
+     * (depositId) applied or none (also beyond the window: relayed again, H-3); Decision (proposalId) pending <ms>,
+     * applied (received in the window), late (applied below the window, one of the last 16) or none.
+     */
+    @Getter
+    public String getCertDone(String type, String key) {
+        long n = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
+        switch (type) {
+            case "Genesis":
+                return core.genesis != null ? "applied" : "none";
+            case "SignerSet":
+                return linked() && n >= 0 && n <= core.copy.nonce ? "applied" : "none";
+            case "VaultView":
+                return n >= 0 && n <= view.hour ? "applied" : "none";
+            case "MintOrder":
+                return n >= 0 && orders.done.has(n) ? "applied" : "none";
+            case "Decision":
+                for (Decisions.Pending p : decisions.pending) {
+                    if (p.proposalId == n) {
+                        return "pending " + p.due;
+                    }
+                }
+                if (n >= 0 && n < decisionWin.below) {
+                    for (long x : late) {
+                        if (x == n + 1) {
+                            return "late";
+                        }
+                    }
+                    return "none";
+                }
+                return decisionWin.receipt(n, true, true);
+            default:
+                throw Err.err("state", "type");
+        }
+    }
+
+    /** mintedBelow|mintedAbove. */
+    @Getter
+    public String getOrdersApplied() {
+        return orders.text();
+    }
+
+    /** The held vault view: hour|userUsdc|nextDepositId|cap|dailyCap|signerNonce|withdrawOnly|blockedDepositId|at. */
+    @Getter
+    public String getVaultView() {
+        return view.text();
+    }
+
+    /** id|kind|wallet|amount|price|time|residual of a kept credit record, or "". */
+    @Getter
+    public String getCredit(long id) {
+        return credits.text(id);
+    }
+
+    //@MODULES
+}

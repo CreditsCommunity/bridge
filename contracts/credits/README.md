@@ -256,6 +256,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcBonds` (pruned; first compile with every Task 14 rule) | 14 | 90,121 | 27 | 92,023 (92,101 / 92,023) |
 | `CsUsdcBonds` (pruned; Bonds complete, lever 3: the reserve decision checks moved out of `Target`) | 14 | 89,120 | 27 | 91,022 (91,100 / 91,022) |
 | **`CsUsdcBonds`** (pruned; fix: a new wallet record's statusSeq kept) | 14 fix | **89,126** | 27 | **91,028** (91,106 / 91,028) |
+| **`CsUsdcBonds`** (pruned; fix round 1: reserve `cancel`, the final release of every bond in the copy) | 14 fix 1 | **89,237** | 27 | **91,139** (91,217 / 91,139) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -312,6 +313,10 @@ every field). 89,120 B pruned, stream 91,022 B; then the fix below (+6 B): **fin
 array, so a status for a wallet with no record wrote its seq into the old array (lost, N7) or out of its bounds when
 the record sorted last; `setStatusSeq` and `markSlashed` now call `wallet()` first.
 L6 (owner-authorised) not used; it stays the reserve lever (−0.9 to −2.8 KB) for later Bonds changes.
+Task 14 fix round 1 (+111 B): a two-thirds `reserve` `cancel` keyed by a payout list's proposalId (at once) drops the
+list's unpaid entries (a list paying a contract could never be paid and kept one of the 4 slots); the final release
+frees by time alone every held bond still in the copy, members since the block included. **89,237 B pruned** (99.2 %
+of the target, 763 B left), **stream 91,139 B**; L6 still not used.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -506,7 +511,10 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   slashed node wallet, its latest slash, or `pool`): `return` (what is left less the unpaid prover share, to the
   bond's `csReturn` at payment time), `prover` (the unpaid 10 %, not while under appeal),
   `reimburse|0x<keccak of list>|<list>` (`wallet:CS` sorted by key, 1-16 entries of at least 0.001 CS, Σ at most the
-  total less the unpaid shares, `cap`); at most 4 lists paid or pending (`limit`). `payReserve(proposalId, index)`
+  total less the unpaid shares, `cap`); at most 4 lists paid or pending (`limit`). `cancel` (key the proposalId of an
+  executed list, two thirds, at once; Task 14 fix round 1) drops that list's unpaid entries, whose CS stay in the
+  reserve: a list paying a contract can never be paid (the node fails the emitting call) and would otherwise keep its
+  slot for good; a list that does not exist `state`. `payReserve(proposalId, index)`
   re-checks each entry at payment time: a reimbursement is capped at the **free reserve** (what is left of every slash
   not under appeal, less its unpaid share) and spends the slashes oldest first, never below an unpaid share. A slash
   is **settled** when nothing is left: its bond record is then compacted (the wallet may bond again) and its record
@@ -518,11 +526,14 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   `payable bond` and `bindBond` close; a member at the block is held on `withdrawBond` and `releaseExcessBond` until a
   `bondRelease` (majority, 7 days; refused `state` at arrival and skipped at application when Bonds' hard checks fail):
   a node wallet (a member at the block, 365 days after it, out of the copy, the view showing it and 30 days, its bond
-  held) or `final` (730 days, or a view of an hour after the block with `userUsdc` 0). `getRelease(key)`:
+  held) or `final` (730 days, or a view of an hour after the block with `userUsdc` 0). The final release frees by time
+  alone (no exit, no BondClear) every held bond at the block or still in the copy, members since the block included
+  (fix round 1). `getRelease(key)`:
   `blocked|blockedAt|atBlock|released`.
 - **Decision subjects over the bridge's life** (Task 7 carry): 256 `(kind, key)` subjects, never evicted (the 257th
   `limit`). Bonds' families: `bond` 1, `block` 1, `bondRelease` at most 65 (the members at the block and `final`),
-  `reserve` up to two per slash (the node wallet, the `slashId` of an `uphold`) plus `pool`. So the table can reach 256
+  `reserve` up to two per slash (the node wallet, the `slashId` of an `uphold`) plus `pool`, and one per `cancel` (the
+  list's proposalId). So the table can reach 256
   only after about 94 slashes with reserve decisions (each a forfeited bond of 100,000 CS); `bondRelease` alone cannot.
   Reported to the controller (the alternative, a global decision `seq` in Gov, is Task 32's).
 - **Copy and decisions.** `SignerSet` is applied as the vault does, with no exclusion (M7); the slashed mask (wallets

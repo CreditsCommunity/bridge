@@ -274,3 +274,84 @@ def test_param_refused_state(deploy, clock):
     b, f = linked(deploy, clock)
     assert b.refused(b.decision_cert(1, K_PARAM, "bondAmount", "60000.000000"), "state") == "state: param"
     assert b.c.get("getCertDone", cm.S("Decision"), cm.S("1")) == "none"
+
+
+def node_call(b, who, method, *args, contracts=()):
+    """The call as the node runs it: an emitted transfer to a contract fails the whole call after the contract ran
+    (the executor harness emits it; the node refuses it), so the state is put back and the call fails."""
+    before = b.c.contract.state
+    res = b.c.call(who, method, *args)
+    if res["ok"] and any(t in contracts for t, _ in emitted(res)):
+        b.c.contract.state = before
+        return {**res, "ok": False, "error": "transfer to a contract"}
+    return res
+
+
+def i4(b, received):
+    """§10 I4: CS received − CS emitted = bonds + deposits + reserve (getAccounts)."""
+    return sum(Decimal(x) for x in b.accounts().split("|")) == received
+
+
+def test_reserve_list_to_contract_jams_cancel_frees_slot(deploy, clock):
+    """Task 14 review Important 1: a list that pays a contract can never be paid (the node fails the emitting call,
+    so the entry stays) and keeps one of the 4 list slots; four such lists freeze the reserve. A two-thirds `reserve`
+    `cancel` keyed by the list's proposalId (at once) drops its unpaid entries: their CS stay in the reserve, nothing
+    is emitted, the slot is free again."""
+    b, f = slashed(deploy, clock, 12, 4)                           # 400,000 CS, 40,000 of prover shares
+    probe = certs.b58decode(deploy("CsUsdcProbe").address)
+    w = cm.key("b-victim")
+    lists = [("pool", reimburse([(w, "1000.000000"), (probe, "2000.000000")]))]
+    lists += [(f[i].b58, reimburse([(probe, "3000.000000")])) for i in range(3)]
+    for pid, (key, value) in enumerate(lists, 1):
+        assert reserve(b, pid, key, value).startswith("pending")
+    clock.advance(days=7)
+    assert b.view(0) == "applied"                                  # the lazy run makes the four lists
+    assert b.c.get("getReserve") == "400000.000000|40000.000000|1:0/2,2:0/1,3:0/1,4:0/1"
+    ip = sorted([w, probe]).index(probe)
+    res = node_call(b, b.relayer, "payReserve", cm.L(1), cm.I(1 - ip), contracts=(cm.b58(probe),))
+    assert res["ok"] and emitted(res) == [(cm.b58(w), Decimal(1000))]
+    for pid, index in ((1, ip), (2, 0), (3, 0), (4, 0)):            # jammed: the node refuses the transfer
+        assert not node_call(b, b.relayer, "payReserve", cm.L(pid), cm.I(index), contracts=(cm.b58(probe),))["ok"]
+    assert b.c.get("getReserve") == "399000.000000|40000.000000|1:1/2,2:0/1,3:0/1,4:0/1"
+    assert b.refused(b.decision_cert(5, K_RESERVE, f[3].b58, "prover"), "limit") == "limit: payouts"   # frozen
+    received = Decimal(12 * 100000) - 1000
+    assert i4(b, received)
+    accounts = b.accounts()
+    for pid in (1, 2, 3, 4):
+        assert reserve(b, 10 + pid, str(pid), "cancel") == "applied"
+        assert b.accounts() == accounts and i4(b, received)      # the CS stay in the reserve
+    assert b.c.get("getReserve") == "399000.000000|40000.000000|"
+    assert b.c.get("getCertDone", cm.S("Decision"), cm.S("11")) == "applied"
+    assert b.c.fails(b.relayer, "payReserve", cm.L(2), cm.I(0), prefix="state") == "state: payout"
+    assert reserve(b, 5, f[3].b58, "prover").startswith("pending")  # the slots are free again
+    clock.advance(days=7)
+    res = pay(b, 5, 0)
+    assert res["ok"] and emitted(res) == [(cm.b58(PROVER), Decimal(10000))]
+    assert i4(b, received - 10000)
+
+
+def test_reserve_cancel_unknown_list_refused(deploy, clock):
+    """A `cancel` of a list that does not exist (never made, pending, paid out, a bad key) is refused `state` at
+    arrival with nothing changed, and is not recorded."""
+    b, f = slashed(deploy, clock)
+    w = cm.key("b-victim")
+    assert reserve(b, 1, "pool", reimburse([(w, "1.000000")])).startswith("pending")
+    for key in ("1", "9", "x", "-1", ""):                          # list 1 is still pending: not a list yet
+        assert b.refused(b.decision_cert(2, K_RESERVE, key, "cancel"), "state") == "state: reserve"
+    assert b.c.get("getCertDone", cm.S("Decision"), cm.S("2")) == "none"
+    clock.advance(days=7)
+    assert amount(pay(b, 1, 0)) == 1                               # paid out: the list is gone
+    assert b.refused(b.decision_cert(2, K_RESERVE, "1", "cancel"), "state") == "state: reserve"
+    assert b.c.get("getReserve") == "199999.000000|20000.000000|"
+
+
+def test_reserve_cancel_needs_two_thirds(deploy, clock):
+    b, f = slashed(deploy, clock, 7, 1)                            # f[0] slashed: 6 of 7 count, two thirds 5
+    assert reserve(b, 1, f[0].b58, "return").startswith("pending")
+    clock.advance(days=7)
+    assert b.view(0) == "applied"
+    cert = b.decision_cert(2, K_RESERVE, "1", "cancel")
+    assert b.refused(b.signer.resign(cert, [1, 2, 3, 4]), "signature") == "signature: below the threshold"
+    assert b.c.get("getReserve").endswith("|1:0/1")
+    assert b.c.relay(b.relayer, b.signer.resign(cert, [1, 2, 3, 4, 5])) == "applied"
+    assert b.c.get("getReserve") == "100000.000000|10000.000000|"

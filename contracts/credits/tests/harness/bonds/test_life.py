@@ -116,6 +116,31 @@ def test_final_release_last_two_members(deploy, clock):
         assert res["ok"] and emitted(res) == [(cm.b58(r.ret), Decimal(100000))]
 
 
+def test_final_release_frees_member_added_after_block(deploy, clock):
+    """Spec §5.6.5: at the final release every bound bond still in the copy leaves by time alone, also a relayer
+    that became a member after the block (it is not bound by the end of life, but no set can drop the last members),
+    without exit or BondClear; Bonds' own hard checks stay: a slashed one is never paid."""
+    b, f = linked(deploy, clock, 2)
+    a, s = b.bonded(Relayer("a0")), b.bonded(Relayer("a1"))
+    for r in (a, s):
+        b.c.ok(r.node, "lockBond")
+    assert b.decide(1, K_BLOCK, "", "") == "applied"
+    at = clock.now
+    every = f + [a, s]
+    b.signer_set(1, [r.member() for r in every], [r.keys[0] for r in every])
+    assert rel(b, a.b58) == f"1|{at}|0|0"                          # not a member at the block
+    assert b.slash(s, 0) == "applied"
+    assert b.c.fails(a.node, "withdrawBond", prefix="state") == "state: member"
+    clock.set(at + 730 * DAY)
+    assert release(b, 2, "final").startswith("pending")
+    clock.advance(days=7)
+    for r in [a] + f:
+        res = b.c.call(r.node, "withdrawBond")
+        assert res["ok"] and emitted(res) == [(cm.b58(r.ret), Decimal(100000))], res["error"]
+    assert b.c.fails(s.node, "withdrawBond", prefix="state") == "state: no bond"
+    assert b.accounts() == "0.000000|0.000000|100000.000000"
+
+
 def test_bond_release_refused_relayed_again_later(deploy, clock):
     b, f, at = blocked(deploy, clock)
     b.exit(f, [f[0]])

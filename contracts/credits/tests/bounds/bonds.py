@@ -14,14 +14,16 @@ The state at the bounds ("max"):
   entries (a `pool` and three keyed reimbursements); a lowering `bond` decision (excessReleaseAt on every bond);
   five channel ends and two snapshots.
 Derived states: "cleared" (X's BondClear applied) for withdrawBond of a former member; "decisions" (the decision
-table at its 256 subjects: 251 block keys, so Bonds is blocked) for the decision relays.
+table at its 256 subjects: 251 block keys, so Bonds is blocked) for the decision relays; "lazy16" (16 pending
+decisions, the bound, all due: four `reimburse` lists of 16 and 12 `bondRelease`) for one lazy run.
 
 Timed: `relay SignerSet` (nonce 3) with 43 and 64 signatures; `relay FalseClaim` with 33 and 64 (a member slashed,
 the oldest settled slash record evicted); `relay BondClear` with 43 and 64; `relay VaultView`, `relay RelayerStatus`,
 `relay Decision` (a reserve list, the 257th subject `limit`, a known subject); `withdrawBond` (a former member after
 BondClear; the inert bond freeing its keys and wallet record); `payReserve` (a reimbursement spending the slashes
 oldest first); `slashUnbound`; `releaseExcessBond`; `appeal`; `bindBond` (full key table: `limit`); `bindUpdate`;
-`lockBond`; `leaveBond`; `payable bond`; `withdrawBondDeposit`; every getter.
+`lockBond`; `leaveBond`; `payable bond`; `withdrawBondDeposit` (also at "lazy16": its lazy run applies the 16
+decisions); every getter.
 """
 import os
 import sys
@@ -220,7 +222,54 @@ def build_max(env):
     assert env.get("getBounds").split("|")[7] == "256/256"
     env.save("decisions")
     restore(env, "base")
+    lazy16(env, b, founders, unsettled, ms2)
+    restore(env, "base")
     _s["signer"] = b.signer
+
+
+def lazy16(env, b, founders, unsettled, ms2):
+    """The derived state "lazy16": 16 pending decisions (the bound, Decisions.MAX_PENDING) all due, for one lazy run.
+    The four executed lists are cancelled (two thirds, at once), Bonds is blocked, SignerSet 3 drops 11 founders (the
+    vault view shows it), 365 days pass and a view of an empty vault arrives; then four `reimburse` lists of 16 entries
+    and 12 `bondRelease` (the 11 founders, `final`) wait 7 days. Back to "base" after."""
+    clock = env.clock
+    signer = b.signer
+    two3 = list(range(43))
+    for j, pid in enumerate((2, 3, 4, 5)):
+        assert b.relay(b.decision(500 + j, benv.K_RESERVE, str(pid), "cancel", signers=two3)) == "applied"
+    assert b.relay(b.decision(600, benv.K_BLOCK, "", "", signers=majority(N))) == "applied"
+    out = founders[FOUNDERS - 11:]
+    fresh = certs.make_keys(11, "bb-lazy")
+    ms3 = list(ms2)
+    ks3 = list(signer.keys)
+    for j, r in enumerate(out):
+        i = ms3.index(r.member())
+        ms3[i] = certs.Member(fresh[j].address.lower(), cm.key(f"bb-lazy-{j}"), fresh[j].address.lower())
+        ks3[i] = fresh[j]
+    assert b.relay(signer.signer_set(3, ms3, signers=list(range(7)))) == "applied"
+    b.signer = certs.TestSigner(ks3, chain_id=benv.CHAIN, bridge=benv.REG, vault=benv.VAULT)
+    clock.advance(hours=1)
+    assert b.view(3) == "applied"                                   # removedFromVaultAt of the 11
+    clock.advance(days=365)
+    h = clock.now // benv.HOUR
+    assert b.relay(b.signer.cert("VaultView", [h, 0, 0, 0, 0, 3, False, 0], signers=list(range(7)))) == "applied"
+    lists = [("pool", 2)] + [(r.b58, 3 + j) for j, r in enumerate(unsettled[:3])]
+    for key, pid in lists:
+        payees = [cm.key(f"bb-lazy-payee-{pid}-{j}") for j in range(16)]
+        assert b.relay(b.decision(700 + pid, benv.K_RESERVE, key, reimburse(payees), seq=2, signers=two3)).startswith(
+            "pending")
+    for j, r in enumerate(out):
+        assert b.relay(b.decision(800 + j, benv.K_BOND_RELEASE, r.b58, "", signers=majority(N))).startswith("pending")
+    assert b.relay(b.decision(820, benv.K_BOND_RELEASE, "final", "", signers=majority(N))).startswith("pending")
+    assert env.get("getBounds").split("|")[6] == "16/16"
+    clock.advance(days=7)
+    env.save("lazy16")
+    # the path: one call's lazy run applies all 16 (checked once here, timed in calls)
+    b.ok(cm.key("bb-dep-5"), "withdrawBondDeposit")
+    assert env.get("getBounds").split("|")[5:7] == ["4/4", "0/16"]
+    assert env.get("getRelease", cm.S("final")).endswith("|1")
+    assert env.get("getRelease", cm.S(out[0].b58)).endswith("|1")
+    b.signer = signer
 
 
 def bond(env, r):
@@ -289,6 +338,8 @@ def calls(env):
         Call("payable bond, a full deposit table: the stalest evicted", cm.key("bb-late"), "payable",
              (cm.D("90000"), cm.h.v_bytes(b"bond")), Answer("bond 90000.000000")),
         Call("withdrawBondDeposit", cm.key("bb-dep-5"), "withdrawBondDeposit", (), Answer(0)),
+        Call("withdrawBondDeposit, its lazy run applying 16 due decisions (4 lists of 16, 12 bondRelease)",
+             cm.key("bb-dep-5"), "withdrawBondDeposit", (), Answer(0), state="lazy16"),
     ]
     for g, a in getters:
         out.append(Call(g, None, g, a, Answer(env.get(g, *a))))

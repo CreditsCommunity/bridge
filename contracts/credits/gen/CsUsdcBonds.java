@@ -174,8 +174,9 @@ public class CsUsdcBonds extends SmartContract {
 
         /**
          * The class of a decision at arrival (§5.4, §5.6.3 item 5, §5.6.4, §5.6.5; Decisions 21 and 24): block and
-         * bond at once, a reserve `uphold` at once, the other reserve kinds and bondRelease 7 days after arrival; param
-         * `state` (Decision 21). A decision failing its hard checks is refused here, before anything is recorded.
+         * bond at once, a reserve `uphold` or `cancel` at once, the other reserve kinds and bondRelease 7 days after
+         * arrival; param `state` (Decision 21). A decision failing its hard checks is refused here, before anything
+         * is recorded.
          */
         @Override
         public int risk(int kind, String key, String value) {
@@ -189,7 +190,7 @@ public class CsUsdcBonds extends SmartContract {
                     if (!reserve(key, value, -1, now)) {
                         throw Err.err("state", "reserve");
                     }
-                    return "uphold".equals(value) ? Decisions.RISK_NOW : Decisions.RISK_RAISE;
+                    return "uphold".equals(value) || "cancel".equals(value) ? Decisions.RISK_NOW : Decisions.RISK_RAISE;
                 case K_BOND_RELEASE:
                     if (!release(key)) {
                         throw Err.err("state", "bondRelease");
@@ -240,7 +241,9 @@ public class CsUsdcBonds extends SmartContract {
     /**
      * A reserve decision (§5.6.4, Decision 24): checked at arrival (pid -1: a failed check answers false, a bad
      * list throws) and again at application (pid: its payout list is made, or false skips it). `uphold` (key a
-     * slashId): the slash is under appeal, something left, before appealAt + 60 days; applied at once. Key a
+     * slashId): the slash is under appeal, something left, before appealAt + 60 days; applied at once. `cancel` (key
+     * the proposalId of an executed payout list; Task 14 review Important 1: a list paying a contract can never be
+     * paid and would keep its slot): its unpaid entries are dropped, their CS stay in the reserve; at once. Key a
      * slashed node wallet (its latest slash) or `pool`: `return` (to its csReturn, paid at payment time),
      * `prover` (its unpaid share, not under appeal), `reimburse|0x<keccak of list>|<list>` (wallet:CS, sorted by
      * key, 1-16 entries of at least 0.001 CS, Σ at most the total less the unpaid shares, `cap`). At most 4
@@ -248,8 +251,12 @@ public class CsUsdcBonds extends SmartContract {
      */
     private boolean reserve(String key, String value, long pid, long now) {
         Bonds s = bonds;
+        long n = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
+        if ("cancel".equals(value)) {
+            return pid < 0 ? s.payouts.containsKey(n) : s.payouts.remove(n) != null;
+        }
         if ("uphold".equals(value)) {
-            int o = key.matches("[0-9]{1,18}") ? s.slashAt(Long.parseLong(key)) : -1;
+            int o = s.slashAt(n);
             boolean ok = o >= 0 && s.appealed(o) && s.left(o) > 0 && now < s.appealAt(o) + RETURN_MS;
             if (ok && pid >= 0) {
                 s.slashes[o + Bonds.FLAGS] |= Bonds.UPHELD;
@@ -263,7 +270,7 @@ public class CsUsdcBonds extends SmartContract {
         }
         int lists = s.payouts.size();
         for (Decisions.Pending p : decisions.pending) {
-            lists += p.kind == K_RESERVE && !"uphold".equals(p.value) ? 1 : 0;
+            lists += p.kind == K_RESERVE ? 1 : 0;
         }
         if (pid < 0 && lists >= Bonds.MAX_LISTS) {
             throw Err.err("limit", "payouts");
@@ -626,7 +633,8 @@ public class CsUsdcBonds extends SmartContract {
      * Rejected, 180 days after its lock, or 30 days after it started leaving; a former member after leaving, out of
      * the copy since exitNonce for 30 days, the vault view showing it (removedFromVaultAt + 30 days) and its
      * BondClear. While blocked, a member at the block is held until a bondRelease: an early one keeps these rules,
-     * the final one releases it by time alone (§5.6.5).
+     * the final one releases it by time alone (§5.6.5), as it does every held bond still in the copy (a member since
+     * the block included: no set can drop the last members).
      */
     public void withdrawBond() {
         long now = begin(OPEN);
@@ -635,7 +643,7 @@ public class CsUsdcBonds extends SmartContract {
         if (b == null || !b.held()) {
             throw Err.err("state", "no bond");
         }
-        if (linked() && b.locked && !(bonds.released && Bonds.has(bonds.atBlock, node))) {
+        if (linked() && b.locked && !(bonds.released && (b.member || Bonds.has(bonds.atBlock, node)))) {
             if (bonds.holdsBond(node)) {
                 throw Err.err("blocked", "end of life");
             }

@@ -273,25 +273,82 @@ def test_debit_paid_only_from_own_credit_backing(deploy, clock):
 
 def test_void_shortfall_writes_off_residual_and_credit_settles(deploy, clock):
     """Q9: a voidShortfall (two thirds, 7 days after arrival) naming the short debit: the range applies, the named debit
-    is void and written off from its credit's residual (getShortfalls writtenOff), the credit settles, the channel runs
-    again; the ids at or below the new next debit id leave the voided list."""
-    t = tenv.setup(deploy, clock, patch=tenv.SHORT_BUG)
-    assert t.order(t.next_id, BOB, 1_000_000, 0, 1_000_000, 0) == "applied"
-    t.next_id += 1
-    rows = [(0, 0, 1, CAROL, 400_000), (1, 0, 0, BOB, 600_000)]
-    assert t.debits(rows) == "limit: shortfall 1"
+    pays what its backing holds and only the rest is written off from its credit's residual (getShortfalls
+    writtenOff; controller ruling, fix round 1), the credit settles, the channel runs again; the ids at or below the
+    new next debit id leave the voided list."""
+    t, rows = tenv.short(deploy, clock)
     assert t.decide(1, tenv.K_VOID_SHORTFALL, "", "1", executed_at=clock.now) == f"pending {clock.now + tenv.WEEK}"
     assert t.debits(rows) == "limit: shortfall 1"
     clock.advance(ms=tenv.WEEK)
     assert t.debits(rows) == "applied"                                    # the decision applies first (lazy)
-    assert shortfalls(t) == "1|0|1||0.600000"
-    assert t.balance(CAROL) == Decimal("0.4") and t.balance(BOB) == 1
+    assert shortfalls(t) == "1|0|1||0.000001"
+    assert t.balance(CAROL) == Decimal("0.4") and t.balance(BOB) == Decimal("1.599999")
     assert residual(t, 0) == 0 and t.c.get("getOpenCredits").split("|")[0] == "0"
     a = t.accounts()
-    assert a["exchange"] == Decimal("0.599999") and a["residuals"] == 0
-    assert a["exchange"] + Decimal("0.000001") == a["residuals"] + Decimal("0.6")   # I23 after a bug
-    assert t.counters() == (2, 1, 1)
+    assert a["exchange"] == 0 and a["residuals"] == 0
+    assert a["exchange"] + Decimal("0.000001") == a["residuals"] + Decimal("0.000001")   # I23 after a bug
+    assert a["supply"] == a["exchange"] + a["dust"] + a["fund"] + t.balance(BOB) + t.balance(CAROL)   # I5
+    assert t.counters() == (2, 0, 2)
     assert t.c.channels()["debits:target"] == (2, "0x" + certs.acc("debits", leaves(rows))[1].hex())
+
+
+def test_named_debit_its_backing_covers_is_paid(deploy, clock):
+    """voidShortfall is for bugs only: a named debit that passes its backing test (debit 0 here) is paid in full,
+    nothing of it written off; only the short debit 1 writes off its missing unit."""
+    t, rows = tenv.short(deploy, clock)
+    assert t.decide(1, tenv.K_VOID_SHORTFALL, "", "0,1").startswith("pending ")
+    clock.advance(ms=tenv.WEEK)
+    assert t.debits(rows) == "applied"
+    assert t.balance(CAROL) == Decimal("0.4") and t.balance(BOB) == Decimal("1.599999")
+    assert shortfalls(t) == "1|0|1||0.000001"
+    assert t.counters() == (2, 0, 2)
+
+
+def test_void_shortfall_without_refused_range_refused(deploy, clock):
+    """No range refused and pending (none ever, or the refused range applied since): `state` at arrival, nothing
+    recorded; a later legitimate debit cannot be pre-named."""
+    t = tenv.setup(deploy, clock)
+    t.fund(ALICE, "100")
+    to_exchange(t, ALICE, "10")
+    before = (shortfalls(t), t.c.channels()["decisions.token:target"], t.c.get("getBounds"))
+    t.refused(t.decision(1, tenv.K_VOID_SHORTFALL, "", "0"), "state")
+    assert (shortfalls(t), t.c.channels()["decisions.token:target"], t.c.get("getBounds")) == before
+    assert t.c.get("getCertDone", cm.S("Decision"), cm.S("1")) == "none"
+    assert t.debits([(0, 0, 0, ALICE, 9_950_000)]) == "applied"
+    assert t.balance(ALICE) == Decimal("99.95") and shortfalls(t) == "0|-1|-1||0.000000"
+    u, rows = tenv.short(deploy, clock)
+    assert u.debits(rows[:1]) == "applied"                               # range 0..0 applies: nothing pending now
+    u.refused(u.decision(1, tenv.K_VOID_SHORTFALL, "", "1"), "state")
+    assert shortfalls(u) == "1|0|1||0.000000"
+
+
+def test_void_shortfall_ids_outside_refused_range_refused(deploy, clock):
+    """Only ids of the refused range fromId..fromId + 63: an id beyond it (a future debit) or below fromId `state`,
+    nothing recorded."""
+    t, rows = tenv.short(deploy, clock)
+    before = (shortfalls(t), t.c.channels()["decisions.token:target"])
+    for pid, value in enumerate(("64", "1,64", "100")):
+        t.refused(t.decision(pid + 1, tenv.K_VOID_SHORTFALL, "", value), "state")
+    assert (shortfalls(t), t.c.channels()["decisions.token:target"]) == before
+    assert t.decide(9, tenv.K_VOID_SHORTFALL, "", "0,63").startswith("pending ")
+
+
+def test_partial_write_off_pays_available_part(deploy, clock):
+    """Controller ruling (fix round 1): a named short debit pays min(amount, backing) to its recipient and writes off
+    only the missing rest; I5 exact and EXCHANGE + loss = Σ residuals + written off. Here the 1-unit bug leaves debit
+    1 (0.6) with 0.599999 of backing after debit 0, and a second credit's csUSDC never pays it (M-4)."""
+    t, rows = tenv.short(deploy, clock)
+    t.fund(ALICE, "100")
+    assert to_exchange(t, ALICE, "10") == 1
+    assert t.debits(rows) == "limit: shortfall 1"
+    assert t.decide(1, tenv.K_VOID_SHORTFALL, "", "1").startswith("pending ")
+    clock.advance(ms=tenv.WEEK)
+    assert t.debits(rows) == "applied"
+    assert t.balance(BOB) == Decimal("1.599999") and t.balance(CAROL) == Decimal("0.4")
+    a = t.accounts()
+    assert a["exchange"] == a["residuals"] and residual(t, 1) == 9_950_000      # ALICE's credit untouched (+ slices)
+    assert a["exchange"] + Decimal("0.000001") == a["residuals"] + Decimal(shortfalls(t).split("|")[4])
+    assert a["supply"] == a["exchange"] + a["dust"] + a["fund"] + sum(t.balance(h) for h in (ALICE, BOB, CAROL))
 
 
 def test_snapshot_values_in_7_6_order(deploy, clock):

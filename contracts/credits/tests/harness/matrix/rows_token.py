@@ -1,7 +1,7 @@
 """Token's rows of the certificate matrix (plan Tasks 15, 18): Genesis (more than half of set 0, SET0_HASH, the cap
 rules), SignerSet (T of the copy, the vault's rule), VaultView (T, a newer hour), MintOrder (T, window 256 over
 depositId), ExchangeDebits (T, strict fromId, a void debit here), Decision of each Token kind (block, param, migration
-at a majority; voidShortfall at two thirds), and Mint refused `state` (N15: Mint applies it, Token never does).
+at a majority, migration with a withdrawOnly view; voidShortfall at two thirds, with a refused range pending), and Mint refused `state` (N15: Mint applies it, Token never does).
 
 Three founders: every threshold is 2 (majority and ceil(2N/3) alike). Targets: "Token" is the contract after its
 genesis; "Token(unlinked)" a fresh one, for the Genesis row; "Token(<kind>)" after the genesis, one per Decision kind
@@ -28,13 +28,25 @@ class Env:
         self._made = {}
 
     def fresh(self, target):
+        if target == "Token(voidShortfall)":
+            return self.deploy("CsUsdcToken", tenv.consts_for(self.set_hash), tenv.SHORT_BUG)
         return self.deploy("CsUsdcToken", tenv.consts_for(self.set_hash))
 
     def contract(self, target):
+        """After the genesis; Token(migration) also holds a withdrawOnly vault view, and Token(voidShortfall) (built
+        with tenv.SHORT_BUG) a refused range 0..1 pending at debit 1 (fix round 1: both decisions need them)."""
         if target not in self._made:
             c = self.fresh(target)
             if target != "Token(unlinked)":
                 assert c.relay(self.who, tenv.genesis_cert(self.signer, self.members, self.set_hash)) == "applied"
+            if target == "Token(migration)":
+                view = self.signer.cert("VaultView", [self.clock.now // 3_600_000, 0, 0, tenv.CAP, tenv.DAILY, 0, True, 0])
+                assert c.relay(self.who, view) == "applied"
+            if target == "Token(voidShortfall)":
+                to = cm.key("t-matrix-to")
+                assert c.relay(self.who, self.signer.cert("MintOrder", [0, to, 0, 0, 1_000_000, 0])) == "applied"
+                rows = f"0:0:1:{cm.b58(to)}:0.400000,1:0:0:{cm.b58(to)}:0.600000"
+                assert c.relay(self.who, self.signer.cert("ExchangeDebits", [0, 1, None], rows)) == "limit: shortfall 1"
             self._made[target] = c
         return self._made[target]
 

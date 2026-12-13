@@ -113,23 +113,28 @@ def test_void_shortfall_two_thirds_7_days_named_ids_only(deploy, clock):
     assert t.debits(rows) == "limit: shortfall 1"
     clock.advance(ms=1)
     assert t.debits(rows) == "applied"
-    assert t.balance(BOB) == Decimal("1.5") and t.c.get("getShortfalls") == "1|0|1||0.500000"
+    assert t.balance(BOB) == Decimal("1.999999") and t.c.get("getShortfalls") == "1|0|1||0.000001"   # partial write-off
 
 
 def test_void_shortfall_64_and_65_ids(deploy, clock):
-    """At most 64 ids (`limit` beyond). 64 ids of 19 digits are 1,279 characters: Decisions.MAX_VALUE is 1,280 since
-    Task 18 (it was 1,200), so the longest list fits."""
-    t = tenv.setup(deploy, clock)
-    ids = [str(2 ** 63 - 1 - i) for i in range(65)]
-    assert len(",".join(ids[:64])) == 1279
-    t.refused(t.decision(1, tenv.K_VOID_SHORTFALL, "", ",".join(str(i) for i in range(65))), "limit")
-    t.refused(t.decision(1, tenv.K_VOID_SHORTFALL, "", ",".join(ids)), "mismatch")   # 1,299 > MAX_VALUE
-    assert t.decide(1, tenv.K_VOID_SHORTFALL, "", ",".join(ids[:64])).startswith("pending ")
+    """At most 64 ids (`limit` beyond), all in the refused range 0..63 (fix round 1). 64 ids of 19 digits are 1,279
+    characters: Decisions.MAX_VALUE is 1,280 since Task 18 (it was 1,200), so the longest list passes the value bound
+    (here outside the refused range: `state`); 65 of them are 1,299 (`mismatch`)."""
+    t, rows = tenv.short(deploy, clock)
+    big = [str(2 ** 63 - 1 - i) for i in range(65)]
+    assert len(",".join(big[:64])) == 1279
+    ids = [str(i) for i in range(64)]
+    t.refused(t.decision(1, tenv.K_VOID_SHORTFALL, "", ",".join(ids + ["0"])), "limit")
+    t.refused(t.decision(1, tenv.K_VOID_SHORTFALL, "", ",".join(big)), "mismatch")   # 1,299 > MAX_VALUE
+    t.refused(t.decision(1, tenv.K_VOID_SHORTFALL, "", ",".join(big[:64])), "state")
+    assert t.decide(1, tenv.K_VOID_SHORTFALL, "", ",".join(ids)).startswith("pending ")
     clock.advance(ms=tenv.WEEK)
     touch(t)
-    assert t.c.get("getShortfalls") == "0|-1|-1|" + ",".join(ids[:64]) + "|0.000000"
+    assert t.c.get("getShortfalls") == "1|0|1|" + ",".join(ids) + "|0.000000"
     for pid, bad in enumerate(("", "1,", "01", "a,1")):
         t.refused(t.decision(pid + 2, tenv.K_VOID_SHORTFALL, "", bad, seq=pid + 2), "mismatch")
+    assert t.debits(rows) == "applied"
+    assert t.c.get("getShortfalls") == "1|0|1|" + ",".join(ids[2:]) + "|0.000001"
 
 
 def test_forged_decision_still_capped_and_delayed(deploy, clock):
@@ -139,7 +144,7 @@ def test_forged_decision_still_capped_and_delayed(deploy, clock):
     t.refused(t.decision(999_999, tenv.K_PARAM, "bridgeFee", "2", executed_at=0), "cap")
     t.refused(t.decision(999_999, tenv.K_PARAM, "swapFee", "0.5", executed_at=clock.now + 10 ** 9), "cap")
     assert t.decide(999_999, tenv.K_PARAM, "bridgeFee", "1", executed_at=0) == f"pending {clock.now + tenv.WEEK}"
-    assert t.decide(999_998, tenv.K_VOID_SHORTFALL, "", "0").startswith("pending ")
+    t.refused(t.decision(999_998, tenv.K_VOID_SHORTFALL, "", "0"), "state")   # bugs only: no refused range
     assert params(t).startswith("0.050000|")
 
 
@@ -153,10 +158,27 @@ def test_block_target_answers_risk_class(deploy, clock):
     assert t.decide(3, tenv.K_BLOCK, seq=2, executed_at=clock.now) == "applied"
     assert t.c.get("getState").split("|")[1:3] == ["1", str(clock.now - 5)]
     u = tenv.setup(deploy, clock)
+    u.withdraw_only(clock)
     assert u.decide(1, tenv.K_MIGRATION, NEW_TOKEN, NEW_VAULT, executed_at=clock.now - 7) == "applied"
     assert u.c.get("getState").split("|")[1:3] == ["1", str(clock.now - 7)]
     assert u.c.get("getState").split("|")[6] == str(clock.now)
     u.refused(u.decision(2, tenv.K_MIGRATION, NEW_TOKEN, NEW_VAULT, seq=2), "state")
+
+
+def test_migration_needs_withdraw_only(deploy, clock):
+    """Defence in depth (fix round 1): a migration decision is refused `state` at arrival unless the held vault view
+    has withdrawOnly; nothing changes. With it, the migration applies."""
+    t = tenv.setup(deploy, clock)
+    before = (t.c.get("getState"), t.c.channels()["decisions.token:target"])
+    t.refused(t.decision(1, tenv.K_MIGRATION, NEW_TOKEN, NEW_VAULT), "state")
+    assert (t.c.get("getState"), t.c.channels()["decisions.token:target"]) == before
+    cert = t.signer.cert("VaultView", [clock.now // 3_600_000, 0, 0, tenv.CAP, tenv.DAILY, 0, False, 0])
+    assert t.c.relay(t.relayer, cert) == "applied"
+    t.refused(t.decision(1, tenv.K_MIGRATION, NEW_TOKEN, NEW_VAULT), "state")
+    clock.advance(hours=1)
+    t.withdraw_only(clock)
+    assert t.decide(1, tenv.K_MIGRATION, NEW_TOKEN, NEW_VAULT) == "applied"
+    assert t.c.get("getState").split("|")[1] == "1"
 
 
 def test_conflict_kind_refused_state(deploy, clock):

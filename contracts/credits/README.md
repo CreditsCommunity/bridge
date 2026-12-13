@@ -269,7 +269,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; burn requests, L6) | 16 | **69,808** | 26 | **71,751** (71,829 / 71,751) |
 | `CsUsdcToken` (pruned; `Burns` and `Credits` folded into `Ledger`, compact credit records) | 17 | 68,015 | 24 | 69,892 (69,970 / 69,892) |
 | **`CsUsdcToken`** (pruned; `toExchange`, R1 room, credit records of kinds 0-2, buyback slices) | 17 | **69,964** | 24 | **71,841** (71,919 / 71,841) |
-| **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,648** | 24 | **77,525** (77,603 / 77,525) |
+| **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -369,7 +369,9 @@ work, `getCreditsFrom`, `getOpenCredits` and `getEpoch` (+1,949 B, against 4-5 K
 18 8-10 KB, Task 19 8.5-10 KB): ≈ 86.5-90 KB pruned, stream ≈ 88.5-92 KB; below the gate, at most at the target.
 Task 18 (Token debits, shortfalls, decisions, migrate), no new class (folded into `Ledger` and the outer class):
 +5,684 B against 8-10 KB estimated: **75,648 B pruned** (84.1 % of the target), **stream 77,525 B** (77.3 % of the
-gate). **Projection** after Task 19 (8.5-10 KB): ≈ 84-86 KB pruned, stream ≈ 86-88 KB.
+gate). Fix round 1 (voidShortfall only for a refused range and actual shortfalls, partial write-off, migration needs
+`withdrawOnly`): +46 B, **75,694 B pruned**, **stream 77,571 B**. **Projection** after Task 19 (8.5-10 KB): ≈ 84-86 KB
+pruned, stream ≈ 86-88 KB.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -529,10 +531,14 @@ table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harn
   L4): the hard caps `bridgeFee ≤ 1`, `minWithdrawal ≥ bridgeFee + 1`, `swapFee ≤ 1 %` (`cap`) at arrival and again at
   application (a pending value no longer within is skipped); a raise 7 days after arrival, a lowering or a **no-op at
   once**. Gov's targets for `bridgeFee` and `swapFee` are Token and Mint (R2): the same certificate is relayed to both.
-  `migration` (majority, at once, once: `state` after): the new Token canonical, not zero, not a contract of this
+  `migration` (majority, at once, once: `state` after; refused `state` unless the held vault view has `withdrawOnly`,
+  defence in depth, Task 18 fix round 1): the new Token canonical, not zero, not a contract of this
   bridge, the new vault neither zero, this vault nor `USDC_TOKEN` (`address`); it also blocks (§5.5.5), and `migrate`
   opens 7 days after it arrived (`getState`'s last field). `voidShortfall` (two thirds, 7 days after arrival): 1 to 64
-  debit ids, comma-joined, canonical (`limit` above 64, `mismatch`); applied, they replace the voided list. Since Gov
+  debit ids, comma-joined, canonical (`limit` above 64, `mismatch`); **bugs only** (§3.3 item 28, §5.9.3): refused
+  `state` at arrival, nothing recorded, unless a range is refused and pending (the last shortfall's `fromId` is the
+  next debit id) and every id lies in that range, `fromId..fromId + 63`; applied, the ids still in the pending refused
+  range replace the voided list (none if no range is refused by then). Since Gov
   executes a delayed kind only from `votingEnd` (creation + 14 days), the debit channel stays stopped **at least 21
   days** after a shortfall (spec 9.7 item 28). **The 64-id value** is 1,279 characters at 19 digits per id, above the
   1,200 of Task 7's bound: `Decisions.MAX_VALUE` is raised to **1,280** (lib, with its test; every Decisions target's
@@ -548,9 +554,11 @@ table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harn
   credit's backing, `EXCHANGE − Σ residuals of the other open credits` (review M-4); a valid debit that does not (a
   bug, never a false credit) is a **shortfall**: the relay answers `limit: shortfall <debitId>` **without throwing**
   (a thrown error would undo the count), counts it once per `(fromId, debitId)` in a row and changes nothing else, so
-  the strict channel stops there until `EXCHANGE` covers it or a `voidShortfall` names the debit: a named valid debit
-  is void and **written off** from its credit's residual (`getShortfalls` writtenOff; I23 after a bug: `EXCHANGE` +
-  the loss = Σ residuals + written off). Each debit of an applied range, void ones included, goes on the `debits`
+  the strict channel stops there until `EXCHANGE` covers it or a `voidShortfall` names the debit. A named debit its
+  backing covers is paid normally; a named debit that fails its backing test pays `min(amount, backing)` to its
+  recipient and only the rest is **written off** from its credit's residual (controller ruling, Task 18 fix round 1;
+  a debit that pays nothing counts as void), so I5 stays exact and `getShortfalls` writtenOff keeps I23 after a bug:
+  `EXCHANGE` + the loss = Σ residuals + written off. Each debit of an applied range, void ones included, goes on the `debits`
   target end under its `debitId` with the leaf of §5.7.2. `getCertDone("ExchangeDebits", fromId)` answers `applied`
   below the next debit id. `getDebits()` = `next|void|paid`; `getShortfalls()` = `count|fromId|debitId|voided|
   writtenOff` (-1: no shortfall yet; voided ids comma-joined, those at or above the next debit id).

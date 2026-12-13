@@ -121,8 +121,26 @@ class T:
         return dict(zip(("supply", "exchange", "dust", "fund", "residuals"),
                         (Decimal(v) for v in self.c.get("getAccounts").split("|"))))
 
+    def withdraw_only(self, clock):
+        """A VaultView of the current hour with withdrawOnly set (cap and dailyCap as at the genesis): a migration
+        decision needs it (Task 18 fix round 1)."""
+        cert = self.signer.cert("VaultView", [clock.now // 3_600_000, 0, 0, CAP, DAILY, 0, True, 0])
+        assert self.c.relay(self.relayer, cert) == "applied"
+
     def transfer(self, who, to, amount):
         return self.c.ok(who, "transfer", cm.S(cm.b58(to) if isinstance(to, bytes) else to), cm.D(amount))
+
+
+def short(deploy, clock, n=3):
+    """Token with SHORT_BUG, credit 0 (kind 1, BOB's 1 csUSDC, EXCHANGE one unit short) and range 0..1 refused at debit 1
+    (0.4 to CAROL as maker, 0.6 to BOB): returns (t, rows)."""
+    t = setup(deploy, clock, n=n, patch=SHORT_BUG)
+    bob, carol = cm.key("t-bob"), cm.key("t-carol")
+    assert t.order(t.next_id, bob, 1_000_000, 0, 1_000_000, 0) == "applied"
+    t.next_id += 1
+    rows = [(0, 0, 1, carol, 400_000), (1, 0, 0, bob, 600_000)]
+    assert t.debits(rows) == "limit: shortfall 1"
+    return t, rows
 
 
 def setup(deploy, clock, n=3, patch=None, **extra):

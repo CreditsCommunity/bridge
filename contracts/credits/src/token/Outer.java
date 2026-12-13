@@ -350,8 +350,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * while the founders reach T, as every set 0 does, dailyCap ≤ cap / 5, `cap`; the vault view starts from its cap
      * and daily cap, L7); then SignerSet (`sets` target end), VaultView (T, the held view), MintOrder (T, below),
      * ExchangeDebits (T, debits below) and Decision (`decisions.token` target end; one applied below its proposalId
-     * window answers `late` in getCertDone; a migration's new Token must not be a contract of this bridge and its new
-     * vault neither this vault nor USDC_TOKEN, `address`). Mint and every other type `state` (N15).
+     * window answers `late` in getCertDone; a migration needs the held vault view's withdrawOnly, `state`, defence in
+     * depth, Task 18 fix round 1; its new Token must not be a contract of this bridge and its new vault neither this
+     * vault nor USDC_TOKEN, `address`). Mint and every other type `state` (N15).
      *
      * MintOrder (spec §5.5.3): Ledger.order checks the window (`done`, `limit` beyond it, never recorded), the hard caps
      * (`cap`) and to (`address`). Then net to `to`, fee to buybackFund, conversion to EXCHANGE with a credit of kind 1
@@ -425,6 +426,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 return debits(c);
             case Cert.C_DECISION:
                 if (c.u8(1) == K_MIGRATION) {
+                    if (!view.withdrawOnly) {
+                        throw Err.err("state", "withdrawOnly");
+                    }
                     int bar = Math.max(0, payload.indexOf('|'));
                     to(payload.substring(0, bar));
                     String v = payload.substring(bar + 1);
@@ -509,8 +513,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /**
      * count|fromId|debitId|voided|writtenOff (spec §5.5.2): the ranges refused for a shortfall (counted once per
-     * (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids a voidShortfall named
-     * still at or above the next debit id (comma-joined), the total written off from residuals (csUSDC).
+     * (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids of the refused range a
+     * voidShortfall named still at or above the next debit id (comma-joined), the total written off from residuals,
+     * the part of the named short debits their backing could not pay (csUSDC).
      */
     @Getter
     public String getShortfalls() {

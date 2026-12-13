@@ -28,8 +28,10 @@
      *   decimals (`mismatch`), within the hard caps (`cap`: bridgeFee ≤ 1 and minWithdrawal ≥ bridgeFee + 1, swapFee ≤
      *   1 %) at arrival and again at application (skipped then if no longer within); a raise 7 days after arrival, a
      *   lowering or a no-op at once; any other key -1 (`state`, L4);
-     * - voidShortfall (two thirds, 7 days): 1 to RANGE canonical debit ids, comma-joined (`limit` above, `mismatch`
-     *   otherwise); applied, they replace the voided list;
+     * - voidShortfall (two thirds, 7 days; bugs only, §3.3 item 28): 1 to RANGE canonical debit ids, comma-joined
+     *   (`limit` above, `mismatch` otherwise), only while a range is refused and pending (the last shortfall's fromId is
+     *   the next debit id) and only ids of that range, fromId to fromId + RANGE − 1 (`state` otherwise, at arrival);
+     *   applied, the ids still in the pending refused range replace the voided list (none if no range is refused then);
      * - every other kind is not held (-1).
      *
      * Task 17 folds in the burn requests (spec §5.5.1 `burns`, §5.5.4; Task 16) and the credit records to Exchange
@@ -334,7 +336,10 @@
                 }
                 Enc.evm20(value);
             } else if (kind == K_VOID_SHORTFALL) {
-                ids(value);
+                long[] x = ids(value);
+                if (sfFrom != nextDebit || within(x, sfFrom, RANGE).length < x.length) {
+                    throw Err.err("state", "no refused range");
+                }
                 return Decisions.RISK_RAISE;
             } else if (kind != K_BLOCK) {
                 return -1;
@@ -362,7 +367,7 @@
                     }
                 }
             } else if (kind == K_VOID_SHORTFALL) {
-                voided = ids(value);
+                voided = within(ids(value), sfFrom, sfFrom == nextDebit ? RANGE : 0);
             } else {
                 if (!blocked) {
                     blocked = true;
@@ -597,7 +602,7 @@
         long sfFrom = -1;
         long sfDebit = -1;
         long writtenOff;
-        /** The debit ids the last applied voidShortfall named, kept while at or above nextDebit (≤ RANGE). */
+        /** The debit ids the last applied voidShortfall named in the refused range, kept while ≥ nextDebit (≤ RANGE). */
         long[] voided = new long[0];
         /** The migration target (new Token, new vault) and when its decision arrived (0: none). */
         byte[] migrationToken;
@@ -611,8 +616,11 @@
          * kind 1 to a maker (not the zero key), kind 2 only against a kind-2 credit (to buybackFund). A valid debit not
          * named by voidShortfall must fit its own credit's backing, EXCHANGE − the residuals of the other open credits;
          * the first that does not is a shortfall, returned with nothing changed. With apply false nothing ever changes;
-         * with apply true (after a dry run gave -1) each valid debit lowers its credit's residual and is paid from
-         * EXCHANGE to its wallet or to buybackFund, or written off when named; the others are void, counted. Returns -1.
+         * with apply true (after a dry run gave -1) each valid debit lowers its credit's residual by its amount u and is
+         * paid from EXCHANGE to its wallet or to buybackFund: in full when its backing covers it (named or not), else
+         * (named, a bug) min(u, backing) with the rest written off (controller ruling, Task 18 fix round 1), so I5 stays
+         * exact and EXCHANGE + loss = Σ residuals + written off (I23). A debit that pays nothing is void; all counted.
+         * Returns -1.
          */
         long debits(long[][] d, byte[][] w, boolean apply) {
             java.util.TreeMap<Long, Long> left = new java.util.TreeMap<>();
@@ -628,50 +636,53 @@
                         : k == 1 ? !Arrays.equals(w[i], EXCHANGE) : r[0] == 2);
                 boolean v = false;
                 for (long x : voided) {
-                    v |= ok && x == d[i][0];
+                    v |= x == d[i][0];
                 }
-                if (ok && !v && ex - (rs - l) < u) {
+                long b = ex - (rs - l);
+                if (ok && !v && b < u) {
                     return d[i][0];
                 }
+                long p = ok ? Math.max(0, Math.min(u, b)) : 0;
                 if (ok) {
                     left.put(c, l - u);
                     rs -= u;
-                    ex -= v ? 0 : u;
+                    ex -= p;
                 }
                 if (apply) {
                     if (ok) {
                         settle(c, u);
+                        writtenOff += u - p;
                     }
-                    if (ok && !v) {
+                    if (p > 0) {
                         put(EXCHANGE, ex);
                         if (k == 2) {
-                            fund += u;
+                            fund += p;
                         } else {
-                            pay(w[i], u);
+                            pay(w[i], p);
                         }
                         paid++;
                     } else {
                         voids++;
-                        writtenOff += v ? u : 0;
                     }
                 }
             }
             if (apply) {
                 nextDebit = d[d.length - 1][0] + 1;
-                int n = 0;
-                for (long x : voided) {
-                    n += x >= nextDebit ? 1 : 0;
-                }
-                long[] keep = new long[n];
-                n = 0;
-                for (long x : voided) {
-                    if (x >= nextDebit) {
-                        keep[n++] = x;
-                    }
-                }
-                voided = keep;
+                voided = within(voided, nextDebit, Long.MAX_VALUE);
             }
             return -1;
+        }
+
+        /** The ids x of ids with lo ≤ x < lo + n, in order (n ≤ 0: none). */
+        static long[] within(long[] ids, long lo, long n) {
+            long[] k = new long[ids.length];
+            int m = 0;
+            for (long x : ids) {
+                if (x >= lo && x - lo < n) {
+                    k[m++] = x;
+                }
+            }
+            return Arrays.copyOf(k, m);
         }
 
         /** Counts the shortfall of range from at debit id, once per (fromId, debitId) in a row. */

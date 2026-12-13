@@ -351,8 +351,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * while the founders reach T, as every set 0 does, dailyCap ≤ cap / 5, `cap`; the vault view starts from its cap
      * and daily cap, L7); then SignerSet (`sets` target end), VaultView (T, the held view), MintOrder (T, below),
      * ExchangeDebits (T, debits below) and Decision (`decisions.token` target end; one applied below its proposalId
-     * window answers `late` in getCertDone; a migration's new Token must not be a contract of this bridge and its new
-     * vault neither this vault nor USDC_TOKEN, `address`). Mint and every other type `state` (N15).
+     * window answers `late` in getCertDone; a migration needs the held vault view's withdrawOnly, `state`, defence in
+     * depth, Task 18 fix round 1; its new Token must not be a contract of this bridge and its new vault neither this
+     * vault nor USDC_TOKEN, `address`). Mint and every other type `state` (N15).
      *
      * MintOrder (spec §5.5.3): Ledger.order checks the window (`done`, `limit` beyond it, never recorded), the hard caps
      * (`cap`) and to (`address`). Then net to `to`, fee to buybackFund, conversion to EXCHANGE with a credit of kind 1
@@ -426,6 +427,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 return debits(c);
             case Cert.C_DECISION:
                 if (c.u8(1) == K_MIGRATION) {
+                    if (!view.withdrawOnly) {
+                        throw Err.err("state", "withdrawOnly");
+                    }
                     int bar = Math.max(0, payload.indexOf('|'));
                     to(payload.substring(0, bar));
                     String v = payload.substring(bar + 1);
@@ -510,8 +514,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /**
      * count|fromId|debitId|voided|writtenOff (spec §5.5.2): the ranges refused for a shortfall (counted once per
-     * (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids a voidShortfall named
-     * still at or above the next debit id (comma-joined), the total written off from residuals (csUSDC).
+     * (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids of the refused range a
+     * voidShortfall named still at or above the next debit id (comma-joined), the total written off from residuals,
+     * the part of the named short debits their backing could not pay (csUSDC).
      */
     @Getter
     public String getShortfalls() {
@@ -2467,8 +2472,10 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      *   decimals (`mismatch`), within the hard caps (`cap`: bridgeFee ≤ 1 and minWithdrawal ≥ bridgeFee + 1, swapFee ≤
      *   1 %) at arrival and again at application (skipped then if no longer within); a raise 7 days after arrival, a
      *   lowering or a no-op at once; any other key -1 (`state`, L4);
-     * - voidShortfall (two thirds, 7 days): 1 to RANGE canonical debit ids, comma-joined (`limit` above, `mismatch`
-     *   otherwise); applied, they replace the voided list;
+     * - voidShortfall (two thirds, 7 days; bugs only, §3.3 item 28): 1 to RANGE canonical debit ids, comma-joined
+     *   (`limit` above, `mismatch` otherwise), only while a range is refused and pending (the last shortfall's fromId is
+     *   the next debit id) and only ids of that range, fromId to fromId + RANGE − 1 (`state` otherwise, at arrival);
+     *   applied, the ids still in the pending refused range replace the voided list (none if no range is refused then);
      * - every other kind is not held (-1).
      *
      * Task 17 folds in the burn requests (spec §5.5.1 `burns`, §5.5.4; Task 16) and the credit records to Exchange
@@ -2773,7 +2780,10 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 }
                 Enc.evm20(value);
             } else if (kind == K_VOID_SHORTFALL) {
-                ids(value);
+                long[] x = ids(value);
+                if (sfFrom != nextDebit || within(x, sfFrom, RANGE).length < x.length) {
+                    throw Err.err("state", "no refused range");
+                }
                 return Decisions.RISK_RAISE;
             } else if (kind != K_BLOCK) {
                 return -1;
@@ -2801,7 +2811,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                     }
                 }
             } else if (kind == K_VOID_SHORTFALL) {
-                voided = ids(value);
+                voided = within(ids(value), sfFrom, sfFrom == nextDebit ? RANGE : 0);
             } else {
                 if (!blocked) {
                     blocked = true;
@@ -3036,7 +3046,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         long sfFrom = -1;
         long sfDebit = -1;
         long writtenOff;
-        /** The debit ids the last applied voidShortfall named, kept while at or above nextDebit (≤ RANGE). */
+        /** The debit ids the last applied voidShortfall named in the refused range, kept while ≥ nextDebit (≤ RANGE). */
         long[] voided = new long[0];
         /** The migration target (new Token, new vault) and when its decision arrived (0: none). */
         byte[] migrationToken;
@@ -3050,8 +3060,11 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
          * kind 1 to a maker (not the zero key), kind 2 only against a kind-2 credit (to buybackFund). A valid debit not
          * named by voidShortfall must fit its own credit's backing, EXCHANGE − the residuals of the other open credits;
          * the first that does not is a shortfall, returned with nothing changed. With apply false nothing ever changes;
-         * with apply true (after a dry run gave -1) each valid debit lowers its credit's residual and is paid from
-         * EXCHANGE to its wallet or to buybackFund, or written off when named; the others are void, counted. Returns -1.
+         * with apply true (after a dry run gave -1) each valid debit lowers its credit's residual by its amount u and is
+         * paid from EXCHANGE to its wallet or to buybackFund: in full when its backing covers it (named or not), else
+         * (named, a bug) min(u, backing) with the rest written off (controller ruling, Task 18 fix round 1), so I5 stays
+         * exact and EXCHANGE + loss = Σ residuals + written off (I23). A debit that pays nothing is void; all counted.
+         * Returns -1.
          */
         long debits(long[][] d, byte[][] w, boolean apply) {
             java.util.TreeMap<Long, Long> left = new java.util.TreeMap<>();
@@ -3067,50 +3080,53 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                         : k == 1 ? !Arrays.equals(w[i], EXCHANGE) : r[0] == 2);
                 boolean v = false;
                 for (long x : voided) {
-                    v |= ok && x == d[i][0];
+                    v |= x == d[i][0];
                 }
-                if (ok && !v && ex - (rs - l) < u) {
+                long b = ex - (rs - l);
+                if (ok && !v && b < u) {
                     return d[i][0];
                 }
+                long p = ok ? Math.max(0, Math.min(u, b)) : 0;
                 if (ok) {
                     left.put(c, l - u);
                     rs -= u;
-                    ex -= v ? 0 : u;
+                    ex -= p;
                 }
                 if (apply) {
                     if (ok) {
                         settle(c, u);
+                        writtenOff += u - p;
                     }
-                    if (ok && !v) {
+                    if (p > 0) {
                         put(EXCHANGE, ex);
                         if (k == 2) {
-                            fund += u;
+                            fund += p;
                         } else {
-                            pay(w[i], u);
+                            pay(w[i], p);
                         }
                         paid++;
                     } else {
                         voids++;
-                        writtenOff += v ? u : 0;
                     }
                 }
             }
             if (apply) {
                 nextDebit = d[d.length - 1][0] + 1;
-                int n = 0;
-                for (long x : voided) {
-                    n += x >= nextDebit ? 1 : 0;
-                }
-                long[] keep = new long[n];
-                n = 0;
-                for (long x : voided) {
-                    if (x >= nextDebit) {
-                        keep[n++] = x;
-                    }
-                }
-                voided = keep;
+                voided = within(voided, nextDebit, Long.MAX_VALUE);
             }
             return -1;
+        }
+
+        /** The ids x of ids with lo ≤ x < lo + n, in order (n ≤ 0: none). */
+        static long[] within(long[] ids, long lo, long n) {
+            long[] k = new long[ids.length];
+            int m = 0;
+            for (long x : ids) {
+                if (x >= lo && x - lo < n) {
+                    k[m++] = x;
+                }
+            }
+            return Arrays.copyOf(k, m);
         }
 
         /** Counts the shortfall of range from at debit id, once per (fromId, debitId) in a row. */

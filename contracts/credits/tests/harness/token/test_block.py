@@ -81,6 +81,7 @@ def test_migrate_rules(deploy, clock):
     migrate_refused(t, ALICE, "10", BOB, EVM, "state")                  # not blocked
     block(t, clock)
     migrate_refused(t, ALICE, "10", BOB, EVM, "state")                  # blocked, no migration target
+    t.withdraw_only(clock)
     arrived = clock.now
     assert t.decide(2, tenv.K_MIGRATION, cm.b58(NEW_TOKEN), NEW_VAULT, executed_at=arrived - 1000) == "applied"
     assert t.c.get("getState").split("|")[1:3] == ["1", str(arrived)]  # the block's blockedAt is kept
@@ -109,6 +110,7 @@ def test_migrate_new_address_bridge_refused(deploy, clock):
     t = tenv.setup(deploy, clock)
     t.fund(ALICE, "100")
     block(t, clock)
+    t.withdraw_only(clock)
     for pid, (key, value) in enumerate(((cm.b58(tenv.addr("custody")), NEW_VAULT), (cm.b58(NEW_TOKEN), tenv.VAULT),
                                         (cm.b58(NEW_TOKEN), USDC), (cm.b58(bytes(32)), NEW_VAULT))):
         t.refused(t.decision(pid + 2, tenv.K_MIGRATION, key, value), "address")

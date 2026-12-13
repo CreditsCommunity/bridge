@@ -135,27 +135,107 @@ final class DebitsTest {
         Check.eq("2|0|0||0.000000", l.shortfallsText());
     }
 
-    /** voidShortfall: the named debits are void and written off from their credits' residuals; the range applies. */
+    /**
+     * voidShortfall: a named debit short of its backing pays what its backing holds, min(u, backing), and writes off
+     * only the rest from its credit's residual (controller ruling, Task 18 fix round 1); the range applies.
+     */
     static void testVoidedWrittenOff() {
         CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();
         l.open(1, B, ONE, 0L, 0L);
         l.credit(EX, ONE - 1);
         long[][] r = {d(0, 0, 1, 400_000L), d(1, 0, 0, 600_000L)};
         byte[][] w = {C, B};
+        l.shortfall(0, 1);
         l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "7", 1, 0L, 0L);       // another id: still short
         Check.eq(1L, l.debits(r, w, false));
         l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "1,9", 2, 0L, 0L);
-        Check.eq("0|-1|-1|1,9|0.000000", l.shortfallsText());
+        Check.eq("1|0|1|1,9|0.000000", l.shortfallsText());
         Check.eq(-1L, l.debits(r, w, true));
         Check.eq(400_000L, l.of(C));
-        Check.eq(-1L, l.of(B));
+        Check.eq(599_999L, l.of(B));                                     // the available part
         Check.eq(0L, l.residual(0));
         Check.eq(0, l.openCount());
-        Check.eq(599_999L, l.of(EX));
-        Check.eq("0|-1|-1|9|0.600000", l.shortfallsText());              // ids below nextDebit dropped
+        Check.eq(-1L, l.of(EX));
+        Check.eq("1|0|1|9|0.000001", l.shortfallsText());                // ids below nextDebit dropped
+        Check.eq(0L, l.voids);
+        Check.eq(2L, l.paid);
+        Check.eq(l.residuals + l.writtenOff, Math.max(0, l.of(EX)) + 1); // I23 after a bug: + the loss = + written off
+        i5i23Loss(l, 1, B, C);
+    }
+
+    /** I5 exact, and EXCHANGE + loss = Σ residuals + written off (spec l.3177). */
+    static void i5i23Loss(CsUsdcToken.Ledger l, long loss, byte[]... holders) {
+        long s = l.dust + l.fund + Math.max(0, l.of(EX));
+        for (byte[] h : holders) {
+            s += Math.max(0, l.of(h));
+        }
+        Check.eq(l.supply, s);
+        Check.eq(Math.max(0, l.of(EX)) + loss, l.residuals + l.writtenOff);
+    }
+
+    /** A named debit its backing covers is paid in full, nothing written off (voidShortfall is for bugs only). */
+    static void testNamedCoveredDebitPaid() {
+        CsUsdcToken.Ledger l = three();
+        l.shortfall(0, 0);
+        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "0,1", 1, 0L, 0L);
+        Check.eq(2, l.voided.length);
+        Check.eq(-1L, l.debits(new long[][] {d(0, 0, 0, 4 * ONE), d(1, 2, 2, ONE)}, new byte[][] {A, EX}, true));
+        Check.eq(4 * ONE, l.of(A));
+        Check.eq(ONE, l.fund);
+        Check.eq(0L, l.writtenOff);
+        Check.eq(2L, l.paid);
+        Check.eq(0L, l.voids);
+        i5i23(l, A, B, C);
+    }
+
+    /**
+     * Partial write-off: each named short debit pays min(u, backing), with kind 2 to buybackFund; a debit with no
+     * backing left pays nothing (void, all written off); I5 exact and EXCHANGE + loss = Σ residuals + written off.
+     */
+    static void testPartialWriteOff() {
+        CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();
+        l.open(0, A, 2 * ONE, 0L, 0L);
+        l.open(2, EX, ONE, 0L, 0L);
+        l.credit(EX, 2 * ONE);                                           // the bug: one csUSDC short
+        long[][] r = {d(0, 0, 0, ONE), d(1, 0, 0, ONE), d(2, 1, 2, 400_000L), d(3, 1, 2, 600_000L)};
+        byte[][] w = {A, A, EX, EX};
+        Check.eq(1L, l.debits(r, w, false));                             // credit 0's backing: 2 − 1 = 1 for debit 0
+        l.shortfall(0, 1);
+        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "1,2,3", 1, 0L, 0L);
+        Check.eq(-1L, l.debits(r, w, false));
+        Check.eq(-1L, l.debits(r, w, true));
+        // debit 0: backing 2 − 1 = 1, paid 1; debit 1: backing 1 − 1 = 0, nothing; debit 2: backing 1, paid 0.4;
+        // debit 3: backing 0.6, paid 0.6.
+        Check.eq(ONE, l.of(A));
+        Check.eq(ONE, l.fund);
+        Check.eq(ONE, l.writtenOff);
+        Check.eq(0L, l.residuals);
+        Check.eq(3L, l.paid);
         Check.eq(1L, l.voids);
-        Check.eq(1L, l.paid);
-        Check.eq(l.residuals + 600_000L, l.of(EX) + 1);                  // I23 after a bug: + the loss = + written off
+        i5i23Loss(l, ONE, A);
+    }
+
+    /**
+     * voidShortfall is bugs only: refused `state` at arrival unless a range is refused and pending (sfFrom = the next
+     * debit) and every id lies in that range [sfFrom, sfFrom + 63]; applied, only those ids are kept.
+     */
+    static void testVoidShortfallNeedsRefusedRange() {
+        CsUsdcToken.Ledger l = three();
+        Check.throwsPrefix("state", () -> l.risk(13, "", "0"));          // no refused range
+        Check.eq(-1L, l.debits(new long[][] {d(0, 0, 0, ONE)}, new byte[][] {A}, true));
+        l.shortfall(1, 3);
+        Check.eq(CsUsdcToken.Decisions.RISK_RAISE, l.risk(13, "", "1,3,64"));
+        Check.throwsPrefix("state", () -> l.risk(13, "", "0"));          // below the refused range
+        Check.throwsPrefix("state", () -> l.risk(13, "", "3,65"));       // beyond fromId + 63
+        Check.throwsPrefix("limit", () -> l.risk(13, "", "1,".repeat(64) + "1"));
+        Check.throwsPrefix("mismatch", () -> l.risk(13, "", "1,"));
+        l.shortfall(0, 0);                                               // an older refusal: not pending
+        Check.throwsPrefix("state", () -> l.risk(13, "", "1"));
+        l.apply(13, "", "1,3", 1, 0L, 0L);                               // applied with no pending range: nothing kept
+        Check.eq(0, l.voided.length);
+        l.shortfall(1, 3);
+        l.apply(13, "", "0,1,3,64,65", 2, 0L, 0L);
+        Check.eq("1,3,64", l.shortfallsText().split("\\|")[3]);
     }
 
     /** param: Token's three keys, the hard caps (`cap`), raise 7 days, lowering and no-op at once; others -1. */
@@ -199,14 +279,17 @@ final class DebitsTest {
     /** voidShortfall: 1 to 64 canonical ids (`limit` above, `mismatch` otherwise); MAX_VALUE holds 64 ids of 19 digits. */
     static void testVoidShortfallIds() {
         CsUsdcToken.Ledger t = new CsUsdcToken.Ledger();
+        long base = Long.MAX_VALUE - 63;
         StringBuilder b = new StringBuilder();
         for (int i = 0; i < 64; i++) {
             b.append(i == 0 ? "" : ",").append(Long.MAX_VALUE - i);
         }
         Check.eq(1279, b.length());
         Check.isTrue(b.length() <= CsUsdcToken.Decisions.MAX_VALUE, "64 ids fit MAX_VALUE");
+        t.nextDebit = base;
+        t.shortfall(base, base);
         Check.eq(CsUsdcToken.Decisions.RISK_RAISE, t.risk(13, "", b.toString()));
-        Check.throwsPrefix("limit", () -> t.risk(13, "", b + ",1"));
+        Check.throwsPrefix("limit", () -> t.risk(13, "", b + "," + base));
         for (String bad : new String[] {"", "1,", ",1", "01", "1 ", "+1", "9223372036854775808", "a"}) {
             Check.throwsPrefix("mismatch", () -> t.risk(13, "", bad));
         }

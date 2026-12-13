@@ -480,8 +480,8 @@ for the whole session. `compare_traces.py` ignores only the deploy-time token st
 The csUSDC ledger (spec §5.5, §5.14 step 6). Modules: `token/Ledger` (balances key32 ‖ units, allowances owner32 ‖
 spender32 ‖ 9-byte units, supply, dust and buybackFund in 10^-6 units, D24; since Task 16's lever 3 also the
 parameters `bridgeFee`, `minWithdrawal`, `swapFee` and the fixed `delayThreshold`, the mint-order window, the block and
-Token's decision target), `token/Credits` (credit records to Exchange; Task 15 opens the kind-1 credit of a conversion,
-Task 17 adds the others), `token/Burns` (the burn requests, Task 16), `shared/VaultView` and `lib/Decisions`. The state matrix is two row bits of the outer class
+Token's decision target; since Task 17 also the burn requests of Task 16 and the credit records to Exchange, which were
+the modules `token/Burns` and `token/Credits`: folded, −1,793 B), `shared/VaultView` and `lib/Decisions`. The state matrix is two row bits of the outer class
 (`OPEN`, `NOT_BLOCKED`). Task 15's `Orders`, `TokenParams`, `TokenGate` and the inner `Target` were folded in Task 16
 (lever 3); the ledger implements `Decisions.Target` (a nested class whose name sorts after the interface: the executor
 defines classes in name order, so the outer class could not). Wave 2 (`SET0_HASH`), forbids

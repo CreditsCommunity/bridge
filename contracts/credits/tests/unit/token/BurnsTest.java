@@ -22,43 +22,43 @@ final class BurnsTest {
     }
 
     static void testIdsFromZeroFieldsAndText() {
-        CsUsdcToken.Burns b = new CsUsdcToken.Burns();
-        Check.eq(0L, b.next);
-        Check.eq("", b.text(0));
-        Check.eq(0L, b.add(0, A, TO, 4_950_000L, Z32, new byte[20], 1_000L));
-        Check.eq(1L, b.next);
+        CsUsdcToken.Ledger b = new CsUsdcToken.Ledger();
+        Check.eq(0L, b.nextBurn);
+        Check.eq("", b.burnText(0));
+        Check.eq(0L, b.addBurn(0, A, TO, 4_950_000L, Z32, new byte[20], 1_000L));
+        Check.eq(1L, b.nextBurn);
         String f = "0|0|" + hex(A) + "|" + hex(TO) + "|4950000|" + hex(Z32) + "|0x" + "00".repeat(20);
-        Check.eq(f + "|1000", b.text(0));
-        Check.eq("", b.text(1));
-        Check.eq("", b.text(-1));
-        Check.eq(CsUsdcToken.Burns.REC, b.ring.length);      // the ring grows one record at a time
+        Check.eq(f + "|1000", b.burnText(0));
+        Check.eq("", b.burnText(1));
+        Check.eq("", b.burnText(-1));
+        Check.eq(CsUsdcToken.Ledger.BURN, b.ring.length);      // the ring grows one record at a time
     }
 
     /** Kind 1 carries creditsTo and fallback (migrate, Task 18). */
     static void testKindOneCarriesCreditsToAndFallback() {
-        CsUsdcToken.Burns b = new CsUsdcToken.Burns();
+        CsUsdcToken.Ledger b = new CsUsdcToken.Ledger();
         byte[] ct = Keys.key(3, 7);
         byte[] fb = new byte[20];
         fb[0] = 1;
-        b.add(1, A, TO, 7L, ct, fb, 5L);
-        Check.eq("0|1|" + hex(A) + "|" + hex(TO) + "|7|" + hex(ct) + "|" + hex(fb) + "|5", b.text(0));
+        b.addBurn(1, A, TO, 7L, ct, fb, 5L);
+        Check.eq("0|1|" + hex(A) + "|" + hex(TO) + "|7|" + hex(ct) + "|" + hex(fb) + "|5", b.burnText(0));
     }
 
     /** The last 512 kept, older ones gone (no root: the archives and replay keep them, C1); the ring stays 512. */
     static void testLast512KeptOlderEvicted() {
-        CsUsdcToken.Burns b = new CsUsdcToken.Burns();
-        int k = CsUsdcToken.Burns.KEPT;
+        CsUsdcToken.Ledger b = new CsUsdcToken.Ledger();
+        int k = CsUsdcToken.Ledger.KEPT;
         for (int i = 0; i < k + 3; i++) {
-            Check.eq((long) i, b.add(0, A, TO, i + 1L, Z32, new byte[20], i));
+            Check.eq((long) i, b.addBurn(0, A, TO, i + 1L, Z32, new byte[20], i));
         }
-        Check.eq(k * CsUsdcToken.Burns.REC, b.ring.length);
+        Check.eq(k * CsUsdcToken.Ledger.BURN, b.ring.length);
         for (int i = 0; i < 3; i++) {
-            Check.eq("", b.text(i));
+            Check.eq("", b.burnText(i));
         }
-        Check.isTrue(b.text(3).startsWith("3|0|"), "id 3 kept");
-        Check.isTrue(b.text(k + 2).endsWith("|" + (k + 3) + "|" + hex(Z32) + "|0x" + "00".repeat(20) + "|" + (k + 2)),
+        Check.isTrue(b.burnText(3).startsWith("3|0|"), "id 3 kept");
+        Check.isTrue(b.burnText(k + 2).endsWith("|" + (k + 3) + "|" + hex(Z32) + "|0x" + "00".repeat(20) + "|" + (k + 2)),
                 "the newest kept");
-        Check.eq("", b.text(k + 3));
+        Check.eq("", b.burnText(k + 3));
     }
 
     /** The fee to the fund, the net burnt, a rest below 0.01 to the dust; every refusal before any change. */

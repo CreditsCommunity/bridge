@@ -40,8 +40,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     final Core core = new Core();
     final Ledger ledger = new Ledger();
-    final Credits credits = new Credits();
-    final Burns burns = new Burns();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -87,7 +85,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
             snap.take(now, new long[] {ledger.supply, Math.max(0, ledger.of(Ledger.EXCHANGE)), ledger.dust, ledger.fund,
-                credits.residuals, credits.next, linked() ? core.copy.nonce : -1}, ends);
+                ledger.residuals, ledger.nextCredit, linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
             decisions.runDue(now, false, ledger, b);
@@ -251,8 +249,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /** Records burn request w (burnForEvm; migrate in Task 18) and adds it to the `burns` source end (R3 leaf). */
     private long burn(int kind, byte[] from, byte[] to, long net, byte[] creditsTo, byte[] fallback, long now) {
-        long w = burns.add(kind, from, to, net, creditsTo, fallback, now);
-        String t = burns.text(w);
+        long w = ledger.addBurn(kind, from, to, net, creditsTo, fallback, now);
+        String t = ledger.burnText(w);
         ends[BURNS].add(Long.toString(w), Cert.hashStruct(Cert.parse("Burn", t.substring(0, t.lastIndexOf('|')), "", bridge())));
         return w;
     }
@@ -344,7 +342,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                     net += fee + conv;
                     fee = 0;
                     conv = 0;
-                } else if (credits.full()) {
+                } else if (ledger.full()) {
                     net += conv;
                     conv = 0;
                 }
@@ -352,9 +350,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 ledger.toFund(fee);
                 if (conv > 0) {
                     ledger.credit(Ledger.EXCHANGE, conv);
-                    long id = credits.open(1, to, conv, c.u64(5), now);
+                    long id = ledger.open(1, to, conv, c.u64(5), now);
                     ends[CREDITS].add(Long.toString(id), Cert.hashStruct(Cert.parse("ExchangeCredit",
-                            Credits.fields(id, credits.recs.get(id)), "", bridge())));
+                            ledger.creditFields(id), "", bridge())));
                 }
                 ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
                 return "applied";
@@ -385,15 +383,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public String getBounds() {
         return ledger.holders() + "/" + Ledger.MAX_HOLDERS + "|" + ledger.allow.length / Ledger.ALW + "/"
-                + Ledger.MAX_ALLOWANCES + "|" + credits.open + "/" + Credits.MAX_OPEN + "|" + credits.recs.size() + "/"
-                + (Credits.MAX_OPEN + Credits.KEPT) + "|" + decisions.pending.size() + "/" + Decisions.MAX_PENDING + "|"
+                + Ledger.MAX_ALLOWANCES + "|" + ledger.open + "/" + Ledger.MAX_OPEN + "|" + ledger.recs.size() + "/"
+                + (Ledger.MAX_OPEN + Ledger.KEPT) + "|" + decisions.pending.size() + "/" + Decisions.MAX_PENDING + "|"
                 + decisions.seqs.last.size() + "/" + Decisions.MAX_SUBJECTS;
     }
 
     /** Token's ledgers: supply|exchange|dust|fund|residuals (I5: supply = Σ balances + dust + fund). */
     @Getter
     public String getAccounts() {
-        return bar(ledger.text(), Amt.dec(credits.residuals));
+        return bar(ledger.text(), Amt.dec(ledger.residuals));
     }
 
     /** bridgeFee|minWithdrawal|swapFee|delayThreshold. */
@@ -482,15 +480,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      */
     @Getter
     public String getBurn(long id) {
-        return burns.text(id);
+        return ledger.burnText(id);
     }
 
     /** The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. */
     @Getter
     public String getBurnsFrom(long id, int n) {
         StringBuilder b = new StringBuilder();
-        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < burns.next; k++) {
-            String t = burns.text(k);
+        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < ledger.nextBurn; k++) {
+            String t = ledger.burnText(k);
             if (!t.isEmpty()) {
                 b.append(b.length() == 0 ? "" : "\n").append(t);
             }
@@ -500,13 +498,13 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     @Getter
     public long getNextWithdrawalId() {
-        return burns.next;
+        return ledger.nextBurn;
     }
 
     /** id|kind|wallet|amount|price|time|residual of a kept credit record, or "". */
     @Getter
     public String getCredit(long id) {
-        return credits.text(id);
+        return ledger.creditText(id);
     }
 
     //@MODULES

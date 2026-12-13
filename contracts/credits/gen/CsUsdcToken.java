@@ -41,8 +41,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     final Core core = new Core();
     final Ledger ledger = new Ledger();
-    final Credits credits = new Credits();
-    final Burns burns = new Burns();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -88,7 +86,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
             snap.take(now, new long[] {ledger.supply, Math.max(0, ledger.of(Ledger.EXCHANGE)), ledger.dust, ledger.fund,
-                credits.residuals, credits.next, linked() ? core.copy.nonce : -1}, ends);
+                ledger.residuals, ledger.nextCredit, linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
             decisions.runDue(now, false, ledger, b);
@@ -252,8 +250,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /** Records burn request w (burnForEvm; migrate in Task 18) and adds it to the `burns` source end (R3 leaf). */
     private long burn(int kind, byte[] from, byte[] to, long net, byte[] creditsTo, byte[] fallback, long now) {
-        long w = burns.add(kind, from, to, net, creditsTo, fallback, now);
-        String t = burns.text(w);
+        long w = ledger.addBurn(kind, from, to, net, creditsTo, fallback, now);
+        String t = ledger.burnText(w);
         ends[BURNS].add(Long.toString(w), Cert.hashStruct(Cert.parse("Burn", t.substring(0, t.lastIndexOf('|')), "", bridge())));
         return w;
     }
@@ -345,7 +343,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                     net += fee + conv;
                     fee = 0;
                     conv = 0;
-                } else if (credits.full()) {
+                } else if (ledger.full()) {
                     net += conv;
                     conv = 0;
                 }
@@ -353,9 +351,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 ledger.toFund(fee);
                 if (conv > 0) {
                     ledger.credit(Ledger.EXCHANGE, conv);
-                    long id = credits.open(1, to, conv, c.u64(5), now);
+                    long id = ledger.open(1, to, conv, c.u64(5), now);
                     ends[CREDITS].add(Long.toString(id), Cert.hashStruct(Cert.parse("ExchangeCredit",
-                            Credits.fields(id, credits.recs.get(id)), "", bridge())));
+                            ledger.creditFields(id), "", bridge())));
                 }
                 ends[MINT_ORDERS].add(key, Cert.hashStruct(c));
                 return "applied";
@@ -386,15 +384,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     @Getter
     public String getBounds() {
         return ledger.holders() + "/" + Ledger.MAX_HOLDERS + "|" + ledger.allow.length / Ledger.ALW + "/"
-                + Ledger.MAX_ALLOWANCES + "|" + credits.open + "/" + Credits.MAX_OPEN + "|" + credits.recs.size() + "/"
-                + (Credits.MAX_OPEN + Credits.KEPT) + "|" + decisions.pending.size() + "/" + Decisions.MAX_PENDING + "|"
+                + Ledger.MAX_ALLOWANCES + "|" + ledger.open + "/" + Ledger.MAX_OPEN + "|" + ledger.recs.size() + "/"
+                + (Ledger.MAX_OPEN + Ledger.KEPT) + "|" + decisions.pending.size() + "/" + Decisions.MAX_PENDING + "|"
                 + decisions.seqs.last.size() + "/" + Decisions.MAX_SUBJECTS;
     }
 
     /** Token's ledgers: supply|exchange|dust|fund|residuals (I5: supply = Σ balances + dust + fund). */
     @Getter
     public String getAccounts() {
-        return bar(ledger.text(), Amt.dec(credits.residuals));
+        return bar(ledger.text(), Amt.dec(ledger.residuals));
     }
 
     /** bridgeFee|minWithdrawal|swapFee|delayThreshold. */
@@ -483,15 +481,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      */
     @Getter
     public String getBurn(long id) {
-        return burns.text(id);
+        return ledger.burnText(id);
     }
 
     /** The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. */
     @Getter
     public String getBurnsFrom(long id, int n) {
         StringBuilder b = new StringBuilder();
-        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < burns.next; k++) {
-            String t = burns.text(k);
+        for (long k = Math.max(0, id); k < Math.max(0, id) + Math.min(n, 100) && k < ledger.nextBurn; k++) {
+            String t = ledger.burnText(k);
             if (!t.isEmpty()) {
                 b.append(b.length() == 0 ? "" : "\n").append(t);
             }
@@ -501,13 +499,13 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     @Getter
     public long getNextWithdrawalId() {
-        return burns.next;
+        return ledger.nextBurn;
     }
 
     /** id|kind|wallet|amount|price|time|residual of a kept credit record, or "". */
     @Getter
     public String getCredit(long id) {
-        return credits.text(id);
+        return ledger.creditText(id);
     }
 
 //! module: Err
@@ -2258,7 +2256,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     }
 
 //! module: Ledger
-//! requires: Amt Cert Decisions Err Recs
+//! requires: Amt Cert Decisions Enc Err Recs
 //! consts: HOLDER_CAP
     /**
      * The csUSDC ledger (spec §5.5.1, §5.5.2; legacy Ledger, D24 packing): balances key32 ‖ units (BAL bytes), sorted
@@ -2282,6 +2280,19 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * mintedAbove), the block (blocked, blockedAt) and Token's decision target (§5.4, §5.5.5; Decisions 5 and 22): block
      * at a majority, at once (RISK_NOW); param, migration and voidShortfall `state: todo` until Task 18; every other
      * kind is not held (-1).
+     *
+     * Task 17 folds in the burn requests (spec §5.5.1 `burns`, §5.5.4; Task 16) and the credit records to Exchange
+     * (§5.5.1 `credits`, §5.5.2), one serialized object (Task 16 concern 1, size):
+     * - Burn requests: id = withdrawal id, from 0 (nextBurn is nextWithdrawalId). The last KEPT are kept in full in a
+     *   ring that grows to its bound; no bucket or fold roots (revision 9.6): an older request is kept by the relayers'
+     *   archives and can always be rebuilt by replaying Token's calls (C1). Never refused for the relayers' sake (N2).
+     *   Record: kind ‖ from32 ‖ to20 ‖ amount ‖ creditsTo32 ‖ fallback20 ‖ time (BURN bytes); a kind-0 request has
+     *   creditsTo and fallback zero.
+     * - Credit records: by credit id from 0 (as Exchange's debit ids), kind byte ‖ wallet32 ‖ amount ‖ price ‖ time ‖
+     *   residual (CREDIT bytes). A record is kept while open (residual > 0) and among the last KEPT ids; at most
+     *   MAX_OPEN are open. residuals is Σ residual of the open credits, the backing counter (Decision 25, review M-4).
+     *   The record carries what the debit rules of Task 18 need: its kind and its wallet (a kind-0 debit only against
+     *   a credit of kind 0 or 1 and only to its wallet; a kind-2 debit only against a kind-2 credit, to buybackFund).
      */
     static final class Ledger implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
@@ -2581,90 +2592,19 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         String text() {
             return decs(supply, Math.max(0, of(EXCHANGE)), dust, fund);
         }
-    }
 
-//! module: Credits
-//! requires: Amt Enc Recs
-    /**
-     * Token's credit records to Exchange (spec §5.5.1 `credits`, §5.5.2; plan Decision 25). Task 15 opens the kind-1
-     * credit of a mint order's conversion; Task 17 adds toExchange (kind 0) and the buyback slices (kind 2), Task 18
-     * the debits that lower and settle them. Record: kind ‖ wallet32 ‖ amount ‖ price ‖ time ‖ residual (REC bytes),
-     * by credit id from 0 (as Exchange's debit ids). A record is kept while open (residual > 0) and among the last
-     * KEPT ids; at most MAX_OPEN are open (a mint order's conversion is then added to its net, N1). residuals is
-     * Σ residual of the open credits, the backing counter of Decision 25.
-     */
-    static final class Credits implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
-        static final int MAX_OPEN = 1024;
+        // ---- burn requests (Task 16) ------------------------------------------------------------
+
         static final int KEPT = 512;
-        static final int REC = 80;
-        static final int AMOUNT = 40;
-        static final int RESIDUAL = 72;
-        final java.util.TreeMap<Long, byte[]> recs = new java.util.TreeMap<>();
-        long next;
-        int open;
-        long residuals;
-
-        boolean full() {
-            return open >= MAX_OPEN;
-        }
-
-        /** Records credit next of kind for wallet (units, price at now), open; evicts settled records out of KEPT. */
-        long open(int kind, byte[] wallet, long units, long price, long now) {
-            byte[] r = new byte[REC];
-            Recs.putLong(r, 0, kind);
-            System.arraycopy(wallet, 0, r, 8, 32);
-            Recs.putLong(r, AMOUNT, units);
-            Recs.putLong(r, 48, price);
-            Recs.putLong(r, 56, now);
-            Recs.putLong(r, RESIDUAL, units);
-            long id = next++;
-            recs.put(id, r);
-            open++;
-            residuals += units;
-            for (java.util.Iterator<byte[]> it = recs.headMap(next - KEPT).values().iterator(); it.hasNext(); ) {
-                if (Recs.getLong(it.next(), RESIDUAL) == 0) {
-                    it.remove();
-                }
-            }
-            return id;
-        }
-
-        /** The ExchangeCredit fields after bridge (creditId|kind|wallet|amount|price) of record r, as created (R3). */
-        static String fields(long id, byte[] r) {
-            return bar(id, Recs.getLong(r, 0), Enc.of(Recs.slice(r, 8, 32)), Recs.getLong(r, AMOUNT), Recs.getLong(r, 48));
-        }
-
-        /** getCredit: id|kind|wallet|amount|price|time|residual, "" when not kept. */
-        String text(long id) {
-            byte[] r = recs.get(id);
-            return r == null ? "" : bar(id, Recs.getLong(r, 0), Enc.encode(Recs.slice(r, 8, 32)),
-                    Amt.dec(Recs.getLong(r, AMOUNT)), Amt.dec(Recs.getLong(r, 48)), Recs.getLong(r, 56),
-                    Amt.dec(Recs.getLong(r, RESIDUAL)));
-        }
-    }
-
-//! module: Burns
-//! requires: Enc Recs
-    /**
-     * Token's burn requests (spec §5.5.1 `burns`, §5.5.4; plan Task 16): id = withdrawal id, from 0 (`next` is
-     * nextWithdrawalId). The last KEPT requests are kept in full in a ring that grows to its bound; there are no bucket
-     * or fold roots (revision 9.6): an older request is kept by the relayers' archives and can always be rebuilt by
-     * replaying Token's calls (C1). Never refused for the relayers' sake (N2, no throttle). Record: kind ‖ from32 ‖ to20
-     * ‖ amount ‖ creditsTo32 ‖ fallback20 ‖ time (REC bytes); a kind-0 request has creditsTo and fallback zero.
-     */
-    static final class Burns implements java.io.Serializable {
-        private static final long serialVersionUID = 1L;
-        static final int KEPT = 512;
-        static final int REC = 121;
+        static final int BURN = 121;
         byte[] ring = Recs.EMPTY;
-        long next;
+        long nextBurn;
 
-        /** Records request next (kind, from, to, the net units, creditsTo, fallback, at now) and returns its id. */
-        long add(int kind, byte[] from, byte[] to, long units, byte[] creditsTo, byte[] fallback, long now) {
-            int o = (int) (next % KEPT) * REC;
+        /** Records burn request nextBurn (kind, from, to, the net units, creditsTo, fallback, at now); returns its id. */
+        long addBurn(int kind, byte[] from, byte[] to, long units, byte[] creditsTo, byte[] fallback, long now) {
+            int o = (int) (nextBurn % KEPT) * BURN;
             if (o == ring.length) {
-                ring = Arrays.copyOf(ring, o + REC);
+                ring = Arrays.copyOf(ring, o + BURN);
             }
             ring[o] = (byte) kind;
             System.arraycopy(from, 0, ring, o + 1, 32);
@@ -2673,21 +2613,70 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             System.arraycopy(creditsTo, 0, ring, o + 61, 32);
             System.arraycopy(fallback, 0, ring, o + 93, 20);
             Recs.putLong(ring, o + 113, now);
-            return next++;
+            return nextBurn++;
         }
 
         /**
          * getBurn: the Burn relay fields after bridge (withdrawalId|kind|from|to|amount|creditsTo|fallback; bytes32 and
          * address as 0x hex, amount in 10^-6 units) of request id as created (R3), then |time; "" when not kept.
          */
-        String text(long id) {
-            if (id < Math.max(0, next - KEPT) || id >= next) {
+        String burnText(long id) {
+            if (id < Math.max(0, nextBurn - KEPT) || id >= nextBurn) {
                 return "";
             }
-            int o = (int) (id % KEPT) * REC;
+            int o = (int) (id % KEPT) * BURN;
             return bar(id, ring[o], Enc.of(Recs.slice(ring, o + 1, 32)), Enc.of(Recs.slice(ring, o + 33, 20)),
                     Recs.getLong(ring, o + 53), Enc.of(Recs.slice(ring, o + 61, 32)), Enc.of(Recs.slice(ring, o + 93, 20)),
                     Recs.getLong(ring, o + 113));
+        }
+
+        // ---- credit records (Tasks 15, 17) ------------------------------------------------------
+
+        static final int MAX_OPEN = 1024;
+        static final int CREDIT = 65;
+        static final int AMOUNT = 33;
+        static final int RESIDUAL = 57;
+        final java.util.TreeMap<Long, byte[]> recs = new java.util.TreeMap<>();
+        long nextCredit;
+        int open;
+        long residuals;
+
+        boolean full() {
+            return open >= MAX_OPEN;
+        }
+
+        /** Records credit nextCredit of kind for wallet (units, price at now), open; evicts settled records out of KEPT. */
+        long open(int kind, byte[] wallet, long units, long price, long now) {
+            byte[] r = new byte[CREDIT];
+            r[0] = (byte) kind;
+            System.arraycopy(wallet, 0, r, 1, 32);
+            Recs.putLong(r, AMOUNT, units);
+            Recs.putLong(r, 41, price);
+            Recs.putLong(r, 49, now);
+            Recs.putLong(r, RESIDUAL, units);
+            long id = nextCredit++;
+            recs.put(id, r);
+            open++;
+            residuals += units;
+            for (java.util.Iterator<byte[]> it = recs.headMap(nextCredit - KEPT).values().iterator(); it.hasNext(); ) {
+                if (Recs.getLong(it.next(), RESIDUAL) == 0) {
+                    it.remove();
+                }
+            }
+            return id;
+        }
+
+        /** The ExchangeCredit fields after bridge (creditId|kind|wallet|amount|price) of credit id as created (R3). */
+        String creditFields(long id) {
+            byte[] r = recs.get(id);
+            return bar(id, r[0], Enc.of(Recs.slice(r, 1, 32)), Recs.getLong(r, AMOUNT), Recs.getLong(r, 41));
+        }
+
+        /** getCredit: id|kind|wallet|amount|price|time|residual, "" when not kept. */
+        String creditText(long id) {
+            byte[] r = recs.get(id);
+            return r == null ? "" : bar(id, r[0], Enc.encode(Recs.slice(r, 1, 32)), Amt.dec(Recs.getLong(r, AMOUNT)),
+                    Amt.dec(Recs.getLong(r, 41)), Recs.getLong(r, 49), Amt.dec(Recs.getLong(r, RESIDUAL)));
         }
     }
 }

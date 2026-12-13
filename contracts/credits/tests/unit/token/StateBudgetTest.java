@@ -61,18 +61,18 @@ final class StateBudgetTest {
         }
         x.ledger.above = Long.MAX_VALUE / 2 + CsUsdcToken.Done.WINDOW;
         // 1,024 open credit records and 512 settled ones kept
-        for (int i = 0; i < CsUsdcToken.Credits.MAX_OPEN + CsUsdcToken.Credits.KEPT; i++) {
-            byte[] r = new byte[CsUsdcToken.Credits.REC];
+        for (int i = 0; i < CsUsdcToken.Ledger.MAX_OPEN + CsUsdcToken.Ledger.KEPT; i++) {
+            byte[] r = new byte[CsUsdcToken.Ledger.CREDIT];
             java.util.Arrays.fill(r, (byte) 0x7f);
-            x.credits.recs.put(Long.MAX_VALUE / 2 - 4096 + 2L * i, r);
+            x.ledger.recs.put(Long.MAX_VALUE / 2 - 4096 + 2L * i, r);
         }
-        x.credits.open = CsUsdcToken.Credits.MAX_OPEN;
-        x.credits.next = Long.MAX_VALUE / 2;
-        x.credits.residuals = Long.MAX_VALUE / 4;
+        x.ledger.open = CsUsdcToken.Ledger.MAX_OPEN;
+        x.ledger.nextCredit = Long.MAX_VALUE / 2;
+        x.ledger.residuals = Long.MAX_VALUE / 4;
         // the last 512 burn requests in full (Task 16; no roots, revision 9.6)
-        x.burns.ring = new byte[CsUsdcToken.Burns.KEPT * CsUsdcToken.Burns.REC];
-        java.util.Arrays.fill(x.burns.ring, (byte) 0x7f);
-        x.burns.next = Long.MAX_VALUE / 2;
+        x.ledger.ring = new byte[CsUsdcToken.Ledger.KEPT * CsUsdcToken.Ledger.BURN];
+        java.util.Arrays.fill(x.ledger.ring, (byte) 0x7f);
+        x.ledger.nextBurn = Long.MAX_VALUE / 2;
         // 16 pending decisions and the subject table full
         for (int i = 0; i < CsUsdcToken.Decisions.MAX_PENDING; i++) {
             CsUsdcToken.Decisions.Pending p = new CsUsdcToken.Decisions.Pending();
@@ -116,8 +116,8 @@ final class StateBudgetTest {
         BudgetSupport.part("balances (" + CsUsdcToken.Ledger.MAX_HOLDERS + " and EXCHANGE)", x.ledger.bal);
         BudgetSupport.part("mint-order window", x.ledger.done);
         BudgetSupport.part("allowances (512)", x.ledger.allow);
-                BudgetSupport.part("credit records (1,024 open, 512 kept)", x.credits);
-        BudgetSupport.part("burn requests (512)", x.burns);
+        BudgetSupport.part("credit records (1,024 open, 512 kept)", x.ledger.recs);
+        BudgetSupport.part("burn requests (512)", x.ledger.ring);
         BudgetSupport.part("decisions (16 pending, 256 subjects), window, late ring", new Object[] {x.decisions,
             x.decisionWin, x.late});
         BudgetSupport.part("vault view", x.view);

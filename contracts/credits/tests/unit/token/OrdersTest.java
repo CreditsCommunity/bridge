@@ -43,32 +43,32 @@ final class OrdersTest {
     }
 
     static void testCreditRecordsOpenAndKept() {
-        CsUsdcToken.Credits c = new CsUsdcToken.Credits();
+        CsUsdcToken.Ledger c = new CsUsdcToken.Ledger();
         Check.eq(0L, c.open(1, TO, 5_000_000L, 70_000L, 1_000L));
         Check.eq(1L, c.open(1, TO, 1L, 0L, 2_000L));
         Check.eq(2, c.open);
         Check.eq(5_000_001L, c.residuals);
-        Check.eq(Keys.wallet(1, 0), c.text(0).split("\\|")[2]);
-        Check.eq("0|1|" + Keys.wallet(1, 0) + "|5.000000|0.070000|1000|5.000000", c.text(0));
-        Check.eq("", c.text(2));
-        Check.eq("1|1|0x" + hex(TO) + "|1|0", CsUsdcToken.Credits.fields(1, c.recs.get(1L)));
+        Check.eq(Keys.wallet(1, 0), c.creditText(0).split("\\|")[2]);
+        Check.eq("0|1|" + Keys.wallet(1, 0) + "|5.000000|0.070000|1000|5.000000", c.creditText(0));
+        Check.eq("", c.creditText(2));
+        Check.eq("1|1|0x" + hex(TO) + "|1|0", c.creditFields(1));
         Check.isTrue(!c.full());
-        c.open = CsUsdcToken.Credits.MAX_OPEN;
+        c.open = CsUsdcToken.Ledger.MAX_OPEN;
         Check.isTrue(c.full());
     }
 
     /** An open record stays past the last 512; a settled one older than them goes. */
     static void testSettledEvictedOpenKept() {
-        CsUsdcToken.Credits c = new CsUsdcToken.Credits();
+        CsUsdcToken.Ledger c = new CsUsdcToken.Ledger();
         c.open(1, TO, 7L, 0L, 0L);
         c.open(1, TO, 9L, 0L, 0L);
-        CsUsdcToken.Recs.putLong(c.recs.get(1L), CsUsdcToken.Credits.RESIDUAL, 0L);   // credit 1 settled (Task 18)
-        for (int i = 2; i < CsUsdcToken.Credits.KEPT + 2; i++) {
+        CsUsdcToken.Recs.putLong(c.recs.get(1L), CsUsdcToken.Ledger.RESIDUAL, 0L);   // credit 1 settled (Task 18)
+        for (int i = 2; i < CsUsdcToken.Ledger.KEPT + 2; i++) {
             c.open(1, TO, 1L, 0L, 0L);
         }
         Check.isTrue(c.recs.containsKey(0L), "open credit 0 kept");
         Check.isTrue(!c.recs.containsKey(1L), "settled credit 1 evicted");
-        Check.eq(CsUsdcToken.Credits.KEPT + 1, c.recs.size());
+        Check.eq(CsUsdcToken.Ledger.KEPT + 1, c.recs.size());
     }
 
     private static String hex(byte[] b) {

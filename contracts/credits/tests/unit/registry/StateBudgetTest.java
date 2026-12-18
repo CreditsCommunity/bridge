@@ -5,9 +5,8 @@
  * channel ends with the four `flags` windows, and two snapshots. Tasks 25 and 26 extend it (conditions, outcomes, flags,
  * pending decisions).
  *
- * The joint bound of the keys: every record, live or compacted, registered at least one of the 2,048 keys (M1), so 64
- * live records with 16 keys (1,024) leave 1,024 compacted records with a floors row each; the loose bound of 2,048
- * rows with 1,024 live keys cannot occur together and is printed for reference.
+ * Keys: the 2,048 of the history are the keys that entered a signer set (applications consume none); the floors rows
+ * are capped at 1,024 (the oldest dropped).
  */
 final class StateBudgetTest {
 
@@ -144,8 +143,8 @@ final class StateBudgetTest {
         }
         Check.eq(2048, CsUsdcRegistry.Registry.MAX_HISTORY);
         Check.eq(2048, x.registry.signerCount());
-        // the keys of the live records and the compacted ones add up to the 2,048 of the bridge's life (one at least each)
-        Check.eq(2048, 64 * CsUsdcRegistry.Registry.MAX_KEYS + x.registry.floors.length / CsUsdcRegistry.Registry.FR);
+        Check.eq(1024, CsUsdcRegistry.Registry.MAX_FLOORS);
+        Check.eq(1024, x.registry.floors.length / CsUsdcRegistry.Registry.FR);
         Check.eq(64, CsUsdcRegistry.Sets.KEEP);
         Check.eq(64, x.registry.sets.recs.size());
         Check.eq(256, x.registry.sets.older.length / 32);
@@ -160,8 +159,6 @@ final class StateBudgetTest {
         BudgetSupport.part("channel ends (10), flag windows (4) and snapshots", new Object[] {x.ends, x.flagWins, x.snap});
         int size = BudgetSupport.serializedSize(x);
         BudgetSupport.assertBudget("CsUsdcRegistry", size, 550_000);
-        // the loose bound, not reachable together with 1,024 live keys, for reference
-        System.out.println("    loose bound with 2,048 floors rows: " + BudgetSupport.serializedSize(worstCase(2048)) + " B");
     }
 
     static int liveSlots(CsUsdcRegistry.Sets s) {

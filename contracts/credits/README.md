@@ -275,7 +275,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **81,226** | 32 | **83,307** |
 | **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
-| **`CsUsdcRegistry`** (pruned; records with every `Bind`, signer sets, status counter, versions, getters; no `relay`, bootstrap or inputs yet) | 24 | **61,381** | 22 | **62,800** |
+| **`CsUsdcRegistry`** (pruned; records with every `Bind`, signer sets, status counter, versions, getters; no `relay`, bootstrap or inputs yet) | 24 | **62,097** | 22 | **63,516** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -768,8 +768,12 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
   record. Each key keeps its latest `Bind` (190 B: signer, csReturn, nonce, both signatures); a csReturn change replaces
   the current key's entry with the next nonce and the walletSig alone. A record leaves by `compact`: Cancelled and Exited at
   once; its node wallet keeps a row `nonce floor | last RelayerStatus` (105 B), which a new application consumes.
-- **Keys**: at most 2,048 in the bridge's life (M1, Custody's history holds no more): the 2,049th distinct key is `limit`
-  as a new application or a rotation; a key already held is `address` (checked first, never counted twice).
+- **Keys**: the 2,048 of the bridge's life (M1; Custody records no more) count keys that enter a signer set: activation
+  (`Registry.enter`, Task 25) and rotation. Applications, cancels and rejections consume none (security review). The
+  2,049th distinct key is `limit` on the rotation or activation (the application stays); a key already in a set is `address`
+  as a new key and never counts twice. A key of a live record is refused too. `floors` is capped at 1,024 rows (oldest dropped).
+- **Application lifetime** (SPEC-AMEND T38): an Applied record lapses (Cancelled, published, compacted, lazily in `begin`)
+  at `voteEnd` in Normal and 30 days after applying in Bootstrap, freeing its slot of the 8; one open application per node wallet.
 - **Status counter**: every changed record is published once per call as a `RelayerStatus` with the next global seq, in id
   order, at the `statuses` source end (key `nodeWallet:seq`); `getRelayerStatus(nodeWallet)` shows the last one (a record's,
   or the row a compacted record left). A relayer in `Exiting` becomes `Exited` 30 days after `exitAt` (lazy, SPEC-AMEND T38:
@@ -782,11 +786,10 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
 - **Getters** (JSON): `getRelayers`, `getRelayer(id)` (legacy keys that remain, `inactiveSince` included), `getBind(id, k)`,
   `getRelayerStatus(nodeWallet)`, `getSignerSet(nonce)` (-1 latest; an older nonce answers its hash), `getApplyNonce`,
   `getVersions`, `getState`, `getSnapshot`, `getChannels`, `getTime`.
-- **Size** (Task 24): 61,381 B pruned (stream 62,800 B). **Projection** after Tasks 25-26: Boot, Genesis, `Decisions`,
+- **Size** (Task 24): 62,097 B pruned (stream 63,516 B). **Projection** after Tasks 25-26: Boot, Genesis, `Decisions`,
   `relay` for six more types and the status rules, about 15-20 KB: 80-85 KB, as the spec estimates.
 - **State** (`StateBudgetTest.testRegistryWorstCase`): 496,553 B (asserted bound 550,000 B): 64 x 16 `Bind`s 238 KB, the
-  2,048 keys and 1,024 floors rows 149 KB, 64 + 256 sets with their pool 104 KB. The 2,048 keys are shared by live and
-  compacted records, so 2,048 rows cannot coexist with 1,024 live keys (that loose bound would be 604 KB).
+  2,048 keys and 1,024 floors rows 149 KB, 64 + 256 sets with their pool 104 KB.
 - Tests: `tests/unit.sh registry` (`RegistryTest`, `SetsTest`, `StateBudgetTest`), `tests/harness/registry/`
   (`test_registry.py`; the rules of an Active relayer run at module level until Task 25 makes a relayer Active).
 

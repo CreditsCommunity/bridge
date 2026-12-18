@@ -55,7 +55,7 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot
-     * (signer-set nonce, Active count, §7.6) and the Exiting records 30 days past their exit (Exited). Then the gate
+     * (signer-set nonce, Active count, §7.6) the Exiting records 30 days past their exit (Exited) and the Applied records past their lifetime (Cancelled). Then the gate
      * (§5.12).
      */
     private long begin(int method) {
@@ -66,6 +66,9 @@ public class CsUsdcRegistry extends SmartContract {
         }
         for (Relayer r = registry.dueExit(now); r != null && b.take(); r = registry.dueExit(now)) {
             registry.setStatus(r, Registry.EXITED, now);
+        }
+        for (Relayer r = registry.dueLapse(now); r != null && b.take(); r = registry.dueLapse(now)) {
+            registry.setStatus(r, Registry.CANCELLED, now);
         }
         RegistryGate.check(method, core.state, blocked);
         return now;

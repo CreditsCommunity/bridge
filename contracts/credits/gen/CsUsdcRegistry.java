@@ -56,7 +56,7 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot
-     * (signer-set nonce, Active count, §7.6) and the Exiting records 30 days past their exit (Exited). Then the gate
+     * (signer-set nonce, Active count, §7.6) the Exiting records 30 days past their exit (Exited) and the Applied records past their lifetime (Cancelled). Then the gate
      * (§5.12).
      */
     private long begin(int method) {
@@ -67,6 +67,9 @@ public class CsUsdcRegistry extends SmartContract {
         }
         for (Relayer r = registry.dueExit(now); r != null && b.take(); r = registry.dueExit(now)) {
             registry.setStatus(r, Registry.EXITED, now);
+        }
+        for (Relayer r = registry.dueLapse(now); r != null && b.take(); r = registry.dueLapse(now)) {
+            registry.setStatus(r, Registry.CANCELLED, now);
         }
         RegistryGate.check(method, core.state, blocked);
         return now;
@@ -1563,8 +1566,9 @@ public class CsUsdcRegistry extends SmartContract {
      * signer sets and the global status counter (spec §5.8; legacy Registry). Records leave only by compact(): the node
      * wallet's last Bind nonce and last published RelayerStatus stay in a row of `floors` (so no signature made for the
      * record passes again and the final status stays readable), the Polygon wallet becomes free, the key never (M1).
-     * Keys: at most MAX_HISTORY = 2,048 in the bridge's life (M1, Custody records no more), at most 16 per record; every
-     * record registers at least one, so at most 2,048 rows in `floors`.
+     * Keys: `history` holds the keys that entered a signer set (Custody records exactly those, so at most MAX_HISTORY = 2,048
+     * in the bridge's life, M1); an application, a cancel or a rejection never consumes it; at most 16 keys per record.
+     * `floors` keeps at most MAX_FLOORS = 1,024 rows (the oldest published status is dropped when full).
      */
     static final class Registry implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -1577,6 +1581,8 @@ public class CsUsdcRegistry extends SmartContract {
         static final int MAX_APPLIED = 8;
         static final int MAX_KEYS = 16;
         static final int MAX_HISTORY = 2048;
+        static final int MAX_FLOORS = 1024;
+        static final long BOOT_LIFE_MS = 30 * 86_400_000L;
         static final int MAX_URL = 200;
         static final int MAX_API = 128;
         static final int MAX_LIST = 100;
@@ -1654,16 +1660,27 @@ public class CsUsdcRegistry extends SmartContract {
             return bad;
         }
 
+        /** True when a live record holds the key in any of its Binds. */
+        private boolean liveKey(byte[] k) {
+            for (Relayer r : relayers.values()) {
+                for (int i = 0; i < r.keys(); i++) {
+                    if (Recs.cmp(r.binds, i * Relayer.BL, k, 20) == 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         /**
-         * A signer key that may be registered now for a relayer with this Polygon wallet (M1): not the wallet, never
-         * registered before, not the Polygon wallet of a record, and below the 2,048 of the bridge's life (`limit`).
-         * A key already held is refused before the count, so it never counts twice.
+         * A signer key that may be registered now for a relayer with this Polygon wallet (M1): not the wallet, not
+         * a key that was in a set (history) or is in a live record's Binds, not the Polygon wallet of a record.
          */
         private void checkSigner(byte[] signer, byte[] wallet) {
             if (java.util.Arrays.equals(signer, wallet)) {
                 throw Err.err("address", "evmSigner is evmWallet");
             }
-            if (hasSigner(signer)) {
+            if (hasSigner(signer) || liveKey(signer)) {
                 throw Err.err("address", "signer key registered before");
             }
             for (Relayer r : relayers.values()) {
@@ -1671,8 +1688,18 @@ public class CsUsdcRegistry extends SmartContract {
                     throw Err.err("address", "signer key is a relayer's evmWallet");
                 }
             }
-            if (signerCount() >= MAX_HISTORY) {
-                throw Err.err("limit", "signer keys");
+        }
+
+        /**
+         * A key enters a signer set (activation or rotation): it joins the history once; the 2,049th distinct key is
+         * `limit` and the caller's activation or rotation is refused (the application stays); a held key never counts again.
+         */
+        void enter(byte[] k) {
+            if (!hasSigner(k)) {
+                if (signerCount() >= MAX_HISTORY) {
+                    throw Err.err("limit", "signer-set keys");
+                }
+                addSigner(k);
             }
         }
 
@@ -1686,11 +1713,11 @@ public class CsUsdcRegistry extends SmartContract {
                     throw Err.err("address", "evmWallet bound to another relayer");
                 }
             }
-            if (hasSigner(wallet)) {
+            if (hasSigner(wallet) || liveKey(wallet)) {
                 throw Err.err("address", "evmWallet is a registered signer key");
             }
             checkSigner(signer, wallet);
-            if (count(APPLIED) >= MAX_APPLIED) {
+            if (count(APPLIED) >= MAX_APPLIED) {   // lapsed ones are cancelled by begin before this
                 throw Err.err("limit", "applications");
             }
             if (relayers.size() >= MAX) {
@@ -1731,7 +1758,6 @@ public class CsUsdcRegistry extends SmartContract {
             if (i >= 0) {
                 floors = Recs.remove(floors, FR, i);
             }
-            addSigner(signer);
             relayers.put(r.id, r);
             return r;
         }
@@ -1752,13 +1778,16 @@ public class CsUsdcRegistry extends SmartContract {
             if (r.keys() >= MAX_KEYS) {
                 throw Err.err("limit", "keys of one record");
             }
+            if (signerCount() >= MAX_HISTORY) {
+                throw Err.err("limit", "signer-set keys");
+            }
         }
 
         /** The new key's Bind (both signatures, the unchanged csReturn, the record's nonce), which then grows. */
         void rotate(Relayer r, byte[] signer, String walletSig, String signerSig) {
             r.binds = Recs.insert(r.binds, Relayer.BL, r.keys(), entry(signer, r.cs, r.nonce, walletSig, signerSig));
             r.nonce++;
-            addSigner(signer);
+            enter(signer);
         }
 
         /** A new csReturn on the current key: its latest Bind becomes (cs, nonce, walletSig alone); published. */
@@ -1900,6 +1929,14 @@ public class CsUsdcRegistry extends SmartContract {
             Recs.putLong(row, 89, r.voteStart);
             Recs.putLong(row, 97, r.voteEnd);
             int i = Recs.find(floors, FR, r.node, 32);
+            if (i < 0 && floors.length / FR >= MAX_FLOORS) {
+                int old = 0;
+                for (int j = 1; j < floors.length / FR; j++) {
+                    old = Recs.getLong(floors, j * FR + 40) < Recs.getLong(floors, old * FR + 40) ? j : old;
+                }
+                floors = Recs.remove(floors, FR, old);
+                i = Recs.find(floors, FR, r.node, 32);
+            }
             floors = i >= 0 ? Recs.insert(Recs.remove(floors, FR, i), FR, i, row) : Recs.insert(floors, FR, -i - 1, row);
             relayers.remove(r.id);
         }
@@ -1923,6 +1960,16 @@ public class CsUsdcRegistry extends SmartContract {
                 }
             }
             return best;
+        }
+
+        /** The first Applied record past its lifetime (the vote window in Normal, 30 days in Bootstrap), or null. */
+        Relayer dueLapse(long now) {
+            for (Relayer r : relayers.values()) {
+                if (r.status == APPLIED && now >= (r.voteEnd != 0 ? r.voteEnd : r.appliedAt + BOOT_LIFE_MS)) {
+                    return r;
+                }
+            }
+            return null;
         }
 
         /** The first Exiting record 30 days past its exit, or null (the lazy Exited step). */

@@ -55,7 +55,7 @@ final class RegistryTest {
         Check.eq(1L, r.nonce);
         Check.eq(0L, g.applyNonce(node(1)));
         Check.eq(CsUsdcRegistry.Registry.APPLIED, r.status);
-        Check.isTrue(g.hasSigner(evm(1000)));
+        Check.isTrue(!g.hasSigner(evm(1000)), "an application consumes no cap");
         String b = g.bindJson(r, 0);
         Check.isTrue(b.contains("\"nonce\":0,"), b);
         Check.isTrue(b.contains("\"walletSig\":\"" + sig(1) + "\",\"signerSig\":\"" + sig(2) + "\""), b);
@@ -221,7 +221,7 @@ final class RegistryTest {
         g.compact(v);
         Check.eq(63, g.relayers.size());
         g.checkNew(node(99), evm(999), evm(9999));                                 // room again
-        Check.isTrue(g.hasSigner(evm(1009)), "the evicted record's key stays (M1)");
+        Check.isTrue(!g.hasSigner(evm(1009)), "a rejected application consumed no cap");
     }
 
     /** Compaction keeps the nonce floor and the last published status; a new application consumes the floor. */
@@ -238,7 +238,7 @@ final class RegistryTest {
         Check.eq(0, g.relayers.size());
         Check.eq(live, g.statusJson(node(0)));                                     // the row shows the same record
         Check.eq(1L, g.applyNonce(node(0)));
-        Check.isTrue(g.hasSigner(evm(1000)));
+        Check.isTrue(!g.hasSigner(evm(1000)));
         Check.eq("", g.statusJson(node(7)));
         // reapplying: the floor is the first nonce, the row goes, the next status takes a higher seq
         g.checkNew(node(0), evm(100), evm(3000));
@@ -264,37 +264,84 @@ final class RegistryTest {
         Check.isTrue(g.jsonAll().startsWith("[{\"id\":0,"), g.jsonAll());
     }
 
-    /** M-1 carry from the Custody review: at most 2,048 keys in the bridge's life; a known key never counts again. */
+    /**
+     * M-1 carry, ruled by the security review: the 2,048 cap counts keys that enter a signer set (activation, rotation);
+     * applications, cancels and rejections never consume it; a key already in a set never counts again.
+     */
     static void testSignerCapLifetime2048() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
         CsUsdcRegistry.Relayer a = apply(g, 0, T0);
         g.setStatus(a, CsUsdcRegistry.Registry.ACTIVE, T0);
-        // 2,047 further keys by rotation of a record that keeps compacting is impossible in 64 records, so fill the
-        // history directly to 2,047 sorted keys (plus a's key 1000) and register the last one
-        byte[] h = new byte[0];
-        java.util.TreeSet<Long> used = new java.util.TreeSet<>();
-        for (long k = 10_000; used.size() < 2046; k++) {
-            used.add(k);
-        }
+        g.enter(evm(1000));                                                        // activation: a's key enters the set
         byte[] hist = g.history;
-        for (long k : used) {
+        for (long k = 10_000; hist.length / 20 < 2047; k++) {
             byte[] e = evm(k);
             hist = CsUsdcRegistry.Recs.insert(hist, 20, -CsUsdcRegistry.Recs.find(hist, 20, e, 20) - 1, e);
         }
         g.history = hist;
         Check.eq(2047, g.signerCount());
-        // the 2,048th distinct key registers, as a rotation
+        g.enter(evm(1000));                                                        // held: not counted again
+        Check.eq(2047, g.signerCount());
         g.checkRotate(a, evm(50_000), T0);
-        g.rotate(a, evm(50_000), sig(3), sig(4));
+        g.rotate(a, evm(50_000), sig(3), sig(4));                                  // the 2,048th distinct key
         Check.eq(2048, g.signerCount());
-        // the 2,049th is refused as a rotation and as a new application, with `limit`
+        // the 2,049th is refused as a rotation with `limit`, and as an activation (enter); the record stays
         Check.throwsPrefix("limit", () -> g.checkRotate(a, evm(50_001), T0));
-        Check.throwsPrefix("limit", () -> g.checkNew(node(1), evm(101), evm(50_001)));
-        // a key already held is refused before the count (`address`), and never counted again
+        Check.throwsPrefix("limit", () -> g.enter(evm(50_001)));
+        // an application is never refused for the cap
+        g.checkNew(node(1), evm(101), evm(50_001));
+        // a key already held is `address`, checked first, never counted twice
         Check.throwsPrefix("address", () -> g.checkRotate(a, evm(50_000), T0));
         Check.throwsPrefix("address", () -> g.checkNew(node(1), evm(101), evm(10_000)));
+        g.enter(evm(50_000));
         Check.eq(2048, g.signerCount());
         Check.eq(2, a.keys());
+    }
+
+    /** 3,000 applications that are cancelled consume neither the key cap nor more than the floors bound. */
+    static void testCancelledApplicationsDoNotConsumeCap() {
+        CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
+        CsUsdcRegistry.Chan end = statuses();
+        for (int i = 0; i < 3000; i++) {
+            byte[] n = node(i);
+            g.checkNew(n, evm(100_000 + i), evm(200_000 + i));
+            CsUsdcRegistry.Relayer r = g.add(n, evm(100_000 + i), evm(200_000 + i), cs(i), "https://x", "api", "1.0",
+                    sig(1), sig(2), T0 + i);
+            g.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0 + i);
+            g.flush(BRIDGE, end);
+            g.compactDone();
+        }
+        Check.eq(0, g.signerCount());
+        Check.eq(0, g.relayers.size());
+        Check.eq(CsUsdcRegistry.Registry.MAX_FLOORS, g.floors.length / CsUsdcRegistry.Registry.FR);
+        // the oldest rows were dropped, the newest kept
+        Check.isTrue(!g.statusJson(node(0)).startsWith("{"));
+        Check.isTrue(g.statusJson(node(2999)).startsWith("{"));
+        g.checkNew(node(5000), evm(900_000), evm(900_001));                        // the cap is untouched
+    }
+
+    /** Applied records lapse (vote window in Normal, 30 days in Bootstrap) and then free their slot; one open application per node wallet. */
+    static void testApplicationsLapseAndOnePerNodeWallet() {
+        CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
+        for (int i = 0; i < 8; i++) {
+            apply(g, i, T0);
+        }
+        Check.throwsPrefix("limit", () -> g.checkNew(node(9), evm(190), evm(1900)));
+        Check.throwsPrefix("state", () -> g.checkNew(node(3), evm(190), evm(1900)));   // a second open application
+        Check.eq(null, g.dueLapse(T0 + 30 * DAY - 1));
+        Check.eq(0L, g.dueLapse(T0 + 30 * DAY).id);
+        for (CsUsdcRegistry.Relayer r = g.dueLapse(T0 + 30 * DAY); r != null; r = g.dueLapse(T0 + 30 * DAY)) {
+            g.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0 + 30 * DAY);
+        }
+        g.flush(BRIDGE, statuses());
+        g.compactDone();
+        Check.eq(0, g.relayers.size());
+        g.checkNew(node(9), evm(190), evm(1900));
+        // in Normal the vote window is the lifetime
+        CsUsdcRegistry.Relayer v = apply(g, 20, T0);
+        v.voteEnd = T0 + 14 * DAY;
+        Check.eq(null, g.dueLapse(T0 + 14 * DAY - 1));
+        Check.eq(v.id, g.dueLapse(T0 + 14 * DAY).id);
     }
 
     /** test_set_recorded_on_membership_change_only_one_per_call. */

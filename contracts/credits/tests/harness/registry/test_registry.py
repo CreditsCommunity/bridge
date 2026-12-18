@@ -143,9 +143,8 @@ def test_status_counter_global_on_every_change(deploy, clock):
     assert (s["seq"], s["status"], s["relayerId"]) == (6, APPLIED, 3)
     assert r.bind(3, 0)["nonce"] == 1 and r.bind(3, 0)["evmSigner"] == a.signer(1)
     assert r.c.get("getApplyNonce", cm.S(a.b58)) == 2
-    # the first key of the cancelled life stays registered for ever (M1)
-    other = Relayer("z")
-    r.refused(other, "address", signer=a.signer(0))
+    # a cancelled application consumed no key of the 2,048 (they count when a key enters a signer set)
+    assert r.state()["signerKeys"] == 0
 
 
 def test_statuses_channel_source_acc(deploy, clock):
@@ -198,7 +197,7 @@ def test_closed_columns_in_bootstrap(deploy, clock):
     r.c.fails(a.node, "leave", cm.S(r.leave_sig(a, 1)), prefix="state")
     assert r.c.fails(a.node, "payable", cm.D("1"), cm.h.v_bytes(b"x"), prefix="state") == "state: payable"
     assert r.state() == {"state": 1, "blocked": False, "statusSeq": 1, "setNonce": -1, "relayers": 1, "active": 0,
-                         "signerKeys": 1}
+                         "signerKeys": 0}
     assert r.c.get("getSignerSet", cm.L(-1)) == "" and r.c.get("getSignerSet", cm.L(0)) == ""
     assert r.c.get("getVersions") == "[]"
     assert r.c.get("getRelayerStatus", cm.S("nonsense")) == ""
@@ -224,3 +223,20 @@ def test_snapshot_hourly(deploy, clock):
 
 def certs_acc_one(r, a):
     return "0x" + certs.acc("statuses", [(r.status_record(a)[0], r.status_record(a)[1])])[1].hex()
+
+
+def test_applications_lapse_and_free_their_slot(deploy, clock):
+    """In Bootstrap an Applied record lives 30 days (no vote window); then it is Cancelled lazily and its slot is free.
+    One open application per node wallet. SPEC-AMEND T38."""
+    r, ms = new(deploy, clock, 9)
+    for m in ms[:8]:
+        r.apply(m)
+    r.c.fails(ms[0].node, "applyRelayer", *r.apply_args(ms[0], key=1, nonce=1), prefix="state")
+    r.refused(ms[8], "limit")
+    clock.advance(days=30, minutes=-1)
+    r.refused(ms[8], "limit")
+    clock.advance(minutes=1)
+    assert r.apply(ms[8]) == 8
+    assert r.state()["relayers"] == 1
+    assert r.status(ms[0])["status"] == CANCELLED
+    assert r.relayer(0) == {} and r.c.get("getApplyNonce", cm.S(ms[0].b58)) == 1

@@ -277,7 +277,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
 | **`CsUsdcRegistry`** (pruned; records with every `Bind`, signer sets, status counter, versions, getters; no `relay`, bootstrap or inputs yet) | 24 | **62,097** | 22 | **63,516** |
 | **`CsUsdcRegistry`** (pruned; bootstrap by certificate, genesis, `activate`, `updateStatus`, `post`, `ConditionsDay` and `VoteOutcome`) | 25 | **82,603** | 25 | **84,136** |
-| **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **85,883** | 25 | **87,421** |
+| **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **85,939** | 25 | **87,477** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -825,6 +825,7 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
     status rules: it sets or clears its bit, and the status follows (`Registry.refresh`): Inactive while a bit is set, Active
     again with no vote; divergence starts `divergentSince` (a member for 7 days, M7); a participation-only reason on an Active record
     waits while fewer than `max(3, T)` Active would stay (SPEC-AMEND Task 15) and applies on a later `updateStatus`.
+  - A flag made before the record's `appliedAt` (a reapplied node wallet: its per-pair seq starts at 0) is only counted (`received`).
   - `Slashed` (once per `slashId`, `done` after; `slashes` end): the record of the node wallet that held the signer key and is Active,
     Inactive or Exiting becomes Slashed (terminal, never compacted, keeps `slashId`, out of the next set); any other is `received`.
   - `Decision`: `admitVersion` (2), `retireVersion` (3; the version stays valid 14 days, `retiresAt`) and `block` (9, closes
@@ -834,7 +835,7 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
   - A table full of fresh Rejected records never blocks an application: the victim is the oldest Rejected record already published,
     first among those kept 7 days (SPEC-AMEND T38), and never an Applied, Active, Inactive, Exiting or Slashed record;
     `activateBootstrap` and `activate` take no new slot.
-- **Size** (Task 26): 85,883 B pruned with L6 (stream 87,421 B; the Task 25 base was 82,603 B, 80,972 B with L6): the three inputs
+- **Size** (Task 26): 85,939 B pruned with L6 (stream 87,477 B; the Task 25 base was 82,603 B, 80,972 B with L6): the three inputs
   and the status rules cost +4.9 KB, under the 90,000 B target without further levers. `Decisions` is not used: Registry's rule
   (a majority, no delay) is 80 lines in the Outer and `Decisions` would carry 3.7 KB of pending-list code it never needs.
 - **State** (`StateBudgetTest.testRegistryWorstCase`): 538,769 B (asserted bound 550,000 B): 64 x 16 `Bind`s 247 KB, the
@@ -843,7 +844,7 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
 - **Bounds** (`tests/bounds/registry.py`): 64 records of 16 keys (8 founders and 56 activated), 64 earlier lives (2,047 keys),
   1,024 floors rows, 16 versions; derived states `evict`, `refresh`, `decisions`; times `applyRelayer` with an eviction,
   `rotateSigner`, `leave`, `relay RelayerFlag` with 33 and 64 signatures, `Slashed`, `Decision`, `updateStatus` and every getter.
-  `updateStatus` can refresh at most T = 7 waiting records (the participation rule), so its cap of 16 is a unit test.
+  Full scale measured locally (community jar): 405,603 B state, every call under 550 ms. `updateStatus` can refresh at most T = 7 waiting records (the participation rule), so its cap of 16 is a unit test.
 - Tests: `tests/unit.sh registry` (`RegistryTest`, `SetsTest`, `BootTest`, `StateBudgetTest`), `tests/harness/registry/`
   (`test_registry.py`, `test_bootstrap.py`, `test_activate.py`, `test_active.py`: rotation, leave and the sets of Active relayers made
   Active by the real bootstrap; `test_status.py`: flags, slashes, decisions, the Rejected slots; `test_state_matrix.py`),

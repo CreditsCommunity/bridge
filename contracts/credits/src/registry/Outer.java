@@ -183,6 +183,10 @@ public class CsUsdcRegistry extends SmartContract {
             registry.compact(own);              // reapplying: its nonce floor is kept, so no signature of the old record passes
         }
         if (registry.relayers.size() >= Registry.MAX) {
+            registry.flush(bridge(), ends[STATUSES]);      // the records `begin` just made Exited leave the table first
+            registry.compactDone();
+        }
+        if (registry.relayers.size() >= Registry.MAX) {
             Relayer v = registry.victim(now);
             if (v != null && !Arrays.equals(v.node, node)) {
                 registry.compact(v);
@@ -408,7 +412,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (first) {
             ends[FLAGS + Registry.window(source)].add(Cert.key(c), Cert.hashStruct(c));
         }
-        if (r != null && Registry.flaggable(r) && seq > r.fseq[p]) {
+        if (r != null && Registry.flaggable(r) && seq > r.fseq[p] && c.u64(5) >= r.appliedAt) {
             r.fseq[p] = seq;
             registry.setFlag(r, reason, c.bool(4), now);
             return "applied";

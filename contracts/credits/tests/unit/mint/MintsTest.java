@@ -55,9 +55,10 @@ final class MintsTest {
         Check.eq("300|0|||0||0", m.text(300));        // not minted
         Check.eq("-1|0|||0||0", m.text(-1));
         Check.eq("44|1|0x" + hex(Keys.key(2, 44)) + "|44|1044||0", m.text(44));
-        m.recs.get(44L).ox[0] = CsUsdcMint.Mints.prefix(Keys.key(3, 0));
-        m.recs.get(44L).ox[CsUsdcMint.Mints.OTHERS] = 6;
-        Check.eq("44|1|0x" + hex(Keys.key(2, 44)) + "|44|1044|0x" + hex(Keys.key(3, 0)).substring(0, 16) + "|6", m.text(44));
+        m.recs.get(44L).oh = Keys.key(3, 0);
+        m.recs.get(44L).om = new long[] {6};
+        m.recs.get(44L).otherAll = 6;
+        Check.eq("44|1|0x" + hex(Keys.key(2, 44)) + "|44|1044|0x" + hex(Keys.key(3, 0))+ "|6", m.text(44));
     }
 
     static void testSplitDefaults() {

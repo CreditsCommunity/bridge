@@ -6,8 +6,11 @@
      *
      * Report: on the minted data each new signer joins the record's mask and, within 10 minutes of the mint, counts for
      * participation (once per signer and id, since only new signers count); on other data each signer gets an orphan
-     * mark once per id; the first other hash is kept with its mask and, when that mask reaches T members, Mint enters
-     * `mismatch` (one conflict at a time; a second other hash marks orphans and starts none).
+     * mark once per id; when T members together reported any hash other than the minted one (the union of their masks: a
+     * reading of spec 5.5b "the second hash at T members", SPEC-AMEND T38) Mint enters `mismatch` (one conflict at a
+     * time); up to 2 other hashes are kept (full hash, own mask, a member counts for its last one) only to name the one
+     * with most signers. After a SignerSet the conflict masks restart and the id's participation and orphan accounting
+     * stops (the masks cannot be translated: Mint keeps only the current copy).
      *
      * Orphan rule: more than 3 marks in 7 days for a node wallet sets its flag, 3 or fewer clear it. The flag is level
      * triggered: the lazy step compares each entry's wanted state with its flag and changes it when the flag table has
@@ -126,11 +129,13 @@
                 throw Err.err(mints.done.has(id) ? "done" : "state", "record");
             }
             if (r.nonce != nonce) {
-                // the masks are bits over one signer copy: after a SignerSet they would point at other members
+                // The masks are bits over one signer copy and Mint keeps only the current one, so they cannot be
+                // translated: the conflict masks restart (T is never reached by mixing two sets) and the participation
+                // and orphan accounting of this id stops (no double count of a member under both sets).
                 r.nonce = nonce;
                 r.mask = 0;
-                r.orphans = 0;
-                r.ox = new long[2 * Mints.OTHERS];
+                r.clearOthers();
+                r.frozen = true;
             }
             long joined = 0;
             long marks = 0;
@@ -139,50 +144,65 @@
                 long add = mask & ~r.mask;
                 r.mask |= add;
                 joined = Long.bitCount(add);
-                for (int i = 0; i < m.nodes.length; i++) {
+                for (int i = 0; i < m.nodes.length && !r.frozen; i++) {
                     if ((add >>> i & 1) != 0 && now - r.time <= PART_MS) {
                         count(epoch, m.nodes[i]);
                     }
                 }
             } else {
-                int slot = -1;
-                int weakest = -1;
-                long x = Mints.prefix(hash);
-                int n = Mints.OTHERS;
-                for (int i = 0; i < n; i++) {
-                    if (r.ox[n + i] != 0 && r.ox[i] == x) {
-                        slot = i;
-                    }
-                    if (weakest < 0 || r.ox[n + weakest] != 0
-                            && (r.ox[n + i] == 0 || Long.bitCount(r.ox[n + i]) < Long.bitCount(r.ox[n + weakest]))) {
-                        weakest = i;
-                    }
+                if (!r.resolved) {
+                    other(r, hash, mask);
                 }
-                if (r.resolved) {
-                    slot = -1;
-                } else if (slot < 0 && (r.ox[n + weakest] == 0 || Long.bitCount(r.ox[n + weakest]) < Long.bitCount(mask))) {
-                    slot = weakest;                  // a free slot, or the one with fewer signers than this report
-                    r.ox[slot] = x;
-                    r.ox[n + slot] = 0;
-                }
-                if (slot >= 0) {
-                    r.ox[n + slot] |= mask;
-                }
-                for (int i = 0; i < m.nodes.length; i++) {
+                for (int i = 0; i < m.nodes.length && !r.frozen; i++) {
                     if ((mask >>> i & 1) != 0 && (r.orphans >>> i & 1) == 0 && mark(Enc.encode(m.nodes[i]), now)) {
                         r.orphans |= 1L << i;
                         marks++;
                     }
                 }
-                if (slot >= 0 && mints.mismatch < 0 && Long.bitCount(r.ox[Mints.OTHERS + slot]) >= t) {
+                if (!r.resolved && mints.mismatch < 0 && Long.bitCount(r.otherAll) >= t) {
+                    int b = r.best();
                     mints.mismatch = id;
                     mints.mmA = r.hash;
-                    mints.mmB = hash;
+                    mints.mmB = b < 0 ? hash : r.slot(b);
                     mints.mmSince = now;
                     opened = 1;
                 }
             }
             return new long[] {joined, marks, opened};
+        }
+
+        /**
+         * One report of other data: the members join the union (T of them disagreeing proves a conflict whatever the
+         * hashes) and the slot of their hash; a member's earlier other hash loses its bit (each member counts once).
+         * A new hash takes a free slot, else nothing but the union is kept.
+         */
+        private static void other(Mints.Rec r, byte[] hash, long mask) {
+            r.otherAll |= mask;
+            int n = r.om.length;
+            int slot = -1;
+            for (int i = 0; i < n; i++) {
+                if (java.util.Arrays.equals(hash, r.slot(i))) {
+                    slot = i;
+                } else {
+                    r.om[i] &= ~mask;
+                }
+            }
+            if (slot < 0) {
+                for (int i = 0; i < n && slot < 0; i++) {
+                    slot = r.om[i] == 0 ? i : -1;
+                }
+                if (slot < 0 && n < Mints.OTHERS) {
+                    r.oh = java.util.Arrays.copyOf(r.oh, 32 * (n + 1));
+                    r.om = java.util.Arrays.copyOf(r.om, n + 1);
+                    slot = n;
+                }
+                if (slot >= 0) {
+                    System.arraycopy(hash, 0, r.oh, 32 * slot, 32);
+                }
+            }
+            if (slot >= 0) {
+                r.om[slot] |= mask;
+            }
         }
 
         /**

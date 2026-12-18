@@ -3,7 +3,7 @@
     /**
      * The mint records (spec §5.5b `mints`, `mismatch`, `blocked`): the watermark and window of 256 over depositId (Done:
      * mintedBelow, and mintedAbove as the highest minted id + 1), the last 256 records (the hashStruct(Mint) that
-     * reached T, the mask of the members who signed it, the mint time, and up to 4 other hashes (8-byte identity) with their masks and the
+     * reached T, the mask of the members who signed it, the mint time, and up to 4 other hashes with their masks and the union mask of the members who reported another hash and the
      * orphan marks already given, which the witness of Task 21 fills), and the block with the first deposit limit.
      */
     static final class Mints implements java.io.Serializable {
@@ -29,35 +29,39 @@
             long time;
             /** The signer-set nonce the masks (positional bits over that copy) belong to. */
             long nonce;
-            /**
-             * Up to OTHERS distinct other hashes: ox[i] the first 8 bytes of the hash, ox[OTHERS + i] the mask of its
-             * signers (0 = free slot). A conflict resolved closes them (`resolved`).
-             */
-            long[] ox = new long[2 * OTHERS];
+            /** The members who reported any hash other than the minted one (conflict trigger: T of them). */
+            long otherAll;
+            /** Up to OTHERS (2: the state bound of 250 KB; 4 cost 275 KB) other hashes, each 32 bytes in oh with the mask of its signers in om (0 = free slot). */
+            byte[] oh = new byte[0];
+            long[] om = new long[0];
             long orphans;
             boolean resolved;
+            /** Participation and orphan accounting stopped: the masks of an earlier signer copy cannot be translated. */
+            boolean frozen;
 
-            /** The slot of the other hash with most signers, -1 none. */
+            /** The slot with most signers (ties to the earliest), -1 none. */
             int best() {
                 int b = -1;
-                for (int i = 0; i < OTHERS; i++) {
-                    if (ox[OTHERS + i] != 0 && (b < 0 || Long.bitCount(ox[OTHERS + i]) > Long.bitCount(ox[OTHERS + b]))) {
+                for (int i = 0; i < om.length; i++) {
+                    if (om[i] != 0 && (b < 0 || Long.bitCount(om[i]) > Long.bitCount(om[b]))) {
                         b = i;
                     }
                 }
                 return b;
             }
-        }
 
-        /** The first 8 bytes of a hash, the identity of an other hash in a record. */
-        static long prefix(byte[] h) {
-            long v = 0;
-            for (int i = 0; i < 8; i++) {
-                v = v << 8 | (h[i] & 0xff);
+            byte[] slot(int i) {
+                return java.util.Arrays.copyOfRange(oh, 32 * i, 32 * i + 32);
             }
-            return v;
+
+            /** The masks of the conflict: nothing kept, reported again from empty. */
+            void clearOthers() {
+                otherAll = 0;
+                oh = new byte[0];
+                om = new long[0];
+            }
         }
-        static final int OTHERS = 4;
+        static final int OTHERS = 2;
 
         /**
          * The checks of a mint of id before any change (§5.5b step 1): the window over the vault's next deposit id and
@@ -94,14 +98,14 @@
             return mismatch < 0 ? "" : mismatch + "|" + Enc.of(mmA) + "|" + Enc.of(mmB) + "|" + mmSince;
         }
 
-        /** getMint: id|status|hash|mask|time|other|otherMask (the other hash with most signers, as its first 8 bytes); status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
+        /** getMint: id|status|hash|mask|time|other|otherMask (the other hash with most signers; otherMask = every member who reported another hash); status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
         String text(long id) {
             Rec r = recs.get(id);
             if (r == null) {
                 return id + "|" + (id >= 0 && done.has(id) ? 2 : 0) + "|||0||0";
             }
             int b = r.best();
-            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (b < 0 ? "" : "0x" + String.format("%016x", r.ox[b]))
-                    + "|" + (b < 0 ? 0 : r.ox[OTHERS + b]);
+            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (b < 0 ? "" : Enc.of(r.slot(b)))
+                    + "|" + r.otherAll;
         }
     }

@@ -45,11 +45,8 @@ final class WitnessTest {
         Check.eq("[0, 2, 0]", java.util.Arrays.toString(r));
         r = w.report(mints, 0, O1, 0b00011, m, 3, T0, 0, 0);                      // the same again: once per id
         Check.eq("[0, 0, 0]", java.util.Arrays.toString(r));
-        r = w.report(mints, 0, O2, 0b01100, m, 3, T0, 0, 0);                      // a second other hash: marks, no conflict
-        Check.eq("[0, 2, 0]", java.util.Arrays.toString(r));
-        Check.eq(-1L, mints.mismatch);
-        r = w.report(mints, 0, O1, 0b00100, m, 3, T0 + 5, 0, 0);                  // the first other hash reaches 3 members
-        Check.eq(1L, r[2]);
+        r = w.report(mints, 0, O2, 0b00100, m, 3, T0 + 5, 0, 0);                  // a second other hash by a third member
+        Check.eq("[0, 1, 1]", java.util.Arrays.toString(r));                      // the union reaches T = 3: conflict, mmB = O1 (2 > 1)
         Check.eq(0L, mints.mismatch);
         Check.eq("0|0x" + MintsTest.hex(H) + "|0x" + MintsTest.hex(O1) + "|" + (T0 + 5), mints.mismatchText());
         r = w.report(mints, 1, O2, 0b11111, m, 3, T0 + 9, 0, 0);                  // another id: no second conflict
@@ -186,49 +183,87 @@ final class WitnessTest {
         Check.isTrue(w.closed.get(1L).length() < 4096 + 100);
     }
 
-    /** Fix 2: a junk hash first does not blind a real second hash backed by T members; slots are bounded to 4. */
+    /** One member sends junk X, then T members send Y: the mismatch opens and names Y (most signers). */
     static void testJunkFirstDoesNotBlindDetection() {
         CsUsdcMint.Witness w = new CsUsdcMint.Witness();
         CsUsdcMint.Members m = members(5);                                      // T = 3
         CsUsdcMint.Mints mints = minted(0, H, 0b00111, T0);
         w.report(mints, 0, O1, 0b00001, m, 3, T0, 0, 0);                        // member A: junk
         Check.eq(-1L, mints.mismatch);
-        long[] r = w.report(mints, 0, O2, 0b11100, m, 3, T0, 0, 0);             // T members on Y
-        Check.eq(1L, r[2]);
+        w.report(mints, 0, O2, 0b00110, m, 3, T0, 0, 0);
+        Check.eq(0L, mints.mismatch);                                           // A, B, C: three members, the union is T
+    }
+
+    static void testJunkThenTMembersNamesY() {
+        CsUsdcMint.Witness w = new CsUsdcMint.Witness();
+        CsUsdcMint.Members m = members(7);                                      // T = 4
+        CsUsdcMint.Mints mints = minted(0, H, 0b0000111, T0);
+        w.report(mints, 0, O1, 0b0000001, m, 4, T0, 0, 0);
+        w.report(mints, 0, O2, 0b0001110, m, 4, T0, 0, 0);                      // union 4 = T
         Check.eq(0L, mints.mismatch);
         Check.eq("0|0x" + MintsTest.hex(H) + "|0x" + MintsTest.hex(O2) + "|" + T0, mints.mismatchText());
     }
 
-    static void testOtherSlotsBoundedNeverDisplaceStronger() {
+    static void testSplitAcrossThreeHashesIsAMismatch() {
         CsUsdcMint.Witness w = new CsUsdcMint.Witness();
-        CsUsdcMint.Members m = members(7);                                      // T = 4
-        CsUsdcMint.Mints mints = minted(0, H, 0b0000111, T0);
-        for (int i = 0; i < 4; i++) {
-            w.report(mints, 0, Keys.key(9, i), i == 0 ? 0b0000011 : 0b0000001, m, 4, T0, 0, 0);
-        }
-        CsUsdcMint.Mints.Rec r = mints.recs.get(0L);
-        w.report(mints, 0, Keys.key(9, 8), 0b0000001, m, 4, T0, 0, 0);          // not more signers than any: not stored
-        for (int i = 0; i < 4; i++) {
-            Check.eq(CsUsdcMint.Mints.prefix(Keys.key(9, i)), r.ox[i]);
-        }
-        w.report(mints, 0, Keys.key(9, 8), 0b0001100, m, 4, T0, 0, 0);          // 2 signers: displaces a one-signer slot
-        Check.eq(CsUsdcMint.Mints.prefix(Keys.key(9, 0)), r.ox[0]);
-        Check.eq(2, Long.bitCount(r.ox[4 + 1]));
-        Check.eq(CsUsdcMint.Mints.prefix(Keys.key(9, 8)), r.ox[1]);
+        CsUsdcMint.Members m = members(5);                                      // T = 3
+        CsUsdcMint.Mints mints = minted(0, H, 0b00001, T0);
+        Check.eq(0L, w.report(mints, 0, Keys.key(9, 1), 0b00010, m, 3, T0, 0, 0)[2]);
+        Check.eq(0L, w.report(mints, 0, Keys.key(9, 2), 0b00100, m, 3, T0, 0, 0)[2]);
+        Check.eq(1L, w.report(mints, 0, Keys.key(9, 3), 0b01000, m, 3, T0, 0, 0)[2]);
+        Check.eq("0|0x" + MintsTest.hex(H) + "|0x" + MintsTest.hex(Keys.key(9, 1)) + "|" + T0, mints.mismatchText());   // tie: earliest
     }
 
-    /** Fix 3: the masks belong to one signer copy; a report under another nonce starts from empty masks. */
-    static void testMasksResetWhenSignerSetChanges() {
+    /** A member's later report of another hash moves its bit; hashes with the same first 8 bytes stay distinct. */
+    static void testMemberMovesAndFullHashesCompared() {
+        CsUsdcMint.Witness w = new CsUsdcMint.Witness();
+        CsUsdcMint.Members m = members(5);
+        CsUsdcMint.Mints mints = minted(0, H, 0b00001, T0);
+        byte[] a = Keys.key(9, 1);
+        byte[] b = a.clone();
+        b[31] ^= 1;                                                             // the same 8-byte prefix and more
+        w.report(mints, 0, a, 0b00010, m, 4, T0, 0, 0);
+        w.report(mints, 0, b, 0b00100, m, 4, T0, 0, 0);
+        CsUsdcMint.Mints.Rec r = mints.recs.get(0L);
+        Check.eq(2, r.om.length);
+        Check.eq(0b00010L, r.om[0]);
+        Check.eq(0b00100L, r.om[1]);
+        w.report(mints, 0, b, 0b00010, m, 4, T0, 0, 0);                         // member 1 moves from a to b
+        Check.eq(0L, r.om[0]);
+        Check.eq(0b00110L, r.om[1]);
+        Check.eq(0b00110L, r.otherAll);
+    }
+
+    /** With the slots taken a new hash only sets the member's union bit (and it still counts toward T). */
+    static void testSlotsFullKeepsUnionBit() {
+        CsUsdcMint.Witness w = new CsUsdcMint.Witness();
+        CsUsdcMint.Members m = members(7);                                      // T = 5
+        CsUsdcMint.Mints mints = minted(0, H, 0b0000001, T0);
+        for (int i = 0; i < CsUsdcMint.Mints.OTHERS; i++) {
+            w.report(mints, 0, Keys.key(9, i), 1 << (i + 1), m, 5, T0, 0, 0);
+        }
+        Check.eq(-1L, mints.mismatch);
+        long[] r = w.report(mints, 0, Keys.key(9, 8), 0b1111000, m, 5, T0, 0, 0);   // members 3..6: no slot left
+        Check.eq(1L, r[2]);                                                      // the union reaches 5
+        Check.eq(CsUsdcMint.Mints.OTHERS, mints.recs.get(0L).om.length);
+        Check.eq(0b1111110L, mints.recs.get(0L).otherAll);
+    }
+
+    /** A rotation restarts the conflict masks and stops this id's participation and orphan accounting (no double count). */
+    static void testRotationDoesNotMixOrDoubleCount() {
         CsUsdcMint.Witness w = new CsUsdcMint.Witness();
         CsUsdcMint.Members m = members(5);                                      // T = 3
         CsUsdcMint.Mints mints = minted(0, H, 0b00111, T0);
-        w.report(mints, 0, O1, 0b00011, m, 3, T0, 0, 0);                        // set 0: two signers on O1
-        long[] r = w.report(mints, 0, O1, 0b00100, m, 3, T0, 0, 1);             // set 1: the bits mean other members
-        Check.eq(-1L, mints.mismatch);
-        Check.eq("[0, 1, 0]", java.util.Arrays.toString(r));                    // one signer in the new set, no mixed T
-        Check.eq(1L, mints.recs.get(0L).nonce);
-        Check.eq(0L, mints.recs.get(0L).mask);
-        r = w.report(mints, 0, O1, 0b00011, m, 3, T0, 0, 1);
-        Check.eq(1L, r[2]);                                                      // T within the new set only
+        w.mint(0);
+        w.report(mints, 0, O1, 0b00011, m, 3, T0, 0, 0);                         // set 0: two members, two marks
+        long[] r = w.report(mints, 0, O1, 0b00100, m, 3, T0, 0, 1);              // set 1: the bits mean other members
+        Check.eq("[0, 0, 0]", java.util.Arrays.toString(r));                      // frozen: no further marks
+        Check.eq(-1L, mints.mismatch);                                           // 2 + 1 are not mixed
+        Check.eq(true, mints.recs.get(0L).frozen);
+        r = w.report(mints, 0, H, 0b11111, m, 3, T0, 0, 1);                      // the main hash: joins, nobody counted
+        Check.eq(5L, r[0]);
+        Check.eq(0, w.open.get(0L).done.size());
+        r = w.report(mints, 0, O1, 0b01011, m, 3, T0, 0, 1);                     // T members of set 1 in all: conflict
+        Check.eq(1L, r[2]);
     }
 }

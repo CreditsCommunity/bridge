@@ -64,9 +64,7 @@ def test_orphans_and_mismatch_at_t_once(deploy, clock):
     assert m.other(0, ALICE, 5_000_000, [0]) == "ok 0 1"
     assert m.other(0, ALICE, 5_000_000, [0]) == "ok 0 0"                        # the same signer, once per id
     assert m.c.get("getMismatch") == ""
-    assert m.other(0, ALICE, 5_000_000, [2], n=2) == "ok 0 1"                   # a second other hash: marks only
-    assert m.c.get("getMismatch") == ""
-    assert m.other(0, ALICE, 5_000_000, [1]) == "mismatch"                      # the first other hash at 2 members
+    assert m.other(0, ALICE, 5_000_000, [1], n=2) == "mismatch"                 # two members on other data: T
     a = "0x" + certs.struct_hash("Mint", [menv.REG, 0, ALICE, 5_000_000, 0, menv.tx_hash(0)]).hex()
     b = "0x" + certs.struct_hash("Mint", [menv.REG, 0, ALICE, 5_000_000, 0, certs.keccak(text="m-other-0-1")]).hex()
     assert m.c.get("getMismatch") == f"0|{a}|{b}|{clock.now}"
@@ -116,7 +114,7 @@ def test_orphan_flag_more_than_3_in_7_days_off_at_3(deploy, clock):
 def test_orphan_flag_waits_for_room(deploy, clock):
     """Task 8 carry: with the flag table full (2 entries in this variant) a flag that is wanted waits, never refuses a call,
     and is raised once an entry off for 30 days can be evicted; it is not skipped."""
-    m = menv.setup(deploy, clock, patch=FLAGS_FULL)
+    m = menv.setup(deploy, clock, n=5, patch=FLAGS_FULL)                        # T = 3: two members on other data are not T
 
     def again(m):                                                               # a call that runs the lazy step
         assert m.report(0, ALICE, 5_000_000, signers=[0, 1, 2]).startswith("ok")
@@ -185,19 +183,26 @@ def test_flags_and_participation_channels_source_acc(deploy, clock):
 
 
 def test_junk_hash_first_does_not_blind_a_real_conflict(deploy, clock):
-    """Fix 2: one member reports junk hash X first; T members then report hash Y: the mismatch opens on Y."""
+    """One member reports junk hash X first; T members then report hash Y: the mismatch opens and names Y (most signers)."""
     m = menv.setup(deploy, clock, n=5)                                          # T = 3
     assert m.mint(0, ALICE, 5_000_000, signers=[0, 1, 2]) == "applied"
     assert m.other(0, ALICE, 5_000_000, [3], n=1) == "ok 0 1"                   # junk, one signer
-    assert m.other(0, ALICE, 5_000_000, [0, 1], n=2) == "ok 0 2"
-    assert m.c.get("getMismatch") == ""
-    assert m.other(0, ALICE, 5_000_000, [4], n=2) == "mismatch"
+    assert m.other(0, ALICE, 5_000_000, [0, 1, 2], n=2) == "mismatch"
     b = "0x" + certs.struct_hash("Mint", [menv.REG, 0, ALICE, 5_000_000, 0, certs.keccak(text="m-other-0-2")]).hex()
     assert m.c.get("getMismatch").split("|")[2] == b
 
 
+def test_split_across_three_hashes_is_a_mismatch(deploy, clock):
+    """T members split across 3 different hashes: the union is T, so a conflict is proved (spec 5.5b, SPEC-AMEND T38)."""
+    m = menv.setup(deploy, clock, n=5)                                          # T = 3
+    assert m.mint(0, ALICE, 5_000_000, signers=[0, 1, 2]) == "applied"
+    assert m.other(0, ALICE, 5_000_000, [0], n=1) == "ok 0 1"
+    assert m.other(0, ALICE, 5_000_000, [1], n=2) == "ok 0 1"
+    assert m.other(0, ALICE, 5_000_000, [2], n=3) == "mismatch"
+
+
 def test_resolved_conflict_does_not_reopen_and_mint_works(deploy, clock):
-    """Fix 1: after `conflict`, a new report of the same id (even with the full mask) opens nothing and `mint` works."""
+    """After `conflict`, a new report of the same id (even with the full mask) opens nothing and `mint` works."""
     m = menv.setup(deploy, clock)
     assert m.mint(0, ALICE, 5_000_000) == "applied"
     assert m.other(0, ALICE, 5_000_000, [0, 1]) == "mismatch"
@@ -210,7 +215,7 @@ def test_resolved_conflict_does_not_reopen_and_mint_works(deploy, clock):
 
 
 def test_masks_reset_when_the_signer_set_changes(deploy, clock):
-    """Fix 3: reports under set 0, a SignerSet rotation, then reports under set 1 do not mix: one signer of each set on
+    """Reports under set 0, a SignerSet rotation, then reports under set 1 do not mix: one signer of each set on
     other data does not reach T (2) although two reports were made."""
     m = menv.setup(deploy, clock)
     assert m.mint(0, ALICE, 5_000_000, signers=[0, 1]) == "applied"
@@ -220,7 +225,7 @@ def test_masks_reset_when_the_signer_set_changes(deploy, clock):
     assert m.c.relay(m.relayer, m.signer.signer_set(1, ms, signers=[0, 1])) == "applied"
     sg = certs.TestSigner(ks, chain_id=137, bridge=menv.REG, vault=menv.VAULT)
     cert = sg.cert("Mint", [0, ALICE, 5_000_000, 0, certs.keccak(text="m-other-0-1")], signers=[0])
-    assert m.c.ok(m.relayer, "reportMintSigs", *menv.mint_args(cert)) == "ok 0 1"   # one in the new set: no mixed count
+    assert m.c.ok(m.relayer, "reportMintSigs", *menv.mint_args(cert)) == "ok 0 0"   # frozen: no further marks for this id
     assert m.c.get("getMismatch") == ""
     assert m.c.get("getMint", cm.L(0)).split("|")[3] == "0"                     # the main mask restarted with the set
     cert = sg.cert("Mint", [0, ALICE, 5_000_000, 0, certs.keccak(text="m-other-0-1")], signers=[1])

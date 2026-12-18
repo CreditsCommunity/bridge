@@ -52,7 +52,15 @@ final class StateBudgetTest {
         for (int i = 0; i < CsUsdcMint.Mints.KEPT; i++) {
             CsUsdcMint.Mints.Rec r = new CsUsdcMint.Mints.Rec();
             r.hash = Keys.key(3, i);
-            java.util.Arrays.fill(r.ox, Long.MAX_VALUE);
+            r.otherAll = Long.MAX_VALUE;
+            r.oh = Keys.key(4, i * 4);
+            r.oh = java.util.Arrays.copyOf(r.oh, 32 * CsUsdcMint.Mints.OTHERS);
+            for (int k = 1; k < CsUsdcMint.Mints.OTHERS; k++) {
+                System.arraycopy(Keys.key(4, i * 4 + k), 0, r.oh, 32 * k, 32);
+            }
+            r.om = new long[CsUsdcMint.Mints.OTHERS];
+            java.util.Arrays.fill(r.om, Long.MAX_VALUE);
+            r.frozen = true;
             r.nonce = Long.MAX_VALUE;
             r.resolved = true;
             r.mask = Long.MAX_VALUE;

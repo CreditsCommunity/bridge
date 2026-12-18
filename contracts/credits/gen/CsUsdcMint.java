@@ -2170,7 +2170,7 @@ public class CsUsdcMint extends SmartContract {
     /**
      * The mint records (spec §5.5b `mints`, `mismatch`, `blocked`): the watermark and window of 256 over depositId (Done:
      * mintedBelow, and mintedAbove as the highest minted id + 1), the last 256 records (the hashStruct(Mint) that
-     * reached T, the mask of the members who signed it, the mint time, and up to 4 other hashes (8-byte identity) with their masks and the
+     * reached T, the mask of the members who signed it, the mint time, and up to 4 other hashes with their masks and the union mask of the members who reported another hash and the
      * orphan marks already given, which the witness of Task 21 fills), and the block with the first deposit limit.
      */
     static final class Mints implements java.io.Serializable {
@@ -2196,35 +2196,39 @@ public class CsUsdcMint extends SmartContract {
             long time;
             /** The signer-set nonce the masks (positional bits over that copy) belong to. */
             long nonce;
-            /**
-             * Up to OTHERS distinct other hashes: ox[i] the first 8 bytes of the hash, ox[OTHERS + i] the mask of its
-             * signers (0 = free slot). A conflict resolved closes them (`resolved`).
-             */
-            long[] ox = new long[2 * OTHERS];
+            /** The members who reported any hash other than the minted one (conflict trigger: T of them). */
+            long otherAll;
+            /** Up to OTHERS (2: the state bound of 250 KB; 4 cost 275 KB) other hashes, each 32 bytes in oh with the mask of its signers in om (0 = free slot). */
+            byte[] oh = new byte[0];
+            long[] om = new long[0];
             long orphans;
             boolean resolved;
+            /** Participation and orphan accounting stopped: the masks of an earlier signer copy cannot be translated. */
+            boolean frozen;
 
-            /** The slot of the other hash with most signers, -1 none. */
+            /** The slot with most signers (ties to the earliest), -1 none. */
             int best() {
                 int b = -1;
-                for (int i = 0; i < OTHERS; i++) {
-                    if (ox[OTHERS + i] != 0 && (b < 0 || Long.bitCount(ox[OTHERS + i]) > Long.bitCount(ox[OTHERS + b]))) {
+                for (int i = 0; i < om.length; i++) {
+                    if (om[i] != 0 && (b < 0 || Long.bitCount(om[i]) > Long.bitCount(om[b]))) {
                         b = i;
                     }
                 }
                 return b;
             }
-        }
 
-        /** The first 8 bytes of a hash, the identity of an other hash in a record. */
-        static long prefix(byte[] h) {
-            long v = 0;
-            for (int i = 0; i < 8; i++) {
-                v = v << 8 | (h[i] & 0xff);
+            byte[] slot(int i) {
+                return java.util.Arrays.copyOfRange(oh, 32 * i, 32 * i + 32);
             }
-            return v;
+
+            /** The masks of the conflict: nothing kept, reported again from empty. */
+            void clearOthers() {
+                otherAll = 0;
+                oh = new byte[0];
+                om = new long[0];
+            }
         }
-        static final int OTHERS = 4;
+        static final int OTHERS = 2;
 
         /**
          * The checks of a mint of id before any change (§5.5b step 1): the window over the vault's next deposit id and
@@ -2261,15 +2265,15 @@ public class CsUsdcMint extends SmartContract {
             return mismatch < 0 ? "" : mismatch + "|" + Enc.of(mmA) + "|" + Enc.of(mmB) + "|" + mmSince;
         }
 
-        /** getMint: id|status|hash|mask|time|other|otherMask (the other hash with most signers, as its first 8 bytes); status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
+        /** getMint: id|status|hash|mask|time|other|otherMask (the other hash with most signers; otherMask = every member who reported another hash); status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
         String text(long id) {
             Rec r = recs.get(id);
             if (r == null) {
                 return id + "|" + (id >= 0 && done.has(id) ? 2 : 0) + "|||0||0";
             }
             int b = r.best();
-            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (b < 0 ? "" : "0x" + String.format("%016x", r.ox[b]))
-                    + "|" + (b < 0 ? 0 : r.ox[OTHERS + b]);
+            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (b < 0 ? "" : Enc.of(r.slot(b)))
+                    + "|" + r.otherAll;
         }
     }
 
@@ -2450,7 +2454,7 @@ public class CsUsdcMint extends SmartContract {
                 if (mints.mismatch >= 0 && key.equals(Long.toString(mints.mismatch))) {
                     Mints.Rec r = mints.recs.get(mints.mismatch);
                     if (r != null) {                      // resolved: the same id cannot open a mismatch again
-                        r.ox = new long[2 * Mints.OTHERS];
+                        r.clearOthers();
                         r.resolved = true;
                     }
                     mints.mismatch = -1;
@@ -2487,8 +2491,11 @@ public class CsUsdcMint extends SmartContract {
      *
      * Report: on the minted data each new signer joins the record's mask and, within 10 minutes of the mint, counts for
      * participation (once per signer and id, since only new signers count); on other data each signer gets an orphan
-     * mark once per id; the first other hash is kept with its mask and, when that mask reaches T members, Mint enters
-     * `mismatch` (one conflict at a time; a second other hash marks orphans and starts none).
+     * mark once per id; when T members together reported any hash other than the minted one (the union of their masks: a
+     * reading of spec 5.5b "the second hash at T members", SPEC-AMEND T38) Mint enters `mismatch` (one conflict at a
+     * time); up to 2 other hashes are kept (full hash, own mask, a member counts for its last one) only to name the one
+     * with most signers. After a SignerSet the conflict masks restart and the id's participation and orphan accounting
+     * stops (the masks cannot be translated: Mint keeps only the current copy).
      *
      * Orphan rule: more than 3 marks in 7 days for a node wallet sets its flag, 3 or fewer clear it. The flag is level
      * triggered: the lazy step compares each entry's wanted state with its flag and changes it when the flag table has
@@ -2607,11 +2614,13 @@ public class CsUsdcMint extends SmartContract {
                 throw Err.err(mints.done.has(id) ? "done" : "state", "record");
             }
             if (r.nonce != nonce) {
-                // the masks are bits over one signer copy: after a SignerSet they would point at other members
+                // The masks are bits over one signer copy and Mint keeps only the current one, so they cannot be
+                // translated: the conflict masks restart (T is never reached by mixing two sets) and the participation
+                // and orphan accounting of this id stops (no double count of a member under both sets).
                 r.nonce = nonce;
                 r.mask = 0;
-                r.orphans = 0;
-                r.ox = new long[2 * Mints.OTHERS];
+                r.clearOthers();
+                r.frozen = true;
             }
             long joined = 0;
             long marks = 0;
@@ -2620,50 +2629,65 @@ public class CsUsdcMint extends SmartContract {
                 long add = mask & ~r.mask;
                 r.mask |= add;
                 joined = Long.bitCount(add);
-                for (int i = 0; i < m.nodes.length; i++) {
+                for (int i = 0; i < m.nodes.length && !r.frozen; i++) {
                     if ((add >>> i & 1) != 0 && now - r.time <= PART_MS) {
                         count(epoch, m.nodes[i]);
                     }
                 }
             } else {
-                int slot = -1;
-                int weakest = -1;
-                long x = Mints.prefix(hash);
-                int n = Mints.OTHERS;
-                for (int i = 0; i < n; i++) {
-                    if (r.ox[n + i] != 0 && r.ox[i] == x) {
-                        slot = i;
-                    }
-                    if (weakest < 0 || r.ox[n + weakest] != 0
-                            && (r.ox[n + i] == 0 || Long.bitCount(r.ox[n + i]) < Long.bitCount(r.ox[n + weakest]))) {
-                        weakest = i;
-                    }
+                if (!r.resolved) {
+                    other(r, hash, mask);
                 }
-                if (r.resolved) {
-                    slot = -1;
-                } else if (slot < 0 && (r.ox[n + weakest] == 0 || Long.bitCount(r.ox[n + weakest]) < Long.bitCount(mask))) {
-                    slot = weakest;                  // a free slot, or the one with fewer signers than this report
-                    r.ox[slot] = x;
-                    r.ox[n + slot] = 0;
-                }
-                if (slot >= 0) {
-                    r.ox[n + slot] |= mask;
-                }
-                for (int i = 0; i < m.nodes.length; i++) {
+                for (int i = 0; i < m.nodes.length && !r.frozen; i++) {
                     if ((mask >>> i & 1) != 0 && (r.orphans >>> i & 1) == 0 && mark(Enc.encode(m.nodes[i]), now)) {
                         r.orphans |= 1L << i;
                         marks++;
                     }
                 }
-                if (slot >= 0 && mints.mismatch < 0 && Long.bitCount(r.ox[Mints.OTHERS + slot]) >= t) {
+                if (!r.resolved && mints.mismatch < 0 && Long.bitCount(r.otherAll) >= t) {
+                    int b = r.best();
                     mints.mismatch = id;
                     mints.mmA = r.hash;
-                    mints.mmB = hash;
+                    mints.mmB = b < 0 ? hash : r.slot(b);
                     mints.mmSince = now;
                     opened = 1;
                 }
             }
             return new long[] {joined, marks, opened};
+        }
+
+        /**
+         * One report of other data: the members join the union (T of them disagreeing proves a conflict whatever the
+         * hashes) and the slot of their hash; a member's earlier other hash loses its bit (each member counts once).
+         * A new hash takes a free slot, else nothing but the union is kept.
+         */
+        private static void other(Mints.Rec r, byte[] hash, long mask) {
+            r.otherAll |= mask;
+            int n = r.om.length;
+            int slot = -1;
+            for (int i = 0; i < n; i++) {
+                if (java.util.Arrays.equals(hash, r.slot(i))) {
+                    slot = i;
+                } else {
+                    r.om[i] &= ~mask;
+                }
+            }
+            if (slot < 0) {
+                for (int i = 0; i < n && slot < 0; i++) {
+                    slot = r.om[i] == 0 ? i : -1;
+                }
+                if (slot < 0 && n < Mints.OTHERS) {
+                    r.oh = java.util.Arrays.copyOf(r.oh, 32 * (n + 1));
+                    r.om = java.util.Arrays.copyOf(r.om, n + 1);
+                    slot = n;
+                }
+                if (slot >= 0) {
+                    System.arraycopy(hash, 0, r.oh, 32 * slot, 32);
+                }
+            }
+            if (slot >= 0) {
+                r.om[slot] |= mask;
+            }
         }
 
         /**

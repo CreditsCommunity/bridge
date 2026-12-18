@@ -3,8 +3,8 @@ can reach, at its bound, and the methods and getters timed at that state on both
 
 The state at the bounds ("max"):
 - a copy of 64 members (genesis of 3 founders; 41 rotations of 3-member sets, then SignerSet nonce N with the 64);
-- the orphan table at its 128 entries: 126 wallets of 42 three-member sets, each marked four times in 7 days (four
-  deposits minted, a first other hash signed by one member, a second by the other two: no conflict), their 126 flags
+- the orphan table at its 128 entries: 126 wallets of 42 three-member sets, each marked four times in 7 days (twelve
+  deposits per set, each with a different hash signed by one member: T = 2 dissenters are never reached), their 126 flags
   raised (the flag table is full: 126 of 128 entries are on), then the 2 first wallets of the 64 take the last two
   entries; every later mark on a full table is not recorded (and never refuses the call);
 - the mint window: 1,030 mints in all (ids 0..1,029 by 7 signatures of the 64), so the last 256 records are kept and the
@@ -133,31 +133,31 @@ def build_max(env):
             ks, ms = group(first, 3)
             first += 3
             c.rotate(env, ks, ms, signers=[0, 1])
-        for _ in range(4):
+        for k in range(12):                         # four deposits per member, one dissenter each (T = 2 is not reached)
             did = c.mint(env, [0, 1])
-            assert c.report(env, did, other_cert(c.sg, did, 1, [0])) == "ok 0 1"
-            assert c.report(env, did, other_cert(c.sg, did, 2, [1])) == "ok 0 1"
-            assert c.report(env, did, other_cert(c.sg, did, 3, [2])) == "ok 0 1"
+            assert c.report(env, did, other_cert(c.sg, did, 1, [k % 3])) == "ok 0 1"
+        c.view(env, c.next)
     # 2. the copy of 64 (T = 7)
     ks, ms = group(1000, N)
     c.rotate(env, ks, ms, signers=[0, 1])
     T = t_signers(N)
-    # 3. the mint window: MINTS deposits in batches below the vault's next deposit id + 256
+    # 3. the mint window: `total` deposits in batches below the vault's next deposit id + 256
+    total = max(MINTS, c.next + (60 if SMALL else 300))
     c.view(env, c.next)
-    while c.next < MINTS:
-        stop = min(MINTS, c.next + BATCH)
+    while c.next < total:
+        stop = min(total, c.next + BATCH)
         while c.next < stop:
             c.mint(env, T)
         c.view(env, c.next)
     # 4. a second hash by 6 members on kept records (the orphan table is full: those marks are not recorded)
-    for did in range(MINTS - 256 + 1 if not SMALL else MINTS - 40, MINTS - 256 + 1 + OTHERS if not SMALL
-                     else MINTS - 40 + OTHERS):
+    for did in range(total - 256 + 1 if not SMALL else total - 40, total - 256 + 1 + OTHERS if not SMALL
+                     else total - 40 + OTHERS):
         assert c.report(env, did, other_cert(c.sg, did, 1, list(range(6)))).startswith("ok 0 ")
     # 5. the last mint reported by all 64 within 10 minutes: the participation of the open epoch, 64 wallets
-    last = MINTS - 1
+    last = total - 1
     assert c.report(env, last, mint_cert(c.sg, last, None)) == f"ok {N - len(T)} 0"
     # 6. a conflict on the record before it (64 members sign other data), saved, then ended by `conflict`
-    mm = MINTS - 2
+    mm = total - 2
     assert c.report(env, mm, other_cert(c.sg, mm, 9, None)) == "mismatch"
     env.save("mismatch")
     h = env.get("getMismatch").split("|")[1]
@@ -169,7 +169,7 @@ def build_max(env):
     assert relay(env, decision(c, 10, menv.K_MIN_DEPOSIT, "", "6")) == "applied"
     c.view(env, c.next)
     assert env.get("getMismatch") == ""
-    _s.update(mm=mm, last=last)
+    _s.update(mm=mm, last=last, total=total)
 
 
 def calls(env):
@@ -177,7 +177,7 @@ def calls(env):
     sg = c.sg
     T = t_signers(N)
     nid = c.next
-    mm, last = _s["mm"], _s["last"]
+    mm, last, total = _s["mm"], _s["last"], _s["total"]
     nxt = c.members
     flag_node = cm.b58(M0[0].node)
     minted_hash = "0x" + certs.struct_hash("Mint", [menv.REG, mm, TO, 5_000_000, 0, menv.tx_hash(mm)]).hex()
@@ -203,7 +203,7 @@ def calls(env):
              Answer("applied"), state="mismatch"),
     ]
     getters = [("getState", ()), ("getParams", ()), ("getMint", (env.L(last),)), ("getMintedBelow", ()),
-               ("getOrder", (env.L(last),)), ("getOrdersFrom", (env.L(MINTS - 100), env.I(100))), ("getMismatch", ()),
+               ("getOrder", (env.L(last),)), ("getOrdersFrom", (env.L(total - 100), env.I(100))), ("getMismatch", ()),
                ("getFlag", (env.S(flag_node), env.I(8))), ("getParticipation", (env.L(0),)), ("getVaultView", ()),
                ("getSignerSet", (env.L(-1),)), ("getGenesis", ()), ("getSnapshot", ()), ("getChannels", ()),
                ("getTime", ()), ("getCertDone", (env.S("Mint"), env.S(str(last)))),

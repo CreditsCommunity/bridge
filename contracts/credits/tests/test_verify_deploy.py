@@ -67,3 +67,16 @@ def test_verify_deploy_uses_gen_at_the_commit(tmp_path):
     assert verify_deploy.gen_at(commit, "CsUsdcProbe") == show.decode("utf-8")
     applied = (tmp_path / "a" / "CsUsdcProbe" / "CsUsdcProbe.java").read_bytes()
     assert f"sha256={hashlib.sha256(applied).hexdigest()};" in a
+
+
+def test_final_holder_cap():
+    """Task 19: a non-test Token deploy may not change HOLDER_CAP from its final value (22,000); a test one may."""
+    import pytest
+    verify_deploy.check_final("CsUsdcToken", {}, True)
+    verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": "22000L"}, True)
+    verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": "22_000"}, True)
+    verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": "3"}, False)
+    verify_deploy.check_final("CsUsdcBonds", {"HOLDER_CAP": "3"}, True)
+    for bad in ("20000", "3", "22001L"):
+        with pytest.raises(verify_deploy.build.Fail):
+            verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": bad}, True)

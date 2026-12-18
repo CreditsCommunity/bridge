@@ -270,6 +270,8 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | `CsUsdcToken` (pruned; `Burns` and `Credits` folded into `Ledger`, compact credit records) | 17 | 68,015 | 24 | 69,892 (69,970 / 69,892) |
 | **`CsUsdcToken`** (pruned; `toExchange`, R1 room, credit records of kinds 0-2, buyback slices) | 17 | **69,964** | 24 | **71,841** (71,919 / 71,841) |
 | **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
+| **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
+| **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **85,879** | 26 | **87,820** (87,898 / 87,820) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -372,6 +374,11 @@ Task 18 (Token debits, shortfalls, decisions, migrate), no new class (folded int
 gate). Fix round 1 (voidShortfall only for a refused range and actual shortfalls, partial write-off, migration needs
 `withdrawOnly`): +46 B, **75,694 B pruned**, **stream 77,571 B**. **Projection** after Task 19 (8.5-10 KB): ≈ 84-86 KB
 pruned, stream ≈ 86-88 KB.
+Task 19 (Token pause): `Pause` (both levels, one class: `PauseFull` folded in) and the shared `Flags` are the two new
+classes: +10.2 KB against 8.5-10 KB estimated (`Flags` 3.3 KB, `Pause` ≈ 4 KB, the outer class's rows, `getPause`,
+`getFlag`, `pause`, `approveUnpause`): **85,879 B pruned** (95.4 % of the target), **stream 87,820 B** (87.5 % of the
+gate). The voidShortfall binding of the same task costs +20 B. `Pause` was not folded into `Ledger` (a further ≈ 0.9 KB
+would be left on the table: 4.1 KB of margin remain). Bonds and Exchange are unchanged.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.
 Task 3 corrected `stream` by +7 B (the user field's id and type and `counted_fee`); the classes are unchanged.
 Task 6 added `lib/Cert` (+16,568 B): `Cert` 9,084, `Members` 2,893, `Seqs` 1,594, `Done` 1,451, `Parsed` 1,133,
@@ -503,8 +510,11 @@ the modules `token/Burns` and `token/Credits`: folded, −1,793 B), `shared/Vaul
 (lever 3); the ledger implements `Decisions.Target` (a nested class whose name sorts after the interface: the executor
 defines classes in name order, so the outer class could not). Wave 2 (`SET0_HASH`), forbids
 `Json`, types `VaultView MintOrder ExchangeDebits Decision` received and `Burn ExchangeCredit RelayerFlag` emitted,
-bounds `pending:T19`, `"l6": true` (L6 since Task 16). The constant `HOLDER_CAP` (`MAX_HOLDERS`, 20,000 until Task 19 fixes it) is in the manifest's
-table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harness's full-table tests).
+`"l6": true` (L6 since Task 16); the modules `Flags` and `Pause` since Task 19, whose bounds builder is
+`tests/bounds/token.py`. The constant `HOLDER_CAP` (`MAX_HOLDERS`) is **22,000**, the largest multiple of 500 at which
+`StateBudgetTest.testTokenWorstCase` stays at or below 1.2 MB (1,215,434 B; 22,500 would be 1,235,434 B). It is in the
+manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harness's full-table tests);
+`tools/verify_deploy.py` refuses a non-test Token deploy whose `HOLDER_CAP` is not 22,000.
 
 - **Ledger** (§5.5.2, D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than `MAX_HOLDERS`
   entries exist (counting the entry the same transfer frees; `amount`, `limit`); a balance left below 0.01 goes to the
@@ -567,7 +577,7 @@ table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harn
   not a contract of this bridge (this Token included), not the new Token; the fallback valid, not zero, not the vault,
   not `USDC_TOKEN`, not the new vault (`address`); `minWithdrawal ≤ amount` (`amount`) `≤ dailyCap` (`cap`); a balance
   (`amount`). No fee, the whole amount burnt, burn request of kind 1 (`to` the new vault, `creditsTo` the new address,
-  `fallback`) on the `burns` source end. The pause row comes with Task 19.
+  `fallback`) on the `burns` source end. Refused `paused` at either pause level.
 - **Snapshot** (§7.6): `totalSupply|nextWithdrawalId|mintedBelow|nextCreditId|next debit|EXCHANGE|copy nonce`, then the
   seven channel ends' `count|acc` in table order.
 - **Burn requests** (Task 16; §5.5.4): `burnForEvm(amount, evmAddress)`: the caller's key first; `amount ≥
@@ -580,8 +590,8 @@ table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harn
   kept by the relayers' archives, rebuilt by replaying Token's calls (C1); never refused for the relayers' sake (N2).
   The `burns` source end's recordHash is `hashStruct(Burn)` of the record as created, computed by Token (R3).
   `getBurn(id)` = the `Burn` relay fields `withdrawalId|kind|from|to|amount|creditsTo|fallback` (0x hex, amount in
-  10^-6 units, so a relayer signs them as they are) then `|time`; `getBurnsFrom(id, n)` ≤ 100 lines. The pause rows
-  (open while paused below `delayThreshold`, closed in a full pause) come with Task 19; `migrate` (kind 1) with Task 18.
+  10^-6 units, so a relayer signs them as they are) then `|time`; `getBurnsFrom(id, n)` ≤ 100 lines. Pause rows:
+  a burn of net `delayThreshold` (1,000) or more is refused `paused` at either level, any burn in a full pause.
 - **`toExchange(amount, maxPrice)`** (Task 17; §5.5.2, R1, P2, Decision 11): `1 ≤ amount ≤ dailyCap` of the held
   vault view and `maxPrice` 0-10^6 (0 = any), at most 6 decimals (`amount`); refused `limit` when the caller already
   has 8 open credits (any kind naming it), when 768 or more are open and it has one, or when 1,024 are open; a balance
@@ -601,7 +611,23 @@ table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harn
   `min(sliceBudget, fund, SLICE_MAX)` to `EXCHANGE` with a credit of kind 2, also while blocked (§5.5.5); while 1,024
   credits are open the slot is consumed without a slice. Skipped slots are not caught up; fees arriving during an
   epoch wait for the next roll. `getEpoch()` = `epoch|slot|sliceBudget|fund` as of the last call (slot −1: none yet).
-  The pause (Task 19) will skip the slice.
+  While Token is paused (either level) the slot is not consumed and no slice moves.
+- **Pause** (Task 19; §5.10, §8.9; D2, D9, D16): `pause(reason)` by a member of the copy (`not relayer`), reason at most 80
+  printable ASCII characters; once per episode (`state`), not within 7 days of its last pause nor 30 days after an
+  unfounded one (`time`). The first pauser opens the single level (answer `paused`): mint orders, `toExchange`, `migrate`,
+  the slices and burns of net 1,000 or more stop (`paused`); transfers, small burns and debits go on. A further distinct
+  pauser makes the full level until now + 72 h and another renews it (answer `full`; the first further pauser is
+  `second`): small burns and debits stop too. Nothing makes a full pause by itself (revision 9.6). `approveUnpause(nonce,
+  unfounded)`: `mismatch` for another nonce, `done` for the episode just ended, `pending <n>` below `U`, `unpaused` at
+  `U` approvals of current members, `unfounded` when at least `U` declared it so: no pause by its pausers for 30 days and
+  the RelayerFlag reason 16 (source 1) on `flags.token` for 30 days, raised by the lazy step of the next calls when the
+  flag table (128) has room, never refusing a call, dropped if its 30 days pass first, lowered 30 days after the episode
+  ended. Decisions that reach a paused Token wait unless they lower risk (`Decisions.allowedPaused`). `getPause()` =
+  `kind|nonce|by|second|since|fullUntil` (kind 0 none, 1 single, 2 full; node wallets 0x hex; -1 for none);
+  `getFlag(nodeWallet, reason)` = `seq|on|at` of `flags.token`. `Pause` is one class: the brief's `PauseFull` is folded in.
+- **voidShortfall binding** (Task 19, from the Task 18 review): each pending voidShortfall remembers the refused range's
+  `fromId` it arrived under (`Ledger.bound`, by key, at most 16, entries of an older range dropped); it names ids at
+  application only while that range is still the refused one and pending, else it applies as a no-op.
 - **`EXCHANGE` is a system account, not a holder** (controller ruling, Task 16): it is left out of the holder cap and
   of the holder count of `getState` and `getBounds`, so users get the whole `MAX_HOLDERS`.
 - Getters (text): the token standard, `getState` (`state|blocked|blockedAt|copyNonce|holders|t0|migrationAt`),

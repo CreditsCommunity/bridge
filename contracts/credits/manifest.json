@@ -8,7 +8,7 @@
     "MIN_BOND": {"type": "long", "default": "50000L"},
     "BOND_MIN_PAYMENT": {"type": "long", "default": "10000L"},
     "PROBE_PAD": {"type": "long", "default": "0L"},
-    "HOLDER_CAP": {"type": "long", "default": "20000L"}
+    "HOLDER_CAP": {"type": "long", "default": "22000L"}
   },
   "contracts": {
     "CsUsdcLib": {
@@ -46,11 +46,10 @@
       "outer": "src/token/Outer.java",
       "wave": 2,
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN", "HOLDER_CAP"],
-      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "VaultView", "Ledger"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "VaultView", "Flags", "Pause", "Ledger"],
       "forbid": ["Json"],
       "types": ["VaultView", "MintOrder", "ExchangeDebits", "Decision", "Burn", "ExchangeCredit", "RelayerFlag"],
-      "l6": true,
-      "bounds": "pending:T19"
+      "l6": true
     }
   }
 }

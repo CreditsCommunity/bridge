@@ -14,8 +14,8 @@ import java.util.Arrays;
  * view; the signer-set copy; the block. Token standard v1; getters answer `|` text (no Json). Task 15 builds the
  * ledger and the holder policy, the genesis, the vault view, MintOrder (with its kind-1 credit) and the block;
  * Task 16 burnForEvm and the burn requests; Task 17 toExchange, the credit records of kinds 0-2 and the buyback slices;
- * Task 18 ExchangeDebits, the shortfall counter, the param, migration and voidShortfall decisions and migrate; pause
- * and approveUnpause (Task 19) answer `state: todo` until then (B3).
+ * Task 18 ExchangeDebits, the shortfall counter, the param, migration and voidShortfall decisions and migrate; Task 19
+ * the two-level pause with the unfounded flag, getPause and getFlag.
  */
 public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard {
 
@@ -23,7 +23,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final String REGISTRY_KEY = "";
     static final String SET0_HASH = "";
     static final String USDC_TOKEN = "";
-    static final long HOLDER_CAP = 20000L;
+    static final long HOLDER_CAP = 22000L;
     /** The genesis cap while the founders reach T (spec §5.14 step 6, legacy LinkPayload; MAX_CAP is above it). */
     static final long FOUNDER_CAP = 20_000_000_000L;
     /** Decision kinds Token receives (plan Decision 5). */
@@ -39,12 +39,17 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final int CREDITS = 2;
     static final int DEBITS = 3;
     static final int SETS = 4;
+    static final int FLAGS = 5;
     static final int DECISIONS = 6;
+    /** Token's RelayerFlag source id (plan Decision 5: 1 Token) and its one reason, the unfounded pause. */
+    static final int SOURCE = 1;
 
     final Core core = new Core();
     final Ledger ledger = new Ledger();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
+    final Pause pause = new Pause();
+    final Flags flags = new Flags(SOURCE);
     final Chan[] ends = new Chan[CHANNELS.length];
     /** Received Decision proposal ids (counting only, Decision 18). */
     final SeqWin decisionWin = new SeqWin();
@@ -73,11 +78,13 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /**
      * Token's rows of the state matrix (spec §5.12): Unlinked before the genesis, then Normal, with the block on top
-     * (the two pause levels come with Task 19). OPEN: open before the genesis (relay, which accepts only Genesis
+     * (single and full pause as rows of the gate, burnForEvm, MintOrder and ExchangeDebits). OPEN: open before the genesis (relay, which accepts only Genesis
      * there); NOT_BLOCKED: closed by the block (toExchange). Every other method needs the genesis (`state`).
      */
     static final int OPEN = 1;
     static final int NOT_BLOCKED = 2;
+    /** NOT_PAUSED: closed at either level (`paused`): toExchange, migrate. */
+    static final int NOT_PAUSED = 4;
 
     /**
      * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken; the values
@@ -95,7 +102,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         }
         if (linked()) {
             long s = Math.floorDiv(now - core.genesis.t0, Ledger.HOUR);
-            if (s > ledger.slot && b.take()) {
+            if (s > ledger.slot && !pause.on && b.take()) {
                 long u = ledger.slot(s);
                 if (u > 0) {
                     ledger.fund -= u;
@@ -103,9 +110,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                     record(2, Ledger.EXCHANGE, u, 0, now);
                 }
             }
-            decisions.runDue(now, false, ledger, b);
+            decisions.runDue(now, pause.on, ledger, b);
+            if (!pause.flagged.isEmpty()) {
+                pause.flagWork(flags, ends[FLAGS], bridge(), now, b);
+            }
         } else if ((row & OPEN) == 0) {
             throw Err.err("state", "closed");
+        }
+        if (pause.on && (row & NOT_PAUSED) != 0) {
+            throw Err.err("paused", "closed");
         }
         if (ledger.blocked && (row & NOT_BLOCKED) != 0) {
             throw Err.err("blocked", "closed");
@@ -142,11 +155,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             a[i] = Amt.dec(v[i]);
         }
         return bar(a);
-    }
-
-    /** A rule of Tasks 16-19 not built yet (B3). */
-    private static IllegalStateException todo() {
-        return Err.err("state", "todo");
     }
 
     // ---- token standard (§5.5.2) ---------------------------------------------------------------
@@ -251,6 +259,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         if (a < ledger.minWithdrawal || a <= fee) {
             throw Err.err("amount", "minimum");
         }
+        if (pause.on && (pause.full(now) || a - fee >= Ledger.DELAY_THRESHOLD)) {
+            throw Err.err("paused", "burn");
+        }
         if (a - fee > view.dailyCap) {
             throw Err.err("cap", "daily cap");
         }
@@ -280,7 +291,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * `burns` source end. The pause row comes with Task 19. Returns w.
      */
     public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress) {
-        long now = begin(0);
+        long now = begin(NOT_PAUSED);
         if (!ledger.blocked || ledger.migrationAt == 0) {
             throw Err.err("state", "migration");
         }
@@ -313,7 +324,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * (the caller, the rest, maxPrice) on the `credits` source end. Returns k.
      */
     public long toExchange(BigDecimal amount, BigDecimal maxPrice) {
-        long now = begin(NOT_BLOCKED);
+        long now = begin(NOT_BLOCKED | NOT_PAUSED);
         byte[] w = Enc.key(initiator);
         long a = Ledger.units(amount);
         if (a < Ledger.ONE || a > view.dailyCap) {
@@ -334,14 +345,55 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return k;
     }
 
-    public String pause(String reason) {
-        begin(0);
-        throw todo();
+    /** The caller's node wallet (0x hex), which must be a member of Token's copy (`not relayer`). */
+    private String member() {
+        byte[] k = Enc.key(initiator);
+        for (byte[] n : core.copy.members().nodes) {
+            if (Arrays.equals(n, k)) {
+                return Enc.of(k);
+            }
+        }
+        throw Err.err("not relayer", "member");
     }
 
+    /**
+     * pause(reason) (a member of the copy; spec §5.10, §8.9, D2, D9, D16): the first pauser opens the single level
+     * (answer `paused`), which stops mint orders, toExchange, migrate, the buyback slices and burns of net
+     * delayThreshold or more; a further distinct pauser makes the full level for 72 hours (also stopping small burns
+     * and debits), another renews it (answer `full`). One pause per episode, not within 7 days of its last or 30
+     * days of an unfounded one (`time`, `state`); the reason at most 80 printable ASCII characters. Open in every state.
+     */
+    public String pause(String reason) {
+        long now = begin(0);
+        return pause.pause(member(), reason, now) ? "full" : "paused";
+    }
+
+    /**
+     * approveUnpause(nonce, unfounded) (a member; §5.10): the episode `nonce` (`mismatch` otherwise; `done` for the
+     * one just ended). Each member counts once; at U approvals of current members the pause ends: `unpaused`, or
+     * `unfounded` when at least U declared it so (its pausers cannot pause for 30 days and get the flag, reason 16,
+     * on `flags.token` for 30 days, raised later when the flag table has room: the call is never refused for it).
+     * Otherwise `pending <approvals>`.
+     */
     public String approveUnpause(long nonce, boolean unfounded) {
-        begin(0);
-        throw todo();
+        long now = begin(0);
+        String who = member();
+        if (nonce != pause.nonce) {
+            throw Err.err("mismatch", "nonce");
+        }
+        if (!pause.on) {
+            return "done";
+        }
+        int n = pause.approve(who, unfounded, core.copy.members());
+        if (n < Cert.unpause(core.copy.members().signers.length)) {
+            return "pending " + n;
+        }
+        boolean unf = pause.unfounded(core.copy.members());
+        pause.end(now, unf);
+        if (unf) {
+            pause.flagWork(flags, ends[FLAGS], bridge(), now, core.budget());
+        }
+        return unf ? "unfounded" : "unpaused";
     }
 
     // ---- relay ---------------------------------------------------------------------------------
@@ -401,6 +453,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 return "applied";
             case Cert.C_MINT_ORDER:
                 Cert.need(mask, core.copy.t());
+                if (pause.on) {
+                    throw Err.err("paused", "mint order");
+                }
                 byte[] to = c.b32(1);
                 long net = c.units(2);
                 long fee = c.units(3);
@@ -424,6 +479,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 return "applied";
             case Cert.C_EXCHANGE_DEBITS:
                 Cert.need(mask, core.copy.t());
+                if (pause.full(now)) {
+                    throw Err.err("paused", "debits");
+                }
                 return debits(c);
             case Cert.C_DECISION:
                 if (c.u8(1) == K_MIGRATION) {
@@ -437,7 +495,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                         throw Err.err("address", "vault");
                     }
                 }
-                String r = decisions.receive(c, payload, mask, m.signers.length, now, false, ledger);
+                String r = decisions.receive(c, payload, mask, m.signers.length, now, pause.on, ledger);
                 if (decisionWin.first(c.u64(0))) {
                     ends[DECISIONS].add(key, Cert.hashStruct(c));
                 } else {
@@ -607,6 +665,18 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /** getPause: kind|nonce|by|second|since|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). */
+    @Getter
+    public String getPause() {
+        return pause.text(getTime());
+    }
+
+    /** getFlag(nodeWallet, reason) on flags.token: seq|on|at, 0|0|0 for a flag never set (reason 16: unfounded pause). */
+    @Getter
+    public String getFlag(String nodeWallet, int reason) {
+        return flags.text(Enc.key(nodeWallet), reason);
     }
 
     /** mintedBelow|mintedAbove. */
@@ -1416,6 +1486,11 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         /** ceil(2N/3). */
         static int twoThirds(int n) {
             return (2 * n + 2) / 3;
+        }
+
+        /** U = max(T, ceil(2N/3)). */
+        static int unpause(int n) {
+            return Math.max(threshold(n), twoThirds(n));
         }
 
         /** The relayed field declarations ("type name") of type t: after bridge; SignerSet nonce|freezeFounders. */
@@ -2439,6 +2514,297 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         String text() {
             return hour + "|" + userUsdc + "|" + nextDepositId + "|" + cap + "|" + dailyCap + "|" + signerNonce + "|"
                     + (withdrawOnly ? 1 : 0) + "|" + blockedDepositId + "|" + at;
+        }
+    }
+
+//! module: Flags
+//! requires: Cert Chan Enc Err
+    /**
+     * The relayer flags a source contract raises (spec §5.4 RelayerFlag; plan Decision 14, S1): per
+     * (nodeWallet, reason) the seq, on and at of its last change. Every seq is drawn from ONE monotonic
+     * counter of the source, only when `on` changes, so an entry evicted and re-created continues above
+     * every value used before and Registry (which applies a seq above the last for that pair) never
+     * refuses it. At most MAX = 2 x 64 entries: a new entry on a full table evicts the entry off for more
+     * than 30 days with the oldest change (ties by key order); when none is, `limit` (an entry on is never
+     * evicted, so its off change can always be recorded and relayed). Each change is one record of the
+     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json: Custody).
+     *
+     * USER PATHS (spec N1/N2: a mint, a burn or any user call is never refused by a table): a caller that
+     * raises a flag inside a user call checks room() first, or uses trySet(), and when there is no room it
+     * DEFERS the flag (re-evaluated by its lazy step at a later call) instead of failing the call. set()
+     * throwing `limit` is only for paths where refusing is correct.
+     *
+     * RELAY DUTY: an `off` must be relayed to Registry within 30 days (OFF_KEEP_MS). After that the entry
+     * may be evicted and its record is no longer shown by getFlag, while Registry still shows the flag on;
+     * the relayers' watchdog must alarm on an `off` not applied in Registry within that time.
+     */
+    static final class Flags implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int MAX = 128;
+        static final long OFF_KEEP_MS = 30L * 86_400_000L;
+        final int source;
+        long seq;
+        /** "<nodeWallet hex>:<reason>" -> {seq, on (1/0), at}. */
+        final java.util.TreeMap<String, long[]> entries = new java.util.TreeMap<>();
+
+        Flags(int source) {
+            this.source = source;
+        }
+
+        private static String id(byte[] node32, int reason) {
+            return Enc.of(node32) + ":" + reason;
+        }
+
+        private long[] entry(byte[] node32, int reason) {
+            long[] e = entries.get(id(node32, reason));
+            return e == null ? new long[3] : e;
+        }
+
+        /** The key of the entry a new pair evicts at now, or null when none may be evicted. */
+        private String victim(long now) {
+            String victim = null;
+            long oldest = Long.MAX_VALUE;
+            for (java.util.Map.Entry<String, long[]> x : entries.entrySet()) {
+                long[] v = x.getValue();
+                if (v[1] == 0 && now - v[2] > OFF_KEEP_MS && v[2] < oldest) {
+                    victim = x.getKey();
+                    oldest = v[2];
+                }
+            }
+            return victim;
+        }
+
+        /**
+         * Whether a change of (node32, reason) can be recorded at now without `limit`: its entry exists,
+         * the table is below MAX, or an entry off for more than 30 days can be evicted. Never changes or
+         * throws.
+         */
+        boolean room(byte[] node32, int reason, long now) {
+            return entries.containsKey(id(node32, reason)) || entries.size() < MAX || victim(now) != null;
+        }
+
+        /**
+         * Sets the flag; true when `on` changed (a new seq, at = now, one record for the channel), false
+         * when it already was (nothing changes). A new entry on a full table evicts or throws `limit`.
+         */
+        boolean set(byte[] node32, int reason, boolean on, long now) {
+            String k = id(node32, reason);
+            long[] e = entries.get(k);
+            if ((e != null && e[1] == 1) == on) {
+                return false;
+            }
+            if (e == null) {
+                if (entries.size() >= MAX) {
+                    String victim = victim(now);
+                    if (victim == null) {
+                        throw Err.err("limit", "flags full");
+                    }
+                    entries.remove(victim);
+                }
+                e = new long[3];
+                entries.put(k, e);
+            }
+            e[0] = ++seq;
+            e[1] = on ? 1 : 0;
+            e[2] = now;
+            return true;
+        }
+
+        /** getFlag (Custody): seq|on|at, 0|0|0 for a flag never set. */
+        String text(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return e[0] + "|" + e[1] + "|" + e[2];
+        }
+
+        /** The certificate key of the flag's last change (Decision 7): source:nodeWallet:reason:seq. */
+        String key(byte[] node32, int reason) {
+            return source + ":" + Enc.encode(node32) + ":" + reason + ":" + entry(node32, reason)[0];
+        }
+
+        /** The relay fields of its RelayerFlag (after bridge): source|seq|nodeWallet|reason|on|at. */
+        String fields(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return source + "|" + e[0] + "|" + Enc.of(node32) + "|" + reason + "|" + e[1] + "|" + e[2];
+        }
+
+        /** hashStruct(RelayerFlag) of the last change, bridge = Registry's key: the channel's recordHash. */
+        byte[] recordHash(byte[] node32, int reason, byte[] bridge) {
+            return Cert.hashStruct(Cert.parse("RelayerFlag", fields(node32, reason), "", bridge));
+        }
+
+        /** Adds the last change to the source end of flags.<source> (call after a set that answered true). */
+        void emit(Chan c, byte[] node32, int reason, byte[] bridge) {
+            c.add(key(node32, reason), recordHash(node32, reason, bridge));
+        }
+    }
+
+//! module: Pause
+//! requires: Budget Cert Chan Enc Err Flags
+    /**
+     * Token's pause, both levels (spec §5.10, §8.9; plan Decisions 20 and S7; the vault's PauseLib is the model). One
+     * pause per episode, numbered by nonce. pause(who) by a member of the contract's copy (the caller checks it): once
+     * per episode (`state`), not within 7 days of its last pause here nor 30 days after an unfounded one (`time`). The
+     * first pauser opens the single level. A further distinct pauser, while the episode is open, makes the full level
+     * until now + 72 h (D9, D16: the first such is `second`); another distinct pauser renews it for 72 h from its own
+     * pause. The full level counts only while now < fullUntil: there is no automatic or non-expiring full pause (revision
+     * 9.6). approve(who) by members: the episode ends when the approvals of current members reach U; at least U
+     * declaring it unfounded makes it unfounded: no pause by its pausers for 30 days and, for the same 30 days, the
+     * RelayerFlag reason 16 of each (Flags source 1), raised by a lazy step that waits for room and never refuses a
+     * call (spec §3.3, N2) and lowered 30 days after the episode ended. Pausers and approvers are node wallets (0x + 64
+     * hex), counted against the copy at the time of counting, so a member that left stops counting.
+     */
+    static final class Pause implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final long COOLDOWN_MS = 7L * 86_400_000L;
+        static final long UNFOUNDED_MS = 30L * 86_400_000L;
+        static final long FULL_MS = 72L * 3_600_000L;
+        static final int MAX_REASON = 80;
+        static final int MAX_UNTIL = 128;
+        static final int REASON = 16;
+        boolean on;
+        long nonce;
+        long since;
+        long fullUntil;
+        String by = "";
+        String second = "";
+        final java.util.TreeSet<String> pausers = new java.util.TreeSet<>();
+        final java.util.TreeSet<String> approvers = new java.util.TreeSet<>();
+        final java.util.TreeSet<String> unfounded = new java.util.TreeSet<>();
+        /** Node wallet -> no pause before this time (cooldown and unfounded); expired entries are dropped. */
+        final java.util.TreeMap<String, Long> until = new java.util.TreeMap<>();
+        /** Node wallet -> {flag off at, raised (1/0)}: the unfounded flags to raise (waiting for room) and to lower. */
+        final java.util.TreeMap<String, long[]> flagged = new java.util.TreeMap<>();
+
+        /** The full level holds at now. */
+        boolean full(long now) {
+            return on && now < fullUntil;
+        }
+
+        /**
+         * A pause by member who: a reason of at most 80 printable ASCII characters (`limit`, `mismatch`), once per
+         * episode (`state`), after its cooldown (`time`). True when it makes or renews the full level.
+         */
+        boolean pause(String who, String why, long now) {
+            if (why.length() > MAX_REASON) {
+                throw Err.err("limit", "reason");
+            }
+            for (int i = 0; i < why.length(); i++) {
+                if (why.charAt(i) < 0x20 || why.charAt(i) > 0x7e) {
+                    throw Err.err("mismatch", "reason");
+                }
+            }
+            if (on && pausers.contains(who)) {
+                throw Err.err("state", "paused already");
+            }
+            Long u = until.get(who);
+            if (u != null && now < u) {
+                throw Err.err("time", "cooldown");
+            }
+            for (java.util.Iterator<Long> it = until.values().iterator(); it.hasNext(); ) {
+                if (it.next() <= now) {
+                    it.remove();
+                }
+            }
+            if (!until.containsKey(who) && until.size() >= MAX_UNTIL) {
+                throw Err.err("limit", "pausers");
+            }
+            boolean more = on;
+            if (!more) {
+                on = true;
+                nonce++;
+                since = now;
+                by = who;
+                second = "";
+                fullUntil = 0;
+                pausers.clear();
+                approvers.clear();
+                unfounded.clear();
+            } else {
+                if (second.isEmpty()) {
+                    second = who;
+                }
+                fullUntil = now + FULL_MS;
+            }
+            pausers.add(who);
+            until.put(who, now + COOLDOWN_MS);
+            return more;
+        }
+
+        private static int count(java.util.Set<String> s, Members m) {
+            int n = 0;
+            for (byte[] node : m.nodes) {
+                n += s.contains(Enc.of(node)) ? 1 : 0;
+            }
+            return n;
+        }
+
+        int approvals(Members m) {
+            return count(approvers, m);
+        }
+
+        /** An approval of the open episode `nonce` by member who (once each: a repeat counts again): the approvals so far. */
+        int approve(String who, boolean unf, Members m) {
+            if (approvers.add(who) && unf) {
+                unfounded.add(who);
+            }
+            return approvals(m);
+        }
+
+        /** At least U current members declared it unfounded. */
+        boolean unfounded(Members m) {
+            return count(unfounded, m) >= Cert.unpause(m.signers.length);
+        }
+
+        /**
+         * Ends the episode at now: the pausers' cooldown stays; unfounded: no pause by them for 30 days and their flag
+         * (reason 16) is due for 30 days (raised later by flagWork).
+         */
+        void end(long now, boolean unf) {
+            for (String p : pausers) {
+                if (unf) {
+                    until.put(p, now + UNFOUNDED_MS);
+                    flagged.put(p, new long[] {now + UNFOUNDED_MS, 0});
+                }
+            }
+            on = false;
+            by = "";
+            second = "";
+            fullUntil = 0;
+            pausers.clear();
+            approvers.clear();
+            unfounded.clear();
+        }
+
+        /**
+         * The lazy step of the unfounded flags (each change charged to b before it): a flag due and not yet raised is
+         * raised when the table has room (else it waits, and is dropped when its 30 days pass first); a raised one is
+         * lowered when its 30 days have passed, and the entry goes. Each change is added to the `flags.token` source end.
+         */
+        void flagWork(Flags f, Chan c, byte[] bridge, long now, Budget b) {
+            for (java.util.Iterator<java.util.Map.Entry<String, long[]>> it = flagged.entrySet().iterator(); it.hasNext(); ) {
+                java.util.Map.Entry<String, long[]> e = it.next();
+                long[] v = e.getValue();
+                byte[] n = Enc.bytes(e.getKey(), 32, "mismatch");
+                boolean live = now < v[0];
+                if (live && v[1] == 0 && f.room(n, REASON, now) || !live && v[1] == 1) {
+                    if (!b.take()) {
+                        return;
+                    }
+                    if (f.set(n, REASON, live, now)) {
+                        f.emit(c, n, REASON, bridge);
+                    }
+                    v[1] = 1;
+                }
+                if (!live) {
+                    it.remove();
+                }
+            }
+        }
+
+        /** getPause: kind|nonce|by|second|since|fullUntil; kind 0 none, 1 single, 2 full; -1 for none. */
+        String text(long now) {
+            return (on ? full(now) ? 2 : 1 : 0) + "|" + nonce + "|" + (by.isEmpty() ? "-1" : by) + "|" + (second.isEmpty() ? "-1" : second)
+                    + "|" + (on ? since : -1) + "|" + (fullUntil == 0 ? -1 : fullUntil);
         }
     }
 

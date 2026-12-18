@@ -171,12 +171,12 @@ def test_types_cover_received_and_emitted(deploy, clock):
 
 
 def test_methods_of_later_tasks_present(deploy, clock):
-    """B3: pause and approveUnpause exist and answer `state: todo` (burnForEvm: Task 16; toExchange: Task 17; migrate:
-    Task 18, `state` until a migration target)."""
+    """Every method exists: migrate answers `state` until a migration target (Task 18); pause and approveUnpause
+    (Task 19, details in test_pause.py) answer `not relayer` to a caller outside the copy."""
     t = tenv.setup(deploy, clock)
     t.fund(ALICE, "10")
     assert t.c.fails(ALICE, "migrate", cm.D("5"), cm.S(cm.b58(BOB)), cm.S("0x" + "11" * 20), prefix="state") \
         == "state: migration"
     for m, args in (("pause", (cm.S("x"),)),
                     ("approveUnpause", (cm.L(1), cm.B(False)))):
-        assert t.c.fails(ALICE, m, *args, prefix="state") == "state: todo"
+        t.c.fails(ALICE, m, *args, prefix="not relayer")

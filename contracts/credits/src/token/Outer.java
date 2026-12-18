@@ -13,8 +13,8 @@ import java.util.Arrays;
  * view; the signer-set copy; the block. Token standard v1; getters answer `|` text (no Json). Task 15 builds the
  * ledger and the holder policy, the genesis, the vault view, MintOrder (with its kind-1 credit) and the block;
  * Task 16 burnForEvm and the burn requests; Task 17 toExchange, the credit records of kinds 0-2 and the buyback slices;
- * Task 18 ExchangeDebits, the shortfall counter, the param, migration and voidShortfall decisions and migrate; pause
- * and approveUnpause (Task 19) answer `state: todo` until then (B3).
+ * Task 18 ExchangeDebits, the shortfall counter, the param, migration and voidShortfall decisions and migrate; Task 19
+ * the two-level pause with the unfounded flag, getPause and getFlag.
  */
 public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard {
 
@@ -22,7 +22,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final String REGISTRY_KEY = "";
     static final String SET0_HASH = "";
     static final String USDC_TOKEN = "";
-    static final long HOLDER_CAP = 20000L;
+    static final long HOLDER_CAP = 22000L;
     /** The genesis cap while the founders reach T (spec §5.14 step 6, legacy LinkPayload; MAX_CAP is above it). */
     static final long FOUNDER_CAP = 20_000_000_000L;
     /** Decision kinds Token receives (plan Decision 5). */
@@ -38,12 +38,17 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     static final int CREDITS = 2;
     static final int DEBITS = 3;
     static final int SETS = 4;
+    static final int FLAGS = 5;
     static final int DECISIONS = 6;
+    /** Token's RelayerFlag source id (plan Decision 5: 1 Token) and its one reason, the unfounded pause. */
+    static final int SOURCE = 1;
 
     final Core core = new Core();
     final Ledger ledger = new Ledger();
     final VaultView view = new VaultView();
     final Decisions decisions = new Decisions();
+    final Pause pause = new Pause();
+    final Flags flags = new Flags(SOURCE);
     final Chan[] ends = new Chan[CHANNELS.length];
     /** Received Decision proposal ids (counting only, Decision 18). */
     final SeqWin decisionWin = new SeqWin();
@@ -72,11 +77,13 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /**
      * Token's rows of the state matrix (spec §5.12): Unlinked before the genesis, then Normal, with the block on top
-     * (the two pause levels come with Task 19). OPEN: open before the genesis (relay, which accepts only Genesis
+     * (single and full pause as rows of the gate, burnForEvm, MintOrder and ExchangeDebits). OPEN: open before the genesis (relay, which accepts only Genesis
      * there); NOT_BLOCKED: closed by the block (toExchange). Every other method needs the genesis (`state`).
      */
     static final int OPEN = 1;
     static final int NOT_BLOCKED = 2;
+    /** NOT_PAUSED: closed at either level (`paused`): toExchange, migrate. */
+    static final int NOT_PAUSED = 4;
 
     /**
      * The lazy work (§5.2), each update charged before its change: the hourly snapshot (due, charged, taken; the values
@@ -94,7 +101,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         }
         if (linked()) {
             long s = Math.floorDiv(now - core.genesis.t0, Ledger.HOUR);
-            if (s > ledger.slot && b.take()) {
+            if (s > ledger.slot && !pause.on && b.take()) {
                 long u = ledger.slot(s);
                 if (u > 0) {
                     ledger.fund -= u;
@@ -102,9 +109,15 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                     record(2, Ledger.EXCHANGE, u, 0, now);
                 }
             }
-            decisions.runDue(now, false, ledger, b);
+            decisions.runDue(now, pause.on, ledger, b);
+            if (!pause.flagged.isEmpty()) {
+                pause.flagWork(flags, ends[FLAGS], bridge(), now, b);
+            }
         } else if ((row & OPEN) == 0) {
             throw Err.err("state", "closed");
+        }
+        if (pause.on && (row & NOT_PAUSED) != 0) {
+            throw Err.err("paused", "closed");
         }
         if (ledger.blocked && (row & NOT_BLOCKED) != 0) {
             throw Err.err("blocked", "closed");
@@ -141,11 +154,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             a[i] = Amt.dec(v[i]);
         }
         return bar(a);
-    }
-
-    /** A rule of Tasks 16-19 not built yet (B3). */
-    private static IllegalStateException todo() {
-        return Err.err("state", "todo");
     }
 
     // ---- token standard (§5.5.2) ---------------------------------------------------------------
@@ -250,6 +258,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         if (a < ledger.minWithdrawal || a <= fee) {
             throw Err.err("amount", "minimum");
         }
+        if (pause.on && (pause.full(now) || a - fee >= Ledger.DELAY_THRESHOLD)) {
+            throw Err.err("paused", "burn");
+        }
         if (a - fee > view.dailyCap) {
             throw Err.err("cap", "daily cap");
         }
@@ -279,7 +290,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * `burns` source end. The pause row comes with Task 19. Returns w.
      */
     public long migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress) {
-        long now = begin(0);
+        long now = begin(NOT_PAUSED);
         if (!ledger.blocked || ledger.migrationAt == 0) {
             throw Err.err("state", "migration");
         }
@@ -312,7 +323,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * (the caller, the rest, maxPrice) on the `credits` source end. Returns k.
      */
     public long toExchange(BigDecimal amount, BigDecimal maxPrice) {
-        long now = begin(NOT_BLOCKED);
+        long now = begin(NOT_BLOCKED | NOT_PAUSED);
         byte[] w = Enc.key(initiator);
         long a = Ledger.units(amount);
         if (a < Ledger.ONE || a > view.dailyCap) {
@@ -333,14 +344,55 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return k;
     }
 
-    public String pause(String reason) {
-        begin(0);
-        throw todo();
+    /** The caller's node wallet (0x hex), which must be a member of Token's copy (`not relayer`). */
+    private String member() {
+        byte[] k = Enc.key(initiator);
+        for (byte[] n : core.copy.members().nodes) {
+            if (Arrays.equals(n, k)) {
+                return Enc.of(k);
+            }
+        }
+        throw Err.err("not relayer", "member");
     }
 
+    /**
+     * pause(reason) (a member of the copy; spec §5.10, §8.9, D2, D9, D16): the first pauser opens the single level
+     * (answer `paused`), which stops mint orders, toExchange, migrate, the buyback slices and burns of net
+     * delayThreshold or more; a further distinct pauser makes the full level for 72 hours (also stopping small burns
+     * and debits), another renews it (answer `full`). One pause per episode, not within 7 days of its last or 30
+     * days of an unfounded one (`time`, `state`); the reason at most 80 printable ASCII characters. Open in every state.
+     */
+    public String pause(String reason) {
+        long now = begin(0);
+        return pause.pause(member(), reason, now) ? "full" : "paused";
+    }
+
+    /**
+     * approveUnpause(nonce, unfounded) (a member; §5.10): the episode `nonce` (`mismatch` otherwise; `done` for the
+     * one just ended). Each member counts once; at U approvals of current members the pause ends: `unpaused`, or
+     * `unfounded` when at least U declared it so (its pausers cannot pause for 30 days and get the flag, reason 16,
+     * on `flags.token` for 30 days, raised later when the flag table has room: the call is never refused for it).
+     * Otherwise `pending <approvals>`.
+     */
     public String approveUnpause(long nonce, boolean unfounded) {
-        begin(0);
-        throw todo();
+        long now = begin(0);
+        String who = member();
+        if (nonce != pause.nonce) {
+            throw Err.err("mismatch", "nonce");
+        }
+        if (!pause.on) {
+            return "done";
+        }
+        int n = pause.approve(who, unfounded, core.copy.members());
+        if (n < Cert.unpause(core.copy.members().signers.length)) {
+            return "pending " + n;
+        }
+        boolean unf = pause.unfounded(core.copy.members());
+        pause.end(now, unf);
+        if (unf) {
+            pause.flagWork(flags, ends[FLAGS], bridge(), now, core.budget());
+        }
+        return unf ? "unfounded" : "unpaused";
     }
 
     // ---- relay ---------------------------------------------------------------------------------
@@ -400,6 +452,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 return "applied";
             case Cert.C_MINT_ORDER:
                 Cert.need(mask, core.copy.t());
+                if (pause.on) {
+                    throw Err.err("paused", "mint order");
+                }
                 byte[] to = c.b32(1);
                 long net = c.units(2);
                 long fee = c.units(3);
@@ -423,6 +478,9 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 return "applied";
             case Cert.C_EXCHANGE_DEBITS:
                 Cert.need(mask, core.copy.t());
+                if (pause.full(now)) {
+                    throw Err.err("paused", "debits");
+                }
                 return debits(c);
             case Cert.C_DECISION:
                 if (c.u8(1) == K_MIGRATION) {
@@ -436,7 +494,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                         throw Err.err("address", "vault");
                     }
                 }
-                String r = decisions.receive(c, payload, mask, m.signers.length, now, false, ledger);
+                String r = decisions.receive(c, payload, mask, m.signers.length, now, pause.on, ledger);
                 if (decisionWin.first(c.u64(0))) {
                     ends[DECISIONS].add(key, Cert.hashStruct(c));
                 } else {
@@ -606,6 +664,18 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /** getPause: kind|nonce|by|second|since|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). */
+    @Getter
+    public String getPause() {
+        return pause.text(getTime());
+    }
+
+    /** getFlag(nodeWallet, reason) on flags.token: seq|on|at, 0|0|0 for a flag never set (reason 16: unfounded pause). */
+    @Getter
+    public String getFlag(String nodeWallet, int reason) {
+        return flags.text(Enc.key(nodeWallet), reason);
     }
 
     /** mintedBelow|mintedAbove. */

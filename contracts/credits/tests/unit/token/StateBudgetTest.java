@@ -116,6 +116,34 @@ final class StateBudgetTest {
         x.ledger.migrationToken = Keys.key(1, 11);
         x.ledger.migrationVault = new byte[20];
         x.ledger.migrationAt = Long.MAX_VALUE;
+        // the 16 voidShortfall bindings (Task 19 carry), 80-character keys
+        for (int i = 0; i < CsUsdcToken.Decisions.MAX_PENDING; i++) {
+            x.ledger.bound.put(String.format("%080d", i), Long.MAX_VALUE);
+        }
+        // the pause (Task 19): an open full episode of 64 pausers, 64 approvers and 64 unfounded declarations, the
+        // cooldown table at its 128 entries and 128 unfounded flags waiting, the flag table full
+        CsUsdcToken.Pause p = x.pause;
+        p.on = true;
+        p.nonce = Long.MAX_VALUE;
+        p.since = Long.MAX_VALUE;
+        p.fullUntil = Long.MAX_VALUE;
+        p.by = CsUsdcToken.Enc.of(Keys.key(2, 0));
+        p.second = CsUsdcToken.Enc.of(Keys.key(2, 1));
+        for (int i = 0; i < 64; i++) {
+            String w = CsUsdcToken.Enc.of(Keys.key(2, i));
+            p.pausers.add(w);
+            p.approvers.add(w);
+            p.unfounded.add(w);
+        }
+        for (int i = 0; i < CsUsdcToken.Pause.MAX_UNTIL; i++) {
+            String w = CsUsdcToken.Enc.of(Keys.key(6, i));
+            p.until.put(w, Long.MAX_VALUE);
+            p.flagged.put(w, new long[] {Long.MAX_VALUE, 1});
+        }
+        for (int i = 0; i < CsUsdcToken.Flags.MAX; i++) {
+            x.flags.set(Keys.key(6, i), CsUsdcToken.Pause.REASON, true, Long.MAX_VALUE - i);
+        }
+        x.flags.seq = Long.MAX_VALUE - 1000;
         for (CsUsdcToken.Chan c : x.ends) {
             c.add("9223372036854775807", Keys.key(8, 1));
         }
@@ -139,9 +167,16 @@ final class StateBudgetTest {
         BudgetSupport.part("voided debit ids (64)", x.ledger.voided);
         BudgetSupport.part("decisions (16 pending, 256 subjects), window, late ring", new Object[] {x.decisions,
             x.decisionWin, x.late});
+        BudgetSupport.part("voidShortfall bindings (16)", x.ledger.bound);
+        BudgetSupport.part("pause (64 pausers, 128 cooldowns and waiting flags)", x.pause);
+        BudgetSupport.part("flags.token (128)", x.flags);
         BudgetSupport.part("vault view", x.view);
         BudgetSupport.part("channel ends (7) and snapshots", new Object[] {x.ends, x.snap});
-        BudgetSupport.assertBudget("CsUsdcToken", BudgetSupport.serializedSize(x), 1_200 * 1024);
+        int size = BudgetSupport.serializedSize(x);
+        BudgetSupport.assertBudget("CsUsdcToken", size, 1_200 * 1024);
+        // MAX_HOLDERS is the largest multiple of 500 at or below the 1.2 MB target (Q4): 500 more holders would not fit
+        Check.eq(0, CsUsdcToken.Ledger.MAX_HOLDERS % 500);
+        Check.isTrue(size + 500L * CsUsdcToken.Ledger.BAL > 1_200 * 1024, "next multiple of 500 exceeds 1.2 MB");
     }
 
     /** The contract's Cert.TYPES carries what it receives and emits (Task 6b carry; Burn and RelayerFlag from 16, 19). */

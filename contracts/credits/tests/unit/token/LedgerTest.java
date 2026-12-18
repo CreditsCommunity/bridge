@@ -268,7 +268,7 @@ final class LedgerTest {
     static void testCreditBeyondMaxHolders() {
         CsUsdcToken.Ledger l = full();
         int cap = CsUsdcToken.Ledger.MAX_HOLDERS;
-        Check.eq(20_000, cap);                       // MAX_HOLDERS starts at 20,000 (Task 19 fixes the final value)
+        Check.eq(22_000, cap);                       // the final MAX_HOLDERS (Task 19, StateBudgetTest: 1.2 MB)
         l.credit(B, u("0.5"));                       // beyond the cap and below 1: created
         Check.eq(cap + 1, l.holders());
         l.pay(C, u("3"));                            // a debit's payment (supply unchanged: Task 18 takes it from EXCHANGE)

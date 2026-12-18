@@ -134,7 +134,7 @@ def test_void_shortfall_64_and_65_ids(deploy, clock):
     for pid, bad in enumerate(("", "1,", "01", "a,1")):
         t.refused(t.decision(pid + 2, tenv.K_VOID_SHORTFALL, "", bad, seq=pid + 2), "mismatch")
     assert t.debits(rows) == "applied"
-    assert t.c.get("getShortfalls") == "1|0|1|" + ",".join(ids[2:]) + "|0.000001"
+    assert t.c.get("getShortfalls") == "1|0|1||0.000001"    # the named ids end with the refused range
 
 
 def test_forged_decision_still_capped_and_delayed(deploy, clock):

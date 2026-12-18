@@ -156,7 +156,7 @@ final class DebitsTest {
         Check.eq(0L, l.residual(0));
         Check.eq(0, l.openCount());
         Check.eq(-1L, l.of(EX));
-        Check.eq("1|0|1|9|0.000001", l.shortfallsText());                // ids below nextDebit dropped
+        Check.eq("1|0|1||0.000001", l.shortfallsText());                 // the named ids end with the refused range
         Check.eq(0L, l.voids);
         Check.eq(2L, l.paid);
         Check.eq(l.residuals + l.writtenOff, Math.max(0, l.of(EX)) + 1); // I23 after a bug: + the loss = + written off
@@ -213,6 +213,46 @@ final class DebitsTest {
         Check.eq(3L, l.paid);
         Check.eq(1L, l.voids);
         i5i23Loss(l, ONE, A);
+    }
+
+    /** Named ids end with the refused range: an id beyond its end is not pre-named afterwards, so a later shortfall refuses. */
+    static void testVoidedEndsWithRange() {
+        CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();
+        l.open(0, B, ONE, 0L, 0L);
+        l.credit(EX, ONE - 1);
+        long[][] r = {d(0, 0, 1, 400_000L), d(1, 0, 0, 600_000L)};
+        byte[][] w = {C, B};
+        l.shortfall(0, 1);
+        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "1,2", 1, 0L, 0L);     // 2 lies beyond the range 0..1
+        Check.eq(2, l.voided.length);
+        Check.eq(-1L, l.debits(r, w, true));
+        Check.eq(0, l.voided.length);
+        l.open(1, B, ONE, 0L, 0L);
+        l.credit(EX, ONE - 1);                                           // a second short credit
+        long[][] r2 = {d(2, 1, 0, ONE)};
+        Check.eq(2L, l.debits(r2, new byte[][] {B}, false));             // refused, not written off
+        l.shortfall(2, 2);
+        Check.eq(2L, l.shortfalls);
+        Check.eq("2|2|2||0.000001", l.shortfallsText());
+    }
+
+    /** A partial write-off clearly above dust: u = 5, backing 2: pays 2, writes off 3; I5 and I23 hold. */
+    static void testPartialWriteOffLarge() {
+        CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();
+        l.open(0, B, 5 * ONE, 0L, 0L);
+        l.credit(EX, 2 * ONE);                                           // the bug: 3 csUSDC short
+        long[][] r = {d(0, 0, 0, 5 * ONE)};
+        byte[][] w = {B};
+        Check.eq(0L, l.debits(r, w, false));
+        l.shortfall(0, 0);
+        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "0", 1, 0L, 0L);
+        Check.eq(-1L, l.debits(r, w, true));
+        Check.eq(2 * ONE, l.of(B));
+        Check.eq(3 * ONE, l.writtenOff);
+        Check.eq(0L, l.residuals);
+        Check.eq(1L, l.paid);
+        Check.eq(0L, l.voids);
+        i5i23Loss(l, 3 * ONE, B);
     }
 
     /**

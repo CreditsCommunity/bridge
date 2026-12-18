@@ -28,6 +28,9 @@ WEEK = 7 * 86_400_000
 # conversion credits EXCHANGE one unit short of the credit it records.
 SHORT_BUG = ("ledger.credit(Ledger.EXCHANGE, conv);", "ledger.credit(Ledger.EXCHANGE, conv - 1);")
 
+# As SHORT_BUG, but three csUSDC short (a partial write-off clearly above dust).
+SHORT_BUG_3 = (SHORT_BUG[0], "ledger.credit(Ledger.EXCHANGE, conv - 3_000_000L);")
+
 
 def addr(name):
     return cm.key(f"t-{name}")

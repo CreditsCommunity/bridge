@@ -31,7 +31,8 @@
      * - voidShortfall (two thirds, 7 days; bugs only, §3.3 item 28): 1 to RANGE canonical debit ids, comma-joined
      *   (`limit` above, `mismatch` otherwise), only while a range is refused and pending (the last shortfall's fromId is
      *   the next debit id) and only ids of that range, fromId to fromId + RANGE − 1 (`state` otherwise, at arrival);
-     *   applied, the ids still in the pending refused range replace the voided list (none if no range is refused then);
+     *   applied, the ids still in the pending refused range replace the voided list (none if no range is refused then), and the
+     *   list ends when that range applies (named ids mean something only while the range is pending, fix round 2);
      * - every other kind is not held (-1).
      *
      * Task 17 folds in the burn requests (spec §5.5.1 `burns`, §5.5.4; Task 16) and the credit records to Exchange
@@ -602,7 +603,7 @@
         long sfFrom = -1;
         long sfDebit = -1;
         long writtenOff;
-        /** The debit ids the last applied voidShortfall named in the refused range, kept while ≥ nextDebit (≤ RANGE). */
+        /** The debit ids the last applied voidShortfall named in the refused range, kept until the refused range applies, then cleared (≤ RANGE). */
         long[] voided = new long[0];
         /** The migration target (new Token, new vault) and when its decision arrived (0: none). */
         byte[] migrationToken;
@@ -668,7 +669,7 @@
             }
             if (apply) {
                 nextDebit = d[d.length - 1][0] + 1;
-                voided = within(voided, nextDebit, Long.MAX_VALUE);
+                voided = new long[0];
             }
             return -1;
         }

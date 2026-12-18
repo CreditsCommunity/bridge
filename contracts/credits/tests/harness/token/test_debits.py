@@ -351,6 +351,42 @@ def test_partial_write_off_pays_available_part(deploy, clock):
     assert a["supply"] == a["exchange"] + a["dust"] + a["fund"] + sum(t.balance(h) for h in (ALICE, BOB, CAROL))
 
 
+def test_named_id_beyond_refused_range_not_prenamed(deploy, clock):
+    """A voidShortfall names id 2, beyond the refused range 0..1. Once that range applies the named ids end: a later
+    debit 2 that meets a shortfall is refused `limit` and counted, not partly written off."""
+    t, rows = tenv.short(deploy, clock)
+    assert t.decide(1, tenv.K_VOID_SHORTFALL, "", "1,2").startswith("pending ")
+    clock.advance(ms=tenv.WEEK)
+    assert t.debits(rows) == "applied"
+    assert shortfalls(t) == "1|0|1||0.000001"                            # the named ids ended with the range
+    assert t.order(t.next_id, BOB, 1_000_000, 0, 1_000_000, 0) == "applied"    # a second short credit (id 1)
+    t.next_id += 1
+    assert t.debits([(2, 1, 0, BOB, 1_000_000)]) == "limit: shortfall 2"
+    assert shortfalls(t) == "2|2|2||0.000001"                            # counted, nothing more written off
+    assert t.counters() == (2, 0, 2)
+    assert residual(t, 1) == 1_000_000
+
+
+def test_partial_write_off_above_dust(deploy, clock):
+    """A named short debit u = 5.000000 with backing 2.000000 pays 2 and writes off 3 (0 < p < u, far above dust);
+    I5 exact and EXCHANGE + loss = Σ residuals + written off (I23)."""
+    t = tenv.setup(deploy, clock, patch=tenv.SHORT_BUG_3)
+    assert t.order(t.next_id, BOB, 5_000_000, 0, 5_000_000, 0) == "applied"
+    t.next_id += 1
+    rows = [(0, 0, 0, BOB, 5_000_000)]
+    assert t.debits(rows) == "limit: shortfall 0"
+    assert t.decide(1, tenv.K_VOID_SHORTFALL, "", "0").startswith("pending ")
+    clock.advance(ms=tenv.WEEK)
+    assert t.debits(rows) == "applied"
+    assert t.balance(BOB) == Decimal("7")                       # its 5 net + the 2 paid
+    assert shortfalls(t) == "1|0|0||3.000000"
+    a = t.accounts()
+    assert a["exchange"] == 0 and a["residuals"] == 0
+    assert a["exchange"] + Decimal("3") == a["residuals"] + Decimal("3")           # I23 after a bug
+    assert a["supply"] == a["exchange"] + a["dust"] + a["fund"] + t.balance(BOB)   # I5
+    assert t.counters() == (1, 0, 1)
+
+
 def test_snapshot_values_in_7_6_order(deploy, clock):
     """§7.6: Token's snapshot is period|totalSupply|nextWithdrawalId|mintedBelow|nextCreditId|next debit|EXCHANGE|copy
     nonce, then count|acc of each channel end in table order (all units 10^-6)."""

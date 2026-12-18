@@ -422,8 +422,8 @@
                 enter(r.signer());
             }
             for (Relayer r : founders) {
-                r.reasons = 0;
                 setStatus(r, ACTIVE, now);
+                refresh(r, now);                 // a flag still raised (restored from the floors row) is never cleared here
             }
             resetSets();
             record(now);

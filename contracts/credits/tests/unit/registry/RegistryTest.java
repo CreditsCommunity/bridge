@@ -352,6 +352,22 @@ final class RegistryTest {
         Check.eq(2, a.keys());
     }
 
+    /** Bootstrap activation keeps a raised flag: the founder is Active, then Inactive for its reason, never clean. */
+    static void testActivateFoundersKeepsRaisedFlag() {
+        CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
+        java.util.List<CsUsdcRegistry.Relayer> fs = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            fs.add(apply(g, i, T0));
+        }
+        fs.get(0).reasons = 2;
+        fs.get(0).fseq[2] = 7;
+        g.activateFounders(fs, T0);
+        Check.eq(CsUsdcRegistry.Registry.INACTIVE, fs.get(0).status);
+        Check.eq(2, fs.get(0).reasons);
+        Check.eq(7L, fs.get(0).fseq[2]);
+        Check.eq(CsUsdcRegistry.Registry.ACTIVE, fs.get(1).status);
+    }
+
     /** A raised flag is never lost to the floors bound; a seq floor goes only after the rows without any flag data. */
     static void testFloorsFullNeverDropsRaisedFlag() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();

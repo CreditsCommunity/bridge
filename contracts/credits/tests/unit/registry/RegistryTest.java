@@ -452,6 +452,36 @@ final class RegistryTest {
         }
     }
 
+    /** The first victim cannot be compacted (floors full of raised rows, it carries a raised flag): the next one is. */
+    static void testMakeRoomSkipsAVictimThatCannotBeCompacted() {
+        CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
+        CsUsdcRegistry.Chan end = statuses();
+        int max = CsUsdcRegistry.Registry.MAX_FLOORS;
+        for (int i = 0; i < max; i++) {                                 // 1,024 rows, all with a raised flag
+            CsUsdcRegistry.Relayer r = g.add(node(1000 + i), evm(500_000 + i), evm(600_000 + i), cs(i), "https://x", "api",
+                    "1.0", sig(1), sig(2), T0);
+            r.reasons = 4;
+            g.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0);
+            g.flush(BRIDGE, end);
+            g.compactDone();
+        }
+        CsUsdcRegistry.Relayer[] rs = new CsUsdcRegistry.Relayer[64];
+        for (int i = 0; i < 64; i++) {
+            CsUsdcRegistry.Relayer r = apply(g, i, T0);
+            rs[i] = r;
+            g.setStatus(r, i < 2 ? CsUsdcRegistry.Registry.REJECTED : CsUsdcRegistry.Registry.ACTIVE, T0 + i);
+            r.rejectedAt = T0 + i;
+            r.reasons = i == 0 ? 2 : 0;                                  // the oldest Rejected holds a raised flag
+        }
+        g.flush(BRIDGE, end);
+        Check.eq(64, g.relayers.size());
+        Check.isTrue(g.makeRoom(T0 + DAY, node(99)), "the second victim goes");
+        Check.eq(63, g.relayers.size());
+        Check.isTrue(g.byId(rs[0].id) != null && g.byId(rs[1].id) == null, "the flagged one stays, the other was compacted");
+        Check.isTrue(!g.makeRoom(T0 + DAY, node(99)), "no victim left that can be compacted");
+        Check.eq(63, g.relayers.size());
+    }
+
     /** A Slashed row is never evicted. */
     static void testSlashedRowNeverEvicted() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();

@@ -644,11 +644,30 @@
             return true;
         }
 
+        /**
+         * Frees one slot of a full table for the application of `keep`: the first victim (in the order of victim) that can be
+         * compacted, at most MAX tries; a record that cannot (the floors table is full of raised rows) is skipped.
+         */
+        boolean makeRoom(long now, byte[] keep) {
+            java.util.Set<Long> tried = new java.util.HashSet<>();
+            for (int i = 0; i < MAX; i++) {
+                Relayer v = victim(now, tried);
+                if (v == null) {
+                    return false;
+                }
+                if (!java.util.Arrays.equals(v.node, keep) && compact(v)) {
+                    return true;
+                }
+                tried.add(v.id);
+            }
+            return false;
+        }
+
         /** After the publication: the Cancelled and Exited records leave the table at once. */
         void compactDone() {
             for (Relayer r : new java.util.ArrayList<>(relayers.values())) {
                 if (r.status == CANCELLED || r.status == EXITED) {
-                    compact(r);
+                    compact(r);                  // false: it stays in the table and is retried on the next call
                 }
             }
         }
@@ -659,10 +678,14 @@
          * blocks an application; SPEC-AMEND T38). Never an Applied, Active, Inactive, Exiting or Slashed record.
          */
         Relayer victim(long now) {
+            return victim(now, java.util.Collections.<Long>emptySet());
+        }
+
+        Relayer victim(long now, java.util.Set<Long> tried) {
             Relayer aged = null;
             Relayer any = null;
             for (Relayer r : relayers.values()) {
-                if (r.status != REJECTED || r.dirty) {
+                if (r.status != REJECTED || r.dirty || tried.contains(r.id)) {
                     continue;
                 }
                 if (any == null || r.rejectedAt < any.rejectedAt) {

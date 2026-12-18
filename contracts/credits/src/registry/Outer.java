@@ -210,10 +210,7 @@ public class CsUsdcRegistry extends SmartContract {
             registry.compactDone();
         }
         if (registry.relayers.size() >= Registry.MAX) {
-            Relayer v = registry.victim(now);
-            if (v != null && !Arrays.equals(v.node, node)) {
-                registry.compact(v);
-            }
+            registry.makeRoom(now, node);               // `limit` (checkNew) only when no victim can be compacted
         }
         registry.checkNew(node, wallet, signer);
         Bind.verify(EVM_CHAIN_ID, bridge(), node, evmWallet, evmSigner, cs, registry.applyNonce(node), walletSig,

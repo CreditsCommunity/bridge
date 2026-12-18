@@ -143,18 +143,18 @@ def test_missing_const_fails(tmp_path):
 
 def test_forbidden_module_fails(tmp_path):
     root = tree(tmp_path)
-    module(root, "custody/Fmt.java", "Fmt", requires="Err Mid")
-    module(root, "custody/Mid.java", "Mid", requires="Json")
-    outer(root, "custody/Outer.java", "CsUsdcCustody", [("EVM_CHAIN_ID", "long", "137L")])
+    module(root, "forbid/Fmt.java", "Fmt", requires="Err Mid")
+    module(root, "forbid/Mid.java", "Mid", requires="Json")
+    outer(root, "forbid/Outer.java", "CsUsdcForbid", [("EVM_CHAIN_ID", "long", "137L")])
     m = manifest(root)
-    m["contracts"]["CsUsdcCustody"] = {"outer": "src/custody/Outer.java", "consts": ["EVM_CHAIN_ID"],
+    m["contracts"]["CsUsdcForbid"] = {"outer": "src/forbid/Outer.java", "consts": ["EVM_CHAIN_ID"],
                                        "modules": ["Err", "Json", "Mid", "Fmt"], "forbid": ["Json"]}
     save(root, m)
-    r = run(root, "--only", "CsUsdcCustody")
+    r = run(root, "--only", "CsUsdcForbid")
     assert r.returncode == 1
     out = r.stdout + r.stderr
     assert "Fmt -> Mid -> Json" in out
-    assert not (root / "gen" / "CsUsdcCustody.java").exists()
+    assert not (root / "gen" / "CsUsdcForbid.java").exists()
 
 
 def test_header_grammar_enforced(tmp_path):

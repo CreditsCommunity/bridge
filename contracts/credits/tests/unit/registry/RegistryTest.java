@@ -352,6 +352,55 @@ final class RegistryTest {
         Check.eq(2, a.keys());
     }
 
+    /** A raised flag is never lost to the floors bound; a seq floor goes only after the rows without any flag data. */
+    static void testFloorsFullNeverDropsRaisedFlag() {
+        CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
+        CsUsdcRegistry.Chan end = statuses();
+        int max = CsUsdcRegistry.Registry.MAX_FLOORS;
+        for (int i = 0; i < max + 40; i++) {
+            byte[] n = node(i);
+            g.checkNew(n, evm(100_000 + i), evm(200_000 + i));
+            CsUsdcRegistry.Relayer r = g.add(n, evm(100_000 + i), evm(200_000 + i), cs(i), "https://x", "api", "1.0",
+                    sig(1), sig(2), T0 + i);
+            if (i % 2 == 0 && i < max) {
+                r.reasons = 2;                                   // raised flag, seq floor
+                r.fseq[2] = 5 + i;
+            } else if (i % 3 == 0 && i < max) {
+                r.fseq[0] = 9;                                   // a seq floor only
+            }
+            g.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0 + i);
+            g.flush(BRIDGE, end);
+            g.compactDone();
+        }
+        Check.eq(max, g.floors.length / CsUsdcRegistry.Registry.FR);
+        for (int i = 0; i < max; i += 2) {                       // every raised flag is still there, with its seq floor
+            CsUsdcRegistry.Relayer back = g.add(node(i), evm(100_000 + i), evm(300_000 + i), cs(i), "https://x", "api", "1.0",
+                    sig(1), sig(2), T0 + 10_000);
+            Check.eq(2, back.reasons);
+            Check.eq(5L + i, back.fseq[2]);
+            g.setStatus(back, CsUsdcRegistry.Registry.CANCELLED, T0);
+            g.flush(BRIDGE, end);
+            g.compactDone();
+        }
+        Check.isTrue(g.rowFlag(node(0), 2, 2, 100, false), "a newer off lands on the row of a gone wallet");
+        Check.isTrue(!g.rowFlag(node(0), 2, 2, 100, true), "an equal seq changes nothing");
+        // every row raised: nothing can go, the next record is not recorded and no raised flag is lost
+        CsUsdcRegistry.Registry h = new CsUsdcRegistry.Registry();
+        for (int i = 0; i < max + 3; i++) {
+            CsUsdcRegistry.Relayer r = h.add(node(i), evm(100_000 + i), evm(200_000 + i), cs(i), "https://x", "api", "1.0",
+                    sig(1), sig(2), T0);
+            r.reasons = 4;
+            h.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0);
+            h.flush(BRIDGE, end);
+            h.compactDone();
+        }
+        Check.eq(max, h.floors.length / CsUsdcRegistry.Registry.FR);
+        Check.eq(0, h.relayers.size());
+        for (int i = 0; i < max; i++) {
+            Check.isTrue(h.applyNonce(node(i)) != 0L || h.rowFlag(node(i), 4, 4, 1, false), "row " + i + " kept");
+        }
+    }
+
     /** 3,000 applications that are cancelled consume neither the key cap nor more than the floors bound. */
     static void testCancelledApplicationsDoNotConsumeCap() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();

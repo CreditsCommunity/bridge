@@ -412,9 +412,14 @@ public class CsUsdcRegistry extends SmartContract {
         if (first) {
             ends[FLAGS + Registry.window(source)].add(Cert.key(c), Cert.hashStruct(c));
         }
-        if (r != null && Registry.flaggable(r) && seq > r.fseq[p] && c.u64(5) >= r.appliedAt) {
-            r.fseq[p] = seq;
-            registry.setFlag(r, reason, c.bool(4), now);
+        boolean on = c.bool(4);
+        if (r != null && r.status != Registry.SLASHED) {
+            if (seq > r.fseq[p]) {
+                r.fseq[p] = seq;
+                registry.setFlag(r, reason, on, now);
+                return "applied";
+            }
+        } else if (r == null && registry.rowFlag(c.b32(2), p, reason, seq, on)) {
             return "applied";
         }
         if (!first) {
@@ -636,8 +641,8 @@ public class CsUsdcRegistry extends SmartContract {
             return "passed";
         }
         registry.enter(r.signer());
-        r.reasons = 0;
         registry.setStatus(r, Registry.ACTIVE, now);
+        registry.refresh(r, now);               // a flag still raised from an earlier record makes it Inactive at once
         fin(now, false);
         return "Active";
     }

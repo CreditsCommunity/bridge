@@ -89,8 +89,8 @@
         static final long LOST_KEY_MS = 180 * DAY_MS;
         static final long DIVERGENT_MS = 7 * DAY_MS;
         static final long VOTE_MS = 14 * DAY_MS;
-        /** A floors row: node(32) ‖ nonce(8) ‖ seq(8) ‖ relayerId(8) ‖ status(1) ‖ csReturn(32) ‖ voteStart(8) ‖ voteEnd(8). */
-        static final int FR = 105;
+        /** A floors row: node(32) ‖ nonce(8) ‖ seq(8) ‖ relayerId(8) ‖ status(1) ‖ csReturn(32) ‖ voteStart(8) ‖ voteEnd(8) ‖ reasons(1) ‖ the 5 flag seqs(40). */
+        static final int FR = 146;
 
         final java.util.TreeMap<Long, Relayer> relayers = new java.util.TreeMap<>();
         long nextId;
@@ -252,6 +252,11 @@
             r.dirty = true;
             int i = Recs.find(floors, FR, node, 32);
             if (i >= 0) {
+                r.reasons = floors[i * FR + 105];                    // a flag still raised stays raised, the seqs are floors
+                for (int k = 0; k < 5; k++) {
+                    r.fseq[k] = Recs.getLong(floors, i * FR + 106 + 8 * k);
+                }
+                r.divergentSince = (r.reasons & R_DIVERGENCE) != 0 ? now : 0L;
                 floors = Recs.remove(floors, FR, i);
             }
             relayers.put(r.id, r);
@@ -543,6 +548,44 @@
             }
         }
 
+        /**
+         * The floors row dropped when the table is full: the oldest published status among the rows that hold no flag seq,
+         * then among those with a seq floor but no raised flag; -1 when every row holds a raised flag (never dropped).
+         */
+        private int evictable() {
+            int best = -1;
+            boolean bestClean = false;
+            for (int j = 0; j < floors.length / FR; j++) {
+                if (floors[j * FR + 105] != 0) {
+                    continue;
+                }
+                boolean clean = true;
+                for (int k = 0; k < 5; k++) {
+                    clean &= Recs.getLong(floors, j * FR + 106 + 8 * k) == 0L;
+                }
+                if (best < 0 || clean && !bestClean
+                        || clean == bestClean && Recs.getLong(floors, j * FR + 40) < Recs.getLong(floors, best * FR + 40)) {
+                    best = j;
+                    bestClean = clean;
+                }
+            }
+            return best;
+        }
+
+        /**
+         * A flag for a node wallet with no record: applied to its floors row (the seq floor and the bit) when its seq is
+         * greater; false when it is not (or there is no row: an unknown wallet).
+         */
+        boolean rowFlag(byte[] node, int p, int reason, long seq, boolean on) {
+            int i = Recs.find(floors, FR, node, 32);
+            if (i < 0 || seq <= Recs.getLong(floors, i * FR + 106 + 8 * p)) {
+                return false;
+            }
+            Recs.putLong(floors, i * FR + 106 + 8 * p, seq);
+            floors[i * FR + 105] = (byte) (on ? floors[i * FR + 105] | reason : floors[i * FR + 105] & ~reason);
+            return true;
+        }
+
         /** Removes a record, keeping its node wallet's nonce floor and last published status (a row of `floors`). */
         void compact(Relayer r) {
             byte[] row = new byte[FR];
@@ -554,11 +597,16 @@
             System.arraycopy(r.cs, 0, row, 57, 32);
             Recs.putLong(row, 89, r.voteStart);
             Recs.putLong(row, 97, r.voteEnd);
+            row[105] = (byte) r.reasons;
+            for (int k = 0; k < 5; k++) {
+                Recs.putLong(row, 106 + 8 * k, r.fseq[k]);
+            }
             int i = Recs.find(floors, FR, r.node, 32);
             if (i < 0 && floors.length / FR >= MAX_FLOORS) {
-                int old = 0;
-                for (int j = 1; j < floors.length / FR; j++) {
-                    old = Recs.getLong(floors, j * FR + 40) < Recs.getLong(floors, old * FR + 40) ? j : old;
+                int old = evictable();
+                if (old < 0) {
+                    relayers.remove(r.id);              // no row can go: this one is not recorded (never a raised flag lost)
+                    return;
                 }
                 floors = Recs.remove(floors, FR, old);
                 i = Recs.find(floors, FR, r.node, 32);

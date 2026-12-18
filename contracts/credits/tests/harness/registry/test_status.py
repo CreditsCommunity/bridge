@@ -334,26 +334,35 @@ def admit_one(r, fs, x):
     return rid
 
 
-def test_old_flag_never_applies_to_a_reapplied_record(deploy, clock):
-    """A node is flagged, its record is gone (left, Exited, compacted) and it applies again: its per-pair seq starts at 0,
-    so the old certificate (made before the new record's appliedAt) must change nothing."""
+def test_flag_survives_exit_and_reapply_and_old_certificates_change_nothing(deploy, clock):
+    """The seq floor and the raised bit of a flag live in the node wallet's floors row: flagged, gone, applied again, the flag
+    is still on; an old `on` or `off` certificate (seq not above the floor) changes nothing; a newer `off` lowers it."""
     r, fs = normal(deploy, clock, n=3)
     x = Relayer("again", nkeys=2)
     rid = admit_one(r, fs, x)
-    old = flag(r, fs, x, ATTEST, CONDITIONS, 1, signers=[0, 1, 2])
-    assert r.relay(old) == "applied" and r.relayer(rid)["status"] == "Inactive"
+    on1 = flag(r, fs, x, ATTEST, CONDITIONS, 5, signers=[0, 1, 2])
+    assert r.relay(on1) == "applied" and r.relayer(rid)["status"] == "Inactive"
     r.c.ok(x.node, "leave", cm.S(r.leave_sig(x, r.relayer(rid)["bindNonce"])))
     clock.advance(days=31)
     r.c.ok(fs[0].node, "updateStatus", cm.L(0))
-    assert r.relayer(rid) == {}
+    assert r.relayer(rid) == {}                                      # compacted: only the floors row is left
+    # a certificate for the gone wallet: an old one changes nothing, a newer one lands on the row
+    assert send(r, fs, x, ATTEST, CONDITIONS, 4, on=False, signers=[0, 1, 2]) == "received"
     x2 = Relayer("again", nkeys=3)
-    x2.keys = x.keys[:0] + certs.make_keys(3, "again2")          # a fresh set of keys: the old ones are spent
+    x2.keys = certs.make_keys(3, "again2")                           # the old keys are spent
     rid2 = admit_one(r, fs, x2)
-    clock.advance(minutes=5)
-    code = r.c.call(r.caller, "relay", *r.relay_args(old))
-    assert not code["ok"] or code["ret"] == "received"
     got = r.relayer(rid2)
-    assert got["status"] == "Active" and got["inactiveReasons"] == 0
-    # a flag made after the new application does apply
-    assert send(r, fs, x2, ATTEST, CONDITIONS, 2, signers=[0, 1, 2]) == "applied"
+    assert got["status"] == "Inactive" and got["inactiveReasons"] == CONDITIONS      # still on after the reapply
+    clock.advance(minutes=5)
+    # replays: the old on (seq 5), an old off (seq 3) and an equal seq change nothing
+    for c in (on1, flag(r, fs, x2, ATTEST, CONDITIONS, 3, on=False, signers=[0, 1, 2]),
+              flag(r, fs, x2, ATTEST, CONDITIONS, 5, on=False, signers=[0, 1, 2])):
+        code = r.c.call(r.caller, "relay", *r.relay_args(c))
+        assert not code["ok"] or code["ret"] == "received"
+        got = r.relayer(rid2)
+        assert got["status"] == "Inactive" and got["inactiveReasons"] == CONDITIONS
+    # a newer off lowers it; a newer on raises it again
+    assert send(r, fs, x2, ATTEST, CONDITIONS, 6, on=False, signers=[0, 1, 2]) == "applied"
+    assert r.relayer(rid2)["status"] == "Active" and r.relayer(rid2)["inactiveReasons"] == 0
+    assert send(r, fs, x2, ATTEST, CONDITIONS, 7, signers=[0, 1, 2]) == "applied"
     assert r.relayer(rid2)["status"] == "Inactive"

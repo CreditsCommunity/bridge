@@ -1,5 +1,5 @@
 /**
- * Registry's whole state at its bounds (plan Task 24, S16; spec §5.8, §5.11, target 550 KB): 64 records with 16 `Bind`s each
+ * Registry's whole state at its bounds (plan Task 24, S16; spec §5.8, §5.11, target 600 KB): 64 records with 16 `Bind`s each
  * (190 B per key), the 2,048 keys of the bridge's life, the nonce floors with the last status of the compacted records,
  * 64 signer sets of 64 members with 256 older hashes and the member pool they share, the versions, the genesis, ten
  * channel ends with the four `flags` windows, and two snapshots. Tasks 25 and 26 extend it (conditions, outcomes, flags,
@@ -200,7 +200,7 @@ final class StateBudgetTest {
         Check.eq(16, CsUsdcRegistry.Boot.MAX_SIGNERS);
         Check.eq(64, CsUsdcRegistry.Boot.MAX_ENTRIES);
         int size = BudgetSupport.serializedSize(x);
-        BudgetSupport.assertBudget("CsUsdcRegistry", size, 550_000);
+        BudgetSupport.assertBudget("CsUsdcRegistry", size, 600_000);
     }
 
     static int liveSlots(CsUsdcRegistry.Sets s) {

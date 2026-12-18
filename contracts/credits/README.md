@@ -277,7 +277,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
 | **`CsUsdcRegistry`** (pruned; records with every `Bind`, signer sets, status counter, versions, getters; no `relay`, bootstrap or inputs yet) | 24 | **62,097** | 22 | **63,516** |
 | **`CsUsdcRegistry`** (pruned; bootstrap by certificate, genesis, `activate`, `updateStatus`, `post`, `ConditionsDay` and `VoteOutcome`) | 25 | **82,603** | 25 | **84,136** |
-| **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **85,939** | 25 | **87,477** |
+| **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **86,693** | 25 | **88,231** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -825,7 +825,13 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
     status rules: it sets or clears its bit, and the status follows (`Registry.refresh`): Inactive while a bit is set, Active
     again with no vote; divergence starts `divergentSince` (a member for 7 days, M7); a participation-only reason on an Active record
     waits while fewer than `max(3, T)` Active would stay (SPEC-AMEND Task 15) and applies on a later `updateStatus`.
-  - A flag made before the record's `appliedAt` (a reapplied node wallet: its per-pair seq starts at 0) is only counted (`received`).
+  - **Flag floors** (security review): each record keeps its raised bits and the last applied seq per pair; `compact` stores both in the
+    node wallet's `floors` row (146 B: +reasons and 5 seqs) and `add` restores them, so after an exit and a reapply a flag still raised
+    stays raised (the new record is Inactive at `activate`), a certificate whose seq is not above the floor changes nothing, and a newer
+    `off` lowers it. A flag for a gone wallet lands on its row. The table is full at 1,024 rows: the row dropped is the oldest
+    published status among rows with no flag data, then among rows with a seq floor but no raised flag; a row with a raised flag is never
+    dropped. If every row holds a raised flag (1,024 flagged wallets gone) the compacting record is simply not recorded (never a refusal;
+    bounded: no new structure, at most 1,024 rows).
   - `Slashed` (once per `slashId`, `done` after; `slashes` end): the record of the node wallet that held the signer key and is Active,
     Inactive or Exiting becomes Slashed (terminal, never compacted, keeps `slashId`, out of the next set); any other is `received`.
   - `Decision`: `admitVersion` (2), `retireVersion` (3; the version stays valid 14 days, `retiresAt`) and `block` (9, closes
@@ -835,11 +841,11 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
   - A table full of fresh Rejected records never blocks an application: the victim is the oldest Rejected record already published,
     first among those kept 7 days (SPEC-AMEND T38), and never an Applied, Active, Inactive, Exiting or Slashed record;
     `activateBootstrap` and `activate` take no new slot.
-- **Size** (Task 26): 85,939 B pruned with L6 (stream 87,477 B; the Task 25 base was 82,603 B, 80,972 B with L6): the three inputs
-  and the status rules cost +4.9 KB, under the 90,000 B target without further levers. `Decisions` is not used: Registry's rule
+- **Size** (Task 26): 86,693 B pruned with L6 (stream 88,231 B; the Task 25 base was 82,603 B, 80,972 B with L6): the three inputs
+  and the status rules cost +5.7 KB, under the 90,000 B target without further levers. `Decisions` is not used: Registry's rule
   (a majority, no delay) is 80 lines in the Outer and `Decisions` would carry 3.7 KB of pending-list code it never needs.
-- **State** (`StateBudgetTest.testRegistryWorstCase`): 538,769 B (asserted bound 550,000 B): 64 x 16 `Bind`s 247 KB, the
-  2,048 keys and 1,024 floors rows 149 KB, 64 + 256 sets with their pool 104 KB, the bootstrap votes and ConditionsDay lists 7 KB,
+- **State** (`StateBudgetTest.testRegistryWorstCase`): 580,753 B (asserted bound 600,000 B; the floors rows are 146 B since the flag floors): 64 x 16 `Bind`s 247 KB, the
+  2,048 keys and 1,024 floors rows 191 KB, 64 + 256 sets with their pool 104 KB, the bootstrap votes and ConditionsDay lists 7 KB,
   the windows, the 256 decision subjects and snapshots 29 KB.
 - **Bounds** (`tests/bounds/registry.py`): 64 records of 16 keys (8 founders and 56 activated), 64 earlier lives (2,047 keys),
   1,024 floors rows, 16 versions; derived states `evict`, `refresh`, `decisions`; times `applyRelayer` with an eviction,

@@ -36,8 +36,8 @@ import renv  # noqa: E402
 
 DAY = renv.DAY
 TALLY, ATTEST, MINT, TOKEN = 6, 5, 9, 1
-# the synthetic worst case of unit/registry/StateBudgetTest (538,769 B, Task 26) with a little room
-state_target = 545_000
+# the synthetic worst case of unit/registry/StateBudgetTest (580,753 B, Task 26) with a little room
+state_target = 585_000
 consts = {}
 CALLER = cm.key("rb-caller")
 _s = {}

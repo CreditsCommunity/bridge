@@ -44,6 +44,10 @@ def flag(t, i):
     return t.c.get("getFlag", cm.S(cm.b58(node(t, i))), cm.I(16))
 
 
+def touch(t):
+    t.c.ok(ALICE, "approve", cm.S(cm.b58(BOB)), cm.D("0"))
+
+
 def burn(t, who, amount):
     return t.c.ok(who, "burnForEvm", cm.D(amount), cm.S(EVM))
 
@@ -160,6 +164,8 @@ def test_u_to_lift_unfounded_flag_30_days(deploy, clock):
     assert approve(t, 1, nonce=2, unfounded=True) == "pending 1"
     ended = clock.now
     assert approve(t, 2, nonce=2, unfounded=True) == "unfounded"
+    assert flag(t, 0) == "0|0|0"                                           # approveUnpause makes no flag change itself (§5.11)
+    touch(t)                                                               # the next call's lazy step raises it
     assert flag(t, 0) == f"1|1|{ended}"
     assert flag(t, 1) == "0|0|0"
     ch = [l for l in t.c.get("getChannels").split("\n") if "flags.token" in l][0].split("|")
@@ -183,11 +189,13 @@ def test_unfounded_flag_waits_for_room(deploy, clock):
     pause(t, 0)                                                            # day 0: A, unfounded
     approve(t, 1, 1, True)
     assert approve(t, 2, 1, True) == "unfounded"
+    touch(t)
     assert flag(t, 0).startswith("1|1|")
     clock.advance(days=20)
     pause(t, 1)                                                            # day 20: B, unfounded
     approve(t, 0, 2, True)
     assert approve(t, 2, 2, True) == "unfounded"
+    touch(t)
     assert flag(t, 1).startswith("2|1|")
     clock.advance(days=11)                                                 # day 31: the first call lowers A's flag
     t.c.ok(ALICE, "approve", cm.S(cm.b58(BOB)), cm.D("0"))
@@ -295,3 +303,15 @@ def test_decisions_wait_while_paused_unless_lowering(deploy, clock):
     assert approve(t, 1) == "pending 1" and approve(t, 2) == "unpaused"
     t.c.ok(ALICE, "approve", cm.S(cm.b58(BOB)), cm.D("0"))
     assert t.c.get("getParams").split("|")[0] == "0.100000"
+
+
+def test_old_nonce_replayed_in_a_later_episode_is_mismatch(deploy, clock):
+    t = tenv.setup(deploy, clock)
+    pause(t, 0)
+    assert approve(t, 1) == "pending 1" and approve(t, 2) == "unpaused"
+    assert approve(t, 0) == "done"                                         # episode 1 just ended
+    clock.advance(days=8)
+    pause(t, 0)                                                            # episode 2
+    t.c.fails(node(t, 1), "approveUnpause", cm.L(1), cm.B(False), prefix="mismatch")
+    t.c.fails(node(t, 1), "approveUnpause", cm.L(3), cm.B(False), prefix="mismatch")
+    assert approve(t, 1, nonce=2) == "pending 1"

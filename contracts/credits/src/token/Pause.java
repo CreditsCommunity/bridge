@@ -102,7 +102,7 @@
             return count(approvers, m);
         }
 
-        /** An approval of the open episode `nonce` by member who (once each: a repeat counts again): the approvals so far. */
+        /** An approval of the open episode `nonce` by member who (once each: a repeat changes nothing): the approvals so far. */
         int approve(String who, boolean unf, Members m) {
             if (approvers.add(who) && unf) {
                 unfounded.add(who);
@@ -117,13 +117,21 @@
 
         /**
          * Ends the episode at now: the pausers' cooldown stays; unfounded: no pause by them for 30 days and their flag
-         * (reason 16) is due for 30 days (raised later by flagWork).
+         * (reason 16) is due for 30 days (raised later by flagWork). The tables stay within MAX_UNTIL: a pauser whose
+         * cooldown entry expired during a long episode and finds the table full gets neither (unreachable below 128 pausers).
          */
         void end(long now, boolean unf) {
-            for (String p : pausers) {
-                if (unf) {
-                    until.put(p, now + UNFOUNDED_MS);
-                    flagged.put(p, new long[] {now + UNFOUNDED_MS, 0});
+            if (unf) {
+                for (java.util.Iterator<Long> it = until.values().iterator(); it.hasNext(); ) {
+                    if (it.next() <= now) {
+                        it.remove();
+                    }
+                }
+                for (String p : pausers) {
+                    if (until.containsKey(p) || until.size() < MAX_UNTIL) {
+                        until.put(p, now + UNFOUNDED_MS);
+                        flagged.put(p, new long[] {now + UNFOUNDED_MS, 0});
+                    }
                 }
             }
             on = false;

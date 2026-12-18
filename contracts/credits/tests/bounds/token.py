@@ -10,7 +10,7 @@ The state at the bounds ("max"):
 - the mint-order window of 256 over depositId with its first id unapplied (the other 255 applied);
 - the flag table at its 128 entries (128 distinct node wallets, one unfounded pause each, rotated through 3-member sets),
   the cooldown table with 64 pausers of the full pause (state "paused": an open full episode of 63 pausers and 42
-  approvals); the episode is then ended;
+  unfounded approvals); the episode is then ended unfounded: 63 bans and 63 flags waiting for room;
 - seven channel ends and two snapshots.
 Not reachable through public calls: 16 pending decisions of 1,280 characters, 256 decision subjects and 64 voided
 ids need a shortfall, which needs a bug (spec §5.5.2): they are in the synthetic StateBudgetTest worst case and in the
@@ -167,15 +167,16 @@ def build_max(env):
                          f"{c.debit}:{cid}:1:{cm.b58(WHALE)}:1.000000", signers=T)
         assert relay(env, cert) == "applied"
         c.debit += 1
-    # 5. the open full pause of 63 pausers and 42 approvals (founded), then its end
+    # 5. the open full pause of 63 pausers and 42 approvals (unfounded), then its end
     clock.advance(hours=1)
     c.pn += 1
     for i in range(N - 1):
         env.ok(c.members[i].node, "pause", env.S("watchdog"))
     for i in range(42):
-        env.ok(c.members[i].node, "approveUnpause", env.L(c.pn), env.B(False))
+        env.ok(c.members[i].node, "approveUnpause", env.L(c.pn), env.B(True))
     env.save("paused")
-    assert env.ok(c.members[42].node, "approveUnpause", env.L(c.pn), env.B(False)) == "unpaused"
+    # unfounded: 63 bans and 63 flags waiting (the flag table is full of flags off for less than 30 days)
+    assert env.ok(c.members[42].node, "approveUnpause", env.L(c.pn), env.B(True)) == "unfounded"
     # 6. the mint-order window: the first id unapplied, the other 255 applied; the last carries the final credit
     gap = c.oid
     c.oid += 1
@@ -231,7 +232,9 @@ def calls(env):
              Answer("applied")),
         Call("relay SignerSet, 64 signatures", RELAYER, "relay", args(sg.signer_set(c.nonce + 1, nxt)), Answer("applied")),
         Call("pause (renewing the full level)", nodes[63], "pause", (env.S("watchdog"),), Answer("full"), state="paused"),
-        Call("approveUnpause, the 43rd approval", nodes[42], "approveUnpause", (env.L(c.pn), env.B(False)),
+        Call("approveUnpause, the 43rd approval, unfounded (63 pausers)", nodes[42], "approveUnpause",
+             (env.L(c.pn), env.B(True)), Answer("unfounded"), state="paused"),
+        Call("approveUnpause, the 43rd approval, founded", nodes[42], "approveUnpause", (env.L(c.pn), env.B(False)),
              Answer("unpaused"), state="paused"),
     ]
     for g, a in getters:

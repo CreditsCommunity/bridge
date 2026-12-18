@@ -371,7 +371,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
      * approveUnpause(nonce, unfounded) (a member; §5.10): the episode `nonce` (`mismatch` otherwise; `done` for the
      * one just ended). Each member counts once; at U approvals of current members the pause ends: `unpaused`, or
      * `unfounded` when at least U declared it so (its pausers cannot pause for 30 days and get the flag, reason 16,
-     * on `flags.token` for 30 days, raised later when the flag table has room: the call is never refused for it).
+     * on `flags.token` for 30 days, raised by the lazy step of the next calls when the flag table has room: this call makes no flag change, so a call
+     * never exceeds its one budget of 50 lazy updates, §5.11).
      * Otherwise `pending <approvals>`.
      */
     public String approveUnpause(long nonce, boolean unfounded) {
@@ -389,9 +390,6 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         }
         boolean unf = pause.unfounded(core.copy.members());
         pause.end(now, unf);
-        if (unf) {
-            pause.flagWork(flags, ends[FLAGS], bridge(), now, core.budget());
-        }
         return unf ? "unfounded" : "unpaused";
     }
 

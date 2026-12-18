@@ -271,7 +271,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; `toExchange`, R1 room, credit records of kinds 0-2, buyback slices) | 17 | **69,964** | 24 | **71,841** (71,919 / 71,841) |
 | **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
 | **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
-| **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **85,879** | 26 | **87,820** (87,898 / 87,820) |
+| **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **85,936** | 26 | **87,877** (87,955 / 87,877) |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -376,7 +376,7 @@ gate). Fix round 1 (voidShortfall only for a refused range and actual shortfalls
 pruned, stream ≈ 86-88 KB.
 Task 19 (Token pause): `Pause` (both levels, one class: `PauseFull` folded in) and the shared `Flags` are the two new
 classes: +10.2 KB against 8.5-10 KB estimated (`Flags` 3.3 KB, `Pause` ≈ 4 KB, the outer class's rows, `getPause`,
-`getFlag`, `pause`, `approveUnpause`): **85,879 B pruned** (95.4 % of the target), **stream 87,820 B** (87.5 % of the
+`getFlag`, `pause`, `approveUnpause`): **85,936 B pruned** (95.4 % of the target), **stream 87,877 B** (87.5 % of the
 gate). The voidShortfall binding of the same task costs +20 B. `Pause` was not folded into `Ledger` (a further ≈ 0.9 KB
 would be left on the table: 4.1 KB of margin remain). Bonds and Exchange are unchanged.
 Task 8b pruned `CsUsdcProbe` (lever 1, Pruning above): −3,801 B, the unused `Enc` methods and constants, `Keccak.concat`, `Chan.json`, `Snap.json` and `SeqWin.receipt`; `CsUsdcLib` is the unpruned aggregate.

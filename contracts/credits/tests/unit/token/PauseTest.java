@@ -181,4 +181,33 @@ final class PauseTest {
         p.flagWork(f, c, Keys.key(9, 9), T0, new CsUsdcToken.Budget(2));
         Check.eq(3L, c.count);
     }
+
+    /** One call's lazy budget is 50: 60 waiting flags are raised 50 at a time; a second budget is never taken (§5.11). */
+    static void testFlagWorkNeverMoreThanTheBudget() {
+        CsUsdcToken.Pause p = new CsUsdcToken.Pause();
+        for (int i = 0; i < 60; i++) {
+            p.flagged.put(CsUsdcToken.Enc.of(Keys.key(7, i)), new long[] {T0 + 30 * D, 0});
+        }
+        CsUsdcToken.Flags f = new CsUsdcToken.Flags(CsUsdcToken.SOURCE);
+        CsUsdcToken.Chan c = new CsUsdcToken.Chan("flags.token");
+        CsUsdcToken.Budget b = new CsUsdcToken.Budget(50);
+        p.flagWork(f, c, Keys.key(9, 9), T0, b);
+        Check.eq(50L, c.count);
+        Check.eq(50, b.used);
+        p.flagWork(f, c, Keys.key(9, 9), T0, new CsUsdcToken.Budget(50));
+        Check.eq(60L, c.count);
+    }
+
+    /** end() keeps the cooldown table within MAX_UNTIL even when entries expired during a long episode. */
+    static void testEndKeepsUntilWithinBound() {
+        CsUsdcToken.Pause p = new CsUsdcToken.Pause();
+        p.on = true;
+        p.pausers.add(CsUsdcToken.Enc.of(Keys.key(7, 0)));
+        for (int i = 1; i <= CsUsdcToken.Pause.MAX_UNTIL; i++) {
+            p.until.put(CsUsdcToken.Enc.of(Keys.key(8, i)), T0 + 100 * D);       // 128 other live cooldowns
+        }
+        p.end(T0, true);
+        Check.eq(CsUsdcToken.Pause.MAX_UNTIL, p.until.size());
+        Check.eq(0, p.flagged.size());
+    }
 }

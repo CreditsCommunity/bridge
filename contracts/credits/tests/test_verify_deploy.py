@@ -96,3 +96,18 @@ def test_deploy_build_checks_final_cap(tmp_path):
     with pytest.raises(build.Fail, match="HOLDER_CAP"):
         build.build("CsUsdcToken", {"HOLDER_CAP": "022000", "REGISTRY_KEY": "k", "SET0_HASH": "h", "USDC_TOKEN": USDC},
                     tmp_path, deploy=True, commit="0" * 40)
+
+
+def test_final_cap_matches_manifest_and_contract():
+    """build.FINAL_CONSTS' HOLDER_CAP is the manifest default and the constant gen/CsUsdcToken.java compiles into
+    MAX_HOLDERS (Task 19 review)."""
+    import json
+    import re
+    build = verify_deploy.build
+    want = build.FINAL_CONSTS["CsUsdcToken"]["HOLDER_CAP"]
+    manifest = json.loads((CREDITS / "manifest.json").read_text())
+    assert manifest["consts"]["HOLDER_CAP"]["default"] == want + "L"
+    gen = (CREDITS / "gen" / "CsUsdcToken.java").read_text()
+    assert re.search(rf"static final long HOLDER_CAP = {want}L;", gen)
+    assert "static final int MAX_HOLDERS = (int) HOLDER_CAP;" in gen
+    assert (CREDITS / "src" / "token" / "Outer.java").read_text().count(f"HOLDER_CAP = {want}L;") == 1

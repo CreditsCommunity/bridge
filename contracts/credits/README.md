@@ -514,7 +514,7 @@ defines classes in name order, so the outer class could not). Wave 2 (`SET0_HASH
 `tests/bounds/token.py`. The constant `HOLDER_CAP` (`MAX_HOLDERS`) is **22,000**, the largest multiple of 500 at which
 `StateBudgetTest.testTokenWorstCase` stays at or below 1.2 MB (1,215,434 B; 22,500 would be 1,235,434 B). It is in the
 manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3`, the harness's full-table tests);
-`tools/verify_deploy.py` refuses a non-test Token deploy whose `HOLDER_CAP` is not 22,000.
+`tools/build.py` (so `build --deploy` and `tools/verify_deploy.py`) refuses a non-test Token deploy whose `HOLDER_CAP` is not exactly `22000` or `22000L` (no octal, hex, sign, space or underscore forms).
 
 - **Ledger** (§5.5.2, D24): a transfer creates a holder only with at least 1 csUSDC and while fewer than `MAX_HOLDERS`
   entries exist (counting the entry the same transfer frees; `amount`, `limit`); a balance left below 0.01 goes to the

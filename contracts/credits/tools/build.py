@@ -272,6 +272,21 @@ def sha256_classes(classes):
     return h.hexdigest()
 
 
+# Constants a non-test (deploy) build may not change (Task 19): Token's holder cap is the one
+# StateBudgetTest.testTokenWorstCase computed (the largest multiple of 500 keeping the worst-case state within 1.2 MB).
+FINAL_CONSTS = {"CsUsdcToken": {"HOLDER_CAP": "22000"}}
+
+
+def check_final(name, consts, deploy):
+    """Fail when a deploy gives a final constant any text but exactly its canonical decimal digits with an optional
+    L or l (no sign, no spaces, no leading zero: Java reads 020000 as octal, 0x4E20 as hex; no underscores either,
+    though Java accepts them). consts: {NAME: text}; a missing one takes the manifest default."""
+    for k, want in FINAL_CONSTS.get(name, {}).items():
+        v = (consts or {}).get(k)
+        if deploy and v is not None and v not in (want, want + "L", want + "l"):
+            raise Fail(f"{name}: {k} is {v!r}, the final value is {want} (plain decimal digits, optional L)")
+
+
 def build(name, consts=None, out=None, network=None, deploy=False, commit=None, gen_text=None, l6=None):
     """Build NAME into out/NAME (see the module doc); returns the report dict. Raises Fail.
 
@@ -291,6 +306,8 @@ def build(name, consts=None, out=None, network=None, deploy=False, commit=None, 
     if deploy and commit is None:
         raise Fail("--deploy needs --commit SHA")
     values = resolve_consts(name, c, table, network, consts)
+    check_final(name, consts, deploy)
+    check_final(name, values, deploy)
     if gen_text is None:
         gen = ROOT / "gen" / f"{name}.java"
         if not gen.is_file():

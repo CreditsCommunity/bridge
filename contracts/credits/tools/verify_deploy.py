@@ -42,25 +42,13 @@ def gen_at(commit, name):
     return r.stdout.decode("utf-8")
 
 
-# Constants a non-test deploy may not change (Task 19): Token's holder cap is the one StateBudgetTest.testTokenWorstCase
-# computed (the largest multiple of 500 keeping the worst-case state at or below 1.2 MB).
-FINAL_CONSTS = {"CsUsdcToken": {"HOLDER_CAP": 22000}}
-
-
-def check_final(name, consts, deploy):
-    """Fail when a non-test deploy gives a final constant another value (a missing one takes the manifest default)."""
-    for k, want in FINAL_CONSTS.get(name, {}).items():
-        if deploy and k in consts and int(consts[k].rstrip("lL").replace("_", "")) != want:
-            raise build.Fail(f"{name}: {k} is {consts[k]}, the final value is {want}")
-
-
 def expected(name, consts, commit, out):
     """(pointer source, [(class name, bytes)] sorted by name) rebuilt from gen/NAME.java at commit."""
     _, contracts = build.assemble.load_manifest()
     if name not in contracts:
         raise build.Fail(f"{name}: no such contract in manifest.json")
     deploy = not contracts[name].get("test")
-    check_final(name, consts, deploy)
+    build.check_final(name, consts, deploy)
     build.build(name, consts, out, deploy=deploy, commit=commit, gen_text=gen_at(commit, name))
     d = pathlib.Path(out) / name
     classes = sorted((p.stem, p.read_bytes()) for p in (d / "classes").glob("*.class"))

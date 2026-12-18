@@ -70,13 +70,29 @@ def test_verify_deploy_uses_gen_at_the_commit(tmp_path):
 
 
 def test_final_holder_cap():
-    """Task 19: a non-test Token deploy may not change HOLDER_CAP from its final value (22,000); a test one may."""
+    """Task 19: a non-test Token deploy may not change HOLDER_CAP from its final value (22,000), given as exactly its
+    decimal digits with an optional L (Java and Python read other forms differently: 022000 is octal in Java, no
+    underscores are accepted); a test build may."""
     import pytest
-    verify_deploy.check_final("CsUsdcToken", {}, True)
-    verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": "22000L"}, True)
-    verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": "22_000"}, True)
-    verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": "3"}, False)
-    verify_deploy.check_final("CsUsdcBonds", {"HOLDER_CAP": "3"}, True)
-    for bad in ("20000", "3", "22001L"):
-        with pytest.raises(verify_deploy.build.Fail):
-            verify_deploy.check_final("CsUsdcToken", {"HOLDER_CAP": bad}, True)
+    build = verify_deploy.build
+    build.check_final("CsUsdcToken", {}, True)
+    build.check_final("CsUsdcToken", {"HOLDER_CAP": "22000"}, True)
+    build.check_final("CsUsdcToken", {"HOLDER_CAP": "22000L"}, True)
+    build.check_final("CsUsdcToken", {"HOLDER_CAP": "22000l"}, True)
+    build.check_final("CsUsdcToken", {"HOLDER_CAP": "3"}, False)
+    build.check_final("CsUsdcBonds", {"HOLDER_CAP": "3"}, True)
+    for bad in ("20000", "3", "22001L", "022000", "0x55F0", "0X55F0L", "22_000", "22_000L", " 22000", "22000 ", "+22000",
+                "0b101010111110000", "022000L", "22000LL", "", "2.2e4"):
+        with pytest.raises(build.Fail):
+            build.check_final("CsUsdcToken", {"HOLDER_CAP": bad}, True)
+        with pytest.raises(build.Fail):
+            verify_deploy.expected("CsUsdcToken", {"HOLDER_CAP": bad}, "0" * 40, "/nonexistent")
+
+
+def test_deploy_build_checks_final_cap(tmp_path):
+    """build.build(deploy=True) itself refuses a changed final constant, before anything else of the build."""
+    import pytest
+    build = verify_deploy.build
+    with pytest.raises(build.Fail, match="HOLDER_CAP"):
+        build.build("CsUsdcToken", {"HOLDER_CAP": "022000", "REGISTRY_KEY": "k", "SET0_HASH": "h", "USDC_TOKEN": USDC},
+                    tmp_path, deploy=True, commit="0" * 40)

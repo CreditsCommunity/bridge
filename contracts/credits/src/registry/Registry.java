@@ -204,6 +204,10 @@
             if (byNode(node) != null) {
                 throw Err.err("state", "already a relayer");
             }
+            int row = Recs.find(floors, FR, node, 32);
+            if (row >= 0 && floors[row * FR + 56] == SLASHED) {
+                throw Err.err("state", "slashed");
+            }
             for (Relayer r : relayers.values()) {
                 if (java.util.Arrays.equals(r.wallet, wallet)) {
                     throw Err.err("address", "evmWallet bound to another relayer");
@@ -567,7 +571,7 @@
             int best = -1;
             boolean bestClean = false;
             for (int j = 0; j < floors.length / FR; j++) {
-                if (floors[j * FR + 105] != 0) {
+                if (floors[j * FR + 105] != 0 || floors[j * FR + 56] == SLASHED) {
                     continue;
                 }
                 boolean clean = true;
@@ -581,6 +585,16 @@
                 }
             }
             return best;
+        }
+
+        /** A Slashed certificate for a compacted record: its floors row keeps SLASHED (never evicted, a reapply is refused). */
+        boolean rowSlash(byte[] node) {
+            int i = Recs.find(floors, FR, node, 32);
+            if (i < 0) {
+                return false;
+            }
+            floors[i * FR + 56] = (byte) SLASHED;
+            return true;
         }
 
         /**
@@ -598,7 +612,7 @@
         }
 
         /** Removes a record, keeping its node wallet's nonce floor and last published status (a row of `floors`). */
-        void compact(Relayer r) {
+        boolean compact(Relayer r) {
             byte[] row = new byte[FR];
             System.arraycopy(r.node, 0, row, 0, 32);
             Recs.putLong(row, 32, r.nonce);
@@ -616,14 +630,18 @@
             if (i < 0 && floors.length / FR >= MAX_FLOORS) {
                 int old = evictable();
                 if (old < 0) {
-                    relayers.remove(r.id);              // no row can go: this one is not recorded (never a raised flag lost)
-                    return;
+                    if (r.reasons != 0) {
+                        return false;                   // a raised flag is never lost: the record stays in the table
+                    }
+                    relayers.remove(r.id);              // no row can go: this one carries nothing to keep, it is not recorded
+                    return true;
                 }
                 floors = Recs.remove(floors, FR, old);
                 i = Recs.find(floors, FR, r.node, 32);
             }
             floors = i >= 0 ? Recs.insert(Recs.remove(floors, FR, i), FR, i, row) : Recs.insert(floors, FR, -i - 1, row);
             relayers.remove(r.id);
+            return true;
         }
 
         /** After the publication: the Cancelled and Exited records leave the table at once. */

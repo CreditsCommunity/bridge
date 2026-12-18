@@ -44,8 +44,10 @@ public class CsUsdcRegistry extends SmartContract {
     final SeqWin dayWin = new SeqWin();
     /** Received Decision proposal ids and Slashed ids (counting only). */
     final SeqWin decisionWin = new SeqWin();
-    /** "kind:key" -> the last decision seq applied (at most MAX_SUBJECTS, `limit`: nothing is ever evicted). */
-    final java.util.TreeMap<String, Long> decSeqs = new java.util.TreeMap<>();
+    /** "kind:key" -> {the last decision seq applied, its proposal id} (at most MAX_SUBJECTS, `limit`: nothing is ever evicted). */
+    final java.util.TreeMap<String, long[]> decSeqs = new java.util.TreeMap<>();
+    /** The highest proposal id of a version decision dropped with its retired version: older ones never apply again. */
+    long verFloor;
     static final int MAX_SUBJECTS = 256;
     final SeqWin slashWin = new SeqWin();
     /** Received-seq windows of the four flag channels (Token, Attest, Tally, Mint; counting only, Decision 18). */
@@ -88,8 +90,29 @@ public class CsUsdcRegistry extends SmartContract {
             registry.setStatus(r, Registry.REJECTED, now);
         }
         boot.prune(now / Registry.DAY_MS);
+        pruneVersions(now);
         RegistryGate.check(method, core.state, blocked);
         return now;
+    }
+
+    /**
+     * Drops the versions whose 14 days after a `retireVersion` have passed, with their admit and retire subjects (so
+     * neither the 16 versions nor the 256 subjects fill up for good). The highest proposal id of the dropped subjects stays
+     * as `verFloor`: a version decision of an absent subject with an id at or below it is `done`.
+     */
+    private void pruneVersions(long now) {
+        for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.m.entrySet().iterator(); it.hasNext();) {
+            java.util.Map.Entry<String, Long> e = it.next();
+            if (e.getValue() != Long.MAX_VALUE && now >= e.getValue()) {
+                for (int k = K_ADMIT; k <= K_RETIRE; k++) {
+                    long[] d = decSeqs.remove(k + ":" + e.getKey());
+                    if (d != null) {
+                        verFloor = Math.max(verFloor, d[1]);
+                    }
+                }
+                it.remove();
+            }
+        }
     }
 
     /**
@@ -349,6 +372,7 @@ public class CsUsdcRegistry extends SmartContract {
                 throw Err.err("state", "type");
             }
             bootstrapConditions(c, payload, sigs, today);
+            fin(now, false);
             return "applied";
         }
         if (core.state != Core.ST_NORMAL) {
@@ -369,6 +393,7 @@ public class CsUsdcRegistry extends SmartContract {
             if (day >= today - 1) {
                 boot.days.put(day, ids);
             }
+            fin(now, false);
             return "applied";
         }
         if (c.type == Cert.C_VOTE_OUTCOME) {
@@ -442,7 +467,8 @@ public class CsUsdcRegistry extends SmartContract {
             throw Err.err("done", "slash");
         }
         Relayer r = registry.byNode(c.b32(1));
-        boolean hit = r != null && registry.slash(r, Enc.bytes(c.addr(2), 20, "mismatch"), id, now);
+        boolean hit = r != null ? registry.slash(r, Enc.bytes(c.addr(2), 20, "mismatch"), id, now)
+                : registry.rowSlash(c.b32(1));      // a compacted record: its floors row keeps SLASHED
         ends[SLASHES].add(Cert.key(c), Cert.hashStruct(c));
         return hit ? "applied" : "received";
     }
@@ -469,8 +495,8 @@ public class CsUsdcRegistry extends SmartContract {
         Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
         int kind = c.u8(1);
         String sk = kind + ":" + key;
-        Long last = decSeqs.get(sk);
-        if (last != null && c.u64(2) <= last) {
+        long[] last = decSeqs.get(sk);
+        if (last != null && c.u64(2) <= last[0] || last == null && kind != K_BLOCK && c.u64(0) <= verFloor) {
             throw Err.err("done", "decision seq not newer");
         }
         Long r = versions.m.get(key);
@@ -492,11 +518,10 @@ public class CsUsdcRegistry extends SmartContract {
         if (last == null && decSeqs.size() >= MAX_SUBJECTS) {
             throw Err.err("limit", "decision subjects");
         }
-        if (!decisionWin.first(c.u64(0))) {
-            throw Err.err("done", "decision");
+        if (decisionWin.first(c.u64(0))) {                  // counts only: a newer seq of a known id still applies
+            ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
         }
-        ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
-        decSeqs.put(sk, c.u64(2));
+        decSeqs.put(sk, new long[] {c.u64(2), c.u64(0)});
         if (kind == K_BLOCK) {
             blocked = true;
         } else {
@@ -754,6 +779,9 @@ public class CsUsdcRegistry extends SmartContract {
      */
     @Getter
     public String getCertDone(String type, String key) {
+        if (type == null || key == null) {
+            throw Err.err("mismatch", "null");
+        }
         switch (type) {
             case "Genesis":
                 return core.genesis != null ? "applied" : "none";
@@ -2462,6 +2490,10 @@ public class CsUsdcRegistry extends SmartContract {
             if (byNode(node) != null) {
                 throw Err.err("state", "already a relayer");
             }
+            int row = Recs.find(floors, FR, node, 32);
+            if (row >= 0 && floors[row * FR + 56] == SLASHED) {
+                throw Err.err("state", "slashed");
+            }
             for (Relayer r : relayers.values()) {
                 if (java.util.Arrays.equals(r.wallet, wallet)) {
                     throw Err.err("address", "evmWallet bound to another relayer");
@@ -2825,7 +2857,7 @@ public class CsUsdcRegistry extends SmartContract {
             int best = -1;
             boolean bestClean = false;
             for (int j = 0; j < floors.length / FR; j++) {
-                if (floors[j * FR + 105] != 0) {
+                if (floors[j * FR + 105] != 0 || floors[j * FR + 56] == SLASHED) {
                     continue;
                 }
                 boolean clean = true;
@@ -2839,6 +2871,16 @@ public class CsUsdcRegistry extends SmartContract {
                 }
             }
             return best;
+        }
+
+        /** A Slashed certificate for a compacted record: its floors row keeps SLASHED (never evicted, a reapply is refused). */
+        boolean rowSlash(byte[] node) {
+            int i = Recs.find(floors, FR, node, 32);
+            if (i < 0) {
+                return false;
+            }
+            floors[i * FR + 56] = (byte) SLASHED;
+            return true;
         }
 
         /**
@@ -2856,7 +2898,7 @@ public class CsUsdcRegistry extends SmartContract {
         }
 
         /** Removes a record, keeping its node wallet's nonce floor and last published status (a row of `floors`). */
-        void compact(Relayer r) {
+        boolean compact(Relayer r) {
             byte[] row = new byte[FR];
             System.arraycopy(r.node, 0, row, 0, 32);
             Recs.putLong(row, 32, r.nonce);
@@ -2874,14 +2916,18 @@ public class CsUsdcRegistry extends SmartContract {
             if (i < 0 && floors.length / FR >= MAX_FLOORS) {
                 int old = evictable();
                 if (old < 0) {
-                    relayers.remove(r.id);              // no row can go: this one is not recorded (never a raised flag lost)
-                    return;
+                    if (r.reasons != 0) {
+                        return false;                   // a raised flag is never lost: the record stays in the table
+                    }
+                    relayers.remove(r.id);              // no row can go: this one carries nothing to keep, it is not recorded
+                    return true;
                 }
                 floors = Recs.remove(floors, FR, old);
                 i = Recs.find(floors, FR, r.node, 32);
             }
             floors = i >= 0 ? Recs.insert(Recs.remove(floors, FR, i), FR, i, row) : Recs.insert(floors, FR, -i - 1, row);
             relayers.remove(r.id);
+            return true;
         }
 
         /** After the publication: the Cancelled and Exited records leave the table at once. */

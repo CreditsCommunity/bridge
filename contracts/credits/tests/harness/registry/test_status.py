@@ -202,8 +202,8 @@ def test_version_admit_retire_14_days_grace(deploy, clock):
     # at most 16 versions: the 17th is `limit`
     for i in range(10):
         r.relay(decision(r, fs, 20 + i, 2, f"2.{i}.0"))
-    assert len(versions(r)) == 12
-    for i in range(10, 14):
+    assert len(versions(r)) == 11 and VERSION not in versions(r)       # 1.0.0 retired 14 days ago: pruned
+    for i in range(10, 15):
         r.relay(decision(r, fs, 20 + i, 2, f"2.{i}.0"))
     assert len(versions(r)) == 16
     r.relay_refused(decision(r, fs, 99, 2, "3.0.0"), "limit")
@@ -366,3 +366,45 @@ def test_flag_survives_exit_and_reapply_and_old_certificates_change_nothing(depl
     assert r.relayer(rid2)["status"] == "Active" and r.relayer(rid2)["inactiveReasons"] == 0
     assert send(r, fs, x2, ATTEST, CONDITIONS, 7, signers=[0, 1, 2]) == "applied"
     assert r.relayer(rid2)["status"] == "Inactive"
+
+
+def test_retired_versions_and_subjects_are_pruned(deploy, clock):
+    """Admit and retire many versions: once 14 days pass the entry and its two decision subjects are dropped, so neither the 16
+    versions nor the 256 subjects fill up; an application on the newest works; an old certificate never applies again."""
+    r, fs = normal(deploy, clock, n=3)
+    first = decision(r, fs, 1, 2, "9.0.0")
+    assert r.relay(first) == "applied"
+    pid = 2
+    for i in range(1, 131):
+        v = f"9.{i}.0"
+        assert r.relay(decision(r, fs, pid, 2, v)) == "applied"
+        assert r.relay(decision(r, fs, pid + 1, 3, f"9.{i - 1}.0")) == "applied"
+        pid += 2
+        clock.advance(days=15)
+    assert len(versions(r)) <= 3
+    x = Relayer("late")
+    r.c.ok(x.node, "applyRelayer", *r.apply_args(x, version="9.130.0"))
+    # replays of the very first admit (id 1, seq 1) and a retire change nothing
+    r.relay_refused(first, "done")
+    assert "9.0.0" not in versions(r)
+
+
+def test_decision_with_seen_proposal_id_and_newer_seq_applies(deploy, clock):
+    """decisionWin only counts: a Decision whose per-subject seq is newer is never refused for its proposal id."""
+    r, fs = normal(deploy, clock, n=3)
+    assert r.relay(decision(r, fs, 50, 9, "k1", seq=1)) == "applied"
+    assert r.relay(decision(r, fs, 50, 9, "k2", seq=1)) == "applied"
+    r.relay_refused(decision(r, fs, 50, 9, "k2", seq=1), "done")
+
+
+def test_slashed_after_compaction_keeps_its_row_and_refuses_reapply(deploy, clock):
+    r, fs = normal(deploy, clock, n=3)
+    x = Relayer("gone", nkeys=2)
+    rid = admit_one(r, fs, x)
+    r.c.ok(x.node, "leave", cm.S(r.leave_sig(x, r.relayer(rid)["bindNonce"])))
+    clock.advance(days=31)
+    r.c.ok(fs[0].node, "updateStatus", cm.L(0))
+    assert r.relayer(rid) == {}
+    assert r.relay(slashed(r, fs, x, 77, signers=[0, 1, 2])) == "applied"
+    assert r.status(x)["status"] == SLASHED
+    r.c.fails(x.node, "applyRelayer", *r.apply_args(x), prefix="state")

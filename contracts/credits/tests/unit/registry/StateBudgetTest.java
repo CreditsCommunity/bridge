@@ -153,7 +153,7 @@ final class StateBudgetTest {
         }
         x.dayWin.below = MAX / 2;
         for (int d = 0; d < CsUsdcRegistry.MAX_SUBJECTS; d++) {
-            x.decSeqs.put("3:" + "v".repeat(77) + String.format("%03d", d), MAX - d);
+            x.decSeqs.put("3:" + "v".repeat(77) + String.format("%03d", d), new long[] {MAX - d, MAX - d});
         }
         x.decisionWin.below = MAX / 2;
         java.util.Arrays.fill(x.decisionWin.mask, -1L);

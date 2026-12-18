@@ -277,7 +277,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
 | **`CsUsdcRegistry`** (pruned; records with every `Bind`, signer sets, status counter, versions, getters; no `relay`, bootstrap or inputs yet) | 24 | **62,097** | 22 | **63,516** |
 | **`CsUsdcRegistry`** (pruned; bootstrap by certificate, genesis, `activate`, `updateStatus`, `post`, `ConditionsDay` and `VoteOutcome`) | 25 | **82,603** | 25 | **84,136** |
-| **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **87,086** | 25 | **88,624** |
+| **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **87,602** | 25 | **89,140** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -836,6 +836,10 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
     bounded: no new structure, at most 1,024 rows).
   - `Slashed` (once per `slashId`, `done` after; `slashes` end): the record of the node wallet that held the signer key and is Active,
     Inactive or Exiting becomes Slashed (terminal, never compacted, keeps `slashId`, out of the next set); any other is `received`.
+  - Retired versions are pruned lazily in `begin` once their 14 days pass, with their admit and retire subjects; `verFloor` (the highest
+    proposal id of the dropped subjects) keeps old version certificates from applying again, and `decisionWin` only counts (a newer per-subject
+    seq of a seen id still applies). A Slashed certificate for a compacted wallet stores SLASHED in its floors row (never evicted; a reapply
+    is `state`); a compacting record with a raised flag stays in the table when no floors row can go.
   - `Decision`: `admitVersion` (2), `retireVersion` (3; the version stays valid 14 days, `retiresAt`) and `block` (9, closes
     `applyRelayer` and `activate`); all at once; any other kind is `state` (Registry holds no `param`). Per `(kind, key)` only a greater
     seq applies (`done`), at most 256 subjects (`limit`), at most 16 versions (`limit`); admit of an admitted or retire of a
@@ -843,10 +847,10 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
   - A table full of fresh Rejected records never blocks an application: the victim is the oldest Rejected record already published,
     first among those kept 7 days (SPEC-AMEND T38), and never an Applied, Active, Inactive, Exiting or Slashed record;
     `activateBootstrap` and `activate` take no new slot.
-- **Size** (Task 26): 87,086 B pruned with L6 (stream 88,624 B; the Task 25 base was 82,603 B, 80,972 B with L6): the three inputs
+- **Size** (Task 26): 87,602 B pruned with L6 (stream 89,140 B; the Task 25 base was 82,603 B, 80,972 B with L6): the three inputs
   and the status rules cost +5.7 KB, under the 90,000 B target without further levers. `Decisions` is not used: Registry's rule
   (a majority, no delay) is 80 lines in the Outer and `Decisions` would carry 3.7 KB of pending-list code it never needs.
-- **State** (`StateBudgetTest.testRegistryWorstCase`): 580,753 B (asserted bound 600,000 B; the floors rows are 146 B since the flag floors): 64 x 16 `Bind`s 247 KB, the
+- **State** (`StateBudgetTest.testRegistryWorstCase`): 583,844 B (asserted bound 600,000 B; the floors rows are 146 B since the flag floors): 64 x 16 `Bind`s 247 KB, the
   2,048 keys and 1,024 floors rows 191 KB, 64 + 256 sets with their pool 104 KB, the bootstrap votes and ConditionsDay lists 7 KB,
   the windows, the 256 decision subjects and snapshots 29 KB.
 - **Bounds** (`tests/bounds/registry.py`): 64 records of 16 keys (8 founders and 56 activated), 64 earlier lives (2,047 keys),

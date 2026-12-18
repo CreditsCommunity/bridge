@@ -421,9 +421,10 @@ final class RegistryTest {
         }
         Check.isTrue(g.rowFlag(node(0), 2, 2, 100, false), "a newer off lands on the row of a gone wallet");
         Check.isTrue(!g.rowFlag(node(0), 2, 2, 100, true), "an equal seq changes nothing");
-        // every row raised: nothing can go, the next record is not recorded and no raised flag is lost
+        // every row raised: nothing can go. A record with a raised flag then stays in the table (never lost); one with none
+        // carries nothing to keep and goes unrecorded
         CsUsdcRegistry.Registry h = new CsUsdcRegistry.Registry();
-        for (int i = 0; i < max + 3; i++) {
+        for (int i = 0; i < max; i++) {
             CsUsdcRegistry.Relayer r = h.add(node(i), evm(100_000 + i), evm(200_000 + i), cs(i), "https://x", "api", "1.0",
                     sig(1), sig(2), T0);
             r.reasons = 4;
@@ -432,10 +433,43 @@ final class RegistryTest {
             h.compactDone();
         }
         Check.eq(max, h.floors.length / CsUsdcRegistry.Registry.FR);
-        Check.eq(0, h.relayers.size());
+        CsUsdcRegistry.Relayer raised = h.add(node(max), evm(100_000 + max), evm(200_000 + max), cs(max), "https://x", "api",
+                "1.0", sig(1), sig(2), T0);
+        raised.reasons = 4;
+        raised.fseq[4] = 3;
+        h.setStatus(raised, CsUsdcRegistry.Registry.CANCELLED, T0);
+        h.flush(BRIDGE, end);
+        h.compactDone();
+        Check.eq(1, h.relayers.size());                                    // kept: its bits, seq and nonce floor are not lost
+        Check.eq(4, raised.reasons);
+        Check.eq(max, h.floors.length / CsUsdcRegistry.Registry.FR);
+        raised.reasons = 0;
+        h.compactDone();
+        Check.eq(0, h.relayers.size());                                    // nothing to keep: gone, not recorded
+        Check.eq(max, h.floors.length / CsUsdcRegistry.Registry.FR);
         for (int i = 0; i < max; i++) {
-            Check.isTrue(h.applyNonce(node(i)) != 0L || h.rowFlag(node(i), 4, 4, 1, false), "row " + i + " kept");
+            Check.isTrue(h.rowFlag(node(i), 4, 4, 1, false), "row " + i + " kept");
         }
+    }
+
+    /** A Slashed row is never evicted. */
+    static void testSlashedRowNeverEvicted() {
+        CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
+        CsUsdcRegistry.Chan end = statuses();
+        int max = CsUsdcRegistry.Registry.MAX_FLOORS;
+        for (int i = 0; i < max + 50; i++) {
+            CsUsdcRegistry.Relayer r = g.add(node(i), evm(100_000 + i), evm(200_000 + i), cs(i), "https://x", "api", "1.0",
+                    sig(1), sig(2), T0 + i);
+            g.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0 + i);
+            g.flush(BRIDGE, end);
+            g.compactDone();
+            if (i == 5 || i == 6) {
+                Check.isTrue(g.rowSlash(node(i)), "row");
+            }
+        }
+        Check.throwsPrefix("state", () -> g.checkNew(node(5), evm(100_005), evm(900_005)));
+        Check.throwsPrefix("state", () -> g.checkNew(node(6), evm(100_006), evm(900_006)));
+        Check.isTrue(!g.rowSlash(node(0)), "an old row was dropped, the Slashed ones stay");
     }
 
     /** 3,000 applications that are cancelled consume neither the key cap nor more than the floors bound. */

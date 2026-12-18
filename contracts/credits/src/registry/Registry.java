@@ -28,6 +28,8 @@
         long rejectedAt;
         long voteStart;
         long voteEnd;
+        /** When the community vote passed (a VoteOutcome, Task 25); 0 = no outcome recorded. */
+        long passedAt;
         long inactiveSince;
         long divergentSince;
         long exitNonce = -1L;
@@ -68,6 +70,8 @@
         static final int MAX_HISTORY = 2048;
         static final int MAX_FLOORS = 1024;
         static final long BOOT_LIFE_MS = 30 * 86_400_000L;
+        /** An application in Normal with no VoteOutcome lapses 90 days after voteEnd (spec §5.8 `activate`, the safety valve). */
+        static final long OUTCOME_GRACE_MS = 90 * 86_400_000L;
         static final int MAX_URL = 200;
         static final int MAX_API = 128;
         static final int MAX_LIST = 100;
@@ -456,10 +460,15 @@
             return best;
         }
 
-        /** The first Applied record past its lifetime (the vote window in Normal, 30 days in Bootstrap), or null. */
+        /**
+         * The first Applied record past its lifetime, or null: 30 days after applying in Bootstrap (SPEC-AMEND T38), in
+         * Normal voteEnd + 90 days (the spec's own bound for a vote with no VoteOutcome: `activate` rejects then). A record
+         * with a recorded outcome (passedAt) never lapses here: `activate` retries or rejects it itself.
+         */
         Relayer dueLapse(long now) {
             for (Relayer r : relayers.values()) {
-                if (r.status == APPLIED && now >= (r.voteEnd != 0 ? r.voteEnd : r.appliedAt + BOOT_LIFE_MS)) {
+                if (r.status == APPLIED && r.passedAt == 0
+                        && now >= (r.voteEnd != 0 ? r.voteEnd + OUTCOME_GRACE_MS : r.appliedAt + BOOT_LIFE_MS)) {
                     return r;
                 }
             }

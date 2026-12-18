@@ -337,11 +337,14 @@ final class RegistryTest {
         g.compactDone();
         Check.eq(0, g.relayers.size());
         g.checkNew(node(9), evm(190), evm(1900));
-        // in Normal the vote window is the lifetime
+        // in Normal: voteEnd + 90 days with no outcome; a recorded outcome (passed after voteEnd) never lapses
         CsUsdcRegistry.Relayer v = apply(g, 20, T0);
         v.voteEnd = T0 + 14 * DAY;
-        Check.eq(null, g.dueLapse(T0 + 14 * DAY - 1));
-        Check.eq(v.id, g.dueLapse(T0 + 14 * DAY).id);
+        Check.eq(null, g.dueLapse(T0 + 104 * DAY - 1));
+        Check.eq(v.id, g.dueLapse(T0 + 104 * DAY).id);
+        v.passedAt = T0 + 20 * DAY;                                                // the outcome arrived after voteEnd
+        Check.eq(null, g.dueLapse(T0 + 400 * DAY));
+        Check.eq(CsUsdcRegistry.Registry.APPLIED, v.status);
     }
 
     /** test_set_recorded_on_membership_change_only_one_per_call. */

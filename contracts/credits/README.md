@@ -773,7 +773,7 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
   2,049th distinct key is `limit` on the rotation or activation (the application stays); a key already in a set is `address`
   as a new key and never counts twice. A key of a live record is refused too. `floors` is capped at 1,024 rows (oldest dropped).
 - **Application lifetime** (SPEC-AMEND T38): an Applied record lapses (Cancelled, published, compacted, lazily in `begin`)
-  at `voteEnd` in Normal and 30 days after applying in Bootstrap, freeing its slot of the 8; one open application per node wallet.
+  at `voteEnd` + 90 days in Normal (the spec's bound for a vote with no outcome) and 30 days after applying in Bootstrap, never once an outcome (`passedAt`) is recorded, freeing its slot of the 8; one open application per node wallet.
 - **Status counter**: every changed record is published once per call as a `RelayerStatus` with the next global seq, in id
   order, at the `statuses` source end (key `nodeWallet:seq`); `getRelayerStatus(nodeWallet)` shows the last one (a record's,
   or the row a compacted record left). A relayer in `Exiting` becomes `Exited` 30 days after `exitAt` (lazy, SPEC-AMEND T38:

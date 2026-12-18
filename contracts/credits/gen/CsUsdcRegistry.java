@@ -30,6 +30,11 @@ public class CsUsdcRegistry extends SmartContract {
     static final int FLAGS = 3;
     static final int CONDITIONS = 7;
     static final int OUTCOMES = 8;
+    static final int DECISIONS = 9;
+    static final int K_ADMIT = 2;
+    static final int K_RETIRE = 3;
+    static final int K_BLOCK = 9;
+    static final long RETIRE_MS = 14L * 86_400_000L;
 
     final Core core = new Core();
     final Registry registry = new Registry();
@@ -37,6 +42,12 @@ public class CsUsdcRegistry extends SmartContract {
     final Boot boot = new Boot();
     /** Received ConditionsDay days (counting only: one first receipt per day, Decision 18). */
     final SeqWin dayWin = new SeqWin();
+    /** Received Decision proposal ids and Slashed ids (counting only). */
+    final SeqWin decisionWin = new SeqWin();
+    /** "kind:key" -> the last decision seq applied (at most MAX_SUBJECTS, `limit`: nothing is ever evicted). */
+    final java.util.TreeMap<String, Long> decSeqs = new java.util.TreeMap<>();
+    static final int MAX_SUBJECTS = 256;
+    final SeqWin slashWin = new SeqWin();
     /** Received-seq windows of the four flag channels (Token, Attest, Tally, Mint; counting only, Decision 18). */
     final SeqWin[] flagWins = new SeqWin[4];
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -310,7 +321,7 @@ public class CsUsdcRegistry extends SmartContract {
      * relay(type, fields, payload, sigs) (§5.4), open in every state; what it takes follows the state (§5.12). Bootstrap:
      * BootstrapConditions (signed by Applied applicants; the first row of a signer for a day stays; today or yesterday,
      * `time`). AwaitingVault: Genesis (set 0 and the versions equal Registry's own, more than half of set 0, once: `done`).
-     * Normal: ConditionsDay (`T` of the latest set, `day` once, `conditionsDays` target end) and VoteOutcome (a majority,
+     * Normal: RelayerFlag, Slashed and Decision (below), ConditionsDay (`T` of the latest set, `day` once, `conditionsDays` target end) and VoteOutcome (a majority,
      * once per (relayerId, voteStart); `voteOutcomes` target end; a failed outcome rejects the application at once).
      * Any other type is `state`. Answers `applied`.
      */
@@ -361,7 +372,128 @@ public class CsUsdcRegistry extends SmartContract {
             fin(now, false);
             return "applied";
         }
-        throw Err.err("state", "type");
+        if (core.state != Core.ST_NORMAL) {
+            throw Err.err("state", "type");
+        }
+        String r;
+        if (c.type == Cert.C_RELAYER_FLAG) {
+            r = flag(c, sigs, now);
+        } else if (c.type == Cert.C_SLASHED) {
+            r = slashed(c, sigs, now);
+        } else if (c.type == Cert.C_DECISION) {
+            r = decision(c, payload, sigs, now);
+        } else {
+            throw Err.err("state", "type");
+        }
+        fin(now, false);
+        return r;
+    }
+
+    /**
+     * RelayerFlag (§5.4, majority, `on` and `off`): only the pairs of revision 9.6 (`state` otherwise); per (source,
+     * nodeWallet, reason) a seq greater than the last applied applies, an older or unusable one is counted on its first
+     * receipt (`received`) and `done` on a repeat. A flag is never refused for the status rules (it waits, see refresh).
+     */
+    private String flag(Cert c, String sigs, long now) {
+        int source = c.u8(0);
+        int reason = c.u8(3);
+        int p = Registry.pair(source, reason);
+        if (p < 0) {
+            throw Err.err("state", "flag pair");
+        }
+        Members m = latest();
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
+        long seq = c.u64(1);
+        Relayer r = registry.byNode(c.b32(2));
+        boolean first = flagWins[Registry.window(source)].first(seq);
+        if (first) {
+            ends[FLAGS + Registry.window(source)].add(Cert.key(c), Cert.hashStruct(c));
+        }
+        if (r != null && Registry.flaggable(r) && seq > r.fseq[p]) {
+            r.fseq[p] = seq;
+            registry.setFlag(r, reason, c.bool(4), now);
+            return "applied";
+        }
+        if (!first) {
+            throw Err.err("done", "flag");
+        }
+        return "received";
+    }
+
+    /**
+     * Slashed (majority, from Bonds, once per slashId): the record of the node wallet that holds the signer key becomes
+     * Slashed, terminal, with its slashId, out of the next set. A slash of a record that is gone or never signed is counted,
+     * not applied (`received`).
+     */
+    private String slashed(Cert c, String sigs, long now) {
+        Members m = latest();
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
+        long id = c.u64(0);
+        if (!slashWin.first(id)) {
+            throw Err.err("done", "slash");
+        }
+        Relayer r = registry.byNode(c.b32(1));
+        boolean hit = r != null && registry.slash(r, Enc.bytes(c.addr(2), 20, "mismatch"), id, now);
+        ends[SLASHES].add(Cert.key(c), Cert.hashStruct(c));
+        return hit ? "applied" : "received";
+    }
+
+    /**
+     * Registry's decisions (§5.9.3, plan Decision 5), a majority of the latest set: `admitVersion` and `retireVersion` (key
+     * = the version, empty value; both apply at once, a retired version stays valid 14 days) and `block` (sets the flag
+     * that closes `applyRelayer` and `activate`); any other kind is `state`. Per "kind:key" only a newer seq applies (`done`),
+     * at most 256 subjects (`limit`). Checks in the order of the other targets: payload and hashes (`mismatch`), signatures,
+     * seq, kind, version rules, then the change.
+     */
+    private String decision(Cert c, String payload, String sigs, long now) {
+        int bar = payload.indexOf('|');
+        if (!c.payload.equals(payload) || bar < 0) {
+            throw Cert.bad();
+        }
+        String key = payload.substring(0, bar);
+        String value = payload.substring(bar + 1);
+        if (key.length() > 80 || !Arrays.equals(c.b32(3), Enc.text(key))
+                || !Arrays.equals(c.b32(4), Enc.text(value))) {
+            throw Cert.bad();
+        }
+        Members m = latest();
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
+        int kind = c.u8(1);
+        String sk = kind + ":" + key;
+        Long last = decSeqs.get(sk);
+        if (last != null && c.u64(2) <= last) {
+            throw Err.err("done", "decision seq not newer");
+        }
+        Long r = versions.m.get(key);
+        if (kind != K_BLOCK) {
+            Versions.check(key);
+            if (kind != K_ADMIT && kind != K_RETIRE) {
+                throw Err.err("state", "decision kind");
+            }
+            if (!value.isEmpty()) {
+                throw Cert.bad();
+            }
+            if (kind == K_ADMIT ? r != null && r == Long.MAX_VALUE : r == null || r != Long.MAX_VALUE) {
+                throw Err.err("state", "version");
+            }
+            if (kind == K_ADMIT && r == null && versions.m.size() >= Versions.MAX) {
+                throw Err.err("limit", "versions");
+            }
+        }
+        if (last == null && decSeqs.size() >= MAX_SUBJECTS) {
+            throw Err.err("limit", "decision subjects");
+        }
+        if (!decisionWin.first(c.u64(0))) {
+            throw Err.err("done", "decision");
+        }
+        ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
+        decSeqs.put(sk, c.u64(2));
+        if (kind == K_BLOCK) {
+            blocked = true;
+        } else {
+            versions.m.put(key, kind == K_ADMIT ? Long.MAX_VALUE : now + RETIRE_MS);
+        }
+        return "applied";
     }
 
     /** A Genesis (§5.14 step 6): set 0 and the versions are Registry's own; the vault is stored; Normal; the applicants left Applied start their vote now. */
@@ -517,7 +649,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (r.status != Registry.ACTIVE && r.status != Registry.INACTIVE) {
             throw Err.err("state", "status " + Registry.NAMES[r.status]);
         }
-        registry.setStatus(r, r.reasons != 0 ? Registry.INACTIVE : Registry.ACTIVE, now);
+        registry.refreshAll(r, now);
         fin(now, false);
         return Registry.NAMES[r.status];
     }
@@ -624,9 +756,32 @@ public class CsUsdcRegistry extends SmartContract {
                 String[] k = key.split(":");
                 Relayer r = k.length == 2 && key.matches("[0-9]{1,18}:[0-9]{1,18}") ? registry.byId(Long.parseLong(k[0])) : null;
                 return r != null && r.outStart != 0L && r.outStart == Long.parseLong(k[1]) ? "applied" : "none";
+            case "RelayerFlag":
+                return flagDone(key);
+            case "Slashed":
+                return key.matches("[0-9]{1,18}") && slashWin.receipt(Long.parseLong(key), true, true).equals("none") ? "none" : "applied";
+            case "Decision":
+                return key.matches("[0-9]{1,18}") ? decisionWin.receipt(Long.parseLong(key), true, true) : "none";
             default:
                 throw Err.err("state", "type");
         }
+    }
+
+    /** getCertDone of a RelayerFlag, key source:nodeWallet:reason:seq: applied, received, late, stale or none. */
+    private String flagDone(String key) {
+        String[] k = key.split(":");
+        if (k.length != 4 || !k[0].matches("[0-9]{1,3}") || !k[2].matches("[0-9]{1,3}") || !k[3].matches("[0-9]{1,18}")) {
+            return "none";
+        }
+        int p = Registry.pair(Integer.parseInt(k[0]), Integer.parseInt(k[2]));
+        byte[] n = Enc.keyOrNull(k[1]);
+        if (p < 0 || n == null) {
+            return "none";
+        }
+        long seq = Long.parseLong(k[3]);
+        Relayer r = registry.byNode(n);
+        boolean done = r != null && r.fseq[p] >= seq;
+        return flagWins[Registry.window(Integer.parseInt(k[0]))].receipt(seq, done, r != null && Registry.flaggable(r));
     }
 
     @Getter
@@ -1188,8 +1343,8 @@ public class CsUsdcRegistry extends SmartContract {
             null, // type:Burn
             null, // type:ExchangeCredit
             null, // type:ExchangeDebits
-            null, // type:Slashed
-            null, // type:RelayerFlag
+            "Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,bytes32 prover,uint256 reserveCs)", // type:Slashed
+            "RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)", // type:RelayerFlag
             "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,uint64 voteStart,uint64 voteEnd)", // type:RelayerStatus
             "ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)", // type:ConditionsDay
             "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)", // type:VoteOutcome
@@ -1197,7 +1352,7 @@ public class CsUsdcRegistry extends SmartContract {
             null, // type:Participation
             null, // type:Payees
             null, // type:Payout
-            null, // type:Decision
+            "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
             null, // type:FalseClaim
             null, // type:BondClear
             null, // type:BandDay
@@ -1205,6 +1360,7 @@ public class CsUsdcRegistry extends SmartContract {
         };
         static final int C_SIGNER_SET = 0;
         static final int C_GENESIS = 1;
+        static final int C_SLASHED = 7;
         static final int C_RELAYER_FLAG = 8;
         static final int C_RELAYER_STATUS = 9;
         static final int C_CONDITIONS_DAY = 10;
@@ -1240,6 +1396,10 @@ public class CsUsdcRegistry extends SmartContract {
         /** A uint64 field; its value as the unsigned bits of a long (a FalseClaim withdrawalId may be above 2^63-1). */
         long u64(int i) {
             return Long.parseUnsignedLong(f[i]);
+        }
+
+        int u8(int i) {
+            return Integer.parseInt(f[i]);
         }
 
         long units(int i) {
@@ -2121,6 +2281,8 @@ public class CsUsdcRegistry extends SmartContract {
         long passedAt;
         /** The voteStart of the VoteOutcome received (once per (relayerId, voteStart)); 0 = none. */
         long outStart;
+        /** The last flag seq applied per allowed (source, reason) pair, see Registry.pair. */
+        final long[] fseq = new long[5];
         /** The latest csReturn change on the current key (setRelayerReturn): its nonce and walletSig; null = none. The Bind of the key keeps both its signatures. */
         long retNonce;
         byte[] retSig;
@@ -2157,7 +2319,7 @@ public class CsUsdcRegistry extends SmartContract {
             CANCELLED = 7;
         static final String[] NAMES = {"Applied", "Active", "Inactive", "Exiting", "Exited", "Slashed", "Rejected",
             "Cancelled"};
-        static final int R_DIVERGENCE = 4;
+        static final int R_PARTICIPATION = 1, R_DIVERGENCE = 4;
         static final int MAX = 64;
         static final int MAX_APPLIED = 8;
         static final int MAX_KEYS = 16;
@@ -2532,6 +2694,82 @@ public class CsUsdcRegistry extends SmartContract {
             return true;
         }
 
+        /**
+         * The index of a flag pair allowed by revision 9.6 (plan Decision 5): Token (source 1) reason 16, Mint (9) 8, Attest
+         * (5) 2, Tally (6) 1 and 4; -1 for any other pair.
+         */
+        static int pair(int source, int reason) {
+            return source == 1 && reason == 16 ? 0 : source == 9 && reason == 8 ? 1 : source == 5 && reason == 2 ? 2
+                    : source == 6 && reason == 1 ? 3 : source == 6 && reason == 4 ? 4 : -1;
+        }
+
+        /** The channel window (flags.token, attest, tally, mint) of a source. */
+        static int window(int source) {
+            return source == 1 ? 0 : source == 5 ? 1 : source == 6 ? 2 : 3;
+        }
+
+        /** A record a flag can be applied to: Active or Inactive. */
+        static boolean flaggable(Relayer r) {
+            return r.status == ACTIVE || r.status == INACTIVE;
+        }
+
+        /** Sets or clears a reason bit; divergentSince starts when the divergence bit turns on and clears with it. */
+        void setFlag(Relayer r, int reason, boolean on, long now) {
+            boolean was = (r.reasons & reason) != 0;
+            r.reasons = on ? r.reasons | reason : r.reasons & ~reason;
+            if (reason == R_DIVERGENCE && on != was) {
+                r.divergentSince = on ? now : 0L;
+            }
+            refresh(r, now);
+        }
+
+        /**
+         * The status rules (§5.8): Inactive while a reason is set, Active again once none is left; a participation-only
+         * reason on an Active relayer waits while fewer than max(3, T) would stay Active (never refused, never lost: the
+         * bit stays and updateStatus applies it later). True when the status changed.
+         */
+        boolean refresh(Relayer r, long now) {
+            if (!flaggable(r)) {
+                return false;
+            }
+            int want = r.reasons == 0 ? ACTIVE : INACTIVE;
+            Sets.SetRec s = sets.last();
+            if (want == INACTIVE && r.status == ACTIVE && r.reasons == R_PARTICIPATION
+                    && activeCount() - 1 < Math.max(3, Cert.threshold(s == null ? 0 : s.size()))) {
+                want = ACTIVE;
+            }
+            if (want == r.status) {
+                return false;
+            }
+            setStatus(r, want, now);
+            return true;
+        }
+
+        /** updateStatus: refreshes r, then up to MAX_REFRESH = 16 other records in id order; the number refreshed. */
+        int refreshAll(Relayer r, long now) {
+            int n = refresh(r, now) ? 1 : 0;
+            for (Relayer x : relayers.values()) {
+                if (x != r && n < 16 && refresh(x, now)) {
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        /** A Slashed certificate applies to the record of its node wallet that holds the key (never Applied): terminal. */
+        boolean slash(Relayer r, byte[] signer, long id, long now) {
+            boolean held = false;
+            for (int i = 0; i < r.keys(); i++) {
+                held |= Recs.cmp(r.binds, i * Relayer.BL, signer, 20) == 0;
+            }
+            if (!held || r.status != ACTIVE && r.status != INACTIVE && r.status != EXITING) {
+                return false;
+            }
+            r.slashId = id;
+            setStatus(r, SLASHED, now);
+            return true;
+        }
+
         // ---- publication and compaction ----------------------------------------------------------------
 
         private static String statusText(long seq, long id, byte[] node, int status, byte[] cs, long vs, long ve) {
@@ -2587,16 +2825,26 @@ public class CsUsdcRegistry extends SmartContract {
             }
         }
 
-        /** The oldest Rejected record (rejectedAt, then id) kept for 7 days: a new application on a full table evicts it. */
+        /**
+         * The Rejected record a new application on a full table evicts: the oldest (rejectedAt, then id) of those kept for
+         * 7 days; with none, the oldest Rejected record already published (so a table full of fresh Rejected records never
+         * blocks an application; SPEC-AMEND T38). Never an Applied, Active, Inactive, Exiting or Slashed record.
+         */
         Relayer victim(long now) {
-            Relayer best = null;
+            Relayer aged = null;
+            Relayer any = null;
             for (Relayer r : relayers.values()) {
-                if (r.status == REJECTED && now >= r.rejectedAt + REJECT_KEEP_MS
-                        && (best == null || r.rejectedAt < best.rejectedAt)) {
-                    best = r;
+                if (r.status != REJECTED || r.dirty) {
+                    continue;
+                }
+                if (any == null || r.rejectedAt < any.rejectedAt) {
+                    any = r;
+                }
+                if (now >= r.rejectedAt + REJECT_KEEP_MS && (aged == null || r.rejectedAt < aged.rejectedAt)) {
+                    aged = r;
                 }
             }
-            return best;
+            return aged != null ? aged : any;
         }
 
         /**
@@ -2634,7 +2882,8 @@ public class CsUsdcRegistry extends SmartContract {
                     .put("nodeApi", r.api).put("status", NAMES[r.status]).put("appliedAt", r.appliedAt)
                     .put("bindNonce", r.nonce).put("inactiveReasons", r.reasons).put("version", r.version)
                     .put("exitAt", r.exitAt).put("exitNonce", r.exitNonce).put("voteStart", r.voteStart)
-                    .put("voteEnd", r.voteEnd).put("inactiveSince", r.inactiveSince).put("keys", r.keys()).end();
+                    .put("voteEnd", r.voteEnd).put("inactiveSince", r.inactiveSince).put("keys", r.keys())
+                    .put("slashId", r.slashId).end();
         }
 
         /** getRelayers: the records by id, at most 100. */

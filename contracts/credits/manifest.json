@@ -71,11 +71,11 @@
     "CsUsdcRegistry": {
       "outer": "src/registry/Outer.java",
       "wave": 1,
-      "bounds": "pending:T26",
+      "l6": true,
       "consts": ["EVM_CHAIN_ID"],
       "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Bind", "Registry", "Boot", "Sets", "Versions", "RegistryGate"],
       "forbid": [],
-      "types": ["RelayerStatus", "BootstrapConditions", "ConditionsDay", "VoteOutcome"]
+      "types": ["RelayerStatus", "BootstrapConditions", "ConditionsDay", "VoteOutcome", "RelayerFlag", "Slashed", "Decision"]
     }
   }
 }

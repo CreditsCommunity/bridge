@@ -51,6 +51,7 @@ final class StateBudgetTest {
             r.exitNonce = MAX;
             r.slashId = MAX;
             r.reasons = 31;
+            java.util.Arrays.fill(r.fseq, MAX);
             r.inSet = true;
             r.passedAt = MAX;
             r.outStart = MAX;
@@ -151,6 +152,17 @@ final class StateBudgetTest {
             x.boot.days.put(MAX - d, ids);
         }
         x.dayWin.below = MAX / 2;
+        for (int d = 0; d < CsUsdcRegistry.MAX_SUBJECTS; d++) {
+            x.decSeqs.put("3:" + "v".repeat(77) + String.format("%03d", d), MAX - d);
+        }
+        x.decisionWin.below = MAX / 2;
+        java.util.Arrays.fill(x.decisionWin.mask, -1L);
+        x.slashWin.below = MAX / 2;
+        java.util.Arrays.fill(x.slashWin.mask, -1L);
+        for (int f = 0; f < x.flagWins.length; f++) {
+            x.flagWins[f].below = MAX / 2;
+            java.util.Arrays.fill(x.flagWins[f].mask, -1L);
+        }
         java.util.Arrays.fill(x.dayWin.mask, -1L);
         return x;
     }
@@ -175,11 +187,13 @@ final class StateBudgetTest {
         Check.eq(16, x.versions.m.size());
         Check.eq(10, x.ends.length);
         Check.eq(4, x.flagWins.length);
+        Check.eq(256, x.decSeqs.size());
+        Check.eq(5, x.registry.relayers.values().iterator().next().fseq.length);
         BudgetSupport.part("records (64 x 16 Binds)", x.registry.relayers);
         BudgetSupport.part("keys (2,048) and floors (1,024 rows)", new Object[] {x.registry.history, x.registry.floors});
         BudgetSupport.part("sets (64 + 256 hashes) and the member pool", x.registry.sets);
         BudgetSupport.part("core (genesis), versions", new Object[] {x.core, x.versions});
-        BudgetSupport.part("channel ends (10), flag windows (4), day window and snapshots", new Object[] {x.ends, x.flagWins, x.dayWin, x.snap});
+        BudgetSupport.part("channel ends (10), windows, decision subjects (256) and snapshots", new Object[] {x.ends, x.flagWins, x.dayWin, x.snap, x.decisionWin, x.slashWin, x.decSeqs});
         BudgetSupport.part("bootstrap votes and ConditionsDay lists", x.boot);
         Check.eq(2, x.boot.votes.size());
         Check.eq(2, x.boot.days.size());
@@ -197,8 +211,8 @@ final class StateBudgetTest {
         return live;
     }
 
-    /** The contract's Cert.TYPES carries what it receives and emits (Task 6b carry); Task 26 adds the rest of the received ones. */
+    /** The contract's Cert.TYPES carries what it receives and emits (Task 6b carry); Task 26 added the rest of the received ones. */
     static void testTypesCoverReceivedAndEmitted() {
-        TypesCheck.covers(CsUsdcRegistry.Cert.TYPES, new String[] {"BootstrapConditions", "ConditionsDay", "VoteOutcome"}, new String[] {"RelayerStatus"});
+        TypesCheck.covers(CsUsdcRegistry.Cert.TYPES, new String[] {"BootstrapConditions", "ConditionsDay", "VoteOutcome", "RelayerFlag", "Slashed", "Decision"}, new String[] {"RelayerStatus"});
     }
 }

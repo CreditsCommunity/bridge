@@ -215,7 +215,8 @@ final class RegistryTest {
         g.byId(9).rejectedAt = T0 + 1 * DAY;
         g.setStatus(g.byId(7), CsUsdcRegistry.Registry.REJECTED, T0);
         g.byId(7).rejectedAt = T0 + 1 * DAY;
-        Check.eq(null, g.victim(T0 + 1 * DAY + 7 * DAY - 1));                      // none kept 7 days yet
+        g.flush(BRIDGE, statuses());
+        Check.eq(7L, g.victim(T0 + 1 * DAY + 7 * DAY - 1).id);                     // none kept 7 days yet: the oldest, published
         Check.eq(7L, g.victim(T0 + 8 * DAY).id);                                   // oldest rejectedAt, ties by id
         g.setStatus(g.byId(7), CsUsdcRegistry.Registry.ACTIVE, T0);
         Check.eq(9L, g.victim(T0 + 8 * DAY).id);
@@ -224,6 +225,57 @@ final class RegistryTest {
         Check.eq(63, g.relayers.size());
         g.checkNew(node(99), evm(999), evm(9999));                                 // room again
         Check.isTrue(!g.hasSigner(evm(1009)), "a rejected application consumed no cap");
+    }
+
+    /** A table full of fresh Rejected records never blocks an application; only a Rejected record is ever the victim. */
+    static void testFullTableOfRejectedNeverBlocksAndOnlyRejectedEvicted() {
+        CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
+        for (int i = 0; i < 64; i++) {
+            g.setStatus(apply(g, i, T0), CsUsdcRegistry.Registry.ACTIVE, T0);
+        }
+        g.flush(BRIDGE, statuses());
+        Check.eq(null, g.victim(T0 + 365 * DAY));                                  // no Rejected: the table is full
+        int[] other = {CsUsdcRegistry.Registry.APPLIED, CsUsdcRegistry.Registry.ACTIVE, CsUsdcRegistry.Registry.INACTIVE,
+            CsUsdcRegistry.Registry.EXITING, CsUsdcRegistry.Registry.SLASHED};
+        for (int i = 0; i < other.length; i++) {
+            g.setStatus(g.byId(i), other[i], T0);
+        }
+        for (int i = 5; i < 64; i++) {
+            g.setStatus(g.byId(i), CsUsdcRegistry.Registry.REJECTED, T0 + i);
+            g.byId(i).rejectedAt = T0 + i;                                         // all fresh (less than 7 days)
+        }
+        g.flush(BRIDGE, statuses());
+        for (int round = 0; round < 59; round++) {
+            CsUsdcRegistry.Relayer v = g.victim(T0 + DAY);
+            Check.isTrue(v != null && v.status == CsUsdcRegistry.Registry.REJECTED, "victim is Rejected");
+            Check.eq((long) (5 + round), v.id);                                    // the oldest first
+            g.compact(v);
+        }
+        Check.eq(5, g.relayers.size());
+        Check.eq(null, g.victim(T0 + 365 * DAY));                                  // the five live ones are never victims
+        for (int i = 0; i < 5; i++) {
+            Check.eq(other[i], g.byId(i).status);
+        }
+        // a Rejected record whose status is not yet published (dirty) is never evicted
+        g.setStatus(g.byId(4), CsUsdcRegistry.Registry.REJECTED, T0);
+        Check.eq(null, g.victim(T0 + 365 * DAY));
+    }
+
+    /** updateStatus: the named record and at most 15 others per call (16 in all). */
+    static void testRefreshAllStopsAt16() {
+        CsUsdcRegistry.Registry g = active(40);
+        for (int i = 0; i < 40; i++) {
+            g.byId(i).reasons = CsUsdcRegistry.Registry.R_DIVERGENCE | 2;             // two reasons: Inactive at once
+        }
+        Check.eq(16, g.refreshAll(g.byId(39), T0));
+        int inactive = 0;
+        for (int i = 0; i < 40; i++) {
+            inactive += g.byId(i).status == CsUsdcRegistry.Registry.INACTIVE ? 1 : 0;
+        }
+        Check.eq(16, inactive);
+        Check.eq(CsUsdcRegistry.Registry.INACTIVE, g.byId(39).status);                // the named one first
+        Check.eq(16, g.refreshAll(g.byId(0), T0));                                    // the next call goes on
+        Check.eq(CsUsdcRegistry.Registry.INACTIVE, g.byId(0).status);
     }
 
     /** Compaction keeps the nonce floor and the last published status; a new application consumes the floor. */

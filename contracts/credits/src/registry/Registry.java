@@ -32,6 +32,8 @@
         long passedAt;
         /** The voteStart of the VoteOutcome received (once per (relayerId, voteStart)); 0 = none. */
         long outStart;
+        /** The last flag seq applied per allowed (source, reason) pair, see Registry.pair. */
+        final long[] fseq = new long[5];
         /** The latest csReturn change on the current key (setRelayerReturn): its nonce and walletSig; null = none. The Bind of the key keeps both its signatures. */
         long retNonce;
         byte[] retSig;
@@ -68,7 +70,7 @@
             CANCELLED = 7;
         static final String[] NAMES = {"Applied", "Active", "Inactive", "Exiting", "Exited", "Slashed", "Rejected",
             "Cancelled"};
-        static final int R_DIVERGENCE = 4;
+        static final int R_PARTICIPATION = 1, R_DIVERGENCE = 4;
         static final int MAX = 64;
         static final int MAX_APPLIED = 8;
         static final int MAX_KEYS = 16;
@@ -443,6 +445,82 @@
             return true;
         }
 
+        /**
+         * The index of a flag pair allowed by revision 9.6 (plan Decision 5): Token (source 1) reason 16, Mint (9) 8, Attest
+         * (5) 2, Tally (6) 1 and 4; -1 for any other pair.
+         */
+        static int pair(int source, int reason) {
+            return source == 1 && reason == 16 ? 0 : source == 9 && reason == 8 ? 1 : source == 5 && reason == 2 ? 2
+                    : source == 6 && reason == 1 ? 3 : source == 6 && reason == 4 ? 4 : -1;
+        }
+
+        /** The channel window (flags.token, attest, tally, mint) of a source. */
+        static int window(int source) {
+            return source == 1 ? 0 : source == 5 ? 1 : source == 6 ? 2 : 3;
+        }
+
+        /** A record a flag can be applied to: Active or Inactive. */
+        static boolean flaggable(Relayer r) {
+            return r.status == ACTIVE || r.status == INACTIVE;
+        }
+
+        /** Sets or clears a reason bit; divergentSince starts when the divergence bit turns on and clears with it. */
+        void setFlag(Relayer r, int reason, boolean on, long now) {
+            boolean was = (r.reasons & reason) != 0;
+            r.reasons = on ? r.reasons | reason : r.reasons & ~reason;
+            if (reason == R_DIVERGENCE && on != was) {
+                r.divergentSince = on ? now : 0L;
+            }
+            refresh(r, now);
+        }
+
+        /**
+         * The status rules (§5.8): Inactive while a reason is set, Active again once none is left; a participation-only
+         * reason on an Active relayer waits while fewer than max(3, T) would stay Active (never refused, never lost: the
+         * bit stays and updateStatus applies it later). True when the status changed.
+         */
+        boolean refresh(Relayer r, long now) {
+            if (!flaggable(r)) {
+                return false;
+            }
+            int want = r.reasons == 0 ? ACTIVE : INACTIVE;
+            Sets.SetRec s = sets.last();
+            if (want == INACTIVE && r.status == ACTIVE && r.reasons == R_PARTICIPATION
+                    && activeCount() - 1 < Math.max(3, Cert.threshold(s == null ? 0 : s.size()))) {
+                want = ACTIVE;
+            }
+            if (want == r.status) {
+                return false;
+            }
+            setStatus(r, want, now);
+            return true;
+        }
+
+        /** updateStatus: refreshes r, then up to MAX_REFRESH = 16 other records in id order; the number refreshed. */
+        int refreshAll(Relayer r, long now) {
+            int n = refresh(r, now) ? 1 : 0;
+            for (Relayer x : relayers.values()) {
+                if (x != r && n < 16 && refresh(x, now)) {
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        /** A Slashed certificate applies to the record of its node wallet that holds the key (never Applied): terminal. */
+        boolean slash(Relayer r, byte[] signer, long id, long now) {
+            boolean held = false;
+            for (int i = 0; i < r.keys(); i++) {
+                held |= Recs.cmp(r.binds, i * Relayer.BL, signer, 20) == 0;
+            }
+            if (!held || r.status != ACTIVE && r.status != INACTIVE && r.status != EXITING) {
+                return false;
+            }
+            r.slashId = id;
+            setStatus(r, SLASHED, now);
+            return true;
+        }
+
         // ---- publication and compaction ----------------------------------------------------------------
 
         private static String statusText(long seq, long id, byte[] node, int status, byte[] cs, long vs, long ve) {
@@ -498,16 +576,26 @@
             }
         }
 
-        /** The oldest Rejected record (rejectedAt, then id) kept for 7 days: a new application on a full table evicts it. */
+        /**
+         * The Rejected record a new application on a full table evicts: the oldest (rejectedAt, then id) of those kept for
+         * 7 days; with none, the oldest Rejected record already published (so a table full of fresh Rejected records never
+         * blocks an application; SPEC-AMEND T38). Never an Applied, Active, Inactive, Exiting or Slashed record.
+         */
         Relayer victim(long now) {
-            Relayer best = null;
+            Relayer aged = null;
+            Relayer any = null;
             for (Relayer r : relayers.values()) {
-                if (r.status == REJECTED && now >= r.rejectedAt + REJECT_KEEP_MS
-                        && (best == null || r.rejectedAt < best.rejectedAt)) {
-                    best = r;
+                if (r.status != REJECTED || r.dirty) {
+                    continue;
+                }
+                if (any == null || r.rejectedAt < any.rejectedAt) {
+                    any = r;
+                }
+                if (now >= r.rejectedAt + REJECT_KEEP_MS && (aged == null || r.rejectedAt < aged.rejectedAt)) {
+                    aged = r;
                 }
             }
-            return best;
+            return aged != null ? aged : any;
         }
 
         /**
@@ -545,7 +633,8 @@
                     .put("nodeApi", r.api).put("status", NAMES[r.status]).put("appliedAt", r.appliedAt)
                     .put("bindNonce", r.nonce).put("inactiveReasons", r.reasons).put("version", r.version)
                     .put("exitAt", r.exitAt).put("exitNonce", r.exitNonce).put("voteStart", r.voteStart)
-                    .put("voteEnd", r.voteEnd).put("inactiveSince", r.inactiveSince).put("keys", r.keys()).end();
+                    .put("voteEnd", r.voteEnd).put("inactiveSince", r.inactiveSince).put("keys", r.keys())
+                    .put("slashId", r.slashId).end();
         }
 
         /** getRelayers: the records by id, at most 100. */

@@ -4,7 +4,8 @@ ConditionsDay (`T` of the latest set) and VoteOutcome (a majority of the latest 
 
 Three relayers apply, qualify and become the founders (T and the majority are 2). A BootstrapConditions relayed twice is
 idempotent (spec §5.4: "idempotent"), so that row declares no replay check; its first-row-stays rule is a harness test.
-Task 26 adds RelayerFlag, Slashed and Decision.
+Task 26 adds RelayerFlag (a superseding channel: an older seq is counted and `received`), Slashed and Decision
+(admitVersion; an older seq of the same subject is `done`); all three at a majority of the latest set.
 """
 import pathlib
 import sys
@@ -81,6 +82,22 @@ def outcome(env):
     return r.outcome_cert(env.rs, env.xid, r.relayer(env.xid)["voteStart"])
 
 
+def flag(env, seq=5, on=True):
+    r = env.env("Registry")
+    return r.signer_of(env.rs).cert("RelayerFlag", [5, seq, env.rs[2].node, 2, on, r.clock.now])
+
+
+def slashed(env):
+    r = env.env("Registry")
+    return r.signer_of(env.rs).cert("Slashed", [1, env.rs[2].node, env.rs[2].signer(0), r.clock.now, cm.key("prover"), 0])
+
+
+def decision(env, pid=1, seq=5):
+    r = env.env("Registry")
+    return r.signer_of(env.rs).cert("Decision", [pid, 2, seq, certs.payload_hash("1.1.0"), certs.payload_hash(""), 0],
+                                    "1.1.0|")
+
+
 CORE = {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}
 
 ROWS = [
@@ -88,4 +105,7 @@ ROWS = [
     Row("Genesis", "Registry(awaiting)", genesis, CORE),
     Row("ConditionsDay", "Registry", day, CORE),
     Row("VoteOutcome", "Registry", outcome, CORE),
+    Row("RelayerFlag", "Registry", flag, CORE | {"superseded_seq"}, older=lambda e: flag(e, 4, False), superseding=True),
+    Row("Slashed", "Registry", slashed, CORE),
+    Row("Decision", "Registry", decision, CORE | {"superseded_seq"}, older=lambda e: decision(e, 2, 4)),
 ]

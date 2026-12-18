@@ -274,6 +274,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **86,184** | 26 | **88,125** (88,203 / 88,125) |
 | **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **81,226** | 32 | **83,307** |
 | **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
+| **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -706,7 +707,8 @@ forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerF
 
 Custody keeps the withdrawal records and the roots the vault's claims are checked against (§5.6.1, §5.6.2). Task 22 builds
 the genesis (SET0_HASH, no cap rules: Custody holds no vault view), the signer-set copy, `Burn`, the decisions and the
-getters; Task 23 adds the proof of a false signature, the signer history and the false-claim records. Modules
+getters; Task 23 the proof of a false signature, the signer history and the false-claim records (modules `custody/Proof`,
+`History`, `FalseClaims`). Modules
 `lib/Roots` (S6: leaves in id order, a bucket root when the bucket's last id is created, a fold root when its last bucket
 root exists; only the open bucket's leaves, the open fold's bucket roots and the fold roots are kept), `custody/Withdrawals`
 (packed records, kind 0: 69 B, kind 1: 121 B; the claim hash recomputed from them, never stored; `claimHash`, the vault's
@@ -729,12 +731,23 @@ test variant 4) is final for a deploy (`build.FINAL_CONSTS`: the vault's proof d
   `getWithdrawalsFrom(id, n)` (n at most 100), `getWithdrawalRoot(bucket)` (while its fold is open),
   `getWithdrawalFoldRoot(fold)`, `getNextWithdrawalId`, `claimHash(...)`, `getSignerSet`, `getGenesis`, `getSnapshot`,
   `getChannels`, `getTime`, `getCertDone` (Genesis, SignerSet, Burn, Decision).
-- **Size** (Task 22): 61,287 B pruned (stream 63,336 B); Task 23 adds `Proof`, `History` and `FalseClaims`.
-- **State** (`StateBudgetTest.testCustodyWorstCase`): 177,670 B with 511 records, 1,023 bucket roots, 256 fold roots, the
-  open bucket's leaves, 16 pending decisions, 256 subjects and a copy of 64 (target 250 KB; Task 23 adds the history and the
-  false claims).
-- Tests: `tests/unit.sh custody` (`WithdrawalsTest`, `StateBudgetTest`), `tests/unit.sh lib` (`RootsTest`),
-  `tests/harness/custody/` (`test_records.py`, `test_genesis.py`; the fold and its `limit` use a text patch of `ROOT_FOLD` and
+- **`proveFalseSignature(id, kind, to, amount, creditsTo, fallback, sigHex, merklePath)`** (open in every state once
+  linked; no certificate; returns the `falseId`): the Claim is hashed in the vault's domain; the recovered signer must be in
+  the history (`proof`) with no false claim yet (`done`); the caller is not that key's node wallet (`proof`); the claim must
+  be false (`proof` otherwise): `id` at least 64 beyond `nextWithdrawalId`, or a kept record with another hash at least
+  `proofDepth` old (empty path), or a compacted id whose path proves another leaf. Then the record, the key's mark and the
+  `falseClaims` source end.
+- **State packing** (Task 23 ruling: 250 KB is a target, not a limit): `History` entry = signer 20 B + node index 2 B +
+  falseId + 1 (2 B), node wallets once in a 32 B table, at most 2,048 keys; `FalseClaims` = a ring of 256 records of 82 B.
+  A SignerSet always applies (review L-6); a key that does not fit the history is not recorded, counted in
+  `getHistoryInfo` (`size|unrecorded`), and can never be proved (unreachable while Registry's bound of 2,048 keys holds).
+- Getters added: `getFalseClaim(falseId)`, `getFalseClaimOf(signer)`, `getSignerHistory(from, count)`, `getHistoryInfo`.
+- **Size** (Task 23): 70,178 B pruned (stream 72,337 B); Task 22 was 61,287 B (`Secp` recovery, `Proof`, `History`).
+- **State** (`StateBudgetTest.testCustodyWorstCase`): 313,652 B (asserted bound 320,000 B): history 135,919 B with the false
+  claims, records and roots 116 KB, decisions 49 KB (the last two synthetic, not reachable together).
+- Tests: `tests/unit.sh custody` (`WithdrawalsTest`, `ProofTest`, `HistoryTest`, `StateBudgetTest`), `tests/unit.sh lib`
+  (`RootsTest`), bounds builder `tests/bounds/custody.py`,
+  `tests/harness/custody/` (`test_records.py`, `test_genesis.py`, `test_proofs.py`, `test_state_matrix.py`; the fold and its `limit` use a text patch of `ROOT_FOLD` and
   `MAX_FOLDS` on the bucket-4 build), `matrix/rows_custody.py` (`Genesis`, `SignerSet`, `Burn`, `Decision(param)`).
 
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)

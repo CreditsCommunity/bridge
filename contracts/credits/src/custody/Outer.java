@@ -38,6 +38,8 @@ public class CsUsdcCustody extends SmartContract {
 
     final Core core = new Core();
     final Withdrawals withdrawals = new Withdrawals();
+    final History history = new History();
+    final FalseClaims falseClaims = new FalseClaims();
     final Decisions decisions = new Decisions();
     /** Received Decision proposal ids (counting only, Decision 18) and the last 16 applied below that window (getCertDone: late). */
     final SeqWin decisionWin = new SeqWin();
@@ -73,7 +75,7 @@ public class CsUsdcCustody extends SmartContract {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
-            snap.take(now, new long[] {withdrawals.next(), withdrawals.roots.folds(), linked() ? core.copy.nonce : -1}, ends);
+            snap.take(now, new long[] {withdrawals.next(), withdrawals.roots.folds(), falseClaims.next, linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
             decisions.runDue(now, false, new Target(), b);
@@ -144,6 +146,7 @@ public class CsUsdcCustody extends SmartContract {
             core.genesis = Genesis.check(EVM_CHAIN_ID, c, payload, sigs, REGISTRY_KEY, SET0_HASH);
             core.copy = new Copy();
             core.copy.genesis(c.members, now);
+            history.add(core.copy.members());
             core.state = Core.ST_NORMAL;
             return "applied";
         }
@@ -153,6 +156,7 @@ public class CsUsdcCustody extends SmartContract {
         if (c.type == Cert.C_SIGNER_SET) {
             String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c,
                     payload, sigs, now);
+            history.add(core.copy.members());
             ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
             return r;
         }
@@ -178,6 +182,41 @@ public class CsUsdcCustody extends SmartContract {
             late[lateAt++ & 15] = c.u64(0) + 1;
         }
         return r;
+    }
+
+    // ---- proveFalseSignature -------------------------------------------------------------------
+
+    /**
+     * proveFalseSignature(id, kind, to, amount, creditsTo, fallback, sigHex, merklePath) (A; spec §5.6.4), open in every
+     * state once linked (C1), with no certificate. The Claim is hashed in the vault's domain (kind 0 or 1: `proof` /
+     * `address` / `amount` from claimHash); the signer recovered from sigHex must be a key of the signer history (`proof`)
+     * with no false claim yet (`done`); the caller is not that key's node wallet (`proof`); the claim must be false
+     * (Proof.isFalse, else `proof`). Then, at once: the false claim record (the last 256 kept), the key's mark, the
+     * `falseClaims` source end (hashStruct(FalseClaim)). Returns the falseId.
+     */
+    public long proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback,
+            String sigHex, String merklePath) {
+        long now = begin(CustodyGate.M_PROVE);
+        byte[] h = Withdrawals.claimHash(id, kind, to, amount, creditsTo, fallback);
+        String signer = Proof.signer(Enc.digest(Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), h), sigHex);
+        int i = history.find(Enc.bytes(signer, 20, "proof"));
+        if (i < 0) {
+            throw Err.err("proof", "signer");
+        }
+        if (history.claim(i) >= 0) {
+            throw Err.err("done", "false claim");
+        }
+        byte[] prover = Enc.key(initiator);
+        if (Arrays.equals(prover, history.node(i))) {
+            throw Err.err("proof", "prover");
+        }
+        if (!Proof.isFalse(id, h, withdrawals, now, Proof.depthMs(creditsConfirmations), merklePath)) {
+            throw Err.err("proof", "not false");
+        }
+        long f = falseClaims.add(i, id, h, prover, now);
+        history.mark(i, f);
+        ends[FALSE_CLAIMS].add(Long.toString(f), Cert.hashStruct(Cert.parse("FalseClaim", falseClaims.text(f, history), "", bridge())));
+        return f;
     }
 
     // ---- getters -------------------------------------------------------------------------------
@@ -230,6 +269,32 @@ public class CsUsdcCustody extends SmartContract {
     @Getter
     public String claimHash(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback) {
         return Enc.of(Withdrawals.claimHash(id, kind, to, amount, creditsTo, fallback));
+    }
+
+    /** The FalseClaim fields in catalogue order, falseId|signer|withdrawalId|claimHash|prover|provedAt; "" when evicted (only the last 256 are kept) or not made. */
+    @Getter
+    public String getFalseClaim(long falseId) {
+        return falseClaims.text(falseId, history);
+    }
+
+    /** The falseId of the false claim recorded for signer (0x + 40 hex), "" when none (or the signer is not in the history). */
+    @Getter
+    public String getFalseClaimOf(String signer) {
+        byte[] s = signer.matches("0x[0-9a-f]{40}") ? Enc.bytes(signer, 20, "address") : null;
+        int i = s == null ? -1 : history.find(s);
+        return i < 0 || history.claim(i) < 0 ? "" : Long.toString(history.claim(i));
+    }
+
+    /** signer|nodeWallet|marked lines of the history from index `from`, at most min(count, 100). */
+    @Getter
+    public String getSignerHistory(int from, int count) {
+        return history.text(from, count);
+    }
+
+    /** size|unrecorded: the keys held (at most 2,048) and the keys of applied sets that did not fit (0 unless Registry's bound was exceeded). */
+    @Getter
+    public String getHistoryInfo() {
+        return history.size() + "|" + history.unrecorded;
     }
 
     @Getter

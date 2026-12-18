@@ -39,6 +39,8 @@ public class CsUsdcCustody extends SmartContract {
 
     final Core core = new Core();
     final Withdrawals withdrawals = new Withdrawals();
+    final History history = new History();
+    final FalseClaims falseClaims = new FalseClaims();
     final Decisions decisions = new Decisions();
     /** Received Decision proposal ids (counting only, Decision 18) and the last 16 applied below that window (getCertDone: late). */
     final SeqWin decisionWin = new SeqWin();
@@ -74,7 +76,7 @@ public class CsUsdcCustody extends SmartContract {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
-            snap.take(now, new long[] {withdrawals.next(), withdrawals.roots.folds(), linked() ? core.copy.nonce : -1}, ends);
+            snap.take(now, new long[] {withdrawals.next(), withdrawals.roots.folds(), falseClaims.next, linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
             decisions.runDue(now, false, new Target(), b);
@@ -145,6 +147,7 @@ public class CsUsdcCustody extends SmartContract {
             core.genesis = Genesis.check(EVM_CHAIN_ID, c, payload, sigs, REGISTRY_KEY, SET0_HASH);
             core.copy = new Copy();
             core.copy.genesis(c.members, now);
+            history.add(core.copy.members());
             core.state = Core.ST_NORMAL;
             return "applied";
         }
@@ -154,6 +157,7 @@ public class CsUsdcCustody extends SmartContract {
         if (c.type == Cert.C_SIGNER_SET) {
             String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c,
                     payload, sigs, now);
+            history.add(core.copy.members());
             ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
             return r;
         }
@@ -179,6 +183,41 @@ public class CsUsdcCustody extends SmartContract {
             late[lateAt++ & 15] = c.u64(0) + 1;
         }
         return r;
+    }
+
+    // ---- proveFalseSignature -------------------------------------------------------------------
+
+    /**
+     * proveFalseSignature(id, kind, to, amount, creditsTo, fallback, sigHex, merklePath) (A; spec §5.6.4), open in every
+     * state once linked (C1), with no certificate. The Claim is hashed in the vault's domain (kind 0 or 1: `proof` /
+     * `address` / `amount` from claimHash); the signer recovered from sigHex must be a key of the signer history (`proof`)
+     * with no false claim yet (`done`); the caller is not that key's node wallet (`proof`); the claim must be false
+     * (Proof.isFalse, else `proof`). Then, at once: the false claim record (the last 256 kept), the key's mark, the
+     * `falseClaims` source end (hashStruct(FalseClaim)). Returns the falseId.
+     */
+    public long proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback,
+            String sigHex, String merklePath) {
+        long now = begin(CustodyGate.M_PROVE);
+        byte[] h = Withdrawals.claimHash(id, kind, to, amount, creditsTo, fallback);
+        String signer = Proof.signer(Enc.digest(Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), h), sigHex);
+        int i = history.find(Enc.bytes(signer, 20, "proof"));
+        if (i < 0) {
+            throw Err.err("proof", "signer");
+        }
+        if (history.claim(i) >= 0) {
+            throw Err.err("done", "false claim");
+        }
+        byte[] prover = Enc.key(initiator);
+        if (Arrays.equals(prover, history.node(i))) {
+            throw Err.err("proof", "prover");
+        }
+        if (!Proof.isFalse(id, h, withdrawals, now, Proof.depthMs(creditsConfirmations), merklePath)) {
+            throw Err.err("proof", "not false");
+        }
+        long f = falseClaims.add(i, id, h, prover, now);
+        history.mark(i, f);
+        ends[FALSE_CLAIMS].add(Long.toString(f), Cert.hashStruct(Cert.parse("FalseClaim", falseClaims.text(f, history), "", bridge())));
+        return f;
     }
 
     // ---- getters -------------------------------------------------------------------------------
@@ -231,6 +270,32 @@ public class CsUsdcCustody extends SmartContract {
     @Getter
     public String claimHash(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback) {
         return Enc.of(Withdrawals.claimHash(id, kind, to, amount, creditsTo, fallback));
+    }
+
+    /** The FalseClaim fields in catalogue order, falseId|signer|withdrawalId|claimHash|prover|provedAt; "" when evicted (only the last 256 are kept) or not made. */
+    @Getter
+    public String getFalseClaim(long falseId) {
+        return falseClaims.text(falseId, history);
+    }
+
+    /** The falseId of the false claim recorded for signer (0x + 40 hex), "" when none (or the signer is not in the history). */
+    @Getter
+    public String getFalseClaimOf(String signer) {
+        byte[] s = signer.matches("0x[0-9a-f]{40}") ? Enc.bytes(signer, 20, "address") : null;
+        int i = s == null ? -1 : history.find(s);
+        return i < 0 || history.claim(i) < 0 ? "" : Long.toString(history.claim(i));
+    }
+
+    /** signer|nodeWallet|marked lines of the history from index `from`, at most min(count, 100). */
+    @Getter
+    public String getSignerHistory(int from, int count) {
+        return history.text(from, count);
+    }
+
+    /** size|unrecorded: the keys held (at most 2,048) and the keys of applied sets that did not fit (0 unless Registry's bound was exceeded). */
+    @Getter
+    public String getHistoryInfo() {
+        return history.size() + "|" + history.unrecorded;
     }
 
     @Getter
@@ -469,6 +534,15 @@ public class CsUsdcCustody extends SmartContract {
                 }
             }
             return true;
+        }
+
+        /** The 32-byte key of a canonical Credits address (the base58 of the key is s): the storage key (D24). */
+        static byte[] key(String s) {
+            byte[] k = keyOrNull(s);
+            if (k == null) {
+                throw Err.err("address", "not a canonical Credits address");
+            }
+            return k;
         }
 
         /** key(s), or null when s is not a canonical Credits address (getters answer zero). */
@@ -871,6 +945,27 @@ public class CsUsdcCustody extends SmartContract {
             }
             return level[0];
         }
+
+        /**
+         * True when leaf at index, hashed up with the siblings (bottom first), gives root. Full trees
+         * only: every level must have a sibling, so a leaf that root promoted unchanged (an odd last
+         * node) has no path here and never verifies.
+         */
+        static boolean verify(byte[] leaf, int index, byte[][] siblings, byte[] root) {
+            if (leaf == null || leaf.length != 32 || root == null || root.length != 32 || siblings == null
+                    || siblings.length > 30 || index < 0 || index >= (1 << siblings.length)) {
+                return false;
+            }
+            byte[] node = leaf;
+            for (int d = 0; d < siblings.length; d++) {
+                byte[] s = siblings[d];
+                if (s == null || s.length != 32) {
+                    return false;
+                }
+                node = ((index >> d) & 1) == 0 ? Enc.hash(node, s) : Enc.hash(s, node);
+            }
+            return Arrays.equals(node, root);
+        }
     }
 
 //! module: Roots
@@ -964,6 +1059,32 @@ public class CsUsdcCustody extends SmartContract {
         /** The root of fold f, else null. */
         byte[] fold(long f) {
             return f < 0 || f >= folds() ? null : java.util.Arrays.copyOfRange(folds, 32 * (int) f, 32 * (int) f + 32);
+        }
+
+        /**
+         * The leaf of id (in a complete bucket, `proof` otherwise) that path proves: 0x + hex of
+         * leaf(32) ‖ the siblings, bottom first, exactly as many as the bucket's case needs; anything that
+         * does not verify throws `proof`.
+         */
+        byte[] proven(long id, String path) {
+            long b = id / bucket;
+            if (id < 0 || b >= buckets()) {
+                throw Err.err("proof", "not in a root");
+            }
+            boolean folded = b < (long) folds() * fold;
+            int depth = Integer.numberOfTrailingZeros(bucket) + (folded ? Integer.numberOfTrailingZeros(fold) : 0);
+            byte[] p = Enc.bytes(path, 32 * (1 + depth), "proof");
+            byte[][] sib = new byte[depth][];
+            for (int d = 0; d < depth; d++) {
+                sib[d] = java.util.Arrays.copyOfRange(p, 32 * (1 + d), 32 * (2 + d));
+            }
+            byte[] leaf = java.util.Arrays.copyOf(p, 32);
+            byte[] t = folded ? fold(b / fold) : root(b);
+            long index = folded ? id % ((long) bucket * fold) : id % bucket;
+            if (!Merkle.verify(leaf, (int) index, sib, t)) {
+                throw Err.err("proof", "path");
+            }
+            return leaf;
         }
     }
 
@@ -2121,6 +2242,214 @@ public class CsUsdcCustody extends SmartContract {
                 b.append(k == 0 ? "" : "\n").append(text(i));
             }
             return b.toString();
+        }
+    }
+
+//! module: History
+//! requires: Cert Enc Err
+    /**
+     * Custody's signer history (spec §5.6.1; plan Task 23): every key that was a member of the copy since set 0, with its
+     * node wallet and, once a false claim was recorded for it, that claim's id (the keys `proveFalseSignature` accepts,
+     * one false claim each). At most MAX = 2,048 keys (Registry registers at most 2,048 keys in the bridge's life, M1).
+     * Packed: an entry is signer(20) ‖ node index(2) ‖ falseId + 1 (2, 0 = no claim; a falseId is below 2,048 because each
+     * key has one); the node wallets are kept once in a table of 32-byte entries and referenced by index. A key already
+     * held keeps its first node wallet. Review L-6: a SignerSet is always applied, whatever the history holds; a key that
+     * does not fit is not recorded, counted in `unrecorded` and shown by getHistoryInfo, and such a key can never be
+     * proved (reachable only if Registry's bound were exceeded).
+     */
+    static final class History implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int MAX = 2048;
+        static final int ENT = 24;
+        static final int MAX_LIST = 100;
+        byte[] ent = new byte[0];
+        byte[] nodes = new byte[0];
+        long unrecorded;
+
+        int size() {
+            return ent.length / ENT;
+        }
+
+        /** The index of signer (20 bytes), or -1. */
+        int find(byte[] s20) {
+            for (int i = 0; i < ent.length; i += ENT) {
+                int k = 0;
+                while (k < 20 && ent[i + k] == s20[k]) {
+                    k++;
+                }
+                if (k == 20) {
+                    return i / ENT;
+                }
+            }
+            return -1;
+        }
+
+        private int node(byte[] n32) {
+            for (int i = 0; i < nodes.length; i += 32) {
+                int k = 0;
+                while (k < 32 && nodes[i + k] == n32[k]) {
+                    k++;
+                }
+                if (k == 32) {
+                    return i / 32;
+                }
+            }
+            nodes = java.util.Arrays.copyOf(nodes, nodes.length + 32);
+            System.arraycopy(n32, 0, nodes, nodes.length - 32, 32);
+            return nodes.length / 32 - 1;
+        }
+
+        /** Records the keys of m that are not held yet, up to MAX; the rest are counted in `unrecorded`. */
+        void add(Members m) {
+            for (int i = 0; i < m.signers.length; i++) {
+                byte[] s = Enc.bytes(m.signers[i], 20, "address");
+                if (find(s) >= 0) {
+                    continue;
+                }
+                if (size() >= MAX) {
+                    unrecorded++;
+                    continue;
+                }
+                int n = node(m.nodes[i]);
+                byte[] e = java.util.Arrays.copyOf(ent, ent.length + ENT);
+                System.arraycopy(s, 0, e, ent.length, 20);
+                e[ent.length + 20] = (byte) (n >> 8);
+                e[ent.length + 21] = (byte) n;
+                ent = e;
+            }
+        }
+
+        byte[] signer(int i) {
+            return java.util.Arrays.copyOfRange(ent, i * ENT, i * ENT + 20);
+        }
+
+        byte[] node(int i) {
+            int n = (ent[i * ENT + 20] & 0xff) << 8 | ent[i * ENT + 21] & 0xff;
+            return java.util.Arrays.copyOfRange(nodes, n * 32, n * 32 + 32);
+        }
+
+        /** The falseId recorded for entry i, or -1. */
+        long claim(int i) {
+            return ((ent[i * ENT + 22] & 0xff) << 8 | ent[i * ENT + 23] & 0xff) - 1L;
+        }
+
+        void mark(int i, long falseId) {
+            ent[i * ENT + 22] = (byte) ((falseId + 1) >> 8);
+            ent[i * ENT + 23] = (byte) (falseId + 1);
+        }
+
+        /** getSignerHistory: up to min(count, 100) lines signer|nodeWallet|marked from index from. */
+        String text(int from, int count) {
+            StringBuilder b = new StringBuilder();
+            int k = 0;
+            for (int i = Math.max(from, 0); i < size() && k < Math.min(count, MAX_LIST); i++, k++) {
+                b.append(k == 0 ? "" : "\n").append(Enc.of(signer(i))).append('|').append(Enc.encode(node(i))).append('|')
+                        .append(claim(i) >= 0 ? 1 : 0);
+            }
+            return b.toString();
+        }
+    }
+
+//! module: FalseClaims
+//! requires: Enc Recs
+    /**
+     * Custody's false-claim records (spec §5.6.1, §5.6.4; plan Task 23): the last KEPT = 256 in full, then the counter.
+     * Each is packed as history index(2) ‖ withdrawalId(8) ‖ claimHash(32) ‖ prover(32) ‖ provedAt(8) in a ring of 256
+     * slots; the signer comes from the history entry, the falseId is the slot's number. falseIds are 0, 1, 2, ... and each
+     * key has one, so there are at most 2,048.
+     */
+    static final class FalseClaims implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int KEPT = 256;
+        static final int REC = 82;
+        long next;
+        byte[] ring = new byte[0];
+
+        /** Records a claim and returns its falseId. */
+        long add(int hist, long withdrawalId, byte[] claimHash, byte[] prover, long now) {
+            byte[] p = new byte[REC];
+            p[0] = (byte) (hist >> 8);
+            p[1] = (byte) hist;
+            Recs.putLong(p, 2, withdrawalId);
+            System.arraycopy(claimHash, 0, p, 10, 32);
+            System.arraycopy(prover, 0, p, 42, 32);
+            Recs.putLong(p, 74, now);
+            int slot = (int) (next % KEPT);
+            if (ring.length < (slot + 1) * REC) {
+                ring = java.util.Arrays.copyOf(ring, (slot + 1) * REC);
+            }
+            System.arraycopy(p, 0, ring, slot * REC, REC);
+            return next++;
+        }
+
+        /** The packed record of falseId, or null when evicted or not yet made. */
+        byte[] get(long id) {
+            if (id < 0 || id >= next || id < next - KEPT) {
+                return null;
+            }
+            int s = (int) (id % KEPT) * REC;
+            return java.util.Arrays.copyOfRange(ring, s, s + REC);
+        }
+
+        /** getFalseClaim: the FalseClaim fields in catalogue order, falseId|signer|withdrawalId|claimHash|prover|provedAt. */
+        String text(long id, History h) {
+            byte[] p = get(id);
+            if (p == null) {
+                return "";
+            }
+            int i = (p[0] & 0xff) << 8 | p[1] & 0xff;
+            return id + "|" + Enc.of(h.signer(i)) + "|" + Recs.getLong(p, 2) + "|"
+                    + Enc.of(java.util.Arrays.copyOfRange(p, 10, 42)) + "|"
+                    + Enc.of(java.util.Arrays.copyOfRange(p, 42, 74)) + "|" + Recs.getLong(p, 74);
+        }
+    }
+
+//! module: Proof
+//! requires: Enc Err Secp Withdrawals
+    /**
+     * The pure rules of proveFalseSignature (spec §5.6.4; revision 8 §8.8 with the D24 folds). A signature over Claim
+     * data is false when: id ≥ nextWithdrawalId + 64 (unsigned, the vault's uint64); or the record is kept
+     * (merklePath "", `proof` otherwise), its hash differs and it is at least proofDepth old; or the record is no longer
+     * kept and the merklePath proves a different leaf. Inside the margin an id is not provable.
+     */
+    static final class Proof {
+        static final long MARGIN = 64L;
+        static final long BLOCK_MS = 2000L;
+
+        private Proof() {
+        }
+
+        /** proofDepth as time: max(100, 10 x creditsConfirmations) blocks of 2,000 ms (200 s at 10). */
+        static long depthMs(long creditsConfirmations) {
+            return Math.max(100L, 10L * creditsConfirmations) * BLOCK_MS;
+        }
+
+        /** The signer (0x + 40 hex) of digest; a malformed, invalid or high-s signature, or v not 27/28: `proof`. */
+        static String signer(byte[] digest, String sigHex) {
+            String s = Secp.recoverAddress(digest, Enc.bytes(sigHex, 65, "proof"));
+            if (s == null || s.isEmpty()) {
+                throw Err.err("proof", "signature");
+            }
+            return s;
+        }
+
+        /** Whether the signed hash of id is false (class comment); merklePath only for an id in a root. */
+        static boolean isFalse(long id, byte[] signed, Withdrawals w, long now, long depthMs, String merklePath) {
+            long next = w.next();
+            if (Long.compareUnsigned(id, next + MARGIN) >= 0) {
+                return true;
+            }
+            if (id >= next) {
+                return false;
+            }
+            byte[] p = w.rec(id);
+            if (p != null) {
+                if (merklePath != null && !merklePath.isEmpty()) {
+                    throw Err.err("proof", "kept");
+                }
+                return !java.util.Arrays.equals(Withdrawals.leaf(id, p), signed) && now - Withdrawals.time(p) >= depthMs;
+            }
+            return !java.util.Arrays.equals(w.roots.proven(id, merklePath), signed);
         }
     }
 

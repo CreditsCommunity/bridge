@@ -83,3 +83,56 @@ def setup(deploy, clock, n=3, patch=None, **extra):
     signer = certs.TestSigner(keys, chain_id=137, bridge=REG, vault=VAULT)
     assert c.relay(cm.key("c-relayer"), genesis_cert(signer, ms, h)) == "applied"
     return C(c, signer, ms, consts)
+
+
+# ---- proofs (Task 23) -------------------------------------------------------------------------------
+import eip712  # noqa: E402
+from decimal import Decimal  # noqa: E402
+from eth_utils import keccak  # noqa: E402
+
+
+def claim_sig(key, wid, kind, to, units, credits_to=bytes(32), fallback=ZERO20):
+    """The vault-domain signature (0x + 130 hex) of key over Claim(wid, kind, to, units, creditsTo, fallback)."""
+    msg = eip712.claim_message(wid, kind, to, units, credits_to, fallback)
+    d = eip712.digest("Claim", msg, eip712.vault_domain(137, VAULT))
+    return "0x" + bytes(key.unsafe_sign_hash(d).signature).hex()
+
+
+def claim_leaf(wid, kind, to, units, credits_to=bytes(32), fallback=ZERO20):
+    return eip712.claim_struct(wid, kind, to, units, credits_to, fallback)
+
+
+def merkle_path(leaves, index):
+    """The siblings of leaves[index] in a full tree, bottom first (bytes)."""
+    out, level, i = [], list(leaves), index
+    while len(level) > 1:
+        out.append(level[i ^ 1])
+        level = [keccak(level[k] + level[k + 1]) for k in range(0, len(level), 2)]
+        i >>= 1
+    return out
+
+
+def path_hex(leaf, siblings):
+    return "0x" + (leaf + b"".join(siblings)).hex()
+
+
+def prove_args(wid, kind, to, units, sig, path="", credits_to=bytes(32), fallback=ZERO20):
+    """The arguments of proveFalseSignature."""
+    ct = cm.b58(credits_to) if kind == 1 else ""
+    fb = fallback if kind == 1 else ""
+    return (cm.L(wid), cm.I(kind), cm.S(to), cm.D(dec(units)), cm.S(ct), cm.S(fb), cm.S(sig), cm.S(path))
+
+
+def dec(units):
+    return f"{Decimal(units) / 10 ** 6:.6f}"
+
+
+def prove(c, who, key, wid, units, path="", kind=0, to=EVM, **kw):
+    """A call of who proving key's signature over Claim(wid, ...units...); returns the falseId."""
+    sig = claim_sig(key, wid, kind, to, units, **kw)
+    return c.c.ok(who, "proveFalseSignature", *prove_args(wid, kind, to, units, sig, path, **kw))
+
+
+def prove_refused(c, who, key, wid, units, prefix, path="", kind=0, to=EVM, **kw):
+    sig = claim_sig(key, wid, kind, to, units, **kw)
+    return c.c.fails(who, "proveFalseSignature", *prove_args(wid, kind, to, units, sig, path, **kw), prefix=prefix)

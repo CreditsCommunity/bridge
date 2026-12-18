@@ -1967,14 +1967,15 @@ public class CsUsdcRegistry extends SmartContract {
         }
 
         /**
-         * The first Applied record past its lifetime, or null: 30 days after applying in Bootstrap (SPEC-AMEND T38), in
-         * Normal voteEnd + 90 days (the spec's own bound for a vote with no VoteOutcome: `activate` rejects then). A record
-         * with a recorded outcome (passedAt) never lapses here: `activate` retries or rejects it itself.
+         * The first Applied record past its lifetime, or null (spec §5.8 `activate`): with a recorded outcome, passedAt + 90
+         * days; in Normal with none, voteEnd + 90 days; in Bootstrap 30 days after applying (SPEC-AMEND T38). A failed
+         * outcome rejects at once (Task 25).
          */
         Relayer dueLapse(long now) {
             for (Relayer r : relayers.values()) {
-                if (r.status == APPLIED && r.passedAt == 0
-                        && now >= (r.voteEnd != 0 ? r.voteEnd + OUTCOME_GRACE_MS : r.appliedAt + BOOT_LIFE_MS)) {
+                if (r.status == APPLIED
+                        && now >= (r.passedAt != 0 ? r.passedAt + OUTCOME_GRACE_MS
+                            : r.voteEnd != 0 ? r.voteEnd + OUTCOME_GRACE_MS : r.appliedAt + BOOT_LIFE_MS)) {
                     return r;
                 }
             }

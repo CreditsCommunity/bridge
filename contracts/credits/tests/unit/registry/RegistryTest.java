@@ -343,7 +343,8 @@ final class RegistryTest {
         Check.eq(null, g.dueLapse(T0 + 104 * DAY - 1));
         Check.eq(v.id, g.dueLapse(T0 + 104 * DAY).id);
         v.passedAt = T0 + 20 * DAY;                                                // the outcome arrived after voteEnd
-        Check.eq(null, g.dueLapse(T0 + 400 * DAY));
+        Check.eq(null, g.dueLapse(T0 + 110 * DAY - 1));                            // passedAt + 90 days
+        Check.eq(v.id, g.dueLapse(T0 + 110 * DAY).id);                             // passed, never activated: the slot frees
         Check.eq(CsUsdcRegistry.Registry.APPLIED, v.status);
     }
 

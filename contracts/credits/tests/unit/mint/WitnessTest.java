@@ -119,13 +119,14 @@ final class WitnessTest {
         for (int i = 0; i < CsUsdcMint.Witness.MAX_ORPHANS; i++) {
             Check.isTrue(w.mark(CsUsdcMint.Enc.encode(Keys.key(3, i)), T0 + i));
         }
-        Check.isTrue(w.mark("newcomer-a", T0 + 500));                           // evicts the oldest mark
+        Check.isTrue(!w.mark("newcomer-a", T0 + 500));                          // every mark is live: nothing evicted
+        Check.isTrue(w.mark("newcomer-a", T0 + 8L * 86_400_000L));              // marks expired: evicts the oldest
         Check.eq(CsUsdcMint.Witness.MAX_ORPHANS, w.orphans.size());
         Check.isTrue(!w.orphans.containsKey(CsUsdcMint.Enc.encode(Keys.key(3, 0))));
         for (CsUsdcMint.Witness.Orphan o : w.orphans.values()) {
             o.on = true;
         }
-        Check.isTrue(!w.mark("newcomer-b", T0 + 501));                          // all flags raised: not recorded, no throw
+        Check.isTrue(!w.mark("newcomer-b", T0 + 8L * 86_400_000L + 1));                          // all flags raised: not recorded, no throw
         Check.eq(CsUsdcMint.Witness.MAX_ORPHANS, w.orphans.size());
     }
 
@@ -265,5 +266,25 @@ final class WitnessTest {
         Check.eq(0, w.open.get(0L).done.size());
         r = w.report(mints, 0, O1, 0b01011, m, 3, T0, 0, 1);                     // T members of set 1 in all: conflict
         Check.eq(1L, r[2]);
+    }
+
+    /** A full table: an entry with a wanted flag (more than 3 live marks, `on` false) is never evicted, nor live evidence. */
+    static void testEvictionKeepsPendingFlagAndLiveEvidence() {
+        CsUsdcMint.Witness w = new CsUsdcMint.Witness();
+        for (int i = 0; i < CsUsdcMint.Witness.MAX_ORPHANS; i++) {
+            Check.isTrue(w.mark(CsUsdcMint.Enc.encode(Keys.key(3, i)), T0 + i));
+        }
+        String pending = CsUsdcMint.Enc.encode(Keys.key(3, 0));                  // the oldest: four live marks, flag not raised
+        for (int i = 1; i < 4; i++) {
+            Check.isTrue(w.mark(pending, T0 + 10 + i));
+        }
+        Check.isTrue(!w.orphans.get(pending).on && w.orphans.get(pending).live(T0 + 20) > 3);
+        Check.isTrue(!w.mark("newcomer", T0 + 20));                              // every entry has live marks: not recorded
+        Check.isTrue(w.orphans.containsKey(pending));
+        Check.eq(CsUsdcMint.Witness.MAX_ORPHANS, w.orphans.size());
+        long late = T0 + 8L * 86_400_000L;                                       // all marks are old: an empty entry goes
+        Check.isTrue(w.mark("newcomer", late));
+        Check.isTrue(w.orphans.containsKey("newcomer"));
+        Check.eq(CsUsdcMint.Witness.MAX_ORPHANS, w.orphans.size());
     }
 }

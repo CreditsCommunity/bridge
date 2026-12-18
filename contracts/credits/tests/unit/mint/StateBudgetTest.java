@@ -2,7 +2,7 @@
  * Mint's whole state at its bounds (plan Task 20, S16; spec §5.5b, §5.11, target 250 KB): a copy of 64 members and a
  * full genesis, the mint window with 256 records (each with a second hash, its mask and its orphan marks), the last
  * 1,024 orders, the vault view, the parameters, six channel ends and two snapshots; Task 21: 128 orphan entries of 4
- * marks, 4 open epochs of 64 wallets, 4 closed participation payloads, 128 flags, 16 pending decisions with 256
+ * marks, 2 open epochs of 64 wallets, 4 closed participation payloads, 128 flags, 16 pending decisions with 256
  * subjects, the decisions window and late ring, the open conflict.
  */
 final class StateBudgetTest {
@@ -106,7 +106,7 @@ final class StateBudgetTest {
             }
             w.open.put(Long.MAX_VALUE - e, p);
         }
-        String payload = "x".repeat(64 * 60);
+        String payload = "x".repeat(64 * 61 - 1);                              // 64 x (44 + 2 x 7 digits + 3 separators) - 1
         for (int e = 0; e < CsUsdcMint.Witness.KEPT; e++) {
             w.closed.put(Long.MAX_VALUE - e, "9223372036854775807|9|0x" + "ab".repeat(32) + "|" + payload);
         }
@@ -153,7 +153,20 @@ final class StateBudgetTest {
         Check.eq(CsUsdcMint.Decisions.MAX_PENDING, x.decisions.pending.size());
         Check.eq(CsUsdcMint.Decisions.MAX_SUBJECTS, x.decisions.seqs.last.size());
         Check.eq(128, CsUsdcMint.Flags.MAX);
-        Check.isTrue(64 * 60 - 1 + 0 < 4096, "the participation payload bound is below the certificate's 4,096 B");
+        {   // the real longest payload: 64 wallets (44-character base58 names), counts of 7 digits, through close()
+            CsUsdcMint.Witness real = new CsUsdcMint.Witness();
+            real.mint(0);
+            real.open.get(0L).expected = CsUsdcMint.Witness.COUNT_CAP;
+            CsUsdcMint.Members m = CsUsdcMint.Members.parse(members(64));
+            for (byte[] n : m.nodes) {
+                real.open.get(0L).done.put(CsUsdcMint.Enc.encode(n), CsUsdcMint.Witness.COUNT_CAP);
+            }
+            real.close(Long.MAX_VALUE / 2, 0, m, new CsUsdcMint.Chan("participation.mint"), Keys.key(1, 0),
+                    new CsUsdcMint.Budget(50));
+            String text = real.closed.get(0L);
+            int len = text.split("\\|", 4)[3].length();
+            Check.isTrue(len <= 64 * 61 - 1 && len < 4096, "the participation payload is at most 64 x 61 - 1 characters");
+        }
         BudgetSupport.part("core (genesis, copy of 64)", x.core);
         BudgetSupport.part("mint window and 256 records", x.mints);
         BudgetSupport.part("orders (1,024)", x.orders);

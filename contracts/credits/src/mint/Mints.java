@@ -3,7 +3,7 @@
     /**
      * The mint records (spec §5.5b `mints`, `mismatch`, `blocked`): the watermark and window of 256 over depositId (Done:
      * mintedBelow, and mintedAbove as the highest minted id + 1), the last 256 records (the hashStruct(Mint) that
-     * reached T, the mask of the members who signed it, the mint time, and up to 4 other hashes with their masks and the union mask of the members who reported another hash and the
+     * reached T, the mask of the members who signed it, the mint time, and up to 2 other hashes with their masks, the union mask of the members who reported another hash and the
      * orphan marks already given, which the witness of Task 21 fills), and the block with the first deposit limit.
      */
     static final class Mints implements java.io.Serializable {

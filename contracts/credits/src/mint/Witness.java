@@ -15,8 +15,8 @@
      * Orphan rule: more than 3 marks in 7 days for a node wallet sets its flag, 3 or fewer clear it. The flag is level
      * triggered: the lazy step compares each entry's wanted state with its flag and changes it when the flag table has
      * room, so a change that waits for room is never lost and never refuses a call. Bounds: 128 orphan entries (a new
-     * wallet on a full table evicts an entry whose flag is off, the one with the oldest mark; with none, its mark is
-     * not recorded), 4 marks per entry, 2 open epochs (an epoch closes at the first call 10 minutes after its end, so only the current and the previous one can be open; a mint in a third is not counted), 64 wallets and counts of at
+     * wallet on a full table evicts an entry with no flag and no live mark, the one with the oldest mark; with none, its
+     * mark is not recorded and a later report of the id retries), 4 marks per entry, 2 open epochs (an epoch closes at the first call 10 minutes after its end, so only the current and the previous one can be open; a mint in a third is not counted), 64 wallets and counts of at
      * most 9,999,999 per epoch (so a payload stays below 4,096 B), 4 closed epochs kept.
      *
      * Participation: per epoch (7 days from t0) the mints made and each member's mint signatures within 10 minutes
@@ -66,7 +66,9 @@
         /** Closed epoch -> its getParticipation text. */
         final java.util.TreeMap<Long, String> closed = new java.util.TreeMap<>();
 
-        /** One orphan mark at now; false (nothing recorded) when the table is full of raised flags. */
+        /** One orphan mark at now; false (nothing recorded, the caller's bit stays unset so the next report retries) when the table
+         * is full and no entry is both unflagged and without a live mark: only such an entry is evicted, never a flag
+         * waiting for room nor live evidence. */
         boolean mark(String node, long now) {
             Orphan o = orphans.get(node);
             if (o == null) {
@@ -76,7 +78,7 @@
                     for (java.util.Map.Entry<String, Orphan> e : orphans.entrySet()) {
                         Orphan x = e.getValue();
                         long last = x.marks.length == 0 ? -1 : x.marks[x.marks.length - 1];
-                        if (!x.on && last < oldest) {
+                        if (!x.on && x.live(now) == 0 && last < oldest) {
                             victim = e.getKey();
                             oldest = last;
                         }

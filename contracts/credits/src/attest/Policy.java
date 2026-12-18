@@ -29,7 +29,7 @@
         static final String[] KEYS = {"delegationMin", "minDonors", "maxDonorShare"};
         /** Admitted version -> the time it retires (Long.MAX_VALUE: none). */
         final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
-        /** "kind:version" -> the proposal id of its last applied decision (for verFloor when it is dropped). */
+        /** "kind:version" -> the highest proposal id applied to it (for verFloor when it is dropped). */
         final java.util.TreeMap<String, Long> pids = new java.util.TreeMap<>();
         long verFloor;
         boolean blocked;
@@ -137,7 +137,7 @@
                 blocked = true;
             } else if (kind == K_ADMIT || kind == K_RETIRE) {
                 versions.put(key, kind == K_ADMIT ? Long.MAX_VALUE : now + RETIRE_MS);
-                pids.put(kind + ":" + key, proposalId);
+                pids.merge(kind + ":" + key, proposalId, Math::max);
             } else {
                 int i = index(key);
                 long v = value(i, value);

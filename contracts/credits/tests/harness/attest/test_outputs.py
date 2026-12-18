@@ -256,3 +256,20 @@ def test_delayed_status_of_another_wallet_applies_after_an_eviction(deploy, cloc
     assert a.c.relay(a.relayer, stale) == "received"                                         # the evicted wallet's: stale
     assert a.conditions(1000) == {}
     assert a.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{cm.b58(nodes[0])}:499")) == "received"
+
+
+def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, clock):
+    """Proposal ids need not grow with a subject's seq: the floor keeps the HIGHEST id applied to a dropped subject, so the
+    first admit (id 9) cannot replay after the version is dropped, though later decisions of it carry lower ids."""
+    a = setup(deploy, clock)
+    first = a.decision(9, K_ADMIT, "2.0.0", seq=1)
+    assert a.c.relay(a.relayer, first) == "applied"
+    retire1 = a.decision(5, K_RETIRE, "2.0.0", seq=1)
+    assert a.c.relay(a.relayer, retire1) == "applied"
+    assert a.decide(3, K_ADMIT, "2.0.0", seq=2) == "applied"                         # re-admitted while retiring, lower id
+    assert a.decide(4, K_RETIRE, "2.0.0", seq=2) == "applied"
+    clock.advance(days=14)
+    assert a.attest(0, a.today, K_COND, "113:1111") == "pending 1"                   # the lazy step drops it
+    assert "2.0.0" not in {v["version"] for v in json_versions(a)}
+    a.refused_cert(first, "done")
+    a.refused_cert(retire1, "done")

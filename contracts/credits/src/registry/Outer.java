@@ -517,7 +517,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (decisionWin.first(c.u64(0))) {                  // counts only: a newer seq of a known id still applies
             ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
         }
-        decSeqs.put(sk, new long[] {c.u64(2), c.u64(0)});
+        decSeqs.put(sk, new long[] {c.u64(2), Math.max(c.u64(0), last == null ? 0L : last[1])});    // the highest id applied: verFloor never lets an earlier, higher one replay
         if (kind == K_BLOCK) {
             blocked = true;
         } else {

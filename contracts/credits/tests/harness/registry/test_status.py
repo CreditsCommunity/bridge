@@ -389,6 +389,23 @@ def test_retired_versions_and_subjects_are_pruned(deploy, clock):
     assert "9.0.0" not in versions(r)
 
 
+def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, clock):
+    """verFloor keeps the HIGHEST proposal id applied to a dropped subject: an admit of id 9 followed by decisions of lower ids
+    for the same subject cannot replay after the version is dropped."""
+    r, fs = normal(deploy, clock, n=3)
+    first = decision(r, fs, 9, 2, "8.0.0", seq=1)
+    retire1 = decision(r, fs, 5, 3, "8.0.0", seq=1)
+    assert r.relay(first) == "applied"
+    assert r.relay(retire1) == "applied"
+    assert r.relay(decision(r, fs, 3, 2, "8.0.0", seq=2)) == "applied"
+    assert r.relay(decision(r, fs, 4, 3, "8.0.0", seq=2)) == "applied"
+    clock.advance(days=15)
+    r.c.ok(fs[0].node, "updateStatus", cm.L(0))                                  # a call that succeeds persists the drop
+    assert "8.0.0" not in versions(r)
+    r.relay_refused(first, "done")
+    r.relay_refused(retire1, "done")
+
+
 def test_decision_with_seen_proposal_id_and_newer_seq_applies(deploy, clock):
     """decisionWin only counts: a Decision whose per-subject seq is newer is never refused for its proposal id."""
     r, fs = normal(deploy, clock, n=3)

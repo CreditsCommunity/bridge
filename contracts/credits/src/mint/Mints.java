@@ -12,8 +12,11 @@
         final Done done = new Done();
         long above;
         final java.util.TreeMap<Long, Rec> recs = new java.util.TreeMap<>();
-        /** The deposit id of an open conflict, -1 none (Task 21). */
+        /** The deposit id of an open conflict, -1 none; its two hashes and when it opened (`mismatch`, Task 21). */
         long mismatch = -1;
+        byte[] mmA;
+        byte[] mmB;
+        long mmSince;
         boolean blocked;
         long blockedAt;
         /** The first blockedDepositId a withdrawOnly view gave while blocked, -1 until then. */
@@ -56,6 +59,11 @@
             if (recs.size() > KEPT) {
                 recs.remove(recs.firstKey());
             }
+        }
+
+        /** getMismatch: depositId|hashA|hashB|since, "" when there is none. */
+        String mismatchText() {
+            return mismatch < 0 ? "" : mismatch + "|" + Enc.of(mmA) + "|" + Enc.of(mmB) + "|" + mmSince;
         }
 
         /** getMint: id|status|hash|mask|time|other|otherMask; status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */

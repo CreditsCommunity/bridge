@@ -23,6 +23,9 @@ set0, members, consts_for, genesis_cert, dec = tenv.set0, tenv.members, tenv.con
 # the nine addresses of the genesis (Registry's key and the eight others): a conversion to them is skipped (N8)
 GENESIS_ADDRESSES = [REG] + [tenv.addr(n) for n in tenv.NAMES]
 HOUR = 3_600_000
+DAY = 86_400_000
+WEEK = 7 * DAY
+K_PARAM, K_MIN_DEPOSIT, K_BLOCK, K_CONFLICT = 1, 7, 9, 11
 TO = cm.key("m-alice")
 
 
@@ -52,6 +55,33 @@ class M:
 
     def refused(self, cert, prefix):
         return self.c.fails(self.relayer, "mint", *mint_args(cert), prefix=prefix)
+
+    def report(self, did, to, units, price=0, tx=None, signers=None):
+        """reportMintSigs of a Mint certificate (other data: another tx), signed by `signers` (key indexes)."""
+        return self.c.ok(self.relayer, "reportMintSigs", *mint_args(self.cert(did, to, units, price, tx, signers)))
+
+    def other(self, did, to, units, signers, n=1):
+        """A report of other data (tx hash variant n) for deposit did by `signers`."""
+        return self.report(did, to, units, tx=certs.keccak(text=f"m-other-{did}-{n}"), signers=signers)
+
+    def decision(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+        return self.signer.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value),
+                                             executed_at], f"{key}|{value}", signers=signers)
+
+    def decide(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+        return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
+
+    def refused_decision(self, cert, prefix):
+        return self.c.fails(self.relayer, "relay", cm.S(cert.type), cm.S(cert.fields), cm.S(cert.payload),
+                            cm.S(cert.sigs), prefix=prefix)
+
+    def nodes(self):
+        """The node wallets (base58) in the copy's order: sorted by signer address, as Mint's members."""
+        return [cm.b58(x.node) for x in sorted(self.members, key=lambda x: x.signer)]
+
+    def index(self, i):
+        """The bit of key i in a mask: its place among the signers sorted by address."""
+        return sorted(x.signer for x in self.members).index(self.members[i].signer)
 
     def order(self, did):
         """getOrder(did) as (to, net, fee, conversion, maxCsPrice); None when not kept."""

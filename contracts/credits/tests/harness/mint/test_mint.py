@@ -15,8 +15,6 @@ import tenv
 ALICE = menv.TO
 BOB = cm.key("m-bob")
 CREDITS = pathlib.Path(__file__).resolve().parents[3]
-BLOCKED = ("boolean blocked;", "boolean blocked = true;")
-MISMATCH = ("long mismatch = -1;", "long mismatch = 7;")
 
 
 def unchanged(m, f):
@@ -101,8 +99,9 @@ def test_conversion_skipped_to_each_genesis_address(deploy, clock):
 def test_blocked_ids_below_limit_no_fee_no_conversion(deploy, clock):
     """While blocked: no fee, no conversion; the first withdrawOnly view sets blockDepositLimit = blockedDepositId and
     only ids below it mint (`blocked`); a later view does not move it; not blocked, a view sets nothing."""
-    m = menv.setup(deploy, clock, patch=BLOCKED)
-    assert m.c.get("getState").split("|")[1:5] == ["1", "0", "0", "-1"]
+    m = menv.setup(deploy, clock)
+    assert m.decide(1, menv.K_BLOCK, executed_at=clock.now) == "applied"
+    assert m.c.get("getState").split("|")[1:3] == ["1", str(clock.now)]
     assert m.mint(0, ALICE, 100_000_000, price=5) == "applied"                    # blocked, no limit yet: any id of the window
     assert m.order(0) == (ALICE, 100_000_000, 0, 0, 5) == (ALICE, *certs.mint_order(100_000_000, blocked=True), 5)
     assert m.view(withdraw_only=False, blocked_id=9, clock=clock) == "applied"   # not withdrawOnly: no limit
@@ -123,13 +122,6 @@ def test_blocked_ids_below_limit_no_fee_no_conversion(deploy, clock):
     assert free.c.get("getState").split("|")[4] == "-1"
     assert free.mint(7, ALICE, 100_000_000) == "applied"
     assert free.order(7)[1:4] == certs.mint_order(100_000_000)                 # not blocked: fee and conversion
-
-
-def test_mismatch_refuses_mint(deploy, clock):
-    """In `mismatch` (the witness of Task 21 sets it) `mint` is `paused` and changes nothing."""
-    m = menv.setup(deploy, clock, patch=MISMATCH)
-    assert m.c.get("getState").split("|")[5] == "1"
-    unchanged(m, lambda: m.refused(m.cert(0, ALICE, 1_000_000), "paused"))
 
 
 def test_mint_never_refused_by_a_table(deploy, clock):
@@ -251,12 +243,13 @@ def test_amount_checks(deploy, clock):
 
 
 def test_types_cover_received_and_emitted():
-    """The manifest lists exactly what Mint receives (VaultView, Mint) and emits (MintOrder), plus SignerSet and Genesis."""
+    """The manifest lists exactly what Mint receives (VaultView, Mint, Decision) and emits (MintOrder, RelayerFlag,
+    Participation), plus SignerSet and Genesis; the gen file carries those type strings and nulls the others."""
     manifest = json.loads((CREDITS / "manifest.json").read_text())["contracts"]["CsUsdcMint"]
-    assert sorted(manifest["types"]) == ["Mint", "MintOrder", "VaultView"]
-    assert "Json" in manifest["forbid"] and manifest["wave"] == 2 and manifest["bounds"] == "pending:T21"
+    assert sorted(manifest["types"]) == ["Decision", "Mint", "MintOrder", "Participation", "RelayerFlag", "VaultView"]
+    assert "Json" in manifest["forbid"] and manifest["wave"] == 2 and "bounds" not in manifest
     gen = (CREDITS / "gen" / "CsUsdcMint.java").read_text()
-    for name in ("Burn", "ExchangeCredit", "ExchangeDebits", "RelayerFlag", "Participation", "Decision"):
+    for name in ("Burn", "ExchangeCredit", "ExchangeDebits", "Slashed", "RelayerStatus", "Payout", "BandDay"):
         assert f"null, // type:{name}\n" in gen
-    for name in ("SignerSet", "Genesis", "VaultView", "Mint", "MintOrder"):
+    for name in ("SignerSet", "Genesis", "VaultView", "Mint", "MintOrder", "Decision", "RelayerFlag", "Participation"):
         assert f"\"{name}(" in gen and f"null, // type:{name}\n" not in gen

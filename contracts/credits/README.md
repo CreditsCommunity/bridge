@@ -272,7 +272,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
 | **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
 | **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **86,184** | 26 | **88,125** (88,203 / 88,125) |
-| **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, getters) | 20 | **54,425** | 23 | **56,182** (56,260 / 56,182) |
+| **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **79,741** | 32 | **81,822** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -642,6 +642,8 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
 
 ## Mint (`CsUsdcMint`, wave 2; Tasks 20-21)
 
+Task 21 adds `mint/Witness`, the `Decisions` and `Flags` modules and the types `Decision`, `RelayerFlag`, `Participation` (no `bounds` placeholder any more: `tests/bounds/mint.py`).
+
 The mint path (spec §5.5b). Task 20: the genesis (as Token's: `SET0_HASH`, cap ≤ 20,000, dailyCap ≤ cap / 5), the signer-set
 copy (`sets` target end), `relay` of `VaultView` (T; the first one with `withdrawOnly` while blocked sets
 `blockDepositLimit = blockedDepositId`) and `mint(depositId, to, amount, maxCsPrice, evmTxHash, sigs)`, which applies a
@@ -649,7 +651,29 @@ copy (`sets` target end), `relay` of `VaultView` (T; the first one with `withdra
 over `mintedBelow` with `Done`, the last 256 records `hash|mask|time|other|otherMask|orphans`, `mismatch`, the block and
 its limit), `mint/Orders` (the last 1,024 orders, 64 B each), `mint/MintParams` (parameters and the conversion
 arithmetic `split`) and `mint/MintGate` (the module is named `MintGate`: `exchange/Gate` already holds the name). Wave 2,
-forbids `Json`, types `VaultView Mint` received and `MintOrder` emitted; `"bounds": "pending:T21"` until the bounds builder.
+forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerFlag Participation` emitted.
+
+- **`reportMintSigs(depositId, to, amount, maxCsPrice, evmTxHash, sigs)`** (A; every state once linked, §5.12): at least one
+  member's signature (`signature`); `state` for an id not minted, `done` when its record is gone. Signers on the minted data
+  join the record's mask and, within 10 minutes of the mint, count for participation (once per signer and id); signers on
+  other data get an orphan mark once per id; the first other hash is kept with its mask and at `T` members Mint enters
+  `mismatch` (answer `mismatch`; `mint` is `paused` until a `conflict`); a second other hash marks orphans and starts no
+  second conflict. Otherwise `ok <joined> <orphans>`. It never blocks a mint.
+- **Decisions** (`decisions.mint` target end, one `SeqWin` over proposalId; `MintParams` is the `Decisions.Target`): `param`
+  (bridgeFee, minDeposit, conversionRate, conversionMin, conversionMax, swapFee; majority; a raise 7 days, a lowering at once;
+  the hard caps of §11 `cap`, re-checked on apply), kind 7 `minDeposit` (two thirds, at once), `conflict` (majority, at once:
+  key the deposit id, value one of the two hashes of the open `mismatch`), `block` (majority, at once). Other kinds `state`.
+  `getCertDone("Decision", id)`: `pending <ms>`, `applied`, `late`, `none`.
+- **Witness**: the orphan rule (more than 3 marks in 7 days for a node wallet sets the flag, reason 8 on `flags.mint`, source 9;
+  3 or fewer clear it) is level triggered: each call's lazy step (one budget of 50 for the whole call) compares the wanted
+  state with the flag and changes it when the flag table has room, so a flag that waits for room is never skipped and no call
+  is refused. Bounds, asserted in `StateBudgetTest`: 128 orphan entries (4 marks each; a new wallet on a full table evicts an
+  entry whose flag is off, else its mark is not recorded), 4 open epochs, 64 wallets and counts of at most 9,999,999 per epoch,
+  4 closed participation payloads, 128 flags, 16 pending decisions, 256 decision subjects. Participation per epoch (7 days from
+  `t0`): an epoch is closed by the first call 10 minutes after its end, its record `nodeWallet:done:expected,...` goes to
+  `participation.mint` and `getParticipation(epoch)` (`epoch|source|payloadHash|payload`).
+- New getters: `getMismatch()` (`depositId|hashA|hashB|since`, `""` none), `getFlag(nodeWallet, reason)` (`seq|on|at`),
+  `getParticipation(epoch)`.
 
 - **Order** (§5.5b step 3, R2): `bridge = min(bridgeFee, amount)` (none while blocked), `budget = min(floor(rate x n),
   conversionMax)` raised to `conversionMin` when `n >= 10 x conversionMin` (none while blocked, nor to one of the nine
@@ -662,14 +686,16 @@ forbids `Json`, types `VaultView Mint` received and `MintOrder` emitted; `"bound
   fields `depositId|to|net|fee|conversion|maxCsPrice`, exactly what relayers sign; `""` when older than the last 1,024),
   `getOrdersFrom(id, n)`, `getVaultView`, `getCertDone`, `getSnapshot` (`mintedBelow`, `nextOrderId`, `mismatch`, copy nonce,
   then the six channel ends), `getChannels` (`mints` t, `mintOrders` s, `sets` t, `flags.mint` s, `participation.mint` s,
-  `decisions.mint` t; the last three stay at zero until Task 21), `getSignerSet`, `getGenesis`, `getTime`.
-- **State** (`StateBudgetTest.testMintWorstCase`): 138,954 B with the 256 full records, 1,024 orders, a copy of 64 and the
-  channels (target 250 KB; the witness structures of Task 21 come on top).
-- **Size** (Task 20): 54,425 B pruned, stream 56,182 B. **Projection** after Task 21 (witness, orphans, participation, decisions,
-  `Flags`, `Decisions`): about 63 KB pruned, below the 90,000 B target.
-- Tests: `tests/unit.sh mint` (`MintsTest`, `OrdersTest`, `StateBudgetTest`), `tests/harness/mint/` (`test_mint.py`,
-  `test_genesis.py`; the blocked and `mismatch` rows use a build patch of the field initialiser, as the shortfall tests do) and
-  `matrix/rows_mint.py`.
+  `decisions.mint` t), `getSignerSet`, `getGenesis`, `getTime`.
+- **State** (`StateBudgetTest.testMintWorstCase`): 245,383 B with the 256 full records, 1,024 orders, a copy of 64, the
+  orphan, participation, flag and decision structures at their bounds and the channels (target 250 KB).
+- **Size** (Task 21): 79,741 B pruned (stream 81,822 B), below the 90,000 B target; the spec's projection was about 63 KB
+  (`Decisions`, `Flags` and `Witness` weigh about 25 KB together with `Cert`'s Decision and RelayerFlag paths).
+- Tests: `tests/unit.sh mint` (`MintsTest`, `OrdersTest`, `WitnessTest`, `MintParamsTest`, `StateBudgetTest`),
+  `tests/harness/mint/` (`test_mint.py`, `test_genesis.py`, `test_witness.py`, `test_decisions.py`, `test_state_matrix.py`; the
+  blocked and `mismatch` states come from the real `block` and `conflict` decisions; the flag-table-full test uses a build patch
+  of `Flags.MAX`), `matrix/rows_mint.py` (`Decision` rows `Mint(block|param|minDeposit|conflict)`) and the bounds builder
+  `tests/bounds/mint.py`.
 
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 
@@ -867,7 +893,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20) |
+| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

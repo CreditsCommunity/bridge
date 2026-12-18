@@ -1,5 +1,5 @@
 //! module: Mirror
-//! requires: Cert Err
+//! requires: Cert Enc Err
     /**
      * The mirror of Registry's relayer records (plan Tasks 27 and 29; spec §5.9.1, §7.11 `statuses`): one record per
      * node wallet from the RelayerStatus certificates a contract applies, at most MAX = 64. Attest and Tally read it
@@ -11,14 +11,18 @@
      * that is held is a new life: the slot is kept, the subject state of it must go (`renewed`). A relayer id that
      * another record holds moves to the newer record (ids are Registry's, never reused in practice; the older record
      * keeps its slot and loses the id, its subject state goes too). A full mirror evicts the record with the lowest
-     * seq among those Exited, Slashed, Rejected or Cancelled for at least 7 days (`HOLD_MS`); `floor` rises to its seq,
-     * so no older status of an evicted wallet can bring it back; with none to evict, `limit`: the relayer relays the
-     * older statuses first and tries again. Nothing is changed when `apply` throws.
+     * seq among those Exited, Slashed, Rejected or Cancelled for at least 7 days (`HOLD_MS`) and leaves a tombstone
+     * (its wallet and seq): no older status of that wallet can bring it back (a replay of old statuses could otherwise
+     * fill the mirror with records that never change), while a delayed status of ANOTHER wallet still applies whatever
+     * its seq. At most TOMBS = 256 tombstones: past them the one with the lowest seq goes and `floor` rises to its seq
+     * (a status of an unknown wallet at or below `floor` is stale; only after 256 evictions); with none to evict,
+     * `limit`: the relayer relays the older statuses first and tries again. Nothing is changed when `apply` throws.
      */
     static final class Mirror implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
         static final int MAX = 64;
         static final long HOLD_MS = 7L * 86_400_000L;
+        static final int TOMBS = 256;
         /** RelayerStatus codes: a subject of the conditions is Applied, Active or Inactive. */
         static final int APPLIED = 0;
         static final int INACTIVE = 2;
@@ -36,8 +40,16 @@
         }
 
         final Rec[] recs = new Rec[MAX];
-        /** The highest seq of an evicted record: a status of an unknown wallet at or below it is stale. */
+        /** Evicted wallet (hex) -> the seq of its evicted record: a status of that wallet at or below it is stale. */
+        final java.util.TreeMap<String, Long> tombs = new java.util.TreeMap<>();
+        /** The highest seq of a tombstone dropped for room: a status of an unknown wallet at or below it is stale. */
         long floor;
+
+        /** The seq at or below which a status of the unheld wallet node is stale. */
+        private long barrier(byte[] node) {
+            Long t = tombs.get(Enc.of(node));
+            return Math.max(floor, t == null ? 0L : t);
+        }
 
         /** The slot of node wallet node, or -1. */
         int slot(byte[] node) {
@@ -84,7 +96,7 @@
 
         /** Whether a status of node wallet node with this seq would apply now (a getCertDone answer; evicts nothing). */
         boolean appliable(byte[] node, long seq) {
-            return seq > Math.max(seq(node), slot(node) < 0 ? floor : 0L);
+            return seq > (slot(node) < 0 ? barrier(node) : seq(node));
         }
 
         /**
@@ -107,14 +119,22 @@
                 }
                 out[2] = recs[s].id == id ? 0L : 1L << s;
             } else {
-                if (seq <= floor) {
+                if (seq <= barrier(node)) {
                     return out;
                 }
                 s = room(now);
                 if (recs[s] != null) {
-                    floor = Math.max(floor, recs[s].seq);
+                    tombs.put(Enc.of(recs[s].node), recs[s].seq);
+                    if (tombs.size() > TOMBS) {
+                        String low = null;
+                        for (java.util.Map.Entry<String, Long> e : tombs.entrySet()) {
+                            low = low == null || e.getValue() < tombs.get(low) ? e.getKey() : low;
+                        }
+                        floor = Math.max(floor, tombs.remove(low));
+                    }
                     out[1] = 1L << s;
                 }
+                tombs.remove(Enc.of(node));
                 recs[s] = new Rec();
                 recs[s].node = node;
                 out[2] = 1L << s;

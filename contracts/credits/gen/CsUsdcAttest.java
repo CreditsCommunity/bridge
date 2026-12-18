@@ -14,7 +14,8 @@ import java.util.Arrays;
  * at `T` members of the copy, a negative one at a majority. The mirror of Registry's relayer records (RelayerStatus,
  * majority, `statuses` target end) says who the subjects are. No bond, no CS, no pause: `payable` throws. Task 27 builds
  * the genesis, the copy, the mirror, `attest` and the getters; Task 28 the outputs (ConditionsDay, the conditions flag,
- * Participation) and the decisions (versions, delegation parameters, block). Getters answer compact JSON.
+ * Participation: Outputs) and the decisions (versions, delegation parameters, block: Policy). Getters answer
+ * compact JSON; the certified outputs are `|` texts like Mint's.
  */
 public class CsUsdcAttest extends SmartContract {
 
@@ -27,13 +28,24 @@ public class CsUsdcAttest extends SmartContract {
     static final int[] ROLES = {Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.SOURCE, Chan.TARGET};
     static final int SETS = 0;
     static final int STATUSES = 1;
+    static final int FLAGS = 2;
+    static final int CONDITIONS_DAYS = 3;
+    static final int PARTICIPATION = 4;
+    static final int DECISIONS = 5;
 
     final Core core = new Core();
     final Mirror mirror = new Mirror();
     final Attest attest = new Attest();
     final Trust trust = new Trust();
-    /** Admitted versions: version -> the time it retires (Long.MAX_VALUE: none). The genesis versions; Task 28 adds the decisions. */
-    final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
+    final Decisions decisions = new Decisions();
+    /** The admitted versions (the genesis ones, then the decisions), the parameters and the block flag. */
+    final Policy params = new Policy();
+    final Flags flags = new Flags(Outputs.SOURCE);
+    final Outputs out = new Outputs();
+    /** Received Decision proposal ids (counting only, Decision 18) and the last 16 applied below that window (getCertDone: late). */
+    final SeqWin decisionWin = new SeqWin();
+    final long[] late = new long[16];
+    int lateAt;
     /** Received RelayerStatus seqs (counting only, Decision 18). */
     final SeqWin statusWin = new SeqWin();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -59,13 +71,26 @@ public class CsUsdcAttest extends SmartContract {
 
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot (copy
-     * nonce, §7.6). Then the gate (§5.12).
+     * nonce, §7.6), the expired versions (dropped, uncharged: at most 16), the decisions that are due, the participation
+     * expected of a new UTC day, the ConditionsDay of each ended day, the epochs ended 10 minutes ago and the conditions
+     * flags. Then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
             snap.take(now, new long[] {linked() ? core.copy.nonce : -1}, ends);
+        }
+        if (linked()) {
+            byte[] bridge = bridge();
+            long today = now / Attest.DAY_MS;
+            byte[][] nodes = core.copy.members().nodes;
+            params.prune(now, decisions.seqs.last);
+            decisions.runDue(now, false, params, b);
+            out.expectDay(today, now, core.genesis.t0, nodes, b);
+            out.conditionsDay(attest, mirror, today, ends[CONDITIONS_DAYS], bridge, b);
+            out.close(now, core.genesis.t0, nodes, ends[PARTICIPATION], bridge, b);
+            out.flagWork(flags, ends[FLAGS], bridge, attest, mirror, now, b);
         }
         AttestGate.check(method, linked());
         return now;
@@ -91,15 +116,14 @@ public class CsUsdcAttest extends SmartContract {
         byte[] node = Enc.key(initiator);
         int s = mirror.slot(node);
         if (core.copy.members().indexOfNode(node) < 0 || s < 0) {
-            throw Err.err("not relayer", "the caller is not a member of the signer set with a recorded status");
+            throw Err.err("not relayer", "caller");
         }
         return s;
     }
 
     /** An admitted version that has not retired (`version`). */
     private void checkVersion(String v, long now) {
-        Long r = v == null ? null : versions.get(v);
-        if (r == null || now >= r) {
+        if (!params.admitted(v, now)) {
             throw Err.err("version", "not admitted");
         }
     }
@@ -118,7 +142,7 @@ public class CsUsdcAttest extends SmartContract {
     public String attest(long period, String kind, String payload, String version) {
         long now = begin(AttestGate.M_ATTEST);
         if (!Attest.isKind(kind)) {
-            throw Err.err("mismatch", "unknown attestation kind");
+            throw Err.err("mismatch", "kind");
         }
         int me = member();
         checkVersion(version, now);
@@ -127,12 +151,18 @@ public class CsUsdcAttest extends SmartContract {
             ok = payload.charAt(i) > 0x20 && payload.charAt(i) < 0x7f;
         }
         if (!ok) {
-            throw Err.err("mismatch", "a payload is 1-4096 printable characters without spaces");
+            throw Err.err("mismatch", "payload");
         }
         long today = now / Attest.DAY_MS;
-        return Attest.K_CONDITIONS.equals(kind)
-                ? attest.conditions(mirror, me, period, payload, today, attesters(), core.copy.n())
+        boolean conditions = Attest.K_CONDITIONS.equals(kind);
+        String r = conditions ? attest.conditions(mirror, me, period, payload, today, attesters(), core.copy.n())
                 : attest.participation(trust, me, period, payload, today, attesters(), core.copy.n());
+        // participation of the epoch: today's conditions and yesterday's report count once per day; divergences cost one
+        if (!"evicted".equals(r) && period == (conditions ? today : today - 1)) {
+            out.credit(attest, mirror, me, conditions, period, now, core.genesis.t0);
+        }
+        out.penalize(attest, mirror, now, core.genesis.t0);
+        return r;
     }
 
     // ---- relay ---------------------------------------------------------------------------------
@@ -157,7 +187,7 @@ public class CsUsdcAttest extends SmartContract {
             core.copy.genesis(c.members, now);
             core.state = Core.ST_NORMAL;
             for (String v : core.genesis.versions) {
-                versions.put(v, Long.MAX_VALUE);
+                params.versions.put(v, Long.MAX_VALUE);
             }
             return "applied";
         }
@@ -170,10 +200,14 @@ public class CsUsdcAttest extends SmartContract {
             ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
             return r;
         }
+        Members m = core.copy.members();
+        if (c.type == Cert.C_DECISION) {
+            return decision(c, payload, Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), m.signers.length, now);
+        }
         if (c.type != Cert.C_RELAYER_STATUS) {
             throw Err.err("state", "type");
         }
-        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, core.copy.members(), 0L), core.copy.majority());
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), core.copy.majority());
         long[] r = mirror.apply(c, now);
         boolean first = statusWin.first(c.u64(0));
         for (int s = 0; s < Mirror.MAX; s++) {
@@ -191,13 +225,35 @@ public class CsUsdcAttest extends SmartContract {
         return r[0] == 0 ? "received" : "applied";
     }
 
+    /**
+     * A Decision (§5.9.3): admitVersion, retireVersion (key the version, empty value), param (delegationMin, minDonors,
+     * maxDonorShare) and block, a majority of the copy, on the `decisions.attest` target end (each proposal id once; Decisions
+     * checks the seq per (kind, key), 256 subjects at most). A version decision of a subject dropped after its 14 days
+     * with an id at or below `verFloor` is `done`.
+     */
+    private String decision(Cert c, String payload, long mask, int n, long now) {
+        int kind = c.u8(1);
+        int bar = payload.indexOf('|');
+        if ((kind == Policy.K_ADMIT || kind == Policy.K_RETIRE) && bar > 0
+                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar)) && c.u64(0) <= params.verFloor) {
+            throw Err.err("done", "seq");
+        }
+        String r = decisions.receive(c, payload, mask, n, now, false, params);
+        if (decisionWin.first(c.u64(0))) {
+            ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
+        } else {
+            late[lateAt++ & 15] = c.u64(0) + 1;
+        }
+        return r;
+    }
+
     // ---- getters -------------------------------------------------------------------------------
 
     private long today() {
         return Math.max(getBlockchainTimeMills(), core.lastTime) / Attest.DAY_MS;
     }
 
-    /** {"state","copyNonce","n","t","relayers"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; the records of the mirror. */
+    /** {"state","copyNonce","n","t","relayers","blocked"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; the records of the mirror. */
     @Getter
     public String getState() {
         int records = 0;
@@ -206,7 +262,7 @@ public class CsUsdcAttest extends SmartContract {
         }
         return Json.obj().put("state", core.state).put("copyNonce", linked() ? core.copy.nonce : -1L)
                 .put("n", linked() ? core.copy.n() : 0).put("t", linked() ? core.copy.t() : 0)
-                .put("relayers", records).end();
+                .put("relayers", records).put("blocked", params.blocked).end();
     }
 
     /**
@@ -235,7 +291,7 @@ public class CsUsdcAttest extends SmartContract {
     @Getter
     public String getAttestation(String kind, long period, int chunk) {
         if (!Attest.isKind(kind)) {
-            throw Err.err("mismatch", "unknown attestation kind");
+            throw Err.err("mismatch", "kind");
         }
         return attest.tallies.json(kind, period, chunk, linked() ? attesters() : 0L);
     }
@@ -254,6 +310,45 @@ public class CsUsdcAttest extends SmartContract {
     public String getReportDays() {
         long d = today();
         return Json.obj().put("baseDay", d).raw("days", trust.days(d)).end();
+    }
+
+    /** getFlag(nodeWallet, reason) on flags.attest: {"seq","on","at"}, all 0 for a flag never set (reason 2: conditions). */
+    @Getter
+    public String getFlag(String nodeWallet, int reason) {
+        return flags.json(Enc.key(nodeWallet), reason);
+    }
+
+    /** The ConditionsDay of an ended day as day|payloadHash|payload (payload the ids sorted, `,`-joined), "" when none (or once 4 later ones exist). */
+    @Getter
+    public String getConditionsDay(long day) {
+        String t = out.days.get(day);
+        return t == null ? "" : t;
+    }
+
+    /** The Participation of a closed epoch as epoch|source|payloadHash|payload (payload nodeWallet:done:expected,...), "" before it closes (or once 4 later ones closed). */
+    @Getter
+    public String getParticipation(long epoch) {
+        String t = out.closed.get(epoch);
+        return t == null ? "" : t;
+    }
+
+    /** {"delegationMin","minDonors","maxDonorShare","blocked","pending"}: what the relayers read for the D condition; pending decisions. */
+    @Getter
+    public String getParams() {
+        return Json.obj().put("delegationMin", BigDecimal.valueOf(params.delegationMin, 6).toPlainString())
+                .put("minDonors", params.minDonors).put("maxDonorShare", BigDecimal.valueOf(params.maxShare, 6).toPlainString())
+                .put("blocked", params.blocked).put("pending", decisions.pending.size()).end();
+    }
+
+    /** The admitted versions: [{"version","retiresAt"}] (-1 = not retiring). */
+    @Getter
+    public String getVersions() {
+        StringBuilder b = new StringBuilder("[");
+        for (java.util.Map.Entry<String, Long> e : params.versions.entrySet()) {
+            b.append(b.length() == 1 ? "" : ",").append(Json.obj().put("version", e.getKey())
+                    .put("retiresAt", e.getValue() == Long.MAX_VALUE ? -1L : e.getValue()).end());
+        }
+        return b.append(']').toString();
     }
 
     @Getter
@@ -283,7 +378,8 @@ public class CsUsdcAttest extends SmartContract {
 
     /**
      * By Decision 7 keys: Genesis, SignerSet (nonce) none|applied; RelayerStatus (nodeWallet:seq) applied when it is the
-     * mirror's last for the wallet, else received, late, stale or none by the `statuses` window.
+     * mirror's last for the wallet, else received, late, stale or none by the `statuses` window; Decision (proposalId)
+     * pending <ms>, applied (received in the window), late (applied below the window, one of the last 16) or none.
      */
     @Getter
     public String getCertDone(String type, String key) {
@@ -300,6 +396,22 @@ public class CsUsdcAttest extends SmartContract {
                 }
                 long seq = Long.parseLong(key.substring(c + 1));
                 return statusWin.receipt(seq, seq == mirror.seq(node), mirror.appliable(node, seq));
+            case "Decision":
+                long n = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
+                for (Decisions.Pending p : decisions.pending) {
+                    if (p.proposalId == n) {
+                        return "pending " + p.due;
+                    }
+                }
+                if (n >= 0 && n < decisionWin.below) {
+                    for (long x : late) {
+                        if (x == n + 1) {
+                            return "late";
+                        }
+                    }
+                    return "none";
+                }
+                return decisionWin.receipt(n, true, true);
             default:
                 throw Err.err("state", "type");
         }
@@ -860,15 +972,15 @@ public class CsUsdcAttest extends SmartContract {
             null, // type:ExchangeCredit
             null, // type:ExchangeDebits
             null, // type:Slashed
-            null, // type:RelayerFlag
+            "RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)", // type:RelayerFlag
             "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,uint64 voteStart,uint64 voteEnd)", // type:RelayerStatus
-            null, // type:ConditionsDay
+            "ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)", // type:ConditionsDay
             null, // type:VoteOutcome
             null, // type:BootstrapConditions
-            null, // type:Participation
+            "Participation(bytes32 bridge,uint64 epoch,uint8 source,bytes32 payloadHash)", // type:Participation
             null, // type:Payees
             null, // type:Payout
-            null, // type:Decision
+            "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
             null, // type:FalseClaim
             null, // type:BondClear
             null, // type:BandDay
@@ -1246,6 +1358,29 @@ public class CsUsdcAttest extends SmartContract {
         }
     }
 
+    /** The last sequence number applied per subject (§5.4, M6), for at most max subjects (`limit`). */
+    static final class Seqs implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        final int max;
+        final java.util.TreeMap<String, Long> last = new java.util.TreeMap<>();
+
+        Seqs(int max) {
+            this.max = max;
+        }
+
+        boolean newer(String key, long seq) {
+            Long l = last.get(key);
+            return l == null || seq > l;
+        }
+
+        void set(String key, long seq) {
+            if (!last.containsKey(key) && last.size() >= max) {
+                throw Err.err("limit", "too many subjects");
+            }
+            last.put(key, seq);
+        }
+    }
+
 //! module: Budget
     /**
      * The lazy-work budget of one call (plan Task 7, B1; §5.11: at most 50 lazy updates per call).
@@ -1479,6 +1614,179 @@ public class CsUsdcAttest extends SmartContract {
             g.versions = versions;
             g.hash = Cert.hashStruct(p);
             return g;
+        }
+    }
+
+//! module: Decisions
+//! requires: Budget Cert Enc Err
+    /**
+     * Gov's decisions in a target (§5.4 "Delays and caps in the target", plan Task 7, N4, N6, L4). A
+     * Decision certificate carries `key|value`, bound by keyHash and valueHash. Per (kind, key) only a
+     * newer seq is accepted; a newer one replaces a pending one (its delay restarts from its own
+     * arrival). The per-(kind, key) seq also covers "proposalId once" (§5.4): Gov gives each executed
+     * decision of a (kind, key) a greater seq, so a replayed proposal is never newer (the spec's
+     * wording is carried to Task 36). Keys are at most MAX_KEY and values MAX_VALUE characters
+     * (`mismatch`). The target classifies each decision (Target.risk): RISK_LOWER and RISK_NOW apply
+     * at once, RISK_RAISE 7 days after arrival, -1 refuses it (`state`, L4), the block (kind 9)
+     * included; a block the target holds is always RISK_NOW. While the target is paused only
+     * risk-lowering decisions, the block (N6) and the conflict resolution (kind 11) apply; the others
+     * wait, at most MAX_PENDING of them (`limit`), and runDue applies them once due (and, while
+     * paused, allowed), charged to the lazy budget.
+     */
+    static final class Decisions implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int RISK_LOWER = 0;
+        static final int RISK_RAISE = 1;
+        static final int RISK_NOW = 2;
+        static final int K_BLOCK = 9;
+        static final int K_CONFLICT = 11;
+        static final long DELAY_MS = 7L * 86_400_000L;
+        static final int MAX_PENDING = 16;
+        /** A decision key: Gov's proposal key text, at most 80 characters (§5.9.3). */
+        static final int MAX_KEY = 80;
+        /**
+         * A decision value: Gov's proposal value is at most 120 characters (§5.9.3), except a reserve
+         * `reimburse` value, which carries its attached list (§5.9.3 "Reserve lists", §5.6.4 item 4: at
+         * most 16 `wallet:amount` entries, about 1,070 characters with the list hash), and a voidShortfall
+         * value, at most 64 debit ids of up to 19 digits, comma-joined: 1,279 characters (Task 18; it was
+         * 1,200 before). 1,280 bounds all three.
+         */
+        static final int MAX_VALUE = 1280;
+        /**
+         * Bound of the (kind, key) seq table. Nothing is ever evicted (Gov's seq is per (kind, key), so an
+         * evicted subject could not be told from a new one without refusing valid decisions or re-applying
+         * old ones): a full table refuses a new subject with `limit`, never `done`.
+         */
+        static final int MAX_SUBJECTS = 256;
+
+        /** What a target supplies (N4): its risk class of a decision, its threshold for N members, the change. */
+        interface Target {
+            /** RISK_LOWER, RISK_RAISE or RISK_NOW; -1 for a key the target does not hold. May throw to refuse (cap). */
+            int risk(int kind, String key, String value);
+
+            /** The signers needed among n members (the kind's majority or ceil(2N/3)). */
+            int threshold(int kind, String key, int n);
+
+            /**
+             * Applies decision proposalId (re-checking the target's hard caps; a failed check skips it, never throws).
+             */
+            void apply(int kind, String key, String value, long proposalId, long executedAt, long now);
+        }
+
+        /** A decision waiting for its time or for the unpause. */
+        static final class Pending implements java.io.Serializable {
+            private static final long serialVersionUID = 1L;
+            int kind;
+            int risk;
+            String key;
+            String value;
+            long proposalId;
+            long seq;
+            long executedAt;
+            long due;
+        }
+
+        /** Pending decisions, in arrival order. */
+        final java.util.ArrayList<Pending> pending = new java.util.ArrayList<>();
+        /** "kind:key" -> the last accepted seq. */
+        final Seqs seqs = new Seqs(MAX_SUBJECTS);
+
+        static boolean allowedPaused(int kind, int risk) {
+            return risk == RISK_LOWER || kind == K_BLOCK || kind == K_CONFLICT;
+        }
+
+        private int find(int kind, String key) {
+            for (int i = 0; i < pending.size(); i++) {
+                Pending p = pending.get(i);
+                if (p.kind == kind && p.key.equals(key)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        /**
+         * Receives Decision d (payload `key|value`, the certificate's), counted by the caller against
+         * its n members as the mask signed; answers `applied` or `pending <ms>` (the time it becomes
+         * due). Throws `mismatch` (payload), `signature` (below Target.threshold), `done` (seq not
+         * newer for its (kind, key)), `state` (not held, L4) or `limit` (MAX_PENDING pending, or a new
+         * subject with MAX_SUBJECTS known), before any change.
+         */
+        String receive(Cert d, String payload, long signed, int n, long now, boolean paused, Target t) {
+            if (d.type != Cert.C_DECISION) {
+                throw Err.err("state", "not a decision");
+            }
+            int bar = payload.indexOf('|');
+            if (!d.payload.equals(payload) || bar < 0) {
+                throw Cert.bad();
+            }
+            String key = payload.substring(0, bar);
+            String value = payload.substring(bar + 1);
+            if (key.length() > MAX_KEY || value.length() > MAX_VALUE || !java.util.Arrays.equals(d.b32(3), Enc.text(key))
+                    || !java.util.Arrays.equals(d.b32(4), Enc.text(value))) {
+                throw Cert.bad();
+            }
+            int kind = d.u8(1);
+            long seq = d.u64(2);
+            long executedAt = d.u64(5);
+            Cert.need(signed, t.threshold(kind, key, n));
+            String sk = String.join(":", Integer.toString(kind), key);
+            if (!seqs.newer(sk, seq)) {
+                throw Err.err("done", "decision seq not newer");
+            }
+            int risk = t.risk(kind, key, value);
+            if (risk < RISK_LOWER || risk > RISK_NOW) {
+                throw Err.err("state", "decision key not held");
+            }
+            if (kind == K_BLOCK) {
+                risk = RISK_NOW;
+            }
+            int i = find(kind, key);
+            boolean now0 = risk != RISK_RAISE && (!paused || allowedPaused(kind, risk));
+            if (!now0 && i < 0 && pending.size() >= MAX_PENDING) {
+                throw Err.err("limit", "too many pending decisions");
+            }
+            seqs.set(sk, seq);
+            if (i >= 0) {
+                pending.remove(i);
+            }
+            if (now0) {
+                t.apply(kind, key, value, d.u64(0), executedAt, now);
+                return "applied";
+            }
+            Pending p = new Pending();
+            p.kind = kind;
+            p.risk = risk;
+            p.key = key;
+            p.value = value;
+            p.proposalId = d.u64(0);
+            p.seq = seq;
+            p.executedAt = executedAt;
+            p.due = risk == RISK_RAISE ? now + DELAY_MS : now;
+            pending.add(p);
+            return "pending ".concat(Long.toString(p.due));
+        }
+
+        /**
+         * Applies the pending decisions that are due (and, while paused, allowed), in arrival order,
+         * each charged to b before its change; stops when b is spent. Returns how many it applied.
+         */
+        int runDue(long now, boolean paused, Target t, Budget b) {
+            int done = 0;
+            for (int i = 0; i < pending.size(); ) {
+                Pending p = pending.get(i);
+                if (p.due > now || paused && !allowedPaused(p.kind, p.risk)) {
+                    i++;
+                    continue;
+                }
+                if (!b.take()) {
+                    break;
+                }
+                pending.remove(i);
+                t.apply(p.kind, p.key, p.value, p.proposalId, p.executedAt, now);
+                done++;
+            }
+            return done;
         }
     }
 
@@ -1781,8 +2089,129 @@ public class CsUsdcAttest extends SmartContract {
         }
     }
 
+//! module: Flags
+//! requires: Cert Chan Enc Err
+    /**
+     * The relayer flags a source contract raises (spec §5.4 RelayerFlag; plan Decision 14, S1): per
+     * (nodeWallet, reason) the seq, on and at of its last change. Every seq is drawn from ONE monotonic
+     * counter of the source, only when `on` changes, so an entry evicted and re-created continues above
+     * every value used before and Registry (which applies a seq above the last for that pair) never
+     * refuses it. At most MAX = 2 x 64 entries: a new entry on a full table evicts the entry off for more
+     * than 30 days with the oldest change (ties by key order); when none is, `limit` (an entry on is never
+     * evicted, so its off change can always be recorded and relayed). Each change is one record of the
+     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json: Custody).
+     *
+     * USER PATHS (spec N1/N2: a mint, a burn or any user call is never refused by a table): a caller that
+     * raises a flag inside a user call checks room() first, or uses trySet(), and when there is no room it
+     * DEFERS the flag (re-evaluated by its lazy step at a later call) instead of failing the call. set()
+     * throwing `limit` is only for paths where refusing is correct.
+     *
+     * RELAY DUTY: an `off` must be relayed to Registry within 30 days (OFF_KEEP_MS). After that the entry
+     * may be evicted and its record is no longer shown by getFlag, while Registry still shows the flag on;
+     * the relayers' watchdog must alarm on an `off` not applied in Registry within that time.
+     */
+    static final class Flags implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int MAX = 128;
+        static final long OFF_KEEP_MS = 30L * 86_400_000L;
+        final int source;
+        long seq;
+        /** "<nodeWallet hex>:<reason>" -> {seq, on (1/0), at}. */
+        final java.util.TreeMap<String, long[]> entries = new java.util.TreeMap<>();
+
+        Flags(int source) {
+            this.source = source;
+        }
+
+        private static String id(byte[] node32, int reason) {
+            return Enc.of(node32) + ":" + reason;
+        }
+
+        private long[] entry(byte[] node32, int reason) {
+            long[] e = entries.get(id(node32, reason));
+            return e == null ? new long[3] : e;
+        }
+
+        /** The key of the entry a new pair evicts at now, or null when none may be evicted. */
+        private String victim(long now) {
+            String victim = null;
+            long oldest = Long.MAX_VALUE;
+            for (java.util.Map.Entry<String, long[]> x : entries.entrySet()) {
+                long[] v = x.getValue();
+                if (v[1] == 0 && now - v[2] > OFF_KEEP_MS && v[2] < oldest) {
+                    victim = x.getKey();
+                    oldest = v[2];
+                }
+            }
+            return victim;
+        }
+
+        /**
+         * Whether a change of (node32, reason) can be recorded at now without `limit`: its entry exists,
+         * the table is below MAX, or an entry off for more than 30 days can be evicted. Never changes or
+         * throws.
+         */
+        boolean room(byte[] node32, int reason, long now) {
+            return entries.containsKey(id(node32, reason)) || entries.size() < MAX || victim(now) != null;
+        }
+
+        /**
+         * Sets the flag; true when `on` changed (a new seq, at = now, one record for the channel), false
+         * when it already was (nothing changes). A new entry on a full table evicts or throws `limit`.
+         */
+        boolean set(byte[] node32, int reason, boolean on, long now) {
+            String k = id(node32, reason);
+            long[] e = entries.get(k);
+            if ((e != null && e[1] == 1) == on) {
+                return false;
+            }
+            if (e == null) {
+                if (entries.size() >= MAX) {
+                    String victim = victim(now);
+                    if (victim == null) {
+                        throw Err.err("limit", "flags full");
+                    }
+                    entries.remove(victim);
+                }
+                e = new long[3];
+                entries.put(k, e);
+            }
+            e[0] = ++seq;
+            e[1] = on ? 1 : 0;
+            e[2] = now;
+            return true;
+        }
+
+        /** getFlag: {"seq","on","at"}. */
+        String json(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return "{\"seq\":" + e[0] + ",\"on\":" + e[1] + ",\"at\":" + e[2] + "}";
+        }
+
+        /** The certificate key of the flag's last change (Decision 7): source:nodeWallet:reason:seq. */
+        String key(byte[] node32, int reason) {
+            return source + ":" + Enc.encode(node32) + ":" + reason + ":" + entry(node32, reason)[0];
+        }
+
+        /** The relay fields of its RelayerFlag (after bridge): source|seq|nodeWallet|reason|on|at. */
+        String fields(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return source + "|" + e[0] + "|" + Enc.of(node32) + "|" + reason + "|" + e[1] + "|" + e[2];
+        }
+
+        /** hashStruct(RelayerFlag) of the last change, bridge = Registry's key: the channel's recordHash. */
+        byte[] recordHash(byte[] node32, int reason, byte[] bridge) {
+            return Cert.hashStruct(Cert.parse("RelayerFlag", fields(node32, reason), "", bridge));
+        }
+
+        /** Adds the last change to the source end of flags.<source> (call after a set that answered true). */
+        void emit(Chan c, byte[] node32, int reason, byte[] bridge) {
+            c.add(key(node32, reason), recordHash(node32, reason, bridge));
+        }
+    }
+
 //! module: Mirror
-//! requires: Cert Err
+//! requires: Cert Enc Err
     /**
      * The mirror of Registry's relayer records (plan Tasks 27 and 29; spec §5.9.1, §7.11 `statuses`): one record per
      * node wallet from the RelayerStatus certificates a contract applies, at most MAX = 64. Attest and Tally read it
@@ -1794,14 +2223,18 @@ public class CsUsdcAttest extends SmartContract {
      * that is held is a new life: the slot is kept, the subject state of it must go (`renewed`). A relayer id that
      * another record holds moves to the newer record (ids are Registry's, never reused in practice; the older record
      * keeps its slot and loses the id, its subject state goes too). A full mirror evicts the record with the lowest
-     * seq among those Exited, Slashed, Rejected or Cancelled for at least 7 days (`HOLD_MS`); `floor` rises to its seq,
-     * so no older status of an evicted wallet can bring it back; with none to evict, `limit`: the relayer relays the
-     * older statuses first and tries again. Nothing is changed when `apply` throws.
+     * seq among those Exited, Slashed, Rejected or Cancelled for at least 7 days (`HOLD_MS`) and leaves a tombstone
+     * (its wallet and seq): no older status of that wallet can bring it back (a replay of old statuses could otherwise
+     * fill the mirror with records that never change), while a delayed status of ANOTHER wallet still applies whatever
+     * its seq. At most TOMBS = 256 tombstones: past them the one with the lowest seq goes and `floor` rises to its seq
+     * (a status of an unknown wallet at or below `floor` is stale; only after 256 evictions); with none to evict,
+     * `limit`: the relayer relays the older statuses first and tries again. Nothing is changed when `apply` throws.
      */
     static final class Mirror implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
         static final int MAX = 64;
         static final long HOLD_MS = 7L * 86_400_000L;
+        static final int TOMBS = 256;
         /** RelayerStatus codes: a subject of the conditions is Applied, Active or Inactive. */
         static final int APPLIED = 0;
         static final int INACTIVE = 2;
@@ -1819,8 +2252,16 @@ public class CsUsdcAttest extends SmartContract {
         }
 
         final Rec[] recs = new Rec[MAX];
-        /** The highest seq of an evicted record: a status of an unknown wallet at or below it is stale. */
+        /** Evicted wallet (hex) -> the seq of its evicted record: a status of that wallet at or below it is stale. */
+        final java.util.TreeMap<String, Long> tombs = new java.util.TreeMap<>();
+        /** The highest seq of a tombstone dropped for room: a status of an unknown wallet at or below it is stale. */
         long floor;
+
+        /** The seq at or below which a status of the unheld wallet node is stale. */
+        private long barrier(byte[] node) {
+            Long t = tombs.get(Enc.of(node));
+            return Math.max(floor, t == null ? 0L : t);
+        }
 
         /** The slot of node wallet node, or -1. */
         int slot(byte[] node) {
@@ -1867,7 +2308,7 @@ public class CsUsdcAttest extends SmartContract {
 
         /** Whether a status of node wallet node with this seq would apply now (a getCertDone answer; evicts nothing). */
         boolean appliable(byte[] node, long seq) {
-            return seq > Math.max(seq(node), slot(node) < 0 ? floor : 0L);
+            return seq > (slot(node) < 0 ? barrier(node) : seq(node));
         }
 
         /**
@@ -1890,14 +2331,22 @@ public class CsUsdcAttest extends SmartContract {
                 }
                 out[2] = recs[s].id == id ? 0L : 1L << s;
             } else {
-                if (seq <= floor) {
+                if (seq <= barrier(node)) {
                     return out;
                 }
                 s = room(now);
                 if (recs[s] != null) {
-                    floor = Math.max(floor, recs[s].seq);
+                    tombs.put(Enc.of(recs[s].node), recs[s].seq);
+                    if (tombs.size() > TOMBS) {
+                        String low = null;
+                        for (java.util.Map.Entry<String, Long> e : tombs.entrySet()) {
+                            low = low == null || e.getValue() < tombs.get(low) ? e.getKey() : low;
+                        }
+                        floor = Math.max(floor, tombs.remove(low));
+                    }
                     out[1] = 1L << s;
                 }
+                tombs.remove(Enc.of(node));
                 recs[s] = new Rec();
                 recs[s].node = node;
                 out[2] = 1L << s;
@@ -2113,10 +2562,10 @@ public class CsUsdcAttest extends SmartContract {
                 return;
             }
             if (!drop) {
-                throw Err.err("limit", "at most " + max + " " + kind + " periods pending");
+                throw Err.err("limit", "periods");
             }
             if (period < seen.first()) {
-                throw Err.err("time", "period " + period + " is older than the pending ones");
+                throw Err.err("time", "period");
             }
             removePeriod(kind, seen.first());
         }
@@ -2134,7 +2583,7 @@ public class CsUsdcAttest extends SmartContract {
                          int maxPeriods, boolean drop) {
             long bit = bit(slot);
             if (chunk < 0 || chunk >= maxChunks) {
-                throw Err.err("limit", "chunk " + chunk + " of " + kind);
+                throw Err.err("limit", "chunk");
             }
             String key = key(kind, period, chunk);
             ExactTally t = exact.get(key);
@@ -2144,7 +2593,7 @@ public class CsUsdcAttest extends SmartContract {
                 if (i >= 0 && (t.masks[i] & bit) != 0) {
                     return t.masks[i];              // the same hash again: nothing new, re-evaluated by the caller
                 }
-                throw Err.err("limit", "one submission per relayer for " + kind + " " + period + " chunk " + chunk);
+                throw Err.err("limit", "submitted");
             }
             if (i < 0 && t != null && (t.evicted & bit) != 0) {
                 return 0L;
@@ -2153,7 +2602,7 @@ public class CsUsdcAttest extends SmartContract {
             if (i < 0 && t != null && t.n() >= MAX_HASHES) {
                 victim = weakest(t, counted);
                 if (victim < 0) {
-                    throw Err.err("limit", "every payload of " + kind + " " + period + " chunk " + chunk + " is accepted");
+                    throw Err.err("limit", "accepted");
                 }
             }
             if (t == null) {
@@ -2229,10 +2678,10 @@ public class CsUsdcAttest extends SmartContract {
             long bit = bit(slot);
             ElemTally e = elems.get(elemKey(kind, period));
             if (e != null && (e.submitted & bit) != 0) {
-                throw Err.err("limit", "one submission per relayer for " + kind + " " + period);
+                throw Err.err("limit", "submitted");
             }
             if (subjects.length != values.length) {
-                throw Err.err("mismatch", "subjects and values differ in length");
+                throw Err.err("mismatch", "length");
             }
             if (e == null) {
                 room(elems, kind, period, maxPeriods, true, false);
@@ -2422,7 +2871,7 @@ public class CsUsdcAttest extends SmartContract {
         void acceptReport(long day, byte[] keys, long today) {
             long b0 = base(today);
             if (day >= b0 || day < b0 - WINDOW) {
-                throw Err.err("time", "a report is for one of the " + WINDOW + " days before today");
+                throw Err.err("time", "day");
             }
             shift(today);
             int bit = 1 << (int) (baseDay - 1 - day);
@@ -2431,7 +2880,7 @@ public class CsUsdcAttest extends SmartContract {
                 fresh += Recs.find(recentTrusted, TR, Recs.slice(keys, o, 32), 32) < 0 ? 1 : 0;
             }
             if (recentTrusted.length / TR + fresh > MAX) {
-                throw Err.err("limit", "at most " + MAX + " wallets in the reports of the last " + WINDOW + " days");
+                throw Err.err("limit", "wallets");
             }
             reportDays |= bit;
             for (int o = 0; o < keys.length; o += 32) {
@@ -2513,6 +2962,11 @@ public class CsUsdcAttest extends SmartContract {
         final int[] failDays = new int[Mirror.MAX];
         /** Per mirror slot, as a submitter: condition divergences counted (kept across a new life of the record). */
         final int[] diverge = new int[Mirror.MAX];
+        /** Per slot, as a submitter: the last day its conditions (today's) and its report (yesterday's) counted for participation. */
+        final long[] condDay = new long[Mirror.MAX];
+        final long[] repDay = new long[Mirror.MAX];
+        /** Per slot, as a submitter: divergences counted since Outputs last took them (each costs one done in the open epoch). */
+        final int[] penal = new int[Mirror.MAX];
 
         static boolean isKind(String kind) {
             return K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind);
@@ -2534,7 +2988,20 @@ public class CsUsdcAttest extends SmartContract {
         void free(int s) {
             tallies.clearSubmitter(s);
             diverge[s] = 0;
+            condDay[s] = 0L;
+            repDay[s] = 0L;
+            penal[s] = 0;
             reset(s);
+        }
+
+        /** Slot s counts today's conditions or yesterday's report for participation once per day: true the first time. */
+        boolean credit(int s, boolean conditions, long day) {
+            long[] a = conditions ? condDay : repDay;
+            if (a[s] >= day) {
+                return false;
+            }
+            a[s] = day;
+            return true;
         }
 
         /** The subject of slot s is a new life: its values, decisions and runs go. */
@@ -2564,11 +3031,11 @@ public class CsUsdcAttest extends SmartContract {
          */
         String conditions(Mirror mir, int me, long period, String payload, long today, long attesters, int n) {
             if (period != today && period != today - 1) {
-                throw Err.err("time", "conditions are attested for the current or the previous UTC day");
+                throw Err.err("time", "period");
             }
             String[] items = payload.split(",", -1);
             if (items.length > Mirror.MAX) {
-                throw Err.err("limit", "at most " + Mirror.MAX + " relayers");
+                throw Err.err("limit", "entries");
             }
             int[] subjects = new int[items.length];
             int[][] values = new int[items.length][];
@@ -2577,26 +3044,26 @@ public class CsUsdcAttest extends SmartContract {
                 String it = items[i];
                 int c = it.indexOf(':');
                 if (c < 0 || it.length() != c + 1 + ELEMS) {
-                    throw Err.err("mismatch", "an entry is id:DTFB");
+                    throw Err.err("mismatch", "entry");
                 }
                 long id = number(it.substring(0, c));
                 if (id <= prev) {
-                    throw Err.err("mismatch", "entries sorted by id, once each");
+                    throw Err.err("mismatch", "order");
                 }
                 prev = id;
                 int s = mir.slotOfId(id);
                 if (s < 0 || !mir.subject(s)) {
-                    throw Err.err("mismatch", "relayer " + id + " is not Applied, Active or Inactive");
+                    throw Err.err("mismatch", "subject");
                 }
                 values[i] = new int[ELEMS];
                 for (int k = 0; k < ELEMS; k++) {
                     char ch = it.charAt(c + 1 + k);
                     if (ch != '1' && ch != '0' && ch != 'u') {
-                        throw Err.err("mismatch", "a value is 1, 0 or u");
+                        throw Err.err("mismatch", "value");
                     }
                     values[i][k] = ch == '1' ? 1 : ch == '0' ? 0 : -1;
                     if (s == me && values[i][k] >= 0) {
-                        throw Err.err("mismatch", "the own entry is uuuu");
+                        throw Err.err("mismatch", "own entry");
                     }
                 }
                 subjects[i] = s;
@@ -2638,7 +3105,9 @@ public class CsUsdcAttest extends SmartContract {
         private void diverged(long mask, long day, int subject, int index) {
             for (long m = mask; m != 0; m &= m - 1) {
                 int slot = Long.numberOfTrailingZeros(m);
-                diverge[slot] += tallies.divergencePairs(K_CONDITIONS, day, slot, subject, index);
+                int k = tallies.divergencePairs(K_CONDITIONS, day, slot, subject, index);
+                diverge[slot] += k;
+                penal[slot] += k;
             }
         }
 
@@ -2697,34 +3166,34 @@ public class CsUsdcAttest extends SmartContract {
         String participation(Trust trust, int me, long period, String payload, long today, long attesters, int n) {
             String[] f = payload.split("\\|", -1);
             if (f.length != 5) {
-                throw Err.err("mismatch", "day|chunkIndex|chunkCount|listHash|wallets");
+                throw Err.err("mismatch", "fields");
             }
             long day = number(f[0]);
             if (day != period) {
-                throw Err.err("mismatch", "the payload day differs from the period");
+                throw Err.err("mismatch", "day");
             }
             int chunk = (int) Math.min(number(f[1]), 99L);
             int count = (int) Math.min(number(f[2]), 99L);
             if (count < 1 || count > MAX_WALLETS / CHUNK || chunk >= count) {
-                throw Err.err("mismatch", "chunkIndex < chunkCount <= " + MAX_WALLETS / CHUNK);
+                throw Err.err("mismatch", "chunk");
             }
             byte[] listHash = Enc.bytes(f[3], 32, "mismatch");
             String[] ws = f[4].isEmpty() ? new String[0] : f[4].split(",", -1);
             if (ws.length > CHUNK || (chunk < count - 1 && ws.length != CHUNK) || (ws.length == 0 && count != 1)) {
-                throw Err.err("mismatch", "a chunk holds " + CHUNK + " wallets, the last one 1 to " + CHUNK);
+                throw Err.err("mismatch", "wallets");
             }
             byte[] keys = new byte[32 * ws.length];
             for (int i = 0; i < ws.length; i++) {
                 System.arraycopy(Enc.credits(ws[i]), 0, keys, 32 * i, 32);
             }
             if (!sortedKeys(keys)) {
-                throw Err.err("mismatch", "wallets sorted by key, once each");
+                throw Err.err("mismatch", "order");
             }
             if (day >= today || day < today - Trust.WINDOW) {
-                throw Err.err("time", "a report is for one of the " + Trust.WINDOW + " days before today");
+                throw Err.err("time", "day");
             }
             if (count == 1 && !java.util.Arrays.equals(Enc.hash(keys), listHash)) {
-                throw Err.err("mismatch", "listHash is not the keccak of the list");
+                throw Err.err("mismatch", "listHash");
             }
             byte[] hash = Enc.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             tallies.removeBefore(K_PARTICIPATION, today - Trust.WINDOW);
@@ -2768,10 +3237,10 @@ public class CsUsdcAttest extends SmartContract {
                 }
             }
             if (candidate) {
-                throw Err.err("mismatch", "the chunks of day " + day + " are not one list of keccak listHash");
+                throw Err.err("mismatch", "chunks");
             }
             if (waiting() >= MAX_BODIES) {
-                throw Err.err("limit", "at most " + MAX_BODIES + " report chunks waiting for their other chunk");
+                throw Err.err("limit", "bodies");
             }
             t.states[i] = ExactTally.ACCEPTED;
             t.info[i] = Enc.concat(head, keys);
@@ -2797,6 +3266,372 @@ public class CsUsdcAttest extends SmartContract {
                 }
             }
             return true;
+        }
+    }
+
+//! module: Policy
+//! requires: Cert Decisions Err
+    /**
+     * Attest's decision target (named so its class sorts after `Decisions$Target`: the executor defines the classes in name
+     * order, an implementer first is `ClassNotFoundException`; spec §5.9.3, §11; plan Task 28): the kinds `admitVersion` (2) and `retireVersion` (3)
+     * (key = the version, empty value; both at once, a retired version stays valid 14 days; at most 16 versions: `limit`),
+     * `param` (1: `delegationMin` CS, at least 500,000; `minDonors`, 2 to 64; `maxDonorShare`, above 0 and at most 0.90; a
+     * decimal of at most 6 decimals) and `block` (9, at once; Attest's `attest` stays open when blocked, spec §5.12). All at
+     * a majority of the copy. A parameter change that loosens a condition (a lower minimum, fewer donors, a larger share)
+     * is risk-raising: the target holds it 7 days; a stricter one applies at once. The parameters are what the relayers
+     * read for the `D` condition (getParams); the contract itself checks none of them.
+     *
+     * Retired versions are dropped when their 14 days are over, with their admit and retire subjects in the Decisions
+     * seq table (so neither the 16 versions nor the 256 subjects fill up for good); `verFloor`, the highest proposal id
+     * of a dropped subject, keeps a replay of such a decision `done` (the same rule as Registry's).
+     */
+    static final class Policy implements java.io.Serializable, Decisions.Target {
+        private static final long serialVersionUID = 1L;
+        static final int K_PARAM = 1;
+        static final int K_ADMIT = 2;
+        static final int K_RETIRE = 3;
+        static final int K_BLOCK = 9;
+        static final int MAX_VERSIONS = 16;
+        static final int MAX_LEN = 80;
+        static final long RETIRE_MS = 14L * 86_400_000L;
+        static final long MIN_DELEGATION = 500_000_000_000L;
+        static final long MAX_DELEGATION = 100_000_000_000_000L;
+        static final long MAX_SHARE = 900_000L;
+        static final String[] KEYS = {"delegationMin", "minDonors", "maxDonorShare"};
+        /** Admitted version -> the time it retires (Long.MAX_VALUE: none). */
+        final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
+        /** "kind:version" -> the proposal id of its last applied decision (for verFloor when it is dropped). */
+        final java.util.TreeMap<String, Long> pids = new java.util.TreeMap<>();
+        long verFloor;
+        boolean blocked;
+        /** Delegation minimum (10^-6 CS), donors, largest share of one donor (10^-6). */
+        long delegationMin = MIN_DELEGATION;
+        long minDonors = 2L;
+        long maxShare = 700_000L;
+
+        /** 1-80 printable characters (`version` otherwise). */
+        static String check(String v) {
+            boolean ok = v != null && !v.isEmpty() && v.length() <= MAX_LEN;
+            for (int i = 0; ok && i < v.length(); i++) {
+                ok = v.charAt(i) > 0x20 && v.charAt(i) < 0x7f;
+            }
+            if (!ok) {
+                throw Err.err("version", "1-80 printable characters");
+            }
+            return v;
+        }
+
+        boolean admitted(String v, long now) {
+            Long r = v == null ? null : versions.get(v);
+            return r != null && now < r;
+        }
+
+        /** Drops the versions retired for 14 days with their subjects in seqs (the last map of the Decisions seq table). */
+        void prune(long now, java.util.Map<String, Long> seqs) {
+            for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.entrySet().iterator(); it.hasNext();) {
+                java.util.Map.Entry<String, Long> e = it.next();
+                if (e.getValue() != Long.MAX_VALUE && now >= e.getValue()) {
+                    for (int k = K_ADMIT; k <= K_RETIRE; k++) {
+                        String sk = k + ":" + e.getKey();
+                        seqs.remove(sk);
+                        Long p = pids.remove(sk);
+                        verFloor = Math.max(verFloor, p == null ? 0L : p);
+                    }
+                    it.remove();
+                }
+            }
+        }
+
+        private static int index(String key) {
+            for (int i = 0; i < KEYS.length; i++) {
+                if (KEYS[i].equals(key)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private long get(int i) {
+            return i == 0 ? delegationMin : i == 1 ? minDonors : maxShare;
+        }
+
+        private static boolean fits(int i, long v) {
+            return i == 0 ? v >= MIN_DELEGATION && v <= MAX_DELEGATION : i == 1 ? v >= 2L && v <= 64L : v > 0L && v <= MAX_SHARE;
+        }
+
+        /** The value of a param in its own unit: whole donors, else a decimal of at most 6 decimals in 10^-6. */
+        private static long value(int i, String v) {
+            if (!v.matches(i == 1 ? "[0-9]{1,3}" : "[0-9]{1,12}(\\.[0-9]{1,6})?")) {
+                throw Cert.bad();
+            }
+            return i == 1 ? Long.parseLong(v) : new java.math.BigDecimal(v).movePointRight(6).longValue();
+        }
+
+        @Override
+        public int risk(int kind, String key, String value) {
+            if (kind == K_BLOCK) {
+                return Decisions.RISK_NOW;
+            }
+            if (kind == K_ADMIT || kind == K_RETIRE) {
+                check(key);
+                if (!value.isEmpty()) {
+                    throw Cert.bad();
+                }
+                Long r = versions.get(key);
+                if (kind == K_ADMIT ? r != null && r == Long.MAX_VALUE : r == null || r != Long.MAX_VALUE) {
+                    throw Err.err("state", "version");
+                }
+                if (kind == K_ADMIT && r == null && versions.size() >= MAX_VERSIONS) {
+                    throw Err.err("limit", "versions");
+                }
+                return Decisions.RISK_NOW;
+            }
+            int i = kind == K_PARAM ? index(key) : -1;
+            if (i < 0) {
+                return -1;
+            }
+            long v = value(i, value);
+            if (!fits(i, v)) {
+                throw Err.err("cap", key);
+            }
+            return (i == 2 ? v > maxShare : v < get(i)) ? Decisions.RISK_RAISE : Decisions.RISK_LOWER;
+        }
+
+        @Override
+        public int threshold(int kind, String key, int n) {
+            return Cert.majority(n);
+        }
+
+        @Override
+        public void apply(int kind, String key, String value, long proposalId, long executedAt, long now) {
+            if (kind == K_BLOCK) {
+                blocked = true;
+            } else if (kind == K_ADMIT || kind == K_RETIRE) {
+                versions.put(key, kind == K_ADMIT ? Long.MAX_VALUE : now + RETIRE_MS);
+                pids.put(kind + ":" + key, proposalId);
+            } else {
+                int i = index(key);
+                long v = value(i, value);
+                if (fits(i, v)) {
+                    delegationMin = i == 0 ? v : delegationMin;
+                    minDonors = i == 1 ? v : minDonors;
+                    maxShare = i == 2 ? v : maxShare;
+                }
+            }
+        }
+    }
+
+//! module: Outputs
+//! requires: Attest Budget Cert Chan Enc Flags Mirror Tallies
+    /**
+     * What Attest certifies (spec §5.9.1; plan Task 28): the `ConditionsDay` of each ended UTC day, the conditions flag and
+     * the participation of each epoch, all lazy steps charged to the call's budget (each change one unit, before it).
+     *
+     * ConditionsDay: at the first call after UTC day d ends, the ids of the relayers (Applied, Active or Inactive in the
+     * mirror) whose four conditions are decided true for d, sorted, `,`-joined; its record `d` -> hashStruct on the
+     * `conditionsDays` source end and `getConditionsDay(d)` (the last 4 are kept). A day without such a relayer has no
+     * record; a value attested for d after that call changes the runs and the flag but not the record.
+     *
+     * The conditions flag (RelayerFlag source 5, reason 2): level triggered, so a change that waits for room is never
+     * lost and never refuses a call. A node wallet is wanted flagged when its subject has 30 or more decided-false days
+     * (Attest.failDays); an `on` flag of a wallet not wanted (the ok run ended the fail run, the record is gone or a new
+     * life) goes `off`. The flag table keeps the seq counter (Flags), so nothing here evicts an `on`.
+     *
+     * Participation, per epoch of 7 days from the genesis time t0 and per node wallet: expected = 2 per UTC day for each
+     * member of the copy (today's conditions and yesterday's report, added at the first call of the day), done = 1 per
+     * day with a conditions submission for that day and 1 per day with a report of the previous day (the first submission
+     * counts, a repeat does not), less one per condition divergence counted in the epoch (never below 0). At most 64
+     * wallets per epoch, 2 epochs open, 4 closed kept. The epoch closes at its end + 10 minutes: the payload
+     * `nodeWallet:done:expected,...` (the members first), its Participation record (source 5) on `participation.attest`.
+     * An epoch with no day expected has no record.
+     */
+    static final class Outputs implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int SOURCE = 5;
+        static final int REASON = 2;
+        static final int FAIL_DAYS = 30;
+        static final int KEPT = 4;
+        static final int MAX_OPEN = 2;
+        static final int MAX_WALLETS = 64;
+        static final long EPOCH_MS = 7L * 86_400_000L;
+        static final long PART_MS = 600_000L;
+        long lastDay;
+        long lastExpect;
+        /** Closed conditions day -> getConditionsDay text `day|payloadHash|payload`. */
+        final java.util.TreeMap<Long, String> days = new java.util.TreeMap<>();
+        /** Open epoch -> node wallet (base58) -> {done, expected, penalty}. */
+        final java.util.TreeMap<Long, java.util.TreeMap<String, long[]>> open = new java.util.TreeMap<>();
+        /** Closed epoch -> getParticipation text `epoch|source|payloadHash|payload`. */
+        final java.util.TreeMap<Long, String> closed = new java.util.TreeMap<>();
+
+        static long epoch(long now, long t0) {
+            return now < t0 ? 0L : (now - t0) / EPOCH_MS;
+        }
+
+        private java.util.TreeMap<String, long[]> part(long e) {
+            java.util.TreeMap<String, long[]> p = open.get(e);
+            if (p == null && open.size() < MAX_OPEN) {
+                p = new java.util.TreeMap<>();
+                open.put(e, p);
+            }
+            return p;
+        }
+
+        private static long[] entry(java.util.TreeMap<String, long[]> p, String wallet) {
+            long[] w = p == null ? null : p.get(wallet);
+            if (w == null && p != null && p.size() < MAX_WALLETS) {
+                w = new long[3];
+                p.put(wallet, w);
+            }
+            return w;
+        }
+
+        /** The first call of a UTC day: 2 expected for every member of the copy, in the epoch of now. One unit of b. */
+        void expectDay(long today, long now, long t0, byte[][] members, Budget b) {
+            if (today <= lastExpect || !b.take()) {
+                return;
+            }
+            lastExpect = today;
+            java.util.TreeMap<String, long[]> p = part(epoch(now, t0));
+            for (byte[] n : members) {
+                long[] w = entry(p, Enc.encode(n));
+                if (w != null) {
+                    w[1] += 2L;
+                }
+            }
+        }
+
+        /** Slot s counted a conditions submission (today's) or a report (yesterday's) at now. */
+        void credit(Attest a, Mirror mir, int s, boolean conditions, long day, long now, long t0) {
+            if (a.credit(s, conditions, day)) {
+                long[] w = entry(part(epoch(now, t0)), Enc.encode(mir.recs[s].node));
+                if (w != null) {
+                    w[0]++;
+                }
+            }
+        }
+
+        /** The divergences counted since the last call cost the submitters one done each in the open epoch. */
+        void penalize(Attest a, Mirror mir, long now, long t0) {
+            for (int s = 0; s < Mirror.MAX; s++) {
+                if (a.penal[s] > 0) {
+                    long[] w = mir.recs[s] == null ? null : entry(part(epoch(now, t0)), Enc.encode(mir.recs[s].node));
+                    if (w != null) {
+                        w[2] += a.penal[s];
+                    }
+                    a.penal[s] = 0;
+                }
+            }
+        }
+
+        /** The ConditionsDay of each ended day not yet emitted (the days the element tallies still hold), oldest first. */
+        void conditionsDay(Attest a, Mirror mir, long today, Chan c, byte[] bridge, Budget b) {
+            while (true) {
+                long d = Long.MAX_VALUE;
+                for (ElemTally e : a.tallies.elems.values()) {
+                    d = e.period < today && e.period > lastDay && e.period < d ? e.period : d;
+                }
+                if (d == Long.MAX_VALUE || !b.take()) {
+                    return;
+                }
+                ElemTally e = a.tallies.elems.get(Tallies.elemKey(Attest.K_CONDITIONS, d));
+                java.util.TreeSet<Long> ids = new java.util.TreeSet<>();
+                for (int s = 0; s < Mirror.MAX; s++) {
+                    int ok = 0;
+                    for (int k = 0; k < Attest.ELEMS; k++) {
+                        ok += e.decided[s * Attest.ELEMS + k] == Tallies.YES ? 1 : 0;
+                    }
+                    if (ok == Attest.ELEMS && mir.subject(s) && mir.recs[s].id >= 0) {
+                        ids.add(mir.recs[s].id);
+                    }
+                }
+                lastDay = d;
+                if (!ids.isEmpty()) {
+                    StringBuilder p = new StringBuilder();
+                    for (long id : ids) {
+                        p.append(p.length() == 0 ? "" : ",").append(id);
+                    }
+                    String payload = p.toString();
+                    String f = d + "|" + Enc.of(Enc.text(payload));
+                    c.add(Long.toString(d), Cert.hashStruct(Cert.parse("ConditionsDay", f, payload, bridge)));
+                    days.put(d, f + "|" + payload);
+                    if (days.size() > KEPT) {
+                        days.remove(days.firstKey());
+                    }
+                }
+            }
+        }
+
+        /**
+         * The conditions flag of each wallet by its subject's failDays, each change charged to b before it: a wanted wallet
+         * not flagged goes `on` when the flag table has room (else it waits); a flagged wallet not wanted goes `off`.
+         */
+        void flagWork(Flags f, Chan c, byte[] bridge, Attest a, Mirror mir, long now, Budget b) {
+            for (int s = 0; s < Mirror.MAX; s++) {
+                long[] e = mir.subject(s) && a.failDays[s] >= FAIL_DAYS ? f.entries.get(Enc.of(mir.recs[s].node) + ":" + REASON) : null;
+                if (mir.subject(s) && a.failDays[s] >= FAIL_DAYS && (e == null || e[1] == 0)
+                        && f.room(mir.recs[s].node, REASON, now)) {
+                    if (!b.take()) {
+                        return;
+                    }
+                    f.set(mir.recs[s].node, REASON, true, now);
+                    f.emit(c, mir.recs[s].node, REASON, bridge);
+                }
+            }
+            for (java.util.Map.Entry<String, long[]> e : f.entries.entrySet()) {
+                if (e.getValue()[1] == 0 || !e.getKey().endsWith(":" + REASON)) {
+                    continue;
+                }
+                byte[] n = Enc.bytes(e.getKey().substring(0, e.getKey().indexOf(':')), 32, "mismatch");
+                int s = mir.slot(n);
+                if (s >= 0 && mir.subject(s) && a.failDays[s] >= FAIL_DAYS) {
+                    continue;
+                }
+                if (!b.take()) {
+                    return;
+                }
+                f.set(n, REASON, false, now);
+                f.emit(c, n, REASON, bridge);
+            }
+        }
+
+        /** Closes each open epoch ended 10 minutes ago (one unit of b each): payload, getParticipation text, record. */
+        void close(long now, long t0, byte[][] members, Chan c, byte[] bridge, Budget b) {
+            while (!open.isEmpty() && t0 + (open.firstKey() + 1) * EPOCH_MS + PART_MS <= now) {
+                if (!b.take()) {
+                    return;
+                }
+                long e = open.firstKey();
+                java.util.TreeMap<String, long[]> p = open.remove(e);
+                StringBuilder s = new StringBuilder();
+                java.util.TreeSet<String> seen = new java.util.TreeSet<>();
+                long expected = 0L;
+                for (byte[] n : members) {
+                    expected += wallet(s, seen, p, Enc.encode(n));
+                }
+                for (String k : p.keySet()) {
+                    expected += wallet(s, seen, p, k);
+                }
+                if (expected > 0L) {
+                    String payload = s.toString();
+                    String f = e + "|" + SOURCE + "|" + Enc.of(Enc.text(payload));
+                    c.add(e + ":" + SOURCE, Cert.hashStruct(Cert.parse("Participation", f, payload, bridge)));
+                    closed.put(e, f + "|" + payload);
+                    if (closed.size() > KEPT) {
+                        closed.remove(closed.firstKey());
+                    }
+                }
+            }
+        }
+
+        /** Appends `wallet:done:expected` once; returns its expected (0 when seen or absent). */
+        private static long wallet(StringBuilder s, java.util.TreeSet<String> seen, java.util.TreeMap<String, long[]> p, String k) {
+            long[] w = p.get(k);
+            if (w == null || seen.size() >= MAX_WALLETS || !seen.add(k)) {
+                return 0L;
+            }
+            s.append(s.length() == 0 ? "" : ",").append(k).append(':').append(Math.max(0L, w[0] - w[2])).append(':').append(w[1]);
+            return w[1];
         }
     }
 

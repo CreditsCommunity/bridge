@@ -175,10 +175,10 @@
                 return;
             }
             if (!drop) {
-                throw Err.err("limit", "at most " + max + " " + kind + " periods pending");
+                throw Err.err("limit", "periods");
             }
             if (period < seen.first()) {
-                throw Err.err("time", "period " + period + " is older than the pending ones");
+                throw Err.err("time", "period");
             }
             removePeriod(kind, seen.first());
         }
@@ -196,7 +196,7 @@
                          int maxPeriods, boolean drop) {
             long bit = bit(slot);
             if (chunk < 0 || chunk >= maxChunks) {
-                throw Err.err("limit", "chunk " + chunk + " of " + kind);
+                throw Err.err("limit", "chunk");
             }
             String key = key(kind, period, chunk);
             ExactTally t = exact.get(key);
@@ -206,7 +206,7 @@
                 if (i >= 0 && (t.masks[i] & bit) != 0) {
                     return t.masks[i];              // the same hash again: nothing new, re-evaluated by the caller
                 }
-                throw Err.err("limit", "one submission per relayer for " + kind + " " + period + " chunk " + chunk);
+                throw Err.err("limit", "submitted");
             }
             if (i < 0 && t != null && (t.evicted & bit) != 0) {
                 return 0L;
@@ -215,7 +215,7 @@
             if (i < 0 && t != null && t.n() >= MAX_HASHES) {
                 victim = weakest(t, counted);
                 if (victim < 0) {
-                    throw Err.err("limit", "every payload of " + kind + " " + period + " chunk " + chunk + " is accepted");
+                    throw Err.err("limit", "accepted");
                 }
             }
             if (t == null) {
@@ -291,10 +291,10 @@
             long bit = bit(slot);
             ElemTally e = elems.get(elemKey(kind, period));
             if (e != null && (e.submitted & bit) != 0) {
-                throw Err.err("limit", "one submission per relayer for " + kind + " " + period);
+                throw Err.err("limit", "submitted");
             }
             if (subjects.length != values.length) {
-                throw Err.err("mismatch", "subjects and values differ in length");
+                throw Err.err("mismatch", "length");
             }
             if (e == null) {
                 room(elems, kind, period, maxPeriods, true, false);

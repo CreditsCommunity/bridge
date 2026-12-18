@@ -35,6 +35,11 @@
         final int[] failDays = new int[Mirror.MAX];
         /** Per mirror slot, as a submitter: condition divergences counted (kept across a new life of the record). */
         final int[] diverge = new int[Mirror.MAX];
+        /** Per slot, as a submitter: the last day its conditions (today's) and its report (yesterday's) counted for participation. */
+        final long[] condDay = new long[Mirror.MAX];
+        final long[] repDay = new long[Mirror.MAX];
+        /** Per slot, as a submitter: divergences counted since Outputs last took them (each costs one done in the open epoch). */
+        final int[] penal = new int[Mirror.MAX];
 
         static boolean isKind(String kind) {
             return K_CONDITIONS.equals(kind) || K_PARTICIPATION.equals(kind);
@@ -56,7 +61,20 @@
         void free(int s) {
             tallies.clearSubmitter(s);
             diverge[s] = 0;
+            condDay[s] = 0L;
+            repDay[s] = 0L;
+            penal[s] = 0;
             reset(s);
+        }
+
+        /** Slot s counts today's conditions or yesterday's report for participation once per day: true the first time. */
+        boolean credit(int s, boolean conditions, long day) {
+            long[] a = conditions ? condDay : repDay;
+            if (a[s] >= day) {
+                return false;
+            }
+            a[s] = day;
+            return true;
         }
 
         /** The subject of slot s is a new life: its values, decisions and runs go. */
@@ -86,11 +104,11 @@
          */
         String conditions(Mirror mir, int me, long period, String payload, long today, long attesters, int n) {
             if (period != today && period != today - 1) {
-                throw Err.err("time", "conditions are attested for the current or the previous UTC day");
+                throw Err.err("time", "period");
             }
             String[] items = payload.split(",", -1);
             if (items.length > Mirror.MAX) {
-                throw Err.err("limit", "at most " + Mirror.MAX + " relayers");
+                throw Err.err("limit", "entries");
             }
             int[] subjects = new int[items.length];
             int[][] values = new int[items.length][];
@@ -99,26 +117,26 @@
                 String it = items[i];
                 int c = it.indexOf(':');
                 if (c < 0 || it.length() != c + 1 + ELEMS) {
-                    throw Err.err("mismatch", "an entry is id:DTFB");
+                    throw Err.err("mismatch", "entry");
                 }
                 long id = number(it.substring(0, c));
                 if (id <= prev) {
-                    throw Err.err("mismatch", "entries sorted by id, once each");
+                    throw Err.err("mismatch", "order");
                 }
                 prev = id;
                 int s = mir.slotOfId(id);
                 if (s < 0 || !mir.subject(s)) {
-                    throw Err.err("mismatch", "relayer " + id + " is not Applied, Active or Inactive");
+                    throw Err.err("mismatch", "subject");
                 }
                 values[i] = new int[ELEMS];
                 for (int k = 0; k < ELEMS; k++) {
                     char ch = it.charAt(c + 1 + k);
                     if (ch != '1' && ch != '0' && ch != 'u') {
-                        throw Err.err("mismatch", "a value is 1, 0 or u");
+                        throw Err.err("mismatch", "value");
                     }
                     values[i][k] = ch == '1' ? 1 : ch == '0' ? 0 : -1;
                     if (s == me && values[i][k] >= 0) {
-                        throw Err.err("mismatch", "the own entry is uuuu");
+                        throw Err.err("mismatch", "own entry");
                     }
                 }
                 subjects[i] = s;
@@ -160,7 +178,9 @@
         private void diverged(long mask, long day, int subject, int index) {
             for (long m = mask; m != 0; m &= m - 1) {
                 int slot = Long.numberOfTrailingZeros(m);
-                diverge[slot] += tallies.divergencePairs(K_CONDITIONS, day, slot, subject, index);
+                int k = tallies.divergencePairs(K_CONDITIONS, day, slot, subject, index);
+                diverge[slot] += k;
+                penal[slot] += k;
             }
         }
 
@@ -219,34 +239,34 @@
         String participation(Trust trust, int me, long period, String payload, long today, long attesters, int n) {
             String[] f = payload.split("\\|", -1);
             if (f.length != 5) {
-                throw Err.err("mismatch", "day|chunkIndex|chunkCount|listHash|wallets");
+                throw Err.err("mismatch", "fields");
             }
             long day = number(f[0]);
             if (day != period) {
-                throw Err.err("mismatch", "the payload day differs from the period");
+                throw Err.err("mismatch", "day");
             }
             int chunk = (int) Math.min(number(f[1]), 99L);
             int count = (int) Math.min(number(f[2]), 99L);
             if (count < 1 || count > MAX_WALLETS / CHUNK || chunk >= count) {
-                throw Err.err("mismatch", "chunkIndex < chunkCount <= " + MAX_WALLETS / CHUNK);
+                throw Err.err("mismatch", "chunk");
             }
             byte[] listHash = Enc.bytes(f[3], 32, "mismatch");
             String[] ws = f[4].isEmpty() ? new String[0] : f[4].split(",", -1);
             if (ws.length > CHUNK || (chunk < count - 1 && ws.length != CHUNK) || (ws.length == 0 && count != 1)) {
-                throw Err.err("mismatch", "a chunk holds " + CHUNK + " wallets, the last one 1 to " + CHUNK);
+                throw Err.err("mismatch", "wallets");
             }
             byte[] keys = new byte[32 * ws.length];
             for (int i = 0; i < ws.length; i++) {
                 System.arraycopy(Enc.credits(ws[i]), 0, keys, 32 * i, 32);
             }
             if (!sortedKeys(keys)) {
-                throw Err.err("mismatch", "wallets sorted by key, once each");
+                throw Err.err("mismatch", "order");
             }
             if (day >= today || day < today - Trust.WINDOW) {
-                throw Err.err("time", "a report is for one of the " + Trust.WINDOW + " days before today");
+                throw Err.err("time", "day");
             }
             if (count == 1 && !java.util.Arrays.equals(Enc.hash(keys), listHash)) {
-                throw Err.err("mismatch", "listHash is not the keccak of the list");
+                throw Err.err("mismatch", "listHash");
             }
             byte[] hash = Enc.hash(payload.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
             tallies.removeBefore(K_PARTICIPATION, today - Trust.WINDOW);
@@ -290,10 +310,10 @@
                 }
             }
             if (candidate) {
-                throw Err.err("mismatch", "the chunks of day " + day + " are not one list of keccak listHash");
+                throw Err.err("mismatch", "chunks");
             }
             if (waiting() >= MAX_BODIES) {
-                throw Err.err("limit", "at most " + MAX_BODIES + " report chunks waiting for their other chunk");
+                throw Err.err("limit", "bodies");
             }
             t.states[i] = ExactTally.ACCEPTED;
             t.info[i] = Enc.concat(head, keys);

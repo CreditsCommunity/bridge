@@ -90,15 +90,16 @@ final class AttestTest {
         m.apply(status(101, 105, node(5), 4), T0);
         m.apply(status(102, 109, node(9), 6), T0 + 1);
         Check.throwsPrefix("limit", () -> m.apply(status(103, 500, node(70), 0), T0 + 7 * DAY - 1));
-        // after 7 days the lowest seq goes (slot 5, seq 101): its slot is freed and renewed, the floor rises to 101
+        // after 7 days the lowest seq goes (slot 5, seq 101): its slot is freed and renewed, a tombstone keeps seq 101 for its wallet
         long[] r = m.apply(status(104, 500, node(70), 0), T0 + 7 * DAY);
         Check.eq(1L, r[0]);
         Check.eq(1L << 5, r[1]);
         Check.eq(1L << 5, r[2] & (1L << 5));
         Check.eq(5, m.slot(node(70)));
         Check.eq(-1, m.slot(node(5)));
-        Check.eq(101L, m.floor);
-        // an older status of the evicted wallet never brings it back; one above the floor is a new wallet
+        Check.eq(0L, m.floor);
+        Check.eq(101L, m.tombs.get(CsUsdcAttest.Enc.of(node(5))));
+        // an older status of the evicted wallet never brings it back; one above its tombstone is a new life
         Check.eq(0L, m.apply(status(50, 105, node(5), 1), T0 + 8 * DAY)[0]);
         Check.isTrue(!m.appliable(node(5), 101));
         Check.isTrue(m.appliable(node(5), 102));
@@ -106,6 +107,40 @@ final class AttestTest {
         Check.isTrue(!m.appliable(node(0), 1));
         // a wallet that is held is judged by its own seq, never the floor
         Check.eq(1L, m.apply(status(60, 100, node(0), 2), T0 + 8 * DAY)[0]);
+    }
+
+    /** Two wallets whose statuses arrive out of order across an eviction: only the evicted wallet's old ones are stale. */
+    static void testDelayedStatusOfAnotherWalletStillAppliesAfterAnEviction() {
+        CsUsdcAttest.Mirror m = mirror(CsUsdcAttest.Mirror.MAX);
+        m.apply(status(500, 105, node(5), 4), T0);                       // node 5 Exited at seq 500
+        m.apply(status(501, 106, node(6), 4), T0);
+        // node 80 takes the slot of node 5 (the lowest seq): a tombstone of seq 500 stays for node 5
+        Check.eq(1L << 5, m.apply(status(502, 900, node(80), 0), T0 + 8 * DAY)[1]);
+        Check.eq(500L, m.tombs.get(CsUsdcAttest.Enc.of(node(5))));
+        Check.eq(0L, m.floor);
+        // wallet 81 (unknown) has a status of seq 40, relayed late: it still applies, below the evicted seq
+        Check.eq(1L << 6, m.apply(status(40, 901, node(81), 1), T0 + 8 * DAY)[1]);
+        Check.eq(6, m.slot(node(81)));
+        // node 5's own older status is stale, a newer one (a new life) applies and drops its tombstone
+        Check.eq(0L, m.apply(status(499, 105, node(5), 1), T0 + 9 * DAY)[0]);
+        Check.eq(0L, m.apply(status(500, 105, node(5), 1), T0 + 9 * DAY)[0]);
+        m.apply(status(503, 902, node(81), 4), T0 + 9 * DAY);
+        Check.eq(1L, m.apply(status(504, 903, node(5), 0), T0 + 17 * DAY)[0]);
+        Check.isTrue(m.tombs.get(CsUsdcAttest.Enc.of(node(5))) == null);
+    }
+
+    static void testTombstonesAreBoundedAndTheOldestRaisesTheFloor() {
+        CsUsdcAttest.Mirror m = mirror(CsUsdcAttest.Mirror.MAX);
+        long t = T0;
+        // 257 evictions (each victim Exited for 7 days): the lowest tombstone is dropped and the floor rises to its seq
+        for (int i = 0; i <= CsUsdcAttest.Mirror.TOMBS; i++) {
+            int slot = i % CsUsdcAttest.Mirror.MAX;
+            m.apply(status(1000 + 3 * i, 5000 + i, m.recs[slot].node, 4), t);
+            t += 8 * DAY;
+            m.apply(status(1001 + 3 * i, 7000 + i, node(200 + i), 0), t);
+        }
+        Check.isTrue(m.tombs.size() <= CsUsdcAttest.Mirror.TOMBS);
+        Check.isTrue(m.floor >= 1000L);
     }
 
     static void testStatusAboveSevenIsNotCanonical() {
@@ -464,6 +499,7 @@ final class AttestTest {
     }
 
     static void testTypesCoverReceivedAndEmitted() {
-        TypesCheck.covers(CsUsdcAttest.Cert.TYPES, new String[] {"RelayerStatus"}, new String[] {});
+        TypesCheck.covers(CsUsdcAttest.Cert.TYPES, new String[] {"RelayerStatus", "Decision"},
+                new String[] {"ConditionsDay", "RelayerFlag", "Participation"});
     }
 }

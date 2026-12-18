@@ -13,7 +13,8 @@ import java.util.Arrays;
  * at `T` members of the copy, a negative one at a majority. The mirror of Registry's relayer records (RelayerStatus,
  * majority, `statuses` target end) says who the subjects are. No bond, no CS, no pause: `payable` throws. Task 27 builds
  * the genesis, the copy, the mirror, `attest` and the getters; Task 28 the outputs (ConditionsDay, the conditions flag,
- * Participation) and the decisions (versions, delegation parameters, block). Getters answer compact JSON.
+ * Participation: Outputs) and the decisions (versions, delegation parameters, block: Policy). Getters answer
+ * compact JSON; the certified outputs are `|` texts like Mint's.
  */
 public class CsUsdcAttest extends SmartContract {
 
@@ -26,13 +27,24 @@ public class CsUsdcAttest extends SmartContract {
     static final int[] ROLES = {Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.SOURCE, Chan.TARGET};
     static final int SETS = 0;
     static final int STATUSES = 1;
+    static final int FLAGS = 2;
+    static final int CONDITIONS_DAYS = 3;
+    static final int PARTICIPATION = 4;
+    static final int DECISIONS = 5;
 
     final Core core = new Core();
     final Mirror mirror = new Mirror();
     final Attest attest = new Attest();
     final Trust trust = new Trust();
-    /** Admitted versions: version -> the time it retires (Long.MAX_VALUE: none). The genesis versions; Task 28 adds the decisions. */
-    final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
+    final Decisions decisions = new Decisions();
+    /** The admitted versions (the genesis ones, then the decisions), the parameters and the block flag. */
+    final Policy params = new Policy();
+    final Flags flags = new Flags(Outputs.SOURCE);
+    final Outputs out = new Outputs();
+    /** Received Decision proposal ids (counting only, Decision 18) and the last 16 applied below that window (getCertDone: late). */
+    final SeqWin decisionWin = new SeqWin();
+    final long[] late = new long[16];
+    int lateAt;
     /** Received RelayerStatus seqs (counting only, Decision 18). */
     final SeqWin statusWin = new SeqWin();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -58,13 +70,26 @@ public class CsUsdcAttest extends SmartContract {
 
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot (copy
-     * nonce, §7.6). Then the gate (§5.12).
+     * nonce, §7.6), the expired versions (dropped, uncharged: at most 16), the decisions that are due, the participation
+     * expected of a new UTC day, the ConditionsDay of each ended day, the epochs ended 10 minutes ago and the conditions
+     * flags. Then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
         Budget b = core.budget();
         if (snap.due(now) && b.take()) {
             snap.take(now, new long[] {linked() ? core.copy.nonce : -1}, ends);
+        }
+        if (linked()) {
+            byte[] bridge = bridge();
+            long today = now / Attest.DAY_MS;
+            byte[][] nodes = core.copy.members().nodes;
+            params.prune(now, decisions.seqs.last);
+            decisions.runDue(now, false, params, b);
+            out.expectDay(today, now, core.genesis.t0, nodes, b);
+            out.conditionsDay(attest, mirror, today, ends[CONDITIONS_DAYS], bridge, b);
+            out.close(now, core.genesis.t0, nodes, ends[PARTICIPATION], bridge, b);
+            out.flagWork(flags, ends[FLAGS], bridge, attest, mirror, now, b);
         }
         AttestGate.check(method, linked());
         return now;
@@ -90,15 +115,14 @@ public class CsUsdcAttest extends SmartContract {
         byte[] node = Enc.key(initiator);
         int s = mirror.slot(node);
         if (core.copy.members().indexOfNode(node) < 0 || s < 0) {
-            throw Err.err("not relayer", "the caller is not a member of the signer set with a recorded status");
+            throw Err.err("not relayer", "caller");
         }
         return s;
     }
 
     /** An admitted version that has not retired (`version`). */
     private void checkVersion(String v, long now) {
-        Long r = v == null ? null : versions.get(v);
-        if (r == null || now >= r) {
+        if (!params.admitted(v, now)) {
             throw Err.err("version", "not admitted");
         }
     }
@@ -117,7 +141,7 @@ public class CsUsdcAttest extends SmartContract {
     public String attest(long period, String kind, String payload, String version) {
         long now = begin(AttestGate.M_ATTEST);
         if (!Attest.isKind(kind)) {
-            throw Err.err("mismatch", "unknown attestation kind");
+            throw Err.err("mismatch", "kind");
         }
         int me = member();
         checkVersion(version, now);
@@ -126,12 +150,18 @@ public class CsUsdcAttest extends SmartContract {
             ok = payload.charAt(i) > 0x20 && payload.charAt(i) < 0x7f;
         }
         if (!ok) {
-            throw Err.err("mismatch", "a payload is 1-4096 printable characters without spaces");
+            throw Err.err("mismatch", "payload");
         }
         long today = now / Attest.DAY_MS;
-        return Attest.K_CONDITIONS.equals(kind)
-                ? attest.conditions(mirror, me, period, payload, today, attesters(), core.copy.n())
+        boolean conditions = Attest.K_CONDITIONS.equals(kind);
+        String r = conditions ? attest.conditions(mirror, me, period, payload, today, attesters(), core.copy.n())
                 : attest.participation(trust, me, period, payload, today, attesters(), core.copy.n());
+        // participation of the epoch: today's conditions and yesterday's report count once per day; divergences cost one
+        if (!"evicted".equals(r) && period == (conditions ? today : today - 1)) {
+            out.credit(attest, mirror, me, conditions, period, now, core.genesis.t0);
+        }
+        out.penalize(attest, mirror, now, core.genesis.t0);
+        return r;
     }
 
     // ---- relay ---------------------------------------------------------------------------------
@@ -156,7 +186,7 @@ public class CsUsdcAttest extends SmartContract {
             core.copy.genesis(c.members, now);
             core.state = Core.ST_NORMAL;
             for (String v : core.genesis.versions) {
-                versions.put(v, Long.MAX_VALUE);
+                params.versions.put(v, Long.MAX_VALUE);
             }
             return "applied";
         }
@@ -169,10 +199,14 @@ public class CsUsdcAttest extends SmartContract {
             ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
             return r;
         }
+        Members m = core.copy.members();
+        if (c.type == Cert.C_DECISION) {
+            return decision(c, payload, Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), m.signers.length, now);
+        }
         if (c.type != Cert.C_RELAYER_STATUS) {
             throw Err.err("state", "type");
         }
-        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, core.copy.members(), 0L), core.copy.majority());
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), core.copy.majority());
         long[] r = mirror.apply(c, now);
         boolean first = statusWin.first(c.u64(0));
         for (int s = 0; s < Mirror.MAX; s++) {
@@ -190,13 +224,35 @@ public class CsUsdcAttest extends SmartContract {
         return r[0] == 0 ? "received" : "applied";
     }
 
+    /**
+     * A Decision (§5.9.3): admitVersion, retireVersion (key the version, empty value), param (delegationMin, minDonors,
+     * maxDonorShare) and block, a majority of the copy, on the `decisions.attest` target end (each proposal id once; Decisions
+     * checks the seq per (kind, key), 256 subjects at most). A version decision of a subject dropped after its 14 days
+     * with an id at or below `verFloor` is `done`.
+     */
+    private String decision(Cert c, String payload, long mask, int n, long now) {
+        int kind = c.u8(1);
+        int bar = payload.indexOf('|');
+        if ((kind == Policy.K_ADMIT || kind == Policy.K_RETIRE) && bar > 0
+                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar)) && c.u64(0) <= params.verFloor) {
+            throw Err.err("done", "seq");
+        }
+        String r = decisions.receive(c, payload, mask, n, now, false, params);
+        if (decisionWin.first(c.u64(0))) {
+            ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
+        } else {
+            late[lateAt++ & 15] = c.u64(0) + 1;
+        }
+        return r;
+    }
+
     // ---- getters -------------------------------------------------------------------------------
 
     private long today() {
         return Math.max(getBlockchainTimeMills(), core.lastTime) / Attest.DAY_MS;
     }
 
-    /** {"state","copyNonce","n","t","relayers"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; the records of the mirror. */
+    /** {"state","copyNonce","n","t","relayers","blocked"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; the records of the mirror. */
     @Getter
     public String getState() {
         int records = 0;
@@ -205,7 +261,7 @@ public class CsUsdcAttest extends SmartContract {
         }
         return Json.obj().put("state", core.state).put("copyNonce", linked() ? core.copy.nonce : -1L)
                 .put("n", linked() ? core.copy.n() : 0).put("t", linked() ? core.copy.t() : 0)
-                .put("relayers", records).end();
+                .put("relayers", records).put("blocked", params.blocked).end();
     }
 
     /**
@@ -234,7 +290,7 @@ public class CsUsdcAttest extends SmartContract {
     @Getter
     public String getAttestation(String kind, long period, int chunk) {
         if (!Attest.isKind(kind)) {
-            throw Err.err("mismatch", "unknown attestation kind");
+            throw Err.err("mismatch", "kind");
         }
         return attest.tallies.json(kind, period, chunk, linked() ? attesters() : 0L);
     }
@@ -253,6 +309,45 @@ public class CsUsdcAttest extends SmartContract {
     public String getReportDays() {
         long d = today();
         return Json.obj().put("baseDay", d).raw("days", trust.days(d)).end();
+    }
+
+    /** getFlag(nodeWallet, reason) on flags.attest: {"seq","on","at"}, all 0 for a flag never set (reason 2: conditions). */
+    @Getter
+    public String getFlag(String nodeWallet, int reason) {
+        return flags.json(Enc.key(nodeWallet), reason);
+    }
+
+    /** The ConditionsDay of an ended day as day|payloadHash|payload (payload the ids sorted, `,`-joined), "" when none (or once 4 later ones exist). */
+    @Getter
+    public String getConditionsDay(long day) {
+        String t = out.days.get(day);
+        return t == null ? "" : t;
+    }
+
+    /** The Participation of a closed epoch as epoch|source|payloadHash|payload (payload nodeWallet:done:expected,...), "" before it closes (or once 4 later ones closed). */
+    @Getter
+    public String getParticipation(long epoch) {
+        String t = out.closed.get(epoch);
+        return t == null ? "" : t;
+    }
+
+    /** {"delegationMin","minDonors","maxDonorShare","blocked","pending"}: what the relayers read for the D condition; pending decisions. */
+    @Getter
+    public String getParams() {
+        return Json.obj().put("delegationMin", BigDecimal.valueOf(params.delegationMin, 6).toPlainString())
+                .put("minDonors", params.minDonors).put("maxDonorShare", BigDecimal.valueOf(params.maxShare, 6).toPlainString())
+                .put("blocked", params.blocked).put("pending", decisions.pending.size()).end();
+    }
+
+    /** The admitted versions: [{"version","retiresAt"}] (-1 = not retiring). */
+    @Getter
+    public String getVersions() {
+        StringBuilder b = new StringBuilder("[");
+        for (java.util.Map.Entry<String, Long> e : params.versions.entrySet()) {
+            b.append(b.length() == 1 ? "" : ",").append(Json.obj().put("version", e.getKey())
+                    .put("retiresAt", e.getValue() == Long.MAX_VALUE ? -1L : e.getValue()).end());
+        }
+        return b.append(']').toString();
     }
 
     @Getter
@@ -282,7 +377,8 @@ public class CsUsdcAttest extends SmartContract {
 
     /**
      * By Decision 7 keys: Genesis, SignerSet (nonce) none|applied; RelayerStatus (nodeWallet:seq) applied when it is the
-     * mirror's last for the wallet, else received, late, stale or none by the `statuses` window.
+     * mirror's last for the wallet, else received, late, stale or none by the `statuses` window; Decision (proposalId)
+     * pending <ms>, applied (received in the window), late (applied below the window, one of the last 16) or none.
      */
     @Getter
     public String getCertDone(String type, String key) {
@@ -299,6 +395,22 @@ public class CsUsdcAttest extends SmartContract {
                 }
                 long seq = Long.parseLong(key.substring(c + 1));
                 return statusWin.receipt(seq, seq == mirror.seq(node), mirror.appliable(node, seq));
+            case "Decision":
+                long n = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
+                for (Decisions.Pending p : decisions.pending) {
+                    if (p.proposalId == n) {
+                        return "pending " + p.due;
+                    }
+                }
+                if (n >= 0 && n < decisionWin.below) {
+                    for (long x : late) {
+                        if (x == n + 1) {
+                            return "late";
+                        }
+                    }
+                    return "none";
+                }
+                return decisionWin.receipt(n, true, true);
             default:
                 throw Err.err("state", "type");
         }

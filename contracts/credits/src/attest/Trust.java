@@ -59,7 +59,7 @@
         void acceptReport(long day, byte[] keys, long today) {
             long b0 = base(today);
             if (day >= b0 || day < b0 - WINDOW) {
-                throw Err.err("time", "a report is for one of the " + WINDOW + " days before today");
+                throw Err.err("time", "day");
             }
             shift(today);
             int bit = 1 << (int) (baseDay - 1 - day);
@@ -68,7 +68,7 @@
                 fresh += Recs.find(recentTrusted, TR, Recs.slice(keys, o, 32), 32) < 0 ? 1 : 0;
             }
             if (recentTrusted.length / TR + fresh > MAX) {
-                throw Err.err("limit", "at most " + MAX + " wallets in the reports of the last " + WINDOW + " days");
+                throw Err.err("limit", "wallets");
             }
             reportDays |= bit;
             for (int o = 0; o < keys.length; o += 32) {

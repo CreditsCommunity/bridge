@@ -38,11 +38,11 @@ def test_genesis_wrong_set0_hash_once_and_before_it(deploy, clock):
     # before the genesis: every other type and `attest` are `state`
     c2.fails(who, "relay", *relay_args(s.cert("RelayerStatus", [1, 1, cm.key("n"), 1, cm.key("c"), 0, 0])), prefix="state")
     c2.fails(who, "attest", cm.L(1), cm.S(K_COND), cm.S("1:1111"), cm.S(VERSION), prefix="state")
-    assert json.loads(c2.get("getState")) == {"state": 0, "copyNonce": -1, "n": 0, "t": 0, "relayers": 0}
+    assert json.loads(c2.get("getState")) == {"state": 0, "copyNonce": -1, "n": 0, "t": 0, "relayers": 0, "blocked": False}
     assert c2.get("getAttestation", cm.S(K_COND), cm.L(1), cm.I(0)) == ""
     assert c2.relay(who, cert) == "applied"
     c2.fails(who, "relay", *relay_args(cert), prefix="done")
-    assert json.loads(c2.get("getState")) == {"state": 3, "copyNonce": 0, "n": 3, "t": 2, "relayers": 0}
+    assert json.loads(c2.get("getState")) == {"state": 3, "copyNonce": 0, "n": 3, "t": 2, "relayers": 0, "blocked": False}
     assert c2.get("getCertDone", cm.S("Genesis"), cm.S("0")) == "applied"
     assert c2.get("getGenesis") != ""
 
@@ -359,15 +359,14 @@ def test_registry_statuses_relay_into_attest_and_the_channel_matches(deploy, clo
 # ---- types ---------------------------------------------------------------------------------------------------------
 
 def test_types_cover_received_and_emitted():
-    """The manifest lists exactly what Attest receives and emits in this task (RelayerStatus), plus SignerSet and
-    Genesis; the gen file carries those type strings and nulls the others. Task 28 adds Decision (received) and
-    ConditionsDay, RelayerFlag and Participation (emitted)."""
+    """The manifest lists exactly what Attest receives (RelayerStatus, Decision) and emits (ConditionsDay, RelayerFlag,
+    Participation), plus SignerSet and Genesis; the gen file carries those type strings and nulls the others."""
     manifest = json.loads((CREDITS / "manifest.json").read_text())["contracts"]["CsUsdcAttest"]
-    assert sorted(manifest["types"]) == ["RelayerStatus"] and manifest["wave"] == 2
+    assert sorted(manifest["types"]) == ["ConditionsDay", "Decision", "Participation", "RelayerFlag", "RelayerStatus"]
+    assert manifest["wave"] == 2 and "bounds" not in manifest
     gen = (CREDITS / "gen" / "CsUsdcAttest.java").read_text()
-    for name in ("VaultView", "Mint", "Burn", "ExchangeCredit", "ExchangeDebits", "Slashed", "RelayerFlag", "ConditionsDay",
-                 "VoteOutcome", "BootstrapConditions", "Participation", "Payees", "Payout", "Decision", "FalseClaim",
-                 "BondClear", "BandDay", "MintOrder"):
+    for name in ("VaultView", "Mint", "Burn", "ExchangeCredit", "ExchangeDebits", "Slashed", "VoteOutcome",
+                 "BootstrapConditions", "Payees", "Payout", "FalseClaim", "BondClear", "BandDay", "MintOrder"):
         assert f"null, // type:{name}\n" in gen, name
-    for name in ("SignerSet", "Genesis", "RelayerStatus"):
+    for name in ("SignerSet", "Genesis", "RelayerStatus", "Decision", "ConditionsDay", "RelayerFlag", "Participation"):
         assert f"\"{name}(" in gen and f"null, // type:{name}\n" not in gen

@@ -81,10 +81,10 @@
       "outer": "src/attest/Outer.java",
       "wave": 2,
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"],
-      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Mirror", "Tallies", "Trust", "Attest", "AttestGate"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Json", "Flags", "Mirror", "Tallies", "Trust", "Attest", "Policy", "Outputs", "AttestGate"],
       "forbid": [],
-      "types": ["RelayerStatus"],
-      "bounds": "pending:T28"
+      "types": ["RelayerStatus", "Decision", "ConditionsDay", "RelayerFlag", "Participation"],
+      "l6": true
     }
   }
 }

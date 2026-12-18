@@ -26,6 +26,7 @@ DAY = 86_400_000
 HOUR = 3_600_000
 APPLIED, ACTIVE, INACTIVE, EXITING, EXITED, SLASHED, REJECTED, CANCELLED = range(8)
 K_COND, K_PART = "conditions", "participation"
+K_PARAM, K_ADMIT, K_RETIRE, K_BLOCK = 1, 2, 3, 9
 
 
 def wallet(i):
@@ -83,6 +84,19 @@ class A:
     def refused_cert(self, cert, prefix):
         return self.c.fails(self.relayer, "relay", cm.S(cert.type), cm.S(cert.fields), cm.S(cert.payload),
                             cm.S(cert.sigs), prefix=prefix)
+
+    # ---- decisions ----
+    def decision(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+        return self.signer.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value),
+                                             executed_at], f"{key}|{value}",
+                                signers=self.maj() if signers is None else signers)
+
+    def decide(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+        return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
+
+    def getj(self, getter, *args):
+        t = self.c.get(getter, *args)
+        return json.loads(t) if t else {}
 
     # ---- attest ----
     def args(self, period, kind, payload, version=VERSION):

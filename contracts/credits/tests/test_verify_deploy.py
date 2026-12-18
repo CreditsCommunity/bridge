@@ -111,3 +111,21 @@ def test_final_cap_matches_manifest_and_contract():
     assert re.search(rf"static final long HOLDER_CAP = {want}L;", gen)
     assert "static final int MAX_HOLDERS = (int) HOLDER_CAP;" in gen
     assert (CREDITS / "src" / "token" / "Outer.java").read_text().count(f"HOLDER_CAP = {want}L;") == 1
+
+
+def test_final_withdrawal_bucket_matches_manifest_and_contract():
+    """Task 22: a non-test Custody deploy keeps WITHDRAWAL_BUCKET at 256 (the vault's proof depth follows it); the bucket
+    variants of the tests (4) build only as non-deploy builds."""
+    import json
+    import re
+    build = verify_deploy.build
+    want = build.FINAL_CONSTS["CsUsdcCustody"]["WITHDRAWAL_BUCKET"]
+    manifest = json.loads((CREDITS / "manifest.json").read_text())
+    assert manifest["consts"]["WITHDRAWAL_BUCKET"]["default"] == want + "L"
+    assert re.search(rf"static final long WITHDRAWAL_BUCKET = {want}L;", (CREDITS / "gen" / "CsUsdcCustody.java").read_text())
+    build.check_final("CsUsdcCustody", {"WITHDRAWAL_BUCKET": "256"}, True)
+    build.check_final("CsUsdcCustody", {"WITHDRAWAL_BUCKET": "256L"}, True)
+    build.check_final("CsUsdcCustody", {"WITHDRAWAL_BUCKET": "4"}, False)
+    import pytest
+    with pytest.raises(build.Fail, match="WITHDRAWAL_BUCKET"):
+        build.check_final("CsUsdcCustody", {"WITHDRAWAL_BUCKET": "4"}, True)

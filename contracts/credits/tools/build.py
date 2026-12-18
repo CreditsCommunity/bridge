@@ -274,7 +274,7 @@ def sha256_classes(classes):
 
 # Constants a non-test (deploy) build may not change (Task 19): Token's holder cap is the one
 # StateBudgetTest.testTokenWorstCase computed (the largest multiple of 500 keeping the worst-case state within 1.2 MB).
-FINAL_CONSTS = {"CsUsdcToken": {"HOLDER_CAP": "22000"}}
+FINAL_CONSTS = {"CsUsdcToken": {"HOLDER_CAP": "22000"}, "CsUsdcCustody": {"WITHDRAWAL_BUCKET": "256"}}
 
 
 def check_final(name, consts, deploy):

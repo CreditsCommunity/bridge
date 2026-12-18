@@ -273,6 +273,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
 | **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **86,184** | 26 | **88,125** (88,203 / 88,125) |
 | **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **81,226** | 32 | **83,307** |
+| **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -701,6 +702,41 @@ forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerF
   of `Flags.MAX`), `matrix/rows_mint.py` (`Decision` rows `Mint(block|param|minDeposit|conflict)`) and the bounds builder
   `tests/bounds/mint.py`.
 
+## Custody (`CsUsdcCustody`, wave 2; Tasks 22-23)
+
+Custody keeps the withdrawal records and the roots the vault's claims are checked against (§5.6.1, §5.6.2). Task 22 builds
+the genesis (SET0_HASH, no cap rules: Custody holds no vault view), the signer-set copy, `Burn`, the decisions and the
+getters; Task 23 adds the proof of a false signature, the signer history and the false-claim records. Modules
+`lib/Roots` (S6: leaves in id order, a bucket root when the bucket's last id is created, a fold root when its last bucket
+root exists; only the open bucket's leaves, the open fold's bucket roots and the fold roots are kept), `custody/Withdrawals`
+(packed records, kind 0: 69 B, kind 1: 121 B; the claim hash recomputed from them, never stored; `claimHash`, the vault's
+`hashStruct(Claim)`) and `custody/CustodyGate` (named so because `exchange/Gate` holds the name). Wave 2, forbids `Json`,
+types `Burn Decision` received and `FalseClaim` emitted. The constant `WITHDRAWAL_BUCKET` (256; a manifest constant, a
+test variant 4) is final for a deploy (`build.FINAL_CONSTS`: the vault's proof depth follows it).
+
+- **`relay`** (open in every state; no pause, no block): Genesis before Normal, then `SignerSet` (`sets` target end), `Burn`
+  (a majority, `withdrawalId` = `nextWithdrawalId`: a lower id `done`, a gap `state`; net 0 `amount`, kind fields that do
+  not fit the kind `mismatch`; `burns` target end), `Decision` (`decisions.custody`, one `SeqWin`). Any other type `state`.
+- **Keep rule**: 256-511 records in full; when 512 are kept the oldest 256 are dropped (their bucket root exists); 1,024
+  bucket roots fold into one fold root, at most 256 folds (`limit`, before any change, about 67 M withdrawals).
+- **`creditsConfirmations`** is the only `param` key (10 initially; 10 to 10,000, `cap`; a whole number, `mismatch`; any other
+  key or kind, `block` included, `state`). The spec does not say which direction is risk-raising: a lower depth makes the
+  relayers sign sooner, so a lowering waits 7 days and a raise applies at once (SPEC-AMEND T38).
+  `proofDepth = max(100, 10 x creditsConfirmations)` blocks of 2 s.
+- **Channels** in table order: `burns` t, `sets` t, `falseClaims` s (Task 23), `decisions.custody` t.
+- **Getters** (text): `getState` (`state|copyNonce|t0|nextWithdrawalId`), `getParams` (`creditsConfirmations|proofDepthMs`),
+  `getWithdrawal(id)` (`id|kind|from|to|creditsTo|fallback|amount|time|hash`, "" when not kept),
+  `getWithdrawalsFrom(id, n)` (n at most 100), `getWithdrawalRoot(bucket)` (while its fold is open),
+  `getWithdrawalFoldRoot(fold)`, `getNextWithdrawalId`, `claimHash(...)`, `getSignerSet`, `getGenesis`, `getSnapshot`,
+  `getChannels`, `getTime`, `getCertDone` (Genesis, SignerSet, Burn, Decision).
+- **Size** (Task 22): 61,287 B pruned (stream 63,336 B); Task 23 adds `Proof`, `History` and `FalseClaims`.
+- **State** (`StateBudgetTest.testCustodyWorstCase`): 177,670 B with 511 records, 1,023 bucket roots, 256 fold roots, the
+  open bucket's leaves, 16 pending decisions, 256 subjects and a copy of 64 (target 250 KB; Task 23 adds the history and the
+  false claims).
+- Tests: `tests/unit.sh custody` (`WithdrawalsTest`, `StateBudgetTest`), `tests/unit.sh lib` (`RootsTest`),
+  `tests/harness/custody/` (`test_records.py`, `test_genesis.py`; the fold and its `limit` use a text patch of `ROOT_FOLD` and
+  `MAX_FOLDS` on the bucket-4 build), `matrix/rows_custody.py` (`Genesis`, `SignerSet`, `Burn`, `Decision(param)`).
+
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 
 Relayer CS bonds (spec §5.6.3-§5.6.5, §5.14 step 6). Modules: `shared/Bind` (the `Bind` and `Leave` messages,
@@ -894,10 +930,10 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 |---|---|
 | `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
-| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`) |
+| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21) |
+| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21; Custody's `Genesis`, `SignerSet`, `Burn` and `Decision` of kind `param` from Task 22) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

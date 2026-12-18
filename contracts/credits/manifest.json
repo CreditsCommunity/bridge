@@ -8,7 +8,8 @@
     "MIN_BOND": {"type": "long", "default": "50000L"},
     "BOND_MIN_PAYMENT": {"type": "long", "default": "10000L"},
     "PROBE_PAD": {"type": "long", "default": "0L"},
-    "HOLDER_CAP": {"type": "long", "default": "22000L"}
+    "HOLDER_CAP": {"type": "long", "default": "22000L"},
+    "WITHDRAWAL_BUCKET": {"type": "long", "default": "256L"}
   },
   "contracts": {
     "CsUsdcLib": {
@@ -16,7 +17,7 @@
       "test": true,
       "prune": false,
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
-      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Claims", "Json", "Merkle", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Flags", "Bind", "VaultView"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Claims", "Json", "Merkle", "Roots", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Flags", "Bind", "VaultView"],
       "forbid": []
     },
     "CsUsdcProbe": {
@@ -58,6 +59,15 @@
       "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "VaultView", "Flags", "Mints", "Orders", "MintParams", "Witness", "MintGate"],
       "forbid": ["Json"],
       "types": ["VaultView", "Mint", "MintOrder", "Decision", "RelayerFlag", "Participation"]
+    },
+    "CsUsdcCustody": {
+      "outer": "src/custody/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN", "WITHDRAWAL_BUCKET"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Claims", "Merkle", "Roots", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Withdrawals", "CustodyGate"],
+      "forbid": ["Json"],
+      "types": ["Burn", "Decision", "FalseClaim"],
+      "bounds": "pending:T23"
     }
   }
 }

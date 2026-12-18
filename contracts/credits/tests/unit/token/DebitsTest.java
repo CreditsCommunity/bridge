@@ -146,9 +146,9 @@ final class DebitsTest {
         long[][] r = {d(0, 0, 1, 400_000L), d(1, 0, 0, 600_000L)};
         byte[][] w = {C, B};
         l.shortfall(0, 1);
-        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "7", 1, 0L, 0L);       // another id: still short
+        decide(l, "7", 1);       // another id: still short
         Check.eq(1L, l.debits(r, w, false));
-        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "1,9", 2, 0L, 0L);
+        decide(l, "1,9", 2);
         Check.eq("1|0|1|1,9|0.000000", l.shortfallsText());
         Check.eq(-1L, l.debits(r, w, true));
         Check.eq(400_000L, l.of(C));
@@ -161,6 +161,37 @@ final class DebitsTest {
         Check.eq(2L, l.paid);
         Check.eq(l.residuals + l.writtenOff, Math.max(0, l.of(EX)) + 1); // I23 after a bug: + the loss = + written off
         i5i23Loss(l, 1, B, C);
+    }
+
+    /** A voidShortfall that arrived (risk, which binds it to the refused range) and is applied. */
+    static void decide(CsUsdcToken.Ledger l, String ids, long proposal) {
+        l.risk(CsUsdcToken.K_VOID_SHORTFALL, "", ids);
+        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", ids, proposal, 0L, 0L);
+    }
+
+    /**
+     * A decision that arrived while refused range 0..1 was pending is bound to it: it names 2; once 0..1 applied and a
+     * later shortfall at debit 2 made a new range pending, it applies as a no-op (Task 18 review).
+     */
+    static void testVoidShortfallBoundToItsRange() {
+        CsUsdcToken.Ledger l = new CsUsdcToken.Ledger();
+        l.open(0, B, ONE, 0L, 0L);
+        l.credit(EX, ONE - 1);
+        long[][] r = {d(0, 0, 1, 400_000L), d(1, 0, 0, 600_000L)};
+        byte[][] w = {C, B};
+        l.shortfall(0, 1);
+        l.risk(CsUsdcToken.K_VOID_SHORTFALL, "", "2");                  // D arrives under range 0 (names 2)
+        l.credit(EX, 1);                                                 // the bug is repaired
+        Check.eq(-1L, l.debits(r, w, true));                             // 0..1 applies
+        Check.eq(2L, l.nextDebit);
+        l.open(1, B, ONE, 0L, 0L);
+        l.credit(EX, ONE - 1);
+        Check.eq(2L, l.debits(new long[][] {d(2, 1, 0, ONE)}, new byte[][] {B}, false));
+        l.shortfall(2, 2);                                               // a later range is pending
+        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "2", 2, 0L, 0L);       // D (names 2) applies now
+        Check.eq(0, l.voided.length);
+        Check.eq("2|2|2||0.000000", l.shortfallsText());
+        Check.eq(2L, l.debits(new long[][] {d(2, 1, 0, ONE)}, new byte[][] {B}, false));   // still refused
     }
 
     /** I5 exact, and EXCHANGE + loss = Σ residuals + written off (spec l.3177). */
@@ -177,7 +208,7 @@ final class DebitsTest {
     static void testNamedCoveredDebitPaid() {
         CsUsdcToken.Ledger l = three();
         l.shortfall(0, 0);
-        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "0,1", 1, 0L, 0L);
+        decide(l, "0,1", 1);
         Check.eq(2, l.voided.length);
         Check.eq(-1L, l.debits(new long[][] {d(0, 0, 0, 4 * ONE), d(1, 2, 2, ONE)}, new byte[][] {A, EX}, true));
         Check.eq(4 * ONE, l.of(A));
@@ -201,7 +232,7 @@ final class DebitsTest {
         byte[][] w = {A, A, EX, EX};
         Check.eq(1L, l.debits(r, w, false));                             // credit 0's backing: 2 − 1 = 1 for debit 0
         l.shortfall(0, 1);
-        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "1,2,3", 1, 0L, 0L);
+        decide(l, "1,2,3", 1);
         Check.eq(-1L, l.debits(r, w, false));
         Check.eq(-1L, l.debits(r, w, true));
         // debit 0: backing 2 − 1 = 1, paid 1; debit 1: backing 1 − 1 = 0, nothing; debit 2: backing 1, paid 0.4;
@@ -223,7 +254,7 @@ final class DebitsTest {
         long[][] r = {d(0, 0, 1, 400_000L), d(1, 0, 0, 600_000L)};
         byte[][] w = {C, B};
         l.shortfall(0, 1);
-        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "1,2", 1, 0L, 0L);     // 2 lies beyond the range 0..1
+        decide(l, "1,2", 1);     // 2 lies beyond the range 0..1
         Check.eq(2, l.voided.length);
         Check.eq(-1L, l.debits(r, w, true));
         Check.eq(0, l.voided.length);
@@ -245,7 +276,7 @@ final class DebitsTest {
         byte[][] w = {B};
         Check.eq(0L, l.debits(r, w, false));
         l.shortfall(0, 0);
-        l.apply(CsUsdcToken.K_VOID_SHORTFALL, "", "0", 1, 0L, 0L);
+        decide(l, "0", 1);
         Check.eq(-1L, l.debits(r, w, true));
         Check.eq(2 * ONE, l.of(B));
         Check.eq(3 * ONE, l.writtenOff);
@@ -274,6 +305,7 @@ final class DebitsTest {
         l.apply(13, "", "1,3", 1, 0L, 0L);                               // applied with no pending range: nothing kept
         Check.eq(0, l.voided.length);
         l.shortfall(1, 3);
+        l.risk(13, "", "1,3,64");
         l.apply(13, "", "0,1,3,64,65", 2, 0L, 0L);
         Check.eq("1,3,64", l.shortfallsText().split("\\|")[3]);
     }

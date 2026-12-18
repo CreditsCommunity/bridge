@@ -24,6 +24,7 @@ EXCHANGE = cm.b58(bytes(32))
 NAMES = ("token", "custody", "exchange", "attest", "tally", "gov", "bonds", "mint")
 K_PARAM, K_BLOCK, K_MIGRATION, K_CONFLICT, K_VOID_SHORTFALL = 1, 9, 10, 11, 13
 WEEK = 7 * 86_400_000
+DAY = 86_400_000
 # The injected bug of the shortfall tests (spec §5.5.2: a shortfall exists only after a bug): a mint order's
 # conversion credits EXCHANGE one unit short of the credit it records.
 SHORT_BUG = ("ledger.credit(Ledger.EXCHANGE, conv);", "ledger.credit(Ledger.EXCHANGE, conv - 1);")

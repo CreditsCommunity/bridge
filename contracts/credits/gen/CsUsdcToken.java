@@ -2785,6 +2785,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 if (sfFrom != nextDebit || within(x, sfFrom, RANGE).length < x.length) {
                     throw Err.err("state", "no refused range");
                 }
+                bind(key);
                 return Decisions.RISK_RAISE;
             } else if (kind != K_BLOCK) {
                 return -1;
@@ -2812,7 +2813,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                     }
                 }
             } else if (kind == K_VOID_SHORTFALL) {
-                voided = within(ids(value), sfFrom, sfFrom == nextDebit ? RANGE : 0);
+                Long f = bound.remove(key);
+                voided = within(ids(value), sfFrom, f != null && f == sfFrom && sfFrom == nextDebit ? RANGE : 0);
             } else {
                 if (!blocked) {
                     blocked = true;
@@ -3049,6 +3051,12 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         long writtenOff;
         /** The debit ids the last applied voidShortfall named in the refused range, kept until the refused range applies, then cleared (≤ RANGE). */
         long[] voided = new long[0];
+        /**
+         * The refused range's fromId each pending voidShortfall arrived under, by its key (Task 19, Task 18 review): it
+         * names ids only while that range is still the refused one and pending; otherwise it applies as a no-op.
+         * Entries of an older range are dropped when a new one arrives; at most 16 (Decisions.MAX_PENDING).
+         */
+        final java.util.TreeMap<String, Long> bound = new java.util.TreeMap<>();
         /** The migration target (new Token, new vault) and when its decision arrived (0: none). */
         byte[] migrationToken;
         byte[] migrationVault;
@@ -3116,6 +3124,19 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
                 voided = new long[0];
             }
             return -1;
+        }
+
+        /** Binds the voidShortfall of key to the refused range it arrives under (`limit` past 16 of them). */
+        private void bind(String key) {
+            for (java.util.Iterator<Long> it = bound.values().iterator(); it.hasNext(); ) {
+                if (it.next() != sfFrom) {
+                    it.remove();
+                }
+            }
+            if (bound.size() >= 16 && !bound.containsKey(key)) {
+                throw Err.err("limit", "pending");
+            }
+            bound.put(key, sfFrom);
         }
 
         /** The ids x of ids with lo ≤ x < lo + n, in order (n ≤ 0: none). */

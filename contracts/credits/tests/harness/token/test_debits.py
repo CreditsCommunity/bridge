@@ -367,6 +367,25 @@ def test_named_id_beyond_refused_range_not_prenamed(deploy, clock):
     assert residual(t, 1) == 1_000_000
 
 
+def test_void_shortfall_bound_to_the_range_it_arrived_under(deploy, clock):
+    """D2 (key x) names id 2 under refused range 0..1 and arrives a day after D1 (names 1). D1 applies and the range
+    applies; a second short credit makes debit 2 a new refused range; D2 then applies as a no-op (voided stays empty)
+    and debit 2 is still refused `limit` and counted once (Task 18 review)."""
+    t, rows = tenv.short(deploy, clock)
+    assert t.decide(1, tenv.K_VOID_SHORTFALL, "", "1").startswith("pending ")
+    clock.advance(ms=tenv.DAY)
+    assert t.decide(2, tenv.K_VOID_SHORTFALL, "x", "2").startswith("pending ")
+    clock.advance(ms=tenv.WEEK - tenv.DAY)
+    assert t.debits(rows) == "applied"                                   # D1 applied first; 2 is still not due
+    assert t.order(t.next_id, BOB, 1_000_000, 0, 1_000_000, 0) == "applied"    # a second short credit (id 1)
+    t.next_id += 1
+    assert t.debits([(2, 1, 0, BOB, 1_000_000)]) == "limit: shortfall 2"
+    clock.advance(ms=tenv.DAY)                                           # D2 is due: it applies at the next call
+    assert t.debits([(2, 1, 0, BOB, 1_000_000)]) == "limit: shortfall 2"
+    assert shortfalls(t) == "2|2|2||0.000001"                            # D2 named nothing: nothing voided, nothing written off
+    assert residual(t, 1) == 1_000_000
+
+
 def test_partial_write_off_above_dust(deploy, clock):
     """A named short debit u = 5.000000 with backing 2.000000 pays 2 and writes off 3 (0 < p < u, far above dust);
     I5 exact and EXCHANGE + loss = Σ residuals + written off (I23)."""
@@ -382,7 +401,7 @@ def test_partial_write_off_above_dust(deploy, clock):
     assert shortfalls(t) == "1|0|0||3.000000"
     a = t.accounts()
     assert a["exchange"] == 0 and a["residuals"] == 0
-    assert a["exchange"] + Decimal("3") == a["residuals"] + Decimal("3")           # I23 after a bug
+    assert a["exchange"] + Decimal("3") == a["residuals"] + Decimal(shortfalls(t).split("|")[4])   # I23 after a bug
     assert a["supply"] == a["exchange"] + a["dust"] + a["fund"] + t.balance(BOB)   # I5
     assert t.counters() == (1, 0, 1)
 

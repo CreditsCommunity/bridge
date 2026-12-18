@@ -598,7 +598,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (c == null || c.status != Registry.APPLIED) {
             throw Err.err("not relayer", "only an applicant activates");
         }
-        java.util.List<Relayer> founders = boot.qualified(registry, now / Registry.DAY_MS);
+        java.util.List<Relayer> founders = registry.unflagged(boot.qualified(registry, now / Registry.DAY_MS));
         if (founders.size() < 3) {
             throw Err.err("state", founders.size() + " qualified");
         }
@@ -2681,10 +2681,22 @@ public class CsUsdcRegistry extends SmartContract {
             }
             for (Relayer r : founders) {
                 setStatus(r, ACTIVE, now);
-                refresh(r, now);                 // a flag still raised (restored from the floors row) is never cleared here
             }
             resetSets();
-            record(now);
+            if (record(now) == null) {
+                throw Err.err("state", "no set 0");
+            }
+        }
+
+        /** The qualified applicants without a raised flag (restored from a floors row): a flagged applicant never becomes a founder. */
+        java.util.List<Relayer> unflagged(java.util.List<Relayer> qualified) {
+            java.util.List<Relayer> out = new java.util.ArrayList<>();
+            for (Relayer r : qualified) {
+                if (r.reasons == 0) {
+                    out.add(r);
+                }
+            }
+            return out;
         }
 
         /**
@@ -2696,12 +2708,11 @@ public class CsUsdcRegistry extends SmartContract {
             r.exitAt = now;
             setStatus(r, EXITING, now);
             resetSets();
-            if (activeCount() >= 3) {
-                record(now);
+            if (activeCount() >= 3 && record(now) != null) {
                 return false;
             }
             for (Relayer x : relayers.values()) {
-                if (x.status == ACTIVE) {
+                if (x.status == ACTIVE || x.status == INACTIVE) {
                     setStatus(x, APPLIED, now);
                 }
             }

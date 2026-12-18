@@ -597,7 +597,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (c == null || c.status != Registry.APPLIED) {
             throw Err.err("not relayer", "only an applicant activates");
         }
-        java.util.List<Relayer> founders = boot.qualified(registry, now / Registry.DAY_MS);
+        java.util.List<Relayer> founders = registry.unflagged(boot.qualified(registry, now / Registry.DAY_MS));
         if (founders.size() < 3) {
             throw Err.err("state", founders.size() + " qualified");
         }

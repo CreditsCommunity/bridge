@@ -352,20 +352,41 @@ final class RegistryTest {
         Check.eq(2, a.keys());
     }
 
-    /** Bootstrap activation keeps a raised flag: the founder is Active, then Inactive for its reason, never clean. */
-    static void testActivateFoundersKeepsRaisedFlag() {
+    /** A flagged applicant never becomes a founder (fewer than 3 left refuses), and leaving in AwaitingVault reverts every founder. */
+    static void testFlaggedApplicantNeverFounder() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
-        java.util.List<CsUsdcRegistry.Relayer> fs = new java.util.ArrayList<>();
+        java.util.List<CsUsdcRegistry.Relayer> q = new java.util.ArrayList<>();
         for (int i = 0; i < 4; i++) {
-            fs.add(apply(g, i, T0));
+            q.add(apply(g, i, T0));
         }
-        fs.get(0).reasons = 2;
-        fs.get(0).fseq[2] = 7;
-        g.activateFounders(fs, T0);
-        Check.eq(CsUsdcRegistry.Registry.INACTIVE, fs.get(0).status);
-        Check.eq(2, fs.get(0).reasons);
-        Check.eq(7L, fs.get(0).fseq[2]);
-        Check.eq(CsUsdcRegistry.Registry.ACTIVE, fs.get(1).status);
+        q.get(0).reasons = 2;
+        q.get(0).fseq[2] = 7;
+        java.util.List<CsUsdcRegistry.Relayer> three = g.unflagged(q.subList(0, 3));
+        Check.eq(2, three.size());                                       // 3 qualified, one flagged: fewer than 3, refused
+        java.util.List<CsUsdcRegistry.Relayer> four = g.unflagged(q);
+        Check.eq(3, four.size());
+        g.activateFounders(four, T0);
+        Check.eq(CsUsdcRegistry.Registry.APPLIED, q.get(0).status);      // the flagged one stays an applicant, flag intact
+        Check.eq(2, q.get(0).reasons);
+        Check.eq(7L, q.get(0).fseq[2]);
+        for (int i = 1; i < 4; i++) {
+            Check.eq(CsUsdcRegistry.Registry.ACTIVE, q.get(i).status);
+        }
+        Check.isTrue(g.leaveAwaiting(q.get(1), T0 + 1), "below 3 founders returns to Bootstrap");
+        for (int i = 0; i < 4; i++) {
+            Check.eq(i == 1 ? CsUsdcRegistry.Registry.EXITING : CsUsdcRegistry.Registry.APPLIED, q.get(i).status);
+        }
+        // an Inactive founder (flagged later) is reverted too, as defence in depth
+        CsUsdcRegistry.Registry h = new CsUsdcRegistry.Registry();
+        java.util.List<CsUsdcRegistry.Relayer> f = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            f.add(apply(h, i, T0));
+        }
+        h.activateFounders(f, T0);
+        h.setStatus(f.get(3), CsUsdcRegistry.Registry.INACTIVE, T0);
+        Check.isTrue(h.leaveAwaiting(f.get(0), T0 + 1), "two Active founders left");
+        Check.eq(CsUsdcRegistry.Registry.APPLIED, f.get(3).status);
+        Check.eq(CsUsdcRegistry.Registry.APPLIED, f.get(1).status);
     }
 
     /** A raised flag is never lost to the floors bound; a seq floor goes only after the rows without any flag data. */

@@ -120,7 +120,7 @@ def prove_args(wid, kind, to, units, sig, path="", credits_to=bytes(32), fallbac
     """The arguments of proveFalseSignature."""
     ct = cm.b58(credits_to) if kind == 1 else ""
     fb = fallback if kind == 1 else ""
-    return (cm.L(wid), cm.I(kind), cm.S(to), cm.D(dec(units)), cm.S(ct), cm.S(fb), cm.S(sig), cm.S(path))
+    return (cm.L(wid - (1 << 64) if wid >= 1 << 63 else wid), cm.I(kind), cm.S(to), cm.D(dec(units)), cm.S(ct), cm.S(fb), cm.S(sig), cm.S(path))
 
 
 def dec(units):

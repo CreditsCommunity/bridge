@@ -101,6 +101,7 @@ public class CsUsdcCustody extends SmartContract {
                 return -1;
             }
             long v = depth(value);
+            // a lower depth raises the risk (relayers sign sooner), so it waits 7 days
             return v < creditsConfirmations ? Decisions.RISK_RAISE : Decisions.RISK_LOWER;
         }
 
@@ -117,7 +118,7 @@ public class CsUsdcCustody extends SmartContract {
 
     /** A creditsConfirmations value: 1 to 5 digits (`mismatch`), within the range (`cap`). */
     private static long depth(String value) {
-        if (!value.matches("[0-9]{1,5}")) {
+        if (!value.matches("0|[1-9][0-9]{0,4}")) {                 // canonical: no sign, no leading zero
             throw Cert.bad();
         }
         long v = Long.parseLong(value);
@@ -231,7 +232,7 @@ public class CsUsdcCustody extends SmartContract {
     /** creditsConfirmations|proofDepthMs (proofDepth = max(100, 10 x creditsConfirmations) blocks of 2,000 ms). */
     @Getter
     public String getParams() {
-        return creditsConfirmations + "|" + Math.max(100L, 10L * creditsConfirmations) * 2000L;
+        return creditsConfirmations + "|" + Proof.depthMs(creditsConfirmations);
     }
 
     /** id|kind|from|to|creditsTo|fallback|amount|time|hash of a kept record, "" when not kept (kind 0: creditsTo and fallback empty). */

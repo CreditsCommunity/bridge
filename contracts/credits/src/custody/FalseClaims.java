@@ -46,7 +46,7 @@
                 return "";
             }
             int i = (p[0] & 0xff) << 8 | p[1] & 0xff;
-            return id + "|" + Enc.of(h.signer(i)) + "|" + Recs.getLong(p, 2) + "|"
+            return id + "|" + Enc.of(h.signer(i)) + "|" + Long.toUnsignedString(Recs.getLong(p, 2)) + "|"
                     + Enc.of(java.util.Arrays.copyOfRange(p, 10, 42)) + "|"
                     + Enc.of(java.util.Arrays.copyOfRange(p, 42, 74)) + "|" + Recs.getLong(p, 74);
         }

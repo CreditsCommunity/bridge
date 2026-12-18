@@ -1083,8 +1083,9 @@ final class CsUsdcLib {
             this.bridge = bridge;
         }
 
+        /** A uint64 field; its value as the unsigned bits of a long (a FalseClaim withdrawalId may be above 2^63-1). */
         long u64(int i) {
-            return Long.parseLong(f[i]);
+            return Long.parseUnsignedLong(f[i]);
         }
 
         int u8(int i) {
@@ -1155,6 +1156,14 @@ final class CsUsdcLib {
          * before any parse.
          */
         static long uint(String v, String kind) {
+            return uint(v, kind, false);
+        }
+
+        /**
+         * As uint, with wide set a uint64 may reach 2^64-1 (the unsigned bits are returned): only the FalseClaim's
+         * withdrawalId, since the vault accepts any uint64 id and a false claim on one must be certifiable.
+         */
+        static long uint(String v, String kind, boolean wide) {
             int n = v.length();
             boolean ok = n > 0 && (n == 1 || v.charAt(0) != '0');
             for (int i = 0; ok && i < n; i++) {
@@ -1162,6 +1171,9 @@ final class CsUsdcLib {
             }
             if (!ok) {
                 throw bad();
+            }
+            if (wide && kind.equals("uint64") && (n <= 19 || n == 20 && v.compareTo("18446744073709551615") <= 0)) {
+                return Long.parseUnsignedLong(v);
             }
             if (n > 19 || n == 19 && v.compareTo("9223372036854775807") > 0) {
                 throw kind.equals("uint256") ? Err.err("amount", "above 2^63-1 units") : bad();
@@ -1221,7 +1233,7 @@ final class CsUsdcLib {
                         throw bad();
                     }
                 } else {
-                    uint(f[i], kind);
+                    uint(f[i], kind, t == C_FALSE_CLAIM && d[i].endsWith(" withdrawalId"));
                 }
             }
             Cert p = new Cert(t, f, payload, bridge32);

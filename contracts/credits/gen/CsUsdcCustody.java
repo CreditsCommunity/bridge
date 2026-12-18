@@ -102,6 +102,7 @@ public class CsUsdcCustody extends SmartContract {
                 return -1;
             }
             long v = depth(value);
+            // a lower depth raises the risk (relayers sign sooner), so it waits 7 days
             return v < creditsConfirmations ? Decisions.RISK_RAISE : Decisions.RISK_LOWER;
         }
 
@@ -118,7 +119,7 @@ public class CsUsdcCustody extends SmartContract {
 
     /** A creditsConfirmations value: 1 to 5 digits (`mismatch`), within the range (`cap`). */
     private static long depth(String value) {
-        if (!value.matches("[0-9]{1,5}")) {
+        if (!value.matches("0|[1-9][0-9]{0,4}")) {                 // canonical: no sign, no leading zero
             throw Cert.bad();
         }
         long v = Long.parseLong(value);
@@ -232,7 +233,7 @@ public class CsUsdcCustody extends SmartContract {
     /** creditsConfirmations|proofDepthMs (proofDepth = max(100, 10 x creditsConfirmations) blocks of 2,000 ms). */
     @Getter
     public String getParams() {
-        return creditsConfirmations + "|" + Math.max(100L, 10L * creditsConfirmations) * 2000L;
+        return creditsConfirmations + "|" + Proof.depthMs(creditsConfirmations);
     }
 
     /** id|kind|from|to|creditsTo|fallback|amount|time|hash of a kept record, "" when not kept (kind 0: creditsTo and fallback empty). */
@@ -1135,6 +1136,7 @@ public class CsUsdcCustody extends SmartContract {
         static final int C_PAYEES = 14;
         static final int C_PAYOUT = 15;
         static final int C_DECISION = 16;
+        static final int C_FALSE_CLAIM = 17;
         static final int C_BOND_CLEAR = 18;
         static final String NAME = "CreditsUsdcBridgeCert";
         static final int MAX_PAYLOAD = 4096;
@@ -1157,8 +1159,9 @@ public class CsUsdcCustody extends SmartContract {
             this.bridge = bridge;
         }
 
+        /** A uint64 field; its value as the unsigned bits of a long (a FalseClaim withdrawalId may be above 2^63-1). */
         long u64(int i) {
-            return Long.parseLong(f[i]);
+            return Long.parseUnsignedLong(f[i]);
         }
 
         int u8(int i) {
@@ -1219,6 +1222,14 @@ public class CsUsdcCustody extends SmartContract {
          * before any parse.
          */
         static long uint(String v, String kind) {
+            return uint(v, kind, false);
+        }
+
+        /**
+         * As uint, with wide set a uint64 may reach 2^64-1 (the unsigned bits are returned): only the FalseClaim's
+         * withdrawalId, since the vault accepts any uint64 id and a false claim on one must be certifiable.
+         */
+        static long uint(String v, String kind, boolean wide) {
             int n = v.length();
             boolean ok = n > 0 && (n == 1 || v.charAt(0) != '0');
             for (int i = 0; ok && i < n; i++) {
@@ -1226,6 +1237,9 @@ public class CsUsdcCustody extends SmartContract {
             }
             if (!ok) {
                 throw bad();
+            }
+            if (wide && kind.equals("uint64") && (n <= 19 || n == 20 && v.compareTo("18446744073709551615") <= 0)) {
+                return Long.parseUnsignedLong(v);
             }
             if (n > 19 || n == 19 && v.compareTo("9223372036854775807") > 0) {
                 throw kind.equals("uint256") ? Err.err("amount", "above 2^63-1 units") : bad();
@@ -1285,7 +1299,7 @@ public class CsUsdcCustody extends SmartContract {
                         throw bad();
                     }
                 } else {
-                    uint(f[i], kind);
+                    uint(f[i], kind, t == C_FALSE_CLAIM && d[i].endsWith(" withdrawalId"));
                 }
             }
             Cert p = new Cert(t, f, payload, bridge32);
@@ -2398,7 +2412,7 @@ public class CsUsdcCustody extends SmartContract {
                 return "";
             }
             int i = (p[0] & 0xff) << 8 | p[1] & 0xff;
-            return id + "|" + Enc.of(h.signer(i)) + "|" + Recs.getLong(p, 2) + "|"
+            return id + "|" + Enc.of(h.signer(i)) + "|" + Long.toUnsignedString(Recs.getLong(p, 2)) + "|"
                     + Enc.of(java.util.Arrays.copyOfRange(p, 10, 42)) + "|"
                     + Enc.of(java.util.Arrays.copyOfRange(p, 42, 74)) + "|" + Recs.getLong(p, 74);
         }

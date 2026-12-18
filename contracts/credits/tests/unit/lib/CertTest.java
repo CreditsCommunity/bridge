@@ -450,6 +450,34 @@ final class CertTest {
      * '|', a leading space, 0X, a leading 0 or '+' on each integer, upper-case hex, a missing last field) of the
      * four appended types' vectors are each refused `mismatch`; the vector itself parses.
      */
+    /** A FalseClaim's withdrawalId is a full uint64 (the vault takes any); no other uint64 field goes above 2^63-1. */
+    static void testFalseClaimWithdrawalIdIsUnsigned64() {
+        Map<String, Object> v = TestJson.vector(certs(), "falseclaim");
+        String[] f = ((String) v.get("fields")).split("\\|", -1);     // falseId|signer|withdrawalId|claimHash|prover|provedAt
+        String[] ids = {"0", "9223372036854775807", "9223372036854775808", "18446744073709551615"};
+        long[] bits = {0L, Long.MAX_VALUE, Long.MIN_VALUE, -1L};
+        for (int k = 0; k < ids.length; k++) {
+            String[] g = f.clone();
+            g[2] = ids[k];
+            CsUsdcLib.Cert c = CsUsdcLib.Cert.parse("FalseClaim", String.join("|", g), "", bridge());
+            Check.eq(bits[k], c.u64(2));
+            Check.eq(Long.toUnsignedString(bits[k]), ids[k]);
+            CsUsdcLib.Cert.hashStruct(c);
+        }
+        for (String bad : new String[]{"18446744073709551616", "99999999999999999999", "184467440737095516150", "-1", "+1",
+            "00", "01", "", "1e3", "0x1", " 1"}) {
+            String[] g = f.clone();
+            g[2] = bad;
+            Check.throwsPrefix("mismatch", () -> CsUsdcLib.Cert.parse("FalseClaim", String.join("|", g), "", bridge()));
+        }
+        String[] g0 = f.clone();                                   // the other uint64 fields stay at 2^63-1
+        g0[0] = "9223372036854775808";
+        Check.throwsPrefix("mismatch", () -> CsUsdcLib.Cert.parse("FalseClaim", String.join("|", g0), "", bridge()));
+        String[] h = f.clone();
+        h[5] = "18446744073709551615";
+        Check.throwsPrefix("mismatch", () -> CsUsdcLib.Cert.parse("FalseClaim", String.join("|", h), "", bridge()));
+    }
+
     static void testNoncanonicalNewTypes() {
         for (String name : new String[]{"falseclaim", "bondclear", "bandday", "mintorder"}) {
             Map<String, Object> v = TestJson.vector(certs(), name);

@@ -183,6 +183,8 @@ def test_param_credits_confirmations_proof_depth(deploy, clock):
                                                 ("creditsConfirmations", "-10", "mismatch"),
                                                 ("creditsConfirmations", "", "mismatch"),
                                                 ("creditsConfirmations", "123456", "mismatch"),
+                                                ("creditsConfirmations", "00010", "mismatch"),
+                                                ("creditsConfirmations", "010", "mismatch"),
                                                 ("bridgeFee", "0.1", "state"),
                                                 ("bondAmount", "1", "state")), start=10):
         c.refused(c.decision(pid, cenv.K_PARAM, key, value, seq=3), prefix)

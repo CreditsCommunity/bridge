@@ -243,3 +243,23 @@ def test_false_claims_channel_source_acc(deploy, clock):
                                                                clock.now])))
     certs.check_channel(c.c, "falseClaims", "source", recs, resend=lambda keys: None)
     assert c.c.channels()["falseClaims:source"][0] == 3
+
+
+def test_false_claim_with_id_above_2_63(deploy, clock):
+    """The vault takes any uint64 withdrawalId: a false claim on 2^63 or 2^64-1 is provable (review I-1), the id is
+    printed unsigned by getFalseClaim and the certificate, and counted by the falseClaims source end."""
+    c = cenv.setup(deploy, clock)
+    burns(c, 1)
+    clock.advance(minutes=10)
+    k = c.signer.keys
+    recs = []
+    for i, wid in enumerate([1 << 63, (1 << 64) - 1]):
+        assert prove(c, PROVER, k[i], wid, 9_000_000) == i
+        leaf = claim_leaf(wid, 0, EVM, 9_000_000)
+        sig_addr = c.members[i].signer
+        want = certs.fields_text("FalseClaim", [i, sig_addr, wid, leaf, PROVER, clock.now])
+        assert c.c.get("getFalseClaim", cm.L(i)) == want
+        assert want.split("|")[2] == str(wid)
+        recs.append((str(i), certs.struct_hash("FalseClaim", [cenv.REG, i, sig_addr, wid, leaf, PROVER, clock.now])))
+    certs.check_channel(c.c, "falseClaims", "source", recs, resend=lambda keys: None)
+    assert c.c.channels()["falseClaims:source"][0] == 2

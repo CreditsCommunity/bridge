@@ -36,6 +36,11 @@ class Row:
     # a superseding channel target (spec §7.11: statuses, flags.<source>): an older seq is counted on its first
     # receipt and answers `received`, then `done` on a repeat (Review Focus 2 read against §7.11, Task 12)
     superseding: bool = False
+    # a row submitted through a method of its own instead of `relay` (Mint's `mint`, plan Task 20): the method name
+    # and args(cert) -> the call's arguments (Variants); wrong_target, stale_set, lag and noncanonical are
+    # relay-only and refused at declaration for such a row
+    method: str | None = None
+    args: Callable | None = None
 
     def __post_init__(self):
         unknown = set(self.checks) - set(CHECK_NAMES)
@@ -43,6 +48,8 @@ class Row:
             raise ValueError(f"{self.type} -> {self.target}: unknown checks {sorted(unknown)}")
         if "superseded_seq" in self.checks and self.older is None:
             raise ValueError(f"{self.type} -> {self.target}: superseded_seq needs older(env)")
+        if self.method and (self.args is None or set(self.checks) & {"wrong_target", "stale_set", "lag", "noncanonical"}):
+            raise ValueError(f"{self.type} -> {self.target}: a method row needs args(cert) and only the relay-free checks")
 
     @property
     def id(self) -> str:
@@ -66,9 +73,19 @@ def _args(cert):
     return v_str(cert.type), v_str(cert.fields), v_str(cert.payload), v_str(cert.sigs)
 
 
-def _refused(env, c, cert, prefix):
+def _send(env, row, c, cert):
+    """The row's submission: relay(cert), or the row's own method."""
+    if row.method:
+        return c.ok(env.who, row.method, *row.args(cert))
+    return c.relay(env.who, cert)
+
+
+def _refused(env, c, cert, prefix, row=None):
     before = env.state(c)
-    msg = c.fails(env.who, "relay", *_args(cert), prefix=prefix)
+    if row is not None and row.method:
+        msg = c.fails(env.who, row.method, *row.args(cert), prefix=prefix)
+    else:
+        msg = c.fails(env.who, "relay", *_args(cert), prefix=prefix)
     assert env.state(c) == before, f"refused relay ({msg}) changed the state"
     return msg
 
@@ -79,17 +96,17 @@ def threshold_edge(env, row):
     c = env.contract(row.target)
     cert = row.build(env)
     n = env.need(row)
-    _refused(env, c, env.signer.resign(cert, list(range(n - 1))), "signature")
-    assert c.relay(env.who, env.signer.resign(cert, list(range(n)))).split(" ")[0] in ("applied", "pending")
+    _refused(env, c, env.signer.resign(cert, list(range(n - 1))), "signature", row)
+    assert _send(env, row, c, env.signer.resign(cert, list(range(n)))).split(" ")[0] in ("applied", "pending")
 
 
 def _replay(env, row, advance):
     c = env.contract(row.target)
     cert = row.build(env)
-    c.relay(env.who, cert)
+    _send(env, row, c, cert)
     if advance:
         env.clock.advance(seconds=1)
-    _refused(env, c, cert, "done")
+    _refused(env, c, cert, "done", row)
 
 
 def replay(env, row):
@@ -134,7 +151,7 @@ def lag(env, row):
 def before_genesis(env, row):
     """A target before its genesis: `state`."""
     c = _need(env, "fresh")(row.target)
-    _refused(env, c, row.build(env), "state")
+    _refused(env, c, row.build(env), "state", row)
 
 
 def noncanonical(env, row):

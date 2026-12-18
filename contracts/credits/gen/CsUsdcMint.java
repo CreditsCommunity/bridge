@@ -120,7 +120,7 @@ public class CsUsdcMint extends SmartContract {
             own |= Arrays.equals(k, x);
         }
         long[] o = params.split(a, mints.blocked, own);
-        mints.add(depositId, Cert.hashStruct(c), mask, now);
+        mints.add(depositId, Cert.hashStruct(c), mask, now, core.copy.nonce);
         orders.add(depositId, k, o[0], o[1], o[2], c.u64(3));
         long e = Witness.epoch(now, g.t0);
         witness.mint(e);
@@ -163,7 +163,7 @@ public class CsUsdcMint extends SmartContract {
         Cert.need(mask, 1);
         Mints.Rec r = mints.recs.get(depositId);
         long[] w = witness.report(mints, depositId, Cert.hashStruct(c), mask, m, core.copy.t(), now,
-                Witness.epoch(r == null ? now : r.time, core.genesis.t0));
+                Witness.epoch(r == null ? now : r.time, core.genesis.t0), core.copy.nonce);
         return w[2] != 0 ? "mismatch" : "ok " + w[0] + " " + w[1];
     }
 
@@ -2170,7 +2170,7 @@ public class CsUsdcMint extends SmartContract {
     /**
      * The mint records (spec §5.5b `mints`, `mismatch`, `blocked`): the watermark and window of 256 over depositId (Done:
      * mintedBelow, and mintedAbove as the highest minted id + 1), the last 256 records (the hashStruct(Mint) that
-     * reached T, the mask of the members who signed it, the mint time, and the first other hash with its mask and the
+     * reached T, the mask of the members who signed it, the mint time, and up to 4 other hashes (8-byte identity) with their masks and the
      * orphan marks already given, which the witness of Task 21 fills), and the block with the first deposit limit.
      */
     static final class Mints implements java.io.Serializable {
@@ -2194,10 +2194,37 @@ public class CsUsdcMint extends SmartContract {
             byte[] hash;
             long mask;
             long time;
-            byte[] other;
-            long otherMask;
+            /** The signer-set nonce the masks (positional bits over that copy) belong to. */
+            long nonce;
+            /**
+             * Up to OTHERS distinct other hashes: ox[i] the first 8 bytes of the hash, ox[OTHERS + i] the mask of its
+             * signers (0 = free slot). A conflict resolved closes them (`resolved`).
+             */
+            long[] ox = new long[2 * OTHERS];
             long orphans;
+            boolean resolved;
+
+            /** The slot of the other hash with most signers, -1 none. */
+            int best() {
+                int b = -1;
+                for (int i = 0; i < OTHERS; i++) {
+                    if (ox[OTHERS + i] != 0 && (b < 0 || Long.bitCount(ox[OTHERS + i]) > Long.bitCount(ox[OTHERS + b]))) {
+                        b = i;
+                    }
+                }
+                return b;
+            }
         }
+
+        /** The first 8 bytes of a hash, the identity of an other hash in a record. */
+        static long prefix(byte[] h) {
+            long v = 0;
+            for (int i = 0; i < 8; i++) {
+                v = v << 8 | (h[i] & 0xff);
+            }
+            return v;
+        }
+        static final int OTHERS = 4;
 
         /**
          * The checks of a mint of id before any change (§5.5b step 1): the window over the vault's next deposit id and
@@ -2215,13 +2242,14 @@ public class CsUsdcMint extends SmartContract {
             }
         }
 
-        void add(long id, byte[] hash, long mask, long now) {
+        void add(long id, byte[] hash, long mask, long now, long nonce) {
             done.add(id);
             above = Math.max(above, id + 1);
             Rec r = new Rec();
             r.hash = hash;
             r.mask = mask;
             r.time = now;
+            r.nonce = nonce;
             recs.put(id, r);
             if (recs.size() > KEPT) {
                 recs.remove(recs.firstKey());
@@ -2233,14 +2261,15 @@ public class CsUsdcMint extends SmartContract {
             return mismatch < 0 ? "" : mismatch + "|" + Enc.of(mmA) + "|" + Enc.of(mmB) + "|" + mmSince;
         }
 
-        /** getMint: id|status|hash|mask|time|other|otherMask; status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
+        /** getMint: id|status|hash|mask|time|other|otherMask (the other hash with most signers, as its first 8 bytes); status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
         String text(long id) {
             Rec r = recs.get(id);
             if (r == null) {
                 return id + "|" + (id >= 0 && done.has(id) ? 2 : 0) + "|||0||0";
             }
-            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (r.other == null ? "" : Enc.of(r.other))
-                    + "|" + r.otherMask;
+            int b = r.best();
+            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (b < 0 ? "" : "0x" + String.format("%016x", r.ox[b]))
+                    + "|" + (b < 0 ? 0 : r.ox[OTHERS + b]);
         }
     }
 
@@ -2419,6 +2448,11 @@ public class CsUsdcMint extends SmartContract {
                 }
             } else if (kind == K_CONFLICT) {
                 if (mints.mismatch >= 0 && key.equals(Long.toString(mints.mismatch))) {
+                    Mints.Rec r = mints.recs.get(mints.mismatch);
+                    if (r != null) {                      // resolved: the same id cannot open a mismatch again
+                        r.ox = new long[2 * Mints.OTHERS];
+                        r.resolved = true;
+                    }
                     mints.mismatch = -1;
                     mints.mmA = null;
                     mints.mmB = null;
@@ -2460,7 +2494,7 @@ public class CsUsdcMint extends SmartContract {
      * triggered: the lazy step compares each entry's wanted state with its flag and changes it when the flag table has
      * room, so a change that waits for room is never lost and never refuses a call. Bounds: 128 orphan entries (a new
      * wallet on a full table evicts an entry whose flag is off, the one with the oldest mark; with none, its mark is
-     * not recorded), 4 marks per entry, 4 open epochs (a mint in a fifth is not counted), 64 wallets and counts of at
+     * not recorded), 4 marks per entry, 2 open epochs (an epoch closes at the first call 10 minutes after its end, so only the current and the previous one can be open; a mint in a third is not counted), 64 wallets and counts of at
      * most 9,999,999 per epoch (so a payload stays below 4,096 B), 4 closed epochs kept.
      *
      * Participation: per epoch (7 days from t0) the mints made and each member's mint signatures within 10 minutes
@@ -2474,7 +2508,7 @@ public class CsUsdcMint extends SmartContract {
         static final int SOURCE = 9;
         static final int MAX_ORPHANS = 128;
         static final int MAX_MARKS = 4;
-        static final int MAX_OPEN = 4;
+        static final int MAX_OPEN = 2;
         static final int KEPT = 4;
         static final int MAX_WALLETS = 64;
         static final long COUNT_CAP = 9_999_999L;
@@ -2567,10 +2601,17 @@ public class CsUsdcMint extends SmartContract {
          * Applies a report of data hash by the members in mask on minted id (its record is kept: `state` for an id not
          * minted, `done` for one whose record is gone). Returns {joined, marks, opened}.
          */
-        long[] report(Mints mints, long id, byte[] hash, long mask, Members m, int t, long now, long epoch) {
+        long[] report(Mints mints, long id, byte[] hash, long mask, Members m, int t, long now, long epoch, long nonce) {
             Mints.Rec r = mints.recs.get(id);
             if (r == null) {
                 throw Err.err(mints.done.has(id) ? "done" : "state", "record");
+            }
+            if (r.nonce != nonce) {
+                // the masks are bits over one signer copy: after a SignerSet they would point at other members
+                r.nonce = nonce;
+                r.mask = 0;
+                r.orphans = 0;
+                r.ox = new long[2 * Mints.OTHERS];
             }
             long joined = 0;
             long marks = 0;
@@ -2585,11 +2626,28 @@ public class CsUsdcMint extends SmartContract {
                     }
                 }
             } else {
-                if (r.other == null) {
-                    r.other = hash;
+                int slot = -1;
+                int weakest = -1;
+                long x = Mints.prefix(hash);
+                int n = Mints.OTHERS;
+                for (int i = 0; i < n; i++) {
+                    if (r.ox[n + i] != 0 && r.ox[i] == x) {
+                        slot = i;
+                    }
+                    if (weakest < 0 || r.ox[n + weakest] != 0
+                            && (r.ox[n + i] == 0 || Long.bitCount(r.ox[n + i]) < Long.bitCount(r.ox[n + weakest]))) {
+                        weakest = i;
+                    }
                 }
-                if (java.util.Arrays.equals(hash, r.other)) {
-                    r.otherMask |= mask;
+                if (r.resolved) {
+                    slot = -1;
+                } else if (slot < 0 && (r.ox[n + weakest] == 0 || Long.bitCount(r.ox[n + weakest]) < Long.bitCount(mask))) {
+                    slot = weakest;                  // a free slot, or the one with fewer signers than this report
+                    r.ox[slot] = x;
+                    r.ox[n + slot] = 0;
+                }
+                if (slot >= 0) {
+                    r.ox[n + slot] |= mask;
                 }
                 for (int i = 0; i < m.nodes.length; i++) {
                     if ((mask >>> i & 1) != 0 && (r.orphans >>> i & 1) == 0 && mark(Enc.encode(m.nodes[i]), now)) {
@@ -2597,10 +2655,10 @@ public class CsUsdcMint extends SmartContract {
                         marks++;
                     }
                 }
-                if (mints.mismatch < 0 && java.util.Arrays.equals(hash, r.other) && Long.bitCount(r.otherMask) >= t) {
+                if (slot >= 0 && mints.mismatch < 0 && Long.bitCount(r.ox[Mints.OTHERS + slot]) >= t) {
                     mints.mismatch = id;
                     mints.mmA = r.hash;
-                    mints.mmB = r.other;
+                    mints.mmB = hash;
                     mints.mmSince = now;
                     opened = 1;
                 }

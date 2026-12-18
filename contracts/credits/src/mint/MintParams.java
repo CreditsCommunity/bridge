@@ -125,6 +125,11 @@
                 }
             } else if (kind == K_CONFLICT) {
                 if (mints.mismatch >= 0 && key.equals(Long.toString(mints.mismatch))) {
+                    Mints.Rec r = mints.recs.get(mints.mismatch);
+                    if (r != null) {                      // resolved: the same id cannot open a mismatch again
+                        r.ox = new long[2 * Mints.OTHERS];
+                        r.resolved = true;
+                    }
                     mints.mismatch = -1;
                     mints.mmA = null;
                     mints.mmB = null;

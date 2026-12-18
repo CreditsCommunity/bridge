@@ -64,7 +64,7 @@ def test_orphans_and_mismatch_at_t_once(deploy, clock):
     assert m.other(0, ALICE, 5_000_000, [0]) == "ok 0 1"
     assert m.other(0, ALICE, 5_000_000, [0]) == "ok 0 0"                        # the same signer, once per id
     assert m.c.get("getMismatch") == ""
-    assert m.other(0, ALICE, 5_000_000, [1, 2], n=2) == "ok 0 2"                # a second other hash: marks only
+    assert m.other(0, ALICE, 5_000_000, [2], n=2) == "ok 0 1"                   # a second other hash: marks only
     assert m.c.get("getMismatch") == ""
     assert m.other(0, ALICE, 5_000_000, [1]) == "mismatch"                      # the first other hash at 2 members
     a = "0x" + certs.struct_hash("Mint", [menv.REG, 0, ALICE, 5_000_000, 0, menv.tx_hash(0)]).hex()
@@ -182,3 +182,46 @@ def test_flags_and_participation_channels_source_acc(deploy, clock):
     leaf = certs.struct_hash("Participation", [menv.REG, 0, 9, bytes.fromhex(ph[2:])])
     rec = [(certs.key("Participation", [0, 9]), leaf)]
     assert ends["participation.mint:source"] == (1, "0x" + certs.acc("participation.mint", rec)[1].hex()), ends
+
+
+def test_junk_hash_first_does_not_blind_a_real_conflict(deploy, clock):
+    """Fix 2: one member reports junk hash X first; T members then report hash Y: the mismatch opens on Y."""
+    m = menv.setup(deploy, clock, n=5)                                          # T = 3
+    assert m.mint(0, ALICE, 5_000_000, signers=[0, 1, 2]) == "applied"
+    assert m.other(0, ALICE, 5_000_000, [3], n=1) == "ok 0 1"                   # junk, one signer
+    assert m.other(0, ALICE, 5_000_000, [0, 1], n=2) == "ok 0 2"
+    assert m.c.get("getMismatch") == ""
+    assert m.other(0, ALICE, 5_000_000, [4], n=2) == "mismatch"
+    b = "0x" + certs.struct_hash("Mint", [menv.REG, 0, ALICE, 5_000_000, 0, certs.keccak(text="m-other-0-2")]).hex()
+    assert m.c.get("getMismatch").split("|")[2] == b
+
+
+def test_resolved_conflict_does_not_reopen_and_mint_works(deploy, clock):
+    """Fix 1: after `conflict`, a new report of the same id (even with the full mask) opens nothing and `mint` works."""
+    m = menv.setup(deploy, clock)
+    assert m.mint(0, ALICE, 5_000_000) == "applied"
+    assert m.other(0, ALICE, 5_000_000, [0, 1]) == "mismatch"
+    h = m.c.get("getMismatch").split("|")[1]
+    assert m.decide(1, menv.K_CONFLICT, "0", h) == "applied"
+    assert m.other(0, ALICE, 5_000_000, [0, 1, 2]) .startswith("ok")
+    assert m.other(0, ALICE, 5_000_000, [0, 1, 2], n=2).startswith("ok")
+    assert m.c.get("getMismatch") == ""
+    assert m.mint(1, ALICE, 5_000_000) == "applied"
+
+
+def test_masks_reset_when_the_signer_set_changes(deploy, clock):
+    """Fix 3: reports under set 0, a SignerSet rotation, then reports under set 1 do not mix: one signer of each set on
+    other data does not reach T (2) although two reports were made."""
+    m = menv.setup(deploy, clock)
+    assert m.mint(0, ALICE, 5_000_000, signers=[0, 1]) == "applied"
+    assert m.other(0, ALICE, 5_000_000, [0]) == "ok 0 1"
+    ks = certs.make_keys(3, "m-rot")
+    ms = menv.members(ks)
+    assert m.c.relay(m.relayer, m.signer.signer_set(1, ms, signers=[0, 1])) == "applied"
+    sg = certs.TestSigner(ks, chain_id=137, bridge=menv.REG, vault=menv.VAULT)
+    cert = sg.cert("Mint", [0, ALICE, 5_000_000, 0, certs.keccak(text="m-other-0-1")], signers=[0])
+    assert m.c.ok(m.relayer, "reportMintSigs", *menv.mint_args(cert)) == "ok 0 1"   # one in the new set: no mixed count
+    assert m.c.get("getMismatch") == ""
+    assert m.c.get("getMint", cm.L(0)).split("|")[3] == "0"                     # the main mask restarted with the set
+    cert = sg.cert("Mint", [0, ALICE, 5_000_000, 0, certs.keccak(text="m-other-0-1")], signers=[1])
+    assert m.c.ok(m.relayer, "reportMintSigs", *menv.mint_args(cert)) == "mismatch"

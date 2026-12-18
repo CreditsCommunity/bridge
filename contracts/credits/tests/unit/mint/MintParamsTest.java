@@ -89,4 +89,20 @@ final class MintParamsTest {
         Check.eq(-1L, x.mints.mismatch);
         Check.eq("", x.mints.mismatchText());
     }
+
+    /** Fix 1: a resolved conflict closes the record's other hashes: the same id cannot open a mismatch again. */
+    static void testConflictResolvedRecordCannotReopen() {
+        CsUsdcMint x = new CsUsdcMint();
+        CsUsdcMint.Members m = WitnessTest.members(5);
+        x.mints.add(5, WitnessTest.H, 0b111, 100, 0);
+        x.witness.report(x.mints, 5, WitnessTest.O1, 0b00111, m, 3, 100, 0, 0);
+        Check.eq(5L, x.mints.mismatch);
+        x.params.apply(11, "5", "0x" + MintsTest.hex(WitnessTest.O1), 1, 0, 0);
+        Check.eq(-1L, x.mints.mismatch);
+        long[] r = x.witness.report(x.mints, 5, WitnessTest.O1, 0b11111, m, 3, 200, 0, 0);
+        Check.eq(0L, r[2]);
+        r = x.witness.report(x.mints, 5, WitnessTest.O2, 0b11111, m, 3, 200, 0, 0);
+        Check.eq(0L, r[2]);
+        Check.eq(-1L, x.mints.mismatch);
+    }
 }

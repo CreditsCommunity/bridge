@@ -13,7 +13,7 @@
      * triggered: the lazy step compares each entry's wanted state with its flag and changes it when the flag table has
      * room, so a change that waits for room is never lost and never refuses a call. Bounds: 128 orphan entries (a new
      * wallet on a full table evicts an entry whose flag is off, the one with the oldest mark; with none, its mark is
-     * not recorded), 4 marks per entry, 4 open epochs (a mint in a fifth is not counted), 64 wallets and counts of at
+     * not recorded), 4 marks per entry, 2 open epochs (an epoch closes at the first call 10 minutes after its end, so only the current and the previous one can be open; a mint in a third is not counted), 64 wallets and counts of at
      * most 9,999,999 per epoch (so a payload stays below 4,096 B), 4 closed epochs kept.
      *
      * Participation: per epoch (7 days from t0) the mints made and each member's mint signatures within 10 minutes
@@ -27,7 +27,7 @@
         static final int SOURCE = 9;
         static final int MAX_ORPHANS = 128;
         static final int MAX_MARKS = 4;
-        static final int MAX_OPEN = 4;
+        static final int MAX_OPEN = 2;
         static final int KEPT = 4;
         static final int MAX_WALLETS = 64;
         static final long COUNT_CAP = 9_999_999L;
@@ -120,10 +120,17 @@
          * Applies a report of data hash by the members in mask on minted id (its record is kept: `state` for an id not
          * minted, `done` for one whose record is gone). Returns {joined, marks, opened}.
          */
-        long[] report(Mints mints, long id, byte[] hash, long mask, Members m, int t, long now, long epoch) {
+        long[] report(Mints mints, long id, byte[] hash, long mask, Members m, int t, long now, long epoch, long nonce) {
             Mints.Rec r = mints.recs.get(id);
             if (r == null) {
                 throw Err.err(mints.done.has(id) ? "done" : "state", "record");
+            }
+            if (r.nonce != nonce) {
+                // the masks are bits over one signer copy: after a SignerSet they would point at other members
+                r.nonce = nonce;
+                r.mask = 0;
+                r.orphans = 0;
+                r.ox = new long[2 * Mints.OTHERS];
             }
             long joined = 0;
             long marks = 0;
@@ -138,11 +145,28 @@
                     }
                 }
             } else {
-                if (r.other == null) {
-                    r.other = hash;
+                int slot = -1;
+                int weakest = -1;
+                long x = Mints.prefix(hash);
+                int n = Mints.OTHERS;
+                for (int i = 0; i < n; i++) {
+                    if (r.ox[n + i] != 0 && r.ox[i] == x) {
+                        slot = i;
+                    }
+                    if (weakest < 0 || r.ox[n + weakest] != 0
+                            && (r.ox[n + i] == 0 || Long.bitCount(r.ox[n + i]) < Long.bitCount(r.ox[n + weakest]))) {
+                        weakest = i;
+                    }
                 }
-                if (java.util.Arrays.equals(hash, r.other)) {
-                    r.otherMask |= mask;
+                if (r.resolved) {
+                    slot = -1;
+                } else if (slot < 0 && (r.ox[n + weakest] == 0 || Long.bitCount(r.ox[n + weakest]) < Long.bitCount(mask))) {
+                    slot = weakest;                  // a free slot, or the one with fewer signers than this report
+                    r.ox[slot] = x;
+                    r.ox[n + slot] = 0;
+                }
+                if (slot >= 0) {
+                    r.ox[n + slot] |= mask;
                 }
                 for (int i = 0; i < m.nodes.length; i++) {
                     if ((mask >>> i & 1) != 0 && (r.orphans >>> i & 1) == 0 && mark(Enc.encode(m.nodes[i]), now)) {
@@ -150,10 +174,10 @@
                         marks++;
                     }
                 }
-                if (mints.mismatch < 0 && java.util.Arrays.equals(hash, r.other) && Long.bitCount(r.otherMask) >= t) {
+                if (slot >= 0 && mints.mismatch < 0 && Long.bitCount(r.ox[Mints.OTHERS + slot]) >= t) {
                     mints.mismatch = id;
                     mints.mmA = r.hash;
-                    mints.mmB = r.other;
+                    mints.mmB = hash;
                     mints.mmSince = now;
                     opened = 1;
                 }

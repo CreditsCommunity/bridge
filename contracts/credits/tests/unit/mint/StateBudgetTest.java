@@ -52,9 +52,10 @@ final class StateBudgetTest {
         for (int i = 0; i < CsUsdcMint.Mints.KEPT; i++) {
             CsUsdcMint.Mints.Rec r = new CsUsdcMint.Mints.Rec();
             r.hash = Keys.key(3, i);
-            r.other = Keys.key(4, i);
+            java.util.Arrays.fill(r.ox, Long.MAX_VALUE);
+            r.nonce = Long.MAX_VALUE;
+            r.resolved = true;
             r.mask = Long.MAX_VALUE;
-            r.otherMask = Long.MAX_VALUE;
             r.orphans = Long.MAX_VALUE;
             r.time = Long.MAX_VALUE;
             x.mints.recs.put(base + 10_000 + i, r);

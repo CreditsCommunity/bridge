@@ -11,7 +11,7 @@ final class MintsTest {
         CsUsdcMint.Mints m = new CsUsdcMint.Mints();
         Check.eq("0|0", mintedText(m));
         m.check(5, 0);
-        m.add(5, H, 3, 100);
+        m.add(5, H, 3, 100, 0);
         Check.throwsPrefix("done", () -> m.check(5, 0));
         Check.eq("0|6", mintedText(m));
         m.check(255, 0);                              // the last id of both windows
@@ -19,7 +19,7 @@ final class MintsTest {
         Check.throwsPrefix("limit", () -> m.check(300, 100));          // inside the vault's window (200), beyond mintedBelow + 256
         m.check(200, 0);                                               // inside both
         for (long i = 0; i < 5; i++) {
-            m.add(i, H, 1, 100);
+            m.add(i, H, 1, 100, 0);
         }
         Check.eq("6|6", mintedText(m));               // 0..5 minted: the watermark passes them
         m.check(256, 1000);                           // the window moved
@@ -46,7 +46,7 @@ final class MintsTest {
     static void testLast256RecordsKept() {
         CsUsdcMint.Mints m = new CsUsdcMint.Mints();
         for (long i = 0; i < 300; i++) {
-            m.add(i, Keys.key(2, (int) i), i, 1000 + i);
+            m.add(i, Keys.key(2, (int) i), i, 1000 + i, 0);
         }
         Check.eq(256, m.recs.size());
         Check.eq(44L, (long) m.recs.firstKey());
@@ -55,9 +55,9 @@ final class MintsTest {
         Check.eq("300|0|||0||0", m.text(300));        // not minted
         Check.eq("-1|0|||0||0", m.text(-1));
         Check.eq("44|1|0x" + hex(Keys.key(2, 44)) + "|44|1044||0", m.text(44));
-        m.recs.get(44L).other = Keys.key(3, 0);
-        m.recs.get(44L).otherMask = 6;
-        Check.eq("44|1|0x" + hex(Keys.key(2, 44)) + "|44|1044|0x" + hex(Keys.key(3, 0)) + "|6", m.text(44));
+        m.recs.get(44L).ox[0] = CsUsdcMint.Mints.prefix(Keys.key(3, 0));
+        m.recs.get(44L).ox[CsUsdcMint.Mints.OTHERS] = 6;
+        Check.eq("44|1|0x" + hex(Keys.key(2, 44)) + "|44|1044|0x" + hex(Keys.key(3, 0)).substring(0, 16) + "|6", m.text(44));
     }
 
     static void testSplitDefaults() {

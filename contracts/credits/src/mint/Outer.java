@@ -119,7 +119,7 @@ public class CsUsdcMint extends SmartContract {
             own |= Arrays.equals(k, x);
         }
         long[] o = params.split(a, mints.blocked, own);
-        mints.add(depositId, Cert.hashStruct(c), mask, now);
+        mints.add(depositId, Cert.hashStruct(c), mask, now, core.copy.nonce);
         orders.add(depositId, k, o[0], o[1], o[2], c.u64(3));
         long e = Witness.epoch(now, g.t0);
         witness.mint(e);
@@ -162,7 +162,7 @@ public class CsUsdcMint extends SmartContract {
         Cert.need(mask, 1);
         Mints.Rec r = mints.recs.get(depositId);
         long[] w = witness.report(mints, depositId, Cert.hashStruct(c), mask, m, core.copy.t(), now,
-                Witness.epoch(r == null ? now : r.time, core.genesis.t0));
+                Witness.epoch(r == null ? now : r.time, core.genesis.t0), core.copy.nonce);
         return w[2] != 0 ? "mismatch" : "ok " + w[0] + " " + w[1];
     }
 

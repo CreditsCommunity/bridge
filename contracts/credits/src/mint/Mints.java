@@ -3,7 +3,7 @@
     /**
      * The mint records (spec §5.5b `mints`, `mismatch`, `blocked`): the watermark and window of 256 over depositId (Done:
      * mintedBelow, and mintedAbove as the highest minted id + 1), the last 256 records (the hashStruct(Mint) that
-     * reached T, the mask of the members who signed it, the mint time, and the first other hash with its mask and the
+     * reached T, the mask of the members who signed it, the mint time, and up to 4 other hashes (8-byte identity) with their masks and the
      * orphan marks already given, which the witness of Task 21 fills), and the block with the first deposit limit.
      */
     static final class Mints implements java.io.Serializable {
@@ -27,10 +27,37 @@
             byte[] hash;
             long mask;
             long time;
-            byte[] other;
-            long otherMask;
+            /** The signer-set nonce the masks (positional bits over that copy) belong to. */
+            long nonce;
+            /**
+             * Up to OTHERS distinct other hashes: ox[i] the first 8 bytes of the hash, ox[OTHERS + i] the mask of its
+             * signers (0 = free slot). A conflict resolved closes them (`resolved`).
+             */
+            long[] ox = new long[2 * OTHERS];
             long orphans;
+            boolean resolved;
+
+            /** The slot of the other hash with most signers, -1 none. */
+            int best() {
+                int b = -1;
+                for (int i = 0; i < OTHERS; i++) {
+                    if (ox[OTHERS + i] != 0 && (b < 0 || Long.bitCount(ox[OTHERS + i]) > Long.bitCount(ox[OTHERS + b]))) {
+                        b = i;
+                    }
+                }
+                return b;
+            }
         }
+
+        /** The first 8 bytes of a hash, the identity of an other hash in a record. */
+        static long prefix(byte[] h) {
+            long v = 0;
+            for (int i = 0; i < 8; i++) {
+                v = v << 8 | (h[i] & 0xff);
+            }
+            return v;
+        }
+        static final int OTHERS = 4;
 
         /**
          * The checks of a mint of id before any change (§5.5b step 1): the window over the vault's next deposit id and
@@ -48,13 +75,14 @@
             }
         }
 
-        void add(long id, byte[] hash, long mask, long now) {
+        void add(long id, byte[] hash, long mask, long now, long nonce) {
             done.add(id);
             above = Math.max(above, id + 1);
             Rec r = new Rec();
             r.hash = hash;
             r.mask = mask;
             r.time = now;
+            r.nonce = nonce;
             recs.put(id, r);
             if (recs.size() > KEPT) {
                 recs.remove(recs.firstKey());
@@ -66,13 +94,14 @@
             return mismatch < 0 ? "" : mismatch + "|" + Enc.of(mmA) + "|" + Enc.of(mmB) + "|" + mmSince;
         }
 
-        /** getMint: id|status|hash|mask|time|other|otherMask; status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
+        /** getMint: id|status|hash|mask|time|other|otherMask (the other hash with most signers, as its first 8 bytes); status 0 not minted, 1 minted (record kept), 2 minted (record evicted). */
         String text(long id) {
             Rec r = recs.get(id);
             if (r == null) {
                 return id + "|" + (id >= 0 && done.has(id) ? 2 : 0) + "|||0||0";
             }
-            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (r.other == null ? "" : Enc.of(r.other))
-                    + "|" + r.otherMask;
+            int b = r.best();
+            return id + "|1|" + Enc.of(r.hash) + "|" + r.mask + "|" + r.time + "|" + (b < 0 ? "" : "0x" + String.format("%016x", r.ox[b]))
+                    + "|" + (b < 0 ? 0 : r.ox[OTHERS + b]);
         }
     }

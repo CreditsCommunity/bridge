@@ -12,7 +12,7 @@ The state at the bounds ("max"):
 - a mint with all 64 members' report within 10 minutes (the participation of the open epoch: 64 wallets);
 - the vault view at the hour of the last batch; the reachable pending decisions (a raise of each of the 5 other
   parameters) left pending, a lowering and minDeposit applied; six channel ends and two snapshots.
-Not reachable through public calls: 4 open epochs (the epoch closes at the first call after it: at most the current one
+Not reachable through public calls: more than 2 open epochs (the epoch closes at the first call after it: at most the current one
 is open), 16 pending decisions (the keys Mint holds are 6) and 256 decision subjects; they are in the synthetic
 StateBudgetTest worst case. Derived state: "mismatch" (an open conflict, for the `conflict` decision).
 
@@ -126,8 +126,7 @@ def build_max(env):
     c = Ctx()
     _s["c"] = c
     assert relay(env, menv.genesis_cert(c.sg, M0, SET0)) == "applied"
-    # 1. SETS three-member sets, four deposits each, every wallet marked four times (the first other hash by one
-    #    member, the second by the two others: neither reaches T = 2 alone)
+    # 1. SETS three-member sets, four deposits each, every wallet marked four times (a different other hash by each member)
     first = 3
     for s in range(SETS):
         if s:
@@ -137,7 +136,8 @@ def build_max(env):
         for _ in range(4):
             did = c.mint(env, [0, 1])
             assert c.report(env, did, other_cert(c.sg, did, 1, [0])) == "ok 0 1"
-            assert c.report(env, did, other_cert(c.sg, did, 2, [1, 2])) == "ok 0 2"
+            assert c.report(env, did, other_cert(c.sg, did, 2, [1])) == "ok 0 1"
+            assert c.report(env, did, other_cert(c.sg, did, 3, [2])) == "ok 0 1"
     # 2. the copy of 64 (T = 7)
     ks, ms = group(1000, N)
     c.rotate(env, ks, ms, signers=[0, 1])

@@ -272,7 +272,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcToken`** (pruned; `ExchangeDebits`, the shortfall counter, `param`/`migration`/`voidShortfall`, `migrate`) | 18 | **75,694** | 24 | **77,571** (77,649 / 77,571) |
 | **`CsUsdcToken`** (pruned; fix round 2, then the voidShortfall binding) | 18 | 75,674 | 24 | 77,551 (77,629) |
 | **`CsUsdcToken`** (pruned; two-level pause, `Flags`, `getPause`, `getFlag`, `HOLDER_CAP` 22,000) | 19 | **86,184** | 26 | **88,125** (88,203 / 88,125) |
-| **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **79,741** | 32 | **81,822** |
+| **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **80,850** | 32 | **82,931** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -656,8 +656,10 @@ forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerF
 - **`reportMintSigs(depositId, to, amount, maxCsPrice, evmTxHash, sigs)`** (A; every state once linked, §5.12): at least one
   member's signature (`signature`); `state` for an id not minted, `done` when its record is gone. Signers on the minted data
   join the record's mask and, within 10 minutes of the mint, count for participation (once per signer and id); signers on
-  other data get an orphan mark once per id; the first other hash is kept with its mask and at `T` members Mint enters
-  `mismatch` (answer `mismatch`; `mint` is `paused` until a `conflict`); a second other hash marks orphans and starts no
+  other data get an orphan mark once per id; up to 4 other hashes are kept (8-byte identity, own mask; a new one displaces
+  only a slot with fewer signers) and when any reaches `T` members Mint enters `mismatch`; the masks are bits over one signer
+  copy, so a report under another SignerSet nonce restarts the record's masks; a resolved `conflict` closes the record's
+  other hashes for good; `mismatch` (answer `mismatch`; `mint` is `paused` until a `conflict`); a second other hash marks orphans and starts no
   second conflict. Otherwise `ok <joined> <orphans>`. It never blocks a mint.
 - **Decisions** (`decisions.mint` target end, one `SeqWin` over proposalId; `MintParams` is the `Decisions.Target`): `param`
   (bridgeFee, minDeposit, conversionRate, conversionMin, conversionMax, swapFee; majority; a raise 7 days, a lowering at once;
@@ -668,7 +670,7 @@ forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerF
   3 or fewer clear it) is level triggered: each call's lazy step (one budget of 50 for the whole call) compares the wanted
   state with the flag and changes it when the flag table has room, so a flag that waits for room is never skipped and no call
   is refused. Bounds, asserted in `StateBudgetTest`: 128 orphan entries (4 marks each; a new wallet on a full table evicts an
-  entry whose flag is off, else its mark is not recorded), 4 open epochs, 64 wallets and counts of at most 9,999,999 per epoch,
+  entry whose flag is off, else its mark is not recorded), 2 open epochs, 64 wallets and counts of at most 9,999,999 per epoch,
   4 closed participation payloads, 128 flags, 16 pending decisions, 256 decision subjects. Participation per epoch (7 days from
   `t0`): an epoch is closed by the first call 10 minutes after its end, its record `nodeWallet:done:expected,...` goes to
   `participation.mint` and `getParticipation(epoch)` (`epoch|source|payloadHash|payload`).
@@ -687,9 +689,9 @@ forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerF
   `getOrdersFrom(id, n)`, `getVaultView`, `getCertDone`, `getSnapshot` (`mintedBelow`, `nextOrderId`, `mismatch`, copy nonce,
   then the six channel ends), `getChannels` (`mints` t, `mintOrders` s, `sets` t, `flags.mint` s, `participation.mint` s,
   `decisions.mint` t), `getSignerSet`, `getGenesis`, `getTime`.
-- **State** (`StateBudgetTest.testMintWorstCase`): 245,383 B with the 256 full records, 1,024 orders, a copy of 64, the
+- **State** (`StateBudgetTest.testMintWorstCase`): 245,943 B with the 256 full records, 1,024 orders, a copy of 64, the
   orphan, participation, flag and decision structures at their bounds and the channels (target 250 KB).
-- **Size** (Task 21): 79,741 B pruned (stream 81,822 B), below the 90,000 B target; the spec's projection was about 63 KB
+- **Size** (Task 21): 80,850 B pruned, below the 90,000 B target; the spec's projection was about 63 KB
   (`Decisions`, `Flags` and `Witness` weigh about 25 KB together with `Cert`'s Decision and RelayerFlag paths).
 - Tests: `tests/unit.sh mint` (`MintsTest`, `OrdersTest`, `WitnessTest`, `MintParamsTest`, `StateBudgetTest`),
   `tests/harness/mint/` (`test_mint.py`, `test_genesis.py`, `test_witness.py`, `test_decisions.py`, `test_state_matrix.py`; the

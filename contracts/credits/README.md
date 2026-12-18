@@ -279,7 +279,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcRegistry`** (pruned; bootstrap by certificate, genesis, `activate`, `updateStatus`, `post`, `ConditionsDay` and `VoteOutcome`) | 25 | **82,603** | 25 | **84,136** |
 | **`CsUsdcRegistry`** (pruned, L6; `RelayerFlag`, `Slashed`, `Decision`, status rules, versions admit/retire, block; complete) | 26 | **88,025** | 25 | **89,563** |
 | **`CsUsdcAttest`** (pruned; Task 27: copy, status mirror, `conditions` per element, participation reports and trusted days; no decisions, flags or outputs yet) | 25 | **72,981** | 25 | **74,749** |
-| **`CsUsdcAttest`** (pruned, L6; Task 28: `ConditionsDay`, the conditions flag, `Participation`, decisions; complete. **Above the 90,000 B target**: the stop rule applies, see the Task 28 report) | 32 | **97,910** | 32 | **99,943** |
+| **`CsUsdcAttest`** (pruned, L6; Task 28: `ConditionsDay`, the conditions flag, `Participation`, decisions; complete. **Above the 90,000 B target**: the stop rule applies, see the Task 28 report) | 31 | **98,003** | 31 | **99,998** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit

@@ -26,6 +26,8 @@ public class CsUsdcAttest extends SmartContract {
     static final String[] CHANNELS = {"sets", "statuses", "flags.attest", "conditionsDays", "participation.attest",
         "decisions.attest"};
     static final int[] ROLES = {Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.SOURCE, Chan.TARGET};
+    static final int M_RELAY = 0;
+    static final int M_ATTEST = 1;
     static final int SETS = 0;
     static final int STATUSES = 1;
     static final int FLAGS = 2;
@@ -92,7 +94,9 @@ public class CsUsdcAttest extends SmartContract {
             out.close(now, core.genesis.t0, nodes, ends[PARTICIPATION], bridge, b);
             out.flagWork(flags, ends[FLAGS], bridge, attest, mirror, now, b);
         }
-        AttestGate.check(method, linked());
+        if (!linked() && method != M_RELAY) {                  // §5.12: relay is open (Genesis only before Normal); `attest` needs Normal
+            throw Err.err("state", "closed");
+        }
         return now;
     }
 
@@ -140,7 +144,7 @@ public class CsUsdcAttest extends SmartContract {
      * absent: nothing recorded; re-send while getAttestation does not count the slot).
      */
     public String attest(long period, String kind, String payload, String version) {
-        long now = begin(AttestGate.M_ATTEST);
+        long now = begin(M_ATTEST);
         if (!Attest.isKind(kind)) {
             throw Err.err("mismatch", "kind");
         }
@@ -176,7 +180,7 @@ public class CsUsdcAttest extends SmartContract {
      * `limit` (not counted: relayed again after the older statuses). Answers `applied`.
      */
     public String relay(String type, String fields, String payload, String sigs) {
-        long now = begin(AttestGate.M_RELAY);
+        long now = begin(M_RELAY);
         Cert c = Cert.parse(type, fields, payload, bridge());
         if (c.type == Cert.C_GENESIS) {
             if (core.genesis != null) {
@@ -3632,26 +3636,6 @@ public class CsUsdcAttest extends SmartContract {
             }
             s.append(s.length() == 0 ? "" : ",").append(k).append(':').append(Math.max(0L, w[0] - w[2])).append(':').append(w[1]);
             return w[1];
-        }
-    }
-
-//! module: AttestGate
-//! requires: Err
-    /**
-     * Attest's rows of the state matrix (spec §5.12): Unlinked before the genesis, then Normal. Attest has no pause and
-     * no block gate yet (Task 28 adds the `block` decision). relay is open in every
-     * state (it accepts only Genesis before Normal, in the contract); `attest` needs Normal (`state` otherwise).
-     */
-    static final class AttestGate {
-        static final int M_RELAY = 0, M_ATTEST = 1;
-
-        private AttestGate() {
-        }
-
-        static void check(int method, boolean linked) {
-            if (!linked && method != M_RELAY) {
-                throw Err.err("state", "closed");
-            }
         }
     }
 }

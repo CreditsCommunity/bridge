@@ -275,6 +275,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcMint`** (pruned; genesis, copy, vault view and block limit, `mint`, records, orders, witness, orphans, participation, decisions, flags, getters) | 21 | **81,226** | 32 | **83,307** |
 | **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
+| **`CsUsdcRegistry`** (pruned; records with every `Bind`, signer sets, status counter, versions, getters; no `relay`, bootstrap or inputs yet) | 24 | **61,381** | 22 | **62,800** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -750,6 +751,45 @@ test variant 4) is final for a deploy (`build.FINAL_CONSTS`: the vault's proof d
   `tests/harness/custody/` (`test_records.py`, `test_genesis.py`, `test_proofs.py`, `test_state_matrix.py`; the fold and its `limit` use a text patch of `ROOT_FOLD` and
   `MAX_FOLDS` on the bucket-4 build), `matrix/rows_custody.py` (`Genesis`, `SignerSet`, `Burn`, `Decision(param)`).
 
+## Registry (`CsUsdcRegistry`, wave 1; Tasks 24-26)
+
+The relayer records, the `Bind` of every key, the signer sets and the global status counter (§5.8). Task 24 builds the
+records and sets; Task 25 the bootstrap, genesis, `activate` and `post`; Task 26 the inputs (flags, slashes, decisions)
+and the bounds. Modules `registry/Registry` (the `Relayer` record and the `Registry` table: keys, floors, statuses,
+membership), `registry/Sets`, `registry/Versions` and `registry/RegistryGate` (named so because `exchange/Gate` holds the
+name); wave 1, no `SET0_HASH`, declares `EVM_CHAIN_ID` only (Registry's own address is the `bridge` of every certificate and
+the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emitted so far, getters answer compact JSON.
+`Core` and `Copy` come with the listed lib modules and are pruned where unreached; the bounds builder is pending (T26).
+
+- **Methods** (Task 24): `applyRelayer`, `cancelApplication`, `setSignatureUrl`, `setRelayerReturn`, `rotateSigner`, `leave`;
+  `payable` throws. State matrix (spec §5.12): Bootstrap opens apply, cancel, url, return; AwaitingVault cancel, url,
+  return and `leave`; Normal all; `blocked` closes `applyRelayer` (and `activate`). Closed is `state: closed`.
+- **Records**: at most 64 (`limit`, after evicting the oldest Rejected record kept 7 days), 8 Applied, 16 keys per
+  record. Each key keeps its latest `Bind` (190 B: signer, csReturn, nonce, both signatures); a csReturn change replaces
+  the current key's entry with the next nonce and the walletSig alone. A record leaves by `compact`: Cancelled and Exited at
+  once; its node wallet keeps a row `nonce floor | last RelayerStatus` (105 B), which a new application consumes.
+- **Keys**: at most 2,048 in the bridge's life (M1, Custody's history holds no more): the 2,049th distinct key is `limit`
+  as a new application or a rotation; a key already held is `address` (checked first, never counted twice).
+- **Status counter**: every changed record is published once per call as a `RelayerStatus` with the next global seq, in id
+  order, at the `statuses` source end (key `nodeWallet:seq`); `getRelayerStatus(nodeWallet)` shows the last one (a record's,
+  or the row a compacted record left). A relayer in `Exiting` becomes `Exited` 30 days after `exitAt` (lazy, SPEC-AMEND T38:
+  the spec does not say when `Exiting` ends in Registry; Bonds releases at the same 30 days).
+- **Sets**: one new set per call when the membership of now differs from the latest (Active, or Inactive for divergence
+  alone for less than 7 days), or when a member rotated; at least 2 members; `freezeFounders` from nonce 1; `sets` source end
+  from nonce 1; 64 in full, 256 older as hashes, members in a shared pool.
+- **Channels** (10 ends, table order): `sets` s, `slashes` t, `statuses` s, `flags.token|attest|tally|mint` t,
+  `conditionsDays` t, `voteOutcomes` t, `decisions.registry` t.
+- **Getters** (JSON): `getRelayers`, `getRelayer(id)` (legacy keys that remain, `inactiveSince` included), `getBind(id, k)`,
+  `getRelayerStatus(nodeWallet)`, `getSignerSet(nonce)` (-1 latest; an older nonce answers its hash), `getApplyNonce`,
+  `getVersions`, `getState`, `getSnapshot`, `getChannels`, `getTime`.
+- **Size** (Task 24): 61,381 B pruned (stream 62,800 B). **Projection** after Tasks 25-26: Boot, Genesis, `Decisions`,
+  `relay` for six more types and the status rules, about 15-20 KB: 80-85 KB, as the spec estimates.
+- **State** (`StateBudgetTest.testRegistryWorstCase`): 496,553 B (asserted bound 550,000 B): 64 x 16 `Bind`s 238 KB, the
+  2,048 keys and 1,024 floors rows 149 KB, 64 + 256 sets with their pool 104 KB. The 2,048 keys are shared by live and
+  compacted records, so 2,048 rows cannot coexist with 1,024 live keys (that loose bound would be 604 KB).
+- Tests: `tests/unit.sh registry` (`RegistryTest`, `SetsTest`, `StateBudgetTest`), `tests/harness/registry/`
+  (`test_registry.py`; the rules of an Active relayer run at module level until Task 25 makes a relayer Active).
+
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 
 Relayer CS bonds (spec §5.6.3-§5.6.5, §5.14 step 6). Modules: `shared/Bind` (the `Bind` and `Leave` messages,
@@ -943,10 +983,10 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 |---|---|
 | `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
-| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`) |
+| `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`, `registry`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21; Custody's `Genesis`, `SignerSet`, `Burn` and `Decision` of kind `param` from Task 22) |
+| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`, `registry`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21; Custody's `Genesis`, `SignerSet`, `Burn` and `Decision` of kind `param` from Task 22) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |

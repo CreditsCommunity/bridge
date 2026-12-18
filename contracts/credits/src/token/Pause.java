@@ -117,8 +117,10 @@
 
         /**
          * Ends the episode at now: the pausers' cooldown stays; unfounded: no pause by them for 30 days and their flag
-         * (reason 16) is due for 30 days (raised later by flagWork). The tables stay within MAX_UNTIL: a pauser whose
-         * cooldown entry expired during a long episode and finds the table full gets neither (unreachable below 128 pausers).
+         * (reason 16) is due for 30 days (raised later by flagWork). Every pauser always gets its ban and its
+         * flag. `until` stays within MAX_UNTIL: expired entries go first, then entries of other members (their cooldowns),
+         * soonest expiry first; the pausers are at most MAX_UNTIL (each needed a free or own entry when it paused), so
+         * they always fit.
          */
         void end(long now, boolean unf) {
             if (unf) {
@@ -127,11 +129,22 @@
                         it.remove();
                     }
                 }
+                int need = until.size();
                 for (String p : pausers) {
-                    if (until.containsKey(p) || until.size() < MAX_UNTIL) {
-                        until.put(p, now + UNFOUNDED_MS);
-                        flagged.put(p, new long[] {now + UNFOUNDED_MS, 0});
+                    need += until.containsKey(p) ? 0 : 1;
+                }
+                while (need-- > MAX_UNTIL) {
+                    String victim = null;
+                    for (java.util.Map.Entry<String, Long> e : until.entrySet()) {
+                        if (!pausers.contains(e.getKey()) && (victim == null || e.getValue() < until.get(victim))) {
+                            victim = e.getKey();
+                        }
                     }
+                    until.remove(victim);
+                }
+                for (String p : pausers) {
+                    until.put(p, now + UNFOUNDED_MS);
+                    flagged.put(p, new long[] {now + UNFOUNDED_MS, 0});
                 }
             }
             on = false;

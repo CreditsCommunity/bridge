@@ -198,16 +198,33 @@ final class PauseTest {
         Check.eq(60L, c.count);
     }
 
-    /** end() keeps the cooldown table within MAX_UNTIL even when entries expired during a long episode. */
-    static void testEndKeepsUntilWithinBound() {
-        CsUsdcToken.Pause p = new CsUsdcToken.Pause();
-        p.on = true;
-        p.pausers.add(CsUsdcToken.Enc.of(Keys.key(7, 0)));
-        for (int i = 1; i <= CsUsdcToken.Pause.MAX_UNTIL; i++) {
-            p.until.put(CsUsdcToken.Enc.of(Keys.key(8, i)), T0 + 100 * D);       // 128 other live cooldowns
+    /**
+     * end() keeps the cooldown table within MAX_UNTIL without ever skipping a sanction: with 128 live cooldowns of other
+     * members and N pausers (some expired out of the table), every pauser gets its 30-day ban and its flag, and the
+     * soonest-expiring other cooldowns go.
+     */
+    static void testEndNeverSkipsASanctionAndKeepsUntilBounded() {
+        for (int n : new int[] {1, 5, 64}) {
+            CsUsdcToken.Pause p = new CsUsdcToken.Pause();
+            p.on = true;
+            for (int i = 0; i < n; i++) {
+                p.pausers.add(CsUsdcToken.Enc.of(Keys.key(7, i)));
+            }
+            for (int i = 0; i < CsUsdcToken.Pause.MAX_UNTIL; i++) {
+                p.until.put(CsUsdcToken.Enc.of(Keys.key(8, i)), T0 + (i == 0 ? 1 : 10 + i) * D);   // live, i = 0 soonest
+            }
+            p.until.put(CsUsdcToken.Enc.of(Keys.key(8, 999)), T0 - 1);                              // expired
+            p.end(T0, true);
+            Check.isTrue(p.until.size() <= CsUsdcToken.Pause.MAX_UNTIL, "until within the bound");
+            Check.eq(n, p.flagged.size());
+            for (String w : p.flagged.keySet()) {
+                Check.eq(T0 + 30 * D, p.until.get(w));
+                Check.eq(T0 + 30 * D, p.flagged.get(w)[0]);
+            }
+            Check.isTrue(!p.until.containsKey(CsUsdcToken.Enc.of(Keys.key(8, 999))), "expired entry pruned");
+            if (n > 1) {
+                Check.isTrue(!p.until.containsKey(CsUsdcToken.Enc.of(Keys.key(8, 0))), "soonest other cooldown evicted first");
+            }
         }
-        p.end(T0, true);
-        Check.eq(CsUsdcToken.Pause.MAX_UNTIL, p.until.size());
-        Check.eq(0, p.flagged.size());
     }
 }

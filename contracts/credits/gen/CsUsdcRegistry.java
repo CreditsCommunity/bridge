@@ -28,10 +28,15 @@ public class CsUsdcRegistry extends SmartContract {
     static final int SLASHES = 1;
     static final int STATUSES = 2;
     static final int FLAGS = 3;
+    static final int CONDITIONS = 7;
+    static final int OUTCOMES = 8;
 
     final Core core = new Core();
     final Registry registry = new Registry();
     final Versions versions = new Versions();
+    final Boot boot = new Boot();
+    /** Received ConditionsDay days (counting only: one first receipt per day, Decision 18). */
+    final SeqWin dayWin = new SeqWin();
     /** Received-seq windows of the four flag channels (Token, Attest, Tally, Mint; counting only, Decision 18). */
     final SeqWin[] flagWins = new SeqWin[4];
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -56,7 +61,7 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot
-     * (signer-set nonce, Active count, §7.6) the Exiting records 30 days past their exit (Exited) and the Applied records past their lifetime (Cancelled). Then the gate
+     * (signer-set nonce, Active count, §7.6) the Exiting records 30 days past their exit (Exited) and the Applied records past their lifetime (Rejected). Then the gate
      * (§5.12).
      */
     private long begin(int method) {
@@ -69,8 +74,9 @@ public class CsUsdcRegistry extends SmartContract {
             registry.setStatus(r, Registry.EXITED, now);
         }
         for (Relayer r = registry.dueLapse(now); r != null && b.take(); r = registry.dueLapse(now)) {
-            registry.setStatus(r, Registry.CANCELLED, now);
+            registry.setStatus(r, Registry.REJECTED, now);
         }
+        boot.prune(now / Registry.DAY_MS);
         RegistryGate.check(method, core.state, blocked);
         return now;
     }
@@ -162,6 +168,10 @@ public class CsUsdcRegistry extends SmartContract {
         url(signatureUrl);
         text(nodeApi, Registry.MAX_API, "nodeApi");
         byte[] node = Enc.key(initiator);
+        Relayer own = registry.byNode(node);
+        if (own != null && own.status == Registry.REJECTED && now >= own.rejectedAt + Registry.REJECT_KEEP_MS) {
+            registry.compact(own);              // reapplying: its nonce floor is kept, so no signature of the old record passes
+        }
         if (registry.relayers.size() >= Registry.MAX) {
             Relayer v = registry.victim(now);
             if (v != null && !Arrays.equals(v.node, node)) {
@@ -234,10 +244,11 @@ public class CsUsdcRegistry extends SmartContract {
      */
     public void leave(String walletSig) {
         long now = begin(RegistryGate.M_LEAVE);
-        if (core.state != Core.ST_NORMAL) {
-            throw Err.err("state", "awaiting");
-        }
         Relayer r = caller();
+        if (core.state == Core.ST_AWAITING) {
+            leaveAwaiting(r, walletSig, now);
+            return;
+        }
         registry.checkLeave(r, now);
         if (!((walletSig == null || walletSig.isEmpty()) && Registry.lostKey(r, now))) {
             Bind.verifyLeave(EVM_CHAIN_ID, bridge(), r.node, Enc.of(r.wallet), r.nonce, walletSig);
@@ -246,6 +257,286 @@ public class CsUsdcRegistry extends SmartContract {
         r.exitAt = now;
         registry.setStatus(r, Registry.EXITING, now);
         fin(now, false);
+    }
+
+    /** leave in AwaitingVault (N7): an Active founder; set 0 is re-recorded, or below 3 founders the state returns to Bootstrap. */
+    private void leaveAwaiting(Relayer r, String walletSig, long now) {
+        if (r.status != Registry.ACTIVE) {
+            throw Err.err("state", "status " + Registry.NAMES[r.status]);
+        }
+        Bind.verifyLeave(EVM_CHAIN_ID, bridge(), r.node, Enc.of(r.wallet), r.nonce, walletSig);
+        r.nonce++;
+        if (registry.leaveAwaiting(r, now)) {
+            core.state = Core.ST_BOOTSTRAP;
+            versions.m.clear();
+            boot.clear();
+        }
+        fin(now, false);
+    }
+
+    // ---- bootstrap, genesis, activation ---------------------------------------------------------------------
+
+    /** The applicants as the members a BootstrapConditions is counted against (sorted by signer, their current keys). */
+    private Members applicants() {
+        java.util.TreeMap<String, Relayer> m = new java.util.TreeMap<>();
+        for (Relayer r : registry.relayers.values()) {
+            if (r.status == Registry.APPLIED) {
+                m.put(Enc.of(r.signer()), r);
+            }
+        }
+        if (m.size() < 2) {
+            throw Err.err("state", "applicants");
+        }
+        Members ms = new Members(new String[m.size()], new byte[m.size()][], new String[m.size()]);
+        int i = 0;
+        for (java.util.Map.Entry<String, Relayer> e : m.entrySet()) {
+            ms.signers[i] = e.getKey();
+            ms.nodes[i] = e.getValue().node;
+            ms.evms[i++] = Enc.of(e.getValue().wallet);
+        }
+        return ms;
+    }
+
+    /** The members of the latest recorded signer set (the copy Registry counts certificates against). */
+    private Members latest() {
+        Sets.SetRec s = registry.sets.last();
+        if (s == null) {
+            throw Err.err("state", "no signer set");
+        }
+        return registry.sets.members(s);
+    }
+
+    /**
+     * relay(type, fields, payload, sigs) (§5.4), open in every state; what it takes follows the state (§5.12). Bootstrap:
+     * BootstrapConditions (signed by Applied applicants; the first row of a signer for a day stays; today or yesterday,
+     * `time`). AwaitingVault: Genesis (set 0 and the versions equal Registry's own, more than half of set 0, once: `done`).
+     * Normal: ConditionsDay (`T` of the latest set, `day` once, `conditionsDays` target end) and VoteOutcome (a majority,
+     * once per (relayerId, voteStart); `voteOutcomes` target end; a failed outcome rejects the application at once).
+     * Any other type is `state`. Answers `applied`.
+     */
+    public String relay(String type, String fields, String payload, String sigs) {
+        long now = begin(RegistryGate.M_RELAY);
+        Cert c = Cert.parse(type, fields, payload, bridge());
+        long today = now / Registry.DAY_MS;
+        if (c.type == Cert.C_GENESIS) {
+            if (core.genesis != null) {
+                throw Err.err("done", "genesis");
+            }
+            if (core.state != Core.ST_AWAITING) {
+                throw Err.err("state", "genesis");
+            }
+            genesis(c, payload, sigs, now);
+            fin(now, false);
+            return "applied";
+        }
+        if (c.type == Cert.C_BOOTSTRAP_CONDITIONS) {
+            if (core.state != Core.ST_BOOTSTRAP) {
+                throw Err.err("state", "type");
+            }
+            bootstrapConditions(c, payload, sigs, today);
+            return "applied";
+        }
+        if (core.state != Core.ST_NORMAL) {
+            throw Err.err("state", "genesis");
+        }
+        if (c.type == Cert.C_CONDITIONS_DAY) {
+            Members m = latest();
+            Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.threshold(m.signers.length));
+            long day = c.u64(0);
+            if (day > today) {
+                throw Err.err("time", "day");
+            }
+            long[] ids = Boot.ids(payload);
+            if (!dayWin.first(day)) {
+                throw Err.err("done", "day");
+            }
+            ends[CONDITIONS].add(Cert.key(c), Cert.hashStruct(c));
+            if (day >= today - 1) {
+                boot.days.put(day, ids);
+            }
+            return "applied";
+        }
+        if (c.type == Cert.C_VOTE_OUTCOME) {
+            voteOutcome(c, sigs, now);
+            fin(now, false);
+            return "applied";
+        }
+        throw Err.err("state", "type");
+    }
+
+    /** A Genesis (§5.14 step 6): set 0 and the versions are Registry's own; the vault is stored; Normal; the applicants left Applied start their vote now. */
+    private void genesis(Cert c, String payload, String sigs, long now) {
+        Sets.SetRec s0 = registry.sets.get(0);
+        if (s0 == null) {
+            throw Err.err("state", "no set 0");
+        }
+        GenesisData g = Genesis.check(EVM_CHAIN_ID, c, payload, sigs, contractAddress, Enc.of(s0.hash));
+        if (g.versions.length != versions.m.size()) {
+            throw Cert.bad();
+        }
+        for (String v : g.versions) {
+            if (!versions.m.containsKey(v)) {
+                throw Cert.bad();
+            }
+        }
+        core.genesis = g;
+        core.state = Core.ST_NORMAL;
+        for (Relayer r : registry.relayers.values()) {
+            if (r.status == Registry.APPLIED && r.voteEnd == 0L) {
+                r.voteStart = now;
+                r.voteEnd = now + Registry.VOTE_MS;
+                r.dirty = true;
+            }
+        }
+    }
+
+    /** BootstrapConditions: the signers are Applied applicants of now; each signer's first row for the day is recorded. */
+    private void bootstrapConditions(Cert c, String payload, String sigs, long today) {
+        long day = c.u64(0);
+        if (day != today && day != today - 1) {
+            throw Err.err("time", "day");
+        }
+        Members m = applicants();
+        long mask = Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L);
+        Cert.need(mask, 1);
+        java.util.TreeMap<Long, String> rows = Boot.parse(payload);
+        for (int i = 0; i < m.signers.length; i++) {
+            if ((mask >>> i & 1) != 0) {
+                Relayer s = registry.byNode(m.nodes[i]);
+                java.util.TreeMap<Long, String> row = new java.util.TreeMap<>();
+                for (java.util.Map.Entry<Long, String> e : rows.entrySet()) {
+                    Relayer o = registry.byId(e.getKey());
+                    if (o != null && o.status == Registry.APPLIED && o.id != s.id) {
+                        row.put(e.getKey(), e.getValue());
+                    }
+                }
+                int v = boot.vote(day, s.id, row);
+                if (v == 0 && Long.bitCount(mask) == 1) {
+                    throw Err.err("done", "day");
+                }
+            }
+        }
+    }
+
+    /** VoteOutcome (H4): a majority of the latest set; for an Applied record with this very voteStart, once. */
+    private void voteOutcome(Cert c, String sigs, long now) {
+        Members m = latest();
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
+        Relayer r = registry.byId(c.u64(0));
+        if (r == null || r.status != Registry.APPLIED) {
+            throw Err.err("state", "no application");
+        }
+        if (r.voteStart != c.u64(1)) {
+            throw Err.err("mismatch", "voteStart");
+        }
+        if (r.outStart == r.voteStart) {
+            throw Err.err("done", "outcome");
+        }
+        boolean passed = c.bool(2);
+        long at = c.u64(3);
+        if (passed && (at < r.voteStart || at > now)) {
+            throw Err.err("time", "passedAt");
+        }
+        r.outStart = r.voteStart;
+        ends[OUTCOMES].add(Cert.key(c), Cert.hashStruct(c));
+        if (passed) {
+            r.passedAt = at;
+        } else {
+            registry.setStatus(r, Registry.REJECTED, now);
+        }
+    }
+
+    /**
+     * activateBootstrap() (§5.14 steps 3-4): by an applicant, in Bootstrap, with at least 3 applicants whose four
+     * conditions are accepted true on today or yesterday. They become Active founders with their current key, set 0 is
+     * recorded, the versions they declared become the admitted ones, AwaitingVault.
+     */
+    public void activateBootstrap() {
+        long now = begin(RegistryGate.M_ACTIVATE_BOOT);
+        Relayer c = registry.byNode(Enc.key(initiator));
+        if (c == null || c.status != Registry.APPLIED) {
+            throw Err.err("not relayer", "only an applicant activates");
+        }
+        java.util.List<Relayer> founders = boot.qualified(registry, now / Registry.DAY_MS);
+        if (founders.size() < 3) {
+            throw Err.err("state", founders.size() + " qualified");
+        }
+        java.util.TreeSet<String> declared = new java.util.TreeSet<>();
+        for (Relayer r : founders) {
+            declared.add(r.version);
+        }
+        versions.reset(declared);
+        registry.activateFounders(founders, now);
+        boot.clear();
+        core.state = Core.ST_AWAITING;
+        fin(now, false);
+    }
+
+    /**
+     * activate(relayerId) (§5.8), by anyone, in Normal and not blocked: a passed VoteOutcome (passedAt recorded), a
+     * ConditionsDay of today or yesterday that lists the application, and fewer than 64 members make it Active (a new
+     * set; the key enters the history, `limit` at the cap, the application stays). Otherwise it answers `voting` (no outcome),
+     * `passed` (waiting for the conditions or room), or `Rejected` (the lapse of begin: passedAt or voteEnd plus 90 days).
+     * A failed outcome rejected it when it was relayed.
+     */
+    public String activate(long relayerId) {
+        long now = begin(RegistryGate.M_ACTIVATE);
+        Relayer r = registry.byId(relayerId);
+        if (r == null) {
+            throw Err.err("not relayer", "no record");
+        }
+        if (r.status == Registry.REJECTED) {
+            fin(now, false);
+            return "Rejected";
+        }
+        if (r.status != Registry.APPLIED) {
+            throw Err.err("state", "status " + Registry.NAMES[r.status]);
+        }
+        if (r.passedAt == 0L) {
+            fin(now, false);
+            return "voting";
+        }
+        if (!boot.listed(r.id, now / Registry.DAY_MS) || registry.memberCount(now) >= Registry.MAX) {
+            fin(now, false);
+            return "passed";
+        }
+        registry.enter(r.signer());
+        r.reasons = 0;
+        registry.setStatus(r, Registry.ACTIVE, now);
+        fin(now, false);
+        return "Active";
+    }
+
+    /** updateStatus(relayerId) (§5.8 status rules): an Active or Inactive relayer is Inactive while it has a reason, Active again once none is left. */
+    public String updateStatus(long relayerId) {
+        long now = begin(RegistryGate.M_UPDATE);
+        Relayer r = registry.byId(relayerId);
+        if (r == null) {
+            throw Err.err("not relayer", "no record");
+        }
+        if (r.status != Registry.ACTIVE && r.status != Registry.INACTIVE) {
+            throw Err.err("state", "status " + Registry.NAMES[r.status]);
+        }
+        registry.setStatus(r, r.reasons != 0 ? Registry.INACTIVE : Registry.ACTIVE, now);
+        fin(now, false);
+        return Registry.NAMES[r.status];
+    }
+
+    /**
+     * post(type, key, sigHex) (§5.8, §7.10): records nothing; the call, read from the chain's transaction history,
+     * carries one certificate signature. The type is one this contract carries (`state`), the key 1-128 printable
+     * characters and the signature 0x + 130 hex (`signature`).
+     */
+    public void post(String type, String key, String sigHex) {
+        boolean known = false;
+        for (String t : Cert.TYPES) {
+            known |= t != null && type != null && t.startsWith(type.concat("("));
+        }
+        if (!known) {
+            throw Err.err("state", "type");
+        }
+        text(key, 128, "key");
+        Enc.bytes(sigHex, 65, "signature");
     }
 
     // ---- getters -----------------------------------------------------------------------------------------
@@ -302,6 +593,40 @@ public class CsUsdcRegistry extends SmartContract {
     @Getter
     public String getVersions() {
         return versions.json();
+    }
+
+    /** getBootstrap(day): [{"id","D","T","F","B"}] of every applicant: "1" accepted true, "0" accepted false, "u" unknown. */
+    @Getter
+    public String getBootstrap(long day) {
+        return boot.json(registry, day);
+    }
+
+    @Getter
+    public String getGenesis() {
+        return core.genesisHash();
+    }
+
+    /**
+     * By Decision 7 keys: Genesis none|applied; BootstrapConditions (day) applied when any applicant signed one for the
+     * day, else none; ConditionsDay (day) applied, received-late (below the window) or none; VoteOutcome (relayerId:voteStart)
+     * applied or none.
+     */
+    @Getter
+    public String getCertDone(String type, String key) {
+        switch (type) {
+            case "Genesis":
+                return core.genesis != null ? "applied" : "none";
+            case "BootstrapConditions":
+                return key.matches("[0-9]{1,18}") && boot.has(Long.parseLong(key)) ? "applied" : "none";
+            case "ConditionsDay":
+                return key.matches("[0-9]{1,18}") ? dayWin.receipt(Long.parseLong(key), true, true) : "none";
+            case "VoteOutcome":
+                String[] k = key.split(":");
+                Relayer r = k.length == 2 && key.matches("[0-9]{1,18}:[0-9]{1,18}") ? registry.byId(Long.parseLong(k[0])) : null;
+                return r != null && r.outStart != 0L && r.outStart == Long.parseLong(k[1]) ? "applied" : "none";
+            default:
+                throw Err.err("state", "type");
+        }
     }
 
     @Getter
@@ -424,6 +749,15 @@ public class CsUsdcRegistry extends SmartContract {
                 sb.append('1');
             }
             return sb.reverse().toString();
+        }
+
+        /** The 32-byte key of a Credits address (base58 of exactly 32 bytes). */
+        static byte[] credits(String s) {
+            byte[] b = decode(s);
+            if (b == null || b.length != 32) {
+                throw Err.err("address", "not a Credits address");
+            }
+            return b;
         }
 
         /** The 20 bytes of a Polygon address checked by evm. */
@@ -857,9 +1191,9 @@ public class CsUsdcRegistry extends SmartContract {
             null, // type:Slashed
             null, // type:RelayerFlag
             "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,uint64 voteStart,uint64 voteEnd)", // type:RelayerStatus
-            null, // type:ConditionsDay
-            null, // type:VoteOutcome
-            null, // type:BootstrapConditions
+            "ConditionsDay(bytes32 bridge,uint64 day,bytes32 payloadHash)", // type:ConditionsDay
+            "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)", // type:VoteOutcome
+            "BootstrapConditions(bytes32 bridge,uint64 day,bytes32 payloadHash)", // type:BootstrapConditions
             null, // type:Participation
             null, // type:Payees
             null, // type:Payout
@@ -873,16 +1207,22 @@ public class CsUsdcRegistry extends SmartContract {
         static final int C_GENESIS = 1;
         static final int C_RELAYER_FLAG = 8;
         static final int C_RELAYER_STATUS = 9;
+        static final int C_CONDITIONS_DAY = 10;
         static final int C_VOTE_OUTCOME = 11;
+        static final int C_BOOTSTRAP_CONDITIONS = 12;
         static final int C_PARTICIPATION = 13;
         static final int C_PAYEES = 14;
         static final int C_PAYOUT = 15;
         static final int C_DECISION = 16;
         static final int C_FALSE_CLAIM = 17;
         static final int C_BOND_CLEAR = 18;
+        static final String NAME = "CreditsUsdcBridgeCert";
         static final int MAX_PAYLOAD = 4096;
         /** SignerSet payload: 64 entries signer(42):nodeWallet(<=44):evmWallet(42), comma-joined. */
         static final int MAX_SET_PAYLOAD = 64 * 131 - 1;
+        static final int MAX_SIGS = 64;
+        private static final int SIG_TEXT = 132;
+
         final int type;
         final String[] f;
         final String payload;
@@ -902,12 +1242,29 @@ public class CsUsdcRegistry extends SmartContract {
             return Long.parseUnsignedLong(f[i]);
         }
 
+        long units(int i) {
+            return Long.parseLong(f[i]);
+        }
+
         byte[] b32(int i) {
             return Enc.bytes(f[i], 32, "mismatch");
         }
 
+        String addr(int i) {
+            return f[i];
+        }
+
         boolean bool(int i) {
             return f[i].equals("1");
+        }
+
+        /** T = max(2, min(floor(N/2) + 1, 7)). */
+        static int threshold(int n) {
+            return Math.max(2, Math.min(n / 2 + 1, 7));
+        }
+
+        static int majority(int n) {
+            return n / 2 + 1;
         }
 
         /** The relayed field declarations ("type name") of type t: after bridge; SignerSet nonce|freezeFounders. */
@@ -1047,6 +1404,23 @@ public class CsUsdcRegistry extends SmartContract {
             return Enc.hash(w);
         }
 
+        /** The domain separator: EIP712Domain(string name,string version,uint256 chainId), no verifyingContract. */
+        static byte[] domain(long chainId) {
+            return Enc.hash(Enc.text(Enc.DOMAIN_BIND_TYPE), Enc.text(NAME), Enc.text(Enc.VERSION),
+                    Enc.u64(chainId));
+        }
+
+        /**
+         * The digest the signers of p signed, in the certificate domain. SignerSet is the vault's message
+         * (vault domain, from the genesis): `state` here; its copy digests it with Enc.domainVault.
+         */
+        static byte[] digest(long chainId, Cert p) {
+            if (p.type == C_SIGNER_SET) {
+                throw Err.err("state", "SignerSet is in the vault domain");
+            }
+            return Enc.digest(domain(chainId), hashStruct(p));
+        }
+
         /** The key of Decision 7: wallets base58, integers decimal. */
         static String key(Cert p) {
             String[] f = p.f;
@@ -1067,6 +1441,51 @@ public class CsUsdcRegistry extends SmartContract {
                     return String.join(":", f[0], f[1]);
                 default:
                     return f[0];
+            }
+        }
+
+        /**
+         * The members of m that signed digest, as a bitmask of member indexes, without the members in
+         * excluded (a mask of member indexes that never count, e.g. Custody's slashed keys). sigs is
+         * 0x + 130 hex per signature, concatenated, sorted by recovered signer with no duplicates
+         * (`signature` otherwise, also for a bad length or bad hex); more than 64 throw `limit` before
+         * any recovery. Every signature is recovered (no early exit); one that recovers nothing (high
+         * s, v not 27/28) and a non-member are ignored.
+         */
+        static long signers(byte[] digest, String sigs, Members m, long excluded) {
+            int len = sigs == null ? 0 : sigs.length();
+            if (len > MAX_SIGS * SIG_TEXT) {
+                throw Err.err("limit", "more than 64 signatures");
+            }
+            if (len % SIG_TEXT != 0) {
+                throw Err.err("signature", "malformed signatures");
+            }
+            byte[][] all = new byte[len / SIG_TEXT][];
+            for (int i = 0; i < all.length; i++) {
+                all[i] = Enc.bytes(sigs.substring(i * SIG_TEXT, (i + 1) * SIG_TEXT), 65, "signature");
+            }
+            long mask = 0;
+            String prev = null;
+            for (byte[] s : all) {
+                String a = Secp.recoverAddress(digest, s);
+                if (a.isEmpty()) {
+                    continue;
+                }
+                if (prev != null && a.compareTo(prev) <= 0) {
+                    throw Err.err("signature", "signers unsorted or repeated");
+                }
+                prev = a;
+                int i = m.indexOfSigner(a);
+                if (i >= 0) {
+                    mask |= 1L << i;
+                }
+            }
+            return mask & ~excluded;
+        }
+
+        static void need(long mask, int threshold) {
+            if (Long.bitCount(mask) < threshold) {
+                throw Err.err("signature", "below the threshold");
             }
         }
     }
@@ -1127,6 +1546,11 @@ public class CsUsdcRegistry extends SmartContract {
         /** hashStruct(SignerSet) of this set with nonce and freezeFounders, foundersToAdd empty. */
         byte[] hashStruct(long nonce, boolean freeze) {
             return Enc.hashSignerSet(nonce, signers, nodes, evms, new String[0], freeze);
+        }
+
+        int indexOfSigner(String signer) {
+            int i = Arrays.binarySearch(signers, signer);
+            return i < 0 ? -1 : i;
         }
     }
 
@@ -1197,6 +1621,108 @@ public class CsUsdcRegistry extends SmartContract {
         byte[] hash;
     }
 
+    /**
+     * The checks every contract makes on a Genesis (§5.14 step 6, N4, H6); the contract adds its own.
+     * A set 0 is never accepted on its own payload's word alone: check needs a set-0 hash (SET0_HASH in
+     * the seven contracts of wave 2, Registry's recorded set 0), and checkBonded, Bonds' only (wave 1,
+     * no SET0_HASH; tools/assemble.py allows no other caller), needs the Bonds hook that requires and
+     * locks the bond of every set-0 member, so a hijacked genesis locks nobody else's bond.
+     * Genesis is applied once: each caller throws `done` when it already holds a genesis, before it
+     * calls check or checkBonded (so a second genesis never reaches the Bonds hook and locks nothing).
+     */
+    static final class Genesis {
+        static final int MAX_VERSIONS = 16;
+        static final int MAX_VERSION_LENGTH = 80;
+
+        /** Bonds' anchor of a genesis without SET0_HASH (§5.14 step 6, §5.6.3 item 3; plan Task 12). */
+        interface Bonds {
+            /**
+             * Called once, after every other check passed and before the data is returned: throws (`bond`)
+             * unless every member of set0 has a bond of bondAmount bound in Bonds with its set-0 key, and
+             * locks the bonds of the members in signed only, the member-index mask of set 0 whose signatures
+             * the certificate engine recovered (spec 9.8, review N-1: the owner approves the lock by signing).
+             */
+            void lock(Members set0, long signed);
+        }
+
+        private Genesis() {
+        }
+
+        /**
+         * Checks Genesis p and returns its data; set 0 is left in p.members for the copy. registryKey is
+         * REGISTRY_KEY, or Registry's own key (N4); set0Hash is SET0_HASH, or the hash of the set 0
+         * Registry recorded at activateBootstrap. Either empty throws `state` (a broken build, or a
+         * Registry with no recorded set 0). See verify for the other checks.
+         */
+        static GenesisData check(long chainId, Cert p, String payload, String sigs, String registryKey, String set0Hash) {
+            if (set0Hash.isEmpty()) {
+                throw Err.err("state", "no set-0 hash");
+            }
+            return verify(chainId, p, payload, sigs, registryKey, set0Hash, null);
+        }
+
+        /**
+         * Genesis p, payload `signer:nodeWallet:evmWallet,...|v1,v2,...` (the certificate's): not a
+         * Genesis or an empty registryKey `state`; the payload set hashes (nonce 0, freezeFounders false)
+         * to initialSetHash and the versions (1-16, sorted, distinct, 1-80 characters) to versionsHash,
+         * bridge = registryKey, initialSetHash = set0Hash unless it is empty (checkBonded): `mismatch`;
+         * more than half of set 0 signed, in the certificate domain of chainId: `signature`. Then bonds.
+         */
+        private static GenesisData verify(long chainId, Cert p, String payload, String sigs, String registryKey,
+                                          String set0Hash, Bonds bonds) {
+            if (p.type != Cert.C_GENESIS) {
+                throw Err.err("state", "not a genesis");
+            }
+            if (registryKey.isEmpty()) {
+                throw Err.err("state", "REGISTRY_KEY is empty");
+            }
+            int bar = payload.indexOf('|');
+            if (!p.payload.equals(payload) || bar < 0) {
+                throw Cert.bad();
+            }
+            Members set0 = Members.parse(payload.substring(0, bar));
+            String vs = payload.substring(bar + 1);
+            String[] versions = vs.split(",", -1);
+            boolean ok = versions.length <= MAX_VERSIONS
+                    && java.util.Arrays.equals(p.b32(14), Enc.text(vs));
+            for (int i = 0; ok && i < versions.length; i++) {
+                int len = versions[i].length();
+                ok = len > 0 && len <= MAX_VERSION_LENGTH && (i == 0 || versions[i].compareTo(versions[i - 1]) > 0);
+            }
+            byte[] h0 = set0.hashStruct(0, false);
+            if (!ok || !java.util.Arrays.equals(h0, p.b32(9))
+                    || !java.util.Arrays.equals(p.bridge, Enc.credits(registryKey))
+                    || !set0Hash.isEmpty() && !set0Hash.equals(Enc.of(h0))) {
+                throw Cert.bad();
+            }
+            long signed = Cert.signers(Cert.digest(chainId, p), sigs, set0, 0L);
+            Cert.need(signed, Cert.majority(set0.signers.length));
+            if (bonds != null) {
+                bonds.lock(set0, signed);
+            }
+            p.members = set0;
+            GenesisData g = new GenesisData();
+            g.bridge = p.bridge.clone();
+            g.token = p.b32(0);
+            g.custody = p.b32(1);
+            g.exchange = p.b32(2);
+            g.attest = p.b32(3);
+            g.tally = p.b32(4);
+            g.gov = p.b32(5);
+            g.bonds = p.b32(6);
+            g.mint = p.b32(7);
+            g.vault = p.addr(8);
+            g.initialSetHash = h0;
+            g.cap = p.units(10);
+            g.dailyCap = p.units(11);
+            g.conservativePrice = p.units(12);
+            g.t0 = p.u64(13);
+            g.versions = versions;
+            g.hash = Cert.hashStruct(p);
+            return g;
+        }
+    }
+
 //! module: Chan
 //! requires: Enc Err
     /**
@@ -1264,6 +1790,49 @@ public class CsUsdcRegistry extends SmartContract {
         static final int WINDOW = 256;
         long below;
         final long[] mask = new long[4];
+
+        /** True once per seq inside the window (a first receipt: count it); false below it or on a repeat. */
+        boolean first(long seq) {
+            if (seq < below) {
+                return false;
+            }
+            if (seq - below >= WINDOW) {
+                long d = seq - WINDOW + 1 - below;
+                below += d;
+                int words = d >= WINDOW ? 4 : (int) (d >>> 6);
+                int bits = (int) (d & 63);
+                for (int j = 0; j < 4; j++) {
+                    int k = j + words;
+                    long lo = k < 4 ? mask[k] : 0;
+                    long hi = k + 1 < 4 ? mask[k + 1] : 0;
+                    mask[j] = bits == 0 ? lo : lo >>> bits | hi << (64 - bits);
+                }
+            }
+            long o = seq - below;
+            long bit = 1L << o;
+            if ((mask[(int) (o >>> 6)] & bit) != 0) {
+                return false;
+            }
+            mask[(int) (o >>> 6)] |= bit;
+            return true;
+        }
+
+        /**
+         * getCertDone of a key that is not pending (spec §7.11): inside the window, `applied` or `received`
+         * (counted, not applied) when received, else `none`; below it, `late` when applied (applied, may
+         * not have been counted: below the window the receipt is forgotten, so a record counted while
+         * inside answers `late` too once the window has passed it), `none` when still appliable (re-sent)
+         * and `stale` otherwise (never re-sent). appliedNow and appliable are the target's own answer by
+         * the subject's seq.
+         */
+        String receipt(long seq, boolean appliedNow, boolean appliable) {
+            if (seq < below) {
+                return appliedNow ? "late" : appliable ? "none" : "stale";
+            }
+            long o = seq - below;
+            boolean got = o < WINDOW && (mask[(int) (o >>> 6)] >>> o & 1) != 0;
+            return got ? appliedNow ? "applied" : "received" : "none";
+        }
     }
 
     /**
@@ -1363,6 +1932,11 @@ public class CsUsdcRegistry extends SmartContract {
         /** The lazy budget of one call. */
         Budget budget() {
             return new Budget(MAX_LAZY);
+        }
+
+        /** getGenesis (Decision 13): 0x + hashStruct(Genesis) of the applied genesis, "" before. */
+        String genesisHash() {
+            return genesis == null ? "" : Enc.of(genesis.hash);
         }
     }
 
@@ -1545,6 +2119,11 @@ public class CsUsdcRegistry extends SmartContract {
         long voteEnd;
         /** When the community vote passed (a VoteOutcome, Task 25); 0 = no outcome recorded. */
         long passedAt;
+        /** The voteStart of the VoteOutcome received (once per (relayerId, voteStart)); 0 = none. */
+        long outStart;
+        /** The latest csReturn change on the current key (setRelayerReturn): its nonce and walletSig; null = none. The Bind of the key keeps both its signatures. */
+        long retNonce;
+        byte[] retSig;
         long inactiveSince;
         long divergentSince;
         long exitNonce = -1L;
@@ -1791,13 +2370,18 @@ public class CsUsdcRegistry extends SmartContract {
         void rotate(Relayer r, byte[] signer, String walletSig, String signerSig) {
             r.binds = Recs.insert(r.binds, Relayer.BL, r.keys(), entry(signer, r.cs, r.nonce, walletSig, signerSig));
             r.nonce++;
+            r.retSig = null;
             enter(signer);
         }
 
-        /** A new csReturn on the current key: its latest Bind becomes (cs, nonce, walletSig alone); published. */
+        /**
+         * A new csReturn on the current key (walletSig alone, D15): the key's Bind keeps both its signatures (the Bind that
+         * bound the key, still verifiable), and the change is kept beside it (nonce and walletSig, `update` of getBind);
+         * published.
+         */
         void setReturn(Relayer r, byte[] cs, String walletSig) {
-            r.binds = Recs.insert(Recs.remove(r.binds, Relayer.BL, r.keys() - 1), Relayer.BL, r.keys() - 1,
-                    entry(r.signer(), cs, r.nonce, walletSig, null));
+            r.retNonce = r.nonce;
+            r.retSig = Enc.bytes(walletSig, 65, "signature");
             r.cs = cs;
             r.nonce++;
             r.dirty = true;
@@ -1827,6 +2411,9 @@ public class CsUsdcRegistry extends SmartContract {
                     r.inactiveSince = now;
                 } else if (r.status == INACTIVE) {
                     r.inactiveSince = 0L;
+                }
+                if (status == REJECTED) {
+                    r.rejectedAt = now;
                 }
                 r.status = status;
                 r.dirty = true;
@@ -1895,8 +2482,54 @@ public class CsUsdcRegistry extends SmartContract {
             return diff ? record(now) : null;
         }
 
+        /** Forgets every set: AwaitingVault re-records set 0, back in Bootstrap there is none. */
+        void resetSets() {
+            sets.reset();
+            for (Relayer r : relayers.values()) {
+                r.inSet = false;
+                r.exitNonce = -1L;
+            }
+        }
+
         int activeCount() {
             return count(ACTIVE);
+        }
+
+        /**
+         * activateBootstrap (§5.14 step 4): the founders become Active with their current key as their set-0 key, set 0 is
+         * recorded (sorted by signer, freezeFounders false). Each key enters the history (`limit` at the cap).
+         */
+        void activateFounders(java.util.List<Relayer> founders, long now) {
+            for (Relayer r : founders) {
+                enter(r.signer());
+            }
+            for (Relayer r : founders) {
+                r.reasons = 0;
+                setStatus(r, ACTIVE, now);
+            }
+            resetSets();
+            record(now);
+        }
+
+        /**
+         * leave in AwaitingVault (N7), after the Leave signature: an Active founder becomes Exiting; no vault holds a set
+         * yet, so set 0 is the founders left: with at least 3 it is recorded again (nonce 0), with fewer the remaining
+         * founders become applicants again and no set exists. True when back to Bootstrap.
+         */
+        boolean leaveAwaiting(Relayer r, long now) {
+            r.exitAt = now;
+            setStatus(r, EXITING, now);
+            resetSets();
+            if (activeCount() >= 3) {
+                record(now);
+                return false;
+            }
+            for (Relayer x : relayers.values()) {
+                if (x.status == ACTIVE) {
+                    setStatus(x, APPLIED, now);
+                }
+            }
+            return true;
         }
 
         // ---- publication and compaction ----------------------------------------------------------------
@@ -2031,7 +2664,10 @@ public class CsUsdcRegistry extends SmartContract {
             return Json.obj().put("nodeWallet", Enc.encode(r.node)).put("evmWallet", Enc.of(r.wallet))
                     .put("evmSigner", Enc.of(Recs.slice(b, o, 20))).put("csReturn", Enc.encode(Recs.slice(b, o + 20, 32)))
                     .put("nonce", Recs.getLong(b, o + 52)).put("walletSig", Enc.of(Recs.slice(b, o + 60, 65)))
-                    .put("signerSig", one ? Enc.of(Recs.slice(b, o + 125, 65)) : "").end();
+                    .put("signerSig", one ? Enc.of(Recs.slice(b, o + 125, 65)) : "")
+                    .raw("update", r.retSig == null || k != r.keys() - 1 ? "null"
+                        : Json.obj().put("csReturn", Enc.encode(r.cs)).put("nonce", r.retNonce)
+                            .put("walletSig", Enc.of(r.retSig)).end()).end();
         }
 
         /**
@@ -2069,6 +2705,188 @@ public class CsUsdcRegistry extends SmartContract {
             }
             return Json.obj().put("seq", seq).put("relayerId", id).put("nodeWallet", Enc.encode(node)).put("status", st)
                     .put("csReturn", Enc.encode(cs)).put("voteStart", vs).put("voteEnd", ve).end();
+        }
+    }
+
+//! module: Boot
+//! requires: Cert Err Json Registry
+    /**
+     * Registry's bootstrap and activation inputs (spec §5.8 `activate`, §5.14 steps 3-4; plan Task 25). `votes` keeps the
+     * `BootstrapConditions` of today and yesterday: per day, per signing applicant, the values `DTFB` it gave to each
+     * other applicant (`1` true, `0` false, `u` unknown); the first certificate of a signer for a day stays (a replayed
+     * older one cannot flip it). A value counts per subject when at least 3 applicants exist, at least 2 signers carry it
+     * and more than half of the other applicants carry it, for both outcomes (SPEC-AMEND Task 7), evaluated against the
+     * applicants of now. `days` keeps the relayer ids of the `ConditionsDay` certificates of today and yesterday.
+     * Bounded: 2 days of at most MAX_SIGNERS signers, rows of at most 8 applicants; 2 days of at most 64 ids.
+     */
+    static final class Boot implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int MAX_SIGNERS = 16;
+        static final int MAX_ENTRIES = 64;
+        /** day -> signer id -> subject id -> DTFB. */
+        final java.util.TreeMap<Long, java.util.TreeMap<Long, java.util.TreeMap<Long, String>>> votes = new java.util.TreeMap<>();
+        /** ConditionsDay: day -> the relayer ids it lists (sorted). */
+        final java.util.TreeMap<Long, long[]> days = new java.util.TreeMap<>();
+
+        /**
+         * The payload `relayerId:DTFB,...`: ids strictly ascending canonical decimals, each value 4 characters of 1, 0 and
+         * u, at most 64 entries (`mismatch` otherwise). Returns id -> DTFB.
+         */
+        static java.util.TreeMap<Long, String> parse(String payload) {
+            String[] e = payload.split(",", -1);
+            if (e.length > MAX_ENTRIES) {
+                throw Cert.bad();
+            }
+            java.util.TreeMap<Long, String> m = new java.util.TreeMap<>();
+            long prev = -1L;
+            for (String x : e) {
+                int c = x.indexOf(':');
+                if (c < 0 || x.length() - c != 5 || !x.substring(c + 1).matches("[10u]{4}")) {
+                    throw Cert.bad();
+                }
+                long id = Cert.uint(x.substring(0, c), "uint64");
+                if (id <= prev) {
+                    throw Cert.bad();
+                }
+                prev = id;
+                m.put(id, x.substring(c + 1));
+            }
+            return m;
+        }
+
+        /** The ids of a ConditionsDay payload `id,id,...`: ascending canonical decimals, 1 to 64 (`mismatch`). */
+        static long[] ids(String payload) {
+            String[] e = payload.split(",", -1);
+            if (e.length > MAX_ENTRIES) {
+                throw Cert.bad();
+            }
+            long[] out = new long[e.length];
+            for (int i = 0; i < e.length; i++) {
+                out[i] = Cert.uint(e[i], "uint64");
+                if (i > 0 && out[i] <= out[i - 1]) {
+                    throw Cert.bad();
+                }
+            }
+            return out;
+        }
+
+        /** Forgets what is older than yesterday. */
+        void prune(long today) {
+            votes.headMap(today - 1).clear();
+            days.headMap(today - 1).clear();
+        }
+
+        void clear() {
+            votes.clear();
+            days.clear();
+        }
+
+        /**
+         * Records the row of an applicant for a day (only the entries about other applicants): 2 when it is new, 1 when
+         * the signer already gave this very row, 0 when it already gave another one (the first stays).
+         */
+        int vote(long day, long signer, java.util.TreeMap<Long, String> row) {
+            java.util.TreeMap<Long, java.util.TreeMap<Long, String>> d = votes.get(day);
+            if (d == null) {
+                d = new java.util.TreeMap<>();
+                votes.put(day, d);
+            }
+            java.util.TreeMap<Long, String> old = d.get(signer);
+            if (old != null) {
+                return old.equals(row) ? 1 : 0;
+            }
+            if (d.size() >= MAX_SIGNERS) {
+                throw Err.err("limit", "signers of a day");
+            }
+            d.put(signer, row);
+            return 2;
+        }
+
+        /** True when any applicant gave a row for the day. */
+        boolean has(long day) {
+            java.util.TreeMap<Long, java.util.TreeMap<Long, String>> d = votes.get(day);
+            return d != null && !d.isEmpty();
+        }
+
+        /** The applicants (Applied records) by id. */
+        private static java.util.List<Relayer> applicants(Registry g) {
+            java.util.List<Relayer> a = new java.util.ArrayList<>();
+            for (Relayer r : g.relayers.values()) {
+                if (r.status == Registry.APPLIED) {
+                    a.add(r);
+                }
+            }
+            return a;
+        }
+
+        /**
+         * The accepted value of condition k (0 D, 1 T, 2 F, 3 B) of a subject on a day: `1` or `0` when at least 3
+         * applicants exist, at least 2 of the others carry it and more than half of the others do, else `u`.
+         */
+        char value(Registry g, long day, long subject, int k) {
+            java.util.List<Relayer> a = applicants(g);
+            java.util.TreeMap<Long, java.util.TreeMap<Long, String>> d = votes.get(day);
+            if (a.size() < 3 || d == null) {
+                return 'u';
+            }
+            int others = 0;
+            int yes = 0;
+            int no = 0;
+            for (Relayer o : a) {
+                if (o.id == subject) {
+                    continue;
+                }
+                others++;
+                java.util.TreeMap<Long, String> row = d.get(o.id);
+                String v = row == null ? null : row.get(subject);
+                yes += v != null && v.charAt(k) == '1' ? 1 : 0;
+                no += v != null && v.charAt(k) == '0' ? 1 : 0;
+            }
+            return yes >= 2 && 2 * yes > others ? '1' : no >= 2 && 2 * no > others ? '0' : 'u';
+        }
+
+        /** The four values `DTFB` of a subject on a day. */
+        String values(Registry g, long day, long subject) {
+            StringBuilder b = new StringBuilder();
+            for (int k = 0; k < 4; k++) {
+                b.append(value(g, day, subject, k));
+            }
+            return b.toString();
+        }
+
+        /** The applicants whose four conditions are accepted true on today or on yesterday, by id. */
+        java.util.List<Relayer> qualified(Registry g, long today) {
+            java.util.List<Relayer> out = new java.util.ArrayList<>();
+            for (Relayer r : applicants(g)) {
+                if (values(g, today, r.id).equals("1111") || values(g, today - 1, r.id).equals("1111")) {
+                    out.add(r);
+                }
+            }
+            return out;
+        }
+
+        /** getBootstrap(day): [{"id","D","T","F","B"}] of every applicant, "1" true, "0" false, "u" unknown. */
+        String json(Registry g, long day) {
+            StringBuilder b = new StringBuilder("[");
+            for (Relayer r : applicants(g)) {
+                String v = values(g, day, r.id);
+                b.append(b.length() == 1 ? "" : ",").append(Json.obj().put("id", r.id).put("D", v.substring(0, 1))
+                        .put("T", v.substring(1, 2)).put("F", v.substring(2, 3)).put("B", v.substring(3)).end());
+            }
+            return b.append(']').toString();
+        }
+
+        /** A ConditionsDay of today or yesterday lists the relayer. */
+        boolean listed(long id, long today) {
+            for (long day = today - 1; day <= today; day++) {
+                long[] l = days.get(day);
+                for (int i = 0; l != null && i < l.length; i++) {
+                    if (l[i] == id) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
     }
 
@@ -2213,6 +3031,15 @@ public class CsUsdcRegistry extends SmartContract {
             return false;
         }
 
+        /** Forgets every set (AwaitingVault re-records set 0; back in Bootstrap there is none). */
+        void reset() {
+            recs.clear();
+            pool = Recs.EMPTY;
+            refs = new int[0];
+            older = Recs.EMPTY;
+            olderFirst = 0L;
+        }
+
         /**
          * getSignerSet (nonce -1 = the latest): {"nonce","signers","nodeWallets","evmWallets","foundersToAdd",
          * "freezeFounders","hash","recordedAt"} for a set kept in full; {"nonce","hash"} for one of the older hashes; "" else.
@@ -2265,6 +3092,17 @@ public class CsUsdcRegistry extends SmartContract {
         boolean admitted(String v, long now) {
             Long r = m.get(v);
             return r != null && now < r;
+        }
+
+        /** The admitted versions become exactly these (activateBootstrap: the founders' declared ones), none retiring. */
+        void reset(java.util.Collection<String> vs) {
+            if (vs.size() > MAX) {
+                throw Err.err("limit", "at most 16 versions");
+            }
+            m.clear();
+            for (String v : vs) {
+                m.put(v, Long.MAX_VALUE);
+            }
         }
 
         String json() {

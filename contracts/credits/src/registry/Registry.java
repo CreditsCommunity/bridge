@@ -30,6 +30,11 @@
         long voteEnd;
         /** When the community vote passed (a VoteOutcome, Task 25); 0 = no outcome recorded. */
         long passedAt;
+        /** The voteStart of the VoteOutcome received (once per (relayerId, voteStart)); 0 = none. */
+        long outStart;
+        /** The latest csReturn change on the current key (setRelayerReturn): its nonce and walletSig; null = none. The Bind of the key keeps both its signatures. */
+        long retNonce;
+        byte[] retSig;
         long inactiveSince;
         long divergentSince;
         long exitNonce = -1L;
@@ -276,13 +281,18 @@
         void rotate(Relayer r, byte[] signer, String walletSig, String signerSig) {
             r.binds = Recs.insert(r.binds, Relayer.BL, r.keys(), entry(signer, r.cs, r.nonce, walletSig, signerSig));
             r.nonce++;
+            r.retSig = null;
             enter(signer);
         }
 
-        /** A new csReturn on the current key: its latest Bind becomes (cs, nonce, walletSig alone); published. */
+        /**
+         * A new csReturn on the current key (walletSig alone, D15): the key's Bind keeps both its signatures (the Bind that
+         * bound the key, still verifiable), and the change is kept beside it (nonce and walletSig, `update` of getBind);
+         * published.
+         */
         void setReturn(Relayer r, byte[] cs, String walletSig) {
-            r.binds = Recs.insert(Recs.remove(r.binds, Relayer.BL, r.keys() - 1), Relayer.BL, r.keys() - 1,
-                    entry(r.signer(), cs, r.nonce, walletSig, null));
+            r.retNonce = r.nonce;
+            r.retSig = Enc.bytes(walletSig, 65, "signature");
             r.cs = cs;
             r.nonce++;
             r.dirty = true;
@@ -312,6 +322,9 @@
                     r.inactiveSince = now;
                 } else if (r.status == INACTIVE) {
                     r.inactiveSince = 0L;
+                }
+                if (status == REJECTED) {
+                    r.rejectedAt = now;
                 }
                 r.status = status;
                 r.dirty = true;
@@ -391,6 +404,43 @@
 
         int activeCount() {
             return count(ACTIVE);
+        }
+
+        /**
+         * activateBootstrap (§5.14 step 4): the founders become Active with their current key as their set-0 key, set 0 is
+         * recorded (sorted by signer, freezeFounders false). Each key enters the history (`limit` at the cap).
+         */
+        void activateFounders(java.util.List<Relayer> founders, long now) {
+            for (Relayer r : founders) {
+                enter(r.signer());
+            }
+            for (Relayer r : founders) {
+                r.reasons = 0;
+                setStatus(r, ACTIVE, now);
+            }
+            resetSets();
+            record(now);
+        }
+
+        /**
+         * leave in AwaitingVault (N7), after the Leave signature: an Active founder becomes Exiting; no vault holds a set
+         * yet, so set 0 is the founders left: with at least 3 it is recorded again (nonce 0), with fewer the remaining
+         * founders become applicants again and no set exists. True when back to Bootstrap.
+         */
+        boolean leaveAwaiting(Relayer r, long now) {
+            r.exitAt = now;
+            setStatus(r, EXITING, now);
+            resetSets();
+            if (activeCount() >= 3) {
+                record(now);
+                return false;
+            }
+            for (Relayer x : relayers.values()) {
+                if (x.status == ACTIVE) {
+                    setStatus(x, APPLIED, now);
+                }
+            }
+            return true;
         }
 
         // ---- publication and compaction ----------------------------------------------------------------
@@ -525,7 +575,10 @@
             return Json.obj().put("nodeWallet", Enc.encode(r.node)).put("evmWallet", Enc.of(r.wallet))
                     .put("evmSigner", Enc.of(Recs.slice(b, o, 20))).put("csReturn", Enc.encode(Recs.slice(b, o + 20, 32)))
                     .put("nonce", Recs.getLong(b, o + 52)).put("walletSig", Enc.of(Recs.slice(b, o + 60, 65)))
-                    .put("signerSig", one ? Enc.of(Recs.slice(b, o + 125, 65)) : "").end();
+                    .put("signerSig", one ? Enc.of(Recs.slice(b, o + 125, 65)) : "")
+                    .raw("update", r.retSig == null || k != r.keys() - 1 ? "null"
+                        : Json.obj().put("csReturn", Enc.encode(r.cs)).put("nonce", r.retNonce)
+                            .put("walletSig", Enc.of(r.retSig)).end()).end();
         }
 
         /**

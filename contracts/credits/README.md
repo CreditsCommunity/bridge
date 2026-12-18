@@ -276,6 +276,7 @@ constants, a 44-character `REGISTRY_KEY`, a 66-character `SET0_HASH`).
 | **`CsUsdcCustody`** (pruned; genesis, copy, `Burn` records, roots, `creditsConfirmations`, getters; the proof is Task 23) | 22 | **61,287** | 27 | **63,336** |
 | **`CsUsdcCustody`** (pruned; `proveFalseSignature`, signer history, false-claim records) | 23 | **70,178** | 30 | **72,337** |
 | **`CsUsdcRegistry`** (pruned; records with every `Bind`, signer sets, status counter, versions, getters; no `relay`, bootstrap or inputs yet) | 24 | **62,097** | 22 | **63,516** |
+| **`CsUsdcRegistry`** (pruned; bootstrap by certificate, genesis, `activate`, `updateStatus`, `post`, `ConditionsDay` and `VoteOutcome`) | 25 | **82,603** | 25 | **84,136** |
 
 Task 9 (Exchange, the first size probe of Decision 19): asks, claims, the band and its accumulator, the genesis, the
 copy and every method and getter of Tasks 9-11; the credit application (matching, caps, the 24-hour window, debit
@@ -786,12 +787,41 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
 - **Getters** (JSON): `getRelayers`, `getRelayer(id)` (legacy keys that remain, `inactiveSince` included), `getBind(id, k)`,
   `getRelayerStatus(nodeWallet)`, `getSignerSet(nonce)` (-1 latest; an older nonce answers its hash), `getApplyNonce`,
   `getVersions`, `getState`, `getSnapshot`, `getChannels`, `getTime`.
-- **Size** (Task 24): 62,097 B pruned (stream 63,516 B). **Projection** after Tasks 25-26: Boot, Genesis, `Decisions`,
-  `relay` for six more types and the status rules, about 15-20 KB: 80-85 KB, as the spec estimates.
-- **State** (`StateBudgetTest.testRegistryWorstCase`): 496,553 B (asserted bound 550,000 B): 64 x 16 `Bind`s 238 KB, the
-  2,048 keys and 1,024 floors rows 149 KB, 64 + 256 sets with their pool 104 KB.
-- Tests: `tests/unit.sh registry` (`RegistryTest`, `SetsTest`, `StateBudgetTest`), `tests/harness/registry/`
-  (`test_registry.py`; the rules of an Active relayer run at module level until Task 25 makes a relayer Active).
+- **Bootstrap, genesis, activation** (Task 25; module `registry/Boot`):
+  - `relay` takes by state (§5.12): Bootstrap `BootstrapConditions`; AwaitingVault `Genesis`; Normal `ConditionsDay` and
+    `VoteOutcome`; anything else `state`. `BootstrapConditions`: signed by Applied applicants of now (their current keys), day
+    today or yesterday (`time`), payload `relayerId:DTFB,...` (1/0/u, canonical, sorted); the first row of a signer for a day
+    stays (a repeat of the same cert is idempotent, another row from the same signer is ignored, `done` when it alone is sent).
+    A value per subject counts with at least 3 applicants, 2 signers and more than half of the other applicants, for `1` and `0`;
+    `getBootstrap(day)` shows the result per applicant.
+  - `activateBootstrap()` (an applicant; `not relayer` otherwise): at least 3 applicants whose four values are `1` on today or on
+    yesterday become Active founders (their current key is the set-0 key; each key enters the history, `limit` at the cap),
+    set 0 is recorded (sorted by signer, `freezeFounders` false, not emitted on `sets`), the founders' declared versions become
+    the admitted ones, AwaitingVault. `leave` in AwaitingVault (N7, Leave signature with the record's nonce) re-records set 0
+    with the founders left, or below 3 returns to Bootstrap (no set, no versions, the rest Applied again).
+  - `Genesis`: `Genesis.check` with Registry's own key and the hash of its recorded set 0, plus the payload's versions equal the
+    admitted ones (`mismatch`), more than half of set 0, once (`done`); then Normal, the vault stored (`getGenesis`), the applicants
+    left Applied get `voteStart` = now (14 days, published). Once linked a csReturn may not be any of the nine addresses.
+  - `ConditionsDay` (`T` of the latest set, `day` once through a day window, `conditionsDays` target end, the ids of today and
+    yesterday kept) and `VoteOutcome` (a majority, H4; for an Applied record with that very `voteStart`, once; `voteOutcomes` target
+    end; `passedAt` between `voteStart` and now; a failed outcome rejects at once).
+  - `activate(relayerId)` (anyone; Normal, not blocked): answers `voting` (no outcome), `passed` (no ConditionsDay of today or
+    yesterday that lists it, or 64 members) and `Active` (the key enters the history, `limit` refuses it; a new set), or `Rejected`.
+    A lapse is a rejection (ruling of Task 25, spec wording): `passedAt` + 90 days, `voteEnd` + 90 days with no outcome, 30 days in
+    Bootstrap (SPEC-AMEND T38). A Rejected applicant applies again 7 days later (its record is compacted, the nonce floor kept).
+  - `updateStatus(relayerId)` (Active or Inactive: Inactive while a reason is set, Active again once none is; the reasons come with
+    Task 26), `post(type, key, sigHex)` (a type the contract carries, a key of 1-128 printable characters, a signature of 65 bytes;
+    changes nothing).
+  - `setRelayerReturn` keeps the key's `Bind` with both signatures and adds the change (nonce, walletSig) as `update` in `getBind`
+    (SPEC-AMEND T38: the signer never signs a csReturn change, so the walletSig alone is the update).
+- **Size** (Task 25): 82,603 B pruned (stream 84,136 B), +20.5 KB over Task 24: the certificate engine (`Cert` parse and recovery),
+  `Genesis`, `Boot` and the relay paths. **Projection** after Task 26: `RelayerFlag`, `Slashed`, `Decision` (`Decisions`, `Flags`
+  rules) another 6-9 KB, so 89-92 KB: above the target at the edge; lever L6 (`"l6": true`) measures -1.6 KB (80,972 B now).
+- **State** (`StateBudgetTest.testRegistryWorstCase`): 510,037 B (asserted bound 550,000 B): 64 x 16 `Bind`s 244 KB, the
+  2,048 keys and 1,024 floors rows 149 KB, 64 + 256 sets with their pool 104 KB, the bootstrap votes and ConditionsDay lists 7 KB.
+- Tests: `tests/unit.sh registry` (`RegistryTest`, `SetsTest`, `BootTest`, `StateBudgetTest`), `tests/harness/registry/`
+  (`test_registry.py`, `test_bootstrap.py`, `test_activate.py`, `test_active.py`: rotation, leave and the sets of Active relayers made
+  Active by the real bootstrap), `matrix/rows_registry.py` (`BootstrapConditions`, `Genesis`, `ConditionsDay`, `VoteOutcome`).
 
 ## Bonds (`CsUsdcBonds`, wave 1; Tasks 12-14)
 

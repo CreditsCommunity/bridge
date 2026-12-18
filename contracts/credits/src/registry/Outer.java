@@ -27,10 +27,15 @@ public class CsUsdcRegistry extends SmartContract {
     static final int SLASHES = 1;
     static final int STATUSES = 2;
     static final int FLAGS = 3;
+    static final int CONDITIONS = 7;
+    static final int OUTCOMES = 8;
 
     final Core core = new Core();
     final Registry registry = new Registry();
     final Versions versions = new Versions();
+    final Boot boot = new Boot();
+    /** Received ConditionsDay days (counting only: one first receipt per day, Decision 18). */
+    final SeqWin dayWin = new SeqWin();
     /** Received-seq windows of the four flag channels (Token, Attest, Tally, Mint; counting only, Decision 18). */
     final SeqWin[] flagWins = new SeqWin[4];
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -55,7 +60,7 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot
-     * (signer-set nonce, Active count, §7.6) the Exiting records 30 days past their exit (Exited) and the Applied records past their lifetime (Cancelled). Then the gate
+     * (signer-set nonce, Active count, §7.6) the Exiting records 30 days past their exit (Exited) and the Applied records past their lifetime (Rejected). Then the gate
      * (§5.12).
      */
     private long begin(int method) {
@@ -68,8 +73,9 @@ public class CsUsdcRegistry extends SmartContract {
             registry.setStatus(r, Registry.EXITED, now);
         }
         for (Relayer r = registry.dueLapse(now); r != null && b.take(); r = registry.dueLapse(now)) {
-            registry.setStatus(r, Registry.CANCELLED, now);
+            registry.setStatus(r, Registry.REJECTED, now);
         }
+        boot.prune(now / Registry.DAY_MS);
         RegistryGate.check(method, core.state, blocked);
         return now;
     }
@@ -161,6 +167,10 @@ public class CsUsdcRegistry extends SmartContract {
         url(signatureUrl);
         text(nodeApi, Registry.MAX_API, "nodeApi");
         byte[] node = Enc.key(initiator);
+        Relayer own = registry.byNode(node);
+        if (own != null && own.status == Registry.REJECTED && now >= own.rejectedAt + Registry.REJECT_KEEP_MS) {
+            registry.compact(own);              // reapplying: its nonce floor is kept, so no signature of the old record passes
+        }
         if (registry.relayers.size() >= Registry.MAX) {
             Relayer v = registry.victim(now);
             if (v != null && !Arrays.equals(v.node, node)) {
@@ -233,10 +243,11 @@ public class CsUsdcRegistry extends SmartContract {
      */
     public void leave(String walletSig) {
         long now = begin(RegistryGate.M_LEAVE);
-        if (core.state != Core.ST_NORMAL) {
-            throw Err.err("state", "awaiting");
-        }
         Relayer r = caller();
+        if (core.state == Core.ST_AWAITING) {
+            leaveAwaiting(r, walletSig, now);
+            return;
+        }
         registry.checkLeave(r, now);
         if (!((walletSig == null || walletSig.isEmpty()) && Registry.lostKey(r, now))) {
             Bind.verifyLeave(EVM_CHAIN_ID, bridge(), r.node, Enc.of(r.wallet), r.nonce, walletSig);
@@ -245,6 +256,286 @@ public class CsUsdcRegistry extends SmartContract {
         r.exitAt = now;
         registry.setStatus(r, Registry.EXITING, now);
         fin(now, false);
+    }
+
+    /** leave in AwaitingVault (N7): an Active founder; set 0 is re-recorded, or below 3 founders the state returns to Bootstrap. */
+    private void leaveAwaiting(Relayer r, String walletSig, long now) {
+        if (r.status != Registry.ACTIVE) {
+            throw Err.err("state", "status " + Registry.NAMES[r.status]);
+        }
+        Bind.verifyLeave(EVM_CHAIN_ID, bridge(), r.node, Enc.of(r.wallet), r.nonce, walletSig);
+        r.nonce++;
+        if (registry.leaveAwaiting(r, now)) {
+            core.state = Core.ST_BOOTSTRAP;
+            versions.m.clear();
+            boot.clear();
+        }
+        fin(now, false);
+    }
+
+    // ---- bootstrap, genesis, activation ---------------------------------------------------------------------
+
+    /** The applicants as the members a BootstrapConditions is counted against (sorted by signer, their current keys). */
+    private Members applicants() {
+        java.util.TreeMap<String, Relayer> m = new java.util.TreeMap<>();
+        for (Relayer r : registry.relayers.values()) {
+            if (r.status == Registry.APPLIED) {
+                m.put(Enc.of(r.signer()), r);
+            }
+        }
+        if (m.size() < 2) {
+            throw Err.err("state", "applicants");
+        }
+        Members ms = new Members(new String[m.size()], new byte[m.size()][], new String[m.size()]);
+        int i = 0;
+        for (java.util.Map.Entry<String, Relayer> e : m.entrySet()) {
+            ms.signers[i] = e.getKey();
+            ms.nodes[i] = e.getValue().node;
+            ms.evms[i++] = Enc.of(e.getValue().wallet);
+        }
+        return ms;
+    }
+
+    /** The members of the latest recorded signer set (the copy Registry counts certificates against). */
+    private Members latest() {
+        Sets.SetRec s = registry.sets.last();
+        if (s == null) {
+            throw Err.err("state", "no signer set");
+        }
+        return registry.sets.members(s);
+    }
+
+    /**
+     * relay(type, fields, payload, sigs) (§5.4), open in every state; what it takes follows the state (§5.12). Bootstrap:
+     * BootstrapConditions (signed by Applied applicants; the first row of a signer for a day stays; today or yesterday,
+     * `time`). AwaitingVault: Genesis (set 0 and the versions equal Registry's own, more than half of set 0, once: `done`).
+     * Normal: ConditionsDay (`T` of the latest set, `day` once, `conditionsDays` target end) and VoteOutcome (a majority,
+     * once per (relayerId, voteStart); `voteOutcomes` target end; a failed outcome rejects the application at once).
+     * Any other type is `state`. Answers `applied`.
+     */
+    public String relay(String type, String fields, String payload, String sigs) {
+        long now = begin(RegistryGate.M_RELAY);
+        Cert c = Cert.parse(type, fields, payload, bridge());
+        long today = now / Registry.DAY_MS;
+        if (c.type == Cert.C_GENESIS) {
+            if (core.genesis != null) {
+                throw Err.err("done", "genesis");
+            }
+            if (core.state != Core.ST_AWAITING) {
+                throw Err.err("state", "genesis");
+            }
+            genesis(c, payload, sigs, now);
+            fin(now, false);
+            return "applied";
+        }
+        if (c.type == Cert.C_BOOTSTRAP_CONDITIONS) {
+            if (core.state != Core.ST_BOOTSTRAP) {
+                throw Err.err("state", "type");
+            }
+            bootstrapConditions(c, payload, sigs, today);
+            return "applied";
+        }
+        if (core.state != Core.ST_NORMAL) {
+            throw Err.err("state", "genesis");
+        }
+        if (c.type == Cert.C_CONDITIONS_DAY) {
+            Members m = latest();
+            Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.threshold(m.signers.length));
+            long day = c.u64(0);
+            if (day > today) {
+                throw Err.err("time", "day");
+            }
+            long[] ids = Boot.ids(payload);
+            if (!dayWin.first(day)) {
+                throw Err.err("done", "day");
+            }
+            ends[CONDITIONS].add(Cert.key(c), Cert.hashStruct(c));
+            if (day >= today - 1) {
+                boot.days.put(day, ids);
+            }
+            return "applied";
+        }
+        if (c.type == Cert.C_VOTE_OUTCOME) {
+            voteOutcome(c, sigs, now);
+            fin(now, false);
+            return "applied";
+        }
+        throw Err.err("state", "type");
+    }
+
+    /** A Genesis (§5.14 step 6): set 0 and the versions are Registry's own; the vault is stored; Normal; the applicants left Applied start their vote now. */
+    private void genesis(Cert c, String payload, String sigs, long now) {
+        Sets.SetRec s0 = registry.sets.get(0);
+        if (s0 == null) {
+            throw Err.err("state", "no set 0");
+        }
+        GenesisData g = Genesis.check(EVM_CHAIN_ID, c, payload, sigs, contractAddress, Enc.of(s0.hash));
+        if (g.versions.length != versions.m.size()) {
+            throw Cert.bad();
+        }
+        for (String v : g.versions) {
+            if (!versions.m.containsKey(v)) {
+                throw Cert.bad();
+            }
+        }
+        core.genesis = g;
+        core.state = Core.ST_NORMAL;
+        for (Relayer r : registry.relayers.values()) {
+            if (r.status == Registry.APPLIED && r.voteEnd == 0L) {
+                r.voteStart = now;
+                r.voteEnd = now + Registry.VOTE_MS;
+                r.dirty = true;
+            }
+        }
+    }
+
+    /** BootstrapConditions: the signers are Applied applicants of now; each signer's first row for the day is recorded. */
+    private void bootstrapConditions(Cert c, String payload, String sigs, long today) {
+        long day = c.u64(0);
+        if (day != today && day != today - 1) {
+            throw Err.err("time", "day");
+        }
+        Members m = applicants();
+        long mask = Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L);
+        Cert.need(mask, 1);
+        java.util.TreeMap<Long, String> rows = Boot.parse(payload);
+        for (int i = 0; i < m.signers.length; i++) {
+            if ((mask >>> i & 1) != 0) {
+                Relayer s = registry.byNode(m.nodes[i]);
+                java.util.TreeMap<Long, String> row = new java.util.TreeMap<>();
+                for (java.util.Map.Entry<Long, String> e : rows.entrySet()) {
+                    Relayer o = registry.byId(e.getKey());
+                    if (o != null && o.status == Registry.APPLIED && o.id != s.id) {
+                        row.put(e.getKey(), e.getValue());
+                    }
+                }
+                int v = boot.vote(day, s.id, row);
+                if (v == 0 && Long.bitCount(mask) == 1) {
+                    throw Err.err("done", "day");
+                }
+            }
+        }
+    }
+
+    /** VoteOutcome (H4): a majority of the latest set; for an Applied record with this very voteStart, once. */
+    private void voteOutcome(Cert c, String sigs, long now) {
+        Members m = latest();
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
+        Relayer r = registry.byId(c.u64(0));
+        if (r == null || r.status != Registry.APPLIED) {
+            throw Err.err("state", "no application");
+        }
+        if (r.voteStart != c.u64(1)) {
+            throw Err.err("mismatch", "voteStart");
+        }
+        if (r.outStart == r.voteStart) {
+            throw Err.err("done", "outcome");
+        }
+        boolean passed = c.bool(2);
+        long at = c.u64(3);
+        if (passed && (at < r.voteStart || at > now)) {
+            throw Err.err("time", "passedAt");
+        }
+        r.outStart = r.voteStart;
+        ends[OUTCOMES].add(Cert.key(c), Cert.hashStruct(c));
+        if (passed) {
+            r.passedAt = at;
+        } else {
+            registry.setStatus(r, Registry.REJECTED, now);
+        }
+    }
+
+    /**
+     * activateBootstrap() (§5.14 steps 3-4): by an applicant, in Bootstrap, with at least 3 applicants whose four
+     * conditions are accepted true on today or yesterday. They become Active founders with their current key, set 0 is
+     * recorded, the versions they declared become the admitted ones, AwaitingVault.
+     */
+    public void activateBootstrap() {
+        long now = begin(RegistryGate.M_ACTIVATE_BOOT);
+        Relayer c = registry.byNode(Enc.key(initiator));
+        if (c == null || c.status != Registry.APPLIED) {
+            throw Err.err("not relayer", "only an applicant activates");
+        }
+        java.util.List<Relayer> founders = boot.qualified(registry, now / Registry.DAY_MS);
+        if (founders.size() < 3) {
+            throw Err.err("state", founders.size() + " qualified");
+        }
+        java.util.TreeSet<String> declared = new java.util.TreeSet<>();
+        for (Relayer r : founders) {
+            declared.add(r.version);
+        }
+        versions.reset(declared);
+        registry.activateFounders(founders, now);
+        boot.clear();
+        core.state = Core.ST_AWAITING;
+        fin(now, false);
+    }
+
+    /**
+     * activate(relayerId) (§5.8), by anyone, in Normal and not blocked: a passed VoteOutcome (passedAt recorded), a
+     * ConditionsDay of today or yesterday that lists the application, and fewer than 64 members make it Active (a new
+     * set; the key enters the history, `limit` at the cap, the application stays). Otherwise it answers `voting` (no outcome),
+     * `passed` (waiting for the conditions or room), or `Rejected` (the lapse of begin: passedAt or voteEnd plus 90 days).
+     * A failed outcome rejected it when it was relayed.
+     */
+    public String activate(long relayerId) {
+        long now = begin(RegistryGate.M_ACTIVATE);
+        Relayer r = registry.byId(relayerId);
+        if (r == null) {
+            throw Err.err("not relayer", "no record");
+        }
+        if (r.status == Registry.REJECTED) {
+            fin(now, false);
+            return "Rejected";
+        }
+        if (r.status != Registry.APPLIED) {
+            throw Err.err("state", "status " + Registry.NAMES[r.status]);
+        }
+        if (r.passedAt == 0L) {
+            fin(now, false);
+            return "voting";
+        }
+        if (!boot.listed(r.id, now / Registry.DAY_MS) || registry.memberCount(now) >= Registry.MAX) {
+            fin(now, false);
+            return "passed";
+        }
+        registry.enter(r.signer());
+        r.reasons = 0;
+        registry.setStatus(r, Registry.ACTIVE, now);
+        fin(now, false);
+        return "Active";
+    }
+
+    /** updateStatus(relayerId) (§5.8 status rules): an Active or Inactive relayer is Inactive while it has a reason, Active again once none is left. */
+    public String updateStatus(long relayerId) {
+        long now = begin(RegistryGate.M_UPDATE);
+        Relayer r = registry.byId(relayerId);
+        if (r == null) {
+            throw Err.err("not relayer", "no record");
+        }
+        if (r.status != Registry.ACTIVE && r.status != Registry.INACTIVE) {
+            throw Err.err("state", "status " + Registry.NAMES[r.status]);
+        }
+        registry.setStatus(r, r.reasons != 0 ? Registry.INACTIVE : Registry.ACTIVE, now);
+        fin(now, false);
+        return Registry.NAMES[r.status];
+    }
+
+    /**
+     * post(type, key, sigHex) (§5.8, §7.10): records nothing; the call, read from the chain's transaction history,
+     * carries one certificate signature. The type is one this contract carries (`state`), the key 1-128 printable
+     * characters and the signature 0x + 130 hex (`signature`).
+     */
+    public void post(String type, String key, String sigHex) {
+        boolean known = false;
+        for (String t : Cert.TYPES) {
+            known |= t != null && type != null && t.startsWith(type.concat("("));
+        }
+        if (!known) {
+            throw Err.err("state", "type");
+        }
+        text(key, 128, "key");
+        Enc.bytes(sigHex, 65, "signature");
     }
 
     // ---- getters -----------------------------------------------------------------------------------------
@@ -301,6 +592,40 @@ public class CsUsdcRegistry extends SmartContract {
     @Getter
     public String getVersions() {
         return versions.json();
+    }
+
+    /** getBootstrap(day): [{"id","D","T","F","B"}] of every applicant: "1" accepted true, "0" accepted false, "u" unknown. */
+    @Getter
+    public String getBootstrap(long day) {
+        return boot.json(registry, day);
+    }
+
+    @Getter
+    public String getGenesis() {
+        return core.genesisHash();
+    }
+
+    /**
+     * By Decision 7 keys: Genesis none|applied; BootstrapConditions (day) applied when any applicant signed one for the
+     * day, else none; ConditionsDay (day) applied, received-late (below the window) or none; VoteOutcome (relayerId:voteStart)
+     * applied or none.
+     */
+    @Getter
+    public String getCertDone(String type, String key) {
+        switch (type) {
+            case "Genesis":
+                return core.genesis != null ? "applied" : "none";
+            case "BootstrapConditions":
+                return key.matches("[0-9]{1,18}") && boot.has(Long.parseLong(key)) ? "applied" : "none";
+            case "ConditionsDay":
+                return key.matches("[0-9]{1,18}") ? dayWin.receipt(Long.parseLong(key), true, true) : "none";
+            case "VoteOutcome":
+                String[] k = key.split(":");
+                Relayer r = k.length == 2 && key.matches("[0-9]{1,18}:[0-9]{1,18}") ? registry.byId(Long.parseLong(k[0])) : null;
+                return r != null && r.outStart != 0L && r.outStart == Long.parseLong(k[1]) ? "applied" : "none";
+            default:
+                throw Err.err("state", "type");
+        }
     }
 
     @Getter

@@ -4,7 +4,8 @@ Before the bootstrap (Task 25) nobody is Active, so the rules of an Active relay
 records) are tested at module level (tests/unit/registry) and again through the bootstrap in Task 25."""
 import certs
 import contract as cm
-from renv import (APPLIED, CANCELLED, DAY, HOUR, Env, Relayer, API, URL, VERSION)
+import eip712
+from renv import (APPLIED, CANCELLED, CHAIN, DAY, HOUR, REJECTED, Env, Relayer, API, URL, VERSION)
 
 
 def new(deploy, clock, n=1):
@@ -37,7 +38,7 @@ def test_apply_no_bond_check_both_signatures(deploy, clock):
     assert r.c.get("getApplyNonce", cm.S(a.b58)) == 1
     b = r.bind(0, 0)
     assert b == {"nodeWallet": a.b58, "evmWallet": a.evm, "evmSigner": a.signer(0), "csReturn": cm.b58(a.ret),
-                 "nonce": 0, "walletSig": ws, "signerSig": ss}
+                 "nonce": 0, "walletSig": ws, "signerSig": ss, "update": None}
     assert r.bind(0, 1) == {} and r.bind(5, 0) == {}
     assert [x["id"] for x in r.relayers()] == [0]
 
@@ -93,11 +94,13 @@ def test_apply_csreturn_bridge_address_refused(deploy, clock):
 
 
 def test_bind_of_every_key_kept(deploy, clock):
-    """getBind keeps the latest Bind of the key; a csReturn change replaces it (the walletSig alone, the next nonce)
-    and is checked with the record's nonce; a wrong nonce or csReturn is refused."""
+    """getBind keeps the Bind of the key with both signatures; a csReturn change (walletSig alone, the next nonce) is kept
+    beside it as `update`; both signatures of the Bind and the walletSig of the update still verify; a wrong nonce,
+    csReturn or key is refused (SPEC-AMEND T38: nothing is dropped from the Bind)."""
     r, (a,) = new(deploy, clock)
     r.apply(a)
     first = r.bind(0, 0)
+    assert first.pop("update") is None
     new_ret = cm.key("a-new-return")
     r.c.fails(a.node, "setRelayerReturn", *r.return_args(a, new_ret, 0), prefix="signature")   # a spent nonce
     r.c.fails(a.node, "setRelayerReturn", cm.S(cm.b58(cm.key("else"))), r.return_args(a, new_ret, 1)[1],
@@ -105,13 +108,27 @@ def test_bind_of_every_key_kept(deploy, clock):
     r.c.fails(a.node, "setRelayerReturn", *r.return_args(a, new_ret, 1, key=1), prefix="signature")   # another key
     r.c.ok(a.node, "setRelayerReturn", *r.return_args(a, new_ret, 1))
     b = r.bind(0, 0)
-    assert b["csReturn"] == cm.b58(new_ret) and b["nonce"] == 1 and b["signerSig"] == "" and b["walletSig"] != first["walletSig"]
-    assert b["evmSigner"] == first["evmSigner"]
+    upd = b.pop("update")
+    assert b == first, "the Bind that bound the key is unchanged"
+    assert upd["csReturn"] == cm.b58(new_ret) and upd["nonce"] == 1 and upd["walletSig"] != first["walletSig"]
+    check_bind(r, a, b, upd)
     assert r.relayer(0)["csReturn"] == cm.b58(new_ret) and r.relayer(0)["bindNonce"] == 2
     assert r.c.get("getApplyNonce", cm.S(a.b58)) == 2
-    # the next change signs nonce 2
+    # the next change signs nonce 2 and replaces the update
     r.c.ok(a.node, "setRelayerReturn", *r.return_args(a, a.ret, 2))
-    assert r.bind(0, 0)["nonce"] == 2 and r.bind(0, 0)["csReturn"] == cm.b58(a.ret)
+    b = r.bind(0, 0)
+    upd = b.pop("update")
+    assert upd["nonce"] == 2 and upd["csReturn"] == cm.b58(a.ret) and b == first
+    check_bind(r, a, b, upd)
+
+
+def check_bind(r, a, b, upd):
+    """The Bind recovers to the wallet and the signer; the update's walletSig recovers to the wallet."""
+    d = eip712.bind_digest(a.node, a.evm, b["evmSigner"], certs.b58decode(b["csReturn"]), CHAIN, r.reg, b["nonce"])
+    assert certs.TestSigner.recover(d, b["walletSig"]) == a.evm
+    assert certs.TestSigner.recover(d, b["signerSig"]) == b["evmSigner"]
+    d = eip712.bind_digest(a.node, a.evm, b["evmSigner"], certs.b58decode(upd["csReturn"]), CHAIN, r.reg, upd["nonce"])
+    assert certs.TestSigner.recover(d, upd["walletSig"]) == a.evm
 
 
 def test_status_counter_global_on_every_change(deploy, clock):
@@ -226,8 +243,8 @@ def certs_acc_one(r, a):
 
 
 def test_applications_lapse_and_free_their_slot(deploy, clock):
-    """In Bootstrap an Applied record lives 30 days (no vote window); then it is Cancelled lazily and its slot is free.
-    One open application per node wallet. SPEC-AMEND T38."""
+    """In Bootstrap an Applied record lives 30 days (no vote window); then it is Rejected lazily (the spec's `activate`
+    wording) and its slot is free. One open application per node wallet. SPEC-AMEND T38."""
     r, ms = new(deploy, clock, 9)
     for m in ms[:8]:
         r.apply(m)
@@ -237,6 +254,12 @@ def test_applications_lapse_and_free_their_slot(deploy, clock):
     r.refused(ms[8], "limit")
     clock.advance(minutes=1)
     assert r.apply(ms[8]) == 8
-    assert r.state()["relayers"] == 1
-    assert r.status(ms[0])["status"] == CANCELLED
-    assert r.relayer(0) == {} and r.c.get("getApplyNonce", cm.S(ms[0].b58)) == 1
+    assert r.state()["relayers"] == 9                                       # Rejected records stay until evicted
+    assert r.status(ms[0])["status"] == REJECTED
+    assert r.relayer(0)["status"] == "Rejected" and r.relayer(8)["status"] == "Applied"
+    # a rejected applicant applies again 7 days after the rejection (its record is compacted, the nonce floor kept)
+    r.refused(ms[0], "state", key=1, nonce=1)
+    clock.advance(days=7)
+    r.refused(ms[1], "signature", key=1, nonce=0)
+    assert r.apply(ms[1], key=1, nonce=1) == 9
+    assert r.bind(9, 0)["nonce"] == 1 and r.relayer(1) == {}

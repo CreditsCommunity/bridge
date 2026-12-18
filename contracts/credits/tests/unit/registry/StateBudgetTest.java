@@ -52,6 +52,10 @@ final class StateBudgetTest {
             r.slashId = MAX;
             r.reasons = 31;
             r.inSet = true;
+            r.passedAt = MAX;
+            r.outStart = MAX;
+            r.retNonce = MAX;
+            r.retSig = fill(65, 0x7f);
             g.relayers.put(r.id, r);
         }
     }
@@ -129,6 +133,25 @@ final class StateBudgetTest {
         x.snap.take(T0, v, x.ends);
         x.snap.take(T0 + 3_600_000L, v, x.ends);
         x.blocked = true;
+        // Bootstrap votes: 2 days x 16 signers x 8 subjects; ConditionsDay: 2 days x 64 ids; the day window
+        for (long d = 0; d < 2; d++) {
+            java.util.TreeMap<Long, java.util.TreeMap<Long, String>> day = new java.util.TreeMap<>();
+            for (long sg = 0; sg < CsUsdcRegistry.Boot.MAX_SIGNERS; sg++) {
+                java.util.TreeMap<Long, String> row = new java.util.TreeMap<>();
+                for (long sub = 0; sub < 8; sub++) {
+                    row.put(MAX - sub, "1u01");
+                }
+                day.put(MAX - sg, row);
+            }
+            x.boot.votes.put(MAX - d, day);
+            long[] ids = new long[CsUsdcRegistry.Boot.MAX_ENTRIES];
+            for (int i = 0; i < ids.length; i++) {
+                ids[i] = MAX - i;
+            }
+            x.boot.days.put(MAX - d, ids);
+        }
+        x.dayWin.below = MAX / 2;
+        java.util.Arrays.fill(x.dayWin.mask, -1L);
         return x;
     }
 
@@ -156,7 +179,12 @@ final class StateBudgetTest {
         BudgetSupport.part("keys (2,048) and floors (1,024 rows)", new Object[] {x.registry.history, x.registry.floors});
         BudgetSupport.part("sets (64 + 256 hashes) and the member pool", x.registry.sets);
         BudgetSupport.part("core (genesis), versions", new Object[] {x.core, x.versions});
-        BudgetSupport.part("channel ends (10), flag windows (4) and snapshots", new Object[] {x.ends, x.flagWins, x.snap});
+        BudgetSupport.part("channel ends (10), flag windows (4), day window and snapshots", new Object[] {x.ends, x.flagWins, x.dayWin, x.snap});
+        BudgetSupport.part("bootstrap votes and ConditionsDay lists", x.boot);
+        Check.eq(2, x.boot.votes.size());
+        Check.eq(2, x.boot.days.size());
+        Check.eq(16, CsUsdcRegistry.Boot.MAX_SIGNERS);
+        Check.eq(64, CsUsdcRegistry.Boot.MAX_ENTRIES);
         int size = BudgetSupport.serializedSize(x);
         BudgetSupport.assertBudget("CsUsdcRegistry", size, 550_000);
     }
@@ -169,8 +197,8 @@ final class StateBudgetTest {
         return live;
     }
 
-    /** The contract's Cert.TYPES carries what it receives and emits (Task 6b carry); Tasks 25 and 26 add the received ones. */
+    /** The contract's Cert.TYPES carries what it receives and emits (Task 6b carry); Task 26 adds the rest of the received ones. */
     static void testTypesCoverReceivedAndEmitted() {
-        TypesCheck.covers(CsUsdcRegistry.Cert.TYPES, new String[] {}, new String[] {"RelayerStatus"});
+        TypesCheck.covers(CsUsdcRegistry.Cert.TYPES, new String[] {"BootstrapConditions", "ConditionsDay", "VoteOutcome"}, new String[] {"RelayerStatus"});
     }
 }

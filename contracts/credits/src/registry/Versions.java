@@ -29,6 +29,17 @@
             return r != null && now < r;
         }
 
+        /** The admitted versions become exactly these (activateBootstrap: the founders' declared ones), none retiring. */
+        void reset(java.util.Collection<String> vs) {
+            if (vs.size() > MAX) {
+                throw Err.err("limit", "at most 16 versions");
+            }
+            m.clear();
+            for (String v : vs) {
+                m.put(v, Long.MAX_VALUE);
+            }
+        }
+
         String json() {
             StringBuilder b = new StringBuilder("[");
             for (java.util.Map.Entry<String, Long> e : m.entrySet()) {

@@ -83,11 +83,13 @@ final class RegistryTest {
         }
         // the 17th key is refused
         Check.throwsPrefix("limit", () -> g.checkRotate(r, evm(2999), T0));
-        // a csReturn change replaces the current key's Bind: new csReturn, the next nonce, a walletSig alone
+        // a csReturn change keeps the key's Bind with both signatures and adds the update (walletSig alone, next nonce)
         g.setReturn(r, cs(77), sig(99));
         String c = g.bindJson(r, 15);
-        Check.isTrue(c.contains("\"csReturn\":\"" + CsUsdcRegistry.Enc.encode(cs(77)) + "\",\"nonce\":16,"), c);
-        Check.isTrue(c.contains("\"walletSig\":\"" + sig(99) + "\",\"signerSig\":\"\""), c);
+        Check.isTrue(c.contains("\"nonce\":15,") && c.contains("\"signerSig\":\"" + sig(40 + 15) + "\""), c);
+        Check.isTrue(c.contains("\"update\":{\"csReturn\":\"" + CsUsdcRegistry.Enc.encode(cs(77)) + "\",\"nonce\":16,\"walletSig\":\""
+                + sig(99) + "\"}"), c);
+        Check.isTrue(g.bindJson(r, 14).endsWith("\"update\":null}"), "only the current key has an update");
         Check.eq(17L, r.nonce);
         Check.isTrue(g.bindJson(r, 14).contains("\"signerSig\":\"" + sig(40 + 14) + "\""), "older keys keep their Bind");
     }
@@ -331,11 +333,13 @@ final class RegistryTest {
         Check.eq(null, g.dueLapse(T0 + 30 * DAY - 1));
         Check.eq(0L, g.dueLapse(T0 + 30 * DAY).id);
         for (CsUsdcRegistry.Relayer r = g.dueLapse(T0 + 30 * DAY); r != null; r = g.dueLapse(T0 + 30 * DAY)) {
-            g.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0 + 30 * DAY);
+            g.setStatus(r, CsUsdcRegistry.Registry.REJECTED, T0 + 30 * DAY);          // a lapse is a rejection (spec `activate`)
         }
         g.flush(BRIDGE, statuses());
         g.compactDone();
-        Check.eq(0, g.relayers.size());
+        Check.eq(8, g.relayers.size());                                            // Rejected records stay until evicted
+        Check.eq(0, g.count(CsUsdcRegistry.Registry.APPLIED));
+        Check.eq(T0 + 30 * DAY, g.byId(3).rejectedAt);
         g.checkNew(node(9), evm(190), evm(1900));
         // in Normal: voteEnd + 90 days with no outcome; a recorded outcome (passed after voteEnd) never lapses
         CsUsdcRegistry.Relayer v = apply(g, 20, T0);

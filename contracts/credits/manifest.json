@@ -73,9 +73,9 @@
       "wave": 1,
       "bounds": "pending:T26",
       "consts": ["EVM_CHAIN_ID"],
-      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Bind", "Registry", "Sets", "Versions", "RegistryGate"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Bind", "Registry", "Boot", "Sets", "Versions", "RegistryGate"],
       "forbid": [],
-      "types": ["RelayerStatus"]
+      "types": ["RelayerStatus", "BootstrapConditions", "ConditionsDay", "VoteOutcome"]
     }
   }
 }

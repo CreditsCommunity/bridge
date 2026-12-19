@@ -188,3 +188,39 @@ def test_two_slashes_of_one_node_are_paid_by_their_own_keys(deploy, clock):
     clock.advance(days=7)
     res = pay(b, auto)
     assert res["ok"] and emitted(res) == [(cm.b58(PROVER), Decimal(10000))]
+
+
+def test_two_reimbursements_of_one_key_spaced_by_gov_are_both_paid(deploy, clock):
+    """Review I-1: Bonds keeps the newest pending decision of a subject (`12:pool`). Gov refuses a second reimburse for the key while
+    one is open and for 21 d + 1 h after the first executed, so the first is applied before the second arrives: both pay."""
+    b, f, g = both(deploy, clock)
+    t0 = clock.now
+    clock.set(t0 + 90 * DAY)                                       # slash 0 is pooled: `pool` is proposable
+    w1, w2 = cm.key("g-cross-payee-1"), cm.key("g-cross-payee-2")
+    l1, l2 = f"{cm.b58(w1)}:30000.000000", f"{cm.b58(w2)}:20000.000000"
+
+    def listing(text):
+        return "reimburse|0x" + certs.payload_hash(text).hex()
+
+    p1 = g.propose(0, "reserve", "pool", listing(l1))
+    g.refused_propose(1, "reserve", "pool", listing(l2), "state")           # the first is open
+    g.attach(p1, l1)
+    g.vote_n(p1, 5)
+    clock.advance(ms=govenv.VOTING)
+    assert g.execute(p1) == "executed"
+    e1 = clock.now
+    assert to_bonds(b, g, p1).startswith("pending")
+    clock.set(e1 + 21 * DAY + govenv.HOUR - 1)
+    g.refused_propose(1, "reserve", "pool", listing(l2), "state")           # inside the window
+    clock.advance(ms=1)
+    p2 = g.propose(1, "reserve", "pool", listing(l2))
+    g.attach(p2, l2)
+    g.vote_n(p2, 5)
+    clock.advance(ms=govenv.VOTING)
+    assert g.execute(p2) == "executed"
+    assert to_bonds(b, g, p2).startswith("pending")
+    res = pay(b, p1)
+    assert res["ok"] and emitted(res) == [(cm.b58(w1), Decimal(30000))]
+    clock.advance(days=7)
+    res = pay(b, p2)
+    assert res["ok"] and emitted(res) == [(cm.b58(w2), Decimal(20000))]

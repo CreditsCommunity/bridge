@@ -342,6 +342,46 @@ final class SlashTest {
         Check.throwsPrefix("address", () -> g.propose("reserve", "5", h, GovTest.node(0), T0));      // a slashId is no reimburse key
     }
 
+    // ---- fix round 3: one reimburse per key (Bonds keeps the newest pending decision of a subject) ----------------------
+
+    static String reim(String list) {
+        return "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(list));
+    }
+
+    static void testSecondReimburseOfAKeyIsRefusedWhileOpenAndFor21DaysAfterTheFirstExecuted() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        CsUsdcGov.Members m = GovTest.members(7);
+        CsUsdcGov.Chan[] e = GovTest.ends();
+        g.slashed(1, wallet(3), "0x" + "01".repeat(20), T0 - 91 * DAY, wallet(93), 10_000_000L, T0 - 91 * DAY);   // pooled
+        String l1 = text(60) + ":1.000000";
+        String l2 = text(60) + ":2.000000";
+        long id = g.propose("reserve", "pool", reim(l1), GovTest.node(0), T0);
+        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(1), T0 + 1));      // the first is open
+        long other = g.propose("reserve", text(9), reim(l2), GovTest.node(1), T0 + 1);                            // another key: free
+        g.attach(id, l1, T0);
+        GovTest.yes(g, id, 0, 5, T0, m);
+        long t = T0 + 14 * DAY;
+        Check.eq("executed", GovTest.exec(g, id, t, m, e));
+        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 1));
+        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 21 * DAY));
+        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 21 * DAY + HOUR_MS - 1));
+        g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 21 * DAY + HOUR_MS);           // the window is over: Bonds' first is applied
+        // a failed or expired first does not block: `other` was never voted and fails at the end of its vote
+        g.propose("reserve", text(9), reim(l1), GovTest.node(3), T0 + 1 + 14 * DAY + 1);
+        Check.isTrue(other >= 0);
+    }
+
+    static void testReimburseKeysAreBounded() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        g.slashed(1, wallet(3), "0x" + "01".repeat(20), T0 - 91 * DAY, wallet(93), 10_000_000L, T0 - 91 * DAY);
+        for (int i = 0; i < CsUsdcGov.Gov.MAX_REIMB; i++) {
+            g.reimbAt.put("k" + i, T0);
+        }
+        Check.throwsPrefix("limit", () -> g.propose("reserve", "pool", reim("x"), GovTest.node(0), T0 + 1));
+        g.propose("reserve", "pool", reim("x"), GovTest.node(0), T0 + CsUsdcGov.Gov.REIMB_MS);        // the old ones are dropped first
+        Check.eq(0, g.reimbAt.size());
+    }
+
     /** The value of `static final long NAME = a[L] * b[L];` or `= a[L];` in src (numbers may have underscores). */
     static long constant(String src, String name) {
         Matcher m = Pattern.compile(name + "\\s*=\\s*([0-9_]+)L?(?:\\s*\\*\\s*([0-9_]+)L?)?;").matcher(src);

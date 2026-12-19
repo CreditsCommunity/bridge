@@ -42,6 +42,13 @@
         static final long AUTO_MS = 30L * DAY_MS;
         static final long POOL_RETURNED_MS = 30L * DAY_MS;
         static final long POOL_MS = 90L * DAY_MS;
+        /**
+         * Bonds keeps only the newest pending decision of a subject, and a reimburse's subject is its key (`pool` or a wallet): a second
+         * one for the key is not proposed while one is open, nor within the whole window of the first (14 d + 1 h to arrive, 7 d pending).
+         */
+        static final long REIMB_MS = 21L * DAY_MS + 3_600_000L;
+        /** Bound of the keys remembered, counted with the open reimburse proposals (at most 32). */
+        static final int MAX_REIMB = 64;
         static final int OPEN = 0, PASSED = 1, EXECUTED = 2, FAILED = 3, EXPIRED = 4;
 
         /** One proposal. */
@@ -107,6 +114,8 @@
          * The slashIds applied and then evicted (at most 256) and `slashFloor`: every id below it is applied, or declared late once
          * 256 evictions piled up above a gap (a Slashed withheld for that long is refused `done`). Bonds numbers slashes from 0.
          */
+        /** The key of a reimburse -> when it executed, kept REIMB_MS (at most MAX_REIMB with the open ones). */
+        final java.util.TreeMap<String, Long> reimbAt = new java.util.TreeMap<>();
         final java.util.TreeSet<Long> slashEvicted = new java.util.TreeSet<>();
         long slashFloor;
         long nextId;
@@ -467,10 +476,18 @@
             GovParams.text(key, GovParams.MAX_KEY, "key");
             GovParams.text(value, kind == GovParams.K_VOID ? GovParams.MAX_VOID_VALUE : GovParams.MAX_VALUE, "value");
             boolean lower = classify(kind, key, value, now);
+            boolean re = kind == GovParams.K_RESERVE && value.startsWith("reimburse|");
             int open = 0;
             int mine = 0;
+            int reOpen = 0;
             for (Prop p : props.values()) {
                 if (status(p, now) < EXECUTED) {
+                    if (re && reimburse(p)) {
+                        if (p.key.equals(key)) {
+                            throw Err.err("state", "reimburse open");
+                        }
+                        reOpen++;
+                    }
                     open++;
                     mine += Arrays.equals(p.creator, node) ? 1 : 0;
                 }
@@ -481,6 +498,19 @@
             if (open >= MAX_OPEN || open >= MAX_OPEN - RESERVED && !(lower || kind == GovParams.K_BLOCK
                     || kind == GovParams.K_CONFLICT)) {
                 throw Err.err("limit", "open proposals");
+            }
+            if (re) {
+                for (java.util.Iterator<Long> it = reimbAt.values().iterator(); it.hasNext(); ) {
+                    if (it.next() + REIMB_MS <= now) {
+                        it.remove();
+                    }
+                }
+                if (reimbAt.containsKey(key)) {
+                    throw Err.err("state", "reimburse in flight");
+                }
+                if (reimbAt.size() + reOpen >= MAX_REIMB) {
+                    throw Err.err("limit", "reimburse keys");
+                }
             }
             return create(kind, key, value, node, now, lower);
         }
@@ -671,6 +701,9 @@
                     }
                     break;
                 case GovParams.K_RESERVE:
+                    if (reimburse(p)) {
+                        reimbAt.put(p.key, now);
+                    }
                     if (p.value.equals("return") || p.value.equals("prover")) {
                         Slash s = slashes.get(Long.parseLong(p.key.substring(0, p.key.indexOf(':'))));
                         if (s != null && !pooled(s, now)) {

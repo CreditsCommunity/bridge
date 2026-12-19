@@ -338,7 +338,7 @@ final class GovTest {
         String dj = g.decisionJson(id);
         Check.isTrue(dj.contains("\"value\":\"reimburse|" + hash + "|" + list + "\""));
         // the list's own format: sorted, distinct, at least 0.001, 6 decimals, at most 16
-        long id2 = g.propose("reserve", "pool", "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text("x")), node(1), T0);
+        long id2 = g.propose("reserve", Keys.wallet(7, 20), "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text("x")), node(1), T0);
         for (String bad : new String[] {"x", Keys.wallet(6, 2) + ":1.5," + Keys.wallet(6, 1) + ":1.500000",
             Keys.wallet(6, 1) + ":0.000999", Keys.wallet(6, 1) + ":1.500000," + Keys.wallet(6, 1) + ":1.500000"}) {
             Check.throwsPrefix("mismatch", () -> g.attach(id2, bad, T0));
@@ -346,13 +346,13 @@ final class GovTest {
         // at most 4 open lists
         for (int i = 0; i < 4; i++) {
             String l = Keys.wallet(6, 1) + ":" + (i + 1) + ".000000";
-            long p = g.propose("reserve", "pool", "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(l)), node(2 + i), T0);
+            long p = g.propose("reserve", Keys.wallet(7, i), "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(l)), node(2 + i), T0);   // one open reimburse per key
             if (i < 4) {
                 g.attach(p, l, T0);
             }
         }
         String l5 = Keys.wallet(6, 1) + ":9.000000";
-        long p5 = g.propose("reserve", "pool", "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(l5)), node(6), T0);
+        long p5 = g.propose("reserve", Keys.wallet(7, 30), "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(l5)), node(6), T0);
         Check.throwsPrefix("limit", () -> g.attach(p5, l5, T0));
     }
 

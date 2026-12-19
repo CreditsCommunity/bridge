@@ -12,6 +12,7 @@ final class SlashTest {
 
     static final long T0 = GovTest.T0;
     static final long DAY = GovTest.DAY;
+    static final long HOUR_MS = 3_600_000L;
 
     static byte[] wallet(int i) {
         return Keys.key(5, i);
@@ -95,12 +96,12 @@ final class SlashTest {
         slash(g, 1, 3, 10_000_000L, T0);
         long now = T0 + 14 * DAY;
         long p = g.propose("reserve", text(3), "prover", GovTest.node(0), T0);
-        long r = g.propose("reserve", text(3), "return", GovTest.node(1), T0);
+        long r = g.propose("reserve", text(3), "return", GovTest.node(1), T0 + 7 * DAY);
         GovTest.yes(g, p, 0, 5, T0, m);
-        GovTest.yes(g, r, 0, 5, T0, m);
+        GovTest.yes(g, r, 0, 5, T0 + 7 * DAY, m);
         Check.eq("executed", GovTest.exec(g, p, now, m, e));
         Check.isTrue(g.slashes.get(1L).proverPaid && !g.slashes.get(1L).returned);
-        Check.eq("executed", GovTest.exec(g, r, now + 21 * DAY, m, e));        // one subject: the second waits 21 days
+        Check.eq("executed", GovTest.exec(g, r, now + 21 * DAY + HOUR_MS, m, e));    // one subject: the second waits 21 d + 1 h
         Check.isTrue(g.slashes.get(1L).returned);
         Check.eq(2L, e[CsUsdcGov.DECISIONS + 5].count);          // Bonds
         // the return and the prover share took all of it: pooled from 30 days after arrival, no new return
@@ -264,17 +265,17 @@ final class SlashTest {
         CsUsdcGov.Members m = GovTest.members(7);
         CsUsdcGov.Chan[] e = GovTest.ends();
         long r = g.propose("reserve", text(3), "return", GovTest.node(0), T0);
-        long p = g.propose("reserve", text(3), "prover", GovTest.node(1), T0);
+        long p = g.propose("reserve", text(3), "prover", GovTest.node(1), T0 + 7 * DAY);   // its window reaches past the hold
         long o = g.propose("reserve", text(4), "prover", GovTest.node(2), T0);              // another subject
         GovTest.yes(g, r, 0, 5, T0, m);
-        GovTest.yes(g, p, 0, 5, T0, m);
+        GovTest.yes(g, p, 0, 5, T0 + 7 * DAY, m);
         GovTest.yes(g, o, 0, 5, T0, m);
         long t = T0 + 14 * DAY;
         Check.eq("executed", GovTest.exec(g, r, t, m, e));
         Check.throwsPrefix("time", () -> GovTest.exec(g, p, t + 1, m, e));
         Check.eq("executed", GovTest.exec(g, o, t + 1, m, e));
-        Check.throwsPrefix("time", () -> GovTest.exec(g, p, t + 21 * DAY - 1, m, e));
-        Check.eq("executed", GovTest.exec(g, p, t + 21 * DAY, m, e));
+        Check.throwsPrefix("time", () -> GovTest.exec(g, p, t + 21 * DAY + HOUR_MS - 1, m, e));
+        Check.eq("executed", GovTest.exec(g, p, t + 21 * DAY + HOUR_MS, m, e));
         // uphold and cancel (applied at once in Bonds) are not held
         long u1 = g.propose("reserve", "9", "uphold", GovTest.node(3), t + 22 * DAY);
         long u2 = g.propose("reserve", "9", "cancel", GovTest.node(4), t + 22 * DAY);
@@ -284,9 +285,24 @@ final class SlashTest {
         Check.eq("executed", GovTest.exec(g, u2, t + 22 * DAY, m, e));
     }
 
+    /** The value of `static final long NAME = a[L] * b[L];` or `= a[L];` in src (numbers may have underscores). */
+    static long constant(String src, String name) {
+        Matcher m = Pattern.compile(name + "\\s*=\\s*([0-9_]+)L?(?:\\s*\\*\\s*([0-9_]+)L?)?;").matcher(src);
+        Check.isTrue(m.find());
+        long v = Long.parseLong(m.group(1).replace("_", ""));
+        return m.group(2) == null ? v : v * Long.parseLong(m.group(2).replace("_", ""));
+    }
+
     /** I-4: the subject is remembered 21 d + 1 h (not 14 d): the hold cannot be lost to the idle eviction. */
-    static void testSubjectsAreKeptUntilTheHoldIsOver() {
+    static void testSubjectsAreKeptUntilTheHoldIsOver() throws java.io.IOException {
         Check.eq(21 * DAY + CsUsdcGov.Gov.SKEW_MS, CsUsdcGov.Gov.SUBJECT_IDLE_MS);
+        // derived from the constants of the lib Decisions Bonds runs: the 7-day delay, the 14-day age and the 1 h skew
+        String src = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of("../src/lib/Decisions.java")));
+        long delay = constant(src, "DELAY_MS");
+        long expire = constant(src, "EXPIRE_MS");
+        long skew = constant(src, "SKEW_MS");
+        Check.eq(delay + expire + skew, CsUsdcGov.Gov.HOLD_MS);
+        Check.eq(CsUsdcGov.Gov.SUBJECT_IDLE_MS, CsUsdcGov.Gov.HOLD_MS);
     }
 
     /** I-3: pooling counts from the later of the arrival and the `uphold` Gov executed; the automatic prover is made again. */

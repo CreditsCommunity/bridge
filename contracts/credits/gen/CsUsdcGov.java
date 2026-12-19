@@ -1709,8 +1709,14 @@ public class CsUsdcGov extends SmartContract {
          * (within 14 d + 1 h of its execution), so a payout decision of a subject is in flight for 21 d + 1 h at most.
          */
         static final long SUBJECT_IDLE_MS = 21L * DAY_MS + 3_600_000L;
-        /** A second payout decision of one reserve subject waits until 21 d after the first was executed (Bonds' last-writer-wins). */
-        static final long HOLD_MS = 21L * DAY_MS;
+        /**
+         * A second payout decision (return, prover, reimburse) of one reserve subject waits this long after the first was executed:
+         * Bonds (lib Decisions) keeps only the newest pending decision of a subject. The first can reach Bonds up to EXPIRE (14 d)
+         * + SKEW (1 h) after its executedAt (a subject Bonds does not hold: `done` from 14 d; one it holds: no later than the idle
+         * eviction 14 d + 1 h after the subject's last application, which itself lies before this decision's executedAt + 14 d), and
+         * is then pending DELAY (7 d): in flight for DELAY + EXPIRE + SKEW = 21 d + 1 h, which is also how long Gov keeps the subject.
+         */
+        static final long HOLD_MS = SUBJECT_IDLE_MS;
         /** Block-time skew between the chains; a retired version and an idle subject are dropped this long after 14 days. */
         static final long SKEW_MS = 3_600_000L;
         static final int MAX_OPEN = 32;

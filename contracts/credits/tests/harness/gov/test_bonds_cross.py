@@ -42,18 +42,21 @@ def pay(b, pid):
 
 def test_second_payout_decision_waits_so_bonds_loses_neither(deploy, clock):
     """I-4: a `return` still pending in Bonds and a `prover` of the same node subject: Bonds keeps only the newest pending, so Gov
-    holds the second until the first is past Bonds' delay; then both pay (return 90,000 to the csReturn, the share to the prover)."""
+    holds the second until the first is past Bonds' whole window (14 d + 1 h to arrive, 7 d pending); then both pay (return 90,000 to the csReturn, the share to the prover)."""
     b, f, g = both(deploy, clock)
     t0 = clock.now
     ret = g.propose(0, "reserve", f[0].b58, "return")
-    prv = g.propose(1, "reserve", f[0].b58, "prover")
     g.vote_n(ret, 5)
+    clock.set(t0 + 7 * DAY)
+    prv = g.propose(1, "reserve", f[0].b58, "prover")                # its window (to day 42) reaches past the hold
     g.vote_n(prv, 5)
     clock.set(t0 + 14 * DAY)
     assert g.execute(ret) == "executed"
     assert to_bonds(b, g, ret).startswith("pending")
     g.refused_execute(prv, "time")
-    clock.set(t0 + 14 * DAY + 21 * DAY)
+    clock.set(t0 + 14 * DAY + 21 * DAY + govenv.HOUR - 1)
+    g.refused_execute(prv, "time")                                  # 21 d + 1 h: Bonds' whole window
+    clock.advance(ms=1)
     assert g.execute(prv) == "executed"
     assert to_bonds(b, g, prv).startswith("pending")
     res = pay(b, ret)

@@ -248,7 +248,7 @@ def test_digest_reference_covers_ten_in_order():
     order = certs.DIGEST_CONTRACTS
     assert order == ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint", "Rewards")
     zeros = certs.DIGEST_ZERO_WORDS
-    assert [zeros[n] for n in order] == [21, 12, 15, 24, 13, 17, 19, 15, 16, 17]
+    assert [zeros[n] for n in order] == [21, 12, 15, 24, 13, 17, 21, 15, 16, 17]
     vault = [10, 7, 20_000, 4_000, 3, 0, 1]
     snaps = {n: [(5, [str(i)] * zeros[n]), (6, [str(i + 100)] * zeros[n])] for i, n in enumerate(order)}
     snaps["Gov"] = None

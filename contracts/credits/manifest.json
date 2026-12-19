@@ -106,6 +106,15 @@
       "forbid": [],
       "types": ["RelayerStatus", "RelayerFlag", "Participation", "Payees", "Payout", "Decision"],
       "l6": true
+    },
+    "CsUsdcGov": {
+      "outer": "src/gov/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Gov", "GovParams", "GovGate"],
+      "forbid": [],
+      "types": ["Decision"],
+      "bounds": "pending:T33"
     }
   }
 }

@@ -504,10 +504,10 @@ def check_channel(contract, channel: str, role: str, records, *, resend, superse
 # ---- the digest of the nine snapshots (spec §7.6, M7; plan Task 30) ------------------------------------
 # The contracts in the order of the digest (the contract ids of the plan, revision 9.6) and the number of words of each
 # snapshot (the digest values, then count and acc of every channel end): the zeros a contract without a snapshot gives.
-# Gov is not built yet: its 19 = 1 (copy nonce) + 2 x 9 ends is the plan's figure until it is.
+# Gov (Task 32): 21 = 1 (copy nonce) + 2 x 10 ends (sets, slashes, and decisions.<target> for the eight targets).
 DIGEST_CONTRACTS = ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint", "Rewards")
 DIGEST_ZERO_WORDS = {"Token": 7 + 2 * 7, "Custody": 4 + 2 * 4, "Exchange": 7 + 2 * 4, "Registry": 2 + 2 * 11,
-                     "Attest": 1 + 2 * 6, "Tally": 1 + 2 * 8, "Gov": 1 + 2 * 9, "Bonds": 5 + 2 * 5, "Mint": 4 + 2 * 6, "Rewards": 1 + 2 * 8}
+                     "Attest": 1 + 2 * 6, "Tally": 1 + 2 * 8, "Gov": 1 + 2 * 10, "Bonds": 5 + 2 * 5, "Mint": 4 + 2 * 6, "Rewards": 1 + 2 * 8}
 
 
 def snapshot_lines(raw) -> list:

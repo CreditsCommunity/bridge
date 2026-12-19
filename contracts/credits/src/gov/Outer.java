@@ -34,8 +34,6 @@ public class CsUsdcGov extends SmartContract {
     final Gov gov = new Gov();
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
-    /** The slashIds of the Slashed received (counted once; the window of the superseding end). */
-    final SeqWin slashWin = new SeqWin();
 
     public CsUsdcGov() {
         super();
@@ -161,16 +159,13 @@ public class CsUsdcGov extends SmartContract {
     }
 
     /**
-     * Slashed (a majority of the copy, from Bonds, once per slashId: `done`): the slash record of the per-slash reserve rules, at
+     * Slashed (a majority of the copy, from Bonds, once per slashId: `done` when Gov holds or applied it): the slash record of the per-slash reserve rules, at
      * most 64 (the oldest pooled one goes; none pooled `limit`), and one record on the `slashes` target end.
      */
     private String slashed(Cert c, String sigs, long now) {
         Members m = core.copy.members();
         Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
         long id = c.u64(0);
-        if (!slashWin.first(id)) {
-            throw Err.err("done", "slash");
-        }
         gov.slashed(id, c.b32(1), c.addr(2), c.u64(3), c.b32(4), c.u64(5), now);
         ends[SLASHES].add(Cert.key(c), Cert.hashStruct(c));
         return "applied";
@@ -267,7 +262,7 @@ public class CsUsdcGov extends SmartContract {
             case "SignerSet":
                 return linked() && key.matches("[0-9]{1,18}") && Long.parseLong(key) <= core.copy.nonce ? "applied" : "none";
             case "Slashed":
-                return key.matches("[0-9]{1,18}") && slashWin.receipt(Long.parseLong(key), true, true).equals("none") ? "none" : "applied";
+                return key.matches("[0-9]{1,18}") && gov.slashApplied(Long.parseLong(key)) ? "applied" : "none";
             default:
                 throw Err.err("state", "type");
         }

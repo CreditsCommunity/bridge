@@ -35,6 +35,8 @@
         static final int MAX_SLASHES = 64;
         /** At most this many automatic pay-prover proposals open at once (they use the general slots, never the reserved four). */
         static final int MAX_AUTO = 8;
+        /** Evicted slashIds and pooled node wallets remembered (each list), see slashed(). */
+        static final int MAX_TOMBSTONES = 256;
         static final long AUTO_MS = 30L * DAY_MS;
         static final long POOL_RETURNED_MS = 30L * DAY_MS;
         static final long POOL_MS = 90L * DAY_MS;
@@ -96,6 +98,18 @@
 
         final java.util.TreeMap<Long, Prop> props = new java.util.TreeMap<>();
         final java.util.TreeMap<Long, Slash> slashes = new java.util.TreeMap<>();
+        /**
+         * The slashIds applied and then evicted (at most 256) and `slashFloor`: every id below it is applied, or declared late once
+         * 256 evictions piled up above a gap (a Slashed withheld for that long is refused `done`). Bonds numbers slashes from 0.
+         */
+        final java.util.TreeSet<Long> slashEvicted = new java.util.TreeSet<>();
+        long slashFloor;
+        /**
+         * The nodes whose pooled slash was evicted (at most 256, the oldest forgotten first): `return` and `prover` stay refused
+         * for them (a pooled slash never takes them again). Lifetime: Bonds caps every payout at the free reserve of the slash and
+         * re-checks it, so the rule only keeps Gov's compaction honest; forgotten after 256 later evictions.
+         */
+        final java.util.LinkedHashSet<String> poolNodes = new java.util.LinkedHashSet<>();
         long nextId;
         boolean blocked;
         boolean migrated;
@@ -250,7 +264,7 @@
                 return;
             }
             byte[] node = Enc.key(key);
-            boolean held = false;
+            boolean held = poolNodes.contains(Enc.encode(node));
             for (Slash s : slashes.values()) {
                 if (Arrays.equals(s.node, node)) {
                     if (!pooled(s, now)) {
@@ -275,9 +289,27 @@
             return now >= s.arrivedAt + POOL_MS || s.returned && now >= s.arrivedAt + POOL_RETURNED_MS;
         }
 
-        /** A Slashed of Bonds (the caller counted its slashId once): its record; at 64 the oldest pooled one goes, none pooled `limit`. */
+        /** Whether Gov applied this slashId: held, evicted (tombstone) or below the floor. */
+        boolean slashApplied(long id) {
+            return Long.compareUnsigned(id, slashFloor) < 0 || slashes.containsKey(id) || slashEvicted.contains(id);
+        }
+
+        /** Steps the floor over applied ids and, past 256 tombstones, over the oldest gap. */
+        private void compact() {
+            for (;;) {
+                while (slashEvicted.remove(slashFloor) || slashes.containsKey(slashFloor)) {
+                    slashFloor++;
+                }
+                if (slashEvicted.size() <= MAX_TOMBSTONES) {
+                    return;
+                }
+                slashFloor = slashEvicted.first();
+            }
+        }
+
+        /** A Slashed of Bonds (`done` for an id Gov applied): its record; at 64 the oldest pooled one goes, none pooled `limit`. */
         void slashed(long id, byte[] node, String signer, long slashedAt, byte[] prover, long cs, long now) {
-            if (slashes.containsKey(id)) {
+            if (slashApplied(id)) {
                 throw Err.err("done", "slash");
             }
             if (slashes.size() >= MAX_SLASHES) {
@@ -291,6 +323,15 @@
                     throw Err.err("limit", "slashes");
                 }
                 slashes.remove(old.id);
+                if (old.id >= slashFloor) {
+                    slashEvicted.add(old.id);
+                }
+                String nt = Enc.encode(old.node);
+                poolNodes.remove(nt);
+                poolNodes.add(nt);
+                if (poolNodes.size() > MAX_TOMBSTONES) {
+                    poolNodes.remove(poolNodes.iterator().next());
+                }
             }
             Slash s = new Slash();
             s.id = id;
@@ -301,6 +342,7 @@
             s.cs = cs;
             s.arrivedAt = now;
             slashes.put(id, s);
+            compact();
         }
 
         /**
@@ -327,7 +369,10 @@
                 for (Prop p : props.values()) {
                     dup |= p.kind == GovParams.K_RESERVE && p.value.equals("prover") && p.key.equals(key) && status(p, now) < EXECUTED;
                 }
-                if (dup || s.returned || pooled(s, now) || Arrays.equals(s.prover, s.node)) {
+                if (dup) {
+                    continue;                   // skipped this run only: that proposal may still fail or expire
+                }
+                if (s.returned || s.proverPaid || pooled(s, now) || Arrays.equals(s.prover, s.node)) {
                     s.autoMade = true;
                 } else if (auto < MAX_AUTO && open < MAX_OPEN - RESERVED && (props.size() < MAX_RECORDS || victim(now) != null)
                         && b.take()) {

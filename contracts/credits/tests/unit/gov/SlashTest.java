@@ -135,7 +135,15 @@ final class SlashTest {
         slash(k, 1, 3, 10_000_000L, T0);
         k.propose("reserve", text(3), "prover", GovTest.node(0), T0 + 20 * DAY);
         Check.eq(0, k.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
+        Check.isTrue(!k.slashes.get(1L).autoMade);                  // skipped this run only
+        // the other proposal fails (never passed): the automatic one is still made
+        Check.eq(1, k.lazy(T0 + 34 * DAY, new CsUsdcGov().core.budget()));
         Check.isTrue(k.slashes.get(1L).autoMade);
+        // a prover proposal that executed (proverPaid) makes the automatic one needless
+        CsUsdcGov.Gov z = GovTest.fresh();
+        slash(z, 1, 3, 10_000_000L, T0);
+        z.slashes.get(1L).proverPaid = true;
+        Check.eq(0, z.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
     }
 
     static void testAutoProposalsAreBoundedAndSpendTheBudget() {
@@ -158,6 +166,53 @@ final class SlashTest {
         Check.eq(1, h.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
         // the creator is nobody: the per-creator limit is not used
         Check.isTrue(java.util.Arrays.equals(new byte[32], h.props.get(0L).creator));
+    }
+
+    // ---- the slashId dedup and the evicted records --------------------------------------------------------------
+
+    static void testOldNeverAppliedIdIsAcceptedAndItsReplayRefused() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        Check.isTrue(!g.slashApplied(5));
+        slash(g, 400, 1, 1_000_000L, T0);                       // far above 5: a sliding window would now refuse 5
+        Check.isTrue(!g.slashApplied(5));
+        slash(g, 5, 2, 1_000_000L, T0 + 1);                     // never applied: accepted
+        Check.isTrue(g.slashApplied(5) && g.slashApplied(400) && !g.slashApplied(6));
+        Check.throwsPrefix("done", () -> slash(g, 5, 2, 1_000_000L, T0 + 2));
+        Check.throwsPrefix("done", () -> slash(g, 400, 1, 1_000_000L, T0 + 2));
+    }
+
+    static void testEvictedIdsStayAppliedAndTheTombstonesAreBounded() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        long t = T0;
+        for (long id = 1; id <= 64 + 300; id++) {               // id 0 is never applied: a gap that keeps the floor at 0
+            slash(g, id, (int) (id % 50), 1_000_000L, t);
+            t += 91 * DAY;                                         // every older record is pooled when the next arrives
+            Check.isTrue(g.slashes.size() <= 64 && g.slashEvicted.size() <= CsUsdcGov.Gov.MAX_TOMBSTONES);
+            Check.isTrue(g.poolNodes.size() <= CsUsdcGov.Gov.MAX_TOMBSTONES);
+        }
+        // an evicted id is applied for good (replay refused) as long as it is tombstoned or below the floor
+        Check.throwsPrefix("done", () -> slash(g, 1, 1, 1_000_000L, T0 + 10_000 * DAY));
+        Check.throwsPrefix("done", () -> slash(g, 300, 1, 1_000_000L, T0 + 10_000 * DAY));
+        // 300 evictions above the gap: the gap id 0 was forced below the floor (declared late)
+        Check.isTrue(g.slashApplied(0));
+        Check.isTrue(g.slashFloor > 0);
+    }
+
+    static void testReserveRuleHoldsAfterThePooledRecordIsEvicted() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        for (int i = 0; i < CsUsdcGov.Gov.MAX_SLASHES; i++) {
+            slash(g, i, i, 1_000_000L, T0 + i);
+        }
+        long late = T0 + 91 * DAY;
+        Check.throwsPrefix("state", () -> g.propose("reserve", text(0), "return", GovTest.node(0), late));    // pooled, held
+        slash(g, 100, 70, 1_000_000L, late);                      // evicts the oldest pooled record: node 0's
+        Check.isTrue(!g.slashes.containsKey(0L));
+        Check.throwsPrefix("state", () -> g.propose("reserve", text(0), "return", GovTest.node(0), late));
+        Check.throwsPrefix("state", () -> g.propose("reserve", text(0), "prover", GovTest.node(1), late));
+        g.propose("reserve", text(70), "return", GovTest.node(2), late);               // another node stays open
+        // a new slash of the node makes it proposable again (an unpooled record is held)
+        slash(g, 101, 0, 1_000_000L, late);
+        g.propose("reserve", text(0), "return", GovTest.node(3), late);
     }
 
     // ---- getSlash and getApproved ---------------------------------------------------------------------------------

@@ -7,7 +7,7 @@ The state at the bounds ("max"), through public calls only:
 - 16 executed proposals (33 votes each, executed after the 14 days) plus one more passed and not yet executed ("exec");
 - 30 open proposals (23 general, 3 in the reserved slots, 4 lists) and one passed (the bound is 32 open, the 32nd is the timed `propose`), four of them reimburse proposals holding a 16-entry list,
   each with `VOTES` yes votes; the channel ends and two snapshots.
-Not reachable through public calls at a reasonable cost (the synthetic StateBudgetTest holds them, 163,946 B): 64 votes on each
+Not reachable through public calls at a reasonable cost (the synthetic StateBudgetTest holds them, 179,654 B): 64 votes on each
 of the 32 open proposals, 256 subjects, 16 versions.
 
 Timed: `propose`, `vote`, `execute`, `attachReserveList`, `relay Slashed` with 33 and with 64 signatures (applied at "s63", refused
@@ -30,8 +30,8 @@ N = 64
 VOTES = 6 if SMALL else 20
 EXECUTED = 3 if SMALL else 16
 SLASHES = 16 if SMALL else 64
-# the synthetic worst case of unit/gov/StateBudgetTest (163,946 B) with a little room
-state_target = 170_000
+# the synthetic worst case of unit/gov/StateBudgetTest (179,654 B) with a little room
+state_target = 185_000
 RELAYER = cm.key("gb-relayer")
 DAY = govenv.DAY
 _s = {}

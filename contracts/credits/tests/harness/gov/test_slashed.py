@@ -119,3 +119,12 @@ def test_bond_release_only_while_blocked_majority_bonds_only(deploy, clock):
     assert g.execute(pid) == "executed"
     assert g.decision(pid)["targets"] == ["Bonds"] and g.decision(pid)["kind"] == 14
     assert source_end(g, "Bonds")[0] == 2 and sum(source_end(g, t)[0] for t in ("Token", "Mint")) == 2
+
+
+def test_old_never_applied_slash_id_is_accepted_and_its_replay_refused(deploy, clock):
+    g = setup(deploy, clock)
+    assert slashed(g, 900, NODE) == "applied"
+    assert g.c.get("getCertDone", cm.S("Slashed"), cm.S("3")) == "none"
+    assert slashed(g, 3, cm.key("g-old-node")) == "applied"                 # far below 900, never applied
+    assert g.c.get("getCertDone", cm.S("Slashed"), cm.S("3")) == "applied"
+    g.refused_cert(slashed_cert(g, 3, cm.key("g-old-node")), "done")

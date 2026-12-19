@@ -261,9 +261,9 @@ final class OutputsTest {
         seqs.put("2:1.0.0", 1L);
         seqs.put("3:1.0.0", 2L);
         seqs.put("1:minDonors", 7L);
-        p.prune(T0 + 14 * DAY - 1, seqs);
+        p.prune(T0 + 14 * DAY + CsUsdcAttest.Policy.SKEW_MS - 1, seqs);
         Check.eq(2, p.versions.size() + seqs.size() - 2);
-        p.prune(T0 + 14 * DAY, seqs);
+        p.prune(T0 + 14 * DAY + CsUsdcAttest.Policy.SKEW_MS, seqs);
         Check.eq(0, p.versions.size());
         Check.eq(1, seqs.size());
         // at most 16 versions

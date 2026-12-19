@@ -410,6 +410,17 @@ def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, c
     r.relay_refused(decision(r, fs, 4, 3, "8.0.0", seq=2, at=t), "done")
 
 
+def test_decision_executed_in_the_future_is_time(deploy, clock):
+    """An executedAt more than an hour ahead of now is `time`; now and now + 1 h are accepted."""
+    r, fs = normal(deploy, clock, n=3)
+    t = clock.now
+    r.relay_refused(decision(r, fs, 1, 2, "8.0.0", at=t + 2 * 3600_000), "time")
+    r.relay_refused(decision(r, fs, 1, 2, "8.0.0", at=t + 3600_000 + 1), "time")
+    r.relay_refused(decision(r, fs, 2, 9, "k", at=t + 2 * 3600_000), "time")
+    assert r.relay(decision(r, fs, 1, 2, "8.0.0", at=t)) == "applied"
+    assert r.relay(decision(r, fs, 2, 2, "8.1.0", at=t + 3600_000)) == "applied"
+
+
 def test_lower_id_admit_of_a_new_version_after_a_prune_applies(deploy, clock):
     """Execution order is not id order (Gov): proposal 9 retires a version on day 0 and its subject is pruned on day 16;
     proposal 5, executed on day 20, still admits a new version. Judged by age, never by id."""

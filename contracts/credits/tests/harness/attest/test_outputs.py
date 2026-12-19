@@ -219,6 +219,7 @@ def test_versions_admit_retire_14_days_and_prune(deploy, clock):
     assert a.attest(1, a.today, K_COND, "113:1111", version="2.0.0") == "pending 1"
     clock.advance(seconds=1)
     a.refused(2, a.today, K_COND, "113:1111", "version", version="2.0.0")             # retired
+    clock.advance(hours=1)                                                           # dropped 1 hour (the skew) later
     assert a.attest(2, a.today, K_COND, "113:1111") == "pending 2"                      # a call that succeeds persists the drop
     assert "2.0.0" not in {v["version"] for v in json_versions(a)}
     a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", seq=1, executed_at=t0), "done")       # a replay of the old decision
@@ -289,13 +290,25 @@ def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, c
     assert a.c.relay(a.relayer, retire1) == "applied"
     assert a.decide(3, K_ADMIT, "2.0.0", seq=2, executed_at=t) == "applied"          # re-admitted while retiring, lower id
     assert a.decide(4, K_RETIRE, "2.0.0", seq=2, executed_at=t) == "applied"
-    clock.advance(days=14)
+    clock.advance(days=14, hours=1)
     assert a.attest(0, a.today, K_COND, "113:1111") == "pending 1"                   # the lazy step drops it
     assert "2.0.0" not in {v["version"] for v in json_versions(a)}
     a.refused_cert(first, "done")
     a.refused_cert(retire1, "done")
     for pid, kind, seq in ((3, K_ADMIT, 2), (4, K_RETIRE, 2)):
         a.refused_cert(a.decision(pid, kind, "2.0.0", seq=seq, executed_at=t), "done")
+
+
+def test_decision_executed_in_the_future_is_time(deploy, clock):
+    """An executedAt more than an hour ahead of now is `time` (it would stay replayable after the prune); now and now + 1 h
+    are accepted."""
+    a = setup(deploy, clock)
+    t = clock.now
+    a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", executed_at=t + 2 * 3600_000), "time")
+    a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", executed_at=t + 3600_000 + 1), "time")
+    a.refused_cert(a.decision(2, K_BLOCK, executed_at=t + 2 * 3600_000), "time")
+    assert a.decide(1, K_ADMIT, "2.0.0", executed_at=t) == "applied"
+    assert a.decide(2, K_ADMIT, "3.0.0", executed_at=t + 3600_000) == "applied"
 
 
 def test_lower_id_admit_of_a_new_version_after_a_prune_applies(deploy, clock):

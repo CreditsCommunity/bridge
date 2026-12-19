@@ -23,6 +23,8 @@
         static final int MAX_VERSIONS = 16;
         static final int MAX_LEN = 80;
         static final long RETIRE_MS = 14L * 86_400_000L;
+        /** Block-time skew between Gov's chain and ours: an executedAt later than now by more is `time`; a subject is dropped this long after its 14 days. */
+        static final long SKEW_MS = 3_600_000L;
         static final long MIN_DELEGATION = 500_000_000_000L;
         static final long MAX_DELEGATION = 100_000_000_000_000L;
         static final long MAX_SHARE = 900_000L;
@@ -52,11 +54,11 @@
             return r != null && now < r;
         }
 
-        /** Drops the versions retired for 14 days with their subjects in seqs (the last map of the Decisions seq table). */
+        /** Drops the versions retired for 14 days (plus the skew) with their subjects in seqs (the last map of the Decisions seq table). */
         void prune(long now, java.util.Map<String, Long> seqs) {
             for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.entrySet().iterator(); it.hasNext();) {
                 java.util.Map.Entry<String, Long> e = it.next();
-                if (e.getValue() != Long.MAX_VALUE && now >= e.getValue()) {
+                if (e.getValue() != Long.MAX_VALUE && now >= e.getValue() + SKEW_MS) {
                     for (int k = K_ADMIT; k <= K_RETIRE; k++) {
                         String sk = k + ":" + e.getKey();
                         seqs.remove(sk);

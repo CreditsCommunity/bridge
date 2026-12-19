@@ -35,6 +35,8 @@ public class CsUsdcRegistry extends SmartContract {
     static final int K_RETIRE = 3;
     static final int K_BLOCK = 9;
     static final long RETIRE_MS = 14L * 86_400_000L;
+    /** Block-time skew: an executedAt later than now by more is `time`; a version subject is dropped this long after its 14 days. */
+    static final long SKEW_MS = 3_600_000L;
 
     final Core core = new Core();
     final Registry registry = new Registry();
@@ -102,7 +104,7 @@ public class CsUsdcRegistry extends SmartContract {
     private void pruneVersions(long now) {
         for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.m.entrySet().iterator(); it.hasNext();) {
             java.util.Map.Entry<String, Long> e = it.next();
-            if (e.getValue() != Long.MAX_VALUE && now >= e.getValue()) {
+            if (e.getValue() != Long.MAX_VALUE && now >= e.getValue() + SKEW_MS) {
                 for (int k = K_ADMIT; k <= K_RETIRE; k++) {
                     decSeqs.remove(k + ":" + e.getKey());
                 }
@@ -474,6 +476,9 @@ public class CsUsdcRegistry extends SmartContract {
      * seq, kind, version rules, then the change.
      */
     private String decision(Cert c, String payload, String sigs, long now) {
+        if (c.u64(5) > now + SKEW_MS) {
+            throw Err.err("time", "executedAt");
+        }
         int bar = payload.indexOf('|');
         if (!c.payload.equals(payload) || bar < 0) {
             throw Cert.bad();

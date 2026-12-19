@@ -233,11 +233,14 @@ public class CsUsdcAttest extends SmartContract {
      * A Decision (§5.9.3): admitVersion, retireVersion (key the version, empty value), param (delegationMin, minDonors,
      * maxDonorShare) and block, a majority of the copy, on the `decisions.attest` target end (each proposal id once; Decisions
      * checks the seq per (kind, key), 256 subjects at most). A version decision whose subject is absent from the seq table
-     * and whose executedAt is 14 days old or older is `done`: a subject is dropped only 14 days after its last apply, and
+     * and whose executedAt is 14 days old or older is `done` (an executedAt more than an hour ahead of now is `time`): a subject is dropped only 14 days after its last apply, and
      * every certificate it ever applied was executed before that, so a replay of one is always that old (never judged by
      * its proposal id, which Gov does not execute in order).
      */
     private String decision(Cert c, String payload, long mask, int n, long now) {
+        if (c.u64(5) > now + Policy.SKEW_MS) {
+            throw Err.err("time", "executedAt");
+        }
         int kind = c.u8(1);
         int bar = payload.indexOf('|');
         if ((kind == Policy.K_ADMIT || kind == Policy.K_RETIRE) && bar > 0
@@ -3235,6 +3238,8 @@ public class CsUsdcAttest extends SmartContract {
         static final int MAX_VERSIONS = 16;
         static final int MAX_LEN = 80;
         static final long RETIRE_MS = 14L * 86_400_000L;
+        /** Block-time skew between Gov's chain and ours: an executedAt later than now by more is `time`; a subject is dropped this long after its 14 days. */
+        static final long SKEW_MS = 3_600_000L;
         static final long MIN_DELEGATION = 500_000_000_000L;
         static final long MAX_DELEGATION = 100_000_000_000_000L;
         static final long MAX_SHARE = 900_000L;
@@ -3264,11 +3269,11 @@ public class CsUsdcAttest extends SmartContract {
             return r != null && now < r;
         }
 
-        /** Drops the versions retired for 14 days with their subjects in seqs (the last map of the Decisions seq table). */
+        /** Drops the versions retired for 14 days (plus the skew) with their subjects in seqs (the last map of the Decisions seq table). */
         void prune(long now, java.util.Map<String, Long> seqs) {
             for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.entrySet().iterator(); it.hasNext();) {
                 java.util.Map.Entry<String, Long> e = it.next();
-                if (e.getValue() != Long.MAX_VALUE && now >= e.getValue()) {
+                if (e.getValue() != Long.MAX_VALUE && now >= e.getValue() + SKEW_MS) {
                     for (int k = K_ADMIT; k <= K_RETIRE; k++) {
                         String sk = k + ":" + e.getKey();
                         seqs.remove(sk);

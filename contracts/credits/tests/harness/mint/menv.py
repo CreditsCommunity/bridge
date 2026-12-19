@@ -46,6 +46,7 @@ class M:
     members: list
     consts: dict
     relayer: bytes = cm.key("m-relayer")
+    clock: object = None
 
     def cert(self, did, to, units, price=0, tx=None, signers=None):
         return self.signer.cert("Mint", [did, to, units, price, tx or tx_hash(did)], signers=signers)
@@ -64,11 +65,12 @@ class M:
         """A report of other data (tx hash variant n) for deposit did by `signers`."""
         return self.report(did, to, units, tx=certs.keccak(text=f"m-other-{did}-{n}"), signers=signers)
 
-    def decision(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+    def decision(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
+        executed_at = self.clock.now if executed_at is None else executed_at     # the time Gov executed it: now
         return self.signer.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value),
                                              executed_at], f"{key}|{value}", signers=signers)
 
-    def decide(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+    def decide(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
         return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
 
     def refused_decision(self, cert, prefix):
@@ -105,7 +107,7 @@ def setup(deploy, clock, n=3, patch=None, **extra):
     c = deploy("CsUsdcMint", consts, patch) if patch else deploy("CsUsdcMint", consts)
     signer = certs.TestSigner(keys, chain_id=137, bridge=REG, vault=VAULT)
     assert c.relay(cm.key("m-relayer"), genesis_cert(signer, ms, h)) == "applied"
-    return M(c, signer, ms, consts)
+    return M(c, signer, ms, consts, clock=clock)
 
 
 def units(text):

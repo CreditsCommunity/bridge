@@ -45,6 +45,7 @@ class C:
     members: list
     consts: dict
     relayer: bytes = cm.key("c-relayer")
+    clock: object = None
 
     def burn_cert(self, w, frm, net, to=EVM, kind=0, credits_to=bytes(32), fallback=ZERO20, signers=None):
         return self.signer.cert("Burn", burn_values(w, frm, net, to, kind, credits_to, fallback), signers=signers)
@@ -55,11 +56,12 @@ class C:
     def refused(self, cert, prefix):
         return self.c.fails(self.relayer, "relay", *relay_args(cert), prefix=prefix)
 
-    def decision(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+    def decision(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
+        executed_at = self.clock.now if executed_at is None else executed_at     # the time Gov executed it: now
         return self.signer.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value),
                                              executed_at], f"{key}|{value}", signers=signers)
 
-    def decide(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+    def decide(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
         return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
 
     def record(self, w):
@@ -82,7 +84,7 @@ def setup(deploy, clock, n=3, patch=None, **extra):
     c = deploy("CsUsdcCustody", consts, patch) if patch else deploy("CsUsdcCustody", consts)
     signer = certs.TestSigner(keys, chain_id=137, bridge=REG, vault=VAULT)
     assert c.relay(cm.key("c-relayer"), genesis_cert(signer, ms, h)) == "applied"
-    return C(c, signer, ms, consts)
+    return C(c, signer, ms, consts, clock=clock)
 
 
 # ---- proofs (Task 23) -------------------------------------------------------------------------------

@@ -129,7 +129,7 @@ def test_decisions_channel_seqwin(deploy, clock):
     n1, acc1 = m.c.channels()["decisions.mint:target"]
     assert n1 == 1
     rec = [("1", certs.struct_hash("Decision", [menv.REG, 1, menv.K_PARAM, 1, certs.payload_hash("swapFee"),
-                                                          certs.payload_hash("0.0005"), 0]))]
+                                                          certs.payload_hash("0.0005"), clock.now]))]
     assert acc1 == "0x" + certs.acc("decisions.mint", rec)[1].hex()
     m.refused_decision(cert, "done")
     assert m.c.channels()["decisions.mint:target"] == (1, acc1)

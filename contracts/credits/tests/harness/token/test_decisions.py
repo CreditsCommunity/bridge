@@ -141,9 +141,9 @@ def test_forged_decision_still_capped_and_delayed(deploy, clock):
     """§3.3 item 19: a majority that signs a Decision Gov never executed (any proposalId and executedAt) still meets
     the target's hard caps and its 7-day delay: users keep their exit window."""
     t = tenv.setup(deploy, clock)
-    t.refused(t.decision(999_999, tenv.K_PARAM, "bridgeFee", "2", executed_at=0), "cap")
-    t.refused(t.decision(999_999, tenv.K_PARAM, "swapFee", "0.5", executed_at=clock.now + 10 ** 9), "cap")
-    assert t.decide(999_999, tenv.K_PARAM, "bridgeFee", "1", executed_at=0) == f"pending {clock.now + tenv.WEEK}"
+    t.refused(t.decision(999_999, tenv.K_PARAM, "bridgeFee", "2", executed_at=clock.now), "cap")
+    t.refused(t.decision(999_999, tenv.K_PARAM, "swapFee", "0.5", executed_at=clock.now + 3_600_000), "cap")     # at most 1 h ahead (more is `time`)
+    assert t.decide(999_999, tenv.K_PARAM, "bridgeFee", "1", executed_at=clock.now) == f"pending {clock.now + tenv.WEEK}"
     t.refused(t.decision(999_998, tenv.K_VOID_SHORTFALL, "", "0"), "state")   # bugs only: no refused range
     assert params(t).startswith("0.050000|")
 

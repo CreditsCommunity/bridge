@@ -137,6 +137,9 @@
                 if (k == null || in.put(k, new long[] {num(f[1], MAX_N), num(f[2], MAX_N)}) != null) {
                     throw Cert.bad();
                 }
+                if (in.get(k)[0] > in.get(k)[1]) {
+                    throw Err.err("state", "done above expected");
+                }
             }
             Ep ep = ep(e);
             ep.sources |= bit;
@@ -337,7 +340,9 @@
                         a[j] = Recs.getLong(pk, j * REC + 32);
                     }
                     long[] r = split(share, owner, a);
-                    add(mir.recs[s].csReturn, r[0]);
+                    if (r[0] > 0L) {                                   // Exchange refuses a `:0` line for the whole part
+                        add(mir.recs[s].csReturn, r[0]);
+                    }
                     for (int j = 0; j < c; j++) {
                         if (r[j + 1] > 0L) {
                             add(Recs.slice(pk, j * REC, 32), r[j + 1]);
@@ -385,12 +390,10 @@
             int room = active - Math.max(3, t);
             wantLow = 0L;
             boolean two = prevEpoch == epoch - 1;
-            double[] ratio = new double[Mirror.MAX];
             for (int s = 0; s < Mirror.MAX; s++) {
                 long d = curD[s] + (two ? prevD[s] : 0L);
                 long e = curE[s] + (two ? prevE[s] : 0L);
                 if (mir.recs[s] != null && e > 0L && 2L * d < e) {
-                    ratio[s] = (double) d / e;
                     wantLow |= 1L << s;
                 }
             }
@@ -401,11 +404,17 @@
                     int below = 0;
                     for (long v = cand; v != 0L; v &= v - 1) {
                         int o = Long.numberOfTrailingZeros(v);
-                        below += mir.recs[o].status == ACTIVE && (ratio[o] < ratio[s] || ratio[o] == ratio[s] && o < s) ? 1 : 0;
+                        below += mir.recs[o].status == ACTIVE && (lower(o, s, two) || !lower(s, o, two) && o < s) ? 1 : 0;
                     }
                     wantLow &= below < room ? -1L : ~(1L << s);
                 }
             }
+        }
+
+        /** Whether slot a's done/expected over the two epochs is below slot b's, exactly (cross products in BigInteger: they reach 10^25). */
+        private boolean lower(int a, int b, boolean two) {
+            return BigInteger.valueOf(curD[a] + (two ? prevD[a] : 0L)).multiply(BigInteger.valueOf(curE[b] + (two ? prevE[b] : 0L)))
+                    .compareTo(BigInteger.valueOf(curD[b] + (two ? prevD[b] : 0L)).multiply(BigInteger.valueOf(curE[a] + (two ? prevE[a] : 0L)))) < 0;
         }
 
         private String payload(int part) {

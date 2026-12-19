@@ -51,8 +51,6 @@ public class CsUsdcRewards extends SmartContract {
     final SeqWin statusWin = new SeqWin();
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
-    /** The budget of the call in progress (not state). */
-    private transient Budget bud;
 
     public CsUsdcRewards() {
         super();
@@ -77,10 +75,8 @@ public class CsUsdcRewards extends SmartContract {
      * expired versions, the decisions that are due, the epochs out of the window and the participation flags. Then the gate
      * (§5.12: before the genesis only `relay` is open). What is left of the budget is `closeAccounting`'s.
      */
-    private long begin(int method) {
+    private long begin(int method, Budget b) {
         long now = core.now(getBlockchainTimeMills());
-        Budget b = core.budget();
-        bud = b;
         if (snap.due(now) && b.take()) {
             snap.take(now, new long[] {linked() ? core.copy.nonce : -1}, ends);
         }
@@ -108,7 +104,7 @@ public class CsUsdcRewards extends SmartContract {
      * Any other type is `state`. Answers `applied`.
      */
     public String relay(String type, String fields, String payload, String sigs) {
-        long now = begin(M_RELAY);
+        long now = begin(M_RELAY, core.budget());
         Cert c = Cert.parse(type, fields, payload, bridge());
         if (c.type == Cert.C_GENESIS) {
             if (core.genesis != null) {
@@ -205,8 +201,9 @@ public class CsUsdcRewards extends SmartContract {
      * `payouts` end.
      */
     public String closeAccounting(long epoch) {
-        long now = begin(M_CLOSE);
-        return acct.close(epoch, now, core.genesis.t0, mirror, core.copy.members(), bud, ends[PAYOUTS], bridge(),
+        Budget b = core.budget();
+        long now = begin(M_CLOSE, b);
+        return acct.close(epoch, now, core.genesis.t0, mirror, core.copy.members(), b, ends[PAYOUTS], bridge(),
                 params.ownerPpm) ? "done" : "more";
     }
 

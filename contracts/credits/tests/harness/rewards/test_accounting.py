@@ -438,3 +438,29 @@ def test_early_close_waits_for_payees(deploy, clock):
     for i in range(14):
         assert z.payees(0, i, [(cm.key(f"w-pay-{i}"), 5)]) == "applied"
     assert z.close(0, early=True) == "done"
+
+
+def test_owner_share_zero_emits_no_zero_line(deploy, clock):
+    """ownerShare 0 (a cut, at once) and one payee per member: no `:0` line in any Payout part (Exchange accepts only
+    [1-9][0-9]{0,9} and would refuse the whole part), and the amounts add up to the shares."""
+    import re
+    y = setup(deploy, clock)
+    assert y.decide(30, K_PARAM, "ownerShare", "0") == "applied"
+    y.epoch_end(0)
+    y.full()
+    for i in range(14):
+        assert y.payees(0, i, [(cm.key(f"w-zero-{i}"), 5)]) == "applied"
+    assert y.close(0, early=True) == "done"
+    total = 0
+    for j in range(y.accounting(0)["parts"]):
+        for e in y.payout(0, j)["payload"].split(","):
+            assert re.fullmatch(r"[A-Za-z0-9]+:[1-9][0-9]{0,9}", e), e
+            total += int(e.split(":")[1])
+    assert total == 14 * (PPB // 14)
+
+
+def test_participation_done_above_expected_is_state(deploy, clock):
+    y = setup(deploy, clock)
+    y.epoch_end(0)
+    y.refused_cert(y.part_cert(0, SRC_MINT, {0: (11, 10), 1: (10, 10)}), "state")
+    assert y.participate(0, SRC_MINT, {0: (10, 10), 1: (10, 10)}) == "applied"

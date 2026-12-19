@@ -82,20 +82,21 @@ final class DigestsTest {
     static void testCreditOnlyForTheAcceptedDigest() {
         CsUsdcTally.Digests d = new CsUsdcTally.Digests();
         long active = all(14);
-        d.submit(H, h(2), 0, H, active, T);
-        Check.eq(0L, d.credit);                                                      // pending: nothing yet
+        long[] cr = new long[1];
+        d.submit(H, h(2), 0, H, active, T, cr);
+        Check.eq(0L, cr[0]);                                                      // pending: nothing yet
         for (int s = 1; s < 7; s++) {
-            d.submit(H, h(1), s, H, active, T);
-            Check.eq(0L, d.credit);
+            d.submit(H, h(1), s, H, active, T, cr);
+            Check.eq(0L, cr[0]);
         }
-        d.submit(H, h(1), 7, H, active, T);                                          // the 7th reaches T
-        Check.eq(mask(1, 2, 3, 4, 5, 6, 7), d.credit);                                // the agreeing slots, not slot 0
-        d.submit(H, h(1), 8, H, active, T);
-        Check.eq(mask(8), d.credit);                                                  // later: at once
-        d.submit(H, h(1), 8, H, active, T);
-        Check.eq(0L, d.credit);                                                       // a repeat: nothing
-        d.submit(H, h(3), 9, H, active, T);
-        Check.eq(0L, d.credit);                                                       // divergent: nothing
+        d.submit(H, h(1), 7, H, active, T, cr);                                          // the 7th reaches T
+        Check.eq(mask(1, 2, 3, 4, 5, 6, 7), cr[0]);                                // the agreeing slots, not slot 0
+        d.submit(H, h(1), 8, H, active, T, cr);
+        Check.eq(mask(8), cr[0]);                                                  // later: at once
+        d.submit(H, h(1), 8, H, active, T, cr);
+        Check.eq(0L, cr[0]);                                                       // a repeat: nothing
+        d.submit(H, h(3), 9, H, active, T, cr);
+        Check.eq(0L, cr[0]);                                                       // divergent: nothing
     }
 
     static void testTActiveSubmittersFixTheDigestOthersAreMarked() {

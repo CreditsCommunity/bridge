@@ -186,8 +186,9 @@ public class CsUsdcTally extends SmartContract {
             throw Err.err("version", "not admitted");
         }
         byte[] hash = Enc.bytes(digestHash, 32, "mismatch");
-        String r = digests.submit(period, hash, me, now / Snap.HOUR_MS, counted(), core.copy.t());
-        for (long m = digests.credit & counted(); m != 0L; m &= m - 1) {
+        long[] credit = new long[1];
+        String r = digests.submit(period, hash, me, now / Snap.HOUR_MS, counted(), core.copy.t(), credit);
+        for (long m = credit[0] & counted(); m != 0L; m &= m - 1) {
             digests.digestDone(Long.numberOfTrailingZeros(m), now, core.genesis.t0);
         }
         return r;
@@ -2941,8 +2942,6 @@ public class CsUsdcTally extends SmartContract {
         /** Per slot: the newest marked period and bit k = period (top - k) was marked. */
         final long[] top = new long[Mirror.MAX];
         final int[] hist = new int[Mirror.MAX];
-        /** The slots the last submit earns a `done` (agreeing with the accepted digest; the Active ones count): the participation's `done`. */
-        transient long credit;
 
         private static int count(long[] e) {
             return (e.length - D_HASHES) / D_LEN;
@@ -2998,11 +2997,16 @@ public class CsUsdcTally extends SmartContract {
          * slot in the period. Changes nothing when it throws.
          */
         String submit(long period, byte[] hash, int slot, long hour, long active, int t) {
+            return submit(period, hash, slot, hour, active, t, new long[1]);
+        }
+
+        /** As above; credit[0] gets the slots this submit earns a `done` (agreeing with the accepted digest; the Active ones count). */
+        String submit(long period, byte[] hash, int slot, long hour, long active, int t, long[] credit) {
             if (period != hour && period != hour - 1) {
                 throw Err.err("time", "a digest is for the current or the previous hour");
             }
             long bit = Tallies.bit(slot);
-            credit = 0L;
+            credit[0] = 0L;
             long[] w = ExactTally.words(hash);
             long[] e = tally(period);
             long marks = 0L;
@@ -3033,13 +3037,13 @@ public class CsUsdcTally extends SmartContract {
                         System.arraycopy(w, 0, e, D_HASHES + D_LEN * i, 4);
                     }
                     e[D_HASHES + D_LEN * i + 4] |= bit;
-                    credit = bit;
+                    credit[0] = bit;
                 }
                 int n = Long.bitCount(maskOf(e, i) & active);
                 if (e[D_ACCEPTED] > 0) {
                     ret = "accepted";
                 } else if (n < t) {
-                    credit = 0L;
+                    credit[0] = 0L;
                     ret = "pending " + n;
                 } else {
                     e[D_ACCEPTED] = i + 1;
@@ -3049,7 +3053,7 @@ public class CsUsdcTally extends SmartContract {
                     }
                     marks = others & ~maskOf(e, i) & ~e[D_MARKED];
                     e[D_MARKED] |= marks;
-                    credit = maskOf(e, i);
+                    credit[0] = maskOf(e, i);
                     ret = "accepted";
                 }
                 put(e);

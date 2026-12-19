@@ -1,7 +1,7 @@
 /**
  * Rewards' whole state at its bounds (plan Task 31a, S16; spec §5.9.2, §5.11, target 400 KB): a copy of 64 members and a full
  * genesis with 16 versions, the mirror of 64 records with 256 tombstones, the 128 flags, the accounting of one epoch (64
- * wallets' participation, 64 lists of 16 payees), the plan of 864 payout wallets (the most the 10^6 ppb floor lets exist: 64
+ * wallets' participation, 64 lists of 16 payees), the plan of 1,024 payout wallets (the most the 10^6 ppb floor lets exist, with ownerShare 0: 64 members x (15 payee parts of at least 10^6 ppb and a csReturn)); with ownerShare 0.2 it is 864 (64
  * csReturns plus 800 payee parts of 10^6 in a pot of 0.8 x 10^9), 4 closed epochs, the tenure of 64 members, a close in
  * progress, the decisions (16 pending over 256 subjects, the proposal-id window), the eight channel ends, the status window
  * and two snapshots.
@@ -72,7 +72,7 @@ final class StateBudgetTest {
         for (int i = 0; i < CsUsdcRewards.Accounting.KEPT; i++) {
             x.acct.closed.add(MAX - i);
         }
-        x.acct.plan = new byte[864 * CsUsdcRewards.Accounting.REC];
+        x.acct.plan = new byte[1024 * CsUsdcRewards.Accounting.REC];
         java.util.Arrays.fill(x.acct.plan, (byte) -1);
         x.acct.nodes = new byte[64][];
         for (int i = 0; i < 64; i++) {
@@ -129,13 +129,13 @@ final class StateBudgetTest {
         Check.eq(4, CsUsdcRewards.Accounting.KEPT);
         Check.eq(4, x.acct.closed.size());
         Check.eq(64, x.acct.joined.size());
-        Check.eq(864, x.acct.planEntries());
+        Check.eq(1024, x.acct.planEntries());
         Check.eq(16, x.decisions.pending.size());
         Check.eq(256, x.decisions.seqs.last.size());
         BudgetSupport.part("mirror (64 records, 256 tombstones)", x.mirror);
         BudgetSupport.part("core (genesis, copy of 64), versions", new Object[] {x.core, x.params});
         BudgetSupport.part("flags (128)", x.flags);
-        BudgetSupport.part("accounting (one epoch's participation and 64 x 16 payees, plan of 864, tenure)", x.acct);
+        BudgetSupport.part("accounting (one epoch's participation and 64 x 16 payees, plan of 1,024, tenure)", x.acct);
         BudgetSupport.part("decisions (16 pending, 256 subjects) and their window", new Object[] {x.decisions, x.decisionWin, x.late});
         BudgetSupport.part("channel ends (8), status window and snapshots", new Object[] {x.ends, x.statusWin, x.snap});
         int size = BudgetSupport.serializedSize(x);

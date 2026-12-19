@@ -511,6 +511,60 @@ final class AccountingTest {
 
     // ---- the participation flag (reason 1) ------------------------------------------------------------
 
+    // ---- fix round 1: no zero line, exact ratios, done <= expected ----------------------------------------
+
+    /** ownerShare 0 and one payee each: the owner's part and the rounding are 0 and no line is emitted for them (Exchange refuses a `:0` entry for the whole part). */
+    static void testZeroOwnerShareEmitsNoZeroLine() {
+        CsUsdcRewards.Accounting a = full(3);
+        CsUsdcRewards.Members m = members(3);
+        CsUsdcRewards.Mirror mir = mirror(3, T0);
+        for (int i = 0; i < 3; i++) {
+            a.payees(payees(0, i, wallet(7, i) + ":5"), 1, m);
+        }
+        CsUsdcRewards.Chan out = new CsUsdcRewards.Chan("payouts");
+        Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), out, BRIDGE, 0L));
+        long sum = 0L;
+        String text = payoutPayload(a, 0, 0);
+        for (String e : text.split(",")) {
+            Check.isTrue(e.matches("[A-Za-z0-9]+:[1-9][0-9]{0,9}"), e);
+            sum += Long.parseLong(e.substring(e.indexOf(':') + 1));
+        }
+        Check.eq(3, text.split(",").length);                                              // the three payees; no csReturn line
+        Check.eq(3L * (PPB / 3), sum);
+    }
+
+    /** Two ratios the same as doubles but different exactly: the lower one is wished first, whatever its slot. */
+    static void testWishRatioIsExactBeyondDoublePrecision() {
+        CsUsdcRewards.Accounting a = acct(4);
+        CsUsdcRewards.Members m = members(4);
+        CsUsdcRewards.Mirror mir = mirror(4, T0);          // T = 3: 4 Active, floor 3: one may go
+        a.participate(participation(0, 9, payload(4, i -> i == 1 ? new long[] {499999999999L, 999999999999L}
+                : i == 3 ? new long[] {499999999998L, 999999999997L} : new long[] {10, 10})), 1, m);
+        a.participate(participation(0, 5, payload(4, i -> new long[] {0, 0})), 1, m);
+        Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
+        Check.eq(0b1000L, a.wantLow);
+    }
+
+    /** 80 % exactly is eligible, one unit below is not, at 10^12 expected (the products do not fit a double). */
+    static void testEightyPercentBoundaryAtTheLargestCounts() {
+        CsUsdcRewards.Accounting a = acct(3);
+        CsUsdcRewards.Members m = members(3);
+        CsUsdcRewards.Mirror mir = mirror(3, T0);
+        a.participate(participation(0, 9, payload(3, i -> i == 0 ? new long[] {800_000_000_000L, 1_000_000_000_000L}
+                : i == 1 ? new long[] {799_999_999_999L, 1_000_000_000_000L} : new long[] {10, 10})), 1, m);
+        a.participate(participation(0, 5, payload(3, i -> new long[] {0, 0})), 1, m);
+        Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
+        Check.eq(2, a.eligibleCount);
+    }
+
+    static void testParticipationRefusesDoneAboveExpected() {
+        CsUsdcRewards.Accounting a = acct(3);
+        CsUsdcRewards.Members m = members(3);
+        Check.throwsPrefix("state", () -> a.participate(participation(0, 9, payload(3, i -> i == 2 ? new long[] {11, 10} : new long[] {10, 10})), 1, m));
+        Check.eq(0, a.eps.isEmpty() ? 0 : a.eps.get(0L).sources);                            // nothing recorded
+        Check.eq("applied", a.participate(participation(0, 9, payload(3, i -> new long[] {10, 10})), 1, m));
+    }
+
     static void testLowParticipationFlagFloorLowestFirstAndRecovery() {
         CsUsdcRewards.Accounting a = acct(5);
         CsUsdcRewards.Members m = members(5);

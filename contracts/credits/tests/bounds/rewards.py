@@ -7,7 +7,7 @@ The state at the bounds ("max"), through public calls only:
 - the epoch 0 ended: the Participation of Attest (5), Tally (6) and Mint (9) for the 64 wallets, at the majority (33
   signatures); the Payees of every member, 16 payees each (T signatures), the lists all different;
 - `closeAccounting(0)` driven to its end: the plan of 64 csReturns and the payee parts as the money allows (the 10^6 ppb floor
-  keeps it at most 864 wallets), the Payout parts on the `payouts` end, the closed epoch; the states "pre-close" (before the
+  keeps it at most 1,024 wallets), the Payout parts on the `payouts` end, the closed epoch; the states "pre-close" (before the
   first call) and "last" (before the call that completes the close) are saved for timing;
 - 16 versions (15 admitted, one retiring), the ownerShare changed (a cut applied, a raise pending), the channel ends, two
   snapshots.
@@ -32,8 +32,8 @@ import rwenv  # noqa: E402
 SMALL = "--small" in sys.argv
 N = 64
 PAYEES = 4 if SMALL else 16
-# the synthetic worst case of unit/rewards/StateBudgetTest (177,756 B, Task 31a) with a little room
-state_target = 185_000
+# the synthetic worst case of unit/rewards/StateBudgetTest (184,156 B, plan of 1,024 entries) with a little room
+state_target = 190_000
 RELAYER = cm.key("rb-relayer")
 EPOCH = rwenv.EPOCH
 _s = {}

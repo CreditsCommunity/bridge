@@ -2222,7 +2222,7 @@ final class CsUsdcLib {
      * refuses it. At most MAX = 2 x 64 entries: a new entry on a full table evicts the entry off for more
      * than 30 days with the oldest change (ties by key order); when none is, `limit` (an entry on is never
      * evicted, so its off change can always be recorded and relayed). Each change is one record of the
-     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json: Custody).
+     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json).
      *
      * USER PATHS (spec N1/N2: a mint, a burn or any user call is never refused by a table): a caller that
      * raises a flag inside a user call checks room() first, or uses trySet(), and when there is no room it
@@ -2310,16 +2310,10 @@ final class CsUsdcLib {
             return true;
         }
 
-        /** getFlag (Custody): seq|on|at, 0|0|0 for a flag never set. */
+        /** getFlag: seq|on|at, 0|0|0 for a flag never set. */
         String text(byte[] node32, int reason) {
             long[] e = entry(node32, reason);
             return e[0] + "|" + e[1] + "|" + e[2];
-        }
-
-        /** getFlag: {"seq","on","at"}. */
-        String json(byte[] node32, int reason) {
-            long[] e = entry(node32, reason);
-            return "{\"seq\":" + e[0] + ",\"on\":" + e[1] + ",\"at\":" + e[2] + "}";
         }
 
         /** The certificate key of the flag's last change (Decision 7): source:nodeWallet:reason:seq. */
@@ -2637,7 +2631,7 @@ final class CsUsdcLib {
     }
 
 //! module: Tallies
-//! requires: Cert Enc Err Json Mirror
+//! requires: Cert Enc Err Mirror
     /**
      * The submissions of one exact-payload key (kind, period, chunk): at most Tallies.MAX_HASHES payload hashes in
      * insertion order, each with the mask of its submitter slots and a state (OPEN; ACCEPTED: a chunk waiting for the
@@ -3031,33 +3025,33 @@ final class CsUsdcLib {
         }
 
         /**
-         * getAttestation: {"kind","period","chunk","hashes":[{"hash","count","slots","state"}],"evicted"} (count: counted
-         * submitters; state open|accepted|done; evicted: slots evicted and not counted now: they re-send), or "" when
-         * nothing is pending for the key.
+         * getAttestation, text: the first line is kind|period|chunk|evicted (evicted: the slots evicted and not counted now:
+         * they re-send, `,`-joined, ascending, empty when none), then one line per hash, `\n`-joined: hash|count|slots|state
+         * (count: counted submitters; slots: the submitters' slots, `,`-joined; state open|accepted|done). "" when nothing is
+         * pending for the key.
          */
-        String json(String kind, long period, int chunk, long counted) {
+        String text(String kind, long period, int chunk, long counted) {
             ExactTally t = tally(kind, period, chunk);
             if (t == null) {
                 return "";
             }
-            StringBuilder hs = new StringBuilder("[");
+            StringBuilder b = new StringBuilder(kind).append('|').append(period).append('|').append(chunk).append('|')
+                    .append(slots(t.evicted & ~t.seen()));
             String[] st = {"open", "accepted", "done"};
             for (int i = 0; i < t.n(); i++) {
-                hs.append(i > 0 ? "," : "").append(Json.obj().put("hash", t.hashHex(i))
-                        .put("count", Long.bitCount(t.masks[i] & counted)).raw("slots", slots(t.masks[i]))
-                        .put("state", st[t.states[i]]).end());
+                b.append('\n').append(t.hashHex(i)).append('|').append(Long.bitCount(t.masks[i] & counted)).append('|')
+                        .append(slots(t.masks[i])).append('|').append(st[t.states[i]]);
             }
-            return Json.obj().put("kind", kind).put("period", period).put("chunk", chunk)
-                    .raw("hashes", hs.append(']').toString()).raw("evicted", slots(t.evicted & ~t.seen())).end();
+            return b.toString();
         }
 
-        /** The slots of a mask as a JSON array of numbers, ascending. */
+        /** The slots of a mask, `,`-joined, ascending. */
         static String slots(long mask) {
-            StringBuilder b = new StringBuilder("[");
+            StringBuilder b = new StringBuilder();
             for (long m = mask; m != 0; m &= m - 1) {
-                b.append(b.length() > 1 ? "," : "").append(Long.numberOfTrailingZeros(m));
+                b.append(b.length() > 0 ? "," : "").append(Long.numberOfTrailingZeros(m));
             }
-            return b.append(']').toString();
+            return b.toString();
         }
     }
 }

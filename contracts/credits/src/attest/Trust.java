@@ -99,16 +99,16 @@
             return reportDayCount(today) >= MIN_DAYS ? 0 : -1;
         }
 
-        /** The accepted report days of the window, ascending, as a JSON array. */
+        /** The accepted report days of the window, ascending, `,`-joined ("" when none). */
         String days(long today) {
             long b = base(today);
             int bits = moved(reportDays, baseDay, b);
-            StringBuilder sb = new StringBuilder("[");
+            StringBuilder sb = new StringBuilder();
             for (int i = WINDOW - 1; i >= 0; i--) {
                 if ((bits & (1 << i)) != 0) {
-                    sb.append(sb.length() > 1 ? "," : "").append(b - 1 - i);
+                    sb.append(sb.length() > 0 ? "," : "").append(b - 1 - i);
                 }
             }
-            return sb.append(']').toString();
+            return sb.toString();
         }
     }

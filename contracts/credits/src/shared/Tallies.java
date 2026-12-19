@@ -1,5 +1,5 @@
 //! module: Tallies
-//! requires: Cert Enc Err Json Mirror
+//! requires: Cert Enc Err Mirror
     /**
      * The submissions of one exact-payload key (kind, period, chunk): at most Tallies.MAX_HASHES payload hashes in
      * insertion order, each with the mask of its submitter slots and a state (OPEN; ACCEPTED: a chunk waiting for the
@@ -393,32 +393,32 @@
         }
 
         /**
-         * getAttestation: {"kind","period","chunk","hashes":[{"hash","count","slots","state"}],"evicted"} (count: counted
-         * submitters; state open|accepted|done; evicted: slots evicted and not counted now: they re-send), or "" when
-         * nothing is pending for the key.
+         * getAttestation, text: the first line is kind|period|chunk|evicted (evicted: the slots evicted and not counted now:
+         * they re-send, `,`-joined, ascending, empty when none), then one line per hash, `\n`-joined: hash|count|slots|state
+         * (count: counted submitters; slots: the submitters' slots, `,`-joined; state open|accepted|done). "" when nothing is
+         * pending for the key.
          */
-        String json(String kind, long period, int chunk, long counted) {
+        String text(String kind, long period, int chunk, long counted) {
             ExactTally t = tally(kind, period, chunk);
             if (t == null) {
                 return "";
             }
-            StringBuilder hs = new StringBuilder("[");
+            StringBuilder b = new StringBuilder(kind).append('|').append(period).append('|').append(chunk).append('|')
+                    .append(slots(t.evicted & ~t.seen()));
             String[] st = {"open", "accepted", "done"};
             for (int i = 0; i < t.n(); i++) {
-                hs.append(i > 0 ? "," : "").append(Json.obj().put("hash", t.hashHex(i))
-                        .put("count", Long.bitCount(t.masks[i] & counted)).raw("slots", slots(t.masks[i]))
-                        .put("state", st[t.states[i]]).end());
+                b.append('\n').append(t.hashHex(i)).append('|').append(Long.bitCount(t.masks[i] & counted)).append('|')
+                        .append(slots(t.masks[i])).append('|').append(st[t.states[i]]);
             }
-            return Json.obj().put("kind", kind).put("period", period).put("chunk", chunk)
-                    .raw("hashes", hs.append(']').toString()).raw("evicted", slots(t.evicted & ~t.seen())).end();
+            return b.toString();
         }
 
-        /** The slots of a mask as a JSON array of numbers, ascending. */
+        /** The slots of a mask, `,`-joined, ascending. */
         static String slots(long mask) {
-            StringBuilder b = new StringBuilder("[");
+            StringBuilder b = new StringBuilder();
             for (long m = mask; m != 0; m &= m - 1) {
-                b.append(b.length() > 1 ? "," : "").append(Long.numberOfTrailingZeros(m));
+                b.append(b.length() > 0 ? "," : "").append(Long.numberOfTrailingZeros(m));
             }
-            return b.append(']').toString();
+            return b.toString();
         }
     }

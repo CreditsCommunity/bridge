@@ -95,8 +95,7 @@ class A:
         return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
 
     def getj(self, getter, *args):
-        t = self.c.get(getter, *args)
-        return json.loads(t) if t else {}
+        return parse(getter, self.c.get(getter, *args))
 
     # ---- attest ----
     def args(self, period, kind, payload, version=VERSION):
@@ -110,21 +109,19 @@ class A:
 
     # ---- getters ----
     def conditions(self, rid):
-        t = self.c.get("getConditions", cm.L(rid))
-        return json.loads(t) if t else {}
+        return parse("getConditions", self.c.get("getConditions", cm.L(rid)))
 
     def attestation(self, kind, period, chunk=0):
-        t = self.c.get("getAttestation", cm.S(kind), cm.L(period), cm.I(chunk))
-        return json.loads(t) if t else {}
+        return parse("getAttestation", self.c.get("getAttestation", cm.S(kind), cm.L(period), cm.I(chunk)))
 
     def trust(self, wallet_key):
-        return json.loads(self.c.get("getTrust", cm.S(cm.b58(wallet_key))))
+        return parse("getTrust", self.c.get("getTrust", cm.S(cm.b58(wallet_key))))
 
     def report_days(self):
-        return json.loads(self.c.get("getReportDays"))
+        return parse("getReportDays", self.c.get("getReportDays"))
 
     def state(self):
-        return json.loads(self.c.get("getState"))
+        return parse("getState", self.c.get("getState"))
 
 
 def deploy_attest(deploy, n=14, label="t-member", **extra):
@@ -141,3 +138,43 @@ def setup(deploy, clock, n=14, mirror=True):
     if mirror:
         a.mirror_up()
     return a
+
+
+# ---- the text getters (the formats are in the Javadoc of Outer / Tallies): parsed into the dicts the tests read -----------
+def _ints(t):
+    return [int(x) for x in t.split(",")] if t else []
+
+
+def parse(getter, t):
+    """The text of an Attest getter as a dict (or list); "" is {} as before. Keys are the field names of the Javadoc."""
+    if getter == "getVersions":
+        return [{"version": v, "retiresAt": int(r)} for v, r in (line.split("|") for line in t.split("\n"))] if t else []
+    if not t:
+        return {}
+    f = t.split("|")
+    if getter == "getState":
+        return {"state": int(f[0]), "copyNonce": int(f[1]), "n": int(f[2]), "t": int(f[3]), "relayers": int(f[4]),
+                "blocked": f[5] == "1"}
+    if getter == "getConditions":
+        return {"id": int(f[0]), "okSince": int(f[1]), "failSince": int(f[2]), "acceptedDay": int(f[3]), "today": f[4],
+                "yesterday": f[5], "conditionDivergences": int(f[6]), "slot": int(f[7]), "status": int(f[8]),
+                "nodeWallet": f[9]}
+    if getter == "getAttestation":
+        head, *rows = t.split("\n")
+        k, period, chunk, ev = head.split("|")
+        hs = []
+        for row in rows:
+            h, count, slots, state = row.split("|")
+            hs.append({"hash": h, "count": int(count), "slots": _ints(slots), "state": state})
+        return {"kind": k, "period": int(period), "chunk": int(chunk), "hashes": hs, "evicted": _ints(ev)}
+    if getter == "getTrust":
+        return {"wallet": f[0], "trusted": int(f[1]), "trustedDays": int(f[2]), "reportDays": int(f[3])}
+    if getter == "getReportDays":
+        return {"baseDay": int(f[0]), "days": _ints(f[1])}
+    if getter == "getFlag":
+        return {"seq": int(f[0]), "on": int(f[1]), "at": int(f[2])}
+    if getter == "getParams":
+        return {"delegationMin": f[0], "minDonors": int(f[1]), "maxDonorShare": f[2], "blocked": f[3] == "1",
+                "pending": int(f[4])}
+    raise KeyError(getter)
+

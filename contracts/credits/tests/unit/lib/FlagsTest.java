@@ -15,12 +15,12 @@ final class FlagsTest {
     static void testSeqOnlyOnChange() {
         CsUsdcLib.Flags f = new CsUsdcLib.Flags(1);
         Check.eq("0|0|0", f.text(node(0), 8));                         // never set
-        Check.eq("{\"seq\":0,\"on\":0,\"at\":0}", f.json(node(0), 8));
+        Check.eq("0|0|0", f.text(node(0), 8));
         Check.isTrue(!f.set(node(0), 8, false, T0), "off on a flag never set changes nothing");
         Check.eq(0, f.entries.size());
         Check.isTrue(f.set(node(0), 8, true, T0), "on: a change");
         Check.eq("1|1|" + T0, f.text(node(0), 8));
-        Check.eq("{\"seq\":1,\"on\":1,\"at\":" + T0 + "}", f.json(node(0), 8));
+        Check.eq("1|1|" + T0, f.text(node(0), 8));
         Check.isTrue(!f.set(node(0), 8, true, T0 + 5), "on again: no change, no seq");
         Check.eq("1|1|" + T0, f.text(node(0), 8));
         Check.isTrue(f.set(node(0), 16, true, T0 + 6), "another reason: its own entry, the same counter");

@@ -35,7 +35,7 @@ final class TrustTest {
         t.acceptReport(TODAY - 30, keys(1, 1, 1), TODAY);
         t.acceptReport(TODAY - 1, keys(1, 2, 1), TODAY);
         Check.eq(2, t.reportDayCount(TODAY));
-        Check.eq("[" + (TODAY - 30) + "," + (TODAY - 1) + "]", t.days(TODAY));
+        Check.eq((TODAY - 30) + "," + (TODAY - 1), t.days(TODAY));
         // the next day the oldest has left the window, without any call changing the state
         Check.eq(1, t.reportDayCount(TODAY + 1));
         Check.eq(0, t.trustedDays(Keys.key(1, 1), TODAY + 1));

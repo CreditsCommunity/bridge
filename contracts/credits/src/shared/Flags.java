@@ -8,7 +8,7 @@
      * refuses it. At most MAX = 2 x 64 entries: a new entry on a full table evicts the entry off for more
      * than 30 days with the oldest change (ties by key order); when none is, `limit` (an entry on is never
      * evicted, so its off change can always be recorded and relayed). Each change is one record of the
-     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json: Custody).
+     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json).
      *
      * USER PATHS (spec N1/N2: a mint, a burn or any user call is never refused by a table): a caller that
      * raises a flag inside a user call checks room() first, or uses trySet(), and when there is no room it
@@ -96,16 +96,10 @@
             return true;
         }
 
-        /** getFlag (Custody): seq|on|at, 0|0|0 for a flag never set. */
+        /** getFlag: seq|on|at, 0|0|0 for a flag never set. */
         String text(byte[] node32, int reason) {
             long[] e = entry(node32, reason);
             return e[0] + "|" + e[1] + "|" + e[2];
-        }
-
-        /** getFlag: {"seq","on","at"}. */
-        String json(byte[] node32, int reason) {
-            long[] e = entry(node32, reason);
-            return "{\"seq\":" + e[0] + ",\"on\":" + e[1] + ",\"at\":" + e[2] + "}";
         }
 
         /** The certificate key of the flag's last change (Decision 7): source:nodeWallet:reason:seq. */

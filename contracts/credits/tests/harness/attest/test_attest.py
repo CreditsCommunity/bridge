@@ -38,11 +38,11 @@ def test_genesis_wrong_set0_hash_once_and_before_it(deploy, clock):
     # before the genesis: every other type and `attest` are `state`
     c2.fails(who, "relay", *relay_args(s.cert("RelayerStatus", [1, 1, cm.key("n"), 1, cm.key("c"), 0, 0])), prefix="state")
     c2.fails(who, "attest", cm.L(1), cm.S(K_COND), cm.S("1:1111"), cm.S(VERSION), prefix="state")
-    assert json.loads(c2.get("getState")) == {"state": 0, "copyNonce": -1, "n": 0, "t": 0, "relayers": 0, "blocked": False}
+    assert aenv.parse("getState", c2.get("getState")) == {"state": 0, "copyNonce": -1, "n": 0, "t": 0, "relayers": 0, "blocked": False}
     assert c2.get("getAttestation", cm.S(K_COND), cm.L(1), cm.I(0)) == ""
     assert c2.relay(who, cert) == "applied"
     c2.fails(who, "relay", *relay_args(cert), prefix="done")
-    assert json.loads(c2.get("getState")) == {"state": 3, "copyNonce": 0, "n": 3, "t": 2, "relayers": 0, "blocked": False}
+    assert aenv.parse("getState", c2.get("getState")) == {"state": 3, "copyNonce": 0, "n": 3, "t": 2, "relayers": 0, "blocked": False}
     assert c2.get("getCertDone", cm.S("Genesis"), cm.S("0")) == "applied"
     assert c2.get("getGenesis") != ""
 
@@ -345,14 +345,14 @@ def test_registry_statuses_relay_into_attest_and_the_channel_matches(deploy, clo
                                          s["voteStart"], s["voteEnd"]], signers=[0, 1])
         assert c.relay(r.caller, cert) == "applied"
         records.append(r.status_record(x))
-        j = json.loads(c.get("getConditions", cm.L(s["relayerId"])))
+        j = aenv.parse("getConditions", c.get("getConditions", cm.L(s["relayerId"])))
         assert (j["status"], j["nodeWallet"]) == (s["status"], x.b58)
     assert c.channels()["statuses:target"] == (3, certs.acc("statuses", records)[1].hex().join(["0x", ""]))
     ids = [r.status(x)["relayerId"] for x in founders]
     day = clock.now // DAY
     for x in founders[:2]:
         assert c.ok(x.node, "attest", cm.L(day), cm.S(K_COND), cm.S(f"{ids[2]}:1111"), cm.S(renv.VERSION)) in ("pending 1", "accepted")
-    j = json.loads(c.get("getConditions", cm.L(ids[2])))
+    j = aenv.parse("getConditions", c.get("getConditions", cm.L(ids[2])))
     assert j["today"] == "1111"
 
 

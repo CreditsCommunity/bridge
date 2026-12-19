@@ -17,7 +17,7 @@ declares), "modules" (in order), "forbid" (modules it must not include, directly
 probe CsUsdcProbe), which tools/build.py builds and measures but refuses to build for a deploy
 (--deploy), optionally "prune": false (the test aggregate CsUsdcLib only, which a test contract alone
 may carry: its modules stay verbatim), optionally "bounds": "pending:T<n>" (the contract has no
-bounds builder until Task n; printed on every run, never silent: plan Decision 17), optionally "l6": true
+bounds builder until Task n; printed on every run, never silent: plan Decision 17), optionally "size_target"/"size_note" (an owner-approved byte-code target above 90,000 B and its record), optionally "l6": true
 (tools/build.py compiles it with javac -XDstringConcat=inline, lever L6, and its pointer's build command
 carries --l6; owner decision 2026-12-13), and optionally
 "types": the certificate types the contract accepts (plan Task 6b, L3).
@@ -66,7 +66,7 @@ MARKER = "    //@MODULES\n"
 NAME = re.compile(r"[A-Z][A-Za-z0-9]*")
 CONST = re.compile(r"[A-Z][A-Z0-9_]*")
 TYPES = ("long", "String")
-CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test", "types", "wave", "bounds", "prune", "l6"}
+CONTRACT_KEYS = {"outer", "consts", "modules", "forbid", "test", "types", "wave", "bounds", "prune", "l6", "size_target", "size_note"}
 # Genesis waves (spec §5.14 step 1, H6; spec 9.6): Registry and Bonds are deployed first, without
 # SET0_HASH; the other seven after activateBootstrap, with SET0_HASH compiled in. Only Bonds may accept a
 # genesis whose set 0 is attested by its own payload, and only through Genesis.checkBonded (every set-0
@@ -155,6 +155,11 @@ def load_manifest():
         if "prune" in c and (c["prune"] is not False or c.get("test") is not True):
             raise Fail(f'{where}: "prune" may only be false, and only in a test contract (Decision 23: every '
                        f'deployable contract is pruned)')
+        if ("size_target" in c) != ("size_note" in c) or ("size_target" in c and (
+                not isinstance(c["size_target"], int) or c["size_target"] <= 90_000 or not isinstance(c["size_note"], str)
+                or not c["size_note"])):
+            raise Fail(f'{where}: "size_target" (an integer above 90000, an owner-approved byte-code target) and "size_note" '
+                       f'(the approval, text) go together')
         if "l6" in c and c["l6"] is not True:
             raise Fail(f'{where}: "l6" may only be true (javac -XDstringConcat=inline, owner decision 2026-12-13)')
         if "bounds" in c and not (isinstance(c["bounds"], str) and BOUNDS.fullmatch(c["bounds"])):

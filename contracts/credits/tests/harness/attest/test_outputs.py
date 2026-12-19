@@ -112,6 +112,26 @@ def test_participation_less_one_per_divergence(deploy, clock):
     assert source_end(a, "participation.attest") == certs.acc("participation.attest", [rec])
 
 
+def test_text_getter_formats(deploy, clock):
+    """The raw text of the Attest getters (the formats documented in Outer's Javadoc; Decision 21 JSON was replaced to save
+    bytes): `|` between fields, `,` inside a list, `\\n` between lines; nothing is JSON."""
+    a = setup(deploy, clock)
+    a.attest(0, a.today, K_COND, "113:1111")
+    assert a.c.get("getState") == "3|0|14|7|14|0"
+    assert a.c.get("getParams") == "500000.000000|2|0.700000|0|0"
+    assert a.c.get("getVersions") == f"{VERSION}|-1"
+    assert a.c.get("getFlag", cm.S(cm.b58(a.node(1))), cm.I(2)) == "0|0|0"
+    assert a.c.get("getReportDays") == f"{a.today}|"
+    att = a.c.get("getAttestation", cm.S(K_COND), cm.L(a.today), cm.I(0))
+    assert att == "" or att.split("\n")[0].startswith(f"{K_COND}|{a.today}|0|")
+    w = cm.b58(aenv.wallet(5))
+    assert a.c.get("getTrust", cm.S(w)) == f"{w}|-1|0|0"
+    cond = a.c.get("getConditions", cm.L(113)).split("|")
+    assert len(cond) == 10 and cond[0] == "113" and cond[4] == "uuuu"
+    for line in a.c.get("getChannels").split("\n"):
+        assert len(line.split("|")) == 4 and line.split("|")[1] in ("source", "target")
+
+
 # ---- decisions -----------------------------------------------------------------------------------------------------
 
 def test_delegation_param_caps(deploy, clock):
@@ -208,8 +228,7 @@ def test_versions_admit_retire_14_days_and_prune(deploy, clock):
 
 
 def json_versions(a):
-    import json
-    return json.loads(a.c.get("getVersions"))
+    return aenv.parse("getVersions", a.c.get("getVersions"))
 
 
 def test_attest_channels_source_acc(deploy, clock):

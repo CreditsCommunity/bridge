@@ -423,7 +423,7 @@ final class AttestTest {
             participation(a, t, i, TODAY - 8, report(TODAY - 8, wallets(20, 1)), 15);
         }
         Check.eq(2, t.reportDayCount(TODAY));
-        Check.eq("[" + (TODAY - 8) + "," + (TODAY - 3) + "]", t.days(TODAY));
+        Check.eq((TODAY - 8) + "," + (TODAY - 3), t.days(TODAY));
     }
 
     static void testSameReportAgainReevaluatesAtTheTOfNow() {

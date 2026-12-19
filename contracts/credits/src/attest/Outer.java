@@ -256,21 +256,20 @@ public class CsUsdcAttest extends SmartContract {
         return Math.max(getBlockchainTimeMills(), core.lastTime) / Attest.DAY_MS;
     }
 
-    /** {"state","copyNonce","n","t","relayers","blocked"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; the records of the mirror. */
+    /** state|copyNonce|n|t|relayers|blocked: state 0 Unlinked, 3 Normal; the copy's size and threshold; the records of the mirror; blocked 0|1. */
     @Getter
     public String getState() {
         int records = 0;
         for (Mirror.Rec r : mirror.recs) {
             records += r == null ? 0 : 1;
         }
-        return Json.obj().put("state", core.state).put("copyNonce", linked() ? core.copy.nonce : -1L)
-                .put("n", linked() ? core.copy.n() : 0).put("t", linked() ? core.copy.t() : 0)
-                .put("relayers", records).put("blocked", params.blocked).end();
+        return core.state + "|" + (linked() ? core.copy.nonce : -1L) + "|" + (linked() ? core.copy.n() : 0) + "|"
+                + (linked() ? core.copy.t() : 0) + "|" + records + "|" + (params.blocked ? 1 : 0);
     }
 
     /**
-     * A relayer's conditions (§5.3): {"id","okSince","failSince","acceptedDay","today","yesterday","conditionDivergences",
-     * "slot","status","nodeWallet"}; today and yesterday are the decided values of D, T, F and B as `1`, `0` or `u`; slot is
+     * A relayer's conditions (§5.3): id|okSince|failSince|acceptedDay|today|yesterday|conditionDivergences|slot|status|nodeWallet;
+     * today and yesterday are the decided values of D, T, F and B as `1`, `0` or `u`; slot is
      * the mirror slot the pending tallies show (getAttestation); status is Registry's code of the record. "" for an id
      * the mirror does not hold.
      */
@@ -281,44 +280,42 @@ public class CsUsdcAttest extends SmartContract {
             return "";
         }
         long d = today();
-        return Json.obj().put("id", id).put("okSince", attest.okSince[s]).put("failSince", attest.failSince[s])
-                .put("acceptedDay", attest.acceptedDay[s]).put("today", attest.text(s, d))
-                .put("yesterday", attest.text(s, d - 1)).put("conditionDivergences", attest.diverge[s])
-                .put("slot", s).put("status", mirror.status(id)).put("nodeWallet", Enc.encode(mirror.node(id))).end();
+        return id + "|" + attest.okSince[s] + "|" + attest.failSince[s] + "|" + attest.acceptedDay[s] + "|" + attest.text(s, d)
+                + "|" + attest.text(s, d - 1) + "|" + attest.diverge[s] + "|" + s + "|" + mirror.status(id) + "|"
+                + Enc.encode(mirror.node(id));
     }
 
     /**
-     * The pending submissions of an exact-payload key: {"kind","period","chunk","hashes":[{"hash","count","slots","state"}],
-     * "evicted"}, or "" when nothing is pending. A relayer whose slot is in no hash's slots re-sends its payload.
+     * The pending submissions of an exact-payload key, as Tallies.text (kind|period|chunk|evicted, then one hash|count|slots|state
+     * line per hash), or "" when nothing is pending. A relayer whose slot is in no hash's slots re-sends its payload.
      */
     @Getter
     public String getAttestation(String kind, long period, int chunk) {
         if (!Attest.isKind(kind)) {
             throw Err.err("mismatch", "kind");
         }
-        return attest.tallies.json(kind, period, chunk, linked() ? attesters() : 0L);
+        return attest.tallies.text(kind, period, chunk, linked() ? attesters() : 0L);
     }
 
-    /** {"wallet","trusted":1|0|-1,"trustedDays","reportDays"} over the 30 days before today (§5.9.1). */
+    /** wallet|trusted(1|0|-1)|trustedDays|reportDays over the 30 days before today (§5.9.1). */
     @Getter
     public String getTrust(String wallet) {
         byte[] k = Enc.key(wallet);
         long d = today();
-        return Json.obj().put("wallet", wallet).put("trusted", trust.trusted(k, d)).put("trustedDays", trust.trustedDays(k, d))
-                .put("reportDays", trust.reportDayCount(d)).end();
+        return wallet + "|" + trust.trusted(k, d) + "|" + trust.trustedDays(k, d) + "|" + trust.reportDayCount(d);
     }
 
-    /** {"baseDay","days":[...]}: today and the accepted report days of the 30 days before it, ascending. */
+    /** baseDay|days (`,`-joined, ascending): today and the accepted report days of the 30 days before it, ascending. */
     @Getter
     public String getReportDays() {
         long d = today();
-        return Json.obj().put("baseDay", d).raw("days", trust.days(d)).end();
+        return d + "|" + trust.days(d);
     }
 
-    /** getFlag(nodeWallet, reason) on flags.attest: {"seq","on","at"}, all 0 for a flag never set (reason 2: conditions). */
+    /** getFlag(nodeWallet, reason) on flags.attest: seq|on|at, all 0 for a flag never set (reason 2: conditions). */
     @Getter
     public String getFlag(String nodeWallet, int reason) {
-        return flags.json(Enc.key(nodeWallet), reason);
+        return flags.text(Enc.key(nodeWallet), reason);
     }
 
     /** The ConditionsDay of an ended day as day|payloadHash|payload (payload the ids sorted, `,`-joined), "" when none (or once 4 later ones exist). */
@@ -335,23 +332,23 @@ public class CsUsdcAttest extends SmartContract {
         return t == null ? "" : t;
     }
 
-    /** {"delegationMin","minDonors","maxDonorShare","blocked","pending"}: what the relayers read for the D condition; pending decisions. */
+    /** delegationMin|minDonors|maxDonorShare|blocked(0|1)|pending: what the relayers read for the D condition; pending decisions. */
     @Getter
     public String getParams() {
-        return Json.obj().put("delegationMin", BigDecimal.valueOf(params.delegationMin, 6).toPlainString())
-                .put("minDonors", params.minDonors).put("maxDonorShare", BigDecimal.valueOf(params.maxShare, 6).toPlainString())
-                .put("blocked", params.blocked).put("pending", decisions.pending.size()).end();
+        return BigDecimal.valueOf(params.delegationMin, 6).toPlainString() + "|" + params.minDonors + "|"
+                + BigDecimal.valueOf(params.maxShare, 6).toPlainString() + "|" + (params.blocked ? 1 : 0) + "|"
+                + decisions.pending.size();
     }
 
-    /** The admitted versions: [{"version","retiresAt"}] (-1 = not retiring). */
+    /** The admitted versions: one version|retiresAt line each, `\n`-joined (retiresAt -1 = not retiring). */
     @Getter
     public String getVersions() {
-        StringBuilder b = new StringBuilder("[");
+        StringBuilder b = new StringBuilder();
         for (java.util.Map.Entry<String, Long> e : params.versions.entrySet()) {
-            b.append(b.length() == 1 ? "" : ",").append(Json.obj().put("version", e.getKey())
-                    .put("retiresAt", e.getValue() == Long.MAX_VALUE ? -1L : e.getValue()).end());
+            b.append(b.length() == 0 ? "" : "\n").append(e.getKey()).append('|')
+                    .append(e.getValue() == Long.MAX_VALUE ? -1L : e.getValue());
         }
-        return b.append(']').toString();
+        return b.toString();
     }
 
     @Getter
@@ -366,12 +363,12 @@ public class CsUsdcAttest extends SmartContract {
 
     @Getter
     public String getSnapshot() {
-        return snap.json();
+        return snap.text();
     }
 
     @Getter
     public String getChannels() {
-        return Chan.json(CHANNELS, ROLES, ends);
+        return Chan.text(CHANNELS, ROLES, ends);
     }
 
     @Getter

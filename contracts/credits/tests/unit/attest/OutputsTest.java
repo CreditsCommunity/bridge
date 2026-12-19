@@ -66,7 +66,7 @@ final class OutputsTest {
     // ---- the conditions flag ------------------------------------------------------------------------
 
     static String flagJson(CsUsdcAttest.Flags f, int slot) {
-        return f.json(AttestTest.node(slot), CsUsdcAttest.Outputs.REASON);
+        return f.text(AttestTest.node(slot), CsUsdcAttest.Outputs.REASON);
     }
 
     static void testFlagOnAtThirtyDecidedFalseDaysOffWhenTheOkRunStarts() {
@@ -80,13 +80,13 @@ final class OutputsTest {
         Check.eq(0L, c.count);
         a.failDays[3] = 30;
         out.flagWork(f, c, BRIDGE, a, m, T0, budget());
-        Check.eq("{\"seq\":1,\"on\":1,\"at\":" + T0 + "}", flagJson(f, 3));
+        Check.eq("1|1|" + T0, flagJson(f, 3));
         Check.eq(1L, c.count);
         out.flagWork(f, c, BRIDGE, a, m, T0 + 1, budget());                  // level: nothing more while it holds
         Check.eq(1L, c.count);
         a.failDays[3] = 0;                                                   // an all-true day: the fail run ends
         out.flagWork(f, c, BRIDGE, a, m, T0 + 2, budget());
-        Check.eq("{\"seq\":2,\"on\":0,\"at\":" + (T0 + 2) + "}", flagJson(f, 3));
+        Check.eq("2|0|" + (T0 + 2), flagJson(f, 3));
         Check.eq(2L, c.count);
     }
 
@@ -102,7 +102,7 @@ final class OutputsTest {
         m.recs[2] = null;                                                     // evicted: no `on` flag outlives its record
         a.free(2);
         out.flagWork(f, c, BRIDGE, a, m, T0 + 1, budget());
-        Check.eq("{\"seq\":2,\"on\":0,\"at\":" + (T0 + 1) + "}", flagJson(f, 2));
+        Check.eq("2|0|" + (T0 + 1), flagJson(f, 2));
     }
 
     static void testFlagWaitsForRoomAndNeverRefuses() {
@@ -117,13 +117,13 @@ final class OutputsTest {
         a.failDays[3] = 30;
         out.flagWork(f, c, BRIDGE, a, m, T0 + 40 * DAY, budget());           // no room: the change waits, nothing throws
         Check.eq(0L, c.count);
-        Check.eq("{\"seq\":0,\"on\":0,\"at\":0}", flagJson(f, 3));
+        Check.eq("0|0|0", flagJson(f, 3));
         f.set(Keys.key(9, 0), 1, false, T0 + 40 * DAY);                       // one goes off: kept 30 days, then evictable
         out.flagWork(f, c, BRIDGE, a, m, T0 + 41 * DAY, budget());
         Check.eq(0L, c.count);
         out.flagWork(f, c, BRIDGE, a, m, T0 + 71 * DAY + 1, budget());       // room now: the waiting flag is raised
         Check.eq(1L, c.count);
-        Check.isTrue(flagJson(f, 3).contains("\"on\":1"));
+        Check.eq("1", flagJson(f, 3).split("\\|")[1]);
     }
 
     static void testFlagChangesAreChargedToTheBudget() {

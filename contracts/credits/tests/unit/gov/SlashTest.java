@@ -348,27 +348,33 @@ final class SlashTest {
         return "reimburse|" + CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(list));
     }
 
-    static void testSecondReimburseOfAKeyIsRefusedWhileOpenAndFor21DaysAfterTheFirstExecuted() {
+    static void testReimburseKeyLockedOnlyByAPassedProposalOrTheWindow() {
         CsUsdcGov.Gov g = GovTest.fresh();
         CsUsdcGov.Members m = GovTest.members(7);
         CsUsdcGov.Chan[] e = GovTest.ends();
         g.slashed(1, wallet(3), "0x" + "01".repeat(20), T0 - 91 * DAY, wallet(93), 10_000_000L, T0 - 91 * DAY);   // pooled
         String l1 = text(60) + ":1.000000";
         String l2 = text(60) + ":2.000000";
-        long id = g.propose("reserve", "pool", reim(l1), GovTest.node(0), T0);
-        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(1), T0 + 1));      // the first is open
-        long other = g.propose("reserve", text(9), reim(l2), GovTest.node(1), T0 + 1);                            // another key: free
-        g.attach(id, l1, T0);
-        GovTest.yes(g, id, 0, 5, T0, m);
-        long t = T0 + 14 * DAY;
-        Check.eq("executed", GovTest.exec(g, id, t, m, e));
-        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 1));
-        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 21 * DAY));
-        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 21 * DAY + HOUR_MS - 1));
-        g.propose("reserve", "pool", reim(l2), GovTest.node(2), t + 21 * DAY + HOUR_MS);           // the window is over: Bonds' first is applied
-        // a failed or expired first does not block: `other` was never voted and fails at the end of its vote
-        g.propose("reserve", text(9), reim(l1), GovTest.node(3), T0 + 1 + 14 * DAY + 1);
-        Check.isTrue(other >= 0);
+        String l3 = text(60) + ":3.000000";
+        long idle = g.propose("reserve", "pool", reim(l3), GovTest.node(5), T0);                                  // nobody votes: blocks nothing
+        long p1 = g.propose("reserve", "pool", reim(l1), GovTest.node(0), T0 + 1);
+        long p2 = g.propose("reserve", "pool", reim(l2), GovTest.node(1), T0 + 2);                                // allowed beside p1
+        g.attach(p1, l1, T0 + 1);
+        g.attach(p2, l2, T0 + 2);
+        long other = g.propose("reserve", text(9), reim(l2), GovTest.node(2), T0 + 2);                            // another key: free
+        GovTest.yes(g, p1, 0, 5, T0 + 1, m);
+        GovTest.yes(g, p2, 0, 5, T0 + 2, m);
+        long t = T0 + 15 * DAY;
+        Check.throwsPrefix("state", () -> GovTest.exec(g, p2, t, m, e));          // p1 has passed and waits
+        Check.eq("executed", GovTest.exec(g, p1, t, m, e));
+        Check.throwsPrefix("state", () -> GovTest.exec(g, p2, t + 1, m, e));      // the window of p1
+        Check.throwsPrefix("state", () -> g.propose("reserve", "pool", reim(l2), GovTest.node(3), t + 21 * DAY + HOUR_MS - 1));
+        // after the window a new proposal executes (p2 itself expired: its 21 days ran out)
+        long n = g.propose("reserve", "pool", reim(l2), GovTest.node(3), t + 21 * DAY + HOUR_MS);
+        g.attach(n, l2, t + 21 * DAY + HOUR_MS);
+        GovTest.yes(g, n, 0, 5, t + 21 * DAY + HOUR_MS, m);
+        Check.eq("executed", GovTest.exec(g, n, t + 35 * DAY + HOUR_MS, m, e));
+        Check.isTrue(idle >= 0 && other >= 0);
     }
 
     static void testReimburseKeysAreBounded() {

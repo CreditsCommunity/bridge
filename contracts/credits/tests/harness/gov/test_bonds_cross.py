@@ -191,8 +191,8 @@ def test_two_slashes_of_one_node_are_paid_by_their_own_keys(deploy, clock):
 
 
 def test_two_reimbursements_of_one_key_spaced_by_gov_are_both_paid(deploy, clock):
-    """Review I-1: Bonds keeps the newest pending decision of a subject (`12:pool`). Gov refuses a second reimburse for the key while
-    one is open and for 21 d + 1 h after the first executed, so the first is applied before the second arrives: both pay."""
+    """Review I-1: Bonds keeps the newest pending decision of a subject (`12:pool`). Gov refuses a second reimburse for the key (at propose and at execute) for
+    21 d + 1 h after the first executed, so the first is applied before the second arrives: both pay."""
     b, f, g = both(deploy, clock)
     t0 = clock.now
     clock.set(t0 + 90 * DAY)                                       # slash 0 is pooled: `pool` is proposable
@@ -203,7 +203,7 @@ def test_two_reimbursements_of_one_key_spaced_by_gov_are_both_paid(deploy, clock
         return "reimburse|0x" + certs.payload_hash(text).hex()
 
     p1 = g.propose(0, "reserve", "pool", listing(l1))
-    g.refused_propose(1, "reserve", "pool", listing(l2), "state")           # the first is open
+    g.propose(2, "reserve", "pool", listing(l2))                           # an unvoted one beside it blocks nothing, and fails
     g.attach(p1, l1)
     g.vote_n(p1, 5)
     clock.advance(ms=govenv.VOTING)

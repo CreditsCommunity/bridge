@@ -44,7 +44,8 @@
         static final long POOL_MS = 90L * DAY_MS;
         /**
          * Bonds keeps only the newest pending decision of a subject, and a reimburse's subject is its key (`pool` or a wallet): a second
-         * one for the key is not proposed while one is open, nor within the whole window of the first (14 d + 1 h to arrive, 7 d pending).
+         * one for the key is not proposed, and not executed, within the whole window of the first (14 d + 1 h to arrive, 7 d pending),
+         * nor executed while an earlier proposal of the key has passed and waits (open proposals that did not pass block nothing).
          */
         static final long REIMB_MS = 21L * DAY_MS + 3_600_000L;
         /** Bound of the keys remembered, counted with the open reimburse proposals (at most 32). */
@@ -483,9 +484,6 @@
             for (Prop p : props.values()) {
                 if (status(p, now) < EXECUTED) {
                     if (re && reimburse(p)) {
-                        if (p.key.equals(key)) {
-                            throw Err.err("state", "reimburse open");
-                        }
                         reOpen++;
                     }
                     open++;
@@ -647,6 +645,16 @@
             }
             if (reimburse(p) && p.list == null) {
                 throw Err.err("state", "list not attached");
+            }
+            if (reimburse(p)) {
+                Long last = reimbAt.get(p.key);                      // Bonds keeps the newest pending decision of the key: one at a time
+                boolean locked = last != null && now < last + REIMB_MS;
+                for (Prop q : props.values()) {
+                    locked |= q.id < p.id && reimburse(q) && q.key.equals(p.key) && status(q, now) == PASSED;
+                }
+                if (locked) {
+                    throw Err.err("state", "reimburse key locked");
+                }
             }
             int mask = GovParams.targets(p.kind, p.key);
             if (mask != 0) {

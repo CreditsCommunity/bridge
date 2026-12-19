@@ -389,7 +389,7 @@ The spec leaves these open; each is the smallest choice consistent with it. Task
 | Type string (EIP-712, cert domain unless noted) | Payload | Targets | Threshold | Key, order |
 |---|---|---|---|---|
 | `SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)` (vault domain) | `signer:nodeWallet:evmWallet,...` | Token, Mint, Custody, Bonds, Exchange, Attest, Tally, Gov | `T` of set `n` | `n+1`, strict |
-| `Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)` | `signer:nodeWallet:evmWallet,...\|v1,v2,...` | all nine | > half of set 0 | once |
+| `Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,bytes32 bonds,bytes32 mint,bytes32 rewards,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)` | `signer:nodeWallet:evmWallet,...\|v1,v2,...` | all nine | > half of set 0 | once |
 | `VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)` | — | Token, Mint, Bonds | `T` | newer hour; current or previous |
 | `Mint(bytes32 bridge,uint64 depositId,bytes32 to,uint256 amount,uint64 maxCsPrice,bytes32 evmTxHash)` | — | Mint (`mint` only) | `T` | window 256 |
 | `Burn(bytes32 bridge,uint64 withdrawalId,uint8 kind,bytes32 from,address to,uint256 amount,bytes32 creditsTo,address fallback)` | — | Custody | majority | strict |

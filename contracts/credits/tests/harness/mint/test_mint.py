@@ -84,16 +84,17 @@ def test_order_arithmetic_matches_certs(deploy, clock):
 
 
 def test_conversion_skipped_to_each_genesis_address(deploy, clock):
-    """N8: to one of the nine genesis addresses there is no conversion (no swap fee either); the fee is the bridge fee."""
+    """N8: to one of the ten genesis addresses there is no conversion (no swap fee either); the fee is the bridge fee."""
     m = menv.setup(deploy, clock)
-    assert len(menv.GENESIS_ADDRESSES) == 9
-    assert m.view(next_deposit=10, clock=clock) == "applied"
+    assert len(menv.GENESIS_ADDRESSES) == 10
+    assert m.view(next_deposit=20, clock=clock) == "applied"
     for did, to in enumerate(menv.GENESIS_ADDRESSES):
         assert m.mint(did, to, 100_000_000) == "applied"
         assert m.order(did) == (to, 99_950_000, 50_000, 0, 0)
         assert certs.mint_order(100_000_000, to_is_genesis=True) == (99_950_000, 50_000, 0)
-    assert m.mint(9, ALICE, 100_000_000) == "applied"
-    assert m.order(9)[1:4] == certs.mint_order(100_000_000)
+    last = len(menv.GENESIS_ADDRESSES)
+    assert m.mint(last, ALICE, 100_000_000) == "applied"
+    assert m.order(last)[1:4] == certs.mint_order(100_000_000)
 
 
 def test_blocked_ids_below_limit_no_fee_no_conversion(deploy, clock):

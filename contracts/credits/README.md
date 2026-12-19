@@ -440,7 +440,7 @@ the contract tasks to write into `manifest.json` (shared modules of Tasks 7-8 co
 | Exchange | `Err Amt Enc Recs Secp Json Merkle Cert` | `ExchangeCredit Payout Decision` |
 | Registry | `Err Amt Enc Secp Json Cert` | `Slashed RelayerFlag ConditionsDay VoteOutcome BootstrapConditions Decision`; `RelayerStatus` |
 | Attest | `Err Enc Secp Json Cert` | `RelayerStatus Decision`; `ConditionsDay RelayerFlag Participation` |
-| Tally | `Err Amt Enc Secp Json Cert` | `RelayerStatus Participation Payees Decision`; `VoteOutcome RelayerFlag Payout` |
+| Tally | `Err Amt Enc Secp Cert` | `RelayerStatus Decision`; `VoteOutcome RelayerFlag Participation` |
 | Rewards | `Err Enc Secp Json Cert` | `RelayerStatus Participation Payees Decision`; `RelayerFlag Payout` |
 | Gov | `Err Amt Enc Secp Json Cert` | `Slashed`; `Decision` |
 

@@ -285,12 +285,11 @@ final class DigestsTest {
         }
         Check.eq(64, hashes(d, H));
         Check.eq(2, d.tallies.size());
-        Check.isTrue(d.json(active).startsWith("[{\"period\":" + (H - 1) + ",\"accepted\":\"\",\"hashes\":[{\"hash\":\"0x"));
+        Check.isTrue(d.json(active).startsWith((H - 1) + "||" + "|0x"));
         Check.eq(CsUsdcTally.Digests.KEPT, d.tallies.size());
         CsUsdcTally.Digests e = new CsUsdcTally.Digests();
         e.submit(H, h(1), 0, H, active, 7);
-        Check.eq("[{\"period\":" + H + ",\"accepted\":\"\",\"hashes\":[{\"hash\":\"" + CsUsdcTally.Enc.of(h(1))
-                + "\",\"count\":1,\"slots\":[0]}],\"marked\":[]}]", e.json(active));
+        Check.eq(H + "|||" + CsUsdcTally.Enc.of(h(1)) + "/1/0", e.json(active));
         // a third period drops the oldest (time for one older than all kept)
         e.submit(H + 1, h(1), 0, H + 1, active, 7);
         e.submit(H + 2, h(1), 0, H + 2, active, 7);

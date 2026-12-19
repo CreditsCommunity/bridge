@@ -8,44 +8,47 @@ import java.math.RoundingMode;
 import java.util.Arrays;
 
 /**
- * CsUsdcTally (spec §5.9.2; plan Tasks 29-31): the community voters and the community vote, digests and reward
- * accounting. Task 29 builds the genesis, the copy, the mirror of Registry's relayer records (RelayerStatus, majority,
+ * CsUsdcTally (spec §5.9.2; plan Tasks 29-31): the community voters and the community vote and the digests; the reward
+ * accounting is CsUsdcRewards' (revision 9.9), fed by Tally's own participation (the digests, source 6). Task 29 builds the genesis, the copy, the mirror of Registry's relayer records (RelayerStatus, majority,
  * `statuses` target end: the applications and their vote window), `registerVoter`, `submitVoters` (the `voters`
  * attestation of the members, positive at T, negative at a majority), `voteApplication` and the VoteOutcome records on
- * the `voteOutcomes` source end; digests, participation and payouts follow in Tasks 30-31. No CS, no bond, no pause:
+ * the `voteOutcomes` source end; Task 30 the digests, Task 31b the digest participation and the decisions. No CS, no bond, no pause:
  * `payable` throws. Getters answer compact JSON.
  *
  * `registerVoter` and `relay` (Genesis) are open before the genesis; `voteApplication` needs Normal and is closed by a
- * block (Task 31 sets the flag). The vote runs in block time.
+ * block. The vote runs in block time.
  */
 public class CsUsdcTally extends SmartContract {
 
     static final long EVM_CHAIN_ID = 137L;
     static final String REGISTRY_KEY = "";
     static final String SET0_HASH = "";
-    /** Channel ends in table order (spec §7.11); the ends of Tasks 30-31 are there from the start (count 0 until then). */
-    static final String[] CHANNELS = {"sets", "statuses", "flags.tally", "voteOutcomes", "participation.attest",
-        "participation.mint", "payouts", "decisions.tally"};
-    static final int[] ROLES = {Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.TARGET, Chan.TARGET, Chan.SOURCE,
-        Chan.TARGET};
+    /** Channel ends in table order (spec §7.11): sets t, statuses t, flags.tally s, voteOutcomes s, participation.tally s, decisions.tally t. */
+    static final String[] CHANNELS = {"sets", "statuses", "flags.tally", "voteOutcomes", "participation.tally",
+        "decisions.tally"};
+    static final int[] ROLES = {Chan.TARGET, Chan.TARGET, Chan.SOURCE, Chan.SOURCE, Chan.SOURCE, Chan.TARGET};
     static final int SETS = 0;
     static final int STATUSES = 1;
     static final int FLAGS = 2;
     /** RelayerStatus code Active (Mirror names Applied and Inactive). */
     static final int ACTIVE = 1;
     static final int OUTCOMES = 3;
+    static final int PARTICIPATION = 4;
+    static final int DECISIONS = 5;
 
     final Core core = new Core();
     final Mirror mirror = new Mirror();
     final Voters voters = new Voters();
     final Votes votes = new Votes();
     final Digests digests = new Digests();
-    /** The relayer flags Tally raises (source 6): divergence (reason 4); Task 31 adds participation (reason 1). */
+    /** The relayer flags Tally raises (source 6): divergence (reason 4); the participation flag is Rewards' (source 10). */
     final Flags flags = new Flags(Digests.SOURCE);
-    /** The admitted versions (the genesis ones; retiresAt Long.MAX_VALUE = not retiring). */
-    final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
-    /** The block flag (Task 31 sets it): closes `voteApplication`. */
-    boolean blocked;
+    /** The admitted versions (the genesis ones), the block flag (closes `voteApplication`) and the decision replay guards. */
+    final TallyGate verdicts = new TallyGate();
+    /** Received Decision proposal ids (counting only, Decision 18) and the last 16 applied below that window (getCertDone: late). */
+    final SeqWin decisionWin = new SeqWin();
+    final long[] late = new long[16];
+    int lateAt;
     /** Received RelayerStatus seqs (counting only, Decision 18). */
     final SeqWin statusWin = new SeqWin();
     final Chan[] ends = new Chan[CHANNELS.length];
@@ -72,7 +75,7 @@ public class CsUsdcTally extends SmartContract {
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot, the
      * pending voters periods older than yesterday, the stale voters, then (in Normal) the applications: retired, passed,
-     * rejected at voteEnd, and the divergence flags. Then the gate (§5.12).
+     * rejected at voteEnd, the divergence flags, the closing of the digest participation and the hour's expected digests. Then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
@@ -83,10 +86,13 @@ public class CsUsdcTally extends SmartContract {
         voters.prune(now / Voters.DAY_MS, b);
         voters.evictStale(now, votes.held(), b);
         if (linked()) {
+            verdicts.prune(now);
             votes.settle(mirror, voters, core.copy.members(), now, b, ends[OUTCOMES], bridge());
             digests.flagWork(flags, ends[FLAGS], bridge(), mirror, now, b);
+            digests.closeEpochs(now, core.genesis.t0, core.copy.members().nodes, mirror, ends[PARTICIPATION], bridge(), b);
+            digests.expect(now, core.genesis.t0, counted(), b);
         }
-        TallyGate.check(method, linked(), blocked);
+        TallyGate.check(method, linked(), verdicts.blocked);
         return now;
     }
 
@@ -130,8 +136,7 @@ public class CsUsdcTally extends SmartContract {
         if (core.copy.members().indexOfNode(node) < 0 || me < 0) {
             throw Err.err("not relayer", "caller");
         }
-        Long retires = versions.get(version);
-        if (retires == null || now >= retires) {
+        if (!verdicts.admitted(version, now)) {
             throw Err.err("version", "not admitted");
         }
         if (payload == null || payload.isEmpty() || payload.length() > Cert.MAX_PAYLOAD) {
@@ -177,12 +182,15 @@ public class CsUsdcTally extends SmartContract {
                 && mirror.recs[me].status != Mirror.INACTIVE) {
             throw Err.err("not relayer", "caller");
         }
-        Long retires = versions.get(version);
-        if (retires == null || now >= retires) {
+        if (!verdicts.admitted(version, now)) {
             throw Err.err("version", "not admitted");
         }
         byte[] hash = Enc.bytes(digestHash, 32, "mismatch");
-        return digests.submit(period, hash, me, now / Snap.HOUR_MS, counted(), core.copy.t());
+        String r = digests.submit(period, hash, me, now / Snap.HOUR_MS, counted(), core.copy.t());
+        if (digests.fresh && mirror.recs[me].status == ACTIVE) {
+            digests.digestDone(me, now, core.genesis.t0);
+        }
+        return r;
     }
 
     /** The slots that count towards T: the Active records of the copy's members. */
@@ -218,7 +226,7 @@ public class CsUsdcTally extends SmartContract {
             core.copy.genesis(c.members, now);
             core.state = Core.ST_NORMAL;
             for (String v : core.genesis.versions) {
-                versions.put(v, Long.MAX_VALUE);
+                verdicts.versions.put(v, Long.MAX_VALUE);
             }
             return "applied";
         }
@@ -231,6 +239,10 @@ public class CsUsdcTally extends SmartContract {
             ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
             return r;
         }
+        if (c.type == Cert.C_DECISION) {
+            return decision(c, payload, Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, core.copy.members(), 0L),
+                    core.copy.members().signers.length, now);
+        }
         if (c.type != Cert.C_RELAYER_STATUS) {
             throw Err.err("state", "type");
         }
@@ -241,6 +253,7 @@ public class CsUsdcTally extends SmartContract {
             if ((r[1] >>> s & 1) != 0) {
                 voters.freeSubmitter(s);
                 digests.free(s);
+                digests.freeCounts(s);
             }
         }
         if (first) {
@@ -251,39 +264,53 @@ public class CsUsdcTally extends SmartContract {
         return r[0] == 0 ? "received" : "applied";
     }
 
+    /**
+     * A Decision (§5.9.2): admitVersion, retireVersion and block, a majority of the copy, on the `decisions.tally` target end
+     * (each proposal id once; TallyGate.receive checks the seq per (kind, key), the executedAt skew and the age of a replay, as
+     * Attest's decision does). Any other kind is `state`.
+     */
+    private String decision(Cert c, String payload, long mask, int n, long now) {
+        String r = verdicts.receive(c, payload, mask, n, now);
+        if (decisionWin.first(c.u64(0))) {
+            ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
+        } else {
+            late[lateAt++ & 15] = c.u64(0) + 1;
+        }
+        return r;
+    }
+
     // ---- getters -------------------------------------------------------------------------------
 
     private long now() {
         return Math.max(getBlockchainTimeMills(), core.lastTime);
     }
 
-    /** {"state","copyNonce","n","t","relayers","voters","blocked"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; counts. */
+    /** state|copyNonce|n|t|relayers|voters|blocked: state 0 Unlinked, 3 Normal; the copy's size and threshold; counts. */
     @Getter
     public String getState() {
         int records = 0;
         for (Mirror.Rec r : mirror.recs) {
             records += r == null ? 0 : 1;
         }
-        return Json.obj().put("state", core.state).put("copyNonce", linked() ? core.copy.nonce : -1L)
-                .put("n", linked() ? core.copy.n() : 0).put("t", linked() ? core.copy.t() : 0).put("relayers", records)
-                .put("voters", voters.count()).put("blocked", blocked).end();
+        return core.state + "|" + (linked() ? core.copy.nonce : -1L) + "|" + (linked() ? core.copy.n() : 0) + "|"
+                + (linked() ? core.copy.t() : 0) + "|" + records + "|" + voters.count() + "|" + (verdicts.blocked ? 1 : 0);
     }
 
-    /** getVoter(wallet): {"slot","wallet","registeredAt","eligible","lastPositiveDay"}, "" when not registered. */
+    /** getVoter(wallet): slot|wallet|registeredAt|eligible|lastPositiveDay, "" when not registered. */
     @Getter
     public String getVoter(String wallet) {
         return voters.json(voters.findKey(Enc.key(wallet)), true);
     }
 
-    /** getVoters(from, count): [{"slot","wallet","registeredAt","eligible"}] of the registered voters with slot >= from, by slot, at most count (<= 100). */
+    /** getVoters(from, count): lines slot|wallet|registeredAt|eligible of the registered voters with slot >= from, by slot, at most count (<= 100). */
     @Getter
     public String getVoters(int from, int count) {
         return voters.list(from, count);
     }
 
     /**
-     * getApplication(relayerId): {"id","status","voteStart","voteEnd","passedAt","decided"(0 open, 1 passed, 2 rejected),
-     * "votesYesVoters","votesNo","yesRelayers","n","yesTotal","e","needRelayers","needTotal","passes"} evaluated now (a
+     * getApplication(relayerId): id|status|voteStart|voteEnd|passedAt|decided(0 open, 1 passed, 2 rejected)|
+     * votesYesVoters|votesNo|yesRelayers|n|yesTotal|e|needRelayers|needTotal|passes(0|1) evaluated now (a
      * decided application has dropped its relayer votes); "" for an id the mirror does not hold.
      */
     @Getter
@@ -291,16 +318,29 @@ public class CsUsdcTally extends SmartContract {
         return votes.json(mirror, relayerId, voters, linked() ? core.copy.members() : null, now());
     }
 
-    /** getVoteOutcome(relayerId): {"relayerId","voteStart","passed","passedAt"} of its latest decided vote (the VoteOutcome record), "" while none. */
+    /** getVoteOutcome(relayerId): relayerId|voteStart|passed(0|1)|passedAt of its latest decided vote (the VoteOutcome record), "" while none. */
     @Getter
     public String getVoteOutcome(long relayerId) {
         return votes.outcome(mirror, relayerId);
     }
 
-    /** getDigests(): [{"period","accepted","hashes":[{"hash","count","slots"}],"marked":[slots]}] of the kept periods (2), oldest first. */
+    /** getDigests(): lines period|accepted|marked|hash/count/slots,... (slots joined by `.`) of the kept periods (2), oldest first. */
     @Getter
     public String getDigests() {
         return digests.json(linked() ? counted() : 0L);
+    }
+
+    /** getParticipation(epoch): epoch|source|payloadHash|payload of a closed epoch (payload nodeWallet:done:expected,...), "" before it closes (or once 4 later ones closed). */
+    @Getter
+    public String getParticipation(long epoch) {
+        String t = digests.closed.get(epoch);
+        return t == null ? "" : t;
+    }
+
+    /** getParams(): blocked(0|1)|version,version,...: the block flag and the admitted versions. */
+    @Getter
+    public String getParams() {
+        return (verdicts.blocked ? 1 : 0) + "|" + String.join(",", verdicts.versions.keySet());
     }
 
     /** getFlag(nodeWallet, reason) on flags.tally: seq|on|at, all 0 for a flag never set (reason 4: divergence). */
@@ -336,7 +376,8 @@ public class CsUsdcTally extends SmartContract {
 
     /**
      * By Decision 7 keys: Genesis, SignerSet (nonce) none|applied; RelayerStatus (nodeWallet:seq) applied when it is the
-     * mirror's last for the wallet, else received, late, stale or none by the `statuses` window.
+     * mirror's last for the wallet, else received, late, stale or none by the `statuses` window; Decision (proposal id)
+     * applied, late or none; Participation (epoch:6) applied once the epoch is closed with a record, else none.
      */
     @Getter
     public String getCertDone(String type, String key) {
@@ -353,6 +394,21 @@ public class CsUsdcTally extends SmartContract {
                 }
                 long seq = Long.parseLong(key.substring(c + 1));
                 return statusWin.receipt(seq, seq == mirror.seq(node), mirror.appliable(node, seq));
+            case "Decision":
+                long d = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
+                if (d >= 0 && d < decisionWin.below) {
+                    for (long x : late) {
+                        if (x == d + 1) {
+                            return "late";
+                        }
+                    }
+                    return "none";
+                }
+                return decisionWin.receipt(d, true, true);
+            case "Participation":
+                int k = key.indexOf(':');
+                return k > 0 && key.substring(k + 1).equals("6") && key.substring(0, k).matches("[0-9]{1,18}")
+                        && digests.closed.containsKey(Long.parseLong(key.substring(0, k))) ? "applied" : "none";
             default:
                 throw Err.err("state", "type");
         }
@@ -895,10 +951,10 @@ public class CsUsdcTally extends SmartContract {
             null, // type:ConditionsDay
             "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)", // type:VoteOutcome
             null, // type:BootstrapConditions
-            null, // type:Participation
+            "Participation(bytes32 bridge,uint64 epoch,uint8 source,bytes32 payloadHash)", // type:Participation
             null, // type:Payees
             null, // type:Payout
-            null, // type:Decision
+            "Decision(bytes32 bridge,uint64 proposalId,uint8 kind,uint64 seq,bytes32 keyHash,bytes32 valueHash,uint64 executedAt)", // type:Decision
             null, // type:FalseClaim
             null, // type:BondClear
             null, // type:BandDay
@@ -1737,82 +1793,6 @@ public class CsUsdcTally extends SmartContract {
     }
 
 //! module: Json
-    /** Compact JSON with keys in the order they are put (Decision 21). Not stored in state. */
-    static final class Json {
-        private final StringBuilder sb = new StringBuilder("{");
-
-        static Json obj() {
-            return new Json();
-        }
-
-        private Json key(String k) {
-            if (sb.length() > 1) {
-                sb.append(',');
-            }
-            quote(sb, k);
-            sb.append(':');
-            return this;
-        }
-
-        Json put(String k, String v) {
-            key(k);
-            if (v == null) {
-                sb.append("null");
-            } else {
-                quote(sb, v);
-            }
-            return this;
-        }
-
-        Json put(String k, long v) {
-            key(k);
-            sb.append(v);
-            return this;
-        }
-
-        Json put(String k, boolean v) {
-            key(k);
-            sb.append(v);
-            return this;
-        }
-
-        /** An amount as a string of its plain decimal form. */
-        Json put(String k, BigDecimal v) {
-            return put(k, v == null ? null : v.toPlainString());
-        }
-
-        /** An already encoded JSON value. */
-        Json raw(String k, String json) {
-            key(k);
-            sb.append(json);
-            return this;
-        }
-
-        String end() {
-            return sb.toString() + "}";
-        }
-
-        static void quote(StringBuilder out, String s) {
-            out.append('"');
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (c == '"' || c == '\\') {
-                    out.append('\\').append(c);
-                } else if (c < 0x20) {
-                    String h = Integer.toHexString(c);
-                    out.append("\\u");
-                    for (int p = h.length(); p < 4; p++) {
-                        out.append('0');
-                    }
-                    out.append(h);
-                } else {
-                    out.append(c);
-                }
-            }
-            out.append('"');
-        }
-    }
-
 //! module: Mirror
 //! requires: Cert Enc Err
     /**
@@ -2397,26 +2377,25 @@ public class CsUsdcTally extends SmartContract {
 
         // ---- getters -------------------------------------------------------------------------------
 
-        /** {"slot","wallet","registeredAt","eligible"} (getVoter adds "lastPositiveDay"), "" for a free or unknown slot. */
+        /** slot|wallet|registeredAt|eligible (getVoter adds |lastPositiveDay), "" for a free or unknown slot. */
         String json(int s, boolean full) {
             if (!used(s)) {
                 return "";
             }
-            Json j = Json.obj().put("slot", s).put("wallet", Enc.encode(key(s))).put("registeredAt", registeredAt(s))
-                    .put("eligible", eligible(s));
-            return (full ? j.put("lastPositiveDay", lastPositiveDay(s)) : j).end();
+            return s + "|" + Enc.encode(key(s)) + "|" + registeredAt(s) + "|" + eligible(s)
+                    + (full ? "|" + lastPositiveDay(s) : "");
         }
 
         /** getVoters(from, count): the registered voters with slot >= from, by slot, at most count (<= 100). */
         String list(int from, int count) {
-            StringBuilder sb = new StringBuilder("[");
+            StringBuilder sb = new StringBuilder();
             int n = 0;
             for (int s = Math.max(0, from); s < slots() && n < Math.min(count, MAX_LIST); s++) {
                 if (used(s)) {
-                    sb.append(n++ > 0 ? "," : "").append(json(s, false));
+                    sb.append(n++ > 0 ? "\n" : "").append(json(s, false));
                 }
             }
-            return sb.append(']').toString();
+            return sb.toString();
         }
 
         // ---- the voters attestation ----------------------------------------------------------------
@@ -2780,12 +2759,10 @@ public class CsUsdcTally extends SmartContract {
             Mirror.Rec r = mir.recs[s];
             App a = current(s, r) ? apps[s] : null;
             int[] t = m == null ? new int[4] : tally(r, a, vs, m, vs.memberMask(m), now);
-            return Json.obj().put("id", id).put("status", r.status).put("voteStart", r.voteStart).put("voteEnd", r.voteEnd)
-                    .put("passedAt", a == null ? 0L : a.passedAt).put("decided", a == null ? 0 : a.out)
-                    .put("votesYesVoters", a == null ? 0 : a.yesVoters).put("votesNo", a == null ? 0 : a.no)
-                    .put("yesRelayers", t[0]).put("n", t[1]).put("yesTotal", t[2]).put("e", t[3])
-                    .put("needRelayers", Math.max(1, (t[1] + 2) / 3)).put("needTotal", Math.max(1, (t[3] + 2) / 3))
-                    .put("passes", m != null && passes(t)).end();
+            return id + "|" + r.status + "|" + r.voteStart + "|" + r.voteEnd + "|" + (a == null ? 0L : a.passedAt) + "|"
+                    + (a == null ? 0 : a.out) + "|" + (a == null ? 0 : a.yesVoters) + "|" + (a == null ? 0 : a.no) + "|" + t[0] + "|"
+                    + t[1] + "|" + t[2] + "|" + t[3] + "|" + Math.max(1, (t[1] + 2) / 3) + "|" + Math.max(1, (t[3] + 2) / 3) + "|"
+                    + (m != null && passes(t) ? 1 : 0);
         }
 
         /** getVoteOutcome(id): the VoteOutcome of the latest decided application of relayer id, "" when none. */
@@ -2801,9 +2778,7 @@ public class CsUsdcTally extends SmartContract {
             if (t == null) {
                 return "";
             }
-            String[] f = t.split("\\|");
-            return Json.obj().put("relayerId", Long.parseLong(f[0])).put("voteStart", Long.parseLong(f[1]))
-                    .put("passed", f[2].equals("1")).put("passedAt", Long.parseLong(f[3])).end();
+            return t;
         }
     }
 
@@ -2929,7 +2904,7 @@ public class CsUsdcTally extends SmartContract {
     }
 
 //! module: Digests
-//! requires: Budget Chan Enc Err Flags Json Mirror Tallies
+//! requires: Budget Cert Chan Enc Err Flags Json Mirror Tallies
     /**
      * Tally's digests (spec §5.9.2, §7.6, §7.7; legacy `Digests`, plan Task 30). Every hour each relayer submits the hash of
      * the digest of the previous period (`submitDigest`); the first hash to reach T active submitters of the copy (T of now:
@@ -2941,6 +2916,14 @@ public class CsUsdcTally extends SmartContract {
      * Divergence: marks in WINDOW = 24 periods; MARKS = 3 of them raise the flag (RelayerFlag reason 4, source 6). The flag
      * is level-triggered and never part of a call's failure: flagWork runs in the lazy step, each change charged to the
      * budget before it, a raise waits while the table of flags has no room, and an `on` flag never outlives its record.
+     *
+     * The digests' own participation (spec §5.9.2, §7.7; plan Task 31b), certified for Rewards as source 6: per epoch of 7
+     * days from the genesis time t0 and per mirror slot, expected = 1 per hour for each counted slot (an Active member of
+     * the copy; added at the first call of the hour, one unit of the call's budget) and done = 1 per fresh digest of an Active
+     * member (a freed slot loses its counts: its record is gone). 2 epochs open, 4 closed kept. The epoch closes at its end +
+     * 10 minutes (one unit of b each): the payload `nodeWallet:done:expected,...` (the members in the copy's order, done at
+     * most expected), its Participation record (source 6) on `participation.tally` and `getParticipation(epoch)`; an epoch
+     * with nothing expected has no record.
      *
      * Bounded: KEPT = 2 periods, each at most 64 hashes (one per slot) with their submitter masks (40 B a hash), and per
      * slot the newest marked period and a 32-bit history of the periods before it. A checksum or a mark is an alarm for the
@@ -2957,6 +2940,8 @@ public class CsUsdcTally extends SmartContract {
         /** Per slot: the newest marked period and bit k = period (top - k) was marked. */
         final long[] top = new long[Mirror.MAX];
         final int[] hist = new int[Mirror.MAX];
+        /** Whether the last submit recorded something new (a first digest of the slot in the period): the participation's `done`. */
+        transient boolean fresh;
 
         private static int count(long[] e) {
             return (e.length - D_HASHES) / D_LEN;
@@ -3016,6 +3001,7 @@ public class CsUsdcTally extends SmartContract {
                 throw Err.err("time", "a digest is for the current or the previous hour");
             }
             long bit = Tallies.bit(slot);
+            fresh = false;
             long[] w = ExactTally.words(hash);
             long[] e = tally(period);
             long marks = 0L;
@@ -3030,6 +3016,7 @@ public class CsUsdcTally extends SmartContract {
                     }
                     e[D_MARKED] |= bit;
                     marks = bit;
+                    fresh = true;
                     ret = "divergent";
                 }
                 put(e);
@@ -3046,6 +3033,7 @@ public class CsUsdcTally extends SmartContract {
                         System.arraycopy(w, 0, e, D_HASHES + D_LEN * i, 4);
                     }
                     e[D_HASHES + D_LEN * i + 4] |= bit;
+                    fresh = true;
                 }
                 int n = Long.bitCount(maskOf(e, i) & active);
                 if (e[D_ACCEPTED] > 0) {
@@ -3164,11 +3152,11 @@ public class CsUsdcTally extends SmartContract {
         }
 
         private static String slots(long mask) {
-            StringBuilder b = new StringBuilder("[");
+            StringBuilder b = new StringBuilder();
             for (long m = mask; m != 0L; m &= m - 1) {
-                b.append(b.length() == 1 ? "" : ",").append(Long.numberOfTrailingZeros(m));
+                b.append(b.length() == 0 ? "" : ".").append(Long.numberOfTrailingZeros(m));
             }
-            return b.append(']').toString();
+            return b.toString();
         }
 
         private static String hashHex(long[] e, int i) {
@@ -3181,40 +3169,121 @@ public class CsUsdcTally extends SmartContract {
         }
 
         /**
-         * getDigests: [{"period","accepted","hashes":[{"hash","count","slots"}],"marked":[slots]}] of the kept periods, oldest
-         * first (count: counted submitters of that hash; accepted: the hash or "").
+         * getDigests: one line per kept period, oldest first, `period|accepted|marked|hash/count/slots,...` (accepted: the
+         * hash or empty; marked and slots: slot numbers joined by `.`; count: counted submitters of that hash).
          */
         String json(long counted) {
-            StringBuilder sb = new StringBuilder("[");
+            StringBuilder sb = new StringBuilder();
             for (long[] e : tallies.values()) {
-                StringBuilder hs = new StringBuilder("[");
+                sb.append(sb.length() == 0 ? "" : "\n").append(e[D_PERIOD]).append('|')
+                        .append(e[D_ACCEPTED] > 0 ? hashHex(e, (int) e[D_ACCEPTED] - 1) : "").append('|').append(slots(e[D_MARKED])).append('|');
                 for (int j = 0; j < count(e); j++) {
-                    hs.append(j == 0 ? "" : ",").append(Json.obj().put("hash", hashHex(e, j))
-                            .put("count", Long.bitCount(maskOf(e, j) & counted)).raw("slots", slots(maskOf(e, j))).end());
+                    sb.append(j == 0 ? "" : ",").append(hashHex(e, j)).append('/').append(Long.bitCount(maskOf(e, j) & counted))
+                            .append('/').append(slots(maskOf(e, j)));
                 }
-                sb.append(sb.length() == 1 ? "" : ",").append(Json.obj().put("period", e[D_PERIOD])
-                        .put("accepted", e[D_ACCEPTED] > 0 ? hashHex(e, (int) e[D_ACCEPTED] - 1) : "")
-                        .raw("hashes", hs.append(']').toString()).raw("marked", slots(e[D_MARKED])).end());
             }
-            return sb.append(']').toString();
+            return sb.toString();
         }
+
+        // ---- the digests' own participation (source 6 for Rewards; plan Task 31b) ----
+        static final int P_KEPT = 4;
+        static final long EPOCH_MS = 7L * 86_400_000L;
+        static final long HOUR_MS = 3_600_000L;
+        static final long PART_MS = 600_000L;
+        long lastHour = -1L;
+        /** The two open epochs by (epoch & 1): their number (-1 none) and the per-slot done and expected counts. */
+        final long[] ep = {-1L, -1L};
+        final long[][] done = new long[2][Mirror.MAX];
+        final long[][] exp = new long[2][Mirror.MAX];
+        /** Closed epoch -> getParticipation text `epoch|source|payloadHash|payload`. */
+        final java.util.TreeMap<Long, String> closed = new java.util.TreeMap<>();
+
+        static long epochOf(long now, long t0) {
+            return now < t0 ? 0L : (now - t0) / EPOCH_MS;
+        }
+
+        private int bucket(long e) {
+            int b = (int) (e & 1L);
+            if (ep[b] != e) {
+                ep[b] = e;
+                java.util.Arrays.fill(done[b], 0L);
+                java.util.Arrays.fill(exp[b], 0L);
+            }
+            return b;
+        }
+
+        /** The first call of an hour adds one expected digest to each counted slot of the current epoch (one unit of b). */
+        void expect(long now, long t0, long counted, Budget b) {
+            long hour = now / HOUR_MS;
+            if (hour == lastHour || !b.take()) {
+                return;
+            }
+            lastHour = hour;
+            int k = bucket(epochOf(now, t0));
+            for (long m = counted; m != 0L; m &= m - 1) {
+                exp[k][Long.numberOfTrailingZeros(m)]++;
+            }
+        }
+
+        /** A fresh digest of the Active member in slot s. */
+        void digestDone(int s, long now, long t0) {
+            done[bucket(epochOf(now, t0))][s]++;
+        }
+
+        /** Slot s is freed (its record left the mirror): its counts go. */
+        void freeCounts(int s) {
+            for (int k = 0; k < 2; k++) {
+                done[k][s] = 0L;
+                exp[k][s] = 0L;
+            }
+        }
+
+        /** Closes the open epochs ended 10 minutes ago, the older first (one unit of b each): payload, getParticipation text, record. */
+        void closeEpochs(long now, long t0, byte[][] members, Mirror mir, Chan c, byte[] bridge, Budget b) {
+            for (int n = 0; n < 2; n++) {
+                int k = ep[0] >= 0L && (ep[1] < 0L || ep[0] < ep[1]) ? 0 : 1;
+                long e = ep[k];
+                if (e < 0L || t0 + (e + 1) * EPOCH_MS + PART_MS > now || !b.take()) {
+                    return;
+                }
+                StringBuilder s = new StringBuilder();
+                long expected = 0L;
+                for (byte[] node : members) {
+                    int m = mir.slot(node);
+                    if (m >= 0 && exp[k][m] > 0L) {
+                        s.append(s.length() == 0 ? "" : ",").append(Enc.encode(node)).append(':')
+                                .append(Math.min(done[k][m], exp[k][m])).append(':').append(exp[k][m]);
+                        expected += exp[k][m];
+                    }
+                }
+                ep[k] = -1L;
+                if (expected > 0L) {
+                    String payload = s.toString();
+                    String f = e + "|" + SOURCE + "|" + Enc.of(Enc.text(payload));
+                    c.add(e + ":" + SOURCE, Cert.hashStruct(Cert.parse("Participation", f, payload, bridge)));
+                    closed.put(e, f + "|" + payload);
+                    if (closed.size() > P_KEPT) {
+                        closed.remove(closed.firstKey());
+                    }
+                }
+            }
+        }
+
     }
 
 //! module: TallyGate
-//! requires: Err
+//! requires: Cert Enc Err
     /**
      * Tally's rows of the state matrix (spec §5.12). Tally is Unlinked before the genesis, then Normal; `blocked` is a flag
-     * on Normal (set by a `block` Decision, Task 31). It has no pause. Before Normal only `registerVoter` and `relay` are
+     * on Normal (set by a `block` Decision). It has no pause. Before Normal only `registerVoter` and `relay` are
      * open (relay accepts only Genesis in the contract); in Normal every method is open (`submitVoters`, `submitDigest`) except `voteApplication`, which a
      * block closes (`blocked`). A closed column throws `state`. Getters and `payable` (always a throw) are not gated here.
      */
-    static final class TallyGate {
+    static final class TallyGate implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
         static final int M_RELAY = 0, M_REGISTER = 1, M_SUBMIT_VOTERS = 2, M_VOTE = 3, M_DIGEST = 4;
         /** Open before Normal: relay and registerVoter. */
         private static final int OPEN_UNLINKED = 1 << M_RELAY | 1 << M_REGISTER;
-
-        private TallyGate() {
-        }
 
         static void check(int method, boolean linked, boolean blocked) {
             if (!linked && (OPEN_UNLINKED >> method & 1) == 0) {
@@ -3223,6 +3292,113 @@ public class CsUsdcTally extends SmartContract {
             if (blocked && method == M_VOTE) {
                 throw Err.err("blocked", "closed");
             }
+        }
+
+        // ---- the decisions Tally holds (plan Task 31b) ----
+        /**
+         * Tally's decision handler (spec §5.9.2, §5.12; plan Task 31b): the three kinds Tally holds, `admitVersion` (2),
+         * `retireVersion` (3) (key = the version, empty value; both at once, a retired version stays valid 14 days; at most 16
+         * versions: `limit`) and `block` (9, at once, any key and value); all at a majority of the copy. The same replay guards as
+         * Attest's `decision()` and `Policy`, without the Decisions module (nothing here waits): the seq per (kind, key) subject
+         * (34 at most: 16 versions x 2 and the block, `limit` past that), an executedAt more than an hour ahead of now is `time`
+         * (unsigned compare), a version decision whose subject is absent from the seq table and whose executedAt is 14 days old
+         * or older is `done` (a subject is dropped only 14 days plus the skew after its retire, and every certificate it ever
+         * applied was executed before that), and the retired versions are dropped with their two subjects once 14 days and the
+         * skew are over. A block closes `voteApplication` and nothing else (`blocked`).
+         */
+        static final int K_ADMIT = 2;
+        static final int K_RETIRE = 3;
+        static final int K_BLOCK = 9;
+        static final int MAX_VERSIONS = 16;
+        static final int MAX_KEY = 80;
+        static final int MAX_VALUE = 1280;
+        static final long RETIRE_MS = 14L * 86_400_000L;
+        /** Block-time skew between Gov's chain and ours. */
+        static final long SKEW_MS = 3_600_000L;
+        /** Admitted version -> the time it retires (Long.MAX_VALUE: none). */
+        final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
+        boolean blocked;
+        /** "kind:key" -> the last accepted seq (at most 34 subjects: `limit`). */
+        final java.util.TreeMap<String, Long> seqs = new java.util.TreeMap<>();
+
+        boolean admitted(String v, long now) {
+            Long r = v == null ? null : versions.get(v);
+            return r != null && now < r;
+        }
+
+        /** Drops the versions retired for 14 days plus the skew, with their admit and retire subjects. */
+        void prune(long now) {
+            for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.entrySet().iterator(); it.hasNext();) {
+                java.util.Map.Entry<String, Long> e = it.next();
+                if (e.getValue() != Long.MAX_VALUE && now >= e.getValue() + SKEW_MS) {
+                    seqs.remove(K_ADMIT + ":" + e.getKey());
+                    seqs.remove(K_RETIRE + ":" + e.getKey());
+                    it.remove();
+                }
+            }
+        }
+
+        /** Receives Decision c (payload `key|value`) signed by mask of n members; answers `applied`. Changes nothing when it throws. */
+        String receive(Cert c, String payload, long mask, int n, long now) {
+            long executedAt = c.u64(5);
+            if (Long.compareUnsigned(executedAt, now + SKEW_MS) > 0) {
+                throw Err.err("time", "executedAt");
+            }
+            int kind = c.u8(1);
+            int bar = payload.indexOf('|');
+            boolean version = kind == K_ADMIT || kind == K_RETIRE;
+            if (version && bar > 0 && !seqs.containsKey(kind + ":" + payload.substring(0, bar))
+                    && Long.compareUnsigned(executedAt, now - RETIRE_MS) <= 0) {
+                throw Err.err("done", "seq");
+            }
+            if (!c.payload.equals(payload) || bar < 0) {
+                throw Cert.bad();
+            }
+            String key = payload.substring(0, bar);
+            String value = payload.substring(bar + 1);
+            if (key.length() > MAX_KEY || value.length() > MAX_VALUE || !java.util.Arrays.equals(c.b32(3), Enc.text(key))
+                    || !java.util.Arrays.equals(c.b32(4), Enc.text(value))) {
+                throw Cert.bad();
+            }
+            Cert.need(mask, Cert.majority(n));
+            String sk = kind + ":" + key;
+            long seq = c.u64(2);
+            Long last = seqs.get(sk);
+            if (last != null && Long.compareUnsigned(seq, last) <= 0) {
+                throw Err.err("done", "decision seq not newer");
+            }
+            if (!version && kind != K_BLOCK) {
+                throw Err.err("state", "decision key not held");
+            }
+            if (version) {
+                boolean ok = !key.isEmpty() && key.length() <= MAX_KEY;
+                for (int i = 0; ok && i < key.length(); i++) {
+                    ok = key.charAt(i) > 0x20 && key.charAt(i) < 0x7f;
+                }
+                if (!ok) {
+                    throw Err.err("version", "1-80 printable characters");
+                }
+                if (!value.isEmpty()) {
+                    throw Cert.bad();
+                }
+                Long r = versions.get(key);
+                if (kind == K_ADMIT ? r != null && r == Long.MAX_VALUE : r == null || r != Long.MAX_VALUE) {
+                    throw Err.err("state", "version");
+                }
+                if (kind == K_ADMIT && r == null && versions.size() >= MAX_VERSIONS) {
+                    throw Err.err("limit", "versions");
+                }
+            }
+            if (last == null && seqs.size() >= 2 * MAX_VERSIONS + 2) {
+                throw Err.err("limit", "too many subjects");
+            }
+            seqs.put(sk, seq);
+            if (kind == K_BLOCK) {
+                blocked = true;
+            } else {
+                versions.put(key, kind == K_ADMIT ? Long.MAX_VALUE : now + RETIRE_MS);
+            }
+            return "applied";
         }
     }
 }

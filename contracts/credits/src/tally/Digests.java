@@ -1,5 +1,5 @@
 //! module: Digests
-//! requires: Budget Chan Enc Err Flags Json Mirror Tallies
+//! requires: Budget Cert Chan Enc Err Flags Json Mirror Tallies
     /**
      * Tally's digests (spec §5.9.2, §7.6, §7.7; legacy `Digests`, plan Task 30). Every hour each relayer submits the hash of
      * the digest of the previous period (`submitDigest`); the first hash to reach T active submitters of the copy (T of now:
@@ -11,6 +11,14 @@
      * Divergence: marks in WINDOW = 24 periods; MARKS = 3 of them raise the flag (RelayerFlag reason 4, source 6). The flag
      * is level-triggered and never part of a call's failure: flagWork runs in the lazy step, each change charged to the
      * budget before it, a raise waits while the table of flags has no room, and an `on` flag never outlives its record.
+     *
+     * The digests' own participation (spec §5.9.2, §7.7; plan Task 31b), certified for Rewards as source 6: per epoch of 7
+     * days from the genesis time t0 and per mirror slot, expected = 1 per hour for each counted slot (an Active member of
+     * the copy; added at the first call of the hour, one unit of the call's budget) and done = 1 per fresh digest of an Active
+     * member (a freed slot loses its counts: its record is gone). 2 epochs open, 4 closed kept. The epoch closes at its end +
+     * 10 minutes (one unit of b each): the payload `nodeWallet:done:expected,...` (the members in the copy's order, done at
+     * most expected), its Participation record (source 6) on `participation.tally` and `getParticipation(epoch)`; an epoch
+     * with nothing expected has no record.
      *
      * Bounded: KEPT = 2 periods, each at most 64 hashes (one per slot) with their submitter masks (40 B a hash), and per
      * slot the newest marked period and a 32-bit history of the periods before it. A checksum or a mark is an alarm for the
@@ -27,6 +35,8 @@
         /** Per slot: the newest marked period and bit k = period (top - k) was marked. */
         final long[] top = new long[Mirror.MAX];
         final int[] hist = new int[Mirror.MAX];
+        /** Whether the last submit recorded something new (a first digest of the slot in the period): the participation's `done`. */
+        transient boolean fresh;
 
         private static int count(long[] e) {
             return (e.length - D_HASHES) / D_LEN;
@@ -86,6 +96,7 @@
                 throw Err.err("time", "a digest is for the current or the previous hour");
             }
             long bit = Tallies.bit(slot);
+            fresh = false;
             long[] w = ExactTally.words(hash);
             long[] e = tally(period);
             long marks = 0L;
@@ -100,6 +111,7 @@
                     }
                     e[D_MARKED] |= bit;
                     marks = bit;
+                    fresh = true;
                     ret = "divergent";
                 }
                 put(e);
@@ -116,6 +128,7 @@
                         System.arraycopy(w, 0, e, D_HASHES + D_LEN * i, 4);
                     }
                     e[D_HASHES + D_LEN * i + 4] |= bit;
+                    fresh = true;
                 }
                 int n = Long.bitCount(maskOf(e, i) & active);
                 if (e[D_ACCEPTED] > 0) {
@@ -234,11 +247,11 @@
         }
 
         private static String slots(long mask) {
-            StringBuilder b = new StringBuilder("[");
+            StringBuilder b = new StringBuilder();
             for (long m = mask; m != 0L; m &= m - 1) {
-                b.append(b.length() == 1 ? "" : ",").append(Long.numberOfTrailingZeros(m));
+                b.append(b.length() == 0 ? "" : ".").append(Long.numberOfTrailingZeros(m));
             }
-            return b.append(']').toString();
+            return b.toString();
         }
 
         private static String hashHex(long[] e, int i) {
@@ -251,21 +264,104 @@
         }
 
         /**
-         * getDigests: [{"period","accepted","hashes":[{"hash","count","slots"}],"marked":[slots]}] of the kept periods, oldest
-         * first (count: counted submitters of that hash; accepted: the hash or "").
+         * getDigests: one line per kept period, oldest first, `period|accepted|marked|hash/count/slots,...` (accepted: the
+         * hash or empty; marked and slots: slot numbers joined by `.`; count: counted submitters of that hash).
          */
         String json(long counted) {
-            StringBuilder sb = new StringBuilder("[");
+            StringBuilder sb = new StringBuilder();
             for (long[] e : tallies.values()) {
-                StringBuilder hs = new StringBuilder("[");
+                sb.append(sb.length() == 0 ? "" : "\n").append(e[D_PERIOD]).append('|')
+                        .append(e[D_ACCEPTED] > 0 ? hashHex(e, (int) e[D_ACCEPTED] - 1) : "").append('|').append(slots(e[D_MARKED])).append('|');
                 for (int j = 0; j < count(e); j++) {
-                    hs.append(j == 0 ? "" : ",").append(Json.obj().put("hash", hashHex(e, j))
-                            .put("count", Long.bitCount(maskOf(e, j) & counted)).raw("slots", slots(maskOf(e, j))).end());
+                    sb.append(j == 0 ? "" : ",").append(hashHex(e, j)).append('/').append(Long.bitCount(maskOf(e, j) & counted))
+                            .append('/').append(slots(maskOf(e, j)));
                 }
-                sb.append(sb.length() == 1 ? "" : ",").append(Json.obj().put("period", e[D_PERIOD])
-                        .put("accepted", e[D_ACCEPTED] > 0 ? hashHex(e, (int) e[D_ACCEPTED] - 1) : "")
-                        .raw("hashes", hs.append(']').toString()).raw("marked", slots(e[D_MARKED])).end());
             }
-            return sb.append(']').toString();
+            return sb.toString();
         }
+
+        // ---- the digests' own participation (source 6 for Rewards; plan Task 31b) ----
+        static final int P_KEPT = 4;
+        static final long EPOCH_MS = 7L * 86_400_000L;
+        static final long HOUR_MS = 3_600_000L;
+        static final long PART_MS = 600_000L;
+        long lastHour = -1L;
+        /** The two open epochs by (epoch & 1): their number (-1 none) and the per-slot done and expected counts. */
+        final long[] ep = {-1L, -1L};
+        final long[][] done = new long[2][Mirror.MAX];
+        final long[][] exp = new long[2][Mirror.MAX];
+        /** Closed epoch -> getParticipation text `epoch|source|payloadHash|payload`. */
+        final java.util.TreeMap<Long, String> closed = new java.util.TreeMap<>();
+
+        static long epochOf(long now, long t0) {
+            return now < t0 ? 0L : (now - t0) / EPOCH_MS;
+        }
+
+        private int bucket(long e) {
+            int b = (int) (e & 1L);
+            if (ep[b] != e) {
+                ep[b] = e;
+                java.util.Arrays.fill(done[b], 0L);
+                java.util.Arrays.fill(exp[b], 0L);
+            }
+            return b;
+        }
+
+        /** The first call of an hour adds one expected digest to each counted slot of the current epoch (one unit of b). */
+        void expect(long now, long t0, long counted, Budget b) {
+            long hour = now / HOUR_MS;
+            if (hour == lastHour || !b.take()) {
+                return;
+            }
+            lastHour = hour;
+            int k = bucket(epochOf(now, t0));
+            for (long m = counted; m != 0L; m &= m - 1) {
+                exp[k][Long.numberOfTrailingZeros(m)]++;
+            }
+        }
+
+        /** A fresh digest of the Active member in slot s. */
+        void digestDone(int s, long now, long t0) {
+            done[bucket(epochOf(now, t0))][s]++;
+        }
+
+        /** Slot s is freed (its record left the mirror): its counts go. */
+        void freeCounts(int s) {
+            for (int k = 0; k < 2; k++) {
+                done[k][s] = 0L;
+                exp[k][s] = 0L;
+            }
+        }
+
+        /** Closes the open epochs ended 10 minutes ago, the older first (one unit of b each): payload, getParticipation text, record. */
+        void closeEpochs(long now, long t0, byte[][] members, Mirror mir, Chan c, byte[] bridge, Budget b) {
+            for (int n = 0; n < 2; n++) {
+                int k = ep[0] >= 0L && (ep[1] < 0L || ep[0] < ep[1]) ? 0 : 1;
+                long e = ep[k];
+                if (e < 0L || t0 + (e + 1) * EPOCH_MS + PART_MS > now || !b.take()) {
+                    return;
+                }
+                StringBuilder s = new StringBuilder();
+                long expected = 0L;
+                for (byte[] node : members) {
+                    int m = mir.slot(node);
+                    if (m >= 0 && exp[k][m] > 0L) {
+                        s.append(s.length() == 0 ? "" : ",").append(Enc.encode(node)).append(':')
+                                .append(Math.min(done[k][m], exp[k][m])).append(':').append(exp[k][m]);
+                        expected += exp[k][m];
+                    }
+                }
+                ep[k] = -1L;
+                if (expected > 0L) {
+                    String payload = s.toString();
+                    String f = e + "|" + SOURCE + "|" + Enc.of(Enc.text(payload));
+                    c.add(e + ":" + SOURCE, Cert.hashStruct(Cert.parse("Participation", f, payload, bridge)));
+                    closed.put(e, f + "|" + payload);
+                    if (closed.size() > P_KEPT) {
+                        closed.remove(closed.firstKey());
+                    }
+                }
+            }
+        }
+
     }

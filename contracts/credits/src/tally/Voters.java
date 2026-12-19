@@ -236,26 +236,25 @@
 
         // ---- getters -------------------------------------------------------------------------------
 
-        /** {"slot","wallet","registeredAt","eligible"} (getVoter adds "lastPositiveDay"), "" for a free or unknown slot. */
+        /** slot|wallet|registeredAt|eligible (getVoter adds |lastPositiveDay), "" for a free or unknown slot. */
         String json(int s, boolean full) {
             if (!used(s)) {
                 return "";
             }
-            Json j = Json.obj().put("slot", s).put("wallet", Enc.encode(key(s))).put("registeredAt", registeredAt(s))
-                    .put("eligible", eligible(s));
-            return (full ? j.put("lastPositiveDay", lastPositiveDay(s)) : j).end();
+            return s + "|" + Enc.encode(key(s)) + "|" + registeredAt(s) + "|" + eligible(s)
+                    + (full ? "|" + lastPositiveDay(s) : "");
         }
 
         /** getVoters(from, count): the registered voters with slot >= from, by slot, at most count (<= 100). */
         String list(int from, int count) {
-            StringBuilder sb = new StringBuilder("[");
+            StringBuilder sb = new StringBuilder();
             int n = 0;
             for (int s = Math.max(0, from); s < slots() && n < Math.min(count, MAX_LIST); s++) {
                 if (used(s)) {
-                    sb.append(n++ > 0 ? "," : "").append(json(s, false));
+                    sb.append(n++ > 0 ? "\n" : "").append(json(s, false));
                 }
             }
-            return sb.append(']').toString();
+            return sb.toString();
         }
 
         // ---- the voters attestation ----------------------------------------------------------------
@@ -619,12 +618,10 @@
             Mirror.Rec r = mir.recs[s];
             App a = current(s, r) ? apps[s] : null;
             int[] t = m == null ? new int[4] : tally(r, a, vs, m, vs.memberMask(m), now);
-            return Json.obj().put("id", id).put("status", r.status).put("voteStart", r.voteStart).put("voteEnd", r.voteEnd)
-                    .put("passedAt", a == null ? 0L : a.passedAt).put("decided", a == null ? 0 : a.out)
-                    .put("votesYesVoters", a == null ? 0 : a.yesVoters).put("votesNo", a == null ? 0 : a.no)
-                    .put("yesRelayers", t[0]).put("n", t[1]).put("yesTotal", t[2]).put("e", t[3])
-                    .put("needRelayers", Math.max(1, (t[1] + 2) / 3)).put("needTotal", Math.max(1, (t[3] + 2) / 3))
-                    .put("passes", m != null && passes(t)).end();
+            return id + "|" + r.status + "|" + r.voteStart + "|" + r.voteEnd + "|" + (a == null ? 0L : a.passedAt) + "|"
+                    + (a == null ? 0 : a.out) + "|" + (a == null ? 0 : a.yesVoters) + "|" + (a == null ? 0 : a.no) + "|" + t[0] + "|"
+                    + t[1] + "|" + t[2] + "|" + t[3] + "|" + Math.max(1, (t[1] + 2) / 3) + "|" + Math.max(1, (t[3] + 2) / 3) + "|"
+                    + (m != null && passes(t) ? 1 : 0);
         }
 
         /** getVoteOutcome(id): the VoteOutcome of the latest decided application of relayer id, "" when none. */
@@ -640,8 +637,6 @@
             if (t == null) {
                 return "";
             }
-            String[] f = t.split("\\|");
-            return Json.obj().put("relayerId", Long.parseLong(f[0])).put("voteStart", Long.parseLong(f[1]))
-                    .put("passed", f[2].equals("1")).put("passedAt", Long.parseLong(f[3])).end();
+            return t;
         }
     }

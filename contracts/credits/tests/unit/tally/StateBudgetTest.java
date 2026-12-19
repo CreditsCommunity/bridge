@@ -28,9 +28,24 @@ final class StateBudgetTest {
         g.versions = new String[16];
         for (int i = 0; i < 16; i++) {
             g.versions[i] = String.format("%02d", i) + "v".repeat(78);
-            x.versions.put(g.versions[i], MAX);
+            x.verdicts.versions.put(g.versions[i], MAX);
         }
         g.hash = Keys.key(1, 10);
+        for (int i = 0; i < 2 * CsUsdcTally.TallyGate.MAX_VERSIONS + 2; i++) {          // every decision subject: 16 x (admit, retire) and the block
+            x.verdicts.seqs.put((i % 3 + 2) + ":" + "k".repeat(CsUsdcTally.TallyGate.MAX_KEY - 8) + i, MAX - i);
+        }
+        x.verdicts.blocked = true;
+        x.decisionWin.below = MAX / 2;
+        java.util.Arrays.fill(x.decisionWin.mask, -1L);
+        java.util.Arrays.fill(x.late, MAX);
+        for (int k = 0; k < 2; k++) {                                                    // the digests' participation: 2 open epochs, 4 closed
+            x.digests.ep[k] = MAX - k;
+            java.util.Arrays.fill(x.digests.done[k], MAX);
+            java.util.Arrays.fill(x.digests.exp[k], MAX);
+        }
+        for (int e = 0; e < CsUsdcTally.Digests.P_KEPT; e++) {
+            x.digests.closed.put((long) MAX - e, (MAX - e) + "|6|" + Keys.key(8, e) + "|" + ("n".repeat(44) + ":" + MAX + ":" + MAX + ",").repeat(64));
+        }
         x.core.genesis = g;
         x.core.copy = new CsUsdcTally.Copy();
         x.core.copy.genesis(VotersTest.members(64), T0);
@@ -132,8 +147,10 @@ final class StateBudgetTest {
         Check.eq(64, CsUsdcTally.Votes.KEPT);
         Check.eq(64, CsUsdcTally.Votes.MAX_RELAYER_VOTES);
         Check.eq(64, x.votes.hist.size());
-        Check.eq(16, x.versions.size());
-        Check.eq(8, x.ends.length);
+        Check.eq(16, x.verdicts.versions.size());
+        Check.eq(34, x.verdicts.seqs.size());
+        Check.eq(CsUsdcTally.Digests.P_KEPT, x.digests.closed.size());
+        Check.eq(6, x.ends.length);
         Check.eq(2, CsUsdcTally.Digests.KEPT);
         Check.eq(2, x.digests.tallies.size());
         Check.eq(64, x.digests.top.length);
@@ -144,15 +161,15 @@ final class StateBudgetTest {
         BudgetSupport.part("voters (1,024 records)", x.voters.recs);
         BudgetSupport.part("voters attestation (2 days x 1,024 cells, chunk masks)", new Object[] {x.voters.tallies, x.voters.chunkMasks});
         BudgetSupport.part("applications (64 x 1,024 voter bits, 64 relayer votes) and the outcome history", x.votes);
-        BudgetSupport.part("core (genesis, copy of 64), versions", new Object[] {x.core, x.versions});
-        BudgetSupport.part("digests (2 periods x 64 hashes, marks) and flags (128)", new Object[] {x.digests, x.flags});
-        BudgetSupport.part("channel ends (8), status window and snapshots", new Object[] {x.ends, x.statusWin, x.snap});
+        BudgetSupport.part("core (genesis, copy of 64), versions", new Object[] {x.core, x.verdicts, x.decisionWin, x.late});
+        BudgetSupport.part("digests (2 periods x 64 hashes, marks, participation counts and 4 closed epochs) and flags (128)", new Object[] {x.digests, x.flags});
+        BudgetSupport.part("channel ends (6), status window and snapshots", new Object[] {x.ends, x.statusWin, x.snap});
         int size = BudgetSupport.serializedSize(x);
         BudgetSupport.assertBudget("CsUsdcTally", size, 400_000);
     }
 
-    /** The contract's Cert.TYPES carries what it receives and emits: Tasks 29-30 receive RelayerStatus and emit VoteOutcome and RelayerFlag. */
+    /** The contract's Cert.TYPES carries what it receives and emits: Tally receives RelayerStatus and Decision and emits VoteOutcome, RelayerFlag and Participation. */
     static void testTypesCoverReceivedAndEmitted() {
-        TypesCheck.covers(CsUsdcTally.Cert.TYPES, new String[] {"RelayerStatus"}, new String[] {"VoteOutcome", "RelayerFlag"});
+        TypesCheck.covers(CsUsdcTally.Cert.TYPES, new String[] {"RelayerStatus", "Decision"}, new String[] {"VoteOutcome", "RelayerFlag", "Participation"});
     }
 }

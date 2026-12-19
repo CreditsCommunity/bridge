@@ -29,14 +29,12 @@ def test_genesis_wrong_set0_hash_once_and_before_it(deploy, clock):
              cm.S(s.resign(cert, [0]).sigs), prefix="signature")
     st = s.cert("RelayerStatus", [1, 1, cm.key("n"), 1, cm.key("c"), 0, 0])
     c2.fails(who, "relay", cm.S(st.type), cm.S(st.fields), cm.S(st.payload), cm.S(st.sigs), prefix="state")
-    assert json.loads(c2.get("getState")) == {"state": 0, "copyNonce": -1, "n": 0, "t": 0, "relayers": 0, "voters": 0,
-                                              "blocked": False}
+    assert c2.get("getState") == "0|-1|0|0|0|0|0"
     assert c2.get("getApplication", cm.L(1)) == "" and c2.get("getVoteOutcome", cm.L(1)) == ""
-    assert c2.get("getVoters", cm.I(0), cm.I(10)) == "[]" and c2.get("getVoter", cm.S(cm.b58(who))) == ""
+    assert c2.get("getVoters", cm.I(0), cm.I(10)) == "" and c2.get("getVoter", cm.S(cm.b58(who))) == ""
     assert c2.relay(who, cert) == "applied"
     c2.fails(who, "relay", *args, prefix="done")
-    assert json.loads(c2.get("getState")) == {"state": 3, "copyNonce": 0, "n": 3, "t": 2, "relayers": 0, "voters": 0,
-                                              "blocked": False}
+    assert c2.get("getState") == "3|0|3|2|0|0|0"
     assert c2.get("getCertDone", cm.S("Genesis"), cm.S("0")) == "applied" and c2.get("getGenesis") != ""
     r = c2.call(who, "payable", cm.D("1"), cm.v_bytes(b"x"))
     assert not r["ok"] and "state: payable" in r["error"]

@@ -87,8 +87,7 @@ final class VotersTest {
         Check.eq(0, vs.eligible(s));
         Check.eq(1, vs.register(voter(2), T0, none()));
         Check.eq(2, vs.count());
-        Check.isTrue(vs.json(s, true).contains("\"eligible\":0"));
-        Check.isTrue(vs.json(s, true).contains("\"lastPositiveDay\":" + TODAY));
+        Check.isTrue(vs.json(s, true).endsWith("|0|" + TODAY));
         Check.eq("", vs.json(5, true));
     }
 
@@ -454,7 +453,7 @@ final class VotersTest {
         CsUsdcTally.Votes.App a = v.votes.apps[v.slot];
         Check.eq(1, a.out);
         Check.isTrue(a.voted == null && a.rv.length == 0, "votes dropped once decided");
-        Check.eq("{\"relayerId\":900,\"voteStart\":" + (T0 + 1) + ",\"passed\":true,\"passedAt\":" + (T0 + 4) + "}",
+        Check.eq("900|" + (T0 + 1) + "|1|" + (T0 + 4),
                 v.votes.outcome(v.mir, 900));
         // once: nothing again, and no more votes
         v.votes.settle(v.mir, v.vs, v.m, T0 + 6, budget(), end, BRIDGE);
@@ -476,7 +475,7 @@ final class VotersTest {
         Check.eq(1, b.used);
         Check.eq(1L, end.count);
         Check.eq(2, v.votes.apps[v.slot].out);
-        Check.eq("{\"relayerId\":900,\"voteStart\":" + (T0 + 1) + ",\"passed\":false,\"passedAt\":0}",
+        Check.eq("900|" + (T0 + 1) + "|0|0",
                 v.votes.outcome(v.mir, 900));
         Check.throwsPrefix("state", () -> v.vote(voter(0), true, T0 + 2 + VOTE_MS));
         // an application nobody voted on is rejected too
@@ -537,7 +536,7 @@ final class VotersTest {
         Check.eq(1, b.used);
         Check.isTrue(v.votes.apps[v.slot] == null);
         Check.eq(1, v.votes.hist.size());
-        Check.eq("{\"relayerId\":900,\"voteStart\":" + (T0 + 1) + ",\"passed\":false,\"passedAt\":0}",
+        Check.eq("900|" + (T0 + 1) + "|0|0",
                 v.votes.outcome(v.mir, 900));
         Check.eq("", v.votes.outcome(v.mir, 555));
         long start = T0 + 3 * VOTE_MS;
@@ -546,7 +545,7 @@ final class VotersTest {
         v.votes.vote(v.mir, v.slot, v.vs, v.m, voter(0), true, start + 1);                // the same voter votes on the new application
         Check.eq(1, v.votes.apps[v.slot].yesVoters);
         Check.eq(901L, v.votes.apps[v.slot].id);
-        Check.eq("{\"relayerId\":900,\"voteStart\":" + (T0 + 1) + ",\"passed\":false,\"passedAt\":0}",
+        Check.eq("900|" + (T0 + 1) + "|0|0",
                 v.votes.outcome(v.mir, 900));                                            // the old outcome stays in the history
         // the history keeps the last 64
         CsUsdcTally.Votes h = new CsUsdcTally.Votes();
@@ -564,12 +563,10 @@ final class VotersTest {
         Vote v = new Vote();
         v.vote(node(0), true, T0 + 2);
         v.vote(voter(0), false, T0 + 2);
-        Check.eq("{\"id\":900,\"status\":0,\"voteStart\":" + (T0 + 1) + ",\"voteEnd\":" + (T0 + 1 + VOTE_MS)
-                + ",\"passedAt\":0,\"decided\":0,\"votesYesVoters\":0,\"votesNo\":1,\"yesRelayers\":1,\"n\":14,"
-                + "\"yesTotal\":1,\"e\":20,\"needRelayers\":5,\"needTotal\":7,\"passes\":false}",
+        Check.eq("900|0|" + (T0 + 1) + "|" + (T0 + 1 + VOTE_MS) + "|0|0|0|1|1|14|1|20|5|7|0",
                 v.votes.json(v.mir, 900, v.vs, v.m, T0 + 3));
         Check.eq("", v.votes.json(v.mir, 12345, v.vs, v.m, T0 + 3));
-        Check.isTrue(v.votes.json(v.mir, 100, v.vs, null, T0 + 3).contains("\"passes\":false"));
+        Check.isTrue(v.votes.json(v.mir, 100, v.vs, null, T0 + 3).endsWith("|0"));
     }
 
     // ---- the gate (§5.12) -------------------------------------------------------------------------

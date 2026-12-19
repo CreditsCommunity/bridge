@@ -269,18 +269,20 @@ def test_vote_outcomes_channel_source_acc(deploy, clock):
     y.c.ok(cm.key("y-anyone-2"), "registerVoter")
     assert y.c.channels()["voteOutcomes:source"] == _end([rec])
     ch = y.c.channels()
-    assert ch["flags.tally:source"][0] == ch["payouts:source"][0] == ch["participation.attest:target"][0] == 0
+    assert ch["flags.tally:source"][0] == ch["participation.tally:source"][0] == ch["decisions.tally:target"][0] == 0
     assert ch["statuses:target"][0] == 3 + 1 and ch["sets:target"][0] == 0
 
 
 def test_types_cover_received_and_emitted(deploy, clock):
-    """Tally relays Genesis, SignerSet and RelayerStatus; the VoteOutcome it emits is carried to be hashed but is not
+    """Tally relays Genesis, SignerSet, RelayerStatus and Decision; the VoteOutcome it emits is carried to be hashed but is not
     accepted by `relay`; every other type of the catalogue is `state`."""
     y = setup(deploy, clock, n=3)
     vals = {"VoteOutcome": [1, 1, True, 1], "ConditionsDay": [1, certs.payload_hash("")], "Mint": [1, cm.key("x"), 1, 1, cm.key("y")],
             "Burn": [1, 1, cm.key("x"), "0x" + "11" * 20, 1, cm.key("z"), "0x" + "22" * 20]}
     for t, v in vals.items():
         y.refused_cert(y.signer.cert(t, v), "state")
-    d = y.signer.cert("Decision", [1, 9, 1, certs.payload_hash(""), certs.payload_hash(""), clock.now], "|")
-    y.refused_cert(d, "state")
+    p = "0:0"
+    y.refused_cert(y.signer.cert("Participation", [0, 5, certs.payload_hash(p)], p), "state")           # Rewards', not Tally's
+    y.refused_cert(y.signer.cert("Payees", [0, y.node(0), certs.payload_hash("")], ""), "state")
+    assert y.decide(1, tallyenv.K_BLOCK) == "applied"                                                    # a Decision is accepted
     assert y.relay_status(500, 100, y.node(0), tallyenv.ACTIVE) == "applied"             # RelayerStatus is accepted

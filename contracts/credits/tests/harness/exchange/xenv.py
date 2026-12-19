@@ -24,7 +24,7 @@ def members(keys):
 
 
 def genesis_values(set_hash, price=PRICE):
-    addrs = [cm.key(f"x-{n}") for n in ("token", "custody", "exchange", "attest", "tally", "gov", "bonds", "mint")]
+    addrs = [cm.key(f"x-{n}") for n in ("token", "custody", "exchange", "attest", "tally", "gov", "bonds", "mint", "rewards")]
     return addrs + [VAULT, set_hash, 20_000_000_000, 4_000_000_000, price, T0, certs.payload_hash(VERSIONS)]
 
 

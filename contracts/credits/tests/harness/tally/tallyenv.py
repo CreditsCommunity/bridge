@@ -27,6 +27,7 @@ VERSION = tenv.VERSIONS
 DAY = 86_400_000
 HOUR = 3_600_000
 VOTE_MS = 14 * DAY
+K_ADMIT, K_RETIRE, K_BLOCK = 2, 3, 9
 APPLIED, ACTIVE, INACTIVE, EXITING, EXITED, SLASHED, REJECTED, CANCELLED = range(8)
 CHUNK = 64
 
@@ -134,6 +135,15 @@ class Y:
     def refused_vote(self, who, rid, prefix, yes=True):
         return self.c.fails(who, "voteApplication", cm.L(rid), cm.B(yes), prefix=prefix)
 
+    # ---- decisions and the digests' participation ----
+    def decision(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
+        executed_at = self.clock.now if executed_at is None else executed_at
+        return self.signer.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value), executed_at],
+                                f"{key}|{value}", signers=self.maj() if signers is None else signers)
+
+    def decide(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
+        return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
+
     # ---- digests ----
     @property
     def hour(self):
@@ -146,7 +156,17 @@ class Y:
         return self.c.fails(who or self.node(i), "submitDigest", cm.L(period), cm.S(h), cm.S(version), prefix=prefix)
 
     def digests(self):
-        return self.c.getj("getDigests")
+        """getDigests as the dicts of the old JSON: [{"period","accepted","hashes":[{"hash","count","slots"}],"marked"}]."""
+        out = []
+        for line in self.c.get("getDigests").split("\n") if self.c.get("getDigests") else []:
+            p, acc, marked, hs = line.split("|")
+            slots = lambda t: [int(x) for x in t.split(".")] if t else []
+            hashes = []
+            for h in hs.split(",") if hs else []:
+                hh, cnt, sl = h.split("/")
+                hashes.append({"hash": hh, "count": int(cnt), "slots": slots(sl)})
+            out.append({"period": int(p), "accepted": acc, "hashes": hashes, "marked": slots(marked)})
+        return out
 
     def flag(self, i, reason=4):
         seq, on, at = (int(x) for x in self.c.get("getFlag", cm.S(cm.b58(self.node(i))), cm.I(reason)).split("|"))
@@ -156,24 +176,50 @@ class Y:
         """Any successful call: the lazy step of the contract runs at its start (flags, snapshot)."""
         self.c.ok(cm.key(f"{label}-{self.clock.now}"), "registerVoter")
 
-    # ---- getters ----
+    # ---- getters (compact text, parsed here into the shapes the tests use) ----
     def state(self):
-        return self.c.getj("getState")
+        f = self.c.get("getState").split("|")
+        k = ("state", "copyNonce", "n", "t", "relayers", "voters", "blocked")
+        d = {n: int(v) for n, v in zip(k, f)}
+        d["blocked"] = bool(d["blocked"])
+        return d
+
+    @staticmethod
+    def _voter(line):
+        f = line.split("|")
+        d = {"slot": int(f[0]), "wallet": f[1], "registeredAt": int(f[2]), "eligible": int(f[3])}
+        if len(f) > 4:
+            d["lastPositiveDay"] = int(f[4])
+        return d
 
     def voter(self, key):
         t = self.c.get("getVoter", cm.S(cm.b58(key)))
-        return json.loads(t) if t else {}
+        return self._voter(t) if t else {}
 
     def voters(self, frm=0, count=100):
-        return self.c.getj("getVoters", cm.I(frm), cm.I(count))
+        t = self.c.get("getVoters", cm.I(frm), cm.I(count))
+        return [self._voter(x) for x in t.split("\n")] if t else []
 
     def application(self, rid):
         t = self.c.get("getApplication", cm.L(rid))
-        return json.loads(t) if t else {}
+        if not t:
+            return {}
+        k = ("id", "status", "voteStart", "voteEnd", "passedAt", "decided", "votesYesVoters", "votesNo", "yesRelayers", "n",
+             "yesTotal", "e", "needRelayers", "needTotal", "passes")
+        d = {n: int(v) for n, v in zip(k, t.split("|"))}
+        d["passes"] = bool(d["passes"])
+        return d
 
     def outcome(self, rid):
         t = self.c.get("getVoteOutcome", cm.L(rid))
-        return json.loads(t) if t else {}
+        if not t:
+            return {}
+        f = t.split("|")
+        return {"relayerId": int(f[0]), "voteStart": int(f[1]), "passed": f[2] == "1", "passedAt": int(f[3])}
+
+    def params(self):
+        b, v = self.c.get("getParams").split("|")
+        return {"blocked": b == "1", "versions": v.split(",") if v else []}
 
     def outcome_cert(self, o):
         """The VoteOutcome certificate (struct hash) of a getVoteOutcome answer."""

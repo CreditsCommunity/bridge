@@ -19,7 +19,7 @@ decisions, the bound, all due: four `reimburse` lists of 16 and 12 `bondRelease`
 
 Timed: `relay SignerSet` (nonce 3) with 43 and 64 signatures; `relay FalseClaim` with 33 and 64 (a member slashed,
 the oldest settled slash record evicted); `relay BondClear` with 43 and 64; `relay VaultView`, `relay RelayerStatus`,
-`relay Decision` (a reserve list, the 257th subject `limit`, a known subject); `withdrawBond` (a former member after
+`relay Decision` (a reserve list, the 257th subject (evicting an idle one), a known subject); `withdrawBond` (a former member after
 BondClear; the inert bond freeing its keys and wallet record); `payReserve` (a reimbursement spending the slashes
 oldest first); `slashUnbound`; `releaseExcessBond`; `appeal`; `bindBond` (full key table: `limit`); `bindUpdate`;
 `lockBond`; `leaveBond`; `payable bond`; `withdrawBondDeposit` (also at "lazy16": its lazy run applies the 16
@@ -314,8 +314,10 @@ def calls(env):
              args(s.cert("RelayerStatus", [5000, 0, f[0].node, benv.RS_ACTIVE, f[0].ret, 0, 0])), Answer("applied")),
         Call("relay Decision reserve prover, 64 signatures (limit: 4 lists)", RELAYER, "relay",
              args(b.decision(9, benv.K_RESERVE, un[3].b58, "prover")), Refused("limit: payouts")),
-        Call("relay Decision, the 257th subject", RELAYER, "relay", args(b.decision(400, benv.K_BLOCK, "k999", "")),
-             Refused("limit: too many subjects"), state="decisions"),
+        # the table is full; the five subjects of the earlier phases are idle for 14 d + 1 h, so the new one evicts the longest idle
+        # (the scan of the 256, the worst case of the room() step; with none idle it would be `limit: too many subjects`)
+        Call("relay Decision, the 257th subject (evicting an idle one)", RELAYER, "relay",
+             args(b.decision(400, benv.K_BLOCK, "k999", "")), Answer("applied"), state="decisions"),
         Call("relay Decision, a known subject at 256", RELAYER, "relay",
              args(b.decision(401, benv.K_BLOCK, "k7", "", seq=2)), Answer("applied"), state="decisions"),
         Call("withdrawBond, a former member after BondClear", x.node, "withdrawBond", (), Answer(0), state="cleared"),

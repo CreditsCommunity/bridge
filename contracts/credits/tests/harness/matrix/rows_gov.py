@@ -1,5 +1,5 @@
-"""Gov's rows of the certificate matrix (plan Task 32): Genesis (more than half of set 0, SET0_HASH) and SignerSet (T of the
-copy, the vault's rule). Gov receives no other certificate: a Decision relayed to it is refused `state` (test_gov.py). Three
+"""Gov's rows of the certificate matrix (plan Task 32): Genesis (more than half of set 0, SET0_HASH), SignerSet (T of the
+copy, the vault's rule) and, since Task 33, Slashed (a majority of the copy, once per slashId). Gov receives no other certificate: a Decision relayed to it is refused `state` (test_gov.py). Three
 founders: T and every majority are 2. Targets: "Gov" is the contract after its genesis; "Gov(unlinked)" a fresh one, for the
 Genesis row.
 """
@@ -39,7 +39,7 @@ class Env:
 
     def state(self, c):
         return c.get("getState") + "#" + c.get("getSignerSet", cm.L(-1)) + "#" + c.get("getGenesis") + "#" + \
-            c.get("getChannels") + "#" + c.get("getBandParams")
+            c.get("getChannels") + "#" + c.get("getBandParams") + "#" + c.get("getSlash", cm.L(1)) + "#" + c.get("getApproved")
 
 
 def make_env(deploy, clock):
@@ -50,10 +50,21 @@ def next_set(env):
     return env.signer.signer_set(1, govenv.members(certs.make_keys(3, "g-member-next")))
 
 
+def slashed(env):
+    return govenv.slashed_cert(_G(env), 1, cm.key("w-matrix-slashed-node"))
+
+
+class _G:
+    """What slashed_cert needs of a Gov env: the signer, the first member's signer address and the clock."""
+    def __init__(self, env):
+        self.signer, self.members, self.clock = env.signer, env.members, env.clock
+
+
 CHECKS = {"threshold_edge", "replay", "replay_same_block", "noncanonical", "before_genesis"}
 
 ROWS = [
     Row("Genesis", "Gov(unlinked)", lambda env: govenv.genesis_cert(env.signer, env.members, env.set_hash),
         {"threshold_edge", "replay", "replay_same_block", "noncanonical"}),
     Row("SignerSet", "Gov", next_set, CHECKS),
+    Row("Slashed", "Gov", slashed, CHECKS),
 ]

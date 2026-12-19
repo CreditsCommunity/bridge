@@ -34,6 +34,8 @@ public class CsUsdcGov extends SmartContract {
     final Gov gov = new Gov();
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
+    /** The slashIds of the Slashed received (counted once; the window of the superseding end). */
+    final SeqWin slashWin = new SeqWin();
 
     public CsUsdcGov() {
         super();
@@ -65,6 +67,7 @@ public class CsUsdcGov extends SmartContract {
         }
         if (linked()) {
             gov.prune(now);
+            gov.lazy(now, b);
         }
         GovGate.check(method, linked());
         return now;
@@ -146,12 +149,31 @@ public class CsUsdcGov extends SmartContract {
         if (!linked()) {
             throw Err.err("state", "genesis");
         }
+        if (c.type == Cert.C_SLASHED) {
+            return slashed(c, sigs, now);
+        }
         if (c.type != Cert.C_SIGNER_SET) {
             throw Err.err("state", "type");
         }
         String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c, payload, sigs, now);
         ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
         return r;
+    }
+
+    /**
+     * Slashed (a majority of the copy, from Bonds, once per slashId: `done`): the slash record of the per-slash reserve rules, at
+     * most 64 (the oldest pooled one goes; none pooled `limit`), and one record on the `slashes` target end.
+     */
+    private String slashed(Cert c, String sigs, long now) {
+        Members m = core.copy.members();
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
+        long id = c.u64(0);
+        if (!slashWin.first(id)) {
+            throw Err.err("done", "slash");
+        }
+        gov.slashed(id, c.b32(1), c.addr(2), c.u64(3), c.b32(4), c.u64(5), now);
+        ends[SLASHES].add(Cert.key(c), Cert.hashStruct(c));
+        return "applied";
     }
 
     // ---- getters -------------------------------------------------------------------------------
@@ -188,6 +210,23 @@ public class CsUsdcGov extends SmartContract {
         return gov.decisionJson(proposalId);
     }
 
+    /** getSlash(slashId): {"slashId","nodeWallet","signer","slashedAt","prover","reserveCs","arrivedAt","pooled"} of a Slashed Gov holds, "" otherwise. */
+    @Getter
+    public String getSlash(long slashId) {
+        return gov.slashJson(slashId, now());
+    }
+
+    /**
+     * getApproved(): [{"proposalId","kind","seq","cap","dailyCap","target","gasFee","gasPoolTarget","maxRefundPerTx",
+     * "maxRefundGasPrice","maxRefundPerHour","minDeposit","executedAt"}] the executed vault actions (cap, gasParams, minDeposit, block,
+     * migration) ordered by executedAt then id; `seq` the action's number among the executed ones of its kind (the relayers map it to
+     * the vault nonce of that kind); unused keys "".
+     */
+    @Getter
+    public String getApproved() {
+        return gov.approvedJson();
+    }
+
     /** {"bandDown","bandUp","bandMinTrade","bandIdleDays","price"}, each {"value","executedAt"}: the executed band parameters and price for the relayers' BandDay (executedAt 0: the initial value). */
     @Getter
     public String getBandParams() {
@@ -219,7 +258,7 @@ public class CsUsdcGov extends SmartContract {
         return now();
     }
 
-    /** By Decision 7 keys: Genesis, SignerSet (nonce) none|applied. Gov receives no other certificate. */
+    /** By Decision 7 keys: Genesis, SignerSet (nonce), Slashed (slashId) none|applied. Gov receives no other certificate. */
     @Getter
     public String getCertDone(String type, String key) {
         switch (type) {
@@ -227,6 +266,8 @@ public class CsUsdcGov extends SmartContract {
                 return core.genesis != null ? "applied" : "none";
             case "SignerSet":
                 return linked() && key.matches("[0-9]{1,18}") && Long.parseLong(key) <= core.copy.nonce ? "applied" : "none";
+            case "Slashed":
+                return key.matches("[0-9]{1,18}") && slashWin.receipt(Long.parseLong(key), true, true).equals("none") ? "none" : "applied";
             default:
                 throw Err.err("state", "type");
         }

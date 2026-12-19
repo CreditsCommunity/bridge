@@ -66,6 +66,21 @@ final class StateBudgetTest {
             x.gov.props.put(p.id, p);
         }
         x.gov.nextId = MAX;
+        for (int i = 0; i < CsUsdcGov.Gov.MAX_SLASHES; i++) {
+            CsUsdcGov.Gov.Slash sl = new CsUsdcGov.Gov.Slash();
+            sl.id = MAX - i;
+            sl.node = Keys.key(5, i);
+            sl.prover = Keys.key(6, i);
+            sl.signer = String.format("0x%040x", i + 1);
+            sl.slashedAt = MAX;
+            sl.cs = MAX;
+            sl.arrivedAt = MAX;
+            sl.returned = true;
+            sl.proverPaid = true;
+            sl.autoMade = true;
+            x.gov.slashes.put(sl.id, sl);
+            x.slashWin.first(sl.id);
+        }
         for (int i = 0; i < CsUsdcGov.Gov.MAX_SUBJECTS; i++) {
             String k = (i % 14 + 1) + ":" + "k".repeat(CsUsdcGov.GovParams.MAX_KEY - 8) + i;
             x.gov.seqs.put(k, MAX - i);
@@ -100,6 +115,8 @@ final class StateBudgetTest {
         Check.eq(256, x.gov.seqAt.size());
         Check.eq(15, x.gov.vseq.length);
         Check.eq(4, CsUsdcGov.Gov.MAX_LISTS);
+        Check.eq(64, CsUsdcGov.Gov.MAX_SLASHES);
+        Check.eq(64, x.gov.slashes.size());
         Check.eq(10, x.ends.length);
         Check.eq(64, x.core.copy.n());
         for (CsUsdcGov.Gov.Prop p : x.gov.props.values()) {
@@ -107,6 +124,7 @@ final class StateBudgetTest {
         }
         BudgetSupport.part("records (48: 32 open with 64 votes each, 4 reserve lists, 64-id void values)", x.gov.props);
         BudgetSupport.part("subjects (256), versions (16), vault seqs, band parameters", new Object[] {x.gov.seqs, x.gov.seqAt, x.gov.versions, x.gov.vseq, x.gov.band, x.gov.bandAt});
+        BudgetSupport.part("slash records (64) and the slashId window", new Object[] {x.gov.slashes, x.slashWin});
         BudgetSupport.part("core (genesis, copy of 64)", x.core);
         BudgetSupport.part("channel ends (10) and snapshots", new Object[] {x.ends, x.snap});
         int size = BudgetSupport.serializedSize(x);

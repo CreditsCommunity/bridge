@@ -153,7 +153,7 @@ def test_reimburse_list_attached_by_hash(deploy, clock):
     keyed = sorted((cm.key(f"g-payee-{i}"), a) for i, a in enumerate(("1.500000", "0.001000")))
     listing = ",".join(f"{cm.b58(k)}:{a}" for k, a in keyed)
     h = "0x" + certs.payload_hash(listing).hex()
-    pid = g.propose(0, "reserve", "pool", "reimburse|" + h)
+    pid = g.propose(0, "reserve", cm.b58(cm.key("g-payee-owner")), "reimburse|" + h)
     g.c.fails(g.node(1), "vote", cm.L(pid), cm.B(True), prefix="state")
     g.c.fails(g.relayer, "attachReserveList", cm.L(pid), cm.S(listing + ",x"), prefix="mismatch")
     g.attach(pid, listing)

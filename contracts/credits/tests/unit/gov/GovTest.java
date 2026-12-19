@@ -321,6 +321,7 @@ final class GovTest {
         CsUsdcGov.Gov g = fresh();
         CsUsdcGov.Members m = members(7);
         CsUsdcGov.Chan[] e = ends();
+        g.slashed(1, node(9), "0x" + "01".repeat(20), T0, node(8), 1_000_000L, T0 - 91 * DAY);        // pooled: `pool` is proposable
         String list = Keys.wallet(6, 1) + ":1.500000," + Keys.wallet(6, 2) + ":0.001000";
         String list2 = Keys.wallet(6, 2) + ":0.001000";
         String hash = CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(list));
@@ -519,6 +520,6 @@ final class GovTest {
     }
 
     static void testTypesCoverReceivedAndEmitted() {
-        TypesCheck.covers(CsUsdcGov.Cert.TYPES, new String[] {}, new String[] {"Decision"});
+        TypesCheck.covers(CsUsdcGov.Cert.TYPES, new String[] {"Slashed"}, new String[] {"Decision"});
     }
 }

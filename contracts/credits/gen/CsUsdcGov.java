@@ -35,6 +35,8 @@ public class CsUsdcGov extends SmartContract {
     final Gov gov = new Gov();
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
+    /** The slashIds of the Slashed received (counted once; the window of the superseding end). */
+    final SeqWin slashWin = new SeqWin();
 
     public CsUsdcGov() {
         super();
@@ -66,6 +68,7 @@ public class CsUsdcGov extends SmartContract {
         }
         if (linked()) {
             gov.prune(now);
+            gov.lazy(now, b);
         }
         GovGate.check(method, linked());
         return now;
@@ -147,12 +150,31 @@ public class CsUsdcGov extends SmartContract {
         if (!linked()) {
             throw Err.err("state", "genesis");
         }
+        if (c.type == Cert.C_SLASHED) {
+            return slashed(c, sigs, now);
+        }
         if (c.type != Cert.C_SIGNER_SET) {
             throw Err.err("state", "type");
         }
         String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c, payload, sigs, now);
         ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
         return r;
+    }
+
+    /**
+     * Slashed (a majority of the copy, from Bonds, once per slashId: `done`): the slash record of the per-slash reserve rules, at
+     * most 64 (the oldest pooled one goes; none pooled `limit`), and one record on the `slashes` target end.
+     */
+    private String slashed(Cert c, String sigs, long now) {
+        Members m = core.copy.members();
+        Cert.need(Cert.signers(Cert.digest(EVM_CHAIN_ID, c), sigs, m, 0L), Cert.majority(m.signers.length));
+        long id = c.u64(0);
+        if (!slashWin.first(id)) {
+            throw Err.err("done", "slash");
+        }
+        gov.slashed(id, c.b32(1), c.addr(2), c.u64(3), c.b32(4), c.u64(5), now);
+        ends[SLASHES].add(Cert.key(c), Cert.hashStruct(c));
+        return "applied";
     }
 
     // ---- getters -------------------------------------------------------------------------------
@@ -189,6 +211,23 @@ public class CsUsdcGov extends SmartContract {
         return gov.decisionJson(proposalId);
     }
 
+    /** getSlash(slashId): {"slashId","nodeWallet","signer","slashedAt","prover","reserveCs","arrivedAt","pooled"} of a Slashed Gov holds, "" otherwise. */
+    @Getter
+    public String getSlash(long slashId) {
+        return gov.slashJson(slashId, now());
+    }
+
+    /**
+     * getApproved(): [{"proposalId","kind","seq","cap","dailyCap","target","gasFee","gasPoolTarget","maxRefundPerTx",
+     * "maxRefundGasPrice","maxRefundPerHour","minDeposit","executedAt"}] the executed vault actions (cap, gasParams, minDeposit, block,
+     * migration) ordered by executedAt then id; `seq` the action's number among the executed ones of its kind (the relayers map it to
+     * the vault nonce of that kind); unused keys "".
+     */
+    @Getter
+    public String getApproved() {
+        return gov.approvedJson();
+    }
+
     /** {"bandDown","bandUp","bandMinTrade","bandIdleDays","price"}, each {"value","executedAt"}: the executed band parameters and price for the relayers' BandDay (executedAt 0: the initial value). */
     @Getter
     public String getBandParams() {
@@ -220,7 +259,7 @@ public class CsUsdcGov extends SmartContract {
         return now();
     }
 
-    /** By Decision 7 keys: Genesis, SignerSet (nonce) none|applied. Gov receives no other certificate. */
+    /** By Decision 7 keys: Genesis, SignerSet (nonce), Slashed (slashId) none|applied. Gov receives no other certificate. */
     @Getter
     public String getCertDone(String type, String key) {
         switch (type) {
@@ -228,6 +267,8 @@ public class CsUsdcGov extends SmartContract {
                 return core.genesis != null ? "applied" : "none";
             case "SignerSet":
                 return linked() && key.matches("[0-9]{1,18}") && Long.parseLong(key) <= core.copy.nonce ? "applied" : "none";
+            case "Slashed":
+                return key.matches("[0-9]{1,18}") && slashWin.receipt(Long.parseLong(key), true, true).equals("none") ? "none" : "applied";
             default:
                 throw Err.err("state", "type");
         }
@@ -767,7 +808,7 @@ public class CsUsdcGov extends SmartContract {
             null, // type:Burn
             null, // type:ExchangeCredit
             null, // type:ExchangeDebits
-            null, // type:Slashed
+            "Slashed(bytes32 bridge,uint64 slashId,bytes32 nodeWallet,address signer,uint64 slashedAt,bytes32 prover,uint256 reserveCs)", // type:Slashed
             null, // type:RelayerFlag
             null, // type:RelayerStatus
             null, // type:ConditionsDay
@@ -784,6 +825,7 @@ public class CsUsdcGov extends SmartContract {
         };
         static final int C_SIGNER_SET = 0;
         static final int C_GENESIS = 1;
+        static final int C_SLASHED = 7;
         static final int C_RELAYER_FLAG = 8;
         static final int C_RELAYER_STATUS = 9;
         static final int C_VOTE_OUTCOME = 11;
@@ -1444,6 +1486,64 @@ public class CsUsdcGov extends SmartContract {
     }
 
     /**
+     * The received-seq dedup window of a superseding target (plan Decision 18, spec §7.11: statuses,
+     * flags.<source>, and the proposal ids of decisions.<target>): a window of 256 seqs [below, below +
+     * 256) with one bit per received seq; a seq past the top slides the window up to it. It governs
+     * COUNTING only: first() feeds Chan.add and never the decision to apply, which stays with the
+     * subject's own seq (statusSeq, the flag seq per (nodeWallet, reason), the (kind, key) seq), so a
+     * status still newest for its wallet is applied however far behind it lies.
+     */
+    static final class SeqWin implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int WINDOW = 256;
+        long below;
+        final long[] mask = new long[4];
+
+        /** True once per seq inside the window (a first receipt: count it); false below it or on a repeat. */
+        boolean first(long seq) {
+            if (seq < below) {
+                return false;
+            }
+            if (seq - below >= WINDOW) {
+                long d = seq - WINDOW + 1 - below;
+                below += d;
+                int words = d >= WINDOW ? 4 : (int) (d >>> 6);
+                int bits = (int) (d & 63);
+                for (int j = 0; j < 4; j++) {
+                    int k = j + words;
+                    long lo = k < 4 ? mask[k] : 0;
+                    long hi = k + 1 < 4 ? mask[k + 1] : 0;
+                    mask[j] = bits == 0 ? lo : lo >>> bits | hi << (64 - bits);
+                }
+            }
+            long o = seq - below;
+            long bit = 1L << o;
+            if ((mask[(int) (o >>> 6)] & bit) != 0) {
+                return false;
+            }
+            mask[(int) (o >>> 6)] |= bit;
+            return true;
+        }
+
+        /**
+         * getCertDone of a key that is not pending (spec §7.11): inside the window, `applied` or `received`
+         * (counted, not applied) when received, else `none`; below it, `late` when applied (applied, may
+         * not have been counted: below the window the receipt is forgotten, so a record counted while
+         * inside answers `late` too once the window has passed it), `none` when still appliable (re-sent)
+         * and `stale` otherwise (never re-sent). appliedNow and appliable are the target's own answer by
+         * the subject's seq.
+         */
+        String receipt(long seq, boolean appliedNow, boolean appliable) {
+            if (seq < below) {
+                return appliedNow ? "late" : appliable ? "none" : "stale";
+            }
+            long o = seq - below;
+            boolean got = o < WINDOW && (mask[(int) (o >>> 6)] >>> o & 1) != 0;
+            return got ? appliedNow ? "applied" : "received" : "none";
+        }
+    }
+
+    /**
      * The hourly snapshot (spec §7.6, M7): at the first call of each hour the contract's digest values,
      * then count and acc per channel end in table order, kept as text for the latest two hours (relayers
      * digest the previous period while the current one has begun). A line is period|values|count|acc...
@@ -1643,7 +1743,7 @@ public class CsUsdcGov extends SmartContract {
     }
 
 //! module: Gov
-//! requires: Cert Chan Copy Enc Err GovParams Recs
+//! requires: Budget Cert Chan Copy Enc Err GovParams Recs
     /**
      * Governance (spec §5.9.3, revision 8 §8.7; plan Task 32). Members of Gov's copy propose (at most 32 open relayer
      * proposals, 3 per creator, the last 4 for risk-lowering kinds, `block` and `conflict`; 48 records) and vote (yes or no,
@@ -1676,6 +1776,12 @@ public class CsUsdcGov extends SmartContract {
         static final int MAX_LISTS = 4;
         static final int MAX_SUBJECTS = 256;
         static final int MAX_VERSIONS = 16;
+        static final int MAX_SLASHES = 64;
+        /** At most this many automatic pay-prover proposals open at once (they use the general slots, never the reserved four). */
+        static final int MAX_AUTO = 8;
+        static final long AUTO_MS = 30L * DAY_MS;
+        static final long POOL_RETURNED_MS = 30L * DAY_MS;
+        static final long POOL_MS = 90L * DAY_MS;
         static final int OPEN = 0, PASSED = 1, EXECUTED = 2, FAILED = 3, EXPIRED = 4;
 
         /** One proposal. */
@@ -1714,7 +1820,26 @@ public class CsUsdcGov extends SmartContract {
             }
         }
 
+        /** One Slashed of Bonds Gov received: what the per-slash reserve rules need (spec §5.9.3). */
+        static final class Slash implements java.io.Serializable {
+            private static final long serialVersionUID = 1L;
+            long id;
+            byte[] node;
+            byte[] prover;
+            String signer;
+            long slashedAt;
+            /** The reserve the slash created, 10^-6 CS. */
+            long cs;
+            long arrivedAt;
+            /** An executed `return` took all of it; an executed `prover` took the prover's share. */
+            boolean returned;
+            boolean proverPaid;
+            /** The automatic pay-prover proposal was made (or is not due: returned, pooled, a self-proof, one open). */
+            boolean autoMade;
+        }
+
         final java.util.TreeMap<Long, Prop> props = new java.util.TreeMap<>();
+        final java.util.TreeMap<Long, Slash> slashes = new java.util.TreeMap<>();
         long nextId;
         boolean blocked;
         boolean migrated;
@@ -1841,8 +1966,170 @@ public class CsUsdcGov extends SmartContract {
             } else if (kind == GovParams.K_CAP) {
                 int bar = value.indexOf('|');
                 return GovParams.micro(value.substring(0, bar)) <= cap && GovParams.micro(value.substring(bar + 1)) <= daily;
+            } else if (kind == GovParams.K_RESERVE) {
+                reserveRules(key, value, now);
             }
             return false;
+        }
+
+        /**
+         * The per-slash rules of a `reserve` proposal (spec §5.9.3): `uphold` and `cancel` by slashId need no record (Bonds checks
+         * the slash); `reimburse` of `pool` only when a slash of Gov's is pooled; `return` and `prover` for a node wallet are
+         * refused (`state`) when Gov holds slashes of it and every one is pooled (a node Gov holds none of: a withheld Slashed,
+         * an early return, is allowed). Checked again at execution.
+         */
+        private void reserveRules(String key, String value, long now) {
+            if (value.equals("uphold") || value.equals("cancel")) {
+                return;
+            }
+            if (key.equals("pool")) {
+                for (Slash s : slashes.values()) {
+                    if (pooled(s, now)) {
+                        return;
+                    }
+                }
+                throw Err.err("state", "nothing pooled");
+            }
+            if (value.startsWith("reimburse|")) {
+                return;
+            }
+            byte[] node = Enc.key(key);
+            boolean held = false;
+            for (Slash s : slashes.values()) {
+                if (Arrays.equals(s.node, node)) {
+                    if (!pooled(s, now)) {
+                        return;
+                    }
+                    held = true;
+                }
+            }
+            if (held) {
+                throw Err.err("state", "pooled");
+            }
+        }
+
+        // ---- slashes -------------------------------------------------------------------------------
+
+        /**
+         * Pooled (compaction): 30 days after arrival once an executed `return` took all of it, else 90 days after arrival (Gov does
+         * not see the appeal, so max(arrival, appealAt) is the arrival here). From then `return` and `prover` are refused and what
+         * is left is spent only by a `reimburse` of `pool`.
+         */
+        boolean pooled(Slash s, long now) {
+            return now >= s.arrivedAt + POOL_MS || s.returned && now >= s.arrivedAt + POOL_RETURNED_MS;
+        }
+
+        /** A Slashed of Bonds (the caller counted its slashId once): its record; at 64 the oldest pooled one goes, none pooled `limit`. */
+        void slashed(long id, byte[] node, String signer, long slashedAt, byte[] prover, long cs, long now) {
+            if (slashes.containsKey(id)) {
+                throw Err.err("done", "slash");
+            }
+            if (slashes.size() >= MAX_SLASHES) {
+                Slash old = null;
+                for (Slash s : slashes.values()) {
+                    if (pooled(s, now) && (old == null || s.arrivedAt < old.arrivedAt)) {
+                        old = s;
+                    }
+                }
+                if (old == null) {
+                    throw Err.err("limit", "slashes");
+                }
+                slashes.remove(old.id);
+            }
+            Slash s = new Slash();
+            s.id = id;
+            s.node = node;
+            s.signer = signer;
+            s.slashedAt = slashedAt;
+            s.prover = prover;
+            s.cs = cs;
+            s.arrivedAt = now;
+            slashes.put(id, s);
+        }
+
+        /**
+         * The lazy step of the slashes (one update each, charged to b): the automatic `reserve`/`prover` proposal of a slash 30
+         * days after it arrived (creator nobody; at most 8 open, only in the general slots), unless it is pooled, returned, a
+         * self-proof (no share) or a prover proposal of the node is open. Returns how many it made.
+         */
+        int lazy(long now, Budget b) {
+            int made = 0;
+            int auto = 0;
+            int open = 0;
+            for (Prop p : props.values()) {
+                if (status(p, now) < EXECUTED) {
+                    open++;
+                    auto += Arrays.equals(p.creator, new byte[32]) ? 1 : 0;
+                }
+            }
+            for (Slash s : slashes.values()) {
+                if (s.autoMade || now < s.arrivedAt + AUTO_MS) {
+                    continue;
+                }
+                String key = Enc.encode(s.node);
+                boolean dup = false;
+                for (Prop p : props.values()) {
+                    dup |= p.kind == GovParams.K_RESERVE && p.value.equals("prover") && p.key.equals(key) && status(p, now) < EXECUTED;
+                }
+                if (dup || s.returned || pooled(s, now) || Arrays.equals(s.prover, s.node)) {
+                    s.autoMade = true;
+                } else if (auto < MAX_AUTO && open < MAX_OPEN - RESERVED && (props.size() < MAX_RECORDS || victim(now) != null)
+                        && b.take()) {
+                    create(GovParams.K_RESERVE, key, "prover", new byte[32], now, false);
+                    s.autoMade = true;
+                    auto++;
+                    open++;
+                    made++;
+                }
+            }
+            return made;
+        }
+
+        /** getSlash: the Slashed fields, when it arrived and whether it is pooled now; "" for a slash Gov does not hold. */
+        String slashJson(long id, long now) {
+            Slash s = slashes.get(id);
+            if (s == null) {
+                return "";
+            }
+            return Json.obj().put("slashId", s.id).put("nodeWallet", Enc.encode(s.node)).put("signer", s.signer)
+                    .put("slashedAt", s.slashedAt).put("prover", Enc.encode(s.prover))
+                    .put("reserveCs", java.math.BigDecimal.valueOf(s.cs, 6).toPlainString()).put("arrivedAt", s.arrivedAt)
+                    .put("pooled", pooled(s, now)).end();
+        }
+
+        /**
+         * getApproved: the executed vault actions (cap, gasParams, minDeposit while their record is kept, the latest of each kind
+         * never evicted; block and migration while they hold) by executedAt then id, each with its per-kind `seq`.
+         */
+        String approvedJson() {
+            java.util.ArrayList<Prop> list = new java.util.ArrayList<>();
+            for (Prop p : props.values()) {
+                if (p.executedAt > 0L && GovParams.vaultKind(p.kind)) {
+                    list.add(p);
+                }
+            }
+            list.sort((a, c) -> a.executedAt != c.executedAt ? Long.compare(a.executedAt, c.executedAt) : Long.compare(a.id, c.id));
+            StringBuilder out = new StringBuilder("[");
+            for (Prop p : list) {
+                String[] g = p.kind == GovParams.K_GAS ? p.value.split("\\|") : new String[5];
+                String[] c = p.kind == GovParams.K_CAP ? p.value.split("\\|") : new String[2];
+                out.append(out.length() == 1 ? "" : ",").append(Json.obj().put("proposalId", p.id).put("kind", GovParams.KINDS[p.kind])
+                        .put("seq", p.vseq).put("cap", c[0] == null ? "" : dec(c[0])).put("dailyCap", c[1] == null ? "" : dec(c[1]))
+                        .put("target", p.kind == GovParams.K_MIGRATION ? p.value : "").put("gasFee", text(g[0]))
+                        .put("gasPoolTarget", text(g[1])).put("maxRefundPerTx", text(g[2])).put("maxRefundGasPrice", text(g[3]))
+                        .put("maxRefundPerHour", text(g[4]))
+                        .put("minDeposit", p.kind == GovParams.K_MIN_DEPOSIT ? Long.toString(GovParams.micro(p.value)) : "")
+                        .put("executedAt", p.executedAt).end());
+            }
+            return out.append(']').toString();
+        }
+
+        private static String text(String s) {
+            return s == null ? "" : s;
+        }
+
+        private static String dec(String v) {
+            return java.math.BigDecimal.valueOf(GovParams.micro(v), 6).toPlainString();
         }
 
         // ---- propose, attach, vote --------------------------------------------------------------
@@ -1880,7 +2167,7 @@ public class CsUsdcGov extends SmartContract {
             for (Prop p : props.values()) {
                 if (status(p, now) < EXECUTED) {
                     open++;
-                    mine += java.util.Arrays.equals(p.creator, node) ? 1 : 0;
+                    mine += Arrays.equals(p.creator, node) ? 1 : 0;
                 }
             }
             if (mine >= PER_CREATOR) {
@@ -1890,6 +2177,11 @@ public class CsUsdcGov extends SmartContract {
                     || kind == GovParams.K_CONFLICT)) {
                 throw Err.err("limit", "open proposals");
             }
+            return create(kind, key, value, node, now, lower);
+        }
+
+        /** Adds the proposal, evicting a closed record when the 48 are used (`limit` when none can go). */
+        private long create(int kind, String key, String value, byte[] node, long now, boolean lower) {
             if (props.size() >= MAX_RECORDS) {
                 Long v = victim(now);
                 if (v == null) {
@@ -1921,7 +2213,7 @@ public class CsUsdcGov extends SmartContract {
                 throw Err.err("state", "no list to attach");
             }
             GovParams.list(payload);
-            if (!java.util.Arrays.equals(Enc.bytes(p.value.substring(10), 32, "mismatch"), Enc.text(payload))) {
+            if (!Arrays.equals(Enc.bytes(p.value.substring(10), 32, "mismatch"), Enc.text(payload))) {
                 throw Err.err("mismatch", "list hash");
             }
             int lists = 0;
@@ -2071,6 +2363,17 @@ public class CsUsdcGov extends SmartContract {
                     if (i >= 0 && i < 4) {
                         band[i] = GovParams.band(i + GovParams.BAND0, p.value);
                         bandAt[i] = now;
+                    }
+                    break;
+                case GovParams.K_RESERVE:
+                    if (p.value.equals("return") || p.value.equals("prover")) {
+                        byte[] node = Enc.key(p.key);
+                        for (Slash s : slashes.values()) {
+                            if (Arrays.equals(s.node, node) && !pooled(s, now)) {
+                                s.returned |= p.value.equals("return");
+                                s.proverPaid |= p.value.equals("prover");
+                            }
+                        }
                     }
                     break;
                 default:

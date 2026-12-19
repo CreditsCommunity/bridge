@@ -105,3 +105,24 @@ def setup(deploy, clock, n=7):
     signer = certs.TestSigner(keys, chain_id=137, bridge=REG, vault=VAULT)
     assert c.relay(cm.key("g-relayer"), genesis_cert(signer, ms, h)) == "applied"
     return G(c, signer, ms, consts, clock)
+
+
+def slashed_cert(g, slash_id, node, prover=None, cs=10_000_000, signer=None, at=None, signers=None):
+    """A Slashed of Bonds (majority of the copy): slashId, node wallet, signer address, slashedAt, prover, reserveCs (10^-6 CS)."""
+    at = g.clock.now if at is None else at
+    signer = g.members[0].signer if signer is None else signer
+    prover = cm.key(f"g-prover-{slash_id}") if prover is None else prover
+    return g.signer.cert("Slashed", [slash_id, node, signer, at, prover, cs], signers=signers)
+
+
+def slashed(g, slash_id, node, **kw):
+    return g.c.relay(g.relayer, slashed_cert(g, slash_id, node, **kw))
+
+
+def slash_json(g, slash_id):
+    t = g.c.get("getSlash", cm.L(slash_id))
+    return json.loads(t) if t else {}
+
+
+def approved(g):
+    return json.loads(g.c.get("getApproved"))

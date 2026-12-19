@@ -417,3 +417,24 @@ def test_participation_and_payouts_channel_acc(deploy, clock):
     assert y.c.channels()["payouts:source"] == (parts, "0x" + acc.hex())
     y.refused_close(0, "done")
     assert y.c.channels()["payouts:source"][0] == parts
+
+
+def test_early_close_waits_for_payees(deploy, clock):
+    """All three sources in: the early close needs every eligible member's Payees; with one missing it is `time` until the
+    epoch end + 2 days, then it closes (the missing member's share goes to its csReturn); with all in it closes at the end."""
+    y = setup(deploy, clock)
+    y.epoch_end(0)
+    y.full()
+    for i in range(13):
+        assert y.payees(0, i, [(cm.key(f"w-pay-{i}"), 5)]) == "applied"
+    y.refused_close(0, "time")
+    clock.advance(days=2, seconds=-1)
+    y.refused_close(0, "time")
+    clock.advance(seconds=1)
+    assert y.close(0, early=True) == "done"
+    z = setup(deploy, clock)
+    z.epoch_end(0)
+    z.full()
+    for i in range(14):
+        assert z.payees(0, i, [(cm.key(f"w-pay-{i}"), 5)]) == "applied"
+    assert z.close(0, early=True) == "done"

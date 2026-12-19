@@ -254,9 +254,37 @@ final class AccountingTest {
         Check.isTrue(a.close(0, endOfEpoch0 + 2 * DAY, T0, mir, m, budget(), out, BRIDGE, OWNER));
         Check.eq(1L, a.closed.contains(0L) ? 1L : 0L);
         Check.throwsPrefix("done", () -> a.close(0, endOfEpoch0 + 2 * DAY, T0, mir, m, budget(), out, BRIDGE, OWNER));
-        // the three sources arrived: at once
+    }
+
+    /** All three sources in but one eligible member's Payees missing: no early close; at the epoch end + WAIT_MS it closes (that member's share goes to its csReturn); with every Payees in, the early close works. */
+    static void testEarlyCloseWaitsForEligiblePayees() {
+        CsUsdcRewards.Members m = members(14);
+        CsUsdcRewards.Mirror mir = mirror(14, T0);
+        long end = T0 + EPOCH;
+        CsUsdcRewards.Accounting a = full(14);
+        for (int i = 0; i < 13; i++) {                                   // member 13 has not sent its Payees
+            a.payees(payees(0, i, wallet(7, i) + ":5"), 1, m);
+        }
+        Check.throwsPrefix("time", () -> a.close(0, end, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
+        Check.throwsPrefix("time", () -> a.close(0, end + 2 * DAY - 1, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
+        CsUsdcRewards.Chan out = new CsUsdcRewards.Chan("payouts");
+        Check.isTrue(a.close(0, end + 2 * DAY, T0, mir, m, budget(), out, BRIDGE, OWNER));
+        Check.eq(14, a.eligibleCount);
+        // all Payees in: at once, at the epoch end
         CsUsdcRewards.Accounting b = full(14);
-        Check.isTrue(b.close(0, endOfEpoch0, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
+        for (int i = 0; i < 14; i++) {
+            b.payees(payees(0, i, wallet(7, i) + ":5"), 1, m);
+        }
+        Check.isTrue(b.close(0, end, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
+        // a member that is not eligible (below 80 %) is not waited for
+        CsUsdcRewards.Accounting c = acct(14);
+        c.participate(participation(0, 9, payload(14, i -> i == 13 ? new long[] {1, 10} : new long[] {10, 10})), 1, m);
+        c.participate(participation(0, 5, payload(14, i -> new long[] {10, 10})), 1, m);
+        c.participate(participation(0, 6, payload(14, i -> new long[] {0, 0})), 1, m);
+        for (int i = 0; i < 13; i++) {
+            c.payees(payees(0, i, wallet(7, i) + ":5"), 1, m);
+        }
+        Check.isTrue(c.close(0, end, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
     }
 
     static void testEligibleWholeEpochAnd80Percent() {

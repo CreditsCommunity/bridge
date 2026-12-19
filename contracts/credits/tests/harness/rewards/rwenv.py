@@ -135,7 +135,11 @@ class Y:
     def payees(self, epoch, i, entries, **kw):
         return self.c.relay(self.relayer, self.payees_cert(epoch, i, entries, **kw))
 
-    def close(self, epoch, who=None):
+    def close(self, epoch, who=None, early=False):
+        """closeAccounting; unless early, first at the epoch end + 2 days (WAIT_MS: an early close waits for every eligible
+        member's Payees, see test_early_close_waits_for_payees)."""
+        if not early:
+            self.clock.set(max(self.clock.now, T0 + (epoch + 1) * EPOCH + 2 * DAY))
         return self.c.ok(who or self.relayer, "closeAccounting", cm.L(epoch))
 
     def refused_close(self, epoch, prefix, who=None):

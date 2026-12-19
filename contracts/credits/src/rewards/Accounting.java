@@ -238,6 +238,24 @@
             return plan.length / REC;
         }
 
+        /**
+         * Whether an eligible member (the rule of phase A, on the participation held now) has not sent its Payees yet: an early
+         * close (all three sources in) waits for them, or for the epoch end + WAIT_MS, so nobody loses its list to a caller's haste.
+         */
+        private boolean awaitsPayees(Ep ep, long epoch, long t0, Mirror mir, Members m) {
+            for (byte[] node : m.nodes) {
+                String k = Enc.encode(node);
+                int s = mir.slot(node);
+                long[] p = ep.part.get(k);
+                Long j = joined.get(k);
+                if (s >= 0 && mir.recs[s].status == ACTIVE && j != null && Long.compareUnsigned(j, t0 + epoch * EPOCH_MS) <= 0
+                        && 5L * (p == null ? 0L : p[0]) >= 4L * (p == null ? 0L : p[1]) && !ep.payees.containsKey(k)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /** Whether the close of epoch is complete. `more` (false) when b ran out: call again. */
         boolean close(long epoch, long now, long t0, Mirror mir, Members m, Budget b, Chan out, byte[] bridge, long ownerPpm) {
             long cur = epoch(now, t0);
@@ -250,7 +268,8 @@
             if (closing != epoch) {
                 Ep ep = eps.get(epoch);
                 int src = ep == null ? 0 : ep.sources;
-                if (epoch != cur - 1 || src == 0 || src != 7 && Long.compareUnsigned(now, t0 + (epoch + 1) * EPOCH_MS + WAIT_MS) < 0) {
+                if (epoch != cur - 1 || src == 0 || Long.compareUnsigned(now, t0 + (epoch + 1) * EPOCH_MS + WAIT_MS) < 0
+                        && (src != 7 || awaitsPayees(ep, epoch, t0, mir, m))) {
                     throw Err.err("time", "not ready");
                 }
                 if (closing >= 0) {

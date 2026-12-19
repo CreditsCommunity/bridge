@@ -299,6 +299,16 @@ def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, c
         a.refused_cert(a.decision(pid, kind, "2.0.0", seq=seq, executed_at=t), "done")
 
 
+def test_decision_executed_at_above_2p63_is_refused(deploy, clock):
+    """A uint64 executedAt at or above 2^63 is refused (review N1): the canonical parse says `mismatch` before the unsigned
+    `time` check could see it; 2^63 - 1 is far ahead of now and is `time`. Nothing changes."""
+    a = setup(deploy, clock)
+    for at in (2 ** 63, 2 ** 64 - 1):
+        a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", executed_at=at), "mismatch")
+        a.refused_cert(a.decision(2, K_BLOCK, executed_at=at), "mismatch")
+    a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", executed_at=2 ** 63 - 1), "time")
+
+
 def test_decision_executed_in_the_future_is_time(deploy, clock):
     """An executedAt more than an hour ahead of now is `time` (it would stay replayable after the prune); now and now + 1 h
     are accepted."""

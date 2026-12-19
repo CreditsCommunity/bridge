@@ -237,13 +237,14 @@ public class CsUsdcAttest extends SmartContract {
      * its proposal id, which Gov does not execute in order).
      */
     private String decision(Cert c, String payload, long mask, int n, long now) {
-        if (c.u64(5) > now + Policy.SKEW_MS) {
+        if (Long.compareUnsigned(c.u64(5), now + Policy.SKEW_MS) > 0) {
             throw Err.err("time", "executedAt");
         }
         int kind = c.u8(1);
         int bar = payload.indexOf('|');
         if ((kind == Policy.K_ADMIT || kind == Policy.K_RETIRE) && bar > 0
-                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar)) && c.u64(5) <= now - Policy.RETIRE_MS) {
+                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar))
+                && Long.compareUnsigned(c.u64(5), now - Policy.RETIRE_MS) <= 0) {
             throw Err.err("done", "seq");
         }
         String r = decisions.receive(c, payload, mask, n, now, false, params);

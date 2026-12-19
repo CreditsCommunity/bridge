@@ -476,7 +476,7 @@ public class CsUsdcRegistry extends SmartContract {
      * seq, kind, version rules, then the change.
      */
     private String decision(Cert c, String payload, String sigs, long now) {
-        if (c.u64(5) > now + SKEW_MS) {
+        if (Long.compareUnsigned(c.u64(5), now + SKEW_MS) > 0) {
             throw Err.err("time", "executedAt");
         }
         int bar = payload.indexOf('|');
@@ -494,7 +494,8 @@ public class CsUsdcRegistry extends SmartContract {
         int kind = c.u8(1);
         String sk = kind + ":" + key;
         long[] last = decSeqs.get(sk);
-        if (last != null && c.u64(2) <= last[0] || last == null && kind != K_BLOCK && c.u64(5) <= now - RETIRE_MS) {
+        if (last != null && c.u64(2) <= last[0] || last == null && kind != K_BLOCK
+                && Long.compareUnsigned(c.u64(5), now - RETIRE_MS) <= 0) {
             throw Err.err("done", "decision seq not newer");
         }
         Long r = versions.m.get(key);

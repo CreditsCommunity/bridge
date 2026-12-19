@@ -274,4 +274,13 @@ final class OutputsTest {
         Check.throwsPrefix("limit", () -> q.risk(K_ADMIT, "v16", ""));
         Check.eq(CsUsdcAttest.Decisions.RISK_NOW, q.risk(K_RETIRE, "v3", ""));
     }
+
+    /** executedAt is a uint64: one at or above 2^63 never reaches the unsigned `time` and age checks of `decision`, since the canonical parse (a relay field is at most 2^63-1) refuses it first (review N1). */
+    static void testDecisionExecutedAtAtOrAbove2p63IsNotCanonical() {
+        String h = CsUsdcAttest.Enc.of(CsUsdcAttest.Enc.text(""));
+        String head = "1|1|1|" + h + "|" + h + "|";
+        Check.eq(Long.MAX_VALUE, CsUsdcAttest.Cert.parse("Decision", head + Long.MAX_VALUE, "|", BRIDGE).u64(5));
+        Check.throwsPrefix("mismatch", () -> CsUsdcAttest.Cert.parse("Decision", head + "9223372036854775808", "|", BRIDGE));
+        Check.throwsPrefix("mismatch", () -> CsUsdcAttest.Cert.parse("Decision", head + "18446744073709551615", "|", BRIDGE));
+    }
 }

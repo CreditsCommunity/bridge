@@ -687,4 +687,13 @@ final class RegistryTest {
         CsUsdcRegistry.RegistryGate.check(CsUsdcRegistry.RegistryGate.M_ACTIVATE_BOOT, b, false);
         Check.throwsPrefix("state", () -> CsUsdcRegistry.RegistryGate.check(CsUsdcRegistry.RegistryGate.M_ACTIVATE_BOOT, n, false));
     }
+
+    /** executedAt is a uint64: one at or above 2^63 never reaches the unsigned `time` and age checks of `decision`, since the canonical parse (a relay field is at most 2^63-1) refuses it first (review N1). */
+    static void testDecisionExecutedAtAtOrAbove2p63IsNotCanonical() {
+        String h = CsUsdcRegistry.Enc.of(CsUsdcRegistry.Enc.text(""));
+        String head = "1|1|1|" + h + "|" + h + "|";
+        Check.eq(Long.MAX_VALUE, CsUsdcRegistry.Cert.parse("Decision", head + Long.MAX_VALUE, "|", BRIDGE).u64(5));
+        Check.throwsPrefix("mismatch", () -> CsUsdcRegistry.Cert.parse("Decision", head + "9223372036854775808", "|", BRIDGE));
+        Check.throwsPrefix("mismatch", () -> CsUsdcRegistry.Cert.parse("Decision", head + "18446744073709551615", "|", BRIDGE));
+    }
 }

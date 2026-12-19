@@ -410,6 +410,15 @@ def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, c
     r.relay_refused(decision(r, fs, 4, 3, "8.0.0", seq=2, at=t), "done")
 
 
+def test_decision_executed_at_above_2p63_is_refused(deploy, clock):
+    """A uint64 executedAt at or above 2^63 is refused (review N1): `mismatch` from the canonical parse; 2^63 - 1 is `time`."""
+    r, fs = normal(deploy, clock, n=3)
+    for at in (2 ** 63, 2 ** 64 - 1):
+        r.relay_refused(decision(r, fs, 1, 2, "8.0.0", at=at), "mismatch")
+        r.relay_refused(decision(r, fs, 2, 9, "k", at=at), "mismatch")
+    r.relay_refused(decision(r, fs, 1, 2, "8.0.0", at=2 ** 63 - 1), "time")
+
+
 def test_decision_executed_in_the_future_is_time(deploy, clock):
     """An executedAt more than an hour ahead of now is `time`; now and now + 1 h are accepted."""
     r, fs = normal(deploy, clock, n=3)

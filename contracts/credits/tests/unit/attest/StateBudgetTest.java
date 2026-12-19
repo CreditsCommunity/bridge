@@ -56,6 +56,9 @@ final class StateBudgetTest {
             r.status = 2;
             r.seq = MAX - i;
             r.at = MAX;
+            r.csReturn = Keys.key(3, i);
+            r.voteStart = MAX - i;
+            r.voteEnd = MAX;
             x.mirror.recs[i] = r;
         }
         x.mirror.floor = MAX;

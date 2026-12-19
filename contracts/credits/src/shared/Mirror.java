@@ -29,7 +29,10 @@
         static final int EXITING = 3;
         static final int CANCELLED = 7;
 
-        /** One relayer record: its id (-1 when a newer record took it), node wallet, status, last seq and arrival time. */
+        /**
+         * One relayer record: its id (-1 when a newer record took it), node wallet, status, last seq and arrival time, and
+         * the csReturn, voteStart and voteEnd of its last RelayerStatus (Tally: owner shares and the community vote).
+         */
         static final class Rec implements java.io.Serializable {
             private static final long serialVersionUID = 1L;
             long id;
@@ -37,6 +40,9 @@
             int status;
             long seq;
             long at;
+            byte[] csReturn;
+            long voteStart;
+            long voteEnd;
         }
 
         final Rec[] recs = new Rec[MAX];
@@ -150,6 +156,9 @@
             r.status = c.u8(3);
             r.seq = seq;
             r.at = now;
+            r.csReturn = c.b32(4);
+            r.voteStart = c.u64(5);
+            r.voteEnd = c.u64(6);
             out[0] = 1L;
             return out;
         }

@@ -70,6 +70,22 @@ final class AttestTest {
         Check.eq(1L, m.apply(status(5, 200, node(7), 0), T0)[0]);
     }
 
+    /** Task 29: the mirror keeps the csReturn, voteStart and voteEnd of the last status applied (Tally's vote and owner shares). */
+    static void testMirrorKeepsCsReturnAndTheVoteWindow() {
+        CsUsdcAttest.Mirror m = new CsUsdcAttest.Mirror();
+        CsUsdcAttest.Cert c = CsUsdcAttest.Cert.parse("RelayerStatus", "5|100|" + CsUsdcAttest.Enc.of(node(0)) + "|0|"
+                + CsUsdcAttest.Enc.of(Keys.key(3, 9)) + "|" + T0 + "|" + (T0 + 14 * DAY), "", BRIDGE);
+        Check.eq(1L, m.apply(c, T0)[0]);
+        Check.isTrue(Arrays.equals(Keys.key(3, 9), m.recs[0].csReturn));
+        Check.eq(T0, m.recs[0].voteStart);
+        Check.eq(T0 + 14 * DAY, m.recs[0].voteEnd);
+        Check.eq(1L, m.apply(status(6, 100, node(0), 1), T0)[0]);             // a later status replaces all three
+        Check.eq(0L, m.recs[0].voteStart);
+        Check.eq(0L, m.recs[0].voteEnd);
+        Check.eq(0L, m.apply(c, T0)[0]);                                       // an older seq changes nothing
+        Check.eq(0L, m.recs[0].voteStart);
+    }
+
     static void testIdTakenByANewerRecordMovesAndRestartsTheOlder() {
         CsUsdcAttest.Mirror m = mirror(2);
         long[] r = m.apply(status(50, 100, node(9), 0), T0);       // id 100 was node(0)'s

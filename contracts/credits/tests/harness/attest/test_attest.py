@@ -192,8 +192,11 @@ def test_period_validated_before_slot_used(deploy, clock):
     assert a.attest(0, d, K_COND, "113:1111") == "pending 1"
     assert a.attest(0, d - 3, K_PART, report(d - 3, [1])) == "pending 1"
     assert a.attestation(K_PART, d - 3)["hashes"][0]["slots"] == [0]
-    # one submission per relayer and (kind, period)
-    a.refused(0, d, K_COND, "113:1111", "limit")
+    # one submission per relayer and (kind, period): the same payload again records nothing (§5.9.1), another is `limit`
+    assert a.attest(0, d, K_COND, "113:1111") == "pending 1"
+    a.refused(0, d, K_COND, "113:1110", "limit")
+    a.refused(0, d, K_COND, "112:1111,113:1111", "limit")
+    a.refused(0, d, K_COND, "112:1111", "limit")
 
 
 def test_condition_divergence_two_days_rewards_only(deploy, clock):
@@ -245,6 +248,28 @@ def test_same_payload_reevaluates_other_limit(deploy, clock):
     assert a.report_days()["days"] == [day]
     # a removed member no longer attests
     a.refused(12, day, K_PART, p, "not relayer")
+
+
+def test_conditions_resend_reevaluates_after_the_copy_shrinks(deploy, clock):
+    """§5.9.1: the same conditions payload again records nothing and is judged by the T of now. Six of 14 say yes (T = 7),
+    every member has submitted; the copy drops to 11 (T = 6): a re-send decides the element, once (no double vote, no double
+    divergence), and a different payload is still `limit`."""
+    a = setup(deploy, clock)
+    d = a.today
+    for i in range(6):
+        assert a.attest(i, d, K_COND, "113:1111") == f"pending {i + 1}"
+    for i in range(6, 13):
+        a.attest(i, d, K_COND, "113:uuuu")
+    a.attest(13, d, K_COND, "112:uuuu")
+    assert a.attest(0, d, K_COND, "113:1111") == "pending 14"           # nothing new, T = 7 still not met
+    assert a.conditions(113)["today"] == "uuuu"
+    assert a.c.relay(a.relayer, a.signer.signer_set(1, a.members[:11], signers=list(range(7)))) == "applied"
+    a.refused(0, d, K_COND, "113:0000", "limit")
+    assert a.attest(0, d, K_COND, "113:1111") == "accepted"             # T = 6 now: the six yes votes decide
+    c = a.conditions(113)
+    assert c["today"] == "1111" and c["okSince"] > 0 and c["conditionDivergences"] == 0
+    assert a.attest(0, d, K_COND, "113:1111") == "accepted"             # again: nothing changes
+    assert a.conditions(113) == c
 
 
 def test_four_hashes_eviction_rejoin_only_existing(deploy, clock):

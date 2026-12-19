@@ -11,8 +11,8 @@
      * read for the `D` condition (getParams); the contract itself checks none of them.
      *
      * Retired versions are dropped when their 14 days are over, with their admit and retire subjects in the Decisions
-     * seq table (so neither the 16 versions nor the 256 subjects fill up for good); `verFloor`, the highest proposal id
-     * of a dropped subject, keeps a replay of such a decision `done` (the same rule as Registry's).
+     * seq table (so neither the 16 versions nor the 256 subjects fill up for good); a replay of such a decision is `done`
+     * by its age (Outer.decision: executedAt 14 days old or older; the same rule as Registry's).
      */
     static final class Policy implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
@@ -29,9 +29,6 @@
         static final String[] KEYS = {"delegationMin", "minDonors", "maxDonorShare"};
         /** Admitted version -> the time it retires (Long.MAX_VALUE: none). */
         final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
-        /** "kind:version" -> the highest proposal id applied to it (for verFloor when it is dropped). */
-        final java.util.TreeMap<String, Long> pids = new java.util.TreeMap<>();
-        long verFloor;
         boolean blocked;
         /** Delegation minimum (10^-6 CS), donors, largest share of one donor (10^-6). */
         long delegationMin = MIN_DELEGATION;
@@ -63,8 +60,6 @@
                     for (int k = K_ADMIT; k <= K_RETIRE; k++) {
                         String sk = k + ":" + e.getKey();
                         seqs.remove(sk);
-                        Long p = pids.remove(sk);
-                        verFloor = Math.max(verFloor, p == null ? 0L : p);
                     }
                     it.remove();
                 }
@@ -137,7 +132,6 @@
                 blocked = true;
             } else if (kind == K_ADMIT || kind == K_RETIRE) {
                 versions.put(key, kind == K_ADMIT ? Long.MAX_VALUE : now + RETIRE_MS);
-                pids.merge(kind + ":" + key, proposalId, Math::max);
             } else {
                 int i = index(key);
                 long v = value(i, value);

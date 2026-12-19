@@ -132,8 +132,8 @@ def build_max(env):
 
     def decide(kind, key, value, seq=1):
         pid[0] += 1
-        cert = sg.cert("Decision", [pid[0], kind, seq, certs.payload_hash(key), certs.payload_hash(value), 0], f"{key}|{value}",
-                       signers=list(range(N // 2 + 1)))
+        cert = sg.cert("Decision", [pid[0], kind, seq, certs.payload_hash(key), certs.payload_hash(value), env.clock.now],
+                       f"{key}|{value}", signers=list(range(N // 2 + 1)))
         return relay(env, cert)
     for v in range(15):
         assert decide(aenv.K_ADMIT, f"9.{v}.0", "") == "applied"
@@ -167,7 +167,7 @@ def calls(env):
             ("block", aenv.K_BLOCK, "", "", 1, "applied"),
             ("param, a looser value pending", aenv.K_PARAM, "minDonors", "2", 2, None),
             ("retireVersion", aenv.K_RETIRE, "9.1.0", "", 1, "applied")):
-        cert = sg.cert("Decision", [last + 1, kind, seq, certs.payload_hash(key), certs.payload_hash(value), 0],
+        cert = sg.cert("Decision", [last + 1, kind, seq, certs.payload_hash(key), certs.payload_hash(value), env.clock.now],
                        f"{key}|{value}", signers=list(range(N // 2 + 1)))
         if want is None:
             want = "pending " + str(env.clock.now + 7 * DAY)

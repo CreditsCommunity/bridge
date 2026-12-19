@@ -125,10 +125,6 @@ final class StateBudgetTest {
         for (int i = 0; i < CsUsdcAttest.Decisions.MAX_SUBJECTS; i++) {
             x.decisions.seqs.last.put((i % 4 + 1) + ":" + "k".repeat(CsUsdcAttest.Decisions.MAX_KEY - 8) + i, MAX - i);
         }
-        for (int i = 0; i < 32; i++) {
-            x.params.pids.put((i % 2 + 2) + ":" + "v".repeat(77) + i, MAX - i);
-        }
-        x.params.verFloor = MAX;
         x.decisionWin.below = MAX / 2;
         java.util.Arrays.fill(x.decisionWin.mask, -1L);
         java.util.Arrays.fill(x.late, MAX);

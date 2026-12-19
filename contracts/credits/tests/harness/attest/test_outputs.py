@@ -204,6 +204,7 @@ def test_versions_admit_retire_14_days_and_prune(deploy, clock):
     an older decision of a dropped subject is `done`; at most 16 versions."""
     a = setup(deploy, clock)
     d = a.today
+    t0 = clock.now
     a.refused(0, d, K_COND, "113:1111", "version", version="2.0.0")
     assert a.decide(1, K_ADMIT, "2.0.0") == "applied"
     assert a.attest(0, d, K_COND, "113:1111", version="2.0.0") == "pending 1"
@@ -220,7 +221,7 @@ def test_versions_admit_retire_14_days_and_prune(deploy, clock):
     a.refused(2, a.today, K_COND, "113:1111", "version", version="2.0.0")             # retired
     assert a.attest(2, a.today, K_COND, "113:1111") == "pending 2"                      # a call that succeeds persists the drop
     assert "2.0.0" not in {v["version"] for v in json_versions(a)}
-    a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", seq=1), "done")                       # a replay of the old decision
+    a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", seq=1, executed_at=t0), "done")       # a replay of the old decision
     assert a.decide(60, K_ADMIT, "2.0.0", seq=1) == "applied"                           # a newer proposal admits it again
     for k in range(15):
         assert a.decide(100 + k, K_ADMIT, f"3.{k}.0") == "applied" if k < 14 else True
@@ -278,17 +279,39 @@ def test_delayed_status_of_another_wallet_applies_after_an_eviction(deploy, cloc
 
 
 def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, clock):
-    """Proposal ids need not grow with a subject's seq: the floor keeps the HIGHEST id applied to a dropped subject, so the
-    first admit (id 9) cannot replay after the version is dropped, though later decisions of it carry lower ids."""
+    """Proposal ids need not grow with a subject's seq. Both certificates of the first life (ids 9 and 5) and of the second
+    (3, 4) are refused `done` once the version is dropped: their executedAt is more than 14 days old (age bound)."""
     a = setup(deploy, clock)
-    first = a.decision(9, K_ADMIT, "2.0.0", seq=1)
+    t = clock.now
+    first = a.decision(9, K_ADMIT, "2.0.0", seq=1, executed_at=t)
     assert a.c.relay(a.relayer, first) == "applied"
-    retire1 = a.decision(5, K_RETIRE, "2.0.0", seq=1)
+    retire1 = a.decision(5, K_RETIRE, "2.0.0", seq=1, executed_at=t)
     assert a.c.relay(a.relayer, retire1) == "applied"
-    assert a.decide(3, K_ADMIT, "2.0.0", seq=2) == "applied"                         # re-admitted while retiring, lower id
-    assert a.decide(4, K_RETIRE, "2.0.0", seq=2) == "applied"
+    assert a.decide(3, K_ADMIT, "2.0.0", seq=2, executed_at=t) == "applied"          # re-admitted while retiring, lower id
+    assert a.decide(4, K_RETIRE, "2.0.0", seq=2, executed_at=t) == "applied"
     clock.advance(days=14)
     assert a.attest(0, a.today, K_COND, "113:1111") == "pending 1"                   # the lazy step drops it
     assert "2.0.0" not in {v["version"] for v in json_versions(a)}
     a.refused_cert(first, "done")
     a.refused_cert(retire1, "done")
+    for pid, kind, seq in ((3, K_ADMIT, 2), (4, K_RETIRE, 2)):
+        a.refused_cert(a.decision(pid, kind, "2.0.0", seq=seq, executed_at=t), "done")
+
+
+def test_lower_id_admit_of_a_new_version_after_a_prune_applies(deploy, clock):
+    """Execution order is not id order (Gov): proposal 9 retires 1.0.0 on day 0 and its subject is pruned on day 16; proposal
+    5 (a lower id), executed on day 20, still admits 3.0.0. A fresh decision is judged by its age, never by its id."""
+    a = setup(deploy, clock)
+    t = clock.now
+    assert a.decide(8, K_ADMIT, "2.0.0", executed_at=t) == "applied"
+    assert a.decide(9, K_RETIRE, VERSION, executed_at=t) == "applied"
+    clock.advance(days=16)
+    assert a.attest(0, a.today, K_COND, "113:1111", version="2.0.0") == "pending 1"   # drops 1.0.0 and its subjects
+    assert VERSION not in {v["version"] for v in json_versions(a)}
+    clock.advance(days=4)
+    assert a.decide(5, K_ADMIT, "3.0.0", executed_at=clock.now) == "applied"
+    assert {"2.0.0", "3.0.0"} <= {v["version"] for v in json_versions(a)}
+    # the dropped life is still refused, and a stale (older than 14 days) certificate of a new subject is `done`
+    a.refused_cert(a.decision(9, K_RETIRE, VERSION, executed_at=t), "done")
+    a.refused_cert(a.decision(6, K_ADMIT, "4.0.0", executed_at=clock.now - 14 * DAY), "done")
+    assert a.decide(6, K_ADMIT, "4.0.0", executed_at=clock.now - 14 * DAY + 1) == "applied"

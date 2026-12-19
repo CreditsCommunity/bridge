@@ -94,7 +94,7 @@ def slashed(env):
 
 def decision(env, pid=1, seq=5):
     r = env.env("Registry")
-    return r.signer_of(env.rs).cert("Decision", [pid, 2, seq, certs.payload_hash("1.1.0"), certs.payload_hash(""), 0],
+    return r.signer_of(env.rs).cert("Decision", [pid, 2, seq, certs.payload_hash("1.1.0"), certs.payload_hash(""), r.clock.now],
                                     "1.1.0|")
 
 

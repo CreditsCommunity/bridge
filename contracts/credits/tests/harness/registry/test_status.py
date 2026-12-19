@@ -169,8 +169,9 @@ def test_slashed_terminal_out_of_next_set_keeps_slash_id(deploy, clock):
     r.relay_refused(slashed(r, fs, fs[3], 10, signers=[0, 1]), "signature")
 
 
-def decision(r, fs, pid, kind, key="", value="", seq=1, signers=None):
-    return r.signer_of(fs).cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value), 0],
+def decision(r, fs, pid, kind, key="", value="", seq=1, signers=None, at=None):
+    at = r.clock.now if at is None else at
+    return r.signer_of(fs).cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value), at],
                                 f"{key}|{value}", signers=maj(fs) if signers is None else signers)
 
 
@@ -390,20 +391,40 @@ def test_retired_versions_and_subjects_are_pruned(deploy, clock):
 
 
 def test_replay_of_a_higher_id_applied_earlier_is_done_after_the_prune(deploy, clock):
-    """verFloor keeps the HIGHEST proposal id applied to a dropped subject: an admit of id 9 followed by decisions of lower ids
-    for the same subject cannot replay after the version is dropped."""
+    """Proposal ids need not grow with a subject's seq: every certificate of a dropped version is refused `done` after the
+    prune (its executedAt is more than 14 days old): ids 9 and 5 of the first life, 3 and 4 of the second."""
     r, fs = normal(deploy, clock, n=3)
-    first = decision(r, fs, 9, 2, "8.0.0", seq=1)
-    retire1 = decision(r, fs, 5, 3, "8.0.0", seq=1)
+    t = clock.now
+    first = decision(r, fs, 9, 2, "8.0.0", seq=1, at=t)
+    retire1 = decision(r, fs, 5, 3, "8.0.0", seq=1, at=t)
     assert r.relay(first) == "applied"
     assert r.relay(retire1) == "applied"
-    assert r.relay(decision(r, fs, 3, 2, "8.0.0", seq=2)) == "applied"
-    assert r.relay(decision(r, fs, 4, 3, "8.0.0", seq=2)) == "applied"
+    assert r.relay(decision(r, fs, 3, 2, "8.0.0", seq=2, at=t)) == "applied"
+    assert r.relay(decision(r, fs, 4, 3, "8.0.0", seq=2, at=t)) == "applied"
     clock.advance(days=15)
     r.c.ok(fs[0].node, "updateStatus", cm.L(0))                                  # a call that succeeds persists the drop
     assert "8.0.0" not in versions(r)
     r.relay_refused(first, "done")
     r.relay_refused(retire1, "done")
+    r.relay_refused(decision(r, fs, 3, 2, "8.0.0", seq=2, at=t), "done")
+    r.relay_refused(decision(r, fs, 4, 3, "8.0.0", seq=2, at=t), "done")
+
+
+def test_lower_id_admit_of_a_new_version_after_a_prune_applies(deploy, clock):
+    """Execution order is not id order (Gov): proposal 9 retires a version on day 0 and its subject is pruned on day 16;
+    proposal 5, executed on day 20, still admits a new version. Judged by age, never by id."""
+    r, fs = normal(deploy, clock, n=3)
+    t = clock.now
+    assert r.relay(decision(r, fs, 8, 2, "8.0.0", at=t)) == "applied"
+    assert r.relay(decision(r, fs, 9, 3, "8.0.0", at=t)) == "applied"
+    clock.advance(days=16)
+    r.c.ok(fs[0].node, "updateStatus", cm.L(0))
+    assert "8.0.0" not in versions(r)
+    clock.advance(days=4)
+    assert r.relay(decision(r, fs, 5, 2, "9.0.0", at=clock.now)) == "applied"
+    assert "9.0.0" in versions(r)
+    r.relay_refused(decision(r, fs, 9, 3, "8.0.0", at=t), "done")
+    r.relay_refused(decision(r, fs, 6, 2, "9.1.0", at=clock.now - 14 * 86_400_000), "done")
 
 
 def test_decision_with_seen_proposal_id_and_newer_seq_applies(deploy, clock):

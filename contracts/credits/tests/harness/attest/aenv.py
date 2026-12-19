@@ -86,12 +86,13 @@ class A:
                             cm.S(cert.sigs), prefix=prefix)
 
     # ---- decisions ----
-    def decision(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+    def decision(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
+        executed_at = self.clock.now if executed_at is None else executed_at
         return self.signer.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value),
                                              executed_at], f"{key}|{value}",
                                 signers=self.maj() if signers is None else signers)
 
-    def decide(self, pid, kind, key="", value="", seq=1, executed_at=0, signers=None):
+    def decide(self, pid, kind, key="", value="", seq=1, executed_at=None, signers=None):
         return self.c.relay(self.relayer, self.decision(pid, kind, key, value, seq, executed_at, signers))
 
     def getj(self, getter, *args):

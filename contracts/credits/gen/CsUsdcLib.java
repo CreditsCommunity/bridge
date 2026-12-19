@@ -2946,6 +2946,35 @@ final class CsUsdcLib {
             }
         }
 
+        /**
+         * True when slot has submitted for (kind, period) exactly these values: every listed subject's cells hold the 1, 0
+         * or `u` of values and no other subject has a bit of slot. A re-send of the same list (§5.9.1) records nothing.
+         */
+        boolean sameElements(String kind, long period, int slot, int[] subjects, int[][] values, int nSubjects, int nIndices) {
+            ElemTally e = elems.get(elemKey(kind, period));
+            long bit = bit(slot);
+            if (e == null || (e.submitted & bit) == 0) {
+                return false;
+            }
+            int[][] want = new int[nSubjects][nIndices];
+            for (int[] w : want) {
+                java.util.Arrays.fill(w, -1);
+            }
+            for (int i = 0; i < subjects.length; i++) {
+                want[subjects[i]] = values[i];
+            }
+            for (int s = 0; s < nSubjects; s++) {
+                for (int k = 0; k < nIndices; k++) {
+                    int cell = s * nIndices + k;
+                    int have = (e.cells[2 * cell] & bit) != 0 ? 1 : (e.cells[2 * cell + 1] & bit) != 0 ? 0 : -1;
+                    if (have != want[s][k]) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         private ElemTally elem(String kind, long period, int subject, int index) {
             ElemTally e = elems.get(elemKey(kind, period));
             return e == null || subject < 0 || subject >= e.subjects || index < 0 || index >= e.indices ? null : e;

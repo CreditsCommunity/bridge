@@ -232,14 +232,16 @@ public class CsUsdcAttest extends SmartContract {
     /**
      * A Decision (§5.9.3): admitVersion, retireVersion (key the version, empty value), param (delegationMin, minDonors,
      * maxDonorShare) and block, a majority of the copy, on the `decisions.attest` target end (each proposal id once; Decisions
-     * checks the seq per (kind, key), 256 subjects at most). A version decision of a subject dropped after its 14 days
-     * with an id at or below `verFloor` is `done`.
+     * checks the seq per (kind, key), 256 subjects at most). A version decision whose subject is absent from the seq table
+     * and whose executedAt is 14 days old or older is `done`: a subject is dropped only 14 days after its last apply, and
+     * every certificate it ever applied was executed before that, so a replay of one is always that old (never judged by
+     * its proposal id, which Gov does not execute in order).
      */
     private String decision(Cert c, String payload, long mask, int n, long now) {
         int kind = c.u8(1);
         int bar = payload.indexOf('|');
         if ((kind == Policy.K_ADMIT || kind == Policy.K_RETIRE) && bar > 0
-                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar)) && c.u64(0) <= params.verFloor) {
+                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar)) && c.u64(5) <= now - Policy.RETIRE_MS) {
             throw Err.err("done", "seq");
         }
         String r = decisions.receive(c, payload, mask, n, now, false, params);
@@ -2607,6 +2609,35 @@ public class CsUsdcAttest extends SmartContract {
             }
         }
 
+        /**
+         * True when slot has submitted for (kind, period) exactly these values: every listed subject's cells hold the 1, 0
+         * or `u` of values and no other subject has a bit of slot. A re-send of the same list (§5.9.1) records nothing.
+         */
+        boolean sameElements(String kind, long period, int slot, int[] subjects, int[][] values, int nSubjects, int nIndices) {
+            ElemTally e = elems.get(elemKey(kind, period));
+            long bit = bit(slot);
+            if (e == null || (e.submitted & bit) == 0) {
+                return false;
+            }
+            int[][] want = new int[nSubjects][nIndices];
+            for (int[] w : want) {
+                java.util.Arrays.fill(w, -1);
+            }
+            for (int i = 0; i < subjects.length; i++) {
+                want[subjects[i]] = values[i];
+            }
+            for (int s = 0; s < nSubjects; s++) {
+                for (int k = 0; k < nIndices; k++) {
+                    int cell = s * nIndices + k;
+                    int have = (e.cells[2 * cell] & bit) != 0 ? 1 : (e.cells[2 * cell + 1] & bit) != 0 ? 0 : -1;
+                    if (have != want[s][k]) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         private ElemTally elem(String kind, long period, int subject, int index) {
             ElemTally e = elems.get(elemKey(kind, period));
             return e == null || subject < 0 || subject >= e.subjects || index < 0 || index >= e.indices ? null : e;
@@ -2932,7 +2963,8 @@ public class CsUsdcAttest extends SmartContract {
 
         /**
          * conditions: parses the payload, records the submission and decides every element of it by the rule now (a
-         * decided element is final); a day that is decided for a subject updates its runs. Returns "accepted" when
+         * decided element is final); a day that is decided for a subject updates its runs. The same payload again records
+         * nothing and is judged by the rule of now (§5.9.1: a threshold that dropped decides it); another is `limit`. Returns "accepted" when
          * every definite value of the payload is decided, else "pending k" (k submitters counted).
          */
         String conditions(Mirror mir, int me, long period, String payload, long today, long attesters, int n) {
@@ -2975,7 +3007,10 @@ public class CsUsdcAttest extends SmartContract {
                 subjects[i] = s;
             }
             tallies.removeBefore(K_CONDITIONS, today - 1);
-            tallies.submitElements(K_CONDITIONS, period, me, subjects, values, Mirror.MAX, ELEMS, PERIODS);
+            boolean resend = tallies.sameElements(K_CONDITIONS, period, me, subjects, values, Mirror.MAX, ELEMS);
+            if (!resend) {
+                tallies.submitElements(K_CONDITIONS, period, me, subjects, values, Mirror.MAX, ELEMS, PERIODS);
+            }
             int definite = 0;
             int open = 0;
             for (int i = 0; i < subjects.length; i++) {
@@ -2991,7 +3026,7 @@ public class CsUsdcAttest extends SmartContract {
                             long[] m = tallies.masks(K_CONDITIONS, period, s, k);
                             diverged((d == Tallies.YES ? m[1] : m[0]) & attesters, period, s, k);
                         }
-                    } else if (tallies.differs(K_CONDITIONS, period, me, s, k)) {
+                    } else if (!resend && tallies.differs(K_CONDITIONS, period, me, s, k)) {
                         diverged(1L << me & attesters, period, s, k);
                     }
                     if (values[i][k] >= 0) {
@@ -3188,8 +3223,8 @@ public class CsUsdcAttest extends SmartContract {
      * read for the `D` condition (getParams); the contract itself checks none of them.
      *
      * Retired versions are dropped when their 14 days are over, with their admit and retire subjects in the Decisions
-     * seq table (so neither the 16 versions nor the 256 subjects fill up for good); `verFloor`, the highest proposal id
-     * of a dropped subject, keeps a replay of such a decision `done` (the same rule as Registry's).
+     * seq table (so neither the 16 versions nor the 256 subjects fill up for good); a replay of such a decision is `done`
+     * by its age (Outer.decision: executedAt 14 days old or older; the same rule as Registry's).
      */
     static final class Policy implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
@@ -3206,9 +3241,6 @@ public class CsUsdcAttest extends SmartContract {
         static final String[] KEYS = {"delegationMin", "minDonors", "maxDonorShare"};
         /** Admitted version -> the time it retires (Long.MAX_VALUE: none). */
         final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
-        /** "kind:version" -> the highest proposal id applied to it (for verFloor when it is dropped). */
-        final java.util.TreeMap<String, Long> pids = new java.util.TreeMap<>();
-        long verFloor;
         boolean blocked;
         /** Delegation minimum (10^-6 CS), donors, largest share of one donor (10^-6). */
         long delegationMin = MIN_DELEGATION;
@@ -3240,8 +3272,6 @@ public class CsUsdcAttest extends SmartContract {
                     for (int k = K_ADMIT; k <= K_RETIRE; k++) {
                         String sk = k + ":" + e.getKey();
                         seqs.remove(sk);
-                        Long p = pids.remove(sk);
-                        verFloor = Math.max(verFloor, p == null ? 0L : p);
                     }
                     it.remove();
                 }
@@ -3314,7 +3344,6 @@ public class CsUsdcAttest extends SmartContract {
                 blocked = true;
             } else if (kind == K_ADMIT || kind == K_RETIRE) {
                 versions.put(key, kind == K_ADMIT ? Long.MAX_VALUE : now + RETIRE_MS);
-                pids.merge(kind + ":" + key, proposalId, Math::max);
             } else {
                 int i = index(key);
                 long v = value(i, value);

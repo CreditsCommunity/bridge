@@ -44,10 +44,8 @@ public class CsUsdcRegistry extends SmartContract {
     final SeqWin dayWin = new SeqWin();
     /** Received Decision proposal ids and Slashed ids (counting only). */
     final SeqWin decisionWin = new SeqWin();
-    /** "kind:key" -> {the last decision seq applied, its proposal id} (at most MAX_SUBJECTS, `limit`: nothing is ever evicted). */
+    /** "kind:key" -> {the last decision seq applied} (at most MAX_SUBJECTS, `limit`: nothing is ever evicted). */
     final java.util.TreeMap<String, long[]> decSeqs = new java.util.TreeMap<>();
-    /** The highest proposal id of a version decision dropped with its retired version: older ones never apply again. */
-    long verFloor;
     static final int MAX_SUBJECTS = 256;
     final SeqWin slashWin = new SeqWin();
     /** Received-seq windows of the four flag channels (Token, Attest, Tally, Mint; counting only, Decision 18). */
@@ -97,18 +95,16 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * Drops the versions whose 14 days after a `retireVersion` have passed, with their admit and retire subjects (so
-     * neither the 16 versions nor the 256 subjects fill up for good). The highest proposal id of the dropped subjects stays
-     * as `verFloor`: a version decision of an absent subject with an id at or below it is `done`.
+     * neither the 16 versions nor the 256 subjects fill up for good). A version decision of an absent
+     * subject whose executedAt is 14 days old or older is `done` (decision()): a subject is dropped only 14 days after its
+     * last apply, and every certificate it applied was executed before that.
      */
     private void pruneVersions(long now) {
         for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.m.entrySet().iterator(); it.hasNext();) {
             java.util.Map.Entry<String, Long> e = it.next();
             if (e.getValue() != Long.MAX_VALUE && now >= e.getValue()) {
                 for (int k = K_ADMIT; k <= K_RETIRE; k++) {
-                    long[] d = decSeqs.remove(k + ":" + e.getKey());
-                    if (d != null) {
-                        verFloor = Math.max(verFloor, d[1]);
-                    }
+                    decSeqs.remove(k + ":" + e.getKey());
                 }
                 it.remove();
             }
@@ -493,7 +489,7 @@ public class CsUsdcRegistry extends SmartContract {
         int kind = c.u8(1);
         String sk = kind + ":" + key;
         long[] last = decSeqs.get(sk);
-        if (last != null && c.u64(2) <= last[0] || last == null && kind != K_BLOCK && c.u64(0) <= verFloor) {
+        if (last != null && c.u64(2) <= last[0] || last == null && kind != K_BLOCK && c.u64(5) <= now - RETIRE_MS) {
             throw Err.err("done", "decision seq not newer");
         }
         Long r = versions.m.get(key);
@@ -518,7 +514,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (decisionWin.first(c.u64(0))) {                  // counts only: a newer seq of a known id still applies
             ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
         }
-        decSeqs.put(sk, new long[] {c.u64(2), Math.max(c.u64(0), last == null ? 0L : last[1])});    // the highest id applied: verFloor never lets an earlier, higher one replay
+        decSeqs.put(sk, new long[] {c.u64(2)});
         if (kind == K_BLOCK) {
             blocked = true;
         } else {

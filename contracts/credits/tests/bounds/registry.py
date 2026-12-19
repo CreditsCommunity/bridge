@@ -213,7 +213,7 @@ def build_max(env):
     # 5. versions (16), flags, a divergent record, decisions
     sg = b.sign_with(b.maj())
     for v in range(15):
-        c = sg.cert("Decision", [100 + v, 2, 1, certs.payload_hash(f"2.{v}.0"), certs.payload_hash(""), 0], f"2.{v}.0|")
+        c = sg.cert("Decision", [100 + v, 2, 1, certs.payload_hash(f"2.{v}.0"), certs.payload_hash(""), env.clock.now], f"2.{v}.0|")
         assert b.r.relay(c) == "applied"
     clock.advance(days=1)
     _s.update(b=b, a=a, sizes=n, nk=nk, founders=founders, members=members, live=list(b.live), nonce=dict(b.nonce))
@@ -297,9 +297,9 @@ def calls(env):
     out.append(Call("relay RelayerFlag, 64 signatures", CALLER, "relay", args(f64), Answer("applied")))
     sl = sg.cert("Slashed", [1, mover.node, mover.signer(mover.cur), clock.now, cm.key("rb-prover"), 0])
     out.append(Call("relay Slashed, 64 signatures", CALLER, "relay", args(sl), Answer("applied")))
-    retire = sg33.cert("Decision", [300, 3, 2, certs.payload_hash("2.0.0"), certs.payload_hash(""), 0], "2.0.0|")
+    retire = sg33.cert("Decision", [300, 3, 2, certs.payload_hash("2.0.0"), certs.payload_hash(""), clock.now], "2.0.0|")
     out.append(Call("relay Decision retireVersion, 33 signatures", CALLER, "relay", args(retire), Answer("applied")))
-    admit17 = sg33.cert("Decision", [301, 2, 1, certs.payload_hash("9.9.9"), certs.payload_hash(""), 0], "9.9.9|")
+    admit17 = sg33.cert("Decision", [301, 2, 1, certs.payload_hash("9.9.9"), certs.payload_hash(""), clock.now], "9.9.9|")
     out.append(Call("relay Decision admitVersion, the 17th version", CALLER, "relay", args(admit17), Refused("limit: versions")))
     d257 = sg33.cert("Decision", [302, 9, 1, certs.payload_hash("k999"), certs.payload_hash(""), 0], "k999|")
     out.append(Call("relay Decision, the 257th subject", CALLER, "relay", args(d257), Refused("limit: decision subjects"),

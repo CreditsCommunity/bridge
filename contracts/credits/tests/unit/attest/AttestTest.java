@@ -228,8 +228,10 @@ final class AttestTest {
         // a payload that fails its checks leaves the slot free to submit again
         Check.throwsPrefix("mismatch", () -> conditions(a, m, 2, TODAY, "104:11", 15));
         Check.eq("pending 2", conditions(a, m, 2, TODAY, "104:1111", 15));
-        // one submission per relayer and period; a third period drops the oldest, one older than both is `time`
-        Check.throwsPrefix("limit", () -> conditions(a, m, 1, TODAY, "104:1111", 15));
+        // one submission per relayer and period: the same list again records nothing, another is `limit`
+        Check.eq("pending 2", conditions(a, m, 1, TODAY, "104:1111", 15));
+        Check.throwsPrefix("limit", () -> conditions(a, m, 1, TODAY, "104:1110", 15));
+        Check.throwsPrefix("limit", () -> conditions(a, m, 1, TODAY, "104:1111,105:1111", 15));
     }
 
     static void testConditionDivergenceTwoDaysIsRewardsOnly() {

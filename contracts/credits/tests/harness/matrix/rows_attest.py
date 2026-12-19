@@ -37,7 +37,7 @@ class Env:
             if target != "Attest(unlinked)":
                 assert c.relay(self.who, aenv.genesis_cert(self.signer, self.members, self.set_hash)) == "applied"
             if target == "Attest(retireVersion)":
-                assert c.relay(self.who, self.signer.cert("Decision", decision_values(90, aenv.K_ADMIT, "2.0.0", ""),
+                assert c.relay(self.who, self.signer.cert("Decision", decision_values(90, aenv.K_ADMIT, "2.0.0", "", at=self.clock.now),
                                                           "2.0.0|")) == "applied"
             self._made[target] = c
         return self._made[target]

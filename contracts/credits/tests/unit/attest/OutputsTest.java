@@ -266,7 +266,6 @@ final class OutputsTest {
         p.prune(T0 + 14 * DAY, seqs);
         Check.eq(0, p.versions.size());
         Check.eq(1, seqs.size());
-        Check.eq(9L, p.verFloor);
         // at most 16 versions
         CsUsdcAttest.Policy q = new CsUsdcAttest.Policy();
         for (int i = 0; i < 16; i++) {

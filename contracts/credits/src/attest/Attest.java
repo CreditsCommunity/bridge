@@ -99,7 +99,8 @@
 
         /**
          * conditions: parses the payload, records the submission and decides every element of it by the rule now (a
-         * decided element is final); a day that is decided for a subject updates its runs. Returns "accepted" when
+         * decided element is final); a day that is decided for a subject updates its runs. The same payload again records
+         * nothing and is judged by the rule of now (§5.9.1: a threshold that dropped decides it); another is `limit`. Returns "accepted" when
          * every definite value of the payload is decided, else "pending k" (k submitters counted).
          */
         String conditions(Mirror mir, int me, long period, String payload, long today, long attesters, int n) {
@@ -142,7 +143,10 @@
                 subjects[i] = s;
             }
             tallies.removeBefore(K_CONDITIONS, today - 1);
-            tallies.submitElements(K_CONDITIONS, period, me, subjects, values, Mirror.MAX, ELEMS, PERIODS);
+            boolean resend = tallies.sameElements(K_CONDITIONS, period, me, subjects, values, Mirror.MAX, ELEMS);
+            if (!resend) {
+                tallies.submitElements(K_CONDITIONS, period, me, subjects, values, Mirror.MAX, ELEMS, PERIODS);
+            }
             int definite = 0;
             int open = 0;
             for (int i = 0; i < subjects.length; i++) {
@@ -158,7 +162,7 @@
                             long[] m = tallies.masks(K_CONDITIONS, period, s, k);
                             diverged((d == Tallies.YES ? m[1] : m[0]) & attesters, period, s, k);
                         }
-                    } else if (tallies.differs(K_CONDITIONS, period, me, s, k)) {
+                    } else if (!resend && tallies.differs(K_CONDITIONS, period, me, s, k)) {
                         diverged(1L << me & attesters, period, s, k);
                     }
                     if (values[i][k] >= 0) {

@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.join(_here, "..", "harness", "token"))
 import renv  # noqa: E402
 
 DAY = renv.DAY
-TALLY, ATTEST, MINT, TOKEN = 6, 5, 9, 1
+TALLY, ATTEST, MINT, TOKEN, REWARDS = 6, 5, 9, 1, 10
 # the synthetic worst case of unit/registry/StateBudgetTest (583,844 B, Task 26) with a little room
 state_target = 590_000
 consts = {}
@@ -252,14 +252,14 @@ def derive_refresh(env, b):
     inactive = []
     for x in list(b.live):
         sg = b.sign_with(b.maj())
-        assert b.r.relay(sg.cert("RelayerFlag", [TALLY, 1, x.node, 1, True, env.clock.now])) == "applied"
+        assert b.r.relay(sg.cert("RelayerFlag", [REWARDS, 1, x.node, 1, True, env.clock.now])) == "applied"
         if b.r.status(x)["status"] == renv.INACTIVE:
             b.live.remove(x)
             inactive.append(x)
     assert inactive and b.live
     _s["waiting"] = list(b.live)
     sg = b.sign_with(b.maj())
-    assert b.r.relay(sg.cert("RelayerFlag", [TALLY, 2, inactive[0].node, 1, False, env.clock.now])) == "applied"
+    assert b.r.relay(sg.cert("RelayerFlag", [REWARDS, 2, inactive[0].node, 1, False, env.clock.now])) == "applied"
     env.save("refresh")
 
 
@@ -267,7 +267,7 @@ def derive_decisions(env, b):
     sg = b.sign_with(b.maj())
     have = 15                                          # the 15 admitVersion decisions are 15 subjects
     for j in range(256 - have):
-        c = sg.cert("Decision", [1000 + j, 9, 1, certs.payload_hash(f"k{j}"), certs.payload_hash(""), 0], f"k{j}|")
+        c = sg.cert("Decision", [1000 + j, 9, 1, certs.payload_hash(f"k{j}"), certs.payload_hash(""), env.clock.now], f"k{j}|")
         assert b.r.relay(c) == "applied"
     env.save("decisions")
 
@@ -301,10 +301,10 @@ def calls(env):
     out.append(Call("relay Decision retireVersion, 33 signatures", CALLER, "relay", args(retire), Answer("applied")))
     admit17 = sg33.cert("Decision", [301, 2, 1, certs.payload_hash("9.9.9"), certs.payload_hash(""), clock.now], "9.9.9|")
     out.append(Call("relay Decision admitVersion, the 17th version", CALLER, "relay", args(admit17), Refused("limit: versions")))
-    d257 = sg33.cert("Decision", [302, 9, 1, certs.payload_hash("k999"), certs.payload_hash(""), 0], "k999|")
+    d257 = sg33.cert("Decision", [302, 9, 1, certs.payload_hash("k999"), certs.payload_hash(""), clock.now], "k999|")
     out.append(Call("relay Decision, the 257th subject", CALLER, "relay", args(d257), Refused("limit: decision subjects"),
                     state="decisions"))
-    d_known = sg33.cert("Decision", [2000, 9, 2, certs.payload_hash("k7"), certs.payload_hash(""), 0], "k7|")
+    d_known = sg33.cert("Decision", [2000, 9, 2, certs.payload_hash("k7"), certs.payload_hash(""), clock.now], "k7|")
     out.append(Call("relay Decision, a known subject at 256", CALLER, "relay", args(d_known), Answer("applied"),
                     state="decisions"))
     out.append(Call("updateStatus (waiting participation flags)", CALLER, "updateStatus", (cm.L(b.ids[_s["waiting"][0].label]),),

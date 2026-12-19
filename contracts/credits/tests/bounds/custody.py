@@ -92,13 +92,13 @@ def build_max(env):
                 n += 1                      # a key that did not fit in the history is `proof`: skipped
     assert n == CLAIMS, n
     # 4. a pending decision (a lowering of the depth waits 7 days)
-    assert relay(env, decision(sg, 1, "creditsConfirmations", "12")).startswith("applied")
-    assert relay(env, decision(sg, 2, "creditsConfirmations", "11", seq=2)).startswith("pending ")
+    assert relay(env, decision(env, sg, 1, "creditsConfirmations", "12")).startswith("applied")
+    assert relay(env, decision(env, sg, 2, "creditsConfirmations", "11", seq=2)).startswith("pending ")
     _s.update(sg=sg, nonce=nonce, keysets=keysets, last=last, nclaims=n)
 
 
-def decision(sg, pid, key, value, seq=1):
-    return sg.cert("Decision", [pid, 1, seq, certs.payload_hash(key), certs.payload_hash(value), 0], f"{key}|{value}",
+def decision(env, sg, pid, key, value, seq=1):
+    return sg.cert("Decision", [pid, 1, seq, certs.payload_hash(key), certs.payload_hash(value), env.clock.now], f"{key}|{value}",
                    signers=list(range(33)))
 
 
@@ -138,7 +138,7 @@ def calls(env):
              args(sg.signer_set(nonce + 1, nxt, signers=list(range(43)))), Answer("applied")),
         Call("relay SignerSet, 64 signatures", RELAYER, "relay", args(sg.signer_set(nonce + 1, nxt)),
              Answer("applied")),
-        Call("relay Decision param, 33 signatures", RELAYER, "relay", args(decision(sg, 3, "creditsConfirmations", "13", 3)),
+        Call("relay Decision param, 33 signatures", RELAYER, "relay", args(decision(env, sg, 3, "creditsConfirmations", "13", 3)),
              Answer("applied")),
     ]
     assert n == 64

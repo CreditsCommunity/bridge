@@ -112,11 +112,11 @@ class Ctx:
         assert relay(env, cert) == "applied"
 
 
-def decision(c, pid, kind, key, value, seq=1):
+def decision(env, c, pid, kind, key, value, seq=1):
     """Signed by the majority of the copy (minDeposit: two thirds, spec §5.4)."""
     n = len(c.members)
     need = -(-2 * n // 3) if kind == menv.K_MIN_DEPOSIT else n // 2 + 1
-    return c.sg.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value), 0],
+    return c.sg.cert("Decision", [pid, kind, seq, certs.payload_hash(key), certs.payload_hash(value), env.clock.now],
                      f"{key}|{value}", signers=list(range(need)))
 
 
@@ -161,12 +161,12 @@ def build_max(env):
     assert c.report(env, mm, other_cert(c.sg, mm, 9, None)) == "mismatch"
     env.save("mismatch")
     h = env.get("getMismatch").split("|")[1]
-    assert relay(env, decision(c, 1, menv.K_CONFLICT, str(mm), h)) == "applied"
+    assert relay(env, decision(env, c, 1, menv.K_CONFLICT, str(mm), h)) == "applied"
     # 7. the pending raises and the lowering applied at once
     for pid, (k, v) in enumerate((("bridgeFee", "0.06"), ("conversionRate", "0.03"), ("conversionMin", "2"),
                                   ("conversionMax", "25"), ("swapFee", "0.002")), start=2):
-        assert relay(env, decision(c, pid, menv.K_PARAM, k, v)).startswith("pending ")
-    assert relay(env, decision(c, 10, menv.K_MIN_DEPOSIT, "", "6")) == "applied"
+        assert relay(env, decision(env, c, pid, menv.K_PARAM, k, v)).startswith("pending ")
+    assert relay(env, decision(env, c, 10, menv.K_MIN_DEPOSIT, "", "6")) == "applied"
     c.view(env, c.next)
     assert env.get("getMismatch") == ""
     _s.update(mm=mm, last=last, total=total)
@@ -192,14 +192,14 @@ def calls(env):
              args(sg.signer_set(c.nonce + 1, nxt, signers=list(range(43)))), Answer("applied")),
         Call("relay SignerSet, 64 signatures", RELAYER, "relay", args(sg.signer_set(c.nonce + 1, nxt)),
              Answer("applied")),
-        Call("relay Decision block, 33 signatures", RELAYER, "relay", args(decision(c, 50, menv.K_BLOCK, "", "")),
+        Call("relay Decision block, 33 signatures", RELAYER, "relay", args(decision(env, c, 50, menv.K_BLOCK, "", "")),
              Answer("applied")),
         Call("relay Decision param, a lowering", RELAYER, "relay",
-             args(decision(c, 51, menv.K_PARAM, "bridgeFee", "0.04", seq=3)), Answer("applied")),
+             args(decision(env, c, 51, menv.K_PARAM, "bridgeFee", "0.04", seq=3)), Answer("applied")),
         Call("relay Decision minDeposit, two thirds", RELAYER, "relay",
-             args(decision(c, 52, menv.K_MIN_DEPOSIT, "", "7", seq=2)), Answer("applied")),
+             args(decision(env, c, 52, menv.K_MIN_DEPOSIT, "", "7", seq=2)), Answer("applied")),
         Call("relay Decision conflict", RELAYER, "relay",
-             args(decision(c, 53, menv.K_CONFLICT, str(mm), minted_hash)),
+             args(decision(env, c, 53, menv.K_CONFLICT, str(mm), minted_hash)),
              Answer("applied"), state="mismatch"),
     ]
     getters = [("getState", ()), ("getParams", ()), ("getMint", (env.L(last),)), ("getMintedBelow", ()),

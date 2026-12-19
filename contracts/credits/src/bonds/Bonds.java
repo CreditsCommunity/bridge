@@ -534,16 +534,6 @@
             return i < 0 ? -1 : i * SL;
         }
 
-        /** The offset of the latest slash record of node, or -1. */
-        int latest(byte[] node) {
-            for (int o = slashes.length - SL; o >= 0; o -= SL) {
-                if (Recs.cmp(slashes, o + 8, node, 32) == 0) {
-                    return o;
-                }
-            }
-            return -1;
-        }
-
         long left(int o) {
             return Recs.getLong(slashes, o + 108);
         }

@@ -51,7 +51,7 @@ def test_normal_every_method_open_no_pause(deploy, clock):
     b.c.ok(f[0].node, "appeal", cm.L(0), cm.S(EVIDENCE))
     assert b.decide(1, K_BOND, "", "60000.000000") == "applied"
     assert b.decide(2, K_RESERVE, "0", "uphold") == "applied"
-    assert b.decide(3, K_RESERVE, f[0].b58, "prover").startswith("pending")
+    assert b.decide(3, K_RESERVE, "0:p", "prover").startswith("pending")
     clock.advance(days=30)
     b.c.ok(b.relayer, "releaseExcessBond", cm.S(f[1].b58))
     b.c.ok(b.relayer, "payReserve", cm.L(3), cm.I(0))
@@ -71,7 +71,7 @@ def test_blocked_columns(deploy, clock):
     assert b.slash(f[11], 0) == "applied"
     b.c.ok(f[11].node, "appeal", cm.L(0), cm.S(EVIDENCE))
     assert b.slash(f[10], 1) == "applied"
-    assert b.decide(3, K_RESERVE, f[10].b58, "prover").startswith("pending")
+    assert b.decide(3, K_RESERVE, "1:p", "prover").startswith("pending")
     assert b.decide(4, K_BLOCK, "", "") == "applied"
     # closed while blocked
     assert b.c.fails(d.node, "payable", cm.D("10000"), cm.h.v_bytes(b"bond"), prefix="blocked") == "blocked: closed"

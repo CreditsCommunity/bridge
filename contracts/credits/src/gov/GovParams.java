@@ -249,7 +249,7 @@
                         }
                     } else {
                         need(value.equals("return") || value.equals("prover"), "reserve");
-                        wallet(key);
+                        need(key.matches("[0-9]{1,18}:" + value.charAt(0) + ""), "reserve");     // a slashId and r or p, one subject each
                     }
                     return;
                 case K_VOID:

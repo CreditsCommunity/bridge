@@ -23,7 +23,7 @@ final class SlashTest {
     }
 
     static void slash(CsUsdcGov.Gov g, long id, int node, long cs, long now) {
-        g.slashed(id, wallet(node), String.format("0x%040x", node + 1), now - 5, wallet(90 + node), cs, now);
+        g.slashed(id, wallet(node), String.format("0x%040x", node + 1), now, wallet(90 + node), cs, now);
     }
 
     // ---- the records -------------------------------------------------------------------------------
@@ -68,24 +68,26 @@ final class SlashTest {
         // uphold and cancel by slashId need no record (Gov may not hold the Slashed); return and prover for a node
         // Gov holds no record of are allowed (an early return; a withheld Slashed)
         g.propose("reserve", "777", "uphold", GovTest.node(0), now);
-        g.propose("reserve", text(7), "return", GovTest.node(1), now);
-        g.propose("reserve", text(7), "prover", GovTest.node(2), now);
+        g.propose("reserve", "777:r", "return", GovTest.node(1), now);
+        g.propose("reserve", "777:p", "prover", GovTest.node(2), now);
+        Check.throwsPrefix("mismatch", () -> g.propose("reserve", "777:p", "return", GovTest.node(2), now));      // the key says which
+        Check.throwsPrefix("mismatch", () -> g.propose("reserve", text(7), "return", GovTest.node(2), now));      // a node wallet is no key
         // a held slash: return is allowed early (an early return), until it is pooled
         slash(g, 1, 3, 10_000_000L, now - 31 * DAY);
-        g.propose("reserve", text(3), "return", GovTest.node(3), now);
+        g.propose("reserve", "1:r", "return", GovTest.node(3), now);
         long late = T0 + 90 * DAY;
-        Check.throwsPrefix("state", () -> g.propose("reserve", text(3), "return", GovTest.node(4), late));
-        Check.throwsPrefix("state", () -> g.propose("reserve", text(3), "prover", GovTest.node(4), late));
+        Check.throwsPrefix("state", () -> g.propose("reserve", "1:r", "return", GovTest.node(4), late));
+        Check.throwsPrefix("state", () -> g.propose("reserve", "1:p", "prover", GovTest.node(4), late));
         // a slash of another node stays proposable; the pool reimburse needs a pooled slash
         slash(g, 2, 4, 10_000_000L, late);
-        g.propose("reserve", text(4), "return", GovTest.node(5), late);
+        g.propose("reserve", "2:r", "return", GovTest.node(5), late);
         String h = "reimburse|0x" + "ab".repeat(32);
         g.propose("reserve", "pool", h, GovTest.node(6), late);
         CsUsdcGov.Gov h0 = GovTest.fresh();
         slash(h0, 1, 3, 10_000_000L, T0);
         Check.throwsPrefix("state", () -> h0.propose("reserve", "pool", h, GovTest.node(0), T0 + 89 * DAY));
         h0.propose("reserve", "pool", h, GovTest.node(0), T0 + 90 * DAY);
-        // a reimburse to a wallet is as before
+        // a reimburse to a wallet is as before (its own subject, never a slash's)
         g.propose("reserve", text(9), h, GovTest.node(0), late);
     }
 
@@ -95,17 +97,17 @@ final class SlashTest {
         CsUsdcGov.Chan[] e = GovTest.ends();
         slash(g, 1, 3, 10_000_000L, T0);
         long now = T0 + 14 * DAY;
-        long p = g.propose("reserve", text(3), "prover", GovTest.node(0), T0);
-        long r = g.propose("reserve", text(3), "return", GovTest.node(1), T0 + 7 * DAY);
+        long p = g.propose("reserve", "1:p", "prover", GovTest.node(0), T0);
+        long r = g.propose("reserve", "1:r", "return", GovTest.node(1), T0);
         GovTest.yes(g, p, 0, 5, T0, m);
-        GovTest.yes(g, r, 0, 5, T0 + 7 * DAY, m);
+        GovTest.yes(g, r, 0, 5, T0, m);
         Check.eq("executed", GovTest.exec(g, p, now, m, e));
         Check.isTrue(g.slashes.get(1L).proverPaid && !g.slashes.get(1L).returned);
-        Check.eq("executed", GovTest.exec(g, r, now + 21 * DAY + HOUR_MS, m, e));    // one subject: the second waits 21 d + 1 h
+        Check.eq("executed", GovTest.exec(g, r, now, m, e));    // two subjects: both at once
         Check.isTrue(g.slashes.get(1L).returned);
         Check.eq(2L, e[CsUsdcGov.DECISIONS + 5].count);          // Bonds
         // the return and the prover share took all of it: pooled from 30 days after arrival, no new return
-        Check.throwsPrefix("state", () -> g.propose("reserve", text(3), "return", GovTest.node(2), now + 22 * DAY));
+        Check.throwsPrefix("state", () -> g.propose("reserve", "1:r", "return", GovTest.node(2), T0 + 30 * DAY));
     }
 
     // ---- the automatic prover proposal ---------------------------------------------------------------------
@@ -121,7 +123,7 @@ final class SlashTest {
         Check.eq(1, g.props.size());
         CsUsdcGov.Gov.Prop p = g.props.get(0L);
         Check.eq("prover", p.value);
-        Check.eq(text(3), p.key);
+        Check.eq("1:p", p.key);
         Check.eq(CsUsdcGov.GovParams.K_RESERVE, p.kind);
         Check.isTrue(p.two);
         Check.eq(0, g.lazy(T0 + 30 * DAY, b));                    // once
@@ -134,7 +136,7 @@ final class SlashTest {
         Check.eq(0, h.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
         CsUsdcGov.Gov k = GovTest.fresh();
         slash(k, 1, 3, 10_000_000L, T0);
-        k.propose("reserve", text(3), "prover", GovTest.node(0), T0 + 20 * DAY);
+        k.propose("reserve", "1:p", "prover", GovTest.node(0), T0 + 20 * DAY);
         Check.eq(0, k.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
         Check.isTrue(!k.slashes.get(1L).autoMade);                  // skipped this run only
         // the other proposal fails (never passed): the automatic one is still made
@@ -189,7 +191,6 @@ final class SlashTest {
             slash(g, id, (int) (id % 50), 1_000_000L, t);
             t += 91 * DAY;                                         // every older record is pooled when the next arrives
             Check.isTrue(g.slashes.size() <= 64 && g.slashEvicted.size() <= CsUsdcGov.Gov.MAX_TOMBSTONES);
-            Check.isTrue(g.poolNodes.size() <= CsUsdcGov.Gov.MAX_TOMBSTONES);
         }
         // an evicted id is applied for good (replay refused) as long as it is tombstoned or below the floor
         Check.throwsPrefix("done", () -> slash(g, 1, 1, 1_000_000L, T0 + 10_000 * DAY));
@@ -205,18 +206,18 @@ final class SlashTest {
             slash(g, i, i, 1_000_000L, T0 + i);
         }
         long late = T0 + 91 * DAY;
-        Check.throwsPrefix("state", () -> g.propose("reserve", text(0), "return", GovTest.node(0), late));    // pooled, held
-        slash(g, 100, 70, 1_000_000L, late);                      // evicts the oldest pooled record: node 0's
+        Check.throwsPrefix("state", () -> g.propose("reserve", "0:r", "return", GovTest.node(0), late));    // pooled, held
+        slash(g, 100, 70, 1_000_000L, late);                      // evicts the oldest pooled record: slash 0
         Check.isTrue(!g.slashes.containsKey(0L));
-        Check.throwsPrefix("state", () -> g.propose("reserve", text(0), "return", GovTest.node(0), late));
-        Check.throwsPrefix("state", () -> g.propose("reserve", text(0), "prover", GovTest.node(1), late));
-        g.propose("reserve", text(70), "return", GovTest.node(2), late);               // another node stays open
-        // a new slash of the node makes it proposable again (an unpooled record is held)
+        Check.throwsPrefix("state", () -> g.propose("reserve", "0:r", "return", GovTest.node(0), late));    // its tombstone keeps it refused
+        Check.throwsPrefix("state", () -> g.propose("reserve", "0:p", "prover", GovTest.node(1), late));
+        g.propose("reserve", "100:r", "return", GovTest.node(2), late);                // an unpooled slash stays open
+        // a new slash of the same node is another id: proposable
         slash(g, 101, 0, 1_000_000L, late);
-        g.propose("reserve", text(0), "return", GovTest.node(3), late);
+        g.propose("reserve", "101:r", "return", GovTest.node(3), late);
     }
 
-    // ---- fix round 1: Gov follows what Bonds does ----------------------------------------------------------------------
+    // ---- fix round 2: Bonds' per-slash decisions, Gov proposes per slash ------------------------------------------------
 
     /** I-1: an early return leaves the prover's 10 %: no pooling at 30 d, and the automatic prover is still made. */
     static void testEarlyReturnKeepsTheProverShareAndTheAutoProver() {
@@ -224,65 +225,121 @@ final class SlashTest {
         CsUsdcGov.Members m = GovTest.members(7);
         CsUsdcGov.Chan[] e = GovTest.ends();
         slash(g, 1, 3, 10_000_000L, T0);
-        long r = g.propose("reserve", text(3), "return", GovTest.node(0), T0);
+        long r = g.propose("reserve", "1:r", "return", GovTest.node(0), T0);
         GovTest.yes(g, r, 0, 5, T0, m);
         Check.eq("executed", GovTest.exec(g, r, T0 + 14 * DAY, m, e));
         Check.isTrue(g.slashes.get(1L).returned && !g.slashes.get(1L).proverPaid);
         Check.isTrue(!g.pooled(g.slashes.get(1L), T0 + 30 * DAY));              // not "all of it"
         Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));      // the automatic prover is made
-        g.propose("reserve", text(3), "prover", GovTest.node(1), T0 + 30 * DAY);
+        g.propose("reserve", "1:p", "prover", GovTest.node(1), T0 + 30 * DAY);
     }
 
-    /** I-2: return and prover act on the node's latest slash (Bonds' `latest`), as the rules do. */
-    static void testReturnAndProverActOnTheLatestSlashOnly() {
+    /** Bonds keys return and prover by slash: each slash of a node gets its own automatic prover, and a decision marks only its slash. */
+    static void testReturnAndProverAreKeyedBySlash() {
         CsUsdcGov.Gov g = GovTest.fresh();
         CsUsdcGov.Members m = GovTest.members(7);
         CsUsdcGov.Chan[] e = GovTest.ends();
         slash(g, 1, 3, 10_000_000L, T0);
-        slash(g, 2, 3, 10_000_000L, T0 + 20 * DAY);
-        // the automatic prover is for the latest slash only (S1's arrival is 30 days old, S2's is not)
-        Check.eq(0, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
+        slash(g, 2, 3, 10_000_000L, T0 + 20 * DAY);                              // the same node, a newer slash
+        Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));      // S1's own prover, not S2's yet
+        Check.eq("1:p", g.props.get(0L).key);
+        GovTest.yes(g, 0L, 0, 5, T0 + 30 * DAY, m);                              // passed: still open at day 50
         Check.eq(1, g.lazy(T0 + 50 * DAY, new CsUsdcGov().core.budget()));
-        long p = g.propose("reserve", text(3), "prover", GovTest.node(0), T0 + 50 * DAY);
-        GovTest.yes(g, p, 0, 5, T0 + 50 * DAY, m);
-        Check.eq("executed", GovTest.exec(g, p, T0 + 64 * DAY, m, e));
+        Check.eq("2:p", g.props.get(1L).key);
+        GovTest.yes(g, 1L, 0, 5, T0 + 50 * DAY, m);
+        Check.eq("executed", GovTest.exec(g, 1L, T0 + 64 * DAY, m, e));
         Check.isTrue(g.slashes.get(2L).proverPaid && !g.slashes.get(1L).proverPaid);
-        // S1 is pooled at 90 d, S2 (the latest) is not: the node is still proposable, as Bonds acts on S2
+        // each slash is pooled on its own date: S1 at 90 d, S2 later; the older one is refused, the newer is not
         long later = T0 + 95 * DAY;
         Check.isTrue(g.pooled(g.slashes.get(1L), later) && !g.pooled(g.slashes.get(2L), later));
-        g.propose("reserve", text(3), "return", GovTest.node(2), later);
-        // the latest pooled: refused even though an older one is... also pooled; and when only the OLDER is unpooled, still refused
-        CsUsdcGov.Gov h = GovTest.fresh();
-        slash(h, 1, 3, 10_000_000L, T0 + 60 * DAY);
-        slash(h, 2, 3, 10_000_000L, T0);                                        // an older arrival with the greater id
-        Check.isTrue(h.latest(wallet(3)) == h.slashes.get(2L));
-        Check.throwsPrefix("state", () -> h.propose("reserve", text(3), "return", GovTest.node(0), T0 + 91 * DAY));
+        Check.throwsPrefix("state", () -> g.propose("reserve", "1:r", "return", GovTest.node(2), later));
+        g.propose("reserve", "2:r", "return", GovTest.node(2), later);
     }
 
-    /** I-4: a second payout decision on one subject waits until the first is past Bonds' delay (21 d after it was executed). */
-    static void testSecondPayoutDecisionOfASubjectWaitsForTheFirst() {
+    /** Return and prover of one slash are two subjects: both execute the same day, nothing is held (the Gov hold is gone). */
+    static void testReturnAndProverOfOneSlashBothExecuteAtOnce() {
         CsUsdcGov.Gov g = GovTest.fresh();
         CsUsdcGov.Members m = GovTest.members(7);
         CsUsdcGov.Chan[] e = GovTest.ends();
-        long r = g.propose("reserve", text(3), "return", GovTest.node(0), T0);
-        long p = g.propose("reserve", text(3), "prover", GovTest.node(1), T0 + 7 * DAY);   // its window reaches past the hold
-        long o = g.propose("reserve", text(4), "prover", GovTest.node(2), T0);              // another subject
+        long r = g.propose("reserve", "3:r", "return", GovTest.node(0), T0);
+        long p = g.propose("reserve", "3:p", "prover", GovTest.node(1), T0);
         GovTest.yes(g, r, 0, 5, T0, m);
-        GovTest.yes(g, p, 0, 5, T0 + 7 * DAY, m);
-        GovTest.yes(g, o, 0, 5, T0, m);
+        GovTest.yes(g, p, 0, 5, T0, m);
         long t = T0 + 14 * DAY;
         Check.eq("executed", GovTest.exec(g, r, t, m, e));
-        Check.throwsPrefix("time", () -> GovTest.exec(g, p, t + 1, m, e));
-        Check.eq("executed", GovTest.exec(g, o, t + 1, m, e));
-        Check.throwsPrefix("time", () -> GovTest.exec(g, p, t + 21 * DAY + HOUR_MS - 1, m, e));
-        Check.eq("executed", GovTest.exec(g, p, t + 21 * DAY + HOUR_MS, m, e));
-        // uphold and cancel (applied at once in Bonds) are not held
-        long u1 = g.propose("reserve", "9", "uphold", GovTest.node(3), t + 22 * DAY);
-        long u2 = g.propose("reserve", "9", "cancel", GovTest.node(4), t + 22 * DAY);
-        GovTest.yes(g, u1, 0, 5, t + 22 * DAY, m);
-        GovTest.yes(g, u2, 0, 5, t + 22 * DAY, m);
-        Check.eq("executed", GovTest.exec(g, u1, t + 22 * DAY, m, e));
-        Check.eq("executed", GovTest.exec(g, u2, t + 22 * DAY, m, e));
+        Check.eq("executed", GovTest.exec(g, p, t, m, e));
+        Check.eq(g.seqs.get("12:3:r"), g.seqs.get("12:3:p"));                     // each its own subject, the first seq of each
+        Check.isTrue(g.seqs.containsKey("12:3:r") && g.seqs.containsKey("12:3:p"));
+    }
+
+    /** N-2: an automatic prover that expired (or failed) while the slash is unpaid and unpooled is made again; a paid one is not. */
+    static void testAutoProverIsMadeAgainWhenItExpires() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        CsUsdcGov.Members m = GovTest.members(7);
+        slash(g, 1, 3, 10_000_000L, T0);
+        Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
+        long a = g.props.get(0L).id;
+        GovTest.yes(g, a, 0, 5, T0 + 30 * DAY, m);                                   // passed, never executed
+        long end = T0 + 30 * DAY + CsUsdcGov.Gov.VOTING_MS + CsUsdcGov.Gov.EXEC_MS;
+        Check.eq(0, g.lazy(end, new CsUsdcGov().core.budget()));                    // the window is still open
+        Check.eq(1, g.lazy(end + 1, new CsUsdcGov().core.budget()));                // expired: made again
+        Check.eq(2, g.props.size());
+        Check.eq("1:p", g.props.get(1L).key);
+        Check.eq(0, g.lazy(end + 2, new CsUsdcGov().core.budget()));                // once per expiry
+        // an expired one of a slash that is pooled by then, or paid, is not made again
+        CsUsdcGov.Gov h = GovTest.fresh();
+        slash(h, 1, 3, 10_000_000L, T0);
+        Check.eq(1, h.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
+        Check.eq(0, h.lazy(T0 + 90 * DAY, new CsUsdcGov().core.budget()));
+    }
+
+    /** The pooling date is max(slashedAt, uphold's executedAt) + 90 d: Bonds' guard date (a Slashed that arrived late is pooled by its own slashedAt). */
+    static void testPoolingDateCountsFromSlashedAtAndTheUphold() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        g.slashed(1, wallet(3), "0x" + "01".repeat(20), T0, wallet(93), 10_000_000L, T0 + 60 * DAY);     // arrived 60 d late
+        Check.isTrue(!g.pooled(g.slashes.get(1L), T0 + 90 * DAY - 1));
+        Check.isTrue(g.pooled(g.slashes.get(1L), T0 + 90 * DAY));
+        g.slashes.get(1L).appealSeen = T0 + 80 * DAY;
+        Check.isTrue(!g.pooled(g.slashes.get(1L), T0 + 170 * DAY - 1));
+        Check.isTrue(g.pooled(g.slashes.get(1L), T0 + 170 * DAY));
+    }
+
+    /** I-3: pooling counts from the `uphold` Gov executed (Bonds records its executedAt); the automatic prover is made again. */
+    static void testUpholdMovesPoolingAndRearmsTheAutoProver() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        CsUsdcGov.Members m = GovTest.members(7);
+        CsUsdcGov.Chan[] e = GovTest.ends();
+        slash(g, 1, 3, 10_000_000L, T0);
+        Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));     // made, but Bonds refuses a prover under appeal
+        g.slashes.get(1L).proverPaid = true;                                    // Gov marked it executed
+        long up = g.propose("reserve", "1", "uphold", GovTest.node(0), T0 + 79 * DAY);
+        GovTest.yes(g, up, 0, 5, T0 + 79 * DAY, m);
+        Check.eq("executed", GovTest.exec(g, up, T0 + 80 * DAY - 1, m, e));
+        Check.eq(T0 + 80 * DAY - 1, g.slashes.get(1L).appealSeen);
+        Check.isTrue(!g.slashes.get(1L).proverPaid && !g.slashes.get(1L).returned);
+        Check.isTrue(!g.pooled(g.slashes.get(1L), T0 + 90 * DAY));              // the 90 days count from the uphold
+        Check.isTrue(g.pooled(g.slashes.get(1L), T0 + 170 * DAY - 1));
+        Check.eq(0, g.lazy(T0 + 109 * DAY, new CsUsdcGov().core.budget()));
+        Check.eq(1, g.lazy(T0 + 110 * DAY, new CsUsdcGov().core.budget()));    // 30 days after the uphold
+    }
+
+    /** Subjects are kept 14 d + 1 h (Bonds' own table does the same): no per-subject hold remains. */
+    static void testSubjectsAreKeptAsLongAsBondsKeepsThem() throws java.io.IOException {
+        String src = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of("../src/lib/Decisions.java")));
+        Check.eq(constant(src, "EXPIRE_MS") + constant(src, "SKEW_MS"), CsUsdcGov.Gov.SUBJECT_IDLE_MS);
+    }
+
+    /** The reserve decisions of a slash: `uphold` and `cancel` by slashId, return and prover by `<slashId>:r|p`, reimburse of `pool`. */
+    static void testReserveKeyFormats() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        String h = "reimburse|0x" + "ab".repeat(32);
+        g.propose("reserve", "5", "uphold", GovTest.node(0), T0);
+        g.propose("reserve", "5:r", "return", GovTest.node(0), T0);
+        Check.throwsPrefix("mismatch", () -> g.propose("reserve", "5", "return", GovTest.node(0), T0));
+        Check.throwsPrefix("mismatch", () -> g.propose("reserve", "5:r", "prover", GovTest.node(0), T0));
+        Check.throwsPrefix("mismatch", () -> g.propose("reserve", "5:r", "uphold", GovTest.node(0), T0));
+        Check.throwsPrefix("mismatch", () -> g.propose("reserve", "5:x", "return", GovTest.node(0), T0));
+        Check.throwsPrefix("address", () -> g.propose("reserve", "5", h, GovTest.node(0), T0));      // a slashId is no reimburse key
     }
 
     /** The value of `static final long NAME = a[L] * b[L];` or `= a[L];` in src (numbers may have underscores). */
@@ -293,48 +350,13 @@ final class SlashTest {
         return m.group(2) == null ? v : v * Long.parseLong(m.group(2).replace("_", ""));
     }
 
-    /** I-4: the subject is remembered 21 d + 1 h (not 14 d): the hold cannot be lost to the idle eviction. */
-    static void testSubjectsAreKeptUntilTheHoldIsOver() throws java.io.IOException {
-        Check.eq(21 * DAY + CsUsdcGov.Gov.SKEW_MS, CsUsdcGov.Gov.SUBJECT_IDLE_MS);
-        // derived from the constants of the lib Decisions Bonds runs: the 7-day delay, the 14-day age and the 1 h skew
-        String src = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of("../src/lib/Decisions.java")));
-        long delay = constant(src, "DELAY_MS");
-        long expire = constant(src, "EXPIRE_MS");
-        long skew = constant(src, "SKEW_MS");
-        Check.eq(delay + expire + skew, CsUsdcGov.Gov.HOLD_MS);
-        Check.eq(CsUsdcGov.Gov.SUBJECT_IDLE_MS, CsUsdcGov.Gov.HOLD_MS);
-    }
-
-    /** I-3: pooling counts from the later of the arrival and the `uphold` Gov executed; the automatic prover is made again. */
-    static void testUpholdMovesPoolingAndRearmsTheAutoProver() {
-        CsUsdcGov.Gov g = GovTest.fresh();
-        CsUsdcGov.Members m = GovTest.members(7);
-        CsUsdcGov.Chan[] e = GovTest.ends();
-        slash(g, 1, 3, 10_000_000L, T0);
-        Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));     // made, but relayers do not sign it under appeal
-        long up = g.propose("reserve", "1", "uphold", GovTest.node(0), T0 + 79 * DAY);
-        GovTest.yes(g, up, 0, 5, T0 + 79 * DAY, m);
-        Check.eq("executed", GovTest.exec(g, up, T0 + 80 * DAY - 1, m, e));
-        Check.eq(T0 + 80 * DAY - 1, g.slashes.get(1L).appealSeen);
-        Check.isTrue(!g.pooled(g.slashes.get(1L), T0 + 90 * DAY));              // the 90 days count from the uphold
-        Check.isTrue(g.pooled(g.slashes.get(1L), T0 + 170 * DAY - 1));
-        Check.eq(0, g.lazy(T0 + 109 * DAY, new CsUsdcGov().core.budget()));
-        Check.eq(1, g.lazy(T0 + 110 * DAY, new CsUsdcGov().core.budget()));    // 30 days after the uphold
-    }
-
-    /** M-1: no LinkedHashSet in state. */
-    static void testTombstonesAreATreeMap() {
-        CsUsdcGov.Gov g = GovTest.fresh();
-        Check.isTrue((Object) g.poolNodes instanceof java.util.TreeMap);
-    }
-
     // ---- getSlash and getApproved ---------------------------------------------------------------------------------
 
     static void testGetSlashJson() {
         CsUsdcGov.Gov g = GovTest.fresh();
         slash(g, 7, 3, 12_345_000L, T0);
         Check.eq("{\"slashId\":7,\"nodeWallet\":\"" + text(3) + "\",\"signer\":\"" + String.format("0x%040x", 4) + "\",\"slashedAt\":"
-                + (T0 - 5) + ",\"prover\":\"" + CsUsdcGov.Enc.encode(wallet(93)) + "\",\"reserveCs\":\"12.345000\",\"arrivedAt\":" + T0
+                + T0 + ",\"prover\":\"" + CsUsdcGov.Enc.encode(wallet(93)) + "\",\"reserveCs\":\"12.345000\",\"arrivedAt\":" + T0
                 + ",\"pooled\":false}", g.slashJson(7, T0));
         Check.isTrue(g.slashJson(7, T0 + 90 * DAY).endsWith("\"pooled\":true}"));
         Check.eq("", g.slashJson(8, T0));

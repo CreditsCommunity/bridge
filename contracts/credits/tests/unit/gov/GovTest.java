@@ -171,7 +171,7 @@ final class GovTest {
         }
         // reserve: uphold and cancel at once, the others wait for the end of the vote
         long up = g.propose("reserve", "7", "uphold", node(1), T0);
-        long ret = g.propose("reserve", Keys.wallet(5, 1), "return", node(1), T0);
+        long ret = g.propose("reserve", "1:r", "return", node(1), T0);
         yes(g, up, 0, 5, t, m);
         yes(g, ret, 0, 5, t, m);
         Check.eq("executed", exec(g, up, t, m, e));
@@ -299,7 +299,7 @@ final class GovTest {
         yes(g, id, 0, 5, t, m);
         Check.throwsPrefix("limit", () -> exec(g, id, t + 1, m, e));
         Check.eq(CsUsdcGov.Gov.MAX_SUBJECTS, g.seqs.size());
-        long idle = t + 21 * DAY + HOUR;
+        long idle = t + 14 * DAY + HOUR;
         // the table is idle-aged only 14 days + 1 h after its oldest application
         long id2 = g.propose("reserve", "301", "uphold", node(1), idle - 1);
         yes(g, id2, 0, 5, idle - 1, m);
@@ -321,7 +321,7 @@ final class GovTest {
         CsUsdcGov.Gov g = fresh();
         CsUsdcGov.Members m = members(7);
         CsUsdcGov.Chan[] e = ends();
-        g.slashed(1, node(9), "0x" + "01".repeat(20), T0, node(8), 1_000_000L, T0 - 91 * DAY);        // pooled: `pool` is proposable
+        g.slashed(1, node(9), "0x" + "01".repeat(20), T0 - 91 * DAY, node(8), 1_000_000L, T0 - 91 * DAY);        // pooled: `pool` is proposable
         String list = Keys.wallet(6, 1) + ":1.500000," + Keys.wallet(6, 2) + ":0.001000";
         String list2 = Keys.wallet(6, 2) + ":0.001000";
         String hash = CsUsdcGov.Enc.of(CsUsdcGov.Enc.text(list));

@@ -54,7 +54,7 @@ def test_auto_prover_proposal_30_days_after_arrival(deploy, clock):
     clock.set(t0 + 30 * DAY)
     g.propose(1, "param", "swapFee", "0.001")
     auto = [p for p in proposals(g) if p["kind"] == "reserve"]
-    assert len(auto) == 1 and auto[0]["key"] == cm.b58(NODE) and auto[0]["value"] == "prover" and auto[0]["twoThirds"] is True
+    assert len(auto) == 1 and auto[0]["key"] == "1:p" and auto[0]["value"] == "prover" and auto[0]["twoThirds"] is True
     assert auto[0]["creator"] == cm.b58(bytes(32)) and auto[0]["status"] == "open"
     g.propose(2, "param", "swapFee", "0.002")
     assert len([p for p in proposals(g) if p["kind"] == "reserve"]) == 1                   # once
@@ -63,12 +63,12 @@ def test_auto_prover_proposal_30_days_after_arrival(deploy, clock):
     clock.advance(ms=VOTING)
     assert g.execute(pid) == "executed"
     d = g.decision(pid)
-    assert d["targets"] == ["Bonds"] and d["key"] == cm.b58(NODE) and d["value"] == "prover"
+    assert d["targets"] == ["Bonds"] and d["key"] == "1:p" and d["value"] == "prover"
 
 
 def test_manual_prover_when_slashed_withheld(deploy, clock):
     g = setup(deploy, clock)
-    pid = g.propose(0, "reserve", cm.b58(NODE), "prover")                 # Gov holds no Slashed of this node
+    pid = g.propose(0, "reserve", "7:p", "prover")                              # Gov holds no Slashed of slash 7
     g.vote_n(pid, 5)
     clock.advance(ms=VOTING)
     assert g.execute(pid) == "executed"

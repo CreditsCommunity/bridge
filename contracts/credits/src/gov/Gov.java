@@ -23,19 +23,8 @@
         static final long EXEC_MS = 21L * DAY_MS;
         static final long RAISE_MS = 7L * DAY_MS;
         static final long GRACE_MS = 14L * DAY_MS;
-        /**
-         * A (kind, key) subject is kept this long after its last decision: Bonds' 7-day delay starts when a decision is delivered
-         * (within 14 d + 1 h of its execution), so a payout decision of a subject is in flight for 21 d + 1 h at most.
-         */
-        static final long SUBJECT_IDLE_MS = 21L * DAY_MS + 3_600_000L;
-        /**
-         * A second payout decision (return, prover, reimburse) of one reserve subject waits this long after the first was executed:
-         * Bonds (lib Decisions) keeps only the newest pending decision of a subject. The first can reach Bonds up to EXPIRE (14 d)
-         * + SKEW (1 h) after its executedAt (a subject Bonds does not hold: `done` from 14 d; one it holds: no later than the idle
-         * eviction 14 d + 1 h after the subject's last application, which itself lies before this decision's executedAt + 14 d), and
-         * is then pending DELAY (7 d): in flight for DELAY + EXPIRE + SKEW = 21 d + 1 h, which is also how long Gov keeps the subject.
-         */
-        static final long HOLD_MS = SUBJECT_IDLE_MS;
+        /** A (kind, key) subject is kept this long after its last decision (Bonds' own table does the same, lib Decisions IDLE_MS). */
+        static final long SUBJECT_IDLE_MS = GRACE_MS + 3_600_000L;
         /** Block-time skew between the chains; a retired version and an idle subject are dropped this long after 14 days. */
         static final long SKEW_MS = 3_600_000L;
         static final int MAX_OPEN = 32;
@@ -48,7 +37,7 @@
         static final int MAX_SLASHES = 64;
         /** At most this many automatic pay-prover proposals open at once (they use the general slots, never the reserved four). */
         static final int MAX_AUTO = 8;
-        /** Evicted slashIds and pooled node wallets remembered (each list), see slashed(). */
+        /** Evicted slashIds remembered, see slashed(). */
         static final int MAX_TOMBSTONES = 256;
         static final long AUTO_MS = 30L * DAY_MS;
         static final long POOL_RETURNED_MS = 30L * DAY_MS;
@@ -105,9 +94,10 @@
             /** An executed `return` took all of it; an executed `prover` took the prover's share. */
             boolean returned;
             boolean proverPaid;
-            /** The automatic pay-prover proposal was made (or is not due: returned, pooled, a self-proof, one open). */
+            /** The automatic pay-prover proposal (autoPid) was made, or is not due: paid, pooled, a self-proof. Cleared when it failed or expired. */
             boolean autoMade;
-            /** When Gov executed an `uphold` of it (an upper bound of the appeal's time): pooling and the auto prover count from it. */
+            long autoPid;
+            /** When Gov executed an `uphold` of it, the executedAt Bonds records as its appealAt: pooling and the auto prover count from it. */
             long appealSeen;
         }
 
@@ -119,14 +109,6 @@
          */
         final java.util.TreeSet<Long> slashEvicted = new java.util.TreeSet<>();
         long slashFloor;
-        /**
-         * The nodes whose pooled slash was evicted (at most 256, the oldest forgotten first): `return` and `prover` stay refused
-         * for them (a pooled slash never takes them again), the value the eviction's count (the smallest goes at 257). It only
-         * keeps Gov's compaction honest: Bonds itself refuses `return` and `prover` for a slash 90 days past max(slashedAt,
-         * appealAt), so a forgotten node can never send pooled CS to the slashed relayer.
-         */
-        final java.util.TreeMap<String, Long> poolNodes = new java.util.TreeMap<>();
-        long poolCount;
         long nextId;
         boolean blocked;
         boolean migrated;
@@ -261,9 +243,9 @@
 
         /**
          * The per-slash rules of a `reserve` proposal (spec §5.9.3): `uphold` and `cancel` by slashId need no record (Bonds checks
-         * the slash); `reimburse` of `pool` only when a slash of Gov's is pooled; `return` and `prover` for a node wallet are
-         * refused (`state`) when Gov holds slashes of it and every one is pooled (a node Gov holds none of: a withheld Slashed,
-         * an early return, is allowed). Checked again at execution.
+         * the slash); `reimburse` of `pool` only when a slash of Gov's is pooled; `return` and `prover` of `<slashId>:r|p` are
+         * refused (`state`) for a slash Gov holds pooled or has already evicted (it was pooled), and allowed for one Gov holds
+         * not yet pooled or has not received (a withheld Slashed, an early return). Checked again at execution.
          */
         private void reserveRules(String key, String value, long now) {
             if (value.equals("uphold") || value.equals("cancel")) {
@@ -280,34 +262,24 @@
             if (value.startsWith("reimburse|")) {
                 return;
             }
-            byte[] node = Enc.key(key);
-            Slash s = latest(node);
-            if (s != null ? pooled(s, now) : poolNodes.containsKey(Enc.encode(node))) {
+            long id = Long.parseLong(key.substring(0, key.indexOf(':')));
+            Slash s = slashes.get(id);
+            if (s != null ? pooled(s, now) : slashApplied(id)) {
                 throw Err.err("state", "pooled");
             }
-        }
-
-        /** The node's latest slash Gov holds (the greatest slashId): the one Bonds' `return` and `prover` act on. */
-        Slash latest(byte[] node) {
-            Slash r = null;
-            for (Slash s : slashes.values()) {
-                if (Arrays.equals(s.node, node) && (r == null || Long.compareUnsigned(s.id, r.id) > 0)) {
-                    r = s;
-                }
-            }
-            return r;
         }
 
         // ---- slashes -------------------------------------------------------------------------------
 
         /**
          * Pooled (compaction): 30 days after arrival once the executed decisions took all of it (`return` and the prover's share, or
-         * a self-proof), else 90 days after max(arrival, the `uphold` Gov executed: it never sees the appeal, only its upholding, an
-         * upper bound of appealAt). From then `return` and `prover` are refused and what
-         * is left is spent only by a `reimburse` of `pool`.
+         * a self-proof), else 90 days after max(slashedAt, the executedAt of the `uphold` Gov executed): the very date Bonds' guard
+         * uses (it records an applied uphold's executedAt in appealAt, and appealAt never exceeds it once upheld), so a decision
+         * Gov lets through is never refused by Bonds as pooled. From then `return` and `prover` are refused and what is left is
+         * spent only by a `reimburse` of `pool`.
          */
         boolean pooled(Slash s, long now) {
-            long from = Math.max(s.arrivedAt, s.appealSeen);
+            long from = Math.max(s.slashedAt, s.appealSeen);
             return now >= from + POOL_MS
                     || s.returned && (s.proverPaid || Arrays.equals(s.prover, s.node)) && now >= s.arrivedAt + POOL_RETURNED_MS;
         }
@@ -349,16 +321,6 @@
                 if (old.id >= slashFloor) {
                     slashEvicted.add(old.id);
                 }
-                poolNodes.put(Enc.encode(old.node), poolCount++);
-                if (poolNodes.size() > MAX_TOMBSTONES) {
-                    String oldest = null;
-                    for (java.util.Map.Entry<String, Long> t : poolNodes.entrySet()) {
-                        if (oldest == null || t.getValue() < poolNodes.get(oldest)) {
-                            oldest = t.getKey();
-                        }
-                    }
-                    poolNodes.remove(oldest);
-                }
             }
             Slash s = new Slash();
             s.id = id;
@@ -373,9 +335,10 @@
         }
 
         /**
-         * The lazy step of the slashes (one update each, charged to b): the automatic `reserve`/`prover` proposal of a slash 30
-         * days after it arrived (creator nobody; at most 8 open, only in the general slots), unless it is pooled, paid, a
-         * self-proof (no share) or a prover proposal of the node is open. Returns how many it made.
+         * The lazy step of the slashes (one update each, charged to b): the automatic `reserve`/`prover` proposal (key
+         * `<slashId>:p`) of a slash 30 days after it arrived (or after its `uphold`; creator nobody; at most 8 open, only in the
+         * general slots), unless it is pooled, paid, a self-proof (no share) or a prover proposal of the slash is open. One whose
+         * proposal failed or expired (or was dropped) and is still unpaid is made again. Returns how many it made.
          */
         int lazy(long now, Budget b) {
             int made = 0;
@@ -388,10 +351,14 @@
                 }
             }
             for (Slash s : slashes.values()) {
-                if (s.autoMade || now < Math.max(s.arrivedAt, s.appealSeen) + AUTO_MS || latest(s.node) != s) {
+                if (s.autoMade && !s.proverPaid && s.autoPid >= 0) {
+                    Prop a = props.get(s.autoPid);
+                    s.autoMade = a != null && status(a, now) < FAILED;
+                }
+                if (s.autoMade || now < Math.max(s.arrivedAt, s.appealSeen) + AUTO_MS) {
                     continue;
                 }
-                String key = Enc.encode(s.node);
+                String key = s.id + ":p";
                 boolean dup = false;
                 for (Prop p : props.values()) {
                     dup |= p.kind == GovParams.K_RESERVE && p.value.equals("prover") && p.key.equals(key) && status(p, now) < EXECUTED;
@@ -401,9 +368,10 @@
                 }
                 if (s.proverPaid || pooled(s, now) || Arrays.equals(s.prover, s.node)) {
                     s.autoMade = true;
+                    s.autoPid = -1;
                 } else if (auto < MAX_AUTO && open < MAX_OPEN - RESERVED && (props.size() < MAX_RECORDS || victim(now) != null)
                         && b.take()) {
-                    create(GovParams.K_RESERVE, key, "prover", new byte[32], now, false);
+                    s.autoPid = create(GovParams.K_RESERVE, key, "prover", new byte[32], now, false);
                     s.autoMade = true;
                     auto++;
                     open++;
@@ -651,12 +619,6 @@
                 throw Err.err("state", "list not attached");
             }
             int mask = GovParams.targets(p.kind, p.key);
-            if (p.kind == GovParams.K_RESERVE && !p.value.equals("uphold") && !p.value.equals("cancel")) {
-                Long last = seqAt.get(p.kind + ":" + p.key);       // Bonds keeps only the newest pending decision of a subject
-                if (last != null && now < last + HOLD_MS) {
-                    throw Err.err("time", "subject in flight");
-                }
-            }
             if (mask != 0) {
                 p.seq = subjectSeq(p.kind + ":" + p.key, now);
             }
@@ -710,7 +672,7 @@
                     break;
                 case GovParams.K_RESERVE:
                     if (p.value.equals("return") || p.value.equals("prover")) {
-                        Slash s = latest(Enc.key(p.key));
+                        Slash s = slashes.get(Long.parseLong(p.key.substring(0, p.key.indexOf(':'))));
                         if (s != null && !pooled(s, now)) {
                             s.returned |= p.value.equals("return");
                             s.proverPaid |= p.value.equals("prover");
@@ -718,8 +680,10 @@
                     } else if (p.value.equals("uphold")) {
                         Slash s = slashes.get(Long.parseLong(p.key));
                         if (s != null) {
-                            s.appealSeen = now;
+                            s.appealSeen = now;             // what Bonds refused while the appeal stood (a prover) is asked again
                             s.autoMade = false;
+                            s.returned = false;
+                            s.proverPaid = false;
                         }
                     }
                     break;

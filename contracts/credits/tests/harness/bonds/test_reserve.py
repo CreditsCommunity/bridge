@@ -40,8 +40,8 @@ def amount(res):
 
 def test_reserve_two_thirds_7_days_any_order(deploy, clock):
     b, f = slashed(deploy, clock)
-    later = b.decision_cert(2, K_RESERVE, f[1].b58, "prover")
-    first = b.decision_cert(1, K_RESERVE, f[0].b58, "prover")
+    later = b.decision_cert(2, K_RESERVE, "1:p", "prover")
+    first = b.decision_cert(1, K_RESERVE, "0:p", "prover")
     assert b.refused(b.signer.resign(later, [1, 2, 3, 4]), "signature") == "signature: below the threshold"  # f1 excluded
     assert b.c.relay(b.relayer, later) == f"pending {clock.now + 7 * DAY}"
     clock.advance(hours=1)
@@ -135,7 +135,7 @@ def test_self_slash_and_appeal_returns_whole_bond(deploy, clock):
 def test_slash_under_appeal_not_spent_by_reimburse_or_prover(deploy, clock):
     b, f = slashed(deploy, clock)
     b.c.ok(f[0].node, "appeal", cm.L(0), cm.S(EVIDENCE))
-    assert b.refused(b.decision_cert(1, K_RESERVE, f[0].b58, "prover"), "state") == "state: reserve"
+    assert b.refused(b.decision_cert(1, K_RESERVE, "0:p", "prover"), "state") == "state: reserve"
     w = cm.key("b-victim")
     assert reserve(b, 2, "pool", reimburse([(w, "150000.000000")])).startswith("pending")
     clock.advance(days=7)
@@ -154,10 +154,10 @@ def test_payouts_capped_at_free_reserve(deploy, clock):
     b, f = slashed(deploy, clock, 12, 4)                           # 400,000 CS, 40,000 of prover shares
     w = [cm.key(f"b-victim-{i}") for i in range(4)]
     assert reserve(b, 1, "pool", reimburse([(w[0], "360000.000000")])).startswith("pending")
-    assert reserve(b, 2, f[0].b58, "return").startswith("pending")
+    assert reserve(b, 2, "0:r", "return").startswith("pending")
     for i in (1, 2):
         assert reserve(b, 2 + i, f[i].b58, reimburse([(w[i], "360000.000000")])).startswith("pending")
-    assert b.refused(b.decision_cert(9, K_RESERVE, f[3].b58, "prover"), "limit") == "limit: payouts"
+    assert b.refused(b.decision_cert(9, K_RESERVE, "3:p", "prover"), "limit") == "limit: payouts"
     clock.advance(days=7)
     res = pay(b, 1, 0)
     assert res["ok"] and amount(res) == Decimal(360000)
@@ -166,7 +166,7 @@ def test_payouts_capped_at_free_reserve(deploy, clock):
         res = pay(b, pid, 0)
         assert res["ok"] and amount(res) == 0 and emitted(res) == []
     assert b.c.get("getReserve") == "40000.000000|40000.000000|"
-    assert reserve(b, 5, f[0].b58, "prover", seq=2).startswith("pending")
+    assert reserve(b, 5, "0:p", "prover", seq=2).startswith("pending")
     clock.advance(days=7)
     res = pay(b, 5, 0)
     assert res["ok"] and emitted(res) == [(cm.b58(PROVER), Decimal(10000))]
@@ -180,24 +180,24 @@ def test_return_to_slashed_csreturn_only(deploy, clock):
     """A `return` pays the slashed bond's csReturn as it is at payment time (the operator may change it), never a
     recipient of the decision's choosing."""
     b, f = slashed(deploy, clock, 7, 1)
-    assert reserve(b, 1, f[0].b58, "return").startswith("pending")
+    assert reserve(b, 1, "0:r", "return").startswith("pending")
     new = cm.key("b-new-ret")
     b.update(f[0], 1, 1, ret=new)
     clock.advance(days=7)
     res = pay(b, 1, 0, who=cm.key("b-anyone"))
     assert res["ok"] and emitted(res) == [(cm.b58(new), Decimal(90000))]
     assert b.slash_rec(0)["reserveLeft"] == "10000.000000"         # the prover share stays
-    assert b.refused(b.decision_cert(2, K_RESERVE, f[2].b58, "return"), "state") == "state: reserve"   # no slash
+    assert b.refused(b.decision_cert(2, K_RESERVE, "2:r", "return"), "state") == "state: reserve"   # no slash
 
 
 def test_prover_ten_percent_only(deploy, clock):
     b, f = slashed(deploy, clock, 7, 1)
-    assert reserve(b, 1, f[0].b58, "prover").startswith("pending")
+    assert reserve(b, 1, "0:p", "prover").startswith("pending")
     clock.advance(days=7)
     res = pay(b, 1, 0)
     assert res["ok"] and emitted(res) == [(cm.b58(PROVER), Decimal(10000))]
     assert b.c.fails(b.relayer, "payReserve", cm.L(1), cm.I(0), prefix="state") == "state: payout"
-    assert b.refused(b.decision_cert(2, K_RESERVE, f[0].b58, "prover", seq=2), "state") == "state: reserve"
+    assert b.refused(b.decision_cert(2, K_RESERVE, "0:p", "prover", seq=2), "state") == "state: reserve"
     assert b.slash_rec(0)["reserveLeft"] == "90000.000000"
 
 
@@ -313,7 +313,7 @@ def test_reserve_list_to_contract_jams_cancel_frees_slot(deploy, clock):
     for pid, index in ((1, ip), (2, 0), (3, 0), (4, 0)):            # jammed: the node refuses the transfer
         assert not node_call(b, b.relayer, "payReserve", cm.L(pid), cm.I(index), contracts=(cm.b58(probe),))["ok"]
     assert b.c.get("getReserve") == "399000.000000|40000.000000|1:1/2,2:0/1,3:0/1,4:0/1"
-    assert b.refused(b.decision_cert(5, K_RESERVE, f[3].b58, "prover"), "limit") == "limit: payouts"   # frozen
+    assert b.refused(b.decision_cert(5, K_RESERVE, "3:p", "prover"), "limit") == "limit: payouts"   # frozen
     received = Decimal(12 * 100000) - 1000
     assert i4(b, received)
     accounts = b.accounts()
@@ -323,7 +323,7 @@ def test_reserve_list_to_contract_jams_cancel_frees_slot(deploy, clock):
     assert b.c.get("getReserve") == "399000.000000|40000.000000|"
     assert b.c.get("getCertDone", cm.S("Decision"), cm.S("11")) == "applied"
     assert b.c.fails(b.relayer, "payReserve", cm.L(2), cm.I(0), prefix="state") == "state: payout"
-    assert reserve(b, 5, f[3].b58, "prover").startswith("pending")  # the slots are free again
+    assert reserve(b, 5, "3:p", "prover").startswith("pending")  # the slots are free again
     clock.advance(days=7)
     res = pay(b, 5, 0)
     assert res["ok"] and emitted(res) == [(cm.b58(PROVER), Decimal(10000))]
@@ -347,7 +347,7 @@ def test_reserve_cancel_unknown_list_refused(deploy, clock):
 
 def test_reserve_cancel_needs_two_thirds(deploy, clock):
     b, f = slashed(deploy, clock, 7, 1)                            # f[0] slashed: 6 of 7 count, two thirds 5
-    assert reserve(b, 1, f[0].b58, "return").startswith("pending")
+    assert reserve(b, 1, "0:r", "return").startswith("pending")
     clock.advance(days=7)
     assert b.view(0) == "applied"
     cert = b.decision_cert(2, K_RESERVE, "1", "cancel")
@@ -357,17 +357,58 @@ def test_reserve_cancel_needs_two_thirds(deploy, clock):
     assert b.c.get("getReserve") == "100000.000000|10000.000000|"
 
 
-def test_return_and_prover_refused_from_90_days_after_the_slash_or_appeal(deploy, clock):
-    """Gov pools a slash 90 days after max(arrival, uphold); Bonds refuses `return` and `prover` for it from
-    max(slashedAt, appealAt) + 90 days, whatever Gov remembers (review M-2): pooled CS never goes to the slashed relayer."""
-    b, f = slashed(deploy, clock, count=2)
-    b.c.ok(f[1].node, "appeal", cm.L(1), cm.S(EVIDENCE))
+def test_return_and_prover_judged_by_executed_at_against_the_pooling_date(deploy, clock):
+    """Review N-1, M-2: Bonds refuses a `return` or `prover` whose executedAt (Gov's time, not the time Bonds applies it, 7 days
+    after delivery) is 90 days past max(slashedAt, appealAt), appealAt being the executedAt of an applied `uphold` once upheld.
+    Pooled CS then goes to nobody but a `reimburse`. The arms: slashedAt, appealAt, the uphold."""
+    b, f = slashed(deploy, clock, 12, 4)
     t0 = clock.now
-    clock.set(t0 + 90 * DAY - 1)
-    assert reserve(b, 1, f[0].b58, "return").startswith("pending")
-    assert reserve(b, 2, f[0].b58, "prover", seq=2).startswith("pending")
-    clock.set(t0 + 90 * DAY)
-    assert b.refused(b.decision_cert(3, K_RESERVE, f[0].b58, "return", seq=3), "state") == "state: reserve"
-    assert b.refused(b.decision_cert(4, K_RESERVE, f[0].b58, "prover", seq=4), "state") == "state: reserve"
-    # the pooled CS is spent only by a reimburse, as before
-    assert reserve(b, 5, "pool", reimburse([(cm.key("w-pooled-payee"), "1.000000")])).startswith("pending")
+    clock.set(t0 + 29 * DAY)
+    for i in (1, 2, 3):
+        b.c.ok(f[i].node, "appeal", cm.L(i), cm.S(EVIDENCE))
+    clock.set(t0 + 80 * DAY)
+    assert reserve(b, 1, "3", "uphold") == "applied"
+    assert b.slash_rec(3)["appealAt"] == str(t0 + 80 * DAY)         # the pooling date counts from the uphold's executedAt
+    # slashedAt arm: executed on day 89 it pays, on day 90 it is dropped when applied (delivered at once, applied 7 days on)
+    clock.set(t0 + 100 * DAY)
+    assert reserve(b, 2, "0:r", "return", executed_at=t0 + 89 * DAY).startswith("pending")
+    assert reserve(b, 3, "0:p", "prover", executed_at=t0 + 90 * DAY).startswith("pending")
+    clock.set(t0 + 107 * DAY)
+    res = pay(b, 2, 0)
+    assert res["ok"] and emitted(res) == [(cm.b58(f[0].ret), Decimal(90000))]
+    assert b.c.fails(b.relayer, "payReserve", cm.L(3), cm.I(0), prefix="state") == "state: payout"
+    assert b.slash_rec(0)["reserveLeft"] == "10000.000000"          # the share stays: only a reimburse of the pool spends it
+    # appealAt arm (appeal on day 29, no uphold): the date is day 119, not day 90
+    clock.set(t0 + 125 * DAY)
+    assert reserve(b, 4, "2:r", "return", executed_at=t0 + 118 * DAY).startswith("pending")
+    assert reserve(b, 5, "1:r", "return", executed_at=t0 + 119 * DAY).startswith("pending")
+    clock.set(t0 + 132 * DAY)
+    res = pay(b, 4, 0)
+    assert res["ok"] and emitted(res) == [(cm.b58(f[2].ret), Decimal(90000))]
+    assert b.c.fails(b.relayer, "payReserve", cm.L(5), cm.I(0), prefix="state") == "state: payout"
+    # uphold arm (upheld on day 80): the date is day 170
+    clock.set(t0 + 175 * DAY)
+    assert reserve(b, 6, "3:p", "prover", executed_at=t0 + 169 * DAY).startswith("pending")
+    assert reserve(b, 7, "3:r", "return", executed_at=t0 + 170 * DAY).startswith("pending")
+    clock.set(t0 + 182 * DAY)
+    res = pay(b, 6, 0)
+    assert res["ok"] and emitted(res) == [(cm.b58(PROVER), Decimal(10000))]
+    assert b.c.fails(b.relayer, "payReserve", cm.L(7), cm.I(0), prefix="state") == "state: payout"
+    # a decision for a slash Bonds does not hold, a key that is not `<slashId>:r|p`, a key that disagrees with its value
+    for key, value in (("9:r", "return"), ("0", "return"), ("0:x", "return"), ("0:p", "return"), ("0:r", "prover"), ("r", "return")):
+        assert b.refused(b.decision_cert(20, K_RESERVE, key, value, seq=9), "state") == "state: reserve"
+    # the pooled CS is spent only by a reimburse
+    assert reserve(b, 8, "pool", reimburse([(cm.key("w-pooled-payee"), "1.000000")])).startswith("pending")
+
+
+def test_return_and_prover_of_one_slash_are_separate_subjects(deploy, clock):
+    """Review N-2, N-3: a `return` and a `prover` of one slash, and the `return` of two slashes of a node, are subjects of their
+    own: a newer pending decision of one never replaces a pending decision of another (Bonds keeps the newest per subject)."""
+    b, f = slashed(deploy, clock, 7, 2)
+    assert reserve(b, 1, "0:r", "return").startswith("pending")
+    assert reserve(b, 2, "0:p", "prover").startswith("pending")
+    assert reserve(b, 3, "1:p", "prover").startswith("pending")
+    clock.advance(days=7)
+    assert emitted(pay(b, 1, 0)) == [(cm.b58(f[0].ret), Decimal(90000))]
+    assert emitted(pay(b, 2, 0)) == [(cm.b58(PROVER), Decimal(10000))]
+    assert emitted(pay(b, 3, 0)) == [(cm.b58(PROVER), Decimal(10000))]

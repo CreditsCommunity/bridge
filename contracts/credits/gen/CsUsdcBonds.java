@@ -189,7 +189,7 @@ public class CsUsdcBonds extends SmartContract {
                     amount(key, value);
                     return Decisions.RISK_NOW;
                 case K_RESERVE:
-                    if (!reserve(key, value, -1, now)) {
+                    if (!reserve(key, value, -1, 0, now)) {
                         throw Err.err("state", "reserve");
                     }
                     return "uphold".equals(value) || "cancel".equals(value) ? Decisions.RISK_NOW : Decisions.RISK_RAISE;
@@ -224,7 +224,7 @@ public class CsUsdcBonds extends SmartContract {
                 }
                 bonds.bondAmount = u;
             } else if (kind == K_RESERVE) {
-                reserve(key, value, proposalId, now);
+                reserve(key, value, proposalId, executedAt, now);
             } else if (kind == K_BOND_RELEASE && release(key)) {
                 bonds.release(node(key));
             }
@@ -245,15 +245,18 @@ public class CsUsdcBonds extends SmartContract {
      * list throws) and again at application (pid: its payout list is made, or false skips it). `uphold` (key a
      * slashId): the slash is under appeal, something left, before appealAt + 60 days; applied at once. `cancel` (key
      * the proposalId of an executed payout list; Task 14 review Important 1: a list paying a contract can never be
-     * paid and would keep its slot): its unpaid entries are dropped, their CS stay in the reserve; at once. Key a
-     * slashed node wallet (its latest slash) or `pool`: `return` (to its csReturn, paid at payment time),
-     * `prover` (its unpaid share, not under appeal), `reimburse|0x<keccak of list>|<list>` (wallet:CS, sorted by
+     * paid and would keep its slot): its unpaid entries are dropped, their CS stay in the reserve; at once. Key
+     * `<slashId>:r` or `<slashId>:p` (one subject each, so a return and a prover of one slash never replace each other) or
+     * `pool`: `return` (to the slash's csReturn, paid at payment time), `prover` (its unpaid share, not under appeal; both
+     * refused when the decision's executedAt is 90 days past max(slashedAt, appealAt), the appealAt slot holding the
+     * executedAt of an applied `uphold`: Gov pools the slash from there), `reimburse|0x<keccak of list>|<list>` (wallet:CS, sorted by
      * key, 1-16 entries of at least 0.001 CS, Σ at most the total less the unpaid shares, `cap`). At most 4
      * lists paid or pending (`limit`).
      */
-    private boolean reserve(String key, String value, long pid, long now) {
+    private boolean reserve(String key, String value, long pid, long executedAt, long now) {
         Bonds s = bonds;
-        long n = key.matches("[0-9]{1,18}") ? Long.parseLong(key) : -1;
+        boolean rp = "return".equals(value) || "prover".equals(value);
+        long n = key.matches(rp ? "[0-9]{1,18}:[rp]" : "[0-9]{1,18}") ? Long.parseLong(key.replaceAll(":.", "")) : -1;
         if ("cancel".equals(value)) {
             return pid < 0 ? s.payouts.containsKey(n) : s.payouts.remove(n) != null;
         }
@@ -262,12 +265,12 @@ public class CsUsdcBonds extends SmartContract {
             boolean ok = o >= 0 && s.appealed(o) && s.left(o) > 0 && now < s.appealAt(o) + RETURN_MS;
             if (ok && pid >= 0) {
                 s.slashes[o + Bonds.FLAGS] |= Bonds.UPHELD;
+                Recs.putLong(s.slashes, o + 120, Math.max(s.appealAt(o), executedAt));      // the pooling date counts from here
             }
             return ok;
         }
-        byte[] node = "pool".equals(key) ? null : Enc.key(key);
-        int o = node == null ? -1 : s.latest(node);
-        if (node != null && o < 0) {
+        int o = rp ? s.slashAt(n) : -1;
+        if (rp ? o < 0 || key.charAt(key.length() - 1) != value.charAt(0) : !"pool".equals(key) && Enc.key(key).length != 32) {
             return false;
         }
         int lists = s.payouts.size();
@@ -280,9 +283,9 @@ public class CsUsdcBonds extends SmartContract {
         byte[] l;
         if ("return".equals(value) || "prover".equals(value)) {
             boolean ret = value.charAt(0) == 'r';
-            if (node == null || !ret && (s.unpaid(o) == 0 || s.appealed(o))
-                    || now >= Math.max(Recs.getLong(s.slashes, o + 60), s.appealAt(o)) + POOL_MS) {
-                return false;                       // Gov pools the slash from here: what is left is spent only by a `reimburse`
+            if (!ret && (s.unpaid(o) == 0 || s.appealed(o))
+                    || pid >= 0 && Long.compareUnsigned(executedAt, Math.max(Recs.getLong(s.slashes, o + 60), s.appealAt(o)) + POOL_MS) >= 0) {
+                return false;                       // Gov pools the slash from its executedAt: what is left is spent only by a `reimburse`
             }
             l = new byte[Bonds.HEAD + Bonds.PAY];
             l[0] = (byte) (ret ? Bonds.P_RETURN : Bonds.P_PROVER);
@@ -3409,16 +3412,6 @@ public class CsUsdcBonds extends SmartContract {
         int slashAt(long id) {
             int i = id < 0 ? -1 : Recs.find(slashes, SL, id8(id), 8);
             return i < 0 ? -1 : i * SL;
-        }
-
-        /** The offset of the latest slash record of node, or -1. */
-        int latest(byte[] node) {
-            for (int o = slashes.length - SL; o >= 0; o -= SL) {
-                if (Recs.cmp(slashes, o + 8, node, 32) == 0) {
-                    return o;
-                }
-            }
-            return -1;
         }
 
         long left(int o) {

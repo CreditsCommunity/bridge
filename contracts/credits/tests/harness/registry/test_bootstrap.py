@@ -203,18 +203,18 @@ def test_genesis_set0_equal_normal_applicants_vote_start_now(deploy, clock):
     assert r.c.get("getCertDone", cm.S("Genesis"), cm.S("0")) == "applied"
 
 
-def test_genesis_nine_addresses(deploy, clock):
-    """Once linked, a csReturn equal to any of the nine genesis addresses (or Registry's own) is `address`."""
+def test_genesis_ten_addresses(deploy, clock):
+    """Once linked, a csReturn equal to any of the ten genesis addresses (or Registry's own) is `address`."""
     r, rs = new(deploy, clock, 3)
     r.conditions(rs)
     r.c.ok(rs[0].node, "activateBootstrap")
     r.relay(r.genesis_cert(rs))
-    nine = [tenv.addr(n) for n in tenv.NAMES] + [r.reg]
+    ten = [tenv.addr(n) for n in tenv.NAMES] + [r.reg]
     late = Relayer("late")
-    for ret in nine:
+    for ret in ten:
         r.refused(late, "address", ret=ret)
     nonce = r.relayer(0)["bindNonce"]
-    for ret in nine:
+    for ret in ten:
         r.c.fails(rs[0].node, "setRelayerReturn", *r.return_args(rs[0], ret, nonce), prefix="address")
     assert r.apply(late) == 3
 

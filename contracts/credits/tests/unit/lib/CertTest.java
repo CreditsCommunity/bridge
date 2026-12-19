@@ -116,7 +116,7 @@ final class CertTest {
         Check.eq("BandDay(bytes32 bridge,uint64 day,uint64 ref,uint64 floor,uint64 ceil)",
                 CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_BAND_DAY]);
         Check.eq("Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,"
-                + "bytes32 gov,bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,"
+                + "bytes32 gov,bytes32 bonds,bytes32 mint,bytes32 rewards,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,"
                 + "uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", CsUsdcLib.Cert.TYPES[CsUsdcLib.Cert.C_GENESIS]);
 
         // SignerSet: the vault's type string (eip712.json, vault plan)
@@ -623,7 +623,7 @@ final class CertTest {
         String a = "0x" + "ab".repeat(20);
         Check.eq("5", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("SignerSet", "5|1", MembersTest.set(0, 2), b)));
         Check.eq("0", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Genesis",
-                z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + a + "|" + z + "|1|1|1|1|" + z, "", b)));
+                z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + z + "|" + a + "|" + z + "|1|1|1|1|" + z, "", b)));
         Check.eq("1700", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("VaultView", "1700|1|2|3|4|5|0|9223372036854775807", "", b)));
         Check.eq("7", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Mint", "7|" + node + "|1|1|" + z, "", b)));
         Check.eq("4", CsUsdcLib.Cert.key(CsUsdcLib.Cert.parse("Burn", "4|0|" + node + "|" + a + "|1|" + z + "|" + a, "", b)));

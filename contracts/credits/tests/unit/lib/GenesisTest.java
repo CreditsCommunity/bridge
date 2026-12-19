@@ -23,10 +23,10 @@ final class GenesisTest {
         return hx(CsUsdcLib.Members.parse(setPayload).hashStruct(0, false));
     }
 
-    /** The 15 relayed fields after bridge (nine addresses, revision 9.6), for set payload s and versions text v. */
+    /** The 16 relayed fields after bridge (nine addresses and rewards, revision 9.9), for set payload s and versions text v. */
     static String[] values(String s, String v) {
         return new String[]{hx(Keys.key(4, 1)), hx(Keys.key(4, 2)), hx(Keys.key(4, 3)), hx(Keys.key(4, 4)),
-            hx(Keys.key(4, 5)), hx(Keys.key(4, 6)), hx(Keys.key(4, 7)), hx(Keys.key(4, 8)), VAULT, set0Hash(s), "20000000000", "4000000000", "50000",
+            hx(Keys.key(4, 5)), hx(Keys.key(4, 6)), hx(Keys.key(4, 7)), hx(Keys.key(4, 8)), hx(Keys.key(4, 9)), VAULT, set0Hash(s), "20000000000", "4000000000", "50000",
             "1765000800000", hx(CsUsdcLib.Enc.text(v))};
     }
 
@@ -76,7 +76,7 @@ final class GenesisTest {
         String[] v = values(s, VERSIONS);
         CsUsdcLib.Cert p = cert(v, other + "|" + VERSIONS);
         String sigs = CertTest.signSorted(CsUsdcLib.Cert.digest(CHAIN, p), 1, 2, 3);
-        Check.throwsPrefix("mismatch", () -> CsUsdcLib.Genesis.check(CHAIN, p, p.payload, sigs, registryKey(), p.f[9]));
+        Check.throwsPrefix("mismatch", () -> CsUsdcLib.Genesis.check(CHAIN, p, p.payload, sigs, registryKey(), p.f[10]));
         // the payload argument must be the certificate's
         CsUsdcLib.Cert q = (CsUsdcLib.Cert) ok[0];
         Check.throwsPrefix("mismatch", () -> CsUsdcLib.Genesis.check(CHAIN, q, other + "|" + VERSIONS, (String) ok[1],
@@ -105,7 +105,7 @@ final class GenesisTest {
         // a signature in another chain id does not count
         Object[] ps = signed(3, VERSIONS, 0, 1, 2);
         CsUsdcLib.Cert p = (CsUsdcLib.Cert) ps[0];
-        Check.throwsPrefix("signature", () -> CsUsdcLib.Genesis.check(137L, p, p.payload, (String) ps[1], registryKey(), p.f[9]));
+        Check.throwsPrefix("signature", () -> CsUsdcLib.Genesis.check(137L, p, p.payload, (String) ps[1], registryKey(), p.f[10]));
     }
 
     static void testVersionsHash() {
@@ -116,7 +116,7 @@ final class GenesisTest {
         String[] v = values(s, VERSIONS);
         CsUsdcLib.Cert p = cert(v, s + "|1.0.0,1.0.2");
         Check.throwsPrefix("mismatch", () -> CsUsdcLib.Genesis.check(CHAIN, p, p.payload,
-                CertTest.signSorted(CsUsdcLib.Cert.digest(CHAIN, p), 0, 1), registryKey(), p.f[9]));
+                CertTest.signSorted(CsUsdcLib.Cert.digest(CHAIN, p), 0, 1), registryKey(), p.f[10]));
         // sorted, distinct, 1-16 versions of 1-80 characters, and a '|' between set and versions
         for (String bad : new String[]{"1.0.1,1.0.0", "1.0.0,1.0.0", "", "1.0.0,", ",1.0.0", "x".repeat(81),
             String.join(",", new java.util.TreeSet<>(Arrays.asList("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
@@ -161,11 +161,11 @@ final class GenesisTest {
         Check.eq(3, c.n());
     }
 
-    /** Revision 9.6: the Genesis names nine addresses; bonds and mint follow gov, the vault follows them. */
+    /** Revision 9.6: the Genesis names nine addresses (revision 9.9 adds rewards: ten); bonds and mint follow gov, the vault follows them. */
     static void testNineAddresses() {
-        Check.eq(15, CsUsdcLib.Cert.decls(CsUsdcLib.Cert.C_GENESIS).length);
+        Check.eq(16, CsUsdcLib.Cert.decls(CsUsdcLib.Cert.C_GENESIS).length);
         CsUsdcLib.GenesisData g = check(signed(3, VERSIONS, 0, 1), registryKey());
-        byte[][] keys = {g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint};
+        byte[][] keys = {g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint, g.rewards};
         for (int i = 0; i < keys.length; i++) {
             Check.isTrue(Arrays.equals(Keys.key(4, i + 1), keys[i]), "address " + i);
         }
@@ -173,13 +173,13 @@ final class GenesisTest {
         Check.eq(VAULT, g.vault);
         Check.eq(20_000_000_000L, g.cap);
         Check.eq(1_765_000_800_000L, g.t0);
-        // the eight-address form of revision 9.5 is not canonical any more
+        // the nine-address form of revision 9.8 is not canonical any more
         String s = MembersTest.set(0, 3);
         String[] v = values(s, VERSIONS);
-        String[] eight = new String[v.length - 2];
-        System.arraycopy(v, 0, eight, 0, 6);
-        System.arraycopy(v, 8, eight, 6, v.length - 8);
-        Check.throwsPrefix("mismatch", () -> cert(eight, s + "|" + VERSIONS));
+        String[] nine = new String[v.length - 1];
+        System.arraycopy(v, 0, nine, 0, 8);
+        System.arraycopy(v, 9, nine, 8, v.length - 9);
+        Check.throwsPrefix("mismatch", () -> cert(nine, s + "|" + VERSIONS));
     }
 
     /**

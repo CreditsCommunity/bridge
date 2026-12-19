@@ -166,11 +166,11 @@ def test_status_counter_global_on_every_change(deploy, clock):
 
 def test_statuses_channel_source_acc(deploy, clock):
     """`statuses` (source): every published record, key nodeWallet:seq and hashStruct(RelayerStatus); `sets` (source) counts
-    nothing before a set is recorded; the nine other ends are present in the table order."""
+    nothing before a set is recorded; the ten other ends are present in the table order."""
     r, (a, b) = new(deploy, clock, 2)
     names = list(r.c.channels())
     assert names == ["sets:source", "slashes:target", "statuses:source", "flags.token:target", "flags.attest:target",
-                     "flags.tally:target", "flags.mint:target", "conditionsDays:target", "voteOutcomes:target",
+                     "flags.tally:target", "flags.mint:target", "flags.rewards:target", "conditionsDays:target", "voteOutcomes:target",
                      "decisions.registry:target"]
     assert r.channel("statuses:source") == (0, bytes(32))
     r.apply(a)
@@ -230,7 +230,7 @@ def test_snapshot_hourly(deploy, clock):
     snap = __import__("json").loads(r.c.get("getSnapshot"))
     assert len(snap) == 1 and snap[0]["period"] == clock.now // HOUR
     w = snap[0]["words"]
-    assert w[:2] == ["-1", "0"] and len(w) == 2 + 2 * 10 and w[2:4] == ["0", "0x" + "00" * 32]   # taken before the call
+    assert w[:2] == ["-1", "0"] and len(w) == 2 + 2 * 11 and w[2:4] == ["0", "0x" + "00" * 32]   # taken before the call
     clock.advance(hours=1)
     r.apply(b)
     snap = __import__("json").loads(r.c.get("getSnapshot"))

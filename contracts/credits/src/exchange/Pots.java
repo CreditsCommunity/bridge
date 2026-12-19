@@ -2,7 +2,7 @@
 //! requires: Amt Enc Err Recs CsClaims
     /**
      * The reward pots and their payouts (spec §5.7.4; plan Task 11). The slices bought in an epoch, and the CS dust
-     * at each roll, form that epoch's pot. Tally's split arrives as Payout parts (epoch, part < MAX_PARTS) of at most
+     * at each roll, form that epoch's pot. Rewards' split (revision 9.9; Tally before) arrives as Payout parts (epoch, part < MAX_PARTS) of at most
      * MAX_ENTRIES `wallet:ppb` entries, sorted by key; each wallet's claim gets floor6(pot × ppb / 10^9). An entry no
      * claim slot takes stays pending in its part (at most MAX_PENDING entries in all) and is retried by later relays
      * of the same part; a part is never redistributed. Σ ppb of an epoch ≤ 10^9 (`cap`), so its credits never exceed

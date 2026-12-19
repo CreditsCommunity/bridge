@@ -129,7 +129,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
     private byte[] to(String s) {
         byte[] k = Enc.key(s);
         GenesisData g = core.genesis;
-        for (byte[] x : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint,
+        for (byte[] x : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint, g.rewards,
             Enc.key(contractAddress)}) {
             if (Arrays.equals(k, x)) {
                 throw Err.err("address", "bridge");

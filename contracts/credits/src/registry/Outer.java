@@ -18,18 +18,18 @@ import java.util.Arrays;
 public class CsUsdcRegistry extends SmartContract {
 
     static final long EVM_CHAIN_ID = 137L;
-    /** Channel ends in table order (spec §7.11): sets s, slashes t, statuses s, flags.<source> t, conditionsDays t, voteOutcomes t, decisions.registry t. */
+    /** Channel ends in table order (spec §7.11): sets s, slashes t, statuses s, flags.<source> t (token, attest, tally, mint, rewards), conditionsDays t, voteOutcomes t, decisions.registry t. */
     static final String[] CHANNELS = {"sets", "slashes", "statuses", "flags.token", "flags.attest", "flags.tally",
-        "flags.mint", "conditionsDays", "voteOutcomes", "decisions.registry"};
+        "flags.mint", "flags.rewards", "conditionsDays", "voteOutcomes", "decisions.registry"};
     static final int[] ROLES = {Chan.SOURCE, Chan.TARGET, Chan.SOURCE, Chan.TARGET, Chan.TARGET, Chan.TARGET,
-        Chan.TARGET, Chan.TARGET, Chan.TARGET, Chan.TARGET};
+        Chan.TARGET, Chan.TARGET, Chan.TARGET, Chan.TARGET, Chan.TARGET};
     static final int SETS = 0;
     static final int SLASHES = 1;
     static final int STATUSES = 2;
     static final int FLAGS = 3;
-    static final int CONDITIONS = 7;
-    static final int OUTCOMES = 8;
-    static final int DECISIONS = 9;
+    static final int CONDITIONS = 8;
+    static final int OUTCOMES = 9;
+    static final int DECISIONS = 10;
     static final int K_ADMIT = 2;
     static final int K_RETIRE = 3;
     static final int K_BLOCK = 9;
@@ -49,8 +49,8 @@ public class CsUsdcRegistry extends SmartContract {
     final java.util.TreeMap<String, long[]> decSeqs = new java.util.TreeMap<>();
     static final int MAX_SUBJECTS = 256;
     final SeqWin slashWin = new SeqWin();
-    /** Received-seq windows of the four flag channels (Token, Attest, Tally, Mint; counting only, Decision 18). */
-    final SeqWin[] flagWins = new SeqWin[4];
+    /** Received-seq windows of the five flag channels (Token, Attest, Tally, Mint, Rewards; counting only, Decision 18). */
+    final SeqWin[] flagWins = new SeqWin[5];
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
     boolean blocked;

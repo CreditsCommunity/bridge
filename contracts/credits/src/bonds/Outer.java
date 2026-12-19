@@ -142,7 +142,7 @@ public class CsUsdcBonds extends SmartContract {
         GenesisData g = core.genesis;
         if (g != null) {
             for (byte[] a : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds,
-                g.mint}) {
+                g.mint, g.rewards}) {
                 bad |= Arrays.equals(a, r);
             }
         }

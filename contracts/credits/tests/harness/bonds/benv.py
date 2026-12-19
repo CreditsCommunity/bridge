@@ -130,7 +130,7 @@ class Env:
         ms = [r.member() for r in set0] if accounts is None else set0
         accts = [r.keys[0] for r in set0] if accounts is None else accounts
         h = certs.struct_hash("SignerSet", certs.signer_set_values(0, ms, False))
-        addrs = [cm.key(f"b-{n}") for n in ("token", "custody", "exchange", "attest", "tally", "gov", "bonds", "mint")]
+        addrs = [cm.key(f"b-{n}") for n in ("token", "custody", "exchange", "attest", "tally", "gov", "bonds", "mint", "rewards")]
         values = addrs + [VAULT, h, 20_000_000_000, 4_000_000_000, 50_000, T0, certs.payload_hash(VERSIONS)]
         s = certs.TestSigner(accts, chain_id=CHAIN, bridge=REG, vault=VAULT)
         return s, s.cert("Genesis", values, certs.members_text(ms) + "|" + VERSIONS, signers=signers)

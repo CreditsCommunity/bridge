@@ -7,7 +7,7 @@ import certs
 import contract as cm
 from renv import (ACTIVE, APPLIED, DAY, EXITED, EXITING, INACTIVE, REJECTED, SLASHED, Env, Relayer, VERSION)
 
-TOKEN, ATTEST, TALLY, MINT = 1, 5, 6, 9
+TOKEN, ATTEST, TALLY, MINT, REWARDS = 1, 5, 6, 9, 10
 PARTICIPATION, CONDITIONS, DIVERGENCE, ORPHANS, UNFOUNDED = 1, 2, 4, 8, 16
 
 
@@ -63,7 +63,7 @@ def test_flag_seq_per_source_wallet_reason(deploy, clock):
     # another wallet, another reason, another source have their own last seq
     assert send(r, fs, b, ATTEST, CONDITIONS, 4) == "applied"
     assert send(r, fs, a, TALLY, DIVERGENCE, 1) == "applied"
-    assert send(r, fs, a, TALLY, PARTICIPATION, 1) == "applied"
+    assert send(r, fs, a, REWARDS, PARTICIPATION, 1) == "applied"
     assert send(r, fs, a, ATTEST, CONDITIONS, 6, on=False) == "applied"
     assert r.c.get("getCertDone", cm.S("RelayerFlag"), cm.S(f"{ATTEST}:{a.b58}:{CONDITIONS}:5")) == "applied"
     assert r.c.get("getCertDone", cm.S("RelayerFlag"), cm.S(f"{ATTEST}:{a.b58}:{CONDITIONS}:4")) in ("applied", "received")
@@ -75,12 +75,12 @@ def test_flag_seq_per_source_wallet_reason(deploy, clock):
 def test_flag_source_reason_pairs_revision_9_6(deploy, clock):
     r, fs = normal(deploy, clock)
     a = fs[4]
-    ok = [(TOKEN, UNFOUNDED), (MINT, ORPHANS), (ATTEST, CONDITIONS), (TALLY, PARTICIPATION), (TALLY, DIVERGENCE)]
+    ok = [(TOKEN, UNFOUNDED), (MINT, ORPHANS), (ATTEST, CONDITIONS), (REWARDS, PARTICIPATION), (TALLY, DIVERGENCE)]
     for i, (s, why) in enumerate(ok):
         assert send(r, fs, a, s, why, 1) == "applied", (s, why)
     # every other pair is `state`: Custody (2) and Bonds (8) emit none, Mint with 8 only, Token with 16 only
     bad = [(2, CONDITIONS), (8, ORPHANS), (TOKEN, ORPHANS), (MINT, UNFOUNDED), (ATTEST, DIVERGENCE), (TALLY, CONDITIONS),
-           (TOKEN, PARTICIPATION), (4, CONDITIONS), (7, UNFOUNDED), (3, ORPHANS), (ATTEST, 3), (TALLY, 5), (1, 0)]
+           (TOKEN, PARTICIPATION), (TALLY, PARTICIPATION), (REWARDS, DIVERGENCE), (REWARDS, CONDITIONS), (4, CONDITIONS), (7, UNFOUNDED), (3, ORPHANS), (ATTEST, 3), (TALLY, 5), (1, 0)]
     for s, why in bad:
         r.relay_refused(flag(r, fs, a, s, why, 2), "state")
     # below a majority the flag is refused with `signatures` and changes nothing
@@ -93,13 +93,13 @@ def test_participation_not_applied_below_max_3_t(deploy, clock):
     flag waits (never refused) and applies by updateStatus once there is room. T of 5 members is 3."""
     r, fs = normal(deploy, clock)
     for i in (4, 3):
-        assert send(r, fs, fs[i], TALLY, PARTICIPATION, 1) == "applied"
+        assert send(r, fs, fs[i], REWARDS, PARTICIPATION, 1) == "applied"
     assert rec(r, 4)["status"] == "Inactive" and rec(r, 3)["status"] == "Inactive"       # 3 stay Active: allowed
-    assert send(r, fs, fs[2], TALLY, PARTICIPATION, 1) == "applied"                      # not applied: only 2 would stay
+    assert send(r, fs, fs[2], REWARDS, PARTICIPATION, 1) == "applied"                      # not applied: only 2 would stay
     assert rec(r, 2)["status"] == "Active" and rec(r, 2)["inactiveReasons"] == PARTICIPATION
     assert r.state()["active"] == 3
     # a recovery makes room: updateStatus applies the waiting reason
-    assert send(r, fs, fs[4], TALLY, PARTICIPATION, 2, on=False) == "applied"
+    assert send(r, fs, fs[4], REWARDS, PARTICIPATION, 2, on=False) == "applied"
     assert rec(r, 4)["status"] == "Active"
     r.c.ok(Relayer("anyone").node, "updateStatus", cm.L(2))
     assert rec(r, 2)["status"] == "Inactive"
@@ -251,7 +251,7 @@ def test_refreshes_at_most_16_per_call(deploy, clock):
     # the cap of 16 itself is a unit test (RegistryTest.refreshAllStopsAt16); here the call refreshes the waiting ones
     r, fs = normal(deploy, clock, n=5)
     for i in (4, 3, 2):
-        send(r, fs, fs[i], TALLY, PARTICIPATION, 1)
+        send(r, fs, fs[i], REWARDS, PARTICIPATION, 1)
     assert r.state()["active"] >= 3
     before = [rec(r, i)["status"] for i in range(5)]
     r.c.ok(fs[0].node, "updateStatus", cm.L(0))
@@ -272,14 +272,15 @@ def test_flag_slash_decision_channel_target_acc(deploy, clock):
     f4 = flag(r, fs, fs[4], ATTEST, CONDITIONS, 4, on=False)
     t1 = flag(r, fs, fs[3], TALLY, DIVERGENCE, 1)
     m1 = flag(r, fs, fs[3], MINT, ORPHANS, 1)
+    w1 = flag(r, fs, fs[3], REWARDS, PARTICIPATION, 1)
     k1 = flag(r, fs, fs[2], TOKEN, UNFOUNDED, 1)
     sl = slashed(r, fs, fs[1], 1)
     d1 = decision(r, fs, 1, 2, "1.1.0")
-    for c in (f5, f4, t1, m1, k1, sl, d1):
+    for c in (f5, f4, t1, m1, w1, k1, sl, d1):
         r.relay(c)
     for c in (f4, f5, d1, sl):
         r.relay_refused(c, "done")
-    sent = {id(c): rec_of(r, c) for c in (f5, f4, t1, m1, k1, sl, d1)}
+    sent = {id(c): rec_of(r, c) for c in (f5, f4, t1, m1, w1, k1, sl, d1)}
 
     def resend(keys):
         pass
@@ -287,6 +288,7 @@ def test_flag_slash_decision_channel_target_acc(deploy, clock):
     certs.check_channel(r.c, "flags.attest", "target", [sent[id(f5)]], resend=resend, superseded=[sent[id(f4)]])
     certs.check_channel(r.c, "flags.tally", "target", [sent[id(t1)]], resend=resend)
     certs.check_channel(r.c, "flags.mint", "target", [sent[id(m1)]], resend=resend)
+    certs.check_channel(r.c, "flags.rewards", "target", [sent[id(w1)]], resend=resend)
     certs.check_channel(r.c, "flags.token", "target", [sent[id(k1)]], resend=resend)
     certs.check_channel(r.c, "slashes", "target", [sent[id(sl)]], resend=resend)
     certs.check_channel(r.c, "decisions.registry", "target", [sent[id(d1)]], resend=resend)

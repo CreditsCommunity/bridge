@@ -115,7 +115,7 @@ public class CsUsdcMint extends SmartContract {
         long a = c.units(2);
         GenesisData g = core.genesis;
         boolean own = false;
-        for (byte[] x : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint}) {
+        for (byte[] x : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds, g.mint, g.rewards}) {
             own |= Arrays.equals(k, x);
         }
         long[] o = params.split(a, mints.blocked, own);

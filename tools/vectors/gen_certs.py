@@ -72,7 +72,7 @@ def relay_values(p):
     ph = certs.payload_hash
     return {
         "Genesis": ([label(f"cert-vector-{c}") for c in ("token", "custody", "exchange", "attest", "tally", "gov",
-                                                          "bonds", "mint")]
+                                                          "bonds", "mint", "rewards")]
                     + ["0x000000000000000000000000000000000005a017", set_hash, 20000000000, 4000000000, 30000,
                        1767225600, versions_hash],
                     certs.members_text(set0) + "|" + p["versions"]),

@@ -19,18 +19,18 @@ import java.util.Arrays;
 public class CsUsdcRegistry extends SmartContract {
 
     static final long EVM_CHAIN_ID = 137L;
-    /** Channel ends in table order (spec §7.11): sets s, slashes t, statuses s, flags.<source> t, conditionsDays t, voteOutcomes t, decisions.registry t. */
+    /** Channel ends in table order (spec §7.11): sets s, slashes t, statuses s, flags.<source> t (token, attest, tally, mint, rewards), conditionsDays t, voteOutcomes t, decisions.registry t. */
     static final String[] CHANNELS = {"sets", "slashes", "statuses", "flags.token", "flags.attest", "flags.tally",
-        "flags.mint", "conditionsDays", "voteOutcomes", "decisions.registry"};
+        "flags.mint", "flags.rewards", "conditionsDays", "voteOutcomes", "decisions.registry"};
     static final int[] ROLES = {Chan.SOURCE, Chan.TARGET, Chan.SOURCE, Chan.TARGET, Chan.TARGET, Chan.TARGET,
-        Chan.TARGET, Chan.TARGET, Chan.TARGET, Chan.TARGET};
+        Chan.TARGET, Chan.TARGET, Chan.TARGET, Chan.TARGET, Chan.TARGET};
     static final int SETS = 0;
     static final int SLASHES = 1;
     static final int STATUSES = 2;
     static final int FLAGS = 3;
-    static final int CONDITIONS = 7;
-    static final int OUTCOMES = 8;
-    static final int DECISIONS = 9;
+    static final int CONDITIONS = 8;
+    static final int OUTCOMES = 9;
+    static final int DECISIONS = 10;
     static final int K_ADMIT = 2;
     static final int K_RETIRE = 3;
     static final int K_BLOCK = 9;
@@ -50,8 +50,8 @@ public class CsUsdcRegistry extends SmartContract {
     final java.util.TreeMap<String, long[]> decSeqs = new java.util.TreeMap<>();
     static final int MAX_SUBJECTS = 256;
     final SeqWin slashWin = new SeqWin();
-    /** Received-seq windows of the four flag channels (Token, Attest, Tally, Mint; counting only, Decision 18). */
-    final SeqWin[] flagWins = new SeqWin[4];
+    /** Received-seq windows of the five flag channels (Token, Attest, Tally, Mint, Rewards; counting only, Decision 18). */
+    final SeqWin[] flagWins = new SeqWin[5];
     final Chan[] ends = new Chan[CHANNELS.length];
     final Snap snap = new Snap();
     boolean blocked;
@@ -1373,7 +1373,7 @@ public class CsUsdcRegistry extends SmartContract {
         // tools/assemble.py (TYPE_LINE) nulls the lines of the types a contract does not list.
         static final String[] TYPES = {
             "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,bool freezeFounders)", // type:SignerSet
-            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
+            "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,bytes32 bonds,bytes32 mint,bytes32 rewards,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,uint256 conservativePrice,uint64 t0,bytes32 versionsHash)", // type:Genesis
             null, // type:VaultView
             null, // type:Mint
             null, // type:Burn
@@ -1791,7 +1791,7 @@ public class CsUsdcRegistry extends SmartContract {
 //! module: Genesis
 //! requires: Cert Enc Err
     /**
-     * What a contract keeps of the applied Genesis (§5.14 step 6): the nine keys (revision 9.6: bonds, mint), the vault, the hash
+     * What a contract keeps of the applied Genesis (§5.14 step 6): the ten keys (revision 9.9: bonds, mint, rewards), the vault, the hash
      * of set 0, the vault's initial cap and daily cap and the conservative price (10^-6 units), t0, the
      * versions, and hash = hashStruct(Genesis) (getGenesis, plan Decision 13). Set 0 itself goes to the
      * copy (Copy.genesis), not here.
@@ -1807,6 +1807,7 @@ public class CsUsdcRegistry extends SmartContract {
         byte[] gov;
         byte[] bonds;
         byte[] mint;
+        byte[] rewards;
         String vault;
         byte[] initialSetHash;
         long cap;
@@ -1880,13 +1881,13 @@ public class CsUsdcRegistry extends SmartContract {
             String vs = payload.substring(bar + 1);
             String[] versions = vs.split(",", -1);
             boolean ok = versions.length <= MAX_VERSIONS
-                    && java.util.Arrays.equals(p.b32(14), Enc.text(vs));
+                    && java.util.Arrays.equals(p.b32(15), Enc.text(vs));
             for (int i = 0; ok && i < versions.length; i++) {
                 int len = versions[i].length();
                 ok = len > 0 && len <= MAX_VERSION_LENGTH && (i == 0 || versions[i].compareTo(versions[i - 1]) > 0);
             }
             byte[] h0 = set0.hashStruct(0, false);
-            if (!ok || !java.util.Arrays.equals(h0, p.b32(9))
+            if (!ok || !java.util.Arrays.equals(h0, p.b32(10))
                     || !java.util.Arrays.equals(p.bridge, Enc.credits(registryKey))
                     || !set0Hash.isEmpty() && !set0Hash.equals(Enc.of(h0))) {
                 throw Cert.bad();
@@ -1907,12 +1908,13 @@ public class CsUsdcRegistry extends SmartContract {
             g.gov = p.b32(5);
             g.bonds = p.b32(6);
             g.mint = p.b32(7);
-            g.vault = p.addr(8);
+            g.rewards = p.b32(8);
+            g.vault = p.addr(9);
             g.initialSetHash = h0;
-            g.cap = p.units(10);
-            g.dailyCap = p.units(11);
-            g.conservativePrice = p.units(12);
-            g.t0 = p.u64(13);
+            g.cap = p.units(11);
+            g.dailyCap = p.units(12);
+            g.conservativePrice = p.units(13);
+            g.t0 = p.u64(14);
             g.versions = versions;
             g.hash = Cert.hashStruct(p);
             return g;
@@ -2434,7 +2436,7 @@ public class CsUsdcRegistry extends SmartContract {
             boolean bad = Enc.isZero(r) || java.util.Arrays.equals(r, own);
             if (g != null) {
                 for (byte[] a : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds,
-                    g.mint}) {
+                    g.mint, g.rewards}) {
                     bad |= java.util.Arrays.equals(a, r);
                 }
             }
@@ -2752,16 +2754,16 @@ public class CsUsdcRegistry extends SmartContract {
 
         /**
          * The index of a flag pair allowed by revision 9.6 (plan Decision 5): Token (source 1) reason 16, Mint (9) 8, Attest
-         * (5) 2, Tally (6) 1 and 4; -1 for any other pair.
+         * (5) 2, Tally (6) 4 and Rewards (10) 1 (revision 9.9: the participation flag moved from Tally); -1 for any other pair.
          */
         static int pair(int source, int reason) {
             return source == 1 && reason == 16 ? 0 : source == 9 && reason == 8 ? 1 : source == 5 && reason == 2 ? 2
-                    : source == 6 && reason == 1 ? 3 : source == 6 && reason == 4 ? 4 : -1;
+                    : source == 10 && reason == 1 ? 3 : source == 6 && reason == 4 ? 4 : -1;
         }
 
-        /** The channel window (flags.token, attest, tally, mint) of a source. */
+        /** The channel window (flags.token, attest, tally, mint, rewards) of a source. */
         static int window(int source) {
-            return source == 1 ? 0 : source == 5 ? 1 : source == 6 ? 2 : 3;
+            return source == 1 ? 0 : source == 5 ? 1 : source == 6 ? 2 : source == 10 ? 4 : 3;
         }
 
         /** A record a flag can be applied to: Active or Inactive. */

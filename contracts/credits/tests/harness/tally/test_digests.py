@@ -2,7 +2,7 @@
 member, a version admitted), the first hash to reach T active submitters is the period's digest and every other hash gets a
 divergence mark, an Inactive relayer's digest is compared and not counted, a repeat is judged by the T of now, marks in 3 of
 the last 24 periods raise the divergence flag (RelayerFlag reason 4, source 6) and it clears when they age out; the snapshots
-of the nine contracts carry their channel words and `certs.digest_words` is the reference of the digest over all of them.
+of the ten contracts carry their channel words and `certs.digest_words` is the reference of the digest over all of them.
 
 Fourteen members: T = 7, the majority 8. Relayer i is key i, node wallet t-node-i, relayer id 100 + i, mirror slot i.
 """
@@ -16,7 +16,7 @@ import tallyenv
 from tallyenv import ACTIVE, HOUR, INACTIVE, VERSION, setup
 
 HARNESS = pathlib.Path(__file__).resolve().parent.parent
-for d in ("token", "mint", "custody", "exchange", "attest", "bonds", "registry"):
+for d in ("token", "mint", "custody", "exchange", "attest", "bonds", "registry", "rewards"):
     sys.path.insert(0, str(HARNESS / d))
 
 
@@ -180,12 +180,13 @@ def test_divergence_flag_waits_for_room(deploy, clock):
 # ---- snapshots and the digest -----------------------------------------------------------------------------
 
 def _contracts(deploy, clock):
-    """The eight built contracts, each after a successful first call: [(name, contract)]."""
+    """The nine built contracts, each after a successful first call: [(name, contract)]."""
     import aenv
     import benv
     import cenv
     import menv
     import renv
+    import rwenv
     import tenv
     import xenv
     out = [("Token", tenv.setup(deploy, clock).c), ("Custody", cenv.setup(deploy, clock).c),
@@ -196,6 +197,7 @@ def _contracts(deploy, clock):
     r = renv.Env(deploy, clock)
     r.apply(renv.Relayer("a0"))
     out.append(("Registry", r.c))
+    out.append(("Rewards", rwenv.setup(deploy, clock, n=3).c))
     return out
 
 
@@ -222,12 +224,12 @@ def test_snapshot_carries_channel_words(deploy, clock):
 
 
 def test_snapshot_shape_json_and_text(deploy, clock):
-    """Registry and Tally answer a JSON array [{"period","words":[...]}], the other six text lines period|w|w... joined
+    """Registry, Tally and Rewards answer a JSON array [{"period","words":[...]}], the other six text lines period|w|w... joined
     by \\n, oldest first, at most two; every word is a decimal integer (the count and the digest values, -1 allowed) or
     0x + 64 hex (an acc)."""
     for name, c in _contracts(deploy, clock):
         text = c.get("getSnapshot")
-        assert text.lstrip().startswith("[") == (name in ("Registry", "Tally")), name
+        assert text.lstrip().startswith("[") == (name in ("Registry", "Tally", "Rewards")), name
         for p, words in _snapshot_lines(text):
             assert p == clock.now // HOUR
             for w in words:
@@ -239,14 +241,14 @@ def test_snapshot_shape_json_and_text(deploy, clock):
     assert len(_snapshot_lines(t.c.get("getSnapshot"))) == 2
 
 
-def test_digest_reference_covers_nine_in_order():
-    """certs.digest_words: the 32-byte words of period; the nine contracts in the order Token, Custody, Exchange, Registry,
-    Attest, Tally, Gov, Bonds, Mint (latest snapshot with period <= the digest period; a contract without one gives as many
+def test_digest_reference_covers_ten_in_order():
+    """certs.digest_words: the 32-byte words of period; the ten contracts in the order Token, Custody, Exchange, Registry,
+    Attest, Tally, Gov, Bonds, Mint, Rewards (latest snapshot with period <= the digest period; a contract without one gives as many
     zero words as its snapshot has); the vault values and invariantOk. A changed channel word changes the digest."""
     order = certs.DIGEST_CONTRACTS
-    assert order == ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint")
+    assert order == ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint", "Rewards")
     zeros = certs.DIGEST_ZERO_WORDS
-    assert [zeros[n] for n in order] == [21, 12, 15, 22, 13, 17, 19, 15, 16]
+    assert [zeros[n] for n in order] == [21, 12, 15, 24, 13, 17, 19, 15, 16, 17]
     vault = [10, 7, 20_000, 4_000, 3, 0, 1]
     snaps = {n: [(5, [str(i)] * zeros[n]), (6, [str(i + 100)] * zeros[n])] for i, n in enumerate(order)}
     snaps["Gov"] = None

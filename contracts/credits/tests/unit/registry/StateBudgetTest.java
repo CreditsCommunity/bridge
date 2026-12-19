@@ -185,15 +185,15 @@ final class StateBudgetTest {
         Check.eq(256, x.registry.sets.older.length / 32);
         Check.eq(1072, liveSlots(x.registry.sets));
         Check.eq(16, x.versions.m.size());
-        Check.eq(10, x.ends.length);
-        Check.eq(4, x.flagWins.length);
+        Check.eq(11, x.ends.length);
+        Check.eq(5, x.flagWins.length);
         Check.eq(256, x.decSeqs.size());
         Check.eq(5, x.registry.relayers.values().iterator().next().fseq.length);
         BudgetSupport.part("records (64 x 16 Binds)", x.registry.relayers);
         BudgetSupport.part("keys (2,048) and floors (1,024 rows)", new Object[] {x.registry.history, x.registry.floors});
         BudgetSupport.part("sets (64 + 256 hashes) and the member pool", x.registry.sets);
         BudgetSupport.part("core (genesis), versions", new Object[] {x.core, x.versions});
-        BudgetSupport.part("channel ends (10), windows, decision subjects (256) and snapshots", new Object[] {x.ends, x.flagWins, x.dayWin, x.snap, x.decisionWin, x.slashWin, x.decSeqs});
+        BudgetSupport.part("channel ends (11), windows, decision subjects (256) and snapshots", new Object[] {x.ends, x.flagWins, x.dayWin, x.snap, x.decisionWin, x.slashWin, x.decSeqs});
         BudgetSupport.part("bootstrap votes and ConditionsDay lists", x.boot);
         Check.eq(2, x.boot.votes.size());
         Check.eq(2, x.boot.days.size());

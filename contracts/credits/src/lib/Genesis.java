@@ -1,7 +1,7 @@
 //! module: Genesis
 //! requires: Cert Enc Err
     /**
-     * What a contract keeps of the applied Genesis (§5.14 step 6): the nine keys (revision 9.6: bonds, mint), the vault, the hash
+     * What a contract keeps of the applied Genesis (§5.14 step 6): the ten keys (revision 9.9: bonds, mint, rewards), the vault, the hash
      * of set 0, the vault's initial cap and daily cap and the conservative price (10^-6 units), t0, the
      * versions, and hash = hashStruct(Genesis) (getGenesis, plan Decision 13). Set 0 itself goes to the
      * copy (Copy.genesis), not here.
@@ -17,6 +17,7 @@
         byte[] gov;
         byte[] bonds;
         byte[] mint;
+        byte[] rewards;
         String vault;
         byte[] initialSetHash;
         long cap;
@@ -101,13 +102,13 @@
             String vs = payload.substring(bar + 1);
             String[] versions = vs.split(",", -1);
             boolean ok = versions.length <= MAX_VERSIONS
-                    && java.util.Arrays.equals(p.b32(14), Enc.text(vs));
+                    && java.util.Arrays.equals(p.b32(15), Enc.text(vs));
             for (int i = 0; ok && i < versions.length; i++) {
                 int len = versions[i].length();
                 ok = len > 0 && len <= MAX_VERSION_LENGTH && (i == 0 || versions[i].compareTo(versions[i - 1]) > 0);
             }
             byte[] h0 = set0.hashStruct(0, false);
-            if (!ok || !java.util.Arrays.equals(h0, p.b32(9))
+            if (!ok || !java.util.Arrays.equals(h0, p.b32(10))
                     || !java.util.Arrays.equals(p.bridge, Enc.credits(registryKey))
                     || !set0Hash.isEmpty() && !set0Hash.equals(Enc.of(h0))) {
                 throw Cert.bad();
@@ -128,12 +129,13 @@
             g.gov = p.b32(5);
             g.bonds = p.b32(6);
             g.mint = p.b32(7);
-            g.vault = p.addr(8);
+            g.rewards = p.b32(8);
+            g.vault = p.addr(9);
             g.initialSetHash = h0;
-            g.cap = p.units(10);
-            g.dailyCap = p.units(11);
-            g.conservativePrice = p.units(12);
-            g.t0 = p.u64(13);
+            g.cap = p.units(11);
+            g.dailyCap = p.units(12);
+            g.conservativePrice = p.units(13);
+            g.t0 = p.u64(14);
             g.versions = versions;
             g.hash = Cert.hashStruct(p);
             return g;

@@ -1,8 +1,8 @@
-# Credits contracts (csUSDC, nine contracts)
+# Credits contracts (csUSDC, ten contracts)
 
-The Credits side of the bridge is being split into nine Java 11 contracts (spec revision 9.6), `CsUsdcToken`,
-`CsUsdcMint`, `CsUsdcCustody`, `CsUsdcBonds`, `CsUsdcExchange`, `CsUsdcRegistry`, `CsUsdcAttest`, `CsUsdcTally` and
-`CsUsdcGov`, because the Credits node refuses deploys above 100 KiB. Implementation plan:
+The Credits side of the bridge is being split into ten Java 11 contracts (spec revision 9.9), `CsUsdcToken`,
+`CsUsdcMint`, `CsUsdcCustody`, `CsUsdcBonds`, `CsUsdcExchange`, `CsUsdcRegistry`, `CsUsdcAttest`, `CsUsdcTally`,
+`CsUsdcRewards` (the relayers' reward accounting, split from Tally) and `CsUsdcGov`, because the Credits node refuses deploys above 100 KiB. Implementation plan:
 [`docs/superpowers/plans/2026-12-11-credits-split.md`](../../docs/superpowers/plans/2026-12-11-credits-split.md).
 
 The single-contract `CsUsdcBridge` of spec revision 8 is frozen, unchanged, in [`legacy/`](legacy/README.md).
@@ -416,7 +416,7 @@ contract uses only one of `json`/`text`, which lever 1 (pruning uncalled methods
 **Genesis waves** (spec §5.14 step 1, H6; Task 7; spec 9.6, Task 8b). A non-test contract that lists `Genesis` names
 its `"wave"` in `manifest.json`, and `assemble.py` enforces it:
 - wave 1 is `CsUsdcRegistry` or `CsUsdcBonds` and declares no `SET0_HASH`;
-- wave 2 (Token, Mint, Custody, Exchange, Attest, Tally, Gov) declares `SET0_HASH`, which `build.py --deploy`
+- wave 2 (Token, Mint, Custody, Exchange, Attest, Tally, Rewards, Gov) declares `SET0_HASH`, which `build.py --deploy`
   refuses empty.
 
 `Genesis.check` refuses an empty set-0 hash (`state`): wave 2 passes `SET0_HASH`, Registry passes the hash of the
@@ -441,6 +441,7 @@ the contract tasks to write into `manifest.json` (shared modules of Tasks 7-8 co
 | Registry | `Err Amt Enc Secp Json Cert` | `Slashed RelayerFlag ConditionsDay VoteOutcome BootstrapConditions Decision`; `RelayerStatus` |
 | Attest | `Err Enc Secp Json Cert` | `RelayerStatus Decision`; `ConditionsDay RelayerFlag Participation` |
 | Tally | `Err Amt Enc Secp Json Cert` | `RelayerStatus Participation Payees Decision`; `VoteOutcome RelayerFlag Payout` |
+| Rewards | `Err Enc Secp Json Cert` | `RelayerStatus Participation Payees Decision`; `RelayerFlag Payout` |
 | Gov | `Err Amt Enc Secp Json Cert` | `Slashed`; `Decision` |
 
 `Recs` and `Amt` are listed only where the contract's own records or amounts need them; a port that still pulls
@@ -825,7 +826,7 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
 - **Flags, slashes and decisions** (Task 26; all three at a majority of the latest set, Normal only, thresholds counted on the members of
   that set):
   - `RelayerFlag` (`reasons` bits 1 participation, 2 conditions, 4 divergence, 8 orphans, 16 unfounded): only the pairs of revision
-    9.6, source 1 (Token) with 16, 9 (Mint) with 8, 5 (Attest) with 2, 6 (Tally) with 1 and 4; any other pair, Custody's 2 and
+    9.6, source 1 (Token) with 16, 9 (Mint) with 8, 5 (Attest) with 2, 6 (Tally) with 4, 10 (Rewards) with 1 (revision 9.9; the participation flag moved from Tally to Rewards); any other pair, Custody's 2 and
     Bonds' 8 included, is `state`. Per source one `SeqWin` (the `flags.<source>` end counts every flag on its first receipt, a
     superseded one too); per (record, pair) the last applied seq (`Relayer.fseq`, 5 longs): a greater one applies (`applied`), an older
     one or a flag for a record that is gone, Applied, Exiting or Slashed is `received`, a repeat `done`. A flag never refuses on the
@@ -1049,7 +1050,7 @@ contracts/credits/tests/unit.sh lib                         # every unit/lib/*Te
 contracts/credits/tests/unit.sh lib AmtTest CryptoTest.testKeccakAbc
 ```
 
-`unit.sh <group>` (`lib`, `token`, `mint`, `custody`, `exchange`, `registry`, `attest`, `tally`, `gov`) compiles
+`unit.sh <group>` (`lib`, `token`, `mint`, `custody`, `exchange`, `registry`, `attest`, `tally`, `rewards`, `gov`) compiles
 `tests/stubs`, the group's generated file (`gen/CsUsdcLib.java` for `lib`, `gen/CsUsdc<Group>.java`
 otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then runs the tests. Needs a JDK ≥ 11
 (`javac --release 11`). Output goes to a fresh `mktemp -d` directory under `${TMPDIR:-/tmp}`, removed on exit.

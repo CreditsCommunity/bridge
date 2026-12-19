@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Compile one group's generated contract against the API stubs with its unit tests, then run them.
-# Usage: unit.sh lib|token|mint|custody|bonds|exchange|registry|attest|tally|gov [Class[.method] ...]
+# Usage: unit.sh lib|token|mint|custody|bonds|exchange|registry|attest|tally|rewards|gov [Class[.method] ...]
 #   (no Class: every unit/<group>/*Test.java). lib tests the aggregate gen/CsUsdcLib.java.
 # Compiles tests/stubs, gen/<Contract>.java, unit/common/*.java and unit/<group>/*.java.
 set -euo pipefail
 cd "$(dirname "$0")"
 usage() {
-  echo "usage: unit.sh lib|token|mint|custody|bonds|exchange|registry|attest|tally|gov [Class[.method] ...]" >&2
+  echo "usage: unit.sh lib|token|mint|custody|bonds|exchange|registry|attest|tally|rewards|gov [Class[.method] ...]" >&2
   exit 2
 }
 [ "$#" -ge 1 ] || usage
@@ -22,6 +22,7 @@ case "$group" in
   registry) gen=CsUsdcRegistry ;;
   attest) gen=CsUsdcAttest ;;
   tally) gen=CsUsdcTally ;;
+  rewards) gen=CsUsdcRewards ;;
   gov) gen=CsUsdcGov ;;
   *) usage ;;
 esac

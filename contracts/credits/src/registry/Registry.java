@@ -149,7 +149,7 @@
             boolean bad = Enc.isZero(r) || java.util.Arrays.equals(r, own);
             if (g != null) {
                 for (byte[] a : new byte[][] {g.bridge, g.token, g.custody, g.exchange, g.attest, g.tally, g.gov, g.bonds,
-                    g.mint}) {
+                    g.mint, g.rewards}) {
                     bad |= java.util.Arrays.equals(a, r);
                 }
             }
@@ -467,16 +467,16 @@
 
         /**
          * The index of a flag pair allowed by revision 9.6 (plan Decision 5): Token (source 1) reason 16, Mint (9) 8, Attest
-         * (5) 2, Tally (6) 1 and 4; -1 for any other pair.
+         * (5) 2, Tally (6) 4 and Rewards (10) 1 (revision 9.9: the participation flag moved from Tally); -1 for any other pair.
          */
         static int pair(int source, int reason) {
             return source == 1 && reason == 16 ? 0 : source == 9 && reason == 8 ? 1 : source == 5 && reason == 2 ? 2
-                    : source == 6 && reason == 1 ? 3 : source == 6 && reason == 4 ? 4 : -1;
+                    : source == 10 && reason == 1 ? 3 : source == 6 && reason == 4 ? 4 : -1;
         }
 
-        /** The channel window (flags.token, attest, tally, mint) of a source. */
+        /** The channel window (flags.token, attest, tally, mint, rewards) of a source. */
         static int window(int source) {
-            return source == 1 ? 0 : source == 5 ? 1 : source == 6 ? 2 : 3;
+            return source == 1 ? 0 : source == 5 ? 1 : source == 6 ? 2 : source == 10 ? 4 : 3;
         }
 
         /** A record a flag can be applied to: Active or Inactive. */

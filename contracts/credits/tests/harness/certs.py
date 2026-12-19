@@ -33,7 +33,7 @@ TYPES = [
     "SignerSet(uint64 nonce,address[] signers,bytes32[] nodeWallets,address[] evmWallets,address[] foundersToAdd,"
     "bool freezeFounders)",
     "Genesis(bytes32 bridge,bytes32 token,bytes32 custody,bytes32 exchange,bytes32 attest,bytes32 tally,bytes32 gov,"
-    "bytes32 bonds,bytes32 mint,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,"
+    "bytes32 bonds,bytes32 mint,bytes32 rewards,address vault,bytes32 initialSetHash,uint256 cap,uint256 dailyCap,"
     "uint256 conservativePrice,uint64 t0,bytes32 versionsHash)",
     "VaultView(bytes32 bridge,uint64 hour,uint256 userUsdc,uint64 nextDepositId,uint256 cap,uint256 dailyCap,"
     "uint64 signerNonce,bool withdrawOnly,uint64 blockedDepositId)",
@@ -505,9 +505,9 @@ def check_channel(contract, channel: str, role: str, records, *, resend, superse
 # The contracts in the order of the digest (the contract ids of the plan, revision 9.6) and the number of words of each
 # snapshot (the digest values, then count and acc of every channel end): the zeros a contract without a snapshot gives.
 # Gov is not built yet: its 19 = 1 (copy nonce) + 2 x 9 ends is the plan's figure until it is.
-DIGEST_CONTRACTS = ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint")
-DIGEST_ZERO_WORDS = {"Token": 7 + 2 * 7, "Custody": 4 + 2 * 4, "Exchange": 7 + 2 * 4, "Registry": 2 + 2 * 10,
-                     "Attest": 1 + 2 * 6, "Tally": 1 + 2 * 8, "Gov": 1 + 2 * 9, "Bonds": 5 + 2 * 5, "Mint": 4 + 2 * 6}
+DIGEST_CONTRACTS = ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint", "Rewards")
+DIGEST_ZERO_WORDS = {"Token": 7 + 2 * 7, "Custody": 4 + 2 * 4, "Exchange": 7 + 2 * 4, "Registry": 2 + 2 * 11,
+                     "Attest": 1 + 2 * 6, "Tally": 1 + 2 * 8, "Gov": 1 + 2 * 9, "Bonds": 5 + 2 * 5, "Mint": 4 + 2 * 6, "Rewards": 1 + 2 * 8}
 
 
 def snapshot_lines(raw) -> list:
@@ -530,14 +530,14 @@ def digest_word(value) -> bytes:
 
 def digest_words(snapshots, vault_values, period=None) -> bytes:
     """The 32-byte words a relayer hashes for the digest of `period` (spec §7.6): the period; then, for Token, Custody,
-    Exchange, Registry, Attest, Tally, Gov, Bonds and Mint in that order, the words of each contract's latest snapshot
+    Exchange, Registry, Attest, Tally, Gov, Bonds, Mint and Rewards in that order, the words of each contract's latest snapshot
     with period <= the digest period (none: DIGEST_ZERO_WORDS zero words); then the vault values (userUsdc, nextDepositId,
-    cap, dailyCap, vault signer nonce, withdrawOnly) and invariantOk. snapshots is a dict by contract name or a list of nine
+    cap, dailyCap, vault signer nonce, withdrawOnly) and invariantOk. snapshots is a dict by contract name or a list of ten
     in order; each entry is None, a raw getSnapshot answer or [(period, words)]. period defaults to the newest snapshot's.
     The digest is keccak256 of this (digest_hash)."""
     items = dict(zip(DIGEST_CONTRACTS, snapshots)) if not isinstance(snapshots, dict) else dict(snapshots)
     if set(items) - set(DIGEST_CONTRACTS) or len(vault_values) != 7:
-        raise ValueError("nine contracts and seven vault values")
+        raise ValueError("ten contracts and seven vault values")
     lines = {n: snapshot_lines(items[n]) if items.get(n) is not None else [] for n in DIGEST_CONTRACTS}
     if period is None:
         period = max((p for ls in lines.values() for p, _ in ls), default=0)

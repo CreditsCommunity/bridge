@@ -54,3 +54,24 @@ def test_an_epoch_with_nothing_expected_has_no_record(deploy, clock):
     y.c.ok(cm.key("y-anyone"), "registerVoter")
     assert y.c.get("getParticipation", cm.L(0)) == ""
     assert y.c.channels()["participation.tally:source"][0] == 0
+
+
+def test_done_only_for_digests_that_agree_with_the_accepted_one(deploy, clock):
+    """A divergent digest earns no `done`; an agreeing one is credited when the period is decided (the early ones) or at
+    once (the later ones), exactly once (a repeat adds nothing)."""
+    y = setup(deploy, clock)
+    clock.set(max(clock.now, T0) // HOUR * HOUR + 1)
+    clock.advance(hours=1)
+    h = y.hour
+    for i in range(6):
+        assert y.digest(i, h, hx(1)) == "pending " + str(i + 1)           # early: credited when the period is decided
+    assert y.digest(6, h, hx(1)) == "accepted"                            # the 7th is T: 0..6 credited now
+    assert y.digest(7, h, hx(2)) == "divergent"                           # marked: nothing
+    assert y.digest(8, h, hx(1)) == "accepted"                            # later, agreeing: credited at once
+    assert y.digest(8, h, hx(1)) == "accepted"                            # a repeat: nothing more
+    epoch = (clock.now - T0) // EPOCH
+    clock.set(T0 + (epoch + 1) * EPOCH + 600_000)
+    y.tick("y-d1")
+    payload = y.c.get("getParticipation", cm.L(epoch)).split("|")[3]
+    by = {r.split(":")[0]: int(r.split(":")[1]) for r in payload.split(",")}
+    assert [by[cm.b58(y.node(i))] for i in range(14)] == [1] * 7 + [0] + [1] + [0] * 5

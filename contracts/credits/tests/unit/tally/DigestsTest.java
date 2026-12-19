@@ -78,6 +78,26 @@ final class DigestsTest {
         Check.eq(2, d.tallies.size());
     }
 
+    /** A `done` is earned only by agreeing with the accepted digest: early agreeing slots when the period is decided, later ones at once, once each. */
+    static void testCreditOnlyForTheAcceptedDigest() {
+        CsUsdcTally.Digests d = new CsUsdcTally.Digests();
+        long active = all(14);
+        d.submit(H, h(2), 0, H, active, T);
+        Check.eq(0L, d.credit);                                                      // pending: nothing yet
+        for (int s = 1; s < 7; s++) {
+            d.submit(H, h(1), s, H, active, T);
+            Check.eq(0L, d.credit);
+        }
+        d.submit(H, h(1), 7, H, active, T);                                          // the 7th reaches T
+        Check.eq(mask(1, 2, 3, 4, 5, 6, 7), d.credit);                                // the agreeing slots, not slot 0
+        d.submit(H, h(1), 8, H, active, T);
+        Check.eq(mask(8), d.credit);                                                  // later: at once
+        d.submit(H, h(1), 8, H, active, T);
+        Check.eq(0L, d.credit);                                                       // a repeat: nothing
+        d.submit(H, h(3), 9, H, active, T);
+        Check.eq(0L, d.credit);                                                       // divergent: nothing
+    }
+
     static void testTActiveSubmittersFixTheDigestOthersAreMarked() {
         CsUsdcTally.Digests d = new CsUsdcTally.Digests();
         long active = all(14);

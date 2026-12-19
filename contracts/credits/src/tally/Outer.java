@@ -186,8 +186,8 @@ public class CsUsdcTally extends SmartContract {
         }
         byte[] hash = Enc.bytes(digestHash, 32, "mismatch");
         String r = digests.submit(period, hash, me, now / Snap.HOUR_MS, counted(), core.copy.t());
-        if (digests.fresh && mirror.recs[me].status == ACTIVE) {
-            digests.digestDone(me, now, core.genesis.t0);
+        for (long m = digests.credit & counted(); m != 0L; m &= m - 1) {
+            digests.digestDone(Long.numberOfTrailingZeros(m), now, core.genesis.t0);
         }
         return r;
     }

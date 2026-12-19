@@ -14,8 +14,9 @@
      *
      * The digests' own participation (spec §5.9.2, §7.7; plan Task 31b), certified for Rewards as source 6: per epoch of 7
      * days from the genesis time t0 and per mirror slot, expected = 1 per hour for each counted slot (an Active member of
-     * the copy; added at the first call of the hour, one unit of the call's budget) and done = 1 per fresh digest of an Active
-     * member (a freed slot loses its counts: its record is gone). 2 epochs open, 4 closed kept. The epoch closes at its end +
+     * the copy; added at the first call of the hour, one unit of the call's budget) and done = 1 per digest of an Active
+     * member that agrees with the period's accepted digest (credited when the period is decided, or at once when it already
+     * is; a divergent digest earns nothing, a repeat earns nothing) (a freed slot loses its counts: its record is gone). 2 epochs open, 4 closed kept. The epoch closes at its end +
      * 10 minutes (one unit of b each): the payload `nodeWallet:done:expected,...` (the members in the copy's order, done at
      * most expected), its Participation record (source 6) on `participation.tally` and `getParticipation(epoch)`; an epoch
      * with nothing expected has no record.
@@ -35,8 +36,8 @@
         /** Per slot: the newest marked period and bit k = period (top - k) was marked. */
         final long[] top = new long[Mirror.MAX];
         final int[] hist = new int[Mirror.MAX];
-        /** Whether the last submit recorded something new (a first digest of the slot in the period): the participation's `done`. */
-        transient boolean fresh;
+        /** The slots the last submit earns a `done` (agreeing with the accepted digest; the Active ones count): the participation's `done`. */
+        transient long credit;
 
         private static int count(long[] e) {
             return (e.length - D_HASHES) / D_LEN;
@@ -96,7 +97,7 @@
                 throw Err.err("time", "a digest is for the current or the previous hour");
             }
             long bit = Tallies.bit(slot);
-            fresh = false;
+            credit = 0L;
             long[] w = ExactTally.words(hash);
             long[] e = tally(period);
             long marks = 0L;
@@ -111,7 +112,6 @@
                     }
                     e[D_MARKED] |= bit;
                     marks = bit;
-                    fresh = true;
                     ret = "divergent";
                 }
                 put(e);
@@ -128,12 +128,15 @@
                         System.arraycopy(w, 0, e, D_HASHES + D_LEN * i, 4);
                     }
                     e[D_HASHES + D_LEN * i + 4] |= bit;
-                    fresh = true;
+                    credit = bit;
                 }
                 int n = Long.bitCount(maskOf(e, i) & active);
                 if (e[D_ACCEPTED] > 0) {
                     ret = "accepted";
-                } else if (n >= t) {
+                } else if (n < t) {
+                    credit = 0L;
+                    ret = "pending " + n;
+                } else {
                     e[D_ACCEPTED] = i + 1;
                     long others = 0L;
                     for (int j = 0; j < count(e); j++) {
@@ -141,9 +144,8 @@
                     }
                     marks = others & ~maskOf(e, i) & ~e[D_MARKED];
                     e[D_MARKED] |= marks;
+                    credit = maskOf(e, i);
                     ret = "accepted";
-                } else {
-                    ret = "pending " + n;
                 }
                 put(e);
             }

@@ -38,7 +38,7 @@ def test_unlinked(deploy, clock):
     keys, ms, h = cenv.set0(3, "c-member")
     c = deploy("CsUsdcCustody", cenv.consts_for(h))
     s = certs.TestSigner(keys, chain_id=137, bridge=cenv.REG, vault=cenv.VAULT)
-    cc = cenv.C(c, s, ms, {})
+    cc = cenv.C(c, s, ms, {}, clock=clock)
     assert cells(cc, clock, 0) == column(burn="state", decision="state", prove="state")
 
 

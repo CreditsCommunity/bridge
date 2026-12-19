@@ -164,8 +164,8 @@ def test_final_release_frees_member_added_after_block_then_dropped(deploy, clock
 def test_bond_release_refused_relayed_again_later(deploy, clock):
     b, f, at = blocked(deploy, clock)
     b.exit(f, [f[0]])
-    cert = release_cert(b, 2, f[0].b58)
     clock.set(at + YEAR - 1)
+    cert = release_cert(b, 2, f[0].b58)          # Gov executes it now (a decision executed 14 days ago is a replay: done)
     assert b.refused(cert, "state") == "state: bondRelease"
     assert b.c.get("getCertDone", cm.S("Decision"), cm.S("2")) == "none"
     clock.advance(ms=1)

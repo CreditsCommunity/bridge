@@ -256,16 +256,11 @@ final class OutputsTest {
         p.apply(K_RETIRE, "1.0.0", "", 9L, T0, T0);
         Check.isTrue(p.admitted("1.0.0", T0 + 14 * DAY - 1));
         Check.isTrue(!p.admitted("1.0.0", T0 + 14 * DAY));
-        // a retired version is not admitted twice by a stale decision until it is dropped; then its subjects go too
-        java.util.TreeMap<String, Long> seqs = new java.util.TreeMap<>();
-        seqs.put("2:1.0.0", 1L);
-        seqs.put("3:1.0.0", 2L);
-        seqs.put("1:minDonors", 7L);
-        p.prune(T0 + 14 * DAY + CsUsdcAttest.Policy.SKEW_MS - 1, seqs);
-        Check.eq(2, p.versions.size() + seqs.size() - 2);
-        p.prune(T0 + 14 * DAY + CsUsdcAttest.Policy.SKEW_MS, seqs);
+        // a retired version is dropped 14 days plus the skew after it retired (its subjects age out in Decisions)
+        p.prune(T0 + 14 * DAY + CsUsdcAttest.Policy.SKEW_MS - 1);
+        Check.eq(1, p.versions.size());
+        p.prune(T0 + 14 * DAY + CsUsdcAttest.Policy.SKEW_MS);
         Check.eq(0, p.versions.size());
-        Check.eq(1, seqs.size());
         // at most 16 versions
         CsUsdcAttest.Policy q = new CsUsdcAttest.Policy();
         for (int i = 0; i < 16; i++) {

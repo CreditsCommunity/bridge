@@ -50,8 +50,8 @@ final class DecisionsTest {
 
     /** A Decision certificate (proposalId, kind, seq, key, value, executedAt). */
     static CsUsdcLib.Cert dec(long proposalId, int kind, long seq, String key, String value, long executedAt) {
-        String f = proposalId + "|" + kind + "|" + seq + "|" + hx(CsUsdcLib.Enc.text(key)) + "|"
-                + hx(CsUsdcLib.Enc.text(value)) + "|" + executedAt;
+        String f = Long.toUnsignedString(proposalId) + "|" + kind + "|" + Long.toUnsignedString(seq) + "|"
+                + hx(CsUsdcLib.Enc.text(key)) + "|" + hx(CsUsdcLib.Enc.text(value)) + "|" + Long.toUnsignedString(executedAt);
         return CsUsdcLib.Cert.parse("Decision", f, key + "|" + value, Keys.key(3, 1));
     }
 
@@ -245,7 +245,7 @@ final class DecisionsTest {
         Check.eq(max, d.seqs.last.size());
         t.risk("new", CsUsdcLib.Decisions.RISK_LOWER);
         Check.throwsPrefix("limit", () -> receive(d, dec(900, K_PARAM, 1, "new", "1", 5L), 20L, false, t));
-        Check.throwsPrefix("limit", () -> receive(d, dec(901, K_PARAM, 1, "new", "1", 9_000_000L), 20L, false, t));
+        Check.throwsPrefix("limit", () -> receive(d, dec(901, K_PARAM, 1, "new", "1", 3_000_000L), 20L, false, t));
         Check.eq(max, d.seqs.last.size());
         Check.eq(max, t.applied.size());
         // a known subject: a newer seq applies even with an executedAt older than every other subject's
@@ -317,5 +317,90 @@ final class DecisionsTest {
         Check.eq("11:7=0x" + "ab".repeat(32) + "@1/" + (100L + WEEK), t.applied.get(0));
         Check.eq(1, d.pending.size());
         Check.eq(1, d.runDue(100L + WEEK, false, t, budget()));
+    }
+    static final long HOUR = 3_600_000L;
+    static final long IDLE = 14 * DAY + HOUR;
+    static final long T0 = 100 * DAY;
+
+    /** Fills the table with 256 applied subjects (k0..k255, applied at T0 + i) and returns the target. */
+    static T fill(CsUsdcLib.Decisions d) {
+        T t = new T();
+        for (int i = 0; i < CsUsdcLib.Decisions.MAX_SUBJECTS; i++) {
+            t.risk("k" + i, CsUsdcLib.Decisions.RISK_LOWER);
+            Check.eq("applied", receive(d, dec(i, K_PARAM, 1, "k" + i, "1", T0 + i - 1000), T0 + i, false, t));
+        }
+        Check.eq(CsUsdcLib.Decisions.MAX_SUBJECTS, d.seqs.last.size());
+        return t;
+    }
+
+    /** Task 32 ruling: an applied subject idle 14 d + 1 h makes room; before that a new subject is `limit`. */
+    static void testAgedAppliedSubjectIsEvictedForANewOne() {
+        CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
+        T t = fill(d);
+        t.risk("new", CsUsdcLib.Decisions.RISK_LOWER).risk("new2", CsUsdcLib.Decisions.RISK_LOWER);
+        long edge = T0 + IDLE;                       // k0 was applied at T0
+        Check.throwsPrefix("limit", () -> receive(d, dec(900, K_PARAM, 1, "new", "1", edge - 5), edge - 1, false, t));
+        Check.eq(CsUsdcLib.Decisions.MAX_SUBJECTS, d.seqs.last.size());
+        Check.eq("applied", receive(d, dec(900, K_PARAM, 1, "new", "1", edge - 5), edge, false, t));
+        Check.eq(CsUsdcLib.Decisions.MAX_SUBJECTS, d.seqs.last.size());
+        Check.isTrue(!d.seqs.last.containsKey("1:k0"));              // the oldest went
+        Check.isTrue(d.seqs.last.containsKey("1:k1") && d.seqs.last.containsKey("1:new"));
+        // k1 became idle 1 ms later: the next new subject takes its place, never a younger one
+        Check.eq("applied", receive(d, dec(901, K_PARAM, 1, "new2", "1", edge - 4), edge + 1, false, t));
+        Check.isTrue(!d.seqs.last.containsKey("1:k1") && d.seqs.last.containsKey("1:k2"));
+        Check.throwsPrefix("limit", () -> receive(d, dec(902, K_PARAM, 1, "new3", "1", edge), edge + 1, false, t.risk("new3", 0)));
+        Check.eq(CsUsdcLib.Decisions.MAX_SUBJECTS, d.seqs.at.size());
+    }
+
+    /** The replay of an evicted subject's certificate is `done` by its age; a certificate of a later seq is not. */
+    static void testReplayOfAnEvictedSubjectIsDone() {
+        CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
+        T t = fill(d);
+        t.risk("new", CsUsdcLib.Decisions.RISK_LOWER);
+        long now = T0 + IDLE;
+        Check.eq("applied", receive(d, dec(900, K_PARAM, 1, "new", "1", now - 5), now, false, t));
+        Check.isTrue(!d.seqs.last.containsKey("1:k0"));
+        int applied = t.applied.size();
+        Check.throwsPrefix("done", () -> receive(d, dec(0, K_PARAM, 1, "k0", "1", T0 - 1000), now + 10, false, t));
+        // the age rule is 14 days to the millisecond, unsigned
+        Check.throwsPrefix("done", () -> receive(d, dec(0, K_PARAM, 1, "k0", "1", now + 10 - 14 * DAY), now + 10, false, t));
+        Check.eq(applied, t.applied.size());
+        Check.eq("applied", receive(d, dec(1000, K_PARAM, 2, "k0", "2", now + 10 - 14 * DAY + 1), now + 10, false, t));
+        // and an executedAt more than an hour ahead is `time`, even for a known subject
+        Check.throwsPrefix("time", () -> receive(d, dec(1001, K_PARAM, 3, "k0", "3", now + 10 + HOUR + 1), now + 10, false, t));
+        Check.eq("applied", receive(d, dec(1001, K_PARAM, 3, "k0", "3", now + 10 + HOUR), now + 10, false, t));
+    }
+
+    /** A pending subject is never evicted, whatever its age; the oldest applied one goes instead. */
+    static void testPendingSubjectIsNeverEvicted() {
+        CsUsdcLib.Decisions d = new CsUsdcLib.Decisions();
+        T t = new T().risk("p", CsUsdcLib.Decisions.RISK_RAISE);
+        Check.eq("pending " + (T0 + WEEK), receive(d, dec(1, K_PARAM, 1, "p", "1", T0 - 5), T0, false, t));
+        Check.eq(Long.MAX_VALUE, (long) d.seqs.at.get("1:p"));            // pending: never idle
+        for (int i = 1; i < CsUsdcLib.Decisions.MAX_SUBJECTS; i++) {
+            t.risk("k" + i, CsUsdcLib.Decisions.RISK_LOWER);
+            Check.eq("applied", receive(d, dec(10 + i, K_PARAM, 1, "k" + i, "1", T0 + i - 1000), T0 + i, false, t));
+        }
+        Check.eq(CsUsdcLib.Decisions.MAX_SUBJECTS, d.seqs.last.size());
+        t.risk("new", CsUsdcLib.Decisions.RISK_LOWER);
+        long now = T0 + 20 * DAY;                    // nobody ran runDue: p is still pending though 20 days old
+        Check.eq("applied", receive(d, dec(900, K_PARAM, 1, "new", "1", now - 5), now, false, t));
+        Check.isTrue(d.seqs.last.containsKey("1:p"));
+        Check.isTrue(!d.seqs.last.containsKey("1:k1"));
+        Check.eq(1, d.pending.size());
+        // once applied (7 days after the arrival of the raise) it ages from its application
+        Check.eq(1, d.runDue(now, false, t, budget()));
+        Check.eq(now, (long) d.seqs.at.get("1:p"));
+    }
+
+    /** Seqs compare unsigned (Cert.parse keeps a Decision's uint64 below 2^63, but the table must not rely on it). */
+    static void testSeqIsUnsigned() {
+        CsUsdcLib.Seqs q = new CsUsdcLib.Seqs(4);
+        q.set("a", 5);
+        Check.isTrue(q.newer("a", Long.MIN_VALUE));                 // 2^63 is above 5
+        q.set("a", Long.MIN_VALUE);
+        Check.isTrue(!q.newer("a", 7));
+        Check.isTrue(q.newer("a", -1L));                            // 2^64 - 1
+        Check.isTrue(!q.newer("a", Long.MIN_VALUE + 5 - 5));
     }
 }

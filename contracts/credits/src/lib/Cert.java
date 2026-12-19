@@ -479,6 +479,8 @@
         private static final long serialVersionUID = 1L;
         final int max;
         final java.util.TreeMap<String, Long> last = new java.util.TreeMap<>();
+        /** The time each subject last applied, Long.MAX_VALUE while a decision of it is pending (Decisions: an idle one may make room). */
+        final java.util.TreeMap<String, Long> at = new java.util.TreeMap<>();
 
         Seqs(int max) {
             this.max = max;
@@ -486,7 +488,7 @@
 
         boolean newer(String key, long seq) {
             Long l = last.get(key);
-            return l == null || seq > l;
+            return l == null || Long.compareUnsigned(seq, l) > 0;
         }
 
         void set(String key, long seq) {

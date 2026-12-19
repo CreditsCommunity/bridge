@@ -87,7 +87,7 @@ public class CsUsdcAttest extends SmartContract {
             byte[] bridge = bridge();
             long today = now / Attest.DAY_MS;
             byte[][] nodes = core.copy.members().nodes;
-            params.prune(now, decisions.seqs.last);
+            params.prune(now);
             decisions.runDue(now, false, params, b);
             out.expectDay(today, now, core.genesis.t0, nodes, b);
             out.conditionsDay(attest, mirror, today, ends[CONDITIONS_DAYS], bridge, b);
@@ -232,22 +232,10 @@ public class CsUsdcAttest extends SmartContract {
     /**
      * A Decision (§5.9.3): admitVersion, retireVersion (key the version, empty value), param (delegationMin, minDonors,
      * maxDonorShare) and block, a majority of the copy, on the `decisions.attest` target end (each proposal id once; Decisions
-     * checks the seq per (kind, key), 256 subjects at most). A version decision whose subject is absent from the seq table
-     * and whose executedAt is 14 days old or older is `done` (an executedAt more than an hour ahead of now is `time`): a subject is dropped only 14 days after its last apply, and
-     * every certificate it ever applied was executed before that, so a replay of one is always that old (never judged by
-     * its proposal id, which Gov does not execute in order).
+     * checks the seq per (kind, key), 256 subjects at most, an idle applied one makes room; a replay of an evicted subject is `done` by
+     * its age and an executedAt more than an hour ahead is `time`: both in Decisions).
      */
     private String decision(Cert c, String payload, long mask, int n, long now) {
-        if (Long.compareUnsigned(c.u64(5), now + Policy.SKEW_MS) > 0) {
-            throw Err.err("time", "executedAt");
-        }
-        int kind = c.u8(1);
-        int bar = payload.indexOf('|');
-        if ((kind == Policy.K_ADMIT || kind == Policy.K_RETIRE) && bar > 0
-                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar))
-                && Long.compareUnsigned(c.u64(5), now - Policy.RETIRE_MS) <= 0) {
-            throw Err.err("done", "seq");
-        }
         String r = decisions.receive(c, payload, mask, n, now, false, params);
         if (decisionWin.first(c.u64(0))) {
             ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));
@@ -1370,6 +1358,8 @@ public class CsUsdcAttest extends SmartContract {
         private static final long serialVersionUID = 1L;
         final int max;
         final java.util.TreeMap<String, Long> last = new java.util.TreeMap<>();
+        /** The time each subject last applied, Long.MAX_VALUE while a decision of it is pending (Decisions: an idle one may make room). */
+        final java.util.TreeMap<String, Long> at = new java.util.TreeMap<>();
 
         Seqs(int max) {
             this.max = max;
@@ -1377,7 +1367,7 @@ public class CsUsdcAttest extends SmartContract {
 
         boolean newer(String key, long seq) {
             Long l = last.get(key);
-            return l == null || seq > l;
+            return l == null || Long.compareUnsigned(seq, l) > 0;
         }
 
         void set(String key, long seq) {
@@ -1635,7 +1625,9 @@ public class CsUsdcAttest extends SmartContract {
      * arrival). The per-(kind, key) seq also covers "proposalId once" (§5.4): Gov gives each executed
      * decision of a (kind, key) a greater seq, so a replayed proposal is never newer (the spec's
      * wording is carried to Task 36). Keys are at most MAX_KEY and values MAX_VALUE characters
-     * (`mismatch`). The target classifies each decision (Target.risk): RISK_LOWER and RISK_NOW apply
+     * (`mismatch`). A decision whose executedAt is more than an hour ahead of now is `time`; one for a subject absent
+     * from the table whose executedAt is 14 days old or older is `done` (a replay: the subject was evicted); both
+     * unsigned, before any change. The target classifies each decision (Target.risk): RISK_LOWER and RISK_NOW apply
      * at once, RISK_RAISE 7 days after arrival, -1 refuses it (`state`, L4), the block (kind 9)
      * included; a block the target holds is always RISK_NOW. While the target is paused only
      * risk-lowering decisions, the block (N6) and the conflict resolution (kind 11) apply; the others
@@ -1662,11 +1654,18 @@ public class CsUsdcAttest extends SmartContract {
          */
         static final int MAX_VALUE = 1280;
         /**
-         * Bound of the (kind, key) seq table. Nothing is ever evicted (Gov's seq is per (kind, key), so an
-         * evicted subject could not be told from a new one without refusing valid decisions or re-applying
-         * old ones): a full table refuses a new subject with `limit`, never `done`.
+         * Bound of the (kind, key) seq table. An applied subject idle for IDLE_MS (14 days + the skew) makes room for a
+         * new one (the oldest first); a pending one never does, and a full table with none to evict refuses a new subject
+         * with `limit`, never `done`. A replay of an evicted subject is `done` by its age (receive): every certificate it
+         * ever had was executed no later than an hour after its arrival, so 14 days after the last one it is that old.
          */
         static final int MAX_SUBJECTS = 256;
+        /** The age at which an absent subject's certificate is a replay (`done`), as Registry's and Attest's guard. */
+        static final long EXPIRE_MS = 14L * 86_400_000L;
+        /** Block-time skew between Gov's chain and ours: an executedAt later than now by more is `time`. */
+        static final long SKEW_MS = 3_600_000L;
+        /** An applied subject idle this long may be evicted: every certificate it ever had is a replay by then. */
+        static final long IDLE_MS = EXPIRE_MS + SKEW_MS;
 
         /** What a target supplies (N4): its risk class of a decision, its threshold for N members, the change. */
         interface Target {
@@ -1687,6 +1686,7 @@ public class CsUsdcAttest extends SmartContract {
             private static final long serialVersionUID = 1L;
             int kind;
             int risk;
+            String sk;
             String key;
             String value;
             long proposalId;
@@ -1715,6 +1715,29 @@ public class CsUsdcAttest extends SmartContract {
         }
 
         /**
+         * Room for a new subject: when the table is full it drops the applied subject idle longest, at least EXPIRE_MS +
+         * SKEW_MS since its last application (a pending subject is stamped Long.MAX_VALUE: never); `limit` when none is.
+         */
+        private void room(long now) {
+            if (seqs.last.size() >= MAX_SUBJECTS) {
+                String v = null;
+                long low = 0;
+                for (String k : seqs.last.keySet()) {
+                    long a = seqs.at.get(k);
+                    if (a <= now - IDLE_MS && (v == null || a < low)) {
+                        v = k;
+                        low = a;
+                    }
+                }
+                if (v == null) {
+                    throw Err.err("limit", "too many subjects");
+                }
+                seqs.last.remove(v);
+                seqs.at.remove(v);
+            }
+        }
+
+        /**
          * Receives Decision d (payload `key|value`, the certificate's), counted by the caller against
          * its n members as the mask signed; answers `applied` or `pending <ms>` (the time it becomes
          * due). Throws `mismatch` (payload), `signature` (below Target.threshold), `done` (seq not
@@ -1738,9 +1761,13 @@ public class CsUsdcAttest extends SmartContract {
             int kind = d.u8(1);
             long seq = d.u64(2);
             long executedAt = d.u64(5);
+            if (Long.compareUnsigned(executedAt, now + SKEW_MS) > 0) {
+                throw Err.err("time", "executedAt");
+            }
             Cert.need(signed, t.threshold(kind, key, n));
             String sk = String.join(":", Integer.toString(kind), key);
-            if (!seqs.newer(sk, seq)) {
+            boolean known = seqs.last.containsKey(sk);
+            if (!known && now >= EXPIRE_MS && Long.compareUnsigned(executedAt, now - EXPIRE_MS) <= 0 || !seqs.newer(sk, seq)) {
                 throw Err.err("done", "decision seq not newer");
             }
             int risk = t.risk(kind, key, value);
@@ -1755,7 +1782,11 @@ public class CsUsdcAttest extends SmartContract {
             if (!now0 && i < 0 && pending.size() >= MAX_PENDING) {
                 throw Err.err("limit", "too many pending decisions");
             }
+            if (!known) {
+                room(now);
+            }
             seqs.set(sk, seq);
+            seqs.at.put(sk, now0 ? now : Long.MAX_VALUE);
             if (i >= 0) {
                 pending.remove(i);
             }
@@ -1764,6 +1795,7 @@ public class CsUsdcAttest extends SmartContract {
                 return "applied";
             }
             Pending p = new Pending();
+            p.sk = sk;
             p.kind = kind;
             p.risk = risk;
             p.key = key;
@@ -1792,6 +1824,7 @@ public class CsUsdcAttest extends SmartContract {
                     break;
                 }
                 pending.remove(i);
+                seqs.at.put(p.sk, now);
                 t.apply(p.kind, p.key, p.value, p.proposalId, p.executedAt, now);
                 done++;
             }
@@ -3237,9 +3270,9 @@ public class CsUsdcAttest extends SmartContract {
      * is risk-raising: the target holds it 7 days; a stricter one applies at once. The parameters are what the relayers
      * read for the `D` condition (getParams); the contract itself checks none of them.
      *
-     * Retired versions are dropped when their 14 days are over, with their admit and retire subjects in the Decisions
-     * seq table (so neither the 16 versions nor the 256 subjects fill up for good); a replay of such a decision is `done`
-     * by its age (Outer.decision: executedAt 14 days old or older; the same rule as Registry's).
+     * Retired versions are dropped when their 14 days are over (so the 16 versions do not fill up for good; their admit and
+     * retire subjects in the Decisions seq table age out there, 256 at most, an idle one making room); a replay of such a decision is `done`
+     * by its age (Decisions.receive: executedAt 14 days old or older; the same rule as Registry's).
      */
     static final class Policy implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
@@ -3281,15 +3314,11 @@ public class CsUsdcAttest extends SmartContract {
             return r != null && now < r;
         }
 
-        /** Drops the versions retired for 14 days (plus the skew) with their subjects in seqs (the last map of the Decisions seq table). */
-        void prune(long now, java.util.Map<String, Long> seqs) {
+        /** Drops the versions retired for 14 days (plus the skew); their subjects in the Decisions seq table age out there. */
+        void prune(long now) {
             for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.entrySet().iterator(); it.hasNext();) {
                 java.util.Map.Entry<String, Long> e = it.next();
                 if (e.getValue() != Long.MAX_VALUE && now >= e.getValue() + SKEW_MS) {
-                    for (int k = K_ADMIT; k <= K_RETIRE; k++) {
-                        String sk = k + ":" + e.getKey();
-                        seqs.remove(sk);
-                    }
                     it.remove();
                 }
             }

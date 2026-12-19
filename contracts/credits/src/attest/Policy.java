@@ -10,9 +10,9 @@
      * is risk-raising: the target holds it 7 days; a stricter one applies at once. The parameters are what the relayers
      * read for the `D` condition (getParams); the contract itself checks none of them.
      *
-     * Retired versions are dropped when their 14 days are over, with their admit and retire subjects in the Decisions
-     * seq table (so neither the 16 versions nor the 256 subjects fill up for good); a replay of such a decision is `done`
-     * by its age (Outer.decision: executedAt 14 days old or older; the same rule as Registry's).
+     * Retired versions are dropped when their 14 days are over (so the 16 versions do not fill up for good; their admit and
+     * retire subjects in the Decisions seq table age out there, 256 at most, an idle one making room); a replay of such a decision is `done`
+     * by its age (Decisions.receive: executedAt 14 days old or older; the same rule as Registry's).
      */
     static final class Policy implements java.io.Serializable, Decisions.Target {
         private static final long serialVersionUID = 1L;
@@ -54,15 +54,11 @@
             return r != null && now < r;
         }
 
-        /** Drops the versions retired for 14 days (plus the skew) with their subjects in seqs (the last map of the Decisions seq table). */
-        void prune(long now, java.util.Map<String, Long> seqs) {
+        /** Drops the versions retired for 14 days (plus the skew); their subjects in the Decisions seq table age out there. */
+        void prune(long now) {
             for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.entrySet().iterator(); it.hasNext();) {
                 java.util.Map.Entry<String, Long> e = it.next();
                 if (e.getValue() != Long.MAX_VALUE && now >= e.getValue() + SKEW_MS) {
-                    for (int k = K_ADMIT; k <= K_RETIRE; k++) {
-                        String sk = k + ":" + e.getKey();
-                        seqs.remove(sk);
-                    }
                     it.remove();
                 }
             }

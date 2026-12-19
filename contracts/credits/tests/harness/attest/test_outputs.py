@@ -200,8 +200,8 @@ def test_block_target_answers_risk_class(deploy, clock):
 
 
 def test_versions_admit_retire_14_days_and_prune(deploy, clock):
-    """admitVersion at once; retireVersion keeps it valid 14 days (a lazy step then drops it with its subjects); a replay of
-    an older decision of a dropped subject is `done`; at most 16 versions."""
+    """admitVersion at once; retireVersion keeps it valid 14 days (a lazy step then drops it); a replay of
+    an older decision of the subject is `done`; at most 16 versions."""
     a = setup(deploy, clock)
     d = a.today
     t0 = clock.now
@@ -223,7 +223,7 @@ def test_versions_admit_retire_14_days_and_prune(deploy, clock):
     assert a.attest(2, a.today, K_COND, "113:1111") == "pending 2"                      # a call that succeeds persists the drop
     assert "2.0.0" not in {v["version"] for v in json_versions(a)}
     a.refused_cert(a.decision(1, K_ADMIT, "2.0.0", seq=1, executed_at=t0), "done")       # a replay of the old decision
-    assert a.decide(60, K_ADMIT, "2.0.0", seq=1) == "applied"                           # a newer proposal admits it again
+    assert a.decide(60, K_ADMIT, "2.0.0", seq=2) == "applied"                           # a newer proposal admits it again (the subject keeps its seq)
     for k in range(15):
         assert a.decide(100 + k, K_ADMIT, f"3.{k}.0") == "applied" if k < 14 else True
     a.refused_cert(a.decision(200, K_ADMIT, "4.0.0"), "limit")

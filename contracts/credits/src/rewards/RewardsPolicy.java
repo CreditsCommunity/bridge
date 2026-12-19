@@ -27,13 +27,11 @@
             return r != null && now < r;
         }
 
-        /** Drops the versions retired for 14 days (plus the skew) with their subjects in seqs. */
-        void prune(long now, java.util.Map<String, Long> seqs) {
+        /** Drops the versions retired for 14 days (plus the skew); their subjects in the Decisions seq table age out there. */
+        void prune(long now) {
             for (java.util.Iterator<java.util.Map.Entry<String, Long>> it = versions.entrySet().iterator(); it.hasNext();) {
                 java.util.Map.Entry<String, Long> e = it.next();
                 if (e.getValue() != Long.MAX_VALUE && now >= e.getValue() + SKEW_MS) {
-                    seqs.remove(K_ADMIT + ":" + e.getKey());
-                    seqs.remove(K_RETIRE + ":" + e.getKey());
                     it.remove();
                 }
             }

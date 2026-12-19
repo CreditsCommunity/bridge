@@ -81,7 +81,7 @@ public class CsUsdcRewards extends SmartContract {
             snap.take(now, new long[] {linked() ? core.copy.nonce : -1}, ends);
         }
         if (linked()) {
-            params.prune(now, decisions.seqs.last);
+            params.prune(now);
             decisions.runDue(now, false, params, b);
             acct.prune(Accounting.epoch(now, core.genesis.t0));
             acct.flagWork(flags, ends[FLAGS], bridge(), mirror, now, b);
@@ -170,20 +170,10 @@ public class CsUsdcRewards extends SmartContract {
     /**
      * A Decision (§5.9.2): admitVersion, retireVersion, param (`ownerShare`) and block, a majority of the copy, on the
      * `decisions.rewards` target end (each proposal id once; Decisions checks the seq per (kind, key), 256 subjects at most).
-     * A version decision whose subject is absent from the seq table and whose executedAt is 14 days old or older is `done`
-     * (an executedAt more than an hour ahead of now is `time`), as in Attest.
+     * An idle applied subject makes room for a new one; a replay of an evicted subject is `done` by its age and an executedAt more
+     * than an hour ahead is `time` (both in Decisions).
      */
     private String decision(Cert c, String payload, long mask, int n, long now) {
-        if (Long.compareUnsigned(c.u64(5), now + RewardsPolicy.SKEW_MS) > 0) {
-            throw Err.err("time", "executedAt");
-        }
-        int kind = c.u8(1);
-        int bar = payload.indexOf('|');
-        if ((kind == RewardsPolicy.K_ADMIT || kind == RewardsPolicy.K_RETIRE) && bar > 0
-                && !decisions.seqs.last.containsKey(kind + ":" + payload.substring(0, bar))
-                && Long.compareUnsigned(c.u64(5), now - RewardsPolicy.RETIRE_MS) <= 0) {
-            throw Err.err("done", "seq");
-        }
         String r = decisions.receive(c, payload, mask, n, now, false, params);
         if (decisionWin.first(c.u64(0))) {
             ends[DECISIONS].add(Cert.key(c), Cert.hashStruct(c));

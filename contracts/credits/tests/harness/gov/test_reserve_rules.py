@@ -32,8 +32,11 @@ def test_early_return_allowed(deploy, clock):
     clock.advance(ms=VOTING)
     assert g.execute(pid) == "executed"
     assert g.decision(pid)["value"] == "return"
-    # a return that took it all pools the slash 30 days after its arrival
+    # an early return leaves the prover's share: not "all of it", so not pooled at 30 days; the prover can still be paid
     clock.advance(days=17)
+    assert govenv.slash_json(g, 1)["pooled"] is False
+    g.propose(1, "reserve", cm.b58(NODE), "prover")
+    clock.advance(days=60)                                                     # 91 days after the arrival
     assert govenv.slash_json(g, 1)["pooled"] is True
     g.refused_propose(1, "reserve", cm.b58(NODE), "return", "state")
     g.refused_propose(1, "reserve", cm.b58(NODE), "prover", "state")

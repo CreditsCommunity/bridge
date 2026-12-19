@@ -355,3 +355,19 @@ def test_reserve_cancel_needs_two_thirds(deploy, clock):
     assert b.c.get("getReserve").endswith("|1:0/1")
     assert b.c.relay(b.relayer, b.signer.resign(cert, [1, 2, 3, 4, 5])) == "applied"
     assert b.c.get("getReserve") == "100000.000000|10000.000000|"
+
+
+def test_return_and_prover_refused_from_90_days_after_the_slash_or_appeal(deploy, clock):
+    """Gov pools a slash 90 days after max(arrival, uphold); Bonds refuses `return` and `prover` for it from
+    max(slashedAt, appealAt) + 90 days, whatever Gov remembers (review M-2): pooled CS never goes to the slashed relayer."""
+    b, f = slashed(deploy, clock, count=2)
+    b.c.ok(f[1].node, "appeal", cm.L(1), cm.S(EVIDENCE))
+    t0 = clock.now
+    clock.set(t0 + 90 * DAY - 1)
+    assert reserve(b, 1, f[0].b58, "return").startswith("pending")
+    assert reserve(b, 2, f[0].b58, "prover", seq=2).startswith("pending")
+    clock.set(t0 + 90 * DAY)
+    assert b.refused(b.decision_cert(3, K_RESERVE, f[0].b58, "return", seq=3), "state") == "state: reserve"
+    assert b.refused(b.decision_cert(4, K_RESERVE, f[0].b58, "prover", seq=4), "state") == "state: reserve"
+    # the pooled CS is spent only by a reimburse, as before
+    assert reserve(b, 5, "pool", reimburse([(cm.key("w-pooled-payee"), "1.000000")])).startswith("pending")

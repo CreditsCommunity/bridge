@@ -23,6 +23,13 @@
         static final long EXEC_MS = 21L * DAY_MS;
         static final long RAISE_MS = 7L * DAY_MS;
         static final long GRACE_MS = 14L * DAY_MS;
+        /**
+         * A (kind, key) subject is kept this long after its last decision: Bonds' 7-day delay starts when a decision is delivered
+         * (within 14 d + 1 h of its execution), so a payout decision of a subject is in flight for 21 d + 1 h at most.
+         */
+        static final long SUBJECT_IDLE_MS = 21L * DAY_MS + 3_600_000L;
+        /** A second payout decision of one reserve subject waits until 21 d after the first was executed (Bonds' last-writer-wins). */
+        static final long HOLD_MS = 21L * DAY_MS;
         /** Block-time skew between the chains; a retired version and an idle subject are dropped this long after 14 days. */
         static final long SKEW_MS = 3_600_000L;
         static final int MAX_OPEN = 32;
@@ -94,6 +101,8 @@
             boolean proverPaid;
             /** The automatic pay-prover proposal was made (or is not due: returned, pooled, a self-proof, one open). */
             boolean autoMade;
+            /** When Gov executed an `uphold` of it (an upper bound of the appeal's time): pooling and the auto prover count from it. */
+            long appealSeen;
         }
 
         final java.util.TreeMap<Long, Prop> props = new java.util.TreeMap<>();
@@ -106,10 +115,12 @@
         long slashFloor;
         /**
          * The nodes whose pooled slash was evicted (at most 256, the oldest forgotten first): `return` and `prover` stay refused
-         * for them (a pooled slash never takes them again). Lifetime: Bonds caps every payout at the free reserve of the slash and
-         * re-checks it, so the rule only keeps Gov's compaction honest; forgotten after 256 later evictions.
+         * for them (a pooled slash never takes them again), the value the eviction's count (the smallest goes at 257). It only
+         * keeps Gov's compaction honest: Bonds itself refuses `return` and `prover` for a slash 90 days past max(slashedAt,
+         * appealAt), so a forgotten node can never send pooled CS to the slashed relayer.
          */
-        final java.util.LinkedHashSet<String> poolNodes = new java.util.LinkedHashSet<>();
+        final java.util.TreeMap<String, Long> poolNodes = new java.util.TreeMap<>();
+        long poolCount;
         long nextId;
         boolean blocked;
         boolean migrated;
@@ -264,29 +275,35 @@
                 return;
             }
             byte[] node = Enc.key(key);
-            boolean held = poolNodes.contains(Enc.encode(node));
-            for (Slash s : slashes.values()) {
-                if (Arrays.equals(s.node, node)) {
-                    if (!pooled(s, now)) {
-                        return;
-                    }
-                    held = true;
-                }
-            }
-            if (held) {
+            Slash s = latest(node);
+            if (s != null ? pooled(s, now) : poolNodes.containsKey(Enc.encode(node))) {
                 throw Err.err("state", "pooled");
             }
+        }
+
+        /** The node's latest slash Gov holds (the greatest slashId): the one Bonds' `return` and `prover` act on. */
+        Slash latest(byte[] node) {
+            Slash r = null;
+            for (Slash s : slashes.values()) {
+                if (Arrays.equals(s.node, node) && (r == null || Long.compareUnsigned(s.id, r.id) > 0)) {
+                    r = s;
+                }
+            }
+            return r;
         }
 
         // ---- slashes -------------------------------------------------------------------------------
 
         /**
-         * Pooled (compaction): 30 days after arrival once an executed `return` took all of it, else 90 days after arrival (Gov does
-         * not see the appeal, so max(arrival, appealAt) is the arrival here). From then `return` and `prover` are refused and what
+         * Pooled (compaction): 30 days after arrival once the executed decisions took all of it (`return` and the prover's share, or
+         * a self-proof), else 90 days after max(arrival, the `uphold` Gov executed: it never sees the appeal, only its upholding, an
+         * upper bound of appealAt). From then `return` and `prover` are refused and what
          * is left is spent only by a `reimburse` of `pool`.
          */
         boolean pooled(Slash s, long now) {
-            return now >= s.arrivedAt + POOL_MS || s.returned && now >= s.arrivedAt + POOL_RETURNED_MS;
+            long from = Math.max(s.arrivedAt, s.appealSeen);
+            return now >= from + POOL_MS
+                    || s.returned && (s.proverPaid || Arrays.equals(s.prover, s.node)) && now >= s.arrivedAt + POOL_RETURNED_MS;
         }
 
         /** Whether Gov applied this slashId: held, evicted (tombstone) or below the floor. */
@@ -326,11 +343,15 @@
                 if (old.id >= slashFloor) {
                     slashEvicted.add(old.id);
                 }
-                String nt = Enc.encode(old.node);
-                poolNodes.remove(nt);
-                poolNodes.add(nt);
+                poolNodes.put(Enc.encode(old.node), poolCount++);
                 if (poolNodes.size() > MAX_TOMBSTONES) {
-                    poolNodes.remove(poolNodes.iterator().next());
+                    String oldest = null;
+                    for (java.util.Map.Entry<String, Long> t : poolNodes.entrySet()) {
+                        if (oldest == null || t.getValue() < poolNodes.get(oldest)) {
+                            oldest = t.getKey();
+                        }
+                    }
+                    poolNodes.remove(oldest);
                 }
             }
             Slash s = new Slash();
@@ -347,7 +368,7 @@
 
         /**
          * The lazy step of the slashes (one update each, charged to b): the automatic `reserve`/`prover` proposal of a slash 30
-         * days after it arrived (creator nobody; at most 8 open, only in the general slots), unless it is pooled, returned, a
+         * days after it arrived (creator nobody; at most 8 open, only in the general slots), unless it is pooled, paid, a
          * self-proof (no share) or a prover proposal of the node is open. Returns how many it made.
          */
         int lazy(long now, Budget b) {
@@ -361,7 +382,7 @@
                 }
             }
             for (Slash s : slashes.values()) {
-                if (s.autoMade || now < s.arrivedAt + AUTO_MS) {
+                if (s.autoMade || now < Math.max(s.arrivedAt, s.appealSeen) + AUTO_MS || latest(s.node) != s) {
                     continue;
                 }
                 String key = Enc.encode(s.node);
@@ -372,7 +393,7 @@
                 if (dup) {
                     continue;                   // skipped this run only: that proposal may still fail or expire
                 }
-                if (s.returned || s.proverPaid || pooled(s, now) || Arrays.equals(s.prover, s.node)) {
+                if (s.proverPaid || pooled(s, now) || Arrays.equals(s.prover, s.node)) {
                     s.autoMade = true;
                 } else if (auto < MAX_AUTO && open < MAX_OPEN - RESERVED && (props.size() < MAX_RECORDS || victim(now) != null)
                         && b.take()) {
@@ -409,7 +430,16 @@
                     list.add(p);
                 }
             }
-            list.sort((a, c) -> a.executedAt != c.executedAt ? Long.compare(a.executedAt, c.executedAt) : Long.compare(a.id, c.id));
+            for (int i = 1; i < list.size(); i++) {        // by executedAt, then id (insertion sort: at most 48)
+                Prop x = list.get(i);
+                int j = i - 1;
+                while (j >= 0 && (list.get(j).executedAt > x.executedAt
+                        || list.get(j).executedAt == x.executedAt && list.get(j).id > x.id)) {
+                    list.set(j + 1, list.get(j));
+                    j--;
+                }
+                list.set(j + 1, x);
+            }
             StringBuilder out = new StringBuilder("[");
             for (Prop p : list) {
                 String[] g = p.kind == GovParams.K_GAS ? p.value.split("\\|") : new String[5];
@@ -567,7 +597,7 @@
                 long low = 0;
                 for (String k : seqs.keySet()) {
                     long a = seqAt.get(k);
-                    if (a <= now - GRACE_MS - SKEW_MS && (v == null || a < low)) {
+                    if (a <= now - SUBJECT_IDLE_MS && (v == null || a < low)) {
                         v = k;
                         low = a;
                     }
@@ -615,6 +645,12 @@
                 throw Err.err("state", "list not attached");
             }
             int mask = GovParams.targets(p.kind, p.key);
+            if (p.kind == GovParams.K_RESERVE && !p.value.equals("uphold") && !p.value.equals("cancel")) {
+                Long last = seqAt.get(p.kind + ":" + p.key);       // Bonds keeps only the newest pending decision of a subject
+                if (last != null && now < last + HOLD_MS) {
+                    throw Err.err("time", "subject in flight");
+                }
+            }
             if (mask != 0) {
                 p.seq = subjectSeq(p.kind + ":" + p.key, now);
             }
@@ -668,12 +704,16 @@
                     break;
                 case GovParams.K_RESERVE:
                     if (p.value.equals("return") || p.value.equals("prover")) {
-                        byte[] node = Enc.key(p.key);
-                        for (Slash s : slashes.values()) {
-                            if (Arrays.equals(s.node, node) && !pooled(s, now)) {
-                                s.returned |= p.value.equals("return");
-                                s.proverPaid |= p.value.equals("prover");
-                            }
+                        Slash s = latest(Enc.key(p.key));
+                        if (s != null && !pooled(s, now)) {
+                            s.returned |= p.value.equals("return");
+                            s.proverPaid |= p.value.equals("prover");
+                        }
+                    } else if (p.value.equals("uphold")) {
+                        Slash s = slashes.get(Long.parseLong(p.key));
+                        if (s != null) {
+                            s.appealSeen = now;
+                            s.autoMade = false;
                         }
                     }
                     break;

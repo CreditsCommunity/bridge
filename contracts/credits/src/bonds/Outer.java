@@ -29,6 +29,8 @@ public class CsUsdcBonds extends SmartContract {
     static final long VALVE_MS = 180L * DAY_MS;
     static final long EXIT_MS = 30L * DAY_MS;
     static final long RETURN_MS = 60L * DAY_MS;
+    /** From this long after max(slashedAt, appealAt) a slash is pooled: no `return` or `prover` (spec §5.9.3, review M-2). */
+    static final long POOL_MS = 90L * 86_400_000L;
     static final int MAX_FALSE_ID = 2048;
     /**
      * Bonds' rows of the state matrix (spec §5.12; inlined from BondGate, lever 3): OPEN also before the genesis
@@ -277,8 +279,9 @@ public class CsUsdcBonds extends SmartContract {
         byte[] l;
         if ("return".equals(value) || "prover".equals(value)) {
             boolean ret = value.charAt(0) == 'r';
-            if (node == null || !ret && (s.unpaid(o) == 0 || s.appealed(o))) {
-                return false;
+            if (node == null || !ret && (s.unpaid(o) == 0 || s.appealed(o))
+                    || now >= Math.max(Recs.getLong(s.slashes, o + 60), s.appealAt(o)) + POOL_MS) {
+                return false;                       // Gov pools the slash from here: what is left is spent only by a `reimburse`
             }
             l = new byte[Bonds.HEAD + Bonds.PAY];
             l[0] = (byte) (ret ? Bonds.P_RETURN : Bonds.P_PROVER);

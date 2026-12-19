@@ -82,9 +82,10 @@ final class StateBudgetTest {
         }
         for (int i = 0; i < CsUsdcGov.Gov.MAX_TOMBSTONES; i++) {
             x.gov.slashEvicted.add(MAX - 1000 - i);
-            x.gov.poolNodes.add(CsUsdcGov.Enc.encode(Keys.key(7, i)));
+            x.gov.poolNodes.put(CsUsdcGov.Enc.encode(Keys.key(7, i)), MAX - i);
         }
         x.gov.slashFloor = MAX;
+        x.gov.poolCount = MAX;
         for (int i = 0; i < CsUsdcGov.Gov.MAX_SUBJECTS; i++) {
             String k = (i % 14 + 1) + ":" + "k".repeat(CsUsdcGov.GovParams.MAX_KEY - 8) + i;
             x.gov.seqs.put(k, MAX - i);

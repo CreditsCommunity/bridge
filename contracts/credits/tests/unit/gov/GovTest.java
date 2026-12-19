@@ -299,7 +299,7 @@ final class GovTest {
         yes(g, id, 0, 5, t, m);
         Check.throwsPrefix("limit", () -> exec(g, id, t + 1, m, e));
         Check.eq(CsUsdcGov.Gov.MAX_SUBJECTS, g.seqs.size());
-        long idle = t + 14 * DAY + HOUR;
+        long idle = t + 21 * DAY + HOUR;
         // the table is idle-aged only 14 days + 1 h after its oldest application
         long id2 = g.propose("reserve", "301", "uphold", node(1), idle - 1);
         yes(g, id2, 0, 5, idle - 1, m);

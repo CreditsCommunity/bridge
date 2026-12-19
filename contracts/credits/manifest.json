@@ -93,9 +93,9 @@
       "wave": 2,
       "bounds": "pending:T31",
       "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"],
-      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Mirror", "Tallies", "Voters", "TallyGate"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Mirror", "Tallies", "Voters", "Flags", "Digests", "TallyGate"],
       "forbid": [],
-      "types": ["RelayerStatus", "VoteOutcome"],
+      "types": ["RelayerStatus", "VoteOutcome", "RelayerFlag"],
       "l6": true
     }
   }

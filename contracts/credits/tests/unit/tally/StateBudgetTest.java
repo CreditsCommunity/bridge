@@ -2,7 +2,7 @@
  * Tally's whole state at its bounds (plan Task 29, S16; spec §5.9.2, §5.11, target 400 KB): a copy of 64 members and a
  * full genesis with 16 versions, the mirror of 64 records with 256 tombstones, 1,024 voters, the voters attestation of
  * two days (every cell set, 16 chunks of submitters each), 64 open applications with every voter bit, 64 relayer votes
- * each, 64 outcomes in the history, the eight channel ends, the status window and two snapshots. Tasks 30-31 extend it.
+ * each, 64 outcomes in the history, the eight channel ends, the status window and two snapshots. Task 30 adds the digests (2 periods x 64 hashes, the marks of 64 slots) and the 128 flags; Task 31 extends it.
  */
 final class StateBudgetTest {
 
@@ -88,6 +88,24 @@ final class StateBudgetTest {
         for (int i = 0; i < CsUsdcTally.Votes.KEPT; i++) {
             x.votes.hist.add((MAX - i) + "|" + (MAX - i) + "|1|" + (MAX - i));
         }
+        // digests: two periods, 64 different hashes each (one per slot); every slot marked, a full history; 128 flags
+        for (int d = 0; d < CsUsdcTally.Digests.KEPT; d++) {
+            long[] e = new long[CsUsdcTally.Digests.D_HASHES + 64 * CsUsdcTally.Digests.D_LEN];
+            e[CsUsdcTally.Digests.D_PERIOD] = MAX - d;
+            e[CsUsdcTally.Digests.D_ACCEPTED] = 1;
+            e[CsUsdcTally.Digests.D_MARKED] = -1L;
+            for (int h = 0; h < 64; h++) {
+                int o = CsUsdcTally.Digests.D_HASHES + CsUsdcTally.Digests.D_LEN * h;
+                java.util.Arrays.fill(e, o, o + 4, MAX - h);
+                e[o + 4] = 1L << h;
+            }
+            x.digests.tallies.put(MAX - d, e);
+        }
+        java.util.Arrays.fill(x.digests.top, MAX);
+        java.util.Arrays.fill(x.digests.hist, -1);
+        for (int i = 0; i < CsUsdcTally.Flags.MAX; i++) {
+            Check.isTrue(x.flags.set(Keys.key(9, i), i % 2 == 0 ? 4 : 1, true, MAX - i));
+        }
         for (CsUsdcTally.Chan c : x.ends) {
             c.add("9223372036854775807", Keys.key(8, 1));
         }
@@ -116,18 +134,25 @@ final class StateBudgetTest {
         Check.eq(64, x.votes.hist.size());
         Check.eq(16, x.versions.size());
         Check.eq(8, x.ends.length);
+        Check.eq(2, CsUsdcTally.Digests.KEPT);
+        Check.eq(2, x.digests.tallies.size());
+        Check.eq(64, x.digests.top.length);
+        Check.eq(64, x.digests.hist.length);
+        Check.eq(128, CsUsdcTally.Flags.MAX);
+        Check.eq(128, x.flags.entries.size());
         BudgetSupport.part("mirror (64 records, 256 tombstones)", x.mirror);
         BudgetSupport.part("voters (1,024 records)", x.voters.recs);
         BudgetSupport.part("voters attestation (2 days x 1,024 cells, chunk masks)", new Object[] {x.voters.tallies, x.voters.chunkMasks});
         BudgetSupport.part("applications (64 x 1,024 voter bits, 64 relayer votes) and the outcome history", x.votes);
         BudgetSupport.part("core (genesis, copy of 64), versions", new Object[] {x.core, x.versions});
+        BudgetSupport.part("digests (2 periods x 64 hashes, marks) and flags (128)", new Object[] {x.digests, x.flags});
         BudgetSupport.part("channel ends (8), status window and snapshots", new Object[] {x.ends, x.statusWin, x.snap});
         int size = BudgetSupport.serializedSize(x);
         BudgetSupport.assertBudget("CsUsdcTally", size, 400_000);
     }
 
-    /** The contract's Cert.TYPES carries what it receives and emits: Task 29 receives RelayerStatus and emits VoteOutcome. */
+    /** The contract's Cert.TYPES carries what it receives and emits: Tasks 29-30 receive RelayerStatus and emit VoteOutcome and RelayerFlag. */
     static void testTypesCoverReceivedAndEmitted() {
-        TypesCheck.covers(CsUsdcTally.Cert.TYPES, new String[] {"RelayerStatus"}, new String[] {"VoteOutcome"});
+        TypesCheck.covers(CsUsdcTally.Cert.TYPES, new String[] {"RelayerStatus"}, new String[] {"VoteOutcome", "RelayerFlag"});
     }
 }

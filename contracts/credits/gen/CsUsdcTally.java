@@ -30,12 +30,18 @@ public class CsUsdcTally extends SmartContract {
         Chan.TARGET};
     static final int SETS = 0;
     static final int STATUSES = 1;
+    static final int FLAGS = 2;
+    /** RelayerStatus code Active (Mirror names Applied and Inactive). */
+    static final int ACTIVE = 1;
     static final int OUTCOMES = 3;
 
     final Core core = new Core();
     final Mirror mirror = new Mirror();
     final Voters voters = new Voters();
     final Votes votes = new Votes();
+    final Digests digests = new Digests();
+    /** The relayer flags Tally raises (source 6): divergence (reason 4); Task 31 adds participation (reason 1). */
+    final Flags flags = new Flags(Digests.SOURCE);
     /** The admitted versions (the genesis ones; retiresAt Long.MAX_VALUE = not retiring). */
     final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
     /** The block flag (Task 31 sets it): closes `voteApplication`. */
@@ -66,7 +72,7 @@ public class CsUsdcTally extends SmartContract {
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot, the
      * pending voters periods older than yesterday, the stale voters, then (in Normal) the applications: retired, passed,
-     * rejected at voteEnd. Then the gate (§5.12).
+     * rejected at voteEnd, and the divergence flags. Then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
@@ -78,6 +84,7 @@ public class CsUsdcTally extends SmartContract {
         voters.evictStale(now, votes.held(), b);
         if (linked()) {
             votes.settle(mirror, voters, core.copy.members(), now, b, ends[OUTCOMES], bridge());
+            digests.flagWork(flags, ends[FLAGS], bridge(), mirror, now, b);
         }
         TallyGate.check(method, linked(), blocked);
         return now;
@@ -152,6 +159,43 @@ public class CsUsdcTally extends SmartContract {
         }
     }
 
+    // ---- digests --------------------------------------------------------------------------------
+
+    /**
+     * submitDigest(period, digestHash, version) (§7.6; Normal): by a member of the copy whose status the mirror holds as
+     * Active or Inactive, an admitted version, `digestHash` 0x + 64 hex, for the current or the previous hour (`time`), one
+     * digest per member and period (see Digests). The first hash to reach T (of the copy now) counted submitters, the
+     * Active members of the copy, is the period's digest and every other hash gets a divergence mark: 3 marks in 24 periods
+     * raise the flag (reason 4) at the next call. An Inactive member's digest is compared, not counted. Returns "pending k",
+     * "accepted" or "divergent".
+     */
+    public String submitDigest(long period, String digestHash, String version) {
+        long now = begin(TallyGate.M_DIGEST);
+        byte[] node = Enc.key(initiator);
+        int me = mirror.slot(node);
+        if (core.copy.members().indexOfNode(node) < 0 || me < 0 || mirror.recs[me].status != ACTIVE
+                && mirror.recs[me].status != Mirror.INACTIVE) {
+            throw Err.err("not relayer", "caller");
+        }
+        Long retires = versions.get(version);
+        if (retires == null || now >= retires) {
+            throw Err.err("version", "not admitted");
+        }
+        byte[] hash = Enc.bytes(digestHash, 32, "mismatch");
+        return digests.submit(period, hash, me, now / Snap.HOUR_MS, counted(), core.copy.t());
+    }
+
+    /** The slots that count towards T: the Active records of the copy's members. */
+    private long counted() {
+        long m = attesters();
+        for (int s = 0; s < Mirror.MAX; s++) {
+            if (mirror.recs[s] != null && mirror.recs[s].status != ACTIVE) {
+                m &= ~(1L << s);
+            }
+        }
+        return m;
+    }
+
     // ---- relay ---------------------------------------------------------------------------------
 
     /**
@@ -196,6 +240,7 @@ public class CsUsdcTally extends SmartContract {
         for (int s = 0; s < Mirror.MAX; s++) {
             if ((r[1] >>> s & 1) != 0) {
                 voters.freeSubmitter(s);
+                digests.free(s);
             }
         }
         if (first) {
@@ -250,6 +295,18 @@ public class CsUsdcTally extends SmartContract {
     @Getter
     public String getVoteOutcome(long relayerId) {
         return votes.outcome(mirror, relayerId);
+    }
+
+    /** getDigests(): [{"period","accepted","hashes":[{"hash","count","slots"}],"marked":[slots]}] of the kept periods (2), oldest first. */
+    @Getter
+    public String getDigests() {
+        return digests.json(linked() ? counted() : 0L);
+    }
+
+    /** getFlag(nodeWallet, reason) on flags.tally: seq|on|at, all 0 for a flag never set (reason 4: divergence). */
+    @Getter
+    public String getFlag(String nodeWallet, int reason) {
+        return flags.text(Enc.key(nodeWallet), reason);
     }
 
     @Getter
@@ -833,7 +890,7 @@ public class CsUsdcTally extends SmartContract {
             null, // type:ExchangeCredit
             null, // type:ExchangeDebits
             null, // type:Slashed
-            null, // type:RelayerFlag
+            "RelayerFlag(bytes32 bridge,uint8 source,uint64 seq,bytes32 nodeWallet,uint8 reason,bool on,uint64 at)", // type:RelayerFlag
             "RelayerStatus(bytes32 bridge,uint64 seq,uint64 relayerId,bytes32 nodeWallet,uint8 status,bytes32 csReturn,uint64 voteStart,uint64 voteEnd)", // type:RelayerStatus
             null, // type:ConditionsDay
             "VoteOutcome(bytes32 bridge,uint64 relayerId,uint64 voteStart,bool passed,uint64 passedAt)", // type:VoteOutcome
@@ -1722,6 +1779,13 @@ public class CsUsdcTally extends SmartContract {
             return put(k, v == null ? null : v.toPlainString());
         }
 
+        /** An already encoded JSON value. */
+        Json raw(String k, String json) {
+            key(k);
+            sb.append(json);
+            return this;
+        }
+
         String end() {
             return sb.toString() + "}";
         }
@@ -1832,6 +1896,11 @@ public class CsUsdcTally extends SmartContract {
             return s < 0 ? 0L : recs[s].seq;
         }
 
+        /** Whether the record of slot s is a subject of the conditions: Applied, Active or Inactive. */
+        boolean subject(int s) {
+            return recs[s] != null && recs[s].status <= INACTIVE;
+        }
+
         /** Whether a status of node wallet node with this seq would apply now (a getCertDone answer; evicts nothing). */
         boolean appliable(byte[] node, long seq) {
             return seq > (slot(node) < 0 ? barrier(node) : seq(node));
@@ -1938,6 +2007,15 @@ public class CsUsdcTally extends SmartContract {
 
         int n() {
             return masks.length;
+        }
+
+        /** The hash h (32 bytes) as four words. */
+        static long[] words(byte[] h) {
+            long[] w = new long[4];
+            for (int i = 0; i < 32; i++) {
+                w[i / 8] = w[i / 8] << 8 | (h[i] & 0xff);
+            }
+            return w;
         }
     }
 
@@ -2727,16 +2805,409 @@ public class CsUsdcTally extends SmartContract {
         }
     }
 
+//! module: Flags
+//! requires: Cert Chan Enc Err
+    /**
+     * The relayer flags a source contract raises (spec §5.4 RelayerFlag; plan Decision 14, S1): per
+     * (nodeWallet, reason) the seq, on and at of its last change. Every seq is drawn from ONE monotonic
+     * counter of the source, only when `on` changes, so an entry evicted and re-created continues above
+     * every value used before and Registry (which applies a seq above the last for that pair) never
+     * refuses it. At most MAX = 2 x 64 entries: a new entry on a full table evicts the entry off for more
+     * than 30 days with the oldest change (ties by key order); when none is, `limit` (an entry on is never
+     * evicted, so its off change can always be recorded and relayed). Each change is one record of the
+     * flags.<source> channel: key(), fields(), recordHash(), emit(). Rendered by hand (no Json).
+     *
+     * USER PATHS (spec N1/N2: a mint, a burn or any user call is never refused by a table): a caller that
+     * raises a flag inside a user call checks room() first, or uses trySet(), and when there is no room it
+     * DEFERS the flag (re-evaluated by its lazy step at a later call) instead of failing the call. set()
+     * throwing `limit` is only for paths where refusing is correct.
+     *
+     * RELAY DUTY: an `off` must be relayed to Registry within 30 days (OFF_KEEP_MS). After that the entry
+     * may be evicted and its record is no longer shown by getFlag, while Registry still shows the flag on;
+     * the relayers' watchdog must alarm on an `off` not applied in Registry within that time.
+     */
+    static final class Flags implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int MAX = 128;
+        static final long OFF_KEEP_MS = 30L * 86_400_000L;
+        final int source;
+        long seq;
+        /** "<nodeWallet hex>:<reason>" -> {seq, on (1/0), at}. */
+        final java.util.TreeMap<String, long[]> entries = new java.util.TreeMap<>();
+
+        Flags(int source) {
+            this.source = source;
+        }
+
+        private static String id(byte[] node32, int reason) {
+            return Enc.of(node32) + ":" + reason;
+        }
+
+        private long[] entry(byte[] node32, int reason) {
+            long[] e = entries.get(id(node32, reason));
+            return e == null ? new long[3] : e;
+        }
+
+        /** The key of the entry a new pair evicts at now, or null when none may be evicted. */
+        private String victim(long now) {
+            String victim = null;
+            long oldest = Long.MAX_VALUE;
+            for (java.util.Map.Entry<String, long[]> x : entries.entrySet()) {
+                long[] v = x.getValue();
+                if (v[1] == 0 && now - v[2] > OFF_KEEP_MS && v[2] < oldest) {
+                    victim = x.getKey();
+                    oldest = v[2];
+                }
+            }
+            return victim;
+        }
+
+        /**
+         * Whether a change of (node32, reason) can be recorded at now without `limit`: its entry exists,
+         * the table is below MAX, or an entry off for more than 30 days can be evicted. Never changes or
+         * throws.
+         */
+        boolean room(byte[] node32, int reason, long now) {
+            return entries.containsKey(id(node32, reason)) || entries.size() < MAX || victim(now) != null;
+        }
+
+        /**
+         * Sets the flag; true when `on` changed (a new seq, at = now, one record for the channel), false
+         * when it already was (nothing changes). A new entry on a full table evicts or throws `limit`.
+         */
+        boolean set(byte[] node32, int reason, boolean on, long now) {
+            String k = id(node32, reason);
+            long[] e = entries.get(k);
+            if ((e != null && e[1] == 1) == on) {
+                return false;
+            }
+            if (e == null) {
+                if (entries.size() >= MAX) {
+                    String victim = victim(now);
+                    if (victim == null) {
+                        throw Err.err("limit", "flags full");
+                    }
+                    entries.remove(victim);
+                }
+                e = new long[3];
+                entries.put(k, e);
+            }
+            e[0] = ++seq;
+            e[1] = on ? 1 : 0;
+            e[2] = now;
+            return true;
+        }
+
+        /** getFlag: seq|on|at, 0|0|0 for a flag never set. */
+        String text(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return e[0] + "|" + e[1] + "|" + e[2];
+        }
+
+        /** The certificate key of the flag's last change (Decision 7): source:nodeWallet:reason:seq. */
+        String key(byte[] node32, int reason) {
+            return source + ":" + Enc.encode(node32) + ":" + reason + ":" + entry(node32, reason)[0];
+        }
+
+        /** The relay fields of its RelayerFlag (after bridge): source|seq|nodeWallet|reason|on|at. */
+        String fields(byte[] node32, int reason) {
+            long[] e = entry(node32, reason);
+            return source + "|" + e[0] + "|" + Enc.of(node32) + "|" + reason + "|" + e[1] + "|" + e[2];
+        }
+
+        /** hashStruct(RelayerFlag) of the last change, bridge = Registry's key: the channel's recordHash. */
+        byte[] recordHash(byte[] node32, int reason, byte[] bridge) {
+            return Cert.hashStruct(Cert.parse("RelayerFlag", fields(node32, reason), "", bridge));
+        }
+
+        /** Adds the last change to the source end of flags.<source> (call after a set that answered true). */
+        void emit(Chan c, byte[] node32, int reason, byte[] bridge) {
+            c.add(key(node32, reason), recordHash(node32, reason, bridge));
+        }
+    }
+
+//! module: Digests
+//! requires: Budget Chan Enc Err Flags Json Mirror Tallies
+    /**
+     * Tally's digests (spec §5.9.2, §7.6, §7.7; legacy `Digests`, plan Task 30). Every hour each relayer submits the hash of
+     * the digest of the previous period (`submitDigest`); the first hash to reach T active submitters of the copy (T of now:
+     * a re-send of the same hash is judged again) is the period's digest and the submitters of every other hash get a
+     * divergence mark for the period (once per period; a submission after acceptance that differs is marked at once and its
+     * hash is not kept). One digest per slot and period (a repeat of the same hash records nothing; another is `limit`). An
+     * Inactive relayer's digest is compared and not counted: the caller passes the mask of the counted slots.
+     *
+     * Divergence: marks in WINDOW = 24 periods; MARKS = 3 of them raise the flag (RelayerFlag reason 4, source 6). The flag
+     * is level-triggered and never part of a call's failure: flagWork runs in the lazy step, each change charged to the
+     * budget before it, a raise waits while the table of flags has no room, and an `on` flag never outlives its record.
+     *
+     * Bounded: KEPT = 2 periods, each at most 64 hashes (one per slot) with their submitter masks (40 B a hash), and per
+     * slot the newest marked period and a 32-bit history of the periods before it. A checksum or a mark is an alarm for the
+     * relayers and Registry's status rules; it never refuses a call.
+     */
+    static final class Digests implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+        static final int SOURCE = 6, REASON = 4;
+        static final int KEPT = 2, WINDOW = 24, MARKS = 3;
+        static final int D_PERIOD = 0, D_ACCEPTED = 1, D_MARKED = 2, D_HASHES = 3, D_LEN = 5;
+
+        /** period -> {period, accepted hash index + 1 (0 none), marked slots, then per hash 4 words and its submitters}. */
+        final java.util.TreeMap<Long, long[]> tallies = new java.util.TreeMap<>();
+        /** Per slot: the newest marked period and bit k = period (top - k) was marked. */
+        final long[] top = new long[Mirror.MAX];
+        final int[] hist = new int[Mirror.MAX];
+
+        private static int count(long[] e) {
+            return (e.length - D_HASHES) / D_LEN;
+        }
+
+        private static long maskOf(long[] e, int i) {
+            return e[D_HASHES + D_LEN * i + 4];
+        }
+
+        private static int find(long[] e, long[] w) {
+            for (int i = 0; i < count(e); i++) {
+                int o = D_HASHES + D_LEN * i;
+                if (e[o] == w[0] && e[o + 1] == w[1] && e[o + 2] == w[2] && e[o + 3] == w[3]) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private static long seen(long[] e) {
+            long s = e[D_MARKED];
+            for (int i = 0; i < count(e); i++) {
+                s |= maskOf(e, i);
+            }
+            return s;
+        }
+
+        /** The tally of period, a new one when absent (the oldest of KEPT dropped; older than all of them: `time`). */
+        private long[] tally(long period) {
+            long[] e = tallies.get(period);
+            if (e != null) {
+                return e;
+            }
+            if (tallies.size() >= KEPT && period < tallies.firstKey()) {
+                throw Err.err("time", "digest period");
+            }
+            e = new long[D_HASHES];
+            e[D_PERIOD] = period;
+            return e;
+        }
+
+        private void put(long[] e) {
+            tallies.put(e[D_PERIOD], e);
+            while (tallies.size() > KEPT) {
+                tallies.remove(tallies.firstKey());
+            }
+        }
+
+        /**
+         * slot submits hash for period at hour (the current or the previous: `time`); active is the mask of the slots that
+         * count towards t. Returns "pending k" (k counted submitters of that hash), "accepted" (the period's digest is that
+         * hash) or "divergent" (the digest is another: the slot is marked). `limit` for a second, different digest of the
+         * slot in the period. Changes nothing when it throws.
+         */
+        String submit(long period, byte[] hash, int slot, long hour, long active, int t) {
+            if (period != hour && period != hour - 1) {
+                throw Err.err("time", "a digest is for the current or the previous hour");
+            }
+            long bit = Tallies.bit(slot);
+            long[] w = ExactTally.words(hash);
+            long[] e = tally(period);
+            long marks = 0L;
+            String ret;
+            int i = find(e, w);
+            if (e[D_ACCEPTED] > 0 && i != e[D_ACCEPTED] - 1) {
+                if (i >= 0 && (maskOf(e, i) & bit) != 0) {
+                    ret = "divergent";                       // its differing digest again: marked already
+                } else {
+                    if ((seen(e) & bit) != 0) {
+                        throw Err.err("limit", "one digest per relayer per period");
+                    }
+                    e[D_MARKED] |= bit;
+                    marks = bit;
+                    ret = "divergent";
+                }
+                put(e);
+            } else {
+                if (i >= 0 && (maskOf(e, i) & bit) != 0) {
+                    // the same hash again: nothing to record, judged against the T of now
+                } else {
+                    if ((seen(e) & bit) != 0) {
+                        throw Err.err("limit", "one digest per relayer per period");
+                    }
+                    if (i < 0) {
+                        i = count(e);
+                        e = java.util.Arrays.copyOf(e, e.length + D_LEN);
+                        System.arraycopy(w, 0, e, D_HASHES + D_LEN * i, 4);
+                    }
+                    e[D_HASHES + D_LEN * i + 4] |= bit;
+                }
+                int n = Long.bitCount(maskOf(e, i) & active);
+                if (e[D_ACCEPTED] > 0) {
+                    ret = "accepted";
+                } else if (n >= t) {
+                    e[D_ACCEPTED] = i + 1;
+                    long others = 0L;
+                    for (int j = 0; j < count(e); j++) {
+                        others |= j == i ? 0L : maskOf(e, j);
+                    }
+                    marks = others & ~maskOf(e, i) & ~e[D_MARKED];
+                    e[D_MARKED] |= marks;
+                    ret = "accepted";
+                } else {
+                    ret = "pending " + n;
+                }
+                put(e);
+            }
+            for (long m = marks; m != 0L; m &= m - 1) {
+                mark(Long.numberOfTrailingZeros(m), period);
+            }
+            return ret;
+        }
+
+        /** Slot s was marked divergent for period. */
+        private void mark(int s, long period) {
+            if (hist[s] == 0) {
+                top[s] = period;
+                hist[s] = 1;
+            } else if (period > top[s]) {
+                long shift = period - top[s];
+                hist[s] = shift >= 32 ? 1 : hist[s] << shift | 1;
+                top[s] = period;
+            } else if (top[s] - period < 32) {
+                hist[s] |= 1 << (top[s] - period);
+            }
+        }
+
+        /** The periods of the WINDOW ending at hour in which slot s was marked. */
+        int marks(int s, long hour) {
+            int c = 0;
+            for (int k = 0; k < 32; k++) {
+                if ((hist[s] >>> k & 1) != 0 && top[s] - k > hour - WINDOW) {
+                    c++;
+                }
+            }
+            return c;
+        }
+
+        /** Slot s is freed (its record left the mirror, Decision 8): its digests, marks and history go; empty hashes go. */
+        void free(int s) {
+            long keep = ~(1L << s);
+            top[s] = 0L;
+            hist[s] = 0;
+            for (java.util.Map.Entry<Long, long[]> me : tallies.entrySet()) {
+                long[] e = me.getValue();
+                e[D_MARKED] &= keep;
+                int acc = (int) e[D_ACCEPTED] - 1;
+                long[] accW = acc >= 0 ? java.util.Arrays.copyOfRange(e, D_HASHES + D_LEN * acc, D_HASHES + D_LEN * acc + 4) : null;
+                for (int j = count(e) - 1; j >= 0; j--) {
+                    int o = D_HASHES + D_LEN * j;
+                    e[o + 4] &= keep;
+                    if (e[o + 4] == 0 && j != acc) {
+                        long[] x = new long[e.length - D_LEN];
+                        System.arraycopy(e, 0, x, 0, o);
+                        System.arraycopy(e, o + D_LEN, x, o, e.length - o - D_LEN);
+                        e = x;
+                        if (j < acc) {
+                            acc--;
+                        }
+                    }
+                }
+                if (accW != null) {
+                    e[D_ACCEPTED] = find(e, accW) + 1;
+                }
+                me.setValue(e);
+            }
+        }
+
+        private boolean wanted(Mirror mir, int s, long hour) {
+            return mir.subject(s) && marks(s, hour) >= MARKS;
+        }
+
+        /**
+         * The divergence flag of each wallet by its marks in the last WINDOW periods, each change charged to b before it (a
+         * unit of b is a change): a wanted wallet not flagged goes `on` when the table has room (else it waits, nothing is
+         * refused), a flagged wallet no longer wanted (marks aged out, record gone) goes `off`.
+         */
+        void flagWork(Flags f, Chan c, byte[] bridge, Mirror mir, long now, Budget b) {
+            long hour = now / 3_600_000L;
+            for (int s = 0; s < Mirror.MAX; s++) {
+                long[] e = wanted(mir, s, hour) ? f.entries.get(Enc.of(mir.recs[s].node) + ":" + REASON) : null;
+                if (wanted(mir, s, hour) && (e == null || e[1] == 0) && f.room(mir.recs[s].node, REASON, now)) {
+                    if (!b.take()) {
+                        return;
+                    }
+                    f.set(mir.recs[s].node, REASON, true, now);
+                    f.emit(c, mir.recs[s].node, REASON, bridge);
+                }
+            }
+            for (java.util.Map.Entry<String, long[]> e : f.entries.entrySet()) {
+                if (e.getValue()[1] == 0 || !e.getKey().endsWith(":" + REASON)) {
+                    continue;
+                }
+                byte[] n = Enc.bytes(e.getKey().substring(0, e.getKey().indexOf(':')), 32, "mismatch");
+                int s = mir.slot(n);
+                if (s >= 0 && wanted(mir, s, hour)) {
+                    continue;
+                }
+                if (!b.take()) {
+                    return;
+                }
+                f.set(n, REASON, false, now);
+                f.emit(c, n, REASON, bridge);
+            }
+        }
+
+        private static String slots(long mask) {
+            StringBuilder b = new StringBuilder("[");
+            for (long m = mask; m != 0L; m &= m - 1) {
+                b.append(b.length() == 1 ? "" : ",").append(Long.numberOfTrailingZeros(m));
+            }
+            return b.append(']').toString();
+        }
+
+        private static String hashHex(long[] e, int i) {
+            byte[] b = new byte[32];
+            int o = D_HASHES + D_LEN * i;
+            for (int k = 0; k < 32; k++) {
+                b[k] = (byte) (e[o + k / 8] >>> (56 - 8 * (k % 8)));
+            }
+            return Enc.of(b);
+        }
+
+        /**
+         * getDigests: [{"period","accepted","hashes":[{"hash","count","slots"}],"marked":[slots]}] of the kept periods, oldest
+         * first (count: counted submitters of that hash; accepted: the hash or "").
+         */
+        String json(long counted) {
+            StringBuilder sb = new StringBuilder("[");
+            for (long[] e : tallies.values()) {
+                StringBuilder hs = new StringBuilder("[");
+                for (int j = 0; j < count(e); j++) {
+                    hs.append(j == 0 ? "" : ",").append(Json.obj().put("hash", hashHex(e, j))
+                            .put("count", Long.bitCount(maskOf(e, j) & counted)).raw("slots", slots(maskOf(e, j))).end());
+                }
+                sb.append(sb.length() == 1 ? "" : ",").append(Json.obj().put("period", e[D_PERIOD])
+                        .put("accepted", e[D_ACCEPTED] > 0 ? hashHex(e, (int) e[D_ACCEPTED] - 1) : "")
+                        .raw("hashes", hs.append(']').toString()).raw("marked", slots(e[D_MARKED])).end());
+            }
+            return sb.append(']').toString();
+        }
+    }
+
 //! module: TallyGate
 //! requires: Err
     /**
      * Tally's rows of the state matrix (spec §5.12). Tally is Unlinked before the genesis, then Normal; `blocked` is a flag
      * on Normal (set by a `block` Decision, Task 31). It has no pause. Before Normal only `registerVoter` and `relay` are
-     * open (relay accepts only Genesis in the contract); in Normal every method is open except `voteApplication`, which a
+     * open (relay accepts only Genesis in the contract); in Normal every method is open (`submitVoters`, `submitDigest`) except `voteApplication`, which a
      * block closes (`blocked`). A closed column throws `state`. Getters and `payable` (always a throw) are not gated here.
      */
     static final class TallyGate {
-        static final int M_RELAY = 0, M_REGISTER = 1, M_SUBMIT_VOTERS = 2, M_VOTE = 3;
+        static final int M_RELAY = 0, M_REGISTER = 1, M_SUBMIT_VOTERS = 2, M_VOTE = 3, M_DIGEST = 4;
         /** Open before Normal: relay and registerVoter. */
         private static final int OPEN_UNLINKED = 1 << M_RELAY | 1 << M_REGISTER;
 

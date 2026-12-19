@@ -134,6 +134,28 @@ class Y:
     def refused_vote(self, who, rid, prefix, yes=True):
         return self.c.fails(who, "voteApplication", cm.L(rid), cm.B(yes), prefix=prefix)
 
+    # ---- digests ----
+    @property
+    def hour(self):
+        return self.clock.now // HOUR
+
+    def digest(self, i, period, h, version=VERSION, who=None):
+        return self.c.ok(who or self.node(i), "submitDigest", cm.L(period), cm.S(h), cm.S(version))
+
+    def refused_digest(self, i, period, h, prefix, version=VERSION, who=None):
+        return self.c.fails(who or self.node(i), "submitDigest", cm.L(period), cm.S(h), cm.S(version), prefix=prefix)
+
+    def digests(self):
+        return self.c.getj("getDigests")
+
+    def flag(self, i, reason=4):
+        seq, on, at = (int(x) for x in self.c.get("getFlag", cm.S(cm.b58(self.node(i))), cm.I(reason)).split("|"))
+        return {"seq": seq, "on": on, "at": at}
+
+    def tick(self, label="y-tick"):
+        """Any successful call: the lazy step of the contract runs at its start (flags, snapshot)."""
+        self.c.ok(cm.key(f"{label}-{self.clock.now}"), "registerVoter")
+
     # ---- getters ----
     def state(self):
         return self.c.getj("getState")

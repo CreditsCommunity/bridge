@@ -29,12 +29,18 @@ public class CsUsdcTally extends SmartContract {
         Chan.TARGET};
     static final int SETS = 0;
     static final int STATUSES = 1;
+    static final int FLAGS = 2;
+    /** RelayerStatus code Active (Mirror names Applied and Inactive). */
+    static final int ACTIVE = 1;
     static final int OUTCOMES = 3;
 
     final Core core = new Core();
     final Mirror mirror = new Mirror();
     final Voters voters = new Voters();
     final Votes votes = new Votes();
+    final Digests digests = new Digests();
+    /** The relayer flags Tally raises (source 6): divergence (reason 4); Task 31 adds participation (reason 1). */
+    final Flags flags = new Flags(Digests.SOURCE);
     /** The admitted versions (the genesis ones; retiresAt Long.MAX_VALUE = not retiring). */
     final java.util.TreeMap<String, Long> versions = new java.util.TreeMap<>();
     /** The block flag (Task 31 sets it): closes `voteApplication`. */
@@ -65,7 +71,7 @@ public class CsUsdcTally extends SmartContract {
     /**
      * The lazy work (§5.2), one budget of 50 per call, each update charged before its change: the hourly snapshot, the
      * pending voters periods older than yesterday, the stale voters, then (in Normal) the applications: retired, passed,
-     * rejected at voteEnd. Then the gate (§5.12).
+     * rejected at voteEnd, and the divergence flags. Then the gate (§5.12).
      */
     private long begin(int method) {
         long now = core.now(getBlockchainTimeMills());
@@ -77,6 +83,7 @@ public class CsUsdcTally extends SmartContract {
         voters.evictStale(now, votes.held(), b);
         if (linked()) {
             votes.settle(mirror, voters, core.copy.members(), now, b, ends[OUTCOMES], bridge());
+            digests.flagWork(flags, ends[FLAGS], bridge(), mirror, now, b);
         }
         TallyGate.check(method, linked(), blocked);
         return now;
@@ -151,6 +158,43 @@ public class CsUsdcTally extends SmartContract {
         }
     }
 
+    // ---- digests --------------------------------------------------------------------------------
+
+    /**
+     * submitDigest(period, digestHash, version) (§7.6; Normal): by a member of the copy whose status the mirror holds as
+     * Active or Inactive, an admitted version, `digestHash` 0x + 64 hex, for the current or the previous hour (`time`), one
+     * digest per member and period (see Digests). The first hash to reach T (of the copy now) counted submitters, the
+     * Active members of the copy, is the period's digest and every other hash gets a divergence mark: 3 marks in 24 periods
+     * raise the flag (reason 4) at the next call. An Inactive member's digest is compared, not counted. Returns "pending k",
+     * "accepted" or "divergent".
+     */
+    public String submitDigest(long period, String digestHash, String version) {
+        long now = begin(TallyGate.M_DIGEST);
+        byte[] node = Enc.key(initiator);
+        int me = mirror.slot(node);
+        if (core.copy.members().indexOfNode(node) < 0 || me < 0 || mirror.recs[me].status != ACTIVE
+                && mirror.recs[me].status != Mirror.INACTIVE) {
+            throw Err.err("not relayer", "caller");
+        }
+        Long retires = versions.get(version);
+        if (retires == null || now >= retires) {
+            throw Err.err("version", "not admitted");
+        }
+        byte[] hash = Enc.bytes(digestHash, 32, "mismatch");
+        return digests.submit(period, hash, me, now / Snap.HOUR_MS, counted(), core.copy.t());
+    }
+
+    /** The slots that count towards T: the Active records of the copy's members. */
+    private long counted() {
+        long m = attesters();
+        for (int s = 0; s < Mirror.MAX; s++) {
+            if (mirror.recs[s] != null && mirror.recs[s].status != ACTIVE) {
+                m &= ~(1L << s);
+            }
+        }
+        return m;
+    }
+
     // ---- relay ---------------------------------------------------------------------------------
 
     /**
@@ -195,6 +239,7 @@ public class CsUsdcTally extends SmartContract {
         for (int s = 0; s < Mirror.MAX; s++) {
             if ((r[1] >>> s & 1) != 0) {
                 voters.freeSubmitter(s);
+                digests.free(s);
             }
         }
         if (first) {
@@ -249,6 +294,18 @@ public class CsUsdcTally extends SmartContract {
     @Getter
     public String getVoteOutcome(long relayerId) {
         return votes.outcome(mirror, relayerId);
+    }
+
+    /** getDigests(): [{"period","accepted","hashes":[{"hash","count","slots"}],"marked":[slots]}] of the kept periods (2), oldest first. */
+    @Getter
+    public String getDigests() {
+        return digests.json(linked() ? counted() : 0L);
+    }
+
+    /** getFlag(nodeWallet, reason) on flags.tally: seq|on|at, all 0 for a flag never set (reason 4: divergence). */
+    @Getter
+    public String getFlag(String nodeWallet, int reason) {
+        return flags.text(Enc.key(nodeWallet), reason);
     }
 
     @Getter

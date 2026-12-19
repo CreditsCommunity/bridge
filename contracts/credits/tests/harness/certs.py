@@ -16,6 +16,7 @@ it without a node checkout.
 """
 import dataclasses
 import itertools
+import json
 from fractions import Fraction
 
 from eth_account import Account
@@ -498,3 +499,56 @@ def check_channel(contract, channel: str, role: str, records, *, resend, superse
     for k, _ in superseded:
         resend([k])
         assert held() == (want_n, want), f"{end}: a repeat of superseded {k} changed the end"
+
+
+# ---- the digest of the nine snapshots (spec §7.6, M7; plan Task 30) ------------------------------------
+# The contracts in the order of the digest (the contract ids of the plan, revision 9.6) and the number of words of each
+# snapshot (the digest values, then count and acc of every channel end): the zeros a contract without a snapshot gives.
+# Gov is not built yet: its 19 = 1 (copy nonce) + 2 x 9 ends is the plan's figure until it is.
+DIGEST_CONTRACTS = ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint")
+DIGEST_ZERO_WORDS = {"Token": 7 + 2 * 7, "Custody": 4 + 2 * 4, "Exchange": 7 + 2 * 4, "Registry": 2 + 2 * 10,
+                     "Attest": 1 + 2 * 6, "Tally": 1 + 2 * 8, "Gov": 1 + 2 * 9, "Bonds": 5 + 2 * 5, "Mint": 4 + 2 * 6}
+
+
+def snapshot_lines(raw) -> list:
+    """The kept snapshots of a getSnapshot answer as [(period, [word strings])], oldest first. Accepts the text of
+    Token, Custody, Exchange, Bonds, Mint and Attest (period|w|w... lines joined by \\n), the JSON of Registry and Tally
+    ([{"period","words":[...]}]), or an already parsed list."""
+    if not isinstance(raw, str):
+        return [(int(p), [str(w) for w in ws]) for p, ws in raw]
+    if raw.lstrip().startswith("["):
+        return [(int(e["period"]), [str(w) for w in e["words"]]) for e in json.loads(raw)]
+    return [(int(line.split("|")[0]), line.split("|")[1:]) for line in raw.split("\n") if line]
+
+
+def digest_word(value) -> bytes:
+    """One 32-byte big-endian word: an integer (negative: two's complement), a decimal string, a boolean or 0x hex."""
+    if isinstance(value, str):
+        value = int(value, 16) if value.startswith("0x") else int(value)
+    return (int(value) % (1 << 256)).to_bytes(32, "big")
+
+
+def digest_words(snapshots, vault_values, period=None) -> bytes:
+    """The 32-byte words a relayer hashes for the digest of `period` (spec §7.6): the period; then, for Token, Custody,
+    Exchange, Registry, Attest, Tally, Gov, Bonds and Mint in that order, the words of each contract's latest snapshot
+    with period <= the digest period (none: DIGEST_ZERO_WORDS zero words); then the vault values (userUsdc, nextDepositId,
+    cap, dailyCap, vault signer nonce, withdrawOnly) and invariantOk. snapshots is a dict by contract name or a list of nine
+    in order; each entry is None, a raw getSnapshot answer or [(period, words)]. period defaults to the newest snapshot's.
+    The digest is keccak256 of this (digest_hash)."""
+    items = dict(zip(DIGEST_CONTRACTS, snapshots)) if not isinstance(snapshots, dict) else dict(snapshots)
+    if set(items) - set(DIGEST_CONTRACTS) or len(vault_values) != 7:
+        raise ValueError("nine contracts and seven vault values")
+    lines = {n: snapshot_lines(items[n]) if items.get(n) is not None else [] for n in DIGEST_CONTRACTS}
+    if period is None:
+        period = max((p for ls in lines.values() for p, _ in ls), default=0)
+    out = [digest_word(period)]
+    for n in DIGEST_CONTRACTS:
+        kept = [ws for p, ws in lines[n] if p <= period]
+        words = kept[-1] if kept else ["0"] * DIGEST_ZERO_WORDS[n]
+        out += [digest_word(w) for w in words]
+    out += [digest_word(v) for v in vault_values]
+    return b"".join(out)
+
+
+def digest_hash(snapshots, vault_values, period=None) -> bytes:
+    return keccak(digest_words(snapshots, vault_values, period))

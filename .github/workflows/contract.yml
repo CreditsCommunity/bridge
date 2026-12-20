@@ -829,6 +829,7 @@ jobs:
           LOAD_SECONDS: '60'
           CREDITS_CONTRACTS: ${{ github.workspace }}/contracts/credits
           CREDITS_NODE: ${{ github.workspace }}/node
+          CREDITS_FAIL_FAST: '1'
           WORK: ${{ github.workspace }}/testnet-run
         run: |
           export EXECUTOR_JAR_ALT="$OFFICIAL_JAR" JAVA_HOME="$PROBE_JDK"

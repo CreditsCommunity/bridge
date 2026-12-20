@@ -37,9 +37,9 @@ import sys
 import time
 from decimal import Decimal
 
-HERE = pathlib.Path(__file__).resolve().parent
-TESTS = HERE.parent
-CREDITS_DIR = TESTS.parent
+# in the CI this file runs as node/ci/testnet/tokens.py: the repository's contracts/credits is $CREDITS_CONTRACTS there
+CREDITS_DIR = pathlib.Path(os.environ.get("CREDITS_CONTRACTS") or pathlib.Path(__file__).resolve().parent.parent.parent)
+TESTS = CREDITS_DIR / "tests"
 
 CHAIN_ID = 31337
 USDC_ANVIL = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
@@ -715,6 +715,11 @@ def main():
     for path in filter(None, [args.json, os.path.join(args.work, "bridge_net.json")]):
         with open(path, "w") as f:
             json.dump(out, f, indent=1, default=str)
+    if run.failures and os.environ.get("CREDITS_FAIL_FAST") == "1":
+        # run.sh would wait for its target sequence (about an hour more) before it reports tokens.py's failure: stop it now
+        import subprocess
+        print("scenario failed: stopping run.sh (CREDITS_FAIL_FAST)", flush=True)
+        subprocess.run(["pkill", "-TERM", "-f", "ci/testnet/run.sh"])
     sys.exit(1 if run.failures else code)
 
 

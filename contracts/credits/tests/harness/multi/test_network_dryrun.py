@@ -158,7 +158,7 @@ def test_network_dryrun(ex, recorder, tmp_path, monkeypatch):
     ci = pathlib.Path(node) / "ci" / "testnet"
     monkeypatch.syspath_prepend(str(ci))
     monkeypatch.syspath_prepend(str(CREDITS / "tools"))
-    monkeypatch.setenv("CREDITS_CONTRACTS", str(CREDITS))
+    monkeypatch.setenv("CREDITS_CONTRACTS", str(CREDITS))     # as the job sets it
     monkeypatch.setenv("CREDITS_NODE", node)
     fund = importlib.import_module("fund")
     tokens = importlib.import_module("tokens")
@@ -174,28 +174,34 @@ def test_network_dryrun(ex, recorder, tmp_path, monkeypatch):
     monkeypatch.setattr(fund, "Client", lambda port, secs: fake)
     monkeypatch.setattr(tokens.Run, "client", lambda self, i=None: fake)
     import build
-    import deploy_tx
-    import bridge_contract_net as scn
+    import shutil
     from relay import network_transport as nt
+    # the CI copies the scenario into the node's ci/testnet as tokens.py: run it from a directory of its own
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    shutil.copy(CREDITS / "tests" / "network" / "bridge_contract_net.py", hook / "bridge_contract_net.py")
+    sys.modules.pop("bridge_contract_net", None)
+    sys.path.remove(str(CREDITS / "tests" / "network"))
+    monkeypatch.syspath_prepend(str(hook))
+    scn = importlib.import_module("bridge_contract_net")
+    assert pathlib.Path(scn.__file__).parent == hook
     monkeypatch.setattr(nt.NodeApi, "verify", lambda self, *a, **k: {"exit": 0, "output": "dry run"})
     monkeypatch.setattr(scn, "MIDNIGHT_WAIT_S", 0)
-    args = types.SimpleNamespace(work=str(work), nodes=5, via=1, json="", strict_api=False)
-    run = tokens.Run(5, False, 1)
-    rec = scn.Rec(run)
-    keys = nt.Keys(salt=b"dry").install()
-    try:
-        net = nt.NodeApi(str(work), 5, 1, keys, build, deploy_tx, run=run)
-        env = scn.NetEnv(net, rec, args, build.head_commit())
 
-        def pause(seconds):
-            fake.skew += seconds * 1000
-            env.clock.sync()
-        env.pause = pause
-        scn.scenario(env, rec)
+    def pause(self, seconds):
+        fake.skew += seconds * 1000
+        self.clock.sync()
+    monkeypatch.setattr(scn.NetEnv, "pause", pause)
+    out = tmp_path / "out.json"
+    monkeypatch.setattr(sys, "argv", ["tokens.py", str(work), "5", "--via", "1", "--json", str(out)])
+    try:
+        with pytest.raises(SystemExit) as e:
+            scn.main()
     finally:
         import contract as cm
-        import importlib as il
         cm.key = h.key
-    assert run.failures == 0, run.log[-5:]
-    assert len(net.facts["deploys"]) == 10
-    print(net.facts["deploy_fees"], rec.facts["latency_all_s"], net.facts.get("post_readback"))
+    assert e.value.code == 0, "the scenario failed (see the checks above)"
+    import json
+    facts = json.load(open(out))["facts"]
+    assert len(facts["deploys"]) == 10
+    print(facts["deploy_fees"], facts["latency_all_s"], facts.get("post_readback"))

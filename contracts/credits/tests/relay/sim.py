@@ -141,8 +141,22 @@ class HarnessTransport(Transport):
         return self.bridge.clock.now
 
 
+@dataclasses.dataclass
+class Faults:
+    """The relayers' fault options (spec §12.1, §3.3 item 20): types never submitted (`withhold`), a delay in seconds before a type
+    is submitted (`delay_s`), the order reversed (`reorder`), every certificate sent twice (`duplicate`), every applied certificate
+    sent again after the round (`replay`), and colluders (relayer indexes) that sign none of the types in `collude_types`."""
+    withhold: set = dataclasses.field(default_factory=set)
+    delay_s: dict = dataclasses.field(default_factory=dict)
+    reorder: bool = False
+    duplicate: bool = False
+    replay: bool = False
+    colluders: list = dataclasses.field(default_factory=list)
+    collude_types: tuple = ("FalseClaim",)
+
+
 class RelaySim:
-    def __init__(self, bridge, relayers, vault, *, transport=None, mint_via_vault=True):
+    def __init__(self, bridge, relayers, vault, *, transport=None, mint_via_vault=True, faults=None):
         self.b = bridge
         self.relayers = list(relayers)
         self.vault = vault
@@ -154,6 +168,12 @@ class RelaySim:
         self.reorder = False
         self.payees = {}                  # (epoch, node b58) -> [(wallet bytes, whole CS)]: the node API reading
         self.cursor = {}
+        f = faults or Faults()
+        self.withhold, self.reorder, self.duplicate = set(f.withhold), f.reorder, f.duplicate
+        self.delay_s, self.replay = dict(f.delay_s), f.replay
+        self.colluders, self.collude_types = list(f.colluders), tuple(f.collude_types)
+        self.first_seen = {}
+        self.sent_certs = []              # (target, cert) of every applied certificate, for `replay`
         self.extra = []                   # injected facts (inject)
         self.slashed = set()              # node wallets (b58) Bonds has slashed: signed last
         self._failed = {}
@@ -191,7 +211,8 @@ class RelaySim:
         idx, last = [], []
         for a in members:
             r = self.node_of.get(a)
-            if a in self.index and r is not None and self.relayers.index(r) not in self.silent:
+            if a in self.index and r is not None and self.relayers.index(r) not in self.silent \
+                    and not (type_ in self.collude_types and self.relayers.index(r) in self.colluders):
                 (last if r.b58 in self.slashed else idx).append(self.index[a])     # Bonds ignores a slashed key's signature
         return self.signer.sign(digest, (idx + last)[:q])
 
@@ -563,6 +584,10 @@ class RelaySim:
             ident = (typ, f.key, target)
             if ident in self._stale:
                 continue
+            if typ in self.delay_s:
+                seen = self.first_seen.setdefault(ident, self.t.now())
+                if self.t.now() - seen < self.delay_s[typ] * 1000:
+                    continue
             if self._failed.get(ident, -1) >= self._applied:
                 continue                    # refused, and nothing has been applied since: not the same answer again
             cert = self.cert(f, target)
@@ -573,6 +598,7 @@ class RelaySim:
                 self._failed[ident] = self._applied
             else:
                 self._applied += 1
+                self.sent_certs.append((target, typ, f.key, cert))
             if self.duplicate:
                 again = self.t.relay(target, cert)
                 sent.append(f"{typ} {f.key} -> {target}: duplicate {again}")
@@ -598,6 +624,9 @@ class RelaySim:
             log += sent
             if not [x for x in sent if ": error" not in x]:
                 break
+        if self.replay:
+            for target, typ, key, cert in self.sent_certs:
+                log.append(f"{typ} {key} -> {target}: replay {self.t.relay(target, cert)}")
         self.log += log
         return log
 

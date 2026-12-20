@@ -1064,11 +1064,65 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`, `registry`) |
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
-| `harness` | Per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`, `registry`): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21; Custody's `Genesis`, `SignerSet`, `Burn` and `Decision` of kind `param` from Task 22) |
+| `harness` | Per group (matrix; one entry per contract, and the four `multi-*` shards of the ten-contract harness `harness/multi`, Tasks 34-35): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21; Custody's `Genesis`, `SignerSet`, `Burn` and `Decision` of kind `param` from Task 22) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |
 | `legacy-network` | Dispatch with `legacy: true` and `network: true`; blocked (above the 100 KiB deploy limit) |
+
+## Residual risks
+
+What the contracts do not prevent, with the numbers the spec (§3.3) accepts. N is the number of members, `T` = max(2, min(N/2 + 1, 7)),
+the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
+
+**Rulings**
+
+- **Item 18, withdrawal records from certified burns.** A colluding majority (equal to `T` for N <= 13) can certify a `Burn` that
+  differs from Token's request: an invented withdrawal, or the destruction of a user's withdrawal by taking its id first (at most
+  `dailyCap`). The signers sign a true claim on a false record, so the attack is unslashable and funds nothing for the attacker.
+  The watchdog compares Custody's records with Token's burn requests.
+- **Item 22, the last members at end of life.** At their final release (`bondRelease` of key `final`, only after 730 days or a view of an
+  empty vault) the last two members still hold signer keys the vault cannot drop. With funds left, `T` of these keys could sign false
+  claims with no bond at stake. Holders are told to withdraw well before.
+- **Item 23, the build is part of what users trust.** The deploy carries a pointer source; users rely on the published verification
+  script and the pinned JDK. The pruner runs before compilation and its output is the committed `gen/` file.
+- **Item 26, no skip valve on the strict channels.** There is no `skipRange` decision: records cannot be lost (the last 512 in the
+  source, the relayers' archives, re-execution of the source). The one way the debit channel can stop for good, a shortfall after a bug,
+  has `voidShortfall` (item 28).
+
+**Accepted costs of revision 9.6**
+
+- **Item 25, slashing by certificate.** Anyone proves a false signature in Custody with no certificate, but confiscating the bond
+  needs the `FalseClaim` at a majority in Bonds: N - floor(N/2) silent relayers withhold it. A coalition of exactly `T` that signed the
+  false claim can withhold the slash for N = 3, 5, 6, 7, 10 and 13; N = 14 is the one size where `T` (7) is below the majority (8), so 7 silent
+  relayers leave 7 honest ones short of the majority; from N = 15 the 8 honest relayers apply it. The coalition keeps its bonds
+  unconfiscated but cannot recover them without ceil(2N/3) signatures (`BondClear`); only at N = 2, 3, 4 and 6, where `T` equals
+  ceil(2N/3), can it also release them.
+- **Item 32, `BondClear`.** A former member's bond waits for ceil(2N/3) signers: N - ceil(2N/3) + 1 silent relayers hold it (2 of 3 or 5,
+  3 of 7, 4 of 10, 5 of 14, 7 of 20, 22 of 64). It has no time bound; the cost falls on that operator only.
+- **Item 33, two relays per deposit.** `Mint` then `MintOrder`, each at `T`: trust and liveness unchanged, one relay of latency. Token's
+  full stop on a mint conflict is relayer-driven and needs at least 4 distinct honest relayers for an indefinite stop.
+- **Item 34, a relayer-certified band.** A colluding majority can move the reference by up to -20 % or x2 a day inside the hard ratchet
+  and set the floor and ceiling anywhere in it. It exposes conversions (at most 20 csUSDC each, 100 hard) and the reward fund's slices,
+  never user USDC. Withheld, the band stays where it is.
+- **Item 35, no pause in Custody and Bonds.** One honest relayer can no longer stop every bond release and reserve payout at once.
+- **Item 36, Exchange receives no decision.** A false kind-1 credit can buy up to 100 csUSDC of asks (hard cap) instead of 20; the real
+  bound is the 24-hour 200,000 csUSDC window. A depositor may pay the conversion's swap fee (at most 1 % of 100 csUSDC) for a swap that
+  did not run when 1,024 credits are open.
+- **Item 37, source records without roots.** Token keeps its last 512 burn requests and credit records and Exchange its last 512 debits;
+  an evicted record is certified from the relayers' archives and checked by re-executing the source from the chain's call history.
+- **Item 38, a fabricated `FalseClaim`.** A colluding majority can slash an honest key; the slashed relayer appeals within 30 days and
+  the slash is returned 60 days after the appeal unless a two-thirds `uphold` arrives first. A payout of the reserve (`<id>:r`, `<id>:p`,
+  `pool|<wallet>`) is not possible while a slash is under appeal; at N = 3 two colluders can uphold and reimburse themselves at most the
+  reserve, at N = 7 four colluders cannot uphold.
+
+**Carried from the legacy bridge**
+
+- **Holder-cap griefing.** The holder table is bounded (14,000 holders, 1 csUSDC minimum for a new one); an attacker can fill it with
+  small holders at a cost of 1 csUSDC each and block new holders until balances fall below 0.01.
+- **The last vault signers are released at 730 days** (item 22 above).
+- **Conversion wash trades.** One wash fill of 100 csUSDC a day between two own wallets ratchets the band up to 20 % a day; the holding
+  cost is at most about 100 csUSDC a day and user USDC is not affected.
 
 ## Running the legacy tests
 

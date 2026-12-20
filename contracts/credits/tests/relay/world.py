@@ -17,11 +17,11 @@ from .vault_model import VaultModel  # noqa: E402
 
 
 class World:
-    def __init__(self, deploy, clock, n=5, **kw):
+    def __init__(self, deploy, clock, n=5, faults=None, **kw):
         self.clock = clock
         self.b = Bridge10.up(deploy, clock, n=n, **kw)
         self.vault = VaultModel(clock)
-        self.sim = RelaySim(self.b, self.b.relayers, self.vault)
+        self.sim = RelaySim(self.b, self.b.relayers, self.vault, faults=faults)
 
     def __getitem__(self, name):
         return self.b[name]
@@ -66,12 +66,14 @@ class World:
         n = self.b.n
         return -(-2 * n // 3)
 
-    def govern(self, kind, key="", value="", votes=None, wait=True, proposer=0):
+    def govern(self, kind, key="", value="", votes=None, wait=True, proposer=0, attach=None):
         """Member `proposer` proposes, `votes` members vote yes (default two thirds, enough for every kind), the clock moves
         to the end of the vote unless the kind executes at once (wait=False), anyone executes: the proposal id."""
         gov = self.b["Gov"]
         nodes = [r.node for r in self.b.relayers]
         pid = gov.ok(nodes[proposer], "propose", cm.S(kind), cm.S(key), cm.S(value))
+        if attach is not None:
+            gov.ok(self.b.submitter, "attachReserveList", cm.L(pid), cm.S(attach))
         for i in range(votes if votes is not None else self.two_thirds()):
             gov.ok(nodes[i], "vote", cm.L(pid), cm.B(True))
         if wait:

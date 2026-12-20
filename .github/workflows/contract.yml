@@ -853,8 +853,8 @@ jobs:
         working-directory: node
         env:
           NODES: '5'
-          TARGET_SEQ: '11000'
-          TIMEOUT_MIN: '120'
+          TARGET_SEQ: '14000'
+          TIMEOUT_MIN: '150'
           RESTART_AT: '3200'
           CONTRACTS: '1'
           TOKENS: '1'

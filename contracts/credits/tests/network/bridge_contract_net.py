@@ -476,7 +476,25 @@ class NetEnv:
         return ok
 
     def clock_from(self, registry):
-        self.clock.sample = lambda: int(registry.get("getTime"))
+        api = self.net.api
+
+        def pool_time():
+            return int(api.PoolListGet(0, 1).pools[0].time)
+
+        def sample():
+            # the contract's getTime() = max(getBlockchainTimeMills(), last time); as a getter (forgetNewState) it has no block to read the
+            # time from on a real node (run 50670050105: "Credits Node error: Failure: "), so the newest block's time stands in for it
+            if self.clock_getter:
+                r = registry.contract.get("getTime")
+                if r["ok"] and str(r["ret"]).lstrip("-").isdigit():
+                    return int(r["ret"])
+                self.clock_getter = False
+                self.net.facts["clock_source"] = f"newest block time (getter getTime returned {r!r})"
+                print(f"  clock: getTime getter unusable ({r!r}), using the newest block's time", flush=True)
+            return pool_time()
+        self.clock_getter = True
+        self.net.facts["clock_source"] = "getter getTime"
+        self.clock.sample = sample
         self.clock.sync()
         self.net.facts["clock_offset_ms"] = round(self.clock.offset)
 

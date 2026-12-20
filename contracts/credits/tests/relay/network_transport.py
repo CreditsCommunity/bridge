@@ -196,7 +196,10 @@ class NodeApi:
             try:
                 r = c.TransactionFlow(t)
                 if r.status.code == 0 and r.smart_contract_result is not None:
-                    return {"ok": True, "ret": self.plain(r.smart_contract_result), "error": ""}
+                    ret = self.plain(r.smart_contract_result)
+                    if isinstance(ret, str) and ret.startswith("Credits Node error:"):      # a getter that threw: status 0, the error as its value
+                        return {"ok": False, "ret": None, "error": contract_error(ret)}
+                    return {"ok": True, "ret": ret, "error": ""}
                 last = (r.status.message or "").strip() or f"status {r.status.code}, no result"
             except Exception as e:      # a node coming back after the restart
                 last = f"{type(e).__name__}: {e}"

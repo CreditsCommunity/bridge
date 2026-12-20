@@ -9,6 +9,10 @@ name: Credits contract
 # run's (harness), and the changed contracts at their bounds on both
 # executors (bounds-plan, bounds). See contracts/credits/README.md.
 #
+# The ten contracts on the private Credits network (network: true on a dispatch; the network job: five
+# nodes, mixed executors, a restart; deploys, verify_deploy.py, the relay scenario of tests/relay over the
+# node API, state hashes, fees and latencies; spec 12.2, plan Task 37).
+#
 # The frozen single-contract CsUsdcBridge (contracts/credits/legacy/) runs only on a dispatch with
 # legacy: true: its unit tests (legacy), its harness on both executors (legacy-harness), its bounds
 # (legacy-bounds) and, with network: true as well, its private network job (legacy-network; blocked:
@@ -26,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       network:
-        description: Also run the private Credits network job (builds the node, about 1.5 hours)
+        description: Also run the private Credits network job of the ten contracts (builds the node; about 1.5 to 2 hours)
         type: boolean
         default: false
       legacy:
@@ -277,6 +281,7 @@ jobs:
           - {group: multi-attacks-n14, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "vote_outcome or n14"'}
           - {group: multi-attacks-coalition, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "coalition"'}
           - {group: multi-attacks-reserve, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "fabricated"'}
+          - {group: multi-network-scenario, path: contracts/credits/tests/harness/multi/test_network_scenario.py}
     env:
       PIP_BREAK_SYSTEM_PACKAGES: '1'
     steps:
@@ -777,6 +782,88 @@ jobs:
             bounds/bounds.md
             bounds/tr/*/perf_bounds.jsonl
             bounds/perf-run/*/executor/executor.log
+          if-no-files-found: ignore
+
+  network:
+    name: Private Credits network (ten contracts, 5 nodes, mixed executors, a restart)
+    # dispatch with network: true only (one contract.yml run per ref at a time: a second dispatch or a
+    # push cancels it). The ten deploys by local compilation with the pointer source and verify_deploy.py
+    # on each, the relay scenario of tests/relay over the node API (tests/network/bridge_contract_net.py),
+    # state hashes on all five nodes, the restarted node resyncing through it, the token API, fees and
+    # relay latencies (spec 12.2, 13.2 items 1, 2, 4, 7, 17, 19, 21)
+    if: github.event_name == 'workflow_dispatch' && inputs.network
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node, executors and the ten-contract scenario as tokens.py
+        uses: ./.github/actions/credits-testnet
+        with:
+          node-ref: ${{ env.NODE_REF }}
+          hook: contracts/credits/tests/network/bridge_contract_net.py
+
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      # odd nodes run the community executor (EXECUTOR_JAR, set by the action), even nodes 1518; the
+      # restart test stops n5 at sequence 3200 (about when the deploys and the bootstrap are done) and
+      # the scenario's flows after it reach n5 through its sync (contract re-execution); the deploys
+      # come from the wallet of n5 and every call goes through n1. TARGET_SEQ gives the scenario about
+      # 90 minutes (about 2 rounds a second) before run.sh waits another 15 for it.
+      - name: Run private network
+        timeout-minutes: 170
+        working-directory: node
+        env:
+          NODES: '5'
+          TARGET_SEQ: '11000'
+          TIMEOUT_MIN: '120'
+          RESTART_AT: '3200'
+          CONTRACTS: '1'
+          TOKENS: '1'
+          TOKENS_VIA: '1'
+          FUND: '1'
+          LOAD_SECONDS: '60'
+          CREDITS_CONTRACTS: ${{ github.workspace }}/contracts/credits
+          CREDITS_NODE: ${{ github.workspace }}/node
+          WORK: ${{ github.workspace }}/testnet-run
+        run: |
+          export EXECUTOR_JAR_ALT="$OFFICIAL_JAR" JAVA_HOME="$PROBE_JDK"
+          ci/testnet/run.sh build/client/node
+
+      - name: Scenario result
+        if: always()
+        run: |
+          cat testnet-run/tokens.log 2>/dev/null | tail -150 || echo "no tokens.log"
+          grep -h "contract states:" testnet-run/n*/log/* 2>/dev/null | tail -5 || true
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY" || true
+          import json
+          d = json.load(open("testnet-run/bridge_net.json"))["facts"]
+          print("### Ten contracts on the private network\n")
+          print("| Contract | Byte code | stream | Fee (CS) | verify_deploy |")
+          print("|---|---:|---:|---:|---|")
+          for n, e in d.get("deploys", {}).items():
+              print(f"| {n} | {e.get('bytecode')} | {e.get('stream')} | {e.get('fee_paid')} | {e.get('verify_deploy', {}).get('exit')} |")
+          print(f"\nrelay latency (s): `{json.dumps(d.get('latency_s'))}`; all: `{json.dumps(d.get('latency_all_s'))}`")
+          print(f"\nband day: `{json.dumps(d.get('band_day'))}`; post read back: `{json.dumps(d.get('post_readback'))}`")
+          EOF
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-network-ten-${{ github.run_id }}
+          path: |
+            testnet-run/bridge_net.json
+            testnet-run/tokens.json
+            testnet-run/tokens.log
+            testnet-run/contracts.log
+            testnet-run/fund.log
+            testnet-run/n*/executor.log
+            testnet-run/n*/node.log
           if-no-files-found: ignore
 
   legacy-network:

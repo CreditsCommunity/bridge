@@ -1034,6 +1034,20 @@ wallets with 64 signatures, `BandDay` or `SignerSet` with 64 signatures at ≈ 1
 jar; getters 6-12 ms median; 2,874 trace steps, 0 differ. Under `-Xint` (information only) the 64-signature relays take
 4.4-4.8 s.
 
+**All ten at their bounds on one executor heap** (`perf_bounds.py --all --xmx 768m`, Task 36; CI: a dispatch with
+`bounds: all-heap` runs the `bounds-heap` job, and the per-contract `bounds` matrix measures none then). One executor per
+jar is started with `-Xmx768m` (the harness default is 512m) and the ten non-test contracts of `manifest.json` that have
+a builder (Attest, Bonds, Custody, Exchange, Gov, Mint, Registry, Rewards, Tally, Token) are deployed on it, each built to its
+maximum state with its own `tests/bounds/<c>.py` builder (lockstep on both jars, every trace step compared). Then every
+builder's calls are timed **interleaved** (call i of each contract, then call i+1), 20 reps per jar after 2 warm-ups, from
+each contract's saved state; the block time is a global of the harness, so each call restores its own state's clock. The run
+fails on a call above 1,000 ms, an `OutOfMemoryError` in the executor log, a state above 1,638,400 B, a differing trace step
+or a call that does not take its path. The report adds the serialized total, the heap (from `-Xlog:gc` of each executor:
+peak before a pause, peak live after one, committed; plus the peak resident set) and the slowest call with 43 and with 64
+signatures.
+
+RESULTS_PLACEHOLDER
+
 **State budget.** Every contract's `tests/unit/<contract>/StateBudgetTest.java` builds its whole state with
 every bounded structure at its bound and calls `BudgetSupport.assertBudget(contract, serializedSize(state),
 target)` (`tests/unit/common/BudgetSupport.java`, S5): it fails above the gate 1,638,400 B and above the
@@ -1065,7 +1079,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
 | `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
 | `harness` | Per group (matrix; one entry per contract, and the four `multi-*` shards of the ten-contract harness `harness/multi`, Tasks 34-35): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21; Custody's `Genesis`, `SignerSet`, `Burn` and `Decision` of kind `param` from Task 22) |
-| `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract, `all` or `all-heap`, Task 34), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
+| `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract or `all`; `all-heap` runs the separate `bounds-heap` job, Task 36), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |
 | `legacy-network` | Dispatch with `legacy: true` and `network: true`; blocked (above the 100 KiB deploy limit) |

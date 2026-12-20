@@ -171,7 +171,7 @@ def test_matrix_push_diff():
 def test_matrix_dispatch_request():
     sel = lambda r: bmx.select(ALL, event="workflow_dispatch", ref="refs/heads/x", changed=None, request=r)
     assert sel("") == []
-    assert sel("all") == ALL and sel("all-heap") == ALL
+    assert sel("all") == ALL and sel("all-heap") == []     # all-heap: the bounds-heap job
     assert sel("CsUsdcToken") == ["CsUsdcToken"]
     try:
         sel("CsUsdcNope")

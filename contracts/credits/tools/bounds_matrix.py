@@ -6,9 +6,9 @@
 Prints `contracts=<JSON list>` for $GITHUB_OUTPUT. A contract is measurable when it has a generated
 file gen/<C>.java and a builder tests/bounds/<c>.py. Then:
 
-- a dispatch measures what its `bounds` input asks: a contract name, `all`, or `all-heap` (every
-  contract; Task 34 adds the seven states on one executor heap to the same job), and nothing when the
-  input is empty;
+- a dispatch measures what its `bounds` input asks: a contract name, `all` (each contract in its own
+  job), or `all-heap` (no matrix job: the `bounds-heap` job runs perf_bounds.py --all, every contract
+  on one executor heap, Task 36), and nothing when the input is empty;
 - a push to main, or a push whose `before` is zero or unknown here (a new branch, a force push),
   measures every measurable contract;
 - any other push measures the contracts whose gen/<C>.java or tests/bounds/<c>.py changed, and every
@@ -74,7 +74,9 @@ def select(available: list, *, event: str, ref: str, changed, request: str = "")
     if event == "workflow_dispatch":
         if not request:
             return []
-        if request in ("all", "all-heap"):
+        if request == "all-heap":
+            return []                                   # the bounds-heap job
+        if request == "all":
             return list(available)
         if request not in available:
             raise ValueError(f"bounds: {request!r} is not one of {available}")

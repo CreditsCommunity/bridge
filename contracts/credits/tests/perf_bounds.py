@@ -23,6 +23,13 @@ refusal message is not exactly the expected one, or a build step fails). The mea
 builder's synthetic size (state_target, from the contract's StateBudgetTest). Writes OUT, OUT's .md
 beside it and, with --trace-dir, DIR/<jar name>/perf_bounds.jsonl per jar for compare_traces.py.
 
+--all (instead of --contract; Task 36) deploys every non-test contract of manifest.json that has a builder
+(ten) on ONE executor per jar started with -Xmx768m (--xmx), builds all their maximum states (the sum is
+about 3.5-4 MB serialized, spec §13.2 item 20), then times the calls interleaved across the contracts (call
+i of every contract, then call i+1, ...), so the executor keeps all ten in its heap. The same exit conditions
+apply per contract, plus an out-of-memory error in the executor log. The report adds the heap (the GC log of
+each executor and the peak resident set) and the slowest call at 43 and at 64 signatures.
+
 --small scales the builder's sizes down: a local smoke run on one jar (minutes); the gate is meaningful
 only at full scale, on CI (the bounds job).
 """
@@ -30,6 +37,7 @@ import argparse
 import importlib
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -68,6 +76,15 @@ class Side:
         self.rec.scenario = "perf_bounds"
         self.c = None               # executor_harness.Contract
         self.mark = 0               # trace steps already compared
+
+    def view(self):
+        """The same executor with its own recorder, mark and contract: one contract of an --all run."""
+        v = Side.__new__(Side)
+        v.h, v.name, v.jar, v.ex = self.h, self.name, self.jar, self.ex
+        v.rec = self.h.Recorder()
+        v.rec.scenario = "perf_bounds"
+        v.c, v.mark = None, 0
+        return v
 
     @property
     def kind(self):
@@ -302,6 +319,199 @@ class Run:
             side.ex.stop()
 
 
+GC_LINE = re.compile(r"Pause .*?(\d+)M->(\d+)M\((\d+)M\)")
+
+
+def gc_summary(path):
+    """Peak heap from a -Xlog:gc file: the largest occupancy before a pause, the largest after one (the
+    live set), the committed heap, and the number of pauses."""
+    before = after = committed = n = 0
+    try:
+        for line in open(path, errors="replace"):
+            m = GC_LINE.search(line)
+            if m:
+                n += 1
+                before, after, committed = max(before, int(m[1])), max(after, int(m[2])), max(committed, int(m[3]))
+    except OSError:
+        pass
+    return {"peakBeforeGcMB": before, "peakLiveMB": after, "committedMB": committed, "pauses": n}
+
+
+def rss_hwm_mb(side):
+    """The executor process's peak resident set (VmHWM) in MB, 0 when unknown."""
+    try:
+        for line in open(f"/proc/{side.ex.proc.pid}/status"):
+            if line.startswith("VmHWM:"):
+                return round(int(line.split()[1]) / 1024)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return 0
+
+
+def slowest(r, sigs):
+    """The slowest call whose label names `sigs signatures`: (max ms over the jars, label, contract)."""
+    best = (0.0, "", "")
+    for c in r["calls"]:
+        if re.search(rf"\b{sigs} signatures\b", c["name"]):
+            ms = max(v["max"] for v in c["ms"].values())
+            if ms > best[0]:
+                best = (ms, c["name"], c.get("contract", ""))
+    return best
+
+
+def measure_all(runs, result):
+    """Times the calls interleaved across the contracts: call i of each, then call i+1."""
+    # the block time is one global of the harness (Clock): each contract's calls() sees the clock its own
+    # build ended at, as in a single-contract run, and every timed call sets its saved state's clock
+    lists = {}
+    for r in runs:
+        r.clock.set(r.snap["max"][1])
+        lists[r.a.contract] = list(r.b.calls(r.env))
+    for r in runs:
+        if not lists[r.a.contract]:
+            result["failures"].append(f"{r.a.contract}: no call to time: the builder's calls() is empty")
+    n = max((len(v) for v in lists.values()), default=0)
+    for i in range(n):
+        for r in runs:
+            calls = lists[r.a.contract]
+            if i < len(calls):
+                before = len(r.r["calls"])
+                r.time_call(calls[i])
+                for e in r.r["calls"][before:]:
+                    e["contract"] = r.a.contract
+    for r in runs:
+        st = r.r["state"]
+        st["largest"] = max([v for v in st.values()] + [r.pair.max_state])
+        st["target"] = state_target(r.b)
+        if st["largest"] > STATE_LIMIT:
+            r.r["failures"].append(f"state {st['largest']:,} B > {STATE_LIMIT:,} B")
+        if st.get("max", 0) > st["target"]:
+            r.r["failures"].append(f"state at the bounds {st['max']:,} B > the synthetic {st['target']:,} B")
+        r.r["steps"] = r.pair.steps
+
+
+def markdown_all(r):
+    names = list(r["jars"])
+    out = [f"# All {len(r['contracts'])} contracts at their bounds on one executor heap ({r['scale']} scale, "
+           f"-Xmx{r['xmx']})\n"]
+    out.append(f"Serialized total at the bounds: **{r['stateTotal']:,} B** over {len(r['contracts'])} contracts. "
+               f"Build {r.get('buildSeconds', 0)} s, wall {r.get('wallSeconds', 0)} s.\n")
+    out.append("| executor | peak heap before GC (MB) | peak live after GC (MB) | committed (MB) | GC pauses | peak RSS (MB) |")
+    out.append("|---|---:|---:|---:|---:|---:|")
+    for n, g in r["heap"].items():
+        out.append(f"| {n} | {g['peakBeforeGcMB']} | {g['peakLiveMB']} | {g['committedMB']} | {g['pauses']} | {g['rssPeakMB']} |")
+    out.append("\nSlowest certificate call (max ms over every rep and jar; limit 1,000):\n")
+    for sigs in (43, 64):
+        ms, label, c = r["slowest"][str(sigs)].values()
+        out.append(f"- {sigs} signatures: {ms:.1f} ms ({c}: {label})")
+    out.append("\n| contract | state at the bounds (B) | synthetic (B) | slowest call (max ms) |\n|---|---:|---:|---|")
+    for c, x in r["contracts"].items():
+        cs = [e for e in r["calls"] if e["contract"] == c]
+        top = max(cs, key=lambda e: max(v["max"] for v in e["ms"].values()), default=None)
+        out.append(f"| {c} | {x['state'].get('max', 0):,} | {x['state'].get('target', 0):,} | "
+                   + (f"{max(v['max'] for v in top['ms'].values()):.1f} ({top['name'][:50]})" if top else "") + " |")
+    out.append("\n| contract | call | state | result | " + " | ".join(f"{n} median ms | {n} max ms" for n in names) + " |")
+    out.append("|---|---|---|---|" + "---:|---:|" * len(names))
+    for c in r["calls"]:
+        out.append(f"| {c['contract']} | {c['name']} | {c['state']} | {c['result'][:50].replace('|', '/')} | "
+                   + " | ".join(f"{fmt(c['ms'].get(n, {}).get('median'))} | {fmt(c['ms'].get(n, {}).get('max'))}"
+                                for n in names) + " |")
+    if r["failures"]:
+        out.append("\nFailures:\n" + "\n".join("- " + f for f in r["failures"]))
+    return "\n".join(out) + "\n"
+
+
+def all_contracts(node_root=None):
+    """The non-test contracts of manifest.json with a gen file and a builder, sorted."""
+    sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+    import bounds_matrix as bmx
+    tests = {c for c, e in bmx._contracts(bmx.CREDITS).items() if e.get("test")}
+    return [c for c in bmx.measurable() if c not in tests]
+
+
+def run_all(h, cm, a, jars, work, out_json):
+    contracts = all_contracts()
+    xmx = a.xmx
+    result = {"contract": "all", "scale": "small" if a.small else "full", "jars": dict(jars), "xmx": xmx,
+              "reps": a.reps, "limitMs": LIMIT_MS, "stateLimit": STATE_LIMIT, "failures": [], "calls": [],
+              "contracts": {}, "heap": {}, "state": {}}
+    base = [Side(h, n, p, a.jdk, work, java_opts=(f"-Xmx{xmx}", f"-Xlog:gc:file={os.path.join(work, n, 'executor', 'gc.log')}"))
+            for n, p in jars]
+    for s in base:
+        os.makedirs(os.path.join(work, s.name, "executor"), exist_ok=True)
+    runs = []
+    t_start = time.time()
+    try:
+        for s in base:
+            s.ex.start()
+        t0 = time.time()
+        for name in contracts:
+            builder = importlib.import_module("bounds." + builder_name(name))
+            state_target(builder)
+            res = {"contract": name, "failures": [], "calls": [], "xint": [], "state": {}}
+            ca = argparse.Namespace(**{**vars(a), "contract": name})
+            run = Run(h, cm, builder, [s.view() for s in base], res, ca)
+            runs.append(run)
+            run.log(f"building {name}")
+            run.build()
+            result["contracts"][name] = res
+        result["buildSeconds"] = round(time.time() - t0, 1)
+        result["stateTotal"] = sum(r.r["state"]["max"] for r in runs)
+        run_log = runs[0].log
+        run_log(f"all built: serialized total {result['stateTotal']:,} B; timing interleaved")
+        measure_all(runs, result)
+        for r in runs:
+            result["calls"].extend(r.r["calls"])
+            result["failures"].extend(f"{r.a.contract}: {f}" for f in r.r["failures"])
+        for s in base:
+            result["heap"][s.name] = {**gc_summary(os.path.join(work, s.name, "executor", "gc.log")),
+                                      "rssPeakMB": rss_hwm_mb(s)}
+    except ParityError as e:
+        result["failures"].append("parity: " + str(e))
+        print("PARITY FAILURE: " + str(e), flush=True)
+    except PathError as e:
+        result["failures"].append("path: " + str(e))
+        print("PATH FAILURE: " + str(e), flush=True)
+    except Exception as e:                                          # noqa: BLE001 - reported, exit 1
+        result["failures"].append("error: " + "".join(traceback.format_exception_only(type(e), e)).strip())
+        traceback.print_exc()
+    finally:
+        for s in base:
+            s.ex.stop()
+        for s in base:
+            try:
+                log = open(os.path.join(work, s.name, "executor", "executor.log"), errors="replace").read()
+            except OSError:
+                log = ""
+            if "OutOfMemoryError" in log:
+                result["failures"].append(f"{s.name}: OutOfMemoryError in the executor log (-Xmx{xmx})")
+            if s.name not in result["heap"]:
+                result["heap"][s.name] = {**gc_summary(os.path.join(work, s.name, "executor", "gc.log")), "rssPeakMB": 0}
+        result["wallSeconds"] = round(time.time() - t_start, 1)
+        result.setdefault("stateTotal", 0)
+        result["slowest"] = {str(n): dict(zip(("ms", "call", "contract"), slowest(result, n))) for n in (43, 64)}
+        if a.trace_dir:
+            for i, s in enumerate(base):
+                d = os.path.join(os.path.abspath(a.trace_dir), s.name)
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "perf_bounds.jsonl"), "w") as f:
+                    for r in runs:
+                        for line in map(h.comparable, r.sides[i].rec.steps):
+                            if line is not None:
+                                f.write(line + "\n")
+        with open(out_json, "w") as f:
+            json.dump(result, f, indent=1)
+        md = markdown_all(result) if result["calls"] else "# all: no call measured\n\nFailures:\n" + "\n".join(
+            "- " + x for x in result["failures"]) + "\n"
+        with open(os.path.splitext(out_json)[0] + ".md", "w") as f:
+            f.write(md)
+    print(md)
+    if result["failures"]:
+        print("FAIL:\n  " + "\n  ".join(result["failures"]), flush=True)
+        return 1
+    return 0
+
+
 def fmt(x):
     return "" if x is None else f"{x:.1f}"
 
@@ -331,9 +541,24 @@ def markdown(r):
     return "\n".join(out) + "\n"
 
 
+def run_all_main(h, cm, a):
+    jars = []
+    for i, j in enumerate(a.jar):
+        name, sep, path = j.partition("=")
+        if not sep:
+            name, path = (["official", "community"][i] if len(a.jar) == 2 else f"jar{i}"), j
+        jars.append((name, os.path.abspath(path)))
+    out_json = os.path.abspath(a.json)
+    os.makedirs(os.path.dirname(out_json), exist_ok=True)
+    work = os.path.abspath(a.work or os.path.join(os.path.dirname(out_json), "perf-run"))
+    return run_all(h, cm, a, jars, work, out_json)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--contract", required=True, help="CsUsdcToken, ..., CsUsdcProbe: builder tests/bounds/<name>.py")
+    ap.add_argument("--contract", help="CsUsdcToken, ..., CsUsdcProbe: builder tests/bounds/<name>.py")
+    ap.add_argument("--all", action="store_true", help="every non-test contract on one executor heap (Task 36)")
+    ap.add_argument("--xmx", default="768m", help="the executor's -Xmx with --all (the executor default is 512m)")
     ap.add_argument("--node", required=True, help="CreditsCommunity/node checkout (ci/contracts, thrift IDL)")
     ap.add_argument("--jar", action="append", required=True,
                     help="name=contract-executor.jar (official, community); give it once per jar")
@@ -346,6 +571,8 @@ def main(argv=None):
     ap.add_argument("--small", action="store_true", help="scaled-down smoke run (local)")
     ap.add_argument("--sequential", action="store_true", help="build on the jars one after the other")
     a = ap.parse_args(argv)
+    if bool(a.all) == bool(a.contract):
+        ap.error("give --contract NAME or --all")
 
     node = os.path.abspath(a.node)
     os.environ.setdefault("CREDITS_NODE", node)        # tools/deploy_tx.py: the Thrift IDL
@@ -363,6 +590,8 @@ def main(argv=None):
     h.make_server = lambda *args, **kw: make_server(*args, **{**kw, "client_timeout": None})
 
     import contract as cm
+    if a.all:
+        return run_all_main(h, cm, a)
     builder = importlib.import_module("bounds." + builder_name(a.contract))
     try:
         state_target(builder)

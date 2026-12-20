@@ -448,6 +448,71 @@ jobs:
             bounds/perf-run/*/executor/executor.log
           if-no-files-found: ignore
 
+  bounds-heap:
+    name: Bounds (all ten contracts on one executor heap, -Xmx768m)
+    # the harness must pass first: this job only measures contracts that already behave alike on both jars
+    # Task 36: a dispatch with bounds: all-heap only (the matrix job above measures none then)
+    needs: [harness]
+    if: github.event_name == 'workflow_dispatch' && inputs.bounds == 'all-heap'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors (official 1518 and community)
+        uses: ./.github/actions/credits-executors
+
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet thriftpy2 base58 -r tools/vectors/requirements.txt
+
+      # builds the ten maximum states on one executor per jar (-Xmx768m), times every listed call 20 times
+      # per jar interleaved across the contracts; exit 1 on a call > 1 s, an OutOfMemoryError, a state >
+      # 1,638,400 B, a differing trace step or a call that did not take its path
+      - name: Ten maximum states on one heap, timings and parity
+        run: |
+          python3 contracts/credits/tests/perf_bounds.py --all --xmx 768m --node node \
+            --jar official="$OFFICIAL_JAR" --jar community="$COMMUNITY_JAR" --jdk "$PROBE_JDK" \
+            --reps 20 --json bounds/bounds.json --trace-dir bounds/tr
+
+      - name: Compare traces
+        if: success() || failure()
+        run: python3 contracts/credits/tests/compare_traces.py bounds/tr/official bounds/tr/community
+
+      - name: Summary
+        if: always()
+        run: cat bounds/bounds.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-bounds-heap-${{ github.run_id }}
+          path: |
+            bounds/bounds.json
+            bounds/bounds.md
+            bounds/tr/*/perf_bounds.jsonl
+            bounds/perf-run/*/executor/executor.log
+            bounds/perf-run/*/executor/gc.log
+          if-no-files-found: ignore
+
   shrinker:
     name: Shrinker probe (ProGuard, size only, information)
     # dispatch with shrinker: true only. Not a gate and not part of the deploy build (Q5): the shrunk

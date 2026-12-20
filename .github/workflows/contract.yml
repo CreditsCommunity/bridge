@@ -9,6 +9,11 @@ name: Credits contract
 # run's (harness), and the changed contracts at their bounds on both
 # executors (bounds-plan, bounds). See contracts/credits/README.md.
 #
+# A push runs the assembler check, the vectors, the unit tests and the harness groups (and bounds) of the contracts it touches
+# (tools/ci_plan.py; a change to lib, shared modules, tools, the other tests, the workflow or its actions runs every group). The heavy jobs
+# run on a dispatch only: size and reproducible, the multi-* shards (multi: true), bounds (bounds: all, all-heap), network, deploy_probe,
+# shrinker, legacy. Artifacts are kept 7 days.
+#
 # The ten contracts on the private Credits network (network: true on a dispatch; the network job: five
 # nodes, mixed executors, a restart; deploys, verify_deploy.py, the relay scenario of tests/relay over the
 # node API, state hashes, fees and latencies; spec 12.2, plan Task 37).
@@ -43,6 +48,10 @@ on:
         default: false
       shrinker:
         description: Shrinker probe per contract (ProGuard variants a and b, size only; information, Q5)
+        type: boolean
+        default: false
+      multi:
+        description: Run the multi-* harness shards (the ten contracts with the relay simulator, 15 shards; never on a push)
         type: boolean
         default: false
       bounds:
@@ -132,6 +141,33 @@ jobs:
       - name: certs.py, gen_certs.py and the matrix plumbing
         run: python3 -m pytest contracts/credits/tests/test_certs.py -q -p no:cacheprovider
 
+  # what a push runs (plan, the tool's docstring): the harness groups of the touched contracts; the multi-* shards, the network job and
+  # bounds=all only on a dispatch
+  plan:
+    name: Plan (harness groups of this run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      harness: ${{ steps.pick.outputs.harness }}
+      any: ${{ steps.pick.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: pick
+        name: Harness groups
+        env:
+          BEFORE: ${{ github.event.before }}
+          MULTI: ${{ inputs.multi }}
+          HEAVY_ONLY: ${{ github.event_name == 'workflow_dispatch' && (inputs.network || inputs.deploy_probe || inputs.shrinker || inputs.legacy) && inputs.bounds == '' && !inputs.multi }}
+        run: |
+          args=(--event "${{ github.event_name }}" --before "$BEFORE" --after "${{ github.sha }}")
+          [ "$MULTI" != "true" ] || args+=(--multi)
+          [ "$HEAVY_ONLY" != "true" ] || args+=(--heavy-only)
+          python3 contracts/credits/tools/ci_plan.py "${args[@]}" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
   unit:
     name: Unit tests (${{ matrix.group }})
     runs-on: ubuntu-24.04
@@ -152,6 +188,7 @@ jobs:
         run: contracts/credits/tests/unit.sh ${{ matrix.group }}
 
   size:
+    if: github.event_name == 'workflow_dispatch'
     name: Deploy size (gate 100,352 B, byte code against 90,000 B)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -193,6 +230,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-size-${{ github.run_id }}
           path: |
             size/*/report.json
@@ -200,6 +238,7 @@ jobs:
           if-no-files-found: ignore
 
   reproducible:
+    if: github.event_name == 'workflow_dispatch'
     name: Reproducible build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -237,12 +276,14 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-repro-${{ matrix.os }}-${{ github.run_id }}
           path: repro-${{ matrix.os }}.txt
 
   reproducible-compare:
     name: Reproducible build (sha256_classes compared)
     needs: reproducible
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -262,26 +303,11 @@ jobs:
     runs-on: ubuntu-24.04
     # the `multi-*` shards (the ten contracts with the relay simulator, plans Tasks 34 and 35b) run four times, each shard at most about 15 minutes
     timeout-minutes: ${{ startsWith(matrix.group, 'multi') && 100 || 60 }}
+    needs: [plan]
+    if: needs.plan.outputs.any == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        group: [lib, exchange, bonds, token, mint, custody, registry, attest, tally, rewards, gov]
-        include:
-          - {group: multi-flows, path: contracts/credits/tests/harness/multi/test_flows.py}
-          - {group: multi-slashing, path: contracts/credits/tests/harness/multi/test_slashing.py}
-          - {group: multi-governance, path: 'contracts/credits/tests/harness/multi/test_governance.py contracts/credits/tests/harness/multi/test_life.py contracts/credits/tests/harness/multi/test_genesis.py'}
-          - {group: multi-admission, path: 'contracts/credits/tests/harness/multi/test_admission.py contracts/credits/tests/harness/multi/test_epoch.py'}
-          - {group: multi-faults, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "t_minus_1 or withhold_mint_order or withhold_each or reorder or skipped or band_day or before_bind"'}
-          - {group: multi-faults-windows, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "vault_view or copy_lag or never_delivered or below_window or bond_clear_withheld or false_claim_evicted or burst_above"'}
-          - {group: multi-faults-volume, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "512_burns"'}
-          - {group: multi-faults-credits, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "512_to_exchange or 1000_to"'}
-          - {group: multi-attacks, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "decision_with_future or stale_first or prover_payout or junk_reimburse or false_burn or false_credit or t_false_debits"'}
-          - {group: multi-attacks-keys, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "slashed_without or stranger_genesis or hijacked or unbonded_member or key_lives or rotation_in_registry or unbound_key or self_proof"'}
-          - {group: multi-attacks-windows, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "undeliverable or void_shortfall or small_burn or earlier_exit or majority_band_day or mint_conflict"'}
-          - {group: multi-attacks-n14, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "vote_outcome or n14"'}
-          - {group: multi-attacks-coalition, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "coalition"'}
-          - {group: multi-attacks-reserve, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "fabricated"'}
-          - {group: multi-network-scenario, path: contracts/credits/tests/harness/multi/test_network_scenario.py}
+      matrix: ${{ fromJSON(needs.plan.outputs.harness) }}
     env:
       PIP_BREAK_SYSTEM_PACKAGES: '1'
     steps:
@@ -354,6 +380,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-harness-${{ matrix.group }}-${{ github.run_id }}
           path: |
             tr-*/*.jsonl
@@ -365,7 +392,8 @@ jobs:
     # S17: the contracts whose gen/<C>.java or tests/bounds/<c>.py changed (every one when
     # perf_bounds.py or tests/bounds/__init__.py changed, on main, or when github.event.before is zero
     # or unknown); a dispatch measures its bounds input (a contract, all, all-heap) or nothing
-    needs: [harness]
+    needs: [plan, harness]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.harness.result == 'success' || needs.harness.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -389,7 +417,7 @@ jobs:
     name: Bounds (${{ matrix.contract }}; both executors, parity gate)
     # the harness must pass first: this job only measures contracts that already behave alike on both jars
     needs: [harness, bounds-plan]
-    if: needs.bounds-plan.outputs.contracts != '[]' && needs.bounds-plan.outputs.contracts != ''
+    if: ${{ !cancelled() && needs.bounds-plan.result == 'success' && (needs.harness.result == 'success' || needs.harness.result == 'skipped') && needs.bounds-plan.outputs.contracts != '[]' && needs.bounds-plan.outputs.contracts != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
@@ -445,6 +473,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-bounds-${{ matrix.contract }}-${{ github.run_id }}
           path: |
             bounds/bounds.json
@@ -509,6 +538,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-bounds-heap-${{ github.run_id }}
           path: |
             bounds/bounds.json
@@ -559,6 +589,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          retention-days: 7
           name: shrunk-jars
           path: |
             work/report.md
@@ -630,6 +661,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-deploy-probe-${{ github.run_id }}
           path: |
             testnet-run/deploy_probe.json
@@ -718,6 +750,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-traces-${{ github.run_id }}
           path: |
             tr-official/*.jsonl
@@ -776,6 +809,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-bounds-${{ github.run_id }}
           path: |
             bounds/bounds.json
@@ -856,6 +890,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-network-ten-${{ github.run_id }}
           path: |
             testnet-run/bridge_net.json
@@ -918,6 +953,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          retention-days: 7
           name: contract-network-${{ github.run_id }}
           path: |
             testnet-run/tokens.json

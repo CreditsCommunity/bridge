@@ -793,10 +793,7 @@ def uphold_vote(w, colluders):
     return pid
 
 
-@pytest.mark.parametrize("n", [3, pytest.param(7, marks=pytest.mark.xfail(strict=True, reason=(
-    "spec 3.3 item 38 and 7 (table): a majority below two thirds (4 of 7) cannot `uphold`; but the victim is removed from Gov's copy by "
-    "the slash itself, so Gov counts ceil(2*6/3) = 4 and four colluders pass the uphold of their own fabricated slash "
-    "(src/gov/Gov.java:203-206, passes() on the members of now)")))])
+@pytest.mark.parametrize("n", [3, 7])
 def test_majority_fabricated_false_claim_two_thirds_upholds_bounded_by_reserve(n, deploy, clock):
     """§3.3 item 38 (H-1, option (b)): a colluding majority certifies a FalseClaim Custody never recorded and the victim appeals. At
     N = 3 two colluders are the two thirds: they uphold the slash and, past the pooling date, pay themselves a reimburse, at most what the

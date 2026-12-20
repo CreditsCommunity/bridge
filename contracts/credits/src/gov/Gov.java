@@ -42,6 +42,8 @@
         static final long AUTO_MS = 30L * DAY_MS;
         static final long POOL_RETURNED_MS = 30L * DAY_MS;
         static final long POOL_MS = 90L * DAY_MS;
+        /** A slashed node keeps counting in the N of a two-thirds vote this long (30 d appeal + 60 d to the uphold). */
+        static final long SLASH_N_MS = 90L * DAY_MS;
         /**
          * Bonds keeps only the newest pending decision of a subject, and a reimburse's subject is its key (`pool` or a wallet): a second
          * one for the key is not proposed, and not executed, within the whole window of the first (14 d + 1 h to arrive, 7 d pending),
@@ -199,10 +201,28 @@
             return i < 0 ? list : Recs.remove(list, 32, i);
         }
 
-        /** The yes votes of the members of now pass: more than half, or ceil(2N/3) for a two-thirds kind. */
-        boolean passes(Prop p, Members m) {
+        /**
+         * The yes votes of the members of now pass: more than half, or ceil(2N/3) for a two-thirds kind, whose N also counts the nodes
+         * slashed in the last 90 days (appeal window and the 60 days to the uphold) that are no longer members: a slash removes its
+         * victim from the copy, and a colluding majority must not shrink N by slashing the honest (spec §3.3 item 38). They cannot vote.
+         */
+        boolean passes(Prop p, Members m, long now) {
             int n = m.signers.length;
+            if (p.two) {
+                for (Slash s : slashes.values()) {
+                    boolean dup = false;
+                    for (Slash r : slashes.values()) {
+                        dup |= r.id < s.id && Arrays.equals(r.node, s.node) && recent(r, now);
+                    }
+                    n += recent(s, now) && !dup && m.indexOfNode(s.node) < 0 ? 1 : 0;
+                }
+            }
             return count(p.yes, m) >= (p.two ? Cert.twoThirds(n) : Cert.majority(n));
+        }
+
+        /** A slash from the last 90 days: it still counts in N. */
+        private static boolean recent(Slash s, long now) {
+            return Long.compareUnsigned(now, s.slashedAt + SLASH_N_MS) < 0;
         }
 
         // ---- rules of a proposal -----------------------------------------------------------------
@@ -320,7 +340,7 @@
             if (slashes.size() >= MAX_SLASHES) {
                 Slash old = null;
                 for (Slash s : slashes.values()) {
-                    if (pooled(s, now) && (old == null || s.arrivedAt < old.arrivedAt)) {
+                    if (pooled(s, now) && !recent(s, now) && (old == null || s.arrivedAt < old.arrivedAt)) {
                         old = s;
                     }
                 }
@@ -578,7 +598,7 @@
             } else {
                 p.no = Recs.insert(p.no, 32, Recs.lower(p.no, 32, node, 32), node);
             }
-            if (p.passedAt == 0L && passes(p, m)) {
+            if (p.passedAt == 0L && passes(p, m, now)) {
                 p.passedAt = now;
             }
             return p.passedAt > 0L ? "passed" : "pending " + count(p.yes, m);
@@ -633,7 +653,7 @@
             if (p == null || p.executedAt > 0L) {
                 throw Err.err("state", "no proposal to execute");
             }
-            if (status(p, now) == FAILED || !passes(p, m)) {
+            if (status(p, now) == FAILED || !passes(p, m, now)) {
                 throw Err.err("vote", "not passed");
             }
             if (p.passedAt == 0L) {

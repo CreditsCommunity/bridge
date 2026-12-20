@@ -116,10 +116,10 @@ final class GovTest {
         Check.eq(3, CsUsdcGov.Gov.count(g.props.get(minW).yes, m6) + 3);
         Check.eq(0, CsUsdcGov.Gov.count(g.props.get(minW).yes, m6));
         yes(g, minW, 0, 3, T0, m7);
-        Check.isTrue(!g.passes(g.props.get(minW), m7));                      // 3 of 7
-        Check.isTrue(!g.passes(g.props.get(minW), m6));                      // 3 of 6, two thirds 4
+        Check.isTrue(!g.passes(g.props.get(minW), m7, T0));                      // 3 of 7
+        Check.isTrue(!g.passes(g.props.get(minW), m6, T0));                      // 3 of 6, two thirds 4
         CsUsdcGov.Members m4 = members(4);                                  // 3 of 4: two thirds is 3
-        Check.isTrue(g.passes(g.props.get(minW), m4));
+        Check.isTrue(g.passes(g.props.get(minW), m4, T0));
         // a vote by a node that left is dropped at the next vote: lists hold members only
         long id = g.propose("param", "swapFee", "0.001", node(3), T0);
         yes(g, id, 4, 7, T0, m7);

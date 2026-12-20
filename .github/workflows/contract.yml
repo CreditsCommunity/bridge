@@ -256,7 +256,7 @@ jobs:
   harness:
     name: Harness (${{ matrix.group }}; official 1518 and community, traces compared)
     runs-on: ubuntu-24.04
-    # the `multi-*` shards (the ten contracts with the relay simulator, plan Task 34) run four times about 17 minutes each
+    # the `multi-*` shards (the ten contracts with the relay simulator, plans Tasks 34 and 35b) run four times, each shard at most about 15 minutes
     timeout-minutes: ${{ startsWith(matrix.group, 'multi') && 100 || 60 }}
     strategy:
       fail-fast: false
@@ -267,8 +267,16 @@ jobs:
           - {group: multi-slashing, path: contracts/credits/tests/harness/multi/test_slashing.py}
           - {group: multi-governance, path: 'contracts/credits/tests/harness/multi/test_governance.py contracts/credits/tests/harness/multi/test_life.py contracts/credits/tests/harness/multi/test_genesis.py'}
           - {group: multi-admission, path: 'contracts/credits/tests/harness/multi/test_admission.py contracts/credits/tests/harness/multi/test_epoch.py'}
-          - {group: multi-faults, path: contracts/credits/tests/harness/multi/test_faults.py}
-          - {group: multi-attacks, path: contracts/credits/tests/harness/multi/test_attacks.py}
+          - {group: multi-faults, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "t_minus_1 or withhold_mint_order or withhold_each or reorder or skipped or band_day or before_bind"'}
+          - {group: multi-faults-windows, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "vault_view or copy_lag or never_delivered or below_window or bond_clear_withheld or false_claim_evicted or burst_above"'}
+          - {group: multi-faults-volume, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "512_burns"'}
+          - {group: multi-faults-credits, path: 'contracts/credits/tests/harness/multi/test_faults.py -k "512_to_exchange or 1000_to"'}
+          - {group: multi-attacks, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "decision_with_future or stale_first or prover_payout or junk_reimburse or false_burn or false_credit or t_false_debits"'}
+          - {group: multi-attacks-keys, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "slashed_without or stranger_genesis or hijacked or unbonded_member or key_lives or rotation_in_registry or unbound_key or self_proof"'}
+          - {group: multi-attacks-windows, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "undeliverable or void_shortfall or small_burn or earlier_exit or majority_band_day or mint_conflict"'}
+          - {group: multi-attacks-n14, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "vote_outcome or n14"'}
+          - {group: multi-attacks-coalition, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "coalition"'}
+          - {group: multi-attacks-reserve, path: 'contracts/credits/tests/harness/multi/test_attacks.py -k "fabricated"'}
     env:
       PIP_BREAK_SYSTEM_PACKAGES: '1'
     steps:

@@ -153,6 +153,8 @@ class Faults:
     replay: bool = False
     colluders: list = dataclasses.field(default_factory=list)
     collude_types: tuple = ("FalseClaim",)
+    withhold_to: set = dataclasses.field(default_factory=set)     # (type, target) or (type, target, key): never submitted there
+    relay_binds: bool = True          # spec H1: the missing Bind of a rotated key is relayed to Bonds before the SignerSet that names it
 
 
 class RelaySim:
@@ -172,6 +174,12 @@ class RelaySim:
         self.withhold, self.reorder, self.duplicate = set(f.withhold), f.reorder, f.duplicate
         self.delay_s, self.replay = dict(f.delay_s), f.replay
         self.colluders, self.collude_types = list(f.colluders), tuple(f.collude_types)
+        self.withhold_to = set(f.withhold_to)
+        self.relay_binds = f.relay_binds
+        self.replay_log = []              # (kind, ids) rebuilt from the call history
+        self.texts = {}                   # (kind, id) -> the record text at first sight (the relayer's archive)
+        from relay.replay import Replay
+        self.history = Replay(bridge)
         self.first_seen = {}
         self.sent_certs = []              # (target, cert) of every applied certificate, for `replay`
         self.extra = []                   # injected facts (inject)
@@ -203,26 +211,32 @@ class RelaySim:
         t = self.t.read(contract, "getSignerSet", cm.L(-1))
         return [m.split(":")[0].lower() for m in t.split("|")[2].split(",")]
 
-    def sigs_for(self, digest: bytes, contract, type_="") -> str:
+    def sigs_for(self, digest: bytes, contract, type_="", count=None, only=None) -> str:
         """The signatures of the first `quorum` non-silent members of the target's copy (every member's when none is
         silent and the quorum is not given): a relayer submits as soon as it has the signatures the threshold needs."""
         members = self.members_of(contract)
-        q = quorum(type_, len(members))
+        q = quorum(type_, len(members)) if count is None else count
         idx, last = [], []
         for a in members:
             r = self.node_of.get(a)
+            if only is not None and (r is None or self.relayers.index(r) not in only):
+                continue
             if a in self.index and r is not None and self.relayers.index(r) not in self.silent \
-                    and not (type_ in self.collude_types and self.relayers.index(r) in self.colluders):
+                    and not (only is None and type_ in self.collude_types and self.relayers.index(r) in self.colluders):
                 (last if r.b58 in self.slashed else idx).append(self.index[a])     # Bonds ignores a slashed key's signature
         return self.signer.sign(digest, (idx + last)[:q])
 
-    def cert(self, fact: Fact, contract) -> certs.Cert:
+    def cert(self, fact: Fact, contract, count=None, only=None) -> certs.Cert:
+        """The certificate of fact for contract, signed by the quorum of the target's copy (`count` signatures when given, only
+        by the relayer indexes `only` when given: a scenario that shows a threshold)."""
         if fact.type == "SignerSet":
             c0 = certs.Cert("SignerSet", certs.fields_text("SignerSet", list(fact.values)), fact.payload, "")
-            return certs.Cert("SignerSet", c0.fields, c0.payload, self.sigs_for(self.signer.digest_of(c0), contract, "SignerSet"))
+            return certs.Cert("SignerSet", c0.fields, c0.payload,
+                              self.sigs_for(self.signer.digest_of(c0), contract, "SignerSet", count, only))
         full = self.signer.values(fact.type, list(fact.values), fact.payload)
         digest = certs.digest(fact.type, full, self.signer.domain(fact.type))
-        return certs.Cert(fact.type, certs.fields_text(fact.type, full[1:]), fact.payload, self.sigs_for(digest, contract, fact.type))
+        return certs.Cert(fact.type, certs.fields_text(fact.type, full[1:]), fact.payload,
+                          self.sigs_for(digest, contract, fact.type, count, only))
 
     # ---- reading the sources: the facts --------------------------------------------------------------------------
     def read(self, contract, getter, *args):
@@ -272,57 +286,76 @@ class RelaySim:
             facts.append(Fact("SignerSet", [n, freeze], certs.members_text(ms), COPIES, ORDER_SET, (n,)))
         return facts
 
+    def rebuild(self, kind, ids):
+        """The records of `ids` rebuilt from the call history (relay.replay): what a relayer does for a record its source evicted
+        before it was archived."""
+        got = self.history.rebuild(kind, sorted(ids))
+        if ids:
+            self.replay_log.append((kind, sorted(ids)))
+        return got
+
     def _f_burns(self):
-        out = []
         nxt = int(self.read("Token", "getNextWithdrawalId"))
         for i in range(self.cursor.get("burn", 0), nxt, 100):
             t = self.read("Token", "getBurnsFrom", cm.L(i), cm.I(100))
             for line in t.splitlines() if t else []:
-                v = line.split("|")[:7]
-                self.known[("Burn", v[0])] = Fact("Burn", certs.parse_fields("Burn", "|".join(v)), "", ("Custody",),
-                                                  ORDER_STRICT, (int(v[0]),))
+                self._see_burn(line)
         self.cursor["burn"] = max(self.cursor.get("burn", 0), nxt)
+        gap = [i for i in range(nxt) if ("Burn", str(i)) not in self.known]
+        for i, line in self.rebuild("Burn", gap).items():             # evicted before the first sight: the replay
+            self._see_burn(line)
         return [f for (t, _), f in self.known.items() if t == "Burn"]
+
+    def _see_burn(self, line):
+        v = line.split("|")[:7]
+        self.b.burn_units[int(v[0])] = int(v[4])
+        self.texts.setdefault(("Burn", int(v[0])), v)
+        self.known[("Burn", v[0])] = Fact("Burn", certs.parse_fields("Burn", "|".join(v)), "", ("Custody",), ORDER_STRICT,
+                                          (int(v[0]),))
 
     def _f_credits(self):
         """ExchangeCredit records from Token (every kept one, from id 0; a record still open is read again next time)."""
-        i = 0
-        while True:
+        nxt = self.b["Token"].channels()["credits:source"][0]
+        for i in range(0, nxt, 100):                  # a page holds only the kept ids of its 100: evicted ones leave it short
             t = self.read("Token", "getCreditsFrom", cm.L(i), cm.I(100))
-            lines = t.splitlines() if t else []
-            for line in lines:
-                v = line.split("|")[:5]
-                self.known[("ExchangeCredit", v[0])] = Fact("ExchangeCredit", certs.parse_fields("ExchangeCredit", "|".join(v)),
-                                                            "", ("Exchange",), ORDER_REST, (int(v[0]),))
-            if len(lines) < 100:
-                break
-            i = int(lines[-1].split("|")[0]) + 1
+            for line in t.splitlines() if t else []:
+                self._see_credit(line)
+        gap = [i for i in range(nxt) if ("ExchangeCredit", str(i)) not in self.known]
+        for i, line in self.rebuild("ExchangeCredit", gap).items():
+            self._see_credit(line)
         return [f for (t, _), f in self.known.items() if t == "ExchangeCredit"]
+
+    def _see_credit(self, line):
+        v = line.split("|")[:5]
+        self.texts.setdefault(("ExchangeCredit", int(v[0])), v)
+        self.known[("ExchangeCredit", v[0])] = Fact("ExchangeCredit", certs.parse_fields("ExchangeCredit", "|".join(v)),
+                                                    "", ("Exchange",), ORDER_REST, (int(v[0]),))
 
     def _f_orders(self):
         mint = "Mint"
-        i = 0
-        while True:
+        nxt = self.b[mint].channels()["mintOrders:source"][0]
+        for i in range(0, nxt, 100):
             t = self.read(mint, "getOrdersFrom", cm.L(i), cm.I(100))
-            lines = t.splitlines() if t else []
-            for line in lines:
+            for line in t.splitlines() if t else []:
                 self.known[("MintOrder", line.split("|")[0])] = Fact(
                     "MintOrder", certs.parse_fields("MintOrder", line), "", ("Token",), ORDER_REST, (int(line.split("|")[0]),))
-            if len(lines) < 100:
-                break
-            i = int(lines[-1].split("|")[0]) + 1
         return [f for (t, _), f in self.known.items() if t == "MintOrder"]
 
     def _f_false_claims(self):
-        i = 0
-        while True:
+        nxt = self.b["Custody"].channels()["falseClaims:source"][0]
+        for i in range(nxt):
+            if ("FalseClaim", str(i)) in self.known:
+                continue
             t = self.read("Custody", "getFalseClaim", cm.L(i))
             if not t:
-                break
-            self.known[("FalseClaim", str(i))] = Fact("FalseClaim", certs.parse_fields("FalseClaim", t), "", ("Bonds",),
-                                                      ORDER_REST, (i,))
-            i += 1
+                t = self.rebuild("FalseClaim", [i])[i]               # evicted before the first sight
+            self._see_false_claim(i, t)
         return [f for (t, _), f in self.known.items() if t == "FalseClaim"]
+
+    def _see_false_claim(self, i, t):
+        self.texts.setdefault(("FalseClaim", i), t.split("|"))
+        self.known[("FalseClaim", str(i))] = Fact("FalseClaim", certs.parse_fields("FalseClaim", t), "", ("Bonds",),
+                                                  ORDER_REST, (i,))
 
     def _f_slashes(self):
         i = 0
@@ -341,12 +374,19 @@ class RelaySim:
         """ExchangeDebits: the debits of one credit, contiguous, as one range (at most 64), `fromId` the key."""
         nxt = int(self.read("Exchange", "getNextDebitId"))
         start = self.cursor.get("debit", 0)
-        rows = []
+        rows = {}
         for i in range(start, nxt, 100):
             t = self.read("Exchange", "getDebitsFrom", cm.L(i), cm.I(100))
             for line in t.splitlines() if t else []:
                 d, cid, kind, wallet, amt, _ = line.split("|")
-                rows.append((int(d), int(cid), int(kind), wallet, amt))
+                rows[int(d)] = (int(d), int(cid), int(kind), wallet, amt)
+                self.texts.setdefault(("Debit", int(d)), [d, cid, kind, wallet, amt])
+        gap = [i for i in range(start, nxt) if i not in rows]
+        for i, line in self.rebuild("Debit", gap).items():            # evicted before the first sight: the replay
+            d, cid, kind, wallet, amt, _ = line.split("|")
+            rows[i] = (int(d), int(cid), int(kind), wallet, amt)
+            self.texts.setdefault(("Debit", i), [d, cid, kind, wallet, amt])
+        rows = [rows[i] for i in sorted(rows)]
         ranges, cur = [], []
         for r in rows:
             if cur and (r[1] != cur[-1][1] or len(cur) >= 64 or r[0] != cur[-1][0] + 1):
@@ -564,6 +604,8 @@ class RelaySim:
             if f.type in self.withhold:
                 continue
             for target in f.targets:
+                if (f.type, target) in self.withhold_to or (f.type, target, f.key) in self.withhold_to:
+                    continue
                 todo.append((f.order, f.sort, f.type, target, f))
         todo.sort(key=lambda x: (x[0], x[2], x[1], x[3]))
         if self.reorder:
@@ -590,11 +632,13 @@ class RelaySim:
                     continue
             if self._failed.get(ident, -1) >= self._applied:
                 continue                    # refused, and nothing has been applied since: not the same answer again
+            if typ == "SignerSet" and target == "Bonds" and self.relay_binds:
+                self._relay_binds(f.values[0])
             cert = self.cert(f, target)
             ans = self.t.relay(target, cert)
             if ans.startswith("error: done"):
                 self._stale.add(ident)         # a replay the target will never take (a Decision older than 14 days, a closed epoch)
-            if ans.startswith("error"):
+            if ans.startswith(("error", "limit")):             # `limit: shortfall n` is an answer, not a throw: the range is refused
                 self._failed[ident] = self._applied
             else:
                 self._applied += 1
@@ -603,11 +647,35 @@ class RelaySim:
                 again = self.t.relay(target, cert)
                 sent.append(f"{typ} {f.key} -> {target}: duplicate {again}")
             sent.append(f"{typ} {f.key} -> {target}: {ans}")
-            if typ == "SignerSet" and ans == "applied" and target == COPIES[0] and self.vault is not None:
+            if typ == "SignerSet" and ans == "applied" and self.vault is not None:
                 self.vault.update_signers(f.values[0])
             if typ == "SignerSet":
                 break                       # the copies' members changed: re-read before the next certificate
         return sent
+
+    def _relay_binds(self, nonce):
+        """H1 (spec §7.10): a SignerSet is submitted to Bonds only after the Bind of every member key it names is there: the
+        missing ones are read from Registry's getBind and recorded with Bonds' bindUpdate (anyone may)."""
+        members, _ = self.archive.sets[nonce]
+        for signer, node, _evm in members:
+            if self.read("Bonds", "getKey", cm.S(signer)):
+                continue
+            for rid in range(64):
+                t = self.read("Registry", "getRelayer", cm.L(rid))
+                if not t:
+                    break
+                if json.loads(t)["nodeWallet"] != node:
+                    continue
+                for k in range(json.loads(t).get("keys", 16)):
+                    b = self.read("Registry", "getBind", cm.L(rid), cm.I(k))
+                    if not b:
+                        break
+                    b = json.loads(b)
+                    if b["evmSigner"].lower() == signer.lower():
+                        ans = self.t.call("Bonds", self.t.submitter, "bindUpdate", cm.S(b["nodeWallet"]), cm.S(b["evmSigner"]),
+                                          cm.S(b["csReturn"]), cm.L(b["nonce"]), cm.S(b["walletSig"]), cm.S(b["signerSig"]))
+                        self.log.append(f"Bind {b['evmSigner']} -> Bonds: {ans}")
+                        break
 
     @staticmethod
     def mint_args(f, cert):
@@ -615,15 +683,16 @@ class RelaySim:
         dec = lambda u: f"{Decimal(u) / U:.6f}"
         return (cm.L(did), cm.S(cm.b58(to)), cm.D(dec(amount)), cm.D(dec(price)), cm.S("0x" + tx.hex()), cm.S(cert.sigs))
 
-    def pump(self, max_rounds=20) -> list:
+    def pump(self, max_rounds=60) -> list:
         """Rounds of read, sign and submit until a round submits nothing (or max_rounds); the submissions as text."""
         log = []
         self._failed = {}
         for _ in range(max_rounds):
             sent = self._round()
             log += sent
-            if not [x for x in sent if ": error" not in x]:
+            if not [x for x in sent if ": error" not in x and ": limit" not in x]:
                 break
+        self.history.mark_all()
         if self.replay:
             for target, typ, key, cert in self.sent_certs:
                 log.append(f"{typ} {key} -> {target}: replay {self.t.relay(target, cert)}")

@@ -63,16 +63,18 @@ def class_name(name):
 
 
 class Bridge10:
-    def __init__(self, deploy, clock, n=5, nkeys=6, label="m"):
+    def __init__(self, deploy, clock, n=5, nkeys=6, label="m", patches=None):
         self.deploy = deploy
         self.clock = clock
         self.n = n
+        self.patches = dict(patches or {})        # contract name -> (old, new): a test window shrunk (contract.load_classes)
         self.relayers = [Relayer(f"{label}{i}", nkeys=nkeys) for i in range(n)]
         self.contracts = {}
         self.reg_env = None
         self.founders = list(self.relayers)
         self.submitter = cm.key("m-submitter")
         self.archive = Archive()
+        self.burn_units = {}                       # burn id -> net units, what the relayers saw (Custody compacts its old records)
         self.watched = list(self.relayers)         # the relayers whose statuses and flags the archive follows
 
     # ---- deploys ------------------------------------------------------------------------------------------
@@ -90,7 +92,8 @@ class Bridge10:
         return certs.b58decode(self.contracts["Registry"].address)
 
     def deploy_first_wave(self):
-        self.reg_env = renv.Env(self.deploy, self.clock)
+        patch = self.patches.get("Registry")      # a test of 14 or 15 founders lifts the cap of 8 open applications
+        self.reg_env = renv.Env(self.deploy, self.clock, c=self.deploy("CsUsdcRegistry", patch=patch) if patch else None)
         self.contracts["Registry"] = self.reg_env.c
         self.contracts["Bonds"] = self.deploy(class_name("Bonds"), {"REGISTRY_KEY": cm.b58(self.reg_key)})
         self._hook("Registry", self._observe_registry)
@@ -99,7 +102,8 @@ class Bridge10:
     def deploy_second_wave(self, set0_hash):
         consts = {"REGISTRY_KEY": cm.b58(self.reg_key), "SET0_HASH": set0_hash}
         for name in WAVE2:
-            self.contracts[name] = self.deploy(class_name(name), consts)
+            patch = self.patches.get(name)
+            self.contracts[name] = self.deploy(class_name(name), consts, patch) if patch else self.deploy(class_name(name), consts)
         for name, _, _ in FLAG_SOURCES:
             self._hook(name, lambda n=name: self._observe_flags(n))
         self._hook("Gov", self._observe_gov)

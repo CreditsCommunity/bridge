@@ -105,22 +105,12 @@ def holders(bridge, vault) -> set:
     the wallets the scenario registered in bridge.wallets."""
     w = set(cm.b58(d["to"]) for d in (vault.deposits.values() if vault else []))
     w |= {f for _, f, _ in burns(bridge)}
-    i = 0
-    while True:
+    for i in range(0, bridge["Token"].channels()["credits:source"][0], 100):       # a page lists only the kept ids of its 100
         t = bridge["Token"].get("getCreditsFrom", cm.L(i), cm.I(100))
-        lines = t.splitlines() if t else []
-        w |= {cm.b58(bytes.fromhex(l.split("|")[2][2:])) for l in lines}
-        if len(lines) < 100:
-            break
-        i += 100
-    i = 0
-    while True:
+        w |= {cm.b58(bytes.fromhex(l.split("|")[2][2:])) for l in (t.splitlines() if t else [])}
+    for i in range(0, int(bridge["Exchange"].get("getNextDebitId")), 100):
         t = bridge["Exchange"].get("getDebitsFrom", cm.L(i), cm.I(100))
-        lines = t.splitlines() if t else []
-        w |= {l.split("|")[3] for l in lines}
-        if len(lines) < 100:
-            break
-        i += 100
+        w |= {l.split("|")[3] for l in (t.splitlines() if t else [])}
     w |= set(getattr(bridge, "wallets", ()))
     return w
 
@@ -138,9 +128,11 @@ def custody_unclaimed(bridge, vault) -> int:
     total = 0
     n = int(bridge["Custody"].get("getNextWithdrawalId"))
     for i in range(n):
+        if i in vault.claims:
+            continue
         t = bridge["Custody"].get("getWithdrawal", cm.L(i))
-        if t and i not in vault.claims:
-            total += dec(t.split("|")[6])
+        # Custody compacts its old records into bucket roots: the amount is the one its Burn certificate carried
+        total += dec(t.split("|")[6]) if t else bridge.burn_units.get(i, 0)
     return total
 
 

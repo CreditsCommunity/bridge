@@ -80,3 +80,26 @@ class World:
             self.advance(hours=self.VOTING // 3_600_000)
         assert gov.ok(self.b.submitter, "execute", cm.L(pid)) == "executed"
         return pid
+
+    # ---- scenario helpers (plan Task 35b) --------------------------------------------------------------------------------
+    def rid_of(self, r):
+        """Registry's relayer id of r."""
+        import json
+        for i in range(64):
+            t = self["Registry"].get("getRelayer", cm.L(i))
+            if t and json.loads(t)["nodeWallet"] == r.b58:
+                return i
+        raise AssertionError(f"{r.b58} is not in Registry")
+
+    def leave(self, r):
+        """r leaves: Registry's `leave` and Bonds' `leaveBond`, one Leave signature (spec §5.6.3 item 4)."""
+        import json
+        nonce = json.loads(self["Registry"].get("getRelayer", cm.L(self.rid_of(r))))["bindNonce"]
+        sig = self.b.reg_env.leave_sig(r, nonce)
+        self["Registry"].ok(r.node, "leave", cm.S(sig))
+        self["Bonds"].ok(self.b.submitter, "leaveBond", cm.S(r.b58), cm.L(nonce), cm.S(sig))
+
+    def bond(self, r):
+        """Bonds' record of r as a dict (empty when none)."""
+        t = self["Bonds"].get("getBond", cm.S(r.b58))
+        return dict(zip(self.sim.BOND_FIELDS, t.split("|"))) if t else {}

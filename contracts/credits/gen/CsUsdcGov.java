@@ -154,7 +154,11 @@ public class CsUsdcGov extends SmartContract {
         if (c.type != Cert.C_SIGNER_SET) {
             throw Err.err("state", "type");
         }
+        int before = core.copy.members().signers.length;
         String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c, payload, sigs, now);
+        if (core.copy.members().signers.length < before) {
+            gov.copyShrank(before, now);
+        }
         ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
         return r;
     }
@@ -1723,8 +1727,10 @@ public class CsUsdcGov extends SmartContract {
         static final long AUTO_MS = 30L * DAY_MS;
         static final long POOL_RETURNED_MS = 30L * DAY_MS;
         static final long POOL_MS = 90L * DAY_MS;
-        /** A slashed node keeps counting in the N of a two-thirds vote this long (30 d appeal + 60 d to the uphold). */
-        static final long SLASH_N_MS = 90L * DAY_MS;
+        /** The N of a two-thirds vote is the largest copy of this long (30 d appeal + 60 d to the uphold). */
+        static final long PEAK_MS = 90L * DAY_MS;
+        /** Set updates that shrank the copy within the window (the oldest two merge when more). */
+        static final int MAX_DROPS = 16;
         /**
          * Bonds keeps only the newest pending decision of a subject, and a reimburse's subject is its key (`pool` or a wallet): a second
          * one for the key is not proposed, and not executed, within the whole window of the first (14 d + 1 h to arrive, 7 d pending),
@@ -1800,6 +1806,9 @@ public class CsUsdcGov extends SmartContract {
          */
         /** The key of a reimburse -> when it executed, kept REIMB_MS (at most MAX_REIMB with the open ones). */
         final java.util.TreeMap<String, Long> reimbAt = new java.util.TreeMap<>();
+        final long[] dropAt = new long[MAX_DROPS];
+        final int[] dropN = new int[MAX_DROPS];
+        int drops;
         final java.util.TreeSet<Long> slashEvicted = new java.util.TreeSet<>();
         long slashFloor;
         long nextId;
@@ -1883,27 +1892,44 @@ public class CsUsdcGov extends SmartContract {
         }
 
         /**
-         * The yes votes of the members of now pass: more than half, or ceil(2N/3) for a two-thirds kind, whose N also counts the nodes
-         * slashed in the last 90 days (appeal window and the 60 days to the uphold) that are no longer members: a slash removes its
-         * victim from the copy, and a colluding majority must not shrink N by slashing the honest (spec §3.3 item 38). They cannot vote.
+         * The yes votes of the members of now pass: more than half, or ceil(2N/3) for a two-thirds kind, whose N is the largest set
+         * of the copy over the last 90 days (a slash removes its victim from the copy, and a colluding majority must not shrink N by
+         * slashing the honest, spec §3.3 item 38; a legitimate exit raises the bar for the same 90 days). The set count before each
+         * drop is kept in `dropN` with the time of the drop.
          */
         boolean passes(Prop p, Members m, long now) {
             int n = m.signers.length;
             if (p.two) {
-                for (Slash s : slashes.values()) {
-                    boolean dup = false;
-                    for (Slash r : slashes.values()) {
-                        dup |= r.id < s.id && Arrays.equals(r.node, s.node) && recent(r, now);
-                    }
-                    n += recent(s, now) && !dup && m.indexOfNode(s.node) < 0 ? 1 : 0;
+                for (int i = 0; i < drops; i++) {
+                    n = Math.max(n, Long.compareUnsigned(now, dropAt[i] + PEAK_MS) < 0 ? dropN[i] : 0);
                 }
             }
             return count(p.yes, m) >= (p.two ? Cert.twoThirds(n) : Cert.majority(n));
         }
 
-        /** A slash from the last 90 days: it still counts in N. */
-        private static boolean recent(Slash s, long now) {
-            return Long.compareUnsigned(now, s.slashedAt + SLASH_N_MS) < 0;
+        /**
+         * The copy shrank from `before` members at now (a SignerSet applied): entries older than 90 days go; when all MAX_DROPS are
+         * used the two oldest merge into one with the later time and the larger count, so N is never under-counted.
+         */
+        void copyShrank(int before, long now) {
+            int k = 0;
+            for (int i = 0; i < drops; i++) {
+                if (Long.compareUnsigned(now, dropAt[i] + PEAK_MS) < 0) {
+                    dropAt[k] = dropAt[i];
+                    dropN[k++] = dropN[i];
+                }
+            }
+            drops = k;
+            if (drops == MAX_DROPS) {
+                dropN[1] = Math.max(dropN[0], dropN[1]);
+                for (int i = 1; i < drops; i++) {
+                    dropAt[i - 1] = dropAt[i];
+                    dropN[i - 1] = dropN[i];
+                }
+                drops--;
+            }
+            dropAt[drops] = now;
+            dropN[drops++] = before;
         }
 
         // ---- rules of a proposal -----------------------------------------------------------------
@@ -2021,7 +2047,7 @@ public class CsUsdcGov extends SmartContract {
             if (slashes.size() >= MAX_SLASHES) {
                 Slash old = null;
                 for (Slash s : slashes.values()) {
-                    if (pooled(s, now) && !recent(s, now) && (old == null || s.arrivedAt < old.arrivedAt)) {
+                    if (pooled(s, now) && (old == null || s.arrivedAt < old.arrivedAt)) {
                         old = s;
                     }
                 }

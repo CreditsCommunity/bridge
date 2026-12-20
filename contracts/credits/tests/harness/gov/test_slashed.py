@@ -59,7 +59,7 @@ def test_auto_prover_proposal_30_days_after_arrival(deploy, clock):
     g.propose(2, "param", "swapFee", "0.002")
     assert len([p for p in proposals(g) if p["kind"] == "reserve"]) == 1                   # once
     pid = auto[0]["id"]
-    g.vote_n(pid, 6)  # a recent victim still counts in N: 8, two thirds 6
+    g.vote_n(pid, 5)
     clock.advance(ms=VOTING)
     assert g.execute(pid) == "executed"
     d = g.decision(pid)

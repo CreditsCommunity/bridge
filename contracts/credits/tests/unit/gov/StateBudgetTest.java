@@ -85,6 +85,11 @@ final class StateBudgetTest {
             x.gov.slashEvicted.add(MAX - 1000 - i);
         }
         x.gov.slashFloor = MAX;
+        for (int i = 0; i < CsUsdcGov.Gov.MAX_DROPS; i++) {
+            x.gov.dropAt[i] = MAX - i;
+            x.gov.dropN[i] = Integer.MAX_VALUE;
+        }
+        x.gov.drops = CsUsdcGov.Gov.MAX_DROPS;
         for (int i = 0; i < CsUsdcGov.Gov.MAX_REIMB; i++) {
             x.gov.reimbAt.put("k".repeat(CsUsdcGov.GovParams.MAX_KEY) + i, MAX - i);
         }
@@ -126,6 +131,8 @@ final class StateBudgetTest {
         Check.eq(64, x.gov.slashes.size());
         Check.eq(256, CsUsdcGov.Gov.MAX_TOMBSTONES);
         Check.eq(256, x.gov.slashEvicted.size());
+        Check.eq(16, CsUsdcGov.Gov.MAX_DROPS);
+        Check.eq(16, x.gov.dropAt.length);
         Check.eq(64, CsUsdcGov.Gov.MAX_REIMB);
         Check.eq(64, x.gov.reimbAt.size());
         Check.eq(10, x.ends.length);

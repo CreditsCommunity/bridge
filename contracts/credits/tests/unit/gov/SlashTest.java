@@ -99,8 +99,8 @@ final class SlashTest {
         long now = T0 + 14 * DAY;
         long p = g.propose("reserve", "1:p", "prover", GovTest.node(0), T0);
         long r = g.propose("reserve", "1:r", "return", GovTest.node(1), T0);
-        GovTest.yes(g, p, 0, 6, T0, m);
-        GovTest.yes(g, r, 0, 6, T0, m);
+        GovTest.yes(g, p, 0, 5, T0, m);
+        GovTest.yes(g, r, 0, 5, T0, m);
         Check.eq("executed", GovTest.exec(g, p, now, m, e));
         Check.isTrue(g.slashes.get(1L).proverPaid && !g.slashes.get(1L).returned);
         Check.eq("executed", GovTest.exec(g, r, now, m, e));    // two subjects: both at once
@@ -226,7 +226,7 @@ final class SlashTest {
         CsUsdcGov.Chan[] e = GovTest.ends();
         slash(g, 1, 3, 10_000_000L, T0);
         long r = g.propose("reserve", "1:r", "return", GovTest.node(0), T0);
-        GovTest.yes(g, r, 0, 6, T0, m);
+        GovTest.yes(g, r, 0, 5, T0, m);
         Check.eq("executed", GovTest.exec(g, r, T0 + 14 * DAY, m, e));
         Check.isTrue(g.slashes.get(1L).returned && !g.slashes.get(1L).proverPaid);
         Check.isTrue(!g.pooled(g.slashes.get(1L), T0 + 30 * DAY));              // not "all of it"
@@ -243,10 +243,10 @@ final class SlashTest {
         slash(g, 2, 3, 10_000_000L, T0 + 20 * DAY);                              // the same node, a newer slash
         Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));      // S1's own prover, not S2's yet
         Check.eq("1:p", g.props.get(0L).key);
-        GovTest.yes(g, 0L, 0, 6, T0 + 30 * DAY, m);                              // passed: still open at day 50
+        GovTest.yes(g, 0L, 0, 5, T0 + 30 * DAY, m);                              // passed: still open at day 50
         Check.eq(1, g.lazy(T0 + 50 * DAY, new CsUsdcGov().core.budget()));
         Check.eq("2:p", g.props.get(1L).key);
-        GovTest.yes(g, 1L, 0, 6, T0 + 50 * DAY, m);
+        GovTest.yes(g, 1L, 0, 5, T0 + 50 * DAY, m);
         Check.eq("executed", GovTest.exec(g, 1L, T0 + 64 * DAY, m, e));
         Check.isTrue(g.slashes.get(2L).proverPaid && !g.slashes.get(1L).proverPaid);
         // each slash is pooled on its own date: S1 at 90 d, S2 later; the older one is refused, the newer is not
@@ -263,8 +263,8 @@ final class SlashTest {
         CsUsdcGov.Chan[] e = GovTest.ends();
         long r = g.propose("reserve", "3:r", "return", GovTest.node(0), T0);
         long p = g.propose("reserve", "3:p", "prover", GovTest.node(1), T0);
-        GovTest.yes(g, r, 0, 6, T0, m);
-        GovTest.yes(g, p, 0, 6, T0, m);
+        GovTest.yes(g, r, 0, 5, T0, m);
+        GovTest.yes(g, p, 0, 5, T0, m);
         long t = T0 + 14 * DAY;
         Check.eq("executed", GovTest.exec(g, r, t, m, e));
         Check.eq("executed", GovTest.exec(g, p, t, m, e));
@@ -279,7 +279,7 @@ final class SlashTest {
         slash(g, 1, 3, 10_000_000L, T0);
         Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));
         long a = g.props.get(0L).id;
-        GovTest.yes(g, a, 0, 6, T0 + 30 * DAY, m);                                   // passed, never executed
+        GovTest.yes(g, a, 0, 5, T0 + 30 * DAY, m);                                   // passed, never executed
         long end = T0 + 30 * DAY + CsUsdcGov.Gov.VOTING_MS + CsUsdcGov.Gov.EXEC_MS;
         Check.eq(0, g.lazy(end, new CsUsdcGov().core.budget()));                    // the window is still open
         Check.eq(1, g.lazy(end + 1, new CsUsdcGov().core.budget()));                // expired: made again
@@ -313,7 +313,7 @@ final class SlashTest {
         Check.eq(1, g.lazy(T0 + 30 * DAY, new CsUsdcGov().core.budget()));     // made, but Bonds refuses a prover under appeal
         g.slashes.get(1L).proverPaid = true;                                    // Gov marked it executed
         long up = g.propose("reserve", "1", "uphold", GovTest.node(0), T0 + 79 * DAY);
-        GovTest.yes(g, up, 0, 6, T0 + 79 * DAY, m);
+        GovTest.yes(g, up, 0, 5, T0 + 79 * DAY, m);
         Check.eq("executed", GovTest.exec(g, up, T0 + 80 * DAY - 1, m, e));
         Check.eq(T0 + 80 * DAY - 1, g.slashes.get(1L).appealSeen);
         Check.isTrue(!g.slashes.get(1L).proverPaid && !g.slashes.get(1L).returned);
@@ -342,7 +342,7 @@ final class SlashTest {
         Check.throwsPrefix("address", () -> g.propose("reserve", "5", h, GovTest.node(0), T0));      // a slashId is no reimburse key
     }
 
-    // ---- fix round 4: the N of a two-thirds vote counts nodes slashed in the last 90 days ----------------------------------
+    // ---- fix round 4: the N of a two-thirds vote is the largest copy of the last 90 days ----------------------------------
 
     static CsUsdcGov.Gov.Prop twoThirdsWithYes(CsUsdcGov.Gov g, CsUsdcGov.Members m, int yes) {
         long id = g.propose("bond", "", "100000.000000", GovTest.node(0), T0);
@@ -350,68 +350,59 @@ final class SlashTest {
         return g.props.get(id);
     }
 
-    static void victim(CsUsdcGov.Gov g, long id, int i, long at) {
-        g.slashed(id, GovTest.node(i), String.format("0x%040x", i + 1), at, wallet(90), 10_000_000L, at);
-    }
-
-    static void testSlashedNodeStillCountsInTheTwoThirdsNFor90Days() {
+    static void testTwoThirdsNIsTheLargestCopyOfTheLast90Days() {
         CsUsdcGov.Gov g = GovTest.fresh();
-        CsUsdcGov.Members m6 = GovTest.members(6);                      // node 6 was slashed and left the copy of 7
-        long at = T0;
-        victim(g, 1, 6, at);
+        CsUsdcGov.Members m6 = GovTest.members(6);
+        g.copyShrank(7, T0);                                              // 7 -> 6: a slash (or an exit) at T0
         CsUsdcGov.Gov.Prop p4 = twoThirdsWithYes(g, m6, 4);
-        Check.isTrue(!g.passes(p4, m6, at + 1));                          // N = 7: two thirds is 5
-        Check.isTrue(!g.passes(p4, m6, at + 90 * DAY - 1));
-        Check.isTrue(g.passes(p4, m6, at + 90 * DAY));                    // N = 6: 4
+        Check.isTrue(!g.passes(p4, m6, T0 + 1));                          // N = 7: two thirds is 5
+        Check.isTrue(!g.passes(p4, m6, T0 + 90 * DAY - 1));
+        Check.isTrue(g.passes(p4, m6, T0 + 90 * DAY));                    // N = 6: 4
         // a majority kind is unchanged
         long maj = g.propose("param", "bridgeFee", "0.1", GovTest.node(1), T0);
         GovTest.yes(g, maj, 0, 4, T0, m6);
-        Check.isTrue(g.passes(g.props.get(maj), m6, at + 1));
-        // the victim cannot vote: five yes of the six members pass at once
+        Check.isTrue(g.passes(g.props.get(maj), m6, T0 + 1));
         CsUsdcGov.Gov h = GovTest.fresh();
-        victim(h, 1, 6, at);
-        Check.isTrue(h.passes(twoThirdsWithYes(h, m6, 5), m6, at + 1));
+        h.copyShrank(7, T0);
+        Check.isTrue(h.passes(twoThirdsWithYes(h, m6, 5), m6, T0 + 1));
     }
 
-    static void testTwoVictimsSlashedTogetherKeepNAtSeven() {
+    static void testSeveralVictimsSlashedTogetherKeepNAtSeven() {
         CsUsdcGov.Gov g = GovTest.fresh();
-        CsUsdcGov.Members m5 = GovTest.members(5);                      // nodes 5 and 6 slashed together
-        victim(g, 1, 5, T0);
-        victim(g, 2, 6, T0);
+        CsUsdcGov.Members m5 = GovTest.members(5);
+        g.copyShrank(7, T0);                                              // one update 7 -> 5
         CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, m5, 4);
-        Check.isTrue(!g.passes(p, m5, T0 + 1));                           // N = 7: 5
+        Check.isTrue(!g.passes(p, m5, T0 + 1));
         GovTest.yes(g, p.id, 4, 5, T0, m5);
         Check.isTrue(g.passes(p, m5, T0 + 1));
-    }
-
-    static void testReadmittedVictimAndRepeatedSlashAreCountedOnce() {
-        CsUsdcGov.Gov g = GovTest.fresh();
-        CsUsdcGov.Members m7 = GovTest.members(7);                      // node 6 is a member again: not counted twice
-        victim(g, 1, 6, T0);
-        CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, m7, 5);
-        Check.isTrue(g.passes(p, m7, T0 + 1));                            // N = 7
-        Check.isTrue(!g.passes(twoThirdsWithYes(g, m7, 4), m7, T0 + 1));
-        // two recent slashes of one wallet count once
-        CsUsdcGov.Members m6 = GovTest.members(6);
         CsUsdcGov.Gov h = GovTest.fresh();
-        victim(h, 1, 6, T0);
-        victim(h, 2, 6, T0 + DAY);
-        Check.isTrue(h.passes(twoThirdsWithYes(h, m6, 5), m6, T0 + 2 * DAY));
-        Check.isTrue(!h.passes(twoThirdsWithYes(h, m6, 4), m6, T0 + 2 * DAY));
+        h.copyShrank(7, T0);                                              // two updates, 7 -> 6 -> 5
+        h.copyShrank(6, T0 + 1);
+        Check.isTrue(!h.passes(twoThirdsWithYes(h, m5, 4), m5, T0 + 2));
     }
 
-    static void testASlashYoungerThan90DaysIsNeverEvicted() {
+    static void testBackdatedSlashedChangesNothing() {
         CsUsdcGov.Gov g = GovTest.fresh();
-        for (int i = 0; i < CsUsdcGov.Gov.MAX_SLASHES; i++) {
-            slash(g, i + 1, i, 1_000_000L, T0);
-            g.slashes.get(i + 1L).returned = true;                         // returned and the share paid: pooled 30 d after arrival
-            g.slashes.get(i + 1L).proverPaid = true;
+        CsUsdcGov.Members m6 = GovTest.members(6);
+        g.copyShrank(7, T0);
+        CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, m6, 4);
+        g.slashed(1, GovTest.node(6), "0x" + "07".repeat(20), T0 - 200 * DAY, wallet(90), 10_000_000L, T0 + 1);   // backdated
+        Check.isTrue(!g.passes(p, m6, T0 + 2));                           // still N = 7: 5 needed
+        CsUsdcGov.Gov h = GovTest.fresh();
+        h.slashed(1, GovTest.node(6), "0x" + "07".repeat(20), T0, wallet(90), 10_000_000L, T0);                  // no shrink recorded: no effect
+        Check.isTrue(h.passes(twoThirdsWithYes(h, m6, 4), m6, T0 + 1));
+    }
+
+    static void testDropListIsBoundedAndNeverUndercounts() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        for (int i = 0; i < 3 * CsUsdcGov.Gov.MAX_DROPS; i++) {
+            g.copyShrank(40 - i % 7, T0 + i);                              // many drops inside the window, the first the largest (40)
+            Check.isTrue(g.drops <= CsUsdcGov.Gov.MAX_DROPS);
         }
-        Check.isTrue(g.pooled(g.slashes.get(1L), T0 + 31 * DAY));
-        Check.throwsPrefix("limit", () -> slash(g, 100, 70, 1L, T0 + 31 * DAY));     // pooled but younger than 90 d: kept, the new one refused
-        Check.eq(64, g.slashes.size());
-        slash(g, 100, 70, 1L, T0 + 90 * DAY);                                 // 90 days: one goes
-        Check.eq(64, g.slashes.size());
+        CsUsdcGov.Members m = GovTest.members(6);
+        CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, m, 6);
+        Check.isTrue(!g.passes(p, m, T0 + 60));                           // the 40 survived every merge: two thirds of 40 is 27
+        Check.isTrue(g.passes(p, m, T0 + 3 * CsUsdcGov.Gov.MAX_DROPS + 90 * DAY));
     }
 
     // ---- fix round 3: one reimburse per key (Bonds keeps the newest pending decision of a subject) ----------------------
@@ -434,8 +425,8 @@ final class SlashTest {
         g.attach(p1, l1, T0 + 1);
         g.attach(p2, l2, T0 + 2);
         long other = g.propose("reserve", text(9), reim(l2), GovTest.node(2), T0 + 2);                            // another key: free
-        GovTest.yes(g, p1, 0, 6, T0 + 1, m);
-        GovTest.yes(g, p2, 0, 6, T0 + 2, m);
+        GovTest.yes(g, p1, 0, 5, T0 + 1, m);
+        GovTest.yes(g, p2, 0, 5, T0 + 2, m);
         long t = T0 + 15 * DAY;
         Check.throwsPrefix("state", () -> GovTest.exec(g, p2, t, m, e));          // p1 has passed and waits
         Check.eq("executed", GovTest.exec(g, p1, t, m, e));
@@ -444,7 +435,7 @@ final class SlashTest {
         // after the window a new proposal executes (p2 itself expired: its 21 days ran out)
         long n = g.propose("reserve", "pool", reim(l2), GovTest.node(3), t + 21 * DAY + HOUR_MS);
         g.attach(n, l2, t + 21 * DAY + HOUR_MS);
-        GovTest.yes(g, n, 0, 6, t + 21 * DAY + HOUR_MS, m);
+        GovTest.yes(g, n, 0, 5, t + 21 * DAY + HOUR_MS, m);
         Check.eq("executed", GovTest.exec(g, n, t + 35 * DAY + HOUR_MS, m, e));
         Check.isTrue(idle >= 0 && other >= 0);
     }
@@ -491,7 +482,7 @@ final class SlashTest {
         long md = g.propose("minDeposit", "", "6", GovTest.node(2), T0);
         long cap2 = g.propose("cap", "", "90.000000|9.000000", GovTest.node(3), T0);
         for (long id : new long[] {cap1, gas1, md, cap2}) {
-            GovTest.yes(g, id, 0, 6, T0, m);
+            GovTest.yes(g, id, 0, 5, T0, m);
         }
         long t = T0 + 14 * DAY;
         GovTest.exec(g, gas1, t, m, e);

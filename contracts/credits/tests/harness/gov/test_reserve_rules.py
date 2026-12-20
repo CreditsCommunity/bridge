@@ -30,7 +30,7 @@ def test_early_return_allowed(deploy, clock):
     g = setup(deploy, clock)
     assert slashed(g, 1, NODE) == "applied"
     pid = g.propose(0, "reserve", "1:r", "return")                         # days after the slash, no appeal checked by Gov
-    g.vote_n(pid, 6)  # a recent victim still counts in N: 8, two thirds 6
+    g.vote_n(pid, 5)
     clock.advance(ms=VOTING)
     assert g.execute(pid) == "executed"
     assert g.decision(pid)["value"] == "return"
@@ -61,7 +61,7 @@ def test_pooling_rules_and_pool_reimburse(deploy, clock):
     g.propose(0, "reserve", "2:r", "return")                                      # another one stays open
     pid = g.propose(1, "reserve", "pool", "reimburse|" + h)
     g.attach(pid, listing)
-    g.vote_n(pid, 6)  # a recent victim still counts in N: 8, two thirds 6
+    g.vote_n(pid, 5)
     clock.advance(ms=VOTING)
     assert g.execute(pid) == "executed"
     assert g.decision(pid)["value"] == "reimburse|" + h + "|" + listing

@@ -85,11 +85,11 @@ final class StateBudgetTest {
             x.gov.slashEvicted.add(MAX - 1000 - i);
         }
         x.gov.slashFloor = MAX;
-        for (int i = 0; i < CsUsdcGov.Gov.MAX_DROPS; i++) {
-            x.gov.dropAt[i] = MAX - i;
-            x.gov.dropN[i] = Integer.MAX_VALUE;
+        for (int i = 0; i < CsUsdcGov.Gov.MAX_DEPARTED; i++) {
+            x.gov.departed.put(CsUsdcGov.Enc.encode(Keys.key(9, i)), MAX - i);
         }
-        x.gov.drops = CsUsdcGov.Gov.MAX_DROPS;
+        x.gov.folded = Integer.MAX_VALUE;
+        x.gov.foldedAt = MAX;
         for (int i = 0; i < CsUsdcGov.Gov.MAX_REIMB; i++) {
             x.gov.reimbAt.put("k".repeat(CsUsdcGov.GovParams.MAX_KEY) + i, MAX - i);
         }
@@ -131,8 +131,8 @@ final class StateBudgetTest {
         Check.eq(64, x.gov.slashes.size());
         Check.eq(256, CsUsdcGov.Gov.MAX_TOMBSTONES);
         Check.eq(256, x.gov.slashEvicted.size());
-        Check.eq(16, CsUsdcGov.Gov.MAX_DROPS);
-        Check.eq(16, x.gov.dropAt.length);
+        Check.eq(64, CsUsdcGov.Gov.MAX_DEPARTED);
+        Check.eq(64, x.gov.departed.size());
         Check.eq(64, CsUsdcGov.Gov.MAX_REIMB);
         Check.eq(64, x.gov.reimbAt.size());
         Check.eq(10, x.ends.length);
@@ -142,7 +142,7 @@ final class StateBudgetTest {
         }
         BudgetSupport.part("records (48: 32 open with 64 votes each, 4 reserve lists, 64-id void values)", x.gov.props);
         BudgetSupport.part("subjects (256), versions (16), vault seqs, band parameters", new Object[] {x.gov.seqs, x.gov.seqAt, x.gov.versions, x.gov.vseq, x.gov.band, x.gov.bandAt});
-        BudgetSupport.part("slash records (64) and the tombstones (256 ids)", new Object[] {x.gov.slashes, x.gov.slashEvicted, x.gov.reimbAt});
+        BudgetSupport.part("slash records (64) and the tombstones (256 ids)", new Object[] {x.gov.slashes, x.gov.slashEvicted, x.gov.reimbAt, x.gov.departed});
         BudgetSupport.part("core (genesis, copy of 64)", x.core);
         BudgetSupport.part("channel ends (10) and snapshots", new Object[] {x.ends, x.snap});
         int size = BudgetSupport.serializedSize(x);

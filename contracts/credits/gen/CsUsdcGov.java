@@ -154,11 +154,9 @@ public class CsUsdcGov extends SmartContract {
         if (c.type != Cert.C_SIGNER_SET) {
             throw Err.err("state", "type");
         }
-        int before = core.copy.members().signers.length;
+        Members old = core.copy.members();
         String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c, payload, sigs, now);
-        if (core.copy.members().signers.length < before) {
-            gov.copyShrank(before, now);
-        }
+        gov.copyChanged(old, core.copy.members(), now);
         ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
         return r;
     }
@@ -1727,10 +1725,10 @@ public class CsUsdcGov extends SmartContract {
         static final long AUTO_MS = 30L * DAY_MS;
         static final long POOL_RETURNED_MS = 30L * DAY_MS;
         static final long POOL_MS = 90L * DAY_MS;
-        /** The N of a two-thirds vote is the largest copy of this long (30 d appeal + 60 d to the uphold). */
+        /** A node that left the copy still counts in the N of a two-thirds vote this long (30 d appeal + 60 d to the uphold). */
         static final long PEAK_MS = 90L * DAY_MS;
-        /** Set updates that shrank the copy within the window (the oldest two merge when more). */
-        static final int MAX_DROPS = 16;
+        /** Departed nodes remembered; past it the oldest fold into (folded, foldedAt). */
+        static final int MAX_DEPARTED = 64;
         /**
          * Bonds keeps only the newest pending decision of a subject, and a reimburse's subject is its key (`pool` or a wallet): a second
          * one for the key is not proposed, and not executed, within the whole window of the first (14 d + 1 h to arrive, 7 d pending),
@@ -1806,9 +1804,10 @@ public class CsUsdcGov extends SmartContract {
          */
         /** The key of a reimburse -> when it executed, kept REIMB_MS (at most MAX_REIMB with the open ones). */
         final java.util.TreeMap<String, Long> reimbAt = new java.util.TreeMap<>();
-        final long[] dropAt = new long[MAX_DROPS];
-        final int[] dropN = new int[MAX_DROPS];
-        int drops;
+        /** The node wallets that left the copy -> when (at most MAX_DEPARTED), and the overflow folded: its count and latest time. */
+        final java.util.TreeMap<String, Long> departed = new java.util.TreeMap<>();
+        int folded;
+        long foldedAt;
         final java.util.TreeSet<Long> slashEvicted = new java.util.TreeSet<>();
         long slashFloor;
         long nextId;
@@ -1892,44 +1891,47 @@ public class CsUsdcGov extends SmartContract {
         }
 
         /**
-         * The yes votes of the members of now pass: more than half, or ceil(2N/3) for a two-thirds kind, whose N is the largest set
-         * of the copy over the last 90 days (a slash removes its victim from the copy, and a colluding majority must not shrink N by
-         * slashing the honest, spec §3.3 item 38; a legitimate exit raises the bar for the same 90 days). The set count before each
-         * drop is kept in `dropN` with the time of the drop.
+         * The yes votes of the members of now pass: more than half, or ceil(2N/3) for a two-thirds kind, whose N is the members of now
+         * plus the nodes that left the copy in the last 90 days and are not members again (a slash removes its victim, and a colluding
+         * majority must not shrink N by slashing the honest, spec §3.3 item 38; a legitimate exit counts the same). They cannot vote.
          */
         boolean passes(Prop p, Members m, long now) {
             int n = m.signers.length;
             if (p.two) {
-                for (int i = 0; i < drops; i++) {
-                    n = Math.max(n, Long.compareUnsigned(now, dropAt[i] + PEAK_MS) < 0 ? dropN[i] : 0);
+                for (java.util.Map.Entry<String, Long> d : departed.entrySet()) {
+                    n += Long.compareUnsigned(now, d.getValue() + PEAK_MS) < 0 && m.indexOfNode(Enc.key(d.getKey())) < 0 ? 1 : 0;
                 }
+                n += Long.compareUnsigned(now, foldedAt + PEAK_MS) < 0 ? folded : 0;
             }
             return count(p.yes, m) >= (p.two ? Cert.twoThirds(n) : Cert.majority(n));
         }
 
         /**
-         * The copy shrank from `before` members at now (a SignerSet applied): entries older than 90 days go; when all MAX_DROPS are
-         * used the two oldest merge into one with the later time and the larger count, so N is never under-counted.
+         * A signer set applied at now: every node of the old set missing from the new one is recorded (a node that left again keeps
+         * the later time). Entries older than 90 days go; past MAX_DEPARTED the oldest folds into an aggregate (a count and the latest
+         * time, counted until that time + 90 days), so N is never under-counted.
          */
-        void copyShrank(int before, long now) {
-            int k = 0;
-            for (int i = 0; i < drops; i++) {
-                if (Long.compareUnsigned(now, dropAt[i] + PEAK_MS) < 0) {
-                    dropAt[k] = dropAt[i];
-                    dropN[k++] = dropN[i];
+        void copyChanged(Members old, Members neu, long now) {
+            for (java.util.Iterator<Long> it = departed.values().iterator(); it.hasNext(); ) {
+                if (Long.compareUnsigned(now, it.next() + PEAK_MS) >= 0) {
+                    it.remove();
                 }
             }
-            drops = k;
-            if (drops == MAX_DROPS) {
-                dropN[1] = Math.max(dropN[0], dropN[1]);
-                for (int i = 1; i < drops; i++) {
-                    dropAt[i - 1] = dropAt[i];
-                    dropN[i - 1] = dropN[i];
+            for (byte[] k : old.nodes) {
+                if (neu.indexOfNode(k) < 0) {
+                    departed.put(Enc.encode(k), now);
                 }
-                drops--;
             }
-            dropAt[drops] = now;
-            dropN[drops++] = before;
+            while (departed.size() > MAX_DEPARTED) {
+                String oldest = null;
+                for (java.util.Map.Entry<String, Long> d : departed.entrySet()) {
+                    if (oldest == null || d.getValue() < departed.get(oldest)) {
+                        oldest = d.getKey();
+                    }
+                }
+                folded = Long.compareUnsigned(now, foldedAt + PEAK_MS) < 0 ? folded + 1 : 1;
+                foldedAt = Math.max(foldedAt, departed.remove(oldest));
+            }
         }
 
         // ---- rules of a proposal -----------------------------------------------------------------

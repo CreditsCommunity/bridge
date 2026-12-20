@@ -153,11 +153,9 @@ public class CsUsdcGov extends SmartContract {
         if (c.type != Cert.C_SIGNER_SET) {
             throw Err.err("state", "type");
         }
-        int before = core.copy.members().signers.length;
+        Members old = core.copy.members();
         String r = core.copy.applySignerSet(EVM_CHAIN_ID, Enc.domainVault(EVM_CHAIN_ID, core.genesis.vault), c, payload, sigs, now);
-        if (core.copy.members().signers.length < before) {
-            gov.copyShrank(before, now);
-        }
+        gov.copyChanged(old, core.copy.members(), now);
         ends[SETS].add(Cert.key(c), Cert.hashStruct(c));
         return r;
     }

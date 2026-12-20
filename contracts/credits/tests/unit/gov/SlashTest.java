@@ -342,7 +342,7 @@ final class SlashTest {
         Check.throwsPrefix("address", () -> g.propose("reserve", "5", h, GovTest.node(0), T0));      // a slashId is no reimburse key
     }
 
-    // ---- fix round 4: the N of a two-thirds vote is the largest copy of the last 90 days ----------------------------------
+    // ---- fix round 4: N of a two-thirds vote = the members plus the nodes that left in the last 90 days -------------------------
 
     static CsUsdcGov.Gov.Prop twoThirdsWithYes(CsUsdcGov.Gov g, CsUsdcGov.Members m, int yes) {
         long id = g.propose("bond", "", "100000.000000", GovTest.node(0), T0);
@@ -350,59 +350,92 @@ final class SlashTest {
         return g.props.get(id);
     }
 
-    static void testTwoThirdsNIsTheLargestCopyOfTheLast90Days() {
+    /** A set of the nodes with these indices (node i: GovTest.node(i)). */
+    static CsUsdcGov.Members set(int... idx) {
+        return CsUsdcGov.Members.parse(setText(idx));
+    }
+
+    static String setText(int... idx) {
+        StringBuilder b = new StringBuilder();
+        for (int j = 0; j < idx.length; j++) {
+            int i = idx[j];
+            b.append(j == 0 ? "" : ",").append(String.format("0x%040x", i + 1)).append(':').append(Keys.wallet(2, i))
+                    .append(':').append(String.format("0x%040x", i + 1000));
+        }
+        return b.toString();
+    }
+
+    static void testTwoThirdsNCountsTheNodesThatLeftInTheLast90Days() {
         CsUsdcGov.Gov g = GovTest.fresh();
         CsUsdcGov.Members m6 = GovTest.members(6);
-        g.copyShrank(7, T0);                                              // 7 -> 6: a slash (or an exit) at T0
+        g.copyChanged(GovTest.members(7), m6, T0);                        // 7 -> 6: node 6 slashed (or left) at T0
         CsUsdcGov.Gov.Prop p4 = twoThirdsWithYes(g, m6, 4);
         Check.isTrue(!g.passes(p4, m6, T0 + 1));                          // N = 7: two thirds is 5
         Check.isTrue(!g.passes(p4, m6, T0 + 90 * DAY - 1));
         Check.isTrue(g.passes(p4, m6, T0 + 90 * DAY));                    // N = 6: 4
-        // a majority kind is unchanged
         long maj = g.propose("param", "bridgeFee", "0.1", GovTest.node(1), T0);
         GovTest.yes(g, maj, 0, 4, T0, m6);
-        Check.isTrue(g.passes(g.props.get(maj), m6, T0 + 1));
+        Check.isTrue(g.passes(g.props.get(maj), m6, T0 + 1));             // a majority kind is unchanged
         CsUsdcGov.Gov h = GovTest.fresh();
-        h.copyShrank(7, T0);
+        h.copyChanged(GovTest.members(7), m6, T0);
         Check.isTrue(h.passes(twoThirdsWithYes(h, m6, 5), m6, T0 + 1));
     }
 
-    static void testSeveralVictimsSlashedTogetherKeepNAtSeven() {
+    static void testOneOutOneInInTheSameUpdateStillCountsTheLeaver() {
+        CsUsdcGov.Gov g = GovTest.fresh();
+        CsUsdcGov.Members old = GovTest.members(7);                       // nodes 0..6
+        CsUsdcGov.Members neu = set(0, 1, 2, 3, 4, 5, 7);                 // node 6 out, node 7 in: still 7 members
+        g.copyChanged(old, neu, T0);
+        CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, neu, 4);
+        Check.isTrue(!g.passes(p, neu, T0 + 1));                          // N = 8: two thirds is 6
+        GovTest.yes(g, p.id, 4, 6, T0, neu);
+        Check.isTrue(g.passes(p, neu, T0 + 1));
+        Check.isTrue(g.passes(p, neu, T0 + 90 * DAY));                    // 6 of 7 after the window
+    }
+
+    static void testSeveralDeparturesAndReadmission() {
         CsUsdcGov.Gov g = GovTest.fresh();
         CsUsdcGov.Members m5 = GovTest.members(5);
-        g.copyShrank(7, T0);                                              // one update 7 -> 5
+        g.copyChanged(GovTest.members(7), m5, T0);                        // nodes 5 and 6 together
         CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, m5, 4);
-        Check.isTrue(!g.passes(p, m5, T0 + 1));
+        Check.isTrue(!g.passes(p, m5, T0 + 1));                           // N = 7: 5
         GovTest.yes(g, p.id, 4, 5, T0, m5);
         Check.isTrue(g.passes(p, m5, T0 + 1));
-        CsUsdcGov.Gov h = GovTest.fresh();
-        h.copyShrank(7, T0);                                              // two updates, 7 -> 6 -> 5
-        h.copyShrank(6, T0 + 1);
-        Check.isTrue(!h.passes(twoThirdsWithYes(h, m5, 4), m5, T0 + 2));
+        // node 6 is a member again: counted once, as a member
+        CsUsdcGov.Members back = set(0, 1, 2, 3, 4, 6);
+        g.copyChanged(m5, back, T0 + DAY);
+        CsUsdcGov.Gov.Prop q = twoThirdsWithYes(g, back, 4);
+        Check.isTrue(!g.passes(q, back, T0 + 2 * DAY));                   // 6 members + node 5 = 7: 5
+        GovTest.yes(g, q.id, 4, 5, T0, back);
+        Check.isTrue(g.passes(q, back, T0 + 2 * DAY));
     }
 
     static void testBackdatedSlashedChangesNothing() {
         CsUsdcGov.Gov g = GovTest.fresh();
         CsUsdcGov.Members m6 = GovTest.members(6);
-        g.copyShrank(7, T0);
+        g.copyChanged(GovTest.members(7), m6, T0);
         CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, m6, 4);
-        g.slashed(1, GovTest.node(6), "0x" + "07".repeat(20), T0 - 200 * DAY, wallet(90), 10_000_000L, T0 + 1);   // backdated
-        Check.isTrue(!g.passes(p, m6, T0 + 2));                           // still N = 7: 5 needed
+        g.slashed(1, GovTest.node(6), "0x" + "07".repeat(20), T0 - 200 * DAY, wallet(90), 10_000_000L, T0 + 1);
+        Check.isTrue(!g.passes(p, m6, T0 + 2));                           // still N = 7
         CsUsdcGov.Gov h = GovTest.fresh();
-        h.slashed(1, GovTest.node(6), "0x" + "07".repeat(20), T0, wallet(90), 10_000_000L, T0);                  // no shrink recorded: no effect
-        Check.isTrue(h.passes(twoThirdsWithYes(h, m6, 4), m6, T0 + 1));
+        h.slashed(1, GovTest.node(6), "0x" + "07".repeat(20), T0, wallet(90), 10_000_000L, T0);
+        Check.isTrue(h.passes(twoThirdsWithYes(h, m6, 4), m6, T0 + 1));   // no departure recorded: nothing counts
     }
 
-    static void testDropListIsBoundedAndNeverUndercounts() {
+    static void testDepartedStoreIsBoundedAndNeverUndercounts() {
         CsUsdcGov.Gov g = GovTest.fresh();
-        for (int i = 0; i < 3 * CsUsdcGov.Gov.MAX_DROPS; i++) {
-            g.copyShrank(40 - i % 7, T0 + i);                              // many drops inside the window, the first the largest (40)
-            Check.isTrue(g.drops <= CsUsdcGov.Gov.MAX_DROPS);
+        CsUsdcGov.Members none = set(0, 1, 2);
+        for (int i = 0; i < 3 * CsUsdcGov.Gov.MAX_DEPARTED; i++) {
+            String leaver = ',' + String.format("0x%040x", 5000 + i) + ':' + Keys.wallet(6, i) + ':' + String.format("0x%040x", 6000 + i);
+            CsUsdcGov.Members old = CsUsdcGov.Members.parse(setText(0, 1, 2) + leaver);
+            g.copyChanged(old, none, T0 + i);                              // one more node leaves each time
+            Check.isTrue(g.departed.size() <= CsUsdcGov.Gov.MAX_DEPARTED);
         }
         CsUsdcGov.Members m = GovTest.members(6);
         CsUsdcGov.Gov.Prop p = twoThirdsWithYes(g, m, 6);
-        Check.isTrue(!g.passes(p, m, T0 + 60));                           // the 40 survived every merge: two thirds of 40 is 27
-        Check.isTrue(g.passes(p, m, T0 + 3 * CsUsdcGov.Gov.MAX_DROPS + 90 * DAY));
+        long last = T0 + 3 * CsUsdcGov.Gov.MAX_DEPARTED;
+        Check.isTrue(!g.passes(p, m, T0 + 100));                          // 6 + 192 leavers: two thirds is 132
+        Check.isTrue(g.passes(p, m, last + 90 * DAY));
     }
 
     // ---- fix round 3: one reimburse per key (Bonds keeps the newest pending decision of a subject) ----------------------

@@ -1046,7 +1046,29 @@ or a call that does not take its path. The report adds the serialized total, the
 peak before a pause, peak live after one, committed; plus the peak resident set) and the slowest call with 43 and with 64
 signatures.
 
-RESULTS_PLACEHOLDER
+**Measured** (CI run 50634159754, `df88bbd`, `--reps 20`, both jars in lockstep, `-Xmx768m`): **PASS**, no call above 1 s,
+no `OutOfMemoryError`, 0 trace steps differ. Build of the ten states 2,366 s, wall 2,935 s.
+
+| contract | state at the bounds (B) | synthetic (B) | slowest call (max ms over reps and jars) |
+|---|---:|---:|---|
+| CsUsdcAttest | 105,681 | 215,000 | 447.5 (`getFlag`) |
+| CsUsdcBonds | 344,972 | 400,000 | 322.2 (`getSlash`) |
+| CsUsdcCustody | 85,179 | 320,000 | 267.7 (`relay SignerSet`, 64 signatures) |
+| CsUsdcExchange | 193,258 | 196,000 | 344.0 (`relay ExchangeCredit`, a new claim without a slot) |
+| CsUsdcGov | 75,237 | 190,000 | 242.4 (`relay SignerSet`, 64 signatures) |
+| CsUsdcMint | 170,981 | 250,000 | 289.2 (`reportMintSigs`, 64 signatures) |
+| CsUsdcRegistry | 447,996 | 590,000 | 253.0 (`relay RelayerFlag`, 64 signatures) |
+| CsUsdcRewards | 29,913 | 190,000 | 267.3 (`relay RelayerStatus`, 64 signatures) |
+| CsUsdcTally | 113,497 | 335,000 | 279.3 (`relay SignerSet`, 64 signatures) |
+| CsUsdcToken | 1,150,970 | 1,220,000 | 316.3 (`relay SignerSet`, 64 signatures) |
+| **Total** | **2,717,684** | | |
+
+Slowest certificate call: **255.4 ms at 43 signatures** (Token `relay SignerSet`) and **316.3 ms at 64 signatures** (Token
+`relay SignerSet`), against the 1,000 ms limit. Heap: the GC log shows the heap filling to the 768 MB cap on both executors
+(peak 767 MB, 15,141 and 15,656 pauses); G1 collects lazily, and the community executor's 6 full collections (about 0.45-0.55 s each) leave only 34-62 MB live. No timed call exceeded 448 ms, so none was hit by one. Peak resident set 2.35-2.39 GB per executor
+process (the JVM's non-heap memory on top of the heap). The per-contract jobs remain the gate for each
+state; this run is the gate for sharing one heap. The serialized total is 2.72 MB, below the 3.5-4 MB the spec expected, because
+the states built through public calls are 16-99 % of their synthetic targets (Rewards, Custody, Tally and Gov are the lowest).
 
 **State budget.** Every contract's `tests/unit/<contract>/StateBudgetTest.java` builds its whole state with
 every bounded structure at its bound and calls `BudgetSupport.assertBudget(contract, serializedSize(state),

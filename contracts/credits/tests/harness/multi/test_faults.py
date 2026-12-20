@@ -447,11 +447,7 @@ def test_false_claim_evicted_before_signing_from_archive(deploy, clock):
     assert ("FalseClaim", 0) in w.sim.texts
     assert w.sim.rebuild("FalseClaim", [0])[0].split("|") == w.sim.texts[("FalseClaim", 0)]      # the replay agrees with the archive
     w.sim.withhold = set()
-    try:
-        log = w.settle()
-    except AssertionError:
-        print("\n".join(w.sim.log[-40:]))
-        raise
+    log = w.settle()
     assert "FalseClaim 0 -> Bonds: applied" in log and "FalseClaim 1 -> Bonds: applied" in log, log
     assert {w.bond(w.b.relayers[i])["slashId"] for i in (3, 4)} == {"0", "1"}
 

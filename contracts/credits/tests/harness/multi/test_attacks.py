@@ -785,6 +785,8 @@ def fabricated_world(deploy, clock, n, colluders):
 
 def uphold_vote(w, colluders):
     gov = w["Gov"]
+    n = len(w.b.relayers)
+    assert json.loads(gov.get("getState"))["n"] == n - 1, "Gov's copy kept the victim: the vote would pass or fail vacuously"
     nodes = [r.node for r in w.b.relayers]
     pid = gov.ok(nodes[0], "propose", cm.S("reserve"), cm.S("0"), cm.S("uphold"))
     for i in colluders:

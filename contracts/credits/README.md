@@ -1115,6 +1115,12 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   the slash is returned 60 days after the appeal unless a two-thirds `uphold` arrives first. A payout of the reserve (`<id>:r`, `<id>:p`,
   `pool|<wallet>`) is not possible while a slash is under appeal; at N = 3 two colluders can uphold and reimburse themselves at most the
   reserve, at N = 7 four colluders cannot uphold.
+- **The delayed two-thirds attack.** A colluding majority drops an honest member from the signer set, then withholds that member's
+  `BondClear` for more than 90 days. Once the departure no longer counts in Gov's two-thirds N (it counts for 90 days), the majority
+  fabricates a `FalseClaim` against the still-locked bond and upholds it with the smaller N. Mitigations today: the fabricated
+  `FalseClaim` trips the watchdog's reverse check (a claim Custody never recorded), which pauses the vault and Token and publishes the
+  evidence, and the withheld `BondClear` is visible for the whole 90 days. Open for the final review: count a departed node in N until
+  its bond is cleared, not for a fixed 90 days.
 
 **Carried from the legacy bridge**
 

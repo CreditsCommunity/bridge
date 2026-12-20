@@ -120,6 +120,12 @@ final class GovTest {
         Check.isTrue(!g.passes(g.props.get(minW), m6, T0));                      // 3 of 6, two thirds 4
         CsUsdcGov.Members m4 = members(4);                                  // 3 of 4: two thirds is 3
         Check.isTrue(g.passes(g.props.get(minW), m4, T0));
+        // a folded count of Integer.MAX_VALUE must not overflow N or 2N+2: nothing passes while it counts
+        g.folded = Integer.MAX_VALUE;
+        g.foldedAt = T0;
+        Check.isTrue(!g.passes(g.props.get(minW), m4, T0));
+        Check.isTrue(!g.passes(g.props.get(minW), m7, T0));
+        g.folded = 0;
         // a vote by a node that left is dropped at the next vote: lists hold members only
         long id = g.propose("param", "swapFee", "0.001", node(3), T0);
         yes(g, id, 4, 7, T0, m7);

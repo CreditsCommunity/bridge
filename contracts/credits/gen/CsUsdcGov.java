@@ -883,11 +883,6 @@ public class CsUsdcGov extends SmartContract {
             return n / 2 + 1;
         }
 
-        /** ceil(2N/3). */
-        static int twoThirds(int n) {
-            return (2 * n + 2) / 3;
-        }
-
         /** The relayed field declarations ("type name") of type t: after bridge; SignerSet nonce|freezeFounders. */
         static String[] decls(int t) {
             if (t == C_SIGNER_SET) {
@@ -1896,14 +1891,14 @@ public class CsUsdcGov extends SmartContract {
          * majority must not shrink N by slashing the honest, spec §3.3 item 38; a legitimate exit counts the same). They cannot vote.
          */
         boolean passes(Prop p, Members m, long now) {
-            int n = m.signers.length;
+            long n = m.signers.length;                                  // long: folded can be Integer.MAX_VALUE
             if (p.two) {
                 for (java.util.Map.Entry<String, Long> d : departed.entrySet()) {
                     n += Long.compareUnsigned(now, d.getValue() + PEAK_MS) < 0 && m.indexOfNode(Enc.key(d.getKey())) < 0 ? 1 : 0;
                 }
                 n += Long.compareUnsigned(now, foldedAt + PEAK_MS) < 0 ? folded : 0;
             }
-            return count(p.yes, m) >= (p.two ? Cert.twoThirds(n) : Cert.majority(n));
+            return count(p.yes, m) >= (p.two ? (2 * n + 2) / 3 : Cert.majority((int) n));
         }
 
         /**

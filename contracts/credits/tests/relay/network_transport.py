@@ -17,7 +17,9 @@ The modules of the node's ci/testnet (fund.py, contracts.py, tokens.py as node_t
 imports without a node checkout. Every key is a throwaway key of the run: the wallets are derived from the wallet of the last node
 (which run.sh generates for each run) and never leave it.
 """
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -198,13 +200,32 @@ class NodeApi:
                 if r.status.code == 0 and r.smart_contract_result is not None:
                     ret = self.plain(r.smart_contract_result)
                     if isinstance(ret, str) and ret.startswith("Credits Node error:"):      # a getter that threw: status 0, the error as its value
-                        return {"ok": False, "ret": None, "error": contract_error(ret)}
+                        return self.read_as_call(address, method, args, ret)
                     return {"ok": True, "ret": ret, "error": ""}
                 last = (r.status.message or "").strip() or f"status {r.status.code}, no result"
             except Exception as e:      # a node coming back after the restart
                 last = f"{type(e).__name__}: {e}"
             time.sleep(3)
         return {"ok": False, "ret": None, "error": contract_error(last)}
+
+    def read_as_call(self, address, method, args, getter_error):
+        """A getter that reads the block time (`getBlockchainTimeMills()`: getTime, getMarket, getCreditWindow, getEpoch ...) answers
+        "Credits Node error: Failure: " as a forgetNewState getter on a real node (run 50671420281): it has no block to take the time
+        from. The same method sent as a signed call (forgetNewState false) runs in a block and answers; it changes nothing (a getter),
+        and costs the master the call fee. Anything else that fails as a getter fails here too, and its error is returned."""
+        key = f"{address}.{method}"
+        info = self.facts.setdefault("getters_as_calls", {})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            s, r, m = self.run.invoke(self.master, address, method, list(args), f"getter {method} as a call")
+        e = info.setdefault(method, {"count": 0, "getter_error": getter_error.strip(), "as_call": None})
+        e["count"] += 1
+        if e["as_call"] is None:
+            e["as_call"] = f"status {s} {(m or '').strip()[:120]!r}, returned {r!r}"
+        self.calls.append({"t": time.time(), "label": f"getter {method} as a call", "status": s})
+        if s == 0 and r is not None and not (isinstance(r, str) and r.startswith("Credits Node error:")):
+            return {"ok": True, "ret": r, "error": ""}
+        return {"ok": False, "ret": None, "error": contract_error(m or str(r))}
 
     def balance(self, pk, node=None):
         c = self.api if node is None else self.clients[node]

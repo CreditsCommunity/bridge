@@ -169,7 +169,7 @@ def check_i2(bridge, vault):
 def check_i5(bridge, vault):
     """I5: Σ balances (EXCHANGE included) + buybackFund + usdcDust = totalSupply, over every holder the scenario shows."""
     a = accounts(bridge)
-    total = sum(dec(bridge["Token"].get("balanceOf", cm.S(w))) for w in holders(bridge, vault))
+    total = sum(dec(bridge["Token"].get("balanceOf", cm.S(w))) for w in sorted(holders(bridge, vault)))
     assert total + a["exchange"] + a["fund"] + a["dust"] == a["supply"], \
         f"I5: balances {total} + exchange {a['exchange']} + fund {a['fund']} + dust {a['dust']} != supply {a['supply']}"
 

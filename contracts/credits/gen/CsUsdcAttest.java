@@ -1446,8 +1446,9 @@ public class CsUsdcAttest extends SmartContract {
 
         /**
          * Applies set nonce + 1 exactly as the vault does (§5.3): the vault's SignerSet message, hashed
-         * in the vault's domain (vaultDomain, from the genesis) through Members.hashStruct, signed by T
-         * of the current members. An older or equal nonce throws `done`, a later one `state`. No key is
+         * in the vault's domain (vaultDomain, from the genesis) through Members.hashStruct, signed by a majority
+         * of the current members (C-3: the vault asks the same, so no T below the majority can own a copy).
+         * An older or equal nonce throws `done`, a later one `state`. No key is
          * ever excluded here (M7, controller ruling of Task 7): Custody applies every set exactly as the
          * vault does, so its slashed keys count for a SignerSet and are excluded only when it counts the
          * other certificate types (Cert.signers with its mask); a set listing a slashed key is applied,
@@ -1470,7 +1471,7 @@ public class CsUsdcAttest extends SmartContract {
                 throw Cert.bad();
             }
             byte[] digest = Enc.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
-            Cert.need(Cert.signers(digest, sigs, m, 0L), t());
+            Cert.need(Cert.signers(digest, sigs, m, 0L), majority());
             members = setFields.members;
             nonce = next;
             appliedAt = now;

@@ -205,9 +205,14 @@ public class CsUsdcBonds extends SmartContract {
             }
         }
 
+        /**
+         * Two thirds for `bond` and `reserve`, a majority for the rest. C-2: the two thirds are of the copy's N plus the
+         * ex-members whose bond Bonds still holds at stake (Bonds.atStake, from its own records), so a slash that
+         * shrinks the copy cannot lower the bar for its own appeal; signatures still come only from current members.
+         */
         @Override
         public int threshold(int kind, String key, int n) {
-            return kind == K_BOND || kind == K_RESERVE ? Cert.twoThirds(n) : Cert.majority(n);
+            return kind == K_BOND || kind == K_RESERVE ? Cert.twoThirds(n + bonds.atStake()) : Cert.majority(n);
         }
 
         /** Applies a decision; a reserve or bondRelease whose hard checks fail now is skipped. */
@@ -787,7 +792,8 @@ public class CsUsdcBonds extends SmartContract {
      * payReserve (A, §5.6.4, review M-6): entry index of executed reserve list proposalId (`state` none or paid), its
      * amount re-checked now: a `return` what is left of its slash less the unpaid prover share, to the bond's current
      * csReturn; a `prover` the unpaid share, not while under appeal (`state`, the entry stays); a `reimburse` its
-     * amount capped at the free reserve, taken from the slashes oldest first. Settled slashes compact their bonds.
+     * amount, only when the free reserve covers it (`state`, the entry stays; a `cancel` drops a list that cannot be
+     * paid), taken from the slashes oldest first. Settled slashes compact their bonds.
      */
     public BigDecimal payReserve(long proposalId, int index) {
         begin(0);
@@ -801,7 +807,10 @@ public class CsUsdcBonds extends SmartContract {
         byte[] to = Recs.slice(l, e, 32);
         long u;
         if (l[0] == Bonds.P_REIMBURSE) {
-            u = Math.min(Recs.getLong(l, e + 32), s.free());
+            u = Recs.getLong(l, e + 32);
+            if (u > s.free()) {
+                throw Err.err("state", "reserve");               // I-3: paid in full or not at all
+            }
             s.spend(u);
         } else if (o < 0) {
             u = 0;
@@ -2129,8 +2138,9 @@ public class CsUsdcBonds extends SmartContract {
 
         /**
          * Applies set nonce + 1 exactly as the vault does (§5.3): the vault's SignerSet message, hashed
-         * in the vault's domain (vaultDomain, from the genesis) through Members.hashStruct, signed by T
-         * of the current members. An older or equal nonce throws `done`, a later one `state`. No key is
+         * in the vault's domain (vaultDomain, from the genesis) through Members.hashStruct, signed by a majority
+         * of the current members (C-3: the vault asks the same, so no T below the majority can own a copy).
+         * An older or equal nonce throws `done`, a later one `state`. No key is
          * ever excluded here (M7, controller ruling of Task 7): Custody applies every set exactly as the
          * vault does, so its slashed keys count for a SignerSet and are excluded only when it counts the
          * other certificate types (Cert.signers with its mask); a set listing a slashed key is applied,
@@ -2153,7 +2163,7 @@ public class CsUsdcBonds extends SmartContract {
                 throw Cert.bad();
             }
             byte[] digest = Enc.digest(vaultDomain, setFields.members.hashStruct(next, setFields.bool(1)));
-            Cert.need(Cert.signers(digest, sigs, m, 0L), t());
+            Cert.need(Cert.signers(digest, sigs, m, 0L), majority());
             members = setFields.members;
             nonce = next;
             appliedAt = now;
@@ -3234,14 +3244,15 @@ public class CsUsdcBonds extends SmartContract {
 
         /**
          * Frees the keys of a bond withdrawn while inert and never listed (security review of Task 12; the caller
-         * checks !locked && !listed). Safe: the bond was never locked and neither its node wallet nor any of its keys
-         * was ever in an applied copy, so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
+         * checks !listed && slashId < 0). Safe: neither its node wallet nor any of its keys was ever in an applied
+         * copy (locked or not), so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
          * without recording anything, and no done-set holds them); a freed key can be bound again only with its own
          * signature and by the node wallet's own call. Without this a depositor could fill the 2,048 keys for good by
          * binding and withdrawing inert bonds. Keys of a bond that was ever locked stay forever (M1).
          *
-         * The wallet record goes too when no key of that wallet is left (every life inert and never listed: the keys
-         * of a locked or listed life stay forever), no RelayerStatus arrived (statusSeq 0, N7) and it was never
+         * The wallet record goes too when no key of that wallet is left and the life was never locked (a locked life
+         * keeps its record: its nonce floor, M5, guards the wallet against a replayed Leave; its keys are freed since
+         * the final review, I-1), no RelayerStatus arrived (statusSeq 0, N7) and it was never
          * slashed (Task 14, table stuffing 1a). Its nonce floor (M5) is safe to lose: a later life starts only by
          * the node wallet's own bindBond, which sets the floor above its first nonce, and bindUpdate and leaveBond
          * refuse nonces below it; an old Bind or Leave reaches a later life only if the node wallet itself binds again
@@ -3259,17 +3270,35 @@ public class CsUsdcBonds extends SmartContract {
                 }
             }
             int w = wallet(b.node, false);
-            if (!kept && w >= 0 && Recs.getLong(wallets, w * WAL + 32) == 0 && wallets[w * WAL + 52] == 0) {
+            if (!kept && !b.locked && w >= 0 && Recs.getLong(wallets, w * WAL + 32) == 0 && wallets[w * WAL + 52] == 0) {
                 wallets = Recs.remove(wallets, WAL, w);
             }
         }
 
-        /** Removes b's record (withdrawn, evicted or settled); an inert bond never listed frees its keys (free). */
+        /**
+         * Removes b's record (withdrawn, evicted or settled); a bond never listed and never slashed frees its keys
+         * (free), locked or not (final review I-1: one free lockBond call must not make a life's keys permanent).
+         */
         void drop(Bond b) {
             bonds.remove(Enc.of(b.node));
-            if (!b.locked && !b.listed) {
+            if (!b.listed && b.slashId < 0) {
                 free(b);
             }
+        }
+
+        /**
+         * C-2: the ex-members whose bond is still at stake in Bonds' own records: locked, not in the copy now, and
+         * slashed and not settled (the record is compacted at settlement) or held and not yet cleared for the exit.
+         * Released or withdrawn bonds have no record. A current member counts in the copy, a never-member never.
+         */
+        int atStake() {
+            int k = 0;
+            for (Bond b : bonds.values()) {
+                if (b.locked && b.everMember && !b.member && (b.slashId >= 0 || b.cs > 0 && b.clearedExit != b.exitNonce)) {
+                    k++;
+                }
+            }
+            return k;
         }
 
         // ---- the copy (§5.3, §5.6.3 items 3 and 6, §5.14 step 6) ----

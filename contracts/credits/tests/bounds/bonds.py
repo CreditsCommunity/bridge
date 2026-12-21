@@ -149,7 +149,8 @@ def build_max(env):
         k = min(n["batch"], left)
         batch = []
         for _ in range(k):
-            r = b.bonded(benv.Relayer(f"bbs{fid}", 1), n["skeys"] + (1 if fid < n["sextra"] else 0))
+            sk = n["skeys"] + (1 if fid < n["sextra"] else 0)
+            r = b.bonded(benv.Relayer(f"bbs{fid}", sk), sk)
             assert b.relay(s0.cert("FalseClaim", [fid, r.signer(), 0, b"\x11" * 32, cm.key("bb-prover"), clock.now],
                                    signers=majority(FOUNDERS))) == "applied"
             batch.append((fid, r))

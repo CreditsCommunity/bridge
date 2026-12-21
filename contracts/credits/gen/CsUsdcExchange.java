@@ -2423,7 +2423,7 @@ public class CsUsdcExchange extends SmartContract {
         static final int CLM = 48;
         static final int MAX = 1024;
         /** Slots only rewards and returns of evicted asks may take (final review I-2): buys and conversions stop at MAX - RESERVED. */
-        static final int RESERVED = 256;
+        static final int RESERVED = MAX / 4;
         static final long MIN_DELIVERY = 1000L;
         static final long ONE_CS = 1_000_000L;
         static final long CLAIM_EVICT_MS = 180L * 86_400_000L;

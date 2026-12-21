@@ -1,3 +1,4 @@
+import java.util.Map;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 
@@ -20,6 +21,18 @@ final class AmtTest {
         Check.eq("0.000000", CsUsdcLib.Amt.price(BigDecimal.ZERO).toPlainString());
         Check.eq("0.020000", CsUsdcLib.Amt.price(new BigDecimal("0.02")).toPlainString());
         Check.throwsPrefix("amount", () -> CsUsdcLib.Amt.price(new BigDecimal("-0.000001")));
+        // C-1: the vectors' clamp (testvectors/certs.json mintPrice): the vault maximum is Amt's, and every signed value prices
+        Map<String, Object> mp = TestJson.obj(TestJson.vectors("certs.json").get("mintPrice"));
+        long max = Long.parseLong((String) mp.get("max"));
+        CsUsdcLib.Amt.price(BigDecimal.valueOf(max, 6));
+        Check.throwsPrefix("amount", () -> CsUsdcLib.Amt.price(BigDecimal.valueOf(max + 1, 6)));
+        for (Object o : TestJson.list(mp.get("clamp"))) {
+            Map<String, Object> v = TestJson.obj(o);
+            java.math.BigInteger dep = new java.math.BigInteger((String) v.get("deposit"));
+            java.math.BigInteger signed = dep.min(java.math.BigInteger.valueOf(max));
+            Check.eq(v.get("signed"), signed.toString());
+            CsUsdcLib.Amt.price(new BigDecimal(signed, 6));
+        }
         Check.throwsPrefix("amount", () -> CsUsdcLib.Amt.price(new BigDecimal("0.0000001")));
     }
 

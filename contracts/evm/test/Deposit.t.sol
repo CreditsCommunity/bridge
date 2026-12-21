@@ -47,6 +47,25 @@ contract DepositTest is VaultTestBase {
         assertEq(address(vault).balance, 0.02 ether);
     }
 
+    /// C-1: Credits cannot represent a maxCsPrice above 10^12, and one such deposit would strand every later mint.
+    function test_Deposit_refusesMaxCsPriceAboveCreditsMaximum_C1() public {
+        uint64 cap = vault.MAX_CS_PRICE();
+        assertEq(cap, 1e12);
+        uint64[3] memory bad = [cap + 1, uint64(1) << 63, type(uint64).max];
+        for (uint256 i = 0; i < 3; i++) {
+            usdc.mint(alice, 5 * USDC);
+            vm.deal(alice, 0.01 ether);
+            vm.startPrank(alice);
+            usdc.approve(address(vault), 5 * USDC);
+            vm.expectRevert(IUsdcVault.MaxPriceTooHigh.selector);
+            vault.deposit{value: 0.01 ether}(5 * USDC, aliceCredits, bad[i]);
+            vm.stopPrank();
+        }
+        assertEq(vault.nextDepositId(), 0);
+        assertEq(_depositWith(alice, 5 * USDC, aliceCredits, cap, 0.01 ether), 0);
+        assertEq(_depositWith(alice, 5 * USDC, aliceCredits, 0, 0.01 ether), 1);
+    }
+
     function test_Deposit_gasFeeMustEqualFeeBelowTarget() public {
         uint256[3] memory bad = [uint256(0), 0.01 ether - 1, 0.01 ether + 1];
         for (uint256 i = 0; i < 3; i++) {

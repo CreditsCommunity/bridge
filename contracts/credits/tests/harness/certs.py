@@ -373,6 +373,16 @@ MINT_PARAMS = {"bridgeFee": 50_000, "minDeposit": 5_000_000, "conversionRate": F
                "conversionMin": 1_000_000, "conversionMax": 20_000_000, "swapFee": Fraction(1, 1000)}
 
 
+MAX_CS_PRICE = 10 ** 12          # Amt.MAX_PRICE (1,000,000 csUSDC per CS) in 10^-6 units; the vault refuses a deposit above it (C-1)
+
+
+def clamp_max_price(deposit_max_cs_price: int) -> int:
+    """The maxCsPrice a relayer signs in Mint for a deposit already made (spec §5.5b step 1, C-1): the deposit's
+    own value, at most MAX_CS_PRICE. The vault refuses higher values now; this guards the deposits of a vault that
+    did not, and the clamp never changes a fill (no ask is above MAX_CS_PRICE)."""
+    return min(deposit_max_cs_price, MAX_CS_PRICE)
+
+
 def mint_order(amount, params=None, to_is_genesis=False, blocked=False):
     """The reference (net, fee, conversion) of a Mint of `amount` units: bridge = bridgeFee (none while blocked, at
     most the amount); budget = floor6(min(conversionRate × (A − bridge), conversionMax)), raised to conversionMin

@@ -38,7 +38,7 @@ ORDER_SET, ORDER_STRICT, ORDER_SUPERSEDING, ORDER_REST = 0, 1, 2, 3
 DECISION_TARGETS = ("Token", "Custody", "Registry", "Attest", "Tally", "Bonds", "Mint", "Rewards")
 
 
-T_TYPES = ("SignerSet", "VaultView", "Mint", "MintOrder", "ExchangeDebits", "ConditionsDay", "Payees", "Payout")
+T_TYPES = ("VaultView", "Mint", "MintOrder", "ExchangeDebits", "ConditionsDay", "Payees", "Payout")
 TWO_THIRDS_TYPES = ("BondClear", "Decision")
 
 
@@ -216,6 +216,8 @@ class RelaySim:
         silent and the quorum is not given): a relayer submits as soon as it has the signatures the threshold needs."""
         members = self.members_of(contract)
         q = quorum(type_, len(members)) if count is None else count
+        if count is None and type_ == "Decision" and contract == "Bonds":
+            q = len(members)                          # C-2: Bonds' two thirds count N + the ex-members at stake: every signature helps
         idx, last = [], []
         for a in members:
             r = self.node_of.get(a)

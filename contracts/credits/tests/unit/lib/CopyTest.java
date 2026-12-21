@@ -174,8 +174,10 @@ final class CopyTest {
         Check.eq(10, big.twoThirds());
         Check.eq(10, big.u());
         CsUsdcLib.Cert small = set(1, true, members(0, 1));
+        // C-3: a signer set needs a majority of the copy's set (8 of 14), not T (7)
         Check.throwsPrefix("signature", () -> apply(big, dom, small, 2L, 0, 1, 2, 3, 4, 5));
-        Check.eq("applied", apply(big, dom, small, 2L, 0, 1, 2, 3, 4, 5, 6));
+        Check.throwsPrefix("signature", () -> apply(big, dom, small, 2L, 0, 1, 2, 3, 4, 5, 6));
+        Check.eq("applied", apply(big, dom, small, 2L, 0, 1, 2, 3, 4, 5, 6, 7));
         Check.eq(2, big.n());
         Check.eq(2, big.t());
     }
@@ -197,5 +199,34 @@ final class CopyTest {
         Check.eq("applied", apply(c, dom, s1, 2L, 0, 1));
         Check.eq(1L, c.nonce);
         Check.isTrue(c.members().indexOfSigner(Sign.address(Sign.key(0))) >= 0, "the slashed key stays in the set");
+    }
+
+    /** C-3: T signers cannot install a set made of themselves in a copy once T is below the majority (N >= 14). */
+    static void testTSignersCannotInstallTheirOwnSet() {
+        byte[] dom = vaultDomain();
+        for (int n : new int[]{14, 20, 64}) {
+            CsUsdcLib.Copy c = copy(0, n, 1L);
+            int t = c.t();
+            Check.eq(7, t);
+            Check.eq(n / 2 + 1, c.majority());
+            int[] idx = new int[t];
+            for (int i = 0; i < t; i++) {
+                idx[i] = i;
+            }
+            CsUsdcLib.Cert own = set(1, true, members(idx));       // a set of the colluders only
+            Check.throwsPrefix("signature", () -> apply(c, dom, own, 2L, idx));
+            Check.eq(0L, c.nonce);
+            Check.eq(n, c.n());
+            int[] maj = new int[c.majority()];
+            for (int i = 0; i < maj.length; i++) {
+                maj[i] = i;
+            }
+            Check.eq("applied", apply(c, dom, own, 3L, maj));
+            Check.eq(t, c.n());
+        }
+        // N below 14: majority = T, nothing changes
+        for (int n : new int[]{3, 7, 12, 13}) {
+            Check.eq(copy(0, n, 1L).t(), copy(0, n, 1L).majority());
+        }
     }
 }

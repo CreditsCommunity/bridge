@@ -21,7 +21,7 @@ contract SignersTest is VaultTestBase {
         for (uint256 i = 0; i < ns.length; i++) {
             if (ns[i] > 3) {
                 // grow with enough signatures from the current set (R1..R3 stay members)
-                uint256 need = vault.threshold();
+                uint256 need = vault.signerCount() / 2 + 1; // C-3: a set change needs a majority
                 uint256[] memory by = new uint256[](need);
                 for (uint256 k = 0; k < need; k++) {
                     by[k] = k + 1;
@@ -33,6 +33,26 @@ contract SignersTest is VaultTestBase {
             assertEq(vault.threshold(), th[i], "threshold");
             assertEq(vault.unpauseThreshold(), un[i], "unpauseThreshold");
         }
+    }
+
+    /// C-3: from N = 14 the threshold (7) is below the majority (8); 7 signers cannot install a set.
+    function test_UpdateSigners_needsMajorityNotThreshold_C3() public {
+        _setSigners(_range(7), _r(1, 2), _none(), false);
+        _setSigners(_range(14), _r(1, 2, 3, 4), _none(), false);
+        assertEq(vault.signerCount(), 14);
+        assertEq(vault.threshold(), 7);
+        // seven colluders sign a set made of themselves
+        SignerSet memory own = _mkSet(_range(7), _none(), false);
+        bytes[] memory seven = _sigs(VaultHashes.hash(own), _r(1, 2, 3, 4, 5, 6, 7));
+        vm.expectRevert(abi.encodeWithSelector(IUsdcVault.NotEnoughSignatures.selector, 7, 8));
+        vault.updateSigners(own, seven);
+        assertEq(vault.signerNonce(), 2);
+        assertEq(vault.signerCount(), 14);
+        // eight is the majority and goes through
+        bytes[] memory eight = _sigs(VaultHashes.hash(own), _r(1, 2, 3, 4, 5, 6, 7, 8));
+        vault.updateSigners(own, eight);
+        assertEq(vault.signerNonce(), 3);
+        assertEq(vault.signerCount(), 7);
     }
 
     function test_UpdateSigners_rotatesKey_16_1_step11() public {

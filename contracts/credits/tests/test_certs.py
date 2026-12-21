@@ -188,6 +188,16 @@ def test_band_day_vectors_match_reference():
         assert certs.band_day(tuple(v["held"]), tuple(v["daySums"]), v["lastQualifying"], p, v["blocked"]) == v["bandDay"]
 
 
+def test_mint_price_vectors_match_reference():
+    """C-1: Mint carries min(deposit maxCsPrice, 10^12); every signed value is one Mint can parse and price."""
+    data = json.loads((REPO / "testvectors" / "certs.json").read_text())["mintPrice"]
+    assert data["max"] == str(certs.MAX_CS_PRICE) == "1000000000000"
+    assert len(data["clamp"]) == 8
+    for v in data["clamp"]:
+        assert str(certs.clamp_max_price(int(v["deposit"]))) == v["signed"]
+        assert int(v["signed"]) <= 2 ** 63 - 1 and int(v["signed"]) <= certs.MAX_CS_PRICE
+
+
 def test_mint_order_reference_hand_computed():
     """Mint's order (spec §5.5b step 3, R2), by hand: net + fee + conversion = amount in every case."""
     assert certs.mint_order(100_000_000) == (97_951_000, 51_999, 1_997_001)      # 2 % of 99.95, swap 0.001 of it

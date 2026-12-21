@@ -35,6 +35,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     uint256 public constant MIN_SIGNERS_FOR_DEPOSIT = 3;
     uint256 public constant MAX_SIGNERS = 64;
+    uint64 public constant MAX_CS_PRICE = 1e12; // csUSDC units per CS, Credits Amt.MAX_PRICE (C-1)
     uint256 public constant MAX_CAP = 1_000_000e6;
     uint256 public constant FOUNDER_CAP = 20_000e6;
     uint256 public constant DELAY_THRESHOLD = 1_000e6;
@@ -272,6 +273,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
         if (amount == 0) revert BadAmount();
         if (amount < minDeposit) revert BelowMinDeposit();
         if (creditsTo == bytes32(0)) revert ZeroCreditsTo();
+        if (maxCsPrice > MAX_CS_PRICE) revert MaxPriceTooHigh(); // C-1
         if (userUsdc + amount > effectiveCap()) revert CapExceeded();
 
         id = nextDepositId++;
@@ -561,11 +563,12 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
 
     // ------------------------------------------------------- signer updates
 
+    /// @notice A majority of the current signers (not `threshold()`, which is 7 from 14 signers: C-3 of the final review).
     function updateSigners(SignerSet calldata s, bytes[] calldata sigs) external nonReentrant refunded {
         _applyPending();
         if (s.nonce != signerNonce + 1) revert BadNonce();
         _validateSet(s);
-        _verifySigs(VaultHashes.hash(s), sigs, threshold());
+        _verifySigs(VaultHashes.hash(s), sigs, _signers.length / 2 + 1); // C-3: a majority, not T
         _applySet(s);
     }
 

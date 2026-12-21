@@ -176,6 +176,13 @@ def _param(v):
     return Decimal(v) if isinstance(v, str) else v
 
 
+def mint_price_vectors():
+    """C-1: the vault refuses maxCsPrice above `max`; a relayer signs Mint with min(deposit value, max)."""
+    ds = [0, 1, 30000, certs.MAX_CS_PRICE, certs.MAX_CS_PRICE + 1, 2 ** 63 - 1, 2 ** 63, 2 ** 64 - 1]
+    return {"max": str(certs.MAX_CS_PRICE),
+            "clamp": [{"deposit": str(d), "signed": str(certs.clamp_max_price(d))} for d in ds]}
+
+
 def cert_vectors():
     with open(os.path.join(REPO, "testvectors", "eip712.json")) as f:
         keys = json.load(f)["keys"]
@@ -189,7 +196,8 @@ def cert_vectors():
             "keys": [{"name": k["name"], "privateKey": k["privateKey"], "address": k["address"]} for k in keys],
             "vectors": vectors,
             "channels": channel_vectors(),
-            "bandDays": band_day_vectors()}
+            "bandDays": band_day_vectors(),
+            "mintPrice": mint_price_vectors()}
 
 
 def main(argv):

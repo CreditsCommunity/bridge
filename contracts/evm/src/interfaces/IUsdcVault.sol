@@ -88,6 +88,7 @@ interface IUsdcVault {
     error BadAmount();
     error BelowMinDeposit();
     error ZeroCreditsTo();
+    error MaxPriceTooHigh();
     error CapExceeded();
     error TransferMismatch();
     error NotFounder(address founder);

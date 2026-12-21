@@ -68,12 +68,12 @@ def build_max(env):
     # 1. the withdrawals, at N = 3 (a majority is 2)
     for w in range(BURNS):
         assert relay(env, sg.cert("Burn", cenv.burn_values(w, ALICE, 1_000_000 + w), signers=[0, 1])) == "applied"
-    # 2. the history: SETS sets of 64 new keys (the first by 2 of 3, the others by T = 7 of 64)
+    # 2. the history: SETS sets of 64 new keys (the first by 2 of 3, the others by a majority, 33 of 64)
     keysets = [list(K0)]
     nonce = 0
     for s in range(SETS):
         ks = certs.make_keys(64, f"cb-set-{s}")
-        cert = sg.signer_set(nonce + 1, cenv.members(ks), signers=[0, 1] if nonce == 0 else list(range(7)))
+        cert = sg.signer_set(nonce + 1, cenv.members(ks), signers=[0, 1] if nonce == 0 else list(range(33)))
         assert relay(env, cert) == "applied"
         nonce += 1
         sg = signer(ks)

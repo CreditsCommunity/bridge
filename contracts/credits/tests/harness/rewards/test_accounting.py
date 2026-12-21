@@ -97,11 +97,11 @@ def test_eligible_member_whole_epoch_80_percent(deploy, clock):
     """Eligible: a member of the copy for the whole epoch, Active, with done >= 80 % of expected (nothing expected counts
     as 100 %); the sources add up, and the digests' own participation counts too."""
     y = setup(deploy, clock)
-    # a 15th member joins in epoch 0 (set 1 at T = 7 of the old copy): not a member for the whole epoch
+    # a 15th member joins in epoch 0 (set 1 at the majority, 8, of the old copy): not a member for the whole epoch
     newcomer = rwenv.members(certs.make_keys(1, "y-late"))
     late = certs.Member(newcomer[0].signer, cm.key("y-late-node"), newcomer[0].evm)
     assert y.relay_status(3000, 300, late.node, rwenv.ACTIVE) == "applied"
-    assert y.c.relay(y.relayer, y.signer.signer_set(1, y.members + [late], signers=list(range(7)))) == "applied"
+    assert y.c.relay(y.relayer, y.signer.signer_set(1, y.members + [late], signers=list(range(8)))) == "applied"
     assert y.state()["n"] == 15
     y.epoch_end(0)
     rows = {i: (10, 10) for i in range(14)}

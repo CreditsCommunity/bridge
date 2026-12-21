@@ -175,7 +175,7 @@ def test_history_bound_2048_set_still_applies(deploy, clock):
     for s in range(33):
         n = 64
         ks = certs.make_keys(n, f"c-bulk-{s}")
-        signers = list(range(2)) if len(signer.keys) == 3 else list(range(7))
+        signers = list(range(2)) if len(signer.keys) == 3 else list(range(33))
         cert = signer.signer_set(nonce + 1, cenv.members(ks), signers=signers)
         assert c.c.relay(c.relayer, cert) == "applied"
         nonce += 1

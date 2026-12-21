@@ -76,7 +76,7 @@ def test_full_history_and_claims(deploy, clock):
     signer, nonce = c.signer, 0
     for s in range(32):
         ks = certs.make_keys(64, f"c-full-{s}")
-        cert = signer.signer_set(nonce + 1, cenv.members(ks), signers=list(range(2)) if nonce == 0 else list(range(7)))
+        cert = signer.signer_set(nonce + 1, cenv.members(ks), signers=list(range(2)) if nonce == 0 else list(range(33)))
         assert c.c.relay(c.relayer, cert) == "applied"
         nonce += 1
         signer = certs.TestSigner(ks, chain_id=137, bridge=cenv.REG, vault=cenv.VAULT)

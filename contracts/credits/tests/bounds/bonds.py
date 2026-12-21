@@ -184,13 +184,13 @@ def build_max(env):
     lm = [certs.Member(k.address.lower(), cm.key(f"bb-loose-{i}"), k.address.lower()) for i, k in enumerate(loose)]
     ms1 = set0 + [others[0].member(17)] + [r.member() for r in others[1:]] + lm[:5]
     ks1 = [r.keys[0] for r in founders] + [others[0].keys[17]] + [r.keys[0] for r in others[1:]] + loose[:5]
-    assert b.relay(b.signer.signer_set(1, ms1, signers=list(range(7)))) == "applied"
+    assert b.relay(b.signer.signer_set(1, ms1, signers=list(range(16)))) == "applied"
     b.signer = certs.TestSigner(ks1, chain_id=benv.CHAIN, bridge=benv.REG, vault=benv.VAULT)
     x = others[1]
     i = ms1.index(x.member())
     ms2, ks2 = list(ms1), list(ks1)
     ms2[i], ks2[i] = lm[5], loose[5]
-    assert b.relay(b.signer.signer_set(2, ms2, signers=list(range(7)))) == "applied"
+    assert b.relay(b.signer.signer_set(2, ms2, signers=list(range(33)))) == "applied"
     b.signer = certs.TestSigner(ks2, chain_id=benv.CHAIN, bridge=benv.REG, vault=benv.VAULT)
     b.ok(RELAYER, "leaveBond", *b.leave_args(x, n["keys"]))
     clock.advance(hours=1)
@@ -246,7 +246,7 @@ def lazy16(env, b, founders, unsettled, ms2):
         i = ms3.index(r.member())
         ms3[i] = certs.Member(fresh[j].address.lower(), cm.key(f"bb-lazy-{j}"), fresh[j].address.lower())
         ks3[i] = fresh[j]
-    assert b.relay(signer.signer_set(3, ms3, signers=list(range(7)))) == "applied"
+    assert b.relay(signer.signer_set(3, ms3, signers=list(range(33)))) == "applied"
     b.signer = certs.TestSigner(ks3, chain_id=benv.CHAIN, bridge=benv.REG, vault=benv.VAULT)
     clock.advance(hours=1)
     assert b.view(3) == "applied"                                   # removedFromVaultAt of the 11

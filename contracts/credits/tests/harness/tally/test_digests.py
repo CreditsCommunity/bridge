@@ -106,7 +106,7 @@ def test_same_hash_repeat_recounts_after_t_drop(deploy, clock):
     for i in range(6):
         assert y.digest(i, h, hx(1)) == f"pending {i + 1}"
     assert y.digest(0, h, hx(1)) == "pending 6"
-    assert y.c.relay(y.relayer, y.signer.signer_set(1, y.members[:11], signers=list(range(7)))) == "applied"
+    assert y.c.relay(y.relayer, y.signer.signer_set(1, y.members[:11], signers=list(range(8)))) == "applied"
     assert y.state()["t"] == 6 and y.state()["n"] == 11
     assert y.digest(0, h, hx(1)) == "accepted"
     assert y.digest(1, h, hx(1)) == "accepted"

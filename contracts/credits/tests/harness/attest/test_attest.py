@@ -242,7 +242,7 @@ def test_same_payload_reevaluates_other_limit(deploy, clock):
     a.refused(1, day, K_PART, report(day, [3]), "limit")
     assert a.attestation(K_PART, day)["hashes"][0]["count"] == 6
     # the copy drops to 11 members (T = 6): the same payload again is accepted at once
-    assert a.c.relay(a.relayer, a.signer.signer_set(1, a.members[:11], signers=list(range(7)))) == "applied"
+    assert a.c.relay(a.relayer, a.signer.signer_set(1, a.members[:11], signers=list(range(8)))) == "applied"
     assert a.report_days()["days"] == []
     assert a.attest(0, day, K_PART, p) == "accepted"
     assert a.report_days()["days"] == [day]
@@ -263,7 +263,7 @@ def test_conditions_resend_reevaluates_after_the_copy_shrinks(deploy, clock):
     a.attest(13, d, K_COND, "112:uuuu")
     assert a.attest(0, d, K_COND, "113:1111") == "pending 14"           # nothing new, T = 7 still not met
     assert a.conditions(113)["today"] == "uuuu"
-    assert a.c.relay(a.relayer, a.signer.signer_set(1, a.members[:11], signers=list(range(7)))) == "applied"
+    assert a.c.relay(a.relayer, a.signer.signer_set(1, a.members[:11], signers=list(range(8)))) == "applied"
     a.refused(0, d, K_COND, "113:0000", "limit")
     assert a.attest(0, d, K_COND, "113:1111") == "accepted"             # T = 6 now: the six yes votes decide
     c = a.conditions(113)

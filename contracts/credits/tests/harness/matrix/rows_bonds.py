@@ -1,5 +1,5 @@
 """Bonds' rows of the certificate matrix (plan Tasks 12-14): Genesis (more than half of set 0, every set-0 bond bound),
-SignerSet (T of the copy, the vault's rule), RelayerStatus (majority, per-wallet seq), FalseClaim (majority,
+SignerSet (a majority of the copy, the vault's rule since revision 9.10), RelayerStatus (majority, per-wallet seq), FalseClaim (majority,
 falseId once in a 2,048-bit done-set; the genesis locked every founder, so it slashes), VaultView (T, hour newer),
 BondClear (two thirds, (nodeWallet, exitNonce) once) and Decision of kinds bond (two thirds, at once), reserve
 (`uphold`, two thirds, at once), bondRelease (majority, 7 days) and block (majority, at once).

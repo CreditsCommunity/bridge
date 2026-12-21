@@ -2,11 +2,11 @@
 public calls, and every method and getter timed at that state on both executors.
 
 The state at the bounds: a copy of 64 members (a genesis of 16 founders, since a set 0 of 64 does not fit the 4,096 B
-payload of Genesis, then SignerSet 1 with the 64); 1,024 claims of 1 CS (kind-1 credits at
+payload of Genesis, then SignerSet 1 with the 64); 768 claims of 1 CS and 256 payout claims (buys stop at 768, the last 256 slots are for rewards, I-2; kind-1 credits at
 0.000001, one per wallet, each with one maker debit: 512 debit records kept, 256 applied credits, the 24-hour
 window); a full book of 1,000 asks (999 of 10 CS at 0.000001 and the feeder ask at 0.000002, the worst); four open
-epochs with slices in their pots and 256 pending payout entries (four parts of 64 wallets for epoch 0, no claim
-slot free); three days of accumulators; four channel ends and two snapshots.
+epochs with slices in their pots and 256 payout entries (four parts of 64 wallets for epoch 0, paid into the 256 reserved
+claim slots); three days of accumulators; four channel ends and two snapshots.
 
 Timed (spec §5.11 bounds, the brief of Task 11): `relay ExchangeCredit` filling 50 asks at 0.000001; a slice of 25
 fills; `relay Payout` of 64 wallets; `relay BandDay` with 33 and 64 signatures; `relay SignerSet` (nonce 2) with 43 and 64
@@ -97,7 +97,7 @@ def build_max(env):
     # the book: 999 asks of 10 CS at 0.000001 (20 per maker wallet)
     for i in range(n["asks"] - 1):
         env.ok(maker(i // PER_WALLET), "payable", env.D("10"), env.h.v_bytes(b"ask|0.000001"))
-    # epochs 0..3 with a slice each; the parts of epoch 0 pend (no claim slot)
+    # epochs 0..3 with a slice each; the parts of epoch 0 fill the reserved claim slots
     for e in range(4):
         clock.set(max(clock.now, xenv.T0 + e * EPOCH + DAY))
         relay(env, credit_cert(cid, 2, b"\0" * 32, 1))                  # 1 CS of the first ask into pot e
@@ -137,9 +137,9 @@ def calls(env):
         Call("relay ExchangeCredit, 64 signatures", RELAYER, "relay",
              args(credit_cert(cid, 0, claim(1), 1_000_000, signers=None)), Answer("applied")),
         Call("relay Payout, 64 wallets, 64 signatures", RELAYER, "relay", args(payout_cert(0, part, wallets, None)),
-             Answer("pending" if full else "applied"), state="payout"),
+             Answer("applied"), state="payout"),
         Call("relay Payout, retry of 64 pending", RELAYER, "relay", args(payout_cert(0, 0, [payee(k) for k in range(64)])),
-             Answer("pending" if full else "applied") if full else Refused("done: part paid")),
+             Refused("done: part paid")),
         Call("relay BandDay, 33 signatures", RELAYER, "relay", args(SIGNER.cert("BandDay", band, signers=FIRST)),
              Answer("applied")),
         Call("relay BandDay, 64 signatures", RELAYER, "relay", args(SIGNER.cert("BandDay", band)), Answer("applied")),

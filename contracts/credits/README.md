@@ -995,8 +995,8 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   executed list, two thirds, at once; Task 14 fix round 1) drops that list's unpaid entries, whose CS stay in the
   reserve: a list paying a contract can never be paid (the node fails the emitting call) and would otherwise keep its
   slot for good; a list that does not exist `state`. `payReserve(proposalId, index)`
-  re-checks each entry at payment time: a reimbursement is capped at the **free reserve** (what is left of every slash
-  not under appeal, less its unpaid share) and spends the slashes oldest first, never below an unpaid share. A slash
+  re-checks each entry at payment time: a reimbursement is paid only when the **free reserve** (what is left of every slash
+  not under appeal, less its unpaid share) covers it, in full (`state` otherwise, the entry stays unpaid: final review I-3), and spends the slashes oldest first, never below an unpaid share. A slash
   is **settled** when nothing is left: its bond record is then compacted (the wallet may bond again) and its record
   may be evicted; an unsettled slash keeps its bond record, so at most 64 are unsettled and the 257th slash always
   evicts the oldest settled record. `bond` (two thirds, at once, key `""`, CS with 6 decimals, ≥ `MIN_BOND` `cap`): a
@@ -1305,7 +1305,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 
 | Method | Returns | Answer or effect |
 |---|---|---|
-| `cancelAsk(long id)` | `void` | by its owner, in every state of Normal: its CS return (returnCs). |
+| `cancelAsk(long id)` | `void` | by its owner, in every state of Normal: its CS are emitted to the caller at once (payOut; below 0.001 CS to the dust), never through a claim (final review I-2). |
 | `deliverCs(String wallet)` | `void` | , by anyone: the wallet's claim in one emitted transfer to the wallet itself. |
 | `claimCs()` | `void` | deliverCs for the caller. |
 | `getState()` | `String` | state\|copyNonce\|asks\|claims\|nextDebitId\|bandDay. |
@@ -1543,6 +1543,22 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   source, the relayers' archives, re-execution of the source). The one way the debit channel can stop for good, a shortfall after a bug,
   has `voidShortfall` (item 28).
 
+**Revision 9.10 (final review)**
+
+- **Signer sets need a majority (C-3).** Every copy, and the vault, applies a `SignerSet` only with a majority of the current set; `T`
+  (7 from N = 14) is below it. A coalition below the majority cannot install a set of its own, so the "majority" and "two thirds" of every
+  check below stay what they say. Relayers collect a majority (not `T`) of signatures before relaying a set to the copies.
+- **Bonds' two thirds count what is at stake (C-2).** For `bond` and `reserve` decisions Bonds requires `ceil(2N'/3)` with `N'` = members
+  of its copy + ex-members whose bond it still holds locked (slashed and unsettled, or not yet cleared by a `BondClear`), from its own
+  records. A slash that shrinks the copy no longer lowers the bar of its own appeal: at N = 7 the victim counts and an `uphold` needs 5 of
+  the other 6. An honest leaver raises the reserve bar by one until its `BondClear` applies (about 30 days). This **closes the delayed
+  two-thirds attack** (wait 90 days, fabricate, uphold at the smaller N); Gov's 90-day departed rule stays but is no longer load-bearing.
+- **Open (I-4).** Registry's eight `Applied` slots can be held for the cost of fees (cancel and re-apply); deferred to the relayer phase
+  (spec §14.2 item 4).
+- **Claim slots (I-2).** Buys and conversions leave the last 256 of the 1,024 claim slots to rewards and returned asks; `cancelAsk`
+  emits at once. A contract-owned maker could still take reserved slots through evictions (at least 10 CS each; spec §14.2 item 5).
+- **Parked minors.** See the final fix report.
+
 **Accepted costs of revision 9.6**
 
 - **Item 25, slashing by certificate.** Anyone proves a false signature in Custody with no certificate, but confiscating the bond
@@ -1567,13 +1583,10 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
 - **Item 38, a fabricated `FalseClaim`.** A colluding majority can slash an honest key; the slashed relayer appeals within 30 days and
   the slash is returned 60 days after the appeal unless a two-thirds `uphold` arrives first. A payout of the reserve (`<id>:r`, `<id>:p`,
   `pool|<wallet>`) is not possible while a slash is under appeal; at N = 3 two colluders can uphold and reimburse themselves at most the
-  reserve, at N = 7 four colluders cannot uphold.
-- **The delayed two-thirds attack.** A colluding majority drops an honest member from the signer set, then withholds that member's
-  `BondClear` for more than 90 days. Once the departure no longer counts in Gov's two-thirds N (it counts for 90 days), the majority
-  fabricates a `FalseClaim` against the still-locked bond and upholds it with the smaller N. Mitigations today: the fabricated
-  `FalseClaim` trips the watchdog's reverse check (a claim Custody never recorded), which pauses the vault and Token and publishes the
-  evidence, and the withheld `BondClear` is visible for the whole 90 days. Open for the final review: count a departed node in N until
-  its bond is cleared, not for a fixed 90 days.
+  reserve, at N = 7 four colluders cannot uphold (since revision 9.10 also not through a certificate signed over the shrunk copy: Bonds
+  counts the slashed node in N until the slash is settled).
+- **The delayed two-thirds attack: closed in revision 9.10** (final review C-2). It needed the departure to stop counting; Bonds now
+  counts every ex-member whose bond it still holds, with no waiting period (see "Revision 9.10" above).
 
 **Carried from the legacy bridge**
 

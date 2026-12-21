@@ -19,6 +19,8 @@ The single-contract `CsUsdcBridge` of spec revision 8 is frozen, unchanged, in [
 | `tools/size_table.py` | Builds and measures every contract (CI `size` and `reproducible`) |
 | `tools/verify_deploy.py` | Checks a deployed contract against the rebuild of `gen/NAME.java` at its commit |
 | `tests/network/deploy_probe_net.py` | The size calibration on the private network (CI `deploy-probe`) |
+| `tests/network/bridge_contract_net.py`, `tests/relay/network_transport.py` | The ten contracts on the private network: deploys, verification, the relay scenario over the node API, state hashes, a restart (CI `network`, Task 37); the same scenario runs on the executor harness (`tests/harness/multi/test_network_scenario.py`) and, against a stand-in node API, as `test_network_dryrun.py` (`CREDITS_DRYRUN=1`) |
+| `tools/ci_plan.py` | Which harness groups a push runs (the touched contracts; everything for lib, tools, the workflow) |
 | `tests/unit.sh`, `tests/unit/common/`, `tests/unit/<group>/` | Java unit tests per group (zero-dependency runner) |
 | `tests/stubs/` | Compile-only stubs of the executor API (`v3.SmartContract`, `v1` token interfaces, `@Getter`), built into `tests/stubs-classes` |
 | `tests/test_assemble.py`, `tests/test_build.py` | Tests of the assembler and of the build |
@@ -489,6 +491,50 @@ python3 contracts/credits/tools/verify_deploy.py --api HOST:PORT --address B58 -
 It rebuilds `gen/NAME.java` at the commit with the constants (the pinned JDK) and exits 0 when every class
 equals the node's `byteCodeObjects`, the stored `sourceCode` equals the pointer source, and the address
 derives from the deployer, the inner id and the byte code sorted by class name.
+
+## The ten contracts on the private network (Task 37)
+
+CI job `network` (dispatch with `network: true`, about 2 hours, run on the private network of CreditsCommunity/node:
+`ci/testnet/run.sh`, 5 nodes, odd nodes the community executor and even nodes the official 1518, n5 stopped and restarted
+at sequence 3200). `tests/network/bridge_contract_net.py` runs as the node's `tokens.py` (the action `credits-testnet`
+copies it over `ci/testnet/tokens.py`), on `tests/relay/network_transport.py`: a `NetworkTransport` that gives
+`Bridge10`, `RelaySim`, the vault model and the invariants of Tasks 34-35 the same `call`/`get` interface as the executor
+harness, but as wallet-signed `TransactionFlow` transactions through node 1. Every key is generated in the run.
+The variant is `EVM_CHAIN_ID=31337`, `BOND_INITIAL=1000`, `MIN_BOND=500`, `BOND_MIN_PAYMENT=100`.
+
+The scenario: Registry and Bonds (wave 1), bootstrap, the other eight (wave 2); after each deploy `SmartContractGet` on
+all 5 nodes (a divergence on an even node only is the 1518 constants race, N14, and the deploy is re-run);
+`verify_deploy.py` on all ten; `Genesis` to the ten and `getGenesis()` equal on the ten contracts and on every node; an ask,
+two deposits with conversion (two hops), a burn, a `toExchange` buy with `deliverCs`, a `post` to Registry read back with
+`TransactionsGet`, a false claim proved in Custody (`FalseClaim`, `Slashed`, `SignerSet 1` to nine copies), a `BandDay`
+after UTC midnight (the scenario waits for midnight when it is at most 75 minutes away, otherwise records it as not
+exercised), every channel aligned, state hashes of the ten contracts on all 5 nodes and `balanceOf` per node after the
+restart. The decision certificates carry `executedAt` = the network's clock (block time). Limitation: no Gov proposal is
+exercised, because the voting window is 14 days; those flows stay in the harness (`harness/multi/test_governance.py`).
+
+`harness/multi/test_network_scenario.py` runs the same scenario on the executor harness (in the `multi-network-scenario`
+shard); `harness/multi/test_network_dryrun.py` (`CREDITS_DRYRUN=1`) runs the network code path against a stand-in for the
+node API built on the executor harness, to find test-side errors without a 2-hour run.
+
+**Result, run 50688599645 (2026-12-20, commit 4a05985): green, 0 failures, 0 findings.**
+
+| TO VERIFY (§13.2) | Answer |
+|---|---|
+| 1. Block time during re-execution by a node that syncs | n5 was stopped for 44 s at sequence 3200 and restarted; 166 calls were sent while it was down and after; at the end the state hash of all ten contracts is equal on all 5 nodes (so n5 re-executed the blocks it missed with the block times of the others), and `balanceOf` is equal on every node |
+| 2. Amounts with many decimals through the `double` of `sendTransaction` | `deliverCs` of a claim of 2277.700020 CS: Alice received 2277.700020 CS exactly, with the contract's 6-decimal amounts |
+| 4. How the API reports failed calls | No `relay` failed in this scenario (all 100+ answered `applied`, status 0). Found instead: a `forgetNewState` getter that reads `getBlockchainTimeMills()` (`getTime`, `getMarket`, `getBandDay`, `getCertDone`, ...) is answered with status 0 and the value `Credits Node error: Failure: `; the same method sent as a signed call (`forgetNewState` false) answers with the value. `NetworkTransport` re-sends such a getter as a call from the master (96 `getTime`, 40 `getMarket`, ... in this run) |
+| 7. The token cache shows csUSDC balances | Partly. `TokenInfoGet` totalSupply 150.1 = `totalSupply()`. `TokenBalancesGet` lists a wallet only after a standard `transfer(String, amount)` or `transferFrom` call (node `api/src/tokens.cpp`, `initiateHolder`): Alice 15.951 = `balanceOf`; the seller (114.884001) and Carol (18.95), credited only by relays (`ExchangeDebits`), are not listed, and `TokenInfoGet` reports 1 holder. Explorers and wallets that read the token cache will not show csUSDC held through relays until the holder makes a transfer |
+| 17. Relay latency | Time from the submission of a certificate until the target answered `applied`, in seconds, 12 relays: all 6.3 / median 6.8 / 58.0 max; credit to Exchange 6.4, debit back 6.5, `Burn` to Custody 6.5 (6.3-6.7), `Mint` 7.2, `MintOrder` 11.9 (7.1-16.6), `FalseClaim` 7.0, `SignerSet` to nine copies 58.0 (one set); the relay itself is one block, about 2 s of consensus plus the poll |
+| 19. `TransactionsGet` returns the arguments of `post` | Yes: the `post` to Registry is found with `smartContract.method == "post"` and its three arguments (type, key, signature) |
+| 21. Deploy fee and relay fees | 14.3039 CS for each of the ten (88-91 KB streams, the 50-100 KiB level); every relay costs 0.01757 CS (a `Mint` 0.01767-0.01774), a `SignerSet` to nine copies 0.158 CS |
+
+Other results: `verify_deploy.py` matched all ten; every one of the 28 channels is aligned; the `BandDay` applied (day 20807 to
+20808); the Cert `executedAt` was accepted by every contract. Runs 50654662238, 50670050105, 50671420281 and
+50672877481 (the last one cancelled by hand near its end) were the test-side fixes before it: the repository path of a script
+run as `tokens.py`, the getter block-time answer, the token-cache rule above.
+`Caller` and `CallerDeclared` "contract-to-contract call failed" lines in `contracts.log` come from the node's own legacy probe
+(`ci/testnet/contracts.py`, `CONTRACTS=1`), which expects them: contract-to-contract calls fail on mainnet today and the probe
+only checks that every node fails them alike, also after the restart.
 
 ## Harness on the deployable bytes
 
@@ -1098,12 +1144,14 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
 | `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`, `registry`) |
-| `size` | `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
-| `reproducible`, `reproducible-compare` | Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
+| `size` | Dispatch only. `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
+| `reproducible`, `reproducible-compare` | Dispatch only. Every contract built on `ubuntu-24.04` and `ubuntu-22.04`; `sha256_classes` must be equal |
 | `harness` | Per group (matrix; one entry per contract, and the four `multi-*` shards of the ten-contract harness `harness/multi`, Tasks 34-35): pytest on the official 1518 and the community jar, then `compare_traces.py`; then the same tests on the unpruned text (`CREDITS_UNPRUNED=1`) on both jars, traces compared with the pruned run's (Decision 23). The `lib` group also runs the certificate matrix `harness/matrix` (rows from `matrix/rows_<contract>.py`; declared checks run, the others are skipped; Exchange's `Genesis` and `SignerSet` rows from Task 9, `ExchangeCredit` from Task 10, `BandDay` and `Payout` from Task 11; Bonds' `Genesis`, `SignerSet` and `RelayerStatus` from Task 12, `FalseClaim` from Task 13, `VaultView`, `BondClear` and `Decision` of kinds `bond`, `reserve`, `bondRelease` and `block` from Task 14; Token's `Genesis`, `SignerSet`, `VaultView`, `MintOrder`, `Decision` of kind `block` and `Mint` refused `state` from Task 15, `ExchangeDebits` and `Decision` of kinds `param`, `migration` and `voidShortfall` from Task 18; Mint's `Genesis`, `SignerSet`, `VaultView` and `Mint` (submitted with `mint`, `Row.method`) from Task 20, `Decision` of kinds `block`, `param`, `minDeposit` and `conflict` from Task 21; Custody's `Genesis`, `SignerSet`, `Burn` and `Decision` of kind `param` from Task 22) |
 | `bounds-plan`, `bounds` | After `harness`: `tools/bounds_matrix.py` picks the contracts whose `gen/<C>.java` or `tests/bounds/<c>.py` changed (all of them when `perf_bounds.py` or `tests/bounds/__init__.py` changed, on `main`, or when `github.event.before` is zero or unknown; a dispatch measures its `bounds` input: a contract or `all`; `all-heap` runs the separate `bounds-heap` job, Task 36), then `perf_bounds.py` per contract on both jars (`--reps 20 --xint`), `compare_traces.py`, the table in the job summary; timeout 240 min |
 | `deploy-probe` | Dispatch with `deploy_probe: true`: the private-network deploys of `CsUsdcProbe` (Deploy, above) |
 | `legacy`, `legacy-harness`, `legacy-bounds` | The frozen `CsUsdcBridge`, on a dispatch with `legacy: true` only |
+| `plan` | `tools/ci_plan.py`: the harness matrix of the run. A push runs the groups of the contracts it touches (by path: `src/<c>/`, `gen/`, `tests/harness/<c>/`, `tests/unit/<c>/`, `tests/bounds/<c>.py`); a change to lib, shared modules, tools, the other tests, the workflow or its actions runs every per-contract group; the `multi-*` shards never run on a push (dispatch with `multi: true`) |
+| `network` | Dispatch with `network: true`: the ten contracts on the private network (Task 37, below); about 2 hours |
 | `legacy-network` | Dispatch with `legacy: true` and `network: true`; blocked (above the 100 KiB deploy limit) |
 
 ## Residual risks

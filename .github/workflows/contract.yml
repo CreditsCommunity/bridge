@@ -114,6 +114,10 @@ jobs:
       - name: Bounds framework and its CI selection (no executor)
         run: python3 -m pytest contracts/credits/tests/test_perf_bounds.py -q -p no:cacheprovider
 
+      # the README's "Relayer interface" tables against javap -public of the ten contracts (plan Task 38)
+      - name: Relayer interface tables match the contracts
+        run: python3 contracts/credits/tests/check_interface.py
+
   vectors:
     name: Certificate vectors (regenerated, independently checked) and certs.py
     runs-on: ubuntu-24.04

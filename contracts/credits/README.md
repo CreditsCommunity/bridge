@@ -23,6 +23,7 @@ The single-contract `CsUsdcBridge` of spec revision 8 is frozen, unchanged, in [
 | `tools/ci_plan.py` | Which harness groups a push runs (the touched contracts; everything for lib, tools, the workflow) |
 | `tests/unit.sh`, `tests/unit/common/`, `tests/unit/<group>/` | Java unit tests per group (zero-dependency runner) |
 | `tests/stubs/` | Compile-only stubs of the executor API (`v3.SmartContract`, `v1` token interfaces, `@Getter`), built into `tests/stubs-classes` |
+| `tests/check_interface.py` | The "Relayer interface" tables of this README against `javap -public` of the ten contracts (CI `assemble`, Task 38) |
 | `tests/test_assemble.py`, `tests/test_build.py` | Tests of the assembler and of the build |
 | `tests/harness/` | Scenario tests on the executor harness, per group (`lib/`, later one per contract), on the deployable bytes |
 | `tests/variants.py`, `tests/compare_traces.py` | Constants applied to a source; traces of two executor jars compared |
@@ -1141,7 +1142,7 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 
 | Job | What |
 |---|---|
-| `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py` |
+| `assemble` | `assemble.py --check` (pruned, with the pinned JDK), `test_assemble.py`, `test_prune.py` and `test_perf_bounds.py`; `tests/check_interface.py` compares the "Relayer interface" tables below with `javap -public` of the ten contracts |
 | `vectors` | `gen_certs.py` regenerates `testvectors/certs.json` (diffed); `verify_eip712.py` checks `certs.json`, `eip712.json` and `bind.json`; `tests/test_certs.py` |
 | `unit` | `unit.sh` per group (matrix; `lib`, `exchange`, `bonds`, `token`, `mint`, `custody`, `registry`) |
 | `size` | Dispatch only. `test_build.py` and `test_verify_deploy.py`, then every contract built and measured; a non-test contract whose `stream` is above 100,352 B fails, byte code above 90,000 B is flagged; table in the job summary |
@@ -1153,6 +1154,374 @@ otherwise), `tests/unit/common/*.java` and `tests/unit/<group>/*.java`, then run
 | `plan` | `tools/ci_plan.py`: the harness matrix of the run. A push runs the groups of the contracts it touches (by path: `src/<c>/`, `gen/`, `tests/harness/<c>/`, `tests/unit/<c>/`, `tests/bounds/<c>.py`); a change to lib, shared modules, tools, the other tests, the workflow or its actions runs every per-contract group; the `multi-*` shards never run on a push (dispatch with `multi: true`) |
 | `network` | Dispatch with `network: true`: the ten contracts on the private network (Task 37, below); about 2 hours |
 | `legacy-network` | Dispatch with `legacy: true` and `network: true`; blocked (above the 100 KiB deploy limit) |
+
+## Relayer interface
+
+The reference the relayer plan (its Task 37) is reconciled with: every public method of the ten contracts, the formats of
+their answers, the certificate keys and leaves, the channels and the digest layout, and the rules a relayer follows.
+`tests/check_interface.py` compiles `gen/` against the executor stubs, reads `javap -public` of each contract and fails
+when a method or its parameter types differ from the tables below (CI `assemble`). The answers are the Javadoc of the
+getters in `gen/`; the spec (§5, §7) is the rule when they differ.
+
+### Conventions
+
+- **Text and JSON.** Token, Mint, Custody, Bonds, Exchange and Attest answer `|`-separated text (several records joined by
+  `\n`; a field that is a list is comma-joined); Tally answers text everywhere except `getSnapshot` and `getChannels`;
+  Registry, Rewards and Gov answer compact JSON with keys in a fixed order. `getSnapshot` and `getChannels` are JSON in
+  Registry, Tally, Rewards and Gov and text in the other six. A missing record answers `""`.
+- **Numbers.** CS and csUSDC amounts have 6 decimals; in the relay fields of a record a wallet is `0x` hex when it is a key
+  (a node wallet or an EVM address) and base58 in the certificate keys; list getters take `count` at most 100.
+- **Block time.** A getter that reads `getBlockchainTimeMills()` (`getTime`, `getMarket`, `getBandDay`, `getCertDone`, the
+  getters that apply lazy work, and others) fails as a plain getter on a real node: the node answers status 0 and the value
+  `Credits Node error: Failure: ` (Task 37, run 50688599645). Send such a call as a signed call (`forgetNewState` false), or
+  use the relayer's own clock; the executor harness does not show this.
+- **Errors.** A refused call throws an error whose text starts with the word of [spec §5.13](../../docs/spec.md#513-errors)
+  (`state`, `time`, `limit`, `done`, `mismatch`, `signature`, `threshold`, ...); a `relay` that is not an error answers the
+  word of the answer set (`applied`, `pending <ms>`, `late`, ...).
+- **csUSDC in the node's token cache.** The node lists a token holder only after a standard `transfer` or `transferFrom`
+  (`api/src/tokens.cpp`, `initiateHolder`). A wallet credited only by relays (`MintOrder`, `ExchangeDebits`) is not in
+  `TokenBalancesGet` and `TokenInfoGet` does not count it, although `balanceOf` is right (Task 37). Wallets and explorers that
+  read the token cache miss such balances; `register()` on Token lists the caller.
+
+### Methods every contract has
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `relay(String type, String fields, String payload, String sigs)` | `String` | Applies one certificate ([§5.4](../../docs/spec.md#54-certificates)): `type` its name, `fields` the struct fields after `bridge` comma-joined in catalogue order, `payload` the payload or `""`, `sigs` the signatures. Answers the word of its result (`applied`, `pending <ms>`, `done`, `late`, `received`, `stale`, `limit: ...`) or throws. Every call runs the contract's due lazy updates first. |
+| `payable(BigDecimal amount, byte[] userData)` | `String` | Only Bonds (user data `bond`) and Exchange (user data `ask\|<price>`) take CS; every other contract throws `state` and the node returns the payment. |
+| `getSignerSet(long nonce)` | `String` | The signer set of that nonce as the vault signs it, `""` when not applied (Registry: the recorded set, source of truth). |
+| `getGenesis()` | `String` | The hash of the applied `Genesis` (`""` before it); equal in all ten contracts after the genesis. |
+| `getSnapshot()` | `String` | The hourly snapshot, see "Snapshots and the digest" below: the last two periods, oldest first. |
+| `getChannels()` | `String` | One entry per channel end in table order: `channel`, `role` (`source`, `target`), `counter`, `acc` (`0x` + 64 hex). Text `channel\|role\|counter\|acc` lines or JSON `[{"channel","role","counter","acc"}]`. |
+| `getTime()` | `long` | `max(block time, last time the contract saw)`; a block-time getter (see Conventions). |
+| `getCertDone(String type, String key)` | `String` | By the keys of "Certificate keys" below: `none`, `applied`, `pending <ms>`; on a channel target exactly one of `none`, `pending <ms>`, `applied`, `late`, `received`, `stale`. A type the contract does not carry throws `state`. |
+
+### Per contract
+
+Methods that every contract has are in the table above and not repeated. A `|` in an answer is the text separator.
+
+#### Token (`CsUsdcToken`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `getName()` | `String` | `Credits Bridged USDC`. |
+| `getSymbol()` | `String` | `csUSDC`. |
+| `getDecimal()` | `int` | 6. |
+| `totalSupply()` | `BigDecimal` | Total supply, 6 decimals (token standard). |
+| `balanceOf(String owner)` | `BigDecimal` | Balance of a wallet (token standard); 0 for an unknown wallet. |
+| `allowance(String owner, String spender)` | `BigDecimal` | Allowance of `spender` over `owner` (token standard). |
+| `transfer(String to, BigDecimal amount)` | `boolean` | Standard transfer; registers the holder in the node's token cache. |
+| `transferFrom(String from, String to, BigDecimal amount)` | `boolean` | Standard transfer from an allowance. |
+| `approve(String spender, BigDecimal amount)` | `void` | Standard approval. |
+| `burn(BigDecimal amount)` | `boolean` | Always refused: csUSDC is burnt only by burnForEvm, which records the withdrawal. |
+| `setFrozen(boolean frozen)` | `boolean` | Always refused: there is no admin. |
+| `register()` | `void` | Registers the caller as a token holder in the node's token cache (no ledger change). |
+| `burnForEvm(BigDecimal amount, String evmAddress)` | `long` | the caller first (its key); amount ≥ minWithdrawal and above the fee (`amount`); net = amount − bridgeFee (no fee while blocked) ≤ vaultView.dailyCap (`cap`: a larger withdrawal is split); |
+| `migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress)` | `long` | only while blocked with a migration target (`state`), from 7 days after the migration decision arrived (`time`); the caller first (its key); |
+| `toExchange(BigDecimal amount, BigDecimal maxPrice)` | `long` | 1 ≤ amount ≤ vaultView.dailyCap and maxPrice 0-10^6 (0 = any), at most 6 decimals (`amount`); the R1 room (`limit`, Decision 11); a balance of amount (`amount`). Every check before any change. |
+| `pause(String reason)` | `String` | the first pauser opens the single level (answer `paused`), which stops mint orders, toExchange, migrate, the buyback slices and burns of net delayThreshold or more; |
+| `approveUnpause(long nonce, boolean unfounded)` | `String` | the episode `nonce` (`mismatch` otherwise; `done` for the one just ended). Each member counts once; at U approvals of current members the pause ends: `unpaused`, or `unfounded` when at least U. |
+| `getState()` | `String` | state\|blocked\|blockedAt\|copyNonce\|holders\|t0\|migrationAt (0: no migration target; migrate opens 7 days later). |
+| `getDebits()` | `String` | next\|void\|paid: the next debit id to apply (ExchangeDebits fromId), the void and the paid debits counted. |
+| `getShortfalls()` | `String` | count\|fromId\|debitId\|voided\|writtenOff (spec §5.5.2): the ranges refused for a shortfall (counted once per (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids of the refused range a voidShortfall named still at or above the next debit id (comma-joined), the total written off from residuals, the part of the named short debits their backing. |
+| `getBounds()` | `String` | holders\|allowances\|openCredits\|keptCredits\|pending\|subjects, each n/bound. |
+| `getAccounts()` | `String` | Token's ledgers: supply\|exchange\|dust\|fund\|residuals (I5: supply = Σ balances + dust + fund). |
+| `getParams()` | `String` | bridgeFee\|minWithdrawal\|swapFee\|delayThreshold. |
+| `getPause()` | `String` | getPause: kind\|nonce\|by\|second\|since\|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). |
+| `getFlag(String nodeWallet, int reason)` | `String` | on flags.token: seq\|on\|at, 0\|0\|0 for a flag never set (reason 16: unfounded pause). |
+| `getOrdersApplied()` | `String` | mintedBelow\|mintedAbove. |
+| `getVaultView()` | `String` | The held vault view: hour\|userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId\|at. |
+| `getBurn(long id)` | `String` | Burn request id (spec §5.5.2): its Burn relay fields withdrawalId\|kind\|from\|to\|amount\|creditsTo\|fallback (0x hex, amount in 10^-6 units), then \|time; "" when not among the last 512 (no roots: the archives and replay, C1). |
+| `getBurnsFrom(long id, int n)` | `String` | The kept burn requests from id, at most n (≤ 100), one getBurn line each, joined by \n. |
+| `getNextWithdrawalId()` | `long` | The id the next burn request takes. |
+| `getCredit(long id)` | `String` | Credit id (spec §5.5.2): its ExchangeCredit relay fields creditId\|kind\|wallet\|amount\|price (wallet 0x hex, amount and price in 10^-6 units, as a relayer signs them), then \|time\|residual; "" when not kept (open, or among the last 512; older ones: the archives and replay, C1). |
+| `getCreditsFrom(long id, int n)` | `String` | The kept credits from id, at most n (≤ 100), one getCredit line each, joined by \n. |
+| `getOpenCredits()` | `String` | open\|reservedFree\|perWallet: the open credits, the free slots of the last 256, the per-wallet bound (R1). |
+| `getEpoch()` | `String` | epoch\|slot\|sliceBudget\|fund: the buyback epoch and last slot consumed (-1: none), as of the last call. |
+
+#### Mint (`CsUsdcMint`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `reportMintSigs(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)` | `String` | Members' signatures on Mint data of a minted id whose record is kept (`state` not minted, `done` record gone): on the minted data new signers join the record's mask and, within 10 minutes of the mint, count for participation; on other data each signer gets an orphan mark once per id, and at `T` members Mint enters `mismatch` (answer `mismatch`; `mint` is then `paused` until `conflict`). Otherwise `ok <joined> <orphans>`. Never blocks a mint. |
+| `mint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)` | `String` | applies the Mint certificate of the deposit at T members of Mint's copy (`signature`), once, in any order. |
+| `getState()` | `String` | state\|blocked\|blockedAt\|copyNonce\|blockDepositLimit (-1 none)\|mismatch 1/0\|t0. |
+| `getParams()` | `String` | bridgeFee\|minDeposit\|conversionRate\|conversionMin\|conversionMax\|swapFee (6-decimal fractions and amounts). |
+| `getMint(long id)` | `String` | id\|status\|hash\|mask\|time\|other\|otherMask (status 0 not minted, 1 minted, record kept, 2 minted, record evicted). |
+| `getMintedBelow()` | `String` | mintedBelow\|nextOrderId: the watermark of the minted ids and the highest minted id + 1. |
+| `getOrder(long id)` | `String` | The MintOrder fields in catalogue order, as a relayer signs them: depositId\|to\|net\|fee\|conversion\|maxCsPrice (to 0x hex, amounts in 10^-6 units); "" when not among the last 1,024. |
+| `getOrdersFrom(long id, int n)` | `String` | The kept orders among the ids id to id + min(n, 100), one getOrder line each, joined by \n. |
+| `getMismatch()` | `String` | depositId\|hashA\|hashB\|since of the open conflict, "" when there is none. |
+| `getFlag(String nodeWallet, int reason)` | `String` | on flags.mint: seq\|on\|at, 0\|0\|0 for a flag never set (reason 8: orphans). |
+| `getParticipation(long epoch)` | `String` | The Participation of a closed epoch as epoch\|source\|payloadHash\|payload (payload nodeWallet:done:expected,...), "" before it closes (or once 4 later ones closed). |
+| `getVaultView()` | `String` | The held vault view: hour\|userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId\|at. |
+
+#### Custody (`CsUsdcCustody`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `proveFalseSignature(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback, String sigHex, String merklePath)` | `long` | Open to anyone in every state once linked, with no certificate: the claim is hashed in the vault's domain, the signer recovered from `sigHex` must be a key of the signer history with no false claim yet, not the caller's own, and the claim must be false against the records and roots. Records the false claim (the last 256 kept) and the `falseClaims` source end; returns the `falseId`. |
+| `getState()` | `String` | state\|copyNonce\|t0\|nextWithdrawalId (copyNonce and t0 -1 before the genesis). |
+| `getParams()` | `String` | creditsConfirmations\|proofDepthMs (proofDepth = max(100, 10 x creditsConfirmations) blocks of 2,000 ms). |
+| `getWithdrawal(long id)` | `String` | id\|kind\|from\|to\|creditsTo\|fallback\|amount\|time\|hash of a kept record, "" when not kept (kind 0: creditsTo and fallback empty). |
+| `getWithdrawalsFrom(long id, int n)` | `String` | The kept records from id on, at most min(n, 100), one getWithdrawal line each, joined by \n. |
+| `getWithdrawalRoot(long bucket)` | `String` | The root (0x hex) of complete bucket b while its fold is open, "" otherwise. |
+| `getWithdrawalFoldRoot(long fold)` | `String` | The root (0x hex) of fold f, "" when there is none. |
+| `getNextWithdrawalId()` | `long` | The id of the next withdrawal record (`getState`'s last field). |
+| `claimHash(long id, int kind, String to, BigDecimal amount, String creditsTo, String fallback)` | `String` | hashStruct(Claim) (0x hex) of the arguments, as the vault computes it; kind 0 takes empty creditsTo and fallback. |
+| `getFalseClaim(long falseId)` | `String` | The FalseClaim fields in catalogue order, falseId\|signer\|withdrawalId\|claimHash\|prover\|provedAt; "" when evicted (only the last 256 are kept) or not made. |
+| `getFalseClaimOf(String signer)` | `String` | The falseId of the false claim recorded for signer (0x + 40 hex), "" when none (or the signer is not in the history). |
+| `getSignerHistory(int from, int count)` | `String` | signer\|nodeWallet\|marked lines of the history from index `from`, at most min(count, 100). |
+| `getHistoryInfo()` | `String` | size\|unrecorded: the keys held (at most 2,048) and the keys of applied sets that did not fit (0 unless Registry's bound was exceeded). |
+
+#### Bonds (`CsUsdcBonds`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `bindBond(String nodeWallet, String evmWallet, String evmSigner, String csReturn, long nonce, String walletSig, String signerSig)` | `String` | Called by the node wallet itself (`state` otherwise): the Bind signed by the EVM wallet and signer, a nonce above every nonce Bonds saw, a key never bound, a deposit of exactly `bondAmount`. Not while blocked; the bond is inert until `lockBond`. On a full table the oldest idle bond is evicted, its CS emitted to its node wallet; none: `limit`. |
+| `bindUpdate(String nodeWallet, String evmSigner, String csReturn, long nonce, String walletSig, String signerSig)` | `String` | A later Bind of the bound EVM wallet. The node wallet itself may bind a new key and change `csReturn` (`signerSig` `""` only for `csReturn` on the bound current key); anyone else may only record a new key, never take its `csReturn`. |
+| `withdrawBondDeposit()` | `void` | emits the caller's unbound deposit back, at any time (spec 9.7: no lock). |
+| `lockBond()` | `void` | the caller's held bond becomes reachable by certificates. |
+| `leaveBond(String nodeWallet, long nonce, String walletSig)` | `String` | the relayer's Leave signature (creditsContract = REGISTRY_KEY) with a nonce above every nonce Bonds saw for the wallet (M5); the bond starts leaving. Already leaving: `done`. |
+| `withdrawBond()` | `void` | emits the caller's bond to csReturn and compacts the record. Before the genesis and for an inert bond: at any time, and its keys are freed when it was never listed in an applied copy (Bonds.free). |
+| `releaseExcessBond(String nodeWallet)` | `BigDecimal` | from excessReleaseAt (set by a lowering `bond` decision), what a held bond has above bondAmount goes to its csReturn (`state` none, `time` before, `blocked` while the end of life holds it). |
+| `slashUnbound(String nodeWallet)` | `long` | slashes, with the caller as prover, the locked held bond of a member of Bonds' copy whose current key in the copy is not bound to its current life 7 days after the set that made it current applied. |
+| `appeal(long slashId, String evidenceHash)` | `void` | the slashed node wallet itself, within 30 days of slashedAt, once; evidenceHash 0x + 64 hex, not zero (`mismatch`). The slash is then under appeal. |
+| `returnSlash(long slashId)` | `BigDecimal` | from appealAt + 60 days (`time`), unless an `uphold` applied (`state`), all that is left of the slash, its prover share included, to the slashed bond's csReturn; |
+| `payReserve(long proposalId, int index)` | `BigDecimal` | entry index of executed reserve list proposalId (`state` none or paid), its amount re-checked now: a `return` what is left of its slash less the unpaid prover share, to the bond's current csReturn; |
+| `getState()` | `String` | state\|blocked\|copyNonce\|bonds\|deposits\|unbonded\|unboundKeys (the two lists: comma-joined node wallets). |
+| `getBounds()` | `String` | bonds\|deposits\|keys\|wallets\|slashes\|payouts\|pending\|subjects\|releases, each n/bound. |
+| `getAccounts()` | `String` | Bonds' CS: bonds\|deposits\|reserve (§10 I4: CS received − CS emitted). |
+| `getParams()` | `String` | bondAmount\|MIN_BOND (no param key, Decision 21). |
+| `getBond(String nodeWallet)` | `String` | `nodeWallet\|evmWallet\|csReturn\|bindNonce\|bondCs\|status\|statusSeq\|locked\|exitNonce\|exitAt\|removedFromVaultAt\|clearedExitNonce\|excessReleaseAt\|slashId`, "" for none. |
+| `getBondDeposit(String wallet)` | `String` | `amount\|at` of the wallet's unbound deposit, "" for none. |
+| `getKey(String evmSigner)` | `String` | `nodeWallet\|from\|until\|lifeIndex` of an EVM signer key, "" for none. |
+| `getSlash(long slashId)` | `String` | The `Slashed` fields `slashId\|nodeWallet\|signer\|slashedAt\|prover\|reserveCs`, then `reserveLeft\|proverShare\|proverPaid\|falseId\|appealAt\|evidenceHash\|upheld`; `appealAt` is the appeal time, or the execution time of the `uphold` once one applied (revision 9.9); "" for none. |
+| `getReserve()` | `String` | `total\|unpaidProverShares\|payouts` (payouts `proposalId:paid/entries`, comma-joined). |
+| `getVaultView()` | `String` | The held vault view: hour\|userUsdc\|nextDepositId\|cap\|dailyCap\|signerNonce\|withdrawOnly\|blockedDepositId\|at. |
+| `getRelease(String key)` | `String` | The end of life for key (a node wallet, or `final`): blocked\|blockedAt\|atBlock\|released, atBlock 1 for a member at the block (for `final`: how many), released 1 once its bondRelease (or the final one) applied. |
+
+#### Exchange (`CsUsdcExchange`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `cancelAsk(long id)` | `void` | by its owner, in every state of Normal: its CS return (returnCs). |
+| `deliverCs(String wallet)` | `void` | , by anyone: the wallet's claim in one emitted transfer to the wallet itself. |
+| `claimCs()` | `void` | deliverCs for the caller. |
+| `getState()` | `String` | state\|copyNonce\|asks\|claims\|nextDebitId\|bandDay. |
+| `getBounds()` | `String` | asks\|claims\|debits\|credits (applied kept)\|pots (open epochs)\|pending payout entries, each n/bound. |
+| `getAccounts()` | `String` | Exchange's CS: asksEscrow\|claims\|dust\|pots (§10 I4). |
+| `getParams()` | `String` | No parameters (no Decision): the hard caps MAX_CREDIT\|SLICE_MAX\|CONVERSION_MAX_HARD\|BAND_DOWN_MAX\|BAND_UP_MAX. |
+| `getAsks(int count)` | `String` | The open asks, lowest price then oldest: id\|owner\|price\|remaining\|at lines, at most count (≤ 100). |
+| `getAsk(long id)` | `String` | One ask `id\|owner\|price\|remaining\|at`, "" for none. |
+| `getMarket()` | `String` | ref\|floor\|ceil\|day\|lastPrice\|vwap7. |
+| `getBandDay(long day)` | `String` | `day\|cs10\|usdc10\|n10\|last10\|cs100\|...\|last10000` for a day in [today - 2, today] (the accumulators and the last qualifying day per threshold, -1 for none), "" outside it; a pure function of the fills up to that day's end. |
+| `getCsClaimable(String wallet)` | `BigDecimal` | The CS claim of a wallet, 6 decimals (a decimal, not text). |
+| `getClaims(int from, int count)` | `String` | `wallet\|cs\|untouchedSince` lines of claims `from` to `from + count - 1` in key order (count at most 100). |
+| `getDebit(long id)` | `String` | id\|creditId\|kind\|wallet\|units\|time of a kept debit, or "". |
+| `getDebitsFrom(long id, int n)` | `String` | The kept debits from id, at most n (≤ 100), one getDebit line each. |
+| `getNextDebitId()` | `long` | The id the next debit takes (the next `ExchangeDebits` `fromId` Token must apply). |
+| `getCreditApplied(long creditId)` | `String` | amount\|spent\|fromDebit\|toDebit of an applied credit still kept, or "". |
+| `getCreditWindow()` | `String` | applied24h\|room of the kind-0 and kind-1 window (H2) at the current hour. |
+| `getPot(long epoch)` | `String` | epoch\|pot\|paid\|parts\|closed. |
+| `getEpoch()` | `long` | The current reward epoch (a number). |
+
+#### Registry (`CsUsdcRegistry`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `applyRelayer(String evmWallet, String evmSigner, String csReturn, String signatureUrl, String nodeApi, String version, String walletSig, String signerSig)` | `long` | Applies as a relayer: both `Bind` signatures with the node wallet's nonce; with 64 records taken the oldest Rejected one kept 7 days is evicted, else `limit`; one open application per node wallet. Status `Applied`; in Normal the 14-day vote window opens. Returns the relayer id. |
+| `cancelApplication()` | `void` | Withdraws an application 7 days after applying: Cancelled and compacted (the nonce floor kept). |
+| `setSignatureUrl(String url)` | `void` | The https base URL where the caller's relayer publishes signatures and digests. |
+| `setRelayerReturn(String csReturn, String walletSig)` | `void` | A new csReturn, signed by the registered evmWallet as Bind over the current signer and nonce (D15); published. |
+| `rotateSigner(String evmSigner, String walletSig, String signerSig)` | `void` | A new signer key (§5.8): Bind by the registered evmWallet and the new key over the unchanged csReturn and nonce; the key was never registered (M1); Active or Inactive; at most 16 keys per record. |
+| `leave(String walletSig)` | `void` | the Leave signature of the registered evmWallet with the record's nonce (empty after 180 days Inactive, finding 12); Active or Inactive; refused (`state`) when the set would fall below 2 members; |
+| `activateBootstrap()` | `void` | by an applicant, in Bootstrap, with at least 3 applicants whose four conditions are accepted true on today or yesterday. |
+| `activate(long relayerId)` | `String` | , by anyone, in Normal and not blocked: a passed VoteOutcome (passedAt recorded), a ConditionsDay of today or yesterday that lists the application, and fewer than 64 members make it Active (a new. |
+| `updateStatus(long relayerId)` | `String` | an Active or Inactive relayer is Inactive while it has a reason, Active again once none is left. |
+| `post(String type, String key, String sigHex)` | `void` | records nothing; the call, read from the chain's transaction history, carries one certificate signature. |
+| `getState()` | `String` | {"state","blocked","statusSeq","setNonce","relayers","active","signerKeys"}: state 1 Bootstrap, 2 AwaitingVault, 3 Normal. |
+| `getRelayers()` | `String` | The relayer records by id, at most 100 (the legacy keys that remain, with inactiveSince). |
+| `getRelayer(long id)` | `String` | One relayer record, or "". |
+| `getBind(long id, int keyIndex)` | `String` | The latest Bind of key keyIndex (0 = the first) of relayer id, or "". |
+| `getRelayerStatus(String nodeWallet)` | `String` | The last RelayerStatus published for a node wallet (seq, relayerId, nodeWallet, status, csReturn, voteStart, voteEnd), or "". |
+| `getApplyNonce(String nodeWallet)` | `long` | The Bind nonce a node wallet signs now: its record's, else the floor its compacted record left, else 0. |
+| `getVersions()` | `String` | The admitted versions: [{"version","retiresAt"}] (-1 = not retiring). |
+| `getBootstrap(long day)` | `String` | [{"id","D","T","F","B"}] of every applicant: "1" accepted true, "0" accepted false, "u" unknown. |
+
+#### Attest (`CsUsdcAttest`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `attest(long period, String kind, String payload, String version)` | `String` | kind `conditions` (period today or yesterday, payload `relayerId:DTFB,...`) or `participation` (period one of the 30 days before today, payload `day\|chunkIndex\|chunkCount\|listHash\|wallets`); |
+| `getState()` | `String` | state\|copyNonce\|n\|t\|relayers\|blocked: state 0 Unlinked, 3 Normal; the copy's size and threshold; the records of the mirror; blocked 0\|1. |
+| `getConditions(long id)` | `String` | A relayer's conditions (§5.3): id\|okSince\|failSince\|acceptedDay\|today\|yesterday\|conditionDivergences\|slot\|status\|nodeWallet; today and yesterday are the decided values of D, T, F and B as `1`, `0` or `u`; slot is the mirror slot the pending tallies show (getAttestation); status is Registry's code of the record. "" for an id the mirror does not hold. |
+| `getAttestation(String kind, long period, int chunk)` | `String` | The pending submissions of an exact-payload key, as Tallies.text (kind\|period\|chunk\|evicted, then one hash\|count\|slots\|state line per hash), or "" when nothing is pending. A relayer whose slot is in no hash's slots re-sends its payload. |
+| `getTrust(String wallet)` | `String` | wallet\|trusted(1\|0\|-1)\|trustedDays\|reportDays over the 30 days before today (§5.9.1). |
+| `getReportDays()` | `String` | baseDay\|days (`,`-joined, ascending): today and the accepted report days of the 30 days before it, ascending. |
+| `getFlag(String nodeWallet, int reason)` | `String` | on flags.attest: seq\|on\|at, all 0 for a flag never set (reason 2: conditions). |
+| `getConditionsDay(long day)` | `String` | The ConditionsDay of an ended day as day\|payloadHash\|payload (payload the ids sorted, `,`-joined), "" when none (or once 4 later ones exist). |
+| `getParticipation(long epoch)` | `String` | The Participation of a closed epoch as epoch\|source\|payloadHash\|payload (payload nodeWallet:done:expected,...), "" before it closes (or once 4 later ones closed). |
+| `getParams()` | `String` | delegationMin\|minDonors\|maxDonorShare\|blocked(0\|1)\|pending: what the relayers read for the D condition; pending decisions. |
+| `getVersions()` | `String` | The admitted versions: one version\|retiresAt line each, `\n`-joined (retiresAt -1 = not retiring). |
+
+#### Tally (`CsUsdcTally`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `registerVoter()` | `long` | the caller becomes a community voter with eligibility unknown until a `voters` value is accepted (D19); with all 1,024 slots taken the oldest evictable voter goes (stale, or accepted false; |
+| `submitVoters(long day, int chunk, String payload, String version)` | `String` | payload `chunkIndex\|chunkCount\|wallet:E,...` for day today or yesterday, see Voters.submit. Returns "pending k" or "accepted". |
+| `voteApplication(long relayerId, boolean yes)` | `void` | by a member of the copy (as a relayer) or by a registered voter that was registered strictly before the application's voteStart and is eligible now; never the applicant; one vote per wallet, final; |
+| `submitDigest(long period, String digestHash, String version)` | `String` | by a member of the copy whose status the mirror holds as Active or Inactive, an admitted version, `digestHash` 0x + 64 hex, for the current or the previous hour (`time`), one digest per member and. |
+| `getState()` | `String` | state\|copyNonce\|n\|t\|relayers\|voters\|blocked: state 0 Unlinked, 3 Normal; the copy's size and threshold; counts. |
+| `getVoter(String wallet)` | `String` | slot\|wallet\|registeredAt\|eligible\|lastPositiveDay, "" when not registered. |
+| `getVoters(int from, int count)` | `String` | lines slot\|wallet\|registeredAt\|eligible of the registered voters with slot >= from, by slot, at most count (<= 100). |
+| `getApplication(long relayerId)` | `String` | id\|status\|voteStart\|voteEnd\|passedAt\|decided(0 open, 1 passed, 2 rejected)\| votesYesVoters\|votesNo\|yesRelayers\|n\|yesTotal\|e\|needRelayers\|needTotal\|passes(0\|1) evaluated now (a decided application has dropped its relayer votes); "" for an id the mirror does not hold. |
+| `getVoteOutcome(long relayerId)` | `String` | relayerId\|voteStart\|passed(0\|1)\|passedAt of its latest decided vote (the VoteOutcome record), "" while none. |
+| `getDigests()` | `String` | lines period\|accepted\|marked\|hash/count/slots,... (slots joined by `.`) of the kept periods (2), oldest first. |
+| `getParticipation(long epoch)` | `String` | epoch\|source\|payloadHash\|payload of a closed epoch (payload nodeWallet:done:expected,...), "" before it closes (or once 4 later ones closed). |
+| `getParams()` | `String` | blocked(0\|1)\|version,version,...: the block flag and the admitted versions. |
+| `getFlag(String nodeWallet, int reason)` | `String` | on flags.tally: seq\|on\|at, all 0 for a flag never set (reason 4: divergence). |
+
+#### Rewards (`CsUsdcRewards`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `closeAccounting(long epoch)` | `String` | decides the last ended epoch once the three sources (Attest, Tally's digests, Mint) have sent their Participation, or 2 days after its end with what arrived (at least one): `time` before; |
+| `getState()` | `String` | {"state","copyNonce","n","t","relayers","blocked"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; the mirror's records. |
+| `getAccounting(long epoch)` | `String` | {"epoch","sources","closed","parts","eligible"}: sources 1 Attest + 2 Mint + 4 Tally arrived, closed 0\|1, the Payout parts recorded and the eligible relayers of the epoch closed (or closing) last. |
+| `getPayout(long epoch, int part)` | `String` | {"epoch","part","payloadHash","payload"} of a Payout part (payload `wallet:ppb,...`, at most 64 wallets by key) of the epoch closed last, "" otherwise. |
+| `getParams()` | `String` | {"ownerShare","blocked","versions":[...],"pending"}: the owner's share as a decimal (6 decimals), the admitted versions, the decisions held. |
+| `getFlag(String nodeWallet, int reason)` | `String` | on flags.rewards: seq\|on\|at, all 0 for a flag never set (reason 1: participation). |
+
+#### Gov (`CsUsdcGov`)
+
+| Method | Returns | Answer or effect |
+|---|---|---|
+| `propose(String kind, String key, String value)` | `long` | kind one of param, admitVersion, retireVersion, price, cap, gasParams, minDeposit, bond, block, migration, conflict, reserve, voidShortfall, bondRelease; |
+| `vote(long proposalId, boolean yes)` | `String` | changeable until votingEnd (`time` from then on), one vote per node wallet; a reimburse proposal takes none until its list is attached (`state`). "passed" once passedAt is set, else "pending k". |
+| `execute(long proposalId)` | `String` | the yes votes pass among the members of now (`vote`), inside the window (`time`), the proposal's rules again; then its effect and the decision on the source end of each target. Answers "executed". |
+| `attachReserveList(long proposalId, String payload)` | `void` | the list of a reimburse proposal, bound by the hash it carries; at most 4 open lists. |
+| `getState()` | `String` | {"state","copyNonce","n","t","blocked","records","nextId"}: state 0 Unlinked, 3 Normal; the copy's size and threshold; Gov's block flag. |
+| `getProposal(long id)` | `String` | {"id","kind","key","value","creator","created","votingEnd","passedAt","executedAt","status","yes","no", "twoThirds","lowering","list","seq","start","end"}; status open, passed, executed, failed or expired at now; yes and no count the members of the copy now; start and end the execution window (-1 before passedAt). "" for an id not kept. |
+| `getDecision(long proposalId)` | `String` | {"proposalId","kind","seq","key","value","executedAt","targets"} of an executed proposal that targets a contract (value with the reimburse list after a `\|`; targets among Token, Custody, Registry, Attest, Tally, Bonds, Mint, Rewards, never Exchange or Gov): the fields of the Decision the relayers sign. "" otherwise. |
+| `getSlash(long slashId)` | `String` | {"slashId","nodeWallet","signer","slashedAt","prover","reserveCs","arrivedAt","pooled"} of a Slashed Gov holds, "" otherwise. |
+| `getApproved()` | `String` | [{"proposalId","kind","seq","cap","dailyCap","target","gasFee","gasPoolTarget","maxRefundPerTx", "maxRefundGasPrice","maxRefundPerHour","minDeposit","executedAt"}] the executed vault actions (cap, gasParams, minDeposit, block, migration) ordered by executedAt then id; |
+| `getBandParams()` | `String` | {"bandDown","bandUp","bandMinTrade","bandIdleDays","price"}, each {"value","executedAt"}: the executed band parameters and price for the relayers' BandDay (executedAt 0: the initial value). |
+
+### Certificate keys (Decision 7)
+
+The key of `getCertDone(type, key)` and of the relayers' `certs/<type>/<key>.json` (wallets base58):
+
+| Type | Key | Type | Key |
+|---|---|---|---|
+| `SignerSet` | nonce | `Participation` | `epoch:source` |
+| `Genesis` | `0` | `Payees` | `epoch:nodeWallet` |
+| `VaultView` | hour | `Payout` | `epoch:part` |
+| `Mint` | depositId | `Decision` | proposalId |
+| `MintOrder` | depositId | `FalseClaim` | falseId |
+| `Burn` | withdrawalId | `BondClear` | `nodeWallet:exitNonce` |
+| `ExchangeCredit` | creditId | `BandDay` | day |
+| `ExchangeDebits` | fromId | `RelayerFlag` | `source:nodeWallet:reason:seq` |
+| `Slashed` | slashId | `RelayerStatus` | `nodeWallet:seq` |
+| `ConditionsDay` | day | `VoteOutcome` | `relayerId:voteStart` |
+| `BootstrapConditions` | day | | |
+
+`getCertDone` of any type other than `Genesis` (and Registry's `BootstrapConditions`) throws `state` before the genesis;
+`relay("Mint", ...)` throws `state` (a `Mint` arrives only through Mint's `mint`).
+
+### Record leaves (Decision 8)
+
+The leaf of a channel record, also the `recordHash` of the checksum: Token burn, `hashStruct(Burn)`; Token credit,
+`hashStruct(ExchangeCredit)` as created (residual excluded); Exchange debit,
+`keccak256(pad32(debitId) || pad32(creditId) || pad32(kind) || wallet32 || pad32(units))`; Mint order,
+`hashStruct(MintOrder)`; Custody false claim, `hashStruct(FalseClaim)`; Custody withdrawal, `hashStruct(Claim)` (Custody alone
+keeps bucket and fold roots). Token and Exchange keep no roots: a record that left the last 512 is certified from the
+relayers' archives and checked by replaying the chain's calls ([§7.10](../../docs/spec.md#710-the-replay)).
+
+### Channels and the digest layout
+
+Table order (the order of `getChannels` and of the snapshot words); `s` source end, `t` target end. Revision 9.9: Tally's
+reward accounting moved to **Rewards**, so `participation.tally` and `decisions.rewards` are new, `payouts` has Rewards as
+its source and `flags.rewards` is a Registry target.
+
+| Contract | Ends (table order) | Snapshot values | Digest words |
+|---|---|---:|---:|
+| Token | `mintOrders` t, `burns` s, `credits` s, `debits` t, `sets` t, `flags.token` s, `decisions.token` t | 7 | 21 |
+| Custody | `burns` t, `sets` t, `falseClaims` s, `decisions.custody` t | 4 | 12 |
+| Exchange | `credits` t, `debits` s, `sets` t, `payouts` t | 7 | 15 |
+| Registry | `sets` s, `slashes` t, `statuses` s, `flags.token` t, `flags.attest` t, `flags.tally` t, `flags.mint` t, `flags.rewards` t, `conditionsDays` t, `voteOutcomes` t, `decisions.registry` t | 2 | 24 |
+| Attest | `sets` t, `statuses` t, `flags.attest` s, `conditionsDays` s, `participation.attest` s, `decisions.attest` t | 1 | 13 |
+| Tally | `sets` t, `statuses` t, `flags.tally` s, `voteOutcomes` s, `participation.tally` s, `decisions.tally` t | 1 | 13 |
+| Gov | `sets` t, `slashes` t, `decisions.token` s, `.custody` s, `.registry` s, `.attest` s, `.tally` s, `.bonds` s, `.mint` s, `.rewards` s | 1 | 21 |
+| Bonds | `sets` t, `falseClaims` t, `slashes` s, `statuses` t, `decisions.bonds` t | 5 | 15 |
+| Mint | `mints` t, `mintOrders` s, `sets` t, `flags.mint` s, `participation.mint` s, `decisions.mint` t | 4 | 16 |
+| Rewards | `sets` t, `statuses` t, `flags.rewards` s, `participation.attest` t, `participation.mint` t, `participation.tally` t, `payouts` s, `decisions.rewards` t | 1 | 17 |
+
+Digest words = snapshot values + 2 per end (count, `acc`). The digest of a period is `keccak256` of the 32-byte words: the
+period; then, for Token, Custody, Exchange, Registry, Attest, Tally, Gov, Bonds, Mint and Rewards **in that order**, the words
+of each contract's latest snapshot with a period at or before it (none: that many zero words); then the vault values
+(`userUsdc`, `nextDepositId`, `cap`, `dailyCap`, vault signer nonce, `withdrawOnly`) and `invariantOk`
+(`tests/harness/certs.py`: `digest_words`, `DIGEST_ZERO_WORDS`). A snapshot line is `period|v1|...|vk|count|acc|...`
+(text) or `[{"period","words":[...]}]` (JSON); words are decimal integers (a copy nonce of -1 before the genesis) or
+`0x` + 64 hex; both forms become 32-byte big-endian words (negative: two's complement). The digest is not gated on a
+snapshot existing for the period: a relayer uses the latest one at or before it.
+
+### Rules a relayer follows
+
+**Reading**
+
+- **Pause.** `getPause()` (Token only; Mint, Custody, Bonds, Exchange, Registry, Attest, Tally, Rewards and Gov have no
+  pause) answers `kind|nonce|by|second|since|fullUntil`; where there is no pauser (`kind` 0) `by` and `second` are `-1`.
+- **Vault actions and the band.** `getApproved()` on Gov lists the executed vault actions ordered by `executedAt` then
+  id, each with `seq`, its number among the executed ones of its kind (the relayer maps it to the vault nonce of that
+  kind), and unused keys `""`. `getBandParams()` answers `bandDown`, `bandUp`, `bandMinTrade`, `bandIdleDays` and `price`,
+  each `{"value","executedAt"}` (0: the initial value). A relayer building a `BandDay` uses a lowering from its
+  `executedAt` and a raise only from `executedAt` + 7 days ([§5.9.3](../../docs/spec.md#593-gov) `price`, the 7-day rule of
+  `BandDay`), at 00:00 UTC of the day.
+- **Attest.** `attest` answers `pending k`, `accepted` or `evicted` (an exact payload whose key evicted the caller earlier
+  and whose hash is absent: nothing was recorded). The re-send rule: a relayer sends again while `getAttestation(kind,
+  period, chunk)` does not count its slot in any hash's slots; the same payload again records nothing and is judged
+  against the `T` of now, another payload is `limit`.
+- **Mint and orders.** `getMint(id)` is `id|status|hash|mask|time|other|otherMask` (status 0 not minted, 1 minted with the
+  record kept, 2 minted and evicted); `getOrder(id)` the `MintOrder` fields in catalogue order
+  `depositId|to|net|fee|conversion|maxCsPrice` as a relayer signs them (`""` beyond the last 1,024). `getMintedBelow()` is
+  `mintedBelow|nextOrderId`. A mint order is applied in full while Token is blocked.
+- **`getSnapshot`.** One line or object per period, the last two kept; see the digest layout above.
+- **Debit shortfall.** A debit range that does not fit its credits' backing answers `limit: shortfall <debitId>` and does
+  not throw (the count would be undone); the relayer reads `getShortfalls` and waits for a repair or a `voidShortfall`.
+  `voidShortfall` takes 1 to 64 debit ids, comma-joined, all inside the refused range `fromId` to `fromId + 63`; a larger
+  list is `limit`, any id outside the range is `state` at arrival, and a relayer signs shorter ranges when the 64 ids exceed the
+  payload bound (`Decisions.MAX_VALUE` 1,280 characters, 19 digits per id). It writes off only what a failing backing test
+  leaves unpaid.
+- **Subjects.** A `Decisions` table holds 256 subjects per target; an applied subject idle for 14 days + 1 hour makes
+  room, so a target does not halt for good after enough conflicts or slashes (Task 32). A pending subject is never evicted.
+  A new proposal is refused `limit` only while 256 subjects are pending or recent.
+
+**Relaying**
+
+- **Order.** Relay every change of a superseding channel (statuses, flags, decisions per subject) in `seq` order, not only
+  the latest, so a withheld change shows in the checksum. A decision whose `(kind, key)` `seq` is not above the last applied
+  is refused `done: decision seq not newer`; a relayer treats a synchronous `done` or `stale` answer as final and never
+  re-sends it (spec §7.11 wording; open item in the spec for the answer of `getCertDone`).
+- **`late`.** `late` means the record was applied when it arrived below the window, so it was not counted; it is never
+  re-sent and it explains a permanent counter gap (`SeqWin`'s Javadoc says the same). It is about counting, not about
+  application.
+- **Off-relay alarm.** A flag entry that has been `off` for 30 days is evicted from the contract, so an `off` change must
+  be relayed before. The relayer's watchdog alarms when an `off` change is still unrelayed near that age.
+- **Decisions of old or future time.** A decision whose `executedAt` is at most now − 14 days and is not known to the
+  target is answered `done` (it can no longer be replayed), one above now + 1 hour is `time`; so a relayer sends a decision
+  within 14 days of its execution, and the first decision of a new subject older than 14 days must be proposed again
+  (open item, spec §7.11).
+- **Claims.** Deliver only claims of at least 0.001 CS, every claim untouched for 30 days, up to 16 per cycle
+  (`deliverCs`). Hold `kind 1` claims until the vault's `migrationTime()`: submitted earlier they are paid to `fallback`.
+- **Fees while blocked.** No bridge fee is charged while Token is blocked, and a mint order applied while blocked takes no
+  fee and no conversion (it is applied in full).
+- **Bonds.** A relayer checks `unboundKeys` (`getState`) before it signs anything that follows a `lockBond` right after a
+  re-bond. `bindBond` is the node wallet's own call; a third party's `bindUpdate` only records the key.
+- **Mint conflict.** The mismatch trigger is the union of members that report a hash other than the minted one, at least
+  `T` of them; after a conflict ends a second id mismatch is reported again. Accounting for an id is frozen after a
+  signer-set change.
 
 ## Residual risks
 

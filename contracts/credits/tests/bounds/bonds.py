@@ -200,12 +200,13 @@ def build_max(env):
     b.pay(nr, "90000")                                              # bindBond's deposit at the new bondAmount
     for i in range(63):
         b.ok(cm.key(f"bb-dep-{i}"), "payable", cm.D("10000"), cm.h.v_bytes(b"bond"))
-    two3 = list(range(43))
-    assert b.relay(b.decision(1, benv.K_BOND, "", "90000.000000", signers=two3)) == "applied"
+    two3 = list(range(43))                                          # plain two thirds of 64 (BondClear)
+    bar = list(range(N))                                            # bond/reserve: two thirds of N + atStake (C-2), all of them
+    assert b.relay(b.decision(1, benv.K_BOND, "", "90000.000000", signers=bar)) == "applied"
     lists = [("pool", 2)] + [(r.b58, 3 + j) for j, r in enumerate(unsettled[:3])]
     for key, pid in lists:
         payees = [cm.key(f"bb-payee-{pid}-{j}") for j in range(16)]
-        assert b.relay(b.decision(pid, benv.K_RESERVE, key, reimburse(payees), signers=two3)).startswith("pending")
+        assert b.relay(b.decision(pid, benv.K_RESERVE, key, reimburse(payees), signers=bar)).startswith("pending")
     clock.advance(days=31)
     assert b.view(2) == "applied"                                   # the lazy run applies the four lists
     assert env.get("getBounds").split("|")[5] == "4/4"
@@ -236,7 +237,7 @@ def lazy16(env, b, founders, unsettled, ms2):
     signer = b.signer
     two3 = list(range(43))
     for j, pid in enumerate((2, 3, 4, 5)):
-        assert b.relay(b.decision(500 + j, benv.K_RESERVE, str(pid), "cancel", signers=two3)) == "applied"
+        assert b.relay(b.decision(500 + j, benv.K_RESERVE, str(pid), "cancel", signers=list(range(N)))) == "applied"
     assert b.relay(b.decision(600, benv.K_BLOCK, "", "", signers=majority(N))) == "applied"
     out = founders[FOUNDERS - 11:]
     fresh = certs.make_keys(11, "bb-lazy")
@@ -256,7 +257,7 @@ def lazy16(env, b, founders, unsettled, ms2):
     lists = [("pool", 2)] + [(r.b58, 3 + j) for j, r in enumerate(unsettled[:3])]
     for key, pid in lists:
         payees = [cm.key(f"bb-lazy-payee-{pid}-{j}") for j in range(16)]
-        assert b.relay(b.decision(700 + pid, benv.K_RESERVE, key, reimburse(payees), seq=2, signers=two3)).startswith(
+        assert b.relay(b.decision(700 + pid, benv.K_RESERVE, key, reimburse(payees), seq=2, signers=list(range(N)))).startswith(
             "pending")
     for j, r in enumerate(out):
         assert b.relay(b.decision(800 + j, benv.K_BOND_RELEASE, r.b58, "", signers=majority(N))).startswith("pending")

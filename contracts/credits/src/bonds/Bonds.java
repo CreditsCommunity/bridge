@@ -397,14 +397,22 @@
         }
 
         /**
-         * C-2: the ex-members whose bond is still at stake in Bonds' own records: locked, not in the copy now, and
-         * slashed and not settled (the record is compacted at settlement) or held and not yet cleared for the exit.
-         * Released or withdrawn bonds have no record. A current member counts in the copy, a never-member never.
+         * C-2: the ex-members whose bond is still at stake at now, from Bonds' own records: locked, not in the copy now,
+         * and either held and not yet cleared for the current exit (a BondClear drains it, and a BondClear needs two
+         * thirds of the plain N, never this bar), or slashed and still contestable: inside the 30 days of the appeal
+         * window, or appealed and not upheld (`returnSlash` drains it 60 days after the appeal, with no decision). A
+         * slash nobody appealed, or one upheld, stops counting: otherwise slashed ex-members whose payout decisions
+         * need this very bar could deadlock it. Released or withdrawn bonds have no record.
          */
-        int atStake() {
+        int atStake(long now) {
             int k = 0;
             for (Bond b : bonds.values()) {
-                if (b.locked && b.everMember && !b.member && (b.slashId >= 0 || b.cs > 0 && b.clearedExit != b.exitNonce)) {
+                if (!b.locked || !b.everMember || b.member) {
+                    continue;
+                }
+                int o = slashAt(b.slashId);
+                if (b.slashId < 0 ? b.cs > 0 && b.clearedExit != b.exitNonce
+                        : o >= 0 && (appealed(o) || appealAt(o) == 0 && now < Recs.getLong(slashes, o + 60) + VAULT_MS)) {
                     k++;
                 }
             }

@@ -112,26 +112,29 @@ final class BondsTest {
             b[i].locked = true;
         }
         s.members(CsUsdcBonds.Members.parse(members(0, 1, 2, 3, 4)), 0, T0);
-        Check.eq(0, s.atStake());                                    // members, and 5 and 6 never were
+        Check.eq(0, s.atStake(T0 + 10));                                    // members, and 5 and 6 never were
         s.members(CsUsdcBonds.Members.parse(members(1, 2, 3, 4)), 1, T0 + 1);
-        Check.eq(1, s.atStake());                                    // 0 left, bond locked and held
+        Check.eq(1, s.atStake(T0 + 10));                                    // 0 left, bond locked and held
         b[0].clearedExit = b[0].exitNonce;
-        Check.eq(0, s.atStake());                                    // its BondClear applied
-        b[1].slashId = 0;                                            // a member slashed, still in the copy: not counted twice
-        Check.eq(0, s.atStake());
+        Check.eq(0, s.atStake(T0 + 10));                                    // its BondClear applied
+        b[1].slashId = s.addSlash(b[1].node, new byte[20], T0, new byte[32], 1_000_000L, false, -1);  // slashed, still in the copy: not counted twice
+        Check.eq(0, s.atStake(T0 + 10));
         s.members(CsUsdcBonds.Members.parse(members(2, 3, 4)), 2, T0 + 2);
-        Check.eq(1, s.atStake());                                    // 1 left slashed, unsettled
-        b[1].cs = 0;                                                 // slashed bonds hold no CS: still at stake until settled
-        Check.eq(1, s.atStake());
+        Check.eq(1, s.atStake(T0 + 10));                                    // 1 left slashed, unsettled
+        b[1].cs = 0;                                                 // slashed bonds hold no CS: still at stake while contestable
+        Check.eq(1, s.atStake(T0 + 10));
+        Check.eq(0, s.atStake(T0 + CsUsdcBonds.Bonds.VAULT_MS));     // 30 days, no appeal: contestable no more, the bar drops by time
+        s.appeal(b[1].slashId, b[1].node, new byte[32], T0 + 10);
+        Check.eq(1, s.atStake(T0 + CsUsdcBonds.Bonds.VAULT_MS));     // appealed: counts until returnSlash or an uphold settles it
         s.bonds.remove(CsUsdcBonds.Enc.of(b[1].node));                         // settled: its record is compacted
-        Check.eq(0, s.atStake());
+        Check.eq(0, s.atStake(T0 + 10));
         b[2].locked = false;
         s.members(CsUsdcBonds.Members.parse(members(3, 4)), 3, T0 + 3);
-        Check.eq(0, s.atStake());                                    // 2 left but its bond was never locked
+        Check.eq(0, s.atStake(T0 + 10));                                    // 2 left but its bond was never locked
         s.members(CsUsdcBonds.Members.parse(members(4, 5)), 4, T0 + 4);
-        Check.eq(1, s.atStake());                                    // 3 left, locked (6 joined: a member, never an ex-member)
+        Check.eq(1, s.atStake(T0 + 10));                                    // 3 left, locked (6 joined: a member, never an ex-member)
         s.members(CsUsdcBonds.Members.parse(members(3, 4, 5)), 5, T0 + 5);
-        Check.eq(0, s.atStake());                                    // 3 came back: a member again
+        Check.eq(0, s.atStake(T0 + 10));                                    // 3 came back: a member again
     }
 
     /** M7: a member Bonds slashed never counts but for SignerSet; the mask follows the copy it is computed on. */

@@ -1704,13 +1704,17 @@ at application and again **at payment time**, so that confiscated CS can never e
 **The two-thirds N in Bonds** (revision 9.10, final review C-2; closes the delayed two-thirds attack of revision 9.9 §14.2 item 1). For
 `bond` and `reserve` (kind 12: `uphold`, `cancel`, `return`, `prover`, `reimburse`) Bonds requires `ceil(2N'/3)` signatures of members of its
 copy, where **`N' = N + atStake`**: `N` the members of the copy and `atStake` the number of bond records Bonds itself holds that are locked,
-belong to a node wallet that was a member and is not one now, and are either **slashed and not settled** (the record is compacted when the
-slash's leftover reaches 0) or **held and not yet cleared** for the current exit (`clearedExit ≠ exitNonce`; a released or withdrawn bond has no
+belong to a node wallet that was a member and is not one now, and are either **slashed and still contestable** (inside the 30 days of the appeal
+window, or appealed and not upheld: a slash nobody appealed, or an upheld one, stops counting, and `returnSlash` settles an appealed one 60 days
+after the appeal) or **held and not yet cleared** for the current exit (`clearedExit ≠ exitNonce`; a released or withdrawn bond has no
 record). Nothing certified or back-datable is used: only Bonds' own records, at most 64. The signatures still come from current members, so
 `N'` may exceed what the coalition holds. Why: a coalition that certifies a fabricated `FalseClaim` (a majority) shrinks the copy by the
 victim's removal and would then reach two thirds of the smaller N; the victim of a slash now counts until the slash is settled, so a slash
 can be upheld only by two thirds of the set *including the slashed node* (N = 7: 5 of the remaining 6; four colluders cannot, whatever the
-delay). Consequences: an honest leaver raises the reserve bar by one until its `BondClear` applies (about 30 days), never the `BondClear`
+delay). **No deadlock**: every way `atStake` falls avoids the bar: `BondClear` needs two thirds of the plain N, `returnSlash` and the end of
+the appeal window need time only. So even when `atStake` is large enough that `ceil(2N'/3)` exceeds N (no bond or reserve decision can pass),
+the count drains by itself; the bar is deliberately not capped at N (that would reopen C-2 once the colluders are all of N). Liveness of
+bond and reserve decisions depends on `BondClear`s being delivered. Consequences: an honest leaver raises the reserve bar by one until its `BondClear` applies (about 30 days), never the `BondClear`
 bar itself (plain N, so mass exits cannot deadlock); if the bar is unreachable the reserve is frozen and appealed slashes return after 60
 days, the safe direction (the accepted cost of option (b), item 38). **Gov's 90-day rule** (§5.9.3) is kept as Gov's own bookkeeping for
 what it lets pass; it no longer binds anything, since Bonds checks the certificate itself and its count is the stricter one: a decision

@@ -173,7 +173,7 @@ final class StateBudgetTest {
         Check.eq(5, t.threshold(12, "0", 7));
         x.bonds.members(CsUsdcBonds.Members.parse(BondsTest.members(0, 1, 2, 3, 4, 5)), 1, T0 + 1);
         CsUsdcBonds.Bond v = x.bonds.bond(Keys.key(2, 6));
-        v.slashId = 0;                                                 // the victim: slashed, dropped, unsettled
+        v.slashId = x.bonds.addSlash(v.node, new byte[20], 0, new byte[32], 1_000_000L, false, -1);  // the victim: slashed, dropped, unsettled
         Check.eq(5, t.threshold(12, "0", 6));                         // two thirds of 6 + 1, not of 6 (4)
         Check.eq(5, t.threshold(8, "", 6));
         Check.eq(4, t.threshold(14, "x", 6));                         // other kinds: a majority of the copy's 6

@@ -1587,6 +1587,9 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   counts the slashed node in N until the slash is settled).
 - **The delayed two-thirds attack: closed in revision 9.10** (final review C-2). It needed the departure to stop counting; Bonds now
   counts every ex-member whose bond it still holds, with no waiting period (see "Revision 9.10" above).
+- **Bond and reserve decisions wait for BondClears.** The bar is two thirds of N + atStake and may exceed N while many leavers are held
+  uncleared; then no `bond`/`reserve` decision can pass until their `BondClear`s (plain two thirds of N) or the 30-day appeal window / the
+  60-day `returnSlash` drain the count. Fail-closed on purpose: capping at N would reopen C-2. Tested in `BondsTest` and `StateBudgetTest`.
 
 **Carried from the legacy bridge**
 

@@ -206,12 +206,13 @@ public class CsUsdcBonds extends SmartContract {
 
         /**
          * Two thirds for `bond` and `reserve`, a majority for the rest. C-2: the two thirds are of the copy's N plus the
-         * ex-members whose bond Bonds still holds at stake (Bonds.atStake, from its own records), so a slash that
+         * ex-members whose bond Bonds still holds at stake (Bonds.atStake, from its own records; it drains by BondClear (two thirds of the plain N), returnSlash or the end of the appeal
+         * window, never by this bar, so it cannot deadlock itself), so a slash that
          * shrinks the copy cannot lower the bar for its own appeal; signatures still come only from current members.
          */
         @Override
         public int threshold(int kind, String key, int n) {
-            return kind == K_BOND || kind == K_RESERVE ? Cert.twoThirds(n + bonds.atStake()) : Cert.majority(n);
+            return kind == K_BOND || kind == K_RESERVE ? Cert.twoThirds(n + bonds.atStake(now)) : Cert.majority(n);
         }
 
         /** Applies a decision; a reserve or bondRelease whose hard checks fail now is skipped. */

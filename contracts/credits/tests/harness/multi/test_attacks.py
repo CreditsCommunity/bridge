@@ -851,3 +851,39 @@ def n7(deploy, clock):
     clock.advance(ms=1)
     res = w["Bonds"].call(PROVER, "returnSlash", cm.L(0))
     assert res["ok"] and emitted(res) == [(cm.b58(victim.ret), Decimal(100_000))]
+
+
+def test_delayed_two_thirds_attack_over_the_shrunk_copy_is_refused(deploy, clock):
+    """Final review C-2 (closes the parked delayed attack): four of seven colluders certify a fabricated FalseClaim, Registry drops the
+    victim and every copy (Bonds' too: N = 6) follows, the victim appeals within a week, and the four sign the kind-12 `uphold` certificate
+    themselves (Bonds counts only its own copy and Gov is not asked). Two thirds of 6 is four, which they hold; Bonds now counts the
+    slashed ex-member whose bond it still holds, so the bar is two thirds of 7 = five: refused `signature`, the slash stays under appeal
+    and the whole bond returns 60 days after the appeal. With a fifth signature (an honest relayer defecting) it applies."""
+    w, victim, appeal_at = fabricated_world(deploy, clock, 7, [0, 1, 2, 3])
+    assert w["Bonds"].get("getSignerSet", cm.L(-1)).split("|")[0] != "0" and w.bond(victim)["slashId"] == "0"
+    w.advance(days=5)
+    f = Fact("Decision", [900, 12, 1, certs.payload_hash("0"), certs.payload_hash("uphold"), clock.now], "0|uphold", ("Bonds",), 3, (900,))
+    ans = raw_relay(w, "Bonds", w.sim.cert(f, "Bonds", only=[0, 1, 2, 3]))
+    assert ans.startswith("error: signature"), ans
+    assert w["Bonds"].get("getSlash", cm.L(0)).split("|")[12] == "0"
+    clock.set(appeal_at + 60 * DAY)
+    res = w["Bonds"].call(PROVER, "returnSlash", cm.L(0))
+    assert res["ok"] and emitted(res) == [(cm.b58(victim.ret), Decimal(100_000))]
+
+
+def test_t_signers_cannot_install_their_own_signer_set_in_a_copy(deploy, clock):
+    """Final review C-3: with 14 relayers T is 7 but a majority is 8. Seven colluders sign a SignerSet nonce + 1 that lists only themselves
+    and relay it to Bonds' copy and to Token's: both refuse `signature`, the copies keep their 14 members. Eight (a majority) are accepted."""
+    w = coalition_world(deploy, clock, 14, [])
+    colluders = w.b.relayers[:7]
+    ms = [r.member() for r in colluders]
+    for target in ("Bonds", "Token"):
+        nonce = int(w[target].get("getSignerSet", cm.L(-1)).split("|")[0]) + 1
+        f = Fact("SignerSet", [nonce, True], certs.members_text(ms), (target,), 0, (nonce,))
+        ans = raw_relay(w, target, w.sim.cert(f, target, count=7, only=range(7)))
+        assert ans.startswith("error: signature"), (target, ans)
+        assert w[target].get("getSignerSet", cm.L(-1)).split("|")[0] == str(nonce - 1)
+        assert len(w[target].get("getSignerSet", cm.L(-1)).split("|")[2].split(",")) == 14
+    f = Fact("SignerSet", [nonce, True], certs.members_text(ms), ("Token",), 0, (nonce,))
+    ans = raw_relay(w, "Token", w.sim.cert(f, "Token", count=8, only=range(8)))
+    assert ans == "applied", ans

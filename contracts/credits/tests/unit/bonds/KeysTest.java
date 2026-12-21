@@ -172,7 +172,8 @@ final class KeysTest {
         CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
         CsUsdcBonds.Bond kept = BondsTest.bound(s, 1, T0);
         kept.locked = true;
-        s.drop(kept);                                               // a locked bond withdrawn: nothing freed
+        kept.listed = true;
+        s.drop(kept);                                               // a locked and listed bond withdrawn: nothing freed
         int keys0 = s.keys.length;
         int wallets0 = s.wallets.length;
         Check.eq(CsUsdcBonds.Bonds.WAL, wallets0);
@@ -215,6 +216,42 @@ final class KeysTest {
         Check.eq(2L, s.nextNonce(n2));
         Check.isTrue(s.keyText(key(1500)).endsWith("|0"), "the listed life's key stays");
         Check.eq("", s.keyText(key(1501)));
+    }
+
+    /**
+     * I-1 (final review): a bond that was locked (one free lockBond call) but never listed in an applied copy and never
+     * slashed frees its keys when it is withdrawn, like an inert one: 200 rounds of 16 keys leave the key table where
+     * it was. A listed or slashed life keeps its keys.
+     */
+    static void testLockedNeverListedWithdrawFreesKeys() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        int keys0 = s.keys.length;
+        byte[] node = Keys.key(2, 0);
+        long nonce = 0;
+        for (int round = 0; round < 200; round++) {
+            s.pay(node, AMOUNT, T0);
+            CsUsdcBonds.Bond b = s.bind(node, String.format("0x%040x", 1000), key(1000 + round * 16), Keys.key(9, 0),
+                    nonce++, T0, null);
+            for (int k = 1; k < CsUsdcBonds.Bonds.MAX_KEYS_PER_BOND; k++) {
+                s.update(b, key(1000 + round * 16 + k), Keys.key(9, 0), nonce++, T0, true);
+            }
+            b.locked = true;
+            Check.eq(keys0 + 16 * CsUsdcBonds.Bonds.KEY, s.keys.length);
+            s.drop(b);
+            Check.eq(keys0, s.keys.length);
+        }
+        Check.isTrue(s.keys.length / CsUsdcBonds.Bonds.KEY <= CsUsdcBonds.Bonds.MAX_KEYS, "bounded");
+        // a listed life keeps its keys, and so does a slashed one
+        for (int which = 0; which < 2; which++) {
+            byte[] n2 = Keys.key(2, 5 + which);
+            s.pay(n2, AMOUNT, T0);
+            CsUsdcBonds.Bond l = s.bind(n2, String.format("0x%040x", 1005 + which), key(3000 + which), Keys.key(9, 5), 0, T0, null);
+            l.locked = true;
+            l.listed = which == 0;
+            l.slashId = which == 1 ? 3 : -1;
+            s.drop(l);
+            Check.isTrue(s.keyText(key(3000 + which)).endsWith("|0"), "kept " + which);
+        }
     }
 
     /** A bond is listed when its node wallet or any key of its life is in an applied copy (coordinator ruling). */

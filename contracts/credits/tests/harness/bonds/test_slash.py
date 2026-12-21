@@ -121,7 +121,32 @@ def test_false_claim_unbound_or_inert_refused_state(deploy, clock):
     assert done(b, 4) == done(b, 5) == "applied"
 
 
+def released_member(b, f, k):
+    """f[k] leaves the copy (a SignerSet and its Leave), 30 days and an hour pass, its BondClear applies and it withdraws:
+    a listed bond, so its keys stay in the table (M1)."""
+    b.exit(f, [f[k]])
+    clock = b.clock
+    clock.advance(days=30, hours=1)
+    assert b.clear(f[k]) == "applied"
+    res = b.c.call(f[k].node, "withdrawBond")
+    assert res["ok"] and emitted(res) == [(cm.b58(f[k].ret), Decimal(100000))]
+
+
 def test_released_bond_received(deploy, clock):
+    b, f = linked(deploy, clock, 5)
+    released_member(b, f, 4)
+    cert = fc(b, f[4].signer(), 3)
+    assert b.c.relay(b.relayer, cert) == "received"                # counted: Custody's record stays as evidence
+    assert accounts(b) == "400000.000000|0.000000|0.000000"
+    assert done(b, 3) == "received"                                # counted only (Task 13 minor 2)
+    assert b.c.channels()["falseClaims:target"][0] == 1
+    assert b.refused(cert, "done") == "done: falseId"
+
+
+def test_withdrawn_never_listed_locked_bond_key_is_unbound(deploy, clock):
+    """Final review I-1: the keys of a locked bond that was never listed and never slashed are freed at its withdrawal,
+    so a FalseClaim for one is refused `state: unbound` and recorded nowhere (no real FalseClaim can name it: Custody
+    never held a key that was in no applied copy)."""
     b, f = linked(deploy, clock)
     a = relock_applicant(b, "a0")
     b.status(a, 1, RS_CANCELLED)
@@ -129,11 +154,9 @@ def test_released_bond_received(deploy, clock):
     res = b.c.call(a.node, "withdrawBond")
     assert res["ok"] and emitted(res) == [(cm.b58(a.ret), Decimal(100000))]
     cert = fc(b, a.signer(), 3)
-    assert b.c.relay(b.relayer, cert) == "received"                # counted: Custody's record stays as evidence
-    assert accounts(b) == "300000.000000|0.000000|0.000000"
-    assert done(b, 3) == "received"                                # counted only (Task 13 minor 2)
-    assert b.c.channels()["falseClaims:target"][0] == 1
-    assert b.refused(cert, "done") == "done: falseId"
+    assert b.refused(cert, "state") == "state: unbound"
+    assert done(b, 3) == "none"
+    assert b.c.channels()["falseClaims:target"][0] == 0
 
 
 def test_second_false_claim_same_wallet_received(deploy, clock):
@@ -171,7 +194,7 @@ def test_refused_false_id_blocks_nothing(deploy, clock):
     FalseClaim throws `state` and sets no bit; 300 padding FalseClaims with keys of released bonds answer
     `received`; a later real FalseClaim still slashes. Once the new life is locked, the old key's FalseClaim answers
     `received`: a key of an earlier life never reaches a later, locked life."""
-    b, f = linked(deploy, clock, 4, signers=[0, 1, 2])             # f[3] did not sign: its set-0 bond stays inert
+    b, f = linked(deploy, clock, 5, signers=[0, 1, 2])             # f[3] and f[4] did not sign: their set-0 bonds stay inert
     b.signer_set(1, [r.member() for r in f[:3]], [r.keys[0] for r in f[:3]])
     res = b.c.call(f[3].node, "withdrawBond")                       # inert: at any time; listed, so keys stay
     assert res["ok"]
@@ -180,14 +203,9 @@ def test_refused_false_id_blocks_nothing(deploy, clock):
     old = fc(b, f[3].signer(0), 5)
     assert b.refused(old, "state") == "state: inert"
     assert done(b, 5) == "none"
-    a = relock_applicant(b, "a0", 16)
-    for k in range(1, 16):
-        b.update(a, k, k)
-    b.status(a, 1, RS_CANCELLED)
-    clock.advance(days=7)
-    b.c.ok(a.node, "withdrawBond")
+    assert b.c.call(f[4].node, "withdrawBond")["ok"]                 # listed and released: its key stays
     for i in range(300):
-        assert b.c.relay(b.relayer, fc(b, a.signer(i % 16), 6 + i)) == "received"
+        assert b.c.relay(b.relayer, fc(b, f[4].signer(0), 6 + i)) == "received"
     assert b.c.relay(b.relayer, fc(b, f[0].signer(), 2000)) == "applied"
     assert done(b, 5) == "none"
     b.c.ok(f[3].node, "lockBond")
@@ -266,8 +284,9 @@ def test_slash_unbound_after_7_days(deploy, clock):
     b.c.fails(b.relayer, "slashUnbound", cm.S(f[0].b58), prefix="state")     # once
 
 
-def test_slash_unbound_refused_while_signer_keys_full(deploy, clock):
-    """P1: while signerKeys is full nothing could be bound, so slashUnbound throws `limit`."""
+def test_locked_withdrawn_lives_do_not_fill_signer_keys(deploy, clock):
+    """Final review I-1 (it was P1: a full signerKeys made slashUnbound throw `limit`): 61 locked, never-listed bonds of 16
+    keys at a time leave and withdraw, 2,000 keys in all, and the key table is where it was, so slashUnbound still works."""
     b, f = linked(deploy, clock)
     unbound_set(b, f)
     live, made, n = [], 0, 3
@@ -287,10 +306,10 @@ def test_slash_unbound_refused_while_signer_keys_full(deploy, clock):
             for a in live:
                 b.c.ok(a.node, "withdrawBond")
             live = []
-    assert bounds(b)[2] == "2048/2048"
+    assert bounds(b)[2] == "3/2048"
     clock.advance(days=7)
-    assert b.c.fails(b.relayer, "slashUnbound", cm.S(f[0].b58), prefix="limit") == "limit: keys"
-    assert b.bond(f[0])["slashId"] == "-1"
+    assert b.c.ok(b.relayer, "slashUnbound", cm.S(f[0].b58)) == 0
+    assert b.bond(f[0])["slashId"] == "0"
 
 
 def test_slash_unbound_not_when_bound_in_time(deploy, clock):
@@ -335,12 +354,9 @@ def test_slash_getter_matches_slashed_cert(deploy, clock):
 
 def test_false_claims_channel_target_acc(deploy, clock):
     """Decision 18 on `falseClaims` (target): every first receipt counts (applied or received), refusals never."""
-    b, f = linked(deploy, clock, 5)   # two slashed members leave 3 of 5, the majority
-    a = relock_applicant(b, "a0")
-    b.status(a, 1, RS_CANCELLED)
-    clock.advance(days=7)
-    b.c.ok(a.node, "withdrawBond")
-    sent = [fc(b, f[0].signer(), 3), fc(b, a.signer(), 1), fc(b, f[1].signer(), 700)]
+    b, f = linked(deploy, clock, 6)   # a released member leaves 5; two slashed ones leave 3 of 5, the majority
+    released_member(b, f, 5)
+    sent = [fc(b, f[0].signer(), 3), fc(b, f[5].signer(), 1), fc(b, f[1].signer(), 700)]
     held = fc(b, f[0].signer(), 2)                                  # withheld at first: received when re-sent
     b.refused(fc(b, f[0].signer(9), 50), "state")
     for c in sent:

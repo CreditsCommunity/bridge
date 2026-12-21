@@ -139,7 +139,10 @@ def test_slash_under_appeal_not_spent_by_reimburse_or_prover(deploy, clock):
     w = cm.key("b-victim")
     assert reserve(b, 2, "pool", reimburse([(w, "150000.000000")])).startswith("pending")
     clock.advance(days=7)
-    res = pay(b, 2, 0)
+    assert b.c.fails(b.relayer, "payReserve", cm.L(2), cm.I(0), prefix="state") == "state: reserve"   # I-3: 90,000 are free
+    assert reserve(b, 3, f[1].b58, reimburse([(w, "90000.000000")])).startswith("pending")
+    clock.advance(days=7)
+    res = pay(b, 3, 0)
     assert res["ok"] and emitted(res) == [(cm.b58(w), Decimal(90000))]   # only f[1]'s slash, less its share
     assert (b.slash_rec(0)["reserveLeft"], b.slash_rec(1)["reserveLeft"]) == ("100000.000000", "10000.000000")
     clock.advance(days=53)
@@ -162,9 +165,13 @@ def test_payouts_capped_at_free_reserve(deploy, clock):
     res = pay(b, 1, 0)
     assert res["ok"] and amount(res) == Decimal(360000)
     assert b.c.get("getReserve") == "40000.000000|40000.000000|2:0/1,3:0/1,4:0/1"
-    for pid in (2, 3, 4):
-        res = pay(b, pid, 0)
-        assert res["ok"] and amount(res) == 0 and emitted(res) == []
+    res = pay(b, 2, 0)                                             # a `return` of a slash with nothing left: void, settled
+    assert res["ok"] and amount(res) == 0 and emitted(res) == []
+    for pid in (3, 4):                                             # I-3: a reimburse is paid in full or not at all
+        assert b.c.fails(b.relayer, "payReserve", cm.L(pid), cm.I(0), prefix="state") == "state: reserve"
+    assert b.c.get("getReserve") == "40000.000000|40000.000000|3:0/1,4:0/1"
+    for pid in (3, 4):                                             # the two-thirds cancel frees the slots
+        assert reserve(b, 10 + pid, str(pid), "cancel") == "applied"
     assert b.c.get("getReserve") == "40000.000000|40000.000000|"
     assert reserve(b, 5, "0:p", "prover", seq=2).startswith("pending")
     clock.advance(days=7)
@@ -412,3 +419,63 @@ def test_return_and_prover_of_one_slash_are_separate_subjects(deploy, clock):
     assert emitted(pay(b, 1, 0)) == [(cm.b58(f[0].ret), Decimal(90000))]
     assert emitted(pay(b, 2, 0)) == [(cm.b58(PROVER), Decimal(10000))]
     assert emitted(pay(b, 3, 0)) == [(cm.b58(PROVER), Decimal(10000))]
+
+
+def test_reimburse_entry_is_paid_in_full_or_stays_unpaid(deploy, clock):
+    """Final review I-3: an entry the free reserve no longer covers is not paid in part and not marked paid (a
+    `payReserve` that paid less, even 0, used to consume the entry and void the approved payout): it is refused
+    `state` and stays, to be paid when the reserve covers it, or cancelled."""
+    b, f = slashed(deploy, clock, 12, 2)                           # 200,000 CS, 20,000 of prover shares: 180,000 free
+    w1, w2 = cm.key("b-victim-1"), cm.key("b-victim-2")
+    assert reserve(b, 1, "pool", reimburse([(w1, "100000.000000"), (w2, "80000.000000")])).startswith("pending")
+    assert reserve(b, 2, f[0].b58, reimburse([(w1, "100000.000000")])).startswith("pending")
+    clock.advance(days=7)
+    res = pay(b, 2, 0)                                             # the second list is paid first
+    assert res["ok"] and amount(res) == Decimal(100000)
+    assert b.c.get("getReserve") == "100000.000000|20000.000000|1:0/2"
+    order = sorted([w1, w2])
+    big = order.index(w1)                                          # the 100,000 entry no longer fits (80,000 free)
+    small = 1 - big
+    assert b.c.fails(b.relayer, "payReserve", cm.L(1), cm.I(big), prefix="state") == "state: reserve"
+    assert b.c.get("getReserve") == "100000.000000|20000.000000|1:0/2"
+    res = pay(b, 1, small)                                         # the 80,000 entry fits
+    assert res["ok"] and amount(res) == Decimal(80000)
+    assert b.c.get("getReserve") == "20000.000000|20000.000000|1:1/2"
+    assert b.c.fails(b.relayer, "payReserve", cm.L(1), cm.I(big), prefix="state") == "state: reserve"
+    assert reserve(b, 3, "1", "cancel") == "applied"               # nothing can pay it: cancelled, no CS lost
+    assert b.c.get("getReserve") == "20000.000000|20000.000000|"
+
+
+def test_two_thirds_counts_the_slashed_exmember_until_the_slash_is_settled(deploy, clock):
+    """Final review C-2: four colluders of seven certify a fabricated FalseClaim (a majority), the slashed node is dropped
+    from Bonds' copy (N = 6 now) and appeals; they then sign the `uphold` themselves. Two thirds of 6 is 4, which they
+    hold: it used to apply at once. Bonds now counts the ex-member whose bond it still holds: two thirds of 7 is 5, the
+    four are refused; five (one honest relayer more) apply. The same bar holds for `bond`."""
+    b, f = linked(deploy, clock, 7)
+    assert b.slash(f[6], 0) == "applied"
+    rest = f[:6]
+    b.signer_set(1, [r.member() for r in rest], [r.keys[0] for r in rest])        # Registry dropped the slashed node
+    assert b.state()["nonce"] == 1
+    b.c.ok(f[6].node, "appeal", cm.L(0), cm.S(EVIDENCE))
+    four = b.decision_cert(1, K_RESERVE, "0", "uphold", signers=[0, 1, 2, 3])
+    assert b.refused(four, "signature") == "signature: below the threshold"
+    assert b.slash_rec(0)["upheld"] == "0"
+    assert b.refused(b.decision_cert(2, K_BOND, "", "70000.000000", signers=[0, 1, 2, 3]), "signature") \
+        == "signature: below the threshold"
+    assert b.c.relay(b.relayer, b.decision_cert(1, K_RESERVE, "0", "uphold", signers=[0, 1, 2, 3, 4])) == "applied"
+    assert b.slash_rec(0)["upheld"] == "1"
+
+
+def test_two_thirds_counts_an_honest_leaver_until_its_bond_is_cleared(deploy, clock):
+    """An exited member whose BondClear is not applied yet counts for the reserve bar (7 of 7 at N = 6 + 1), never
+    for BondClear itself (plain N, so mass exits cannot deadlock)."""
+    b, f = linked(deploy, clock, 7)
+    assert b.slash(f[0], 0) == "applied"
+    b.c.ok(f[0].node, "appeal", cm.L(0), cm.S(EVIDENCE))
+    rest = b.exit(f, [f[6]])                                        # f6 leaves: N = 6, its bond not cleared
+    assert len(rest) == 6
+    four = b.decision_cert(1, K_RESERVE, "0", "uphold", signers=[1, 2, 3, 4])      # f0 (slashed, in the copy) excluded
+    assert b.refused(four, "signature") == "signature: below the threshold"
+    clock.advance(days=30, hours=2)
+    assert b.clear(f[6]) == "applied"                               # BondClear at two thirds of the plain N = 6: 4 are enough
+    assert b.c.relay(b.relayer, b.decision_cert(1, K_RESERVE, "0", "uphold", signers=[1, 2, 3, 4])) == "applied"

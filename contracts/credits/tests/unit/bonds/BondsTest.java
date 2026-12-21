@@ -99,6 +99,41 @@ final class BondsTest {
         Check.eq(T0 + 20, b.setKeyAt);
     }
 
+    /**
+     * C-2 (final review): atStake counts the ex-members whose bond Bonds still holds locked (not yet cleared by a
+     * BondClear) and those slashed and not settled; never a current member, a never-member, an inert bond, a bond
+     * withdrawn (its record is gone) or one cleared for its current exit.
+     */
+    static void testAtStakeCountsExMembersWithBondsStillHeld() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond[] b = new CsUsdcBonds.Bond[7];
+        for (int i = 0; i < 7; i++) {
+            b[i] = bound(s, i, T0);
+            b[i].locked = true;
+        }
+        s.members(CsUsdcBonds.Members.parse(members(0, 1, 2, 3, 4)), 0, T0);
+        Check.eq(0, s.atStake());                                    // members, and 5 and 6 never were
+        s.members(CsUsdcBonds.Members.parse(members(1, 2, 3, 4)), 1, T0 + 1);
+        Check.eq(1, s.atStake());                                    // 0 left, bond locked and held
+        b[0].clearedExit = b[0].exitNonce;
+        Check.eq(0, s.atStake());                                    // its BondClear applied
+        b[1].slashId = 0;                                            // a member slashed, still in the copy: not counted twice
+        Check.eq(0, s.atStake());
+        s.members(CsUsdcBonds.Members.parse(members(2, 3, 4)), 2, T0 + 2);
+        Check.eq(1, s.atStake());                                    // 1 left slashed, unsettled
+        b[1].cs = 0;                                                 // slashed bonds hold no CS: still at stake until settled
+        Check.eq(1, s.atStake());
+        s.bonds.remove(CsUsdcBonds.Enc.of(b[1].node));                         // settled: its record is compacted
+        Check.eq(0, s.atStake());
+        b[2].locked = false;
+        s.members(CsUsdcBonds.Members.parse(members(3, 4)), 3, T0 + 3);
+        Check.eq(0, s.atStake());                                    // 2 left but its bond was never locked
+        s.members(CsUsdcBonds.Members.parse(members(4, 5)), 4, T0 + 4);
+        Check.eq(1, s.atStake());                                    // 3 left, locked (6 joined: a member, never an ex-member)
+        s.members(CsUsdcBonds.Members.parse(members(3, 4, 5)), 5, T0 + 5);
+        Check.eq(0, s.atStake());                                    // 3 came back: a member again
+    }
+
     /** M7: a member Bonds slashed never counts but for SignerSet; the mask follows the copy it is computed on. */
     static void testExcludedFollowsTheCopy() {
         CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();

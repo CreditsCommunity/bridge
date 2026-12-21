@@ -440,7 +440,8 @@ def test_third_party_lock_and_withdraw_touch_only_the_caller(deploy, clock):
 
 def test_inert_withdraw_frees_keys(deploy, clock):
     """Security review of Task 12: bind 16 keys and withdraw while inert, again and again: the key table does not grow;
-    a bond that was ever locked keeps its keys after its withdrawal."""
+    since the final review (I-1) the same holds for a bond that was locked (one free `lockBond`) but never listed in an
+    applied copy and never slashed; a listed bond keeps its keys (test_listed_inert_bond_keeps_keys)."""
     b, f = linked(deploy, clock)
     a = Relayer("a0", nkeys=40)
 
@@ -462,8 +463,9 @@ def test_inert_withdraw_frees_keys(deploy, clock):
     assert b.status(a, 1, RS_CANCELLED) == "applied"
     clock.advance(days=7)
     withdraws(b, a)
-    assert keys() == k0 + 1
-    assert b.c.get("getKey", cm.S(a.signer(32))).startswith(a.b58 + "|")
+    assert keys() == k0                                             # final review I-1: locked, never listed, never slashed: freed
+    assert b.c.get("getKey", cm.S(a.signer(32))) == ""
+    assert b.bond(a) == {}
 
 
 def test_listed_inert_bond_keeps_keys(deploy, clock):

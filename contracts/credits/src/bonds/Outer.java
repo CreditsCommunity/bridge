@@ -204,9 +204,14 @@ public class CsUsdcBonds extends SmartContract {
             }
         }
 
+        /**
+         * Two thirds for `bond` and `reserve`, a majority for the rest. C-2: the two thirds are of the copy's N plus the
+         * ex-members whose bond Bonds still holds at stake (Bonds.atStake, from its own records), so a slash that
+         * shrinks the copy cannot lower the bar for its own appeal; signatures still come only from current members.
+         */
         @Override
         public int threshold(int kind, String key, int n) {
-            return kind == K_BOND || kind == K_RESERVE ? Cert.twoThirds(n) : Cert.majority(n);
+            return kind == K_BOND || kind == K_RESERVE ? Cert.twoThirds(n + bonds.atStake()) : Cert.majority(n);
         }
 
         /** Applies a decision; a reserve or bondRelease whose hard checks fail now is skipped. */
@@ -786,7 +791,8 @@ public class CsUsdcBonds extends SmartContract {
      * payReserve (A, §5.6.4, review M-6): entry index of executed reserve list proposalId (`state` none or paid), its
      * amount re-checked now: a `return` what is left of its slash less the unpaid prover share, to the bond's current
      * csReturn; a `prover` the unpaid share, not while under appeal (`state`, the entry stays); a `reimburse` its
-     * amount capped at the free reserve, taken from the slashes oldest first. Settled slashes compact their bonds.
+     * amount, only when the free reserve covers it (`state`, the entry stays; a `cancel` drops a list that cannot be
+     * paid), taken from the slashes oldest first. Settled slashes compact their bonds.
      */
     public BigDecimal payReserve(long proposalId, int index) {
         begin(0);
@@ -800,7 +806,10 @@ public class CsUsdcBonds extends SmartContract {
         byte[] to = Recs.slice(l, e, 32);
         long u;
         if (l[0] == Bonds.P_REIMBURSE) {
-            u = Math.min(Recs.getLong(l, e + 32), s.free());
+            u = Recs.getLong(l, e + 32);
+            if (u > s.free()) {
+                throw Err.err("state", "reserve");               // I-3: paid in full or not at all
+            }
             s.spend(u);
         } else if (o < 0) {
             u = 0;

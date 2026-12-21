@@ -124,6 +124,64 @@ final class StateBudgetTest {
         BudgetSupport.assertBudget("CsUsdcBonds", BudgetSupport.serializedSize(x), 400 * 1024);
     }
 
+    /**
+     * Final review I-1: the key table is bounded by the live bonds. 63 locked bonds hold 16 keys each (1,008 keys) and a
+     * 64th slot is churned 300 times by a locked, never-listed, never-slashed life of 16 keys that leaves and withdraws: the
+     * table never passes 1,024 keys (it used to grow by 16 a round for good), the wallet table by the 63 + 1 wallets.
+     */
+    static void testLockedChurnKeepsTheKeyTableBounded() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        long nonce = 0;
+        for (int i = 0; i < 63; i++) {
+            CsUsdcBonds.Bond b = BondsTest.bound(s, i, T0);
+            for (int k = 1; k < CsUsdcBonds.Bonds.MAX_KEYS_PER_BOND; k++) {
+                s.update(b, String.format("0x%040x", 100_000 + i * 16 + k), Keys.key(9, i), 1 + k, T0, true);
+            }
+            b.locked = true;
+        }
+        int live = s.keys.length / CsUsdcBonds.Bonds.KEY;
+        Check.eq(63 * 16, live);
+        byte[] node = Keys.key(2, 99);
+        for (int round = 0; round < 300; round++) {
+            s.pay(node, BondsTest.AMOUNT, T0);
+            CsUsdcBonds.Bond b = s.bind(node, String.format("0x%040x", 1099), String.format("0x%040x", 200_000 + round * 16),
+                    Keys.key(9, 99), nonce++, T0, null);
+            for (int k = 1; k < CsUsdcBonds.Bonds.MAX_KEYS_PER_BOND; k++) {
+                s.update(b, String.format("0x%040x", 200_000 + round * 16 + k), Keys.key(9, 99), nonce++, T0, true);
+            }
+            b.locked = true;
+            Check.isTrue(s.keys.length / CsUsdcBonds.Bonds.KEY <= live + 16, "bounded while the life is held");
+            s.drop(b);
+            Check.eq(live, s.keys.length / CsUsdcBonds.Bonds.KEY);
+        }
+        Check.isTrue(s.keys.length / CsUsdcBonds.Bonds.KEY <= CsUsdcBonds.Bonds.MAX_KEYS, "within MAX_KEYS");
+        Check.isTrue(s.wallets.length / CsUsdcBonds.Bonds.WAL <= 64, "wallets: the live ones and one churned record");
+    }
+
+    /**
+     * C-2 through the Target Decisions calls: bond and reserve ask two thirds of N + the ex-members at stake, every other
+     * kind a majority of N; the slashed ex-member counts, the cleared one does not.
+     */
+    static void testThresholdCountsTheBondsAtStake() {
+        CsUsdcBonds x = new CsUsdcBonds();
+        CsUsdcBonds.Target t = x.new Target(0);
+        for (int i = 0; i < 7; i++) {
+            x.bonds.bonds.put(CsUsdcBonds.Enc.of(Keys.key(2, i)), BondsTest.bound(x.bonds, i, T0));
+            x.bonds.bonds.get(CsUsdcBonds.Enc.of(Keys.key(2, i))).locked = true;
+        }
+        x.bonds.members(CsUsdcBonds.Members.parse(BondsTest.members(0, 1, 2, 3, 4, 5, 6)), 0, T0);
+        Check.eq(5, t.threshold(12, "0", 7));
+        x.bonds.members(CsUsdcBonds.Members.parse(BondsTest.members(0, 1, 2, 3, 4, 5)), 1, T0 + 1);
+        CsUsdcBonds.Bond v = x.bonds.bond(Keys.key(2, 6));
+        v.slashId = 0;                                                 // the victim: slashed, dropped, unsettled
+        Check.eq(5, t.threshold(12, "0", 6));                         // two thirds of 6 + 1, not of 6 (4)
+        Check.eq(5, t.threshold(8, "", 6));
+        Check.eq(4, t.threshold(14, "x", 6));                         // other kinds: a majority of the copy's 6
+        Check.eq(4, t.threshold(2, "x", 6));
+        x.bonds.bonds.remove(CsUsdcBonds.Enc.of(v.node));             // settled
+        Check.eq(4, t.threshold(12, "0", 6));
+    }
+
     /** The contract's Cert.TYPES carries what it receives and emits (Task 6b carry). */
     static void testTypesCoverReceivedAndEmitted() {
         TypesCheck.covers(CsUsdcBonds.Cert.TYPES, new String[] {"VaultView", "RelayerStatus", "Decision", "FalseClaim",

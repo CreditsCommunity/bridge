@@ -7,8 +7,9 @@ The state at the bounds ("max"):
   bonded member X for a sixth unbonded key; X left, the vault view shows it, 31 days passed (its BondClear is due);
 - 64 bond records: 30 founders and 28 members with 16 keys each, X, 4 slashed bonds not yet settled, one inert bond
   never listed (idle, 16 keys);
-- 2,048 signer keys: the 64 records' keys, 256 slashed lives (one key each, kept), 52 locked lives withdrawn after
-  leaving (16 keys each, kept, M1);
+- 2,048 signer keys: 960 of the founders, applicants (X among them) and the inert bond, 256 slashed lives (4 keys each, 5 for the first 64: 1,088, kept). Since
+  revision 9.10 (I-1) the 52 locked, never-listed lives withdrawn after leaving free their keys (their wallet records stay,
+  M5), so the table is filled by slashed lives, which keep them;
 - 2,048 wallet records: the bonded wallets and the rest by RelayerStatus for wallets with no bond (statusSeq, N7);
 - 64 deposits; 256 slash records (252 settled by appeal and returnSlash, 4 not); 4 executed payout lists of 16
   entries (a `pool` and three keyed reimbursements); a lowering `bond` decision (excessReleaseAt on every bond);
@@ -56,8 +57,8 @@ def args(cert):
 
 def sizes(env):
     if env.small:
-        return {"keys": 2, "statuses": 20, "slashes": 12, "unsettled": 4, "batch": 6, "lives": 2}
-    return {"keys": 16, "statuses": None, "slashes": 256, "unsettled": 4, "batch": 34, "lives": 52}
+        return {"keys": 2, "statuses": 20, "slashes": 12, "unsettled": 4, "batch": 6, "lives": 2, "skeys": 1, "sextra": 0}
+    return {"keys": 16, "statuses": None, "slashes": 256, "unsettled": 4, "batch": 34, "lives": 52, "skeys": 4, "sextra": 64}
 
 
 class B:
@@ -148,7 +149,7 @@ def build_max(env):
         k = min(n["batch"], left)
         batch = []
         for _ in range(k):
-            r = b.bonded(benv.Relayer(f"bbs{fid}", 1), 1)
+            r = b.bonded(benv.Relayer(f"bbs{fid}", 1), n["skeys"] + (1 if fid < n["sextra"] else 0))
             assert b.relay(s0.cert("FalseClaim", [fid, r.signer(), 0, b"\x11" * 32, cm.key("bb-prover"), clock.now],
                                    signers=majority(FOUNDERS))) == "applied"
             batch.append((fid, r))
@@ -163,7 +164,7 @@ def build_max(env):
         for sid, _ in batch:
             b.ok(RELAYER, "returnSlash", cm.L(sid))
     _s["fid"] = fid
-    # 4. locked lives withdrawn after leaving: their keys stay (M1)
+    # 4. locked lives withdrawn after leaving: their keys are freed (I-1), their wallet records stay (M5)
     #    (in batches of 30: the founders and the 4 unsettled slashed bonds hold 34 of the 64 records)
     lives = []
     while len(lives) < n["lives"]:

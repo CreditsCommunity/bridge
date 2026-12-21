@@ -1583,8 +1583,13 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
 - **Item 38, a fabricated `FalseClaim`.** A colluding majority can slash an honest key; the slashed relayer appeals within 30 days and
   the slash is returned 60 days after the appeal unless a two-thirds `uphold` arrives first. A payout of the reserve (`<id>:r`, `<id>:p`,
   `pool|<wallet>`) is not possible while a slash is under appeal; at N = 3 two colluders can uphold and reimburse themselves at most the
-  reserve, at N = 7 four colluders cannot uphold (since revision 9.10 also not through a certificate signed over the shrunk copy: Bonds
-  counts the slashed node in N until the slash is settled).
+  reserve, at N = 7 four colluders cannot uphold on their own (since revision 9.10 also not through a certificate signed over the shrunk
+  copy: Bonds counts the slashed node in N until the slash is settled), except in the bounded variant below.
+- **Residual of the final re-review (accepted by the owner, 2026-12-21).** A majority coalition of `c` can fabricate slashes against `a`
+  honest members, shrink the copy to `c` through Registry, apply `BondClear` for the evicted honest members after 30 days, and then
+  `uphold` once `ceil(2(c+a)/3) <= c` (`a <= floor(c/2)`): at N = 7, c = 4, two honest bonds (200,000 CS). It adds nothing beyond the
+  honest-majority assumption, since a majority already reaches `T` and can sign false vault claims. Relayer guidance: a kind-12 decision
+  refused `signature` at the raised bar cannot be retried after 14 days (`executedAt`), so Gov must re-propose.
 - **The delayed two-thirds attack: closed in revision 9.10** (final review C-2). It needed the departure to stop counting; Bonds now
   counts every ex-member whose bond it still holds, with no waiting period (see "Revision 9.10" above).
 - **Bond and reserve decisions wait for BondClears.** The bar is two thirds of N + atStake and may exceed N while many leavers are held

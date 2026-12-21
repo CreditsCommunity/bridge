@@ -184,8 +184,9 @@ def test_matching_uses_new_band_parked_asks(deploy, clock):
     x.credit(0, 0, BUYER, 13 * U // 10)                             # 20 CS at 0.065, not the parked ask
     assert x.claimable(BUYER) == Decimal("20")
     assert x.c.get("getAsk", cm.L(1)).split("|")[3] == "100.000000"
-    x.c.ok(S1, "cancelAsk", cm.L(1))                                # a parked ask can be cancelled
-    assert x.claimable(S1) == Decimal("100")
+    r = x.c.call(S1, "cancelAsk", cm.L(1))                          # a parked ask can be cancelled: emitted to its maker
+    assert r["ok"] and xenv.emitted_cs(r) == [(cm.b58(S1), Decimal("100"))]
+    assert x.claimable(S1) == 0
     x.i4()
 
 

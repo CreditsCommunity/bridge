@@ -98,23 +98,18 @@ def test_noncanonical_payload_mismatch(deploy, clock):
     x.i4()
 
 
-def test_entry_without_slot_pending_retried(deploy, clock):
+def test_entry_without_buy_slot_is_paid_from_the_reserved_slots(deploy, clock):
+    """Final review I-2: 768 claims nobody delivers close the table to buys, not to rewards: a payee without a claim
+    is credited at once (the last 256 slots are the payouts'), and a retry of the part is `done`. The entry that
+    finds no slot at all (1,024 full) stays pending in its part: PotsTest."""
     x = xenv.audit(xenv.setup(deploy, clock, n=2))
-    fill_claims(x)                                                  # 1,024 claims of 0.002 CS
-    slice_pot(x, 1024, 1_000_000)                                   # 20 CS
+    fill_claims(x)                                                  # 768 claims of 0.002 CS
+    slice_pot(x, 768, 1_000_000)                                    # 20 CS
     at_epoch(clock, 1)
     entries = [(wallet(0), 500_000_000), (wallet(1), 250_000_000)]
-    assert relay(x, 0, 0, entries) == "pending"
-    assert x.c.get("getCertDone", cm.S("Payout"), cm.S("0:0")) == "pending"
-    assert x.c.get("getBounds").split("|")[5] == "2/256"
-    assert relay(x, 0, 0, entries) == "pending"                     # retried: still no slot
-    assert pot(x, 0) == (Decimal("20"), Decimal("0"), 1, 0)
-    r = x.c.call(S1, "deliverCs", cm.S(cm.b58(cm.key("x-claim-0"))))
-    assert r["ok"]
-    assert relay(x, 0, 0, entries) == "pending"                     # one slot: the first entry by key
-    x.c.ok(S1, "deliverCs", cm.S(cm.b58(cm.key("x-claim-1"))))
     assert relay(x, 0, 0, entries) == "applied"
     assert x.claimable(wallet(0)) == Decimal("10") and x.claimable(wallet(1)) == Decimal("5")
+    assert x.c.get("getBounds").split("|")[1] == "770/1024"
     assert x.c.get("getCertDone", cm.S("Payout"), cm.S("0:0")) == "applied"
     refused(x, 0, 0, entries, "done")
     x.i4()
@@ -202,16 +197,16 @@ def test_emitted_cs_keeps_i4(deploy, clock):
 
 
 def test_payouts_channel_target_acc(deploy, clock):
-    """Decision 18: a part is added when first accepted, never again on its retries; a refused one adds nothing."""
+    """Decision 18: a part is added when first accepted, never again on its retry; a refused one adds nothing."""
     x = xenv.audit(xenv.setup(deploy, clock, n=2))
     fill_claims(x)
-    slice_pot(x, 1024, 1_000_000)
+    slice_pot(x, 768, 1_000_000)
     at_epoch(clock, 1)
     a = [(wallet(0), 500_000_000)]
     b = [(wallet(1), 100_000_000)]
-    assert relay(x, 0, 0, a) == "pending"
-    assert relay(x, 0, 0, a) == "pending"
-    assert relay(x, 0, 1, b) == "pending"
+    assert relay(x, 0, 0, a) == "applied"
+    refused(x, 0, 0, a, "done")                                    # a retry adds nothing
+    assert relay(x, 0, 1, b) == "applied"
     refused(x, 0, 2, [(wallet(2), 400_000_001)], "cap")
     rec = [(f"0:{p}", certs.struct_hash("Payout", [xenv.REG, 0, p, certs.payload_hash(payload(e))]))
            for p, e in ((0, a), (1, b))]

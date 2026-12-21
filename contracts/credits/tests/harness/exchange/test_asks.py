@@ -39,11 +39,12 @@ def test_cancel_every_state(deploy, clock):
     x.ask(S1, "10", "0.05")
     x.c.fails(S2, "cancelAsk", cm.L(1), prefix="state")
     x.c.fails(S1, "cancelAsk", cm.L(9), prefix="state")
-    x.c.ok(S1, "cancelAsk", cm.L(1))
-    assert x.claimable(S1) == Decimal("10")
+    r = x.c.call(S1, "cancelAsk", cm.L(1))                          # I-2: emitted to the caller, never through a claim
+    assert r["ok"] and xenv.emitted_cs(r) == [(cm.b58(S1), Decimal("10"))]
+    assert x.claimable(S1) == 0
     x.c.fails(S1, "cancelAsk", cm.L(1), prefix="state")
     assert x.c.get("getAsks", cm.I(10)) == ""
-    assert x.c.get("getAccounts") == "0.000000|10.000000|0.000000|0.000000"
+    assert x.c.get("getAccounts") == "0.000000|0.000000|0.000000|0.000000"
 
 
 def test_small_returns_emitted_or_dust(deploy, clock):
@@ -124,10 +125,10 @@ def test_claim_slot_check_hoisted(deploy, clock):
     x = xenv.setup(deploy, clock, n=2)
     fill_claims(x)
     before = x.c.get("getAsks", cm.I(100))
-    assert x.credit(1024, 0, BUYER, 1_000_000) == "applied"
+    assert x.credit(768, 0, BUYER, 1_000_000) == "applied"
     assert x.c.get("getAsks", cm.I(100)) == before
-    assert x.c.get("getCreditApplied", cm.L(1024)) == "1.000000|0.000000|1024|1024"
-    assert x.c.get("getDebit", cm.L(1024)).startswith(f"1024|1024|0|{cm.b58(BUYER)}|1.000000|")
+    assert x.c.get("getCreditApplied", cm.L(768)) == "1.000000|0.000000|768|768"
+    assert x.c.get("getDebit", cm.L(768)).startswith(f"768|768|0|{cm.b58(BUYER)}|1.000000|")
     assert x.claimable(BUYER) == 0
 
 
@@ -145,11 +146,12 @@ def test_types_cover_received_and_emitted(deploy, clock):
 
 
 def fill_claims(x, cs_each_units=100):
-    """1,024 claims of 0.002 CS (kind-1 credits of 0.0001 csUSDC at 0.05: exempt), one per wallet, ids 0-1023."""
+    """The claim table full for buys and conversions: 768 claims of 0.002 CS (kind-1 credits of 0.0001 csUSDC at 0.05:
+    exempt), one per wallet, ids 0-767. The last 256 slots are for rewards and returned asks (final review I-2)."""
     x.ask(S1, "1000", "0.05")
-    for i in range(1024):
+    for i in range(768):
         x.credit(i, 1, cm.key(f"x-claim-{i}"), cs_each_units)
-    assert x.c.get("getBounds").split("|")[1] == "1024/1024"
+    assert x.c.get("getBounds").split("|")[1] == "768/1024"
 
 
 def test_qualifying_today_leaves_earlier_days(deploy, clock):

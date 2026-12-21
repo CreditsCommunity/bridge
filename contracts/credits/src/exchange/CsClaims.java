@@ -13,6 +13,8 @@
         private static final long serialVersionUID = 1L;
         static final int CLM = 48;
         static final int MAX = 1024;
+        /** Slots only rewards and returns of evicted asks may take (final review I-2): buys and conversions stop at MAX - RESERVED. */
+        static final int RESERVED = 256;
         static final long MIN_DELIVERY = 1000L;
         static final long ONE_CS = 1_000_000L;
         static final long CLAIM_EVICT_MS = 180L * 86_400_000L;
@@ -46,9 +48,13 @@
             return small >= 0 ? small : old;
         }
 
-        /** True when wallet has a claim or one can be made for it at now. Changes nothing. */
+        /**
+         * True when a buy or conversion can credit wallet at now: it has a claim, or the table is below MAX - RESERVED,
+         * or it is full and a claim gives way (an insertion into the table's last RESERVED slots is for credit() by
+         * rewards and returned asks alone, so claims no one can deliver never starve a payout). Changes nothing.
+         */
         boolean room(byte[] wallet, long now) {
-            return Recs.find(claims, CLM, wallet, 32) >= 0 || count() < MAX || victim(now) >= 0;
+            return Recs.find(claims, CLM, wallet, 32) >= 0 || count() < MAX - RESERVED || count() >= MAX && victim(now) >= 0;
         }
 
         /**
@@ -67,7 +73,7 @@
                 Recs.putLong(claims, i * CLM + 40, now);
                 return true;
             }
-            if (!exempt && u < ONE_CS || !room(wallet, now)) {
+            if (!exempt && u < ONE_CS || count() >= MAX && victim(now) < 0) {
                 return false;
             }
             if (count() >= MAX) {

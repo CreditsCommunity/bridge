@@ -37,8 +37,8 @@ def test_normal_every_method_open_no_pause_no_block(deploy, clock):
     assert x.ask(S1, "100", "0.05") == "ask 1"
     assert x.credit(0, 0, BUYER, 1_000_000) == "applied"
     x.c.ok(BUYER, "claimCs")
-    x.c.ok(S1, "cancelAsk", cm.L(1))
-    x.c.ok(BUYER, "deliverCs", cm.S(cm.b58(S1)))
+    x.c.ok(S1, "cancelAsk", cm.L(1))                                # emitted to the maker, no claim
+    x.c.fails(BUYER, "deliverCs", cm.S(cm.b58(S1)), prefix="amount")
     for m in ("pause", "approveUnpause", "block"):
         assert not x.c.call(S1, m)["ok"], f"Exchange has no {m}"
     x.i4()

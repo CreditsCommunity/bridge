@@ -39,28 +39,25 @@ def test_untouched_definition(deploy, clock):
     assert x.c.get("getClaims", cm.I(0), cm.I(10)) == ""
 
 
-def test_evict_only_180_days_untouched_when_full(deploy, clock):
-    """A full table: 179 days untouched keeps every claim (a buy for a new wallet buys nothing); at 180 days the
-    oldest untouched claim goes to the dust and makes room."""
+def test_buys_stop_before_the_reserved_slots_even_after_180_days(deploy, clock):
+    """Final review I-2: with 768 claims nobody delivers, a buy or conversion for a new wallet buys nothing at 179 days
+    and at 200 (claims are evicted only to make room in a table that is full, and only rewards and returned asks fill
+    its last 256 slots: ClaimsTest), and the claims stay."""
     x = xenv.setup(deploy, clock, n=2)
     t0 = clock.now
     fill_claims(x)
     x.ask(S1, "1000", "0.05")
+    before = x.c.get("getClaims", cm.I(0), cm.I(100))
     clock.set(t0 + 179 * DAY)
-    assert x.credit(1024, 0, BUYER, 1_000_000) == "applied"
+    assert x.credit(768, 0, BUYER, 1_000_000) == "applied"
     assert x.claimable(BUYER) == 0
-    assert x.c.get("getCreditApplied", cm.L(1024)).startswith("1.000000|0.000000|")
-    clock.set(t0 + 180 * DAY + 2_000_000)
-    assert x.credit(1025, 0, BUYER, 1_000_000) == "applied"
-    assert x.claimable(BUYER) == Decimal("20")
-    # the oldest untouched claim; every claim was credited at the same time, so the lowest key goes
-    lowest = min(cm.key(f"x-claim-{i}") for i in range(1024))
-    assert x.claimable(lowest) == 0
-    assert sum(1 for i in range(0, 1024, 97) if x.claimable(cm.key(f"x-claim-{i}")) == 0) <= 1
-    assert x.c.get("getBounds").split("|")[1] == "1024/1024"
-    # the evicted 0.002 CS went to the dust (or already joined a pot at an epoch roll)
-    acc = x.c.get("getAccounts").split("|")
-    assert Decimal(acc[2]) + Decimal(acc[3]) == Decimal("0.002")
+    assert x.c.get("getCreditApplied", cm.L(768)).startswith("1.000000|0.000000|")
+    clock.set(t0 + 200 * DAY)
+    assert x.credit(769, 1, BUYER, 1_000_000) == "applied"
+    assert x.claimable(BUYER) == 0
+    assert x.c.get("getClaims", cm.I(0), cm.I(100)) == before
+    assert x.c.get("getBounds").split("|")[1] == "768/1024"
+    assert x.claimable(cm.key("x-claim-5")) == Decimal("0.002")
 
 
 def test_claim_at_least_0001_never_dropped(deploy, clock):
@@ -69,7 +66,7 @@ def test_claim_at_least_0001_never_dropped(deploy, clock):
     x.ask(S1, "1000", "0.05")
     before = x.c.get("getClaims", cm.I(0), cm.I(100))
     clock.advance(days=30)
-    assert x.credit(1024, 1, BUYER, 1_000_000) == "applied"       # even a conversion: no room, buys nothing
+    assert x.credit(768, 1, BUYER, 1_000_000) == "applied"        # even a conversion: no room, buys nothing
     assert x.claimable(BUYER) == 0
     assert x.c.get("getClaims", cm.I(0), cm.I(100)) == before
     assert x.c.get("getAccounts").split("|")[2] == "0.000000"
@@ -100,3 +97,18 @@ def test_claims_credited_at_scale_6(deploy, clock):
     assert x.claimable(BUYER) == Decimal("30.00033")
     assert x.c.get("getCreditApplied", cm.L(1)).startswith("1.000000|1.000000|")
     assert x.c.get("getClaims", cm.I(0), cm.I(1)).split("|")[1] == "30.000330"
+
+
+def test_cancel_ask_is_emitted_whatever_the_claim_table_holds(deploy, clock):
+    """Final review I-2: cancelAsk pays its caller at once (a claim table full of undeliverable claims used to fail
+    the cancel with `limit: claims`); the maker's own claim, if any, is left alone."""
+    x = xenv.setup(deploy, clock, n=2)
+    fill_claims(x)
+    s3 = cm.key("x-seller-3")
+    x.ask(s3, "25", "0.05")
+    assert x.c.get("getAsk", cm.L(2)).split("|")[1] == cm.b58(s3)
+    before = x.c.get("getClaims", cm.I(0), cm.I(100))
+    r = x.c.call(s3, "cancelAsk", cm.L(2))
+    assert r["ok"] and xenv.emitted_cs(r) == [(cm.b58(s3), Decimal("25"))]
+    assert x.c.get("getClaims", cm.I(0), cm.I(100)) == before
+    assert x.claimable(s3) == 0

@@ -275,20 +275,20 @@ def test_false_credit_bounded_by_caps(deploy, clock):
 
 # ---- claim room and the new-claim rule ------------------------------------------------------------------------
 def test_no_claim_slot_buys_nothing(deploy, clock):
-    """A full claim table with nothing to evict: a buy or a conversion for a new wallet buys nothing and returns its
+    """A claim table full for buys (768 of 1,024; the rest is for rewards and returns): a buy or a conversion for a new wallet buys nothing and returns its
     whole amount; a slice still buys (its CS go to the pot)."""
     x = xenv.audit(xenv.setup(deploy, clock, n=2))
     fill_claims(x)
     before = x.c.get("getClaims", cm.I(0), cm.I(100))
-    x.credit(1024, 0, BUYER, U)
-    assert debits_of(x, 1024) == [(0, cm.b58(BUYER), Decimal("1"))]
-    x.credit(1025, 1, BUYER, U)
-    assert debits_of(x, 1025) == [(0, cm.b58(BUYER), Decimal("1"))]
+    x.credit(768, 0, BUYER, U)
+    assert debits_of(x, 768) == [(0, cm.b58(BUYER), Decimal("1"))]
+    x.credit(769, 1, BUYER, U)
+    assert debits_of(x, 769) == [(0, cm.b58(BUYER), Decimal("1"))]
     assert x.claimable(BUYER) == 0 and x.c.get("getClaims", cm.I(0), cm.I(100)) == before
-    x.credit(1026, 2, ZERO, U)
+    x.credit(770, 2, ZERO, U)
     assert x.c.get("getPot", cm.L(0)) == "0|20.000000|0.000000|0|0"
     # a wallet with a claim still buys
-    x.credit(1027, 0, cm.key("x-claim-5"), U)
+    x.credit(771, 0, cm.key("x-claim-5"), U)
     assert x.claimable(cm.key("x-claim-5")) == Decimal("20.002")
     x.i4()
 

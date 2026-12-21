@@ -66,6 +66,28 @@ final class ClaimsTest {
         Check.eq(999L, c.of(w(1)));
     }
 
+    /**
+     * Final review I-2: buys and conversions (room) stop 256 slots short of the table; rewards and returns (credit)
+     * still take them, so 768 claims nobody can deliver never keep a payout out. An existing claim always takes more.
+     */
+    static void testRoomLeavesTheLastSlotsForPayouts() {
+        CsUsdcExchange.CsClaims c = new CsUsdcExchange.CsClaims();
+        int open = CsUsdcExchange.CsClaims.MAX - CsUsdcExchange.CsClaims.RESERVED;
+        Check.eq(768, open);
+        for (int i = 0; i < open; i++) {
+            Check.isTrue(c.room(w(i), T0), "room " + i);
+            Check.isTrue(c.credit(w(i), cs("2"), T0 + i, true), "slot " + i);
+        }
+        Check.isTrue(!c.room(w(5000), T0 + open), "no room for a buy or a conversion");
+        Check.isTrue(c.room(w(3), T0 + open), "an existing claim");
+        for (int i = open; i < CsUsdcExchange.CsClaims.MAX; i++) {
+            Check.isTrue(c.credit(w(5000 + i), cs("2"), T0 + i, true), "a payout takes reserved slot " + i);
+        }
+        Check.eq(CsUsdcExchange.CsClaims.MAX, c.count());
+        Check.isTrue(!c.room(w(9000), T0 + DAY), "full, nothing gives way");
+        Check.isTrue(c.room(w(9000), T0 + CsUsdcExchange.CsClaims.CLAIM_EVICT_MS), "full, the stale claim gives way");
+    }
+
     /** Full table: a claim untouched for 179 days is kept (no room: false), at 180 days it goes to the dust. */
     static void testEvictOnly180DaysUntouchedWhenFull() {
         CsUsdcExchange.CsClaims c = full("2");

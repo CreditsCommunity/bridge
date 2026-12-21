@@ -111,20 +111,28 @@ public class CsUsdcExchange extends SmartContract {
     }
 
     /**
-     * CS a cancel or an eviction returns to owner (§5.7.3, Task 15): below 1 CS for a wallet without a claim,
-     * emitted when at least 0.001 CS can be emitted (the rest to the dust), else all to the dust; otherwise
-     * credited to its claim (`limit` without room: the call fails and nothing changes).
+     * CS returned to owner emitted at once (§5.7.3): at least 0.001 CS can be emitted (the rest to the dust), else
+     * all to the dust.
+     */
+    private void payOut(byte[] owner, long units) {
+        BigDecimal e = Emit.emittable(BigDecimal.valueOf(units, 6));
+        long u = e.unscaledValue().longValue();
+        if (u < CsClaims.MIN_DELIVERY) {
+            claims.dust += units;
+            return;
+        }
+        claims.dust += units - u;
+        emit(owner, e);
+    }
+
+    /**
+     * CS an eviction by another maker's ask returns to owner (§5.7.3, Task 15): below 1 CS for a wallet without a
+     * claim, emitted (payOut); otherwise credited to its claim (`limit` without room: the call fails and nothing
+     * changes). A cancel pays its caller directly (cancelAsk, final review I-2).
      */
     private void returnCs(byte[] owner, long units, long now) {
         if (units < CsClaims.ONE_CS && claims.of(owner) == 0) {
-            BigDecimal e = Emit.emittable(BigDecimal.valueOf(units, 6));
-            long u = e.unscaledValue().longValue();
-            if (u < CsClaims.MIN_DELIVERY) {
-                claims.dust += units;
-                return;
-            }
-            claims.dust += units - u;
-            emit(owner, e);
+            payOut(owner, units);
         } else if (!claims.credit(owner, BigDecimal.valueOf(units, 6), now, true)) {
             throw Err.err("limit", "claims");
         }
@@ -357,15 +365,18 @@ public class CsUsdcExchange extends SmartContract {
         return "ask " + book.add(w, units, pu, now);
     }
 
-    /** cancelAsk(id) by its owner, in every state of Normal: its CS return (returnCs). */
+    /**
+     * cancelAsk(id) by its owner, in every state of Normal: its CS are emitted to the caller at once (payOut), never
+     * through a claim, so a full claim table cannot keep a maker from cancelling (final review I-2).
+     */
     public void cancelAsk(long id) {
-        long now = begin(Gate.M_CANCEL);
+        begin(Gate.M_CANCEL);
         int i = book.indexOf(id);
         byte[] w = Enc.key(initiator);
         if (i < 0 || Recs.cmp(book.asks, i * Book.ASK + Book.OWNER, w, 32) != 0) {
             throw Err.err("state", "not your ask");
         }
-        returnCs(w, Recs.getLong(book.remove(i), Book.REM), now);
+        payOut(w, Recs.getLong(book.remove(i), Book.REM));
     }
 
     /** deliverCs(wallet), by anyone: the wallet's claim in one emitted transfer to the wallet itself. */

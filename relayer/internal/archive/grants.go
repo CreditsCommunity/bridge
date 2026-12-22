@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 )
 
 // The community release the node pins (community.16) ships these beside contract-executor.jar. Its manifest
@@ -91,10 +93,11 @@ func classPath(jar string) ([]string, error) {
 }
 
 // Protected is what the relayer keeps and the executor must have no way to: no grant may be one of these,
-// lie in one or contain one.
-type Protected struct {
-	KeyDir, Store, PublishDir, ControlSocket string
-}
+// lie in one or contain one. ProtectedPaths gives those of a configuration.
+type Protected []config.NamedPath
+
+// ProtectedPaths are the private and the served paths of c.
+func ProtectedPaths(c config.Config) Protected { return append(c.PrivatePaths(), c.ServedPaths()...) }
 
 // realPath is path with the links of its existing part followed.
 func realPath(path string) (string, error) {
@@ -123,17 +126,16 @@ func contains(dir, p string) bool {
 // check refuses grants that reach the protected paths. Without the key directory nothing is granted: the
 // check would say nothing.
 func (p Protected) check(grants []string) error {
-	if p.KeyDir == "" {
-		return errors.New("the key directory is not given (WithProtected)")
+	if !slices.ContainsFunc(p, func(n config.NamedPath) bool { return n.Name == "keys.dir" && n.Path != "" }) {
+		return errors.New("keys.dir is not among the protected paths (WithProtected)")
 	}
-	for _, kept := range []struct{ what, path string }{{"key directory", p.KeyDir}, {"store", p.Store},
-		{"publish directory", p.PublishDir}, {"control socket", p.ControlSocket}} {
-		if kept.path == "" {
+	for _, kept := range p {
+		if kept.Path == "" {
 			continue
 		}
-		q, err := realPath(kept.path)
+		q, err := realPath(kept.Path)
 		if err != nil {
-			return fmt.Errorf("the %s: %w", kept.what, err)
+			return fmt.Errorf("%s: %w", kept.Name, err)
 		}
 		for _, grant := range grants {
 			g, err := realPath(grant)
@@ -141,7 +143,7 @@ func (p Protected) check(grants []string) error {
 				return fmt.Errorf("%s: %w", grant, err)
 			}
 			if contains(q, g) || contains(g, q) {
-				return fmt.Errorf("the executor may not be granted %s: it reaches the %s %s", grant, kept.what, kept.path)
+				return fmt.Errorf("the executor may not be granted %s: it reaches %s (%s)", grant, kept.Name, kept.Path)
 			}
 		}
 	}

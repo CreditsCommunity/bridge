@@ -118,6 +118,26 @@ func parsed[T any](t *testing.T, parse func(string) ([]T, error), text string) [
 	return l
 }
 
+// The JVM and the community executor run under the confinement and the seccomp filter. It needs no history:
+// CI runs it first.
+func TestRealExecutorStartsConfined(t *testing.T) {
+	jar, jdk := os.Getenv("REPLAY_JAR"), os.Getenv("REPLAY_JDK")
+	if jar == "" || jdk == "" {
+		if os.Getenv("REPLAY_REQUIRE") != "" {
+			t.Fatal("REPLAY_JAR and REPLAY_JDK are needed")
+		}
+		t.Skip("no executor jar: set REPLAY_JAR and REPLAY_JDK (CI job replay)")
+	}
+	var alarms []string
+	e, err := startExecutor(context.Background(), config.ReplayCfg{ExecutorJar: jar, JDK: jdk}, protected(t),
+		func(name string, _ bool, details string) { alarms = append(alarms, name+": "+details) }, [32]byte{7}, nil)
+	must(t, err)
+	e.Close()
+	if len(alarms) != 0 {
+		t.Errorf("less isolation than expected: %v", alarms)
+	}
+}
+
 func TestReplayRealContracts(t *testing.T) {
 	dir, jar, jdk := os.Getenv("REPLAY_HISTORY"), os.Getenv("REPLAY_JAR"), os.Getenv("REPLAY_JDK")
 	if dir == "" || jar == "" || jdk == "" {

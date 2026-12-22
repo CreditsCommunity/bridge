@@ -120,16 +120,22 @@ func standInCfg(t *testing.T) config.ReplayCfg {
 	return config.ReplayCfg{JDK: jdk, ExecutorJar: jar}
 }
 
-// protected are directories of a relayer that the executor's grants must stay clear of.
-func protected(t *testing.T) Protected {
+// relayerFiles is the configuration of a relayer whose paths the executor's grants must stay clear of.
+func relayerFiles(t *testing.T) config.Config {
 	t.Helper()
 	root := t.TempDir()
 	for _, d := range []string{"keys", "db", "public", "control"} {
 		must(t, os.Mkdir(filepath.Join(root, d), 0o700))
 	}
-	return Protected{KeyDir: filepath.Join(root, "keys"), Store: filepath.Join(root, "db", "store.db"),
-		PublishDir: filepath.Join(root, "public"), ControlSocket: filepath.Join(root, "control", "ctl.sock")}
+	var c config.Config
+	c.Keys.Dir = filepath.Join(root, "keys")
+	c.Store.Path = filepath.Join(root, "db", "store.db")
+	c.Publish.Dir = filepath.Join(root, "public")
+	c.Control.Socket = filepath.Join(root, "control", "ctl.sock")
+	return c
 }
+
+func protected(t *testing.T) Protected { return ProtectedPaths(relayerFiles(t)) }
 
 func start(t *testing.T, cfg config.ReplayCfg, p Protected) (engine, error) {
 	t.Helper()

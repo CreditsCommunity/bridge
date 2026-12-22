@@ -328,8 +328,11 @@ root it is confined by Linux Landlock:
 - files: read and execute the JDK, `contract-executor.jar` and `sc-api-support.jar` (a fixed list, not the jar's
   manifest; each a regular file that does not lead out of the jar's directory; a manifest asking for another
   library stops the start), `/usr`, `/lib`, `/proc` and a few files a JVM reads under `/etc`; write only its
-  working directory. No grant may be, lie in or contain the key directory, the store, the publish directory or
-  the control socket, links followed, or the executor does not start;
+  working directory. No grant may be, lie in or contain a private or a served path (`config.PrivatePaths`,
+  `ServedPaths`: keys, node data, store, TLS key, control socket, console token, published files and claim page),
+  links followed, or the executor does not start;
+- unix sockets: a seccomp filter refuses them (and any datagram socket pair, and io_uring), so the executor
+  cannot reach the control socket or another local service; amd64 and arm64 only;
 - TCP (kernel 6.7 or later): it may only listen on `replay.port` and connect to the port of the relayer's stub
   of the node.
 
@@ -339,14 +342,14 @@ from a replay, unless `replay.allow_unconfined = true`; then it runs unconfined 
 alarm.
 
 Not covered, and left to the operator: Landlock TCP rules name ports, not addresses, so a host elsewhere could be
-reached on the stub's port number; UDP and Unix sockets are not restricted; any local user can connect to
+reached on the stub's port number; UDP is not restricted; any local user can connect to
 `replay.port` while a replay runs (the executor has no authentication). An egress firewall rule for the relayer
 user and a relayer host without other users close these. The relayer checks that the listener on the port is its
 own process and bound to the loopback address only, which needs the community executor
 (`contract.executor.host`).
 
-The wiring gives the replayer the paths to keep away (`archive.WithProtected`); without the key directory it
-starts no executor.
+The wiring gives the replayer the paths to keep away (`archive.WithProtected(archive.ProtectedPaths(cfg))`);
+without `keys.dir` among them it starts no executor.
 
 **Tests.** `go test ./internal/archive` uses fakes for the chain, the contract and the executor. The replay of the
 real contracts on a real executor is `go test -tags replay` on histories from `scripts/gen_replay_history.py`

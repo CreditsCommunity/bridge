@@ -1,6 +1,7 @@
 package archive
 
-// The confinement of the executor, without root: Landlock (Linux 5.13; TCP ports from 6.7). The contract byte
+// The confinement of the executor, without root: Landlock (Linux 5.13; TCP ports from 6.7) and a seccomp
+// filter against unix sockets (seccomp_linux.go). The contract byte
 // code it runs is the reproducible build, and the community executor confines contract code itself; this is
 // what holds the whole JVM away from the relayer's files if either fails.
 
@@ -50,6 +51,14 @@ var landlockVersion = func() int {
 		return 0
 	}
 	return int(abi)
+}
+
+// noNewPrivs is needed by Landlock and by seccomp alike.
+func noNewPrivs() error {
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("no_new_privs: %w", err)
+	}
+	return nil
 }
 
 // restrictThread confines the calling OS thread, and what it starts, for good, as far as the kernel's ABI goes.
@@ -126,9 +135,6 @@ func restrictThread(c confinement, abi int) error {
 			return err
 		}
 	}
-	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		return fmt.Errorf("no_new_privs: %w", err)
-	}
 	if _, _, errno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0, 0); errno != 0 {
 		return fmt.Errorf("landlock_restrict_self: %w", errno)
 	}
@@ -149,9 +155,13 @@ func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, abi int,
 		// Never unlocked: the thread is confined, so it ends with this goroutine. It must live as long as the
 		// child, which Pdeathsig kills when the thread that started it ends.
 		runtime.LockOSThread()
-		var err error
-		if abi >= 1 {
+		err := noNewPrivs()
+		if err == nil && abi >= 1 {
 			err = restrictThread(c, abi)
+		}
+		// with or without Landlock: no unix socket
+		if err == nil {
+			err = denyUnixSockets()
 		}
 		if err == nil {
 			err = cmd.Start()

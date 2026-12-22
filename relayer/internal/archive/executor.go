@@ -200,7 +200,7 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 	}
 	defer log.Close()
 	cmd := exec.Command(filepath.Join(cfg.JDK, "bin", "java"), "-Xmx768m", "-XX:MaxMetaspaceSize=256m",
-		"-XX:MaxDirectMemorySize=64m", "-XX:-UsePerfData", "-Djava.io.tmpdir="+e.work, "-Duser.home="+e.work,
+		"-XX:MaxDirectMemorySize=64m", "-XX:-UsePerfData", "-XX:+DisableAttachMechanism", "-Djava.io.tmpdir="+e.work, "-Duser.home="+e.work,
 		"-jar", jar[0])
 	cmd.Dir = e.work
 	cmd.Env = []string{"LANG=C.UTF-8", "HOME=" + e.work, "TMPDIR=" + e.work}

@@ -302,10 +302,9 @@ func (c Config) validateReplay(bad report) {
 			bad(f.key, "must be an absolute path (needed to replay the contracts)")
 		// the executor may read these (the links are followed when it starts)
 		default:
-			for _, kept := range []struct{ key, path string }{{"keys.dir", c.Keys.Dir}, {"store.path", c.Store.Path},
-				{"publish.dir", c.Publish.Dir}, {"control.socket", c.Control.Socket}} {
-				if filepath.IsAbs(kept.path) && (within(f.path, kept.path) || within(kept.path, f.path)) {
-					bad(f.key, "must not contain %s or be inside it", kept.key)
+			for _, kept := range append(c.PrivatePaths(), c.ServedPaths()...) {
+				if filepath.IsAbs(kept.Path) && (within(f.path, kept.Path) || within(kept.Path, f.path)) {
+					bad(f.key, "must not contain %s or be inside it", kept.Name)
 				}
 			}
 		}

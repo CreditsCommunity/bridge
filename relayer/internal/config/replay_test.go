@@ -22,6 +22,10 @@ func TestValidateReplayRequiredOnceLinked(t *testing.T) {
 		{"jdk holds the keys", "replay.jdk", func(c *Config) { c.Replay.JDK = "/var/lib/relayer" }},
 		{"jdk holds the store", "store.path", func(c *Config) { c.Store.Path = c.Replay.JDK + "/store.db" }},
 		{"jdk is the published tree", "publish.dir", func(c *Config) { c.Publish.Dir = c.Replay.JDK }},
+		{"jdk holds the TLS key", "publish.tls_key", func(c *Config) { c.Publish.TLSCert, c.Publish.TLSKey = "/tls/c.pem", c.Replay.JDK+"/k.pem" }},
+		{"jdk holds the console token", "control.console_token_file", func(c *Config) { c.Control.ConsoleTokenFile = c.Replay.JDK + "/token" }},
+		{"jar in the node's data", "keys.node_data_dir", func(c *Config) { c.Replay.ExecutorJar = c.Keys.NodeDataDir + "/e.jar" }},
+		{"jdk holds the claim page", "publish.claim_page_dir", func(c *Config) { c.Publish.ClaimPageDir = c.Replay.JDK }},
 		{"jdk holds the socket", "control.socket", func(c *Config) { c.Control.Socket = c.Replay.JDK + "/ctl.sock" }},
 	}
 	for _, tc := range cases {

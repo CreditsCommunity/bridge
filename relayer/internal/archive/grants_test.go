@@ -110,49 +110,55 @@ func TestJarWithAnotherNeedIsRefused(t *testing.T) {
 func TestExecutorRefusesGrantsThatReachTheRelayersFiles(t *testing.T) {
 	cases := map[string]struct {
 		names string
-		set   func(t *testing.T, cfg *config.ReplayCfg, p *Protected)
+		set   func(t *testing.T, cfg *config.ReplayCfg, c *config.Config)
 	}{
-		"the jar in the key directory": {"key directory", func(t *testing.T, cfg *config.ReplayCfg, p *Protected) {
-			p.KeyDir = filepath.Dir(cfg.ExecutorJar)
+		"the jar in the key directory": {"keys.dir", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
+			c.Keys.Dir = filepath.Dir(cfg.ExecutorJar)
 		}},
-		"a JDK that contains the key directory": {"key directory", func(t *testing.T, cfg *config.ReplayCfg, p *Protected) {
-			p.KeyDir = filepath.Join(cfg.JDK, "conf", "keys")
+		"a JDK that contains the key directory": {"keys.dir", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
+			c.Keys.Dir = filepath.Join(cfg.JDK, "conf", "keys")
 		}},
-		"a JDK that links to the key directory": {"key directory", func(t *testing.T, cfg *config.ReplayCfg, p *Protected) {
+		"a JDK that links to the key directory": {"keys.dir", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
 			link := filepath.Join(t.TempDir(), "jdk")
-			must(t, os.Symlink(p.KeyDir, link))
+			must(t, os.Symlink(c.Keys.Dir, link))
 			cfg.JDK = link
 		}},
-		"a JDK that is the publish directory": {"publish directory", func(t *testing.T, cfg *config.ReplayCfg, p *Protected) {
-			p.PublishDir = cfg.JDK
+		"a JDK that is the publish directory": {"publish.dir", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
+			c.Publish.Dir = cfg.JDK
 		}},
-		"the store in the JDK": {"store", func(t *testing.T, cfg *config.ReplayCfg, p *Protected) {
-			p.Store = filepath.Join(cfg.JDK, "store.db")
+		"the store in the JDK": {"store.path", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
+			c.Store.Path = filepath.Join(cfg.JDK, "store.db")
 		}},
-		"the control socket in the JDK": {"control socket", func(t *testing.T, cfg *config.ReplayCfg, p *Protected) {
-			p.ControlSocket = filepath.Join(cfg.JDK, "ctl.sock")
+		"the control socket in the JDK": {"control.socket", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
+			c.Control.Socket = filepath.Join(cfg.JDK, "ctl.sock")
 		}},
-		"a working directory among the published files": {"publish directory", func(t *testing.T, _ *config.ReplayCfg, p *Protected) {
-			t.Setenv("TMPDIR", p.PublishDir)
+		"the TLS key in the JDK": {"publish.tls_key", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
+			c.Publish.TLSKey = filepath.Join(cfg.JDK, "tls.key")
 		}},
-		"a key directory under /usr": {"key directory", func(t *testing.T, _ *config.ReplayCfg, p *Protected) {
-			p.KeyDir = "/usr/local/relayer/keys"
+		"the console token in the JDK": {"control.console_token_file", func(t *testing.T, cfg *config.ReplayCfg, c *config.Config) {
+			c.Control.ConsoleTokenFile = filepath.Join(cfg.JDK, "token")
 		}},
-		"no key directory given": {"key directory", func(t *testing.T, _ *config.ReplayCfg, p *Protected) {
-			p.KeyDir = ""
+		"a working directory among the published files": {"publish.dir", func(t *testing.T, _ *config.ReplayCfg, c *config.Config) {
+			t.Setenv("TMPDIR", c.Publish.Dir)
+		}},
+		"a key directory under /usr": {"keys.dir", func(t *testing.T, _ *config.ReplayCfg, c *config.Config) {
+			c.Keys.Dir = "/usr/local/relayer/keys"
+		}},
+		"no key directory given": {"keys.dir", func(t *testing.T, _ *config.ReplayCfg, c *config.Config) {
+			c.Keys.Dir = ""
 		}},
 	}
-	for name, c := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			cfg, p := standInCfg(t), protected(t)
-			c.set(t, &cfg, &p)
-			e, err := start(t, cfg, p)
+			cfg, files := standInCfg(t), relayerFiles(t)
+			tc.set(t, &cfg, &files)
+			e, err := start(t, cfg, ProtectedPaths(files))
 			if err == nil {
 				e.Close()
 				t.Fatal("started")
 			}
-			if !errors.Is(err, ErrExecutor) || !strings.Contains(err.Error(), c.names) {
-				t.Fatalf("%v does not name the %s", err, c.names)
+			if !errors.Is(err, ErrExecutor) || !strings.Contains(err.Error(), tc.names) {
+				t.Fatalf("%v does not name %s", err, tc.names)
 			}
 		})
 	}
@@ -184,8 +190,8 @@ func TestWithoutLandlockTheExecutorStartsOnlyIfAllowed(t *testing.T) {
 // A child under the executor's own rules.
 func TestChildUnderTheExecutorRules(t *testing.T) {
 	landlockABI(t)
-	cfg, p := standInCfg(t), protected(t)
-	key := filepath.Join(p.KeyDir, "node.key")
+	cfg := standInCfg(t)
+	key := filepath.Join(relayerFiles(t).Keys.Dir, "node.key")
 	must(t, os.WriteFile(key, []byte("secret"), 0o600))
 	files, err := jarFiles(cfg.ExecutorJar)
 	must(t, err)

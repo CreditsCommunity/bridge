@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -14,7 +16,28 @@ import (
 // CertKeys are the keys of the certificates of type t that are published here: what a relayer reads of its own files
 // at a start (spec 7.9).
 func (p *Publisher) CertKeys(t cert.Type) ([]string, error) {
-	entries, err := os.ReadDir(filepath.Join(p.root, p.chain, p.registry, "certs", t.Name()))
+	return p.names("certs", t.Name())
+}
+
+// ClaimIDs are the ids of the claims published here, all of them (claims/index.json keeps only the highest).
+func (p *Publisher) ClaimIDs() ([]uint64, error) {
+	names, err := p.names("claims")
+	if err != nil {
+		return nil, err
+	}
+	var ids []uint64
+	for _, name := range names {
+		if n, err := strconv.ParseUint(name, 10, 64); err == nil {
+			ids = append(ids, n)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// names are the published files of a directory, without their extension.
+func (p *Publisher) names(rel ...string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(append([]string{p.root, p.chain, p.registry}, rel...)...))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}

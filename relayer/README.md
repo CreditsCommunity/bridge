@@ -1056,10 +1056,20 @@ gwei to 8 POL at the highest price the relayer pays (2,000 gwei). The gas pool r
 ### The store, its backups and restarts
 
 `store.path` records what was signed. Back it up, and **restore only the newest copy**: an old or empty store does
-not know what was already signed. At each start the relayer compares it with its own published signatures (its
-files, its public URL, its posts on Registry) and takes back those that check. If one cannot be taken back, it
-raises `store-behind` and signs nothing until it is given the right store. It still watches and pauses. This check
-cannot find a signature that was neither published nor posted.
+not know what was already signed, and a second, different signature of the same fact is what this check prevents.
+
+At each start the store is in doubt and **nothing is signed** until one complete comparison with what this relayer
+published has passed: its files, what `publish.public_url` serves, and its posts on Registry, all read to the end.
+What the store lacks and checks is taken back. A source that does not answer keeps the doubt (alarm
+`restart-unchecked`, tried again every 30 s); an error is never read as "nothing there". The watchdog and the pauses
+go on. A new relayer passes on its first start: no file, its URL answers that there is none, no post. If something
+published cannot be taken back into the store, the relayer raises `store-behind` and signs nothing until it is given
+the right store. The other relayers serve their own signatures only, so they cannot vouch for yours; a signature that
+was neither published nor posted cannot be found.
+
+`relayer.own_url_unreachable = true` is for a server that cannot reach its own public URL. The URL is then not asked,
+the local files and Registry's posts are all that is compared, and alarm `own-url-unchecked` stays on. With that
+setting, never start on a restored or empty store unless its files are the newest.
 
 It also reads again the calls it sent and did not see done, writes again the claim files that are gone, and pauses
 if the block of a burn signed in the last 24 hours is no longer in the chain.
@@ -1083,6 +1093,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
 | `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
 | `store-behind` | Restore the newest copy of the store and restart. |
+| `restart-unchecked` | Nothing is signed yet. Check that this server reaches its own `publish.public_url` and Registry. |
+| `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |

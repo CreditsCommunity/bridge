@@ -51,6 +51,9 @@ const (
 	AlarmWatchOnly   = "watch-only"
 	AlarmStoreBehind = "store-behind"
 	AlarmCSLow       = "cs-low"
+	// AlarmRestartUnchecked: the store is in doubt, nothing is signed. AlarmOwnURLUnchecked: own_url_unreachable.
+	AlarmRestartUnchecked = "restart-unchecked"
+	AlarmOwnURLUnchecked  = "own-url-unchecked"
 )
 
 const (
@@ -77,6 +80,8 @@ const (
 	closeWait = 2 * time.Second
 	// recoverLimit bounds one attempt at the restart checks, which the next cycle makes again.
 	recoverLimit = 2 * time.Minute
+	// recoverRetry is how often a cycle tries the restart checks again.
+	recoverRetry = 30 * time.Second
 )
 
 // Deps is what a relayer is wired from.
@@ -138,10 +143,16 @@ type Relayer struct {
 
 	// maySign is read by the pipeline's signer.
 	maySign atomic.Bool
-	// doubtful: the store was empty or behind, so the own URL is asked before a key is first signed.
-	doubtful    atomic.Bool
-	watchOnly   atomic.Bool
-	ownDownSeen atomic.Int64
+	// young: the store started empty or took signatures back, so the own URL is asked before a key is first
+	// signed, for as long as the store lives.
+	young     atomic.Bool
+	watchOnly atomic.Bool
+	// attempted is when the restart checks were last tried; postScan is the reading of Registry's posts that they
+	// go on with.
+	attempted time.Time
+	postScan  *publish.PostScan
+	// unverified is held while the list of imported claims without a block is changed.
+	unverified sync.Mutex
 
 	// mu guards what the steps and the cycle share.
 	mu          sync.Mutex
@@ -379,6 +390,7 @@ func (r *Relayer) wire() {
 	arch := plain("Archive", nil)
 	arch.run = func(ctx context.Context) error {
 		err := r.arch.Step(ctx, arch.env.Health)
+		err = errors.Join(err, r.verifyImports(ctx, arch.env))
 		p := r.arch.Progress()
 		r.mu.Lock()
 		r.progress = p
@@ -627,7 +639,7 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 	}
 	// the watchdog and the pause first: a restart check that does not end holds neither back
 	verdict := r.guard(ctx)
-	if ctx.Err() == nil && !r.recovered {
+	if now := r.d.Clock.Now(); ctx.Err() == nil && !r.recovered && now.Sub(r.attempted).Abs() >= recoverRetry {
 		if err := r.attempt(ctx); err != nil {
 			r.log.Error("restart checks not passed, nothing is signed", "error", err)
 		}
@@ -752,6 +764,11 @@ func (r *Relayer) gather() []string {
 	}
 	if r.behind {
 		out = append(out, AlarmStoreBehind)
+	} else if !r.recovered && !r.watchOnly.Load() {
+		out = append(out, AlarmRestartUnchecked)
+	}
+	if r.d.Cfg.Relayer.OwnURLUnreachable {
+		out = append(out, AlarmOwnURLUnchecked)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

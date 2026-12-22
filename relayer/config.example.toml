@@ -108,6 +108,9 @@ channel_lag_alarm = 64
 timed_reads_per_day = 500
 # Alarm when a Gov decision is still undelivered after this (below 14 days).
 decision_age_alarm = "240h"
+# Only for a server that cannot reach its own public URL (NAT without hairpin). The relayer then signs without
+# comparing with what that URL serves: a lost or older store is caught by the local files and Registry's posts alone.
+own_url_unreachable = false
 
 [control]
 # Unix socket of "relayer ctl".

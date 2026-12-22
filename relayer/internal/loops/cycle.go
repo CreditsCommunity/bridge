@@ -32,7 +32,8 @@ func (e *Env) Adopt(from *Env) {
 // one the store holds: nothing else is signed.
 func (e *Env) Republish(ctx context.Context, id uint64) error {
 	signed, ok, err := e.Store.SignedWithdrawal(id)
-	if err != nil || !ok || e.Signer == nil {
+	// one without its block is published once the block is found
+	if err != nil || !ok || e.Signer == nil || len(signed.BlockHash) == 0 {
 		return err
 	}
 	if _, published, err := e.Pub.GetClaim(id); err != nil || published {

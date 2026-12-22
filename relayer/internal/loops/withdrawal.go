@@ -566,6 +566,10 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 		if _, published, err := e.Pub.GetClaim(w.ID); err != nil || published {
 			return published, err
 		}
+		// taken back from a file after a lost store: not published again until its block is found on this node
+		if len(signed.BlockHash) == 0 {
+			return false, nil
+		}
 	}
 	if !ok {
 		if done, err := e.claimed(ctx, w.ID); done || err != nil {

@@ -93,6 +93,7 @@ func TestNothingIsSignedUntilTheRestartChecksPass(t *testing.T) {
 		t.Fatal(x.steps())
 	}
 	must(t, os.Remove(filepath.Join(dir, "77.json")))
+	g.jump(t, time.Minute)
 	x.cycle(t)
 	if signedRecords(t, x) == 0 {
 		t.Fatal("nothing signed once they pass", x.r.Alarms())

@@ -521,6 +521,20 @@ func (s *Store) RecordWithdrawal(w Signed) error {
 	})
 }
 
+// SetWithdrawalBlock sets the Credits block of a withdrawal recorded without one (a claim taken back from a file,
+// whose block is not taken on trust). A record that has its block, or another claim, is left as it is.
+func (s *Store) SetWithdrawalBlock(id uint64, claimHash [32]byte, seq int64, blockHash []byte) error {
+	key := u64(id)
+	return s.write(func(tx *bolt.Tx) error {
+		w, found, err := get[Signed](tx, bSignedWithdrawals, key)
+		if err != nil || !found || w.ClaimHash != claimHash || len(w.BlockHash) != 0 {
+			return err
+		}
+		w.Seq, w.BlockHash = seq, blockHash
+		return put(tx, bSignedWithdrawals, key, w)
+	})
+}
+
 // fillUnpaid lists the unpaid withdrawals of a store made before the list was kept.
 func fillUnpaid(tx *bolt.Tx) error {
 	return each(tx, bSignedWithdrawals, func(key []byte, _ Signed) error {

@@ -464,7 +464,8 @@ func TestEmptyStoreTakesBackItsPublishedSignatures(t *testing.T) {
 	}
 	w, ok, err := x.st.SignedWithdrawal(id)
 	must(t, err)
-	if !ok || w.ClaimHash != claim.ClaimHash || w.Seq != claim.Seq {
+	// without the file's block, which is found again on this node
+	if !ok || w.ClaimHash != claim.ClaimHash || w.Seq != 0 {
 		t.Fatalf("claim not imported: %v %+v", ok, w)
 	}
 	g.run(t, 2)

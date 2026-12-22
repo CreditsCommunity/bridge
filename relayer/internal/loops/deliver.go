@@ -1,0 +1,274 @@
+package loops
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/mr-tron/base58"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+)
+
+const (
+	// minDelivery is the smallest claim Exchange emits: 0.001 CS.
+	minDelivery = units.CS(1000)
+	// sweepAfterMs is how long a claim is untouched before anybody's relayer delivers it (spec 7.6).
+	sweepAfterMs = 30 * 24 * 3_600_000
+	// deliveriesPerStep bounds the deliverCs calls of one DeliverStep.
+	deliveriesPerStep = 16
+	// deliverDelayMaxMs spreads the relayers, so that they do not all pay for one claim.
+	deliverDelayMaxMs = 60_000
+	claimPage         = 100
+	claimPages        = 20
+	// depositorsKept bounds the queue of depositors; what it misses the 30-day sweep delivers.
+	depositorsKept = 256
+	deliveryReport = "deliveries"
+)
+
+// Delivery is one claim to deliver: not before a time, and how often it was refused.
+type Delivery struct {
+	// Credit is the conversion credit a depositor waits for.
+	Credit uint64 `json:",omitempty"`
+	// UntouchedMs is the claim's own time, of the sweep: a change makes it another claim.
+	UntouchedMs int64 `json:",omitempty"`
+	NotBeforeMs int64
+	Refusals    int `json:",omitempty"`
+}
+
+// Deliveries are claims to deliver by the wallet (base58) they are of.
+type Deliveries map[string]Delivery
+
+type deliveryBook struct {
+	Depositors, Swept Deliveries
+	changed           bool
+}
+
+func (b *deliveryBook) queue(wallet [32]byte, credit uint64) {
+	k := base58.Encode(wallet[:])
+	if _, ok := b.Depositors[k]; !ok && len(b.Depositors) >= depositorsKept {
+		return
+	}
+	b.Depositors[k] = Delivery{Credit: credit}
+	b.changed = true
+}
+
+func (e *Env) deliveries() (*deliveryBook, error) {
+	b := &deliveryBook{}
+	raw, ok, err := e.Store.Report(deliveryReport)
+	if err != nil {
+		return nil, fmt.Errorf("loops: %w", err)
+	}
+	if ok {
+		if err := json.Unmarshal(raw, b); err != nil {
+			return nil, fmt.Errorf("loops: deliveries: %w", errors.Join(store.ErrCorrupt, err))
+		}
+	}
+	if b.Depositors == nil {
+		b.Depositors = Deliveries{}
+	}
+	if b.Swept == nil {
+		b.Swept = Deliveries{}
+	}
+	return b, nil
+}
+
+func (e *Env) saveDeliveries(b *deliveryBook) error {
+	if !b.changed {
+		return nil
+	}
+	raw, err := json.Marshal(b)
+	if err == nil {
+		err = e.Store.PutReport(deliveryReport, raw)
+	}
+	if err != nil {
+		return fmt.Errorf("loops: deliveries: %w", err)
+	}
+	b.changed = false
+	return nil
+}
+
+// deliverRun is one DeliverStep.
+type deliverRun struct {
+	book *deliveryBook
+	sent map[string]bool
+}
+
+// DeliverStep calls deliverCs, at most 16 times a cycle, for the depositors whose conversion was applied and who have no
+// CS of their own, then for the claims untouched for 30 days, the oldest first (spec 7.3 step 6, 7.6). A refused
+// delivery backs off and leaves its place to the next one.
+func DeliverStep(ctx context.Context, e *Env) error {
+	if e.Ten.Exchange == nil || e.View.NowMs == 0 {
+		return nil
+	}
+	claims, err := e.claims(ctx)
+	if err != nil {
+		return err
+	}
+	book, err := e.deliveries()
+	if err != nil {
+		return err
+	}
+	run := &deliverRun{book: book, sent: map[string]bool{}}
+	err = e.deliverDepositors(ctx, run, claims)
+	if err == nil {
+		err = e.sweep(ctx, run, claims)
+	}
+	return errors.Join(err, e.saveDeliveries(book))
+}
+
+func (e *Env) claims(ctx context.Context) (map[string]contracts.Claim, error) {
+	out := map[string]contracts.Claim{}
+	for page := range claimPages {
+		l, err := e.Ten.Exchange.Claims(ctx, page*claimPage, claimPage)
+		if err != nil {
+			return nil, fmt.Errorf("loops: claims: %w", err)
+		}
+		for _, c := range l {
+			out[base58.Encode(c.Wallet[:])] = c
+		}
+		if len(l) < claimPage {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (e *Env) deliverDepositors(ctx context.Context, run *deliverRun, claims map[string]contracts.Claim) error {
+	q := run.book.Depositors
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		d := q[k]
+		cd, err := e.Ten.Exchange.CertDone(ctx, cert.ExchangeCredit, strconv.FormatUint(d.Credit, 10))
+		if err != nil {
+			return fmt.Errorf("loops: credit %d: %w", d.Credit, err)
+		}
+		if cd.State == "none" {
+			continue
+		}
+		c, ok := claims[k]
+		var own units.CS
+		if ok {
+			if own, err = e.Chain.Balance(ctx, c.Wallet); err != nil {
+				return fmt.Errorf("loops: balance: %w", err)
+			}
+		}
+		if !ok || c.CS < minDelivery || own > 0 || d.Refusals >= 3 {
+			delete(q, k)
+			run.book.changed = true
+			continue
+		}
+		if d.NotBeforeMs == 0 {
+			d.NotBeforeMs = e.View.NowMs + e.Rand.Int63n(deliverDelayMaxMs+1)
+			q[k], run.book.changed = d, true
+		}
+		if e.View.NowMs < d.NotBeforeMs || len(run.sent) >= deliveriesPerStep {
+			continue
+		}
+		if err := e.send(ctx, run, q, k, d, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Env) sweep(ctx context.Context, run *deliverRun, claims map[string]contracts.Claim) error {
+	var old []string
+	for k, c := range claims {
+		if c.CS >= minDelivery && c.UntouchedSinceMs <= e.View.NowMs-sweepAfterMs {
+			old = append(old, k)
+		}
+	}
+	slices.SortFunc(old, func(a, b string) int {
+		x, y := claims[a], claims[b]
+		return cmp.Or(cmp.Compare(x.UntouchedSinceMs, y.UntouchedSinceMs), bytes.Compare(x.Wallet[:], y.Wallet[:]))
+	})
+	q := run.book.Swept
+	for k, d := range q {
+		if c, ok := claims[k]; !ok || c.UntouchedSinceMs != d.UntouchedMs || c.CS < minDelivery {
+			delete(q, k)
+			run.book.changed = true
+		}
+	}
+	for _, k := range old {
+		if _, ok := q[k]; !ok {
+			q[k] = Delivery{UntouchedMs: claims[k].UntouchedSinceMs,
+				NotBeforeMs: e.View.NowMs + e.Rand.Int63n(deliverDelayMaxMs+1)}
+			run.book.changed = true
+		}
+	}
+	for _, k := range old {
+		if len(run.sent) >= deliveriesPerStep {
+			break
+		}
+		if d := q[k]; e.View.NowMs >= d.NotBeforeMs && !run.sent[k] {
+			if err := e.send(ctx, run, q, k, d, claims[k]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// deliverBackOff is the wait after the n-th refusal (Decision 36).
+func deliverBackOff(n int) time.Duration {
+	switch {
+	case n <= 1:
+		return 10 * time.Minute
+	case n == 2:
+		return time.Hour
+	}
+	return 24 * time.Hour
+}
+
+// send reads the claim of c's wallet again and delivers it, if it is still there.
+func (e *Env) send(ctx context.Context, run *deliverRun, q Deliveries, k string, d Delivery, c contracts.Claim) error {
+	held, err := e.Ten.Exchange.CsClaimable(ctx, c.Wallet)
+	if err != nil {
+		return fmt.Errorf("loops: claim of %s: %w", k, err)
+	}
+	if held < minDelivery {
+		delete(q, k)
+		run.book.changed = true
+		return nil
+	}
+	intent := "deliver/" + k + "/" + strconv.FormatInt(c.UntouchedSinceMs, 10)
+	if _, err := e.Store.Intent(intent, sha256.Sum256([]byte(intent)), e.View.NowMs); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	// stored before the call with the wait of one more refusal, so that neither a crash nor a state that is a block
+	// late pays twice
+	d.NotBeforeMs = e.View.NowMs + deliverBackOff(d.Refusals+1).Milliseconds()
+	q[k], run.sent[k], run.book.changed = d, true, true
+	if err := e.saveDeliveries(run.book); err != nil {
+		return err
+	}
+	err = e.Ten.Exchange.DeliverCs(ctx, c.Wallet)
+	switch {
+	case errors.Is(err, contracts.ErrRefused), outcomeUnknown(err):
+		d.Refusals++
+		q[k], run.book.changed = d, true
+		e.log().Warn("delivery not made", "wallet", k, "refusals", d.Refusals, "error", err)
+		return nil
+	case err != nil:
+		return fmt.Errorf("loops: deliverCs to %s: %w", k, err)
+	}
+	if err := e.Store.SetIntentState(intent, store.IntentDone); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return nil
+}

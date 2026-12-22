@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
@@ -76,5 +81,47 @@ func TestRunRefusesKeysNotIsolated(t *testing.T) {
 	err := run(context.Background(), cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	if !errors.Is(err, keys.ErrNotIsolated) {
 		t.Fatal(err)
+	}
+}
+
+// run checks the fee and the Polygon wallet before it opens the store.
+func TestRunChecksTheFeeAndThePolygonWallet(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, text string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	_, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a fixed test seed
+	ec := crypto.Keccak256([]byte("run test signer"))
+	key, err := crypto.ToECDSA(ec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg config.Config
+	cfg.Keys = config.KeysCfg{Dir: dir, NodeDataDir: t.TempDir(), InsecureSameUser: true}
+	cfg.Credits.NodeKeyFile = write("node", base58.Encode(private))
+	cfg.Polygon.SignerKeyFile = write("signer", hex.EncodeToString(ec))
+	cfg.Contracts.Registry = base58.Encode(bytes.Repeat([]byte{7}, 32))
+	cfg.Polygon.PolygonWallet = crypto.PubkeyToAddress(key.PublicKey).Hex()
+	cfg.Store.Path = filepath.Join(t.TempDir(), "store.db")
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	for fee, want := range map[string]string{"9.99999": "max_fee_cs", "0.1": "polygon_wallet"} {
+		cfg.Credits.MaxFeeCS = fee
+		if err := run(context.Background(), cfg, log); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatal(fee, err)
+		}
+		if _, err := os.Stat(cfg.Store.Path); err == nil {
+			t.Fatal("the store was opened")
+		}
 	}
 }

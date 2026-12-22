@@ -30,9 +30,13 @@ func (a *Archive) Rebuild(ctx context.Context, src Source, from, to uint64) ([]R
 	if err != nil {
 		return nil, err
 	}
+	hashes, err := a.hashes(ctx, seqs(found))
+	if err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := a.keepReplayed(ctx, found, mark); err != nil {
+	if err := a.keepReplayed(found, hashes, mark); err != nil {
 		return nil, err
 	}
 	var out []Record
@@ -49,7 +53,10 @@ type harvest struct {
 	next     uint64 // of a source with sequential ids
 	got      map[uint64]Record
 	blocks   map[uint64][]byte // the hash of each record's state block
-	lastHour uint64            // of the newest record: only a snapshot of a later hour covers it
+	// lastHour is the newest snapshot the state had when the last record was found. A contract takes its
+	// snapshots by its own clock, which no block time gives: only one that was not there yet was surely taken
+	// after the record.
+	lastHour uint64
 	err      error
 }
 
@@ -74,10 +81,11 @@ func (h *harvest) read(ctx context.Context, s ReplayState) error {
 	if !ok {
 		return nil
 	}
+	found := false
 	add := func(r Record) {
 		r.Source, r.Seq = h.src, seq
 		h.got[r.ID], h.blocks[r.ID] = r, s.StateBlock()
-		h.lastHour = max(h.lastHour, uint64(max(s.AppliedTime(), 0))/hourMillis)
+		found = true
 	}
 	// ids are given one by one, so a first id above next is a record that was dropped before it was read
 	take := func(id uint64, r Record) error {
@@ -160,6 +168,13 @@ func (h *harvest) read(ctx context.Context, s ReplayState) error {
 			}
 		}
 		more = n == txPage && !h.full()
+	}
+	if found {
+		hour, err := s.NewestSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		h.lastHour = max(h.lastHour, hour)
 	}
 	return nil
 }

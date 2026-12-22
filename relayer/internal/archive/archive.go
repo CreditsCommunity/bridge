@@ -509,11 +509,12 @@ func (a *Archive) has(src Source) bool {
 // and published, once it is deep. It goes on with the other sources when one fails. It never waits for a replay.
 func (a *Archive) Step(ctx context.Context, e Depth) error {
 	defer a.flush()
+	hashes, herr := a.hashes(ctx, a.due(e))
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.depth = e
 	a.late()
-	errs := []error{a.keepSnapshots(ctx), a.finalize(ctx)}
+	errs := []error{herr, a.keepSnapshots(ctx), a.finalize(hashes)}
 	for _, src := range []Source{Burns, Credits, Debits, Orders, FalseClaims, Digests, SignerSets} {
 		if !a.has(src) {
 			continue

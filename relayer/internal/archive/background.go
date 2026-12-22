@@ -29,6 +29,8 @@ const AlarmReplayLate = "replay-late"
 
 const (
 	relaySLA = time.Hour
+	// hashTimeout bounds the reads of the block hashes of replayed records.
+	hashTimeout = 30 * time.Second
 	// retryWait is how long the outcome of a replay stands before the same records are replayed again.
 	retryWait = time.Minute
 )
@@ -169,10 +171,14 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 func (a *Archive) replay(j *job) {
 	defer a.wg.Done()
 	found, err := a.rebuild(a.ctx, j.src, j.from, j.to, false, &j.done)
+	var hashes map[int64][]byte
+	if err == nil {
+		hashes, err = a.hashes(a.ctx, seqs(found))
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err == nil {
-		err = a.keepReplayed(a.ctx, found, j.mark)
+		err = a.keepReplayed(found, hashes, j.mark)
 	}
 	j.over, j.ended, j.err, j.absent = true, a.o.Now(), err, err == nil && len(found) == 0
 	if err == nil {
@@ -180,29 +186,50 @@ func (a *Archive) replay(j *job) {
 	}
 }
 
-// replaced reports that the state block of p is no longer the one the history was read with.
-func (a *Archive) replaced(ctx context.Context, p replayedRecord, hashes map[int64][]byte) (bool, error) {
-	h, ok := hashes[p.r.Seq]
-	if !ok {
-		b, err := a.o.Chain.Block(ctx, p.r.Seq)
-		if err != nil {
-			return false, fmt.Errorf("archive: block %d: %w", p.r.Seq, err)
-		}
-		h, hashes[p.r.Seq] = b.Hash, b.Hash
+func seqs(l []replayedRecord) []int64 {
+	out := make([]int64, len(l))
+	for i, p := range l {
+		out[i] = p.r.Seq
 	}
-	return !bytes.Equal(h, p.block), nil
+	return out
+}
+
+// hashes reads the hashes of the blocks now. The node is never asked with a.mu held.
+func (a *Archive) hashes(ctx context.Context, blocks []int64) (map[int64][]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, hashTimeout)
+	defer cancel()
+	out := map[int64][]byte{}
+	for _, seq := range blocks {
+		if _, ok := out[seq]; ok {
+			continue
+		}
+		b, err := a.o.Chain.Block(ctx, seq)
+		if err != nil {
+			return nil, fmt.Errorf("archive: block %d: %w", seq, err)
+		}
+		out[seq] = b.Hash
+	}
+	return out, nil
+}
+
+// due is the state blocks of the replayed records that e finds deep.
+func (a *Archive) due(e Depth) (out []int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, p := range a.pending {
+		if e.SafeToSign(p.r.Seq) {
+			out = append(out, p.r.Seq)
+		}
+	}
+	return out
 }
 
 // keepReplayed stores records of a replay as not final, and remembers them until they are deep. None is kept
-// when a block of one was replaced, or an uncertain block seen, since the replay began; a.mu is held.
-func (a *Archive) keepReplayed(ctx context.Context, l []replayedRecord, m mark) error {
-	hashes := map[int64][]byte{}
+// when a block of one was replaced (hashes are those of now), or an uncertain block seen, since the replay
+// began; a.mu is held.
+func (a *Archive) keepReplayed(l []replayedRecord, hashes map[int64][]byte, m mark) error {
 	for _, p := range l {
-		changed, err := a.replaced(ctx, p, hashes)
-		if err != nil {
-			return err
-		}
-		if changed || a.uncertainSince(m) {
+		if !bytes.Equal(hashes[p.r.Seq], p.block) || a.uncertainSince(m) {
 			return fmt.Errorf("%w: %s %d: a block was replaced while it was replayed", ErrUnverified, p.r.Source, p.r.ID)
 		}
 	}
@@ -236,9 +263,9 @@ func (a *Archive) keepReplayed(ctx context.Context, l []replayedRecord, m mark) 
 }
 
 // finalize makes the replayed records that are deep final. One whose block was replaced, or that has seen an
-// uncertain block, is forgotten: a later Get replays it again. a.mu is held.
-func (a *Archive) finalize(ctx context.Context) error {
-	hashes := map[int64][]byte{}
+// uncertain block, is forgotten: a later Get replays it again. hashes are those read for this Step; a record
+// whose block is not among them waits for the next. a.mu is held.
+func (a *Archive) finalize(hashes map[int64][]byte) error {
 	drop := func(k recordKey) {
 		delete(a.pending, k)
 		delete(a.jobs, targets[k.src]) // its outcome no longer stands
@@ -255,11 +282,11 @@ func (a *Archive) finalize(ctx context.Context) error {
 		if !a.depth.SafeToSign(p.r.Seq) {
 			continue
 		}
-		changed, err := a.replaced(ctx, p, hashes)
-		if err != nil {
-			return err
+		now, read := hashes[p.r.Seq]
+		if !read {
+			continue
 		}
-		if changed {
+		if !bytes.Equal(now, p.block) {
 			drop(k)
 			continue
 		}

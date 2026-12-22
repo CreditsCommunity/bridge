@@ -5,8 +5,10 @@ package archive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -129,4 +131,70 @@ func TestUncertainBlockAfterTheReplayDropsTheRecord(t *testing.T) {
 		t.Error("final after an uncertain block")
 	}
 	r.a.Close()
+}
+
+// The hashes are read from the node without the archive lock: a node that does not answer stalls nothing else.
+func TestBlockReadsDoNotHoldTheArchive(t *testing.T) {
+	r, open := evicted(t)
+	open()
+	ctx := context.Background()
+	stored, err := json.Marshal(r.w.state.Burns[len(r.w.state.Burns)-1])
+	must(t, err)
+	must(t, r.st.PutRecord("burns", 599, stored, 1, true))
+	hang := func() (release func()) {
+		ch := make(chan struct{})
+		r.w.hang, r.w.hung = ch, make(chan struct{}, 1)
+		release = sync.OnceFunc(func() { close(ch) })
+		t.Cleanup(release) // before the archive is closed, which waits for the replay
+		return release
+	}
+	others := func(when string) {
+		within(t, "a stored record "+when, func() {
+			if rec, err := r.a.Get(ctx, Burns, 599); err != nil || rec.ID != 599 {
+				t.Errorf("got %+v, %v", rec, err)
+			}
+		})
+		within(t, "progress "+when, func() { r.a.Progress() })
+	}
+	// after the replay, before its records are stored
+	r.w.engineClosed.Store(false)
+	release := hang()
+	if _, err := r.a.Get(ctx, Burns, 3); !errors.Is(err, ErrReplaying) {
+		t.Fatalf("got %v", err)
+	}
+	<-r.w.hung
+	others("after the replay")
+	release()
+	r.a.wg.Wait()
+	// in the Step that makes them final
+	release = hang()
+	done := make(chan error)
+	go func() { done <- r.a.Step(ctx, depth{r.w}) }()
+	<-r.w.hung
+	others("during a Step")
+	release()
+	must(t, <-done)
+	r.w.hang = nil
+	r.get(Burns, 3)
+}
+
+// The contract's snapshots go by its own clock, which does not follow a block time that steps back: a snapshot
+// of a later hour than the record's block time may still have been taken before it.
+func TestASnapshotTakenBeforeTheRecordDoesNotConfirmIt(t *testing.T) {
+	r := newRig(t, cert.TargetToken)
+	r.w.nextHour() // the snapshot of this hour has no burn in it
+	r.w.stepBack = hourMs
+	burns(r.w, 3)
+	r.a.depth = depth{r.w}
+	got, err := r.a.Rebuild(context.Background(), Burns, 0, 2)
+	if !errors.Is(err, ErrUnverified) || got != nil {
+		t.Fatalf("got %d records, %v", len(got), err)
+	}
+	r.w.hours(2)
+	r.w.call("tick")
+	got, err = r.a.Rebuild(context.Background(), Burns, 0, 2)
+	must(t, err)
+	if len(got) != 3 {
+		t.Errorf("%d records", len(got))
+	}
 }

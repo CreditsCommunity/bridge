@@ -443,7 +443,8 @@ raises `replay-late`. `Progress` lists the running replays (contract, transactio
 them.
 
 **What a replay gives is taken only once a snapshot confirms it.** The replay collects the records asked and goes
-on until its state has the snapshot of an hour after the newest of them, equal to the one the contract still shows
+on until its state has a snapshot it did not have when the last record was found (by the contract's own clock,
+which a block time does not give), equal to the one the contract still shows
 or the relayer stored (every `Step` stores those of the four replayed contracts: 64 words of 32 bytes an hour,
 about 25 MB a year as stored, some 40 MB of database). Until a contract has had a call in a later hour, or when a
 new relayer's history holds no hour it knows, the answer is `ErrUnverified` (wait and ask again, not a mismatch).

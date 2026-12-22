@@ -155,10 +155,10 @@ type ReplayState interface {
 	// Applied is the last one: its method and arguments, whether it changed the state and, then, the block in
 	// which it did.
 	Applied() (method string, params []*general.Variant, ok bool, stateSeq int64)
-	// AppliedTime is the block time of the last one, and StateBlock the hash of the block of its state, as it
-	// was when the history was read.
-	AppliedTime() int64
+	// StateBlock is the hash of the block of its state, as it was when the history was read.
 	StateBlock() []byte
+	// NewestSnapshot is the hour of the newest snapshot in the state, 0 when it has none.
+	NewestSnapshot(ctx context.Context) (hour uint64, err error)
 	// Verified is the newest hour whose snapshot of the replayed state is one the contract confirms.
 	Verified() (hour uint64, ok bool)
 	// Stopped reports that until held before the history ended.
@@ -191,7 +191,6 @@ type replayState struct {
 	stopped bool
 	closed  bool
 
-	ms       int64
 	block    []byte
 	hour     uint64 // of the last state written
 	verified uint64
@@ -199,7 +198,6 @@ type replayState struct {
 }
 
 func (s *replayState) Transactions() uint64     { return s.n }
-func (s *replayState) AppliedTime() int64       { return s.ms }
 func (s *replayState) StateBlock() []byte       { return s.block }
 func (s *replayState) Verified() (uint64, bool) { return s.verified, s.proven }
 func (s *replayState) Stopped() bool            { return s.stopped }
@@ -285,6 +283,26 @@ func (s *replayState) Order(ctx context.Context, id uint64) (contracts.OrderReco
 
 func (s *replayState) FalseClaim(ctx context.Context, id uint64) (contracts.FalseClaimRec, bool, error) {
 	return replayOne(ctx, s, "getFalseClaim", id, contracts.ParseFalseClaims)
+}
+
+func (s *replayState) NewestSnapshot(ctx context.Context) (uint64, error) {
+	l, err := s.snapshots(ctx)
+	if err != nil || len(l) == 0 {
+		return 0, err
+	}
+	return l[len(l)-1].Period, nil
+}
+
+func (s *replayState) snapshots(ctx context.Context) ([]contracts.Snapshot, error) {
+	text, err := s.text(ctx, "getSnapshot")
+	if err != nil {
+		return nil, err
+	}
+	l, err := contracts.ParseSnapshots(text, s.target)
+	if err != nil {
+		return nil, fmt.Errorf("archive: snapshot of the replayed state: %w", err)
+	}
+	return l, nil
 }
 
 // NextOrderID is the second field of Mint's getMintedBelow: the highest minted deposit id + 1.
@@ -579,7 +597,7 @@ func (r *Replayer) run(ctx context.Context, s *replayState, contract [32]byte, s
 			return r.mismatch(fmt.Sprintf("the deploy fails here: %s", out.Err))
 		}
 		s.state, s.n, s.ok, s.seq = out.State, 1, true, t.stateTx.Seq
-		s.ms, s.block = ms, t.block
+		s.block = t.block
 		if until(s) {
 			s.stopped = true
 			return nil
@@ -611,7 +629,7 @@ func (r *Replayer) run(ctx context.Context, s *replayState, contract [32]byte, s
 
 func (r *Replayer) apply(ctx context.Context, s *replayState, t input) error {
 	s.n++
-	s.method, s.params, s.ok, s.seq, s.ms, s.block = "", nil, false, 0, 0, nil
+	s.method, s.params, s.ok, s.seq, s.block = "", nil, false, 0, nil
 	var method string
 	var params []*general.Variant
 	switch t.tx.Kind {
@@ -646,7 +664,7 @@ func (r *Replayer) apply(ctx context.Context, s *replayState, t input) error {
 	if len(out.State) > 0 {
 		s.state = out.State
 	}
-	s.ok, s.seq, s.ms, s.block = true, t.stateTx.Seq, ms, t.block
+	s.ok, s.seq, s.block = true, t.stateTx.Seq, t.block
 	// the first call of an hour takes the contract's snapshot: compare it as it appears
 	if hour := uint64(max(ms, 0)) / hourMillis; hour > s.hour {
 		s.hour = hour
@@ -677,13 +695,9 @@ func (r *Replayer) compareSnapshots(ctx context.Context, s *replayState) (matche
 	if r.snapshots == nil {
 		return false, nil
 	}
-	text, err := s.text(ctx, "getSnapshot")
+	mine, err := s.snapshots(ctx)
 	if err != nil {
 		return false, err
-	}
-	mine, err := contracts.ParseSnapshots(text, s.target)
-	if err != nil {
-		return false, fmt.Errorf("archive: snapshot of the replayed state: %w", err)
 	}
 	for i, m := range mine {
 		known, ok, err := r.snapshots(ctx, s.target, m.Period)

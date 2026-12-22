@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/mr-tron/base58"
@@ -40,6 +41,7 @@ type fakeState struct {
 	NextBurn, NextCredit, NextDebit uint64
 	NextOrder, NextClaim            uint64
 	Acc                             uint64 // the accumulator of the channels: the records as emitted
+	LastMs                          int64  // the contract's clock: the latest block time it has seen
 	Periods                         []uint64
 	Words                           [][]uint64
 }
@@ -64,6 +66,9 @@ func (s *fakeState) keep() {
 
 // run is one call: an error leaves the state as it was.
 func (s *fakeState) run(caller [32]byte, method string, params []*general.Variant, timeMs int64) error {
+	// the contract's time never goes back, whatever the block time does
+	timeMs = max(timeMs, s.LastMs)
+	s.LastMs = timeMs
 	// the snapshot of an hour is taken at its first call, before the call
 	if p := uint64(timeMs / hourMs); len(s.Periods) == 0 || s.Periods[len(s.Periods)-1] != p {
 		s.Periods = append(s.Periods, p)
@@ -298,7 +303,10 @@ func (e *fakeEngine) Get(_ context.Context, state []byte, method string, params 
 	return e.w.load(state).get(e.w.target, method, params)
 }
 
-func (e *fakeEngine) Close() { e.closed = true }
+func (e *fakeEngine) Close() {
+	e.closed = true
+	e.w.engineClosed.Store(true)
+}
 
 // ---- the node ----------------------------------------------------------------------------------------------
 
@@ -331,6 +339,10 @@ type world struct {
 	uncertain       int64          // the last uncertain block the watch saw
 	chainMu         sync.Mutex     // over head, times and forks: a test adds blocks while a replay reads them
 	forks           map[int64]byte // blocks replaced
+	stepBack        int64          // the block time of the next call is this much earlier
+	engineClosed    atomic.Bool    // a replay has ended
+	hang            chan struct{}  // when set, block reads after a replay wait until it is closed
+	hung            chan struct{}  // and say so here
 	gate            chan struct{}  // when set, an executor starts once it is closed
 }
 
@@ -380,6 +392,8 @@ var walletA = [32]byte{2: 2}
 
 func (w *world) callKind(kind credits.TxKind, method string, args []*general.Variant) bool {
 	seq := w.block(w.now() + 1000)
+	w.times[seq] -= w.stepBack
+	w.stepBack = 0
 	next := w.state.clone()
 	ok := next.run(walletA, method, args, w.times[seq]) == nil
 	if ok {
@@ -422,7 +436,18 @@ func (w *world) Sync(context.Context) (credits.SyncInfo, error) {
 	return credits.SyncInfo{LastBlock: w.head, CurrRound: w.head + 1}, nil
 }
 
-func (w *world) Block(_ context.Context, seq int64) (credits.Block, error) {
+func (w *world) Block(ctx context.Context, seq int64) (credits.Block, error) {
+	if w.hang != nil && w.engineClosed.Load() {
+		select {
+		case w.hung <- struct{}{}:
+		default:
+		}
+		select {
+		case <-w.hang:
+		case <-ctx.Done():
+			return credits.Block{}, ctx.Err()
+		}
+	}
 	w.chainMu.Lock()
 	defer w.chainMu.Unlock()
 	ms, ok := w.times[seq]

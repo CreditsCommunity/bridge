@@ -929,7 +929,7 @@ public class CsUsdcBonds extends SmartContract {
                 }
                 long seq = Long.parseLong(key.substring(c + 1));
                 long last = bonds.statusSeq(node);
-                return statusWin.receipt(seq, seq == last, seq > last);
+                return statusWin.receipt(seq, seq == last && bonds.wallet(node, false) >= 0, seq > last);
             case "Decision":
                 for (Decisions.Pending p : decisions.pending) {
                     if (p.proposalId == n) {

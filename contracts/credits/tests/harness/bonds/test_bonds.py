@@ -5,7 +5,7 @@ from decimal import Decimal
 import certs
 import contract as cm
 import eip712
-from benv import (Env, Relayer, emitted, sig, REG, CHAIN, AMOUNT, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_SLASHED, RS_REJECTED,
+from benv import (Env, Relayer, consts, emitted, sig, REG, CHAIN, AMOUNT, RS_APPLIED, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_SLASHED, RS_REJECTED,
                   RS_CANCELLED)
 
 CS = Decimal(AMOUNT)
@@ -483,3 +483,36 @@ def test_listed_inert_bond_keeps_keys(deploy, clock):
         assert b.c.get("getKey", cm.S(r.signer(0))).startswith(r.b58 + "|")
     withdraws(b, never)
     assert b.c.get("getKey", cm.S(never.signer(0))) == ""
+
+
+def test_full_wallet_table_still_takes_a_new_bond(deploy, clock):
+    """I-1 of the I-4 review, on a build with 8 wallet rows: rows that hold a status alone are evicted, lowest seq
+    first, so a full table still takes a new relayer's bindBond. An evicted wallet's old status is counted, never
+    applied; an honest wallet whose first status arrives below that floor still binds, locks and is released by
+    Registry's next status."""
+    b = Env(deploy, clock, c=deploy("CsUsdcBonds", consts(), patch=("int MAX_WALLETS = 2048;", "int MAX_WALLETS = 8;")))
+    b.genesis(b.founders(3))
+    squat = [Relayer(f"q{i}") for i in range(5)]
+    for i, q in enumerate(squat):
+        assert b.status(q, 10 + i, RS_APPLIED) == "applied"
+    assert b.c.get("getBounds").split("|")[3] == "8/8"
+    a, late = Relayer("new"), Relayer("late")
+    b.bonded(a)                                                          # evicts squat 0 (seq 10)
+    assert b.c.get("getBounds").split("|")[3] == "8/8" and b.bond(a)["statusSeq"] == "10"
+    counted = b.c.channels()["statuses:target"][0]
+    b.refused(b.status_cert(squat[0], 10, RS_APPLIED), "done")           # counted when it was applied
+    assert b.status(squat[0], 9, RS_APPLIED) == "received"               # never applied: at or below the floor
+    assert b.c.channels()["statuses:target"][0] == counted + 1
+    assert b.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{squat[0].b58}:10")) == "received"
+    assert b.c.get("getBounds").split("|")[3] == "8/8"
+    # the honest one: its Applied status (seq 8) arrives after the floor passed it, before and after its bind
+    assert b.status(late, 8, RS_APPLIED) == "received"
+    b.bonded(late)                                                       # evicts squat 1 (seq 11)
+    assert b.bond(late)["statusSeq"] == "11"
+    b.c.ok(late.node, "lockBond")
+    assert b.status(late, 7, RS_APPLIED) == "received"
+    assert b.bond(late)["status"] == "-1"
+    assert b.status(late, 30, RS_CANCELLED) == "applied"                 # Registry's next status
+    assert b.bond(late)["status"] == str(RS_CANCELLED)
+    clock.advance(days=7)
+    withdraws(b, late)

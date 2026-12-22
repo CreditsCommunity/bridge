@@ -844,7 +844,8 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
 - **Channels** (10 ends, table order): `sets` s, `slashes` t, `statuses` s, `flags.token|attest|tally|mint` t,
   `conditionsDays` t, `voteOutcomes` t, `decisions.registry` t.
 - **Getters** (JSON): `getRelayers`, `getRelayer(id)` (legacy keys that remain, `inactiveSince` included, and `listed` 0/1,
-  so a relayer can tell when a slot opens: `voteStart` + 3 days of an unlisted application), `getBind(id, k)`,
+  so a relayer can tell when a slot opens: `voteStart` + 3 days of an unlisted application with no passed outcome, that is
+  `getCertDone("VoteOutcome", "<id>:<voteStart>")` `none`; the getters do not show `passedAt`), `getBind(id, k)`,
   `getRelayerStatus(nodeWallet)`, `getSignerSet(nonce)` (-1 latest; an older nonce answers its hash), `getApplyNonce`,
   `getVersions`, `getState`, `getSnapshot`, `getChannels`, `getTime`.
 - **Bootstrap, genesis, activation** (Task 25; module `registry/Boot`):
@@ -961,7 +962,7 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
   good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14):** the wallet record goes
-  with the last key of its wallet when no status arrived (`statusSeq` 0) and the wallet was never slashed, so a
+  with the last key of its wallet when its `statusSeq` says no more than `statusFloor` (no status of its own) and the wallet was never slashed, so a
   bind/withdraw loop over fresh node wallets leaves nothing behind; the lost nonce floor is safe, since a later life
   starts only by the node wallet's own `bindBond`, which sets the floor above its first nonce (an old `Bind` or `Leave`
   reaches a later life only if the node wallet itself binds again below it, and touches only its own bond). The wallet
@@ -970,7 +971,13 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   counts as unbound, Task 13). A second genesis is `done`
   before the hook.
 - **Statuses** (`RelayerStatus`, majority): applied when its `seq` is above the wallet's `statusSeq` (2,048 wallets,
-  kept after compaction, N7; seqs start at 1), also for a wallet with no bond. A locked bond mirrors it and starts
+  kept after compaction, N7; seqs start at 1), also for a wallet with no bond. **Full table** (revision 9.11, review I-1 of
+  I-4; 89,569 B): a new row takes the place of the row with the lowest `statusSeq` among those that hold nothing else (nonce
+  floor, lives and slashed mark 0: the wallet never bound); with none, `limit: wallets`. `statusFloor` keeps the highest
+  `statusSeq` ever evicted: a wallet with no row answers it and a new row starts at it, so no old status applies again (N7); a
+  status at or below it is counted (`received`) and not applied. So an honest wallet whose first status is delivered below the
+  floor binds and locks as usual, and Registry's next status (a higher `seq`) applies; if none ever follows, a locked bond is
+  released by the 180-day valve instead of 7 days after `Cancelled` or `Rejected`. A locked bond mirrors it and starts
   leaving on `Exiting`, `Exited`, `Rejected`, `Cancelled`, or `Slashed` without a slash here (H5); `Inactive` keeps the
   bond. An older `seq` is counted on its first receipt and answers `received` (spec §7.11), then `done` (the matrix
   check `superseded_seq` expects this for rows marked `superseding`; Review Focus 2 is read against §7.11); the `statuses`
@@ -1578,7 +1585,11 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   A vote can pass in Tally before its `VoteOutcome` reaches Registry: until then `passedAt` is 0 and the record can be
   displaced, so an applicant should meet the four conditions within 3 days of `voteStart` before relying on the vote. The late
   outcome is refused (`state`): nothing is recorded or revived, and a new application is untouched; Tally has already counted it,
-  so `voteOutcomes` stays one record behind at Registry (as for an application cancelled with its outcome in flight).
+  so `voteOutcomes` stays one record behind at Registry (as for an application cancelled with its outcome in flight). This
+  holds for **any** outcome in flight, also a failed one at `voteEnd`, one record each: a relayer comparing the two ends
+  discounts the outcomes of ids Registry no longer holds.
+  Also: from about 33 other records, the cancelled records of displaced wallets can fill the 64-slot mirrors of Attest, Tally
+  and Rewards (a `Cancelled` record is held 7 days), and an applicant whose status is refused `limit: mirror` cannot be listed.
 - **Claim slots (I-2).** Buys and conversions leave the last 256 of the 1,024 claim slots to rewards and returned asks; `cancelAsk`
   emits at once. A contract-owned maker could still take reserved slots through evictions (at least 10 CS each; spec §14.2 item 5).
 - **Parked minors.** See the final fix report.

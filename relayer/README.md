@@ -215,3 +215,30 @@ a broken `prevHash` link or a head that went backwards is an uncertain block. So
 watched: the first start, a stop of more than `proofDepth` blocks and a gap in the stored hashes mark the current
 head. **Expect no signature for `proofDepth` blocks (100 blocks, about 2 minutes) after those.** The mark is in
 the store and survives restarts. A failed `Update` gives no usable `Health`, and any earlier one stops being safe.
+
+## Fault injection and clock
+
+`internal/faults` makes a relayer misbehave on purpose in tests. Only a binary built with `-tags faults` can do
+it: without the tag `Has` is constant false whatever `RELAYER_FAULTS` holds, and the parser is not in the build.
+**Never run a binary built with the tag on a real chain.**
+
+`RELAYER_FAULTS` is a comma-separated list of `name[=arg]`; an argument may hold commas up to the next fault name.
+An unknown name, a bad argument or a fault given twice is an error.
+
+| Name | Argument | The relayer |
+| --- | --- | --- |
+| `wrong-mint` | | signs `Mint` with the amount + 1 unit |
+| `false-claim` | none or `collude` (a shared false claim) | signs a false claim |
+| `false-cert` | a certificate type name | signs a false fact of that type |
+| `withhold` | `all` or a list of type names | signs and submits nothing of those types |
+| `no-https` | | publishes nothing over HTTP (peers must use `post`) |
+| `drop-copy` | a contract that holds the signer set | never submits `SignerSet` to it |
+| `divergent-digest` | | publishes a diverging digest |
+| `spurious-pause` | | pauses without a reason |
+| `crash-after-store` | an action | crashes after storing it |
+| `offline` | | does nothing |
+
+`internal/clock` is the wall clock (`System`, or `Fake` with `Advance` in tests). Periods and deadlines come
+from block time, not from it.
+
+CI runs the tests twice: without the tag and with `-tags faults`.

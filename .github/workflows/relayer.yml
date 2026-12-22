@@ -53,6 +53,10 @@ jobs:
       - name: Generate, vet, test
         run: make -C relayer gen test
 
+      # the fault switches (internal/faults) exist only with this tag; the run above is the build without them
+      - name: Vet and test with fault injection
+        run: cd relayer && go vet -tags faults ./... && go test -tags faults ./...
+
   tx-vectors:
     name: Credits transaction vectors (regenerate and diff)
     runs-on: ubuntu-24.04

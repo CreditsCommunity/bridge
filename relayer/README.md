@@ -894,3 +894,21 @@ pause at a time, only when the vault allows this relayer one (member; not paused
 cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
 the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
 for the balance.
+
+## Watchdog
+
+`loops.WatchdogStep` runs right after `Env.Refresh` (spec 7.5). `Env.WatchdogOK` is true only after a run in which
+every check completed and none failed; `Env.Invariant` says what it found of I1.
+
+- A check that cannot read is never a failure: it holds `WatchdogOK` false (`watchdog-unreadable`, and after one hour
+  the critical `watchdog-blind`). Checks run one by one, each under its own budget and panic recovery, and a failure
+  is paused for as soon as its check returns.
+- What rests on two readings that are not one view (two contracts, or Credits and Polygon) is a failure only when it
+  still stands one confirmation depth later. The state of one contract (mismatch, shortfalls, `i23`, `unbonded`,
+  `genesis`) is judged at once.
+- Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
+- A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
+  pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
+- Records left unrelayed pause after 24 h for burns, credits, debits, mint orders, false claims, slashes, statuses,
+  vote outcomes and payouts; mints and conditions days only alarm. Time during which the relayers were not signing, or
+  Token was paused, is not counted against a record made in it (burns excepted).

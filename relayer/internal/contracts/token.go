@@ -29,6 +29,7 @@ const (
 	mFlag           = "getFlag"
 	mPause          = "getPause"
 	mVaultView      = "getVaultView"
+	mAccounts       = "getAccounts"
 	mPauseCall      = "pause"
 	mApproveUnpause = "approveUnpause"
 	mRegister       = "register"
@@ -124,6 +125,9 @@ type PauseState struct {
 	FullUntilMs int64
 }
 
+// Accounts is getAccounts, one consistent reading of Token's ledgers.
+type Accounts struct{ Supply, Exchange, Dust, Fund, Residuals units.CsUSDC }
+
 // Token is CsUsdcToken.
 type Token interface {
 	Common
@@ -146,6 +150,7 @@ type Token interface {
 	VaultView(ctx context.Context) (cert.VaultValues, uint64, error)
 	Register(ctx context.Context) error
 	TotalSupply(ctx context.Context) (units.CsUSDC, error)
+	Accounts(ctx context.Context) (Accounts, error)
 	BalanceOf(ctx context.Context, wallet [32]byte) (units.CsUSDC, error)
 }
 
@@ -283,6 +288,16 @@ func (t *token) TotalSupply(ctx context.Context) (units.CsUSDC, error) {
 func (t *token) BalanceOf(ctx context.Context, wallet [32]byte) (units.CsUSDC, error) {
 	v, err := t.amount(ctx, mBalanceOf, credits.VString(b58(wallet)))
 	return units.CsUSDC(v), err
+}
+
+func (t *token) Accounts(ctx context.Context) (Accounts, error) {
+	s, err := t.text(ctx, mAccounts)
+	if err != nil {
+		return Accounts{}, err
+	}
+	return parseOne(s, 5, func(r *record, a *Accounts) {
+		a.Supply, a.Exchange, a.Dust, a.Fund, a.Residuals = r.usdc(), r.usdc(), r.usdc(), r.usdc(), r.usdc()
+	})
 }
 
 func (t *token) VaultView(ctx context.Context) (cert.VaultValues, uint64, error) {

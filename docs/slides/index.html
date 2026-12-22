@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>csUSDT bridge: how it works</title>
+<title>csUSDC bridge: how it works</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300..700&family=Inter:wght@400;600&display=swap">
 <style>
 body{margin:0;background:#0d1526;}
@@ -15,23 +15,23 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </head><body>
 <div class="slide" id="s1"><section id="cover" data-transition="fade" style="background:#14213D;color:#F7F5EF;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;justify-content:center;gap:40px">
 <p style="font-size:28px;color:#7FC8A9;letter-spacing:4px;text-transform:uppercase">Credits community · bridge design</p>
-<h1 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:120px;font-weight:700;line-height:1.05;color:#F7F5EF">How the csUSDT bridge works</h1>
-<p style="font-size:44px;line-height:1.3;color:#C9D3E3;width:1400px">Follow USDT, csUSDT and CS from one wallet to another, with 3 and then 7 relayers</p>
+<h1 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:120px;font-weight:700;line-height:1.05;color:#F7F5EF">How the csUSDC bridge works</h1>
+<p style="font-size:44px;line-height:1.3;color:#C9D3E3;width:1400px">Follow USDC, csUSDC and CS from one wallet to another, with 3 and then 7 relayers</p>
 <div style="display:flex;flex-direction:row;gap:24px">
-<p style="font-size:28px;background:#1F8A70;color:#F7F5EF;padding:12px 28px;border-radius:999px">USDT on BSC</p>
-<p style="font-size:28px;background:#3A6EA5;color:#F7F5EF;padding:12px 28px;border-radius:999px">csUSDT on Credits</p>
+<p style="font-size:28px;background:#1F8A70;color:#F7F5EF;padding:12px 28px;border-radius:999px">USDC on Polygon</p>
+<p style="font-size:28px;background:#3A6EA5;color:#F7F5EF;padding:12px 28px;border-radius:999px">csUSDC on Credits</p>
 <p style="font-size:28px;background:#E07A1F;color:#14213D;padding:12px 28px;border-radius:999px">CS on Credits</p>
 </div>
-<p style="position:absolute;left:128px;bottom:64px;width:1600px;font-size:24px;color:#8C9BB5">Based on the specification, revision 3 (2026-11-06) · github.com/CreditsCommunity/bridge, branch docs/spec</p>
-<aside>This deck follows two simple stories. The first shows the normal cycle with three relayers. The second shows what happens when something goes wrong with seven relayers. The colors stay the same throughout: green for USDT on BSC, blue for csUSDT on Credits, orange for CS.</aside>
+<p style="position:absolute;left:128px;bottom:64px;width:1600px;font-size:24px;color:#8C9BB5">Based on the specification, revision 7 (2026-12-09) · github.com/CreditsCommunity/bridge, branch docs/spec</p>
+<aside>This deck follows two simple stories. The first shows the normal cycle with three relayers. The second shows what happens when something goes wrong with seven relayers. The colors stay the same throughout: green for USDC on Polygon, blue for csUSDC on Credits, orange for CS.</aside>
 </section></div>
 <div class="slide" id="s2"><section id="pieces" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:56px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Three pieces, no administrator</h2>
 <div style="display:flex;flex-direction:row;align-items:stretch;gap:0px">
 <div style="flex:1;display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border:2px solid #1F8A70;border-radius:16px;padding:40px">
-<p style="font-size:24px;color:#1F8A70;font-weight:600;text-transform:uppercase;letter-spacing:2px">BSC</p>
-<h3 style="font-size:44px;font-weight:700">UsdtVault</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">Holds the users’ USDT. Pays a withdrawal only with enough relayer signatures.</p>
+<p style="font-size:24px;color:#1F8A70;font-weight:600;text-transform:uppercase;letter-spacing:2px">Polygon</p>
+<h3 style="font-size:44px;font-weight:700">UsdcVault</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">Holds the users’ USDC. Pays a withdrawal only with enough relayer signatures.</p>
 </div>
 <div style="display:flex;flex-direction:column;justify-content:center;padding:0px 16px">
 <x-connector head="both" style="width:96px;color:#14213D;border-width:4px"></x-connector>
@@ -46,31 +46,31 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="flex:1;display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border:2px solid #3A6EA5;border-radius:16px;padding:40px">
 <p style="font-size:24px;color:#3A6EA5;font-weight:600;text-transform:uppercase;letter-spacing:2px">Credits</p>
-<h3 style="font-size:44px;font-weight:700">CsUsdtBridge</h3>
-<p style="font-size:30px;line-height:1.4;color:#3D4A63">One contract: the csUSDT token, the CS order book, bonds, rewards and votes.</p>
+<h3 style="font-size:44px;font-weight:700">CsUsdcBridge</h3>
+<p style="font-size:30px;line-height:1.4;color:#3D4A63">One contract: the csUSDC token, the CS order book, bonds, rewards and votes.</p>
 </div>
 </div>
 <p style="font-size:32px;line-height:1.4;color:#3D4A63">Nothing moves unless a <b>threshold</b> of relayers agrees: half of them plus one, at most 7. No single key can mint or pay.</p>
-<aside>The vault on BSC and the contract on Credits have no owner and cannot be upgraded. The relayers are the only link: each reads both chains on its own and the contracts count how many agree.</aside>
+<aside>The vault on Polygon and the contract on Credits have no owner and cannot be upgraded. The relayers are the only link: each reads both chains on its own and the contracts count how many agree.</aside>
 </section></div>
 <div class="slide" id="s3"><section id="tokens" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:56px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Three kinds of money</h2>
 <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:32px">
 <div style="display:flex;flex-direction:column;gap:20px;background:#1F8A70;border-radius:16px;padding:44px">
-<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">USDT</h3>
-<p style="font-size:30px;line-height:1.4;color:#EAF6F1">Tether’s dollar on BSC. It stays locked in the vault while it is on the Credits side.</p>
+<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">USDC</h3>
+<p style="font-size:30px;line-height:1.4;color:#EAF6F1">Circle’s dollar (USDC) on Polygon. It stays locked in the vault while it is on the Credits side.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:20px;background:#3A6EA5;border-radius:16px;padding:44px">
-<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">csUSDT</h3>
-<p style="font-size:30px;line-height:1.4;color:#EAF0F8">“Credits Bridged USDT”. Created 1 for 1 when USDT enters the vault, destroyed when it leaves. Not issued by Tether.</p>
+<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">csUSDC</h3>
+<p style="font-size:30px;line-height:1.4;color:#EAF0F8">“Credits Bridged USDC”. Created 1 for 1 when USDC enters the vault, destroyed when it leaves. Not issued by Circle.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:20px;background:#E07A1F;border-radius:16px;padding:44px">
 <h3 style="font-size:56px;font-weight:700;color:#14213D">CS</h3>
-<p style="font-size:30px;line-height:1.4;color:#14213D">The Credits coin. It pays every Credits transaction fee, and it is traded against csUSDT.</p>
+<p style="font-size:30px;line-height:1.4;color:#14213D">The Credits coin. It pays every Credits transaction fee, and it is traded against csUSDC.</p>
 </div>
 </div>
-<p style="font-size:32px;line-height:1.4;color:#3D4A63">The rule that always holds: <b>csUSDT in circulation + unpaid withdrawals ≤ users’ USDT in the vault.</b></p>
-<aside>Every relayer checks that rule at every cycle. If it ever breaks, any relayer can stop the bridge.</aside>
+<p style="font-size:32px;line-height:1.4;color:#3D4A63">The rule that always holds: <b>csUSDC in circulation + unpaid withdrawals ≤ users’ USDC in the vault.</b></p>
+<aside>Why Polygon and USDC: in the EU, under MiCA, USDT and Binance are no longer accessible to retail users, while Circle’s USDC is; Polygon finalizes blocks in 1–3 seconds and its gas token POL costs cents. Every relayer checks that rule at every cycle. If it ever breaks, any relayer can stop the bridge.</aside>
 </section></div>
 <div class="slide" id="s4"><section id="relayer-who" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Who can be a relayer</h2>
@@ -100,28 +100,28 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:column;gap:18px;background:#FFFFFF;border:2px solid #3A6EA5;border-radius:16px;padding:40px">
 <p style="font-size:26px;color:#3A6EA5;font-weight:600;text-transform:uppercase;letter-spacing:2px">Credits · the node wallet</p>
 <p style="font-size:30px;line-height:1.4"><b>Holds:</b> the 100,000 CS bond, a little CS for fees, the 500,000 CS of delegations it receives.</p>
-<p style="font-size:30px;line-height:1.4"><b>Pays rewards and the bond back</b> to a safe Credits address chosen with the BSC wallet.</p>
+<p style="font-size:30px;line-height:1.4"><b>Pays rewards and the bond back</b> to a safe Credits address chosen with the Polygon wallet.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:18px;background:#FFFFFF;border:2px solid #1F8A70;border-radius:16px;padding:40px">
-<p style="font-size:26px;color:#1F8A70;font-weight:600;text-transform:uppercase;letter-spacing:2px">BSC · the BSC wallet, kept offline</p>
-<p style="font-size:30px;line-height:1.4"><b>No bond.</b> A few cents of BNB at most, and it receives gas refunds.</p>
+<p style="font-size:26px;color:#1F8A70;font-weight:600;text-transform:uppercase;letter-spacing:2px">Polygon · the Polygon wallet, kept offline</p>
+<p style="font-size:30px;line-height:1.4"><b>No bond.</b> A few cents of POL at most, and it receives gas refunds.</p>
 <p style="font-size:30px;line-height:1.4"><b>Signs:</b> the link to the node, the safe Credits address, and the decision to leave.</p>
 </div>
 </div>
 <p style="font-size:30px;line-height:1.4;color:#3D4A63">The software adds its own signing key, with no funds. Whoever breaks into the server cannot leave, cannot move the bond and cannot redirect the rewards.</p>
-<aside>The node wallet receives the delegations, so the contract sees bond and delegations together; but it lives on the server. The destination of the bond and of the rewards, and the decision to leave, need a signature from the BSC wallet, which stays offline. A thief with the server keys can at most get the relayer slashed; a successful appeal returns the bond to the safe address. The BSC wallet must be a normal wallet, not a contract; losing its key blocks leaving and changing the safe address.</aside>
+<aside>The node wallet receives the delegations, so the contract sees bond and delegations together; but it lives on the server. The destination of the bond and of the rewards, and the decision to leave, need a signature from the Polygon wallet, which stays offline. A thief with the server keys can at most get the relayer slashed; a successful appeal returns the bond to the safe address. The Polygon wallet must be a normal wallet, not a contract; losing its key blocks leaving and changing the safe address.</aside>
 </section></div>
 <div class="slide" id="s6"><section id="gas" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
-<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Who pays the BSC gas</h2>
+<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Who pays the Polygon gas</h2>
 <div style="display:flex;flex-direction:row;align-items:center;gap:0px">
 <div style="flex:1;display:flex;flex-direction:column;gap:12px;background:#1F8A70;border-radius:16px;padding:32px">
 <h3 style="font-size:36px;font-weight:700;color:#F7F5EF">Each deposit</h3>
-<p style="font-size:28px;line-height:1.35;color:#EAF6F1">adds a tiny fixed fee in BNB, a few cents</p>
+<p style="font-size:28px;line-height:1.35;color:#EAF6F1">adds a tiny fixed fee in POL, a few cents</p>
 </div>
 <x-connector style="width:72px;color:#14213D;border-width:4px"></x-connector>
 <div style="flex:1;display:flex;flex-direction:column;gap:12px;background:#14213D;border-radius:16px;padding:32px">
 <h3 style="font-size:36px;font-weight:700;color:#F7F5EF">Gas fund</h3>
-<p style="font-size:28px;line-height:1.35;color:#C9D3E3">in the vault, apart from users’ USDT; fee drops to zero when it is full</p>
+<p style="font-size:28px;line-height:1.35;color:#C9D3E3">in the vault, apart from users’ USDC; fee drops to zero when it is full</p>
 </div>
 <x-connector style="width:72px;color:#14213D;border-width:4px"></x-connector>
 <div style="flex:1;display:flex;flex-direction:column;gap:12px;background:#FFFFFF;border:2px solid #1F8A70;border-radius:16px;padding:32px">
@@ -133,7 +133,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <p style="font-size:32px;line-height:1.4">Signing is free. Sending an update (new signer list, cap, pause, bond release) costs gas: the relayer’s software sends it and gets the gas back.</p>
 <p style="font-size:32px;line-height:1.4">Users pay only their own transactions and the tiny deposit fee. Withdrawals stay 1 to 1.</p>
 </div>
-<aside>Converting USDT to BNB inside the vault was considered and rejected: it would make the vault call an exchange, adding risk to the contract that holds everyone’s USDT. The BNB comes directly from depositors, who already hold BNB for their own gas.</aside>
+<aside>Converting USDC to POL inside the vault was considered and rejected: it would make the vault call an exchange, adding risk to the contract that holds everyone’s USDC. The POL comes directly from depositors, who already hold POL for their own gas.</aside>
 </section></div>
 <div class="slide" id="s7"><section id="relayer-founders" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Before activation: automatic</h2>
@@ -152,10 +152,10 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:22px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">4</p>
-<p style="flex:1;font-size:30px;line-height:1.35">The vault is published on BSC with the founders as signers; they link it on Credits and set the opening CS price. Deposits open.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The vault is published on Polygon with the founders as signers; they link it on Credits and set the opening CS price. Deposits open.</p>
 </div>
 </div>
-<p style="font-size:28px;color:#3D4A63">While the founders can reach the threshold alone, the vault holds at most 20,000 USDT.</p>
+<p style="font-size:28px;color:#3D4A63">While the founders can reach the threshold alone, the vault holds at most 20,000 USDC.</p>
 <aside>Founders are simply the relayers admitted before activation. They form the whitelist whose signatures let large withdrawals skip the 24-hour wait. The official address is announced only after the link, together with the founders’ node wallets, so anyone can check them.</aside>
 </section></div>
 <div class="slide" id="s8"><section id="relayer-later" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
@@ -173,18 +173,18 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <p style="font-size:30px;line-height:1.4;color:#14213D">The bond and the vault cap change only if <b>2/3 of the relayers</b> approve a relayer’s proposal. A lower bond returns the excess after 30 days; never below 50,000 CS.</p>
 </div>
 </div>
-<aside>Relayers vote because they were already chosen and have a bond at stake. Voters need 500,000 CS of one-year delegations, so a single person cannot multiply voters cheaply. A new bond amount applies to new applicants. The vault cap is no longer tied to the bonds: above their value the vault relies on the relayers, plus the daily cap, the 24-hour wait, the pause and slashing; the code never allows more than 1,000,000 USDT.</aside>
+<aside>Relayers vote because they were already chosen and have a bond at stake. Voters need 500,000 CS of one-year delegations, so a single person cannot multiply voters cheaply. A new bond amount applies to new applicants. The vault cap is no longer tied to the bonds: above their value the vault relies on the relayers, plus the daily cap, the 24-hour wait, the pause and slashing; the code never allows more than 1,000,000 USDC.</aside>
 </section></div>
 <div class="slide" id="s9"><section id="relayer-exit" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:36px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Leaving: getting the bond back</h2>
 <div style="display:flex;flex-direction:column;gap:18px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:20px 32px">
 <p style="font-size:28px;font-weight:600;width:150px;color:#3A6EA5">Day 0</p>
-<p style="flex:1;font-size:30px;line-height:1.35">The relayer calls “leave” on Credits, signed also by its BSC wallet, and stops approving and signing.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The relayer calls “leave” on Credits, signed also by its Polygon wallet, and stops approving and signing.</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:20px 32px">
 <p style="font-size:28px;font-weight:600;width:150px;color:#1F8A70">Hours</p>
-<p style="flex:1;font-size:30px;line-height:1.35">The other relayers update the vault’s signer list: its BSC key stops counting.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The other relayers update the vault’s signer list: its Polygon key stops counting.</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:20px 32px">
 <p style="font-size:28px;font-weight:600;width:150px;color:#14213D">30 days</p>
@@ -192,7 +192,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:20px 32px">
 <p style="font-size:28px;font-weight:600;width:150px;color:#E07A1F">Then</p>
-<p style="flex:1;font-size:30px;line-height:1.35">The <b>100,000 CS</b> go back to the safe Credits address the BSC wallet signed. Nobody can redirect them.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The <b>100,000 CS</b> go back to the safe Credits address the Polygon wallet signed. Nobody can redirect them.</p>
 </div>
 </div>
 <p style="font-size:28px;color:#3D4A63">The only exception: a proven false signature sends the bond to the reserve, with 30 days to appeal.</p>
@@ -208,14 +208,14 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:column;gap:16px;background:#1E2F52;border-radius:16px;padding:40px">
 <h3 style="font-size:40px;font-weight:700;color:#F7F5EF">Users</h3>
-<p style="font-size:30px;line-height:1.4;color:#C9D3E3"><b>Bob</b> has CS, wants dollars. <b>Alice</b> and <b>Carol</b> have USDT on BSC, want CS.</p>
+<p style="font-size:30px;line-height:1.4;color:#C9D3E3"><b>Bob</b> has CS, wants dollars. <b>Alice</b> and <b>Carol</b> have USDC on Polygon, want CS.</p>
 </div>
 </div>
-<p style="font-size:32px;line-height:1.4;color:#C9D3E3">Starting price: 0.020 csUSDT per CS, voted by the relayers. Today offers must stay between 0.019 and 0.024.</p>
-<aside>The starting price is the conservative price the relayers vote before trading opens. After the first day, the reference is the average price of the previous day’s trades of at least 100 csUSDT.</aside>
+<p style="font-size:32px;line-height:1.4;color:#C9D3E3">Starting price: 0.020 csUSDC per CS, voted by the relayers. Today offers must stay between 0.019 and 0.024.</p>
+<aside>The starting price is the conservative price the relayers vote before trading opens. After the first day, the reference is the average price of the previous day’s trades of at least 100 csUSDC.</aside>
 </section></div>
 <div class="slide" id="s11"><section id="a-deposit" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
-<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Alice deposits 100 USDT</h2>
+<h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Alice deposits 100 USDC</h2>
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#E07A1F">1</p>
@@ -224,35 +224,35 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">2</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Alice deposits 100 USDT into the vault on BSC, plus the 0.0001 BNB gas fee that goes to the vault’s gas pool. It becomes deposit no. 0.</p>
-<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDT + BNB → vault</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Alice deposits 100 USDC into the vault on Polygon, plus the 0.01 POL gas fee that goes to the vault’s gas pool. It becomes deposit no. 0.</p>
+<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDC + POL → vault</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#3A6EA5">3</p>
-<p style="flex:1;font-size:30px;line-height:1.35">R1 and R2 see it and approve on Credits. R3 is offline: 2 of 3 is enough, 100 csUSDT are created.</p>
-<p style="font-size:26px;background:#3A6EA5;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">csUSDT: minted 100</p>
+<p style="flex:1;font-size:30px;line-height:1.35">R1 and R2 see it and approve on Credits. R3 is offline: 2 of 3 is enough, 100 csUSDC are created.</p>
+<p style="font-size:26px;background:#3A6EA5;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">csUSDC: minted 100</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#3A6EA5">4</p>
-<p style="flex:1;font-size:30px;line-height:1.35">0.05 goes to the fee fund. 2 % (1.999) buys CS from Bob’s offer: Alice gets ≈ 99.85 CS to pay her fees and ≈ 97.95 csUSDT.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">0.05 goes to the fee fund. 2 % (1.999) buys CS from Bob’s offer: Alice gets ≈ 99.85 CS to pay her fees and ≈ 97.95 csUSDC.</p>
 <p style="font-size:26px;background:#E07A1F;color:#14213D;padding:8px 20px;border-radius:999px;white-space:nowrap">CS: escrow → Alice</p>
 </div>
 </div>
 <p style="font-size:28px;color:#3D4A63">When R3 comes back and approves too, the answer is “done”: a deposit is never minted twice.</p>
-<aside>Alice needed only BNB: for the gas of her deposit and the tiny gas fee, a few cents in all. She had no CS before; the automatic conversion gave her enough for hundreds of Credits transactions. Bob, whose offer was the cheapest, received about 1.997 csUSDT.</aside>
+<aside>Alice needed only POL: for the gas of her deposit and the tiny gas fee, a few cents in all. She had no CS before; the automatic conversion gave her enough for hundreds of Credits transactions. Bob, whose offer was the cheapest, received about 1.997 csUSDC.</aside>
 </section></div>
 <div class="slide" id="s12"><section id="a-trade" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Carol deposits and buys CS</h2>
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">5</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Carol deposits 500 USDT (+ 0.0001 BNB to the gas pool). R2 and R3 approve: 500 csUSDT minted, 2 % converted (≈ 499 CS), ≈ 489.95 csUSDT to Carol.</p>
-<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDT: Carol → vault</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Carol deposits 500 USDC (+ 0.01 POL to the gas pool). R2 and R3 approve: 500 csUSDC minted, 2 % converted (≈ 499 CS), ≈ 489.95 csUSDC to Carol.</p>
+<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDC: Carol → vault</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#E07A1F">6</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Carol buys 10,000 CS from Bob’s offer at 0.020: she pays 200 csUSDT to Bob and 0.20 (0.1 %) to the fee fund.</p>
-<p style="font-size:26px;background:#3A6EA5;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">csUSDT: Carol → Bob</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Carol buys 10,000 CS from Bob’s offer at 0.020: she pays 200 csUSDC to Bob and 0.20 (0.1 %) to the fee fund.</p>
+<p style="font-size:26px;background:#3A6EA5;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">csUSDC: Carol → Bob</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#E07A1F">7</p>
@@ -268,8 +268,8 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#3A6EA5">8</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Bob calls “burn for BSC” with 200 csUSDT and his BSC address: 0.05 to the fee fund, 199.95 destroyed, withdrawal no. 0 recorded.</p>
-<p style="font-size:26px;background:#3A6EA5;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">csUSDT: burned</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Bob calls “burn for Polygon” with 200 csUSDC and his Polygon address: 0.05 to the fee fund, 199.95 destroyed, withdrawal no. 0 recorded.</p>
+<p style="font-size:26px;background:#3A6EA5;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">csUSDC: burned</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#14213D">9</p>
@@ -278,20 +278,20 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">10</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Bob opens the claim page, which collects them, and sends the claim on BSC. Under 1,000 USDT: paid at once.</p>
-<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDT: vault → Bob</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Bob opens the claim page, which collects them, and sends the claim on Polygon. Under 1,000 USDC: paid at once.</p>
+<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDC: vault → Bob</p>
 </div>
 </div>
 <p style="font-size:28px;color:#3D4A63">The vault pays each withdrawal number only once, and only with the signatures of 2 of the 3 relayers.</p>
-<aside>Bob pays the BSC gas of his claim in BNB, and a small CS fee for the burn. The relayers never hold his money: they only sign what they see on Credits.</aside>
+<aside>Bob pays the Polygon gas of his claim in POL, and a small CS fee for the burn. The relayers never hold his money: they only sign what they see on Credits.</aside>
 </section></div>
 <div class="slide" id="s14"><section id="a-gas" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">A relayer uses the gas pool</h2>
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">11</p>
-<p style="flex:1;font-size:30px;line-height:1.35">The pool holds 0.0002 BNB: the fees of Alice’s and Carol’s deposits.</p>
-<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">Pool: 0.0002 BNB</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The pool holds 0.02 POL: the fees of Alice’s and Carol’s deposits.</p>
+<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">Pool: 0.02 POL</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#14213D">12</p>
@@ -301,26 +301,26 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">13</p>
 <p style="flex:1;font-size:30px;line-height:1.35">R1’s software sends it to the vault first and pays the gas; the vault refunds it from the pool.</p>
-<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">Pool → R1: ≈ 0.00002 BNB</p>
+<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">Pool → R1: ≈ 0.006 POL</p>
 </div>
 </div>
-<p style="font-size:28px;color:#3D4A63">R1 is not out of pocket, and the update reaches the vault within minutes. About 0.00018 BNB stay in the pool for the next one.</p>
-<aside>The refund amount is an estimate, to be measured on BSC testnet. Only the first submission that changes something is refunded, with limits per call and per hour, so nobody can empty the pool by sending updates in a loop.</aside>
+<p style="font-size:28px;color:#3D4A63">R1 is not out of pocket, and the update reaches the vault within minutes. About 0.014 POL stay in the pool for the next one.</p>
+<aside>The refund amount is an estimate, to be measured on Polygon testnet. Only the first submission that changes something is refunded, with limits per call and per hour, so nobody can empty the pool by sending updates in a loop.</aside>
 </section></div>
 <div class="slide" id="s15"><section id="a-balance" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Where everything is now</h2>
 <table style="font-family:Inter, Arial, sans-serif;font-size:30px;color:#14213D">
-<tr><th style="width:28%;text-align:left">Who</th><th style="width:22%;text-align:right">USDT on BSC</th><th style="width:22%;text-align:right">csUSDT</th><th style="width:28%;text-align:right">CS</th></tr>
-<tr><td style="text-align:left">Vault (users’ USDT)</td><td style="text-align:right">400.05</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
-<tr><td style="text-align:left">Vault gas pool</td><td style="text-align:right">≈ 0.00018 BNB</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
+<tr><th style="width:28%;text-align:left">Who</th><th style="width:22%;text-align:right">USDC on Polygon</th><th style="width:22%;text-align:right">csUSDC</th><th style="width:28%;text-align:right">CS</th></tr>
+<tr><td style="text-align:left">Vault (users’ USDC)</td><td style="text-align:right">400.05</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
+<tr><td style="text-align:left">Vault gas pool</td><td style="text-align:right">≈ 0.014 POL</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
 <tr><td style="text-align:left">Alice</td><td style="text-align:right">—</td><td style="text-align:right">97.95</td><td style="text-align:right">99.85</td></tr>
 <tr><td style="text-align:left">Carol</td><td style="text-align:right">—</td><td style="text-align:right">289.75</td><td style="text-align:right">10,499.45</td></tr>
 <tr><td style="text-align:left">Bob</td><td style="text-align:right">+199.95</td><td style="text-align:right">11.99</td><td style="text-align:right">39,400.70 on offer</td></tr>
 <tr><td style="text-align:left">Fee fund</td><td style="text-align:right">—</td><td style="text-align:right">0.36</td><td style="text-align:right">—</td></tr>
-<tr style="background:#E3ECF6"><td style="text-align:left">csUSDT in circulation</td><td style="text-align:right"></td><td style="text-align:right">400.05</td><td style="text-align:right"></td></tr>
+<tr style="background:#E3ECF6"><td style="text-align:left">csUSDC in circulation</td><td style="text-align:right"></td><td style="text-align:right">400.05</td><td style="text-align:right"></td></tr>
 </table>
-<p style="font-size:32px;line-height:1.4;color:#14213D"><b>400.05 csUSDT</b> on Credits are backed by <b>400.05 USDT</b> in the vault. The rule holds.</p>
-<aside>600 USDT came in (100 from Alice, 500 from Carol) and 199.95 went out to Bob. The 0.05 fee of Bob’s withdrawal stays as csUSDT in the fee fund, still backed by the vault. The gas pool received 0.0002 BNB from the two deposits and paid about 0.00002 BNB back to R1 for sending a signer-list update (previous slide); it is kept apart from users’ USDT. Amounts are rounded; the contract keeps 8 decimals for csUSDT and 6 for CS.</aside>
+<p style="font-size:32px;line-height:1.4;color:#14213D"><b>400.05 csUSDC</b> on Credits are backed by <b>400.05 USDC</b> in the vault. The rule holds.</p>
+<aside>600 USDC came in (100 from Alice, 500 from Carol) and 199.95 went out to Bob. The 0.05 fee of Bob’s withdrawal stays as csUSDC in the fee fund, still backed by the vault. The gas pool received 0.02 POL from the two deposits and paid about 0.006 POL back to R1 for sending a signer-list update (previous slide); it is kept apart from users’ USDC. Amounts are rounded; csUSDC has 6 decimals like USDC, CS amounts are kept to 6 decimals.</aside>
 </section></div>
 <div class="slide" id="s16"><section id="a-rewards" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">How the relayers are paid</h2>
@@ -345,7 +345,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <p style="font-size:28px;line-height:1.35;color:#3D4A63">20 % to the node owner, 80 % to its delegators</p>
 </div>
 </div>
-<p style="font-size:32px;line-height:1.4;color:#3D4A63">In scenario A the fund holds 0.36 csUSDT: it buys about 18 CS, about 6 CS per relayer. More traffic, proportionally more. Every fee turns into demand for CS.</p>
+<p style="font-size:32px;line-height:1.4;color:#3D4A63">In scenario A the fund holds 0.36 csUSDC: it buys about 18 CS, about 6 CS per relayer. More traffic, proportionally more. Every fee turns into demand for CS.</p>
 <aside>Spreading the buyback over 168 hourly slices means that nobody can grab the whole fund with one badly priced offer at the right moment. The CS bought go to the relayers and, through them, to the people who delegated 1M CS to their nodes.</aside>
 </section></div>
 <div class="slide" id="s17"><section id="b-setup" data-transition="fade" style="background:#14213D;color:#F7F5EF;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
@@ -370,7 +370,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </section></div>
 <div class="slide" id="s18"><section id="b-wrong" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">One offline, one wrong: still minted</h2>
-<p style="font-size:32px;line-height:1.4;color:#3D4A63">Erin deposits 1,500 USDT. What each relayer sends to Credits:</p>
+<p style="font-size:32px;line-height:1.4;color:#3D4A63">Erin deposits 1,500 USDC. What each relayer sends to Credits:</p>
 <div style="display:grid;grid-template-columns:repeat(7, 1fr);gap:16px">
 <div style="display:flex;flex-direction:column;gap:8px;background:#3A6EA5;border-radius:12px;padding:24px"><h3 style="font-size:36px;color:#F7F5EF">R1</h3><p style="font-size:26px;color:#EAF0F8">1,500</p></div>
 <div style="display:flex;flex-direction:column;gap:8px;background:#3A6EA5;border-radius:12px;padding:24px"><h3 style="font-size:36px;color:#F7F5EF">R2</h3><p style="font-size:26px;color:#EAF0F8">1,500</p></div>
@@ -381,14 +381,14 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:column;gap:8px;background:#F4D6BC;border:3px solid #C05A12;border-radius:12px;padding:24px"><h3 style="font-size:36px;color:#14213D">R7</h3><p style="font-size:26px;color:#14213D">1,600 wrong</p></div>
 </div>
 <div style="display:flex;flex-direction:column;gap:16px">
-<p style="font-size:32px;line-height:1.4">Four identical approvals reach the threshold: <b>1,500 csUSDT minted</b>. Erin gets ≈ 1,479.95 csUSDT and the CS bought with 20 csUSDT (the conversion maximum).</p>
+<p style="font-size:32px;line-height:1.4">Four identical approvals reach the threshold: <b>1,500 csUSDC minted</b>. Erin gets ≈ 1,479.95 csUSDC and the CS bought with 20 csUSDC (the conversion maximum).</p>
 <p style="font-size:32px;line-height:1.4">R7’s different data blocks nothing. It earns R7 a mark: three marks in 7 days make it inactive.</p>
 </div>
 <aside>Approvals are counted per data: only identical data adds up to the threshold. A relayer that sends something different cannot stop or change a mint, it only marks itself.</aside>
 </section></div>
 <div class="slide" id="s19"><section id="b-large" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Erin withdraws 1,200</h2>
-<p style="font-size:32px;line-height:1.4;color:#3D4A63">Above 1,000 USDT the vault looks at who signed.</p>
+<p style="font-size:32px;line-height:1.4;color:#3D4A63">Above 1,000 USDC the vault looks at who signed.</p>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
 <div style="display:flex;flex-direction:column;gap:16px;background:#FFFFFF;border:2px solid #1F8A70;border-radius:16px;padding:40px">
 <p style="font-size:26px;color:#1F8A70;font-weight:600;text-transform:uppercase;letter-spacing:2px">Paid at once</p>
@@ -401,7 +401,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <p style="font-size:30px;line-height:1.4;color:#3D4A63">No founder signed: the claim waits a day. Every relayer can check it and pause if it is false.</p>
 </div>
 </div>
-<p style="font-size:32px;line-height:1.4">Over 24 hours the vault pays at most <b>2,000 USDT</b> here (a fifth of the 10,000 cap). A bigger withdrawal is split into several smaller ones.</p>
+<p style="font-size:32px;line-height:1.4">Over 24 hours the vault pays at most <b>2,000 USDC</b> here (a fifth of the 10,000 cap). A bigger withdrawal is split into several smaller ones.</p>
 <aside>The 24-hour wait turns a theft by newcomers into something everyone can see and stop. The daily cap limits how much can leave the vault in one day, whatever happens.</aside>
 </section></div>
 <div class="slide" id="s20"><section id="b-false" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
@@ -409,7 +409,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#C05A12">1</p>
-<p style="flex:1;font-size:30px;line-height:1.35">R7 alone signs “pay 900 USDT to R7” for a withdrawal Credits never recorded. The vault needs 4 signatures: nothing is paid.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">R7 alone signs “pay 900 USDC to R7” for a withdrawal Credits never recorded. The vault needs 4 signatures: nothing is paid.</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#C05A12">2</p>
@@ -424,7 +424,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <p style="flex:1;font-size:30px;line-height:1.35">R7 has 30 days to appeal (a stolen key, for example). The reserve moves only with a two-thirds vote: 4 of the 6.</p>
 </div>
 </div>
-<aside>The check runs inside the Java contract: it recovers the signer from the BSC signature, the same way the vault does, in about 14 ms. Ten percent of the confiscated CS is set aside for whoever brought the proof, paid by the same two-thirds vote.</aside>
+<aside>The check runs inside the Java contract: it recovers the signer from the Polygon signature, the same way the vault does, in about 14 ms. Ten percent of the confiscated CS is set aside for whoever brought the proof, paid by the same two-thirds vote.</aside>
 </section></div>
 <div class="slide" id="s21"><section id="b-pause" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">The emergency brake</h2>
@@ -460,7 +460,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:column;gap:16px">
 <p style="font-size:32px;line-height:1.4">Grace, in a hurry, tries to sell at 0.015: refused. She sells at 0.019.</p>
-<p style="font-size:32px;line-height:1.4">Tomorrow’s reference is today’s average of trades of at least 100 csUSDT between different wallets. The price can fall at most 5 % a day; after 3 days without trades the reference eases down, so the market never freezes.</p>
+<p style="font-size:32px;line-height:1.4">Tomorrow’s reference is today’s average of trades of at least 100 csUSDC between different wallets. The price can fall at most 5 % a day; after 3 days without trades the reference eases down, so the market never freezes.</p>
 </div>
 <aside>The band applies to everyone, including the automatic conversion and the buyback. Its limits can be changed by a relayer vote, within limits written in the code.</aside>
 </section></div>
@@ -474,7 +474,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <tr><td>A seller crashes the price</td><td>Daily band: at most −5 % a day</td></tr>
 <tr><td>The bridge must close</td><td>Withdrawals stay open; each user moves their own funds</td></tr>
 </table>
-<p style="font-size:30px;line-height:1.4;color:#C9D3E3">Full specification and reviews: github.com/CreditsCommunity/bridge, branch docs/spec</p>
+<p style="font-size:30px;line-height:1.4;color:#C9D3E3">Full specification and reviews: github.com/CreditsCommunity/bridge, docs/spec.md and docs/reviews/</p>
 <aside>No design removes all trust: if enough relayers collude they can take up to the vault cap. Everything else in the design is about making that cap small, the theft slow and visible, and the cost high.</aside>
 </section></div>
 </body></html>

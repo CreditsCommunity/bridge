@@ -2,18 +2,18 @@
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">Three kinds of money</h2>
 <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:32px">
 <div style="display:flex;flex-direction:column;gap:20px;background:#1F8A70;border-radius:16px;padding:44px">
-<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">USDT</h3>
-<p style="font-size:30px;line-height:1.4;color:#EAF6F1">Tether’s dollar on BSC. It stays locked in the vault while it is on the Credits side.</p>
+<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">USDC</h3>
+<p style="font-size:30px;line-height:1.4;color:#EAF6F1">Circle’s dollar (USDC) on Polygon. It stays locked in the vault while it is on the Credits side.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:20px;background:#3A6EA5;border-radius:16px;padding:44px">
-<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">csUSDT</h3>
-<p style="font-size:30px;line-height:1.4;color:#EAF0F8">“Credits Bridged USDT”. Created 1 for 1 when USDT enters the vault, destroyed when it leaves. Not issued by Tether.</p>
+<h3 style="font-size:56px;font-weight:700;color:#F7F5EF">csUSDC</h3>
+<p style="font-size:30px;line-height:1.4;color:#EAF0F8">“Credits Bridged USDC”. Created 1 for 1 when USDC enters the vault, destroyed when it leaves. Not issued by Circle.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:20px;background:#E07A1F;border-radius:16px;padding:44px">
 <h3 style="font-size:56px;font-weight:700;color:#14213D">CS</h3>
-<p style="font-size:30px;line-height:1.4;color:#14213D">The Credits coin. It pays every Credits transaction fee, and it is traded against csUSDT.</p>
+<p style="font-size:30px;line-height:1.4;color:#14213D">The Credits coin. It pays every Credits transaction fee, and it is traded against csUSDC.</p>
 </div>
 </div>
-<p style="font-size:32px;line-height:1.4;color:#3D4A63">The rule that always holds: <b>csUSDT in circulation + unpaid withdrawals ≤ users’ USDT in the vault.</b></p>
-<aside>Every relayer checks that rule at every cycle. If it ever breaks, any relayer can stop the bridge.</aside>
+<p style="font-size:32px;line-height:1.4;color:#3D4A63">The rule that always holds: <b>csUSDC in circulation + unpaid withdrawals ≤ users’ USDC in the vault.</b></p>
+<aside>Why Polygon and USDC: in the EU, under MiCA, USDT and Binance are no longer accessible to retail users, while Circle’s USDC is; Polygon finalizes blocks in 1–3 seconds and its gas token POL costs cents. Every relayer checks that rule at every cycle. If it ever breaks, any relayer can stop the bridge.</aside>
 </section>

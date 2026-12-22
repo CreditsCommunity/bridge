@@ -32,6 +32,7 @@ func signedThenMinted(t *testing.T, c *cluster) {
 }
 
 func TestReportMintSigsWithinTenMinutes(t *testing.T) {
+	t.Parallel()
 	for after, want := range map[time.Duration]int{3 * time.Minute: 1, 11 * time.Minute: 0} {
 		c := newCluster(t, 3)
 		signedThenMinted(t, c)
@@ -61,6 +62,7 @@ func TestReportMintSigsWithinTenMinutes(t *testing.T) {
 }
 
 func TestCrashAfterStoreRepeatsSameData(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.W.Deposit(user(1), 100*usd, 0)
 	c.finalize()
@@ -96,6 +98,7 @@ func TestCrashAfterStoreRepeatsSameData(t *testing.T) {
 }
 
 func TestWrongMintFaultLeavesOrphan(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.Envs[2].fault(t, "wrong-mint")
 	signedThenMinted(t, c)

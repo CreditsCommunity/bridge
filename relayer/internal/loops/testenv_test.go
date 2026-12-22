@@ -156,6 +156,7 @@ func must(t *testing.T, err error) {
 }
 
 func TestClusterMintsADeposit(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	id := c.W.Deposit([32]byte{31: 1}, 100_000_000, 0)
 	for _, e := range c.Envs {

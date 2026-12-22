@@ -31,7 +31,19 @@ func newPendingEnv(t *testing.T) pendingEnv {
 	*e.now = time.Unix(t0, 0)
 	e.s.(*submitter).now = func() time.Time { return *e.now }
 	e.s.(*submitter).retryDelay = 0
+	// no change pending in the vault: a pause takes minPauseGas
+	e.pendingWhitelist(t, 0)
 	return e
+}
+
+// pendingWhitelist makes the vault hold a pending whitelist maturing at at, none
+// if 0, and the submitter read it.
+func (e pendingEnv) pendingWhitelist(t *testing.T, at uint64) {
+	t.Helper()
+	both(e.a, e.b, "pendingWhitelist", []common.Address{}, at)
+	if _, err := e.s.(PauseSubmitter).RefreshPauseState(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // inFlight makes the sources count n transactions not yet mined.
@@ -45,13 +57,13 @@ func (e pendingEnv) price(p *big.Int) { e.a.price, e.b.price = p, p }
 
 func (e pendingEnv) submit(t *testing.T, u SignedUpdate) *types.Transaction {
 	t.Helper()
-	before := len(e.a.sent)
+	before, beforeB := len(e.a.sent), len(e.b.sent)
 	hash, err := e.s.Submit(ctx, u)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// among others maybe: transactions of other nonces go out with it
-	for _, tx := range e.a.sent[before:] {
+	for _, tx := range append(slices.Clone(e.a.sent[before:]), e.b.sent[beforeB:]...) {
 		if tx.Hash() == hash {
 			return tx
 		}
@@ -94,6 +106,7 @@ func TestPauseHasItsOwnPriceCap(t *testing.T) {
 
 func TestPauseReplacesStuckCap(t *testing.T) {
 	e := newPendingEnv(t)
+	newTxPool(e.a, e.b)
 	e.price(gwei(100))
 	stuck := e.submit(t, capUpdate)
 	e.inFlight(1)
@@ -107,6 +120,7 @@ func TestPauseReplacesStuckCap(t *testing.T) {
 // With several in flight the pause takes the next nonce to be mined.
 func TestPauseTakesTheFirstNonceInFlight(t *testing.T) {
 	e := newPendingEnv(t)
+	newTxPool(e.a, e.b)
 	first := e.submit(t, capUpdate)
 	e.inFlight(1)
 	second := e.submit(t, blockUpdate)
@@ -305,7 +319,12 @@ func TestMinedNoncesAreForgotten(t *testing.T) {
 	if _, err := s.Submit(ctx, pauseUpdate); err != nil || a.sent[1].Nonce() != 8 || a.sent[1].GasPrice().Cmp(gwei(60)) != 0 {
 		t.Fatal(err)
 	}
-	if got, _ := log.Load(); len(got) != 1 || got[0].Nonce != 8 {
+	// a pause forgets nothing: that takes every source, which it does not wait for
+	if _, err := s.Submit(ctx, blockUpdate); err != nil {
+		t.Fatal(err)
+	}
+	b.final = nil
+	if got, _ := log.Load(); len(got) != 2 || got[0].Nonce != 8 || got[1].Nonce != 9 {
 		t.Fatal(got)
 	}
 }
@@ -352,6 +371,7 @@ func TestRPCMinedNonceAndUnderpriced(t *testing.T) {
 	}
 	for message, want := range map[string]error{
 		"insufficient funds for gas * price + value echo": ErrInsufficientFunds,
+		"nonce too low: next nonce 9, tx nonce 7":         ErrNonceTooLow,
 	} {
 		s = providerStub(t, map[string]string{"eth_sendRawTransaction": rpcError(-32000, message, "")})
 		err = s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))

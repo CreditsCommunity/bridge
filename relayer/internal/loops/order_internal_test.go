@@ -7,6 +7,7 @@ import (
 )
 
 func TestOrderDiffers(t *testing.T) {
+	t.Parallel()
 	to := [32]byte{1}
 	d := deposit{CreditsTo: to, Amount: "100000000", MaxCsPrice: "1000000000001"}
 	good := contracts.OrderRecord{To: to, Net: 97_951_000, Fee: 51_999, Conversion: 1_997_001, MaxCsPrice: 1_000_000_000_000}

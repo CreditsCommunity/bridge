@@ -70,7 +70,7 @@ func traced(t *testing.T, sources ...Source) ([]Frame, bool, []string) {
 
 func got(f []Frame) (out []string) {
 	for _, c := range f {
-		s := c.Type + " " + c.Contract.Hex()[40:] + " " + common.Bytes2Hex(c.Input)
+		s := c.Type + " " + common.Bytes2Hex(c.Contract[19:]) + " " + common.Bytes2Hex(c.Input)
 		if c.Reverted {
 			s += " reverted"
 		}
@@ -89,7 +89,7 @@ func want(t *testing.T, f []Frame, ok bool, lines ...string) {
 // hinted is the answer without a trace: the transaction's own input, which attributes nothing.
 func hinted(t *testing.T, f []Frame, ok bool) {
 	t.Helper()
-	if ok || !slices.Equal(got(f), []string{"CALL Bb dead"}) {
+	if ok || !slices.Equal(got(f), []string{"CALL bb dead"}) {
 		t.Fatalf("traced %v: %q", ok, got(f))
 	}
 }
@@ -98,7 +98,7 @@ func TestTraceNestedCall(t *testing.T) {
 	inner := frame("CALL", traceWrap, traceVault, "0x02")
 	f, ok, alarms := traced(t, traceSource{raw: root(calls(
 		frame("CALL", traceWrap, traceOther, "0x01", calls(frame("STATICCALL", traceOther, traceVault, "0x03"))), inner))})
-	want(t, f, ok, "CALL Bb dead", "CALL cc 01", "STATICCALL Aa 03", "CALL Aa 02")
+	want(t, f, ok, "CALL bb dead", "CALL cc 01", "STATICCALL aa 03", "CALL aa 02")
 	if len(alarms) != 0 {
 		t.Fatal(alarms)
 	}
@@ -110,7 +110,7 @@ func TestTraceDelegateCallDecoy(t *testing.T) {
 		frame("DELEGATECALL", traceWrap, traceVault, "0x01",
 			calls(frame("DELEGATECALL", traceWrap, traceOther, "0x02"), frame("CALL", traceWrap, traceVault, "0x03"))),
 		frame("CALLCODE", traceWrap, traceVault, "0x04")))})
-	want(t, f, ok, "CALL Bb dead", "DELEGATECALL Bb 01", "DELEGATECALL Bb 02", "CALL Aa 03", "CALLCODE Bb 04")
+	want(t, f, ok, "CALL bb dead", "DELEGATECALL bb 01", "DELEGATECALL bb 02", "CALL aa 03", "CALLCODE bb 04")
 }
 
 func TestTraceRevertedParent(t *testing.T) {
@@ -118,7 +118,7 @@ func TestTraceRevertedParent(t *testing.T) {
 		frame("CALL", traceWrap, traceOther, "0x01", `"error":"execution reverted"`,
 			calls(frame("CALL", traceOther, traceVault, "0x02", calls(frame("CALL", traceVault, traceOther, "0x03"))))),
 		frame("CALL", traceWrap, traceVault, "0x04")))})
-	want(t, f, ok, "CALL Bb dead", "CALL cc 01 reverted", "CALL Aa 02 reverted", "CALL cc 03 reverted", "CALL Aa 04")
+	want(t, f, ok, "CALL bb dead", "CALL cc 01 reverted", "CALL aa 02 reverted", "CALL cc 03 reverted", "CALL aa 04")
 }
 
 func TestTraceThatIsNotOne(t *testing.T) {
@@ -159,7 +159,7 @@ func TestTraceSourcesThatDiffer(t *testing.T) {
 	}
 	// a second source that says the same, or has none, changes nothing
 	f, ok, alarms = traced(t, a, a, noTracer{}, traceSource{err: ErrNoTrace})
-	want(t, f, ok, "CALL Bb dead", "CALL Aa 01")
+	want(t, f, ok, "CALL bb dead", "CALL aa 01")
 	if len(alarms) != 0 {
 		t.Fatal(alarms)
 	}
@@ -190,7 +190,7 @@ func TestTraceSourceThatDoesNotAnswer(t *testing.T) {
 	}
 	raw := root()
 	f, ok, _ := traced(t, traceSource{err: down}, traceSource{raw: raw})
-	want(t, f, ok, "CALL Bb dead")
+	want(t, f, ok, "CALL bb dead")
 }
 
 func TestRPCSourceTraceAnswers(t *testing.T) {

@@ -79,9 +79,11 @@ func bit(b bool) uint64 {
 
 // DigestStep publishes and submits to Tally, once, the digest of the previous hour of block time. The digest is the
 // published one once there is one, so that the period never gets two. A contract that cannot be read holds it back
-// to a later cycle: zeros in its place would differ from the others' digests.
+// to a later cycle: zeros in its place would differ from the others' digests. So does an invariant the watchdog has
+// not found either way: a submitted digest is final.
 func DigestStep(ctx context.Context, e *Env) error {
-	if !e.Health.Synced || e.Finalized == nil || e.Vault == nil || period.Hour(e.View.NowMs) == 0 {
+	if !e.Health.Synced || e.Finalized == nil || e.Vault == nil || period.Hour(e.View.NowMs) == 0 ||
+		e.Invariant == InvariantUnknown {
 		return nil
 	}
 	p := period.Hour(e.View.NowMs) - 1
@@ -186,8 +188,7 @@ func (e *Env) buildDigest(ctx context.Context, p uint64) (f publish.DigestFile, 
 	if len(errs) > 0 {
 		return f, errors.Join(errs...)
 	}
-	// only the watchdog sets it, earlier in the cycle
-	invariant := e.WatchdogOK
+	invariant := e.Invariant == InvariantHolds
 	digest := DigestHash(p, snaps, vault, invariant)
 	if e.Faults.Has(faults.DivergentDigest) {
 		digest[0] ^= 1

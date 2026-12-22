@@ -788,7 +788,7 @@ risk it needs the watchdog's `WatchdogOK`.
 
 `loops.DigestStep` publishes `digests/<period>.json` for the previous hour and submits its hash to Tally once. The
 digest (`loops.DigestHash`, spec 7.6) is over the ten `getSnapshot` words, the vault values at the start of the period
-and `invariantOk` (the watchdog's `WatchdogOK`). The file lists every word in clear and the POL of the Polygon wallet
+and `invariantOk` (`Env.Invariant`, set by the watchdog; while it is unknown nothing is built or sent). The file lists every word in clear and the POL of the Polygon wallet
 and of the submitter. A contract that cannot be read holds the digest back to a later cycle; a published digest is
 never recomputed. A submission is repeated only if certainly nothing was sent.
 

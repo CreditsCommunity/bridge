@@ -129,6 +129,7 @@ func (d *digestCalls) SubmitDigest(ctx context.Context, period uint64, digest [3
 func (e *env) digestEnv(t *testing.T) {
 	t.Helper()
 	e.refresh(t)
+	e.L.Invariant = loops.InvariantHolds
 	e.L.Version = version
 	e.L.Cfg.Polygon.PolygonWallet = evmUser.Hex()
 }
@@ -304,6 +305,53 @@ func TestDigestAttempts(t *testing.T) {
 				t.Fatalf("%d calls, want %d", calls.n, want.calls)
 			}
 		})
+	}
+}
+
+// While the watchdog has not said, nothing is built, published or sent; only a violated invariant is hashed as 0,
+// and what is stored for the period keeps its value.
+func TestDigestInvariant(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	h := c.atOffset(t, time.Minute)
+	e := c.Envs[0]
+	e.digestEnv(t)
+	calls := c.countDigests(e)
+	// a refresh forgets the last cycle's result; WatchdogOK does not stand for it
+	e.refresh(t)
+	if e.L.Invariant != loops.InvariantUnknown {
+		t.Fatal("not reset", e.L.Invariant)
+	}
+	e.L.Version = version
+	must(t, loops.DigestStep(ctx, e.L))
+	if _, ok, err := e.Pub.GetDigest(h - 1); ok || err != nil || calls.n != 0 || len(e.L.Alarms) != 0 {
+		t.Fatalf("%v %v %d %v", ok, err, calls.n, e.L.Alarms)
+	}
+	e.L.Invariant = loops.InvariantHolds
+	calls.err = errors.New("no connection")
+	if err := loops.DigestStep(ctx, e.L); !errors.Is(err, calls.err) {
+		t.Fatal(err)
+	}
+	first := e.digestFile(t, h-1)
+	// the retry sends the stored digest, whatever the watchdog says by then
+	calls.err, e.L.Invariant = nil, loops.InvariantViolated
+	must(t, loops.DigestStep(ctx, e.L))
+	got, err := c.W.Tally(0).Digests(ctx)
+	must(t, err)
+	if f := e.digestFile(t, h-1); !first.Invariant || !f.Invariant || f.Digest != first.Digest || calls.n != 2 ||
+		hexutil.Encode(got.Periods[0].Hashes[0].Hash[:]) != first.Digest {
+		t.Fatalf("%+v %+v %d", first, f, calls.n)
+	}
+	// violated is hashed as 0 and sent
+	o := c.Envs[1]
+	o.digestEnv(t)
+	o.L.WatchdogOK, o.L.Invariant = false, loops.InvariantViolated
+	must(t, loops.DigestStep(ctx, o.L))
+	f := o.digestFile(t, h-1)
+	got, err = c.W.Tally(0).Digests(ctx)
+	must(t, err)
+	if f.Invariant || f.Digest == first.Digest || len(got.Periods[0].Hashes) != 2 {
+		t.Fatalf("%+v %+v", f, got)
 	}
 }
 

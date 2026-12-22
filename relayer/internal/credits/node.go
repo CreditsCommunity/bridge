@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/apache/thrift/lib/go/thrift"
@@ -19,8 +20,9 @@ import (
 // Bounds on what one answer of the node may hold.
 const (
 	maxResponseBytes = 32 << 20
-	maxElementSize   = 1 << 18 // bytes of a string, elements of a list, set or map
-	maxStructDepth   = 128     // the node itself reads arguments 64 deep, inside 4 more structs
+	maxStrangerBytes = 64 << 10 // of a node of DialStranger
+	maxElementSize   = 1 << 18  // bytes of a string, elements of a list, set or map
+	maxStructDepth   = 128      // the node itself reads arguments 64 deep, inside 4 more structs
 )
 
 const (
@@ -78,6 +80,10 @@ type Node struct {
 	idle    chan *conn
 
 	retryFor, retryDelay time.Duration
+
+	// of every connection: the check of the address dialled (nil: any) and the bytes one answer may hold
+	control   func(network, address string, c syscall.RawConn) error
+	maxAnswer int
 }
 
 // Dial makes the client of the node at addr (host:port); it connects on first use.
@@ -92,7 +98,17 @@ func Dial(addr string, timeout time.Duration) *Node {
 		idle:       make(chan *conn, maxIdle),
 		retryFor:   sendRetryFor,
 		retryDelay: sendRetryDelay,
+		maxAnswer:  maxResponseBytes,
 	}
+}
+
+// DialStranger is Dial for a node somebody else named: control (net.Dialer.Control) checks the resolved address of
+// every connection, reconnects included, and an answer holds at most 64 KiB, enough to read a block. It is not for
+// sending.
+func DialStranger(addr string, timeout time.Duration, control func(string, string, syscall.RawConn) error) *Node {
+	n := Dial(addr, timeout)
+	n.control, n.maxAnswer = control, maxStrangerBytes
+	return n
 }
 
 // conn is one connection: TSocket, buffered, binary.
@@ -148,7 +164,7 @@ func (n *Node) connect(ctx context.Context) (*conn, error) {
 		return c, nil
 	default:
 	}
-	d := net.Dialer{Timeout: n.timeout}
+	d := net.Dialer{Timeout: n.timeout, Control: n.control}
 	raw, err := d.DialContext(ctx, "tcp", n.addr)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -168,7 +184,7 @@ func (n *Node) connect(ctx context.Context) (*conn, error) {
 // what interrupts a blocked read. After an error c is closed; otherwise it is
 // kept for the next request (release).
 func (n *Node) call(ctx context.Context, c *conn, request func(*api.APIClient) error) error {
-	c.raw.left = maxResponseBytes
+	c.raw.left = n.maxAnswer
 	stop := context.AfterFunc(ctx, func() { c.raw.Close() })
 	// the generated client gets no deadline: with one, thrift ignores the socket timeout
 	err := request(c.client)

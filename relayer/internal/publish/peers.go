@@ -71,15 +71,7 @@ func NewPeers(chainID uint64, registry [32]byte, allowHTTP bool) PeerFetcher {
 	p.registry = base58.Encode(registry[:])
 	dialer := &net.Dialer{}
 	if !allowHTTP {
-		// Control sees the address after the name is resolved, so a name cannot answer one thing to a check
-		// and another to the dial.
-		dialer.Control = func(_, address string, _ syscall.RawConn) error {
-			a, err := netip.ParseAddrPort(address)
-			if err != nil || !p.allowed(a) {
-				return ErrBlockedAddress
-			}
-			return nil
-		}
+		dialer.Control = control(func(a netip.AddrPort) bool { return p.allowed(a) })
 	}
 	p.transport = &http.Transport{
 		// No proxy: it would resolve and dial on our behalf, past the check above.
@@ -96,6 +88,22 @@ func NewPeers(chainID uint64, registry [32]byte, allowHTTP bool) PeerFetcher {
 	}}
 	return p
 }
+
+// control is a net.Dialer.Control that dials only what allowed says. It sees the address after the name is resolved,
+// so a name cannot answer one thing to a check and another to the dial.
+func control(allowed func(netip.AddrPort) bool) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		a, err := netip.ParseAddrPort(address)
+		if err != nil || !allowed(a) {
+			return ErrBlockedAddress
+		}
+		return nil
+	}
+}
+
+// ControlOutside is the net.Dialer.Control for an address a stranger chose, the policy of the peers: an address of the
+// public internet that is not this machine's.
+var ControlOutside = control(outside)
 
 // NewSelfPeers fetches a relayer's own published files through its public URL, to tell whether others can read them:
 // as NewPeers, but this machine's own public address may be dialled.

@@ -123,7 +123,7 @@ type Env struct {
 	Records Records
 	// MemberURLs maps a member's signer to its signatureUrl.
 	MemberURLs func() map[common.Address]string
-	// DialRemote is the node API a relayer record names, for the full-node check; nil dials it (10 s timeout).
+	// DialRemote is the node API a relayer record names, for the full-node check; nil is DialCandidate (tests set it).
 	DialRemote func(addr string) credits.Chain
 
 	// Refreshed each cycle; all zero after a failed Refresh.

@@ -15,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -144,7 +145,17 @@ func (e *Env) dialRemote(addr string) credits.Chain {
 	if e.DialRemote != nil {
 		return e.DialRemote(addr)
 	}
-	return credits.Dial(addr, remoteTimeout)
+	return e.DialCandidate(addr)
+}
+
+// DialCandidate is the node API a relayer record names, which the applicant chose: only an address of the public
+// internet that is not this machine's is dialled (the peers' rule), unless allow_http_peers (tests and private
+// networks) opens all. A refused address is unreachable, so F is unknown.
+func (e *Env) DialCandidate(addr string) credits.Chain {
+	if e.Cfg.Relayer.AllowHTTPPeers {
+		return credits.Dial(addr, remoteTimeout)
+	}
+	return credits.DialStranger(addr, remoteTimeout, publish.ControlOutside)
 }
 
 // ConditionsStep attests the four conditions of every Applied, Active and Inactive relayer (spec 5.9.1, 8.5), its own
@@ -214,6 +225,9 @@ func (e *Env) readConditions(ctx context.Context, day uint64) (string, bool, err
 	relayers = slices.DeleteFunc(relayers, func(r contracts.Relayer) bool { return !attested(r.Status) })
 	if len(relayers) == 0 {
 		return "", false, nil
+	}
+	if e.Cfg.Relayer.AllowHTTPPeers && e.DialRemote == nil {
+		e.log().Warn("attest: allow_http_peers: the full-node check dials any address a candidate names")
 	}
 	rule, ruleOK := e.delegationRule(ctx)
 	entries := make([]attest.ConditionEntry, len(relayers))

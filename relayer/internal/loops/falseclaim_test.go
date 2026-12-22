@@ -2,6 +2,7 @@ package loops_test
 
 import (
 	"context"
+	"math/big"
 	"strconv"
 	"testing"
 	"time"
@@ -175,7 +176,7 @@ func TestFalseClaimFromArchiveAfterEviction(t *testing.T) {
 		t.Fatal("not signed from the archive", e.L.Alarms)
 	}
 	if e.cursor(t, store.CurNextFalseClaimToCertify) != 0 {
-		// the others are unbound keys: Bonds has none of them
+		// Bonds has not taken the first claim: the cursor stays on it
 		t.Fatal("cursor past a claim Bonds does not have")
 	}
 }
@@ -242,6 +243,17 @@ func TestReturnSlashAfter60Days(t *testing.T) {
 	}
 }
 
+// leaveBond is relayer i leaving in Bonds too, which releases its bond.
+func (c *wcluster) leaveBond(t *testing.T, i int) {
+	t.Helper()
+	chain := new(big.Int).SetUint64(c.W.ChainID())
+	node := c.W.Identities[i].NodeWallet
+	sig, err := c.W.Identities[i].Wallet.SignDigest(eip712.Digest(eip712.BindDomain(chain), eip712.Leave{
+		NodeWallet: node, ChainID: chain, CreditsContract: c.W.Bridge(), Nonce: 100}))
+	must(t, err)
+	must(t, c.W.Bonds(0).LeaveBond(ctx, node, 100, sig))
+}
+
 func TestFalseClaimReceivedIsSuccess(t *testing.T) {
 	t.Parallel()
 	c := newProver(t, 4)
@@ -256,6 +268,7 @@ func TestFalseClaimReceivedIsSuccess(t *testing.T) {
 	if _, err := c.W.Bonds(0).Relay(ctx, c.W.Sign(clear, 0, 1, 2)); err != nil {
 		t.Fatalf("%v (%s)", err, c.W.LastRefusal())
 	}
+	c.leaveBond(t, 3)
 	must(t, c.W.Bonds(3).WithdrawBond(ctx))
 	rec := c.falsify(t, 0, c.W.Identities[3].Signer, 100)
 	c.signFalse(t, c.Envs[:3]...)

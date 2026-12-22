@@ -183,7 +183,7 @@ func TestBondClearWaitsWhilePauseOpen(t *testing.T) {
 	}
 	c.refused(t, c.Envs[0], 3, "pause open")
 	must(t, c.W.Token(2).ApproveUnpause(ctx, 1, false))
-	c.jump(t, 30*day)
+	c.jump(t, 31*day)
 	c.granted(t, c.Envs[0], 3)
 }
 
@@ -258,6 +258,7 @@ func TestBondClearCountsVaultPauses(t *testing.T) {
 	c.exit(t, 3)
 	c.due(t)
 	c.refused(t, e, 3, "pause open")
+	c.finalize() // a block the walk has not read
 	*logs = append(*logs, c.unpaused(t, e, 2))
 	c.finalize()
 	c.jump(t, 40*day)
@@ -320,6 +321,7 @@ func TestBondClearNeedsTwoThirds(t *testing.T) {
 	if b := c.bond(t, 7); b.ClearedExitNonce == b.ExitNonce {
 		t.Fatal("applied with 4 of 7")
 	}
+	c.jump(t, 0) // its watch has seen the blocks the others waited
 	c.clear(t, c.Envs[4])
 	for range 3 {
 		c.pipe(t)

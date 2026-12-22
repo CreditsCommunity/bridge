@@ -929,3 +929,25 @@ Payees and Participation are relayed from the end of their epoch on and are drop
 Mint's and Rewards' histories are read from their first call, oldest first, at most 20 pages of 100 rows a step. Only what an open epoch needs is stored, with the row reached, so a restart goes on from there. A block replaced at or below that row, or a history that no longer shows it, sends the reading back to an older stored state or to the start. What was read is compared with the contract's channel counters and current signer set; a history that does not match them is an input not at hand. Nothing of a row is stored as it came, since anyone can call these contracts with any parameters: each call is read at once into the few bounded values the reading uses, and a call of another shape keeps only its id, kind and time. At most 256 calls wait for their state rows; beyond that the reading stops and looks further on for the outcome of the first. A history that cannot be stored is logged and read again the next step, and does not stop what follows from it. Past sets of a copy are known from the Genesis and SignerSet relays in its history (a copy shows only its current set); the membership checks of Tally and Attest use Registry's sets.
 
 `CloseStep` calls `closeAccounting` at most 5 times a cycle. `SliceStep` calls Token's `register()` once in an hour slot nobody has taken, never while Token is paused. An epoch of Mint that no call has closed is woken by a witness report, at most hourly.
+
+## False claims, BondClear and unbound keys
+
+Four steps of `internal/loops`, none yet run by a cycle:
+
+| Step | Suggested interval | What it does |
+| --- | --- | --- |
+| `ProverStep` | 1 min | proves in Custody each key of the signer history that signed a false claim; reads the peers' claim files once an hour, 64 a step |
+| `FalseClaimStep` | every cycle | signs `FalseClaim` for Custody's records Bonds has not taken (relaying a missing `Bind` first), raises `slash-withheld`, calls `returnSlash` 60 days after an unanswered appeal |
+| `BondClearStep` | 1 min (each wallet once an hour) | signs `BondClear` at the canonical time of Decision 28 |
+| `SlashUnboundStep` | 10 min | relays a missing `Bind`; 7 days after Bonds applied the set, calls `slashUnbound` for a key that cannot be bound |
+
+The vault's claims are read from `vault_deploy_block` on, 40 windows of `log_window` blocks a call, and Token's history
+20 pages a call: the first `BondClear` after a new start waits until both are read through.
+
+A claim that came through another contract has no signatures in the transaction's input. `Env.ClaimCalls` gives the
+`claim` calls of a transaction, from a trace (`debug_traceTransaction`) or from the raw input. Without a trace such a
+claim, when it is not Custody's payment or cannot be compared with it, raises `false-claim-unattributed` and no member of
+the vault's set at that block gets a `BondClear`. This includes an honest migration claimed through a wrapper.
+
+Alarms: `slash-withheld`, `false-claim-differs`, `false-claim-unattributed`, `claim-ledger-full`,
+`bondclear-vault-differs`, `unbound-inert` (only the owner can act, with `lockBond`), `unbound-not-bound`.

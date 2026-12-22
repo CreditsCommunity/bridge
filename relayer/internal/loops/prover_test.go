@@ -3,7 +3,6 @@ package loops_test
 import (
 	"context"
 	"math/big"
-	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -15,21 +14,34 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
-	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/merkle"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // newProver is n relayers, wired as newWithdrawals, with the Token address of the configuration.
 func newProver(t *testing.T, n int) *wcluster {
 	t.Helper()
-	c := newWithdrawals(t, n, 3000*usd)
+	return newProverWith(t, n, 3000*usd)
+}
+
+func newProverWith(t *testing.T, n int, amount units.CsUSDC) *wcluster {
+	t.Helper()
+	c := newWithdrawals(t, n, amount)
 	for _, e := range c.Envs {
 		token := c.W.Address(cert.TargetToken)
 		e.L.Cfg.Contracts.Token = base58.Encode(token[:])
 	}
 	return c
+}
+
+func (p claimPeers) ClaimIndex(_ context.Context, base string) ([]uint64, error) {
+	i, err := strconv.Atoi(base)
+	if err != nil {
+		return nil, publish.ErrBadURL
+	}
+	return p.c.Envs[i].Pub.ClaimIndex()
 }
 
 func claimOf(id uint64, amount int64) eip712.Claim {
@@ -157,13 +169,13 @@ func TestProveRecentHashDiffersOnlyAfterProofDepth(t *testing.T) {
 func (c *wcluster) many(t *testing.T, n int) {
 	t.Helper()
 	for range n {
-		c.record(t, c.burn(t, 1*usd))
+		c.record(t, c.burn(t, 10*usd))
 	}
 }
 
 func TestProveCompactedBucketPath(t *testing.T) {
 	t.Parallel()
-	c := newProver(t, 3)
+	c := newProverWith(t, 3, 6000*usd)
 	c.many(t, 512)
 	if _, ok := c.W.Record(3); ok {
 		t.Fatal("still kept")
@@ -180,9 +192,9 @@ func TestProveCompactedBucketPath(t *testing.T) {
 	if p == nil || len(p.MerklePath) != 32*9 {
 		t.Fatal(why)
 	}
-	good := claimOf(3, 1*int64(usd))
 	b, _, err := c.W.Token(0).Burn(ctx, 3)
 	must(t, err)
+	good := claimOf(3, int64(b.Amount))
 	good.To = b.To
 	p, _, err = loops.IsFalse(ctx, e.L, good, c.W.SignClaim(good, 1)[0])
 	must(t, err)
@@ -223,7 +235,7 @@ func (f folded) ProveFalseSignature(_ context.Context, p contracts.Proof) (uint6
 
 func TestProveFoldPath(t *testing.T) {
 	t.Parallel()
-	c := newProver(t, 3)
+	c := newProverWith(t, 3, 6000*usd)
 	c.many(t, 512)
 	e := c.Envs[0]
 	var sent []contracts.Proof
@@ -351,6 +363,3 @@ func TestOneBadPeerFileDoesNotStopTheOthers(t *testing.T) {
 		t.Fatal(one, two)
 	}
 }
-
-var _ = slices.Contains[[]int, int]
-var _ *keys.ECKey

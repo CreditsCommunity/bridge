@@ -450,6 +450,11 @@ func (v *bondsView) Health(context.Context) (out contracts.BondsHealth, err erro
 	return out, nil
 }
 
+func (v *bondsView) KeyTable(context.Context) (used, bound int, err error) {
+	v.read(func(m *bondsModel) { used, bound = len(m.keys), maxKeys })
+	return used, bound, nil
+}
+
 // call runs one state-changing method of Bonds, after its gate.
 func (v *bondsView) call(method string, params []*general.Variant, open, notBlocked bool,
 	fn func(c *callCtx, m *bondsModel)) error {

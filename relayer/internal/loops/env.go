@@ -172,6 +172,11 @@ type Env struct {
 	HistoryPages, HistoryRows int
 
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
+
+	// ClaimCalls are the calls of the vault's claim made inside transaction tx, from a trace (traced), else tx's raw
+	// input, which only hints at them. nil: neither is read.
+	ClaimCalls func(ctx context.Context, tx common.Hash) (calls [][]byte, traced bool, err error)
+	pauses     credits.Scanner // of Token, for BondClear; a pass in progress lives here
 }
 
 func (e *Env) log() *slog.Logger {

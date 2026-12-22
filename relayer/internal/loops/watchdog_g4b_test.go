@@ -43,11 +43,25 @@ func cycleOnce(t *testing.T, e *env) {
 // mint by the others, and two watchdog cycles of the relayer.
 func (c *wdCluster) behind(t *testing.T, e *env) func() {
 	t.Helper()
+	round, _ := c.lagging(t, e)
+	return round
+}
+
+// lagging is behind, with a way to let the source catch up.
+func (c *wdCluster) lagging(t *testing.T, e *env) (round, catchUp func()) {
+	t.Helper()
 	h, err := c.W.Source(0).FinalizedHeader(ctx)
 	must(t, err)
 	m, err := evm.NewMulti([]evm.Source{behindSource{c.W.Source(0), &h}, c.W.Source(1)})
 	must(t, err)
 	e.L.Polygon = m
+	catchUp = func() {
+		t.Helper()
+		c.finalize()
+		latest, err := c.W.Source(0).FinalizedHeader(ctx)
+		must(t, err)
+		h = latest
+	}
 	return func() {
 		t.Helper()
 		before, err := c.W.Source(0).FinalizedHeader(ctx)
@@ -65,7 +79,7 @@ func (c *wdCluster) behind(t *testing.T, e *env) func() {
 		cycleOnce(t, e)
 		c.jump(t, 20*time.Second)
 		cycleOnce(t, e)
-	}
+	}, catchUp
 }
 
 // falseMint shows relayer e a mint of a deposit id that the vault never had.
@@ -426,11 +440,9 @@ func TestI1IsNotJudgedOnASourceThatStaysBehind(t *testing.T) {
 	}
 }
 
-// A mint the vault never had, applied by Token: once overdue it counts in full in I1 too.
-func TestFalseMintFailsBothChecks(t *testing.T) {
-	t.Parallel()
-	c := funded(t, 3)
-	const id = 7
+// falseMint has a quorum mint a deposit id the vault never had, and Token apply its order.
+func (c *wdCluster) falseMint(t *testing.T, id uint64) {
+	t.Helper()
 	f, err := cert.NewMint(id, user(2), 500*usd, 1_000_000, [32]byte{1})
 	must(t, err)
 	if err := c.W.Mint(0).Mint(ctx, f, c.W.Sign(f, 0, 1, 2).Sigs); err != nil {
@@ -444,9 +456,182 @@ func TestFalseMintFailsBothChecks(t *testing.T) {
 	if r, err := c.W.Token(0).Relay(ctx, c.W.Sign(order.Fact(), 0, 1, 2)); err != nil || r.Answer != "applied" {
 		t.Fatalf("%+v %v (%s)", r, err, c.W.LastRefusal())
 	}
+}
+
+// A mint the vault never had, applied by Token: once overdue it counts in full in I1 too.
+func TestFalseMintFailsBothChecks(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	c.falseMint(t, 7)
 	c.finalize()
 	c.jump(t, 20*time.Second)
 	e := c.Envs[0]
+	for range 3 {
+		cycleOnce(t, e)
+		c.jump(t, 20*time.Second)
+		c.finalize()
+	}
+	cycleOnce(t, e)
+	got := checksOf(t, e)
+	if !slices.Contains(got, "i1") || !slices.Contains(got, "mint-beyond-deposits") || c.pauseKind() == 0 {
+		t.Fatalf("%v %v", got, e.L.Alarms)
+	}
+}
+
+// Under a lag that never ends a relayer stops signing its withdrawals only.
+func TestSteadilyLaggingSourceHoldsWithdrawals(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	round, catchUp := c.lagging(t, e)
+	for range 5 {
+		round()
+	}
+	id := c.burn(t, 10*usd)
+	c.record(t, id)
+	withdraw := func() {
+		t.Helper()
+		for range 2 {
+			cycleOnce(t, e)
+			must(t, loops.WithdrawalStep(ctx, e.L))
+			c.W.AdvanceCreditsBlocks(10)
+		}
+		cycleOnce(t, e)
+		must(t, loops.WithdrawalStep(ctx, e.L))
+	}
+	withdraw()
+	if !e.L.WatchdogOK || c.pauseKind() != 0 || !e.alarm("withdrawals-held") || e.claimed(t, id) {
+		t.Fatalf("ok %v claimed %v %v", e.L.WatchdogOK, e.claimed(t, id), e.L.Alarms)
+	}
+	other := c.Envs[1]
+	c.sign(t, other)
+	if !other.claimed(t, id) {
+		t.Fatal("a relayer with live sources holds it too")
+	}
+	catchUp()
+	withdraw()
+	if !e.claimed(t, id) || e.alarm("withdrawals-held") {
+		t.Fatalf("still held: %v", e.L.Alarms)
+	}
+}
+
+// The failure flag stays while a suspicion is open.
+func TestFailureFlagStaysWhileASuspicionIsOpen(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	round, catchUp := c.lagging(t, e)
+	must(t, e.Store.SetFlag("watchdogFailing", true))
+	flag := func() bool {
+		on, err := e.Store.Flag("watchdogFailing")
+		must(t, err)
+		return on
+	}
+	round()
+	if !e.L.WatchdogOK || !flag() {
+		t.Fatalf("ok %v flag %v", e.L.WatchdogOK, flag())
+	}
+	catchUp()
+	c.judged(t, e)
+	if flag() {
+		t.Fatal("not cleared", e.L.Alarms)
+	}
+}
+
+// The time a mint has waited counts from its first sight, also over an uncertain block.
+func TestWaitingIsNotGrantedAgain(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	round, _ := c.lagging(t, e)
+	round()
+	e.healthyWatch(t)
+	c.jump(t, 6*time.Minute)
+	raw, _, err := e.Store.Report("watchdog/state")
+	must(t, err)
+	var state map[string]any
+	must(t, json.Unmarshal(raw, &state))
+	ids, _ := state["aged"].(map[string]any)["mint-beyond-deposits"].(map[string]any)
+	if len(ids) == 0 {
+		t.Fatal("no suspicion", string(raw))
+	}
+	for _, a := range ids {
+		a.(map[string]any)["head"] = 1 << 50 // as after an uncertain block: the depth counts again
+	}
+	raw, err = json.Marshal(state)
+	must(t, err)
+	must(t, e.Store.PutReport("watchdog/state", raw))
+	cycleOnce(t, e)
+	if e.L.WatchdogOK || c.pauseKind() != 0 {
+		t.Fatalf("waiting again: ok %v %v", e.L.WatchdogOK, e.L.Alarms)
+	}
+}
+
+type movingRefusal struct {
+	contracts.Token
+	debit *int64
+}
+
+func (m movingRefusal) Shortfalls(ctx context.Context) (contracts.Shortfalls, error) {
+	s, err := m.Token.Shortfalls(ctx)
+	s.DebitID += *m.debit
+	return s, err
+}
+
+// The refused debit may move inside its range: no new time and no new gap.
+func TestRefusedDebitMovingOpensNoSecondWindow(t *testing.T) {
+	t.Parallel()
+	for name, grow := range map[string]bool{"time": false, "gap": true} {
+		t.Run(name, func(t *testing.T) {
+			c := refusedRange(t)
+			e := c.Envs[1]
+			var debit int64
+			e.L.Ten.Token = movingRefusal{e.L.Ten.Token, &debit}
+			watch(t, e)
+			c.jump(t, 7*24*time.Hour+time.Hour)
+			watch(t, e)
+			c.unpause(t)
+			c.jump(t, 20*time.Second)
+			watch(t, e)
+			mayUnpause(t, e, true)
+			c.jump(t, 5*time.Hour)
+			debit = 1
+			if grow {
+				c.W.ForceShortfall()
+				watch(t, e)
+			} else {
+				watch(t, e)
+				mayUnpause(t, e, true)
+				c.jump(t, 2*time.Hour)
+				watch(t, e)
+			}
+			mayUnpause(t, e, false)
+			if c.pauseKind() == 0 {
+				t.Fatal("not paused", e.L.Alarms)
+			}
+		})
+	}
+}
+
+type noRecord struct {
+	wdMint
+	id uint64
+}
+
+func (m noRecord) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	if id == m.id {
+		return contracts.MintRecord{}, errors.New("unreadable")
+	}
+	return m.wdMint.MintRecord(ctx, id)
+}
+
+// An id that the walk of the mints no longer reaches keeps the age I1 knows it by.
+func TestFalseMintOutOfTheMintsWalkIsStillFound(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	c.falseMint(t, 7)
+	e := c.Envs[0]
+	e.L.Ten.Mint = noRecord{e.L.Ten.Mint, 1} // the walk stops before the id
 	for range 3 {
 		cycleOnce(t, e)
 		c.jump(t, 20*time.Second)

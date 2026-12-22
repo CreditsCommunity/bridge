@@ -263,6 +263,29 @@ func TestRelayersThatSignedDifferentCandidatesConverge(t *testing.T) {
 	}
 }
 
+// The first signs the raise; the others sign the cut while the vault can not take the raise. Once it can again, all
+// must be on the same action, or neither may ever have a majority.
+func TestAnActionUsableAgainIsSignedByAll(t *testing.T) {
+	t.Parallel()
+	c := lowCapCluster(t)
+	c.cap(t, 10_000, 2_000)
+	c.update(t, c.Envs[0])
+	c.W.SetVaultCap(2_000*usdc, 400*usdc)
+	c.cap(t, 3_000, 600)
+	c.update(t, c.Envs[1:]...)
+	c.W.SetVaultCap(5_000*usdc, 1_000*usdc)
+	sent := c.sends()
+	c.update(t)
+	c.submitRounds(t)
+	if len(*sent) == 0 {
+		t.Fatal("nothing sent", c.W.LastRefusal())
+	}
+	m := (*sent)[0].Message.(eip712.Cap)
+	if m.Cap.Int64() != int64(10_000*usdc) || len((*sent)[0].Sigs) != 3 {
+		t.Fatal("not all on the first usable action", m.Cap, len((*sent)[0].Sigs))
+	}
+}
+
 func TestMigrationWaitsForATargetWithCode(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)

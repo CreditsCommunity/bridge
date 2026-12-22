@@ -379,3 +379,22 @@ Test with Node 20: `node --test relayer/claimpage/`. `claimpage/vendor/` is `dis
 `LICENSE.md` of the npm package `ethers` 6.13.4 (`https://registry.npmjs.org/ethers/-/ethers-6.13.4.tgz`,
 integrity `sha512-21YtnZVg4/zKkCQPjrDj38B1r4nQvTZLopUGMLQ1ePU2zV/joCfDC3t3iKQjWRzjjjbzR+mdAIoikeBRNkdllA==`);
 check the committed file with `sha256sum -c SHA256SUMS`.
+
+## Simulated world
+
+`internal/sim` is the only fake of both chains for unit and acceptance tests (plan Decision 21): the vault on a
+virtual Polygon and Token, Mint, Custody, Bonds and Exchange on a virtual Credits network, with the rules of the built
+contracts. Registry, Attest, Tally, Rewards and Gov come with a later task: their accessors answer
+`sim.ErrNotSimulated` and their fields of `Ten(i)` are nil.
+
+- `sim.NewWorld(sim.Options{Relayers: 7, Spares: 1})` starts after the genesis with a set of `Relayers` identities;
+  `Spares` are bonded identities in no set, `NoGenesis` leaves the contracts to take `Genesis` by relay.
+- Blocks are computed from `Clock`, so `Advance` of a month costs nothing. `Advance(d)` moves the head's block time by
+  `d` only to the nearest block: cross a day or an hour with a margin.
+- A new block watch store signs at once after `PrimeStore(store, proofDepth + 2*confirmations)`. After a jump of more
+  than `proofDepth` blocks between two updates, a watch that already runs waits `proofDepth` blocks, as on a node.
+- A refused call answers `contracts.ErrRefused` with no word, as a node does; `LastRefusal()` has the contract's word.
+- `Token(i)` is one adapter per identity, which reads the pause again only after a pause call; `Restart(i)` forgets it.
+
+Not modelled: the budget of 50 lazy updates per call, the vault's gas pool and refunds, csUSDC transfers and
+allowances, and plain getters other than `getState` through `Read`.

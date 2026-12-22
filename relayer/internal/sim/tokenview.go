@@ -1,0 +1,248 @@
+package sim
+
+import (
+	"context"
+	"slices"
+	"strings"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+)
+
+// Token as an identity calls it, and the users' calls on it.
+
+// ---- view ----------------------------------------------------------------------------------
+
+type tokenView struct {
+	contractView
+	// the pause as read, and the number of pause and approval calls seen then (contracts.Token.Pause)
+	pause *contracts.PauseState
+	seen  int
+}
+
+var _ contracts.Token = (*tokenView)(nil)
+
+// Token is CsUsdcToken as identity i calls it: one value per identity, so that Pause reads again only after a pause
+// call, as the adapter a relayer keeps (Restart forgets it).
+func (w *World) Token(i int) contracts.Token {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	v := w.tokenViews[i]
+	if v == nil {
+		v = &tokenView{contractView: contractView{w, i, cert.TargetToken}}
+		w.tokenViews[i] = v
+	}
+	return v
+}
+
+func (v *tokenView) read(fn func(t *tokenModel)) {
+	defer v.lock()()
+	fn(v.w.token())
+}
+
+func (v *tokenView) OrdersApplied(context.Context) (out contracts.Window, err error) {
+	v.read(func(t *tokenModel) { out = contracts.Window{MintedBelow: t.done.below, MintedAbove: t.above} })
+	return out, nil
+}
+
+func (v *tokenView) Burn(_ context.Context, id uint64) (out contracts.BurnRecord, ok bool, err error) {
+	v.read(func(t *tokenModel) { out, ok = t.burnRecord(id) })
+	return out, ok, nil
+}
+
+// listRange is the ids a list getter looks at: from id, at most n.
+func listRange(n int) error {
+	if n < 1 || n > 100 {
+		return errListSize
+	}
+	return nil
+}
+
+func (v *tokenView) BurnsFrom(_ context.Context, id uint64, n int) (out []contracts.BurnRecord, err error) {
+	if err := listRange(n); err != nil {
+		return nil, err
+	}
+	v.read(func(t *tokenModel) {
+		for k := id; k < id+uint64(n) && k < t.nextBurn; k++ {
+			if r, ok := t.burnRecord(k); ok {
+				out = append(out, r)
+			}
+		}
+	})
+	return out, nil
+}
+
+func (v *tokenView) NextWithdrawalID(context.Context) (out uint64, err error) {
+	v.read(func(t *tokenModel) { out = t.nextBurn })
+	return out, nil
+}
+
+func (v *tokenView) Credit(_ context.Context, id uint64) (out contracts.CreditRecord, ok bool, err error) {
+	v.read(func(t *tokenModel) {
+		if _, ok = t.credits[id]; ok {
+			out = t.creditRecord(id)
+		}
+	})
+	return out, ok, nil
+}
+
+func (v *tokenView) CreditsFrom(_ context.Context, id uint64, n int) (out []contracts.CreditRecord, err error) {
+	if err := listRange(n); err != nil {
+		return nil, err
+	}
+	v.read(func(t *tokenModel) {
+		for k := id; k < id+uint64(n) && k < t.nextCredit; k++ {
+			if _, ok := t.credits[k]; ok {
+				out = append(out, t.creditRecord(k))
+			}
+		}
+	})
+	return out, nil
+}
+
+func (v *tokenView) OpenCredits(context.Context) (out contracts.OpenCredits, err error) {
+	v.read(func(t *tokenModel) {
+		out = contracts.OpenCredits{Open: uint64(t.open),
+			ReservedFree: uint64(min(reservedCredits, maxOpenCredits-t.open)), PerWallet: creditsPerWallet}
+	})
+	return out, nil
+}
+
+func (v *tokenView) Debits(context.Context) (out contracts.DebitsState, err error) {
+	v.read(func(t *tokenModel) { out = contracts.DebitsState{Next: t.nextDebit, Void: t.voids, Paid: t.paid} })
+	return out, nil
+}
+
+func (v *tokenView) Shortfalls(context.Context) (out contracts.Shortfalls, err error) {
+	v.read(func(t *tokenModel) {
+		out = contracts.Shortfalls{Count: t.shortfalls, FromID: t.sfFrom, DebitID: t.sfDebit,
+			Voided: slices.Clone(t.voided), WrittenOff: units.CsUSDC(t.writtenOff)}
+	})
+	return out, nil
+}
+
+func (v *tokenView) Epoch(context.Context) (out contracts.TokenEpoch, err error) {
+	v.read(func(t *tokenModel) {
+		out = contracts.TokenEpoch{Epoch: uint64(t.epoch), Slot: t.slot, SliceBudget: units.CsUSDC(t.slice),
+			Fund: units.CsUSDC(t.fund)}
+	})
+	return out, nil
+}
+
+func (v *tokenView) Flag(_ context.Context, node [32]byte, reason uint8) (out contracts.Flag, err error) {
+	v.read(func(t *tokenModel) { out = t.flags.get(node, reason) })
+	return out, nil
+}
+
+// Pause is one timed read at start, then one only after a successful pause or approveUnpause call; in between the
+// full level's end is computed (Decision 31).
+func (v *tokenView) Pause(context.Context) (contracts.PauseState, error) {
+	defer v.lock()()
+	now := v.w.headTimeMs()
+	if v.pause == nil || v.seen != v.w.pauseGen {
+		if err := v.timed("getPause", true); err != nil {
+			return contracts.PauseState{}, err
+		}
+		p := v.w.token().pauseState(now)
+		v.pause, v.seen = &p, v.w.pauseGen
+	}
+	p := *v.pause
+	if p.Kind == 2 && p.FullUntilMs >= 0 && now >= p.FullUntilMs {
+		p.Kind = 1
+	}
+	return p, nil
+}
+
+func (v *tokenView) PauseCall(_ context.Context, reason string) error {
+	defer v.lock()()
+	err := v.send("pause", []*general.Variant{credits.VString(reason)}, func(c *callCtx, m model) {
+		m.begin(c)
+		t := m.(*tokenModel)
+		t.gate(false, false)
+		t.doPause(c, reason)
+	})
+	if err == nil {
+		v.w.pauseGen++
+	}
+	return err
+}
+
+func (v *tokenView) ApproveUnpause(_ context.Context, nonce uint64, unfounded bool) error {
+	n, err := longArg(nonce)
+	if err != nil {
+		return err
+	}
+	defer v.lock()()
+	err = v.send("approveUnpause", []*general.Variant{n, credits.VBool(unfounded)}, func(c *callCtx, m model) {
+		m.begin(c)
+		t := m.(*tokenModel)
+		t.gate(false, false)
+		t.approveUnpause(c, nonce, unfounded)
+	})
+	if err == nil {
+		v.w.pauseGen++
+	}
+	return err
+}
+
+func (v *tokenView) VaultView(context.Context) (out cert.VaultValues, hour uint64, err error) {
+	v.read(func(t *tokenModel) { out, hour, err = t.view.values() })
+	return out, hour, err
+}
+
+func (v *tokenView) Register(context.Context) error {
+	defer v.lock()()
+	return v.send("register", nil, func(c *callCtx, m model) { m.begin(c); m.(*tokenModel).gate(false, false) })
+}
+
+func (v *tokenView) TotalSupply(context.Context) (out units.CsUSDC, err error) {
+	v.read(func(t *tokenModel) { out = units.CsUSDC(t.supply) })
+	return out, nil
+}
+
+func (v *tokenView) BalanceOf(_ context.Context, wallet [32]byte) (out units.CsUSDC, err error) {
+	v.read(func(t *tokenModel) {
+		if wallet != exchangeAccount {
+			out = units.CsUSDC(max(0, t.of(wallet)))
+		}
+	})
+	return out, nil
+}
+
+// ---- user actions --------------------------------------------------------------------------
+
+// BurnForEvm is a user's burnForEvm; it returns the withdrawal id.
+func (w *World) BurnForEvm(from [32]byte, a units.CsUSDC, to common.Address) (id uint64, err error) {
+	params := []*general.Variant{credits.VDecimal(a.String()), credits.VString(strings.ToLower(to.Hex()))}
+	err = w.userCall(cert.TargetToken, from, txInfo{method: "burnForEvm", params: params}, func(c *callCtx, m model) {
+		m.begin(c)
+		id = m.(*tokenModel).burnForEvm(c, int64(a), to)
+	})
+	return id, err
+}
+
+// Migrate is a user's migrate; it returns the withdrawal id.
+func (w *World) Migrate(from [32]byte, a units.CsUSDC, creditsTo [32]byte, fallback common.Address) (id uint64, err error) {
+	params := []*general.Variant{credits.VDecimal(a.String()), credits.VString(b58(creditsTo)),
+		credits.VString(strings.ToLower(fallback.Hex()))}
+	err = w.userCall(cert.TargetToken, from, txInfo{method: "migrate", params: params}, func(c *callCtx, m model) {
+		m.begin(c)
+		id = m.(*tokenModel).migrate(c, int64(a), creditsTo, fallback)
+	})
+	return id, err
+}
+
+// ToExchange is a user's toExchange; it returns the credit id.
+func (w *World) ToExchange(from [32]byte, a units.CsUSDC, maxPrice units.Price) (id uint64, err error) {
+	params := []*general.Variant{credits.VDecimal(a.String()), credits.VDecimal(maxPrice.String())}
+	err = w.userCall(cert.TargetToken, from, txInfo{method: "toExchange", params: params}, func(c *callCtx, m model) {
+		m.begin(c)
+		id = m.(*tokenModel).toExchange(c, int64(a), int64(maxPrice))
+	})
+	return id, err
+}

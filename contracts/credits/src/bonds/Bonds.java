@@ -75,7 +75,16 @@
         byte[] deps = Recs.EMPTY;
         byte[] keys = Recs.EMPTY;
         byte[] wallets = Recs.EMPTY;
-        /** The highest statusSeq ever evicted from wallets: what a wallet with no row answers (N7). */
+        /**
+         * The highest statusSeq ever evicted from wallets: what a wallet with no row answers and a new row starts at, so
+         * no old status of an evicted wallet applies again, on a new bond either (N7). Two facts bound what that costs.
+         * Only status-only rows are evicted, lowest statusSeq first, so the floor stays about as many statuses behind
+         * the newest one as there are status-only rows (nearly the whole table, unless locked rows fill it: the distance
+         * shrinks as they do). A status at or below the floor of a wallet with no row is counted and not applied, also
+         * once that wallet has bound (its row starts at the floor). So a bonded wallet misses a status only if it is that
+         * late. The bond is not lost then: leaveBond (the Polygon wallet's Leave signature) starts the exit, a newer
+         * status from Registry (a new application, a csReturn change) applies, or the 180-day valve releases it.
+         */
         long statusFloor;
         /** Node wallet (0x + 64 hex) -> its bond. */
         final java.util.TreeMap<String, Bond> bonds = new java.util.TreeMap<>();

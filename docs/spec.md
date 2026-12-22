@@ -1628,8 +1628,13 @@ status alone (else one refundable bond recycled through fresh wallets would fill
 slashed) for every node wallet whose `RelayerStatus` arrives, so on a full table a new row evicts the one with the lowest
 `statusSeq` among those that hold nothing else (a wallet that never bound), else `limit`. The highest evicted `statusSeq` is
 kept (`statusFloor`): a wallet with no row answers it and a new row starts at it, so an old status never applies again (N7);
-one at or below it is counted and not applied. A wallet whose first status is delivered below the floor binds and locks as
-usual and Registry's next status applies; with none, a locked bond waits for the 180-day valve. A `reserve` `cancel` at two thirds
+one at or below it is counted and not applied. **What it can cost:** only status-only rows are evicted, lowest `statusSeq` first,
+so the floor stays about as many statuses behind the newest one as there are status-only rows (nearly the whole table; the
+distance **shrinks as locked rows fill the table**). A wallet with a bond has a row from `bindBond` on, which starts at the floor,
+so a status at or below it that is still to be delivered is missed also by a bonded wallet: it must be that late. A missed
+`Exiting`, `Rejected` or `Cancelled` does not lose the bond: the leaver uses `leaveBond` with its Polygon wallet's signature, or a
+newer status from Registry applies (a new application, a `csReturn` change), or the 180-day valve releases it. (A row started at
+0 would instead let anyone replay an old `Cancelled` or `Exiting` against a new bond.) A `reserve` `cancel` at two thirds
 keyed by `proposalId` drops the unpaid entries of a list; the final release applies to every held locked never-slashed
 bond still in the copy. Founders must bind within 7 days of the genesis (relayer rule). Custody's
 `creditsConfirmations` waits 7 days when lowered and applies at once when raised, and Custody's worst state is bounded at
@@ -3957,7 +3962,8 @@ this revision.
    holds for any outcome in flight, also a failed one at `voteEnd`, one record each: a relayer discounts the outcomes of ids
    Registry no longer holds. **Two further effects:** from about 33 other records, displaced wallets' cancelled records can fill
    the 64-slot mirrors (held 7 days) and keep an applicant from being listed; and each displaced wallet leaves a row in
-   Bonds' 2,048-wallet table, which therefore evicts rows that hold a status alone ([§5.6.3](#563-bonds)).
+   Bonds' 2,048-wallet table, which therefore evicts rows that hold a status alone ([§5.6.3](#563-bonds)); the cost, a status
+   thousands of statuses late being missed, is stated there.
 5. **Claim slots held by returned asks** (I-2, residual). The last 256 claim slots are for rewards and asks returned by an eviction; a
    maker that is a contract (its CS cannot be delivered) could occupy them at a cost of at least 10 CS per slot, lost to the dust after 180
    days untouched. `cancelAsk` no longer needs a slot. Accepted; relayers deliver claims untouched for 30 days.

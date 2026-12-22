@@ -485,17 +485,22 @@ def test_listed_inert_bond_keeps_keys(deploy, clock):
     assert b.c.get("getKey", cm.S(never.signer(0))) == ""
 
 
-def test_full_wallet_table_still_takes_a_new_bond(deploy, clock):
-    """I-1 of the I-4 review, on a build with 8 wallet rows: rows that hold a status alone are evicted, lowest seq
-    first, so a full table still takes a new relayer's bindBond. An evicted wallet's old status is counted, never
-    applied; an honest wallet whose first status arrives below that floor still binds, locks and is released by
-    Registry's next status."""
+def full_table(deploy, clock):
+    """A build with 8 wallet rows, full: 3 founders' and 5 rows with a status alone (seqs 10 to 14)."""
     b = Env(deploy, clock, c=deploy("CsUsdcBonds", consts(), patch=("int MAX_WALLETS = 2048;", "int MAX_WALLETS = 8;")))
     b.genesis(b.founders(3))
     squat = [Relayer(f"q{i}") for i in range(5)]
     for i, q in enumerate(squat):
         assert b.status(q, 10 + i, RS_APPLIED) == "applied"
     assert b.c.get("getBounds").split("|")[3] == "8/8"
+    return b, squat
+
+
+def test_full_table_takes_a_bond_and_a_status_at_or_below_the_floor_is_counted_not_applied(deploy, clock):
+    """I-1 of the I-4 review: rows that hold a status alone are evicted, lowest seq first, so a full table still takes a
+    new relayer's bindBond. A status at or below the floor of a wallet that had no row is counted, never applied, also
+    after its bind; Registry's next status applies."""
+    b, squat = full_table(deploy, clock)
     a, late = Relayer("new"), Relayer("late")
     b.bonded(a)                                                          # evicts squat 0 (seq 10)
     assert b.c.get("getBounds").split("|")[3] == "8/8" and b.bond(a)["statusSeq"] == "10"
@@ -515,4 +520,22 @@ def test_full_wallet_table_still_takes_a_new_bond(deploy, clock):
     assert b.status(late, 30, RS_CANCELLED) == "applied"                 # Registry's next status
     assert b.bond(late)["status"] == str(RS_CANCELLED)
     clock.advance(days=7)
+    withdraws(b, late)
+
+
+def test_leave_bond_releases_a_bond_whose_leaving_status_was_missed(deploy, clock):
+    """A Cancelled below the floor never reaches the bond: the Polygon wallet's Leave signature starts the exit instead,
+    and withdrawBond pays 30 days later."""
+    b, _ = full_table(deploy, clock)
+    late = Relayer("late")
+    b.bonded(late)                                                       # evicts squat 0: the floor is 10
+    b.c.ok(late.node, "lockBond")
+    assert b.status(late, 7, RS_CANCELLED) == "received"
+    assert b.bond(late)["status"] == "-1"
+    clock.advance(days=8)
+    b.c.fails(late.node, "withdrawBond", prefix="time")                  # the missed Cancelled released nothing
+    b.leave(late)
+    clock.advance(days=30, ms=-1)
+    b.c.fails(late.node, "withdrawBond", prefix="time")
+    clock.advance(ms=1)
     withdraws(b, late)

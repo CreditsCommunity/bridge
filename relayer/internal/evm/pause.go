@@ -162,8 +162,10 @@ type laneTx struct {
 // simulated: a pause that reverts is sent, and costs its gas if mined.
 //
 // A pause whose vault state is unknown is also offered at minPauseGas to the
-// sources that refuse the full limit for its cost: in the first call only if no
-// source accepted, in every later one (the vault does not show it yet).
+// sources that refuse the full limit for its cost: at once while no source ever
+// accepted the full one, else pauseReplaceAfter after the first acceptance, for
+// a vault still not shown paused, and at no higher price than the full one
+// (see smallNow).
 //
 // Calling again offers the same bytes, until the source's price rises above
 // what they pay, pauseReplaceAfter passes or the limit must be higher; then the
@@ -211,30 +213,20 @@ func (s *submitter) SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLan
 	for i := range everyLane {
 		everyLane[i] = i
 	}
-	s.mu.Lock()
-	later := s.offeredFull == q.id
-	s.mu.Unlock()
 	offer(q, everyLane)
-	if q.gas == maxPauseGas && slices.ContainsFunc(lanes, func(l PauseLane) bool { return l.Hash != (common.Hash{}) }) {
-		s.mu.Lock()
-		s.offeredFull = q.id
-		s.mu.Unlock()
-	}
-	// The small limit is offered only when the full one is just for want of knowledge, and judged by the effect, not
-	// by what a source answers, as one may refuse by a lie and one may accept and drop. In the first round of a pause
-	// a source's acceptance holds it back; a later call says the vault still does not show the pause, so then every
-	// source that refuses the full limit for its cost gets it.
-	if q.small && ctx.Err() == nil &&
-		(later || !slices.ContainsFunc(lanes, func(l PauseLane) bool { return l.Err == nil })) {
+	// The small limit is offered only when the full one is just for want of knowledge.
+	if q.small && ctx.Err() == nil {
 		var refused []int
 		for i := range lanes {
 			if refusedCost(lanes[i].Err) {
 				refused = append(refused, i)
 			}
 		}
-		smaller := q
-		smaller.gas = minPauseGas
-		offer(smaller, refused)
+		if len(refused) > 0 && s.smallNow(ctx, q) {
+			smaller := q
+			smaller.gas, smaller.fallback = minPauseGas, true
+			offer(smaller, refused)
+		}
 	}
 
 	var best *PauseLane // the accepted one with the lowest nonce
@@ -252,6 +244,100 @@ func (s *submitter) SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLan
 	}
 	hash, err := s.pending(q, errors.Join(errs...))
 	return lanes, hash, err
+}
+
+// smallNow reports whether a pause may be offered at the small limit: at once
+// while no source ever accepted the full one. Once one did, it may be mined: the
+// small one waits pauseReplaceAfter from the first acceptance, and for the vault
+// to show itself not paused. One source can refuse by a lie and one accept and
+// drop: a lie delays the pause, and does not stop it.
+func (s *submitter) smallNow(ctx context.Context, q request) bool {
+	s.mu.Lock()
+	sent, err := s.log.Load()
+	s.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	var first time.Time
+	for _, t := range sent {
+		if t.ID == q.id && !t.Accepted.IsZero() && (first.IsZero() || t.Accepted.Before(first)) {
+			first = t.Accepted
+		}
+	}
+	return first.IsZero() || s.now().Sub(first) >= pauseReplaceAfter && s.unpaused(ctx)
+}
+
+// unpaused reports that a source that answers shows the vault not paused at its
+// latest block. Only every answer saying paused says it is.
+func (s *submitter) unpaused(ctx context.Context) bool {
+	const method = "paused"
+	data, err := vaultABI.Pack(method)
+	if err != nil {
+		return false
+	}
+	answers := make(chan bool, len(s.sources))
+	for _, src := range s.sources {
+		go func() {
+			out, err := within(ctx, s.timeout, func(ctx context.Context) ([]byte, error) {
+				return src.CallContract(ctx, ethereum.CallMsg{To: &s.vault, Data: data}, nil)
+			})
+			values, undecoded := unpack(vaultABI.Methods[method].Outputs, out)
+			paused := true
+			if err == nil && undecoded == nil && len(values) == 1 {
+				if v, ok := values[0].(bool); ok {
+					paused = v
+				}
+			}
+			answers <- !paused
+		}()
+	}
+	is := false
+	for range s.sources {
+		is = <-answers || is
+	}
+	return is
+}
+
+// noteFull keeps, with the record of its nonce, that a source may hold the
+// full-limit pause tx, or accepted it. The caller holds mu.
+func (s *submitter) noteFull(q request, tx *types.Transaction, accepted bool) {
+	sent, err := s.log.Load()
+	if err != nil {
+		return
+	}
+	r := records(sent).at(tx.Nonce())
+	if r == nil {
+		return
+	}
+	changed := false
+	if r.FullPrice == nil || tx.GasPrice().Cmp(r.FullPrice) < 0 {
+		r.FullPrice, changed = tx.GasPrice(), true
+	}
+	if accepted && r.ID == q.id && r.Accepted.IsZero() {
+		r.Accepted, changed = s.now(), true
+	}
+	if changed {
+		_ = s.log.Save(*r) // a failure only offers the small limit sooner
+	}
+}
+
+// ceiling is the highest price of a pause signed at nonce. A small one never
+// pays more than the full one that is out there, so that no node replaces that
+// one with it.
+func (s *submitter) ceiling(q request, nonce uint64) *big.Int {
+	if !q.fallback {
+		return maxPauseGasPrice
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sent, err := s.log.Load()
+	if err != nil {
+		return maxPauseGasPrice
+	}
+	if r := records(sent).at(nonce); r != nil && r.FullPrice != nil {
+		return atMost(r.FullPrice, maxPauseGasPrice)
+	}
+	return maxPauseGasPrice
 }
 
 // pending is the error of a pause no source accepted: a *SendUnknownError with
@@ -329,7 +415,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 	if ok && last.tx.Nonce() == nonce {
 		paid := last.tx.GasPrice()
 		switch {
-		case last.id == q.id && (last.tx.Gas() >= q.gas || q.small) && (want == nil || raisedPrice(paid).Cmp(maxPauseGasPrice) > 0 ||
+		case last.id == q.id && (last.tx.Gas() >= q.gas || q.small) && !(q.fallback && last.tx.Gas() > q.gas) && (want == nil || raisedPrice(paid).Cmp(maxPauseGasPrice) > 0 ||
 			want.Cmp(paid) <= 0 && s.now().Sub(last.at) < pauseReplaceAfter):
 			reoffer = last.tx
 		case want != nil: // stuck, too small, or another pause
@@ -355,7 +441,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 		var before *SentTx
 		if fresh {
 			var err error
-			if tx, before, err = s.signPause(q, nonce, price); err != nil {
+			if tx, before, err = s.signPause(q, nonce, atMost(price, s.ceiling(q, nonce))); err != nil {
 				out.Err = err
 				return
 			}
@@ -376,6 +462,9 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 		if may {
 			// it was recorded before it went: a failure here loses nothing
 			_ = s.took(q, i, tx)
+			if tx.Gas() == maxPauseGas {
+				s.noteFull(q, tx, err == nil)
+			}
 		}
 		if fresh {
 			s.landed(tx, before)
@@ -399,8 +488,8 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			}
 			nonce = n
 		// no need to outbid what may be our own
-		case errors.Is(err, ErrUnderpriced) && fresh && price.Cmp(maxPauseGasPrice) < 0:
-			price = atMost(new(big.Int).Lsh(price, 1), maxPauseGasPrice)
+		case errors.Is(err, ErrUnderpriced) && fresh && price.Cmp(s.ceiling(q, nonce)) < 0:
+			price = atMost(new(big.Int).Lsh(price, 1), s.ceiling(q, nonce))
 		default:
 			return
 		}
@@ -426,6 +515,11 @@ func (s *submitter) signPause(q request, nonce uint64, price *big.Int) (*types.T
 	before, err := s.record(q, tx)
 	if err != nil {
 		return nil, nil, err
+	}
+	// bytes recorded with an acceptance, perhaps of a process before this one: a source may hold them, whatever it
+	// answers now
+	if before != nil && !before.Accepted.IsZero() && slices.Contains(before.Hashes, tx.Hash()) {
+		s.taken[tx.Hash()] = true
 	}
 	s.flying[tx.Hash()]++
 	return tx, before, nil

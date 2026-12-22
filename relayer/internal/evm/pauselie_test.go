@@ -2,6 +2,7 @@ package evm
 
 import (
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
 )
@@ -13,9 +14,15 @@ func TestPauseOneLyingSourceGetsOnlyFullBytes(t *testing.T) {
 	note := func(tx *types.Transaction) { signed = append(signed, tx.Gas()) }
 	e.a.sendFn = func(tx *types.Transaction) error { return ErrInsufficientFunds }
 	s := e.restarted(t, NewMemorySentLog()) // never read the state: it is unknown
-	lanes, _, err := s.SubmitPause(ctx, pauseUpdate)
-	if err != nil || lanes[1].Err != nil {
-		t.Fatal(err, lanes)
+	unpaused(e.a, e.b)
+	later := clock(s)
+	var lanes []PauseLane
+	for range 5 { // within the wait, however often
+		lanes = pauseOnce(t, s)
+		if lanes[1].Err != nil {
+			t.Fatal(lanes)
+		}
+		later(5 * time.Second)
 	}
 	for _, tx := range append(e.a.sent, e.b.sent...) {
 		note(tx)

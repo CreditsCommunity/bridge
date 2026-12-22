@@ -22,6 +22,10 @@ type SentTx struct {
 	// mined, oldest first, whatever they carry.
 	Hashes []common.Hash
 	At     time.Time // when Tx was signed
+	// Of a pause: when a source first accepted its full gas limit, and the lowest price of a full-limit transaction a
+	// source may hold at the nonce. See SubmitPause.
+	Accepted  time.Time
+	FullPrice *big.Int `json:",omitempty"`
 }
 
 // MaxCost is what the transaction can cost at most, in wei: of the

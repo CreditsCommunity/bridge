@@ -866,8 +866,10 @@ every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
 pause at a time, only when the vault allows this relayer one (member; not paused, or not yet a pauser of the episode;
 cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
 the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
-for the balance. The small gas limit is offered only when the vault's pause state is unknown and no source accepted the
-full-limit transaction of that call.
+for the balance. The small gas limit is offered only when the vault's pause state is unknown, to
+the sources that refuse the full limit for its cost: at once while no source ever accepted the full one, else 30 s after
+the first acceptance (kept in the sent log), if a source shows the vault not paused, and never at a higher price than
+the full one.
 ## Attestations
 
 `internal/attest` holds the rules; `loops.ReportsStep`, `ConditionsStep` and `VotersStep` run them (spec 5.9, 8.5).

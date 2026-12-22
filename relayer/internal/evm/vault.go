@@ -104,6 +104,10 @@ type VaultReader interface {
 	LastPauseByNodeWallet(ctx context.Context, nodeWallet [32]byte, block uint64) (uint64, error)
 	// Thresholds are threshold() and unpauseThreshold().
 	Thresholds(ctx context.Context, block uint64) (t, u int, err error)
+	// PauseBannedUntil is pauseBannedUntilNodeWallet, 0 if never banned.
+	PauseBannedUntil(ctx context.Context, node [32]byte, block uint64) (uint64, error)
+	// EpisodePausers are the node wallets that paused in the episode under way.
+	EpisodePausers(ctx context.Context, block uint64) ([][32]byte, error)
 	Paused(ctx context.Context, block uint64) (paused, full bool, err error)
 	MigrationTime(ctx context.Context, block uint64) (uint64, error)
 }
@@ -567,4 +571,12 @@ func (r *vaultReader) claimLog(ctx context.Context, l types.Log, block uint64, o
 	}
 	*out = append(*out, e)
 	return nil
+}
+
+func (r *vaultReader) PauseBannedUntil(ctx context.Context, nodeWallet [32]byte, block uint64) (uint64, error) {
+	return call[uint64](ctx, r, block, "pauseBannedUntilNodeWallet", nodeWallet)
+}
+
+func (r *vaultReader) EpisodePausers(ctx context.Context, block uint64) ([][32]byte, error) {
+	return call[[][32]byte](ctx, r, block, "episodePauserNodeWallets")
 }

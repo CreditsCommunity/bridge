@@ -209,7 +209,17 @@ func NewSubmitterWithLog(rpc []Source, chainID uint64, vault common.Address, key
 			return nil, fmt.Errorf("evm: source %d cannot send transactions", i+1)
 		}
 	}
-	return &submitter{lanes: map[int]laneTx{}, taken: map[common.Hash]bool{},
+	var kept pauseState
+	if p, ok := log.(PauseStateStore); ok {
+		block, at, found, err := p.LoadPauseState()
+		if err != nil {
+			return nil, fmt.Errorf("evm: pause state: %w", err)
+		}
+		if found {
+			kept = pauseState{block: block, whitelistAt: at}
+		}
+	}
+	return &submitter{vaultState: kept, lanes: map[int]laneTx{}, taken: map[common.Hash]bool{},
 		flying: map[common.Hash]int{}, displaced: map[uint64]SentTx{}, turn: make(chan struct{}, 1), timeout: submitTimeout, retryDelay: nonceRetryDelay, log: log, now: time.Now, sources: sources, multi: m, reader: &vaultReader{m: m, vault: vault},
 		chainID: new(big.Int).SetUint64(chainID), vault: vault, key: key}, nil
 }
@@ -581,9 +591,11 @@ type request struct {
 	kind string
 	id   [32]byte
 	data []byte
-	gas  uint64   // the gas limit, not of a pause
-	low  *big.Int // the lowest and highest price the sources give, likewise
-	high *big.Int
+	// small: a pause whose full limit may fall back to the small one
+	small bool
+	gas   uint64   // the gas limit
+	low   *big.Int // the lowest and highest price the sources give, likewise
+	high  *big.Int
 }
 
 // Submit simulates the call, signs it and offers it to the sources. It was sent

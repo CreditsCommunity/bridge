@@ -797,3 +797,31 @@ all and only while the period is the previous hour; then it is given up with a w
 
 Claims of kind 1 (`loops.MigrationClaimsStep`) carry every signature found. With a whitelist on the vault they wait up
 to 10 minutes after they are due for a whitelist majority, then go out with the threshold.
+
+## Gov decisions, vault updates and the submitter
+
+`loops.DecisionStep`, `loops.UpdatesStep` and `loops.SubmitterStep` (and `loops.PauseStep` for the watchdog) are run
+every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
+
+- **Decisions.** `getDecision` is read from `CurProposalScan` to Gov's `nextId` (a bounded number a step); `getProposal`
+  (paid) is read once per executed proposal. A proposal whose votes are short for Gov's copy of now, or which Gov no
+  longer shows, is left unsigned and read again. The per-kind checks of the Certificate duties table follow. A decision
+  signed at 14 days or later raises `decision-expired` with the `relayer ctl propose` command. `bondRelease` refused by
+  Bonds is sent again hourly.
+- **Uphold.** For every appealed slash (Bonds' `getSlash`) whose false-claim record is in Custody or in the archive,
+  the relayer proposes (if nobody did), votes and executes the `uphold`.
+- **Vault actions.** `getApproved` in per-kind `seq` order, one vault nonce at a time. Every signature is an update file
+  (`updates/<kind>-<nonce>.json`), also the one of a signer set; `loops.SignAndPublish` is what the CLI uses.
+- **Submitter.** Sends what reached its signatures after a random 0-120 s, from the next nonce of the vault. Below
+  `min_submitter_pol` it raises `pol-low`; below an estimated cost it waits. It refreshes the pause state every cycle
+  and sends `pokePending` as soon as a pending change matures.
+- **Restarts.** Give `evm.NewSubmitterWithLog` the log `loops.NewSentLog(store)`: it keeps the sent transactions and the
+  last agreed pause state.
+
+### Pause interface (for the watchdog)
+
+`loops.PauseStep(ctx, env, wanted)`: call it every cycle, `wanted` true while a reason to pause stands. It signs one
+pause at a time, only when the vault allows this relayer one (member; not paused, or not yet a pauser of the episode;
+cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
+the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
+for the balance.

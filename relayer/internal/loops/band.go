@@ -1,6 +1,7 @@
 package loops
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -190,6 +191,12 @@ func BandStep(ctx context.Context, e *Env) error {
 	}
 	params, ok := history.at(int64(day) * dayMillis)
 	if !ok {
+		if history, err = e.rebuildBand(ctx, history); err != nil {
+			return err
+		}
+		params, ok = history.at(int64(day) * dayMillis)
+	}
+	if !ok {
 		e.alarm(AlarmBandParams, "day", day)
 		return nil
 	}
@@ -203,6 +210,16 @@ func BandStep(ctx context.Context, e *Env) error {
 	}
 	// Mint keeps the time at which Gov executed the block
 	blocked := mint.Blocked && mint.BlockedAtMs <= int64(day)*dayMillis
+	if !blocked {
+		// Gov's block counts from its execution, whether or not Mint has it yet
+		approved, err := e.Ten.Gov.Approved(ctx)
+		if err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+		blocked = slices.ContainsFunc(approved, func(a contracts.VaultAction) bool {
+			return a.Kind == "block" && a.ExecutedAtMs <= int64(day)*dayMillis
+		})
+	}
 	f, ok := BandDayOf(in.Held, in.Sums, params, blocked, day)
 	if !ok {
 		e.alarm(AlarmBandRatchet, "critical", true, "day", day, "held", in.Held.Ref, "heldDay", in.Held.Day)
@@ -286,4 +303,105 @@ func (e *Env) bandInputsOf(ctx context.Context, day uint64) (in bandInputs, err 
 		return in, fmt.Errorf("loops: band of day %d: %w", day, err)
 	}
 	return in, nil
+}
+
+// ---- rebuilding from Gov ---------------------------------------------------------------------
+
+const (
+	bandGovReport = "band/gov"
+	// bandReads bounds the paid getProposal reads of one step.
+	bandReads = 8
+)
+
+// bandKeys are the band parameters in the order of bandHistory.
+var bandKeys = []string{"bandDown", "bandUp", "bandMinTrade", "bandIdleDays"}
+
+// bandInitial are the values before any decision (executedAt 0).
+var bandInitial = [4]int64{50_000, 200_000, 100_000_000, 3}
+
+// govRecord is an executed band parameter or price decision as Gov's history shows it.
+type govRecord struct {
+	Key          string
+	Value        int64
+	ExecutedAtMs int64
+}
+
+type bandGov struct {
+	// Next is the first proposal not read.
+	Next    uint64
+	Records []govRecord
+}
+
+// rebuildBand adds to h the executed band decisions of Gov's history, each with its execution time, read a few per
+// step and kept: after an outage a value that counted 7 days before was never observed. The initial values are the
+// base only while Gov has evicted no record. The result is used only if it ends at the values Gov shows now.
+func (e *Env) rebuildBand(ctx context.Context, h *bandHistory) (*bandHistory, error) {
+	raw, err := e.Ten.Gov.StateRaw(ctx)
+	if err != nil {
+		return h, fmt.Errorf("loops: %w", err)
+	}
+	state, err := contracts.ParseGovState(raw)
+	if err != nil {
+		return h, fmt.Errorf("loops: %w", err)
+	}
+	g := &bandGov{}
+	if err := e.loadReport(bandGovReport, g); err != nil {
+		return h, err
+	}
+	for n := 0; g.Next < state.NextID && n < bandReads; n++ {
+		p, ok, err := e.Ten.Gov.Proposal(ctx, g.Next)
+		if err != nil {
+			e.log().Warn("band: getProposal", "proposalId", g.Next, "error", err)
+			break
+		}
+		if ok && (p.Status == "open" || p.Status == "passed") {
+			break // read again: it may still execute
+		}
+		if ok && p.Status == "executed" {
+			if v, is := bandRecordValue(p.Kind, p.Key, p.Value); is {
+				key := p.Key
+				if p.Kind == "price" {
+					key = "price"
+				}
+				g.Records = append(g.Records, govRecord{key, v, p.ExecutedAtMs})
+			}
+		}
+		g.Next++
+	}
+	if err := e.saveReport(bandGovReport, g); err != nil {
+		return h, err
+	}
+	evicted := uint64(state.Records) < state.NextID
+	out := &bandHistory{}
+	for i, key := range bandKeys {
+		var list []contracts.BandParam
+		if !evicted {
+			list = append(list, contracts.BandParam{Value: bandInitial[i]})
+		}
+		for _, r := range g.Records {
+			if r.Key == key {
+				list = append(list, contracts.BandParam{Value: r.Value, ExecutedAtMs: r.ExecutedAtMs})
+			}
+		}
+		slices.SortStableFunc(list, func(a, b contracts.BandParam) int { return cmp.Compare(a.ExecutedAtMs, b.ExecutedAtMs) })
+		now := h[i]
+		if len(list) == 0 || len(now) == 0 || list[len(list)-1] != now[len(now)-1] {
+			return h, nil
+		}
+		out[i] = list
+	}
+	return out, nil
+}
+
+// bandRecordValue is the value of an executed param of the band, or of a price, in getBandParams' units.
+func bandRecordValue(kind, key, value string) (int64, bool) {
+	switch {
+	case kind == "param" && key == "bandIdleDays":
+		v, err := strconv.ParseInt(value, 10, 32)
+		return v, err == nil && v > 0
+	case kind == "param" && slices.Contains(bandKeys, key), kind == "price":
+		v, err := units.ParseCsUSDC(value)
+		return int64(v), err == nil && v >= 0
+	}
+	return 0, false
 }

@@ -52,3 +52,48 @@ func ParseRegistryState(s string) (string, error) {
 	}
 	return name, nil
 }
+
+// GovState is what the loops read of Gov's getState.
+type GovState struct {
+	Blocked bool
+	// Records is the number of proposals Gov holds; below NextID once it evicted one.
+	Records uint64
+	// NextID is the id the next proposal takes.
+	NextID uint64
+}
+
+// ParseGovState reads Gov's StateRaw.
+func ParseGovState(s string) (GovState, error) {
+	var v struct {
+		State     int     `json:"state"`
+		CopyNonce int64   `json:"copyNonce"`
+		N         int     `json:"n"`
+		T         int     `json:"t"`
+		Blocked   bool    `json:"blocked"`
+		Records   uint64  `json:"records"`
+		NextID    *uint64 `json:"nextId"`
+	}
+	if err := strictJSON(s, &v); err != nil {
+		return GovState{}, err
+	}
+	if v.NextID == nil {
+		return GovState{}, badAnswer("getState without nextId")
+	}
+	return GovState{Blocked: v.Blocked, Records: v.Records, NextID: *v.NextID}, nil
+}
+
+// TokenState is what the loops read of Token's getState: state|blocked|blockedAt|copyNonce|holders|t0|migrationAt.
+type TokenState struct{ Blocked bool }
+
+// ParseTokenState reads Token's StateRaw.
+func ParseTokenState(s string) (TokenState, error) {
+	return parseOne(s, 7, func(r *record, v *TokenState) {
+		r.small(3)
+		v.Blocked = r.bit()
+		r.u64()
+		r.i64()
+		r.u64()
+		r.i64()
+		r.i64()
+	})
+}

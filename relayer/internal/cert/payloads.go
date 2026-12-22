@@ -318,3 +318,12 @@ func checkDecision(f Fact) error {
 	}
 	return nil
 }
+
+// SignerSetMessage is the vault's message of a SignerSet certificate.
+func (f Fact) SignerSetMessage() (eip712.SignerSet, error) {
+	members, err := parseMembers(f.Payload)
+	if err != nil || f.Type != SignerSet || len(f.Fields) != 2 {
+		return eip712.SignerSet{}, bad("SignerSet: not a signer set")
+	}
+	return vaultSet(members, f.u64(0), f.Fields[1] == "1"), nil
+}

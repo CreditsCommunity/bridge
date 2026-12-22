@@ -170,3 +170,13 @@ archive. It is what keeps the relayer from signing two different facts for one k
   an error: a relayer that forgot what it signed can sign a second fact for one key and lose its bond.
 - One process at a time (`ErrLocked`). A store recorded for another chain, vault, Registry or node wallet is
   refused.
+
+## Polygon sources
+
+`internal/evm` reads Polygon through at least 2 RPC providers (`polygon.rpc`); what it returns is what gets minted.
+Only blocks up to the lowest `finalized` one are read, never `latest`, and every source must agree on block hashes,
+logs and call results. `ErrDisagree` (also matched by `ErrBadData`, an answer that cannot be true) is the alarm;
+`ErrUnavailable` means a source did not answer and nothing was concluded. Log index numbers only order the logs and
+are not compared. Errors name the provider's host, never the URL (it may carry an API key) or the provider's message;
+redirects are not followed, so configure the final URL. Each provider must report block headers whose hash matches
+their fields.

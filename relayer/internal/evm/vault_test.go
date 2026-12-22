@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
@@ -53,6 +54,7 @@ type vaultSource struct {
 	final      *uint64                        // at the finalized block; latest when nil
 	lag        int                            // pending nonce one short, so many times
 	sendFn     func(*types.Transaction) error // overrides sendErr
+	mu         sync.Mutex                     // the submitter calls in parallel
 	price      *big.Int
 	balance    *big.Int
 	estErr     error
@@ -137,6 +139,8 @@ func (v *vaultSource) BalanceAt(c context.Context, _ common.Address, block *big.
 }
 
 func (v *vaultSource) PendingNonceAt(c context.Context, _ common.Address) (uint64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	if v.lag > 0 {
 		v.lag--
 		return v.nonce - 1, v.gate(c, "nonce")
@@ -159,6 +163,8 @@ func (v *vaultSource) EstimateGas(c context.Context, msg ethereum.CallMsg) (uint
 	if err := v.gate(c, "estimate"); err != nil {
 		return 0, err
 	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	v.estimates = append(v.estimates, msg)
 	return v.gas, v.estErr
 }
@@ -167,7 +173,9 @@ func (v *vaultSource) SendTransaction(c context.Context, tx *types.Transaction) 
 	if err := v.gate(c, "send"); err != nil {
 		return err
 	}
+	v.mu.Lock()
 	v.sent = append(v.sent, tx)
+	v.mu.Unlock()
 	if v.sendFn != nil {
 		return v.sendFn(tx)
 	}

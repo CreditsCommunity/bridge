@@ -271,23 +271,30 @@ Cost of one transaction:
 
 | Kind | Gas at most | Price at most | POL at most |
 |---|---|---|---|
-| `pause` | 3,500,000, always (a pause is about 270,000; 2.8M when it also applies a pending 64-entry whitelist) | 2,000 gwei | 7 |
+| `pause` | the highest estimate with headroom, at least 400,000 and at most 3,500,000 (a pause is about 270,000; 2.8M when it also applies a pending 64-entry whitelist) | 2,000 gwei | 7 |
 | every other | 16,000,000 (`updateSigners` with 64 new signers executes about 12.5M) | 500 gwei (the vault's initial `maxRefundGasPrice`) | 8 |
 
 While the lowest price given is above the cap of a kind, nothing new of that kind is signed. The price is that one
 plus a fifth, never below 30 gwei. A pause above the gas pool's `maxRefundGasPrice` is refunded only in part.
 
-**Keep POL on the submitter.** The account must hold 3,500,000 times the price for a source to take a pause, though only
-the gas used is paid: 0.18 POL at 50 gwei, 0.5 (the default of `min_submitter_pol`) at about 140 gwei, 7 at 2,000 gwei.
-Keep 7 POL if a pause must pass whatever the price.
+**Keep POL on the submitter.** A node takes a transaction only if the account holds its gas limit times its price, though
+only the gas used is paid. An ordinary pause (limit 400,000) needs 0.02 POL at 50 gwei and **0.8 POL at 2,000 gwei**;
+3.2 POL cover it at the four candidate nonces at once. Spare candidates are signed at 400,000, and while a source says the
+account cannot cover a pause's limit it is offered at 400,000 too.
+
+One pause needs more: when a matured whitelist or cap change is still to be applied (nobody has called the vault since),
+the pause applies it, up to 2.8M gas, so 6.8 POL at 2,000 gwei. With less on the account the 400,000 copy runs out of gas
+on chain (it costs 400,000 times the price) and the vault stays unpaused until the account is funded, the price falls, or
+anyone calls `pokePending()`.
 
 **Nonces.** Every kind but `pause` is sent only while all sources give the same mined and the same pending nonce (asked
 3 times, 2 s apart); else nothing is sent, the next cycle tries again, and another relayer can submit the update
 meanwhile. `NonceAlarm()` then says what each source gave, by its position in `polygon.rpc`. A source that stays the
 odd one out, call after call, is wrong: **replace it**; until then only pauses leave this relayer.
 
-A `pause` is signed at each mined nonce any source gives, plus the finalized one and those of earlier pauses (4 in all),
-and replaces what is recorded there; it doubles its price while a source answers "underpriced". The vault applies it
+A `pause` waits for no other update (one that is not a pause and not signed yet gives up, `ErrPauseFirst`). It is signed at each mined nonce any source gives, plus the finalized one and those of earlier pauses (4 in all),
+replaces what is recorded there and is offered at each nonce on its own; it doubles its price while a source answers
+"underpriced", unless one answers "nonce too low". The vault applies it
 once: it has one pause nonce and a deadline of at most an hour, so a spare copy at a higher nonce, if ever mined, reverts
 and costs about 57,000 gas (37,000 past its deadline). A nonce with a recorded pause is used by no other kind.
 

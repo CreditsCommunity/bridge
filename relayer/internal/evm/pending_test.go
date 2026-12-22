@@ -47,15 +47,17 @@ func (e pendingEnv) submit(t *testing.T, u SignedUpdate) *types.Transaction {
 	t.Helper()
 	before := len(e.a.sent)
 	hash, err := e.s.Submit(ctx, u)
-	// the last one: a transaction of a lower nonce may be offered again first
-	if err != nil || len(e.a.sent) == before {
-		t.Fatal(err, len(e.a.sent)-before)
+	if err != nil {
+		t.Fatal(err)
 	}
-	tx := e.a.sent[len(e.a.sent)-1]
-	if tx.Hash() != hash {
-		t.Fatal("hash", hash, tx.Hash())
+	// among others maybe: transactions of other nonces go out with it
+	for _, tx := range e.a.sent[before:] {
+		if tx.Hash() == hash {
+			return tx
+		}
 	}
-	return tx
+	t.Fatal("not sent", hash, len(e.a.sent)-before)
+	return nil
 }
 
 // raised checks that new would replace old: same nonce, price at least 10 % up.
@@ -85,7 +87,7 @@ func TestPauseHasItsOwnPriceCap(t *testing.T) {
 	e.nothingSent(t)
 	e = newPendingEnv(t)
 	e.price(maxPauseGasPrice)
-	if tx := e.submit(t, pauseUpdate); tx.Gas() != maxPauseGas || tx.GasPrice().Cmp(maxPauseGasPrice) != 0 {
+	if tx := e.submit(t, pauseUpdate); tx.Gas() != minPauseGas || tx.GasPrice().Cmp(maxPauseGasPrice) != 0 {
 		t.Fatal(tx.Gas(), tx.GasPrice())
 	}
 }
@@ -347,5 +349,16 @@ func TestRPCMinedNonceAndUnderpriced(t *testing.T) {
 	clean(t, err)
 	if !errors.Is(err, ErrUnderpriced) || !errors.Is(err, ErrRejected) {
 		t.Fatal(err)
+	}
+	for message, want := range map[string]error{
+		"insufficient funds for gas * price + value echo": ErrInsufficientFunds,
+		"nonce too low: echo":                             ErrNonceTooLow,
+	} {
+		s = providerStub(t, map[string]string{"eth_sendRawTransaction": rpcError(-32000, message, "")})
+		err = s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))
+		clean(t, err)
+		if !errors.Is(err, want) || !errors.Is(err, ErrRejected) {
+			t.Fatal(message, err)
+		}
 	}
 }

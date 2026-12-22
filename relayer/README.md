@@ -326,6 +326,40 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   of Mint's history (recipient, amount, `maxCsPrice`, transaction) and in the archived `mints` and `orders` records;
   comparing those is the watchdog's (`mint-hash`).
 
+## Burn relays
+
+`BurnStep` signs the `Burn` of Token's requests from Custody's next withdrawal on, in order, paused or not and
+whatever the watchdog says; the pipeline relays them to Custody strictly in order. It signs from the archive's final
+records (the cycle runs `Archive.Step` before it), so the depth counts from the head at which the archive first saw a
+request, never from before the block that made it, and a request that left Token is still certified. A final record
+that Token now shows otherwise is `burn-record-differs` and nothing after it is signed. A withheld `Burn` leaves the
+cursor where it is.
+
+## Withdrawals
+
+`WithdrawalStep` signs the vault `Claim` of Custody's records by id and publishes `claims/<id>.json` with
+`withdrawals/<id>.json`. It signs only a record that equals Token's burn request (read from Token, else the final
+archived one) and whose hash is that of the claim, after writing it to the store. A mismatch stops at its id with a
+critical alarm (`burn-record-differs`, `stored-hash`, `cert-conflict`); no id is skipped. Nothing is signed while the
+node is not in sync or saw an uncertain block lately, the watchdog fails, Token is in full pause or Mint in mismatch;
+during a single pause only kind 0 below 1,000 USDC, the rest after it.
+
+- Depth counts from the node's head at which the relayer first saw the record (kept in the store, set again for a
+  changed record or one dated before an uncertain block), not from a search of Custody's history: it is never earlier
+  than the block of the creating relay, and it also holds for a relay made through another contract.
+- A record Custody has compacted (it keeps 256 to 511) is rebuilt from Token's requests, or the archive, and signed
+  only if the 256 claims of its bucket give Custody's bucket root. A bucket already folded is `withdrawal-gone`.
+- `MigrationClaimsStep` sends the signed kind 1 claims from `migrationTime()` (the finalized Polygon header's time),
+  after a random 0 to 120 s, with `threshold()` signatures of current vault signers over exactly the claim this
+  relayer signed; only the signatures of peers' files are used. The gas is not refunded: one attempt per claim, and
+  another only after an error that is not `ErrSendUnknown` (nothing is then on its way). It waits while the watchdog
+  fails, Token is in full pause or Mint in mismatch.
+- Peers are asked all at once (`publish.Ask`), until there are enough signatures, 5 s each and 15 s for a whole
+  step; one that did not answer is not asked again in that step. A step works on at most 16 claims, oldest first
+  from where the last one stopped, so that claims that never complete hold up no other. `BurnStep` and
+  `WithdrawalStep` take on no further record after 30 s; a record that left Token may first be replayed, which the
+  executor bounds at an hour, plus 15 s for the peers' copies.
+
 ## Vault reader and submitter
 
 `evm.VaultReader` reads `UsdcVault` through every source at a finalized block number, as above. `ClaimEvents` rebuilds

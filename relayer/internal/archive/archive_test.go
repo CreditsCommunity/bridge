@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -608,5 +609,42 @@ func TestGetWithoutTheContractIsAnError(t *testing.T) {
 	r := newRig(t, cert.TargetToken)
 	if _, err := r.a.Get(context.Background(), Debits, 0); err == nil {
 		t.Fatal("no error")
+	}
+}
+
+// hangingPeers never answers for the bases of hang.
+type hangingPeers struct {
+	*fakePeers
+	hang func(base string) bool
+}
+
+func (p hangingPeers) Archive(ctx context.Context, base, source string, id uint64) (publish.ArchiveFile, error) {
+	if p.hang(base) {
+		<-ctx.Done()
+		return publish.ArchiveFile{}, ctx.Err()
+	}
+	return p.fakePeers.Archive(ctx, base, source, id)
+}
+
+// 40 of 63 peers hang: a record taken from the history waits for them once, not once each, and the copy of a peer
+// that answers is still compared.
+func TestHangingPeersDoNotStallGet(t *testing.T) {
+	r := newRig(t, cert.TargetToken)
+	burns(r.w, 520)
+	r.w.deepen(10)
+	for i := range 63 {
+		r.urls = append(r.urls, "https://peer"+strconv.Itoa(i)+".example")
+	}
+	r.peers.serve(t, r.urls[62], Burns, 3, contracts.BurnRecord{ID: 3, Amount: 1})
+	r.a.peers = hangingPeers{r.peers, func(base string) bool { return slices.Index(r.urls, base) < 40 }}
+	r.step()
+	r.wipe()
+	r.a.peers = hangingPeers{r.peers, func(base string) bool { return slices.Index(r.urls, base) < 40 }}
+	r.a.depth = depth{r.w}
+	r.alarms = nil
+	start := time.Now()
+	r.get(Burns, 3)
+	if took := time.Since(start); took > 9*time.Second || !slices.Contains(r.alarms, AlarmPeerRecord) {
+		t.Fatalf("took %v, alarms %v", took, r.alarms)
 	}
 }

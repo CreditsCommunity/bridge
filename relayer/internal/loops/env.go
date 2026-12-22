@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/mr-tron/base58"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
@@ -57,6 +58,15 @@ type StoreAPI interface {
 	Intent(key string, hash [32]byte, atMs int64) (bool, error)
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
+	RecordWithdrawal(w store.Signed) error
+	SignedWithdrawal(id uint64) (store.Signed, bool, error)
+	SetClaimed(id uint64) error
+	Unpaid() ([]uint64, error)
+}
+
+// Records is the archive of the source records; *archive.Archive is one. It gives final records only.
+type Records interface {
+	Get(ctx context.Context, src archive.Source, id uint64) (archive.Record, error)
 }
 
 var _ StoreAPI = (*store.Store)(nil)
@@ -105,6 +115,10 @@ type Env struct {
 	Version   string
 	Cfg       config.Config
 	Log       *slog.Logger
+	// Records is filled by the archive's Step, which the cycle runs before the loops that read it.
+	Records Records
+	// MemberURLs maps a member's signer to its signatureUrl.
+	MemberURLs func() map[common.Address]string
 
 	// Refreshed each cycle; all zero after a failed Refresh.
 	View      CycleView

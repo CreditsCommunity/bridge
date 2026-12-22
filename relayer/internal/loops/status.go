@@ -115,6 +115,8 @@ type factBook struct {
 	Marks      map[string]MarkSpan `json:",omitempty"`
 	MarksSince int64               `json:",omitempty"`
 	MarksAt    int64               `json:",omitempty"`
+	// MarksTop is one past the highest id read by the pass at MarksAt.
+	MarksTop uint64 `json:",omitempty"`
 
 	name  string
 	fresh []string // added by this step, still without a head
@@ -490,6 +492,8 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 	set := e.View.Copies[cert.TargetMint]
 	complete = len(set.Members) > 0
 	first := below - min(below, mintIds)
+	// a mark not seen by the last complete pass, on a record it read, was made after it
+	unbroken := b.MarksAt != 0 && now-b.MarksAt <= markLagMs
 	for id := first; id < below+mintIds; id++ {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -514,7 +518,11 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 		for _, node := range MarkedWallets(r, set.Members) {
 			k := strconv.FormatUint(id, 10) + ":" + base58.Encode(node[:])
 			if _, ok := b.Marks[k]; !ok {
-				b.Marks[k] = MarkSpan{FromMs: r.TimeMs, ToMs: now}
+				from := r.TimeMs
+				if unbroken && id < b.MarksTop {
+					from = max(from, b.MarksAt)
+				}
+				b.Marks[k] = MarkSpan{FromMs: from, ToMs: now}
 			}
 		}
 	}
@@ -527,10 +535,10 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 		}
 	}
 	if complete {
-		if b.MarksAt == 0 || now-b.MarksAt > markLagMs {
+		if !unbroken {
 			b.MarksSince = now
 		}
-		b.MarksAt = now
+		b.MarksAt, b.MarksTop = now, below+mintIds
 	}
 	return complete, nil
 }
@@ -568,7 +576,8 @@ func pauserOf(b *factBook, node [32]byte, atMs int64) (since int64, ok bool) {
 	return since, ok
 }
 
-// pauseVerdict judges Token's flag v of node. Off needs the flag seen on and its episode: the flag stands 30 days.
+// pauseVerdict judges Token's flag v of node. Off needs the flag seen on and its episode: the flag stands until 30 days
+// after the pause ended, which no getter dates, so not before 30 days after it began.
 func pauseVerdict(b *factBook, node [32]byte, v contracts.Flag) (verdict, string) {
 	if v.On {
 		if _, ok := pauserOf(b, node, v.AtMs); !ok {
@@ -581,16 +590,10 @@ func pauseVerdict(b *factBook, node [32]byte, v contracts.Flag) (verdict, string
 		return notAtHand, "the flag as it was on"
 	}
 	since, ok := pauserOf(b, node, on.AtMs)
-	switch {
-	case !ok:
+	if !ok {
 		return notAtHand, "the pause episode"
-	case v.AtMs >= on.AtMs+unfoundedMs:
-		return agrees, ""
-	case v.AtMs < since+unfoundedMs:
-		return contradicts, ""
 	}
-	// the episode ended somewhere between its start and the raising of the flag
-	return notAtHand, "the end of the pause episode"
+	return verdictOf(v.AtMs >= since+unfoundedMs), ""
 }
 
 func (e *Env) flag(ctx context.Context, b *factBook, complete bool, w *knownWallets, node [32]byte,
@@ -670,13 +673,32 @@ func (e *Env) conditionsVerdict(ctx context.Context, b *factBook, w *knownWallet
 	return verdictOf(ConditionsFlag(c) == v.On), "", subject
 }
 
-// participationVerdict judges Rewards' flag by the Participation facts of the two epochs closed before it was set.
+// participationVerdict judges Rewards' flag. On: under 50 % by the Participation facts of the two epochs closed before
+// it was set. Off: Rewards also lifts the flag of a relayer under 50 % (it keeps max(3, T) Active, joins only the epoch
+// just before, and clears a slot that is gone), none of which can be read for the moment of the close: the source record
+// is enough, and a wallet under 50 % is logged.
 func (e *Env) participationVerdict(ctx context.Context, node [32]byte, v contracts.Flag) (verdict, string) {
-	g := e.View.Genesis
-	if g == nil || g.T0 > math.MaxInt64 || v.AtMs < int64(g.T0) {
-		return notAtHand, "the genesis time"
+	low, lacks := e.underHalf(ctx, node, v.AtMs)
+	switch {
+	case !v.On:
+		if lacks == "" && low {
+			e.log().Info("Rewards lifted the flag of a wallet under 50 %", "nodeWallet", base58.Encode(node[:]),
+				"seq", v.Seq)
+		}
+		return agrees, ""
+	case lacks != "":
+		return notAtHand, lacks
 	}
-	current := period.Epoch(v.AtMs, int64(g.T0))
+	return verdictOf(low), ""
+}
+
+// underHalf reports whether node did under 50 % over the two epochs closed before atMs; lacks names a missing input.
+func (e *Env) underHalf(ctx context.Context, node [32]byte, atMs int64) (low bool, lacks string) {
+	g := e.View.Genesis
+	if g == nil || g.T0 > math.MaxInt64 || atMs < int64(g.T0) {
+		return false, "the genesis time"
+	}
+	current := period.Epoch(atMs, int64(g.T0))
 	var last2 [2][]cert.PartEntry
 	for i := range last2 {
 		if current < uint64(i)+1 {
@@ -684,16 +706,16 @@ func (e *Env) participationVerdict(ctx context.Context, node [32]byte, v contrac
 		}
 		var err error
 		if last2[i], err = e.participationOf(ctx, current-uint64(i)-1); err != nil {
-			return notAtHand, err.Error()
+			return false, err.Error()
 		}
 		if len(last2[i]) == 0 {
-			return notAtHand, "the participation of epoch " + strconv.FormatUint(current-uint64(i)-1, 10)
+			return false, "the participation of epoch " + strconv.FormatUint(current-uint64(i)-1, 10)
 		}
 	}
 	if current == 0 {
-		return notAtHand, "a closed epoch"
+		return false, "a closed epoch"
 	}
-	return verdictOf(ParticipationFlag(last2, node) == v.On), ""
+	return ParticipationFlag(last2, node), ""
 }
 
 // participationOf are the entries of the epoch's facts: those this relayer signed, else the source's own record.

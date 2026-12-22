@@ -801,11 +801,12 @@ read are enough.
 | Fact | Checked | Not at hand |
 |---|---|---|
 | Flag 16 (Token) on | the wallet was a pauser of an observed pause that fits | no such pause seen |
-| Flag 16 off | 30 days after the flag seen on | that flag or its pause not seen |
-| Flag 8 (Mint) | more than 3 orphan marks in the 7 days before the flag; a mark lies between its mint and the pass that first showed it, and is kept over set changes | the bounds leave it open, or the 7 days were not watched by complete passes at most 1 h apart |
+| Flag 16 off | the flag was seen on; at least 30 days after its pause began | that flag or its pause not seen |
+| Flag 8 (Mint) | more than 3 orphan marks in the 7 days before the flag; a mark lies between its mint, or the last complete pass without it, and the pass that first showed it, and is kept over set changes | the bounds leave it open, or the 7 days were not watched by complete passes at most 1 h apart |
 | Flag 2 (Attest) | `getConditions`: a failing run of 30 days | budget spent, failed read, no record |
 | Flag 4 (Tally) | nothing more: `getDigests` does not name wallets | |
-| Flag 1 (Rewards) | done below 50 % of expected over the last two closed epochs | no genesis values, or an epoch without facts |
+| Flag 1 (Rewards) on | done below 50 % of expected over the last two closed epochs | no genesis values, or an epoch without facts |
+| Flag 1 off | nothing more: Rewards also spares wallets below 50 % (logged) | |
 | `VoteOutcome` | `getApplication` shows the same decision; the thirds rule while the relayer votes are shown | budget spent, failed read |
 
 `getConditions` and `getApplication` cost a call: at most once a day per subject. `FlagStep` reads Mint's records on

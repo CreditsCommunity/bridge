@@ -327,9 +327,19 @@ func fourOrphans(t *testing.T) (c *cluster, f contracts.Flag) {
 	return c, c.orphans(t)
 }
 
-// watch runs FlagStep in e every hour for a week: it has then seen Mint's records over a whole window.
+// emptyMint is Mint before any mint, answered without the simulator's cost per id.
+type emptyMint struct{ mintTen }
+
+func (emptyMint) MintRecord(_ context.Context, id uint64) (contracts.MintRecord, error) {
+	return contracts.MintRecord{ID: id}, nil
+}
+
+// watch runs FlagStep in e every hour for a week, before any mint: it has then seen Mint's records over a whole window.
 func (c *cluster) watch(t *testing.T, e *env) {
 	t.Helper()
+	mint := e.L.Ten.Mint
+	e.L.Ten.Mint = emptyMint{mint}
+	defer func() { e.L.Ten.Mint = mint }()
 	for range 7*24 + 6 {
 		c.W.Advance(59 * time.Minute)
 		must(t, c.W.PrimeStore(e.Store, 200))
@@ -665,6 +675,44 @@ func TestOrphanFlagAfterARestart(t *testing.T) {
 	}
 }
 
+// A report on an old mint is dated by the last complete pass before it: a relayer that was watching can tell.
+func TestOrphanMarksOnOldMints(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 7)
+	for range 5 {
+		c.W.Deposit(user(1), 100*usd, 0)
+	}
+	c.finalize()
+	for id := range uint64(4) {
+		c.mintDirect(t, id, 0, 1, 2, 3)
+	}
+	c.jump(t, 10*24*time.Hour)
+	e := c.Envs[0]
+	e.do(t, loops.FlagStep) // a complete pass, before any report
+	c.W.Advance(time.Minute)
+	for id := range uint64(4) {
+		other, err := cert.NewMint(id, user(2), 1*usd, 0, [32]byte{1})
+		must(t, err)
+		s := c.W.Sign(other, 4)
+		if _, err := c.W.Mint(4).ReportMintSigs(ctx, s.Fact, s.Sigs); err != nil {
+			t.Fatalf("%v (%s)", err, c.W.LastRefusal())
+		}
+	}
+	c.mintDirect(t, 4, 0, 1, 2, 3) // runs the lazy step that raises the flag
+	f, err := c.W.Mint(0).Flag(ctx, c.W.Identities[4].NodeWallet, 8)
+	must(t, err)
+	if !f.On {
+		t.Fatal(f)
+	}
+	must(t, c.W.PrimeStore(e.Store, watched))
+	e.do(t, loops.FlagStep)
+	c.W.AdvanceCreditsBlocks(12)
+	e.do(t, loops.FlagStep)
+	if _, ok := e.signedKey(t, cert.RelayerFlag, c.flagFact(t, cert.TargetMint, 4, 8, f).Key()); !ok {
+		t.Fatal("not signed", e.L.Alarms)
+	}
+}
+
 // watchedSince is where the unbroken watch of Mint's records began, as the flag step keeps it.
 func (e *env) watchedSince(t *testing.T) int64 {
 	t.Helper()
@@ -747,6 +795,34 @@ func TestPauseFlagThreeAnswers(t *testing.T) {
 	}
 }
 
+// The 30 days of the flag run from the pause, not from its late raising.
+func TestPauseFlagOffAfterALateRaising(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	must(t, c.W.Token(1).PauseCall(ctx, "look"))
+	for _, e := range c.Envs {
+		e.do(t, loops.FlagStep)
+	}
+	p, err := c.W.Token(0).Pause(ctx)
+	must(t, err)
+	must(t, c.W.Token(0).ApproveUnpause(ctx, p.Nonce, true))
+	must(t, c.W.Token(2).ApproveUnpause(ctx, p.Nonce, true))
+	c.jump(t, 24*time.Hour)
+	must(t, c.W.Token(0).ApproveUnpause(ctx, p.Nonce, true)) // the first call since: it raises the flag
+	on := c.tokenFlag(t)
+	c.atDepth(t, c.Envs, loops.FlagStep)
+	c.jump(t, 29*24*time.Hour+time.Minute)
+	must(t, c.W.Token(0).ApproveUnpause(ctx, p.Nonce, false))
+	off := c.tokenFlag(t)
+	if !on.On || off.On || off.AtMs-on.AtMs >= 30*dayMs {
+		t.Fatal(on, off)
+	}
+	c.atDepth(t, c.Envs[:1], loops.FlagStep)
+	if _, ok := c.Envs[0].signedKey(t, cert.RelayerFlag, c.flagFact(t, cert.TargetToken, 1, 16, off).Key()); !ok {
+		t.Fatal("not signed", c.Envs[0].L.Alarms)
+	}
+}
+
 type offEarly struct {
 	contracts.Token
 	node [32]byte
@@ -787,6 +863,55 @@ func TestTallyFlagSignedFromTheSourceRecord(t *testing.T) {
 			t.Fatal(f.On, ok, e.L.Alarms)
 		}
 	}
+}
+
+// Rewards lifts the flag of a wallet still under 50 % to keep 3 Active: the off is signed all the same.
+func TestRewardsOffForASparedWallet(t *testing.T) {
+	t.Parallel()
+	const week = 7 * 24 * time.Hour
+	c := newCluster(t, 3)
+	t0 := c.W.NowMs()
+	c.jump(t, 3*week+time.Hour)
+	node := c.W.Identities[2].NodeWallet
+	low := func(uint64) []cert.PartEntry { return []cert.PartEntry{{NodeWallet: node, Done: 1, Expected: 10}} }
+	rewards := make([]contracts.Rewards, len(c.Envs))
+	for i, e := range c.Envs {
+		rewards[i] = e.L.Ten.Rewards
+		e.L.Ten.Mint = partMint{e.L.Ten.Mint, low}
+	}
+	flags := func(f contracts.Flag) cert.Fact {
+		for i, e := range c.Envs {
+			e.L.Ten.Rewards = shownFlag{rewards[i], node, f}
+		}
+		c.atDepth(t, c.Envs, func(ctx context.Context, l *loops.Env) error {
+			l.View.Genesis = &cert.GenesisValues{T0: uint64(t0)}
+			return loops.FlagStep(ctx, l)
+		})
+		c.pipe(t)
+		c.pipe(t)
+		return c.flagFact(t, cert.TargetRewards, 2, 1, f)
+	}
+	on := flags(contracts.Flag{Seq: 1, On: true, AtMs: c.W.NowMs()})
+	if got := c.done(t, cert.TargetRegistry, on); got != "applied" || c.relayerOf(t, 2).InactiveReasons != 1 {
+		t.Fatal("on", got, c.relayerOf(t, 2).InactiveReasons)
+	}
+	off := flags(contracts.Flag{Seq: 2, AtMs: c.W.NowMs()})
+	if got := c.done(t, cert.TargetRegistry, off); got != "applied" || c.relayerOf(t, 2).InactiveReasons != 0 {
+		t.Fatal("off", got, c.relayerOf(t, 2).InactiveReasons, c.Envs[0].L.Alarms)
+	}
+}
+
+type shownFlag struct {
+	contracts.Rewards
+	node [32]byte
+	f    contracts.Flag
+}
+
+func (s shownFlag) Flag(_ context.Context, n [32]byte, _ uint8) (contracts.Flag, error) {
+	if n != s.node {
+		return contracts.Flag{}, nil
+	}
+	return s.f, nil
 }
 
 // ---- slashes ----------------------------------------------------------------------------------

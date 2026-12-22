@@ -949,6 +949,11 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - What rests on two readings that are not one view (two contracts, or Credits and Polygon) is a failure only when it
   still stands one confirmation depth later. The state of one contract (mismatch, shortfalls, `i23`, `unbonded`,
   `genesis`) is judged at once.
+- A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
+  or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
+  days, no failure. Token applies a `voidShortfall` only while it is not paused: the relayers must lift the pause by
+  hand for it, although `MayUnpauseToken` still says `shortfalls`. After a bug is repaired without a `voidShortfall`,
+  the relayers' pipeline does not send the refused range again: anyone can relay it.
 - Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
 - A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
   pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
@@ -956,8 +961,14 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   vote outcomes and payouts; mints and conditions days only alarm. Time during which the relayers were not signing, or
   Token was paused, is not counted against a record made in it (burns excepted).
 - Nothing that cannot be read holds a pause back: without the node's head time only the checks of one contract's state
-  run, and a pause is still sent. Token's pause keeps two dates, the last attempt (sent again after 10 minutes) and the
-  last pause known to have succeeded (the 7 days); a history that cannot be read, or is too long, is no success.
-- What outsiders can make large is walked in bounded parts: what this relayer signed (the newest every run), and the
-  certificates of the channels whose sources cannot be listed.
+  run, and a pause is still sent. Token's pause keeps two dates, the last attempt (sent again after 10 minutes, by the
+  process clock if the node's time is not known) and the last pause known to have succeeded (the 7 days); a history
+  that cannot be read, or is too long, is no success.
+- What outsiders can make large is walked in bounded parts: what this relayer signed (the newest every run); the
+  certificates of the channels whose sources cannot be listed, each read once by its place in the store and then
+  watched until it is delivered; the vault's queue, each entry compared once (500 a run) and then only the unpaid bad
+  ones.
+- A walk keeps what it has read when a later read or the check's budget fails. For what was signed, a run is complete
+  once the newest are compared: the older ones go on in the next runs, and one that cannot be read is kept to be read
+  again (at most 100).
 - `mint-unverified`: an evicted mint record with no archived copy cannot be compared.

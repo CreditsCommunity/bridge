@@ -170,7 +170,8 @@ type missing struct {
 }
 
 // walk lists the records of a walked channel from id low that its target shows none for, or late or stale. next is
-// the lowest id that is not received, where the next walk starts.
+// the lowest id that is not received, where the next walk starts. A record that cannot be read holds back none after
+// it: out and next are of those read, with the error.
 func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missing, next uint64, err error) {
 	w, ok := walked[channel]
 	if !ok || e.Ten.Target(w.source) == nil || e.Ten.Target(w.target) == nil {
@@ -212,13 +213,23 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 		}
 	}
 	open := false // one not received has been passed: next stays on it
+	var errs []error
+	// unread keeps next on a record that could not be read
+	unread := func(key string, err error) {
+		errs = append(errs, err)
+		if id, _ := strconv.ParseUint(key, 10, 64); !open {
+			open, next = true, id
+		}
+	}
 	for _, m := range ids {
 		if ctx.Err() != nil {
-			return nil, low, ctx.Err()
+			unread(m.key, ctx.Err())
+			break
 		}
 		cd, err := target.CertDone(ctx, w.ty, m.key)
 		if err != nil {
-			return nil, low, err
+			unread(m.key, err)
+			continue
 		}
 		id, _ := strconv.ParseUint(m.key, 10, 64)
 		received := cd.State != "none" && cd.State != "late" && cd.State != "stale"
@@ -226,7 +237,8 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 		if !received {
 			rec, _, err := e.Store.RelayState(w.ty, m.key, w.target)
 			if err != nil {
-				return nil, low, err
+				unread(m.key, err)
+				continue
 			}
 			if cd.State == "none" && rec.State == store.RelayFinal {
 				received = true // a final answer: the target takes it no more (Decision 32)
@@ -245,14 +257,14 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 			open, next = true, id
 		}
 		if m.atMs, err = e.recordTime(ctx, channel, id); err != nil {
-			return nil, low, err
+			errs = append(errs, err) // its age counts from when it was first seen
 		}
 		out = append(out, m)
 		if len(out) >= wdPage {
 			break
 		}
 	}
-	return out, next, nil
+	return out, next, errors.Join(errs...)
 }
 
 // recordTime is when the source made the record, 0 when it shows none.
@@ -478,6 +490,7 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 		return false, nil
 	}
 	// half of the calls at most go to those found before, so that new ones are reached too
+	var errs []error
 	for i, key := range append(again, fresh...) {
 		asked := calls < wdPerRun && (i >= len(again) || calls < wdPerRun/2)
 		known := i < len(again)
@@ -486,12 +499,18 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 		}
 		c, ok, err := e.Store.Cert(ty, key)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		missing := known
 		if ok && asked {
-			if missing, err = ask(c); err != nil {
-				return nil, err
+			m, err := ask(c)
+			if err != nil {
+				errs = append(errs, err) // it stays under watch, as it was found
+			} else {
+				missing = m
+			}
+			if err != nil && !known {
+				continue
 			}
 		}
 		if !ok || !missing {
@@ -503,7 +522,7 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 			out = append(out, key)
 		}
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // checkRecords is the relay SLA of the source records.
@@ -541,11 +560,11 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 			continue
 		}
 		var list []missing
+		partial := false // some could not be read: what is not listed is not known to be delivered
 		if _, listed := walked[c.name]; listed {
 			walkedKeys, next, err := e.walk(ctx, c.name, r.s.Low[c.name])
 			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
-				continue
+				errs, partial = append(errs, fmt.Errorf("%s: %w", c.name, err)), true
 			}
 			r.s.Low[c.name] = next
 			for _, m := range walkedKeys {
@@ -556,14 +575,13 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 		} else {
 			keys, err := r.signedMissing(ctx, c.name, c.ty)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
-				continue
+				errs, partial = append(errs, fmt.Errorf("%s: %w", c.name, err)), true
 			}
 			for _, k := range keys {
 				list = append(list, missing{key: k})
 			}
 		}
-		complete[c.name] = true
+		complete[c.name] = !partial
 		for _, m := range list {
 			id := c.name + "/" + m.key
 			seen[id] = true

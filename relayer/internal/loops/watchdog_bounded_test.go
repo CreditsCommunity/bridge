@@ -2,12 +2,17 @@ package loops_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -262,5 +267,199 @@ func TestPauseWithoutNodeTimeBacksOff(t *testing.T) {
 	pause()
 	if sent != 2 {
 		t.Fatalf("%d sent after the back-off", sent)
+	}
+}
+
+// calledBy says whether a function of the name is on the stack.
+func calledBy(name string) bool {
+	pc := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(2, pc)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, name) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// scarce is a node that answers only left more reads of the callers of one function.
+type scarce struct {
+	of   string
+	left int
+}
+
+func (s *scarce) read() error {
+	if !calledBy(s.of) {
+		return nil
+	}
+	if s.left == 0 {
+		return errors.New("the node does not answer")
+	}
+	s.left--
+	return nil
+}
+
+type scarceToken struct {
+	contracts.Token
+	node *scarce
+	seen map[uint64]bool // the burns that were read
+}
+
+func (c scarceToken) Burn(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+	if err := c.node.read(); err != nil {
+		return contracts.BurnRecord{}, false, err
+	}
+	b, ok, err := c.Token.Burn(ctx, id)
+	if ok && calledBy(c.node.of) {
+		c.seen[id] = true
+	}
+	return b, ok, err
+}
+
+func (c scarceToken) BurnsFrom(ctx context.Context, id uint64, n int) ([]contracts.BurnRecord, error) {
+	if err := c.node.read(); err != nil {
+		return nil, err
+	}
+	out, err := c.Token.BurnsFrom(ctx, id, n)
+	if calledBy(c.node.of) {
+		for _, b := range out {
+			c.seen[b.ID] = true
+		}
+	}
+	return out, err
+}
+
+// manyBurns is a clean watchdog over n burns that this relayer signed, the one of id wrong with another hash.
+func manyBurns(t *testing.T, n int, wrong int) (*wdCluster, *env) {
+	t.Helper()
+	c := newWithdrawals(t, 3, 6000*usd)
+	c.credits(t)
+	for range n {
+		c.burn(t, 10*usd)
+	}
+	e := c.Envs[0]
+	at := e.L.Clock.Now().UnixMilli()
+	for i := range n {
+		b, ok, err := c.W.Token(0).Burn(ctx, uint64(i))
+		must(t, err)
+		if !ok {
+			t.Fatal("no burn", i)
+		}
+		h := b.Fact().StructHash(c.W.Bridge())
+		if i == wrong {
+			h = [32]byte{1}
+		}
+		must(t, e.Store.RecordCert(cert.Burn, strconv.Itoa(i), h, [65]byte{1}, at))
+	}
+	return c, e
+}
+
+func TestSignedItemsAreReachedByAScarceNode(t *testing.T) {
+	t.Parallel()
+	c, e := manyBurns(t, 500, -1)
+	c.judged(t, e)
+	node := &scarce{of: ".checkSigned"}
+	seen := map[uint64]bool{}
+	e.L.Ten.Token = scarceToken{e.L.Ten.Token, node, seen}
+	for run := range 40 {
+		node.left = 30
+		watch(t, e)
+		e.L.Ten.Token = scarceToken{e.L.Ten.Token.(scarceToken).Token, node, seen}
+		if !e.L.WatchdogOK {
+			t.Fatalf("run %d: %v %v", run, checksOf(t, e), e.L.Alarms)
+		}
+		if len(seen) == 500 {
+			return
+		}
+	}
+	t.Fatalf("%d of 500 read", len(seen))
+}
+
+// A page larger than what the node answers must not keep the walk where it is.
+func TestSignedWalkKeepsItsPlaceWhenReadsFail(t *testing.T) {
+	t.Parallel()
+	c, e := manyBurns(t, 500, 0)
+	c.judged(t, e)
+	node := &scarce{of: ".checkSigned"}
+	e.L.Ten.Token = scarceToken{e.L.Ten.Token, node, map[uint64]bool{}}
+	for range 60 {
+		c.jump(t, 20*time.Second)
+		node.left = 2 // the newest, and one more
+		watch(t, e)
+		if slices.Contains(e.L.Alarms, loops.AlarmWatchdogFailure) {
+			node.left = 30
+			if got := checksOf(t, e); !slices.Contains(got, "signed-burn-removed") {
+				t.Fatal(got)
+			}
+			return
+		}
+	}
+	t.Fatalf("the removed burn was not found: %v", e.L.Alarms)
+}
+
+type scarceMint struct {
+	mintContract
+	node *scarce
+}
+
+func (c scarceMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	if err := c.node.read(); err != nil {
+		return contracts.MintRecord{}, err
+	}
+	return c.mintContract.MintRecord(ctx, id)
+}
+
+type scarceCerts struct {
+	contracts.Custody
+	node *scarce
+}
+
+func (c scarceCerts) CertDone(ctx context.Context, ty cert.Type, key string) (contracts.CertDone, error) {
+	if err := c.node.read(); err != nil {
+		return contracts.CertDone{}, err
+	}
+	return c.Custody.CertDone(ctx, ty, key)
+}
+
+func (e *env) report(t *testing.T, name string, into any) {
+	t.Helper()
+	raw, ok, err := e.Store.Report(name)
+	must(t, err)
+	if !ok {
+		t.Fatal("no report", name)
+	}
+	must(t, json.Unmarshal(raw, into))
+}
+
+// The walks of mints and of records keep what they have read when a later read fails.
+func TestMintAndRecordWalksKeepTheirPlaceWhenReadsFail(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	for range 4 {
+		c.W.Deposit(user(1), 10*usd, 0)
+	}
+	c.finalize()
+	c.run(t, 4)
+	for range 4 {
+		c.recorded(t, 10*usd)
+	}
+	e := c.Envs[0]
+	mints, records := &scarce{of: ".checkMints"}, &scarce{of: ".checkRecords"}
+	e.L.Ten.Mint = scarceMint{e.L.Ten.Mint, mints}
+	e.L.Ten.Custody = scarceCerts{e.L.Ten.Custody, records}
+	var ledger struct{ MintCursor uint64 }
+	var state struct{ Low map[string]uint64 }
+	for range 8 {
+		c.jump(t, 20*time.Second)
+		mints.left, records.left = 2, 2
+		watch(t, e)
+		e.report(t, "watchdog/ledger", &ledger)
+		e.report(t, "watchdog/state", &state)
+	}
+	if ledger.MintCursor < 5 || state.Low["burns"] < 4 {
+		t.Fatalf("mints at %d, burns at %d", ledger.MintCursor, state.Low["burns"])
 	}
 }

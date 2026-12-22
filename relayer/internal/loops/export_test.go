@@ -9,5 +9,5 @@ func (e *Env) SetMaxPages(n int) { e.maxPages = n }
 // SetStepPages lowers the pages one SetsStep reads.
 func (e *Env) SetStepPages(n int) { e.stepPages = n }
 
-// SetSignedPerRun lowers what one watchdog run reads of what was signed.
+// SetSignedPerRun lowers the pages one watchdog run reads of what was signed.
 func (e *Env) SetSignedPerRun(n int) { e.signedPerRun = n }

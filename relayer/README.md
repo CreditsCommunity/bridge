@@ -38,3 +38,11 @@ holds blank imports of them so that tasks developed in parallel never edit
 `go.mod`; it is removed when the real imports exist (Task 33).
 
 <!-- Later tasks add their sections below (configuration, keys, operation, claim page, e2e). -->
+
+## Amounts and periods
+
+`internal/units` holds csUSDC (`CsUSDC`, also `Price`) and CS (`CS`) as integers in units of 10^-6; decimals are
+parsed by hand, with no float and no exponent, and printed with 6 decimals. The node's `Amount` can carry up to
+18 decimals: `CSFromAmount` and `CS.WholeCS` round towards minus infinity. `internal/period` derives hour, day,
+epoch and slot from block times in milliseconds; epochs are 7 days (168 slots) from the genesis `t0`, and the
+epoch is 0 before `t0`, as in the contracts. Values that do not fit panic instead of wrapping.

@@ -542,7 +542,8 @@ func PayeesStep(ctx context.Context, e *Env) error {
 	for _, m := range e.View.Copies[cert.TargetRewards].Members {
 		key := strconv.FormatUint(cur, 10) + ":" + base58.Encode(m.NodeWallet[:])
 		if _, signed, err := e.signed(cert.Payees, key); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		} else if signed {
 			continue
 		}
@@ -634,7 +635,9 @@ func CloseStep(ctx context.Context, e *Env) error {
 func (e *Env) payeesIn(ctx context.Context, ep uint64, t0 int64) (bool, error) {
 	h, err := e.readInputs(ctx, rwInputsRewards, cert.TargetRewards, t0)
 	if err != nil {
-		return false, err
+		// without the history every member is waited for; the close goes on
+		e.log().Warn("close: history of Rewards", "error", err)
+		h = rwState{}
 	}
 	sum := map[[32]byte][2]uint64{}
 	if x := h.Epochs[ep]; x != nil {
@@ -810,7 +813,8 @@ func (e *Env) payouts(ctx context.Context, ep uint64, t0 int64) error {
 	for n := uint32(0); uint64(n) < min(acc.Parts, rwPartWallets); n++ {
 		key := strconv.FormatUint(ep, 10) + ":" + strconv.FormatUint(uint64(n), 10)
 		if _, signed, err := e.signed(cert.Payout, key); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		} else if signed {
 			continue
 		}
@@ -824,7 +828,8 @@ func (e *Env) payouts(ctx context.Context, ep uint64, t0 int64) error {
 		}
 		deep, err := e.deepSame("payout/"+key, payload)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if deep {
 			todo = append(todo, part{n, key, payload})

@@ -2,11 +2,13 @@ package evm
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type stateLog struct {
@@ -54,7 +56,7 @@ func TestPauseUnknownStateLowFunds(t *testing.T) {
 	for _, refusal := range []string{"funds", "cap"} {
 		e := submitEnv(t)
 		pool := newTxPool(e.b)
-		e.a.sendFn = drops
+		e.a.sendFn = silent
 		e.a.price, e.b.price = gwei(100), gwei(100)
 		if refusal == "funds" {
 			pool.balance = pol(1) // 0.1 POL: the full limit costs 0.48, the small one 0.048
@@ -119,3 +121,6 @@ func TestPokePendingAtMaturity(t *testing.T) {
 		t.Fatal("no pokePending sent")
 	}
 }
+
+// silent is a source that answers nothing: whether it holds the transaction is not known.
+func silent(*types.Transaction) error { return errors.New("no answer") }

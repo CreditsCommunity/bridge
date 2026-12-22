@@ -1,6 +1,7 @@
 package loops
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -34,6 +35,9 @@ var updateNonceKind = map[string]uint8{"founderremoval": evm.KindFounderRemoval,
 	"cap": evm.KindCap, "unpause": evm.KindUnpause, "block": evm.KindBlock, "migration": evm.KindMigration,
 	"gasparams": evm.KindGasParams, "mindeposit": evm.KindMinDeposit,
 	"founderremovalcancel": evm.KindFounderRemovalCancel}
+
+// AlarmActionUnusable is an approved vault action that the vault can not take now: critical, another is signed.
+const AlarmActionUnusable = "vault-action-unusable"
 
 // maxUpdateMessage bounds the typed data of a peer's update.
 const maxUpdateMessage = 64 << 10
@@ -73,6 +77,11 @@ func (e *Env) hashMessage(m eip712.Message) (hash, digest [32]byte, err error) {
 // SignAndPublish records this relayer's signature of the vault update (kind, nonce) and publishes it. Another message
 // already signed for the pair is store.ErrConflict: nothing is published.
 func SignAndPublish(e *Env, kind string, nonce uint64, m eip712.Message) error {
+	return e.signAndPublish(kind, nonce, m, e.Store.RecordVaultSig)
+}
+
+func (e *Env) signAndPublish(kind string, nonce uint64, m eip712.Message,
+	record func(string, uint64, [32]byte, [65]byte) error) error {
 	hash, digest, err := e.hashMessage(m)
 	if err != nil {
 		return err
@@ -85,7 +94,7 @@ func SignAndPublish(e *Env, kind string, nonce uint64, m eip712.Message) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	if err := e.Store.RecordVaultSig(kind, nonce, hash, sig); err != nil {
+	if err := record(kind, nonce, hash, sig); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			e.alarm(AlarmCertConflict, "update", kind, "nonce", nonce, "error", err)
 		}
@@ -301,8 +310,8 @@ func parseUpdate(kind string, nonce uint64, data []byte) (eip712.Message, error)
 
 // ---- signing ---------------------------------------------------------------------------------
 
-// UpdatesStep signs the vault actions Gov approved, one nonce at a time in getApproved's order, and publishes the
-// signature of the next signer set for the vault.
+// UpdatesStep signs the vault actions Gov approved, one nonce at a time, and publishes the signature of the next
+// signer set for the vault.
 func UpdatesStep(ctx context.Context, e *Env) error {
 	if e.Vault == nil || e.Finalized == nil || e.Signer == nil {
 		return nil
@@ -318,8 +327,18 @@ func UpdatesStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return errors.Join(append(errs, fmt.Errorf("loops: %w", err))...)
 	}
+	// without the vault's events nothing says which actions are applied: wait, but for block, which needs none
+	var book *actionBook
+	if len(approved) > 0 {
+		if book, err = e.appliedEvents(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, kind := range []string{"cap", "block", "migration", "gasparams", "mindeposit"} {
-		if err := e.signAction(ctx, kind, approved); err != nil {
+		if book == nil && kind != "block" {
+			continue
+		}
+		if err := e.signAction(ctx, kind, approved, book); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -330,25 +349,22 @@ func UpdatesStep(ctx context.Context, e *Env) error {
 var actionKind = map[string]string{"cap": "cap", "block": "block", "migration": "migration", "gasparams": "gasParams",
 	"mindeposit": "minDeposit"}
 
-// signAction signs the approved action of kind that the vault's next nonce stands for: the lowest seq not below it.
-// Gov keeps the latest of each kind, so a seq it evicted is passed over.
-func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.VaultAction) error {
-	var next *contracts.VaultAction
-	nonce, err := e.nextNonce(ctx, kind)
-	if err != nil {
-		return err
-	}
-	for i := range approved {
-		a := &approved[i]
-		if a.Kind == actionKind[kind] && a.Seq >= nonce && (next == nil || a.Seq < next.Seq) {
-			next = a
+// signAction signs, at the vault's next nonce of kind, the first action by seq after the last applied one that the
+// vault would take at the finalized block; those before it that it would not take are alarmed. A signed message
+// stays while it can be applied; else the other one takes its place, which the vault allows once per nonce.
+func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.VaultAction, book *actionBook) error {
+	var list []contracts.VaultAction
+	for _, a := range approved {
+		if a.Kind == actionKind[kind] {
+			list = append(list, a)
 		}
 	}
-	if next == nil {
+	if len(list) == 0 {
 		return nil
 	}
-	deepMs, ok, err := e.deepTimeMs(ctx)
-	if err != nil || !ok || next.ExecutedAtMs > deepMs {
+	slices.SortStableFunc(list, func(a, b contracts.VaultAction) int { return cmp.Compare(a.Seq, b.Seq) })
+	nonce, err := e.nextNonce(ctx, kind)
+	if err != nil {
 		return err
 	}
 	block := e.Finalized.Number.Uint64()
@@ -356,33 +372,72 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 	if err != nil {
 		return e.evmError(err)
 	}
-	var m eip712.Message
-	lowering := false
-	switch kind {
-	case "cap":
-		m = eip712.Cap{Nonce: nonce, Cap: big.NewInt(int64(next.Cap)), DailyCap: big.NewInt(int64(next.DailyCap))}
-		lowering = next.Cap <= values.Cap && next.DailyCap <= values.DailyCap
-	case "block":
-		if values.WithdrawOnly {
-			return nil
-		}
-		m, lowering = eip712.Block{Nonce: nonce}, true
-	case "migration":
-		if !values.WithdrawOnly {
-			return nil
-		}
-		m = eip712.Migration{Nonce: nonce, Target: next.NewVault}
-	case "gasparams":
-		g := next.Gas
-		g.Nonce = nonce
-		m = g
-	case "mindeposit":
-		m = eip712.MinDeposit{Nonce: nonce, Amount: next.MinDeposit}
-	}
-	if !e.CanSign(cert.Decision, lowering) {
+	if kind == "block" && values.WithdrawOnly || kind == "migration" && !values.WithdrawOnly {
 		return nil
 	}
-	return SignAndPublish(e, kind, nonce, m)
+	if kind != "block" {
+		from, ok := e.lastApplied(book, kind, nonce-1, list)
+		if !ok {
+			return nil
+		}
+		list = list[from:]
+	}
+	deepMs, ok, err := e.deepTimeMs(ctx)
+	if err != nil || !ok || len(list) == 0 {
+		return err
+	}
+	signed, _, isSigned, err := e.Store.VaultSig(kind, nonce)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	rules, err := e.vaultRules(ctx, values)
+	if err != nil {
+		return err
+	}
+	var chosen eip712.Message
+	kept := false
+	for _, a := range list {
+		if a.ExecutedAtMs > deepMs {
+			break
+		}
+		m, ok := actionMessage(a, nonce)
+		if !ok {
+			continue
+		}
+		if g, isMigration := m.(eip712.Migration); isMigration {
+			if rules.targetHasCode, err = e.Vault.HasCode(ctx, g.Target, block); err != nil {
+				return e.evmError(err)
+			}
+		}
+		if reason := vaultRefusal(m, rules); reason != "" {
+			if chosen == nil {
+				e.alarm(AlarmActionUnusable, "critical", true, "kind", kind, "proposalId", a.ProposalID, "seq", a.Seq,
+					"reason", reason)
+			}
+			continue
+		}
+		if chosen == nil {
+			chosen = m
+		}
+		if isSigned {
+			hash, _, err := e.hashMessage(m)
+			if err == nil && hash == signed {
+				chosen, kept = m, true
+				break
+			}
+		}
+	}
+	if chosen == nil {
+		return nil
+	}
+	if !e.CanSign(cert.Decision, kind == "block" || kind == "cap" && lowersCap(chosen, values)) {
+		return nil
+	}
+	record := e.Store.RecordVaultSig
+	if isSigned && !kept {
+		record = e.Store.ReplaceVaultSig
+	}
+	return e.signAndPublish(kind, nonce, chosen, record)
 }
 
 // publishSignerSet publishes this relayer's signature of the set the vault takes next, which SetsStep recorded.

@@ -1,7 +1,10 @@
 package loops
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -28,6 +31,9 @@ const (
 const (
 	submitJitter = 2 * time.Minute
 	submitAgain  = 5 * time.Minute
+	// submitTries bounds the messages of one nonce tried in a step; refusedFor is how long a refused one rests.
+	submitTries = 3
+	refusedFor  = 10 * time.Minute
 	// estimated cost of an update, to tell an account that cannot pay it: gas units at estimatePrice.
 	estimateGas, estimateSetGas = 500_000, 1_500_000
 	estimatePriceGwei           = 100
@@ -84,23 +90,51 @@ func (e *Env) keepPauseReady(ctx context.Context) {
 	}
 }
 
-// signersNeeded is how many of the vault's set must sign kind. The founder rules have no getter: the submitter's
-// simulation refuses those short of them, at no cost.
-func (e *Env) signersNeeded(ctx context.Context, kind string, members int) (int, error) {
-	switch kind {
-	case vaultSignerSet:
-		return members/2 + 1, nil
-	case "founderremoval", "founderremovalcancel", "whitelist":
-		return 1, nil
+// enough reads what says whether signatures of kind over a message reach what the vault asks of the set: members.
+// The founder rules are the vault's own where they are readable; its simulation refuses the rest at no cost.
+func (e *Env) enough(ctx context.Context, kind string,
+	set []common.Address) (func(eip712.Message, map[common.Address][65]byte) bool, error) {
+	block := e.Finalized.Number.Uint64()
+	atLeast := func(n int) func(eip712.Message, map[common.Address][65]byte) bool {
+		return func(_ eip712.Message, sigs map[common.Address][65]byte) bool { return len(sigs) >= n }
 	}
-	t, u, err := e.Vault.Thresholds(ctx, e.Finalized.Number.Uint64())
+	majority := len(set)/2 + 1
+	if kind == vaultSignerSet {
+		return atLeast(majority), nil
+	}
+	t, u, err := e.Vault.Thresholds(ctx, block)
 	if err != nil {
-		return 0, e.evmError(err)
+		return nil, e.evmError(err)
 	}
-	if kind == "unpause" {
-		return u, nil
+	switch kind {
+	case "unpause":
+		return atLeast(u), nil
+	case "founderremoval", "founderremovalcancel", "whitelist":
+	default:
+		return atLeast(t), nil
 	}
-	return t, nil
+	founders, err := e.Vault.Founders(ctx, block)
+	if err != nil {
+		return nil, e.evmError(err)
+	}
+	foundersNeeded := foundersIn(founders, set)/2 + 1
+	return func(m eip712.Message, sigs map[common.Address][65]byte) bool {
+		signed := 0
+		for a := range sigs {
+			if slices.Contains(founders, a) {
+				signed++
+			}
+		}
+		switch m := m.(type) {
+		case eip712.FounderRemoval: // the founder alone, or the threshold
+			_, self := sigs[m.Founder]
+			return self && len(sigs) == 1 || len(sigs) >= t
+		case eip712.FounderRemovalCancel:
+			return signed >= foundersNeeded
+		}
+		// the founders' majority, or in fallback mode that of the set
+		return signed >= foundersNeeded || len(sigs) >= majority
+	}, nil
 }
 
 // due reports whether kind can still be applied by the vault.
@@ -139,7 +173,7 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) e
 	for _, a := range set {
 		members[a] = true
 	}
-	need, err := e.signersNeeded(ctx, kind, len(set))
+	enough, err := e.enough(ctx, kind, set)
 	if err != nil {
 		return err
 	}
@@ -147,15 +181,19 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) e
 	if err != nil {
 		return err
 	}
-	var best *updateCandidate
-	for _, c := range found {
-		if len(c.sigs) >= need && (best == nil || len(c.sigs) > len(best.sigs)) {
-			best = c
+	var ready [][32]byte
+	for hash, c := range found {
+		if enough(c.message, c.sigs) {
+			ready = append(ready, hash)
 		}
 	}
-	if best == nil {
+	if len(ready) == 0 {
 		return nil
 	}
+	// the most signed first: a member can publish another message, so each is tried in turn
+	slices.SortFunc(ready, func(a, b [32]byte) int {
+		return cmp.Or(cmp.Compare(len(found[b].sigs), len(found[a].sigs)), bytes.Compare(a[:], b[:]))
+	})
 	name := "submit/" + kind + "-" + strconv.FormatUint(nonce, 10)
 	now := e.Clock.Now().UnixMilli()
 	var at int64
@@ -180,16 +218,34 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) e
 	if err := e.saveReport(name, now+submitAgain.Milliseconds()); err != nil {
 		return err
 	}
-	_, err = e.Submitter.Submit(ctx, evm.SignedUpdate{Kind: kind, Message: best.message, Sigs: sortedSigs(best.sigs)})
-	switch {
-	case errors.Is(err, evm.ErrSendUnknown), errors.Is(err, evm.ErrPauseFirst):
-		e.log().Warn("submitter", "kind", kind, "nonce", nonce, "error", err)
-		return nil
-	case errors.Is(err, evm.ErrReverted):
-		e.log().Warn("submitter: the vault refuses", "kind", kind, "nonce", nonce, "error", err)
-		return nil
+	refused := map[string]int64{}
+	if err := e.loadReport(name+"/refused", &refused); err != nil {
+		return err
 	}
-	return err
+	tries := 0
+	for _, hash := range ready {
+		key := hex.EncodeToString(hash[:])
+		if tries == submitTries || now < refused[key] {
+			continue
+		}
+		tries++
+		c := found[hash]
+		_, err = e.Submitter.Submit(ctx, evm.SignedUpdate{Kind: kind, Message: c.message, Sigs: sortedSigs(c.sigs)})
+		switch {
+		case errors.Is(err, evm.ErrSendUnknown), errors.Is(err, evm.ErrPauseFirst):
+			e.log().Warn("submitter", "kind", kind, "nonce", nonce, "error", err)
+			return nil
+		case errors.Is(err, evm.ErrReverted):
+			e.log().Warn("submitter: the vault refuses", "kind", kind, "nonce", nonce, "error", err)
+			refused[key] = now + refusedFor.Milliseconds()
+			if err := e.saveReport(name+"/refused", refused); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- pause -----------------------------------------------------------------------------------

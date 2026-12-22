@@ -3,7 +3,8 @@
 //
 // It is what keeps a relayer from signing two facts for one key. Every record is written and synced before the
 // method returns nil, so a caller acts only after a nil error. The check and the write of a record are one
-// transaction, and a recorded value is never replaced by another one (ErrConflict), but for a pause past its
+// transaction, and a recorded value is never replaced by another one (ErrConflict), but for the vault actions of
+// ReplaceVaultSig and for a pause past its
 // deadline and an archive record that is not final. A missing record reads as "not found"; a damaged one is
 // ErrCorrupt, never "not found".
 package store
@@ -699,6 +700,22 @@ func (s *Store) RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig 
 	_, err := once(s, bVaultSigs, named(kind, u64(nonce)), vaultSig{msgHash, sig},
 		func(old vaultSig) bool { return old.Hash == msgHash })
 	return err
+}
+
+// replaceableSigs are the vault actions Gov approves. The vault takes one message per nonce, so a relayer whose
+// signed one can not be applied may sign another approved one at that nonce.
+var replaceableSigs = map[string]bool{"cap": true, "block": true, "migration": true, "gasparams": true,
+	"mindeposit": true}
+
+// ReplaceVaultSig records another message for (kind, nonce), for the kinds of replaceableSigs alone; any other is
+// ErrConflict.
+func (s *Store) ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error {
+	if !replaceableSigs[kind] {
+		return fmt.Errorf("%w: a signed %s is final", ErrConflict, kind)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return put(tx, bVaultSigs, named(kind, u64(nonce)), vaultSig{msgHash, sig})
+	})
 }
 
 func (s *Store) VaultSig(kind string, nonce uint64) (hash [32]byte, sig [65]byte, ok bool, err error) {

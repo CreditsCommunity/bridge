@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -189,16 +190,37 @@ func (s *submitter) SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLan
 	s.pauses.Add(1)
 
 	lanes := make([]PauseLane, len(s.sources))
-	var all sync.WaitGroup
-	for i := range s.sources {
-		all.Add(1)
-		go func() {
-			defer all.Done()
-			lanes[i] = PauseLane{Source: i + 1, Gas: q.gas}
-			s.lane(ctx, q, i, &lanes[i])
-		}()
+	offer := func(q request, which []int) {
+		var all sync.WaitGroup
+		for _, i := range which {
+			all.Add(1)
+			go func() {
+				defer all.Done()
+				short := lanes[i].ShortOfFunds
+				lanes[i] = PauseLane{Source: i + 1, Gas: q.gas, ShortOfFunds: short}
+				s.lane(ctx, q, i, &lanes[i])
+			}()
+		}
+		all.Wait()
 	}
-	all.Wait()
+	everyLane := make([]int, len(s.sources))
+	for i := range everyLane {
+		everyLane[i] = i
+	}
+	offer(q, everyLane)
+	// The small limit is offered only when the full one is just for want of knowledge and no source took it: one
+	// source's refusal, which may be a lie, is not enough while another accepted.
+	if q.small && ctx.Err() == nil && !slices.ContainsFunc(lanes, func(l PauseLane) bool { return l.Err == nil }) {
+		var refused []int
+		for i := range lanes {
+			if refusedCost(lanes[i].Err) {
+				refused = append(refused, i)
+			}
+		}
+		smaller := q
+		smaller.gas = minPauseGas
+		offer(smaller, refused)
+	}
 
 	var best *PauseLane // the accepted one with the lowest nonce
 	var errs []error
@@ -307,7 +329,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 	}
 
 	// held: the source may have an earlier transaction of this pause
-	reread, held, gas := false, reoffer != nil, q.gas
+	reread, held := false, reoffer != nil
 	defer func() {
 		if held && out.Err != nil {
 			out.Err = fmt.Errorf("%w: %w", ErrSendUnknown, out.Err)
@@ -318,9 +340,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 		var before *SentTx
 		if fresh {
 			var err error
-			at := q
-			at.gas = gas
-			if tx, before, err = s.signPause(at, nonce, price); err != nil {
+			if tx, before, err = s.signPause(q, nonce, price); err != nil {
 				out.Err = err
 				return
 			}
@@ -350,13 +370,8 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			return
 		}
 		held = held || may
-		if refusedCost(err) && tx.Gas() == maxPauseGas {
-			out.ShortOfFunds = errors.Is(err, ErrInsufficientFunds)
-			// one more offer at the small limit, when the full one is only for want of knowledge
-			if q.small && gas == maxPauseGas && ctx.Err() == nil {
-				gas = minPauseGas
-				continue
-			}
+		if tx.Gas() == maxPauseGas && errors.Is(err, ErrInsufficientFunds) {
+			out.ShortOfFunds = true
 		}
 		switch {
 		case ctx.Err() != nil:

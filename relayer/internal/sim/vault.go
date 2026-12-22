@@ -116,6 +116,7 @@ type vaultModel struct {
 	deposits []vaultDeposit
 	events   []vaultEvent
 	paid     map[uint64]bool
+	actions  []evm.ActionEvent // of the Gov-approved actions, in block order
 }
 
 type vaultSnap struct {

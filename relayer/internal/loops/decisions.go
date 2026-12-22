@@ -2,9 +2,11 @@ package loops
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -311,8 +313,8 @@ func (e *Env) decide(ctx context.Context, b *govBook, it *govItem, checks *int) 
 }
 
 // checkProposal reads getProposal, once per executed proposal: it must show the decision's own subject, executed,
-// with the votes its kind needs. A contradiction is critical; a proposal that cannot be read, or whose votes are
-// fewer for the members of Gov's copy now, is left for later.
+// and, while Gov's copy is the one that stood then, the votes its kind needs. A contradiction is critical; a
+// proposal that cannot be read is left for later.
 func (e *Env) checkProposal(ctx context.Context, it *govItem, f cert.Fact) (bool, error) {
 	d := *it.Rec
 	p, ok, err := e.Ten.Gov.Proposal(ctx, d.ProposalID)
@@ -332,9 +334,12 @@ func (e *Env) checkProposal(ctx context.Context, it *govItem, f cert.Fact) (bool
 			"kind", p.Kind, "key", p.Key, "value", p.Value)
 		return false, nil
 	}
-	n := len(e.View.Copies[cert.TargetGov].Members)
-	if n == 0 || p.Yes < uint64(cert.Need(f, cert.ThresholdsOf(n))) {
-		e.log().Warn("decision: votes short for Gov's copy now", "proposalId", d.ProposalID, "yes", p.Yes, "members", n)
+	// Gov checked the bar when it executed. Its copy may have changed since, so the votes are counted only against
+	// the copy that stood then.
+	set := e.View.Copies[cert.TargetGov]
+	if n := len(set.Members); n > 0 && set.AppliedAtMs < int64(d.ExecutedAt) &&
+		p.Yes < uint64(cert.Need(f, cert.ThresholdsOf(n))) {
+		e.alarm(AlarmDecisionContradiction, "critical", true, "proposalId", d.ProposalID, "yes", p.Yes, "members", n)
 		return false, nil
 	}
 	it.Checked, it.Subject = true, p.Kind+"|"+p.Key+"|"+p.Value
@@ -633,8 +638,11 @@ func notAbove(a, b string) bool {
 
 const (
 	upholdReport = "gov/uphold"
-	// upholdReads bounds the getSlash reads of a step; upholdAhead is how far past the newest slash seen they look.
+	// upholdReads bounds the getSlash reads of a step; upholdAhead is how far past Bonds' next slash id they look,
+	// for the slashes its hourly snapshot does not count yet.
 	upholdReads, upholdAhead = 32, 8
+	// snapshotNextSlash is the word of Bonds' snapshot holding the next slash id (spec 7.6).
+	snapshotNextSlash = 3
 	// appealWindow is how long after an appeal the slash waits for an uphold (spec 5.6.4).
 	appealWindow = 60 * dayMillis
 	upholdRetry  = 3_600_000
@@ -669,6 +677,11 @@ func (e *Env) uphold(ctx context.Context, b *govBook) error {
 		u.Slashes = map[uint64]*upholdState{}
 	}
 	var errs []error
+	next, err := e.nextSlashID(ctx)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	u.Next = max(u.Next, next)
 	span := u.Next + upholdAhead
 	checks := govChecks
 	for i := range min(upholdReads, span) {
@@ -690,7 +703,7 @@ func (e *Env) uphold(ctx context.Context, b *govBook) error {
 			u.Slashes[id] = &upholdState{}
 		}
 	}
-	u.Turn = (u.Turn + upholdReads) % (u.Next + upholdAhead)
+	u.Turn = (u.Turn + min(upholdReads, span)) % span
 	for _, id := range sortedSlashIDs(u.Slashes) {
 		if err := e.upholdOne(ctx, b, id, u.Slashes[id], &checks); err != nil {
 			errs = append(errs, fmt.Errorf("loops: uphold of slash %d: %w", id, err))
@@ -700,6 +713,27 @@ func (e *Env) uphold(ctx context.Context, b *govBook) error {
 		return err
 	}
 	return errors.Join(errs...)
+}
+
+// nextSlashID is the next slash id of Bonds' latest snapshot, 0 before any.
+func (e *Env) nextSlashID(ctx context.Context) (uint64, error) {
+	snaps, err := e.Ten.Bonds.Snapshot(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("loops: Bonds' snapshot: %w", err)
+	}
+	if len(snaps) == 0 {
+		return 0, nil
+	}
+	words := snaps[len(snaps)-1].Words
+	if len(words) <= snapshotNextSlash {
+		return 0, errors.New("loops: Bonds' snapshot is short")
+	}
+	w := words[snapshotNextSlash]
+	n := binary.BigEndian.Uint64(w[24:])
+	if [24]byte(w[:24]) != ([24]byte{}) || n > math.MaxInt64 {
+		return 0, errors.New("loops: Bonds' snapshot: next slash id out of range")
+	}
+	return n, nil
 }
 
 func sortedSlashIDs(m map[uint64]*upholdState) []uint64 {
@@ -778,37 +812,49 @@ func (e *Env) upholdStatus(ctx context.Context, st *upholdState) error {
 	return err
 }
 
-// findUphold looks among the proposals Gov holds for the uphold of subject. unread says some are not read yet.
+// findUphold looks among the proposals Gov holds for a live uphold of subject: open or passed. executed says a
+// decision of it is still on its way, so none is to be proposed; unread that some proposal is not read yet. A failed
+// or expired proposal is dead and remembered so.
 func (e *Env) findUphold(ctx context.Context, b *govBook, subject string, checks *int) (id uint64, found,
 	executed, unread bool) {
+	// a decision no target takes any more does not stand in the way of another
+	carried := func(atMs int64) bool { return e.View.NowMs-atMs < decisionAge }
 	for _, n := range sortedGovIDs(b.Items) {
 		it := b.Items[n]
-		if it.Rec != nil {
-			d := it.Rec
-			executed = executed || d.Kind == dkReserve && "reserve|"+d.Key+"|"+d.Value == subject
+		if d := it.Rec; d != nil {
+			executed = executed || d.Kind == dkReserve && "reserve|"+d.Key+"|"+d.Value == subject &&
+				carried(int64(d.ExecutedAt))
 			continue
 		}
-		if it.Done {
+		if it.Done || it.Subject != "" && it.Subject != subject {
 			continue
 		}
-		if it.Subject == "" {
-			if *checks == 0 {
-				unread = true
-				continue
-			}
-			*checks--
-			p, ok, err := e.Ten.Gov.Proposal(ctx, n)
-			if err != nil {
-				unread = true
-				continue
-			}
-			if !ok {
-				continue
-			}
-			it.Subject = p.Kind + "|" + p.Key + "|" + p.Value
+		if *checks == 0 {
+			unread = true
+			continue
 		}
-		if it.Subject == subject && !found {
-			id, found = n, true
+		*checks--
+		p, ok, err := e.Ten.Gov.Proposal(ctx, n)
+		if err != nil {
+			unread = true
+			continue
+		}
+		if !ok {
+			continue
+		}
+		it.Subject = p.Kind + "|" + p.Key + "|" + p.Value
+		if it.Subject != subject {
+			continue
+		}
+		switch p.Status {
+		case "open", "passed":
+			if !found {
+				id, found = n, true
+			}
+		case "executed":
+			executed = executed || carried(p.ExecutedAtMs)
+		default:
+			it.Done = true
 		}
 	}
 	return id, found, executed, unread

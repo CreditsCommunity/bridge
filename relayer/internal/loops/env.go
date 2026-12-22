@@ -63,6 +63,7 @@ type StoreAPI interface {
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
 	RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
+	ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
 	VaultSig(kind string, nonce uint64) (hash [32]byte, sig [65]byte, ok bool, err error)
 	RecordPauseSig(signer common.Address, nonce, deadline uint64, msgHash [32]byte, sig [65]byte, nowS uint64) error
 	PauseSig(signer common.Address, nonce uint64) (hash [32]byte, deadline uint64, sig [65]byte, ok bool, err error)

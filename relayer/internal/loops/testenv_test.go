@@ -61,7 +61,13 @@ type cluster struct {
 // newCluster is n relayers of set 0, synced, each reading the files the others publish.
 func newCluster(t *testing.T, n int) *cluster {
 	t.Helper()
-	w := sim.NewWorld(sim.Options{Relayers: n, Founders: n})
+	return newClusterOf(t, sim.Options{Relayers: n, Founders: n})
+}
+
+// newClusterOf is newCluster over a world of o.
+func newClusterOf(t *testing.T, o sim.Options) *cluster {
+	t.Helper()
+	w := sim.NewWorld(o)
 	c := &cluster{W: w}
 	urls := map[common.Address]string{}
 	for i, id := range w.Identities {

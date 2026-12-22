@@ -153,6 +153,10 @@ type entry struct {
 	delay map[cert.Target]int64
 	// again is the same for a Payout that waits, chosen when a claim slot is seen free.
 	again map[cert.Target]int64
+	// postedAtMs is the wall time of the last post (or of first seeing, after a restart, that one was made); landed
+	// is set once this relayer's post is read in Registry's history.
+	postedAtMs int64
+	landed     bool
 }
 
 // Pipeline is safe for concurrent use; a step holds it for its whole length.
@@ -182,6 +186,8 @@ type Pipeline struct {
 	posted   postCache
 	postFrom int64
 	scanned  bool
+	// postsRead: the last Collect read Registry's history to its end.
+	postsRead bool
 
 	peerBudget time.Duration
 	maxQueue   int

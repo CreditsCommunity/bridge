@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"slices"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -132,6 +133,10 @@ type Env struct {
 	Records Records
 	// MemberURLs maps a member's signer to its signatureUrl.
 	MemberURLs func() map[common.Address]string
+	// DialRemote is the node API a relayer record names, for the full-node check; nil is DialCandidate (tests set it).
+	// PartBudget bounds one step's share of the reading of the conditions; 0 is 5 s.
+	PartBudget time.Duration
+	DialRemote func(addr string) credits.Chain
 
 	// Refreshed each cycle; all zero after a failed Refresh.
 	View      CycleView

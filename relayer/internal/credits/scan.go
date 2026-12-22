@@ -56,6 +56,8 @@ type Scan struct {
 	// Newest is the newest row of the history.
 	Newest   TxID
 	Complete bool
+	// Restarted: the pass was dropped, the history having lost or replaced rows it had read.
+	Restarted bool
 }
 
 // Scanner reads one contract's history. A pass too long for one Scan goes on at the next; a restart starts it again.
@@ -123,7 +125,7 @@ func (s *Scanner) Scan(ctx context.Context, from Position, deep int64) (Scan, er
 	}
 	restart := func() (Scan, error) {
 		out := partial()
-		out.Early = nil // what was read is in doubt
+		out.Early, out.Restarted = nil, true // what was read is in doubt
 		s.pass = nil
 		return out, nil
 	}

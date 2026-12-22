@@ -694,7 +694,8 @@ majority of their set; the signature is also kept for the vault. A failing watch
 A key that cannot be accounted for delays a set, it does not stop the sets: 6 h (`SetUnboundGrace`, not
 configurable) after Registry recorded it, on the contract clock, a set with fewer than T such members is signed with
 the critical alarm `set-grace-key`. The 6 h of a pair of node wallet and key count from the first of the unbroken row
-of recorded sets that hold it. A key that Bonds could not be read for is unaccounted but starts no grace.
+of recorded sets that hold it. A key that Bonds could not be read for is unaccounted but starts no grace; one whose part of
+Bonds' history is longer than a scan reads (10,000 pages, all answered) is unaccounted and the grace runs for it.
 
 | Alarm | Meaning |
 |---|---|

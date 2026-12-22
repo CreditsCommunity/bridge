@@ -58,6 +58,16 @@ const (
 	maxScans = 200
 )
 
+// errHistoryLimit: every read of Bonds' history was answered and it is longer than a scan reads. The key cannot be
+// accounted: a definite answer, unlike a failed read, since anyone can lengthen the history with paid calls.
+var errHistoryLimit = errors.New("history of Bonds: longer than a scan reads")
+
+// historyOf names the part of Bonds' history that accounts for a key bound at fromMs.
+type historyOf struct {
+	key    boundKey
+	fromMs int64
+}
+
 // Lag is how far a copy is behind Registry: Behind sets, the oldest of them recorded at SinceMs (contract time).
 type Lag struct {
 	Behind  uint64
@@ -365,7 +375,11 @@ func (e *Env) isBound(ctx context.Context, run *setsRun, m cert.Member) (bool, e
 		return v, nil
 	}
 	v, err := e.readBound(ctx, run, m)
-	if err != nil {
+	switch {
+	case errors.Is(err, errHistoryLimit):
+		v = false
+		e.log().Warn("key cannot be accounted", "signer", m.Signer, "error", err)
+	case err != nil:
 		if ctx.Err() != nil {
 			return false, fmt.Errorf("loops: %w", err)
 		}
@@ -484,6 +498,10 @@ func bindsKey(r credits.ContractTx, key common.Address) bool {
 // bondHistory are the rows of Bonds' history from the block of fromMs on that are payments of m's wallet or bind m's
 // key, those not failed for certain.
 func (e *Env) bondHistory(ctx context.Context, m cert.Member, fromMs int64) ([]credits.ContractTx, error) {
+	of := historyOf{boundKey{m.Signer, m.NodeWallet}, fromMs}
+	if e.beyond[of] {
+		return nil, errHistoryLimit
+	}
 	first, err := e.blockOfTime(ctx, fromMs)
 	if err != nil {
 		return nil, err
@@ -493,12 +511,18 @@ func (e *Env) bondHistory(ctx context.Context, m cert.Member, fromMs int64) ([]c
 	// a place made up just before that block: rows up to it are not read
 	from := credits.Position{Last: credits.TxID{Seq: max(first-1, 0), Index: math.MaxInt32}, Approximate: true}
 	deep, _ := e.deepSeq()
-	// one Scan reads 50 pages; a key old enough for more than this is left unbound
-	for range maxScans {
+	// one Scan reads 50 pages; a key old enough for more than this is left unbound. All of it is read in this call.
+	limit := e.maxScans
+	if limit <= 0 {
+		limit = maxScans
+	}
+	restarted := false
+	for range limit {
 		scan, err := scanner.Scan(ctx, from, deep)
 		if err != nil {
 			return nil, err
 		}
+		restarted = restarted || scan.Restarted
 		if scan.Complete {
 			rows := slices.Clone(scan.Pending)
 			for _, c := range scan.Calls {
@@ -507,7 +531,14 @@ func (e *Env) bondHistory(ctx context.Context, m cert.Member, fromMs int64) ([]c
 			return rows, nil
 		}
 	}
-	return nil, errors.New("history of Bonds: not read to its place")
+	if restarted {
+		return nil, errors.New("history of Bonds: lost rows while it was read")
+	}
+	if e.beyond == nil {
+		e.beyond = map[historyOf]bool{}
+	}
+	e.beyond[of] = true
+	return nil, errHistoryLimit
 }
 
 // blockOfTime is the first block of time ms or later; one past the head when there is none yet.

@@ -166,6 +166,71 @@ func TestUnreadableHistoryStopsOnlyItsSets(t *testing.T) {
 	}
 }
 
+// longHistory answers every read of one contract's history with rows nobody asked about, without end. With lost, the
+// rows after the first page are gone, which restarts the pass.
+type longHistory struct {
+	credits.Chain
+	of    [32]byte
+	lost  bool
+	reads *int
+}
+
+func (l longHistory) ContractTxs(ctx context.Context, c [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if c != l.of {
+		return l.Chain.ContractTxs(ctx, c, offset, limit)
+	}
+	*l.reads++
+	if l.lost && offset > 0 {
+		return nil, nil
+	}
+	rows := make([]credits.ContractTx, limit)
+	for i := range rows {
+		rows[i] = credits.ContractTx{ID: credits.TxID{Seq: 1 << 40, Index: int32(1<<30 - offset - int64(i))},
+			Kind: credits.KindTransfer}
+	}
+	return rows, nil
+}
+
+// A history longer than a scan reads is a definite answer, so the grace runs; a history that loses rows is a failed
+// read, so it does not. Anyone can lengthen Bonds' history: that must not stop the sets.
+func TestHistoryBeyondTheLimit(t *testing.T) {
+	t.Parallel()
+	for name, lost := range map[string]bool{"too long": false, "rows lost": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, 4)
+			c.rotate(t, 2, newKey(t))
+			e := c.Envs[0]
+			reads := 0
+			e.L.Chain = longHistory{e.L.Chain, c.W.Address(cert.TargetBonds), lost, &reads}
+			e.L.SetMaxScans(2)
+			step := func() {
+				e.refresh(t)
+				_ = loops.SetsStep(ctx, e.L)
+			}
+			step()
+			c.W.AdvanceCreditsBlocks(10)
+			step()
+			if e.setSigned(t, 1) {
+				t.Fatal("signed before the grace")
+			}
+			c.jump(t, loops.SetUnboundGrace)
+			step()
+			c.W.AdvanceCreditsBlocks(10)
+			step()
+			if e.setSigned(t, 1) == lost || e.alarm(loops.AlarmSetGraceKey) == lost {
+				t.Fatal(e.setSigned(t, 1), e.L.Alarms)
+			}
+			// the answer is kept: a longer history stays longer, and is not read again each cycle
+			before := reads
+			step()
+			if !lost && reads != before {
+				t.Fatal("read again", reads-before)
+			}
+		})
+	}
+}
+
 // ---- I-3: a set first seen at or before an uncertain block is dated again ------------------------------------
 
 func TestSetDatedAgainAfterAReplacedBlock(t *testing.T) {

@@ -134,6 +134,12 @@ type Env struct {
 
 	foldBuckets uint64 // bucket roots of a fold; 0 is Custody's 1,024 (set by tests)
 
+	maxScans int // of one history of Bonds; 0 is maxScans (set by tests)
+
+	// beyond are the keys whose part of Bonds' history is longer than a scan reads. It only grows, so the answer holds;
+	// it is forgotten at a restart.
+	beyond map[historyOf]bool
+
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
 }
 

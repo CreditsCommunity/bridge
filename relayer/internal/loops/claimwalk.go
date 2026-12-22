@@ -38,11 +38,14 @@ const (
 	selectorTries, maxHints = 32, 64
 )
 
-// ClaimCall is one call inside a transaction: of a trace, or the transaction itself.
+// ClaimCall is one frame of a transaction's trace, or the transaction itself.
 type ClaimCall struct {
-	To    common.Address
-	Input []byte
-	// Reverted: the call, or one above it, did not succeed.
+	// Type is the frame's: CALL, DELEGATECALL, CALLCODE, STATICCALL...
+	Type string
+	// Contract is the one the frame runs as: of a CALL the one called.
+	Contract common.Address
+	Input    []byte
+	// Reverted: the frame, or one above it, did not succeed.
 	Reverted bool
 }
 
@@ -231,7 +234,7 @@ func (e *Env) unwrap(ctx context.Context, x *openClaim) (ok bool) {
 		for _, s := range signed {
 			x.hint(c, s)
 		}
-		if !traced || call.Reverted || call.To != vaultAddress(e) || !bytes.HasPrefix(call.Input, claimSelector()) {
+		if !traced || call.Reverted || call.Contract != vaultAddress(e) || !bytes.HasPrefix(call.Input, claimSelector()) {
 			continue
 		}
 		switch {

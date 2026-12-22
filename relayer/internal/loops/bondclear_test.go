@@ -458,13 +458,18 @@ func claimCall(t *testing.T, claim eip712.Claim, sigs [][65]byte) []byte {
 // input is a transaction's own input, with the claim somewhere in it.
 func input(data []byte) func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
 	return func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
-		return []loops.ClaimCall{{Input: data}}, false, nil
+		return []loops.ClaimCall{{Type: "CALL", Input: data}}, false, nil
 	}
 }
 
 // trace is a trace of the transaction with these calls.
 func trace(calls ...loops.ClaimCall) func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
 	return func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) { return calls, true, nil }
+}
+
+// vaultCall is a CALL frame that runs the vault.
+func vaultCall(vault common.Address, data []byte) loops.ClaimCall {
+	return loops.ClaimCall{Type: "CALL", Contract: vault, Input: data}
 }
 
 // wrappedFalse is a false claim signed by 0, 1 and 2 that came through another contract, and relayer 3's exit: it
@@ -489,7 +494,7 @@ func TestWrappedClaimWithTraceAndWithInput(t *testing.T) {
 	for _, traced := range []bool{true, false} {
 		c, e, data := wrappedFalse(t)
 		if traced {
-			e.L.ClaimCalls = trace(loops.ClaimCall{To: c.W.VaultAddress(), Input: data})
+			e.L.ClaimCalls = trace(vaultCall(c.W.VaultAddress(), data))
 			c.granted(t, e, 3)
 		} else {
 			e.L.ClaimCalls = input(append([]byte{1, 2, 3, 4, 5}, data...))
@@ -507,13 +512,15 @@ func TestTracedCallsThatDoNotAttribute(t *testing.T) {
 	t.Parallel()
 	for name, calls := range map[string]func(vault common.Address, data, other []byte) []loops.ClaimCall{
 		"reverted": func(v common.Address, data, _ []byte) []loops.ClaimCall {
-			return []loops.ClaimCall{{To: v, Input: data, Reverted: true}}
+			x := vaultCall(v, data)
+			x.Reverted = true
+			return []loops.ClaimCall{x}
 		},
 		"another contract": func(_ common.Address, data, _ []byte) []loops.ClaimCall {
-			return []loops.ClaimCall{{To: common.Address{19: 1}, Input: data}}
+			return []loops.ClaimCall{vaultCall(common.Address{19: 1}, data)}
 		},
 		"two differing": func(v common.Address, data, other []byte) []loops.ClaimCall {
-			return []loops.ClaimCall{{To: v, Input: data}, {To: v, Input: other}}
+			return []loops.ClaimCall{vaultCall(v, data), vaultCall(v, other)}
 		},
 	} {
 		c, e, data := wrappedFalse(t)
@@ -563,7 +570,7 @@ func TestTraceNotAtHandIsTriedAgain(t *testing.T) {
 	if e.alarm("false-claim-unattributed") {
 		t.Fatal("marked without an answer")
 	}
-	e.L.ClaimCalls = trace(loops.ClaimCall{To: c.W.VaultAddress(), Input: data})
+	e.L.ClaimCalls = trace(vaultCall(c.W.VaultAddress(), data))
 	c.granted(t, e, 3)
 }
 
@@ -574,7 +581,7 @@ func TestLaterTraceRemovesTheMark(t *testing.T) {
 	if !e.alarm("false-claim-unattributed") {
 		t.Fatal(e.L.Alarms)
 	}
-	e.L.ClaimCalls = trace(loops.ClaimCall{To: c.W.VaultAddress(), Input: data})
+	e.L.ClaimCalls = trace(vaultCall(c.W.VaultAddress(), data))
 	c.granted(t, e, 3)
 	if e.alarm("false-claim-unattributed") {
 		t.Fatal("still marked", e.L.Alarms)
@@ -673,6 +680,111 @@ func TestVaultPauseEndsOnlyWithUnpaused(t *testing.T) {
 	// about 34 days of pause, far more than the 72 hours of the full level
 	if at < max(b.ExitAtMs, b.RemovedFromVaultAt)+30*86_400_000+(end-int64(full-72*3600)*1000)-3_600_000 {
 		t.Fatal(at, end, b)
+	}
+}
+
+// leaverSigned is a false claim signed by 1, 2 and 3, and relayer 3's exit: its BondClear waits, and attributing the
+// claim to 0, 1 and 2 instead, as the decoy does, would grant it.
+func leaverSigned(t *testing.T) (c *wcluster, e *env, real, decoy []byte) {
+	t.Helper()
+	c = newProver(t, 4)
+	e = c.Envs[1]
+	e.L.Vault = wrapped{c.W.VaultReader()}
+	claim := claimOf(100, 5*int64(usd))
+	real = claimCall(t, claim, c.W.SignClaim(claim, 1, 2, 3))
+	decoy = claimCall(t, claim, c.W.SignClaim(claim, 0, 1, 2))
+	c.vaultClaim(t, claim, 1, 2, 3)
+	c.exit(t, 3)
+	c.due(t)
+	return c, e, real, decoy
+}
+
+// The vault's call is read at offset 0, however long it is: a claim further on in it is not the vault's.
+func TestOversizedVaultCallWithEmbeddedDecoy(t *testing.T) {
+	t.Parallel()
+	c, e, real, decoy := leaverSigned(t)
+	long := append(append(slices.Clone(real), make([]byte, 200<<10)...), decoy...)
+	e.L.ClaimCalls = trace(vaultCall(c.W.VaultAddress(), long))
+	c.refused(t, e, 3, "paid claim differs")
+}
+
+// Only a CALL frame runs the vault with its own arguments.
+func TestDelegatedDecoyNextToTheRealCall(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"DELEGATECALL", "CALLCODE", "STATICCALL", ""} {
+		c, e, data := wrappedFalse(t)
+		claim := claimOf(100, 5*int64(usd))
+		decoy := vaultCall(c.W.VaultAddress(), claimCall(t, claim, c.W.SignClaim(claim, 1, 2, 3)))
+		decoy.Type = kind
+		e.L.ClaimCalls = trace(decoy, vaultCall(c.W.VaultAddress(), data))
+		c.granted(t, e, 3)
+		// alone it attributes nothing
+		c, e, _ = wrappedFalse(t)
+		lone := vaultCall(c.W.VaultAddress(), data)
+		lone.Type = kind
+		e.L.ClaimCalls = trace(lone)
+		c.refused(t, e, 3, "unattributed")
+	}
+}
+
+// What the vault took carried its threshold of signatures of its set, all of them good.
+func TestTracedCallTheVaultWouldRefuse(t *testing.T) {
+	t.Parallel()
+	for name, sigs := range map[string]func(c *wcluster, claim eip712.Claim) [][65]byte{
+		"below the threshold": func(c *wcluster, claim eip712.Claim) [][65]byte { return c.W.SignClaim(claim, 0, 1) },
+		"a bad signature": func(c *wcluster, claim eip712.Claim) [][65]byte {
+			return append(c.W.SignClaim(claim, 0, 1, 2), [65]byte{1})
+		},
+		"a stranger's signature": func(c *wcluster, claim eip712.Claim) [][65]byte {
+			digest := eip712.Digest(eip712.VaultDomain(bigInt(c.W.ChainID()), c.W.VaultAddress()), claim)
+			sig, err := newKey(t).SignDigest(digest)
+			must(t, err)
+			return append(c.W.SignClaim(claim, 0, 1, 2), sig)
+		},
+	} {
+		c, e, _ := wrappedFalse(t)
+		claim := claimOf(100, 5*int64(usd))
+		e.L.ClaimCalls = trace(vaultCall(c.W.VaultAddress(), claimCall(t, claim, sigs(c, claim))))
+		if f, ok, why := c.clearOf(t, e, 3); ok || !strings.Contains(why, "unattributed") {
+			t.Fatal(name, ok, why, f.Fields)
+		}
+	}
+}
+
+// oneTx is wrapped with every claim in the same transaction.
+type oneTx struct{ wrapped }
+
+func (o oneTx) ClaimEvents(ctx context.Context, from, to uint64) ([]evm.ClaimEvent, error) {
+	out, err := o.wrapped.ClaimEvents(ctx, from, to)
+	for i := range out {
+		out[i].TxHash = common.Hash{1}
+	}
+	return out, err
+}
+
+func TestTwoClaimsInOneTransaction(t *testing.T) {
+	t.Parallel()
+	for _, both := range []bool{true, false} {
+		c := newProver(t, 4)
+		e := c.Envs[1]
+		e.L.Vault = oneTx{wrapped{c.W.VaultReader()}}
+		var calls []loops.ClaimCall
+		for _, id := range []uint64{100, 101} {
+			claim := claimOf(id, 5*int64(usd))
+			calls = append(calls, vaultCall(c.W.VaultAddress(), claimCall(t, claim, c.W.SignClaim(claim, 0, 1, 2))))
+			c.vaultClaim(t, claim, 0, 1, 2)
+		}
+		if !both {
+			calls = calls[1:]
+		}
+		e.L.ClaimCalls = trace(calls...)
+		c.exit(t, 3)
+		c.due(t)
+		if both {
+			c.granted(t, e, 3)
+		} else {
+			c.refused(t, e, 3, "unattributed")
+		}
 	}
 }
 

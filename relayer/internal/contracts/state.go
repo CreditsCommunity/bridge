@@ -5,6 +5,8 @@ package contracts
 // MintState is Mint's getState: state|blocked|blockedAt|copyNonce|blockDepositLimit|mismatch|t0.
 type MintState struct {
 	Blocked bool
+	// BlockedAtMs is when Gov executed the block (0 while not blocked).
+	BlockedAtMs int64
 	// BlockDepositLimit is the first deposit id never minted while blocked, nil until a vault view set it.
 	BlockDepositLimit *uint64
 }
@@ -14,7 +16,7 @@ func ParseMintState(s string) (MintState, error) {
 	return parseOne(s, 7, func(r *record, v *MintState) {
 		r.small(3)
 		v.Blocked = r.bit()
-		r.u64()
+		v.BlockedAtMs = int64(r.u64())
 		r.i64()
 		if limit := r.i64(); limit >= 0 {
 			u := uint64(limit)

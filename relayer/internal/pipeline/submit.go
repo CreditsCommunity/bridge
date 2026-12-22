@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -45,6 +46,27 @@ func recovered(digest [32]byte, sig [65]byte) (common.Address, error) {
 }
 
 func outcomeUnknown(err error) bool { return errors.Is(err, credits.ErrOutcomeUnknown) }
+
+// answerShortfall starts the stored answer of a debit range Token refused for a shortfall; after it come the debit
+// ids a voidShortfall had named by then.
+const answerShortfall = "limit: shortfall "
+
+// voided is the debit ids of the refused range that Token holds as named by an applied voidShortfall.
+func (p *Pipeline) voided(ctx context.Context) (string, error) {
+	token := p.d.Ten().Token
+	if token == nil {
+		return "", nil
+	}
+	s, err := token.Shortfalls(ctx)
+	if err != nil {
+		return "", err
+	}
+	ids := make([]string, len(s.Voided))
+	for i, id := range s.Voided {
+		ids[i] = strconv.FormatUint(id, 10)
+	}
+	return strings.Join(ids, ","), nil
+}
 
 // Decision kinds with Bonds' raised bar (Decision 33).
 const (
@@ -167,7 +189,22 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 			slotFree = rec.State == store.RelayPending && rec.Refusals == 0
 		}
 	}
-	if rec.RetryAtMs > now && !slotFree {
+	// A shortfall stops the strict debit channel: the range goes again only once a voidShortfall applied, which is
+	// the one change that lets Token take it, never by time or by new signatures.
+	stopped := false
+	if k.t == cert.ExchangeDebits && rec.State == store.RelayPending && strings.HasPrefix(rec.Answer, answerShortfall) {
+		ids, err := p.voided(ctx)
+		if err != nil {
+			return err
+		}
+		_, before, _ := strings.Cut(rec.Answer, "; voided ")
+		if ids == before {
+			delete(e.delay, t) // once it changes, the relayers draw new delays
+			return nil
+		}
+		stopped = true
+	}
+	if rec.RetryAtMs > now && !slotFree && !stopped {
 		// sooner than the back-off only when something checked has changed: a new signature or a new set
 		changed := signers&^rec.Signers != 0 || set.Nonce != rec.CopyNonce
 		if !(changed && rec.State == store.RelayPending && rec.Refusals > 0) {
@@ -398,6 +435,14 @@ func (p *Pipeline) send(ctx context.Context, c contracts.Common, k id, t cert.Ta
 	answer := result.Answer
 	if result.Detail != "" {
 		answer += ": " + result.Detail
+	}
+	if strings.HasPrefix(answer, answerShortfall) {
+		ids, err := p.voided(ctx)
+		if err != nil {
+			p.log.Warn("shortfalls not read", "error", err)
+		} else if ids != "" {
+			answer += "; voided " + ids
+		}
 	}
 	p.log.Error("alarm "+AlarmRelayRefused+k.t.Name(), "key", k.key, "target", t.String(), "answer", answer)
 	return set(store.RelayPending, answer)

@@ -317,7 +317,9 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   - An entry closes only on a deep fact: Mint's mismatch for the id was opened, or resolved (the successful
     `conflict` relay in Mint's history); the record holds the own data (a replaced block); or the record was evicted
     (alarm `mint-unreported`). A closing record is archived once its 10 minutes are over.
-  - An accepted report (`ok`, `mismatch`) only stops further ones under the same signer set. It is due again when
+  - An accepted report (`ok`, `mismatch`) only stops further ones under the same signer set. A conflict relay of
+    unknown outcome (anyone can send one) is no end of a conflict: if Mint does not show that conflict, the report may
+    go again, at the pace of the back-off. It is due again when
     a conflict of another id ends (Mint opens one mismatch at a time), and, after the back-off, when the deep record
     lacks this member's bit (a replaced block). A mask bit alone proves nothing. Not a member: it waits. Refused or outcome unknown: again after 10 minutes, 1 hour, then daily. A new
     set: due at once.
@@ -339,6 +341,24 @@ caller that must act at once. Store the position together with what was made of 
   of Mint's history (recipient, amount, `maxCsPrice`, transaction) and in the archived `mints` and `orders` records;
   comparing those is the watchdog's (`mint-hash`).
 
+## Exchange channel, the daily band and CS delivery
+
+`loops.CreditStep`, `DebitStep`, `BandStep` and `DeliverStep` run after `Env.Refresh` and after the archive's `Step`,
+which fills `Env.Records`.
+
+- **Credits.** Each credit of Token is signed once deep, for ids from the lowest one Exchange has not applied
+  (`nextCreditToCertify`) up to 255 above it. The wallet of a conversion is queued for delivery.
+- **Debits.** One range at a time, from Token's next debit id. It closes at 64 debits, at 4,096 bytes of payload, or at
+  the last debit made within 30 s of its first one, once that time is deep. The 30 s are a constant that every relayer
+  must share: it makes the range the same for all, whenever they look. After `limit: shortfall` the pipeline sends the
+  range again only when a `voidShortfall` applied; the alarm `shortfalls` stands meanwhile.
+- **Band.** Once a UTC day, for yesterday, after today's start is deep: `getMarket` and `getBandDay` are read once and
+  kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
+  (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
+  `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
+- **Delivery.** `deliverCs` at most 16 times a cycle: depositors with a claim and no CS, then claims of at least
+  0.001 CS untouched for 30 days, the oldest first, each after a random delay of 0-60 s and a fresh read of the claim.
+  A refused one waits 10 minutes, 1 hour, then a day.
 ## Burn relays
 
 `BurnStep` signs the `Burn` of Token's requests from Custody's next withdrawal on, in order, paused or not and

@@ -209,7 +209,28 @@ func NewSubmitterWithLog(rpc []Source, chainID uint64, vault common.Address, key
 			return nil, fmt.Errorf("evm: source %d cannot send transactions", i+1)
 		}
 	}
-	return &submitter{lanes: map[int]laneTx{}, taken: map[common.Hash]bool{},
+	var kept pauseState
+	if p, ok := log.(PauseStateStore); ok {
+		block, at, found, err := p.LoadPauseState()
+		if err != nil {
+			return nil, fmt.Errorf("evm: pause state: %w", err)
+		}
+		if found {
+			kept = pauseState{block: block, whitelistAt: at}
+		}
+	}
+	// what a process before this one sent may be at a source, whatever it answers to the same bytes now
+	sent, err := log.Load()
+	if err != nil {
+		return nil, fmt.Errorf("evm: sent log: %w", err)
+	}
+	taken := map[common.Hash]bool{}
+	for _, t := range sent {
+		for _, h := range t.Hashes {
+			taken[h] = true
+		}
+	}
+	return &submitter{vaultState: kept, lanes: map[int]laneTx{}, taken: taken,
 		flying: map[common.Hash]int{}, displaced: map[uint64]SentTx{}, turn: make(chan struct{}, 1), timeout: submitTimeout, retryDelay: nonceRetryDelay, log: log, now: time.Now, sources: sources, multi: m, reader: &vaultReader{m: m, vault: vault},
 		chainID: new(big.Int).SetUint64(chainID), vault: vault, key: key}, nil
 }

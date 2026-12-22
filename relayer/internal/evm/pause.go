@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +29,35 @@ type PauseLane struct {
 	// maxPauseGas the account needs MaxCost("pause"): with
 	// ErrInsufficientFunds, the submitter needs funds.
 	Gas uint64
-	Err error // nil: the source accepted it
+	// ShortOfFunds: the source refused the full limit for what it can cost (lack of funds or its fee cap), whatever
+	// became of the lane after.
+	ShortOfFunds bool
+	Err          error // nil: the source accepted it
+}
+
+// PauseStateStore is a SentLog that keeps the submitter's last agreed answer on pauses, so that it lasts a restart.
+type PauseStateStore interface {
+	LoadPauseState() (block, whitelistAt uint64, ok bool, err error)
+	SavePauseState(block, whitelistAt uint64) error
+}
+
+// PauseReading is a submitter that says how old its knowledge of the vault's pause state is.
+type PauseReading interface {
+	// PauseStateTime is the block time of the last agreed reading, 0 if there was none.
+	PauseStateTime() uint64
+}
+
+// PauseStateTime implements PauseReading.
+func (s *submitter) PauseStateTime() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.vaultState.block
+}
+
+// Poker applies the vault's matured pending changes, so that a pause stays cheap.
+type Poker interface {
+	// PokeMatured sends pokePending if a pending cap, daily cap or whitelist has matured, and says whether it did.
+	PokeMatured(ctx context.Context) (bool, error)
 }
 
 // PauseSubmitter is a Submitter that says what each source made of a pause.
@@ -68,7 +97,11 @@ func (s *submitter) RefreshPauseState(ctx context.Context) (bool, error) {
 		if next.block >= s.vaultState.block { // not an older block
 			s.vaultState = next
 		}
+		kept, store := s.vaultState, s.log
 		s.mu.Unlock()
+		if p, ok := store.(PauseStateStore); ok {
+			err = p.SavePauseState(kept.block, kept.whitelistAt)
+		}
 	}
 	return s.pauseGas(0) == maxPauseGas, err
 }
@@ -317,6 +350,9 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			return
 		}
 		held = held || may
+		if tx.Gas() == maxPauseGas && refusedCost(err) {
+			out.ShortOfFunds = true
+		}
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -334,6 +370,13 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			return
 		}
 	}
+}
+
+// refusedCost reports a source that refused a transaction for what it can cost: the account's funds or the fee cap
+// of the RPC.
+func refusedCost(err error) bool {
+	return errors.Is(err, ErrInsufficientFunds) ||
+		errors.Is(err, ErrRejected) && strings.Contains(err.Error(), "exceeds the configured cap")
 }
 
 // signPause signs a pause and records it; before is what was at the nonce. The

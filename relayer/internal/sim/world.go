@@ -113,6 +113,7 @@ type World struct {
 	reorgs  []reorg
 	faults  map[int]Fault
 	pol     map[common.Address]*big.Int
+	noCode  map[common.Address]bool // Polygon accounts without a contract (SetCode)
 	vault   vaultModel
 	submits int
 

@@ -829,6 +829,49 @@ all and only while the period is the previous hour; then it is given up with a w
 
 Claims of kind 1 (`loops.MigrationClaimsStep`) carry every signature found. With a whitelist on the vault they wait up
 to 10 minutes after they are due for a whitelist majority, then go out with the threshold.
+
+## Gov decisions, vault updates and the submitter
+
+`loops.DecisionStep`, `loops.UpdatesStep` and `loops.SubmitterStep` (and `loops.PauseStep` for the watchdog) are run
+every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
+
+- **Decisions.** `getDecision` is read from `CurProposalScan` to Gov's `nextId` (a bounded number a step); `getProposal`
+  (paid) is read once per executed proposal: executed, with the decision's own subject, `seq` and `executedAt`, at
+  depth. Gov checked the bar when it executed, so the votes are counted again only while its signer-set copy is the one
+  that stood then; too few there is the critical alarm `decision-contradiction`. A proposal Gov no longer shows is left
+  unsigned and read again. The per-kind checks of the Certificate duties table follow. A decision
+  signed at 14 days or later raises `decision-expired` with the `relayer ctl propose` command. `bondRelease` refused by
+  Bonds is sent again hourly.
+- **Uphold.** For every appealed slash (Bonds' `getSlash`) whose false-claim record is in Custody or in the archive,
+  the relayer proposes (if no open or passed proposal stands), votes and executes the `uphold`. The slash ids are
+  walked in bounded parts up to the next slash id of Bonds' snapshot; an evicted id is skipped.
+- **Vault actions.** The applied actions are those the vault's own events show (`CapSet`, `GasParamsSet`,
+  `MigrationSet`, `MinDepositSet`, read from `vault_deploy_block` on, matched in order with `getApproved`; an event of
+  an evicted action is passed over). At the vault's next nonce the first approved action after the last applied one, by
+  `seq`, that the vault would take at the finalized block is signed; one it would not take raises the critical alarm
+  `vault-action-unusable`, and with none nothing is signed. A signed message stays while the vault would take it;
+  else another takes its place (these five kinds only). Every signature is an update file
+  (`updates/<kind>-<nonce>.json`), also the one of a signer set; `loops.SignAndPublish` is what the CLI uses.
+- **Submitter.** Sends what reached its signatures after a random 0-120 s, from the next nonce of the vault: the most
+  signed message first, then the others (three a step; a refused one rests 10 minutes). Founder signatures are counted
+  from `founders()`. Below
+  `min_submitter_pol` it raises `pol-low`; below an estimated cost it waits. It refreshes the pause state every cycle
+  and sends `pokePending` as soon as a pending change matures.
+- **Restarts.** Give `evm.NewSubmitterWithLog` the log `loops.NewSentLog(store)`: it keeps the sent transactions and the
+  last agreed pause state.
+
+### Pause interface (for the watchdog)
+
+`loops.PauseStep(ctx, env, wanted)`: call it every cycle, `wanted` true while a reason to pause stands. It signs one
+pause at a time, only when the vault allows this relayer one (member; not paused, or not yet a pauser of the episode;
+cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
+the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
+for the balance. The gas limit of a pause comes from the last agreed reading of the
+vault's pending changes alone (small for 7 days after it), never from what a source answers to a transaction; the alarm
+`pause-state-old` says that reading is over 24 h old (critical from 5 days, or with none after the first hour), and
+`pause-submitter-funds` is raised at once, pause or not, while a pause would take the full limit and the balance does
+not cover its cost. `SubmitterStep` does this also after a failed `Refresh`.
+
 ## Attestations
 
 `internal/attest` holds the rules; `loops.ReportsStep`, `ConditionsStep` and `VotersStep` run them (spec 5.9, 8.5).

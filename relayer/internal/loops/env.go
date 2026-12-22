@@ -63,6 +63,10 @@ type StoreAPI interface {
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
 	RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
+	ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
+	VaultSig(kind string, nonce uint64) (hash [32]byte, sig [65]byte, ok bool, err error)
+	RecordPauseSig(signer common.Address, nonce, deadline uint64, msgHash [32]byte, sig [65]byte, nowS uint64) error
+	PauseSig(signer common.Address, nonce uint64) (hash [32]byte, deadline uint64, sig [65]byte, ok bool, err error)
 	RecordWithdrawal(w store.Signed) error
 	SignedWithdrawal(id uint64) (store.Signed, bool, error)
 	SetClaimed(id uint64) error
@@ -136,6 +140,8 @@ type Env struct {
 	// DialRemote is the node API a relayer record names, for the full-node check; nil is DialCandidate (tests set it).
 	// PartBudget bounds one step's share of the reading of the conditions; 0 is 5 s.
 	PartBudget time.Duration
+	// pauseSince is when the submitter step first ran in this process.
+	pauseSince time.Time
 	DialRemote func(addr string) credits.Chain
 
 	// Refreshed each cycle; all zero after a failed Refresh.

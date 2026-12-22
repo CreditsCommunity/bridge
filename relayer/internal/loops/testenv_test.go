@@ -108,6 +108,7 @@ func (e *env) start(t *testing.T) {
 			s, err := w.Chain().Sync(ctx)
 			return s.LastBlock, err
 		},
+		Decisions: func(ctx context.Context) ([]cert.Fact, error) { return e.L.Decisions(ctx) },
 	})
 	polygon, err := evm.NewMulti([]evm.Source{w.Source(0), w.Source(1)})
 	must(t, err)
@@ -131,6 +132,7 @@ func (e *env) start(t *testing.T) {
 		Ten:  e.Ten, Chain: w.Chain(), Watch: credits.NewWatch(w.Chain(), e.Store, 10, 100, w.Clock.Now),
 		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(e.I), Pipe: e.Pipe, Store: e.Store,
 		Pub: e.Pub, Peers: e.Peers, Signer: id.Signer, Clock: w.Clock, Rand: e.Rand, Faults: e.Faults, Cfg: cfg,
+		MemberURLs: func() map[common.Address]string { return e.urls },
 	}
 }
 
@@ -148,6 +150,18 @@ func (p clusterPeers) Cert(_ context.Context, base string, t cert.Type, key stri
 	f, ok, err := p.c.Envs[i].Pub.GetCert(t, key)
 	if err != nil || !ok {
 		return publish.CertFile{}, publish.ErrPeerNotFound
+	}
+	return f, nil
+}
+
+func (p clusterPeers) Update(_ context.Context, base, kind string, nonce uint64) (publish.UpdateFile, error) {
+	i, err := strconv.Atoi(base)
+	if err != nil {
+		return publish.UpdateFile{}, publish.ErrBadURL
+	}
+	f, ok, err := p.c.Envs[i].Pub.GetUpdate(kind, nonce)
+	if err != nil || !ok {
+		return publish.UpdateFile{}, publish.ErrPeerNotFound
 	}
 	return f, nil
 }

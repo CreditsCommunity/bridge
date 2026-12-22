@@ -78,6 +78,8 @@ const (
 	kindBond    = "8"
 	kindBlock   = "9"
 	kindReserve = "12"
+	// kindBondRelease is refused while Bonds' view is behind: sent again hourly, within the execution window.
+	kindBondRelease = "14"
 )
 
 // raisedBar is a bond or reserve decision to Bonds: the bar counts the ex-members whose bond Bonds still holds, which
@@ -85,6 +87,8 @@ const (
 func raisedBar(f cert.Fact, target cert.Target) bool {
 	return f.Type == cert.Decision && target == cert.TargetBonds && (f.Fields[1] == kindBond || f.Fields[1] == kindReserve)
 }
+
+func hourly(f cert.Fact) bool { return f.Type == cert.Decision && f.Fields[1] == kindBondRelease }
 
 // SubmitStep relays, in Order, each queued certificate to each of its targets that has not received it and whose copy
 // signed it enough. One failing certificate does not stop the others.
@@ -482,6 +486,9 @@ func (p *Pipeline) send(ctx context.Context, c contracts.Common, k id, t cert.Ta
 	if raisedBar(s.Fact, t) {
 		wait = barAgain
 	}
+	if hourly(s.Fact) {
+		wait = time.Hour
+	}
 	rec := store.RelayRec{State: store.RelaySent, Answer: old.Answer, AtMs: now, Refusals: old.Refusals,
 		RetryAtMs: now + wait.Milliseconds(), Signers: signers, CopyNonce: nonce}
 	if err := p.d.Store.SetRelayState(k.t, k.key, t, rec); err != nil {
@@ -576,6 +583,9 @@ func (p *Pipeline) refused(ctx context.Context, c contracts.Common, k id, t cert
 	rec.Refusals++
 	if !raisedBar(f, t) {
 		rec.RetryAtMs = rec.AtMs + backOff(rec.Refusals).Milliseconds()
+		if hourly(f) {
+			rec.RetryAtMs = rec.AtMs + time.Hour.Milliseconds()
+		}
 	}
 	rec.State, rec.Answer = store.RelayPending, "refused"
 	var ce *contracts.CallError

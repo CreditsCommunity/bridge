@@ -60,11 +60,12 @@ func (w *World) update(u evm.SignedUpdate) error {
 					vthrow("NotWithdrawOnly")
 				}
 				s.useNonce(5, m.Nonce)
-				if m.Target == (common.Address{}) || m.Target == w.vaultAddr {
+				if m.Target == (common.Address{}) || w.noCode[m.Target] || m.Target == w.vaultAddr {
 					vthrow("BadMigrationTarget")
 				}
 				w.verify(s, m, u.Sigs, s.threshold())
 				s.migrationTarget, s.migrationTime = m.Target, now+changeDelay
+				w.applied("migration", now, eip712.Migration{Target: m.Target})
 			})
 		}
 	case eip712.Cap:
@@ -110,15 +111,18 @@ func (w *World) update(u evm.SignedUpdate) error {
 		}
 	case eip712.GasParams:
 		if u.Kind == "gasparams" {
-			return w.vaultTx(func(s *vaultState, _ int64) {
+			return w.vaultTx(func(s *vaultState, now int64) {
 				s.useNonce(6, m.Nonce)
 				w.verify(s, m, u.Sigs, s.threshold())
 				s.setGas(m)
+				event := m
+				event.Nonce = 0
+				w.applied("gasparams", now, event)
 			})
 		}
 	case eip712.MinDeposit:
 		if u.Kind == "mindeposit" {
-			return w.vaultTx(func(s *vaultState, _ int64) {
+			return w.vaultTx(func(s *vaultState, now int64) {
 				s.useNonce(7, m.Nonce)
 				if m.Amount == nil || !m.Amount.IsInt64() || m.Amount.Int64() < 1_000_000 ||
 					m.Amount.Int64() > 1_000_000_000 {
@@ -126,6 +130,7 @@ func (w *World) update(u evm.SignedUpdate) error {
 				}
 				w.verify(s, m, u.Sigs, s.threshold())
 				s.minDeposit = m.Amount.Int64()
+				w.applied("mindeposit", now, eip712.MinDeposit{Amount: m.Amount})
 			})
 		}
 	}
@@ -273,6 +278,7 @@ func (w *World) setCap(s *vaultState, now int64, m eip712.Cap, sigs [][65]byte) 
 		c > 2*s.cap || d > 2*s.dailyCap {
 		vthrow("CapRule")
 	}
+	w.applied("cap", now, eip712.Cap{Cap: m.Cap, DailyCap: m.DailyCap})
 	s.pendingCap, s.pendingCapAt, s.pendingDaily, s.pendingDayAt = 0, 0, 0, 0
 	if c > s.cap {
 		s.pendingCap, s.pendingCapAt = c, now+changeDelay

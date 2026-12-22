@@ -372,6 +372,23 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
 
     stages.run("the founders' statuses reach the copies", w.sim.pump)
 
+    def members():
+        """The node wallets of Gov's copy now (a slashed or gone member is not in it)."""
+        held = b["Gov"].get("getSignerSet", cm.L(-1)).split("|")[2].split(",")
+        wallets = {m.split(":")[1] for m in held}
+        return [r.node for r in everyone if r.b58 in wallets]
+
+    def decide(kind, key="", value="", wait=True):
+        """World.govern by the members of now: all of them vote yes."""
+        gov, voting = b["Gov"], members()
+        pid = gov.ok(voting[0], "propose", cm.S(kind), cm.S(key), cm.S(value))
+        for node in voting:
+            gov.ok(node, "vote", cm.L(pid), cm.B(True))
+        if wait:
+            w.advance(hours=w.VOTING // 3_600_000)
+        assert gov.ok(b.submitter, "execute", cm.L(pid)) == "executed"
+        return pid
+
     def trading():
         w.ask(seller, 1000, "0.05")
         w.ask(seller, 500, "0.055")
@@ -551,7 +568,7 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         w.advance(days=3)
         b["Bonds"].ok(r.node, "appeal", cm.L(0), cm.S("0x" + "ab" * 32))
         bonds_state()
-        w.govern("reserve", "0", "uphold")
+        decide("reserve", "0", "uphold")
         w.sim.pump()
         everything()
         done_keys()
@@ -606,10 +623,10 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         # late: the flag makes the pausers Inactive. A pause declared unfounded raises the flag (reason 16)
         b["Token"].ok(nodes[2], "pause", cm.S("unfounded"))
         nonce = int(b["Token"].get("getPause").split("|")[1])
-        for i in range(max(2, -(-2 * len(b.relayers) // 3)) + 1):
+        for node in members():
             if b["Token"].get("getPause").split("|")[0] == "0":
                 break
-            b["Token"].ok(nodes[i], "approveUnpause", cm.L(nonce), cm.B(True))
+            b["Token"].ok(node, "approveUnpause", cm.L(nonce), cm.B(True))
         w.sim.pump()
         token_state()
         done_keys()
@@ -618,7 +635,7 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
 
     def blocked():
         w.sim.withhold = set()
-        w.govern("block", wait=False)
+        decide("block", wait=False)
         w.sim.pump()
         clock.advance(days=1)
         everything()

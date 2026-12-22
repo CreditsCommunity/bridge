@@ -315,6 +315,15 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   minted is then in the successful `mint` call of Mint's history (recipient, amount, `maxCsPrice`, transaction) and in
   the archived `mints` and `orders` records; comparing those is the watchdog's (`mint-hash`).
 
+## Burn relays
+
+`BurnStep` signs the `Burn` of Token's requests from Custody's next withdrawal on, in order, paused or not and
+whatever the watchdog says; the pipeline relays them to Custody strictly in order. It signs from the archive's final
+records (the cycle runs `Archive.Step` before it), so the depth counts from the head at which the archive first saw a
+request, never from before the block that made it, and a request that left Token is still certified. A final record
+that Token now shows otherwise is `burn-record-differs` and nothing after it is signed. A withheld `Burn` leaves the
+cursor where it is.
+
 ## Vault reader and submitter
 
 `evm.VaultReader` reads `UsdcVault` through every source at a finalized block number, as above. `ClaimEvents` rebuilds

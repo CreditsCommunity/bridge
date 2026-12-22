@@ -313,6 +313,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 		default:
 			if m := run.missing[n]; m != nil {
 				if run.quiet[n] {
+					e.alarmQuiet(run, n, s, m)
 					continue
 				}
 				e.alarm(AlarmSetUnboundKey, "critical", run.atThreshold(s), "nonce", n,
@@ -332,7 +333,9 @@ func SetsStep(ctx context.Context, e *Env) error {
 			case run.graced[n]:
 				e.alarm(AlarmSetGraceKey, "critical", true, "nonce", n)
 			case waived:
-				if !run.quiet[n] {
+				if run.quiet[n] {
+					e.alarmQuiet(run, n, s, run.missing[n])
+				} else {
 					e.alarm(AlarmSetUnboundKey, "nonce", n, "endedBy", by, "reason", why)
 				}
 				continue
@@ -344,6 +347,15 @@ func SetsStep(ctx context.Context, e *Env) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// alarmQuiet reports a set that has been waiting for a history to be read for longer than SetUnboundGrace.
+func (e *Env) alarmQuiet(run *setsRun, n uint64, s *recordedSet, m *cert.Member) {
+	if e.View.NowMs-s.atMs <= SetUnboundGrace.Milliseconds() {
+		return
+	}
+	e.alarm(AlarmSetUnboundKey, "critical", run.atThreshold(s), "nonce", n, "nodeWallet",
+		base58.Encode(m.NodeWallet[:]), "signer", m.Signer, "reason", "the history of Bonds is still not read")
 }
 
 // judgeScanning judges, reads on in the histories the judging needed, and judges again with what that gave.
@@ -439,6 +451,11 @@ func (e *Env) readBound(ctx context.Context, run *setsRun, m cert.Member) (bool,
 	answer, ok := run.answers[of]
 	if !ok {
 		run.wanted[of] = true
+		if s := e.scans[of]; s != nil {
+			if paid, ok := s.verdict(e.Health, e.Cfg.ProofDepth()); ok {
+				return !paid, nil
+			}
+		}
 		return false, errScanning
 	}
 	return answer.err == nil && !answer.paid, answer.err

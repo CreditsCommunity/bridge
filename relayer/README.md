@@ -700,10 +700,12 @@ the critical alarm `set-grace-key`. The 6 h of a pair of node wallet and key cou
 of recorded sets that hold it. A key that Bonds could not be read for is unaccounted but starts no grace; one whose part of
 Bonds' history is longer than a scan reads (10,000 pages, all answered) is unaccounted and the grace runs for it.
 The history is read over the steps: at most 20 pages and about 1 s of them per `SetsStep`, the keys by turns, those of
-the oldest unsigned sets first. A key still being read is unaccounted, starts no grace and raises nothing. After the
+the oldest unsigned sets first. A key still being read is unaccounted and starts no grace; a set that waits only for such keys raises
+`set-unbound-key` 6 h after its record. An answer is kept while its pass began at most 100 blocks before and no block
+is uncertain since, so keys read by turns are known together. After the
 first pass each step reads the newer rows before the key counts as bound. "Not paid" counts only from a pass begun
 at most 100 blocks before. While the head is not more than the proof depth past the last uncertain block, nothing counts
-and the rows from twice the confirmations below it are read again; a head that moved by more than the proof depth
+and the rows from the proof depth and twice the confirmations below it are read again; a head that moved by more than the proof depth
 between two steps drops the scan.
 Histories are read for sets not yet deep too. The scans are in memory: a restart begins
 them again.

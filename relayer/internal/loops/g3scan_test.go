@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -304,6 +305,9 @@ func TestReplacedHeadBlocksLetALongScanFinish(t *testing.T) {
 	c.rotate(t, 2, newKey(t))
 	e := c.Envs[0]
 	h := c.lengthen(t, e, 2000)
+	// the history is older than what a replaced block has read again
+	c.quiet(t, e)
+	c.quiet(t, e)
 	row := func(seq int64, i int32) credits.ContractTx {
 		return payment(h.of, [32]byte{9}, credits.TxID{Seq: seq, Index: i}, 1)
 	}
@@ -435,4 +439,59 @@ func (c *cluster) quiet(t *testing.T, e *env) {
 		c.jump(t, 0)
 		e.sets(t)
 	}
+}
+
+// twoRotations is a relayer with a page a step and two sets ahead of Bonds' copy: set 2 needs two history scans.
+func twoRotations(t *testing.T) (*cluster, *env) {
+	t.Helper()
+	c := newCluster(t, 4)
+	c.rotate(t, 2, newKey(t))
+	c.rotate(t, 3, newKey(t))
+	e := c.Envs[0]
+	e.refresh(t)
+	must(t, loops.BindRelayStep(ctx, e.L))
+	c.W.AdvanceCreditsBlocks(30)
+	e.L.SetStepPages(1)
+	return c, e
+}
+
+func TestTwoScanningKeysAreKnownTogether(t *testing.T) {
+	t.Parallel()
+	c, e := twoRotations(t)
+	for range 20 {
+		e.sets(t)
+		c.W.AdvanceCreditsBlocks(2)
+		c.jump(t, 0)
+	}
+	if !e.setSigned(t, 1) || !e.setSigned(t, 2) {
+		t.Fatal(e.setSigned(t, 1), e.setSigned(t, 2), e.L.Alarms)
+	}
+}
+
+// Cycles so far apart that every scan starts again: the set cannot be signed, and says so after the grace.
+func TestQuietSetAlarmsAfterTheGrace(t *testing.T) {
+	t.Parallel()
+	c, e := twoRotations(t)
+	for hour := range 10 {
+		e.sets(t)
+		if e.setSigned(t, 2) {
+			t.Fatal("two keys known from one page")
+		}
+		if got := e.alarm(loops.AlarmSetUnboundKey); hour < 5 && got || hour > 7 && !got {
+			t.Fatal("alarm", got, "at hour", hour)
+		}
+		c.jump(t, time.Hour)
+	}
+}
+
+// The mark is the highest block that changed: blocks further below it than twice the confirmations can have been
+// replaced too.
+func TestPaymentFarBelowTheMarkIsSeen(t *testing.T) {
+	t.Parallel()
+	c, e, h, head, row := watchCase(t)
+	h.added = []credits.ContractTx{row(head-15, [32]byte{9}, 1)}
+	e.setsAt(t, head, head) // the scan reads past the block of the payment to come; nothing is signed
+	h.added = append(h.added, row(head-50, c.W.Identities[2].NodeWallet, 100_000))
+	e.setsAt(t, head, head) // same mark
+	e.notSigned(t, head, head+50, head+101, head+111)
 }

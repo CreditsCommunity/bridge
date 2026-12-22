@@ -67,15 +67,27 @@ type keyScan struct {
 	// mark, is one that reads them.
 	uncertain, redo, lastHead int64
 	beganSettled              bool
+	// verdictHead is the head at the start of the last pass that gave an answer, 0 when none did; paid and verdictMark
+	// are that answer and the last uncertain block then.
+	verdictHead, verdictMark int64
+	paid                     bool
+}
+
+// verdict is the answer of an earlier step, for one that has not read so far: kept while its pass began at most
+// freshBlocks ago and the mark is settled and has not moved. So keys that are read by turns are known together.
+func (s *keyScan) verdict(h credits.Health, depth int64) (paid, ok bool) {
+	return s.paid, s.verdictHead > 0 && s.verdictMark == h.LastUncertain && h.Head-h.LastUncertain > depth &&
+		h.Head-s.verdictHead <= freshBlocks
 }
 
 // observe takes one step of the block watch. The last uncertain block is a maximum: while the head is not more than
-// depth (the proof depth) past it, blocks below it can be replaced without moving it, so every such step marks the
-// rows from 2*confirmations below the lower of the two, which the watch compares, to be read again. Past that, any
-// replaced block moves it.
+// depth (the proof depth) past it, blocks below it can be replaced without moving it, so every such step marks rows
+// to be read again. Past that, any replaced block moves it. It is the highest block that changed, and the watch looks
+// depth and 2*confirmations down: the rows from that far below the lower of mark and head are read again.
 func (s *keyScan) observe(h credits.Health, depth, confirmations int64) {
 	if h.Head-h.LastUncertain <= depth || h.LastUncertain != s.uncertain {
-		if cut := max(min(h.Head, h.LastUncertain)-2*confirmations, s.first, 1); s.redo == 0 || cut < s.redo {
+		cut := max(min(h.Head, h.LastUncertain)-depth-2*confirmations, s.first, 1)
+		if s.redo == 0 || cut < s.redo {
 			s.redo = cut
 		}
 	}
@@ -273,15 +285,22 @@ func (e *Env) scanPage(ctx context.Context, run *setsRun, of historyOf) (scanAns
 		rows = slices.Clone(s.calls)
 	}
 	paid, err := e.paidBond(ctx, s, of.key, rows)
-	if err != nil || paid {
-		return scanAnswer{paid, err}, true
+	if err != nil {
+		s.verdictHead = 0
+		return scanAnswer{err: err}, true
+	}
+	recent := e.Health.Head-s.beganHead <= freshBlocks && !(first && s.began != e.scanStep)
+	if s.beganSettled && !again && (paid || recent) {
+		s.verdictHead, s.verdictMark, s.paid = s.beganHead, s.uncertain, paid
+	}
+	if paid {
+		return scanAnswer{paid: true}, true
 	}
 	if !s.beganSettled {
 		// no pass counts before the mark settles: one a step is enough
 		return scanAnswer{err: errScanning}, true
 	}
-	old := first && s.began != e.scanStep || e.Health.Head-s.beganHead > freshBlocks
-	return scanAnswer{}, !again && !old
+	return scanAnswer{}, !again && recent
 }
 
 func (e *Env) newKeyScan(ctx context.Context, of historyOf) (*keyScan, error) {

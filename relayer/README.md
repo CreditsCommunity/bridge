@@ -46,3 +46,13 @@ parsed by hand, with no float and no exponent, and printed with 6 decimals. The 
 18 decimals: `CSFromAmount` and `CS.WholeCS` round towards minus infinity. `internal/period` derives hour, day,
 epoch and slot from block times in milliseconds; epochs are 7 days (168 slots) from the genesis `t0`, and the
 epoch is 0 before `t0`, as in the contracts. Values that do not fit panic instead of wrapping.
+
+## Configuration
+
+One TOML file; `config.example.toml` lists every key with its default. An
+unknown key is an error. `registry`, `bonds`, `polygon_wallet`, the node and
+Polygon key files and the directories are required; the other eight contract
+keys and `vault` stay empty until they are deployed. All key files must be
+inside `keys.dir`, which must be outside the node's data directory and outside
+the published directories. `polygon_wallet` must differ from the signing key's
+address.

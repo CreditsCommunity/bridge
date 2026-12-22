@@ -37,6 +37,14 @@ const (
 	selectorTries = 32
 )
 
+// ClaimCall is one call inside a transaction: of a trace, or the transaction itself.
+type ClaimCall struct {
+	To    common.Address
+	Input []byte
+	// Reverted: the call, or one above it, did not succeed.
+	Reverted bool
+}
+
 type claimSig struct {
 	Signer common.Address `json:"signer"`
 	Sig    hexutil.Bytes  `json:"sig"`
@@ -164,7 +172,8 @@ func (e *Env) unwrap(ctx context.Context, x *openClaim, ev evm.ClaimEvent) {
 		e.log().Warn("claim calls of a transaction", "tx", ev.TxHash, "error", err)
 		return
 	}
-	for _, data := range calls {
+	for _, call := range calls {
+		data := call.Input
 		if len(data) < 4 {
 			continue
 		}

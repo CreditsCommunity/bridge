@@ -2,6 +2,7 @@ package loops_test
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"slices"
 	"strconv"
@@ -14,6 +15,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -451,34 +455,224 @@ func claimCall(t *testing.T, claim eip712.Claim, sigs [][65]byte) []byte {
 	return data
 }
 
+// input is a transaction's own input, with the claim somewhere in it.
+func input(data []byte) func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
+	return func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
+		return []loops.ClaimCall{{Input: data}}, false, nil
+	}
+}
+
+// trace is a trace of the transaction with these calls.
+func trace(calls ...loops.ClaimCall) func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
+	return func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) { return calls, true, nil }
+}
+
+// wrappedFalse is a false claim signed by 0, 1 and 2 that came through another contract, and relayer 3's exit: it
+// returns the call the vault got.
+func wrappedFalse(t *testing.T) (*wcluster, *env, []byte) {
+	t.Helper()
+	c := newProver(t, 4)
+	e := c.Envs[1]
+	e.L.Vault = wrapped{c.W.VaultReader()}
+	claim := claimOf(100, 5*int64(usd))
+	data := claimCall(t, claim, c.W.SignClaim(claim, 0, 1, 2))
+	c.vaultClaim(t, claim, 0, 1, 2)
+	c.exit(t, 3)
+	c.due(t)
+	return c, e, data
+}
+
 // A trace gives the call the vault got: its signers are attributed. The wrapper's own input does not: it proves, and
 // the block stays.
 func TestWrappedClaimWithTraceAndWithInput(t *testing.T) {
 	t.Parallel()
 	for _, traced := range []bool{true, false} {
-		c := newProver(t, 4)
-		e := c.Envs[1]
-		e.L.Vault = wrapped{c.W.VaultReader()}
-		claim := claimOf(100, 5*int64(usd))
-		data := append([]byte{1, 2, 3, 4, 5}, claimCall(t, claim, c.W.SignClaim(claim, 0, 1, 2))...)
-		e.L.ClaimCalls = func(context.Context, common.Hash) ([][]byte, bool, error) {
-			if traced {
-				return [][]byte{data[5:]}, true, nil
-			}
-			return [][]byte{data}, false, nil
-		}
-		c.vaultClaim(t, claim, 0, 1, 2)
-		c.exit(t, 3)
-		c.due(t)
+		c, e, data := wrappedFalse(t)
 		if traced {
+			e.L.ClaimCalls = trace(loops.ClaimCall{To: c.W.VaultAddress(), Input: data})
 			c.granted(t, e, 3)
 		} else {
+			e.L.ClaimCalls = input(append([]byte{1, 2, 3, 4, 5}, data...))
 			c.refused(t, e, 3, "unattributed")
 		}
 		e.prove(t)
 		if _, ok := c.falseOf(t, 0); !ok {
 			t.Fatal(traced, "the signers of the call were not proved", e.L.Alarms, c.W.LastRefusal())
 		}
+	}
+}
+
+// Only a call to the vault that was not reverted counts, and of two differing ones neither.
+func TestTracedCallsThatDoNotAttribute(t *testing.T) {
+	t.Parallel()
+	for name, calls := range map[string]func(vault common.Address, data, other []byte) []loops.ClaimCall{
+		"reverted": func(v common.Address, data, _ []byte) []loops.ClaimCall {
+			return []loops.ClaimCall{{To: v, Input: data, Reverted: true}}
+		},
+		"another contract": func(_ common.Address, data, _ []byte) []loops.ClaimCall {
+			return []loops.ClaimCall{{To: common.Address{19: 1}, Input: data}}
+		},
+		"two differing": func(v common.Address, data, other []byte) []loops.ClaimCall {
+			return []loops.ClaimCall{{To: v, Input: data}, {To: v, Input: other}}
+		},
+	} {
+		c, e, data := wrappedFalse(t)
+		claim := claimOf(100, 5*int64(usd))
+		other := claimCall(t, claim, c.W.SignClaim(claim, 0, 1))
+		e.L.ClaimCalls = trace(calls(c.W.VaultAddress(), data, other)...)
+		f, ok, why := c.clearOf(t, e, 3)
+		if ok || !strings.Contains(why, "unattributed") {
+			t.Fatal(name, ok, why, f.Fields)
+		}
+	}
+}
+
+// blind is wrapped where the events do not give the claim either, as of a migration.
+type blind struct{ evm.VaultReader }
+
+func (b blind) ClaimEvents(ctx context.Context, from, to uint64) ([]evm.ClaimEvent, error) {
+	out, err := b.VaultReader.ClaimEvents(ctx, from, to)
+	for i := range out {
+		out[i].Sigs, out[i].Claim = nil, nil
+	}
+	return out, err
+}
+
+// The wrapper's input can hold any claim: one that fits Custody's record does not show what the vault got.
+func TestHintNeverAttributes(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[1]
+	e.L.Vault = blind{c.W.VaultReader()}
+	w := c.recordOne(t)
+	c.vaultClaim(t, w.Claim(), 0, 1, 2)
+	e.L.ClaimCalls = input(claimCall(t, w.Claim(), c.W.SignClaim(w.Claim(), 0, 1, 2)))
+	c.exit(t, 3)
+	c.due(t)
+	c.refused(t, e, 3, "unattributed")
+}
+
+// A source that does not answer marks nothing: the claim waits for it.
+func TestTraceNotAtHandIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	c, e, data := wrappedFalse(t)
+	e.L.ClaimCalls = func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
+		return nil, false, errors.New("rpc down")
+	}
+	c.refused(t, e, 3, "unattributed")
+	if e.alarm("false-claim-unattributed") {
+		t.Fatal("marked without an answer")
+	}
+	e.L.ClaimCalls = trace(loops.ClaimCall{To: c.W.VaultAddress(), Input: data})
+	c.granted(t, e, 3)
+}
+
+func TestLaterTraceRemovesTheMark(t *testing.T) {
+	t.Parallel()
+	c, e, data := wrappedFalse(t)
+	c.refused(t, e, 3, "unattributed")
+	if !e.alarm("false-claim-unattributed") {
+		t.Fatal(e.L.Alarms)
+	}
+	e.L.ClaimCalls = trace(loops.ClaimCall{To: c.W.VaultAddress(), Input: data})
+	c.granted(t, e, 3)
+	if e.alarm("false-claim-unattributed") {
+		t.Fatal("still marked", e.L.Alarms)
+	}
+}
+
+// relayRow is a relay of a set in Token's history whose payload names only strangers; known: it succeeded.
+func (c *wcluster) strangersRelay(t *testing.T, nonce uint64, index int32, known bool) []credits.ContractTx {
+	t.Helper()
+	members := []cert.Member{}
+	for i := range 3 {
+		k := newKey(t)
+		members = append(members, cert.Member{Signer: k.Address(), NodeWallet: [32]byte{31: byte(i + 1)},
+			EvmWallet: common.Address{19: 1}})
+	}
+	f, err := cert.NewSignerSet(nonce, members, false)
+	must(t, err)
+	info, err := c.W.Chain().Sync(ctx)
+	must(t, err)
+	token := c.W.Address(cert.TargetToken)
+	call := credits.ContractTx{ID: credits.TxID{Seq: info.LastBlock, Index: index}, Kind: credits.KindCall,
+		Source: c.W.Identities[0].NodeWallet, Target: token, Method: "relay", TimeMs: c.W.NowMs(),
+		Params: []*general.Variant{credits.VString("SignerSet"), credits.VString(f.FieldsText()),
+			credits.VString(f.Payload), credits.VString("")}}
+	rows := []credits.ContractTx{call}
+	if known {
+		rows = append(rows, credits.ContractTx{ID: credits.TxID{Seq: info.LastBlock, Index: index + 1},
+			Kind: credits.KindState, Source: token, Target: token, StartTx: call.ID, Success: true})
+	}
+	return rows
+}
+
+// The members are those of Registry's set of that nonce, not what a call's payload says.
+func TestPauseMembersNotFromThePayload(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	rows := c.strangersRelay(t, 1, 5, true)
+	c.W.AdvanceCreditsBlocks(1)
+	must(t, c.W.Token(3).PauseCall(ctx, "x"))
+	for _, i := range []int{0, 1, 2} {
+		must(t, c.W.Token(i).ApproveUnpause(ctx, 1, false))
+	}
+	c.exit(t, 3)
+	c.due(t)
+	c.jump(t, day)
+	e.L.Chain = merged{c.W.Chain(), c.W.Address(cert.TargetToken), rows}
+	c.granted(t, e, 3)
+}
+
+// A relay whose outcome is not known changes nothing yet.
+func TestPauseReplayWaitsForAnUnknownRelay(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	rows := c.strangersRelay(t, 50, 5, false)
+	c.exit(t, 3)
+	c.due(t)
+	e.L.Chain = merged{c.W.Chain(), c.W.Address(cert.TargetToken), rows}
+	e.refresh(t)
+	for range 20 {
+		_, ok, why, err := loops.BondClearOf(ctx, e.L, c.W.Identities[3].NodeWallet)
+		must(t, err)
+		if ok || !strings.Contains(why, "reading") {
+			t.Fatal(ok, why)
+		}
+	}
+}
+
+// A full level that runs out leaves the single level: the episode ends with Unpaused.
+func TestVaultPauseEndsOnlyWithUnpaused(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	logs := &[]types.Log{}
+	polygon, err := evm.NewMulti([]evm.Source{pauseLogs{c.W.Source(0), logs}, pauseLogs{c.W.Source(1), logs}})
+	must(t, err)
+	e.L.Polygon = polygon
+	c.finalize()
+	full := uint64(c.W.NowMs()/1000) + 72*3600
+	*logs = append(*logs, c.pauseApplied(t, e, c.W.Identities[3].Signer.Address(), 0, 1),
+		c.pauseApplied(t, e, c.W.Identities[2].Signer.Address(), full, 2))
+	c.jump(t, 4*day)
+	c.exit(t, 3)
+	c.due(t)
+	c.refused(t, e, 3, "pause open")
+	c.finalize()
+	*logs = append(*logs, c.unpaused(t, e, 3))
+	end := c.W.NowMs()
+	c.finalize()
+	c.jump(t, 60*day)
+	f := c.granted(t, e, 3)
+	b := c.bond(t, 3)
+	at, err := strconv.ParseInt(f.Fields[2], 10, 64)
+	must(t, err)
+	// about 34 days of pause, far more than the 72 hours of the full level
+	if at < max(b.ExitAtMs, b.RemovedFromVaultAt)+30*86_400_000+(end-int64(full-72*3600)*1000)-3_600_000 {
+		t.Fatal(at, end, b)
 	}
 }
 

@@ -363,3 +363,22 @@ func TestOneBadPeerFileDoesNotStopTheOthers(t *testing.T) {
 		t.Fatal(one, two)
 	}
 }
+
+// Claims that are Custody's, or cannot be judged yet, do not hide a false one behind them: neither of the same signer
+// nor of another.
+func TestFalseClaimBehindManyIsProved(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	for id := range uint64(6) {
+		c.serve(t, 1, claimOf(id, 1))
+	}
+	c.serve(t, 1, claimOf(64, 1))
+	sig := c.W.SignClaim(claimOf(65, 1), 2)[0]
+	must(t, c.Envs[1].Pub.PutClaim(claimFile(c, claimOf(65, 1), c.W.Identities[2].Signer.Address(), sig)))
+	c.Envs[0].prove(t)
+	_, one := c.falseOf(t, 1)
+	_, two := c.falseOf(t, 2)
+	if !one || !two {
+		t.Fatal(one, two, c.Envs[0].L.Alarms)
+	}
+}

@@ -185,7 +185,7 @@ type Env struct {
 
 	// ClaimCalls are the calls of the vault's claim made inside transaction tx, from a trace (traced), else tx's raw
 	// input, which only hints at them. nil: neither is read.
-	ClaimCalls func(ctx context.Context, tx common.Hash) (calls [][]byte, traced bool, err error)
+	ClaimCalls func(ctx context.Context, tx common.Hash) (calls []ClaimCall, traced bool, err error)
 	pauses     credits.Scanner // of Token, for BondClear; a pass in progress lives here
 	// guard is what the last watchdog run found, for MayUnpauseToken.
 	guard guard

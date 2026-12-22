@@ -47,6 +47,10 @@ const (
 	slashesPerRun = 256
 	// mintIds are the ids on each side of Mint's mintedBelow whose records give the orphan marks.
 	mintIds = 256
+	// markLagMs is how late a mark may be first seen: a longer pause between two reads breaks the watched window.
+	markLagMs = 3_600_000
+	// markKeptMs is how long the time of a mark is kept.
+	markKeptMs = 8 * dayMillis
 	// episodeKeptMs is how long a pause episode is remembered; unfoundedMs is how long its flag stands.
 	episodeKeptMs = 90 * dayMillis
 	unfoundedMs   = 30 * dayMillis
@@ -67,12 +71,49 @@ type episode struct {
 	LastSeenMs int64
 }
 
+// verdict is what a re-derivation says of a source record.
+type verdict int
+
+const (
+	// notAtHand: an input cannot be read, or this relayer did not see the period. Nothing is signed; it is tried again.
+	notAtHand verdict = iota
+	// agrees: sign.
+	agrees
+	// contradicts: never sign, and alarm.
+	contradicts
+)
+
+func verdictOf(ok bool) verdict {
+	if ok {
+		return agrees
+	}
+	return contradicts
+}
+
+// missing warns that a fact is not signed for want of an input.
+func (e *Env) missing(input string, args ...any) {
+	e.log().Warn("not signed: an input is not at hand", append([]any{"missing", input}, args...)...)
+}
+
+// seenOn is a flag of Token as last seen on.
+type seenOn struct {
+	Seq  uint64
+	AtMs int64
+}
+
 // factBook is what a step keeps between cycles.
 type factBook struct {
 	Pending map[string]pendingFact `json:",omitempty"`
 	// Tried is the day a paid read or call was last made for a subject.
 	Tried    map[string]uint64   `json:",omitempty"`
 	Episodes map[uint64]*episode `json:",omitempty"`
+	// Ons are Token's flags seen on, by node wallet (base58).
+	Ons map[string]seenOn `json:",omitempty"`
+	// Marks are the orphan marks seen, "mintId:nodeWallet" to the block time first seen (0 once older than 8 days); the
+	// records have been read without a break from MarksSince to MarksAt.
+	Marks      map[string]int64 `json:",omitempty"`
+	MarksSince int64            `json:",omitempty"`
+	MarksAt    int64            `json:",omitempty"`
 
 	name  string
 	fresh []string // added by this step, still without a head
@@ -97,6 +138,12 @@ func (e *Env) book(name string) (*factBook, error) {
 	}
 	if b.Episodes == nil {
 		b.Episodes = map[uint64]*episode{}
+	}
+	if b.Ons == nil {
+		b.Ons = map[string]seenOn{}
+	}
+	if b.Marks == nil {
+		b.Marks = map[string]int64{}
 	}
 	return b, nil
 }
@@ -305,9 +352,9 @@ func StatusStep(ctx context.Context, e *Env) error {
 	return e.signDue(ctx, b)
 }
 
-// agrees reports that s is what the record r shows; a wallet without a record holds only the status of a record that
+// recordAgrees reports that s is what the record r shows; a wallet without a record holds only the status of a record that
 // Registry compacts.
-func agrees(s cert.StatusValues, r contracts.Relayer, held bool) bool {
+func recordAgrees(s cert.StatusValues, r contracts.Relayer, held bool) bool {
 	if !held {
 		return s.Status == contracts.RelayerRejected || s.Status == contracts.RelayerCancelled ||
 			s.Status == contracts.RelayerExited
@@ -329,7 +376,7 @@ func (e *Env) status(ctx context.Context, b *factBook, w *knownWallets, node [32
 		return err
 	}
 	r, held := w.records[node]
-	if !agrees(s, r, held) {
+	if !recordAgrees(s, r, held) {
 		// the two were read at different times: again, together
 		relayers, err := e.Ten.Registry.Relayers(ctx)
 		if err != nil {
@@ -344,7 +391,7 @@ func (e *Env) status(ctx context.Context, b *factBook, w *knownWallets, node [32
 		if held {
 			r = relayers[i]
 		}
-		if !agrees(again, r, held) {
+		if !recordAgrees(again, r, held) {
 			e.alarm(AlarmStatusDiffers, "nodeWallet", base58.Encode(node[:]), "seq", s.Seq)
 			return nil
 		}
@@ -382,14 +429,8 @@ func (e *Env) flagGetters() (out []flagGetter) {
 	return out
 }
 
-// flagRun is what one FlagStep reads once.
-type flagRun struct {
-	mints     []contracts.MintRecord
-	mintsRead bool
-}
-
-// FlagStep signs each flag change its own reading gives (plan Decision 14), and calls updateStatus for a record whose
-// status does not follow from its reasons.
+// FlagStep signs each flag change its own reading agrees with (plan Decision 14), and calls updateStatus for a record
+// whose status does not follow from its reasons.
 func FlagStep(ctx context.Context, e *Env) error {
 	if e.Ten.Registry == nil || e.View.NowMs == 0 {
 		return nil
@@ -403,13 +444,16 @@ func FlagStep(ctx context.Context, e *Env) error {
 		return err
 	}
 	e.watchPause(b)
-	run := &flagRun{}
+	complete, err := e.watchMarks(ctx, b)
+	if err != nil {
+		return err
+	}
 	for _, node := range w.visit {
 		for _, g := range e.flagGetters() {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err := e.flag(ctx, b, run, w, node, g); err != nil {
+			if err := e.flag(ctx, b, complete, w, node, g); err != nil {
 				e.unreadable(err, "source", g.source.String(), "nodeWallet", base58.Encode(node[:]))
 			}
 		}
@@ -424,10 +468,133 @@ func (e *Env) watchPause(b *factBook) {
 	if p := e.View.TokenPause; p.Kind != 0 {
 		b.Episodes[p.Nonce] = &episode{State: p, LastSeenMs: e.View.NowMs}
 	}
-	maps.DeleteFunc(b.Episodes, func(_ uint64, x *episode) bool { return x.LastSeenMs < e.View.NowMs-episodeKeptMs })
+	old := e.View.NowMs - episodeKeptMs
+	maps.DeleteFunc(b.Episodes, func(_ uint64, x *episode) bool { return x.LastSeenMs < old })
+	maps.DeleteFunc(b.Ons, func(_ string, x seenOn) bool { return x.AtMs < old })
 }
 
-func (e *Env) flag(ctx context.Context, b *factBook, run *flagRun, w *knownWallets, node [32]byte,
+// watchMarks reads the records around Mint's watermark and notes each orphan mark the first time it is seen: Mint
+// counts a mark from the report, which no getter dates, and keeps it over a change of the signer set. complete is
+// false when a record of that range could not be read, or was evicted before this relayer archived it.
+func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err error) {
+	if e.Ten.Mint == nil {
+		return false, nil
+	}
+	now := e.View.NowMs
+	below, err := e.Ten.Mint.MintedBelow(ctx)
+	if err != nil {
+		e.unreadable(err, "getter", "mintedBelow")
+		return false, nil
+	}
+	set := e.View.Copies[cert.TargetMint]
+	complete = len(set.Members) > 0
+	first := below - min(below, mintIds)
+	for id := first; id < below+mintIds; id++ {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		r, err := e.Ten.Mint.MintRecord(ctx, id)
+		if err != nil {
+			e.unreadable(err, "mint", id)
+			complete = false
+			continue
+		}
+		if r.Status == 2 {
+			_, _, _, ok, err := e.Store.Record("mints", id)
+			if err != nil {
+				return false, fmt.Errorf("loops: %w", err)
+			}
+			complete = complete && ok
+		}
+		// a record minted before the set took over is frozen: its mask gets no new mark, and may be over another set
+		if r.Status != 1 || r.TimeMs <= set.AppliedAtMs {
+			continue
+		}
+		for _, node := range MarkedWallets(r, set.Members) {
+			k := strconv.FormatUint(id, 10) + ":" + base58.Encode(node[:])
+			if _, ok := b.Marks[k]; !ok {
+				b.Marks[k] = now
+			}
+		}
+	}
+	for k, at := range b.Marks {
+		id, _, _ := strings.Cut(k, ":")
+		if n, err := strconv.ParseUint(id, 10, 64); err != nil || n < first {
+			delete(b.Marks, k) // not read any more
+		} else if at < now-markKeptMs {
+			b.Marks[k] = 0 // kept so that it is not seen as new
+		}
+	}
+	if b.MarksAt == 0 || now-b.MarksAt > markLagMs {
+		b.MarksSince = now
+	}
+	b.MarksAt = now
+	return complete, nil
+}
+
+// orphanVerdict judges Mint's flag v of node by the marks seen.
+func orphanVerdict(b *factBook, complete bool, node [32]byte, v contracts.Flag) (verdict, string) {
+	suffix := ":" + base58.Encode(node[:])
+	var seen []int64
+	for k, at := range b.Marks {
+		if strings.HasSuffix(k, suffix) {
+			seen = append(seen, at)
+		}
+	}
+	from := v.AtMs - weekDays*dayMillis
+	whole := complete && b.MarksSince > 0 && b.MarksSince <= from
+	switch {
+	case v.On && OrphanFlag(seen, from, math.MaxInt64):
+		return agrees, ""
+	case !v.On && OrphanFlag(seen, from+markLagMs, v.AtMs):
+		return contradicts, ""
+	case !whole:
+		return notAtHand, "the mint records of the whole 7 days"
+	case v.On:
+		return contradicts, ""
+	case OrphanFlag(seen, from, v.AtMs):
+		return notAtHand, "the time of a mark at the edge of the 7 days"
+	}
+	return agrees, ""
+}
+
+// pauserOf reports an observed episode that made node a pauser and fits a flag raised at atMs; since is its start.
+func pauserOf(b *factBook, node [32]byte, atMs int64) (since int64, ok bool) {
+	for _, x := range b.Episodes {
+		if UnfoundedFlag(x.State, node) && x.State.SinceMs <= atMs && x.LastSeenMs > atMs-unfoundedMs &&
+			x.State.SinceMs >= since {
+			since, ok = x.State.SinceMs, true
+		}
+	}
+	return since, ok
+}
+
+// pauseVerdict judges Token's flag v of node. Off needs the flag seen on and its episode: the flag stands 30 days.
+func pauseVerdict(b *factBook, node [32]byte, v contracts.Flag) (verdict, string) {
+	if v.On {
+		if _, ok := pauserOf(b, node, v.AtMs); !ok {
+			return notAtHand, "the pause episode"
+		}
+		return agrees, ""
+	}
+	on, seen := b.Ons[base58.Encode(node[:])]
+	if !seen || on.Seq >= v.Seq {
+		return notAtHand, "the flag as it was on"
+	}
+	since, ok := pauserOf(b, node, on.AtMs)
+	switch {
+	case !ok:
+		return notAtHand, "the pause episode"
+	case v.AtMs >= on.AtMs+unfoundedMs:
+		return agrees, ""
+	case v.AtMs < since+unfoundedMs:
+		return contradicts, ""
+	}
+	// the episode ended somewhere between its start and the raising of the flag
+	return notAtHand, "the end of the pause episode"
+}
+
+func (e *Env) flag(ctx context.Context, b *factBook, complete bool, w *knownWallets, node [32]byte,
 	g flagGetter) error {
 	v, err := g.get(ctx, node, g.reason)
 	if err != nil || v.Seq == 0 {
@@ -440,126 +607,94 @@ func (e *Env) flag(ctx context.Context, b *factBook, run *flagRun, w *knownWalle
 	if err != nil {
 		return err
 	}
+	if g.source == cert.TargetToken && v.On {
+		b.Ons[base58.Encode(node[:])] = seenOn{Seq: v.Seq, AtMs: v.AtMs}
+	}
 	if known, err := e.known(b, f); err != nil || known {
 		return err
 	}
 	if cd, err := e.Ten.Registry.CertDone(ctx, cert.RelayerFlag, f.Key()); err != nil || cd.State != "none" {
 		return err
 	}
-	on, ok, paid, err := e.deriveFlag(ctx, b, run, w, node, g.source, v)
-	if err != nil {
-		return err
+	var say verdict
+	var lacks, paid string
+	switch g.source {
+	case cert.TargetToken:
+		say, lacks = pauseVerdict(b, node, v)
+	case cert.TargetMint:
+		say, lacks = orphanVerdict(b, complete, node, v)
+	case cert.TargetAttest:
+		say, lacks, paid = e.conditionsVerdict(ctx, b, w, node, v)
+	case cert.TargetTally:
+		// getDigests names mirror slots and no getter of Tally says whose a slot is: the source record is all there is
+		say = agrees
+	case cert.TargetRewards:
+		say, lacks = e.participationVerdict(ctx, node, v)
 	}
-	if !ok {
-		return nil
+	args := []any{"source", g.source.String(), "nodeWallet", base58.Encode(node[:]), "seq", v.Seq, "on", v.On}
+	switch say {
+	case agrees:
+		b.observe(f, paid)
+	case contradicts:
+		e.alarm(AlarmFlagUnderived, args...)
+	case notAtHand:
+		if lacks != "" {
+			e.missing(lacks, args...)
+		}
 	}
-	if on != v.On {
-		e.alarm(AlarmFlagUnderived, "source", g.source.String(), "nodeWallet", base58.Encode(node[:]), "seq", v.Seq,
-			"on", v.On)
-		return nil
-	}
-	b.observe(f, paid)
 	return nil
 }
 
-// deriveFlag is what the source's inputs give for the flag v; ok is false when they are not at hand (now, or at all).
-func (e *Env) deriveFlag(ctx context.Context, b *factBook, run *flagRun, w *knownWallets, node [32]byte,
-	source cert.Target, v contracts.Flag) (on, ok bool, paid string, err error) {
-	switch source {
-	case cert.TargetToken:
-		for _, x := range b.Episodes {
-			on = on || UnfoundedFlag(x.State, node) && x.State.SinceMs <= v.AtMs && x.LastSeenMs > v.AtMs-unfoundedMs
-		}
-		return on, true, "", nil
-	case cert.TargetMint:
-		records, err := e.mintRecords(ctx, run)
-		if err != nil {
-			return false, false, "", err
-		}
-		return OrphanFlag(records, e.View.Copies[cert.TargetMint].Members, node, v.AtMs), true, "", nil
-	case cert.TargetAttest:
-		r, held := w.records[node]
-		subject := "conditions/" + strconv.FormatUint(r.ID, 10) + "/" + strconv.FormatUint(v.Seq, 10)
-		if !held || e.tried(b, subject) {
-			return false, false, "", nil
-		}
-		c, err := e.Ten.Attest.Conditions(ctx, r.ID)
-		if errors.Is(err, contracts.ErrTimedBudget) {
-			return false, false, "", nil
-		}
-		e.try(b, subject)
-		if err != nil {
-			return false, false, "", err
-		}
-		if c.NodeWallet != node {
-			return false, false, "", nil
-		}
-		return ConditionsFlag(c), true, subject, nil
-	case cert.TargetRewards:
-		on, ok, err = e.participationFlag(ctx, node, v.AtMs)
-		return on, ok, "", err
+// conditionsVerdict judges Attest's flag by getConditions, a paid read. The getter shows the run's start and the last
+// accepted day, not how many of its days were decided: it can contradict the flag, not prove it.
+func (e *Env) conditionsVerdict(ctx context.Context, b *factBook, w *knownWallets, node [32]byte,
+	v contracts.Flag) (say verdict, lacks, paid string) {
+	r, held := w.records[node]
+	if !held {
+		return notAtHand, "the relayer id of a wallet without a record", ""
 	}
-	// Tally's digests name mirror slots, and no getter of Tally says whose a slot is
-	e.alarm(AlarmFlagUnderived, "source", source.String(), "nodeWallet", base58.Encode(node[:]), "seq", v.Seq)
-	return false, false, "", nil
-}
-
-// mintRecords are the records around Mint's watermark, live or, once evicted, archived, of the current signer set:
-// the masks of an earlier one cannot be read.
-func (e *Env) mintRecords(ctx context.Context, run *flagRun) ([]contracts.MintRecord, error) {
-	if run.mintsRead {
-		return run.mints, nil
+	subject := "conditions/" + strconv.FormatUint(r.ID, 10) + "/" + strconv.FormatUint(v.Seq, 10)
+	if e.tried(b, subject) {
+		return notAtHand, "", "" // said when it was read
 	}
-	below, err := e.Ten.Mint.MintedBelow(ctx)
+	c, err := e.Ten.Attest.Conditions(ctx, r.ID)
+	if errors.Is(err, contracts.ErrTimedBudget) {
+		return notAtHand, "getConditions: the daily budget", ""
+	}
+	e.try(b, subject)
 	if err != nil {
-		return nil, err
+		return notAtHand, "getConditions: " + err.Error(), ""
 	}
-	since := e.View.Copies[cert.TargetMint].AppliedAtMs
-	for id := below - min(below, mintIds); id < below+mintIds; id++ {
-		r, err := e.Ten.Mint.MintRecord(ctx, id)
-		if err != nil {
-			e.unreadable(err, "mint", id)
-			continue
-		}
-		if r.Status != 1 {
-			raw, _, _, ok, err := e.Store.Record("mints", id)
-			if err != nil {
-				return nil, fmt.Errorf("loops: %w", err)
-			}
-			if !ok {
-				continue
-			}
-			if err := json.Unmarshal(raw, &r); err != nil {
-				e.unreadable(err, "mint", id)
-				continue
-			}
-		}
-		if r.TimeMs > since {
-			run.mints = append(run.mints, r)
-		}
+	if c.NodeWallet != node {
+		return notAtHand, "the conditions of this wallet", ""
 	}
-	run.mintsRead = true
-	return run.mints, nil
+	return verdictOf(ConditionsFlag(c) == v.On), "", subject
 }
 
-// participationFlag is the flag from the Participation facts of the two epochs closed before atMs, when Rewards set
-// it. ok is false without the genesis time, or without a fact of the later one.
-func (e *Env) participationFlag(ctx context.Context, node [32]byte, atMs int64) (on, ok bool, err error) {
+// participationVerdict judges Rewards' flag by the Participation facts of the two epochs closed before it was set.
+func (e *Env) participationVerdict(ctx context.Context, node [32]byte, v contracts.Flag) (verdict, string) {
 	g := e.View.Genesis
-	if g == nil || g.T0 > math.MaxInt64 || atMs < int64(g.T0) {
-		return false, false, nil
+	if g == nil || g.T0 > math.MaxInt64 || v.AtMs < int64(g.T0) {
+		return notAtHand, "the genesis time"
 	}
-	current := period.Epoch(atMs, int64(g.T0))
+	current := period.Epoch(v.AtMs, int64(g.T0))
 	var last2 [2][]cert.PartEntry
 	for i := range last2 {
 		if current < uint64(i)+1 {
 			break
 		}
+		var err error
 		if last2[i], err = e.participationOf(ctx, current-uint64(i)-1); err != nil {
-			return false, false, err
+			return notAtHand, err.Error()
+		}
+		if len(last2[i]) == 0 {
+			return notAtHand, "the participation of epoch " + strconv.FormatUint(current-uint64(i)-1, 10)
 		}
 	}
-	return ParticipationFlag(last2, node), len(last2[0]) > 0, nil
+	if current == 0 {
+		return notAtHand, "a closed epoch"
+	}
+	return verdictOf(ParticipationFlag(last2, node) == v.On), ""
 }
 
 // participationOf are the entries of the epoch's facts: those this relayer signed, else the source's own record.
@@ -833,11 +968,13 @@ func (e *Env) conditionsDay(ctx context.Context, b *factBook, day uint64) error 
 	for _, id := range ids {
 		c, err := e.Ten.Attest.Conditions(ctx, id)
 		if errors.Is(err, contracts.ErrTimedBudget) {
+			e.missing("getConditions: the daily budget", "conditionsDay", day)
 			return nil // read again when the budget allows
 		}
 		if err != nil {
 			e.try(b, subject)
-			return err
+			e.missing("getConditions: "+err.Error(), "conditionsDay", day)
+			return nil
 		}
 		states = append(states, c)
 	}
@@ -850,7 +987,7 @@ func (e *Env) conditionsDay(ctx context.Context, b *factBook, day uint64) error 
 	return nil
 }
 
-// outcome keeps the VoteOutcome of r's application when getApplication, a paid read, gives the same one.
+// outcome keeps the VoteOutcome of r's application when getApplication, a paid read, is consistent with it.
 func (e *Env) outcome(ctx context.Context, b *factBook, r contracts.Relayer) error {
 	f, ok, err := e.Ten.Tally.VoteOutcome(ctx, r.ID)
 	if err != nil || !ok || f.Fields[1] != strconv.FormatInt(r.VoteStartMs, 10) {
@@ -868,18 +1005,21 @@ func (e *Env) outcome(ctx context.Context, b *factBook, r contracts.Relayer) err
 	}
 	app, found, err := e.Ten.Tally.Application(ctx, r.ID)
 	if errors.Is(err, contracts.ErrTimedBudget) {
+		e.missing("getApplication: the daily budget", "relayerId", r.ID)
 		return nil
 	}
 	e.try(b, subject)
 	if err != nil || !found {
-		return err
+		e.missing("getApplication", "relayerId", r.ID, "error", err)
+		return nil
 	}
-	passed, at := f.Fields[2] == "1", f.Fields[3]
-	got, gotAt := VotePassed(app, int(min(app.N, math.MaxInt32)), int(min(app.E, math.MaxInt32)))
-	over := e.View.NowMs >= app.VoteEndMs
-	if uint64(app.VoteStartMs) != uint64(r.VoteStartMs) || got != passed || strconv.FormatUint(gotAt, 10) != at ||
-		!passed && !over {
-		e.alarm(AlarmOutcomeUnderived, "relayerId", r.ID, "passed", passed)
+	passed := f.Fields[2] == "1"
+	at, err := strconv.ParseUint(f.Fields[3], 10, 64)
+	if err != nil {
+		return fmt.Errorf("loops: vote outcome passed at: %w", err)
+	}
+	if !OutcomeConsistent(app, r.ID, r.VoteStartMs, passed, at, e.View.NowMs) {
+		e.alarm(AlarmOutcomeUnderived, "relayerId", r.ID, "passed", passed, "decided", app.Decided)
 		return nil
 	}
 	b.observe(f, subject)

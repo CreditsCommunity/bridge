@@ -323,6 +323,21 @@ func TestFlagOffCarriedAtMajority(t *testing.T) {
 func fourOrphans(t *testing.T) (c *cluster, f contracts.Flag) {
 	t.Helper()
 	c = newCluster(t, 7)
+	return c, c.orphans(t)
+}
+
+// watch runs FlagStep in e every hour for a week: it has then seen Mint's records over a whole window.
+func (c *cluster) watch(t *testing.T, e *env) {
+	t.Helper()
+	for range 7*24 + 6 {
+		c.W.Advance(59 * time.Minute)
+		must(t, c.W.PrimeStore(e.Store, 200))
+		e.do(t, loops.FlagStep)
+	}
+}
+
+func (c *cluster) orphans(t *testing.T) contracts.Flag {
+	t.Helper()
 	for range 5 {
 		c.W.Deposit(user(1), 100*usd, 0)
 	}
@@ -344,13 +359,14 @@ func fourOrphans(t *testing.T) (c *cluster, f contracts.Flag) {
 	if !f.On {
 		t.Fatal(f)
 	}
-	return c, f
+	return f
 }
 
 // mintTen keeps the embedded field from hiding Mint's method of the same name.
 type (
 	mintTen   = contracts.Mint
 	attestTen = contracts.Attest
+	tallyTen  = contracts.Tally
 )
 
 type hiddenMark struct{ mintTen }
@@ -365,15 +381,22 @@ func (h hiddenMark) MintRecord(ctx context.Context, id uint64) (contracts.MintRe
 
 func TestOrphanFlagRederived(t *testing.T) {
 	t.Parallel()
-	c, f := fourOrphans(t)
-	fact := c.flagFact(t, cert.TargetMint, 4, 8, f)
+	c := newCluster(t, 7)
 	three := c.Envs[1]
 	three.L.Ten.Mint = hiddenMark{three.L.Ten.Mint}
+	c.watch(t, three)
+	f := c.orphans(t)
+	fact := c.flagFact(t, cert.TargetMint, 4, 8, f)
+	c.jump(t, 0)
+	three.do(t, loops.FlagStep)
+	if !three.alarm(loops.AlarmFlagUnderived) {
+		t.Fatal("3 marks over a whole window", three.L.Alarms)
+	}
 	c.atDepth(t, c.Envs[:2], loops.FlagStep)
 	if _, ok := c.Envs[0].signedKey(t, cert.RelayerFlag, fact.Key()); !ok {
 		t.Fatal("4 marks: not signed", c.Envs[0].L.Alarms)
 	}
-	if _, ok := three.signedKey(t, cert.RelayerFlag, fact.Key()); ok || !three.alarm(loops.AlarmFlagUnderived) {
+	if _, ok := three.signedKey(t, cert.RelayerFlag, fact.Key()); ok {
 		t.Fatal("3 marks: signed")
 	}
 }
@@ -466,6 +489,7 @@ type attestFlag struct {
 	at    int64
 	state contracts.ConditionsState
 	reads *int
+	err   error
 }
 
 func (a attestFlag) Flag(_ context.Context, n [32]byte, _ uint8) (contracts.Flag, error) {
@@ -479,7 +503,7 @@ func (a attestFlag) Flag(_ context.Context, n [32]byte, _ uint8) (contracts.Flag
 
 func (a attestFlag) Conditions(context.Context, uint64) (contracts.ConditionsState, error) {
 	*a.reads++
-	return a.state, nil
+	return a.state, a.err
 }
 
 func TestConditionsFlagReadOncePerDay(t *testing.T) {
@@ -491,14 +515,27 @@ func TestConditionsFlagReadOncePerDay(t *testing.T) {
 	states := []contracts.ConditionsState{{FailSinceMs: int64(day-40) * dayMs, AcceptedDay: day, NodeWallet: node},
 		{FailSinceMs: int64(day-3) * dayMs, AcceptedDay: day, NodeWallet: node}}
 	for i, e := range c.Envs[:2] {
-		e.L.Ten.Attest = attestFlag{e.L.Ten.Attest, node, c.W.NowMs(), states[i], &reads[i]}
+		e.L.Ten.Attest = attestFlag{e.L.Ten.Attest, node, c.W.NowMs(), states[i], &reads[i], nil}
 	}
+	spent := c.Envs[2]
+	none := 0
+	spent.L.Ten.Attest = attestFlag{spent.L.Ten.Attest, node, c.W.NowMs(), states[1], &none, contracts.ErrTimedBudget}
+	spent.do(t, loops.FlagStep)
+	spent.do(t, loops.FlagStep)
+	if spent.alarm(loops.AlarmFlagUnderived) || none != 2 {
+		t.Fatal("budget spent: asked again, no alarm", none, spent.L.Alarms)
+	}
+	c.Envs[1].do(t, loops.FlagStep)
+	if !c.Envs[1].alarm(loops.AlarmFlagUnderived) {
+		t.Fatal("3 days: contradicts", c.Envs[1].L.Alarms)
+	}
+	reads[1] = 0 // asked today: not again
 	c.atDepth(t, c.Envs[:2], loops.FlagStep)
 	key := c.flagFact(t, cert.TargetAttest, 2, 2, onFlag).Key()
 	if _, ok := c.Envs[0].signedKey(t, cert.RelayerFlag, key); !ok || reads[0] != 1 {
 		t.Fatal(ok, reads)
 	}
-	if _, ok := c.Envs[1].signedKey(t, cert.RelayerFlag, key); ok || reads[1] != 1 {
+	if _, ok := c.Envs[1].signedKey(t, cert.RelayerFlag, key); ok || reads[1] != 0 {
 		t.Fatal(ok, reads)
 	}
 }
@@ -560,6 +597,142 @@ func TestParticipationFlagFromTheLastTwoEpochs(t *testing.T) {
 	}
 	if _, ok := c.Envs[1].signedKey(t, cert.RelayerFlag, key); ok {
 		t.Fatal("60 %: signed")
+	}
+}
+
+type noFlag struct{ mintTen }
+
+func (noFlag) Flag(context.Context, [32]byte, uint8) (contracts.Flag, error) {
+	return contracts.Flag{}, nil
+}
+
+// A mark counts from when it is seen and stays counted when the signer set changes.
+func TestOrphanFlagAcrossASignerSetChange(t *testing.T) {
+	t.Parallel()
+	c, f := fourOrphans(t)
+	e := c.Envs[0]
+	mint := e.L.Ten.Mint
+	e.L.Ten.Mint = noFlag{mint}
+	e.do(t, loops.FlagStep)
+	before, err := c.W.Mint(0).CopySet(ctx, -1)
+	must(t, err)
+	c.rotate(t, 6, newKey(t))
+	c.relaySet(t, 1, []cert.Target{cert.TargetMint}, 0, 1, 2, 3, 4)
+	after, err := c.W.Mint(0).CopySet(ctx, -1)
+	must(t, err)
+	if after.Nonce <= before.Nonce {
+		t.Fatal("Mint's set did not change")
+	}
+	e.L.Ten.Mint = mint
+	c.atDepth(t, []*env{e}, loops.FlagStep)
+	if _, ok := e.signedKey(t, cert.RelayerFlag, c.flagFact(t, cert.TargetMint, 4, 8, f).Key()); !ok {
+		t.Fatal("not signed", e.L.Alarms)
+	}
+}
+
+type unreadableMint struct{ mintTen }
+
+func (u unreadableMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	if id == 0 {
+		return contracts.MintRecord{}, errors.New("unreadable")
+	}
+	return u.mintTen.MintRecord(ctx, id)
+}
+
+func TestOrphanFlagNotAtHandWithAnUnreadableRecord(t *testing.T) {
+	t.Parallel()
+	c, f := fourOrphans(t)
+	e := c.Envs[0]
+	e.L.Ten.Mint = unreadableMint{e.L.Ten.Mint}
+	c.atDepth(t, []*env{e}, loops.FlagStep)
+	if _, ok := e.signedKey(t, cert.RelayerFlag, c.flagFact(t, cert.TargetMint, 4, 8, f).Key()); ok ||
+		e.alarm(loops.AlarmFlagUnderived) {
+		t.Fatal(ok, e.L.Alarms)
+	}
+}
+
+// Token's flag: on needs the episode seen, off the flag seen on and 30 days.
+func TestPauseFlagThreeAnswers(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	must(t, c.W.Token(1).PauseCall(ctx, "look"))
+	saw := c.Envs[0]
+	saw.do(t, loops.FlagStep)
+	p, err := c.W.Token(0).Pause(ctx)
+	must(t, err)
+	for _, i := range []int{0, 2, 0} {
+		must(t, c.W.Token(i).ApproveUnpause(ctx, p.Nonce, true))
+	}
+	on := c.tokenFlag(t)
+	key := c.flagFact(t, cert.TargetToken, 1, 16, on).Key()
+	late := c.Envs[2]
+	c.atDepth(t, []*env{saw, late}, loops.FlagStep)
+	if _, ok := saw.signedKey(t, cert.RelayerFlag, key); !ok {
+		t.Fatal("episode seen: not signed", saw.L.Alarms)
+	}
+	if _, ok := late.signedKey(t, cert.RelayerFlag, key); ok || late.alarm(loops.AlarmFlagUnderived) {
+		t.Fatal("no episode", ok, late.L.Alarms)
+	}
+	// an off too early contradicts
+	early := saw.L.Ten.Token
+	saw.L.Ten.Token = offEarly{early, c.W.Identities[1].NodeWallet, on}
+	c.jump(t, time.Hour)
+	saw.do(t, loops.FlagStep)
+	if !saw.alarm(loops.AlarmFlagUnderived) {
+		t.Fatal("early off", saw.L.Alarms)
+	}
+	saw.L.Ten.Token = early
+	off := c.endFlag(t)
+	key = c.flagFact(t, cert.TargetToken, 1, 16, off).Key()
+	fresh := c.Envs[1]
+	c.atDepth(t, []*env{saw, fresh}, loops.FlagStep)
+	if _, ok := saw.signedKey(t, cert.RelayerFlag, key); !ok {
+		t.Fatal("off not signed", saw.L.Alarms)
+	}
+	if _, ok := fresh.signedKey(t, cert.RelayerFlag, key); ok || fresh.alarm(loops.AlarmFlagUnderived) {
+		t.Fatal("the on was never seen", ok, fresh.L.Alarms)
+	}
+}
+
+type offEarly struct {
+	contracts.Token
+	node [32]byte
+	on   contracts.Flag
+}
+
+func (o offEarly) Flag(_ context.Context, n [32]byte, _ uint8) (contracts.Flag, error) {
+	if n != o.node {
+		return contracts.Flag{}, nil
+	}
+	return contracts.Flag{Seq: o.on.Seq + 1, AtMs: o.on.AtMs + 1000}, nil
+}
+
+type tallyFlag struct {
+	tallyTen
+	node [32]byte
+	f    contracts.Flag
+}
+
+func (a tallyFlag) Flag(_ context.Context, n [32]byte, _ uint8) (contracts.Flag, error) {
+	if n != a.node {
+		return contracts.Flag{}, nil
+	}
+	return a.f, nil
+}
+
+// Tally's flag has nothing to re-derive it from: the source record at depth is enough, on and off.
+func TestTallyFlagSignedFromTheSourceRecord(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	real := e.L.Ten.Tally
+	for _, f := range []contracts.Flag{{Seq: 1, On: true, AtMs: c.W.NowMs()}, {Seq: 2, AtMs: c.W.NowMs()}} {
+		e.L.Ten.Tally = tallyFlag{real, c.W.Identities[2].NodeWallet, f}
+		c.atDepth(t, []*env{e}, loops.FlagStep)
+		if _, ok := e.signedKey(t, cert.RelayerFlag, c.flagFact(t, cert.TargetTally, 2, 4, f).Key()); !ok ||
+			e.alarm(loops.AlarmFlagUnderived) {
+			t.Fatal(f.On, ok, e.L.Alarms)
+		}
 	}
 }
 
@@ -689,22 +862,6 @@ func TestConditionsDayRederived(t *testing.T) {
 	}
 }
 
-// keptVotes is Tally keeping, for a decided application, the relayer votes it was passed by. The contract drops them
-// when it decides, so no getter of it has them (see the report of task 25).
-type keptVotes struct {
-	contracts.Tally
-	reads *int
-}
-
-func (k keptVotes) Application(ctx context.Context, id uint64) (contracts.ApplicationVotes, bool, error) {
-	a, ok, err := k.Tally.Application(ctx, id)
-	*k.reads++
-	if a.Decided == 1 {
-		a.YesRelayers, a.YesTotal = 1, a.YesTotal+1
-	}
-	return a, ok, err
-}
-
 func (c *cluster) voteYes(t *testing.T, id uint64) cert.Fact {
 	t.Helper()
 	must(t, c.W.Tally(0).VoteApplication(ctx, id, true))
@@ -716,17 +873,10 @@ func (c *cluster) voteYes(t *testing.T, id uint64) cert.Fact {
 	return f
 }
 
-func (c *cluster) keepVotes() {
-	for _, e := range c.Envs {
-		e.L.Ten.Tally = keptVotes{e.L.Ten.Tally, new(int)}
-	}
-}
-
 func TestVoteOutcomeRederivedAndMajority(t *testing.T) {
 	t.Parallel()
 	c, id := applicant(t)
 	f := c.voteYes(t, id)
-	c.keepVotes()
 	c.atDepth(t, c.Envs[:1], loops.AdmissionStep)
 	if _, ok := c.Envs[0].signedKey(t, cert.VoteOutcome, f.Key()); !ok {
 		t.Fatal(c.Envs[0].L.Alarms)
@@ -743,18 +893,46 @@ func TestVoteOutcomeRederivedAndMajority(t *testing.T) {
 	}
 }
 
-// With the contract's own getApplication the thirds rule cannot be checked: a passed vote is not signed.
-func TestPassedOutcomeNotSignedWithoutTheRelayerVotes(t *testing.T) {
+type shownApp struct {
+	contracts.Tally
+	change func(*contracts.ApplicationVotes)
+	err    error
+}
+
+func (s shownApp) Application(ctx context.Context, id uint64) (contracts.ApplicationVotes, bool, error) {
+	if s.err != nil {
+		return contracts.ApplicationVotes{}, false, s.err
+	}
+	a, ok, err := s.Tally.Application(ctx, id)
+	s.change(&a)
+	return a, ok, err
+}
+
+// A passed outcome the application contradicts is alarmed; one it cannot be read for is not; neither is signed.
+func TestPassedOutcomeContradictedOrNotAtHand(t *testing.T) {
 	t.Parallel()
 	c, id := applicant(t)
 	f := c.voteYes(t, id)
-	c.Envs[0].do(t, loops.AdmissionStep)
-	if !c.Envs[0].alarm(loops.AlarmOutcomeUnderived) {
-		t.Fatal("no alarm", c.Envs[0].L.Alarms)
-	}
-	c.atDepth(t, c.Envs, loops.AdmissionStep)
-	if _, ok := c.Envs[0].signedKey(t, cert.VoteOutcome, f.Key()); ok {
-		t.Fatal(ok, c.Envs[0].L.Alarms)
+	for i, w := range []struct {
+		change func(*contracts.ApplicationVotes)
+		err    error
+		alarm  bool
+	}{
+		{change: func(a *contracts.ApplicationVotes) { a.Decided = 0 }, alarm: true},
+		{change: func(a *contracts.ApplicationVotes) { a.PassedAtMs++ }, alarm: true},
+		{err: contracts.ErrTimedBudget},
+	} {
+		e := c.Envs[i]
+		e.L.Ten.Tally = shownApp{e.L.Ten.Tally, w.change, w.err}
+		c.jump(t, 0)
+		e.do(t, loops.AdmissionStep)
+		if got := e.alarm(loops.AlarmOutcomeUnderived); got != w.alarm {
+			t.Fatal(i, "alarm", e.L.Alarms)
+		}
+		c.atDepth(t, []*env{e}, loops.AdmissionStep)
+		if _, ok := e.signedKey(t, cert.VoteOutcome, f.Key()); ok {
+			t.Fatal(i, "signed")
+		}
 	}
 }
 
@@ -792,7 +970,6 @@ func TestActivateAfterOutcomeAndConditionsDay(t *testing.T) {
 	t.Parallel()
 	c, id := applicant(t)
 	c.voteYes(t, id)
-	c.keepVotes()
 	c.atDepth(t, c.Envs, loops.AdmissionStep)
 	c.pipe(t)
 	c.pipe(t)

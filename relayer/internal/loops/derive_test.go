@@ -13,27 +13,21 @@ import (
 
 func TestOrphanFlag(t *testing.T) {
 	t.Parallel()
-	const now = 100 * dayMs
 	// the masks are over the members in signer order: the node wallet with the lowest signer is bit 0
 	members := []cert.Member{{Signer: common.Address{19: 2}, NodeWallet: wallet(2)},
 		{Signer: common.Address{19: 1}, NodeWallet: wallet(1)}}
-	mark := func(bit int, at int64) contracts.MintRecord {
-		return contracts.MintRecord{Status: 1, Other: [32]byte{1}, OtherMask: 1 << bit, TimeMs: at}
+	got := loops.MarkedWallets(contracts.MintRecord{Status: 1, Other: [32]byte{1}, OtherMask: 1}, members)
+	if !slices.Equal(got, [][32]byte{wallet(1)}) {
+		t.Fatal(got)
 	}
-	records := []contracts.MintRecord{mark(0, now-1), mark(0, now-2), mark(0, now-3), mark(1, now-4)}
-	if loops.OrphanFlag(records, members, wallet(1), now) {
-		t.Fatal("3 marks")
+	if got := loops.MarkedWallets(contracts.MintRecord{Status: 1, OtherMask: 3}, members); len(got) != 0 {
+		t.Fatal("no other hash", got)
 	}
-	records = append(records, mark(0, now-7*dayMs-1))
-	if loops.OrphanFlag(records, members, wallet(1), now) {
-		t.Fatal("a mark older than 7 days counted")
+	if loops.OrphanFlag([]int64{11, 12, 13, 10, 21}, 10, 20) {
+		t.Fatal("3 marks in the window")
 	}
-	records = append(records, mark(0, now-6*dayMs))
-	if !loops.OrphanFlag(records, members, wallet(1), now) {
+	if !loops.OrphanFlag([]int64{11, 12, 13, 20}, 10, 20) {
 		t.Fatal("4 marks")
-	}
-	if loops.OrphanFlag(records, members, wallet(2), now) || loops.OrphanFlag(records, members, wallet(3), now) {
-		t.Fatal("another wallet")
 	}
 }
 
@@ -112,5 +106,41 @@ func TestVotePassed(t *testing.T) {
 	}
 	if ok, _ := loops.VotePassed(contracts.ApplicationVotes{PassedAtMs: 1}, 0, 0); ok {
 		t.Fatal("at least one of each")
+	}
+}
+
+func TestOutcomeConsistent(t *testing.T) {
+	t.Parallel()
+	passed := contracts.ApplicationVotes{ID: 3, VoteStartMs: 10, VoteEndMs: 20, PassedAtMs: 15, Decided: 1, N: 6, E: 3,
+		YesTotal: 1}
+	ok := func(a contracts.ApplicationVotes) bool { return loops.OutcomeConsistent(a, 3, 10, true, 15, 16) }
+	if !ok(passed) {
+		t.Fatal("passed, the relayer votes dropped")
+	}
+	for i, change := range []func(*contracts.ApplicationVotes){
+		func(a *contracts.ApplicationVotes) { a.ID = 4 },
+		func(a *contracts.ApplicationVotes) { a.VoteStartMs = 11 },
+		func(a *contracts.ApplicationVotes) { a.Decided = 0 },
+		func(a *contracts.ApplicationVotes) { a.Decided = 2 },
+		func(a *contracts.ApplicationVotes) { a.PassedAtMs = 16 },
+		func(a *contracts.ApplicationVotes) { a.VoteEndMs = 15 },
+		func(a *contracts.ApplicationVotes) { a.YesRelayers = 1 }, // still shown: a third of 6 is 2
+	} {
+		a := passed
+		change(&a)
+		if ok(a) {
+			t.Fatal(i)
+		}
+	}
+	rejected := contracts.ApplicationVotes{ID: 3, VoteStartMs: 10, VoteEndMs: 20, Decided: 2}
+	if !loops.OutcomeConsistent(rejected, 3, 10, false, 0, 20) {
+		t.Fatal("rejected")
+	}
+	if loops.OutcomeConsistent(rejected, 3, 10, false, 0, 19) {
+		t.Fatal("rejected before the vote's end")
+	}
+	rejected.Decided = 0
+	if loops.OutcomeConsistent(rejected, 3, 10, false, 0, 20) {
+		t.Fatal("open")
 	}
 }

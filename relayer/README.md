@@ -788,17 +788,25 @@ at or before an uncertain block is dropped and made again.
 | Step | Signs or calls | Signed only if |
 |---|---|---|
 | `StatusStep` | `RelayerStatus` | it agrees with Registry's record; with no record, only Rejected, Exited, Cancelled |
-| `FlagStep` | `RelayerFlag`, `updateStatus` (once a day per relayer) | this relayer's reading gives the same on/off |
+| `FlagStep` | `RelayerFlag`, `updateStatus` (once a day per relayer) | the re-derivation agrees |
 | `SlashedStep` | `Slashed` | Bonds holds the slash (cursor `nextSlashToCertify`, 256 ids a cycle) |
-| `AdmissionStep` | `ConditionsDay`, `VoteOutcome`, `activate` (once a day) | `getConditions`, `getApplication` agree |
+| `AdmissionStep` | `ConditionsDay`, `VoteOutcome`, `activate` (once a day) | the re-derivation agrees |
 
-Flag sources are Token (reason 16), Mint (8), Attest (2), Tally (4) and Rewards (1). What cannot be re-derived is not
-signed:
+A re-derivation has three answers. **Agrees:** signed. **Contradicts** the source record: never signed, alarm
+`flag-not-rederived`, `vote-outcome-not-rederived` or `conditions-day-differs`. **Not at hand** (a failed read, the
+daily budget of paid reads spent, a period this relayer did not see): not signed, tried again, a warning that names the
+missing input. Where no getter can show the inputs, the source record at depth and every necessary condition that can be
+read are enough.
 
-- Tally, reason 4: `getDigests` names mirror slots and no Tally getter says whose a slot is. Never signed
-  (alarm `flag-not-rederived`).
-- A passed `VoteOutcome`: Tally drops the relayer votes when it decides, so `getApplication` cannot show the third of
-  the relayers. Never signed (alarm `vote-outcome-not-rederived`); a rejected one is.
-- Token, reason 16: only the pause episodes this relayer saw. Rewards, reason 1: needs the genesis values.
+| Fact | Checked | Not at hand |
+|---|---|---|
+| Flag 16 (Token) on | the wallet was a pauser of an observed pause that fits | no such pause seen |
+| Flag 16 off | 30 days after the flag seen on | that flag or its pause not seen |
+| Flag 8 (Mint) | more than 3 orphan marks within 7 days, each dated when first seen (kept 8 days, over set changes) | not true and the 7 days not watched without a break (1 h), or a record unreadable or evicted unarchived |
+| Flag 2 (Attest) | `getConditions`: a failing run of 30 days | budget spent, failed read, no record |
+| Flag 4 (Tally) | nothing more: `getDigests` does not name wallets | |
+| Flag 1 (Rewards) | done below 50 % of expected over the last two closed epochs | no genesis values, or an epoch without facts |
+| `VoteOutcome` | `getApplication` shows the same decision; the thirds rule while the relayer votes are shown | budget spent, failed read |
 
-`getConditions` and `getApplication` cost a call: at most once a day per subject.
+`getConditions` and `getApplication` cost a call: at most once a day per subject. `FlagStep` reads Mint's records on
+both sides of its watermark (512 ids) every cycle.

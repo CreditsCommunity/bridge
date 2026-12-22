@@ -2,6 +2,7 @@ package loops
 
 import (
 	"bytes"
+	"math"
 	"slices"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -18,18 +19,28 @@ const (
 	failRunDays = 30
 )
 
-// OrphanFlag reports whether Mint's records give nodeWallet more than 3 orphan marks in the 7 days before nowMs.
-// copyMembers is Mint's copy the masks are over; a record's mark is counted at its mint time.
-func OrphanFlag(records []contracts.MintRecord, copyMembers []cert.Member, nodeWallet [32]byte, nowMs int64) bool {
+// MarkedWallets are the node wallets an orphan record's mask names, copyMembers being Mint's copy the mask is over:
+// bit i is the member with the i-th lowest signer.
+func MarkedWallets(r contracts.MintRecord, copyMembers []cert.Member) [][32]byte {
+	if r.Other == ([32]byte{}) {
+		return nil
+	}
 	members := slices.Clone(copyMembers)
 	slices.SortFunc(members, func(a, b cert.Member) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
-	i := slices.IndexFunc(members, func(m cert.Member) bool { return m.NodeWallet == nodeWallet })
-	if i < 0 || i >= 64 {
-		return false
+	var out [][32]byte
+	for i, m := range members {
+		if i < 64 && r.OtherMask>>i&1 != 0 {
+			out = append(out, m.NodeWallet)
+		}
 	}
+	return out
+}
+
+// OrphanFlag reports more than 3 orphan marks of a wallet in (fromMs, toMs], seenMs being when each was first seen.
+func OrphanFlag(seenMs []int64, fromMs, toMs int64) bool {
 	marks := 0
-	for _, r := range records {
-		if r.Other != ([32]byte{}) && r.OtherMask>>i&1 != 0 && r.TimeMs > nowMs-weekDays*dayMillis && r.TimeMs <= nowMs {
+	for _, at := range seenMs {
+		if at > fromMs && at <= toMs {
 			marks++
 		}
 	}
@@ -83,4 +94,26 @@ func VotePassed(app contracts.ApplicationVotes, n, e int) (passed bool, passedAt
 		return false, 0
 	}
 	return true, uint64(app.PassedAtMs)
+}
+
+// OutcomeConsistent reports that the application shows the decided outcome (passed, passedAt) of the vote of relayer id
+// begun at voteStart, at block time blockMs. Tally drops the relayer votes when it decides: the thirds rule is checked
+// only while they are still shown.
+func OutcomeConsistent(app contracts.ApplicationVotes, id uint64, voteStart int64, passed bool, passedAt uint64,
+	blockMs int64) bool {
+	if app.ID != id || app.VoteStartMs != voteStart {
+		return false
+	}
+	if !passed {
+		return app.Decided == 2 && app.PassedAtMs == 0 && passedAt == 0 && blockMs >= app.VoteEndMs
+	}
+	if app.Decided != 1 || app.PassedAtMs < app.VoteStartMs || app.PassedAtMs >= app.VoteEndMs ||
+		uint64(app.PassedAtMs) != passedAt {
+		return false
+	}
+	if app.YesRelayers == 0 {
+		return true
+	}
+	ok, _ := VotePassed(app, int(min(app.N, math.MaxInt32)), int(min(app.E, math.MaxInt32)))
+	return ok
 }

@@ -51,6 +51,8 @@ const (
 	AlarmCertConflict    = "cert-conflict"
 	AlarmRelayRefused    = "relay-refused:" // followed by the type name
 	AlarmDecisionExpired = "decision-expired"
+	// AlarmUnconfigured is a certificate left out of the queue: its remaining targets have no adapter.
+	AlarmUnconfigured = "unconfigured-target"
 )
 
 // Item is one certificate to sign and relay.
@@ -111,6 +113,11 @@ type Deps struct {
 	MemberURLs func() map[common.Address]string
 	// Source builds a certificate of a channel that was never signed, for Resend. nil: such keys are skipped.
 	Source func(ctx context.Context, channel, key string) (Item, bool, error)
+	// Own fetches this relayer's own files through its public URL (publish.NewSelfPeers); nil: Peers.
+	Own publish.PeerFetcher
+	// Decisions are the executed decisions as read from Gov (Task 30): with those this relayer signed, they tell
+	// which subjects a target has seen and which decisions are superseded. nil: only the signed ones.
+	Decisions func(ctx context.Context) ([]cert.Fact, error)
 }
 
 type id struct {
@@ -126,6 +133,8 @@ type entry struct {
 	sigs map[common.Address][65]byte
 	// delay is the wall time (ms) before which a target is not submitted, chosen once.
 	delay map[cert.Target]int64
+	// again is the same for a Payout that waits, chosen when a claim slot is seen free.
+	again map[cert.Target]int64
 }
 
 // Pipeline is safe for concurrent use; a step holds it for its whole length.
@@ -138,7 +147,14 @@ type Pipeline struct {
 	self common.Address
 
 	conflict bool
-	expired  map[id]bool
+	// expired are the decisions dropped as too old; latest is the highest seq signed of each decision subject.
+	expired      map[id]subjectSeq
+	latest       map[string]uint64
+	unconfigured map[id]bool
+	// published is the file of this relayer written or seen last; ownCheck and ownSince are when it was last read
+	// through the public URL and since when that fails (0: it does not).
+	published          id
+	ownCheck, ownSince int64
 	// down is, by signer, the wall time (ms) a peer has been failing since.
 	down  map[common.Address]int64
 	round int
@@ -157,7 +173,8 @@ func New(d Deps) *Pipeline {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Pipeline{d: d, log: log, q: map[id]*entry{}, expired: map[id]bool{}, down: map[common.Address]int64{},
+	return &Pipeline{d: d, log: log, q: map[id]*entry{}, expired: map[id]subjectSeq{}, latest: map[string]uint64{},
+		unconfigured: map[id]bool{}, down: map[common.Address]int64{},
 		self: d.Signer.Address(), peerBudget: peerBudget, maxQueue: maxQueue}
 }
 
@@ -169,6 +186,31 @@ func (p *Pipeline) withheld(t cert.Type) bool {
 	}
 	arg := p.d.Faults.Arg(faults.Withhold)
 	return arg == "all" || slices.Contains(strings.Split(arg, ","), t.Name())
+}
+
+type subjectSeq struct {
+	subject string
+	seq     uint64
+}
+
+// subjectOf is a Decision's (kind, key) and seq.
+func subjectOf(f cert.Fact) subjectSeq {
+	key, _, _ := strings.Cut(f.Payload, "|")
+	seq, _ := strconv.ParseUint(f.Fields[2], 10, 64) // cert.Parse accepted it
+	return subjectSeq{f.Fields[1] + "|" + key, seq}
+}
+
+func (p *Pipeline) note(f cert.Fact) {
+	if f.Type == cert.Decision {
+		s := subjectOf(f)
+		p.latest[s.subject] = max(p.latest[s.subject], s.seq)
+	}
+}
+
+// configured reports that one of targets has an adapter.
+func (p *Pipeline) configured(targets []cert.Target) bool {
+	ten := p.d.Ten()
+	return slices.ContainsFunc(targets, func(t cert.Target) bool { return ten.Target(t) != nil })
 }
 
 // Sign records, signs, publishes and queues it. The same fact again changes nothing; another fact for a key already
@@ -207,7 +249,7 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 		if settled, err = p.settled(k, it.Targets); err != nil {
 			return err
 		}
-		if !settled && len(p.q) >= p.maxQueue {
+		if !settled && p.configured(it.Targets) && len(p.q) >= p.maxQueue {
 			return ErrQueueFull
 		}
 	}
@@ -244,21 +286,37 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 	if err := p.publish(f, hash, sig); err != nil {
 		return err
 	}
+	p.note(f)
 	if queued || settled {
 		return nil
 	}
+	if !p.configured(it.Targets) {
+		p.leaveOut(k)
+		return nil
+	}
+	delete(p.unconfigured, k)
 	p.enqueue(k, it, hash, digest, sig, rec.AtMs)
 	return nil
 }
 
 func (p *Pipeline) enqueue(k id, it Item, hash, digest [32]byte, sig [65]byte, atMs int64) {
 	e := &entry{Item: it, hash: hash, digest: digest, signedAtMs: atMs,
-		sigs: map[common.Address][65]byte{p.self: sig}, delay: map[cert.Target]int64{}}
+		sigs: map[common.Address][65]byte{p.self: sig}, delay: map[cert.Target]int64{}, again: map[cert.Target]int64{}}
 	for _, s := range p.posted.take(k) {
 		e.add(s)
 	}
 	p.q[k] = e
 	p.ids = append(p.ids, k)
+}
+
+// leaveOut remembers for the alarm a certificate kept out of the queue; past maxQueue of them the alarm stands
+// anyway.
+func (p *Pipeline) leaveOut(k id) {
+	if p.unconfigured[k] || len(p.unconfigured) >= p.maxQueue {
+		return
+	}
+	p.log.Error("alarm "+AlarmUnconfigured, "type", k.t.Name(), "key", k.key)
+	p.unconfigured[k] = true
 }
 
 // add keeps sig under the signer it recovers to over the fact's digest.
@@ -280,11 +338,13 @@ func (p *Pipeline) publish(f cert.Fact, hash [32]byte, sig [65]byte) error {
 	file := publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
 		Fields: f.FieldsText(), Payload: f.Payload, Signer: p.self.Hex(), Signature: hexutil.Encode(sig[:])}
 	if old, ok, err := p.d.Pub.GetCert(f.Type, f.Key()); err == nil && ok && old == file {
+		p.published = id{f.Type, f.Key()}
 		return nil
 	}
 	if err := p.d.Pub.PutCert(file); err != nil {
 		return fmt.Errorf("pipeline: publishing %s %s: %w", f.Type.Name(), f.Key(), err)
 	}
+	p.published = id{f.Type, f.Key()}
 	return nil
 }
 
@@ -302,20 +362,32 @@ func (p *Pipeline) settled(k id, targets []cert.Target) (bool, error) {
 	return true, nil
 }
 
-// prune drops the certificates settled at every target; their state stays in the store.
+// prune drops the certificates settled at every target (their state stays in the store) and, with an alarm, those
+// whose remaining targets have no adapter (Restore queues them again).
 func (p *Pipeline) prune() error {
 	var first error
+	ten := p.d.Ten()
 	p.ids = slices.DeleteFunc(p.ids, func(k id) bool {
-		ok, err := p.settled(k, p.q[k].Targets)
-		if err != nil {
-			first = err
+		open, configured := false, false
+		for _, t := range p.q[k].Targets {
+			rec, _, err := p.d.Store.RelayState(k.t, k.key, t)
+			if err != nil {
+				first = err
+				return false
+			}
+			if rec.State != store.RelayDone && rec.State != store.RelayFinal {
+				open = true
+				configured = configured || ten.Target(t) != nil
+			}
+		}
+		if configured {
 			return false
 		}
-		if ok {
-			delete(p.q, k)
-			delete(p.expired, k)
+		if open {
+			p.leaveOut(k)
 		}
-		return ok
+		delete(p.q, k)
+		return true
 	})
 	return first
 }
@@ -356,6 +428,10 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 		}
 		it, err := p.itemOf(rec)
 		if err == nil {
+			p.note(it.Fact)
+			err = p.recallExpired(it)
+		}
+		if err == nil {
 			var settled bool
 			settled, err = p.settled(id{rec.Type, rec.Key}, it.Targets)
 			switch {
@@ -371,6 +447,23 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// recallExpired raises again the alarm of a decision dropped as too old.
+func (p *Pipeline) recallExpired(it Item) error {
+	if it.Fact.Type != cert.Decision {
+		return nil
+	}
+	for _, t := range it.Targets {
+		rec, _, err := p.d.Store.RelayState(cert.Decision, it.Fact.Key(), t)
+		if err != nil {
+			return fmt.Errorf("pipeline: %w", err)
+		}
+		if rec.State == store.RelayFinal && rec.Answer == answerExpired {
+			p.expired[id{cert.Decision, it.Fact.Key()}] = subjectOf(it.Fact)
+		}
+	}
+	return nil
 }
 
 // PendingTarget is one target of a pending certificate.
@@ -435,8 +528,14 @@ func (p *Pipeline) Alarms() []string {
 	if p.conflict {
 		out = append(out, AlarmCertConflict)
 	}
-	if len(p.expired) > 0 {
-		out = append(out, AlarmDecisionExpired)
+	for _, s := range p.expired {
+		// until the subject's next decision is signed
+		if p.latest[s.subject] <= s.seq {
+			out = append(out, AlarmDecisionExpired)
+		}
+	}
+	if len(p.unconfigured) > 0 {
+		out = append(out, AlarmUnconfigured)
 	}
 	for _, k := range p.ids {
 		for _, t := range p.q[k].Targets {
@@ -511,7 +610,7 @@ func (p *Pipeline) missingAt(ctx context.Context, k id, targets []cert.Target) (
 		if err != nil {
 			return nil, fmt.Errorf("pipeline: getCertDone %s %s at %s: %w", k.t.Name(), k.key, t, err)
 		}
-		if cd.State == "none" {
+		if cd.State == "none" || unpaid(k.t, cd) {
 			out = append(out, t)
 		}
 	}
@@ -636,11 +735,20 @@ func (p *Pipeline) resend(ctx context.Context, channel string, k id, targets []c
 		if err != nil {
 			return false, fmt.Errorf("pipeline: %w", err)
 		}
-		if r.State != store.RelayDone {
+		cd, err := p.d.Ten().Target(t).CertDone(ctx, k.t, k.key)
+		if err != nil {
+			return false, fmt.Errorf("pipeline: %w", err)
+		}
+		switch {
+		case unpaid(k.t, cd):
+			// a waiting Payout does not wait for its back-off on an operator's request; it still needs a free slot
+			r.State, r.RetryAtMs, r.AtMs = store.RelayPending, p.nowMs(), p.nowMs()
+		case r.State == store.RelayDone:
+			r = store.RelayRec{State: store.RelayPending, Answer: "resend", AtMs: p.nowMs()}
+		default:
 			continue
 		}
-		if err := p.d.Store.SetRelayState(k.t, k.key, t,
-			store.RelayRec{State: store.RelayPending, Answer: "resend", AtMs: p.nowMs()}); err != nil {
+		if err := p.d.Store.SetRelayState(k.t, k.key, t, r); err != nil {
 			return false, fmt.Errorf("pipeline: %w", err)
 		}
 		reset = true
@@ -651,7 +759,7 @@ func (p *Pipeline) resend(ctx context.Context, channel string, k id, targets []c
 	}
 	if queued {
 		e.sigs = map[common.Address][65]byte{p.self: e.sigs[p.self]}
-		e.delay = map[cert.Target]int64{}
+		e.delay, e.again = map[cert.Target]int64{}, map[cert.Target]int64{}
 		return true, nil
 	}
 	if err := p.sign(ctx, it); err != nil {

@@ -8,23 +8,8 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
-	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
-
-// Exchange answers a waiting Payout with a bare "pending" (exchange/Pots.java), which the adapters cannot read: the
-// world fails as they do.
-func TestBarePendingIsNotReadable(t *testing.T) {
-	if _, err := relayAnswer("pending"); !errors.Is(err, credits.ErrOutcomeUnknown) || !errors.Is(err, contracts.ErrAnswer) {
-		t.Fatalf("relay: %v", err)
-	}
-	if _, err := certDoneAnswer("pending"); !errors.Is(err, contracts.ErrAnswer) {
-		t.Fatalf("certDone: %v", err)
-	}
-	if r, err := relayAnswer("pending 5"); err != nil || r.PendingUntilMs != 5 {
-		t.Fatalf("%+v %v", r, err)
-	}
-}
 
 func TestNoFeeNoCall(t *testing.T) {
 	w := NewWorld(Options{})

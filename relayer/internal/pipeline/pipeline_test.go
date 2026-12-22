@@ -386,7 +386,9 @@ func TestSupersededDecisionIsFinal(t *testing.T) {
 	}
 }
 
-func TestExpiredDecisionNotSent(t *testing.T) {
+// A decision past 14 days for a subject its target has not seen is dropped from the queue with an alarm, which stands
+// after a restart and ends when the subject's next decision is signed.
+func TestExpiredDecisionDropped(t *testing.T) {
 	r := newRig(t, 5, 0)
 	n := r.nodes[0]
 	d := decision(t, 3, 3, 1, "swapFee", "0.000100", r.w.NowMs(), cert.TargetToken, cert.TargetMint)
@@ -394,8 +396,75 @@ func TestExpiredDecisionNotSent(t *testing.T) {
 	r.w.Advance(14 * 24 * time.Hour)
 	n.collect()
 	n.run()
-	if r.relays(cert.Decision) != 0 || !n.alarm("decision-expired") || len(n.p.Pending()) != 1 {
-		t.Fatalf("%d relays, %v", r.relays(cert.Decision), n.p.Alarms())
+	if r.relays(cert.Decision) != 0 || !n.alarm("decision-expired") || len(n.p.Pending()) != 0 {
+		t.Fatalf("%d relays, %v, %+v", r.relays(cert.Decision), n.p.Alarms(), n.p.Pending())
+	}
+	n.open()
+	must(t, n.p.Restore(ctx))
+	if !n.alarm("decision-expired") || len(n.p.Pending()) != 0 {
+		t.Fatalf("%v %+v", n.p.Alarms(), n.p.Pending())
+	}
+	again := decision(t, 4, 4, 1, "swapFee", "0.000100", r.w.NowMs(), cert.TargetToken, cert.TargetMint)
+	r.sign(pipeline.Item{Fact: again, Targets: []cert.Target{cert.TargetToken}}, 0)
+	if n.alarm("decision-expired") {
+		t.Fatalf("%v", n.p.Alarms())
+	}
+}
+
+// What Gov shows (Deps.Decisions) tells that a target has seen a subject this relayer never signed before.
+func TestGovDecisionsShowTheSubjectSeen(t *testing.T) {
+	r := newRig(t, 5, 0)
+	w := r.w
+	first := decision(t, 1, 1, 1, "swapFee", "0.000100", w.NowMs(), cert.TargetToken, cert.TargetMint)
+	_, err := w.Token(1).Relay(ctx, w.Sign(first, 1, 2, 3))
+	must(t, err)
+	n := r.nodes[0]
+	n.decisions = func(context.Context) ([]cert.Fact, error) { return []cert.Fact{first}, nil }
+	n.build()
+	d := decision(t, 2, 2, 1, "swapFee", "0.000090", w.NowMs(), cert.TargetToken, cert.TargetMint)
+	r.sign(pipeline.Item{Fact: d, Targets: []cert.Target{cert.TargetToken}}, 0, 1, 2)
+	w.Advance(15 * 24 * time.Hour)
+	n.collect()
+	n.run()
+	if n.state(cert.Decision, "2", cert.TargetToken).State != store.RelayDone || n.alarm("decision-expired") {
+		t.Fatalf("%+v %v %s", n.state(cert.Decision, "2", cert.TargetToken), n.p.Alarms(), w.LastRefusal())
+	}
+}
+
+// A certificate whose remaining targets are not configured does not stay in the queue.
+func TestUnconfiguredTargetsDropped(t *testing.T) {
+	r := newRig(t, 5, 0)
+	w := r.w
+	node := w.Identities[2].NodeWallet
+	status, err := cert.NewRelayerStatus(cert.StatusValues{Seq: 7, RelayerID: 2, NodeWallet: node, Status: 2,
+		CsReturn: w.Identities[2].CsReturn})
+	must(t, err)
+	part, err := cert.NewVoteOutcome(1, 2, true, 3)
+	must(t, err)
+	n := r.nodes[0]
+	n.hook = func(ten contracts.Ten) contracts.Ten {
+		ten.Attest, ten.Registry = nil, nil
+		return ten
+	}
+	n.build()
+	r.sign(pipeline.Item{Fact: part, Targets: []cert.Target{cert.TargetRegistry}}, 0)
+	if _, ok, _ := n.pub.GetCert(cert.VoteOutcome, part.Key()); !ok || len(n.p.Pending()) != 0 ||
+		!n.alarm("unconfigured-target") {
+		t.Fatalf("%+v %v", n.p.Pending(), n.p.Alarms())
+	}
+	it := pipeline.Item{Fact: status, Targets: []cert.Target{cert.TargetBonds, cert.TargetAttest}}
+	r.sign(it, 0, 1, 2)
+	n.collect()
+	n.run()
+	if len(n.p.Pending()) != 0 || !n.alarm("unconfigured-target") ||
+		n.state(cert.RelayerStatus, status.Key(), cert.TargetBonds).State != store.RelayDone {
+		t.Fatalf("%+v %v", n.p.Pending(), n.p.Alarms())
+	}
+	n.hook = nil
+	n.open()
+	must(t, n.p.Restore(ctx))
+	if len(n.p.Pending()) != 2 || n.alarm("unconfigured-target") {
+		t.Fatalf("%+v %v", n.p.Pending(), n.p.Alarms())
 	}
 }
 
@@ -594,8 +663,8 @@ func TestPostAfterTwoMinutesUnreachable(t *testing.T) {
 		t.Helper()
 		n.collect()
 		must(t, n.p.PostStep(ctx))
-		if r.posts.count() != want {
-			t.Fatalf("%d posts, want %d", r.posts.count(), want)
+		if r.posts() != want {
+			t.Fatalf("%d posts, want %d", r.posts(), want)
 		}
 	}
 	step(0)
@@ -631,7 +700,7 @@ func TestPostedSignaturesComplete(t *testing.T) {
 	r.nodes[0].collect()
 	r.nodes[0].run()
 	if _, ok := r.w.Record(0); !ok {
-		t.Fatalf("not submitted: %+v, %d posts", r.nodes[0].p.Pending(), r.posts.count())
+		t.Fatalf("not submitted: %+v, %d posts", r.nodes[0].p.Pending(), r.posts())
 	}
 }
 
@@ -642,8 +711,7 @@ func TestPostBeforeSigning(t *testing.T) {
 	n := r.nodes[0]
 	for _, i := range []int{1, 2} {
 		sig := r.w.Sign(f, i).Sigs[0]
-		reg := &postRegistry{r: r, i: i}
-		must(t, reg.Post(ctx, cert.Burn, "0", sig))
+		r.post(i, cert.Burn, "0", sig)
 	}
 	n.collect()
 	for _, j := range []int{1, 2, 3, 4} {
@@ -793,6 +861,7 @@ func TestResendOrderIrrelevant(t *testing.T) {
 		return f
 	}
 	n := r.nodes[0]
+	start := channel(t, w.Bonds(0), "statuses") // the statuses of set 0 are there
 	f7, f9 := status(7), status(9)
 	for _, f := range []cert.Fact{f7, f9} {
 		r.sign(pipeline.Item{Fact: f, Targets: []cert.Target{cert.TargetBonds}}, 0, 1, 2)
@@ -800,7 +869,7 @@ func TestResendOrderIrrelevant(t *testing.T) {
 	}
 	n.collect()
 	n.run()
-	if channel(t, w.Bonds(0), "statuses").Counter != 0 {
+	if channel(t, w.Bonds(0), "statuses") != start {
 		t.Fatal("not dropped")
 	}
 	for _, f := range []cert.Fact{f9, f7} {
@@ -812,7 +881,7 @@ func TestResendOrderIrrelevant(t *testing.T) {
 		n.collect()
 		n.run()
 	}
-	var acc [32]byte
+	acc := start.Acc
 	for _, f := range []cert.Fact{f7, f9} {
 		h := f.StructHash(w.Bridge())
 		term := crypto.Keccak256(crypto.Keccak256([]byte("statuses")), crypto.Keccak256([]byte(f.Key())), h[:])
@@ -828,51 +897,81 @@ func TestResendOrderIrrelevant(t *testing.T) {
 			t.Fatalf("%s not received", f.Key())
 		}
 	}
-	if e := channel(t, w.Bonds(0), "statuses"); e.Counter != 2 || e.Acc != acc {
+	if e := channel(t, w.Bonds(0), "statuses"); e.Counter != start.Counter+2 || e.Acc != acc {
 		t.Fatalf("%+v", e)
 	}
 }
 
-func TestWaitingPayoutResentHourly(t *testing.T) {
+// waitingPayout is a rig whose Exchange holds a Payout that a peer relayed and whose entry waits; slots is what
+// getBounds answers. Every relay of the relayers 0 and 1 is counted and pays the entry.
+func waitingPayout(t *testing.T, slots func() (uint64, uint64, error)) (*rig, cert.Fact, *int) {
+	t.Helper()
 	r := newRig(t, 5, 0)
-	w := r.w
 	f, err := cert.NewPayout(1, 0, []cert.Share{{Wallet: user(1), Ppb: 1000}})
 	must(t, err)
-	state, count := "none", 0
-	n := r.nodes[0]
-	n.hook = func(ten contracts.Ten) contracts.Ten {
-		ten.Exchange = exchangeHook{ten.Exchange, hooks{
-			relay: func(context.Context, cert.Signed) (contracts.RelayResult, error) {
-				count++
-				state = "pending"
-				if count == 3 {
+	state, count := "pending", new(int)
+	for _, n := range r.nodes[:2] {
+		n.hook = func(ten contracts.Ten) contracts.Ten {
+			ten.Exchange = exchangeHook{ten.Exchange, hooks{
+				relay: func(context.Context, cert.Signed) (contracts.RelayResult, error) {
+					*count++
 					state = "applied"
 					return contracts.RelayResult{Answer: "applied"}, nil
-				}
-				return contracts.RelayResult{Answer: "pending"}, nil
-			},
-			certDone: func(context.Context, cert.Type, string) (contracts.CertDone, error) {
-				return contracts.CertDone{State: state}, nil
-			}}}
-		return ten
+				},
+				certDone: func(context.Context, cert.Type, string) (contracts.CertDone, error) {
+					return contracts.CertDone{State: state}, nil
+				},
+				slots: slots}}
+			return ten
+		}
+		n.build()
 	}
-	n.build()
-	r.sign(pipeline.Item{Fact: f, Targets: []cert.Target{cert.TargetExchange}}, 0, 1, 2)
-	n.collect()
+	it := pipeline.Item{Fact: f, Targets: []cert.Target{cert.TargetExchange}}
+	r.sign(it, 0, 1, 2)
+	r.nodes[0].collect()
+	r.nodes[1].collect()
+	return r, f, count
+}
+
+func TestWaitingPayoutNeedsAFreeSlot(t *testing.T) {
+	used := uint64(1024)
+	r, f, count := waitingPayout(t, func() (uint64, uint64, error) { return used, 1024, nil })
+	n := r.nodes[0]
+	for range 3 {
+		r.w.Advance(25 * time.Hour)
+		n.run()
+	}
+	if *count != 0 || len(n.p.Pending()) != 1 || len(n.p.Alarms()) != 0 {
+		t.Fatalf("%d relays with no free slot", *count)
+	}
+	used = 1023
+	n.submit()
+	if *count != 0 {
+		t.Fatal("no random delay")
+	}
+	r.nodes[1].submit()
+	r.w.Advance(61 * time.Second)
+	n.submit()
+	r.nodes[1].submit() // a fresh getCertDone: the other relayer paid
+	if *count != 1 || n.state(cert.Payout, f.Key(), cert.TargetExchange).State != store.RelayDone ||
+		r.nodes[1].state(cert.Payout, f.Key(), cert.TargetExchange).State != store.RelayDone {
+		t.Fatalf("%d relays", *count)
+	}
+}
+
+func TestWaitingPayoutHourlyWithoutBounds(t *testing.T) {
+	r, _, count := waitingPayout(t, func() (uint64, uint64, error) { return 0, 0, credits.ErrGetterFailed })
+	n := r.nodes[0]
 	n.run()
-	w.Advance(59 * time.Minute)
-	n.submit()
-	if count != 1 || len(n.p.Alarms()) != 0 || len(n.p.Pending()) != 1 {
-		t.Fatalf("%d %v", count, n.p.Alarms())
+	r.w.Advance(58 * time.Minute)
+	n.run()
+	if *count != 0 {
+		t.Fatal("sent before an hour")
 	}
-	w.Advance(time.Minute)
-	n.submit()
-	w.Advance(time.Hour)
-	n.submit()
-	w.Advance(time.Hour)
-	n.submit()
-	if count != 3 || len(n.p.Pending()) != 0 {
-		t.Fatalf("%d %+v", count, n.p.Pending())
+	r.w.Advance(time.Minute)
+	n.run()
+	if *count != 1 {
+		t.Fatalf("%d relays", *count)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -19,6 +20,7 @@ const (
 	mCreditApplied = "getCreditApplied"
 	mCreditWindow  = "getCreditWindow"
 	mClaims        = "getClaims"
+	mBounds        = "getBounds"
 	mCsClaimable   = "getCsClaimable"
 	mDeliverCs     = "deliverCs"
 	mPot           = "getPot"
@@ -102,6 +104,8 @@ type Exchange interface {
 	// CreditWindow, Market and BandDay are timed reads.
 	CreditWindow(ctx context.Context) (CreditWindow, error)
 	Claims(ctx context.Context, from, count int) ([]Claim, error)
+	// ClaimSlots are the CS claims held and the most the table takes (getBounds): a waiting Payout needs a free one.
+	ClaimSlots(ctx context.Context) (used, bound uint64, err error)
 	CsClaimable(ctx context.Context, wallet [32]byte) (units.CS, error)
 	DeliverCs(ctx context.Context, wallet [32]byte) error
 	Pot(ctx context.Context, epoch uint64) (Pot, error)
@@ -191,6 +195,31 @@ func (e *exchange) Claims(ctx context.Context, fromIndex, count int) ([]Claim, e
 	return parseList(s, count, 3, func(r *record, v *Claim) {
 		v.Wallet, v.CS, v.UntouchedSinceMs = r.key(), r.cs(), int64(r.u64())
 	})
+}
+
+func (e *exchange) ClaimSlots(ctx context.Context) (used, bound uint64, err error) {
+	s, err := e.text(ctx, mBounds)
+	if err != nil {
+		return 0, 0, err
+	}
+	// asks|claims|debits|credits|pots|pending entries, each n/bound
+	claims, err := parseOne(s, 6, func(r *record, v *string) {
+		r.next()
+		*v = r.next()
+		for range 4 {
+			r.next()
+		}
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	n, of, ok := strings.Cut(claims, "/")
+	used, ok1 := decimal(n)
+	bound, ok2 := decimal(of)
+	if !ok || !ok1 || !ok2 || used > bound {
+		return 0, 0, badAnswer("getBounds claims %q", clip(claims))
+	}
+	return used, bound, nil
 }
 
 func (e *exchange) CsClaimable(ctx context.Context, wallet [32]byte) (units.CS, error) {

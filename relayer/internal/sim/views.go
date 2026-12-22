@@ -252,16 +252,12 @@ func (v *contractView) Relay(ctx context.Context, s cert.Signed) (contracts.Rela
 	return relayAnswer(answer)
 }
 
-// relayAnswer reads a returned answer as contracts.Common.Relay does: an answer it cannot read (Exchange's bare
-// "pending" of a Payout) is an unknown outcome of a landed call.
+// relayAnswer reads a returned answer as contracts.Common.Relay does; Exchange's bare "pending" is a Payout that waits
+// for a claim slot.
 func relayAnswer(s string) (contracts.RelayResult, error) {
 	if ms, ok := strings.CutPrefix(s, "pending "); ok {
 		n, _ := strconv.ParseInt(ms, 10, 64)
 		return contracts.RelayResult{Answer: "pending", PendingUntilMs: n}, nil
-	}
-	if s == "pending" {
-		return contracts.RelayResult{}, fmt.Errorf("%w: %w: relay answered %q", credits.ErrOutcomeUnknown,
-			contracts.ErrAnswer, s)
 	}
 	if d, ok := strings.CutPrefix(s, "limit: "); ok {
 		return contracts.RelayResult{Answer: "limit", Detail: d}, nil
@@ -274,9 +270,6 @@ func certDoneAnswer(s string) (contracts.CertDone, error) {
 	if ms, ok := strings.CutPrefix(s, "pending "); ok {
 		n, _ := strconv.ParseInt(ms, 10, 64)
 		return contracts.CertDone{State: "pending", UntilMs: n}, nil
-	}
-	if s == "pending" {
-		return contracts.CertDone{}, fmt.Errorf("%w: getCertDone answered %q", contracts.ErrAnswer, s)
 	}
 	return contracts.CertDone{State: s}, nil
 }

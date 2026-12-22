@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -97,12 +96,15 @@ func (p *Pipeline) settle(k id, t cert.Target, rec store.RelayRec, state int, an
 	return p.d.Store.SetRelayState(k.t, k.key, t, rec)
 }
 
-// done settles a certificate by what getCertDone shows; ok is false when it shows none.
+// unpaid is a Payout whose entry waits for a claim slot: it is delivered and not done.
+func unpaid(t cert.Type, cd contracts.CertDone) bool { return t == cert.Payout && cd.Waiting() }
+
+// done settles a certificate by what getCertDone shows; ok is false when it shows none, or a Payout that waits.
 func (p *Pipeline) done(k id, t cert.Target, rec store.RelayRec, cd contracts.CertDone) (ok bool, err error) {
-	switch cd.State {
-	case "none":
+	switch {
+	case cd.State == "none" || unpaid(k.t, cd):
 		return false, nil
-	case "stale":
+	case cd.State == "stale":
 		return true, p.settle(k, t, rec, store.RelayFinal, cd.State)
 	}
 	return true, p.settle(k, t, rec, store.RelayDone, cd.State)
@@ -121,17 +123,11 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 	if err != nil {
 		return err
 	}
-	now := p.nowMs()
-	waiting := cd.Waiting() && k.t == cert.Payout
-	if waiting {
-		if rec.RetryAtMs == 0 {
-			rec.State, rec.Answer, rec.RetryAtMs = store.RelayPending, cd.State, now+waitingAgain.Milliseconds()
-			rec.AtMs = now
-			return p.d.Store.SetRelayState(k.t, k.key, t, rec)
-		}
-	} else if ok, err := p.done(k, t, rec, cd); ok || err != nil {
+	if ok, err := p.done(k, t, rec, cd); ok || err != nil {
 		return err
 	}
+	now := p.nowMs()
+	waiting := unpaid(k.t, cd)
 	if k.t == cert.Decision {
 		if send, err := p.expiry(ctx, c, k, e, t); !send || err != nil {
 			return err
@@ -151,7 +147,27 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 		return nil
 	}
 	signers := mask(sigs)
-	if rec.RetryAtMs > now {
+	// A waiting Payout is relayed only when a claim slot is free, so that nobody pays to ask; when that cannot be
+	// read, hourly.
+	slotFree := false
+	if exchange, ok := c.(contracts.Exchange); waiting && ok {
+		used, bound, err := exchange.ClaimSlots(ctx)
+		switch {
+		case err != nil:
+			if rec.RetryAtMs == 0 {
+				rec.State, rec.Answer, rec.AtMs = store.RelayPending, cd.State, now
+				rec.RetryAtMs = now + waitingAgain.Milliseconds()
+				return p.d.Store.SetRelayState(k.t, k.key, t, rec)
+			}
+		case used >= bound:
+			delete(e.again, t)
+			return nil
+		default:
+			// a free slot ends the hourly wait, not the back-off of a refusal or of an unknown outcome
+			slotFree = rec.State == store.RelayPending && rec.Refusals == 0
+		}
+	}
+	if rec.RetryAtMs > now && !slotFree {
 		// sooner than the back-off only when something checked has changed: a new signature or a new set
 		changed := signers&^rec.Signers != 0 || set.Nonce != rec.CopyNonce
 		if !(changed && rec.State == store.RelayPending && rec.Refusals > 0) {
@@ -164,10 +180,14 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 			return err
 		}
 	}
-	due, chosen := e.delay[t]
+	delays := e.delay
+	if waiting {
+		delays = e.again
+	}
+	due, chosen := delays[t]
 	if !chosen {
 		due = now + p.d.Rand.Int63n(p.d.Cfg.SubmitDelayMax.Milliseconds()+1)
-		e.delay[t] = due
+		delays[t] = due
 	}
 	if now < due {
 		return nil
@@ -193,7 +213,8 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 	for _, s := range sigs {
 		signed.Sigs = append(signed.Sigs, s.sig)
 	}
-	return p.send(ctx, c, k, t, signed, rec, signers, set.Nonce, waiting)
+	delete(e.again, t)
+	return p.send(ctx, c, k, t, signed, rec, signers, set.Nonce)
 }
 
 // ready checks, before a paid call that would be refused, the strict channels' next id, Token's window and Token's
@@ -223,9 +244,12 @@ func (p *Pipeline) ready(ctx context.Context, f cert.Fact, t cert.Target) (bool,
 	return true, nil
 }
 
+// answerExpired is the stored answer of a decision dropped as too old.
+const answerExpired = "expired"
+
 // expiry reports whether a Decision may still be sent to t by its age: past 14 days it goes only to a target that has
-// seen the subject, and a bond or reserve one not at all. A later seq of its (kind, key) applied there makes an
-// expired one final.
+// seen the subject, and a bond or reserve one not at all; otherwise it is dropped with the alarm decision-expired. A
+// later seq of its (kind, key) applied there makes an expired one superseded.
 func (p *Pipeline) expiry(ctx context.Context, c contracts.Common, k id, e *entry, t cert.Target) (bool, error) {
 	at, err := c.Time(ctx)
 	if err != nil {
@@ -239,50 +263,68 @@ func (p *Pipeline) expiry(ctx context.Context, c contracts.Common, k id, e *entr
 	if err != nil {
 		return false, err
 	}
-	if later {
-		delete(p.expired, k)
-		return false, p.settle(k, t, store.RelayRec{AtMs: p.nowMs()}, store.RelayFinal, "superseded")
-	}
-	if earlier && !raisedBar(e.Fact, t) {
+	gone := store.RelayRec{AtMs: p.nowMs()}
+	switch {
+	case later:
+		return false, p.settle(k, t, gone, store.RelayFinal, "superseded")
+	case earlier && !raisedBar(e.Fact, t):
 		return true, nil
 	}
-	if !p.expired[k] {
-		p.log.Error("alarm "+AlarmDecisionExpired, "key", k.key, "target", t.String())
-	}
-	p.expired[k] = true
-	return false, nil
+	p.log.Error("alarm "+AlarmDecisionExpired, "key", k.key, "target", t.String())
+	p.expired[k] = subjectOf(e.Fact)
+	return false, p.settle(k, t, gone, store.RelayFinal, answerExpired)
 }
 
-// subject looks, among the decisions this relayer signed, for one of the same kind and key that the target has
-// taken: later (a higher seq) and, when asked, earlier.
-func (p *Pipeline) subject(ctx context.Context, c contracts.Common, f cert.Fact, wantEarlier bool) (later, earlier bool,
-	err error) {
+// signedDecisions are the decisions this relayer signed and those Gov shows.
+func (p *Pipeline) decisions(ctx context.Context) ([]cert.Fact, error) {
 	recs, err := p.d.Store.CertsSince(0)
 	if err != nil {
-		return false, false, err
+		return nil, err
 	}
-	key, _, _ := strings.Cut(f.Payload, "|")
-	seq, _ := strconv.ParseUint(f.Fields[2], 10, 64)
+	var out []cert.Fact
 	for _, rec := range recs {
 		if rec.Type != cert.Decision || rec.Fields == "" {
 			continue
 		}
 		it, err := p.itemOf(rec)
 		if err != nil {
-			return false, false, err
+			return nil, err
 		}
-		g := it.Fact
-		other, _, _ := strings.Cut(g.Payload, "|")
-		n, _ := strconv.ParseUint(g.Fields[2], 10, 64)
-		if g.Fields[1] != f.Fields[1] || other != key || n == seq || n < seq && !wantEarlier {
+		out = append(out, it.Fact)
+	}
+	if p.d.Decisions != nil {
+		gov, err := p.d.Decisions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, gov...)
+	}
+	return out, nil
+}
+
+// subject looks, among the known decisions, for one of the same kind and key that the target has taken: later (a
+// higher seq) and, when asked, earlier.
+func (p *Pipeline) subject(ctx context.Context, c contracts.Common, f cert.Fact, wantEarlier bool) (later, earlier bool,
+	err error) {
+	all, err := p.decisions(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	mine := subjectOf(f)
+	for _, g := range all {
+		if g.Type != cert.Decision {
 			continue
 		}
-		cd, err := c.CertDone(ctx, cert.Decision, rec.Key)
+		s := subjectOf(g)
+		if s.subject != mine.subject || s.seq == mine.seq || s.seq < mine.seq && !wantEarlier {
+			continue
+		}
+		cd, err := c.CertDone(ctx, cert.Decision, g.Key())
 		if err != nil {
 			return false, false, err
 		}
 		taken := cd.State == "applied" || cd.State == "pending" || cd.State == "late" || cd.State == "received"
-		later, earlier = later || taken && n > seq, earlier || taken && n < seq
+		later, earlier = later || taken && s.seq > mine.seq, earlier || taken && s.seq < mine.seq
 	}
 	return later, earlier, nil
 }
@@ -298,7 +340,7 @@ func (p *Pipeline) balance(ctx context.Context) (units.CS, bool) {
 // send makes one relay and records its outcome. The state is stored before the call, with the back-off a refusal
 // would give, so that a crash or an unknown outcome does not send again at once.
 func (p *Pipeline) send(ctx context.Context, c contracts.Common, k id, t cert.Target, s cert.Signed,
-	old store.RelayRec, signers, nonce uint64, waiting bool) error {
+	old store.RelayRec, signers, nonce uint64) error {
 	now := p.nowMs()
 	wait := backOff(old.Refusals + 1)
 	if raisedBar(s.Fact, t) {

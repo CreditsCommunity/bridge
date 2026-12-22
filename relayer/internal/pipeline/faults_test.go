@@ -37,8 +37,8 @@ func TestNoHTTPSSignaturesArrivePosted(t *testing.T) {
 	}
 	n.collect()
 	n.run()
-	if _, ok := r.w.Record(0); !ok || r.posts.count() != 2 {
-		t.Fatalf("not submitted, %d posts", r.posts.count())
+	if _, ok := r.w.Record(0); !ok || r.posts() != 2 {
+		t.Fatalf("not submitted, %d posts", r.posts())
 	}
 }
 

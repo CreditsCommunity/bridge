@@ -600,6 +600,13 @@ func TestTextGetters(t *testing.T) {
 		{"exchange", "getBandDay", func(l getterLine) (any, error) { return exchange.BandDay(ctx, argLong(l)) }},
 		{"exchange", "getCreditApplied", func(l getterLine) (any, error) { return exchange.CreditApplied(ctx, argLong(l)) }},
 		{"exchange", "getPot", func(l getterLine) (any, error) { return exchange.Pot(ctx, argLong(l)) }},
+		{"exchange", "getBounds", func(getterLine) (any, error) {
+			used, bound, err := exchange.ClaimSlots(ctx)
+			if err == nil && bound != 1024 {
+				err = errors.New("claims bound")
+			}
+			return used, err
+		}},
 		{"exchange", "getMarket", func(l getterLine) (any, error) { return exchange.Market(ctx) }},
 		{"exchange", "getCreditWindow", func(l getterLine) (any, error) { return exchange.CreditWindow(ctx) }},
 		{"token", "getShortfalls", func(l getterLine) (any, error) { return token.Shortfalls(ctx) }},

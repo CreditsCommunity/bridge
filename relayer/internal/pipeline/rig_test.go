@@ -8,18 +8,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
-	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
@@ -37,7 +34,6 @@ type rig struct {
 	t     *testing.T
 	w     *sim.World
 	nodes []*node
-	posts *postLog
 	// cut[i][j]: relayer i cannot fetch from relayer j.
 	cut map[[2]int]bool
 }
@@ -57,6 +53,8 @@ type node struct {
 	hook func(contracts.Ten) contracts.Ten
 	// wrapStore changes the store the pipeline uses.
 	wrapStore func(*store.Store) pipeline.Store
+	// decisions is what Gov shows (Deps.Decisions).
+	decisions func(context.Context) ([]cert.Fact, error)
 }
 
 func url(i int) string { return "http://r" + strconv.Itoa(i) }
@@ -64,7 +62,7 @@ func url(i int) string { return "http://r" + strconv.Itoa(i) }
 func newRig(t *testing.T, n, spares int) *rig {
 	t.Helper()
 	w := sim.NewWorld(sim.Options{Relayers: n, Founders: n, Spares: spares})
-	r := &rig{t: t, w: w, posts: &postLog{}, cut: map[[2]int]bool{}}
+	r := &rig{t: t, w: w, cut: map[[2]int]bool{}}
 	urls := map[common.Address]string{}
 	for i, id := range w.Identities {
 		urls[id.Signer.Address()] = url(i)
@@ -106,10 +104,9 @@ func (n *node) build() {
 	}
 	n.p = pipeline.New(pipeline.Deps{
 		Store: st, Pub: n.pub, Peers: n.peers,
-		Posts: &publish.PostScan{Chain: n.r.posts, Registry: w.Address(cert.TargetRegistry)},
+		Posts: &publish.PostScan{Chain: w.Chain(), Registry: w.Address(cert.TargetRegistry)},
 		Ten: func() contracts.Ten {
 			ten := w.Ten(n.i)
-			ten.Registry = &postRegistry{r: n.r, i: n.i}
 			if n.hook != nil {
 				ten = n.hook(ten)
 			}
@@ -121,6 +118,7 @@ func (n *node) build() {
 		Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
 			PostAfter: config.Duration{Duration: 2 * time.Minute}},
 		MemberURLs: func() map[common.Address]string { return n.urls },
+		Decisions:  n.decisions,
 	})
 }
 
@@ -158,54 +156,34 @@ func (p *filePeers) Cert(_ context.Context, base string, t cert.Type, key string
 	return publish.CertFile{}, publish.ErrPeer
 }
 
-// postLog is Registry's history of post calls: the sim has no Registry yet.
-type postLog struct {
-	credits.Chain
-	mu  sync.Mutex
-	txs []credits.ContractTx // oldest first
+// post is identity from's post on Registry.
+func (r *rig) post(from int, t cert.Type, key string, sig [65]byte) {
+	r.t.Helper()
+	must(r.t, r.w.Registry(from).Post(ctx, t, key, sig))
 }
 
-func (l *postLog) ContractTxs(_ context.Context, _ [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	all := slices.Clone(l.txs)
-	slices.Reverse(all)
-	if offset >= int64(len(all)) {
-		return nil, nil
+// posts counts the post calls of Registry's history.
+func (r *rig) posts() (n int) {
+	r.t.Helper()
+	for offset := int64(0); ; offset += 100 {
+		rows, err := r.w.Chain().ContractTxs(ctx, r.w.Address(cert.TargetRegistry), offset, 100)
+		must(r.t, err)
+		for _, x := range rows {
+			if x.Kind == credits.KindCall && x.Method == "post" {
+				n++
+			}
+		}
+		if len(rows) < 100 {
+			return n
+		}
 	}
-	return all[offset:min(offset+limit, int64(len(all)))], nil
-}
-
-type postRegistry struct {
-	contracts.Registry
-	r *rig
-	i int
-}
-
-func (p *postRegistry) Post(_ context.Context, t cert.Type, key string, sig [65]byte) error {
-	l := p.r.posts
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	seq := int64(1_000_000) + int64(p.r.w.Clock.Now().Sub(time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC))/
-		(1260*time.Millisecond))
-	id := credits.TxID{Seq: seq, Index: int32(len(l.txs))}
-	l.txs = append(l.txs, credits.ContractTx{ID: id, Kind: credits.KindCall, Method: "post",
-		Source: p.r.w.Identities[p.i].NodeWallet, State: credits.StateSuccess, StateTx: id,
-		Params: []*general.Variant{credits.VString(t.Name()), credits.VString(key),
-			credits.VString(hexutil.Encode(sig[:]))}})
-	return nil
-}
-
-func (l *postLog) count() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.txs)
 }
 
 // hooked wraps one contract: what relay or certDone answer instead of the sim.
 type hooks struct {
 	relay    func(ctx context.Context, s cert.Signed) (contracts.RelayResult, error)
 	certDone func(ctx context.Context, t cert.Type, key string) (contracts.CertDone, error)
+	slots    func() (uint64, uint64, error)
 }
 
 type custodyHook struct {
@@ -230,6 +208,13 @@ func (c custodyHook) CertDone(ctx context.Context, t cert.Type, key string) (con
 type exchangeHook struct {
 	contracts.Exchange
 	hooks
+}
+
+func (c exchangeHook) ClaimSlots(ctx context.Context) (uint64, uint64, error) {
+	if c.slots != nil {
+		return c.slots()
+	}
+	return c.Exchange.ClaimSlots(ctx)
 }
 
 func (c exchangeHook) Relay(ctx context.Context, s cert.Signed) (contracts.RelayResult, error) {

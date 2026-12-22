@@ -965,14 +965,14 @@ func (downSource) FinalizedHeader(context.Context) (*types.Header, error) {
 	return nil, errors.New("down")
 }
 
-// countedToken counts the pauses sent, and refuses the first refuse of them.
-type countedToken struct {
+// countedPauses counts the pauses sent, and refuses the first refuse of them.
+type countedPauses struct {
 	contracts.Token
 	sent   *int
 	refuse int
 }
 
-func (c countedToken) PauseCall(ctx context.Context, reason string) error {
+func (c countedPauses) PauseCall(ctx context.Context, reason string) error {
 	*c.sent++
 	if *c.sent <= c.refuse {
 		return contracts.ErrRefused
@@ -1022,7 +1022,7 @@ func TestRefusedPauseSentAgainAfterBackoff(t *testing.T) {
 	c := funded(t, 3)
 	e := c.Envs[0]
 	sent := 0
-	e.L.Ten.Token = countedToken{e.L.Ten.Token, &sent, 1}
+	e.L.Ten.Token = countedPauses{e.L.Ten.Token, &sent, 1}
 	e.L.Ten.Bonds = healthBonds{e.L.Ten.Bonds, contracts.BondsHealth{Unbonded: [][32]byte{{9}}}}
 	e.L.Chain = failingHistory{e.L.Chain}
 	must(t, e.L.Refresh(ctx))
@@ -1154,12 +1154,12 @@ func TestSignedWalkReachesTheOldestAndKeepsIt(t *testing.T) {
 
 // ---- mints that cannot be judged -----------------------------------------------------------------
 
-type mintContract = contracts.Mint
+type wdMint = contracts.Mint
 
-type evictedMint struct{ mintContract }
+type evictedMint struct{ wdMint }
 
 func (m evictedMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
-	r, err := m.mintContract.MintRecord(ctx, id)
+	r, err := m.wdMint.MintRecord(ctx, id)
 	if r.Status == 1 {
 		r = contracts.MintRecord{ID: id, Status: 2}
 	}
@@ -1240,13 +1240,13 @@ func TestSignedRecordNeverDeliveredLags(t *testing.T) {
 // ---- mints, orders and the queue ------------------------------------------------------------------
 
 type changedMint struct {
-	mintContract
+	wdMint
 	record func(uint64, contracts.MintRecord) contracts.MintRecord
 	orders bool
 }
 
 func (m changedMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
-	r, err := m.mintContract.MintRecord(ctx, id)
+	r, err := m.wdMint.MintRecord(ctx, id)
 	return m.record(id, r), err
 }
 
@@ -1254,7 +1254,7 @@ func (m changedMint) Order(ctx context.Context, id uint64) (contracts.OrderRecor
 	if !m.orders {
 		return contracts.OrderRecord{}, false, nil
 	}
-	return m.mintContract.Order(ctx, id)
+	return m.wdMint.Order(ctx, id)
 }
 
 // changed is a funded cluster whose first relayer reads Mint through record, from a clean ledger.

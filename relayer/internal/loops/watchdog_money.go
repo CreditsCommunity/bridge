@@ -38,6 +38,8 @@ const (
 	signedPerRun = 50
 	// signedStop is how many items in a row that cannot be read end a walk for the run: the node is not answering.
 	signedStop = 3
+	// signedUnreadFor is how long an item may stay unread before the check is incomplete.
+	signedUnreadFor = 10 * time.Minute
 	// queuePerRun bounds the new queue entries one run compares: far more than can be queued in a cycle.
 	queuePerRun = 500
 	queueChunk  = 50
@@ -70,7 +72,9 @@ type wdLedger struct {
 	QueueNext uint64            `json:"queueNext,omitempty"`
 	BadQueue  map[uint64]uint64 `json:"badQueue,omitempty"`
 	// SlashFrom is where the matching of slashes goes on.
-	SlashFrom uint64                `json:"slashFrom,omitempty"`
+	SlashFrom uint64 `json:"slashFrom,omitempty"`
+	// Beyond are the mints seen at or above the vault's next deposit id.
+	Beyond    map[uint64]bool       `json:"beyond,omitempty"`
 	BadSigned map[string]signedItem `json:"badSigned,omitempty"`
 
 	NextOrder uint64          `json:"nextOrder,omitempty"`
@@ -99,6 +103,9 @@ type badMint struct {
 func (l *wdLedger) init() {
 	if l.Open == nil {
 		l.Open = map[uint64]openRec{}
+	}
+	if l.Beyond == nil {
+		l.Beyond = map[uint64]bool{}
 	}
 	if l.SignedRetry == nil {
 		l.SignedRetry = map[string]signedItem{}
@@ -575,7 +582,6 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	if err := r.deposits(ctx, final); err != nil {
 		return nil, errors.Join(append(errs, err)...)
 	}
-	beyond := map[uint64]bool{}
 	next := cursor
 	unseen := false
 	for id := cursor; id < end; id++ {
@@ -584,8 +590,12 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		judged := rec.Status != 0
 		switch {
 		case rec.Status == 0:
+			delete(r.l.Beyond, id)
 		case id >= values.NextDepositID:
-			beyond[id] = true
+			judged = false // compared once the vault has the deposit
+			if len(r.l.Beyond) < wdBad {
+				r.l.Beyond[id] = true
+			}
 		case !known:
 			// the vault has the deposit and no log of it was taken up: the logs were incomplete
 			judged, unseen = false, true
@@ -620,6 +630,18 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		}
 	}
 	r.l.MintCursor = next
+	// one suspected leaves when its record is read again and is absent, or the vault has passed it
+	for _, id := range sortedKeys(r.l.Beyond) {
+		if id < values.NextDepositID {
+			delete(r.l.Beyond, id)
+		} else if _, ok := records[id]; !ok || id >= end {
+			if rec, err := e.Ten.Mint.MintRecord(ctx, id); err != nil {
+				errs = append(errs, err)
+			} else if rec.Status == 0 {
+				delete(r.l.Beyond, id)
+			}
+		}
+	}
 	for id := range r.l.Deposits {
 		if id < next {
 			delete(r.l.Deposits, id)
@@ -640,8 +662,8 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		}
 	}
 	var more, hash map[string]string
-	if len(beyond) > 0 {
-		more = map[string]string{"depositIds": idList(beyond), "nextDepositId": dec(values.NextDepositID)}
+	if len(r.l.Beyond) > 0 {
+		more = map[string]string{"depositIds": idList(r.l.Beyond), "nextDepositId": dec(values.NextDepositID)}
 	}
 	if len(r.l.BadMints) > 0 {
 		hash = map[string]string{"depositIds": idList(r.l.BadMints)}
@@ -859,6 +881,7 @@ type signedItem struct {
 	ID    uint64   `json:"id"`
 	Claim bool     `json:"claim,omitempty"`
 	Hash  [32]byte `json:"hash"`
+	Since int64    `json:"since,omitempty"` // when it was first kept unread
 	pos   uint64   // its place in the walk
 }
 
@@ -994,8 +1017,12 @@ func (s *signedSource) read(ctx context.Context, items []signedItem, stopAfter i
 			continue
 		}
 		errs = append(errs, err)
-		if _, known := s.r.l.SignedRetry[x.Name]; !known && len(s.r.l.SignedRetry) >= wdPage || ctx.Err() != nil {
+		kept0, known := s.r.l.SignedRetry[x.Name]
+		if !known && len(s.r.l.SignedRetry) >= wdPage || ctx.Err() != nil {
 			return done, errors.Join(errs...)
+		}
+		if x.Since = kept0.Since; !known {
+			x.Since = e.Clock.Now().UnixMilli()
 		}
 		s.r.l.SignedRetry[x.Name] = x
 		if failed++; failed == stopAfter {
@@ -1108,6 +1135,16 @@ func (r *wdRun) checkSigned(ctx context.Context) ([]Failure, error) {
 		}
 		n, _ := s.read(ctx, older.items, signedStop)
 		r.l.SignedClaim = older.kept(r.l.SignedClaim, n)
+	}
+	// one failed read is no more than that; an item unread for long, or no room for another, is not compared
+	if len(r.l.SignedRetry) >= wdPage {
+		errs = append(errs, fmt.Errorf("%w: %d signed items are not read", errNotYet, len(r.l.SignedRetry)))
+	}
+	for _, name := range sortedKeys(r.l.SignedRetry) {
+		if e.Clock.Now().UnixMilli()-r.l.SignedRetry[name].Since > signedUnreadFor.Milliseconds() {
+			errs = append(errs, fmt.Errorf("%w: signed %s is not read", errNotYet, name))
+			break
+		}
 	}
 	var details map[string]string
 	if len(r.l.BadSigned) > 0 {

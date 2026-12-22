@@ -970,7 +970,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   ones.
 - A walk keeps what it has read when a later read or the check's budget fails. For what was signed, a run is complete
   once the newest are compared: the older ones go on in the next runs, and one that cannot be read is kept to be read
-  again (at most 100).
+  again (at most 100): unread for 10 minutes, or with the list full, the check is incomplete.
+- "Could not read" is no answer: it clears no suspicion that waits for depth, and a record is in a pausing failure only
+  when its target answered `none` in that run (otherwise it keeps its first time, alarms, and the check is incomplete).
 - `mint-unverified`: an evicted mint record with no archived copy cannot be compared.
 ## Rewards
 

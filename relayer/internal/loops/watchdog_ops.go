@@ -162,8 +162,8 @@ var walked = map[string]struct {
 	"falseClaims": {cert.FalseClaim, cert.TargetCustody, cert.TargetBonds},
 }
 
-// missing is a source record a target shows none for.
-type missing struct {
+// gapRec is a source record a target shows none for.
+type gapRec struct {
 	key         string
 	atMs        int64 // the record's time, 0 when the source shows none
 	late, stale bool
@@ -172,13 +172,13 @@ type missing struct {
 // walk lists the records of a walked channel from id low that its target shows none for, or late or stale. next is
 // the lowest id that is not received, where the next walk starts. A record that cannot be read holds back none after
 // it: out and next are of those read, with the error.
-func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missing, next uint64, err error) {
+func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []gapRec, next uint64, err error) {
 	w, ok := walked[channel]
 	if !ok || e.Ten.Target(w.source) == nil || e.Ten.Target(w.target) == nil {
 		return nil, low, nil
 	}
 	target := e.Ten.Target(w.target)
-	var ids []missing
+	var ids []gapRec
 	next = low
 	var last uint64
 	switch channel {
@@ -192,7 +192,7 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 			return nil, low, err
 		}
 		for _, o := range orders {
-			ids = append(ids, missing{key: dec(o.DepositID)})
+			ids = append(ids, gapRec{key: dec(o.DepositID)})
 		}
 		last = min(below, low+wdPage)
 		if len(orders) == 0 {
@@ -205,7 +205,7 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 			return nil, low, err
 		}
 		for id := low; id < count && id < low+wdPerRun; id++ {
-			ids = append(ids, missing{key: dec(id)})
+			ids = append(ids, gapRec{key: dec(id)})
 		}
 		last = min(count, low+wdPerRun)
 		if len(ids) == 0 {
@@ -246,7 +246,7 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 		}
 		if received || gap {
 			if gap {
-				out = append(out, missing{key: m.key, late: cd.State == "late", stale: cd.State == "stale"})
+				out = append(out, gapRec{key: m.key, late: cd.State == "late", stale: cd.State == "stale"})
 			}
 			if !open {
 				next = id + 1
@@ -490,26 +490,26 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 		return false, nil
 	}
 	// half of the calls at most go to those found before, so that new ones are reached too
+	unasked := 0
 	var errs []error
 	for i, key := range append(again, fresh...) {
 		asked := calls < wdPerRun && (i >= len(again) || calls < wdPerRun/2)
 		known := i < len(again)
-		if !asked && !known {
-			break
+		if !asked {
+			if !known {
+				break
+			}
+			unasked++
+			continue // it stays under watch, as it was found
 		}
 		c, ok, err := e.Store.Cert(ty, key)
 		if err != nil {
 			return out, err
 		}
-		missing := known
-		if ok && asked {
-			m, err := ask(c)
-			if err != nil {
+		missing := false
+		if ok {
+			if missing, err = ask(c); err != nil {
 				errs = append(errs, err) // it stays under watch, as it was found
-			} else {
-				missing = m
-			}
-			if err != nil && !known {
 				continue
 			}
 		}
@@ -521,6 +521,9 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 		if c.Sig != ([65]byte{}) {
 			out = append(out, key)
 		}
+	}
+	if unasked > 0 {
+		errs = append(errs, fmt.Errorf("%w: %d records found missing are not asked", errNotYet, unasked))
 	}
 	return out, errors.Join(errs...)
 }
@@ -559,7 +562,7 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 		if pauseErr != nil && (c.name == "mintOrders" || c.name == "debits") {
 			continue
 		}
-		var list []missing
+		var list []gapRec
 		partial := false // some could not be read: what is not listed is not known to be delivered
 		if _, listed := walked[c.name]; listed {
 			walkedKeys, next, err := e.walk(ctx, c.name, r.s.Low[c.name])
@@ -578,7 +581,7 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 				errs, partial = append(errs, fmt.Errorf("%s: %w", c.name, err)), true
 			}
 			for _, k := range keys {
-				list = append(list, missing{key: k})
+				list = append(list, gapRec{key: k})
 			}
 		}
 		complete[c.name] = !partial
@@ -614,9 +617,16 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 			}
 		}
 	}
-	for id := range r.s.Missing {
-		if channel, _, _ := strings.Cut(id, "/"); complete[channel] && !seen[id] {
+	for _, id := range sortedKeys(r.s.Missing) {
+		channel, key, _ := strings.Cut(id, "/")
+		switch {
+		case seen[id]:
+		case complete[channel]:
 			delete(r.s.Missing, id)
+		default: // not answered in this run: it keeps its first time and alarms, and is in no failure
+			if at := r.s.Missing[id]; time.Duration(now-at)*time.Millisecond > alarm {
+				e.alarm(AlarmRelayLag, "channel", channel, "key", key, "sinceMs", at, "unanswered", true)
+			}
 		}
 	}
 	var out []Failure

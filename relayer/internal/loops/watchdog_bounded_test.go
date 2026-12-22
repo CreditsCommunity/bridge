@@ -253,7 +253,7 @@ func TestPauseWithoutNodeTimeBacksOff(t *testing.T) {
 	e := c.Envs[0]
 	e.refresh(t)
 	sent := 0
-	e.L.Ten.Token = countedToken{e.L.Ten.Token, &sent, 1 << 30}
+	e.L.Ten.Token = countedPauses{e.L.Ten.Token, &sent, 1 << 30}
 	e.L.Watch, e.L.Health.HeadTimeMs, e.L.View.NowMs = nil, 0, 0
 	pause := func() { _ = loops.PauseFor(ctx, e.L, []loops.Failure{{Check: "i23", Critical: true}}) }
 	pause()
@@ -401,7 +401,7 @@ func TestSignedWalkKeepsItsPlaceWhenReadsFail(t *testing.T) {
 }
 
 type scarceMint struct {
-	mintContract
+	wdMint
 	node *scarce
 }
 
@@ -409,7 +409,7 @@ func (c scarceMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRe
 	if err := c.node.read(); err != nil {
 		return contracts.MintRecord{}, err
 	}
-	return c.mintContract.MintRecord(ctx, id)
+	return c.wdMint.MintRecord(ctx, id)
 }
 
 type scarceCerts struct {
@@ -462,4 +462,120 @@ func TestMintAndRecordWalksKeepTheirPlaceWhenReadsFail(t *testing.T) {
 	if ledger.MintCursor < 5 || state.Low["burns"] < 4 {
 		t.Fatalf("mints at %d, burns at %d", ledger.MintCursor, state.Low["burns"])
 	}
+}
+
+// A walk cut short by a read error clears no suspicion that waits for depth.
+func TestMintSuspicionOutlivesAWalkCutShort(t *testing.T) {
+	t.Parallel()
+	c, e := changed(t, true, func(id uint64, r contracts.MintRecord) contracts.MintRecord {
+		if id == 1 {
+			return contracts.MintRecord{ID: 1, Status: 1, Hash: [32]byte{1}}
+		}
+		return r
+	})
+	node := &scarce{of: ".checkMints", left: 1000}
+	e.L.Ten.Mint = scarceMint{e.L.Ten.Mint, node}
+	c.jump(t, 20*time.Second)
+	watch(t, e)   // suspected
+	node.left = 1 // record 0 and no more
+	watch(t, e)
+	c.jump(t, 20*time.Second)
+	node.left = 0
+	watch(t, e)
+	if !slices.Contains(e.L.Alarms, loops.AlarmWatchdogFailure) || c.pauseKind() == 0 {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
+// deaf is a token whose record of one burn cannot be read while on is set.
+type deaf struct {
+	contracts.Token
+	id uint64
+	on *bool
+}
+
+func (d deaf) Burn(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+	if *d.on && id == d.id && calledBy(".checkSigned") {
+		return contracts.BurnRecord{}, false, errors.New("unreadable")
+	}
+	return d.Token.Burn(ctx, id)
+}
+
+func (d deaf) BurnsFrom(ctx context.Context, id uint64, n int) ([]contracts.BurnRecord, error) {
+	if *d.on && id <= d.id && d.id-id < uint64(n) && calledBy(".checkSigned") {
+		return nil, errors.New("unreadable")
+	}
+	return d.Token.BurnsFrom(ctx, id, n)
+}
+
+func TestSignedItemUnreadForTenMinutesIsIncomplete(t *testing.T) {
+	t.Parallel()
+	c, e := manyBurns(t, 3, -1)
+	c.judged(t, e)
+	e.L.SetSignedPerRun(1) // the newest is burn 2: the older ones are walked
+	on := true
+	e.L.Ten.Token = deaf{e.L.Ten.Token, 0, &on}
+	var ledger struct{ SignedRetry map[string]any }
+	for range 20 {
+		watch(t, e)
+		if !e.L.WatchdogOK {
+			t.Fatalf("after one failed read: %v %v", checksOf(t, e), e.L.Alarms)
+		}
+		e.report(t, "watchdog/ledger", &ledger)
+		if len(ledger.SignedRetry) > 0 {
+			break
+		}
+	}
+	if len(ledger.SignedRetry) != 1 {
+		t.Fatalf("%v", ledger.SignedRetry)
+	}
+	c.jump(t, 11*time.Minute)
+	watch(t, e)
+	if e.L.WatchdogOK {
+		t.Fatal("complete with an item unread for 11 minutes")
+	}
+	on = false
+	watch(t, e)
+	if !e.L.WatchdogOK {
+		t.Fatalf("%v %v", checksOf(t, e), e.L.Alarms)
+	}
+}
+
+// A record missing before and not answered in this run is in no pausing failure.
+func TestRecordNotAnsweredDoesNotPause(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	must(t, e.Store.RecordFact(store.CertRecord{Type: cert.Slashed, Key: "7", Hash: [32]byte{1},
+		AtMs: e.L.Clock.Now().UnixMilli(), Targets: 1 << cert.TargetRegistry}))
+	must(t, e.Store.SetCertSig(cert.Slashed, "7", [32]byte{1}, [65]byte{1}))
+	node := &scarce{of: ".signedMissing", left: 1000}
+	e.L.Ten.Registry = scarceRegistry{e.L.Ten.Registry, node}
+	watch(t, e) // missing
+	c.jump(t, 25*time.Hour)
+	node.left = 0
+	for range 2 {
+		watch(t, e)
+		if c.pauseKind() != 0 || e.L.WatchdogOK || !slices.Contains(e.L.Alarms, loops.AlarmRelayLag) {
+			t.Fatalf("%d %v %v", c.pauseKind(), e.L.WatchdogOK, e.L.Alarms)
+		}
+		c.jump(t, 20*time.Second)
+	}
+	node.left = 1000
+	watch(t, e)
+	if c.pauseKind() == 0 || !slices.Contains(checksOf(t, e), "records") {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
+type scarceRegistry struct {
+	contracts.Registry
+	node *scarce
+}
+
+func (c scarceRegistry) CertDone(ctx context.Context, ty cert.Type, key string) (contracts.CertDone, error) {
+	if err := c.node.read(); err != nil {
+		return contracts.CertDone{}, err
+	}
+	return c.Registry.CertDone(ctx, ty, key)
 }

@@ -129,6 +129,8 @@ type Env struct {
 	// WatchdogOK is false after Refresh; only the watchdog (spec 7.5) sets it, later in the same cycle.
 	WatchdogOK bool
 	Alarms     []string
+
+	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
 }
 
 func (e *Env) log() *slog.Logger {

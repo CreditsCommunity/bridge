@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -28,9 +29,7 @@ const (
 var ErrPauseBackoff = errors.New("contracts: getPause not read again yet after a failed read")
 
 // History is Token's call history; credits.Chain is one.
-type History interface {
-	ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error)
-}
+type History = credits.History
 
 // PauseSource is what a PauseWatch reads of Token.
 type PauseSource struct {
@@ -48,10 +47,10 @@ type PauseSource struct {
 type PauseWatch struct {
 	mu    sync.Mutex
 	state *PauseState
-	// mark: every row at or before it is dealt with; seen: the calls above it that already caused a read; held: the
-	// calls without a sure outcome that keep the mark back
-	mark    credits.TxID
-	marked  bool
+	// pos is how far the history is dealt with; seen are the calls above it that already caused a read; held the calls
+	// without a sure outcome at the last reading
+	scanner credits.Scanner
+	pos     credits.Position
 	seen    map[credits.TxID]bool
 	held    map[credits.TxID]bool
 	members map[[32]byte]bool // of the last reading
@@ -62,80 +61,11 @@ type PauseWatch struct {
 	failure   error
 }
 
-// atOrBefore orders transaction ids.
-func atOrBefore(a, b credits.TxID) bool { return a.Seq < b.Seq || a.Seq == b.Seq && a.Index <= b.Index }
-
-// pauseScan is what one reading of the history found.
-type pauseScan struct {
-	triggers []credits.TxID        // successful pause and approveUnpause calls that have caused no read yet
-	held     map[credits.TxID]bool // calls without a sure outcome
-	oldest   *credits.TxID         // the oldest of them
-	newest   credits.TxID
-	any      bool
-	overrun  bool
-}
-
-// scan reads the history from its newest row down to the mark.
-func (w *PauseWatch) scan(ctx context.Context, src PauseSource, members map[[32]byte]bool) (pauseScan, error) {
-	out := pauseScan{held: map[credits.TxID]bool{}, overrun: true}
-	states := map[credits.TxID]bool{} // success of the calls whose state row was read
-	for page := 0; page < maxHistoryPages; page++ {
-		rows, err := src.History.ContractTxs(ctx, src.Address, int64(page)*pageTransactions, pageTransactions)
-		if err != nil {
-			return pauseScan{}, err
-		}
-		reached := false
-		for _, row := range rows {
-			if w.marked && atOrBefore(row.ID, w.mark) {
-				reached = true
-				break
-			}
-			if !out.any {
-				out.newest, out.any = row.ID, true
-			}
-			if row.Kind == credits.KindState {
-				states[row.StartTx] = row.Success
-				continue
-			}
-			if row.Kind != credits.KindCall || row.Method != mPauseCall && row.Method != mApproveUnpause {
-				continue
-			}
-			// the state row, newer than its call, is on the chain and wins over what the node holds in memory
-			success, onChain := states[row.ID]
-			if onChain {
-				row.State, row.StateTx = credits.StateFailed, row.ID
-				if success {
-					row.State = credits.StateSuccess
-				}
-			}
-			switch {
-			case row.Succeeded():
-				// only a member of the copy at the time of the call can succeed, whatever it is now
-				if !w.seen[row.ID] {
-					out.triggers = append(out.triggers, row.ID)
-				}
-			case !onChain && out.newest.Seq-row.ID.Seq <= giveUpBlocks &&
-				(members[row.Source] || w.members[row.Source] || w.held[row.ID]):
-				// pending, or failed in the node's memory only, which the state row may overturn
-				id := row.ID
-				out.held[id], out.oldest = true, &id
-			}
-		}
-		// at start the state is read anyway: the rows recent enough to be still undecided are enough
-		if reached || len(rows) < pageTransactions ||
-			!w.marked && out.newest.Seq-rows[len(rows)-1].ID.Seq > giveUpBlocks {
-			out.overrun = false
-			break
-		}
-	}
-	return out, nil
-}
-
-// State is the pause as last read, its full level ended by itself when its time has passed.
+// State is the pause as last read, its full level ended by itself when its time has passed. A pause or unpause that
+// succeeded is read for at once, on the node's word and at any depth.
 func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
 	wallets, err := src.Members(ctx)
 	if err != nil {
 		return PauseState{}, err
@@ -144,37 +74,64 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 	for _, m := range wallets {
 		members[m] = true
 	}
+	w.scanner.History, w.scanner.Contract = src.History, src.Address
+	w.scanner.MaxPages, w.scanner.GiveUp, w.scanner.Recent = maxHistoryPages, giveUpBlocks, true
+	// only a member of the copy at the time of the call can succeed, whatever it is now
+	w.scanner.Want = func(r credits.ContractTx) bool {
+		return r.Kind == credits.KindCall && (r.Method == mPauseCall || r.Method == mApproveUnpause) &&
+			(r.Succeeded() || members[r.Source] || w.members[r.Source] || w.held[r.ID])
+	}
 	// The history is read before the state: a call landing in between is found at the next cycle.
-	found, err := w.scan(ctx, src, members)
+	found, err := w.scanner.Scan(ctx, w.pos, math.MaxInt64)
 	if err != nil {
 		return PauseState{}, err
+	}
+	var triggers []credits.TxID
+	held := map[credits.TxID]bool{}
+	trigger := func(r credits.ContractTx) {
+		if r.Succeeded() && !w.seen[r.ID] {
+			triggers = append(triggers, r.ID)
+		}
+	}
+	for _, c := range found.Calls {
+		trigger(c.ContractTx)
+	}
+	for _, r := range found.Pending {
+		trigger(r)
+		held[r.ID] = true
 	}
 	now, err := src.Now(ctx)
 	if err != nil {
 		return PauseState{}, err
 	}
-
-	if w.state == nil || len(found.triggers) > 0 || found.overrun {
-		if err := w.read(ctx, src, found.triggers, now); err != nil {
+	// a history too long to read through in one go is answered by a read
+	overrun := !found.Complete
+	if w.state == nil || len(triggers) > 0 || overrun {
+		if err := w.read(ctx, src, triggers, now); err != nil {
 			return PauseState{}, err
 		}
 	}
-
-	w.members, w.held = members, found.held
+	w.members, w.held = members, held
 	if w.seen == nil {
 		w.seen = map[credits.TxID]bool{}
 	}
-	for _, id := range found.triggers {
+	for _, id := range triggers {
 		w.seen[id] = true
 	}
 	switch {
-	case found.oldest != nil:
-		w.mark, w.marked = credits.TxID{Seq: found.oldest.Seq, Index: found.oldest.Index - 1}, true
-	case found.any:
-		w.mark, w.marked = found.newest, true
+	case found.Complete:
+		w.pos = found.Position
+	default:
+		// the read covers the rest: go on from the newest row, or from below the oldest call still open
+		w.scanner.Reset()
+		last := found.Newest
+		if len(found.Pending) > 0 {
+			last = credits.TxID{Seq: found.Pending[0].ID.Seq - 1}
+		}
+		w.pos = credits.Position{Last: last, Approximate: true}
 	}
 	for id := range w.seen {
-		if w.marked && atOrBefore(id, w.mark) {
+		if id.Seq < w.pos.Last.Seq || id.Seq == w.pos.Last.Seq && id.Index <= w.pos.Last.Index {
 			delete(w.seen, id)
 		}
 	}

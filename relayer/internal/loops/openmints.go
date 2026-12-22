@@ -114,7 +114,7 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 		return err
 	}
 	// a scan that fails or is not done holds up no report: the entries go on with what is known
-	history, complete, err := e.scanConflicts(ctx)
+	resolved, recent, complete, err := e.scanConflicts(ctx)
 	var errs []error
 	if err != nil {
 		errs = append(errs, err)
@@ -124,7 +124,7 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 	}
 	for i := 0; i < len(list); {
 		before := list[i]
-		closed, err := e.openMint(ctx, list, i, deepMs, history.Resolved)
+		closed, err := e.openMint(ctx, list, i, deepMs, resolved, recent)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("loops: report of differing mint %d: %w", before.DepositID, err))
 		}
@@ -147,7 +147,8 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 // this relayer's own data (the block was replaced), or Mint's mismatch for the id was opened or resolved. A bit in a
 // mask or an accepted answer never closes it: they only keep it from being sent again under the same signer set.
 func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64,
-	resolved map[uint64]int64) (closed bool, err error) {
+	resolved map[uint64]resolution,
+	recent map[uint64]bool) (closed bool, err error) {
 	m := &list[i]
 	rec, err := e.Ten.Mint.MintRecord(ctx, m.DepositID)
 	if err != nil {
@@ -200,11 +201,10 @@ func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64
 	}
 	open = open && mismatch.DepositID == m.DepositID
 	deepSeq, _ := e.deepSeq()
-	at, wasResolved := resolved[m.DepositID]
 	switch {
-	case wasResolved && at <= deepSeq || open && mismatch.SinceMs <= deepMs:
+	case resolved[m.DepositID].Known || open && mismatch.SinceMs <= deepMs:
 		return archive()
-	case open || wasResolved:
+	case open || recent[m.DepositID]:
 		return false, nil // the evidence is in: wait for depth
 	}
 	// the witness signature only of a mint that is deep, and only a member's
@@ -215,7 +215,7 @@ func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64
 	nonce := e.View.Copies[cert.TargetMint].Nonce
 	if m.Accepted && m.AcceptedNonce == nonce {
 		switch {
-		case otherEnded(resolved, m.DepositID, m.AcceptedSeq, deepSeq):
+		case otherEnded(resolved, m.DepositID, m.AcceptedSeq):
 			// Mint opens one mismatch at a time and looks at this id again only at a new report
 			m.Accepted, m.Attempts = false, 0
 		case m.AcceptedSeq+e.Cfg.Credits.Confirmations <= deepSeq && rec.OtherMask&(1<<index) == 0:
@@ -252,10 +252,10 @@ func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64
 	return false, err
 }
 
-// otherEnded reports a conflict of another id than id that ended, deep, at or after block since.
-func otherEnded(resolved map[uint64]int64, id uint64, since, deepSeq int64) bool {
-	for other, at := range resolved {
-		if other != id && at >= since && at <= deepSeq {
+// otherEnded reports a conflict of another id than id that ended at or after block since.
+func otherEnded(resolved map[uint64]resolution, id uint64, since int64) bool {
+	for other, r := range resolved {
+		if other != id && r.Seq >= since {
 			return true
 		}
 	}

@@ -324,6 +324,26 @@ request, never from before the block that made it, and a request that left Token
 that Token now shows otherwise is `burn-record-differs` and nothing after it is signed. A withheld `Burn` leaves the
 cursor where it is.
 
+## Withdrawals
+
+`WithdrawalStep` signs the vault `Claim` of Custody's records by id and publishes `claims/<id>.json` with
+`withdrawals/<id>.json`. It signs only a record that equals Token's burn request (read from Token, else the final
+archived one) and whose hash is that of the claim, after writing it to the store. A mismatch stops at its id with a
+critical alarm (`burn-record-differs`, `stored-hash`, `cert-conflict`); no id is skipped. Nothing is signed while the
+node is not in sync or saw an uncertain block lately, the watchdog fails, Token is in full pause or Mint in mismatch;
+during a single pause only kind 0 below 1,000 USDC, the rest after it.
+
+- Depth counts from the node's head at which the relayer first saw the record (kept in the store, set again for a
+  changed record or one dated before an uncertain block), not from a search of Custody's history: it is never earlier
+  than the block of the creating relay, and it also holds for a relay made through another contract.
+- A record Custody has compacted (it keeps 256 to 511) is rebuilt from Token's requests, or the archive, and signed
+  only if the 256 claims of its bucket give Custody's bucket root. A bucket already folded is `withdrawal-gone`.
+- `MigrationClaimsStep` sends the signed kind 1 claims from `migrationTime()` (the finalized Polygon header's time),
+  after a random 0 to 120 s, with `threshold()` signatures of current vault signers over exactly the claim this
+  relayer signed; only the signatures of peers' files are used. The gas is not refunded: one attempt per claim, and
+  another only after an error that is not `ErrSendUnknown` (nothing is then on its way). It waits while the watchdog
+  fails, Token is in full pause or Mint in mismatch.
+
 ## Vault reader and submitter
 
 `evm.VaultReader` reads `UsdcVault` through every source at a finalized block number, as above. `ClaimEvents` rebuilds

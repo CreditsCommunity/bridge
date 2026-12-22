@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -45,8 +46,8 @@ const (
 	rwMaxOutcomes = 8192
 )
 
-// rwMintArgs are what is kept of mint and reportMintSigs: the deposit id and the signatures, and of a mint the values
-// sent, when they can be read (Valued).
+// rwMintArgs are what is kept of mint and reportMintSigs: the deposit id, the signatures, and the values sent when they
+// can be read (Valued).
 type rwMintArgs struct {
 	ID            uint64
 	Sigs          [][]byte
@@ -61,6 +62,8 @@ type rwCall struct {
 	TimeMs      int64
 	State       credits.TxState
 	Method      uint8
+	// Answer is what a mint or a report returned, from its state row.
+	Answer rwAnswer `json:",omitempty"`
 	// Type, Fields and Payload of a relay that parses as a certificate. A relay with no Type, or a mint with no Args,
 	// cannot be read: if it succeeded, its epoch is not at hand.
 	Type, Fields, Payload string      `json:",omitempty"`
@@ -189,9 +192,7 @@ func mintArgsOf(r credits.ContractTx) *rwMintArgs {
 		return nil
 	}
 	out := &rwMintArgs{ID: uint64(id), Sigs: sigs}
-	if r.Method == "mint" {
-		out.value(p)
-	}
+	out.value(p)
 	return out
 }
 
@@ -212,7 +213,7 @@ func signatures(text string) ([][]byte, bool) {
 	return out, true
 }
 
-// value takes the values of a mint sent in a form this relayer reads.
+// value takes the values sent, when they are in a form this relayer reads.
 func (a *rwMintArgs) value(p []*general.Variant) {
 	if len(*p[1].VString) > rwMaxBase58 || len(*p[4].VString) > rwMaxTxHex {
 		return
@@ -246,16 +247,48 @@ func mintFactOf(a *rwMintArgs) (cert.Fact, bool) {
 	return f, err == nil
 }
 
-// rwOutcome is a state row: its id and whether the call succeeded.
+// rwAnswer is what Mint answered a call with: nothing read, "applied" to a mint, or to a report how many members it
+// added to the record.
+type rwAnswer uint8
+
+const (
+	rwNoAnswer rwAnswer = iota
+	rwApplied
+	rwJoinedNone // rwJoinedNone + n: a report that added n members
+)
+
+// answerOf reads a return value: "applied", "mismatch" (nobody added) or "ok <joined> <marks>" (mint/Outer.java).
+func answerOf(text string) rwAnswer {
+	switch text {
+	case "applied":
+		return rwApplied
+	case "mismatch":
+		return rwJoinedNone
+	}
+	rest, ok := strings.CutPrefix(text, "ok ")
+	joined, marks, two := strings.Cut(rest, " ")
+	n, err := strconv.ParseUint(joined, 10, 8)
+	_, err2 := strconv.ParseUint(marks, 10, 8)
+	if !ok || !two || err != nil || err2 != nil || n > rwMaxWallets {
+		return rwNoAnswer
+	}
+	return rwJoinedNone + rwAnswer(n)
+}
+
+// joined is the number of members a report added; ok is false for another answer.
+func (a rwAnswer) joined() (int, bool) { return int(a) - int(rwJoinedNone), a >= rwJoinedNone }
+
+// rwOutcome is a state row: its id, whether the call succeeded and what it answered.
 type rwOutcome struct {
 	StateTx credits.TxID
 	Success bool
+	Answer  rwAnswer
 }
 
-// rwOutcomes are state rows read ahead, by their call. They are stored packed, 25 bytes each.
+// rwOutcomes are state rows read ahead, by their call. They are stored packed, 26 bytes each.
 type rwOutcomes map[credits.TxID]rwOutcome
 
-const rwOutcomeBytes = 25
+const rwOutcomeBytes = 26
 
 func (o rwOutcomes) MarshalJSON() ([]byte, error) {
 	out := make([]byte, 0, len(o)*rwOutcomeBytes)
@@ -270,7 +303,7 @@ func (o rwOutcomes) MarshalJSON() ([]byte, error) {
 		if x.Success {
 			success = 1
 		}
-		out = append(out, success)
+		out = append(out, success, byte(x.Answer))
 	}
 	return json.Marshal(out)
 }
@@ -288,7 +321,7 @@ func (o *rwOutcomes) UnmarshalJSON(data []byte) error {
 	}
 	*o = rwOutcomes{}
 	for ; len(raw) > 0; raw = raw[rwOutcomeBytes:] {
-		(*o)[get(raw)] = rwOutcome{get(raw[12:]), raw[24] == 1}
+		(*o)[get(raw)] = rwOutcome{get(raw[12:]), raw[24] == 1, rwAnswer(raw[25])}
 	}
 	return nil
 }

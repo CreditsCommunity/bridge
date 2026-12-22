@@ -37,6 +37,7 @@ const (
 	// at most 100 KiB, so no accepted one is over these.
 	maxRowBytes  = 1 << 17 // of the method and the arguments, and of the user fields
 	maxRowValues = 1 << 14 // variants of the arguments, nested ones included
+	maxReturn    = 32      // of a call's answer that is kept
 )
 
 // SyncInfo is the node's position.
@@ -129,8 +130,10 @@ type ContractTx struct {
 	StateTx        TxID
 	Success        bool
 	StartTx        TxID
-	TimeMs         int64
-	FeeCS          units.CS
+	// Return, of a state row, is what the call answered, if it is a string of at most 32 bytes; else empty.
+	Return string
+	TimeMs int64
+	FeeCS  units.CS
 }
 
 // Succeeded is a call known to have succeeded, with the block it took effect in.
@@ -317,7 +320,7 @@ func contractTxs(contract [32]byte, rows []*api.SealedTransaction) ([]ContractTx
 		if t.Kind == KindState {
 			// only the network writes a state, with the contract as source and target
 			if t.Source != contract || t.Target != contract {
-				t.Kind, t.Success, t.StartTx = KindUnknown, false, TxID{}
+				t.Kind, t.Success, t.StartTx, t.Return = KindUnknown, false, TxID{}, ""
 			} else {
 				states[t.StartTx] = t
 			}
@@ -399,10 +402,14 @@ func toContractTx(s *api.SealedTransaction) (t ContractTx, err error) {
 			t.Malformed = true
 		} else {
 			t.Success, t.StartTx = st.Success, start
+			if v := st.ReturnValue; v != nil && v.VString != nil && len(*v.VString) <= maxReturn {
+				t.Return = *v.VString
+			}
 		}
 	}
 	if t.Malformed {
 		t.Kind, t.Method, t.Params, t.UserFields, t.Success, t.StartTx = KindUnknown, "", nil, nil, false, TxID{}
+		t.Return = ""
 	}
 	return t, nil
 }

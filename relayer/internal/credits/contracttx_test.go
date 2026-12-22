@@ -204,3 +204,25 @@ func TestSendResultStateID(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+// A state row carries what the call returned, when it is a short string: the contracts' answers are.
+func TestContractTxReturnValue(t *testing.T) {
+	long := strings.Repeat("x", 33)
+	number := int64(1)
+	for want, v := range map[string]*general.Variant{
+		"ok 1 0": VString("ok 1 0"), "": nil,
+	} {
+		s := stateRow(2, 1, true)
+		s.Trxn.SmartInfo.VSmartState.ReturnValue = v
+		if got, err := toContractTx(s); err != nil || got.Return != want {
+			t.Errorf("%q, %v, want %q", got.Return, err, want)
+		}
+	}
+	for _, v := range []*general.Variant{VString(long), {VLong: &number}, {}} {
+		s := stateRow(2, 1, true)
+		s.Trxn.SmartInfo.VSmartState.ReturnValue = v
+		if got, err := toContractTx(s); err != nil || got.Return != "" || got.Malformed {
+			t.Errorf("%q, %v, malformed %v", got.Return, err, got.Malformed)
+		}
+	}
+}

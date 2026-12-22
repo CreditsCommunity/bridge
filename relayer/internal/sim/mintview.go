@@ -60,7 +60,7 @@ func (v *mintView) Mint(_ context.Context, f cert.Fact, sigs [][65]byte) error {
 			return
 		}
 		m.(*mintModel).mint(c, f, sigs)
-		answer = "applied"
+		answer, c.answer = "applied", "applied"
 	})
 	v.w.logRelay(f, cert.TargetMint, v.i, answer, err)
 	return err
@@ -72,7 +72,10 @@ func (v *mintView) ReportMintSigs(_ context.Context, f cert.Fact, sigs [][65]byt
 		return "", err
 	}
 	defer v.lock()()
-	err = v.send("reportMintSigs", args, func(c *callCtx, m model) { out = m.(*mintModel).report(c, f, sigs) })
+	err = v.send("reportMintSigs", args, func(c *callCtx, m model) {
+		out = m.(*mintModel).report(c, f, sigs)
+		c.answer = out
+	})
 	if err != nil {
 		return "", err
 	}

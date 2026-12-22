@@ -16,6 +16,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -535,5 +536,174 @@ func TestMintEpochClosedByAnyCall(t *testing.T) {
 	payload, _ := c.signMintInSteps(t, e, func(int) {})
 	if !strings.HasSuffix(source, "|"+payload) {
 		t.Fatalf("%q of %q", payload, source)
+	}
+}
+
+// answers rewrites what each call of Mint's history answered, as edit says.
+type answers struct {
+	credits.Chain
+	edit func(call credits.ContractTx, answer string) string
+}
+
+func (c answers) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	rows, err := c.Chain.ContractTxs(ctx, contract, offset, limit)
+	if err != nil {
+		return nil, err
+	}
+	calls := map[credits.TxID]credits.ContractTx{}
+	for off := int64(0); ; off += 100 {
+		all, err := c.Chain.ContractTxs(ctx, contract, off, 100)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range all {
+			calls[r.ID] = r
+		}
+		if len(all) < 100 {
+			break
+		}
+	}
+	for i, r := range rows {
+		if r.Kind == credits.KindState {
+			rows[i].Return = c.edit(calls[r.StartTx], r.Return)
+		}
+	}
+	return rows, nil
+}
+
+// noAnswers takes the answers of method's calls away.
+func noAnswers(method string) func(credits.ContractTx, string) string {
+	return func(call credits.ContractTx, answer string) string {
+		if call.Method == method {
+			return ""
+		}
+		return answer
+	}
+}
+
+// answered are what the calls of method answered, newest first.
+func answered(t *testing.T, c *cluster, method string) (out []string) {
+	t.Helper()
+	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetMint), 0, 100)
+	must(t, err)
+	for _, r := range rows {
+		if r.Method != method {
+			continue
+		}
+		for _, s := range rows {
+			if s.Kind == credits.KindState && s.StartTx == r.ID {
+				out = append(out, s.Return)
+			}
+		}
+	}
+	return out
+}
+
+// mixedEpoch is an epoch 0 in which reports with other data, signed by one member, also carry the other members' own
+// signatures over the minted data: Mint counts nobody for them.
+func mixedEpoch(t *testing.T) (c *cluster, source string) {
+	t.Helper()
+	c = newCluster(t, 3)
+	var ids []uint64
+	for range 5 {
+		ids = append(ids, c.mint(t, 100_000_000))
+	}
+	chain := c.Envs[0].L.Cfg.Polygon.ChainID
+	for _, id := range ids {
+		f := c.W.MintFact(id)
+		other, err := cert.NewMint(id, [32]byte{31: 2}, 1, 0, [32]byte{31: 3})
+		must(t, err)
+		sigs := append(c.W.Sign(other, 0).Sigs, c.W.Sign(f, 0, 1, 2).Sigs...)
+		// Mint wants them sorted by who they recover to over the data sent
+		digest := cert.Digest(chain, other, c.W.Bridge(), c.W.VaultAddress())
+		slices.SortFunc(sigs, func(a, b [65]byte) int {
+			x, _ := eip712.Recover(digest, a)
+			y, _ := eip712.Recover(digest, b)
+			return x.Cmp(y)
+		})
+		_, err = c.W.Mint(0).ReportMintSigs(ctx, other, sigs)
+		must(t, err)
+	}
+	advanceTo(t, c.W, 1, 20*time.Minute)
+	signed := c.W.Sign(c.W.MintFact(ids[4]), 0, 1, 2)
+	_, err := c.W.Mint(0).ReportMintSigs(ctx, signed.Fact, signed.Sigs)
+	must(t, err)
+	source, err = c.W.Mint(0).Participation(ctx, 0)
+	must(t, err)
+	if !strings.Contains(source, ":0:5") {
+		t.Fatalf("a member counted: %q", source)
+	}
+	deepen(c.W)
+	return c, source
+}
+
+// Mint's own answer says how many members a report added: a genuine signature carried by a report of other data counts
+// for nobody, with the answer and without it.
+func TestMintHistoryWithReportsOfOtherData(t *testing.T) {
+	t.Parallel()
+	for name, edit := range map[string]func(credits.ContractTx, string) string{
+		"answered":     nil,
+		"not answered": noAnswers("reportMintSigs"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, source := mixedEpoch(t)
+			e := c.Envs[0]
+			if edit != nil {
+				e.L.Chain = answers{e.L.Chain, edit}
+			}
+			payload, _ := c.signMintInSteps(t, e, func(int) {})
+			if !strings.HasSuffix(source, "|"+payload) || alarmed(e, loops.AlarmParticipationDiffers) {
+				t.Fatalf("%q of %q", payload, source)
+			}
+		})
+	}
+}
+
+// Each report, a stranger's repeat of public signatures too, counts as many as Mint answered; without the answer only
+// values that can be read say what was reported, and one that does not agree with the signatures is not believed.
+func TestMintHistoryByTheAnswers(t *testing.T) {
+	t.Parallel()
+	odd := oddAmounts("reportMintSigs")
+	for name, x := range map[string]struct {
+		answer func(credits.ContractTx, string) string
+		rows   func(*credits.ContractTx)
+		signed bool
+	}{
+		"a repeat adds nobody":                 {signed: true},
+		"no answer, values read":               {answer: noAnswers("reportMintSigs"), signed: true},
+		"no answer, values not read":           {answer: noAnswers("reportMintSigs"), rows: odd},
+		"no answer to a mint, values read":     {answer: noAnswers("mint"), signed: true},
+		"no answer to a mint, values not read": {answer: noAnswers("mint"), rows: oddAmounts("mint")},
+		"more added than the signatures give": {answer: func(call credits.ContractTx, answer string) string {
+			if answer == "ok 1 0" {
+				return "ok 2 0"
+			}
+			return answer
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, source := reportedEpoch(t)
+			got := answered(t, c, "reportMintSigs")
+			if !slices.Contains(got, "ok 1 0") || !slices.Contains(got, "ok 0 0") || !slices.Contains(answered(t, c, "mint"), "applied") {
+				t.Fatalf("answers %q", got)
+			}
+			e := c.Envs[0]
+			if x.answer != nil {
+				e.L.Chain = answers{e.L.Chain, x.answer}
+			}
+			if x.rows != nil {
+				e.L.Chain = rowsChain{e.L.Chain, x.rows}
+			}
+			for range 5 {
+				e.twice(t, loops.ParticipationStep)
+				c.W.AdvanceCreditsBlocks(12)
+			}
+			payload, ok := c.signed(t, e.I, cert.Participation, "0:9")
+			if ok != x.signed || ok && !strings.HasSuffix(source, "|"+payload) || alarmed(e, loops.AlarmParticipationDiffers) {
+				t.Fatalf("signed %v %q of %q, alarms %v", ok, payload, source, e.L.Alarms)
+			}
+		})
 	}
 }

@@ -157,7 +157,7 @@ func (w *World) record(t cert.Target, from [32]byte, tx txInfo, ok bool, fee int
 		row.Amount = general.Amount{Integral: int32(tx.amount / 1_000_000), Fraction: (tx.amount % 1_000_000) * 1_000_000_000_000}
 	}
 	state := credits.ContractTx{ID: w.newTxID(seq + 1), Kind: credits.KindState, Source: addr, Target: addr, Success: ok,
-		StartTx: row.ID, TimeMs: w.blockTimeMs(seq + 1)}
+		StartTx: row.ID, TimeMs: w.blockTimeMs(seq + 1), Return: tx.answer}
 	if ok {
 		row.State = credits.StateSuccess
 	}

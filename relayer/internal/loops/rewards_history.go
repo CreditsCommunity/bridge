@@ -574,7 +574,7 @@ func (r *rwReader) lookAhead(s *rwState) error {
 			if row.Kind == credits.KindState && !s.settle(row) && laterTx(row.StartTx, s.Last.ID) {
 				switch {
 				case len(s.Cached) < r.kept:
-					s.Cached[row.StartTx] = rwOutcome{row.ID, row.Success}
+					s.Cached[row.StartTx] = rwOutcome{row.ID, row.Success, answerOf(row.Return)}
 				case s.Dropped == (credits.TxID{}) || laterTx(s.Dropped, row.StartTx):
 					s.Dropped = row.StartTx
 				}
@@ -590,9 +590,9 @@ func (r *rwReader) lookAhead(s *rwState) error {
 
 func laterTx(a, b credits.TxID) bool { return a.Seq > b.Seq || a.Seq == b.Seq && a.Index > b.Index }
 
-func (c *rwCall) settle(state credits.TxID, success bool) {
-	c.State, c.StateTx = credits.StateFailed, state
-	if success {
+func (c *rwCall) settle(o rwOutcome) {
+	c.State, c.StateTx, c.Answer = credits.StateFailed, o.StateTx, o.Answer
+	if o.Success {
 		c.State = credits.StateSuccess
 	}
 }
@@ -603,7 +603,7 @@ func (s *rwState) settle(row credits.ContractTx) bool {
 	if i < 0 {
 		return false
 	}
-	s.Open[i].settle(row.ID, row.Success)
+	s.Open[i].settle(rwOutcome{row.ID, row.Success, answerOf(row.Return)})
 	return true
 }
 
@@ -618,7 +618,7 @@ func (r *rwReader) apply(s *rwState, row credits.ContractTx) {
 	case row.Kind == credits.KindCall && !row.Malformed:
 		if c, ok := parseCall(row, r.target); ok {
 			if o, seen := s.Cached[c.ID]; seen {
-				c.settle(o.StateTx, o.Success)
+				c.settle(o)
 				delete(s.Cached, c.ID)
 			}
 			s.Open = append(s.Open, c)
@@ -657,7 +657,7 @@ func (r *rwReader) drain(s *rwState, seq int64) {
 		}
 		var minted [32]byte
 		if r.target == cert.TargetMint && c.State == credits.StateSuccess && c.Method == rwMintMethod && c.Args != nil {
-			if minted, r.err = r.e.mintedHash(r.ctx, c.Args); r.err != nil {
+			if minted, r.err = r.e.mintedHash(r.ctx, c.Args, c.Answer == rwApplied); r.err != nil {
 				return
 			}
 		}
@@ -1002,13 +1002,16 @@ func (s *rwState) count(ep uint64, w string) {
 }
 
 // mintedHash is the hash of the certificate a successful mint applied, which is the one its members signed. It is of
-// the values sent when they can be read; else of the deposit id, as the own node's Mint record has it, else the archived
-// record, else the deposit DepositStep read in the vault at a finalised block; zero when none of them has it. The
-// contract took the values, so they need not be read here.
-func (e *Env) mintedHash(ctx context.Context, a *rwMintArgs) ([32]byte, error) {
+// the values sent when they can be read. Else, if the call answered "applied", it is that of the deposit id, as the own
+// node's Mint record has it, else the archived record, else the deposit DepositStep read in the vault at a finalised
+// block: the contract took the values, so they need not be read here. Zero when none of them says.
+func (e *Env) mintedHash(ctx context.Context, a *rwMintArgs, applied bool) ([32]byte, error) {
 	var none [32]byte
 	if f, ok := mintFactOf(a); ok {
 		return f.StructHash(e.bridge()), nil
+	}
+	if !applied {
+		return none, nil
 	}
 	rec, err := e.Ten.Mint.MintRecord(ctx, a.ID)
 	if err != nil {
@@ -1038,8 +1041,10 @@ func (e *Env) mintedHash(ctx context.Context, a *rwMintArgs) ([32]byte, error) {
 }
 
 // mintCall takes one successful call of Mint: the closing of epochs, then a set change, a mint or a witness report.
-// minted is the hash of a mint's certificate, zero if unknown. A report is counted on the hash of the mint of its id:
-// its signatures over other data recover to nobody, as they count for nobody. Mint refuses a report before the mint.
+// minted is the hash of a mint's certificate, zero if unknown. A report counts as many members as Mint answered it
+// added, their signatures recovered over the certificate of the mint of its id: a report that adds nobody (other data,
+// whatever else it carries, or signatures already counted) counts nobody. Without an answer only values that can be
+// read say whether it was that certificate. Mint refuses a report before the mint.
 func (e *Env) mintCall(s *rwState, c rwCall, minted [32]byte, t0 int64) {
 	s.mintClose(c.TimeMs, t0)
 	if c.Method == rwRelayCall {
@@ -1071,9 +1076,74 @@ func (e *Env) mintCall(s *rwState, c rwCall, minted [32]byte, t0 int64) {
 		}
 		minted = r.Hash
 	}
-	digest := e.certDigest(minted)
-	var who []string
-	for _, sig := range c.Args.Sigs {
+	// how many the report must add, when Mint said
+	joined, answered := c.Answer.joined()
+	if c.Method == rwReportMethod {
+		e.mintReport(s, r, c, joined, answered, t0)
+		return
+	}
+	who := e.mintSigners(s, minted, c.Args.Sigs)
+	ep := period.Epoch(c.TimeMs, t0)
+	x := s.Mint[ep]
+	if x == nil {
+		x = &rwMintEpoch{Done: map[string]uint64{}}
+		s.Mint[ep] = x
+	}
+	x.Expected++
+	if x.Last = append(x.Last, rwMintID{id, minted}); len(x.Last) > rwLastMints {
+		x.Last = x.Last[1:]
+	}
+	r = &rwRecord{Epoch: ep, TimeMs: c.TimeMs, Hash: minted, Nonce: s.Set.Nonce, Mask: map[string]bool{}}
+	s.Mints[id] = r
+	for _, w := range who {
+		if !r.Mask[w] {
+			r.Mask[w] = true
+			s.count(ep, w)
+		}
+	}
+}
+
+// mintReport takes a report on the record r; a set change since its mint restarts the mask and ends its counting.
+func (e *Env) mintReport(s *rwState, r *rwRecord, c rwCall, joined int, answered bool, t0 int64) {
+	if r.Nonce != s.Set.Nonce {
+		r.Nonce, r.Mask, r.Frozen = s.Set.Nonce, map[string]bool{}, true
+	}
+	if r.Mask == nil {
+		r.Mask = map[string]bool{}
+	}
+	switch {
+	case answered:
+		if joined == 0 {
+			return
+		}
+	case !c.Args.Valued:
+		s.Unreadable[r.Epoch] = true
+		return
+	default:
+		if f, ok := mintFactOf(c.Args); !ok || f.StructHash(e.bridge()) != r.Hash {
+			return
+		}
+	}
+	added := 0
+	for _, w := range e.mintSigners(s, r.Hash, c.Args.Sigs) {
+		if !r.Mask[w] {
+			r.Mask[w] = true
+			added++
+			if !r.Frozen && c.TimeMs-r.TimeMs <= rwWitnessMs {
+				s.count(r.Epoch, w)
+			}
+		}
+	}
+	// the signatures give another number than Mint counted: this history is not believed
+	if answered && !r.Frozen && added != joined {
+		s.Unreadable[r.Epoch] = true
+	}
+}
+
+// mintSigners are the members of the copy (base58) that signed the certificate of hash.
+func (e *Env) mintSigners(s *rwState, hash [32]byte, sigs [][]byte) (who []string) {
+	digest := e.certDigest(hash)
+	for _, sig := range sigs {
 		if len(sig) != 65 {
 			continue
 		}
@@ -1082,46 +1152,11 @@ func (e *Env) mintCall(s *rwState, c rwCall, minted [32]byte, t0 int64) {
 			continue
 		}
 		i := slices.IndexFunc(s.Set.Members, func(m cert.Member) bool { return m.Signer == signer })
-		if i < 0 {
-			continue
-		}
-		who = append(who, base58.Encode(s.Set.Members[i].NodeWallet[:]))
-	}
-	if c.Method == rwMintMethod {
-		ep := period.Epoch(c.TimeMs, t0)
-		x := s.Mint[ep]
-		if x == nil {
-			x = &rwMintEpoch{Done: map[string]uint64{}}
-			s.Mint[ep] = x
-		}
-		x.Expected++
-		if x.Last = append(x.Last, rwMintID{id, minted}); len(x.Last) > rwLastMints {
-			x.Last = x.Last[1:]
-		}
-		r := &rwRecord{Epoch: ep, TimeMs: c.TimeMs, Hash: minted, Nonce: s.Set.Nonce, Mask: map[string]bool{}}
-		s.Mints[id] = r
-		for _, w := range who {
-			if !r.Mask[w] {
-				r.Mask[w] = true
-				s.count(ep, w)
-			}
-		}
-		return
-	}
-	if r.Nonce != s.Set.Nonce {
-		r.Nonce, r.Mask, r.Frozen = s.Set.Nonce, map[string]bool{}, true
-	}
-	if r.Mask == nil {
-		r.Mask = map[string]bool{}
-	}
-	for _, w := range who {
-		if !r.Mask[w] {
-			r.Mask[w] = true
-			if !r.Frozen && c.TimeMs-r.TimeMs <= rwWitnessMs {
-				s.count(r.Epoch, w)
-			}
+		if i >= 0 {
+			who = append(who, base58.Encode(s.Set.Members[i].NodeWallet[:]))
 		}
 	}
+	return who
 }
 
 // unreadable marks the Mint epoch of ms as one that cannot be rebuilt.

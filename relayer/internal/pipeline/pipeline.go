@@ -54,6 +54,8 @@ const (
 	AlarmCertConflict    = "cert-conflict"
 	AlarmRelayRefused    = "relay-refused:" // followed by the type name
 	AlarmDecisionExpired = "decision-expired"
+	// AlarmEpochExpired is a Payees or Participation not relayed before its epoch moved on: it is never sent.
+	AlarmEpochExpired = "epoch-expired"
 	// AlarmUnconfigured is a certificate left out of the queue: its remaining targets have no adapter.
 	AlarmUnconfigured = "unconfigured-target"
 )
@@ -161,16 +163,18 @@ type entry struct {
 
 // Pipeline is safe for concurrent use; a step holds it for its whole length.
 type Pipeline struct {
-	d    Deps
-	log  *slog.Logger
-	mu   sync.Mutex
-	q    map[id]*entry
+	d   Deps
+	log *slog.Logger
+	mu  sync.Mutex
+	q   map[id]*entry
 	// awaiting are the queued certificates delivered to every configured target and not yet confirmed at depth.
 	awaiting map[id]bool
-	ids  []id // in first-seen order
-	self common.Address
+	ids      []id // in first-seen order
+	self     common.Address
 
 	conflict bool
+	// missed are, by type, the NotBefore of the newest certificate of an epoch dropped because the epoch had moved on.
+	missed map[cert.Type]int64
 	// expired are the decisions dropped as too old; latest is the highest seq signed of each decision subject.
 	expired      map[id]subjectSeq
 	latest       map[string]uint64
@@ -201,7 +205,7 @@ func New(d Deps) *Pipeline {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, latest: map[string]uint64{},
+	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, missed: map[cert.Type]int64{}, latest: map[string]uint64{},
 		unconfigured: map[id]bool{}, down: map[common.Address]int64{},
 		self: d.Signer.Address(), peerBudget: peerBudget, maxQueue: maxQueue}
 }
@@ -509,6 +513,18 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 
 // recallExpired raises again the alarm of a decision dropped as too old.
 func (p *Pipeline) recallExpired(it Item) error {
+	if epochFact(it.Fact.Type) {
+		for _, t := range it.Targets {
+			rec, _, err := p.d.Store.RelayState(it.Fact.Type, it.Fact.Key(), t)
+			if err != nil {
+				return fmt.Errorf("pipeline: %w", err)
+			}
+			if rec.State == store.RelayFinal && rec.Answer == answerExpired {
+				p.miss(it.Fact.Type, it.NotBefore)
+			}
+		}
+		return nil
+	}
 	if it.Fact.Type != cert.Decision {
 		return nil
 	}
@@ -609,6 +625,12 @@ func (p *Pipeline) Alarms() []string {
 	var out []string
 	if p.conflict {
 		out = append(out, AlarmCertConflict)
+	}
+	// until a later epoch's certificate of the type is applied, or for one more epoch
+	for _, notBefore := range p.missed {
+		if p.nowMs() < notBefore+2*epochMs {
+			out = append(out, AlarmEpochExpired)
+		}
 	}
 	for _, s := range p.expired {
 		// until the subject's next decision is signed

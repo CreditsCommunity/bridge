@@ -811,3 +811,21 @@ read are enough.
 
 `getConditions` and `getApplication` cost a call: at most once a day per subject. `FlagStep` reads Mint's records on
 both sides of its watermark (512 ids) every cycle.
+## Vault views and digests
+
+`loops.VaultViewStep` signs the `VaultView` of the running hour of Credits block time once, from the vault at the
+finalized Polygon block with the greatest time not after the start of the hour; the pipeline carries it to Token, Mint
+and Bonds. While that block is not finalized the next cycle tries again. Like every certificate that does not lower
+risk it needs the watchdog's `WatchdogOK`.
+
+`loops.DigestStep` publishes `digests/<period>.json` for the previous hour and submits its hash to Tally once. The
+digest (`loops.DigestHash`, spec 7.6) is over the ten `getSnapshot` words, the vault values at the start of the period
+and `invariantOk` (`Env.Invariant`, set by the watchdog; while it is unknown nothing is built or sent). The file lists every word in clear and the POL of the Polygon wallet
+and of the submitter. A contract that cannot be read holds the digest back to a later cycle; a published digest is
+never recomputed. A submission that certainly sent nothing is made again in the next cycle. After a refusal or an
+unknown outcome the same hash is sent again 10 minutes of block time later (Tally does not tell a relayer its slot, so
+only a hash counted for every member of the copy shows that it landed; a repeat records nothing), at most 3 times in
+all and only while the period is the previous hour; then it is given up with a warning.
+
+Claims of kind 1 (`loops.MigrationClaimsStep`) carry every signature found. With a whitelist on the vault they wait up
+to 10 minutes after they are due for a whitelist majority, then go out with the threshold.

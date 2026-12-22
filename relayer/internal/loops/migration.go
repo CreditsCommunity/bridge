@@ -28,6 +28,9 @@ const (
 	// claimPeerWait bounds one peer's answer, claimsBudget all the waiting of a step for peers.
 	claimPeerWait = 5 * time.Second
 	claimsBudget  = 15 * time.Second
+	// claimSigWaitMs bounds, after a claim is due, the wait for a whitelist majority: from then on the signatures
+	// found are sent, if they reach the threshold.
+	claimSigWaitMs = 600_000
 
 	curNextMigrationClaim = "nextMigrationClaim"
 	// paidPerStep bounds the unpaid claims one step asks the vault about.
@@ -39,8 +42,12 @@ const (
 type claimRun struct {
 	signers []common.Address
 	need    int
-	peers   context.Context // ends with the step's budget for peers
-	down    map[string]bool // peers that did not answer in this step
+	// whitelist is the whitelisted signers, majority the number of them that makes a claim not count against the
+	// vault's limit on claims without one; 0 with no whitelisted signer, when there is none to wait for.
+	whitelist []common.Address
+	majority  int
+	peers     context.Context // ends with the step's budget for peers
+	down      map[string]bool // peers that did not answer in this step
 }
 
 // MigrationClaimsStep sends to the vault the signed kind 1 claims not yet on it, from migrationTime (spec 8.10): before
@@ -108,6 +115,18 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 				}
 				if run.need, _, err = e.Vault.Thresholds(ctx, fin); err != nil {
 					return e.evmError(err)
+				}
+				list, err := e.Vault.Whitelist(ctx, fin)
+				if err != nil {
+					return e.evmError(err)
+				}
+				for _, a := range list {
+					if slices.Contains(run.signers, a) {
+						run.whitelist = append(run.whitelist, a)
+					}
+				}
+				if n := len(run.whitelist); n > 0 {
+					run.majority = n/2 + 1
 				}
 			}
 			if err := e.submitClaim(ctx, run, claim); err != nil {
@@ -194,7 +213,8 @@ func (e *Env) ownClaim(id uint64) (c eip712.Claim, ok bool, err error) {
 	return c, true, nil
 }
 
-// submitClaim sends c once, after a random delay and with the vault's threshold of signatures.
+// submitClaim sends c once, after a random delay, with every signature found and at least the vault's threshold of
+// them: more count towards a whitelist majority, without which a large claim is queued.
 func (e *Env) submitClaim(ctx context.Context, run *claimRun, c eip712.Claim) error {
 	key := "claim/" + strconv.FormatUint(c.WithdrawalID, 10)
 	state, known, err := e.Store.IntentState(key)
@@ -205,9 +225,8 @@ func (e *Env) submitClaim(ctx context.Context, run *claimRun, c eip712.Claim) er
 	if err != nil || e.View.NowMs < due {
 		return err
 	}
-	sigs := e.claimSigs(run, c)
-	need := run.need
-	if need < 1 || len(sigs) < need {
+	sigs, complete := e.claimSigs(run, c)
+	if run.need < 1 || len(sigs) < run.need || !complete && e.View.NowMs < due+claimSigWaitMs {
 		return nil
 	}
 	if _, err := e.Store.Intent(key, eip712.HashStruct(c), e.View.NowMs); err != nil {
@@ -217,7 +236,7 @@ func (e *Env) submitClaim(ctx context.Context, run *claimRun, c eip712.Claim) er
 	if err := e.Store.SetIntentState(key, store.IntentSent); err != nil {
 		return err
 	}
-	_, err = e.Submitter.Submit(ctx, evm.SignedUpdate{Kind: "claim", Message: c, Sigs: sigs[:need]})
+	_, err = e.Submitter.Submit(ctx, evm.SignedUpdate{Kind: "claim", Message: c, Sigs: sigs})
 	if err != nil && !errors.Is(err, evm.ErrSendUnknown) {
 		// by the Submitter's contract every other error means that nothing is on its way
 		return errors.Join(err, e.Store.SetIntentState(key, store.IntentPending))
@@ -247,8 +266,9 @@ func (e *Env) claimDue(id uint64) (int64, error) {
 }
 
 // claimSigs is the signatures over exactly c by current vault signers, in signer order: this relayer's and those in the
-// peers' claim files, asked all at once until there are enough. Nothing else of a peer's file is used.
-func (e *Env) claimSigs(run *claimRun, c eip712.Claim) [][65]byte {
+// peers' claim files, asked all at once until they reach the threshold and a whitelist majority, which complete
+// reports. Nothing else of a peer's file is used.
+func (e *Env) claimSigs(run *claimRun, c eip712.Claim) (sigs [][65]byte, complete bool) {
 	digest := e.claimDigest(c)
 	found := map[common.Address][65]byte{}
 	add := func(f publish.ClaimFile) {
@@ -261,10 +281,19 @@ func (e *Env) claimSigs(run *claimRun, c eip712.Claim) [][65]byte {
 			found[a] = sig
 		}
 	}
+	enough := func() bool {
+		listed := 0
+		for _, a := range run.whitelist {
+			if _, ok := found[a]; ok {
+				listed++
+			}
+		}
+		return len(found) >= run.need && listed >= run.majority
+	}
 	if f, ok, err := e.Pub.GetClaim(c.WithdrawalID); err == nil && ok {
 		add(f)
 	}
-	if e.MemberURLs != nil && e.Peers != nil && len(found) < run.need {
+	if e.MemberURLs != nil && e.Peers != nil && !enough() {
 		members := e.MemberURLs()
 		var urls []string
 		for _, s := range run.signers {
@@ -278,7 +307,7 @@ func (e *Env) claimSigs(run *claimRun, c eip712.Claim) [][65]byte {
 			},
 			func(_ string, f publish.ClaimFile) bool {
 				add(f)
-				return len(found) >= run.need
+				return enough()
 			})
 	}
 	order := make([]common.Address, 0, len(found))
@@ -290,5 +319,5 @@ func (e *Env) claimSigs(run *claimRun, c eip712.Claim) [][65]byte {
 	for i, a := range order {
 		out[i] = found[a]
 	}
-	return out
+	return out, enough()
 }

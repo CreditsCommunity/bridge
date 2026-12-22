@@ -1,0 +1,72 @@
+package loops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/period"
+	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+// VaultViewStep signs the VaultView of the running hour of block time, once: the vault at the finalized block with
+// the greatest time not after the start of the hour, so that every relayer reads the same values. The pipeline
+// carries it to Token, Mint and Bonds. While that block is not finalized the next cycle tries again.
+func VaultViewStep(ctx context.Context, e *Env) error {
+	if !e.Health.Synced || e.Finalized == nil || e.Vault == nil || e.View.RegistryState != "Normal" ||
+		!e.CanSign(cert.VaultView, false) {
+		return nil
+	}
+	hour := period.Hour(e.View.NowMs)
+	key := "vaultview/" + strconv.FormatUint(hour, 10)
+	state, known, err := e.Store.IntentState(key)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if known && state != store.IntentPending {
+		return nil
+	}
+	values, err := e.vaultAt(ctx, hour)
+	if errors.Is(err, evm.ErrNotFinal) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f, err := cert.NewVaultView(hour, values)
+	if err != nil {
+		return fmt.Errorf("loops: vault view %d: %w", hour, err)
+	}
+	_, err = e.Store.Intent(key, f.StructHash(e.bridge()), e.View.NowMs)
+	if err == nil {
+		err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f})
+	}
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		e.alarm(AlarmCertConflict, "hour", hour, "error", err)
+		return nil
+	case errors.Is(err, pipeline.ErrQueueFull):
+		return nil
+	case err != nil:
+		return fmt.Errorf("loops: vault view %d: %w", hour, err)
+	}
+	return e.Store.SetIntentState(key, store.IntentDone)
+}
+
+// vaultAt is the vault at the start of hour; it wraps evm.ErrNotFinal while the finalized block is before it.
+func (e *Env) vaultAt(ctx context.Context, hour uint64) (cert.VaultValues, error) {
+	var none cert.VaultValues
+	h, err := e.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.Finalized)
+	if err != nil {
+		return none, e.evmError(err)
+	}
+	v, err := e.Vault.Values(ctx, h.Number.Uint64())
+	if err != nil {
+		return none, e.evmError(err)
+	}
+	return v, nil
+}

@@ -67,8 +67,6 @@ func spareCluster(t *testing.T, n int) *cluster {
 	return newClusterOf(t, sim.Options{Relayers: n, Founders: n, Spares: 1})
 }
 
-const version = "0.1.0"
-
 // apply makes identity i an applicant and returns its relayer id.
 func (c *cluster) apply(t *testing.T, i int) uint64 {
 	t.Helper()

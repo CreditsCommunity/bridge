@@ -99,6 +99,15 @@ type CycleView struct {
 	Genesis           *cert.GenesisValues // no contract shows these; the genesis command gives them (Task 32)
 }
 
+// InvariantState is what the watchdog found of invariantOk (spec 7.6) this cycle.
+type InvariantState uint8
+
+const (
+	InvariantUnknown InvariantState = iota // not checked, or it could not be read
+	InvariantHolds
+	InvariantViolated
+)
+
 // Env is what the loops work with: the dependencies, and the values of the cycle.
 type Env struct {
 	Self      SelfInfo
@@ -130,7 +139,9 @@ type Env struct {
 	Finalized *types.Header
 	// WatchdogOK is false after Refresh; only the watchdog (spec 7.5) sets it, later in the same cycle.
 	WatchdogOK bool
-	Alarms     []string
+	// Invariant is InvariantUnknown after Refresh; only the watchdog sets it, later in the same cycle.
+	Invariant InvariantState
+	Alarms    []string
 
 	foldBuckets uint64 // bucket roots of a fold; 0 is Custody's 1,024 (set by tests)
 
@@ -174,7 +185,7 @@ func (e *Env) evmError(err error) error {
 // Refresh reads the values of a cycle. It empties them first, so that after an error none looks fresh.
 func (e *Env) Refresh(ctx context.Context) error {
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
-	e.Self.MemberIndex = nil
+	e.Invariant, e.Self.MemberIndex = InvariantUnknown, nil
 	health, err := e.Watch.Update(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)

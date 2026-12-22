@@ -5,12 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math/big"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,20 +35,6 @@ func sentNonces(s *vaultSource) (out []uint64) {
 
 func otherPause(nonce, deadline uint64) SignedUpdate {
 	return signed("pause", eip712.Pause{Nonce: nonce, Deadline: deadline}, signerKeys(1))
-}
-
-// ---------------------------------------------------------------- I-1
-
-func TestG2EverySourceGetsTheTransaction(t *testing.T) {
-	// source 1 says yes and drops it, four times over
-	e := newPendingEnv(t)
-	for i := range 4 {
-		hash, err := e.s.Submit(ctx, pauseUpdate)
-		if err != nil || len(e.b.sent) != i+1 || e.b.sent[i].Hash() != hash {
-			t.Fatal(i, err, len(e.a.sent), len(e.b.sent))
-		}
-		*e.now = e.now.Add(10 * time.Second)
-	}
 }
 
 func TestG2OneSourceDownTheOtherSlow(t *testing.T) {
@@ -89,12 +73,6 @@ func TestG2SourcesWithDifferentErrors(t *testing.T) {
 	e = newPendingEnv(t)
 	e.a.err["estimate"], e.b.estErr = errDown, ErrReverted
 	_, err := e.s.Submit(ctx, capUpdate)
-	wantErr(t, err, ErrReverted)
-	e.nothingSent(t)
-	// every source says the pause reverts: it does
-	e = newPendingEnv(t)
-	e.a.estErr, e.b.estErr = ErrReverted, ErrReverted
-	_, err = e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, ErrReverted)
 	e.nothingSent(t)
 	// two sources down for different reasons: both are told
@@ -176,73 +154,6 @@ func TestG2NoncesAskedAgain(t *testing.T) {
 	}
 }
 
-// A pause is signed at every mined nonce a source gives, the true one among them.
-func TestG2PauseAtEveryCandidate(t *testing.T) {
-	for _, wrong := range []uint64{0, 8, lie} {
-		e := newPendingEnv(t)
-		e.b.latest = wrong
-		for range 3 { // a lie that lasts
-			*e.now = e.now.Add(time.Hour)
-			e.a.sent = nil
-			if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
-				t.Fatal(wrong, err)
-			}
-			if got := sentNonces(e.a); !slices.Contains(got, 7) || !slices.Contains(got, wrong) || len(got) > maxCandidates {
-				t.Fatal(wrong, got)
-			}
-		}
-		if err := e.s.(NonceAlarmer).NonceAlarm(); !errors.Is(err, ErrDisagree) {
-			t.Fatal(err)
-		}
-	}
-}
-
-// Hook 1: one source picks the finalized block, or is its only voter.
-func TestG2FinalizedNonceCannotHideAPause(t *testing.T) {
-	e := newPendingEnv(t)
-	old := uint64(0)
-	e.a.final, e.b.final = &old, &old // an old block picked by one source
-	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil || !slices.Contains(sentNonces(e.a), 7) {
-		t.Fatal(err, sentNonces(e.a))
-	}
-	e = newPendingEnv(t)
-	wrong := lie
-	e.a.err["finalized"], e.b.final = errDown, &wrong
-	if tx := e.submit(t, pauseUpdate); tx.Nonce() != 7 {
-		t.Fatal(tx.Nonce())
-	}
-	// and one voter alone makes no record go
-	e.submit(t, pauseUpdate)
-	if got, _ := e.s.(*submitter).log.Load(); len(got) != 1 {
-		t.Fatal(got)
-	}
-}
-
-// Hook 3: no estimate and no answer to a send takes a pause below the floor,
-// which an ordinary pause fits.
-func TestG2PauseGasNeverBelowTheFloor(t *testing.T) {
-	e := newPendingEnv(t)
-	e.a.gas, e.b.gas = 21_000, 270_000
-	if tx := e.submit(t, pauseUpdate); tx.Gas() != minPauseGas {
-		t.Fatal(tx.Gas())
-	}
-	e = newPendingEnv(t)
-	e.a.gas, e.b.err["estimate"] = 21_000, errDown
-	e.b.sendErr = fmt.Errorf("%w", ErrInsufficientFunds)
-	for range 3 {
-		*e.now = e.now.Add(time.Hour)
-		if tx := e.submit(t, pauseUpdate); tx.Gas() != minPauseGas {
-			t.Fatal(tx.Gas())
-		}
-	}
-	// no estimate at all: the cap, for a pause that has more to do
-	e = newPendingEnv(t)
-	e.a.err["estimate"], e.b.err["estimate"] = errDown, errDown
-	if tx := e.submit(t, pauseUpdate); tx.Gas() != maxPauseGas {
-		t.Fatal(tx.Gas())
-	}
-}
-
 // pool makes a source refuse what the account cannot cover.
 func pool(s *vaultSource, balance *big.Int) {
 	s.sendFn = func(tx *types.Transaction) error {
@@ -258,11 +169,10 @@ func TestG2PauseWithOnePOLAtTheCapPrice(t *testing.T) {
 	for name, c := range map[string]struct {
 		estimate uint64 // of source 1; source 2 says 270,000
 		dropping bool   // source 1 takes everything and drops it
-		gas      uint64
 	}{
-		"honest":                    {270_000, false, minPauseGas},
-		"one estimate high":         {3_400_000, false, minPauseGas},
-		"and its yes to everything": {3_400_000, true, minPauseGas},
+		"honest":                    {270_000, false},
+		"one estimate high":         {3_400_000, false},
+		"and its yes to everything": {3_400_000, true},
 	} {
 		e := newPendingEnv(t)
 		e.price(maxPauseGasPrice)
@@ -276,39 +186,10 @@ func TestG2PauseWithOnePOLAtTheCapPrice(t *testing.T) {
 			t.Fatal(name, err)
 		}
 		ok := slices.ContainsFunc(e.b.sent, func(tx *types.Transaction) bool {
-			return tx.Gas() == c.gas && tx.GasPrice().Cmp(maxPauseGasPrice) == 0 && (c.dropping || tx.Hash() == hash)
+			return tx.Gas() == minPauseGas && tx.GasPrice().Cmp(maxPauseGasPrice) == 0 && (c.dropping || tx.Hash() == hash)
 		})
 		if !ok {
 			t.Fatal(name, e.b.sent[len(e.b.sent)-1].Gas())
-		}
-	}
-}
-
-// Every nonce a source reports as mined gets the whole limit, since any of
-// them may be the lie; the extras get the floor.
-func TestG2GasPerCandidate(t *testing.T) {
-	const full = 3_390_000 // 2.8M with headroom
-	for name, c := range map[string]struct {
-		latest uint64 // of source 2; source 1 says 7
-		want   map[uint64]uint64
-	}{
-		"finalized below latest":         {7, map[uint64]uint64{5: minPauseGas, 7: full}},
-		"a source reporting a low nonce": {3, map[uint64]uint64{3: full, 5: minPauseGas, 7: full}},
-	} {
-		e := newPendingEnv(t)
-		e.a.gas, e.b.gas = 2_800_000, 2_800_000
-		e.b.latest = c.latest
-		final := uint64(5)
-		e.a.final, e.b.final = &final, &final
-		if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
-			t.Fatal(name, err)
-		}
-		got := map[uint64]uint64{}
-		for _, tx := range e.a.sent {
-			got[tx.Nonce()] = tx.Gas()
-		}
-		if !maps.Equal(got, c.want) {
-			t.Fatal(name, got)
 		}
 	}
 }
@@ -378,8 +259,8 @@ func TestG2RecordsForgottenOnlyWhenFinalized(t *testing.T) {
 	}
 	final = 8
 	e.inFlight(1)
-	e.submit(t, pauseUpdate)
-	if got, _ := e.s.(*submitter).log.Load(); len(got) != 1 || got[0].Nonce != 8 {
+	e.submit(t, capUpdate)
+	if got, _ := e.s.(*submitter).log.Load(); len(got) != 2 || got[0].Nonce != 8 {
 		t.Fatal(got)
 	}
 }
@@ -409,26 +290,6 @@ func TestG2AtTheCapTheSameBytesAreOfferedAgain(t *testing.T) {
 	}
 }
 
-// Another pause cannot replace one at the cap: that one is offered again, and
-// the new one is signed behind it. The vault applies one of them.
-func TestG2AnotherPauseAtTheCap(t *testing.T) {
-	for _, late := range []time.Duration{0, time.Hour} { // inside its deadline and past it
-		e := newPendingEnv(t)
-		e.price(maxPauseGasPrice)
-		first := e.submit(t, otherPause(1, t0+600))
-		*e.now = e.now.Add(late)
-		fresh := otherPause(1, t0+7200)
-		second := e.submit(t, fresh)
-		offered := slices.ContainsFunc(e.a.sent[1:], func(tx *types.Transaction) bool { return tx.Hash() == first.Hash() })
-		if second.Nonce() != 8 || len(e.a.sent) != 3 || !offered {
-			t.Fatal(late, second.Nonce(), len(e.a.sent))
-		}
-		if third := e.submit(t, fresh); third.Hash() != second.Hash() {
-			t.Fatal("signed anew")
-		}
-	}
-}
-
 // ---------------------------------------------------------------- I-4
 
 func TestG2OneSourceCannotRefuseAPause(t *testing.T) {
@@ -436,16 +297,19 @@ func TestG2OneSourceCannotRefuseAPause(t *testing.T) {
 		e := newPendingEnv(t)
 		bad := []*vaultSource{e.a, e.b}[liar]
 		bad.estErr, bad.price = ErrReverted, gwei(100_000)
-		if tx := e.submit(t, pauseUpdate); tx.GasPrice().Cmp(gwei(60)) != 0 {
-			t.Fatal(liar, tx.GasPrice())
+		if tx := e.submit(t, pauseUpdate); tx.GasPrice().Cmp(gwei(60)) != 0 || tx.Gas() != minPauseGas {
+			t.Fatal(liar, tx.GasPrice(), tx.Gas())
 		}
 		// an absurd estimate from one source does not count either
 		e = newPendingEnv(t)
 		bad = []*vaultSource{e.a, e.b}[liar]
 		bad.gas = 30_000_000
-		if tx := e.submit(t, pauseUpdate); tx.Gas() != minPauseGas {
-			t.Fatal(liar, tx.Gas())
+		honest := newTxPool([]*vaultSource{e.a, e.b}[1-liar])
+		bad.sendFn = drops
+		if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
+			t.Fatal(liar, err)
 		}
+		honest.is(t, 60, minPauseGas)
 	}
 }
 
@@ -470,7 +334,7 @@ func TestG2StuckTakesTheHighestPrice(t *testing.T) {
 	for _, c := range []struct {
 		u    SignedUpdate
 		wait time.Duration
-	}{{pauseUpdate, pauseReplaceAfter}, {capUpdate, replaceAfter}} {
+	}{{capUpdate, replaceAfter}} {
 		e := newPendingEnv(t)
 		e.a.price, e.b.price = big.NewInt(1), gwei(300)
 		first := e.submit(t, c.u)
@@ -496,10 +360,14 @@ func TestG2PauseClimbsDespiteAYes(t *testing.T) {
 		}
 		return nil
 	}
-	hash, err := e.s.Submit(ctx, pauseUpdate)
-	last := e.b.sent[len(e.b.sent)-1]
-	if err != nil || last.GasPrice().Cmp(gwei(240)) != 0 || hash != last.Hash() {
-		t.Fatal(err, last.GasPrice())
+	lanes, _, err := e.s.(PauseSubmitter).SubmitPause(ctx, pauseUpdate)
+	if err != nil || len(lanes) != 2 || lanes[0].Err != nil || lanes[1].Err != nil {
+		t.Fatal(err, lanes)
+	}
+	// source 2 climbed to what it takes: 60, 120, 240
+	if i := slices.IndexFunc(e.b.sent, func(tx *types.Transaction) bool { return tx.Hash() == lanes[1].Hash }); i < 0 ||
+		e.b.sent[i].GasPrice().Cmp(gwei(240)) != 0 {
+		t.Fatal(i)
 	}
 }
 
@@ -512,7 +380,7 @@ func TestG2CostForABudget(t *testing.T) {
 		t.Fatal(got[0].MaxCost(), want)
 	}
 	pol := big.NewInt(1e18)
-	if MaxCost("pause").Cmp(new(big.Int).Mul(big.NewInt(7), pol)) != 0 ||
+	if MaxCost("pause").Cmp(new(big.Int).Mul(big.NewInt(8), pol)) != 0 ||
 		MaxCost("cap").Cmp(new(big.Int).Mul(big.NewInt(8), pol)) != 0 {
 		t.Fatal(MaxCost("pause"), MaxCost("cap"))
 	}
@@ -549,72 +417,10 @@ func TestG2UndecodableClaimIsSaid(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------- one does not hold up another
-
-// Source 1 hangs on everything for its whole time limit, and the true nonce is
-// the highest of the candidates.
-func TestG2HangingSourceDelaysNoCandidate(t *testing.T) {
-	e := newPendingEnv(t)
-	e.submit(t, pauseUpdate) // recorded at 7
-	e.a.latest, e.a.nonce, e.b.latest, e.b.nonce = 8, 8, 8, 8
-	e.submit(t, otherPause(2, t0+600)) // recorded at 8
-	const limit = 300 * time.Millisecond
-	e.s.(*submitter).timeout = limit
-	for _, m := range []string{"estimate", "price", "latest", "nonce", "finalized"} {
-		e.a.err[m] = errDown
-	}
-	e.a.hang = "send"
-	e.b.latest, e.b.nonce = 11, 11
-	start := time.Now()
-	var reached atomic.Int64
-	e.b.sendFn = func(tx *types.Transaction) error {
-		if tx.Nonce() == 11 {
-			reached.CompareAndSwap(0, int64(time.Since(start)))
-		}
-		return nil
-	}
-	*e.now = e.now.Add(time.Hour)
-	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
-		t.Fatal(err)
-	}
-	if got := time.Duration(reached.Load()); got == 0 || got > limit/2 {
-		t.Fatal("the true nonce was reached after", got)
-	}
-}
-
-// Climbing at one nonce does not delay the first offer at another.
-func TestG2ClimbingDelaysNoCandidate(t *testing.T) {
-	e := newPendingEnv(t)
-	e.a.latest, e.b.latest = 7, 9
-	release := make(chan struct{})
-	var once sync.Once
-	e.b.sendFn = func(tx *types.Transaction) error {
-		switch {
-		case tx.Nonce() == 9:
-			once.Do(func() { close(release) })
-		case tx.GasPrice().Cmp(gwei(60)) > 0: // a climb at 7 waits for 9
-			select {
-			case <-release:
-			case <-time.After(5 * time.Second):
-				return errDown
-			}
-		default:
-			return ErrUnderpriced
-		}
-		return nil
-	}
-	start := time.Now()
-	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil || time.Since(start) > time.Second {
-		t.Fatal(err, time.Since(start))
-	}
-}
-
-// Only every source together says a nonce is used: one alone does not end the
-// climb while another says the price is too low.
+// One source saying a nonce is used does not end the other's climb.
 func TestG2OneNonceTooLowDoesNotStopTheClimb(t *testing.T) {
-	used := fmt.Errorf("%w: nonce too low", ErrRejected)
 	e := newPendingEnv(t)
-	e.a.sendErr = used
+	e.a.sendErr = ErrNonceTooLow
 	e.b.sendFn = func(tx *types.Transaction) error {
 		if tx.GasPrice().Cmp(gwei(200)) < 0 {
 			return ErrUnderpriced
@@ -623,13 +429,6 @@ func TestG2OneNonceTooLowDoesNotStopTheClimb(t *testing.T) {
 	}
 	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil || len(e.b.sent) != 3 {
 		t.Fatal(err, len(e.b.sent))
-	}
-	e = newPendingEnv(t)
-	e.a.sendErr, e.b.sendErr = used, used
-	_, err := e.s.Submit(ctx, pauseUpdate)
-	wantErr(t, err, ErrRejected)
-	if len(e.b.sent) != 1 {
-		t.Fatal(len(e.b.sent))
 	}
 }
 
@@ -679,19 +478,6 @@ func TestG2TwoRefusedPausesLeaveNoRecord(t *testing.T) {
 	wantErr(t, err, ErrRejected)
 }
 
-// A record without a hash, however it came about, breaks nothing.
-func TestG2RecordWithoutHashes(t *testing.T) {
-	e := newPendingEnv(t)
-	e.submit(t, pauseUpdate)
-	log := e.s.(*submitter).log
-	got, _ := log.Load()
-	got[0].Hashes = nil
-	log.Save(got[0])
-	e.a.sendErr, e.b.sendErr = ErrRejected, ErrRejected
-	_, err := e.s.Submit(ctx, pauseUpdate)
-	wantErr(t, err, ErrSendUnknown)
-}
-
 // panicking is a log that panics at the second Save: the one of a climb, inside
 // a delivery.
 type panicking struct {
@@ -712,7 +498,10 @@ func TestG2PanicInADeliveryIsAnError(t *testing.T) {
 	s.log = panicking{s.log, new(int)}
 	e.a.sendErr, e.b.sendErr = ErrUnderpriced, ErrUnderpriced
 	_, err := s.Submit(ctx, pauseUpdate)
-	wantErr(t, err, ErrSendUnknown) // something was sent before it broke
+	// one lane breaks, the other climbs to the cap and is refused
+	if !errors.Is(err, ErrRejected) || !errors.Is(err, ErrSendUnknown) {
+		t.Fatal(err)
+	}
 }
 
 // ---------------------------------------------------------------- the lock
@@ -739,8 +528,9 @@ func TestG2PauseDoesNotWait(t *testing.T) {
 		t.Fatal(err, time.Since(start))
 	}
 	wantErr(t, <-done, ErrPauseFirst)
+	want := vaultABI.Methods["pause"].ID
 	for _, tx := range e.a.sent {
-		if tx.Nonce() != 7 || len(e.a.sent) != 1 {
+		if tx.Nonce() != 7 || !bytes.Equal(tx.Data()[:4], want) {
 			t.Fatal("the cap update was signed", len(e.a.sent))
 		}
 	}

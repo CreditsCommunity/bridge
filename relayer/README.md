@@ -404,18 +404,25 @@ check the committed file with `sha256sum -c SHA256SUMS`.
 ## Simulated world
 
 `internal/sim` is the only fake of both chains for unit and acceptance tests (plan Decision 21): the vault on a
-virtual Polygon and Token, Mint, Custody, Bonds and Exchange on a virtual Credits network, with the rules of the built
-contracts. Registry, Attest, Tally, Rewards and Gov come with a later task: their accessors answer
-`sim.ErrNotSimulated` and their fields of `Ten(i)` are nil.
+virtual Polygon and the ten contracts on a virtual Credits network, with the rules of the built contracts (Registry
+and Rewards with the behaviour of `feat/registry-displacement`).
 
-- `sim.NewWorld(sim.Options{Relayers: 7, Spares: 1})` starts after the genesis with a set of `Relayers` identities;
-  `Spares` are bonded identities in no set, `NoGenesis` leaves the contracts to take `Genesis` by relay.
+- `sim.NewWorld(sim.Options{Relayers: 7, Spares: 1})` starts after the genesis as a running bridge: set 0 are Active
+  records in Registry and their statuses are already in Attest, Tally, Bonds and Rewards. `Spares` are bonded
+  identities in no set; `NoGenesis` starts Registry in Bootstrap and leaves every contract to take `Genesis` by relay.
+  The admitted version is `0.1.0`.
+- Nothing is relayed by itself: statuses, sets, outputs and decisions reach a contract only through `Relay`.
+- Contracts do their timed work (votes, delays, epochs, days) at the next call that changes them, not with time alone;
+  a getter does none of it.
 - Blocks are computed from `Clock`, so `Advance` of a month costs nothing. `Advance(d)` moves the head's block time by
-  `d` only to the nearest block: cross a day or an hour with a margin.
+  `d` only to the nearest block: cross a day, an hour or a deadline with a margin.
 - A new block watch store signs at once after `PrimeStore(store, proofDepth + 2*confirmations)`. After a jump of more
   than `proofDepth` blocks between two updates, a watch that already runs waits `proofDepth` blocks, as on a node.
 - A refused call answers `contracts.ErrRefused` with no word, as a node does; `LastRefusal()` has the contract's word.
 - `Token(i)` is one adapter per identity, which reads the pause again only after a pause call; `Restart(i)` forgets it.
+- Community wallets use `RegisterVoter` and `VoteApplication` of the world; `SetSubmitter(i)` registers identity i's
+  submitter for the vault's refunds (`Refunds`).
+- Inspection: `Status(i)`, `Flags(wallet)`, `Attested(kind, period)`, `PauseState()`, `Slashed(wallet)`.
 
-Not modelled: the budget of 50 lazy updates per call, the vault's gas pool and refunds, csUSDC transfers and
-allowances, and plain getters other than `getState` through `Read`.
+Not modelled: the budget of 50 lazy updates per call (only `closeAccounting` has it), a refund's gas (a fixed cost),
+csUSDC transfers and allowances, and plain getters other than `getState` through `Read`.

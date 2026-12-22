@@ -217,19 +217,7 @@ func (b *base) applySignerSet(c *callCtx, f cert.Fact, sigs [][65]byte) {
 // receiveDecision is the Decision branch of relay: receive, then count it on decisions.<target>.
 func (b *base) receiveDecision(c *callCtx, f cert.Fact, mask uint64, paused bool, t decisionTarget) string {
 	r := b.dec.receive(c, f, mask, len(b.copy.members), paused, t)
-	pid := num(f, 0)
-	if b.decWin.first(pid) {
-		for _, e := range b.ends {
-			if strings.HasPrefix(e.name, "decisions.") {
-				e.add(f.Key(), f.StructHash(c.w.bridge))
-			}
-		}
-	} else {
-		b.late = append(b.late, pid)
-		if len(b.late) > 16 {
-			b.late = b.late[1:]
-		}
-	}
+	b.countDecision(c, f)
 	return r
 }
 

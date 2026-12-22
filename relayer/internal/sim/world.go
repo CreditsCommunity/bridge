@@ -124,6 +124,7 @@ type World struct {
 	timedBudget int
 	pauseGen    int
 	tokenViews  map[int]*tokenView
+	refunds     map[common.Address]*big.Int
 	drops       map[dropKey]bool
 	unknown     map[int]int
 }
@@ -219,8 +220,8 @@ func NewWorld(o Options) *World {
 		delegations: map[[32]byte][]credits.Delegation{}, faults: map[int]Fault{}, pol: map[common.Address]*big.Int{},
 		relays: map[cert.Type][]RelayCall{}, timed: map[int]int{}, timedDay: map[dayKey]int{},
 		timedBudget: o.TimedReads, drops: map[dropKey]bool{}, unknown: map[int]int{},
-		tokenViews: map[int]*tokenView{},
-		versions:   []string{"0.1.0"},
+		tokenViews: map[int]*tokenView{}, refunds: map[common.Address]*big.Int{},
+		versions: []string{"0.1.0"},
 	}
 	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
 		w.addrs[t] = word32("contract", int(t))
@@ -243,6 +244,11 @@ func NewWorld(o Options) *World {
 	w.models[cert.TargetExchange] = newExchange()
 	w.models[cert.TargetBonds] = newBonds()
 	w.models[cert.TargetMint] = newMint()
+	w.models[cert.TargetRegistry] = newRegistry()
+	w.models[cert.TargetAttest] = newAttest()
+	w.models[cert.TargetTally] = newTally()
+	w.models[cert.TargetGov] = newGov()
+	w.models[cert.TargetRewards] = newRewards()
 	now := w.headTimeMs()
 	bonds := w.bonds()
 	for _, id := range w.Identities {
@@ -251,6 +257,10 @@ func NewWorld(o Options) *World {
 	if !o.NoGenesis {
 		g := w.genesisData()
 		for _, t := range w.targets() {
+			if t == cert.TargetRegistry {
+				w.registry().genesis, w.registry().linked = g, true
+				continue
+			}
 			m := w.models[t]
 			m.core().open(g, w.set0, now)
 			m.opened(&callCtx{w: w, now: now}, 0)
@@ -258,6 +268,7 @@ func NewWorld(o Options) *World {
 		for _, id := range w.Identities {
 			bonds.lockDirect(id.NodeWallet, now)
 		}
+		w.seedRelayers(now)
 	}
 	return w
 }
@@ -279,6 +290,12 @@ func (w *World) custody() *custodyModel   { return w.models[cert.TargetCustody].
 func (w *World) bonds() *bondsModel       { return w.models[cert.TargetBonds].(*bondsModel) }
 func (w *World) exchange() *exchangeModel { return w.models[cert.TargetExchange].(*exchangeModel) }
 
+func (w *World) registry() *registryModel { return w.models[cert.TargetRegistry].(*registryModel) }
+func (w *World) attest() *attestModel     { return w.models[cert.TargetAttest].(*attestModel) }
+func (w *World) tally() *tallyModel       { return w.models[cert.TargetTally].(*tallyModel) }
+func (w *World) gov() *govModel           { return w.models[cert.TargetGov].(*govModel) }
+func (w *World) rewards() *rewardsModel   { return w.models[cert.TargetRewards].(*rewardsModel) }
+
 func (w *World) memberOf(id Identity) cert.Member {
 	return cert.Member{Signer: id.Signer.Address(), NodeWallet: id.NodeWallet, EvmWallet: id.Wallet.Address()}
 }
@@ -291,7 +308,8 @@ func (w *World) newVault() {
 		minDeposit: 5_000_000, removals: map[common.Address]int64{}, nodeOf: map[common.Address][32]byte{},
 		pausedInEpisode: map[[32]byte]uint64{}, pauseNonces: map[common.Address]uint64{},
 		lastPauseBy: map[[32]byte]int64{}, bannedUntil: map[[32]byte]int64{}, claimed: map[uint64]bool{},
-		queueSigs: map[uint64][][65]byte{}}
+		queueSigs: map[uint64][][65]byte{}, gasFee: initialGasFee, poolTarget: initialTarget, maxPerTx: initialPerTx,
+		maxPerHour: initialPerHour, submitterOf: map[common.Address]common.Address{}}
 	for i, id := range w.Identities[:w.opts.Relayers] {
 		a := id.Signer.Address()
 		s.nodeOf[a] = id.NodeWallet

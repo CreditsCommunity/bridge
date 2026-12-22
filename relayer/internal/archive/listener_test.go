@@ -162,3 +162,32 @@ func TestAStrangersConnectionDropsTheResult(t *testing.T) {
 	waitGone(t, eng.pid)
 	wantListenerAlarm(t, *alarms)
 }
+
+func churnThreads() {
+	for range 8 {
+		go func() {
+			for {
+				done := make(chan struct{})
+				go func() {
+					runtime.LockOSThread() // and never unlocked: the thread ends with the goroutine
+					close(done)
+				}()
+				<-done
+			}
+		}()
+	}
+}
+
+// A thread that is ending no longer lets its descriptors be read: that is no violation.
+func TestThreadsThatEndRaiseNoAlarm(t *testing.T) {
+	e, alarms, err := startWatched(t, time.Hour, false)
+	must(t, err)
+	defer e.Close()
+	_, err = e.Call(context.Background(), [32]byte{2}, []byte("s"), "churn", nil, 1)
+	must(t, err)
+	for i := range 200 {
+		if err := e.Check(); err != nil {
+			t.Fatalf("check %d: %v (alarms %v)", i, err, *alarms)
+		}
+	}
+}

@@ -153,6 +153,24 @@ func ownsListener(pid, port int) error {
 	return nil
 }
 
+// threadEnding reports that the thread of the /proc directory dir is gone or on its way out (PF_EXITING). An
+// ending thread gives up its memory before its descriptors, and /proc then refuses to list them; what it shared
+// with others shows in their tables.
+func threadEnding(dir string) bool {
+	const exiting = 0x4 // PF_EXITING
+	data, err := os.ReadFile(dir + "/stat")
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+	}
+	// pid (name) state ppid pgrp session tty tpgid flags ...
+	fields := strings.Fields(string(data[strings.LastIndexByte(string(data), ')')+1:]))
+	if len(fields) < 7 {
+		return false
+	}
+	flags, err := strconv.ParseUint(fields[6], 10, 64)
+	return err == nil && flags&exiting != 0
+}
+
 // threadSockets are the sockets in the descriptor tables of every thread of pid and its descendants: a thread
 // can have a table of its own. A table that cannot be read is an error.
 func threadSockets(pid int) (map[string]bool, error) {
@@ -166,8 +184,8 @@ func threadSockets(pid int) (map[string]bool, error) {
 		for _, thread := range threads {
 			dir := tasks + thread.Name() + "/fd/"
 			fds, err := os.ReadDir(dir)
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-				continue // the thread has ended
+			if err != nil && threadEnding(tasks+thread.Name()) {
+				continue
 			}
 			if err != nil {
 				return nil, err

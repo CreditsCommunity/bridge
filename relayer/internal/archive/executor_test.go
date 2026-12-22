@@ -50,6 +50,8 @@ func (s *standIn) ExecuteByteCode(ctx context.Context, id general.AccessID, _ ge
 	switch name {
 	case "listen": // one more listener, without bind
 		listenUnbound()
+	case "churn": // threads that come and go, as a JVM's do
+		churnThreads()
 	case "hide": // the same, in the descriptor table of one thread only
 		listenInOneThread()
 	case "seed": // asked under the call's own access id

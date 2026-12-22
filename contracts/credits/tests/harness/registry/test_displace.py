@@ -83,6 +83,29 @@ def test_late_outcome_of_a_displaced_application(deploy, clock):
     assert act(r, back) == "voting"
 
 
+def test_applicants_left_from_bootstrap_wait_three_days_from_the_genesis(deploy, clock):
+    """Their vote window opens at the genesis: 3 days are counted from it, not from `appliedAt`."""
+    r = Env(deploy, clock)
+    fs = [Relayer(f"f{i}") for i in range(5)]
+    for f in fs:
+        r.apply(f)
+    ms, ids = squatters(r, 3)
+    r.conditions(fs)
+    r.c.ok(fs[0].node, "activateBootstrap")
+    clock.advance(days=10)
+    r.relay(r.genesis_cert(fs))
+    start = clock.now
+    assert [r.relayer(i)["voteStart"] for i in ids] == [start] * 3
+    assert all(r.relayer(i)["appliedAt"] == start - 10 * DAY for i in ids)
+    clock.advance(days=1)
+    more = [r.apply(Relayer(f"n{i}")) for i in range(5)]
+    clock.set(start + 3 * DAY - 1)
+    r.refused(Relayer("x"), "limit")
+    clock.advance(ms=1)
+    rx = r.apply(Relayer("x"))
+    assert applied(r) == ids[1:] + more + [rx]
+
+
 def test_bootstrap_is_unchanged(deploy, clock):
     r = Env(deploy, clock)
     ms, ids = squatters(r)

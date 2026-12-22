@@ -187,7 +187,8 @@ public class CsUsdcRegistry extends SmartContract {
     /**
      * Applies as a relayer (§5.8): evmWallet and evmSigner both sign Bind with the node wallet's nonce (0, or the floor
      * its compacted records left); no bond is checked here (the bond is Attest's `B`, read from Bonds). With 64 records
-     * taken the oldest Rejected record kept 7 days is evicted, else `limit`. Status Applied; in Normal the 14-day vote
+     * taken the oldest Rejected record kept 7 days is evicted, else `limit`. With 8 applications the new one cancels the
+     * oldest displaceable one (I-4, see Registry.displaceable), else `limit`. Status Applied; in Normal the 14-day vote
      * window opens. Returns the relayer id.
      */
     public long applyRelayer(String evmWallet, String evmSigner, String csReturn, String signatureUrl, String nodeApi,
@@ -211,7 +212,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (registry.relayers.size() >= Registry.MAX) {
             registry.makeRoom(now, node);               // `limit` (checkNew) only when no victim can be compacted
         }
-        registry.checkNew(node, wallet, signer);
+        Relayer out = registry.checkNew(node, wallet, signer, now);
         Bind.verify(EVM_CHAIN_ID, bridge(), node, evmWallet, evmSigner, cs, registry.applyNonce(node), walletSig,
                 signerSig);
         Relayer r = registry.add(node, wallet, signer, cs, signatureUrl, nodeApi, version, walletSig, signerSig, now);
@@ -219,7 +220,13 @@ public class CsUsdcRegistry extends SmartContract {
             r.voteStart = now;
             r.voteEnd = now + Registry.VOTE_MS;
         }
+        if (out != null) {
+            registry.setStatus(out, Registry.CANCELLED, now);        // the path of cancelApplication
+        }
         fin(now, false);
+        if (registry.relayers.size() > Registry.MAX) {
+            throw Err.err("limit", "records");       // the displaced record could not be compacted (floors all raised)
+        }
         return r.id;
     }
 
@@ -385,6 +392,7 @@ public class CsUsdcRegistry extends SmartContract {
                 throw Err.err("done", "day");
             }
             ends[CONDITIONS].add(Cert.key(c), Cert.hashStruct(c));
+            registry.markListed(ids);
             if (day >= today - 1) {
                 boot.days.put(day, ids);
             }
@@ -2331,6 +2339,8 @@ public class CsUsdcRegistry extends SmartContract {
         int reasons;
         boolean inSet;
         boolean dirty;
+        /** An applied ConditionsDay listed the id (ever): such an application is never displaced. */
+        boolean listed;
 
         int keys() {
             return binds.length / BL;
@@ -2376,6 +2386,7 @@ public class CsUsdcRegistry extends SmartContract {
         static final long LOST_KEY_MS = 180 * DAY_MS;
         static final long DIVERGENT_MS = 7 * DAY_MS;
         static final long VOTE_MS = 14 * DAY_MS;
+        static final long DISPLACE_MS = 3 * DAY_MS;
         /** A floors row: node(32) ‖ nonce(8) ‖ seq(8) ‖ relayerId(8) ‖ status(1) ‖ csReturn(32) ‖ voteStart(8) ‖ voteEnd(8) ‖ reasons(1) ‖ the 5 flag seqs(40). */
         static final int FR = 146;
 
@@ -2486,8 +2497,37 @@ public class CsUsdcRegistry extends SmartContract {
             }
         }
 
-        /** Every rule of add that needs no signature; changes nothing. */
-        void checkNew(byte[] node, byte[] wallet, byte[] signer) {
+        /**
+         * The application a new one displaces on a full list (I-4): the oldest voteStart (then id) among the Applied
+         * records 3 days into their vote window, never listed and with no passed outcome; null = none. A record of
+         * Bootstrap or AwaitingVault has no voteStart and is never one.
+         */
+        private Relayer displaceable(long now) {
+            Relayer v = null;
+            for (Relayer r : relayers.values()) {
+                if (r.status == APPLIED && !r.listed && r.passedAt == 0L && r.voteStart > 0L
+                        && now >= r.voteStart + DISPLACE_MS && (v == null || r.voteStart < v.voteStart)) {
+                    v = r;
+                }
+            }
+            return v;
+        }
+
+        /** An applied ConditionsDay lists these ids. */
+        void markListed(long[] ids) {
+            for (long id : ids) {
+                Relayer r = relayers.get(id);
+                if (r != null) {
+                    r.listed = true;
+                }
+            }
+        }
+
+        /**
+         * Every rule of add that needs no signature; changes nothing. Returns the application the caller displaces once
+         * the Binds are verified, or null.
+         */
+        Relayer checkNew(byte[] node, byte[] wallet, byte[] signer, long now) {
             if (byNode(node) != null) {
                 throw Err.err("state", "already a relayer");
             }
@@ -2504,12 +2544,17 @@ public class CsUsdcRegistry extends SmartContract {
                 throw Err.err("address", "evmWallet is a registered signer key");
             }
             checkSigner(signer, wallet);
+            Relayer out = null;
             if (count(APPLIED) >= MAX_APPLIED) {   // lapsed ones are cancelled by begin before this
-                throw Err.err("limit", "applications");
+                out = displaceable(now);
+                if (out == null) {
+                    throw Err.err("limit", "applications");
+                }
             }
-            if (relayers.size() >= MAX) {
+            if (out == null && relayers.size() >= MAX) {
                 throw Err.err("limit", "records");
             }
+            return out;
         }
 
         private static byte[] entry(byte[] signer, byte[] cs, long nonce, String walletSig, String signerSig) {
@@ -3021,7 +3066,7 @@ public class CsUsdcRegistry extends SmartContract {
                     .put("bindNonce", r.nonce).put("inactiveReasons", r.reasons).put("version", r.version)
                     .put("exitAt", r.exitAt).put("exitNonce", r.exitNonce).put("voteStart", r.voteStart)
                     .put("voteEnd", r.voteEnd).put("inactiveSince", r.inactiveSince).put("keys", r.keys())
-                    .put("slashId", r.slashId).end();
+                    .put("slashId", r.slashId).put("listed", r.listed ? 1 : 0).end();
         }
 
         /** getRelayers: the records by id, at most 100. */

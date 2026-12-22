@@ -105,3 +105,66 @@ def test_key_rotation_bindnonce_flow_registry_to_bonds_to_every_copy(deploy, clo
     assert s1["nonce"] >= 1 and r.signer(1) in s1["signers"] and r.signer(0) not in s1["signers"]
     assert f"SignerSet {s1['nonce']} -> Bonds: applied" in log
     assert w.vault.signer_nonce == s1["nonce"]
+
+
+def test_squatters_cannot_keep_an_honest_applicant_out(deploy, clock):
+    """I-4: eight squatting wallets hold every application slot. At 3 days an honest applicant takes the oldest one, is
+    listed by a ConditionsDay, stays while new wallets displace every other application, and becomes Active."""
+    w = World(deploy, clock)
+    w.settle()
+    voter_keys = [cm.key(f"m-voter-{i}") for i in range(3)]
+    for k in voter_keys:
+        w["Tally"].ok(k, "registerVoter")
+    clock.advance(seconds=1)
+    attest_voters(w, voter_keys)
+    env = w.b.reg_env
+    squat = [Relayer(f"squat-{i}") for i in range(8)]
+    w.sim.watch(*squat)
+    for s in squat:
+        env.apply(s)
+    w.settle()
+    a = Relayer("honest")
+    w.sim.watch(a)
+    env.refused(a, "limit")
+    clock.advance(days=3)
+    rid = env.apply(a)
+    assert json.loads(w["Registry"].get("getRelayerStatus", cm.S(squat[0].b58)))["status"] == 7          # Cancelled
+    w.b.bond(a)
+    w["Bonds"].ok(a.node, "lockBond")
+    w.settle()
+    day = clock.now // DAY
+    for r in w.b.relayers[:3]:
+        w["Attest"].ok(r.node, "attest", cm.L(day), cm.S("conditions"), cm.S(f"{rid}:11{bond_b(w, a)}1"), cm.S(VERSION))
+    for k in voter_keys[:2]:
+        w["Tally"].ok(k, "voteApplication", cm.L(rid), cm.B(True))
+    for r in w.b.relayers[:2]:
+        w["Tally"].ok(r.node, "voteApplication", cm.L(rid), cm.B(True))
+    w.clock.advance(days=1)
+    day = clock.now // DAY - 1
+    w["Attest"].ok(w.b.relayers[0].node, "attest", cm.L(day), cm.S("participation"), cm.S(aenv.report(day, [1, 2])),
+                   cm.S(VERSION))
+    log = w.sim.pump()
+    assert any(x.endswith("-> Registry: applied") and x.startswith("ConditionsDay") for x in log), log
+    assert json.loads(w["Registry"].get("getRelayer", cm.L(rid)))["listed"] == 1
+    # seven new wallets displace the seven squatters that are older; then the honest application is the oldest
+    more = [Relayer(f"squat2-{i}") for i in range(14)]
+    w.sim.watch(*more)
+    for s in more[:7]:
+        env.apply(s)
+    w.clock.advance(days=3)
+    for s in more[7:]:
+        env.apply(s)
+    env.refused(Relayer("squat3"), "limit")                          # only the honest one is old, and it is listed
+    assert json.loads(w["Registry"].get("getRelayer", cm.L(rid)))["status"] == "Applied"
+    assert sum(x["status"] == "Applied" for x in json.loads(w["Registry"].get("getRelayers"))) == 8
+    w.settle()
+    day = clock.now // DAY
+    for r in w.b.relayers[:3]:
+        w["Attest"].ok(r.node, "attest", cm.L(day), cm.S("conditions"), cm.S(f"{rid}:11{bond_b(w, a)}1"), cm.S(VERSION))
+    w.clock.advance(days=1)
+    day = clock.now // DAY - 1
+    w["Attest"].ok(w.b.relayers[0].node, "attest", cm.L(day), cm.S("participation"), cm.S(aenv.report(day, [1, 2])),
+                   cm.S(VERSION))
+    w.sim.pump()
+    assert w["Registry"].ok(cm.key("m-anyone"), "activate", cm.L(rid)) == "Active"
+    w.settle()

@@ -13,6 +13,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -82,6 +83,7 @@ func startNode(t *testing.T, wallet [32]byte) string {
 			}
 		}
 		for lines.Scan() {
+			fmt.Fprintln(os.Stderr, lines.Text()) // why a call failed; not t.Log, which may not outlive the test
 		}
 		close(ready)
 	}()

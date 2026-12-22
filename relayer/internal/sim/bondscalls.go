@@ -125,7 +125,8 @@ func (m *bondsModel) bind(node [32]byte, evm, signer common.Address, ret [32]byt
 	m.bonds[node] = b
 }
 
-// drop removes a bond record; one never listed and never slashed frees the keys of its life.
+// drop removes a bond record; one never listed and never slashed frees the keys of its life. A wallet row left with
+// no key, lock or slash keeps a status alone: it goes when that is not above statusFloor, else it becomes evictable.
 func (m *bondsModel) drop(b *bond) {
 	delete(m.bonds, b.node)
 	if b.listed || b.slashID >= 0 {
@@ -142,8 +143,12 @@ func (m *bondsModel) drop(b *bond) {
 			kept = true
 		}
 	}
-	if w := m.wallets[b.node]; !kept && !b.locked && w != nil && w.statusSeq == 0 && !w.slashed {
-		delete(m.wallets, b.node)
+	if w := m.wallets[b.node]; !kept && !b.locked && w != nil && !w.slashed {
+		if w.statusSeq <= m.statusFloor {
+			delete(m.wallets, b.node)
+		} else {
+			w.nextNonce, w.lives = 0, 0
+		}
 	}
 }
 

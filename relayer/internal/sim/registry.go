@@ -16,8 +16,8 @@ import (
 
 // CsUsdcRegistry (contracts/credits/src/registry, spec 5.8, 5.14), its view in registryview.go: the relayer records,
 // the keys, the signer sets (the source of `sets`), the status counter (the source of `statuses`), the bootstrap,
-// the genesis, activation, the flags, the slashes and its decisions. The behaviour is that of branch
-// feat/registry-displacement: a full list of applications displaces the oldest stale one, and records show `listed`.
+// the genesis, activation, the flags, the slashes and its decisions. The behaviour is that of spec 9.11: a full list of
+// applications displaces the oldest stale one, and records show `listed`.
 
 const (
 	stateBootstrap = 1

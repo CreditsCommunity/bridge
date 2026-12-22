@@ -26,6 +26,11 @@ on:
       - 'contracts/evm/remappings.txt'
       - '.github/workflows/relayer.yml'
   workflow_dispatch:
+    inputs:
+      fixtures:
+        description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
+        type: boolean
+        default: false
 
 # one run per ref at a time
 concurrency:
@@ -107,3 +112,57 @@ jobs:
         run: |
           make -C relayer abi
           git diff --exit-code -- relayer/internal/evm/vaultabi/vault.json
+
+  fixtures:
+    name: Contract fixtures (real answers of the ten contracts, generated twice)
+    if: github.event_name == 'workflow_dispatch' && inputs.fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: '1'
+      # the node whose executor harness the contract tests use (contract.yml NODE_REF)
+      NODE_REF: community-v4.2.532-community.16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors (official 1518 and community)
+        uses: ./.github/actions/credits-executors
+
+      - name: Pinned JDK (tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet pytest thriftpy2 base58 -r tools/vectors/requirements.txt
+
+      - name: Generate twice and compare
+        run: |
+          for n in 1 2; do
+            python3 relayer/scripts/gen_fixtures.py --node node --jar "$OFFICIAL_JAR" --jdk "$PROBE_JDK" \
+              --executor official --work "fixtures-run-$n" --out "testdata-$n"
+          done
+          diff -r testdata-1 testdata-2
+          du -sh testdata-1
+
+      - name: Upload fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 7
+          name: contract-fixtures-${{ github.run_id }}
+          path: |
+            testdata-1/
+            fixtures-run-1/executor/executor.log
+          if-no-files-found: ignore

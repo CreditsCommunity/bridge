@@ -127,6 +127,7 @@ func TestValidateRejects(t *testing.T) {
 		{"duplicate rpcs, other spelling", "polygon.rpc", func(c *Config) { c.Polygon.RPC = []string{"https://a.example", "HTTPS://A.example/"} }},
 		{"rpc not a url", "polygon.rpc", func(c *Config) { c.Polygon.RPC[1] = "b.example" }},
 		{"max fee", "max_fee_cs", func(c *Config) { c.Credits.MaxFeeCS = "0.029" }},
+		{"max fee encoding below the floor", "max_fee_cs", func(c *Config) { c.Credits.MaxFeeCS = "0.03" }},
 		{"max fee not a decimal", "max_fee_cs", func(c *Config) { c.Credits.MaxFeeCS = "1e3" }},
 		{"confirmations", "confirmations", func(c *Config) { c.Credits.Confirmations = 9 }},
 		{"min balance", "min_balance_cs", func(c *Config) { c.Credits.MinBalanceCS = "-1" }},
@@ -194,7 +195,7 @@ func TestValidateAccepts(t *testing.T) {
 	c.Keys.InsecureSameUser = true
 	c.Polygon.ChainID = 31337
 	c.Polygon.Vault = "0x2222222222222222222222222222222222222222"
-	c.Credits.MaxFeeCS = "0.03"
+	c.Credits.MaxFeeCS = "0.03003"
 	c.Relayer.TimedReadsPerDay = 50
 	c.Relayer.SubmitDelayMax.Duration = 0
 	if err := c.Validate(); err != nil {

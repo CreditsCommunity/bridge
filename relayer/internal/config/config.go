@@ -20,7 +20,9 @@ import (
 )
 
 const (
-	minMaxFeeCS      = "0.03"
+	// minMaxFeeCS is just above the least fee whose node encoding (credits.EncodeMaxFee) is not below the node's
+	// floor of 0.03 CS: "0.03" itself encodes as 0.02998 and every send would fail
+	minMaxFeeCS      = "0.03003"
 	minConfirmations = 10
 	minProofDepth    = 100
 	minRPCSources    = 2

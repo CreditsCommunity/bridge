@@ -32,6 +32,7 @@ func (e *env) orderStep(t *testing.T) {
 }
 
 func TestMintOrderSignedAsMintShowsIt(t *testing.T) {
+	t.Parallel()
 	c := minted(t)
 	c.W.AdvanceCreditsBlocks(20)
 	o, ok, err := c.W.Mint(0).Order(ctx, 0)
@@ -55,6 +56,7 @@ func TestMintOrderSignedAsMintShowsIt(t *testing.T) {
 }
 
 func TestMintOrderWaitsForDepth(t *testing.T) {
+	t.Parallel()
 	c := minted(t)
 	e := c.Envs[0]
 	// the state is one block after the call
@@ -79,6 +81,7 @@ func TestMintOrderWaitsForDepth(t *testing.T) {
 }
 
 func TestMintOrderNotSignedIfSumDiffers(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.W.Deposit(user(1), 100*usd, 0)
 	c.W.Advance(2 * time.Second)
@@ -103,6 +106,7 @@ func TestMintOrderNotSignedIfSumDiffers(t *testing.T) {
 }
 
 func TestMintOrdersAnyOrder(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(4)
 	for _, e := range c.Envs {
@@ -132,6 +136,7 @@ func TestMintOrdersAnyOrder(t *testing.T) {
 }
 
 func TestMintOrderWaitsWhileTokenPaused(t *testing.T) {
+	t.Parallel()
 	c := minted(t)
 	must(t, c.W.Token(0).PauseCall(ctx, "test"))
 	c.W.AdvanceCreditsBlocks(20)
@@ -150,6 +155,7 @@ func TestMintOrderWaitsWhileTokenPaused(t *testing.T) {
 }
 
 func TestMintOrderBeyondWindowResentLowestFirst(t *testing.T) {
+	t.Parallel()
 	const n = 300
 	c := newCluster(t, 3)
 	must(t, c.W.Token(0).PauseCall(ctx, "test"))
@@ -185,6 +191,7 @@ func TestMintOrderBeyondWindowResentLowestFirst(t *testing.T) {
 
 // Mint keeps 1,024 orders: an older one is signed from the own archive.
 func TestMintOrderEvictedSignedFromArchive(t *testing.T) {
+	t.Parallel()
 	c := minted(t)
 	e := c.Envs[0]
 	c.W.AdvanceCreditsBlocks(20)
@@ -216,6 +223,7 @@ func TestMintOrderEvictedSignedFromArchive(t *testing.T) {
 }
 
 func TestMintOrderAfterBlockCreditedInFull(t *testing.T) {
+	t.Parallel()
 	c := minted(t)
 	p, err := c.W.Gov(0).Propose(ctx, "block", "", "")
 	must(t, err)
@@ -240,6 +248,7 @@ func TestMintOrderAfterBlockCreditedInFull(t *testing.T) {
 
 // Depth counts from the successful mint call, not from an earlier failed one.
 func TestMintOrderDepthFromSuccessfulCall(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.W.Deposit(user(1), 100*usd, 0)
 	c.finalize()

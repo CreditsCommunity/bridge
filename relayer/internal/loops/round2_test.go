@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math/big"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -599,4 +601,42 @@ func TestAnExtraSignatureKeepsACancelReady(t *testing.T) {
 	if c.vaultNonce(t, evm.KindFounderRemovalCancel) != 1 {
 		t.Fatal("cancel", c.W.LastRefusal())
 	}
+}
+
+// reading is a submitter whose last agreed reading of the pause state is at *at.
+type reading struct {
+	evm.Submitter
+	at *uint64
+}
+
+func (r reading) PauseStateTime() uint64 { return *r.at }
+
+func TestAnOldPauseStateIsAlarmed(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	at := uint64(0)
+	e.L.Submitter = reading{e.L.Submitter, &at}
+	var out bytes.Buffer
+	check := func(want, critical bool) {
+		t.Helper()
+		out.Reset()
+		e.refresh(t)
+		e.L.Log = slog.New(slog.NewTextHandler(&out, nil))
+		must(t, loops.SubmitterStep(ctx, e.L))
+		if e.alarm(loops.AlarmPauseStateOld) != want || strings.Contains(out.String(), "critical=true") != critical {
+			t.Fatal(want, critical, out.String())
+		}
+	}
+	now := func() uint64 { return uint64(c.W.NowMs() / 1000) }
+	check(false, false) // never read, in the first hour
+	c.jump(t, 61*time.Minute)
+	check(true, true)
+	at = now()
+	c.jump(t, 23*time.Hour)
+	check(false, false)
+	c.jump(t, 2*time.Hour)
+	check(true, false)
+	c.jump(t, 4*day)
+	check(true, true)
 }

@@ -635,10 +635,10 @@ signable, ends that key (the member has another, bound key there, or is gone) an
 every set j up to it, the signatures of a majority of set j-1, which counts it: then they go out back to back. The
 pipeline collects them over the cycles (for set j it asks every member of set j-1 and of the copies behind until each
 has signed, past any majority), so such a set waits a cycle or more. A full queue never refuses a signer set. A key
-that Bonds' own copy does not list counts as bound only if the wallet has a bond and made no payment to Bonds since
-the key was bound, or in the 5 blocks before (so an operator waits more than 5 blocks between paying a bond and
-binding it), which is read from Bonds' transaction history. The pipeline relays it to the copies behind at a majority
-of their set; the signature is also kept for the vault. A failing watchdog or a pause does not stop it.
+that Bonds' own copy does not list counts as bound only if the wallet has a bond and, since the call that bound the
+key (by block time, and by place within its block), its payments to Bonds do not add up to a bond; a payment not yet
+settled counts. This is read from Bonds' transaction history. The pipeline relays it to the copies behind at a
+majority of their set; the signature is also kept for the vault. A failing watchdog or a pause does not stop it.
 
 | Alarm | Meaning |
 |---|---|

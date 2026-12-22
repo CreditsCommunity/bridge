@@ -21,6 +21,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // The alarms of the signer sets and of the Bind relays.
@@ -46,8 +47,6 @@ const (
 	maxRecordKeys = 16
 	// vaultSignerSet is the kind of the vault signature of a set in the store.
 	vaultSignerSet = "signerset"
-	// paymentMargin is the blocks before a key's binding in which a payment still counts as one of a later bond life.
-	paymentMargin = 5
 	// maxScans bounds the passes over Bonds' history, of 50 pages each.
 	maxScans = 200
 )
@@ -335,7 +334,7 @@ func (e *Env) isBound(ctx context.Context, run *setsRun, m cert.Member) (bool, e
 
 // readBound tells a key of the current life from one of an ended life. getKey cannot: it shows the life the key was
 // bound in, no getter shows the wallet's current one, and the last key of an ended life keeps until = 0. A key of
-// Bonds' own copy is settled by unboundKeys. Any other key needs a bond record, and no payment of the wallet to Bonds
+// Bonds' own copy is settled by unboundKeys. Any other key needs a bond record, and no payment of a bond by the wallet
 // since the key was bound: every life starts with a deposit, Bonds takes none while the wallet is bound, and no
 // contract can pay it for the wallet.
 func (e *Env) readBound(ctx context.Context, run *setsRun, m cert.Member) (bool, error) {
@@ -349,41 +348,122 @@ func (e *Env) readBound(ctx context.Context, run *setsRun, m cert.Member) (bool,
 	if _, ok, err := e.Ten.Bonds.Bond(ctx, m.NodeWallet); err != nil || !ok {
 		return false, err
 	}
-	paid, err := e.paidBonds(ctx, m.NodeWallet, k.From)
+	paid, err := e.paidBond(ctx, m, k.From)
 	return err == nil && !paid, err
 }
 
-// paidBonds reports a payment of wallet to Bonds made at the time fromMs or later, or so shortly before that it is
-// not told apart: from paymentMargin blocks ahead of the first block of that time. A contract reads the time of the
-// block of the transaction that calls or pays it, so getKey's from and these blocks are one clock. A payment counts
-// unless its state row, deep, says it failed: one not yet settled, or of unknown outcome, may have been taken.
-func (e *Env) paidBonds(ctx context.Context, wallet [32]byte, fromMs int64) (bool, error) {
-	first, err := e.blockOfTime(ctx, fromMs)
+// paidBond reports that the wallet of m may have paid for a later bond life than the one its key was bound in at
+// fromMs: its payments to Bonds after the call that bound the key add up to a bond. A payment before that call is of
+// the key's own life: by block time, a contract's clock and getKey's from alike, and within the block of the call by
+// place. A payment counts unless its state row, deep, says it failed: one not yet settled, or of unknown outcome, may
+// have been taken; and one that cannot be placed counts. Smaller sums are no deposit of a bond, so a stray payment,
+// which Bonds refuses while the wallet is bound, changes nothing.
+func (e *Env) paidBond(ctx context.Context, m cert.Member, fromMs int64) (bool, error) {
+	least, err := e.smallestBond(ctx)
 	if err != nil {
 		return false, err
 	}
-	scanner := credits.Scanner{History: e.Chain, Contract: key32(e.Cfg.Contracts.Bonds),
-		Want: func(t credits.ContractTx) bool {
-			return t.Source == wallet && t.Kind != credits.KindState && (t.Amount.Integral > 0 || t.Amount.Fraction > 0)
-		}}
-	// a place made up just before the margin: rows up to it are not read
-	from := credits.Position{Last: credits.TxID{Seq: max(first-paymentMargin-1, 0), Index: math.MaxInt32},
-		Approximate: true}
-	deep, _ := e.deepSeq()
-	// one Scan reads 50 pages; a key old enough for more than this is left unbound, and no later
-	for range maxScans {
-		scan, err := scanner.Scan(ctx, from, deep)
+	rows, err := e.bondHistory(ctx, m, fromMs)
+	if err != nil {
+		return false, err
+	}
+	times := map[int64]int64{}
+	at := func(r credits.ContractTx) (int64, error) {
+		if t, ok := times[r.ID.Seq]; ok {
+			return t, nil
+		}
+		b, err := e.Chain.Block(ctx, r.ID.Seq)
+		times[r.ID.Seq] = b.TimeMs
+		return b.TimeMs, err
+	}
+	// the call that bound the key: the first of its time that names it and did not fail
+	var bound *credits.TxID
+	for _, r := range rows {
+		if !bindsKey(r, m.Signer) || r.State == credits.StateFailed {
+			continue
+		}
+		t, err := at(r)
 		if err != nil {
 			return false, err
 		}
-		if len(scan.Calls)+len(scan.Early)+len(scan.Pending) > 0 {
-			return true, nil
-		}
-		if scan.Complete {
-			return false, nil
+		if t == fromMs && (bound == nil || earlier(r.ID, *bound)) {
+			bound = &r.ID
 		}
 	}
-	return false, errors.New("history of Bonds: not read to its place")
+	var sum units.CS
+	for _, r := range rows {
+		if !paysBonds(r, m.NodeWallet) {
+			continue
+		}
+		t, err := at(r)
+		if err != nil {
+			return false, err
+		}
+		if t < fromMs || t == fromMs && bound != nil && earlier(r.ID, *bound) {
+			continue
+		}
+		if sum += units.CSFromAmount(r.Amount.Integral, r.Amount.Fraction); sum >= least {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// smallestBond is the least a new bond life can have taken in: the bond amount, never set below MIN_BOND.
+func (e *Env) smallestBond(ctx context.Context) (units.CS, error) {
+	params, err := e.Ten.Bonds.Params(ctx)
+	if err != nil {
+		return 0, err
+	}
+	amount, err1 := units.ParseCS(params["bondAmount"])
+	floor, err2 := units.ParseCS(params["MIN_BOND"])
+	if err := errors.Join(err1, err2); err != nil {
+		return 0, fmt.Errorf("parameters of Bonds: %w", err)
+	}
+	return max(min(amount, floor), 1), nil
+}
+
+func earlier(a, b credits.TxID) bool { return a.Seq < b.Seq || a.Seq == b.Seq && a.Index < b.Index }
+
+func paysBonds(r credits.ContractTx, wallet [32]byte) bool {
+	return r.Source == wallet && r.Kind != credits.KindState && r.Amount.Integral >= 0 && r.Amount.Fraction >= 0 &&
+		(r.Amount.Integral > 0 || r.Amount.Fraction > 0)
+}
+
+// bindsKey reports a call of bindBond or bindUpdate that names key.
+func bindsKey(r credits.ContractTx, key common.Address) bool {
+	i := map[string]int{"bindBond": 2, "bindUpdate": 1}[r.Method]
+	return i > 0 && r.Kind == credits.KindCall && len(r.Params) > i && r.Params[i] != nil && r.Params[i].VString != nil &&
+		common.IsHexAddress(*r.Params[i].VString) && common.HexToAddress(*r.Params[i].VString) == key
+}
+
+// bondHistory are the rows of Bonds' history from the block of fromMs on that are payments of m's wallet or bind m's
+// key, those not failed for certain.
+func (e *Env) bondHistory(ctx context.Context, m cert.Member, fromMs int64) ([]credits.ContractTx, error) {
+	first, err := e.blockOfTime(ctx, fromMs)
+	if err != nil {
+		return nil, err
+	}
+	scanner := credits.Scanner{History: e.Chain, Contract: key32(e.Cfg.Contracts.Bonds),
+		Want: func(r credits.ContractTx) bool { return paysBonds(r, m.NodeWallet) || bindsKey(r, m.Signer) }}
+	// a place made up just before that block: rows up to it are not read
+	from := credits.Position{Last: credits.TxID{Seq: max(first-1, 0), Index: math.MaxInt32}, Approximate: true}
+	deep, _ := e.deepSeq()
+	// one Scan reads 50 pages; a key old enough for more than this is left unbound
+	for range maxScans {
+		scan, err := scanner.Scan(ctx, from, deep)
+		if err != nil {
+			return nil, err
+		}
+		if scan.Complete {
+			rows := slices.Clone(scan.Pending)
+			for _, c := range scan.Calls {
+				rows = append(rows, c.ContractTx)
+			}
+			return rows, nil
+		}
+	}
+	return nil, errors.New("history of Bonds: not read to its place")
 }
 
 // blockOfTime is the first block of time ms or later; one past the head when there is none yet.

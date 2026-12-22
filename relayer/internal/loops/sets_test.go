@@ -1,10 +1,12 @@
 package loops_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"math/big"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -554,62 +556,107 @@ func (n noBond) Bond(ctx context.Context, w [32]byte) (contracts.Bond, bool, err
 	return n.Bonds.Bond(ctx, w)
 }
 
-// paid adds to Bonds' history a payment of wallet in block seq.
-type paid struct {
+// merged is Bonds' history with rows of the test's own put in their places. The indexes of the real rows are spread
+// ten apart, so that a row of the test's fits before or after one in the same block.
+type merged struct {
 	credits.Chain
-	bonds, wallet [32]byte
-	seq           int64
+	bonds [32]byte
+	rows  []credits.ContractTx
 }
 
-func (p paid) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
-	rows, err := p.Chain.ContractTxs(ctx, a, offset, limit)
-	if a == p.bonds && offset == 0 {
-		rows = append([]credits.ContractTx{{ID: credits.TxID{Seq: p.seq}, Kind: credits.KindTransfer, Source: p.wallet,
-			Target: a, Amount: general.Amount{Integral: 1}, State: credits.StateSuccess}}, rows...)
+func spread(id credits.TxID) credits.TxID { return credits.TxID{Seq: id.Seq, Index: id.Index * 10} }
+
+func (m merged) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if a != m.bonds {
+		return m.Chain.ContractTxs(ctx, a, offset, limit)
 	}
-	return rows, err
+	all := slices.Clone(m.rows)
+	for from := int64(0); ; from += 100 {
+		page, err := m.Chain.ContractTxs(ctx, a, from, 100)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range page {
+			r.ID, r.StateTx, r.StartTx = spread(r.ID), spread(r.StateTx), spread(r.StartTx)
+			all = append(all, r)
+		}
+		if len(page) < 100 {
+			break
+		}
+	}
+	slices.SortStableFunc(all, func(a, b credits.ContractTx) int {
+		return cmp.Or(cmp.Compare(b.ID.Seq, a.ID.Seq), cmp.Compare(b.ID.Index, a.ID.Index))
+	})
+	return all[min(int(offset), len(all)):min(int(offset+limit), len(all))], nil
 }
 
-// A key bound in an earlier life of the bond: getKey still names the wallet, and no bond stands behind the key.
+// payment is a transfer of cs CS from wallet to Bonds, without a state row.
+func payment(bonds, wallet [32]byte, id credits.TxID, cs int32) credits.ContractTx {
+	return credits.ContractTx{ID: id, Kind: credits.KindTransfer, Source: wallet, Target: bonds,
+		Amount: general.Amount{Integral: cs}, State: credits.StateSuccess}
+}
+
+// bindRow is the bindUpdate of Bonds' history.
+func (c *cluster) bindRow(t *testing.T) credits.ContractTx {
+	t.Helper()
+	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetBonds), 0, 100)
+	must(t, err)
+	i := slices.IndexFunc(rows, func(r credits.ContractTx) bool { return r.Method == "bindUpdate" })
+	return rows[i]
+}
+
+// A key bound in an earlier life of the bond: getKey still names the wallet, and no bond stands behind the key. A new
+// life takes a deposit of a whole bond after the key was bound; what the wallet paid before the call that bound it, by
+// block time and by place in the block, is of the key's own life.
 func TestSetNotSignedWithKeyOfAnEndedBondLife(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"no bond", "paid again since", "paid long before", "paid just before",
-		"refused payment since"} {
+	for kind, want := range map[string]bool{
+		"no bond": false, "paid again since": false, "paid in two parts since": false,
+		"paid in the block before": true, "paid earlier in the same block": true, "paid later in the same block": false,
+		"a stray payment since": true, "refused payment since": true,
+	} {
 		c := newCluster(t, 3)
-		id := c.W.Identities[1]
-		info, err := c.W.Chain().Sync(ctx)
-		must(t, err)
-		longBefore := info.LastBlock
-		c.W.AdvanceCreditsBlocks(20)
+		id, bonds := c.W.Identities[1], c.W.Address(cert.TargetBonds)
 		c.rotate(t, 1, newKey(t))
 		e := c.Envs[0]
+		c.W.AdvanceCreditsBlocks(5)
 		e.refresh(t)
 		must(t, loops.BindRelayStep(ctx, e.L))
-		info, err = c.W.Chain().Sync(ctx)
-		must(t, err)
-		bound := info.LastBlock // getKey's from is the time of this block
+		bound := c.bindRow(t).ID // getKey's from is the time of this block
 		c.W.AdvanceCreditsBlocks(5)
 		if kind == "refused payment since" {
 			if err := c.W.Bonds(1).PayBond(ctx, 100_000_000_000); err == nil {
 				t.Fatal("a bound wallet paid")
 			}
-			c.W.AdvanceCreditsBlocks(2) // its state row must be deep to take the payment out
+			c.W.AdvanceCreditsBlocks(2)
 		}
-		info, err = c.W.Chain().Sync(ctx)
+		info, err := c.W.Chain().Sync(ctx)
 		must(t, err)
+		since := credits.TxID{Seq: info.LastBlock}
+		at := spread(bound)
+		var rows []credits.ContractTx
+		add := func(id1 credits.TxID, cs int32) { rows = append(rows, payment(bonds, id.NodeWallet, id1, cs)) }
+		switch kind {
+		case "paid again since":
+			add(since, 100_000)
+		case "paid in two parts since":
+			add(since, 30_000)
+			add(credits.TxID{Seq: since.Seq, Index: 1}, 20_000)
+		case "paid in the block before":
+			add(credits.TxID{Seq: bound.Seq - 1}, 100_000)
+		case "paid earlier in the same block":
+			add(credits.TxID{Seq: at.Seq, Index: at.Index - 1}, 100_000)
+		case "paid later in the same block":
+			add(credits.TxID{Seq: at.Seq, Index: at.Index + 1}, 100_000)
+		case "a stray payment since":
+			add(since, 1)
+		}
 		c.bothRounds(t, e, func(l *loops.Env) {
-			switch kind {
-			case "no bond":
+			if kind == "no bond" {
 				l.Ten.Bonds = noBond{c.W.Bonds(0), id.NodeWallet}
-			case "paid again since":
-				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, info.LastBlock}
-			case "paid long before":
-				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, longBefore}
-			case "paid just before":
-				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, bound - 3}
 			}
+			l.Chain = merged{c.W.Chain(), bonds, rows}
 		})
-		want := kind == "paid long before" || kind == "refused payment since"
 		if e.setSigned(t, 1) != want || e.alarm("set-unbound-key") == want {
 			t.Fatal(kind, e.L.Alarms)
 		}
@@ -762,23 +809,6 @@ func TestTwoBadRotationsAndAGoodOne(t *testing.T) {
 	}
 }
 
-// bondsHistory answers Bonds' history with rows of its own before the real ones.
-type bondsHistory struct {
-	credits.Chain
-	bonds [32]byte
-	rows  []credits.ContractTx
-}
-
-func (h bondsHistory) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
-	if a != h.bonds {
-		return h.Chain.ContractTxs(ctx, a, offset, limit)
-	}
-	all := append([]credits.ContractTx{}, h.rows...)
-	real, err := h.Chain.ContractTxs(ctx, a, 0, 100)
-	all = append(all, real...)
-	return all[min(int(offset), len(all)):min(int(offset+limit), len(all))], err
-}
-
 // A payment is left out only on the word of its state row, which can be on an earlier page; the node's own "failed"
 // without one counts as a payment that may have been taken.
 func TestPaymentSkippedOnlyByItsStateRow(t *testing.T) {
@@ -794,7 +824,7 @@ func TestPaymentSkippedOnlyByItsStateRow(t *testing.T) {
 		info, err := c.W.Chain().Sync(ctx)
 		must(t, err)
 		payment := credits.ContractTx{ID: credits.TxID{Seq: info.LastBlock, Index: 7}, Kind: credits.KindTransfer,
-			Source: wallet, Target: bonds, Amount: general.Amount{Integral: 1}, State: credits.StateFailed}
+			Source: wallet, Target: bonds, Amount: general.Amount{Integral: 100_000}, State: credits.StateFailed}
 		first := credits.ContractTx{ID: credits.TxID{Seq: info.LastBlock, Index: 9}, Kind: credits.KindState,
 			Source: bonds, Target: bonds, StartTx: payment.ID}
 		if kind == "no state row" {
@@ -806,7 +836,7 @@ func TestPaymentSkippedOnlyByItsStateRow(t *testing.T) {
 				Kind: credits.KindCall, Target: bonds})
 		}
 		rows = append(rows, payment)
-		c.bothRounds(t, e, func(l *loops.Env) { l.Chain = bondsHistory{c.W.Chain(), bonds, rows} })
+		c.bothRounds(t, e, func(l *loops.Env) { l.Chain = merged{c.W.Chain(), bonds, rows} })
 		if e.setSigned(t, 1) != (kind == "state row") {
 			t.Fatal(kind, e.L.Alarms)
 		}

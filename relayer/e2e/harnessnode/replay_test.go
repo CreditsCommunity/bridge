@@ -22,7 +22,6 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
-	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
@@ -87,8 +86,7 @@ func TestReplayHarnessNodeHistory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	key := signer{ed25519.NewKeyFromSeed(bytes.Repeat([]byte{11}, 32))}
-	wallet := key.Public()
-	addr := startNode(t, wallet)
+	addr := startNode(t, key.Public())
 	registry, _ := deployWave1(t, addr, key)
 	token, classes := deployToken(t, addr, key, registry)
 	node := credits.Dial(addr, 2*time.Minute)
@@ -108,15 +106,11 @@ func TestReplayHarnessNodeHistory(t *testing.T) {
 			return credits.NewCall(key, inner, token, method, params, maxFee, time.Now())
 		})
 	}
-	spender := credits.VString(base58.Encode(registry[:]))
-	// two calls that change the state, one that throws and a payment Token refuses
+	// Before the genesis Token takes register only ("state: closed" else): two of them succeed, around a call that
+	// throws and a payment Token refuses. No snapshot exists yet, so the replay is held to the outcomes: the replayer
+	// stops with an error when a call that succeeded on chain fails on its executor.
 	if r := call("register"); r.Code != 0 {
 		t.Fatalf("register: %+v", r)
-	}
-	// 0: an allowance above 0 needs a balance, which only a certificate gives
-	approved := call("approve", spender, credits.VDecimal("0"))
-	if approved.Code != 0 {
-		t.Fatalf("approve: %+v", approved)
 	}
 	if r := call("burn", credits.VDecimal("1")); r.Code != 1 {
 		t.Fatalf("burn: %+v", r)
@@ -126,33 +120,15 @@ func TestReplayHarnessNodeHistory(t *testing.T) {
 	}); r.Code != 1 {
 		t.Fatalf("payment to Token: %+v", r)
 	}
-
-	snapshot := func() []contracts.Snapshot {
-		t.Helper()
-		v, err := node.Read(ctx, wallet, token, "getSnapshot")
-		if err != nil || v.VString == nil {
-			t.Fatalf("getSnapshot: %v, %v", v, err)
-		}
-		s, err := contracts.ParseSnapshots(*v.VString, cert.TargetToken)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}()
-	compared := 0
-	known := func(_ context.Context, _ cert.Target, period uint64) ([][32]byte, bool, error) {
-		for _, s := range snapshot {
-			if s.Period == period {
-				compared++
-				return s.Words, true, nil
-			}
-		}
-		return nil, false, nil
+	last := call("register")
+	if last.Code != 0 {
+		t.Fatalf("second register: %+v", last)
 	}
+
 	cfg := config.ReplayCfg{ExecutorJar: os.Getenv("HARNESS_JAR"), JDK: os.Getenv("HARNESS_JDK"),
 		Classes: map[string]string{"token": classes}}
 	replayer := archive.NewReplayer(cfg, node, archive.WithTargets(map[cert.Target][32]byte{cert.TargetToken: token}),
-		archive.WithSnapshots(known), archive.WithProtected(protected(t)))
+		archive.WithProtected(protected(t)))
 	var applied []string
 	var stateSeqs []int64
 	state, err := replayer.Replay(ctx, token, func(s archive.ReplayState) bool {
@@ -170,10 +146,7 @@ func TestReplayHarnessNodeHistory(t *testing.T) {
 		t.Errorf("%d transactions of the deploy and four others", state.Transactions())
 	}
 	// the deploy has no method; only what succeeded on chain changes the state, in the block of its state row
-	if !reflect.DeepEqual(applied, []string{"", "register", "approve"}) || stateSeqs[len(stateSeqs)-1] != approved.StateID.Seq {
-		t.Errorf("applied %q in blocks %v, approve's state in %d", applied, stateSeqs, approved.StateID.Seq)
-	}
-	if len(snapshot) == 0 || compared == 0 {
-		t.Errorf("no snapshot was compared (%d of the contract)", len(snapshot))
+	if !reflect.DeepEqual(applied, []string{"", "register", "register"}) || stateSeqs[len(stateSeqs)-1] != last.StateID.Seq {
+		t.Errorf("applied %q in blocks %v, the last state in %d", applied, stateSeqs, last.StateID.Seq)
 	}
 }

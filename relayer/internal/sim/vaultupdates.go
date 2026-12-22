@@ -3,6 +3,7 @@ package sim
 import (
 	"bytes"
 	"fmt"
+	"math/big"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -112,6 +113,7 @@ func (w *World) update(u evm.SignedUpdate) error {
 			return w.vaultTx(func(s *vaultState, _ int64) {
 				s.useNonce(6, m.Nonce)
 				w.verify(s, m, u.Sigs, s.threshold())
+				s.setGas(m)
 			})
 		}
 	case eip712.MinDeposit:
@@ -128,6 +130,23 @@ func (w *World) update(u evm.SignedUpdate) error {
 		}
 	}
 	return fmt.Errorf("%w: message does not fit kind %q", evm.ErrBadUpdate, u.Kind)
+}
+
+// setGas applies signed gas parameters within the hard caps (D13).
+func (s *vaultState) setGas(m eip712.GasParams) {
+	gwei := func(v *big.Int, capWei string) int64 {
+		top, _ := new(big.Int).SetString(capWei, 10)
+		if v == nil || v.Sign() < 0 || v.Cmp(top) > 0 {
+			vthrow("GasParamAboveCap")
+		}
+		return new(big.Int).Div(v, big.NewInt(1_000_000_000)).Int64()
+	}
+	fee := gwei(m.GasFee, "100000000000000000")
+	target := gwei(m.GasPoolTarget, "500000000000000000000")
+	perTx := gwei(m.MaxRefundPerTx, "5000000000000000000")
+	gwei(m.MaxRefundGasPrice, "5000000000000")
+	s.gasFee, s.poolTarget, s.maxPerTx = fee, target, perTx
+	s.maxPerHour = gwei(m.MaxRefundPerHour, "25000000000000000000")
 }
 
 func (s *vaultState) removeFounder(a common.Address, now int64) {

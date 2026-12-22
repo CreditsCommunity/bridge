@@ -168,12 +168,9 @@ func TestGenesisByRelay(t *testing.T) {
 			t.Fatalf("bond %d: %+v", i, b)
 		}
 	}
-	if ten.Registry != nil {
-		t.Fatal("registry")
-	}
-	if _, err := w.Registry(0); !errors.Is(err, sim.ErrNotSimulated) {
-		t.Fatalf("%v", err)
-	}
+	// Registry has no set 0 before activateBootstrap
+	_, err = ten.Registry.Relay(ctx, w.Sign(g, 0, 1))
+	refusedWith(t, w, err, "state")
 }
 
 // A refused call changes nothing: not the lazy work, not the channels, not the balances.

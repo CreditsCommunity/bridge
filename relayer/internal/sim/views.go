@@ -111,6 +111,11 @@ func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx
 // relayOn is relay on the contract: Genesis before anything, SignerSet, and the contract's own types.
 func relayOn(c *callCtx, m model, f cert.Fact, sigs [][65]byte) string {
 	b := m.core()
+	if own, ok := m.(interface {
+		relayAll(*callCtx, cert.Fact, [][65]byte) string
+	}); ok {
+		return own.relayAll(c, f, sigs)
+	}
 	m.begin(c)
 	// what the contracts' Cert.parse refuses never reaches the rules
 	if _, err := cert.Parse(f.Type, f.FieldsText(), f.Payload); err != nil {
@@ -154,6 +159,16 @@ func channelOf(t cert.Target, f cert.Fact) string {
 		return "payouts"
 	case cert.Decision:
 		return "decisions." + strings.ToLower(t.String())
+	case cert.Slashed:
+		return "slashes"
+	case cert.RelayerFlag:
+		return "flags." + strings.ToLower(cert.Target(num(f, 0)).String())
+	case cert.Participation:
+		return "participation." + strings.ToLower(cert.Target(num(f, 1)).String())
+	case cert.ConditionsDay:
+		return "conditionsDays"
+	case cert.VoteOutcome:
+		return "voteOutcomes"
 	}
 	return ""
 }
@@ -278,6 +293,11 @@ func (v *contractView) CertDone(_ context.Context, t cert.Type, key string) (out
 		}
 	}()
 	m := v.w.models[v.t]
+	if own, has := m.(interface {
+		ownCertDone(cert.Type, string) string
+	}); has {
+		return certDoneAnswer(own.ownCertDone(t, key))
+	}
 	s, ok := m.core().certDone(t, key)
 	if !ok {
 		s = m.certDone(&callCtx{w: v.w, now: max(v.w.headTimeMs(), m.core().lastTime)}, t, key)

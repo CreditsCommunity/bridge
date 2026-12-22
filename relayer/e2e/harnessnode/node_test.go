@@ -156,16 +156,21 @@ func TestRelayerClientAgainstHarnessNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	watch := credits.NewWatch(node, st, 2, 5, time.Now)
+	watch := credits.NewWatch(node, st, 2, 10, time.Now)
 	first, err := watch.Update(ctx)
 	if err != nil || !first.Synced || first.SafeToSign(first.Head-2) {
 		t.Fatalf("first Update: %+v, %v", first, err)
 	}
-	time.Sleep(3 * time.Second)
-	next, err := watch.Update(ctx)
-	if err != nil || !next.Synced || next.Head <= first.Head || next.LastUncertain != first.Head ||
-		!next.SafeToSign(next.Head-2) {
-		t.Fatalf("second Update: %+v, %v", next, err)
+	// updated more often than every 10 blocks, nothing else is uncertain and after 10 blocks it may sign
+	health := first
+	for deadline := time.Now().Add(time.Minute); !health.SafeToSign(health.Head - 2); {
+		if time.Now().After(deadline) {
+			t.Fatalf("never safe to sign: %+v", health)
+		}
+		time.Sleep(500 * time.Millisecond)
+		if health, err = watch.Update(ctx); err != nil || !health.Synced || health.LastUncertain != first.Head {
+			t.Fatalf("Update: %+v (first %d), %v", health, first.Head, err)
+		}
 	}
 
 	send := func(build func(inner uint64) (*api.Transaction, error)) credits.SendResult {

@@ -352,6 +352,9 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		return false, err
 	}
 	if evicted, err := e.evictedDeep(ctx, id, rec.Status); err != nil || rec.Status != 1 {
+		if err == nil && evicted {
+			err = e.dropSentNote(id)
+		}
 		return evicted, err
 	}
 	mine, signed, err := e.signed(cert.Mint, strconv.FormatUint(id, 10))
@@ -397,7 +400,18 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 	if err != nil {
 		return false, err
 	}
+	if err := e.dropSentNote(id); err != nil {
+		return false, err
+	}
 	return true, e.Store.PutRecord("mints", id, data, 0, true)
+}
+
+// dropSentNote drops what was kept to send a witness report again: its time is over.
+func (e *Env) dropSentNote(id uint64) error {
+	if err := e.Store.DeleteReport("report/" + strconv.FormatUint(id, 10)); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return nil
 }
 
 // participate sends reportMintSigs once for a mint of this relayer's data whose record lacks its bit. The mask is over
@@ -414,11 +428,27 @@ func (e *Env) participate(ctx context.Context, rec contracts.MintRecord, f cert.
 	if err != nil {
 		return err
 	}
+	again := false
 	if !fresh {
 		state, _, err := e.Store.IntentState(name)
-		if err != nil || state != store.IntentPending {
+		if err != nil {
 			return err
 		}
+		if state != store.IntentPending {
+			if lost, err := e.lostReport(name, rec); err != nil || !lost {
+				return err
+			}
+			again = true
+		}
+	}
+	// where it was sent from, for lostReport
+	var sent sentReport
+	if err := e.loadState(name, &sent); err != nil {
+		return err
+	}
+	sent.Head, sent.Again = e.Health.Head, sent.Again || again
+	if err := e.saveState(name, sent); err != nil {
+		return err
 	}
 	_, err = e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{sig})
 	if err != nil && !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err) {
@@ -426,6 +456,22 @@ func (e *Env) participate(ctx context.Context, rec contracts.MintRecord, f cert.
 	}
 	// a fee may have been paid: never twice
 	return errors.Join(err, e.Store.SetIntentState(name, store.IntentSent))
+}
+
+type sentReport struct {
+	Head  int64
+	Again bool
+}
+
+// lostReport reports that a sent report may have gone with a replaced block and still counts for participation: the
+// record lacks the bit, a block from the send on was replaced, the 10 minutes are not over. It is sent again once.
+func (e *Env) lostReport(name string, rec contracts.MintRecord) (bool, error) {
+	var sent sentReport
+	if err := e.loadState(name, &sent); err != nil {
+		return false, err
+	}
+	return sent.Head != 0 && !sent.Again && e.Health.Uncertain() >= sent.Head &&
+		e.View.NowMs-rec.TimeMs <= rwWitnessMs, nil
 }
 
 // ownMint is this relayer's Mint of the deposit DepositStep kept: ok is false without one, and the fact is empty for

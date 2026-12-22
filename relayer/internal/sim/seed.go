@@ -6,6 +6,8 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 )
 
@@ -42,6 +44,11 @@ func (w *World) seedRelayers(now int64) {
 	r.phase = stateNormal
 	ids := r.ids()
 	r.flush(c)
+	// Genesis reaches Rewards and Mint by a relay, which their histories show: the sets of a copy are read there
+	g := w.genesisFact()
+	for _, t := range []cert.Target{cert.TargetMint, cert.TargetRewards} {
+		w.record(t, w.Identities[0].NodeWallet, seedRelay(g), true, 0)
+	}
 	for _, id := range ids {
 		x := r.relayers[id]
 		f := mustFact(cert.NewRelayerStatus(statusValues(x.seq, x.id, x.node, x.status, x.cs, 0, 0)))
@@ -57,5 +64,13 @@ func (w *World) seedRelayers(now int64) {
 			a.b.end("statuses").add(f.Key(), f.StructHash(w.bridge))
 		}
 		w.bonds().status(c, f)
+		// Rewards' mirror is filled by relays alone, so its history shows them
+		w.record(cert.TargetRewards, x.node, seedRelay(f), true, 0)
 	}
+}
+
+// seedRelay is the history row of a relay of f made by the seeding.
+func seedRelay(f cert.Fact) txInfo {
+	return txInfo{method: "relay", params: []*general.Variant{credits.VString(f.Type.Name()),
+		credits.VString(f.FieldsText()), credits.VString(f.Payload), credits.VString("")}}
 }

@@ -177,6 +177,10 @@ type Env struct {
 	maxPages  int // of one history of Bonds; 0 is maxHistoryPages (set by tests)
 	stepPages int // of one SetsStep; 0 is scanStepPages (set by tests)
 
+	// HistoryPages and HistoryRows bound one step's reading of a history the rewards are derived from (0: 20 pages of
+	// 100 rows).
+	HistoryPages, HistoryRows int
+
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
 
 	// guard is what the last watchdog run found, for MayUnpauseToken.

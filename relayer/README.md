@@ -972,3 +972,22 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   once the newest are compared: the older ones go on in the next runs, and one that cannot be read is kept to be read
   again (at most 100).
 - `mint-unverified`: an evicted mint record with no archived copy cannot be compared.
+## Rewards
+
+`loops.ParticipationStep`, `PayeesStep`, `CloseStep`, `PayoutStep` and `SliceStep` (spec 5.9.4). All need the genesis time (`CycleView.Genesis`).
+
+A derivation has three answers. It agrees: the certificate is signed. It contradicts the source: never signed, critical alarm (`participation-differs`, `payout-differs`). An input is not at hand (`loops.ErrNotAtHand`): not signed, a plain warning names the input, tried again. The source's own record, read at depth, is always required.
+
+| Certificate | What the relayer checks it against |
+|---|---|
+| Participation of Mint | the payload rebuilt from Mint's call history (mints, witness reports, set changes) |
+| Participation of Tally | the conditions that can be read: members, `done <= expected`, the sum of `done` against the agreeing submitters of the hourly `getDigests` readings (the whole epoch must have been seen), hash and format |
+| Participation of Attest | the conditions that can be read: members, `expected <= 14`, `done <= min(expected + 4, 16)`, hash and format (no getter shows its reports and penalties) |
+| Payees | made from the delegations in the first day of the epoch; the first list signed stands |
+| Payout | the split of spec 5.9.4 (`PayoutParts`) over the inputs read from Rewards' call history |
+
+Payees and Participation are relayed from the end of their epoch on and are dropped, with alarm `epoch-expired`, once the following epoch has ended. The alarm ends when a later epoch's certificate of that type is applied, or after one more epoch.
+
+Mint's and Rewards' histories are read from their first call, oldest first, at most 20 pages of 100 rows a step. Only what an open epoch needs is stored, with the row reached, so a restart goes on from there. A block replaced at or below that row, or a history that no longer shows it, sends the reading back to an older stored state or to the start. What was read is compared with the contract's channel counters and current signer set; a history that does not match them is an input not at hand. Nothing of a row is stored as it came, since anyone can call these contracts with any parameters: each call is read at once into the few bounded values the reading uses, and a call of another shape keeps only its id, kind and time. At most 256 calls wait for their state rows; beyond that the reading stops and looks further on for the outcome of the first. A history that cannot be stored is logged and read again the next step, and does not stop what follows from it. Past sets of a copy are known from the Genesis and SignerSet relays in its history (a copy shows only its current set); the membership checks of Tally and Attest use Registry's sets.
+
+`CloseStep` calls `closeAccounting` at most 5 times a cycle. `SliceStep` calls Token's `register()` once in an hour slot nobody has taken, never while Token is paused. An epoch of Mint that no call has closed is woken by a witness report, at most hourly.

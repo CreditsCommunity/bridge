@@ -1094,3 +1094,40 @@ func TestMintHeldWhileMismatch(t *testing.T) {
 		t.Fatalf("sent during a mismatch: %d calls", got-before)
 	}
 }
+
+// The alarm of a missed epoch ends when a later epoch's certificate of its type is applied, or after one more epoch,
+// and does not hide the next.
+func TestMissedEpochAlarmEnds(t *testing.T) {
+	const epoch = 7 * 24 * time.Hour
+	for name, later := range map[string]bool{"a later one applied": true, "one more epoch": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, 3, 0)
+			n := r.nodes[0]
+			node := r.w.Identities[0].NodeWallet
+			sign := func(ep uint64, notBefore int64) {
+				f, err := cert.NewPayees(ep, node, nil)
+				must(t, err)
+				r.sign(pipeline.Item{Fact: f, NotBefore: notBefore}, 0, 1, 2)
+				n.collect()
+				n.run()
+			}
+			r.w.Advance(3 * epoch)
+			sign(0, r.w.NowMs()-epoch.Milliseconds()-1)
+			if !n.alarm(pipeline.AlarmEpochExpired) {
+				t.Fatalf("%v", n.p.Alarms())
+			}
+			if later {
+				sign(2, r.w.NowMs()-time.Minute.Milliseconds())
+			} else {
+				r.w.Advance(epoch)
+			}
+			if n.alarm(pipeline.AlarmEpochExpired) {
+				t.Fatalf("%v", n.p.Alarms())
+			}
+			sign(1, r.w.NowMs()-epoch.Milliseconds()-1)
+			if !n.alarm(pipeline.AlarmEpochExpired) {
+				t.Fatalf("the next miss is hidden: %v", n.p.Alarms())
+			}
+		})
+	}
+}

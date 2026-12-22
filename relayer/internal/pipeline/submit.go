@@ -26,6 +26,8 @@ const (
 	barAgain = 24 * time.Hour
 	// decisionExpiry is the age from which a target that has not seen the subject refuses a decision (Decision 34).
 	decisionExpiryMs = 14 * 24 * int64(time.Hour/time.Millisecond)
+	// epochMs is a reward epoch.
+	epochMs = 7 * 24 * int64(time.Hour/time.Millisecond)
 	// mintWindow is the ids above Token's mintedBelow that it takes orders for.
 	mintWindow = 256
 	// maxRechecks bounds the certificates one SubmitStep reads again at depth; the others wait for the next. All
@@ -192,6 +194,9 @@ func (p *Pipeline) done(ctx context.Context, k id, t cert.Target, rec store.Rela
 	}
 	// read at the head, whatever the word (stale too): provisional until it is read again at depth
 	rec.Seq, rec.Unread, rec.Deep = p.head(ctx), false, false
+	if cd.State == "applied" {
+		p.applied(k)
+	}
 	return true, p.settle(k, t, rec, store.RelayDone, cd.State)
 }
 
@@ -289,6 +294,9 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 		if err != nil || at < e.NotBefore {
 			return err
 		}
+		if epochFact(k.t) && at >= e.NotBefore+epochMs {
+			return p.tooLate(k, t, e.NotBefore)
+		}
 	}
 	delays := e.delay
 	if waiting {
@@ -355,6 +363,25 @@ func (p *Pipeline) ready(ctx context.Context, f cert.Fact, t cert.Target) (bool,
 		return err == nil && pause.Kind == 0, err
 	}
 	return true, nil
+}
+
+// epochFact is a certificate Rewards takes only during the epoch after its own, which its NotBefore starts.
+func epochFact(t cert.Type) bool { return t == cert.Payees || t == cert.Participation }
+
+// tooLate drops an epoch's certificate whose epoch has moved on: Rewards would refuse it for good.
+func (p *Pipeline) tooLate(k id, t cert.Target, notBefore int64) error {
+	p.log.Error("alarm "+AlarmEpochExpired, "type", k.t.Name(), "key", k.key, "target", t.String())
+	p.miss(k.t, notBefore)
+	return p.settle(k, t, store.RelayRec{AtMs: p.nowMs()}, store.RelayFinal, answerExpired)
+}
+
+func (p *Pipeline) miss(t cert.Type, notBefore int64) { p.missed[t] = max(p.missed[t], notBefore) }
+
+// applied ends the alarm of a missed epoch once a later one's certificate of the type is in.
+func (p *Pipeline) applied(k id) {
+	if e := p.q[k]; e != nil && epochFact(k.t) && e.NotBefore > p.missed[k.t] {
+		delete(p.missed, k.t)
+	}
 }
 
 // answerExpired is the stored answer of a decision dropped as too old.
@@ -497,12 +524,16 @@ func (p *Pipeline) send(ctx context.Context, c contracts.Common, k id, t cert.Ta
 		rec.RetryAtMs = old.RetryAtMs
 		return errors.Join(err, set(store.RelayPending, old.Answer))
 	case result.Final():
+		if result.Answer == "applied" {
+			p.applied(k)
+		}
 		rec.RetryAtMs = 0
 		return set(store.RelayFinal, result.Answer)
 	case result.Waiting() && k.t == cert.Payout:
 		rec.Refusals, rec.RetryAtMs = 0, now+waitingAgain.Milliseconds()
 		return set(store.RelayPending, result.Answer)
 	case result.Delivered():
+		p.applied(k)
 		// the answer of a call whose block may still be replaced
 		rec.Refusals, rec.RetryAtMs = 0, 0
 		rec.Seq, rec.Unread = p.head(ctx), true

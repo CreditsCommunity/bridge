@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -18,6 +19,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 )
 
 var copyTargets = []cert.Target{cert.TargetToken, cert.TargetMint, cert.TargetCustody, cert.TargetBonds,
@@ -78,6 +80,16 @@ func (c *cluster) deepSets(t *testing.T, envs ...*env) {
 	}
 	c.W.AdvanceCreditsBlocks(10)
 	for _, e := range envs {
+		e.sets(t)
+	}
+}
+
+// waivedSets is deepSets by every relayer and one round more: a set that waits for the signatures of later sets
+// finds them then.
+func (c *cluster) waivedSets(t *testing.T) {
+	t.Helper()
+	c.deepSets(t, c.Envs...)
+	for _, e := range c.Envs {
 		e.sets(t)
 	}
 }
@@ -250,10 +262,11 @@ func TestSetSignedWhenKeyReplacedInLaterSet(t *testing.T) {
 	c.bindInBondsOnly(t, 3, key)
 	c.rotate(t, 1, key)
 	c.rotate(t, 1, newKey(t))
-	e := c.Envs[0]
-	c.deepSets(t, e)
-	if !e.setSigned(t, 1) || !e.setSigned(t, 2) || e.alarm("set-unbound-key") {
-		t.Fatal(e.L.Alarms)
+	c.waivedSets(t)
+	for i, e := range c.Envs {
+		if !e.setSigned(t, 1) || !e.setSigned(t, 2) || e.alarm("set-unbound-key") || !e.alarm("set-waived-key") {
+			t.Fatal(i, e.L.Alarms)
+		}
 	}
 }
 
@@ -610,17 +623,26 @@ func TestLaterSetWaivesOnlyAtDepth(t *testing.T) {
 	bad := newKey(t)
 	c.bindInBondsOnly(t, 3, bad)
 	c.rotate(t, 1, bad)
-	e := c.Envs[0]
-	e.sets(t)
-	c.W.AdvanceCreditsBlocks(10)
-	c.rotate(t, 1, newKey(t))
-	e.sets(t)
-	if e.setSigned(t, 1) || e.setSigned(t, 2) {
-		t.Fatal("signed")
+	for _, e := range c.Envs {
+		e.sets(t)
 	}
 	c.W.AdvanceCreditsBlocks(10)
-	e.sets(t)
-	if !e.setSigned(t, 1) || !e.setSigned(t, 2) {
+	c.rotate(t, 1, newKey(t))
+	for range 2 {
+		for _, e := range c.Envs {
+			e.sets(t)
+			if e.setSigned(t, 1) || e.setSigned(t, 2) {
+				t.Fatal("signed")
+			}
+		}
+	}
+	c.W.AdvanceCreditsBlocks(10)
+	for range 2 {
+		for _, e := range c.Envs {
+			e.sets(t)
+		}
+	}
+	if e := c.Envs[0]; !e.setSigned(t, 1) || !e.setSigned(t, 2) {
 		t.Fatal(e.L.Alarms)
 	}
 }
@@ -630,6 +652,27 @@ func TestLaterSetWaivesOnlyAtDepth(t *testing.T) {
 func TestSetSignedWhenTheMemberLeftInALaterSet(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 4)
+	c.memberWithBadKeyLeaves(t)
+	c.waivedSets(t)
+	for i, e := range c.Envs {
+		if !e.setSigned(t, 1) || !e.setSigned(t, 2) || !e.alarm("set-waived-key") {
+			t.Fatal(i, e.L.Alarms)
+		}
+	}
+	for range 3 {
+		c.pipe(t)
+	}
+	for _, x := range copyTargets {
+		if c.W.CopyNonce(x) != 2 {
+			t.Fatal(x, c.W.CopyNonce(x), c.W.LastRefusal())
+		}
+	}
+}
+
+// memberWithBadKeyLeaves records set 1, with relayer 1's key bound to relayer 3 in Bonds, then set 2 without
+// relayer 1.
+func (c *cluster) memberWithBadKeyLeaves(t *testing.T) {
+	t.Helper()
 	bad := newKey(t)
 	c.bindInBondsOnly(t, 3, bad)
 	c.rotate(t, 1, bad)
@@ -644,9 +687,123 @@ func TestSetSignedWhenTheMemberLeftInALaterSet(t *testing.T) {
 	if later.Fields[0] != "2" || strings.Contains(later.Payload, strings.ToLower(bad.Address().Hex()[2:])) {
 		t.Fatal(later)
 	}
-	e := c.Envs[0]
-	c.deepSets(t, e)
-	if !e.setSigned(t, 1) || !e.setSigned(t, 2) {
+}
+
+// The set with the unbound key waits until the later set can follow it at once: a majority of its members, the
+// unbound key not counted, have signed the later one.
+func TestSetWaitsForTheLaterCertificate(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.memberWithBadKeyLeaves(t)
+	two := []*env{c.Envs[0], c.Envs[2]}
+	for range 2 {
+		c.deepSets(t, two...)
+	}
+	for _, e := range two {
+		if e.setSigned(t, 1) || !e.setSigned(t, 2) || !e.alarm("set-unbound-key") {
+			t.Fatal(e.L.Alarms)
+		}
+	}
+	c.jump(t, 0)
+	c.deepSets(t, c.Envs[3])
+	if !c.Envs[3].setSigned(t, 1) {
+		t.Fatal("the third signature was there", c.Envs[3].L.Alarms)
+	}
+	c.Envs[0].sets(t)
+	if !c.Envs[0].setSigned(t, 1) {
+		t.Fatal(c.Envs[0].L.Alarms)
+	}
+}
+
+// Every set between the two needs its certificate too.
+func TestTwoBadRotationsAndAGoodOne(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	a, b := newKey(t), newKey(t)
+	c.bindInBondsOnly(t, 2, a)
+	c.bindInBondsOnly(t, 3, b)
+	c.rotate(t, 1, a)
+	c.rotate(t, 1, b)
+	c.rotate(t, 1, newKey(t))
+	c.waivedSets(t)
+	for _, e := range c.Envs {
+		e.sets(t)
+	}
+	if e := c.Envs[0]; !e.setSigned(t, 1) || !e.setSigned(t, 2) || !e.setSigned(t, 3) {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+// history answers Bonds' history with rows of its own before the real ones.
+type history struct {
+	credits.Chain
+	bonds [32]byte
+	rows  []credits.ContractTx
+}
+
+func (h history) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if a != h.bonds {
+		return h.Chain.ContractTxs(ctx, a, offset, limit)
+	}
+	all := append([]credits.ContractTx{}, h.rows...)
+	real, err := h.Chain.ContractTxs(ctx, a, 0, 100)
+	all = append(all, real...)
+	return all[min(int(offset), len(all)):min(int(offset+limit), len(all))], err
+}
+
+// A payment is left out only on the word of its state row, which can be on an earlier page; the node's own "failed"
+// without one counts as a payment that may have been taken.
+func TestPaymentSkippedOnlyByItsStateRow(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"state row", "no state row"} {
+		c := newCluster(t, 3)
+		bonds, wallet := c.W.Address(cert.TargetBonds), c.W.Identities[1].NodeWallet
+		c.rotate(t, 1, newKey(t))
+		e := c.Envs[0]
+		e.refresh(t)
+		must(t, loops.BindRelayStep(ctx, e.L))
+		c.W.AdvanceCreditsBlocks(5)
+		info, err := c.W.Chain().Sync(ctx)
+		must(t, err)
+		payment := credits.ContractTx{ID: credits.TxID{Seq: info.LastBlock, Index: 7}, Kind: credits.KindTransfer,
+			Source: wallet, Target: bonds, Amount: general.Amount{Integral: 1}, State: credits.StateFailed}
+		first := credits.ContractTx{ID: credits.TxID{Seq: info.LastBlock, Index: 9}, Kind: credits.KindState,
+			Source: bonds, Target: bonds, StartTx: payment.ID}
+		if kind == "no state row" {
+			first.StartTx.Index++
+		}
+		rows := []credits.ContractTx{first}
+		for i := range 99 {
+			rows = append(rows, credits.ContractTx{ID: credits.TxID{Seq: info.LastBlock, Index: int32(100 + i)},
+				Kind: credits.KindCall, Target: bonds})
+		}
+		rows = append(rows, payment)
+		c.bothRounds(t, e, func(l *loops.Env) { l.Chain = history{c.W.Chain(), bonds, rows} })
+		if e.setSigned(t, 1) != (kind == "state row") {
+			t.Fatal(kind, e.L.Alarms)
+		}
+	}
+}
+
+// A signature by the key nobody can slash does not make the later certificate ready.
+func TestSignatureOfAnUnaccountedKeyDoesNotCount(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	bad := newKey(t)
+	c.bindInBondsOnly(t, 3, bad)
+	c.rotate(t, 1, bad)
+	c.rotate(t, 1, newKey(t))
+	f := c.setFact(t, 2)
+	sig, err := bad.SignDigest(cert.Digest(c.W.ChainID(), f, c.W.Bridge(), c.W.VaultAddress()))
+	must(t, err)
+	hash := f.StructHash(c.W.Bridge())
+	must(t, c.Envs[1].Pub.PutCert(publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
+		Fields: f.FieldsText(), Payload: f.Payload, Signer: bad.Address().Hex(), Signature: hexutil.Encode(sig[:])}))
+	two := []*env{c.Envs[0], c.Envs[2]}
+	for range 2 {
+		c.deepSets(t, two...)
+	}
+	if e := c.Envs[0]; e.setSigned(t, 1) || !e.setSigned(t, 2) || !e.alarm("set-unbound-key") {
 		t.Fatal(e.L.Alarms)
 	}
 }

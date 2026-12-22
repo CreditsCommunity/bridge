@@ -572,14 +572,17 @@ did not bind. Every relayer runs it, so more than one may pay for the same call 
 
 `SetsStep` signs each signer set Registry recorded that a copy or the vault has not applied, once it is
 `credits.confirmations` blocks deep, counted from when this relayer first read it. Every member's key must be bound in
-Bonds to that member in the current life of its bond, or replaced in a later set that may itself be signed (another
-key that is bound, or the member gone). A key that Bonds' own copy does not list counts as bound only if the wallet
+Bonds to that member in the current life of its bond. A set with another key is signed only when a later set, itself
+signable, ends that key (the member has another, bound key there, or is gone) and every set up to it already has the
+signatures of a majority (read from this relayer's store and the members' published files; signatures only posted on
+Registry are not counted), so that they go out back to back. A key that Bonds' own copy does not list counts as bound only if the wallet
 has a bond and made no payment to Bonds since the key was bound, which is read from Bonds' transaction history. The pipeline relays it to the copies behind at a majority of
 their set; the signature is also kept for the vault. A failing watchdog or a pause does not stop it.
 
 | Alarm | Meaning |
 |---|---|
-| `set-unbound-key` | a member's key is not bound in Bonds to it and no later signable set replaced it: that set is not signed |
+| `set-unbound-key` | a member's key is not bound in Bonds to it and no later signable set with a ready certificate ends it: that set is not signed (the log gives the reason) |
+| `set-waived-key` | a set with such a key was signed, a later one with a ready certificate ending it: check that both reach the copies |
 | `set-lost` | Registry keeps only the hash of a needed set (older than the last 64), or nothing, and the own archive has no final record of it: this relayer does not sign it |
 | `set-differs` | the node gives members that are not those of the recorded set |
 | `bind-invalid` | a `Bind` of Registry whose signatures do not fit it: check the node |

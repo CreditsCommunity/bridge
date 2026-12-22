@@ -27,6 +27,9 @@ const (
 	// AlarmSetUnboundKey is a recorded set with a member's key that is not bound in Bonds to it, in the bond's current
 	// life, and that no later signable set replaced: the set is not signed (H1, N5).
 	AlarmSetUnboundKey = "set-unbound-key"
+	// AlarmSetWaivedKey is a set signed, or still waited for after being signed, although a member's key in it cannot
+	// be slashed: a later set, whose certificate was ready, ends that key.
+	AlarmSetWaivedKey = "set-waived-key"
 	// AlarmSetLost is a set a copy or the vault still needs that this relayer can no longer read: Registry keeps the
 	// last 64 in full and then only their hashes, and the own archive has no final record of that hash. This relayer
 	// does not sign it; those that signed it or archived it can still carry it.
@@ -42,6 +45,8 @@ const (
 	maxRecordKeys = 16
 	// vaultSignerSet is the kind of the vault signature of a set in the store.
 	vaultSignerSet = "signerset"
+	// peerTimeout bounds the reading of one signature from a peer.
+	peerTimeout = 5 * time.Second
 )
 
 // Lag is how far a copy is behind Registry: Behind sets, the oldest of them recorded at SinceMs (contract time).
@@ -155,8 +160,15 @@ func (e *Env) loadSet(ctx context.Context, nonce uint64) (*recordedSet, string, 
 type setsRun struct {
 	last uint64 // Registry's nonce
 	sets map[uint64]*recordedSet
-	// missing is, of each deep set, a member that keeps it from being signed: nil when it is signable.
+	// missing is, of each deep set that may not be signed, a member that keeps it so.
 	missing map[uint64]*cert.Member
+	// waived is, of each deep set that may be signed although keys of it are unaccounted, the set that ends them;
+	// bad are those keys, of all the sets.
+	waived map[uint64]uint64
+	bad    map[common.Address]bool
+	// urls, by node wallet, and the signatures seen of the later sets, for their certificates
+	urls map[[32]byte]string
+	sigs map[uint64]map[common.Address]bool
 	// copyKey and unbound are Bonds' copy and its unboundKeys, read at the same nonce of the copy.
 	copyKey map[[32]byte]common.Address
 	unbound [][32]byte
@@ -174,8 +186,8 @@ func (e *Env) isDeep(s *recordedSet) bool {
 }
 
 // SetsStep signs, at depth, each set Registry recorded that a copy or the vault has not applied (spec 7.10), when each
-// member's key is bound in Bonds to it or replaced in a later set that may itself be signed (H1, N5), relaying the
-// missing Binds first.
+// member's key is bound in Bonds to it (H1, N5), relaying the missing Binds first. A set with another key is signed
+// only when a later signable set ends that key and the certificates up to it are ready, so that they follow at once.
 // The pipeline relays it to the copies behind at a majority of their set; the signature is also recorded for the
 // vault (Task 30 submits it). The watchdog and a pause do not stop it (spec 7.5).
 func SetsStep(ctx context.Context, e *Env) error {
@@ -221,7 +233,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 	if err == nil {
 		err = e.judge(ctx, run, low)
 	}
-	if err == nil && len(run.missing) > 0 {
+	if err == nil && len(run.bad) > 0 {
 		// the missing Binds first, then judged again
 		if err := BindRelayStep(ctx, e); err != nil {
 			errs = append(errs, err)
@@ -233,7 +245,8 @@ func SetsStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
-	for n := low + 1; n <= last; n++ {
+	// newest first: a set that waits for the later ones finds this relayer's signatures of them
+	for n := last; n > low; n-- {
 		rec, signed, err := e.signed(cert.SignerSet, strconv.FormatUint(n, 10))
 		if err != nil {
 			return errors.Join(append(errs, err)...)
@@ -251,6 +264,9 @@ func SetsStep(ctx context.Context, e *Env) error {
 				return errors.Join(append(errs, fmt.Errorf("loops: set %d: %w", n, errors.Join(store.ErrCorrupt, err)))...)
 			}
 			seq = rec.Seq
+			if _, waived := run.waived[n]; waived || run.missing[n] != nil {
+				e.alarm(AlarmSetWaivedKey, "nonce", n)
+			}
 		case s == nil:
 			e.alarm(why[n], "nonce", n)
 			continue
@@ -258,8 +274,20 @@ func SetsStep(ctx context.Context, e *Env) error {
 			continue
 		default:
 			if m := run.missing[n]; m != nil {
-				e.alarm(AlarmSetUnboundKey, "nonce", n, "nodeWallet", base58.Encode(m.NodeWallet[:]), "signer", m.Signer)
+				e.alarm(AlarmSetUnboundKey, "nonce", n, "nodeWallet", base58.Encode(m.NodeWallet[:]), "signer", m.Signer,
+					"reason", "no later set that may be signed ends this key")
 				continue
+			}
+			if by, waived := run.waived[n]; waived {
+				why, err := e.notReady(ctx, run, n)
+				if err != nil {
+					return errors.Join(append(errs, err)...)
+				}
+				if why != "" {
+					e.alarm(AlarmSetUnboundKey, "nonce", n, "endedBy", by, "reason", why)
+					continue
+				}
+				e.alarm(AlarmSetWaivedKey, "nonce", n, "endedBy", by)
 			}
 			f, seq = s.fact, s.seq
 		}
@@ -333,22 +361,29 @@ func (e *Env) readBound(ctx context.Context, run *setsRun, m cert.Member) (bool,
 	return err == nil && !paid, err
 }
 
-// paidBonds reports a payment of wallet to Bonds, not known to have failed, in a block of time fromMs or later. The
-// time is that of the block, which is what a contract reads; a row's own time is its sender's clock.
+// paidBonds reports a payment of wallet to Bonds in a block of time fromMs or later. The time is that of the block,
+// which is what a contract reads; a row's own time is its sender's clock. A payment is left out only when its state
+// row, which the history (newest first) gives before it, says it failed: the node's own word for it is not enough.
 func (e *Env) paidBonds(ctx context.Context, wallet [32]byte, fromMs int64) (bool, error) {
 	bonds := key32(e.Cfg.Contracts.Bonds)
 	since := func(seq int64) (bool, error) {
 		b, err := e.Chain.Block(ctx, seq)
 		return err == nil && b.TimeMs >= fromMs, err
 	}
+	failed := map[credits.TxID]bool{}
 	for offset := int64(0); ; offset += orderPage {
 		rows, err := e.Chain.ContractTxs(ctx, bonds, offset, orderPage)
 		if err != nil {
 			return false, fmt.Errorf("history of Bonds: %w", err)
 		}
 		for _, r := range rows {
-			if r.Source != wallet || r.Kind == credits.KindState || r.State == credits.StateFailed ||
-				r.Amount.Integral <= 0 && r.Amount.Fraction <= 0 {
+			if r.Kind == credits.KindState {
+				if r.Source == bonds && !r.Success {
+					failed[r.StartTx] = true
+				}
+				continue
+			}
+			if r.Source != wallet || failed[r.ID] || r.Amount.Integral <= 0 && r.Amount.Fraction <= 0 {
 				continue
 			}
 			if later, err := since(r.ID.Seq); err != nil || later {
@@ -365,56 +400,160 @@ func (e *Env) paidBonds(ctx context.Context, wallet [32]byte, fromMs int64) (boo
 	}
 }
 
-// judge finds which of the deep sets may be signed, newest first: a set waives a member's unbound key only when a
-// later one that may itself be signed has replaced it.
+// judge finds which of the deep sets may be signed, newest first: a key that cannot be slashed is waived only by a
+// later set that may itself be signed and ends it.
 func (e *Env) judge(ctx context.Context, run *setsRun, low uint64) error {
-	run.missing = map[uint64]*cert.Member{}
+	run.missing, run.waived, run.bad = map[uint64]*cert.Member{}, map[uint64]uint64{}, map[common.Address]bool{}
 	signable := map[uint64]bool{}
 	for n := run.last; n > low; n-- {
 		s := run.sets[n]
 		if s == nil || !e.isDeep(s) {
 			continue
 		}
-		signable[n] = true
+		var unaccounted []cert.Member
 		for _, m := range s.members {
 			ok, err := e.isBound(ctx, run, m)
-			if err == nil && !ok {
-				ok, err = e.replaced(ctx, run, signable, n, m)
-			}
 			if err != nil {
 				return err
 			}
 			if !ok {
-				signable[n], run.missing[n] = false, &m
-				break
+				unaccounted = append(unaccounted, m)
+				run.bad[m.Signer] = true
 			}
 		}
+		if len(unaccounted) == 0 {
+			signable[n] = true
+			continue
+		}
+		by, err := e.endedBy(ctx, run, signable, n, unaccounted)
+		if err != nil {
+			return err
+		}
+		if by == 0 {
+			run.missing[n] = &unaccounted[0]
+			continue
+		}
+		signable[n], run.waived[n] = true, by
 	}
 	return nil
 }
 
-// replaced reports a later signable set in which the member m of set n has another key, properly bound, or is no
-// member any more. Without the second case the sets, applied strictly in order, could never pass set n once its
-// member is gone.
-func (e *Env) replaced(ctx context.Context, run *setsRun, signable map[uint64]bool, n uint64,
-	m cert.Member) (bool, error) {
+// endedBy is the first later signable set in which each of the members of set n has another key, properly bound, or
+// is no member any more; 0 when there is none. A member gone counts, or the sets, applied strictly in order, could
+// never pass set n.
+func (e *Env) endedBy(ctx context.Context, run *setsRun, signable map[uint64]bool, n uint64,
+	members []cert.Member) (uint64, error) {
 	for later := n + 1; later <= run.last; later++ {
 		if !signable[later] {
 			continue
 		}
-		members := run.sets[later].members
-		i := slices.IndexFunc(members, func(x cert.Member) bool { return x.NodeWallet == m.NodeWallet })
-		if i < 0 {
-			return true, nil
+		next := run.sets[later].members
+		ended := true
+		for _, m := range members {
+			i := slices.IndexFunc(next, func(x cert.Member) bool { return x.NodeWallet == m.NodeWallet })
+			if i < 0 {
+				continue
+			}
+			ok, err := e.isBound(ctx, run, next[i])
+			if err != nil {
+				return 0, err
+			}
+			if next[i].Signer == m.Signer || !ok {
+				ended = false
+				break
+			}
 		}
-		if members[i].Signer == m.Signer {
-			continue
-		}
-		if ok, err := e.isBound(ctx, run, members[i]); err != nil || ok {
-			return ok, err
+		if ended {
+			return later, nil
 		}
 	}
-	return false, nil
+	return 0, nil
+}
+
+// notReady says why the sets after n, up to the one that ends its keys, cannot follow it at once; "" when they can.
+// Each needs the signatures of a majority of the set it is counted on, the set before it, and of a majority of set n,
+// no unaccounted key counting.
+func (e *Env) notReady(ctx context.Context, run *setsRun, n uint64) (string, error) {
+	for j := n + 1; j <= run.waived[n]; j++ {
+		next, before := run.sets[j], run.sets[j-1]
+		if next == nil || before == nil {
+			return fmt.Sprintf("set %d cannot be read", j), nil
+		}
+		for _, group := range [][]cert.Member{run.sets[n].members, before.members} {
+			need, have := cert.ThresholdsOf(len(group)).Majority, 0
+			for _, m := range group {
+				if have >= need || run.bad[m.Signer] {
+					continue
+				}
+				ok, err := e.hasSigned(ctx, run, j, m)
+				if err != nil {
+					return "", err
+				}
+				if ok {
+					have++
+				}
+			}
+			if have < need {
+				return fmt.Sprintf("set %d has %d of %d signatures", j, have, need), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// hasSigned reports a valid signature of member m over set n: this relayer's own, or the one in m's published file.
+// A peer that does not give one does not count; signatures only posted on Registry are not looked for.
+func (e *Env) hasSigned(ctx context.Context, run *setsRun, n uint64, m cert.Member) (bool, error) {
+	if run.sigs[n][m.Signer] {
+		return true, nil
+	}
+	f := run.sets[n].fact
+	digest := cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e))
+	var sig []byte
+	if m.Signer == e.Self.Signer {
+		rec, ok, err := e.signed(cert.SignerSet, f.Key())
+		if err != nil || !ok {
+			return false, err
+		}
+		sig = rec.Sig[:]
+	} else {
+		if run.urls == nil {
+			relayers, err := e.Ten.Registry.Relayers(ctx)
+			if err != nil {
+				return false, fmt.Errorf("loops: %w", err)
+			}
+			run.urls = map[[32]byte]string{}
+			for _, r := range relayers {
+				run.urls[r.NodeWallet] = r.SignatureURL
+			}
+		}
+		if e.Peers == nil || run.urls[m.NodeWallet] == "" {
+			return false, nil
+		}
+		budget, cancel := context.WithTimeout(ctx, peerTimeout)
+		defer cancel()
+		file, err := e.Peers.Cert(budget, run.urls[m.NodeWallet], cert.SignerSet, f.Key())
+		if err != nil {
+			return false, ctx.Err()
+		}
+		if sig, err = hexutil.Decode(file.Signature); err != nil {
+			return false, nil
+		}
+	}
+	if len(sig) != 65 {
+		return false, nil
+	}
+	if a, err := eip712.Recover(digest, [65]byte(sig)); err != nil || a != m.Signer {
+		return false, nil
+	}
+	if run.sigs == nil {
+		run.sigs = map[uint64]map[common.Address]bool{}
+	}
+	if run.sigs[n] == nil {
+		run.sigs[n] = map[common.Address]bool{}
+	}
+	run.sigs[n][m.Signer] = true
+	return true, nil
 }
 
 // signSet signs set n for the copies behind it and records the signature for the vault. stop means the pipeline takes

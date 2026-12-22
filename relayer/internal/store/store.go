@@ -1293,6 +1293,37 @@ func (s *Store) DeleteReport(key string) error {
 	})
 }
 
+// SetReports writes the reports of set and forgets those of drop in one transaction: all of it or nothing.
+func (s *Store) SetReports(set map[string][]byte, drop []string) error {
+	for key := range set {
+		if err := name(key); err != nil {
+			return err
+		}
+	}
+	for _, key := range drop {
+		if err := name(key); err != nil {
+			return err
+		}
+	}
+	return s.write(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bReports)
+		if b == nil {
+			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, bReports)
+		}
+		for key, data := range set {
+			if err := put(tx, bReports, []byte(key), data); err != nil {
+				return err
+			}
+		}
+		for _, key := range drop {
+			if err := b.Delete([]byte(key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) Report(key string) ([]byte, bool, error) {
 	return read[[]byte](s, bReports, []byte(key))
 }

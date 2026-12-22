@@ -173,6 +173,13 @@ func (s fullStore) PutReport(key string, data []byte) error {
 	return s.StoreAPI.PutReport(key, data)
 }
 
+func (s fullStore) SetReports(set map[string][]byte, drop []string) error {
+	if _, ok := set[s.key]; ok {
+		return errors.New("full")
+	}
+	return s.StoreAPI.SetReports(set, drop)
+}
+
 // A history that cannot be stored is read again each step: what follows from it is still signed.
 func TestPayoutWhileTheHistoryCannotBeStored(t *testing.T) {
 	t.Parallel()

@@ -54,12 +54,15 @@ type StoreAPI interface {
 	Cursor(cursor string) (uint64, error)
 	SetCursor(cursor string, v uint64) error
 	RecordMint(id uint64, hash [32]byte) error
+	RecordFact(rec store.CertRecord) error
+	SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65]byte) error
 	Cert(t cert.Type, key string) (store.CertRecord, bool, error)
 	PutRecord(src string, id uint64, rec []byte, seq int64, final bool) error
 	Record(src string, id uint64) (rec []byte, seq int64, final, ok bool, err error)
 	PutReport(key string, data []byte) error
 	Report(key string) ([]byte, bool, error)
 	DeleteReport(key string) error
+	SetReports(set map[string][]byte, drop []string) error
 	Intent(key string, hash [32]byte, atMs int64) (bool, error)
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
@@ -111,7 +114,7 @@ type CycleView struct {
 	BlockDepositLimit *uint64
 	Copies            map[cert.Target]contracts.CopySet
 	RegistryNonce     uint64
-	Genesis           *cert.GenesisValues // no contract shows these; the genesis command gives them (Task 32)
+	Genesis           *cert.GenesisValues // of the genesis Registry holds; nil until its file is at hand (bootstrap.go)
 }
 
 // InvariantState is what the watchdog found of invariantOk (spec 7.6) this cycle.
@@ -183,6 +186,10 @@ type Env struct {
 
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
 
+	// genesis is the genesis Registry holds, once found; genesisTriedMs is when the files were last asked for it.
+	genesis        *cert.GenesisValues
+	genesisHash    [32]byte
+	genesisTriedMs int64
 	// guard is what the last watchdog run found, for MayUnpauseToken.
 	guard guard
 	// signedPerRun is signedPerRun unless a test lowers it.
@@ -234,6 +241,7 @@ func (e *Env) Refresh(ctx context.Context) error {
 		return fmt.Errorf("loops: %w", err)
 	}
 	view.NowMs = health.HeadTimeMs
+	view.Genesis = e.genesisValues(ctx)
 	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
 	if len(open) > 0 {
 		e.alarm(AlarmMintDiffers, "critical", true, "open", len(open), "depositId", open[0].DepositID)

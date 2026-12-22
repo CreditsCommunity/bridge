@@ -136,8 +136,8 @@ hashes and digests, thresholds and targets, checked against `contracts/credits/s
 builder or from `Parse` (for a peer's file or a node's answer); both refuse what is not canonical, and the methods
 of a `Fact` panic on one made any other way.
 
-`Participation` keeps the entry order of the source contract (the members of its copy first); the other payload
-lists are sorted by the builder. `Targets` is empty for a flag pair or participation source that no contract takes.
+`Participation` keeps the entry order of the source contract (the members of its copy first) and takes its counts as
+they are, `done` above `expected` included (Rewards clamps it); the other payload lists are sorted by the builder. `Targets` is empty for a flag pair or participation source that no contract takes.
 
 
 ## Credits transactions
@@ -166,6 +166,11 @@ archive. It is what keeps the relayer from signing two different facts for one k
   and anything looser is refused. The install above
   creates `/var/lib/credits-relayer/db` for it (`path = "/var/lib/credits-relayer/db/store.db"`).
 - A record is synced before the relayer signs or sends; a failed write stops the store until a restart.
+- A recorded value is not replaced by another one, with two exceptions. A `Pause` (`RecordPauseSig`, per signer key
+  and nonce) is replaced once its recorded deadline has passed in Polygon time, because its nonce moves on chain only
+  when it is applied; a nonce below a recorded one is refused. An archived record (`PutRecord`) that is not yet final,
+  that is not `creditsConfirmations` deep, is replaced, because its block may be; a final one never changes. Nothing
+  is to be signed from, or served to peers from, a record that is not final.
 - A damaged or empty file is refused at start. Never delete the store, or restore an older copy of it, to get past
   an error: a relayer that forgot what it signed can sign a second fact for one key and lose its bond.
 - One process at a time (`ErrLocked`). A store recorded for another chain, vault, Registry or node wallet is
@@ -187,7 +192,15 @@ connection of the call in progress.
   the default `0.1` is accepted.
 - **Getters.** A getter that throws answers with a text value starting `Credits Node error:`; this is
   `ErrGetterFailed`, never data. `ReadSigned` is paid and is only for the getters that read the block time.
-- **Answers** are bounded (32 MiB, 2^18 elements or bytes per list or string, 64 levels of nesting) and checked;
+- **History.** `ContractTxs` gives each row's kind (call, deploy, transfer, state), target, amount, user fields and
+  outcome. A call succeeded only if `Succeeded()`: `State` success with `StateTx`, the transaction in whose block the
+  contract's state changed (count the depth from it, not from the call). The state row of the chain wins over what the
+  node holds in memory (it turns "pending" into "failed" after about 100 blocks); `ContractTxs` applies it when both
+  rows are in one page, so a reader of several pages matches `StartTx` itself. A row that its sender made unreadable
+  or over 128 KiB is `Malformed`: of no known kind, without method or arguments, and it does not fail the page. A
+  state row that the contract did not write is of no known kind either. `SendResult.StateID` is the state transaction
+  of a call that was sent.
+- **Answers** are bounded (32 MiB, 2^18 elements or bytes per list or string, 128 levels of nesting) and checked;
   `Blocks` returns the blocks from `from` downwards, `ContractTxs` the newest transactions first, at most 100 each.
 ## Polygon sources
 

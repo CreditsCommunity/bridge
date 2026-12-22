@@ -139,6 +139,15 @@ func TestCanonicalText(t *testing.T) {
 	}
 }
 
+// The payload is the source contract's own, and its hash is recorded there: Attest can count done above
+// expected, and Rewards clamps it.
+func TestParticipationDoneAboveExpected(t *testing.T) {
+	f, err := NewParticipation(1, TargetAttest, []PartEntry{{NodeWallet: w(1), Done: 8, Expected: 7}})
+	if err != nil || f.Payload != b58(w(1))+":8:7" {
+		t.Fatal(f.Payload, err)
+	}
+}
+
 func TestBuilderRejectsBadValues(t *testing.T) {
 	big := uint64(math.MaxInt64) + 1
 	bad := map[string]func() (Fact, error){
@@ -151,8 +160,8 @@ func TestBuilderRejectsBadValues(t *testing.T) {
 		"credit kind":          func() (Fact, error) { return NewExchangeCredit(1, 3, w(1), 1, 1) },
 		"participation source": func() (Fact, error) { return NewParticipation(1, TargetToken, []PartEntry{{NodeWallet: w(1)}}) },
 		"participation empty":  func() (Fact, error) { return NewParticipation(1, TargetAttest, nil) },
-		"done above expected": func() (Fact, error) {
-			return NewParticipation(1, TargetAttest, []PartEntry{{NodeWallet: w(1), Done: 2, Expected: 1}})
+		"done above 10^12": func() (Fact, error) {
+			return NewParticipation(1, TargetAttest, []PartEntry{{NodeWallet: w(1), Done: 1_000_000_000_001, Expected: 1}})
 		},
 		"participation repeat": func() (Fact, error) {
 			return NewParticipation(1, TargetAttest, []PartEntry{{NodeWallet: w(1)}, {NodeWallet: w(1)}})

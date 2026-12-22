@@ -32,6 +32,11 @@ const (
 	maxConfidants = 64  // RealTrusted is a 64-bit mask
 	keySize       = 32
 	hashSize      = 32
+
+	// What one row of a contract's history may hold. A transaction of the network is
+	// at most 100 KiB, so no accepted one is over these.
+	maxRowBytes  = 1 << 17 // of the method and the arguments, and of the user fields
+	maxRowValues = 1 << 14 // variants of the arguments, nested ones included
 )
 
 // SyncInfo is the node's position.
@@ -78,15 +83,59 @@ type TxID struct {
 	Index int32
 }
 
+// TxKind is what a transaction of a contract's history is.
+type TxKind int
+
+// The kinds. KindUnknown is also every row that is Malformed.
+const (
+	KindUnknown  TxKind = iota
+	KindCall            // a method call, a token transfer included
+	KindDeploy          // a deployment
+	KindTransfer        // a CS transfer, a payment to a payable contract included
+	KindState           // a new state the network wrote for the contract after a call
+)
+
+// TxState is the outcome of a call or of a payment to a payable contract.
+type TxState int
+
+// The states. The node keeps them in memory and turns a pending one into a failed
+// one after about 100 blocks; the state row of the chain, where there is one, wins.
+const (
+	StatePending TxState = iota
+	StateSuccess
+	StateFailed
+)
+
 // ContractTx is a transaction of a contract. Method and Params are empty for one
-// that is not a call. FeeCS is the fee counted for this transaction alone.
+// that is not a call. Amount is exact and UserFields are what the node gives (the
+// data a payable receives). State and StateTx (zero when unknown) are those of a
+// call or payment: the contract's state changes in the block of StateTx, not in
+// that of the call. Success and StartTx are those of a state row. FeeCS is the fee
+// counted for this transaction alone.
+//
+// A Malformed row is one whose content, which its sender chose, cannot be read
+// or is out of bounds: it has no Method, Params or UserFields and is of
+// KindUnknown, so that no reader takes it for a call.
 type ContractTx struct {
-	ID     TxID
-	Source [32]byte
-	Method string
-	Params []*general.Variant
-	TimeMs int64
-	FeeCS  units.CS
+	ID             TxID
+	Kind           TxKind
+	Source, Target [32]byte
+	Method         string
+	Params         []*general.Variant
+	Malformed      bool
+	Amount         general.Amount
+	UserFields     []byte
+	State          TxState
+	StateTx        TxID
+	Success        bool
+	StartTx        TxID
+	TimeMs         int64
+	FeeCS          units.CS
+}
+
+// Succeeded is a call known to have succeeded, with the block it took effect in.
+func (t ContractTx) Succeeded() bool {
+	return t.Kind == KindCall && !t.Malformed && t.State == StateSuccess && t.StateTx != TxID{}
 }
 
 // Sync reads the node's synchronisation state.
@@ -252,43 +301,190 @@ func (n *Node) ContractTxs(ctx context.Context, contract [32]byte, offset, limit
 	if int64(len(r.Transactions)) > limit {
 		return nil, badResponse("%d transactions, %d asked", len(r.Transactions), limit)
 	}
-	out := make([]ContractTx, 0, len(r.Transactions))
-	for _, s := range r.Transactions {
+	return contractTxs(contract, r.Transactions)
+}
+
+// contractTxs reads a page of the history of contract. A call whose state row is in
+// the page takes its outcome from that row, which is on the chain.
+func contractTxs(contract [32]byte, rows []*api.SealedTransaction) ([]ContractTx, error) {
+	out := make([]ContractTx, 0, len(rows))
+	states := map[TxID]ContractTx{} // by the call each one is the state of
+	for _, s := range rows {
 		t, err := toContractTx(s)
 		if err != nil {
 			return nil, err
 		}
+		if t.Kind == KindState {
+			// only the network writes a state, with the contract as source and target
+			if t.Source != contract || t.Target != contract {
+				t.Kind, t.Success, t.StartTx = KindUnknown, false, TxID{}
+			} else {
+				states[t.StartTx] = t
+			}
+		}
 		out = append(out, t)
+	}
+	for i, t := range out {
+		if st, ok := states[t.ID]; ok && t.Kind != KindState {
+			out[i].State, out[i].StateTx = StateFailed, st.ID
+			if st.Success {
+				out[i].State = StateSuccess
+			}
+		}
 	}
 	return out, nil
 }
 
+// toContractTx reads one row. An error is for what only a broken node answers;
+// what the sender of the transaction chose makes the row Malformed, never the page
+// an error.
 func toContractTx(s *api.SealedTransaction) (t ContractTx, err error) {
-	if s == nil || s.ID == nil || s.Trxn == nil || s.Trxn.Fee == nil {
+	if s == nil || s.ID == nil || s.Trxn == nil || s.Trxn.Fee == nil || s.Trxn.Amount == nil {
 		return t, badResponse("incomplete transaction")
 	}
+	x := s.Trxn
 	if t.ID, err = toTxID(s.ID); err != nil {
 		return t, err
 	}
-	if t.Source, err = toKey(s.Trxn.Source); err != nil {
+	if t.Source, err = toKey(x.Source); err != nil {
 		return t, err
 	}
-	fee := decodeFee(uint16(s.Trxn.Fee.Commission))
+	if t.Target, err = toKey(x.Target); err != nil {
+		return t, err
+	}
+	fee := decodeFee(uint16(x.Fee.Commission))
 	// below 1e12 CS the units fit in 64 bits
 	if !(fee >= 0 && fee < 1e12) {
 		return t, badResponse("fee %g CS", fee)
 	}
 	t.FeeCS = units.CS(math.Floor(fee * 1e6))
-	t.TimeMs = int64(s.Trxn.TimeCreation)
-	if sc := s.Trxn.SmartContract; sc != nil {
-		for _, p := range sc.Params {
-			if err := checkVariant(p); err != nil {
-				return t, badResponse("parameter: %v", err)
-			}
+	t.TimeMs = int64(x.TimeCreation)
+	if _, err := toCS(x.Amount); err != nil {
+		t.Malformed = true
+	} else {
+		t.Amount = *x.Amount
+	}
+	if len(x.UserFields) > maxRowBytes {
+		t.Malformed = true
+	} else {
+		t.UserFields = x.UserFields
+	}
+	if t.State, t.StateTx, err = nodeState(x.SmartInfo); err != nil {
+		return t, err
+	}
+
+	switch x.Type {
+	case api.TransactionType_TT_ContractCall, api.TransactionType_TT_TokenTransfer:
+		t.Kind = KindCall
+		if sc := x.SmartContract; sc == nil || sc.Method == "" || checkRow(sc.Method, sc.Params) != nil {
+			t.Malformed = true
+		} else {
+			t.Method, t.Params = sc.Method, sc.Params
 		}
-		t.Method, t.Params = sc.Method, sc.Params
+	case api.TransactionType_TT_ContractDeploy, api.TransactionType_TT_TokenDeploy:
+		t.Kind = KindDeploy
+	case api.TransactionType_TT_Transfer, api.TransactionType_TT_ContractReplenish,
+		api.TransactionType_TT_ContractEmitted, api.TransactionType_TT_Delegation,
+		api.TransactionType_TT_RevokeDelegation, api.TransactionType_TT_Release:
+		t.Kind = KindTransfer
+	case api.TransactionType_TT_ContractState:
+		t.Kind = KindState
+		var st *api.SmartStateTransInfo
+		if x.SmartInfo != nil {
+			st = x.SmartInfo.VSmartState
+		}
+		if st == nil || st.StartTransaction == nil {
+			t.Malformed = true
+		} else if start, err := toTxID(st.StartTransaction); err != nil {
+			t.Malformed = true
+		} else {
+			t.Success, t.StartTx = st.Success, start
+		}
+	}
+	if t.Malformed {
+		t.Kind, t.Method, t.Params, t.UserFields, t.Success, t.StartTx = KindUnknown, "", nil, nil, false, TxID{}
 	}
 	return t, nil
+}
+
+// nodeState is the outcome the node holds in memory for a call, a deployment or a
+// payment to a payable contract.
+func nodeState(info *api.SmartTransInfo) (TxState, TxID, error) {
+	var (
+		state api.SmartOperationState
+		id    *api.TransactionId
+	)
+	switch {
+	case info == nil:
+	case info.VSmartExecution != nil:
+		state, id = info.VSmartExecution.State, info.VSmartExecution.StateTransaction
+	case info.VTokenTransfer != nil:
+		state, id = info.VTokenTransfer.State, info.VTokenTransfer.StateTransaction
+	case info.VSmartDeploy != nil:
+		state, id = info.VSmartDeploy.State, info.VSmartDeploy.StateTransaction
+	case info.VTokenDeploy != nil:
+		state, id = info.VTokenDeploy.State, info.VTokenDeploy.StateTransaction
+	}
+	var stateTx TxID
+	if id != nil {
+		var err error
+		if stateTx, err = toTxID(id); err != nil {
+			return StatePending, TxID{}, err
+		}
+	}
+	switch state {
+	case api.SmartOperationState_SOS_Success:
+		return StateSuccess, stateTx, nil
+	case api.SmartOperationState_SOS_Failed:
+		return StateFailed, stateTx, nil
+	}
+	return StatePending, stateTx, nil
+}
+
+// checkRow wants well formed arguments within the bounds of one row.
+func checkRow(method string, params []*general.Variant) error {
+	bytes, values := len(method), 0
+	var measure func(v *general.Variant) bool
+	measure = func(v *general.Variant) bool {
+		values++
+		for _, s := range []*string{v.VNull, v.VString, v.VBigDecimal} {
+			if s != nil {
+				bytes += len(*s)
+			}
+		}
+		bytes += len(v.VByteArray)
+		if o := v.VObject; o != nil {
+			bytes += len(o.NameClass) + len(o.Instance)
+		}
+		if values > maxRowValues || bytes > maxRowBytes {
+			return false
+		}
+		for _, list := range [][]*general.Variant{v.VArray, v.VList, v.VSet} {
+			for _, e := range list {
+				if !measure(e) {
+					return false
+				}
+			}
+		}
+		for key, value := range v.VMap {
+			if !measure(key) || !measure(value) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, p := range params {
+		if err := checkVariant(p); err != nil {
+			return err
+		}
+		if !measure(p) {
+			return errors.New("arguments too large")
+		}
+	}
+	if bytes > maxRowBytes {
+		return errors.New("method too long")
+	}
+	return nil
 }
 
 func toBlock(p *api.Pool) (b Block, err error) {

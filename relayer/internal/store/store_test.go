@@ -212,6 +212,7 @@ func TestCorruptRecordIsAnError(t *testing.T) {
 	ok(t, s.RecordWithdrawal(w))
 	ok(t, s.RecordCert(cert.Burn, "1", h(3), sg(1), 5))
 	ok(t, s.RecordVaultSig("signerset", 1, h(3), sg(1)))
+	ok(t, s.RecordPauseSig(common.Address{1}, 1, 10, h(3), sg(1), 1))
 	ok(t, s.SetRelayState(cert.Burn, "1", cert.TargetCustody, rec))
 	_, err := s.Intent("a", h(3), 1)
 	ok(t, err)
@@ -246,6 +247,8 @@ func TestCorruptRecordIsAnError(t *testing.T) {
 	_, _, _, errs["cert read"] = s.CertSig(cert.Burn, "1")
 	_, errs["certs since"] = s.CertsSince(0)
 	errs["vault"] = s.RecordVaultSig("signerset", 1, h(4), sg(1))
+	errs["pause write"] = s.RecordPauseSig(common.Address{1}, 1, 20, h(4), sg(1), 11)
+	_, _, _, _, errs["pause read"] = s.PauseSig(common.Address{1}, 1)
 	errs["relay write"] = s.SetRelayState(cert.Burn, "1", cert.TargetCustody, RelayRec{State: RelayPending})
 	_, _, errs["relay read"] = s.RelayState(cert.Burn, "1", cert.TargetCustody)
 	_, errs["intent"] = s.Intent("a", h(3), 1)
@@ -515,28 +518,90 @@ func TestTimedReadsCountedPerDay(t *testing.T) {
 	fails(t, err)
 }
 
+// G1 I-3: a Pause that was not used must not take the emergency stop away.
+func TestPauseRecordReplacedAfterDeadline(t *testing.T) {
+	p := newPath(t)
+	s := open(t, p, ident())
+	signer := common.Address{1}
+	ok(t, s.RecordPauseSig(signer, 5, 1000, h(3), sg(1), 100))
+	ok(t, s.RecordPauseSig(signer, 5, 1000, h(3), sg(2), 100))
+	// the vault still takes the recorded one at its deadline
+	for _, now := range []uint64{101, 999, 1000} {
+		want(t, s.RecordPauseSig(signer, 5, 2000, h(4), sg(1), now), ErrConflict)
+	}
+	ok(t, s.RecordPauseSig(signer, 5, 2000, h(4), sg(3), 1001))
+	s = reopen(t, s, p)
+	hash, deadline, sig, found, err := s.PauseSig(signer, 5)
+	ok(t, err)
+	if !found || hash != h(4) || deadline != 2000 || sig != sg(3) {
+		t.Fatal(hash, deadline, found)
+	}
+	// the new record stands until its own deadline
+	want(t, s.RecordPauseSig(signer, 5, 3000, h(5), sg(1), 2000), ErrConflict)
+	ok(t, s.RecordPauseSig(signer, 6, 3000, h(6), sg(1), 1500))
+	want(t, s.RecordPauseSig(signer, 5, 5000, h(7), sg(1), 4000), ErrConflict)
+	want(t, s.RecordPauseSig(signer, 4, 5000, h(7), sg(1), 4000), ErrConflict)
+	// the vault counts nonces per signer key: a new key starts again at 1
+	ok(t, s.RecordPauseSig(common.Address{2}, 1, 5000, h(8), sg(1), 4000))
+	_, _, _, found, err = s.PauseSig(signer, 7)
+	ok(t, err)
+	if found {
+		t.Fatal("found")
+	}
+	// no way around the deadline rule
+	fails(t, s.RecordVaultSig("pause", 9, h(3), sg(1)))
+	_, _, _, err = s.VaultSig("pause", 6)
+	fails(t, err)
+}
+
+// G1 I-4: a record archived before it was deep can be corrected.
+func TestArchiveFinality(t *testing.T) {
+	p := newPath(t)
+	s := open(t, p, ident())
+	check := func(rec string, seq int64, final bool) {
+		t.Helper()
+		r, gotSeq, gotFinal, found, err := s.Record("burns", 40)
+		ok(t, err)
+		if !found || string(r) != rec || gotSeq != seq || gotFinal != final {
+			t.Fatal(string(r), gotSeq, gotFinal, found)
+		}
+	}
+	ok(t, s.PutRecord("burns", 40, []byte("replaced"), 100, false))
+	ok(t, s.PutRecord("burns", 40, []byte("right"), 101, false))
+	check("right", 101, false)
+	ok(t, s.PutRecord("burns", 40, []byte("right"), 102, false))
+	check("right", 102, false)
+	ok(t, s.PutRecord("burns", 40, []byte("right"), 102, true))
+	check("right", 102, true)
+	s = reopen(t, s, p)
+	want(t, s.PutRecord("burns", 40, []byte("other"), 102, true), ErrConflict)
+	want(t, s.PutRecord("burns", 40, []byte("other"), 200, false), ErrConflict)
+	ok(t, s.PutRecord("burns", 40, []byte("right"), 300, false))
+	check("right", 102, true)
+}
+
 func TestArchiveRecordConflict(t *testing.T) {
 	s := open(t, newPath(t), ident())
-	ok(t, s.PutRecord("burns", 1, []byte("a"), 10))
-	ok(t, s.PutRecord("burns", 1, []byte("a"), 11))
-	want(t, s.PutRecord("burns", 1, []byte("b"), 10), ErrConflict)
-	ok(t, s.PutRecord("credits", 1, []byte("b"), 10))
-	rec, seq, found, err := s.Record("burns", 1)
+	ok(t, s.PutRecord("burns", 1, []byte("a"), 10, true))
+	ok(t, s.PutRecord("burns", 1, []byte("a"), 11, true))
+	want(t, s.PutRecord("burns", 1, []byte("b"), 10, true), ErrConflict)
+	ok(t, s.PutRecord("credits", 1, []byte("b"), 10, true))
+	rec, seq, _, found, err := s.Record("burns", 1)
 	ok(t, err)
 	if !found || string(rec) != "a" || seq != 10 {
 		t.Fatalf("record = %q %d %v", rec, seq, found)
 	}
-	_, _, found, err = s.Record("burns", 2)
+	_, _, _, found, err = s.Record("burns", 2)
 	ok(t, err)
 	if found {
 		t.Fatal("found")
 	}
 	for i, src := range []string{"burns", "credits", "debits", "mints", "orders", "falseclaims", "attestations", "digests", "sets"} {
-		ok(t, s.PutRecord(src, uint64(100+i), []byte(src), 1))
+		ok(t, s.PutRecord(src, uint64(100+i), []byte(src), 1, true))
 	}
-	fails(t, s.PutRecord("other", 1, []byte("a"), 1))
-	fails(t, s.PutRecord("burns", 9, nil, 1))
-	_, _, _, err = s.Record("other", 1)
+	fails(t, s.PutRecord("other", 1, []byte("a"), 1, true))
+	fails(t, s.PutRecord("burns", 9, nil, 1, true))
+	_, _, _, _, err = s.Record("other", 1)
 	fails(t, err)
 
 	ok(t, s.PutRoot("withdrawals", 0, h(3)))
@@ -650,7 +715,7 @@ func TestDurableAcrossReopen(t *testing.T) {
 	ok(t, s.RecordVaultSig("signerset", 1, h(3), sg(1)))
 	_, err = s.Intent("a", h(3), 1)
 	ok(t, err)
-	ok(t, s.PutRecord("burns", 1, []byte("a"), 1))
+	ok(t, s.PutRecord("burns", 1, []byte("a"), 1, true))
 	ok(t, s.SetFlag("paused", true))
 	ok(t, s.PutReport("p/1", []byte("r")))
 
@@ -668,7 +733,7 @@ func TestDurableAcrossReopen(t *testing.T) {
 	want(t, s.RecordVaultSig("signerset", 1, h(4), sg(1)), ErrConflict)
 	_, err = s.Intent("a", h(4), 1)
 	want(t, err, ErrConflict)
-	want(t, s.PutRecord("burns", 1, []byte("b"), 1), ErrConflict)
+	want(t, s.PutRecord("burns", 1, []byte("b"), 1, true), ErrConflict)
 	flag, err := s.Flag("paused")
 	ok(t, err)
 	if !flag {

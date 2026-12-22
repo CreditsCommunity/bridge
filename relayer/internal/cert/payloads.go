@@ -233,7 +233,7 @@ func participationSource(s Target) bool {
 
 // NewParticipation is the participation of an epoch as source counted it. The entries keep the order given,
 // which must be the source's (getParticipation: the members of its copy first): its record and the channel
-// accumulator cover that payload.
+// accumulator cover that payload. done may be above expected, as Attest can count it: Rewards clamps it.
 func NewParticipation(epoch uint64, source Target, entries []PartEntry) (Fact, error) {
 	if !participationSource(source) || len(entries) == 0 || len(entries) > maxMembers {
 		return Fact{}, bad("Participation: source %v with %d entries", source, len(entries))
@@ -241,7 +241,7 @@ func NewParticipation(epoch uint64, source Target, entries []PartEntry) (Fact, e
 	seen := map[[32]byte]bool{}
 	rows := make([]string, len(entries))
 	for i, e := range entries {
-		if seen[e.NodeWallet] || e.Done > e.Expected || e.Expected > maxCount {
+		if seen[e.NodeWallet] || e.Done > maxCount || e.Expected > maxCount {
 			return Fact{}, bad("Participation: entry %d repeated or out of range", i)
 		}
 		seen[e.NodeWallet] = true

@@ -113,7 +113,8 @@ func TestReplayHarnessNodeHistory(t *testing.T) {
 	if r := call("register"); r.Code != 0 {
 		t.Fatalf("register: %+v", r)
 	}
-	approved := call("approve", spender, credits.VDecimal("5"))
+	// 0: an allowance above 0 needs a balance, which only a certificate gives
+	approved := call("approve", spender, credits.VDecimal("0"))
 	if approved.Code != 0 {
 		t.Fatalf("approve: %+v", approved)
 	}

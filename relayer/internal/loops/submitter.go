@@ -48,17 +48,20 @@ const (
 )
 
 // SubmitterStep keeps the pause path ready and submits, after a random 0-120 s, each vault update whose signatures
-// reached what the vault asks and that the vault has not applied.
+// reached what the vault asks and that the vault has not applied. What it does for a pause needs no Refresh: run it
+// after a failed one too.
 func SubmitterStep(ctx context.Context, e *Env) error {
-	if e.Submitter == nil || e.Vault == nil || e.Finalized == nil {
+	if e.Submitter == nil {
 		return nil
 	}
-	e.keepPauseReady(ctx)
+	balance, balanceErr := e.pausePrepare(ctx)
+	if e.Vault == nil || e.Finalized == nil {
+		return balanceErr
+	}
+	e.pokeMatured(ctx)
 	var errs []error
-	balance, err := e.Submitter.Balance(ctx)
-	if err != nil {
-		errs = append(errs, e.evmError(err))
-		balance = nil
+	if balanceErr != nil {
+		errs = append(errs, balanceErr)
 	} else if min, ok := polWei(e.Cfg.Polygon.MinSubmitterPOL); ok && balance.Cmp(min) < 0 {
 		e.alarm(AlarmPolLow, "address", e.Submitter.Address(), "wei", balance)
 	}
@@ -80,15 +83,30 @@ func polWei(s string) (*big.Int, bool) {
 	return new(big.Int).Quo(r.Num(), r.Denom()), true
 }
 
-// keepPauseReady refreshes what the submitter knows of the vault's pending changes and has a matured one applied,
-// so that a pause stays cheap.
-func (e *Env) keepPauseReady(ctx context.Context) {
+// pausePrepare looks after what a pause needs, with the submitter and the clock alone: it refreshes what is known of the
+// vault's pending changes, alarms an old reading of it, and, while a pause would take the full limit, a balance that
+// cannot pay one. Nothing here holds a pause back. balance is nil when it could not be read.
+func (e *Env) pausePrepare(ctx context.Context) (balance *big.Int, err error) {
+	full := false
 	if p, ok := e.Submitter.(evm.PauseSubmitter); ok {
-		if _, err := p.RefreshPauseState(ctx); err != nil {
-			e.log().Warn("submitter: pause state", "error", err)
+		var stateErr error
+		if full, stateErr = p.RefreshPauseState(ctx); stateErr != nil {
+			e.log().Warn("submitter: pause state", "error", stateErr)
 		}
 	}
 	e.pauseStateAge()
+	if balance, err = e.Submitter.Balance(ctx); err != nil {
+		return nil, e.evmError(err)
+	}
+	if need := evm.MaxCost("pause"); full && balance.Cmp(need) < 0 {
+		e.alarm(AlarmPauseFunds, "critical", true, "address", e.Submitter.Address(), "wei", balance,
+			"add", new(big.Int).Sub(need, balance))
+	}
+	return balance, nil
+}
+
+// pokeMatured has a matured pending change applied, so that a pause stays cheap.
+func (e *Env) pokeMatured(ctx context.Context) {
 	if p, ok := e.Submitter.(evm.Poker); ok {
 		if _, err := p.PokeMatured(ctx); err != nil {
 			e.log().Warn("submitter: pokePending", "error", err)

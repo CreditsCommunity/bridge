@@ -144,6 +144,12 @@ func TestUnusableCapDoesNotBlockTheCutAfterIt(t *testing.T) {
 	if got := c.vaultValues(t).Cap; got != 2_500*usdc || c.vaultNonce(t, evm.KindCap) != 1 {
 		t.Fatal("the cut is not applied", got, c.W.LastRefusal())
 	}
+	// the applied cut is not taken for the refused raise before it
+	c.cap(t, 2_000, 400)
+	c.applyActions(t)
+	if got := c.vaultValues(t).Cap; got != 2_000*usdc || c.vaultNonce(t, evm.KindCap) != 2 {
+		t.Fatal("the next cut is not applied", got, c.W.LastRefusal())
+	}
 }
 
 func TestUnusableActionRaisesAlarm(t *testing.T) {
@@ -639,4 +645,68 @@ func TestAnOldPauseStateIsAlarmed(t *testing.T) {
 	check(true, false)
 	c.jump(t, 4*day)
 	check(true, true)
+}
+
+// downToken is a Token no one answers for: Refresh fails.
+type downToken struct{ contracts.Token }
+
+func (downToken) CopySet(context.Context, int64) (contracts.CopySet, error) {
+	return contracts.CopySet{}, errors.New("down")
+}
+
+func TestThePauseStateAgesWhileRefreshFails(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	at := uint64(c.W.NowMs() / 1000)
+	e.L.Submitter = reading{e.L.Submitter, &at}
+	e.L.Ten.Token = downToken{e.L.Ten.Token}
+	var out bytes.Buffer
+	step := func() {
+		t.Helper()
+		out.Reset()
+		if err := e.L.Refresh(ctx); err == nil || e.L.Finalized != nil {
+			t.Fatal("Refresh did not fail", err)
+		}
+		e.L.Log = slog.New(slog.NewTextHandler(&out, nil))
+		must(t, loops.SubmitterStep(ctx, e.L))
+	}
+	c.jump(t, 24*time.Hour)
+	step()
+	if !e.alarm(loops.AlarmPauseStateOld) || strings.Contains(out.String(), "critical=true") {
+		t.Fatal("want the plain alarm", out.String())
+	}
+	c.jump(t, 4*day)
+	step()
+	if !e.alarm(loops.AlarmPauseStateOld) || !strings.Contains(out.String(), "critical=true") {
+		t.Fatal("want the critical alarm", out.String())
+	}
+}
+
+// A submitter that could not pay the full pause it would have to sign is critical at once, no pause wanted.
+func TestLowFundsForTheFullPauseAreCriticalBeforeAnyPause(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	c.W.SetPOL(c.W.Identities[0].Submitter.Address(), new(big.Int).Mul(big.NewInt(2), big.NewInt(1e18)))
+	drop, offered := 0, []evm.SignedUpdate{}
+	step := func(full bool) string {
+		t.Helper()
+		var out bytes.Buffer
+		e.L.Submitter = pauser{Submitter: c.W.Submitter(0), drop: &drop, offered: &offered, full: full}
+		e.refresh(t)
+		e.L.Log = slog.New(slog.NewTextHandler(&out, nil))
+		must(t, loops.SubmitterStep(ctx, e.L))
+		return out.String()
+	}
+	log := step(true)
+	// 8 POL is the full pause's cost: 6 are missing
+	if !e.alarm(loops.AlarmPauseFunds) || !strings.Contains(log, "critical=true") ||
+		!strings.Contains(log, "add=6000000000000000000") || len(offered) != 0 {
+		t.Fatal(e.L.Alarms, log)
+	}
+	step(false)
+	if e.alarm(loops.AlarmPauseFunds) {
+		t.Fatal("alarmed with the small limit")
+	}
 }

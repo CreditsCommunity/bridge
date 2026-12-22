@@ -2,6 +2,7 @@ package loops
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -19,6 +20,21 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
+
+const (
+	// digestRetryMs is the block time after a send of unknown outcome or a refused one before the next.
+	digestRetryMs = 600_000
+	// digestSends bounds the sends of one period.
+	digestSends = 3
+)
+
+// digestSent is the sends of a period's digest that may have reached the node, kept until one is confirmed.
+type digestSent struct {
+	Sends int
+	AtMs  int64 // of the last one
+}
+
+func digestSentReport(p uint64) string { return "digest-sends/" + strconv.FormatUint(p, 10) }
 
 // digestContract is one contract of the digest, in the order of the digest (Decision 12): the number of words of its
 // snapshot and the names, for the published file, of those before the channel words.
@@ -77,8 +93,9 @@ func bit(b bool) uint64 {
 	return 0
 }
 
-// DigestStep publishes and submits to Tally, once, the digest of the previous hour of block time. The digest is the
-// published one once there is one, so that the period never gets two. A contract that cannot be read holds it back
+// DigestStep publishes the digest of the previous hour of block time and submits it to Tally until a send succeeds,
+// while the period is that hour and at most digestSends times: a repeat of the same hash records nothing. The digest
+// is the published one once there is one, so that the period never gets two. A contract that cannot be read holds it back
 // to a later cycle: zeros in its place would differ from the others' digests. So does an invariant the watchdog has
 // not found either way: a submitted digest is final.
 func DigestStep(ctx context.Context, e *Env) error {
@@ -93,6 +110,12 @@ func DigestStep(ctx context.Context, e *Env) error {
 	}
 	if done >= p {
 		return nil
+	}
+	// the hour of the period before ended with its digest still open
+	if p > 0 && done < p-1 {
+		if err := e.giveUpDigest(p - 1); err != nil {
+			return err
+		}
 	}
 	file, ok, err := e.Pub.GetDigest(p)
 	if err != nil {
@@ -112,8 +135,8 @@ func DigestStep(ctx context.Context, e *Env) error {
 	}
 	var failed error
 	if _, member := e.Self.MemberIndex[cert.TargetTally]; member && e.Ten.Tally != nil {
-		sent, err := e.submitDigest(ctx, p, file)
-		if !sent {
+		over, err := e.submitDigest(ctx, p, file)
+		if !over {
 			return err
 		}
 		failed = err
@@ -124,13 +147,13 @@ func DigestStep(ctx context.Context, e *Env) error {
 	return failed
 }
 
-// submitDigest calls Tally; sent is false while nothing is certainly on its way, so that a later cycle tries again.
-func (e *Env) submitDigest(ctx context.Context, p uint64, file publish.DigestFile) (sent bool, err error) {
+// submitDigest sends the digest of p when one is due; over means that nothing more is to do for the period.
+func (e *Env) submitDigest(ctx context.Context, p uint64, file publish.DigestFile) (over bool, err error) {
 	raw, err := hexutil.Decode(file.Digest)
 	if err != nil || len(raw) != 32 {
 		return false, fmt.Errorf("loops: own digest %d: %w", p, store.ErrCorrupt)
 	}
-	key, hash := "digest/"+strconv.FormatUint(p, 10), [32]byte(raw)
+	key, hash := digestKey(p), [32]byte(raw)
 	if _, err := e.Store.Intent(key, hash, e.View.NowMs); err != nil {
 		return false, fmt.Errorf("loops: %w", err)
 	}
@@ -138,23 +161,112 @@ func (e *Env) submitDigest(ctx context.Context, p uint64, file publish.DigestFil
 	if err != nil {
 		return false, fmt.Errorf("loops: %w", err)
 	}
-	if state != store.IntentPending {
+	if state == store.IntentDone {
 		return true, nil
 	}
-	// recorded as sent before it is: a crash in between must not pay twice
+	var sent digestSent
+	data, ok, err := e.Store.Report(digestSentReport(p))
+	if err == nil && ok {
+		if err = json.Unmarshal(data, &sent); err != nil {
+			err = errors.Join(store.ErrCorrupt, err)
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("loops: sends of digest %d: %w", p, err)
+	}
+	if state == store.IntentSent {
+		if e.View.NowMs < sent.AtMs+digestRetryMs {
+			return false, nil
+		}
+		if e.digestCounted(ctx, p, hash) {
+			return true, e.digestDone(p)
+		}
+	}
+	if sent.Sends >= digestSends {
+		return true, e.giveUpDigest(p)
+	}
+	// counted and marked as sent before it is, so that a restart does not send more
+	sent = digestSent{sent.Sends + 1, e.View.NowMs}
+	if err := e.putDigestSent(p, sent); err != nil {
+		return false, err
+	}
 	if err := e.Store.SetIntentState(key, store.IntentSent); err != nil {
 		return false, fmt.Errorf("loops: %w", err)
 	}
 	err = e.Ten.Tally.SubmitDigest(ctx, p, hash, e.Version)
 	if err == nil {
-		return true, nil
+		return true, e.digestDone(p)
 	}
 	err = fmt.Errorf("loops: digest %d: %w", p, err)
 	// a refusal has no reason on a real node, and a fee may have been paid for it as for an unknown outcome
 	if errors.Is(err, contracts.ErrRefused) || outcomeUnknown(err) {
-		return true, err
+		if sent.Sends < digestSends {
+			return false, err
+		}
+		return true, errors.Join(err, e.giveUpDigest(p))
 	}
-	return false, errors.Join(err, e.Store.SetIntentState(key, store.IntentPending))
+	// nothing was sent: it does not count, and the next cycle tries again
+	sent.Sends--
+	return false, errors.Join(err, e.putDigestSent(p, sent), e.Store.SetIntentState(key, store.IntentPending))
+}
+
+func digestKey(p uint64) string { return "digest/" + strconv.FormatUint(p, 10) }
+
+// digestCounted reports that Tally shows our submission of hash counted. It does not tell a relayer its slot, so this
+// is known only when every member of the copy is counted for the hash.
+func (e *Env) digestCounted(ctx context.Context, p uint64, hash [32]byte) bool {
+	state, err := e.Ten.Tally.Digests(ctx)
+	if err != nil {
+		e.log().Warn("digest: Tally not read, sending again", "period", p, "error", err)
+		return false
+	}
+	members := len(e.View.Copies[cert.TargetTally].Members)
+	for _, kept := range state.Periods {
+		for _, h := range kept.Hashes {
+			if kept.Period == p && h.Hash == hash && h.Count >= members {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Env) putDigestSent(p uint64, sent digestSent) error {
+	data, err := json.Marshal(sent)
+	if err == nil {
+		err = e.Store.PutReport(digestSentReport(p), data)
+	}
+	if err != nil {
+		return fmt.Errorf("loops: sends of digest %d: %w", p, err)
+	}
+	return nil
+}
+
+// digestDone records a confirmed submission.
+func (e *Env) digestDone(p uint64) error {
+	if err := e.Store.SetIntentState(digestKey(p), store.IntentDone); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if err := e.Store.DeleteReport(digestSentReport(p)); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return nil
+}
+
+// giveUpDigest ends an open submission of p, if there is one, with a warning: at worst a digest missing from this
+// relayer's participation. The cursor passes it, so that it is said once.
+func (e *Env) giveUpDigest(p uint64) error {
+	state, ok, err := e.Store.IntentState(digestKey(p))
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if ok && state == store.IntentSent {
+		e.log().Warn("digest given up without a confirmed submission", "period", p)
+	}
+	if err := e.Store.SetCursor(store.CurDigestPeriod, p); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return nil
 }
 
 // buildDigest reads the vault at the start of p and every contract's snapshot.

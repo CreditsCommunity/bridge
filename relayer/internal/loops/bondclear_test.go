@@ -1081,3 +1081,103 @@ func TestBondClearWaitsForTokensSet(t *testing.T) {
 		t.Fatal("granted", why)
 	}
 }
+
+// younger is a Registry whose set 0 did not hold the wallet yet.
+type younger struct {
+	contracts.Registry
+	wallet [32]byte
+}
+
+func (y younger) SignerSetRecord(ctx context.Context, nonce int64) (contracts.SetRecord, bool, error) {
+	r, ok, err := y.Registry.SignerSetRecord(ctx, nonce)
+	if r.Nonce == 0 {
+		r.Members = slices.DeleteFunc(slices.Clone(r.Members), func(m cert.Member) bool { return m.NodeWallet == y.wallet })
+	}
+	return r, ok, err
+}
+
+// Token is still at a set from before the wallet joined: its absence there says nothing.
+func TestBondClearWaitsForTokensSetBeforeTheJoin(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	must(t, c.W.Token(1).PauseCall(ctx, "x"))
+	must(t, c.W.Token(0).ApproveUnpause(ctx, 1, false))
+	c.exitTo(t, slices.DeleteFunc(slices.Clone(copyTargets), func(x cert.Target) bool { return x == cert.TargetToken }), 3)
+	e.L.Ten.Registry = younger{e.L.Ten.Registry, c.W.Identities[3].NodeWallet}
+	c.due(t)
+	if _, ok, why := c.clearOf(t, e, 3); ok || why == "" {
+		t.Fatal("granted", why)
+	}
+}
+
+// behind is a Bonds still at the set before the exit, one that did not hold the wallet.
+type behind struct{ contracts.Bonds }
+
+func (b behind) CopySet(ctx context.Context, nonce int64) (contracts.CopySet, error) {
+	s, err := b.Bonds.CopySet(ctx, nonce)
+	s.Nonce, s.Members = 0, nil
+	return s, err
+}
+
+func TestBondClearWaitsForBondsSet(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	c.exit(t, 3)
+	c.due(t)
+	e.L.Ten.Bonds = behind{e.L.Ten.Bonds}
+	if _, ok, why := c.clearOf(t, e, 3); ok || why == "" {
+		t.Fatal("granted", why)
+	}
+}
+
+// joiner is a Registry whose latest set holds one wallet more.
+type joiner struct {
+	contracts.Registry
+	wallet [32]byte
+}
+
+func (j joiner) SignerSetRecord(ctx context.Context, nonce int64) (contracts.SetRecord, bool, error) {
+	r, ok, err := j.Registry.SignerSetRecord(ctx, -1)
+	if err != nil || !ok || nonce >= 0 && uint64(nonce) <= r.Nonce {
+		return j.Registry.SignerSetRecord(ctx, nonce)
+	}
+	r.Nonce++
+	r.Members = append(slices.Clone(r.Members), cert.Member{Signer: common.Address{19: 9}, NodeWallet: j.wallet,
+		EvmWallet: common.Address{19: 9}})
+	return r, ok, nil
+}
+
+// A pause of a wallet of a set Token may hold, or of an unknown one while such a set cannot be read, is waited for.
+func TestPendingPauseOfAPossibleMemberHoldsThePosition(t *testing.T) {
+	t.Parallel()
+	for name, registry := range map[string]func(contracts.Registry) contracts.Registry{
+		"of a later set": func(r contracts.Registry) contracts.Registry { return joiner{r, [32]byte{31: 7}} },
+		"a set unread":   func(r contracts.Registry) contracts.Registry { return hashOnly{r} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newProver(t, 4)
+			e := c.Envs[0]
+			c.exit(t, 3)
+			c.due(t)
+			row := c.strangersRelay(t, 50, 5, false)[0]
+			row.Method, row.Source = "pause", [32]byte{31: 7}
+			e.L.Chain = merged{c.W.Chain(), c.W.Address(cert.TargetToken), []credits.ContractTx{row}}
+			e.L.Ten.Registry = registry(e.L.Ten.Registry)
+			c.W.AdvanceCreditsBlocks(20)
+			c.jump(t, 0)
+			c.granted(t, e, 3)
+			raw, _, err := e.Store.Report("token-pauses")
+			must(t, err)
+			var st struct {
+				Pos credits.Position `json:"pos"`
+			}
+			must(t, json.Unmarshal(raw, &st))
+			if st.Pos.Last.Seq > row.ID.Seq {
+				t.Fatal("read past it", st.Pos.Last, row.ID)
+			}
+		})
+	}
+}

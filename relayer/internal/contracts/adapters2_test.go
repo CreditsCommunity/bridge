@@ -314,12 +314,17 @@ func TestRelayerDecode(t *testing.T) {
 		return p.registry.Relayer(ctx, id.ID)
 	}
 	r, err := get(raw)
-	if err != nil || r.ID != id.ID || r.Status != RelayerActive || r.HasListed || r.Listed || r.ExitNonce != -1 ||
+	if err != nil || r.ID != id.ID || r.Status != RelayerActive || !r.HasListed || r.Listed || r.ExitNonce != -1 ||
 		r.SlashID != -1 || r.Keys != 1 || r.SignatureURL != "https://relayer.example/sig" || r.Version != "1.0.0" ||
 		r.NodeAPI != "https://relayer.example:9090" || r.AppliedAtMs != 1700000000000 || r.BindNonce != 1 {
 		t.Fatalf("%+v %v", r, err)
 	}
-	// the coming key listed, on getRelayer and on getRelayers, with and without
+	// the key listed (spec 9.11), on getRelayer and on getRelayers; an answer without it still decodes
+	without := strings.Replace(raw, `,"listed":0`, "", 1)
+	if r, err = get(without); err != nil || without == raw || r.HasListed || r.Listed {
+		t.Fatal(r.HasListed, r.Listed, err)
+	}
+	raw = without
 	for _, v := range []string{"0", "1"} {
 		with := strings.TrimSuffix(raw, "}") + `,"listed":` + v + "}"
 		r, err = get(with)

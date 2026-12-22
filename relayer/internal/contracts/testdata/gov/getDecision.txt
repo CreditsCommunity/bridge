@@ -1,0 +1,13 @@
+{"args":[{"v_long":999999}],"type":"string","ret":""}
+{"args":[{"v_long":0}],"type":"string","ret":"{\"proposalId\":0,\"kind\":1,\"seq\":1,\"key\":\"bridgeFee\",\"value\":\"0.1\",\"executedAt\":1701987202000,\"targets\":[\"Token\",\"Mint\"]}"}
+{"args":[{"v_long":1}],"type":"string","ret":"{\"proposalId\":1,\"kind\":1,\"seq\":2,\"key\":\"bridgeFee\",\"value\":\"0.2\",\"executedAt\":1703196802000,\"targets\":[\"Token\",\"Mint\"]}"}
+{"args":[{"v_long":2}],"type":"string","ret":""}
+{"args":[{"v_long":3}],"type":"string","ret":""}
+{"args":[{"v_long":4}],"type":"string","ret":"{\"proposalId\":4,\"kind\":7,\"seq\":1,\"key\":\"\",\"value\":\"6\",\"executedAt\":1706825602000,\"targets\":[\"Mint\"]}"}
+{"args":[{"v_long":5}],"type":"string","ret":""}
+{"args":[{"v_long":6}],"type":"string","ret":""}
+{"args":[{"v_long":7}],"type":"string","ret":"{\"proposalId\":7,\"kind\":2,\"seq\":1,\"key\":\"2.0.0\",\"value\":\"\",\"executedAt\":1710454402000,\"targets\":[\"Registry\",\"Attest\",\"Tally\",\"Rewards\"]}"}
+{"args":[{"v_long":8}],"type":"string","ret":""}
+{"args":[{"v_long":9}],"type":"string","ret":"{\"proposalId\":9,\"kind\":12,\"seq\":1,\"key\":\"0\",\"value\":\"uphold\",\"executedAt\":1713136602000,\"targets\":[\"Bonds\"]}"}
+{"args":[{"v_long":10}],"type":"string","ret":""}
+{"args":[{"v_long":11}],"type":"string","ret":"{\"proposalId\":11,\"kind\":9,\"seq\":1,\"key\":\"\",\"value\":\"\",\"executedAt\":1715818602000,\"targets\":[\"Token\",\"Registry\",\"Attest\",\"Tally\",\"Bonds\",\"Mint\",\"Rewards\"]}"}

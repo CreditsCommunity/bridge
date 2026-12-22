@@ -1,0 +1,5 @@
+{"args":[{"v_string":"CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4"}],"type":"string","ret":"{\"seq\":6,\"relayerId\":0,\"nodeWallet\":\"CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4\",\"status\":1,\"csReturn\":\"6Nk4D1ditqxXsJHqa6A1PJDFwUznTVSqjjPgTanqB9L7\",\"voteStart\":0,\"voteEnd\":0}"}
+{"args":[{"v_string":"BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}],"type":"string","ret":""}
+{"args":[{"v_string":"3uYmNwMHqrGSC2H4TdkkpxyzKtzG5mg7Dd2fbgvuBfW6"}],"type":"string","ret":""}
+{"args":[{"v_string":"BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}],"type":"string","ret":"{\"seq\":12,\"relayerId\":5,\"nodeWallet\":\"BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7\",\"status\":1,\"csReturn\":\"AHoJhooPREPniadowgqaGCReZ8EPhUGSoZnSjp9UwRcw\",\"voteStart\":1700000002000,\"voteEnd\":1701209602000}"}
+{"args":[{"v_string":"BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7"}],"type":"string","ret":"{\"seq\":16,\"relayerId\":5,\"nodeWallet\":\"BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7\",\"status\":2,\"csReturn\":\"AHoJhooPREPniadowgqaGCReZ8EPhUGSoZnSjp9UwRcw\",\"voteStart\":1700000002000,\"voteEnd\":1701209602000}"}

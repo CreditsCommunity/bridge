@@ -1,0 +1,19 @@
+{
+ "contract": "Bonds",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "VaultView"
+  },
+  {
+   "v_string": "472222|0|0|20000000000|4000000000|0|0|0"
+  },
+  {
+   "v_string": ""
+  },
+  {
+   "v_string": "0xc203b70a42221c679e1d74c2ab655f04265890e8e2ee35d5e62b0065742b2c8225152c34be84700927af808d5a5e37ff574b947bd25696900e9f4467f364cc641c0x1883144788014449b5a2a37de5f663850bae7bd008f239c39050c9889fc3cb471d75542ad5e575c34a60f3e4e6e9d772a612c9790e59ae3e733ad62a7797ce441b0x7673965ac64e1db380f382870fddb69ef5bdd71a0f1d2869c2911e21d01ba6cf2e6588c36a95d010c16dbe49d314840a2ea131dd3db1bafdb1b637281a65d4491c"
+  }
+ ],
+ "answer": "applied"
+}

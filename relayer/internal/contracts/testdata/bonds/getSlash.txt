@@ -1,0 +1,5 @@
+{"args":[{"v_long":0}],"type":"string","ret":""}
+{"args":[{"v_long":1}],"type":"string","ret":""}
+{"args":[{"v_long":999999}],"type":"string","ret":""}
+{"args":[{"v_long":0}],"type":"string","ret":"0|EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa|0x26f42c434a0ac441771e628db0a036cd9260453a|1711667802000|yXKi8gchCMr2ypkDBBpMtxUePkK1t2tFp88dtpdSBQr|100000.000000|100000.000000|10000.000000|0|0|1711927002000|0xabababababababababababababababababababababababababababababababab|0"}
+{"args":[{"v_long":0}],"type":"string","ret":"0|EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa|0x26f42c434a0ac441771e628db0a036cd9260453a|1711667802000|yXKi8gchCMr2ypkDBBpMtxUePkK1t2tFp88dtpdSBQr|100000.000000|100000.000000|10000.000000|0|0|1713136602000|0xabababababababababababababababababababababababababababababababab|1"}

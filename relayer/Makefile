@@ -10,7 +10,7 @@ FORGE ?= forge
 EVM_DIR ?= ../contracts/evm
 VAULT_ABI := internal/evm/vaultabi/vault.json
 
-.PHONY: gen test build abi vectors
+.PHONY: gen test build abi vectors fixtures
 
 gen:
 	@v="$$(thrift --version 2>&1)"; \
@@ -38,3 +38,8 @@ abi:
 # Regenerates test vectors (filled in by the tasks that own them).
 vectors:
 	@echo "make vectors: no generators yet"
+
+# Regenerates the contract fixtures (internal/contracts/testdata) from the built contracts; needs a node checkout,
+# a contract-executor.jar and JDK 11 (the relayer.yml job `fixtures` runs it: the files are committed from there).
+fixtures:
+	python3 scripts/gen_fixtures.py --node $(NODE) --jar $(JAR) --jdk $(JDK)

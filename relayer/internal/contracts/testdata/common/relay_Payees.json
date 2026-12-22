@@ -1,0 +1,19 @@
+{
+ "contract": "Rewards",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "Payees"
+  },
+  {
+   "v_string": "18|0x83355314e2cdda9c3556d8d475dd3dd03516d37267c3e2d256e72fb54f5c8a6f|0x84429badcb74d3bbbfb7eb121665de801f0c28cf328332edc19e8a1e3cec41e6"
+  },
+  {
+   "v_string": "7fr9UptN2SEFXYM7ku5od7nG4CxQPRT1km6x88wc6rsP:20,E7HSv7aPsqZkttp42LrhHWeCEL9jiBofMjeejnY1HAYG:10"
+  },
+  {
+   "v_string": "0x9217216d95affbf75d3b97833b68cb14ca460c114c4c52dc72b13d38bed485c826ca385fd6f4b6f657f3ff0d117168f22cdcb28834178f874cc36e1fa3a982cb1c0x50f660b0ffac14e349c8561d9ef400d39951fbf20d7d7cc765f5a47000d5c7577e3814da0925bcc0379151da079d51a5e6253b7cd3be7ca39bdfb6faf39d58f91c0xcf3841143bf49938220d2274bf0133e094c475bd8376bfdb0bd2dd9c0fd0d79c0b38713debdc4ab2b3152c55e7332190e23757f92ff7675b15517cb7198651301c0xadde5e767fc28f4038390199c37a710a904c044d66bf0805d64967dcfbc1a4083c3f94b7f227eed1ab474249d201a74d4fb0a1310fd1d81acedfc7e937399fc31b"
+  }
+ ],
+ "answer": "applied"
+}

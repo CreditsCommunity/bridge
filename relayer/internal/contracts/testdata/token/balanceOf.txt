@@ -1,0 +1,10 @@
+{"args":[{"v_string":"DkmchDNegk5Vbv7smAy3Szje2aoqqMo3KUicG6D1L2gZ"}],"type":"string","ret":"0.000000"}
+{"args":[{"v_string":"5jtm3vFv9cvsut7ScMgYgWUdc4gYpjKWga33fMqyqdQw"}],"type":"string","ret":"0.000000"}
+{"args":[{"v_string":"DZKUGsE1atcDqHHuamg4xKmKL4akmoTeZmHWNVbncvnd"}],"type":"string","ret":"0.000000"}
+{"args":[{"v_string":"DkmchDNegk5Vbv7smAy3Szje2aoqqMo3KUicG6D1L2gZ"}],"type":"string","ret":"301.951000"}
+{"args":[{"v_string":"5jtm3vFv9cvsut7ScMgYgWUdc4gYpjKWga33fMqyqdQw"}],"type":"string","ret":"97.951000"}
+{"args":[{"v_string":"DZKUGsE1atcDqHHuamg4xKmKL4akmoTeZmHWNVbncvnd"}],"type":"string","ret":"19.938002"}
+{"args":[{"v_string":"5jtm3vFv9cvsut7ScMgYgWUdc4gYpjKWga33fMqyqdQw"}],"type":"string","ret":"117.900000"}
+{"args":[{"v_string":"DZKUGsE1atcDqHHuamg4xKmKL4akmoTeZmHWNVbncvnd"}],"type":"string","ret":"20.024002"}
+{"args":[{"v_string":"DkmchDNegk5Vbv7smAy3Szje2aoqqMo3KUicG6D1L2gZ"}],"type":"string","ret":"451.747004"}
+{"args":[{"v_string":"5jtm3vFv9cvsut7ScMgYgWUdc4gYpjKWga33fMqyqdQw"}],"type":"string","ret":"147.699000"}

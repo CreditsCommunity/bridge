@@ -1,0 +1,234 @@
+package contracts
+
+import (
+	"context"
+	"math"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+)
+
+// Methods of CsUsdcMint.
+const (
+	mMint           = "mint"
+	mReportMintSigs = "reportMintSigs"
+	mMintRecord     = "getMint"
+	mMintedBelow    = "getMintedBelow"
+	mOrder          = "getOrder"
+	mOrdersFrom     = "getOrdersFrom"
+	mMismatch       = "getMismatch"
+	mParticipation  = "getParticipation"
+)
+
+var mintParams = []string{"bridgeFee", "minDeposit", "conversionRate", "conversionMin", "conversionMax", "swapFee"}
+
+// MintRecord is getMint. Status 0 is not minted, 1 minted, 2 minted and evicted.
+type MintRecord struct {
+	ID        uint64
+	Status    uint8
+	Hash      [32]byte // zero when not minted
+	Mask      uint64
+	TimeMs    int64
+	Other     [32]byte // zero when there is none
+	OtherMask uint64
+}
+
+// OrderRecord is a mint order (the MintOrder fields).
+type OrderRecord struct {
+	DepositID            uint64
+	To                   [32]byte
+	Net, Fee, Conversion units.CsUSDC
+	MaxCsPrice           units.Price
+}
+
+// Fact is the MintOrder certificate, signed exactly as Mint shows it.
+func (o OrderRecord) Fact() cert.Fact {
+	return must(cert.NewMintOrder(o.DepositID, o.To, o.Net, o.Fee, o.Conversion, o.MaxCsPrice))
+}
+
+// Mismatch is the open conflict of a mint.
+type Mismatch struct {
+	DepositID    uint64
+	HashA, HashB [32]byte
+	SinceMs      int64
+}
+
+// Mint is CsUsdcMint.
+type Mint interface {
+	Common
+	// Mint applies the Mint certificate f; sigs sorted by signer. A nil error is a landed call.
+	Mint(ctx context.Context, f cert.Fact, sigs [][65]byte) error
+	ReportMintSigs(ctx context.Context, f cert.Fact, sigs [][65]byte) (string, error)
+	MintRecord(ctx context.Context, id uint64) (MintRecord, error)
+	MintedBelow(ctx context.Context) (uint64, error)
+	Order(ctx context.Context, id uint64) (OrderRecord, bool, error)
+	OrdersFrom(ctx context.Context, id uint64, n int) ([]OrderRecord, error)
+	Mismatch(ctx context.Context) (Mismatch, bool, error)
+	Flag(ctx context.Context, nodeWallet [32]byte, reason uint8) (Flag, error)
+	Participation(ctx context.Context, epoch uint64) (string, error)
+	VaultView(ctx context.Context) (cert.VaultValues, uint64, error)
+}
+
+type mint struct{ conn }
+
+// NewMint is Mint at addr, called by key; maxFee below 0.03 CS panics.
+func NewMint(n *credits.Node, key credits.Signer, addr [32]byte, maxFee uint16, opts ...Option) Mint {
+	return &mint{newConn(n, key, addr, maxFee, cert.TargetMint, mintParams, opts)}
+}
+
+// mintArgs are the parameters of mint and reportMintSigs: depositId, to, amount, maxCsPrice, evmTxHash, sigs.
+func mintArgs(f cert.Fact, sigs [][65]byte) ([]*general.Variant, error) {
+	if f.Type != cert.Mint {
+		return nil, badAnswer("mint of a %s", f.Type.Name())
+	}
+	text, err := sigsText(sigs)
+	if err != nil {
+		return nil, err
+	}
+	// the fields are those Parse accepts; a hand-made fact is refused here rather than sent
+	p, err := cert.Parse(cert.Mint, f.FieldsText(), f.Payload)
+	if err != nil {
+		return nil, err
+	}
+	r, err := parseRecord(p.FieldsText(), 5)
+	if err != nil {
+		return nil, err
+	}
+	id, to, amount, price, tx := r.u64(), r.word(), r.units(), r.units(), r.word()
+	if err := r.done(); err != nil {
+		return nil, err
+	}
+	idParam, err := long(id)
+	if err != nil {
+		return nil, err
+	}
+	return []*general.Variant{idParam, credits.VString(b58(to)), credits.VDecimal(amount.String()),
+		credits.VDecimal(price.String()), credits.VString(hexWordText(tx)), credits.VString(text)}, nil
+}
+
+func (m *mint) Mint(ctx context.Context, f cert.Fact, sigs [][65]byte) error {
+	args, err := mintArgs(f, sigs)
+	if err != nil {
+		return err
+	}
+	return m.call(ctx, mMint, args...)
+}
+
+func (m *mint) ReportMintSigs(ctx context.Context, f cert.Fact, sigs [][65]byte) (string, error) {
+	args, err := mintArgs(f, sigs)
+	if err != nil {
+		return "", err
+	}
+	s, err := m.sendString(ctx, mReportMintSigs, args...)
+	if err != nil {
+		return "", err
+	}
+	if len(s) > maxMessage {
+		return "", unreadable(badAnswer("answer of %d bytes", len(s)))
+	}
+	return s, nil
+}
+
+func (m *mint) MintRecord(ctx context.Context, id uint64) (MintRecord, error) {
+	p, err := long(id)
+	if err != nil {
+		return MintRecord{}, err
+	}
+	s, err := m.text(ctx, mMintRecord, p)
+	if err != nil {
+		return MintRecord{}, err
+	}
+	rec, err := parseOne(s, 7, func(r *record, v *MintRecord) {
+		v.ID, v.Status = r.u64(), uint8(r.small(2))
+		v.Hash = r.wordOrEmpty()
+		v.Mask = r.maskOrEmpty()
+		v.TimeMs = int64(r.u64())
+		v.Other = r.wordOrEmpty()
+		v.OtherMask = r.maskOrEmpty()
+		if v.Status == 1 && v.Hash == ([32]byte{}) {
+			r.fail("hash of a minted id", "")
+		}
+	})
+	if err != nil {
+		return MintRecord{}, err
+	}
+	if rec.ID != id {
+		return MintRecord{}, badAnswer("getMint of %d answered %d", id, rec.ID)
+	}
+	return rec, nil
+}
+
+func (r *record) wordOrEmpty() [32]byte {
+	if r.f[r.i] == "" {
+		r.i++
+		return [32]byte{}
+	}
+	return r.word()
+}
+
+// maskOrEmpty is a bit mask of 64 members: any long, two's complement for bit 63.
+func (r *record) maskOrEmpty() uint64 {
+	s := r.next()
+	if s == "" {
+		return 0
+	}
+	v, ok := int64Text(s)
+	if !ok {
+		r.fail("mask", s)
+	}
+	return uint64(v)
+}
+
+func (m *mint) MintedBelow(ctx context.Context) (uint64, error) {
+	s, err := m.text(ctx, mMintedBelow)
+	if err != nil {
+		return 0, err
+	}
+	v, err := parseOne(s, 2, func(r *record, v *[2]uint64) { v[0], v[1] = r.u64(), r.u64() })
+	return v[0], err
+}
+
+func fillOrder(r *record, o *OrderRecord) {
+	o.DepositID, o.To = r.u64(), r.word()
+	o.Net, o.Fee, o.Conversion, o.MaxCsPrice = r.units(), r.units(), r.units(), r.units()
+}
+
+func (m *mint) Order(ctx context.Context, id uint64) (OrderRecord, bool, error) {
+	return optional(ctx, &m.conn, mOrder, id, 6, fillOrder, func(o OrderRecord) uint64 { return o.DepositID })
+}
+
+func (m *mint) OrdersFrom(ctx context.Context, id uint64, n int) ([]OrderRecord, error) {
+	return from(ctx, &m.conn, mOrdersFrom, id, n, 6, fillOrder)
+}
+
+func (m *mint) Mismatch(ctx context.Context) (Mismatch, bool, error) {
+	s, err := m.text(ctx, mMismatch)
+	if err != nil || s == "" {
+		return Mismatch{}, false, err
+	}
+	v, err := parseOne(s, 4, func(r *record, v *Mismatch) {
+		v.DepositID, v.HashA, v.HashB, v.SinceMs = r.u64(), r.word(), r.word(), int64(r.u64())
+	})
+	return v, err == nil, err
+}
+
+func (m *mint) Flag(ctx context.Context, nodeWallet [32]byte, reason uint8) (Flag, error) {
+	return m.flag(ctx, nodeWallet, reason)
+}
+
+func (c *conn) participation(ctx context.Context, epoch uint64) (string, error) {
+	if epoch > math.MaxInt64 {
+		return "", badAnswer("epoch %d", epoch)
+	}
+	return c.text(ctx, mParticipation, credits.VLong(int64(epoch)))
+}
+
+func (m *mint) Participation(ctx context.Context, epoch uint64) (string, error) {
+	return m.participation(ctx, epoch)
+}
+
+func (m *mint) VaultView(ctx context.Context) (cert.VaultValues, uint64, error) {
+	return m.vaultView(ctx)
+}

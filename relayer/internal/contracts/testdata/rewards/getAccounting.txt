@@ -1,0 +1,4 @@
+{"args":[{"v_long":0}],"type":"string","ret":"{\"epoch\":0,\"sources\":0,\"closed\":0,\"parts\":0,\"eligible\":0}"}
+{"args":[{"v_long":1}],"type":"string","ret":"{\"epoch\":1,\"sources\":0,\"closed\":0,\"parts\":0,\"eligible\":0}"}
+{"args":[{"v_long":0}],"type":"string","ret":"{\"epoch\":0,\"sources\":7,\"closed\":0,\"parts\":0,\"eligible\":0}"}
+{"args":[{"v_long":18}],"type":"string","ret":"{\"epoch\":18,\"sources\":0,\"closed\":1,\"parts\":1,\"eligible\":5}"}

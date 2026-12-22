@@ -1,0 +1,5 @@
+{"args":[{"v_long":0}],"type":"string","ret":""}
+{"args":[{"v_long":1}],"type":"string","ret":""}
+{"args":[{"v_long":0}],"type":"string","ret":"0|6|0x1d029a33e487c08383a73ba179df4f647add20138fe60c12e163230d1699ce42|9qBZzmpWRseQwv5MnbsMycGtUc9rF9oddv5p7uezpB9p:0:1,BfLPHt7sVc4DDxiHVZ8NjHFyFUbCzC62DUbiDEUfDPLn:0:1,EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa:0:1,dTTTXCdkdp3PGTkLbR97an1vCWAcbuEjys7HSx1oNxF:0:1,CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4:0:1"}
+{"args":[{"v_long":1}],"type":"string","ret":"1|6|0x8482b9349d84f49c0b88f452afb035ad88ae45f8764a53e4b3fd71637ecb3170|9qBZzmpWRseQwv5MnbsMycGtUc9rF9oddv5p7uezpB9p:1:1,BfLPHt7sVc4DDxiHVZ8NjHFyFUbCzC62DUbiDEUfDPLn:0:1,EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa:1:1,dTTTXCdkdp3PGTkLbR97an1vCWAcbuEjys7HSx1oNxF:1:1,BAgnWJdxTuvaJdUPMSVQASeRDt9vBLtkhxAsZXbvaHM7:0:1,CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4:1:1"}
+{"args":[{"v_long":18}],"type":"string","ret":""}

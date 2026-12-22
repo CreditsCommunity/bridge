@@ -267,21 +267,28 @@ func (c Config) Validate() error {
 
 type report func(key, format string, a ...any)
 
-// Registry and Bonds form the first wave and are always needed.
+// Registry and Bonds form the first wave and are always needed; the other
+// eight are deployed together, so they are all set or all empty.
 func (c Config) validateContracts(bad report) {
 	v := reflect.ValueOf(c.Contracts)
+	var missing []string // of the second wave
 	for i := 0; i < v.NumField(); i++ {
 		name := "contracts." + v.Type().Field(i).Tag.Get("toml")
 		s := v.Field(i).String()
 		if s == "" {
 			if i < 2 {
 				bad(name, "not set")
+			} else {
+				missing = append(missing, name)
 			}
 			continue
 		}
 		if b, err := base58.Decode(s); err != nil || len(b) != 32 {
 			bad(name, "not a base58 key of 32 bytes")
 		}
+	}
+	if n := v.NumField() - 2; len(missing) > 0 && len(missing) < n {
+		bad("contracts", "the second wave is partly configured: set all %d contracts or none (missing %s)", n, strings.Join(missing, ", "))
 	}
 }
 

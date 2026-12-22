@@ -138,6 +138,9 @@ func TestValidateRejects(t *testing.T) {
 		{"no registry", "contracts.registry", func(c *Config) { c.Contracts.Registry = "" }},
 		{"no bonds", "contracts.bonds", func(c *Config) { c.Contracts.Bonds = "" }},
 		{"second wave without registry", "contracts.registry", func(c *Config) { c.Contracts.Token = key(3); c.Contracts.Registry = "" }},
+		{"one second-wave contract", "second wave", func(c *Config) { c.Contracts.Token = key(3) }},
+		{"second wave but one", "contracts.gov", func(c *Config) { secondWave(c); c.Contracts.Gov = "" }},
+		{"second wave but the first", "contracts.token", func(c *Config) { secondWave(c); c.Contracts.Token = "" }},
 		{"submit delay", "submit_delay_max", func(c *Config) { c.Relayer.SubmitDelayMax.Duration = 61 * time.Second }},
 		{"negative submit delay", "submit_delay_max", func(c *Config) { c.Relayer.SubmitDelayMax.Duration = -time.Second }},
 		{"update delay", "update_delay_max", func(c *Config) { c.Relayer.UpdateDelayMax.Duration = 121 * time.Second }},
@@ -196,6 +199,22 @@ func TestValidateAccepts(t *testing.T) {
 	c.Relayer.SubmitDelayMax.Duration = 0
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func secondWave(c *Config) {
+	v := reflect.ValueOf(&c.Contracts).Elem()
+	for i := 2; i < v.NumField(); i++ {
+		v.Field(i).SetString(key(byte(i + 1)))
+	}
+}
+
+// The first wave alone is valid (TestLoadDefaults), and so are all ten.
+func TestValidateAcceptsSecondWave(t *testing.T) {
+	c := base(t)
+	secondWave(&c)
+	if err := c.Validate(); err != nil || !c.Contracts.Linked() {
+		t.Fatalf("all ten: %v", err)
 	}
 }
 

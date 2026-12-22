@@ -57,7 +57,8 @@ func TestMintOrderSignedAsMintShowsIt(t *testing.T) {
 func TestMintOrderWaitsForDepth(t *testing.T) {
 	c := minted(t)
 	e := c.Envs[0]
-	c.W.AdvanceCreditsBlocks(9)
+	// the state is one block after the call
+	c.W.AdvanceCreditsBlocks(10)
 	e.orderStep(t)
 	if _, ok := e.signed(t, cert.MintOrder, 0); ok {
 		t.Fatal("signed 9 blocks deep")
@@ -251,7 +252,7 @@ func TestMintOrderDepthFromSuccessfulCall(t *testing.T) {
 	}
 	c.W.AdvanceCreditsBlocks(20)
 	c.mintDirect(t, 0, 0, 1)
-	c.W.AdvanceCreditsBlocks(9)
+	c.W.AdvanceCreditsBlocks(10)
 	e.orderStep(t)
 	if _, ok := e.signed(t, cert.MintOrder, 0); ok {
 		t.Fatal("signed at the failed call's depth")

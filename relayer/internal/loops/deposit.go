@@ -8,6 +8,8 @@ import (
 	"math/big"
 	"strconv"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
+
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
@@ -90,7 +92,8 @@ type depositRun struct {
 }
 
 // DepositStep signs the Mint of each finalized deposit not yet minted (spec 7.3): ids in order, none skipped, within
-// Mint's window. The cursor passes an id once it is minted deep.
+// Mint's window. A minted one is compared with the deposit; if Mint minted other data, the own data is signed too, for
+// ReportMintStep to report. The cursor passes an id once it is minted deep.
 func DepositStep(ctx context.Context, e *Env) error {
 	deepMs, ok, err := e.deepTimeMs(ctx)
 	if err != nil {
@@ -185,8 +188,15 @@ func (e *Env) deposit(ctx context.Context, run *depositRun, d evm.Deposit) (stop
 	if err != nil {
 		return true, fmt.Errorf("loops: %w", err)
 	}
+	// An evicted record (2) keeps no hash: what was minted is then only in the mint call of Mint's history and in the
+	// archived records, which the watchdog compares (check mint-hash, Task 26).
+	if rec.Status == 1 {
+		if stop, err = e.compare(ctx, run, d, rec); stop || err != nil {
+			return stop, err
+		}
+	}
 	if rec.Status == 1 || rec.Status == 2 {
-		// an evicted record (2) is 256 mints old
+		// an evicted record is 256 mints old
 		if run.advancing = run.advancing && (rec.Status == 2 || rec.TimeMs <= run.deepMs); !run.advancing {
 			return false, nil
 		}
@@ -209,25 +219,56 @@ func (e *Env) deposit(ctx context.Context, run *depositRun, d evm.Deposit) (stop
 		e.alarm(AlarmDepositInvalid, "depositId", d.ID, "error", err)
 		return false, nil
 	}
-	err = e.Store.RecordMint(d.ID, f.StructHash(e.bridge()))
+	return e.signMint(ctx, run, d.ID, f)
+}
+
+// compare checks a minted deposit against its record. On a difference, which only a colluding threshold or a relayer
+// reading other data can make, the own data is signed: reported, it is what puts Mint in mismatch.
+func (e *Env) compare(ctx context.Context, run *depositRun, d evm.Deposit, rec contracts.MintRecord) (bool, error) {
+	f, err := mintFact(d, e.Faults.Has(faults.WrongMint))
+	if err != nil {
+		// nothing to sign and nothing that could be right
+		e.alarm(AlarmDepositInvalid, "depositId", d.ID, "error", err)
+		e.mintDiffers(d.ID, rec.Hash, [32]byte{})
+		return false, nil
+	}
+	own := f.StructHash(e.bridge())
+	if own == rec.Hash {
+		return false, nil
+	}
+	e.mintDiffers(d.ID, rec.Hash, own)
+	return e.signMint(ctx, run, d.ID, f)
+}
+
+// mintDiffers is the critical alarm of a mint of other data than the deposit's.
+func (e *Env) mintDiffers(id uint64, minted, own [32]byte) {
+	e.alarm(AlarmMintDiffers, "critical", true, "depositId", id, "minted", hexutil.Encode(minted[:]),
+		"own", hexutil.Encode(own[:]))
+}
+
+// signMint records and signs the Mint of id, the same one only; stop ends the step.
+func (e *Env) signMint(ctx context.Context, run *depositRun, id uint64, f cert.Fact) (stop bool, err error) {
+	err = e.Store.RecordMint(id, f.StructHash(e.bridge()))
 	if err == nil {
 		err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Targets: []cert.Target{cert.TargetMint}})
 	}
 	switch {
 	case errors.Is(err, store.ErrConflict):
-		e.alarm(AlarmCertConflict, "depositId", d.ID, "error", err)
+		e.alarm(AlarmCertConflict, "depositId", id, "error", err)
+		run.advancing = false
 		return false, nil
 	case errors.Is(err, pipeline.ErrQueueFull):
 		return true, nil
 	case err != nil:
-		return true, fmt.Errorf("loops: mint %d: %w", d.ID, err)
+		return true, fmt.Errorf("loops: mint %d: %w", id, err)
 	}
 	return false, nil
 }
 
 // ReportMintStep reports to Mint this relayer's signature of a mint whose record lacks it (spec 7.3 step 5): within
 // 10 minutes of the mint for participation, and at any age when Mint minted other data (the witness, spec 5.5b). It
-// archives every mint record once its 10 minutes are over (the participation counts, Task 29).
+// archives every mint record once its 10 minutes are over (the participation counts, Task 29), one of other data only
+// after its report is sent.
 func ReportMintStep(ctx context.Context, e *Env) error {
 	deepMs, ok, err := e.deepTimeMs(ctx)
 	if err != nil {
@@ -270,10 +311,11 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		return err == nil && rec.Status == 2, err
 	}
 	over := e.View.NowMs-rec.TimeMs > reportWindowMs
-	if err := e.report(ctx, rec, !over); err != nil {
+	settled, err := e.report(ctx, rec, !over)
+	if err != nil {
 		return false, err
 	}
-	if !over || rec.TimeMs > deepMs {
+	if !settled || !over || rec.TimeMs > deepMs {
 		return false, nil
 	}
 	data, err := json.Marshal(rec)
@@ -283,40 +325,84 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 	return true, e.Store.PutRecord("mints", id, data, 0, true)
 }
 
-// report sends reportMintSigs once, if this relayer signed the id and its bit is in neither mask.
-func (e *Env) report(ctx context.Context, rec contracts.MintRecord, inTime bool) error {
+// report sends reportMintSigs once if the record needs this relayer's signature. settled means that nothing is left
+// to compare or send, so the record may be archived.
+//
+// The masks are bits over the signer copy at the time and Mint restarts them when the set changes: they never hold
+// back a report of other data (the stored intent sends it once), and spare the fee of a participation report only
+// while the set is the one of the mint.
+func (e *Env) report(ctx context.Context, rec contracts.MintRecord, inTime bool) (settled bool, err error) {
 	key := strconv.FormatUint(rec.ID, 10)
 	mine, ok, err := e.signed(cert.Mint, key)
-	if err != nil || !ok {
-		return err
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return e.compared(rec)
 	}
 	other := mine.Hash != rec.Hash
 	if other {
-		e.alarm(AlarmMintDiffers, "depositId", rec.ID)
+		e.mintDiffers(rec.ID, rec.Hash, mine.Hash)
 	}
 	i, member := e.Self.MemberIndex[cert.TargetMint]
-	if !member || (rec.Mask|rec.OtherMask)&(1<<i) != 0 || !inTime && !other {
-		return nil
+	if !member {
+		return true, nil // Mint takes only members' signatures
+	}
+	if !other {
+		sameSet := e.View.Copies[cert.TargetMint].AppliedAtMs < rec.TimeMs
+		if !inTime || sameSet && rec.Mask&(1<<i) != 0 {
+			return true, nil
+		}
 	}
 	f, err := cert.Parse(cert.Mint, mine.Fields, mine.Payload)
 	if err != nil {
-		return err
+		return false, err
 	}
 	name := "report/" + key
 	fresh, err := e.Store.Intent(name, mine.Hash, e.View.NowMs)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !fresh {
 		state, _, err := e.Store.IntentState(name)
 		if err != nil || state != store.IntentPending {
-			return err
+			return err == nil, err
 		}
 	}
 	_, err = e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{mine.Sig})
 	if err != nil && !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err) {
-		return err // nothing was sent: again next cycle
+		return false, err // nothing was sent: again next cycle
 	}
 	// a fee may have been paid: never twice
-	return errors.Join(err, e.Store.SetIntentState(name, store.IntentSent))
+	return true, errors.Join(err, e.Store.SetIntentState(name, store.IntentSent))
+}
+
+// compared reports that a mint this relayer never signed is the one of the deposit it kept. Without the deposit, or
+// with other data, it is not: DepositStep has yet to compare it and sign.
+func (e *Env) compared(rec contracts.MintRecord) (bool, error) {
+	raw, ok, err := e.Store.Report(depositReport(rec.ID))
+	if err != nil || !ok {
+		return false, err
+	}
+	var d deposit
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return false, fmt.Errorf("deposit %d: %w", rec.ID, errors.Join(store.ErrCorrupt, err))
+	}
+	amount, ok1 := new(big.Int).SetString(d.Amount, 10)
+	price, ok2 := new(big.Int).SetString(d.MaxCsPrice, 10)
+	if !ok1 || !ok2 {
+		return false, fmt.Errorf("deposit %d: %w", rec.ID, store.ErrCorrupt)
+	}
+	f, err := mintFact(evm.Deposit{ID: rec.ID, CreditsTo: d.CreditsTo, Amount: amount, MaxCsPrice: price,
+		TxHash: d.TxHash}, e.Faults.Has(faults.WrongMint))
+	if err != nil {
+		e.mintDiffers(rec.ID, rec.Hash, [32]byte{})
+		return true, nil // nothing can be signed for it
+	}
+	own := f.StructHash(e.bridge())
+	if own != rec.Hash {
+		e.mintDiffers(rec.ID, rec.Hash, own)
+		return false, nil
+	}
+	return true, nil
 }

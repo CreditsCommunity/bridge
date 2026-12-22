@@ -19,19 +19,6 @@ func (e *env) fault(t *testing.T, text string) {
 	e.start(t)
 }
 
-// reports counts the reportMintSigs calls in Mint's history by relayer i.
-func (c *cluster) reports(t *testing.T, i int) (n int) {
-	t.Helper()
-	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetMint), 0, 100)
-	must(t, err)
-	for _, r := range rows {
-		if r.Method == "reportMintSigs" && r.Source == c.W.Identities[i].NodeWallet {
-			n++
-		}
-	}
-	return n
-}
-
 // signedThenMinted is a deposit every relayer signed, minted with R1's and R2's data.
 func signedThenMinted(t *testing.T, c *cluster) {
 	t.Helper()
@@ -42,12 +29,6 @@ func signedThenMinted(t *testing.T, c *cluster) {
 		must(t, loops.DepositStep(ctx, e.L))
 	}
 	c.mintDirect(t, 0, 0, 1)
-}
-
-func report(t *testing.T, e *env) {
-	t.Helper()
-	e.refresh(t)
-	must(t, loops.ReportMintStep(ctx, e.L))
 }
 
 func TestReportMintSigsWithinTenMinutes(t *testing.T) {

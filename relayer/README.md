@@ -303,7 +303,13 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   it, after checking it against the deposit (parts add up, Token's caps, recipient, price), else `order-differs`.
   Every order is archived, and signed from the archive once Mint has evicted it (1,024 orders).
 - `ReportMintStep` sends `reportMintSigs` with this relayer's signature when the mint's record lacks it, within 10
-  minutes of the mint, or at any age when Mint minted other data (`mint-differs`), and archives the mint records.
+  minutes of the mint, or at any age when Mint minted other data, and archives the mint records.
+- A minted deposit is compared with the finalized one, also by a relayer that never signed it. On a difference
+  (critical alarm `mint-differs`) the own data is signed and reported, which is what puts Mint in mismatch; the record
+  is not archived before. The record's mask never holds such a report back, and spares a participation report only
+  while the signer set is that of the mint. Once Mint has evicted a record (256 mints) its hash is gone: what was
+  minted is then in the successful `mint` call of Mint's history (recipient, amount, `maxCsPrice`, transaction) and in
+  the archived `mints` and `orders` records; comparing those is the watchdog's (`mint-hash`).
 
 ## Vault reader and submitter
 

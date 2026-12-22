@@ -478,7 +478,8 @@ func TestDepositAfterRestart(t *testing.T) {
 	}
 }
 
-// The cursor passes an id only once its mint is deep: a replaced block could take it away again.
+// The cursor passes an id only once its mint is deep: a replaced block could take it away again. getMint gives the
+// time of the call, not of its state, so it waits twice the confirmations.
 func TestDepositCursorWaitsForADeepMint(t *testing.T) {
 	c := minted(t)
 	e := c.Envs[0]
@@ -486,7 +487,12 @@ func TestDepositCursorWaitsForADeepMint(t *testing.T) {
 	if got := e.cursor(t, store.CurNextDeposit); got != 0 {
 		t.Fatal("cursor passed a fresh mint", got)
 	}
-	c.W.AdvanceCreditsBlocks(10)
+	c.W.AdvanceCreditsBlocks(19)
+	e.cycle(t)
+	if got := e.cursor(t, store.CurNextDeposit); got != 0 {
+		t.Fatal("cursor passed early", got)
+	}
+	c.W.AdvanceCreditsBlocks(1)
 	e.cycle(t)
 	if got := e.cursor(t, store.CurNextDeposit); got != 1 {
 		t.Fatal("cursor", got)

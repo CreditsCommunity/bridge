@@ -226,12 +226,14 @@ func (e *Env) deepSeq() (int64, bool) {
 	return seq, e.Health.SafeToSign(seq)
 }
 
-// deepTimeMs is the block time of deepSeq.
+// deepTimeMs is the time up to which a record's own time means it is deep. A contract records the time of the call;
+// its state lands a block or more later, so this is one confirmation depth below deepSeq.
 func (e *Env) deepTimeMs(ctx context.Context) (int64, bool, error) {
 	seq, ok := e.deepSeq()
 	if !ok {
 		return 0, false, nil
 	}
+	seq = max(seq-e.Cfg.Credits.Confirmations, 0)
 	b, err := e.Chain.Block(ctx, seq)
 	if err != nil {
 		return 0, false, fmt.Errorf("loops: block %d: %w", seq, err)

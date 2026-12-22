@@ -1,0 +1,2 @@
+{"args":[],"type":"string","ret":""}
+{"args":[],"type":"string","ret":"7|0x83515fda82acc1359d744128db3ec9e14d6ba3bbe7337760de95f03b5b86ae14|0xdea74048cdda9efce692619621225028b5343b0e26e195fe01c7b5d8b5ea29da|1715818602000"}

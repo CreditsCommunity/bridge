@@ -1,0 +1,158 @@
+{
+ "applied": {
+  "contract": "Registry",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "BootstrapConditions"
+   },
+   {
+    "v_string": "19675|0x1c8754012abeb5a159150c46b71b6f9805267e1acf18a89ef447f584a84c35bb"
+   },
+   {
+    "v_string": "0:1111,1:1111,2:1111,3:1111,4:1111"
+   },
+   {
+    "v_string": "0x80a9d8895986ede59908ad68361aa2af3673fb91eb733fb65c87656073bb3c294aa7a6e49a091b68dac7b3c3fc3a903e306f6f2ff953ac4b3dcd9f8fc12ad9b71b"
+   }
+  ],
+  "answer": "applied"
+ },
+ "limit: shortfall": {
+  "contract": "Token",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "ExchangeDebits"
+   },
+   {
+    "v_string": "0|1|0xeae934eee8b93394af2404055e0de707aa69f99caed9e7fa97127d872707314e"
+   },
+   {
+    "v_string": "0:0:1:DMu7xtNEncQSQH7Sjo5gJ9EH9kvuuXgYfoGdZfTFgtJX:0.400000,1:0:0:2VqXtkifME8zVb6XUiA2Ya8eFBJfgoZeTryJzBgPoYLw:0.600000"
+   },
+   {
+    "v_string": "0x99866c625856af301bfcde73888940dbcd9ee9f50fe1cee17563689bc58eeb002a50a372e4dcb772c8d3082a6106b8a254c9decdb5fa1d77026e47f5da532ac61c0xabf31768506405f8f08c0090d300befbdcb196ad1d9d40bc120f64a14dd9d8fb3e1296d6a161b3f1b61c2d761ad18bc71d5c23359ddc973e09a2d3e4bbde03411c0xd7619b420c601b496a486a791869e4464160a09b0f67ecfd436107bcb627594b576700634df88210a29e218fa1b83f592e1abc17c300c26b8c243b1ab6aa5e3d1c"
+   }
+  ],
+  "answer": "limit: shortfall 1"
+ },
+ "pending": {
+  "contract": "Token",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "Decision"
+   },
+   {
+    "v_string": "1|1|2|0xb8b304a04622f3dfb5177c58fcc8078c810ae90c655d7064c17315263b47d848|0xc1907d585d0b0e66920f6383717e2e9e7c44e42ba86ef49b0e19983ffd702288|1703196802000"
+   },
+   {
+    "v_string": "bridgeFee|0.2"
+   },
+   {
+    "v_string": "0x0f333b68bda60521ffcea4e6e5344e0dbde0d640f8d0028e949b0b4a518314316e6e4a571a2ce81b072adee0a67f29a35bdab64d8b82f8709865b208622d70ef1b0x6aafe6db210658457213750eb94cab3d9d549d40052858a1537e6d9d7f3aad1563f60e54fd882af0fbba6eba307172019aad56a8ea7079f8de81022e2293d9b81b0x8911c7fc1c81efa0205338e76070246d754ab5e0adc943840c03205367f3aa402448fcf4e29d092b4794b18e81adead32740cc839e9910a7bbd7467e493725d71c0xf4fabcf9bd316437eaeee574fda9e5fab8949cd39282195d526fe3352a78f6a11418addd9c98e9303bbc76ea0dbcba387546d45f56fd9ebf53097878dbf0587b1c"
+   }
+  ],
+  "answer": "pending 1703801602000"
+ },
+ "received": {
+  "contract": "Attest",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "RelayerStatus"
+   },
+   {
+    "v_string": "13|6|0xe0a764e012da03d78925e4b442c13f20384a7c3b7754ff7284badeb0cc679c8d|0|0xc0e95a3492fb68f67f0e91c7b9290f667e34538d495b6311a05084d9abac11f6|1700086402000|1701296002000"
+   },
+   {
+    "v_string": ""
+   },
+   {
+    "v_string": "0x613270cb2887eaee60d72bed3352e3792dfbe626ac336af1bcc2896c919a3cbb0894e6fec5b725c421706dab9fc4bb2d558e955aa06a953d6a057119216717481b0xcd49398adde00692168cd352a790285fb8ad51278dc715cdb13845ae029d6251041d43c37ce6f8a2cea0de0e8a018dc77513fb10cfe1d80370fefb2a4f87d8071c0x2a8eabd906de1b228c35ba1926891ec3a6966d45adfee5ead585e60c43740f084c01b11e0010d2406bdb3834dd0c8600f3328f9a31cfb28a568d6787aa954ecd1c0xc8bfef7af29f6c31aa52b23969399318b99848329618712f61b58653a536bcb34944a761d5cb971707b27522fdd504eb82f09e3ebcc1eea9d819d6b8dcd7dde01b"
+   }
+  ],
+  "answer": "received"
+ },
+ "thrown done": {
+  "contract": "Attest",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "RelayerStatus"
+   },
+   {
+    "v_string": "1|0|0xa909bd5ec3d272ec87ab01bc7cbc5134cd489195f7bc028e760d5d3ba95fef53|0|0x4fdc507c75b3f24dad13d6918fbb22163bc1a50abe2e32f403744ee90be46d64|0|0"
+   },
+   {
+    "v_string": ""
+   },
+   {
+    "v_string": "0xb956ab61c7654ab304e17fdc509a18645822b8a7ebc04ecb783037821810408a707a57a45477892f1cb4460d458d8f3a7ca52f150f45bd7562c9ae22b9a92f971b0xb7fa1a1151530714385fd7d1f93ec71cacd5fe157fa2c2e116c10fe32153cead27a10a35e88cc12f827fbc6549eac478ae782d584f270c6298fa57749a59e9361c0x623adeb320fa37225a6427486f56f9587c24dffb448366c967f05990d77dc9e535f2b348642badae4adae4d5ec1c73ce5adfef910774edf1411cce2ee7fe95ab1c"
+   }
+  ],
+  "error": "java.lang.IllegalStateException: done: status",
+  "visible_through_node": false
+ },
+ "thrown paused": {
+  "contract": "Token",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "MintOrder"
+   },
+   {
+    "v_string": "2|0x466baa945e5110b2ecde976044b004620abfc3a59cca98901647051ebd7d7d7c|18950000|51000|999000|0"
+   },
+   {
+    "v_string": ""
+   },
+   {
+    "v_string": "0x32937c03338f2052abd988acdfad808d73a670dd5ac4a344ab0300285ae4863b6e21c0f77b40eb14ca134fc4cbfda6ca7ef601abedc3b06b931a85e3c8201d421c0xb8a04f76bd23a104f6d2d167adb3cc0e8289448cfb74f68361bc8c862c7c4d846bd0012d182a3128b72de4a4814d4ec53c353cc89bd626ac849858ae12bd2f4f1c0x93fc42bcd08cdbbfa6261155bfb2dbc710ab36a9596f392cd5be219708609ce038b48a239233513cc3787a706600a71c05c59313febe614494f49f5ee37f0a601b0x362e5bb8ae02c0c51ea34fd04fc9c9c74b44003f4ba6faced14dec31290d7d656d8979291221c21a692c4ac6f8ca565733965a7123a88e0a59a60068a6a7fc791c"
+   }
+  ],
+  "error": "java.lang.IllegalStateException: paused: mint order",
+  "visible_through_node": false
+ },
+ "thrown signature": {
+  "contract": "Bonds",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "FalseClaim"
+   },
+   {
+    "v_string": "0|0x26f42c434a0ac441771e628db0a036cd9260453a|4|0x4ade33e5bf75f72540e385fe8fa73ea7cfc600984ca19a093b2dfeb533c76fb7|0x0e7acfa782a37bfbe33b0be9739ca5408362ccb63895178a33cd4a7951655717|1711667802000"
+   },
+   {
+    "v_string": ""
+   },
+   {
+    "v_string": "0x1e05582dec57847e0f5df3e39c69b4fbed78c21c5c756db0f1b0580ee5d820ca6abf4eebe0a6ee7284bbe8964b03eb1306ef61fc9e204f527f4fff8b3bd53d451b0x1eb87e51b1beab49e342e73797ddb58a9d7fffd8cd64a000cca07b5ea1aa9fe17b2dc40836c6e63bbfe4c26be9ae4756ce51689753cc8e891f0c28f5fa1a1a0f1b0xd76edbbbea0bc6b9cd7157e94a4ebda64c49dced9d95567762d270f07612b9512fb4d931ddaa017787a197846a6baff11a37818d392e66fd21049520878395831c0x5f279ebd892b60068c59301606552012e07b60e3899639b507d11fdd9a114e7553ef4babbd8b63d528e8afe40a16eb0389df69d55415bbb919ef8f03d3a5d87f1c"
+   }
+  ],
+  "error": "java.lang.IllegalStateException: signature: below the threshold",
+  "visible_through_node": false
+ },
+ "thrown time": {
+  "contract": "Rewards",
+  "method": "relay",
+  "params": [
+   {
+    "v_string": "Participation"
+   },
+   {
+    "v_string": "0|5|0x0bb17887491840721e804339def24e67c1b6a343ed6db02fb244860605cc4fec"
+   },
+   {
+    "v_string": "9qBZzmpWRseQwv5MnbsMycGtUc9rF9oddv5p7uezpB9p:0:4,BfLPHt7sVc4DDxiHVZ8NjHFyFUbCzC62DUbiDEUfDPLn:0:4,EJBb8CnXytVX4kmYAj7dZNZo7gxBavG3GkdhJyJ3fCBa:1:4,dTTTXCdkdp3PGTkLbR97an1vCWAcbuEjys7HSx1oNxF:1:4,CNrWrjtVDWgxc6aFZ6tBGCoLoVYExZLsyewaSe1sX4s4:2:4"
+   },
+   {
+    "v_string": "0x9137ba0c0c3444286457783a2b4792e2e182d696c164a6d2010ca46c9b0c3ac62ae6cdb7290b9b770bbebf7954a3db8ee79853303b5705c1ad111d60eade62381b0x09293dfc5b095edd28f2a9ce28812cb7726704aa15986548d5339abd1e61da2f0a105f728dd02c547ecb1f3def3e948182f1f61aafc0bffed461afaa74414ba51c0x6b443b43b05a8c765d71eb6532c1768ee46c23fedadf8a0b1a0cb5465738e2bc276107cd4ddd1bb4bf023bb7d627b8ec7a5394b21b24f97c635941260f46e8ee1b0xd1b98ebd7fdfbf55b050a5fdaa1698ff023d5c0563a630daea03b081311454ad04fa19f0779d704835ae1a9b81da134f4a48de569808017fe326ac990ca2120e1c"
+   }
+  ],
+  "error": "java.lang.IllegalStateException: time: only the last ended epoch",
+  "visible_through_node": false
+ }
+}

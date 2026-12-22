@@ -1,0 +1,6 @@
+{"args":[],"type":"string","ret":"0|0"}
+{"args":[],"type":"string","ret":"2|2"}
+{"args":[],"type":"string","ret":"3|3"}
+{"args":[],"type":"string","ret":"6|6"}
+{"args":[],"type":"string","ret":"7|7"}
+{"args":[],"type":"string","ret":"8|8"}

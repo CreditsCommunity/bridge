@@ -1,0 +1,5 @@
+{"args":[{"v_long":0}],"type":"string","ret":""}
+{"args":[{"v_long":1}],"type":"string","ret":""}
+{"args":[{"v_long":999999}],"type":"string","ret":""}
+{"args":[{"v_long":0}],"type":"string","ret":"0x30d571585e08d4bf43a562acdae2027a5e259599d9617f4add5ab3513195e2bf"}
+{"args":[{"v_long":1}],"type":"string","ret":"0x136944d87d5a7783ebac18f5c0bc4e4e9747c84be1cafc779d13a12f17d4bc3f"}

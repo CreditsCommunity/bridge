@@ -1,0 +1,19 @@
+{
+ "contract": "Token",
+ "method": "relay",
+ "params": [
+  {
+   "v_string": "ExchangeDebits"
+  },
+  {
+   "v_string": "0|0|0x7012fcbb7be3e5d1759cfa86696b87f123595e4e611f471d9f54f840ca9f118a"
+  },
+  {
+   "v_string": "0:0:1:DZKUGsE1atcDqHHuamg4xKmKL4akmoTeZmHWNVbncvnd:7.991001"
+  },
+  {
+   "v_string": "0xcca5e2ce4b049471f449a0180a6bc89c4a985edd84e3696d3ddccf74bf8c47526c0000cc4b15b6da1f3aa68c8e7eda3796c2200b11fa2af42800be35e4bc7f5d1c0x20b8f3e92b906495d6278bb2884fc8aad156ccfaac396cb8c22ab07c62ecdaa937e07d0e7b46efc526edb0fbe7f4d7010e11a9960fd84865965e359bc3d22d261c0x91b46861a42cc8df7083b41f8ecb2775461c2cac140d75439d705b50b7e7107d4767ce854bdf09bbbb64bfbba327b17c7926ea353b5cc010fe703fd86564aeb11c"
+  }
+ ],
+ "answer": "applied"
+}

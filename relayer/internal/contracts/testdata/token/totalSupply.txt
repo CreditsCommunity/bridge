@@ -1,0 +1,6 @@
+{"args":[],"type":"string","ret":"0.000000"}
+{"args":[],"type":"string","ret":"420.200000"}
+{"args":[],"type":"string","ret":"440.200000"}
+{"args":[],"type":"string","ret":"740.200000"}
+{"args":[],"type":"string","ret":"890.400000"}
+{"args":[],"type":"string","ret":"920.400000"}

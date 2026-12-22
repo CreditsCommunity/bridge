@@ -1,0 +1,2 @@
+{"args":[{"v_long":0},{"v_int":2}],"type":"string","ret":""}
+{"args":[{"v_long":0},{"v_int":2}],"type":"string","ret":"0|1|0xbd82aa29f41f9a2ea0118ae7f1a447c1ea6d42467c522b692836605aec247052|7991001|60000|1700000000000|0\n1|1|0x466baa945e5110b2ecde976044b004620abfc3a59cca98901647051ebd7d7d7c|1997001|0|1700000000000|0"}

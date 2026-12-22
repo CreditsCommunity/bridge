@@ -1,0 +1,7 @@
+{"args":[],"type":"string","ret":"{\"state\":0,\"copyNonce\":-1,\"n\":0,\"t\":0,\"blocked\":false,\"records\":0,\"nextId\":0}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":0,\"n\":5,\"t\":3,\"blocked\":false,\"records\":0,\"nextId\":0}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":1,\"n\":6,\"t\":4,\"blocked\":false,\"records\":0,\"nextId\":0}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":1,\"n\":6,\"t\":4,\"blocked\":false,\"records\":9,\"nextId\":9}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":3,\"n\":4,\"t\":3,\"blocked\":false,\"records\":10,\"nextId\":10}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":4,\"n\":3,\"t\":2,\"blocked\":false,\"records\":10,\"nextId\":10}"}
+{"args":[],"type":"string","ret":"{\"state\":3,\"copyNonce\":5,\"n\":2,\"t\":2,\"blocked\":true,\"records\":12,\"nextId\":12}"}

@@ -1,0 +1,3 @@
+{"args":[{"v_long":0},{"v_int":2}],"type":"string","ret":""}
+{"args":[{"v_long":999999},{"v_int":2}],"type":"string","ret":""}
+{"args":[{"v_long":0},{"v_int":2}],"type":"string","ret":"0|0|1|DZKUGsE1atcDqHHuamg4xKmKL4akmoTeZmHWNVbncvnd|7.991001|1700000000000\n1|1|1|DZKUGsE1atcDqHHuamg4xKmKL4akmoTeZmHWNVbncvnd|1.997001|1700000000000"}

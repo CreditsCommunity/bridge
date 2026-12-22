@@ -1,0 +1,1 @@
+{"args":[{"v_long":0},{"v_int":0},{"v_string":"0x2222222222222222222222222222222222222222"},{"v_big_decimal":"49.950000"},{"v_string":""},{"v_string":""}],"type":"string","ret":"0xf072353669a2d006a604199f8ee8c3faa000f52fc98225f6ed2c4007047ae5cd"}

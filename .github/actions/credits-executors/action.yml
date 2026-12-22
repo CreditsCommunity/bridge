@@ -1,0 +1,62 @@
+name: Credits executors
+description: >
+  Fetch the official executor 1518 (mainnet release 4.2.532.0, with its JDK 11) and the community
+  executor of a CreditsCommunity/node release, and export OFFICIAL_JAR, COMMUNITY_JAR and PROBE_JDK.
+  Used by the probes and contract workflows. Needs actions/checkout first.
+
+inputs:
+  community-release:
+    description: CreditsCommunity/node release tag of the community executor
+    default: community-v4.2.532-community.16
+  community-asset:
+    description: Release asset holding the community executor
+    default: credits-node-4.2.532-community.16-linux-x64.tar.gz
+  github-token:
+    description: Token for gh release download
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    # the executor of the official mainnet release (the one most operators run), with its JDK
+    - name: Restore official executor
+      id: cache-official
+      uses: actions/cache@v4
+      with:
+        path: official
+        key: contract-executor-mainnet-4.2.532.0-v2
+
+    - name: Fetch official executor
+      if: steps.cache-official.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        curl -sSfL -o release.tar.gz \
+          https://github.com/CREDITSCOM/node/releases/download/mainnet-4.2.532.0/Ubuntu20_Mainnet-4.2.532.0.tar.gz
+        mkdir -p official
+        tar -xzf release.tar.gz -C official
+        rm -rf official/csnode/javafx-sdk-13 release.tar.gz
+
+    - name: Fetch community executor
+      shell: bash
+      run: |
+        gh release download "$COMMUNITY_RELEASE" -R CreditsCommunity/node -p "$COMMUNITY_ASSET" -p SHA256SUMS
+        grep " $COMMUNITY_ASSET\$" SHA256SUMS | sha256sum -c
+        mkdir -p community
+        tar -xzf "$COMMUNITY_ASSET" -C community
+        rm "$COMMUNITY_ASSET" SHA256SUMS
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        COMMUNITY_RELEASE: ${{ inputs.community-release }}
+        COMMUNITY_ASSET: ${{ inputs.community-asset }}
+
+    - name: Locate executors
+      shell: bash
+      run: |
+        official=$(find "$PWD/official" -type f -name contract-executor.jar | head -1)
+        community=$(find "$PWD/community" -type f -name contract-executor.jar | head -1)
+        jdk=$(find "$PWD/official" -maxdepth 3 -type d -name 'java-11-openjdk*' | head -1)
+        test -n "$official" && test -n "$community" && test -n "$jdk"
+        for j in "$official" "$community"; do echo "$j: $(unzip -p "$j" META-INF/MANIFEST.MF | grep -i ImplementationVersion)"; done
+        echo "OFFICIAL_JAR=$official" >> "$GITHUB_ENV"
+        echo "COMMUNITY_JAR=$community" >> "$GITHUB_ENV"
+        echo "PROBE_JDK=$jdk" >> "$GITHUB_ENV"

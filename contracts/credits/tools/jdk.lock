@@ -1,0 +1,6 @@
+# The one JDK tools/build.py compiles with (global constraints: Temurin 11.0.25+9, javac --release 11 -g:none).
+# build.py downloads the archive into ~/.cache/credits-jdk, checks TEMURIN_11_SHA256 and never uses a system javac.
+# The sha256 is Adoptium's published one (<archive>.sha256.txt next to the release asset).
+TEMURIN_11_VERSION=11.0.25+9
+TEMURIN_11_URL=https://github.com/adoptium/temurin11-binaries/releases/download/jdk-11.0.25%2B9/OpenJDK11U-jdk_x64_linux_hotspot_11.0.25_9.tar.gz
+TEMURIN_11_SHA256=191baa2e052627614022171400a917d28f0987dc54da48aaf07b06f552bb9884

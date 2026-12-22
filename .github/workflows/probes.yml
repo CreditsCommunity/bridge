@@ -15,7 +15,7 @@ on:
         default: community-v4.2.532-community.16
   push:
     branches: [main]
-    paths: ['probes/**', '.github/workflows/probes.yml']
+    paths: ['probes/**', '.github/workflows/probes.yml', '.github/actions/credits-executors/**']
 
 concurrency:
   group: probes-${{ github.ref }}
@@ -51,43 +51,11 @@ jobs:
       - name: Thrift interface definitions
         run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
 
-      # the executor of the official mainnet release (the one most operators run), with its JDK
-      - name: Restore official executor
-        id: cache-official
-        uses: actions/cache@v4
+      - name: Executors (official 1518 and community)
+        uses: ./.github/actions/credits-executors
         with:
-          path: official
-          key: contract-executor-mainnet-4.2.532.0-v2
-
-      - name: Fetch official executor
-        if: steps.cache-official.outputs.cache-hit != 'true'
-        run: |
-          curl -sSfL -o release.tar.gz \
-            https://github.com/CREDITSCOM/node/releases/download/mainnet-4.2.532.0/Ubuntu20_Mainnet-4.2.532.0.tar.gz
-          mkdir -p official
-          tar -xzf release.tar.gz -C official
-          rm -rf official/csnode/javafx-sdk-13 release.tar.gz
-
-      - name: Fetch community executor
-        run: |
-          gh release download "$COMMUNITY_RELEASE" -R CreditsCommunity/node -p "$COMMUNITY_ASSET" -p SHA256SUMS
-          grep " $COMMUNITY_ASSET\$" SHA256SUMS | sha256sum -c
-          mkdir -p community
-          tar -xzf "$COMMUNITY_ASSET" -C community
-          rm "$COMMUNITY_ASSET"
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-      - name: Locate executors
-        run: |
-          official=$(find "$PWD/official" -type f -name contract-executor.jar | head -1)
-          community=$(find "$PWD/community" -type f -name contract-executor.jar | head -1)
-          jdk=$(find "$PWD/official" -maxdepth 3 -type d -name 'java-11-openjdk*' | head -1)
-          test -n "$official" && test -n "$community" && test -n "$jdk"
-          for j in "$official" "$community"; do echo "$j: $(unzip -p "$j" META-INF/MANIFEST.MF | grep -i ImplementationVersion)"; done
-          echo "OFFICIAL_JAR=$official" >> "$GITHUB_ENV"
-          echo "COMMUNITY_JAR=$community" >> "$GITHUB_ENV"
-          echo "PROBE_JDK=$jdk" >> "$GITHUB_ENV"
+          community-release: ${{ env.COMMUNITY_RELEASE }}
+          community-asset: ${{ env.COMMUNITY_ASSET }}
 
       - name: Python packages
         run: python3 -m pip install --user --quiet --break-system-packages thriftpy2 base58 eth-account

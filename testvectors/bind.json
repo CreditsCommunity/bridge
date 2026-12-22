@@ -1,0 +1,143 @@
+{
+  "format": 1,
+  "domain": {
+    "name": "CreditsUsdcBridgeBind",
+    "version": "1",
+    "chainId": "80002",
+    "separator": "0x4ad6805af78c89b9c108c0d229e0febcb2bfa860a9ac5732bf330aaed690ebf9"
+  },
+  "keys": [
+    {
+      "name": "K1",
+      "privateKey": "0xa1b71be5962217a34dfcadeca8f2f2cbc5c00098d47bb4de4ba5ff725df4c6ca",
+      "address": "0x080c5931ee01f80229fef2909a92607f1947f887"
+    },
+    {
+      "name": "K2",
+      "privateKey": "0x00fb09765f36999ec7a845d5e5ecaf0f74dde67917f123d2c7e9465e779c943b",
+      "address": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2"
+    },
+    {
+      "name": "K3",
+      "privateKey": "0xefedd250985faf16ba0e596a1fbff2669c4cc04d54a7c698b06a51f1e995bc98",
+      "address": "0x1aa1b79753f142e59003696e46e8661e545e2fd0"
+    }
+  ],
+  "vectors": [
+    {
+      "name": "bind-apply",
+      "primaryType": "Bind",
+      "typeString": "Bind(bytes32 nodeWallet,address evmWallet,address evmSigner,bytes32 csReturn,uint256 chainId,bytes32 creditsContract,uint64 nonce)",
+      "typeHash": "0x99a2dd1d410e3d7e0341327110d40d66facb78cbc8845cbc7b72fa9231b3acaf",
+      "message": {
+        "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+        "evmWallet": "0x080c5931ee01f80229fef2909a92607f1947f887",
+        "evmSigner": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+        "csReturn": "0x704a6b7e6975099eda4ccbfdcc2206b7948547a1f7cea1bf8ee5882583c5bbb3",
+        "chainId": "80002",
+        "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+        "nonce": "0"
+      },
+      "structHash": "0x4cfad6d3ea35a2f717b91f667ce961f8923f298802cde258fd7d92b11e763f70",
+      "digest": "0x44323c088dc150bc4c61301fc4662f214ec910f2e1befe4a51ae0d2252790ed1",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0xab2359c77062a5e3a151b179efcce27bfecaf7bc0b5f4c9ae1c76f540a585a16263586a4db7bfc4cb3b003b3b7bbea39343267e19bff94b004ea7e52041f032d1b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0x5c786fe658a1436b59e67b51b4d03de563bdf08417f044d46b585a6bbe6de7c2797904950dd0857f4c836fc11b66fa4fe011e3080eb7c3ceb162c8146003f9281b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "bind-rotate",
+      "primaryType": "Bind",
+      "typeString": "Bind(bytes32 nodeWallet,address evmWallet,address evmSigner,bytes32 csReturn,uint256 chainId,bytes32 creditsContract,uint64 nonce)",
+      "typeHash": "0x99a2dd1d410e3d7e0341327110d40d66facb78cbc8845cbc7b72fa9231b3acaf",
+      "message": {
+        "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+        "evmWallet": "0x080c5931ee01f80229fef2909a92607f1947f887",
+        "evmSigner": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+        "csReturn": "0x704a6b7e6975099eda4ccbfdcc2206b7948547a1f7cea1bf8ee5882583c5bbb3",
+        "chainId": "80002",
+        "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+        "nonce": "1"
+      },
+      "structHash": "0xbe7737646b1deb3aa33d40523d6c0bbcc817e8491bc6c06871b54ddf6069d0ab",
+      "digest": "0xfe69e90c27623c650fe6506ac17ad495a7dff1a1a3a7bb4ec8ea8711339f01f8",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0x2d5e7280c2c0da458d013f0b6f54e4ddac08c5632526702cd1acc8ac3e7ccc4f7bc300813898000096a74514bde522b7ff7e07a9256b117d3fb67ffcd51055071c",
+          "valid": true
+        },
+        {
+          "key": "K3",
+          "signer": "0x1aa1b79753f142e59003696e46e8661e545e2fd0",
+          "sig": "0x52299b4a5a0f1f44dcab6b8081337cbd1e64cde4b645aca4b8e63f22312908311eafe21ba56083b388128fff348486ae95b2cc1484a151814099bc2d890fd3c11b",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "bind-max",
+      "primaryType": "Bind",
+      "typeString": "Bind(bytes32 nodeWallet,address evmWallet,address evmSigner,bytes32 csReturn,uint256 chainId,bytes32 creditsContract,uint64 nonce)",
+      "typeHash": "0x99a2dd1d410e3d7e0341327110d40d66facb78cbc8845cbc7b72fa9231b3acaf",
+      "message": {
+        "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+        "evmWallet": "0x080c5931ee01f80229fef2909a92607f1947f887",
+        "evmSigner": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+        "csReturn": "0x704a6b7e6975099eda4ccbfdcc2206b7948547a1f7cea1bf8ee5882583c5bbb3",
+        "chainId": "80002",
+        "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+        "nonce": "18446744073709551615"
+      },
+      "structHash": "0xfb7e4e991d488bff5d2c6cc684e40a7fb9af72422d924717f358e8ccf77db532",
+      "digest": "0xf962b85b075ed61d9ac164181b3dce325e05469d4e3e166f5be83a46b1446d28",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0x6054c29e2260928c3d0e955fb7737246bd89bb577823a04aec37b4c378f20120421364064f3f625ee652b0a7239763e6bb62d7e138f71a3dad4dd4d3d07ee0061b",
+          "valid": true
+        },
+        {
+          "key": "K2",
+          "signer": "0x846280c04e0b12ea01d08a1328eb6b8f7d0654f2",
+          "sig": "0xdb885b873204b3cd9353cd3d0a8787ac4db882d1d5611dc895234fcb6f9e9fcc32f3b26ba93001c5492aaffdcaa066dc42e20cea424a37701bf60f7b86dd963b1c",
+          "valid": true
+        }
+      ]
+    },
+    {
+      "name": "leave",
+      "primaryType": "Leave",
+      "typeString": "Leave(bytes32 nodeWallet,uint256 chainId,bytes32 creditsContract,uint64 nonce)",
+      "typeHash": "0xd56a82a9a0c24468ac32f60805318cce3df073f8589ddc63d7af60129a605529",
+      "message": {
+        "nodeWallet": "0x0a9a3afa8366cb49eafeac31b2a8df325fc2e7cc8c80c075acec48028a952a48",
+        "chainId": "80002",
+        "creditsContract": "0xe7a66fe32866a9185828c0b5ada09e8651e2fed3b1df9f3c5455ae101c2f06f7",
+        "nonce": "2"
+      },
+      "structHash": "0x1c67c3f5539d543d8a54d2c2cd8f31c13e774b93affbfd04dc1e73651aacf1cd",
+      "digest": "0x9417401d2368e2485e30a81ce9ba28cc3167396f26ec414fee253364d289db00",
+      "signatures": [
+        {
+          "key": "K1",
+          "signer": "0x080c5931ee01f80229fef2909a92607f1947f887",
+          "sig": "0x47afb0c1ba0169e9cd99e08eb3be1a3256ea5de01e77ef6078eaba5455572ace2a6a779b4472118d0bee2966b2e831c9bb7f6c68cff027d6bc800ddcb108569d1c",
+          "valid": true
+        }
+      ]
+    }
+  ]
+}

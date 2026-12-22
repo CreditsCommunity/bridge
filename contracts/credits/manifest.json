@@ -1,0 +1,119 @@
+{
+  "consts": {
+    "EVM_CHAIN_ID": {"type": "long", "default": "137L"},
+    "REGISTRY_KEY": {"type": "String", "default": "\"\""},
+    "SET0_HASH": {"type": "String", "default": "\"\""},
+    "USDC_TOKEN": {"type": "String", "default": "\"\""},
+    "BOND_INITIAL": {"type": "long", "default": "100000L"},
+    "MIN_BOND": {"type": "long", "default": "50000L"},
+    "BOND_MIN_PAYMENT": {"type": "long", "default": "10000L"},
+    "PROBE_PAD": {"type": "long", "default": "0L"},
+    "HOLDER_CAP": {"type": "long", "default": "22000L"},
+    "WITHDRAWAL_BUCKET": {"type": "long", "default": "256L"}
+  },
+  "contracts": {
+    "CsUsdcLib": {
+      "outer": "src/lib/LibOuter.java",
+      "test": true,
+      "prune": false,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Claims", "Json", "Merkle", "Roots", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Flags", "Bind", "VaultView", "Mirror", "Tallies"],
+      "forbid": []
+    },
+    "CsUsdcProbe": {
+      "outer": "src/lib/ProbeOuter.java",
+      "test": true,
+      "consts": ["EVM_CHAIN_ID", "USDC_TOKEN", "PROBE_PAD"],
+      "modules": ["Err", "Enc", "Chan"],
+      "forbid": ["Json"]
+    },
+    "CsUsdcExchange": {
+      "outer": "src/exchange/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Emit", "Book", "Band", "CsClaims", "Pots", "Gate"],
+      "forbid": ["Json", "Decisions"],
+      "types": ["ExchangeCredit", "Payout", "BandDay", "ExchangeDebits"]
+    },
+    "CsUsdcBonds": {
+      "outer": "src/bonds/Outer.java",
+      "wave": 1,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "USDC_TOKEN", "BOND_INITIAL", "MIN_BOND", "BOND_MIN_PAYMENT"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Emit", "Bind", "VaultView", "Bonds"],
+      "forbid": ["Json"],
+      "types": ["VaultView", "RelayerStatus", "Decision", "FalseClaim", "BondClear", "Slashed"],
+      "l6": true
+    },
+    "CsUsdcToken": {
+      "outer": "src/token/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN", "HOLDER_CAP"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "VaultView", "Flags", "Pause", "Ledger"],
+      "forbid": ["Json"],
+      "types": ["VaultView", "MintOrder", "ExchangeDebits", "Decision", "Burn", "ExchangeCredit", "RelayerFlag"],
+      "l6": true
+    },
+    "CsUsdcMint": {
+      "outer": "src/mint/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "VaultView", "Flags", "Mints", "Orders", "MintParams", "Witness", "MintGate"],
+      "forbid": ["Json"],
+      "types": ["VaultView", "Mint", "MintOrder", "Decision", "RelayerFlag", "Participation"]
+    },
+    "CsUsdcCustody": {
+      "outer": "src/custody/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH", "USDC_TOKEN", "WITHDRAWAL_BUCKET"],
+      "modules": ["Err", "Amt", "Enc", "Recs", "Secp", "Claims", "Merkle", "Roots", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Withdrawals", "History", "FalseClaims", "Proof", "CustodyGate"],
+      "forbid": ["Json"],
+      "types": ["Burn", "Decision", "FalseClaim"]
+    },
+    "CsUsdcRegistry": {
+      "outer": "src/registry/Outer.java",
+      "wave": 1,
+      "l6": true,
+      "consts": ["EVM_CHAIN_ID"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Bind", "Registry", "Boot", "Sets", "Versions", "RegistryGate"],
+      "forbid": [],
+      "types": ["RelayerStatus", "BootstrapConditions", "ConditionsDay", "VoteOutcome", "RelayerFlag", "Slashed", "Decision"]
+    },
+    "CsUsdcAttest": {
+      "outer": "src/attest/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Flags", "Mirror", "Tallies", "Trust", "Attest", "Policy", "Outputs"],
+      "forbid": [],
+      "types": ["RelayerStatus", "Decision", "ConditionsDay", "RelayerFlag", "Participation"],
+      "l6": true,
+      "size_target": 95000,
+      "size_note": "Owner decision 2026-12-19 (Task 28): Attest keeps every feature and may exceed the 90,000 B byte-code target (Decision 19); levers applied (L6, shorter error details, text getters instead of JSON); the 100,352 B deploy gate still applies."
+    },
+    "CsUsdcTally": {
+      "outer": "src/tally/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Mirror", "Tallies", "Voters", "Flags", "Digests", "TallyGate"],
+      "forbid": [],
+      "types": ["RelayerStatus", "VoteOutcome", "RelayerFlag", "Participation", "Decision"],
+      "l6": true
+    },
+    "CsUsdcRewards": {
+      "outer": "src/rewards/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Decisions", "Chan", "Core", "Json", "Mirror", "Flags", "RewardsPolicy", "Accounting"],
+      "forbid": [],
+      "types": ["RelayerStatus", "RelayerFlag", "Participation", "Payees", "Payout", "Decision"],
+      "l6": true
+    },
+    "CsUsdcGov": {
+      "outer": "src/gov/Outer.java",
+      "wave": 2,
+      "consts": ["EVM_CHAIN_ID", "REGISTRY_KEY", "SET0_HASH"],
+      "modules": ["Err", "Enc", "Recs", "Secp", "Cert", "Budget", "Copy", "Genesis", "Chan", "Core", "Json", "Gov", "GovParams", "GovGate"],
+      "forbid": [],
+      "types": ["Slashed", "Decision"]
+    }
+  }
+}

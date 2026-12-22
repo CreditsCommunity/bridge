@@ -38,19 +38,21 @@ const (
 	rwMaxPayload = 16 << 10
 	rwMaxBase58  = 44
 	rwMaxTxHex   = 66
-	rwSigHex     = 132
+	rwSigText    = 132
 	// rwMaxOpen bounds the calls kept while their state row is not read, and rwMaxOutcomes the state rows read ahead of
 	// their calls.
 	rwMaxOpen     = 256
 	rwMaxOutcomes = 8192
 )
 
-// rwMintArgs are the parameters of mint and reportMintSigs.
+// rwMintArgs are what is kept of mint and reportMintSigs: the deposit id and the signatures, and of a mint the values
+// sent, when they can be read (Valued).
 type rwMintArgs struct {
 	ID            uint64
+	Sigs          [][]byte
+	Valued        bool
 	To, Tx        [32]byte
 	Amount, Price int64
-	Sigs          [][]byte
 }
 
 // rwCall is one call of a history.
@@ -59,8 +61,8 @@ type rwCall struct {
 	TimeMs      int64
 	State       credits.TxState
 	Method      uint8
-	// Type, Fields and Payload of a relay that parses as a certificate. A call with no Type, or a mint or report with no
-	// Args, cannot be read: if it succeeded, its epoch is not at hand.
+	// Type, Fields and Payload of a relay that parses as a certificate. A relay with no Type, or a mint with no Args,
+	// cannot be read: if it succeeded, its epoch is not at hand.
 	Type, Fields, Payload string      `json:",omitempty"`
 	Epoch                 uint64      `json:",omitempty"` // of closeAccounting
 	Args                  *rwMintArgs `json:",omitempty"`
@@ -177,42 +179,52 @@ func certTypeNamed(name string) (cert.Type, bool) {
 	return 0, false
 }
 
-// mintArgsOf reads the six arguments of mint and reportMintSigs, of the types of mintShape; nil if they cannot be read.
+// mintArgsOf reads the arguments of mint and reportMintSigs, of the types of mintShape; nil if the id or the signatures
+// are not what a successful call can have.
 func mintArgsOf(r credits.ContractTx) *rwMintArgs {
 	p := r.Params
 	id, _ := integer(p[0])
-	if id < 0 || len(*p[1].VString) > rwMaxBase58 || len(*p[4].VString) > rwMaxTxHex ||
-		len(*p[5].VString) > rwMaxWallets*rwSigHex {
+	sigs, ok := signatures(*p[5].VString)
+	if id < 0 || !ok {
 		return nil
 	}
-	to, err := base58.Decode(*p[1].VString)
-	if err != nil || len(to) != 32 {
-		return nil
-	}
-	amount, ok := decimalUnits(*p[2].VBigDecimal, rwMaxDeposit, true)
-	if !ok {
-		return nil
-	}
-	price, ok := decimalUnits(*p[3].VBigDecimal, rwMaxPrice, false)
-	if !ok {
-		return nil
-	}
-	tx, err := hexutil.Decode(*p[4].VString)
-	if err != nil || len(tx) != 32 {
-		return nil
-	}
-	out := &rwMintArgs{ID: uint64(id), To: [32]byte(to), Tx: [32]byte(tx), Amount: amount, Price: price}
-	for _, s := range strings.Split(*p[5].VString, "0x")[1:] {
-		b, err := hexutil.Decode("0x" + s)
-		if err != nil || len(b) != 65 || len(out.Sigs) == rwMaxWallets {
-			return nil
-		}
-		out.Sigs = append(out.Sigs, b)
-	}
-	if len(out.Sigs) == 0 {
-		return nil
+	out := &rwMintArgs{ID: uint64(id), Sigs: sigs}
+	if r.Method == "mint" {
+		out.value(p)
 	}
 	return out
+}
+
+// signatures reads sigs as Cert.signers does: at most 64 of "0x" and 130 lowercase hex digits, end to end.
+func signatures(text string) ([][]byte, bool) {
+	if len(text) == 0 || len(text) > rwMaxWallets*rwSigText || len(text)%rwSigText != 0 {
+		return nil, false
+	}
+	out := make([][]byte, 0, len(text)/rwSigText)
+	for ; text != ""; text = text[rwSigText:] {
+		one := text[:rwSigText]
+		b, err := hexutil.Decode(one)
+		if err != nil || len(b) != 65 || one != hexutil.Encode(b) {
+			return nil, false
+		}
+		out = append(out, b)
+	}
+	return out, true
+}
+
+// value takes the values of a mint sent in a form this relayer reads.
+func (a *rwMintArgs) value(p []*general.Variant) {
+	if len(*p[1].VString) > rwMaxBase58 || len(*p[4].VString) > rwMaxTxHex {
+		return
+	}
+	to, err := base58.Decode(*p[1].VString)
+	amount, ok1 := decimalUnits(*p[2].VBigDecimal, rwMaxDeposit, true)
+	price, ok2 := decimalUnits(*p[3].VBigDecimal, rwMaxPrice, false)
+	tx, err2 := hexutil.Decode(*p[4].VString)
+	if err != nil || len(to) != 32 || !ok1 || !ok2 || err2 != nil || len(tx) != 32 {
+		return
+	}
+	a.Valued, a.To, a.Tx, a.Amount, a.Price = true, [32]byte(to), [32]byte(tx), amount, price
 }
 
 // relayedFact is the certificate a relay carried; ok is false for another call.
@@ -227,7 +239,7 @@ func relayedFact(c rwCall) (cert.Fact, bool) {
 
 // mintFactOf is the Mint certificate of mint and reportMintSigs.
 func mintFactOf(a *rwMintArgs) (cert.Fact, bool) {
-	if a == nil {
+	if a == nil || !a.Valued {
 		return cert.Fact{}, false
 	}
 	f, err := cert.NewMint(a.ID, a.To, units.CsUSDC(a.Amount), units.Price(a.Price), a.Tx)

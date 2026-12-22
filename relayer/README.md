@@ -778,3 +778,27 @@ them again.
 
 A set that too few relayers signed or archived before Registry dropped its members cannot be carried any further, and
 the copies behind it stay at the nonce before.
+
+## Registry facts: statuses, flags, slashes and admission
+
+Four steps (`internal/loops/status.go`, re-derivations in `derive.go`). A fact is kept from its first reading (report
+`facts/<step>`) and signed once that reading is deep, so a source that changes in between loses no change. A reading
+at or before an uncertain block is dropped and made again.
+
+| Step | Signs or calls | Signed only if |
+|---|---|---|
+| `StatusStep` | `RelayerStatus` | it agrees with Registry's record; with no record, only Rejected, Exited, Cancelled |
+| `FlagStep` | `RelayerFlag`, `updateStatus` (once a day per relayer) | this relayer's reading gives the same on/off |
+| `SlashedStep` | `Slashed` | Bonds holds the slash (cursor `nextSlashToCertify`, 256 ids a cycle) |
+| `AdmissionStep` | `ConditionsDay`, `VoteOutcome`, `activate` (once a day) | `getConditions`, `getApplication` agree |
+
+Flag sources are Token (reason 16), Mint (8), Attest (2), Tally (4) and Rewards (1). What cannot be re-derived is not
+signed:
+
+- Tally, reason 4: `getDigests` names mirror slots and no Tally getter says whose a slot is. Never signed
+  (alarm `flag-not-rederived`).
+- A passed `VoteOutcome`: Tally drops the relayer votes when it decides, so `getApplication` cannot show the third of
+  the relayers. Never signed (alarm `vote-outcome-not-rederived`); a rejected one is.
+- Token, reason 16: only the pause episodes this relayer saw. Rewards, reason 1: needs the genesis values.
+
+`getConditions` and `getApplication` cost a call: at most once a day per subject.

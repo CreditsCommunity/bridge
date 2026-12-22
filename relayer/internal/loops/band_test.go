@@ -299,3 +299,44 @@ func TestBandDayWaitsForTodaysStartDeep(t *testing.T) {
 		t.Fatal("not signed")
 	}
 }
+
+// lateBand is Exchange as a relayer sees it when a peer's BandDay lands between its reads: CertDone answers "none" the
+// first time, and the held band is already the peer's.
+type lateBand struct {
+	contracts.Exchange
+	asked  *int
+	landed bool
+}
+
+func (l lateBand) CertDone(ctx context.Context, t cert.Type, key string) (contracts.CertDone, error) {
+	if t != cert.BandDay {
+		return l.Exchange.CertDone(ctx, t, key)
+	}
+	*l.asked++
+	if *l.asked > 1 && l.landed {
+		return contracts.CertDone{State: "applied"}, nil
+	}
+	return contracts.CertDone{State: "none"}, nil
+}
+
+func (l lateBand) Market(ctx context.Context) (contracts.Market, error) {
+	m, err := l.Exchange.Market(ctx)
+	m.Day += 1000 // the band of this day, or a later one, is held: nothing to compute from it
+	return m, err
+}
+
+// TestBandRatchetAlarmAsksCertDoneAgain: a peer's BandDay between the two reads is no false alarm; with none, it is one.
+func TestBandRatchetAlarmAsksCertDoneAgain(t *testing.T) {
+	t.Parallel()
+	for _, landed := range []bool{true, false} {
+		b := newBand(t)
+		b.to(t, 2, time.Hour)
+		asked := 0
+		e := b.Envs[0]
+		e.L.Ten.Exchange = lateBand{e.L.Ten.Exchange, &asked, landed}
+		b.step(t, 0)
+		if got := e.alarm(loops.AlarmBandRatchet); got == landed {
+			t.Fatalf("landed %v: alarm %v", landed, got)
+		}
+	}
+}

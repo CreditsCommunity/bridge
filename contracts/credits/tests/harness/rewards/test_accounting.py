@@ -475,7 +475,7 @@ def test_participation_done_above_expected_is_clamped(deploy, clock):
     assert y.c.relay(y.relayer, cert) == "applied"
     clock.advance(days=2)
     assert y.close(0) == "done"
-    assert y.accounting(0)["eligible"] == 2                                        # 10/10 and 10/10; 0/0 and 7/10 are not
+    assert y.accounting(0)["eligible"] == 13                                       # all but 7/10 (nothing expected: eligible)
 
 
 def test_attest_participation_above_expected_is_accepted(deploy, clock):

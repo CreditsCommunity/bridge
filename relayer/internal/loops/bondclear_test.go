@@ -564,6 +564,14 @@ func TestHintNeverAttributes(t *testing.T) {
 	c.exit(t, 3)
 	c.due(t)
 	c.refused(t, e, 3, "unattributed")
+	// nor does a frame that names the vault, without a trace
+	call := vaultCall(c.W.VaultAddress(), claimCall(t, w.Claim(), c.W.SignClaim(w.Claim(), 0, 1, 2)))
+	e.L.ClaimCalls = func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
+		return []loops.ClaimCall{call}, false, nil
+	}
+	if _, ok, why := c.clearOf(t, e, 3); ok {
+		t.Fatal("granted", why)
+	}
 }
 
 // A source that does not answer marks nothing: the claim waits for it.
@@ -1059,7 +1067,9 @@ func TestSameAtWhateverTheReadingTime(t *testing.T) {
 	c.jump(t, 40*day)
 	first := c.granted(t, a, 3)
 	c.jump(t, day)
-	must(t, c.W.Token(0).ApproveUnpause(ctx, 1, false))
+	for _, i := range []int{0, 1, 2} {
+		must(t, c.W.Token(i).ApproveUnpause(ctx, 1, false))
+	}
 	c.jump(t, day)
 	second := c.granted(t, b, 3)
 	bond := c.bond(t, 3)
@@ -1155,6 +1165,7 @@ func TestPendingPauseOfAPossibleMemberHoldsThePosition(t *testing.T) {
 	for name, registry := range map[string]func(contracts.Registry) contracts.Registry{
 		"of a later set": func(r contracts.Registry) contracts.Registry { return joiner{r, [32]byte{31: 7}} },
 		"a set unread":   func(r contracts.Registry) contracts.Registry { return hashOnly{r} },
+		"of no set":      func(r contracts.Registry) contracts.Registry { return r },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1175,9 +1186,122 @@ func TestPendingPauseOfAPossibleMemberHoldsThePosition(t *testing.T) {
 				Pos credits.Position `json:"pos"`
 			}
 			must(t, json.Unmarshal(raw, &st))
-			if st.Pos.Last.Seq > row.ID.Seq {
+			if passed := st.Pos.Last.Seq > row.ID.Seq; passed != (name == "of no set") {
 				t.Fatal("read past it", st.Pos.Last, row.ID)
 			}
 		})
+	}
+}
+
+// Each of these alone holds a BondClear back, with the histories read.
+func TestBondClearDoubtsAfterTheHistoriesAreRead(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	c.exit(t, 3)
+	c.due(t)
+	c.granted(t, e, 3)
+	wallet := c.W.Identities[3].NodeWallet
+	why := func() string {
+		t.Helper()
+		_, ok, why, err := loops.BondClearOf(ctx, e.L, wallet)
+		must(t, err)
+		if ok {
+			t.Fatal("granted")
+		}
+		return why
+	}
+	view := e.L.View.TokenPause
+	e.L.View.TokenPause = contracts.PauseState{Kind: 1, HasBy: true, By: wallet}
+	if got := why(); got != "pause open on Token" {
+		t.Fatal(got)
+	}
+	e.L.View.TokenPause = view
+	early := *e.L.Finalized
+	early.Time = uint64(c.bond(t, 3).RemovedFromVaultAt/1000 - 1)
+	e.L.Finalized = &early
+	if got := why(); got != "reading the vault up to its removal" {
+		t.Fatal(got)
+	}
+}
+
+// Token's history alone shows a pause of the wallet still open.
+func TestBondClearWaitsForAnEpisodeStillOpenInTheHistory(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	must(t, c.W.Token(3).PauseCall(ctx, "x"))
+	c.exit(t, 3)
+	c.due(t)
+	e.refresh(t)
+	e.L.View.TokenPause = contracts.PauseState{}
+	for range 200 {
+		_, ok, why, err := loops.BondClearOf(ctx, e.L, c.W.Identities[3].NodeWallet)
+		must(t, err)
+		if ok {
+			t.Fatal("granted")
+		}
+		if !strings.Contains(why, "reading") {
+			if why != "pause open on Token" {
+				t.Fatal(why)
+			}
+			return
+		}
+	}
+	t.Fatal("never read")
+}
+
+// Token took an approval of an episode that is not the one read: the reading is wrong, nothing is signed.
+func TestApprovalOfAnotherEpisodeHoldsBondClear(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	must(t, c.W.Token(1).PauseCall(ctx, "x"))
+	rows := c.strangersRelay(t, 50, 5, true)
+	nine := int64(9)
+	rows[0].Method, rows[0].Source = "approveUnpause", c.W.Identities[0].NodeWallet
+	rows[0].Params = []*general.Variant{{VLong: &nine}, credits.VBool(false)}
+	c.W.AdvanceCreditsBlocks(20)
+	c.exit(t, 3)
+	c.due(t)
+	e.L.Chain = merged{c.W.Chain(), c.W.Address(cert.TargetToken), rows}
+	e.refresh(t)
+	for range 20 {
+		_, ok, _, err := loops.BondClearOf(ctx, e.L, c.W.Identities[3].NodeWallet)
+		must(t, err)
+		if ok {
+			t.Fatal("granted")
+		}
+	}
+}
+
+// Nothing after a call still open is replayed, or it would be counted again at the next reading.
+func TestNothingIsReplayedPastAnOpenCall(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	c.exit(t, 3)
+	c.due(t)
+	row := c.strangersRelay(t, 50, 5, false)[0]
+	c.W.AdvanceCreditsBlocks(2)
+	c.jump(t, 0)
+	must(t, c.W.Token(1).PauseCall(ctx, "x"))
+	for _, i := range []int{0, 1, 2} {
+		must(t, c.W.Token(i).ApproveUnpause(ctx, 1, false))
+	}
+	c.W.AdvanceCreditsBlocks(20)
+	c.jump(t, 0)
+	e.L.Chain = merged{c.W.Chain(), c.W.Address(cert.TargetToken), []credits.ContractTx{row}}
+	c.clearOf(t, e, 3)
+	c.clearOf(t, e, 3)
+	raw, _, err := e.Store.Report("token-pauses")
+	must(t, err)
+	var st struct {
+		Pos    credits.Position `json:"pos"`
+		Closed []struct{}       `json:"closed"`
+	}
+	must(t, json.Unmarshal(raw, &st))
+	if len(st.Closed) != 0 || st.Pos.Last.Seq > row.ID.Seq {
+		t.Fatal(string(raw))
 	}
 }

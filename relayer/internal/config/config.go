@@ -103,8 +103,10 @@ type ContractsCfg struct {
 
 // PolygonCfg is the Polygon side.
 type PolygonCfg struct {
-	ChainID          uint64   `toml:"chain_id"`
-	Vault            string   `toml:"vault"` // empty before the genesis
+	ChainID uint64 `toml:"chain_id"`
+	Vault   string `toml:"vault"` // empty before the genesis
+	// VaultDeployBlock is the block the vault was deployed in: the deposit scan starts there.
+	VaultDeployBlock uint64   `toml:"vault_deploy_block"`
 	RPC              []string `toml:"rpc"`
 	SignerKeyFile    string   `toml:"signer_key_file"`
 	SubmitterKeyFile string   `toml:"submitter_key_file"`
@@ -253,6 +255,10 @@ func (c Config) Validate() error {
 	}
 	if c.Polygon.Vault != "" && !isAddress(c.Polygon.Vault) {
 		bad("polygon.vault", "not a 0x address")
+	}
+	// without it the deposit scan would start at block 0
+	if c.Polygon.Vault != "" && c.Polygon.VaultDeployBlock == 0 && c.Polygon.ChainID != devChainID {
+		bad("polygon.vault_deploy_block", "not set")
 	}
 	validateRPC(c.Polygon.RPC, bad)
 	if !isAddress(c.Polygon.PolygonWallet) {

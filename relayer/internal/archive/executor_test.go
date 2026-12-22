@@ -4,6 +4,7 @@ package archive
 // "java" script the way java is, serving the executor's Thrift service.
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
@@ -281,4 +282,43 @@ func abiHasNet(t *testing.T) bool {
 	_, err = fmt.Sscanf(string(data), "%d.%d", &major, &minor)
 	must(t, err)
 	return major > 6 || major == 6 && minor >= 7
+}
+
+// The community jar's manifest names its libraries beside it (Class-Path: sc-api-support.jar logback.xml):
+// those are readable, and nothing else of that directory.
+func TestExecutorMayReadTheClassPathOfItsJarOnly(t *testing.T) {
+	landlockABI(t)
+	dir := t.TempDir()
+	jar := filepath.Join(dir, "contract-executor.jar")
+	f, err := os.Create(jar)
+	must(t, err)
+	z := zip.NewWriter(f)
+	m, err := z.Create("META-INF/MANIFEST.MF")
+	must(t, err)
+	// a manifest line is folded at 72 bytes; an entry may not lead out of the directory
+	_, err = m.Write([]byte("Manifest-Version: 1.0\r\nMain-Class: x\r\nClass-Path: sc-api-su\r\n pport.jar logback.xml ../outside\r\n  absent.jar\r\n\r\n"))
+	must(t, err)
+	must(t, z.Close())
+	must(t, f.Close())
+	outside := filepath.Join(filepath.Dir(dir), "outside")
+	must(t, os.WriteFile(outside, []byte("no"), 0o600))
+	defer os.Remove(outside)
+	for _, name := range []string{"sc-api-support.jar", "logback.xml", "NodePrivate.txt"} {
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("content of "+name), 0o600))
+	}
+	work := t.TempDir()
+	out, err := os.Create(filepath.Join(work, "out"))
+	must(t, err)
+	defer out.Close()
+	cmd := exec.Command("/bin/bash", "-c", "cd "+dir+"; for f in contract-executor.jar sc-api-support.jar logback.xml "+
+		"NodePrivate.txt ../outside; do head -c 1 $f >/dev/null 2>&1 && echo $f; done")
+	cmd.Dir, cmd.Env, cmd.Stdout = work, []string{}, out
+	done, err := startConfined(cmd, executorConfinement(config.ReplayCfg{JDK: t.TempDir(), ExecutorJar: jar}, work, 1, 2))
+	must(t, err)
+	<-done
+	got, err := os.ReadFile(out.Name())
+	must(t, err)
+	if want := "contract-executor.jar\nsc-api-support.jar\nlogback.xml\n"; string(got) != want {
+		t.Errorf("readable: %q, want %q", got, want)
+	}
 }

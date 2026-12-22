@@ -305,3 +305,12 @@ jobs:
           cd relayer
           REPLAY_HISTORY="$RUNNER_TEMP/replay" REPLAY_JAR="$COMMUNITY_JAR" REPLAY_JDK="$PROBE_JDK" \
             go test -tags replay -v -count=1 -timeout 30m -run TestReplayRealContracts ./internal/archive
+
+      - name: Upload the histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 7
+          name: replay-histories-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay/*.json
+          if-no-files-found: ignore

@@ -325,7 +325,7 @@ the hash of the `.java`, so the relayer compares byte code with your build and d
 inherited environment, a temporary working directory, a 768 MB heap, CPU, file size and descriptor limits. Without
 root it is confined by Linux Landlock, and the replay refuses to run on a kernel without it (5.13 or later):
 
-- files: read and execute the JDK, the jar, `/usr`, `/lib`, `/proc` and a few files a JVM reads under `/etc`;
+- files: read and execute the JDK, the jar and the files its manifest's `Class-Path` names beside it, `/usr`, `/lib`, `/proc` and a few files a JVM reads under `/etc`;
   write only its working directory. The key directory is out of reach (it may not be in one of those trees);
 - TCP (kernel 6.7 or later): it may only listen on `replay.port` and connect to the relayer's stub of the node.
 

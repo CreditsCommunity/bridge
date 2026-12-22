@@ -5,10 +5,12 @@ package archive
 // directory, limits on time and memory, its own process group and is killed with the relayer.
 
 import (
+	"archive/zip"
 	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -123,6 +125,41 @@ func portIsFree(port int) error {
 	return l.Close()
 }
 
+// classPath is the files the manifest of jar loads from the jar's directory (the community executor names
+// sc-api-support.jar there). Entries that lead elsewhere are left out; a jar that cannot be read names none,
+// and java will not start on it.
+func classPath(jar string) []string {
+	z, err := zip.OpenReader(jar)
+	if err != nil {
+		return nil
+	}
+	defer z.Close()
+	f, err := z.Open("META-INF/MANIFEST.MF")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 1<<16))
+	if err != nil {
+		return nil
+	}
+	// a long line goes on in lines that start with a space
+	text := strings.NewReplacer("\r\n ", "", "\n ", "", "\r\n", "\n").Replace(string(data))
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		entries, ok := strings.CutPrefix(line, "Class-Path:")
+		if !ok {
+			continue
+		}
+		for _, e := range strings.Fields(entries) {
+			if filepath.IsLocal(e) {
+				out = append(out, filepath.Join(filepath.Dir(jar), e))
+			}
+		}
+	}
+	return out
+}
+
 // executorConfinement is what the JVM may touch: its own code, what a JVM reads of the system and its working
 // directory; TCP only to listen on its port and to reach the stub.
 func executorConfinement(cfg config.ReplayCfg, work string, port, stubPort int) confinement {
@@ -131,7 +168,8 @@ func executorConfinement(cfg config.ReplayCfg, work string, port, stubPort int) 
 		"/etc/localtime", "/etc/timezone", "/etc/nsswitch.conf", "/etc/hosts", "/etc/passwd"}
 	// a distribution's JDK reads its configuration under /etc
 	javas, _ := filepath.Glob("/etc/java*")
-	return confinement{readOnly: append(read, javas...), readWrite: []string{work, "/dev/null"},
+	read = append(append(read, javas...), classPath(cfg.ExecutorJar)...)
+	return confinement{readOnly: read, readWrite: []string{work, "/dev/null"},
 		bindPorts: []uint16{uint16(port)}, connectPorts: []uint16{uint16(stubPort)}}
 }
 

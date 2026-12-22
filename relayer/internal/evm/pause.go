@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +29,21 @@ type PauseLane struct {
 	// maxPauseGas the account needs MaxCost("pause"): with
 	// ErrInsufficientFunds, the submitter needs funds.
 	Gas uint64
-	Err error // nil: the source accepted it
+	// ShortOfFunds: the source refused the full limit for lack of funds, whatever became of the lane after.
+	ShortOfFunds bool
+	Err          error // nil: the source accepted it
+}
+
+// PauseStateStore is a SentLog that keeps the submitter's last agreed answer on pauses, so that it lasts a restart.
+type PauseStateStore interface {
+	LoadPauseState() (block, whitelistAt uint64, ok bool, err error)
+	SavePauseState(block, whitelistAt uint64) error
+}
+
+// Poker applies the vault's matured pending changes, so that a pause stays cheap.
+type Poker interface {
+	// PokeMatured sends pokePending if a pending cap, daily cap or whitelist has matured, and says whether it did.
+	PokeMatured(ctx context.Context) (bool, error)
 }
 
 // PauseSubmitter is a Submitter that says what each source made of a pause.
@@ -68,9 +83,23 @@ func (s *submitter) RefreshPauseState(ctx context.Context) (bool, error) {
 		if next.block >= s.vaultState.block { // not an older block
 			s.vaultState = next
 		}
+		kept, store := s.vaultState, s.log
 		s.mu.Unlock()
+		if p, ok := store.(PauseStateStore); ok {
+			err = p.SavePauseState(kept.block, kept.whitelistAt)
+		}
 	}
 	return s.pauseGas(0) == maxPauseGas, err
+}
+
+// smallToo reports that the full limit of this deadline is only for want of knowledge: nothing was read, or what was
+// read is too old. A whitelist known to mature is no such case.
+func (s *submitter) smallToo(deadline uint64) bool {
+	until := max(uint64(s.now().Add(pauseHorizon).Unix()), deadline)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.vaultState
+	return (v.block == 0 || until >= v.block+changeDelay) && (v.whitelistAt == 0 || v.whitelistAt > until)
 }
 
 // readPauseState reads the pending whitelist at a finalized block. Pending caps
@@ -152,7 +181,9 @@ func (s *submitter) SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLan
 	}
 	// the same message signed by another is another update
 	q := request{kind: u.Kind, id: crypto.Keccak256Hash(data), data: data}
-	q.gas = s.pauseGas(u.Message.(eip712.Pause).Deadline) // calldata checked the type
+	deadline := u.Message.(eip712.Pause).Deadline // calldata checked the type
+	q.gas = s.pauseGas(deadline)
+	q.small = q.gas == maxPauseGas && s.smallToo(deadline)
 	s.pausing.Add(1)
 	defer s.pausing.Add(-1)
 	s.pauses.Add(1)
@@ -261,7 +292,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 	if ok && last.tx.Nonce() == nonce {
 		paid := last.tx.GasPrice()
 		switch {
-		case last.id == q.id && last.tx.Gas() >= q.gas && (want == nil || raisedPrice(paid).Cmp(maxPauseGasPrice) > 0 ||
+		case last.id == q.id && (last.tx.Gas() >= q.gas || q.small) && (want == nil || raisedPrice(paid).Cmp(maxPauseGasPrice) > 0 ||
 			want.Cmp(paid) <= 0 && s.now().Sub(last.at) < pauseReplaceAfter):
 			reoffer = last.tx
 		case want != nil: // stuck, too small, or another pause
@@ -276,7 +307,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 	}
 
 	// held: the source may have an earlier transaction of this pause
-	reread, held := false, reoffer != nil
+	reread, held, gas := false, reoffer != nil, q.gas
 	defer func() {
 		if held && out.Err != nil {
 			out.Err = fmt.Errorf("%w: %w", ErrSendUnknown, out.Err)
@@ -287,7 +318,9 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 		var before *SentTx
 		if fresh {
 			var err error
-			if tx, before, err = s.signPause(q, nonce, price); err != nil {
+			at := q
+			at.gas = gas
+			if tx, before, err = s.signPause(at, nonce, price); err != nil {
 				out.Err = err
 				return
 			}
@@ -317,6 +350,14 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			return
 		}
 		held = held || may
+		if refusedCost(err) && tx.Gas() == maxPauseGas {
+			out.ShortOfFunds = errors.Is(err, ErrInsufficientFunds)
+			// one more offer at the small limit, when the full one is only for want of knowledge
+			if q.small && gas == maxPauseGas && ctx.Err() == nil {
+				gas = minPauseGas
+				continue
+			}
+		}
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -334,6 +375,13 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			return
 		}
 	}
+}
+
+// refusedCost reports a source that refused a transaction for what it can cost: the account's funds or the fee cap
+// of the RPC.
+func refusedCost(err error) bool {
+	return errors.Is(err, ErrInsufficientFunds) ||
+		errors.Is(err, ErrRejected) && strings.Contains(err.Error(), "exceeds the configured cap")
 }
 
 // signPause signs a pause and records it; before is what was at the nonce. The

@@ -1,0 +1,374 @@
+package loops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+)
+
+// The relayer's POL account: it sends every signed vault update that reached its signatures (spec 7.6), the gas is
+// refunded by the vault's gas pool, and it keeps what a pause needs ready.
+
+const (
+	// AlarmPolLow is a submitter below min_submitter_pol.
+	AlarmPolLow = "pol-low"
+	// AlarmPauseFunds is a pause that needs the full gas and finds the submitter short of POL: critical.
+	AlarmPauseFunds = "pause-submitter-funds"
+)
+
+const (
+	submitJitter = 2 * time.Minute
+	submitAgain  = 5 * time.Minute
+	// estimated cost of an update, to tell an account that cannot pay it: gas units at estimatePrice.
+	estimateGas, estimateSetGas = 500_000, 1_500_000
+	estimatePriceGwei           = 100
+	// pauseLife is how long a signed pause may be applied (the vault takes at most an hour).
+	pauseLife = 1800
+	pauseWait = 7 * 24 * 3600
+)
+
+// SubmitterStep keeps the pause path ready and submits, after a random 0-120 s, each vault update whose signatures
+// reached what the vault asks and that the vault has not applied.
+func SubmitterStep(ctx context.Context, e *Env) error {
+	if e.Submitter == nil || e.Vault == nil || e.Finalized == nil {
+		return nil
+	}
+	e.keepPauseReady(ctx)
+	var errs []error
+	balance, err := e.Submitter.Balance(ctx)
+	if err != nil {
+		errs = append(errs, e.evmError(err))
+		balance = nil
+	} else if min, ok := polWei(e.Cfg.Polygon.MinSubmitterPOL); ok && balance.Cmp(min) < 0 {
+		e.alarm(AlarmPolLow, "address", e.Submitter.Address(), "wei", balance)
+	}
+	for _, kind := range updateKinds {
+		if err := e.submitUpdate(ctx, kind, balance); err != nil {
+			errs = append(errs, fmt.Errorf("loops: submit %s: %w", kind, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// polWei reads a decimal POL amount.
+func polWei(s string) (*big.Int, bool) {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || r.Sign() < 0 {
+		return nil, false
+	}
+	r.Mul(r, new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)))
+	return new(big.Int).Quo(r.Num(), r.Denom()), true
+}
+
+// keepPauseReady refreshes what the submitter knows of the vault's pending changes and has a matured one applied,
+// so that a pause stays cheap.
+func (e *Env) keepPauseReady(ctx context.Context) {
+	if p, ok := e.Submitter.(evm.PauseSubmitter); ok {
+		if _, err := p.RefreshPauseState(ctx); err != nil {
+			e.log().Warn("submitter: pause state", "error", err)
+		}
+	}
+	if p, ok := e.Submitter.(evm.Poker); ok {
+		if _, err := p.PokeMatured(ctx); err != nil {
+			e.log().Warn("submitter: pokePending", "error", err)
+		}
+	}
+}
+
+// signersNeeded is how many of the vault's set must sign kind. The founder rules have no getter: the submitter's
+// simulation refuses those short of them, at no cost.
+func (e *Env) signersNeeded(ctx context.Context, kind string, members int) (int, error) {
+	switch kind {
+	case vaultSignerSet:
+		return members/2 + 1, nil
+	case "founderremoval", "founderremovalcancel", "whitelist":
+		return 1, nil
+	}
+	t, u, err := e.Vault.Thresholds(ctx, e.Finalized.Number.Uint64())
+	if err != nil {
+		return 0, e.evmError(err)
+	}
+	if kind == "unpause" {
+		return u, nil
+	}
+	return t, nil
+}
+
+// due reports whether kind can still be applied by the vault.
+func (e *Env) due(ctx context.Context, kind string) (bool, error) {
+	block := e.Finalized.Number.Uint64()
+	switch kind {
+	case "unpause":
+		paused, _, err := e.Vault.Paused(ctx, block)
+		if err != nil {
+			return false, e.evmError(err)
+		}
+		return paused, nil
+	case "block", "migration":
+		v, err := e.Vault.Values(ctx, block)
+		if err != nil {
+			return false, e.evmError(err)
+		}
+		return v.WithdrawOnly == (kind == "migration"), nil
+	}
+	return true, nil
+}
+
+func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) error {
+	if ok, err := e.due(ctx, kind); !ok || err != nil {
+		return err
+	}
+	nonce, err := e.nextNonce(ctx, kind)
+	if err != nil {
+		return err
+	}
+	_, set, err := e.Vault.Signers(ctx, e.Finalized.Number.Uint64())
+	if err != nil {
+		return e.evmError(err)
+	}
+	members := map[common.Address]bool{}
+	for _, a := range set {
+		members[a] = true
+	}
+	need, err := e.signersNeeded(ctx, kind, len(set))
+	if err != nil {
+		return err
+	}
+	found, err := e.updates(ctx, kind, nonce, members)
+	if err != nil {
+		return err
+	}
+	var best *updateCandidate
+	for _, c := range found {
+		if len(c.sigs) >= need && (best == nil || len(c.sigs) > len(best.sigs)) {
+			best = c
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	name := "submit/" + kind + "-" + strconv.FormatUint(nonce, 10)
+	now := e.Clock.Now().UnixMilli()
+	var at int64
+	if err := e.loadReport(name, &at); err != nil {
+		return err
+	}
+	if at == 0 {
+		at = now + 1 + e.Rand.Int63n(submitJitter.Milliseconds())
+		return e.saveReport(name, at)
+	}
+	if now < at {
+		return nil
+	}
+	gas := int64(estimateGas)
+	if kind == vaultSignerSet {
+		gas = estimateSetGas
+	}
+	cost := new(big.Int).Mul(big.NewInt(gas*estimatePriceGwei), big.NewInt(1_000_000_000))
+	if balance == nil || balance.Cmp(cost) < 0 {
+		return nil
+	}
+	if err := e.saveReport(name, now+submitAgain.Milliseconds()); err != nil {
+		return err
+	}
+	_, err = e.Submitter.Submit(ctx, evm.SignedUpdate{Kind: kind, Message: best.message, Sigs: sortedSigs(best.sigs)})
+	switch {
+	case errors.Is(err, evm.ErrSendUnknown), errors.Is(err, evm.ErrPauseFirst):
+		e.log().Warn("submitter", "kind", kind, "nonce", nonce, "error", err)
+		return nil
+	case errors.Is(err, evm.ErrReverted):
+		e.log().Warn("submitter: the vault refuses", "kind", kind, "nonce", nonce, "error", err)
+		return nil
+	}
+	return err
+}
+
+// ---- pause -----------------------------------------------------------------------------------
+
+// PauseStep is the pause wiring for the watchdog (Task 26): call it every cycle, with wanted while a reason to pause
+// stands. It signs one pause at a time, only when the vault's agreed state allows this relayer one (not paused, or a
+// second pauser; cooldown and ban over; nonce pauseNonces + 1), and offers the same signed message every cycle until
+// the vault shows it. The balance never holds a pause back and nothing is simulated. The effect is read from the vault,
+// never from a transaction hash.
+func PauseStep(ctx context.Context, e *Env, wanted bool) error {
+	if !wanted || e.Submitter == nil || e.Vault == nil || e.Finalized == nil || e.Signer == nil {
+		return nil
+	}
+	block, now := e.Finalized.Number.Uint64(), e.Finalized.Time
+	signer := e.Self.Signer
+	used, err := e.Vault.PauseNonce(ctx, signer, block)
+	if err != nil {
+		return e.evmError(err)
+	}
+	nonce := used + 1
+	ok, err := e.mayPause(ctx, block, now)
+	if !ok || err != nil {
+		return err
+	}
+	hash, deadline, sig, found, err := e.Store.PauseSig(signer, nonce)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if !found || now > deadline {
+		m := eip712.Pause{Nonce: nonce, Deadline: now + pauseLife}
+		var digest [32]byte
+		if hash, digest, err = e.hashMessage(m); err != nil {
+			return err
+		}
+		if sig, err = e.Signer.SignDigest(digest); err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+		deadline = m.Deadline
+		if err := e.Store.RecordPauseSig(signer, nonce, deadline, hash, sig, now); err != nil {
+			return fmt.Errorf("loops: pause %d: %w", nonce, err)
+		}
+	}
+	m := eip712.Pause{Nonce: nonce, Deadline: deadline}
+	if h, _, err := e.hashMessage(m); err != nil || h != hash {
+		return errors.Join(errors.New("loops: the recorded pause is not of its hash"), err)
+	}
+	u := evm.SignedUpdate{Kind: "pause", Message: m, Sigs: [][65]byte{sig}}
+	p, ok := e.Submitter.(evm.PauseSubmitter)
+	if !ok {
+		_, err = e.Submitter.Submit(ctx, u)
+		return err
+	}
+	lanes, _, err := p.SubmitPause(ctx, u)
+	if slices.ContainsFunc(lanes, func(l evm.PauseLane) bool { return l.ShortOfFunds }) {
+		e.alarm(AlarmPauseFunds, "critical", true, "address", e.Submitter.Address(), "wei", evm.MaxCost("pause"))
+	}
+	if errors.Is(err, evm.ErrSendUnknown) {
+		e.log().Warn("pause", "nonce", nonce, "error", err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("loops: pause %d: %w", nonce, err)
+	}
+	return nil
+}
+
+// mayPause reads whether the vault would take a pause of this relayer now.
+func (e *Env) mayPause(ctx context.Context, block, now uint64) (bool, error) {
+	_, set, err := e.Vault.Signers(ctx, block)
+	if err != nil {
+		return false, e.evmError(err)
+	}
+	if !slices.Contains(set, e.Self.Signer) {
+		return false, nil
+	}
+	last, err := e.Vault.LastPauseByNodeWallet(ctx, e.Self.NodeWallet, block)
+	if err != nil {
+		return false, e.evmError(err)
+	}
+	banned, err := e.Vault.PauseBannedUntil(ctx, e.Self.NodeWallet, block)
+	if err != nil {
+		return false, e.evmError(err)
+	}
+	if last != 0 && now < last+pauseWait || now < banned {
+		return false, nil
+	}
+	paused, _, err := e.Vault.Paused(ctx, block)
+	if err != nil {
+		return false, e.evmError(err)
+	}
+	if !paused {
+		return true, nil
+	}
+	pausers, err := e.Vault.EpisodePausers(ctx, block)
+	if err != nil {
+		return false, e.evmError(err)
+	}
+	return !slices.Contains(pausers, e.Self.NodeWallet), nil
+}
+
+// ---- sent log --------------------------------------------------------------------------------
+
+// sentLog keeps the submitter's transactions in the store, so that a restart knows what is pending.
+type sentLog struct{ e StoreAPI }
+
+const (
+	sentIndex = "sentlog"
+	pauseKept = "submitter/pauseState"
+)
+
+// NewSentLog is the evm.SentLog, and the evm.PauseStateStore, of the relayer's store.
+func NewSentLog(s StoreAPI) evm.SentLog { return sentLog{s} }
+
+func (l sentLog) env() *Env { return &Env{Store: l.e} }
+
+func sentName(nonce uint64) string { return sentIndex + "/" + strconv.FormatUint(nonce, 10) }
+
+func (l sentLog) nonces() (n []uint64, err error) {
+	err = l.env().loadReport(sentIndex, &n)
+	return n, err
+}
+
+func (l sentLog) Load() ([]evm.SentTx, error) {
+	nonces, err := l.nonces()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]evm.SentTx, 0, len(nonces))
+	for _, n := range nonces {
+		var t evm.SentTx
+		if err := l.env().loadReport(sentName(n), &t); err != nil {
+			return nil, err
+		}
+		if t.Tx == nil || t.Nonce != n {
+			return nil, fmt.Errorf("loops: sent log: no record of nonce %d", n)
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// Save writes the record before the index, so that an index entry always has one.
+func (l sentLog) Save(t evm.SentTx) error {
+	if err := l.env().saveReport(sentName(t.Nonce), t); err != nil {
+		return err
+	}
+	nonces, err := l.nonces()
+	if err != nil {
+		return err
+	}
+	if slices.Contains(nonces, t.Nonce) {
+		return nil
+	}
+	nonces = append(nonces, t.Nonce)
+	slices.Sort(nonces)
+	return l.env().saveReport(sentIndex, nonces)
+}
+
+func (l sentLog) Delete(nonce uint64) error {
+	nonces, err := l.nonces()
+	if err != nil {
+		return err
+	}
+	nonces = slices.DeleteFunc(nonces, func(n uint64) bool { return n == nonce })
+	if err := l.env().saveReport(sentIndex, nonces); err != nil {
+		return err
+	}
+	if err := l.e.DeleteReport(sentName(nonce)); err != nil {
+		return fmt.Errorf("loops: sent log: %w", err)
+	}
+	return nil
+}
+
+func (l sentLog) LoadPauseState() (block, whitelistAt uint64, ok bool, err error) {
+	var v struct{ Block, WhitelistAt uint64 }
+	err = l.env().loadReport(pauseKept, &v)
+	return v.Block, v.WhitelistAt, v.Block != 0, err
+}
+
+func (l sentLog) SavePauseState(block, whitelistAt uint64) error {
+	return l.env().saveReport(pauseKept, struct{ Block, WhitelistAt uint64 }{block, whitelistAt})
+}

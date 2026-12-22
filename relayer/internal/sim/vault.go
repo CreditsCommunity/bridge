@@ -16,7 +16,7 @@ import (
 )
 
 // The vault (contracts/evm/src/UsdcVault.sol, spec 6). Time is the block time of the head Polygon block in seconds.
-// The gas pool and refunds are not modelled.
+// The gas pool, the refunds and setSubmitter are in pause.go.
 
 const (
 	vaultDelayThreshold = 1_000_000_000 // 1,000 USDC
@@ -87,6 +87,9 @@ type vaultState struct {
 	pauseNonces        map[common.Address]uint64
 	lastPauseBy        map[[32]byte]int64
 	bannedUntil        map[[32]byte]int64
+
+	pool, gasFee, poolTarget, maxPerTx, maxPerHour, refundHour, refunded int64
+	submitterOf                                                          map[common.Address]common.Address
 
 	claimed           map[uint64]bool
 	window, undelayed hourWindow
@@ -290,6 +293,9 @@ func (w *World) deposit(to [32]byte, amount int64, maxPrice uint64, old bool) (i
 			vthrow("MaxPriceTooHigh")
 		case s.userUsdc+amount > s.effectiveCap():
 			vthrow("CapExceeded")
+		}
+		if s.pool < s.poolTarget {
+			s.pool += s.gasFee // a depositor sends the current gas fee
 		}
 		id = s.nextDepositID
 		s.nextDepositID++

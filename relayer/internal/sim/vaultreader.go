@@ -152,6 +152,9 @@ func (s submitter) Submit(ctx context.Context, u evm.SignedUpdate) (common.Hash,
 	if err := s.w.update(u); err != nil {
 		return common.Hash{}, fmt.Errorf("evm: %s not sent: %w", u.Kind, err)
 	}
+	if u.Kind != "claim" {
+		s.w.refund(s.Address())
+	}
 	s.w.submits++
 	return crypto.Keccak256Hash([]byte(fmt.Sprintf("submit %d", s.w.submits))), nil
 }

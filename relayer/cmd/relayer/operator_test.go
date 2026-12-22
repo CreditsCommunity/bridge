@@ -228,6 +228,7 @@ func TestBondRefusesBeforePaying(t *testing.T) {
 // lostPay is a payment whose outcome is unknown and that the contract does not show.
 type lostPay struct {
 	contracts.Bonds
+	contracts.BondDeposits
 	n *int
 }
 
@@ -240,7 +241,7 @@ func TestBondStopsAfterUnknownPayment(t *testing.T) {
 	t.Parallel()
 	_, r := unbonded(t)
 	n := 0
-	r.bonds = func(b contracts.Bonds) contracts.Bonds { return lostPay{b, &n} }
+	r.bonds = func(b contracts.Bonds) contracts.Bonds { return lostPay{b, b.(contracts.BondDeposits), &n} }
 	if _, err := r.run("bond", r.bondArgs(2)...); err == nil {
 		t.Fatal("no error")
 	}
@@ -498,6 +499,7 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 	t.Parallel()
 	w := activated(t, 3, []int{0, 1, 2})
 	r := newRig(t, w, 0)
+	t0 := strconv.FormatInt(w.NowMs()/3_600_000*3_600_000, 10)
 	published := func() (publish.CertFile, bool) {
 		pub, err := publish.New(r.cfg.Publish.Dir, w.ChainID(), w.Bridge())
 		must(t, err)
@@ -514,7 +516,7 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 	if _, ok := published(); ok {
 		t.Fatal("published without confirmation")
 	}
-	want := []string{w.VaultAddress().Hex(), "20000", "4000", "0.1", "1798761600000", "0.1.0"}
+	want := []string{w.VaultAddress().Hex(), "20000", "4000", "0.1", t0, "0.1.0"}
 	for target := cert.TargetToken; target <= cert.TargetRewards; target++ {
 		a := w.Address(target)
 		want = append(want, base58.Encode(a[:]))
@@ -527,6 +529,22 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 		if !strings.Contains(strings.ToLower(out), strings.ToLower(s)) {
 			t.Errorf("not shown: %q\n%s", s, out)
 		}
+	}
+	// a node behind the clock: t0 would be another hour's
+	r.op.now = func() time.Time { return w.Clock.Now().Add(5 * time.Minute) }
+	if _, err = r.run("genesis-sign", append(genesisArgs(w), "-yes")...); err == nil || !strings.Contains(err.Error(), "sync") {
+		t.Fatal(err)
+	}
+	r.op.now = w.Clock.Now
+	// a flag that differs from the configuration
+	bridge := w.Bridge()
+	r.cfg.Contracts.Gov = base58.Encode(bridge[:])
+	if _, err = r.run("genesis-sign", append(genesisArgs(w), "-yes")...); err == nil || !strings.Contains(err.Error(), "differs") {
+		t.Fatal(err)
+	}
+	r.cfg.Contracts.Gov = ""
+	if _, ok := published(); ok {
+		t.Fatal("published after a refusal")
 	}
 	r.op.in = strings.NewReader("sign\n")
 	_, err = r.run("genesis-sign", genesisArgs(w)...)
@@ -552,7 +570,7 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 	}
 	// the second founder signs the first one's t0
 	r1 := newRig(t, w, 1)
-	out, err = r1.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", "1798761600000")...)
+	out, err = r1.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", t0)...)
 	must(t, err)
 	if !strings.Contains(out, f.StructHash) {
 		t.Fatal(out)

@@ -993,3 +993,27 @@ Payees and Participation are relayed from the end of their epoch on and are drop
 Mint's and Rewards' histories are read from their first call, oldest first, at most 20 pages of 100 rows a step. Only what an open epoch needs is stored, with the row reached, so a restart goes on from there. A block replaced at or below that row, or a history that no longer shows it, sends the reading back to an older stored state or to the start. What was read is compared with the contract's channel counters and current signer set; a history that does not match them is an input not at hand. Nothing of a row is stored as it came, since anyone can call these contracts with any parameters: each call is read at once into the few bounded values the reading uses, and a call of another shape keeps only its id, kind and time. At most 256 calls wait for their state rows; beyond that the reading stops and looks further on for the outcome of the first. A history that cannot be stored is logged and read again the next step, and does not stop what follows from it. Past sets of a copy are known from the Genesis and SignerSet relays in its history (a copy shows only its current set); the membership checks of Tally and Attest use Registry's sets.
 
 `CloseStep` calls `closeAccounting` at most 5 times a cycle. `SliceStep` calls Token's `register()` once in an hour slot nobody has taken, never while Token is paused. An epoch of Mint that no call has closed is woken by a witness report, at most hourly.
+
+## Setup commands, bootstrap and genesis
+
+The setup commands run in their own process and refuse while the relayer runs ("relayer running: use relayer ctl").
+All take `-config relayer.toml`. Those that spend print the amount, the target and the network first, check the
+balance, and can be run again after an interruption.
+
+| Command | What it does |
+|---|---|
+| `keygen -out FILE` | a new secp256k1 key, mode 0600; prints only the address; never replaces a file |
+| `bind-typed-data -evm-wallet 0x.. -cs-return B58 [-nonce N]` | the `Bind` typed data for the Polygon wallet to sign, and the signing key's signature of it |
+| `bond -evm-wallet 0x.. -cs-return B58 -wallet-sig 0x.. [-nonce N]` | pays the missing part of the bond, then `bindBond` |
+| `apply -signature-url https://.. -node-api HOST:PORT -wallet-sig 0x..` | `applyRelayer`, with the wallet and return address of the bond |
+| `lock-bond -genesis-hash 0x..` | `lockBond`, only if Bonds answers the published genesis |
+| `genesis-sign -token .. -mint .. -custody .. -bonds .. -exchange .. -attest .. -tally .. -rewards .. -gov .. -vault 0x.. -conservative-price 0.02 [-t0 MS] [-yes]` | shows the genesis, asks for `sign`, signs and publishes `certs/Genesis/0.json` |
+| `submitter-calldata [-vault 0x..]` | `{to, data}` of `setSubmitter` for the Polygon wallet to send |
+
+Notes:
+
+- If a bond payment's outcome is unknown, `bond` stops. Check the wallet's history; only if the payment did not
+  happen, run it again with `-previous-payment-failed`.
+- A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
+- While the relayer runs, the genesis is relayed once more than half of set 0 signed it. Bonds gets it when every
+  founder signed, or after 24 hours; a founder left out runs `lock-bond`.

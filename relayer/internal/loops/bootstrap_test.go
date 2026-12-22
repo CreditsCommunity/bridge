@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
@@ -49,6 +51,7 @@ func bootWorld(t *testing.T, n int) *cluster {
 	c := newClusterOf(t, sim.Options{Relayers: n, Founders: n, NoGenesis: true})
 	c.firstWave()
 	c.healthy()
+	c.W.Advance(time.Minute) // the day's first block is deep
 	return c
 }
 
@@ -189,7 +192,8 @@ func TestBootstrapUnreadableIsUnknownNotFalse(t *testing.T) {
 		t.Fatalf("%d relays while the full-node check could not be made", relays)
 	}
 	c.W.Advance(time.Hour)
-	c.bootstrap(t, 1, c.Envs...)
+	// the jump of the sim's clock leaves blocks the block watch did not see: a few rounds until it is deep again
+	c.bootstrap(t, 5, c.Envs...)
 	got, err := c.W.Registry(0).Bootstrap(ctx, c.day())
 	must(t, err)
 	if relays != 3 || len(got) != 3 || got[0].F != cert.Unknown || got[0].D != cert.True {
@@ -214,6 +218,26 @@ func TestActivateBootstrapOnceAtThree(t *testing.T) {
 	c.bootstrap(t, 4, c.Envs...)
 	if n != 1 || registryState(t, c) != "AwaitingVault" {
 		t.Fatalf("%d activations, state %s", n, registryState(t, c))
+	}
+}
+
+// The fee is checked before activateBootstrap.
+func TestActivateBootstrapNeedsTheFee(t *testing.T) {
+	t.Parallel()
+	c := bootWorld(t, 3)
+	n := 0
+	for _, e := range c.Envs {
+		c.applyBoot(t, e.I)
+		e.L.Ten.Registry = activations{e.L.Ten.Registry, &n}
+		e.L.Cfg.Credits.MaxFeeCS = "0.1"
+	}
+	c.bootstrap(t, 1, c.Envs...)
+	for _, id := range c.W.Identities[:3] {
+		c.W.SetBalance(id.NodeWallet, 1)
+	}
+	c.bootstrap(t, 3, c.Envs...)
+	if n != 0 {
+		t.Fatalf("%d activations without the fee", n)
 	}
 }
 
@@ -385,6 +409,15 @@ func TestGenesisToBondsWithoutAFounder(t *testing.T) {
 	e.refresh(t)
 	if checks := checksOf(t, e); !slices.Contains(checks, "unbonded") {
 		t.Fatalf("watchdog: %v", checks)
+	}
+	// the founder that signed nothing gets View.Genesis from a member's file
+	c.Envs[2].refresh(t)
+	if c.Envs[2].L.View.Genesis != nil {
+		t.Fatal("a genesis with no file here")
+	}
+	must(t, c.Envs[2].L.GenesisStep(ctx))
+	if g := c.Envs[2].L.View.Genesis; g == nil || g.Vault != c.W.VaultAddress() {
+		t.Fatalf("view genesis %+v", g)
 	}
 	must(t, c.W.Bonds(2).LockBond(ctx))
 	e.refresh(t)
@@ -618,7 +651,13 @@ func TestGenesisSignedOnce(t *testing.T) {
 	if err == nil {
 		t.Fatal("signed two genesis")
 	}
-	got, ok, err := loops.SignedGenesis(e.Store, c.W.Bridge())
+	stranger, err := keys.GenerateECKey(filepath.Join(t.TempDir(), "k"))
+	must(t, err)
+	if err := loops.SignGenesis(loops.GenesisKeys{Store: c.Envs[1].Store, Pub: c.Envs[1].Pub, Signer: stranger,
+		ChainID: c.W.ChainID(), Bridge: c.W.Bridge()}, doc); err == nil || !strings.Contains(err.Error(), "set 0") {
+		t.Fatal("signed outside set 0:", err)
+	}
+	got, _, ok, err := loops.SignedGenesis(e.Store, c.W.Bridge())
 	must(t, err)
 	if !ok || got.StructHash(c.W.Bridge()) != doc.Fact.StructHash(c.W.Bridge()) {
 		t.Fatal(ok, got)

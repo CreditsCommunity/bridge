@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -77,6 +78,9 @@ func stage(args []string, pipe *os.File) error {
 	return fmt.Errorf("exec %s: %w", args[2], syscall.Exec(args[2], args[3:], os.Environ()))
 }
 
+// stageTimeout bounds the wait for the stage's answer: it only confines itself and execs.
+var stageTimeout = 30 * time.Second
+
 // closeOnExecFrom marks every descriptor from first on to close at the exec.
 func closeOnExecFrom(first int) error {
 	entries, err := os.ReadDir("/proc/self/fd")
@@ -137,7 +141,8 @@ func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, abi int,
 	if err != nil {
 		return nil, 0, fmt.Errorf("archive: start the confined executor: %w", err)
 	}
-	// ends at the exec, or with the stage
+	// ends at the exec, or with the stage; a stage that says neither is not waited for
+	_ = read.SetReadDeadline(time.Now().Add(stageTimeout))
 	answer, err := io.ReadAll(io.LimitReader(read, 4096))
 	if err == nil && string(answer) == string(stageReady) {
 		return ended, abi, nil
@@ -147,5 +152,9 @@ func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, abi int,
 	if len(answer) > 0 && answer[0] == stageReady {
 		answer = answer[1:]
 	}
-	return nil, 0, fmt.Errorf("archive: start the confined executor: %s", errors.Join(errors.New(string(answer)), err))
+	said := errors.New(string(answer))
+	if len(answer) == 0 && err == nil {
+		said = nil
+	}
+	return nil, 0, fmt.Errorf("archive: start the confined executor: %w", errors.Join(said, err))
 }

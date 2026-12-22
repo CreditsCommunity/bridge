@@ -415,22 +415,20 @@ func (p *Pipeline) expiry(ctx context.Context, c contracts.Common, k id, e *entr
 	return false, p.settle(k, t, gone, store.RelayFinal, answerExpired)
 }
 
-// signedDecisions are the decisions this relayer signed and those Gov shows.
+// decisions are the Decisions this relayer signed and those Gov shows.
 func (p *Pipeline) decisions(ctx context.Context) ([]cert.Fact, error) {
-	recs, err := p.d.Store.CertsSince(0)
-	if err != nil {
-		return nil, err
-	}
-	var out []cert.Fact
-	for _, rec := range recs {
-		if rec.Type != cert.Decision || rec.Fields == "" {
-			continue
-		}
-		it, err := p.itemOf(rec)
+	if !p.decidedRead {
+		recs, err := p.d.Store.CertsSince(0)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, it.Fact)
+		if err := p.keepDecided(recs); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]cert.Fact, 0, len(p.decided))
+	for _, f := range p.decided {
+		out = append(out, f)
 	}
 	if p.d.Decisions != nil {
 		gov, err := p.d.Decisions(ctx)

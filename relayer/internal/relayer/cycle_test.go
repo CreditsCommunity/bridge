@@ -49,8 +49,17 @@ func (m *timers) expire(g *rig) time.Duration {
 	x := m.list[len(m.list)-1]
 	m.mu.Unlock()
 	g.W.Advance(x.d)
-	x.c <- g.W.Clock.Now()
+	select {
+	case x.c <- g.W.Clock.Now():
+	default: // fired already
+	}
 	return x.d
+}
+
+func (m *timers) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.list)
 }
 
 // stuck makes the step of name hang, deaf to its context, the first time it runs.
@@ -237,22 +246,24 @@ func TestHungPipelineDoesNotDelayTheWatchdog(t *testing.T) {
 	close(wrong)
 	// the signing steps wait for the pipeline, each at most once
 	var wg sync.WaitGroup
-	stop := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		go func() { done <- x.r.Cycle(ctx) }()
-		for {
+		// a timer is fired only when the cycle waits for a step that does not come: no new one for a while
+		for seen := -1; ; {
 			select {
 			case err := <-done:
 				if err != nil {
 					t.Error(err)
 				}
 				return
-			case <-time.After(20 * time.Millisecond):
-				m.expire(g)
-			case <-stop:
-				return
+			case <-time.After(2 * time.Second):
+				if n := m.count(); n == seen {
+					m.expire(g)
+				} else {
+					seen = n
+				}
 			}
 		}
 	}()
@@ -615,5 +626,76 @@ func TestTwentyThousandCertificatesDoNotSlowACycle(t *testing.T) {
 	}
 	if got := measure(); got > 3*base+500*time.Millisecond {
 		t.Fatalf("five cycles: %s with 20,000 certificates, %s without", got, base)
+	}
+}
+
+// A genesis taken back is kept as genesis-sign keeps it: readable, and never queued by the pipeline.
+func TestGenesisIsTakenBackAsItWasSigned(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{}, 1)
+	x := g.Nodes[0]
+	w, id := g.W, g.W.Identities[0]
+	f := w.GenesisFact()
+	digest := cert.Digest(w.ChainID(), f, w.Bridge(), w.VaultAddress())
+	sig, err := id.Signer.SignDigest(digest)
+	must(t, err)
+	hash := f.StructHash(w.Bridge())
+	must(t, x.pub.PutCert(publish.CertFile{Type: "Genesis", Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
+		Fields: f.FieldsText(), Payload: f.Payload, Signer: id.Signer.Address().Hex(),
+		Signature: hexutil.Encode(sig[:])}))
+	must(t, x.r.Recover(ctx))
+	got, gotSig, ok, err := loops.SignedGenesis(x.st, w.Bridge())
+	must(t, err)
+	if !ok || gotSig != sig || got.StructHash(w.Bridge()) != hash || x.alarm("store-behind") {
+		t.Fatal(ok, x.r.Alarms())
+	}
+	if len(x.r.Pipeline().Pending()) != 0 {
+		t.Fatal("queued", x.r.Pipeline().Pending())
+	}
+}
+
+func TestLowCSIsAnAlarm(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{}, 1)
+	x := g.Nodes[0]
+	g.W.SetBalance(g.W.Identities[0].NodeWallet, 1)
+	x.cycle(t)
+	st, _, err := x.pub.GetStatus()
+	must(t, err)
+	if !x.alarm("cs-low") || !slices.Contains(st.Alarms, "cs-low") {
+		t.Fatal(x.r.Alarms(), st.Alarms)
+	}
+}
+
+// deafOwn is an own URL that never answers.
+type deafOwn struct {
+	publish.PeerFetcher
+	s *stuck
+}
+
+func (d deafOwn) ClaimIndex(ctx context.Context, _ string) ([]uint64, error) {
+	d.s.block()
+	return nil, ctx.Err()
+}
+
+// The restart checks come after the watchdog and the pause of the first cycle.
+func TestRestartCheckThatHangsDoesNotHoldTheWatchdog(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{}, 1)
+	x, s := g.Nodes[0], newStuck(t)
+	x.change = func(d *relayer.Deps) {
+		d.Own = deafOwn{d.Own, s}
+		failing(d)
+	}
+	x.restart(t)
+	done := make(chan error, 1)
+	go func() { done <- x.r.Cycle(ctx) }()
+	select {
+	case <-s.entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("no restart check", x.steps())
+	}
+	if !slices.Contains(x.steps(), "Watchdog") || g.W.PauseState().Kind == 0 {
+		t.Fatal("no pause before the restart checks", x.steps())
 	}
 }

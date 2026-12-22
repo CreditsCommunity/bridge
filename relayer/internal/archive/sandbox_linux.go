@@ -21,6 +21,15 @@ const ruleNetPort = 2 // LANDLOCK_RULE_NET_PORT
 // before ABI 3 a file outside the grants can be emptied by opening it with O_TRUNC.
 const minimumABI = 4
 
+// CheckKernel says whether this kernel can confine the replay executor in full.
+func CheckKernel() error {
+	if abi := landlockVersion(); abi < minimumABI {
+		return fmt.Errorf("archive: the replay executor needs Landlock ABI %d (Linux 6.7), this kernel has %d",
+			minimumABI, abi)
+	}
+	return nil
+}
+
 // confinement is all a confined process may do with files and TCP; everything else is refused by the kernel.
 type confinement struct {
 	Optional     bool     // below minimumABI run all the same, as far as the kernel confines, instead of failing

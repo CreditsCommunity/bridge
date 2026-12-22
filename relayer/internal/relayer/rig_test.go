@@ -20,6 +20,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
@@ -152,7 +153,8 @@ func (x *node) deps(t testing.TB) relayer.Deps {
 	cfg.Publish.PublicURL = url(x.i)
 	peers := clusterPeers{g: x.rig}
 	return relayer.Deps{
-		Cfg: cfg, Store: x.st, Pub: x.pub, Peers: peers, Own: peers, Ten: w.Ten(x.i), Chain: w.Chain(),
+		DialRemote: func(string) credits.Chain { return w.Chain() },
+		Cfg:        cfg, Store: x.st, Pub: x.pub, Peers: peers, Own: peers, Ten: w.Ten(x.i), Chain: w.Chain(),
 		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(x.i), NodeWallet: id.NodeWallet,
 		Signer: id.Signer, Clock: w.Clock, Seed: int64(x.i + 1), Version: "test",
 		Log: slog.New(slog.NewJSONHandler(x.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),

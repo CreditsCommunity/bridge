@@ -11,7 +11,7 @@ Go module `github.com/CreditsCommunity/bridge/relayer`, Go 1.22.
 | --- | --- |
 | `make gen` | Fetches the Thrift IDL and generates the Go stubs (below). |
 | `make test` | `go vet ./...` and `go test ./...`. |
-| `make build` | Static binary into `bin/` (`CGO_ENABLED=0 -trimpath -buildvcs=false`). |
+| `make build TAG=<tag>` | Reproducible static binary into `bin/` (see "Running the relayer"). |
 | `make vectors` | Regenerates test vectors (no generators yet). |
 
 CI (`.github/workflows/relayer.yml`) runs `make -C relayer gen test`.
@@ -37,9 +37,7 @@ field ids.
 
 ## Dependencies
 
-`go.mod` pins every library of the plan's Tech Stack. `internal/deps/deps.go`
-holds blank imports of them so that tasks developed in parallel never edit
-`go.mod`; it is removed when the real imports exist (Task 33).
+`go.mod` pins every library of the plan's Tech Stack.
 
 <!-- Later tasks add their sections below (configuration, keys, operation, claim page, e2e). -->
 
@@ -1017,3 +1015,79 @@ Notes:
 - A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
 - While the relayer runs, the genesis is relayed once more than half of set 0 signed it. Bonds gets it when every
   founder signed, or after 24 hours; a founder left out runs `lock-bond`.
+
+## Running the relayer
+
+```sh
+make -C relayer gen build TAG=<tag>
+relayer version                      # the tag, and the sha256 of the binary: the version the relayer sends
+relayer run -config /etc/credits-relayer/config.toml
+```
+
+The build is reproducible: the same sources, Go toolchain and `TAG` give the same bytes (`make build && sha256sum
+bin/relayer > a && make build && sha256sum -c a`). The version the relayer sends to the contracts is the sha256 of
+the executable it runs.
+
+### What it needs
+
+- **A Credits node with the full history** (not pruned): the records that left a contract are rebuilt from it.
+- **Linux 6.7 or later** when `[replay]` is set: the confinement of the replay executor needs Landlock ABI 4.
+  `replay.allow_unconfined = true` runs it on an older kernel, with less protection.
+- **The executor** started in its module form (executor-community-4 and later): beside `replay.executor_jar` stand
+  `contract-executor-core.jar` and `sc-api-support.jar`.
+- **`replay.classes`**: the hashes of your own build of the deployed contracts (see "Source archive and replay").
+- **Keys** in `keys.dir`, isolated as described above; `run` checks it before it reads any key.
+- **A public URL** (`publish.public_url`, HTTPS): the other relayers read your signatures there. A renewed
+  certificate in `publish.tls_cert` is served without a restart. A server that cannot reach its own public URL (NAT
+  without hairpin) takes its files as unreadable and posts every signature on Registry, which costs CS.
+
+### Balances to keep
+
+| Where | What for | How much |
+| --- | --- | --- |
+| Node wallet (CS) | relays and posts; each costs about 0.02 CS and is not refunded; paid reads | above `credits.min_balance_cs` (alarm `cs-low`) |
+| Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`) |
+| Polygon wallet (POL) | the one `setSubmitter` call | a few cents |
+
+A pause takes about 400,000 gas, and up to 4,000,000 when it applies a pending whitelist: from about 0.01 POL at 30
+gwei to 8 POL at the highest price the relayer pays (2,000 gwei). The gas pool refunds at most its
+`maxRefundGasPrice`. `pause-submitter-funds` says how much to add.
+
+### The store, its backups and restarts
+
+`store.path` records what was signed. Back it up, and **restore only the newest copy**: an old or empty store does
+not know what was already signed. At each start the relayer compares it with its own published signatures (its
+files, its public URL, its posts on Registry) and takes back those that check. If one cannot be taken back, it
+raises `store-behind` and signs nothing until it is given the right store. It still watches and pauses. This check
+cannot find a signature that was neither published nor posted.
+
+It also reads again the calls it sent and did not see done, writes again the claim files that are gone, and pauses
+if the block of a burn signed in the last 24 hours is no longer in the chain.
+
+A node wallet with no record in Registry only watches (`watch-only`): it keeps the archive and runs the watchdog,
+and signs and sends nothing.
+
+### The cycle
+
+Every `relayer.cycle_interval` the relayer reads the chains, runs the watchdog, offers a pause if one is needed,
+then runs the loops, each with its own deadline: a loop that fails, hangs or crashes does not hold the others. While
+the watchdog does not finish, nothing is signed. `status.json` carries the alarms, the watchdog's state, the fees of
+24 hours, the paid reads of the day, the balances and the running replays.
+
+### Alarms
+
+| Alarm | What to do |
+| --- | --- |
+| `watchdog-failure` | An invariant or a record does not hold and a pause was offered. Read `evidence/` and tell the other relayers. |
+| `signed-burn-removed` | A burn you signed is no longer in the chain. Check your node, then tell the other relayers. |
+| `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
+| `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
+| `store-behind` | Restore the newest copy of the store and restart. |
+| `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
+| `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
+| `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |
+| `cert-conflict` | Two different facts for one key; nothing was signed. Check that only one relayer uses these keys and this store, and your node. |
+| `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
+| `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
+| `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
+| `burn-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |

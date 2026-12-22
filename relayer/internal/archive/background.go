@@ -35,6 +35,19 @@ const (
 	retryWait = time.Minute
 )
 
+// errNoSnapshot is an unverified replay that only a later snapshot can confirm.
+var errNoSnapshot = fmt.Errorf("%w: no snapshot of an hour after theirs is known", ErrUnverified)
+
+// stands says whether the outcome of j is still the answer. A replay nothing could confirm gives the same until a
+// new snapshot exists, and a contract takes one at its first call of an hour.
+func (a *Archive) stands(j *job) bool {
+	now := a.o.Now()
+	if errors.Is(j.err, errNoSnapshot) {
+		return now.Truncate(time.Hour).Equal(j.ended.Truncate(time.Hour))
+	}
+	return now.Sub(j.ended) < retryWait
+}
+
 // blockReadTimeout bounds each read of a block hash.
 var blockReadTimeout = 2 * time.Second
 
@@ -153,7 +166,7 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 	if j != nil && !j.over {
 		return ErrReplaying // one replay of a contract at a time
 	}
-	if j != nil && j.src == src && j.from <= id && id <= j.to && a.o.Now().Sub(j.ended) < retryWait {
+	if j != nil && j.src == src && j.from <= id && id <= j.to && a.stands(j) {
 		switch {
 		case j.err != nil:
 			return j.err

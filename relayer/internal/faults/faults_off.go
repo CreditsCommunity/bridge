@@ -2,6 +2,9 @@
 
 package faults
 
+// Built says whether this build can switch faults on.
+const Built = false
+
 // Set is the faults that are switched on: none, in this build.
 type Set struct{}
 

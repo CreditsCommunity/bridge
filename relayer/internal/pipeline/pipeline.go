@@ -138,6 +138,10 @@ type Deps struct {
 	// head state is read again once that head is deep. Without them none is ever taken as confirmed.
 	Depth func() Depth
 	Head  func(ctx context.Context) (int64, error)
+	// Prior is asked before a key that the store does not hold is recorded. An error that is store.ErrConflict
+	// says that this relayer has already published a signature of another fact for it: nothing is signed. nil:
+	// not asked.
+	Prior func(ctx context.Context, f cert.Fact) error
 }
 
 type id struct {
@@ -176,8 +180,12 @@ type Pipeline struct {
 	// missed are, by type, the NotBefore of the newest certificate of an epoch dropped because the epoch had moved on.
 	missed map[cert.Type]int64
 	// expired are the decisions dropped as too old; latest is the highest seq signed of each decision subject.
-	expired      map[id]subjectSeq
-	latest       map[string]uint64
+	expired map[id]subjectSeq
+	latest  map[string]uint64
+	// decided are the Decisions recorded, by key: read from the store once (decidedRead), then kept up to date, so
+	// that no step reads every certificate again.
+	decided      map[string]cert.Fact
+	decidedRead  bool
 	unconfigured map[id]bool
 	// published is the file of this relayer written or seen last; ownCheck and ownSince are when it was last read
 	// through the public URL and since when that fails (0: it does not).
@@ -206,6 +214,7 @@ func New(d Deps) *Pipeline {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, missed: map[cert.Type]int64{}, latest: map[string]uint64{},
+		decided:      map[string]cert.Fact{},
 		unconfigured: map[id]bool{}, down: map[common.Address]int64{},
 		self: d.Signer.Address(), peerBudget: peerBudget, maxQueue: maxQueue}
 }
@@ -253,7 +262,7 @@ func (p *Pipeline) Sign(ctx context.Context, it Item) error {
 	return p.sign(ctx, it)
 }
 
-func (p *Pipeline) sign(_ context.Context, it Item) error {
+func (p *Pipeline) sign(ctx context.Context, it Item) error {
 	f := it.Fact
 	if p.withheld(f.Type) {
 		p.log.Warn("fault: withheld", "type", f.Type.Name(), "key", f.Key())
@@ -301,6 +310,15 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 	if err != nil {
 		return fmt.Errorf("pipeline: reading the record of %s %s: %w", f.Type.Name(), k.key, err)
 	}
+	if !found && p.d.Prior != nil {
+		if err := p.d.Prior(ctx, f); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				p.conflict = true
+				p.log.Error("alarm "+AlarmCertConflict, "type", f.Type.Name(), "key", k.key, "error", err)
+			}
+			return fmt.Errorf("pipeline: %s %s: %w", f.Type.Name(), k.key, err)
+		}
+	}
 	if !found || rec.Hash != hash {
 		rec = store.CertRecord{Type: f.Type, Key: k.key, Hash: hash, AtMs: p.nowMs(), Fields: f.FieldsText(),
 			Payload: f.Payload, Seq: it.Seq, NotBefore: it.NotBefore, Targets: targets, Strict: it.Strict}
@@ -311,6 +329,9 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 		}
 		if err != nil {
 			return fmt.Errorf("pipeline: recording %s %s: %w", f.Type.Name(), k.key, err)
+		}
+		if f.Type == cert.Decision {
+			p.decided[k.key] = f
 		}
 	}
 	if p.d.Faults.Has(faults.CrashAfterStore) && p.d.Faults.Arg(faults.CrashAfterStore) == "sign-"+f.Type.Name() {
@@ -482,6 +503,9 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("pipeline: %w", err)
 	}
+	if err := p.keepDecided(recs); err != nil {
+		return err
+	}
 	slices.SortStableFunc(recs, func(a, b store.CertRecord) int { return int(a.AtMs - b.AtMs) })
 	var errs []error
 	for _, rec := range recs {
@@ -509,6 +533,50 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// keepDecided takes the Decisions of all the stored certificates.
+func (p *Pipeline) keepDecided(recs []store.CertRecord) error {
+	for _, rec := range recs {
+		if rec.Type != cert.Decision || rec.Fields == "" {
+			continue
+		}
+		it, err := p.itemOf(rec)
+		if err != nil {
+			return err
+		}
+		p.decided[rec.Key] = it.Fact
+	}
+	p.decidedRead = true
+	return nil
+}
+
+// RecheckSent reads again, at a start, what became of the calls sent and not yet seen done (spec 7.9): one that
+// getCertDone shows is done; the others stay queued, with their back-off. Final records are left alone.
+func (p *Pipeline) RecheckSent(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var errs []error
+	for _, k := range p.ids {
+		for _, t := range p.q[k].Targets {
+			rec, _, err := p.d.Store.RelayState(k.t, k.key, t)
+			if err != nil {
+				return fmt.Errorf("pipeline: %w", err)
+			}
+			c := p.d.Ten().Target(t)
+			if rec.State != store.RelaySent || c == nil {
+				continue
+			}
+			cd, err := c.CertDone(ctx, k.t, k.key)
+			if err == nil {
+				_, err = p.done(ctx, k, t, rec, cd)
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("pipeline: %s %s at %s: %w", k.t.Name(), k.key, t, err))
+			}
+		}
+	}
+	return errors.Join(append(errs, p.prune())...)
 }
 
 // recallExpired raises again the alarm of a decision dropped as too old.

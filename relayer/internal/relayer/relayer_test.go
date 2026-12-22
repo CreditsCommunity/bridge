@@ -84,8 +84,8 @@ func TestClusterMintsAndPaysThroughTheCycle(t *testing.T) {
 
 type failingToken struct{ contracts.Token }
 
-func (failingToken) OrdersApplied(context.Context) (contracts.OrdersApplied, error) {
-	return contracts.OrdersApplied{}, errors.New("broken getter")
+func (failingToken) OrdersApplied(context.Context) (contracts.Window, error) {
+	return contracts.Window{}, errors.New("broken getter")
 }
 
 func TestStepErrorDoesNotStopOtherSteps(t *testing.T) {

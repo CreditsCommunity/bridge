@@ -1,0 +1,131 @@
+package loops
+
+// What the process that runs the steps needs of them (package relayer).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+// Adopt takes into e the values of from's cycle: what its Refresh read and what its watchdog found, and empties e's
+// alarms. Each step has its own Env, so that a step that outlives its deadline shares nothing with the next ones;
+// neither e nor from may be running.
+func (e *Env) Adopt(from *Env) {
+	e.View, e.Health, e.Finalized = from.View, from.Health, from.Finalized
+	e.WatchdogOK, e.Invariant, e.guard = from.WatchdogOK, from.Invariant, from.guard
+	e.Self.MemberIndex, e.Alarms = from.Self.MemberIndex, nil
+}
+
+// Republish writes again the claim file of a withdrawal this relayer signed, when it is gone (spec 7.9, restarts).
+// The claim is taken from the published withdrawal, else from Custody, else from Token's request, and must be the
+// one the store holds: nothing else is signed.
+func (e *Env) Republish(ctx context.Context, id uint64) error {
+	signed, ok, err := e.Store.SignedWithdrawal(id)
+	if err != nil || !ok || e.Signer == nil {
+		return err
+	}
+	if _, published, err := e.Pub.GetClaim(id); err != nil || published {
+		return err
+	}
+	version := e.Version
+	defer func() { e.Version = version }()
+	var claim eip712.Claim
+	found := false
+	f, ok, err := e.Pub.GetWithdrawal(id)
+	if err != nil {
+		return fmt.Errorf("loops: withdrawal %d: %w", id, err)
+	}
+	if ok {
+		amount, good := new(big.Int).SetString(f.Amount, 10)
+		creditsTo, err := hash32(f.CreditsTo)
+		to, err1 := address(f.To)
+		fallback, err2 := address(f.Fallback)
+		if good && amount.Sign() > 0 && errors.Join(err, err1, err2) == nil {
+			claim = eip712.Claim{WithdrawalID: id, Kind: f.Kind, To: to, Amount: amount, CreditsTo: creditsTo,
+				Fallback: fallback}
+			// the file as it was first written
+			found, e.Version = eip712.HashStruct(claim) == signed.ClaimHash, f.Version
+		}
+	}
+	if !found && e.Ten.Custody != nil {
+		w, ok, err := e.Ten.Custody.Withdrawal(ctx, id)
+		if err != nil {
+			return fmt.Errorf("loops: withdrawal %d: %w", id, err)
+		}
+		if ok {
+			claim = w.Claim()
+			found, e.Version = eip712.HashStruct(claim) == signed.ClaimHash, version
+		}
+	}
+	if !found && e.Ten.Token != nil {
+		b, err := e.burnRequest(ctx, id)
+		switch {
+		case errors.Is(err, errWait), errors.Is(err, archive.ErrReplaying):
+			return nil // WithdrawalStep or the next start publishes it
+		case err != nil:
+			return err
+		}
+		claim = eip712.Claim{WithdrawalID: id, Kind: b.Kind, To: b.To, Amount: big.NewInt(int64(b.Amount)),
+			CreditsTo: b.CreditsTo, Fallback: b.Fallback}
+		found, e.Version = eip712.HashStruct(claim) == signed.ClaimHash, version
+	}
+	if !found {
+		e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", id, "error", "the signed claim is nowhere")
+		return nil
+	}
+	return e.publishClaim(claim, signed.Seq, signed.BlockHash, true)
+}
+
+// hash32 is a published 0x hash of 32 bytes.
+func hash32(s string) (h [32]byte, err error) {
+	b, err := hexutil.Decode(s)
+	if err != nil || len(b) != len(h) {
+		return h, fmt.Errorf("loops: not 32 bytes: %q", s)
+	}
+	copy(h[:], b)
+	return h, nil
+}
+
+// address is a published 0x address.
+func address(s string) (common.Address, error) {
+	if !common.IsHexAddress(s) {
+		return common.Address{}, fmt.Errorf("loops: not an address: %q", s)
+	}
+	return common.HexToAddress(s), nil
+}
+
+// AdoptVerdict takes into e what the watchdog's run left in w.
+func (e *Env) AdoptVerdict(w *Env) {
+	e.WatchdogOK, e.Invariant, e.guard = w.WatchdogOK, w.Invariant, w.guard
+}
+
+// ImportGenesis takes back into the store a genesis this relayer signed and published, as SignGenesis keeps it:
+// without its text in the record, so that the pipeline never relays it, and with the text kept apart. The caller
+// has checked the signature.
+func ImportGenesis(st StoreAPI, f cert.Fact, structHash [32]byte, sig [65]byte, atMs int64) error {
+	text, err := json.Marshal(signedText{f.FieldsText(), f.Payload})
+	if err != nil {
+		return fmt.Errorf("loops: genesis: %w", err)
+	}
+	if err := st.PutReport(stateGenesisFact, text); err != nil {
+		return fmt.Errorf("loops: genesis: %w", err)
+	}
+	if err := st.RecordFact(store.CertRecord{Type: f.Type, Key: f.Key(), Hash: structHash, AtMs: atMs}); err != nil {
+		return fmt.Errorf("loops: genesis: %w", err)
+	}
+	if err := st.SetCertSig(f.Type, f.Key(), structHash, sig); err != nil {
+		return fmt.Errorf("loops: genesis: %w", err)
+	}
+	return nil
+}

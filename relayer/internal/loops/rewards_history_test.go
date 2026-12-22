@@ -383,3 +383,26 @@ func TestRewardNotesPruned(t *testing.T) {
 		t.Fatal("kept")
 	}
 }
+
+// Rows added between steps push the row reached further down than a page: it is found again and nothing is read twice.
+func TestMintHistoryGrowingBetweenSteps(t *testing.T) {
+	t.Parallel()
+	c, source := mintedEpoch(t)
+	e := c.Envs[0]
+	e.L.HistoryRows, e.L.HistoryPages = 4, 6
+	more := c.W.Sign(c.W.MintFact(0), 0, 1, 2)
+	grow := func(n int) {
+		for range n {
+			_, err := c.W.Mint(0).ReportMintSigs(ctx, more.Fact, more.Sigs)
+			must(t, err)
+		}
+	}
+	payload, _ := c.signMintInSteps(t, e, func(step int) {
+		if step <= 2 {
+			grow(6) // twelve rows, three pages
+		}
+	})
+	if all, _ := e.mintCounts(t); !strings.HasSuffix(source, "|"+payload) || all != 5 {
+		t.Fatalf("%d mints, %q of %q", all, payload, source)
+	}
+}

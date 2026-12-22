@@ -54,7 +54,7 @@ polygon_wallet = ""
 log_window = 5000
 # Alarm below this POL balance: the submitter pays vault gas first and is
 # refunded by the gas pool; keep a small POL balance.
-min_submitter_pol = "0.5"
+min_submitter_pol = "2"
 
 [keys]
 # Key directory: mode 0700, key files 0600, owned by the relayer user.

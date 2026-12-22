@@ -74,7 +74,7 @@ func TestLoadDefaults(t *testing.T) {
 	if c.Credits.MaxFeeCS != "0.1" || c.Credits.Confirmations != 10 || c.Credits.MinBalanceCS != "20" {
 		t.Errorf("credits defaults: %+v", c.Credits)
 	}
-	if c.Polygon.LogWindow != 5000 || c.Polygon.MinSubmitterPOL != "0.5" {
+	if c.Polygon.LogWindow != 5000 || c.Polygon.MinSubmitterPOL != "2" {
 		t.Errorf("polygon defaults: %+v", c.Polygon)
 	}
 	d := func(v time.Duration) Duration { return Duration{v} }

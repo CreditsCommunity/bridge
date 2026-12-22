@@ -166,7 +166,7 @@ func defaults() Config {
 	d := func(v time.Duration) Duration { return Duration{v} }
 	return Config{
 		Credits: CreditsCfg{MaxFeeCS: "0.1", Confirmations: minConfirmations, MinBalanceCS: "20"},
-		Polygon: PolygonCfg{LogWindow: 5000, MinSubmitterPOL: "0.5"},
+		Polygon: PolygonCfg{LogWindow: 5000, MinSubmitterPOL: "2"},
 		Relayer: RelayerCfg{
 			CycleInterval:    d(2 * time.Second),
 			FullNodeMinAge:   1000000,

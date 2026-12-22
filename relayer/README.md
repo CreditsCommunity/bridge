@@ -1,0 +1,40 @@
+# Relayer
+
+The USDC bridge relayer: a separate Go process that runs next to a Credits node.
+Plan: `docs/superpowers/plans/2026-12-11-relayer.md`. Spec: `docs/spec.md`.
+
+Go module `github.com/CreditsCommunity/bridge/relayer`, Go 1.22.
+
+## Build
+
+| Target | What it does |
+| --- | --- |
+| `make gen` | Fetches the Thrift IDL and generates the Go stubs (below). |
+| `make test` | `go vet ./...` and `go test ./...`. |
+| `make build` | Static binary into `bin/` (`CGO_ENABLED=0 -trimpath -buildvcs=false`). |
+| `make vectors` | Regenerates test vectors (no generators yet). |
+
+CI (`.github/workflows/relayer.yml`) runs `make -C relayer gen test`.
+
+## Thrift generation
+
+The Go stubs in `internal/credits/gen/{api,general,apidiag}` are generated at
+build time and never committed (git-ignored). `make gen` needs the `thrift`
+compiler **0.19.0** on `PATH` (it fails on any other version; Ubuntu 24.04
+ships it as `thrift-compiler`) and network access to GitHub.
+
+`scripts/fetch-idl.sh` fetches `CreditsCommunity/thrift-interface-definitions`
+at commit `0b6e6d0d357af8c38ea39256593bfee73187846c` into `.idl/` (git-ignored)
+and fails if the checked-out commit differs.
+
+IDL patches: none. (If the Go generator ever rejects an IDL identifier, the
+script renames it in the `.idl/` copy only, which keeps the wire format because
+binary encoding uses field ids; the rename is listed here.)
+
+## Dependencies
+
+`go.mod` pins every library of the plan's Tech Stack. `internal/deps/deps.go`
+holds blank imports of them so that tasks developed in parallel never edit
+`go.mod`; it is removed when the real imports exist (Task 33).
+
+<!-- Later tasks add their sections below (configuration, keys, operation, claim page, e2e). -->

@@ -1,0 +1,50 @@
+name: Relayer
+
+# The bridge relayer (relayer/, see relayer/README.md). Jobs are added below `unit` by the later
+# tasks of the plan (docs/superpowers/plans/2026-12-11-relayer.md); each one is a new key under `jobs:`.
+# Heavy suites run on GitHub Actions only, on dispatch (plan, Global Constraints).
+
+on:
+  push:
+    paths:
+      - 'relayer/**'
+      - 'testvectors/**'
+      - '.github/workflows/relayer.yml'
+  pull_request:
+    paths:
+      - 'relayer/**'
+      - 'testvectors/**'
+      - '.github/workflows/relayer.yml'
+  workflow_dispatch:
+
+# one run per ref at a time
+concurrency:
+  group: relayer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: '1.22'
+  GOTOOLCHAIN: local
+
+jobs:
+  unit:
+    name: Unit (Thrift generation, go vet, go test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      # Ubuntu 24.04 ships thrift 0.19.0; make gen checks the version
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Generate, vet, test
+        run: make -C relayer gen test

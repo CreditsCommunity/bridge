@@ -543,7 +543,9 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 	return complete, nil
 }
 
-// orphanVerdict judges Mint's flag v of node by the marks seen. complete is this cycle's pass.
+// orphanVerdict judges Mint's flag v of node by the marks seen. complete is this cycle's pass. An `off` stands unless
+// the marks certainly contradict it: Mint clears the flag as a mark leaves the 7 days, when its time within the bounds
+// decides, and an `off` nobody signs would keep the relayer out.
 func orphanVerdict(b *factBook, complete bool, node [32]byte, v contracts.Flag) (verdict, string) {
 	suffix := ":" + base58.Encode(node[:])
 	var marks []MarkSpan
@@ -557,10 +559,12 @@ func orphanVerdict(b *factBook, complete bool, node [32]byte, v contracts.Flag) 
 	switch {
 	case certain:
 		return verdictOf(v.On), ""
+	case !v.On:
+		return agrees, ""
 	case !whole:
 		return notAtHand, "the mint records of the whole 7 days"
 	case !possible:
-		return verdictOf(!v.On), ""
+		return contradicts, ""
 	}
 	return notAtHand, "the times of the marks at the edges of the 7 days"
 }

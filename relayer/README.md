@@ -56,3 +56,15 @@ keys and `vault` stay empty until they are deployed. All key files must be
 inside `keys.dir`, which must be outside the node's data directory and outside
 the published directories. `polygon_wallet` must differ from the signing key's
 address.
+
+## Certificates
+
+`internal/cert` is the catalogue of the 21 certificates: their canonical `relay` texts, payloads, keys, struct
+hashes and digests, thresholds and targets, checked against `contracts/credits/src/lib/Cert.java`,
+`testvectors/certs.json` and the `signerset-*` vectors of `testvectors/eip712.json`. A `Fact` comes from a
+builder or from `Parse` (for a peer's file or a node's answer); both refuse what is not canonical, and the methods
+of a `Fact` panic on one made any other way.
+
+`Participation` keeps the entry order of the source contract (the members of its copy first); the other payload
+lists are sorted by the builder. `Targets` is empty for a flag pair or participation source that no contract takes.
+

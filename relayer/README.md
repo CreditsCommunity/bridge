@@ -698,7 +698,9 @@ of recorded sets that hold it. A key that Bonds could not be read for is unaccou
 Bonds' history is longer than a scan reads (10,000 pages, all answered) is unaccounted and the grace runs for it.
 The history is read over the steps: at most 20 pages and about 1 s of them per `SetsStep`, the keys by turns, those of
 the oldest unsigned sets first. A key still being read is unaccounted, starts no grace and raises nothing. After the
-first pass each step reads the newer rows before the key counts as bound. The scans are in memory: a restart begins
+first pass each step reads the newer rows before the key counts as bound. "Not paid" counts only from a pass begun
+at most 100 blocks before; after an uncertain block the rows from there (less twice the confirmations) are read again.
+Histories are read for sets not yet deep too. The scans are in memory: a restart begins
 them again.
 
 | Alarm | Meaning |

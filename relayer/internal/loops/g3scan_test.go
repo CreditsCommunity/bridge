@@ -2,6 +2,7 @@
 package loops_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -24,6 +25,7 @@ type bigHistory struct {
 	filler int64
 	added  []credits.ContractTx // newest first
 	reads  int
+	fail   bool // every read of the history fails
 }
 
 func (b *bigHistory) ContractTxs(ctx context.Context, c [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
@@ -31,6 +33,9 @@ func (b *bigHistory) ContractTxs(ctx context.Context, c [32]byte, offset, limit 
 		return b.Chain.ContractTxs(ctx, c, offset, limit)
 	}
 	b.reads++
+	if b.fail {
+		return nil, errors.New("connection refused")
+	}
 	var real []credits.ContractTx
 	for {
 		page, err := b.Chain.ContractTxs(ctx, c, int64(len(real)), 100)
@@ -47,6 +52,9 @@ func (b *bigHistory) ContractTxs(ctx context.Context, c [32]byte, offset, limit 
 		old = len(real)
 	}
 	newer := append(slices.Clone(b.added), real[:old]...)
+	slices.SortStableFunc(newer, func(x, y credits.ContractTx) int {
+		return cmp.Or(cmp.Compare(y.ID.Seq, x.ID.Seq), cmp.Compare(y.ID.Index, x.ID.Index))
+	})
 	total := int64(len(newer)) + b.filler + int64(len(real)-old)
 	var out []credits.ContractTx
 	for i := offset; i < min(offset+limit, total); i++ {
@@ -64,7 +72,7 @@ func (b *bigHistory) ContractTxs(ctx context.Context, c [32]byte, offset, limit 
 }
 
 // lengthen relays the Binds, lets them get old and puts pages of filler over relayer e's view of Bonds' history.
-func (c *cluster) lengthen(t *testing.T, e *env, pages int64) *bigHistory {
+func (c *cluster) lengthen(t *testing.T, e *env, pages int64, added ...credits.ContractTx) *bigHistory {
 	t.Helper()
 	e.refresh(t)
 	must(t, loops.BindRelayStep(ctx, e.L))
@@ -72,8 +80,13 @@ func (c *cluster) lengthen(t *testing.T, e *env, pages int64) *bigHistory {
 	e.refresh(t)
 	h := &bigHistory{Chain: e.L.Chain, of: c.W.Address(cert.TargetBonds), cut: e.L.Health.Head - 20,
 		filler: pages * 100}
+	h.added = added
+	for i := range h.added {
+		h.added[i].ID.Seq += h.cut // given above cut
+		h.added[i].Target = h.of
+	}
 	e.L.Chain = h
-	e.sets(t) // dates the sets
+	e.sets(t) // dates the sets, and reads a first share
 	c.W.AdvanceCreditsBlocks(10)
 	return h
 }
@@ -177,17 +190,13 @@ func TestOldestSetsReadFirst(t *testing.T) {
 	}
 }
 
-// failing fails the reads of the history while fail is set.
-type failing struct {
-	*bigHistory
-	fail *bool
-}
-
-func (f failing) ContractTxs(ctx context.Context, c [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
-	if c == f.of && *f.fail {
-		return nil, errors.New("connection refused")
+// twoPages are rows newer than the position, which every pass reads again since they are not deep (Seq above cut).
+func twoPages() []credits.ContractTx {
+	rows := make([]credits.ContractTx, 150)
+	for i := range rows {
+		rows[i] = payment([32]byte{}, [32]byte{9}, credits.TxID{Seq: 1000, Index: int32(1000 - i)}, 1)
 	}
-	return f.bigHistory.ContractTxs(ctx, c, offset, limit)
+	return rows
 }
 
 // A pass over the newer rows that a failed read interrupted is begun again: it may be taken up much later.
@@ -196,26 +205,18 @@ func TestInterruptedCatchUpSeesLaterPayments(t *testing.T) {
 	c := newCluster(t, 4)
 	c.rotate(t, 2, newKey(t))
 	e := c.Envs[0]
-	h := c.lengthen(t, e, 0)
-	// rows newer than the position, two pages that every pass reads again: they are not deep
-	filler := make([]credits.ContractTx, 150)
-	for i := range filler {
-		filler[i] = payment(h.of, [32]byte{9}, credits.TxID{Seq: h.cut + 1000, Index: int32(1000 - i)}, 1)
-	}
-	h.added = filler
-	fail := false
-	e.L.Chain = failing{h, &fail}
 	e.L.SetStepPages(1)
+	h := c.lengthen(t, e, 0, twoPages()...) // the first page of the first pass
+	filler := slices.Clone(h.added)
 	step := func() {
 		e.refresh(t)
 		_ = loops.SetsStep(ctx, e.L)
 	}
-	step() // the first pass, two pages
-	step()
+	step() // the second page of the first pass
 	step() // the first page of the next one
-	fail = true
+	h.fail = true
 	step()
-	fail = false
+	h.fail = false
 	h.added = append([]credits.ContractTx{payment(h.of, c.W.Identities[2].NodeWallet,
 		credits.TxID{Seq: h.cut + 2000}, 100_000)}, filler...)
 	for range 10 {
@@ -223,5 +224,113 @@ func TestInterruptedCatchUpSeesLaterPayments(t *testing.T) {
 		if e.setSigned(t, 1) {
 			t.Fatal("bound despite the payment")
 		}
+	}
+}
+
+// A pass over the newer rows that took more than 100 blocks does not count the key as bound: what came meanwhile is
+// read first.
+func TestPaymentDuringASlowSecondPassIsSeen(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.rotate(t, 2, newKey(t))
+	e := c.Envs[0]
+	e.L.SetStepPages(1)
+	h := c.lengthen(t, e, 0, twoPages()...) // the first page of the first pass
+	filler := slices.Clone(h.added)
+	for range 2 { // its second page, and the first page of the next pass
+		e.sets(t)
+	}
+	h.added = append([]credits.ContractTx{payment(h.of, c.W.Identities[2].NodeWallet,
+		credits.TxID{Seq: h.cut + 2000}, 100_000)}, filler...)
+	c.W.AdvanceCreditsBlocks(101)
+	c.jump(t, 0)
+	seen := false
+	for range 10 {
+		e.sets(t)
+		if e.setSigned(t, 1) {
+			t.Fatal("bound on an old pass")
+		}
+		seen = seen || e.alarm(loops.AlarmSetUnboundKey)
+	}
+	if !seen {
+		t.Fatal("no verdict")
+	}
+}
+
+// A replaced block can put a payment below the place the scan had reached.
+func TestPaymentInAReplacedBlockIsSeen(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.rotate(t, 2, newKey(t))
+	e := c.Envs[0]
+	h := c.lengthen(t, e, 0)
+	e.refresh(t)
+	head := e.L.Health.Head
+	marker := payment(h.of, [32]byte{9}, credits.TxID{Seq: head - 12}, 1)
+	h.added = []credits.ContractTx{marker} // deep: the scan's place is at it
+	e.sets(t)
+	if !e.setSigned(t, 1) {
+		t.Fatal(e.L.Alarms)
+	}
+	h.added = []credits.ContractTx{marker,
+		payment(h.of, c.W.Identities[2].NodeWallet, credits.TxID{Seq: head - 13}, 100_000)}
+	c.W.ReplaceCreditsBlock(head - 13)
+	e.refresh(t)
+	if e.L.Health.LastUncertain != head-13 {
+		t.Fatal("not seen as replaced", e.L.Health.LastUncertain)
+	}
+	c.W.AdvanceCreditsBlocks(1)
+	c.rotate(t, 3, newKey(t))     // set 2 holds member 2's key too
+	c.W.AdvanceCreditsBlocks(110) // nothing is signed for 100 blocks after a replaced one
+	c.jump(t, 0)
+	for range 3 {
+		e.sets(t)
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	if e.setSigned(t, 2) || !e.alarm(loops.AlarmSetUnboundKey) {
+		t.Fatal("the payment was not seen", e.L.Alarms)
+	}
+}
+
+// Blocks replaced at the head every few steps, each taking rows away from above what was read, do not start a long
+// first pass over older rows again.
+func TestReplacedHeadBlocksLetALongScanFinish(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.rotate(t, 2, newKey(t))
+	e := c.Envs[0]
+	h := c.lengthen(t, e, 2000)
+	row := func(seq int64, i int32) credits.ContractTx {
+		return payment(h.of, [32]byte{9}, credits.TxID{Seq: seq, Index: i}, 1)
+	}
+	h.added = []credits.ContractTx{row(h.cut+1, 1), row(h.cut+1, 0)}
+	// 2,000 pages take 100 steps; a block is replaced at the head every 15 of 300, so nothing is signed meanwhile
+	for step := 1; step <= 300; step++ {
+		scanStep(t, e, h)
+		c.W.AdvanceCreditsBlocks(1)
+		if step%15 == 0 {
+			e.refresh(t)
+			head := e.L.Health.Head
+			// the replaced block has one row where it had two, or two again
+			h.added = []credits.ContractTx{row(head, 0)}
+			if step%30 == 0 {
+				h.added = append([]credits.ContractTx{row(head, 1)}, h.added...)
+			}
+			c.W.ReplaceCreditsBlock(head)
+		}
+	}
+	if e.setSigned(t, 1) {
+		t.Fatal("signed among replaced blocks")
+	}
+	scanStep(t, e, h)
+	c.W.AdvanceCreditsBlocks(110)
+	c.jump(t, 0)
+	// the scan finished meanwhile: the quiet is all that was missing
+	for range 3 {
+		scanStep(t, e, h)
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	if !e.setSigned(t, 1) {
+		t.Fatal("the scan did not finish", h.reads, e.L.Alarms)
 	}
 }

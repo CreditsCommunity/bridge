@@ -76,6 +76,9 @@ type Scanner struct {
 	// TrustNode takes the node's own outcome of a call whose state row is not read. Only for a caller that loses
 	// nothing if it is wrong.
 	TrustNode bool
+	// Resync goes on with a pass when rows it read, or rows above them, are gone, as after a replaced block, from the
+	// first row older than the last one read. Only for a caller that reads the replaced blocks again itself.
+	Resync bool
 
 	pass *scanPass
 }
@@ -149,6 +152,12 @@ func (s *Scanner) Scan(ctx context.Context, from Position, deep int64) (Scan, er
 			case !short && later(rows[len(rows)-1].ID, p.low.ID):
 				p.offset = at + int64(len(rows)) + 1 // new rows pushed it further down
 				continue
+			// the rest only with a row older than the last one read: a history that just ends is lost
+			case s.Resync && at > 0 && len(rows) > 0 && later(p.low.ID, rows[0].ID):
+				p.offset = max(at-scanRows+2, 1) // rows above were removed: read back
+				continue
+			case s.Resync && len(rows) > 0 && later(p.low.ID, rows[len(rows)-1].ID):
+				next = slices.IndexFunc(rows, func(r ContractTx) bool { return !later(r.ID, p.low.ID) })
 			default:
 				return restart() // lost or replaced
 			}

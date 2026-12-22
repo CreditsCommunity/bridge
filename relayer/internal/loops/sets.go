@@ -505,7 +505,17 @@ func (e *Env) judge(ctx context.Context, run *setsRun, low uint64) error {
 	signable := map[uint64]bool{}
 	for n := run.last; n > low; n-- {
 		s := run.sets[n]
-		if s == nil || !e.isDeep(s) {
+		if s == nil {
+			continue
+		}
+		if !e.isDeep(s) {
+			// nothing is judged yet, but the histories its keys need are read meanwhile: after a replaced block no set
+			// is deep for a while
+			for _, m := range s.members {
+				if _, err := e.isBound(ctx, run, m); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		var unaccounted []cert.Member

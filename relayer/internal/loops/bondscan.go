@@ -29,6 +29,8 @@ const (
 	// maxHistoryPages is the longest history that accounts for a key: with every read answered, a longer one is a
 	// definite answer.
 	maxHistoryPages = 10_000
+	// freshBlocks is the oldest start, behind the head, of a pass that may count a key as bound.
+	freshBlocks = 100
 )
 
 var (
@@ -56,9 +58,42 @@ type keyScan struct {
 	// read is set once a pass reached the start; pages counts those of that pass.
 	read  bool
 	pages int
-	// inPass is set while a pass is in progress; began is the step it started in.
-	inPass bool
-	began  uint64
+	// inPass is set while a pass is in progress; began is the step it started in, beganHead the head then.
+	inPass    bool
+	began     uint64
+	beganHead int64
+	// uncertain is the last uncertain block taken into account; redo, when not 0, is the block from which the rows are
+	// to be read again once the pass in progress is over.
+	uncertain, redo int64
+}
+
+// uncertainBelow takes a newly uncertain block: what was read from there on may not be what the chain holds now. The
+// watch compares the blocks twice the confirmations below its newest one, so the rows from that far below it are read
+// again, older ones kept. A pass in progress goes on, so that blocks replaced at the head do not start a long one
+// again, and is followed by one that reads them.
+func (s *keyScan) uncertainBelow(uncertain, depth int64) {
+	if uncertain == s.uncertain {
+		return
+	}
+	s.uncertain = uncertain
+	if cut := max(uncertain-depth, s.first, 1); s.redo == 0 || cut < s.redo {
+		s.redo = cut
+	}
+}
+
+// readAgain drops what was read from block redo on; true when there was such a block.
+func (s *keyScan) readAgain() bool {
+	cut := s.redo
+	if cut == 0 {
+		return false
+	}
+	s.redo = 0
+	s.calls = slices.DeleteFunc(s.calls, func(r credits.ContractTx) bool { return r.ID.Seq >= cut })
+	if s.from.Last.Seq >= cut {
+		s.from = credits.Position{Last: credits.TxID{Seq: cut - 1, Index: math.MaxInt32}, Approximate: true}
+	}
+	s.from.Done = slices.DeleteFunc(slices.Clone(s.from.Done), func(id credits.TxID) bool { return id.Seq >= cut })
+	return true
 }
 
 // scanAnswer is what one step learnt of a key: paid, or why not known.
@@ -154,8 +189,10 @@ func (e *Env) neededBy(run *setsRun, keys []historyOf) (map[historyOf]uint64, er
 //
 // A pass reads from the newest row of its start down to the position, however many rows arrive above it meanwhile
 // (credits.Scanner), and says nothing of those. So the first one, to the start of the key's life, when it took more
-// than one step, is followed by another, of the newer rows only, and so is every step that asks again. That one's
-// answer is as of its start: it is short unless more rows came during the first than a step reads.
+// than one step, is followed by another, of the newer rows only, and so is every step that asks again. "Not paid"
+// counts only from a pass that began at most freshBlocks ago; "paid" counts at once. This converges: a pass reads only
+// the rows above the place of the one before, which under steady traffic are those that came while that one ran, so
+// each is shorter than the last while a step reads more rows than a step's time brings.
 func (e *Env) scanPage(ctx context.Context, run *setsRun, of historyOf) (scanAnswer, bool) {
 	s := e.scans[of]
 	if s == nil {
@@ -168,8 +205,11 @@ func (e *Env) scanPage(ctx context.Context, run *setsRun, of historyOf) (scanAns
 		}
 		e.scans[of] = s
 	}
+	s.uncertainBelow(e.Health.LastUncertain, 2*e.Cfg.Credits.Confirmations)
 	if !s.inPass {
-		s.inPass, s.began = true, e.scanStep
+		// between passes, what is to be read again is dropped before this one
+		s.readAgain()
+		s.inPass, s.began, s.beganHead = true, e.scanStep, e.Health.Head
 	}
 	deep, _ := e.deepSeq()
 	got, err := s.scanner.Scan(ctx, s.from, deep)
@@ -209,14 +249,19 @@ func (e *Env) scanPage(ctx context.Context, run *setsRun, of historyOf) (scanAns
 	for _, c := range got.Calls {
 		s.calls = append(s.calls, c.ContractTx)
 	}
-	if !s.read {
-		s.read = true
-		if s.began != e.scanStep {
-			return scanAnswer{}, false
-		}
+	first := !s.read
+	s.read = true
+	rows := append(slices.Clone(s.calls), got.Pending...)
+	again := s.readAgain()
+	if again {
+		rows = slices.Clone(s.calls)
 	}
-	paid, err := e.paidBond(ctx, s, of.key, append(slices.Clone(s.calls), got.Pending...))
-	return scanAnswer{paid, err}, true
+	paid, err := e.paidBond(ctx, s, of.key, rows)
+	if err != nil || paid {
+		return scanAnswer{paid, err}, true
+	}
+	old := first && s.began != e.scanStep || e.Health.Head-s.beganHead > freshBlocks
+	return scanAnswer{}, !again && !old
 }
 
 func (e *Env) newKeyScan(ctx context.Context, of historyOf) (*keyScan, error) {
@@ -241,11 +286,11 @@ func (e *Env) newKeyScan(ctx context.Context, of historyOf) (*keyScan, error) {
 	}
 	wallet, key := of.key.nodeWallet, of.key.signer
 	return &keyScan{
-		scanner: credits.Scanner{History: e.Chain, Contract: key32(e.Cfg.Contracts.Bonds), MaxPages: 1,
+		scanner: credits.Scanner{History: e.Chain, Contract: key32(e.Cfg.Contracts.Bonds), MaxPages: 1, Resync: true,
 			Want: func(r credits.ContractTx) bool { return paysBonds(r, wallet) || bindsKey(r, key) }},
 		// a place made up just before that block: rows up to it are not read
 		from:  credits.Position{Last: credits.TxID{Seq: max(first-1, 0), Index: math.MaxInt32}, Approximate: true},
-		first: first, lastAt: lastAt,
+		first: first, lastAt: lastAt, uncertain: e.Health.LastUncertain,
 	}, nil
 }
 

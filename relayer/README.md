@@ -263,6 +263,8 @@ records the state of a call of block N in block N+1.
 `e2e/rpcproxy` is an `http.Handler` in front of Anvil: `New(upstream, finalityLag)` answers the tag `finalized` as
 `latest - finalityLag`; `SetFault(DropDepositLog{ID} | AlterDepositLog{ID} | AlterBlockHash{N})` makes this source
 lie (the altered block is consistent in itself), `ClearFaults()` ends it.
+**Run Anvil with `--hardfork cancun`**, as Polygon: the relayer's go-ethereum does not hash the `requestsHash` of a
+Prague header and refuses every such block.
 
 `e2e/deploy10.py wave1|wave2 --api HOST:PORT --deployer-key FILE --consts USDC_TOKEN=0x... [K=V ...]` deploys the ten
 contracts (wave 2 also needs `REGISTRY_KEY`), verifies each with `verify_deploy.py` and prints the addresses as JSON.

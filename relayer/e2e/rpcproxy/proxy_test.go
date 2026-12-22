@@ -267,7 +267,9 @@ func TestProxyOnAnvil(t *testing.T) {
 	}
 	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
 	l.Close()
-	anvil := exec.Command(bin, "--port", port, "--silent")
+	// cancun, as Polygon (and the vault's foundry.toml): a Prague header has requestsHash, which go-ethereum 1.14.12 does
+	// not hash, so the relayer refuses it
+	anvil := exec.Command(bin, "--port", port, "--silent", "--hardfork", "cancun")
 	if err := anvil.Start(); err != nil {
 		t.Fatal(err)
 	}

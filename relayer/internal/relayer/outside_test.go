@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -87,7 +88,12 @@ func TestIndexEntryWithoutFileIsReleasedByItsClaimOnTheVault(t *testing.T) {
 		Fallback: common.HexToAddress(file.Fallback)}
 	copy(claim.CreditsTo[:], hexutil.MustDecode(file.CreditsTo))
 	var sigs [][65]byte
-	for _, n := range g.Nodes[1:] {
+	others := slices.Clone(g.Nodes[1:])
+	slices.SortFunc(others, func(a, b *node) int {
+		x, y := g.W.Identities[a.i].Signer.Address(), g.W.Identities[b.i].Signer.Address()
+		return x.Cmp(y)
+	})
+	for _, n := range others {
 		f, _, err := n.pub.GetClaim(id)
 		must(t, err)
 		sigs = append(sigs, [65]byte(hexutil.MustDecode(f.Signature)))
@@ -107,7 +113,9 @@ type oldOwnURL struct {
 	x *node
 }
 
-func (o oldOwnURL) ClaimIndex(context.Context, string) ([]uint64, error) { return nil, publish.ErrPeerNotFound }
+func (o oldOwnURL) ClaimIndex(context.Context, string) ([]uint64, error) {
+	return nil, publish.ErrPeerNotFound
+}
 
 func (o oldOwnURL) Claim(_ context.Context, _ string, id uint64) (publish.ClaimFile, error) {
 	w, me := o.x.rig.W, o.x.rig.W.Identities[o.x.i]

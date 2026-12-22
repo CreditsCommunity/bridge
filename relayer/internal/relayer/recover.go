@@ -40,8 +40,10 @@ const (
 	// signature back.
 	flagInDoubt = "restart/inDoubt"
 	flagYoung   = "restart/young"
-	// unverifiedList is the ids of the claims taken back whose block is not yet found on this node.
+	// unverifiedList is the ids of the claims taken back whose block is not yet found on this node; missingList
+	// those the claim index lists and no file gives.
 	unverifiedList = "restart/unverified"
+	missingList    = "restart/missing"
 )
 
 // errBehind is a signature of this relayer that the store cannot take back.
@@ -94,8 +96,8 @@ func (r *Relayer) recover(ctx context.Context) error {
 	im := &imports{r: r}
 	// each source is read whatever the others do; the pass is complete only if all were read to the end
 	incomplete := errors.Join(im.ownFiles(), im.ownURL(ctx), im.ownPosts(ctx))
-	if im.behind && !r.behind {
-		r.behind = true
+	if im.behind && !r.behind.Load() {
+		r.behind.Store(true)
 		r.maySign.Store(false)
 		r.log.Error("alarm "+AlarmStoreBehind, "critical", true,
 			"do", "restore the newest copy of the store; nothing is signed with this one")
@@ -113,14 +115,14 @@ func (r *Relayer) recover(ctx context.Context) error {
 	if err := r.checkBlocks(ctx, e, recent); err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
-	if r.behind {
+	if r.behind.Load() {
 		r.recovered = true // nothing more to try with this store; it stays in doubt and signs nothing
 		return nil
 	}
 	if incomplete != nil {
 		return fmt.Errorf("relayer: the store is in doubt, own signatures were not all read: %w", incomplete)
 	}
-	if err := r.d.Store.SetFlag(flagInDoubt, false); err != nil {
+	if err := r.findMissing(ctx, e); err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
 
@@ -279,20 +281,14 @@ func (im *imports) claim(f publish.ClaimFile, id uint64) error {
 		return nil
 	}
 	what := "claim " + strconv.FormatUint(id, 10)
-	amount, ok := new(big.Int).SetString(f.Amount, 10)
-	creditsTo, err1 := hexutil.Decode(f.CreditsTo)
-	if !ok || amount.Sign() <= 0 || amount.BitLen() > 256 || err1 != nil || len(creditsTo) != 32 ||
-		!common.IsHexAddress(f.To) || !common.IsHexAddress(f.Fallback) {
+	claim, ok := claimOf(f, id)
+	if !ok {
 		im.lose(what, "the file does not give its claim")
 		return nil
 	}
-	claim := eip712.Claim{WithdrawalID: id, Kind: f.Kind, To: common.HexToAddress(f.To), Amount: amount,
-		Fallback: common.HexToAddress(f.Fallback)}
-	copy(claim.CreditsTo[:], creditsTo)
 	hash := eip712.HashStruct(claim)
-	domain := eip712.VaultDomain(new(big.Int).SetUint64(d.Cfg.Polygon.ChainID), common.HexToAddress(d.Cfg.Polygon.Vault))
 	raw, _ := hexutil.Decode(f.Signature)
-	sig, ok := im.own(eip712.Digest(domain, claim), raw)
+	sig, ok := im.own(im.r.claimDigest(claim), raw)
 	if !ok || hexutil.Encode(hash[:]) != f.ClaimHash {
 		im.lose(what, "the signature is not over the file's claim")
 		return nil
@@ -312,7 +308,7 @@ func (im *imports) claim(f publish.ClaimFile, id uint64) error {
 	}
 	// without the file's block and hash, which nothing vouches for: listed before it is recorded, to be found on
 	// this node
-	if err := im.r.listUnverified(func(ids []uint64) []uint64 { return append(ids, id) }); err != nil {
+	if _, err := im.r.list(unverifiedList, func(l []uint64) []uint64 { return append(l, id) }); err != nil {
 		return err
 	}
 	return d.Store.RecordWithdrawal(store.Signed{ID: id, ClaimHash: hash, Sig: sig, AtMs: d.Clock.Now().UnixMilli()})
@@ -357,42 +353,128 @@ func (im *imports) ownFiles() error {
 	return nil
 }
 
-// ownURL reads the claims this relayer's public URL serves: a mirror may keep what the server lost. Only an answer
-// counts: the index, or that there is none.
+// ownURL reads the claims that the claim index lists, this server's and the one its public URL serves: a mirror may
+// keep what the server lost. Only an answer counts: a file, or that there is none. An id that is listed and has no
+// file was signed all the same: it is kept in missingList.
 func (im *imports) ownURL(ctx context.Context) error {
 	d := im.r.d
 	url := d.Cfg.Publish.PublicURL
+	ids, err := d.Pub.ClaimIndex()
+	if err != nil {
+		return err
+	}
 	switch {
 	case d.Cfg.Relayer.OwnURLUnreachable:
-		return nil // the operator's choice, with its alarm
+		url = "" // the operator's choice, with its alarm
 	case url == "":
 		return errors.New("publish.public_url is not set (relayer.own_url_unreachable = true if there is none to ask)")
+	default:
+		served, err := d.Own.ClaimIndex(ctx, url)
+		if err != nil && !errors.Is(err, publish.ErrPeerNotFound) {
+			return fmt.Errorf("own claim index through the public URL: %w", err)
+		}
+		ids = append(ids, served...)
 	}
-	ids, err := d.Own.ClaimIndex(ctx, url)
-	if errors.Is(err, publish.ErrPeerNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("own claim index through the public URL: %w", err)
-	}
-	for _, id := range ids {
+	slices.Sort(ids)
+	for _, id := range slices.Compact(ids) {
 		if _, found, err := d.Store.SignedWithdrawal(id); err != nil {
 			return err
 		} else if found {
-			continue
+			continue // what the local file says was compared with it
 		}
-		f, err := d.Own.Claim(ctx, url, id)
-		if errors.Is(err, publish.ErrPeerNotFound) {
-			continue
+		if url != "" {
+			f, err := d.Own.Claim(ctx, url, id)
+			if err == nil {
+				if err := im.claim(f, id); err != nil {
+					return err
+				}
+				continue
+			}
+			if !errors.Is(err, publish.ErrPeerNotFound) {
+				return fmt.Errorf("own claim %d through the public URL: %w", id, err)
+			}
 		}
-		if err != nil {
-			return fmt.Errorf("own claim %d through the public URL: %w", id, err)
+		if _, ok, err := d.Pub.GetClaim(id); err != nil {
+			return err
+		} else if ok {
+			continue // ownFiles read it
 		}
-		if err := im.claim(f, id); err != nil {
+		if _, err := im.r.list(missingList, func(l []uint64) []uint64 { return append(l, id) }); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// findMissing releases the ids whose file is gone: the file is back or another relayer serves a copy of it, or the
+// vault shows the claim paid. It also ends the store's doubt, which lasts while one is left.
+func (r *Relayer) findMissing(ctx context.Context, e *loops.Env) error {
+	ids, err := r.list(missingList, nil)
+	if err != nil {
+		return err
+	}
+	done := map[uint64]bool{}
+	for _, id := range ids {
+		found, err := r.findClaim(ctx, e, id)
+		if err != nil {
+			return err
+		}
+		done[id] = found
+	}
+	left, err := r.list(missingList, func(l []uint64) []uint64 {
+		return slices.DeleteFunc(l, func(id uint64) bool { return done[id] })
+	})
+	if err != nil || len(left) > 0 || r.behind.Load() {
+		return err
+	}
+	return r.d.Store.SetFlag(flagInDoubt, false)
+}
+
+func (r *Relayer) findClaim(ctx context.Context, e *loops.Env, id uint64) (bool, error) {
+	held := func() (bool, error) {
+		_, ok, err := r.d.Store.SignedWithdrawal(id)
+		return ok, err
+	}
+	if ok, err := held(); ok || err != nil {
+		return ok, err
+	}
+	im := &imports{r: r}
+	if f, ok, err := r.d.Pub.GetClaim(id); err == nil && ok {
+		if err := im.claim(f, id); err != nil {
+			return false, err
+		}
+	}
+	urls := r.peerURLs()
+	if u := r.d.Cfg.Publish.PublicURL; u != "" && !r.d.Cfg.Relayer.OwnURLUnreachable {
+		urls = append([]string{u}, urls...)
+	}
+	for _, url := range urls {
+		if ok, err := held(); ok || err != nil {
+			return ok, err
+		}
+		from := r.d.Peers
+		if url == r.d.Cfg.Publish.PublicURL {
+			from = r.d.Own
+		}
+		// only a file this relayer signed is taken
+		if f, err := from.Claim(ctx, url, id); err == nil && im.claimsOwnSigner(f.Signer) {
+			if err := im.claim(f, id); err != nil {
+				return false, err
+			}
+		}
+	}
+	if ok, err := held(); ok || err != nil {
+		return ok, err
+	}
+	if r.d.Vault == nil || e.Finalized == nil {
+		return false, nil
+	}
+	paid, err := r.d.Vault.Claimed(ctx, id, e.Finalized.Number.Uint64())
+	if err != nil {
+		r.log.Warn("restart: claim not read", "withdrawalId", id, "error", err)
+		return false, nil
+	}
+	return paid, nil
 }
 
 // ownPosts looks in the whole of Registry's history for signatures this node wallet posted. A post carries no
@@ -447,37 +529,40 @@ func (im *imports) ownPosts(ctx context.Context) error {
 	}
 }
 
-// listUnverified changes the list of the claims taken back without a block.
-func (r *Relayer) listUnverified(change func([]uint64) []uint64) error {
-	r.unverified.Lock()
-	defer r.unverified.Unlock()
+// list is the withdrawal ids kept under key, changed by change when it is not nil.
+func (r *Relayer) list(key string, change func([]uint64) []uint64) ([]uint64, error) {
+	r.lists.Lock()
+	defer r.lists.Unlock()
 	var ids []uint64
-	data, found, err := r.d.Store.Report(unverifiedList)
+	data, found, err := r.d.Store.Report(key)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if found {
 		if err := json.Unmarshal(data, &ids); err != nil {
-			return fmt.Errorf("relayer: %s: %w", unverifiedList, store.ErrCorrupt)
+			return nil, fmt.Errorf("relayer: %s: %w", key, store.ErrCorrupt)
 		}
+	}
+	if change == nil {
+		return ids, nil
 	}
 	ids = change(ids)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	if !found && len(ids) == 0 {
-		return nil
+		return ids, nil
 	}
 	if data, err = json.Marshal(ids); err != nil {
-		return err
+		return nil, err
 	}
-	return r.d.Store.PutReport(unverifiedList, data)
+	return ids, r.d.Store.PutReport(key, data)
 }
 
 // verifyImports gives the claims taken back their block: that of the burn as this node's archive has it, and its
 // hash from the chain. Until then such a claim forbids another for its id, and signed-burn-removed leaves it out.
 func (r *Relayer) verifyImports(ctx context.Context, e *loops.Env) error {
-	var ids []uint64
-	if err := r.listUnverified(func(l []uint64) []uint64 { ids = slices.Clone(l); return l }); err != nil {
+	ids, err := r.list(unverifiedList, nil)
+	if err != nil {
 		return err
 	}
 	done := map[uint64]bool{}
@@ -516,41 +601,136 @@ func (r *Relayer) verifyImports(ctx context.Context, e *loops.Env) error {
 	if len(done) == 0 {
 		return nil
 	}
-	return r.listUnverified(func(l []uint64) []uint64 {
+	_, err = r.list(unverifiedList, func(l []uint64) []uint64 {
 		return slices.DeleteFunc(l, func(id uint64) bool { return done[id] })
 	})
+	return err
 }
 
-// prior asks this relayer's own URL, before the first signature of a key by a young store, whether another fact was
-// signed under it. Only an answer counts: an error refuses this key, and lets no other pass.
-func (r *Relayer) prior(ctx context.Context, f cert.Fact) error {
+// Has this key already signed something for this subject outside the store? One rule for a certificate and for a
+// claim: only a definite answer of the own URL counts.
+type outcomeOutside int
+
+const (
+	neverSigned outcomeOutside = iota
+	signedTheSame
+	signedAnother
+	unknownYet
+)
+
+// published is a file of the own URL: the hash of what it says, the digest a signature of it is over, and the
+// signature.
+type published struct {
+	hash, digest [32]byte
+	sig          string
+}
+
+func (r *Relayer) outside(want [32]byte, fetch func(url string) (published, error)) (outcomeOutside, error) {
 	url := r.d.Cfg.Publish.PublicURL
-	if !r.young.Load() || r.d.Cfg.Relayer.OwnURLUnreachable || url == "" {
-		return nil // without a URL nothing passes the reconciliation
+	if url == "" || r.d.Cfg.Relayer.OwnURLUnreachable {
+		return neverSigned, nil // without a URL to ask, the local files and the posts were all there is
 	}
-	file, err := r.d.Own.Cert(ctx, url, f.Type, f.Key())
+	got, err := fetch(url)
 	switch {
 	case errors.Is(err, publish.ErrPeerNotFound):
-		return nil
+		return neverSigned, nil
 	case err != nil:
-		return fmt.Errorf("relayer: the own URL does not say whether this key was signed: %w", err)
+		return unknownYet, fmt.Errorf("relayer: the own URL does not say whether this was signed: %w", err)
+	case got.hash == want:
+		return signedTheSame, nil
 	}
-	bridge := key32(r.d.Cfg.Contracts.Registry)
-	old, err := cert.Parse(f.Type, file.Fields, file.Payload)
-	if err != nil || old.Key() != f.Key() {
-		return errors.New("relayer: the own URL serves a file of this key that cannot be read")
-	}
-	if old.StructHash(bridge) == f.StructHash(bridge) {
-		return nil
-	}
-	sig, err := hexutil.Decode(file.Signature)
+	sig, err := hexutil.Decode(got.sig)
 	if err != nil {
-		return errors.New("relayer: the own URL serves a file of this key that cannot be read")
+		return unknownYet, errors.New("relayer: the own URL serves a file that cannot be read")
 	}
 	im := &imports{r: r}
-	digest := cert.Digest(r.d.Cfg.Polygon.ChainID, old, bridge, common.HexToAddress(r.d.Cfg.Polygon.Vault))
-	if _, ok := im.own(digest, sig); !ok {
-		return nil // not this relayer's: nobody can forge it
+	if _, ok := im.own(got.digest, sig); !ok {
+		return neverSigned, nil // not this relayer's: nobody can forge it
 	}
-	return fmt.Errorf("%w: another fact was published under this key", store.ErrConflict)
+	return signedAnother, fmt.Errorf("%w: another one was published by this relayer", store.ErrConflict)
+}
+
+// mustAsk says that the store may lack a signature: it started empty or took one back, or it is in doubt.
+func (r *Relayer) mustAsk() (bool, error) {
+	if r.young.Load() {
+		return true, nil
+	}
+	return r.d.Store.Flag(flagInDoubt)
+}
+
+// prior is asked before the first signature of a certificate's key.
+func (r *Relayer) prior(ctx context.Context, f cert.Fact) error {
+	if ask, err := r.mustAsk(); err != nil || !ask {
+		return err
+	}
+	bridge := key32(r.d.Cfg.Contracts.Registry)
+	_, err := r.outside(f.StructHash(bridge), func(url string) (published, error) {
+		file, err := r.d.Own.Cert(ctx, url, f.Type, f.Key())
+		if err != nil {
+			return published{}, err
+		}
+		old, err := cert.Parse(f.Type, file.Fields, file.Payload)
+		if err != nil || old.Key() != f.Key() {
+			return published{}, errors.New("the file does not give its fact")
+		}
+		return published{old.StructHash(bridge),
+			cert.Digest(r.d.Cfg.Polygon.ChainID, old, bridge, common.HexToAddress(r.d.Cfg.Polygon.Vault)),
+			file.Signature}, nil
+	})
+	return err
+}
+
+// priorClaim is asked before a claim of a withdrawal is recorded that the store does not hold. An id older than any
+// the store knows is asked for too: the claim index keeps only the newest ids, so it says nothing of an old one.
+func (r *Relayer) priorClaim(ctx context.Context, c eip712.Claim) error {
+	id := c.WithdrawalID
+	missing, err := r.list(missingList, nil)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(missing, id) {
+		return errors.New("relayer: the claim index lists this id and its file is not found")
+	}
+	ask, err := r.mustAsk()
+	if err != nil {
+		return err
+	}
+	lowest, known, err := r.d.Store.LowestWithdrawal()
+	if err != nil {
+		return err
+	}
+	if !ask && known && id >= lowest {
+		return nil
+	}
+	_, err = r.outside(eip712.HashStruct(c), func(url string) (published, error) {
+		file, err := r.d.Own.Claim(ctx, url, id)
+		if err != nil {
+			return published{}, err
+		}
+		old, ok := claimOf(file, id)
+		if !ok {
+			return published{}, errors.New("the file does not give its claim")
+		}
+		return published{eip712.HashStruct(old), r.claimDigest(old), file.Signature}, nil
+	})
+	return err
+}
+
+// claimOf is the claim a file says.
+func claimOf(f publish.ClaimFile, id uint64) (c eip712.Claim, ok bool) {
+	amount, ok := new(big.Int).SetString(f.Amount, 10)
+	creditsTo, err := hexutil.Decode(f.CreditsTo)
+	if !ok || amount.Sign() <= 0 || amount.BitLen() > 256 || err != nil || len(creditsTo) != 32 ||
+		!common.IsHexAddress(f.To) || !common.IsHexAddress(f.Fallback) {
+		return c, false
+	}
+	c = eip712.Claim{WithdrawalID: id, Kind: f.Kind, To: common.HexToAddress(f.To), Amount: amount,
+		Fallback: common.HexToAddress(f.Fallback)}
+	copy(c.CreditsTo[:], creditsTo)
+	return c, true
+}
+
+func (r *Relayer) claimDigest(c eip712.Claim) [32]byte {
+	chain := new(big.Int).SetUint64(r.d.Cfg.Polygon.ChainID)
+	return eip712.Digest(eip712.VaultDomain(chain, common.HexToAddress(r.d.Cfg.Polygon.Vault)), c)
 }

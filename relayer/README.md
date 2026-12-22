@@ -1094,6 +1094,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
 | `store-behind` | Restore the newest copy of the store and restart. |
 | `restart-unchecked` | Nothing is signed yet. Check that this server reaches its own `publish.public_url` and Registry. |
+| `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears by itself once the claim is paid on the vault. |
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |

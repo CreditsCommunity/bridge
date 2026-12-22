@@ -23,6 +23,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
@@ -147,6 +148,10 @@ type Env struct {
 	Cfg       config.Config
 	Log       *slog.Logger
 	// Records is filled by the archive's Step, which the cycle runs before the loops that read it.
+	// Prior, when set, is asked before a signature of a claim that the store does not hold: whether this relayer
+	// signed for the withdrawal outside the store. An error that is store.ErrConflict says it signed another claim;
+	// any other, that it is not known yet.
+	Prior   func(ctx context.Context, c eip712.Claim) error
 	Records Records
 	// MemberURLs maps a member's signer to its signatureUrl.
 	MemberURLs func() map[common.Address]string

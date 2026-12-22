@@ -54,6 +54,8 @@ const (
 	// AlarmRestartUnchecked: the store is in doubt, nothing is signed. AlarmOwnURLUnchecked: own_url_unreachable.
 	AlarmRestartUnchecked = "restart-unchecked"
 	AlarmOwnURLUnchecked  = "own-url-unchecked"
+	// AlarmClaimMissing: the claim index lists a withdrawal whose file is gone, and it is not signed.
+	AlarmClaimMissing = "claim-file-missing"
 )
 
 const (
@@ -137,7 +139,7 @@ type Relayer struct {
 	// now are the values of the running cycle.
 	now       *loops.Env
 	recovered bool
-	behind    bool
+	behind    atomic.Bool
 	closed    bool
 	status    chan struct{} // closed when the status being written is
 
@@ -151,8 +153,8 @@ type Relayer struct {
 	// go on with.
 	attempted time.Time
 	postScan  *publish.PostScan
-	// unverified is held while the list of imported claims without a block is changed.
-	unverified sync.Mutex
+	// lists is held while a list of withdrawal ids kept in the store is changed.
+	lists sync.Mutex
 
 	// mu guards what the steps and the cycle share.
 	mu          sync.Mutex
@@ -332,6 +334,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Signer: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
+		Prior: r.priorClaim,
 	}
 }
 
@@ -390,7 +393,7 @@ func (r *Relayer) wire() {
 	arch := plain("Archive", nil)
 	arch.run = func(ctx context.Context) error {
 		err := r.arch.Step(ctx, arch.env.Health)
-		err = errors.Join(err, r.verifyImports(ctx, arch.env))
+		err = errors.Join(err, r.verifyImports(ctx, arch.env), r.findMissing(ctx, arch.env))
 		p := r.arch.Progress()
 		r.mu.Lock()
 		r.progress = p
@@ -643,8 +646,8 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 		if err := r.attempt(ctx); err != nil {
 			r.log.Error("restart checks not passed, nothing is signed", "error", err)
 		}
-		r.maySign.Store(verdict.watched && !r.behind)
-		verdict.signing = verdict.watched && r.recovered && !r.behind && !r.watchOnly.Load()
+		r.maySign.Store(verdict.watched && !r.behind.Load())
+		verdict.signing = verdict.watched && r.recovered && !r.behind.Load() && !r.watchOnly.Load()
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -701,8 +704,8 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 		}
 	}
 	// a watchdog that did not finish: nothing is signed until it passes again
-	r.maySign.Store(v.watched && !r.behind)
-	v.signing = v.watched && r.recovered && !r.behind && !watchOnly
+	r.maySign.Store(v.watched && !r.behind.Load())
+	v.signing = v.watched && r.recovered && !r.behind.Load() && !watchOnly
 	if watchOnly {
 		r.recovered = false // to be made again once there is a record
 		return v
@@ -762,10 +765,13 @@ func (r *Relayer) gather() []string {
 	if r.watchOnly.Load() {
 		out = append(out, AlarmWatchOnly)
 	}
-	if r.behind {
+	if r.behind.Load() {
 		out = append(out, AlarmStoreBehind)
 	} else if !r.recovered && !r.watchOnly.Load() {
 		out = append(out, AlarmRestartUnchecked)
+	}
+	if ids, err := r.list(missingList, nil); err == nil && len(ids) > 0 {
+		out = append(out, AlarmClaimMissing)
 	}
 	if r.d.Cfg.Relayer.OwnURLUnreachable {
 		out = append(out, AlarmOwnURLUnchecked)

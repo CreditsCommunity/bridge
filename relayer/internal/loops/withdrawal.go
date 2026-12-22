@@ -598,6 +598,16 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 		e.alarm(AlarmStoredHash, "critical", true, "withdrawalId", w.ID)
 		return false, errWait
 	}
+	if !ok && e.Prior != nil {
+		// this id waits; the others go on
+		if err := e.Prior(ctx, claim); errors.Is(err, store.ErrConflict) {
+			e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", w.ID, "error", err)
+			return false, nil
+		} else if err != nil {
+			e.log().Info("withdrawal waits", "withdrawalId", w.ID, "why", err)
+			return false, nil
+		}
+	}
 	if !ok {
 		block, err := e.Chain.Block(ctx, seq)
 		if err != nil {

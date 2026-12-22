@@ -549,6 +549,22 @@ func (s *Store) SignedWithdrawal(id uint64) (Signed, bool, error) {
 	return read[Signed](s, bSignedWithdrawals, u64(id))
 }
 
+// LowestWithdrawal is the lowest id a signature of which is stored.
+func (s *Store) LowestWithdrawal() (id uint64, ok bool, err error) {
+	err = s.view(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bSignedWithdrawals)
+		if b == nil {
+			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, bSignedWithdrawals)
+		}
+		key, _ := b.Cursor().First()
+		if len(key) == 8 {
+			id, ok = binary.BigEndian.Uint64(key), true
+		}
+		return nil
+	})
+	return id, ok, err
+}
+
 // SignedSince is every withdrawal signed at or after ms, by id.
 func (s *Store) SignedSince(ms int64) (out []Signed, err error) {
 	err = s.view(func(tx *bolt.Tx) error {

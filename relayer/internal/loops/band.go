@@ -175,7 +175,13 @@ func BandStep(ctx context.Context, e *Env) error {
 	}
 	if _, signed, err := e.signed(cert.BandDay, key); err != nil {
 		return err
-	} else if signed || cd.State != "none" {
+	} else if signed {
+		return e.bandDone(day)
+	} else if cd.State != "none" {
+		// a peers' certificate, applied as the head shows it: the day is passed once that is deep
+		if deep, err := e.deepMark(ctx, store.CurBandDay, day); err != nil || deep < day {
+			return err
+		}
 		return e.bandDone(day)
 	}
 	in, err := e.bandInputsOf(ctx, day)

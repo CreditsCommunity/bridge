@@ -48,16 +48,15 @@ func BurnStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	if next > cursor {
-		cursor = next
-		if err := e.Store.SetCursor(store.CurNextBurnToCertify, cursor); err != nil {
-			return fmt.Errorf("loops: %w", err)
-		}
+	if cursor, err = e.lift(ctx, store.CurNextBurnToCertify, cursor, next); err != nil {
+		return err
 	}
+	// signing starts at what Custody shows; the cursor passes only what is deep or signed
+	from := max(cursor, next)
 	advancing := true
 	start := e.Clock.Now()
 	// a record that left Token may have to be replayed: the budget is checked between them
-	for id := cursor; id-cursor < burnScan && e.Clock.Now().Sub(start) <= stepBudget; id++ {
+	for id := from; id-from < burnScan && e.Clock.Now().Sub(start) <= stepBudget; id++ {
 		rec, err := e.Records.Get(ctx, archive.Burns, id)
 		// one being replayed, or not yet confirmed, is waited for at this id
 		if errors.Is(err, archive.ErrNotFound) || errors.Is(err, archive.ErrNotFinal) ||
@@ -103,8 +102,9 @@ func BurnStep(ctx context.Context, e *Env) error {
 		if err != nil {
 			return err
 		}
-		if advancing = advancing && signed; advancing {
-			if err := e.Store.SetCursor(store.CurNextBurnToCertify, id+1); err != nil {
+		if advancing = advancing && signed && id == cursor; advancing {
+			cursor = id + 1
+			if err := e.Store.SetCursor(store.CurNextBurnToCertify, cursor); err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}
 		}

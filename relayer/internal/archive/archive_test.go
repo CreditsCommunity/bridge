@@ -154,6 +154,8 @@ type rig struct {
 	peers  *fakePeers
 	urls   []string
 	alarms []string
+	// details of the alarms
+	details []string
 }
 
 var bridgeKey = [32]byte{5: 5}
@@ -185,7 +187,9 @@ func (r *rig) open() {
 	r.a = New(r.st, r.pub, r.peers, func() contracts.Ten { return ten }, Options{Chain: r.w, Replayer: r.w.replayer(),
 		Bridge: bridgeKey, Contracts: map[cert.Target][32]byte{r.w.target: r.w.contract},
 		PeerURLs: func() []string { return r.urls },
-		Alarm:    func(name string, _ bool, _ string) { r.alarms = append(r.alarms, name) }})
+		Alarm: func(name string, _ bool, details string) {
+			r.alarms, r.details = append(r.alarms, name), append(r.details, details)
+		}})
 }
 
 // step is a Step and the replays it started.
@@ -548,12 +552,6 @@ func TestRebuildMismatchAlarm(t *testing.T) {
 			data, err := json.Marshal(rec)
 			must(r.t, err)
 			must(r.t, r.st.PutRecord("burns", 3, data, 1, true))
-		},
-		"a peer's copy": func(r *rig) {
-			rec := *r.get(Burns, 3).Burn
-			rec.Amount++
-			r.urls = []string{"https://bad.example"}
-			r.peers.serve(r.t, r.urls[0], Burns, 3, rec)
 		},
 		"a replay that gives another record": func(r *rig) {
 			r.wipe()

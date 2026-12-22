@@ -782,6 +782,12 @@ type RelayRec struct {
 	RetryAtMs int64
 	Signers   uint64 // bit per member of the copy, in signer order
 	CopyNonce uint64
+	// A RelayDone is what a read at the head showed: provisional until it is read again at depth. Seq is the head
+	// after that reading (0: not dated), Unread one that the relayer's own relay answered and no getter has shown,
+	// and Deep one that was confirmed.
+	Seq    int64
+	Unread bool
+	Deep   bool
 }
 
 type fee struct {

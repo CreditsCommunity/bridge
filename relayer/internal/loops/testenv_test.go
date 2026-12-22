@@ -97,6 +97,11 @@ func (e *env) start(t *testing.T) {
 		Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
 			PostAfter: config.Duration{Duration: 2 * time.Minute}},
 		MemberURLs: func() map[common.Address]string { return e.urls },
+		Depth:      func() pipeline.Depth { return e.L.Health },
+		Head: func(ctx context.Context) (int64, error) {
+			s, err := w.Chain().Sync(ctx)
+			return s.LastBlock, err
+		},
 	})
 	polygon, err := evm.NewMulti([]evm.Source{w.Source(0), w.Source(1)})
 	must(t, err)

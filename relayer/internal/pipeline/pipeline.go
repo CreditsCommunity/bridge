@@ -36,7 +36,8 @@ import (
 )
 
 const (
-	// maxQueue bounds the certificates being worked on. When it is full, Sign refuses a new one before it records
+	// maxQueue bounds the certificates being worked on (those delivered and only waiting to be read again at depth
+	// are not counted, up to as many again). When it is full, Sign refuses a new one before it records
 	// or signs anything, so the caller (which keeps its own cursor) tries again later: nothing is dropped.
 	maxQueue = 4096
 	// maxExtra is the most extra members of an item: a signer set has no more.
@@ -96,6 +97,12 @@ type Signer interface {
 	SignDigest(digest [32]byte) ([65]byte, error)
 }
 
+// Depth says whether a block is deep enough to rely on, and which block was last uncertain; credits.Health is one.
+type Depth interface {
+	SafeToSign(seq int64) bool
+	Uncertain() int64
+}
+
 // Deps is what a pipeline works with.
 type Deps struct {
 	Store Store
@@ -125,6 +132,10 @@ type Deps struct {
 	// Decisions are the executed decisions as read from Gov (Task 30): with those this relayer signed, they tell
 	// which subjects a target has seen and which decisions are superseded. nil: only the signed ones.
 	Decisions func(ctx context.Context) ([]cert.Fact, error)
+	// Depth is that of the cycle's block watch and Head the node's last block: with them a relay read as done from
+	// head state is read again once that head is deep. Without them none is ever taken as confirmed.
+	Depth func() Depth
+	Head  func(ctx context.Context) (int64, error)
 }
 
 type id struct {
@@ -150,6 +161,8 @@ type Pipeline struct {
 	log  *slog.Logger
 	mu   sync.Mutex
 	q    map[id]*entry
+	// awaiting are the queued certificates delivered to every configured target and not yet confirmed at depth.
+	awaiting map[id]bool
 	ids  []id // in first-seen order
 	self common.Address
 
@@ -172,6 +185,8 @@ type Pipeline struct {
 
 	peerBudget time.Duration
 	maxQueue   int
+	// rechecks counts the certificates the running SubmitStep has read again.
+	rechecks int
 }
 
 // New is a pipeline with an empty queue (Restore fills it from the store).
@@ -180,7 +195,7 @@ func New(d Deps) *Pipeline {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Pipeline{d: d, log: log, q: map[id]*entry{}, expired: map[id]subjectSeq{}, latest: map[string]uint64{},
+	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, latest: map[string]uint64{},
 		unconfigured: map[id]bool{}, down: map[common.Address]int64{},
 		self: d.Signer.Address(), peerBudget: peerBudget, maxQueue: maxQueue}
 }
@@ -261,8 +276,14 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 		}
 		// a signer set is never refused: a copy behind takes nothing that needs a newer member until it has it, and
 		// the caller bounds how many there are
-		if !settled && f.Type != cert.SignerSet && p.configured(it.Targets) && len(p.q) >= p.maxQueue {
-			return ErrQueueFull
+		if !settled && f.Type != cert.SignerSet && p.configured(it.Targets) && p.full() {
+			open, err := p.open(k, it.Targets)
+			if err != nil {
+				return err
+			}
+			if len(open) > 0 {
+				return ErrQueueFull
+			}
 		}
 	}
 	// a fact already recorded is not written (and synced) again
@@ -322,6 +343,13 @@ func (p *Pipeline) enqueue(k id, it Item, hash, digest [32]byte, sig [65]byte, a
 	}
 	p.q[k] = e
 	p.ids = append(p.ids, k)
+	if p.delivered(k) {
+		p.awaiting[k] = true
+	}
+}
+
+func (p *Pipeline) full() bool {
+	return len(p.q)-len(p.awaiting) >= p.maxQueue || len(p.q) >= 2*p.maxQueue
 }
 
 // leaveOut remembers for the alarm a certificate kept out of the queue; past maxQueue of them the alarm stands
@@ -363,14 +391,14 @@ func (p *Pipeline) publish(f cert.Fact, hash [32]byte, sig [65]byte) error {
 	return nil
 }
 
-// settled reports that every target has a Done or Final record.
+// settled reports that every target has a Final record, or a Done one confirmed at depth.
 func (p *Pipeline) settled(k id, targets []cert.Target) (bool, error) {
 	for _, t := range targets {
 		rec, _, err := p.d.Store.RelayState(k.t, k.key, t)
 		if err != nil {
 			return false, fmt.Errorf("pipeline: %w", err)
 		}
-		if rec.State != store.RelayDone && rec.State != store.RelayFinal {
+		if !settledFor(rec) {
 			return false, nil
 		}
 	}
@@ -378,28 +406,37 @@ func (p *Pipeline) settled(k id, targets []cert.Target) (bool, error) {
 }
 
 // prune drops the certificates settled at every target (their state stays in the store) and, with an alarm, those
-// whose remaining targets have no adapter (Restore queues them again).
+// whose remaining targets have no adapter (Restore queues them again). A Done not yet confirmed at depth stays.
 func (p *Pipeline) prune() error {
 	var first error
 	ten := p.d.Ten()
 	p.ids = slices.DeleteFunc(p.ids, func(k id) bool {
-		open, configured := false, false
+		open, configured, unconfirmed := false, false, false
 		for _, t := range p.q[k].Targets {
 			rec, _, err := p.d.Store.RelayState(k.t, k.key, t)
 			if err != nil {
 				first = err
 				return false
 			}
-			if rec.State != store.RelayDone && rec.State != store.RelayFinal {
+			switch {
+			case settledFor(rec):
+			case rec.State == store.RelayDone:
+				unconfirmed = true
+			default:
 				open = true
 				configured = configured || ten.Target(t) != nil
 			}
 		}
+		delete(p.awaiting, k)
 		if configured {
 			return false
 		}
 		if open {
 			p.leaveOut(k)
+		}
+		if unconfirmed {
+			p.awaiting[k] = true
+			return false
 		}
 		delete(p.q, k)
 		return true
@@ -497,7 +534,15 @@ type PendingCert struct {
 	Targets []PendingTarget
 }
 
-// Pending are the queued certificates, in first-seen order.
+// delivered reports that every configured target of the queued certificate k is done or final, confirmed at depth
+// or not.
+func (p *Pipeline) delivered(k id) bool {
+	open, err := p.open(k, p.q[k].Targets)
+	ten := p.d.Ten()
+	return err == nil && !slices.ContainsFunc(open, func(t cert.Target) bool { return ten.Target(t) != nil })
+}
+
+// Pending are the queued certificates not yet delivered, in first-seen order.
 func (p *Pipeline) Pending() []PendingCert {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -505,6 +550,9 @@ func (p *Pipeline) Pending() []PendingCert {
 	copies := p.newCopies()
 	out := make([]PendingCert, 0, len(p.ids))
 	for _, k := range p.ids {
+		if p.delivered(k) {
+			continue // waits only to be read again at depth
+		}
 		e := p.q[k]
 		c := PendingCert{Type: k.t, Key: k.key}
 		for _, t := range e.Targets {
@@ -786,6 +834,7 @@ func (p *Pipeline) resend(ctx context.Context, channel string, k id, targets []c
 		return false, nil // already on its way
 	}
 	if queued {
+		delete(p.awaiting, k)
 		e.sigs = map[common.Address][65]byte{p.self: e.sigs[p.self]}
 		e.delay, e.again = map[cert.Target]int64{}, map[cert.Target]int64{}
 		return true, nil

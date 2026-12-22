@@ -872,15 +872,16 @@ func TestResendOrderIrrelevant(t *testing.T) {
 	if channel(t, w.Bonds(0), "statuses") != start {
 		t.Fatal("not dropped")
 	}
+	// both before the next step, which would find them gone at depth and send them again by itself
 	for _, f := range []cert.Fact{f9, f7} {
 		k, err := n.p.Resend(ctx, "statuses", []string{f.Key()})
 		must(t, err)
 		if k != 1 {
 			t.Fatalf("resent %d", k)
 		}
-		n.collect()
-		n.run()
 	}
+	n.collect()
+	n.run()
 	acc := start.Acc
 	for _, f := range []cert.Fact{f7, f9} {
 		h := f.StructHash(w.Bridge())

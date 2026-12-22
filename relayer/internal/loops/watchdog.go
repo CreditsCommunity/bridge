@@ -53,12 +53,15 @@ const (
 	AlarmBondsWallets = "bonds-wallets"
 	// AlarmMintUnverified is an evicted mint record that no archived record shows: it cannot be compared.
 	AlarmMintUnverified = "mint-unverified"
+	// AlarmShortfallPast is a shortfall of Token whose range has applied since.
+	AlarmShortfallPast = "shortfall-past"
 )
 
 const (
 	// checkBudget bounds one check, so that a slow one delays the others and the pause by no more.
 	checkBudget        = 10 * time.Second
 	watchdogBlindAfter = time.Hour
+	shortfallPastFor   = 7 * 24 * time.Hour
 	// polygonAhead is how far a finalized Polygon block may be newer than the node's last block for the two to be
 	// compared: a node further behind would not yet show what the vault already paid.
 	polygonAhead   = 10 * time.Second
@@ -89,14 +92,18 @@ type wdState struct {
 	// PausedOn says Token was paused at the last run.
 	PausedOn bool `json:"pausedOn,omitempty"`
 
-	CopyLag map[string]int64   `json:"copyLag,omitempty"` // by target, since when behind
-	Missing map[string]int64   `json:"missing,omitempty"` // by channel/key, first seen missing
-	Low     map[string]uint64  `json:"low,omitempty"`     // by channel, the lowest id not yet received
-	FullMs  int64              `json:"fullMs,omitempty"`  // since when every Applied slot is taken
-	Signed  map[string]certPos `json:"signed,omitempty"`  // by channel, the certificates taken up
-	Flagged map[string]bool    `json:"flagged,omitempty"` // channel mismatches already evidenced
-	GovNext uint64             `json:"govNext,omitempty"` // proposals taken up
-	Gov     map[uint64]bool    `json:"gov,omitempty"`     // decisions not yet applied everywhere
+	CopyLag map[string]int64  `json:"copyLag,omitempty"` // by target, since when behind
+	Missing map[string]int64  `json:"missing,omitempty"` // by channel/key, first seen missing
+	Low     map[string]uint64 `json:"low,omitempty"`     // by channel, the lowest id not yet received
+	FullMs  int64             `json:"fullMs,omitempty"`  // since when every Applied slot is taken
+	CertSeq uint64            `json:"certSeq,omitempty"` // the certificates taken up
+	Tracked map[string]bool   `json:"tracked,omitempty"` // by channel/key, those not yet seen delivered
+	// PastCount and PastMs are the shortfalls seen resolved, and when.
+	PastCount int64           `json:"pastCount,omitempty"`
+	PastMs    int64           `json:"pastMs,omitempty"`
+	Flagged   map[string]bool `json:"flagged,omitempty"` // channel mismatches already evidenced
+	GovNext   uint64          `json:"govNext,omitempty"` // proposals taken up
+	Gov       map[uint64]bool `json:"gov,omitempty"`     // decisions not yet applied everywhere
 }
 
 // span is a time during which records could not be delivered: one made inside it counts its SLA from its end.
@@ -186,8 +193,8 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 	if r.s.Low == nil {
 		r.s.Low = map[string]uint64{}
 	}
-	if r.s.Signed == nil {
-		r.s.Signed = map[string]certPos{}
+	if r.s.Tracked == nil {
+		r.s.Tracked = map[string]bool{}
 	}
 	if r.s.Flagged == nil {
 		r.s.Flagged = map[string]bool{}
@@ -479,9 +486,9 @@ func (r *wdRun) checkMismatch(ctx context.Context) ([]Failure, error) {
 		"hashA": hexHash(m.HashA), "hashB": hexHash(m.HashB)}}}, nil
 }
 
-// checkAccounts is I23 and the shortfalls of Token: spec 7.5 and plan Decision 16 want its counter at 0, and an
-// EXCHANGE below the open residuals is one that no debit range has run into yet. Each is one reading of Token's
-// ledgers, so neither needs depth.
+// checkAccounts is I23 and the shortfalls of Token (spec 7.5, 5.5.2; plan Decision 16). A shortfall is open while the
+// range Token refused has not applied (the next debit id is not past its fromId), or EXCHANGE holds less than the open
+// residuals. Once the range applies only the counter stays, and that is an alarm for 7 days.
 func (r *wdRun) checkAccounts(ctx context.Context) ([]Failure, error) {
 	e := r.e
 	e.guard.shortfallRead = false
@@ -492,26 +499,45 @@ func (r *wdRun) checkAccounts(ctx context.Context) ([]Failure, error) {
 	if err != nil {
 		return nil, err
 	}
+	var errs []error
+	debits, derr := e.Ten.Token.Debits(ctx)
+	refused := derr == nil && sf.Count > 0 && sf.FromID >= 0 && debits.Next <= uint64(sf.FromID)
+	if derr != nil && sf.Count > 0 {
+		errs = append(errs, derr)
+	}
+	a, aerr := e.Ten.Token.Accounts(ctx)
+	short := aerr == nil && a.Exchange < a.Residuals
+	errs = append(errs, aerr)
 	details := map[string]string{"count": strconv.FormatInt(sf.Count, 10), "fromId": strconv.FormatInt(sf.FromID, 10),
 		"debitId": strconv.FormatInt(sf.DebitID, 10)}
-	a, err := e.Ten.Token.Accounts(ctx)
-	if err != nil {
-		if sf.Count == 0 {
-			return nil, err
-		}
-		e.guard.shortfallRead, e.guard.shortfall = true, true
-		return []Failure{{Check: "shortfalls", Details: details}}, err
+	if aerr == nil {
+		details["exchange"], details["residuals"] = a.Exchange.String(), a.Residuals.String()
 	}
-	details["exchange"], details["residuals"] = a.Exchange.String(), a.Residuals.String()
-	e.guard.shortfallRead, e.guard.shortfall = true, sf.Count != 0 || a.Exchange < a.Residuals
+	open := refused || short
+	complete := errors.Join(errs...) == nil
+	e.guard.shortfallRead, e.guard.shortfall = open || complete, open
 	var out []Failure
-	if e.guard.shortfall {
+	if open {
 		out = append(out, Failure{Check: "shortfalls", Details: details})
 	}
-	if a.Exchange != a.Residuals {
+	if complete && !open && sf.Count > 0 {
+		r.past(sf.Count)
+	}
+	if aerr == nil && a.Exchange != a.Residuals {
 		out = append(out, Failure{Check: "i23", Critical: true, Details: details})
 	}
-	return out, nil
+	return out, errors.Join(errs...)
+}
+
+// past raises the alarm of shortfalls that are resolved, for 7 days from when they were first seen so.
+func (r *wdRun) past(count int64) {
+	now := r.h.HeadTimeMs
+	if count != r.s.PastCount && now != 0 {
+		r.s.PastCount, r.s.PastMs = count, now
+	}
+	if count != r.s.PastCount || now-r.s.PastMs < shortfallPastFor.Milliseconds() {
+		r.e.alarm(AlarmShortfallPast, "count", count)
+	}
 }
 
 func (r *wdRun) checkGenesis(ctx context.Context) ([]Failure, error) {

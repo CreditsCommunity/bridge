@@ -1309,8 +1309,12 @@ func TestOrderDiffers(t *testing.T) {
 
 type strangeQueue struct{ evm.VaultReader }
 
-func (q strangeQueue) Queue(context.Context, uint64) ([]evm.QueuedClaim, error) {
-	return []evm.QueuedClaim{{ID: 40, To: evmUser, Amount: newBig(1)}}, nil
+func (q strangeQueue) QueueRange(_ context.Context, from uint64, _ int, _ uint64) ([]evm.QueuedClaim, uint64,
+	error) {
+	if from > 0 {
+		return nil, 1, nil
+	}
+	return []evm.QueuedClaim{{ID: 40, To: evmUser, Amount: newBig(1)}}, 1, nil
 }
 
 func TestQueuedClaimWithoutRecord(t *testing.T) {

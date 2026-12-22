@@ -26,6 +26,8 @@ const (
 	// knows that one of its own succeeded (node time).
 	curTokenTry  = "tryPause.token"
 	curTokenDone = "lastPause.token"
+	// curTokenWall is curTokenTry by the process clock, for the retry alone when the node's time is not known.
+	curTokenWall = "tryPause.wall"
 	// maxPauseLife is the longest deadline the vault takes.
 	maxPauseLife = 3600
 	// pauseScanPages bounds the reading of Token's history for this wallet's own pause.
@@ -127,6 +129,10 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	if within(cursor(curTokenTry), pauseRetry) || within(cursor(curTokenDone), pauseCooldown) {
 		return errors.Join(errs...)
 	}
+	wall := e.Clock.Now().UnixMilli()
+	if since := wall - int64(cursor(curTokenWall)); now == 0 && since >= 0 && since < pauseRetry.Milliseconds() {
+		return errors.Join(errs...)
+	}
 	if now != 0 {
 		// a history that cannot be read, or is too long, is no success known
 		if at, err := e.pausedWithin(ctx, now); err == nil && at != 0 {
@@ -136,7 +142,7 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	// kept before it is sent, so that a crash sends no second one at once
 	name := "pause/token/" + strconv.FormatInt(now, 10)
-	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)))
+	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)), e.Store.SetCursor(curTokenWall, uint64(wall)))
 	_, err := e.Store.Intent(name, [32]byte{31: 1}, now)
 	errs = append(errs, err)
 	switch err = e.Ten.Token.PauseCall(ctx, reason); {

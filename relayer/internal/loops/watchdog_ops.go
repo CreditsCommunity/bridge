@@ -32,6 +32,8 @@ const (
 	// kindBond and kindReserve are the Decision kinds Bonds wants more signatures for (Decision 33).
 	kindBond, kindReserve = 8, 12
 	decisionUndelivered   = 10 * 24 * 3_600_000
+	// certsPerRun bounds the certificates the records check takes up in one run.
+	certsPerRun = 2000
 )
 
 // decisionExpiry is the age at which a target refuses a Decision whose subject it never saw (Decision 34).
@@ -415,31 +417,46 @@ var recordChannels = []struct {
 	{"mints", cert.Mint, false}, {"conditionsDays", cert.ConditionsDay, false},
 }
 
-// certPos is a place in the order certificates were first signed in.
-type certPos struct {
-	At  int64  `json:"at"`
-	Key string `json:"key"`
+// takeCerts puts the certificates recorded since the last run, of the channels not walked, under watch. behind says
+// that some are left for the next run.
+func (r *wdRun) takeCerts() (behind bool, err error) {
+	certs, err := r.e.Store.CertsAfter(r.s.CertSeq, certsPerRun)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range certs {
+		for _, ch := range recordChannels {
+			if _, listed := walked[ch.name]; !listed && ch.ty == c.Type {
+				r.s.Tracked[ch.name+"/"+c.Key] = true
+			}
+		}
+		r.s.CertSeq = c.Seq
+	}
+	return len(certs) == certsPerRun, nil
 }
 
-// signedMissing are the keys of a channel that is known only by this relayer's certificates. Its work does not grow
-// with them: those found missing before are asked again, the oldest first, then new ones from where the last run
-// stopped. One that was received, or has a final answer or a confirmed delivery, is not asked again.
-func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type, certs []store.CertRecord) (
-	out []string, err error) {
+// signedMissing are the keys of a channel that is known only by this relayer's certificates, of those under watch.
+// Its work does not grow with the store: a certificate is under watch from when it is recorded until it was received,
+// or has a final answer or a confirmed delivery. Those found missing before are asked first, the oldest first.
+func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type) (out []string, err error) {
 	e := r.e
-	var mine []store.CertRecord
-	byKey := map[string]store.CertRecord{}
-	for _, c := range certs {
-		if c.Type == ty && c.Sig != ([65]byte{}) {
-			mine = append(mine, c)
-			byKey[c.Key] = c
+	var again, fresh []string
+	for id := range r.s.Tracked {
+		name, key, _ := strings.Cut(id, "/")
+		switch _, found := r.s.Missing[id]; {
+		case name != channel:
+		case found:
+			again = append(again, key)
+		default:
+			fresh = append(fresh, key)
 		}
 	}
-	slices.SortFunc(mine, func(a, b store.CertRecord) int {
-		return cmp.Or(cmp.Compare(a.AtMs, b.AtMs), strings.Compare(a.Key, b.Key))
+	slices.SortFunc(again, func(a, b string) int {
+		return cmp.Or(cmp.Compare(r.s.Missing[channel+"/"+a], r.s.Missing[channel+"/"+b]), strings.Compare(a, b))
 	})
+	slices.Sort(fresh)
 	calls := 0
-	missing := func(c store.CertRecord) (bool, error) {
+	ask := func(c store.CertRecord) (missing bool, err error) {
 		for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
 			target := e.Ten.Target(t)
 			if c.Targets&(1<<t) == 0 || target == nil {
@@ -460,49 +477,32 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type,
 		}
 		return false, nil
 	}
-	var again []store.CertRecord
-	for id := range r.s.Missing {
-		if name, key, _ := strings.Cut(id, "/"); name == channel {
-			if c, ok := byKey[key]; ok {
-				again = append(again, c)
-			}
-		}
-	}
-	slices.SortFunc(again, func(a, b store.CertRecord) int {
-		return cmp.Or(cmp.Compare(r.s.Missing[channel+"/"+a.Key], r.s.Missing[channel+"/"+b.Key]),
-			strings.Compare(a.Key, b.Key))
-	})
-	for _, c := range again {
-		if calls >= wdPerRun || len(out) >= wdPage {
-			out = append(out, c.Key) // not asked this time: stays as found
-			continue
-		}
-		m, err := missing(c)
-		if err != nil {
-			return nil, err
-		}
-		if m {
-			out = append(out, c.Key)
-		}
-	}
-	pos := r.s.Signed[channel]
-	for _, c := range mine {
-		if c.AtMs < pos.At || c.AtMs == pos.At && c.Key <= pos.Key {
-			continue
-		}
-		if calls >= wdPerRun {
+	// half of the calls at most go to those found before, so that new ones are reached too
+	for i, key := range append(again, fresh...) {
+		asked := calls < wdPerRun && (i >= len(again) || calls < wdPerRun/2)
+		known := i < len(again)
+		if !asked && !known {
 			break
 		}
-		m, err := missing(c)
+		c, ok, err := e.Store.Cert(ty, key)
 		if err != nil {
 			return nil, err
 		}
-		if m && !slices.Contains(out, c.Key) {
-			out = append(out, c.Key)
+		missing := known
+		if ok && asked {
+			if missing, err = ask(c); err != nil {
+				return nil, err
+			}
 		}
-		pos = certPos{c.AtMs, c.Key}
+		if !ok || !missing {
+			delete(r.s.Tracked, channel+"/"+key)
+			continue
+		}
+		// one recorded and never signed is watched and not counted
+		if c.Sig != ([65]byte{}) {
+			out = append(out, key)
+		}
 	}
-	r.s.Signed[channel] = pos
 	return out, nil
 }
 
@@ -529,10 +529,12 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 	if pauseErr != nil {
 		errs = append(errs, pauseErr)
 	}
-	var certs []store.CertRecord
-	certs, err := e.Store.CertsSince(0)
+	behind, err := r.takeCerts()
 	if err != nil {
 		errs = append(errs, err)
+	}
+	if behind {
+		errs = append(errs, fmt.Errorf("%w: certificates at %d", errNotYet, r.s.CertSeq))
 	}
 	for _, c := range recordChannels {
 		if pauseErr != nil && (c.name == "mintOrders" || c.name == "debits") {
@@ -552,7 +554,7 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 				}
 			}
 		} else {
-			keys, err := r.signedMissing(ctx, c.name, c.ty, certs)
+			keys, err := r.signedMissing(ctx, c.name, c.ty)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
 				continue

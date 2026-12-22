@@ -622,6 +622,14 @@ func (w *World) ForceShortfall() {
 	t.put(exchangeAccount, max(0, t.of(exchangeAccount)-1))
 }
 
+// RepairShortfall gives EXCHANGE back n units that ForceShortfall took (the bug repaired).
+func (w *World) RepairShortfall(n int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t := w.token()
+	t.put(exchangeAccount, t.of(exchangeAccount)+n)
+}
+
 // ForceMintConflict opens Mint's mismatch on the minted deposit id, with a second hash at T.
 func (w *World) ForceMintConflict(id uint64) {
 	w.mu.Lock()

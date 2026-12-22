@@ -75,8 +75,9 @@ type StoreAPI interface {
 	// The watchdog's and the status file's.
 	Flag(flag string) (bool, error)
 	SetFlag(flag string, v bool) error
-	CertsSince(ms int64) ([]store.CertRecord, error)
-	SignedSince(ms int64) ([]store.Signed, error)
+	CertsAfter(seq uint64, n int) ([]store.SeqCert, error)
+	CertsBefore(seq uint64, n int) ([]store.SeqCert, error)
+	SignedBefore(id uint64, n int) ([]store.Signed, error)
 	RelayState(t cert.Type, key string, target cert.Target) (store.RelayRec, bool, error)
 	TimedReads(day uint64) (int, units.CS, error)
 	FeesSince(ms int64) (units.CS, error)

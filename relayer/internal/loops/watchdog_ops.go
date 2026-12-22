@@ -3,6 +3,7 @@ package loops
 // The checks of the upkeep (spec 7.5): copies, records and channels, and the alarms that never pause.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -86,7 +87,10 @@ func (r *wdRun) checkCopies(ctx context.Context) ([]Failure, error) {
 	details := map[string]string{}
 	for _, name := range sortedKeys(nonces) {
 		if nonces[name] >= newest {
-			delete(r.s.CopyLag, name)
+			// a copy that could not be read may be newer: the lag stands until all are read
+			if len(errs) == 0 {
+				delete(r.s.CopyLag, name)
+			}
 			continue
 		}
 		since, ok := r.s.CopyLag[name]
@@ -216,6 +220,7 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 		}
 		id, _ := strconv.ParseUint(m.key, 10, 64)
 		received := cd.State != "none" && cd.State != "late" && cd.State != "stale"
+		gap := cd.State == "late" || cd.State == "stale" // never to be counted: the walk passes it
 		if !received {
 			rec, _, err := e.Store.RelayState(w.ty, m.key, w.target)
 			if err != nil {
@@ -225,7 +230,10 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 				received = true // a final answer: the target takes it no more (Decision 32)
 			}
 		}
-		if received {
+		if received || gap {
+			if gap {
+				out = append(out, missing{key: m.key, late: cd.State == "late", stale: cd.State == "stale"})
+			}
 			if !open {
 				next = id + 1
 			}
@@ -234,12 +242,11 @@ func (e *Env) walk(ctx context.Context, channel string, low uint64) (out []missi
 		if !open {
 			open, next = true, id
 		}
-		m.late, m.stale = cd.State == "late", cd.State == "stale"
 		if m.atMs, err = e.recordTime(ctx, channel, id); err != nil {
 			return nil, low, err
 		}
 		out = append(out, m)
-		if len(out) == wdPage {
+		if len(out) >= wdPage {
 			break
 		}
 	}
@@ -399,11 +406,104 @@ func (r *wdRun) checkChannels(ctx context.Context) ([]Failure, error) {
 // failure (spec 7.5: no source record kept beyond the relay SLA, false claims and mint orders included).
 var recordChannels = []struct {
 	name   string
+	ty     cert.Type // of the channels not walked
 	pauses bool
 }{
-	{"burns", true}, {"credits", true}, {"debits", true}, {"mintOrders", true}, {"falseClaims", true},
-	{"slashes", true}, {"statuses", true}, {"voteOutcomes", true}, {"payouts", true},
-	{"mints", false}, {"conditionsDays", false},
+	{"burns", cert.Burn, true}, {"credits", cert.ExchangeCredit, true}, {"debits", cert.ExchangeDebits, true},
+	{"mintOrders", cert.MintOrder, true}, {"falseClaims", cert.FalseClaim, true}, {"slashes", cert.Slashed, true},
+	{"statuses", cert.RelayerStatus, true}, {"voteOutcomes", cert.VoteOutcome, true}, {"payouts", cert.Payout, true},
+	{"mints", cert.Mint, false}, {"conditionsDays", cert.ConditionsDay, false},
+}
+
+// certPos is a place in the order certificates were first signed in.
+type certPos struct {
+	At  int64  `json:"at"`
+	Key string `json:"key"`
+}
+
+// signedMissing are the keys of a channel that is known only by this relayer's certificates. Its work does not grow
+// with them: those found missing before are asked again, the oldest first, then new ones from where the last run
+// stopped. One that was received, or has a final answer or a confirmed delivery, is not asked again.
+func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type, certs []store.CertRecord) (
+	out []string, err error) {
+	e := r.e
+	var mine []store.CertRecord
+	byKey := map[string]store.CertRecord{}
+	for _, c := range certs {
+		if c.Type == ty && c.Sig != ([65]byte{}) {
+			mine = append(mine, c)
+			byKey[c.Key] = c
+		}
+	}
+	slices.SortFunc(mine, func(a, b store.CertRecord) int {
+		return cmp.Or(cmp.Compare(a.AtMs, b.AtMs), strings.Compare(a.Key, b.Key))
+	})
+	calls := 0
+	missing := func(c store.CertRecord) (bool, error) {
+		for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+			target := e.Ten.Target(t)
+			if c.Targets&(1<<t) == 0 || target == nil {
+				continue
+			}
+			rec, _, err := e.Store.RelayState(c.Type, c.Key, t)
+			if err != nil {
+				return false, err
+			}
+			if rec.State == store.RelayFinal || rec.State == store.RelayDone && rec.Deep {
+				continue
+			}
+			calls++
+			cd, err := target.CertDone(ctx, c.Type, c.Key)
+			if err != nil || cd.State == "none" {
+				return true, err
+			}
+		}
+		return false, nil
+	}
+	var again []store.CertRecord
+	for id := range r.s.Missing {
+		if name, key, _ := strings.Cut(id, "/"); name == channel {
+			if c, ok := byKey[key]; ok {
+				again = append(again, c)
+			}
+		}
+	}
+	slices.SortFunc(again, func(a, b store.CertRecord) int {
+		return cmp.Or(cmp.Compare(r.s.Missing[channel+"/"+a.Key], r.s.Missing[channel+"/"+b.Key]),
+			strings.Compare(a.Key, b.Key))
+	})
+	for _, c := range again {
+		if calls >= wdPerRun || len(out) >= wdPage {
+			out = append(out, c.Key) // not asked this time: stays as found
+			continue
+		}
+		m, err := missing(c)
+		if err != nil {
+			return nil, err
+		}
+		if m {
+			out = append(out, c.Key)
+		}
+	}
+	pos := r.s.Signed[channel]
+	for _, c := range mine {
+		if c.AtMs < pos.At || c.AtMs == pos.At && c.Key <= pos.Key {
+			continue
+		}
+		if calls >= wdPerRun {
+			break
+		}
+		m, err := missing(c)
+		if err != nil {
+			return nil, err
+		}
+		if m && !slices.Contains(out, c.Key) {
+			out = append(out, c.Key)
+		}
+		pos = certPos{c.AtMs, c.Key}
+	}
+	r.s.Signed[channel] = pos
+	return out, nil
 }
 
 // checkRecords is the relay SLA of the source records.
@@ -411,37 +511,54 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 	e := r.e
 	_, _, alarm, pause, _, _ := lagSettings(e)
 	now := r.h.HeadTimeMs
-	if e.View.TokenPause.Kind != 0 {
-		r.s.Paused.extend(now, r.s.PausedOn)
+	// Token's pause is read here: Refresh may not have. Unknown, the channels it stops are not judged.
+	var pauseErr error
+	if e.Ten.Token != nil {
+		var p contracts.PauseState
+		if p, pauseErr = e.Ten.Token.Pause(ctx); pauseErr == nil {
+			if p.Kind != 0 {
+				r.s.Paused.extend(now, r.s.PausedOn)
+			}
+			r.s.PausedOn = p.Kind != 0
+		}
 	}
-	r.s.PausedOn = e.View.TokenPause.Kind != 0
 	seen := map[string]bool{}
 	complete := map[string]bool{}
 	details := map[string]string{}
 	var errs []error
+	if pauseErr != nil {
+		errs = append(errs, pauseErr)
+	}
+	var certs []store.CertRecord
+	certs, err := e.Store.CertsSince(0)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	for _, c := range recordChannels {
-		var list []missing
-		walkedKeys, next, err := e.walk(ctx, c.name, r.s.Low[c.name])
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
+		if pauseErr != nil && (c.name == "mintOrders" || c.name == "debits") {
 			continue
 		}
-		r.s.Low[c.name] = next
-		for _, m := range walkedKeys {
-			if !m.late && !m.stale {
-				list = append(list, m)
-			}
-		}
-		if e.Pipe != nil {
-			signed, err := e.Pipe.MissingKeys(ctx, c.name)
+		var list []missing
+		if _, listed := walked[c.name]; listed {
+			walkedKeys, next, err := e.walk(ctx, c.name, r.s.Low[c.name])
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
 				continue
 			}
-			for _, k := range signed {
-				if !slices.ContainsFunc(list, func(m missing) bool { return m.key == k }) {
-					list = append(list, missing{key: k})
+			r.s.Low[c.name] = next
+			for _, m := range walkedKeys {
+				if !m.late && !m.stale {
+					list = append(list, m)
 				}
+			}
+		} else {
+			keys, err := r.signedMissing(ctx, c.name, c.ty, certs)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
+				continue
+			}
+			for _, k := range keys {
+				list = append(list, missing{key: k})
 			}
 		}
 		complete[c.name] = true

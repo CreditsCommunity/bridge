@@ -178,6 +178,8 @@ type Env struct {
 
 	// guard is what the last watchdog run found, for MayUnpauseToken.
 	guard guard
+	// signedPerRun is signedPerRun unless a test lowers it.
+	signedPerRun int
 }
 
 func (e *Env) log() *slog.Logger {
@@ -207,6 +209,7 @@ func (e *Env) evmError(err error) error {
 func (e *Env) Refresh(ctx context.Context) error {
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
 	e.Invariant, e.Self.MemberIndex = InvariantUnknown, nil
+	e.guard = guard{}
 	health, err := e.Watch.Update(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)

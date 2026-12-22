@@ -912,3 +912,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - Records left unrelayed pause after 24 h for burns, credits, debits, mint orders, false claims, slashes, statuses,
   vote outcomes and payouts; mints and conditions days only alarm. Time during which the relayers were not signing, or
   Token was paused, is not counted against a record made in it (burns excepted).
+- Nothing that cannot be read holds a pause back: without the node's head time only the checks of one contract's state
+  run, and a pause is still sent. Token's pause keeps two dates, the last attempt (sent again after 10 minutes) and the
+  last pause known to have succeeded (the 7 days); a history that cannot be read, or is too long, is no success.
+- What outsiders can make large is walked in bounded parts: what this relayer signed (the newest every run), and the
+  certificates of the channels whose sources cannot be listed.
+- `mint-unverified`: an evicted mint record with no archived copy cannot be compared.

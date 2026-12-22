@@ -22,8 +22,10 @@ const (
 	pauseRetry = 10 * time.Minute
 	// renewWithin is how long before the full level ends it is renewed.
 	renewWithin = time.Hour
-	// curTokenPause is when this relayer last sent a pause of Token (node time).
-	curTokenPause = "lastPause.token"
+	// curTokenTry is when this relayer last sent a pause of Token, whatever came of it; curTokenDone when it last
+	// knows that one of its own succeeded (node time).
+	curTokenTry  = "tryPause.token"
+	curTokenDone = "lastPause.token"
 	// maxPauseLife is the longest deadline the vault takes.
 	maxPauseLife = 3600
 	// pauseScanPages bounds the reading of Token's history for this wallet's own pause.
@@ -47,6 +49,11 @@ func MayUnpauseToken(e *Env) (bool, string) {
 // PauseFor pauses Token and the vault for the failures f. A failure that is not critical pauses only what is not
 // paused; a critical one also makes a pause another relayer started a full one.
 func PauseFor(ctx context.Context, e *Env, f []Failure) error {
+	return e.pauseFor(ctx, f, e.nodeNow())
+}
+
+// pauseFor is PauseFor at the node's time now, 0 when the caller has none.
+func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
 	if len(f) == 0 {
 		return nil
 	}
@@ -59,7 +66,7 @@ func PauseFor(ctx context.Context, e *Env, f []Failure) error {
 		}
 	}
 	mismatch := slices.ContainsFunc(f, func(x Failure) bool { return x.Check == "mint-mismatch" })
-	return errors.Join(e.pauseToken(ctx, "watchdog:"+check, critical, mismatch), e.pauseVault(ctx, critical))
+	return errors.Join(e.pauseToken(ctx, "watchdog:"+check, critical, mismatch, now), e.pauseVault(ctx, critical))
 }
 
 // EscalateFull is the full-pause duty while Mint is in mismatch (spec 3.3 item 33): this relayer pauses Token or, as
@@ -75,19 +82,21 @@ func EscalateFull(ctx context.Context, e *Env) error {
 	if !open {
 		return nil
 	}
-	return e.pauseToken(ctx, "watchdog:mint-mismatch", true, true)
+	return e.pauseToken(ctx, "watchdog:mint-mismatch", true, true, e.nodeNow())
 }
 
-func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch bool) error {
+// pauseToken pauses Token. Nothing that cannot be read holds the pause back: the contract enforces its limits.
+func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch bool, now int64) error {
 	if e.Ten.Token == nil {
 		return nil
 	}
 	if len(reason) > 80 {
 		reason = reason[:80]
 	}
-	now := e.nodeNow()
-	if now == 0 {
-		return errors.New("loops: pause: the node's time is not known")
+	if now == 0 && e.Watch != nil {
+		if h, err := e.Watch.Update(ctx); err == nil {
+			now = h.HeadTimeMs
+		}
 	}
 	me := e.Self.NodeWallet
 	p, readErr := e.Ten.Token.Pause(ctx)
@@ -100,67 +109,69 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 		case !critical:
 			return nil
 		case p.Kind == tokenPauseSingle:
-		case mismatch && p.FullUntilMs-now <= renewWithin.Milliseconds():
+		case mismatch && (now == 0 || p.FullUntilMs-now <= renewWithin.Milliseconds()):
 		default:
 			return nil
 		}
-	} // a pause that cannot be read is sent all the same: the contract refuses what it may not take
-	last, err := e.Store.Cursor(curTokenPause)
-	if err != nil {
-		return fmt.Errorf("loops: %w", err)
 	}
-	since := now - int64(last)
-	if last != 0 && since >= 0 && since < pauseRetry.Milliseconds() {
-		return nil
+	var errs []error
+	cursor := func(name string) uint64 {
+		v, err := e.Store.Cursor(name)
+		errs = append(errs, err)
+		return v
 	}
-	paused, scanErr := e.pausedWithin(ctx, now)
-	switch {
-	case paused:
-		return nil // the contract would refuse: the evidence is what is left
-	case scanErr != nil && last != 0 && since >= 0 && since < pauseCooldown.Milliseconds():
-		return nil
+	within := func(at uint64, d time.Duration) bool {
+		since := now - int64(at)
+		return now != 0 && at != 0 && since >= 0 && since < d.Milliseconds()
+	}
+	if within(cursor(curTokenTry), pauseRetry) || within(cursor(curTokenDone), pauseCooldown) {
+		return errors.Join(errs...)
+	}
+	if now != 0 {
+		// a history that cannot be read, or is too long, is no success known
+		if at, err := e.pausedWithin(ctx, now); err == nil && at != 0 {
+			// the contract would refuse: the evidence is what is left
+			return errors.Join(append(errs, e.Store.SetCursor(curTokenDone, uint64(at)))...)
+		}
 	}
 	// kept before it is sent, so that a crash sends no second one at once
 	name := "pause/token/" + strconv.FormatInt(now, 10)
-	if err := e.Store.SetCursor(curTokenPause, uint64(now)); err != nil {
-		return fmt.Errorf("loops: %w", err)
-	}
-	if _, err := e.Store.Intent(name, [32]byte{31: 1}, now); err != nil {
-		return fmt.Errorf("loops: %w", err)
-	}
-	err = e.Ten.Token.PauseCall(ctx, reason)
-	switch {
+	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)))
+	_, err := e.Store.Intent(name, [32]byte{31: 1}, now)
+	errs = append(errs, err)
+	switch err = e.Ten.Token.PauseCall(ctx, reason); {
 	case err == nil:
-		return e.Store.SetIntentState(name, store.IntentSent)
+		errs = append(errs, e.Store.SetCursor(curTokenDone, uint64(now)), e.Store.SetIntentState(name, store.IntentSent))
 	case errors.Is(err, contracts.ErrRefused):
-		// nothing took effect: it may be tried again, with the backoff of one that may have
-		return fmt.Errorf("loops: pause of Token refused: %w", err)
+		errs = append(errs, fmt.Errorf("loops: pause of Token refused: %w", err))
+	default:
+		errs = append(errs, fmt.Errorf("loops: pause of Token: %w", err))
 	}
-	return fmt.Errorf("loops: pause of Token: %w", err)
+	return errors.Join(errs...)
 }
 
-// pausedWithin reports a successful pause of Token by this node wallet in the last 7 days.
-func (e *Env) pausedWithin(ctx context.Context, now int64) (bool, error) {
+// pausedWithin is when this node wallet last paused Token with success, within 7 days; 0 for never.
+func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
 	token := key32(e.Cfg.Contracts.Token)
 	floor := now - pauseCooldown.Milliseconds()
 	for page := int64(0); page < pauseScanPages; page++ {
 		rows, err := e.Chain.ContractTxs(ctx, token, page*wdPage, wdPage)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
 		for _, row := range rows {
 			if row.TimeMs != 0 && row.TimeMs < floor {
-				return false, nil
+				return 0, nil
 			}
 			if row.Source == e.Self.NodeWallet && row.Method == "pause" && row.Succeeded() {
-				return true, nil
+				return max(row.TimeMs, 1), nil
 			}
 		}
 		if len(rows) < wdPage {
-			return false, nil
+			return 0, nil
 		}
 	}
-	return false, errors.New("loops: pause: Token's history is longer than is read")
+	return 0, errors.New("loops: pause: Token's history is longer than is read")
 }
 
 func (e *Env) nodeNow() int64 { return max(e.View.NowMs, e.Health.HeadTimeMs) }

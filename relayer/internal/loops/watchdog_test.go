@@ -9,10 +9,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
@@ -359,6 +363,9 @@ func TestShortfallsPauseTokenAndBlockUnpause(t *testing.T) {
 	}
 	if ok, why := loops.MayUnpauseToken(e.L); ok || why != "shortfalls" {
 		t.Fatal(ok, why)
+	}
+	if !slices.Contains(checksOf(t, e), "shortfalls") {
+		t.Fatal(checksOf(t, e))
 	}
 }
 
@@ -949,3 +956,367 @@ func newBig(v int64) *big.Int { return big.NewInt(v) }
 
 // wireAll gives e the archive, without withdrawals.
 func (c *cluster) wireAll(e *env) { (&wcluster{cluster: c}).wire(e) }
+
+// ---- what cannot be read holds no pause back ------------------------------------------------------
+
+type downSource struct{ evm.Source }
+
+func (downSource) FinalizedHeader(context.Context) (*types.Header, error) {
+	return nil, errors.New("down")
+}
+
+// countedToken counts the pauses sent, and refuses the first refuse of them.
+type countedToken struct {
+	contracts.Token
+	sent   *int
+	refuse int
+}
+
+func (c countedToken) PauseCall(ctx context.Context, reason string) error {
+	*c.sent++
+	if *c.sent <= c.refuse {
+		return contracts.ErrRefused
+	}
+	return c.Token.PauseCall(ctx, reason)
+}
+
+type failingHistory struct{ credits.Chain }
+
+func (failingHistory) ContractTxs(context.Context, [32]byte, int64, int64) ([]credits.ContractTx, error) {
+	return nil, errors.New("no history")
+}
+
+// endless is a history that anyone has made longer than is read.
+type endless struct {
+	credits.Chain
+	now int64
+}
+
+func (h endless) ContractTxs(context.Context, [32]byte, int64, int64) ([]credits.ContractTx, error) {
+	rows := make([]credits.ContractTx, 100)
+	for i := range rows {
+		rows[i].TimeMs = h.now
+	}
+	return rows, nil
+}
+
+func TestPauseWhenRefreshFailsAndPolygonIsDown(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	c.W.ForceMintConflict(0)
+	e := c.Envs[0]
+	down, err := evm.NewMulti([]evm.Source{downSource{c.W.Source(0)}, downSource{c.W.Source(1)}})
+	must(t, err)
+	e.L.Polygon = down
+	if err := e.L.Refresh(ctx); err == nil {
+		t.Fatal("refreshed")
+	}
+	_ = loops.WatchdogStep(ctx, e.L) // the vault's pause fails, and says so
+	if c.pauseKind() != 1 {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
+func TestRefusedPauseSentAgainAfterBackoff(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	sent := 0
+	e.L.Ten.Token = countedToken{e.L.Ten.Token, &sent, 1}
+	e.L.Ten.Bonds = healthBonds{e.L.Ten.Bonds, contracts.BondsHealth{Unbonded: [][32]byte{{9}}}}
+	e.L.Chain = failingHistory{e.L.Chain}
+	must(t, e.L.Refresh(ctx))
+	if err := loops.WatchdogStep(ctx, e.L); err == nil || sent != 1 {
+		t.Fatal(sent, err)
+	}
+	c.jump(t, time.Minute)
+	watch(t, e)
+	if sent != 1 {
+		t.Fatal("no backoff", sent)
+	}
+	c.jump(t, 10*time.Minute)
+	watch(t, e)
+	if sent != 2 || c.pauseKind() != 1 {
+		t.Fatal(sent, e.L.Alarms)
+	}
+}
+
+func TestPauseSentWhenHistoryIsTooLong(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	e.L.Ten.Bonds = healthBonds{e.L.Ten.Bonds, contracts.BondsHealth{Unbonded: [][32]byte{{9}}}}
+	e.L.Chain = endless{e.L.Chain, c.W.NowMs()}
+	watch(t, e)
+	if c.pauseKind() != 1 {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
+func TestCorruptStateStopsNoPause(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	must(t, e.Store.PutReport("watchdog/state", []byte("{")))
+	e.L.Ten.Bonds = healthBonds{e.L.Ten.Bonds, contracts.BondsHealth{Unbonded: [][32]byte{{9}}}}
+	watch(t, e)
+	if c.pauseKind() != 1 || e.L.WatchdogOK {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
+type oneShortfall struct{ contracts.Token }
+
+func (oneShortfall) Shortfalls(context.Context) (contracts.Shortfalls, error) {
+	return contracts.Shortfalls{Count: 1}, nil
+}
+
+func (oneShortfall) Accounts(context.Context) (contracts.Accounts, error) {
+	return contracts.Accounts{}, errors.New("unreachable")
+}
+
+func TestCountedShortfallPausesWhenAccountsUnreadable(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	e.L.Ten.Token = oneShortfall{e.L.Ten.Token}
+	watch(t, e)
+	if ok, why := loops.MayUnpauseToken(e.L); c.pauseKind() != 1 || ok || why != "shortfalls" {
+		t.Fatal(why, e.L.Alarms)
+	}
+}
+
+func TestMayUnpauseIsOfTheLastRunOnly(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	if ok, why := loops.MayUnpauseToken(e.L); !ok {
+		t.Fatal(why)
+	}
+	must(t, e.L.Refresh(ctx))
+	if ok, _ := loops.MayUnpauseToken(e.L); ok {
+		t.Fatal("answers from the run before the refresh")
+	}
+	watch(t, e)
+	e.L.Ten.Token = unreadableToken{e.L.Ten.Token}
+	_ = loops.WatchdogStep(ctx, e.L)
+	if ok, why := loops.MayUnpauseToken(e.L); ok || !strings.HasPrefix(why, "unknown") {
+		t.Fatal(why)
+	}
+}
+
+type unreadableToken struct{ contracts.Token }
+
+func (unreadableToken) Shortfalls(context.Context) (contracts.Shortfalls, error) {
+	return contracts.Shortfalls{}, errors.New("unreachable")
+}
+
+// ---- what was signed ---------------------------------------------------------------------------
+
+// A burn removed long ago is found among many newer ones, over more than one run, and stays found.
+func TestSignedWalkReachesTheOldestAndKeepsIt(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	now := e.L.Clock.Now().UnixMilli()
+	record := func(id uint64, f cert.Fact, at int64) {
+		must(t, e.Store.RecordCert(cert.Burn, strconv.FormatUint(id, 10), f.StructHash(c.W.Bridge()), [65]byte{1}, at))
+	}
+	gone, err := cert.NewBurn(5000, 0, user(1), evmUser, usd, [32]byte{}, common.Address{})
+	must(t, err)
+	record(5000, gone, now-int64(time.Hour/time.Millisecond))
+	for range 15 {
+		c.burn(t, 5*usd+50_000)
+	}
+	for id := range uint64(15) {
+		b, ok, err := c.W.Token(0).Burn(ctx, id)
+		must(t, err)
+		if !ok {
+			t.Fatal("no burn", id)
+		}
+		record(id, b.Fact(), now+int64(id))
+	}
+	e.L.SetSignedPerRun(5)
+	found := func() bool { return slices.Contains(checksOf(t, e), "signed-burn-removed") }
+	c.jump(t, 20*time.Second)
+	for range 4 {
+		watch(t, e)
+		c.jump(t, 20*time.Second)
+	}
+	for range 4 {
+		watch(t, e)
+		if !found() || e.L.WatchdogOK {
+			t.Fatalf("%v", e.L.Alarms)
+		}
+		c.jump(t, 20*time.Second)
+	}
+}
+
+// ---- mints that cannot be judged -----------------------------------------------------------------
+
+type mintContract = contracts.Mint
+
+type evictedMint struct{ mintContract }
+
+func (m evictedMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	r, err := m.mintContract.MintRecord(ctx, id)
+	if r.Status == 1 {
+		r = contracts.MintRecord{ID: id, Status: 2}
+	}
+	return r, err
+}
+
+func TestMintWithoutDepositEventIsNotJudged(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	must(t, e.Store.PutReport("watchdog/ledger", []byte(`{"depositBlock":999999999999}`)))
+	watch(t, e)
+	if e.L.WatchdogOK || len(failures(e)) != 0 {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+	watch(t, e) // the logs are read again
+	e.healthyWatch(t)
+}
+
+func TestEvictedMintRecords(t *testing.T) {
+	t.Parallel()
+	fresh := func(t *testing.T) (*wdCluster, *env) {
+		c := funded(t, 3)
+		e := c.Envs[0]
+		must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
+		e.L.Ten.Mint = evictedMint{e.L.Ten.Mint}
+		return c, e
+	}
+	t.Run("no archived record", func(t *testing.T) {
+		_, e := fresh(t)
+		watch(t, e)
+		if !e.alarm(loops.AlarmMintUnverified) || !e.L.WatchdogOK {
+			t.Fatalf("%v", e.L.Alarms)
+		}
+	})
+	t.Run("unreadable record", func(t *testing.T) {
+		_, e := fresh(t)
+		must(t, e.Store.PutRecord("mints", 0, []byte("{"), 0, true))
+		watch(t, e)
+		watch(t, e)
+		if e.L.WatchdogOK || e.alarm(loops.AlarmMintUnverified) || len(failures(e)) != 0 {
+			t.Fatalf("%v", e.L.Alarms)
+		}
+	})
+	t.Run("another hash", func(t *testing.T) {
+		c, e := fresh(t)
+		must(t, e.Store.PutRecord("mints", 0, []byte(`{"ID":0,"Status":1,"Hash":[1`+strings.Repeat(",0", 31)+`]}`),
+			0, true))
+		c.judged(t, e)
+		if !slices.Contains(checksOf(t, e), "mint-hash") || c.pauseKind() == 0 {
+			t.Fatalf("%v", e.L.Alarms)
+		}
+	})
+}
+
+// ---- channels known by this relayer's certificates -----------------------------------------------
+
+func TestSignedRecordNeverDeliveredLags(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	must(t, e.Store.RecordFact(store.CertRecord{Type: cert.Slashed, Key: "7", Hash: [32]byte{1},
+		AtMs: e.L.Clock.Now().UnixMilli(), Targets: 1 << cert.TargetRegistry}))
+	must(t, e.Store.SetCertSig(cert.Slashed, "7", [32]byte{1}, [65]byte{1}))
+	watch(t, e)
+	c.jump(t, 61*time.Minute)
+	watch(t, e)
+	if !e.alarm(loops.AlarmRelayLag) {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+	c.jump(t, 23*time.Hour)
+	watch(t, e)
+	if !slices.Contains(checksOf(t, e), "records") || c.pauseKind() == 0 {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
+// ---- mints, orders and the queue ------------------------------------------------------------------
+
+type changedMint struct {
+	mintContract
+	record func(uint64, contracts.MintRecord) contracts.MintRecord
+	orders bool
+}
+
+func (m changedMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	r, err := m.mintContract.MintRecord(ctx, id)
+	return m.record(id, r), err
+}
+
+func (m changedMint) Order(ctx context.Context, id uint64) (contracts.OrderRecord, bool, error) {
+	if !m.orders {
+		return contracts.OrderRecord{}, false, nil
+	}
+	return m.mintContract.Order(ctx, id)
+}
+
+// changed is a funded cluster whose first relayer reads Mint through record, from a clean ledger.
+func changed(t *testing.T, orders bool, record func(uint64, contracts.MintRecord) contracts.MintRecord) (*wdCluster,
+	*env) {
+	t.Helper()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
+	e.L.Ten.Mint = changedMint{e.L.Ten.Mint, record, orders}
+	return c, e
+}
+
+func (c *wdCluster) pausedFor(t *testing.T, e *env, check string) {
+	t.Helper()
+	c.judged(t, e)
+	if !slices.Contains(checksOf(t, e), check) || c.pauseKind() == 0 {
+		t.Fatalf("%v %v", checksOf(t, e), e.L.Alarms)
+	}
+}
+
+func TestMintBeyondDeposits(t *testing.T) {
+	t.Parallel()
+	c, e := changed(t, true, func(id uint64, r contracts.MintRecord) contracts.MintRecord {
+		if id == 1 {
+			return contracts.MintRecord{ID: 1, Status: 1, Hash: [32]byte{1}}
+		}
+		return r
+	})
+	c.pausedFor(t, e, "mint-beyond-deposits")
+}
+
+func TestMintHashDiffers(t *testing.T) {
+	t.Parallel()
+	c, e := changed(t, true, func(id uint64, r contracts.MintRecord) contracts.MintRecord {
+		if r.Status == 1 {
+			r.Hash = [32]byte{1}
+		}
+		return r
+	})
+	c.pausedFor(t, e, "mint-hash")
+}
+
+func TestOrderDiffers(t *testing.T) {
+	t.Parallel()
+	// Token applied the order of deposit 0, and Mint holds neither it nor a mint
+	c, e := changed(t, false, func(id uint64, r contracts.MintRecord) contracts.MintRecord {
+		return contracts.MintRecord{ID: id}
+	})
+	c.pausedFor(t, e, "order-differs")
+}
+
+type strangeQueue struct{ evm.VaultReader }
+
+func (q strangeQueue) Queue(context.Context, uint64) ([]evm.QueuedClaim, error) {
+	return []evm.QueuedClaim{{ID: 40, To: evmUser, Amount: newBig(1)}}, nil
+}
+
+func TestQueuedClaimWithoutRecord(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	e.L.Vault = strangeQueue{e.L.Vault}
+	c.pausedFor(t, e, "queue")
+}

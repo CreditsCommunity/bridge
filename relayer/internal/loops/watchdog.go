@@ -51,6 +51,8 @@ const (
 	AlarmApplicationsFull    = "applications-full"
 	// AlarmBondsWallets is Bonds' wallet table at nine tenths of its bound.
 	AlarmBondsWallets = "bonds-wallets"
+	// AlarmMintUnverified is an evicted mint record that no archived record shows: it cannot be compared.
+	AlarmMintUnverified = "mint-unverified"
 )
 
 const (
@@ -87,13 +89,14 @@ type wdState struct {
 	// PausedOn says Token was paused at the last run.
 	PausedOn bool `json:"pausedOn,omitempty"`
 
-	CopyLag map[string]int64  `json:"copyLag,omitempty"` // by target, since when behind
-	Missing map[string]int64  `json:"missing,omitempty"` // by channel/key, first seen missing
-	Low     map[string]uint64 `json:"low,omitempty"`     // by channel, the lowest id not yet received
-	FullMs  int64             `json:"fullMs,omitempty"`  // since when every Applied slot is taken
-	Flagged map[string]bool   `json:"flagged,omitempty"` // channel mismatches already evidenced
-	GovNext uint64            `json:"govNext,omitempty"` // proposals taken up
-	Gov     map[uint64]bool   `json:"gov,omitempty"`     // decisions not yet applied everywhere
+	CopyLag map[string]int64   `json:"copyLag,omitempty"` // by target, since when behind
+	Missing map[string]int64   `json:"missing,omitempty"` // by channel/key, first seen missing
+	Low     map[string]uint64  `json:"low,omitempty"`     // by channel, the lowest id not yet received
+	FullMs  int64              `json:"fullMs,omitempty"`  // since when every Applied slot is taken
+	Signed  map[string]certPos `json:"signed,omitempty"`  // by channel, the certificates taken up
+	Flagged map[string]bool    `json:"flagged,omitempty"` // channel mismatches already evidenced
+	GovNext uint64             `json:"govNext,omitempty"` // proposals taken up
+	Gov     map[uint64]bool    `json:"gov,omitempty"`     // decisions not yet applied everywhere
 }
 
 // span is a time during which records could not be delivered: one made inside it counts its SLA from its end.
@@ -128,44 +131,50 @@ type wdRun struct {
 	custody   bool
 	// final are the finalized header read last in the running check.
 	final *types.Header
+	// broken is what newRun could not read.
+	broken []error
 }
 
 type wdCheck struct {
 	name string
-	run  func(context.Context) ([]Failure, error)
+	// atOnce is a check of one contract's state now: it needs no head time.
+	atOnce bool
+	run    func(context.Context) ([]Failure, error)
 }
 
 func (r *wdRun) checks() []wdCheck {
 	return []wdCheck{
-		{"mint-mismatch", r.checkMismatch},
-		{"ledger", r.checkAccounts},
-		{"custody", r.checkCustody},
-		{"i1", r.checkI1},
-		{"mints", r.checkMints},
-		{"orders", r.checkOrders},
-		{"genesis", r.checkGenesis},
-		{"bonds", r.checkBondsHealth},
-		{"fabricated-slash", r.checkSlashes},
-		{"signed-burn-removed", r.checkSigned},
-		{"copies", r.checkCopies},
-		{"records", r.checkRecords},
-		{"channels", r.checkChannels},
-		{"flags", r.checkFlags},
-		{"decisions", r.checkDecisions},
-		{"applications", r.checkApplications},
-		{"bonds-wallets", r.checkBondsWallets},
-		{"budgets", r.checkBudgets},
-		{"spurious", r.checkSpurious},
+		{"mint-mismatch", true, r.checkMismatch},
+		{"ledger", true, r.checkAccounts},
+		{"custody", false, r.checkCustody},
+		{"i1", false, r.checkI1},
+		{"mints", false, r.checkMints},
+		{"orders", false, r.checkOrders},
+		{"genesis", true, r.checkGenesis},
+		{"bonds", true, r.checkBondsHealth},
+		{"fabricated-slash", false, r.checkSlashes},
+		{"signed-burn-removed", false, r.checkSigned},
+		{"copies", false, r.checkCopies},
+		{"records", false, r.checkRecords},
+		{"channels", false, r.checkChannels},
+		{"flags", false, r.checkFlags},
+		{"decisions", false, r.checkDecisions},
+		{"applications", false, r.checkApplications},
+		{"bonds-wallets", false, r.checkBondsWallets},
+		{"budgets", false, r.checkBudgets},
+		{"spurious", true, r.checkSpurious},
 	}
 }
 
-func (e *Env) newRun(ctx context.Context) (*wdRun, error) {
+// newRun reads what the last run kept and the node's head. What cannot be read stops no check that does not need it:
+// the error is in r.broken, and the run is not complete.
+func (e *Env) newRun(ctx context.Context) *wdRun {
 	r := &wdRun{e: e, h: e.Health}
 	if err := e.loadReport(watchdogReport, &r.s); err != nil {
-		return nil, err
+		r.s, r.broken = wdState{}, append(r.broken, err)
 	}
 	if err := e.loadReport(watchdogLedger, &r.l); err != nil {
-		return nil, err
+		r.l, r.broken = wdLedger{}, append(r.broken, err)
 	}
 	r.l.init()
 	if r.s.CopyLag == nil {
@@ -176,6 +185,9 @@ func (e *Env) newRun(ctx context.Context) (*wdRun, error) {
 	}
 	if r.s.Low == nil {
 		r.s.Low = map[string]uint64{}
+	}
+	if r.s.Signed == nil {
+		r.s.Signed = map[string]certPos{}
 	}
 	if r.s.Flagged == nil {
 		r.s.Flagged = map[string]bool{}
@@ -195,37 +207,40 @@ func (e *Env) newRun(ctx context.Context) (*wdRun, error) {
 	if r.h.Head == 0 && e.Watch != nil { // Refresh failed: the Credits checks run all the same
 		h, err := e.Watch.Update(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("loops: watchdog: %w", err)
+			r.broken = append(r.broken, fmt.Errorf("loops: watchdog: %w", err))
 		}
 		r.h = h
 	}
-	if r.h.Head == 0 {
-		return nil, errors.New("loops: watchdog: the node's head is not known")
-	}
-	return r, nil
+	return r
 }
 
 // run runs every check; failed is called with each check's failures at once. The error says the run was not complete.
 func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Failure, incomplete error) {
 	e := r.e
-	var errs []error
+	errs := slices.Clone(r.broken)
 	for _, c := range r.checks() {
-		found, err := r.guarded(ctx, c)
+		var found []Failure
+		var err error
 		now := r.h.HeadTimeMs
+		if c.atOnce || r.h.Head != 0 {
+			found, err = r.guarded(ctx, c)
+		} else {
+			err = errors.New("loops: watchdog: the node's head is not known")
+		}
 		switch {
 		case err == nil:
 			delete(r.s.Blind, c.name)
 		default:
 			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
 			since, ok := r.s.Blind[c.name]
-			if !ok {
+			if !ok || since == 0 {
 				since = now
 				r.s.Blind[c.name] = now
 			}
 			if !errors.Is(err, errNotYet) {
 				e.alarm(AlarmWatchdogUnreadable, "check", c.name, "error", err)
 			}
-			if now-since >= watchdogBlindAfter.Milliseconds() {
+			if since != 0 && now-since >= watchdogBlindAfter.Milliseconds() {
 				e.alarm(AlarmWatchdogBlind, "critical", true, "check", c.name, "sinceMs", since, "error", err)
 			}
 		}
@@ -306,10 +321,8 @@ func (r *wdRun) polygon(ctx context.Context) (uint64, error) {
 // RunWatchdog runs every check of spec 7.5 and gives the failures; the error says that a check was not complete.
 // It raises the alarms and pauses nothing.
 func RunWatchdog(ctx context.Context, e *Env) ([]Failure, error) {
-	r, err := e.newRun(ctx)
-	if err != nil {
-		return nil, err
-	}
+	e.guard = guard{}
+	r := e.newRun(ctx)
 	all, incomplete := r.run(ctx, nil)
 	return all, errors.Join(incomplete, r.save())
 }
@@ -318,17 +331,16 @@ func RunWatchdog(ctx context.Context, e *Env) ([]Failure, error) {
 // the evidence and the status. The cycle runs it right after Refresh. WatchdogOK is true only after a complete run
 // without a failure.
 func WatchdogStep(ctx context.Context, e *Env) error {
-	e.WatchdogOK, e.Invariant = false, InvariantUnknown
-	r, err := e.newRun(ctx)
-	if err != nil {
+	e.WatchdogOK, e.Invariant, e.guard = false, InvariantUnknown, guard{}
+	r := e.newRun(ctx)
+	for _, err := range r.broken {
 		e.alarm(AlarmWatchdogUnreadable, "error", err)
-		return err
-	}
-	wasFailing, err := e.Store.Flag(watchdogFlag)
-	if err != nil {
-		return fmt.Errorf("loops: %w", err)
 	}
 	var errs []error
+	wasFailing, err := e.Store.Flag(watchdogFlag)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("loops: %w", err))
+	}
 	// one pause a cycle: again only when a later failure is critical and none before it was
 	paused, critical := false, false
 	found, incomplete := r.run(ctx, func(f []Failure) error {
@@ -337,7 +349,7 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		worse := slices.ContainsFunc(f, func(x Failure) bool { return x.Critical })
 		if !paused || worse && !critical {
 			paused, critical = true, critical || worse
-			if err := PauseFor(ctx, e, f); err != nil {
+			if err := e.pauseFor(ctx, f, r.h.HeadTimeMs); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -345,7 +357,7 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	})
 	e.Invariant = r.invariant
 	failing := len(found) > 0
-	if failing {
+	if failing && r.h.HeadTimeMs != 0 {
 		r.s.Held.extend(r.h.HeadTimeMs, wasFailing)
 	}
 	if incomplete == nil {
@@ -480,13 +492,17 @@ func (r *wdRun) checkAccounts(ctx context.Context) ([]Failure, error) {
 	if err != nil {
 		return nil, err
 	}
+	details := map[string]string{"count": strconv.FormatInt(sf.Count, 10), "fromId": strconv.FormatInt(sf.FromID, 10),
+		"debitId": strconv.FormatInt(sf.DebitID, 10)}
 	a, err := e.Ten.Token.Accounts(ctx)
 	if err != nil {
-		return nil, err
+		if sf.Count == 0 {
+			return nil, err
+		}
+		e.guard.shortfallRead, e.guard.shortfall = true, true
+		return []Failure{{Check: "shortfalls", Details: details}}, err
 	}
-	details := map[string]string{"exchange": a.Exchange.String(), "residuals": a.Residuals.String(),
-		"count": strconv.FormatInt(sf.Count, 10), "fromId": strconv.FormatInt(sf.FromID, 10),
-		"debitId": strconv.FormatInt(sf.DebitID, 10)}
+	details["exchange"], details["residuals"] = a.Exchange.String(), a.Residuals.String()
 	e.guard.shortfallRead, e.guard.shortfall = true, sf.Count != 0 || a.Exchange < a.Residuals
 	var out []Failure
 	if e.guard.shortfall {
@@ -554,12 +570,15 @@ func (r *wdRun) checkBondsHealth(ctx context.Context) ([]Failure, error) {
 	if len(h.UnboundKeys) == 0 {
 		return out, nil
 	}
+	r.e.alarm(AlarmUnboundKeys, "critical", true, "nodeWallets", walletList(h.UnboundKeys))
 	set, err := b.CopySet(ctx, -1)
+	if err == nil && len(set.Members) == 0 {
+		err = errors.New("loops: watchdog: Bonds shows no signer set")
+	}
 	if err != nil {
 		return out, err
 	}
-	r.e.alarm(AlarmUnboundKeys, "critical", true, "nodeWallets", walletList(h.UnboundKeys))
-	if len(set.Members) > 0 && len(h.UnboundKeys) >= cert.ThresholdsOf(len(set.Members)).T {
+	if len(h.UnboundKeys) >= cert.ThresholdsOf(len(set.Members)).T {
 		out = append(out, Failure{Check: "unbound-keys",
 			Details: map[string]string{"nodeWallets": walletList(h.UnboundKeys)}})
 	}

@@ -4,11 +4,14 @@ package loops
 // slashes and what this relayer signed.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -28,8 +31,10 @@ const (
 	wdPerRun = 500
 	// wdBad bounds the bad entries kept of one kind: one is already a failure.
 	wdBad = 16
-	// signedKept is how long what this relayer signed is looked for.
+	// signedKept is how long what this relayer signed is looked for; signedPerRun how many of the newest and of the
+	// older ones one run reads.
 	signedKeptMs = 7 * 24 * 3_600_000
+	signedPerRun = 100
 )
 
 // wdLedger is what the money checks keep between runs.
@@ -38,6 +43,7 @@ type wdLedger struct {
 	NextRecord uint64             `json:"nextRecord,omitempty"`
 	Open       map[uint64]openRec `json:"open,omitempty"`
 	BadBurns   map[uint64]string  `json:"badBurns,omitempty"`
+	Evicted    map[uint64]int64   `json:"evicted,omitempty"` // amounts of unrecorded requests that have left Token
 	// ClaimBlock is the next Polygon block of the claim events; BadClaims are claims without their record.
 	ClaimBlock uint64              `json:"claimBlock,omitempty"`
 	BadClaims  map[uint64]claimBad `json:"badClaims,omitempty"`
@@ -48,6 +54,10 @@ type wdLedger struct {
 	Deposits     map[uint64][32]byte `json:"deposits,omitempty"`
 	MintCursor   uint64              `json:"mintCursor,omitempty"`
 	BadMints     map[uint64]badMint  `json:"badMints,omitempty"`
+	Unverified   []uint64            `json:"unverified,omitempty"` // evicted mints no archived record shows
+
+	SignedBelow signedItem            `json:"signedBelow"` // where the walk of what was signed goes on
+	BadSigned   map[string]signedItem `json:"badSigned,omitempty"`
 
 	NextOrder uint64          `json:"nextOrder,omitempty"`
 	BadOrders map[uint64]bool `json:"badOrders,omitempty"`
@@ -75,6 +85,12 @@ type badMint struct {
 func (l *wdLedger) init() {
 	if l.Open == nil {
 		l.Open = map[uint64]openRec{}
+	}
+	if l.Evicted == nil {
+		l.Evicted = map[uint64]int64{}
+	}
+	if l.BadSigned == nil {
+		l.BadSigned = map[string]signedItem{}
 	}
 	if l.BadBurns == nil {
 		l.BadBurns = map[uint64]string{}
@@ -322,16 +338,28 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 			requests[b.ID] = int64(b.Amount)
 		}
 		for id := from; id < from+n; id++ {
-			if _, ok := requests[id]; !ok {
+			if _, ok := requests[id]; ok {
+				continue
+			}
+			// one that has left Token is read once: it is old, its block no longer changes
+			amount, ok := r.l.Evicted[id]
+			if !ok {
 				b, err := r.burnOf(ctx, id)
 				if err != nil {
 					return nil, err
 				}
-				requests[id] = int64(b.Amount)
+				amount = int64(b.Amount)
+				r.l.Evicted[id] = amount
 			}
+			requests[id] = amount
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+	}
+	for id := range r.l.Evicted {
+		if id < recorded {
+			delete(r.l.Evicted, id)
 		}
 	}
 	supply, err := e.Ten.Token.TotalSupply(ctx)
@@ -343,10 +371,6 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 		return nil, err
 	}
 	values, err := e.Vault.Values(ctx, final)
-	if err != nil {
-		return nil, e.evmError(err)
-	}
-	queue, err := e.Vault.Queue(ctx, final)
 	if err != nil {
 		return nil, e.evmError(err)
 	}
@@ -390,6 +414,11 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 		claims = map[string]string{"ids": idList(r.l.BadClaims)}
 	}
 	add("unknown-claim", claims)
+	// the queue is read last: it is one call an entry, and I1 does not wait for it
+	queue, err := e.Vault.Queue(ctx, final)
+	if err != nil {
+		return out, errors.Join(append(errs, e.evmError(err))...)
+	}
 	bad := map[uint64]bool{}
 	for _, q := range queue {
 		h, ok := claimHash(q.Claim())
@@ -483,15 +512,19 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	}
 	beyond := map[uint64]bool{}
 	next := cursor
+	unseen := false
 	for id := cursor; id < min(top, cursor+wdPerRun); id++ {
 		rec := records[id]
 		own, known := r.l.Deposits[id]
+		judged := rec.Status != 0
 		switch {
 		case rec.Status == 0:
 		case id >= values.NextDepositID:
 			beyond[id] = true
 		case !known:
-			// no deposit event taken up: not to be judged
+			// the vault has the deposit and no log of it was taken up: the logs were incomplete
+			judged, unseen = false, true
+			errs = append(errs, fmt.Errorf("%w: no deposit event of mint %d", errNotYet, id))
 		case rec.Status == 1:
 			if rec.Hash != own {
 				if len(r.l.BadMints) < wdBad {
@@ -499,24 +532,40 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 				}
 			} else {
 				delete(r.l.BadMints, id)
-				delete(r.l.Deposits, id)
 			}
 		default: // evicted: only the archived record holds what was minted
-			if h, ok, err := r.archivedMint(id); err != nil {
-				errs = append(errs, err)
-			} else if ok && h != own {
+			h, ok, err := r.archivedMint(id)
+			switch {
+			case err != nil:
+				judged = false
+				errs = append(errs, fmt.Errorf("%w: mint %d: %w", errNotYet, id, err))
+			case !ok:
+				if !slices.Contains(r.l.Unverified, id) {
+					r.l.Unverified = append(r.l.Unverified, id)
+					r.l.Unverified = r.l.Unverified[max(0, len(r.l.Unverified)-wdBad):]
+				}
+			case h != own:
 				if len(r.l.BadMints) < wdBad {
 					r.l.BadMints[id] = badMint{h, own}
 				}
-			} else {
-				delete(r.l.Deposits, id)
 			}
 		}
-		if id == next && id < below && rec.Status != 0 {
+		if id == next && id < below && judged {
 			next = id + 1
 		}
 	}
 	r.l.MintCursor = next
+	for id := range r.l.Deposits {
+		if id < next {
+			delete(r.l.Deposits, id)
+		}
+	}
+	if unseen {
+		r.l.DepositBlock = 0 // read the logs again
+	}
+	if len(r.l.Unverified) > 0 {
+		e.alarm(AlarmMintUnverified, "depositIds", r.l.Unverified)
+	}
 	if cursor+wdPerRun < below {
 		errs = append(errs, fmt.Errorf("%w: mints at %d of %d", errNotYet, next, below))
 	}
@@ -550,7 +599,10 @@ func (r *wdRun) archivedMint(id uint64) (h [32]byte, ok bool, err error) {
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return h, false, fmt.Errorf("loops: watchdog: mint %d: %w", id, err)
 	}
-	return rec.Hash, rec.Status == 1, nil
+	if rec.Status != 1 {
+		return h, false, fmt.Errorf("loops: watchdog: mint %d: the archived record is not of a mint", id)
+	}
+	return rec.Hash, true, nil
 }
 
 // checkOrders: every order Token applied is one Mint holds, or held of a mint.
@@ -727,71 +779,133 @@ func (r *wdRun) matchSlash(ctx context.Context, id, recorded uint64) (string, er
 	return "", nil
 }
 
+// signedItem is a burn certificate or a claim this relayer signed.
+type signedItem struct {
+	At    int64    `json:"at"`
+	Name  string   `json:"name"` // "b" or "w" and the id
+	ID    uint64   `json:"id"`
+	Claim bool     `json:"claim,omitempty"`
+	Hash  [32]byte `json:"hash"`
+}
+
+// signedOrder puts what was signed last first.
+func signedOrder(a, b signedItem) int {
+	return cmp.Or(cmp.Compare(b.At, a.At), cmp.Compare(a.Name, b.Name))
+}
+
+// signed is what was signed since, the newest first.
+func (r *wdRun) signed(since int64) (out []signedItem, err error) {
+	certs, err := r.e.Store.CertsSince(since)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range certs {
+		if c.Type != cert.Burn || c.Sig == ([65]byte{}) || r.e.Ten.Token == nil {
+			continue
+		}
+		if id, err := strconv.ParseUint(c.Key, 10, 64); err == nil {
+			out = append(out, signedItem{At: c.AtMs, Name: "b" + c.Key, ID: id, Hash: c.Hash})
+		}
+	}
+	claims, err := r.e.Store.SignedSince(since)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range claims {
+		if r.e.Ten.Custody != nil {
+			out = append(out, signedItem{At: s.AtMs, Name: "w" + dec(s.ID), ID: s.ID, Claim: true, Hash: s.ClaimHash})
+		}
+	}
+	slices.SortFunc(out, signedOrder)
+	return out, nil
+}
+
 // checkSigned: a burn or a withdrawal this relayer signed is still in its source, as signed. One that is not was
-// removed by a reorganisation.
+// removed by a reorganisation. Each run looks again at the ones found bad, at the newest, and at a further part of the
+// older ones; what it does not look at keeps what was found of it.
 func (r *wdRun) checkSigned(ctx context.Context) ([]Failure, error) {
 	e := r.e
-	since := e.Clock.Now().UnixMilli() - signedKeptMs
-	bad := map[uint64]bool{}
-	var errs []error
+	items, err := r.signed(e.Clock.Now().UnixMilli() - signedKeptMs)
+	if err != nil {
+		return nil, err
+	}
+	var burns, claims uint64
 	if e.Ten.Token != nil {
-		certs, err := e.Store.CertsSince(since)
-		if err != nil {
+		if burns, err = e.Ten.Token.NextWithdrawalID(ctx); err != nil {
 			return nil, err
-		}
-		next, err := e.Ten.Token.NextWithdrawalID(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range certs {
-			if c.Type != cert.Burn || c.Sig == ([65]byte{}) {
-				continue
-			}
-			id, err := strconv.ParseUint(c.Key, 10, 64)
-			if err != nil {
-				continue
-			}
-			if id >= next {
-				bad[id] = true
-				continue
-			}
-			b, ok, err := e.Ten.Token.Burn(ctx, id)
-			if err != nil {
-				errs = append(errs, err)
-				break
-			}
-			if ok && b.Fact().StructHash(e.bridge()) != c.Hash {
-				bad[id] = true
-			}
 		}
 	}
 	if e.Ten.Custody != nil {
-		signed, err := e.Store.SignedSince(since)
-		if err != nil {
+		if claims, err = e.Ten.Custody.NextWithdrawalID(ctx); err != nil {
 			return nil, err
-		}
-		next, err := e.Ten.Custody.NextWithdrawalID(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, s := range signed {
-			if s.ID >= next {
-				bad[s.ID] = true
-				continue
-			}
-			w, ok, err := e.Ten.Custody.Withdrawal(ctx, s.ID)
-			if err != nil {
-				errs = append(errs, err)
-				break
-			}
-			if ok && w.Hash != s.ClaimHash {
-				bad[s.ID] = true
-			}
 		}
 	}
+	// removed says whether the source no longer holds it as signed; one that has left the source is not compared
+	removed := func(x signedItem) (bool, error) {
+		if x.Claim {
+			if x.ID >= claims {
+				return true, nil
+			}
+			w, ok, err := e.Ten.Custody.Withdrawal(ctx, x.ID)
+			return ok && w.Hash != x.Hash, err
+		}
+		if x.ID >= burns {
+			return true, nil
+		}
+		b, ok, err := e.Ten.Token.Burn(ctx, x.ID)
+		return ok && b.Fact().StructHash(e.bridge()) != x.Hash, err
+	}
+	look := func(x signedItem) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		bad, err := removed(x)
+		switch {
+		case err != nil:
+			return err
+		case !bad:
+			delete(r.l.BadSigned, x.Name)
+		case len(r.l.BadSigned) < wdBad:
+			r.l.BadSigned[x.Name] = x
+		}
+		return nil
+	}
+	var errs []error
+	for _, name := range sortedKeys(r.l.BadSigned) {
+		errs = append(errs, look(r.l.BadSigned[name]))
+	}
+	per := signedPerRun
+	if e.signedPerRun > 0 {
+		per = e.signedPerRun
+	}
+	newest := min(len(items), per)
+	for _, x := range items[:newest] {
+		if err := look(x); err != nil {
+			errs = append(errs, err)
+			break
+		}
+	}
+	older := items[newest:]
+	from := 0
+	if r.l.SignedBelow.Name != "" {
+		from, _ = slices.BinarySearchFunc(older, r.l.SignedBelow, signedOrder)
+	}
+	if from >= len(older) {
+		from = 0
+	}
+	for _, x := range older[from:min(len(older), from+per)] {
+		if err := look(x); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		r.l.SignedBelow = x
+	}
+	if from+per >= len(older) {
+		r.l.SignedBelow = signedItem{} // from the newest again
+	}
 	var details map[string]string
-	if len(bad) > 0 {
-		details = map[string]string{"ids": idList(bad)}
+	if len(r.l.BadSigned) > 0 {
+		details = map[string]string{"signed": strings.Join(sortedKeys(r.l.BadSigned), ",")}
 	}
 	out, verr := r.verdictAt("signed-burn-removed", true, details)
 	return out, errors.Join(append(errs, verr)...)

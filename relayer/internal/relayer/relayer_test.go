@@ -33,13 +33,14 @@ func user(n byte) [32]byte { return [32]byte{0: 0xee, 31: n} }
 // Prover and SlashUnbound after Submitter) join it when that task is merged.
 var order = []string{"Refresh", "Watchdog", "EscalateFull", "PausePrepare", "Archive", "BindRelay", "Sets", "Deposit",
 	"MintOrder", "ReportMint", "Burns", "Debits", "Credits", "Band", "Withdrawal", "MigrationClaims", "VaultView",
-	"Status", "Flags", "Slashed", "Admission", "Decisions", "Bootstrap", "Genesis", "Reports", "Conditions", "Voters",
+	"Status", "Flags", "FalseClaim", "Slashed", "BondClear", "Admission", "Decisions", "Bootstrap", "Genesis", "Reports",
+	"Conditions", "Voters",
 	"Participation", "Payees", "Close", "Payout", "Digest", "Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Updates",
-	"Submitter", "Deliver", "Slice"}
+	"Submitter", "Prover", "SlashUnbound", "Deliver", "Slice"}
 
 // signing are the steps that may make a signature of this relayer.
 var signing = []string{"BindRelay", "Sets", "Deposit", "MintOrder", "ReportMint", "Burns", "Debits", "Credits", "Band",
-	"Withdrawal", "MigrationClaims", "VaultView", "Status", "Flags", "Slashed", "Admission", "Decisions", "Bootstrap",
+	"Withdrawal", "MigrationClaims", "VaultView", "Status", "Flags", "FalseClaim", "Slashed", "BondClear", "Admission", "Decisions", "Bootstrap",
 	"Reports", "Conditions", "Voters", "Participation", "Payees", "Close", "Payout", "Digest", "Updates"}
 
 func signedRecords(t *testing.T, x *node) int {

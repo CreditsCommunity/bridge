@@ -245,8 +245,9 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		Peers: publish.NewPeers(cfg.Polygon.ChainID, bridge, allowHTTP),
 		Own:   publish.NewSelfPeers(cfg.Polygon.ChainID, bridge, allowHTTP),
 		Ten:   ten, GuardTen: guardTen, Chain: node, Polygon: polygon, Vault: reader, Submitter: submitter,
-		NodeWallet: nodeKey.Public(), Signer: signer, Replayer: replayer, Clock: clock.System{},
-		Seed: time.Now().UnixNano(), Faults: set, Version: hash, Log: log, Isolated: isolated})
+		NodeWallet: nodeKey.Public(), Signer: signer, Replayer: replayer, Traces: evm.NewTracer(sources),
+		Clock: clock.System{},
+		Seed:  time.Now().UnixNano(), Faults: set, Version: hash, Log: log, Isolated: isolated})
 	if err != nil {
 		return err
 	}

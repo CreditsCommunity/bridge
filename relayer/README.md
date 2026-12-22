@@ -1095,6 +1095,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `store-behind` | Restore the newest copy of the store and restart. |
 | `restart-unchecked` | Nothing is signed yet. Check that this server reaches its own `publish.public_url` and Registry. |
 | `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears by itself once the claim is paid on the vault. |
+| `traces-unavailable` | No Polygon RPC gives `debug_traceTransaction`. A claim sent through another contract that matches no record then blocks the bond release of that vault set. Add an RPC that traces. |
+| `trace-disagree` | Two RPCs trace one transaction differently; neither is believed. Check them. |
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |

@@ -58,8 +58,15 @@ func TestStepsWithIntervalsAreNotRunEveryCycle(t *testing.T) {
 	x.forget()
 	g.W.Advance(5 * time.Second)
 	x.cycle(t)
-	if got := ran(x, "Flags", "Genesis", "Participation"); len(got) != 0 || len(ran(x, "Bootstrap", "Deposit")) != 2 {
+	if got := ran(x, "Flags", "Genesis", "Participation", "Prover", "BondClear", "SlashUnbound"); len(got) != 0 ||
+		len(ran(x, "Bootstrap", "Deposit", "FalseClaim")) != 3 {
 		t.Fatal(got, x.steps())
+	}
+	x.forget()
+	g.W.Advance(time.Minute)
+	x.cycle(t)
+	if len(ran(x, "Prover", "BondClear")) != 2 || len(ran(x, "SlashUnbound")) != 0 {
+		t.Fatal("after a minute", x.steps())
 	}
 }
 

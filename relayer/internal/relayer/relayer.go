@@ -76,6 +76,9 @@ const (
 	participationEvery = 10 * time.Minute
 	genesisEvery       = time.Minute
 	flagsEvery         = 5 * time.Minute
+	proverEvery        = time.Minute
+	bondClearEvery     = time.Minute
+	slashUnboundEvery  = 10 * time.Minute
 	// raisedFor is how long an alarm raised outside a step (by the archive, by the timed reads) stands.
 	raisedFor = 10 * time.Minute
 	// closeWait bounds the wait of Close for the steps still alive.
@@ -106,6 +109,7 @@ type Deps struct {
 	NodeWallet [32]byte
 	Signer     *keys.ECKey
 	Replayer   *archive.Replayer // nil: no record is taken from the history
+	Traces     *evm.Tracer       // of the vault's claims; nil: neither traces nor inputs are read
 	Clock      clock.Clock
 	Seed       int64
 	Faults     faults.Set
@@ -179,6 +183,7 @@ type task struct {
 	queue       bool // works on the pipeline's queue, which the restart checks fill
 	vault       bool // needs the vault
 	background  bool
+	group       string // steps of one group write the same rows of the store: one runs at a time
 
 	// the cycle's own
 	last    time.Time
@@ -323,6 +328,21 @@ func (r *Relayer) newRand(name string) *rand.Rand {
 	return rand.New(rand.NewSource(r.d.Seed ^ int64(h.Sum64())))
 }
 
+// claimCalls is the provider of traced vault calls, for the claim ledger.
+func (r *Relayer) claimCalls() func(context.Context, common.Hash) ([]loops.ClaimCall, bool, error) {
+	if r.d.Traces == nil {
+		return nil
+	}
+	return func(ctx context.Context, tx common.Hash) ([]loops.ClaimCall, bool, error) {
+		frames, traced, err := r.d.Traces.Calls(ctx, tx)
+		out := make([]loops.ClaimCall, len(frames))
+		for i, f := range frames {
+			out[i] = loops.ClaimCall(f)
+		}
+		return out, traced, err
+	}
+}
+
 // newEnv is the Env of the step of name.
 func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 	d := r.d
@@ -334,7 +354,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Signer: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
-		Prior: r.priorClaim,
+		Prior: r.priorClaim, ClaimCalls: r.claimCalls(),
 	}
 }
 
@@ -414,9 +434,10 @@ func (r *Relayer) wire() {
 	signs("VaultView", loops.VaultViewStep)
 	signs("Status", loops.StatusStep)
 	signs("Flags", loops.FlagStep).every = flagsEvery
-	// Task 31: FalseClaim goes here.
+	signs("FalseClaim", loops.FalseClaimStep)
 	signs("Slashed", loops.SlashedStep)
-	// Task 31: BondClear goes here.
+	clearing := signs("BondClear", loops.BondClearStep)
+	clearing.every, clearing.group = bondClearEvery, "claims"
 	signs("Admission", loops.AdmissionStep)
 	signs("Decisions", loops.DecisionStep)
 	signs("Bootstrap", method((*loops.Env).BootstrapStep))
@@ -447,7 +468,9 @@ func (r *Relayer) wire() {
 	submit.wait, submit.limit = guardWait, guardWait
 	signs("Updates", loops.UpdatesStep)
 	plain("Submitter", loops.SubmitterStep)
-	// Task 31: Prover and SlashUnbound go here.
+	prover := plain("Prover", loops.ProverStep)
+	prover.every, prover.group = proverEvery, "claims"
+	plain("SlashUnbound", loops.SlashUnboundStep).every = slashUnboundEvery
 	plain("Deliver", loops.DeliverStep)
 	plain("Slice", loops.SliceStep)
 }
@@ -603,9 +626,16 @@ func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
 	}
 }
 
+// groupBusy says that another task of t's group is alive.
+func (r *Relayer) groupBusy(t *task) bool {
+	return t.group != "" && slices.ContainsFunc(r.steps, func(o *task) bool {
+		return o != t && o.group == t.group && r.collect(o)
+	})
+}
+
 // run runs a task with the values of the cycle, unless it is still alive or not yet due.
 func (r *Relayer) run(ctx context.Context, t *task) (ok bool) {
-	if r.collect(t) {
+	if r.collect(t) || r.groupBusy(t) {
 		return false
 	}
 	now := r.d.Clock.Now()
@@ -772,6 +802,9 @@ func (r *Relayer) gather() []string {
 	}
 	if ids, err := r.list(missingList, nil); err == nil && len(ids) > 0 {
 		out = append(out, AlarmClaimMissing)
+	}
+	if r.d.Traces != nil {
+		out = append(out, r.d.Traces.Alarms()...)
 	}
 	if r.d.Cfg.Relayer.OwnURLUnreachable {
 		out = append(out, AlarmOwnURLUnchecked)

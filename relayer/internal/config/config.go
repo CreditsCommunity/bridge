@@ -70,6 +70,8 @@ type ReplayCfg struct {
 	// sha256_classes of its reproducible build (contracts/credits/tools/build.py, report.json). Byte code that
 	// does not hash to it is never executed.
 	Classes map[string]string `toml:"classes"`
+	// AllowUnconfined runs the executor on a kernel without Landlock, with an alarm; else it is not run there.
+	AllowUnconfined bool `toml:"allow_unconfined"`
 }
 
 // Replayed are the contracts whose records the replayer rebuilds.
@@ -298,9 +300,14 @@ func (c Config) validateReplay(bad report) {
 		switch {
 		case !filepath.IsAbs(f.path):
 			bad(f.key, "must be an absolute path (needed to replay the contracts)")
-		// the executor may read these trees
-		case filepath.IsAbs(c.Keys.Dir) && (within(f.path, c.Keys.Dir) || within(c.Keys.Dir, f.path)):
-			bad(f.key, "must not contain keys.dir or be inside it")
+		// the executor may read these (the links are followed when it starts)
+		default:
+			for _, kept := range []struct{ key, path string }{{"keys.dir", c.Keys.Dir}, {"store.path", c.Store.Path},
+				{"publish.dir", c.Publish.Dir}, {"control.socket", c.Control.Socket}} {
+				if filepath.IsAbs(kept.path) && (within(f.path, kept.path) || within(kept.path, f.path)) {
+					bad(f.key, "must not contain %s or be inside it", kept.key)
+				}
+			}
 		}
 	}
 	if r.Port < 1 || r.Port > 65535 {

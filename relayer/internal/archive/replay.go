@@ -45,6 +45,7 @@ const (
 	AlarmArchiveGap      = "archive-gap"
 	AlarmMalformedRow    = "replay-malformed-row"
 	AlarmPeerRecord      = "archive-peer-refused"
+	AlarmUnconfined      = "replay-unconfined" // the executor runs with less isolation than it should
 )
 
 const (
@@ -96,6 +97,7 @@ type Replayer struct {
 	store     CheckpointStore
 	snapshots SnapshotSource
 	alarm     func(name string, critical bool, details string)
+	protected Protected
 	every     uint64
 	start     startEngine
 	busy      chan struct{}
@@ -120,13 +122,17 @@ func WithAlarm(f func(name string, critical bool, details string)) ReplayerOptio
 	return func(r *Replayer) { r.alarm = f }
 }
 
+// WithProtected gives the paths the executor must be kept from; without the key directory no executor is
+// started.
+func WithProtected(p Protected) ReplayerOption { return func(r *Replayer) { r.protected = p } }
+
 // NewReplayer replays the contracts of chain, which must also give their byte code (credits.Node does), on the
 // executor of cfg.
 func NewReplayer(cfg config.ReplayCfg, chain credits.Chain, opts ...ReplayerOption) *Replayer {
 	r := &Replayer{cfg: cfg, chain: chain, every: checkpointStep, busy: make(chan struct{}, 1),
 		alarm: func(string, bool, string) {}}
 	r.start = func(ctx context.Context, contract [32]byte, code []*general.ByteCodeObject) (engine, error) {
-		return startExecutor(ctx, cfg, contract, code)
+		return startExecutor(ctx, cfg, r.protected, r.alarm, contract, code)
 	}
 	for _, o := range opts {
 		o(r)

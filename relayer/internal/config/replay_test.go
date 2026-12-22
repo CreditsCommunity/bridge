@@ -20,6 +20,9 @@ func TestValidateReplayRequiredOnceLinked(t *testing.T) {
 		{"unknown contract", "replay.classes", func(c *Config) { c.Replay.Classes["bonds"] = strings.Repeat("a", 64) }},
 		{"jar in the keys", "replay.executor_jar", func(c *Config) { c.Replay.ExecutorJar = c.Keys.Dir + "/e.jar" }},
 		{"jdk holds the keys", "replay.jdk", func(c *Config) { c.Replay.JDK = "/var/lib/relayer" }},
+		{"jdk holds the store", "store.path", func(c *Config) { c.Store.Path = c.Replay.JDK + "/store.db" }},
+		{"jdk is the published tree", "publish.dir", func(c *Config) { c.Publish.Dir = c.Replay.JDK }},
+		{"jdk holds the socket", "control.socket", func(c *Config) { c.Control.Socket = c.Replay.JDK + "/ctl.sock" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

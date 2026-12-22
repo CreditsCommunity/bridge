@@ -323,17 +323,30 @@ the hash of the `.java`, so the relayer compares byte code with your build and d
 
 **The executor process** runs as the relayer user, in its own process group, killed with the relayer, with no
 inherited environment, a temporary working directory, a 768 MB heap, CPU, file size and descriptor limits. Without
-root it is confined by Linux Landlock, and the replay refuses to run on a kernel without it (5.13 or later):
+root it is confined by Linux Landlock:
 
-- files: read and execute the JDK, the jar and the files its manifest's `Class-Path` names beside it, `/usr`, `/lib`, `/proc` and a few files a JVM reads under `/etc`;
-  write only its working directory. The key directory is out of reach (it may not be in one of those trees);
-- TCP (kernel 6.7 or later): it may only listen on `replay.port` and connect to the relayer's stub of the node.
+- files: read and execute the JDK, `contract-executor.jar` and `sc-api-support.jar` (a fixed list, not the jar's
+  manifest; each a regular file that does not lead out of the jar's directory; a manifest asking for another
+  library stops the start), `/usr`, `/lib`, `/proc` and a few files a JVM reads under `/etc`; write only its
+  working directory. No grant may be, lie in or contain the key directory, the store, the publish directory or
+  the control socket, links followed, or the executor does not start;
+- TCP (kernel 6.7 or later): it may only listen on `replay.port` and connect to the port of the relayer's stub
+  of the node.
 
-Not covered, and left to the operator: UDP and Unix sockets are not restricted by Landlock; on kernels before 6.7
-TCP is not either; any local user can connect to `replay.port` while a replay runs (the executor has no
-authentication). A host firewall rule or a relayer host without other users closes these. The relayer checks that
-the listener on the port is its own process and bound to the loopback address only, which needs the community
-executor (`contract.executor.host`).
+**Without Landlock** (kernel before 5.13, or Landlock disabled) the executor does not run, so no record is taken
+from a replay, unless `replay.allow_unconfined = true`; then it runs unconfined and raises the alarm
+`replay-unconfined`. With Landlock but no TCP rules (before 6.7) it runs with the files confined and the same
+alarm.
+
+Not covered, and left to the operator: Landlock TCP rules name ports, not addresses, so a host elsewhere could be
+reached on the stub's port number; UDP and Unix sockets are not restricted; any local user can connect to
+`replay.port` while a replay runs (the executor has no authentication). An egress firewall rule for the relayer
+user and a relayer host without other users close these. The relayer checks that the listener on the port is its
+own process and bound to the loopback address only, which needs the community executor
+(`contract.executor.host`).
+
+The wiring gives the replayer the paths to keep away (`archive.WithProtected`); without the key directory it
+starts no executor.
 
 **Tests.** `go test ./internal/archive` uses fakes for the chain, the contract and the executor. The replay of the
 real contracts on a real executor is `go test -tags replay` on histories from `scripts/gen_replay_history.py`

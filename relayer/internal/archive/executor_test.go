@@ -4,7 +4,6 @@ package archive
 // "java" script the way java is, serving the executor's Thrift service.
 
 import (
-	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
@@ -111,7 +110,31 @@ func standInCfg(t *testing.T) config.ReplayCfg {
 	must(t, err)
 	script := "#!/bin/sh\nfor jar; do :; done\nexec \"$jar\" -test.run=TestStandInProcess -- stand-in\n"
 	must(t, os.WriteFile(filepath.Join(jdk, "bin", "java"), []byte(script), 0o700))
-	return config.ReplayCfg{JDK: jdk, ExecutorJar: self}
+	// the "jar" lies with its library, as the release ships them
+	dir := t.TempDir()
+	jar := filepath.Join(dir, "contract-executor.jar")
+	bin, err := os.ReadFile(self)
+	must(t, err)
+	must(t, os.WriteFile(jar, bin, 0o700))
+	must(t, os.WriteFile(filepath.Join(dir, "sc-api-support.jar"), []byte("library"), 0o600))
+	return config.ReplayCfg{JDK: jdk, ExecutorJar: jar}
+}
+
+// protected are directories of a relayer that the executor's grants must stay clear of.
+func protected(t *testing.T) Protected {
+	t.Helper()
+	root := t.TempDir()
+	for _, d := range []string{"keys", "db", "public", "control"} {
+		must(t, os.Mkdir(filepath.Join(root, d), 0o700))
+	}
+	return Protected{KeyDir: filepath.Join(root, "keys"), Store: filepath.Join(root, "db", "store.db"),
+		PublishDir: filepath.Join(root, "public"), ControlSocket: filepath.Join(root, "control", "ctl.sock")}
+}
+
+func start(t *testing.T, cfg config.ReplayCfg, p Protected) (engine, error) {
+	t.Helper()
+	return startExecutor(context.Background(), cfg, p, func(string, bool, string) {}, [32]byte{7},
+		[]*general.ByteCodeObject{{Name: "Outer", ByteCode: []byte{1}}})
 }
 
 func landlockABI(t *testing.T) {
@@ -126,8 +149,7 @@ func TestExecutorEngine(t *testing.T) {
 	landlockABI(t)
 	t.Setenv("RELAYER_SECRET", "not-for-the-executor")
 	ctx := context.Background()
-	code := []*general.ByteCodeObject{{Name: "Outer", ByteCode: []byte{1}}}
-	e, err := startExecutor(ctx, standInCfg(t), [32]byte{7}, code)
+	e, err := start(t, standInCfg(t), protected(t))
 	must(t, err)
 	eng := e.(*executorEngine)
 	defer e.Close()
@@ -184,7 +206,7 @@ func TestExecutorRefusesAPortInUse(t *testing.T) {
 	defer l.Close()
 	cfg := standInCfg(t)
 	cfg.Port = l.Addr().(*net.TCPAddr).Port
-	if e, err := startExecutor(context.Background(), cfg, [32]byte{7}, nil); !errors.Is(err, ErrExecutor) {
+	if e, err := start(t, cfg, protected(t)); !errors.Is(err, ErrExecutor) {
 		if e != nil {
 			e.Close()
 		}
@@ -240,7 +262,7 @@ func TestConfinedProcess(t *testing.T) {
 		defer out.Close()
 		cmd := exec.Command("/bin/bash", "-c", script)
 		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, []string{}, out, out
-		done, err := startConfined(cmd, confinement{readOnly: []string{"/usr", "/bin", "/lib", "/lib64"},
+		done, _, err := startConfined(cmd, confinement{readOnly: []string{"/usr", "/bin", "/lib", "/lib64"},
 			readWrite: []string{work, "/dev/null"}})
 		must(t, err)
 		select {
@@ -282,43 +304,4 @@ func abiHasNet(t *testing.T) bool {
 	_, err = fmt.Sscanf(string(data), "%d.%d", &major, &minor)
 	must(t, err)
 	return major > 6 || major == 6 && minor >= 7
-}
-
-// The community jar's manifest names its libraries beside it (Class-Path: sc-api-support.jar logback.xml):
-// those are readable, and nothing else of that directory.
-func TestExecutorMayReadTheClassPathOfItsJarOnly(t *testing.T) {
-	landlockABI(t)
-	dir := t.TempDir()
-	jar := filepath.Join(dir, "contract-executor.jar")
-	f, err := os.Create(jar)
-	must(t, err)
-	z := zip.NewWriter(f)
-	m, err := z.Create("META-INF/MANIFEST.MF")
-	must(t, err)
-	// a manifest line is folded at 72 bytes; an entry may not lead out of the directory
-	_, err = m.Write([]byte("Manifest-Version: 1.0\r\nMain-Class: x\r\nClass-Path: sc-api-su\r\n pport.jar logback.xml ../outside\r\n  absent.jar\r\n\r\n"))
-	must(t, err)
-	must(t, z.Close())
-	must(t, f.Close())
-	outside := filepath.Join(filepath.Dir(dir), "outside")
-	must(t, os.WriteFile(outside, []byte("no"), 0o600))
-	defer os.Remove(outside)
-	for _, name := range []string{"sc-api-support.jar", "logback.xml", "NodePrivate.txt"} {
-		must(t, os.WriteFile(filepath.Join(dir, name), []byte("content of "+name), 0o600))
-	}
-	work := t.TempDir()
-	out, err := os.Create(filepath.Join(work, "out"))
-	must(t, err)
-	defer out.Close()
-	cmd := exec.Command("/bin/bash", "-c", "cd "+dir+"; for f in contract-executor.jar sc-api-support.jar logback.xml "+
-		"NodePrivate.txt ../outside; do head -c 1 $f >/dev/null 2>&1 && echo $f; done")
-	cmd.Dir, cmd.Env, cmd.Stdout = work, []string{}, out
-	done, err := startConfined(cmd, executorConfinement(config.ReplayCfg{JDK: t.TempDir(), ExecutorJar: jar}, work, 1, 2))
-	must(t, err)
-	<-done
-	got, err := os.ReadFile(out.Name())
-	must(t, err)
-	if want := "contract-executor.jar\nsc-api-support.jar\nlogback.xml\n"; string(got) != want {
-		t.Errorf("readable: %q, want %q", got, want)
-	}
 }

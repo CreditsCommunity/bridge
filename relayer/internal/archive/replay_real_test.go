@@ -160,7 +160,7 @@ func TestReplayRealContracts(t *testing.T) {
 			cfg := config.ReplayCfg{ExecutorJar: jar, JDK: jdk, Classes: map[string]string{name: h.Sha256Classes}}
 			st := openStore(t)
 			r := NewReplayer(cfg, w, WithTargets(map[cert.Target][32]byte{target: w.contract}),
-				WithSnapshots(source), WithCheckpoints(st))
+				WithSnapshots(source), WithCheckpoints(st), WithProtected(protected(t)))
 			r.every = 3
 
 			// the whole history, and again from a checkpoint: the getters answer as the contract does, and the

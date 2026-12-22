@@ -5,12 +5,10 @@ package archive
 // directory, limits on time and memory, its own process group and is killed with the relayer.
 
 import (
-	"archive/zip"
 	"bufio"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -125,56 +123,22 @@ func portIsFree(port int) error {
 	return l.Close()
 }
 
-// classPath is the files the manifest of jar loads from the jar's directory (the community executor names
-// sc-api-support.jar there). Entries that lead elsewhere are left out; a jar that cannot be read names none,
-// and java will not start on it.
-func classPath(jar string) []string {
-	z, err := zip.OpenReader(jar)
-	if err != nil {
-		return nil
-	}
-	defer z.Close()
-	f, err := z.Open("META-INF/MANIFEST.MF")
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 1<<16))
-	if err != nil {
-		return nil
-	}
-	// a long line goes on in lines that start with a space
-	text := strings.NewReplacer("\r\n ", "", "\n ", "", "\r\n", "\n").Replace(string(data))
-	var out []string
-	for _, line := range strings.Split(text, "\n") {
-		entries, ok := strings.CutPrefix(line, "Class-Path:")
-		if !ok {
-			continue
-		}
-		for _, e := range strings.Fields(entries) {
-			if filepath.IsLocal(e) {
-				out = append(out, filepath.Join(filepath.Dir(jar), e))
-			}
-		}
-	}
-	return out
-}
-
 // executorConfinement is what the JVM may touch: its own code, what a JVM reads of the system and its working
 // directory; TCP only to listen on its port and to reach the stub.
-func executorConfinement(cfg config.ReplayCfg, work string, port, stubPort int) confinement {
-	read := []string{cfg.JDK, cfg.ExecutorJar, "/usr", "/lib", "/lib64", "/proc", "/sys/fs/cgroup",
+func executorConfinement(jdk string, jar []string, work string, port, stubPort int) confinement {
+	read := []string{jdk, "/usr", "/lib", "/lib64", "/proc", "/sys/fs/cgroup",
 		"/sys/devices/system/cpu", "/sys/kernel/mm", "/dev/urandom", "/dev/random", "/etc/ld.so.cache",
 		"/etc/localtime", "/etc/timezone", "/etc/nsswitch.conf", "/etc/hosts", "/etc/passwd"}
 	// a distribution's JDK reads its configuration under /etc
 	javas, _ := filepath.Glob("/etc/java*")
-	read = append(append(read, javas...), classPath(cfg.ExecutorJar)...)
+	read = append(append(read, javas...), jar...)
 	return confinement{readOnly: read, readWrite: []string{work, "/dev/null"},
 		bindPorts: []uint16{uint16(port)}, connectPorts: []uint16{uint16(stubPort)}}
 }
 
-// startExecutor starts an executor for contract with the byte code code.
-func startExecutor(ctx context.Context, cfg config.ReplayCfg, contract [32]byte,
+// startExecutor starts an executor for contract with the byte code code, clear of the protected paths.
+func startExecutor(ctx context.Context, cfg config.ReplayCfg, protected Protected,
+	alarm func(name string, critical bool, details string), contract [32]byte,
 	code []*general.ByteCodeObject) (engine, error) {
 	port := cfg.Port
 	var err error
@@ -192,14 +156,24 @@ func startExecutor(ctx context.Context, cfg config.ReplayCfg, contract [32]byte,
 	}
 	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{times: map[int64]int64{}},
 		accessID: 1000}
-	if err := e.start(ctx, cfg, port); err != nil {
+	if err := e.start(ctx, cfg, protected, alarm, port); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
 	}
 	return e, nil
 }
 
-func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, port int) error {
+func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protected Protected,
+	alarm func(string, bool, string), port int) error {
+	jar, err := jarFiles(cfg.ExecutorJar)
+	if err != nil {
+		return err
+	}
+	rules := executorConfinement(cfg.JDK, jar, e.work, port, 0)
+	// checked before anything starts; the stub's port is not known yet and is no path
+	if err := protected.check(append(rules.readOnly, e.work)); err != nil {
+		return err
+	}
 	socket, err := thrift.NewTServerSocket("127.0.0.1:0")
 	if err != nil {
 		return err
@@ -227,14 +201,21 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, port i
 	defer log.Close()
 	cmd := exec.Command(filepath.Join(cfg.JDK, "bin", "java"), "-Xmx768m", "-XX:MaxMetaspaceSize=256m",
 		"-XX:MaxDirectMemorySize=64m", "-XX:-UsePerfData", "-Djava.io.tmpdir="+e.work, "-Duser.home="+e.work,
-		"-jar", cfg.ExecutorJar)
+		"-jar", jar[0])
 	cmd.Dir = e.work
 	cmd.Env = []string{"LANG=C.UTF-8", "HOME=" + e.work, "TMPDIR=" + e.work}
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	done, err := startConfined(cmd, executorConfinement(cfg, e.work, port, stubPort))
+	rules.connectPorts, rules.optional = []uint16{uint16(stubPort)}, cfg.AllowUnconfined
+	done, abi, err := startConfined(cmd, rules)
 	if err != nil {
 		return err
+	}
+	switch {
+	case abi < 1:
+		alarm(AlarmUnconfined, false, "the kernel has no Landlock: the replay executor runs without any confinement")
+	case abi < 4:
+		alarm(AlarmUnconfined, false, "the kernel does not confine TCP (Linux 6.7): the replay executor's network is open")
 	}
 	e.cmd, e.done = cmd, done
 	for resource, limit := range map[int]uint64{unix.RLIMIT_CORE: 0, unix.RLIMIT_FSIZE: 256 << 20,

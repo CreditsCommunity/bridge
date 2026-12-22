@@ -20,6 +20,7 @@ const ruleNetPort = 2 // LANDLOCK_RULE_NET_PORT
 
 // confinement is all a confined process may do with files and TCP; everything else is refused by the kernel.
 type confinement struct {
+	optional     bool     // on a kernel without Landlock run unconfined instead of failing
 	readOnly     []string // read and execute, files or trees; a missing one is left out
 	readWrite    []string
 	bindPorts    []uint16 // enforced from Linux 6.7 (Landlock ABI 4)
@@ -42,12 +43,17 @@ const (
 		unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_TRUNCATE
 )
 
-// restrictThread confines the calling OS thread, and what it starts, for good.
-func restrictThread(c confinement) error {
+// landlockVersion is the kernel's Landlock ABI, 0 without Landlock.
+var landlockVersion = func() int {
 	abi, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, unix.LANDLOCK_CREATE_RULESET_VERSION)
-	if errno != 0 || abi < 1 {
-		return fmt.Errorf("the kernel has no Landlock (%v); the replay executor is not run unconfined", errno)
+	if errno != 0 {
+		return 0
 	}
+	return int(abi)
+}
+
+// restrictThread confines the calling OS thread, and what it starts, for good, as far as the kernel's ABI goes.
+func restrictThread(c confinement, abi int) error {
 	attr := unix.LandlockRulesetAttr{Access_fs: fsV1}
 	if abi >= 2 {
 		attr.Access_fs |= unix.LANDLOCK_ACCESS_FS_REFER
@@ -129,15 +135,24 @@ func restrictThread(c confinement) error {
 	return nil
 }
 
-// startConfined starts cmd confined to c. done is closed when the process has ended and was reaped.
-func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, err error) {
+// startConfined starts cmd confined to c. done is closed when the process has ended and was reaped. abi is
+// the Landlock ABI applied: 0 is no confinement at all (only when c is optional), below 4 leaves TCP open.
+func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, abi int, err error) {
+	abi = landlockVersion()
+	if abi < 1 && !c.optional {
+		return nil, 0, errors.New("archive: the kernel has no Landlock, so the replay executor cannot be kept " +
+			"from the relayer's files; it is not run (replay.allow_unconfined = true runs it all the same)")
+	}
 	started := make(chan error, 1)
 	ended := make(chan struct{})
 	go func() {
 		// Never unlocked: the thread is confined, so it ends with this goroutine. It must live as long as the
 		// child, which Pdeathsig kills when the thread that started it ends.
 		runtime.LockOSThread()
-		err := restrictThread(c)
+		var err error
+		if abi >= 1 {
+			err = restrictThread(c, abi)
+		}
 		if err == nil {
 			err = cmd.Start()
 		}
@@ -149,7 +164,7 @@ func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, err erro
 		close(ended)
 	}()
 	if err := <-started; err != nil {
-		return nil, fmt.Errorf("archive: start the confined executor: %w", err)
+		return nil, 0, fmt.Errorf("archive: start the confined executor: %w", err)
 	}
-	return ended, nil
+	return ended, abi, nil
 }

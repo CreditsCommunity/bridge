@@ -49,6 +49,8 @@ type vaultSource struct {
 	txs    map[common.Hash]*types.Transaction
 
 	nonce, gas uint64
+	latest     uint64                         // mined nonce
+	sendFn     func(*types.Transaction) error // overrides sendErr
 	price      *big.Int
 	balance    *big.Int
 	estErr     error
@@ -59,7 +61,7 @@ type vaultSource struct {
 
 func newVaultSource(t *testing.T) *vaultSource {
 	v := &vaultSource{fakeSource: fake(100), t: t, views: map[string]func([]any) []any{},
-		txs: map[common.Hash]*types.Transaction{}, nonce: 7, gas: 200_000, price: gwei(50), balance: gwei(1e9)}
+		txs: map[common.Hash]*types.Transaction{}, nonce: 7, latest: 7, gas: 200_000, price: gwei(50), balance: gwei(1e9)}
 	return v
 }
 
@@ -136,6 +138,10 @@ func (v *vaultSource) PendingNonceAt(c context.Context, _ common.Address) (uint6
 	return v.nonce, v.gate(c, "nonce")
 }
 
+func (v *vaultSource) NonceAt(c context.Context, _ common.Address) (uint64, error) {
+	return v.latest, v.gate(c, "latest")
+}
+
 func (v *vaultSource) SuggestGasPrice(c context.Context) (*big.Int, error) {
 	return v.price, v.gate(c, "price")
 }
@@ -153,6 +159,9 @@ func (v *vaultSource) SendTransaction(c context.Context, tx *types.Transaction) 
 		return err
 	}
 	v.sent = append(v.sent, tx)
+	if v.sendFn != nil {
+		return v.sendFn(tx)
+	}
 	return v.sendErr
 }
 

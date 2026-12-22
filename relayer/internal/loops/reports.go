@@ -1,0 +1,263 @@
+package loops
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+)
+
+const (
+	// reportDays is how far back Attest takes a participation report (spec 5.9.1).
+	reportDays = 30
+	// Of one ReportsStep: a day is computed from thousands of blocks, and a send waits for consensus.
+	maxDaysComputed = 2
+	maxReportSends  = 8
+	// resendAfterMs is how often an attestation may be sent again.
+	resendAfterMs = 3_600_000
+	// kindParticipation and kindConditions are Attest's kinds.
+	kindParticipation = "participation"
+	kindConditions    = "conditions"
+
+	stateAcceptedDays = "attest/days"
+	stateSlot         = "attest/slot"
+	stateReport       = "attest/report/"
+)
+
+// reportState is the report of one day: the wallets once computed, and what was done with its chunks.
+type reportState struct {
+	Computed bool
+	Wallets  [][32]byte
+	Sent     []bool // a call for the chunk was answered pending or accepted
+	LastMs   int64  // of the last try, block time
+	Done     bool   // every chunk is counted
+}
+
+// acceptedDays is the last reading of getReportDays.
+type acceptedDays struct {
+	Day   uint64
+	OK    bool
+	Days  []uint64
+	TryMs int64
+}
+
+// ownSlot is this relayer's slot in Attest's mirror, read once a day.
+type ownSlot struct {
+	Day  uint64
+	OK   bool
+	Slot uint8
+}
+
+// loadState reads the JSON record key into v; a missing or unreadable one leaves v as it is.
+func (e *Env) loadState(key string, v any) error {
+	b, ok, err := e.Store.Report(key)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if ok {
+		if err := json.Unmarshal(b, v); err != nil {
+			e.log().Warn("attest: unreadable state, read again", "key", key, "error", err)
+		}
+	}
+	return nil
+}
+
+func (e *Env) saveState(key string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if err := e.Store.PutReport(key, b); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return nil
+}
+
+// memberOf reports that this relayer's node wallet is in t's copy of the signer set.
+func (e *Env) memberOf(t cert.Target) bool {
+	return slices.ContainsFunc(e.View.Copies[t].Members, func(m cert.Member) bool {
+		return m.NodeWallet == e.Self.NodeWallet
+	})
+}
+
+// ReportsStep sends Attest the participation reports of the last 30 days, the newest first: every day nobody had
+// accepted yet, and yesterday's in any case, whose submission counts for participation. A chunk goes again, at most
+// hourly, while getAttestation does not count this relayer's slot (spec 5.9.1).
+func (e *Env) ReportsStep(ctx context.Context) error {
+	if e.Ten.Attest == nil || e.Ten.Registry == nil || !e.memberOf(cert.TargetAttest) {
+		return nil
+	}
+	deep, ok := e.deepSeq()
+	if !ok {
+		return nil
+	}
+	now := e.View.NowMs
+	today := uint64(now / dayMillis)
+	accepted, err := e.acceptedReportDays(ctx, today, now)
+	if err != nil {
+		return err
+	}
+	computed, sends := 0, 0
+	for d := today - 1; d+reportDays >= today && d < today; d-- {
+		// an older day is left alone when it is accepted, or while that cannot be told
+		if d != today-1 && (!accepted.OK || slices.Contains(accepted.Days, d)) {
+			continue
+		}
+		key := stateReport + strconv.FormatUint(d, 10)
+		var st reportState
+		if err := e.loadState(key, &st); err != nil {
+			return err
+		}
+		if st.Done || st.LastMs != 0 && now-st.LastMs < resendAfterMs {
+			continue
+		}
+		if !st.Computed {
+			if computed >= maxDaysComputed {
+				continue
+			}
+			computed++
+			r, err := attest.ComputeDay(ctx, e.Chain, uint32(d), deep)
+			if err != nil {
+				if ctx.Err() != nil {
+					return fmt.Errorf("loops: %w", ctx.Err())
+				}
+				// that day only: the others are computed
+				e.log().Warn("attest: day not computed", "day", d, "error", err)
+				st.LastMs = now
+				if err := e.saveState(key, st); err != nil {
+					return err
+				}
+				continue
+			}
+			st.Computed, st.Wallets = true, r.Wallets
+			if err := e.saveState(key, st); err != nil {
+				return err
+			}
+		}
+		chunks, _, err := attest.ParticipationChunks(d, st.Wallets)
+		if err != nil {
+			e.log().Error("attest: no report of the day", "day", d, "error", err)
+			st.LastMs = now
+			if err := e.saveState(key, st); err != nil {
+				return err
+			}
+			continue
+		}
+		if sends+len(chunks) > maxReportSends {
+			break
+		}
+		n, err := e.sendReport(ctx, key, d, today, now, chunks, &st)
+		sends += n
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sendReport sends the chunks of day d that are not counted; n is how many it sent.
+func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now int64, chunks []string,
+	st *reportState) (n int, err error) {
+	if len(st.Sent) != len(chunks) {
+		st.Sent = make([]bool, len(chunks))
+	}
+	st.LastMs = now
+	counted := 0
+	for i, payload := range chunks {
+		att, err := e.Ten.Attest.Attestation(ctx, kindParticipation, d, i)
+		if err != nil {
+			e.log().Warn("attest: getAttestation", "day", d, "error", err)
+			continue
+		}
+		if att.Pending() {
+			slot, known, err := e.attestSlot(ctx, today)
+			if err != nil {
+				return n, err
+			}
+			// without the slot: what was answered is counted until somebody is evicted
+			if known && att.Counted(slot) || !known && st.Sent[i] && len(att.Evicted) == 0 {
+				counted++
+				continue
+			}
+		}
+		// recorded before the call: a lost answer does not send it again within the hour
+		if err := e.saveState(key, st); err != nil {
+			return n, err
+		}
+		n++
+		answer, err := e.Ten.Attest.Attest(ctx, d, kindParticipation, payload, e.Version)
+		if err != nil {
+			e.log().Warn("attest: report not taken", "day", d, "chunk", i, "error", err)
+			continue
+		}
+		st.Sent[i] = answer != "evicted"
+	}
+	st.Done = counted == len(chunks)
+	return n, e.saveState(key, st)
+}
+
+// acceptedReportDays is getReportDays, a paid read, once a day (and an hour after a failed one).
+func (e *Env) acceptedReportDays(ctx context.Context, today uint64, now int64) (acceptedDays, error) {
+	var a acceptedDays
+	if err := e.loadState(stateAcceptedDays, &a); err != nil {
+		return a, err
+	}
+	if a.Day == today && (a.OK || now-a.TryMs < resendAfterMs) {
+		return a, nil
+	}
+	if a.Day != today {
+		// the days that left the window
+		for d := today - reportDays - 1; d+reportDays+10 > today && d < today; d-- {
+			if err := e.Store.DeleteReport(stateReport + strconv.FormatUint(d, 10)); err != nil {
+				return a, fmt.Errorf("loops: %w", err)
+			}
+		}
+	}
+	a = acceptedDays{Day: today, TryMs: now}
+	days, err := e.Ten.Attest.ReportDays(ctx)
+	if err != nil {
+		e.log().Warn("attest: getReportDays", "error", err)
+	} else {
+		a.OK, a.Days = true, days
+	}
+	return a, e.saveState(stateAcceptedDays, a)
+}
+
+// attestSlot is this relayer's slot in Attest (getConditions of its own record, a paid read), once a day.
+func (e *Env) attestSlot(ctx context.Context, today uint64) (uint8, bool, error) {
+	var s ownSlot
+	if err := e.loadState(stateSlot, &s); err != nil {
+		return 0, false, err
+	}
+	if s.Day == today {
+		return s.Slot, s.OK, nil
+	}
+	s = ownSlot{Day: today}
+	relayers, err := e.Ten.Registry.Relayers(ctx)
+	if err != nil {
+		e.log().Warn("attest: getRelayers", "error", err)
+		return 0, false, nil
+	}
+	i := slices.IndexFunc(relayers, func(r contracts.Relayer) bool {
+		return r.NodeWallet == e.Self.NodeWallet && attested(r.Status)
+	})
+	if i >= 0 {
+		c, err := e.Ten.Attest.Conditions(ctx, relayers[i].ID)
+		if err != nil {
+			e.log().Warn("attest: getConditions", "error", err)
+		} else {
+			s.OK, s.Slot = c.NodeWallet == e.Self.NodeWallet, c.Slot
+		}
+	}
+	return s.Slot, s.OK, e.saveState(stateSlot, s)
+}
+
+// attested reports a status whose conditions Attest takes.
+func attested(status uint8) bool {
+	return status == contracts.RelayerApplied || status == contracts.RelayerActive || status == contracts.RelayerInactive
+}

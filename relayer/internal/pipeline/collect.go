@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -31,6 +32,11 @@ const (
 	maxPostSigs = 2
 	// maxPostsPerStep bounds the paid posts of one PostStep, each of which waits for consensus.
 	maxPostsPerStep = 16
+	// A post whose outcome is unknown or refused may be lost: it is made again, at most maxPostTries times in all,
+	// when Registry's history, read to its end repostAfterMs later, does not show it. By then the node has given
+	// every call an outcome (it fails a pending one after about 100 blocks).
+	maxPostTries  = 3
+	repostAfterMs = 10 * 60 * 1000
 )
 
 // postCache keeps the posted signatures of certificates not queued. Only members of a signer set get an entry, and
@@ -251,6 +257,7 @@ type fetched struct {
 func (p *Pipeline) Collect(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.postsRead = false
 	cs := p.newCopies()
 	members := map[id]map[common.Address]bool{}
 	var want []id
@@ -427,6 +434,9 @@ func (p *Pipeline) readPosts(ctx context.Context, cs *copies, members map[id]map
 	for _, s := range posts {
 		k := id{s.Type, s.Key}
 		if e, ok := p.q[k]; ok {
+			if s.From == p.d.Self && s.Sig == e.sigs[p.self] {
+				e.landed = true
+			}
 			from, seen := senders[k]
 			if !seen {
 				from = cs.wallets(ctx, e, e.Targets)
@@ -458,6 +468,7 @@ func (p *Pipeline) readPosts(ctx context.Context, cs *copies, members map[id]map
 			p.posted.put(s.From, k, s.Sig)
 		}
 	}
+	p.postsRead = p.d.Posts.Complete()
 	if cs.failed {
 		return nil // the same posts are read again
 	}
@@ -473,7 +484,7 @@ func (p *Pipeline) readPosts(ctx context.Context, cs *copies, members map[id]map
 	return nil
 }
 
-// PostStep posts this relayer's signature of each incomplete certificate on Registry, once, while a member's files
+// PostStep posts this relayer's signature of each incomplete certificate on Registry, once unless lost, while a member's files
 // have been unreachable for PostAfter. While its own files cannot be read through its public URL for PostAfter, or it
 // has none, every queued certificate is posted, complete or not: the others need the signature. So too, PostAfter after
 // signing, with the fault no-https, which publishes nothing.
@@ -514,19 +525,12 @@ func (p *Pipeline) PostStep(ctx context.Context) error {
 		if !more && !unread {
 			continue
 		}
-		name := "post/" + k.t.Name() + "/" + k.key
-		fresh, err := p.d.Store.Intent(name, e.hash, now)
+		name, send, err := p.postAttempt(k, e, now)
 		if err != nil {
-			return fmt.Errorf("pipeline: %w", err)
+			return err
 		}
-		if !fresh {
-			state, _, err := p.d.Store.IntentState(name)
-			if err != nil {
-				return fmt.Errorf("pipeline: %w", err)
-			}
-			if state != store.IntentPending {
-				continue
-			}
+		if !send {
+			continue
 		}
 		posted++
 		err = ten.Registry.Post(ctx, k.t, k.key, e.sigs[p.self])
@@ -539,8 +543,54 @@ func (p *Pipeline) PostStep(ctx context.Context) error {
 		if err := p.d.Store.SetIntentState(name, store.IntentSent); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
+		e.postedAtMs = now
 	}
 	return errors.Join(errs...)
+}
+
+// postAttempt is the intent of the post to make now for k, send false for none: the first one; one that was not
+// known to be sent; or, repostAfterMs after one that Registry's history does not show, the next.
+func (p *Pipeline) postAttempt(k id, e *entry, now int64) (name string, send bool, err error) {
+	// post/, post2/, post3/: the number is in the prefix, which no key can imitate
+	attempt := func(n int) string {
+		prefix := "post"
+		if n > 1 {
+			prefix += strconv.Itoa(n)
+		}
+		return prefix + "/" + k.t.Name() + "/" + k.key
+	}
+	last, state := 0, store.IntentPending
+	for n := 1; n <= maxPostTries; n++ {
+		s, ok, err := p.d.Store.IntentState(attempt(n))
+		if err != nil {
+			return "", false, fmt.Errorf("pipeline: %w", err)
+		}
+		if ok {
+			last, state = n, s
+		}
+	}
+	switch {
+	case state == store.IntentDone:
+		return "", false, nil // it landed
+	case last > 0 && e.landed:
+		if err := p.d.Store.SetIntentState(attempt(last), store.IntentDone); err != nil {
+			return "", false, fmt.Errorf("pipeline: %w", err)
+		}
+		return "", false, nil
+	case last > 0 && state == store.IntentSent:
+		if e.postedAtMs == 0 {
+			e.postedAtMs = now // a restart forgot when: wait again
+		}
+		if !p.postsRead || last == maxPostTries || now-e.postedAtMs < repostAfterMs {
+			return "", false, nil
+		}
+		last++
+	}
+	name = attempt(max(last, 1))
+	if _, err := p.d.Store.Intent(name, e.hash, now); err != nil {
+		return "", false, fmt.Errorf("pipeline: %w", err)
+	}
+	return name, true, nil
 }
 
 // member reports that signer is in the copy of a target of e.

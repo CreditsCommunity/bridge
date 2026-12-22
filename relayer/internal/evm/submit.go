@@ -22,19 +22,18 @@ import (
 )
 
 // The submitter spends real POL, so what one transaction can cost is bounded:
-// maxGasLimit * maxGasPrice = 8 POL, and maxPauseGas * maxPauseGasPrice = 7 POL
+// maxGasLimit * maxGasPrice = 8 POL, and maxPauseGas * maxPauseGasPrice = 8 POL
 // for a pause, which must get through while the price is high.
 const (
 	// maxGasLimit is above the largest call, updateSigners replacing 64
 	// signers with 64 new ones: about 12.5M of execution, measured with forge.
 	maxGasLimit uint64 = 16_000_000
-	// The gas limit of a pause is its lane's estimate with headroom, between
-	// minPauseGas and maxPauseGas. The floor is above any pause that applies
-	// nothing else (270,000, measured with forge); the cap above one that also
-	// applies a pending 64-entry whitelist and the pending caps (2.8M). A node
-	// asks for limit x price on the account.
+	// A pause takes one of two gas limits (see pauseGas). Measured with forge,
+	// refund and intrinsic gas included: an ordinary pause needs 312,000, one
+	// that applies pending caps 343,000, one that applies a pending whitelist
+	// up to 3,589,000 (64 entries over none, with the caps).
 	minPauseGas uint64 = 400_000
-	maxPauseGas uint64 = 3_500_000
+	maxPauseGas uint64 = 4_000_000
 	// replaceAfter is how long a transaction waits, not mined, before the same
 	// update is signed again at the highest price the sources give; a pause
 	// waits pauseReplaceAfter (see SubmitPause).
@@ -162,8 +161,13 @@ type submitter struct {
 	// is never held across a call to a source or a sleep.
 	mu    sync.Mutex
 	lanes map[int]laneTx // by source
-	// taken are the pause transactions a source may hold
-	taken map[common.Hash]bool
+	// taken are the pause transactions a source may hold, flying counts the
+	// lanes sending each
+	taken  map[common.Hash]bool
+	flying map[common.Hash]int
+	// displaced are, by nonce, the records of other kinds a pause wrote over
+	displaced  map[uint64]SentTx
+	vaultState pauseState
 	// turn is taken by one update other than a pause at a time
 	turn    chan struct{}
 	pausing atomic.Int64  // pauses under way
@@ -205,7 +209,8 @@ func NewSubmitterWithLog(rpc []Source, chainID uint64, vault common.Address, key
 			return nil, fmt.Errorf("evm: source %d cannot send transactions", i+1)
 		}
 	}
-	return &submitter{lanes: map[int]laneTx{}, taken: map[common.Hash]bool{}, turn: make(chan struct{}, 1), timeout: submitTimeout, retryDelay: nonceRetryDelay, log: log, now: time.Now, sources: sources, multi: m, reader: &vaultReader{m: m, vault: vault},
+	return &submitter{lanes: map[int]laneTx{}, taken: map[common.Hash]bool{},
+		flying: map[common.Hash]int{}, displaced: map[uint64]SentTx{}, turn: make(chan struct{}, 1), timeout: submitTimeout, retryDelay: nonceRetryDelay, log: log, now: time.Now, sources: sources, multi: m, reader: &vaultReader{m: m, vault: vault},
 		chainID: new(big.Int).SetUint64(chainID), vault: vault, key: key}, nil
 }
 
@@ -780,6 +785,9 @@ func (s *submitter) record(q request, tx *types.Transaction) (before *SentTx, er
 		if before.ID == q.id && slices.Contains(before.Hashes, tx.Hash()) {
 			return before, nil // there already
 		}
+		if q.kind == "pause" && before.Kind != "pause" {
+			s.displaced[before.Nonce] = *before
+		}
 		next.Hashes = slices.DeleteFunc(slices.Clone(before.Hashes), func(h common.Hash) bool { return h == tx.Hash() })
 	}
 	next.Hashes = append(next.Hashes, tx.Hash())
@@ -803,18 +811,25 @@ func (s *submitter) drop(tx *types.Transaction, before *SentTx) {
 		return
 	}
 	others := slices.DeleteFunc(slices.Clone(record.Hashes), func(h common.Hash) bool { return h == mine })
-	switch {
-	case len(others) == 0:
+	if len(others) == 0 {
 		_ = s.log.Delete(tx.Nonce())
 		return
-	case record.Tx.Hash() != mine:
-		record.Hashes = others
-	case before != nil && slices.Contains(others, before.Tx.Hash()):
-		record.Kind, record.ID, record.Tx, record.At = before.Kind, before.ID, before.Tx, before.At
-		record.Hashes = others
 	}
-	// else the record keeps this transaction and its hash: there is no earlier
-	// one to go back to
+	if record.Tx.Hash() == mine {
+		// back to what it was written over, or past that one if it was dropped
+		// too to the update a pause displaced; else the record keeps this
+		// transaction: there is no earlier one to go back to
+		under := before
+		if under == nil || !slices.Contains(others, under.Tx.Hash()) {
+			if d, ok := s.displaced[tx.Nonce()]; ok && slices.Contains(others, d.Tx.Hash()) {
+				under = &d
+			}
+		}
+		if under != nil && slices.Contains(others, under.Tx.Hash()) {
+			record.Kind, record.ID, record.Tx, record.At = under.Kind, under.ID, under.Tx, under.At
+		}
+	}
+	record.Hashes = others
 	_ = s.log.Save(*record)
 }
 

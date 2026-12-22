@@ -31,7 +31,19 @@ func newPendingEnv(t *testing.T) pendingEnv {
 	*e.now = time.Unix(t0, 0)
 	e.s.(*submitter).now = func() time.Time { return *e.now }
 	e.s.(*submitter).retryDelay = 0
+	// no change pending in the vault: a pause takes minPauseGas
+	e.pendingWhitelist(t, 0)
 	return e
+}
+
+// pendingWhitelist makes the vault hold a pending whitelist maturing at at, none
+// if 0, and the submitter read it.
+func (e pendingEnv) pendingWhitelist(t *testing.T, at uint64) {
+	t.Helper()
+	both(e.a, e.b, "pendingWhitelist", []common.Address{}, at)
+	if _, err := e.s.(PauseSubmitter).RefreshPauseState(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // inFlight makes the sources count n transactions not yet mined.
@@ -45,13 +57,13 @@ func (e pendingEnv) price(p *big.Int) { e.a.price, e.b.price = p, p }
 
 func (e pendingEnv) submit(t *testing.T, u SignedUpdate) *types.Transaction {
 	t.Helper()
-	before := len(e.a.sent)
+	before, beforeB := len(e.a.sent), len(e.b.sent)
 	hash, err := e.s.Submit(ctx, u)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// among others maybe: transactions of other nonces go out with it
-	for _, tx := range e.a.sent[before:] {
+	for _, tx := range append(slices.Clone(e.a.sent[before:]), e.b.sent[beforeB:]...) {
 		if tx.Hash() == hash {
 			return tx
 		}

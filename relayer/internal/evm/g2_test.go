@@ -75,12 +75,6 @@ func TestG2SourcesWithDifferentErrors(t *testing.T) {
 	_, err := e.s.Submit(ctx, capUpdate)
 	wantErr(t, err, ErrReverted)
 	e.nothingSent(t)
-	// every source says the pause reverts: it does
-	e = newPendingEnv(t)
-	e.a.estErr, e.b.estErr = ErrReverted, ErrReverted
-	_, err = e.s.Submit(ctx, pauseUpdate)
-	wantErr(t, err, ErrReverted)
-	e.nothingSent(t)
 	// two sources down for different reasons: both are told
 	e = newPendingEnv(t)
 	other := errors.New("timed out")
@@ -157,22 +151,6 @@ func TestG2NoncesAskedAgain(t *testing.T) {
 	e.b.lag = 2
 	if tx := e.submit(t, capUpdate); tx.Nonce() != 7 {
 		t.Fatal(tx.Nonce())
-	}
-}
-
-// Hook 3: no estimate and no answer to a send takes a pause below the floor,
-// which an ordinary pause fits.
-func TestG2PauseGasNeverBelowTheFloor(t *testing.T) {
-	e := newPendingEnv(t)
-	e.a.gas, e.b.gas = 21_000, 270_000
-	if tx := e.submit(t, pauseUpdate); tx.Gas() != minPauseGas {
-		t.Fatal(tx.Gas())
-	}
-	// no estimate at all: the cap, for a pause that has more to do
-	e = newPendingEnv(t)
-	e.a.err["estimate"], e.b.err["estimate"] = errDown, errDown
-	if tx := e.submit(t, pauseUpdate); tx.Gas() != maxPauseGas {
-		t.Fatal(tx.Gas())
 	}
 }
 
@@ -402,7 +380,7 @@ func TestG2CostForABudget(t *testing.T) {
 		t.Fatal(got[0].MaxCost(), want)
 	}
 	pol := big.NewInt(1e18)
-	if MaxCost("pause").Cmp(new(big.Int).Mul(big.NewInt(7), pol)) != 0 ||
+	if MaxCost("pause").Cmp(new(big.Int).Mul(big.NewInt(8), pol)) != 0 ||
 		MaxCost("cap").Cmp(new(big.Int).Mul(big.NewInt(8), pol)) != 0 {
 		t.Fatal(MaxCost("pause"), MaxCost("cap"))
 	}

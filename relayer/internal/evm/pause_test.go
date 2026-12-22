@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
@@ -95,40 +97,19 @@ func TestLaneHostileSourceCannotKeepANonce(t *testing.T) {
 // N-2: neither another source's estimate nor the fee cap of an RPC keeps a
 // pause out.
 func TestLaneFeeCapOfOnePOL(t *testing.T) {
-	for name, own := range map[string]uint64{"small estimate of its own": 270_000, "large one": 2_800_000} {
-		e := newPendingEnv(t)
-		honest := newTxPool(e.b)
-		honest.feeCap = pol(10)
-		e.a.sendFn, e.a.gas, e.b.gas = drops, 3_400_000, own
-		e.price(gwei(300))
-		if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
-			t.Fatal(name, err)
-		}
-		honest.is(t, 360, minPauseGas)
+	e := newPendingEnv(t)
+	honest := newTxPool(e.b)
+	honest.feeCap = pol(10)
+	e.a.sendFn, e.a.gas = drops, 3_400_000
+	e.price(gwei(300))
+	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// An error nobody foresaw, refusal or not, is followed by the floor too.
-func TestLaneOddErrorTakesTheFloor(t *testing.T) {
-	for _, odd := range []error{errors.New("teapot"), fmt.Errorf("%w: teapot", ErrRejected)} {
-		e := newPendingEnv(t)
-		e.a.gas, e.b.gas = 2_800_000, 2_800_000
-		for _, s := range []*vaultSource{e.a, e.b} {
-			s.sendFn = func(tx *types.Transaction) error {
-				if tx.Gas() > minPauseGas {
-					return odd
-				}
-				return nil
-			}
-		}
-		if tx := e.submit(t, pauseUpdate); tx.Gas() != minPauseGas || tx.GasPrice().Cmp(gwei(60)) != 0 {
-			t.Fatal(tx.Gas(), tx.GasPrice())
-		}
-	}
+	honest.is(t, 360, minPauseGas)
 }
 
 func TestLaneHangingSource(t *testing.T) {
-	for _, hangs := range []string{"estimate", "price", "latest", "send"} {
+	for _, hangs := range []string{"price", "latest", "send"} {
 		e := newPendingEnv(t)
 		e.s.(*submitter).timeout = 200 * time.Millisecond
 		e.a.hang = hangs
@@ -157,7 +138,7 @@ func TestLaneAlwaysUnderpriced(t *testing.T) {
 		if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
 			t.Fatal(err)
 		}
-		// its own climb to the cap, and the other lane's bytes
+		// its own climb to the cap
 		last := gwei(0)
 		for _, tx := range e.a.sent {
 			if tx.GasPrice().Cmp(maxPauseGasPrice) > 0 {
@@ -219,12 +200,12 @@ func TestLaneSourcesDisagreeOnEverything(t *testing.T) {
 	e := newPendingEnv(t)
 	a, b := newTxPool(e.a), newTxPool(e.b)
 	a.mined = 9
-	e.a.latest, e.a.price, e.a.gas = 9, gwei(500), 3_000_000
+	e.a.latest, e.a.price = 9, gwei(500)
 	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
 		t.Fatal(err)
 	}
-	// each source has what its own lane signed; the other's bytes came after
-	if tx := a.held[9]; tx == nil || tx.GasPrice().Cmp(gwei(600)) != 0 || tx.Gas() != maxPauseGas {
+	// each source has what its own lane signed, and nothing else
+	if tx := a.held[9]; tx == nil || tx.GasPrice().Cmp(gwei(600)) != 0 || tx.Gas() != minPauseGas {
 		t.Fatal(a.held)
 	}
 	if tx := b.held[7]; tx == nil || tx.GasPrice().Cmp(gwei(60)) != 0 || tx.Gas() != minPauseGas {
@@ -232,23 +213,12 @@ func TestLaneSourcesDisagreeOnEverything(t *testing.T) {
 	}
 }
 
-// A source that cannot be read gets the bytes another one accepted.
-func TestLaneAcceptedBytesGoToTheOthers(t *testing.T) {
-	e := newPendingEnv(t)
-	honest := newTxPool(e.b)
-	e.a.sendFn = drops
-	e.b.err["latest"] = errDown
-	e.submit(t, pauseUpdate)
-	honest.is(t, 60, minPauseGas)
-}
-
 func TestLaneNoFunds(t *testing.T) {
 	e := newPendingEnv(t)
 	newTxPool(e.a, e.b).balance = big.NewInt(0)
-	e.a.gas, e.b.gas = 2_800_000, 2_800_000
 	_, err := e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, ErrInsufficientFunds)
-	if errors.Is(err, ErrSendUnknown) || len(e.a.sent) != 2 || len(e.b.sent) != 2 {
+	if errors.Is(err, ErrSendUnknown) || len(e.a.sent) != 1 || len(e.b.sent) != 1 {
 		t.Fatal(err, len(e.a.sent), len(e.b.sent))
 	}
 	if got, _ := e.s.(*submitter).log.Load(); len(got) != 0 {
@@ -274,32 +244,6 @@ func TestLaneRepeatedCallsDoNotClimb(t *testing.T) {
 	}
 	if p.held[7].GasPrice().Cmp(after) != 0 || after.Cmp(gwei(250)) > 0 {
 		t.Fatal(after, p.held[7].GasPrice())
-	}
-}
-
-// After bytes a source accepted, a refused floor copy does not raise the price:
-// the source holds the earlier ones.
-func TestLaneNoClimbOverItsOwnAcceptedBytes(t *testing.T) {
-	e := newPendingEnv(t)
-	e.a.gas, e.b.gas = 2_800_000, 2_800_000
-	e.submit(t, pauseUpdate)
-	for _, s := range []*vaultSource{e.a, e.b} {
-		s.sendFn = func(tx *types.Transaction) error {
-			if tx.Gas() > minPauseGas {
-				return ErrInsufficientFunds
-			}
-			return ErrUnderpriced
-		}
-	}
-	lanes, _, err := e.s.(PauseSubmitter).SubmitPause(ctx, pauseUpdate)
-	wantErr(t, err, ErrSendUnknown)
-	for _, l := range lanes {
-		wantErr(t, l.Err, ErrSendUnknown)
-	}
-	for _, tx := range append(e.a.sent, e.b.sent...) {
-		if tx.GasPrice().Cmp(gwei(60)) != 0 {
-			t.Fatal("climbed to", tx.GasPrice())
-		}
 	}
 }
 
@@ -409,4 +353,188 @@ func TestLaneCancelledInTheMiddle(t *testing.T) {
 // otherSigner is the message of u signed by the next key.
 func otherSigner(u SignedUpdate) SignedUpdate {
 	return signed(u.Kind, u.Message, signerKeys(2)[1:])
+}
+
+// ---------------------------------------------------------------- the gas limit
+
+// allGas checks the limit of everything the sources were offered.
+func (e pendingEnv) allGas(t *testing.T, gas uint64) {
+	t.Helper()
+	all := append(slices.Clone(e.a.sent), e.b.sent...)
+	if len(all) == 0 {
+		t.Fatal("nothing sent")
+	}
+	for _, tx := range all {
+		if tx.Gas() != gas {
+			t.Fatal("limit", tx.Gas(), "want", gas)
+		}
+	}
+}
+
+// P-1: a source with a low estimate and a high price, sharing the mempool. No
+// estimate counts, so no copy of its displaces a good one with a small one.
+func TestLaneNoSmallCopyWhileAChangeIsPending(t *testing.T) {
+	for _, state := range []struct {
+		at  uint64
+		gas uint64
+	}{{t0 - 60, maxPauseGas}, {0, minPauseGas}} {
+		e := newPendingEnv(t)
+		e.pendingWhitelist(t, state.at)
+		p := newTxPool(e.a, e.b)
+		e.a.gas, e.b.gas = 200_000, 2_800_000
+		e.a.price = gwei(500)
+		e.submit(t, pauseUpdate)
+		// the price may be any: every copy has the limit, so every one is good
+		if tx := p.held[7]; len(p.held) != 1 || tx.Gas() != state.gas || tx.GasPrice().Cmp(gwei(600)) < 0 {
+			t.Fatal(tx.Gas(), tx.GasPrice())
+		}
+		e.allGas(t, state.gas)
+		if len(e.a.estimates)+len(e.b.estimates) != 0 {
+			t.Fatal("asked for an estimate")
+		}
+	}
+}
+
+// A source that says "insufficient funds" gets no smaller copy either.
+func TestLaneInsufficientFundsTakesNoSmallerCopy(t *testing.T) {
+	e := newPendingEnv(t)
+	e.pendingWhitelist(t, t0)
+	p := newTxPool(e.b)
+	e.a.sendFn = func(*types.Transaction) error { return ErrInsufficientFunds }
+	e.a.price = gwei(500)
+	lanes, _, err := e.s.(PauseSubmitter).SubmitPause(ctx, pauseUpdate)
+	if err != nil || lanes[0].Gas != maxPauseGas || lanes[1].Gas != maxPauseGas {
+		t.Fatal(err, lanes)
+	}
+	wantErr(t, lanes[0].Err, ErrInsufficientFunds)
+	p.is(t, 60, maxPauseGas)
+	e.allGas(t, maxPauseGas)
+}
+
+func TestLaneStateUnknown(t *testing.T) {
+	// never read
+	e := newPendingEnv(t)
+	s, err := NewSubmitter([]Source{e.a, e.b}, testChainID, vaultAddr, e.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Submit(ctx, pauseUpdate); err != nil {
+		t.Fatal(err)
+	}
+	e.allGas(t, maxPauseGas)
+	// read only by sources that disagree: still unknown
+	e.a.set("pendingWhitelist", []common.Address{}, uint64(0))
+	e.b.set("pendingWhitelist", []common.Address{}, uint64(1))
+	full, err := s.(PauseSubmitter).RefreshPauseState(ctx)
+	wantErr(t, err, ErrDisagree)
+	if !full {
+		t.Fatal("not full")
+	}
+}
+
+func TestLaneStateChangesBetweenCalls(t *testing.T) {
+	e := newPendingEnv(t)
+	p := newTxPool(e.a, e.b)
+	e.submit(t, pauseUpdate)
+	p.is(t, 60, minPauseGas)
+	// a change that matures within two hours: signed anew at once, not the
+	// small bytes again
+	e.pendingWhitelist(t, t0+3600)
+	e.submit(t, pauseUpdate)
+	p.is(t, 72, maxPauseGas)
+	// applied: the large copy is still a good one and is offered again
+	e.pendingWhitelist(t, 0)
+	e.submit(t, pauseUpdate)
+	p.is(t, 72, maxPauseGas)
+}
+
+// The last answer holds as long as nothing it does not show can have matured:
+// a change is scheduled 7 days ahead.
+func TestLaneStaleState(t *testing.T) {
+	const week = 7 * 24 * 3600
+	read := uint64(t0 + 300) // the time of the block the fakes call finalized
+	for name, c := range map[string]struct {
+		at       uint64 // of the pending whitelist
+		now      uint64
+		deadline uint64
+		gas      uint64
+	}{
+		"matures later":              {t0 + 3*3600, t0, t0, minPauseGas},
+		"and now soon":               {t0 + 3*3600, t0 + 3600, t0, maxPauseGas},
+		"before the deadline":        {t0 + 3*3600, t0, t0 + 4*3600, maxPauseGas},
+		"old answer":                 {0, read + week - 2*3600 - 1, t0, minPauseGas},
+		"too old":                    {0, read + week - 2*3600, t0, maxPauseGas},
+		"deadline past what is read": {0, t0, read + week, maxPauseGas},
+	} {
+		e := newPendingEnv(t)
+		e.pendingWhitelist(t, c.at)
+		*e.now = time.Unix(int64(c.now), 0)
+		e.submit(t, otherPause(1, c.deadline))
+		if got := e.a.sent[0].Gas(); got != c.gas {
+			t.Fatal(name, got)
+		}
+	}
+	// a source that lags does not take the answer back to an older block
+	e := newPendingEnv(t)
+	e.pendingWhitelist(t, t0)
+	e.a.finalized, e.b.finalized = 50, 50
+	e.pendingWhitelist(t, 0)
+	e.submit(t, pauseUpdate)
+	e.allGas(t, maxPauseGas)
+}
+
+// p-1: two lanes refused over a pending update of another kind leave its record.
+func TestLaneRefusedPausesKeepTheRecordUnder(t *testing.T) {
+	e := newPendingEnv(t)
+	first := e.submit(t, capUpdate)
+	e.a.price = gwei(80) // the lanes sign different transactions
+	signed := make(chan struct{})
+	var once sync.Once
+	refuse := func(release bool) func(*types.Transaction) error {
+		return func(*types.Transaction) error {
+			if release {
+				<-signed
+			} else {
+				once.Do(func() { time.AfterFunc(50*time.Millisecond, func() { close(signed) }) })
+			}
+			return ErrInsufficientFunds
+		}
+	}
+	// whichever signs first and whichever is refused first
+	for i := range 20 {
+		order := [2]bool{i%2 == 0, i%2 == 1}
+		signed, once = make(chan struct{}), sync.Once{}
+		e.a.sendFn, e.b.sendFn = refuse(order[0]), refuse(order[1])
+		_, err := e.s.Submit(ctx, pauseUpdate)
+		wantErr(t, err, ErrInsufficientFunds)
+		got, _ := e.s.(*submitter).log.Load()
+		if len(got) != 1 || got[0].Kind != "cap" || got[0].Tx.Hash() != first.Hash() || len(got[0].Hashes) != 1 {
+			t.Fatalf("%+v", got)
+		}
+	}
+}
+
+// p-3: identical bytes stay recorded while any lane is still sending them.
+func TestLaneIdenticalBytesInFlightStayRecorded(t *testing.T) {
+	e := newPendingEnv(t)
+	release := make(chan struct{})
+	refused := make(chan struct{})
+	e.a.sendFn = func(*types.Transaction) error { close(refused); return ErrInsufficientFunds }
+	e.b.sendFn = func(*types.Transaction) error { <-release; return ErrInsufficientFunds }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.s.Submit(ctx, pauseUpdate)
+	}()
+	<-refused
+	time.Sleep(100 * time.Millisecond) // lane 1 is through
+	got, _ := e.s.(*submitter).log.Load()
+	close(release)
+	<-done
+	if len(got) != 1 {
+		t.Fatal("dropped while in flight")
+	}
+	if got, _ := e.s.(*submitter).log.Load(); len(got) != 0 {
+		t.Fatalf("%+v", got)
+	}
 }

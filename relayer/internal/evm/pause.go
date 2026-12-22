@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -22,7 +24,11 @@ type PauseLane struct {
 	Source int // position in polygon.rpc, from 1
 	Nonce  uint64
 	Hash   common.Hash // the last transaction offered, zero if none
-	Err    error       // nil: the source accepted it
+	// Gas is the limit of that transaction, or the one it would have had. At
+	// maxPauseGas the account needs MaxCost("pause"): with
+	// ErrInsufficientFunds, the submitter needs funds.
+	Gas uint64
+	Err error // nil: the source accepted it
 }
 
 // PauseSubmitter is a Submitter that says what each source made of a pause.
@@ -30,6 +36,80 @@ type PauseSubmitter interface {
 	// SubmitPause is Submit for the kind "pause", one PauseLane per source.
 	// The lanes are nil when the update is refused before they start.
 	SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLane, common.Hash, error)
+	// RefreshPauseState reads through every source whether the vault holds a
+	// pending change that a pause would have to apply; call it every cycle. It
+	// reports whether a pause signed now takes the full limit, also on error,
+	// when the last answer stays.
+	RefreshPauseState(ctx context.Context) (full bool, err error)
+}
+
+// pauseState is the last answer of the vault on what a pause applies.
+type pauseState struct {
+	block       uint64 // time of the finalized block read, 0: never read
+	whitelistAt uint64 // when the pending whitelist matures, 0: none is pending
+}
+
+const (
+	// changeDelay is CHANGE_DELAY of the vault, in seconds: a change scheduled
+	// after a block was read matures at least this long after that block.
+	changeDelay = 7 * 24 * 3600
+	// pauseHorizon is how far ahead a change must not mature for a pause to
+	// take minPauseGas: more than the hour a signed pause can be applied for.
+	pauseHorizon = 2 * time.Hour
+)
+
+// RefreshPauseState implements PauseSubmitter.
+func (s *submitter) RefreshPauseState(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	next, err := s.readPauseState(ctx)
+	if err == nil {
+		s.mu.Lock()
+		if next.block >= s.vaultState.block { // not an older block
+			s.vaultState = next
+		}
+		s.mu.Unlock()
+	}
+	return s.pauseGas(0) == maxPauseGas, err
+}
+
+// readPauseState reads the pending whitelist at a finalized block. Pending caps
+// are applied by a pause too, but fit in minPauseGas.
+func (s *submitter) readPauseState(ctx context.Context) (none pauseState, err error) {
+	h, err := s.multi.CommonFinalized(ctx)
+	if err != nil {
+		return none, err
+	}
+	const method = "pendingWhitelist"
+	data, err := vaultABI.Pack(method)
+	if err != nil {
+		return none, fmt.Errorf("evm: vault %s: %w", method, err)
+	}
+	out, err := s.multi.Call(ctx, ethereum.CallMsg{To: &s.vault, Data: data}, h.Number)
+	if err != nil {
+		return none, fmt.Errorf("evm: vault %s: %w", method, err)
+	}
+	if values, err := unpack(vaultABI.Methods[method].Outputs, out); err == nil && len(values) == 2 {
+		if at, ok := values[1].(uint64); ok {
+			return pauseState{block: h.Time, whitelistAt: at}, nil
+		}
+	}
+	return none, fmt.Errorf("%w: vault %s: result does not decode", ErrBadData, method)
+}
+
+// pauseGas is the limit of a pause with this deadline: minPauseGas only if it is
+// known that no pending whitelist matures while it can be applied. Else the
+// full limit, also when nothing was ever read, so that no small transaction is
+// signed that would run out of gas and displace a good one.
+func (s *submitter) pauseGas(deadline uint64) uint64 {
+	until := max(uint64(s.now().Add(pauseHorizon).Unix()), deadline)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.vaultState
+	if v.block == 0 || until >= v.block+changeDelay || v.whitelistAt != 0 && v.whitelistAt <= until {
+		return maxPauseGas
+	}
+	return minPauseGas
 }
 
 // laneTx is the last transaction a lane's source may hold.
@@ -42,25 +122,25 @@ type laneTx struct {
 // SubmitPause implements PauseSubmitter. A pause waits for no other update: one
 // that is not a pause and is not signed yet gives up (ErrPauseFirst).
 //
-// Each source has a lane, which uses only that source's mined nonce, gas
-// estimate and gas price, and is answered only by that source:
+// Each source has a lane, which uses only that source's mined nonce and gas
+// price, sends only to it and is answered only by it:
 //   - "underpriced" doubles the price, up to the cap;
-//   - "nonce too low" reads the nonce again, once;
-//   - any other error is followed by one offer with a limit of minPauseGas.
+//   - "nonce too low" reads the nonce again, once.
 //
-// The bytes a source accepted are then offered to the others too, once their
-// own lane is done. No lane waits for another to sign or send its own, and each
-// has its own time limit.
+// The gas limit is the same for all, from the vault's state and from no
+// source's estimate (see pauseGas): minPauseGas or maxPauseGas. Nothing is
+// simulated: a pause that reverts is sent, and costs its gas if mined.
 //
 // Calling again offers the same bytes, until the source's price rises above
-// what they pay or pauseReplaceAfter passes; then the price rises by a fifth at
-// least, up to the cap (within a tenth of it nothing can replace them). A source that answers "underpriced" to bytes it had
+// what they pay, pauseReplaceAfter passes or the limit must be higher; then the
+// price rises by a fifth at least, up to the cap (within a tenth of it nothing
+// can replace them). A source that answers "underpriced" to bytes it had
 // accepted holds something better: the price is not raised for that.
 //
 // nil means that a source accepted, not that the pause is mined: call again
 // until the vault shows it. The vault applies an update once. A transaction
-// costs at most its limit times maxPauseGasPrice (7 POL), one per nonce is
-// mined, and a lane signs for at most two nonces in a call.
+// costs at most its limit times maxPauseGasPrice (8 POL at the full limit), one
+// per nonce is mined, and a lane signs for at most two nonces in a call.
 func (s *submitter) SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLane, common.Hash, error) {
 	var none common.Hash
 	if u.Kind != "pause" {
@@ -72,24 +152,19 @@ func (s *submitter) SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLan
 	}
 	// the same message signed by another is another update
 	q := request{kind: u.Kind, id: crypto.Keccak256Hash(data), data: data}
+	q.gas = s.pauseGas(u.Message.(eip712.Pause).Deadline) // calldata checked the type
 	s.pausing.Add(1)
 	defer s.pausing.Add(-1)
 	s.pauses.Add(1)
 
 	lanes := make([]PauseLane, len(s.sources))
-	done := make([]chan struct{}, len(s.sources))
-	for i := range done {
-		done[i] = make(chan struct{})
-	}
 	var all sync.WaitGroup
 	for i := range s.sources {
 		all.Add(1)
 		go func() {
 			defer all.Done()
-			lanes[i] = PauseLane{Source: i + 1}
-			if tx := s.lane(ctx, q, i, &lanes[i], done[i]); tx != nil {
-				s.relay(ctx, tx, i, done)
-			}
+			lanes[i] = PauseLane{Source: i + 1, Gas: q.gas}
+			s.lane(ctx, q, i, &lanes[i])
 		}()
 	}
 	all.Wait()
@@ -130,10 +205,8 @@ func (s *submitter) pending(q request, cause error) (common.Hash, error) {
 	return unknownOutcome(nonce, hashes, cause)
 }
 
-// lane runs the lane of source i, fills out and closes done. It returns the
-// transaction its source accepted.
-func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane, done chan struct{}) (accepted *types.Transaction) {
-	defer close(done)
+// lane runs the lane of source i and fills out.
+func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) {
 	defer func() {
 		if recover() != nil { // it may have been sent
 			out.Err = fmt.Errorf("%w: lane panicked", ErrSendUnknown)
@@ -148,38 +221,23 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane, 
 		})
 	}
 
-	var nonce, estimate uint64
+	var nonce uint64
 	var suggested *big.Int
-	var nonceErr, gasErr, priceErr error
+	var nonceErr, priceErr error
 	var reads sync.WaitGroup
-	for _, read := range []func(){
-		func() { nonce, nonceErr = readNonce() },
-		func() {
-			estimate, gasErr = within(ctx, s.timeout, func(ctx context.Context) (uint64, error) {
-				return src.EstimateGas(ctx, s.callMsg(q))
-			})
-		},
-		func() { suggested, priceErr = within(ctx, s.timeout, src.SuggestGasPrice) },
-	} {
-		reads.Add(1)
-		go func() {
-			defer reads.Done()
-			read()
-		}()
-	}
+	reads.Add(2)
+	go func() {
+		defer reads.Done()
+		nonce, nonceErr = readNonce()
+	}()
+	go func() {
+		defer reads.Done()
+		suggested, priceErr = within(ctx, s.timeout, src.SuggestGasPrice)
+	}()
 	reads.Wait()
-	switch {
-	case nonceErr != nil:
+	if nonceErr != nil {
 		out.Err = fmt.Errorf("%w: nonce: %w", ErrUnavailable, nonceErr)
-	case errors.Is(gasErr, ErrReverted):
-		out.Err = gasErr
-	}
-	if out.Err != nil {
-		return nil
-	}
-	gas := maxPauseGas // no usable estimate
-	if gasErr == nil && estimate <= maxPauseGas {
-		gas = min(max(estimate+estimate/5+gasHeadroom, minPauseGas), maxPauseGas)
+		return
 	}
 	var want *big.Int // what the source asks, plus a fifth
 	switch {
@@ -203,10 +261,10 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane, 
 	if ok && last.tx.Nonce() == nonce {
 		paid := last.tx.GasPrice()
 		switch {
-		case last.id == q.id && (want == nil || raisedPrice(paid).Cmp(maxPauseGasPrice) > 0 ||
+		case last.id == q.id && last.tx.Gas() >= q.gas && (want == nil || raisedPrice(paid).Cmp(maxPauseGasPrice) > 0 ||
 			want.Cmp(paid) <= 0 && s.now().Sub(last.at) < pauseReplaceAfter):
 			reoffer = last.tx
-		case want != nil: // stuck, or another pause
+		case want != nil: // stuck, too small, or another pause
 			if bumped := atMost(aFifthMore(paid), maxPauseGasPrice); bumped.Cmp(price) > 0 {
 				price = bumped
 			}
@@ -214,7 +272,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane, 
 	}
 	if reoffer == nil && price == nil {
 		out.Err = priceErr
-		return nil
+		return
 	}
 
 	// held: the source may have an earlier transaction of this pause
@@ -229,116 +287,89 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane, 
 		var before *SentTx
 		if fresh {
 			var err error
-			if tx, before, err = s.signPause(q, nonce, price, gas); err != nil {
+			if tx, before, err = s.signPause(q, nonce, price); err != nil {
 				out.Err = err
-				return nil
+				return
 			}
 		}
 		price, reoffer = tx.GasPrice(), nil
 		err := ctx.Err()
-		if err == nil {
-			out.Nonce, out.Hash = nonce, tx.Hash()
+		sent := err == nil
+		if sent {
+			out.Nonce, out.Hash, out.Gas = nonce, tx.Hash(), tx.Gas()
 			_, err = within(ctx, s.timeout, func(ctx context.Context) (struct{}, error) {
 				return struct{}{}, src.SendTransaction(ctx, tx)
 			})
-			// any other error leaves the outcome unknown: it may be held
-			if !errors.Is(err, ErrRejected) {
-				// it was recorded before it went: a failure here loses nothing
-				_ = s.took(q, i, tx)
-				if err == nil {
-					out.Err = nil
-					return tx
-				}
-				held = true
-			}
-		} else if fresh {
-			s.mu.Lock()
-			s.drop(tx, before) // nothing left
-			s.mu.Unlock()
-			out.Err = err
-			return nil
 		}
 		out.Err = err
-		if errors.Is(err, ErrRejected) && fresh {
-			s.mu.Lock()
-			s.drop(tx, before)
-			s.mu.Unlock()
+		// any error that is not a refusal leaves the outcome unknown
+		may := sent && !errors.Is(err, ErrRejected)
+		s.mu.Lock()
+		if may {
+			// it was recorded before it went: a failure here loses nothing
+			_ = s.took(q, i, tx)
 		}
-		if ctx.Err() != nil {
-			return nil
+		if fresh {
+			s.landed(tx, before)
 		}
+		s.mu.Unlock()
+		if err == nil {
+			return
+		}
+		held = held || may
 		switch {
-		case errors.Is(err, ErrNonceTooLow):
-			if reread {
-				return nil
-			}
+		case ctx.Err() != nil:
+			return
+		case errors.Is(err, ErrNonceTooLow) && !reread:
 			reread = true
 			n, e := readNonce()
 			if e != nil || n == nonce {
-				return nil
+				return
 			}
 			nonce = n
-		case errors.Is(err, ErrUnderpriced):
-			// no need to outbid what may be our own
-			if held || price.Cmp(maxPauseGasPrice) >= 0 {
-				return nil
-			}
+		// no need to outbid what may be our own
+		case errors.Is(err, ErrUnderpriced) && fresh && price.Cmp(maxPauseGasPrice) < 0:
 			price = atMost(new(big.Int).Lsh(price, 1), maxPauseGasPrice)
 		default:
-			if tx.Gas() <= minPauseGas {
-				return nil
-			}
-			gas = minPauseGas
+			return
 		}
 	}
 }
 
-// signPause signs a pause and records it; before is what was at the nonce.
-func (s *submitter) signPause(q request, nonce uint64, price *big.Int, gas uint64) (*types.Transaction, *SentTx, error) {
+// signPause signs a pause and records it; before is what was at the nonce. The
+// transaction is in flight until landed.
+func (s *submitter) signPause(q request, nonce uint64, price *big.Int) (*types.Transaction, *SentTx, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.signTx(q, nonce, price, gas)
+	tx, err := s.signTx(q, nonce, price, q.gas)
 	if err != nil {
 		return nil, nil, err
 	}
 	before, err := s.record(q, tx)
-	return tx, before, err
+	if err != nil {
+		return nil, nil, err
+	}
+	s.flying[tx.Hash()]++
+	return tx, before, nil
+}
+
+// landed ends a flight: a transaction no source took and no lane is sending
+// leaves the record. The caller holds mu.
+func (s *submitter) landed(tx *types.Transaction, before *SentTx) {
+	h := tx.Hash()
+	if s.flying[h]--; s.flying[h] <= 0 {
+		delete(s.flying, h)
+		s.drop(tx, before)
+	}
 }
 
 // took notes that source i may hold tx: it stays recorded whatever any other
-// lane is told about the same bytes.
+// lane is told about the same bytes. The caller holds mu.
 func (s *submitter) took(q request, i int, tx *types.Transaction) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.taken[tx.Hash()] = true
 	if last, ok := s.lanes[i]; !ok || last.tx.Hash() != tx.Hash() {
 		s.lanes[i] = laneTx{id: q.id, tx: tx, at: s.now()}
 	}
 	_, err := s.record(q, tx)
 	return err
-}
-
-// relay offers what source i accepted to every other one, after that one's own
-// lane, so that it never stands in its way. Best effort: what a source that
-// accepts and drops hides, the others still get.
-func (s *submitter) relay(ctx context.Context, tx *types.Transaction, i int, done []chan struct{}) {
-	var all sync.WaitGroup
-	for j, src := range s.sources {
-		if j == i {
-			continue
-		}
-		all.Add(1)
-		go func() {
-			defer all.Done()
-			select {
-			case <-done[j]:
-			case <-ctx.Done():
-				return
-			}
-			_, _ = within(ctx, s.timeout, func(ctx context.Context) (struct{}, error) {
-				return struct{}{}, src.SendTransaction(ctx, tx)
-			})
-		}()
-	}
-	all.Wait()
 }

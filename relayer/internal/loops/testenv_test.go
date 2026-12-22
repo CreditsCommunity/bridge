@@ -104,6 +104,7 @@ func (e *env) start(t *testing.T) {
 	cfg.Contracts.Mint = base58.Encode(mint[:])
 	bridge := w.Bridge()
 	cfg.Contracts.Registry = base58.Encode(bridge[:])
+	cfg.Polygon.ChainID = w.ChainID()
 	cfg.Polygon.Vault = w.VaultAddress().Hex()
 	cfg.Polygon.VaultDeployBlock = deployBlock
 	cfg.Polygon.LogWindow = 5000

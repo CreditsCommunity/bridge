@@ -54,6 +54,7 @@ type StoreAPI interface {
 	Intent(key string, hash [32]byte, atMs int64) (bool, error)
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
+	RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
 }
 
 var _ StoreAPI = (*store.Store)(nil)

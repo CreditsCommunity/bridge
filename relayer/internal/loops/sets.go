@@ -1,0 +1,482 @@
+package loops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/mr-tron/base58"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+// The alarms of the signer sets and of the Bind relays.
+const (
+	// AlarmSetUnboundKey is a recorded set with a member's key that Bonds has not bound to it and that no later set
+	// replaced: the set is not signed (H1, N5).
+	AlarmSetUnboundKey = "set-unbound-key"
+	// AlarmSetLost is a set a copy or the vault still needs that this relayer can no longer read: Registry keeps the
+	// last 64 in full and then only their hashes, and the own archive has no final record of that hash. This relayer
+	// does not sign it; those that signed it or archived it can still carry it.
+	AlarmSetLost    = "set-lost"
+	AlarmSetDiffers = "set-differs" // the members the node gives are not those of the recorded set
+	AlarmBindBad    = "bind-invalid"
+)
+
+const (
+	// maxSetsBehind is how far back Registry keeps even the hash of a set (64 in full, then 256 hashes).
+	maxSetsBehind = 64 + 256
+	// maxRecordKeys is the most keys a relayer record holds.
+	maxRecordKeys = 16
+	// vaultSignerSet is the kind of the vault signature of a set in the store.
+	vaultSignerSet = "signerset"
+)
+
+// Lag is how far a copy is behind Registry: Behind sets, the oldest of them recorded at SinceMs (contract time).
+type Lag struct {
+	Behind  uint64
+	SinceMs int64
+}
+
+// CopyLags are the contracts whose copy is behind Registry's set, from the copies Refresh read. SinceMs is the record
+// time of the first set the copy lacks; until SetsStep has read that set, that of the latest one (a later time, so
+// the lag's age is never overstated).
+func CopyLags(e *Env) map[cert.Target]Lag {
+	out := map[cert.Target]Lag{}
+	latest, ok := e.View.Copies[cert.TargetRegistry]
+	if !ok {
+		return out
+	}
+	for t, c := range e.View.Copies {
+		if t == cert.TargetRegistry || len(c.Members) == 0 || c.Nonce >= e.View.RegistryNonce {
+			continue
+		}
+		lag := Lag{Behind: e.View.RegistryNonce - c.Nonce, SinceMs: latest.AppliedAtMs}
+		if s, ok, err := e.seenSet(c.Nonce + 1); err == nil && ok && s.AtMs > 0 {
+			lag.SinceMs = s.AtMs
+		}
+		out[t] = lag
+	}
+	return out
+}
+
+// seenSet is what the relayer keeps of a set when it first reads it.
+type seenSet struct {
+	Hash [32]byte `json:"hash"`
+	// Seq is the node's head after the first reading, not below the block of the state transaction that recorded the
+	// set (any Registry call can record one, so that call is not searched for): the depth counts from it.
+	Seq  int64 `json:"seq"`
+	AtMs int64 `json:"atMs"`
+}
+
+func seenReport(nonce uint64) string { return "set-seen/" + strconv.FormatUint(nonce, 10) }
+
+func (e *Env) seenSet(nonce uint64) (seenSet, bool, error) {
+	var s seenSet
+	data, ok, err := e.Store.Report(seenReport(nonce))
+	if err != nil || !ok {
+		return s, false, err
+	}
+	if err := json.Unmarshal(data, &s); err != nil {
+		return s, false, fmt.Errorf("loops: set %d: %w", nonce, errors.Join(store.ErrCorrupt, err))
+	}
+	return s, true, nil
+}
+
+// recordedSet is a set Registry recorded.
+type recordedSet struct {
+	fact    cert.Fact
+	members []cert.Member
+	seq     int64
+}
+
+// loadSet reads set nonce: from Registry, or, once Registry keeps only its hash, from the own archive. A set that
+// cannot be had is nil with the alarm that says why.
+func (e *Env) loadSet(ctx context.Context, nonce uint64) (*recordedSet, string, error) {
+	v, ok, err := e.Ten.Registry.SignerSetRecord(ctx, int64(nonce))
+	if err != nil {
+		return nil, "", fmt.Errorf("loops: set %d: %w", nonce, err)
+	}
+	if !ok {
+		return nil, AlarmSetLost, nil
+	}
+	members, atMs, bad := v.Members, v.RecordedAtMs, AlarmSetDiffers
+	if !v.Kept {
+		bad = AlarmSetLost
+		raw, _, final, ok, err := e.Store.Record("sets", nonce)
+		if err != nil {
+			return nil, "", fmt.Errorf("loops: %w", err)
+		}
+		var old contracts.SetRecord
+		if !ok || !final || json.Unmarshal(raw, &old) != nil {
+			return nil, bad, nil
+		}
+		members, atMs = old.Members, old.RecordedAtMs
+	}
+	// the founders are frozen from set 1 on
+	f, err := cert.NewSignerSet(nonce, members, true)
+	if err != nil || f.StructHash(e.bridge()) != v.Hash {
+		return nil, bad, nil
+	}
+	seen, ok, err := e.seenSet(nonce)
+	if err != nil {
+		return nil, "", err
+	}
+	if !ok || seen.Hash != v.Hash {
+		info, err := e.Chain.Sync(ctx)
+		if err != nil {
+			return nil, "", fmt.Errorf("loops: %w", err)
+		}
+		seen = seenSet{Hash: v.Hash, Seq: info.LastBlock, AtMs: atMs}
+		data, err := json.Marshal(seen)
+		if err != nil {
+			return nil, "", fmt.Errorf("loops: %w", err)
+		}
+		if err := e.Store.PutReport(seenReport(nonce), data); err != nil {
+			return nil, "", fmt.Errorf("loops: %w", err)
+		}
+	}
+	return &recordedSet{fact: f, members: members, seq: seen.Seq}, "", nil
+}
+
+// setsRun is what one SetsStep works with.
+type setsRun struct {
+	last uint64 // Registry's nonce
+	sets map[uint64]*recordedSet
+	// bonds, read when a set is to be signed
+	unbound [][32]byte
+	copyKey map[[32]byte]common.Address
+	read    bool
+}
+
+func (e *Env) isDeep(s *recordedSet) bool {
+	deep, ok := e.deepSeq()
+	return ok && s.seq <= deep && e.Health.SafeToSign(s.seq)
+}
+
+// SetsStep signs, at depth, each set Registry recorded that a copy or the vault has not applied (spec 7.10), when each
+// member's key is bound in Bonds to it or replaced in a later recorded set (H1, N5), relaying the missing Binds first.
+// The pipeline relays it to the copies behind at a majority of their set; the signature is also recorded for the
+// vault (Task 30 submits it). The watchdog and a pause do not stop it (spec 7.5).
+func SetsStep(ctx context.Context, e *Env) error {
+	if e.Ten.Registry == nil {
+		return nil
+	}
+	last := e.View.RegistryNonce
+	low := last
+	for t, c := range e.View.Copies {
+		if t != cert.TargetRegistry && len(c.Members) > 0 {
+			low = min(low, c.Nonce)
+		}
+	}
+	var errs []error
+	if e.Vault != nil && e.Finalized != nil && e.Cfg.Polygon.Vault != "" {
+		v, err := e.Vault.Values(ctx, e.Finalized.Number.Uint64())
+		if err != nil {
+			errs = append(errs, e.evmError(err))
+		} else {
+			low = min(low, v.SignerNonce)
+		}
+	}
+	if low >= last {
+		return errors.Join(errs...)
+	}
+	if last-low > maxSetsBehind {
+		e.alarm(AlarmSetLost, "from", low+1, "to", last-maxSetsBehind)
+		low = last - maxSetsBehind
+	}
+	run := &setsRun{last: last, sets: map[uint64]*recordedSet{}}
+	why := map[uint64]string{}
+	for n := low + 1; n <= last; n++ {
+		s, alarm, err := e.loadSet(ctx, n)
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		run.sets[n], why[n] = s, alarm
+	}
+	bindsTried := false
+	for n := low + 1; n <= last; n++ {
+		rec, signed, err := e.signed(cert.SignerSet, strconv.FormatUint(n, 10))
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		s := run.sets[n]
+		var f cert.Fact
+		var seq int64
+		switch {
+		case signed:
+			if s != nil && s.fact.StructHash(e.bridge()) != rec.Hash || why[n] == AlarmSetDiffers {
+				e.alarm(AlarmSetDiffers, "nonce", n)
+				continue
+			}
+			if f, err = cert.Parse(rec.Type, rec.Fields, rec.Payload); err != nil {
+				return errors.Join(append(errs, fmt.Errorf("loops: set %d: %w", n, errors.Join(store.ErrCorrupt, err)))...)
+			}
+			seq = rec.Seq
+		case s == nil:
+			e.alarm(why[n], "nonce", n)
+			continue
+		case !e.isDeep(s):
+			continue
+		default:
+			missing, err := e.unboundMember(ctx, run, n)
+			if err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+			if missing != nil && !bindsTried {
+				bindsTried = true
+				if err := BindRelayStep(ctx, e); err != nil {
+					errs = append(errs, err)
+				}
+				run.read = false // unboundKeys changed
+				if missing, err = e.unboundMember(ctx, run, n); err != nil {
+					return errors.Join(append(errs, err)...)
+				}
+			}
+			if missing != nil {
+				e.alarm(AlarmSetUnboundKey, "nonce", n, "nodeWallet", base58.Encode(missing.NodeWallet[:]), "signer", missing.Signer)
+				continue
+			}
+			f, seq = s.fact, s.seq
+		}
+		stop, err := e.signSet(ctx, n, f, seq, signed)
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if stop {
+			break
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// unboundMember is a member of set n whose key is neither bound in Bonds to it nor replaced by that member's key in a
+// later set recorded at depth; nil when every key is one or the other.
+func (e *Env) unboundMember(ctx context.Context, run *setsRun, n uint64) (*cert.Member, error) {
+	bonds := e.Ten.Bonds
+	if bonds == nil {
+		return nil, errors.New("loops: no Bonds to check a signer set against")
+	}
+	if !run.read {
+		health, err := bonds.Health(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("loops: %w", err)
+		}
+		run.unbound, run.copyKey, run.read = health.UnboundKeys, map[[32]byte]common.Address{}, true
+		for _, m := range e.View.Copies[cert.TargetBonds].Members {
+			run.copyKey[m.NodeWallet] = m.Signer
+		}
+	}
+	for _, m := range run.sets[n].members {
+		k, ok, err := bonds.Key(ctx, m.Signer)
+		if err != nil {
+			return nil, fmt.Errorf("loops: %w", err)
+		}
+		// getKey also shows a key of an earlier bond life of the wallet, which unboundKeys counts as unbound
+		if ok && k.NodeWallet == m.NodeWallet &&
+			!(run.copyKey[m.NodeWallet] == m.Signer && slices.Contains(run.unbound, m.NodeWallet)) {
+			continue
+		}
+		if !e.replaced(run, n, m) {
+			return &m, nil
+		}
+	}
+	return nil, nil
+}
+
+func (e *Env) replaced(run *setsRun, n uint64, m cert.Member) bool {
+	for later := n + 1; later <= run.last; later++ {
+		if s := run.sets[later]; s != nil && e.isDeep(s) && slices.ContainsFunc(s.members, func(x cert.Member) bool {
+			return x.NodeWallet == m.NodeWallet && x.Signer != m.Signer
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// signSet signs set n for the copies behind it and records the signature for the vault. stop means the pipeline takes
+// no more.
+func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, signed bool) (stop bool, err error) {
+	var targets []cert.Target
+	first := cert.Target(0)
+	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+		c, ok := e.View.Copies[t]
+		if t == cert.TargetRegistry || !ok || len(c.Members) == 0 {
+			continue
+		}
+		if first == 0 {
+			first = t
+		}
+		if c.Nonce < n {
+			targets = append(targets, t)
+		}
+	}
+	published := false
+	if signed {
+		if _, published, err = e.Pub.GetCert(cert.SignerSet, f.Key()); err != nil {
+			published = false // written again
+		}
+	}
+	if len(targets) > 0 || !published {
+		// the vault alone waits: one copy that has it settles the certificate at one read
+		if len(targets) == 0 && first != 0 {
+			targets = []cert.Target{first}
+		}
+		err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: targets})
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			e.alarm(AlarmCertConflict, "set", n, "error", err)
+			return false, nil
+		case errors.Is(err, pipeline.ErrQueueFull):
+			return true, nil
+		case err != nil:
+			return false, fmt.Errorf("loops: set %d: %w", n, err)
+		}
+	}
+	rec, ok, err := e.signed(cert.SignerSet, f.Key())
+	if err != nil || !ok {
+		return false, err // not ok: withheld by a fault
+	}
+	// rec.Hash is hashStruct of the vault's message; the signature is over its digest in the vault's domain
+	err = e.Store.RecordVaultSig(vaultSignerSet, n, rec.Hash, rec.Sig)
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		e.alarm(AlarmCertConflict, "vaultSet", n, "error", err)
+	case err != nil:
+		return false, fmt.Errorf("loops: set %d: %w", n, err)
+	}
+	return false, nil
+}
+
+// BindRelayStep relays to Bonds each Bind Registry keeps whose key Bonds does not have (H1, N5), so that every member
+// of a set can be checked and slashed there. bindUpdate by a third party only records the key: it needs both
+// signatures, and Bonds verifies them against the bond's wallet. Both are checked here first, since a refused call is
+// paid too.
+func BindRelayStep(ctx context.Context, e *Env) error {
+	reg, bonds := e.Ten.Registry, e.Ten.Bonds
+	if reg == nil || bonds == nil {
+		return nil
+	}
+	relayers, err := reg.Relayers(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	var errs []error
+	for _, r := range relayers {
+		for k := min(r.Keys, maxRecordKeys) - 1; k >= 0; k-- {
+			if err := e.relayBind(ctx, r, k); err != nil {
+				errs = append(errs, err)
+			}
+			if ctx.Err() != nil {
+				return errors.Join(append(errs, ctx.Err())...)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// bindTry is what the store keeps of the last bindUpdate of a key.
+type bindTry struct {
+	Tries     int   `json:"tries"`
+	RetryAtMs int64 `json:"retryAtMs"`
+}
+
+// bindBackOff is the wait after the n-th bindUpdate that did not bind the key.
+func bindBackOff(n int) time.Duration {
+	switch {
+	case n <= 1:
+		return 10 * time.Minute
+	case n == 2:
+		return time.Hour
+	}
+	return 24 * time.Hour
+}
+
+// relayBind relays key k of relayer r, when Bonds can take it and does not have it.
+func (e *Env) relayBind(ctx context.Context, r contracts.Relayer, k int) error {
+	b, ok, err := e.Ten.Registry.Bind(ctx, r.ID, k)
+	if err != nil || !ok {
+		return err
+	}
+	if _, bound, err := e.Ten.Bonds.Key(ctx, b.EvmSigner); err != nil || bound {
+		return err // a key is bound once: to another wallet it can never be rebound (M1)
+	}
+	bond, ok, err := e.Ten.Bonds.Bond(ctx, r.NodeWallet)
+	if err != nil || !ok || !b.HasSignerSig {
+		return err // bindUpdate needs a bond, and both signatures from a third party
+	}
+	chain := new(big.Int).SetUint64(e.Cfg.Polygon.ChainID)
+	digest := eip712.Digest(eip712.BindDomain(chain), eip712.Bind{NodeWallet: r.NodeWallet, EvmWallet: bond.EvmWallet,
+		EvmSigner: b.EvmSigner, CsReturn: b.CsReturn, ChainID: chain, CreditsContract: e.bridge(), Nonce: b.Nonce})
+	wallet, err1 := eip712.Recover(digest, b.WalletSig)
+	signer, err2 := eip712.Recover(digest, b.SignerSig)
+	if b.NodeWallet != r.NodeWallet || err1 != nil || err2 != nil || wallet != bond.EvmWallet || signer != b.EvmSigner {
+		// a record of another wallet than the bond's is the operator's own affair; signatures that do not fit
+		// Registry's own record mean a node that lies
+		if b.EvmWallet == bond.EvmWallet {
+			e.alarm(AlarmBindBad, "relayerId", r.ID, "key", k)
+		}
+		return nil
+	}
+	name := "bind/" + hexutil.Encode(b.EvmSigner[:])
+	var try bindTry
+	old, found, err := e.Store.Report(name)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if found {
+		if err := json.Unmarshal(old, &try); err != nil {
+			return fmt.Errorf("loops: %s: %w", name, errors.Join(store.ErrCorrupt, err))
+		}
+	}
+	now := e.Clock.Now().UnixMilli()
+	if now < try.RetryAtMs {
+		return nil
+	}
+	if _, err := e.Store.Intent(name, digest, now); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	// stored before the call, so that a crash or an unknown outcome does not pay again at once
+	data, err := json.Marshal(bindTry{try.Tries + 1, now + bindBackOff(try.Tries+1).Milliseconds()})
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if err := e.Store.PutReport(name, data); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	err = e.Ten.Bonds.BindUpdate(ctx, contracts.BindArgs{NodeWallet: r.NodeWallet, EvmSigner: b.EvmSigner,
+		CsReturn: b.CsReturn, Nonce: b.Nonce, WalletSig: b.WalletSig, SignerSig: b.SignerSig[:]})
+	state := store.IntentSent
+	switch {
+	case err == nil:
+		state = store.IntentDone
+	case errors.Is(err, contracts.ErrRefused):
+		e.log().Warn("bindUpdate refused", "relayerId", r.ID, "key", k, "error", err)
+		err = nil
+	case !outcomeUnknown(err):
+		// nothing was sent
+		if data, err2 := json.Marshal(try); err2 == nil {
+			err = errors.Join(err, e.Store.PutReport(name, data))
+		}
+		return fmt.Errorf("loops: bindUpdate: %w", err)
+	}
+	if serr := e.Store.SetIntentState(name, state); serr != nil {
+		return fmt.Errorf("loops: %w", serr)
+	}
+	if err != nil {
+		return fmt.Errorf("loops: bindUpdate: %w", err)
+	}
+	return nil
+}

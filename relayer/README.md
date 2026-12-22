@@ -551,3 +551,26 @@ and Rewards with the behaviour of `feat/registry-displacement`).
 
 Not modelled: the budget of 50 lazy updates per call (only `closeAccounting` has it), a refund's gas (a fixed cost),
 csUSDC transfers and allowances, and plain getters other than `getState` through `Read`.
+
+## Signer sets and Bind relays
+
+Two loop steps (`internal/loops/sets.go`), run each cycle after `Refresh`.
+
+`BindRelayStep` sends Bonds a `bindUpdate` for every `Bind` Registry keeps whose key Bonds does not have. It checks
+both signatures against the bond's Polygon wallet first, and waits 10 minutes, 1 hour, then 24 hours after a call that
+did not bind. Every relayer runs it, so more than one may pay for the same call (about 0.02 CS).
+
+`SetsStep` signs each signer set Registry recorded that a copy or the vault has not applied, once it is
+`credits.confirmations` blocks deep, counted from when this relayer first read it. Every member's key must be bound in
+Bonds to that member, or replaced in a later recorded set. The pipeline relays it to the copies behind at a majority of
+their set; the signature is also kept for the vault. A failing watchdog or a pause does not stop it.
+
+| Alarm | Meaning |
+|---|---|
+| `set-unbound-key` | a member's key is not bound in Bonds to it and no later set replaced it: that set is not signed |
+| `set-lost` | Registry keeps only the hash of a needed set (older than the last 64), or nothing, and the own archive has no final record of it: this relayer does not sign it |
+| `set-differs` | the node gives members that are not those of the recorded set |
+| `bind-invalid` | a `Bind` of Registry whose signatures do not fit it: check the node |
+
+A set that too few relayers signed or archived before Registry dropped its members cannot be carried any further, and
+the copies behind it stay at the nonce before.

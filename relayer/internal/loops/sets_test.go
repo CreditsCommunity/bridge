@@ -1,0 +1,508 @@
+package loops_test
+
+import (
+	"context"
+	"encoding/json"
+	"math/big"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+)
+
+var copyTargets = []cert.Target{cert.TargetToken, cert.TargetMint, cert.TargetCustody, cert.TargetBonds,
+	cert.TargetExchange, cert.TargetAttest, cert.TargetTally, cert.TargetRewards, cert.TargetGov}
+
+func newKey(t *testing.T) *keys.ECKey {
+	t.Helper()
+	k, err := keys.GenerateECKey(filepath.Join(t.TempDir(), "key"))
+	must(t, err)
+	return k
+}
+
+// bindSigs are the wallet's and the new key's signatures of relayer i's Bind of key with nonce.
+func (c *cluster) bindSigs(t *testing.T, i int, key *keys.ECKey, nonce uint64) (walletSig, signerSig [65]byte) {
+	t.Helper()
+	id := c.W.Identities[i]
+	chain := new(big.Int).SetUint64(c.W.ChainID())
+	d := eip712.Digest(eip712.BindDomain(chain), eip712.Bind{NodeWallet: id.NodeWallet, EvmWallet: id.Wallet.Address(),
+		EvmSigner: key.Address(), CsReturn: id.CsReturn, ChainID: chain, CreditsContract: c.W.Bridge(), Nonce: nonce})
+	walletSig, err := id.Wallet.SignDigest(d)
+	must(t, err)
+	signerSig, err = key.SignDigest(d)
+	must(t, err)
+	return walletSig, signerSig
+}
+
+// rotate changes relayer i's key in Registry only, which records the next set.
+func (c *cluster) rotate(t *testing.T, i int, key *keys.ECKey) {
+	t.Helper()
+	r, err := c.W.Registry(i).Relayer(ctx, uint64(i))
+	must(t, err)
+	walletSig, signerSig := c.bindSigs(t, i, key, r.BindNonce)
+	if err := c.W.Registry(i).RotateSigner(ctx, key.Address(), walletSig, signerSig); err != nil {
+		t.Fatalf("rotate: %v (%s)", err, c.W.LastRefusal())
+	}
+}
+
+// bindInBondsOnly is relayer i's own bindUpdate of key, which Registry never sees.
+func (c *cluster) bindInBondsOnly(t *testing.T, i int, key *keys.ECKey) {
+	t.Helper()
+	id := c.W.Identities[i]
+	walletSig, signerSig := c.bindSigs(t, i, key, 5)
+	must(t, c.W.Bonds(i).BindUpdate(ctx, contracts.BindArgs{NodeWallet: id.NodeWallet, EvmSigner: key.Address(),
+		CsReturn: id.CsReturn, Nonce: 5, WalletSig: walletSig, SignerSig: signerSig[:]}))
+}
+
+func (e *env) sets(t *testing.T) {
+	t.Helper()
+	e.refresh(t)
+	must(t, loops.SetsStep(ctx, e.L))
+}
+
+// deepSets sees the recorded sets and, ten blocks later, signs what may be signed.
+func (c *cluster) deepSets(t *testing.T, envs ...*env) {
+	t.Helper()
+	for _, e := range envs {
+		e.sets(t)
+	}
+	c.W.AdvanceCreditsBlocks(10)
+	for _, e := range envs {
+		e.sets(t)
+	}
+}
+
+func (e *env) setSigned(t *testing.T, nonce uint64) bool {
+	t.Helper()
+	_, ok := e.signed(t, cert.SignerSet, nonce)
+	return ok
+}
+
+func (c *cluster) setFact(t *testing.T, nonce int64) cert.Fact {
+	t.Helper()
+	r, ok, err := c.W.Registry(0).SignerSetRecord(ctx, nonce)
+	must(t, err)
+	if !ok {
+		t.Fatal("no set")
+	}
+	f, err := cert.NewSignerSet(r.Nonce, r.Members, true)
+	must(t, err)
+	return f
+}
+
+// relaySet puts set nonce in the copies of targets, outside the loops.
+func (c *cluster) relaySet(t *testing.T, nonce int64, targets []cert.Target, ids ...int) {
+	t.Helper()
+	s := c.W.Sign(c.setFact(t, nonce), ids...)
+	for _, x := range targets {
+		if _, err := c.Envs[0].Ten.Target(x).Relay(ctx, s); err != nil {
+			t.Fatalf("set %d to %s: %v (%s)", nonce, x, err, c.W.LastRefusal())
+		}
+	}
+}
+
+func (c *cluster) binds(t *testing.T) (n int) {
+	t.Helper()
+	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetBonds), 0, 100)
+	must(t, err)
+	for _, r := range rows {
+		if r.Method == "bindUpdate" {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *cluster) boundTo(t *testing.T, key common.Address, i int) bool {
+	t.Helper()
+	k, ok, err := c.W.Bonds(0).Key(ctx, key)
+	must(t, err)
+	return ok && k.NodeWallet == c.W.Identities[i].NodeWallet
+}
+
+func TestBindRelayedFromRegistryToBonds(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	key := newKey(t)
+	c.rotate(t, 1, key)
+	if c.boundTo(t, key.Address(), 1) {
+		t.Fatal("bound by Registry alone")
+	}
+	for _, e := range c.Envs {
+		e.refresh(t)
+		must(t, loops.BindRelayStep(ctx, e.L))
+	}
+	if !c.boundTo(t, key.Address(), 1) || c.binds(t) != 1 {
+		t.Fatal(c.binds(t))
+	}
+}
+
+// Another nonce than the one signed, or a signature of another: nothing is paid.
+type lyingBinds struct {
+	contracts.Registry
+	lie func(*contracts.BindRec)
+}
+
+func (l lyingBinds) Bind(ctx context.Context, id uint64, k int) (contracts.BindRec, bool, error) {
+	v, ok, err := l.Registry.Bind(ctx, id, k)
+	l.lie(&v)
+	return v, ok, err
+}
+
+func TestBadBindNotRelayed(t *testing.T) {
+	t.Parallel()
+	for name, lie := range map[string]func(*contracts.BindRec){
+		"nonce":       func(v *contracts.BindRec) { v.Nonce++ },
+		"walletSig":   func(v *contracts.BindRec) { v.WalletSig[3]++ },
+		"signerSig":   func(v *contracts.BindRec) { v.SignerSig[3]++ },
+		"noSignerSig": func(v *contracts.BindRec) { v.HasSignerSig = false },
+		"nodeWallet":  func(v *contracts.BindRec) { v.NodeWallet = user(3) },
+	} {
+		c := newCluster(t, 3)
+		c.rotate(t, 1, newKey(t))
+		e := c.Envs[0]
+		e.refresh(t)
+		e.L.Ten.Registry = lyingBinds{e.L.Ten.Registry, lie}
+		must(t, loops.BindRelayStep(ctx, e.L))
+		if c.binds(t) != 0 {
+			t.Fatal(name, "relayed")
+		}
+	}
+}
+
+type refusingBonds struct {
+	contracts.Bonds
+	calls *int
+}
+
+func (r refusingBonds) BindUpdate(context.Context, contracts.BindArgs) error {
+	*r.calls++
+	return &contracts.CallError{NodeCode: 1, NodeMessage: "call to contract failed"}
+}
+
+func TestRefusedBindBacksOff(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.rotate(t, 1, newKey(t))
+	e := c.Envs[0]
+	calls := 0
+	step := func() {
+		e.refresh(t)
+		e.L.Ten.Bonds = refusingBonds{c.W.Bonds(0), &calls}
+		must(t, loops.BindRelayStep(ctx, e.L))
+	}
+	step()
+	step()
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+	c.jump(t, 11*time.Minute)
+	step()
+	c.jump(t, 11*time.Minute)
+	step()
+	if calls != 2 {
+		t.Fatal(calls)
+	}
+}
+
+func TestTwoRotationsBothBindsAnyOrder(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	a, b := newKey(t), newKey(t)
+	c.rotate(t, 1, a)
+	c.rotate(t, 1, b)
+	c.deepSets(t, c.Envs[0])
+	if !c.boundTo(t, a.Address(), 1) || !c.boundTo(t, b.Address(), 1) || c.binds(t) != 2 {
+		t.Fatal(c.binds(t))
+	}
+	if !c.Envs[0].setSigned(t, 1) || !c.Envs[0].setSigned(t, 2) {
+		t.Fatal(c.Envs[0].L.Alarms)
+	}
+}
+
+func TestSetNotSignedWhileKeyUnbound(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	key := newKey(t)
+	c.bindInBondsOnly(t, 3, key) // the key is now relayer 3's in Bonds
+	c.rotate(t, 1, key)
+	e := c.Envs[0]
+	c.deepSets(t, e)
+	if e.setSigned(t, 1) || !e.alarm("set-unbound-key") {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+func TestSetSignedWhenKeyReplacedInLaterSet(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	key := newKey(t)
+	c.bindInBondsOnly(t, 3, key)
+	c.rotate(t, 1, key)
+	c.rotate(t, 1, newKey(t))
+	e := c.Envs[0]
+	c.deepSets(t, e)
+	if !e.setSigned(t, 1) || !e.setSigned(t, 2) || e.alarm("set-unbound-key") {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+type unboundBonds struct {
+	contracts.Bonds
+	wallet [32]byte
+}
+
+func (u unboundBonds) Health(context.Context) (contracts.BondsHealth, error) {
+	return contracts.BondsHealth{UnboundKeys: [][32]byte{u.wallet}}, nil
+}
+
+// A key of an earlier bond life is still shown by getKey; unboundKeys says it is not bound.
+func TestSetNotSignedWithKeyBondsListsUnbound(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.rotate(t, 1, newKey(t))
+	e := c.Envs[0]
+	for range 2 {
+		e.refresh(t)
+		e.L.Ten.Bonds = unboundBonds{c.W.Bonds(0), c.W.Identities[0].NodeWallet}
+		must(t, loops.SetsStep(ctx, e.L))
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	if e.setSigned(t, 1) || !e.alarm("set-unbound-key") {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+func TestSetSignedAfterDepthOncePerNonce(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.rotate(t, 1, newKey(t))
+	c.rotate(t, 2, newKey(t))
+	e := c.Envs[0]
+	e.sets(t)
+	c.W.AdvanceCreditsBlocks(9)
+	e.sets(t)
+	if e.setSigned(t, 1) || e.setSigned(t, 2) {
+		t.Fatal("signed before depth")
+	}
+	c.W.AdvanceCreditsBlocks(1)
+	e.sets(t)
+	file, ok, err := e.Pub.GetCert(cert.SignerSet, "2")
+	must(t, err)
+	if !ok || !e.setSigned(t, 1) {
+		t.Fatal(e.L.Alarms)
+	}
+	rec, ok, err := e.Store.Cert(cert.SignerSet, "2")
+	must(t, err)
+	hash, sig, found, err := e.Store.VaultSig("signerset", 2)
+	must(t, err)
+	if !ok || !found || hash != rec.Hash || sig != rec.Sig || rec.Hash != c.setFact(t, 2).StructHash(c.W.Bridge()) {
+		t.Fatal(found, ok)
+	}
+	// the signature is over the vault's digest, what updateSigners takes
+	a, err := eip712.Recover(cert.Digest(c.W.ChainID(), c.setFact(t, 2), c.W.Bridge(), c.W.VaultAddress()), sig)
+	must(t, err)
+	if a != c.W.Identities[0].Signer.Address() {
+		t.Fatal("not the vault digest")
+	}
+	e.sets(t)
+	if again, _, _ := e.Pub.GetCert(cert.SignerSet, "2"); again != file {
+		t.Fatal("signed again")
+	}
+}
+
+func TestSetRelayedToEveryLaggingCopyInOrder(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.rotate(t, 1, newKey(t))
+	first, _, err := c.W.Registry(0).SignerSetRecord(ctx, 1)
+	must(t, err)
+	for _, x := range copyTargets {
+		if x != cert.TargetExchange {
+			c.relaySet(t, 1, []cert.Target{x}, 0, 2, 3)
+		}
+	}
+	c.W.Advance(time.Hour)
+	c.rotate(t, 2, newKey(t))
+	second, _, err := c.W.Registry(0).SignerSetRecord(ctx, 2)
+	must(t, err)
+	c.W.PrimeStore(c.Envs[0].Store, watched)
+	c.jump(t, 0)
+
+	e := c.Envs[0]
+	e.refresh(t)
+	lags := loops.CopyLags(e.L)
+	if len(lags) != 9 || lags[cert.TargetExchange] != (loops.Lag{Behind: 2, SinceMs: second.RecordedAtMs}) {
+		t.Fatalf("before any step the latest set bounds the age: %+v", lags)
+	}
+	e.sets(t)
+	lags = loops.CopyLags(e.L)
+	if lags[cert.TargetExchange] != (loops.Lag{Behind: 2, SinceMs: first.RecordedAtMs}) ||
+		lags[cert.TargetToken] != (loops.Lag{Behind: 1, SinceMs: second.RecordedAtMs}) {
+		t.Fatalf("%+v", lags)
+	}
+
+	c.deepSets(t, c.Envs...)
+	for range 3 {
+		c.pipe(t)
+	}
+	for _, x := range copyTargets {
+		if c.W.CopyNonce(x) != 2 {
+			t.Fatal(x, c.W.CopyNonce(x))
+		}
+	}
+	count := map[string]int{}
+	var exchange []string
+	for _, r := range c.W.Relays(cert.SignerSet) {
+		if r.Outcome != "applied" {
+			t.Fatalf("%+v", r)
+		}
+		count[r.Key]++
+		if r.Target == cert.TargetExchange {
+			exchange = append(exchange, r.Key)
+		}
+	}
+	if count["1"] != 9 || count["2"] != 9 || len(exchange) != 2 || exchange[0] != "1" || exchange[1] != "2" {
+		t.Fatal(count, exchange)
+	}
+	e.refresh(t)
+	if len(loops.CopyLags(e.L)) != 0 {
+		t.Fatal(loops.CopyLags(e.L))
+	}
+}
+
+func TestSetNotRelayedAtT(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 14)
+	c.rotate(t, 13, newKey(t))
+	c.deepSets(t, c.Envs[:7]...)
+	c.pipe(t)
+	c.pipe(t)
+	if len(c.W.Relays(cert.SignerSet)) != 0 {
+		t.Fatalf("%+v", c.W.Relays(cert.SignerSet))
+	}
+	c.jump(t, 0) // the watch of relayer 7 has not run while time passed
+	c.deepSets(t, c.Envs[7])
+	c.pipe(t)
+	if len(c.W.Relays(cert.SignerSet)) != 9 {
+		t.Fatalf("%+v", c.W.Relays(cert.SignerSet))
+	}
+}
+
+// §7.5: a pause and a failing watchdog do not stop a signer set.
+func TestSetSignedDuringPauseAndWatchdogFailure(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.rotate(t, 1, newKey(t))
+	must(t, c.W.Token(0).PauseCall(ctx, "test"))
+	for range 2 {
+		for _, e := range c.Envs {
+			e.refresh(t)
+			e.L.WatchdogOK = false
+			must(t, loops.SetsStep(ctx, e.L))
+		}
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	c.pipe(t)
+	c.pipe(t)
+	for _, x := range copyTargets {
+		if c.W.CopyNonce(x) != 1 {
+			t.Fatal(x, c.W.CopyNonce(x), c.W.LastRefusal())
+		}
+	}
+}
+
+// The copies are served and the vault is not: the vault signature is still made (Task 30 submits it).
+func TestSetSignedForTheVaultAlone(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.rotate(t, 1, newKey(t))
+	c.relaySet(t, 1, copyTargets, 0, 2)
+	e := c.Envs[0]
+	c.deepSets(t, e)
+	_, _, found, err := e.Store.VaultSig("signerset", 1)
+	must(t, err)
+	if !found || !e.setSigned(t, 1) {
+		t.Fatal(e.L.Alarms)
+	}
+	c.pipe(t)
+	if len(c.W.Relays(cert.SignerSet)) != 9 {
+		t.Fatalf("relayed again: %+v", c.W.Relays(cert.SignerSet))
+	}
+}
+
+// Registry keeps the last 64 sets in full and then their hashes: an older one comes from the own archive.
+type oldSet struct {
+	contracts.Registry
+	nonce uint64
+}
+
+func (o oldSet) SignerSetRecord(ctx context.Context, n int64) (contracts.SetRecord, bool, error) {
+	v, ok, err := o.Registry.SignerSetRecord(ctx, n)
+	if uint64(n) == o.nonce {
+		v = contracts.SetRecord{Nonce: v.Nonce, Hash: v.Hash}
+	}
+	return v, ok, err
+}
+
+func TestOldSetComesFromTheArchive(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"archived", "not archived", "archived other"} {
+		c := newCluster(t, 3)
+		c.rotate(t, 1, newKey(t))
+		e := c.Envs[0]
+		rec, _, err := c.W.Registry(0).SignerSetRecord(ctx, 1)
+		must(t, err)
+		if kind == "archived other" {
+			rec.Members = rec.Members[1:]
+		}
+		if kind != "not archived" {
+			data, err := json.Marshal(rec)
+			must(t, err)
+			must(t, e.Store.PutRecord("sets", 1, data, 1, true))
+		}
+		for range 2 {
+			e.refresh(t)
+			e.L.Ten.Registry = oldSet{c.W.Registry(0), 1}
+			must(t, loops.SetsStep(ctx, e.L))
+			c.W.AdvanceCreditsBlocks(10)
+		}
+		if e.setSigned(t, 1) != (kind == "archived") || e.alarm("set-lost") == (kind == "archived") {
+			t.Fatal(kind, e.L.Alarms)
+		}
+	}
+}
+
+// A node that gives members which are not those of the recorded hash is not believed.
+type otherMembers struct{ contracts.Registry }
+
+func (o otherMembers) SignerSetRecord(ctx context.Context, n int64) (contracts.SetRecord, bool, error) {
+	v, ok, err := o.Registry.SignerSetRecord(ctx, n)
+	if len(v.Members) > 2 {
+		v.Members = v.Members[1:]
+	}
+	return v, ok, err
+}
+
+func TestSetNotOfItsHashNotSigned(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.rotate(t, 1, newKey(t))
+	e := c.Envs[0]
+	for range 2 {
+		e.refresh(t)
+		e.L.Ten.Registry = otherMembers{c.W.Registry(0)}
+		must(t, loops.SetsStep(ctx, e.L))
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	if e.setSigned(t, 1) || !e.alarm("set-differs") {
+		t.Fatal(e.L.Alarms)
+	}
+}

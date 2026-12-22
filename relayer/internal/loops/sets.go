@@ -282,7 +282,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 			}
 			f, seq = s.fact, s.seq
 		}
-		if err := e.signSet(ctx, n, f, seq, signed); err != nil {
+		if err := e.signSet(ctx, n, f, seq, signed, e.setMembers(run, n-1)); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
 	}
@@ -475,9 +475,23 @@ func (e *Env) notReady(run *setsRun, n uint64) string {
 	return ""
 }
 
+// setMembers are the members of set n: as read, or as a copy at that nonce holds them.
+func (e *Env) setMembers(run *setsRun, n uint64) []cert.Member {
+	if s := run.sets[n]; s != nil {
+		return s.members
+	}
+	for t, c := range e.View.Copies {
+		if t != cert.TargetRegistry && c.Nonce == n && len(c.Members) > 0 {
+			return c.Members
+		}
+	}
+	return nil
+}
+
 // signSet signs set n for the copies behind it and records the signature for the vault. The pipeline's queue bound
 // does not apply to signer sets.
-func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, signed bool) (err error) {
+func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, signed bool,
+	before []cert.Member) (err error) {
 	var targets []cert.Target
 	first := cert.Target(0)
 	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
@@ -503,7 +517,7 @@ func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, sig
 		if len(targets) == 0 && first != 0 {
 			targets = []cert.Target{first}
 		}
-		err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: targets})
+		err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: targets, Extra: before})
 		switch {
 		case errors.Is(err, store.ErrConflict):
 			e.alarm(AlarmCertConflict, "set", n, "error", err)

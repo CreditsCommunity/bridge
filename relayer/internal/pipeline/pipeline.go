@@ -39,6 +39,8 @@ const (
 	// maxQueue bounds the certificates being worked on. When it is full, Sign refuses a new one before it records
 	// or signs anything, so the caller (which keeps its own cursor) tries again later: nothing is dropped.
 	maxQueue = 4096
+	// maxExtra is the most extra members of an item: a signer set has no more.
+	maxExtra = 64
 	// peerBudget bounds the time one peer may take in a Collect; the peers are read at the same time.
 	peerBudget = 5 * time.Second
 )
@@ -66,6 +68,11 @@ type Item struct {
 	Strict bool
 	// NotBefore is the block time before which it is not submitted, ms.
 	NotBefore int64
+	// Extra are members whose signatures are wanted besides those of the targets' copies (a SignerSet for nonce j:
+	// the members of set j-1). Every member of both is then asked until it has signed or the certificate is done.
+	// Theirs count only for Signatures: a target gets those of its own copy. They are not stored: the caller gives
+	// them again with Sign.
+	Extra []cert.Member
 }
 
 // Store is what the pipeline keeps in the relayer's store; *store.Store is one.
@@ -233,6 +240,9 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 	if len(it.Targets) == 0 {
 		return fmt.Errorf("pipeline: %s has no target", f.Type.Name())
 	}
+	if len(it.Extra) > maxExtra {
+		return fmt.Errorf("pipeline: %d extra members", len(it.Extra))
+	}
 	k := id{f.Type, f.Key()}
 	hash := f.StructHash(p.d.Bridge)
 	var targets uint16
@@ -289,6 +299,9 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 		return err
 	}
 	p.note(f)
+	if queued && it.Extra != nil {
+		p.q[k].Extra = it.Extra
+	}
 	if queued || settled {
 		return nil
 	}

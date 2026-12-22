@@ -883,3 +883,51 @@ func TestEachLaterSetIsCountedOnTheSetBeforeIt(t *testing.T) {
 		t.Fatal(e.L.Alarms, e.Pipe.Pending())
 	}
 }
+
+// The case that stalled: relayers 0, 1 and 2 hold a majority of the copy's set for set 2, one of them of a member set
+// 1 does not count; relayer 3 signs later and is still asked.
+func TestLateSignerStillEndsTheWait(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.memberWithBadKeyLeaves(t)
+	three := c.Envs[:3]
+	c.deepSets(t, three...)
+	c.collectAndSet(t, three...)
+	c.jump(t, 0)
+	c.deepSets(t, c.Envs[3])
+	for range 2 {
+		c.collectAndSet(t, c.Envs...)
+	}
+	for i, e := range c.Envs {
+		if !e.setSigned(t, 1) {
+			t.Fatal(i, e.L.Alarms, e.Pipe.Pending())
+		}
+	}
+	for range 3 {
+		c.pipe(t)
+	}
+	for _, x := range copyTargets {
+		if c.W.CopyNonce(x) != 2 {
+			t.Fatal(x, c.W.CopyNonce(x), c.W.LastRefusal())
+		}
+	}
+}
+
+// Set 2 is counted on set 1, whose new key of relayer 1 is in no copy yet: it is asked.
+func TestMemberOfTheSetBeforeInNoCopyIsAsked(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	key := newKey(t)
+	c.rotate(t, 1, key)
+	c.rotate(t, 2, newKey(t))
+	one := c.Envs[1]
+	c.W.Identities[1].Signer = key
+	one.urls[key.Address()] = "1"
+	one.start(t)
+	c.deepSets(t, c.Envs[0], one)
+	must(t, c.Envs[0].Pipe.Collect(ctx))
+	member := []cert.Member{{Signer: key.Address(), NodeWallet: c.W.Identities[1].NodeWallet}}
+	if got := c.Envs[0].Pipe.Signatures(cert.SignerSet, "2", member); got != 1 {
+		t.Fatal(got)
+	}
+}

@@ -164,6 +164,21 @@ func (c *copies) wallets(ctx context.Context, e *entry, targets []cert.Target) m
 	return out
 }
 
+// open are the targets of k not yet settled.
+func (p *Pipeline) open(k id, targets []cert.Target) ([]cert.Target, error) {
+	var out []cert.Target
+	for _, t := range targets {
+		rec, _, err := p.d.Store.RelayState(k.t, k.key, t)
+		if err != nil {
+			return nil, fmt.Errorf("pipeline: %w", err)
+		}
+		if rec.State != store.RelayDone && rec.State != store.RelayFinal {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
 // memberSig is a signature of a member of a copy; bit is the member's place in signer order.
 type memberSig struct {
 	sig [65]byte
@@ -242,18 +257,38 @@ func (p *Pipeline) Collect(ctx context.Context) error {
 	for _, k := range p.ids {
 		e := p.q[k]
 		m := map[common.Address]bool{}
-		for _, t := range e.Targets {
+		targets := e.Targets
+		if len(e.Extra) > 0 {
+			// only the copies still behind are asked
+			var err error
+			if targets, err = p.open(k, targets); err != nil {
+				return err
+			}
+		}
+		for _, t := range targets {
 			if set, ok := cs.of(ctx, e, t); ok {
 				for _, x := range set.Members {
 					m[x.Signer] = true
 				}
 			}
 		}
-		members[k] = m
-		more, err := p.incomplete(ctx, cs, k, e)
-		if err != nil {
-			return err
+		var more bool
+		if len(e.Extra) > 0 {
+			// every one of them, past any majority
+			for _, x := range e.Extra {
+				m[x.Signer] = m[x.Signer] || len(targets) > 0
+			}
+			for signer, wanted := range m {
+				_, have := e.sigs[signer]
+				more = more || wanted && !have
+			}
+		} else {
+			var err error
+			if more, err = p.incomplete(ctx, cs, k, e); err != nil {
+				return err
+			}
 		}
+		members[k] = m
 		if more {
 			want = append(want, k)
 		}
@@ -395,6 +430,9 @@ func (p *Pipeline) readPosts(ctx context.Context, cs *copies, members map[id]map
 			from, seen := senders[k]
 			if !seen {
 				from = cs.wallets(ctx, e, e.Targets)
+				for _, x := range e.Extra {
+					from[x.NodeWallet] = true
+				}
 				senders[k] = from
 			}
 			if !from[s.From] {

@@ -217,12 +217,15 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 	return p.send(ctx, c, k, t, signed, rec, signers, set.Nonce)
 }
 
-// ready checks, before a paid call that would be refused, the strict channels' next id, Token's window and Token's
-// pause (Decision 36).
+// ready checks, before a paid call that would be refused, Mint's mismatch, the strict channels' next id, Token's window
+// and Token's pause (Decision 36).
 func (p *Pipeline) ready(ctx context.Context, f cert.Fact, t cert.Target) (bool, error) {
 	ten := p.d.Ten()
 	n, _ := strconv.ParseUint(f.Fields[0], 10, 64)
 	switch {
+	case f.Type == cert.Mint && ten.Mint != nil:
+		_, open, err := ten.Mint.Mismatch(ctx) // a plain getter; Mint refuses every mint meanwhile
+		return err == nil && !open, err
 	case f.Type == cert.Burn && ten.Custody != nil:
 		next, err := ten.Custody.NextWithdrawalID(ctx)
 		return err == nil && next == n, err

@@ -1077,3 +1077,19 @@ func TestGenesisCountedOnSetZero(t *testing.T) {
 		t.Fatalf("%+v %s", r.w.Relays(cert.Genesis), r.w.LastRefusal())
 	}
 }
+
+// A Mint queued when Mint goes into mismatch waits: it would be refused and paid for.
+func TestMintHeldWhileMismatch(t *testing.T) {
+	r := newRig(t, 3, 0)
+	r.burns(0) // deposit 0, minted and credited
+	id := r.w.Deposit(user(1), 10*usd, 0)
+	it := pipeline.Item{Fact: r.w.MintFact(id)}
+	r.sign(it, 0, 1)
+	r.w.ForceMintConflict(0)
+	r.nodes[0].collect()
+	before := r.relays(cert.Mint)
+	r.nodes[0].run()
+	if got := r.relays(cert.Mint); got != before {
+		t.Fatalf("sent during a mismatch: %d calls", got-before)
+	}
+}

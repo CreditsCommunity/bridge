@@ -101,6 +101,7 @@ func (e *env) start(t *testing.T) {
 	mint := w.Address(cert.TargetMint)
 	var cfg config.Config
 	cfg.Credits.Confirmations = 10
+	cfg.Polygon.ChainID = w.ChainID()
 	cfg.Contracts.Mint = base58.Encode(mint[:])
 	bridge := w.Bridge()
 	cfg.Contracts.Registry = base58.Encode(bridge[:])

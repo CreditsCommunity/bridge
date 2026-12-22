@@ -35,7 +35,10 @@ const (
 	AlarmDepositGap     = "deposit-gap"     // a deposit the vault counts is in no source's logs
 	AlarmDepositInvalid = "deposit-invalid" // a deposit no certificate takes; it is left unsigned
 	AlarmMintMismatch   = "mint-mismatch"
-	AlarmMintDiffers    = "mint-differs" // the minted data is not what this relayer signed
+	// AlarmMintDiffers stands while the list of open differing mints is not empty.
+	AlarmMintDiffers    = "mint-differs"    // Mint minted other data than the deposit's
+	AlarmMintUnreported = "mint-unreported" // Mint evicted the record before the evidence was on it
+	AlarmMintListFull   = "mint-list-full"  // no room for another differing mint
 	AlarmOrderDiffers   = "order-differs"
 	AlarmOrderMissing   = "order-missing" // Mint no longer holds the order and the archive lacks it
 	AlarmCertConflict   = pipeline.AlarmCertConflict
@@ -151,8 +154,15 @@ func (e *Env) Refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
+	open, err := e.OpenMints()
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
 	view.NowMs = health.HeadTimeMs
 	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
+	if len(open) > 0 {
+		e.alarm(AlarmMintDiffers, "critical", true, "open", len(open), "depositId", open[0].DepositID)
+	}
 	if view.MintMismatch != nil {
 		e.alarm(AlarmMintMismatch, "depositId", view.MintMismatch.DepositID)
 	}

@@ -36,8 +36,16 @@ type PostScan struct {
 	Chain    credits.Chain
 	Registry [32]byte
 
-	mu      sync.Mutex
-	scanner credits.Scanner
+	mu       sync.Mutex
+	scanner  credits.Scanner
+	complete bool
+}
+
+// Complete reports that the last Since read the history to its end: a post it did not return is not there.
+func (s *PostScan) Complete() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.complete
 }
 
 // rank orders the rows of the chain; 0 is before all of them.
@@ -66,6 +74,7 @@ func (s *PostScan) Since(ctx context.Context, cursor int64) ([]PostedSig, int64,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.complete = false
 	s.scanner.History, s.scanner.Contract = s.Chain, s.Registry
 	s.scanner.MaxPages, s.scanner.GiveUp = pagesPerCall, pendingBlocks
 	// a signature is checked by whoever takes it: the node's word on an outcome is enough
@@ -89,6 +98,7 @@ func (s *PostScan) Since(ctx context.Context, cursor int64) ([]PostedSig, int64,
 	if !got.Complete {
 		return out, cursor, nil
 	}
+	s.complete = true
 	return out, max(rank(got.Position.Last), cursor), nil
 }
 

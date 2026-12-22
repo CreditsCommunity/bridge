@@ -779,6 +779,38 @@ them again.
 A set that too few relayers signed or archived before Registry dropped its members cannot be carried any further, and
 the copies behind it stay at the nonce before.
 
+## Registry facts: statuses, flags, slashes and admission
+
+Four steps (`internal/loops/status.go`, re-derivations in `derive.go`). A fact is kept from its first reading (report
+`facts/<step>`) and signed once that reading is deep, so a source that changes in between loses no change. A reading
+at or before an uncertain block is dropped and made again.
+
+| Step | Signs or calls | Signed only if |
+|---|---|---|
+| `StatusStep` | `RelayerStatus` | it agrees with Registry's record; with no record, only Rejected, Exited, Cancelled |
+| `FlagStep` | `RelayerFlag`, `updateStatus` (once a day per relayer) | the re-derivation agrees |
+| `SlashedStep` | `Slashed` | Bonds holds the slash (cursor `nextSlashToCertify`, 256 ids a cycle) |
+| `AdmissionStep` | `ConditionsDay`, `VoteOutcome`, `activate` (once a day) | the re-derivation agrees |
+
+A re-derivation has three answers. **Agrees:** signed. **Contradicts** the source record: never signed, alarm
+`flag-not-rederived`, `vote-outcome-not-rederived` or `conditions-day-differs`. **Not at hand** (a failed read, the
+daily budget of paid reads spent, a period this relayer did not see): not signed, tried again, a warning that names the
+missing input. Where no getter can show the inputs, the source record at depth and every necessary condition that can be
+read are enough.
+
+| Fact | Checked | Not at hand |
+|---|---|---|
+| Flag 16 (Token) on | the wallet was a pauser of an observed pause that fits | no such pause seen |
+| Flag 16 off | the flag was seen on; at least 30 days after its pause began | that flag or its pause not seen |
+| Flag 8 (Mint) | more than 3 orphan marks in the 7 days before the flag; a mark lies between its mint, or the last complete pass without it, and the pass that first showed it, and is kept over set changes | the bounds leave it open, or the 7 days were not watched by complete passes at most 1 h apart |
+| Flag 2 (Attest) | `getConditions`: a failing run of 30 days | budget spent, failed read, no record |
+| Flag 4 (Tally) | nothing more: `getDigests` does not name wallets | |
+| Flag 1 (Rewards) on | done below 50 % of expected over the last two closed epochs | no genesis values, or an epoch without facts |
+| Flag 1 off | nothing more: Rewards also spares wallets below 50 % (logged) | |
+| `VoteOutcome` | `getApplication` shows the same decision; the thirds rule while the relayer votes are shown | budget spent, failed read |
+
+`getConditions` and `getApplication` cost a call: at most once a day per subject. `FlagStep` reads Mint's records on
+both sides of its watermark (512 ids) every cycle.
 ## Vault views and digests
 
 `loops.VaultViewStep` signs the `VaultView` of the running hour of Credits block time once, from the vault at the
@@ -825,3 +857,40 @@ pause at a time, only when the vault allows this relayer one (member; not paused
 cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
 the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
 for the balance.
+## Attestations
+
+`internal/attest` holds the rules; `loops.ReportsStep`, `ConditionsStep` and `VotersStep` run them (spec 5.9, 8.5).
+Every time is block time, nothing is read while the node is not safe to sign from, and only a member of the target's
+copy attests. A value that cannot be read (a source of ours or a candidate's node failing) is `u`, never `0`.
+
+- **Participation reports** (Attest `attest`, kind `participation`): the real trusted wallets of every block of a UTC
+  day, sent for each of the last 30 days nobody had accepted (`getReportDays`, a paid read, once a day) and for
+  yesterday in any case. At most 2 days are computed and 8 chunks sent per step. A chunk goes again, at most hourly,
+  until `getAttestation` shows this relayer's slot counted. The slot is read with `getConditions` of the own record, a
+  paid read, once a day.
+- **Conditions** (kind `conditions`): read in the first hour of the day, one payload a day for every `Applied`,
+  `Active` and `Inactive` relayer, the own entry `uuuu`. The reading goes in parts, so that it does not hold the cycle:
+  a step starts at most 8 candidates and none after 5 s, `Active` ones first, then by id; the progress is stored, and
+  what is not read when the hour ends is `u`. **D** from the node's delegations and Attest's parameters
+  (`coeff` = 4, not ended, not the node wallet's own). **T** from `getTrust` (paid, once a day each). **F** asks the
+  record's `nodeApi` for 5 old blocks (5 s in all, the candidates of a part at once); only a different or missing
+  block is `0`. The applicant chose that address, so only an address of the public internet that is not this
+  machine's is dialled, checked on the resolved address of every connection, and an answer holds at most 64 KiB; a
+  refused address is `u`. `allow_http_peers` (tests and private networks) opens all addresses, as for peers, with a
+  warning in the log. **B** from Bonds: a bond of `bondAmount`, locked, with Registry's current key bound to it.
+  Attest refuses a whole payload for one id its mirror does not hold as a subject, so just before each send the ids
+  are checked: `getCertDone` of the record's latest `RelayerStatus` (`applied`: held), else the paid `getConditions`.
+  Where neither tells (a failed read, the paid budget spent, 5 s of paid reads in a step), an `Applied` relayer is left
+  out, and an `Active` or `Inactive` one stays until a call of the day was refused. The log names those left out; an
+  empty payload is not sent. The call is repeated hourly until Attest answers, up to the next day; what it recorded
+  stays. Tally's voters chunks and the participation reports are not refused for an unknown wallet.
+- **Voters** (Tally `submitVoters`): the eligibility of every registered voter by the delegation rule, read in the
+  first hour of the day, in chunks of 64. Tally shows no pending tallies: a chunk goes again hourly until it is
+  answered, and one answered `pending` until `getVoter` shows what was sent.
+
+| Alarm | Meaning |
+|---|---|
+| `delegation-expiring` | a delegation the node wallet counts on ends within 30 days: ask the donor to renew |
+
+A `post` of a signature whose outcome is unknown or refused is made again when Registry's history, read to its end 10
+minutes later, does not show it: three times in all.

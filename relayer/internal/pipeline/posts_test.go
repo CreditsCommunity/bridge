@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 )
@@ -128,5 +129,103 @@ func TestNoPublicURLPosts(t *testing.T) {
 	must(t, n.p.PostStep(ctx))
 	if r.postsBy(0) != 1 {
 		t.Fatalf("%d posts", r.postsBy(0))
+	}
+}
+
+// postRegistry loses the answer of the first `lose` posts; with land the post reaches the chain all the same.
+type postRegistry struct {
+	contracts.Registry
+	lose  int
+	land  bool
+	calls *int
+}
+
+func (p postRegistry) Post(ctx context.Context, t cert.Type, key string, sig [65]byte) error {
+	*p.calls++
+	if *p.calls > p.lose {
+		return p.Registry.Post(ctx, t, key, sig)
+	}
+	if p.land {
+		if err := p.Registry.Post(ctx, t, key, sig); err != nil {
+			return err
+		}
+	}
+	return credits.ErrOutcomeUnknown
+}
+
+// postRig is a relayer that cannot reach a member, with a certificate to post and a Registry that loses posts.
+func postRig(t *testing.T, lose int, land bool) (*rig, *int, func(time.Duration)) {
+	t.Helper()
+	r := newRig(t, 5, 0)
+	f := r.burns(1)[0]
+	n := r.nodes[0]
+	calls := new(int)
+	n.hook = func(ten contracts.Ten) contracts.Ten {
+		ten.Registry = postRegistry{ten.Registry, lose, land, calls}
+		return ten
+	}
+	n.build()
+	r.cut[[2]int{0, 1}] = true
+	r.sign(burnItem(f), 0)
+	// step is a cycle after d
+	step := func(d time.Duration) {
+		t.Helper()
+		r.w.Advance(d)
+		n.collect()
+		_ = n.p.PostStep(ctx) // a lost post is an error of the step
+	}
+	step(0)
+	step(2 * time.Minute)
+	if *calls != 1 {
+		t.Fatalf("%d posts", *calls)
+	}
+	return r, calls, step
+}
+
+func TestLostPostIsSentAgain(t *testing.T) {
+	r, calls, step := postRig(t, 1, false)
+	step(5 * time.Minute)
+	if *calls != 1 {
+		t.Fatalf("again too soon: %d", *calls)
+	}
+	step(5 * time.Minute)
+	if *calls != 2 || r.posts() != 1 {
+		t.Fatalf("%d calls, %d posts", *calls, r.posts())
+	}
+	for range 6 {
+		step(time.Hour)
+	}
+	if *calls != 2 {
+		t.Fatalf("posted again after it landed: %d", *calls)
+	}
+}
+
+func TestLandedPostIsNotRepeated(t *testing.T) {
+	r, calls, step := postRig(t, 1, true)
+	for range 6 {
+		step(time.Hour)
+	}
+	if *calls != 1 || r.posts() != 1 {
+		t.Fatalf("%d calls, %d posts", *calls, r.posts())
+	}
+}
+
+func TestPostRepeatsAreBounded(t *testing.T) {
+	r, calls, step := postRig(t, 1000, false)
+	for range 12 {
+		step(time.Hour)
+	}
+	if *calls != 3 {
+		t.Fatalf("%d calls", *calls)
+	}
+	// the count survives a restart
+	n := r.nodes[0]
+	n.open()
+	must(t, n.p.Restore(ctx))
+	for range 6 {
+		step(time.Hour)
+	}
+	if *calls != 3 {
+		t.Fatalf("after a restart: %d calls", *calls)
 	}
 }

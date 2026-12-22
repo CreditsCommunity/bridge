@@ -222,6 +222,13 @@ func BandStep(ctx context.Context, e *Env) error {
 	}
 	f, ok := BandDayOf(in.Held, in.Sums, params, blocked, day)
 	if !ok {
+		// a peer's BandDay may have landed between the CertDone above and the Market read: ask again
+		if cd, err = e.Ten.Exchange.CertDone(ctx, cert.BandDay, key); err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+		if cd.State != "none" {
+			return nil // the next cycle passes the day, once it is deep
+		}
 		e.alarm(AlarmBandRatchet, "critical", true, "day", day, "held", in.Held.Ref, "heldDay", in.Held.Day)
 		return nil
 	}

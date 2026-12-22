@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/mr-tron/base58"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
@@ -35,10 +36,15 @@ const (
 	AlarmDepositGap     = "deposit-gap"     // a deposit the vault counts is in no source's logs
 	AlarmDepositInvalid = "deposit-invalid" // a deposit no certificate takes; it is left unsigned
 	AlarmMintMismatch   = "mint-mismatch"
-	AlarmMintDiffers    = "mint-differs" // the minted data is not what this relayer signed
-	AlarmOrderDiffers   = "order-differs"
-	AlarmOrderMissing   = "order-missing" // Mint no longer holds the order and the archive lacks it
-	AlarmCertConflict   = pipeline.AlarmCertConflict
+	// AlarmMintDiffers stands while the list of open differing mints is not empty.
+	AlarmMintDiffers    = "mint-differs"    // Mint minted other data than the deposit's
+	AlarmMintUnreported = "mint-unreported" // Mint evicted the record before the evidence was on it
+	AlarmMintListFull   = "mint-list-full"  // no room for another differing mint
+	// AlarmHistoryIncomplete: Mint's history is not scanned through, so a resolved conflict may not be known yet.
+	AlarmHistoryIncomplete = "mint-history-incomplete"
+	AlarmOrderDiffers      = "order-differs"
+	AlarmOrderMissing      = "order-missing" // Mint no longer holds the order and the archive lacks it
+	AlarmCertConflict      = pipeline.AlarmCertConflict
 )
 
 // StoreAPI is what the loops keep in the relayer's store; *store.Store is one.
@@ -55,6 +61,15 @@ type StoreAPI interface {
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
 	RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
+	RecordWithdrawal(w store.Signed) error
+	SignedWithdrawal(id uint64) (store.Signed, bool, error)
+	SetClaimed(id uint64) error
+	Unpaid() ([]uint64, error)
+}
+
+// Records is the archive of the source records; *archive.Archive is one. It gives final records only.
+type Records interface {
+	Get(ctx context.Context, src archive.Source, id uint64) (archive.Record, error)
 }
 
 var _ StoreAPI = (*store.Store)(nil)
@@ -103,6 +118,10 @@ type Env struct {
 	Version   string
 	Cfg       config.Config
 	Log       *slog.Logger
+	// Records is filled by the archive's Step, which the cycle runs before the loops that read it.
+	Records Records
+	// MemberURLs maps a member's signer to its signatureUrl.
+	MemberURLs func() map[common.Address]string
 
 	// Refreshed each cycle; all zero after a failed Refresh.
 	View      CycleView
@@ -152,8 +171,15 @@ func (e *Env) Refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
+	open, err := e.OpenMints()
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
 	view.NowMs = health.HeadTimeMs
 	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
+	if len(open) > 0 {
+		e.alarm(AlarmMintDiffers, "critical", true, "open", len(open), "depositId", open[0].DepositID)
+	}
 	if view.MintMismatch != nil {
 		e.alarm(AlarmMintMismatch, "depositId", view.MintMismatch.DepositID)
 	}

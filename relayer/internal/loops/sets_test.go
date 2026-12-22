@@ -755,14 +755,14 @@ func TestTwoBadRotationsAndAGoodOne(t *testing.T) {
 	}
 }
 
-// history answers Bonds' history with rows of its own before the real ones.
-type history struct {
+// bondsHistory answers Bonds' history with rows of its own before the real ones.
+type bondsHistory struct {
 	credits.Chain
 	bonds [32]byte
 	rows  []credits.ContractTx
 }
 
-func (h history) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+func (h bondsHistory) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
 	if a != h.bonds {
 		return h.Chain.ContractTxs(ctx, a, offset, limit)
 	}
@@ -799,7 +799,7 @@ func TestPaymentSkippedOnlyByItsStateRow(t *testing.T) {
 				Kind: credits.KindCall, Target: bonds})
 		}
 		rows = append(rows, payment)
-		c.bothRounds(t, e, func(l *loops.Env) { l.Chain = history{c.W.Chain(), bonds, rows} })
+		c.bothRounds(t, e, func(l *loops.Env) { l.Chain = bondsHistory{c.W.Chain(), bonds, rows} })
 		if e.setSigned(t, 1) != (kind == "state row") {
 			t.Fatal(kind, e.L.Alarms)
 		}

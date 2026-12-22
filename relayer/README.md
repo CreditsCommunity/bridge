@@ -288,3 +288,27 @@ needs by doubling), while other kinds queue behind whatever is pending.
 The ABI in `internal/evm/vaultabi/vault.json` is generated from `contracts/evm` with `make -C relayer abi` (forge and
 `jq`, with the libraries of [contracts/evm](../contracts/evm/README.md) installed); the CI job `vault-abi` regenerates
 it and fails on any difference.
+
+## Publishing and peers
+
+`internal/publish` writes the relayer's public files, serves them, and reads those of its peers. This is the
+relayer's only surface on the network.
+
+- **Files** live under `<publish.dir>/<chainId>/<registry base58>/`: `claims/<id>.json`, `claims/index.json` (the
+  highest 2,048 ids), `withdrawals/<id>.json`, `certs/<type>/<key>.json`, `archive/<source>/<id>.json` and
+  `archive/<source>/roots/<bucket>.json` (sources `burns`, `credits`, `debits`, `orders`, `falseclaims`, `digests`,
+  `signersets`, `withdrawals`), `digests/<period>.json`, `updates/<kind>-<nonce>.json`, `evidence/<atMs>.json`,
+  `status.json` and `relayers.json`. Writes are atomic.
+- **Server.** `GET` and `HEAD` only, CORS `*`, no listing. Only these names and, under `/claim/`, the claim page
+  (`.html .js .css .svg .png .ico .json`, at most one directory, `vendor/`) are served; never a dotfile, a symlink
+  or a file with a second hard link (copy the claim page, do not link it). TLS with `publish.tls_cert` and
+  `tls_key`. At most 256 connections at once.
+- **Isolation.** The relayer refuses to start if the publish or the claim page directory holds, or is inside,
+  `keys.dir`, the node's data directory, a key file, the store, the TLS key, the control socket or the console
+  token. If another web server serves the directories, give it nothing else, and do not let it follow symlinks.
+- **Peers.** A peer's URL is what it wrote in Registry. Requests are `https` only, to public addresses only (not
+  loopback, private, link-local, reserved or one of this machine's own), with 5 s, 64 KiB, 3 redirects and 4
+  parallel requests per host. `relayer.allow_http_peers` lifts the `https` and the address rules: test and
+  private networks only. No proxy is used.
+- **`post`.** `PostScan.Since` reads the signatures posted through Registry's `post`. Its cursor is the position of
+  a transaction, not an offset.

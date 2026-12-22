@@ -190,6 +190,8 @@ type Env struct {
 	genesis        *cert.GenesisValues
 	genesisHash    [32]byte
 	genesisTriedMs int64
+	// openSuspicion is set by the watchdog while a suspicion is open: no withdrawal is signed.
+	openSuspicion bool
 	// guard is what the last watchdog run found, for MayUnpauseToken.
 	guard guard
 	// signedPerRun is signedPerRun unless a test lowers it.
@@ -222,7 +224,7 @@ func (e *Env) evmError(err error) error {
 // Refresh reads the values of a cycle. It empties them first, so that after an error none looks fresh.
 func (e *Env) Refresh(ctx context.Context) error {
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
-	e.Invariant, e.Self.MemberIndex = InvariantUnknown, nil
+	e.Invariant, e.Self.MemberIndex, e.openSuspicion = InvariantUnknown, nil, false
 	e.guard = guard{}
 	health, err := e.Watch.Update(ctx)
 	if err != nil {

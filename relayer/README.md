@@ -953,8 +953,8 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.
-- The way out (spec 3.3 item 28): Token applies `voidShortfall` only while it is not paused. A refused range has one
-  such time: once a decision Token honours for it (first seen pending while this range was refused, naming one of its
+- The way out (spec 3.3 item 28): Token applies `voidShortfall` only while it is not paused. A refused range, known by its
+  first debit id, has one such time: once a decision Token honours for it (first seen pending while this range was refused, naming one of its
   ids still to come) is held with its 7 days passed, or has applied and the range has not, `shortfalls` and `i23` only
   alarm (`shortfall-void`, critical) and `MayUnpauseToken` is true. It lasts at most 6 h from each relayer's first run
   that sees Token unpaused (kept over a restart). A gap between the residuals and `EXCHANGE` larger than at the first
@@ -973,9 +973,12 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   All the other checks stop signing when they cannot complete.
 - A comparison of Credits with Polygon counts only at a finalized block newer than the node time at which it was
   first seen: a source that lags shows the vault's past. Mints, the queue and claims are aged by id. `i1` leaves out
-  of the sum the applied mints of deposits the finalized block does not have, until they are overdue by that rule, so
-  a source that always lags by a round pauses nothing and stops no signing. A mint beyond the deposits for 5 minutes,
-  with the source still behind, leaves the check incomplete; that ends in `watchdog-blind`, never in a pause.
+  of the sum the applied mints of deposits the finalized block does not have, until they are overdue by that rule;
+  what it leaves out is watched by `mint-beyond-deposits`. A mint beyond the deposits for 5 minutes from its first
+  sight, with the source still behind, leaves the check incomplete; that ends in `watchdog-blind`, never in a pause.
+- While any such suspicion is open (`mint-beyond-deposits`, `mint-hash`, `i1`, `queue`, `unknown-claim`), young ones
+  included, the relayer signs no withdrawal (`withdrawals-held`) and keeps its failure flag: a source that always
+  lags by a round costs that relayer its withdrawal signatures only.
 - A bad burn record, a claim that does not match and a bad slash are read again, and cleared only by a record that
   matches; a claim that had no open record (a second payment) is never cleared. A pause of its own that Token and the
   history no longer show (its block was replaced) is sent again.

@@ -54,6 +54,9 @@ const (
 	AlarmBondsWallets = "bonds-wallets"
 	// AlarmMintUnverified is an evicted mint record that no archived record shows: it cannot be compared.
 	AlarmMintUnverified = "mint-unverified"
+	// AlarmWithdrawalsHeld: a suspicion is open (mint-beyond-deposits, mint-hash, i1, queue, unknown-claim), so this
+	// relayer signs no withdrawal.
+	AlarmWithdrawalsHeld = "withdrawals-held"
 	// AlarmShortfallVoid is critical: a shortfall is open and only alarms, for a voidShortfall to apply.
 	AlarmShortfallVoid = "shortfall-void"
 	// AlarmShortfallPast is a shortfall of Token whose range has applied since.
@@ -119,15 +122,14 @@ type wdState struct {
 
 // aged is the first sight of one suspicion: the node's head, for depth, and its time, for Polygon's finalized block.
 type aged struct {
-	Head int64 `json:"head"`
-	Ms   int64 `json:"ms"`
+	Head int64 `json:"head"` // counted again after an uncertain block
+	Ms   int64 `json:"ms"`   // of the first sight, and kept
 }
 
 // shortRange is what is kept of one refused range: the gap at the first sight, the first run that saw Token unpaused
 // under a voidShortfall (0: none yet), whether the way out is closed for good and the last answer.
 type shortRange struct {
 	FromID  int64 `json:"fromId"`
-	DebitID int64 `json:"debitId"`
 	Gap     int64 `json:"gap"`
 	HasGap  bool  `json:"hasGap,omitempty"`
 	FromMs  int64 `json:"fromMs,omitempty"`
@@ -345,10 +347,14 @@ func (r *wdRun) verdictPolygon(name string, critical bool, details map[string]st
 // full: the oldest stay.
 func (r *wdRun) sight(name string, id uint64) (aged, bool) {
 	a, ok := r.s.Aged[name][id]
-	if ok && a.Head > r.h.LastUncertain && a.Head <= r.h.Head {
+	if ok {
+		if a.Head <= r.h.LastUncertain || a.Head > r.h.Head {
+			a.Head = r.h.Head
+			r.s.Aged[name][id] = a
+		}
 		return a, true
 	}
-	if !ok && len(r.s.Aged[name]) >= wdAged {
+	if len(r.s.Aged[name]) >= wdAged {
 		return aged{}, false
 	}
 	if r.s.Aged[name] == nil {
@@ -458,7 +464,11 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		}
 	}
 	e.WatchdogOK = !failing && incomplete == nil
-	if e.WatchdogOK {
+	e.openSuspicion = r.suspects()
+	if e.openSuspicion {
+		e.alarm(AlarmWithdrawalsHeld, "mints", idList(r.l.Beyond))
+	}
+	if e.WatchdogOK && !e.openSuspicion {
 		if err := e.Store.SetFlag(watchdogFlag, false); err != nil {
 			errs = append(errs, err)
 		}
@@ -473,6 +483,13 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		e.log().Warn("watchdog: not complete", "error", incomplete)
 	}
 	return errors.Join(errs...)
+}
+
+// suspects says whether a comparison of the money with Polygon is open: read from what is kept, so that a run that
+// could not look again clears nothing. No withdrawal is signed meanwhile.
+func (r *wdRun) suspects() bool {
+	_, i1 := r.s.Suspects["i1"]
+	return i1 || len(r.l.Beyond)+len(r.l.BadMints)+len(r.l.BadClaims)+len(r.l.BadQueue) > 0
 }
 
 // evidence publishes each failure once while it stands.
@@ -632,12 +649,13 @@ func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, refused, kn
 	gap *int64) (bool, error) {
 	e, now := r.e, r.h.HeadTimeMs
 	g := r.s.Range
-	if g != nil && (g.FromID != sf.FromID || g.DebitID != sf.DebitID) {
+	// the range is its fromId: the refused debit may move inside it
+	if g != nil && g.FromID != sf.FromID {
 		g = nil
 	}
 	if refused {
 		if g == nil {
-			g = &shortRange{FromID: sf.FromID, DebitID: sf.DebitID}
+			g = &shortRange{FromID: sf.FromID}
 			r.s.Range = g
 		}
 	}

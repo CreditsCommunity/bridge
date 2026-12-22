@@ -61,7 +61,7 @@ var errWait = errors.New("loops: wait")
 // the block of the relay that made it, so nothing is signed earlier than allowed; unlike a search of Custody's
 // history it also holds for a relay made through another contract, which Custody's history does not show.
 func WithdrawalStep(ctx context.Context, e *Env) error {
-	if _, ok := e.deepSeq(); !ok || !e.WatchdogOK || e.View.TokenPause.Kind == tokenPauseFull ||
+	if _, ok := e.deepSeq(); !ok || !e.WatchdogOK || e.openSuspicion || e.View.TokenPause.Kind == tokenPauseFull ||
 		e.View.MintMismatch != nil || e.Ten.Custody == nil || e.Ten.Token == nil || e.withheldAll() {
 		return nil
 	}

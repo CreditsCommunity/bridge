@@ -500,7 +500,7 @@ func TestSteadilyLaggingSourceHoldsWithdrawals(t *testing.T) {
 		must(t, loops.WithdrawalStep(ctx, e.L))
 	}
 	withdraw()
-	if !e.L.WatchdogOK || c.pauseKind() != 0 || !e.alarm("withdrawals-held") || e.claimed(t, id) {
+	if !e.L.WatchdogOK || c.pauseKind() != 0 || !e.alarm(loops.AlarmWithdrawalsHeld) || e.claimed(t, id) {
 		t.Fatalf("ok %v claimed %v %v", e.L.WatchdogOK, e.claimed(t, id), e.L.Alarms)
 	}
 	other := c.Envs[1]
@@ -510,7 +510,7 @@ func TestSteadilyLaggingSourceHoldsWithdrawals(t *testing.T) {
 	}
 	catchUp()
 	withdraw()
-	if !e.claimed(t, id) || e.alarm("withdrawals-held") {
+	if !e.claimed(t, id) || e.alarm(loops.AlarmWithdrawalsHeld) {
 		t.Fatalf("still held: %v", e.L.Alarms)
 	}
 }

@@ -590,7 +590,15 @@ func (r *wdRun) youngMints(ctx context.Context, applied []uint64, next uint64) (
 			continue
 		}
 		a, ok := r.sight(checkBeyond, id)
-		if !ok || r.overdue(a) {
+		if !ok || r.overdue(a) || !r.l.Beyond[id] && len(r.l.Beyond) >= wdAged {
+			continue
+		}
+		// only a mint Mint shows: an absent record would leave the watch
+		rec, err := r.e.Ten.Mint.MintRecord(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		if rec.Status == 0 {
 			continue
 		}
 		o, ok, err := r.e.Ten.Mint.Order(ctx, id)
@@ -598,6 +606,7 @@ func (r *wdRun) youngMints(ctx context.Context, applied []uint64, next uint64) (
 			return 0, err
 		}
 		if ok {
+			r.l.Beyond[id] = true // so that what is taken off is overdue at some point
 			sum += int64(o.Net) + int64(o.Fee) + int64(o.Conversion)
 		}
 	}

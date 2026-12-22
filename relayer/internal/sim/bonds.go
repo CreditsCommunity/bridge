@@ -92,7 +92,9 @@ type bondsModel struct {
 	wallets    map[[32]byte]*walletRec
 	bondAmount int64
 
-	statusWin             seqWin
+	statusWin seqWin
+	// statusFloor is the highest statusSeq ever evicted from wallets (Bonds.statusFloor).
+	statusFloor           uint64
 	falseDone, falseSlash [maxFalseID / 64]uint64
 	reserve
 	blocked   bool
@@ -173,14 +175,33 @@ func (m *bondsModel) wallet(node [32]byte) *walletRec {
 		return w
 	}
 	m.walletRoom(node)
-	w := &walletRec{}
+	if len(m.wallets) >= maxWallets {
+		old, _ := m.evictable()
+		m.statusFloor = max(m.statusFloor, m.wallets[old].statusSeq)
+		delete(m.wallets, old)
+	}
+	w := &walletRec{statusSeq: m.statusFloor}
 	m.wallets[node] = w
 	return w
 }
 
+// evictable is the row a full table gives up: the lowest statusSeq (then node) among the rows that hold nothing else,
+// no nonce floor, life or slashed mark.
+func (m *bondsModel) evictable() (pick [32]byte, ok bool) {
+	for _, k := range sortedWords(m.wallets) {
+		w := m.wallets[k]
+		if w.nextNonce == 0 && w.lives == 0 && !w.slashed && (!ok || w.statusSeq < m.wallets[pick].statusSeq) {
+			pick, ok = k, true
+		}
+	}
+	return pick, ok
+}
+
 func (m *bondsModel) walletRoom(node [32]byte) {
 	if len(m.wallets) >= maxWallets && m.wallets[node] == nil {
-		throw("limit", "wallets")
+		if _, ok := m.evictable(); !ok {
+			throw("limit", "wallets")
+		}
 	}
 }
 
@@ -188,7 +209,7 @@ func (m *bondsModel) statusSeq(node [32]byte) uint64 {
 	if w := m.wallets[node]; w != nil {
 		return w.statusSeq
 	}
-	return 0
+	return m.statusFloor
 }
 
 func (m *bondsModel) nextNonce(node [32]byte) uint64 {
@@ -528,7 +549,7 @@ func (m *bondsModel) certDone(_ *callCtx, t cert.Type, key string) string {
 			return "none"
 		}
 		last := m.statusSeq(k)
-		return m.statusWin.receipt(seq, seq == last, seq > last)
+		return m.statusWin.receipt(seq, seq == last && m.wallets[k] != nil, seq > last)
 	}
 	throw("state", "type")
 	return ""

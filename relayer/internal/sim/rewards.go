@@ -13,7 +13,7 @@ import (
 
 // CsUsdcRewards (contracts/credits/src/rewards, spec 5.9.2, 5.9.4), its view in rewardsview.go: the Participation of
 // the three sources and the Payees of the last ended epoch, closeAccounting under its budget, the Payout parts, the
-// participation flag and ownerShare. An entry's done is clamped to its expected (branch feat/registry-displacement).
+// participation flag and ownerShare. An entry's done is clamped to its expected (spec 9.11).
 
 const (
 	rewardsWaitMs  = 2 * dayMs

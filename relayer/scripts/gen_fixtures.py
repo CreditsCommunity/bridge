@@ -157,7 +157,14 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
     b.deploy_first_wave()
     for name in ("Registry", "Bonds"):
         cap.hook(b, name)
-    b.bootstrap()
+    # Bridge10.bootstrap, with getBootstrap read before the activation empties it
+    b.founders = list(b.relayers)
+    for x in b.founders:
+        b.reg_env.apply(x)
+        b.bond(x)
+    b.reg_env.conditions(b.founders)
+    cap.get(b, "Registry", "getBootstrap", cm.L(clock.now // DAY))
+    b["Registry"].ok(b.founders[0].node, "activateBootstrap")
     b.deploy_second_wave(b.set0_hash())
     for name in NAMES[2:]:
         cap.hook(b, name)
@@ -247,7 +254,7 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
                   "getEpoch"):
             get("Exchange", n)
         get("Exchange", "getAsks", cm.I(3))
-        for i in (0, 1, NONE_ID):
+        for i in (0, 1, 2, NONE_ID):
             get("Exchange", "getAsk", cm.L(i))
             get("Exchange", "getDebit", cm.L(i))
             get("Exchange", "getCreditApplied", cm.L(i))
@@ -447,7 +454,7 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         cap.pause.append(get("Token", "getPause"))
         need = max(2, -(-2 * len(b.relayers) // 3))
         for i in range(need):
-            b["Token"].ok(nodes[i], "approveUnpause", cm.L(1), cm.B(True))
+            b["Token"].ok(nodes[i], "approveUnpause", cm.L(1), cm.B(False))
             get("Token", "getPause")
         cap.pause.append(get("Token", "getPause"))
         token_state()
@@ -594,6 +601,20 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         cap.get(holder, "Token", "getShortfalls")
 
     stages.run("shortfall (patched Token)", shortfall)
+
+    def unfounded_pause():
+        # late: the flag makes the pausers Inactive. A pause declared unfounded raises the flag (reason 16)
+        b["Token"].ok(nodes[2], "pause", cm.S("unfounded"))
+        nonce = int(b["Token"].get("getPause").split("|")[1])
+        for i in range(max(2, -(-2 * len(b.relayers) // 3)) + 1):
+            if b["Token"].get("getPause").split("|")[0] == "0":
+                break
+            b["Token"].ok(nodes[i], "approveUnpause", cm.L(nonce), cm.B(True))
+        w.sim.pump()
+        token_state()
+        done_keys()
+
+    stages.run("an unfounded pause", unfounded_pause)
 
     def blocked():
         w.sim.withhold = set()

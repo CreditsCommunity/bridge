@@ -79,7 +79,7 @@ type Relayer struct {
 	InactiveSinceMs            int64
 	Keys                       int
 	SlashID                    int64
-	// Listed is the key "listed" of a newer Registry; HasListed says whether the contract gave it.
+	// Listed is the key "listed" (spec 9.11); HasListed says whether the contract gave it.
 	HasListed, Listed bool
 }
 

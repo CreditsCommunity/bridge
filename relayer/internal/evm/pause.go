@@ -161,6 +161,10 @@ type laneTx struct {
 // source's estimate (see pauseGas): minPauseGas or maxPauseGas. Nothing is
 // simulated: a pause that reverts is sent, and costs its gas if mined.
 //
+// A pause whose vault state is unknown is also offered at minPauseGas to the
+// sources that refuse the full limit for its cost: in the first call only if no
+// source accepted, in every later one (the vault does not show it yet).
+//
 // Calling again offers the same bytes, until the source's price rises above
 // what they pay, pauseReplaceAfter passes or the limit must be higher; then the
 // price rises by a fifth at least, up to the cap (within a tenth of it nothing
@@ -207,10 +211,21 @@ func (s *submitter) SubmitPause(ctx context.Context, u SignedUpdate) ([]PauseLan
 	for i := range everyLane {
 		everyLane[i] = i
 	}
+	s.mu.Lock()
+	later := s.offeredFull == q.id
+	s.mu.Unlock()
 	offer(q, everyLane)
-	// The small limit is offered only when the full one is just for want of knowledge and no source took it: one
-	// source's refusal, which may be a lie, is not enough while another accepted.
-	if q.small && ctx.Err() == nil && !slices.ContainsFunc(lanes, func(l PauseLane) bool { return l.Err == nil }) {
+	if q.gas == maxPauseGas && slices.ContainsFunc(lanes, func(l PauseLane) bool { return l.Hash != (common.Hash{}) }) {
+		s.mu.Lock()
+		s.offeredFull = q.id
+		s.mu.Unlock()
+	}
+	// The small limit is offered only when the full one is just for want of knowledge, and judged by the effect, not
+	// by what a source answers, as one may refuse by a lie and one may accept and drop. In the first round of a pause
+	// a source's acceptance holds it back; a later call says the vault still does not show the pause, so then every
+	// source that refuses the full limit for its cost gets it.
+	if q.small && ctx.Err() == nil &&
+		(later || !slices.ContainsFunc(lanes, func(l PauseLane) bool { return l.Err == nil })) {
 		var refused []int
 		for i := range lanes {
 			if refusedCost(lanes[i].Err) {

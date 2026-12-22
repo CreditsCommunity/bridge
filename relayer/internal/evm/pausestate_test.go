@@ -2,13 +2,11 @@ package evm
 
 import (
 	"bytes"
-	"errors"
 	"math/big"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type stateLog struct {
@@ -52,11 +50,12 @@ func TestPauseStateSurvivesRestart(t *testing.T) {
 	}
 }
 
+// A source that takes the full limit and drops it delays the small offer by one round, and no more.
 func TestPauseUnknownStateLowFunds(t *testing.T) {
 	for _, refusal := range []string{"funds", "cap"} {
 		e := submitEnv(t)
 		pool := newTxPool(e.b)
-		e.a.sendFn = silent
+		e.a.sendFn = drops
 		e.a.price, e.b.price = gwei(100), gwei(100)
 		if refusal == "funds" {
 			pool.balance = pol(1) // 0.1 POL: the full limit costs 0.48, the small one 0.048
@@ -64,8 +63,13 @@ func TestPauseUnknownStateLowFunds(t *testing.T) {
 			pool.feeCap = pol(1)
 		}
 		s := e.restarted(t, NewMemorySentLog())
+		// the first round: the full limit had a source to take it
 		lanes, _, err := s.SubmitPause(ctx, pauseUpdate)
-		if err != nil {
+		if err != nil || len(pool.held) != 0 || lanes[1].Gas != maxPauseGas {
+			t.Fatalf("%s: %v %+v", refusal, err, lanes)
+		}
+		// the vault still does not show it: the refusing source gets the small one
+		if lanes, _, err = s.SubmitPause(ctx, pauseUpdate); err != nil {
 			t.Fatal(refusal, err)
 		}
 		pool.is(t, 120, minPauseGas)
@@ -78,8 +82,17 @@ func TestPauseUnknownStateLowFunds(t *testing.T) {
 		}
 		pool.is(t, 120, minPauseGas)
 	}
-	// a whitelist known to mature needs the full limit: no smaller offer
+	// no source takes the full limit: the small one in the same round
 	e := submitEnv(t)
+	a, b := newTxPool(e.a), newTxPool(e.b)
+	e.a.price, e.b.price = gwei(100), gwei(100)
+	a.balance, b.balance = pol(1), pol(1)
+	if _, _, err := e.restarted(t, NewMemorySentLog()).SubmitPause(ctx, pauseUpdate); err != nil {
+		t.Fatal(err)
+	}
+	b.is(t, 120, minPauseGas)
+	// a whitelist known to mature needs the full limit: no smaller offer
+	e = submitEnv(t)
 	pool := newTxPool(e.b)
 	e.a.sendFn = drops
 	e.a.price, e.b.price = gwei(100), gwei(100)
@@ -90,6 +103,7 @@ func TestPauseUnknownStateLowFunds(t *testing.T) {
 		t.Fatal(err)
 	}
 	lanes, _, _ := s.SubmitPause(ctx, pauseUpdate)
+	lanes, _, _ = s.SubmitPause(ctx, pauseUpdate)
 	if len(pool.held) != 0 || !lanes[1].ShortOfFunds || lanes[1].Gas != maxPauseGas {
 		t.Fatalf("%+v %v", lanes[1], pool.held)
 	}
@@ -121,6 +135,3 @@ func TestPokePendingAtMaturity(t *testing.T) {
 		t.Fatal("no pokePending sent")
 	}
 }
-
-// silent is a source that answers nothing: whether it holds the transaction is not known.
-func silent(*types.Transaction) error { return errors.New("no answer") }

@@ -406,7 +406,8 @@ func TestPauseOnlyWhenTheVaultWouldTakeIt(t *testing.T) {
 	if !first.paused(t) {
 		t.Fatal("not paused", c.W.LastRefusal())
 	}
-	first.pause(t) // it paused in this episode already
+	c.jump(t, 8*day)
+	first.pause(t) // its cooldown is over, but it paused in this episode already
 	if len(offered) != 1 {
 		t.Fatal("offered twice in one episode")
 	}
@@ -418,21 +419,23 @@ func TestPauseOnlyWhenTheVaultWouldTakeIt(t *testing.T) {
 	if first.paused(t) {
 		t.Fatal("still paused", c.W.LastRefusal())
 	}
-	first.pause(t) // within its cooldown
-	if len(offered) != 1 {
-		t.Fatal("offered within the cooldown")
-	}
 	second.pause(t)
 	c.jump(t, 20*time.Second)
 	if len(offered) != 2 || !second.paused(t) {
 		t.Fatal("another node wallet not offered", c.W.LastRefusal())
 	}
-	c.jump(t, 8*day)
-	for _, e := range c.Envs {
-		e.refresh(t)
-		must(t, loops.SignAndPublish(e.L, "unpause", 2, eip712.Unpause{Nonce: 2}))
+	unpause := func(nonce uint64) {
+		for _, e := range c.Envs {
+			e.refresh(t)
+			must(t, loops.SignAndPublish(e.L, "unpause", nonce, eip712.Unpause{Nonce: nonce}))
+		}
+		c.submitRounds(t, c.Envs[2])
 	}
-	c.submitRounds(t, c.Envs[2])
+	unpause(2)
+	second.pause(t) // within its cooldown
+	if len(offered) != 2 || second.paused(t) {
+		t.Fatal("offered within the cooldown", len(offered), c.W.LastRefusal())
+	}
 	first.pause(t)
 	if len(offered) != 3 || offered[2].Message.(eip712.Pause).Nonce != 2 {
 		t.Fatal("want the next nonce after the cooldown", offered)
@@ -496,5 +499,104 @@ func TestCollectSignatures(t *testing.T) {
 	must(t, err)
 	if len(other) != 0 {
 		t.Fatal("signatures of another message")
+	}
+}
+
+// An action applied before a later approval of the same values is not that approval's.
+func TestAnEventDoesNotApplyALaterApproval(t *testing.T) {
+	t.Parallel()
+	c := lowCapCluster(t)
+	first := c.govern(t, "cap", "", capValue(3_000*usdc, 600*usdc))
+	c.applyActions(t)
+	c.cap(t, 3_000, 600)
+	for _, e := range c.Envs {
+		e.L.Ten.Gov = without{e.L.Ten.Gov, map[uint64]bool{first: true}} // evicted once applied
+	}
+	c.applyActions(t)
+	if c.vaultNonce(t, evm.KindCap) != 2 {
+		t.Fatal("the later approval is not applied", c.W.LastRefusal())
+	}
+}
+
+// laggingVault shows no event yet.
+type laggingVault struct{ evm.VaultReader }
+
+func (laggingVault) Actions(context.Context, uint64, uint64) ([]evm.ActionEvent, error) {
+	return nil, nil
+}
+
+func TestMissingEventsMeanWait(t *testing.T) {
+	t.Parallel()
+	c := lowCapCluster(t)
+	c.cap(t, 3_000, 600)
+	c.applyActions(t)
+	c.cap(t, 2_000, 400)
+	e := c.Envs[0]
+	e.L.Vault = laggingVault{e.L.Vault}
+	c.update(t, e)
+	if signedVault(t, e, "cap", 2) {
+		t.Fatal("signed with the applied events not read")
+	}
+}
+
+// Each kind of update the founder rules or a threshold make ready stays ready with one signature more.
+func TestAnExtraSignatureNeverMakesAnUpdateUnready(t *testing.T) {
+	t.Parallel()
+	c := newClusterOf(t, sim.Options{Relayers: 7, Founders: 3}) // T = 4, U = 5
+	c.fund()
+	sent := c.sends()
+	founder := c.W.Identities[2].Signer.Address()
+	sign := func(kind string, m eip712.Message, envs ...*env) {
+		for _, e := range envs {
+			e.refresh(t)
+			must(t, loops.SignAndPublish(e.L, kind, 1, m))
+		}
+	}
+	// the founder's own removal, with one more member's signature: the founder's alone is sent
+	sign("founderremoval", eip712.FounderRemoval{Nonce: 1, Founder: founder}, c.Envs[2], c.Envs[5])
+	c.submitRounds(t, c.Envs[3])
+	if c.vaultNonce(t, evm.KindFounderRemoval) != 1 || len(*sent) != 1 || len((*sent)[0].Sigs) != 1 {
+		t.Fatal("founder removal", len(*sent), c.W.LastRefusal())
+	}
+	// whitelist: the founders left are 2, both sign, and one more member
+	a, b := c.W.Identities[0].Signer.Address(), c.W.Identities[1].Signer.Address()
+	if a.Cmp(b) > 0 {
+		a, b = b, a
+	}
+	sign("whitelist", eip712.Whitelist{Nonce: 1, Whitelist: []common.Address{a, b}}, c.Envs[0], c.Envs[1], c.Envs[5])
+	c.submitRounds(t, c.Envs[3])
+	if c.vaultNonce(t, evm.KindWhitelist) != 1 {
+		t.Fatal("whitelist", c.W.LastRefusal())
+	}
+	// unpause: U and one more
+	c.Envs[4].pause(t)
+	c.jump(t, 20*time.Second)
+	sign("unpause", eip712.Unpause{Nonce: 1}, c.Envs[:6]...)
+	c.submitRounds(t, c.Envs[3])
+	if c.Envs[3].paused(t) {
+		t.Fatal("unpause", c.W.LastRefusal())
+	}
+}
+
+func TestAnExtraSignatureKeepsACancelReady(t *testing.T) {
+	t.Parallel()
+	c := newClusterOf(t, sim.Options{Relayers: 7, Founders: 3})
+	c.fund()
+	founder := c.W.Identities[2].Signer.Address()
+	sign := func(kind string, m eip712.Message, envs ...*env) {
+		for _, e := range envs {
+			e.refresh(t)
+			must(t, loops.SignAndPublish(e.L, kind, 1, m))
+		}
+	}
+	sign("founderremoval", eip712.FounderRemoval{Nonce: 1, Founder: founder}, c.Envs[3:7]...) // the threshold
+	c.submitRounds(t)
+	if c.vaultNonce(t, evm.KindFounderRemoval) != 1 {
+		t.Fatal("removal not requested", c.W.LastRefusal())
+	}
+	sign("founderremovalcancel", eip712.FounderRemovalCancel{Nonce: 1, Founder: founder}, c.Envs[0], c.Envs[1], c.Envs[5])
+	c.submitRounds(t)
+	if c.vaultNonce(t, evm.KindFounderRemovalCancel) != 1 {
+		t.Fatal("cancel", c.W.LastRefusal())
 	}
 }

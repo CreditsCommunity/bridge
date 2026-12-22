@@ -161,6 +161,8 @@ type submitter struct {
 	// is never held across a call to a source or a sleep.
 	mu    sync.Mutex
 	lanes map[int]laneTx // by source
+	// offeredFull is the pause whose full limit a call has sent; see SubmitPause
+	offeredFull [32]byte
 	// taken are the pause transactions a source may hold, flying counts the
 	// lanes sending each
 	taken  map[common.Hash]bool

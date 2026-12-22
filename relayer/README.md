@@ -286,6 +286,25 @@ settled.
 - **Fees** are what the node wallet's balance lost over the call.
 - **Alarms** (`Alarms()`): `cert-conflict`, `relay-refused:<type>`, `decision-expired`, `unconfigured-target`.
 
+## Deposit loop
+
+`internal/loops` holds the duties, one step function each, over a plain `Env` (the dependencies, and the values
+`Refresh` reads once a cycle). `Refresh` empties those values first, so a failed one leaves nothing that looks fresh,
+and it leaves `WatchdogOK` false: only the watchdog sets it, and until then `CanSign` allows only `Burn`, `SignerSet`
+and decisions that lower risk. Token's pause, which can cost a paid read, is read there once. Time is that of the
+node's last block. Nothing is signed while the node is out of sync or saw an uncertain block lately.
+
+- `DepositStep` reads the finalized `Deposit` logs from `polygon.vault_deploy_block` (needed with `vault`), window by
+  window, and signs `Mint` for each id not minted, in order, none skipped, inside Mint's window. The cursor passes an
+  id once it is minted 10 blocks deep. A deposit no certificate takes (amount 0 or above 1,000,000 USDC, zero
+  `creditsTo`; the vault refuses all of them) is left unsigned with the alarm `deposit-invalid`; those behind it go on.
+  An id the vault counts that is in no log is `deposit-gap`.
+- `MintOrderStep` signs Mint's order record once the successful `mint` call is 10 blocks deep, exactly as Mint shows
+  it, after checking it against the deposit (parts add up, Token's caps, recipient, price), else `order-differs`.
+  Every order is archived, and signed from the archive once Mint has evicted it (1,024 orders).
+- `ReportMintStep` sends `reportMintSigs` with this relayer's signature when the mint's record lacks it, within 10
+  minutes of the mint, or at any age when Mint minted other data (`mint-differs`), and archives the mint records.
+
 ## Vault reader and submitter
 
 `evm.VaultReader` reads `UsdcVault` through every source at a finalized block number, as above. `ClaimEvents` rebuilds

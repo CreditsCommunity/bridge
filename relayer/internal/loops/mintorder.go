@@ -1,0 +1,240 @@
+package loops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+const (
+	// The hard caps of Token on an order (spec 5.5.3), in 10^-6 csUSDC.
+	maxOrderFee   = 2_000_000
+	maxConversion = 100_000_000
+	// orderScan bounds the ids one MintOrderStep looks at.
+	orderScan    = 4096
+	orderPage    = 100
+	historyPages = 100
+)
+
+// MintOrderStep signs each of Mint's order records once it is deep, exactly as Mint shows it (plan Decision 26), and
+// relays it to Token through the pipeline, which holds it while Token is paused and while the id is beyond Token's
+// window. Every order is archived at first deep sight; one Mint no longer holds is signed from there.
+func MintOrderStep(ctx context.Context, e *Env) error {
+	deep, ok := e.deepSeq()
+	if !ok || e.Ten.Mint == nil || e.Ten.Token == nil {
+		return nil
+	}
+	next, err := e.Store.Cursor(store.CurNextOrderToCertify)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	applied, err := e.Ten.Token.OrdersApplied(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if applied.MintedBelow > next {
+		// credited: nobody needs a signature for these
+		next = applied.MintedBelow
+		if err := e.Store.SetCursor(store.CurNextOrderToCertify, next); err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+	}
+	below, err := e.Ten.Mint.MintedBelow(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	end := min(below+depositWindow, next+orderScan)
+	held := map[uint64]contracts.OrderRecord{}
+	for from := next; from < end; from += orderPage {
+		page, err := e.Ten.Mint.OrdersFrom(ctx, from, orderPage)
+		if err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+		for _, o := range page {
+			held[o.DepositID] = o
+		}
+	}
+
+	// the orders to sign: not signed yet, archived or with their block found now
+	var open []uint64
+	var search []uint64
+	signed := map[uint64]bool{}
+	for id := next; id < end; id++ {
+		if _, ok, err := e.signed(cert.MintOrder, strconv.FormatUint(id, 10)); err != nil {
+			return err
+		} else if ok {
+			signed[id] = true
+			continue
+		}
+		_, _, final, archived, err := e.Store.Record("orders", id)
+		if err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+		_, have := held[id]
+		switch {
+		case archived && final:
+			open = append(open, id)
+		case have:
+			open = append(open, id)
+			search = append(search, id)
+		case id < below:
+			// either not minted or evicted before this relayer saw it
+			rec, err := e.Ten.Mint.MintRecord(ctx, id)
+			if err != nil {
+				return fmt.Errorf("loops: %w", err)
+			}
+			if rec.Status != 0 {
+				e.alarm(AlarmOrderMissing, "depositId", id)
+			}
+		}
+	}
+	blocks, err := e.mintBlocks(ctx, search)
+	if err != nil {
+		return err
+	}
+	for _, id := range open {
+		o, have := held[id]
+		done, stop, err := e.order(ctx, id, o, have, blocks[id], deep)
+		if err != nil {
+			return err
+		}
+		if stop {
+			break
+		}
+		signed[id] = done
+	}
+	cursor := next
+	for signed[cursor] {
+		cursor++
+	}
+	if cursor > next {
+		if err := e.Store.SetCursor(store.CurNextOrderToCertify, cursor); err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+	}
+	return nil
+}
+
+// mintBlocks finds, for each deposit id of ids, the block of the state transaction of its successful mint call (plan
+// Decision 8). An id without one is left out: it waits.
+func (e *Env) mintBlocks(ctx context.Context, ids []uint64) (map[uint64]int64, error) {
+	out := map[uint64]int64{}
+	for page := 0; page < historyPages && len(out) < len(ids); page++ {
+		rows, err := e.Chain.ContractTxs(ctx, e.mintAddress(), int64(page)*orderPage, orderPage)
+		if err != nil {
+			return nil, fmt.Errorf("loops: history of Mint: %w", err)
+		}
+		for _, r := range rows {
+			if r.Method != "mint" || !r.Succeeded() || len(r.Params) == 0 || r.Params[0] == nil ||
+				r.Params[0].VLong == nil || *r.Params[0].VLong < 0 {
+				continue
+			}
+			if id := uint64(*r.Params[0].VLong); slices.Contains(ids, id) {
+				out[id] = r.StateTx.Seq
+			}
+		}
+		if len(rows) < orderPage {
+			break
+		}
+	}
+	return out, nil
+}
+
+// order archives and signs the order of id: o as Mint holds it (have), else as archived. done means it is signed;
+// stop that the pipeline takes no more.
+func (e *Env) order(ctx context.Context, id uint64, o contracts.OrderRecord, have bool, seq, deep int64) (done,
+	stop bool, err error) {
+	raw, archivedSeq, final, archived, err := e.Store.Record("orders", id)
+	if err != nil {
+		return false, false, fmt.Errorf("loops: %w", err)
+	}
+	if archived && final {
+		var old contracts.OrderRecord
+		if err := json.Unmarshal(raw, &old); err != nil || old.DepositID != id {
+			return false, false, fmt.Errorf("loops: archived order %d: %w", id, errors.Join(store.ErrCorrupt, err))
+		}
+		if have && old != o {
+			e.alarm(AlarmOrderDiffers, "depositId", id, "error", "not the order archived")
+			return false, false, nil
+		}
+		o, seq = old, archivedSeq
+	} else if !have || seq == 0 {
+		return false, false, nil
+	}
+	if seq > deep || !e.Health.SafeToSign(seq) {
+		return false, false, nil
+	}
+	if !(archived && final) {
+		data, err := json.Marshal(o)
+		if err != nil {
+			return false, false, fmt.Errorf("loops: %w", err)
+		}
+		if err := e.Store.PutRecord("orders", id, data, seq, true); err != nil {
+			return false, false, fmt.Errorf("loops: %w", err)
+		}
+	}
+	// while two data are claimed for the id, its order is not signed
+	if m := e.View.MintMismatch; !e.CanSign(cert.MintOrder, false) || m != nil && m.DepositID == id {
+		return false, false, nil
+	}
+	raw, ok, err := e.Store.Report(depositReport(id))
+	if err != nil {
+		return false, false, fmt.Errorf("loops: %w", err)
+	}
+	if !ok {
+		return false, false, nil // the deposit is not final here yet
+	}
+	var d deposit
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return false, false, fmt.Errorf("loops: deposit %d: %w", id, errors.Join(store.ErrCorrupt, err))
+	}
+	if why := orderDiffers(o, d); why != "" {
+		e.alarm(AlarmOrderDiffers, "depositId", id, "error", why)
+		return false, false, nil
+	}
+	f, err := cert.NewMintOrder(o.DepositID, o.To, o.Net, o.Fee, o.Conversion, o.MaxCsPrice)
+	if err != nil {
+		e.alarm(AlarmOrderDiffers, "depositId", id, "error", err)
+		return false, false, nil
+	}
+	err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: []cert.Target{cert.TargetToken}})
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		e.alarm(AlarmCertConflict, "depositId", id, "error", err)
+		return false, false, nil
+	case errors.Is(err, pipeline.ErrQueueFull):
+		return false, true, nil
+	case err != nil:
+		return false, false, fmt.Errorf("loops: mint order %d: %w", id, err)
+	}
+	return true, false, nil
+}
+
+// orderDiffers is why the order cannot be that of the deposit, "" if it can: the parts add up to the amount, stay
+// within Token's hard caps, and go to the depositor's creditsTo at its price.
+func orderDiffers(o contracts.OrderRecord, d deposit) string {
+	amount, err1 := strconv.ParseInt(d.Amount, 10, 64)
+	price, err2 := strconv.ParseUint(d.MaxCsPrice, 10, 64)
+	net, fee, conv := int64(o.Net), int64(o.Fee), int64(o.Conversion)
+	switch {
+	case err1 != nil || err2 != nil || amount <= 0 || amount > maxDeposit:
+		return "deposit " + d.Amount
+	case net < 0 || net > maxDeposit || fee < 0 || fee > maxOrderFee || conv < 0 || conv > maxConversion:
+		return "a part above its cap"
+	case net+fee+conv != amount: // cannot overflow: each part is bounded
+		return "the parts do not add up to " + d.Amount
+	case o.To != d.CreditsTo || o.To == [32]byte{}:
+		return "another recipient"
+	case o.MaxCsPrice != cert.ClampMaxPrice(price):
+		return "another maxCsPrice"
+	}
+	return ""
+}

@@ -1,0 +1,267 @@
+// Package loops holds the relayer's duties, one step function each, run in turn by the relayer's cycle. A step reads
+// the chains through Env, signs only through the pipeline and keeps its own cursors in the store, so that it can be
+// run again at any time.
+package loops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"slices"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/mr-tron/base58"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
+	"github.com/CreditsCommunity/bridge/relayer/internal/config"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
+	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+// The alarms the loops raise in Env.Alarms, beside those of the pipeline.
+const (
+	AlarmEvmDisagree    = "evm-disagree"
+	AlarmDepositGap     = "deposit-gap"     // a deposit the vault counts is in no source's logs
+	AlarmDepositInvalid = "deposit-invalid" // a deposit no certificate takes; it is left unsigned
+	AlarmMintMismatch   = "mint-mismatch"
+	AlarmMintDiffers    = "mint-differs" // the minted data is not what this relayer signed
+	AlarmOrderDiffers   = "order-differs"
+	AlarmOrderMissing   = "order-missing" // Mint no longer holds the order and the archive lacks it
+	AlarmCertConflict   = pipeline.AlarmCertConflict
+)
+
+// StoreAPI is what the loops keep in the relayer's store; *store.Store is one.
+type StoreAPI interface {
+	Cursor(cursor string) (uint64, error)
+	SetCursor(cursor string, v uint64) error
+	RecordMint(id uint64, hash [32]byte) error
+	Cert(t cert.Type, key string) (store.CertRecord, bool, error)
+	PutRecord(src string, id uint64, rec []byte, seq int64, final bool) error
+	Record(src string, id uint64) (rec []byte, seq int64, final, ok bool, err error)
+	PutReport(key string, data []byte) error
+	Report(key string) ([]byte, bool, error)
+	Intent(key string, hash [32]byte, atMs int64) (bool, error)
+	IntentState(key string) (store.IntentStatus, bool, error)
+	SetIntentState(key string, state store.IntentStatus) error
+}
+
+var _ StoreAPI = (*store.Store)(nil)
+
+// SelfInfo is who this relayer is.
+type SelfInfo struct {
+	NodeWallet [32]byte
+	Signer     common.Address
+	RelayerID  uint64
+	// MemberIndex is this relayer's place, in signer order (the bit of the contracts' masks), in each target's copy
+	// that holds it. Refreshed each cycle.
+	MemberIndex map[cert.Target]int
+}
+
+// CycleView is what Refresh reads of the contracts once a cycle.
+type CycleView struct {
+	NowMs         int64 // time of the node's last block; getTime is a paid read
+	RegistryState string
+	// TokenPause is read here and nowhere else in the loops: it can cost a paid read.
+	TokenPause        contracts.PauseState
+	MintMismatch      *contracts.Mismatch
+	Blocked           bool
+	BlockDepositLimit *uint64
+	Copies            map[cert.Target]contracts.CopySet
+	RegistryNonce     uint64
+	Genesis           *cert.GenesisValues // no contract shows these; the genesis command gives them (Task 32)
+}
+
+// Env is what the loops work with: the dependencies, and the values of the cycle.
+type Env struct {
+	Self      SelfInfo
+	Ten       contracts.Ten
+	Chain     credits.Chain
+	Watch     *credits.Watch
+	Polygon   *evm.Multi
+	Vault     evm.VaultReader
+	Submitter evm.Submitter
+	Pipe      *pipeline.Pipeline
+	Store     StoreAPI
+	Pub       *publish.Publisher
+	Peers     publish.PeerFetcher
+	Signer    *keys.ECKey
+	Clock     clock.Clock
+	Rand      *rand.Rand
+	Faults    faults.Set
+	Version   string
+	Cfg       config.Config
+	Log       *slog.Logger
+
+	// Refreshed each cycle; all zero after a failed Refresh.
+	View      CycleView
+	Health    credits.Health
+	Finalized *types.Header
+	// WatchdogOK is false after Refresh; only the watchdog (spec 7.5) sets it, later in the same cycle.
+	WatchdogOK bool
+	Alarms     []string
+}
+
+func (e *Env) log() *slog.Logger {
+	if e.Log == nil {
+		return slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return e.Log
+}
+
+// alarm raises name for this cycle.
+func (e *Env) alarm(name string, args ...any) {
+	e.log().Error("alarm "+name, args...)
+	if !slices.Contains(e.Alarms, name) {
+		e.Alarms = append(e.Alarms, name)
+	}
+}
+
+// evmError raises evm-disagree for a disagreement of the sources.
+func (e *Env) evmError(err error) error {
+	if errors.Is(err, evm.ErrDisagree) {
+		e.alarm(AlarmEvmDisagree, "error", err)
+	}
+	return fmt.Errorf("loops: %w", err)
+}
+
+// Refresh reads the values of a cycle. It empties them first, so that after an error none looks fresh.
+func (e *Env) Refresh(ctx context.Context) error {
+	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
+	e.Self.MemberIndex = nil
+	health, err := e.Watch.Update(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	finalized, err := e.Polygon.CommonFinalized(ctx)
+	if err != nil {
+		return e.evmError(err)
+	}
+	view, index, err := e.readView(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	view.NowMs = health.HeadTimeMs
+	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
+	if view.MintMismatch != nil {
+		e.alarm(AlarmMintMismatch, "depositId", view.MintMismatch.DepositID)
+	}
+	return nil
+}
+
+func (e *Env) readView(ctx context.Context) (v CycleView, index map[cert.Target]int, err error) {
+	v.Copies, index = map[cert.Target]contracts.CopySet{}, map[cert.Target]int{}
+	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+		c := e.Ten.Target(t)
+		if c == nil {
+			continue
+		}
+		set, err := c.CopySet(ctx, -1)
+		if err != nil {
+			return v, nil, fmt.Errorf("signer set of %s: %w", t, err)
+		}
+		v.Copies[t] = set
+		members := slices.Clone(set.Members)
+		slices.SortFunc(members, func(a, b cert.Member) int { return a.Signer.Cmp(b.Signer) })
+		if i := slices.IndexFunc(members, func(m cert.Member) bool { return m.Signer == e.Self.Signer }); i >= 0 {
+			index[t] = i
+		}
+	}
+	v.RegistryNonce = v.Copies[cert.TargetRegistry].Nonce
+	if r := e.Ten.Registry; r != nil {
+		raw, err := r.StateRaw(ctx)
+		if err != nil {
+			return v, nil, err
+		}
+		if v.RegistryState, err = contracts.ParseRegistryState(raw); err != nil {
+			return v, nil, err
+		}
+	}
+	if m := e.Ten.Mint; m != nil {
+		raw, err := m.StateRaw(ctx)
+		if err != nil {
+			return v, nil, err
+		}
+		state, err := contracts.ParseMintState(raw)
+		if err != nil {
+			return v, nil, err
+		}
+		v.Blocked, v.BlockDepositLimit = state.Blocked, state.BlockDepositLimit
+		mismatch, open, err := m.Mismatch(ctx)
+		if err != nil {
+			return v, nil, err
+		}
+		if open {
+			v.MintMismatch = &mismatch
+		}
+	}
+	if t := e.Ten.Token; t != nil {
+		if v.TokenPause, err = t.Pause(ctx); err != nil {
+			return v, nil, err
+		}
+	}
+	return v, index, nil
+}
+
+// CanSign is the watchdog rule of spec 7.5: while it fails only Burn, SignerSet and the decisions that lower risk are
+// signed.
+func (e *Env) CanSign(t cert.Type, riskLowering bool) bool {
+	return e.WatchdogOK || t == cert.Burn || t == cert.SignerSet || t == cert.Decision && riskLowering
+}
+
+// deepSeq is the newest Credits block whose facts may be relied on; ok is false while nothing may be signed (the
+// node not in sync, or an uncertain block seen lately; spec 7.4).
+func (e *Env) deepSeq() (int64, bool) {
+	seq := e.Health.Head - e.Cfg.Credits.Confirmations
+	return seq, e.Health.SafeToSign(seq)
+}
+
+// deepTimeMs is the block time of deepSeq.
+func (e *Env) deepTimeMs(ctx context.Context) (int64, bool, error) {
+	seq, ok := e.deepSeq()
+	if !ok {
+		return 0, false, nil
+	}
+	b, err := e.Chain.Block(ctx, seq)
+	if err != nil {
+		return 0, false, fmt.Errorf("loops: block %d: %w", seq, err)
+	}
+	return b.TimeMs, true, nil
+}
+
+// signed is this relayer's signed certificate (t, key).
+func (e *Env) signed(t cert.Type, key string) (store.CertRecord, bool, error) {
+	rec, ok, err := e.Store.Cert(t, key)
+	if err != nil {
+		return store.CertRecord{}, false, fmt.Errorf("loops: %w", err)
+	}
+	return rec, ok && rec.Sig != ([65]byte{}), nil
+}
+
+// bridge is the bridge of every certificate: Registry's key, from the configuration.
+func (e *Env) bridge() [32]byte { return key32(e.Cfg.Contracts.Registry) }
+
+func (e *Env) mintAddress() [32]byte { return key32(e.Cfg.Contracts.Mint) }
+
+// key32 is a base58 key the configuration's validation accepted.
+func key32(s string) (k [32]byte) {
+	b, err := base58.Decode(s)
+	if err == nil && len(b) == len(k) {
+		copy(k[:], b)
+	}
+	return k
+}
+
+func vaultAddress(e *Env) common.Address { return common.HexToAddress(e.Cfg.Polygon.Vault) }
+
+func outcomeUnknown(err error) bool { return errors.Is(err, credits.ErrOutcomeUnknown) }

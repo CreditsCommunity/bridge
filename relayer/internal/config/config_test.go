@@ -165,6 +165,9 @@ func TestValidateRejects(t *testing.T) {
 		{"chain id", "chain_id", func(c *Config) { c.Polygon.ChainID = 0 }},
 		{"log window", "log_window", func(c *Config) { c.Polygon.LogWindow = 0 }},
 		{"vault", "polygon.vault", func(c *Config) { c.Polygon.Vault = "0x12" }},
+		{"deploy block", "polygon.vault_deploy_block", func(c *Config) {
+			c.Polygon.Vault = "0x2222222222222222222222222222222222222222"
+		}},
 		{"wallet", "polygon_wallet", func(c *Config) { c.Polygon.PolygonWallet = "" }},
 		{"zero wallet", "polygon_wallet", func(c *Config) { c.Polygon.PolygonWallet = "0x0000000000000000000000000000000000000000" }},
 		{"node api", "node_api", func(c *Config) { c.Credits.NodeAPI = "127.0.0.1" }},

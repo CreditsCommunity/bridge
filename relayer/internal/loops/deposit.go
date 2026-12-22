@@ -1,0 +1,322 @@
+package loops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"strconv"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+)
+
+const (
+	// depositWindow is the ids above the vault view's nextDepositId and above mintedBelow that Mint takes.
+	depositWindow = 256
+	// maxDeposit is the largest amount Mint and Token take (the vault's largest cap), in 10^-6 USDC.
+	maxDeposit = 1_000_000_000_000
+	// reportWindowMs is the time after a mint in which a signature counts for participation.
+	reportWindowMs = 600_000
+	// reportScan bounds the ids one ReportMintStep looks at.
+	reportScan = 512
+
+	// curNextMintToReport is the lowest deposit id whose mint record is not archived yet.
+	curNextMintToReport = "nextMintToReport"
+)
+
+// deposit is what the relayer keeps of a finalized Deposit log, to check Mint's order against.
+type deposit struct {
+	CreditsTo  [32]byte `json:"creditsTo"`
+	Amount     string   `json:"amount"` // 10^-6 USDC, as large as the log says
+	MaxCsPrice string   `json:"maxCsPrice"`
+	TxHash     [32]byte `json:"txHash"`
+	Block      uint64   `json:"block"`
+}
+
+func depositReport(id uint64) string { return "deposit/" + strconv.FormatUint(id, 10) }
+
+// keepDeposit stores the deposit once; a finalized deposit never changes, so another one for the id is an error.
+func (e *Env) keepDeposit(d evm.Deposit) (same bool, err error) {
+	data, err := json.Marshal(deposit{d.CreditsTo, d.Amount.String(), d.MaxCsPrice.String(), d.TxHash, d.Block})
+	if err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	old, ok, err := e.Store.Report(depositReport(d.ID))
+	if err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	if ok {
+		return string(old) == string(data), nil
+	}
+	if err := e.Store.PutReport(depositReport(d.ID), data); err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	return true, nil
+}
+
+// mintFact is the Mint of a deposit; wrong adds one unit (fault wrong-mint). A deposit no certificate takes is an
+// error: the vault refuses each of these, so one means a broken or lying source.
+func mintFact(d evm.Deposit, wrong bool) (cert.Fact, error) {
+	switch {
+	case d.Amount.Sign() <= 0 || d.Amount.Cmp(big.NewInt(maxDeposit)) > 0:
+		return cert.Fact{}, fmt.Errorf("amount %s", d.Amount)
+	case d.CreditsTo == [32]byte{}:
+		return cert.Fact{}, errors.New("creditsTo is zero, the EXCHANGE account")
+	case !d.MaxCsPrice.IsUint64():
+		return cert.Fact{}, fmt.Errorf("maxCsPrice %s", d.MaxCsPrice)
+	}
+	amount := d.Amount.Int64()
+	if wrong {
+		amount++
+	}
+	return cert.NewMint(d.ID, d.CreditsTo, units.CsUSDC(amount), cert.ClampMaxPrice(d.MaxCsPrice.Uint64()), d.TxHash)
+}
+
+// depositRun is what one DepositStep works with.
+type depositRun struct {
+	vaultNext   uint64 // the vault's nextDepositId at the finalized block
+	viewNext    uint64 // of Mint's vault view
+	mintedBelow uint64
+	deepMs      int64
+	cursor      uint64
+	advancing   bool // every id from the cursor on is minted deep so far
+}
+
+// DepositStep signs the Mint of each finalized deposit not yet minted (spec 7.3): ids in order, none skipped, within
+// Mint's window. The cursor passes an id once it is minted deep.
+func DepositStep(ctx context.Context, e *Env) error {
+	deepMs, ok, err := e.deepTimeMs(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok || !e.CanSign(cert.Mint, false) || e.View.RegistryState != "Normal" || e.View.MintMismatch != nil ||
+		e.Finalized == nil || e.Ten.Mint == nil {
+		return nil
+	}
+	fin := e.Finalized.Number.Uint64()
+	values, err := e.Vault.Values(ctx, fin)
+	if err != nil {
+		return e.evmError(err)
+	}
+	cursor, err := e.Store.Cursor(store.CurNextDeposit)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	scanFrom, err := e.Store.Cursor(store.CurPolygonScanFrom)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if values.NextDepositID <= cursor {
+		// no deposit up to fin waits: the next one is in a later block
+		if values.NextDepositID == cursor && fin+1 > scanFrom {
+			if err := e.Store.SetCursor(store.CurPolygonScanFrom, fin+1); err != nil {
+				return fmt.Errorf("loops: %w", err)
+			}
+		}
+		return nil
+	}
+	run := &depositRun{vaultNext: values.NextDepositID, deepMs: deepMs, cursor: cursor, advancing: true}
+	// before the first vault view Mint's nextDepositId is 0
+	view, _, err := e.Ten.Mint.VaultView(ctx)
+	if err != nil && !errors.Is(err, contracts.ErrNoRecord) {
+		return fmt.Errorf("loops: %w", err)
+	}
+	run.viewNext = view.NextDepositID
+	if run.mintedBelow, err = e.Ten.Mint.MintedBelow(ctx); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+
+	vault := vaultAddress(e)
+	window := max(e.Cfg.Polygon.LogWindow, 1)
+	expected := cursor
+	// window by window, so that a range the sources do not agree on holds up only what is in it and after it
+	for from := max(scanFrom, e.Cfg.Polygon.VaultDeployBlock); from <= fin && expected < run.vaultNext; {
+		to := from + min(window-1, fin-from)
+		found, err := e.Polygon.Deposits(ctx, vault, from, to, window)
+		if err != nil {
+			return e.evmError(err)
+		}
+		batch, err := evm.ContiguousFrom(found, expected)
+		if errors.Is(err, evm.ErrGap) {
+			e.alarm(AlarmDepositGap, "from", expected, "error", err)
+		}
+		if err != nil {
+			return e.evmError(err)
+		}
+		for _, d := range batch {
+			stop, err := e.deposit(ctx, run, d)
+			if stop || err != nil {
+				return err
+			}
+			expected++
+		}
+		from = to + 1
+	}
+	if expected < run.vaultNext {
+		e.alarm(AlarmDepositGap, "from", expected, "vaultNextDepositId", run.vaultNext)
+		return fmt.Errorf("loops: %w: deposit %d is in no log", evm.ErrGap, expected)
+	}
+	return nil
+}
+
+// deposit handles one deposit; stop ends the step: this one and every later one wait.
+func (e *Env) deposit(ctx context.Context, run *depositRun, d evm.Deposit) (stop bool, err error) {
+	if d.ID >= run.vaultNext {
+		e.alarm(AlarmDepositInvalid, "depositId", d.ID, "vaultNextDepositId", run.vaultNext)
+		return true, nil
+	}
+	same, err := e.keepDeposit(d)
+	if err != nil {
+		return true, err
+	}
+	if !same {
+		e.alarm(AlarmDepositInvalid, "depositId", d.ID, "error", "not the deposit seen before")
+		run.advancing = false
+		return false, nil
+	}
+	rec, err := e.Ten.Mint.MintRecord(ctx, d.ID)
+	if err != nil {
+		return true, fmt.Errorf("loops: %w", err)
+	}
+	if rec.Status == 1 || rec.Status == 2 {
+		// an evicted record (2) is 256 mints old
+		if run.advancing = run.advancing && (rec.Status == 2 || rec.TimeMs <= run.deepMs); !run.advancing {
+			return false, nil
+		}
+		if err := e.Store.SetCursor(store.CurNextDeposit, d.ID+1); err != nil {
+			return true, fmt.Errorf("loops: %w", err)
+		}
+		if err := e.Store.SetCursor(store.CurPolygonScanFrom, d.Block); err != nil {
+			return true, fmt.Errorf("loops: %w", err)
+		}
+		return false, nil
+	}
+	run.advancing = false
+	limit := e.View.BlockDepositLimit
+	if d.ID >= run.viewNext+depositWindow || d.ID >= run.mintedBelow+depositWindow ||
+		e.View.Blocked && limit != nil && d.ID >= *limit {
+		return true, nil
+	}
+	f, err := mintFact(d, e.Faults.Has(faults.WrongMint))
+	if err != nil {
+		e.alarm(AlarmDepositInvalid, "depositId", d.ID, "error", err)
+		return false, nil
+	}
+	err = e.Store.RecordMint(d.ID, f.StructHash(e.bridge()))
+	if err == nil {
+		err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Targets: []cert.Target{cert.TargetMint}})
+	}
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		e.alarm(AlarmCertConflict, "depositId", d.ID, "error", err)
+		return false, nil
+	case errors.Is(err, pipeline.ErrQueueFull):
+		return true, nil
+	case err != nil:
+		return true, fmt.Errorf("loops: mint %d: %w", d.ID, err)
+	}
+	return false, nil
+}
+
+// ReportMintStep reports to Mint this relayer's signature of a mint whose record lacks it (spec 7.3 step 5): within
+// 10 minutes of the mint for participation, and at any age when Mint minted other data (the witness, spec 5.5b). It
+// archives every mint record once its 10 minutes are over (the participation counts, Task 29).
+func ReportMintStep(ctx context.Context, e *Env) error {
+	deepMs, ok, err := e.deepTimeMs(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok || e.Finalized == nil || e.Ten.Mint == nil {
+		return nil
+	}
+	values, err := e.Vault.Values(ctx, e.Finalized.Number.Uint64())
+	if err != nil {
+		return e.evmError(err)
+	}
+	cursor, err := e.Store.Cursor(curNextMintToReport)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	advancing := true
+	var errs []error
+	for id := cursor; id < min(values.NextDepositID, cursor+reportScan); id++ {
+		done, err := e.reportMint(ctx, id, deepMs)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("loops: report of mint %d: %w", id, err))
+		}
+		if advancing = advancing && done; advancing {
+			if err := e.Store.SetCursor(curNextMintToReport, id+1); err != nil {
+				return fmt.Errorf("loops: %w", err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reportMint handles one deposit id; done means nothing is left to do for it.
+func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done bool, err error) {
+	if _, _, final, ok, err := e.Store.Record("mints", id); err != nil || ok && final {
+		return err == nil, err
+	}
+	rec, err := e.Ten.Mint.MintRecord(ctx, id)
+	if err != nil || rec.Status != 1 {
+		return err == nil && rec.Status == 2, err
+	}
+	over := e.View.NowMs-rec.TimeMs > reportWindowMs
+	if err := e.report(ctx, rec, !over); err != nil {
+		return false, err
+	}
+	if !over || rec.TimeMs > deepMs {
+		return false, nil
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return false, err
+	}
+	return true, e.Store.PutRecord("mints", id, data, 0, true)
+}
+
+// report sends reportMintSigs once, if this relayer signed the id and its bit is in neither mask.
+func (e *Env) report(ctx context.Context, rec contracts.MintRecord, inTime bool) error {
+	key := strconv.FormatUint(rec.ID, 10)
+	mine, ok, err := e.signed(cert.Mint, key)
+	if err != nil || !ok {
+		return err
+	}
+	other := mine.Hash != rec.Hash
+	if other {
+		e.alarm(AlarmMintDiffers, "depositId", rec.ID)
+	}
+	i, member := e.Self.MemberIndex[cert.TargetMint]
+	if !member || (rec.Mask|rec.OtherMask)&(1<<i) != 0 || !inTime && !other {
+		return nil
+	}
+	f, err := cert.Parse(cert.Mint, mine.Fields, mine.Payload)
+	if err != nil {
+		return err
+	}
+	name := "report/" + key
+	fresh, err := e.Store.Intent(name, mine.Hash, e.View.NowMs)
+	if err != nil {
+		return err
+	}
+	if !fresh {
+		state, _, err := e.Store.IntentState(name)
+		if err != nil || state != store.IntentPending {
+			return err
+		}
+	}
+	_, err = e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{mine.Sig})
+	if err != nil && !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err) {
+		return err // nothing was sent: again next cycle
+	}
+	// a fee may have been paid: never twice
+	return errors.Join(err, e.Store.SetIntentState(name, store.IntentSent))
+}

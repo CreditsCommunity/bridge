@@ -11,10 +11,15 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
@@ -27,6 +32,9 @@ var ctx = context.Background()
 // watched is the block hashes a relayer's watch is primed with: more than proofDepth + 2 x confirmations.
 const watched = 130
 
+// deployBlock is the Polygon block of the simulated vault's start.
+const deployBlock = 50_000_000
+
 // env is one relayer.
 type env struct {
 	I     int
@@ -37,6 +45,10 @@ type env struct {
 	Peers publish.PeerFetcher
 	Pipe  *pipeline.Pipeline
 	Rand  *rand.Rand
+	// L is the loops' environment over the same parts; Faults and Signer go into both.
+	L      *loops.Env
+	Faults faults.Set
+	urls   map[common.Address]string
 }
 
 type cluster struct {
@@ -63,20 +75,44 @@ func newCluster(t *testing.T, n int) *cluster {
 		pub, err := publish.New(filepath.Join(dir, "pub"), w.ChainID(), w.Bridge())
 		must(t, err)
 		e := &env{I: i, W: w, Ten: w.Ten(i), Store: st, Pub: pub, Peers: clusterPeers{c: c},
-			Rand: rand.New(rand.NewSource(int64(i)))}
-		e.Pipe = pipeline.New(pipeline.Deps{
-			Store: st, Pub: pub, Peers: e.Peers,
-			Ten:     func() contracts.Ten { return e.Ten },
-			Balance: func(ctx context.Context) (units.CS, error) { return w.Chain().Balance(ctx, id.NodeWallet) },
-			Vault:   w.VaultAddress(), ChainID: w.ChainID(), Bridge: w.Bridge(), Signer: id.Signer,
-			Self: id.NodeWallet, Clock: w.Clock, Rand: e.Rand,
-			Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
-				PostAfter: config.Duration{Duration: 2 * time.Minute}},
-			MemberURLs: func() map[common.Address]string { return urls },
-		})
+			Rand: rand.New(rand.NewSource(int64(i))), urls: urls}
+		e.start(t)
 		c.Envs = append(c.Envs, e)
 	}
 	return c
+}
+
+// start makes the relayer's pipeline and loop environment over its store, as a (re)started process does.
+func (e *env) start(t *testing.T) {
+	t.Helper()
+	w, id := e.W, e.W.Identities[e.I]
+	e.Pipe = pipeline.New(pipeline.Deps{
+		Store: e.Store, Pub: e.Pub, Peers: e.Peers,
+		Ten:     func() contracts.Ten { return e.Ten },
+		Balance: func(ctx context.Context) (units.CS, error) { return w.Chain().Balance(ctx, id.NodeWallet) },
+		Vault:   w.VaultAddress(), ChainID: w.ChainID(), Bridge: w.Bridge(), Signer: id.Signer,
+		Self: id.NodeWallet, Clock: w.Clock, Rand: e.Rand, Faults: e.Faults,
+		Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
+			PostAfter: config.Duration{Duration: 2 * time.Minute}},
+		MemberURLs: func() map[common.Address]string { return e.urls },
+	})
+	polygon, err := evm.NewMulti([]evm.Source{w.Source(0), w.Source(1)})
+	must(t, err)
+	mint := w.Address(cert.TargetMint)
+	var cfg config.Config
+	cfg.Credits.Confirmations = 10
+	cfg.Contracts.Mint = base58.Encode(mint[:])
+	bridge := w.Bridge()
+	cfg.Contracts.Registry = base58.Encode(bridge[:])
+	cfg.Polygon.Vault = w.VaultAddress().Hex()
+	cfg.Polygon.VaultDeployBlock = deployBlock
+	cfg.Polygon.LogWindow = 5000
+	e.L = &loops.Env{
+		Self: loops.SelfInfo{NodeWallet: id.NodeWallet, Signer: id.Signer.Address()},
+		Ten:  e.Ten, Chain: w.Chain(), Watch: credits.NewWatch(w.Chain(), e.Store, 10, 100, w.Clock.Now),
+		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(e.I), Pipe: e.Pipe, Store: e.Store,
+		Pub: e.Pub, Peers: e.Peers, Signer: id.Signer, Clock: w.Clock, Rand: e.Rand, Faults: e.Faults, Cfg: cfg,
+	}
 }
 
 // clusterPeers serves the files of the relayer of a URL.

@@ -36,6 +36,9 @@ gov = ""
 chain_id = 80002
 # Address of the UsdcVault contract; empty before the genesis.
 vault = ""
+# Block the vault was deployed in (required with vault): the deposit scan
+# starts there. A higher value raises the alarm deposit-gap.
+vault_deploy_block = 0
 # At least two independent RPC sources; they must agree.
 rpc = [
   "https://rpc-amoy.polygon.technology",

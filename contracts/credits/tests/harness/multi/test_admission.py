@@ -6,6 +6,7 @@ import json
 from decimal import Decimal
 
 import contract as cm
+from relay import invariants
 from relay.bridge import Relayer
 from relay.world import World
 
@@ -168,3 +169,40 @@ def test_squatters_cannot_keep_an_honest_applicant_out(deploy, clock):
     w.sim.pump()
     assert w["Registry"].ok(cm.key("m-anyone"), "activate", cm.L(rid)) == "Active"
     w.settle()
+
+
+def test_late_vote_outcome_of_a_displaced_application(deploy, clock):
+    """I-4, the relay window: a vote passes in Tally, the record is displaced in Registry before the VoteOutcome arrives.
+    Registry refuses it and nothing comes back; Tally has counted it on `voteOutcomes`, so that channel stays one record
+    behind at Registry (as for an application cancelled with its outcome in flight)."""
+    w = World(deploy, clock)
+    w.settle()
+    voter_keys = [cm.key(f"m-voter-{i}") for i in range(3)]
+    for k in voter_keys:
+        w["Tally"].ok(k, "registerVoter")
+    clock.advance(seconds=1)
+    attest_voters(w, voter_keys)
+    clock.advance(seconds=1)
+    env = w.b.reg_env
+    squat = [Relayer(f"late-{i}") for i in range(8)]
+    w.sim.watch(*squat)
+    ids = [env.apply(s) for s in squat]
+    w.settle()
+    clock.advance(days=3)
+    for k in voter_keys[:2]:
+        w["Tally"].ok(k, "voteApplication", cm.L(ids[0]), cm.B(True))
+    for r in w.b.relayers[:2]:
+        w["Tally"].ok(r.node, "voteApplication", cm.L(ids[0]), cm.B(True))
+    assert w["Tally"].get("getVoteOutcome", cm.L(ids[0])).split("|")[2] == "1"          # passed, not yet relayed
+    a = Relayer("late-honest")
+    w.sim.watch(a)
+    rid = env.apply(a)                                                                  # displaces squat[0]
+    back = env.apply(squat[0])                                                          # its new application
+    log = w.sim.pump()
+    assert not any(x.startswith("VoteOutcome") and x.endswith("-> Registry: applied") for x in log), log
+    assert w["Registry"].get("getRelayer", cm.L(ids[0])) == ""
+    for i in (rid, back):
+        rec = json.loads(w["Registry"].get("getRelayer", cm.L(i)))
+        assert rec["status"] == "Applied", rec
+        assert w["Registry"].ok(cm.key("m-anyone"), "activate", cm.L(i)) == "voting"
+    assert invariants.alignment(w.b)["voteOutcomes"] == "lag 1"

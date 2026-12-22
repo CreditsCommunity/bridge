@@ -1569,6 +1569,10 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   an unlisted application 3 days old gives way to a new one. Wallets are free, so an active attacker can displace its own
   3-day-old records with new wallets: the rule turns a lockout into a race with known opening times (`voteStart` + 3 days). An
   honest applicant that wins once and is listed within 3 days is safe.
+  A vote can pass in Tally before its `VoteOutcome` reaches Registry: until then `passedAt` is 0 and the record can be
+  displaced, so an applicant should meet the four conditions within 3 days of `voteStart` before relying on the vote. The late
+  outcome is refused (`state`): nothing is recorded or revived, and a new application is untouched; Tally has already counted it,
+  so `voteOutcomes` stays one record behind at Registry (as for an application cancelled with its outcome in flight).
 - **Claim slots (I-2).** Buys and conversions leave the last 256 of the 1,024 claim slots to rewards and returned asks; `cancelAsk`
   emits at once. A contract-owned maker could still take reserved slots through evictions (at least 10 CS each; spec §14.2 item 5).
 - **Parked minors.** See the final fix report.

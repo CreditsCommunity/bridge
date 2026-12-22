@@ -3,7 +3,7 @@ that is 3 days into its vote window, never listed by a ConditionsDay and without
 import certs
 import contract as cm
 from renv import APPLIED, CANCELLED, DAY, Env, Relayer
-from test_activate import listed, normal, outcome
+from test_activate import act, listed, majority, normal, outcome
 
 
 def squatters(r, n=8):
@@ -58,6 +58,29 @@ def test_listed_or_passed_is_never_displaced(deploy, clock):
     assert applied(r) == ids[:3] + ids[4:] + [rx]
     listed(r, fs, ids[4:] + [rx])
     r.refused(Relayer("y"), "limit")
+
+
+def test_late_outcome_of_a_displaced_application(deploy, clock):
+    """A vote can pass in Tally before its VoteOutcome reaches Registry, so `passedAt` is still 0 and the record can be
+    displaced. The late outcome is refused (`state`): nothing is recorded, revived or activated, and the wallet's new
+    application (another id and voteStart) is untouched."""
+    r, fs = normal(deploy, clock)
+    ms, ids = squatters(r)
+    vs = r.relayer(ids[0])["voteStart"]
+    clock.advance(days=3)
+    r.apply(Relayer("x"))                                                                  # displaces ms[0]
+    back = r.apply(ms[0])
+    assert r.relayer(back)["voteStart"] == vs + 3 * DAY
+
+    def seen():
+        return r.state(), r.channel("voteOutcomes:target"), r.status(ms[0]), r.relayers()
+    before = seen()
+    r.relay_refused(r.outcome_cert(fs, ids[0], vs, at=vs + DAY, signers=majority(fs)), "state")
+    r.relay_refused(r.outcome_cert(fs, back, vs, at=vs + DAY, signers=majority(fs)), "mismatch")
+    assert seen() == before
+    assert r.c.get("getCertDone", cm.S("VoteOutcome"), cm.S(f"{ids[0]}:{vs}")) == "none"
+    assert r.relayer(ids[0]) == {} and r.relayer(back)["status"] == "Applied"
+    assert act(r, back) == "voting"
 
 
 def test_bootstrap_is_unchanged(deploy, clock):

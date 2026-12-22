@@ -40,9 +40,11 @@ const (
 	AlarmMintDiffers    = "mint-differs"    // Mint minted other data than the deposit's
 	AlarmMintUnreported = "mint-unreported" // Mint evicted the record before the evidence was on it
 	AlarmMintListFull   = "mint-list-full"  // no room for another differing mint
-	AlarmOrderDiffers   = "order-differs"
-	AlarmOrderMissing   = "order-missing" // Mint no longer holds the order and the archive lacks it
-	AlarmCertConflict   = pipeline.AlarmCertConflict
+	// AlarmHistoryIncomplete: Mint's history is not scanned through, so a resolved conflict may not be known yet.
+	AlarmHistoryIncomplete = "mint-history-incomplete"
+	AlarmOrderDiffers      = "order-differs"
+	AlarmOrderMissing      = "order-missing" // Mint no longer holds the order and the archive lacks it
+	AlarmCertConflict      = pipeline.AlarmCertConflict
 )
 
 // StoreAPI is what the loops keep in the relayer's store; *store.Store is one.

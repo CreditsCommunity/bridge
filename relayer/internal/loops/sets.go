@@ -462,13 +462,15 @@ func (e *Env) endedBy(ctx context.Context, run *setsRun, signable map[uint64]boo
 // majority of those, no unaccounted key counting. It collects them over the cycles; nothing is asked here.
 func (e *Env) notReady(run *setsRun, n uint64) string {
 	for j := n + 1; j <= run.waived[n]; j++ {
-		before := run.sets[j-1]
-		if before == nil {
-			return fmt.Sprintf("set %d cannot be read", j-1)
+		// a set that cannot be read, or whose data are not those of its recorded hash, has no certificate
+		before, next := run.sets[j-1], run.sets[j]
+		if before == nil || next == nil {
+			return fmt.Sprintf("set %d or the one before it cannot be read", j)
 		}
 		accounted := slices.DeleteFunc(slices.Clone(before.members), func(m cert.Member) bool { return run.bad[m.Signer] })
 		need := cert.ThresholdsOf(len(before.members)).Majority
-		if have := e.Pipe.Signatures(cert.SignerSet, strconv.FormatUint(j, 10), accounted); have < need {
+		have := e.Pipe.Signatures(cert.SignerSet, strconv.FormatUint(j, 10), next.fact.StructHash(e.bridge()), accounted)
+		if have < need {
 			return fmt.Sprintf("set %d has %d of %d signatures", j, have, need)
 		}
 	}

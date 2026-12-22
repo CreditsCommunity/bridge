@@ -884,8 +884,9 @@ func TestEachLaterSetIsCountedOnTheSetBeforeIt(t *testing.T) {
 	}
 }
 
-// The case that stalled: relayers 0, 1 and 2 hold a majority of the copy's set for set 2, one of them of a member set
-// 1 does not count; relayer 3 signs later and is still asked.
+// The case that stalled: a member of the current copy (relayer 1, with its old key, which set 1 does not count) signs
+// the later set before the others publish, so relayers 0, 1 and 2 hold a majority of the copy's set for set 2;
+// relayer 3 signs later, is still asked, and the certificate completes.
 func TestLateSignerStillEndsTheWait(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 4)
@@ -927,7 +928,47 @@ func TestMemberOfTheSetBeforeInNoCopyIsAsked(t *testing.T) {
 	c.deepSets(t, c.Envs[0], one)
 	must(t, c.Envs[0].Pipe.Collect(ctx))
 	member := []cert.Member{{Signer: key.Address(), NodeWallet: c.W.Identities[1].NodeWallet}}
-	if got := c.Envs[0].Pipe.Signatures(cert.SignerSet, "2", member); got != 1 {
+	if got := c.Envs[0].Pipe.Signatures(cert.SignerSet, "2", c.setFact(t, 2).StructHash(c.W.Bridge()), member); got != 1 {
 		t.Fatal(got)
+	}
+}
+
+// redone is Registry after a replaced block: the set of nonce was recorded anew without its last member.
+type redone struct {
+	contracts.Registry
+	nonce  uint64
+	bridge [32]byte
+}
+
+func (r redone) SignerSetRecord(ctx context.Context, n int64) (contracts.SetRecord, bool, error) {
+	v, ok, err := r.Registry.SignerSetRecord(ctx, n)
+	if err != nil || !ok || uint64(n) != r.nonce {
+		return v, ok, err
+	}
+	v.Members = v.Members[:len(v.Members)-1]
+	f, err := cert.NewSignerSet(v.Nonce, v.Members, true)
+	v.Hash = f.StructHash(r.bridge)
+	return v, ok, err
+}
+
+// Signatures of the set that was recorded before do not make the one recorded now ready.
+func TestSignaturesOfAReplacedRecordDoNotCount(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.memberWithBadKeyLeaves(t)
+	envs := []*env{c.Envs[0], c.Envs[2], c.Envs[3]}
+	c.deepSets(t, envs...)
+	for _, e := range envs {
+		must(t, e.Pipe.Collect(ctx))
+	}
+	e := c.Envs[0]
+	for range 2 {
+		e.refresh(t)
+		e.L.Ten.Registry = redone{c.W.Registry(0), 2, c.W.Bridge()}
+		must(t, loops.SetsStep(ctx, e.L))
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	if e.setSigned(t, 1) || !e.alarm("set-differs") || !e.alarm("set-unbound-key") {
+		t.Fatal(e.L.Alarms)
 	}
 }

@@ -536,12 +536,13 @@ func (p *Pipeline) Pending() []PendingCert {
 }
 
 // Signatures is how many of members have a verified signature held for the queued certificate (t, key), this
-// relayer's included: what SubmitStep would count on a copy of those members. It asks nobody.
-func (p *Pipeline) Signatures(t cert.Type, key string, members []cert.Member) int {
+// relayer's included: what SubmitStep would count on a copy of those members. It asks nobody. hash is the struct hash
+// of the fact meant: signatures of another fact under the same key (a source record replaced since) count nothing.
+func (p *Pipeline) Signatures(t cert.Type, key string, hash [32]byte, members []cert.Member) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.q[id{t, key}]
-	if e == nil {
+	if e == nil || e.hash != hash {
 		return 0
 	}
 	return len(e.of(members))

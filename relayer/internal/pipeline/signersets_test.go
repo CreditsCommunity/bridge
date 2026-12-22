@@ -41,19 +41,22 @@ func TestSignaturesHeldForMembers(t *testing.T) {
 	must(t, err)
 	all := rec.Members
 	n := r.nodes[0]
-	if n.p.Signatures(cert.SignerSet, "1", all) != 0 {
+	if n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(3)), all) != 0 {
 		t.Fatal("not queued")
 	}
 	for _, x := range r.nodes[:2] {
 		must(t, x.p.Sign(ctx, pipeline.Item{Fact: set}))
 	}
-	if n.p.Signatures(cert.SignerSet, "1", all) != 1 {
+	if n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(3)), all) != 1 {
 		t.Fatal("own")
 	}
 	must(t, n.p.Collect(ctx))
-	if n.p.Signatures(cert.SignerSet, "1", all) != 2 || n.p.Signatures(cert.SignerSet, "1", all[2:]) > 1 ||
-		n.p.Signatures(cert.SignerSet, "1", nil) != 0 {
-		t.Fatal(n.p.Signatures(cert.SignerSet, "1", all))
+	if n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(3)), all) != 2 || n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(3)), all[2:]) > 1 ||
+		n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(3)), nil) != 0 {
+		t.Fatal(n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(3)), all))
+	}
+	if n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(2)), all) != 0 {
+		t.Fatal("counted for another fact")
 	}
 }
 
@@ -90,12 +93,12 @@ func TestExtraMembersAreAskedUntilTheySign(t *testing.T) {
 	n.build()
 	r.sign(it, 0, 1, 2)
 	n.collect()
-	if got := n.p.Signatures(cert.SignerSet, "1", all); got != 3 {
+	if got := n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(4)), all); got != 3 {
 		t.Fatal(got)
 	}
 	r.sign(it, 3, 4)
 	n.collect()
-	if got := n.p.Signatures(cert.SignerSet, "1", all); got != 5 {
+	if got := n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(4)), all); got != 5 {
 		t.Fatal(got)
 	}
 	n.run()
@@ -122,7 +125,7 @@ func TestExtraMembersOfAQueuedCertificate(t *testing.T) {
 	n.collect()
 	r.sign(it, 0, 4)
 	n.collect()
-	if got := n.p.Signatures(cert.SignerSet, "1", all); got != 4 {
+	if got := n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(4)), all); got != 4 {
 		t.Fatal(got)
 	}
 }
@@ -157,7 +160,7 @@ func TestHostileExtraMember(t *testing.T) {
 	start := time.Now()
 	n.collect()
 	n.collect()
-	if got := n.p.Signatures(cert.SignerSet, "1", all); got != 4 || time.Since(start) > 3*time.Second {
+	if got := n.p.Signatures(cert.SignerSet, "1", hashOf(r, seq(4)), all); got != 4 || time.Since(start) > 3*time.Second {
 		t.Fatal(got, time.Since(start))
 	}
 }
@@ -170,4 +173,9 @@ func TestTooManyExtraMembers(t *testing.T) {
 	if err := r.nodes[0].p.Sign(ctx, it); err == nil {
 		t.Fatal("taken")
 	}
+}
+
+// hashOf is the struct hash of set 1 of the identities ids.
+func hashOf(r *rig, ids []int) [32]byte {
+	return r.w.SignerSetFact(1, ids, true).StructHash(r.w.Bridge())
 }

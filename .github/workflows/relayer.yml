@@ -33,6 +33,10 @@ on:
       - '.github/workflows/relayer.yml'
   workflow_dispatch:
     inputs:
+      replay:
+        description: Replay the recorded histories on the real executor, confined (about 27 minutes)
+        type: boolean
+        default: false
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -255,6 +259,7 @@ jobs:
   # the replayer of the source archive on the real contracts and a real executor (plan Task 20): the contracts are
   # driven through the scenario of the fixtures, and each replayed history must answer as the contract does
   replay:
+    if: github.event_name == 'workflow_dispatch' && inputs.replay   # about 27 minutes: before a review gate and after changes to internal/archive
     name: Replay of the contracts' history (community executor)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

@@ -1,17 +1,17 @@
 package archive
 
-// What the executor's process is granted: the JDK, the jar with the one library the release ships beside it,
+// What the executor's process is granted: the JDK, the jar with the two others the release ships beside it,
 // and its working directory. Nothing that a manifest, a link or a configuration mistake adds.
 
 import (
 	"archive/zip"
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -44,7 +44,9 @@ func release(t *testing.T, classPath string) (dir, jar string) {
 	must(t, err)
 	jar = filepath.Join(dir, "contract-executor.jar")
 	writeJar(t, jar, classPath)
-	must(t, os.WriteFile(filepath.Join(dir, "sc-api-support.jar"), []byte("library"), 0o600))
+	for _, name := range []string{"contract-executor-core.jar", "sc-api-support.jar"} {
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("library"), 0o600))
+	}
 	return dir, jar
 }
 
@@ -56,7 +58,7 @@ func TestJarGrantsAreAFixedList(t *testing.T) {
 	}
 	got, err := jarFiles(jar)
 	must(t, err)
-	if want := []string{jar, filepath.Join(dir, "sc-api-support.jar")}; strings.Join(got, " ") != strings.Join(want, " ") {
+	if want := []string{jar, filepath.Join(dir, "contract-executor-core.jar"), filepath.Join(dir, "sc-api-support.jar")}; strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("granted %v, want %v", got, want)
 	}
 }
@@ -85,6 +87,11 @@ func TestJarWithAnotherNeedIsRefused(t *testing.T) {
 				p := filepath.Join(dir, "sc-api-support.jar")
 				must(t, os.Remove(p))
 				must(t, os.Mkdir(p, 0o700))
+			}},
+		"an executor without its module": {classPath: "sc-api-support.jar",
+			names: "start the executor in its module form (executor-community-4 and later)",
+			change: func(t *testing.T, dir, _ string) {
+				must(t, os.Remove(filepath.Join(dir, "contract-executor-core.jar")))
 			}},
 		"a symlinked jar": {classPath: "sc-api-support.jar", names: "contract-executor.jar",
 			change: func(t *testing.T, _, jar string) {
@@ -141,8 +148,8 @@ func TestExecutorRefusesGrantsThatReachTheRelayersFiles(t *testing.T) {
 		"a working directory among the published files": {"publish.dir", func(t *testing.T, _ *config.ReplayCfg, c *config.Config) {
 			t.Setenv("TMPDIR", c.Publish.Dir)
 		}},
-		"a key directory under /usr": {"keys.dir", func(t *testing.T, _ *config.ReplayCfg, c *config.Config) {
-			c.Keys.Dir = "/usr/local/relayer/keys"
+		"a key directory among the libraries": {"keys.dir", func(t *testing.T, _ *config.ReplayCfg, c *config.Config) {
+			c.Keys.Dir = "/usr/lib/locale/relayer/keys"
 		}},
 		"no key directory given": {"keys.dir", func(t *testing.T, _ *config.ReplayCfg, c *config.Config) {
 			c.Keys.Dir = ""
@@ -212,9 +219,7 @@ func TestChildUnderTheExecutorRules(t *testing.T) {
 	out, err := os.Create(filepath.Join(work, "out"))
 	must(t, err)
 	defer out.Close()
-	script := fmt.Sprintf(`cat %s; echo; (exec 3<>/dev/tcp/127.0.0.1/%d) && echo STUB
-(exec 3<>/dev/tcp/192.0.2.1/9) && echo OUTSIDE`, key, stubPort)
-	cmd := exec.Command("/bin/bash", "-c", script)
+	cmd := exec.Command(filepath.Join(cfg.JDK, "bin", "java"), "probe", "reach", key, strconv.Itoa(stubPort))
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, []string{"LANG=C"}, out, out
 	done, abi, err := startConfined(cmd, executorConfinement(cfg.JDK, files, work, 1, stubPort))
 	must(t, err)
@@ -222,10 +227,10 @@ func TestChildUnderTheExecutorRules(t *testing.T) {
 	data, err := os.ReadFile(out.Name())
 	must(t, err)
 	got := string(data)
-	if strings.Contains(got, "secret") || !strings.Contains(got, key+": Permission denied") {
+	if strings.Contains(got, "secret") || line(got, "key") != "key: EACCES" {
 		t.Errorf("the key: %s", got)
 	}
-	if !strings.Contains(got, "STUB") {
+	if line(got, "stub") != "stub: ok" {
 		t.Errorf("the stub was not reached: %s", got)
 	}
 	if abi < 4 {
@@ -234,7 +239,7 @@ func TestChildUnderTheExecutorRules(t *testing.T) {
 	}
 	// Landlock rules name ports, not addresses: a connection beyond the loopback is refused because of its
 	// port. One to the stub's own port number elsewhere is not stopped by the kernel.
-	if strings.Contains(got, "OUTSIDE") || !strings.Contains(got, "192.0.2.1/9: Permission denied") {
+	if line(got, "outside") != "outside: EACCES" {
 		t.Errorf("a connection beyond the loopback: %s", got)
 	}
 }

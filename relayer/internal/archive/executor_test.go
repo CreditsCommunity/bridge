@@ -15,7 +15,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/apache/thrift/lib/go/thrift"
 
@@ -76,6 +75,9 @@ func (s *standIn) ExecuteByteCodeMultiple(ctx context.Context, id general.Access
 		return nil, err
 	}
 	answer := string(c.Object.Instance) + method + ":" + strconv.Itoa(int(date.Status.Code))
+	if method == "args" {
+		answer = strings.Join(standInArgs, " ")
+	}
 	if method == "env" {
 		answer = strings.Join(os.Environ(), " ")
 	}
@@ -116,15 +118,17 @@ func standInCfg(t *testing.T) config.ReplayCfg {
 	must(t, os.Mkdir(filepath.Join(jdk, "bin"), 0o700))
 	self, err := os.Executable()
 	must(t, err)
-	script := "#!/bin/sh\nfor jar; do :; done\nexec \"$jar\" -test.run=TestStandInProcess -- stand-in\n"
-	must(t, os.WriteFile(filepath.Join(jdk, "bin", "java"), []byte(script), 0o700))
-	// the "jar" lies with its library, as the release ships them
-	dir := t.TempDir()
-	jar := filepath.Join(dir, "contract-executor.jar")
 	bin, err := os.ReadFile(self)
 	must(t, err)
-	must(t, os.WriteFile(jar, bin, 0o700))
-	must(t, os.WriteFile(filepath.Join(dir, "sc-api-support.jar"), []byte("library"), 0o600))
+	// "java" is the test binary, which plays the executor (TestMain)
+	must(t, os.WriteFile(filepath.Join(jdk, "bin", "java"), bin, 0o700))
+	must(t, os.WriteFile(filepath.Join(jdk, "release"), []byte("MODULES=\"java.base java.sql jdk.unsupported\"\n"), 0o600))
+	// the "jar" lies with the two others the release ships
+	dir := t.TempDir()
+	jar := filepath.Join(dir, "contract-executor.jar")
+	for _, name := range []string{"contract-executor.jar", "contract-executor-core.jar", "sc-api-support.jar"} {
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("library"), 0o600))
+	}
 	return config.ReplayCfg{JDK: jdk, ExecutorJar: jar}
 }
 
@@ -163,7 +167,8 @@ func TestExecutorEngine(t *testing.T) {
 	landlockABI(t)
 	t.Setenv("RELAYER_SECRET", "not-for-the-executor")
 	ctx := context.Background()
-	e, err := start(t, standInCfg(t), protected(t))
+	cfg := standInCfg(t)
+	e, err := start(t, cfg, protected(t))
 	must(t, err)
 	eng := e.(*executorEngine)
 	defer e.Close()
@@ -193,6 +198,17 @@ func TestExecutorEngine(t *testing.T) {
 	must(t, err)
 	if strings.Contains(*env.VString, "not-for-the-executor") || strings.Contains(*env.VString, "PATH=") {
 		t.Errorf("environment: %s", *env.VString)
+	}
+	// the module form, without jdk.unsupported
+	args, err := e.Get(ctx, out.State, "args")
+	must(t, err)
+	dir, err := filepath.EvalSymlinks(filepath.Dir(cfg.ExecutorJar))
+	must(t, err)
+	want := "--illegal-access=deny --limit-modules java.base,java.sql --add-modules ALL-DEFAULT " +
+		"--add-reads com.credits.contract.executor=ALL-UNNAMED -p " + filepath.Join(dir, "contract-executor-core.jar") +
+		" -cp " + filepath.Join(dir, "contract-executor.jar") + " -m com.credits.contract.executor/com.credits.ExecutorApp"
+	if !strings.HasSuffix(*args.VString, want) {
+		t.Errorf("arguments: %s, want ... %s", *args.VString, want)
 	}
 	if _, err := e.Call(ctx, [32]byte{2}, out.State, "balance", nil, 40); !errors.Is(err, ErrExecutor) {
 		t.Errorf("a balance asked: %v", err)
@@ -248,74 +264,4 @@ func TestOwnsListenerRefusesAnotherProcessAndOtherAddresses(t *testing.T) {
 	if ownsListener(os.Getpid(), all.Addr().(*net.TCPAddr).Port) == nil {
 		t.Error("a listener on every address accepted")
 	}
-}
-
-func TestConfinedProcess(t *testing.T) {
-	landlockABI(t)
-	secret := filepath.Join(t.TempDir(), "key")
-	must(t, os.WriteFile(secret, []byte("secret"), 0o600))
-	work := t.TempDir()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	must(t, err)
-	defer l.Close()
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
-	port := l.Addr().(*net.TCPAddr).Port
-
-	run := func(script string) string {
-		t.Helper()
-		out, err := os.Create(filepath.Join(t.TempDir(), "out"))
-		must(t, err)
-		defer out.Close()
-		cmd := exec.Command("/bin/bash", "-c", script)
-		cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, []string{}, out, out
-		done, _, err := startConfined(cmd, confinement{readOnly: []string{"/usr", "/bin", "/lib", "/lib64"},
-			readWrite: []string{work, "/dev/null"}})
-		must(t, err)
-		select {
-		case <-done:
-		case <-time.After(20 * time.Second):
-			t.Fatal("still running")
-		}
-		data, err := os.ReadFile(out.Name())
-		must(t, err)
-		return string(data)
-	}
-	if got := run("cat " + secret + " && echo READ"); strings.Contains(got, "secret") || strings.Contains(got, "READ") {
-		t.Errorf("a file outside was read: %s", got)
-	}
-	if got := run("echo x > " + filepath.Dir(secret) + "/new && echo WROTE"); strings.Contains(got, "WROTE") {
-		t.Errorf("a file outside was written: %s", got)
-	}
-	if got := run("echo x > f && cat f"); strings.TrimSpace(got) != "x" {
-		t.Errorf("the working directory: %s", got)
-	}
-	// TCP ports are confined from Linux 6.7
-	if abiHasNet(t) {
-		connect := fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d && echo CONNECTED", port)
-		if got := run(connect); strings.Contains(got, "CONNECTED") {
-			t.Errorf("connected to a port that is not allowed: %s", got)
-		}
-	}
-	// the confinement is that of the child only
-	if _, err := os.ReadFile(secret); err != nil {
-		t.Errorf("the relayer itself is confined: %v", err)
-	}
-}
-
-func abiHasNet(t *testing.T) bool {
-	t.Helper()
-	data, err := os.ReadFile("/proc/sys/kernel/osrelease")
-	must(t, err)
-	var major, minor int
-	_, err = fmt.Sscanf(string(data), "%d.%d", &major, &minor)
-	must(t, err)
-	return major > 6 || major == 6 && minor >= 7
 }

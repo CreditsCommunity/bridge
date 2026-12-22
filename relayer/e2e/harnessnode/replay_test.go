@@ -27,6 +27,12 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 )
 
+// TestMain lets this binary be the stage of the replay executor, as the relayer's is.
+func TestMain(m *testing.M) {
+	archive.Stage()
+	os.Exit(m.Run())
+}
+
 // deployToken deploys Token with deploy10's deployer (a wave-2 contract: any signer set hash will do for its history)
 // and returns its address and the hash of its classes.
 func deployToken(t *testing.T, addr string, key signer, registry [32]byte) (token [32]byte, classes string) {

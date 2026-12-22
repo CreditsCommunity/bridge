@@ -145,8 +145,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # the node's executor harness and Thrift IDL, as contract.yml
-      NODE_REF: community-v4.2.532-community.16
+      # the node's executor harness and Thrift IDL; its executor is executor-community-4, started in its module form
+      NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
       HARNESS_REQUIRE_EXECUTOR: '1'
       E2E_REQUIRE_ANVIL: '1'
@@ -165,6 +165,9 @@ jobs:
 
       - name: Executors
         uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
 
       - name: Pinned JDK (contracts/credits/tools/jdk.lock)
         uses: actions/cache@v4
@@ -272,7 +275,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      NODE_REF: community-v4.2.532-community.16
+      NODE_REF: community-v4.2.532-community.20.5.2
       REPLAY_REQUIRE: '1'
     steps:
       - uses: actions/checkout@v4
@@ -289,6 +292,9 @@ jobs:
 
       - name: Executors
         uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
 
       - name: Pinned JDK (contracts/credits/tools/jdk.lock)
         uses: actions/cache@v4

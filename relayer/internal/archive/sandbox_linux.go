@@ -1,17 +1,15 @@
 package archive
 
-// The confinement of the executor, without root: Landlock (Linux 5.13; TCP ports from 6.7) and a seccomp
-// filter against unix sockets (seccomp_linux.go). The contract byte
-// code it runs is the reproducible build, and the community executor confines contract code itself; this is
-// what holds the whole JVM away from the relayer's files if either fails.
+// The confinement of the executor, without root: Landlock (Linux 5.13; TCP ports from 6.7; signals and abstract
+// unix sockets from 6.12) and a seccomp filter (seccomp_linux.go), set by the stage on itself (stage.go). The
+// contract byte code it runs is the reproducible build, and the community executor confines contract code
+// itself; this is what holds the whole JVM away from the relayer if either fails.
 
 import (
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
-	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -21,12 +19,24 @@ const ruleNetPort = 2 // LANDLOCK_RULE_NET_PORT
 
 // confinement is all a confined process may do with files and TCP; everything else is refused by the kernel.
 type confinement struct {
-	optional     bool     // on a kernel without Landlock run unconfined instead of failing
-	readOnly     []string // read and execute, files or trees; a missing one is left out
-	readWrite    []string
-	bindPorts    []uint16 // enforced from Linux 6.7 (Landlock ABI 4)
-	connectPorts []uint16
+	Optional     bool     // on a kernel without Landlock run unconfined instead of failing
+	ABI          int      // the Landlock ABI to apply, set by startConfined
+	ReadOnly     []string // read, files or trees; a missing one is left out
+	Execute      []string // files that may be executed, and read
+	ReadWrite    []string
+	BindPorts    []uint16 // enforced from Linux 6.7 (Landlock ABI 4)
+	ConnectPorts []uint16
 }
+
+// rulesetAttr is struct landlock_ruleset_attr up to ABI 6.
+type rulesetAttr struct {
+	fs, net, scoped uint64
+}
+
+const (
+	scopeAbstractUnixSocket = 1 << 0
+	scopeSignal             = 1 << 1
+)
 
 type netPortAttr struct {
 	allowed uint64
@@ -34,8 +44,8 @@ type netPortAttr struct {
 }
 
 const (
-	fsRead = unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR
-	fsV1   = fsRead | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_REMOVE_DIR |
+	fsRead = unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR
+	fsV1   = fsRead | unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_REMOVE_DIR |
 		unix.LANDLOCK_ACCESS_FS_REMOVE_FILE | unix.LANDLOCK_ACCESS_FS_MAKE_CHAR | unix.LANDLOCK_ACCESS_FS_MAKE_DIR |
 		unix.LANDLOCK_ACCESS_FS_MAKE_REG | unix.LANDLOCK_ACCESS_FS_MAKE_SOCK | unix.LANDLOCK_ACCESS_FS_MAKE_FIFO |
 		unix.LANDLOCK_ACCESS_FS_MAKE_BLOCK | unix.LANDLOCK_ACCESS_FS_MAKE_SYM
@@ -61,18 +71,35 @@ func noNewPrivs() error {
 	return nil
 }
 
-// restrictThread confines the calling OS thread, and what it starts, for good, as far as the kernel's ABI goes.
-func restrictThread(c confinement, abi int) error {
-	attr := unix.LandlockRulesetAttr{Access_fs: fsV1}
+// restrictSelf confines the calling OS thread, and what it execs or starts, for good: Landlock as far as the
+// ABI goes, then seccomp, with or without Landlock.
+func restrictSelf(c confinement) error {
+	if err := noNewPrivs(); err != nil {
+		return err
+	}
+	if c.ABI >= 1 {
+		if err := landlock(c, c.ABI); err != nil {
+			return err
+		}
+	}
+	return filterSyscalls()
+}
+
+func landlock(c confinement, abi int) error {
+	attr := rulesetAttr{fs: fsV1}
 	if abi >= 2 {
-		attr.Access_fs |= unix.LANDLOCK_ACCESS_FS_REFER
+		attr.fs |= unix.LANDLOCK_ACCESS_FS_REFER
 	}
 	if abi >= 3 {
-		attr.Access_fs |= unix.LANDLOCK_ACCESS_FS_TRUNCATE
+		attr.fs |= unix.LANDLOCK_ACCESS_FS_TRUNCATE
 	}
-	size := unsafe.Sizeof(attr.Access_fs)
+	size := unsafe.Sizeof(attr.fs)
 	if abi >= 4 {
-		attr.Access_net = unix.LANDLOCK_ACCESS_NET_BIND_TCP | unix.LANDLOCK_ACCESS_NET_CONNECT_TCP
+		attr.net = unix.LANDLOCK_ACCESS_NET_BIND_TCP | unix.LANDLOCK_ACCESS_NET_CONNECT_TCP
+		size += unsafe.Sizeof(attr.net)
+	}
+	if abi >= 6 {
+		attr.scoped = scopeAbstractUnixSocket | scopeSignal
 		size = unsafe.Sizeof(attr)
 	}
 	ruleset, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), size, 0)
@@ -97,21 +124,25 @@ func restrictThread(c confinement, abi int) error {
 		if !info.IsDir() {
 			access &= fsFile
 		}
-		rule := unix.LandlockPathBeneathAttr{Allowed_access: access & attr.Access_fs, Parent_fd: int32(fd)}
+		rule := unix.LandlockPathBeneathAttr{Allowed_access: access & attr.fs, Parent_fd: int32(fd)}
 		if _, _, errno := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, ruleset, unix.LANDLOCK_RULE_PATH_BENEATH,
 			uintptr(unsafe.Pointer(&rule)), 0, 0, 0); errno != 0 {
 			return fmt.Errorf("landlock_add_rule %s: %w", p, errno)
 		}
 		return nil
 	}
-	for _, p := range c.readOnly {
-		if err := path(p, fsRead); err != nil {
-			return err
-		}
-	}
-	for _, p := range c.readWrite {
-		if err := path(p, attr.Access_fs); err != nil {
-			return err
+	for _, grant := range []struct {
+		paths  []string
+		access uint64
+	}{
+		{c.ReadOnly, fsRead},
+		{c.Execute, fsRead | unix.LANDLOCK_ACCESS_FS_EXECUTE},
+		{c.ReadWrite, attr.fs &^ unix.LANDLOCK_ACCESS_FS_EXECUTE},
+	} {
+		for _, p := range grant.paths {
+			if err := path(p, grant.access); err != nil {
+				return err
+			}
 		}
 	}
 	port := func(port uint16, access uint64) error {
@@ -125,12 +156,12 @@ func restrictThread(c confinement, abi int) error {
 		}
 		return nil
 	}
-	for _, p := range c.bindPorts {
+	for _, p := range c.BindPorts {
 		if err := port(p, unix.LANDLOCK_ACCESS_NET_BIND_TCP); err != nil {
 			return err
 		}
 	}
-	for _, p := range c.connectPorts {
+	for _, p := range c.ConnectPorts {
 		if err := port(p, unix.LANDLOCK_ACCESS_NET_CONNECT_TCP); err != nil {
 			return err
 		}
@@ -139,42 +170,4 @@ func restrictThread(c confinement, abi int) error {
 		return fmt.Errorf("landlock_restrict_self: %w", errno)
 	}
 	return nil
-}
-
-// startConfined starts cmd confined to c. done is closed when the process has ended and was reaped. abi is
-// the Landlock ABI applied: 0 is no confinement at all (only when c is optional), below 4 leaves TCP open.
-func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, abi int, err error) {
-	abi = landlockVersion()
-	if abi < 1 && !c.optional {
-		return nil, 0, errors.New("archive: the kernel has no Landlock, so the replay executor cannot be kept " +
-			"from the relayer's files; it is not run (replay.allow_unconfined = true runs it all the same)")
-	}
-	started := make(chan error, 1)
-	ended := make(chan struct{})
-	go func() {
-		// Never unlocked: the thread is confined, so it ends with this goroutine. It must live as long as the
-		// child, which Pdeathsig kills when the thread that started it ends.
-		runtime.LockOSThread()
-		err := noNewPrivs()
-		if err == nil && abi >= 1 {
-			err = restrictThread(c, abi)
-		}
-		// with or without Landlock: no unix socket
-		if err == nil {
-			err = denyUnixSockets()
-		}
-		if err == nil {
-			err = cmd.Start()
-		}
-		started <- err
-		if err != nil {
-			return
-		}
-		_ = cmd.Wait()
-		close(ended)
-	}()
-	if err := <-started; err != nil {
-		return nil, 0, fmt.Errorf("archive: start the confined executor: %w", err)
-	}
-	return ended, abi, nil
 }

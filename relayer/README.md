@@ -127,3 +127,14 @@ If `publish.dir` or `store.path` is elsewhere, list those directories in
 `ReadWritePaths=` and nothing else. If the node's data directory is under
 `/home` or `/root`, `ProtectHome=yes` hides it and the start check fails: use
 `ProtectHome=read-only` there.
+## Certificates
+
+`internal/cert` is the catalogue of the 21 certificates: their canonical `relay` texts, payloads, keys, struct
+hashes and digests, thresholds and targets, checked against `contracts/credits/src/lib/Cert.java`,
+`testvectors/certs.json` and the `signerset-*` vectors of `testvectors/eip712.json`. A `Fact` comes from a
+builder or from `Parse` (for a peer's file or a node's answer); both refuse what is not canonical, and the methods
+of a `Fact` panic on one made any other way.
+
+`Participation` keeps the entry order of the source contract (the members of its copy first); the other payload
+lists are sorted by the builder. `Targets` is empty for a flag pair or participation source that no contract takes.
+

@@ -350,8 +350,8 @@ var actionKind = map[string]string{"cap": "cap", "block": "block", "migration": 
 	"mindeposit": "minDeposit"}
 
 // signAction signs, at the vault's next nonce of kind, the first action by seq after the last applied one that the
-// vault would take at the finalized block; those before it that it would not take are alarmed. A signed message
-// stays while it can be applied; else the other one takes its place, which the vault allows once per nonce.
+// vault would take at the finalized block; those before it that it would not take are alarmed. Another message signed
+// at this nonce gives way to it, so that all relayers end on the same one; the vault takes one per nonce.
 func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.VaultAction, book *actionBook) error {
 	var list []contracts.VaultAction
 	for _, a := range approved {
@@ -395,7 +395,6 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 		return err
 	}
 	var chosen eip712.Message
-	kept := false
 	for _, a := range list {
 		if a.ExecutedAtMs > deepMs {
 			break
@@ -410,22 +409,12 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 			}
 		}
 		if reason := vaultRefusal(m, rules); reason != "" {
-			if chosen == nil {
-				e.alarm(AlarmActionUnusable, "critical", true, "kind", kind, "proposalId", a.ProposalID, "seq", a.Seq,
-					"reason", reason)
-			}
+			e.alarm(AlarmActionUnusable, "critical", true, "kind", kind, "proposalId", a.ProposalID, "seq", a.Seq,
+				"reason", reason)
 			continue
 		}
-		if chosen == nil {
-			chosen = m
-		}
-		if isSigned {
-			hash, _, err := e.hashMessage(m)
-			if err == nil && hash == signed {
-				chosen, kept = m, true
-				break
-			}
-		}
+		chosen = m
+		break
 	}
 	if chosen == nil {
 		return nil
@@ -433,8 +422,12 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 	if !e.CanSign(cert.Decision, kind == "block" || kind == "cap" && lowersCap(chosen, values)) {
 		return nil
 	}
+	hash, _, err := e.hashMessage(chosen)
+	if err != nil {
+		return err
+	}
 	record := e.Store.RecordVaultSig
-	if isSigned && !kept {
+	if isSigned && hash != signed {
 		record = e.Store.ReplaceVaultSig
 	}
 	return e.signAndPublish(kind, nonce, chosen, record)

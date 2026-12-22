@@ -274,6 +274,7 @@ func TestAnActionUsableAgainIsSignedByAll(t *testing.T) {
 	c.cap(t, 3_000, 600)
 	c.update(t, c.Envs[1:]...)
 	c.W.SetVaultCap(5_000*usdc, 1_000*usdc)
+	c.jump(t, time.Minute) // to a finalized block
 	sent := c.sends()
 	c.update(t)
 	c.submitRounds(t)

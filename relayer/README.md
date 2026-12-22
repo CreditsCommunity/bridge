@@ -538,8 +538,9 @@ What the confinement holds:
   `/dev` and `/etc`; write only its working directory. Nothing else of `/usr`, and no other process's `/proc`
   entries. No grant may be, lie in or contain a private or a served path (`config.PrivatePaths`,
   `ServedPaths`), links followed, or the executor does not start;
-- programs (Landlock and seccomp): only the JDK's `bin/java` and the dynamic loader it names can be executed,
-  and no new process can be made, only threads;
+- programs (Landlock and seccomp): of the files on disk only the JDK's `bin/java` and the dynamic loader it
+  names can be executed, and no new process can be made, only threads. Other code the executor manages to load runs
+  under the same confinement;
 - sockets (seccomp): only TCP over IPv4 and IPv6 (no UDP, MPTCP, raw, netlink, unix or other family; a unix
   stream pair is allowed, the JVM needs one), and no TCP Fast Open, which would connect past the port rules;
 - TCP ports (Landlock, kernel 6.7 or later): it may only bind `replay.port` and connect to the port of the

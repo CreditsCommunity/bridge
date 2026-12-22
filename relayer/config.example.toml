@@ -127,6 +127,7 @@ port = 9180
 # (contracts/credits/tools/build.py writes it to report.json); the replay runs no other byte code.
 # Fill in: classes = { token = "...", mint = "...", custody = "...", exchange = "..." }
 classes = {}
-# The executor is confined with Linux Landlock (kernel 5.13; its network from 6.7). On a kernel without it no
-# replay runs unless this is true; then it runs unconfined and raises the alarm replay-unconfined.
+# The executor is confined with Linux Landlock, which needs Linux 6.7 or later. On an older kernel no replay
+# runs unless this is true; then it runs with less protection (it could destroy files of the relayer's user) and
+# raises the alarm replay-unconfined. See "Source archive and replay" in README.md.
 allow_unconfined = false

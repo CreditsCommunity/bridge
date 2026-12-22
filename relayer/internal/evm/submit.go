@@ -593,9 +593,11 @@ type request struct {
 	data []byte
 	// small: a pause whose full limit may fall back to the small one
 	small bool
-	gas   uint64   // the gas limit
-	low   *big.Int // the lowest and highest price the sources give, likewise
-	high  *big.Int
+	// fallback: this is that small offer
+	fallback bool
+	gas      uint64   // the gas limit
+	low      *big.Int // the lowest and highest price the sources give, likewise
+	high     *big.Int
 }
 
 // Submit simulates the call, signs it and offers it to the sources. It was sent
@@ -799,6 +801,12 @@ func (s *submitter) record(q request, tx *types.Transaction) (before *SentTx, er
 		}
 		if q.kind == "pause" && before.Kind != "pause" {
 			s.displaced[before.Nonce] = *before
+		}
+		if before.Kind == "pause" {
+			next.FullPrice = before.FullPrice
+		}
+		if before.ID == q.id {
+			next.Accepted = before.Accepted
 		}
 		next.Hashes = slices.DeleteFunc(slices.Clone(before.Hashes), func(h common.Hash) bool { return h == tx.Hash() })
 	}

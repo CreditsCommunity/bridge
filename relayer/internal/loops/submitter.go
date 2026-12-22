@@ -90,13 +90,22 @@ func (e *Env) keepPauseReady(ctx context.Context) {
 	}
 }
 
-// enough reads what says whether signatures of kind over a message reach what the vault asks of the set: members.
-// The founder rules are the vault's own where they are readable; its simulation refuses the rest at no cost.
-func (e *Env) enough(ctx context.Context, kind string,
-	set []common.Address) (func(eip712.Message, map[common.Address][65]byte) bool, error) {
+// signatures are those to send of the signatures over a message, nil when they do not reach what the vault asks. A
+// signature more never makes a ready update unready.
+type signatures func(eip712.Message, map[common.Address][65]byte) [][65]byte
+
+// ready reads the signatures kind needs of the set: members. The founder rules are the vault's own where they are
+// readable; its simulation refuses the rest at no cost.
+func (e *Env) ready(ctx context.Context, kind string, set []common.Address) (signatures, error) {
 	block := e.Finalized.Number.Uint64()
-	atLeast := func(n int) func(eip712.Message, map[common.Address][65]byte) bool {
-		return func(_ eip712.Message, sigs map[common.Address][65]byte) bool { return len(sigs) >= n }
+	all := func(_ eip712.Message, sigs map[common.Address][65]byte) [][65]byte { return sortedSigs(sigs) }
+	atLeast := func(n int) signatures {
+		return func(m eip712.Message, sigs map[common.Address][65]byte) [][65]byte {
+			if len(sigs) < n {
+				return nil
+			}
+			return all(m, sigs)
+		}
 	}
 	majority := len(set)/2 + 1
 	if kind == vaultSignerSet {
@@ -118,7 +127,7 @@ func (e *Env) enough(ctx context.Context, kind string,
 		return nil, e.evmError(err)
 	}
 	foundersNeeded := foundersIn(founders, set)/2 + 1
-	return func(m eip712.Message, sigs map[common.Address][65]byte) bool {
+	return func(m eip712.Message, sigs map[common.Address][65]byte) [][65]byte {
 		signed := 0
 		for a := range sigs {
 			if slices.Contains(founders, a) {
@@ -126,14 +135,23 @@ func (e *Env) enough(ctx context.Context, kind string,
 			}
 		}
 		switch m := m.(type) {
-		case eip712.FounderRemoval: // the founder alone, or the threshold
-			_, self := sigs[m.Founder]
-			return self && len(sigs) == 1 || len(sigs) >= t
+		case eip712.FounderRemoval:
+			// the founder's own signature removes at once, and only when it is sent alone
+			if sig, self := sigs[m.Founder]; self {
+				return [][65]byte{sig}
+			}
+			return atLeast(t)(m, sigs)
 		case eip712.FounderRemovalCancel:
-			return signed >= foundersNeeded
+			if signed >= foundersNeeded {
+				return all(m, sigs)
+			}
+			return nil
 		}
 		// the founders' majority, or in fallback mode that of the set
-		return signed >= foundersNeeded || len(sigs) >= majority
+		if signed >= foundersNeeded || len(sigs) >= majority {
+			return all(m, sigs)
+		}
+		return nil
 	}, nil
 }
 
@@ -173,7 +191,7 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) e
 	for _, a := range set {
 		members[a] = true
 	}
-	enough, err := e.enough(ctx, kind, set)
+	signed, err := e.ready(ctx, kind, set)
 	if err != nil {
 		return err
 	}
@@ -182,9 +200,10 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) e
 		return err
 	}
 	var ready [][32]byte
+	send := map[[32]byte][][65]byte{}
 	for hash, c := range found {
-		if enough(c.message, c.sigs) {
-			ready = append(ready, hash)
+		if sigs := signed(c.message, c.sigs); sigs != nil {
+			ready, send[hash] = append(ready, hash), sigs
 		}
 	}
 	if len(ready) == 0 {
@@ -230,7 +249,7 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) e
 		}
 		tries++
 		c := found[hash]
-		_, err = e.Submitter.Submit(ctx, evm.SignedUpdate{Kind: kind, Message: c.message, Sigs: sortedSigs(c.sigs)})
+		_, err = e.Submitter.Submit(ctx, evm.SignedUpdate{Kind: kind, Message: c.message, Sigs: send[hash]})
 		switch {
 		case errors.Is(err, evm.ErrSendUnknown), errors.Is(err, evm.ErrPauseFirst):
 			e.log().Warn("submitter", "kind", kind, "nonce", nonce, "error", err)

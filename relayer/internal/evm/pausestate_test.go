@@ -2,13 +2,11 @@ package evm
 
 import (
 	"bytes"
-	"errors"
 	"math/big"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type stateLog struct {
@@ -52,34 +50,76 @@ func TestPauseStateSurvivesRestart(t *testing.T) {
 	}
 }
 
+// clock moves a submitter's time.
+func clock(s *submitter) func(time.Duration) {
+	at := time.Unix(t0, 0)
+	s.now = func() time.Time { return at }
+	return func(d time.Duration) { at = at.Add(d) }
+}
+
+func unpaused(sources ...*vaultSource) {
+	for _, s := range sources {
+		s.set("paused", false)
+	}
+}
+
+// pause offers pauseUpdate and returns the lanes; some source accepts.
+func pauseOnce(t *testing.T, s *submitter) []PauseLane {
+	t.Helper()
+	lanes, _, err := s.SubmitPause(ctx, pauseUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lanes
+}
+
+// lowFunds is a source that takes and drops the full limit, and one whose pool can pay the small limit only.
+func lowFunds(t *testing.T, refusal string) (sendEnv, *txPool) {
+	e := submitEnv(t)
+	pool := newTxPool(e.b)
+	e.a.sendFn = drops
+	e.a.price, e.b.price = gwei(100), gwei(100)
+	if refusal == "funds" {
+		pool.balance = pol(1) // 0.1 POL: the full limit costs 0.48, the small one 0.048
+	} else {
+		pool.feeCap = pol(1)
+	}
+	unpaused(e.a, e.b)
+	return e, pool
+}
+
+// A source that takes the full limit and drops it delays the small offer by pauseReplaceAfter, and no more.
 func TestPauseUnknownStateLowFunds(t *testing.T) {
 	for _, refusal := range []string{"funds", "cap"} {
-		e := submitEnv(t)
-		pool := newTxPool(e.b)
-		e.a.sendFn = silent
-		e.a.price, e.b.price = gwei(100), gwei(100)
-		if refusal == "funds" {
-			pool.balance = pol(1) // 0.1 POL: the full limit costs 0.48, the small one 0.048
-		} else {
-			pool.feeCap = pol(1)
-		}
+		e, pool := lowFunds(t, refusal)
 		s := e.restarted(t, NewMemorySentLog())
-		lanes, _, err := s.SubmitPause(ctx, pauseUpdate)
-		if err != nil {
-			t.Fatal(refusal, err)
+		later := clock(s)
+		for range 3 { // the full one had a source to take it: it gets time to be mined
+			if lanes := pauseOnce(t, s); len(pool.held) != 0 || lanes[1].Gas != maxPauseGas {
+				t.Fatalf("%s: %+v", refusal, lanes)
+			}
+			later(9 * time.Second)
 		}
+		later(4 * time.Second)
+		lanes := pauseOnce(t, s)
 		pool.is(t, 120, minPauseGas)
 		if refusal == "funds" && !lanes[1].ShortOfFunds || lanes[1].Err != nil || lanes[1].Gas != minPauseGas {
 			t.Fatalf("%s: %+v", refusal, lanes[1])
 		}
 		// offered again, the price does not climb on every call
-		if _, _, err := s.SubmitPause(ctx, pauseUpdate); err != nil {
-			t.Fatal(refusal, err)
-		}
+		pauseOnce(t, s)
 		pool.is(t, 120, minPauseGas)
 	}
-	// a whitelist known to mature needs the full limit: no smaller offer
+	// no source takes the full limit: the small one in the same round
 	e := submitEnv(t)
+	a, b := newTxPool(e.a), newTxPool(e.b)
+	e.a.price, e.b.price = gwei(100), gwei(100)
+	a.balance, b.balance = pol(1), pol(1)
+	unpaused(e.a, e.b)
+	pauseOnce(t, e.restarted(t, NewMemorySentLog()))
+	b.is(t, 120, minPauseGas)
+	// a whitelist known to mature needs the full limit: no smaller offer
+	e = submitEnv(t)
 	pool := newTxPool(e.b)
 	e.a.sendFn = drops
 	e.a.price, e.b.price = gwei(100), gwei(100)
@@ -90,6 +130,7 @@ func TestPauseUnknownStateLowFunds(t *testing.T) {
 		t.Fatal(err)
 	}
 	lanes, _, _ := s.SubmitPause(ctx, pauseUpdate)
+	lanes, _, _ = s.SubmitPause(ctx, pauseUpdate)
 	if len(pool.held) != 0 || !lanes[1].ShortOfFunds || lanes[1].Gas != maxPauseGas {
 		t.Fatalf("%+v %v", lanes[1], pool.held)
 	}
@@ -122,5 +163,46 @@ func TestPokePendingAtMaturity(t *testing.T) {
 	}
 }
 
-// silent is a source that answers nothing: whether it holds the transaction is not known.
-func silent(*types.Transaction) error { return errors.New("no answer") }
+// The small transaction never outbids the full one that is out, which no node then replaces with it.
+func TestPauseSmallNeverOutbidsTheFullOne(t *testing.T) {
+	e, pool := lowFunds(t, "funds")
+	s := e.restarted(t, NewMemorySentLog())
+	later := clock(s)
+	pauseOnce(t, s) // taken at 120 gwei
+	e.b.price = gwei(400)
+	later(pauseReplaceAfter)
+	pauseOnce(t, s)
+	pool.is(t, 120, minPauseGas)
+}
+
+// The time of the first acceptance outlasts a restart.
+func TestPauseWaitSurvivesRestart(t *testing.T) {
+	e, pool := lowFunds(t, "funds")
+	log := NewMemorySentLog()
+	pauseOnce(t, e.restarted(t, log))
+	s := e.restarted(t, log)
+	clock(s)(pauseReplaceAfter)
+	pauseOnce(t, s)
+	pool.is(t, 120, minPauseGas)
+}
+
+// The small limit is not offered for a vault every answering source shows paused; one source saying so alone does
+// not hold it back.
+func TestPauseSmallNotForAPausedVault(t *testing.T) {
+	for _, c := range []struct {
+		a, b  bool
+		small bool
+	}{{true, true, false}, {true, false, true}} {
+		e, pool := lowFunds(t, "funds")
+		e.a.set("paused", c.a)
+		e.b.set("paused", c.b)
+		s := e.restarted(t, NewMemorySentLog())
+		later := clock(s)
+		pauseOnce(t, s)
+		later(pauseReplaceAfter)
+		pauseOnce(t, s)
+		if got := len(pool.held) == 1; got != c.small {
+			t.Fatal(c.a, c.b, got)
+		}
+	}
+}

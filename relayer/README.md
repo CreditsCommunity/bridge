@@ -314,8 +314,9 @@ Prague header and refuses every such block.
 
 `e2e/deploy10.py wave1|wave2 --api HOST:PORT --deployer-key FILE --consts USDC_TOKEN=0x... [K=V ...]` deploys the ten
 contracts (wave 2 also needs `REGISTRY_KEY`), verifies each with `verify_deploy.py` and prints the addresses as JSON.
-It refuses chain id 137 and a public API address. **A mainnet node on a private address passes these checks: never
-point it at one.** The key file has the format of the node's `NodePrivate.txt` and mode 0600.
+Before it reads the key or sends anything it asks the node's `SyncStateGet` and goes on only when `lastBlock` is at
+most 5,000,000 (a test network starts from 0, mainnet is far above): an error or no value refuses too. It also refuses
+chain id 137, a public API address and, by name, this host's mainnet node 172.17.0.2. The key file has the format of the node's `NodePrivate.txt` and mode 0600.
 
 Tests (CI job `harness-node`; the executor ones are not run on a shared machine):
 

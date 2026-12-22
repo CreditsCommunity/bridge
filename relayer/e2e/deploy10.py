@@ -10,8 +10,10 @@ contracts/credits/tools/build.py --deploy at --commit (default HEAD, whose gen/ 
 pointer source (deploy_tx.py, never SmartContractCompile) and checked with verify_deploy.py. The addresses are printed as
 JSON on stdout.
 
-It refuses the Polygon mainnet chain id and an API address that is not loopback or a private one: never point it at a
-mainnet node, which may well have a private address. The deployer's key is read from a file only (the format of the
+Before it reads the key or sends anything, in either wave, the node must show a test chain: SyncStateGet's lastBlock at
+most TEST_CHAIN_MAX_BLOCK (a test network starts from 0, Credits mainnet is far above). It also refuses the Polygon
+mainnet chain id, an API address that is not loopback or a private one and, by name, this host's mainnet node: never
+point it at a mainnet node, which may well have a private address. The deployer's key is read from a file only (the format of the
 node's NodePrivate.txt, mode 0600) and never printed. Needs $CREDITS_NODE (or node/), thriftpy2, pynacl and base58.
 """
 import argparse
@@ -43,6 +45,8 @@ PRIVATE = [ipaddress.ip_network(n) for n in
 ATTEMPTS = 3                          # the official 1518 executor's constants race fails a deploy now and then
 LANDED_S = 600
 FAILED_DEPLOY = "deployment of contract failed"
+TEST_CHAIN_MAX_BLOCK = 5_000_000      # a chain above this is a live one (mainnet: about 190 million)
+MAINNET_NODE = "172.17.0.2"           # this host's mainnet node (CLAUDE.md of the workspace)
 
 
 def say(text):
@@ -53,6 +57,8 @@ def check_api(api):
     """(host, port) of a loopback or private address given as a literal (no name but localhost is looked up)."""
     host, _, port = api.rpartition(":")
     host = host.strip("[]")
+    if host == MAINNET_NODE:
+        sys.exit(f"deploy10: --api {api!r}: {MAINNET_NODE} is this host's mainnet node, never a target")
     try:
         address = ipaddress.ip_address("127.0.0.1" if host == "localhost" else host)
     except ValueError:
@@ -97,6 +103,32 @@ def load_key(path):
     if not good:
         sys.exit(f"deploy10: --deployer-key {path}: not a base58 ed25519 secret key of 64 bytes")
     return key
+
+
+def check_test_chain(host, port):
+    """Exit unless the node proves a test chain: the address alone does not, a mainnet node can be a private one."""
+    from thriftpy2.protocol import TBinaryProtocolFactory
+    from thriftpy2.rpc import make_client
+    from thriftpy2.transport import TBufferedTransportFactory
+    why = None
+    try:
+        client = make_client(deploy_tx.thrift()[0].API, host=host, port=port, proto_factory=TBinaryProtocolFactory(),
+                             trans_factory=TBufferedTransportFactory(), timeout=30_000)
+        try:
+            r = client.SyncStateGet()
+        finally:
+            client.close()
+        last = r.lastBlock
+        if r.status is None or r.status.code != 0:
+            why = f"SyncStateGet failed: {r.status}"
+        elif last is None or last < 0:
+            why = f"SyncStateGet gives no last block ({last})"
+        elif last > TEST_CHAIN_MAX_BLOCK:
+            why = f"its last block is {last}, above {TEST_CHAIN_MAX_BLOCK}: a live chain"
+    except Exception as e:
+        why = f"SyncStateGet failed: {type(e).__name__}: {e}"
+    if why:
+        sys.exit(f"deploy10: {host}:{port} is not shown to be a test chain, nothing done: {why}")
 
 
 class Deployer:
@@ -201,6 +233,7 @@ def main(argv):
     missing = [k for k in wanted if not consts.get(k)]
     if missing:
         sys.exit(f"deploy10: --consts needs {' '.join(missing)}")
+    check_test_chain(host, port)                 # before the key is read and before anything is sent
     key = load_key(a.deployer_key)
 
     with tempfile.TemporaryDirectory() as tmp:

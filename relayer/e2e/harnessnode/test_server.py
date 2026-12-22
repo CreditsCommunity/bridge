@@ -502,3 +502,92 @@ def test_deploy10_key_file_only_and_never_printed(key_file, capsys, tmp_path):
         d.load_key(str(broken))
     out = capsys.readouterr()
     assert secret[:-5] not in str(e.value.code) + out.out + out.err
+
+
+class FakeNodeApi:
+    """A node API that answers SyncStateGet only, and records what it was asked."""
+
+    def __init__(self, last_block, code=0):
+        self.last_block, self.code, self.asked = last_block, code, []
+
+    def SyncStateGet(self):
+        self.asked.append("SyncStateGet")
+        api = deploy_tx.thrift()[0]
+        return api.SyncStateResult(status=server.status(self.code, "x"), currRound=1, lastBlock=self.last_block)
+
+
+@pytest.fixture
+def fake_api():
+    from thriftpy2.protocol import TBinaryProtocolFactory
+    from thriftpy2.rpc import make_server
+    from thriftpy2.transport import TBufferedTransportFactory
+    servers = []
+
+    def start(handler):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        srv = make_server(deploy_tx.thrift()[0].API, handler, "127.0.0.1", port, proto_factory=TBinaryProtocolFactory(),
+                          trans_factory=TBufferedTransportFactory())
+        srv.daemon = True
+        threading.Thread(target=srv.serve, daemon=True).start()
+        servers.append(srv)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        return f"127.0.0.1:{port}"
+    yield start
+    for srv in servers:
+        srv.close()
+
+
+class KeyRead(Exception):
+    pass
+
+
+def run_deploy10(monkeypatch, wave, api):
+    """deploy10 up to the key file: KeyRead when it gets that far."""
+    d = deploy10()
+
+    def load_key(path):
+        raise KeyRead(path)
+    monkeypatch.setattr(d, "load_key", load_key)
+    d.main([wave, "--api", api, "--deployer-key", "/nonexistent",
+            "--consts", "USDC_TOKEN=0x" + "22" * 20, "REGISTRY_KEY=" + deploy_tx_b58(ALICE.pk)])
+
+
+@pytest.mark.parametrize("wave", ["wave1", "wave2"])
+@pytest.mark.parametrize("last_block, code", [(190_526_308, 0), (5_000_001, 0), (120, 1), (None, 0), (-1, 0)])
+def test_deploy10_refuses_a_chain_not_proven_a_test_one(monkeypatch, fake_api, wave, last_block, code):
+    node = FakeNodeApi(last_block, code)
+    with pytest.raises(SystemExit) as e:                                 # not KeyRead: the key is not opened
+        run_deploy10(monkeypatch, wave, fake_api(node))
+    assert "test chain" in str(e.value.code)
+    assert node.asked == ["SyncStateGet"]
+
+
+@pytest.mark.parametrize("wave", ["wave1", "wave2"])
+def test_deploy10_refuses_a_node_that_does_not_answer(monkeypatch, wave):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        api = f"127.0.0.1:{s.getsockname()[1]}"
+    with pytest.raises(SystemExit) as e:
+        run_deploy10(monkeypatch, wave, api)
+    assert "test chain" in str(e.value.code)
+
+
+@pytest.mark.parametrize("wave", ["wave1", "wave2"])
+def test_deploy10_goes_on_with_a_young_chain(monkeypatch, fake_api, wave):
+    node = FakeNodeApi(120)
+    with pytest.raises(KeyRead):
+        run_deploy10(monkeypatch, wave, fake_api(node))
+    assert node.asked == ["SyncStateGet"]
+
+
+def test_deploy10_names_this_hosts_mainnet_node(monkeypatch):
+    with pytest.raises(SystemExit) as e:                                 # refused by the address alone: no connection
+        deploy10().check_api("172.17.0.2:9090")
+    assert "172.17.0.2" in str(e.value.code) and "mainnet node" in str(e.value.code)

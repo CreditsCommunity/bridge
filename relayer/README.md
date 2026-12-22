@@ -138,3 +138,21 @@ of a `Fact` panic on one made any other way.
 `Participation` keeps the entry order of the source contract (the members of its copy first); the other payload
 lists are sorted by the builder. `Targets` is empty for a flag pair or participation source that no contract takes.
 
+
+## Credits transactions
+
+`internal/credits/tx.go` builds and signs the node's `api.Transaction` with the node wallet key: contract calls
+(`NewCall`), getters (`NewGetter`, unsigned and free), CS transfers with and without a text user field (a contract's
+`payable` is reached only by the one with text), and, for the end-to-end tests, delegations and deploys. Amounts are
+integers (`units.CS`); only the max fee is encoded from a float, as the node does.
+
+`internal/credits/testdata/tx_vectors.json` holds the signed bytes, signatures and encodings that the node's own
+`ci/testnet` scripts produce for a fixed test seed; the file records the node commit. The CI job `tx-vectors`
+regenerates it from that commit and fails on any difference. To regenerate it by hand (nothing is sent anywhere),
+in a virtual environment with `thriftpy2`, `base58` and `pynacl`:
+
+```sh
+git clone https://github.com/CreditsCommunity/node.git <node>   # then check out the commit of the CI job
+git -C <node> submodule update --init third-party/thrift-interface-definitions
+python3 scripts/gen_tx_vectors.py <node>
+```

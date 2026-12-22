@@ -9,11 +9,15 @@ on:
     paths:
       - 'relayer/**'
       - 'testvectors/**'
+      - 'probes/network/bridge_net.py'
+      - 'contracts/credits/tools/deploy_tx.py'
       - '.github/workflows/relayer.yml'
   pull_request:
     paths:
       - 'relayer/**'
       - 'testvectors/**'
+      - 'probes/network/bridge_net.py'
+      - 'contracts/credits/tools/deploy_tx.py'
       - '.github/workflows/relayer.yml'
   workflow_dispatch:
 
@@ -48,3 +52,30 @@ jobs:
 
       - name: Generate, vet, test
         run: make -C relayer gen test
+
+  tx-vectors:
+    name: Credits transaction vectors (regenerate and diff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # the node's signing scripts and IDL (0b6e6d0, as scripts/fetch-idl.sh) the vectors come from
+      NODE_REF: 46e60fcfc760d1574a701da55f88defb8e215a5d
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Regenerate and diff
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+          "$RUNNER_TEMP/venv/bin/python" relayer/scripts/gen_tx_vectors.py node
+          git diff --exit-code -- relayer/internal/credits/testdata/tx_vectors.json

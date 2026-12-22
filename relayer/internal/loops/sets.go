@@ -16,6 +16,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -23,8 +24,8 @@ import (
 
 // The alarms of the signer sets and of the Bind relays.
 const (
-	// AlarmSetUnboundKey is a recorded set with a member's key that Bonds has not bound to it and that no later set
-	// replaced: the set is not signed (H1, N5).
+	// AlarmSetUnboundKey is a recorded set with a member's key that is not bound in Bonds to it, in the bond's current
+	// life, and that no later signable set replaced: the set is not signed (H1, N5).
 	AlarmSetUnboundKey = "set-unbound-key"
 	// AlarmSetLost is a set a copy or the vault still needs that this relayer can no longer read: Registry keeps the
 	// last 64 in full and then only their hashes, and the own archive has no final record of that hash. This relayer
@@ -154,10 +155,17 @@ func (e *Env) loadSet(ctx context.Context, nonce uint64) (*recordedSet, string, 
 type setsRun struct {
 	last uint64 // Registry's nonce
 	sets map[uint64]*recordedSet
-	// bonds, read when a set is to be signed
-	unbound [][32]byte
+	// missing is, of each deep set, a member that keeps it from being signed: nil when it is signable.
+	missing map[uint64]*cert.Member
+	// copyKey and unbound are Bonds' copy and its unboundKeys, read at the same nonce of the copy.
 	copyKey map[[32]byte]common.Address
-	read    bool
+	unbound [][32]byte
+	bound   map[boundKey]bool
+}
+
+type boundKey struct {
+	signer     common.Address
+	nodeWallet [32]byte
 }
 
 func (e *Env) isDeep(s *recordedSet) bool {
@@ -166,7 +174,8 @@ func (e *Env) isDeep(s *recordedSet) bool {
 }
 
 // SetsStep signs, at depth, each set Registry recorded that a copy or the vault has not applied (spec 7.10), when each
-// member's key is bound in Bonds to it or replaced in a later recorded set (H1, N5), relaying the missing Binds first.
+// member's key is bound in Bonds to it or replaced in a later set that may itself be signed (H1, N5), relaying the
+// missing Binds first.
 // The pipeline relays it to the copies behind at a majority of their set; the signature is also recorded for the
 // vault (Task 30 submits it). The watchdog and a pause do not stop it (spec 7.5).
 func SetsStep(ctx context.Context, e *Env) error {
@@ -205,7 +214,25 @@ func SetsStep(ctx context.Context, e *Env) error {
 		}
 		run.sets[n], why[n] = s, alarm
 	}
-	bindsTried := false
+	if e.Ten.Bonds == nil {
+		return errors.Join(append(errs, errors.New("loops: no Bonds to check a signer set against"))...)
+	}
+	err := e.readBonds(ctx, run)
+	if err == nil {
+		err = e.judge(ctx, run, low)
+	}
+	if err == nil && len(run.missing) > 0 {
+		// the missing Binds first, then judged again
+		if err := BindRelayStep(ctx, e); err != nil {
+			errs = append(errs, err)
+		}
+		if err = e.readBonds(ctx, run); err == nil {
+			err = e.judge(ctx, run, low)
+		}
+	}
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
 	for n := low + 1; n <= last; n++ {
 		rec, signed, err := e.signed(cert.SignerSet, strconv.FormatUint(n, 10))
 		if err != nil {
@@ -230,22 +257,8 @@ func SetsStep(ctx context.Context, e *Env) error {
 		case !e.isDeep(s):
 			continue
 		default:
-			missing, err := e.unboundMember(ctx, run, n)
-			if err != nil {
-				return errors.Join(append(errs, err)...)
-			}
-			if missing != nil && !bindsTried {
-				bindsTried = true
-				if err := BindRelayStep(ctx, e); err != nil {
-					errs = append(errs, err)
-				}
-				run.read = false // unboundKeys changed
-				if missing, err = e.unboundMember(ctx, run, n); err != nil {
-					return errors.Join(append(errs, err)...)
-				}
-			}
-			if missing != nil {
-				e.alarm(AlarmSetUnboundKey, "nonce", n, "nodeWallet", base58.Encode(missing.NodeWallet[:]), "signer", missing.Signer)
+			if m := run.missing[n]; m != nil {
+				e.alarm(AlarmSetUnboundKey, "nonce", n, "nodeWallet", base58.Encode(m.NodeWallet[:]), "signer", m.Signer)
 				continue
 			}
 			f, seq = s.fact, s.seq
@@ -261,49 +274,147 @@ func SetsStep(ctx context.Context, e *Env) error {
 	return errors.Join(errs...)
 }
 
-// unboundMember is a member of set n whose key is neither bound in Bonds to it nor replaced by that member's key in a
-// later set recorded at depth; nil when every key is one or the other.
-func (e *Env) unboundMember(ctx context.Context, run *setsRun, n uint64) (*cert.Member, error) {
-	bonds := e.Ten.Bonds
-	if bonds == nil {
-		return nil, errors.New("loops: no Bonds to check a signer set against")
+// readBonds reads Bonds' copy and its unboundKeys; if the copy moves in between, the two are not used.
+func (e *Env) readBonds(ctx context.Context, run *setsRun) error {
+	run.copyKey, run.unbound, run.bound = map[[32]byte]common.Address{}, nil, map[boundKey]bool{}
+	before, err := e.Ten.Bonds.CopySet(ctx, -1)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
 	}
-	if !run.read {
-		health, err := bonds.Health(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("loops: %w", err)
-		}
-		run.unbound, run.copyKey, run.read = health.UnboundKeys, map[[32]byte]common.Address{}, true
-		for _, m := range e.View.Copies[cert.TargetBonds].Members {
+	health, err := e.Ten.Bonds.Health(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	after, err := e.Ten.Bonds.CopySet(ctx, -1)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if before.Nonce == after.Nonce {
+		run.unbound = health.UnboundKeys
+		for _, m := range after.Members {
 			run.copyKey[m.NodeWallet] = m.Signer
 		}
 	}
-	for _, m := range run.sets[n].members {
-		k, ok, err := bonds.Key(ctx, m.Signer)
-		if err != nil {
-			return nil, fmt.Errorf("loops: %w", err)
-		}
-		// getKey also shows a key of an earlier bond life of the wallet, which unboundKeys counts as unbound
-		if ok && k.NodeWallet == m.NodeWallet &&
-			!(run.copyKey[m.NodeWallet] == m.Signer && slices.Contains(run.unbound, m.NodeWallet)) {
-			continue
-		}
-		if !e.replaced(run, n, m) {
-			return &m, nil
-		}
-	}
-	return nil, nil
+	return nil
 }
 
-func (e *Env) replaced(run *setsRun, n uint64, m cert.Member) bool {
-	for later := n + 1; later <= run.last; later++ {
-		if s := run.sets[later]; s != nil && e.isDeep(s) && slices.ContainsFunc(s.members, func(x cert.Member) bool {
-			return x.NodeWallet == m.NodeWallet && x.Signer != m.Signer
-		}) {
-			return true
+// isBound reports that the key of m is bound in Bonds to its node wallet in the bond's current life: only then can
+// the member be slashed for what the key signs.
+func (e *Env) isBound(ctx context.Context, run *setsRun, m cert.Member) (bool, error) {
+	id := boundKey{m.Signer, m.NodeWallet}
+	if v, ok := run.bound[id]; ok {
+		return v, nil
+	}
+	v, err := e.readBound(ctx, run, m)
+	if err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	run.bound[id] = v
+	return v, nil
+}
+
+// readBound tells a key of the current life from one of an ended life. getKey cannot: it shows the life the key was
+// bound in, no getter shows the wallet's current one, and the last key of an ended life keeps until = 0. A key of
+// Bonds' own copy is settled by unboundKeys. Any other key needs a bond record, and no payment of the wallet to Bonds
+// since the key was bound: every life starts with a deposit, Bonds takes none while the wallet is bound, and no
+// contract can pay it for the wallet.
+func (e *Env) readBound(ctx context.Context, run *setsRun, m cert.Member) (bool, error) {
+	k, ok, err := e.Ten.Bonds.Key(ctx, m.Signer)
+	if err != nil || !ok || k.NodeWallet != m.NodeWallet {
+		return false, err
+	}
+	if run.copyKey[m.NodeWallet] == m.Signer {
+		return !slices.Contains(run.unbound, m.NodeWallet), nil
+	}
+	if _, ok, err := e.Ten.Bonds.Bond(ctx, m.NodeWallet); err != nil || !ok {
+		return false, err
+	}
+	paid, err := e.paidBonds(ctx, m.NodeWallet, k.From)
+	return err == nil && !paid, err
+}
+
+// paidBonds reports a payment of wallet to Bonds, not known to have failed, in a block of time fromMs or later. The
+// time is that of the block, which is what a contract reads; a row's own time is its sender's clock.
+func (e *Env) paidBonds(ctx context.Context, wallet [32]byte, fromMs int64) (bool, error) {
+	bonds := key32(e.Cfg.Contracts.Bonds)
+	since := func(seq int64) (bool, error) {
+		b, err := e.Chain.Block(ctx, seq)
+		return err == nil && b.TimeMs >= fromMs, err
+	}
+	for offset := int64(0); ; offset += orderPage {
+		rows, err := e.Chain.ContractTxs(ctx, bonds, offset, orderPage)
+		if err != nil {
+			return false, fmt.Errorf("history of Bonds: %w", err)
+		}
+		for _, r := range rows {
+			if r.Source != wallet || r.Kind == credits.KindState || r.State == credits.StateFailed ||
+				r.Amount.Integral <= 0 && r.Amount.Fraction <= 0 {
+				continue
+			}
+			if later, err := since(r.ID.Seq); err != nil || later {
+				return later, err
+			}
+		}
+		if len(rows) < orderPage {
+			return false, nil
+		}
+		// newest first: below this page everything is older still
+		if later, err := since(rows[len(rows)-1].ID.Seq); err != nil || !later {
+			return false, err
 		}
 	}
-	return false
+}
+
+// judge finds which of the deep sets may be signed, newest first: a set waives a member's unbound key only when a
+// later one that may itself be signed has replaced it.
+func (e *Env) judge(ctx context.Context, run *setsRun, low uint64) error {
+	run.missing = map[uint64]*cert.Member{}
+	signable := map[uint64]bool{}
+	for n := run.last; n > low; n-- {
+		s := run.sets[n]
+		if s == nil || !e.isDeep(s) {
+			continue
+		}
+		signable[n] = true
+		for _, m := range s.members {
+			ok, err := e.isBound(ctx, run, m)
+			if err == nil && !ok {
+				ok, err = e.replaced(ctx, run, signable, n, m)
+			}
+			if err != nil {
+				return err
+			}
+			if !ok {
+				signable[n], run.missing[n] = false, &m
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// replaced reports a later signable set in which the member m of set n has another key, properly bound, or is no
+// member any more. Without the second case the sets, applied strictly in order, could never pass set n once its
+// member is gone.
+func (e *Env) replaced(ctx context.Context, run *setsRun, signable map[uint64]bool, n uint64,
+	m cert.Member) (bool, error) {
+	for later := n + 1; later <= run.last; later++ {
+		if !signable[later] {
+			continue
+		}
+		members := run.sets[later].members
+		i := slices.IndexFunc(members, func(x cert.Member) bool { return x.NodeWallet == m.NodeWallet })
+		if i < 0 {
+			return true, nil
+		}
+		if members[i].Signer == m.Signer {
+			continue
+		}
+		if ok, err := e.isBound(ctx, run, members[i]); err != nil || ok {
+			return ok, err
+		}
+	}
+	return false, nil
 }
 
 // signSet signs set n for the copies behind it and records the signature for the vault. stop means the pipeline takes

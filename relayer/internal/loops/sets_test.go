@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
@@ -503,6 +506,147 @@ func TestSetNotOfItsHashNotSigned(t *testing.T) {
 		c.W.AdvanceCreditsBlocks(10)
 	}
 	if e.setSigned(t, 1) || !e.alarm("set-differs") {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+// bothRounds runs SetsStep, ten blocks, SetsStep again, with tamper applied after each Refresh.
+func (c *cluster) bothRounds(t *testing.T, e *env, tamper func(*loops.Env)) {
+	t.Helper()
+	for range 2 {
+		e.refresh(t)
+		tamper(e.L)
+		must(t, loops.SetsStep(ctx, e.L))
+		c.W.AdvanceCreditsBlocks(10)
+	}
+}
+
+type noBond struct {
+	contracts.Bonds
+	wallet [32]byte
+}
+
+func (n noBond) Bond(ctx context.Context, w [32]byte) (contracts.Bond, bool, error) {
+	if w == n.wallet {
+		return contracts.Bond{}, false, nil
+	}
+	return n.Bonds.Bond(ctx, w)
+}
+
+// paid adds to Bonds' history a payment of wallet in block seq.
+type paid struct {
+	credits.Chain
+	bonds, wallet [32]byte
+	seq           int64
+}
+
+func (p paid) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	rows, err := p.Chain.ContractTxs(ctx, a, offset, limit)
+	if a == p.bonds && offset == 0 {
+		rows = append([]credits.ContractTx{{ID: credits.TxID{Seq: p.seq}, Kind: credits.KindTransfer, Source: p.wallet,
+			Target: a, Amount: general.Amount{Integral: 1}, State: credits.StateSuccess}}, rows...)
+	}
+	return rows, err
+}
+
+// A key bound in an earlier life of the bond: getKey still names the wallet, and no bond stands behind the key.
+func TestSetNotSignedWithKeyOfAnEndedBondLife(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"no bond", "paid again since", "paid before", "refused payment since"} {
+		c := newCluster(t, 3)
+		id := c.W.Identities[1]
+		info, err := c.W.Chain().Sync(ctx)
+		must(t, err)
+		before := info.LastBlock
+		c.W.AdvanceCreditsBlocks(5)
+		c.rotate(t, 1, newKey(t))
+		e := c.Envs[0]
+		e.refresh(t)
+		must(t, loops.BindRelayStep(ctx, e.L))
+		c.W.AdvanceCreditsBlocks(5)
+		if kind == "refused payment since" {
+			if err := c.W.Bonds(1).PayBond(ctx, 100_000_000_000); err == nil {
+				t.Fatal("a bound wallet paid")
+			}
+		}
+		info, err = c.W.Chain().Sync(ctx)
+		must(t, err)
+		c.bothRounds(t, e, func(l *loops.Env) {
+			switch kind {
+			case "no bond":
+				l.Ten.Bonds = noBond{c.W.Bonds(0), id.NodeWallet}
+			case "paid again since":
+				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, info.LastBlock}
+			case "paid before":
+				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, before}
+			}
+		})
+		want := kind == "paid before" || kind == "refused payment since"
+		if e.setSigned(t, 1) != want || e.alarm("set-unbound-key") == want {
+			t.Fatal(kind, e.L.Alarms)
+		}
+	}
+}
+
+func TestTwoBadRotationsSignNeither(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	a, b := newKey(t), newKey(t)
+	c.bindInBondsOnly(t, 2, a)
+	c.bindInBondsOnly(t, 3, b)
+	c.rotate(t, 1, a)
+	c.rotate(t, 1, b)
+	e := c.Envs[0]
+	c.deepSets(t, e)
+	if e.setSigned(t, 1) || e.setSigned(t, 2) || !e.alarm("set-unbound-key") {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+// A later set waives a key only once it is deep itself.
+func TestLaterSetWaivesOnlyAtDepth(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	bad := newKey(t)
+	c.bindInBondsOnly(t, 3, bad)
+	c.rotate(t, 1, bad)
+	e := c.Envs[0]
+	e.sets(t)
+	c.W.AdvanceCreditsBlocks(10)
+	c.rotate(t, 1, newKey(t))
+	e.sets(t)
+	if e.setSigned(t, 1) || e.setSigned(t, 2) {
+		t.Fatal("signed")
+	}
+	c.W.AdvanceCreditsBlocks(10)
+	e.sets(t)
+	if !e.setSigned(t, 1) || !e.setSigned(t, 2) {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+// A member who is gone from a later signable set counts as replaced: without this the chain of sets could never
+// pass the set that holds its key.
+func TestSetSignedWhenTheMemberLeftInALaterSet(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	bad := newKey(t)
+	c.bindInBondsOnly(t, 3, bad)
+	c.rotate(t, 1, bad)
+	r, err := c.W.Registry(1).Relayer(ctx, 1)
+	must(t, err)
+	chain := new(big.Int).SetUint64(c.W.ChainID())
+	sig, err := c.W.Identities[1].Wallet.SignDigest(eip712.Digest(eip712.BindDomain(chain), eip712.Leave{
+		NodeWallet: r.NodeWallet, ChainID: chain, CreditsContract: c.W.Bridge(), Nonce: r.BindNonce}))
+	must(t, err)
+	must(t, c.W.Registry(1).Leave(ctx, sig[:]))
+	later := c.setFact(t, -1)
+	if later.Fields[0] != "2" || strings.Contains(later.Payload, strings.ToLower(bad.Address().Hex()[2:])) {
+		t.Fatal(later)
+	}
+	e := c.Envs[0]
+	c.deepSets(t, e)
+	if !e.setSigned(t, 1) || !e.setSigned(t, 2) {
 		t.Fatal(e.L.Alarms)
 	}
 }

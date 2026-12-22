@@ -32,6 +32,8 @@ const (
 	wdPerRun = 500
 	// wdBad bounds the bad entries kept of one kind: one is already a failure.
 	wdBad = 16
+	// wdAged bounds the suspicions aged by id, above the mints Mint's window can hold; when full, the oldest stay.
+	wdAged = 1024
 	// signedKept is how long what this relayer signed is looked for. One run takes up four pages of signedPerRun records
 	// of its store, one cap over certificates and claims, the newest and the older ones.
 	signedKeptMs = 7 * 24 * 3_600_000
@@ -43,6 +45,7 @@ const (
 	// queuePerRun bounds the new queue entries one run compares: far more than can be queued in a cycle.
 	queuePerRun = 500
 	queueChunk  = 50
+	checkBeyond = "mint-beyond-deposits"
 )
 
 // wdLedger is what the money checks keep between runs.
@@ -71,6 +74,8 @@ type wdLedger struct {
 	// QueueNext is the first queue entry not yet compared; BadQueue the unpaid ones without their record, by entry.
 	QueueNext uint64            `json:"queueNext,omitempty"`
 	BadQueue  map[uint64]uint64 `json:"badQueue,omitempty"`
+	// VaultNext is the vault's next deposit id at the last reading of I1.
+	VaultNext uint64 `json:"vaultNext,omitempty"`
 	// SlashFrom is where the matching of slashes goes on.
 	SlashFrom uint64 `json:"slashFrom,omitempty"`
 	// Beyond are the mints seen at or above the vault's next deposit id.
@@ -94,6 +99,8 @@ type claimBad struct {
 	Hash   [32]byte `json:"hash"` // zero when the claim could not be read
 	Amount string   `json:"amount"`
 	Queued bool     `json:"queued,omitempty"` // queued and not paid: its record stays in I1
+	// Unknown had no open record: already paid, or never made. No later reading clears it.
+	Unknown bool `json:"unknown,omitempty"`
 }
 
 type badMint struct {
@@ -325,6 +332,9 @@ func (r *wdRun) rereadClaims(ctx context.Context) error {
 			break
 		}
 		c := r.l.BadClaims[id]
+		if c.Unknown {
+			continue
+		}
 		w, ok, err := r.e.Ten.Custody.Withdrawal(ctx, id)
 		if err != nil {
 			return err
@@ -386,7 +396,7 @@ func (r *wdRun) claim(ev evm.ClaimEvent) {
 	match := known && (ok && h == rec.Hash || ev.Claim == nil && amount == strconv.FormatInt(rec.Amount, 10))
 	switch {
 	case !match:
-		r.badClaim(ev.ID, claimBad{h, amount, ev.Queued})
+		r.badClaim(ev.ID, claimBad{h, amount, ev.Queued, !known})
 	case !ev.Queued:
 		delete(r.l.Open, ev.ID)
 	}
@@ -459,6 +469,11 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 			delete(r.l.Evicted, id)
 		}
 	}
+	// read before the supply: what Token has applied of them is in it
+	applied, err := r.appliedMints(ctx)
+	if err != nil {
+		return nil, err
+	}
 	supply, err := e.Ten.Token.TotalSupply(ctx)
 	if err != nil {
 		return nil, err
@@ -491,45 +506,102 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 	for _, amount := range requests {
 		lhs += amount
 	}
+	young, err := r.youngMints(ctx, applied, values.NextDepositID)
+	if err != nil {
+		return nil, err
+	}
+	lhs -= young
 	var out []Failure
 	var errs []error
-	add := func(name string, details map[string]string) {
-		f, err := r.verdictPolygon(name, true, details)
-		out, errs = append(out, f...), append(errs, err)
-	}
 	var i1 map[string]string
 	if lhs > int64(values.UserUsdc) || lhs < 0 {
 		i1 = map[string]string{"sum": strconv.FormatInt(lhs, 10), "userUsdc": strconv.FormatInt(int64(values.UserUsdc), 10),
 			"totalSupply": strconv.FormatInt(int64(supply), 10), "polygonBlock": dec(final)}
 	}
-	add("i1", i1)
+	f, err := r.verdictPolygon("i1", true, i1)
+	out, errs = append(out, f...), append(errs, err)
 	switch {
 	case i1 == nil:
 		r.invariant = InvariantHolds
 	case len(out) > 0:
 		r.invariant = InvariantViolated
 	}
-	var claims map[string]string
-	if len(r.l.BadClaims) > 0 {
-		claims = map[string]string{"ids": idList(r.l.BadClaims)}
+	claims := map[uint64]bool{}
+	for id := range r.l.BadClaims {
+		claims[id] = true
 	}
-	add("unknown-claim", claims)
+	f, err = r.verdictIDs("unknown-claim", claims, 0, idDetails("ids"))
+	out, errs = append(out, f...), append(errs, err)
 	// the queue is read last: it is one call an entry, and I1 does not wait for it
 	behind, err := r.queue(ctx, final)
-	var queued map[string]string
-	if len(r.l.BadQueue) > 0 {
-		ids := map[uint64]bool{}
-		for _, id := range r.l.BadQueue {
-			ids[id] = true
-		}
-		queued = map[string]string{"ids": idList(ids)}
+	queued := map[uint64]bool{}
+	for _, id := range r.l.BadQueue {
+		queued[id] = true
 	}
-	add("queue", queued)
+	f, verr := r.verdictIDs("queue", queued, 0, idDetails("ids"))
+	out, errs = append(out, f...), append(errs, verr)
 	errs = append(errs, err)
 	if behind {
 		errs = append(errs, fmt.Errorf("%w: the queue at entry %d", errNotYet, r.l.QueueNext))
 	}
 	return out, errors.Join(errs...)
+}
+
+// idDetails are a failure's details of ids under key.
+func idDetails(key string) func(map[uint64]bool) map[string]string {
+	return func(ids map[uint64]bool) map[string]string { return map[string]string{key: idList(ids)} }
+}
+
+// appliedMints are the mint ids Token has applied from the vault's next deposit id of the last reading on, with room
+// for a source that is now further behind.
+func (r *wdRun) appliedMints(ctx context.Context) ([]uint64, error) {
+	e := r.e
+	if e.Ten.Mint == nil {
+		return nil, nil
+	}
+	w, err := e.Ten.Token.OrdersApplied(ctx)
+	if err != nil {
+		return nil, err
+	}
+	from := r.l.VaultNext - min(r.l.VaultNext, mintIds)
+	from = max(from, w.MintedAbove-min(w.MintedAbove, wdAged))
+	var out []uint64
+	for id := from; id < w.MintedAbove; id++ {
+		if id >= w.MintedBelow {
+			cd, err := e.Ten.Token.CertDone(ctx, cert.MintOrder, dec(id))
+			if err != nil {
+				return nil, err
+			}
+			if cd.State != "applied" {
+				continue
+			}
+		}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// youngMints is what Token added for the applied mints of deposits that the finalized block, whose next deposit id is
+// next, does not have, those overdue (as in mint-beyond-deposits) left out: a source that lags explains them.
+func (r *wdRun) youngMints(ctx context.Context, applied []uint64, next uint64) (sum int64, err error) {
+	r.l.VaultNext = next
+	for _, id := range applied {
+		if id < next {
+			continue
+		}
+		a, ok := r.sight(checkBeyond, id)
+		if !ok || r.overdue(a) {
+			continue
+		}
+		o, ok, err := r.e.Ten.Mint.Order(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			sum += int64(o.Net) + int64(o.Fee) + int64(o.Conversion)
+		}
+	}
+	return sum, nil
 }
 
 // queue compares the queued claims with their records: each entry once, when it appears, and then only the bad ones
@@ -666,7 +738,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 			delete(r.l.Beyond, id)
 		case id >= values.NextDepositID:
 			judged = false // compared once the vault has the deposit
-			if len(r.l.Beyond) < wdBad {
+			if len(r.l.Beyond) < wdAged {
 				r.l.Beyond[id] = true
 			}
 		case !known:
@@ -734,18 +806,20 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 			delete(r.l.BadMints, id) // the block that held the other data was replaced
 		}
 	}
-	var more, hash map[string]string
-	if len(r.l.Beyond) > 0 {
-		more = map[string]string{"depositIds": idList(r.l.Beyond), "nextDepositId": dec(values.NextDepositID)}
+	bad := map[uint64]bool{}
+	for id := range r.l.BadMints {
+		bad[id] = true
 	}
-	if len(r.l.BadMints) > 0 {
-		hash = map[string]string{"depositIds": idList(r.l.BadMints)}
-		for id, m := range r.l.BadMints {
-			hash[dec(id)] = hexHash(m.Minted) + " own " + hexHash(m.Own)
+	a, err1 := r.verdictIDs(checkBeyond, r.l.Beyond, polygonWait, func(ids map[uint64]bool) map[string]string {
+		return map[string]string{"depositIds": idList(ids), "nextDepositId": dec(values.NextDepositID)}
+	})
+	b, err2 := r.verdictIDs("mint-hash", bad, 0, func(ids map[uint64]bool) map[string]string {
+		out := map[string]string{"depositIds": idList(ids)}
+		for id := range ids {
+			out[dec(id)] = hexHash(r.l.BadMints[id].Minted) + " own " + hexHash(r.l.BadMints[id].Own)
 		}
-	}
-	a, err1 := r.verdictPolygon("mint-beyond-deposits", true, more)
-	b, err2 := r.verdictPolygon("mint-hash", true, hash)
+		return out
+	})
 	return append(a, b...), errors.Join(append(errs, err1, err2)...)
 }
 
@@ -904,7 +978,8 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 		case matched: // only a record read that matches clears it: one not shown stays bad
 			delete(r.l.BadSlash, id)
 		}
-		if _, bad := r.l.BadSlash[id]; !bad {
+		// one with no record and no room in the list stays under watch
+		if _, bad := r.l.BadSlash[id]; !bad && why == "" {
 			delete(r.l.Slashes, id)
 		}
 	}

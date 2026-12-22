@@ -67,6 +67,9 @@ const (
 	shortfallPastFor   = 7 * 24 * time.Hour
 	// wayOutFor is how long a shortfall only alarms once Token is unpaused under one voidShortfall.
 	wayOutFor = 6 * time.Hour
+	// polygonWait is how long a mint may be beyond the deposits of a source that has not passed its time, before the
+	// check is incomplete.
+	polygonWait = 5 * time.Minute
 	// kindVoidShortfall is Gov's kind of that decision.
 	kindVoidShortfall = 13
 	// polygonAhead is how far a finalized Polygon block may be newer than the node's last block for the two to be
@@ -93,8 +96,12 @@ type wdState struct {
 	Blind map[string]int64 `json:"blind,omitempty"`
 	// SuspectMs is, by check, the node's time when the failure of Suspects was first seen.
 	SuspectMs map[string]int64 `json:"suspectMs,omitempty"`
-	// WayOut is, by proposal, the voidShortfall decisions under which a shortfall only alarms.
-	WayOut    map[uint64]wayOut `json:"wayOut,omitempty"`
+	// Aged is, by check and id, when each suspicion of a comparison with Polygon was first seen.
+	Aged map[string]map[uint64]aged `json:"aged,omitempty"`
+	// Range is the refused debit range of the shortfall; SeenVoid is, by proposal, the fromId of the range refused
+	// when its voidShortfall was first seen pending.
+	Range     *shortRange       `json:"range,omitempty"`
+	SeenVoid  map[uint64]int64  `json:"seenVoid,omitempty"`
 	Evidenced map[string]bool   `json:"evidenced,omitempty"`
 	CopyLag   map[string]int64  `json:"copyLag,omitempty"` // by target, since when behind
 	Missing   map[string]int64  `json:"missing,omitempty"` // by channel/key, first seen missing
@@ -110,11 +117,22 @@ type wdState struct {
 	Gov       map[uint64]bool `json:"gov,omitempty"`     // decisions not yet applied everywhere
 }
 
-// wayOut is one voidShortfall decision's time of grace: from the first run that saw Token unpaused (0: not yet), for
-// the gap between the residuals and EXCHANGE when it was first seen.
-type wayOut struct {
-	FromMs int64 `json:"fromMs,omitempty"`
-	Gap    int64 `json:"gap"`
+// aged is the first sight of one suspicion: the node's head, for depth, and its time, for Polygon's finalized block.
+type aged struct {
+	Head int64 `json:"head"`
+	Ms   int64 `json:"ms"`
+}
+
+// shortRange is what is kept of one refused range: the gap at the first sight, the first run that saw Token unpaused
+// under a voidShortfall (0: none yet), whether the way out is closed for good and the last answer.
+type shortRange struct {
+	FromID  int64 `json:"fromId"`
+	DebitID int64 `json:"debitId"`
+	Gap     int64 `json:"gap"`
+	HasGap  bool  `json:"hasGap,omitempty"`
+	FromMs  int64 `json:"fromMs,omitempty"`
+	Closed  bool  `json:"closed,omitempty"`
+	Relaxed bool  `json:"relaxed,omitempty"`
 }
 
 // wdRun is one run.
@@ -200,8 +218,11 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 	if r.s.SuspectMs == nil {
 		r.s.SuspectMs = map[string]int64{}
 	}
-	if r.s.WayOut == nil {
-		r.s.WayOut = map[uint64]wayOut{}
+	if r.s.Aged == nil {
+		r.s.Aged = map[string]map[uint64]aged{}
+	}
+	if r.s.SeenVoid == nil {
+		r.s.SeenVoid = map[uint64]int64{}
 	}
 	if r.s.Blind == nil {
 		r.s.Blind = map[string]int64{}
@@ -318,6 +339,60 @@ func (r *wdRun) verdictPolygon(name string, critical bool, details map[string]st
 		return nil, fmt.Errorf("%w: %s waits for a newer finalized block", errNotYet, name)
 	}
 	return out, err
+}
+
+// sight is the first sight of the suspicion of id under name, kept now if there is none; false when the list is
+// full: the oldest stay.
+func (r *wdRun) sight(name string, id uint64) (aged, bool) {
+	a, ok := r.s.Aged[name][id]
+	if ok && a.Head > r.h.LastUncertain && a.Head <= r.h.Head {
+		return a, true
+	}
+	if !ok && len(r.s.Aged[name]) >= wdAged {
+		return aged{}, false
+	}
+	if r.s.Aged[name] == nil {
+		r.s.Aged[name] = map[uint64]aged{}
+	}
+	a = aged{r.h.Head, r.h.HeadTimeMs}
+	r.s.Aged[name][id] = a
+	return a, true
+}
+
+// overdue says that the suspicion has stood for a confirmation depth and that a finalized block later than its first
+// sight has been read: with it still there, no lag of a source explains it.
+func (r *wdRun) overdue(a aged) bool {
+	return r.h.Head-a.Head >= r.e.Cfg.Credits.Confirmations && r.finalAfter(a.Ms)
+}
+
+// verdictIDs is verdictPolygon for a check of ids, each aged by itself: it fails for those overdue, and those that
+// have cleared leave. One that quiet allows for a while holds back nothing: a deposit a lagging source has not shown.
+func (r *wdRun) verdictIDs(name string, ids map[uint64]bool, quiet time.Duration,
+	details func(failed map[uint64]bool) map[string]string) ([]Failure, error) {
+	for id := range r.s.Aged[name] {
+		if !ids[id] {
+			delete(r.s.Aged[name], id)
+		}
+	}
+	failed := map[uint64]bool{}
+	waiting := false
+	for _, id := range sortedKeys(ids) {
+		a, ok := r.sight(name, id)
+		switch {
+		case !ok:
+		case r.overdue(a):
+			failed[id] = true
+		case r.finalAfter(a.Ms) || time.Duration(r.h.HeadTimeMs-a.Ms)*time.Millisecond >= quiet:
+			waiting = true
+		}
+	}
+	if len(failed) > 0 {
+		return []Failure{{Check: name, Critical: true, Details: details(failed)}}, nil
+	}
+	if waiting {
+		return nil, fmt.Errorf("%w: %s is not yet at depth", errNotYet, name)
+	}
+	return nil, nil
 }
 
 // finalAfter says whether the finalized block read in this check is newer than the node time ms.
@@ -522,12 +597,13 @@ func (r *wdRun) checkAccounts(ctx context.Context) ([]Failure, error) {
 		details["exchange"], details["residuals"] = a.Exchange.String(), a.Residuals.String()
 	}
 	open := refused || short
-	var relaxed bool
-	if refused && aerr == nil && a.Residuals >= a.Exchange {
-		var err error
-		relaxed, err = r.wayOut(ctx, sf, debits.Next, int64(a.Residuals-a.Exchange))
-		errs = append(errs, err)
+	var gap *int64
+	if aerr == nil {
+		g := int64(a.Residuals) - int64(a.Exchange)
+		gap = &g
 	}
+	relaxed, werr := r.wayOut(ctx, sf, refused, derr == nil, debits.Next, gap)
+	errs = append(errs, werr)
 	complete := errors.Join(errs...) == nil
 	e.guard.shortfallRead, e.guard.shortfall = open || complete, open && !relaxed
 	var out []Failure
@@ -535,7 +611,7 @@ func (r *wdRun) checkAccounts(ctx context.Context) ([]Failure, error) {
 		out = append(out, Failure{Check: "shortfalls", Details: details})
 	}
 	if complete && !open {
-		clear(r.s.WayOut)
+		r.s.Range = nil
 		if sf.Count > 0 {
 			r.past(sf.Count)
 		}
@@ -546,13 +622,75 @@ func (r *wdRun) checkAccounts(ctx context.Context) ([]Failure, error) {
 	return out, errors.Join(errs...)
 }
 
-// wayOut says whether a voidShortfall of the refused range lets the shortfall only alarm (spec 3.3 item 28): Token
-// applies it only unpaused, so the pause must be lifted while the shortfall is open. One that Token holds with its 7
-// days passed, or has applied while the range has not, counts: for wayOutFor from the first run that sees Token
-// unpaused, and while the gap does not grow.
-func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, next uint64, gap int64) (bool, error) {
+// wayOut says whether the shortfall only alarms for a voidShortfall to apply (spec 3.3 item 28): Token applies it
+// only unpaused, so the pause must be lifted while the shortfall is open. One refused range has one such time, for
+// wayOutFor from the first run that sees Token unpaused with a decision it honours, and one gap, the one at the first
+// sight of the shortfall: a larger gap or the time over close it for good, whatever other decisions there are. What
+// cannot be read keeps the last answer while the gap is not known to have grown and the time is not over; gap is nil
+// and refused unknown (!known) when they could not be read.
+func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, refused, known bool, next uint64,
+	gap *int64) (bool, error) {
 	e, now := r.e, r.h.HeadTimeMs
-	if e.Ten.Gov == nil || now == 0 {
+	g := r.s.Range
+	if g != nil && (g.FromID != sf.FromID || g.DebitID != sf.DebitID) {
+		g = nil
+	}
+	if refused {
+		if g == nil {
+			g = &shortRange{FromID: sf.FromID, DebitID: sf.DebitID}
+			r.s.Range = g
+		}
+	}
+	if g == nil || known && !refused {
+		return false, nil
+	}
+	if gap != nil {
+		if !g.HasGap {
+			g.Gap, g.HasGap = *gap, true
+		}
+		g.Closed = g.Closed || *gap > g.Gap
+	}
+	g.Closed = g.Closed || g.FromMs != 0 && now-g.FromMs >= wayOutFor.Milliseconds()
+	var honoured bool
+	var err error
+	if refused {
+		// read even with the way out closed: a decision is known for its range by being seen pending with it
+		honoured, err = r.honoured(ctx, sf, next)
+	}
+	switch {
+	case g.Closed || now == 0 || gap != nil && *gap < 0:
+		g.Relaxed = false
+		return false, err
+	case gap == nil || !known || err != nil:
+		if g.Relaxed {
+			r.voidAlarm(sf)
+		}
+		return g.Relaxed, err
+	case !honoured:
+		g.Relaxed = false
+		return false, nil
+	}
+	p, err := e.Ten.Token.Pause(ctx)
+	if err != nil {
+		return g.Relaxed, err
+	}
+	if p.Kind == 0 && g.FromMs == 0 {
+		g.FromMs = now
+	}
+	g.Relaxed = true
+	r.voidAlarm(sf)
+	return true, nil
+}
+
+func (r *wdRun) voidAlarm(sf contracts.Shortfalls) {
+	r.e.alarm(AlarmShortfallVoid, "critical", true, "count", sf.Count, "fromId", sf.FromID)
+}
+
+// honoured says whether Token holds, its 7 days passed, or has applied a voidShortfall it honours for the refused
+// range: one that arrived while this range was refused and names one of its ids still to come.
+func (r *wdRun) honoured(ctx context.Context, sf contracts.Shortfalls, next uint64) (bool, error) {
+	e, now := r.e, r.h.HeadTimeMs
+	if e.Ten.Gov == nil {
 		return false, nil
 	}
 	raw, err := e.Ten.Gov.StateRaw(ctx)
@@ -563,6 +701,7 @@ func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, next uint64
 	if err != nil {
 		return false, err
 	}
+	found := false
 	for n, id := 0, state.NextID; id > 0 && n < wdPerRun; n++ {
 		id--
 		d, ok, err := e.Ten.Gov.Decision(ctx, id)
@@ -572,10 +711,10 @@ func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, next uint64
 		if !ok || d.Kind != kindVoidShortfall {
 			continue
 		}
-		ids := strings.Split(d.Value, ",")
-		if !slices.ContainsFunc(ids, func(s string) bool {
+		from := uint64(sf.FromID)
+		if !slices.ContainsFunc(strings.Split(d.Value, ","), func(s string) bool {
 			x, err := strconv.ParseUint(s, 10, 64)
-			return err == nil && x >= next && x-next < debitRange
+			return err == nil && x >= next && x >= from && x-from < debitRange
 		}) {
 			continue
 		}
@@ -583,29 +722,23 @@ func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, next uint64
 		if err != nil {
 			return false, err
 		}
+		seen, ok := r.s.SeenVoid[id]
+		if !ok && cd.State == "pending" {
+			seen, ok = sf.FromID, true
+			r.s.SeenVoid[id] = seen
+		}
+		if !ok || seen != sf.FromID {
+			continue
+		}
 		due := cd.State == "pending" && cd.UntilMs != 0 && cd.UntilMs <= now
-		if !due && (cd.State != "applied" || len(sf.Voided) == 0) {
-			continue
-		}
-		w, known := r.s.WayOut[id]
-		if !known {
-			w.Gap = gap
-		}
-		p, err := e.Ten.Token.Pause(ctx)
-		if err != nil {
-			return false, err
-		}
-		if p.Kind == 0 && w.FromMs == 0 {
-			w.FromMs = now
-		}
-		r.s.WayOut[id] = w
-		if gap > w.Gap || w.FromMs != 0 && now-w.FromMs >= wayOutFor.Milliseconds() {
-			continue
-		}
-		e.alarm(AlarmShortfallVoid, "critical", true, "proposalId", id, "count", sf.Count, "fromId", sf.FromID)
-		return true, nil
+		found = found || due || cd.State == "applied" && len(sf.Voided) > 0
 	}
-	return false, nil
+	for id := range r.s.SeenVoid {
+		if id+wdPerRun < state.NextID {
+			delete(r.s.SeenVoid, id)
+		}
+	}
+	return found, nil
 }
 
 // past raises the alarm of shortfalls that are resolved, for 7 days from when they were first seen so.

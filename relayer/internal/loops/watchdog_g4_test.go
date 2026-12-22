@@ -238,12 +238,18 @@ func TestLaggingPolygonSourceDoesNotPause(t *testing.T) {
 		}
 		c.pipe(t)
 	}
+	// a mint the source may only not have shown yet holds nothing back for a few minutes
 	for range 3 {
 		c.jump(t, 20*time.Second)
 		watch(t, e)
-		if c.pauseKind() != 0 || c.vaultPaused(t) || e.L.WatchdogOK {
+		if c.pauseKind() != 0 || c.vaultPaused(t) || !e.L.WatchdogOK {
 			t.Fatalf("%d %v %v", c.pauseKind(), e.L.WatchdogOK, e.L.Alarms)
 		}
+	}
+	c.jump(t, 6*time.Minute)
+	watch(t, e)
+	if c.pauseKind() != 0 || e.L.WatchdogOK {
+		t.Fatalf("%d %v %v", c.pauseKind(), e.L.WatchdogOK, e.L.Alarms)
 	}
 	c.jump(t, 61*time.Minute)
 	watch(t, e)

@@ -404,3 +404,57 @@ func TestApplicationSeenAgainIsNotGone(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+// I1 itself waits for a finalized block later than its first sight: a source that stays behind pauses nothing.
+func TestI1IsNotJudgedOnASourceThatStaysBehind(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	stuck := c.lag(t, e)
+	c.W.ForceMint(user(2), 1000*usd)
+	for range 3 {
+		c.jump(t, 20*time.Second)
+		watch(t, e)
+	}
+	if c.pauseKind() != 0 || e.L.WatchdogOK {
+		t.Fatalf("%d %v", c.pauseKind(), e.L.Alarms)
+	}
+	*stuck = false
+	c.judged(t, e)
+	if !slices.Contains(checksOf(t, e), "i1") || c.pauseKind() == 0 {
+		t.Fatalf("%v %v", checksOf(t, e), e.L.Alarms)
+	}
+}
+
+// A mint the vault never had, applied by Token: once overdue it counts in full in I1 too.
+func TestFalseMintFailsBothChecks(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	const id = 7
+	f, err := cert.NewMint(id, user(2), 500*usd, 1_000_000, [32]byte{1})
+	must(t, err)
+	if err := c.W.Mint(0).Mint(ctx, f, c.W.Sign(f, 0, 1, 2).Sigs); err != nil {
+		t.Fatalf("%v (%s)", err, c.W.LastRefusal())
+	}
+	order, ok, err := c.W.Mint(0).Order(ctx, id)
+	must(t, err)
+	if !ok {
+		t.Fatal("no order")
+	}
+	if r, err := c.W.Token(0).Relay(ctx, c.W.Sign(order.Fact(), 0, 1, 2)); err != nil || r.Answer != "applied" {
+		t.Fatalf("%+v %v (%s)", r, err, c.W.LastRefusal())
+	}
+	c.finalize()
+	c.jump(t, 20*time.Second)
+	e := c.Envs[0]
+	for range 3 {
+		cycleOnce(t, e)
+		c.jump(t, 20*time.Second)
+		c.finalize()
+	}
+	cycleOnce(t, e)
+	got := checksOf(t, e)
+	if !slices.Contains(got, "i1") || !slices.Contains(got, "mint-beyond-deposits") || c.pauseKind() == 0 {
+		t.Fatalf("%v %v", got, e.L.Alarms)
+	}
+}

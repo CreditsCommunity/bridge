@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -75,6 +76,10 @@ func (p *Pipeline) outcomeGone(ctx context.Context, c contracts.Common, k id, t 
 	for _, r := range list {
 		if strconv.FormatUint(r.ID, 10) == f.Fields[0] && r.Status == contracts.RelayerApplied &&
 			strconv.FormatInt(r.VoteStartMs, 10) == f.Fields[1] {
+			if rec.Answer == answerGone { // forgotten, so that a later reading counts its depth from itself
+				rec.Answer, rec.Seq = "", 0
+				return false, p.d.Store.SetRelayState(k.t, k.key, t, rec)
+			}
 			return false, nil
 		}
 	}
@@ -87,6 +92,13 @@ func (p *Pipeline) outcomeGone(ctx context.Context, c contracts.Common, k id, t 
 		return true, p.settle(k, t, rec, store.RelayFinal, "superseded")
 	}
 	return true, nil
+}
+
+// turn says whether it is this relayer's day to send the refused range again: the members of the copy take the days
+// in turn, so that one pays in a day. n tells ranges apart.
+func (p *Pipeline) turn(members []cert.Member, n uint64, nowMs int64) bool {
+	i := slices.IndexFunc(members, func(m cert.Member) bool { return m.Signer == p.self })
+	return i >= 0 && (uint64(nowMs/shortfallAgain.Milliseconds())+n)%uint64(len(members)) == uint64(i)
 }
 
 // answerShortfall starts the stored answer of a debit range Token refused for a shortfall; after it come the debit
@@ -318,8 +330,10 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 			return err
 		}
 		_, before, _ := strings.Cut(rec.Answer, "; voided ")
+		from, _ := strconv.ParseUint(e.Fact.Fields[0], 10, 64)
 		// and once a day: the bug may have been repaired without one
-		if ids == before && now-rec.AtMs < shortfallAgain.Milliseconds() {
+		daily := ids == before && now-rec.AtMs >= shortfallAgain.Milliseconds() && p.turn(set.Members, from, now)
+		if ids == before && !daily {
 			delete(e.delay, t) // once it goes again, the relayers draw new delays
 			return nil
 		}

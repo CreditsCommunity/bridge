@@ -1,12 +1,16 @@
-# Relayer build. Targets: gen, test, build, vectors.
+# Relayer build. Targets: gen, test, build, abi, vectors.
 THRIFT_VERSION := 0.19.0
 GEN_PKG := github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/
 THRIFT_IMPORT := github.com/apache/thrift/lib/go/thrift
 GEN_DIR := internal/credits/gen
 THRIFT_GO := go:package_prefix=$(GEN_PKG),thrift_import=$(THRIFT_IMPORT)
 GO ?= go
+FORGE ?= forge
+# the vault project; its libraries must be installed (contracts/evm/README.md, "Install dependencies")
+EVM_DIR ?= ../contracts/evm
+VAULT_ABI := internal/evm/vaultabi/vault.json
 
-.PHONY: gen test build vectors
+.PHONY: gen test build abi vectors
 
 gen:
 	@v="$$(thrift --version 2>&1)"; \
@@ -24,6 +28,12 @@ test:
 build:
 	mkdir -p bin
 	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -o bin/ ./cmd/...
+
+# Regenerates the vault ABI the relayer embeds; CI fails on any difference.
+abi:
+	$(FORGE) build --root $(EVM_DIR)
+	jq .abi $(EVM_DIR)/out/UsdcVault.sol/UsdcVault.json > $(VAULT_ABI).tmp
+	mv $(VAULT_ABI).tmp $(VAULT_ABI)
 
 # Regenerates test vectors (filled in by the tasks that own them).
 vectors:

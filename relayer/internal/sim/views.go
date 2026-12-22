@@ -98,6 +98,12 @@ func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx
 	}
 	m.core().lastTime = c.now
 	fn(c, m)
+	for _, e := range c.emits {
+		// CS cannot move from a contract to a contract: the whole call fails (spec 13.1, contracts README)
+		if w.isContract(e.to) {
+			throw("transfer", "to a contract")
+		}
+	}
 	if tx.data != nil {
 		w.cs[from] -= tx.amount
 	}
@@ -106,6 +112,26 @@ func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx
 	}
 	w.record(t, from, tx, true, fee)
 	return nil
+}
+
+// isContract reports the ten addresses and the wallets a test has marked.
+func (w *World) isContract(a [32]byte) bool {
+	if w.marked[a] {
+		return true
+	}
+	for _, x := range w.addrs {
+		if x == a {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkContract makes wallet a contract of another project: no CS can be emitted to it.
+func (w *World) MarkContract(wallet [32]byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.marked[wallet] = true
 }
 
 // relayOn is relay on the contract: Genesis before anything, SignerSet, and the contract's own types.

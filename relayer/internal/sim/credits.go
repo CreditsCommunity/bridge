@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -123,31 +124,60 @@ func (c chain) ContractTxs(_ context.Context, contract [32]byte, offset, limit i
 	if offset < 0 || limit <= 0 || limit > 100 {
 		return nil, fmt.Errorf("sim: transactions from %d, limit %d", offset, limit)
 	}
-	all := c.w.txs[contract]
+	all, head := c.w.txs[contract], c.w.headSeq()
 	var out []credits.ContractTx
-	for i := int64(len(all)) - 1 - offset; i >= 0 && int64(len(out)) < limit; i-- {
-		out = append(out, all[i])
+	skip := offset
+	for i := len(all) - 1; i >= 0 && int64(len(out)) < limit; i-- {
+		row := all[i]
+		if row.ID.Seq > head {
+			continue // a state row not yet on the chain
+		}
+		if skip > 0 {
+			skip--
+			continue
+		}
+		if row.Kind != credits.KindState && row.StateTx.Seq > head {
+			row.State, row.StateTx = credits.StatePending, credits.TxID{}
+		}
+		out = append(out, row)
 	}
 	return out, nil
 }
 
-// record adds a call to the history of the contract, in the head block.
+// record adds a call to the history of the contract in the head block, and its state row in the next one, as on the
+// network: until that block the call has no outcome.
 func (w *World) record(t cert.Target, from [32]byte, tx txInfo, ok bool, fee int64) {
 	seq := w.headSeq()
-	if seq != w.txSeq {
-		w.txSeq, w.txIndex = seq, 0
-	}
 	addr := w.addrs[t]
-	row := credits.ContractTx{ID: credits.TxID{Seq: seq, Index: w.txIndex}, Kind: credits.KindCall, Source: from,
-		Target: addr, Method: tx.method, Params: append([]*general.Variant(nil), tx.params...),
-		State: credits.StateFailed, TimeMs: w.blockTimeMs(seq), FeeCS: units.CS(fee)}
+	row := credits.ContractTx{ID: w.newTxID(seq), Kind: credits.KindCall, Source: from, Target: addr, Method: tx.method,
+		Params: append([]*general.Variant(nil), tx.params...), State: credits.StateFailed, TimeMs: w.blockTimeMs(seq),
+		FeeCS: units.CS(fee)}
 	if tx.data != nil {
 		row.Kind, row.Method, row.UserFields = credits.KindTransfer, "", tx.data
 		row.Amount = general.Amount{Integral: int32(tx.amount / 1_000_000), Fraction: (tx.amount % 1_000_000) * 1_000_000_000_000}
 	}
+	state := credits.ContractTx{ID: w.newTxID(seq + 1), Kind: credits.KindState, Source: addr, Target: addr, Success: ok,
+		StartTx: row.ID, TimeMs: w.blockTimeMs(seq + 1)}
 	if ok {
-		row.State, row.StateTx = credits.StateSuccess, row.ID
+		row.State = credits.StateSuccess
 	}
-	w.txIndex++
-	w.txs[addr] = append(w.txs[addr], row)
+	row.StateTx = state.ID
+	w.addRow(addr, row)
+	w.addRow(addr, state)
+}
+
+// newTxID is the next free place in block seq: the states of the calls of a block come first in the next one.
+func (w *World) newTxID(seq int64) credits.TxID {
+	id := credits.TxID{Seq: seq, Index: w.txNext[seq]}
+	w.txNext[seq]++
+	return id
+}
+
+// addRow keeps the history of a contract in chain order.
+func (w *World) addRow(addr [32]byte, row credits.ContractTx) {
+	rows := w.txs[addr]
+	i, _ := slices.BinarySearchFunc(rows, row.ID, func(x credits.ContractTx, id credits.TxID) int {
+		return cmp.Or(cmp.Compare(x.ID.Seq, id.Seq), cmp.Compare(x.ID.Index, id.Index))
+	})
+	w.txs[addr] = slices.Insert(rows, i, row)
 }

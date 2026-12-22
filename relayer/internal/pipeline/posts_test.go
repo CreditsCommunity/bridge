@@ -81,6 +81,7 @@ func TestOwnURLDeadPosts(t *testing.T) {
 	r.w.Advance(time.Second)
 	step(1) // complete for itself and yet posted: the others need it
 	step(1)
+	r.w.AdvanceCreditsBlocks(1) // the post's state row
 	r.nodes[1].collect()
 	if p := r.nodes[1].p.Pending(); p[0].Targets[0].Signers != 3 {
 		t.Fatalf("%+v", p)

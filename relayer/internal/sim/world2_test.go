@@ -60,6 +60,7 @@ func TestSecondDistinctPauserFullFor72h(t *testing.T) {
 	mintAndOrder(t, w, user(1), 100*usd, seq(2))
 	state := func() contracts.PauseState {
 		t.Helper()
+		w.AdvanceCreditsBlocks(1) // a call has its outcome with its state row, in the next block
 		p, err := w.Token(1).Pause(ctx)
 		must(t, err)
 		return p

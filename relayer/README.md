@@ -68,6 +68,7 @@ Set up:
 useradd --system --home-dir /var/lib/credits-relayer --shell /usr/sbin/nologin credits-relayer
 install -d -o credits-relayer -g credits-relayer -m 0755 /var/lib/credits-relayer
 install -d -o credits-relayer -g credits-relayer -m 0700 /var/lib/credits-relayer/keys
+install -d -o credits-relayer -g credits-relayer -m 0700 /var/lib/credits-relayer/db
 ```
 
 - Run the relayer as this dedicated user, never as root or as the node's user.
@@ -162,8 +163,8 @@ python3 scripts/gen_tx_vectors.py <node>
 archive. It is what keeps the relayer from signing two different facts for one key, so:
 
 - Its directory must be `0700` and the file `0600`, both owned by the relayer user; missing ones are created so,
-  and anything looser is refused. The install above makes `/var/lib/credits-relayer` `0755`, so give the store a
-  directory of its own, for example `path = "/var/lib/credits-relayer/db/store.db"`.
+  and anything looser is refused. The install above
+  creates `/var/lib/credits-relayer/db` for it (`path = "/var/lib/credits-relayer/db/store.db"`).
 - A record is synced before the relayer signs or sends; a failed write stops the store until a restart.
 - A damaged or empty file is refused at start. Never delete the store, or restore an older copy of it, to get past
   an error: a relayer that forgot what it signed can sign a second fact for one key and lose its bond.

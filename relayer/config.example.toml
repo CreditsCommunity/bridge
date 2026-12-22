@@ -78,7 +78,7 @@ claim_page_dir = ""
 
 [store]
 # The relayer's database.
-path = "/var/lib/credits-relayer/store.db"
+path = "/var/lib/credits-relayer/db/store.db"
 
 [relayer]
 # Pause between two cycles.

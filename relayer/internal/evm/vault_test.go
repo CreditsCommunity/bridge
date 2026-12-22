@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
@@ -50,7 +51,10 @@ type vaultSource struct {
 
 	nonce, gas uint64
 	latest     uint64                         // mined nonce
+	final      *uint64                        // at the finalized block; latest when nil
+	lag        int                            // pending nonce one short, so many times
 	sendFn     func(*types.Transaction) error // overrides sendErr
+	mu         sync.Mutex                     // the submitter calls in parallel
 	price      *big.Int
 	balance    *big.Int
 	estErr     error
@@ -135,10 +139,19 @@ func (v *vaultSource) BalanceAt(c context.Context, _ common.Address, block *big.
 }
 
 func (v *vaultSource) PendingNonceAt(c context.Context, _ common.Address) (uint64, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.lag > 0 {
+		v.lag--
+		return v.nonce - 1, v.gate(c, "nonce")
+	}
 	return v.nonce, v.gate(c, "nonce")
 }
 
-func (v *vaultSource) NonceAt(c context.Context, _ common.Address) (uint64, error) {
+func (v *vaultSource) NonceAt(c context.Context, _ common.Address, block *big.Int) (uint64, error) {
+	if block != nil && v.final != nil {
+		return *v.final, v.gate(c, "latest")
+	}
 	return v.latest, v.gate(c, "latest")
 }
 
@@ -150,6 +163,8 @@ func (v *vaultSource) EstimateGas(c context.Context, msg ethereum.CallMsg) (uint
 	if err := v.gate(c, "estimate"); err != nil {
 		return 0, err
 	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	v.estimates = append(v.estimates, msg)
 	return v.gas, v.estErr
 }
@@ -158,7 +173,9 @@ func (v *vaultSource) SendTransaction(c context.Context, tx *types.Transaction) 
 	if err := v.gate(c, "send"); err != nil {
 		return err
 	}
+	v.mu.Lock()
 	v.sent = append(v.sent, tx)
+	v.mu.Unlock()
 	if v.sendFn != nil {
 		return v.sendFn(tx)
 	}
@@ -611,6 +628,7 @@ func submitEnv(t *testing.T) sendEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.(*submitter).retryDelay = 0
 	return sendEnv{a, b, key, s}
 }
 
@@ -658,7 +676,7 @@ func TestSubmitCalldata(t *testing.T) {
 	e := submitEnv(t)
 	u := signed("cap", capMsg, signerKeys(2))
 	hash, err := e.s.Submit(ctx, u)
-	if err != nil || len(e.a.sent) != 1 || len(e.b.sent) != 0 {
+	if err != nil || len(e.a.sent) != 1 || len(e.b.sent) != 1 {
 		t.Fatal(err, len(e.a.sent), len(e.b.sent))
 	}
 	tx := e.a.sent[0]
@@ -792,9 +810,15 @@ func TestSubmitRefusals(t *testing.T) {
 		e.nothingSent(t)
 	}
 	refused("revert", ErrReverted, func(e sendEnv) { e.a.estErr = ErrReverted })
-	refused("gas", ErrTooExpensive, func(e sendEnv) { e.a.gas = maxGasLimit + 1 })
-	refused("price", ErrTooExpensive, func(e sendEnv) { e.a.price = new(big.Int).Add(maxGasPrice, big.NewInt(1)) })
-	refused("huge price", ErrTooExpensive, func(e sendEnv) { e.a.price = new(big.Int).Lsh(big.NewInt(1), 300) })
+	refused("gas", ErrTooExpensive, func(e sendEnv) { e.a.gas, e.b.gas = maxGasLimit+1, maxGasLimit+1 })
+	refused("price", ErrTooExpensive, func(e sendEnv) {
+		e.a.price = new(big.Int).Add(maxGasPrice, big.NewInt(1))
+		e.b.price = e.a.price
+	})
+	refused("huge price", ErrTooExpensive, func(e sendEnv) {
+		e.a.price = new(big.Int).Lsh(big.NewInt(1), 300)
+		e.b.price = e.a.price
+	})
 	down := errors.New("down")
 	for _, m := range []string{"estimate", "price", "nonce"} {
 		refused(m, down, func(e sendEnv) { e.a.err[m], e.b.err[m] = down, down })
@@ -804,7 +828,7 @@ func TestSubmitRefusals(t *testing.T) {
 func TestSubmitBounds(t *testing.T) {
 	u := signed("cap", capMsg, signerKeys(2))
 	e := submitEnv(t)
-	e.a.gas, e.a.price = maxGasLimit, maxGasPrice
+	e.a.gas, e.a.price, e.b.gas, e.b.price = maxGasLimit, maxGasPrice, maxGasLimit, maxGasPrice
 	if _, err := e.s.Submit(ctx, u); err != nil {
 		t.Fatal(err)
 	}
@@ -815,21 +839,6 @@ func TestSubmitBounds(t *testing.T) {
 	e = submitEnv(t)
 	e.a.price = big.NewInt(0)
 	if _, err := e.s.Submit(ctx, u); err != nil || e.a.sent[0].GasPrice().Cmp(minGasPrice) != 0 {
-		t.Fatal(err)
-	}
-	// the highest pending nonce: a lagging source would replace a transaction
-	e = submitEnv(t)
-	e.a.nonce, e.b.nonce = 3, 9
-	if _, err := e.s.Submit(ctx, u); err != nil || e.a.sent[0].Nonce() != 9 {
-		t.Fatal(err)
-	}
-	// reading from the first source that answers
-	e = submitEnv(t)
-	down := errors.New("down")
-	for _, m := range []string{"estimate", "price", "nonce"} {
-		e.a.err[m] = down
-	}
-	if _, err := e.s.Submit(ctx, u); err != nil || len(e.a.sent) != 1 || e.a.sent[0].Nonce() != 7 {
 		t.Fatal(err)
 	}
 }
@@ -875,11 +884,9 @@ func TestSubmitSendOutcomes(t *testing.T) {
 	e = submitEnv(t)
 	cancelled, cancel := context.WithCancel(ctx)
 	s, _ := NewSubmitter([]Source{cancelling{e.a, cancel}, e.b}, testChainID, vaultAddr, e.key)
+	e.b.sendErr = context.Canceled
 	_, err = s.Submit(cancelled, u)
 	wantErr(t, err, ErrSendUnknown)
-	if len(e.b.sent) != 0 {
-		t.Fatal("sent after the end of the context")
-	}
 }
 
 type cancelling struct {

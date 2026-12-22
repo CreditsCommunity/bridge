@@ -20,9 +20,7 @@ import (
 
 type tokenView struct {
 	contractView
-	// the pause as read, and the number of pause and approval calls seen then (contracts.Token.Pause)
-	pause *contracts.PauseState
-	seen  int
+	watch contracts.PauseWatch
 }
 
 var _ contracts.Token = (*tokenView)(nil)
@@ -139,37 +137,38 @@ func (v *tokenView) Flag(_ context.Context, node [32]byte, reason uint8) (out co
 	return out, nil
 }
 
-// Pause is one timed read at start, then one only after a successful pause or approveUnpause call; in between the
-// full level's end is computed (Decision 31).
-func (v *tokenView) Pause(context.Context) (contracts.PauseState, error) {
-	defer v.lock()()
-	now := v.w.headTimeMs()
-	if v.pause == nil || v.seen != v.w.pauseGen {
-		if err := v.timed("getPause", true); err != nil {
-			return contracts.PauseState{}, err
-		}
-		p := v.w.token().pauseState(now)
-		v.pause, v.seen = &p, v.w.pauseGen
-	}
-	p := *v.pause
-	if p.Kind == 2 && p.FullUntilMs >= 0 && now >= p.FullUntilMs {
-		p.Kind = 1
-	}
-	return p, nil
+// Pause follows Token's history with the adapter's own rule (contracts.PauseWatch).
+func (v *tokenView) Pause(ctx context.Context) (contracts.PauseState, error) {
+	return v.watch.State(ctx, contracts.PauseSource{
+		Address: v.w.Address(cert.TargetToken),
+		History: v.w.Chain(),
+		Members: func(ctx context.Context) ([][32]byte, error) {
+			set, err := v.CopySet(ctx, -1)
+			var out [][32]byte
+			for _, m := range set.Members {
+				out = append(out, m.NodeWallet)
+			}
+			return out, err
+		},
+		Read: func(context.Context) (contracts.PauseState, error) {
+			defer v.lock()()
+			if err := v.timed("getPause", true); err != nil {
+				return contracts.PauseState{}, err
+			}
+			return v.w.token().pauseState(v.w.headTimeMs()), nil
+		},
+		Now: v.Time,
+	})
 }
 
 func (v *tokenView) PauseCall(_ context.Context, reason string) error {
 	defer v.lock()()
-	err := v.send("pause", []*general.Variant{credits.VString(reason)}, func(c *callCtx, m model) {
+	return v.send("pause", []*general.Variant{credits.VString(reason)}, func(c *callCtx, m model) {
 		m.begin(c)
 		t := m.(*tokenModel)
 		t.gate(false, false)
 		t.doPause(c, reason)
 	})
-	if err == nil {
-		v.w.pauseGen++
-	}
-	return err
 }
 
 func (v *tokenView) ApproveUnpause(_ context.Context, nonce uint64, unfounded bool) error {
@@ -184,9 +183,6 @@ func (v *tokenView) ApproveUnpause(_ context.Context, nonce uint64, unfounded bo
 		t.gate(false, false)
 		t.approveUnpause(c, nonce, unfounded)
 	})
-	if err == nil {
-		v.w.pauseGen++
-	}
 	return err
 }
 

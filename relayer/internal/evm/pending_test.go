@@ -30,6 +30,7 @@ func newPendingEnv(t *testing.T) pendingEnv {
 	e := pendingEnv{submitEnv(t), new(time.Time)}
 	*e.now = time.Unix(t0, 0)
 	e.s.(*submitter).now = func() time.Time { return *e.now }
+	e.s.(*submitter).retryDelay = 0
 	return e
 }
 
@@ -46,15 +47,17 @@ func (e pendingEnv) submit(t *testing.T, u SignedUpdate) *types.Transaction {
 	t.Helper()
 	before := len(e.a.sent)
 	hash, err := e.s.Submit(ctx, u)
-	// the last one: a transaction of a lower nonce may be offered again first
-	if err != nil || len(e.a.sent) == before {
-		t.Fatal(err, len(e.a.sent)-before)
+	if err != nil {
+		t.Fatal(err)
 	}
-	tx := e.a.sent[len(e.a.sent)-1]
-	if tx.Hash() != hash {
-		t.Fatal("hash", hash, tx.Hash())
+	// among others maybe: transactions of other nonces go out with it
+	for _, tx := range e.a.sent[before:] {
+		if tx.Hash() == hash {
+			return tx
+		}
 	}
-	return tx
+	t.Fatal("not sent", hash, len(e.a.sent)-before)
+	return nil
 }
 
 // raised checks that new would replace old: same nonce, price at least 10 % up.
@@ -81,14 +84,10 @@ func TestPauseHasItsOwnPriceCap(t *testing.T) {
 	e.price(new(big.Int).Add(maxPauseGasPrice, big.NewInt(1)))
 	_, err = e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, ErrTooExpensive)
-	e = newPendingEnv(t)
-	e.a.gas = maxPauseGas + 1
-	_, err = e.s.Submit(ctx, pauseUpdate)
-	wantErr(t, err, ErrTooExpensive)
 	e.nothingSent(t)
 	e = newPendingEnv(t)
-	e.a.gas, e.a.price = maxPauseGas, maxPauseGasPrice
-	if tx := e.submit(t, pauseUpdate); tx.Gas() != maxPauseGas || tx.GasPrice().Cmp(maxPauseGasPrice) != 0 {
+	e.price(maxPauseGasPrice)
+	if tx := e.submit(t, pauseUpdate); tx.Gas() != minPauseGas || tx.GasPrice().Cmp(maxPauseGasPrice) != 0 {
 		t.Fatal(tx.Gas(), tx.GasPrice())
 	}
 }
@@ -177,28 +176,15 @@ func TestSamePauseRaisedOnlyWhenNeeded(t *testing.T) {
 	raised(t, second, e.submit(t, pauseUpdate))
 }
 
-func TestReplacementAboveTheCapIsRefused(t *testing.T) {
+// At the cap the price cannot rise: the recorded bytes are offered again.
+func TestReplacementAboveTheCapIsNotSigned(t *testing.T) {
 	e := newPendingEnv(t)
 	e.price(maxGasPrice)
 	first := e.submit(t, capUpdate)
 	e.inFlight(1)
 	*e.now = e.now.Add(replaceAfter)
-	_, err := e.s.Submit(ctx, capUpdate)
-	wantErr(t, err, ErrTooExpensive)
-	if len(e.a.sent) != 1 || !strings.Contains(err.Error(), "replac") ||
-		!strings.Contains(err.Error(), fmt.Sprint(first.Nonce())) {
-		t.Fatal(err, len(e.a.sent))
-	}
-
-	e = newPendingEnv(t)
-	e.price(maxPauseGasPrice)
-	e.submit(t, pauseUpdate)
-	e.inFlight(1)
-	other := signed("pause", eip712.Pause{Nonce: 2, Deadline: t0}, signerKeys(1))
-	_, err = e.s.Submit(ctx, other)
-	wantErr(t, err, ErrTooExpensive)
-	if len(e.a.sent) != 1 || !strings.Contains(err.Error(), "replac") {
-		t.Fatal(err)
+	if again := e.submit(t, capUpdate); again.Hash() != first.Hash() || len(e.a.sent) != 2 {
+		t.Fatal(again.GasPrice(), len(e.a.sent))
 	}
 }
 
@@ -343,7 +329,9 @@ func TestNothingSentWhenLogFails(t *testing.T) {
 func TestMinedNonceFailure(t *testing.T) {
 	e := newPendingEnv(t)
 	down := errors.New("down")
-	e.a.err["latest"], e.b.err["latest"] = down, down
+	for _, m := range []string{"finalized", "latest", "nonce"} {
+		e.a.err[m], e.b.err[m] = down, down
+	}
 	_, err := e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, down)
 	e.nothingSent(t)
@@ -354,12 +342,22 @@ func TestRPCMinedNonceAndUnderpriced(t *testing.T) {
 		"eth_getTransactionCount": `"result":"0x5"`,
 		"eth_sendRawTransaction":  rpcError(-32000, "replacement transaction underpriced", ""),
 	})
-	if n, err := s.NonceAt(ctx, user); err != nil || n != 5 {
+	if n, err := s.NonceAt(ctx, user, nil); err != nil || n != 5 {
 		t.Fatal(n, err)
 	}
 	err := s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))
 	clean(t, err)
 	if !errors.Is(err, ErrUnderpriced) || !errors.Is(err, ErrRejected) {
 		t.Fatal(err)
+	}
+	for message, want := range map[string]error{
+		"insufficient funds for gas * price + value echo": ErrInsufficientFunds,
+	} {
+		s = providerStub(t, map[string]string{"eth_sendRawTransaction": rpcError(-32000, message, "")})
+		err = s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))
+		clean(t, err)
+		if !errors.Is(err, want) || !errors.Is(err, ErrRejected) {
+			t.Fatal(message, err)
+		}
 	}
 }

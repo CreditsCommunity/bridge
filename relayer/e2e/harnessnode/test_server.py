@@ -130,7 +130,7 @@ class FakeEngine:
         self.balances, self.seen = {}, []
 
     def methods(self, bco):
-        return {"inc": [0], "fail": [0], "give": [1], "payable": [2], "get": [0], "getTime": [0]}
+        return {"inc": [0], "fail": [0], "give": [1], "send": [2], "payable": [2], "get": [0], "getTime": [0]}
 
     def set_balance(self, address, units):
         self.balances[address] = units
@@ -145,6 +145,8 @@ class FakeEngine:
         out = blocks.Outcome(True, ret=vs("ok"), state=bytes([state[0] + 1]))
         if method == "give":
             out.emitted = [(address, initiator, int(params[0].v_long) * CS)]
+        if method == "send":                                      # CS from the contract to any address
+            out.emitted = [(address, params[0].v_byte_array, int(params[1].v_long) * CS)]
         return out
 
     def get(self, initiator, address, bco, state, method, params):
@@ -315,6 +317,22 @@ def test_payable_and_emitted_transfers(chain):
     assert p.code == 0 and chain.balance(contract) == 6 * CS
     assert [c for c, *_ in p.extra][-1] == "emitted trxs fee"
     assert 3 * CS < chain.balance(ALICE.pk) - before < 4 * CS
+
+
+def test_emission_to_a_contract_fails_the_whole_call(chain):
+    """G2 I-7: the network refuses CS from a contract to a contract, and the whole call with it (spec 13.1)."""
+    contract, other = make_contract(chain), make_contract(chain)
+    fund(chain, ALICE, BOB, amount=100)
+    assert run(chain, text_transfer(ALICE, contract, 1, 10 * CS, b"bond")).code == 0
+    h = server.Handler(chain)
+    value = lambda: h.TransactionFlow(getter(ALICE, contract, "get")).smart_contract_result.v_string
+    before = (value(), chain.balance(contract), chain.balance(other))
+    for inner, target in ((2, other), (3, contract)):
+        p = run(chain, call(ALICE, contract, inner, "send", [variant(v_byte_array=target), variant(v_long=4)]))
+        assert (p.code, p.message) == (1, "call to contract failed")
+        assert (value(), chain.balance(contract), chain.balance(other)) == before
+    p = run(chain, call(ALICE, contract, 4, "send", [variant(v_byte_array=BOB.pk), variant(v_long=4)]))
+    assert p.code == 0 and chain.balance(contract) == 6 * CS
 
 
 def test_contract_history_newest_first(chain):

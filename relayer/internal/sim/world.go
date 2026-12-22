@@ -103,8 +103,8 @@ type World struct {
 	// Credits
 	replaced    map[int64]int
 	txs         map[[32]byte][]credits.ContractTx
-	txSeq       int64
-	txIndex     int32
+	txNext      map[int64]int32   // the next free index of a block
+	marked      map[[32]byte]bool // wallets that are contracts
 	cs          map[[32]byte]int64
 	delegations map[[32]byte][]credits.Delegation
 
@@ -122,7 +122,6 @@ type World struct {
 	timed       map[int]int
 	timedDay    map[dayKey]int
 	timedBudget int
-	pauseGen    int
 	tokenViews  map[int]*tokenView
 	refunds     map[common.Address]*big.Int
 	drops       map[dropKey]bool
@@ -220,7 +219,7 @@ func NewWorld(o Options) *World {
 		delegations: map[[32]byte][]credits.Delegation{}, faults: map[int]Fault{}, pol: map[common.Address]*big.Int{},
 		relays: map[cert.Type][]RelayCall{}, timed: map[int]int{}, timedDay: map[dayKey]int{},
 		timedBudget: o.TimedReads, drops: map[dropKey]bool{}, unknown: map[int]int{},
-		tokenViews: map[int]*tokenView{}, refunds: map[common.Address]*big.Int{},
+		tokenViews: map[int]*tokenView{}, txNext: map[int64]int32{}, marked: map[[32]byte]bool{}, refunds: map[common.Address]*big.Int{},
 		versions: []string{"0.1.0"},
 	}
 	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {

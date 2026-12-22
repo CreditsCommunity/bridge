@@ -2,6 +2,7 @@ package evm
 
 import (
 	"cmp"
+	"math/big"
 	"slices"
 	"sync"
 	"time"
@@ -22,6 +23,12 @@ type SentTx struct {
 	At     time.Time // when Tx was signed
 }
 
+// MaxCost is what the transaction can cost at most, in wei: of the
+// transactions of one nonce only one is mined.
+func (t SentTx) MaxCost() *big.Int {
+	return new(big.Int).Mul(t.Tx.GasPrice(), new(big.Int).SetUint64(t.Tx.Gas()))
+}
+
 // SentLog keeps the SentTx of the nonces not yet mined. Save returns only when
 // the record is kept: a transaction that cannot be recorded is not sent.
 type SentLog interface {
@@ -37,9 +44,8 @@ type memoryLog struct {
 }
 
 // NewMemorySentLog keeps the records in memory. After a restart the submitter
-// knows only the chain's latest and pending nonces: a pause takes the first
-// nonce not mined, raising its price until the sources take it; every other
-// kind is queued at the pending nonce and replaces nothing, since what waits
+// knows only the chain's nonces: a pause takes the first nonce not mined,
+// raising its price while a source says it is too low; every other kind is queued at the pending nonce and replaces nothing, since what waits
 // there may be a pause.
 func NewMemorySentLog() SentLog { return &memoryLog{byN: map[uint64]SentTx{}} }
 

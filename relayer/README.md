@@ -868,7 +868,9 @@ cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cyc
 the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
 for the balance. The gas limit of a pause comes from the last agreed reading of the
 vault's pending changes alone (small for 7 days after it), never from what a source answers to a transaction; the alarm
-`pause-state-old` says that reading is over 24 h old (critical from 5 days, or with none after the first hour).
+`pause-state-old` says that reading is over 24 h old (critical from 5 days, or with none after the first hour), and
+`pause-submitter-funds` is raised at once, pause or not, while a pause would take the full limit and the balance does
+not cover its cost. `SubmitterStep` does this also after a failed `Refresh`.
 
 ## Attestations
 

@@ -2,7 +2,9 @@ package evm
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 
@@ -124,5 +126,27 @@ func TestPokePendingAtMaturity(t *testing.T) {
 	}
 	if len(e.a.sent) == 0 || !bytes.Equal(e.a.sent[0].Data(), data) {
 		t.Fatal("no pokePending sent")
+	}
+}
+
+// A pause recorded before a restart may be held by a source: a refusal of the same bytes afterwards does not forget it.
+func TestPauseRecordOfAProcessBeforeIsKept(t *testing.T) {
+	e := submitEnv(t)
+	e.a.sendFn, e.b.sendFn = drops, drops
+	log := NewMemorySentLog()
+	if _, _, err := e.restarted(t, log).SubmitPause(ctx, pauseUpdate); err != nil {
+		t.Fatal(err)
+	}
+	before, err := log.Load()
+	if err != nil || len(before) != 1 {
+		t.Fatal(err, before)
+	}
+	e.a.err = map[string]error{"latest": errors.New("down")}
+	e.b.sendFn = func(*types.Transaction) error { return ErrInsufficientFunds }
+	_, _, err = e.restarted(t, log).SubmitPause(ctx, pauseUpdate)
+	wantErr(t, err, ErrSendUnknown)
+	after, err := log.Load()
+	if err != nil || len(after) != 1 || !slices.Equal(after[0].Hashes, before[0].Hashes) {
+		t.Fatal(err, after)
 	}
 }

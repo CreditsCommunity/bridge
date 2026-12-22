@@ -614,7 +614,7 @@ func seq(n int) []int {
 }
 
 // resolve settles the mismatch of deposit id for this world's data by a conflict decision of Gov.
-func (c *cluster) resolve(t *testing.T, id uint64) {
+func (c *cluster) resolve(t *testing.T, id uint64, after int) {
 	t.Helper()
 	own := c.W.MintFact(id).StructHash(c.W.Bridge())
 	p, err := c.W.Gov(0).Propose(ctx, "conflict", strconv.FormatUint(id, 10), hexutil.Encode(own[:]))
@@ -631,7 +631,7 @@ func (c *cluster) resolve(t *testing.T, id uint64) {
 	if _, err := c.W.Mint(0).Relay(ctx, c.W.Sign(d.Fact(), 0, 1)); err != nil {
 		t.Fatalf("conflict: %v (%s)", err, c.W.LastRefusal())
 	}
-	c.W.AdvanceCreditsBlocks(deepBlocks)
+	c.W.AdvanceCreditsBlocks(after)
 }
 
 // Mint opens one mismatch at a time: the reports taken while another is open raise nothing, and nothing looks at them
@@ -660,7 +660,7 @@ func TestSecondForgedMintOpensAfterTheFirstIsResolved(t *testing.T) {
 	if c.reports(t, 0) != 2 || c.reports(t, 1) != 2 {
 		t.Fatal(c.reports(t, 0), c.reports(t, 1))
 	}
-	c.resolve(t, 0)
+	c.resolve(t, 0, deepBlocks)
 	for _, i := range []int{0, 1} {
 		c.Envs[i].start(t) // a restart in between
 		must(t, witness(t, c.Envs[i], false))
@@ -746,5 +746,36 @@ func TestHistoryScanNeverStopsTheReports(t *testing.T) {
 		if failure != nil && !errors.Is(err, failure) || failure == nil && err != nil || c.reports(t, 2) != 1 || !e.alarm("mint-history-incomplete") {
 			t.Fatal(err, c.reports(t, 2), e.L.Alarms)
 		}
+	}
+}
+
+// A scan may end between the block of the resolving call, deep, and the block of its state, not yet: the floor stays
+// below the call, so that the next pass reads it again.
+func TestResolutionKnownAfterAScanEndingBeforeItsState(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.W.Deposit(user(1), 100*usd, 0)
+	c.W.Deposit(user(2), 100*usd, 0)
+	c.finalize()
+	c.forge(t, 0, 0, 1)
+	c.forge(t, 1, 0, 1)
+	for _, i := range []int{0, 1, 0} {
+		must(t, witness(t, c.Envs[i], false))
+	}
+	// the confirmations: the call's block is the newest deep one, its state one above
+	c.resolve(t, 0, 10)
+	for _, i := range []int{0, 1} {
+		must(t, witness(t, c.Envs[i], false))
+	}
+	for range 2 {
+		c.W.AdvanceCreditsBlocks(deepBlocks)
+		for _, i := range []int{0, 1} {
+			must(t, witness(t, c.Envs[i], false))
+		}
+	}
+	m, open, err := c.W.Mint(0).Mismatch(ctx)
+	must(t, err)
+	if !open || m.DepositID != 1 {
+		t.Fatal("the second did not open", open, m.DepositID)
 	}
 }

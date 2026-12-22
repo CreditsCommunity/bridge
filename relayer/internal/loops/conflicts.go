@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"strconv"
 	"strings"
 
@@ -15,7 +14,7 @@ import (
 )
 
 // getMint does not show that a mismatch was resolved: the successful relay of the conflict decision in Mint's history
-// does. The history is scanned once back to its start and then only what is new, a few pages a cycle.
+// does. A credits.Scanner reads it, once back to its start and then only what is new, a few pages a cycle.
 
 const (
 	// kindConflict is the Decision kind that resolves a mint mismatch.
@@ -24,71 +23,72 @@ const (
 	historyReport = "mintHistory"
 )
 
-// mintHistory is how far the scan is, and what it found.
-type mintHistory struct {
-	// Floor: every block up to it is scanned. A pass in progress reads from the newest row back to Floor; Offset is
-	// where it goes on and Top the Floor it gives when complete.
-	Floor  int64 `json:"floor"`
-	Top    int64 `json:"top"`
-	Offset int64 `json:"offset"`
-	// Resolved are the deposit ids whose conflict a decision resolved, with the block of that state.
-	Resolved map[uint64]int64 `json:"resolved"`
+// resolution is a conflict decision relayed to Mint. Known: it succeeded, deep, at block Seq. Otherwise its outcome
+// was never seen: it closes nothing, and counts as an end of the conflict (a report sent again only costs its fee).
+type resolution struct {
+	Seq   int64 `json:"seq"`
+	Known bool  `json:"known"`
 }
 
-// scanConflicts goes on with the scan. Whatever the error, the history returned holds everything known; complete is
-// false while a pass has rows left.
-func (e *Env) scanConflicts(ctx context.Context) (h mintHistory, complete bool, err error) {
+// mintHistory is stored as one, so that the position never passes what was not kept.
+type mintHistory struct {
+	Position credits.Position      `json:"position"`
+	Resolved map[uint64]resolution `json:"resolved"`
+}
+
+// conflicts is what the history says of conflicts: resolved by deposit id, and recent the ids whose resolution has
+// succeeded and is not deep yet. complete is false while there are rows left to read. Whatever the error, resolved
+// holds everything known.
+func (e *Env) scanConflicts(ctx context.Context) (resolved map[uint64]resolution, recent map[uint64]bool,
+	complete bool, err error) {
+	var h mintHistory
 	raw, ok, err := e.Store.Report(historyReport)
 	if err != nil {
-		return h, false, fmt.Errorf("loops: %w", err)
+		return nil, nil, false, fmt.Errorf("loops: %w", err)
 	}
 	if ok {
 		if err := json.Unmarshal(raw, &h); err != nil {
-			return mintHistory{}, false, fmt.Errorf("loops: history of Mint: %w", errors.Join(store.ErrCorrupt, err))
+			return nil, nil, false, fmt.Errorf("loops: history of Mint: %w", errors.Join(store.ErrCorrupt, err))
 		}
 	}
 	if h.Resolved == nil {
-		h.Resolved = map[uint64]int64{}
+		h.Resolved = map[uint64]resolution{}
 	}
-	if h.Offset == 0 {
-		h.Top, _ = e.deepSeq()
-		// what is above the floor is read again: a replaced block takes its decision away
-		maps.DeleteFunc(h.Resolved, func(_ uint64, seq int64) bool { return seq > h.Floor })
-	}
-	for page := 0; page < conflictPages && !complete && err == nil; page++ {
-		var rows []credits.ContractTx
-		if rows, err = e.Chain.ContractTxs(ctx, e.mintAddress(), h.Offset, orderPage); err != nil {
-			err = fmt.Errorf("loops: history of Mint: %w", err)
-			break
+	deep, _ := e.deepSeq()
+	e.history.History, e.history.Contract, e.history.MaxPages = e.Chain, e.mintAddress(), conflictPages
+	e.history.Want = func(r credits.ContractTx) bool { _, ok := conflictOf(r); return ok }
+	got, err := e.history.Scan(ctx, h.Position, deep)
+	recent = map[uint64]bool{}
+	for _, r := range got.Pending {
+		if id, ok := conflictOf(r); ok && r.Succeeded() {
+			recent[id] = true
 		}
-		complete = len(rows) < orderPage
-		for _, r := range rows {
-			if r.ID.Seq <= h.Floor {
-				complete = true
-				break
-			}
-			if r.State == credits.StatePending && r.ID.Seq <= h.Top {
-				h.Top = r.ID.Seq - 1 // its outcome is still to come
-			}
-			if id, ok := conflictOf(r); ok {
-				h.Resolved[id] = r.StateTx.Seq
-			}
+	}
+	if err != nil {
+		return h.Resolved, recent, false, fmt.Errorf("loops: history of Mint: %w", err)
+	}
+	if !got.Complete {
+		return h.Resolved, recent, false, nil
+	}
+	for _, c := range got.Calls {
+		id, _ := conflictOf(c.ContractTx)
+		seq := c.ID.Seq
+		if c.Known {
+			seq = c.StateTx.Seq
 		}
-		h.Offset += int64(len(rows)) // new rows push the older ones on: some are read twice, none missed
+		h.Resolved[id] = resolution{seq, c.Known || h.Resolved[id].Known}
 	}
-	if complete {
-		h.Floor, h.Offset = max(h.Floor, h.Top), 0
+	h.Position = got.Position
+	data, err := json.Marshal(h)
+	if err == nil {
+		err = e.Store.PutReport(historyReport, data)
 	}
-	data, merr := json.Marshal(h)
-	if merr == nil {
-		merr = e.Store.PutReport(historyReport, data)
-	}
-	return h, complete, errors.Join(err, merr)
+	return h.Resolved, recent, err == nil, err
 }
 
-// conflictOf is the deposit id of a successful relay of a conflict decision.
+// conflictOf is the deposit id of a relay of a conflict decision, whatever its outcome.
 func conflictOf(r credits.ContractTx) (uint64, bool) {
-	if r.Method != "relay" || !r.Succeeded() || len(r.Params) < 3 {
+	if r.Kind != credits.KindCall || r.Method != "relay" || len(r.Params) < 3 {
 		return 0, false
 	}
 	text := func(i int) string {

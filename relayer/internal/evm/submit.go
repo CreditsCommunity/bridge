@@ -14,6 +14,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -30,9 +31,16 @@ const (
 	// maxPauseGas is above a pause (270,000, measured with forge) that also
 	// applies a pending 64-entry whitelist and the pending caps (2.8M).
 	maxPauseGas uint64 = 3_500_000
-	// replaceAfter is how long a transaction of another kind than pause waits
-	// before the same update is signed again with a higher price.
-	replaceAfter = 3 * time.Minute
+	// replaceAfter is how long a transaction waits, not mined, before the same
+	// update is signed again at the highest price the sources give; a pause
+	// waits pauseReplaceAfter.
+	replaceAfter      = 3 * time.Minute
+	pauseReplaceAfter = 30 * time.Second
+	// submitTimeout bounds what one source takes to answer the submitter.
+	submitTimeout = 10 * time.Second
+	// nonceSlack is how far above the finalized nonce and the records one
+	// source alone is believed.
+	nonceSlack = 8
 	// gasHeadroom is added to the estimate with a fifth of it.
 	gasHeadroom uint64 = 30_000
 )
@@ -61,6 +69,9 @@ var (
 	// ErrUnderpriced is an ErrRejected: the price is below what the source
 	// asks, to enter its pool or to replace what it holds.
 	ErrUnderpriced = fmt.Errorf("%w: underpriced", ErrRejected)
+	// ErrInsufficientFunds is an ErrRejected: the account cannot cover the gas
+	// limit at this price.
+	ErrInsufficientFunds = fmt.Errorf("%w: insufficient funds", ErrRejected)
 	// ErrSendUnknown: matched by a *SendUnknownError.
 	ErrSendUnknown = errors.New("evm: outcome of the send unknown")
 )
@@ -89,9 +100,9 @@ func (e *SendUnknownError) Unwrap() error { return e.cause }
 type TxSource interface {
 	Source
 	PendingNonceAt(ctx context.Context, a common.Address) (uint64, error)
-	// NonceAt is the number of transactions of a that are mined, at the latest
-	// block: of the submitter's own account only.
-	NonceAt(ctx context.Context, a common.Address) (uint64, error)
+	// NonceAt is the number of transactions of a that are mined at block, or at
+	// the latest block if nil: of the submitter's own account only.
+	NonceAt(ctx context.Context, a common.Address, block *big.Int) (uint64, error)
 	SuggestGasPrice(ctx context.Context) (*big.Int, error)
 	// EstimateGas returns ErrReverted when the call reverts.
 	EstimateGas(ctx context.Context, msg ethereum.CallMsg) (uint64, error)
@@ -138,6 +149,9 @@ type Submitter interface {
 
 type submitter struct {
 	mu      sync.Mutex // one transaction at a time takes a nonce
+	alarmMu sync.Mutex
+	alarm   error
+	timeout time.Duration
 	log     SentLog
 	now     func() time.Time
 	sources []TxSource
@@ -170,7 +184,7 @@ func NewSubmitterWithLog(rpc []Source, chainID uint64, vault common.Address, key
 			return nil, fmt.Errorf("evm: source %d cannot send transactions", i+1)
 		}
 	}
-	return &submitter{log: log, now: time.Now, sources: sources, multi: m, reader: &vaultReader{m: m, vault: vault},
+	return &submitter{timeout: submitTimeout, log: log, now: time.Now, sources: sources, multi: m, reader: &vaultReader{m: m, vault: vault},
 		chainID: new(big.Int).SetUint64(chainID), vault: vault, key: key}, nil
 }
 
@@ -273,114 +287,331 @@ func (s *submitter) majority(ctx context.Context, have int) error {
 	return nil
 }
 
-// first asks the sources one after the other and takes the first answer. A
-// revert is an answer.
-func first[T any](ctx context.Context, s *submitter, what string, f func(context.Context, TxSource) (T, error)) (v T, err error) {
+// result is one source's answer.
+type result[T any] struct {
+	v   T
+	err error
+}
+
+// each asks every source at once, so that a slow or silent one delays no other,
+// and waits for all of them at most s.timeout. The answers are in source order.
+func each[T any](ctx context.Context, s *submitter, f func(context.Context, int, TxSource) (T, error)) []result[T] {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	type numbered struct {
+		i int
+		result[T]
+	}
+	ch := make(chan numbered, len(s.sources)) // a source deaf to ctx does not block
 	for i, src := range s.sources {
-		c, cancel := context.WithTimeout(ctx, callTimeout)
-		v, err = f(c, src)
-		cancel()
-		if err == nil || errors.Is(err, ErrReverted) {
-			return v, err
-		}
-		err = fmt.Errorf("%w: %s, source %d: %w", ErrUnavailable, what, i+1, err)
+		go func() {
+			a := numbered{i: i}
+			defer func() {
+				if recover() != nil {
+					a.err = errors.New("source panicked")
+				}
+				ch <- a
+			}()
+			a.v, a.err = f(ctx, i, src)
+		}()
 	}
-	return v, err
-}
-
-// highest is the highest nonce the sources give. A source that lags would have
-// the new transaction take the nonce of an earlier one.
-func (s *submitter) highest(ctx context.Context, what string,
-	f func(TxSource, context.Context, common.Address) (uint64, error)) (nonce uint64, err error) {
-	answered := false
-	for i, src := range s.sources {
-		c, cancel := context.WithTimeout(ctx, callTimeout)
-		n, e := f(src, c, s.key.Address())
-		cancel()
-		if e != nil {
-			err = fmt.Errorf("%w: %s, source %d: %w", ErrUnavailable, what, i+1, e)
-			continue
-		}
-		answered, nonce = true, max(nonce, n)
-	}
-	if answered {
-		return nonce, nil
-	}
-	return 0, err
-}
-
-// slot is where the next transaction goes. prior is the record of that nonce,
-// which the transaction would replace; behind are records of lower nonces that
-// no source counts.
-type slot struct {
-	nonce  uint64
-	prior  *SentTx
-	behind []SentTx
-}
-
-// slot picks the nonce (see Submit) and forgets the mined ones.
-func (s *submitter) slot(ctx context.Context, kind string, id [32]byte) (slot, error) {
-	latest, err := s.highest(ctx, "mined nonce", TxSource.NonceAt)
-	if err != nil {
-		return slot{}, err
-	}
-	pending, err := s.highest(ctx, "nonce", TxSource.PendingNonceAt)
-	if err != nil {
-		return slot{}, err
-	}
-	pending = max(pending, latest)
-	all, err := s.log.Load()
-	if err != nil {
-		return slot{}, fmt.Errorf("evm: sent log: %w", err)
-	}
-	var live []SentTx
-	for _, t := range all {
-		if t.Nonce >= latest {
-			live = append(live, t)
-		} else if err := s.log.Delete(t.Nonce); err != nil {
-			return slot{}, fmt.Errorf("evm: sent log: %w", err)
+	out, have := make([]result[T], len(s.sources)), make([]bool, len(s.sources))
+	take := func(a numbered) { out[a.i], have[a.i] = a.result, true }
+	for range s.sources {
+		select {
+		case a := <-ch:
+			take(a)
+		case <-ctx.Done():
+			for len(ch) > 0 {
+				take(<-ch)
+			}
+			for i := range out {
+				if !have[i] {
+					out[i].err = ctx.Err()
+				}
+			}
+			return out
 		}
 	}
-	at := func(n uint64) *SentTx {
-		for i := range live {
-			if live[i].Nonce == n {
-				return &live[i]
+	return out
+}
+
+// failures joins what the sources that did not answer said.
+func failures[T any](what string, answers []result[T]) error {
+	var errs []error
+	for i, a := range answers {
+		if a.err != nil {
+			errs = append(errs, fmt.Errorf("%w: %s, source %d: %w", ErrUnavailable, what, i+1, a.err))
+		}
+	}
+	if errs == nil {
+		return fmt.Errorf("%w: %s: no usable answer", ErrBadData, what)
+	}
+	return errors.Join(errs...)
+}
+
+// estimate simulates the call. A pause goes out if any source can estimate it;
+// any other kind is stopped by one revert. The gas is the highest estimate
+// within the cap; least is the lowest, for a pause the account cannot otherwise
+// cover.
+func (s *submitter) estimate(ctx context.Context, msg ethereum.CallMsg, kind string, gasCap uint64) (gas, least uint64, err error) {
+	answers := each(ctx, s, func(ctx context.Context, _ int, src TxSource) (uint64, error) {
+		return src.EstimateGas(ctx, msg)
+	})
+	var over uint64
+	var reverted error
+	for _, a := range answers {
+		switch {
+		case errors.Is(a.err, ErrReverted):
+			reverted = a.err
+		case a.err != nil:
+		case a.v > gasCap:
+			over = a.v
+		default:
+			gas = max(gas, a.v)
+			if least == 0 || a.v < least {
+				least = a.v
 			}
 		}
-		return nil
 	}
-	// a pause goes first
-	if kind == "pause" {
-		return slot{nonce: latest, prior: at(latest)}, nil
+	switch {
+	case reverted != nil && (kind != "pause" || gas == 0):
+		return 0, 0, reverted
+	case gas > 0:
+		return gas, least, nil
+	case over > 0:
+		return 0, 0, fmt.Errorf("%w: %s needs %d gas, at most %d", ErrTooExpensive, kind, over, gasCap)
 	}
-	for i := range live {
-		if live[i].ID == id {
-			return slot{nonce: live[i].Nonce, prior: &live[i]}, nil
-		}
-	}
-	out := slot{nonce: pending}
-	for _, t := range live {
-		if t.Nonce >= pending {
-			out.behind = append(out.behind, t)
-			out.nonce = t.Nonce + 1
-		}
-	}
-	return out, nil
+	return 0, 0, failures("simulation", answers)
 }
 
-// Submit simulates the call, then signs it at the pending nonce, or:
+// prices are the lowest and highest gas price the sources give. The lowest is
+// paid first, so that one source cannot raise it; the highest once a
+// transaction is stuck, so that one source cannot keep it there.
+func (s *submitter) prices(ctx context.Context) (low, high *big.Int, err error) {
+	answers := each(ctx, s, func(ctx context.Context, _ int, src TxSource) (*big.Int, error) {
+		return src.SuggestGasPrice(ctx)
+	})
+	for _, a := range answers {
+		if a.err != nil || a.v == nil || a.v.Sign() < 0 {
+			continue
+		}
+		if low == nil || a.v.Cmp(low) < 0 {
+			low = a.v
+		}
+		if high == nil || a.v.Cmp(high) > 0 {
+			high = a.v
+		}
+	}
+	if low == nil {
+		return nil, nil, failures("gas price", answers)
+	}
+	return low, high, nil
+}
+
+// anchor is the nonce at the common finalized block.
+type anchor struct {
+	nonce uint64
+	known bool // every source that answered says the same
+	all   bool // and every source answered
+	err   error
+}
+
+func (s *submitter) anchorNonce(ctx context.Context) anchor {
+	heads := each(ctx, s, func(ctx context.Context, _ int, src TxSource) (*types.Header, error) {
+		h, err := src.FinalizedHeader(ctx)
+		if err == nil {
+			err = checkHeader(h)
+		}
+		return h, err
+	})
+	var block *big.Int
+	for _, h := range heads {
+		if h.err == nil && (block == nil || h.v.Number.Cmp(block) < 0) {
+			block = h.v.Number
+		}
+	}
+	if block == nil {
+		return anchor{err: failures("finalized header", heads)}
+	}
+	answers := each(ctx, s, func(ctx context.Context, i int, src TxSource) (uint64, error) {
+		if heads[i].err != nil {
+			return 0, heads[i].err
+		}
+		return src.NonceAt(ctx, s.key.Address(), new(big.Int).Set(block))
+	})
+	out := anchor{all: true}
+	for _, a := range answers {
+		switch {
+		case a.err != nil:
+			out.all = false
+		case out.known && a.v != out.nonce:
+			return anchor{err: fmt.Errorf("%w: nonce at finalized block %v", ErrDisagree, block)}
+		default:
+			out.nonce, out.known = a.v, true
+		}
+	}
+	if !out.known {
+		out.err = failures("finalized nonce", answers)
+	}
+	return out
+}
+
+// nonces is what the sources say of the account and what of it is believed.
+type nonces struct {
+	anchor
+	latest, pending []uint64 // the believable answers, ascending
+	records         []SentTx // of the nonces not finalized, ascending
+	pendingErr      error    // why no pending nonce is believed
+}
+
+func (n *nonces) record(nonce uint64) *SentTx {
+	for i := range n.records {
+		if n.records[i].Nonce == nonce {
+			return &n.records[i]
+		}
+	}
+	return nil
+}
+
+// nonces reads the anchor, the sources and the log. A value of one source is
+// believed from the finalized nonce up to nonceSlack above it and the records;
+// further only when every source gives as much. Records are forgotten below the
+// finalized nonce all sources agree on, and beyond the bound.
+func (s *submitter) nonces(ctx context.Context) (nonces, error) {
+	n := nonces{anchor: s.anchorNonce(ctx)}
+	read := func(block bool) []result[uint64] {
+		return each(ctx, s, func(ctx context.Context, _ int, src TxSource) (uint64, error) {
+			if block {
+				return src.NonceAt(ctx, s.key.Address(), nil)
+			}
+			return src.PendingNonceAt(ctx, s.key.Address())
+		})
+	}
+	latest, pending := read(true), read(false)
+	all, err := s.log.Load()
+	if err != nil {
+		return n, fmt.Errorf("evm: sent log: %w", err)
+	}
+	ceiling := n.nonce + nonceSlack
+	for _, t := range all {
+		if t.Nonce >= n.nonce && t.Nonce <= ceiling {
+			ceiling++
+		}
+	}
+	var alarm error
+	if errors.Is(n.err, ErrDisagree) {
+		alarm = n.err
+	}
+	trusted := func(answers []result[uint64]) (out []uint64) {
+		var values []uint64
+		for _, a := range answers {
+			if a.err == nil {
+				values = append(values, a.v)
+			}
+		}
+		if len(values) == 0 {
+			return nil
+		}
+		slices.Sort(values)
+		top := ceiling
+		if len(values) == len(answers) {
+			top = max(top, values[0])
+		}
+		for _, v := range values {
+			if !n.known || v >= n.nonce && v <= top {
+				out = append(out, v)
+			} else {
+				alarm = fmt.Errorf("%w: a source gives nonce %d, the finalized one is %d", ErrDisagree, v, n.nonce)
+			}
+		}
+		return slices.Compact(out)
+	}
+	n.latest, n.pending = trusted(latest), trusted(pending)
+	if len(n.pending) == 0 {
+		n.pendingErr = failures("nonce", pending)
+	}
+	s.setAlarm(alarm)
+	if len(n.pending) > 0 {
+		ceiling = max(ceiling, n.pending[len(n.pending)-1])
+	}
+	for _, t := range all {
+		// only what every source confirms makes a record go
+		if n.all && (t.Nonce < n.nonce || t.Nonce > ceiling) {
+			if err := s.log.Delete(t.Nonce); err != nil {
+				return n, fmt.Errorf("evm: sent log: %w", err)
+			}
+		} else if !n.known || t.Nonce >= n.nonce && t.Nonce <= ceiling {
+			n.records = append(n.records, t)
+		}
+	}
+	if n.err != nil && len(n.latest)+len(n.pending) == 0 || !n.known && len(n.latest) == 0 {
+		return n, errors.Join(n.err, failures("nonce", append(latest, pending...)))
+	}
+	return n, nil
+}
+
+// NonceAlarmer is a Submitter that reports a source whose nonces it did not
+// believe: an error matching ErrDisagree, nil while the last Submit saw none.
+type NonceAlarmer interface{ NonceAlarm() error }
+
+// NonceAlarm implements NonceAlarmer.
+func (s *submitter) NonceAlarm() error {
+	s.alarmMu.Lock()
+	defer s.alarmMu.Unlock()
+	return s.alarm
+}
+
+func (s *submitter) setAlarm(err error) {
+	s.alarmMu.Lock()
+	defer s.alarmMu.Unlock()
+	s.alarm = err
+}
+
+// MaxCost is the most one transaction of the kind can cost, in wei.
+func MaxCost(kind string) *big.Int {
+	gas, price := caps(kind)
+	return new(big.Int).Mul(price, new(big.Int).SetUint64(gas))
+}
+
+func caps(kind string) (uint64, *big.Int) {
+	if kind == "pause" {
+		return maxPauseGas, maxPauseGasPrice
+	}
+	return maxGasLimit, maxGasPrice
+}
+
+// request is one checked update on its way.
+type request struct {
+	kind     string
+	id       [32]byte
+	data     []byte
+	gas      uint64 // the highest and lowest estimate within the cap
+	least    uint64
+	gasCap   uint64
+	priceCap *big.Int
+	low      *big.Int // the lowest and highest price the sources give
+	high     *big.Int
+}
+
+// Submit simulates the call, signs it and offers it to every source. It was
+// sent if any source took it.
 //
-// A pause takes the first nonce not mined and replaces what waits there. The
-// same pause again is offered unchanged unless the network now asks more, or
-// replaceAfter has passed.
+// A pause takes the first nonce not mined and replaces what waits there; if the
+// sources give different mined nonces it is signed at each of them. Any other
+// kind takes the first nonce that no record and no source holds, or the one of
+// its own earlier transaction, and is not signed while the sources disagree on
+// the finalized nonce.
 //
-// Any other kind replaces only its own transaction for the same update, after
-// replaceAfter (before, the same bytes are offered again); else it queues
-// behind what is pending.
+// The same update again is offered unchanged until replaceAfter (a pause:
+// pauseReplaceAfter, or at once if the lowest price rose above what it pays),
+// and then signed at the highest price given. A replacement raises the price by
+// a tenth at least; at the cap of the kind the recorded bytes are offered
+// again. The vault's transactions are legacy ones: the one price is both the
+// fee cap and the tip cap.
 //
-// A replacement raises the price by a tenth at least, within the cap of its
-// kind. The vault's transactions are legacy ones: the one price is both the fee
-// cap and the tip cap.
+// Every signed transaction passes through SentLog.Save before it is sent:
+// SentTx.MaxCost is what it can cost, for a budget.
 func (s *submitter) Submit(ctx context.Context, u SignedUpdate) (common.Hash, error) {
 	var none common.Hash
 	data, id, err := s.calldata(u)
@@ -392,127 +623,281 @@ func (s *submitter) Submit(ctx context.Context, u SignedUpdate) (common.Hash, er
 			return none, err
 		}
 	}
-	gasCap, priceCap := maxGasLimit, maxGasPrice
-	if u.Kind == "pause" {
-		gasCap, priceCap = maxPauseGas, maxPauseGasPrice
-	}
+	q := request{kind: u.Kind, id: id, data: data}
+	q.gasCap, q.priceCap = caps(u.Kind)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	notSent := func(err error) (common.Hash, error) { return none, fmt.Errorf("evm: %s not sent: %w", u.Kind, err) }
 
 	msg := ethereum.CallMsg{From: s.key.Address(), To: &s.vault, Data: data}
-	gas, err := first(ctx, s, "simulation", func(ctx context.Context, src TxSource) (uint64, error) {
-		return src.EstimateGas(ctx, msg)
-	})
+	if q.gas, q.least, err = s.estimate(ctx, msg, u.Kind, q.gasCap); err != nil {
+		return notSent(err)
+	}
+	n, err := s.nonces(ctx)
 	if err != nil {
 		return notSent(err)
 	}
-	if gas > gasCap {
-		return none, fmt.Errorf("%w: %s needs %d gas, at most %d", ErrTooExpensive, u.Kind, gas, gasCap)
+	// the price is checked where it is used: a recorded transaction can be
+	// offered again without one
+	low, high, priceErr := s.prices(ctx)
+	q.low, q.high = low, high
+	if u.Kind == "pause" {
+		return s.submitPause(ctx, q, n, priceErr)
 	}
-	at, err := s.slot(ctx, u.Kind, id)
-	if err != nil {
-		return notSent(err)
+	if !n.known {
+		return notSent(n.err)
 	}
-	// a pause the sources do not count is offered again, or the rest would
-	// wait behind a hole; whether it arrives does not concern this update
-	for _, t := range at.behind {
-		s.send(ctx, t.Tx)
+	return s.submitOther(ctx, q, n, priceErr)
+}
+
+// submitPause signs the pause at every mined nonce the sources give: at the
+// true one it goes first, and elsewhere it is refused or costs nothing while it
+// is not reached.
+func (s *submitter) submitPause(ctx context.Context, q request, n nonces, priceErr error) (common.Hash, error) {
+	at := n.latest
+	if len(at) == 0 {
+		at = []uint64{n.nonce}
 	}
-	prior := at.prior
-	same := prior != nil && prior.ID == id
-	early := same && s.now().Sub(prior.At) < replaceAfter
-	if early && u.Kind != "pause" {
+	var sent, last common.Hash
+	var hashes []common.Hash
+	var unknown *SendUnknownError
+	var failed error
+	for _, nonce := range at {
+		hash, err := s.pauseAt(ctx, q, n, nonce, priceErr)
+		var u *SendUnknownError
+		switch {
+		case err == nil:
+			if sent == (common.Hash{}) {
+				sent = hash
+			}
+		case errors.As(err, &u):
+			if unknown == nil {
+				unknown = u
+			}
+			hashes, last = append(hashes, u.Hashes...), u.Hash
+		case failed == nil:
+			failed = err
+		}
+	}
+	switch {
+	case sent != (common.Hash{}):
+		return sent, nil
+	case unknown != nil:
+		return last, &SendUnknownError{Hash: last, Hashes: hashes, Nonce: unknown.Nonce, cause: unknown.cause}
+	}
+	return common.Hash{}, failed
+}
+
+// pauseAt sends the pause at nonce, or behind pauses that are past their
+// deadline and at the price cap, which no transaction can replace.
+func (s *submitter) pauseAt(ctx context.Context, q request, n nonces, nonce uint64, priceErr error) (common.Hash, error) {
+	for {
+		prior := n.record(nonce)
+		if prior != nil && prior.ID != q.id && prior.Kind == "pause" && !q.replaces(prior.Tx.GasPrice()) {
+			hash, _, err := s.again(ctx, prior)
+			if deadline, ok := pauseDeadline(prior.Tx); ok && deadline >= uint64(s.now().Unix()) {
+				// it still pauses the vault; this update is not sent
+				if err == nil {
+					_, err = unknownOutcome(nonce, prior.Hashes, errors.New("at the price cap: an earlier pause was offered again"))
+				}
+				return hash, err
+			}
+			nonce++ // offered to use up its nonce
+			continue
+		}
+		return s.at(ctx, q, nonce, prior, priceErr)
+	}
+}
+
+// replaces reports whether a price within the cap can replace old.
+func (q request) replaces(old *big.Int) bool { return raisedPrice(old).Cmp(q.priceCap) <= 0 }
+
+// raisedPrice is a tenth more, rounded up: what a pool asks to replace.
+func raisedPrice(old *big.Int) *big.Int {
+	v := new(big.Int).Mul(old, big.NewInt(11))
+	return v.Div(v.Add(v, big.NewInt(9)), big.NewInt(10))
+}
+
+func pauseDeadline(tx *types.Transaction) (deadline uint64, ok bool) {
+	method := vaultABI.Methods["pause"]
+	data := tx.Data()
+	if len(data) < 4 || !bytes.Equal(data[:4], method.ID) {
+		return 0, false
+	}
+	values, err := unpack(method.Inputs, data[4:])
+	if err != nil || len(values) != 2 {
+		return 0, false
+	}
+	p := *abi.ConvertType(values[0], new(eip712.Pause)).(*eip712.Pause)
+	return p.Deadline, true
+}
+
+// submitOther takes the nonce of this update's own transaction, or the first
+// free one. A record above a hole is not reached and does not count.
+func (s *submitter) submitOther(ctx context.Context, q request, n nonces, priceErr error) (common.Hash, error) {
+	// without a pending nonce, what waits could be replaced unseen
+	if len(n.pending) == 0 {
+		return common.Hash{}, fmt.Errorf("evm: %s not sent: %w", q.kind, n.pendingErr)
+	}
+	low := n.nonce
+	if len(n.latest) > 0 {
+		low = n.latest[len(n.latest)-1]
+	}
+	pendingLow := n.pending[0]
+	pendingHigh := max(n.pending[len(n.pending)-1], low)
+	var prior *SentTx
+	nonce := pendingHigh
+	for i, t := range n.records {
+		if t.ID == q.id && t.Nonce >= low && t.Nonce < pendingHigh {
+			prior, nonce = &n.records[i], t.Nonce
+			break
+		}
+	}
+	for prior == nil {
+		t := n.record(nonce)
+		if t == nil {
+			break
+		}
+		if t.ID == q.id {
+			prior = t
+		} else {
+			nonce++
+		}
+	}
+	// stuck above a hole by the lowest source's count: one source may have
+	// pushed it there, so it goes into the hole
+	if prior != nil && s.now().Sub(prior.At) >= replaceAfter {
+		for m := max(low, pendingLow); m < nonce; m++ {
+			if n.record(m) == nil {
+				prior, nonce = nil, m
+				break
+			}
+		}
+	}
+	// what a source does not count is offered again, or the rest would wait
+	// behind a hole; whether it arrives does not concern this update
+	for _, t := range n.records {
+		if t.Nonce >= pendingLow && t.Nonce < nonce {
+			s.send(ctx, t.Tx)
+		}
+	}
+	return s.at(ctx, q, nonce, prior, priceErr)
+}
+
+// at sends the update at nonce, where prior is what is recorded there.
+func (s *submitter) at(ctx context.Context, q request, nonce uint64, prior *SentTx, priceErr error) (common.Hash, error) {
+	var none common.Hash
+	same := prior != nil && prior.ID == q.id
+	wait := replaceAfter
+	if q.kind == "pause" {
+		wait = pauseReplaceAfter
+	}
+	early := same && s.now().Sub(prior.At) < wait
+	offer := func() (common.Hash, error) {
 		hash, _, err := s.again(ctx, prior)
 		return hash, err
 	}
-	suggested, err := first(ctx, s, "gas price", func(ctx context.Context, src TxSource) (*big.Int, error) {
-		return src.SuggestGasPrice(ctx)
-	})
-	if err != nil {
-		return notSent(err)
+	if early && q.kind != "pause" {
+		return offer()
 	}
-	if suggested == nil || suggested.Sign() < 0 || suggested.Cmp(priceCap) > 0 {
-		return none, fmt.Errorf("%w: gas price %v wei, at most %v for %s", ErrTooExpensive, suggested, priceCap, u.Kind)
+	if priceErr != nil || q.low.Cmp(q.priceCap) > 0 {
+		// it cannot be priced: what is recorded for this update is still good
+		if same {
+			return offer()
+		}
+		if priceErr != nil {
+			return none, fmt.Errorf("evm: %s not sent: %w", q.kind, priceErr)
+		}
+		return none, fmt.Errorf("%w: gas price %v wei, at most %v for %s", ErrTooExpensive, q.low, q.priceCap, q.kind)
+	}
+	suggested := q.low
+	if same && !early {
+		suggested = q.high // stuck
 	}
 	// a fifth more, so that a rising base fee does not leave it pending
 	price := new(big.Int).Div(new(big.Int).Mul(suggested, big.NewInt(6)), big.NewInt(5))
-	price = atMost(price, priceCap)
+	price = atMost(price, q.priceCap)
 	if price.Cmp(minGasPrice) < 0 {
 		price.Set(minGasPrice)
 	}
 	if early && price.Cmp(prior.Tx.GasPrice()) <= 0 {
 		hash, underpriced, err := s.again(ctx, prior)
-		if !underpriced {
+		if !underpriced || !q.replaces(prior.Tx.GasPrice()) {
 			return hash, err
 		}
-		price = atMost(new(big.Int).Lsh(prior.Tx.GasPrice(), 1), priceCap)
+		price = atMost(new(big.Int).Lsh(prior.Tx.GasPrice(), 1), q.priceCap)
 	}
 	if prior != nil {
-		// a tenth more, rounded up: what a pool asks to replace
-		least := new(big.Int).Mul(prior.Tx.GasPrice(), big.NewInt(11))
-		least.Div(least.Add(least, big.NewInt(9)), big.NewInt(10))
-		if least.Cmp(priceCap) > 0 {
+		if !q.replaces(prior.Tx.GasPrice()) {
+			if same {
+				return offer()
+			}
 			return none, fmt.Errorf("%w: replacing the transaction at nonce %d needs %v wei, at most %v for %s",
-				ErrTooExpensive, prior.Nonce, least, priceCap, u.Kind)
+				ErrTooExpensive, nonce, raisedPrice(prior.Tx.GasPrice()), q.priceCap, q.kind)
 		}
-		if price.Cmp(least) < 0 {
+		if least := raisedPrice(prior.Tx.GasPrice()); price.Cmp(least) < 0 {
 			price = least
 		}
 	}
 
-	record := SentTx{Nonce: at.nonce, Kind: u.Kind, ID: id}
+	record := SentTx{Nonce: nonce}
 	if prior != nil {
-		record.Hashes = slices.Clone(prior.Hashes)
+		record = *prior
 	}
+	var accepted common.Hash
 	var unknown error
 	for {
 		tx, err := types.SignNewTx(s.key.Private(), types.NewEIP155Signer(s.chainID), &types.LegacyTx{
-			Nonce: at.nonce, GasPrice: price, Gas: min(gas+gas/5+gasHeadroom, gasCap), To: &s.vault, Data: data,
+			Nonce: nonce, GasPrice: price, Gas: min(q.gas+q.gas/5+gasHeadroom, q.gasCap), To: &s.vault, Data: q.data,
 		})
 		if err != nil {
 			return none, errors.New("evm: cannot sign the transaction")
 		}
 		before := record
-		record.Tx, record.At = tx, s.now()
-		record.Hashes = append(slices.Clone(before.Hashes), tx.Hash())
+		record = SentTx{Nonce: nonce, Kind: q.kind, ID: q.id, Tx: tx, At: s.now(),
+			Hashes: append(slices.Clone(before.Hashes), tx.Hash())}
 		if err := s.log.Save(record); err != nil {
-			return notSent(fmt.Errorf("sent log: %w", err))
+			return none, fmt.Errorf("evm: %s not sent: sent log: %w", q.kind, err)
 		}
 		got := s.send(ctx, tx)
 		switch {
 		case got.accepted:
-			return tx.Hash(), nil
+			accepted = tx.Hash()
 		case got.unknown != nil:
 			if unknown == nil {
 				unknown = got.unknown
 			}
 		default: // no source has it: the record goes back to what it was
 			record = before
-			if record.Tx == nil && prior != nil {
-				record = *prior
-			}
 			// a failure leaves a record of a transaction nobody has: harmless
 			if record.Tx == nil {
-				_ = s.log.Delete(at.nonce)
+				_ = s.log.Delete(nonce)
 			} else {
 				_ = s.log.Save(record)
 			}
 		}
-		// a pause climbs to the price the sources ask; after a restart this
-		// is how it finds what it must replace
-		if u.Kind == "pause" && got.underpriced && price.Cmp(priceCap) < 0 && ctx.Err() == nil {
-			price = atMost(new(big.Int).Lsh(price, 1), priceCap)
+		// the highest estimate may be one source's, asking for more POL than
+		// there is
+		if q.kind == "pause" && !got.accepted && got.unfunded && q.gas > q.least && ctx.Err() == nil {
+			q.gas = q.least
+			continue
+		}
+		// a pause climbs to the price the sources ask, even when one of them
+		// says yes; after a restart this is how it finds what it must replace
+		if q.kind == "pause" && got.underpriced && price.Cmp(q.priceCap) < 0 && ctx.Err() == nil {
+			price = atMost(new(big.Int).Lsh(price, 1), q.priceCap)
 			continue
 		}
 		switch {
+		case accepted != (common.Hash{}):
+			return accepted, nil
 		case unknown != nil:
 		case same: // this one is refused, an earlier one may still be mined
 			unknown = fmt.Errorf("replacement refused: %v", got.refused)
 		default:
 			return none, fmt.Errorf("evm: not sent: %w", got.refused)
 		}
-		return unknownOutcome(at.nonce, record.Hashes, unknown)
+		return unknownOutcome(nonce, record.Hashes, unknown)
 	}
 }
 
@@ -533,7 +918,7 @@ func unknownOutcome(nonce uint64, hashes []common.Hash, cause error) (common.Has
 func (s *submitter) again(ctx context.Context, t *SentTx) (hash common.Hash, underpriced bool, err error) {
 	got := s.send(ctx, t.Tx)
 	if got.accepted {
-		return t.Tx.Hash(), false, nil
+		return t.Tx.Hash(), got.underpriced, nil
 	}
 	cause := got.unknown
 	if cause == nil { // refused now, yet sent before: it may be mined
@@ -545,32 +930,30 @@ func (s *submitter) again(ctx context.Context, t *SentTx) (hash common.Hash, und
 
 // sendResult is what the sources made of one transaction.
 type sendResult struct {
-	accepted, underpriced bool
-	unknown, refused      error
+	accepted, underpriced, unfunded bool
+	unknown, refused                error
 }
 
-// send offers one signed transaction to the sources in turn, until one takes
-// it: the same bytes are safe to send twice.
+// send offers one signed transaction to every source: the same bytes are safe
+// to send twice, and one source's yes proves nothing.
 func (s *submitter) send(ctx context.Context, tx *types.Transaction) (r sendResult) {
-	for i, src := range s.sources {
-		if err := ctx.Err(); err != nil {
-			if i == 0 {
-				r.refused = err
-			}
-			break
-		}
-		c, cancel := context.WithTimeout(ctx, callTimeout)
-		err := src.SendTransaction(c, tx)
-		cancel()
+	if err := ctx.Err(); err != nil {
+		r.refused = err // nothing left
+		return r
+	}
+	answers := each(ctx, s, func(ctx context.Context, _ int, src TxSource) (struct{}, error) {
+		return struct{}{}, src.SendTransaction(ctx, tx)
+	})
+	for _, a := range answers {
 		switch {
-		case err == nil:
+		case a.err == nil:
 			r.accepted = true
-			return r
-		case errors.Is(err, ErrRejected):
-			r.refused = err
-			r.underpriced = r.underpriced || errors.Is(err, ErrUnderpriced)
+		case errors.Is(a.err, ErrRejected):
+			r.refused = a.err
+			r.underpriced = r.underpriced || errors.Is(a.err, ErrUnderpriced)
+			r.unfunded = r.unfunded || errors.Is(a.err, ErrInsufficientFunds)
 		case r.unknown == nil:
-			r.unknown = err
+			r.unknown = a.err
 		}
 	}
 	return r
@@ -591,7 +974,7 @@ func SetSubmitterCalldata(account common.Address) []byte {
 
 // rejections are the answers that say a transaction did not enter the pool.
 var rejections = []string{
-	"nonce too low", "insufficient funds", "intrinsic gas too low", "exceeds block gas limit",
+	"nonce too low", "intrinsic gas too low", "exceeds block gas limit",
 	"invalid sender", "less than block base fee", "exceeds the configured cap",
 }
 
@@ -600,8 +983,8 @@ func (s *rpcSource) PendingNonceAt(ctx context.Context, a common.Address) (uint6
 	return n, s.clean("nonce", err)
 }
 
-func (s *rpcSource) NonceAt(ctx context.Context, a common.Address) (uint64, error) {
-	n, err := s.eth.NonceAt(ctx, a, nil)
+func (s *rpcSource) NonceAt(ctx context.Context, a common.Address, block *big.Int) (uint64, error) {
+	n, err := s.eth.NonceAt(ctx, a, block)
 	return n, s.clean("mined nonce", err)
 }
 
@@ -649,6 +1032,9 @@ func (s *rpcSource) SendTransaction(ctx context.Context, tx *types.Transaction) 
 		}
 		if strings.Contains(text, "underpriced") {
 			return fmt.Errorf("evm: %s send: %w", s.host, ErrUnderpriced)
+		}
+		if strings.Contains(text, "insufficient funds") {
+			return fmt.Errorf("evm: %s send: %w", s.host, ErrInsufficientFunds)
 		}
 		for _, r := range rejections {
 			if strings.Contains(text, r) {

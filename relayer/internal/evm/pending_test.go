@@ -82,12 +82,12 @@ func TestPauseHasItsOwnPriceCap(t *testing.T) {
 	_, err = e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, ErrTooExpensive)
 	e = newPendingEnv(t)
-	e.a.gas = maxPauseGas + 1
+	e.a.gas, e.b.gas = maxPauseGas+1, maxPauseGas+1
 	_, err = e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, ErrTooExpensive)
 	e.nothingSent(t)
 	e = newPendingEnv(t)
-	e.a.gas, e.a.price = maxPauseGas, maxPauseGasPrice
+	e.a.gas, e.a.price, e.b.gas, e.b.price = maxPauseGas, maxPauseGasPrice, maxPauseGas, maxPauseGasPrice
 	if tx := e.submit(t, pauseUpdate); tx.Gas() != maxPauseGas || tx.GasPrice().Cmp(maxPauseGasPrice) != 0 {
 		t.Fatal(tx.Gas(), tx.GasPrice())
 	}
@@ -177,28 +177,15 @@ func TestSamePauseRaisedOnlyWhenNeeded(t *testing.T) {
 	raised(t, second, e.submit(t, pauseUpdate))
 }
 
-func TestReplacementAboveTheCapIsRefused(t *testing.T) {
+// At the cap the price cannot rise: the recorded bytes are offered again.
+func TestReplacementAboveTheCapIsNotSigned(t *testing.T) {
 	e := newPendingEnv(t)
 	e.price(maxGasPrice)
 	first := e.submit(t, capUpdate)
 	e.inFlight(1)
 	*e.now = e.now.Add(replaceAfter)
-	_, err := e.s.Submit(ctx, capUpdate)
-	wantErr(t, err, ErrTooExpensive)
-	if len(e.a.sent) != 1 || !strings.Contains(err.Error(), "replac") ||
-		!strings.Contains(err.Error(), fmt.Sprint(first.Nonce())) {
-		t.Fatal(err, len(e.a.sent))
-	}
-
-	e = newPendingEnv(t)
-	e.price(maxPauseGasPrice)
-	e.submit(t, pauseUpdate)
-	e.inFlight(1)
-	other := signed("pause", eip712.Pause{Nonce: 2, Deadline: t0}, signerKeys(1))
-	_, err = e.s.Submit(ctx, other)
-	wantErr(t, err, ErrTooExpensive)
-	if len(e.a.sent) != 1 || !strings.Contains(err.Error(), "replac") {
-		t.Fatal(err)
+	if again := e.submit(t, capUpdate); again.Hash() != first.Hash() || len(e.a.sent) != 2 {
+		t.Fatal(again.GasPrice(), len(e.a.sent))
 	}
 }
 
@@ -343,7 +330,9 @@ func TestNothingSentWhenLogFails(t *testing.T) {
 func TestMinedNonceFailure(t *testing.T) {
 	e := newPendingEnv(t)
 	down := errors.New("down")
-	e.a.err["latest"], e.b.err["latest"] = down, down
+	for _, m := range []string{"finalized", "latest", "nonce"} {
+		e.a.err[m], e.b.err[m] = down, down
+	}
 	_, err := e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, down)
 	e.nothingSent(t)
@@ -354,12 +343,20 @@ func TestRPCMinedNonceAndUnderpriced(t *testing.T) {
 		"eth_getTransactionCount": `"result":"0x5"`,
 		"eth_sendRawTransaction":  rpcError(-32000, "replacement transaction underpriced", ""),
 	})
-	if n, err := s.NonceAt(ctx, user); err != nil || n != 5 {
+	if n, err := s.NonceAt(ctx, user, nil); err != nil || n != 5 {
 		t.Fatal(n, err)
 	}
 	err := s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))
 	clean(t, err)
 	if !errors.Is(err, ErrUnderpriced) || !errors.Is(err, ErrRejected) {
+		t.Fatal(err)
+	}
+	s = providerStub(t, map[string]string{
+		"eth_sendRawTransaction": rpcError(-32000, "insufficient funds for gas * price + value echo", ""),
+	})
+	err = s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))
+	clean(t, err)
+	if !errors.Is(err, ErrInsufficientFunds) || !errors.Is(err, ErrRejected) {
 		t.Fatal(err)
 	}
 }

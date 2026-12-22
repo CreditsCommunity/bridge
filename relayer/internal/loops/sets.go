@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -45,6 +46,10 @@ const (
 	maxRecordKeys = 16
 	// vaultSignerSet is the kind of the vault signature of a set in the store.
 	vaultSignerSet = "signerset"
+	// paymentMargin is the blocks before a key's binding in which a payment still counts as one of a later bond life.
+	paymentMargin = 5
+	// maxScans bounds the passes over Bonds' history, of 50 pages each.
+	maxScans = 200
 )
 
 // Lag is how far a copy is behind Registry: Behind sets, the oldest of them recorded at SinceMs (contract time).
@@ -348,43 +353,59 @@ func (e *Env) readBound(ctx context.Context, run *setsRun, m cert.Member) (bool,
 	return err == nil && !paid, err
 }
 
-// paidBonds reports a payment of wallet to Bonds in a block of time fromMs or later. The time is that of the block,
-// which is what a contract reads; a row's own time is its sender's clock. A payment is left out only when its state
-// row, which the history (newest first) gives before it, says it failed: the node's own word for it is not enough.
+// paidBonds reports a payment of wallet to Bonds made at the time fromMs or later, or so shortly before that it is
+// not told apart: from paymentMargin blocks ahead of the first block of that time. A contract reads the time of the
+// block of the transaction that calls or pays it, so getKey's from and these blocks are one clock. A payment counts
+// unless its state row, deep, says it failed: one not yet settled, or of unknown outcome, may have been taken.
 func (e *Env) paidBonds(ctx context.Context, wallet [32]byte, fromMs int64) (bool, error) {
-	bonds := key32(e.Cfg.Contracts.Bonds)
-	since := func(seq int64) (bool, error) {
-		b, err := e.Chain.Block(ctx, seq)
-		return err == nil && b.TimeMs >= fromMs, err
+	first, err := e.blockOfTime(ctx, fromMs)
+	if err != nil {
+		return false, err
 	}
-	failed := map[credits.TxID]bool{}
-	for offset := int64(0); ; offset += orderPage {
-		rows, err := e.Chain.ContractTxs(ctx, bonds, offset, orderPage)
+	scanner := credits.Scanner{History: e.Chain, Contract: key32(e.Cfg.Contracts.Bonds),
+		Want: func(t credits.ContractTx) bool {
+			return t.Source == wallet && t.Kind != credits.KindState && (t.Amount.Integral > 0 || t.Amount.Fraction > 0)
+		}}
+	// a place made up just before the margin: rows up to it are not read
+	from := credits.Position{Last: credits.TxID{Seq: max(first-paymentMargin-1, 0), Index: math.MaxInt32},
+		Approximate: true}
+	deep, _ := e.deepSeq()
+	// one Scan reads 50 pages; a key old enough for more than this is left unbound, and no later
+	for range maxScans {
+		scan, err := scanner.Scan(ctx, from, deep)
 		if err != nil {
-			return false, fmt.Errorf("history of Bonds: %w", err)
-		}
-		for _, r := range rows {
-			if r.Kind == credits.KindState {
-				if r.Source == bonds && !r.Success {
-					failed[r.StartTx] = true
-				}
-				continue
-			}
-			if r.Source != wallet || failed[r.ID] || r.Amount.Integral <= 0 && r.Amount.Fraction <= 0 {
-				continue
-			}
-			if later, err := since(r.ID.Seq); err != nil || later {
-				return later, err
-			}
-		}
-		if len(rows) < orderPage {
-			return false, nil
-		}
-		// newest first: below this page everything is older still
-		if later, err := since(rows[len(rows)-1].ID.Seq); err != nil || !later {
 			return false, err
 		}
+		if len(scan.Calls)+len(scan.Early)+len(scan.Pending) > 0 {
+			return true, nil
+		}
+		if scan.Complete {
+			return false, nil
+		}
 	}
+	return false, errors.New("history of Bonds: not read to its place")
+}
+
+// blockOfTime is the first block of time ms or later; one past the head when there is none yet.
+func (e *Env) blockOfTime(ctx context.Context, ms int64) (int64, error) {
+	info, err := e.Chain.Sync(ctx)
+	if err != nil {
+		return 0, err
+	}
+	low, high := int64(1), info.LastBlock+1
+	for low < high {
+		mid := low + (high-low)/2
+		b, err := e.Chain.Block(ctx, mid)
+		if err != nil {
+			return 0, fmt.Errorf("block %d: %w", mid, err)
+		}
+		if b.TimeMs >= ms {
+			high = mid
+		} else {
+			low = mid + 1
+		}
+	}
+	return low, nil
 }
 
 // judge finds which of the deep sets may be signed, newest first: a key that cannot be slashed is waived only by a

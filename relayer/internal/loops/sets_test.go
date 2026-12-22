@@ -573,22 +573,27 @@ func (p paid) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) 
 // A key bound in an earlier life of the bond: getKey still names the wallet, and no bond stands behind the key.
 func TestSetNotSignedWithKeyOfAnEndedBondLife(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"no bond", "paid again since", "paid before", "refused payment since"} {
+	for _, kind := range []string{"no bond", "paid again since", "paid long before", "paid just before",
+		"refused payment since"} {
 		c := newCluster(t, 3)
 		id := c.W.Identities[1]
 		info, err := c.W.Chain().Sync(ctx)
 		must(t, err)
-		before := info.LastBlock
-		c.W.AdvanceCreditsBlocks(5)
+		longBefore := info.LastBlock
+		c.W.AdvanceCreditsBlocks(20)
 		c.rotate(t, 1, newKey(t))
 		e := c.Envs[0]
 		e.refresh(t)
 		must(t, loops.BindRelayStep(ctx, e.L))
+		info, err = c.W.Chain().Sync(ctx)
+		must(t, err)
+		bound := info.LastBlock // getKey's from is the time of this block
 		c.W.AdvanceCreditsBlocks(5)
 		if kind == "refused payment since" {
 			if err := c.W.Bonds(1).PayBond(ctx, 100_000_000_000); err == nil {
 				t.Fatal("a bound wallet paid")
 			}
+			c.W.AdvanceCreditsBlocks(2) // its state row must be deep to take the payment out
 		}
 		info, err = c.W.Chain().Sync(ctx)
 		must(t, err)
@@ -598,11 +603,13 @@ func TestSetNotSignedWithKeyOfAnEndedBondLife(t *testing.T) {
 				l.Ten.Bonds = noBond{c.W.Bonds(0), id.NodeWallet}
 			case "paid again since":
 				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, info.LastBlock}
-			case "paid before":
-				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, before}
+			case "paid long before":
+				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, longBefore}
+			case "paid just before":
+				l.Chain = paid{c.W.Chain(), c.W.Address(cert.TargetBonds), id.NodeWallet, bound - 3}
 			}
 		})
-		want := kind == "paid before" || kind == "refused payment since"
+		want := kind == "paid long before" || kind == "refused payment since"
 		if e.setSigned(t, 1) != want || e.alarm("set-unbound-key") == want {
 			t.Fatal(kind, e.L.Alarms)
 		}

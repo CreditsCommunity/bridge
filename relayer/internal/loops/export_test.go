@@ -11,3 +11,6 @@ func (e *Env) SetStepPages(n int) { e.stepPages = n }
 
 // SetSignedPerRun lowers the pages one watchdog run reads of what was signed.
 func (e *Env) SetSignedPerRun(n int) { e.signedPerRun = n }
+
+// SetOpenSuspicion is what the watchdog sets while a comparison with Polygon is open.
+func (e *Env) SetOpenSuspicion(on bool) { e.openSuspicion = on }

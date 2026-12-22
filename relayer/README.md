@@ -56,3 +56,74 @@ keys and `vault` stay empty until they are deployed. All key files must be
 inside `keys.dir`, which must be outside the node's data directory and outside
 the published directories. `polygon_wallet` must differ from the signing key's
 address.
+
+## Process and key isolation
+
+The node's contract executor runs code deployed by third parties, so the node's
+process and files are not a place for relayer keys.
+
+Set up:
+
+```sh
+useradd --system --home-dir /var/lib/credits-relayer --shell /usr/sbin/nologin credits-relayer
+install -d -o credits-relayer -g credits-relayer -m 0755 /var/lib/credits-relayer
+install -d -o credits-relayer -g credits-relayer -m 0700 /var/lib/credits-relayer/keys
+```
+
+- Run the relayer as this dedicated user, never as root or as the node's user.
+- Keep every key in the `keys.dir` directory: mode `0700`, every key file
+  `0600`, both owned by `credits-relayer`. It is never in or under the node's
+  data directory and never readable by the node's user.
+- The node wallet key is the node's own key (D14). The relayer keeps its own
+  `0600` copy in its key directory (`credits.node_key_file`), in the format of
+  `NodePrivate.txt`. Copy it as root with
+  `install -o credits-relayer -g credits-relayer -m 0600 <NodePrivate.txt> /var/lib/credits-relayer/keys/node.key`.
+- The Polygon signing key and the submitter key exist only in the key
+  directory. Each file holds the secret as 64 hex digits.
+
+The relayer checks this at start and refuses to run, naming the broken rule:
+
+- the process is root, the `keys.node_user` user, or the owner of
+  `keys.node_data_dir`;
+- `keys.dir` is not a `0700` directory of the relayer user, or lies inside
+  `keys.node_data_dir`;
+- a key file is not inside `keys.dir`, is a symlink or not a regular file, gives
+  any access to group or others, or has another owner.
+
+Symlinked directories are followed before these checks. Key file paths must be
+clean absolute paths (no `.` or `..`). The relayer user must be able to `stat`
+`keys.node_data_dir` (search permission on its parent directories), otherwise
+it refuses to start. `keys.insecure_same_user` lifts only the two "node's user"
+rules and is allowed on the development chain (31337) only.
+
+Systemd unit, `/etc/systemd/system/credits-relayer.service`:
+
+```ini
+[Unit]
+Description=Credits USDC bridge relayer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=credits-relayer
+Group=credits-relayer
+ExecStart=/usr/local/bin/relayer run -config /etc/credits-relayer/config.toml
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# The store, the control socket and the published files; the keys stay read-only.
+ReadWritePaths=/var/lib/credits-relayer
+ReadOnlyPaths=/var/lib/credits-relayer/keys
+
+[Install]
+WantedBy=multi-user.target
+```
+
+If `publish.dir` or `store.path` is elsewhere, list those directories in
+`ReadWritePaths=` and nothing else. If the node's data directory is under
+`/home` or `/root`, `ProtectHome=yes` hides it and the start check fails: use
+`ProtectHome=read-only` there.

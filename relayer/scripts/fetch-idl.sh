@@ -32,9 +32,12 @@ if [ "$HEAD" != "$COMMIT" ]; then
   exit 1
 fi
 
-# --- patch: identifiers the Go generator rejects (none known yet) ---
+# --- patch: what the Go generator gets wrong ---
 # Restore the pristine files first so the patch is idempotent.
 git -C "$IDL" checkout -q -- .
 # (add sed -i renames here, in .idl/ only)
+# a map keyed by the typedef general.Address (binary) is generated as a map of string that is assigned an
+# Address and does not compile; binary is the same on the wire
+sed -i 's/map<general\.Address, binary>/map<binary, binary>/' "$IDL/executor.thrift"
 
 echo "fetch-idl: IDL ready at $COMMIT"

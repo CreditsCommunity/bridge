@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,7 +57,23 @@ type Config struct {
 	Store     StoreCfg     `toml:"store"`
 	Relayer   RelayerCfg   `toml:"relayer"`
 	Control   ControlCfg   `toml:"control"`
+	Replay    ReplayCfg    `toml:"replay"`
 }
+
+// ReplayCfg is the contract executor of the replayer (spec 7.10 "Replay"). Needed once all contracts are
+// linked.
+type ReplayCfg struct {
+	ExecutorJar string `toml:"executor_jar"`
+	JDK         string `toml:"jdk"`
+	Port        int    `toml:"port"`
+	// Classes is, for each contract whose records are replayed (token, mint, custody, exchange), the
+	// sha256_classes of its reproducible build (contracts/credits/tools/build.py, report.json). Byte code that
+	// does not hash to it is never executed.
+	Classes map[string]string `toml:"classes"`
+}
+
+// Replayed are the contracts whose records the replayer rebuilds.
+var Replayed = []string{"token", "mint", "custody", "exchange"}
 
 // CreditsCfg is the operator's own Credits node and wallet.
 type CreditsCfg struct {
@@ -263,11 +280,43 @@ func (c Config) Validate() error {
 		bad("store.path", "not set")
 	}
 
+	if c.Contracts.Linked() {
+		c.validateReplay(bad)
+	}
+
 	c.Relayer.validate(bad)
 	return errors.Join(errs...)
 }
 
 type report func(key, format string, a ...any)
+
+var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func (c Config) validateReplay(bad report) {
+	r := c.Replay
+	for _, f := range []struct{ key, path string }{{"replay.executor_jar", r.ExecutorJar}, {"replay.jdk", r.JDK}} {
+		switch {
+		case !filepath.IsAbs(f.path):
+			bad(f.key, "must be an absolute path (needed to replay the contracts)")
+		// the executor may read these trees
+		case filepath.IsAbs(c.Keys.Dir) && (within(f.path, c.Keys.Dir) || within(c.Keys.Dir, f.path)):
+			bad(f.key, "must not contain keys.dir or be inside it")
+		}
+	}
+	if r.Port < 1 || r.Port > 65535 {
+		bad("replay.port", "must be a port, 1 to 65535")
+	}
+	for _, name := range Replayed {
+		if !sha256RE.MatchString(r.Classes[name]) {
+			bad("replay.classes", "%s: need the sha256_classes of its build, 64 lowercase hex", name)
+		}
+	}
+	for name := range r.Classes {
+		if !slices.Contains(Replayed, name) {
+			bad("replay.classes", "unknown contract %q", name)
+		}
+	}
+}
 
 // Registry and Bonds form the first wave and are always needed; the other
 // eight are deployed together, so they are all set or all empty.

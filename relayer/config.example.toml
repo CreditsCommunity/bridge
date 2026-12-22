@@ -112,3 +112,15 @@ socket = "/var/lib/credits-relayer/control/ctl.sock"
 # Local web console: loopback address and token file; empty disables it.
 console_listen = ""
 console_token_file = ""
+
+[replay]
+# The contract executor that re-executes the contracts' history (spec 7.10 "Replay"), needed once all ten
+# contracts are linked: the community executor at the version your node pins, and its JDK 11.
+executor_jar = ""
+jdk = ""
+# Loopback port of that executor while a replay runs.
+port = 9180
+# The sha256_classes of your own reproducible build of the deployed contracts
+# (contracts/credits/tools/build.py writes it to report.json); the replay runs no other byte code.
+# Fill in: classes = { token = "...", mint = "...", custody = "...", exchange = "..." }
+classes = {}

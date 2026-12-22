@@ -27,9 +27,13 @@ ships it as `thrift-compiler`) and network access to GitHub.
 at commit `0b6e6d0d357af8c38ea39256593bfee73187846c` into `.idl/` (git-ignored)
 and fails if the checked-out commit differs.
 
-IDL patches: none. (If the Go generator ever rejects an IDL identifier, the
-script renames it in the `.idl/` copy only, which keeps the wire format because
-binary encoding uses field ids; the rename is listed here.)
+`make gen` also generates the executor services (`executor.thrift`, `apiexec.thrift`; the same commit, and equal
+to what the node pins) into `internal/archive/gen/`, git-ignored.
+
+IDL patches: one. In `executor.thrift`, `map<general.Address, binary>` is renamed to `map<binary, binary>` (same
+wire format): the Go generator emits code that does not compile for a map keyed by that typedef. The script
+patches only the `.idl/` copy; a rename of an identifier would keep the wire format too, as binary encoding uses
+field ids.
 
 ## Dependencies
 
@@ -288,6 +292,53 @@ needs by doubling), while other kinds queue behind whatever is pending.
 The ABI in `internal/evm/vaultabi/vault.json` is generated from `contracts/evm` with `make -C relayer abi` (forge and
 `jq`, with the libraries of [contracts/evm](../contracts/evm/README.md) installed); the CI job `vault-abi` regenerates
 it and fails on any difference.
+
+## Source archive and replay
+
+`internal/archive` keeps the records of the source contracts (burns, credits, debits, mint orders, false claims;
+also Tally's digests and Registry's signer sets). A record is kept at first sight as **not final** and is never
+served, published or signed until the block of first sight (from a replay: the block of the state the creating call
+wrote) is `confirmations` deep and the record is unchanged. Final records go to `archive/<source>/<id>.json`.
+
+A record that left its contract is accepted only from a **replay**: the deployed byte code, run again on the
+contract's whole history. A peer's copy never replaces it. The replay stops with an error, and nothing is taken
+from it, when
+
+- the history does not start at the deploy (`archive-gap`: the node does not hold the whole chain);
+- a row is unreadable or unknown, a state row has no call, or a call has two outcomes;
+- a call that succeeded on chain fails in the replay, or a replayed record or snapshot differs from the
+  contract's, from the archived one or (for `Rebuild`) from a peer's (`rebuild-mismatch`);
+- the byte code does not hash to `replay.classes`.
+
+A call without a state row stops the replay before it, unless the node gives it as failed and it is more than
+200 blocks old. Calls that failed on chain are executed and their result is discarded. Checkpoints (every 1,000
+transactions, the last 8 per contract) are kept only when their newest snapshot equals the contract's snapshot of
+that hour.
+
+**Configuration** (`[replay]`, needed once all ten contracts are linked): the community contract executor jar at
+the version your node pins, its JDK 11, a free loopback port, and `classes`: for token, mint, custody and exchange
+the `sha256_classes` that `contracts/credits/tools/build.py` writes to `report.json` for your build of the deployed
+contracts (`verify_deploy.py` checks the same build against the chain). The pointer source of a contract names only
+the hash of the `.java`, so the relayer compares byte code with your build and does not compile.
+
+**The executor process** runs as the relayer user, in its own process group, killed with the relayer, with no
+inherited environment, a temporary working directory, a 768 MB heap, CPU, file size and descriptor limits. Without
+root it is confined by Linux Landlock, and the replay refuses to run on a kernel without it (5.13 or later):
+
+- files: read and execute the JDK, the jar, `/usr`, `/lib`, `/proc` and a few files a JVM reads under `/etc`;
+  write only its working directory. The key directory is out of reach (it may not be in one of those trees);
+- TCP (kernel 6.7 or later): it may only listen on `replay.port` and connect to the relayer's stub of the node.
+
+Not covered, and left to the operator: UDP and Unix sockets are not restricted by Landlock; on kernels before 6.7
+TCP is not either; any local user can connect to `replay.port` while a replay runs (the executor has no
+authentication). A host firewall rule or a relayer host without other users closes these. The relayer checks that
+the listener on the port is its own process and bound to the loopback address only, which needs the community
+executor (`contract.executor.host`).
+
+**Tests.** `go test ./internal/archive` uses fakes for the chain, the contract and the executor. The replay of the
+real contracts on a real executor is `go test -tags replay` on histories from `scripts/gen_replay_history.py`
+(CI job `replay`); without `REPLAY_HISTORY`, `REPLAY_JAR` and `REPLAY_JDK` it is skipped. Do not run it on a host
+that holds a node's keys.
 
 ## End-to-end test tools
 

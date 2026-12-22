@@ -1,0 +1,45 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestValidateReplayRequiredOnceLinked(t *testing.T) {
+	cases := []struct {
+		name, want string
+		mut        func(*Config)
+	}{
+		{"no jar", "replay.executor_jar", func(c *Config) { c.Replay.ExecutorJar = "" }},
+		{"relative jar", "replay.executor_jar", func(c *Config) { c.Replay.ExecutorJar = "executor.jar" }},
+		{"no jdk", "replay.jdk", func(c *Config) { c.Replay.JDK = "" }},
+		{"no port", "replay.port", func(c *Config) { c.Replay.Port = 0 }},
+		{"port too high", "replay.port", func(c *Config) { c.Replay.Port = 65536 }},
+		{"missing class hash", "replay.classes", func(c *Config) { delete(c.Replay.Classes, "custody") }},
+		{"bad class hash", "replay.classes", func(c *Config) { c.Replay.Classes["mint"] = "abc" }},
+		{"unknown contract", "replay.classes", func(c *Config) { c.Replay.Classes["bonds"] = strings.Repeat("a", 64) }},
+		{"jar in the keys", "replay.executor_jar", func(c *Config) { c.Replay.ExecutorJar = c.Keys.Dir + "/e.jar" }},
+		{"jdk holds the keys", "replay.jdk", func(c *Config) { c.Replay.JDK = "/var/lib/relayer" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base(t)
+			secondWave(&c)
+			if err := c.Validate(); err != nil {
+				t.Fatalf("linked base: %v", err)
+			}
+			tc.mut(&c)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %v does not name %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReplayNotNeededBeforeTheSecondWave(t *testing.T) {
+	c := base(t)
+	c.Replay = ReplayCfg{}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

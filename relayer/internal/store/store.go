@@ -77,6 +77,7 @@ var (
 	bWatch             = []byte("watch")
 	bFlags             = []byte("flags")
 	bReports           = []byte("reports")
+	bCheckpoints       = []byte("checkpoints") // not in buckets: added after stores existed, created on open
 
 	// buckets are all created with the identity, so one that is missing later is damage. A bucket added after a
 	// release must instead be created when an existing store is opened.
@@ -213,10 +214,16 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 				return err
 			}
 		}
+		if _, err := tx.CreateBucket(bCheckpoints); err != nil {
+			return err
+		}
 		return put(tx, bMeta, identityKey, id)
 	}
+	if _, err := tx.CreateBucketIfNotExists(bCheckpoints); err != nil {
+		return err
+	}
 	// Every record is checked now: a damaged key would otherwise read as "not signed".
-	for _, name := range buckets {
+	for _, name := range append(slices.Clone(buckets), bCheckpoints) {
 		b := tx.Bucket(name)
 		if b == nil {
 			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, name)
@@ -990,4 +997,68 @@ func (s *Store) PutReport(key string, data []byte) error {
 
 func (s *Store) Report(key string) ([]byte, bool, error) {
 	return read[[]byte](s, bReports, []byte(key))
+}
+
+// Checkpoints of the replayed state of a contract (plan Task 20): the last 8 of each are kept.
+
+const checkpointsKept = 8
+
+func checkpointKey(contract [32]byte, txIndex uint64) []byte {
+	return append(contract[:], u64(txIndex)...)
+}
+
+// PutCheckpoint stores the replayed state of contract after its first txIndex transactions.
+func (s *Store) PutCheckpoint(contract [32]byte, txIndex uint64, state []byte) error {
+	if len(state) == 0 {
+		return errors.New("store: empty checkpoint")
+	}
+	return s.write(func(tx *bolt.Tx) error {
+		if err := put(tx, bCheckpoints, checkpointKey(contract, txIndex), state); err != nil {
+			return err
+		}
+		b := tx.Bucket(bCheckpoints)
+		var keys [][]byte
+		c := b.Cursor()
+		for k, _ := c.Seek(contract[:]); k != nil && bytes.HasPrefix(k, contract[:]); k, _ = c.Next() {
+			keys = append(keys, slices.Clone(k))
+		}
+		for len(keys) > checkpointsKept {
+			if err := b.Delete(keys[0]); err != nil {
+				return err
+			}
+			keys = keys[1:]
+		}
+		return nil
+	})
+}
+
+// Checkpoint is the newest checkpoint of contract with a txIndex of at most atMost.
+func (s *Store) Checkpoint(contract [32]byte, atMost uint64) (txIndex uint64, state []byte, ok bool, err error) {
+	err = s.view(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bCheckpoints)
+		if b == nil {
+			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, bCheckpoints)
+		}
+		c := b.Cursor()
+		want := checkpointKey(contract, atMost)
+		k, raw := c.Seek(want)
+		if k == nil {
+			k, raw = c.Last()
+		} else if !bytes.Equal(k, want) {
+			k, raw = c.Prev()
+		}
+		if k == nil || !bytes.HasPrefix(k, contract[:]) {
+			return nil
+		}
+		v, err := decode[[]byte](bCheckpoints, k, raw)
+		if err != nil {
+			return err
+		}
+		txIndex, state, ok = binary.BigEndian.Uint64(k[len(contract):]), v, true
+		return nil
+	})
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return txIndex, state, ok, nil
 }

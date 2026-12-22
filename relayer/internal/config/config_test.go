@@ -208,6 +208,9 @@ func secondWave(c *Config) {
 	for i := 2; i < v.NumField(); i++ {
 		v.Field(i).SetString(key(byte(i + 1)))
 	}
+	sum := strings.Repeat("a", 64)
+	c.Replay = ReplayCfg{ExecutorJar: "/opt/executor/contract-executor.jar", JDK: "/opt/jdk-11", Port: 9180,
+		Classes: map[string]string{"token": sum, "mint": sum, "custody": sum, "exchange": sum}}
 }
 
 // The first wave alone is valid (TestLoadDefaults), and so are all ten.

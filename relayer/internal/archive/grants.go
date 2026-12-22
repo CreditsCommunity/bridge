@@ -17,15 +17,17 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 )
 
-// The community release the node pins (community.16) ships these beside contract-executor.jar. Its manifest
-// also names logback.xml, which it does not ship and java does not load as a class path entry: it is not
-// granted.
+// The executor releases ship these beside contract-executor.jar: the module of the executor's own classes and
+// the library on the class path. The manifest also names logback.xml, which they do not ship and java does not
+// load as a class path entry: it is not granted.
+const coreJar = "contract-executor-core.jar"
+
 var (
 	jarLibraries   = []string{"sc-api-support.jar"}
 	namedNotNeeded = []string{"logback.xml"}
 )
 
-// jarFiles is the jar and its libraries, links followed: regular files directly in the jar's directory. A
+// jarFiles is the jar, the core jar and the libraries, in this order, links followed: regular files directly in the jar's directory. A
 // missing one, one that leads elsewhere, or a manifest that asks for something else is an error naming it.
 func jarFiles(jar string) ([]string, error) {
 	dir, err := filepath.EvalSymlinks(filepath.Dir(jar))
@@ -33,8 +35,12 @@ func jarFiles(jar string) ([]string, error) {
 		return nil, fmt.Errorf("the directory of replay.executor_jar: %w", err)
 	}
 	var out []string
-	for _, name := range append([]string{filepath.Base(jar)}, jarLibraries...) {
+	for _, name := range append([]string{filepath.Base(jar), coreJar}, jarLibraries...) {
 		p, err := filepath.EvalSymlinks(filepath.Join(dir, name))
+		if err != nil && name == coreJar {
+			return nil, fmt.Errorf("the executor needs %s beside its jar: start the executor in its module form "+
+				"(executor-community-4 and later): %w", name, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("the executor needs %s beside its jar: %w", name, err)
 		}

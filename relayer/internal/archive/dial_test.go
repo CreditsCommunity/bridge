@@ -83,7 +83,7 @@ func TestChildCannotReachUnixSockets(t *testing.T) {
 	out, err := os.Create(filepath.Join(work, "out"))
 	must(t, err)
 	defer out.Close()
-	cmd := exec.Command(files[0], "-test.run=^TestConfinedDialer$", "-test.v", "--", "dial", path, strconv.Itoa(port))
+	cmd := exec.Command(filepath.Join(cfg.JDK, "bin", "java"), "-test.run=^TestConfinedDialer$", "-test.v", "--", "dial", path, strconv.Itoa(port))
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, []string{}, out, out
 	done, _, err := startConfined(cmd, executorConfinement(cfg.JDK, files, work, 1, port))
 	must(t, err)

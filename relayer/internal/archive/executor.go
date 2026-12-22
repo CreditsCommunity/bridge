@@ -7,14 +7,18 @@ package archive
 import (
 	"context"
 	"crypto/rand"
+	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -157,6 +161,15 @@ type executorEngine struct {
 	pid     int
 	started chan struct{}
 	unwatch func() bool
+
+	// the watch of its sockets
+	sockets  ownSockets
+	alarm    func(name string, critical bool, details string)
+	mu       sync.Mutex // of violated and raised
+	violated error
+	raised   bool
+	stop     chan struct{}
+	watching sync.WaitGroup
 }
 
 func freePort() (int, error) {
@@ -177,17 +190,75 @@ func portIsFree(port int) error {
 	return l.Close()
 }
 
+// What a JVM reads of the system: the directories of the shared libraries, the locale, and the few files it
+// opens. No other part of /usr, so no program of the system.
+func systemReads() []string {
+	triplet := map[string]string{"amd64": "x86_64-linux-gnu", "arm64": "aarch64-linux-gnu"}[runtime.GOARCH]
+	return []string{"/lib/" + triplet, "/usr/lib/" + triplet, "/lib64", "/usr/lib64", "/usr/lib/locale",
+		"/proc/self", "/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/proc/cgroups", "/proc/sys/vm",
+		"/sys/fs/cgroup", "/sys/devices/system/cpu", "/sys/kernel/mm", "/dev/urandom", "/dev/random",
+		"/etc/ld.so.cache", "/etc/localtime", "/etc/timezone", "/etc/nsswitch.conf", "/etc/hosts", "/etc/passwd"}
+}
+
+// elfInterpreter is the dynamic loader program names, "" for a program that names none.
+func elfInterpreter(program string) string {
+	f, err := elf.Open(program)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			data, err := io.ReadAll(io.LimitReader(p.Open(), 4096))
+			if err == nil {
+				return strings.TrimRight(string(data), "\x00")
+			}
+		}
+	}
+	return ""
+}
+
 // executorConfinement is what the JVM may touch: its own code, what a JVM reads of the system and its working
-// directory; TCP only to listen on its port and to reach the stub.
+// directory; to execute, its java and the loader that java names; TCP only to listen on its port and to reach
+// the stub.
 func executorConfinement(jdk string, jar []string, work string, port, stubPort int) confinement {
-	read := []string{jdk, "/usr", "/lib", "/lib64", "/proc", "/sys/fs/cgroup",
-		"/sys/devices/system/cpu", "/sys/kernel/mm", "/dev/urandom", "/dev/random", "/etc/ld.so.cache",
-		"/etc/localtime", "/etc/timezone", "/etc/nsswitch.conf", "/etc/hosts", "/etc/passwd"}
+	java := filepath.Join(jdk, "bin", "java")
+	execute := []string{java}
+	if loader := elfInterpreter(java); loader != "" {
+		execute = append(execute, loader)
+	}
+	read := append([]string{jdk}, systemReads()...)
 	// a distribution's JDK reads its configuration under /etc
 	javas, _ := filepath.Glob("/etc/java*")
 	read = append(append(read, javas...), jar...)
-	return confinement{readOnly: read, readWrite: []string{work, "/dev/null"},
-		bindPorts: []uint16{uint16(port)}, connectPorts: []uint16{uint16(stubPort)}}
+	return confinement{ReadOnly: read, Execute: execute, ReadWrite: []string{work, "/dev/null"},
+		BindPorts: []uint16{uint16(port)}, ConnectPorts: []uint16{uint16(stubPort)}}
+}
+
+// The modules of the JDK the executor is started without: jdk.unsupported and those that require it.
+var modulesLeftOut = []string{"jdk.unsupported", "jdk.aot", "jdk.internal.vm.compiler",
+	"jdk.internal.vm.compiler.management"}
+
+// moduleArgs starts the executor in its module form (executor-community-4 and later; contract-executor's
+// BUILDING.md, "Running"), with jar as jarFiles gives it. The modules of the JDK are read from its release file.
+func moduleArgs(jdk string, jar []string) ([]string, error) {
+	data, err := os.ReadFile(filepath.Join(jdk, "release"))
+	if err != nil {
+		return nil, fmt.Errorf("the modules of replay.jdk: %w", err)
+	}
+	var modules []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if list, ok := strings.CutPrefix(strings.TrimSpace(line), "MODULES="); ok {
+			modules = strings.Fields(strings.Trim(list, `"`))
+		}
+	}
+	modules = slices.DeleteFunc(modules, func(m string) bool { return slices.Contains(modulesLeftOut, m) })
+	if !slices.Contains(modules, "java.base") {
+		return nil, fmt.Errorf("replay.jdk: %s has no list of its modules", filepath.Join(jdk, "release"))
+	}
+	return []string{"--illegal-access=deny", "--limit-modules", strings.Join(modules, ","),
+		"--add-modules", "ALL-DEFAULT", "--add-reads", "com.credits.contract.executor=ALL-UNNAMED",
+		"-p", jar[1], "-cp", jar[0], "-m", "com.credits.contract.executor/com.credits.ExecutorApp"}, nil
 }
 
 // startExecutor starts an executor for contract with the byte code code, clear of the protected paths.
@@ -208,7 +279,8 @@ func startExecutor(ctx context.Context, cfg config.ReplayCfg, protected Protecte
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
 	}
-	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{}, started: make(chan struct{})}
+	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{}, started: make(chan struct{}),
+		sockets: ownSockets{port: port}, alarm: alarm, stop: make(chan struct{})}
 	if err := e.start(ctx, cfg, protected, alarm, port); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
@@ -218,13 +290,24 @@ func startExecutor(ctx context.Context, cfg config.ReplayCfg, protected Protecte
 
 func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protected Protected,
 	alarm func(string, bool, string), port int) error {
+	// absolute: the executor starts in its working directory
+	jdk, err1 := filepath.Abs(cfg.JDK)
+	executorJar, err2 := filepath.Abs(cfg.ExecutorJar)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	cfg.JDK, cfg.ExecutorJar = jdk, executorJar
 	jar, err := jarFiles(cfg.ExecutorJar)
 	if err != nil {
 		return err
 	}
 	rules := executorConfinement(cfg.JDK, jar, e.work, port, 0)
 	// checked before anything starts; the stub's port is not known yet and is no path
-	if err := protected.check(append(rules.readOnly, e.work)); err != nil {
+	if err := protected.check(slices.Concat(rules.ReadOnly, rules.Execute, []string{e.work})); err != nil {
+		return err
+	}
+	modules, err := moduleArgs(cfg.JDK, jar)
+	if err != nil {
 		return err
 	}
 	socket, err := thrift.NewTServerSocket("127.0.0.1:0")
@@ -235,7 +318,7 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 		return err
 	}
 	stubPort := socket.Addr().(*net.TCPAddr).Port
-	e.stubPort = stubPort
+	e.stubPort, e.sockets.stubPort = stubPort, stubPort
 	// whatever happens, an accept that waits for the pid goes on
 	var once sync.Once
 	ready := func() { once.Do(func() { close(e.started) }) }
@@ -251,29 +334,30 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 	if err := os.WriteFile(filepath.Join(e.work, "settings.properties"), []byte(settings), 0o600); err != nil {
 		return err
 	}
-	logPath := filepath.Join(e.work, "executor.log")
-	log, err := os.Create(logPath)
+	log, err := os.Create(filepath.Join(e.work, "executor.log"))
 	if err != nil {
 		return err
 	}
 	defer log.Close()
-	cmd := exec.Command(filepath.Join(cfg.JDK, "bin", "java"), "-Xmx768m", "-XX:MaxMetaspaceSize=256m",
-		"-XX:MaxDirectMemorySize=64m", "-XX:-UsePerfData", "-XX:+DisableAttachMechanism", "-Djava.io.tmpdir="+e.work, "-Duser.home="+e.work,
-		"-jar", jar[0])
+	cmd := exec.Command(filepath.Join(cfg.JDK, "bin", "java"), append([]string{"-Xmx768m",
+		"-XX:MaxMetaspaceSize=256m", "-XX:MaxDirectMemorySize=64m", "-XX:-UsePerfData",
+		"-XX:+DisableAttachMechanism", "-Djava.io.tmpdir=" + e.work, "-Duser.home=" + e.work}, modules...)...)
 	cmd.Dir = e.work
 	cmd.Env = []string{"LANG=C.UTF-8", "HOME=" + e.work, "TMPDIR=" + e.work}
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	rules.connectPorts, rules.optional = []uint16{uint16(stubPort)}, cfg.AllowUnconfined
+	rules.ConnectPorts, rules.Optional = []uint16{uint16(stubPort)}, cfg.AllowUnconfined
 	done, abi, err := startConfined(cmd, rules)
 	if err != nil {
 		return err
 	}
 	switch {
 	case abi < 1:
-		alarm(AlarmUnconfined, false, "the kernel has no Landlock: the replay executor runs without any confinement")
-	case abi < 4:
-		alarm(AlarmUnconfined, false, "the kernel does not confine TCP (Linux 6.7): the replay executor's network is open")
+		alarm(AlarmUnconfined, false, "the kernel has no Landlock: the relayer's files can be read and "+
+			"destroyed by the replay executor, and its network is open")
+	case abi < minimumABI:
+		alarm(AlarmUnconfined, false, fmt.Sprintf("Landlock ABI %d is older than %d (Linux 6.7): files of the "+
+			"relayer's user can be destroyed by the replay executor, and its network is open", abi, minimumABI))
 	}
 	e.cmd, e.done = cmd, done
 	e.pid = cmd.Process.Pid
@@ -294,16 +378,25 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 		// first who listens, then the connection that is kept, then who is at its other end
 		err := ownsListener(cmd.Process.Pid, port)
 		if err == nil {
-			return e.connect(ctx, port)
+			if err := e.connect(ctx, port); err != nil {
+				return err
+			}
+			if err := e.inspect(); err != nil {
+				e.raise()
+				return err
+			}
+			e.watching.Add(1)
+			go e.watch(listenerEvery)
+			return nil
 		}
 		if !errors.Is(err, errNoListener) {
 			return err
 		}
 		select {
 		case <-done:
-			return fmt.Errorf("it exited: %s", logTail(logPath))
+			return fmt.Errorf("it exited: %s", logTail(log))
 		case <-ctx.Done():
-			return fmt.Errorf("it did not listen: %w: %s", ctx.Err(), logTail(logPath))
+			return fmt.Errorf("it did not listen: %w: %s", ctx.Err(), logTail(log))
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
@@ -332,20 +425,99 @@ func (e *executorEngine) connect(ctx context.Context, port int) error {
 	if err := ownsSocket(e.pid, unmap(remote), unmap(local)); err != nil {
 		return fmt.Errorf("its connection: %w", err)
 	}
-	e.client = client
+	e.client, e.sockets.kept = client, unmap(local)
 	return nil
 }
 
-func logTail(path string) string {
-	data, err := os.ReadFile(path)
+// logTail is the end of the executor's log, read from the file the relayer opened: the path lies in a directory
+// the executor writes, so it is not opened again.
+func logTail(log *os.File) string {
+	info, err := log.Stat()
 	if err != nil {
 		return err.Error()
 	}
-	return string(data[max(0, len(data)-1000):])
+	data := make([]byte, min(info.Size(), 1000))
+	if _, err := log.ReadAt(data, info.Size()-int64(len(data))); err != nil {
+		return err.Error()
+	}
+	return string(data)
+}
+
+// listenerEvery is how often the executor's sockets are looked at while it runs; a test changes it.
+var listenerEvery = 3 * time.Second
+
+// inspect checks the executor's TCP sockets (ownSockets). One that holds another, or has given up its listener,
+// is killed for good.
+func (e *executorEngine) inspect() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.violated != nil {
+		return e.violated
+	}
+	err := e.sockets.check(e.pid)
+	if err == nil {
+		return nil
+	}
+	// a process that ends loses its sockets: that is no violation, but nothing of it is accepted either
+	select {
+	case <-e.done:
+		return errors.New("it has exited")
+	case <-time.After(500 * time.Millisecond):
+	}
+	e.violated = fmt.Errorf("its sockets: %w", err)
+	_ = e.cmd.Process.Kill()
+	return e.violated
+}
+
+// raise raises the alarm of a violation once. It is called by the goroutine that uses the engine only: the
+// watch records, and the next call, Check or Close reports.
+func (e *executorEngine) raise() {
+	e.mu.Lock()
+	violated, raised := e.violated, e.raised
+	e.raised = violated != nil
+	e.mu.Unlock()
+	if violated != nil && !raised {
+		e.alarm(AlarmExecutorListener, true, "the replay executor was killed and its results dropped: "+
+			violated.Error())
+	}
+}
+
+// Check is to be called before anything the executor answered is accepted.
+func (e *executorEngine) Check() error {
+	err := e.inspect()
+	e.raise()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrExecutor, err)
+	}
+	return nil
+}
+
+func (e *executorEngine) watch(every time.Duration) {
+	defer e.watching.Done()
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-e.stop:
+			return
+		case <-e.done:
+			return
+		case <-tick.C:
+			if e.inspect() != nil {
+				return
+			}
+		}
+	}
 }
 
 // Close kills the executor's process group and removes its working directory.
 func (e *executorEngine) Close() {
+	if e.stop != nil {
+		close(e.stop)
+		e.watching.Wait()
+		e.stop = nil
+		e.raise()
+	}
 	if e.unwatch != nil {
 		e.unwatch()
 	}
@@ -387,6 +559,13 @@ func (e *executorEngine) run(ms *int64, fn func(general.AccessID) error) error {
 	e.stub.mu.Lock()
 	defer e.stub.mu.Unlock()
 	e.stub.current, e.stub.time = 0, nil
+	e.mu.Lock()
+	violated := e.violated
+	e.mu.Unlock()
+	if violated != nil {
+		e.raise()
+		return fmt.Errorf("%w: %w", ErrExecutor, violated)
+	}
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: %w", ErrExecutor, err)

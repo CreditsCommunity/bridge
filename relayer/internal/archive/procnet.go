@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -148,6 +149,93 @@ func ownsListener(pid, port int) error {
 	}
 	if !found {
 		return errNoListener
+	}
+	return nil
+}
+
+// threadEnding reports that the thread of the /proc directory dir is gone or on its way out (PF_EXITING). An
+// ending thread gives up its memory before its descriptors, and /proc then refuses to list them; what it shared
+// with others shows in their tables.
+func threadEnding(dir string) bool {
+	const exiting = 0x4 // PF_EXITING
+	data, err := os.ReadFile(dir + "/stat")
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+	}
+	// pid (name) state ppid pgrp session tty tpgid flags ...
+	fields := strings.Fields(string(data[strings.LastIndexByte(string(data), ')')+1:]))
+	if len(fields) < 7 {
+		return false
+	}
+	flags, err := strconv.ParseUint(fields[6], 10, 64)
+	return err == nil && flags&exiting != 0
+}
+
+// threadSockets are the sockets in the descriptor tables of every thread of pid and its descendants: a thread
+// can have a table of its own. A table that cannot be read is an error.
+func threadSockets(pid int) (map[string]bool, error) {
+	own := map[string]bool{}
+	for _, p := range family(pid) {
+		tasks := "/proc/" + strconv.Itoa(p) + "/task/"
+		threads, err := os.ReadDir(tasks)
+		if err != nil {
+			return nil, err
+		}
+		for _, thread := range threads {
+			dir := tasks + thread.Name() + "/fd/"
+			fds, err := os.ReadDir(dir)
+			if err != nil && threadEnding(tasks+thread.Name()) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			for _, fd := range fds {
+				link, err := os.Readlink(dir + fd.Name())
+				if inode, ok := strings.CutPrefix(link, "socket:["); err == nil && ok {
+					own[strings.TrimSuffix(inode, "]")] = true
+				}
+			}
+		}
+	}
+	return own, nil
+}
+
+// ownSockets are the TCP sockets the executor may hold: its listener on 127.0.0.1:port, the connection the
+// relayer keeps to it (the zero value while there is none) and its own connections to the stub.
+type ownSockets struct {
+	port, stubPort int
+	kept           netip.AddrPort // the relayer's end of the kept connection
+}
+
+// check looks at every TCP socket pid holds, in any state: any other than these is an error, and so is a
+// listener that is gone. A connection accepted from someone else is one of the others.
+func (o ownSockets) check(pid int) error {
+	own, err := threadSockets(pid)
+	if err != nil {
+		return err
+	}
+	sockets, err := tcpSockets()
+	if err != nil {
+		return err
+	}
+	loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	listener, stub := netip.AddrPortFrom(loopback, uint16(o.port)), netip.AddrPortFrom(loopback, uint16(o.stubPort))
+	found := false
+	for _, s := range sockets {
+		switch {
+		case !own[s.inode]:
+		case s.state == tcpListen && s.local == listener:
+			found = true
+		case s.state == tcpListen:
+			return fmt.Errorf("the executor has a listener on %s", s.local)
+		case s.local == listener && s.remote == o.kept, s.remote == stub:
+		default:
+			return fmt.Errorf("the executor has a connection %s-%s that is not the relayer's", s.local, s.remote)
+		}
+	}
+	if !found {
+		return fmt.Errorf("the executor no longer listens on %s", listener)
 	}
 	return nil
 }

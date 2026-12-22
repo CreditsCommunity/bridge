@@ -509,30 +509,60 @@ transactions, the last 8 per contract) are kept only when their newest snapshot 
 that hour.
 
 **Configuration** (`[replay]`, needed once all ten contracts are linked): the community contract executor jar at
-the version your node pins, its JDK 11, a free loopback port, and `classes`: for token, mint, custody and exchange
+the version your node pins (executor-community-4 or later, see below), its JDK 11, a free loopback port, and `classes`: for token, mint, custody and exchange
 the `sha256_classes` that `contracts/credits/tools/build.py` writes to `report.json` for your build of the deployed
 contracts (`verify_deploy.py` checks the same build against the chain). The pointer source of a contract names only
 the hash of the `.java`, so the relayer compares byte code with your build and does not compile.
 
 **The executor process** runs as the relayer user, in its own process group, killed with the relayer, with no
-inherited environment, a temporary working directory, a 768 MB heap, CPU, file size and descriptor limits. Without
-root it is confined by Linux Landlock:
+inherited environment, a temporary working directory, a 768 MB heap, CPU, file size and descriptor limits.
+**Start the executor in its module form (executor-community-4 and later):** beside `replay.executor_jar` there
+must be `contract-executor-core.jar` and `sc-api-support.jar`, and `replay.jdk` must have its `release` file
+(the modules are listed there); otherwise no executor starts.
 
-- files: read and execute the JDK, `contract-executor.jar` and `sc-api-support.jar` (a fixed list, not the jar's
-  manifest; each a regular file that does not lead out of the jar's directory; a manifest asking for another
-  library stops the start), `/usr`, `/lib`, `/proc` and a few files a JVM reads under `/etc`; write only its
-  working directory. No grant may be, lie in or contain a private or a served path (`config.PrivatePaths`,
-  `ServedPaths`: keys, node data, store, TLS key, control socket, console token, published files and claim page),
-  links followed, or the executor does not start;
-- unix sockets: a seccomp filter refuses them (and any datagram socket pair, and io_uring), so the executor
-  cannot reach the control socket or another local service; amd64 and arm64 only;
-- TCP (kernel 6.7 or later): it may only listen on `replay.port` and connect to the port of the relayer's stub
-  of the node.
+To start it, the relayer runs itself as a small stage (`/proc/self/exe` with a hidden argument, given the rules
+and no secret) that confines itself and then execs the JDK's `java`: same process id, process group and
+parent-death signal. A program that uses `internal/archive` calls `archive.Stage()` first thing in `main`;
+without that call no executor is started. No root is needed.
 
-**Without Landlock** (kernel before 5.13, or Landlock disabled) the executor does not run, so no record is taken
-from a replay, unless `replay.allow_unconfined = true`; then it runs unconfined and raises the alarm
-`replay-unconfined`. With Landlock but no TCP rules (before 6.7) it runs with the files confined and the same
-alarm.
+**The kernel must have Landlock ABI 4 or later (Linux 6.7)**, else no executor starts: before it TCP cannot be
+restricted, and before ABI 3 a file outside the grants can be emptied just by opening it. From Linux 6.12 (ABI 6)
+Landlock also keeps signals and abstract unix sockets inside, which seccomp does on every kernel. The seccomp
+filter is written for amd64 and arm64; elsewhere no executor starts.
+
+What the confinement holds:
+
+- files (Landlock): read the JDK, the three jars (a fixed list, not the jar's manifest; each a regular file that
+  does not lead out of the jar's directory; a manifest asking for another library stops the start), the
+  system's library and locale directories and a few files a JVM reads under `/proc/self`, `/proc`, `/sys`,
+  `/dev` and `/etc`; write only its working directory. Nothing else of `/usr`, and no other process's `/proc`
+  entries. No grant may be, lie in or contain a private or a served path (`config.PrivatePaths`,
+  `ServedPaths`), links followed, or the executor does not start;
+- programs (Landlock and seccomp): only the JDK's `bin/java` and the dynamic loader it names can be executed,
+  and no new process can be made, only threads;
+- sockets (seccomp): only TCP over IPv4 and IPv6 (no UDP, MPTCP, raw, netlink, unix or other family; a unix
+  stream pair is allowed, the JVM needs one), and no TCP Fast Open, which would connect past the port rules;
+- TCP ports (Landlock, kernel 6.7 or later): it may only bind `replay.port` and connect to the port of the
+  relayer's stub of the node;
+- other processes (seccomp): signals, resource limits, priorities and affinity only for itself; no `ptrace`,
+  `pidfd`, access to another process's memory, or making a process the owner of a descriptor's signals;
+- the rest (seccomp): no namespaces, mounts, `bpf`, `io_uring`, `userfaultfd`, performance events, kernel
+  keyrings, System V or POSIX message queues and shared memory, changes of file modes, owners, times or
+  extended attributes, truncation by name, or system calls newer than Linux 6.6. It cannot leave its process
+  group or drop its parent-death signal.
+
+**On an older kernel** no record is taken from a replay, unless `replay.allow_unconfined = true`. Then the
+executor runs with what the kernel has, and the alarm `replay-unconfined` says what that leaves open: files of
+the relayer's user (keys and store among them) can be destroyed and the network is open, and without Landlock at
+all they can also be read. Only the seccomp filter is then certain.
+
+**Its sockets.** Landlock covers neither a socket that listens without binding, which gets a port on every
+address, nor who connects to the executor. So the relayer checks that the only TCP sockets the executor holds,
+in the descriptor tables of all its threads, are the listener on `127.0.0.1:replay.port`, the one connection the
+relayer keeps to it and its own connections to the stub: at the start, every 3 seconds, and before anything it
+answered is accepted. Otherwise, also for a connection it accepted from anyone else, it kills it, drops the
+result and raises the critical alarm `replay-executor-listener`. `sendmsg` and `sendmmsg` are refused, so a
+socket cannot be put out of the check's sight by sending it.
 
 The node's own executor runs third-party code on the same host, and that code reaches the loopback. So the
 relayer checks in `/proc/net/tcp` and `tcp6` that the listener on `replay.port` is its own child (and bound to the
@@ -540,14 +570,40 @@ loopback only, which needs the community executor's `contract.executor.host`), t
 connection it keeps to it is the child too, and it closes every connection to its stub of the node that is not the
 child's. Access ids are random; a request that names another one is refused and forgotten.
 
-Not covered, and left to the operator: any local process can still connect to `replay.port` while a replay runs and
-have the executor run its own byte code, confined as above (the executor has no authentication; what it does there
-reaches neither the replay's connection nor its access ids, short of a flaw of the JVM or of the executor's
-sandbox); UDP is not restricted; Landlock TCP rules name ports, not addresses, so a host elsewhere could be
-reached on the stub's port number. An egress firewall rule for the relayer user and a rule that lets only that user
-connect to `replay.port` close these.
+What the confinement does not hold:
 
-The wiring gives the replayer the paths to keep away (`archive.WithProtected(archive.ProtectedPaths(cfg))`);
+- **Any local process can connect to `replay.port` while a replay runs** and have the executor run its own byte
+  code, confined as above: the executor has no authentication. The check above then drops the replay, so such a
+  process can also keep replays from succeeding.
+- Landlock's TCP rules name ports, not addresses: a host elsewhere can be reached on the stub's port number.
+- Remaining limit of the socket check: a socket kept out of the descriptor tables, and a listener or connection
+  that lives only between two looks, are not seen; the firewall rule and the separate machine below are the
+  answer.
+- The heap, CPU time, file size and descriptors are limited; other memory and the number of files in the working
+  directory are not, so the executor can still exhaust the host's memory or disk.
+- The kernel itself: a flaw in an allowed system call is not stopped by any of this.
+
+**Recommended:** run the relayer on a machine or container of its own, with no node, no other service and no
+other user; and add an nftables rule by user, so that only the relayer's user can reach `replay.port` and
+nothing from outside can reach the executor. For example, with `relayer` as the user and `9180` as
+`replay.port`:
+
+    table inet relayer {
+      chain output {
+        type filter hook output priority 0;
+        oifname "lo" tcp dport 9180 meta skuid != "relayer" reject with tcp reset
+      }
+      chain input {
+        type filter hook input priority 0;
+        iifname != "lo" tcp dport 32768-60999 ct state new drop
+      }
+    }
+
+The first chain keeps other users from `replay.port`. The second drops new connections from outside to the
+kernel's ephemeral ports (the range of `net.ipv4.ip_local_port_range`). The executor itself shares the
+relayer's user, so a rule by user does not limit what it reaches beyond what the list above says.
+
+Before it starts, the relayer checks every grant against its own paths (`archive.WithProtected(archive.ProtectedPaths(cfg))`):
 without `keys.dir` among them it starts no executor.
 
 **Tests.** `go test ./internal/archive` uses fakes for the chain, the contract and the executor. The replay of the

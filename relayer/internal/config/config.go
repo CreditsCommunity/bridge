@@ -70,7 +70,9 @@ type ReplayCfg struct {
 	// sha256_classes of its reproducible build (contracts/credits/tools/build.py, report.json). Byte code that
 	// does not hash to it is never executed.
 	Classes map[string]string `toml:"classes"`
-	// AllowUnconfined runs the executor on a kernel without Landlock, with an alarm; else it is not run there.
+	// AllowUnconfined runs the executor on a kernel older than Linux 6.7 (Landlock ABI 4), with an alarm; else it
+	// is not run there. On such a kernel the executor can destroy files of the relayer's user and its network is
+	// open; without Landlock at all it can read them too.
 	AllowUnconfined bool `toml:"allow_unconfined"`
 }
 

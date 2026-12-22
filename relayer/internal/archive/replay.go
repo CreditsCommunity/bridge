@@ -46,7 +46,8 @@ const (
 	AlarmMalformedRow    = "replay-malformed-row"
 	AlarmPeerRecord      = "archive-peer-refused"
 	AlarmUnconfined      = "replay-unconfined" // the executor runs with less isolation than it should
-	// AlarmExecutorListener is an executor that listened where it should not: killed, its results dropped.
+	// AlarmExecutorListener is an executor with a listener or a connection it should not have, a stranger's on
+	// replay.port among them: killed, its results dropped.
 	AlarmExecutorListener = "replay-executor-listener"
 )
 

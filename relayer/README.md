@@ -556,11 +556,13 @@ executor runs with what the kernel has, and the alarm `replay-unconfined` says w
 the relayer's user (keys and store among them) can be destroyed and the network is open, and without Landlock at
 all they can also be read. Only the seccomp filter is then certain.
 
-**The listener.** A socket that listens without binding gets a port on every address, which Landlock does not
-cover. So the relayer checks that the executor's only TCP listener is `127.0.0.1:replay.port`, looking in the
-descriptor tables of all its threads: at the start, every 3 seconds, and before anything it answered is accepted.
-Otherwise it kills it, drops the result and raises the critical alarm `replay-executor-listener`. `sendmsg` and
-`sendmmsg` are refused, so a socket cannot be put out of the check's sight by sending it.
+**Its sockets.** Landlock covers neither a socket that listens without binding, which gets a port on every
+address, nor who connects to the executor. So the relayer checks that the only TCP sockets the executor holds,
+in the descriptor tables of all its threads, are the listener on `127.0.0.1:replay.port`, the one connection the
+relayer keeps to it and its own connections to the stub: at the start, every 3 seconds, and before anything it
+answered is accepted. Otherwise, also for a connection it accepted from anyone else, it kills it, drops the
+result and raises the critical alarm `replay-executor-listener`. `sendmsg` and `sendmmsg` are refused, so a
+socket cannot be put out of the check's sight by sending it.
 
 The node's own executor runs third-party code on the same host, and that code reaches the loopback. So the
 relayer checks in `/proc/net/tcp` and `tcp6` that the listener on `replay.port` is its own child (and bound to the
@@ -571,12 +573,12 @@ child's. Access ids are random; a request that names another one is refused and 
 What the confinement does not hold:
 
 - **Any local process can connect to `replay.port` while a replay runs** and have the executor run its own byte
-  code, confined as above. The executor has no authentication and accepts every connection; neither Landlock nor
-  a seccomp filter can close its listener to others.
+  code, confined as above: the executor has no authentication. The check above then drops the replay, so such a
+  process can also keep replays from succeeding.
 - Landlock's TCP rules name ports, not addresses: a host elsewhere can be reached on the stub's port number.
-- The listener check looks at moments. A listener that is opened, used and closed again between two looks, or
-  moved between descriptors while they are read, can escape it, and so can a connection already accepted on it.
-  Whoever gets in that way talks to the confined executor, and could influence what it answers.
+- Remaining limit of the socket check: a socket kept out of the descriptor tables, and a listener or connection
+  that lives only between two looks, are not seen; the firewall rule and the separate machine below are the
+  answer.
 - The heap, CPU time, file size and descriptors are limited; other memory and the number of files in the working
   directory are not, so the executor can still exhaust the host's memory or disk.
 - The kernel itself: a flaw in an allowed system call is not stopped by any of this.

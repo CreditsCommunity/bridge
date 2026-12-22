@@ -183,8 +183,16 @@ func threadSockets(pid int) (map[string]bool, error) {
 	return own, nil
 }
 
-// onlyListener checks that pid listens on 127.0.0.1:port and nowhere else.
-func onlyListener(pid, port int) error {
+// ownSockets are the TCP sockets the executor may hold: its listener on 127.0.0.1:port, the connection the
+// relayer keeps to it (the zero value while there is none) and its own connections to the stub.
+type ownSockets struct {
+	port, stubPort int
+	kept           netip.AddrPort // the relayer's end of the kept connection
+}
+
+// check looks at every TCP socket pid holds, in any state: any other than these is an error, and so is a
+// listener that is gone. A connection accepted from someone else is one of the others.
+func (o ownSockets) check(pid int) error {
 	own, err := threadSockets(pid)
 	if err != nil {
 		return err
@@ -193,18 +201,23 @@ func onlyListener(pid, port int) error {
 	if err != nil {
 		return err
 	}
-	want, found := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port)), false
+	loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	listener, stub := netip.AddrPortFrom(loopback, uint16(o.port)), netip.AddrPortFrom(loopback, uint16(o.stubPort))
+	found := false
 	for _, s := range sockets {
-		if s.state != tcpListen || !own[s.inode] {
-			continue
-		}
-		if s.local != want {
+		switch {
+		case !own[s.inode]:
+		case s.state == tcpListen && s.local == listener:
+			found = true
+		case s.state == tcpListen:
 			return fmt.Errorf("the executor has a listener on %s", s.local)
+		case s.local == listener && s.remote == o.kept, s.remote == stub:
+		default:
+			return fmt.Errorf("the executor has a connection %s-%s that is not the relayer's", s.local, s.remote)
 		}
-		found = true
 	}
 	if !found {
-		return fmt.Errorf("the executor no longer listens on %s", want)
+		return fmt.Errorf("the executor no longer listens on %s", listener)
 	}
 	return nil
 }

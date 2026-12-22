@@ -162,8 +162,8 @@ type executorEngine struct {
 	started chan struct{}
 	unwatch func() bool
 
-	// the watch of its listeners
-	port     int
+	// the watch of its sockets
+	sockets  ownSockets
 	alarm    func(name string, critical bool, details string)
 	mu       sync.Mutex // of violated and raised
 	violated error
@@ -280,7 +280,7 @@ func startExecutor(ctx context.Context, cfg config.ReplayCfg, protected Protecte
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
 	}
 	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{}, started: make(chan struct{}),
-		port: port, alarm: alarm, stop: make(chan struct{})}
+		sockets: ownSockets{port: port}, alarm: alarm, stop: make(chan struct{})}
 	if err := e.start(ctx, cfg, protected, alarm, port); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
@@ -318,7 +318,7 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 		return err
 	}
 	stubPort := socket.Addr().(*net.TCPAddr).Port
-	e.stubPort = stubPort
+	e.stubPort, e.sockets.stubPort = stubPort, stubPort
 	// whatever happens, an accept that waits for the pid goes on
 	var once sync.Once
 	ready := func() { once.Do(func() { close(e.started) }) }
@@ -425,7 +425,7 @@ func (e *executorEngine) connect(ctx context.Context, port int) error {
 	if err := ownsSocket(e.pid, unmap(remote), unmap(local)); err != nil {
 		return fmt.Errorf("its connection: %w", err)
 	}
-	e.client = client
+	e.client, e.sockets.kept = client, unmap(local)
 	return nil
 }
 
@@ -443,18 +443,18 @@ func logTail(log *os.File) string {
 	return string(data)
 }
 
-// listenerEvery is how often the executor's listeners are looked at while it runs; a test changes it.
+// listenerEvery is how often the executor's sockets are looked at while it runs; a test changes it.
 var listenerEvery = 3 * time.Second
 
-// inspect checks that the executor's only TCP listener is the one on the loopback that the relayer connected
-// to. One that has another, or has given that one up, is killed for good.
+// inspect checks the executor's TCP sockets (ownSockets). One that holds another, or has given up its listener,
+// is killed for good.
 func (e *executorEngine) inspect() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.violated != nil {
 		return e.violated
 	}
-	err := onlyListener(e.pid, e.port)
+	err := e.sockets.check(e.pid)
 	if err == nil {
 		return nil
 	}
@@ -464,7 +464,7 @@ func (e *executorEngine) inspect() error {
 		return errors.New("it has exited")
 	case <-time.After(500 * time.Millisecond):
 	}
-	e.violated = fmt.Errorf("its listener: %w", err)
+	e.violated = fmt.Errorf("its sockets: %w", err)
 	_ = e.cmd.Process.Kill()
 	return e.violated
 }

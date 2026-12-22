@@ -1,11 +1,12 @@
 package archive
 
-// The executor's only TCP listener is the one the relayer connects to: listen without bind gets a port of the
-// kernel's choice on every address, which the Landlock rules do not cover.
+// The executor's TCP sockets are its one listener, the relayer's connection to it and its own to the stub. Listen
+// without bind gets a port of the kernel's choice on every address, which the Landlock rules do not cover.
 
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,4 +137,28 @@ func waitGone(t *testing.T, pid int) {
 func isZombie(pid int) bool {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	return err != nil || strings.Contains(string(data), ") Z ")
+}
+
+// Someone else on replay.port: the executor serves it beside the relayer, so what it answers is not taken.
+func TestAStrangersConnectionDropsTheResult(t *testing.T) {
+	e, alarms, err := startWatched(t, time.Hour, false)
+	must(t, err)
+	defer e.Close()
+	eng := e.(*executorEngine)
+	// one that only looked and left is no violation once the executor has closed it
+	probe, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(eng.sockets.port))
+	must(t, err)
+	must(t, probe.Close())
+	time.Sleep(300 * time.Millisecond)
+	must(t, e.Check())
+
+	stranger, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(eng.sockets.port))
+	must(t, err)
+	defer stranger.Close()
+	time.Sleep(300 * time.Millisecond) // the executor accepts it
+	if err := e.Check(); !errors.Is(err, ErrExecutor) || !strings.Contains(err.Error(), "connection") {
+		t.Fatalf("got %v", err)
+	}
+	waitGone(t, eng.pid)
+	wantListenerAlarm(t, *alarms)
 }

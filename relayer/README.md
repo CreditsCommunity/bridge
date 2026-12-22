@@ -1017,3 +1017,40 @@ Notes:
 - A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
 - While the relayer runs, the genesis is relayed once more than half of set 0 signed it. Bonds gets it when every
   founder signed, or after 24 hours; a founder left out runs `lock-bond`.
+## False claims, BondClear and unbound keys
+
+Four steps of `internal/loops`, none yet run by a cycle:
+
+| Step | Suggested interval | What it does |
+| --- | --- | --- |
+| `ProverStep` | 1 min | proves in Custody each key of the signer history that signed a false claim; reads the peers' claim files once an hour, 64 a step |
+| `FalseClaimStep` | every cycle | signs `FalseClaim` for Custody's records Bonds has not taken (relaying a missing `Bind` first), calls `returnSlash` 60 days after an unanswered appeal |
+| `BondClearStep` | 1 min (each wallet once an hour) | signs `BondClear` at the canonical time of Decision 28 |
+| `SlashUnboundStep` | 10 min | relays a missing `Bind`; 7 days after Bonds applied the set, calls `slashUnbound` for a key that cannot be bound |
+
+The vault's claims are read from `vault_deploy_block` on, 40 windows of `log_window` blocks a call, and Token's history
+20 pages a call: the first `BondClear` after a new start waits until both are read through.
+
+A claim that came through another contract has no signatures in the transaction's input. `Env.ClaimCalls` gives the
+calls inside a transaction (`ClaimCall`: target, input, reverted), from a trace (`debug_traceTransaction`) or the
+transaction's own input. Each call has its frame type, the contract it ran as, its input and whether it, or a frame
+above it, was reverted. Only a trace attributes such a claim: `CALL` frames run by the vault, not reverted, read at
+offset 0 as the vault reads them, that fit the event, agree, and carry signatures the vault takes (all good, ascending,
+its threshold of its set at the block). A wrapper's input, and a claim further inside a call, is a hint for the prover
+alone.
+A source that does not answer leaves the claim pending; it is asked again. Until a claim that is not Custody's payment,
+or cannot be compared with it, is attributed, no member of the vault's set at that block gets a `BondClear`, and
+`false-claim-unattributed` stands. This includes an honest migration claimed through a wrapper while no trace is wired.
+
+A pause counts for `BondClear` from the first pause of its episode to its unpause, on Token and on the vault (a full
+level that runs out leaves the single level), for the relayer that opened it. Token's pause is
+replayed from the successful calls of its history (sets applied, pauses, approvals), so the end of an episode is the time
+of one call, whenever it is read; a set's members are Registry's record of it. The replay stops at the first call still
+open (a `relay`, or a `pause` or approval of a wallet of any set Token may hold), and one without a state row is waited for at most 1,000 blocks. No
+`BondClear` is signed while a copy's set is older than the exit or still holds the wallet, or before the vault is read past its removal.
+
+Each peer's claim files get their own share of a step's time and reads, the first
+peer rotating; a file that cannot be had after four tries raises `peer-claims-unreadable`.
+
+Alarms (`slash-withheld` is the watchdog's): `false-claim-differs`, `false-claim-unattributed`, `claim-ledger-full`,
+`bondclear-vault-differs`, `unbound-inert` (only the owner can act, with `lockBond`), `unbound-not-bound`.

@@ -376,11 +376,20 @@ type claimTuple struct {
 // stranger's: it says nothing unless the transaction called the vault. Bytes
 // after the arguments are ignored, as the vault ignores them.
 func DecodeClaimCall(data []byte) (eip712.Claim, [][65]byte, error) {
+	if len(data) > maxClaimData {
+		return eip712.Claim{}, nil, errors.New("evm: claim call: not a claim")
+	}
+	return DecodeVaultCall(data)
+}
+
+// DecodeVaultCall reads the arguments of a call the vault ran as claim: the selector at the start, then the arguments as
+// the vault decodes them, whatever follows. It has no limit of length, which the vault has none of.
+func DecodeVaultCall(data []byte) (eip712.Claim, [][65]byte, error) {
 	bad := func(why string) (eip712.Claim, [][65]byte, error) {
 		return eip712.Claim{}, nil, fmt.Errorf("evm: claim call: %s", why)
 	}
 	method := vaultABI.Methods["claim"]
-	if len(data) < 4 || len(data) > maxClaimData || !bytes.Equal(data[:4], method.ID) {
+	if len(data) < 4 || !bytes.Equal(data[:4], method.ID) {
 		return bad("not a claim")
 	}
 	values, err := unpack(method.Inputs, data[4:])

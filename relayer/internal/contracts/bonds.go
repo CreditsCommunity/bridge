@@ -123,6 +123,9 @@ type Bonds interface {
 	Reserve(ctx context.Context) (ReserveState, error)
 	VaultView(ctx context.Context) (cert.VaultValues, uint64, error)
 	Health(ctx context.Context) (BondsHealth, error)
+	// KeyTable is the signerKeys entries held and the most the table takes (getBounds): bindUpdate and slashUnbound
+	// are refused while it is full.
+	KeyTable(ctx context.Context) (used, bound uint64, err error)
 	// WalletRows are the rows of the wallet table and the most it takes (getBounds).
 	WalletRows(ctx context.Context) (used, bound uint64, err error)
 	// PayBond pays CS with the user data "bond". The node accepts a transfer before the contract runs: nil means the
@@ -242,29 +245,34 @@ func (b *bonds) Health(ctx context.Context) (BondsHealth, error) {
 	})
 }
 
+func (b *bonds) KeyTable(ctx context.Context) (uint64, uint64, error) { return b.table(ctx, 2, "keys") }
+
 func (b *bonds) WalletRows(ctx context.Context) (uint64, uint64, error) {
+	return b.table(ctx, 3, "wallets")
+}
+
+// table is entry i of getBounds, "bonds|deposits|keys|wallets|slashes|payouts|pending|subjects|releases", each
+// n/bound.
+func (b *bonds) table(ctx context.Context, i int, what string) (uint64, uint64, error) {
 	s, err := b.text(ctx, mBounds)
 	if err != nil {
 		return 0, 0, err
 	}
-	// bonds|deposits|keys|wallets|slashes|payouts|pending|subjects|releases, each n/bound
-	wallets, err := parseOne(s, 9, func(r *record, v *string) {
-		r.next()
-		r.next()
-		r.next()
-		*v = r.next()
-		for range 5 {
-			r.next()
+	entry, err := parseOne(s, 9, func(r *record, v *string) {
+		for n := range 9 {
+			if x := r.next(); n == i {
+				*v = x
+			}
 		}
 	})
 	if err != nil {
 		return 0, 0, err
 	}
-	n, of, ok := strings.Cut(wallets, "/")
+	n, of, ok := strings.Cut(entry, "/")
 	used, ok1 := decimal(n)
 	bound, ok2 := decimal(of)
 	if !ok || !ok1 || !ok2 || used > bound {
-		return 0, 0, badAnswer("getBounds wallets %q", clip(wallets))
+		return 0, 0, badAnswer("getBounds %s %q", what, clip(entry))
 	}
 	return used, bound, nil
 }

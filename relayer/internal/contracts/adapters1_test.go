@@ -117,7 +117,13 @@ func TestRelayParams(t *testing.T) {
 			t.Fatalf("%q: %+v %v", answer, got, err)
 		}
 	}
-	for _, bad := range []string{"", "Applied", "pending", "pending -1", "pending 01", "limit: ", "ok"} {
+	// a Payout that waits for a claim slot: a bare "pending", with no time (Pots.java)
+	answerGetter(h, "pending")
+	if got, err := token.Relay(ctx, signedOf(t, f)); err != nil || got != (RelayResult{Answer: "pending"}) ||
+		!got.Delivered() || got.Final() || !got.Waiting() {
+		t.Fatalf("bare pending: %+v %v", got, err)
+	}
+	for _, bad := range []string{"", "Applied", "pending ", "pendingx", "pending -1", "pending 01", "limit: ", "ok"} {
 		answerGetter(h, bad)
 		_, err := token.Relay(ctx, signedOf(t, f))
 		if !errors.Is(err, ErrAnswer) || !errors.Is(err, credits.ErrOutcomeUnknown) || errors.Is(err, ErrRefused) {
@@ -522,7 +528,14 @@ func TestCertDoneDecodes(t *testing.T) {
 			t.Fatalf("%q: %+v %v", answer, got, err)
 		}
 	}
-	for _, bad := range []string{"", "done", "pending", "pending x", "applied "} {
+	answerGetter(h, "pending")
+	if got, err := token.CertDone(ctx, cert.Payout, "3:0"); err != nil || got != (CertDone{State: "pending"}) || !got.Waiting() {
+		t.Fatalf("bare pending: %+v %v", got, err)
+	}
+	if got, err := certDone("pending 5"); err != nil || got.Waiting() {
+		t.Fatalf("dated pending: %+v %v", got, err)
+	}
+	for _, bad := range []string{"", "done", "pending ", "pending x", "applied "} {
 		if _, err := certDone(bad); !errors.Is(err, ErrAnswer) {
 			t.Fatalf("%q accepted", bad)
 		}

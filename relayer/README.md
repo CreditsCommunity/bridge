@@ -255,6 +255,27 @@ An unknown name, a bad argument or a fault given twice is an error.
 from block time, not from it.
 
 CI runs the tests twice: without the tag and with `-tags faults`.
+## Certificate pipeline
+
+`internal/pipeline` signs, publishes, collects, posts and relays every certificate. The loops give it an `Item`; it does
+the rest, one `Collect`, `PostStep`, `SubmitStep` per cycle. `Restore` queues at start what the store holds and has not
+settled.
+
+- **Signing order.** The fact is recorded in the store first (synced), then signed, then published. A failed record
+  signs nothing; another fact for a signed key is the alarm `cert-conflict`.
+- **Peers.** A peer only contributes a signature over the digest of this relayer's own fact. All peers are read at once,
+  each within 5 s per cycle, so a slow one delays a cycle by 5 s at most.
+- **Queue.** At most 4,096 certificates. Beyond that `Sign` returns `ErrQueueFull` before anything is recorded, so the
+  caller keeps its cursor and tries again: nothing is dropped. Posted signatures of certificates not signed yet are kept
+  in memory (4,096 keys, oldest first out); losing one only loses that use of the fallback channel.
+- **Paid calls.** Before a relay it reads `getCertDone`, the copy's threshold, the strict channel's next id, Token's
+  window and pause. A refusal gives no reason on a real node: it is sent again after 10 minutes, 1 hour, then daily, or
+  at once on a new signature or a new set; a `bond` or `reserve` decision after a day or a new signature, with every
+  signature. A relay of unknown outcome waits the same back-off. The state is in the store, so a restart changes none of
+  this. `done` and `stale` are final. A `Payout` answered `pending` with no date is relayed again hourly.
+- **Fees** are what the node wallet's balance lost over the call.
+- **Alarms** (`Alarms()`): `cert-conflict`, `relay-refused:<type>`, `decision-expired`.
+
 ## Vault reader and submitter
 
 `evm.VaultReader` reads `UsdcVault` through every source at a finalized block number, as above. `ClaimEvents` rebuilds

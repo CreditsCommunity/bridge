@@ -190,6 +190,7 @@ type replayState struct {
 	seq     int64
 	stopped bool
 	closed  bool
+	cancel  context.CancelFunc
 
 	block    []byte
 	hour     uint64 // of the last state written
@@ -210,6 +211,7 @@ func (s *replayState) Close() {
 	if !s.closed {
 		s.closed = true
 		s.engine.Close()
+		s.cancel()
 		<-s.r.busy
 	}
 }
@@ -521,11 +523,19 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 	if err != nil {
 		return nil, err
 	}
-	if _, bounded := ctx.Deadline(); !bounded {
-		var cancel context.CancelFunc
+	// the context of the executor: it ends when the state is closed, or here when there is none
+	var cancel context.CancelFunc
+	if _, bounded := ctx.Deadline(); bounded {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
 		ctx, cancel = context.WithTimeout(ctx, replayTimeout)
-		defer cancel()
 	}
+	handed := false
+	defer func() {
+		if !handed {
+			cancel()
+		}
+	}()
 	source, ok := r.chain.(codeSource)
 	if !ok {
 		return nil, fmt.Errorf("%w: the node client gives no byte code", ErrArchiveGap)
@@ -557,7 +567,7 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 		<-r.busy
 		return nil, err
 	}
-	s := &replayState{r: r, engine: e, target: target}
+	s := &replayState{r: r, engine: e, target: target, cancel: cancel}
 	err = r.run(ctx, s, contract, sum, in, until, o)
 	if s.n > 0 && (err == nil || errors.Is(err, ErrUnresolved)) {
 		if _, serr := r.compareSnapshots(ctx, s); serr != nil {
@@ -568,6 +578,7 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 		s.Close()
 		return nil, err
 	}
+	handed = true
 	return s, err
 }
 

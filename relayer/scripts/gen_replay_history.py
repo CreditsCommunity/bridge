@@ -47,11 +47,6 @@ def dump(h, out, histories):
             return r["ret"]
 
         long = lambda i: h.general.Variant(v_long=i)  # noqa: E731
-        # a call in a later hour: its snapshot covers every record, as the replayer wants before it takes one
-        h.BLOCK_TIME_MS += 2 * 3_600_000
-        r = h.Contract.call(c, c.deployer, "getTime")      # recorded like every call
-        if not r["ok"]:
-            raise SystemExit(f"gen_replay_history: {cls}.getTime: {r['error']}")
         expect = {"getSnapshot": get("getSnapshot")}
         lists = {"token": ("getBurnsFrom", "getCreditsFrom"), "exchange": ("getDebitsFrom",),
                  "mint": ("getOrdersFrom",), "custody": ()}

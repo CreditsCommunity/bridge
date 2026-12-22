@@ -403,3 +403,26 @@ func TestReplayOfADeployWithoutOutcomeGivesNoState(t *testing.T) {
 		t.Fatalf("got %v, %v", st, err)
 	}
 }
+
+// The executor is killed when its context ends: that context lasts as long as the state does, not only as long
+// as Replay runs.
+func TestTheExecutorOutlivesReplayUntilTheStateIsClosed(t *testing.T) {
+	w := newWorld(cert.TargetToken)
+	w.call("burnForEvm", str("1"))
+	r := w.replayer()
+	start := r.start
+	var held context.Context
+	r.start = func(ctx context.Context, c [32]byte, code []*general.ByteCodeObject) (engine, error) {
+		held = ctx
+		return start(ctx, c, code)
+	}
+	st, err := r.Replay(context.Background(), w.contract, never)
+	must(t, err)
+	if held.Err() != nil {
+		t.Fatalf("ended with Replay: %v", held.Err())
+	}
+	st.Close()
+	if held.Err() == nil {
+		t.Error("not ended by Close")
+	}
+}

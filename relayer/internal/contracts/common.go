@@ -26,8 +26,12 @@ import (
 type RelayResult struct {
 	Answer         string // applied, pending, received, late, done, stale or limit
 	Detail         string // of limit: e.g. "shortfall 12"
-	PendingUntilMs int64  // of pending
+	PendingUntilMs int64  // of pending, 0 for a bare one (Waiting)
 }
+
+// Waiting reports a bare "pending": Exchange's answer for a Payout whose entry waits for a claim slot (Pots.java),
+// which a later relay of the same part retries. It is delivered, not finished.
+func (r RelayResult) Waiting() bool { return r.Answer == "pending" && r.PendingUntilMs == 0 }
 
 // Final reports an answer that settles the relay for good (plan Decision 32). On a real node a thrown done or stale is a
 // refusal without a word (Decision 36), so only a returned one is seen.
@@ -45,8 +49,11 @@ func (r RelayResult) Delivered() bool {
 // CertDone is getCertDone.
 type CertDone struct {
 	State   string // none, applied, pending, late, received or stale
-	UntilMs int64  // of pending
+	UntilMs int64  // of pending, 0 for a bare one (Waiting)
 }
+
+// Waiting reports a bare "pending": a Payout whose entry waits for a claim slot.
+func (d CertDone) Waiting() bool { return d.State == "pending" && d.UntilMs == 0 }
 
 // ChannelEnd is one end of a channel (Decision 25).
 type ChannelEnd struct {
@@ -312,7 +319,7 @@ func (c *conn) Relay(ctx context.Context, s cert.Signed) (RelayResult, error) {
 
 func relayResult(s string) (RelayResult, error) {
 	switch s {
-	case "applied", "received", "late", "done", "stale":
+	case "applied", "pending", "received", "late", "done", "stale":
 		return RelayResult{Answer: s}, nil
 	}
 	if ms, ok := pendingMs(s); ok {
@@ -344,7 +351,7 @@ func (c *conn) CertDone(ctx context.Context, t cert.Type, key string) (CertDone,
 
 func certDone(s string) (CertDone, error) {
 	switch s {
-	case "none", "applied", "late", "received", "stale":
+	case "none", "applied", "pending", "late", "received", "stale":
 		return CertDone{State: s}, nil
 	}
 	if ms, ok := pendingMs(s); ok {

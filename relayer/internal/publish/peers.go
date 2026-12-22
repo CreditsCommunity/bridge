@@ -97,6 +97,14 @@ func NewPeers(chainID uint64, registry [32]byte, allowHTTP bool) PeerFetcher {
 	return p
 }
 
+// NewSelfPeers fetches a relayer's own published files through its public URL, to tell whether others can read them:
+// as NewPeers, but this machine's own public address may be dialled.
+func NewSelfPeers(chainID uint64, registry [32]byte, allowHTTP bool) PeerFetcher {
+	p := NewPeers(chainID, registry, allowHTTP).(*Peers)
+	p.allowed = func(a netip.AddrPort) bool { return publicAddr(a.Addr()) }
+	return p
+}
+
 // reserved are the ranges, besides those netip knows, that are not a public host.
 var reserved = func() (out []netip.Prefix) {
 	for _, s := range []string{"0.0.0.0/8", "100.64.0.0/10", "168.63.129.16/32", "192.0.0.0/24", "192.0.2.0/24",

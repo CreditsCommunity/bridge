@@ -255,6 +255,37 @@ An unknown name, a bad argument or a fault given twice is an error.
 from block time, not from it.
 
 CI runs the tests twice: without the tag and with `-tags faults`.
+## Certificate pipeline
+
+`internal/pipeline` signs, publishes, collects, posts and relays every certificate. The loops give it an `Item`; it does
+the rest, one `Collect`, `PostStep`, `SubmitStep` per cycle. `Restore` queues at start what the store holds and has not
+settled.
+
+- **Signing order.** The fact is recorded in the store first (synced), then signed, then published. A failed record
+  signs nothing; another fact for a signed key is the alarm `cert-conflict`.
+- **Peers.** A peer only contributes a signature over the digest of this relayer's own fact. All peers are read at once,
+  each within 5 s per cycle, so a slow one delays a cycle by 5 s at most.
+- **Post.** A signature is posted on Registry while a member's files have been unreachable for `PostAfter`. A relayer
+  also reads one of its own files through its public URL (its entry in `MemberURLs`) once per `PostAfter`; while that
+  has failed for `PostAfter`, or it has no public URL, it posts every queued certificate.
+- **Reading posts.** Only a member's post counts. One for a certificate not signed yet is kept in memory, at most 1,024
+  keys and 2 signatures a key per sender, so a sender can only push out its own; a restart reads the last 20,000 blocks
+  of posts again.
+- **Queue.** At most 4,096 certificates. Beyond that `Sign` returns `ErrQueueFull` before anything is recorded, so the
+  caller keeps its cursor and tries again: nothing is dropped. A certificate none of whose remaining targets has an
+  adapter is left out with the alarm `unconfigured-target` and queued again by `Restore`.
+- **Paid calls.** Before a relay it reads `getCertDone`, the copy's threshold, the strict channel's next id, Token's
+  window and pause. A refusal gives no reason on a real node: it is sent again after 10 minutes, 1 hour, then daily, or
+  at once on a new signature or a new set; a `bond` or `reserve` decision after a day or a new signature, with every
+  signature. A relay of unknown outcome waits the same back-off. The state is in the store, so a restart changes none of
+  this. `done` and `stale` are final.
+- **Waiting payouts.** A `Payout` answered `pending` with no date is unpaid: it stays queued, and is relayed again only
+  when Exchange's `getBounds` shows a free claim slot (hourly when that cannot be read).
+- **Decisions.** `Deps.Decisions` gives the executed decisions read from Gov. A decision older than 14 days for a
+  subject its target has not seen is dropped with the alarm `decision-expired`.
+- **Fees** are what the node wallet's balance lost over the call.
+- **Alarms** (`Alarms()`): `cert-conflict`, `relay-refused:<type>`, `decision-expired`, `unconfigured-target`.
+
 ## Vault reader and submitter
 
 `evm.VaultReader` reads `UsdcVault` through every source at a finalized block number, as above. `ClaimEvents` rebuilds

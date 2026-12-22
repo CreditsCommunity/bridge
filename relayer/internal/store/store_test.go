@@ -756,3 +756,55 @@ func TestDurableAcrossReopen(t *testing.T) {
 		t.Fatal("found")
 	}
 }
+
+// A second Final write of the same answer (a peer or a second pass) keeps the first record and the first fee.
+func TestFinalTwiceSameAnswerKeepsFirst(t *testing.T) {
+	s := open(t, newPath(t), ident())
+	first := RelayRec{State: RelayFinal, Answer: "done", TxID: "1.1", FeeCS: 5, AtMs: 10}
+	ok(t, s.SetRelayState(cert.Burn, "1", cert.TargetCustody, first))
+	ok(t, s.SetRelayState(cert.Burn, "1", cert.TargetCustody,
+		RelayRec{State: RelayFinal, Answer: "done", TxID: "2.2", FeeCS: 7, AtMs: 20}))
+	got, found, err := s.RelayState(cert.Burn, "1", cert.TargetCustody)
+	ok(t, err)
+	if !found || got != first {
+		t.Fatalf("record %+v", got)
+	}
+	// the second transaction was paid
+	sum, err := s.FeesSince(0)
+	ok(t, err)
+	if sum != 12 {
+		t.Fatalf("fees %d", sum)
+	}
+	want(t, s.SetRelayState(cert.Burn, "1", cert.TargetCustody,
+		RelayRec{State: RelayFinal, Answer: "stale", AtMs: 30}), ErrConflict)
+	want(t, s.SetRelayState(cert.Burn, "1", cert.TargetCustody,
+		RelayRec{State: RelayPending, Answer: "done", AtMs: 30}), ErrConflict)
+}
+
+// The fact of a certificate is stored before its signature, which is filled in once.
+func TestRecordFactThenSig(t *testing.T) {
+	p := newPath(t)
+	s := open(t, p, ident())
+	rec := CertRecord{Type: cert.Burn, Key: "4", Hash: h(9), AtMs: 1, Fields: "f", Payload: "p", Seq: 3, Strict: true,
+		NotBefore: 2, Targets: 1 << cert.TargetCustody}
+	ok(t, s.RecordFact(rec))
+	_, sig, found, err := s.CertSig(cert.Burn, "4")
+	ok(t, err)
+	if !found || sig != ([65]byte{}) {
+		t.Fatalf("sig before signing %x", sig)
+	}
+	other := rec
+	other.Hash = h(8)
+	want(t, s.RecordFact(other), ErrConflict)
+	want(t, s.SetCertSig(cert.Burn, "4", h(8), sg(1)), ErrConflict)
+	ok(t, s.SetCertSig(cert.Burn, "4", h(9), sg(1)))
+	ok(t, s.SetCertSig(cert.Burn, "4", h(9), sg(2))) // the first stands
+	s = reopen(t, s, p)
+	got, found, err := s.Cert(cert.Burn, "4")
+	ok(t, err)
+	rec.Sig = sg(1)
+	if !found || got.Sig != rec.Sig || got.Fields != "f" || got.Payload != "p" || got.Seq != 3 || !got.Strict ||
+		got.NotBefore != 2 || got != rec {
+		t.Fatalf("record %+v", got)
+	}
+}

@@ -520,8 +520,13 @@ type CertRecord struct {
 	Type cert.Type
 	Key  string
 	Hash [32]byte
-	Sig  [65]byte
+	Sig  [65]byte // zero until SetCertSig
 	AtMs int64
+	// The fact and how it is relayed, so that the pipeline can queue it again after a restart.
+	Fields, Payload string
+	Seq, NotBefore  int64
+	Targets         uint16 // bit t for cert.Target t
+	Strict          bool
 }
 
 func certKey(t cert.Type, key string) ([]byte, error) {
@@ -544,6 +549,49 @@ func (s *Store) RecordCert(t cert.Type, key string, structHash [32]byte, sig [65
 	rec := CertRecord{Type: t, Key: key, Hash: structHash, Sig: sig, AtMs: atMs}
 	_, err = once(s, bSignedCerts, k, rec, func(old CertRecord) bool { return old.Hash == structHash })
 	return err
+}
+
+// RecordFact is RecordCert with the whole record and no signature: it is made before anything is signed. The same
+// hash again is nil and keeps the first record.
+func (s *Store) RecordFact(rec CertRecord) error {
+	k, err := certKey(rec.Type, rec.Key)
+	if err != nil {
+		return err
+	}
+	rec.Sig = [65]byte{}
+	_, err = once(s, bSignedCerts, k, rec, func(old CertRecord) bool { return old.Hash == rec.Hash })
+	return err
+}
+
+// SetCertSig fills in the signature of the recorded fact of hash; one already there stands. Another hash, or no
+// record, is ErrConflict.
+func (s *Store) SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65]byte) error {
+	k, err := certKey(t, key)
+	if err != nil {
+		return err
+	}
+	return s.write(func(tx *bolt.Tx) error {
+		rec, found, err := get[CertRecord](tx, bSignedCerts, k)
+		switch {
+		case err != nil:
+			return err
+		case !found || rec.Hash != structHash:
+			return fmt.Errorf("%w: record %x of %s", ErrConflict, k, bSignedCerts)
+		case rec.Sig != [65]byte{}:
+			return nil
+		}
+		rec.Sig = sig
+		return put(tx, bSignedCerts, k, rec)
+	})
+}
+
+// Cert is the record of a certificate key.
+func (s *Store) Cert(t cert.Type, key string) (CertRecord, bool, error) {
+	k, err := certKey(t, key)
+	if err != nil {
+		return CertRecord{}, false, err
+	}
+	return read[CertRecord](s, bSignedCerts, k)
 }
 
 func (s *Store) CertSig(t cert.Type, key string) (hash [32]byte, sig [65]byte, ok bool, err error) {
@@ -670,6 +718,12 @@ type RelayRec struct {
 	TxID   string
 	FeeCS  units.CS
 	AtMs   int64
+	// The back-off of a refused or unfinished relay (plan Decisions 33 and 36), kept so that a restart does not send
+	// again at once: the refusals so far, when it may be sent again, and the signatures and copy it was last sent with.
+	Refusals  int
+	RetryAtMs int64
+	Signers   uint64 // bit per member of the copy, in signer order
+	CopyNonce uint64
 }
 
 type fee struct {
@@ -697,7 +751,8 @@ func (s *Store) RelayState(t cert.Type, key string, target cert.Target) (RelayRe
 }
 
 // SetRelayState records the state of a relay and, apart, the fee of each transaction (by TxID), which a later
-// state does not erase. A RelayFinal record takes no other value: ErrConflict.
+// state does not erase. A RelayFinal record takes no other value (ErrConflict), but the same answer again, with
+// another time or TxID, keeps the first record (and counts that transaction's fee).
 func (s *Store) SetRelayState(t cert.Type, key string, target cert.Target, rec RelayRec) error {
 	k, err := relayKey(t, key, target)
 	if err != nil {
@@ -716,8 +771,12 @@ func (s *Store) SetRelayState(t cert.Type, key string, target cert.Target, rec R
 		if err != nil {
 			return err
 		}
-		if found && old.State == RelayFinal && old != rec {
-			return fmt.Errorf("%w: final answer %q of %s %s", ErrConflict, old.Answer, t.Name(), key)
+		keep := rec
+		if found && old.State == RelayFinal {
+			if rec.State != RelayFinal || rec.Answer != old.Answer {
+				return fmt.Errorf("%w: final answer %q of %s %s", ErrConflict, old.Answer, t.Name(), key)
+			}
+			keep = old
 		}
 		paid, found, err := get[fee](btx, bFees, feeKey)
 		if err != nil {
@@ -732,7 +791,7 @@ func (s *Store) SetRelayState(t cert.Type, key string, target cert.Target, rec R
 				return err
 			}
 		}
-		return put(btx, bRelay, k, rec)
+		return put(btx, bRelay, k, keep)
 	})
 }
 

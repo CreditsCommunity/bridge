@@ -1,0 +1,514 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/mr-tron/base58"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+const (
+	// postsBack and postsAtStart are the blocks read again behind the cursor: a post the node marked failed before its
+	// state row existed is skipped once, and a restart forgets the posts of certificates not signed yet.
+	postsBack    = 200
+	postsAtStart = 20_000
+	// The cursor of PostScan is seq << postRankBits | index.
+	postRankBits = 24
+	// The bounds of the posted signatures kept for certificates not queued, per sender.
+	maxPostKeys = 1024
+	maxPostSigs = 2
+	// maxPostsPerStep bounds the paid posts of one PostStep, each of which waits for consensus.
+	maxPostsPerStep = 16
+)
+
+// postCache keeps the posted signatures of certificates not queued. Only members of a signer set get an entry, and
+// each has its own bounds, so a sender can only push out what it posted itself; a stranger's post is never kept.
+type postCache struct{ senders map[[32]byte]*senderPosts }
+
+type senderPosts struct {
+	sigs  map[id][][65]byte
+	order []id // oldest first
+}
+
+func (c *postCache) put(from [32]byte, k id, sig [65]byte) {
+	s := c.senders[from]
+	if s == nil {
+		if c.senders == nil {
+			c.senders = map[[32]byte]*senderPosts{}
+		}
+		s = &senderPosts{sigs: map[id][][65]byte{}}
+		c.senders[from] = s
+	}
+	old, ok := s.sigs[k]
+	if !ok {
+		s.order = append(s.order, k)
+		if len(s.order) > maxPostKeys {
+			delete(s.sigs, s.order[0])
+			s.order = s.order[1:]
+		}
+	}
+	if slices.Contains(old, sig) {
+		return
+	}
+	old = append(old, sig)
+	s.sigs[k] = old[max(0, len(old)-maxPostSigs):]
+}
+
+func (c *postCache) take(k id) (out [][65]byte) {
+	for _, s := range c.senders {
+		if sigs, ok := s.sigs[k]; ok {
+			out = append(out, sigs...)
+			delete(s.sigs, k)
+			s.order = slices.DeleteFunc(s.order, func(x id) bool { return x == k })
+		}
+	}
+	return out
+}
+
+// keep drops the senders who are members no longer.
+func (c *postCache) keep(members map[[32]byte]bool) {
+	for from := range c.senders {
+		if !members[from] {
+			delete(c.senders, from)
+		}
+	}
+}
+
+func (c *postCache) len() (n int) {
+	for _, s := range c.senders {
+		for _, sigs := range s.sigs {
+			n += len(sigs)
+		}
+	}
+	return n
+}
+
+// copies reads each target's copy once per step.
+type copies struct {
+	p    *Pipeline
+	ten  contracts.Ten
+	seen map[cert.Target]*contracts.CopySet
+	// failed: a copy could not be read, so nobody is known not to be a member.
+	failed bool
+}
+
+func (p *Pipeline) newCopies() *copies {
+	return &copies{p: p, ten: p.d.Ten(), seen: map[cert.Target]*contracts.CopySet{}}
+}
+
+// of is the copy of target that counts for e; ok is false when there is none. Before its genesis a contract holds
+// no copy, and Genesis is counted on set 0, which its payload carries.
+func (c *copies) of(ctx context.Context, e *entry, target cert.Target) (contracts.CopySet, bool) {
+	got, ok := c.seen[target]
+	if !ok {
+		if a := c.ten.Target(target); a != nil {
+			s, err := a.CopySet(ctx, -1)
+			if err != nil {
+				c.p.log.Warn("pipeline: signer set", "target", target.String(), "error", err)
+				c.failed = true
+				return contracts.CopySet{}, false
+			}
+			got = &s
+		}
+		c.seen[target] = got
+	}
+	if got == nil {
+		return contracts.CopySet{}, false
+	}
+	if len(got.Members) == 0 {
+		if e.Fact.Type == cert.Genesis {
+			m := genesisMembers(e.Fact)
+			return contracts.CopySet{Members: m}, len(m) > 0
+		}
+		return contracts.CopySet{}, false
+	}
+	return *got, true
+}
+
+// genesisMembers reads set 0 of a Genesis payload that cert.Parse accepted: signer:nodeWallet:evmWallet,...|versions.
+func genesisMembers(f cert.Fact) (out []cert.Member) {
+	set, _, _ := bytes.Cut([]byte(f.Payload), []byte("|"))
+	for _, row := range bytes.Split(set, []byte(",")) {
+		signer, rest, _ := bytes.Cut(row, []byte(":"))
+		node, _, _ := bytes.Cut(rest, []byte(":"))
+		wallet, err := base58.Decode(string(node))
+		if common.IsHexAddress(string(signer)) && err == nil && len(wallet) == 32 {
+			out = append(out, cert.Member{Signer: common.HexToAddress(string(signer)), NodeWallet: [32]byte(wallet)})
+		}
+	}
+	return out
+}
+
+// wallets are the node wallets of the members of the copies of targets.
+func (c *copies) wallets(ctx context.Context, e *entry, targets []cert.Target) map[[32]byte]bool {
+	out := map[[32]byte]bool{}
+	for _, t := range targets {
+		if set, ok := c.of(ctx, e, t); ok {
+			for _, m := range set.Members {
+				out[m.NodeWallet] = true
+			}
+		}
+	}
+	return out
+}
+
+// memberSig is a signature of a member of a copy; bit is the member's place in signer order.
+type memberSig struct {
+	sig [65]byte
+	bit int
+}
+
+// of are the collected signatures of members, sorted by signer.
+func (e *entry) of(members []cert.Member) []memberSig {
+	sorted := slices.Clone(members)
+	slices.SortFunc(sorted, func(a, b cert.Member) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
+	var out []memberSig
+	for i, m := range sorted {
+		if s, ok := e.sigs[m.Signer]; ok {
+			out = append(out, memberSig{s, i})
+		}
+	}
+	return out
+}
+
+func mask(sigs []memberSig) (m uint64) {
+	for _, s := range sigs {
+		m |= 1 << (s.bit % 64)
+	}
+	return m
+}
+
+// incomplete reports that e still wants signatures for a target: below the threshold, or refused or waiting at the
+// bar Bonds does not show (every signature counts then).
+func (p *Pipeline) incomplete(ctx context.Context, cs *copies, k id, e *entry) (bool, error) {
+	for _, t := range e.Targets {
+		rec, _, err := p.d.Store.RelayState(k.t, k.key, t)
+		if err != nil {
+			return false, fmt.Errorf("pipeline: %w", err)
+		}
+		if rec.State == store.RelayDone || rec.State == store.RelayFinal {
+			continue
+		}
+		set, ok := cs.of(ctx, e, t)
+		if !ok {
+			continue
+		}
+		have := len(e.of(set.Members))
+		if have < cert.Need(e.Fact, cert.ThresholdsOf(len(set.Members))) ||
+			(rec.Refusals > 0 || raisedBar(e.Fact, t)) && have < len(set.Members) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type peer struct {
+	signer common.Address
+	url    string
+	want   []id
+}
+
+type peerSig struct {
+	k   id
+	sig [65]byte
+}
+
+type fetched struct {
+	sigs             []peerSig
+	answered, failed bool
+}
+
+// Collect fetches the signatures the queued certificates lack from the members' files, all peers at once and each
+// within its own time budget, and reads the new post calls. A signature is kept only if it is over this relayer's
+// fact and by a member of a target's copy; what a peer serves is otherwise ignored.
+func (p *Pipeline) Collect(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cs := p.newCopies()
+	members := map[id]map[common.Address]bool{}
+	var want []id
+	for _, k := range p.ids {
+		e := p.q[k]
+		m := map[common.Address]bool{}
+		for _, t := range e.Targets {
+			if set, ok := cs.of(ctx, e, t); ok {
+				for _, x := range set.Members {
+					m[x.Signer] = true
+				}
+			}
+		}
+		members[k] = m
+		more, err := p.incomplete(ctx, cs, k, e)
+		if err != nil {
+			return err
+		}
+		if more {
+			want = append(want, k)
+		}
+	}
+
+	var peers []*peer
+	urls := p.d.MemberURLs()
+	p.round++
+	for signer, url := range urls {
+		if signer == p.self {
+			continue
+		}
+		x := &peer{signer: signer, url: url}
+		for i := range want {
+			// each cycle starts elsewhere, so that a slow peer's budget reaches every certificate in turn
+			k := want[(i+p.round)%len(want)]
+			if _, have := p.q[k].sigs[signer]; members[k][signer] && !have {
+				x.want = append(x.want, k)
+			}
+		}
+		if len(x.want) > 0 {
+			peers = append(peers, x)
+		}
+	}
+	results := make([]fetched, len(peers))
+	var wg sync.WaitGroup
+	p.checkOwn(ctx, urls[p.self], &wg)
+	for i, x := range peers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = p.fetch(ctx, x)
+		}()
+	}
+	wg.Wait()
+	now := p.nowMs()
+	for i, r := range results {
+		for _, s := range r.sigs {
+			e := p.q[s.k]
+			a, err := recovered(e.digest, s.sig)
+			if err != nil || !members[s.k][a] {
+				continue
+			}
+			e.add(s.sig)
+		}
+		signer := peers[i].signer
+		switch {
+		case r.answered:
+			delete(p.down, signer)
+		case r.failed:
+			if _, ok := p.down[signer]; !ok {
+				p.down[signer] = now
+			}
+		}
+	}
+	return p.readPosts(ctx, cs, members)
+}
+
+// checkOwn reads, once per PostAfter, a file this relayer published through its own public URL, as a peer would.
+func (p *Pipeline) checkOwn(ctx context.Context, url string, wg *sync.WaitGroup) {
+	now := p.nowMs()
+	k := p.published
+	if url == "" || k.key == "" || p.ownCheck != 0 && now-p.ownCheck < p.d.Cfg.PostAfter.Milliseconds() {
+		return
+	}
+	p.ownCheck = now
+	own := p.d.Own
+	if own == nil {
+		own = p.d.Peers
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		budget, cancel := context.WithTimeout(ctx, p.peerBudget)
+		defer cancel()
+		_, err := own.Cert(budget, url, k.t, k.key)
+		switch {
+		case err == nil:
+			p.ownSince = 0
+		case ctx.Err() == nil && p.ownSince == 0:
+			p.log.Warn("pipeline: own published file not readable", "error", err)
+			p.ownSince = now
+		}
+	}()
+}
+
+// fetch reads the files of one peer until its budget ends or it fails to answer.
+func (p *Pipeline) fetch(ctx context.Context, x *peer) (out fetched) {
+	budget, cancel := context.WithTimeout(ctx, p.peerBudget)
+	defer cancel()
+	for _, k := range x.want {
+		f, err := p.d.Peers.Cert(budget, x.url, k.t, k.key)
+		switch {
+		case err == nil:
+			out.answered = true
+			sig, err := hexutil.Decode(f.Signature)
+			if err == nil && len(sig) == 65 {
+				out.sigs = append(out.sigs, peerSig{k, [65]byte(sig)})
+			}
+		case errors.Is(err, publish.ErrPeerNotFound), errors.Is(err, publish.ErrBadAnswer),
+			errors.Is(err, publish.ErrTooLarge):
+			out.answered = true // reachable: the file is missing or bad
+		case ctx.Err() != nil: // the caller gave up: the peer is not to blame
+			return out
+		default:
+			out.failed = true
+			return out
+		}
+		if budget.Err() != nil {
+			return out
+		}
+	}
+	return out
+}
+
+// readPosts takes the new posts of members: a queued certificate keeps a signature of a member of its targets'
+// copies over its fact; for another the signature waits in the cache. A post of anyone else, or of a form no
+// contract takes, is dropped before it is kept.
+func (p *Pipeline) readPosts(ctx context.Context, cs *copies, members map[id]map[common.Address]bool) error {
+	if p.d.Posts == nil {
+		return nil
+	}
+	stored, err := p.d.Store.Cursor(store.CurRegistryPostScan)
+	if err != nil {
+		return fmt.Errorf("pipeline: %w", err)
+	}
+	if !p.scanned {
+		p.scanned, p.postFrom = true, max(0, int64(stored)-postsAtStart<<postRankBits)
+	}
+	posts, next, err := p.d.Posts.Since(ctx, p.postFrom)
+	if err != nil {
+		return fmt.Errorf("pipeline: %w", err)
+	}
+	var anyMember map[[32]byte]bool // of every configured copy, read when needed
+	senders := map[id]map[[32]byte]bool{}
+	for _, s := range posts {
+		k := id{s.Type, s.Key}
+		if e, ok := p.q[k]; ok {
+			from, seen := senders[k]
+			if !seen {
+				from = cs.wallets(ctx, e, e.Targets)
+				senders[k] = from
+			}
+			if !from[s.From] {
+				continue
+			}
+			if a, err := recovered(e.digest, s.Sig); err == nil && members[k][a] {
+				e.add(s.Sig)
+			}
+			continue
+		}
+		if anyMember == nil {
+			var all []cert.Target
+			for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+				all = append(all, t)
+			}
+			anyMember = cs.wallets(ctx, &entry{}, all)
+			if !cs.failed {
+				p.posted.keep(anyMember)
+			}
+		}
+		// without the fact there is no digest to check against: only the signature's form
+		if _, err := recovered([32]byte{1}, s.Sig); err == nil && anyMember[s.From] {
+			p.posted.put(s.From, k, s.Sig)
+		}
+	}
+	if cs.failed {
+		return nil // the same posts are read again
+	}
+	// the same value is kept until the scan is done with it: PostScan reads a long history over several calls
+	if next != p.postFrom {
+		p.postFrom = max(0, next-postsBack<<postRankBits)
+		if uint64(next) > stored {
+			if err := p.d.Store.SetCursor(store.CurRegistryPostScan, uint64(next)); err != nil {
+				return fmt.Errorf("pipeline: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// PostStep posts this relayer's signature of each incomplete certificate on Registry, once, while a member's files
+// have been unreachable for PostAfter. While its own files cannot be read through its public URL for PostAfter, or it
+// has none, every queued certificate is posted, complete or not: the others need the signature. So too, PostAfter after
+// signing, with the fault no-https, which publishes nothing.
+func (p *Pipeline) PostStep(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ten := p.d.Ten()
+	if ten.Registry == nil {
+		return nil
+	}
+	now, after := p.nowMs(), p.d.Cfg.PostAfter.Milliseconds()
+	cs := p.newCopies()
+	own := p.d.MemberURLs()[p.self]
+	posted := 0
+	var errs []error
+	for _, k := range p.ids {
+		if posted >= maxPostsPerStep {
+			break
+		}
+		e := p.q[k]
+		// unread: nobody can fetch this relayer's signature, so every queued certificate is posted
+		unread := p.d.Faults.Has(faults.NoHTTPS) && now-e.signedAtMs >= after ||
+			!p.d.Faults.Has(faults.NoHTTPS) && (own == "" || p.ownSince != 0 && now-p.ownSince >= after)
+		due := unread
+		for signer, since := range p.down {
+			due = due || now-since >= after && p.member(ctx, cs, e, signer)
+		}
+		if !due {
+			continue
+		}
+		more, err := p.incomplete(ctx, cs, k, e)
+		if err != nil {
+			return err
+		}
+		if !more && !unread {
+			continue
+		}
+		name := "post/" + k.t.Name() + "/" + k.key
+		fresh, err := p.d.Store.Intent(name, e.hash, now)
+		if err != nil {
+			return fmt.Errorf("pipeline: %w", err)
+		}
+		if !fresh {
+			state, _, err := p.d.Store.IntentState(name)
+			if err != nil {
+				return fmt.Errorf("pipeline: %w", err)
+			}
+			if state != store.IntentPending {
+				continue
+			}
+		}
+		posted++
+		err = ten.Registry.Post(ctx, k.t, k.key, e.sigs[p.self])
+		if err != nil {
+			errs = append(errs, fmt.Errorf("pipeline: post %s %s: %w", k.t.Name(), k.key, err))
+			if !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err) {
+				continue // nothing was sent: again next time
+			}
+		}
+		if err := p.d.Store.SetIntentState(name, store.IntentSent); err != nil {
+			return fmt.Errorf("pipeline: %w", err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// member reports that signer is in the copy of a target of e.
+func (p *Pipeline) member(ctx context.Context, cs *copies, e *entry, signer common.Address) bool {
+	for _, t := range e.Targets {
+		if set, ok := cs.of(ctx, e, t); ok &&
+			slices.ContainsFunc(set.Members, func(m cert.Member) bool { return m.Signer == signer }) {
+			return true
+		}
+	}
+	return false
+}

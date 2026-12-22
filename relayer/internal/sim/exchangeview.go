@@ -70,6 +70,11 @@ func (v *exchangeView) Debit(_ context.Context, id uint64) (out contracts.DebitR
 	return out, ok, nil
 }
 
+func (v *exchangeView) ClaimSlots(context.Context) (used, bound uint64, err error) {
+	v.read(func(m *exchangeModel) { used, bound = uint64(len(m.claims)), maxClaims })
+	return used, bound, nil
+}
+
 func (v *exchangeView) NextDebitID(context.Context) (out uint64, err error) {
 	v.read(func(m *exchangeModel) { out = m.nextDeb })
 	return out, nil

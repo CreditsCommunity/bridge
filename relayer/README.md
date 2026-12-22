@@ -1009,9 +1009,16 @@ The vault's claims are read from `vault_deploy_block` on, 40 windows of `log_win
 20 pages a call: the first `BondClear` after a new start waits until both are read through.
 
 A claim that came through another contract has no signatures in the transaction's input. `Env.ClaimCalls` gives the
-`claim` calls of a transaction, from a trace (`debug_traceTransaction`) or from the raw input. Without a trace such a
-claim, when it is not Custody's payment or cannot be compared with it, raises `false-claim-unattributed` and no member of
-the vault's set at that block gets a `BondClear`. This includes an honest migration claimed through a wrapper.
+calls inside a transaction (`ClaimCall`: target, input, reverted), from a trace (`debug_traceTransaction`) or the
+transaction's own input. Only a trace attributes such a claim: the calls to the vault that were not reverted (a call
+under a reverted one counts as reverted) and fit the event must agree. A wrapper's input is a hint for the prover alone.
+A source that does not answer leaves the claim pending; it is asked again. Until a claim that is not Custody's payment,
+or cannot be compared with it, is attributed, no member of the vault's set at that block gets a `BondClear`, and
+`false-claim-unattributed` stands. This includes an honest migration claimed through a wrapper while no trace is wired.
+
+A pause counts for `BondClear` from the first pause of its episode to its unpause, on Token and on the vault (a full
+level that runs out leaves the single level), for the relayer that opened it. A relay in Token's history whose outcome
+is not known is waited for, and a set's members are those Registry records for its nonce.
 
 Alarms (`slash-withheld` is the watchdog's): `false-claim-differs`, `false-claim-unattributed`, `claim-ledger-full`,
 `bondclear-vault-differs`, `unbound-inert` (only the owner can act, with `lockBond`), `unbound-not-bound`.

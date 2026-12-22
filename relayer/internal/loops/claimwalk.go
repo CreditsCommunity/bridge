@@ -18,6 +18,7 @@ import (
 // The claims the vault accepted, paid or queued, and what is still open of them. A claim Custody records is dropped;
 // the others stay until their signers are proven. One whose signers cannot be read (it came through another contract)
 // and that is not Custody's payment marks every key of the vault's set at its block: none of them can get a BondClear.
+// Only a trace attributes such a claim; what a wrapper's input holds is a hint, for the prover alone.
 
 // AlarmFalseClaimUnattributed stands while the vault took a claim Custody does not record and its signers are unknown.
 const AlarmFalseClaimUnattributed = "false-claim-unattributed"
@@ -33,8 +34,8 @@ const (
 	maxOpenClaims, maxQueuedIDs, maxMarked = 1024, 4096, 2048
 	// judged claims of one step, in turn
 	judgedClaims = 64
-	// selectorTries bounds the places of a wrapper's input tried as a claim call.
-	selectorTries = 32
+	// selectorTries bounds the places of a wrapper's input tried as a claim call, and maxHints the hints of one claim.
+	selectorTries, maxHints = 32, 64
 )
 
 // ClaimCall is one call inside a transaction: of a trace, or the transaction itself.
@@ -50,28 +51,41 @@ type claimSig struct {
 	Sig    hexutil.Bytes  `json:"sig"`
 }
 
+// hint is a signed claim found in a transaction: it may not be what the vault got, so it only feeds the prover, which
+// checks it against Custody.
+type hint struct {
+	Claim  storedClaim    `json:"claim"`
+	Signer common.Address `json:"signer"`
+	Sig    hexutil.Bytes  `json:"sig"`
+}
+
 // openClaim is a claim the vault accepted that Custody is not yet known to record.
 type openClaim struct {
 	Tx    common.Hash `json:"tx"`
 	Block uint64      `json:"block"`
-	// Claim is what was paid or queued; Known is false when the events do not give it (a migration through another
-	// contract), and then only Claim's id, kind and amount hold.
-	Claim storedClaim `json:"claim"`
-	Known bool        `json:"known"`
-	// Unattributed: who signed is not established. Sigs are then only signatures found in the transaction's input.
+	// Claim is what was paid or queued, as the vault's events or a traced call give it; Known is false when neither
+	// does (a migration through another contract), and then only Claim's id, kind and amount hold.
+	Claim  storedClaim    `json:"claim"`
+	Known  bool           `json:"known"`
+	Paid   common.Address `json:"paid"`
+	Queued bool           `json:"queued,omitempty"`
+	// Unattributed: who signed is not established.
 	Unattributed bool       `json:"unattributed,omitempty"`
 	Sigs         []claimSig `json:"sigs,omitempty"`
+	Hints        []hint     `json:"hints,omitempty"`
 	// Set is the vault's signers at the block and before it, of an unattributed claim; empty until read.
 	Set []common.Address `json:"set,omitempty"`
+	// Marked: it is unattributed and not Custody's payment. A later trace can still attribute it.
+	Marked bool `json:"marked,omitempty"`
 }
 
 type claimWalk struct {
 	Next    uint64      `json:"next"`
 	Queued  []uint64    `json:"queued,omitempty"`
 	Entries []openClaim `json:"entries,omitempty"`
-	// Marked are the keys of the sets of unattributed claims that are not Custody's payments.
-	Marked []common.Address `json:"marked,omitempty"`
-	Turn   int              `json:"turn,omitempty"`
+	// Keys are the sets of marked claims the ledger had no more room for; they stay.
+	Keys []common.Address `json:"keys,omitempty"`
+	Turn int              `json:"turn,omitempty"`
 	// complete: the walk reached the finalized block in this call.
 	complete bool
 }
@@ -98,7 +112,7 @@ func (e *Env) walkClaims(ctx context.Context) (*claimWalk, error) {
 			return w, e.evmError(err)
 		}
 		for _, ev := range events {
-			e.addClaim(ctx, w, ev)
+			e.addClaim(w, ev)
 		}
 		w.Next = to + 1
 		if err := e.save(claimWalkReport, w); err != nil {
@@ -109,18 +123,42 @@ func (e *Env) walkClaims(ctx context.Context) (*claimWalk, error) {
 	if err := e.judgeClaims(ctx, w); err != nil {
 		return w, errors.Join(err, e.save(claimWalkReport, w))
 	}
+	w.spill()
 	// judged, and still too many open
 	if len(w.Entries) >= maxOpenClaims {
 		e.alarm(AlarmClaimLedgerFull, "critical", true, "open", len(w.Entries))
 	}
-	if len(w.Marked) > 0 {
-		e.alarm(AlarmFalseClaimUnattributed, "critical", true, "keys", len(w.Marked))
+	marked := 0
+	for _, x := range w.Entries {
+		if x.Marked {
+			marked++
+		}
+	}
+	if marked > 0 || len(w.Keys) > 0 {
+		e.alarm(AlarmFalseClaimUnattributed, "critical", true, "claims", marked, "keys", len(w.Keys))
 	}
 	return w, e.save(claimWalkReport, w)
 }
 
+// spill moves the oldest marked claims' keys out of a full ledger.
+func (w *claimWalk) spill() {
+	for i := 0; i < len(w.Entries) && len(w.Entries) >= maxOpenClaims; {
+		x := w.Entries[i]
+		if !x.Marked || len(w.Keys)+len(x.Set) > maxMarked {
+			i++
+			continue
+		}
+		for _, k := range x.Set {
+			if !slices.Contains(w.Keys, k) {
+				w.Keys = append(w.Keys, k)
+			}
+		}
+		w.Entries = slices.Delete(w.Entries, i, i+1)
+	}
+}
+
 // addClaim adds the claim of an event to the ledger.
-func (e *Env) addClaim(ctx context.Context, w *claimWalk, ev evm.ClaimEvent) {
+func (e *Env) addClaim(w *claimWalk, ev evm.ClaimEvent) {
 	// a payment from the queue has no signatures of its own: the queued event had them
 	if !ev.Queued && ev.Claim != nil && len(ev.Sigs) == 0 && !ev.Undecoded && slices.Contains(w.Queued, ev.ID) {
 		return
@@ -131,21 +169,28 @@ func (e *Env) addClaim(ctx context.Context, w *claimWalk, ev evm.ClaimEvent) {
 		}
 		w.Queued = append(w.Queued, ev.ID)
 	}
-	x := openClaim{Tx: ev.TxHash, Block: ev.Block, Known: ev.Claim != nil,
+	x := openClaim{Tx: ev.TxHash, Block: ev.Block, Known: ev.Claim != nil, Paid: ev.Paid, Queued: ev.Queued,
 		Claim: storedClaim{ID: ev.ID, Kind: ev.Kind, Amount: "0"}}
 	if ev.Amount != nil {
 		x.Claim.Amount = ev.Amount.String()
 	}
 	if ev.Claim != nil {
 		x.Claim = stored(*ev.Claim)
-	}
-	if ev.Claim != nil && len(ev.Sigs) > 0 {
 		x.Sigs = e.recoverAll(*ev.Claim, ev.Sigs)
-	} else {
-		x.Unattributed = true
-		e.unwrap(ctx, &x, ev)
 	}
+	x.Unattributed = len(x.Sigs) == 0
 	w.Entries = append(w.Entries, x)
+}
+
+// event is what the vault's event said of an unattributed claim.
+func (x *openClaim) event() evm.ClaimEvent {
+	ev := evm.ClaimEvent{ID: x.Claim.ID, Kind: x.Claim.Kind, Paid: x.Paid, Queued: x.Queued,
+		Amount: x.Claim.claim().Amount}
+	if x.Known {
+		c := x.Claim.claim()
+		ev.Claim = &c
+	}
+	return ev
 }
 
 func (e *Env) recoverAll(c eip712.Claim, sigs [][65]byte) (out []claimSig) {
@@ -161,30 +206,66 @@ func (e *Env) recoverAll(c eip712.Claim, sigs [][65]byte) (out []claimSig) {
 	return out
 }
 
-// unwrap looks for the call the vault got inside a transaction to another contract. A traced call gives the signers. A
-// match in the raw input only gives signatures to prove: the wrapper may have passed other ones.
-func (e *Env) unwrap(ctx context.Context, x *openClaim, ev evm.ClaimEvent) {
+// unwrap looks for the call the vault got inside a transaction to another contract. ok is false while no source
+// answers. A trace attributes the claim when the calls to the vault that fit the event and were not reverted agree;
+// anything else found only feeds the prover.
+func (e *Env) unwrap(ctx context.Context, x *openClaim) (ok bool) {
 	if e.ClaimCalls == nil {
-		return
+		return true
 	}
-	calls, traced, err := e.ClaimCalls(ctx, ev.TxHash)
+	calls, traced, err := e.ClaimCalls(ctx, x.Tx)
 	if err != nil {
-		e.log().Warn("claim calls of a transaction", "tx", ev.TxHash, "error", err)
-		return
+		e.log().Warn("claim calls of a transaction", "tx", x.Tx, "error", err)
+		return false
 	}
+	ev := x.event()
+	var found eip712.Claim
+	var sigs []claimSig
+	agree, differ := false, false
 	for _, call := range calls {
-		data := call.Input
-		if len(data) < 4 {
+		c, raw, fit := findClaim(call.Input, ev)
+		if !fit {
 			continue
 		}
-		c, sigs, ok := findClaim(data, ev)
-		if !ok {
+		signed := e.recoverAll(c, raw)
+		for _, s := range signed {
+			x.hint(c, s)
+		}
+		if !traced || call.Reverted || call.To != vaultAddress(e) || !bytes.HasPrefix(call.Input, claimSelector()) {
 			continue
 		}
-		x.Claim, x.Known, x.Sigs = stored(c), true, e.recoverAll(c, sigs)
-		x.Unattributed = !traced || len(x.Sigs) == 0
-		return
+		switch {
+		case len(signed) == 0:
+		case !agree:
+			agree, found, sigs = true, c, signed
+		case eip712.HashStruct(c) != eip712.HashStruct(found) || !sameSigners(sigs, signed):
+			differ = true
+		}
 	}
+	if agree && !differ {
+		x.Claim, x.Known, x.Sigs = stored(found), true, sigs
+		x.Unattributed, x.Marked, x.Set, x.Hints = false, false, nil, nil
+	}
+	return true
+}
+
+func (x *openClaim) hint(c eip712.Claim, s claimSig) {
+	h := hint{stored(c), s.Signer, s.Sig}
+	if len(x.Hints) < maxHints && !slices.ContainsFunc(x.Hints, func(o hint) bool {
+		return o.Claim == h.Claim && o.Signer == h.Signer
+	}) {
+		x.Hints = append(x.Hints, h)
+	}
+}
+
+func sameSigners(a, b []claimSig) bool {
+	in := func(list []claimSig) func(claimSig) bool {
+		return func(s claimSig) bool {
+			return slices.ContainsFunc(list, func(o claimSig) bool { return o.Signer == s.Signer })
+		}
+	}
+	return !slices.ContainsFunc(a, func(s claimSig) bool { return !in(b)(s) }) &&
+		!slices.ContainsFunc(b, func(s claimSig) bool { return !in(a)(s) })
 }
 
 // findClaim is a claim call in data that fits the event.
@@ -223,7 +304,7 @@ func (e *Env) judgeClaims(ctx context.Context, w *claimWalk) error {
 	start, judged := e.Clock.Now(), 0
 	for i := range min(n, judgedClaims) {
 		at := (w.Turn + i) % n
-		done, err := e.judgeOpen(ctx, w, &w.Entries[at])
+		done, err := e.judgeOpen(ctx, &w.Entries[at])
 		if err != nil {
 			errs = append(errs, err) // one claim does not stop the others
 		}
@@ -250,48 +331,31 @@ func (e *Env) judgeClaims(ctx context.Context, w *claimWalk) error {
 }
 
 // judgeOpen judges one open claim; done: nothing is left to do with it.
-func (e *Env) judgeOpen(ctx context.Context, w *claimWalk, x *openClaim) (done bool, err error) {
+func (e *Env) judgeOpen(ctx context.Context, x *openClaim) (done bool, err error) {
 	if x.Unattributed && len(x.Set) == 0 {
 		if x.Set, err = e.vaultSetAt(ctx, x.Block); err != nil {
 			return false, fmt.Errorf("loops: vault's set at block %d: %w", x.Block, err)
 		}
 	}
-	view := claimFalse
-	if x.Known {
-		j, err := e.judgeClaim(ctx, x.Claim.claim())
-		if err != nil {
-			return false, err
-		}
-		view = j.view
-	} else {
-		// what was claimed is not known: it is Custody's payment only if nothing shows otherwise, which cannot be
-		next, err := e.Ten.Custody.NextWithdrawalID(ctx)
-		if err != nil {
-			return false, fmt.Errorf("loops: %w", err)
-		}
-		if x.Claim.ID >= next && x.Claim.ID-next < falseClaimAhead {
-			view = claimUnknown
-		}
+	view, err := e.viewOpen(ctx, x)
+	if err != nil || view == claimMatches {
+		return err == nil, err
 	}
-	switch {
-	case view == claimMatches:
-		return true, nil
-	case view == claimUnknown:
-		return false, nil
-	case x.Unattributed:
-		if len(x.Set) == 0 {
+	if x.Unattributed {
+		// with no answer nothing is marked: the claim waits for one
+		if !e.unwrap(ctx, x) {
 			return false, nil
 		}
-		for _, k := range x.Set {
-			if !slices.Contains(w.Marked, k) && len(w.Marked) < maxMarked {
-				w.Marked = append(w.Marked, k)
-			}
+		if x.Unattributed {
+			x.Marked = x.Marked || view == claimFalse && len(x.Set) > 0
+			return false, nil
 		}
-		e.alarm(AlarmFalseClaimUnattributed, "critical", true, "withdrawalId", x.Claim.ID, "tx", x.Tx)
-		// signatures found in the input are still to be proven
-		if len(x.Sigs) == 0 || !x.Known {
-			return true, nil
+		if view, err = e.viewOpen(ctx, x); err != nil || view == claimMatches {
+			return err == nil, err
 		}
+	}
+	if view != claimFalse {
+		return false, nil
 	}
 	for _, s := range x.Sigs {
 		if _, proven, err := e.Ten.Custody.FalseClaimOf(ctx, s.Signer); err != nil || !proven {
@@ -299,6 +363,23 @@ func (e *Env) judgeOpen(ctx context.Context, w *claimWalk, x *openClaim) (done b
 		}
 	}
 	return true, nil
+}
+
+// viewOpen is what Custody says of an open claim.
+func (e *Env) viewOpen(ctx context.Context, x *openClaim) (claimView, error) {
+	if x.Known {
+		j, err := e.judgeClaim(ctx, x.Claim.claim())
+		return j.view, err
+	}
+	// what was claimed is not known, so it cannot be shown to be Custody's payment
+	next, err := e.Ten.Custody.NextWithdrawalID(ctx)
+	if err != nil {
+		return claimUnknown, fmt.Errorf("loops: %w", err)
+	}
+	if x.Claim.ID >= next && x.Claim.ID-next < falseClaimAhead {
+		return claimUnknown, nil
+	}
+	return claimFalse, nil
 }
 
 // vaultSetAt is the signers the vault had in block or just before it.

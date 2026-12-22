@@ -2,7 +2,9 @@ package loops
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strings"
@@ -16,7 +18,9 @@ import (
 )
 
 // The pause histories Decision 28 counts: Token's, replayed from its calls, and the vault's, from its events. Both are
-// read from the start and kept, so that every relayer gets the same spans.
+// read from the start and kept, so that every relayer gets the same spans. A pause runs from the first pause of the
+// episode to its unpause, on both chains: a full level that runs out leaves the single level (spec 8.9, D16). It counts
+// for the relayer that opened it (spec 5.4: the pauses it started), not for those that paused after it.
 
 const (
 	tokenPausesReport, vaultPausesReport = "token-pauses", "vault-pauses"
@@ -42,8 +46,6 @@ type tokenPauses struct {
 	Since     int64       `json:"since,omitempty"`
 	Approvers [][32]byte  `json:"approvers,omitempty"`
 	Closed    []pauseSpan `json:"closed,omitempty"`
-	// Unsure are the wallets with a pause of unknown outcome.
-	Unsure [][32]byte `json:"unsure,omitempty"`
 	// pending are the pause calls not deep yet: a hint that a pause may be open.
 	pending [][32]byte
 }
@@ -98,6 +100,7 @@ func (e *Env) tokenPauses(ctx context.Context) (*tokenPauses, bool, error) {
 	}
 	s := &e.pauses
 	s.History, s.Contract, s.Want, s.MaxPages = e.Chain, key32(e.Cfg.Contracts.Token), pauseCall, tokenPausePages
+	s.GiveUp = math.MaxInt64 // a call of unknown outcome is waited for, never taken either way
 	scan, err := s.Scan(ctx, st.Pos, deep)
 	if err != nil {
 		return nil, false, fmt.Errorf("loops: Token's history: %w", err)
@@ -105,8 +108,16 @@ func (e *Env) tokenPauses(ctx context.Context) (*tokenPauses, bool, error) {
 	if !scan.Complete {
 		return st, false, nil
 	}
+	// the calls are replayed in order: none past one still open
+	if outOfOrder(scan) {
+		return st, false, nil
+	}
 	for _, c := range scan.Calls {
-		if err := e.replayPause(ctx, st, c); err != nil {
+		switch err := e.replayPause(ctx, st, c.ContractTx); {
+		case errors.Is(err, errWait):
+			e.log().Warn("the members of a set in Token's history are not at hand")
+			return st, false, nil
+		case err != nil:
 			return nil, false, err
 		}
 	}
@@ -119,24 +130,61 @@ func (e *Env) tokenPauses(ctx context.Context) (*tokenPauses, bool, error) {
 	return st, true, e.save(tokenPausesReport, st)
 }
 
+// outOfOrder reports a relay not settled yet, or an open call older than one handed over.
+func outOfOrder(scan credits.Scan) bool {
+	for _, p := range scan.Pending {
+		if p.Method == "relay" {
+			return true
+		}
+		if slices.ContainsFunc(scan.Calls, func(c credits.Settled) bool {
+			return c.ID.Seq > p.ID.Seq || c.ID.Seq == p.ID.Seq && c.ID.Index > p.ID.Index
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// setWalletsAt is the node wallets of set nonce as Registry records it: its own list, or the payload of a relay once it
+// gives the hash Registry keeps. errWait when neither is at hand.
+func (e *Env) setWalletsAt(ctx context.Context, nonce int64, fields, payload string) ([][32]byte, error) {
+	rec, ok, err := e.Ten.Registry.SignerSetRecord(ctx, nonce)
+	if err != nil {
+		return nil, fmt.Errorf("loops: %w", err)
+	}
+	if ok && rec.Kept {
+		out := make([][32]byte, 0, len(rec.Members))
+		for _, m := range rec.Members {
+			out = append(out, m.NodeWallet)
+		}
+		return out, nil
+	}
+	if f, err := cert.Parse(cert.SignerSet, fields, payload); ok && err == nil && f.StructHash(e.bridge()) == rec.Hash {
+		if wallets := setWallets(payload); wallets != nil {
+			return wallets, nil
+		}
+	}
+	return nil, errWait
+}
+
 // replayPause is Token's pause as one successful call changes it.
-func (e *Env) replayPause(ctx context.Context, st *tokenPauses, c credits.Settled) error {
+func (e *Env) replayPause(ctx context.Context, st *tokenPauses, c credits.ContractTx) error {
 	switch c.Method {
 	case "relay":
-		fields, ok1 := text(c.ContractTx, 1)
-		payload, ok2 := text(c.ContractTx, 2)
-		wallets := setWallets(payload)
-		if !ok1 || !ok2 || wallets == nil {
+		kind, _ := text(c, 0)
+		fields, ok1 := text(c, 1)
+		payload, ok2 := text(c, 2)
+		if !ok1 || !ok2 {
 			return nil
 		}
 		nonce := uint64(0)
-		if t, _ := text(c.ContractTx, 0); t == cert.SignerSet.Name() {
+		if kind == cert.SignerSet.Name() {
 			f, err := cert.Parse(cert.SignerSet, fields, payload)
 			if err != nil {
 				return nil
 			}
 			n, ok := new(big.Int).SetString(f.Fields[0], 10)
-			if !ok || !n.IsUint64() {
+			if !ok || !n.IsInt64() {
 				return nil
 			}
 			// an older set relayed again changes nothing
@@ -146,33 +194,26 @@ func (e *Env) replayPause(ctx context.Context, st *tokenPauses, c credits.Settle
 		} else if st.Members != nil {
 			return nil
 		}
-		st.Set, st.Members = nonce, wallets
-	case "pause":
-		if !c.Known {
-			if !slices.Contains(st.Unsure, c.Source) {
-				st.Unsure = append(st.Unsure, c.Source)
-			}
-			return nil
+		members, err := e.setWalletsAt(ctx, int64(nonce), fields, payload)
+		if err != nil {
+			return err
 		}
+		st.Set, st.Members = nonce, members
+	case "pause":
 		if !st.Open {
 			st.Open, st.Opener, st.Since, st.Approvers = true, c.Source, c.TimeMs, nil
 		}
 	case "approveUnpause":
-		if !c.Known || !st.Open {
+		if !st.Open {
 			return nil
 		}
 		if st.Members == nil {
 			// no set was relayed yet: the members are those of the genesis
-			set, ok, err := e.Ten.Registry.SignerSetRecord(ctx, 0)
+			members, err := e.setWalletsAt(ctx, 0, "", "")
 			if err != nil {
-				return fmt.Errorf("loops: %w", err)
+				return err
 			}
-			if !ok || !set.Kept {
-				return fmt.Errorf("loops: Token's history: the members of set 0 are not at hand")
-			}
-			for _, m := range set.Members {
-				st.Members = append(st.Members, m.NodeWallet)
-			}
+			st.Members = members
 		}
 		if !slices.Contains(st.Approvers, c.Source) {
 			st.Approvers = append(st.Approvers, c.Source)
@@ -194,29 +235,17 @@ func (e *Env) replayPause(ctx context.Context, st *tokenPauses, c credits.Settle
 }
 
 type vaultPauses struct {
-	Next      uint64         `json:"next"`
-	Open      bool           `json:"open,omitempty"`
-	Opener    common.Address `json:"opener"`
-	Since     int64          `json:"since,omitempty"`
-	FullUntil int64          `json:"fullUntil,omitempty"`
-	Closed    []pauseSpan    `json:"closed,omitempty"`
+	Next   uint64         `json:"next"`
+	Open   bool           `json:"open,omitempty"`
+	Opener common.Address `json:"opener"`
+	Since  int64          `json:"since,omitempty"`
+	Closed []pauseSpan    `json:"closed,omitempty"`
 }
 
 var (
 	topicPaused   = crypto.Keccak256Hash([]byte("PauseApplied(address,bool,uint64)"))
 	topicUnpaused = crypto.Keccak256Hash([]byte("Unpaused(uint64,bool)"))
 )
-
-// close ends the open pause at end, the end of its full level if that came first.
-func (st *vaultPauses) close(end int64) {
-	if st.FullUntil > 0 {
-		end = min(end, st.FullUntil)
-	}
-	if len(st.Closed) < maxPauses {
-		st.Closed = append(st.Closed, pauseSpan{Signer: st.Opener, Start: st.Since, End: end})
-	}
-	st.Open, st.FullUntil = false, 0
-}
 
 // vaultPauses reads on in the vault's events up to the finalized block, a bounded number of windows a call.
 func (e *Env) vaultPauses(ctx context.Context) (*vaultPauses, bool, error) {
@@ -243,25 +272,18 @@ func (e *Env) vaultPauses(ctx context.Context) (*vaultPauses, bool, error) {
 				return nil, false, e.evmError(err)
 			}
 			at := int64(h.Time) * 1000
-			// a full level that ran out ends the pause before the next one
-			if st.Open && st.FullUntil > 0 && st.FullUntil <= at {
-				st.close(at)
-			}
 			switch {
 			case l.Topics[0] == topicUnpaused:
-				if st.Open {
-					st.close(at)
+				if st.Open && len(st.Closed) < maxPauses {
+					st.Closed = append(st.Closed, pauseSpan{Signer: st.Opener, Start: st.Since, End: at})
 				}
-			case len(l.Topics) == 2 && len(l.Data) == 64:
+				st.Open = false
+			case len(l.Topics) == 2:
 				if !st.Open {
 					st.Open, st.Opener, st.Since = true, common.BytesToAddress(l.Topics[1].Bytes()), at
 				}
-				until := new(big.Int).SetBytes(l.Data[32:])
-				if l.Data[31] == 1 && until.IsInt64() && until.Int64() < 1<<52 {
-					st.FullUntil = until.Int64() * 1000
-				}
 			default:
-				return nil, false, fmt.Errorf("loops: vault pause event of %d topics and %d bytes", len(l.Topics), len(l.Data))
+				return nil, false, fmt.Errorf("loops: vault pause event of %d topics", len(l.Topics))
 			}
 		}
 		st.Next = to + 1

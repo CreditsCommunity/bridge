@@ -124,17 +124,11 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	switch {
 	case len(token.Closed) >= maxPauses || len(vault.Closed) >= maxPauses:
 		return waiting("too many pauses to count")
-	case slices.Contains(token.Unsure, nodeWallet):
-		return waiting("a pause of unknown outcome")
 	case token.Open && token.Opener == nodeWallet || slices.Contains(token.pending, nodeWallet):
 		return waiting("pause open on Token")
 	}
 	if vault.Open && slices.Contains(keys, vault.Opener) {
-		// a full level that ran out has ended the pause
-		if vault.FullUntil == 0 || vault.FullUntil > int64(e.Finalized.Time)*1000 {
-			return waiting("pause open on the vault")
-		}
-		spans = append(spans, pauseSpan{Wallet: nodeWallet, Start: vault.Since, End: vault.FullUntil})
+		return waiting("pause open on the vault")
 	}
 	at := base
 	for _, p := range spans {
@@ -213,7 +207,7 @@ func (e *Env) walletKeys(ctx context.Context, wallet [32]byte) (keys []common.Ad
 func (e *Env) claimsOf(ctx context.Context, walk *claimWalk, keys []common.Address) (string, error) {
 	const unattributed = "the vault took an unattributed claim while a key of it was in its set"
 	mine := func(k common.Address) bool { return slices.Contains(keys, k) }
-	if slices.ContainsFunc(walk.Marked, mine) {
+	if slices.ContainsFunc(walk.Keys, mine) {
 		return unattributed, nil
 	}
 	for _, x := range walk.Entries {

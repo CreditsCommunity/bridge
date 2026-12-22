@@ -382,3 +382,31 @@ func TestFalseClaimBehindManyIsProved(t *testing.T) {
 		t.Fatal(one, two, c.Envs[0].L.Alarms)
 	}
 }
+
+// fileReads counts the reads of each claim file.
+type fileReads struct {
+	publish.PeerFetcher
+	reads map[uint64]int
+}
+
+func (c fileReads) Claim(ctx context.Context, base string, n uint64) (publish.ClaimFile, error) {
+	c.reads[n]++
+	return c.PeerFetcher.Claim(ctx, base, n)
+}
+
+// A claim no place was free for is read again at the next step.
+func TestClaimWithoutAPlaceIsReadAgain(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 3)
+	for id := range uint64(5) {
+		c.serve(t, 1, claimOf(id, 1))
+	}
+	e := c.Envs[0]
+	reads := map[uint64]int{}
+	e.L.Peers = fileReads{e.L.Peers, reads}
+	e.prove(t)
+	e.prove(t)
+	if reads[0] != 1 || reads[4] != 2 {
+		t.Fatal(reads)
+	}
+}

@@ -33,8 +33,9 @@ const (
 	proverPeers             = "prover-peers"
 	// peerFetches bounds the claim files one step asks of the peers; each peer's index is read once an hour.
 	peerFetches = 64
-	// pendingClaims bounds the claims kept of one signer while they cannot be proven yet.
-	pendingClaims = 4
+	// pendingClaims bounds the claims kept of one signer while they cannot be judged yet; heldRetries the ids of one
+	// peer, left for want of a place, that a step reads again.
+	pendingClaims, heldRetries = 4, 8
 	// peerHour is how often the peers' indexes are read again.
 	peerHour = 3_600_000
 )
@@ -327,9 +328,10 @@ func ProverStep(ctx context.Context, e *Env) error {
 	if walk != nil {
 		for _, x := range walk.Entries {
 			for _, s := range x.Sigs {
-				if x.Known {
-					candidates[s.Signer] = append(candidates[s.Signer], signedClaim{x.Claim, s.Sig})
-				}
+				candidates[s.Signer] = append(candidates[s.Signer], signedClaim{x.Claim, s.Sig})
+			}
+			for _, h := range x.Hints {
+				candidates[h.Signer] = append(candidates[h.Signer], signedClaim{h.Claim, h.Sig})
 			}
 		}
 	}
@@ -394,24 +396,24 @@ func (e *Env) proveSigner(ctx context.Context, signer common.Address, claims []s
 	return errors.Join(errs...)
 }
 
-// peerState is how far this hour's claim files of each peer are read.
+// peerState is how far one peer's claim files are read.
 type peerState struct {
-	Hour int64                  `json:"hour"`
-	Next map[common.Address]int `json:"next"`
+	Hour int64 `json:"hour"`
+	// Next is the place in the index, -1 once read through.
+	Next int `json:"next"`
+	// Held are the ids still to read: no place was free for their claim, or they could not be had.
+	Held []uint64 `json:"held,omitempty"`
 }
 
-// peerClaims reads claim files of the members into pending: only signatures of open signers, each checked here.
+// peerClaims reads claim files of the members into pending: only signatures of open signers, each judged here.
 func (e *Env) peerClaims(ctx context.Context, open map[common.Address]bool,
 	pending map[common.Address][]signedClaim) error {
 	if e.Peers == nil || e.MemberURLs == nil {
 		return nil
 	}
-	var st peerState
-	if err := e.load(proverPeers, &st); err != nil {
+	peers := map[common.Address]peerState{}
+	if err := e.load(proverPeers, &peers); err != nil {
 		return err
-	}
-	if hour := e.View.NowMs / peerHour; hour != st.Hour || st.Next == nil {
-		st = peerState{Hour: hour, Next: map[common.Address]int{}}
 	}
 	urls := e.MemberURLs()
 	members := make([]common.Address, 0, len(urls))
@@ -421,40 +423,71 @@ func (e *Env) peerClaims(ctx context.Context, open map[common.Address]bool,
 		}
 	}
 	slices.SortFunc(members, func(a, b common.Address) int { return a.Cmp(b) })
+	hour, start := e.View.NowMs/peerHour, e.Clock.Now()
 	left := peerFetches
-	for _, m := range members {
-		if left == 0 || ctx.Err() != nil {
-			break
-		}
-		from := st.Next[m]
-		if from < 0 {
-			continue // read through this hour
-		}
-		ids, err := e.Peers.ClaimIndex(ctx, urls[m])
+	over := func() bool { return left == 0 || ctx.Err() != nil || e.Clock.Now().Sub(start) > stepBudget }
+	// take reads one claim; false: its id is to be read again
+	take := func(base string, id uint64) bool {
+		left--
+		f, err := e.Peers.Claim(ctx, base, id)
 		if err != nil {
-			e.log().Warn("peer's claim index", "peer", m, "error", err)
-			continue
+			e.log().Warn("peer's claim file", "peer", base, "withdrawalId", id, "error", err)
+			return false
 		}
-		at := min(from, len(ids))
-		for ; at < len(ids) && left > 0; at++ {
-			left--
-			f, err := e.Peers.Claim(ctx, urls[m], ids[at])
-			if err != nil {
-				e.log().Warn("peer's claim file", "peer", m, "withdrawalId", ids[at], "error", err)
-				continue
-			}
-			signer, x, ok := e.parseClaimFile(f)
-			if !ok || !open[signer] || len(pending[signer]) >= pendingClaims ||
-				slices.ContainsFunc(pending[signer], func(y signedClaim) bool { return y.Claim == x.Claim }) {
-				continue
-			}
+		signer, x, ok := e.parseClaimFile(f)
+		if !ok || !open[signer] ||
+			slices.ContainsFunc(pending[signer], func(y signedClaim) bool { return y.Claim == x.Claim }) {
+			return true
+		}
+		j, err := e.judgeClaim(ctx, x.Claim.claim())
+		switch {
+		case err == nil && j.view == claimMatches:
+		case err == nil && j.view == claimFalse:
+			pending[signer] = []signedClaim{x} // one false claim is all it takes
+		case len(pending[signer]) >= pendingClaims:
+			return false
+		default:
 			pending[signer] = append(pending[signer], x)
 		}
-		st.Next[m] = at
-		if at >= len(ids) {
-			st.Next[m] = -1
+		return true
+	}
+	for _, m := range members {
+		if over() {
+			break
 		}
-		if err := e.save(proverPeers, st); err != nil {
+		st := peers[m]
+		if st.Next < 0 && st.Hour != hour {
+			st = peerState{}
+		}
+		for range min(len(st.Held), heldRetries) {
+			if over() {
+				break
+			}
+			id := st.Held[0]
+			st.Held = st.Held[1:]
+			if !take(urls[m], id) {
+				st.Held = append(st.Held, id)
+			}
+		}
+		if st.Next >= 0 && !over() {
+			ids, err := e.Peers.ClaimIndex(ctx, urls[m])
+			if err != nil {
+				e.log().Warn("peer's claim index", "peer", m, "error", err)
+				continue
+			}
+			at := min(st.Next, len(ids))
+			for ; at < len(ids) && !over(); at++ {
+				if !take(urls[m], ids[at]) && !slices.Contains(st.Held, ids[at]) && len(st.Held) < maxHistory {
+					st.Held = append(st.Held, ids[at])
+				}
+			}
+			st.Next, st.Hour = at, hour
+			if at >= len(ids) {
+				st.Next = -1
+			}
+		}
+		peers[m] = st
+		if err := e.save(proverPeers, peers); err != nil {
 			return err
 		}
 	}

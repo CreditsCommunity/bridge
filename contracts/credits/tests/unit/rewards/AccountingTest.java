@@ -200,6 +200,23 @@ final class AccountingTest {
         Check.isTrue(!b.ep(0).part.containsKey(CsUsdcRewards.Enc.encode(Keys.key(8, 1))));
     }
 
+    /**
+     * Attest can certify done above expected (a member that attests on both boundary days of an epoch): each entry's done
+     * is clamped to its expected, never refusing the certificate, and the other entries count as they are.
+     */
+    static void testDoneAboveExpectedIsClampedPerEntry() {
+        CsUsdcRewards.Accounting a = acct(14);
+        CsUsdcRewards.Members m = members(14);
+        String p = payload(14, i -> i == 0 ? new long[] {8, 7} : i == 1 ? new long[] {1, 0} : new long[] {5, 10});
+        Check.eq("applied", a.participate(participation(0, 5, p), 1, m));
+        Check.eq(java.util.Arrays.toString(new long[] {7, 7}), java.util.Arrays.toString(a.ep(0).part.get(b58(0))));
+        Check.eq(java.util.Arrays.toString(new long[] {0, 0}), java.util.Arrays.toString(a.ep(0).part.get(b58(1))));
+        Check.eq(java.util.Arrays.toString(new long[] {5, 10}), java.util.Arrays.toString(a.ep(0).part.get(b58(2))));
+        // the clamp is per source: an excess of one source never covers another's misses
+        Check.eq("applied", a.participate(participation(0, 9, payload(14, i -> new long[] {0, 3})), 1, m));
+        Check.eq(java.util.Arrays.toString(new long[] {7, 10}), java.util.Arrays.toString(a.ep(0).part.get(b58(0))));
+    }
+
     static void testParticipationAfterTheCloseIsDone() {
         CsUsdcRewards.Accounting a = full(14);
         CsUsdcRewards.Mirror mir = mirror(14, T0);
@@ -555,14 +572,6 @@ final class AccountingTest {
         a.participate(participation(0, 5, payload(3, i -> new long[] {0, 0})), 1, m);
         Check.isTrue(a.close(0, NOW, T0, mir, m, budget(), new CsUsdcRewards.Chan("payouts"), BRIDGE, OWNER));
         Check.eq(2, a.eligibleCount);
-    }
-
-    static void testParticipationRefusesDoneAboveExpected() {
-        CsUsdcRewards.Accounting a = acct(3);
-        CsUsdcRewards.Members m = members(3);
-        Check.throwsPrefix("state", () -> a.participate(participation(0, 9, payload(3, i -> i == 2 ? new long[] {11, 10} : new long[] {10, 10})), 1, m));
-        Check.eq(0, a.eps.isEmpty() ? 0 : a.eps.get(0L).sources);                            // nothing recorded
-        Check.eq("applied", a.participate(participation(0, 9, payload(3, i -> new long[] {10, 10})), 1, m));
     }
 
     static void testLowParticipationFlagFloorLowestFirstAndRecovery() {

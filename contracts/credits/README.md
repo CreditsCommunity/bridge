@@ -1397,6 +1397,12 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 
 #### Rewards (`CsUsdcRewards`)
 
+A `Participation` entry with `done` above `expected` counts as `done = expected` (spec revision 9.11); it is not refused.
+Attest can certify it (`done` goes to the epoch of the call, `expected` is added at the first call of each UTC day: with `t0`
+inside a day, attesting on both boundary days gives 16 of 14), and a refusal would void Attest's part of the epoch for
+everybody. The channel records the source's payload as it is. Mint's payload cannot reach that state: a signature counts in
+the epoch of its mint, once per member and mint.
+
 | Method | Returns | Answer or effect |
 |---|---|---|
 | `closeAccounting(long epoch)` | `String` | decides the last ended epoch once the three sources (Attest, Tally's digests, Mint) have sent their Participation, or 2 days after its end with what arrived (at least one): `time` before; |

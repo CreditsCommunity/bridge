@@ -1,0 +1,230 @@
+package loops
+
+// The pause a failure of the watchdog triggers (spec 7.5, 3.3 items 32 and 33): Token's pause and the vault's Pause
+// signature. Custody and Bonds have none. Both count one pause per node wallet in 7 days.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+const (
+	pauseCooldown = 7 * 24 * time.Hour
+	// pauseRetry is how long a Token pause without a sure outcome is not sent again.
+	pauseRetry = 10 * time.Minute
+	// renewWithin is how long before the full level ends it is renewed.
+	renewWithin = time.Hour
+	// curTokenTry is when this relayer last sent a pause of Token, whatever came of it; curTokenDone when it last
+	// knows that one of its own succeeded (node time).
+	curTokenTry  = "tryPause.token"
+	curTokenDone = "lastPause.token"
+	// curTokenWall is curTokenTry by the process clock, for the retry alone when the node's time is not known.
+	curTokenWall = "tryPause.wall"
+	// maxPauseLife is the longest deadline the vault takes.
+	maxPauseLife = 3600
+	// pauseScanPages bounds the reading of Token's history for this wallet's own pause.
+	pauseScanPages = 50
+)
+
+// MayUnpauseToken says whether this relayer may approve an unpause of Token, from what the last watchdog run read.
+func MayUnpauseToken(e *Env) (bool, string) {
+	g := e.guard
+	switch {
+	case g.shortfallRead && g.shortfall:
+		return false, "shortfalls"
+	case g.mismatchRead && g.mismatch:
+		return false, "mint-mismatch"
+	case !g.shortfallRead || !g.mismatchRead && e.Ten.Mint != nil:
+		return false, "unknown: the watchdog has not read Token and Mint"
+	}
+	return true, ""
+}
+
+// PauseFor pauses Token and the vault for the failures f. A failure that is not critical pauses only what is not
+// paused; a critical one also makes a pause another relayer started a full one.
+func PauseFor(ctx context.Context, e *Env, f []Failure) error {
+	return e.pauseFor(ctx, f, e.nodeNow())
+}
+
+// pauseFor is PauseFor at the node's time now, 0 when the caller has none.
+func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
+	if len(f) == 0 {
+		return nil
+	}
+	critical := slices.ContainsFunc(f, func(x Failure) bool { return x.Critical })
+	check := f[0].Check
+	for _, x := range f {
+		if x.Critical {
+			check = x.Check
+			break
+		}
+	}
+	mismatch := slices.ContainsFunc(f, func(x Failure) bool { return x.Check == "mint-mismatch" })
+	return errors.Join(e.pauseToken(ctx, "watchdog:"+check, critical, mismatch, now), e.pauseVault(ctx, critical))
+}
+
+// EscalateFull is the full-pause duty while Mint is in mismatch (spec 3.3 item 33): this relayer pauses Token or, as
+// a second pauser, makes the pause full, and renews the full level within its last hour.
+func EscalateFull(ctx context.Context, e *Env) error {
+	if e.Ten.Mint == nil {
+		return nil
+	}
+	_, open, err := e.Ten.Mint.Mismatch(ctx)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if !open {
+		return nil
+	}
+	return e.pauseToken(ctx, "watchdog:mint-mismatch", true, true, e.nodeNow())
+}
+
+// pauseToken pauses Token. Nothing that cannot be read holds the pause back: the contract enforces its limits.
+func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch bool, now int64) error {
+	if e.Ten.Token == nil {
+		return nil
+	}
+	if len(reason) > 80 {
+		reason = reason[:80]
+	}
+	if now == 0 && e.Watch != nil {
+		if h, err := e.Watch.Update(ctx); err == nil {
+			now = h.HeadTimeMs
+		}
+	}
+	me := e.Self.NodeWallet
+	p, readErr := e.Ten.Token.Pause(ctx)
+	if readErr == nil {
+		mine := p.HasBy && p.By == me || p.HasSecond && p.Second == me
+		switch {
+		case p.Kind == 0:
+		case mine:
+			return nil
+		case !critical:
+			return nil
+		case p.Kind == tokenPauseSingle:
+		case mismatch && (now == 0 || p.FullUntilMs-now <= renewWithin.Milliseconds()):
+		default:
+			return nil
+		}
+	}
+	var errs []error
+	cursor := func(name string) uint64 {
+		v, err := e.Store.Cursor(name)
+		errs = append(errs, err)
+		return v
+	}
+	within := func(at uint64, d time.Duration) bool {
+		since := now - int64(at)
+		return now != 0 && at != 0 && since >= 0 && since < d.Milliseconds()
+	}
+	if within(cursor(curTokenTry), pauseRetry) || within(cursor(curTokenDone), pauseCooldown) {
+		return errors.Join(errs...)
+	}
+	wall := e.Clock.Now().UnixMilli()
+	if since := wall - int64(cursor(curTokenWall)); now == 0 && since >= 0 && since < pauseRetry.Milliseconds() {
+		return errors.Join(errs...)
+	}
+	if now != 0 {
+		// a history that cannot be read, or is too long, is no success known
+		if at, err := e.pausedWithin(ctx, now); err == nil && at != 0 {
+			// the contract would refuse: the evidence is what is left
+			return errors.Join(append(errs, e.Store.SetCursor(curTokenDone, uint64(at)))...)
+		}
+	}
+	// kept before it is sent, so that a crash sends no second one at once
+	name := "pause/token/" + strconv.FormatInt(now, 10)
+	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)), e.Store.SetCursor(curTokenWall, uint64(wall)))
+	_, err := e.Store.Intent(name, [32]byte{31: 1}, now)
+	errs = append(errs, err)
+	switch err = e.Ten.Token.PauseCall(ctx, reason); {
+	case err == nil:
+		errs = append(errs, e.Store.SetCursor(curTokenDone, uint64(now)), e.Store.SetIntentState(name, store.IntentSent))
+	case errors.Is(err, contracts.ErrRefused):
+		errs = append(errs, fmt.Errorf("loops: pause of Token refused: %w", err))
+	default:
+		errs = append(errs, fmt.Errorf("loops: pause of Token: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+// pausedWithin is when this node wallet last paused Token with success, within 7 days; 0 for never.
+func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
+	token := key32(e.Cfg.Contracts.Token)
+	floor := now - pauseCooldown.Milliseconds()
+	for page := int64(0); page < pauseScanPages; page++ {
+		rows, err := e.Chain.ContractTxs(ctx, token, page*wdPage, wdPage)
+		if err != nil {
+			return 0, err
+		}
+		for _, row := range rows {
+			if row.TimeMs != 0 && row.TimeMs < floor {
+				return 0, nil
+			}
+			if row.Source == e.Self.NodeWallet && row.Method == "pause" && row.Succeeded() {
+				return max(row.TimeMs, 1), nil
+			}
+		}
+		if len(rows) < wdPage {
+			return 0, nil
+		}
+	}
+	return 0, errors.New("loops: pause: Token's history is longer than is read")
+}
+
+func (e *Env) nodeNow() int64 { return max(e.View.NowMs, e.Health.HeadTimeMs) }
+
+// pauseVault signs and sends the vault pause (the submitter's, which also keeps to the 7-day limit and one id at a
+// time). A failure that is not critical signs none for a vault already paused.
+func (e *Env) pauseVault(ctx context.Context, critical bool) error {
+	if e.Vault == nil || e.Polygon == nil {
+		return nil
+	}
+	if e.Finalized == nil {
+		h, err := e.Polygon.CommonFinalized(ctx)
+		if err != nil {
+			return fmt.Errorf("loops: %w", e.evmError(err))
+		}
+		e.Finalized = h
+	}
+	if !critical {
+		paused, _, err := e.Vault.Paused(ctx, e.Finalized.Number.Uint64())
+		if err == nil && paused {
+			return nil
+		}
+	}
+	return PauseStep(ctx, e, true)
+}
+
+// SignPause is this relayer's signature of the vault's Pause, recorded before it is returned. The deadline is after the
+// finalized block and at most an hour past it.
+func SignPause(e *Env, nonce, deadline uint64) ([65]byte, error) {
+	var none [65]byte
+	if e.Finalized == nil || e.Signer == nil {
+		return none, errors.New("loops: pause: no finalized block or no signer")
+	}
+	now := e.Finalized.Time
+	if deadline <= now || deadline-now > maxPauseLife {
+		return none, fmt.Errorf("loops: pause: deadline %d at %d", deadline, now)
+	}
+	hash, digest, err := e.hashMessage(eip712.Pause{Nonce: nonce, Deadline: deadline})
+	if err != nil {
+		return none, err
+	}
+	sig, err := e.Signer.SignDigest(digest)
+	if err != nil {
+		return none, fmt.Errorf("loops: pause: %w", err)
+	}
+	if err := e.Store.RecordPauseSig(e.Signer.Address(), nonce, deadline, hash, sig, now); err != nil {
+		return none, fmt.Errorf("loops: pause: %w", err)
+	}
+	return sig, nil
+}

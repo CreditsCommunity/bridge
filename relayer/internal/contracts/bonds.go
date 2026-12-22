@@ -123,6 +123,8 @@ type Bonds interface {
 	Reserve(ctx context.Context) (ReserveState, error)
 	VaultView(ctx context.Context) (cert.VaultValues, uint64, error)
 	Health(ctx context.Context) (BondsHealth, error)
+	// WalletRows are the rows of the wallet table and the most it takes (getBounds).
+	WalletRows(ctx context.Context) (used, bound uint64, err error)
 	// PayBond pays CS with the user data "bond". The node accepts a transfer before the contract runs: nil means the
 	// payment was taken, not that the contract kept it (read getBondDeposit or getBond).
 	PayBond(ctx context.Context, amount units.CS) error
@@ -238,6 +240,33 @@ func (b *bonds) Health(ctx context.Context) (BondsHealth, error) {
 		v.Unbonded = r.keys()
 		v.UnboundKeys = r.keys()
 	})
+}
+
+func (b *bonds) WalletRows(ctx context.Context) (uint64, uint64, error) {
+	s, err := b.text(ctx, mBounds)
+	if err != nil {
+		return 0, 0, err
+	}
+	// bonds|deposits|keys|wallets|slashes|payouts|pending|subjects|releases, each n/bound
+	wallets, err := parseOne(s, 9, func(r *record, v *string) {
+		r.next()
+		r.next()
+		r.next()
+		*v = r.next()
+		for range 5 {
+			r.next()
+		}
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	n, of, ok := strings.Cut(wallets, "/")
+	used, ok1 := decimal(n)
+	bound, ok2 := decimal(of)
+	if !ok || !ok1 || !ok2 || used > bound {
+		return 0, 0, badAnswer("getBounds wallets %q", clip(wallets))
+	}
+	return used, bound, nil
 }
 
 // keys is a comma-joined list of at most 64 node wallets.

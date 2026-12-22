@@ -29,6 +29,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // The alarms the loops raise in Env.Alarms, beside those of the pipeline.
@@ -71,6 +72,15 @@ type StoreAPI interface {
 	SignedWithdrawal(id uint64) (store.Signed, bool, error)
 	SetClaimed(id uint64) error
 	Unpaid() ([]uint64, error)
+	// The watchdog's and the status file's.
+	Flag(flag string) (bool, error)
+	SetFlag(flag string, v bool) error
+	CertsAfter(seq uint64, n int) ([]store.SeqCert, error)
+	CertsBefore(seq uint64, n int) ([]store.SeqCert, error)
+	SignedBefore(id uint64, n int) ([]store.Signed, error)
+	RelayState(t cert.Type, key string, target cert.Target) (store.RelayRec, bool, error)
+	TimedReads(day uint64) (int, units.CS, error)
+	FeesSince(ms int64) (units.CS, error)
 }
 
 // Records is the archive of the source records; *archive.Archive is one. It gives final records only.
@@ -172,6 +182,11 @@ type Env struct {
 	HistoryPages, HistoryRows int
 
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
+
+	// guard is what the last watchdog run found, for MayUnpauseToken.
+	guard guard
+	// signedPerRun is signedPerRun unless a test lowers it.
+	signedPerRun int
 }
 
 func (e *Env) log() *slog.Logger {
@@ -201,6 +216,7 @@ func (e *Env) evmError(err error) error {
 func (e *Env) Refresh(ctx context.Context) error {
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
 	e.Invariant, e.Self.MemberIndex = InvariantUnknown, nil
+	e.guard = guard{}
 	health, err := e.Watch.Update(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)

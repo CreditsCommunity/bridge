@@ -1,9 +1,11 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"strings"
@@ -282,24 +284,31 @@ func TestG2PauseWithOnePOLAtTheCapPrice(t *testing.T) {
 	}
 }
 
-// Spare candidates are signed at the floor: together they keep little back.
-func TestG2SpareCandidatesAtTheFloor(t *testing.T) {
-	e := newPendingEnv(t)
-	e.a.gas, e.b.gas = 2_800_000, 2_800_000
-	old := uint64(3)
-	e.b.latest = old // below the finalized nonce: not the one
-	final := uint64(7)
-	e.a.final, e.b.final = &final, &final
-	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
-		t.Fatal(err)
-	}
-	for _, tx := range e.a.sent {
-		want := minPauseGas
-		if tx.Nonce() == 7 {
-			want = 3_390_000
+// Every nonce a source reports as mined gets the whole limit, since any of
+// them may be the lie; the extras get the floor.
+func TestG2GasPerCandidate(t *testing.T) {
+	const full = 3_390_000 // 2.8M with headroom
+	for name, c := range map[string]struct {
+		latest uint64 // of source 2; source 1 says 7
+		want   map[uint64]uint64
+	}{
+		"finalized below latest":         {7, map[uint64]uint64{5: minPauseGas, 7: full}},
+		"a source reporting a low nonce": {3, map[uint64]uint64{3: full, 5: minPauseGas, 7: full}},
+	} {
+		e := newPendingEnv(t)
+		e.a.gas, e.b.gas = 2_800_000, 2_800_000
+		e.b.latest = c.latest
+		final := uint64(5)
+		e.a.final, e.b.final = &final, &final
+		if _, err := e.s.Submit(ctx, pauseUpdate); err != nil {
+			t.Fatal(name, err)
 		}
-		if tx.Gas() != want {
-			t.Fatal(tx.Nonce(), tx.Gas())
+		got := map[uint64]uint64{}
+		for _, tx := range e.a.sent {
+			got[tx.Nonce()] = tx.Gas()
+		}
+		if !maps.Equal(got, c.want) {
+			t.Fatal(name, got)
 		}
 	}
 }
@@ -600,15 +609,110 @@ func TestG2ClimbingDelaysNoCandidate(t *testing.T) {
 	}
 }
 
-func TestG2NonceTooLowStopsTheClimb(t *testing.T) {
+// Only every source together says a nonce is used: one alone does not end the
+// climb while another says the price is too low.
+func TestG2OneNonceTooLowDoesNotStopTheClimb(t *testing.T) {
+	used := fmt.Errorf("%w: nonce too low", ErrRejected)
 	e := newPendingEnv(t)
-	e.a.sendErr = fmt.Errorf("%w", ErrNonceTooLow)
-	e.b.sendErr = fmt.Errorf("%w", ErrUnderpriced)
+	e.a.sendErr = used
+	e.b.sendFn = func(tx *types.Transaction) error {
+		if tx.GasPrice().Cmp(gwei(200)) < 0 {
+			return ErrUnderpriced
+		}
+		return nil
+	}
+	if _, err := e.s.Submit(ctx, pauseUpdate); err != nil || len(e.b.sent) != 3 {
+		t.Fatal(err, len(e.b.sent))
+	}
+	e = newPendingEnv(t)
+	e.a.sendErr, e.b.sendErr = used, used
 	_, err := e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, ErrRejected)
 	if len(e.b.sent) != 1 {
 		t.Fatal(len(e.b.sent))
 	}
+}
+
+// ---------------------------------------------------------------- records
+
+// Two pauses write the same nonce and both are refused: nothing of them stays,
+// and the first one does not come back without its hash.
+func TestG2TwoRefusedPausesLeaveNoRecord(t *testing.T) {
+	e := newPendingEnv(t)
+	first, second := otherPause(1, t0+600), otherPause(1, t0+900)
+	data, _, err := e.s.(*submitter).calldata(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arrived, release := [2]chan struct{}{}, [2]chan struct{}{}
+	var once [2]sync.Once
+	for i := range 2 {
+		arrived[i], release[i] = make(chan struct{}), make(chan struct{})
+	}
+	e.b.sendFn = func(tx *types.Transaction) error {
+		i := 1
+		if bytes.Equal(tx.Data(), data) {
+			i = 0
+		}
+		once[i].Do(func() { close(arrived[i]) })
+		<-release[i]
+		return ErrRejected
+	}
+	e.a.sendFn = e.b.sendFn
+	var done [2]chan error
+	for i, u := range []SignedUpdate{first, second} {
+		done[i] = make(chan error, 1)
+		go func() {
+			_, err := e.s.Submit(ctx, u)
+			done[i] <- err
+		}()
+		<-arrived[i]
+	}
+	for i := range 2 {
+		close(release[i])
+		wantErr(t, <-done[i], ErrRejected)
+	}
+	if got, _ := e.s.(*submitter).log.Load(); len(got) != 0 {
+		t.Fatalf("%+v", got)
+	}
+	_, err = e.s.Submit(ctx, first)
+	wantErr(t, err, ErrRejected)
+}
+
+// A record without a hash, however it came about, breaks nothing.
+func TestG2RecordWithoutHashes(t *testing.T) {
+	e := newPendingEnv(t)
+	e.submit(t, pauseUpdate)
+	log := e.s.(*submitter).log
+	got, _ := log.Load()
+	got[0].Hashes = nil
+	log.Save(got[0])
+	e.a.sendErr, e.b.sendErr = ErrRejected, ErrRejected
+	_, err := e.s.Submit(ctx, pauseUpdate)
+	wantErr(t, err, ErrSendUnknown)
+}
+
+// panicking is a log that panics at the second Save: the one of a climb, inside
+// a delivery.
+type panicking struct {
+	SentLog
+	saves *int
+}
+
+func (p panicking) Save(t SentTx) error {
+	if *p.saves++; *p.saves == 2 {
+		panic("log broke")
+	}
+	return p.SentLog.Save(t)
+}
+
+func TestG2PanicInADeliveryIsAnError(t *testing.T) {
+	e := newPendingEnv(t)
+	s := e.s.(*submitter)
+	s.log = panicking{s.log, new(int)}
+	e.a.sendErr, e.b.sendErr = ErrUnderpriced, ErrUnderpriced
+	_, err := s.Submit(ctx, pauseUpdate)
+	wantErr(t, err, ErrSendUnknown) // something was sent before it broke
 }
 
 // ---------------------------------------------------------------- the lock

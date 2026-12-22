@@ -352,7 +352,6 @@ func TestRPCMinedNonceAndUnderpriced(t *testing.T) {
 	}
 	for message, want := range map[string]error{
 		"insufficient funds for gas * price + value echo": ErrInsufficientFunds,
-		"nonce too low: echo":                             ErrNonceTooLow,
 	} {
 		s = providerStub(t, map[string]string{"eth_sendRawTransaction": rpcError(-32000, message, "")})
 		err = s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))

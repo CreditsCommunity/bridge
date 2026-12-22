@@ -352,6 +352,9 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		return false, err
 	}
 	if evicted, err := e.evictedDeep(ctx, id, rec.Status); err != nil || rec.Status != 1 {
+		if err == nil && evicted {
+			err = e.dropSentNote(id)
+		}
 		return evicted, err
 	}
 	mine, signed, err := e.signed(cert.Mint, strconv.FormatUint(id, 10))
@@ -397,7 +400,18 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 	if err != nil {
 		return false, err
 	}
+	if err := e.dropSentNote(id); err != nil {
+		return false, err
+	}
 	return true, e.Store.PutRecord("mints", id, data, 0, true)
+}
+
+// dropSentNote drops what was kept to send a witness report again: its time is over.
+func (e *Env) dropSentNote(id uint64) error {
+	if err := e.Store.DeleteReport("report/" + strconv.FormatUint(id, 10)); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return nil
 }
 
 // participate sends reportMintSigs once for a mint of this relayer's data whose record lacks its bit. The mask is over

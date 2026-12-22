@@ -11,7 +11,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -27,7 +26,6 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/period"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
-	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -51,19 +49,27 @@ const (
 	rwPartWallets = 64
 	rwActive      = 1
 	// rwClosesPerStep bounds the closeAccounting calls of one step.
-	rwClosesPerStep  = 5
-	rwCloseDelayMs   = 60_000
-	rwSliceDelayMs   = 120_000
-	rwSliceSends     = 3
-	rwRetryMs        = 600_000
-	rwNudgeMs        = 3_600_000
-	rwNudgeAfterMs   = 120_000
-	rwSourceEpochs   = 169 // most hours of an epoch
+	rwClosesPerStep = 5
+	rwCloseDelayMs  = 60_000
+	rwSliceDelayMs  = 120_000
+	rwSliceSends    = 3
+	rwRetryMs       = 600_000
+	rwNudgeMs       = 3_600_000
+	rwNudgeAfterMs  = 120_000
+	rwSourceEpochs  = 169 // most hours of an epoch
+	// Attest: 2 expected a UTC day, 7 first calls in an epoch; done counts up to 8 calendar days.
+	rwAttestExpected = 14
+	rwAttestExcess   = 4
+	rwAttestDone     = 16
 	rwDigestsReport  = "rewards/digests"
 	rwSliceReport    = "rewards/slice"
 	rwCloseReport    = "rewards/close"
 	rwPayeesReport   = "rewards/payees"
 	rwNudgeReport    = "rewards/nudge"
+	rwMintChecked    = "rewards/mint-checked"
+	rwPrunedReport   = "rewards/pruned"
+	// rwPruneBack bounds the epochs one pruning goes back over.
+	rwPruneBack      = 16
 	rwDigestsKeptHrs = 3 * 168
 )
 
@@ -74,8 +80,8 @@ type ParticipationArchive interface {
 
 // ParticipationPayload is the Participation payload of src for epoch, rebuilt from what the relayer archived (plan
 // Decision 14). Only Mint's (source 9) can be rebuilt: from Mint's own calls, as ParticipationStep archives them.
-// Tally names mirror slots that no getter resolves, so its payload is only checked (checkDigests); Attest's reports
-// and penalties are shown by no getter.
+// Tally names mirror slots that no getter resolves, and Attest's reports and penalties are shown by no getter: their
+// payloads are only checked (checkDigests, checkAttest).
 func ParticipationPayload(src cert.Target, epoch uint64, archive ParticipationArchive) (string, error) {
 	switch src {
 	case cert.TargetMint:
@@ -84,17 +90,11 @@ func ParticipationPayload(src cert.Target, epoch uint64, archive ParticipationAr
 	default:
 		return "", missing("the wallet of each slot, which no getter of " + src.String() + " gives")
 	}
-	raw, ok, err := archive.Report(rwInputsMint)
+	st, err := loadStored(archive.Report, rwInputsMint)
 	if err != nil {
-		return "", fmt.Errorf("loops: %w", err)
+		return "", err
 	}
-	var h rwHistory
-	if ok {
-		if err := json.Unmarshal(raw, &h); err != nil {
-			return "", fmt.Errorf("loops: %s: %w", rwInputsMint, errors.Join(store.ErrCorrupt, err))
-		}
-	}
-	payload, built := h.Built[epoch]
+	payload, built := st.Now.Built[epoch]
 	if !built {
 		return "", missing("the history of Mint for the epoch")
 	}
@@ -187,7 +187,7 @@ func ParticipationStep(ctx context.Context, e *Env) error {
 	if !ok || e.Ten.Rewards == nil {
 		return nil
 	}
-	var errs []error
+	errs := []error{e.pruneNotes(cur)}
 	if e.Ten.Tally != nil {
 		errs = append(errs, e.keepDigests(ctx, t0))
 	}
@@ -209,32 +209,57 @@ func ParticipationStep(ctx context.Context, e *Env) error {
 	return errors.Join(errs...)
 }
 
-// keepMint reads on in Mint's history and builds the payload of each ended epoch.
-func (e *Env) keepMint(ctx context.Context, t0 int64) error {
-	h, err := e.scanInputs(ctx, rwInputsMint, cert.TargetMint, &e.mintInputs, t0)
-	if err != nil || !h.Complete {
+// pruneNotes drops the notes of the certificates of epochs no step signs any more.
+func (e *Env) pruneNotes(cur uint64) error {
+	var next uint64
+	if err := e.loadState(rwPrunedReport, &next); err != nil {
 		return err
 	}
-	match, err := e.channelsMatch(ctx, cert.TargetMint, h, rwCountMints)
-	if err == nil && match {
-		match, err = e.setsCurrent(ctx, cert.TargetMint, h)
+	if cur < rwKeptEpochs || next > cur-rwKeptEpochs {
+		return nil
 	}
-	if err != nil {
-		return err
-	}
-	clear(h.Built)
-	if match {
-		for ep, closed := range h.CloseMs {
-			// a call still without an outcome before the close could still change the counts
-			if h.Unsettled != 0 && closed >= e.Health.HeadTimeMs-rwWitnessMs {
-				continue
-			}
-			if payload, ok := buildMint(&h, ep); ok {
-				h.Built[ep] = payload
+	// after a long stop only the last epochs can have left notes worth their deletes
+	for ep := max(next, cur-min(cur, rwPruneBack)); ep <= cur-rwKeptEpochs; ep++ {
+		n := strconv.FormatUint(ep, 10)
+		keys := []string{"rewards/warned/Payout " + n}
+		for _, src := range []cert.Target{cert.TargetAttest, cert.TargetTally, cert.TargetMint} {
+			k := n + ":" + strconv.Itoa(int(src))
+			keys = append(keys, "rewards/seen/participation/"+k, "rewards/warned/Participation "+k)
+		}
+		for part := range rwPartWallets {
+			k := n + ":" + strconv.Itoa(part)
+			keys = append(keys, "rewards/seen/payout/"+k, "rewards/warned/Payout "+k)
+		}
+		for _, key := range keys {
+			if _, ok, err := e.Store.Report(key); err != nil {
+				return fmt.Errorf("loops: %w", err)
+			} else if ok {
+				if err := e.Store.DeleteReport(key); err != nil {
+					return fmt.Errorf("loops: %w", err)
+				}
 			}
 		}
 	}
-	return e.saveState(rwInputsMint, h)
+	return e.saveState(rwPrunedReport, cur-rwKeptEpochs+1)
+}
+
+// keepMint reads on in Mint's history, and drops the payloads built from a history that does not match Mint.
+func (e *Env) keepMint(ctx context.Context, t0 int64) error {
+	h, err := e.readInputs(ctx, rwInputsMint, cert.TargetMint, t0)
+	if err != nil {
+		return err
+	}
+	match := false
+	if h.Complete {
+		match, err = e.channelsMatch(ctx, cert.TargetMint, h, rwCountMints)
+		if err == nil && match {
+			match, err = e.setsCurrent(ctx, cert.TargetMint, h)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return e.saveState(rwMintChecked, match)
 }
 
 func (e *Env) participationCert(ctx context.Context, src cert.Target, ep uint64, now, t0 int64) error {
@@ -275,11 +300,19 @@ func (e *Env) participationCert(ctx context.Context, src cert.Target, ep uint64,
 	entries, err := rwEntries(p[3])
 	if err == nil {
 		switch src {
+		case cert.TargetAttest:
+			err = e.checkAttest(ctx, ep, entries, t0)
 		case cert.TargetTally:
 			err = e.checkDigests(ctx, ep, entries, t0)
 		default:
+			var matched bool
+			if err = e.loadState(rwMintChecked, &matched); err != nil {
+				return err
+			}
 			var own string
-			if own, err = ParticipationPayload(src, ep, e.Store); err == nil && own != p[3] {
+			if !matched {
+				err = missing("the whole history of Mint, as its counters show it")
+			} else if own, err = ParticipationPayload(src, ep, e.Store); err == nil && own != p[3] {
 				err = errors.New("the source's payload is not the rebuilt one")
 			}
 		}
@@ -321,20 +354,21 @@ func (e *Env) nudgeMint(ctx context.Context, ep uint64, now, t0 int64) error {
 	if last != 0 && now-last < rwNudgeMs {
 		return nil
 	}
-	h, err := e.loadHistory(rwInputsMint)
+	st, err := loadStored(e.Store.Report, rwInputsMint)
 	if err != nil {
 		return err
 	}
-	for i := len(h.Events) - 1; i >= 0; i-- {
-		x := h.Events[i]
-		if x.Kind != rwMint || x.Epoch != ep {
-			continue
-		}
-		mine, signed, err := e.signed(cert.Mint, strconv.FormatUint(x.Mint, 10))
+	x := st.Now.Mint[ep]
+	if x == nil {
+		return nil
+	}
+	for k := len(x.Last) - 1; k >= 0; k-- {
+		id := x.Last[k].ID
+		mine, signed, err := e.signed(cert.Mint, strconv.FormatUint(id, 10))
 		if err != nil {
 			return err
 		}
-		if !signed || mine.Hash != x.Hash {
+		if !signed || mine.Hash != x.Last[k].Hash {
 			continue
 		}
 		f, err := cert.Parse(cert.Mint, mine.Fields, mine.Payload)
@@ -406,11 +440,9 @@ func (e *Env) keepDigests(ctx context.Context, t0 int64) error {
 	return e.saveState(rwDigestsReport, s)
 }
 
-// checkDigests tests every condition of Tally's participation that can be read (source 6): the members, the expected
-// count, done at most expected, and the total done against the agreeing submitters of the epoch's periods.
-func (e *Env) checkDigests(ctx context.Context, ep uint64, entries []cert.PartEntry, t0 int64) error {
-	start, end := rwEpochStart(ep, t0), period.EpochEndMs(ep, t0)
-	// Registry's sets back to the one in force a day before the epoch: Tally's copy follows Registry with some delay
+// membersOfEpoch checks that every entry names a relayer that was in a set of the epoch: Registry's sets back to the
+// one in force a day before it, since a copy follows Registry with some delay.
+func (e *Env) membersOfEpoch(ctx context.Context, start int64, entries []cert.PartEntry) error {
 	sets := rwSets{e: e, seen: map[uint64]contracts.CopySet{}}
 	var in []contracts.CopySet
 	for nonce := int64(-1); ; {
@@ -426,11 +458,39 @@ func (e *Env) checkDigests(ctx context.Context, ep uint64, entries []cert.PartEn
 		}
 		nonce = int64(set.Nonce - 1)
 	}
-	done := uint64(0)
 	for _, x := range entries {
 		if !slices.ContainsFunc(in, func(s contracts.CopySet) bool { return memberOfSet(s, x.NodeWallet) }) {
 			return fmt.Errorf("%s is no member of the epoch", base58.Encode(x.NodeWallet[:]))
 		}
+	}
+	return nil
+}
+
+// checkAttest tests the conditions of Attest's participation that can be read (source 5): the members, and the bounds
+// of 2 a day. done may pass expected by a little: the 2 expected of a day go to the epoch and the members of its first
+// call, so a member that attests after an epoch's turn in that day, or joins during a day, is credited without them
+// (Rewards clamps).
+func (e *Env) checkAttest(ctx context.Context, ep uint64, entries []cert.PartEntry, t0 int64) error {
+	if err := e.membersOfEpoch(ctx, rwEpochStart(ep, t0), entries); err != nil {
+		return err
+	}
+	for _, x := range entries {
+		if x.Expected > rwAttestExpected || x.Done > min(x.Expected+rwAttestExcess, rwAttestDone) {
+			return fmt.Errorf("done %d of %d expected", x.Done, x.Expected)
+		}
+	}
+	return nil
+}
+
+// checkDigests tests every condition of Tally's participation that can be read (source 6): the members, the expected
+// count, done at most expected, and the total done against the agreeing submitters of the epoch's periods.
+func (e *Env) checkDigests(ctx context.Context, ep uint64, entries []cert.PartEntry, t0 int64) error {
+	start, end := rwEpochStart(ep, t0), period.EpochEndMs(ep, t0)
+	if err := e.membersOfEpoch(ctx, start, entries); err != nil {
+		return err
+	}
+	done := uint64(0)
+	for _, x := range entries {
 		if x.Done > x.Expected || x.Expected > rwSourceEpochs {
 			return fmt.Errorf("done %d of %d expected", x.Done, x.Expected)
 		}
@@ -572,22 +632,21 @@ func CloseStep(ctx context.Context, e *Env) error {
 // payeesIn reports that Rewards holds the payees of every member it would pay: those eligible on the participation in
 // its history, or every member while that history is not read.
 func (e *Env) payeesIn(ctx context.Context, ep uint64, t0 int64) (bool, error) {
-	h, err := e.scanInputs(ctx, rwInputsRewards, cert.TargetRewards, &e.rewardsInputs, t0)
+	h, err := e.readInputs(ctx, rwInputsRewards, cert.TargetRewards, t0)
 	if err != nil {
 		return false, err
 	}
 	sum := map[[32]byte][2]uint64{}
-	for _, x := range h.Events {
-		if x.Kind != rwParticipation || x.Epoch != ep {
-			continue
-		}
-		entries, err := rwEntries(x.Text)
-		if err != nil {
-			return false, err
-		}
-		for _, p := range entries {
-			v := sum[p.NodeWallet]
-			sum[p.NodeWallet] = [2]uint64{v[0] + min(p.Done, p.Expected), v[1] + p.Expected}
+	if x := h.Epochs[ep]; x != nil {
+		for _, payload := range x.Parts {
+			entries, err := rwEntries(payload)
+			if err != nil {
+				return false, err
+			}
+			for _, p := range entries {
+				v := sum[p.NodeWallet]
+				sum[p.NodeWallet] = [2]uint64{v[0] + min(p.Done, p.Expected), v[1] + p.Expected}
+			}
 		}
 	}
 	for _, m := range e.View.Copies[cert.TargetRewards].Members {
@@ -711,125 +770,6 @@ func rwPayeeList(payload string) ([]cert.Payee, error) {
 	return out, nil
 }
 
-// ownerAt replays the ownerShare decisions of events before the row until, as of the time ms: a cut applies at once, a
-// raise 7 days after its arrival.
-func ownerAt(events []rwEvent, until int, ms int64) (uint64, error) {
-	type raise struct {
-		due int64
-		v   uint64
-	}
-	current := uint64(rwOwnerDefault)
-	var pending *raise
-	apply := func(at int64) {
-		if pending != nil && pending.due <= at {
-			current, pending = pending.v, nil
-		}
-	}
-	for _, x := range events[:until] {
-		if x.Kind != rwOwner {
-			continue
-		}
-		apply(x.TimeMs)
-		v, err := units.ParseCS(x.Text)
-		if err != nil || v < 0 || v > rwOwnerMax {
-			return 0, missing("an ownerShare decision that can be read")
-		}
-		// a newer decision takes the place of one still waiting
-		pending = nil
-		if uint64(v) > current {
-			pending = &raise{x.TimeMs + rwRaiseDelayMs, uint64(v)}
-		} else {
-			current = uint64(v)
-		}
-	}
-	apply(ms)
-	return current, nil
-}
-
-// rewardInputs are the inputs of the close of ep from Rewards' own history; unsure says that something changed while
-// the close was running, so that a different result is no contradiction.
-func (e *Env) rewardInputs(ctx context.Context, h rwHistory, ep uint64, t0 int64) (in RewardInputs, unsure bool,
-	err error) {
-	first, last := -1, -1
-	for i, x := range h.Events {
-		if x.Kind == rwClose && x.Epoch == ep {
-			if first < 0 {
-				first = i
-			}
-			last = i
-		}
-	}
-	if first < 0 {
-		return in, false, missing("the call that closed the epoch")
-	}
-	at := h.Events[first].TimeMs
-	in = RewardInputs{Epoch: ep, EpochStartMs: rwEpochStart(ep, t0)}
-	status := map[[32]byte]rwEvent{}
-	payees := map[[32]byte]string{}
-	for i, x := range h.Events {
-		switch {
-		case x.Kind == rwStatus && i < first:
-			if old, ok := status[x.Wallet]; !ok || x.Seq > old.Seq {
-				status[x.Wallet] = x
-			}
-		case x.Kind == rwStatus && i < last:
-			unsure = true
-		case x.Kind == rwParticipation && x.Epoch == ep:
-			entries, err := rwEntries(x.Text)
-			if err != nil {
-				return in, unsure, missing("a participation that can be read")
-			}
-			in.Participation = append(in.Participation, entries)
-		case x.Kind == rwPayees && x.Epoch == ep:
-			payees[x.Wallet] = x.Text
-		}
-	}
-	if in.OwnerPpm, err = ownerAt(h.Events, first, at); err != nil {
-		return in, unsure, err
-	}
-	// what Rewards shows now confirms the replay
-	params, err := e.Ten.Rewards.Params(ctx)
-	if err != nil {
-		return in, unsure, errors.Join(errRead, err)
-	}
-	now, err := ownerAt(h.Events, len(h.Events), h.LastMs)
-	if err != nil {
-		return in, unsure, err
-	}
-	if shown, err := units.ParseCS(params["ownerShare"]); err != nil || uint64(shown) != now {
-		return in, unsure, missing("the ownerShare in force")
-	}
-	set, row, ok := setBefore(h.Events, first)
-	if !ok {
-		return in, unsure, missing("the signer sets of Rewards")
-	}
-	for _, m := range set.Members {
-		joined, old, i := set.TimeMs, set, row
-		for old.Nonce > 0 {
-			before, j, ok := setBefore(h.Events, i)
-			if !ok || before.Nonce != old.Nonce-1 {
-				return in, unsure, missing("the signer sets of Rewards")
-			}
-			if !slices.ContainsFunc(before.Members, func(x cert.Member) bool { return x.NodeWallet == m.NodeWallet }) {
-				break
-			}
-			old, joined, i = before, before.TimeMs, j
-		}
-		if old.Nonce == 0 {
-			joined = 0
-		}
-		member := RewardMember{NodeWallet: m.NodeWallet, JoinedMs: joined}
-		if s, ok := status[m.NodeWallet]; ok {
-			member.Active, member.CsReturn = s.Status == rwActive, s.Cs
-		}
-		if member.Payees, err = rwPayeeList(payees[m.NodeWallet]); err != nil {
-			return in, unsure, missing("a payee list that can be read")
-		}
-		in.Members = append(in.Members, member)
-	}
-	return in, unsure, nil
-}
-
 // PayoutStep signs the Payout parts of the epoch Rewards closed last, each only when the relayer's own split of the
 // inputs gives the same payload.
 func PayoutStep(ctx context.Context, e *Env) error {
@@ -927,33 +867,39 @@ func (e *Env) payouts(ctx context.Context, ep uint64, t0 int64) error {
 }
 
 func (e *Env) derivePayout(ctx context.Context, acc contracts.Accounting, t0 int64) ([]string, bool, error) {
-	h, err := e.scanInputs(ctx, rwInputsRewards, cert.TargetRewards, &e.rewardsInputs, t0)
+	h, err := e.readInputs(ctx, rwInputsRewards, cert.TargetRewards, t0)
 	if err != nil {
 		return nil, false, errors.Join(errRead, err)
 	}
-	if !h.Complete || h.Unsettled != 0 && h.Unsettled <= e.Health.Head-e.Cfg.Credits.Confirmations {
-		return nil, false, missing("the history of Rewards, read to its end with every outcome")
+	if !h.Complete {
+		return nil, false, missing("the history of Rewards, read to its end")
 	}
 	match, err := e.channelsMatch(ctx, cert.TargetRewards, h, rwCountStatuses, "participation.attest",
 		"participation.mint", "participation.tally")
+	if err == nil && match {
+		match, err = e.setsCurrent(ctx, cert.TargetRewards, h)
+	}
 	if err != nil {
 		return nil, false, errors.Join(errRead, err)
-	}
-	if match {
-		match, err = e.setsCurrent(ctx, cert.TargetRewards, h)
-		if err != nil {
-			return nil, false, errors.Join(errRead, err)
-		}
 	}
 	if !match {
 		return nil, false, missing("the whole history of Rewards, as its counters show it")
 	}
-	in, unsure, err := e.rewardInputs(ctx, h, acc.Epoch, t0)
-	if err != nil {
-		return nil, unsure, err
+	x := h.Epochs[acc.Epoch]
+	if x == nil || x.Inputs == nil {
+		return nil, false, missing("the call that closed the epoch")
 	}
-	parts, err := PayoutParts(acc, in)
-	return parts, unsure, err
+	// what Rewards shows now confirms the replay of ownerShare
+	params, err := e.Ten.Rewards.Params(ctx)
+	if err != nil {
+		return nil, false, errors.Join(errRead, err)
+	}
+	h.runDue(h.LastMs)
+	if shown, err := units.ParseCS(params["ownerShare"]); err != nil || uint64(shown) != h.Owner {
+		return nil, false, missing("the ownerShare in force")
+	}
+	parts, err := PayoutParts(acc, *x.Inputs)
+	return parts, x.Unsure, err
 }
 
 // payoutFact is the certificate of the payload as Rewards shows it.

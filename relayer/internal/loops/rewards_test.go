@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -593,6 +595,16 @@ func (a alterRewards) Payout(ctx context.Context, ep uint64, n uint32) (string, 
 	return strings.Join(rows, ","), true, nil
 }
 
+type countedPayout struct {
+	contracts.Rewards
+	reads *int
+}
+
+func (r countedPayout) Payout(ctx context.Context, ep uint64, n uint32) (string, bool, error) {
+	*r.reads++
+	return r.Rewards.Payout(ctx, ep, n)
+}
+
 // closed is a cluster whose epoch 0 Rewards has closed with payees of every member.
 func closed(t *testing.T) *cluster {
 	t.Helper()
@@ -636,6 +648,17 @@ func TestPayoutPartsRederivedAndPendingRetried(t *testing.T) {
 		must(t, err)
 		if got, signed := c.signed(t, e.I, cert.Payout, "0:0"); !ok || !signed || got != want {
 			t.Fatalf("relayer %d signed %q, Rewards %q, alarms %v", e.I, got, want, e.L.Alarms)
+		}
+	}
+	// what is signed is not read or signed again, whatever the source shows afterwards
+	for _, e := range c.Envs[:2] {
+		before, _ := c.signed(t, e.I, cert.Payout, "0:0")
+		reads := 0
+		e.L.Ten.Rewards = countedPayout{alterRewards{e.Ten.Rewards}, &reads}
+		e.L.Alarms = nil
+		e.twice(t, loops.PayoutStep)
+		if after, _ := c.signed(t, e.I, cert.Payout, "0:0"); after != before || reads != 0 || len(e.L.Alarms) != 0 {
+			t.Fatalf("read %d times, alarms %v", reads, e.L.Alarms)
 		}
 	}
 	c.pipe(t)
@@ -792,5 +815,183 @@ func TestLostMintReportSentAgainOnce(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("%d reports after a replaced block", calls)
+	}
+}
+
+// alterAttest shows the payload of the test as Attest's record.
+type alterAttest struct {
+	attestAPI
+	payload string
+}
+
+func (a alterAttest) Participation(_ context.Context, ep uint64) (string, error) {
+	return payloadHashed(ep, cert.TargetAttest, a.payload), nil
+}
+
+func TestAttestParticipationConditions(t *testing.T) {
+	t.Parallel()
+	c := newClusterOf(t, sim.Options{Relayers: 3, Founders: 3})
+	advanceTo(t, c.W, 1, 20*time.Minute)
+	row := func(node [32]byte, done, expected int) string {
+		return fmt.Sprintf("%s:%d:%d", base58Of(node), done, expected)
+	}
+	node := func(i int) [32]byte { return c.W.Identities[i].NodeWallet }
+	sign := func(payload string) (*env, bool) {
+		t.Helper()
+		e := c.Envs[0]
+		must(t, e.Store.DeleteReport("rewards/seen/participation/0:5"))
+		e.L.Alarms = nil
+		e.L.Ten.Attest = alterAttest{e.Ten.Attest, payload}
+		e.twice(t, loops.ParticipationStep)
+		_, ok := c.signed(t, 0, cert.Participation, "0:5")
+		return e, ok
+	}
+	for name, payload := range map[string]string{
+		"not a member":          row([32]byte{31: 9}, 1, 2),
+		"expected above 14":     row(node(0), 1, 15),
+		"done far above":        row(node(0), 9, 4),
+		"done above 16 a week":  row(node(0), 17, 14),
+		"not canonical numbers": base58Of(node(0)) + ":01:2",
+	} {
+		if e, ok := sign(payload); ok || !alarmed(e, loops.AlarmParticipationDiffers) {
+			t.Fatalf("%s: signed %v, alarms %v", name, ok, e.L.Alarms)
+		}
+	}
+	// done above expected within the boundary days: what Attest itself certifies
+	good := row(node(0), 8, 7) + "," + row(node(1), 1, 0) + "," + row(node(2), 14, 14)
+	if e, ok := sign(good); !ok || alarmed(e, loops.AlarmParticipationDiffers) {
+		t.Fatalf("signed %v, alarms %v", ok, e.L.Alarms)
+	}
+}
+
+// The expected lines are the contract's own (contracts/credits, Accounting.close run with the fixtures of
+// tests/unit/rewards/AccountingTest.java): members 0..n-1 with csReturn key(3, 100+i), payees key(6, i).
+func TestPayoutSplitAsTheContractPays(t *testing.T) {
+	t.Parallel()
+	key := func(s string) [32]byte {
+		b, err := base58.Decode(s)
+		must(t, err)
+		return [32]byte(b)
+	}
+	const (
+		payeeBig   = "74QzxQaDtHsSjFbix8wz6XL6LJFS6sNdRRu4JJ1s8SKC"
+		payeeSmall = "74QzxQapV4yyVbWSKvvTqgw1ZeXYAHTqCtRTyU3FTpA6"
+	)
+	cs := []string{"74NM51TzRZXykDRf4jV6CTFFQj5nKAV3J5Bv4rJUJMAA", "74NM51Ub2LeWWZLNSXTZwcrAe5MtNaaF5XiKk2Krdj14",
+		"74NM51VBd7m3GuF5pKS3gnT5sRdzRzfSrzEjRCMEy6qx", "74NM51VnDtsa3F9oC7QXRx416mv6VQkeeSm96NNdJUgr",
+		"74NM51WNpfz6ob4WZuP1B7evL8CCYpqrRuHYmYQ1drXk", "74NM51WyRT6dZvyDwhMUvHFqZUUJcEw4DMoxSiRPyENe",
+		"74NM51Xa2EDALGswKVKxfSrknpkQff2FzpLN7tSnJcDY", "74NM51YAd1Kh6cnehHJSQcTg2B2Wj57TnGrmo4UAdz4S",
+		"74NM51YmDnSDrxhN55Gv9n4bFXJcnVCfZjPBUEVYyMuL", "74NM51ZMpZYkdJc5SsFPtwfWUsaiquHsMBub9QWwJjkE",
+		"74NM51ZxRLfHPeWnpfDse7GRiDrpuKP58eRzpaYKe7b8", "74NM51aZ27mp9zRWCTCMPGsLwa8vxjUGv6xQVkZhyVS2",
+		"74NM51b9cttLvLLDaFAq8SUGAvR329ZUhZUpAvb6JsGv", "74NM51bkDfzsggEvx39Jsc5BQGh95ZegV21Dr6cUeF7p"}
+	members := func(n int, done func(i int) (uint64, uint64)) loops.RewardInputs {
+		in := loops.RewardInputs{Epoch: 0, EpochStartMs: 1000, OwnerPpm: 200_000}
+		var part []cert.PartEntry
+		for i := range n {
+			node := [32]byte{0: 2, 31: byte(i + 1)}
+			d, x := done(i)
+			part = append(part, cert.PartEntry{NodeWallet: node, Done: d, Expected: x})
+			in.Members = append(in.Members, loops.RewardMember{NodeWallet: node, Active: true, CsReturn: key(cs[i])})
+		}
+		in.Participation = [][]cert.PartEntry{part}
+		return in
+	}
+	full := func(int) (uint64, uint64) { return 10, 10 }
+	check := func(name string, in loops.RewardInputs, want map[string]uint64) {
+		t.Helper()
+		parts, err := loops.PayoutParts(contracts.Accounting{}, in)
+		must(t, err)
+		got := map[string]uint64{}
+		for _, row := range strings.Split(strings.Join(parts, ","), ",") {
+			w, v, _ := strings.Cut(row, ":")
+			n, err := strconv.ParseUint(v, 10, 64)
+			must(t, err)
+			got[w] = n
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("%s: %v", name, got)
+		}
+	}
+	// uneven stakes 3:1
+	in := members(3, full)
+	in.Members[0].Payees = []cert.Payee{{Wallet: key(payeeBig), WholeCS: 3}, {Wallet: key(payeeSmall), WholeCS: 1}}
+	check("uneven", in, map[string]uint64{cs[0]: 66_666_667, cs[1]: 333_333_333, cs[2]: 333_333_333,
+		payeeBig: 200_000_000, payeeSmall: 66_666_666})
+	// dust: a payee of 1 beside 10^12 gets nothing, its part is csReturn's
+	in = members(14, full)
+	in.Members[0].Payees = []cert.Payee{{Wallet: key(payeeSmall), WholeCS: 1_000_000_000_000}, {Wallet: key(payeeBig), WholeCS: 1}}
+	want := map[string]uint64{cs[0]: 14_285_715, payeeSmall: 57_142_856}
+	for _, w := range cs[1:] {
+		want[w] = 71_428_571
+	}
+	check("dust", in, want)
+	// no Payees, 12 of 14 eligible: below 80 % and joined during the epoch get nothing
+	in = members(14, func(i int) (uint64, uint64) {
+		switch i {
+		case 0, 1:
+			return 8, 10
+		case 2:
+			return 79, 100
+		case 3:
+			return 0, 0
+		}
+		return 10, 10
+	})
+	in.Members[13].JoinedMs = 1001
+	want = map[string]uint64{}
+	for i, w := range cs {
+		if i != 2 && i != 13 {
+			want[w] = 83_333_333
+		}
+	}
+	check("no payees", in, want)
+}
+
+// A report counted and then possibly lost with a replaced block is read again once, and sent again.
+func TestAttestReportReadAgainAfterAReplacedBlock(t *testing.T) {
+	c := attestCluster(t, 4)
+	c.atDayTime(t, 10*time.Minute)
+	e := c.Envs[0]
+	yesterday := c.today() - 1
+	e.reports(t, 5)
+	sent := func() (n int) {
+		periods, _ := c.attestCalls(t, 0, "participation")
+		for _, d := range periods {
+			if d == yesterday {
+				n++
+			}
+		}
+		return n
+	}
+	c.advance(t, 2*time.Hour)
+	e.reports(t, 3)
+	if sent() != 1 {
+		t.Fatalf("%d reports", sent())
+	}
+	lost, slot := true, uint8(0)
+	cond, err := e.Ten.Attest.Conditions(ctx, c.relayerOf(t, 0).ID)
+	must(t, err)
+	slot = cond.Slot
+	replace := func() {
+		e.refresh(t)
+		c.W.ReplaceCreditsBlock(e.L.Health.Head)
+		c.advance(t, 2*time.Hour)
+	}
+	e.L.Ten.Attest = evictedAttest{attestAPI: e.Ten.Attest, slot: slot, on: &lost}
+	replace()
+	e.reports(t, 1)
+	lost = false
+	e.reports(t, 1)
+	if sent() != 2 {
+		t.Fatalf("%d reports after a replaced block", sent())
+	}
+	// once: a second replaced block sends nothing
+	c.advance(t, 2*time.Hour)
+	e.reports(t, 2)
+	lost = true
+	replace()
+	e.reports(t, 2)
+	if sent() != 2 {
+		t.Fatalf("%d reports after a second one", sent())
 	}
 }

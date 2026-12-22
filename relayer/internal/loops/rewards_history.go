@@ -3,6 +3,9 @@ package loops
 // What Rewards and Mint were given, read from their own call histories on the relayer's node: the archive of the
 // re-derivations of Decision 14 for the participation of Mint (source 9) and for the Payout parts. A contract keeps
 // none of these inputs once it has used them.
+//
+// A history is read from its first call on, oldest first, a bounded number of pages a step. What is stored is only what
+// an open epoch still needs, with the place reached, so that a restart goes on from there.
 
 import (
 	"context"
@@ -30,14 +33,19 @@ import (
 const (
 	rwInputsMint    = "rewards-inputs/mint"
 	rwInputsRewards = "rewards-inputs/rewards"
-	// rwScanPages bounds the pages of 100 rows of one step.
+	// rwScanPages bounds the reads of one step, of rwScanRows rows each.
 	rwScanPages = 20
+	rwScanRows  = 100
+	// rwCheckpointBlocks is how far the place reached moves before the kept state to go back to is renewed.
+	rwCheckpointBlocks = 1000
 	// rwWitnessMs is how long after a mint a signature still counts for participation (Witness.PART_MS), and how long
 	// after its end an epoch closes.
 	rwWitnessMs = 600_000
-	// rwKeptEpochs is how far back the events of an epoch are kept.
-	rwKeptEpochs    = 3
-	rwMaxWallets    = 64
+	// rwKeptEpochs is how far back the inputs of an epoch are kept.
+	rwKeptEpochs = 3
+	rwMaxWallets = 64
+	// rwSeqWindow bounds the status seqs remembered.
+	rwSeqWindow     = 4096
 	rwOwnerDefault  = 200_000
 	rwOwnerMax      = 500_000
 	rwRaiseDelayMs  = 7 * 86_400_000
@@ -47,81 +55,156 @@ const (
 	rwCountMints    = "mints"
 )
 
-// The kinds of rwEvent.
-const (
-	rwMint          = "mint"
-	rwReport        = "report"
-	rwParticipation = "participation"
-	rwPayees        = "payees"
-	rwStatus        = "status"
-	rwOwner         = "owner"
-	rwClose         = "close"
-	rwSet           = "set" // the copy's signer set applied by Genesis or SignerSet
-)
-
-// rwEvent is one successful call that gave an input.
-type rwEvent struct {
-	ID     credits.TxID
-	TimeMs int64
-	Kind   string
-	Epoch  uint64     `json:",omitempty"`
-	Source uint8      `json:",omitempty"` // of a participation
-	Wallet [32]byte   `json:",omitempty"` // the member of a payees list, the wallet of a status
-	Seq    uint64     `json:",omitempty"` // of a status
-	Status uint8      `json:",omitempty"`
-	Cs     [32]byte   `json:",omitempty"` // csReturn of a status
-	Text   string     `json:",omitempty"` // payload, or the value of ownerShare
-	Mint   uint64     `json:",omitempty"` // deposit id
-	Hash   [32]byte   `json:",omitempty"` // of the Mint data
-	Nonce  uint64     `json:",omitempty"` // of Mint's set at the call
-	Who    [][32]byte `json:",omitempty"` // the node wallets whose signatures the call carried
-	// Members is the set of a set event, of nonce Nonce.
-	Members []cert.Member `json:",omitempty"`
+// rwAnchor names the last row read.
+type rwAnchor struct {
+	ID, StartTx credits.TxID
+	Kind        credits.TxKind
+	Method      string
+	Source      [32]byte
 }
 
-// rwHistory is one contract's inputs.
-type rwHistory struct {
-	Position credits.Position
-	Events   []rwEvent
+func anchorOf(r credits.ContractTx) rwAnchor {
+	return rwAnchor{ID: r.ID, StartTx: r.StartTx, Kind: r.Kind, Method: r.Method, Source: r.Source}
+}
+
+// rwSignerSet is the copy's current set.
+type rwSignerSet struct {
+	Nonce   uint64
+	Members []cert.Member
+}
+
+// rwStatusRec is Rewards' mirror record of a wallet.
+type rwStatusRec struct {
+	Seq    uint64
+	Status uint8
+	Cs     [32]byte
+}
+
+type rwRaise struct {
+	DueMs int64
+	Value uint64
+}
+
+// rwEpoch is what Rewards holds for an epoch, and the inputs of its close as of the first call that closed it.
+type rwEpoch struct {
+	Parts  map[uint8]string  `json:",omitempty"` // participation payload by source
+	Payees map[string]string `json:",omitempty"` // payload by member (base58)
+	Inputs *RewardInputs     `json:",omitempty"`
+	// Changed: a set or a status changed after Inputs were taken; Unsure: and a call of the close came after that.
+	Changed, Unsure bool `json:",omitempty"`
+}
+
+// rwMintEpoch are the counts of an open Mint epoch.
+type rwMintEpoch struct {
+	Expected uint64
+	Done     map[string]uint64 // by node wallet (base58)
+	// Last are its newest mints, for the call that wakes a quiet Mint.
+	Last []rwMintID
+}
+
+type rwMintID struct {
+	ID   uint64
+	Hash [32]byte
+}
+
+// rwLastMints bounds rwMintEpoch.Last.
+const rwLastMints = 8
+
+// rwRecord is a mint whose signatures still count.
+type rwRecord struct {
+	Epoch  uint64
+	TimeMs int64
+	Hash   [32]byte
+	Nonce  uint64
+	Frozen bool
+	Mask   map[string]bool
+}
+
+// rwState is one contract's inputs, up to the row Last.
+type rwState struct {
+	Last rwAnchor
+	// Offset is where Last was last seen, from the newest row; Low and High bound the search of the number of rows
+	// while nothing is read.
+	Offset    int64
+	Low, High int64
+	Searching bool
+	Missed    int // reads in a row that did not show Last where the history should
+	// Open are the calls whose state row is not read yet, in history order.
+	Open []credits.ContractTx `json:",omitempty"`
+
+	Set    *rwSignerSet `json:",omitempty"`
+	Joined map[string]int64
+	Status map[string]rwStatusRec
+	Seen   map[uint64]bool // status seqs counted
+	MaxSeq uint64
+	Owner  uint64
+	Raise  *rwRaise `json:",omitempty"`
+	Epochs map[uint64]*rwEpoch
+	Mint   map[uint64]*rwMintEpoch
+	Mints  map[uint64]*rwRecord
+	// Built is the rebuilt Participation payload of a closed mint epoch.
+	Built map[uint64]string
 	// Counts are the calls read per channel, all of them, to be compared with the contract's own counters.
 	Counts map[string]uint64
-	Seen   map[uint64]bool // status seqs counted
-	// CloseMs is, of a mint epoch, the time of the first successful call of Mint from its closing time on.
-	CloseMs map[uint64]int64
-	// Built is the rebuilt Participation payload of a mint epoch.
-	Built  map[uint64]string
-	LastMs int64 // of the newest call read
-	// Complete: the last pass read to its end; Unsettled is the block of the oldest call without an outcome (0 none)
-	// and Waiting the successful ones per channel.
-	Complete  bool
-	Unsettled int64
-	Waiting   map[string]uint64
+	LastMs int64 // of the newest call applied
+	// Uncertain is the newest replaced block seen at the last read.
+	Uncertain int64
+	// Complete: the last step reached the end of the deep rows; Waiting are the successful calls above them or still
+	// open, per channel.
+	Complete bool
+	Waiting  map[string]uint64 `json:"-"`
 }
 
-func (e *Env) loadHistory(key string) (rwHistory, error) {
-	var h rwHistory
-	raw, ok, err := e.Store.Report(key)
+// rwStored is the state and, to go back to after a replaced block, an older one.
+type rwStored struct {
+	Now   rwState
+	Check *rwState `json:",omitempty"`
+}
+
+func (s *rwState) init() {
+	if s.Owner == 0 && s.Last == (rwAnchor{}) {
+		s.Owner = rwOwnerDefault
+	}
+	if s.Joined == nil {
+		s.Joined = map[string]int64{}
+	}
+	if s.Status == nil {
+		s.Status = map[string]rwStatusRec{}
+	}
+	if s.Seen == nil {
+		s.Seen = map[uint64]bool{}
+	}
+	if s.Epochs == nil {
+		s.Epochs = map[uint64]*rwEpoch{}
+	}
+	if s.Mint == nil {
+		s.Mint = map[uint64]*rwMintEpoch{}
+	}
+	if s.Mints == nil {
+		s.Mints = map[uint64]*rwRecord{}
+	}
+	if s.Built == nil {
+		s.Built = map[uint64]string{}
+	}
+	if s.Counts == nil {
+		s.Counts = map[string]uint64{}
+	}
+	s.Waiting = map[string]uint64{}
+}
+
+func loadStored(report func(string) ([]byte, bool, error), key string) (rwStored, error) {
+	var st rwStored
+	raw, ok, err := report(key)
 	if err != nil {
-		return h, fmt.Errorf("loops: %w", err)
+		return st, fmt.Errorf("loops: %w", err)
 	}
 	if ok {
-		if err := json.Unmarshal(raw, &h); err != nil {
-			return rwHistory{}, fmt.Errorf("loops: %s: %w", key, errors.Join(store.ErrCorrupt, err))
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return rwStored{}, fmt.Errorf("loops: %s: %w", key, errors.Join(store.ErrCorrupt, err))
 		}
 	}
-	if h.Counts == nil {
-		h.Counts = map[string]uint64{}
-	}
-	if h.Seen == nil {
-		h.Seen = map[uint64]bool{}
-	}
-	if h.CloseMs == nil {
-		h.CloseMs = map[uint64]int64{}
-	}
-	if h.Built == nil {
-		h.Built = map[uint64]string{}
-	}
-	return h, nil
+	st.Now.init()
+	return st, nil
 }
 
 // t0 is the genesis time; ok is false while it is not known.
@@ -141,117 +224,318 @@ func rwEpochStart(ep uint64, t0 int64) int64 {
 	return period.EpochEndMs(ep-1, t0)
 }
 
-// scanInputs goes on with the history of contract t, taking what is deep, and stores what it learnt with its place.
-func (e *Env) scanInputs(ctx context.Context, key string, t cert.Target, scanner *credits.Scanner,
-	t0 int64) (rwHistory, error) {
-	h, err := e.loadHistory(key)
+// rwReader is one step's reading of a history.
+type rwReader struct {
+	e        *Env
+	ctx      context.Context
+	contract [32]byte
+	target   cert.Target
+	t0, deep int64
+	reads    int
+	rows     int64
+}
+
+// rewind goes back to the older state, or to the start.
+func rewind(st *rwStored) {
+	uncertain := st.Now.Uncertain
+	if st.Check != nil {
+		st.Now, st.Check = *st.Check, nil
+	} else {
+		st.Now = rwState{}
+	}
+	st.Now.Uncertain = uncertain
+	st.Now.init()
+}
+
+// readInputs goes on with the history of contract t for one step and stores what it learnt with its place.
+func (e *Env) readInputs(ctx context.Context, key string, t cert.Target, t0 int64) (rwState, error) {
+	st, err := loadStored(e.Store.Report, key)
 	if err != nil {
-		return h, err
+		return rwState{}, err
 	}
 	deep, ok := e.deepSeq()
 	if !ok {
-		h.Complete = false
-		return h, nil
+		st.Now.Complete = false
+		return st.Now, nil
 	}
-	address := e.Cfg.Contracts.Rewards
-	if t == cert.TargetMint {
-		address = e.Cfg.Contracts.Mint
+	// a block replaced at or below the place reached: what was read from there on is in doubt
+	if u := e.Health.Uncertain(); u != st.Now.Uncertain {
+		if st.Now.Last != (rwAnchor{}) && u <= st.Now.Last.ID.Seq {
+			if st.Check != nil && u <= st.Check.Last.ID.Seq {
+				st.Check = nil
+			}
+			rewind(&st)
+		}
+		st.Now.Uncertain = u
 	}
-	scanner.History, scanner.Contract, scanner.MaxPages = e.Chain, key32(address), rwScanPages
-	scanner.Want = func(r credits.ContractTx) bool { return r.Kind == credits.KindCall && !r.Malformed }
-	got, err := scanner.Scan(ctx, h.Position, deep)
+	before, err := json.Marshal(st.Now)
 	if err != nil {
-		h.Complete = false
-		return h, fmt.Errorf("loops: history of %s: %w", t, err)
+		return rwState{}, fmt.Errorf("loops: %w", err)
 	}
-	if !got.Complete {
-		h.Complete = false
-		return h, nil
+	r := &rwReader{e: e, ctx: ctx, target: t, t0: t0, deep: deep, reads: rwScanPages, rows: rwScanRows,
+		contract: key32(e.Cfg.Contracts.Rewards)}
+	if t == cert.TargetMint {
+		r.contract = e.mintAddress()
 	}
-	for _, c := range got.Calls {
-		// a call whose state row never came changed nothing
-		if !c.Known {
-			continue
+	if e.HistoryPages > 0 {
+		r.reads = e.HistoryPages
+	}
+	if e.HistoryRows > 1 {
+		r.rows = int64(min(e.HistoryRows, rwScanRows))
+	}
+	lost, err := r.run(&st.Now)
+	if err != nil {
+		st.Now.Complete = false
+		return st.Now, fmt.Errorf("loops: history of %s: %w", t, err)
+	}
+	if lost {
+		rewind(&st)
+	} else {
+		var old rwState
+		from := int64(0)
+		if st.Check != nil {
+			from = st.Check.Last.ID.Seq
 		}
-		if t == cert.TargetMint {
-			e.mintCall(&h, c.ContractTx, t0)
+		if err := json.Unmarshal(before, &old); err != nil {
+			return rwState{}, fmt.Errorf("loops: %w", err)
+		}
+		if old.Last != (rwAnchor{}) && old.Last.ID.Seq >= from+rwCheckpointBlocks {
+			st.Check = &old
+		}
+	}
+	return st.Now, e.saveState(key, st)
+}
+
+func (r *rwReader) page(offset, limit int64) ([]credits.ContractTx, error) {
+	r.reads--
+	rows, err := r.e.Chain.ContractTxs(r.ctx, r.contract, offset, limit)
+	if err != nil {
+		return nil, fmt.Errorf("loops: %w", err)
+	}
+	return rows, nil
+}
+
+// run reads while the step's budget lasts; lost reports that the history no longer holds the row Last.
+func (r *rwReader) run(s *rwState) (lost bool, err error) {
+	s.Complete = false
+	for r.reads > 0 {
+		var fresh []credits.ContractTx // newer than Last, oldest first
+		var top int64                  // the offset of the newest of them
+		if s.Last == (rwAnchor{}) {
+			rows, from, err := r.oldest(s)
+			if err != nil || rows == nil {
+				return false, err
+			}
+			fresh, top = rows, from
 		} else {
-			rewardsCall(&h, c.ContractTx)
+			from := max(s.Offset-r.rows+1, 0)
+			rows, err := r.page(from, r.rows)
+			if err != nil {
+				return false, err
+			}
+			i := slices.IndexFunc(rows, func(x credits.ContractTx) bool { return anchorOf(x) == s.Last })
+			switch {
+			case i == 0 && from == 0:
+				s.Offset, s.Missed = 0, 0
+				return false, r.finish(s)
+			case i == 0:
+				s.Offset, s.Missed = from, 0
+				continue
+			case i > 0:
+				s.Missed = 0
+				fresh, top = rows[:i], from
+			case len(rows) > 0 && oldestSeq(rows) > s.Last.ID.Seq:
+				s.Offset += r.rows - 1 // further down, page by page
+				continue
+			case s.Offset == 0:
+				return true, nil // the history ends below the place reached
+			default:
+				if s.Missed++; s.Missed > 3 {
+					return true, nil
+				}
+				if len(rows) == 0 || newestSeq(rows) < s.Last.ID.Seq {
+					s.Offset = max(from-1, 0)
+				} else {
+					s.Offset += r.rows / 2 // rows of the same blocks across two pages
+				}
+				continue
+			}
 		}
-		h.LastMs = max(h.LastMs, c.TimeMs)
+		slices.Reverse(fresh)
+		for k, row := range fresh {
+			if row.ID.Seq > r.deep {
+				return false, r.finish(s)
+			}
+			r.apply(s, row)
+			s.Last, s.Offset = anchorOf(row), top+int64(len(fresh)-1-k)
+		}
+		if top == 0 {
+			return false, r.finish(s)
+		}
 	}
-	h.Position, h.Complete, h.Unsettled, h.Waiting = got.Position, true, 0, map[string]uint64{}
-	for _, c := range got.Pending {
-		if h.Unsettled == 0 || c.ID.Seq < h.Unsettled {
-			h.Unsettled = c.ID.Seq
+	return false, nil
+}
+
+func oldestSeq(rows []credits.ContractTx) int64 {
+	out := rows[0].ID.Seq
+	for _, x := range rows {
+		out = min(out, x.ID.Seq)
+	}
+	return out
+}
+
+func newestSeq(rows []credits.ContractTx) int64 {
+	out := rows[0].ID.Seq
+	for _, x := range rows {
+		out = max(out, x.ID.Seq)
+	}
+	return out
+}
+
+// oldest is the page that ends the history, newest first, with its offset: the number of rows is found by probes of one
+// row. rows is nil while the search goes on, and empty for an empty history.
+func (r *rwReader) oldest(s *rwState) (rows []credits.ContractTx, from int64, err error) {
+	if !s.Searching {
+		s.Searching, s.Low, s.High = true, 0, -1
+	}
+	// Low rows are known to be there; High is an offset without one, -1 unknown
+	for s.High < 0 || s.Low < s.High {
+		if r.reads <= 0 {
+			return nil, 0, nil
 		}
+		probe := max(2*s.Low, r.rows)
+		if s.High >= 0 {
+			probe = s.Low + (s.High-s.Low)/2
+		}
+		got, err := r.page(probe, 1)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(got) > 0 {
+			s.Low = probe + 1
+		} else {
+			s.High = probe
+		}
+	}
+	from = max(s.Low-r.rows, 0)
+	rows, err = r.page(from, r.rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	below, err := r.page(from+int64(len(rows)), 1)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(below) > 0 {
+		// rows were added meanwhile: the end is further down
+		s.Low, s.High = from+int64(len(rows))+1, -1
+		return nil, 0, nil
+	}
+	s.Searching = false
+	if len(rows) == 0 {
+		s.Complete = true
+		return nil, 0, nil
+	}
+	return rows, from, nil
+}
+
+// finish notes the successful calls that are not applied yet: the open ones and those above the deep rows.
+func (r *rwReader) finish(s *rwState) error {
+	rows, err := r.page(0, r.rows)
+	if err != nil {
+		return err
+	}
+	calls := slices.Clone(s.Open)
+	for _, x := range rows {
+		if x.Kind == credits.KindCall && !x.Malformed && x.ID.Seq > r.deep {
+			calls = append(calls, x)
+		}
+	}
+	for _, c := range calls {
 		if !c.Succeeded() {
 			continue
 		}
-		var w rwHistory
-		w.Counts, w.Seen, w.CloseMs = map[string]uint64{}, map[uint64]bool{}, map[uint64]int64{}
-		if t == cert.TargetMint {
+		if r.target == cert.TargetMint {
 			if c.Method == "mint" {
-				h.Waiting[rwCountMints]++
+				s.Waiting[rwCountMints]++
 			}
 			continue
 		}
-		rewardsCall(&w, c)
-		for k, n := range w.Counts {
-			if k != rwCountStatuses {
-				h.Waiting[k] += n
-			}
-		}
-		for seq := range w.Seen {
-			if !h.Seen[seq] {
-				h.Waiting[rwCountStatuses]++
-			}
+		f, ok := relayedFact(c)
+		switch {
+		case ok && f.Type == cert.Participation:
+			s.Waiting[rwCountParts+strings.ToLower(cert.Target(fieldU64(f, 1)).String())]++
+		case ok && f.Type == cert.RelayerStatus && !s.Seen[fieldU64(f, 0)]:
+			s.Waiting[rwCountStatuses]++
 		}
 	}
-	if now := e.View.NowMs; now >= t0 {
-		h.prune(period.Epoch(now, t0), t0)
-	}
-	return h, e.saveState(key, h)
+	s.Complete = true
+	return nil
 }
 
-// prune drops the events of epochs long closed; of the statuses older than that the newest of each wallet stays.
-func (h *rwHistory) prune(cur uint64, t0 int64) {
-	if cur <= rwKeptEpochs {
+// apply takes the next row, oldest first: a call waits for its state row, and the calls are applied in order.
+func (r *rwReader) apply(s *rwState, row credits.ContractTx) {
+	switch {
+	case row.Kind == credits.KindState:
+		for i := range s.Open {
+			if s.Open[i].ID == row.StartTx {
+				s.Open[i].State, s.Open[i].StateTx = credits.StateFailed, row.ID
+				if row.Success {
+					s.Open[i].State = credits.StateSuccess
+				}
+			}
+		}
+	case row.Kind == credits.KindCall && !row.Malformed:
+		// the node's own word on the outcome is not taken: only the state row
+		row.State, row.StateTx, row.UserFields = credits.StatePending, credits.TxID{}, nil
+		s.Open = append(s.Open, row)
+	}
+	for len(s.Open) > 0 {
+		c := s.Open[0]
+		// a call whose state row never came, that far into the history, changed nothing
+		if c.StateTx == (credits.TxID{}) && row.ID.Seq-c.ID.Seq <= credits.GiveUpBlocks {
+			return
+		}
+		s.Open = s.Open[1:]
+		if c.State != credits.StateSuccess {
+			continue
+		}
+		if r.target == cert.TargetMint {
+			r.e.mintCall(s, c, r.t0)
+		} else {
+			rewardsCall(s, c, r.t0)
+		}
+		s.LastMs = max(s.LastMs, c.TimeMs)
+		s.prune(c.TimeMs, r.t0)
+	}
+}
+
+// prune drops what no open epoch needs, as of a call at ms.
+func (s *rwState) prune(ms, t0 int64) {
+	for id, x := range s.Mints {
+		if ms-x.TimeMs > rwWitnessMs {
+			delete(s.Mints, id)
+		}
+	}
+	for seq := range s.Seen {
+		if seq+rwSeqWindow < s.MaxSeq {
+			delete(s.Seen, seq)
+		}
+	}
+	if ms < t0 {
 		return
 	}
-	from := rwEpochStart(cur-rwKeptEpochs, t0)
-	newest := map[[32]byte]uint64{}
-	for _, x := range h.Events {
-		if x.Kind == rwStatus && x.TimeMs < from {
-			newest[x.Wallet] = max(newest[x.Wallet], x.Seq)
-		}
-	}
-	h.Events = slices.DeleteFunc(h.Events, func(x rwEvent) bool {
-		switch {
-		case x.TimeMs >= from || x.Kind == rwOwner || x.Kind == rwSet:
-			return false
-		case x.Kind == rwStatus:
-			return x.Seq != newest[x.Wallet]
-		}
-		return true
-	})
-	for ep := range h.CloseMs {
+	cur := period.Epoch(ms, t0)
+	for ep := range s.Epochs {
 		if ep+rwKeptEpochs < cur {
-			delete(h.CloseMs, ep)
-			delete(h.Built, ep)
+			delete(s.Epochs, ep)
 		}
 	}
-}
-
-// add keeps an event in chain order.
-func (h *rwHistory) add(x rwEvent) {
-	i, _ := slices.BinarySearchFunc(h.Events, x.ID, func(a rwEvent, id credits.TxID) int {
-		if a.ID.Seq != id.Seq {
-			return int(a.ID.Seq - id.Seq)
+	for ep := range s.Built {
+		if ep+rwKeptEpochs < cur {
+			delete(s.Built, ep)
 		}
-		return int(a.ID.Index - id.Index)
-	})
-	h.Events = slices.Insert(h.Events, i, x)
+	}
 }
 
 // textParams are n string parameters.
@@ -323,74 +607,159 @@ func rwMembers(payload string) ([]cert.Member, bool) {
 	return out, true
 }
 
-// setRelayed takes a Genesis or SignerSet the copy applied: the contract keeps the current set alone, so the past
-// ones are known from these calls.
-func setRelayed(h *rwHistory, x rwEvent, f cert.Fact) bool {
-	payload := f.Payload
+// setRelayed takes a Genesis or SignerSet the copy applied: the contract keeps the current set alone, and since when
+// each wallet is in it follows from these calls, as in Rewards' Accounting.members.
+func setRelayed(s *rwState, f cert.Fact, ms int64) bool {
+	payload, nonce, joined := f.Payload, uint64(0), ms
 	switch f.Type {
 	case cert.Genesis:
 		payload, _, _ = strings.Cut(payload, "|")
+		joined = 0
 	case cert.SignerSet:
-		x.Nonce = fieldU64(f, 0)
+		nonce = fieldU64(f, 0)
 	default:
 		return false
 	}
 	members, ok := rwMembers(payload)
-	if ok {
-		x.Kind, x.Members = rwSet, members
-		h.add(x)
+	if !ok {
+		return true
 	}
+	since := map[string]int64{}
+	for _, m := range members {
+		k := base58.Encode(m.NodeWallet[:])
+		if old, ok := s.Joined[k]; ok {
+			since[k] = old
+		} else {
+			since[k] = joined
+		}
+	}
+	s.Set, s.Joined = &rwSignerSet{Nonce: nonce, Members: members}, since
+	s.changed()
 	return true
 }
 
-// setBefore is the newest set event among events[:until].
-func setBefore(events []rwEvent, until int) (rwEvent, int, bool) {
-	for i := until - 1; i >= 0; i-- {
-		if events[i].Kind == rwSet {
-			return events[i], i, true
-		}
+// changed marks the closes under way: their inputs were taken before this.
+func (s *rwState) changed() {
+	for _, x := range s.Epochs {
+		x.Changed = x.Changed || x.Inputs != nil
 	}
-	return rwEvent{}, 0, false
+}
+
+// runDue applies the waiting raise once due, as the contract does at the start of each call.
+func (s *rwState) runDue(ms int64) {
+	if s.Raise != nil && s.Raise.DueMs <= ms {
+		s.Owner, s.Raise = s.Raise.Value, nil
+	}
+}
+
+// decideOwner takes an ownerShare decision applied at ms: a cut at once, a raise 7 days later, and either one takes
+// the place of a raise still waiting.
+func (s *rwState) decideOwner(value string, ms int64) {
+	s.runDue(ms)
+	v, err := units.ParseCS(value)
+	if err != nil || v < 0 || v > rwOwnerMax {
+		return
+	}
+	s.Raise = nil
+	if uint64(v) > s.Owner {
+		s.Raise = &rwRaise{DueMs: ms + rwRaiseDelayMs, Value: uint64(v)}
+		return
+	}
+	s.Owner = uint64(v)
+}
+
+func (s *rwState) epoch(ep uint64) *rwEpoch {
+	x := s.Epochs[ep]
+	if x == nil {
+		x = &rwEpoch{Parts: map[uint8]string{}, Payees: map[string]string{}}
+		s.Epochs[ep] = x
+	}
+	if x.Parts == nil {
+		x.Parts = map[uint8]string{}
+	}
+	if x.Payees == nil {
+		x.Payees = map[string]string{}
+	}
+	return x
+}
+
+// closeCall takes a successful closeAccounting: the first one of an epoch fixes its inputs.
+func (s *rwState) closeCall(ep uint64, ms, t0 int64) {
+	s.runDue(ms)
+	x := s.epoch(ep)
+	if x.Inputs != nil {
+		x.Unsure = x.Unsure || x.Changed
+		return
+	}
+	if s.Set == nil {
+		return
+	}
+	in := &RewardInputs{Epoch: ep, EpochStartMs: rwEpochStart(ep, t0), OwnerPpm: s.Owner}
+	sources := make([]uint8, 0, len(x.Parts))
+	for src := range x.Parts {
+		sources = append(sources, src)
+	}
+	slices.Sort(sources)
+	for _, src := range sources {
+		entries, err := rwEntries(x.Parts[src])
+		if err != nil {
+			return
+		}
+		in.Participation = append(in.Participation, entries)
+	}
+	for _, m := range s.Set.Members {
+		k := base58.Encode(m.NodeWallet[:])
+		member := RewardMember{NodeWallet: m.NodeWallet, JoinedMs: s.Joined[k]}
+		if st, ok := s.Status[k]; ok {
+			member.Active, member.CsReturn = st.Status == rwActive, st.Cs
+		}
+		var err error
+		if member.Payees, err = rwPayeeList(x.Payees[k]); err != nil {
+			return
+		}
+		in.Members = append(in.Members, member)
+	}
+	x.Inputs = in
 }
 
 // rewardsCall takes one successful call of Rewards.
-func rewardsCall(h *rwHistory, c credits.ContractTx) {
-	x := rwEvent{ID: c.ID, TimeMs: c.TimeMs}
+func rewardsCall(s *rwState, c credits.ContractTx, t0 int64) {
 	if c.Method == "closeAccounting" {
-		if len(c.Params) == 1 && c.Params[0] != nil && c.Params[0].VLong != nil && *c.Params[0].VLong >= 0 {
-			x.Kind, x.Epoch = rwClose, uint64(*c.Params[0].VLong)
-			h.add(x)
+		if len(c.Params) == 1 && c.Params[0] != nil && c.Params[0].VLong != nil && *c.Params[0].VLong >= 0 &&
+			c.TimeMs >= t0 {
+			s.closeCall(uint64(*c.Params[0].VLong), c.TimeMs, t0)
 		}
 		return
 	}
 	f, ok := relayedFact(c)
-	if !ok || setRelayed(h, x, f) {
+	if !ok || setRelayed(s, f, c.TimeMs) {
 		return
 	}
 	switch f.Type {
 	case cert.Participation:
 		src := fieldU64(f, 1)
-		x.Kind, x.Epoch, x.Source, x.Text = rwParticipation, fieldU64(f, 0), uint8(src), f.Payload
-		h.Counts[rwCountParts+strings.ToLower(cert.Target(src).String())]++
+		s.epoch(fieldU64(f, 0)).Parts[uint8(src)] = f.Payload
+		s.Counts[rwCountParts+strings.ToLower(cert.Target(src).String())]++
 	case cert.Payees:
-		x.Kind, x.Epoch, x.Wallet, x.Text = rwPayees, fieldU64(f, 0), fieldWord(f, 1), f.Payload
+		w := fieldWord(f, 1)
+		s.epoch(fieldU64(f, 0)).Payees[base58.Encode(w[:])] = f.Payload
 	case cert.RelayerStatus:
-		x.Kind, x.Seq, x.Wallet = rwStatus, fieldU64(f, 0), fieldWord(f, 2)
-		x.Status, x.Cs = uint8(fieldU64(f, 3)), fieldWord(f, 4)
-		if !h.Seen[x.Seq] {
-			h.Seen[x.Seq] = true
-			h.Counts[rwCountStatuses]++
+		seq, w := fieldU64(f, 0), fieldWord(f, 2)
+		if !s.Seen[seq] {
+			s.Seen[seq], s.MaxSeq = true, max(s.MaxSeq, seq)
+			s.Counts[rwCountStatuses]++
+		}
+		k := base58.Encode(w[:])
+		if old, ok := s.Status[k]; !ok || seq > old.Seq {
+			s.Status[k] = rwStatusRec{Seq: seq, Status: uint8(fieldU64(f, 3)), Cs: fieldWord(f, 4)}
+			s.changed()
 		}
 	case cert.Decision:
 		key, value, _ := strings.Cut(f.Payload, "|")
-		if f.Fields[1] != rwKindParam || key != "ownerShare" {
-			return
+		if f.Fields[1] == rwKindParam && key == "ownerShare" {
+			s.decideOwner(value, c.TimeMs)
 		}
-		x.Kind, x.Text = rwOwner, value
-	default:
-		return
 	}
-	h.add(x)
 }
 
 // rwSets reads Registry's past signer sets once each: it keeps them, the copies keep only their current one.
@@ -448,170 +817,162 @@ func mintFactOf(c credits.ContractTx) (f cert.Fact, sigs [][65]byte, ok bool) {
 	return f, sigs, len(sigs) > 0
 }
 
-// mintCall takes one successful call of Mint: a set change, a mint, a witness report, and for any call the closing of
-// epochs.
-func (e *Env) mintCall(h *rwHistory, c credits.ContractTx, t0 int64) {
-	if c.TimeMs-rwWitnessMs >= t0 {
-		// an open epoch closes at the first call from its end + 10 minutes on; at most two are open
-		for back := uint64(1); back <= 2; back++ {
-			if cur := period.Epoch(c.TimeMs-rwWitnessMs, t0); cur >= back {
-				if old, ok := h.CloseMs[cur-back]; !ok || c.TimeMs < old {
-					h.CloseMs[cur-back] = c.TimeMs
-				}
+// mintClose closes the epochs ended 10 minutes before ms, with the set in force then: the lazy step of a call runs
+// before what the call does.
+func (s *rwState) mintClose(ms, t0 int64) {
+	if ms-rwWitnessMs < t0 {
+		return
+	}
+	cur := period.Epoch(ms-rwWitnessMs, t0)
+	for back := uint64(1); back <= 2 && back <= cur; back++ {
+		if _, open := s.Mint[cur-back]; !open {
+			if _, built := s.Built[cur-back]; !built {
+				s.Built[cur-back] = "" // an epoch without a mint has no record
 			}
 		}
 	}
+	for ep, x := range s.Mint {
+		if ep >= cur {
+			continue
+		}
+		delete(s.Mint, ep)
+		if s.Set != nil {
+			s.Built[ep] = buildMint(s.Set.Members, x)
+		}
+	}
+}
+
+// buildMint is the Participation payload of a mint epoch as Mint's Witness makes it: per member of the copy at the
+// closing call, then the other counted wallets by their base58 text, each with its done and the mints of the epoch.
+func buildMint(members []cert.Member, x *rwMintEpoch) string {
+	var rows []string
+	seen := map[string]bool{}
+	add := func(w string) {
+		if len(seen) < rwMaxWallets && !seen[w] {
+			seen[w] = true
+			rows = append(rows, w+":"+strconv.FormatUint(x.Done[w], 10)+":"+strconv.FormatUint(x.Expected, 10))
+		}
+	}
+	for _, m := range members {
+		add(base58.Encode(m.NodeWallet[:]))
+	}
+	others := make([]string, 0, len(x.Done))
+	for w := range x.Done {
+		others = append(others, w)
+	}
+	slices.Sort(others)
+	for _, w := range others {
+		add(w)
+	}
+	return strings.Join(rows, ",")
+}
+
+// count gives w one signature of epoch ep, if that epoch is still open.
+func (s *rwState) count(ep uint64, w string) {
+	x := s.Mint[ep]
+	if x == nil {
+		return
+	}
+	if _, ok := x.Done[w]; ok || len(x.Done) < rwMaxWallets {
+		x.Done[w]++
+	}
+}
+
+// mintCall takes one successful call of Mint: the closing of epochs, then a set change, a mint or a witness report.
+func (e *Env) mintCall(s *rwState, c credits.ContractTx, t0 int64) {
+	s.mintClose(c.TimeMs, t0)
 	if f, ok := relayedFact(c); ok {
-		setRelayed(h, rwEvent{ID: c.ID, TimeMs: c.TimeMs}, f)
+		setRelayed(s, f, c.TimeMs)
 		return
 	}
 	if c.Method != "mint" && c.Method != "reportMintSigs" {
 		return
 	}
 	if c.Method == "mint" {
-		h.Counts[rwCountMints]++
+		s.Counts[rwCountMints]++
 	}
 	f, sigs, ok := mintFactOf(c)
-	set, _, known := setBefore(h.Events, len(h.Events))
-	if !ok || !known || c.TimeMs < t0 {
+	if !ok || s.Set == nil || c.TimeMs < t0 {
 		return
 	}
 	digest := cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e))
-	x := rwEvent{ID: c.ID, TimeMs: c.TimeMs, Kind: rwReport, Mint: fieldU64(f, 0), Hash: f.StructHash(e.bridge()),
-		Nonce: set.Nonce}
-	if c.Method == "mint" {
-		x.Kind, x.Epoch = rwMint, period.Epoch(c.TimeMs, t0)
-	}
+	var who []string
 	for _, sig := range sigs {
 		signer, err := eip712.Recover(digest, sig)
 		if err != nil {
 			continue
 		}
-		i := slices.IndexFunc(set.Members, func(m cert.Member) bool { return m.Signer == signer })
-		if i >= 0 && !slices.Contains(x.Who, set.Members[i].NodeWallet) {
-			x.Who = append(x.Who, set.Members[i].NodeWallet)
+		i := slices.IndexFunc(s.Set.Members, func(m cert.Member) bool { return m.Signer == signer })
+		if i < 0 {
+			continue
+		}
+		who = append(who, base58.Encode(s.Set.Members[i].NodeWallet[:]))
+	}
+	id, hash := fieldU64(f, 0), f.StructHash(e.bridge())
+	if c.Method == "mint" {
+		ep := period.Epoch(c.TimeMs, t0)
+		x := s.Mint[ep]
+		if x == nil {
+			x = &rwMintEpoch{Done: map[string]uint64{}}
+			s.Mint[ep] = x
+		}
+		x.Expected++
+		if x.Last = append(x.Last, rwMintID{id, hash}); len(x.Last) > rwLastMints {
+			x.Last = x.Last[1:]
+		}
+		r := &rwRecord{Epoch: ep, TimeMs: c.TimeMs, Hash: hash, Nonce: s.Set.Nonce, Mask: map[string]bool{}}
+		s.Mints[id] = r
+		for _, w := range who {
+			if !r.Mask[w] {
+				r.Mask[w] = true
+				s.count(ep, w)
+			}
+		}
+		return
+	}
+	r := s.Mints[id]
+	if r == nil {
+		return
+	}
+	if r.Nonce != s.Set.Nonce {
+		r.Nonce, r.Mask, r.Frozen = s.Set.Nonce, map[string]bool{}, true
+	}
+	if r.Mask == nil {
+		r.Mask = map[string]bool{}
+	}
+	if hash != r.Hash {
+		return
+	}
+	for _, w := range who {
+		if !r.Mask[w] {
+			r.Mask[w] = true
+			if !r.Frozen && c.TimeMs-r.TimeMs <= rwWitnessMs {
+				s.count(r.Epoch, w)
+			}
 		}
 	}
-	h.add(x)
 }
 
-// buildMint is the Participation payload of a mint epoch as Mint's Witness makes it: per member of the copy at the
-// closing call, then the other counted wallets by their base58 text, its signatures within 10 minutes of a mint, by
-// the copy of that time, and the mints of the epoch as expected. "" for an epoch without a mint; ok is false without
-// the set of the closing call.
-func buildMint(h *rwHistory, ep uint64) (payload string, ok bool) {
-	type record struct {
-		x      rwEvent
-		mask   map[[32]byte]bool
-		nonce  uint64
-		frozen bool
-	}
-	records := map[uint64]*record{}
-	done := map[[32]byte]uint64{}
-	count := func(w [32]byte) {
-		if _, ok := done[w]; ok || len(done) < rwMaxWallets {
-			done[w]++
-		}
-	}
-	expected := uint64(0)
-	for _, x := range h.Events {
-		switch x.Kind {
-		case rwMint:
-			if x.Epoch != ep {
-				continue
-			}
-			r := &record{x: x, mask: map[[32]byte]bool{}, nonce: x.Nonce}
-			records[x.Mint] = r
-			expected++
-			for _, w := range x.Who {
-				r.mask[w] = true
-				count(w)
-			}
-		case rwReport:
-			r := records[x.Mint]
-			if r == nil {
-				continue
-			}
-			if r.nonce != x.Nonce {
-				r.nonce, r.mask, r.frozen = x.Nonce, map[[32]byte]bool{}, true
-			}
-			if x.Hash != r.x.Hash {
-				continue
-			}
-			for _, w := range x.Who {
-				if !r.mask[w] {
-					r.mask[w] = true
-					if !r.frozen && x.TimeMs-r.x.TimeMs <= rwWitnessMs {
-						count(w)
-					}
-				}
-			}
-		}
-	}
-	if expected == 0 {
-		return "", true
-	}
-	// the set before the closing call: the lazy close runs before what that call does
-	i := len(h.Events)
-	for i > 0 && h.Events[i-1].TimeMs >= h.CloseMs[ep] {
-		i--
-	}
-	set, _, known := setBefore(h.Events, i)
-	if !known {
-		return "", false
-	}
-	var rows []string
-	seen := map[[32]byte]bool{}
-	add := func(w [32]byte) {
-		if len(seen) < rwMaxWallets && !seen[w] {
-			seen[w] = true
-			rows = append(rows, base58.Encode(w[:])+":"+strconv.FormatUint(done[w], 10)+":"+
-				strconv.FormatUint(expected, 10))
-		}
-	}
-	for _, m := range set.Members {
-		add(m.NodeWallet)
-	}
-	others := map[string][32]byte{}
-	for w := range done {
-		others[base58.Encode(w[:])] = w
-	}
-	for _, k := range rwSortedKeys(others) {
-		add(others[k])
-	}
-	return strings.Join(rows, ","), true
-}
-
-// setsCurrent reports that the newest set of the history is the one the copy holds now.
-func (e *Env) setsCurrent(ctx context.Context, t cert.Target, h rwHistory) (bool, error) {
+// setsCurrent reports that the set of the history is the one the copy holds now.
+func (e *Env) setsCurrent(ctx context.Context, t cert.Target, s rwState) (bool, error) {
 	now, err := e.Ten.Target(t).CopySet(ctx, -1)
 	if err != nil {
 		return false, fmt.Errorf("loops: set of %s: %w", t, err)
 	}
-	set, _, ok := setBefore(h.Events, len(h.Events))
-	return ok && set.Nonce == now.Nonce, nil
+	return s.Set != nil && s.Set.Nonce == now.Nonce, nil
 }
 
 // channelsMatch reports that the history holds as many calls of each channel as the contract counts.
-func (e *Env) channelsMatch(ctx context.Context, t cert.Target, h rwHistory, names ...string) (bool, error) {
+func (e *Env) channelsMatch(ctx context.Context, t cert.Target, s rwState, names ...string) (bool, error) {
 	ends, err := e.Ten.Target(t).Channels(ctx)
 	if err != nil {
 		return false, fmt.Errorf("loops: channels of %s: %w", t, err)
 	}
 	for _, name := range names {
 		i := slices.IndexFunc(ends, func(c contracts.ChannelEnd) bool { return c.Channel == name })
-		if i < 0 || ends[i].Counter != h.Counts[name]+h.Waiting[name] {
+		if i < 0 || ends[i].Counter != s.Counts[name]+s.Waiting[name] {
 			return false, nil
 		}
 	}
 	return true, nil
-}
-
-func rwSortedKeys(m map[string][32]byte) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }

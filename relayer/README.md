@@ -877,12 +877,12 @@ A derivation has three answers. It agrees: the certificate is signed. It contrad
 |---|---|
 | Participation of Mint | the payload rebuilt from Mint's call history (mints, witness reports, set changes) |
 | Participation of Tally | the conditions that can be read: members, `done <= expected`, the sum of `done` against the agreeing submitters of the hourly `getDigests` readings (the whole epoch must have been seen), hash and format |
-| Participation of Attest | nothing yet: no getter shows its reports and penalties, so it is never signed |
+| Participation of Attest | the conditions that can be read: members, `expected <= 14`, `done <= min(expected + 4, 16)`, hash and format (no getter shows its reports and penalties) |
 | Payees | made from the delegations in the first day of the epoch; the first list signed stands |
 | Payout | the split of spec 5.9.4 (`PayoutParts`) over the inputs read from Rewards' call history |
 
-Payees and Participation are relayed from the end of their epoch on and are dropped, with alarm `epoch-expired`, once the following epoch has ended.
+Payees and Participation are relayed from the end of their epoch on and are dropped, with alarm `epoch-expired`, once the following epoch has ended. The alarm ends when a later epoch's certificate of that type is applied, or after one more epoch.
 
-The histories are read with `credits.Scanner` and compared with the contract's channel counters and current signer set; a history that does not match them is an input not at hand.
+Mint's and Rewards' histories are read from their first call, oldest first, at most 20 pages of 100 rows a step. Only what an open epoch needs is stored, with the row reached, so a restart goes on from there. A block replaced at or below that row, or a history that no longer shows it, sends the reading back to an older stored state or to the start. What was read is compared with the contract's channel counters and current signer set; a history that does not match them is an input not at hand. Past sets of a copy are known from the Genesis and SignerSet relays in its history (a copy shows only its current set); the membership checks of Tally and Attest use Registry's sets.
 
 `CloseStep` calls `closeAccounting` at most 5 times a cycle. `SliceStep` calls Token's `register()` once in an hour slot nobody has taken, never while Token is paused. An epoch of Mint that no call has closed is woken by a witness report, at most hourly.

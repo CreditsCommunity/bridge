@@ -173,8 +173,8 @@ type Pipeline struct {
 	self     common.Address
 
 	conflict bool
-	// missed: a certificate of an epoch was dropped because the epoch had moved on.
-	missed bool
+	// missed are, by type, the NotBefore of the newest certificate of an epoch dropped because the epoch had moved on.
+	missed map[cert.Type]int64
 	// expired are the decisions dropped as too old; latest is the highest seq signed of each decision subject.
 	expired      map[id]subjectSeq
 	latest       map[string]uint64
@@ -205,7 +205,7 @@ func New(d Deps) *Pipeline {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, latest: map[string]uint64{},
+	return &Pipeline{d: d, log: log, q: map[id]*entry{}, awaiting: map[id]bool{}, expired: map[id]subjectSeq{}, missed: map[cert.Type]int64{}, latest: map[string]uint64{},
 		unconfigured: map[id]bool{}, down: map[common.Address]int64{},
 		self: d.Signer.Address(), peerBudget: peerBudget, maxQueue: maxQueue}
 }
@@ -519,7 +519,9 @@ func (p *Pipeline) recallExpired(it Item) error {
 			if err != nil {
 				return fmt.Errorf("pipeline: %w", err)
 			}
-			p.missed = p.missed || rec.State == store.RelayFinal && rec.Answer == answerExpired
+			if rec.State == store.RelayFinal && rec.Answer == answerExpired {
+				p.miss(it.Fact.Type, it.NotBefore)
+			}
 		}
 		return nil
 	}
@@ -624,8 +626,11 @@ func (p *Pipeline) Alarms() []string {
 	if p.conflict {
 		out = append(out, AlarmCertConflict)
 	}
-	if p.missed {
-		out = append(out, AlarmEpochExpired)
+	// until a later epoch's certificate of the type is applied, or for one more epoch
+	for _, notBefore := range p.missed {
+		if p.nowMs() < notBefore+2*epochMs {
+			out = append(out, AlarmEpochExpired)
+		}
 	}
 	for _, s := range p.expired {
 		// until the subject's next decision is signed

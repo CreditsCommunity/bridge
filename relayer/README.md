@@ -1010,8 +1010,11 @@ The vault's claims are read from `vault_deploy_block` on, 40 windows of `log_win
 
 A claim that came through another contract has no signatures in the transaction's input. `Env.ClaimCalls` gives the
 calls inside a transaction (`ClaimCall`: target, input, reverted), from a trace (`debug_traceTransaction`) or the
-transaction's own input. Only a trace attributes such a claim: the calls to the vault that were not reverted (a call
-under a reverted one counts as reverted) and fit the event must agree. A wrapper's input is a hint for the prover alone.
+transaction's own input. Each call has its frame type, the contract it ran as, its input and whether it, or a frame
+above it, was reverted. Only a trace attributes such a claim: `CALL` frames run by the vault, not reverted, read at
+offset 0 as the vault reads them, that fit the event, agree, and carry signatures the vault takes (all good, ascending,
+its threshold of its set at the block). A wrapper's input, and a claim further inside a call, is a hint for the prover
+alone.
 A source that does not answer leaves the claim pending; it is asked again. Until a claim that is not Custody's payment,
 or cannot be compared with it, is attributed, no member of the vault's set at that block gets a `BondClear`, and
 `false-claim-unattributed` stands. This includes an honest migration claimed through a wrapper while no trace is wired.

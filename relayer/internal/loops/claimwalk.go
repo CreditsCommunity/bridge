@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 )
@@ -209,9 +210,9 @@ func (e *Env) recoverAll(c eip712.Claim, sigs [][65]byte) (out []claimSig) {
 	return out
 }
 
-// unwrap looks for the call the vault got inside a transaction to another contract. ok is false while no source
-// answers. A trace attributes the claim when the calls to the vault that fit the event and were not reverted agree;
-// anything else found only feeds the prover.
+// unwrap looks for the call the vault got inside a transaction to another contract. ok is false while a source does
+// not answer. Only a trace attributes the claim: the CALL frames that ran the vault, not reverted, decoded as the vault
+// decodes them, must agree and must be ones the vault takes. Whatever else is found only feeds the prover.
 func (e *Env) unwrap(ctx context.Context, x *openClaim) (ok bool) {
 	if e.ClaimCalls == nil {
 		return true
@@ -222,34 +223,69 @@ func (e *Env) unwrap(ctx context.Context, x *openClaim) (ok bool) {
 		return false
 	}
 	ev := x.event()
+	vault := vaultAddress(e)
 	var found eip712.Claim
 	var sigs []claimSig
-	agree, differ := false, false
+	agree, doubt := false, false
+	// the vault's own calls go first, so that no decoy takes their places among the hints
 	for _, call := range calls {
-		c, raw, fit := findClaim(call.Input, ev)
-		if !fit {
+		if !traced || call.Type != "CALL" || call.Reverted || call.Contract != vault {
+			continue
+		}
+		c, raw, err := evm.DecodeVaultCall(call.Input)
+		if err != nil || !fits(c, ev) {
 			continue
 		}
 		signed := e.recoverAll(c, raw)
 		for _, s := range signed {
 			x.hint(c, s)
 		}
-		if !traced || call.Reverted || call.Contract != vaultAddress(e) || !bytes.HasPrefix(call.Input, claimSelector()) {
-			continue
-		}
+		takes, err := e.vaultTakes(ctx, x.Block, len(raw), signed)
 		switch {
-		case len(signed) == 0:
+		case err != nil:
+			e.log().Warn("vault's set", "block", x.Block, "error", err)
+			return false
+		case !takes:
+			doubt = true // the vault ran it, so our reading is wrong
 		case !agree:
 			agree, found, sigs = true, c, signed
 		case eip712.HashStruct(c) != eip712.HashStruct(found) || !sameSigners(sigs, signed):
-			differ = true
+			doubt = true
 		}
 	}
-	if agree && !differ {
+	for _, call := range calls {
+		if c, raw, fit := findClaim(call.Input, ev); fit {
+			for _, s := range e.recoverAll(c, raw) {
+				x.hint(c, s)
+			}
+		}
+	}
+	if agree && !doubt {
 		x.Claim, x.Known, x.Sigs = stored(found), true, sigs
 		x.Unattributed, x.Marked, x.Set, x.Hints = false, false, nil, nil
 	}
 	return true
+}
+
+// vaultTakes reports whether the vault, in block, accepts these signatures, given of them: all good, in ascending order,
+// at least its threshold and no more than its set, all of the set before or after the block's changes.
+func (e *Env) vaultTakes(ctx context.Context, block uint64, given int, signed []claimSig) (bool, error) {
+	if len(signed) != given || !slices.IsSortedFunc(signed, func(a, b claimSig) int { return a.Signer.Cmp(b.Signer) }) {
+		return false, nil
+	}
+	for _, at := range []uint64{block, max(block, 1) - 1} {
+		_, set, err := e.Vault.Signers(ctx, at)
+		if err != nil {
+			return false, err
+		}
+		if len(signed) >= cert.ThresholdsOf(len(set)).T && len(signed) <= len(set) &&
+			!slices.ContainsFunc(signed, func(s claimSig) bool { return !slices.Contains(set, s.Signer) }) &&
+			len(slices.CompactFunc(slices.Clone(signed), func(a, b claimSig) bool { return a.Signer == b.Signer })) ==
+				len(signed) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (x *openClaim) hint(c eip712.Claim, s claimSig) {

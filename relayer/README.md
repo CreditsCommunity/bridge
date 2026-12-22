@@ -791,14 +791,21 @@ copy attests. A value that cannot be read (a source of ours or a candidate's nod
   until `getAttestation` shows this relayer's slot counted. The slot is read with `getConditions` of the own record, a
   paid read, once a day.
 - **Conditions** (kind `conditions`): read in the first hour of the day, one payload a day for every `Applied`,
-  `Active` and `Inactive` relayer, the own entry `uuuu`. **D** from the node's delegations and Attest's parameters
+  `Active` and `Inactive` relayer, the own entry `uuuu`. The reading goes in parts, so that it does not hold the cycle:
+  a step starts at most 8 candidates and none after 5 s, `Active` ones first, then by id; the progress is stored, and
+  what is not read when the hour ends is `u`. **D** from the node's delegations and Attest's parameters
   (`coeff` = 4, not ended, not the node wallet's own). **T** from `getTrust` (paid, once a day each). **F** asks the
-  record's `nodeApi` for 5 old blocks (10 s per call, 20 s per candidate, all candidates at once); only a different
-  or missing block is `0`. The applicant chose that address, so only an address of the public internet that is not
-  this machine's is dialled, checked on the resolved address of every connection, and an answer holds at most 64 KiB;
-  a refused address is `u`. `allow_http_peers` (tests and private networks) opens all addresses, as for peers, with a
+  record's `nodeApi` for 5 old blocks (5 s in all, the candidates of a part at once); only a different or missing
+  block is `0`. The applicant chose that address, so only an address of the public internet that is not this
+  machine's is dialled, checked on the resolved address of every connection, and an answer holds at most 64 KiB; a
+  refused address is `u`. `allow_http_peers` (tests and private networks) opens all addresses, as for peers, with a
   warning in the log. **B** from Bonds: a bond of `bondAmount`, locked, with Registry's current key bound to it.
-  The call is repeated hourly until Attest answers, up to the next day.
+  Attest refuses a whole payload for one id its mirror does not hold as a subject, so just before each send the ids
+  are checked: `getCertDone` of the record's latest `RelayerStatus` (`applied`: held), else the paid `getConditions`.
+  Where neither tells (a failed read, the paid budget spent, 5 s of paid reads in a step), an `Applied` relayer is left
+  out, and an `Active` or `Inactive` one stays until a call of the day was refused. The log names those left out; an
+  empty payload is not sent. The call is repeated hourly until Attest answers, up to the next day; what it recorded
+  stays. Tally's voters chunks and the participation reports are not refused for an unknown wallet.
 - **Voters** (Tally `submitVoters`): the eligibility of every registered voter by the delegation rule, read in the
   first hour of the day, in chunks of 64. Tally shows no pending tallies: a chunk goes again hourly until it is
   answered, and one answered `pending` until `getVoter` shows what was sent.

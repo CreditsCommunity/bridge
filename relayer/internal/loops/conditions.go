@@ -1,6 +1,7 @@
 package loops
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,23 +26,41 @@ const AlarmDelegationExpiring = "delegation-expiring"
 const (
 	// readWindowMs is the first hour of a UTC day, when conditions and voters are read (block time).
 	readWindowMs = 3_600_000
-	// remoteTimeout bounds each exchange with a candidate's node, fullNodeBudget the whole check of one.
-	remoteTimeout  = 10 * time.Second
-	fullNodeBudget = 20 * time.Second
-	maxVoterSends  = 16
-	voterPage      = 100
-	maxVoters      = 1024
+	// The candidates are read in parts, so that the reading does not hold the cycle: one step starts at most
+	// partCandidates of them, and none after defaultPartBudget, which also bounds each full-node check.
+	partCandidates    = 8
+	defaultPartBudget = 5 * time.Second
+	// remoteTimeout bounds each exchange with a candidate's node.
+	remoteTimeout = defaultPartBudget
+	maxVoterSends = 16
+	voterPage     = 100
+	maxVoters     = 1024
 
 	stateConditions = "attest/conditions"
 	stateVoters     = "attest/voters"
 )
 
-// conditionsState is the payload of a day, read once.
+// candidate is a relayer whose conditions are read.
+type candidate struct {
+	ID         uint64
+	NodeWallet [32]byte
+	EvmSigner  common.Address
+	NodeAPI    string
+	Status     uint8
+}
+
+// member reports a relayer that is or was of the signer set (Active or Inactive), not an applicant.
+func (c candidate) member() bool { return c.Status != contracts.RelayerApplied }
+
+// conditionsState is the reading of a day's conditions, and what was done with it.
 type conditionsState struct {
-	Day     uint64
-	Payload string
-	LastMs  int64
-	Done    bool
+	Day        uint64
+	Head       int64       // the first block of the day
+	Candidates []candidate // Active first, then by id
+	Entries    []attest.ConditionEntry
+	LastMs     int64
+	Refused    bool // a call of the day was refused: nothing of ours is recorded by it
+	Done       bool // Attest recorded our payload, which stays
 }
 
 // votersState is the verdicts of a day, read once, and what Tally answered of each chunk.
@@ -159,8 +178,9 @@ func (e *Env) DialCandidate(addr string) credits.Chain {
 }
 
 // ConditionsStep attests the four conditions of every Applied, Active and Inactive relayer (spec 5.9.1, 8.5), its own
-// entry unknown: read in the first hour of the UTC day, one payload a day, sent again hourly until Attest answers,
-// while the day can still be attested (today or yesterday).
+// entry unknown: read in the first hour of the UTC day, a part each step, one payload a day. It is sent again hourly
+// until Attest answers, while the day can still be attested (today or yesterday). Attest refuses a whole payload for
+// one id it does not hold, so each send names only those it holds.
 func (e *Env) ConditionsStep(ctx context.Context) error {
 	e.warnExpiring(ctx)
 	if e.Ten.Attest == nil || e.Ten.Registry == nil || !e.memberOf(cert.TargetAttest) {
@@ -168,102 +188,226 @@ func (e *Env) ConditionsStep(ctx context.Context) error {
 	}
 	now := e.View.NowMs
 	today := uint64(now / dayMillis)
+	reading := now%dayMillis < readWindowMs
 	var st conditionsState
 	if err := e.loadState(stateConditions, &st); err != nil {
 		return err
 	}
-	if st.Day != today && now%dayMillis < readWindowMs {
-		payload, ok, err := e.readConditions(ctx, today)
+	if st.Day != today && reading {
+		started, ok, err := e.startConditions(ctx, today)
 		if err != nil {
 			return err
 		}
 		if ok {
-			st = conditionsState{Day: today, Payload: payload}
+			st = started
 			if err := e.saveState(stateConditions, st); err != nil {
 				return err
 			}
 		}
 	}
-	if st.Payload == "" || st.Done || st.Day+1 < today || st.LastMs != 0 && now-st.LastMs < resendAfterMs {
+	if st.Done || len(st.Candidates) == 0 || len(st.Entries) > len(st.Candidates) || st.Day+1 < today {
+		return nil
+	}
+	if len(st.Entries) < len(st.Candidates) {
+		if st.Day == today && reading {
+			if err := e.readPart(ctx, &st); err != nil {
+				return err
+			}
+		} else {
+			// the hour is over: what is missing is unknown
+			for _, c := range st.Candidates[len(st.Entries):] {
+				st.Entries = append(st.Entries, attest.ConditionEntry{RelayerID: c.ID})
+			}
+		}
+		if err := e.saveState(stateConditions, st); err != nil {
+			return err
+		}
+		if len(st.Entries) < len(st.Candidates) {
+			return nil
+		}
+	}
+	if st.LastMs != 0 && now-st.LastMs < resendAfterMs {
 		return nil
 	}
 	st.LastMs = now
 	if err := e.saveState(stateConditions, st); err != nil {
 		return err
 	}
-	answer, err := e.Ten.Attest.Attest(ctx, st.Day, kindConditions, st.Payload, e.Version)
-	if err != nil {
-		e.log().Warn("attest: conditions not taken", "day", st.Day, "error", err)
+	entries := e.heldEntries(ctx, st)
+	if ctx.Err() != nil {
+		return fmt.Errorf("loops: %w", ctx.Err())
+	}
+	if len(entries) == 0 {
 		return nil
 	}
-	st.Done = answer == "accepted" || strings.HasPrefix(answer, "pending ")
+	answer, err := e.Ten.Attest.Attest(ctx, st.Day, kindConditions, attest.ConditionsPayload(entries), e.Version)
+	if err != nil {
+		e.log().Warn("attest: conditions not taken", "day", st.Day, "error", err)
+		st.Refused = st.Refused || errors.Is(err, contracts.ErrRefused)
+	} else {
+		st.Done = answer == "accepted" || strings.HasPrefix(answer, "pending ")
+	}
 	return e.saveState(stateConditions, st)
 }
 
-// readConditions reads the conditions of day; false while nothing may be read yet. A value that cannot be read is
-// unknown; only Registry's list or this node's own blocks failing put the whole reading off.
-func (e *Env) readConditions(ctx context.Context, day uint64) (string, bool, error) {
+// startConditions lists the candidates of day; false while nothing may be read yet.
+func (e *Env) startConditions(ctx context.Context, day uint64) (conditionsState, bool, error) {
+	var none conditionsState
 	deep, ok := e.deepSeq()
 	if !ok {
-		return "", false, nil
+		return none, false, nil
 	}
 	head, err := attest.FirstBlockAtOrAfter(ctx, e.Chain, int64(day)*dayMillis, e.Health.Head)
 	if err != nil {
-		return "", false, fmt.Errorf("loops: %w", err)
+		return none, false, fmt.Errorf("loops: %w", err)
 	}
 	if head > deep {
-		return "", false, nil // every relayer asks for the same blocks: wait until it is deep
-	}
-	first, err := e.Chain.Block(ctx, head)
-	if err != nil {
-		return "", false, fmt.Errorf("loops: block %d: %w", head, err)
+		return none, false, nil // every relayer asks for the same blocks: wait until it is deep
 	}
 	relayers, err := e.Ten.Registry.Relayers(ctx)
 	if err != nil {
-		return "", false, fmt.Errorf("loops: %w", err)
+		return none, false, fmt.Errorf("loops: %w", err)
 	}
-	relayers = slices.DeleteFunc(relayers, func(r contracts.Relayer) bool { return !attested(r.Status) })
-	if len(relayers) == 0 {
-		return "", false, nil
+	st := conditionsState{Day: day, Head: head}
+	for _, r := range relayers {
+		if attested(r.Status) {
+			st.Candidates = append(st.Candidates, candidate{ID: r.ID, NodeWallet: r.NodeWallet, EvmSigner: r.EvmSigner,
+				NodeAPI: r.NodeAPI, Status: r.Status})
+		}
+	}
+	slices.SortFunc(st.Candidates, func(a, b candidate) int {
+		if x, y := a.Status == contracts.RelayerActive, b.Status == contracts.RelayerActive; x != y {
+			if x {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	if len(st.Candidates) == 0 {
+		return none, false, nil
 	}
 	if e.Cfg.Relayer.AllowHTTPPeers && e.DialRemote == nil {
 		e.log().Warn("attest: allow_http_peers: the full-node check dials any address a candidate names")
 	}
+	return st, true, nil
+}
+
+func (e *Env) partBudget() time.Duration {
+	if e.PartBudget > 0 {
+		return e.PartBudget
+	}
+	return defaultPartBudget
+}
+
+// readPart reads the next candidates of st. A value that cannot be read is unknown; only this node's own block
+// failing puts the part off.
+func (e *Env) readPart(ctx context.Context, st *conditionsState) error {
+	start, budget := time.Now(), e.partBudget()
+	first, err := e.Chain.Block(ctx, st.Head)
+	if err != nil {
+		return fmt.Errorf("loops: block %d: %w", st.Head, err)
+	}
 	rule, ruleOK := e.delegationRule(ctx)
-	entries := make([]attest.ConditionEntry, len(relayers))
+	part := st.Candidates[len(st.Entries):]
+	entries := make([]attest.ConditionEntry, min(len(part), partCandidates))
 	var wg sync.WaitGroup
-	for i, r := range relayers {
-		entries[i].RelayerID = r.ID
-		if r.NodeWallet == e.Self.NodeWallet {
+	n := 0
+	for ; n < len(entries) && (n == 0 || time.Since(start) < budget); n++ {
+		c, out := part[n], &entries[n]
+		out.RelayerID = c.ID
+		if c.NodeWallet == e.Self.NodeWallet {
 			continue // never of oneself
 		}
-		entries[i].D = e.delegationsOf(ctx, r.NodeWallet, rule, ruleOK)
-		trust, err := e.Ten.Attest.Trust(ctx, r.NodeWallet)
+		out.D = e.delegationsOf(ctx, c.NodeWallet, rule, ruleOK)
+		trust, err := e.Ten.Attest.Trust(ctx, c.NodeWallet)
 		switch {
 		case err != nil:
-			e.log().Warn("attest: getTrust", "relayer", r.ID, "error", err)
+			e.log().Warn("attest: getTrust", "relayer", c.ID, "error", err)
 		case trust.Trusted >= 0:
-			entries[i].T = triOf(trust.Trusted == 1)
+			out.T = triOf(trust.Trusted == 1)
 		}
-		entries[i].B = e.BondElement(ctx, r.NodeWallet, r.EvmSigner, false)
-		seqs := attest.ChallengeSeqs(uint32(day), r.ID, first.Hash, head, e.Cfg.Relayer.FullNodeMinAge)
-		if len(seqs) == 0 || r.NodeAPI == "" {
+		out.B = e.BondElement(ctx, c.NodeWallet, c.EvmSigner, false)
+		seqs := attest.ChallengeSeqs(uint32(st.Day), c.ID, first.Hash, st.Head, e.Cfg.Relayer.FullNodeMinAge)
+		if len(seqs) == 0 || c.NodeAPI == "" {
 			continue
 		}
 		// all at once, so that unreachable candidates do not add up
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			bounded, cancel := context.WithTimeout(ctx, fullNodeBudget)
+			bounded, cancel := context.WithTimeout(ctx, budget)
 			defer cancel()
-			entries[i].F = attest.CheckFullNode(bounded, e.Chain, e.dialRemote(r.NodeAPI), seqs)
+			out.F = attest.CheckFullNode(bounded, e.Chain, e.dialRemote(c.NodeAPI), seqs)
 		}()
 	}
 	wg.Wait()
 	if ctx.Err() != nil {
-		return "", false, fmt.Errorf("loops: %w", ctx.Err())
+		return fmt.Errorf("loops: %w", ctx.Err())
 	}
-	return attest.ConditionsPayload(entries), true, nil
+	st.Entries = append(st.Entries, entries[:n]...)
+	return nil
+}
+
+// heldEntries are the entries of the ids that Attest's mirror holds as subjects: one other has the whole payload
+// refused (Attest.java "mismatch: subject"). Where neither read tells, an applicant is left out, and an Active or
+// Inactive relayer stays until a call of the day was refused.
+func (e *Env) heldEntries(ctx context.Context, st conditionsState) []attest.ConditionEntry {
+	held, settled := make([]bool, len(st.Candidates)), make([]bool, len(st.Candidates))
+	for i, c := range st.Candidates {
+		held[i], settled[i] = e.appliedStatus(ctx, c)
+	}
+	start := time.Now()
+	for i, c := range st.Candidates {
+		if !settled[i] && time.Since(start) < e.partBudget() {
+			held[i], settled[i] = e.mirrorRecord(ctx, c)
+		}
+	}
+	var out []attest.ConditionEntry
+	var left []uint64
+	for i, c := range st.Candidates {
+		if settled[i] && held[i] || !settled[i] && c.member() && !st.Refused {
+			out = append(out, st.Entries[i])
+		} else {
+			left = append(left, c.ID)
+		}
+	}
+	if len(left) > 0 {
+		e.log().Warn("attest: conditions leave out relayers Attest does not hold as subjects, or may not", "day", st.Day,
+			"relayers", left)
+	}
+	return out
+}
+
+// appliedStatus is the free evidence: with the latest RelayerStatus of c applied, Attest holds its id with that
+// status.
+func (e *Env) appliedStatus(ctx context.Context, c candidate) (held, settled bool) {
+	s, ok, err := e.Ten.Registry.RelayerStatus(ctx, c.NodeWallet)
+	if err != nil || !ok || s.RelayerID != c.ID {
+		return false, false
+	}
+	f, err := cert.NewRelayerStatus(s)
+	if err != nil {
+		return false, false
+	}
+	done, err := e.Ten.Attest.CertDone(ctx, cert.RelayerStatus, f.Key())
+	if err != nil || done.State != "applied" {
+		return false, false
+	}
+	return attested(s.Status), true
+}
+
+// mirrorRecord asks the paid getConditions, within the day's budget of paid reads (Decision 31).
+func (e *Env) mirrorRecord(ctx context.Context, c candidate) (held, settled bool) {
+	got, err := e.Ten.Attest.Conditions(ctx, c.ID)
+	switch {
+	case errors.Is(err, contracts.ErrNoRecord):
+		return false, true
+	case err != nil:
+		e.log().Warn("attest: getConditions", "relayer", c.ID, "error", err)
+		return false, false
+	}
+	return attested(got.Status) && got.NodeWallet == c.NodeWallet, true
 }
 
 // VotersStep attests to Tally the eligibility of every registered voter (spec 5.9.2): read in the first hour of the

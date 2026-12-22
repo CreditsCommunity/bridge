@@ -270,8 +270,9 @@ func (e *Env) differs(id uint64, minted, own [32]byte) (held bool, err error) {
 func hexHash(h [32]byte) string { return hexutil.Encode(h[:]) }
 
 // ReportMintStep reports to Mint this relayer's signature of a mint whose record lacks it, once and within 10 minutes
-// of the mint, for participation (spec 7.3 step 5); archives every mint record once those are over (Task 29); and works
-// through the open differing mints, whose reports are the witness (spec 5.5b).
+// of the mint, for participation (spec 7.3 step 5): for a mint it had not signed, a signature made for the report
+// alone, once the mint is deep and matches the finalized deposit. It also archives every mint record once those are
+// over (Task 29), and works through the open differing mints, whose reports are the witness (spec 5.5b).
 func ReportMintStep(ctx context.Context, e *Env) error {
 	deepMs, ok, err := e.deepTimeMs(ctx)
 	if err != nil {
@@ -343,8 +344,19 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		return e.differs(id, rec.Hash, own)
 	}
 	over := e.View.NowMs-rec.TimeMs > reportWindowMs
-	if signed && !over {
-		if err := e.participate(ctx, rec, mine); err != nil {
+	if _, member := e.Self.MemberIndex[cert.TargetMint]; member && !over && (signed || rec.TimeMs <= deepMs) {
+		var f cert.Fact
+		sig, ok := mine.Sig, true
+		if signed {
+			f, err = cert.Parse(cert.Mint, mine.Fields, mine.Payload)
+		} else {
+			// too late to sign it for the mint, not to have verified it: the signature goes to Mint's record only
+			f, sig, ok, err = e.witnessSig(id, own)
+		}
+		if err == nil && ok {
+			err = e.participate(ctx, rec, f, sig)
+		}
+		if err != nil {
 			return false, err
 		}
 	}
@@ -361,18 +373,14 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 // participate sends reportMintSigs once for a mint of this relayer's data whose record lacks its bit. The mask is over
 // the signer copy at the time and Mint restarts it when the set changes, so it spares the fee only while the set is
 // the one of the mint.
-func (e *Env) participate(ctx context.Context, rec contracts.MintRecord, mine store.CertRecord) error {
+func (e *Env) participate(ctx context.Context, rec contracts.MintRecord, f cert.Fact, sig [65]byte) error {
 	i, member := e.Self.MemberIndex[cert.TargetMint]
 	sameSet := e.View.Copies[cert.TargetMint].AppliedAtMs < rec.TimeMs
 	if !member || sameSet && rec.Mask&(1<<i) != 0 {
 		return nil
 	}
-	f, err := cert.Parse(cert.Mint, mine.Fields, mine.Payload)
-	if err != nil {
-		return err
-	}
-	name := "report/" + mine.Key
-	fresh, err := e.Store.Intent(name, mine.Hash, e.View.NowMs)
+	name := "report/" + f.Key()
+	fresh, err := e.Store.Intent(name, f.StructHash(e.bridge()), e.View.NowMs)
 	if err != nil {
 		return err
 	}
@@ -382,7 +390,7 @@ func (e *Env) participate(ctx context.Context, rec contracts.MintRecord, mine st
 			return err
 		}
 	}
-	_, err = e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{mine.Sig})
+	_, err = e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{sig})
 	if err != nil && !errors.Is(err, contracts.ErrRefused) && !outcomeUnknown(err) {
 		return err // nothing was sent: again next cycle
 	}

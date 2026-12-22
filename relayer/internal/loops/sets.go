@@ -38,7 +38,14 @@ const (
 	AlarmSetLost    = "set-lost"
 	AlarmSetDiffers = "set-differs" // the members the node gives are not those of the recorded set
 	AlarmBindBad    = "bind-invalid"
+	// AlarmSetGraceKey (critical) is a set signed after SetUnboundGrace although a key in it cannot be slashed.
+	AlarmSetGraceKey = "set-grace-key"
 )
+
+// SetUnboundGrace is how long after Registry recorded it a set with fewer than T unaccounted keys waits before it is
+// signed all the same (SPEC-AMEND of 5.6.3 item 2 and 7.10). Not configurable: it has to end well before the 24 h
+// copy lag that pauses the bridge.
+const SetUnboundGrace = 6 * time.Hour
 
 const (
 	// maxSetsBehind is how far back Registry keeps even the hash of a set (64 in full, then 256 hashes).
@@ -107,11 +114,12 @@ type recordedSet struct {
 	fact    cert.Fact
 	members []cert.Member
 	seq     int64
+	atMs    int64 // when Registry recorded it, on the contract clock
 }
 
-// loadSet reads set nonce: from Registry, or, once Registry keeps only its hash, from the own archive. A set that
-// cannot be had is nil with the alarm that says why.
-func (e *Env) loadSet(ctx context.Context, nonce uint64) (*recordedSet, string, error) {
+// readSet reads set nonce: from Registry, or, once Registry keeps only its hash, from the own archive. A set that
+// cannot be had is nil with the alarm that says why. It is not dated: seq is 0.
+func (e *Env) readSet(ctx context.Context, nonce uint64) (*recordedSet, string, error) {
 	v, ok, err := e.Ten.Registry.SignerSetRecord(ctx, int64(nonce))
 	if err != nil {
 		return nil, "", fmt.Errorf("loops: set %d: %w", nonce, err)
@@ -137,16 +145,27 @@ func (e *Env) loadSet(ctx context.Context, nonce uint64) (*recordedSet, string, 
 	if err != nil || f.StructHash(e.bridge()) != v.Hash {
 		return nil, bad, nil
 	}
+	return &recordedSet{fact: f, members: members, atMs: atMs}, "", nil
+}
+
+// loadSet is readSet with the block the set counts as recorded at: the node's head at the first reading, or at the
+// first one after that block was found uncertain.
+func (e *Env) loadSet(ctx context.Context, nonce uint64) (*recordedSet, string, error) {
+	s, alarm, err := e.readSet(ctx, nonce)
+	if s == nil || err != nil {
+		return nil, alarm, err
+	}
+	hash := s.fact.StructHash(e.bridge())
 	seen, ok, err := e.seenSet(nonce)
 	if err != nil {
 		return nil, "", err
 	}
-	if !ok || seen.Hash != v.Hash {
+	if !ok || seen.Hash != hash || seen.Seq <= e.Health.LastUncertain {
 		info, err := e.Chain.Sync(ctx)
 		if err != nil {
 			return nil, "", fmt.Errorf("loops: %w", err)
 		}
-		seen = seenSet{Hash: v.Hash, Seq: info.LastBlock, AtMs: atMs}
+		seen = seenSet{Hash: hash, Seq: info.LastBlock, AtMs: s.atMs}
 		data, err := json.Marshal(seen)
 		if err != nil {
 			return nil, "", fmt.Errorf("loops: %w", err)
@@ -155,15 +174,20 @@ func (e *Env) loadSet(ctx context.Context, nonce uint64) (*recordedSet, string, 
 			return nil, "", fmt.Errorf("loops: %w", err)
 		}
 	}
-	return &recordedSet{fact: f, members: members, seq: seen.Seq}, "", nil
+	s.seq = seen.Seq
+	return s, "", nil
 }
 
 // setsRun is what one SetsStep works with.
 type setsRun struct {
 	last uint64 // Registry's nonce
 	sets map[uint64]*recordedSet
+	// older are sets below the lowest one needed, read for the grace of the keys they hold.
+	older map[uint64]*recordedSet
 	// missing is, of each deep set that may not be signed, a member that keeps it so.
 	missing map[uint64]*cert.Member
+	// graced are the deep sets with unaccounted keys whose SetUnboundGrace is over.
+	graced map[uint64]bool
 	// waived is, of each deep set that may be signed although keys of it are unaccounted, the set that ends them;
 	// bad are those keys, of all the sets.
 	waived map[uint64]uint64
@@ -172,6 +196,9 @@ type setsRun struct {
 	copyKey map[[32]byte]common.Address
 	unbound [][32]byte
 	bound   map[boundKey]bool
+	// unread are the keys of which Bonds could not be read: unaccounted, but no ground for the grace.
+	unread map[boundKey]bool
+	errs   []error
 }
 
 type boundKey struct {
@@ -216,7 +243,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 		e.alarm(AlarmSetLost, "from", low+1, "to", last-maxSetsBehind)
 		low = last - maxSetsBehind
 	}
-	run := &setsRun{last: last, sets: map[uint64]*recordedSet{}}
+	run := &setsRun{last: last, sets: map[uint64]*recordedSet{}, older: map[uint64]*recordedSet{}}
 	why := map[uint64]string{}
 	for n := low + 1; n <= last; n++ {
 		s, alarm, err := e.loadSet(ctx, n)
@@ -241,6 +268,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 			err = e.judge(ctx, run, low)
 		}
 	}
+	errs = append(errs, run.errs...)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
@@ -263,7 +291,9 @@ func SetsStep(ctx context.Context, e *Env) error {
 				return errors.Join(append(errs, fmt.Errorf("loops: set %d: %w", n, errors.Join(store.ErrCorrupt, err)))...)
 			}
 			seq = rec.Seq
-			if _, waived := run.waived[n]; waived || run.missing[n] != nil {
+			if _, waived := run.waived[n]; !waived && run.graced[n] {
+				e.alarm(AlarmSetGraceKey, "critical", true, "nonce", n)
+			} else if waived || run.missing[n] != nil {
 				e.alarm(AlarmSetWaivedKey, "nonce", n)
 			}
 		case s == nil:
@@ -273,16 +303,25 @@ func SetsStep(ctx context.Context, e *Env) error {
 			continue
 		default:
 			if m := run.missing[n]; m != nil {
-				e.alarm(AlarmSetUnboundKey, "nonce", n, "nodeWallet", base58.Encode(m.NodeWallet[:]), "signer", m.Signer,
-					"reason", "no later set that may be signed ends this key")
+				e.alarm(AlarmSetUnboundKey, "critical", run.atThreshold(s), "nonce", n,
+					"nodeWallet", base58.Encode(m.NodeWallet[:]), "signer", m.Signer,
+					"reason", "no later set that may be signed ends this key, and its grace is not over")
 				continue
 			}
-			if by, waived := run.waived[n]; waived {
-				if why := e.notReady(run, n); why != "" {
-					e.alarm(AlarmSetUnboundKey, "nonce", n, "endedBy", by, "reason", why)
-					continue
-				}
+			by, waived := run.waived[n]
+			why := ""
+			if waived {
+				why = e.notReady(run, n)
+			}
+			// today's rule first: the later set follows at once; else the grace, if it is over
+			switch {
+			case waived && why == "":
 				e.alarm(AlarmSetWaivedKey, "nonce", n, "endedBy", by)
+			case run.graced[n]:
+				e.alarm(AlarmSetGraceKey, "critical", true, "nonce", n)
+			case waived:
+				e.alarm(AlarmSetUnboundKey, "nonce", n, "endedBy", by, "reason", why)
+				continue
 			}
 			f, seq = s.fact, s.seq
 		}
@@ -296,6 +335,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 // readBonds reads Bonds' copy and its unboundKeys; if the copy moves in between, the two are not used.
 func (e *Env) readBonds(ctx context.Context, run *setsRun) error {
 	run.copyKey, run.unbound, run.bound = map[[32]byte]common.Address{}, nil, map[boundKey]bool{}
+	run.unread, run.errs = map[boundKey]bool{}, nil
 	before, err := e.Ten.Bonds.CopySet(ctx, -1)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
@@ -318,7 +358,7 @@ func (e *Env) readBonds(ctx context.Context, run *setsRun) error {
 }
 
 // isBound reports that the key of m is bound in Bonds to its node wallet in the bond's current life: only then can
-// the member be slashed for what the key signs.
+// the member be slashed for what the key signs. A key Bonds cannot be read for is not bound, and is noted in unread.
 func (e *Env) isBound(ctx context.Context, run *setsRun, m cert.Member) (bool, error) {
 	id := boundKey{m.Signer, m.NodeWallet}
 	if v, ok := run.bound[id]; ok {
@@ -326,7 +366,11 @@ func (e *Env) isBound(ctx context.Context, run *setsRun, m cert.Member) (bool, e
 	}
 	v, err := e.readBound(ctx, run, m)
 	if err != nil {
-		return false, fmt.Errorf("loops: %w", err)
+		if ctx.Err() != nil {
+			return false, fmt.Errorf("loops: %w", err)
+		}
+		v, run.unread[id] = false, true
+		run.errs = append(run.errs, fmt.Errorf("loops: key %s in Bonds: %w", m.Signer, err))
 	}
 	run.bound[id] = v
 	return v, nil
@@ -488,10 +532,65 @@ func (e *Env) blockOfTime(ctx context.Context, ms int64) (int64, error) {
 	return low, nil
 }
 
+// atThreshold reports that T or more members of s have a key that cannot be slashed.
+func (run *setsRun) atThreshold(s *recordedSet) bool {
+	n := 0
+	for _, m := range s.members {
+		if run.bad[m.Signer] {
+			n++
+		}
+	}
+	return n >= cert.ThresholdsOf(len(s.members)).T
+}
+
+// graceOver reports that set n, whose unaccounted members are given, has waited long enough: each of them was
+// successfully read as such, there are fewer than T, and each pair of node wallet and key has been in the recorded
+// sets, without a break up to n, for SetUnboundGrace of the contract clock.
+func (e *Env) graceOver(ctx context.Context, run *setsRun, n uint64, unaccounted []cert.Member) bool {
+	if len(unaccounted) >= cert.ThresholdsOf(len(run.sets[n].members)).T {
+		return false
+	}
+	since := e.View.NowMs - SetUnboundGrace.Milliseconds()
+	for _, m := range unaccounted {
+		if run.unread[boundKey{m.Signer, m.NodeWallet}] || !e.heldSince(ctx, run, n, m, since) {
+			return false
+		}
+	}
+	return true
+}
+
+// heldSince reports that the pair of m is in a set recorded at since or before, and in every set from it to n. A set
+// that cannot be read breaks the row, so that the wait is the longer one.
+func (e *Env) heldSince(ctx context.Context, run *setsRun, n uint64, m cert.Member, since int64) bool {
+	for k := n; k > 0; k-- {
+		s := run.sets[k]
+		if s == nil {
+			var read bool
+			if s, read = run.older[k]; !read {
+				var err error
+				if s, _, err = e.readSet(ctx, k); err != nil {
+					run.errs = append(run.errs, err)
+				}
+				run.older[k] = s
+			}
+		}
+		if s == nil || !slices.ContainsFunc(s.members, func(x cert.Member) bool {
+			return x.NodeWallet == m.NodeWallet && x.Signer == m.Signer
+		}) {
+			return false
+		}
+		if s.atMs > 0 && s.atMs <= since {
+			return true
+		}
+	}
+	return false
+}
+
 // judge finds which of the deep sets may be signed, newest first: a key that cannot be slashed is waived only by a
-// later set that may itself be signed and ends it.
+// later set that may itself be signed and ends it, or by the end of the grace.
 func (e *Env) judge(ctx context.Context, run *setsRun, low uint64) error {
 	run.missing, run.waived, run.bad = map[uint64]*cert.Member{}, map[uint64]uint64{}, map[common.Address]bool{}
+	run.graced = map[uint64]bool{}
 	signable := map[uint64]bool{}
 	for n := run.last; n > low; n-- {
 		s := run.sets[n]
@@ -517,11 +616,17 @@ func (e *Env) judge(ctx context.Context, run *setsRun, low uint64) error {
 		if err != nil {
 			return err
 		}
-		if by == 0 {
+		if by != 0 {
+			run.waived[n] = by
+		}
+		if e.graceOver(ctx, run, n, unaccounted) {
+			run.graced[n] = true
+		}
+		if by == 0 && !run.graced[n] {
 			run.missing[n] = &unaccounted[0]
 			continue
 		}
-		signable[n], run.waived[n] = true, by
+		signable[n] = true
 	}
 	return nil
 }

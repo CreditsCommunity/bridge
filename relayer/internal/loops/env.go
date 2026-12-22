@@ -132,6 +132,8 @@ type Env struct {
 	WatchdogOK bool
 	Alarms     []string
 
+	foldBuckets uint64 // bucket roots of a fold; 0 is Custody's 1,024 (set by tests)
+
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
 }
 

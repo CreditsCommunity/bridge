@@ -171,26 +171,34 @@ func TestExecutorRefusesGrantsThatReachTheRelayersFiles(t *testing.T) {
 	}
 }
 
-func TestWithoutLandlockTheExecutorStartsOnlyIfAllowed(t *testing.T) {
+// Below Landlock ABI 4 (Linux 6.7) files can be emptied and the network is open: no executor, unless allowed.
+func TestBelowLandlock4TheExecutorStartsOnlyIfAllowed(t *testing.T) {
 	real := landlockVersion
-	landlockVersion = func() int { return 0 }
 	defer func() { landlockVersion = real }()
-
-	if e, err := start(t, standInCfg(t), protected(t)); err == nil || !strings.Contains(err.Error(), "allow_unconfined") {
-		if e != nil {
+	for _, abi := range []int{0, 1, 3} {
+		t.Run(strconv.Itoa(abi), func(t *testing.T) {
+			landlockVersion = func() int { return abi }
+			e, err := start(t, standInCfg(t), protected(t))
+			if err == nil {
+				e.Close()
+				t.Fatal("started")
+			}
+			if !strings.Contains(err.Error(), "allow_unconfined") || !strings.Contains(err.Error(), "6.7") {
+				t.Fatalf("got %v", err)
+			}
+			cfg := standInCfg(t)
+			cfg.AllowUnconfined = true
+			var alarms []string
+			e, err = startExecutor(context.Background(), cfg, protected(t), func(name string, _ bool, details string) {
+				alarms = append(alarms, name+": "+details)
+			}, [32]byte{7}, nil)
+			must(t, err)
 			e.Close()
-		}
-		t.Fatalf("got %v", err)
-	}
-	cfg := standInCfg(t)
-	cfg.AllowUnconfined = true
-	var alarms []string
-	e, err := startExecutor(context.Background(), cfg, protected(t), func(name string, _ bool, _ string) { alarms = append(alarms, name) },
-		[32]byte{7}, nil)
-	must(t, err)
-	e.Close()
-	if len(alarms) != 1 || alarms[0] != AlarmUnconfined {
-		t.Errorf("alarms %v", alarms)
+			if len(alarms) != 1 || !strings.HasPrefix(alarms[0], AlarmUnconfined) ||
+				!strings.Contains(alarms[0], "destroyed") || !strings.Contains(alarms[0], "network is open") {
+				t.Errorf("alarms %q", alarms)
+			}
+		})
 	}
 }
 

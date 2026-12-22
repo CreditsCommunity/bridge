@@ -109,6 +109,16 @@ func probe(what string, args []string) {
 		probeOwn(num(0))
 	case "system":
 		probeSystem(args[0])
+	case "truncate":
+		for name, mode := range map[string]int{"read-only": unix.O_RDONLY, "mode 3": unix.O_ACCMODE} {
+			fd, err := unix.Open(args[0], mode|unix.O_TRUNC, 0)
+			if err == nil {
+				unix.Close(fd)
+			}
+			report(name, err)
+		}
+	case "pass":
+		probePass()
 	}
 }
 
@@ -545,5 +555,39 @@ func TestAStageThatFailsStartsNothing(t *testing.T) {
 	cmd.Dir, cmd.Env = work, []string{}
 	if _, _, err := startConfined(cmd, confinement{}); err == nil || !strings.Contains(err.Error(), "archive.Stage") {
 		t.Errorf("a program that did not call Stage: %v", err)
+	}
+}
+
+// probePass sends a descriptor over a unix stream pair, where it would be in no descriptor table.
+func probePass() {
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		panic(err)
+	}
+	report("sendmsg", unix.Sendmsg(pair[0], []byte("x"), unix.UnixRights(pair[1]), nil, 0))
+	msg := struct {
+		hdr unix.Msghdr
+		n   uint32
+	}{}
+	raw("sendmmsg", unix.SYS_SENDMMSG, uintptr(pair[0]), uintptr(unsafe.Pointer(&msg)), 1, 0)
+}
+
+func TestNoDescriptorPassing(t *testing.T) {
+	p := newProbe(t)
+	got := p.run(t, "pass")
+	refused(t, got, denied, "sendmsg", "sendmmsg")
+}
+
+// Opening with O_TRUNC empties a file even without the right to write it: the kernel has to refuse it.
+func TestNoTruncationByOpening(t *testing.T) {
+	p := newProbe(t)
+	file := filepath.Join(t.TempDir(), "key")
+	must(t, os.WriteFile(file, []byte("secret"), 0o600))
+	got := p.run(t, "truncate", file)
+	refused(t, got, denied, "read-only", "mode 3")
+	data, err := os.ReadFile(file)
+	must(t, err)
+	if string(data) != "secret" {
+		t.Errorf("the file holds %q", data)
 	}
 }

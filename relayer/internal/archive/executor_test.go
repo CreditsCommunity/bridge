@@ -48,6 +48,10 @@ func (s *standIn) ExecuteByteCode(ctx context.Context, id general.AccessID, _ ge
 	}
 	status := &general.APIResponse{}
 	switch name {
+	case "listen": // one more listener, without bind
+		listenUnbound()
+	case "hide": // the same, in the descriptor table of one thread only
+		listenInOneThread()
 	case "seed": // asked under the call's own access id
 		if _, err := s.node.GetSeed(ctx, id); err != nil {
 			return nil, err
@@ -106,6 +110,9 @@ func TestStandInProcess(t *testing.T) {
 	socket, err := thrift.NewTServerSocket(net.JoinHostPort(settings["contract.executor.host"],
 		settings["contract.executor.port"]))
 	must(t, err)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(standInArgs[0]), "listen-at-start")); err == nil {
+		listenUnbound()
+	}
 	server := thrift.NewTSimpleServer4(executor.NewContractExecutorProcessor(&standIn{node: node}), socket,
 		thrift.NewTBufferedTransportFactory(8192), thrift.NewTBinaryProtocolFactoryConf(nil))
 	must(t, server.Serve())
@@ -158,8 +165,8 @@ func start(t *testing.T, cfg config.ReplayCfg, p Protected) (engine, error) {
 func landlockABI(t *testing.T) {
 	t.Helper()
 	data, err := os.ReadFile("/sys/kernel/security/lsm")
-	if err == nil && !strings.Contains(string(data), "landlock") {
-		t.Skip("the kernel has no Landlock")
+	if err == nil && !strings.Contains(string(data), "landlock") || landlockVersion() < 4 {
+		t.Skip("the kernel has no Landlock ABI 4 (Linux 6.7)")
 	}
 }
 

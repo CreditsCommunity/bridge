@@ -46,6 +46,8 @@ const (
 	AlarmMalformedRow    = "replay-malformed-row"
 	AlarmPeerRecord      = "archive-peer-refused"
 	AlarmUnconfined      = "replay-unconfined" // the executor runs with less isolation than it should
+	// AlarmExecutorListener is an executor that listened where it should not: killed, its results dropped.
+	AlarmExecutorListener = "replay-executor-listener"
 )
 
 const (
@@ -70,6 +72,8 @@ type engine interface {
 	Call(ctx context.Context, caller [32]byte, state []byte, method string, params []*general.Variant,
 		timeMs int64) (outcome, error)
 	Get(ctx context.Context, state []byte, method string, params ...*general.Variant) (*general.Variant, error)
+	// Check is nil while what the engine answered may be trusted: asked before any of it is accepted.
+	Check() error
 	Close()
 }
 
@@ -191,6 +195,7 @@ type replayState struct {
 	stopped bool
 	closed  bool
 	cancel  context.CancelFunc
+	handed  bool // to the caller: what is read from it from then on is checked as it is read
 
 	block    []byte
 	hour     uint64 // of the last state written
@@ -223,6 +228,11 @@ func (s *replayState) text(ctx context.Context, method string, params ...*genera
 	}
 	if v == nil || v.VString == nil {
 		return "", fmt.Errorf("archive: %s of the replayed state: not a String", method)
+	}
+	if s.handed {
+		if err := s.engine.Check(); err != nil {
+			return "", err
+		}
 	}
 	return *v.VString, nil
 }
@@ -578,7 +588,12 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 		s.Close()
 		return nil, err
 	}
-	handed = true
+	// nothing of an executor that may not be trusted is handed out
+	if cerr := e.Check(); cerr != nil {
+		s.Close()
+		return nil, cerr
+	}
+	handed, s.handed = true, true
 	return s, err
 }
 
@@ -738,6 +753,10 @@ func (r *Replayer) keep(ctx context.Context, s *replayState, contract [32]byte, 
 	}
 	data, err := json.Marshal(checkpoint{Code: sum, LastTx: last, State: s.state})
 	if err != nil {
+		return err
+	}
+	// a checkpoint is a result that later replays start from
+	if err := s.engine.Check(); err != nil {
 		return err
 	}
 	return r.store.PutCheckpoint(contract, s.n, data)

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -148,6 +149,62 @@ func ownsListener(pid, port int) error {
 	}
 	if !found {
 		return errNoListener
+	}
+	return nil
+}
+
+// threadSockets are the sockets in the descriptor tables of every thread of pid and its descendants: a thread
+// can have a table of its own. A table that cannot be read is an error.
+func threadSockets(pid int) (map[string]bool, error) {
+	own := map[string]bool{}
+	for _, p := range family(pid) {
+		tasks := "/proc/" + strconv.Itoa(p) + "/task/"
+		threads, err := os.ReadDir(tasks)
+		if err != nil {
+			return nil, err
+		}
+		for _, thread := range threads {
+			dir := tasks + thread.Name() + "/fd/"
+			fds, err := os.ReadDir(dir)
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+				continue // the thread has ended
+			}
+			if err != nil {
+				return nil, err
+			}
+			for _, fd := range fds {
+				link, err := os.Readlink(dir + fd.Name())
+				if inode, ok := strings.CutPrefix(link, "socket:["); err == nil && ok {
+					own[strings.TrimSuffix(inode, "]")] = true
+				}
+			}
+		}
+	}
+	return own, nil
+}
+
+// onlyListener checks that pid listens on 127.0.0.1:port and nowhere else.
+func onlyListener(pid, port int) error {
+	own, err := threadSockets(pid)
+	if err != nil {
+		return err
+	}
+	sockets, err := tcpSockets()
+	if err != nil {
+		return err
+	}
+	want, found := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port)), false
+	for _, s := range sockets {
+		if s.state != tcpListen || !own[s.inode] {
+			continue
+		}
+		if s.local != want {
+			return fmt.Errorf("the executor has a listener on %s", s.local)
+		}
+		found = true
+	}
+	if !found {
+		return fmt.Errorf("the executor no longer listens on %s", want)
 	}
 	return nil
 }

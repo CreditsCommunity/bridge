@@ -92,13 +92,14 @@ func closeOnExecFrom(first int) error {
 }
 
 // startConfined starts cmd confined to c, by way of the stage. done is closed when the process has ended and was
-// reaped. abi is the Landlock ABI applied: 0 is no confinement by Landlock (only when c is optional), below 4
-// leaves TCP open.
+// reaped. abi is the Landlock ABI applied: below minimumABI only when c is optional, 0 is no confinement by
+// Landlock at all.
 func startConfined(cmd *exec.Cmd, c confinement) (done <-chan struct{}, abi int, err error) {
 	abi = landlockVersion()
-	if abi < 1 && !c.Optional {
-		return nil, 0, errors.New("archive: the kernel has no Landlock, so the replay executor cannot be kept " +
-			"from the relayer's files; it is not run (replay.allow_unconfined = true runs it all the same)")
+	if abi < minimumABI && !c.Optional {
+		return nil, 0, fmt.Errorf("archive: the replay executor needs Landlock ABI %d (Linux 6.7), this kernel has "+
+			"%d: its files could be destroyed and its network would be open; it is not run "+
+			"(replay.allow_unconfined = true runs it all the same)", minimumABI, abi)
 	}
 	if !stageWired {
 		return nil, 0, errors.New("archive: this program does not call archive.Stage, so it cannot start the executor")

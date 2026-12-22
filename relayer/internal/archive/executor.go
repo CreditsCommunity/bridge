@@ -161,6 +161,15 @@ type executorEngine struct {
 	pid     int
 	started chan struct{}
 	unwatch func() bool
+
+	// the watch of its listeners
+	port     int
+	alarm    func(name string, critical bool, details string)
+	mu       sync.Mutex // of violated and raised
+	violated error
+	raised   bool
+	stop     chan struct{}
+	watching sync.WaitGroup
 }
 
 func freePort() (int, error) {
@@ -270,7 +279,8 @@ func startExecutor(ctx context.Context, cfg config.ReplayCfg, protected Protecte
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
 	}
-	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{}, started: make(chan struct{})}
+	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{}, started: make(chan struct{}),
+		port: port, alarm: alarm, stop: make(chan struct{})}
 	if err := e.start(ctx, cfg, protected, alarm, port); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
@@ -343,9 +353,11 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 	}
 	switch {
 	case abi < 1:
-		alarm(AlarmUnconfined, false, "the kernel has no Landlock: the replay executor runs without any confinement")
-	case abi < 4:
-		alarm(AlarmUnconfined, false, "the kernel does not confine TCP (Linux 6.7): the replay executor's network is open")
+		alarm(AlarmUnconfined, false, "the kernel has no Landlock: the relayer's files can be read and "+
+			"destroyed by the replay executor, and its network is open")
+	case abi < minimumABI:
+		alarm(AlarmUnconfined, false, fmt.Sprintf("Landlock ABI %d is older than %d (Linux 6.7): files of the "+
+			"relayer's user can be destroyed by the replay executor, and its network is open", abi, minimumABI))
 	}
 	e.cmd, e.done = cmd, done
 	e.pid = cmd.Process.Pid
@@ -366,7 +378,16 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 		// first who listens, then the connection that is kept, then who is at its other end
 		err := ownsListener(cmd.Process.Pid, port)
 		if err == nil {
-			return e.connect(ctx, port)
+			if err := e.connect(ctx, port); err != nil {
+				return err
+			}
+			if err := e.inspect(); err != nil {
+				e.raise()
+				return err
+			}
+			e.watching.Add(1)
+			go e.watch(listenerEvery)
+			return nil
 		}
 		if !errors.Is(err, errNoListener) {
 			return err
@@ -422,8 +443,81 @@ func logTail(log *os.File) string {
 	return string(data)
 }
 
+// listenerEvery is how often the executor's listeners are looked at while it runs; a test changes it.
+var listenerEvery = 3 * time.Second
+
+// inspect checks that the executor's only TCP listener is the one on the loopback that the relayer connected
+// to. One that has another, or has given that one up, is killed for good.
+func (e *executorEngine) inspect() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.violated != nil {
+		return e.violated
+	}
+	err := onlyListener(e.pid, e.port)
+	if err == nil {
+		return nil
+	}
+	// a process that ends loses its sockets: that is no violation, but nothing of it is accepted either
+	select {
+	case <-e.done:
+		return errors.New("it has exited")
+	case <-time.After(500 * time.Millisecond):
+	}
+	e.violated = fmt.Errorf("its listener: %w", err)
+	_ = e.cmd.Process.Kill()
+	return e.violated
+}
+
+// raise raises the alarm of a violation once. It is called by the goroutine that uses the engine only: the
+// watch records, and the next call, Check or Close reports.
+func (e *executorEngine) raise() {
+	e.mu.Lock()
+	violated, raised := e.violated, e.raised
+	e.raised = violated != nil
+	e.mu.Unlock()
+	if violated != nil && !raised {
+		e.alarm(AlarmExecutorListener, true, "the replay executor was killed and its results dropped: "+
+			violated.Error())
+	}
+}
+
+// Check is to be called before anything the executor answered is accepted.
+func (e *executorEngine) Check() error {
+	err := e.inspect()
+	e.raise()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrExecutor, err)
+	}
+	return nil
+}
+
+func (e *executorEngine) watch(every time.Duration) {
+	defer e.watching.Done()
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-e.stop:
+			return
+		case <-e.done:
+			return
+		case <-tick.C:
+			if e.inspect() != nil {
+				return
+			}
+		}
+	}
+}
+
 // Close kills the executor's process group and removes its working directory.
 func (e *executorEngine) Close() {
+	if e.stop != nil {
+		close(e.stop)
+		e.watching.Wait()
+		e.stop = nil
+		e.raise()
+	}
 	if e.unwatch != nil {
 		e.unwatch()
 	}
@@ -465,6 +559,13 @@ func (e *executorEngine) run(ms *int64, fn func(general.AccessID) error) error {
 	e.stub.mu.Lock()
 	defer e.stub.mu.Unlock()
 	e.stub.current, e.stub.time = 0, nil
+	e.mu.Lock()
+	violated := e.violated
+	e.mu.Unlock()
+	if violated != nil {
+		e.raise()
+		return fmt.Errorf("%w: %w", ErrExecutor, violated)
+	}
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: %w", ErrExecutor, err)

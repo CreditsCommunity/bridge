@@ -303,6 +303,8 @@ func (e *fakeEngine) Get(_ context.Context, state []byte, method string, params 
 	return e.w.load(state).get(e.w.target, method, params)
 }
 
+func (e *fakeEngine) Check() error { return e.w.checkFails }
+
 func (e *fakeEngine) Close() {
 	e.closed = true
 	e.w.engineClosed.Store(true)
@@ -328,6 +330,7 @@ type world struct {
 	code     []*general.ByteCodeObject
 
 	executed        []string
+	checkFails      error // of the engine's Check
 	engines         int
 	replayOnlyFails string
 	tamperReplay    func(*fakeState)

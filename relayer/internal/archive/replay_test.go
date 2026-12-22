@@ -426,3 +426,30 @@ func TestTheExecutorOutlivesReplayUntilTheStateIsClosed(t *testing.T) {
 		t.Error("not ended by Close")
 	}
 }
+
+// What the executor answered is dropped when the engine finds it may not be trusted: no state, no checkpoint.
+func TestAReplayWhoseExecutorFailsItsCheckIsDropped(t *testing.T) {
+	w := newWorld(cert.TargetToken)
+	w.call("burnForEvm", str("1"))
+	w.call("burnForEvm", str("1"))
+	st := openStore(t)
+	r := w.replayer(WithCheckpoints(st))
+	r.every = 1
+	w.checkFails = errors.New("another listener")
+	s, err := r.Replay(context.Background(), w.contract, func(ReplayState) bool { return false })
+	if !errors.Is(err, w.checkFails) || s != nil {
+		t.Fatalf("got %v, %v", s, err)
+	}
+	if _, _, ok, err := st.Checkpoint(w.contract, 1<<62); err != nil || ok {
+		t.Errorf("a checkpoint was kept: %v %v", ok, err)
+	}
+	// also for what is read from a state that was handed out
+	w.checkFails = nil
+	s, err = r.Replay(context.Background(), w.contract, func(ReplayState) bool { return false })
+	must(t, err)
+	defer s.Close()
+	w.checkFails = errors.New("another listener")
+	if _, err := s.Burns(context.Background(), 0, 10); !errors.Is(err, w.checkFails) {
+		t.Errorf("got %v", err)
+	}
+}

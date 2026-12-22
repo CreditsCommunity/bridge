@@ -192,10 +192,12 @@ func filter(self uint32) code {
 		allow,
 		errnoRet(unix.EACCES)))
 	// TCP Fast Open connects without connect, past Landlock
-	for _, call := range []struct{ nr, flags int }{{unix.SYS_SENDTO, 3}, {unix.SYS_SENDMSG, 2}, {unix.SYS_SENDMMSG, 3}} {
-		add(syscallIs(call.nr,
-			low(call.flags), jump(unix.BPF_JSET, unix.MSG_FASTOPEN, 0, 1), errnoRet(unix.EACCES), allow))
-	}
+	add(syscallIs(unix.SYS_SENDTO,
+		low(3), jump(unix.BPF_JSET, unix.MSG_FASTOPEN, 0, 1), errnoRet(unix.EACCES), allow))
+	// no sendmsg at all: besides Fast Open it passes descriptors over the stream pair, and a socket on its way
+	// is in no descriptor table, where the watch of the listeners looks
+	add(syscallIs(unix.SYS_SENDMSG, errnoRet(unix.EACCES)))
+	add(syscallIs(unix.SYS_SENDMMSG, errnoRet(unix.EACCES)))
 	return append(f, allow)
 }
 

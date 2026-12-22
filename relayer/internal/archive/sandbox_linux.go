@@ -1,7 +1,7 @@
 package archive
 
-// The confinement of the executor, without root: Landlock (Linux 5.13; TCP ports from 6.7; signals and abstract
-// unix sockets from 6.12) and a seccomp filter (seccomp_linux.go), set by the stage on itself (stage.go). The
+// The confinement of the executor, without root: Landlock (at least ABI 4, Linux 6.7; signals and abstract unix
+// sockets from 6.12) and a seccomp filter (seccomp_linux.go), set by the stage on itself (stage.go). The
 // contract byte code it runs is the reproducible build, and the community executor confines contract code
 // itself; this is what holds the whole JVM away from the relayer if either fails.
 
@@ -17,9 +17,13 @@ import (
 
 const ruleNetPort = 2 // LANDLOCK_RULE_NET_PORT
 
+// minimumABI is the oldest Landlock the executor is run under without being told to. Before it TCP is open, and
+// before ABI 3 a file outside the grants can be emptied by opening it with O_TRUNC.
+const minimumABI = 4
+
 // confinement is all a confined process may do with files and TCP; everything else is refused by the kernel.
 type confinement struct {
-	Optional     bool     // on a kernel without Landlock run unconfined instead of failing
+	Optional     bool     // below minimumABI run all the same, as far as the kernel confines, instead of failing
 	ABI          int      // the Landlock ABI to apply, set by startConfined
 	ReadOnly     []string // read, files or trees; a missing one is left out
 	Execute      []string // files that may be executed, and read

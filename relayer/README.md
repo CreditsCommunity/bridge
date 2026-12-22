@@ -525,13 +525,12 @@ and no secret) that confines itself and then execs the JDK's `java`: same proces
 parent-death signal. A program that uses `internal/archive` calls `archive.Stage()` first thing in `main`;
 without that call no executor is started. No root is needed.
 
-What the confinement holds, by kernel:
+**The kernel must have Landlock ABI 4 or later (Linux 6.7)**, else no executor starts: before it TCP cannot be
+restricted, and before ABI 3 a file outside the grants can be emptied just by opening it. From Linux 6.12 (ABI 6)
+Landlock also keeps signals and abstract unix sockets inside, which seccomp does on every kernel. The seccomp
+filter is written for amd64 and arm64; elsewhere no executor starts.
 
-| Kernel | Files and programs | TCP | Signals, abstract unix sockets |
-|---|---|---|---|
-| 5.13 to 6.6 | Landlock | open | seccomp |
-| 6.7 to 6.11 | Landlock | Landlock, by port | seccomp |
-| 6.12 and later | Landlock | Landlock, by port | seccomp and Landlock |
+What the confinement holds:
 
 - files (Landlock): read the JDK, the three jars (a fixed list, not the jar's manifest; each a regular file that
   does not lead out of the jar's directory; a manifest asking for another library stops the start), the
@@ -552,12 +551,16 @@ What the confinement holds, by kernel:
   extended attributes, truncation by name, or system calls newer than Linux 6.6. It cannot leave its process
   group or drop its parent-death signal.
 
-The seccomp filter is written for amd64 and arm64; elsewhere no executor starts.
+**On an older kernel** no record is taken from a replay, unless `replay.allow_unconfined = true`. Then the
+executor runs with what the kernel has, and the alarm `replay-unconfined` says what that leaves open: files of
+the relayer's user (keys and store among them) can be destroyed and the network is open, and without Landlock at
+all they can also be read. Only the seccomp filter is then certain.
 
-**Without Landlock** (kernel before 5.13, or Landlock disabled) the executor does not run, so no record is taken
-from a replay, unless `replay.allow_unconfined = true`; then it runs with the seccomp filter only (files and TCP
-ports open) and raises the alarm `replay-unconfined`. With Landlock but no TCP rules (before 6.7) it runs with
-the files confined and the same alarm.
+**The listener.** A socket that listens without binding gets a port on every address, which Landlock does not
+cover. So the relayer checks that the executor's only TCP listener is `127.0.0.1:replay.port`, looking in the
+descriptor tables of all its threads: at the start, every 3 seconds, and before anything it answered is accepted.
+Otherwise it kills it, drops the result and raises the critical alarm `replay-executor-listener`. `sendmsg` and
+`sendmmsg` are refused, so a socket cannot be put out of the check's sight by sending it.
 
 The node's own executor runs third-party code on the same host, and that code reaches the loopback. So the
 relayer checks in `/proc/net/tcp` and `tcp6` that the listener on `replay.port` is its own child (and bound to the
@@ -571,8 +574,9 @@ What the confinement does not hold:
   code, confined as above. The executor has no authentication and accepts every connection; neither Landlock nor
   a seccomp filter can close its listener to others.
 - Landlock's TCP rules name ports, not addresses: a host elsewhere can be reached on the stub's port number.
-- A TCP socket that listens without binding gets a port of the kernel's choice on every address; the rules do
-  not cover it, so someone who can reach the host could connect to the executor.
+- The listener check looks at moments. A listener that is opened, used and closed again between two looks, or
+  moved between descriptors while they are read, can escape it, and so can a connection already accepted on it.
+  Whoever gets in that way talks to the confined executor, and could influence what it answers.
 - The heap, CPU time, file size and descriptors are limited; other memory and the number of files in the working
   directory are not, so the executor can still exhaust the host's memory or disk.
 - The kernel itself: a flaw in an allowed system call is not stopped by any of this.

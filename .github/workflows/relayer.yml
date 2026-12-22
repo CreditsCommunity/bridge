@@ -10,14 +10,20 @@ on:
       - 'relayer/**'
       - 'testvectors/**'
       - 'probes/network/bridge_net.py'
-      - 'contracts/credits/tools/deploy_tx.py'
+      - 'contracts/credits/tools/**'
+      - 'contracts/credits/gen/**'
+      - 'contracts/credits/manifest.json'
+      - '.github/actions/credits-executors/**'
       - '.github/workflows/relayer.yml'
   pull_request:
     paths:
       - 'relayer/**'
       - 'testvectors/**'
       - 'probes/network/bridge_net.py'
-      - 'contracts/credits/tools/deploy_tx.py'
+      - 'contracts/credits/tools/**'
+      - 'contracts/credits/gen/**'
+      - 'contracts/credits/manifest.json'
+      - '.github/actions/credits-executors/**'
       - '.github/workflows/relayer.yml'
   workflow_dispatch:
 
@@ -83,3 +89,67 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
           "$RUNNER_TEMP/venv/bin/python" relayer/scripts/gen_tx_vectors.py node
           git diff --exit-code -- relayer/internal/credits/testdata/tx_vectors.json
+
+  # the harness node (relayer/e2e/harnessnode) on the real contracts, the Polygon RPC proxy on a real Anvil and the
+  # relayer's Credits client against the harness node; one executor (plan Task 38)
+  harness-node:
+    name: Harness node, RPC proxy (executor, Anvil)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # the node's executor harness and Thrift IDL, as contract.yml
+      NODE_REF: community-v4.2.532-community.16
+      CREDITS_NODE: ${{ github.workspace }}/node
+      HARNESS_REQUIRE_EXECUTOR: '1'
+      E2E_REQUIRE_ANVIL: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # the version evm-vault.yml pins
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages pytest thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      - name: Harness node
+        run: |
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
+            python3 -m pytest relayer/e2e/harnessnode -v -p no:cacheprovider
+
+      - name: RPC proxy
+        run: make -C relayer gen && cd relayer && go test -v -count=1 ./e2e/rpcproxy
+
+      - name: The relayer's Credits client against the harness node
+        run: |
+          cd relayer
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
+            go test -tags e2enode -v -count=1 -timeout 10m ./e2e/harnessnode

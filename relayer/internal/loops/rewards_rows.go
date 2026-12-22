@@ -8,9 +8,6 @@ package loops
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
-	"encoding/json"
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,10 +37,6 @@ const (
 	rwMaxBase58  = 44
 	rwMaxTxHex   = 66
 	rwSigText    = 132
-	// rwMaxOpen bounds the calls kept while their state row is not read, and rwMaxOutcomes the state rows read ahead of
-	// their calls.
-	rwMaxOpen     = 256
-	rwMaxOutcomes = 8192
 )
 
 // rwMintArgs are what is kept of mint and reportMintSigs: the deposit id, the signatures, and the values sent when they
@@ -79,14 +72,6 @@ type rwAnchor struct {
 	Source      [32]byte
 }
 
-// rwPlace is a row and where it was last seen, from the newest; Missed counts the reads in a row that did not show it
-// where the history should.
-type rwPlace struct {
-	Row    rwAnchor
-	Offset int64
-	Missed int
-}
-
 func anchorOf(r credits.ContractTx) rwAnchor {
 	return rwAnchor{ID: r.ID, StartTx: r.StartTx, Kind: r.Kind, Method: sha256.Sum256([]byte(r.Method)), Source: r.Source}
 }
@@ -102,7 +87,11 @@ func parseCall(r credits.ContractTx, t cert.Target) (rwCall, bool) {
 			return c, false
 		}
 		c.Method = rwRelayCall
-		if ty, known := certTypeNamed(a[0]); known && len(a[1]) <= rwMaxFields && len(a[2]) <= rwMaxPayload {
+		ty, known := certTypeNamed(a[0])
+		if !known || !replayed(t, ty) {
+			return c, false // no contract takes the first, and the replay has no use for the second
+		}
+		if len(a[1]) <= rwMaxFields && len(a[2]) <= rwMaxPayload {
 			if _, err := cert.Parse(ty, a[1], a[2]); err == nil {
 				c.Type, c.Fields, c.Payload = ty.Name(), strings.Clone(a[1]), strings.Clone(a[2])
 			}
@@ -122,6 +111,17 @@ func parseCall(r credits.ContractTx, t cert.Target) (rwCall, bool) {
 		return c, false
 	}
 	return c, true
+}
+
+// replayed reports that the replay of contract t uses a relayed certificate of type ty.
+func replayed(t cert.Target, ty cert.Type) bool {
+	switch ty {
+	case cert.Genesis, cert.SignerSet:
+		return true
+	case cert.Participation, cert.Payees, cert.RelayerStatus, cert.Decision:
+		return t == cert.TargetRewards
+	}
+	return false
 }
 
 // stringParams are n string arguments.
@@ -187,7 +187,7 @@ func certTypeNamed(name string) (cert.Type, bool) {
 func mintArgsOf(r credits.ContractTx) *rwMintArgs {
 	p := r.Params
 	id, _ := integer(p[0])
-	sigs, ok := signatures(*p[5].VString)
+	sigs, ok := readSigs(*p[5].VString)
 	if id < 0 || !ok {
 		return nil
 	}
@@ -196,8 +196,8 @@ func mintArgsOf(r credits.ContractTx) *rwMintArgs {
 	return out
 }
 
-// signatures reads sigs as Cert.signers does: at most 64 of "0x" and 130 lowercase hex digits, end to end.
-func signatures(text string) ([][]byte, bool) {
+// readSigs reads sigs as Cert.signers does: at most 64 of "0x" and 130 lowercase hex digits, end to end.
+func readSigs(text string) ([][]byte, bool) {
 	if len(text) == 0 || len(text) > rwMaxWallets*rwSigText || len(text)%rwSigText != 0 {
 		return nil, false
 	}
@@ -277,51 +277,3 @@ func answerOf(text string) rwAnswer {
 
 // joined is the number of members a report added; ok is false for another answer.
 func (a rwAnswer) joined() (int, bool) { return int(a) - int(rwJoinedNone), a >= rwJoinedNone }
-
-// rwOutcome is a state row: its id, whether the call succeeded and what it answered.
-type rwOutcome struct {
-	StateTx credits.TxID
-	Success bool
-	Answer  rwAnswer
-}
-
-// rwOutcomes are state rows read ahead, by their call. They are stored packed, 26 bytes each.
-type rwOutcomes map[credits.TxID]rwOutcome
-
-const rwOutcomeBytes = 26
-
-func (o rwOutcomes) MarshalJSON() ([]byte, error) {
-	out := make([]byte, 0, len(o)*rwOutcomeBytes)
-	put := func(id credits.TxID) {
-		out = binary.BigEndian.AppendUint64(out, uint64(id.Seq))
-		out = binary.BigEndian.AppendUint32(out, uint32(id.Index))
-	}
-	for call, x := range o {
-		put(call)
-		put(x.StateTx)
-		success := byte(0)
-		if x.Success {
-			success = 1
-		}
-		out = append(out, success, byte(x.Answer))
-	}
-	return json.Marshal(out)
-}
-
-func (o *rwOutcomes) UnmarshalJSON(data []byte) error {
-	var raw []byte
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if len(raw)%rwOutcomeBytes != 0 {
-		return errors.New("loops: kept outcomes cut short")
-	}
-	get := func(b []byte) credits.TxID {
-		return credits.TxID{Seq: int64(binary.BigEndian.Uint64(b)), Index: int32(binary.BigEndian.Uint32(b[8:]))}
-	}
-	*o = rwOutcomes{}
-	for ; len(raw) > 0; raw = raw[rwOutcomeBytes:] {
-		(*o)[get(raw)] = rwOutcome{get(raw[12:]), raw[24] == 1, rwAnswer(raw[25])}
-	}
-	return nil
-}

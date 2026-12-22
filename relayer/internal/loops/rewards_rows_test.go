@@ -6,35 +6,45 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
-// A replaced block drops every stored state that holds anything learnt from it or above it, not only rows read.
-func TestRewindDropsWhatDependsOnAReplacedBlock(t *testing.T) {
-	at := func(seq int64) credits.TxID { return credits.TxID{Seq: seq} }
-	for name, learnt := range map[string]func(s *rwState){
-		"the search ahead": func(s *rwState) { s.Ahead.Row.ID = at(900) },
-		"an open call":     func(s *rwState) { s.Open = []rwCall{{StateTx: at(900)}} },
-		"a kept outcome":   func(s *rwState) { s.Cached = rwOutcomes{at(100): {StateTx: at(900)}} },
-	} {
-		state := func(last int64) rwState {
-			s := rwState{Last: rwAnchor{ID: at(last)}}
-			learnt(&s)
-			return s
+// reports is a store that keeps reports only.
+type reports struct {
+	StoreAPI
+	m map[string][]byte
+}
+
+func (r reports) Report(key string) ([]byte, bool, error) {
+	v, ok := r.m[key]
+	return v, ok, nil
+}
+
+func (r reports) PutReport(key string, data []byte) error {
+	r.m[key] = data
+	return nil
+}
+
+// A replaced block takes a state that read it back to the kept one, or to the start if that read it too.
+func TestRewindAfterAReplacedBlock(t *testing.T) {
+	at := func(seq int64) rwState {
+		s := rwState{Last: rwAnchor{ID: credits.TxID{Seq: seq}}}
+		s.init()
+		return s
+	}
+	for u, want := range map[int64]int64{901: 600, 600: 300, 301: 300, 300: 0, 200: 0} {
+		e := &Env{Store: reports{m: map[string][]byte{}}}
+		kept := rwStored{Now: at(300)}
+		kept.Now.push(rwCall{ID: credits.TxID{Seq: 290}})
+		e.checkpoint("k", &kept)
+		st := rwStored{Now: at(600), CheckSeq: kept.CheckSeq}
+		st.Now.Tail, st.Now.Head = 7, 7
+		if err := e.replaced("k", &st, u); err != nil {
+			t.Fatal(err)
 		}
-		older := rwState{Last: rwAnchor{ID: at(50)}}
-		check := state(300)
-		st := rwStored{Now: state(600), Check: &check}
-		st.replaced(800)
-		if st.Now.Last != (rwAnchor{}) || st.Check != nil {
-			t.Errorf("%s: kept %d, %v", name, st.Now.Last.ID.Seq, st.Check)
+		calls := 0
+		if want == 300 {
+			calls = 1
 		}
-		st = rwStored{Now: state(600), Check: &older}
-		st.replaced(800)
-		if st.Now.Last.ID.Seq != 50 {
-			t.Errorf("%s: at %d, not at the older state", name, st.Now.Last.ID.Seq)
-		}
-		st = rwStored{Now: state(600), Check: &older}
-		st.replaced(901)
-		if st.Now.Last.ID.Seq != 600 || st.Now.Uncertain != 901 {
-			t.Errorf("%s: a block above rewinds to %d", name, st.Now.Last.ID.Seq)
+		if st.Now.Last.ID.Seq != want || st.Now.Uncertain != u || len(st.Now.open) != calls || st.Now.Head != 7 {
+			t.Errorf("block %d: at %d with %d calls from %d", u, st.Now.Last.ID.Seq, len(st.Now.open), st.Now.Head)
 		}
 	}
 }

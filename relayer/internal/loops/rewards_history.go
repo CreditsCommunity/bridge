@@ -121,13 +121,10 @@ type rwState struct {
 	Low, High int64
 	Searching bool
 	Missed    int // reads in a row that did not show Last where the history should
-	// Open are the calls not applied yet, in history order, at most rwMaxOpen.
-	Open []rwCall `json:",omitempty"`
-	// While Open is full, the state rows of its calls are searched above Last: Ahead is how far, and it only moves on.
-	// Cached are the state rows seen there of calls not read yet; Dropped is the first call whose row found no room.
-	Ahead   rwPlace
-	Cached  rwOutcomes
-	Dropped credits.TxID
+	// Head and Tail number the calls read and not applied yet; open holds them while a step runs.
+	Head, Tail uint64
+	open       []*rwOpen
+	byID       map[credits.TxID]*rwOpen
 	// Marks are successful state rows that wait for the calls before them: by the epoch a call then would close.
 	Marks map[uint64]rwMark `json:",omitempty"`
 	// Unreadable are the Mint epochs with a successful call that cannot be read.
@@ -162,10 +159,10 @@ type rwMark struct {
 	TimeMs int64
 }
 
-// rwStored is the state and, to go back to after a replaced block, an older one.
+// rwStored is the state, and how far the one kept to go back to had read.
 type rwStored struct {
-	Now   rwState
-	Check *rwState `json:",omitempty"`
+	Now      rwState
+	CheckSeq int64 `json:",omitempty"`
 }
 
 func (s *rwState) init() {
@@ -196,8 +193,8 @@ func (s *rwState) init() {
 	if s.Counts == nil {
 		s.Counts = map[string]uint64{}
 	}
-	if s.Cached == nil {
-		s.Cached = rwOutcomes{}
+	if s.byID == nil {
+		s.byID = map[credits.TxID]*rwOpen{}
 	}
 	if s.Marks == nil {
 		s.Marks = map[uint64]rwMark{}
@@ -249,43 +246,7 @@ type rwReader struct {
 	t0, deep int64
 	reads    int
 	rows     int64
-	kept     int   // state rows read ahead that are kept
 	err      error // of a read a call needed while it was applied: the pass stops
-}
-
-// rewind goes back to the older state, or to the start.
-func rewind(st *rwStored) {
-	uncertain := st.Now.Uncertain
-	if st.Check != nil {
-		st.Now, st.Check = *st.Check, nil
-	} else {
-		st.Now = rwState{}
-	}
-	st.Now.Uncertain = uncertain
-	st.Now.init()
-}
-
-// depends is the newest block anything in the state was learnt from: rows read, and state rows ahead of them.
-func (s *rwState) depends() int64 {
-	out := max(s.Last.ID.Seq, s.Ahead.Row.ID.Seq)
-	for _, c := range s.Open {
-		out = max(out, c.StateTx.Seq)
-	}
-	for _, x := range s.Cached {
-		out = max(out, x.StateTx.Seq)
-	}
-	return out
-}
-
-// replaced takes the newest replaced block u: the states that depend on it or on a later one are dropped.
-func (st *rwStored) replaced(u int64) {
-	if st.Now.Last != (rwAnchor{}) && u <= st.Now.depends() {
-		if st.Check != nil && u <= st.Check.depends() {
-			st.Check = nil
-		}
-		rewind(st)
-	}
-	st.Now.Uncertain = u
 }
 
 // readInputs goes on with the history of contract t for one step and stores what it learnt with its place.
@@ -299,19 +260,21 @@ func (e *Env) readInputs(ctx context.Context, key string, t cert.Target, t0 int6
 		st.Now.Complete = false
 		return st.Now, nil
 	}
-	// a block replaced at or below anything learnt: what was read from there on is in doubt
-	if u := e.Health.Uncertain(); u != st.Now.Uncertain {
-		st.replaced(u)
+	if err := e.loadQueue(key, &st.Now); err != nil {
+		return rwState{}, err
 	}
-	before, err := json.Marshal(st.Now)
-	if err != nil {
-		return rwState{}, fmt.Errorf("loops: %w", err)
+	head, tail := st.Now.Head, st.Now.Tail
+	// a block replaced at or below the place reached: what was read from there on is in doubt
+	if u := e.Health.Uncertain(); u != st.Now.Uncertain {
+		if err := e.replaced(key, &st, u); err != nil {
+			return rwState{}, err
+		}
+	}
+	if st.Now.Last != (rwAnchor{}) && st.Now.Last.ID.Seq >= st.CheckSeq+rwCheckpointBlocks {
+		e.checkpoint(key, &st)
 	}
 	r := &rwReader{e: e, ctx: ctx, target: t, t0: t0, deep: deep, reads: rwScanPages, rows: rwScanRows,
-		kept: rwMaxOutcomes, contract: key32(e.Cfg.Contracts.Rewards)}
-	if e.HistoryOutcomes > 0 {
-		r.kept = min(e.HistoryOutcomes, rwMaxOutcomes)
-	}
+		contract: key32(e.Cfg.Contracts.Rewards)}
 	if t == cert.TargetMint {
 		r.contract = e.mintAddress()
 	}
@@ -327,22 +290,12 @@ func (e *Env) readInputs(ctx context.Context, key string, t cert.Target, t0 int6
 		return st.Now, fmt.Errorf("loops: history of %s: %w", t, err)
 	}
 	if lost {
-		rewind(&st)
-	} else {
-		var old rwState
-		from := int64(0)
-		if st.Check != nil {
-			from = st.Check.Last.ID.Seq
-		}
-		if err := json.Unmarshal(before, &old); err != nil {
-			return rwState{}, fmt.Errorf("loops: %w", err)
-		}
-		if old.Last != (rwAnchor{}) && old.Last.ID.Seq >= from+rwCheckpointBlocks {
-			st.Check = &old
+		if err := e.rewind(key, &st, math.MaxInt64); err != nil {
+			return rwState{}, err
 		}
 	}
 	// what was read holds for this step even if it cannot be kept
-	if err := e.saveState(key, st); err != nil {
+	if err := e.keep(key, st, head, tail); err != nil {
 		e.log().Error("history not stored: read again next step", "contract", t.String(), "error", err)
 	}
 	return st.Now, nil
@@ -357,76 +310,56 @@ func (r *rwReader) page(offset, limit int64) ([]credits.ContractTx, error) {
 	return rows, nil
 }
 
-// newer reads one page on from the row at p: fresh are the rows after it, oldest first, and top the offset of the
-// newest of them. Without fresh rows, end reports that the history ends at that row, lost that it no longer holds it,
-// and neither that the row was looked for elsewhere: read again.
-func (r *rwReader) newer(p *rwPlace) (fresh []credits.ContractTx, top int64, end, lost bool, err error) {
-	from := max(p.Offset-r.rows+1, 0)
-	rows, err := r.page(from, r.rows)
-	if err != nil {
-		return nil, 0, false, false, err
-	}
-	i := slices.IndexFunc(rows, func(x credits.ContractTx) bool { return anchorOf(x) == p.Row })
-	switch {
-	case i == 0:
-		p.Offset, p.Missed = from, 0
-		return nil, 0, from == 0, false, nil
-	case i > 0:
-		p.Missed = 0
-		fresh, top = rows[:i], from
-		slices.Reverse(fresh)
-	case len(rows) > 0 && oldestSeq(rows) > p.Row.ID.Seq:
-		p.Offset += r.rows - 1 // further down, page by page
-	case p.Offset == 0:
-		lost = true // the history ends below the place reached
-	default:
-		if p.Missed++; p.Missed > 3 {
-			lost = true
-		} else if len(rows) == 0 || newestSeq(rows) < p.Row.ID.Seq {
-			p.Offset = max(from-1, 0)
-		} else {
-			p.Offset += r.rows / 2 // rows of the same blocks across two pages
-		}
-	}
-	return fresh, top, false, lost, nil
-}
-
 // run reads while the step's budget lasts; lost reports that the history no longer holds the row Last.
 func (r *rwReader) run(s *rwState) (lost bool, err error) {
 	s.Complete = false
 	for r.reads > 0 {
 		var fresh []credits.ContractTx // newer than Last, oldest first
 		var top int64                  // the offset of the newest of them
-		if s.Last == (rwPlace{}).Row {
+		if s.Last == (rwAnchor{}) {
 			rows, from, err := r.oldest(s)
 			if err != nil || rows == nil {
 				return false, err
 			}
-			slices.Reverse(rows)
 			fresh, top = rows, from
 		} else {
-			p := rwPlace{s.Last, s.Offset, s.Missed}
-			rows, from, end, lost, err := r.newer(&p)
-			s.Offset, s.Missed = p.Offset, p.Missed
+			from := max(s.Offset-r.rows+1, 0)
+			rows, err := r.page(from, r.rows)
+			if err != nil {
+				return false, err
+			}
+			i := slices.IndexFunc(rows, func(x credits.ContractTx) bool { return anchorOf(x) == s.Last })
 			switch {
-			case err != nil || lost:
-				return lost, err
-			case end:
+			case i == 0 && from == 0:
+				s.Offset, s.Missed = 0, 0
 				return false, r.finish(s)
-			case rows == nil:
+			case i == 0:
+				s.Offset, s.Missed = from, 0
+				continue
+			case i > 0:
+				s.Missed = 0
+				fresh, top = rows[:i], from
+			case len(rows) > 0 && oldestSeq(rows) > s.Last.ID.Seq:
+				s.Offset += r.rows - 1 // further down, page by page
+				continue
+			case s.Offset == 0:
+				return true, nil // the history ends below the place reached
+			default:
+				if s.Missed++; s.Missed > 3 {
+					return true, nil
+				}
+				if len(rows) == 0 || newestSeq(rows) < s.Last.ID.Seq {
+					s.Offset = max(from-1, 0)
+				} else {
+					s.Offset += r.rows / 2 // rows of the same blocks across two pages
+				}
 				continue
 			}
-			fresh, top = rows, from
 		}
+		slices.Reverse(fresh)
 		for k, row := range fresh {
 			if row.ID.Seq > r.deep {
 				return false, r.finish(s)
-			}
-			if len(s.Open) >= rwMaxOpen && row.Kind == credits.KindCall && !row.Malformed {
-				// no call is dropped: the pass stops here until the open ones settle
-				if err := r.lookAhead(s); err != nil || len(s.Open) >= rwMaxOpen {
-					return false, err
-				}
 			}
 			if r.apply(s, row); r.err != nil {
 				return false, r.err
@@ -509,7 +442,10 @@ func (r *rwReader) finish(s *rwState) error {
 	if err != nil {
 		return err
 	}
-	calls := slices.Clone(s.Open)
+	calls := make([]rwCall, 0, len(s.open))
+	for _, o := range s.open {
+		calls = append(calls, o.rwCall)
+	}
 	for _, x := range rows {
 		if x.ID.Seq > r.deep && x.Succeeded() {
 			if c, ok := parseCall(x, r.target); ok {
@@ -540,74 +476,11 @@ func (r *rwReader) finish(s *rwState) error {
 	return nil
 }
 
-// lookAhead reads the rows above Last for the state rows of the open calls, without reading further, until the first
-// of them can be applied. Its place is kept and only moves on, so that the history is searched once, whatever the order
-// of the outcomes; only when more are read ahead than are kept is a part of it read again.
-func (r *rwReader) lookAhead(s *rwState) error {
-	// from Last when nothing was searched beyond it, or when the outcome of the first open call may not have been kept
-	again := func() {
-		if lost := s.Dropped != (credits.TxID{}) && !laterTx(s.Dropped, s.Open[0].ID); lost || !laterTx(s.Ahead.Row.ID, s.Last.ID) {
-			s.Ahead, s.Dropped = rwPlace{Row: s.Last, Offset: s.Offset}, credits.TxID{}
-		}
-	}
-	again()
-	for call := range s.Cached {
-		if !laterTx(call, s.Last.ID) {
-			delete(s.Cached, call)
-		}
-	}
-	// what the search has passed already may be given up
-	r.drain(s, s.Last.ID.Seq)
-	for r.reads > 0 && len(s.Open) >= rwMaxOpen && r.err == nil {
-		again()
-		rows, top, end, gone, err := r.newer(&s.Ahead)
-		if gone {
-			s.Ahead = rwPlace{} // from Last again
-		}
-		if err != nil || end || gone {
-			return err
-		}
-		for k, row := range rows {
-			if row.ID.Seq > r.deep {
-				return nil
-			}
-			if row.Kind == credits.KindState && !s.settle(row) && laterTx(row.StartTx, s.Last.ID) {
-				switch {
-				case len(s.Cached) < r.kept:
-					s.Cached[row.StartTx] = rwOutcome{row.ID, row.Success, answerOf(row.Return)}
-				case s.Dropped == (credits.TxID{}) || laterTx(s.Dropped, row.StartTx):
-					s.Dropped = row.StartTx
-				}
-			}
-			s.Ahead = rwPlace{Row: anchorOf(row), Offset: top + int64(len(rows)-1-k)}
-			// the whole page is taken before going on: reading it again for each row settled would cost a page a call
-			// the applied position: drain adds how far the search went for the calls whose rows it could not have missed
-			r.drain(s, s.Last.ID.Seq)
-		}
-	}
-	return r.err
-}
-
 func laterTx(a, b credits.TxID) bool { return a.Seq > b.Seq || a.Seq == b.Seq && a.Index > b.Index }
 
-func (c *rwCall) settle(o rwOutcome) {
-	c.State, c.StateTx, c.Answer = credits.StateFailed, o.StateTx, o.Answer
-	if o.Success {
-		c.State = credits.StateSuccess
-	}
-}
-
-// settle gives an open call the outcome of its state row; false if it is of none of them.
-func (s *rwState) settle(row credits.ContractTx) bool {
-	i := slices.IndexFunc(s.Open, func(c rwCall) bool { return c.ID == row.StartTx })
-	if i < 0 {
-		return false
-	}
-	s.Open[i].settle(rwOutcome{row.ID, row.Success, answerOf(row.Return)})
-	return true
-}
-
-// apply takes the next row, oldest first: a call waits for its state row, and the calls are applied in order.
+// apply takes the next row, oldest first: a call waits for its state row, and the calls are applied in order. A call
+// made by another contract has no call row here; such calls fail on mainnet (spec 13.1), and enabling them needs a
+// review of this replay first.
 func (r *rwReader) apply(s *rwState, row credits.ContractTx) {
 	switch {
 	case row.Kind == credits.KindState:
@@ -617,11 +490,7 @@ func (r *rwReader) apply(s *rwState, row credits.ContractTx) {
 		}
 	case row.Kind == credits.KindCall && !row.Malformed:
 		if c, ok := parseCall(row, r.target); ok {
-			if o, seen := s.Cached[c.ID]; seen {
-				c.settle(o)
-				delete(s.Cached, c.ID)
-			}
-			s.Open = append(s.Open, c)
+			s.push(c)
 		}
 	}
 	r.drain(s, row.ID.Seq)
@@ -640,20 +509,13 @@ func (r *rwReader) mark(s *rwState, row credits.ContractTx) {
 	}
 }
 
-// drain applies the open calls from the first on, up to one without an outcome; seq is the block of the row read.
+// drain applies the waiting calls from the first on, up to one without an outcome; seq is the block of the row read.
 func (r *rwReader) drain(s *rwState, seq int64) {
-	for len(s.Open) > 0 {
-		c := s.Open[0]
-		if c.StateTx == (credits.TxID{}) {
-			// the search ahead has passed the rows up to Ahead too, unless it could not keep this call's
-			searched := seq
-			if s.Dropped == (credits.TxID{}) || laterTx(s.Dropped, c.ID) {
-				searched = max(seq, s.Ahead.Row.ID.Seq)
-			}
-			// a call whose state row never came, that far into the history, changed nothing
-			if searched-c.ID.Seq <= credits.GiveUpBlocks {
-				break
-			}
+	for len(s.open) > 0 {
+		c := s.open[0].rwCall
+		// a call whose state row is not there that far into the history changed nothing, as for the node
+		if c.StateTx == (credits.TxID{}) && seq-c.ID.Seq <= credits.GiveUpBlocks {
+			break
 		}
 		var minted [32]byte
 		if r.target == cert.TargetMint && c.State == credits.StateSuccess && c.Method == rwMintMethod && c.Args != nil {
@@ -661,7 +523,7 @@ func (r *rwReader) drain(s *rwState, seq int64) {
 				return
 			}
 		}
-		s.Open = s.Open[1:]
+		s.pop()
 		if c.State != credits.StateSuccess {
 			continue
 		}
@@ -679,7 +541,7 @@ func (r *rwReader) drain(s *rwState, seq int64) {
 	}
 	slices.Sort(marks)
 	for _, ep := range marks {
-		if x := s.Marks[ep]; len(s.Open) == 0 || laterTx(s.Open[0].ID, x.Pos) {
+		if x := s.Marks[ep]; len(s.open) == 0 || laterTx(s.open[0].ID, x.Pos) {
 			s.mintClose(x.TimeMs, r.t0)
 			delete(s.Marks, ep)
 		}

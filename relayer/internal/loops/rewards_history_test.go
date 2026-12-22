@@ -22,7 +22,7 @@ func (e *env) restart() {
 		Watch:   credits.NewWatch(o.Chain, e.Store, 10, 100, e.W.Clock.Now),
 		Polygon: o.Polygon, Vault: o.Vault, Submitter: o.Submitter, Pipe: e.Pipe, Store: e.Store, Pub: o.Pub, Peers: o.Peers,
 		Signer: o.Signer, Clock: o.Clock, Rand: o.Rand, Faults: o.Faults, Cfg: o.Cfg,
-		HistoryPages: o.HistoryPages, HistoryRows: o.HistoryRows, HistoryOutcomes: o.HistoryOutcomes}
+		HistoryPages: o.HistoryPages, HistoryRows: o.HistoryRows}
 }
 
 // readTo is the block of the last row of history key read.

@@ -89,21 +89,28 @@ func mintRows(t *testing.T, c *cluster) (seqs []int64) {
 	return seqs
 }
 
-// openCalls are the calls kept in the stored history of Mint while their outcome is not read.
+// openCalls are the calls of Mint's history stored while they wait.
 func (e *env) openCalls(t *testing.T) int {
 	t.Helper()
 	raw, _, err := e.Store.Report("rewards-inputs/mint")
 	must(t, err)
 	var s struct {
-		Now struct{ Open []json.RawMessage }
+		Now struct{ Head, Tail uint64 }
 	}
 	if len(raw) > 0 {
 		must(t, json.Unmarshal(raw, &s))
 	}
-	if len(raw) > 600<<10 {
+	if len(raw) > 100<<10 {
 		t.Fatalf("%d bytes stored", len(raw))
 	}
-	return len(s.Now.Open)
+	for n := s.Now.Head; n < s.Now.Tail; n++ {
+		call, ok, err := e.Store.Report("rewards-inputs/mint/open/" + strconv.FormatUint(n, 10))
+		must(t, err)
+		if !ok || len(call) > 20<<10 {
+			t.Fatalf("call %d: there %v, %d bytes", n, ok, len(call))
+		}
+	}
+	return int(s.Now.Tail - s.Now.Head)
 }
 
 // Calls with a NaN, a map, nested lists and very large strings stay open across steps and restarts: nothing of them
@@ -132,8 +139,8 @@ func TestMintHistoryWithParametersNobodyCanStore(t *testing.T) {
 	}
 }
 
-// More calls wait for their outcome than are kept: none is dropped, and the reading goes on as they settle, even when
-// the outcome of the first is the last of all.
+// Many calls wait for their outcome at once: none is dropped, and the reading goes on over them, even when the outcome
+// of the first is the last of all.
 func TestMintHistoryWithMoreOpenCallsThanKept(t *testing.T) {
 	t.Parallel()
 	c, source := mintedEpoch(t)
@@ -148,7 +155,7 @@ func TestMintHistoryWithMoreOpenCallsThanKept(t *testing.T) {
 	e.L.Chain = junkChain{e.L.Chain, c.W.Address(cert.TargetMint), rows}
 	most, steps := 0, 0
 	payload, _ := c.signMintInSteps(t, e, func(step int) { most, steps = max(most, e.openCalls(t)), step })
-	if all, _ := e.mintCounts(t); !strings.HasSuffix(source, "|"+payload) || most != 256 || all != 5 || steps < 2 {
+	if all, _ := e.mintCounts(t); !strings.HasSuffix(source, "|"+payload) || most <= 256 || all != 5 || steps < 2 {
 		t.Fatalf("%d open after %d steps, %d mints, %q of %q", most, steps, all, payload, source)
 	}
 }
@@ -182,8 +189,8 @@ func TestPayoutWhileTheHistoryCannotBeStored(t *testing.T) {
 
 // shortRelay is a relay of the right shape that no contract takes.
 func shortRelay() []*general.Variant {
-	x := "x"
-	return []*general.Variant{{VString: &x}, {VString: &x}, {VString: &x}, {VString: &x}}
+	x, ty := "x", "SignerSet"
+	return []*general.Variant{{VString: &ty}, {VString: &x}, {VString: &x}, {VString: &x}}
 }
 
 // countedChain counts the pages read of the history of contract at.
@@ -205,18 +212,16 @@ func (c countedChain) ContractTxs(ctx context.Context, contract [32]byte, offset
 func TestMintHistoryWithThousandsOfLateOutcomes(t *testing.T) {
 	const calls = 3000
 	for name, x := range map[string]struct {
-		state       func(i int) int
-		kept, pages int
+		state func(i int) int
+		pages int
 	}{
-		"in the order of the calls": {func(i int) int { return i }, 0, 300},
-		"in the reverse order":      {func(i int) int { return calls - i }, 0, 300},
-		"more than are kept":        {func(i int) int { return i }, 100, 900},
+		"in the order of the calls": {func(i int) int { return i }, 300},
+		"in the reverse order":      {func(i int) int { return calls - i }, 300},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c, source := mintedEpoch(t)
 			e := c.Envs[0]
-			e.L.HistoryOutcomes = x.kept
 			seqs := mintRows(t, c)
 			var rows []credits.ContractTx
 			for i := range calls {
@@ -350,10 +355,10 @@ func TestMintHistoryWithReportsInFormsNotRead(t *testing.T) {
 	}
 }
 
-// evictedMint is a Mint that keeps no record any more.
-type evictedMint struct{ mintContract }
+// goneMint is a Mint that keeps no record any more.
+type goneMint struct{ mintContract }
 
-func (m evictedMint) MintRecord(_ context.Context, id uint64) (contracts.MintRecord, error) {
+func (m goneMint) MintRecord(_ context.Context, id uint64) (contracts.MintRecord, error) {
 	return contracts.MintRecord{ID: id, Status: 2}, nil
 }
 
@@ -389,7 +394,7 @@ func TestMintHistoryWithMintsInFormsNotRead(t *testing.T) {
 				}
 			}
 			if x.evicted {
-				e.L.Ten.Mint = evictedMint{e.L.Ten.Mint}
+				e.L.Ten.Mint = goneMint{e.L.Ten.Mint}
 			}
 			e.L.Chain = rowsChain{e.L.Chain, oddAmounts("mint")}
 			for range 5 {
@@ -404,65 +409,8 @@ func TestMintHistoryWithMintsInFormsNotRead(t *testing.T) {
 	}
 }
 
-// With no room for the outcomes read ahead, a later call whose outcome was not kept is not given up because the search
-// has gone far past it.
-func TestMintHistoryWithAnOutcomeNotKept(t *testing.T) {
-	t.Parallel()
-	c, source := mintedEpoch(t)
-	e := c.Envs[0]
-	e.L.HistoryOutcomes, e.L.HistoryRows = 1, 50
-	seqs := mintRows(t, c)
-	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetMint), 0, 100)
-	must(t, err)
-	far := rows[0].ID.Seq // the closing call, days later
-	var added []credits.ContractTx
-	call := func(seq, state int64, i, stateIndex int) {
-		junkCall, outcome := junk(i, seq, state, "relay", shortRelay()...)
-		outcome.ID.Index = int32(stateIndex)
-		added = append(added, junkCall)
-		if state != 0 {
-			added = append(added, outcome)
-		}
-	}
-	// calls with no outcome ever fill the open ones; a few have theirs just after the third mint's, so that the search
-	// stops there with a little room
-	for i := range 256 {
-		if i < 10 {
-			call(seqs[1], seqs[2]+1, i, 21_000+i)
-		} else {
-			call(seqs[1], 0, i, 0)
-		}
-	}
-	call(seqs[1], seqs[2], 300, 300) // its outcome takes the only place: the third mint's is not kept
-	for i := range 300 {
-		call(seqs[2], 0, 400+i, 0) // and as many after it as fill the open calls again
-	}
-	// state rows of nobody's: enough after those for that search to stop before the far rows, and after the far ones for
-	// the next to go on over
-	pad := func(n int, seq int64, from int32) {
-		for i := range n {
-			id := credits.TxID{Seq: seq, Index: from + int32(i)}
-			added = append(added, credits.ContractTx{ID: id, Kind: credits.KindState, StartTx: id})
-		}
-	}
-	pad(100, seqs[2]+2, 9000)
-	pad(200, far+1, 9000)
-	// the third mint's outcome comes after all of these calls
-	third := rows[slices.IndexFunc(rows, func(r credits.ContractTx) bool { return r.Method == "mint" && r.ID.Seq == seqs[2] })]
-	e.L.Chain = junkChain{rowsChain{e.L.Chain, func(r *credits.ContractTx) {
-		if r.Kind == credits.KindState && r.StartTx == third.ID {
-			r.ID.Index = 20_000
-		}
-	}}, c.W.Address(cert.TargetMint), added}
-	deepen(c.W)
-	payload, _ := c.signMintInSteps(t, e, func(int) {})
-	if all, _ := e.mintCounts(t); !strings.HasSuffix(source, "|"+payload) || all != 5 {
-		t.Fatalf("%d mints, %q of %q", all, payload, source)
-	}
-}
-
-// An outcome read ahead of the place reached is in doubt when its block is replaced, like any row read.
-func TestMintHistoryReplacedBetweenTheReadingAndTheOutcomes(t *testing.T) {
+// An outcome kept with a call that waits behind another is in doubt when its block is replaced, like any row read.
+func TestMintHistoryReplacedUnderAWaitingCall(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)
 	e := c.Envs[0]
@@ -489,12 +437,11 @@ func TestMintHistoryReplacedBetweenTheReadingAndTheOutcomes(t *testing.T) {
 			r.Success = false
 		}
 	}}, c.W.Address(cert.TargetMint), junkRows}
-	for i := 0; i < 5 && e.ahead(t) <= third.ID.Seq+1; i++ {
+	for i := 0; i < 5 && e.readTo(t, "rewards-inputs/mint") <= third.ID.Seq+1; i++ {
 		e.run(t, loops.ParticipationStep)
 	}
-	last, ahead := e.readTo(t, "rewards-inputs/mint"), e.ahead(t)
-	if last >= third.ID.Seq || ahead <= third.ID.Seq+1 {
-		t.Fatalf("read to %d, searched to %d, the mint in %d", last, ahead, third.ID.Seq)
+	if last, open := e.readTo(t, "rewards-inputs/mint"), e.openCalls(t); last <= third.ID.Seq+1 || open < 300 {
+		t.Fatalf("read to %d, %d calls waiting, the mint in %d", last, open, third.ID.Seq)
 	}
 	failed = false
 	c.W.ReplaceCreditsBlock(third.ID.Seq + 1)
@@ -503,24 +450,8 @@ func TestMintHistoryReplacedBetweenTheReadingAndTheOutcomes(t *testing.T) {
 		e.run(t, loops.ParticipationStep)
 	}
 	if all, epoch := e.mintCounts(t); all != 3 || epoch != 3 {
-		t.Fatalf("%d mints, %d of the epoch: the outcome read ahead was kept", all, epoch)
+		t.Fatalf("%d mints, %d of the epoch: the replaced outcome was kept", all, epoch)
 	}
-}
-
-// ahead is the block the outcomes of Mint's calls were searched up to.
-func (e *env) ahead(t *testing.T) int64 {
-	t.Helper()
-	raw, _, err := e.Store.Report("rewards-inputs/mint")
-	must(t, err)
-	var s struct {
-		Now struct {
-			Ahead struct{ Row struct{ ID credits.TxID } }
-		}
-	}
-	if len(raw) > 0 {
-		must(t, json.Unmarshal(raw, &s))
-	}
-	return s.Now.Ahead.Row.ID.Seq
 }
 
 // An epoch closed by a call the replay has no use for is closed for it too: that the call succeeded is enough.
@@ -705,5 +636,32 @@ func TestMintHistoryByTheAnswers(t *testing.T) {
 				t.Fatalf("signed %v %q of %q, alarms %v", ok, payload, source, e.L.Alarms)
 			}
 		})
+	}
+}
+
+// A state row later than the node waits for leaves its call out, and Mint's own counter then shows the history short:
+// the epoch is not at hand.
+func TestMintHistoryWithAnOutcomeAfterTheNodeGaveUp(t *testing.T) {
+	t.Parallel()
+	c, _ := mintedEpoch(t)
+	e := c.Envs[0]
+	mints, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetMint), 0, 100)
+	must(t, err)
+	third := mints[slices.IndexFunc(mints, func(r credits.ContractTx) bool { return r.Method == "mint" })+2]
+	late := rowsChain{e.L.Chain, func(r *credits.ContractTx) {
+		if r.Kind == credits.KindState && r.StartTx == third.ID {
+			r.ID = credits.TxID{Seq: mints[0].ID.Seq + 1, Index: 30_000} // after the closing call, days later
+		}
+	}}
+	// the sort puts the moved row in its place
+	deepen(c.W)
+	e.L.Chain = junkChain{late, c.W.Address(cert.TargetMint), nil}
+	for range 5 {
+		e.twice(t, loops.ParticipationStep)
+		c.W.AdvanceCreditsBlocks(12)
+	}
+	all, _ := e.mintCounts(t)
+	if p, ok := c.signed(t, e.I, cert.Participation, "0:9"); ok || all != 4 || alarmed(e, loops.AlarmParticipationDiffers) {
+		t.Fatalf("%d mints, signed %q, alarms %v", all, p, e.L.Alarms)
 	}
 }

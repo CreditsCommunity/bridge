@@ -47,10 +47,11 @@ func CreditStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	// the cursor passes only what Exchange has applied: it is the watermark the window counts from
-	from := cursor
-	for ; cursor-from < creditsPassed; cursor++ {
-		applied, err := e.creditApplied(ctx, cursor)
+	// the lowest credit Exchange has not applied is what its window counts from. The stored cursor passes only what was
+	// read applied at depth.
+	shown := cursor
+	for ; shown-cursor < creditsPassed; shown++ {
+		applied, err := e.creditApplied(ctx, shown)
 		if err != nil {
 			return err
 		}
@@ -58,10 +59,8 @@ func CreditStep(ctx context.Context, e *Env) error {
 			break
 		}
 	}
-	if cursor > from {
-		if err := e.Store.SetCursor(store.CurNextCreditToCertify, cursor); err != nil {
-			return fmt.Errorf("loops: %w", err)
-		}
+	if _, err := e.lift(ctx, store.CurNextCreditToCertify, cursor, shown); err != nil {
+		return err
 	}
 	book, err := e.deliveries()
 	if err != nil {
@@ -69,7 +68,7 @@ func CreditStep(ctx context.Context, e *Env) error {
 	}
 	var errs []error
 	start := e.Clock.Now()
-	for id := cursor; id-cursor < creditWindow && e.Clock.Now().Sub(start) <= stepBudget; id++ {
+	for id := shown; id-shown < creditWindow && e.Clock.Now().Sub(start) <= stepBudget; id++ {
 		stop, err := e.credit(ctx, id, book)
 		if err != nil {
 			errs = append(errs, err)
@@ -155,8 +154,12 @@ func DebitStep(ctx context.Context, e *Env) error {
 		return fmt.Errorf("loops: %w", err)
 	}
 	next := state.Next
-	if err := e.Store.SetCursor(store.CurNextDebitToCertify, next); err != nil {
+	cursor, err := e.Store.Cursor(store.CurNextDebitToCertify)
+	if err != nil {
 		return fmt.Errorf("loops: %w", err)
+	}
+	if _, err := e.lift(ctx, store.CurNextDebitToCertify, cursor, next); err != nil {
+		return err
 	}
 	short, err := e.Ten.Token.Shortfalls(ctx)
 	if err != nil {

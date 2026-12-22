@@ -493,6 +493,9 @@ func (p *Pipeline) PostStep(ctx context.Context) error {
 		if posted >= maxPostsPerStep {
 			break
 		}
+		if p.delivered(k) {
+			continue
+		}
 		e := p.q[k]
 		// unread: nobody can fetch this relayer's signature, so every queued certificate is posted
 		unread := p.d.Faults.Has(faults.NoHTTPS) && now-e.signedAtMs >= after ||

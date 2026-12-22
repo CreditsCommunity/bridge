@@ -28,6 +28,9 @@ const (
 	decisionExpiryMs = 14 * 24 * int64(time.Hour/time.Millisecond)
 	// mintWindow is the ids above Token's mintedBelow that it takes orders for.
 	mintWindow = 256
+	// maxRechecks bounds the certificates one SubmitStep reads again at depth; the others wait for the next. All
+	// these reads are plain getters (BandDay's is derived from getState): none is paid (Decision 31).
+	maxRechecks = 64
 )
 
 // backOff is the wait after the n-th refusal (Decision 36).
@@ -91,6 +94,7 @@ func (p *Pipeline) SubmitStep(ctx context.Context) error {
 		items[i] = p.q[k].Item
 	}
 	var errs []error
+	p.rechecks = 0
 	for _, it := range Order(items) {
 		k := id{it.Fact.Type, it.Fact.Key()}
 		e := p.q[k]
@@ -118,34 +122,99 @@ func (p *Pipeline) settle(k id, t cert.Target, rec store.RelayRec, state int, an
 	return p.d.Store.SetRelayState(k.t, k.key, t, rec)
 }
 
+// head is the node's last block, 0 when it cannot be read: a relay dated 0 is read again and dated then.
+func (p *Pipeline) head(ctx context.Context) int64 {
+	if p.d.Head == nil {
+		return 0
+	}
+	h, err := p.d.Head(ctx)
+	if err != nil {
+		p.log.Warn("pipeline: head", "error", err)
+		return 0
+	}
+	return h
+}
+
+// delivered is a certificate that is settled for good at a target: final, or done and confirmed at depth.
+func settledFor(rec store.RelayRec) bool {
+	return rec.State == store.RelayFinal || rec.State == store.RelayDone && rec.Deep
+}
+
+// recheck reads again a certificate recorded done, once the head of that record is deep, or at once when it is at
+// or before the last uncertain block. lost is a target that shows none: it is pending again, to be sent again.
+func (p *Pipeline) recheck(ctx context.Context, c contracts.Common, k id, t cert.Target,
+	rec store.RelayRec) (lost bool, err error) {
+	if p.d.Depth == nil || p.rechecks >= maxRechecks {
+		return false, nil
+	}
+	depth := p.d.Depth()
+	uncertain := depth.Uncertain()
+	dated := rec.Seq > 0 && rec.Seq > uncertain
+	if dated && !depth.SafeToSign(rec.Seq) {
+		return false, nil
+	}
+	p.rechecks++
+	cd, err := c.CertDone(ctx, k.t, k.key)
+	if err != nil {
+		return false, err
+	}
+	if cd.State == "none" || unpaid(k.t, cd) {
+		p.log.Warn("relay read as done is not there, sending again", "type", k.t.Name(), "key", k.key,
+			"target", t.String(), "answer", rec.Answer)
+		return true, p.d.Store.SetRelayState(k.t, k.key, t,
+			store.RelayRec{State: store.RelayPending, Answer: "lost", AtMs: p.nowMs()})
+	}
+	switch {
+	case !dated || rec.Unread:
+		// the first getter that shows it: the depth counts from this head
+		rec.Seq, rec.Unread = p.head(ctx), false
+	case cd.State == "stale":
+		rec.State = store.RelayFinal
+		rec.Answer = cd.State
+	default:
+		rec.Deep = true
+	}
+	return false, p.d.Store.SetRelayState(k.t, k.key, t, rec)
+}
+
 // unpaid is a Payout whose entry waits for a claim slot: it is delivered and not done.
 func unpaid(t cert.Type, cd contracts.CertDone) bool { return t == cert.Payout && cd.Waiting() }
 
 // done settles a certificate by what getCertDone shows; ok is false when it shows none, or a Payout that waits.
-func (p *Pipeline) done(k id, t cert.Target, rec store.RelayRec, cd contracts.CertDone) (ok bool, err error) {
+func (p *Pipeline) done(ctx context.Context, k id, t cert.Target, rec store.RelayRec, cd contracts.CertDone) (ok bool, err error) {
 	switch {
 	case cd.State == "none" || unpaid(k.t, cd):
 		return false, nil
-	case cd.State == "stale":
-		return true, p.settle(k, t, rec, store.RelayFinal, cd.State)
 	}
+	// read at the head, whatever the word (stale too): provisional until it is read again at depth
+	rec.Seq, rec.Unread, rec.Deep = p.head(ctx), false, false
 	return true, p.settle(k, t, rec, store.RelayDone, cd.State)
 }
 
 func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) error {
 	rec, _, err := p.d.Store.RelayState(k.t, k.key, t)
-	if err != nil || rec.State == store.RelayDone || rec.State == store.RelayFinal {
+	if err != nil || settledFor(rec) {
 		return err
 	}
 	c := p.d.Ten().Target(t)
 	if c == nil {
 		return nil
 	}
+	if rec.State == store.RelayDone {
+		if lost, err := p.recheck(ctx, c, k, t, rec); err != nil || !lost {
+			return err
+		}
+		delete(e.delay, t) // the relayers draw new delays
+		delete(e.again, t)
+		if rec, _, err = p.d.Store.RelayState(k.t, k.key, t); err != nil {
+			return err
+		}
+	}
 	cd, err := c.CertDone(ctx, k.t, k.key)
 	if err != nil {
 		return err
 	}
-	if ok, err := p.done(k, t, rec, cd); ok || err != nil {
+	if ok, err := p.done(ctx, k, t, rec, cd); ok || err != nil {
 		return err
 	}
 	now := p.nowMs()
@@ -427,7 +496,9 @@ func (p *Pipeline) send(ctx context.Context, c contracts.Common, k id, t cert.Ta
 		rec.Refusals, rec.RetryAtMs = 0, now+waitingAgain.Milliseconds()
 		return set(store.RelayPending, result.Answer)
 	case result.Delivered():
+		// the answer of a call whose block may still be replaced
 		rec.Refusals, rec.RetryAtMs = 0, 0
+		rec.Seq, rec.Unread = p.head(ctx), true
 		return set(store.RelayDone, result.Answer)
 	}
 	// limit: a returned answer that paid and changed nothing to be relayed
@@ -459,7 +530,7 @@ func (p *Pipeline) refused(ctx context.Context, c contracts.Common, k id, t cert
 	if err != nil {
 		return err
 	}
-	if ok, err := p.done(k, t, rec, cd); ok || err != nil {
+	if ok, err := p.done(ctx, k, t, rec, cd); ok || err != nil {
 		return err
 	}
 	if k.t == cert.Decision {

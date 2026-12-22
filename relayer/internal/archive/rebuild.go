@@ -18,15 +18,15 @@ import (
 const maxRebuild = 100_000
 
 // Rebuild replays the contract of src and returns its records with the ids from..to; of the orders, those that
-// exist. A record that differs from the one the contract still keeps, from the archived one or from a peer's
-// copy is ErrRebuildMismatch: nothing is taken from that replay. It waits for the replay (an operator's call);
+// exist. A record that differs from the one the contract still keeps or from the archived one is
+// ErrRebuildMismatch: nothing is taken from that replay. A peer's differing copy is refused with an alarm. It waits for the replay (an operator's call);
 // Step and Get go on meanwhile. The records are stored as not final until a Step finds them deep.
 func (a *Archive) Rebuild(ctx context.Context, src Source, from, to uint64) ([]Record, error) {
 	defer a.flush()
 	a.mu.Lock()
 	mark := a.mark()
 	a.mu.Unlock()
-	found, err := a.rebuild(ctx, src, from, to, true, nil)
+	found, err := a.rebuild(ctx, src, from, to, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -207,10 +207,11 @@ func (a *Archive) unreadable(src Source, from, to uint64, err error) error {
 	return err
 }
 
-// rebuild reads the records from..to of src from a replay. With strict, a peer's differing copy is a mismatch;
-// else it is refused and the replayed record stands. Records are returned only when the replay went on to a
+// rebuild reads the records from..to of src from a replay. A peer's differing copy is refused and the replayed record
+// stands: the replay is confirmed by snapshots of this relayer's own node, so a peer proves nothing against it
+// (spec 7.10, review G3 M-2). Records are returned only when the replay went on to a
 // state the contract confirms. It does not need a.mu; progress, if not nil, follows the replay.
-func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, strict bool,
+func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64,
 	progress *atomic.Uint64) ([]replayedRecord, error) {
 	if !replayed(src) {
 		return nil, fmt.Errorf("archive: %s are not rebuilt", src)
@@ -243,7 +244,7 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, stri
 		}
 		return nil, h.err
 	}
-	if err := a.crossCheck(ctx, h, strict); err != nil {
+	if err := a.crossCheck(ctx, h); err != nil {
 		return nil, err
 	}
 	if len(h.got) > 0 && !h.confirmed(s) {
@@ -272,13 +273,12 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, stri
 
 const (
 	peerWait = 5 * time.Second
-	// peersBudget bounds what a record taken from the history waits for the peers: their copies only raise an alarm
-	// then. Rebuild, where a differing copy is a mismatch, has none, but waits for a silent peer once.
+	// peersBudget bounds what a replay waits for the peers: their copies only raise an alarm.
 	peersBudget = 15 * time.Second
 )
 
 // crossCheck compares what a replay gave with every other copy there is.
-func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error {
+func (a *Archive) crossCheck(ctx context.Context, h *harvest) error {
 	// the contract has at least as long a history as was replayed: it has made the newest record
 	if (h.src == Burns || h.src == Credits || h.src == Debits) && h.next > h.from {
 		l, err := a.live(ctx, h.src, h.next-1)
@@ -289,12 +289,9 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 			return a.mismatch(fmt.Sprintf("%s %d: the contract has not made it", h.src, h.next-1))
 		}
 	}
-	peers, down := ctx, map[string]bool{}
-	if !strict {
-		var cancel context.CancelFunc
-		peers, cancel = context.WithTimeout(ctx, peersBudget)
-		defer cancel()
-	}
+	down := map[string]bool{}
+	peers, cancel := context.WithTimeout(ctx, peersBudget)
+	defer cancel()
 	for id, r := range h.got {
 		// before any copy of it is looked at
 		if id < h.from || id > h.to {
@@ -330,7 +327,6 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 				return a.mismatch(fmt.Sprintf("%s %d: not the archived record", h.src, id))
 			}
 		}
-		var found error
 		publish.Ask(peers, a.o.PeerURLs(), down, peerWait, func(ctx context.Context, url string) (publish.ArchiveFile, error) {
 			return a.peers.Archive(ctx, url, string(h.src), id)
 		}, func(url string, f publish.ArchiveFile) bool {
@@ -342,16 +338,9 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 			if err == nil && !d {
 				return false
 			}
-			if strict {
-				found = a.mismatch(fmt.Sprintf("%s %d: a peer serves another record", h.src, id))
-				return true
-			}
 			a.raise(AlarmPeerRecord, false, fmt.Sprintf("%s %d: the copy of %s is refused", h.src, id, url))
 			return false
 		})
-		if found != nil {
-			return found
-		}
 	}
 	return nil
 }

@@ -5,6 +5,7 @@
 package archive
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -273,13 +274,36 @@ func snapshotKey(t cert.Target, period uint64) string {
 	return "snapshot/" + strconv.Itoa(int(t)) + "/" + strconv.FormatUint(period, 10)
 }
 
-// snapshot is the replayer's SnapshotSource: the contract's own of that hour, else the archived one.
+// snapshotRead is how a stored snapshot was read: the node's head after the first reading of its words, and Deep
+// once they were read again with that head deep. Only a Deep one is used.
+type snapshotRead struct {
+	Head int64
+	Deep bool
+}
+
+func (a *Archive) snapshotRead(key string) (r snapshotRead, ok bool, err error) {
+	data, ok, err := a.st.Report(key + "/read")
+	if err != nil || !ok {
+		return r, false, err
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return r, false, fmt.Errorf("archive: %s: %w", key, err)
+	}
+	return r, true, nil
+}
+
+// snapshot is the replayer's SnapshotSource: the archived one of that hour read at depth, else the contract's own.
 func (a *Archive) snapshot(ctx context.Context, t cert.Target, period uint64) ([][32]byte, bool, error) {
-	data, ok, err := a.st.Report(snapshotKey(t, period))
+	key := snapshotKey(t, period)
+	read, _, err := a.snapshotRead(key)
 	if err != nil {
 		return nil, false, err
 	}
-	if ok {
+	data, ok, err := a.st.Report(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if ok && read.Deep {
 		if len(data) == 0 || len(data)%32 != 0 {
 			return nil, false, fmt.Errorf("archive: snapshot of hour %d: %d bytes", period, len(data))
 		}
@@ -325,17 +349,53 @@ func (a *Archive) keepSnapshots(ctx context.Context) error {
 			for _, w := range s.Words {
 				data = append(data, w[:]...)
 			}
-			// the first reading stands: a snapshot of an hour never changes
-			if _, ok, err := a.st.Report(snapshotKey(t, s.Period)); err != nil {
-				return err
-			} else if !ok {
-				if err := a.st.PutReport(snapshotKey(t, s.Period), data); err != nil {
-					return err
-				}
+			if err := a.keepSnapshot(ctx, snapshotKey(t, s.Period), data); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// keepSnapshot stores the words the contract serves for a period: the block of a reading may be replaced, so they
+// overwrite other words, and are trusted once the same are read again with the head of the first reading deep.
+func (a *Archive) keepSnapshot(ctx context.Context, key string, data []byte) error {
+	old, ok, err := a.st.Report(key)
+	if err != nil {
+		return err
+	}
+	read, dated, err := a.snapshotRead(key)
+	if err != nil {
+		return err
+	}
+	same := ok && bytes.Equal(old, data)
+	switch {
+	case same && dated && read.Deep:
+		return nil
+	case same && dated && a.depth != nil && read.Head > a.depth.Uncertain():
+		if !a.depth.SafeToSign(read.Head) {
+			return nil
+		}
+		read.Deep = true
+	default:
+		head, err := a.head(ctx)
+		if err != nil {
+			return err
+		}
+		read = snapshotRead{Head: head}
+	}
+	meta, err := json.Marshal(read)
+	if err != nil {
+		return err
+	}
+	// untrusted before the words change, trusted only after they are there
+	if !same {
+		if err := a.st.PutReport(key+"/read", meta); err != nil {
+			return err
+		}
+		return a.st.PutReport(key, data)
+	}
+	return a.st.PutReport(key+"/read", meta)
 }
 
 // ---- storing ------------------------------------------------------------------------------------------------
@@ -401,8 +461,9 @@ func (a *Archive) see(r Record) error {
 			return err
 		}
 		return a.publish(old, data)
-	case was != now:
-		return a.keep(r, false) // another record took its place: the depth starts again
+	case was != now || old.Seq <= a.depth.Uncertain():
+		// another record took its place, or the block of first sight may have been replaced: the depth starts again
+		return a.keep(r, false)
 	case a.depth.SafeToSign(old.Seq):
 		r.Seq = old.Seq
 		return a.keep(r, true)
@@ -668,10 +729,61 @@ func (a *Archive) stepOrders(ctx context.Context) error {
 			}
 		}
 	}
-	if next := min(below, pending); next > cursor {
+	// what Mint shows as minted is passed once that reading is deep
+	deep, err := a.deepMark(ctx, cursorName(Orders), cursor, below)
+	if err != nil {
+		return err
+	}
+	if next := min(deep, pending); next > cursor {
 		return a.st.SetCursor(cursorName(Orders), next)
 	}
 	return nil
+}
+
+// watermark is a value a contract showed at the head, with the node's head after that reading.
+type watermark struct {
+	Value uint64
+	Head  int64
+}
+
+// deepMark takes now, a mark just read at the head, and returns the highest mark known deep, 0 when none is: the
+// cursor name, now at reached, moves no further.
+func (a *Archive) deepMark(ctx context.Context, name string, reached, now uint64) (uint64, error) {
+	key := "watermark/" + name
+	data, held, err := a.st.Report(key)
+	if err != nil {
+		return 0, err
+	}
+	var w watermark
+	if held {
+		if err := json.Unmarshal(data, &w); err != nil {
+			return 0, fmt.Errorf("archive: watermark of %s: %w", name, err)
+		}
+	}
+	var deep uint64
+	switch {
+	case held && w.Head <= a.depth.Uncertain(): // a block of the reading may be gone
+	case held && !a.depth.SafeToSign(w.Head):
+		return 0, nil // it waits
+	case held:
+		deep = min(w.Value, now)
+	}
+	// with nothing more to wait for, a mark of 0 takes the place of the old one
+	next := watermark{}
+	if now > max(reached, deep) {
+		head, err := a.head(ctx)
+		if err != nil {
+			return 0, err
+		}
+		next = watermark{now, head}
+	}
+	if !held && next == (watermark{}) {
+		return deep, nil
+	}
+	if data, err = json.Marshal(next); err != nil {
+		return 0, err
+	}
+	return deep, a.st.PutReport(key, data)
 }
 
 // stepClaims follows Custody's false claims, of which the last 256 are kept.

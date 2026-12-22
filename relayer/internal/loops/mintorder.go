@@ -40,20 +40,18 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	if applied.MintedBelow > next {
-		// credited: nobody needs a signature for these
-		next = applied.MintedBelow
-		if err := e.Store.SetCursor(store.CurNextOrderToCertify, next); err != nil {
-			return fmt.Errorf("loops: %w", err)
-		}
+	// credited: nobody needs a signature for these. The cursor passes them once that reading is deep.
+	if next, err = e.lift(ctx, store.CurNextOrderToCertify, next, applied.MintedBelow); err != nil {
+		return err
 	}
+	first := max(next, applied.MintedBelow)
 	below, err := e.Ten.Mint.MintedBelow(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	end := min(below+depositWindow, next+orderScan)
+	end := min(below+depositWindow, first+orderScan)
 	held := map[uint64]contracts.OrderRecord{}
-	for from := next; from < end; from += orderPage {
+	for from := first; from < end; from += orderPage {
 		page, err := e.Ten.Mint.OrdersFrom(ctx, from, orderPage)
 		if err != nil {
 			return fmt.Errorf("loops: %w", err)
@@ -67,7 +65,7 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 	var open []uint64
 	var search []uint64
 	signed := map[uint64]bool{}
-	for id := next; id < end; id++ {
+	for id := first; id < end; id++ {
 		if _, ok, err := e.signed(cert.MintOrder, strconv.FormatUint(id, 10)); err != nil {
 			return err
 		} else if ok {

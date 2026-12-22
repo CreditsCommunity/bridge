@@ -75,6 +75,9 @@ func TestAStoredSnapshotConfirmsAndEndsTheReplay(t *testing.T) {
 	r := newRig(t, cert.TargetToken)
 	burns(r.w, 20)
 	r.w.nextHour()
+	r.a.depth = depth{r.w}
+	must(t, r.a.keepSnapshots(context.Background()))
+	r.w.deepen(10) // read again at depth: now it is trusted
 	must(t, r.a.keepSnapshots(context.Background()))
 	for range 5 {
 		r.w.hours(1)

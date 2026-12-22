@@ -173,7 +173,7 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 
 func (a *Archive) replay(j *job) {
 	defer a.wg.Done()
-	found, err := a.rebuild(a.ctx, j.src, j.from, j.to, false, &j.done)
+	found, err := a.rebuild(a.ctx, j.src, j.from, j.to, &j.done)
 	var hashes map[int64][]byte
 	if err == nil {
 		hashes, err = a.hashes(a.ctx, seqs(found))

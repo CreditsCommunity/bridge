@@ -778,3 +778,19 @@ them again.
 
 A set that too few relayers signed or archived before Registry dropped its members cannot be carried any further, and
 the copies behind it stay at the nonce before.
+
+## Vault views and digests
+
+`loops.VaultViewStep` signs the `VaultView` of the running hour of Credits block time once, from the vault at the
+finalized Polygon block with the greatest time not after the start of the hour; the pipeline carries it to Token, Mint
+and Bonds. While that block is not finalized the next cycle tries again. Like every certificate that does not lower
+risk it needs the watchdog's `WatchdogOK`.
+
+`loops.DigestStep` publishes `digests/<period>.json` for the previous hour and submits its hash to Tally once. The
+digest (`loops.DigestHash`, spec 7.6) is over the ten `getSnapshot` words, the vault values at the start of the period
+and `invariantOk` (the watchdog's `WatchdogOK`). The file lists every word in clear and the POL of the Polygon wallet
+and of the submitter. A contract that cannot be read holds the digest back to a later cycle; a published digest is
+never recomputed. A submission is repeated only if certainly nothing was sent.
+
+Claims of kind 1 (`loops.MigrationClaimsStep`) carry every signature found. With a whitelist on the vault they wait up
+to 10 minutes after they are due for a whitelist majority, then go out with the threshold.

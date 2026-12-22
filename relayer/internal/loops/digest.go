@@ -1,0 +1,270 @@
+package loops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"strconv"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/period"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+// digestContract is one contract of the digest, in the order of the digest (Decision 12): the number of words of its
+// snapshot and the names, for the published file, of those before the channel words.
+type digestContract struct {
+	target cert.Target
+	words  int
+	values []string
+}
+
+var digestContracts = []digestContract{
+	{cert.TargetToken, 21, []string{"totalSupply", "nextWithdrawalId", "mintedBelow", "nextCreditId", "nextDebitId",
+		"exchangeBalance", "copyNonce"}},
+	{cert.TargetCustody, 12, []string{"nextWithdrawalId", "folds", "nextFalseId", "copyNonce"}},
+	{cert.TargetExchange, 15, []string{"nextDebitId", "askEscrow", "csClaims", "csDust", "csPots", "bandRef",
+		"copyNonce"}},
+	{cert.TargetRegistry, 24, []string{"setNonce", "activeCount"}},
+	{cert.TargetAttest, 13, []string{"copyNonce"}},
+	{cert.TargetTally, 13, []string{"copyNonce"}},
+	{cert.TargetGov, 21, []string{"copyNonce"}},
+	{cert.TargetBonds, 15, []string{"bondTotal", "depositTotal", "reserve", "nextSlashId", "copyNonce"}},
+	{cert.TargetMint, 16, []string{"mintedBelow", "nextOrderId", "mismatch", "copyNonce"}},
+	{cert.TargetRewards, 17, []string{"copyNonce"}},
+}
+
+// DigestHash is the digest of a period (spec 7.6, Decision 12): keccak256 of 32-byte words, namely the period, the
+// words of each contract's snapshot (zeros for one without), the vault values at the start of the period and
+// invariantOK. snaps holds, of each contract that has one, its latest snapshot of the period or before.
+func DigestHash(p uint64, snaps map[cert.Target]contracts.Snapshot, v cert.VaultValues, invariantOK bool) [32]byte {
+	var data []byte
+	add := func(w [32]byte) { data = append(data, w[:]...) }
+	num := func(n uint64) { add(common.BigToHash(new(big.Int).SetUint64(n))) }
+	num(p)
+	for _, c := range digestContracts {
+		for _, w := range words(c, snaps) {
+			add(w)
+		}
+	}
+	for _, n := range []uint64{uint64(v.UserUsdc), v.NextDepositID, uint64(v.Cap), uint64(v.DailyCap), v.SignerNonce,
+		bit(v.WithdrawOnly), bit(invariantOK)} {
+		num(n)
+	}
+	return [32]byte(crypto.Keccak256(data))
+}
+
+func words(c digestContract, snaps map[cert.Target]contracts.Snapshot) [][32]byte {
+	if s, ok := snaps[c.target]; ok {
+		return s.Words
+	}
+	return make([][32]byte, c.words)
+}
+
+func bit(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// DigestStep publishes and submits to Tally, once, the digest of the previous hour of block time. The digest is the
+// published one once there is one, so that the period never gets two. A contract that cannot be read holds it back
+// to a later cycle: zeros in its place would differ from the others' digests.
+func DigestStep(ctx context.Context, e *Env) error {
+	if !e.Health.Synced || e.Finalized == nil || e.Vault == nil || period.Hour(e.View.NowMs) == 0 {
+		return nil
+	}
+	p := period.Hour(e.View.NowMs) - 1
+	done, err := e.Store.Cursor(store.CurDigestPeriod)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if done >= p {
+		return nil
+	}
+	file, ok, err := e.Pub.GetDigest(p)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if !ok {
+		file, err = e.buildDigest(ctx, p)
+		if errors.Is(err, evm.ErrNotFinal) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := e.Pub.PutDigest(file); err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+	}
+	var failed error
+	if _, member := e.Self.MemberIndex[cert.TargetTally]; member && e.Ten.Tally != nil {
+		sent, err := e.submitDigest(ctx, p, file)
+		if !sent {
+			return err
+		}
+		failed = err
+	}
+	if err := e.Store.SetCursor(store.CurDigestPeriod, p); err != nil {
+		return errors.Join(failed, fmt.Errorf("loops: %w", err))
+	}
+	return failed
+}
+
+// submitDigest calls Tally; sent is false while nothing is certainly on its way, so that a later cycle tries again.
+func (e *Env) submitDigest(ctx context.Context, p uint64, file publish.DigestFile) (sent bool, err error) {
+	raw, err := hexutil.Decode(file.Digest)
+	if err != nil || len(raw) != 32 {
+		return false, fmt.Errorf("loops: own digest %d: %w", p, store.ErrCorrupt)
+	}
+	key, hash := "digest/"+strconv.FormatUint(p, 10), [32]byte(raw)
+	if _, err := e.Store.Intent(key, hash, e.View.NowMs); err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	state, _, err := e.Store.IntentState(key)
+	if err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	if state != store.IntentPending {
+		return true, nil
+	}
+	// recorded as sent before it is: a crash in between must not pay twice
+	if err := e.Store.SetIntentState(key, store.IntentSent); err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	err = e.Ten.Tally.SubmitDigest(ctx, p, hash, e.Version)
+	if err == nil {
+		return true, nil
+	}
+	err = fmt.Errorf("loops: digest %d: %w", p, err)
+	// a refusal has no reason on a real node, and a fee may have been paid for it as for an unknown outcome
+	if errors.Is(err, contracts.ErrRefused) || outcomeUnknown(err) {
+		return true, err
+	}
+	return false, errors.Join(err, e.Store.SetIntentState(key, store.IntentPending))
+}
+
+// buildDigest reads the vault at the start of p and every contract's snapshot.
+func (e *Env) buildDigest(ctx context.Context, p uint64) (f publish.DigestFile, err error) {
+	vault, err := e.vaultAt(ctx, p)
+	if err != nil {
+		return f, err
+	}
+	snaps := map[cert.Target]contracts.Snapshot{}
+	var errs []error
+	for _, c := range digestContracts {
+		x := e.Ten.Target(c.target)
+		if x == nil {
+			continue
+		}
+		kept, err := x.Snapshot(ctx)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("loops: snapshot of %s: %w", c.target, err))
+			continue
+		}
+		// oldest first: the last one of the period or before
+		for _, s := range kept {
+			if s.Period <= p {
+				snaps[c.target] = s
+			}
+		}
+		if s, ok := snaps[c.target]; ok && len(s.Words) != c.words {
+			errs = append(errs, fmt.Errorf("loops: snapshot of %s has %d words", c.target, len(s.Words)))
+		}
+	}
+	if len(errs) > 0 {
+		return f, errors.Join(errs...)
+	}
+	// only the watchdog sets it, earlier in the cycle
+	invariant := e.WatchdogOK
+	digest := DigestHash(p, snaps, vault, invariant)
+	if e.Faults.Has(faults.DivergentDigest) {
+		digest[0] ^= 1
+	}
+	return publish.DigestFile{Period: p, Values: e.digestValues(ctx, snaps, vault), Invariant: invariant,
+		Digest: hexutil.Encode(digest[:]), POL: e.polBalances(ctx), Version: e.Version}, nil
+}
+
+// digestValues is every word of the digest but the period and invariantOk, in clear. The channel words are named as
+// getChannels lists the ends, by position when it cannot say.
+func (e *Env) digestValues(ctx context.Context, snaps map[cert.Target]contracts.Snapshot, v cert.VaultValues) map[string]string {
+	out := map[string]string{
+		"vault.userUsdc":      strconv.FormatInt(int64(v.UserUsdc), 10),
+		"vault.nextDepositId": strconv.FormatUint(v.NextDepositID, 10),
+		"vault.cap":           strconv.FormatInt(int64(v.Cap), 10),
+		"vault.dailyCap":      strconv.FormatInt(int64(v.DailyCap), 10),
+		"vault.signerNonce":   strconv.FormatUint(v.SignerNonce, 10),
+		"vault.withdrawOnly":  strconv.FormatUint(bit(v.WithdrawOnly), 10),
+	}
+	for _, c := range digestContracts {
+		var ends []contracts.ChannelEnd
+		if x := e.Ten.Target(c.target); x != nil {
+			var err error
+			if ends, err = x.Channels(ctx); err != nil || len(c.values)+2*len(ends) != c.words {
+				e.log().Warn("digest: channel words named by position", "contract", c.target, "error", err)
+				ends = nil
+			}
+		}
+		for i, w := range words(c, snaps) {
+			name := "word" + strconv.Itoa(i)
+			acc := false
+			if j := i - len(c.values); j < 0 {
+				name = c.values[i]
+			} else if ends != nil {
+				end := ends[j/2]
+				acc = j%2 == 1
+				name = end.Channel + "." + end.Role + ".count"
+				if acc {
+					name = end.Channel + "." + end.Role + ".acc"
+				}
+			}
+			out[c.target.String()+"."+name] = wordText(w, acc)
+		}
+	}
+	return out
+}
+
+// wordText is a channel acc in hex, any other word as a signed decimal (a copy nonce is -1 before the genesis).
+func wordText(w [32]byte, acc bool) string {
+	if acc {
+		return hexutil.Encode(w[:])
+	}
+	n := new(big.Int).SetBytes(w[:])
+	if w[0]&0x80 != 0 {
+		n.Sub(n, new(big.Int).Lsh(big.NewInt(1), 256))
+	}
+	return n.String()
+}
+
+// polBalances are the POL of the Polygon wallet and of the submitter (D13); one that cannot be read is left out.
+func (e *Env) polBalances(ctx context.Context) map[string]string {
+	out := map[string]string{}
+	put := func(name string, wei *big.Int, err error) {
+		if err != nil || wei == nil || wei.Sign() < 0 {
+			e.log().Warn("digest: POL balance not read", "account", name, "error", err)
+			return
+		}
+		q, r := new(big.Int).QuoRem(wei, big.NewInt(1_000_000_000_000_000_000), new(big.Int))
+		out[name] = fmt.Sprintf("%s.%018d", q, r.Uint64())
+	}
+	if a := e.Cfg.Polygon.PolygonWallet; common.IsHexAddress(a) {
+		wei, err := e.Polygon.BalanceAt(ctx, common.HexToAddress(a), e.Finalized.Number)
+		put("polygonWallet", wei, err)
+	}
+	if e.Submitter != nil {
+		wei, err := e.Submitter.Balance(ctx)
+		put("submitter", wei, err)
+	}
+	return out
+}

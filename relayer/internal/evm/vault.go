@@ -91,6 +91,9 @@ type VaultReader interface {
 	Values(ctx context.Context, block uint64) (cert.VaultValues, error)
 	Signers(ctx context.Context, block uint64) (nonce uint64, signers []common.Address, err error)
 	Claimed(ctx context.Context, id, block uint64) (bool, error)
+	// Whitelist is the stored whitelist: a claim with more than half of its keys that are signers is paid without the
+	// limit on claims without a whitelist majority (spec 6.3).
+	Whitelist(ctx context.Context, block uint64) ([]common.Address, error)
 	// ClaimEvents are those of blocks from to to (inclusive) in chain order;
 	// the caller bounds the range by its log window.
 	ClaimEvents(ctx context.Context, from, to uint64) ([]ClaimEvent, error)
@@ -209,6 +212,14 @@ func (r *vaultReader) Signers(ctx context.Context, block uint64) (uint64, []comm
 		return 0, nil, err
 	}
 	return nonce, set, nil
+}
+
+func (r *vaultReader) Whitelist(ctx context.Context, block uint64) ([]common.Address, error) {
+	list, err := call[[]common.Address](ctx, r, block, "whitelist")
+	if err == nil && len(list) > maxSigs {
+		list, err = nil, fmt.Errorf("%w: vault whitelist has %d keys", ErrBadData, len(list))
+	}
+	return list, err
 }
 
 func (r *vaultReader) Claimed(ctx context.Context, id, block uint64) (bool, error) {

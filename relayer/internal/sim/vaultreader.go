@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -58,6 +59,11 @@ func (r vaultReader) Signers(_ context.Context, block uint64) (nonce uint64, set
 		}
 	})
 	return nonce, set, err
+}
+
+func (r vaultReader) Whitelist(_ context.Context, block uint64) (list []common.Address, err error) {
+	err = r.read(block, func(s *vaultState) { list = slices.Clone(s.whitelist) })
+	return list, err
 }
 
 func (r vaultReader) Claimed(_ context.Context, id, block uint64) (v bool, err error) {

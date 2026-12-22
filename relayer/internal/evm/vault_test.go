@@ -249,6 +249,7 @@ func TestViews(t *testing.T) {
 	both(a, b, "signerNonce", uint64(4))
 	both(a, b, "signers", signers)
 	both(a, b, "claimed", true)
+	both(a, b, "whitelist", []common.Address{wrapper})
 	both(a, b, "nonces", uint64(11))
 	both(a, b, "pauseNonces", uint64(5))
 	both(a, b, "threshold", big.NewInt(7))
@@ -260,6 +261,9 @@ func TestViews(t *testing.T) {
 	nonce, got, err := r.Signers(ctx, 90)
 	if err != nil || nonce != 4 || !slices.Equal(got, signers) {
 		t.Fatal(nonce, got, err)
+	}
+	if list, err := r.Whitelist(ctx, 90); err != nil || !slices.Equal(list, []common.Address{wrapper}) {
+		t.Fatal(list, err)
 	}
 	if ok, err := r.Claimed(ctx, 9, 90); err != nil || !ok {
 		t.Fatal(ok, err)

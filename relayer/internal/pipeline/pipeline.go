@@ -249,7 +249,9 @@ func (p *Pipeline) sign(_ context.Context, it Item) error {
 		if settled, err = p.settled(k, it.Targets); err != nil {
 			return err
 		}
-		if !settled && p.configured(it.Targets) && len(p.q) >= p.maxQueue {
+		// a signer set is never refused: a copy behind takes nothing that needs a newer member until it has it, and
+		// the caller bounds how many there are
+		if !settled && f.Type != cert.SignerSet && p.configured(it.Targets) && len(p.q) >= p.maxQueue {
 			return ErrQueueFull
 		}
 	}
@@ -518,6 +520,18 @@ func (p *Pipeline) Pending() []PendingCert {
 		out = append(out, c)
 	}
 	return out
+}
+
+// Signatures is how many of members have a verified signature held for the queued certificate (t, key), this
+// relayer's included: what SubmitStep would count on a copy of those members. It asks nobody.
+func (p *Pipeline) Signatures(t cert.Type, key string, members []cert.Member) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.q[id{t, key}]
+	if e == nil {
+		return 0
+	}
+	return len(e.of(members))
 }
 
 // Alarms are the alarms that stand now, sorted.

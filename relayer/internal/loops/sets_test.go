@@ -84,12 +84,20 @@ func (c *cluster) deepSets(t *testing.T, envs ...*env) {
 	}
 }
 
-// waivedSets is deepSets by every relayer and one round more: a set that waits for the signatures of later sets
-// finds them then.
+// waivedSets is deepSets by every relayer, then what the cycles that follow do: the pipelines collect each other's
+// signatures of the later sets, and the set that waited for them is signed.
 func (c *cluster) waivedSets(t *testing.T) {
 	t.Helper()
 	c.deepSets(t, c.Envs...)
-	for _, e := range c.Envs {
+	c.collectAndSet(t, c.Envs...)
+}
+
+func (c *cluster) collectAndSet(t *testing.T, envs ...*env) {
+	t.Helper()
+	for _, e := range envs {
+		must(t, e.Pipe.Collect(ctx))
+	}
+	for _, e := range envs {
 		e.sets(t)
 	}
 }
@@ -637,11 +645,10 @@ func TestLaterSetWaivesOnlyAtDepth(t *testing.T) {
 		}
 	}
 	c.W.AdvanceCreditsBlocks(10)
-	for range 2 {
-		for _, e := range c.Envs {
-			e.sets(t)
-		}
+	for _, e := range c.Envs {
+		e.sets(t)
 	}
+	c.collectAndSet(t, c.Envs...)
 	if e := c.Envs[0]; !e.setSigned(t, 1) || !e.setSigned(t, 2) {
 		t.Fatal(e.L.Alarms)
 	}
@@ -676,13 +683,7 @@ func (c *cluster) memberWithBadKeyLeaves(t *testing.T) {
 	bad := newKey(t)
 	c.bindInBondsOnly(t, 3, bad)
 	c.rotate(t, 1, bad)
-	r, err := c.W.Registry(1).Relayer(ctx, 1)
-	must(t, err)
-	chain := new(big.Int).SetUint64(c.W.ChainID())
-	sig, err := c.W.Identities[1].Wallet.SignDigest(eip712.Digest(eip712.BindDomain(chain), eip712.Leave{
-		NodeWallet: r.NodeWallet, ChainID: chain, CreditsContract: c.W.Bridge(), Nonce: r.BindNonce}))
-	must(t, err)
-	must(t, c.W.Registry(1).Leave(ctx, sig[:]))
+	c.leave(t, 1)
 	later := c.setFact(t, -1)
 	if later.Fields[0] != "2" || strings.Contains(later.Payload, strings.ToLower(bad.Address().Hex()[2:])) {
 		t.Fatal(later)
@@ -698,6 +699,7 @@ func TestSetWaitsForTheLaterCertificate(t *testing.T) {
 	two := []*env{c.Envs[0], c.Envs[2]}
 	for range 2 {
 		c.deepSets(t, two...)
+		c.collectAndSet(t, two...)
 	}
 	for _, e := range two {
 		if e.setSigned(t, 1) || !e.setSigned(t, 2) || !e.alarm("set-unbound-key") {
@@ -706,12 +708,33 @@ func TestSetWaitsForTheLaterCertificate(t *testing.T) {
 	}
 	c.jump(t, 0)
 	c.deepSets(t, c.Envs[3])
-	if !c.Envs[3].setSigned(t, 1) {
-		t.Fatal("the third signature was there", c.Envs[3].L.Alarms)
+	c.collectAndSet(t, c.Envs[3], c.Envs[0])
+	if !c.Envs[3].setSigned(t, 1) || !c.Envs[0].setSigned(t, 1) {
+		t.Fatal("the third signature was there", c.Envs[3].L.Alarms, c.Envs[0].L.Alarms)
 	}
-	c.Envs[0].sets(t)
-	if !c.Envs[0].setSigned(t, 1) {
-		t.Fatal(c.Envs[0].L.Alarms)
+}
+
+// hangingPeers answers nothing until the caller gives up.
+type hangingPeers struct{ publish.PeerFetcher }
+
+func (hangingPeers) Cert(ctx context.Context, _ string, _ cert.Type, _ string) (publish.CertFile, error) {
+	<-ctx.Done()
+	return publish.CertFile{}, ctx.Err()
+}
+
+// The step asks no peer: the signatures it counts are those the pipeline holds.
+func TestHangingPeersDoNotDelayTheStep(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.memberWithBadKeyLeaves(t)
+	e := c.Envs[0]
+	e.Peers = hangingPeers{}
+	e.start(t)
+	start := time.Now()
+	c.deepSets(t, e)
+	e.sets(t)
+	if e.setSigned(t, 1) || !e.setSigned(t, 2) || time.Since(start) > 10*time.Second {
+		t.Fatal(e.L.Alarms, time.Since(start))
 	}
 }
 
@@ -726,9 +749,7 @@ func TestTwoBadRotationsAndAGoodOne(t *testing.T) {
 	c.rotate(t, 1, b)
 	c.rotate(t, 1, newKey(t))
 	c.waivedSets(t)
-	for _, e := range c.Envs {
-		e.sets(t)
-	}
+	c.collectAndSet(t, c.Envs...)
 	if e := c.Envs[0]; !e.setSigned(t, 1) || !e.setSigned(t, 2) || !e.setSigned(t, 3) {
 		t.Fatal(e.L.Alarms)
 	}
@@ -800,10 +821,65 @@ func TestSignatureOfAnUnaccountedKeyDoesNotCount(t *testing.T) {
 	must(t, c.Envs[1].Pub.PutCert(publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
 		Fields: f.FieldsText(), Payload: f.Payload, Signer: bad.Address().Hex(), Signature: hexutil.Encode(sig[:])}))
 	two := []*env{c.Envs[0], c.Envs[2]}
+	c.deepSets(t, two...)
 	for range 2 {
-		c.deepSets(t, two...)
+		c.collectAndSet(t, two...)
 	}
 	if e := c.Envs[0]; e.setSigned(t, 1) || !e.setSigned(t, 2) || !e.alarm("set-unbound-key") {
 		t.Fatal(e.L.Alarms)
+	}
+}
+
+// leave is relayer i leaving Registry, which records the next set without it.
+func (c *cluster) leave(t *testing.T, i int) {
+	t.Helper()
+	r, err := c.W.Registry(i).Relayer(ctx, uint64(i))
+	must(t, err)
+	chain := new(big.Int).SetUint64(c.W.ChainID())
+	sig, err := c.W.Identities[i].Wallet.SignDigest(eip712.Digest(eip712.BindDomain(chain), eip712.Leave{
+		NodeWallet: r.NodeWallet, ChainID: chain, CreditsContract: c.W.Bridge(), Nonce: r.BindNonce}))
+	must(t, err)
+	must(t, c.W.Registry(i).Leave(ctx, sig[:]))
+}
+
+// unserved peers do not give relayer of's signature of set key.
+type unserved struct {
+	publish.PeerFetcher
+	of, key string
+}
+
+func (u unserved) Cert(ctx context.Context, base string, t cert.Type, key string) (publish.CertFile, error) {
+	if base == u.of && key == u.key {
+		return publish.CertFile{}, publish.ErrPeerNotFound
+	}
+	return u.PeerFetcher.Cert(ctx, base, t, key)
+}
+
+// Set j is counted on the members of set j-1, not on those of the set that waits. Set 1 has seven members, sets 2
+// and 3 have six and five (relayers 2 and 3 left) and set 4 ends the bad key: three signatures of set 4 are a majority
+// of set 3, not of set 1.
+func TestEachLaterSetIsCountedOnTheSetBeforeIt(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 7)
+	bad := newKey(t)
+	c.bindInBondsOnly(t, 3, bad)
+	c.rotate(t, 1, bad)
+	c.leave(t, 2)
+	c.leave(t, 3)
+	c.rotate(t, 1, newKey(t))
+	envs := []*env{c.Envs[0], c.Envs[3], c.Envs[4], c.Envs[5]}
+	for _, e := range envs {
+		if e.I != 3 {
+			e.Peers = unserved{e.Peers, "3", "4"}
+			e.start(t)
+		}
+	}
+	c.deepSets(t, envs...)
+	for range 4 {
+		c.collectAndSet(t, envs...)
+	}
+	e := c.Envs[0]
+	if !e.setSigned(t, 3) || !e.setSigned(t, 2) || !e.setSigned(t, 1) {
+		t.Fatal(e.L.Alarms, e.Pipe.Pending())
 	}
 }

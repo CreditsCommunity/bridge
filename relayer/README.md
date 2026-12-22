@@ -573,9 +573,9 @@ did not bind. Every relayer runs it, so more than one may pay for the same call 
 `SetsStep` signs each signer set Registry recorded that a copy or the vault has not applied, once it is
 `credits.confirmations` blocks deep, counted from when this relayer first read it. Every member's key must be bound in
 Bonds to that member in the current life of its bond. A set with another key is signed only when a later set, itself
-signable, ends that key (the member has another, bound key there, or is gone) and every set up to it already has the
-signatures of a majority (read from this relayer's store and the members' published files; signatures only posted on
-Registry are not counted), so that they go out back to back. A key that Bonds' own copy does not list counts as bound only if the wallet
+signable, ends that key (the member has another, bound key there, or is gone) and the pipeline already holds, for
+every set j up to it, the signatures of a majority of set j-1, which counts it: then they go out back to back. The
+pipeline collects them over the cycles, so such a set waits a cycle or more. A full queue never refuses a signer set. A key that Bonds' own copy does not list counts as bound only if the wallet
 has a bond and made no payment to Bonds since the key was bound, which is read from Bonds' transaction history. The pipeline relays it to the copies behind at a majority of
 their set; the signature is also kept for the vault. A failing watchdog or a pause does not stop it.
 

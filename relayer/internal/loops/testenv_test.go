@@ -7,7 +7,6 @@ import (
 	"math/rand"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -126,8 +125,6 @@ type clusterPeers struct {
 }
 
 func (p clusterPeers) Cert(_ context.Context, base string, t cert.Type, key string) (publish.CertFile, error) {
-	// the pipeline's MemberURLs give the index; Registry's records give the URL the simulation wrote
-	base = strings.TrimSuffix(strings.TrimPrefix(base, "https://relayer"), ".example/sig")
 	i, err := strconv.Atoi(base)
 	if err != nil {
 		return publish.CertFile{}, publish.ErrBadURL

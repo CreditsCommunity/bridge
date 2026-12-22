@@ -45,8 +45,6 @@ const (
 	maxRecordKeys = 16
 	// vaultSignerSet is the kind of the vault signature of a set in the store.
 	vaultSignerSet = "signerset"
-	// peerTimeout bounds the reading of one signature from a peer.
-	peerTimeout = 5 * time.Second
 )
 
 // Lag is how far a copy is behind Registry: Behind sets, the oldest of them recorded at SinceMs (contract time).
@@ -166,9 +164,6 @@ type setsRun struct {
 	// bad are those keys, of all the sets.
 	waived map[uint64]uint64
 	bad    map[common.Address]bool
-	// urls, by node wallet, and the signatures seen of the later sets, for their certificates
-	urls map[[32]byte]string
-	sigs map[uint64]map[common.Address]bool
 	// copyKey and unbound are Bonds' copy and its unboundKeys, read at the same nonce of the copy.
 	copyKey map[[32]byte]common.Address
 	unbound [][32]byte
@@ -245,8 +240,8 @@ func SetsStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
-	// newest first: a set that waits for the later ones finds this relayer's signatures of them
-	for n := last; n > low; n-- {
+	// oldest first: the pipeline takes them in the order the copies apply them
+	for n := low + 1; n <= last; n++ {
 		rec, signed, err := e.signed(cert.SignerSet, strconv.FormatUint(n, 10))
 		if err != nil {
 			return errors.Join(append(errs, err)...)
@@ -279,11 +274,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 				continue
 			}
 			if by, waived := run.waived[n]; waived {
-				why, err := e.notReady(ctx, run, n)
-				if err != nil {
-					return errors.Join(append(errs, err)...)
-				}
-				if why != "" {
+				if why := e.notReady(run, n); why != "" {
 					e.alarm(AlarmSetUnboundKey, "nonce", n, "endedBy", by, "reason", why)
 					continue
 				}
@@ -291,12 +282,8 @@ func SetsStep(ctx context.Context, e *Env) error {
 			}
 			f, seq = s.fact, s.seq
 		}
-		stop, err := e.signSet(ctx, n, f, seq, signed)
-		if err != nil {
+		if err := e.signSet(ctx, n, f, seq, signed); err != nil {
 			return errors.Join(append(errs, err)...)
-		}
-		if stop {
-			break
 		}
 	}
 	return errors.Join(errs...)
@@ -471,94 +458,26 @@ func (e *Env) endedBy(ctx context.Context, run *setsRun, signable map[uint64]boo
 }
 
 // notReady says why the sets after n, up to the one that ends its keys, cannot follow it at once; "" when they can.
-// Each needs the signatures of a majority of the set it is counted on, the set before it, and of a majority of set n,
-// no unaccounted key counting.
-func (e *Env) notReady(ctx context.Context, run *setsRun, n uint64) (string, error) {
+// Every contract and the vault count set j on the members of set j-1, so the pipeline must hold the signatures of a
+// majority of those, no unaccounted key counting. It collects them over the cycles; nothing is asked here.
+func (e *Env) notReady(run *setsRun, n uint64) string {
 	for j := n + 1; j <= run.waived[n]; j++ {
-		next, before := run.sets[j], run.sets[j-1]
-		if next == nil || before == nil {
-			return fmt.Sprintf("set %d cannot be read", j), nil
+		before := run.sets[j-1]
+		if before == nil {
+			return fmt.Sprintf("set %d cannot be read", j-1)
 		}
-		for _, group := range [][]cert.Member{run.sets[n].members, before.members} {
-			need, have := cert.ThresholdsOf(len(group)).Majority, 0
-			for _, m := range group {
-				if have >= need || run.bad[m.Signer] {
-					continue
-				}
-				ok, err := e.hasSigned(ctx, run, j, m)
-				if err != nil {
-					return "", err
-				}
-				if ok {
-					have++
-				}
-			}
-			if have < need {
-				return fmt.Sprintf("set %d has %d of %d signatures", j, have, need), nil
-			}
+		accounted := slices.DeleteFunc(slices.Clone(before.members), func(m cert.Member) bool { return run.bad[m.Signer] })
+		need := cert.ThresholdsOf(len(before.members)).Majority
+		if have := e.Pipe.Signatures(cert.SignerSet, strconv.FormatUint(j, 10), accounted); have < need {
+			return fmt.Sprintf("set %d has %d of %d signatures", j, have, need)
 		}
 	}
-	return "", nil
+	return ""
 }
 
-// hasSigned reports a valid signature of member m over set n: this relayer's own, or the one in m's published file.
-// A peer that does not give one does not count; signatures only posted on Registry are not looked for.
-func (e *Env) hasSigned(ctx context.Context, run *setsRun, n uint64, m cert.Member) (bool, error) {
-	if run.sigs[n][m.Signer] {
-		return true, nil
-	}
-	f := run.sets[n].fact
-	digest := cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e))
-	var sig []byte
-	if m.Signer == e.Self.Signer {
-		rec, ok, err := e.signed(cert.SignerSet, f.Key())
-		if err != nil || !ok {
-			return false, err
-		}
-		sig = rec.Sig[:]
-	} else {
-		if run.urls == nil {
-			relayers, err := e.Ten.Registry.Relayers(ctx)
-			if err != nil {
-				return false, fmt.Errorf("loops: %w", err)
-			}
-			run.urls = map[[32]byte]string{}
-			for _, r := range relayers {
-				run.urls[r.NodeWallet] = r.SignatureURL
-			}
-		}
-		if e.Peers == nil || run.urls[m.NodeWallet] == "" {
-			return false, nil
-		}
-		budget, cancel := context.WithTimeout(ctx, peerTimeout)
-		defer cancel()
-		file, err := e.Peers.Cert(budget, run.urls[m.NodeWallet], cert.SignerSet, f.Key())
-		if err != nil {
-			return false, ctx.Err()
-		}
-		if sig, err = hexutil.Decode(file.Signature); err != nil {
-			return false, nil
-		}
-	}
-	if len(sig) != 65 {
-		return false, nil
-	}
-	if a, err := eip712.Recover(digest, [65]byte(sig)); err != nil || a != m.Signer {
-		return false, nil
-	}
-	if run.sigs == nil {
-		run.sigs = map[uint64]map[common.Address]bool{}
-	}
-	if run.sigs[n] == nil {
-		run.sigs[n] = map[common.Address]bool{}
-	}
-	run.sigs[n][m.Signer] = true
-	return true, nil
-}
-
-// signSet signs set n for the copies behind it and records the signature for the vault. stop means the pipeline takes
-// no more.
-func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, signed bool) (stop bool, err error) {
+// signSet signs set n for the copies behind it and records the signature for the vault. The pipeline's queue bound
+// does not apply to signer sets.
+func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, signed bool) (err error) {
 	var targets []cert.Target
 	first := cert.Target(0)
 	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
@@ -588,16 +507,14 @@ func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, sig
 		switch {
 		case errors.Is(err, store.ErrConflict):
 			e.alarm(AlarmCertConflict, "set", n, "error", err)
-			return false, nil
-		case errors.Is(err, pipeline.ErrQueueFull):
-			return true, nil
+			return nil
 		case err != nil:
-			return false, fmt.Errorf("loops: set %d: %w", n, err)
+			return fmt.Errorf("loops: set %d: %w", n, err)
 		}
 	}
 	rec, ok, err := e.signed(cert.SignerSet, f.Key())
 	if err != nil || !ok {
-		return false, err // not ok: withheld by a fault
+		return err // not ok: withheld by a fault
 	}
 	// rec.Hash is hashStruct of the vault's message; the signature is over its digest in the vault's domain
 	err = e.Store.RecordVaultSig(vaultSignerSet, n, rec.Hash, rec.Sig)
@@ -605,9 +522,9 @@ func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, sig
 	case errors.Is(err, store.ErrConflict):
 		e.alarm(AlarmCertConflict, "vaultSet", n, "error", err)
 	case err != nil:
-		return false, fmt.Errorf("loops: set %d: %w", n, err)
+		return fmt.Errorf("loops: set %d: %w", n, err)
 	}
-	return false, nil
+	return nil
 }
 
 // BindRelayStep relays to Bonds each Bind Registry keeps whose key Bonds does not have (H1, N5), so that every member

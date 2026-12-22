@@ -288,3 +288,37 @@ needs by doubling), while other kinds queue behind whatever is pending.
 The ABI in `internal/evm/vaultabi/vault.json` is generated from `contracts/evm` with `make -C relayer abi` (forge and
 `jq`, with the libraries of [contracts/evm](../contracts/evm/README.md) installed); the CI job `vault-abi` regenerates
 it and fails on any difference.
+
+## End-to-end test tools
+
+For tests only; none of them is part of a relayer build.
+
+`e2e/harnessnode/server.py` is the part of a Credits node's API the relayer uses, over one contract executor:
+
+    python3 e2e/harnessnode/server.py --port 9090 --jar community=contract-executor.jar --jdk JDK_DIR \
+        --fund WALLET_B58=1000000 [--block-ms 1260] [--history 200] [--host 127.0.0.1]
+
+It needs a CreditsCommunity/node checkout (`$CREDITS_NODE`, or `node/` at the repository root), `thriftpy2`, `pynacl`
+and `base58`. It checks signatures and inner ids, charges fees, keeps hash-chained blocks and answers as the node does.
+Two answers to remember: a signed call that throws is status 1 `call to contract failed`, without the exception text;
+a getter (`forgetNewState`) that throws is status 0 with the exception's message as its value, and reading the block
+time throws in a getter (`Credits Node error: Failure: `). Why a call failed is in the node's log. Every wallet with at least 500,000 CS of incoming
+delegations is real trusted in every block. It is one producer without forks, with a constant execution fee, and it
+records the state of a call of block N in block N+1.
+
+`e2e/rpcproxy` is an `http.Handler` in front of Anvil: `New(upstream, finalityLag)` answers the tag `finalized` as
+`latest - finalityLag`; `SetFault(DropDepositLog{ID} | AlterDepositLog{ID} | AlterBlockHash{N})` makes this source
+lie (the altered block is consistent in itself), `ClearFaults()` ends it.
+**Run Anvil with `--hardfork cancun`**, as Polygon: the relayer's go-ethereum does not hash the `requestsHash` of a
+Prague header and refuses every such block.
+
+`e2e/deploy10.py wave1|wave2 --api HOST:PORT --deployer-key FILE --consts USDC_TOKEN=0x... [K=V ...]` deploys the ten
+contracts (wave 2 also needs `REGISTRY_KEY`), verifies each with `verify_deploy.py` and prints the addresses as JSON.
+It refuses chain id 137 and a public API address. **A mainnet node on a private address passes these checks: never
+point it at one.** The key file has the format of the node's `NodePrivate.txt` and mode 0600.
+
+Tests (CI job `harness-node`; the executor ones are not run on a shared machine):
+
+    python3 -m pytest e2e/harnessnode                                   # HARNESS_JAR, HARNESS_JDK for the contracts
+    go test ./e2e/rpcproxy                                              # anvil on PATH for TestProxyOnAnvil
+    HARNESS_JAR=... HARNESS_JDK=... go test -tags e2enode ./e2e/harnessnode

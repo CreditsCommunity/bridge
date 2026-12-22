@@ -323,6 +323,16 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
     set: due at once.
   - Mint's history is scanned once to its start and then only what is new, at most 20 pages a cycle; until done, or
     while it fails, the reports go on and the alarm `mint-history-incomplete` stands.
+
+### Reading a contract's history (`credits.Scanner`)
+
+One reader for every place that keeps a position in a history (`PostScan`, Token's `PauseWatch`, the resolved mint
+conflicts). It walks from the newest row down to a stored `Position` (a transaction id, never an offset), joins each
+call with its state row across pages, and hands over, oldest first, the successful calls whose call and state blocks
+are both deep; a wanted call without a state row holds the position for 1,000 blocks, then is handed over as unknown.
+Rows the caller did not ask for never hold it. A page that does not show the last row read (shrunk or replaced
+history, a short or empty page) restarts the pass with the position unmoved. `Pending` and `Early` are hints for a
+caller that must act at once. Store the position together with what was made of the calls.
   - So while the other relayers do not report, the entry stays with its alarm, at no fee. At most 256 entries (the
     records Mint keeps); a full list (`mint-list-full`) takes no more, drops nothing and holds the cursor on the id.
 - Once Mint has evicted a record (256 mints) its hash is gone: what was minted is then in the successful `mint` call

@@ -355,7 +355,7 @@ which fills `Env.Records`.
 - **Debits.** One range at a time, from Token's next debit id. It closes at 64 debits, at 4,096 bytes of payload, or at
   the last debit made within 30 s of its first one, once that time is deep. The 30 s are a constant that every relayer
   must share: it makes the range the same for all, whenever they look. After `limit: shortfall` the pipeline sends the
-  range again only when a `voidShortfall` applied; the alarm `shortfalls` stands meanwhile.
+  range again when a `voidShortfall` applied, and otherwise once a day; the alarm `shortfalls` stands meanwhile.
 - **Band.** Once a UTC day, for yesterday, after today's start is deep: `getMarket` and `getBandDay` are read once and
   kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
@@ -951,15 +951,27 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   `genesis`) is judged at once.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
-  days, no failure. Token applies a `voidShortfall` only while it is not paused: the relayers must lift the pause by
-  hand for it, although `MayUnpauseToken` still says `shortfalls`. After a bug is repaired without a `voidShortfall`,
-  the relayers' pipeline does not send the refused range again: anyone can relay it.
+  days, no failure.
+- The way out (spec 3.3 item 28): Token applies `voidShortfall` only while it is not paused. Once one for the open
+  range is held by Token with its 7 days passed, or has applied and the range has not, `shortfalls` and `i23` only
+  alarm (`shortfall-void`, critical) and `MayUnpauseToken` is true. This lasts at most 6 h per decision, counted by
+  each relayer from its first run that sees Token unpaused (kept over a restart), and ends at once if the gap between
+  the residuals and `EXCHANGE` grows. Then it pauses again. Without any `voidShortfall` the relayers' pipeline sends
+  the refused range again once a day, in case the bug was repaired.
 - Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
 - A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
   pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
-- Records left unrelayed pause after 24 h for burns, credits, debits, mint orders, false claims, slashes, statuses,
-  vote outcomes and payouts; mints and conditions days only alarm. Time during which the relayers were not signing, or
-  Token was paused, is not counted against a record made in it (burns excepted).
+- A source record not relayed only alarms (`relay-lag` with channel, key and age): plain after 1 h, critical after
+  24 h. It never pauses and never stops signing: lateness loses no money (I1, `i23` and the mint, order, claim and
+  slash checks see money), a pause does not cure it, and outsiders can cause it.
+- `channels`, `flags`, `decisions`, `applications`, `bonds-wallets`, `budgets` and `records` only alarm: when one
+  cannot be read it raises `watchdog-unreadable` (and `watchdog-blind` after an hour) but leaves `WatchdogOK` alone.
+  All the other checks stop signing when they cannot complete.
+- A comparison of Credits with Polygon (`i1`, `unknown-claim`, `queue`, `mint-beyond-deposits`, `mint-hash`, the
+  vault's copy of the signer set) counts only at a finalized block newer than the node time at which it was first
+  seen: a source that lags shows the vault's past. One that stays behind ends in `watchdog-blind`, never in a pause.
+- A bad burn record, a claim that does not match and a bad slash are read again, and cleared only by a record that
+  matches. A pause of its own that Token and the history no longer show (its block was replaced) is sent again.
 - Nothing that cannot be read holds a pause back: without the node's head time only the checks of one contract's state
   run, and a pause is still sent. Token's pause keeps two dates, the last attempt (sent again after 10 minutes, by the
   process clock if the node's time is not known) and the last pause known to have succeeded (the 7 days); a history
@@ -971,9 +983,12 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - A walk keeps what it has read when a later read or the check's budget fails. For what was signed, a run is complete
   once the newest are compared: the older ones go on in the next runs, and one that cannot be read is kept to be read
   again (at most 100): unread for 10 minutes, or with the list full, the check is incomplete.
-- "Could not read" is no answer: it clears no suspicion that waits for depth, and a record is in a pausing failure only
-  when its target answered `none` in that run (otherwise it keeps its first time, alarms, and the check is incomplete).
-- `mint-unverified`: an evicted mint record with no archived copy cannot be compared.
+- A `VoteOutcome` whose relayer id Registry, read with success and at depth, no longer holds as Applied with that
+  vote start is settled as `superseded`: no more paid calls, and it is no longer a missing record.
+- "Could not read" is no answer: it clears no suspicion that waits for depth, and a record that was missing and is
+  not answered in this run keeps its first time and alarms.
+- `mint-unverified`: an evicted mint record that the archive, complete up to its id, does not hold cannot be
+  compared. While the archive is behind, or its copy is not final, the check is incomplete.
 ## Rewards
 
 `loops.ParticipationStep`, `PayeesStep`, `CloseStep`, `PayoutStep` and `SliceStep` (spec 5.9.4). All need the genesis time (`CycleView.Genesis`).

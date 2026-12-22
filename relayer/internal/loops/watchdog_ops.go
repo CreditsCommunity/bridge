@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	checkRecordsName = "records"
 	// flagOffAge is how old an off flag not relayed may be before its entry is near eviction at 30 days (Decision 15).
 	flagOffAge = 25 * 24 * 3_600_000
 	// appliedSlots are Registry's applications at once, and appliedFullAfter how long they are all taken before the
@@ -104,7 +103,9 @@ func (r *wdRun) checkCopies(ctx context.Context) ([]Failure, error) {
 		if lag >= alarm {
 			e.alarm(AlarmCopyLag, "target", name, "nonce", nonces[name], "newest", newest, "sinceMs", since)
 		}
-		if lag >= pause {
+		if lag >= pause && name == "vault" && !r.finalAfter(since) {
+			errs = append(errs, fmt.Errorf("%w: the vault's copy waits for a newer finalized block", errNotYet))
+		} else if lag >= pause {
 			details[name] = dec(nonces[name]) + " of " + dec(newest)
 		}
 	}
@@ -416,17 +417,16 @@ func (r *wdRun) checkChannels(ctx context.Context) ([]Failure, error) {
 	return nil, errors.Join(errs...)
 }
 
-// recordChannels are the channels of the records check; pauses says that one left unrelayed for the pause SLA is a
-// failure (spec 7.5: no source record kept beyond the relay SLA, false claims and mint orders included).
+// recordChannels are the channels of the records check (spec 7.5: a source record not relayed for the SLA is an
+// alarm, critical after a day; lateness loses no money, a pause does not cure it and outsiders can cause it).
 var recordChannels = []struct {
-	name   string
-	ty     cert.Type // of the channels not walked
-	pauses bool
+	name string
+	ty   cert.Type // of the channels not walked
 }{
-	{"burns", cert.Burn, true}, {"credits", cert.ExchangeCredit, true}, {"debits", cert.ExchangeDebits, true},
-	{"mintOrders", cert.MintOrder, true}, {"falseClaims", cert.FalseClaim, true}, {"slashes", cert.Slashed, true},
-	{"statuses", cert.RelayerStatus, true}, {"voteOutcomes", cert.VoteOutcome, true}, {"payouts", cert.Payout, true},
-	{"mints", cert.Mint, false}, {"conditionsDays", cert.ConditionsDay, false},
+	{"burns", cert.Burn}, {"credits", cert.ExchangeCredit}, {"debits", cert.ExchangeDebits},
+	{"mintOrders", cert.MintOrder}, {"falseClaims", cert.FalseClaim}, {"slashes", cert.Slashed},
+	{"statuses", cert.RelayerStatus}, {"voteOutcomes", cert.VoteOutcome}, {"payouts", cert.Payout},
+	{"mints", cert.Mint}, {"conditionsDays", cert.ConditionsDay},
 }
 
 // takeCerts puts the certificates recorded since the last run, of the channels not walked, under watch. behind says
@@ -528,29 +528,23 @@ func (r *wdRun) signedMissing(ctx context.Context, channel string, ty cert.Type)
 	return out, errors.Join(errs...)
 }
 
-// checkRecords is the relay SLA of the source records.
+// checkRecords is the relay SLA of the source records. It only alarms.
 func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 	e := r.e
-	_, _, alarm, pause, _, _ := lagSettings(e)
+	_, _, alarm, critical, _, _ := lagSettings(e)
 	now := r.h.HeadTimeMs
-	// Token's pause is read here: Refresh may not have. Unknown, the channels it stops are not judged.
-	var pauseErr error
-	if e.Ten.Token != nil {
-		var p contracts.PauseState
-		if p, pauseErr = e.Ten.Token.Pause(ctx); pauseErr == nil {
-			if p.Kind != 0 {
-				r.s.Paused.extend(now, r.s.PausedOn)
-			}
-			r.s.PausedOn = p.Kind != 0
+	lag := func(channel, key string, at int64, args ...any) bool {
+		age := time.Duration(now-at) * time.Millisecond
+		if age <= alarm {
+			return false
 		}
+		e.alarm(AlarmRelayLag, append([]any{"critical", age >= critical, "channel", channel, "key", key, "age", age,
+			"sinceMs", at}, args...)...)
+		return true
 	}
 	seen := map[string]bool{}
 	complete := map[string]bool{}
-	details := map[string]string{}
 	var errs []error
-	if pauseErr != nil {
-		errs = append(errs, pauseErr)
-	}
 	behind, err := r.takeCerts()
 	if err != nil {
 		errs = append(errs, err)
@@ -559,9 +553,6 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 		errs = append(errs, fmt.Errorf("%w: certificates at %d", errNotYet, r.s.CertSeq))
 	}
 	for _, c := range recordChannels {
-		if pauseErr != nil && (c.name == "mintOrders" || c.name == "debits") {
-			continue
-		}
 		var list []gapRec
 		partial := false // some could not be read: what is not listed is not known to be delivered
 		if _, listed := walked[c.name]; listed {
@@ -596,24 +587,8 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 				at = m.atMs
 			}
 			r.s.Missing[id] = at
-			// a record the relayers could not deliver counts from when they could again
-			start := at
-			if c.name != "burns" {
-				start = r.s.Held.start(start)
-			}
-			if c.name == "mintOrders" || c.name == "debits" {
-				start = r.s.Paused.start(start)
-			}
-			age := time.Duration(now-start) * time.Millisecond
-			if age <= alarm {
-				continue
-			}
-			e.alarm(AlarmRelayLag, "channel", c.name, "key", m.key, "sinceMs", at)
-			if c.name == "falseClaims" {
+			if lag(c.name, m.key, at) && c.name == "falseClaims" {
 				e.alarm(AlarmSlashWithheld, r.falseRecord(ctx, m.key)...)
-			}
-			if c.pauses && age >= pause && len(details) < wdBad {
-				details[id] = strconv.FormatInt(at, 10)
 			}
 		}
 	}
@@ -623,17 +598,11 @@ func (r *wdRun) checkRecords(ctx context.Context) ([]Failure, error) {
 		case seen[id]:
 		case complete[channel]:
 			delete(r.s.Missing, id)
-		default: // not answered in this run: it keeps its first time and alarms, and is in no failure
-			if at := r.s.Missing[id]; time.Duration(now-at)*time.Millisecond > alarm {
-				e.alarm(AlarmRelayLag, "channel", channel, "key", key, "sinceMs", at, "unanswered", true)
-			}
+		default: // not answered in this run: it keeps its first time and alarms
+			lag(channel, key, r.s.Missing[id], "unanswered", true)
 		}
 	}
-	var out []Failure
-	if len(details) > 0 {
-		out = []Failure{{Check: checkRecordsName, Details: details}}
-	}
-	return out, errors.Join(errs...)
+	return nil, errors.Join(errs...)
 }
 
 // falseRecord is the false claim of a withheld slash, for the alarm.

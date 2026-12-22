@@ -93,6 +93,7 @@ type openRec struct {
 type claimBad struct {
 	Hash   [32]byte `json:"hash"` // zero when the claim could not be read
 	Amount string   `json:"amount"`
+	Queued bool     `json:"queued,omitempty"` // queued and not paid: its record stays in I1
 }
 
 type badMint struct {
@@ -198,6 +199,7 @@ func (r *wdRun) checkCustody(ctx context.Context) ([]Failure, error) {
 	}
 	err := r.ingest(ctx)
 	r.custody = err == nil
+	err = errors.Join(err, r.rereadBurns(ctx))
 	var details map[string]string
 	if len(r.l.BadBurns) > 0 {
 		details = map[string]string{"ids": idList(r.l.BadBurns)}
@@ -256,15 +258,83 @@ func (r *wdRun) ingest(ctx context.Context) error {
 					return fmt.Errorf("loops: watchdog: burn %d: not a claim", id)
 				}
 			}
-			h, ok := claimHash(w.Claim())
-			same := ok && h == w.Hash && w.Kind == b.Kind && w.From == b.From && w.To == b.To &&
-				w.Amount == b.Amount && w.CreditsTo == b.CreditsTo && w.Fallback == b.Fallback
-			if !same {
+			if !asRequested(w, b) {
 				r.bad(id, "differs from the burn request", w)
 			} else {
 				r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
 			}
 			r.l.NextRecord = id + 1
+		}
+	}
+	return nil
+}
+
+// asRequested says whether Custody's record is Token's burn request.
+func asRequested(w contracts.Withdrawal, b contracts.BurnRecord) bool {
+	h, ok := claimHash(w.Claim())
+	return ok && h == w.Hash && w.Kind == b.Kind && w.From == b.From && w.To == b.To && w.Amount == b.Amount &&
+		w.CreditsTo == b.CreditsTo && w.Fallback == b.Fallback
+}
+
+// rereadBurns reads the bad records again: one whose block was replaced is bad no more. One that cannot be read, or
+// is not shown, stays.
+func (r *wdRun) rereadBurns(ctx context.Context) error {
+	e := r.e
+	if len(r.l.BadBurns) == 0 {
+		return nil
+	}
+	next, err := e.Ten.Custody.NextWithdrawalID(ctx)
+	if err != nil {
+		return err
+	}
+	for i, id := range sortedKeys(r.l.BadBurns) {
+		if i == wdPerRun {
+			break
+		}
+		if id >= next { // the record's block was replaced: it is taken up again if it comes back
+			delete(r.l.BadBurns, id)
+			delete(r.l.Open, id)
+			r.l.NextRecord = min(r.l.NextRecord, next)
+			continue
+		}
+		w, ok, err := e.Ten.Custody.Withdrawal(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		b, err := r.burnOf(ctx, id)
+		if err != nil {
+			return err
+		}
+		if asRequested(w, b) {
+			delete(r.l.BadBurns, id)
+			if _, open := r.l.Open[id]; open {
+				r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
+			}
+		}
+	}
+	return nil
+}
+
+// rereadClaims matches the claims that did not match against the records as they are now.
+func (r *wdRun) rereadClaims(ctx context.Context) error {
+	for i, id := range sortedKeys(r.l.BadClaims) {
+		if i == wdPerRun {
+			break
+		}
+		c := r.l.BadClaims[id]
+		w, ok, err := r.e.Ten.Custody.Withdrawal(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !ok || c.Hash != w.Hash && (c.Hash != ([32]byte{}) || c.Amount != strconv.FormatInt(int64(w.Amount), 10)) {
+			continue
+		}
+		delete(r.l.BadClaims, id)
+		if !c.Queued {
+			delete(r.l.Open, id)
 		}
 	}
 	return nil
@@ -316,7 +386,7 @@ func (r *wdRun) claim(ev evm.ClaimEvent) {
 	match := known && (ok && h == rec.Hash || ev.Claim == nil && amount == strconv.FormatInt(rec.Amount, 10))
 	switch {
 	case !match:
-		r.badClaim(ev.ID, claimBad{h, amount})
+		r.badClaim(ev.ID, claimBad{h, amount, ev.Queued})
 	case !ev.Queued:
 		delete(r.l.Open, ev.ID)
 	}
@@ -408,6 +478,9 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 	if err := r.claims(ctx, final); err != nil {
 		return nil, err
 	}
+	if err := r.rereadClaims(ctx); err != nil {
+		return nil, err
+	}
 
 	lhs := int64(supply)
 	for id, rec := range r.l.Open {
@@ -421,7 +494,7 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 	var out []Failure
 	var errs []error
 	add := func(name string, details map[string]string) {
-		f, err := r.verdictAt(name, true, details)
+		f, err := r.verdictPolygon(name, true, details)
 		out, errs = append(out, f...), append(errs, err)
 	}
 	var i1 map[string]string
@@ -671,15 +744,25 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 			hash[dec(id)] = hexHash(m.Minted) + " own " + hexHash(m.Own)
 		}
 	}
-	a, err1 := r.verdictAt("mint-beyond-deposits", true, more)
-	b, err2 := r.verdictAt("mint-hash", true, hash)
+	a, err1 := r.verdictPolygon("mint-beyond-deposits", true, more)
+	b, err2 := r.verdictPolygon("mint-hash", true, hash)
 	return append(a, b...), errors.Join(append(errs, err1, err2)...)
 }
 
 // archivedMint is the hash of the archived record of a mint.
 func (r *wdRun) archivedMint(id uint64) (h [32]byte, ok bool, err error) {
 	raw, _, final, ok, err := r.e.Store.Record("mints", id)
-	if err != nil || !ok || !final {
+	switch {
+	case err != nil:
+		return h, false, err
+	case ok && !final:
+		return h, false, errors.New("loops: watchdog: the archived record is not final")
+	case !ok:
+		// missing only from an archive that is complete up to it
+		next, err := r.e.Store.Cursor(curNextMintToReport)
+		if err == nil && next <= id {
+			err = fmt.Errorf("loops: watchdog: the mints are archived up to %d", next)
+		}
 		return h, false, err
 	}
 	var rec contracts.MintRecord
@@ -809,7 +892,7 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 			r.l.SlashFrom, errs = id, append(errs, ctx.Err())
 			break
 		}
-		why, err := r.matchSlash(ctx, id, recorded)
+		why, matched, err := r.matchSlash(ctx, id, recorded)
 		switch {
 		case err != nil:
 			errs = append(errs, err)
@@ -818,10 +901,10 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 			if len(r.l.BadSlash) < wdBad {
 				r.l.BadSlash[id] = why
 			}
-		default:
+		case matched: // only a record read that matches clears it: one not shown stays bad
 			delete(r.l.BadSlash, id)
 		}
-		if why == "" {
+		if _, bad := r.l.BadSlash[id]; !bad {
 			delete(r.l.Slashes, id)
 		}
 	}
@@ -836,43 +919,44 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 	return out, errors.Join(append(errs, verr)...)
 }
 
-// matchSlash is why slash id has no record, "" when it has one or needs none. getSlash shows the signer, the prover
+// matchSlash is why slash id has no record, "" when it has one or needs none; matched when a record was read and is
+// the slash's. getSlash shows the signer, the prover
 // and the time of the slash: the record's withdrawal id and claim hash are nowhere in Bonds.
-func (r *wdRun) matchSlash(ctx context.Context, id, recorded uint64) (string, error) {
+func (r *wdRun) matchSlash(ctx context.Context, id, recorded uint64) (why string, matched bool, err error) {
 	e := r.e
 	s, ok, err := e.Ten.Bonds.Slash(ctx, id)
 	if err != nil || !ok || s.FalseID < 0 {
-		return "", err // gone, or made without a FalseClaim
+		return "", false, err // gone, or made without a FalseClaim
 	}
 	falseID := uint64(s.FalseID)
 	about := func(what string) string {
 		return "falseId " + dec(falseID) + ", signer " + s.Signer.Hex() + ": " + what
 	}
 	if falseID >= recorded {
-		return about("Custody never recorded it"), nil
+		return about("Custody never recorded it"), false, nil
 	}
 	rec, ok, err := e.Ten.Custody.FalseClaim(ctx, falseID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !ok {
 		a, err := r.sourceRecord(ctx, archive.FalseClaims, falseID)
 		if errors.Is(err, archive.ErrReplaying) || errors.Is(err, archive.ErrUnverified) ||
 			errors.Is(err, archive.ErrNotFinal) {
-			return "", fmt.Errorf("%w: %w", errNotYet, err)
+			return "", false, fmt.Errorf("%w: %w", errNotYet, err)
 		}
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if a.FalseClaim == nil {
-			return "", fmt.Errorf("loops: watchdog: false claim %d: empty archive record", falseID)
+			return "", false, fmt.Errorf("loops: watchdog: false claim %d: empty archive record", falseID)
 		}
 		rec = *a.FalseClaim
 	}
 	if rec.Signer != s.Signer || rec.Prover != s.Prover || rec.ProvedAt > s.SlashedAt {
-		return about("another record: signer " + rec.Signer.Hex()), nil
+		return about("another record: signer " + rec.Signer.Hex()), false, nil
 	}
-	return "", nil
+	return "", true, nil
 }
 
 // signedItem is a burn certificate or a claim this relayer signed.

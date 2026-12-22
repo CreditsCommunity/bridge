@@ -110,6 +110,49 @@ func TestOutcomeOfACancelledApplicationIsSuperseded(t *testing.T) {
 	}
 }
 
+type activeRelayers struct{ contracts.Registry }
+
+func (r activeRelayers) Relayers(ctx context.Context) ([]contracts.Relayer, error) {
+	list, err := r.Registry.Relayers(ctx)
+	out := slices.Clone(list)
+	for i := range out {
+		if out[i].Status == contracts.RelayerApplied {
+			out[i].Status = contracts.RelayerActive
+		}
+	}
+	return out, err
+}
+
+// The outcome of an application that Registry holds as something else than Applied is superseded too.
+func TestOutcomeOfAnApplicationNoLongerAppliedIsSuperseded(t *testing.T) {
+	t.Parallel()
+	c, id := applicant(t)
+	for _, e := range c.Envs {
+		c.wireAll(e)
+	}
+	c.jump(t, 8*24*time.Hour)
+	f := c.voteYes(t, id)
+	for _, e := range c.Envs {
+		e.Ten.Registry = activeRelayers{e.Ten.Registry}
+	}
+	c.atDepth(t, c.Envs, loops.AdmissionStep)
+	if _, ok := c.Envs[0].signedKey(t, cert.VoteOutcome, f.Key()); !ok {
+		t.Fatal("not signed")
+	}
+	for range 4 {
+		c.jump(t, time.Hour)
+		for _, e := range c.Envs {
+			e.refresh(t)
+		}
+		c.pipe(t)
+	}
+	rec, _, err := c.Envs[0].Store.RelayState(cert.VoteOutcome, f.Key(), cert.TargetRegistry)
+	must(t, err)
+	if rec.State != store.RelayFinal || rec.Answer != "superseded" || len(c.W.Relays(cert.VoteOutcome)) != 0 {
+		t.Fatalf("%+v %d", rec, len(c.W.Relays(cert.VoteOutcome)))
+	}
+}
+
 // I-1: after an outage of every relayer longer than the pause SLA, what waited is signed.
 func TestOutageOfAllRelayersEnds(t *testing.T) {
 	t.Parallel()
@@ -236,6 +279,32 @@ func TestRealLossPausesOnceTheSourceCatchesUp(t *testing.T) {
 	}
 }
 
+// The vault's lag of copies is judged only at a finalized block newer than the node time it was first seen.
+func TestLaggingPolygonSourceVaultCopyDoesNotPause(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	e := c.Envs[0]
+	stuck := c.lag(t, e)
+	set := c.W.SignerSetFact(1, []int{0, 1, 2}, false)
+	signed := c.W.Sign(set, 0, 1, 2)
+	for _, target := range cert.Targets(set) { // every copy but the vault's
+		if _, err := c.W.Ten(0).Target(target).Relay(ctx, signed); err != nil {
+			t.Fatalf("%s: %v (%s)", target, err, c.W.LastRefusal())
+		}
+	}
+	c.judged(t, e)
+	c.jump(t, 25*time.Hour)
+	watch(t, e)
+	if c.pauseKind() != 0 || e.L.WatchdogOK || !e.alarm(loops.AlarmCopyLag) {
+		t.Fatalf("%d %v", c.pauseKind(), e.L.Alarms)
+	}
+	*stuck = false
+	c.judged(t, e)
+	if !slices.Contains(checksOf(t, e), "copies") || c.pauseKind() == 0 {
+		t.Fatalf("%v", e.L.Alarms)
+	}
+}
+
 type unreadableWallets struct{ contracts.Bonds }
 
 func (unreadableWallets) WalletRows(context.Context) (uint64, uint64, error) {
@@ -337,6 +406,7 @@ func TestShortfallWayOutByVoidShortfall(t *testing.T) {
 	c := due(t)
 	e := c.Envs[0]
 	c.unpause(t)
+	c.jump(t, 20*time.Second)
 	watch(t, e) // unpaused: the 6 hours start
 	mayUnpause(t, e, true)
 	if c.pauseKind() != 0 || !e.L.WatchdogOK {
@@ -363,8 +433,9 @@ func TestShortfallWayOutEndsAfterSixHours(t *testing.T) {
 	t.Parallel()
 	c := due(t)
 	c.unpause(t)
-	watch(t, c.Envs[0])
-	other := c.Envs[1]
+	c.jump(t, 20*time.Second)
+	other := c.Envs[1] // relayer 0 has paused, and may not again for seven days
+	watch(t, other)    // each counts from its own first sight
 	c.jump(t, 5*time.Hour)
 	watch(t, other)
 	if c.pauseKind() != 0 || openFailure(t, other) {
@@ -382,9 +453,11 @@ func TestShortfallGapThatGrowsPausesInTheWayOut(t *testing.T) {
 	t.Parallel()
 	c := due(t)
 	c.unpause(t)
-	watch(t, c.Envs[0])
-	c.W.ForceShortfall()
+	c.jump(t, 20*time.Second)
 	other := c.Envs[1]
+	watch(t, other)
+	mayUnpause(t, other, true)
+	c.W.ForceShortfall()
 	watch(t, other)
 	if c.pauseKind() == 0 || !slices.Contains(checksOf(t, other), "i23") {
 		t.Fatalf("%d %v", c.pauseKind(), checksOf(t, other))

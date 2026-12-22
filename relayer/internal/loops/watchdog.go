@@ -20,6 +20,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
@@ -53,6 +54,8 @@ const (
 	AlarmBondsWallets = "bonds-wallets"
 	// AlarmMintUnverified is an evicted mint record that no archived record shows: it cannot be compared.
 	AlarmMintUnverified = "mint-unverified"
+	// AlarmShortfallVoid is critical: a shortfall is open and only alarms, for a voidShortfall to apply.
+	AlarmShortfallVoid = "shortfall-void"
 	// AlarmShortfallPast is a shortfall of Token whose range has applied since.
 	AlarmShortfallPast = "shortfall-past"
 )
@@ -62,6 +65,10 @@ const (
 	checkBudget        = 10 * time.Second
 	watchdogBlindAfter = time.Hour
 	shortfallPastFor   = 7 * 24 * time.Hour
+	// wayOutFor is how long a shortfall only alarms once Token is unpaused under one voidShortfall.
+	wayOutFor = 6 * time.Hour
+	// kindVoidShortfall is Gov's kind of that decision.
+	kindVoidShortfall = 13
 	// polygonAhead is how far a finalized Polygon block may be newer than the node's last block for the two to be
 	// compared: a node further behind would not yet show what the vault already paid.
 	polygonAhead   = 10 * time.Second
@@ -83,21 +90,18 @@ type wdState struct {
 	// Suspects is, by check, the head at which an unconfirmed failure was first seen.
 	Suspects map[string]int64 `json:"suspects,omitempty"`
 	// Blind is, by check, since when it has not completed (node time).
-	Blind     map[string]int64 `json:"blind,omitempty"`
-	Evidenced map[string]bool  `json:"evidenced,omitempty"`
-	// HeldMs is when signing was last held, by a failure; PausedMs when Token was last seen paused: a record's relay
-	// SLA counts from no earlier where the relayers could not have delivered it.
-	Held   span `json:"held"`
-	Paused span `json:"paused"`
-	// PausedOn says Token was paused at the last run.
-	PausedOn bool `json:"pausedOn,omitempty"`
-
-	CopyLag map[string]int64  `json:"copyLag,omitempty"` // by target, since when behind
-	Missing map[string]int64  `json:"missing,omitempty"` // by channel/key, first seen missing
-	Low     map[string]uint64 `json:"low,omitempty"`     // by channel, the lowest id not yet received
-	FullMs  int64             `json:"fullMs,omitempty"`  // since when every Applied slot is taken
-	CertSeq uint64            `json:"certSeq,omitempty"` // the certificates taken up
-	Tracked map[string]bool   `json:"tracked,omitempty"` // by channel/key, those not yet seen delivered
+	Blind map[string]int64 `json:"blind,omitempty"`
+	// SuspectMs is, by check, the node's time when the failure of Suspects was first seen.
+	SuspectMs map[string]int64 `json:"suspectMs,omitempty"`
+	// WayOut is, by proposal, the voidShortfall decisions under which a shortfall only alarms.
+	WayOut    map[uint64]wayOut `json:"wayOut,omitempty"`
+	Evidenced map[string]bool   `json:"evidenced,omitempty"`
+	CopyLag   map[string]int64  `json:"copyLag,omitempty"` // by target, since when behind
+	Missing   map[string]int64  `json:"missing,omitempty"` // by channel/key, first seen missing
+	Low       map[string]uint64 `json:"low,omitempty"`     // by channel, the lowest id not yet received
+	FullMs    int64             `json:"fullMs,omitempty"`  // since when every Applied slot is taken
+	CertSeq   uint64            `json:"certSeq,omitempty"` // the certificates taken up
+	Tracked   map[string]bool   `json:"tracked,omitempty"` // by channel/key, those not yet seen delivered
 	// PastCount and PastMs are the shortfalls seen resolved, and when.
 	PastCount int64           `json:"pastCount,omitempty"`
 	PastMs    int64           `json:"pastMs,omitempty"`
@@ -106,25 +110,11 @@ type wdState struct {
 	Gov       map[uint64]bool `json:"gov,omitempty"`     // decisions not yet applied everywhere
 }
 
-// span is a time during which records could not be delivered: one made inside it counts its SLA from its end.
-type span struct {
-	From int64 `json:"from,omitempty"`
-	To   int64 `json:"to,omitempty"`
-}
-
-func (s span) start(t int64) int64 {
-	if s.From != 0 && t >= s.From && t <= s.To {
-		return s.To
-	}
-	return t
-}
-
-// extend takes in that the hold is on now; on says it was on at the last run too.
-func (s *span) extend(now int64, on bool) {
-	if !on || s.From == 0 {
-		s.From = now
-	}
-	s.To = now
+// wayOut is one voidShortfall decision's time of grace: from the first run that saw Token unpaused (0: not yet), for
+// the gap between the residuals and EXCHANGE when it was first seen.
+type wayOut struct {
+	FromMs int64 `json:"fromMs,omitempty"`
+	Gap    int64 `json:"gap"`
 }
 
 // wdRun is one run.
@@ -144,6 +134,8 @@ type wdRun struct {
 
 type wdCheck struct {
 	name string
+	// alarmOnly is a check that never pauses: one that cannot be read does not stop signing.
+	alarmOnly bool
 	// atOnce is a check of one contract's state now: it needs no head time.
 	atOnce bool
 	run    func(context.Context) ([]Failure, error)
@@ -151,25 +143,25 @@ type wdCheck struct {
 
 func (r *wdRun) checks() []wdCheck {
 	return []wdCheck{
-		{"mint-mismatch", true, r.checkMismatch},
-		{"ledger", true, r.checkAccounts},
-		{"custody", false, r.checkCustody},
-		{"i1", false, r.checkI1},
-		{"mints", false, r.checkMints},
-		{"orders", false, r.checkOrders},
-		{"genesis", true, r.checkGenesis},
-		{"bonds", true, r.checkBondsHealth},
-		{"fabricated-slash", false, r.checkSlashes},
-		{"signed-burn-removed", false, r.checkSigned},
-		{"copies", false, r.checkCopies},
-		{"records", false, r.checkRecords},
-		{"channels", false, r.checkChannels},
-		{"flags", false, r.checkFlags},
-		{"decisions", false, r.checkDecisions},
-		{"applications", false, r.checkApplications},
-		{"bonds-wallets", false, r.checkBondsWallets},
-		{"budgets", false, r.checkBudgets},
-		{"spurious", true, r.checkSpurious},
+		{name: "mint-mismatch", atOnce: true, run: r.checkMismatch},
+		{name: "ledger", atOnce: true, run: r.checkAccounts},
+		{name: "custody", run: r.checkCustody},
+		{name: "i1", run: r.checkI1},
+		{name: "mints", run: r.checkMints},
+		{name: "orders", run: r.checkOrders},
+		{name: "genesis", atOnce: true, run: r.checkGenesis},
+		{name: "bonds", atOnce: true, run: r.checkBondsHealth},
+		{name: "fabricated-slash", run: r.checkSlashes},
+		{name: "signed-burn-removed", run: r.checkSigned},
+		{name: "copies", run: r.checkCopies},
+		{name: "records", alarmOnly: true, run: r.checkRecords},
+		{name: "channels", alarmOnly: true, run: r.checkChannels},
+		{name: "flags", alarmOnly: true, run: r.checkFlags},
+		{name: "decisions", alarmOnly: true, run: r.checkDecisions},
+		{name: "applications", alarmOnly: true, run: r.checkApplications},
+		{name: "bonds-wallets", alarmOnly: true, run: r.checkBondsWallets},
+		{name: "budgets", alarmOnly: true, run: r.checkBudgets},
+		{name: "spurious", atOnce: true, run: r.checkSpurious},
 	}
 }
 
@@ -205,6 +197,12 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 	if r.s.Suspects == nil {
 		r.s.Suspects = map[string]int64{}
 	}
+	if r.s.SuspectMs == nil {
+		r.s.SuspectMs = map[string]int64{}
+	}
+	if r.s.WayOut == nil {
+		r.s.WayOut = map[uint64]wayOut{}
+	}
 	if r.s.Blind == nil {
 		r.s.Blind = map[string]int64{}
 	}
@@ -238,7 +236,9 @@ func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Fa
 		case err == nil:
 			delete(r.s.Blind, c.name)
 		default:
-			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
+			if !c.alarmOnly {
+				errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
+			}
 			since, ok := r.s.Blind[c.name]
 			if !ok || since == 0 {
 				since = now
@@ -287,11 +287,12 @@ func (r *wdRun) save() error {
 func (r *wdRun) confirmed(name string, bad bool) bool {
 	if !bad {
 		delete(r.s.Suspects, name)
+		delete(r.s.SuspectMs, name)
 		return false
 	}
 	first, ok := r.s.Suspects[name]
 	if !ok || first <= r.h.LastUncertain || first > r.h.Head {
-		r.s.Suspects[name] = r.h.Head
+		r.s.Suspects[name], r.s.SuspectMs[name] = r.h.Head, r.h.HeadTimeMs
 		return false
 	}
 	return r.h.Head-first >= r.e.Cfg.Credits.Confirmations
@@ -307,6 +308,20 @@ func (r *wdRun) verdictAt(name string, critical bool, details map[string]string)
 	}
 	return []Failure{{Check: name, Critical: critical, Details: details}}, nil
 }
+
+// verdictPolygon is verdictAt for a comparison of Credits with Polygon: a source that lags shows what the vault had
+// before, so the suspicion counts only at a finalized block newer than the node's time when it was first seen. A source
+// that stays behind ends in watchdog-blind, never in a pause.
+func (r *wdRun) verdictPolygon(name string, critical bool, details map[string]string) ([]Failure, error) {
+	out, err := r.verdictAt(name, critical, details)
+	if len(out) > 0 && !r.finalAfter(r.s.SuspectMs[name]) {
+		return nil, fmt.Errorf("%w: %s waits for a newer finalized block", errNotYet, name)
+	}
+	return out, err
+}
+
+// finalAfter says whether the finalized block read in this check is newer than the node time ms.
+func (r *wdRun) finalAfter(ms int64) bool { return r.final != nil && int64(r.final.Time)*1000 > ms }
 
 // polygon reads the finalized block both sources agree on, after the Credits readings it is compared with, and
 // refuses one newer than the node's last block by more than polygonAhead.
@@ -344,10 +359,6 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		e.alarm(AlarmWatchdogUnreadable, "error", err)
 	}
 	var errs []error
-	wasFailing, err := e.Store.Flag(watchdogFlag)
-	if err != nil {
-		errs = append(errs, fmt.Errorf("loops: %w", err))
-	}
 	// one pause a cycle: again only when a later failure is critical and none before it was
 	paused, critical := false, false
 	found, incomplete := r.run(ctx, func(f []Failure) error {
@@ -364,9 +375,6 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	})
 	e.Invariant = r.invariant
 	failing := len(found) > 0
-	if failing && r.h.HeadTimeMs != 0 {
-		r.s.Held.extend(r.h.HeadTimeMs, wasFailing)
-	}
 	if incomplete == nil {
 		for check := range r.s.Evidenced {
 			if !slices.ContainsFunc(found, func(f Failure) bool { return f.Check == check }) {
@@ -514,19 +522,90 @@ func (r *wdRun) checkAccounts(ctx context.Context) ([]Failure, error) {
 		details["exchange"], details["residuals"] = a.Exchange.String(), a.Residuals.String()
 	}
 	open := refused || short
+	var relaxed bool
+	if refused && aerr == nil && a.Residuals >= a.Exchange {
+		var err error
+		relaxed, err = r.wayOut(ctx, sf, debits.Next, int64(a.Residuals-a.Exchange))
+		errs = append(errs, err)
+	}
 	complete := errors.Join(errs...) == nil
-	e.guard.shortfallRead, e.guard.shortfall = open || complete, open
+	e.guard.shortfallRead, e.guard.shortfall = open || complete, open && !relaxed
 	var out []Failure
-	if open {
+	if open && !relaxed {
 		out = append(out, Failure{Check: "shortfalls", Details: details})
 	}
-	if complete && !open && sf.Count > 0 {
-		r.past(sf.Count)
+	if complete && !open {
+		clear(r.s.WayOut)
+		if sf.Count > 0 {
+			r.past(sf.Count)
+		}
 	}
-	if aerr == nil && a.Exchange != a.Residuals {
+	if aerr == nil && a.Exchange != a.Residuals && !relaxed {
 		out = append(out, Failure{Check: "i23", Critical: true, Details: details})
 	}
 	return out, errors.Join(errs...)
+}
+
+// wayOut says whether a voidShortfall of the refused range lets the shortfall only alarm (spec 3.3 item 28): Token
+// applies it only unpaused, so the pause must be lifted while the shortfall is open. One that Token holds with its 7
+// days passed, or has applied while the range has not, counts: for wayOutFor from the first run that sees Token
+// unpaused, and while the gap does not grow.
+func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, next uint64, gap int64) (bool, error) {
+	e, now := r.e, r.h.HeadTimeMs
+	if e.Ten.Gov == nil || now == 0 {
+		return false, nil
+	}
+	raw, err := e.Ten.Gov.StateRaw(ctx)
+	if err != nil {
+		return false, err
+	}
+	state, err := contracts.ParseGovState(raw)
+	if err != nil {
+		return false, err
+	}
+	for n, id := 0, state.NextID; id > 0 && n < wdPerRun; n++ {
+		id--
+		d, ok, err := e.Ten.Gov.Decision(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		if !ok || d.Kind != kindVoidShortfall {
+			continue
+		}
+		ids := strings.Split(d.Value, ",")
+		if !slices.ContainsFunc(ids, func(s string) bool {
+			x, err := strconv.ParseUint(s, 10, 64)
+			return err == nil && x >= next && x-next < debitRange
+		}) {
+			continue
+		}
+		cd, err := e.Ten.Token.CertDone(ctx, cert.Decision, d.Fact().Key())
+		if err != nil {
+			return false, err
+		}
+		due := cd.State == "pending" && cd.UntilMs != 0 && cd.UntilMs <= now
+		if !due && (cd.State != "applied" || len(sf.Voided) == 0) {
+			continue
+		}
+		w, known := r.s.WayOut[id]
+		if !known {
+			w.Gap = gap
+		}
+		p, err := e.Ten.Token.Pause(ctx)
+		if err != nil {
+			return false, err
+		}
+		if p.Kind == 0 && w.FromMs == 0 {
+			w.FromMs = now
+		}
+		r.s.WayOut[id] = w
+		if gap > w.Gap || w.FromMs != 0 && now-w.FromMs >= wayOutFor.Milliseconds() {
+			continue
+		}
+		e.alarm(AlarmShortfallVoid, "critical", true, "proposalId", id, "count", sf.Count, "fromId", sf.FromID)
+		return true, nil
+	}
+	return false, nil
 }
 
 // past raises the alarm of shortfalls that are resolved, for 7 days from when they were first seen so.

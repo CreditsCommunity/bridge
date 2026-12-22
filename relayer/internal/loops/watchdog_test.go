@@ -452,8 +452,9 @@ func TestRecordsSLA(t *testing.T) {
 		t.Fatalf("%+v", report)
 	}
 	c.jump(t, 23*time.Hour)
+	log := e.logged()
 	watch(t, e)
-	if !slices.Contains(checksOf(t, e), "records") || c.pauseKind() == 0 {
+	if !criticalLag(log.String(), "burns") || len(failures(e)) != 0 || c.pauseKind() != 0 || !e.L.WatchdogOK {
 		t.Fatalf("%v", e.L.Alarms)
 	}
 }
@@ -1188,8 +1189,16 @@ func TestEvictedMintRecords(t *testing.T) {
 		e.L.Ten.Mint = evictedMint{e.L.Ten.Mint}
 		return c, e
 	}
+	t.Run("archive not complete", func(t *testing.T) {
+		_, e := fresh(t)
+		watch(t, e)
+		if e.alarm(loops.AlarmMintUnverified) || e.L.WatchdogOK || len(failures(e)) != 0 {
+			t.Fatalf("%v", e.L.Alarms)
+		}
+	})
 	t.Run("no archived record", func(t *testing.T) {
 		_, e := fresh(t)
+		must(t, e.Store.SetCursor("nextMintToReport", 1))
 		watch(t, e)
 		if !e.alarm(loops.AlarmMintUnverified) || !e.L.WatchdogOK {
 			t.Fatalf("%v", e.L.Alarms)
@@ -1231,8 +1240,9 @@ func TestSignedRecordNeverDeliveredLags(t *testing.T) {
 		t.Fatalf("%v", e.L.Alarms)
 	}
 	c.jump(t, 23*time.Hour)
+	log := e.logged()
 	watch(t, e)
-	if !slices.Contains(checksOf(t, e), "records") || c.pauseKind() == 0 {
+	if !criticalLag(log.String(), "slashes") || len(failures(e)) != 0 || c.pauseKind() != 0 || !e.L.WatchdogOK {
 		t.Fatalf("%v", e.L.Alarms)
 	}
 }

@@ -367,13 +367,22 @@ func TestDebitShortfallAnswerStopsChannel(t *testing.T) {
 	if sent == 0 || sent > 3 || x.tokenDebits(t).Next != 0 {
 		t.Fatal(sent, x.tokenDebits(t))
 	}
-	for range 4 {
-		x.jump(t, 25*time.Hour)
-		x.round(t)
-	}
+	x.jump(t, 23*time.Hour)
+	x.round(t)
 	if n := len(x.W.Relays(cert.ExchangeDebits)); n != sent {
-		t.Fatal("sent again without a change", n, sent)
+		t.Fatal("sent again within a day", n, sent)
 	}
+	// once a day it goes again: the bug may have been repaired
+	x.jump(t, 2*time.Hour)
+	x.round(t)
+	x.jump(t, 2*time.Minute)
+	x.round(t)
+	x.round(t)
+	n := len(x.W.Relays(cert.ExchangeDebits))
+	if n <= sent || n > sent+3 || x.tokenDebits(t).Next != 0 {
+		t.Fatal("not sent once again after a day", n, sent)
+	}
+	sent = n
 	x.Envs[0].refresh(t)
 	must(t, loops.DebitStep(ctx, x.Envs[0].L))
 	if !x.Envs[0].alarm("shortfalls") {

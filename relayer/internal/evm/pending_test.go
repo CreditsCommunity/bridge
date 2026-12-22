@@ -30,6 +30,7 @@ func newPendingEnv(t *testing.T) pendingEnv {
 	e := pendingEnv{submitEnv(t), new(time.Time)}
 	*e.now = time.Unix(t0, 0)
 	e.s.(*submitter).now = func() time.Time { return *e.now }
+	e.s.(*submitter).retryDelay = 0
 	return e
 }
 
@@ -81,13 +82,9 @@ func TestPauseHasItsOwnPriceCap(t *testing.T) {
 	e.price(new(big.Int).Add(maxPauseGasPrice, big.NewInt(1)))
 	_, err = e.s.Submit(ctx, pauseUpdate)
 	wantErr(t, err, ErrTooExpensive)
-	e = newPendingEnv(t)
-	e.a.gas, e.b.gas = maxPauseGas+1, maxPauseGas+1
-	_, err = e.s.Submit(ctx, pauseUpdate)
-	wantErr(t, err, ErrTooExpensive)
 	e.nothingSent(t)
 	e = newPendingEnv(t)
-	e.a.gas, e.a.price, e.b.gas, e.b.price = maxPauseGas, maxPauseGasPrice, maxPauseGas, maxPauseGasPrice
+	e.price(maxPauseGasPrice)
 	if tx := e.submit(t, pauseUpdate); tx.Gas() != maxPauseGas || tx.GasPrice().Cmp(maxPauseGasPrice) != 0 {
 		t.Fatal(tx.Gas(), tx.GasPrice())
 	}
@@ -349,14 +346,6 @@ func TestRPCMinedNonceAndUnderpriced(t *testing.T) {
 	err := s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))
 	clean(t, err)
 	if !errors.Is(err, ErrUnderpriced) || !errors.Is(err, ErrRejected) {
-		t.Fatal(err)
-	}
-	s = providerStub(t, map[string]string{
-		"eth_sendRawTransaction": rpcError(-32000, "insufficient funds for gas * price + value echo", ""),
-	})
-	err = s.SendTransaction(ctx, types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(1)}))
-	clean(t, err)
-	if !errors.Is(err, ErrInsufficientFunds) || !errors.Is(err, ErrRejected) {
 		t.Fatal(err)
 	}
 }

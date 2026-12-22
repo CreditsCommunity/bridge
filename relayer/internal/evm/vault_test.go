@@ -51,6 +51,7 @@ type vaultSource struct {
 	nonce, gas uint64
 	latest     uint64                         // mined nonce
 	final      *uint64                        // at the finalized block; latest when nil
+	lag        int                            // pending nonce one short, so many times
 	sendFn     func(*types.Transaction) error // overrides sendErr
 	price      *big.Int
 	balance    *big.Int
@@ -136,6 +137,10 @@ func (v *vaultSource) BalanceAt(c context.Context, _ common.Address, block *big.
 }
 
 func (v *vaultSource) PendingNonceAt(c context.Context, _ common.Address) (uint64, error) {
+	if v.lag > 0 {
+		v.lag--
+		return v.nonce - 1, v.gate(c, "nonce")
+	}
 	return v.nonce, v.gate(c, "nonce")
 }
 
@@ -615,6 +620,7 @@ func submitEnv(t *testing.T) sendEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.(*submitter).retryDelay = 0
 	return sendEnv{a, b, key, s}
 }
 
@@ -825,22 +831,6 @@ func TestSubmitBounds(t *testing.T) {
 	e = submitEnv(t)
 	e.a.price = big.NewInt(0)
 	if _, err := e.s.Submit(ctx, u); err != nil || e.a.sent[0].GasPrice().Cmp(minGasPrice) != 0 {
-		t.Fatal(err)
-	}
-	// the highest believable pending nonce: a lagging source would replace a
-	// transaction; one below the finalized nonce is not believed
-	e = submitEnv(t)
-	e.a.nonce, e.b.nonce = 3, 9
-	if _, err := e.s.Submit(ctx, u); err != nil || e.a.sent[0].Nonce() != 9 {
-		t.Fatal(err)
-	}
-	// reading from the first source that answers
-	e = submitEnv(t)
-	down := errors.New("down")
-	for _, m := range []string{"estimate", "price", "nonce", "latest", "finalized"} {
-		e.a.err[m] = down
-	}
-	if _, err := e.s.Submit(ctx, u); err != nil || len(e.a.sent) != 1 || e.a.sent[0].Nonce() != 7 {
 		t.Fatal(err)
 	}
 }

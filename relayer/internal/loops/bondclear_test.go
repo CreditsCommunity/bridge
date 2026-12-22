@@ -632,22 +632,81 @@ func TestPauseMembersNotFromThePayload(t *testing.T) {
 	c.granted(t, e, 3)
 }
 
-// A relay whose outcome is not known changes nothing yet.
-func TestPauseReplayWaitsForAnUnknownRelay(t *testing.T) {
+// restless is Token's history where an outsider has a new call pending at every reading.
+type restless struct {
+	credits.Chain
+	t     *testing.T
+	c     *wcluster
+	added *[]credits.ContractTx
+}
+
+func (r restless) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	token := r.c.W.Address(cert.TargetToken)
+	if a == token && offset == 0 {
+		relay := r.c.strangersRelay(r.t, 50, int32(1000+len(*r.added)), false)[0]
+		approve := relay
+		approve.ID.Index++
+		approve.Method, approve.Source = "approveUnpause", [32]byte{9}
+		relay.Source = [32]byte{9}
+		*r.added = append(*r.added, relay, approve)
+	}
+	return merged{r.Chain, token, *r.added}.ContractTxs(ctx, a, offset, limit)
+}
+
+func TestOutsidersPendingCallsHoldNoBondClear(t *testing.T) {
 	t.Parallel()
 	c := newProver(t, 4)
 	e := c.Envs[0]
-	rows := c.strangersRelay(t, 50, 5, false)
 	c.exit(t, 3)
 	c.due(t)
-	e.L.Chain = merged{c.W.Chain(), c.W.Address(cert.TargetToken), rows}
-	e.refresh(t)
-	for range 20 {
-		_, ok, why, err := loops.BondClearOf(ctx, e.L, c.W.Identities[3].NodeWallet)
-		must(t, err)
-		if ok || !strings.Contains(why, "reading") {
-			t.Fatal(ok, why)
-		}
+	e.L.Chain = restless{c.W.Chain(), t, c, &[]credits.ContractTx{}}
+	for range 3 {
+		c.granted(t, e, 3)
+		c.W.AdvanceCreditsBlocks(2)
+		c.jump(t, 0)
+	}
+}
+
+// A call with no state row long after it changed nothing.
+func TestPauseWithoutStateRowChangedNothing(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	row := c.strangersRelay(t, 50, 5, false)[0]
+	row.Method, row.Source = "pause", c.W.Identities[3].NodeWallet
+	c.exit(t, 3)
+	c.due(t)
+	e.L.Chain = merged{c.W.Chain(), c.W.Address(cert.TargetToken), []credits.ContractTx{row}}
+	c.granted(t, e, 3)
+}
+
+// hashOnly is a Registry that no longer keeps any set in full.
+type hashOnly struct{ contracts.Registry }
+
+func (h hashOnly) SignerSetRecord(ctx context.Context, nonce int64) (contracts.SetRecord, bool, error) {
+	r, ok, err := h.Registry.SignerSetRecord(ctx, nonce)
+	r.Kept, r.Members = false, nil
+	return r, ok, err
+}
+
+// With the members of a set gone, Token's own word that no pause is open ends it, at its last approval.
+func TestPauseEndsWithoutTheSetRecords(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	must(t, c.W.Token(3).PauseCall(ctx, "x"))
+	c.jump(t, 2*day)
+	for _, i := range []int{0, 1, 2} {
+		must(t, c.W.Token(i).ApproveUnpause(ctx, 1, false))
+	}
+	c.exit(t, 3)
+	e.L.Ten.Registry = hashOnly{e.L.Ten.Registry}
+	c.jump(t, 33*day)
+	f := c.granted(t, e, 3)
+	b := c.bond(t, 3)
+	want := (max(b.ExitAtMs, b.RemovedFromVaultAt) + 32*86_400_000 + 3_599_999) / 3_600_000 * 3_600_000
+	if f.Fields[2] != strconv.FormatInt(want, 10) {
+		t.Fatal(f.Fields, want)
 	}
 }
 

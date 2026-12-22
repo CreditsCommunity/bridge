@@ -340,8 +340,8 @@ func TestProverIsOwnNodeWalletNeverCalls(t *testing.T) {
 	c.vaultClaim(t, claimOf(200, 1), 0, 1)
 	// relayer 0's own claim file is read from its own peer list too
 	c.Envs[0].prove(t)
-	if _, ok := c.falseOf(t, 0); ok {
-		t.Fatal("proved itself")
+	if _, ok := c.falseOf(t, 0); ok || c.proofs(t) != 1 {
+		t.Fatal("proved itself, or asked to", c.proofs(t))
 	}
 }
 
@@ -408,5 +408,105 @@ func TestClaimWithoutAPlaceIsReadAgain(t *testing.T) {
 	e.prove(t)
 	if reads[0] != 1 || reads[4] != 2 {
 		t.Fatal(reads)
+	}
+}
+
+// bad is peers of which one hangs, or cannot give one claim file.
+type bad struct {
+	publish.PeerFetcher
+	hangs string
+	lost  uint64
+	reads map[uint64]int
+	order *[]string
+}
+
+func (b bad) ClaimIndex(ctx context.Context, base string) ([]uint64, error) {
+	if b.order != nil {
+		*b.order = append(*b.order, base)
+	}
+	if base == b.hangs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return b.PeerFetcher.ClaimIndex(ctx, base)
+}
+
+func (b bad) Claim(ctx context.Context, base string, n uint64) (publish.ClaimFile, error) {
+	if b.reads != nil {
+		b.reads[n]++
+	}
+	if n == b.lost {
+		return publish.ClaimFile{}, publish.ErrPeerNotFound
+	}
+	return b.PeerFetcher.Claim(ctx, base, n)
+}
+
+// first is the identity whose peer a new pass reads first.
+func (c *wcluster) first(e *env) int {
+	best := -1
+	for i := range c.Envs {
+		if c.Envs[i] != e && (best < 0 || c.W.Identities[i].Signer.Address().Cmp(c.W.Identities[best].Signer.Address()) < 0) {
+			best = i
+		}
+	}
+	return best
+}
+
+func TestHangingPeerDoesNotHideTheOthers(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	hung := c.first(e)
+	other := 1 + hung%3
+	c.serve(t, other, claimOf(64, 1))
+	e.L.Peers = bad{PeerFetcher: e.L.Peers, hangs: e.urls[c.W.Identities[hung].Signer.Address()], lost: 1 << 40}
+	e.refresh(t)
+	limited, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	_ = loops.ProverStep(limited, e.L)
+	if _, ok := c.falseOf(t, other); !ok {
+		t.Fatal("not proved", e.L.Alarms)
+	}
+}
+
+func TestPeersTakeTurnsOverARestart(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	var order []string
+	peers := bad{PeerFetcher: e.L.Peers, lost: 1 << 40, order: &order}
+	var firsts []string
+	for range 3 {
+		e.start(t)
+		c.wire(e)
+		token := c.W.Address(cert.TargetToken)
+		e.L.Cfg.Contracts.Token = base58Of(token)
+		e.L.Peers = peers
+		order = order[:0]
+		e.prove(t)
+		firsts = append(firsts, order[0])
+		c.jump(t, 2*time.Hour)
+	}
+	if firsts[0] == firsts[1] || firsts[1] == firsts[2] || firsts[0] == firsts[2] {
+		t.Fatal(firsts)
+	}
+}
+
+func TestUnreadableClaimFileIsDroppedWithAnAlarm(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 3)
+	c.serve(t, 1, claimOf(5, 1))
+	e := c.Envs[0]
+	reads := map[uint64]int{}
+	e.L.Peers = bad{PeerFetcher: e.L.Peers, lost: 5, reads: reads}
+	alarmed := false
+	for _, after := range []time.Duration{0, time.Minute, 11 * time.Minute, 61 * time.Minute, 25 * time.Hour,
+		25 * time.Hour, 25 * time.Hour} {
+		c.jump(t, after)
+		e.prove(t)
+		alarmed = alarmed || e.alarm("peer-claims-unreadable")
+	}
+	if reads[5] != 4 || !alarmed {
+		t.Fatal(reads, alarmed)
 	}
 }

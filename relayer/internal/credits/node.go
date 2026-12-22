@@ -20,7 +20,7 @@ import (
 const (
 	maxResponseBytes = 32 << 20
 	maxElementSize   = 1 << 18 // bytes of a string, elements of a list, set or map
-	maxStructDepth   = 64
+	maxStructDepth   = 128     // the node itself reads arguments 64 deep, inside 4 more structs
 )
 
 const (
@@ -43,6 +43,9 @@ type SendResult struct {
 	Message string
 	Result  *general.Variant
 	ID      TxID
+	// StateID is the transaction of the new state a successful call produced,
+	// zero when the node gave none.
+	StateID TxID
 	FeeCS   units.CS
 }
 
@@ -443,6 +446,12 @@ func toSendResult(r *api.TransactionFlowResult_) (res SendResult, err error) {
 	if r.ID != nil {
 		if res.ID, err = toTxID(r.ID); err != nil {
 			return SendResult{}, err
+		}
+	}
+	// like the value, a state id that is not one is left out
+	if r.StateId != nil {
+		if id, err := toTxID(r.StateId); err == nil {
+			res.StateID = id
 		}
 	}
 	// a value that is not well formed is left out: the transaction landed all the same

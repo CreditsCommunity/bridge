@@ -3,8 +3,9 @@
 //
 // It is what keeps a relayer from signing two facts for one key. Every record is written and synced before the
 // method returns nil, so a caller acts only after a nil error. The check and the write of a record are one
-// transaction, and a recorded value is never replaced by another one (ErrConflict). A missing record reads as
-// "not found"; a damaged one is ErrCorrupt, never "not found".
+// transaction, and a recorded value is never replaced by another one (ErrConflict), but for a pause past its
+// deadline and an archive record that is not final. A missing record reads as "not found"; a damaged one is
+// ErrCorrupt, never "not found".
 package store
 
 import (
@@ -577,9 +578,16 @@ type vaultSig struct {
 	Sig  [65]byte
 }
 
-// RecordVaultSig records the message signed for a vault update (kind, nonce).
+func vaultKind(kind string) error {
+	if kind == pauseKind {
+		return errors.New("store: a pause is recorded with RecordPauseSig")
+	}
+	return name(kind)
+}
+
+// RecordVaultSig records the message signed for a vault update (kind, nonce). A pause has its own rule.
 func (s *Store) RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error {
-	if err := name(kind); err != nil {
+	if err := vaultKind(kind); err != nil {
 		return err
 	}
 	_, err := once(s, bVaultSigs, named(kind, u64(nonce)), vaultSig{msgHash, sig},
@@ -588,8 +596,61 @@ func (s *Store) RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig 
 }
 
 func (s *Store) VaultSig(kind string, nonce uint64) (hash [32]byte, sig [65]byte, ok bool, err error) {
+	if err := vaultKind(kind); err != nil {
+		return hash, sig, false, err
+	}
 	rec, ok, err := read[vaultSig](s, bVaultSigs, named(kind, u64(nonce)))
 	return rec.Hash, rec.Sig, ok, err
+}
+
+// Pauses. The vault counts their nonces per signer key, and a nonce moves only when a pause is applied.
+
+const pauseKind = "pause"
+
+type pauseSig struct {
+	Hash     [32]byte
+	Deadline uint64
+	Sig      [65]byte
+}
+
+func pauseKey(signer common.Address, nonce uint64) []byte {
+	return named(pauseKind, append(signer.Bytes(), u64(nonce)...))
+}
+
+// RecordPauseSig records a Pause before signer signs or sends it; deadline and nowS are Polygon times in
+// seconds. The same hash again is nil. Another hash for the nonce replaces the record only once the recorded
+// deadline has passed, as the vault refuses that pause from then on; before it, and for a nonce below one
+// recorded for signer, it is ErrConflict.
+func (s *Store) RecordPauseSig(signer common.Address, nonce, deadline uint64, msgHash [32]byte, sig [65]byte, nowS uint64) error {
+	key := pauseKey(signer, nonce)
+	prefix := key[:len(key)-8]
+	return s.write(func(tx *bolt.Tx) error {
+		old, found, err := get[pauseSig](tx, bVaultSigs, key)
+		if err != nil {
+			return err
+		}
+		// get has checked that the bucket is there
+		c := tx.Bucket(bVaultSigs).Cursor()
+		higher, _ := c.Seek(key)
+		if found {
+			higher, _ = c.Next()
+		}
+		switch {
+		case bytes.HasPrefix(higher, prefix):
+			return fmt.Errorf("%w: a pause with a nonce above %d is recorded", ErrConflict, nonce)
+		case found && old.Hash == msgHash:
+			return nil
+		case found && nowS <= old.Deadline:
+			return fmt.Errorf("%w: pause %d is valid until %d", ErrConflict, nonce, old.Deadline)
+		}
+		return put(tx, bVaultSigs, key, pauseSig{msgHash, deadline, sig})
+	})
+}
+
+// PauseSig is the Pause recorded for a signer and nonce.
+func (s *Store) PauseSig(signer common.Address, nonce uint64) (hash [32]byte, deadline uint64, sig [65]byte, ok bool, err error) {
+	rec, ok, err := read[pauseSig](s, bVaultSigs, pauseKey(signer, nonce))
+	return rec.Hash, rec.Deadline, rec.Sig, ok, err
 }
 
 // Relay log.
@@ -780,8 +841,9 @@ func (s *Store) SetIntentState(key string, state IntentStatus) error {
 var sources = []string{"burns", "credits", "debits", "mints", "orders", "falseclaims", "attestations", "digests", "sets"}
 
 type record struct {
-	Rec []byte
-	Seq int64
+	Rec   []byte
+	Seq   int64
+	Final bool
 }
 
 func recordKey(src string, id uint64) ([]byte, error) {
@@ -791,8 +853,11 @@ func recordKey(src string, id uint64) ([]byte, error) {
 	return named(src, u64(id)), nil
 }
 
-// PutRecord archives a source record. The same bytes again keep the first record, other bytes are ErrConflict.
-func (s *Store) PutRecord(src string, id uint64, rec []byte, seq int64) error {
+// PutRecord archives a source record; final says that its block is at least creditsConfirmations deep. Until
+// then the block may be replaced, so another record takes its place. A final record never changes and stays
+// final: the same bytes again keep the first record, other bytes are ErrConflict. Nothing is to be signed from,
+// or served to peers from, a record that is not final.
+func (s *Store) PutRecord(src string, id uint64, rec []byte, seq int64, final bool) error {
 	k, err := recordKey(src, id)
 	if err != nil {
 		return err
@@ -800,17 +865,28 @@ func (s *Store) PutRecord(src string, id uint64, rec []byte, seq int64) error {
 	if len(rec) == 0 {
 		return errors.New("store: empty record")
 	}
-	_, err = once(s, bRecords, k, record{rec, seq}, func(old record) bool { return bytes.Equal(old.Rec, rec) })
-	return err
+	return s.write(func(tx *bolt.Tx) error {
+		old, found, err := get[record](tx, bRecords, k)
+		switch {
+		case err != nil:
+			return err
+		case !found || !old.Final:
+			return put(tx, bRecords, k, record{rec, seq, final})
+		case !bytes.Equal(old.Rec, rec):
+			return fmt.Errorf("%w: record %x of %s", ErrConflict, k, bRecords)
+		}
+		return nil
+	})
 }
 
-func (s *Store) Record(src string, id uint64) (rec []byte, seq int64, ok bool, err error) {
+// Record is an archived record, with whether it is final.
+func (s *Store) Record(src string, id uint64) (rec []byte, seq int64, final, ok bool, err error) {
 	k, err := recordKey(src, id)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 	r, ok, err := read[record](s, bRecords, k)
-	return r.Rec, r.Seq, ok, err
+	return r.Rec, r.Seq, r.Final, ok, err
 }
 
 // PutRoot archives a bucket root of Custody's withdrawals, which never changes once the contract has it.

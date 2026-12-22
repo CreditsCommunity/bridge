@@ -527,7 +527,7 @@ func sealed() *api.SealedTransaction {
 	return &api.SealedTransaction{
 		ID: &api.TransactionId{PoolSeq: 50, Index: 1},
 		Trxn: &api.Transaction{
-			Source: key32(2), Target: key32(7), TimeCreation: 777,
+			Source: key32(2), Target: key32(7), TimeCreation: 777, Type: api.TransactionType_TT_ContractCall,
 			Amount: &general.Amount{}, Balance: &general.Amount{},
 			Fee:           &api.AmountCommission{Commission: int16(EncodeMaxFee(0.00874))},
 			SmartContract: &api.SmartContractInvocation{Method: "post", Params: []*general.Variant{VString("a"), VString("b"), VString("c")}},
@@ -538,7 +538,7 @@ func sealed() *api.SealedTransaction {
 func TestContractTxsDecodesParams(t *testing.T) {
 	h := newStub(t)
 	transfer := sealed()
-	transfer.Trxn.SmartContract = nil
+	transfer.Trxn.SmartContract, transfer.Trxn.Type = nil, api.TransactionType_TT_Transfer
 	h.contracts = &api.TransactionsGetResult_{Status: ok(), Transactions: []*api.SealedTransaction{sealed(), transfer}}
 	txs, err := dial(h).ContractTxs(ctx, contract, 4, 10)
 	if err != nil || len(txs) != 2 || h.lastArgs[0] != 4 || h.lastArgs[1] != 10 {
@@ -581,8 +581,8 @@ func TestMissingFieldsAreErrors(t *testing.T) {
 		func(s *api.SealedTransaction) { s.ID = nil },
 		func(s *api.SealedTransaction) { s.Trxn = nil },
 		func(s *api.SealedTransaction) { s.Trxn.Fee = nil },
-		func(s *api.SealedTransaction) { s.Trxn.SmartContract.Params = []*general.Variant{{}} },
-		func(s *api.SealedTransaction) { s.Trxn.SmartContract.Params = []*general.Variant{nil} },
+		func(s *api.SealedTransaction) { s.Trxn.Amount = nil },
+		func(s *api.SealedTransaction) { s.Trxn.Target = nil },
 	} {
 		s := sealed()
 		f(s)

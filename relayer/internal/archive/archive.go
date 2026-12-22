@@ -191,8 +191,12 @@ type StoreAPI interface {
 	Report(key string) ([]byte, bool, error)
 }
 
-// Depth says whether a block is deep enough to sign from; credits.Health is one.
-type Depth interface{ SafeToSign(seq int64) bool }
+// Depth says whether a block is deep enough to sign from, and which block was last uncertain; credits.Health
+// is one.
+type Depth interface {
+	SafeToSign(seq int64) bool
+	Uncertain() int64
+}
 
 // Options is what an Archive needs besides its store, its publisher, its peers and the contracts.
 type Options struct {
@@ -276,9 +280,12 @@ func (a *Archive) snapshot(ctx context.Context, t cert.Target, period uint64) ([
 		return nil, false, err
 	}
 	if ok {
-		var words [][32]byte
-		if err := json.Unmarshal(data, &words); err != nil {
-			return nil, false, fmt.Errorf("archive: snapshot of hour %d: %w", period, err)
+		if len(data) == 0 || len(data)%32 != 0 {
+			return nil, false, fmt.Errorf("archive: snapshot of hour %d: %d bytes", period, len(data))
+		}
+		words := make([][32]byte, len(data)/32)
+		for i := range words {
+			copy(words[i][:], data[32*i:])
 		}
 		return words, true, nil
 	}
@@ -298,8 +305,9 @@ func (a *Archive) snapshot(ctx context.Context, t cert.Target, period uint64) ([
 	return nil, false, nil
 }
 
-// keepSnapshots archives the hourly snapshots of the replayed contracts: a checkpoint is accepted only against
-// one, and a contract keeps two hours.
+// keepSnapshots archives the hourly snapshots of the replayed contracts: a replay's records and checkpoints
+// are accepted only against one, and a contract keeps two hours. A year of them is about 25 MB of values (64
+// words of 32 bytes an hour over the four contracts), some 40 MB in the store.
 func (a *Archive) keepSnapshots(ctx context.Context) error {
 	var errs []error
 	for t := range a.o.Contracts {
@@ -313,9 +321,9 @@ func (a *Archive) keepSnapshots(ctx context.Context) error {
 			continue
 		}
 		for _, s := range snaps {
-			data, err := json.Marshal(s.Words)
-			if err != nil {
-				return err
+			var data []byte
+			for _, w := range s.Words {
+				data = append(data, w[:]...)
 			}
 			// the first reading stands: a snapshot of an hour never changes
 			if _, ok, err := a.st.Report(snapshotKey(t, s.Period)); err != nil {
@@ -618,7 +626,8 @@ func (a *Archive) fill(src Source, from, to uint64) error {
 		return nil
 	}
 	// a longer gap is filled by the replays after this one
-	if err := a.request(src, from, from, min(to, from+maxRebuild-1)); !errors.Is(err, ErrReplaying) {
+	err := a.request(src, from, from, min(to, from+maxRebuild-1))
+	if err != nil && !errors.Is(err, ErrReplaying) && !errors.Is(err, ErrUnverified) { // those are waits
 		return err
 	}
 	return nil
@@ -771,7 +780,7 @@ func (a *Archive) stepSets(ctx context.Context) error {
 
 // Get is a final record: from the store, else, once it left its contract, from a replay of the contract's
 // history, which a peer's copy never replaces (a copy that differs is refused). The replay runs on its own:
-// ErrReplaying is a record it is reading. ErrNotFinal is a record that exists and may not be used yet;
+// ErrReplaying is a record it is reading, ErrUnverified one that nothing confirms yet. ErrNotFinal is a record that exists and may not be used yet;
 // ErrArchiveGap one that only a history the node does not give could show.
 func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error) {
 	defer a.flush()

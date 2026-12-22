@@ -143,6 +143,7 @@ func (p *fakePeers) serve(t *testing.T, base string, src Source, id uint64, reco
 type depth struct{ w *world }
 
 func (d depth) SafeToSign(seq int64) bool { return d.w.head-seq >= 10 }
+func (d depth) Uncertain() int64          { return d.w.uncertain }
 
 type rig struct {
 	t      *testing.T
@@ -330,6 +331,7 @@ func TestArchiveReplacesARecordThatChangedBeforeItWasDeep(t *testing.T) {
 func TestArchiveBurstBetweenTwoStepsComesFromTheReplay(t *testing.T) {
 	r := newRig(t, cert.TargetToken)
 	burns(r.w, 700)
+	r.w.nextHour()
 	r.settle()
 	for _, id := range []uint64{0, 100, 187, 188, 699} {
 		if rec := r.get(Burns, id); rec.Burn.ID != id || uint64(rec.Burn.Amount) != 1000+id {
@@ -341,6 +343,7 @@ func TestArchiveBurstBetweenTwoStepsComesFromTheReplay(t *testing.T) {
 func TestArchiveRefusesRecordReplayDisagrees(t *testing.T) {
 	r := newRig(t, cert.TargetToken)
 	burns(r.w, 520)
+	r.w.nextHour()
 	replayed, err := r.a.replayer.Replay(context.Background(), r.w.contract, func(s ReplayState) bool {
 		return s.Transactions() == 5 // the deploy and four burns
 	})
@@ -406,6 +409,7 @@ func archived(r *rig, batches int, batch func(i int)) {
 		batch(i)
 		r.step()
 	}
+	r.w.nextHour()
 	r.settle()
 }
 
@@ -454,6 +458,7 @@ func TestRebuildOrdersFromCallHistory(t *testing.T) {
 		}
 		r.step()
 	}
+	r.w.nextHour()
 	r.settle()
 	rebuilt(r, Orders, 30, 60) // beyond Mint's 1,024
 }
@@ -476,6 +481,7 @@ func TestRebuildStartsAtACheckpointBeforeTheRecords(t *testing.T) {
 		burns(r.w, 100)
 		r.step() // archives the snapshot of the hour
 	}
+	r.w.nextHour()
 	r.settle()
 	_, err := r.a.Rebuild(context.Background(), Burns, 0, 500) // leaves checkpoints on the way
 	must(t, err)
@@ -490,13 +496,14 @@ func TestRebuildStartsAtACheckpointBeforeTheRecords(t *testing.T) {
 func TestRebuildOfARecordThatDoesNotExist(t *testing.T) {
 	r := newRig(t, cert.TargetToken)
 	burns(r.w, 3)
+	r.w.nextHour()
 	got, err := r.a.Rebuild(context.Background(), Burns, 1, 5)
 	if !errors.Is(err, ErrNotFound) || got != nil {
 		t.Fatalf("got %d records, %v", len(got), err)
 	}
 }
 
-// Nothing above the last id asked is read, compared or stored, and the replay ends there.
+// Nothing above the last id asked is collected, compared or stored.
 func TestRebuildStopsAtTheLastIDAsked(t *testing.T) {
 	r := newRig(t, cert.TargetToken)
 	archived(r, 6, func(int) { burns(r.w, 100) })
@@ -505,11 +512,10 @@ func TestRebuildStopsAtTheLastIDAsked(t *testing.T) {
 	r.urls = []string{"https://bad.example"}
 	r.peers.serve(t, r.urls[0], Burns, 200, contracts.BurnRecord{ID: 200, Amount: 1})
 	r.wipe()
-	r.w.executed = nil
 	got, err := r.a.Rebuild(context.Background(), Burns, 0, 10)
 	must(t, err)
-	if len(got) != 11 || len(r.w.executed) != 11 {
-		t.Errorf("%d records, %d transactions executed, want 11 and 11", len(got), len(r.w.executed))
+	if len(got) != 11 {
+		t.Errorf("%d records, want 11", len(got))
 	}
 	for _, id := range []uint64{11, 99, 599} {
 		if _, _, _, ok, err := r.st.Record("burns", id); err != nil || ok {
@@ -674,6 +680,7 @@ func (p hangingPeers) Archive(ctx context.Context, base, source string, id uint6
 func TestHangingPeersDoNotStallGet(t *testing.T) {
 	r := newRig(t, cert.TargetToken)
 	burns(r.w, 520)
+	r.w.nextHour()
 	r.w.deepen(10)
 	for i := range 63 {
 		r.urls = append(r.urls, "https://peer"+strconv.Itoa(i)+".example")

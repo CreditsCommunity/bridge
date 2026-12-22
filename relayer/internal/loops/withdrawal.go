@@ -245,7 +245,8 @@ func (e *Env) burnRequest(ctx context.Context, id uint64) (contracts.BurnRecord,
 	case errors.Is(err, archive.ErrNotFound):
 		e.alarm(AlarmBurnDiffers, "critical", true, "withdrawalId", id, "error", "Token has no such request")
 		return b, errWait
-	case errors.Is(err, archive.ErrNotFinal), errors.Is(err, archive.ErrReplaying):
+	case errors.Is(err, archive.ErrNotFinal), errors.Is(err, archive.ErrReplaying),
+		errors.Is(err, archive.ErrUnverified):
 		return b, errWait
 	case err != nil:
 		return b, e.archiveError(err, id)

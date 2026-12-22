@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/mr-tron/base58"
@@ -38,6 +39,7 @@ type fakeState struct {
 	Claims                          []contracts.FalseClaimRec
 	NextBurn, NextCredit, NextDebit uint64
 	NextOrder, NextClaim            uint64
+	Acc                             uint64 // the accumulator of the channels: the records as emitted
 	Periods                         []uint64
 	Words                           [][]uint64
 }
@@ -65,7 +67,7 @@ func (s *fakeState) run(caller [32]byte, method string, params []*general.Varian
 	// the snapshot of an hour is taken at its first call, before the call
 	if p := uint64(timeMs / hourMs); len(s.Periods) == 0 || s.Periods[len(s.Periods)-1] != p {
 		s.Periods = append(s.Periods, p)
-		s.Words = append(s.Words, []uint64{s.NextBurn, s.NextCredit, s.NextDebit, s.NextOrder, s.NextClaim})
+		s.Words = append(s.Words, []uint64{s.NextBurn, s.NextCredit, s.NextDebit, s.NextOrder, s.NextClaim, s.Acc})
 		if len(s.Periods) > 2 {
 			s.Periods, s.Words = s.Periods[1:], s.Words[1:]
 		}
@@ -91,6 +93,7 @@ func (s *fakeState) run(caller [32]byte, method string, params []*general.Varian
 		for range n {
 			s.Burns = append(s.Burns, contracts.BurnRecord{ID: s.NextBurn, From: caller,
 				To: common.Address{19: 7}, Amount: units.CsUSDC(1000 + s.NextBurn), TimeMs: timeMs})
+			s.Acc += 1000 + s.NextBurn
 			s.NextBurn++
 		}
 	case "toExchange", "relayOrder", "slice", "toExchangeMany":
@@ -275,6 +278,9 @@ func (e *fakeEngine) Deploy(_ context.Context, _ [32]byte, _ int64) (outcome, er
 func (e *fakeEngine) Call(_ context.Context, caller [32]byte, state []byte, method string,
 	params []*general.Variant, timeMs int64) (outcome, error) {
 	e.w.executed = append(e.w.executed, method)
+	if e.w.onCall != nil {
+		e.w.onCall()
+	}
 	s := e.w.load(state).clone()
 	if method == e.w.replayOnlyFails {
 		return outcome{Err: "replay differs"}, nil
@@ -321,6 +327,9 @@ type world struct {
 	pruned          int // rows the node no longer has, the oldest
 	onPage          func(page int)
 	pages           int
+	onCall          func()         // run by the executor at each call
+	uncertain       int64          // the last uncertain block the watch saw
+	chainMu         sync.Mutex     // over head, times and forks: a test adds blocks while a replay reads them
 	forks           map[int64]byte // blocks replaced
 	gate            chan struct{}  // when set, an executor starts once it is closed
 }
@@ -339,8 +348,16 @@ func newWorld(target cert.Target) *world {
 	return w
 }
 
+// nextHour is a call in a later hour: the contract takes a snapshot, which covers all before it.
+func (w *world) nextHour() {
+	w.hours(1)
+	w.call("tick")
+}
+
 // block adds a block of time ms (never before the last one).
 func (w *world) block(ms int64) int64 {
+	w.chainMu.Lock()
+	defer w.chainMu.Unlock()
 	w.head++
 	ms = max(ms, w.times[w.head-1])
 	w.times[w.head] = ms
@@ -400,10 +417,14 @@ func (w *world) deepen(n int) {
 }
 
 func (w *world) Sync(context.Context) (credits.SyncInfo, error) {
+	w.chainMu.Lock()
+	defer w.chainMu.Unlock()
 	return credits.SyncInfo{LastBlock: w.head, CurrRound: w.head + 1}, nil
 }
 
 func (w *world) Block(_ context.Context, seq int64) (credits.Block, error) {
+	w.chainMu.Lock()
+	defer w.chainMu.Unlock()
 	ms, ok := w.times[seq]
 	if !ok {
 		return credits.Block{}, credits.ErrNotFound

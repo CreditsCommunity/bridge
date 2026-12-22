@@ -17,6 +17,9 @@ import (
 var (
 	// ErrReplaying is a record a replay is reading: not a failure. Ask again later.
 	ErrReplaying = errors.New("archive: the record is being replayed")
+	// ErrUnverified is a replay whose records nothing confirms yet: no snapshot taken after them is known, or a
+	// block was replaced while they waited. Not a mismatch: ask again later.
+	ErrUnverified = errors.New("archive: the replayed records cannot be verified yet")
 	// ErrClosed is a replay asked of a closed Archive.
 	ErrClosed = errors.New("archive: closed")
 )
@@ -40,6 +43,7 @@ type job struct {
 	ended    time.Time
 	err      error
 	absent   bool // no record in from..to: a deposit id without an order
+	mark     mark // when it was started
 }
 
 type recordKey struct {
@@ -47,10 +51,31 @@ type recordKey struct {
 	id  uint64
 }
 
-// replayedRecord is a record of a replay waiting for its depth, with the hash of its block.
+// replayedRecord is a record of a replay waiting for its depth, with the hash its state block had when the
+// history was read and the watch's last uncertain block then.
 type replayedRecord struct {
 	r     Record
 	block []byte
+	mark  mark
+}
+
+// mark is the last uncertain block of the watch at some moment; unknown before the first Step.
+type mark struct {
+	seq   int64
+	known bool
+}
+
+// mark is that of now; a.mu is held.
+func (a *Archive) mark() mark {
+	if a.depth == nil {
+		return mark{}
+	}
+	return mark{a.depth.Uncertain(), true}
+}
+
+// uncertainSince reports an uncertain block seen after m was taken.
+func (a *Archive) uncertainSince(m mark) bool {
+	return m.known && a.depth != nil && a.depth.Uncertain() > m.seq
 }
 
 type alarm struct {
@@ -131,7 +156,7 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 			return ErrNotFound
 		}
 	}
-	j = &job{src: src, from: from, to: to, since: a.o.Now()}
+	j = &job{src: src, from: from, to: to, since: a.o.Now(), mark: a.mark()}
 	a.jobs[t] = j
 	if _, waiting := a.wanted[src]; !waiting {
 		a.wanted[src] = j.since
@@ -143,42 +168,47 @@ func (a *Archive) request(src Source, id, from, to uint64) error {
 
 func (a *Archive) replay(j *job) {
 	defer a.wg.Done()
-	l, err := a.rebuild(a.ctx, j.src, j.from, j.to, false, &j.done)
-	var found []replayedRecord
-	if err == nil {
-		found, err = a.blocks(a.ctx, l)
-	}
+	found, err := a.rebuild(a.ctx, j.src, j.from, j.to, false, &j.done)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err == nil {
-		err = a.keepReplayed(found)
+		err = a.keepReplayed(a.ctx, found, j.mark)
 	}
-	j.over, j.ended, j.err, j.absent = true, a.o.Now(), err, err == nil && len(l) == 0
+	j.over, j.ended, j.err, j.absent = true, a.o.Now(), err, err == nil && len(found) == 0
 	if err == nil {
 		delete(a.wanted, j.src)
 	}
 }
 
-// blocks gives each record the hash of its block.
-func (a *Archive) blocks(ctx context.Context, l []Record) ([]replayedRecord, error) {
-	out := make([]replayedRecord, len(l))
-	hashes := map[int64][]byte{}
-	for i, r := range l {
-		h, ok := hashes[r.Seq]
-		if !ok {
-			b, err := a.o.Chain.Block(ctx, r.Seq)
-			if err != nil {
-				return nil, fmt.Errorf("archive: block %d: %w", r.Seq, err)
-			}
-			h, hashes[r.Seq] = b.Hash, b.Hash
+// replaced reports that the state block of p is no longer the one the history was read with.
+func (a *Archive) replaced(ctx context.Context, p replayedRecord, hashes map[int64][]byte) (bool, error) {
+	h, ok := hashes[p.r.Seq]
+	if !ok {
+		b, err := a.o.Chain.Block(ctx, p.r.Seq)
+		if err != nil {
+			return false, fmt.Errorf("archive: block %d: %w", p.r.Seq, err)
 		}
-		out[i] = replayedRecord{r, h}
+		h, hashes[p.r.Seq] = b.Hash, b.Hash
 	}
-	return out, nil
+	return !bytes.Equal(h, p.block), nil
 }
 
-// keepReplayed stores records of a replay as not final, and remembers them until they are deep; a.mu is held.
-func (a *Archive) keepReplayed(l []replayedRecord) error {
+// keepReplayed stores records of a replay as not final, and remembers them until they are deep. None is kept
+// when a block of one was replaced, or an uncertain block seen, since the replay began; a.mu is held.
+func (a *Archive) keepReplayed(ctx context.Context, l []replayedRecord, m mark) error {
+	hashes := map[int64][]byte{}
+	for _, p := range l {
+		changed, err := a.replaced(ctx, p, hashes)
+		if err != nil {
+			return err
+		}
+		if changed || a.uncertainSince(m) {
+			return fmt.Errorf("%w: %s %d: a block was replaced while it was replayed", ErrUnverified, p.r.Source, p.r.ID)
+		}
+	}
+	if !m.known {
+		m = a.mark()
+	}
 	for _, p := range l {
 		old, ok, err := a.stored(p.r.Source, p.r.ID)
 		if err != nil {
@@ -199,30 +229,38 @@ func (a *Archive) keepReplayed(l []replayedRecord) error {
 		if err := a.keep(p.r, false); err != nil {
 			return err
 		}
+		p.mark = m
 		a.pending[recordKey{p.r.Source, p.r.ID}] = p
 	}
 	return nil
 }
 
-// finalize makes the replayed records that are deep final; one whose block was replaced is forgotten, and a
-// later Get replays it again. a.mu is held.
+// finalize makes the replayed records that are deep final. One whose block was replaced, or that has seen an
+// uncertain block, is forgotten: a later Get replays it again. a.mu is held.
 func (a *Archive) finalize(ctx context.Context) error {
 	hashes := map[int64][]byte{}
+	drop := func(k recordKey) {
+		delete(a.pending, k)
+		delete(a.jobs, targets[k.src]) // its outcome no longer stands
+	}
 	for k, p := range a.pending {
+		if a.uncertainSince(p.mark) {
+			drop(k)
+			continue
+		}
+		if !p.mark.known {
+			p.mark = a.mark()
+			a.pending[k] = p
+		}
 		if !a.depth.SafeToSign(p.r.Seq) {
 			continue
 		}
-		h, ok := hashes[p.r.Seq]
-		if !ok {
-			b, err := a.o.Chain.Block(ctx, p.r.Seq)
-			if err != nil {
-				return fmt.Errorf("archive: block %d: %w", p.r.Seq, err)
-			}
-			h, hashes[p.r.Seq] = b.Hash, b.Hash
+		changed, err := a.replaced(ctx, p, hashes)
+		if err != nil {
+			return err
 		}
-		if !bytes.Equal(h, p.block) {
-			delete(a.pending, k)
-			delete(a.jobs, targets[k.src]) // its outcome no longer stands
+		if changed {
+			drop(k)
 			continue
 		}
 		_, _, final, _, err := a.st.Record(storeName(k.src), k.id)

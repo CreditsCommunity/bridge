@@ -226,6 +226,7 @@ func TestReplayRealContracts(t *testing.T) {
 			live[target](&ten)
 			a := New(openStore(t), nil, nil, func() contracts.Ten { return ten }, Options{Chain: w, Replayer: r,
 				Bridge: bridgeKey, Contracts: map[cert.Target][32]byte{target: w.contract}})
+			r.snapshots = source // the contract's, not those of the stand-in's getters
 			for _, src := range list {
 				ids := expectedIDs(w.state, src)
 				if len(ids) == 0 {

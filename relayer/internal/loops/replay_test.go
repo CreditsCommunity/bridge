@@ -23,9 +23,11 @@ func TestBurnStepWaitsForAReplay(t *testing.T) {
 	c.burn(t, 10*usd)
 	c.deep(t)
 	e := c.Envs[0]
-	e.L.Records = noRecords{archive.ErrReplaying}
 	e.refresh(t)
-	must(t, loops.BurnStep(ctx, e.L))
+	for _, wait := range []error{archive.ErrReplaying, archive.ErrUnverified} {
+		e.L.Records = noRecords{wait}
+		must(t, loops.BurnStep(ctx, e.L))
+	}
 	if len(e.L.Alarms) != 0 || e.cursor(t, store.CurNextBurnToCertify) != 0 {
 		t.Fatalf("alarms %v, cursor %d", e.L.Alarms, e.cursor(t, store.CurNextBurnToCertify))
 	}

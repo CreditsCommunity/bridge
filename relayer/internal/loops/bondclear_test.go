@@ -2,6 +2,7 @@ package loops_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"slices"
@@ -48,12 +49,18 @@ func (c *wcluster) others(i ...int) (out []int) {
 // exit is relayer i leaving: Registry's new set in every copy and the vault, and Bonds' view of the vault past it.
 func (c *wcluster) exit(t *testing.T, i int, gone ...int) {
 	t.Helper()
+	c.exitTo(t, copyTargets, i, gone...)
+}
+
+// exitTo is exit with the new set relayed to these copies only.
+func (c *wcluster) exitTo(t *testing.T, targets []cert.Target, i int, gone ...int) {
+	t.Helper()
 	c.leave(t, i)
 	f := c.setFact(t, -1)
 	nonce, err := strconv.ParseInt(f.Fields[0], 10, 64)
 	must(t, err)
 	signers := c.others(gone...)
-	c.relaySet(t, nonce, copyTargets, signers...)
+	c.relaySet(t, nonce, targets, signers...)
 	if _, err := c.W.Submitter(0).Submit(ctx, c.W.SignerSetUpdate(f, signers...)); err != nil {
 		t.Fatalf("vault set: %v (%s)", err, c.W.LastRefusal())
 	}
@@ -949,4 +956,126 @@ func TestSlashUnboundOnlyAfterSevenDaysAndBoundElsewhere(t *testing.T) {
 			t.Fatal(e.L.Alarms)
 		}
 	})
+}
+
+// padded is Token's history over rows old rows of no interest, so that one pass over it takes several steps.
+type padded struct {
+	credits.Chain
+	token [32]byte
+	rows  int
+	read  *int64 // the furthest row asked for
+}
+
+func (p padded) ContractTxs(ctx context.Context, a [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if a != p.token {
+		return p.Chain.ContractTxs(ctx, a, offset, limit)
+	}
+	*p.read = max(*p.read, offset)
+	var real []credits.ContractTx
+	for from := int64(0); ; from += 100 {
+		page, err := p.Chain.ContractTxs(ctx, a, from, 100)
+		if err != nil {
+			return nil, err
+		}
+		real = append(real, page...)
+		if len(page) < 100 {
+			break
+		}
+	}
+	var out []credits.ContractTx
+	for i := int(offset); i < int(offset+limit) && i < len(real)+p.rows; i++ {
+		if i < len(real) {
+			out = append(out, real[i])
+			continue
+		}
+		out = append(out, credits.ContractTx{ID: credits.TxID{Seq: 1, Index: int32(len(real) + p.rows - i)},
+			Kind: credits.KindCall, Target: p.token, Method: "transfer"})
+	}
+	return out, nil
+}
+
+func TestPauseMadeDuringALongPassIsRead(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	c.exit(t, 3)
+	c.due(t)
+	var read int64
+	e.L.Chain = padded{c.W.Chain(), c.W.Address(cert.TargetToken), 4500, &read}
+	e.refresh(t)
+	reading := func() {
+		t.Helper()
+		_, _, why, err := loops.BondClearOf(ctx, e.L, c.W.Identities[3].NodeWallet)
+		must(t, err)
+		if !strings.Contains(why, "reading") {
+			t.Fatal("the pass took one step:", why)
+		}
+	}
+	for read == 0 {
+		reading()
+	}
+	if read > 2100 {
+		t.Fatal("read in one step", read)
+	}
+	must(t, c.W.Token(1).PauseCall(ctx, "x"))
+	c.W.AdvanceCreditsBlocks(20)
+	c.jump(t, 0)
+	c.granted(t, e, 3)
+	c.granted(t, e, 3)
+	if read < 4000 {
+		t.Fatal("not read to the end", read)
+	}
+	raw, _, err := e.Store.Report("token-pauses")
+	must(t, err)
+	var st struct {
+		Open []struct {
+			Opener [32]byte `json:"opener"`
+		} `json:"open"`
+	}
+	must(t, json.Unmarshal(raw, &st))
+	if len(st.Open) != 1 || st.Open[0].Opener != c.W.Identities[1].NodeWallet {
+		t.Fatal("the pause was skipped", string(raw))
+	}
+}
+
+// Wallet 3's pause is ended by approvals; a member then repeats its approval. Two relayers read before and after.
+func TestSameAtWhateverTheReadingTime(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	a, b := c.Envs[0], c.Envs[1]
+	must(t, c.W.Token(3).PauseCall(ctx, "x"))
+	for _, i := range []int{0, 0, 1} {
+		c.jump(t, day)
+		must(t, c.W.Token(i).ApproveUnpause(ctx, 1, false))
+	}
+	c.jump(t, day)
+	must(t, c.W.Token(2).ApproveUnpause(ctx, 1, false))
+	c.exit(t, 3)
+	for _, e := range []*env{a, b} {
+		e.L.Ten.Registry = hashOnly{e.L.Ten.Registry}
+	}
+	c.jump(t, 40*day)
+	first := c.granted(t, a, 3)
+	c.jump(t, day)
+	must(t, c.W.Token(0).ApproveUnpause(ctx, 1, false))
+	c.jump(t, day)
+	second := c.granted(t, b, 3)
+	bond := c.bond(t, 3)
+	// paused for four days
+	want := (max(bond.ExitAtMs, bond.RemovedFromVaultAt) + 34*86_400_000 + 3_599_999) / 3_600_000 * 3_600_000
+	if first.Fields[2] != strconv.FormatInt(want, 10) || second.Fields[2] != first.Fields[2] {
+		t.Fatal(first.Fields[2], second.Fields[2], want)
+	}
+}
+
+// While Token's copy still holds the wallet, it can open a pause yet: nothing is fixed.
+func TestBondClearWaitsForTokensSet(t *testing.T) {
+	t.Parallel()
+	c := newProver(t, 4)
+	e := c.Envs[0]
+	c.exitTo(t, slices.DeleteFunc(slices.Clone(copyTargets), func(x cert.Target) bool { return x == cert.TargetToken }), 3)
+	c.due(t)
+	if _, ok, why := c.clearOf(t, e, 3); ok || why == "" {
+		t.Fatal("granted", why)
+	}
 }

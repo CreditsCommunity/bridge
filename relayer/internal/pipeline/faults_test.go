@@ -35,6 +35,7 @@ func TestNoHTTPSSignaturesArrivePosted(t *testing.T) {
 	for _, i := range []int{1, 2} {
 		must(t, r.nodes[i].p.PostStep(ctx))
 	}
+	r.w.AdvanceCreditsBlocks(1) // the posts' state rows
 	n.collect()
 	n.run()
 	if _, ok := r.w.Record(0); !ok || r.posts() != 2 {

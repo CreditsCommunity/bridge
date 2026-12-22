@@ -160,6 +160,7 @@ func (p *filePeers) Cert(_ context.Context, base string, t cert.Type, key string
 func (r *rig) post(from int, t cert.Type, key string, sig [65]byte) {
 	r.t.Helper()
 	must(r.t, r.w.Registry(from).Post(ctx, t, key, sig))
+	r.w.AdvanceCreditsBlocks(1) // a post counts once its state row is on the chain
 }
 
 // posts counts the post calls of Registry's history.

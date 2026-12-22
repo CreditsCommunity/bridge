@@ -4,7 +4,6 @@ import (
 	"context"
 	"math"
 	"strings"
-	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -15,26 +14,24 @@ import (
 
 // Methods of CsUsdcToken.
 const (
-	mBalanceOf       = "balanceOf"
-	mTotalSupply     = "totalSupply"
-	mOrdersApplied   = "getOrdersApplied"
-	mBurn            = "getBurn"
-	mBurnsFrom       = "getBurnsFrom"
-	mNextWithdrawal  = "getNextWithdrawalId"
-	mCredit          = "getCredit"
-	mCreditsFrom     = "getCreditsFrom"
-	mOpenCredits     = "getOpenCredits"
-	mDebits          = "getDebits"
-	mShortfalls      = "getShortfalls"
-	mTokenEpoch      = "getEpoch"
-	mFlag            = "getFlag"
-	mPause           = "getPause"
-	mVaultView       = "getVaultView"
-	mPauseCall       = "pause"
-	mApproveUnpause  = "approveUnpause"
-	mRegister        = "register"
-	pageTransactions = 100
-	maxHistoryPages  = 100 // past this a timed read is made instead of scanning further
+	mBalanceOf      = "balanceOf"
+	mTotalSupply    = "totalSupply"
+	mOrdersApplied  = "getOrdersApplied"
+	mBurn           = "getBurn"
+	mBurnsFrom      = "getBurnsFrom"
+	mNextWithdrawal = "getNextWithdrawalId"
+	mCredit         = "getCredit"
+	mCreditsFrom    = "getCreditsFrom"
+	mOpenCredits    = "getOpenCredits"
+	mDebits         = "getDebits"
+	mShortfalls     = "getShortfalls"
+	mTokenEpoch     = "getEpoch"
+	mFlag           = "getFlag"
+	mPause          = "getPause"
+	mVaultView      = "getVaultView"
+	mPauseCall      = "pause"
+	mApproveUnpause = "approveUnpause"
+	mRegister       = "register"
 )
 
 var tokenParams = []string{"bridgeFee", "minWithdrawal", "swapFee", "delayThreshold"}
@@ -154,7 +151,7 @@ type Token interface {
 
 type token struct {
 	conn
-	watch pauseWatch
+	watch PauseWatch
 }
 
 // NewToken is Token at addr, called by key; maxFee below 0.03 CS panics.
@@ -318,109 +315,25 @@ func (p PauseState) at(now int64) PauseState {
 	return p
 }
 
-// pauseWatch follows Token's call history for the calls after which getPause is read again.
-type pauseWatch struct {
-	mu    sync.Mutex
-	state *PauseState
-	// mark: every row at or before it is dealt with; seen: the calls above it that already caused a read
-	mark   credits.TxID
-	marked bool
-	seen   map[credits.TxID]bool
-}
-
-// atOrBefore orders transaction ids.
-func atOrBefore(a, b credits.TxID) bool { return a.Seq < b.Seq || a.Seq == b.Seq && a.Index <= b.Index }
-
 func (t *token) Pause(ctx context.Context) (PauseState, error) {
-	w := &t.watch
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	set, err := t.CopySet(ctx, -1)
-	if err != nil {
-		return PauseState{}, err
-	}
-	members := map[[32]byte]bool{}
-	for _, m := range set.Members {
-		members[m.NodeWallet] = true
-	}
-
-	// The history is read before the state: a call landing in between is found at the next cycle.
-	var (
-		triggers []credits.TxID
-		newest   credits.TxID
-		pending  *credits.TxID // the oldest relevant call without an outcome yet
-		any      bool
-	)
-	overrun := true
-	for page := 0; page < maxHistoryPages; page++ {
-		rows, err := t.node.ContractTxs(ctx, t.addr, int64(page)*pageTransactions, pageTransactions)
-		if err != nil {
-			return PauseState{}, err
-		}
-		reached := false
-		for _, row := range rows {
-			if w.marked && atOrBefore(row.ID, w.mark) {
-				reached = true
-				break
+	return t.watch.State(ctx, PauseSource{
+		Address: t.addr,
+		History: t.node,
+		Members: func(ctx context.Context) ([][32]byte, error) {
+			set, err := t.CopySet(ctx, -1)
+			var out [][32]byte
+			for _, m := range set.Members {
+				out = append(out, m.NodeWallet)
 			}
-			if !any {
-				newest, any = row.ID, true
+			return out, err
+		},
+		Read: func(ctx context.Context) (PauseState, error) {
+			s, err := t.timed(ctx, mPause, true)
+			if err != nil {
+				return PauseState{}, err
 			}
-			if row.Kind != credits.KindCall || row.Method != mPauseCall && row.Method != mApproveUnpause ||
-				!members[row.Source] {
-				continue
-			}
-			switch {
-			case row.Succeeded():
-				if !w.seen[row.ID] {
-					triggers = append(triggers, row.ID)
-				}
-			case row.State == credits.StatePending:
-				id := row.ID
-				pending = &id
-			}
-		}
-		// at start the state is read anyway: the newest page is enough to place the mark
-		if reached || len(rows) < pageTransactions || !w.marked {
-			overrun = false
-			break
-		}
-	}
-
-	if w.state == nil || len(triggers) > 0 || overrun {
-		s, err := t.timed(ctx, mPause, true)
-		if err != nil {
-			return PauseState{}, err
-		}
-		p, err := pauseState(s)
-		if err != nil {
-			return PauseState{}, err
-		}
-		w.state = &p
-	}
-
-	if w.seen == nil {
-		w.seen = map[credits.TxID]bool{}
-	}
-	for _, id := range triggers {
-		w.seen[id] = true
-	}
-	switch {
-	case pending != nil:
-		w.mark, w.marked = credits.TxID{Seq: pending.Seq, Index: pending.Index - 1}, true
-	case any:
-		w.mark, w.marked = newest, true
-	}
-	for id := range w.seen {
-		if w.marked && atOrBefore(id, w.mark) {
-			delete(w.seen, id)
-		}
-	}
-
-	now, err := t.Time(ctx)
-	if err != nil {
-		return PauseState{}, err
-	}
-	return w.state.at(now), nil
+			return pauseState(s)
+		},
+		Now: t.Time,
+	})
 }

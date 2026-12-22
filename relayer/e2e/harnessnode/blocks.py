@@ -429,6 +429,9 @@ class Chain:
                 spent = sum(u for s, _, u in outcome.emitted if s == address)
                 if any(s != address or u < 0 for s, _, u in outcome.emitted) or spent > balances.get(address, 0):
                     outcome = Outcome(False, error="emitted transaction not allowed")
+                # CS cannot move from a contract to a contract: the whole call fails (spec 13.1, contracts README)
+                elif any(t in self.contracts for _, t, _ in outcome.emitted):
+                    outcome = Outcome(False, error="emitted transaction to a contract")
             if not outcome.ok:                           # the API does not say why: the log does
                 print(f"harness node: {sci.method if sci else 'payable'} failed: {outcome.error}", flush=True)
             if outcome.ok:

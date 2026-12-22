@@ -308,9 +308,16 @@ func TestContractHistoryShowsCalls(t *testing.T) {
 	mintAndOrder(t, w, user(1), 100*usd, seq(2))
 	_, err := w.BurnForEvm(user(1), 10*usd, evmUser)
 	must(t, err)
-	rows, err := w.Chain().ContractTxs(ctx, w.Address(cert.TargetToken), 0, 10)
+	w.AdvanceCreditsBlocks(1) // the state row of the last call
+	all, err := w.Chain().ContractTxs(ctx, w.Address(cert.TargetToken), 0, 10)
 	must(t, err)
-	if len(rows) != 2 || rows[0].Method != "burnForEvm" || rows[0].Source != user(1) || !rows[0].Succeeded() ||
+	var rows []credits.ContractTx
+	for _, r := range all {
+		if r.Kind == credits.KindCall {
+			rows = append(rows, r)
+		}
+	}
+	if len(all) != 4 || len(rows) != 2 || rows[0].Method != "burnForEvm" || rows[0].Source != user(1) || !rows[0].Succeeded() ||
 		rows[1].Method != "relay" || *rows[1].Params[0].VString != "MintOrder" ||
 		*rows[0].Params[0].VBigDecimal != "10.000000" {
 		t.Fatalf("%+v", rows)

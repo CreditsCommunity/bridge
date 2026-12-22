@@ -3,6 +3,7 @@ package contracts
 import (
 	"context"
 	"math"
+	"strings"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -125,10 +126,22 @@ func (m *mint) ReportMintSigs(ctx context.Context, f cert.Fact, sigs [][65]byte)
 	if err != nil {
 		return "", err
 	}
-	if len(s) > maxMessage {
-		return "", unreadable(badAnswer("answer of %d bytes", len(s)))
+	if s != "mismatch" && !reportAnswer(s) {
+		return "", unreadable(badAnswer("reportMintSigs answered %q", clip(s)))
 	}
 	return s, nil
+}
+
+// reportAnswer is "ok <joined> <orphans>", each at most the members of a copy.
+func reportAnswer(s string) bool {
+	rest, ok := strings.CutPrefix(s, "ok ")
+	joined, orphans, two := strings.Cut(rest, " ")
+	if !ok || !two {
+		return false
+	}
+	j, jok := decimal(joined)
+	o, ook := decimal(orphans)
+	return jok && ook && j <= maxMembers && o <= maxMembers
 }
 
 func (m *mint) MintRecord(ctx context.Context, id uint64) (MintRecord, error) {

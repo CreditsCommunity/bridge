@@ -253,12 +253,14 @@ func TestTimedGetterFailsPlain(t *testing.T) {
 		t.Fatal("read again without a pause call")
 	}
 	must(t, w.Token(1).PauseCall(ctx, "test"))
+	w.AdvanceCreditsBlocks(1)
 	p, err = tk.Pause(ctx)
 	must(t, err)
 	if p.Kind != 1 || !p.HasBy || p.By != w.Identities[1].NodeWallet || w.TimedReads(0) != 2 {
 		t.Fatalf("pause %+v, %d reads", p, w.TimedReads(0))
 	}
 	must(t, w.Token(2).PauseCall(ctx, "second"))
+	w.AdvanceCreditsBlocks(1)
 	p, err = tk.Pause(ctx)
 	must(t, err)
 	if p.Kind != 2 {

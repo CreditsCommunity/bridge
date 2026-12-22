@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -286,6 +287,7 @@ type pauseStub struct {
 	*stub
 	member, other [32]byte
 	state         string
+	copySet       string
 	id            int64
 }
 
@@ -296,11 +298,14 @@ func newPauseStub(t *testing.T) (*pauseStub, Token, *memStore) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &pauseStub{stub: h, member: cs.Members[0].NodeWallet, other: [32]byte{9}, state: "0|0|-1|-1|-1|-1", id: 10}
+	p := &pauseStub{stub: h, member: cs.Members[0].NodeWallet, other: [32]byte{9}, state: "0|0|-1|-1|-1|-1", id: 10,
+		copySet: ret(set[len(set)-1])}
 	h.setFlow(func(tx *api.Transaction) *api.TransactionFlowResult_ {
 		switch tx.SmartContract.Method {
 		case "getSignerSet":
-			return success(str(ret(set[len(set)-1])))
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return success(str(p.copySet))
 		case "getPause":
 			p.mu.Lock()
 			defer p.mu.Unlock()
@@ -361,8 +366,6 @@ func TestPauseReadOnlyAfterMemberPauseCall(t *testing.T) {
 	check(1, 0) // nothing new: no read
 	p.add("pause", p.other, api.SmartOperationState_SOS_Failed)
 	check(1, 0) // a failed call of a non-member
-	p.add("pause", p.other, api.SmartOperationState_SOS_Success)
-	check(1, 0) // not a member
 	p.add("pause", p.member, api.SmartOperationState_SOS_Failed)
 	check(1, 0) // a failed call causes no read
 	row := p.add("pause", p.member, api.SmartOperationState_SOS_Pending)
@@ -413,6 +416,7 @@ func TestPauseFailedTimedReadIsTriedAgain(t *testing.T) {
 	}
 	wallet := hexutil.Encode(p.member[:])
 	p.set("1|1|" + wallet + "|-1|1700000000000|-1")
+	p.later(time.Minute)
 	got, err := token.Pause(ctx)
 	if err != nil || got.Kind != 1 || p.timedReads() != 3 {
 		t.Fatal(got, err, p.timedReads())

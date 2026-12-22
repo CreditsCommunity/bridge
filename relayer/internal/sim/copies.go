@@ -38,6 +38,8 @@ type callCtx struct {
 	caller [32]byte
 	now    int64
 	emits  []emission
+	// answer is the call's return value, when a test or a relayer reads it
+	answer string
 }
 
 type emission struct {

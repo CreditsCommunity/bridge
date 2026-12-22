@@ -57,6 +57,8 @@ type txInfo struct {
 	// payment: a transfer of CS to a payable contract
 	amount int64
 	data   []byte
+	// answer is what the call returned, kept in its state row
+	answer string
 }
 
 // exec runs one call on the contract t by from, atomically: a throw restores the state and answers a refusal.
@@ -110,6 +112,7 @@ func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx
 	for _, e := range c.emits {
 		w.cs[e.to] += e.units
 	}
+	tx.answer = c.answer
 	w.record(t, from, tx, true, fee)
 	return nil
 }

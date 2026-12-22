@@ -94,6 +94,9 @@ func ParticipationPayload(src cert.Target, epoch uint64, archive ParticipationAr
 	if err != nil {
 		return "", err
 	}
+	if st.Now.Unreadable[epoch] {
+		return "", missing("a successful call of Mint in the epoch, which cannot be read")
+	}
 	payload, built := st.Now.Built[epoch]
 	if !built {
 		return "", missing("the history of Mint for the epoch")
@@ -893,6 +896,9 @@ func (e *Env) derivePayout(ctx context.Context, acc contracts.Accounting, t0 int
 	x := h.Epochs[acc.Epoch]
 	if x == nil || x.Inputs == nil {
 		return nil, false, missing("the call that closed the epoch")
+	}
+	if x.Unreadable {
+		return nil, false, missing("a successful relay of Rewards after the epoch, which cannot be read")
 	}
 	// what Rewards shows now confirms the replay of ownerShare
 	params, err := e.Ten.Rewards.Params(ctx)

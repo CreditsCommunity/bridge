@@ -193,6 +193,9 @@ func TestConversionCreditCertified(t *testing.T) {
 	for _, e := range x.Envs {
 		e.refresh(t)
 		must(t, loops.CreditStep(ctx, e.L))
+		x.W.AdvanceCreditsBlocks(10) // the cursor passes what is applied once that is deep
+		e.refresh(t)
+		must(t, loops.CreditStep(ctx, e.L))
 		if v := e.cursor(t, store.CurNextCreditToCertify); v != 1 {
 			t.Fatal("cursor", v)
 		}
@@ -220,7 +223,13 @@ func TestCreditWindowFromExchangeWatermark(t *testing.T) {
 	x.relayCredit(t, 0, rec.Kind, rec.Wallet, rec.Amount, rec.Price)
 	e.refresh(t)
 	must(t, loops.CreditStep(ctx, e.L))
-	if !signed(256) || signed(257) || e.cursor(t, store.CurNextCreditToCertify) != 1 {
+	if !signed(256) || signed(257) {
+		t.Fatal(signed(256), signed(257))
+	}
+	x.W.AdvanceCreditsBlocks(10)
+	e.refresh(t)
+	must(t, loops.CreditStep(ctx, e.L))
+	if e.cursor(t, store.CurNextCreditToCertify) != 1 {
 		t.Fatal(signed(256), signed(257), e.cursor(t, store.CurNextCreditToCertify))
 	}
 }

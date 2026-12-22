@@ -282,7 +282,10 @@ settled.
   window and pause. A refusal gives no reason on a real node: it is sent again after 10 minutes, 1 hour, then daily, or
   at once on a new signature or a new set; a `bond` or `reserve` decision after a day or a new signature, with every
   signature. A relay of unknown outcome waits the same back-off. The state is in the store, so a restart changes none of
-  this. `done` and `stale` are final.
+  this. A `done` or `stale` answer of the relay itself is final.
+- **Done is provisional.** What `getCertDone` shows at the head, and an answer `applied`, `pending <ms>`, `received` or
+  `late`, is read again once the head of that reading is deep (`Deps.Depth`, `Deps.Head`), or at once when a block seen
+  uncertain since may have held it; `none` is sent again, also after a restart. At most 64 are read again a step.
 - **Waiting payouts.** A `Payout` answered `pending` with no date is unpaid: it stays queued, and is relayed again only
   when Exchange's `getBounds` shows a free claim slot (hourly when that cannot be read).
 - **Decisions.** `Deps.Decisions` gives the executed decisions read from Gov. A decision older than 14 days for a
@@ -478,7 +481,7 @@ them.
 **What a replay gives is taken only once a snapshot confirms it.** The replay collects the records asked and goes
 on until its state has a snapshot it did not have when the last record was found (by the contract's own clock,
 which a block time does not give), equal to the one the contract still shows
-or the relayer stored (every `Step` stores those of the four replayed contracts: 64 words of 32 bytes an hour,
+or the relayer stored and read again at depth (every `Step` stores those of the four replayed contracts: 64 words of 32 bytes an hour,
 about 25 MB a year as stored, some 40 MB of database). Until a contract has had a call in a later hour, or when a
 new relayer's history holds no hour it knows, the answer is `ErrUnverified` (wait and ask again, not a mismatch).
 The hashes of the state blocks are taken with the history; a record is dropped, and replayed again, if its block
@@ -491,7 +494,7 @@ from it, when
 - the history does not start at the deploy (`archive-gap`: the node does not hold the whole chain);
 - a row is unreadable or unknown, a state row has no call, or a call has two outcomes;
 - a call that succeeded on chain fails in the replay, or a replayed record or snapshot differs from the
-  contract's, from the archived one or (for `Rebuild`) from a peer's (`rebuild-mismatch`);
+  contract's or from the archived one (`rebuild-mismatch`; a peer's differing copy only raises `archive-peer-refused`);
 - the byte code does not hash to `replay.classes`.
 
 A call without a state row stops the replay before it, unless the node gives it as failed and it is more than

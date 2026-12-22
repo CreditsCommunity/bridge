@@ -36,7 +36,25 @@ type rig struct {
 	nodes []*node
 	// cut[i][j]: relayer i cannot fetch from relayer j.
 	cut map[[2]int]bool
+	// uncertain is the last uncertain block every relayer's watch has seen.
+	uncertain int64
 }
+
+// head is the node's last block.
+func (r *rig) head(context.Context) (int64, error) {
+	s, err := r.w.Chain().Sync(ctx)
+	return s.LastBlock, err
+}
+
+// rigDepth is deep 10 blocks below the head and more than 100 past an uncertain block, as a block watch is.
+type rigDepth struct{ r *rig }
+
+func (d rigDepth) SafeToSign(seq int64) bool {
+	head, err := d.r.head(ctx)
+	return err == nil && head-seq >= 10 && head-d.r.uncertain > 100
+}
+
+func (d rigDepth) Uncertain() int64 { return d.r.uncertain }
 
 type node struct {
 	r      *rig
@@ -119,6 +137,8 @@ func (n *node) build() {
 			PostAfter: config.Duration{Duration: 2 * time.Minute}},
 		MemberURLs: func() map[common.Address]string { return n.urls },
 		Decisions:  n.decisions,
+		Depth:      func() pipeline.Depth { return rigDepth{n.r} },
+		Head:       n.r.head,
 	})
 }
 

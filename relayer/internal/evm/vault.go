@@ -61,9 +61,12 @@ type ClaimEvent struct {
 	Amount *big.Int
 	Claim  *eip712.Claim
 	Sigs   [][65]byte
-	Queued bool
-	TxHash common.Hash
-	Block  uint64
+	// Undecoded: the transaction called claim on the vault but its signatures
+	// could not be read from the calldata. Its signers are unknown, not none.
+	Undecoded bool
+	Queued    bool
+	TxHash    common.Hash
+	Block     uint64
 }
 
 // QueuedClaim is an entry of the vault's queue.
@@ -419,7 +422,8 @@ func (r *vaultReader) ClaimEvents(ctx context.Context, from, to uint64) ([]Claim
 	}
 	indexes := map[payout]*big.Int{}
 	calls := map[common.Hash]txCall{}
-	// calldata is the claim call that transaction h made to the vault, if it did.
+	// calldata is the claim call that transaction h made to the vault, if it did;
+	// errUndecoded when it did and the call cannot be read.
 	calldata := func(h common.Hash) (*eip712.Claim, [][65]byte, error) {
 		c, ok := calls[h]
 		if !ok {
@@ -434,6 +438,9 @@ func (r *vaultReader) ClaimEvents(ctx context.Context, from, to uint64) ([]Claim
 		}
 		claim, sigs, err := DecodeClaimCall(c.Input)
 		if err != nil {
+			if method := vaultABI.Methods["claim"]; bytes.HasPrefix(c.Input, method.ID) {
+				return nil, nil, errUndecoded
+			}
 			return nil, nil, nil // another function of the vault
 		}
 		return &claim, sigs, nil
@@ -446,6 +453,8 @@ func (r *vaultReader) ClaimEvents(ctx context.Context, from, to uint64) ([]Claim
 	}
 	return out, nil
 }
+
+var errUndecoded = errors.New("evm: claim call does not decode")
 
 // payout names one payment from the queue: QueuedClaimPaid comes before the
 // Claimed of the same transaction and gives its queue index.
@@ -490,11 +499,15 @@ func (r *vaultReader) claimLog(ctx context.Context, l types.Log, block uint64, o
 		claim := q.Claim()
 		e.Queued, e.Kind, e.Amount, e.Claim = true, q.Kind, q.Amount, &claim
 		data, sigs, err := calldata(l.TxHash)
-		if err != nil {
+		undecoded := errors.Is(err, errUndecoded)
+		if err != nil && !undecoded {
 			return err
 		}
-		if data != nil && equalClaims(*data, claim) {
+		switch {
+		case data != nil && equalClaims(*data, claim):
 			e.Sigs = sigs
+		case data != nil || undecoded:
+			e.Undecoded = true
 		}
 	default: // Claimed
 		if len(l.Topics) != 3 || len(l.Data) != 64 || slices.ContainsFunc(l.Topics[2][:12], func(b byte) bool { return b != 0 }) {
@@ -528,13 +541,16 @@ func (r *vaultReader) claimLog(ctx context.Context, l types.Log, block uint64, o
 			break
 		}
 		data, sigs, err := calldata(l.TxHash)
-		if err != nil {
+		undecoded := errors.Is(err, errUndecoded)
+		if err != nil && !undecoded {
 			return err
 		}
-		switch {
-		case data != nil && fits(*data):
+		if data != nil && fits(*data) {
 			e.Claim, e.Sigs = data, sigs
-		case e.Kind == 0: // the vault allows no creditsTo and no fallback
+			break
+		}
+		e.Undecoded = undecoded || data != nil
+		if e.Kind == 0 { // the vault allows no creditsTo and no fallback
 			e.Claim = &eip712.Claim{WithdrawalID: e.ID, To: e.Paid, Amount: new(big.Int).Set(e.Amount)}
 		}
 	}

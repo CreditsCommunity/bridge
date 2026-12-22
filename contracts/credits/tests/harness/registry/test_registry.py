@@ -200,7 +200,7 @@ def test_get_relayer_inactive_since(deploy, clock):
         assert list(rec).index("inactiveSince") > list(rec).index("exitNonce") and rec["inactiveSince"] == 0
     assert list(r.relayer(0)) == ["id", "nodeWallet", "evmWallet", "evmSigner", "csReturn", "signatureUrl", "nodeApi",
                                   "status", "appliedAt", "bindNonce", "inactiveReasons", "version", "exitAt",
-                                  "exitNonce", "voteStart", "voteEnd", "inactiveSince", "keys", "slashId"]
+                                  "exitNonce", "voteStart", "voteEnd", "inactiveSince", "keys", "slashId", "listed"]
     assert r.relayer(0)["appliedAt"] == clock.now and r.relayer(0)["exitNonce"] == -1
 
 

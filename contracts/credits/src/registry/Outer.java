@@ -186,7 +186,8 @@ public class CsUsdcRegistry extends SmartContract {
     /**
      * Applies as a relayer (§5.8): evmWallet and evmSigner both sign Bind with the node wallet's nonce (0, or the floor
      * its compacted records left); no bond is checked here (the bond is Attest's `B`, read from Bonds). With 64 records
-     * taken the oldest Rejected record kept 7 days is evicted, else `limit`. Status Applied; in Normal the 14-day vote
+     * taken the oldest Rejected record kept 7 days is evicted, else `limit`. With 8 applications the new one cancels the
+     * oldest displaceable one (I-4, see Registry.displaceable), else `limit`. Status Applied; in Normal the 14-day vote
      * window opens. Returns the relayer id.
      */
     public long applyRelayer(String evmWallet, String evmSigner, String csReturn, String signatureUrl, String nodeApi,
@@ -210,7 +211,7 @@ public class CsUsdcRegistry extends SmartContract {
         if (registry.relayers.size() >= Registry.MAX) {
             registry.makeRoom(now, node);               // `limit` (checkNew) only when no victim can be compacted
         }
-        registry.checkNew(node, wallet, signer);
+        Relayer out = registry.checkNew(node, wallet, signer, now);
         Bind.verify(EVM_CHAIN_ID, bridge(), node, evmWallet, evmSigner, cs, registry.applyNonce(node), walletSig,
                 signerSig);
         Relayer r = registry.add(node, wallet, signer, cs, signatureUrl, nodeApi, version, walletSig, signerSig, now);
@@ -218,7 +219,13 @@ public class CsUsdcRegistry extends SmartContract {
             r.voteStart = now;
             r.voteEnd = now + Registry.VOTE_MS;
         }
+        if (out != null) {
+            registry.setStatus(out, Registry.CANCELLED, now);        // the path of cancelApplication
+        }
         fin(now, false);
+        if (registry.relayers.size() > Registry.MAX) {
+            throw Err.err("limit", "records");       // the displaced record could not be compacted (floors all raised)
+        }
         return r.id;
     }
 
@@ -384,6 +391,7 @@ public class CsUsdcRegistry extends SmartContract {
                 throw Err.err("done", "day");
             }
             ends[CONDITIONS].add(Cert.key(c), Cert.hashStruct(c));
+            registry.markListed(ids);
             if (day >= today - 1) {
                 boot.days.put(day, ids);
             }

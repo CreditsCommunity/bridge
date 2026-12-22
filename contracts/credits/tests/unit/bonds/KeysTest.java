@@ -105,13 +105,154 @@ final class KeysTest {
         return t;
     }
 
+    /** A full wallet table of rows that eviction never takes: each had a bond (lives 1). */
+    static byte[] bound2048() {
+        byte[] t = filled(CsUsdcBonds.Bonds.MAX_WALLETS, CsUsdcBonds.Bonds.WAL, 32);
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_WALLETS; i++) {
+            CsUsdcBonds.Recs.putInt(t, i * CsUsdcBonds.Bonds.WAL + 48, 1);
+        }
+        return t;
+    }
+
+    /** A full table of rows with a status alone, row i at statusSeq 1,000 + i (row 0 the lowest). */
+    static CsUsdcBonds.Bonds statusOnly() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        s.wallets = filled(CsUsdcBonds.Bonds.MAX_WALLETS, CsUsdcBonds.Bonds.WAL, 32);
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_WALLETS; i++) {
+            CsUsdcBonds.Recs.putLong(s.wallets, i * CsUsdcBonds.Bonds.WAL + 32, 1000 + i);
+        }
+        return s;
+    }
+
+    static byte[] row(CsUsdcBonds.Bonds s, int i) {
+        return java.util.Arrays.copyOf(java.util.Arrays.copyOfRange(s.wallets, i * CsUsdcBonds.Bonds.WAL,
+                (i + 1) * CsUsdcBonds.Bonds.WAL), 32);
+    }
+
+    /** I-1: a full table drops the status-only row with the lowest statusSeq, which becomes the floor. */
+    static void testFullTableEvictsLowestStatusOnlyRow() {
+        CsUsdcBonds.Bonds s = statusOnly();
+        CsUsdcBonds.Recs.putLong(s.wallets, 7 * CsUsdcBonds.Bonds.WAL + 32, 5);          // the lowest is row 7
+        byte[] old = row(s, 7);
+        byte[] node = Keys.key(2, 0);
+        s.walletRoom(node);
+        Check.eq(0L, s.statusFloor);                                                     // a check changes nothing
+        s.setStatusSeq(node, 9000);
+        Check.eq(CsUsdcBonds.Bonds.MAX_WALLETS, s.wallets.length / CsUsdcBonds.Bonds.WAL);
+        Check.eq(-1, s.wallet(old, false));
+        Check.eq(5L, s.statusFloor);
+        Check.eq(9000L, s.statusSeq(node));
+        Check.eq(5L, s.statusSeq(old));                                                  // N7: its old status never applies
+        Check.eq(5L, s.statusSeq(Keys.key(2, 99)));                                      // nor one of an unknown wallet
+        s.setStatusSeq(Keys.key(2, 1), 9001);                                            // the next: row 0, seq 1000
+        Check.eq(1000L, s.statusFloor);
+        // the floor never goes down: a new row with a seq below it is evicted next and leaves it
+        s.setStatusSeq(Keys.key(2, 2), 1001);                                            // evicts seq 1001 (row 1)
+        Check.eq(1001L, s.statusFloor);
+        s.setStatusSeq(Keys.key(2, 3), 9003);                                            // evicts wallet 2 (seq 1001)
+        Check.eq(1001L, s.statusFloor);
+        Check.eq(-1, s.wallet(Keys.key(2, 2), false));
+    }
+
+    /** A row with a nonce floor, a bond life or a slash mark is never evicted; with no other row, `limit` as before. */
+    static void testProtectedRowsAreNeverEvicted() {
+        CsUsdcBonds.Bonds s = statusOnly();
+        int w = CsUsdcBonds.Bonds.WAL;
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_WALLETS; i++) {
+            if (i % 3 == 0) {
+                CsUsdcBonds.Recs.putLong(s.wallets, i * w + 40, 1);
+            } else if (i % 3 == 1) {
+                CsUsdcBonds.Recs.putInt(s.wallets, i * w + 48, 1);
+            } else {
+                s.wallets[i * w + 52] = 1;
+            }
+        }
+        byte[] before = s.wallets.clone();
+        byte[] node = Keys.key(2, 0);
+        Check.throwsPrefix("limit", () -> s.walletRoom(node));
+        Check.throwsPrefix("limit", () -> s.setStatusSeq(node, 9000));
+        Check.isTrue(java.util.Arrays.equals(before, s.wallets), "a refusal changes nothing");
+        Check.eq(0L, s.statusFloor);
+        s.wallets[2047 * w + 52] = 0;                                                    // one unprotected row
+        CsUsdcBonds.Recs.putLong(s.wallets, 2047 * w + 40, 0);
+        CsUsdcBonds.Recs.putInt(s.wallets, 2047 * w + 48, 0);
+        byte[] victim = row(s, 2047);
+        s.setStatusSeq(node, 9000);
+        Check.eq(-1, s.wallet(victim, false));
+        Check.eq(3047L, s.statusFloor);
+    }
+
+    /** bindBond on a full table evicts a status-only row; the new row starts at the floor, so no old status applies. */
+    static void testBindOnFullTableStartsAtTheFloor() {
+        CsUsdcBonds.Bonds s = statusOnly();
+        CsUsdcBonds.Bond b = BondsTest.bound(s, 0, T0);
+        Check.eq(CsUsdcBonds.Bonds.MAX_WALLETS, s.wallets.length / CsUsdcBonds.Bonds.WAL);
+        Check.eq(1000L, s.statusFloor);
+        Check.eq(1000L, s.statusSeq(b.node));
+        Check.eq(1L, s.nextNonce(b.node));
+        // an inert bond withdrawn: its row says nothing the floor does not, so it goes
+        s.drop(b);
+        Check.eq(-1, s.wallet(b.node, false));
+        Check.eq(1000L, s.statusSeq(b.node));
+    }
+
+    /**
+     * One refundable bond recycled through 2,048 wallets that each had a status, bound and withdrawn at once, never
+     * locked: the rows left are status-only, so the full table still takes a new relayer's bond.
+     */
+    static void testRecycledBondCannotFillTheTable() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_WALLETS; i++) {
+            byte[] n = Keys.key(2, 10_000 + i);
+            s.setStatusSeq(n, 1 + i);
+            CsUsdcBonds.Bond b = BondsTest.bound(s, 10_000 + i, T0);
+            s.drop(b);
+        }
+        Check.eq(CsUsdcBonds.Bonds.MAX_WALLETS, s.wallets.length / CsUsdcBonds.Bonds.WAL);
+        Check.eq(0, s.keys.length);
+        CsUsdcBonds.Bond b = BondsTest.bound(s, 0, T0);
+        Check.eq(0, b.life);
+        Check.eq(1L, s.statusFloor);
+        Check.eq(CsUsdcBonds.Bonds.MAX_WALLETS, s.wallets.length / CsUsdcBonds.Bonds.WAL);
+    }
+
+    /** The status before or after the withdrawal: in both orders the wallet ends with a status-only row, lives from 0. */
+    static void testInertWithdrawAndStatusInBothOrders() {
+        for (boolean statusFirst : new boolean[] {true, false}) {
+            CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+            CsUsdcBonds.Bond b = BondsTest.bound(s, 0, T0);
+            byte[] n = b.node;
+            if (statusFirst) {
+                s.setStatusSeq(n, 7);
+            }
+            s.drop(b);
+            if (!statusFirst) {
+                Check.eq(0, s.wallets.length);                                       // nothing to keep: no row
+                s.setStatusSeq(n, 7);
+            }
+            Check.eq(CsUsdcBonds.Bonds.WAL, s.wallets.length);
+            Check.eq(7L, s.statusSeq(n));
+            Check.eq(0L, s.nextNonce(n));
+            Check.eq(0, s.keys.length);
+            s.pay(n, AMOUNT, T0);                                                    // a later life starts again at 0
+            Check.eq(0, s.bind(n, String.format("0x%040x", 1000), BondsTest.signer(1), Keys.key(9, 0), 0, T0, null).life);
+        }
+        // a locked life stays protected
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond b = BondsTest.bound(s, 0, T0);
+        s.setStatusSeq(b.node, 7);
+        b.locked = true;
+        s.drop(b);
+        Check.eq(1L, s.nextNonce(b.node));
+    }
+
     /** Review of Task 12, minor: bind checks both tables before it creates the wallet record or bumps the life. */
     static void testBindFullTablesChangeNothing() {
         // the wallet table full, the wallet absent
         CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
         byte[] node = Keys.key(2, 0);
         s.pay(node, AMOUNT, T0);
-        s.wallets = filled(CsUsdcBonds.Bonds.MAX_WALLETS, CsUsdcBonds.Bonds.WAL, 32);
+        s.wallets = bound2048();
         byte[] w0 = s.wallets.clone();
         byte[] k0 = s.keys.clone();
         Check.throwsPrefix("limit", () -> s.bind(node, String.format("0x%040x", 1000), BondsTest.signer(0), Keys.key(9, 0), 0, T0, null));
@@ -143,7 +284,7 @@ final class KeysTest {
     /** Review of Task 12, minor: status() checks the wallet table's room before it counts the seq in the window. */
     static void testStatusFullWalletTableChangesNothing() throws Exception {
         CsUsdcBonds x = new CsUsdcBonds();
-        x.bonds.wallets = filled(CsUsdcBonds.Bonds.MAX_WALLETS, CsUsdcBonds.Bonds.WAL, 32);
+        x.bonds.wallets = bound2048();
         byte[] w0 = x.bonds.wallets.clone();
         String fields = "5|1|" + CsUsdcBonds.Enc.of(Keys.key(2, 0)) + "|1|" + CsUsdcBonds.Enc.of(Keys.key(9, 0)) + "|0|0";
         CsUsdcBonds.Cert c = CsUsdcBonds.Cert.parse("RelayerStatus", fields, "", Keys.key(9, 9));
@@ -160,6 +301,28 @@ final class KeysTest {
         Check.eq(0L, x.statusWin.mask[0] | x.statusWin.mask[1] | x.statusWin.mask[2] | x.statusWin.mask[3]);
         Check.eq(0L, x.ends[CsUsdcBonds.STATUSES].count);
         Check.isTrue(java.util.Arrays.equals(w0, x.bonds.wallets), "wallets unchanged");
+    }
+
+    /**
+     * The replay of an evicted wallet's old status on a full table: `received`, counted on `statuses` once, nothing else
+     * changes and no row is made; getCertDone does not call it applied.
+     */
+    static void testEvictedWalletsOldStatusIsCountedNotApplied() throws Exception {
+        CsUsdcBonds x = new CsUsdcBonds();
+        x.bonds.wallets = statusOnly().wallets;
+        byte[] old = row(x.bonds, 0);
+        x.bonds.setStatusSeq(Keys.key(2, 0), 9000);                                      // evicts row 0 (seq 1000)
+        byte[] before = x.bonds.wallets.clone();
+        java.lang.reflect.Method m = CsUsdcBonds.class.getDeclaredMethod("status", CsUsdcBonds.Cert.class, String.class, long.class);
+        m.setAccessible(true);
+        for (long seq : new long[] {1000, 999}) {
+            String fields = seq + "|1|" + CsUsdcBonds.Enc.of(old) + "|1|" + CsUsdcBonds.Enc.of(Keys.key(9, 0)) + "|0|0";
+            CsUsdcBonds.Cert c = CsUsdcBonds.Cert.parse("RelayerStatus", fields, "", Keys.key(9, 9));
+            Check.eq("received", m.invoke(x, c, CsUsdcBonds.Cert.key(c), T0));
+        }
+        Check.eq(2L, x.ends[CsUsdcBonds.STATUSES].count);
+        Check.isTrue(java.util.Arrays.equals(before, x.bonds.wallets), "no row, no change");
+        Check.eq("received", x.getCertDone("RelayerStatus", CsUsdcBonds.Enc.encode(old) + ":1000"));
     }
 
     /**
@@ -200,8 +363,8 @@ final class KeysTest {
         s.setStatusSeq(node, 9);
         s.drop(b);
         Check.eq(keys0, s.keys.length);
-        Check.eq(9L, s.statusSeq(node));                           // N7 and the nonce floor (M5) survive the free
-        Check.eq(nonce + 1, s.nextNonce(node));
+        Check.eq(9L, s.statusSeq(node));                           // N7 survives the free; the row holds nothing else
+        Check.eq(0L, s.nextNonce(node));
         Check.eq(wallets0 + CsUsdcBonds.Bonds.WAL, s.wallets.length);
         // a wallet whose earlier life is listed keeps its record when a later inert life is freed
         byte[] n2 = Keys.key(2, 5);

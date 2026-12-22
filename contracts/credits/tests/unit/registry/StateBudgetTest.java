@@ -53,6 +53,7 @@ final class StateBudgetTest {
             r.reasons = 31;
             java.util.Arrays.fill(r.fseq, MAX);
             r.inSet = true;
+            r.listed = true;
             r.passedAt = MAX;
             r.outStart = MAX;
             r.retNonce = MAX;

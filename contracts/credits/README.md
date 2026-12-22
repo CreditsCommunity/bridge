@@ -824,6 +824,14 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
   (`Registry.enter`, Task 25) and rotation. Applications, cancels and rejections consume none (security review). The
   2,049th distinct key is `limit` on the rotation or activation (the application stays); a key already in a set is `address`
   as a new key and never counts twice. A key of a live record is refused too. `floors` is capped at 1,024 rows (oldest dropped).
+- **Displacement** (spec revision 9.11, final review I-4): in Normal, when 8 records are Applied, `applyRelayer` cancels the
+  oldest displaceable one, or is `limit: applications` as before when there is none. Displaceable: Applied, at least 3 days
+  since its `voteStart` (not `appliedAt`), never listed by an applied `ConditionsDay` (kept on the record, `listed`, a day older
+  than yesterday included) and no passed outcome. Oldest = smallest `voteStart`, then smallest id. Every check of the new
+  application, both `Bind` signatures included, passes first: a refused application displaces nobody. One per call. The displaced
+  record takes the path of `cancelApplication` (Cancelled, published, compacted, nonce floor and flags kept, key not consumed)
+  and may apply again at once. A full table of 64 records is no obstacle: the new record takes the displaced one's place.
+  Bootstrap and AwaitingVault are unchanged (`limit`; their records have no `voteStart`).
 - **Application lifetime** (SPEC-AMEND T38): an Applied record lapses (Cancelled, published, compacted, lazily in `begin`)
   at `voteEnd` + 90 days in Normal (the spec's bound for a vote with no outcome) and 30 days after applying in Bootstrap, `passedAt` + 90 days once an outcome passed (spec `activate`), freeing its slot of the 8; one open application per node wallet.
 - **Status counter**: every changed record is published once per call as a `RelayerStatus` with the next global seq, in id
@@ -835,7 +843,9 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
   from nonce 1; 64 in full, 256 older as hashes, members in a shared pool.
 - **Channels** (10 ends, table order): `sets` s, `slashes` t, `statuses` s, `flags.token|attest|tally|mint` t,
   `conditionsDays` t, `voteOutcomes` t, `decisions.registry` t.
-- **Getters** (JSON): `getRelayers`, `getRelayer(id)` (legacy keys that remain, `inactiveSince` included), `getBind(id, k)`,
+- **Getters** (JSON): `getRelayers`, `getRelayer(id)` (legacy keys that remain, `inactiveSince` included, and `listed` 0/1,
+  so a relayer can tell when a slot opens: `voteStart` + 3 days of an unlisted application with no passed outcome, that is
+  `getCertDone("VoteOutcome", "<id>:<voteStart>")` `none`; the getters do not show `passedAt`), `getBind(id, k)`,
   `getRelayerStatus(nodeWallet)`, `getSignerSet(nonce)` (-1 latest; an older nonce answers its hash), `getApplyNonce`,
   `getVersions`, `getState`, `getSnapshot`, `getChannels`, `getTime`.
 - **Bootstrap, genesis, activation** (Task 25; module `registry/Boot`):
@@ -903,7 +913,8 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
 - **Size** (Task 26): 88,025 B pruned with L6 (stream 89,563 B; the Task 25 base was 82,603 B, 80,972 B with L6): the three inputs
   and the status rules cost +5.7 KB, under the 90,000 B target without further levers. `Decisions` is not used: Registry's rule
   (a majority, no delay) is 80 lines in the Outer and `Decisions` would carry 3.7 KB of pending-list code it never needs.
-- **State** (`StateBudgetTest.testRegistryWorstCase`): 583,844 B (asserted bound 600,000 B; the floors rows are 146 B since the flag floors): 64 x 16 `Bind`s 247 KB, the
+  The displacement rule (revision 9.11) brought it to 88,856 B (stream 90,394 B) from 88,217 B.
+- **State** (`StateBudgetTest.testRegistryWorstCase`): 584,206 B (asserted bound 600,000 B; the floors rows are 146 B since the flag floors): 64 x 16 `Bind`s 247 KB, the
   2,048 keys and 1,024 floors rows 191 KB, 64 + 256 sets with their pool 104 KB, the bootstrap votes and ConditionsDay lists 7 KB,
   the windows, the 256 decision subjects and snapshots 29 KB.
 - **Bounds** (`tests/bounds/registry.py`): 64 records of 16 keys (8 founders and 56 activated), 64 earlier lives (2,047 keys),
@@ -950,9 +961,10 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
   locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
-  good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14):** the wallet record goes
-  with the last key of its wallet when no status arrived (`statusSeq` 0) and the wallet was never slashed, so a
-  bind/withdraw loop over fresh node wallets leaves nothing behind; the lost nonce floor is safe, since a later life
+  good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14, revision 9.11):** when
+  no key of the wallet is left, the life was never locked and the wallet was never slashed, the wallet record goes if its
+  `statusSeq` says no more than `statusFloor`, else its nonce floor and lives are cleared so a full table may evict it (a
+  refundable bond recycled through fresh wallets leaves only evictable rows); the lost nonce floor is safe, since a later life
   starts only by the node wallet's own `bindBond`, which sets the floor above its first nonce (an old `Bind` or `Leave`
   reaches a later life only if the node wallet itself binds again below it, and touches only its own bond). The wallet
   record is 53 B (`slashed` one byte). `getState` lists `unbonded` (members without a
@@ -960,7 +972,13 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   counts as unbound, Task 13). A second genesis is `done`
   before the hook.
 - **Statuses** (`RelayerStatus`, majority): applied when its `seq` is above the wallet's `statusSeq` (2,048 wallets,
-  kept after compaction, N7; seqs start at 1), also for a wallet with no bond. A locked bond mirrors it and starts
+  kept after compaction, N7; seqs start at 1), also for a wallet with no bond. **Full table** (revision 9.11, review I-1 of
+  I-4; 89,645 B): a new row takes the place of the row with the lowest `statusSeq` among those that hold nothing else (nonce
+  floor, lives and slashed mark 0: the wallet never bound); with none, `limit: wallets`. `statusFloor` keeps the highest
+  `statusSeq` ever evicted: a wallet with no row answers it and a new row starts at it, so no old status applies again (N7); a
+  status at or below it is counted (`received`) and not applied. So an honest wallet whose first status is delivered below the
+  floor binds and locks as usual, and Registry's next status (a higher `seq`) applies; if none ever follows, a locked bond is
+  released by the 180-day valve instead of 7 days after `Cancelled` or `Rejected`. A locked bond mirrors it and starts
   leaving on `Exiting`, `Exited`, `Rejected`, `Cancelled`, or `Slashed` without a slash here (H5); `Inactive` keeps the
   bond. An older `seq` is counted on its first receipt and answers `received` (spec §7.11), then `done` (the matrix
   check `superseded_seq` expects this for rows marked `superseding`; Review Focus 2 is read against §7.11); the `statuses`
@@ -1332,7 +1350,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 
 | Method | Returns | Answer or effect |
 |---|---|---|
-| `applyRelayer(String evmWallet, String evmSigner, String csReturn, String signatureUrl, String nodeApi, String version, String walletSig, String signerSig)` | `long` | Applies as a relayer: both `Bind` signatures with the node wallet's nonce; with 64 records taken the oldest Rejected one kept 7 days is evicted, else `limit`; one open application per node wallet. Status `Applied`; in Normal the 14-day vote window opens. Returns the relayer id. |
+| `applyRelayer(String evmWallet, String evmSigner, String csReturn, String signatureUrl, String nodeApi, String version, String walletSig, String signerSig)` | `long` | Applies as a relayer: both `Bind` signatures with the node wallet's nonce; with 64 records taken the oldest Rejected one kept 7 days is evicted, else `limit`; one open application per node wallet. With 8 applications, in Normal, cancels the oldest one that is 3 days old, never listed and not passed, else `limit`. Status `Applied`; in Normal the 14-day vote window opens. Returns the relayer id. |
 | `cancelApplication()` | `void` | Withdraws an application 7 days after applying: Cancelled and compacted (the nonce floor kept). |
 | `setSignatureUrl(String url)` | `void` | The https base URL where the caller's relayer publishes signatures and digests. |
 | `setRelayerReturn(String csReturn, String walletSig)` | `void` | A new csReturn, signed by the registered evmWallet as Bind over the current signer and nonce (D15); published. |
@@ -1343,8 +1361,8 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `updateStatus(long relayerId)` | `String` | an Active or Inactive relayer is Inactive while it has a reason, Active again once none is left. |
 | `post(String type, String key, String sigHex)` | `void` | records nothing; the call, read from the chain's transaction history, carries one certificate signature. |
 | `getState()` | `String` | {"state","blocked","statusSeq","setNonce","relayers","active","signerKeys"}: state 1 Bootstrap, 2 AwaitingVault, 3 Normal. |
-| `getRelayers()` | `String` | The relayer records by id, at most 100 (the legacy keys that remain, with inactiveSince). |
-| `getRelayer(long id)` | `String` | One relayer record, or "". |
+| `getRelayers()` | `String` | The relayer records by id, at most 100 (the legacy keys that remain, with inactiveSince, and listed 0/1). |
+| `getRelayer(long id)` | `String` | One relayer record, or "" (keys as in getRelayers, listed 0/1 included). |
 | `getBind(long id, int keyIndex)` | `String` | The latest Bind of key keyIndex (0 = the first) of relayer id, or "". |
 | `getRelayerStatus(String nodeWallet)` | `String` | The last RelayerStatus published for a node wallet (seq, relayerId, nodeWallet, status, csReturn, voteStart, voteEnd), or "". |
 | `getApplyNonce(String nodeWallet)` | `long` | The Bind nonce a node wallet signs now: its record's, else the floor its compacted record left, else 0. |
@@ -1386,6 +1404,12 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getFlag(String nodeWallet, int reason)` | `String` | on flags.tally: seq\|on\|at, all 0 for a flag never set (reason 4: divergence). |
 
 #### Rewards (`CsUsdcRewards`)
+
+A `Participation` entry with `done` above `expected` counts as `done = expected` (spec revision 9.11); it is not refused.
+Attest can certify it (`done` goes to the epoch of the call, `expected` is added at the first call of each UTC day: with `t0`
+inside a day, attesting on both boundary days gives 16 of 14), and a refusal would void Attest's part of the epoch for
+everybody. The channel records the source's payload as it is. Mint's payload cannot reach that state: a signature counts in
+the epoch of its mint, once per member and mint.
 
 | Method | Returns | Answer or effect |
 |---|---|---|
@@ -1555,8 +1579,18 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   records. A slash that shrinks the copy no longer lowers the bar of its own appeal: at N = 7 the victim counts and an `uphold` needs 5 of
   the other 6. An honest leaver raises the reserve bar by one until its `BondClear` applies (about 30 days). This **closes the delayed
   two-thirds attack** (wait 90 days, fabricate, uphold at the smaller N); Gov's 90-day departed rule stays but is no longer load-bearing.
-- **Open (I-4).** Registry's eight `Applied` slots can be held for the cost of fees (cancel and re-apply); deferred to the relayer phase
-  (spec §14.2 item 4).
+- **Application slots (I-4, closed in revision 9.11, with a limit).** Registry's eight `Applied` slots are still free to take, but
+  an unlisted application 3 days old gives way to a new one. Wallets are free, so an active attacker can displace its own
+  3-day-old records with new wallets: the rule turns a lockout into a race with known opening times (`voteStart` + 3 days). An
+  honest applicant that wins once and is listed within 3 days is safe.
+  A vote can pass in Tally before its `VoteOutcome` reaches Registry: until then `passedAt` is 0 and the record can be
+  displaced, so an applicant should meet the four conditions within 3 days of `voteStart` before relying on the vote. The late
+  outcome is refused (`state`): nothing is recorded or revived, and a new application is untouched; Tally has already counted it,
+  so `voteOutcomes` stays one record behind at Registry (as for an application cancelled with its outcome in flight). This
+  holds for **any** outcome in flight, also a failed one at `voteEnd`, one record each: a relayer comparing the two ends
+  discounts the outcomes of ids Registry no longer holds.
+  Also: from about 33 other records, the cancelled records of displaced wallets can fill the 64-slot mirrors of Attest, Tally
+  and Rewards (a `Cancelled` record is held 7 days), and an applicant whose status is refused `limit: mirror` cannot be listed.
 - **Claim slots (I-2).** Buys and conversions leave the last 256 of the 1,024 claim slots to rewards and returned asks; `cancelAsk`
   emits at once. A contract-owned maker could still take reserved slots through evictions (at least 10 CS each; spec §14.2 item 5).
 - **Parked minors.** See the final fix report.

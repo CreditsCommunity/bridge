@@ -5,7 +5,7 @@ from decimal import Decimal
 import certs
 import contract as cm
 import eip712
-from benv import (Env, Relayer, emitted, sig, REG, CHAIN, AMOUNT, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_SLASHED, RS_REJECTED,
+from benv import (Env, Relayer, consts, emitted, sig, REG, CHAIN, AMOUNT, RS_APPLIED, RS_ACTIVE, RS_INACTIVE, RS_EXITING, RS_SLASHED, RS_REJECTED,
                   RS_CANCELLED)
 
 CS = Decimal(AMOUNT)
@@ -483,3 +483,59 @@ def test_listed_inert_bond_keeps_keys(deploy, clock):
         assert b.c.get("getKey", cm.S(r.signer(0))).startswith(r.b58 + "|")
     withdraws(b, never)
     assert b.c.get("getKey", cm.S(never.signer(0))) == ""
+
+
+def full_table(deploy, clock):
+    """A build with 8 wallet rows, full: 3 founders' and 5 rows with a status alone (seqs 10 to 14)."""
+    b = Env(deploy, clock, c=deploy("CsUsdcBonds", consts(), patch=("int MAX_WALLETS = 2048;", "int MAX_WALLETS = 8;")))
+    b.genesis(b.founders(3))
+    squat = [Relayer(f"q{i}") for i in range(5)]
+    for i, q in enumerate(squat):
+        assert b.status(q, 10 + i, RS_APPLIED) == "applied"
+    assert b.c.get("getBounds").split("|")[3] == "8/8"
+    return b, squat
+
+
+def test_full_table_takes_a_bond_and_a_status_at_or_below_the_floor_is_counted_not_applied(deploy, clock):
+    """I-1 of the I-4 review: rows that hold a status alone are evicted, lowest seq first, so a full table still takes a
+    new relayer's bindBond. A status at or below the floor of a wallet that had no row is counted, never applied, also
+    after its bind; Registry's next status applies."""
+    b, squat = full_table(deploy, clock)
+    a, late = Relayer("new"), Relayer("late")
+    b.bonded(a)                                                          # evicts squat 0 (seq 10)
+    assert b.c.get("getBounds").split("|")[3] == "8/8" and b.bond(a)["statusSeq"] == "10"
+    counted = b.c.channels()["statuses:target"][0]
+    b.refused(b.status_cert(squat[0], 10, RS_APPLIED), "done")           # counted when it was applied
+    assert b.status(squat[0], 9, RS_APPLIED) == "received"               # never applied: at or below the floor
+    assert b.c.channels()["statuses:target"][0] == counted + 1
+    assert b.c.get("getCertDone", cm.S("RelayerStatus"), cm.S(f"{squat[0].b58}:10")) == "received"
+    assert b.c.get("getBounds").split("|")[3] == "8/8"
+    # the honest one: its Applied status (seq 8) arrives after the floor passed it, before and after its bind
+    assert b.status(late, 8, RS_APPLIED) == "received"
+    b.bonded(late)                                                       # evicts squat 1 (seq 11)
+    assert b.bond(late)["statusSeq"] == "11"
+    b.c.ok(late.node, "lockBond")
+    assert b.status(late, 7, RS_APPLIED) == "received"
+    assert b.bond(late)["status"] == "-1"
+    assert b.status(late, 30, RS_CANCELLED) == "applied"                 # Registry's next status
+    assert b.bond(late)["status"] == str(RS_CANCELLED)
+    clock.advance(days=7)
+    withdraws(b, late)
+
+
+def test_leave_bond_releases_a_bond_whose_leaving_status_was_missed(deploy, clock):
+    """A Cancelled below the floor never reaches the bond: the Polygon wallet's Leave signature starts the exit instead,
+    and withdrawBond pays 30 days later."""
+    b, _ = full_table(deploy, clock)
+    late = Relayer("late")
+    b.bonded(late)                                                       # evicts squat 0: the floor is 10
+    b.c.ok(late.node, "lockBond")
+    assert b.status(late, 7, RS_CANCELLED) == "received"
+    assert b.bond(late)["status"] == "-1"
+    clock.advance(days=8)
+    b.c.fails(late.node, "withdrawBond", prefix="time")                  # the missed Cancelled released nothing
+    b.leave(late)
+    clock.advance(days=30, ms=-1)
+    b.c.fails(late.node, "withdrawBond", prefix="time")
+    clock.advance(ms=1)
+    withdraws(b, late)

@@ -6,10 +6,17 @@ decisions (ownerShare, versions, block).
 Fourteen members: T = 7, the majority 8. Epoch 0 is [T0, T0 + 7 days); the last ended epoch is the only one accepted.
 Relayer i is key i, node wallet t-node-i, relayer id 100 + i, mirror slot i, csReturn y-cs-(100 + i).
 """
+import pathlib
+import sys
+
 import certs
 import contract as cm
 import rwenv
 from rwenv import (EPOCH, PPB, SRC_ATTEST, SRC_MINT, SRC_TALLY, K_ADMIT, K_BLOCK, K_PARAM, T0, DAY, setup)
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "attest"))
+
+import aenv  # noqa: E402
 
 
 def cs(i):
@@ -459,8 +466,43 @@ def test_owner_share_zero_emits_no_zero_line(deploy, clock):
     assert total == 14 * (PPB // 14)
 
 
-def test_participation_done_above_expected_is_state(deploy, clock):
+def test_participation_done_above_expected_is_clamped(deploy, clock):
+    """An entry with done above expected counts as expected (never refused: one member would void the source's epoch for
+    everybody); the other entries count as they are; the recorded hash is the source's."""
     y = setup(deploy, clock)
     y.epoch_end(0)
-    y.refused_cert(y.part_cert(0, SRC_MINT, {0: (11, 10), 1: (10, 10)}), "state")
-    assert y.participate(0, SRC_MINT, {0: (10, 10), 1: (10, 10)}) == "applied"
+    cert = y.part_cert(0, SRC_MINT, {0: (11, 10), 1: (10, 10), 2: (1, 0), 3: (7, 10)})
+    assert y.c.relay(y.relayer, cert) == "applied"
+    clock.advance(days=2)
+    assert y.close(0) == "done"
+    assert y.accounting(0)["eligible"] == 13                                       # all but 7/10 (nothing expected: eligible)
+
+
+def test_attest_participation_above_expected_is_accepted(deploy, clock):
+    """Attest credits `done` to the epoch of the call and adds `expected` at the first call of each UTC day: the epochs
+    start at 22:13 UTC here, so a member that attests after it on the first day and before it on the last one has 8 days
+    of done against 7 of expected. Rewards takes that payload as Attest certified it."""
+    y = setup(deploy, clock)
+    a = aenv.setup(deploy, clock)
+    boundary = T0 + EPOCH                                                          # the start of epoch 1
+
+    def submit(i):
+        a.attest(i, a.today, "conditions", "112:1111")
+        a.attest(i, a.today - 1, "participation", aenv.report(a.today - 1, [1, 2]))
+
+    clock.set(boundary - rwenv.HOUR)
+    submit(0)                                                                      # that day's expected: epoch 0
+    clock.set(boundary + 60_000)
+    submit(1)
+    for k in range(1, 8):
+        clock.set(boundary + k * DAY - rwenv.HOUR)
+        submit(1)
+    clock.set(T0 + 2 * EPOCH + 600_000)
+    submit(2)                                                                      # closes epoch 1 (10 minutes after its end)
+    epoch, source, _, payload = a.c.get("getParticipation", cm.L(1)).split("|", 3)
+    assert (epoch, source) == ("1", "5")
+    assert f"{cm.b58(a.node(1))}:16:14" in payload.split(",")
+    assert y.participate(1, SRC_ATTEST, {}, payload=payload) == "applied"
+    assert y.c.channels()["participation.attest:target"][0] == 1
+    assert y.close(1) == "done"
+    assert y.accounting(1)["eligible"] == 1                                        # relayer 1: 14 of 14

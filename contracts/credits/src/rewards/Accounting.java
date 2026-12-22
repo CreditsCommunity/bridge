@@ -137,9 +137,8 @@
                 if (k == null || in.put(k, new long[] {num(f[1], MAX_N), num(f[2], MAX_N)}) != null) {
                     throw Cert.bad();
                 }
-                if (in.get(k)[0] > in.get(k)[1]) {
-                    throw Err.err("state", "done above expected");
-                }
+                long[] v = in.get(k);
+                v[0] = Math.min(v[0], v[1]);                  // Attest may certify done above expected (boundary days)
             }
             Ep ep = ep(e);
             ep.sources |= bit;

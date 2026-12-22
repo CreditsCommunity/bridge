@@ -12,6 +12,8 @@ identical files.
 testdata/<contract>/<getter>.txt   one JSON object per line: {"args":[...],"type":...,"ret":...} or {"args":[...],"error":...}
 testdata/common/relay_<Type>.json  one relay (Mint: `mint`) call per certificate type, as sent, with its answer
 testdata/common/answers.json       one relay call per distinct answer word, thrown words included
+The "error" of a thrown call is the executor's text. It is NOT visible through a node, which answers status 1
+`call to contract failed` and nothing else: the entry says "visible_through_node": false.
 testdata/common/pause.json         the pause getter after each step of a pause
 """
 import argparse
@@ -70,7 +72,9 @@ class Capture:
                 if r["ok"]:
                     entry["answer"] = r["ret"]
                 else:
+                    # the executor's own text: a real node answers status 1 `call to contract failed` without it (Decision 36)
                     entry["error"] = r["error"]
+                    entry["visible_through_node"] = False
                 self.relays.append(entry)
             return r
         c.call = hooked
@@ -359,9 +363,11 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         get("Token", "getCertDone", cm.S("Burn"), cm.S(str(NONE_ID)))
         get("Exchange", "getCertDone", cm.S("BandDay"), cm.S("1"))
 
+    stages.run("the founders' statuses reach the copies", w.sim.pump)
+
     def trading():
         w.ask(seller, 1000, "0.05")
-        w.ask(seller, 500, "0.07")
+        w.ask(seller, 500, "0.055")
         vault.deposit(alice, 400, max_cs_price="0.06")
         vault.deposit(bob, 100)
         w.sim.pump()
@@ -372,7 +378,7 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         vault.claim(0)
         w.sim.pump()
         b["Exchange"].ok(seller, "cancelAsk", cm.L(1))
-        w.ask(seller, 500, "0.07")
+        w.ask(seller, 500, "0.055")
         everything()
         done_keys()
 

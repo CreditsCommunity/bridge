@@ -110,6 +110,14 @@ type VaultReader interface {
 	EpisodePausers(ctx context.Context, block uint64) ([][32]byte, error)
 	Paused(ctx context.Context, block uint64) (paused, full bool, err error)
 	MigrationTime(ctx context.Context, block uint64) (uint64, error)
+	// Actions are the vault's events of its Gov-approved actions of blocks from to to (inclusive), in chain order.
+	Actions(ctx context.Context, from, to uint64) ([]ActionEvent, error)
+	// Founders are the founders not removed, whether in the set or not.
+	Founders(ctx context.Context, block uint64) ([]common.Address, error)
+	// PendingCaps are the raises that wait for CHANGE_DELAY; an At of 0 is none.
+	PendingCaps(ctx context.Context, block uint64) (p PendingCaps, err error)
+	// HasCode reports whether a holds a contract.
+	HasCode(ctx context.Context, a common.Address, block uint64) (bool, error)
 }
 
 type vaultReader struct {

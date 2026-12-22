@@ -808,3 +808,24 @@ func TestRecordFactThenSig(t *testing.T) {
 		t.Fatalf("record %+v", got)
 	}
 }
+
+// Only the vault actions Gov approves may take another message at a nonce already signed.
+func TestReplaceVaultSigOnlyForGovActions(t *testing.T) {
+	s := open(t, newPath(t), ident())
+	for i, kind := range []string{"cap", "block", "migration", "gasparams", "mindeposit"} {
+		n := uint64(i + 1)
+		ok(t, s.RecordVaultSig(kind, n, h(3), sg(1)))
+		ok(t, s.ReplaceVaultSig(kind, n, h(4), sg(2)))
+		got, _, found, err := s.VaultSig(kind, n)
+		ok(t, err)
+		if !found || got != h(4) {
+			t.Fatal(kind, got)
+		}
+	}
+	for _, kind := range []string{"signerset", "unpause", "pause", "whitelist", "founderremoval",
+		"founderremovalcancel"} {
+		want(t, s.ReplaceVaultSig(kind, 1, h(4), sg(2)), ErrConflict)
+	}
+	ok(t, s.RecordVaultSig("signerset", 1, h(3), sg(1)))
+	want(t, s.ReplaceVaultSig("signerset", 1, h(4), sg(2)), ErrConflict)
+}

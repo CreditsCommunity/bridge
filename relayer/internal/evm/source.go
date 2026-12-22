@@ -29,6 +29,7 @@ type Source interface {
 	FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error)
 	CallContract(ctx context.Context, msg ethereum.CallMsg, block *big.Int) ([]byte, error)
 	BalanceAt(ctx context.Context, a common.Address, block *big.Int) (*big.Int, error)
+	CodeAt(ctx context.Context, a common.Address, block *big.Int) ([]byte, error)
 	TransactionByHash(ctx context.Context, h common.Hash) (*types.Transaction, bool, error)
 }
 
@@ -182,6 +183,11 @@ func (s *rpcSource) CallContract(ctx context.Context, msg ethereum.CallMsg, bloc
 func (s *rpcSource) BalanceAt(ctx context.Context, a common.Address, block *big.Int) (*big.Int, error) {
 	b, err := s.eth.BalanceAt(ctx, a, block)
 	return b, s.clean("balance", err)
+}
+
+func (s *rpcSource) CodeAt(ctx context.Context, a common.Address, block *big.Int) ([]byte, error) {
+	code, err := s.eth.CodeAt(ctx, a, block)
+	return code, s.clean("code", err)
 }
 
 func (s *rpcSource) TransactionByHash(ctx context.Context, h common.Hash) (*types.Transaction, bool, error) {

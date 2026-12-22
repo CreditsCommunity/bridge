@@ -117,6 +117,10 @@ func (f *fakeSource) BalanceAt(context.Context, common.Address, *big.Int) (*big.
 	return big.NewInt(0), nil
 }
 
+func (f *fakeSource) CodeAt(context.Context, common.Address, *big.Int) ([]byte, error) {
+	return nil, nil
+}
+
 func (f *fakeSource) TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error) {
 	return nil, false, ethereum.NotFound
 }

@@ -154,6 +154,15 @@ func (s source) BalanceAt(_ context.Context, a common.Address, _ *big.Int) (*big
 	return s.w.polBalance(a), nil
 }
 
+func (s source) CodeAt(_ context.Context, a common.Address, _ *big.Int) ([]byte, error) {
+	s.w.mu.Lock()
+	defer s.w.mu.Unlock()
+	if !s.w.noCode[a] {
+		return []byte{1}, nil
+	}
+	return nil, nil
+}
+
 func (s source) TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error) {
 	return nil, false, ethereum.NotFound
 }

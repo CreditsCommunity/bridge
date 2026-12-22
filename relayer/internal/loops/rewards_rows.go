@@ -2,10 +2,16 @@ package loops
 
 // The rows of a contract's history are what anyone sent it: a parameter may be a NaN, a map, or very large, and the
 // method name anything. Nothing of a row is kept as it came: each call is read at first sight into an rwCall, which
-// holds only what the replay uses, of the exact shape and bounded. A call of another shape keeps its id, kind and time.
+// holds only what the replay uses, of the exact shape and bounded. Only the calls the replay may need are kept while
+// their state row is not read: those of the methods below with arguments the contract's method takes. Of any other
+// call only that it succeeded at some time matters, and its state row says that.
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -13,13 +19,13 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // The methods the replay knows.
 const (
-	rwOtherCall uint8 = iota
-	rwRelayCall
+	rwRelayCall uint8 = iota + 1
 	rwCloseAccountingCall
 	rwMintMethod
 	rwReportMethod
@@ -30,12 +36,13 @@ const (
 	rwMaxType    = 32
 	rwMaxFields  = 2 << 10
 	rwMaxPayload = 16 << 10
-	rwMaxAmount  = 40
 	rwMaxBase58  = 44
 	rwMaxTxHex   = 66
 	rwSigHex     = 132
-	// rwMaxOpen bounds the calls kept while their state row is not read.
-	rwMaxOpen = 256
+	// rwMaxOpen bounds the calls kept while their state row is not read, and rwMaxOutcomes the state rows read ahead of
+	// their calls.
+	rwMaxOpen     = 256
+	rwMaxOutcomes = 8192
 )
 
 // rwMintArgs are the parameters of mint and reportMintSigs.
@@ -52,7 +59,8 @@ type rwCall struct {
 	TimeMs      int64
 	State       credits.TxState
 	Method      uint8
-	// Type, Fields and Payload of a relay that parses as a certificate.
+	// Type, Fields and Payload of a relay that parses as a certificate. A call with no Type, or a mint or report with no
+	// Args, cannot be read: if it succeeded, its epoch is not at hand.
 	Type, Fields, Payload string      `json:",omitempty"`
 	Epoch                 uint64      `json:",omitempty"` // of closeAccounting
 	Args                  *rwMintArgs `json:",omitempty"`
@@ -78,50 +86,86 @@ func anchorOf(r credits.ContractTx) rwAnchor {
 	return rwAnchor{ID: r.ID, StartTx: r.StartTx, Kind: r.Kind, Method: sha256.Sum256([]byte(r.Method)), Source: r.Source}
 }
 
-// parseCall reads a call row. The node's own word on its outcome is not taken: it waits for the state row.
-func parseCall(r credits.ContractTx) rwCall {
+// parseCall reads a call row of contract t; ok is false for a call the replay never needs. The node's own word on its
+// outcome is not taken: the call waits for its state row.
+func parseCall(r credits.ContractTx, t cert.Target) (rwCall, bool) {
 	c := rwCall{ID: r.ID, TimeMs: r.TimeMs, State: credits.StatePending}
-	switch r.Method {
-	case "relay":
+	switch {
+	case r.Method == "relay":
+		a, ok := stringParams(r, 4)
+		if !ok {
+			return c, false
+		}
 		c.Method = rwRelayCall
-		if a, ok := stringParams(r, rwMaxType, rwMaxFields, rwMaxPayload, -1); ok {
-			if ty, known := certTypeNamed(a[0]); known {
-				if _, err := cert.Parse(ty, a[1], a[2]); err == nil {
-					c.Type, c.Fields, c.Payload = ty.Name(), strings.Clone(a[1]), strings.Clone(a[2])
-				}
+		if ty, known := certTypeNamed(a[0]); known && len(a[1]) <= rwMaxFields && len(a[2]) <= rwMaxPayload {
+			if _, err := cert.Parse(ty, a[1], a[2]); err == nil {
+				c.Type, c.Fields, c.Payload = ty.Name(), strings.Clone(a[1]), strings.Clone(a[2])
 			}
 		}
-	case "closeAccounting":
-		c.Method = rwCloseAccountingCall
-		if len(r.Params) == 1 && r.Params[0] != nil && r.Params[0].VLong != nil && *r.Params[0].VLong >= 0 {
-			c.Epoch = uint64(*r.Params[0].VLong)
-		} else {
-			c.Method = rwOtherCall
+	case r.Method == "closeAccounting" && t == cert.TargetRewards && len(r.Params) == 1:
+		ep, ok := integer(r.Params[0])
+		if !ok || ep < 0 {
+			return c, false
 		}
-	case "mint":
+		c.Method, c.Epoch = rwCloseAccountingCall, uint64(ep)
+	case (r.Method == "mint" || r.Method == "reportMintSigs") && t == cert.TargetMint && mintShape(r.Params):
 		c.Method, c.Args = rwMintMethod, mintArgsOf(r)
-	case "reportMintSigs":
-		c.Method, c.Args = rwReportMethod, mintArgsOf(r)
+		if r.Method == "reportMintSigs" {
+			c.Method = rwReportMethod
+		}
+	default:
+		return c, false
 	}
-	return c
+	return c, true
 }
 
-// stringParams are string parameters no longer than max; a bound of -1 is for one that must be a string and is not
-// read.
-func stringParams(r credits.ContractTx, max ...int) ([]string, bool) {
-	if len(r.Params) != len(max) {
+// stringParams are n string arguments.
+func stringParams(r credits.ContractTx, n int) ([]string, bool) {
+	if len(r.Params) != n {
 		return nil, false
 	}
-	out := make([]string, len(max))
+	out := make([]string, n)
 	for i, p := range r.Params {
-		if p == nil || p.VString == nil || max[i] >= 0 && len(*p.VString) > max[i] {
+		if p == nil || p.VString == nil {
 			return nil, false
 		}
-		if max[i] >= 0 {
-			out[i] = *p.VString
-		}
+		out[i] = *p.VString
 	}
 	return out, true
+}
+
+// integer is an argument Java takes for a long.
+func integer(p *general.Variant) (int64, bool) {
+	switch {
+	case p == nil:
+	case p.VLong != nil:
+		return *p.VLong, true
+	case p.VLongBox != nil:
+		return *p.VLongBox, true
+	case p.VInt != nil:
+		return int64(*p.VInt), true
+	case p.VIntBox != nil:
+		return int64(*p.VIntBox), true
+	case p.VShort != nil:
+		return int64(*p.VShort), true
+	case p.VShortBox != nil:
+		return int64(*p.VShortBox), true
+	case p.VByte != nil:
+		return int64(*p.VByte), true
+	case p.VByteBox != nil:
+		return int64(*p.VByteBox), true
+	}
+	return 0, false
+}
+
+// mintShape reports that the arguments are of the types of mint and reportMintSigs.
+func mintShape(p []*general.Variant) bool {
+	if len(p) != 6 || slices.Contains(p, nil) {
+		return false
+	}
+	_, id := integer(p[0])
+	return id && p[1].VString != nil && p[2].VBigDecimal != nil && p[3].VBigDecimal != nil && p[4].VString != nil &&
+		p[5].VString != nil
 }
 
 func certTypeNamed(name string) (cert.Type, bool) {
@@ -133,35 +177,31 @@ func certTypeNamed(name string) (cert.Type, bool) {
 	return 0, false
 }
 
-// mintArgsOf reads the six parameters of mint and reportMintSigs; nil for another shape.
+// mintArgsOf reads the six arguments of mint and reportMintSigs, of the types of mintShape; nil if they cannot be read.
 func mintArgsOf(r credits.ContractTx) *rwMintArgs {
 	p := r.Params
-	if len(p) != 6 || p[0] == nil || p[1] == nil || p[2] == nil || p[3] == nil || p[4] == nil || p[5] == nil ||
-		p[0].VLong == nil || *p[0].VLong < 0 || p[1].VString == nil || len(*p[1].VString) > rwMaxBase58 ||
-		p[2].VBigDecimal == nil || len(*p[2].VBigDecimal) > rwMaxAmount ||
-		p[3].VBigDecimal == nil || len(*p[3].VBigDecimal) > rwMaxAmount ||
-		p[4].VString == nil || len(*p[4].VString) > rwMaxTxHex ||
-		p[5].VString == nil || len(*p[5].VString) > rwMaxWallets*rwSigHex {
+	id, _ := integer(p[0])
+	if id < 0 || len(*p[1].VString) > rwMaxBase58 || len(*p[4].VString) > rwMaxTxHex ||
+		len(*p[5].VString) > rwMaxWallets*rwSigHex {
 		return nil
 	}
 	to, err := base58.Decode(*p[1].VString)
 	if err != nil || len(to) != 32 {
 		return nil
 	}
-	amount, err := units.ParseCsUSDC(*p[2].VBigDecimal)
-	if err != nil {
+	amount, ok := decimalUnits(*p[2].VBigDecimal, rwMaxDeposit, true)
+	if !ok {
 		return nil
 	}
-	price, err := units.ParseCsUSDC(*p[3].VBigDecimal)
-	if err != nil {
+	price, ok := decimalUnits(*p[3].VBigDecimal, rwMaxPrice, false)
+	if !ok {
 		return nil
 	}
 	tx, err := hexutil.Decode(*p[4].VString)
 	if err != nil || len(tx) != 32 {
 		return nil
 	}
-	out := &rwMintArgs{ID: uint64(*p[0].VLong), To: [32]byte(to), Tx: [32]byte(tx), Amount: int64(amount),
-		Price: int64(price)}
+	out := &rwMintArgs{ID: uint64(id), To: [32]byte(to), Tx: [32]byte(tx), Amount: amount, Price: price}
 	for _, s := range strings.Split(*p[5].VString, "0x")[1:] {
 		b, err := hexutil.Decode("0x" + s)
 		if err != nil || len(b) != 65 || len(out.Sigs) == rwMaxWallets {
@@ -192,4 +232,51 @@ func mintFactOf(a *rwMintArgs) (cert.Fact, bool) {
 	}
 	f, err := cert.NewMint(a.ID, a.To, units.CsUSDC(a.Amount), units.Price(a.Price), a.Tx)
 	return f, err == nil
+}
+
+// rwOutcome is a state row: its id and whether the call succeeded.
+type rwOutcome struct {
+	StateTx credits.TxID
+	Success bool
+}
+
+// rwOutcomes are state rows read ahead, by their call. They are stored packed, 25 bytes each.
+type rwOutcomes map[credits.TxID]rwOutcome
+
+const rwOutcomeBytes = 25
+
+func (o rwOutcomes) MarshalJSON() ([]byte, error) {
+	out := make([]byte, 0, len(o)*rwOutcomeBytes)
+	put := func(id credits.TxID) {
+		out = binary.BigEndian.AppendUint64(out, uint64(id.Seq))
+		out = binary.BigEndian.AppendUint32(out, uint32(id.Index))
+	}
+	for call, x := range o {
+		put(call)
+		put(x.StateTx)
+		success := byte(0)
+		if x.Success {
+			success = 1
+		}
+		out = append(out, success)
+	}
+	return json.Marshal(out)
+}
+
+func (o *rwOutcomes) UnmarshalJSON(data []byte) error {
+	var raw []byte
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw)%rwOutcomeBytes != 0 {
+		return errors.New("loops: kept outcomes cut short")
+	}
+	get := func(b []byte) credits.TxID {
+		return credits.TxID{Seq: int64(binary.BigEndian.Uint64(b)), Index: int32(binary.BigEndian.Uint32(b[8:]))}
+	}
+	*o = rwOutcomes{}
+	for ; len(raw) > 0; raw = raw[rwOutcomeBytes:] {
+		(*o)[get(raw)] = rwOutcome{get(raw[12:]), raw[24] == 1}
+	}
+	return nil
 }

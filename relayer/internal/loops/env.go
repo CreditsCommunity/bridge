@@ -164,6 +164,8 @@ type Env struct {
 	// HistoryPages and HistoryRows bound one step's reading of a history the rewards are derived from (0: 20 pages of
 	// 100 rows).
 	HistoryPages, HistoryRows int
+	// HistoryOutcomes bounds the state rows read ahead of their calls that are kept (0: 8192).
+	HistoryOutcomes int
 
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
 }

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -96,7 +97,7 @@ func (e *env) openCalls(t *testing.T) int {
 	if len(raw) > 0 {
 		must(t, json.Unmarshal(raw, &s))
 	}
-	if len(raw) > 100<<10 {
+	if len(raw) > 600<<10 {
 		t.Fatalf("%d bytes stored", len(raw))
 	}
 	return len(s.Now.Open)
@@ -111,16 +112,19 @@ func TestMintHistoryWithParametersNobodyCanStore(t *testing.T) {
 	e.L.HistoryRows, e.L.HistoryPages = 4, 3
 	seqs := mintRows(t, c)
 	var rows []credits.ContractTx
-	for i, params := range junkParams() {
-		for j, method := range []string{"mint", "reportMintSigs", "relay", "closeAccounting", strings.Repeat("m", 100<<10)} {
-			call, outcome := junk(i*5+j, seqs[1], seqs[3], method, params...)
-			rows = append(rows, call, outcome)
+	sets := junkParams()
+	for k := range 10 {
+		for i, params := range sets {
+			for j, method := range []string{"mint", "reportMintSigs", "relay", "closeAccounting", strings.Repeat("m", 100<<10)} {
+				call, outcome := junk((k*len(sets)+i)*5+j, seqs[1], seqs[3], method, params...)
+				rows = append(rows, call, outcome)
+			}
 		}
 	}
 	e.L.Chain = junkChain{e.L.Chain, c.W.Address(cert.TargetMint), rows}
 	most := 0
 	payload, _ := c.signMintInSteps(t, e, func(int) { most = max(most, e.openCalls(t)) })
-	if all, _ := e.mintCounts(t); !strings.HasSuffix(source, "|"+payload) || most < 40 || all != 5 {
+	if all, _ := e.mintCounts(t); !strings.HasSuffix(source, "|"+payload) || most < 20 || all != 5 {
 		t.Fatalf("%d open, %d mints, %q of %q", most, all, payload, source)
 	}
 }
@@ -135,7 +139,7 @@ func TestMintHistoryWithMoreOpenCallsThanKept(t *testing.T) {
 	seqs := mintRows(t, c)
 	var rows []credits.ContractTx
 	for i := range 600 {
-		call, outcome := junk(i, seqs[1], seqs[3], "nothing")
+		call, outcome := junk(i, seqs[1], seqs[3], "relay", shortRelay()...)
 		rows = append(rows, call, outcome)
 	}
 	e.L.Chain = junkChain{e.L.Chain, c.W.Address(cert.TargetMint), rows}
@@ -170,5 +174,236 @@ func TestPayoutWhileTheHistoryCannotBeStored(t *testing.T) {
 	e.twice(t, loops.PayoutStep)
 	if got, _ := c.signed(t, 1, cert.Payout, "0:0"); got != want {
 		t.Fatalf("signed %q, Rewards %q, alarms %v", got, want, e.L.Alarms)
+	}
+}
+
+// shortRelay is a relay of the right shape that no contract takes.
+func shortRelay() []*general.Variant {
+	x := "x"
+	return []*general.Variant{{VString: &x}, {VString: &x}, {VString: &x}, {VString: &x}}
+}
+
+// countedChain counts the pages read of the history of contract at.
+type countedChain struct {
+	credits.Chain
+	at    [32]byte
+	pages *int
+}
+
+func (c countedChain) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if contract == c.at {
+		*c.pages++
+	}
+	return c.Chain.ContractTxs(ctx, contract, offset, limit)
+}
+
+// Thousands of calls whose outcomes all come late: the reading goes on once over them, whatever their order, also
+// when fewer outcomes are kept than there are calls.
+func TestMintHistoryWithThousandsOfLateOutcomes(t *testing.T) {
+	const calls = 3000
+	for name, x := range map[string]struct {
+		state       func(i int) int
+		kept, pages int
+	}{
+		"in the order of the calls": {func(i int) int { return i }, 0, 300},
+		"in the reverse order":      {func(i int) int { return calls - i }, 0, 300},
+		"more than are kept":        {func(i int) int { return i }, 100, 900},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, source := mintedEpoch(t)
+			e := c.Envs[0]
+			e.L.HistoryOutcomes = x.kept
+			seqs := mintRows(t, c)
+			var rows []credits.ContractTx
+			for i := range calls {
+				call, outcome := junk(i, seqs[1], seqs[3], "relay", shortRelay()...)
+				outcome.ID.Index = int32(10_000 + x.state(i))
+				rows = append(rows, call, outcome)
+			}
+			pages := 0
+			address := c.W.Address(cert.TargetMint)
+			e.L.Chain = countedChain{junkChain{e.L.Chain, address, rows}, address, &pages}
+			payload, steps := c.signMintInSteps(t, e, func(int) { e.openCalls(t) })
+			if all, _ := e.mintCounts(t); !strings.HasSuffix(source, "|"+payload) || all != 5 || pages > x.pages {
+				t.Fatalf("%d pages in %d steps, %d mints, %q of %q", pages, steps, all, payload, source)
+			}
+			t.Log(pages, "pages in", steps, "steps")
+		})
+	}
+}
+
+// rowsChain shows each row of the history as edit leaves it.
+type rowsChain struct {
+	credits.Chain
+	edit func(*credits.ContractTx)
+}
+
+func (c rowsChain) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	rows, err := c.Chain.ContractTxs(ctx, contract, offset, limit)
+	for i := range rows {
+		rows[i].Params = slices.Clone(rows[i].Params)
+		c.edit(&rows[i])
+	}
+	return rows, err
+}
+
+// decimalArg replaces parameter i of a mint call with what write makes of its text.
+func decimalArg(r *credits.ContractTx, i int, write func(string) string) {
+	text := write(*r.Params[i].VBigDecimal)
+	r.Params[i] = &general.Variant{VBigDecimal: &text}
+}
+
+// The contract takes the amounts in any form of a BigDecimal: another relayer's mint written with more zeros or an
+// exponent counts like ours.
+func TestMintHistoryWithOtherNumberForms(t *testing.T) {
+	t.Parallel()
+	c, source := mintedEpoch(t)
+	e := c.Envs[0]
+	forms := []func(string) string{
+		func(string) string { return "1E+2" },
+		func(s string) string { return s + "0" },
+		func(string) string { return "+1000000000e-7" },
+		func(string) string { return "0.1E3" },
+		func(string) string { return "100." },
+	}
+	n := 0
+	written := map[credits.TxID]int{}
+	e.L.Chain = rowsChain{e.L.Chain, func(r *credits.ContractTx) {
+		if r.Method != "mint" {
+			return
+		}
+		i, ok := written[r.ID]
+		if !ok {
+			i, written[r.ID] = n, n
+			n++
+		}
+		decimalArg(r, 2, forms[i%len(forms)])
+		decimalArg(r, 3, func(s string) string { return s + "000" })
+	}}
+	payload, _ := c.signMintInSteps(t, e, func(int) {})
+	if !strings.HasSuffix(source, "|"+payload) || n != 5 || alarmed(e, loops.AlarmParticipationDiffers) {
+		t.Fatalf("%d rewritten, %q of %q", n, payload, source)
+	}
+}
+
+// A mint that succeeded and cannot be read leaves the epoch not at hand: nothing is signed or contradicted.
+func TestMintHistoryWithACallNobodyCanRead(t *testing.T) {
+	t.Parallel()
+	for name, edit := range map[string]func(r *credits.ContractTx){
+		"mint": func(r *credits.ContractTx) {
+			if r.Method == "mint" {
+				decimalArg(r, 2, func(string) string { return "\u0661\u0660\u0660" }) // Java takes these digits
+			}
+		},
+		"report": func(r *credits.ContractTx) {
+			if r.Method == "reportMintSigs" {
+				x := "0X"
+				r.Params[5] = &general.Variant{VString: &x}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, 3)
+			for range 5 {
+				c.mint(t, 100_000_000)
+			}
+			// a report inside the epoch, and after it the call that closes it
+			signed := c.W.Sign(c.W.MintFact(4), 0, 1, 2)
+			for range 2 {
+				_, err := c.W.Mint(0).ReportMintSigs(ctx, signed.Fact, signed.Sigs)
+				must(t, err)
+				advanceTo(t, c.W, 1, 20*time.Minute)
+			}
+			deepen(c.W)
+			e := c.Envs[0]
+			e.L.Chain = rowsChain{e.L.Chain, edit}
+			for range 3 {
+				e.twice(t, loops.ParticipationStep)
+				c.W.AdvanceCreditsBlocks(12)
+			}
+			if p, ok := c.signed(t, e.I, cert.Participation, "0:9"); ok || alarmed(e, loops.AlarmParticipationDiffers) {
+				t.Fatalf("signed %q, alarms %v", p, e.L.Alarms)
+			}
+		})
+	}
+}
+
+// An outcome read ahead of the place reached is in doubt when its block is replaced, like any row read.
+func TestMintHistoryReplacedBetweenTheReadingAndTheOutcomes(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	e.freshEpoch(t) // the watch starts before the rows
+	for range 3 {
+		c.mint(t, 100_000_000)
+		e.freshEpoch(t) // and follows the chain
+	}
+	e.L.HistoryRows, e.L.HistoryPages = 50, 8
+	c.W.AdvanceCreditsBlocks(20)
+	seqs := mintRows(t, c)
+	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetMint), 0, 100)
+	must(t, err)
+	third := rows[slices.IndexFunc(rows, func(r credits.ContractTx) bool { return r.Method == "mint" })]
+	// calls made before the third mint, whose outcomes come after it, the first one's last
+	var junkRows []credits.ContractTx
+	for i := range 300 {
+		call, outcome := junk(i, seqs[1], seqs[2]+5, "relay", shortRelay()...)
+		junkRows = append(junkRows, call, outcome)
+	}
+	failed := true // the node first shows the third mint as failed
+	e.L.Chain = junkChain{rowsChain{e.L.Chain, func(r *credits.ContractTx) {
+		if failed && r.Kind == credits.KindState && r.StartTx == third.ID {
+			r.Success = false
+		}
+	}}, c.W.Address(cert.TargetMint), junkRows}
+	for i := 0; i < 5 && e.ahead(t) <= third.ID.Seq+1; i++ {
+		e.run(t, loops.ParticipationStep)
+	}
+	last, ahead := e.readTo(t, "rewards-inputs/mint"), e.ahead(t)
+	if last >= third.ID.Seq || ahead <= third.ID.Seq+1 {
+		t.Fatalf("read to %d, searched to %d, the mint in %d", last, ahead, third.ID.Seq)
+	}
+	failed = false
+	c.W.ReplaceCreditsBlock(third.ID.Seq + 1)
+	for range 4 {
+		c.W.AdvanceCreditsBlocks(1)
+		e.run(t, loops.ParticipationStep)
+	}
+	if all, epoch := e.mintCounts(t); all != 3 || epoch != 3 {
+		t.Fatalf("%d mints, %d of the epoch: the outcome read ahead was kept", all, epoch)
+	}
+}
+
+// ahead is the block the outcomes of Mint's calls were searched up to.
+func (e *env) ahead(t *testing.T) int64 {
+	t.Helper()
+	raw, _, err := e.Store.Report("rewards-inputs/mint")
+	must(t, err)
+	var s struct {
+		Now struct {
+			Ahead struct{ Row struct{ ID credits.TxID } }
+		}
+	}
+	if len(raw) > 0 {
+		must(t, json.Unmarshal(raw, &s))
+	}
+	return s.Now.Ahead.Row.ID.Seq
+}
+
+// An epoch closed by a call the replay has no use for is closed for it too: that the call succeeded is enough.
+func TestMintEpochClosedByAnyCall(t *testing.T) {
+	t.Parallel()
+	c, source := mintedEpoch(t)
+	e := c.Envs[0]
+	e.L.Chain = rowsChain{e.L.Chain, func(r *credits.ContractTx) {
+		if r.Method == "reportMintSigs" { // the call that closed the epoch
+			r.Method, r.Params = "payable", nil
+		}
+	}}
+	payload, _ := c.signMintInSteps(t, e, func(int) {})
+	if !strings.HasSuffix(source, "|"+payload) {
+		t.Fatalf("%q of %q", payload, source)
 	}
 }

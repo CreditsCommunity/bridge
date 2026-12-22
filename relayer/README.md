@@ -189,3 +189,12 @@ connection of the call in progress.
   `ErrGetterFailed`, never data. `ReadSigned` is paid and is only for the getters that read the block time.
 - **Answers** are bounded (32 MiB, 2^18 elements or bytes per list or string, 64 levels of nesting) and checked;
   `Blocks` returns the blocks from `from` downwards, `ContractTxs` the newest transactions first, at most 100 each.
+## Polygon sources
+
+`internal/evm` reads Polygon through at least 2 RPC providers (`polygon.rpc`); what it returns is what gets minted.
+Only blocks up to the lowest `finalized` one are read, never `latest`, and every source must agree on block hashes,
+logs and call results. `ErrDisagree` (also matched by `ErrBadData`, an answer that cannot be true) is the alarm;
+`ErrUnavailable` means a source did not answer and nothing was concluded. Log index numbers only order the logs and
+are not compared. Errors name the provider's host, never the URL (it may carry an API key) or the provider's message;
+redirects are not followed, so configure the final URL. Each provider must report block headers whose hash matches
+their fields.

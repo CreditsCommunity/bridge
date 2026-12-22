@@ -612,3 +612,139 @@ func seq(n int) []int {
 	}
 	return out
 }
+
+// resolve settles the mismatch of deposit id for this world's data by a conflict decision of Gov.
+func (c *cluster) resolve(t *testing.T, id uint64) {
+	t.Helper()
+	own := c.W.MintFact(id).StructHash(c.W.Bridge())
+	p, err := c.W.Gov(0).Propose(ctx, "conflict", strconv.FormatUint(id, 10), hexutil.Encode(own[:]))
+	must(t, err)
+	for i := range 3 {
+		_, err := c.W.Gov(i).Vote(ctx, p, true)
+		must(t, err)
+	}
+	c.jump(t, 14*24*time.Hour+time.Hour)
+	_, err = c.W.Gov(0).Execute(ctx, p)
+	must(t, err)
+	d, _, err := c.W.Gov(0).Decision(ctx, p)
+	must(t, err)
+	if _, err := c.W.Mint(0).Relay(ctx, c.W.Sign(d.Fact(), 0, 1)); err != nil {
+		t.Fatalf("conflict: %v (%s)", err, c.W.LastRefusal())
+	}
+	c.W.AdvanceCreditsBlocks(deepBlocks)
+}
+
+// Mint opens one mismatch at a time: the reports taken while another is open raise nothing, and nothing looks at them
+// again when it ends. They are sent again then.
+func TestSecondForgedMintOpensAfterTheFirstIsResolved(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.W.Deposit(user(1), 100*usd, 0)
+	c.W.Deposit(user(2), 100*usd, 0)
+	c.finalize()
+	c.forge(t, 0, 0, 1)
+	c.forge(t, 1, 0, 1)
+	for _, i := range []int{0, 1, 0} {
+		must(t, witness(t, c.Envs[i], false))
+	}
+	m, open, err := c.W.Mint(0).Mismatch(ctx)
+	must(t, err)
+	if !open || m.DepositID != 0 || c.reports(t, 0) != 2 || c.reports(t, 1) != 2 {
+		t.Fatal(open, m.DepositID, c.reports(t, 0), c.reports(t, 1))
+	}
+	// while the first is open, nothing is sent again
+	c.jump(t, 25*time.Hour)
+	for _, i := range []int{0, 1} {
+		must(t, witness(t, c.Envs[i], false))
+	}
+	if c.reports(t, 0) != 2 || c.reports(t, 1) != 2 {
+		t.Fatal(c.reports(t, 0), c.reports(t, 1))
+	}
+	c.resolve(t, 0)
+	for _, i := range []int{0, 1} {
+		c.Envs[i].start(t) // a restart in between
+		must(t, witness(t, c.Envs[i], false))
+	}
+	m, open, err = c.W.Mint(0).Mismatch(ctx)
+	must(t, err)
+	if !open || m.DepositID != 1 {
+		t.Fatal("the second did not open", open, m.DepositID)
+	}
+	c.W.AdvanceCreditsBlocks(deepBlocks)
+	must(t, witness(t, c.Envs[0], false))
+	if c.reports(t, 0) != 3 {
+		t.Fatal("sent again", c.reports(t, 0))
+	}
+}
+
+// noBit is a node whose record of a mint carries no member's bit: the block with the report was replaced.
+type noBit struct{ mintAdapter }
+
+func (n noBit) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	r, err := n.mintAdapter.MintRecord(ctx, id)
+	r.OtherMask = 0
+	return r, err
+}
+
+// An accepted report that the record does not show once the acceptance is deep is sent again, after the back-off.
+func TestAcceptedReportLostWithItsBlock(t *testing.T) {
+	t.Parallel()
+	c := forged(t)
+	e := c.Envs[2]
+	must(t, witness(t, e, true))
+	lost := func() {
+		t.Helper()
+		must(t, e.L.Refresh(ctx))
+		e.L.Ten.Mint = noBit{e.Ten.Mint}
+		must(t, loops.ReportMintStep(ctx, e.L))
+	}
+	c.W.AdvanceCreditsBlocks(5)
+	lost()
+	if c.reports(t, 2) != 1 {
+		t.Fatal("before the acceptance is deep", c.reports(t, 2))
+	}
+	c.W.AdvanceCreditsBlocks(deepBlocks)
+	lost()
+	if c.reports(t, 2) != 1 {
+		t.Fatal("within the back-off", c.reports(t, 2))
+	}
+	c.jump(t, 11*time.Minute)
+	lost()
+	c.W.AdvanceCreditsBlocks(2)
+	if c.reports(t, 2) != 2 {
+		t.Fatal(c.reports(t, 2))
+	}
+}
+
+// history is a node whose Mint history fails (err) or never ends.
+type history struct {
+	credits.Chain
+	err error
+}
+
+func (h history) ContractTxs(_ context.Context, _ [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if h.err != nil {
+		return nil, h.err
+	}
+	rows := make([]credits.ContractTx, limit)
+	for i := range rows {
+		rows[i] = credits.ContractTx{ID: credits.TxID{Seq: 1<<50 - offset - int64(i)}}
+	}
+	return rows, nil
+}
+
+func TestHistoryScanNeverStopsTheReports(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []error{errors.New("connection refused"), nil} {
+		c := forged(t)
+		e := c.Envs[2]
+		must(t, e.L.Refresh(ctx))
+		must(t, loops.DepositStep(ctx, e.L))
+		e.L.Chain = history{e.L.Chain, failure}
+		err := loops.ReportMintStep(ctx, e.L)
+		c.W.AdvanceCreditsBlocks(2)
+		if failure != nil && !errors.Is(err, failure) || failure == nil && err != nil || c.reports(t, 2) != 1 || !e.alarm("mint-history-incomplete") {
+			t.Fatal(err, c.reports(t, 2), e.L.Alarms)
+		}
+	}
+}

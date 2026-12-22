@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -26,9 +25,6 @@ const (
 	creditWindow = 256
 	// creditsPassed bounds the applied credits one CreditStep passes.
 	creditsPassed = 1024
-	// exchangeBudget is the time after which a step takes on no further record.
-	exchangeBudget = 30 * time.Second
-
 	// debitRange is the most debits of one certificate.
 	debitRange = 64
 	// debitWindowMs closes a range: it holds the debits made within this time of its first one. The ids, the times and
@@ -73,7 +69,7 @@ func CreditStep(ctx context.Context, e *Env) error {
 	}
 	var errs []error
 	start := e.Clock.Now()
-	for id := cursor; id-cursor < creditWindow && e.Clock.Now().Sub(start) <= exchangeBudget; id++ {
+	for id := cursor; id-cursor < creditWindow && e.Clock.Now().Sub(start) <= stepBudget; id++ {
 		stop, err := e.credit(ctx, id, book)
 		if err != nil {
 			errs = append(errs, err)
@@ -107,7 +103,7 @@ func (e *Env) credit(ctx context.Context, id uint64, book *deliveryBook) (stop b
 		return true, nil
 	case errors.Is(err, archive.ErrArchiveGap), errors.Is(err, archive.ErrRebuildMismatch):
 		// ids are apart from each other in Exchange: one that cannot be read does not hold the later ones
-		return false, e.unreadable(err, id)
+		return false, e.archiveError(err, id)
 	case err != nil:
 		return true, fmt.Errorf("loops: credit %d: %w", id, err)
 	case rec.Credit == nil || !e.Health.SafeToSign(rec.Seq):
@@ -145,17 +141,6 @@ func (e *Env) credit(ctx context.Context, id uint64, book *deliveryBook) (stop b
 		book.queue(c.Wallet, id)
 	}
 	return false, nil
-}
-
-// unreadable raises the critical alarm of an archive that cannot give a record.
-func (e *Env) unreadable(err error, id uint64) error {
-	switch {
-	case errors.Is(err, archive.ErrArchiveGap):
-		e.alarm(archive.AlarmArchiveGap, "critical", true, "id", id, "error", err)
-	case errors.Is(err, archive.ErrRebuildMismatch):
-		e.alarm(archive.AlarmRebuildMismatch, "critical", true, "id", id, "error", err)
-	}
-	return fmt.Errorf("loops: record %d: %w", id, err)
 }
 
 // DebitStep signs the ExchangeDebits that starts at Token's next debit id, once its range is closed: 64 debits, a
@@ -231,7 +216,7 @@ func (e *Env) debitRange(ctx context.Context, next uint64) (f cert.Fact, seq int
 		case errors.Is(err, archive.ErrNotFinal):
 			return f, 0, false, nil
 		case err != nil:
-			return f, 0, false, e.unreadable(err, id)
+			return f, 0, false, e.archiveError(err, id)
 		case rec.Debit == nil || !e.Health.SafeToSign(rec.Seq):
 			return f, 0, false, nil
 		}

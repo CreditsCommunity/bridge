@@ -40,9 +40,11 @@ const (
 	AlarmMintDiffers    = "mint-differs"    // Mint minted other data than the deposit's
 	AlarmMintUnreported = "mint-unreported" // Mint evicted the record before the evidence was on it
 	AlarmMintListFull   = "mint-list-full"  // no room for another differing mint
-	AlarmOrderDiffers   = "order-differs"
-	AlarmOrderMissing   = "order-missing" // Mint no longer holds the order and the archive lacks it
-	AlarmCertConflict   = pipeline.AlarmCertConflict
+	// AlarmHistoryIncomplete: Mint's history is not scanned through, so a resolved conflict may not be known yet.
+	AlarmHistoryIncomplete = "mint-history-incomplete"
+	AlarmOrderDiffers      = "order-differs"
+	AlarmOrderMissing      = "order-missing" // Mint no longer holds the order and the archive lacks it
+	AlarmCertConflict      = pipeline.AlarmCertConflict
 )
 
 // StoreAPI is what the loops keep in the relayer's store; *store.Store is one.
@@ -58,6 +60,10 @@ type StoreAPI interface {
 	Intent(key string, hash [32]byte, atMs int64) (bool, error)
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
+	RecordWithdrawal(w store.Signed) error
+	SignedWithdrawal(id uint64) (store.Signed, bool, error)
+	SetClaimed(id uint64) error
+	Unpaid() ([]uint64, error)
 }
 
 // Records is the archive of the source records; *archive.Archive is one. It gives final records only.
@@ -113,6 +119,8 @@ type Env struct {
 	Log       *slog.Logger
 	// Records is filled by the archive's Step, which the cycle runs before the loops that read it.
 	Records Records
+	// MemberURLs maps a member's signer to its signatureUrl.
+	MemberURLs func() map[common.Address]string
 
 	// Refreshed each cycle; all zero after a failed Refresh.
 	View      CycleView

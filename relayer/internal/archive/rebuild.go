@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 )
 
 // the most records one rebuild reads
@@ -208,6 +211,13 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, stri
 	return out, nil
 }
 
+const (
+	peerWait = 5 * time.Second
+	// peersBudget bounds what a record taken from the history waits for the peers: their copies only raise an alarm
+	// then. Rebuild, where a differing copy is a mismatch, has none, but waits for a silent peer once.
+	peersBudget = 15 * time.Second
+)
+
 // crossCheck compares what a replay gave with every other copy there is.
 func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error {
 	// the contract has at least as long a history as was replayed: it has made the newest record
@@ -219,6 +229,12 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 		if len(l) == 0 {
 			return a.mismatch(fmt.Sprintf("%s %d: the contract has not made it", h.src, h.next-1))
 		}
+	}
+	peers, down := ctx, map[string]bool{}
+	if !strict {
+		var cancel context.CancelFunc
+		peers, cancel = context.WithTimeout(ctx, peersBudget)
+		defer cancel()
 	}
 	for id, r := range h.got {
 		leaf, err := r.Leaf(a.o.Bridge)
@@ -254,23 +270,27 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 		if id < h.from || id > h.to {
 			continue
 		}
-		for _, url := range a.o.PeerURLs() {
-			f, err := a.peers.Archive(ctx, url, string(h.src), id)
-			if err != nil {
-				continue // a peer that has none, or cannot be read, says nothing
-			}
+		var found error
+		publish.Ask(peers, a.o.PeerURLs(), down, peerWait, func(ctx context.Context, url string) (publish.ArchiveFile, error) {
+			return a.peers.Archive(ctx, url, string(h.src), id)
+		}, func(url string, f publish.ArchiveFile) bool {
 			peer, err := decode(h.src, id, f.Record)
 			d := true
 			if err == nil {
 				d, err = differs(peer)
 			}
 			if err == nil && !d {
-				continue
+				return false
 			}
 			if strict {
-				return a.mismatch(fmt.Sprintf("%s %d: a peer serves another record", h.src, id))
+				found = a.mismatch(fmt.Sprintf("%s %d: a peer serves another record", h.src, id))
+				return true
 			}
 			a.o.Alarm(AlarmPeerRecord, false, fmt.Sprintf("%s %d: the copy of %s is refused", h.src, id, url))
+			return false
+		})
+		if found != nil {
+			return found
 		}
 	}
 	return nil

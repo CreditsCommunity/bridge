@@ -1622,7 +1622,9 @@ node wallet that deposited; members, past members and slashed bonds are never ev
 its wallet record when no key is left, whenever its record goes (withdrawn, evicted), **locked or not**; before, one free `lockBond`
 call made them permanent, and 128 such lives (all CS returned) filled the 2,048-key table for good. The argument of `free` holds
 unchanged: no key of such a life was ever in an applied copy, so no certificate counted it and no real `FalseClaim` can name it. Keys of
-a listed or slashed life stay (M1). **Full wallet table** (revision 9.11): Bonds keeps a row (`statusSeq`, nonce floor, lives,
+a listed or slashed life stay (M1). Revision 9.11: a wallet record whose last key goes with a never-locked life of a never-slashed
+wallet is removed if its `statusSeq` says no more than `statusFloor`, else its nonce floor and lives are cleared, so it holds a
+status alone (else one refundable bond recycled through fresh wallets would fill the table with rows never evicted). **Full wallet table** (revision 9.11): Bonds keeps a row (`statusSeq`, nonce floor, lives,
 slashed) for every node wallet whose `RelayerStatus` arrives, so on a full table a new row evicts the one with the lowest
 `statusSeq` among those that hold nothing else (a wallet that never bound), else `limit`. The highest evicted `statusSeq` is
 kept (`statusFloor`): a wallet with no row answers it and a new row starts at it, so an old status never applies again (N7);

@@ -196,6 +196,56 @@ final class KeysTest {
         Check.eq(1000L, s.statusSeq(b.node));
     }
 
+    /**
+     * One refundable bond recycled through 2,048 wallets that each had a status, bound and withdrawn at once, never
+     * locked: the rows left are status-only, so the full table still takes a new relayer's bond.
+     */
+    static void testRecycledBondCannotFillTheTable() {
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        for (int i = 0; i < CsUsdcBonds.Bonds.MAX_WALLETS; i++) {
+            byte[] n = Keys.key(2, 10_000 + i);
+            s.setStatusSeq(n, 1 + i);
+            CsUsdcBonds.Bond b = BondsTest.bound(s, 10_000 + i, T0);
+            s.drop(b);
+        }
+        Check.eq(CsUsdcBonds.Bonds.MAX_WALLETS, s.wallets.length / CsUsdcBonds.Bonds.WAL);
+        Check.eq(0, s.keys.length);
+        CsUsdcBonds.Bond b = BondsTest.bound(s, 0, T0);
+        Check.eq(0, b.life);
+        Check.eq(1L, s.statusFloor);
+        Check.eq(CsUsdcBonds.Bonds.MAX_WALLETS, s.wallets.length / CsUsdcBonds.Bonds.WAL);
+    }
+
+    /** The status before or after the withdrawal: in both orders the wallet ends with a status-only row, lives from 0. */
+    static void testInertWithdrawAndStatusInBothOrders() {
+        for (boolean statusFirst : new boolean[] {true, false}) {
+            CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+            CsUsdcBonds.Bond b = BondsTest.bound(s, 0, T0);
+            byte[] n = b.node;
+            if (statusFirst) {
+                s.setStatusSeq(n, 7);
+            }
+            s.drop(b);
+            if (!statusFirst) {
+                Check.eq(0, s.wallets.length);                                       // nothing to keep: no row
+                s.setStatusSeq(n, 7);
+            }
+            Check.eq(CsUsdcBonds.Bonds.WAL, s.wallets.length);
+            Check.eq(7L, s.statusSeq(n));
+            Check.eq(0L, s.nextNonce(n));
+            Check.eq(0, s.keys.length);
+            s.pay(n, AMOUNT, T0);                                                    // a later life starts again at 0
+            Check.eq(0, s.bind(n, String.format("0x%040x", 1000), BondsTest.signer(1), Keys.key(9, 0), 0, T0, null).life);
+        }
+        // a locked life stays protected
+        CsUsdcBonds.Bonds s = new CsUsdcBonds.Bonds();
+        CsUsdcBonds.Bond b = BondsTest.bound(s, 0, T0);
+        s.setStatusSeq(b.node, 7);
+        b.locked = true;
+        s.drop(b);
+        Check.eq(1L, s.nextNonce(b.node));
+    }
+
     /** Review of Task 12, minor: bind checks both tables before it creates the wallet record or bumps the life. */
     static void testBindFullTablesChangeNothing() {
         // the wallet table full, the wallet absent
@@ -313,8 +363,8 @@ final class KeysTest {
         s.setStatusSeq(node, 9);
         s.drop(b);
         Check.eq(keys0, s.keys.length);
-        Check.eq(9L, s.statusSeq(node));                           // N7 and the nonce floor (M5) survive the free
-        Check.eq(nonce + 1, s.nextNonce(node));
+        Check.eq(9L, s.statusSeq(node));                           // N7 survives the free; the row holds nothing else
+        Check.eq(0L, s.nextNonce(node));
         Check.eq(wallets0 + CsUsdcBonds.Bonds.WAL, s.wallets.length);
         // a wallet whose earlier life is listed keeps its record when a later inert life is freed
         byte[] n2 = Keys.key(2, 5);

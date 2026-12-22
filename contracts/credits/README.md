@@ -961,9 +961,10 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
   locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
-  good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14):** the wallet record goes
-  with the last key of its wallet when its `statusSeq` says no more than `statusFloor` (no status of its own) and the wallet was never slashed, so a
-  bind/withdraw loop over fresh node wallets leaves nothing behind; the lost nonce floor is safe, since a later life
+  good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14, revision 9.11):** when
+  no key of the wallet is left, the life was never locked and the wallet was never slashed, the wallet record goes if its
+  `statusSeq` says no more than `statusFloor`, else its nonce floor and lives are cleared so a full table may evict it (a
+  refundable bond recycled through fresh wallets leaves only evictable rows); the lost nonce floor is safe, since a later life
   starts only by the node wallet's own `bindBond`, which sets the floor above its first nonce (an old `Bind` or `Leave`
   reaches a later life only if the node wallet itself binds again below it, and touches only its own bond). The wallet
   record is 53 B (`slashed` one byte). `getState` lists `unbonded` (members without a
@@ -972,7 +973,7 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   before the hook.
 - **Statuses** (`RelayerStatus`, majority): applied when its `seq` is above the wallet's `statusSeq` (2,048 wallets,
   kept after compaction, N7; seqs start at 1), also for a wallet with no bond. **Full table** (revision 9.11, review I-1 of
-  I-4; 89,569 B): a new row takes the place of the row with the lowest `statusSeq` among those that hold nothing else (nonce
+  I-4; 89,645 B): a new row takes the place of the row with the lowest `statusSeq` among those that hold nothing else (nonce
   floor, lives and slashed mark 0: the wallet never bound); with none, `limit: wallets`. `statusFloor` keeps the highest
   `statusSeq` ever evicted: a wallet with no row answers it and a new row starts at it, so no old status applies again (N7); a
   status at or below it is counted (`received`) and not applied. So an honest wallet whose first status is delivered below the

@@ -392,13 +392,15 @@
          * signature and by the node wallet's own call. Without this a depositor could fill the 2,048 keys for good by
          * binding and withdrawing inert bonds. Keys of a bond that was ever locked stay forever (M1).
          *
-         * The wallet record goes too when no key of that wallet is left and the life was never locked (a locked life
-         * keeps its record: its nonce floor, M5, guards the wallet against a replayed Leave; its keys are freed since
-         * the final review, I-1), its statusSeq says no more than statusFloor (none arrived, N7) and it was never
-         * slashed (Task 14, table stuffing 1a). Its nonce floor (M5) is safe to lose: a later life starts only by
-         * the node wallet's own bindBond, which sets the floor above its first nonce, and bindUpdate and leaveBond
-         * refuse nonces below it; an old Bind or Leave reaches a later life only if the node wallet itself binds again
-         * with a nonce not above it, and then touches only that wallet's own bond.
+         * When no key of that wallet is left, the life was never locked (a locked life keeps its record: its nonce floor,
+         * M5, guards the wallet against a replayed Leave; its keys are freed since the final review, I-1) and the wallet
+         * was never slashed, the record keeps nothing but a status (Task 14, table stuffing 1a; revision 9.11): it goes
+         * when its statusSeq says no more than statusFloor, else its nonce floor and lives are cleared so that evictable()
+         * may take it (one refundable bond recycled through 2,048 wallets must not fill the table). The nonce floor
+         * (M5) is safe to lose: a later life starts only by the node wallet's own bindBond, which sets the floor above
+         * its first nonce, and bindUpdate and leaveBond refuse nonces below it; an old Bind or Leave reaches a later
+         * life only if the node wallet itself binds again with a nonce not above it, and then touches only that wallet's
+         * own bond. lives may restart at 0: no key record of the wallet is left to share a life number.
          */
         void free(Bond b) {
             boolean kept = false;
@@ -412,8 +414,12 @@
                 }
             }
             int w = wallet(b.node, false);
-            if (!kept && !b.locked && w >= 0 && Recs.getLong(wallets, w * WAL + 32) <= statusFloor && wallets[w * WAL + 52] == 0) {
-                wallets = Recs.remove(wallets, WAL, w);
+            if (!kept && !b.locked && w >= 0 && wallets[w * WAL + 52] == 0) {
+                if (Recs.getLong(wallets, w * WAL + 32) <= statusFloor) {
+                    wallets = Recs.remove(wallets, WAL, w);
+                } else {
+                    java.util.Arrays.fill(wallets, w * WAL + 40, w * WAL + 52, (byte) 0);     // nonce floor and lives
+                }
             }
         }
 

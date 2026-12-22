@@ -54,7 +54,10 @@ type Scan struct {
 	Pending  []ContractTx
 	Position Position
 	// Newest is the newest row of the history.
-	Newest   TxID
+	Newest TxID
+	// Deep, of a complete Scan, is the block the pass took calls as settled up to: the one given when it began, which
+	// for a pass of several Scans is older than the one given to the last.
+	Deep     int64
 	Complete bool
 	// Restarted: the pass was dropped, the history having lost or replaced rows it had read.
 	Restarted bool
@@ -250,7 +253,7 @@ func (s *Scanner) row(p *scanPass, r ContractTx) (end bool) {
 // finish is the outcome of a completed pass.
 func (s *Scanner) finish(p *scanPass) Scan {
 	s.pass = nil
-	out := Scan{Calls: p.calls, Pending: p.pending, Newest: p.head, Complete: true,
+	out := Scan{Calls: p.calls, Pending: p.pending, Newest: p.head, Deep: p.deep, Complete: true,
 		Position: Position{Last: p.from.Last, Approximate: p.from.Approximate}}
 	slices.Reverse(out.Calls)
 	slices.Reverse(out.Pending)

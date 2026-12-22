@@ -692,7 +692,10 @@ type hashOnly struct{ contracts.Registry }
 
 func (h hashOnly) SignerSetRecord(ctx context.Context, nonce int64) (contracts.SetRecord, bool, error) {
 	r, ok, err := h.Registry.SignerSetRecord(ctx, nonce)
-	r.Kept, r.Members = false, nil
+	// set 0 stays: the simulated Token was given its genesis without a call
+	if r.Nonce != 0 {
+		r.Kept, r.Members = false, nil
+	}
 	return r, ok, err
 }
 
@@ -1028,12 +1031,11 @@ func TestPauseMadeDuringALongPassIsRead(t *testing.T) {
 	raw, _, err := e.Store.Report("token-pauses")
 	must(t, err)
 	var st struct {
-		Open []struct {
-			Opener [32]byte `json:"opener"`
-		} `json:"open"`
+		Open   bool     `json:"open"`
+		Opener [32]byte `json:"opener"`
 	}
 	must(t, json.Unmarshal(raw, &st))
-	if len(st.Open) != 1 || st.Open[0].Opener != c.W.Identities[1].NodeWallet {
+	if !st.Open || st.Opener != c.W.Identities[1].NodeWallet {
 		t.Fatal("the pause was skipped", string(raw))
 	}
 }

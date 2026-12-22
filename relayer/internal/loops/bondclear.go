@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -32,8 +33,6 @@ const (
 	AlarmUnboundNotBound = "unbound-not-bound"
 
 	clearDelayMs = 30 * 86_400_000
-	// pausesPastMs is how far past the exit Token's history is read before a BondClear.
-	pausesPastMs = 86_400_000
 	clearHourMs  = 3_600_000
 	// clearsAStep bounds the leaving wallets one step checks, in turn; each at most once an hour.
 	clearsAStep = 8
@@ -106,9 +105,16 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	if err != nil {
 		return none, false, "", err
 	}
-	// the wallet can open no pause once out of the set: its history is read well past that
-	if !done || token.Through < base-clearDelayMs+pausesPastMs {
+	if !done {
 		return waiting("reading Token's history")
+	}
+	// while Token holds it, it can open a pause: once out, those it opened are all in what was read
+	if token.Members == nil || slices.Contains(token.Members, nodeWallet) {
+		return waiting("Token's set still holds it")
+	}
+	// what the vault's events say of it is complete only past its removal
+	if e.Finalized.Time > math.MaxInt64/1000 || int64(e.Finalized.Time)*1000 < bond.RemovedFromVaultAt {
+		return waiting("reading the vault up to its removal")
 	}
 	vault, done, err := e.vaultPauses(ctx)
 	if err != nil {
@@ -131,15 +137,8 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 		slices.Contains(token.pending, nodeWallet):
 		return waiting("pause open on Token")
 	}
-	for _, x := range token.Open {
-		if x.Opener != nodeWallet {
-			continue
-		}
-		// Token says no pause of it is open: one that may have ended did, by its last approval at the latest
-		if !x.Maybe {
-			return waiting("pause open on Token")
-		}
-		spans = append(spans, pauseSpan{Wallet: nodeWallet, Start: x.Since, End: x.Last})
+	if token.Open && token.Opener == nodeWallet {
+		return waiting("pause open on Token")
 	}
 	if vault.Open && slices.Contains(keys, vault.Opener) {
 		return waiting("pause open on the vault")

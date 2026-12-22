@@ -834,3 +834,23 @@ copy attests. A value that cannot be read (a source of ours or a candidate's nod
 
 A `post` of a signature whose outcome is unknown or refused is made again when Registry's history, read to its end 10
 minutes later, does not show it: three times in all.
+
+## Rewards
+
+`loops.ParticipationStep`, `PayeesStep`, `CloseStep`, `PayoutStep` and `SliceStep` (spec 5.9.4). All need the genesis time (`CycleView.Genesis`).
+
+A derivation has three answers. It agrees: the certificate is signed. It contradicts the source: never signed, critical alarm (`participation-differs`, `payout-differs`). An input is not at hand (`loops.ErrNotAtHand`): not signed, a plain warning names the input, tried again. The source's own record, read at depth, is always required.
+
+| Certificate | What the relayer checks it against |
+|---|---|
+| Participation of Mint | the payload rebuilt from Mint's call history (mints, witness reports, set changes) |
+| Participation of Tally | the conditions that can be read: members, `done <= expected`, the sum of `done` against the agreeing submitters of the hourly `getDigests` readings (the whole epoch must have been seen), hash and format |
+| Participation of Attest | nothing yet: no getter shows its reports and penalties, so it is never signed |
+| Payees | made from the delegations in the first day of the epoch; the first list signed stands |
+| Payout | the split of spec 5.9.4 (`PayoutParts`) over the inputs read from Rewards' call history |
+
+Payees and Participation are relayed from the end of their epoch on and are dropped, with alarm `epoch-expired`, once the following epoch has ended.
+
+The histories are read with `credits.Scanner` and compared with the contract's channel counters and current signer set; a history that does not match them is an input not at hand.
+
+`CloseStep` calls `closeAccounting` at most 5 times a cycle. `SliceStep` calls Token's `register()` once in an hour slot nobody has taken, never while Token is paused. An epoch of Mint that no call has closed is woken by a witness report, at most hourly.

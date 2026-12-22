@@ -36,6 +36,9 @@ type reportState struct {
 	Sent     []bool // a call for the chunk was answered pending or accepted
 	LastMs   int64  // of the last try, block time
 	Done     bool   // every chunk is counted
+	// DoneHead is the head when it was found counted; a block replaced from there on makes it be read once more.
+	DoneHead  int64
+	Rechecked bool
 }
 
 // acceptedDays is the last reading of getReportDays.
@@ -112,6 +115,10 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 		var st reportState
 		if err := e.loadState(key, &st); err != nil {
 			return err
+		}
+		if st.Done && !st.Rechecked && e.Health.Uncertain() >= st.DoneHead {
+			// a report lost with its block is sent again, once: it affects only the score
+			st.Done, st.Rechecked, st.LastMs = false, true, 0
 		}
 		if st.Done || st.LastMs != 0 && now-st.LastMs < resendAfterMs {
 			continue
@@ -197,7 +204,9 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 		}
 		st.Sent[i] = answer != "evicted"
 	}
-	st.Done = counted == len(chunks)
+	if st.Done = counted == len(chunks); st.Done {
+		st.DoneHead = e.Health.Head
+	}
 	return n, e.saveState(key, st)
 }
 

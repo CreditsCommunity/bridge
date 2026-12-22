@@ -162,6 +162,8 @@ type Env struct {
 	stepPages int // of one SetsStep; 0 is scanStepPages (set by tests)
 
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
+	// mintInputs and rewardsInputs are the passes over the histories the rewards are derived from.
+	mintInputs, rewardsInputs credits.Scanner
 }
 
 func (e *Env) log() *slog.Logger {

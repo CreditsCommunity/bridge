@@ -26,6 +26,8 @@ const (
 	barAgain = 24 * time.Hour
 	// decisionExpiry is the age from which a target that has not seen the subject refuses a decision (Decision 34).
 	decisionExpiryMs = 14 * 24 * int64(time.Hour/time.Millisecond)
+	// epochMs is a reward epoch.
+	epochMs = 7 * 24 * int64(time.Hour/time.Millisecond)
 	// mintWindow is the ids above Token's mintedBelow that it takes orders for.
 	mintWindow = 256
 	// maxRechecks bounds the certificates one SubmitStep reads again at depth; the others wait for the next. All
@@ -285,6 +287,9 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) er
 		if err != nil || at < e.NotBefore {
 			return err
 		}
+		if epochFact(k.t) && at >= e.NotBefore+epochMs {
+			return p.tooLate(k, t)
+		}
 	}
 	delays := e.delay
 	if waiting {
@@ -351,6 +356,16 @@ func (p *Pipeline) ready(ctx context.Context, f cert.Fact, t cert.Target) (bool,
 		return err == nil && pause.Kind == 0, err
 	}
 	return true, nil
+}
+
+// epochFact is a certificate Rewards takes only during the epoch after its own, which its NotBefore starts.
+func epochFact(t cert.Type) bool { return t == cert.Payees || t == cert.Participation }
+
+// tooLate drops an epoch's certificate whose epoch has moved on: Rewards would refuse it for good.
+func (p *Pipeline) tooLate(k id, t cert.Target) error {
+	p.log.Error("alarm "+AlarmEpochExpired, "type", k.t.Name(), "key", k.key, "target", t.String())
+	p.missed = true
+	return p.settle(k, t, store.RelayRec{AtMs: p.nowMs()}, store.RelayFinal, answerExpired)
 }
 
 // answerExpired is the stored answer of a decision dropped as too old.

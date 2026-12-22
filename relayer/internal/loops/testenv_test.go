@@ -120,6 +120,8 @@ func (e *env) start(t *testing.T) {
 	cfg.Contracts.Registry = base58.Encode(bridge[:])
 	bonds := w.Address(cert.TargetBonds)
 	cfg.Contracts.Bonds = base58.Encode(bonds[:])
+	rewards := w.Address(cert.TargetRewards)
+	cfg.Contracts.Rewards = base58.Encode(rewards[:])
 	cfg.Polygon.ChainID = w.ChainID()
 	cfg.Polygon.Vault = w.VaultAddress().Hex()
 	cfg.Polygon.VaultDeployBlock = deployBlock

@@ -311,12 +311,17 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   mint records.
 - A minted deposit is compared with the finalized one, also by a relayer that never signed it, while the watchdog
   fails and while Token is paused. One of other data (critical alarm `mint-differs`) enters the list of open
-  differing mints in the store (`Env.OpenMints`, read by the watchdog), and the cursors move on. `ReportMintStep`
-  signs the own data, for `reportMintSigs` only (never published: the id is minted, so it can mint nothing), and keeps
-  the entry until Mint's record shows the report under the current set, Mint is in mismatch for the id or resolved
-  it, or the record is evicted (`mint-unreported`). Not a member: it waits. Refused or outcome unknown: again after
-  10 minutes, 1 hour, then daily; after a set change at once. At most 256 entries; a full list (`mint-list-full`)
-  takes no more, drops nothing and holds the cursor on the id. `mint-differs` stands while the list is not empty.
+  differing mints in the store (`Env.OpenMints`, read by the watchdog), and the cursors move on. Once that mint is 10
+  blocks deep, `ReportMintStep` signs the own data, for `reportMintSigs` only (never published: the id is minted, so
+  it can mint nothing).
+  - An entry closes only on a deep fact: Mint's mismatch for the id was opened, or resolved (the successful
+    `conflict` relay in Mint's history); the record holds the own data (a replaced block); or the record was evicted
+    (alarm `mint-unreported`). A closing record is archived once its 10 minutes are over.
+  - An accepted report (`ok`, `mismatch`) only stops further ones under the same signer set; a mask bit proves
+    nothing. Not a member: it waits. Refused or outcome unknown: again after 10 minutes, 1 hour, then daily. A new
+    set: due at once.
+  - So while the other relayers do not report, the entry stays with its alarm, at no fee. At most 256 entries (the
+    records Mint keeps); a full list (`mint-list-full`) takes no more, drops nothing and holds the cursor on the id.
 - Once Mint has evicted a record (256 mints) its hash is gone: what was minted is then in the successful `mint` call
   of Mint's history (recipient, amount, `maxCsPrice`, transaction) and in the archived `mints` and `orders` records;
   comparing those is the watchdog's (`mint-hash`).

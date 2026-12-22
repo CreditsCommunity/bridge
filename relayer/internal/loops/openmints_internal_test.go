@@ -21,11 +21,11 @@ func TestOpenMintsFullKeepsEveryEntry(t *testing.T) {
 	defer st.Close()
 	e := &Env{Store: st}
 	for id := range uint64(maxOpenMints) {
-		if held, err := e.addOpenMint(id, [32]byte{1}, [32]byte{2}); !held || err != nil {
+		if held, err := e.addOpenMint(id, [32]byte{1}, [32]byte{2}, 1); !held || err != nil {
 			t.Fatal(id, held, err)
 		}
 	}
-	held, err := e.addOpenMint(maxOpenMints, [32]byte{1}, [32]byte{2})
+	held, err := e.addOpenMint(maxOpenMints, [32]byte{1}, [32]byte{2}, 1)
 	if held || err != nil || !slices.Contains(e.Alarms, AlarmMintListFull) {
 		t.Fatal(held, err, e.Alarms)
 	}
@@ -34,7 +34,7 @@ func TestOpenMintsFullKeepsEveryEntry(t *testing.T) {
 		t.Fatal(len(list), err)
 	}
 	// one already in the list is still held
-	if held, _ := e.addOpenMint(0, [32]byte{1}, [32]byte{2}); !held {
+	if held, _ := e.addOpenMint(0, [32]byte{1}, [32]byte{2}, 1); !held {
 		t.Fatal("not held")
 	}
 }

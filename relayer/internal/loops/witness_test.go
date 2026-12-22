@@ -37,6 +37,9 @@ func report(t *testing.T, e *env) {
 	must(t, loops.ReportMintStep(ctx, e.L))
 }
 
+// deepBlocks is past twice the confirmations: a call made before them is deep.
+const deepBlocks = 21
+
 // forge is what a colluding threshold does: deposit id minted to another recipient, signed by the relayers ids.
 func (c *cluster) forge(t *testing.T, id uint64, ids ...int) cert.Fact {
 	t.Helper()
@@ -48,6 +51,7 @@ func (c *cluster) forge(t *testing.T, id uint64, ids ...int) cert.Fact {
 	must(t, err)
 	s := c.W.Sign(bad, ids...)
 	must(t, c.W.Mint(ids[0]).Mint(ctx, s.Fact, s.Sigs))
+	c.W.AdvanceCreditsBlocks(deepBlocks)
 	return bad
 }
 
@@ -82,6 +86,25 @@ func TestForgedMintIsWitnessed(t *testing.T) {
 	must(t, err)
 	if !open || m.DepositID != 0 {
 		t.Fatal("no mismatch")
+	}
+	e.closesAfter(t, c, 11*time.Minute)
+}
+
+// closesAfter checks that the one open entry stays until d has passed, then closes and is archived.
+func (e *env) closesAfter(t *testing.T, c *cluster, d time.Duration) {
+	t.Helper()
+	must(t, witness(t, e, true))
+	if e.open(t) != 1 || e.archived(t, 0) {
+		t.Fatal("closed early", e.open(t))
+	}
+	c.jump(t, d)
+	must(t, witness(t, e, true))
+	if e.open(t) != 0 || !e.archived(t, 0) {
+		t.Fatal("not closed", e.open(t), e.archived(t, 0))
+	}
+	must(t, e.L.Refresh(ctx))
+	if e.alarm("mint-differs") {
+		t.Fatal("alarm after the close")
 	}
 }
 
@@ -123,12 +146,14 @@ func TestDifferingMintNotArchivedBeforeItsReport(t *testing.T) {
 	}
 	e.L.Ten.Mint = mint
 	report(t, e)
-	if c.reports(t, 2) != 1 || !e.archived(t, 0) || e.open(t) != 0 {
-		t.Fatal("not reported and archived", c.reports(t, 2), e.archived(t, 0), e.open(t))
+	// accepted, but nobody else reports: it stays, with its alarm and at no further fee
+	for range 3 {
+		c.jump(t, 25*time.Hour)
+		report(t, e)
 	}
-	report(t, e)
-	if c.reports(t, 2) != 1 || e.alarm("mint-differs") {
-		t.Fatal("still open")
+	must(t, e.L.Refresh(ctx))
+	if c.reports(t, 2) != 1 || e.archived(t, 0) || e.open(t) != 1 || !e.alarm("mint-differs") {
+		t.Fatal(c.reports(t, 2), e.archived(t, 0), e.open(t), e.L.Alarms)
 	}
 }
 
@@ -218,7 +243,8 @@ func TestWitnessWhileWatchdogFails(t *testing.T) {
 	}
 }
 
-// A refused report and one that never landed stay open and are sent again after the back-off, also after a restart.
+// A refused report and one that never landed are sent again after the back-off, also after a restart; an accepted one
+// is not.
 func TestReportRefusedOrLostIsSentAgain(t *testing.T) {
 	t.Parallel()
 	for _, failure := range []error{&contracts.CallError{NodeCode: 1, NodeMessage: "call to contract failed"},
@@ -241,13 +267,18 @@ func TestReportRefusedOrLostIsSentAgain(t *testing.T) {
 		c.jump(t, 2*time.Minute)
 		n.err = nil
 		must(t, witness(t, e, false))
-		if n.calls != 1 || e.open(t) != 0 || c.reports(t, 2) != 1 {
-			t.Fatal(n.calls, c.reports(t, 2))
+		c.jump(t, 25*time.Hour)
+		e.start(t)
+		n = e.faulty(nil)
+		must(t, witness(t, e, false))
+		if n.calls != 0 || c.reports(t, 2) != 1 || e.open(t) != 1 {
+			t.Fatal(n.calls, c.reports(t, 2), e.open(t))
 		}
 	}
 }
 
-// An outcome unknown for a report that did land is settled by reading the record.
+// A report whose outcome is unknown is sent once more after the back-off, though it landed: the bit in the mask alone
+// proves nothing.
 func TestReportLandedWithUnknownOutcome(t *testing.T) {
 	t.Parallel()
 	c := forged(t)
@@ -256,7 +287,11 @@ func TestReportLandedWithUnknownOutcome(t *testing.T) {
 	if err := witness(t, e, true); !errors.Is(err, credits.ErrOutcomeUnknown) {
 		t.Fatal(err)
 	}
-	if e.open(t) != 0 || c.reports(t, 2) != 1 {
+	c.jump(t, 11*time.Minute)
+	must(t, witness(t, e, true))
+	c.jump(t, 25*time.Hour)
+	must(t, witness(t, e, true))
+	if e.open(t) != 1 || c.reports(t, 2) != 2 {
 		t.Fatal(e.open(t), c.reports(t, 2))
 	}
 }
@@ -272,21 +307,29 @@ func (c *cluster) setTo(t *testing.T, nonce uint64, ids []int, by ...int) {
 	c.W.AdvanceCreditsBlocks(3)
 }
 
-// After a set change Mint restarts its masks: an open report is sent once more, without waiting out the back-off.
+// After a set change Mint restarts its masks: an accepted report is sent once more, and a refused one does not wait
+// out its back-off.
 func TestReportSentAgainAfterSetChange(t *testing.T) {
 	t.Parallel()
-	c := forged(t)
-	e := c.Envs[2]
-	must(t, e.L.Refresh(ctx))
-	n := e.faulty(credits.ErrOutcomeUnknown)
-	if err := witness(t, e, true); err == nil {
-		t.Fatal("no error")
-	}
-	c.setTo(t, 1, []int{0, 2}, 0, 1)
-	n.err = nil
-	must(t, witness(t, e, true))
-	if n.calls != 2 || e.open(t) != 0 || c.reports(t, 2) != 1 {
-		t.Fatal(n.calls, e.open(t))
+	for _, accepted := range []bool{true, false} {
+		c := forged(t)
+		e := c.Envs[2]
+		must(t, e.L.Refresh(ctx))
+		var failure error
+		if !accepted {
+			failure = credits.ErrOutcomeUnknown
+		}
+		n := e.faulty(failure)
+		if err := witness(t, e, true); (err == nil) != accepted || n.calls != 1 {
+			t.Fatal(err, n.calls)
+		}
+		c.setTo(t, 1, []int{0, 2}, 0, 1)
+		n.err = nil
+		must(t, witness(t, e, true))
+		must(t, witness(t, e, true))
+		if n.calls != 2 || e.open(t) != 1 {
+			t.Fatal(accepted, n.calls, e.open(t))
+		}
 	}
 }
 
@@ -307,15 +350,113 @@ func TestReportWaitsForMembership(t *testing.T) {
 	}
 	c.setTo(t, 2, []int{0, 1, 2}, 0, 1)
 	must(t, witness(t, e, true))
-	if c.reports(t, 2) != 1 || e.open(t) != 0 {
+	if c.reports(t, 2) != 1 || e.open(t) != 1 {
 		t.Fatal(c.reports(t, 2), e.open(t))
 	}
 }
 
-// Once Mint is in mismatch for the id the evidence is in.
+// The witness signature is made only once the differing mint is deep.
+func TestWitnessSignedOnlyWhenDeep(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.W.Deposit(user(1), 100*usd, 0)
+	c.finalize()
+	f := c.W.MintFact(0)
+	c.forge(t, 0, 0, 1)
+	e := c.Envs[2]
+	young := e.shownAs(t, c, f.StructHash(c.W.Bridge()), false)
+	must(t, witness(t, e, true))
+	if _, ok, _ := e.Store.SignedMint(0); ok || c.reports(t, 2) != 0 || e.open(t) != 1 {
+		t.Fatal("signed a mint that is not deep", ok, c.reports(t, 2))
+	}
+	young.on = false
+	must(t, witness(t, e, true))
+	if _, ok, _ := e.Store.SignedMint(0); !ok || c.reports(t, 2) != 1 {
+		t.Fatal("not reported")
+	}
+}
+
+// otherBlock is a node whose Mint record of deposit 0 is that of another block: made now, with the data of hash
+// (replaced), or the same data made now.
+type otherBlock struct {
+	mintAdapter
+	c        *cluster
+	hash     [32]byte
+	replaced bool
+	on       bool
+	madeMs   int64
+}
+
+func (b *otherBlock) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	r, err := b.mintAdapter.MintRecord(ctx, id)
+	if b.on && err == nil && r.Status == 1 {
+		r.TimeMs = b.madeMs
+		if b.replaced {
+			r.Hash = b.hash
+		}
+	}
+	return r, err
+}
+
+// shownAs makes the relayer's node show the mint as made now, with hash if replaced. It lasts until a restart.
+func (e *env) shownAs(t *testing.T, c *cluster, hash [32]byte, replaced bool) *otherBlock {
+	t.Helper()
+	must(t, e.L.Refresh(ctx))
+	b := &otherBlock{mintAdapter: e.Ten.Mint, c: c, hash: hash, replaced: replaced, on: true, madeMs: c.W.NowMs()}
+	e.L.Ten.Mint = b
+	return b
+}
+
+// A replaced block: a differing mint that turns into the own one closes once that is deep, and no sooner.
+func TestOpenMintBlockReplacedByTheRightMint(t *testing.T) {
+	t.Parallel()
+	c := forged(t)
+	e := c.Envs[2]
+	must(t, witness(t, e, true))
+	c.jump(t, 11*time.Minute)
+	e.shownAs(t, c, c.W.MintFact(0).StructHash(c.W.Bridge()), true)
+	must(t, witness(t, e, true))
+	if e.open(t) != 1 {
+		t.Fatal("closed on a record that is not deep")
+	}
+	c.jump(t, 11*time.Minute)
+	must(t, witness(t, e, true))
+	if e.open(t) != 0 || !e.archived(t, 0) || c.reports(t, 2) != 1 {
+		t.Fatal(e.open(t), c.reports(t, 2))
+	}
+}
+
+// And the other way: a right mint that a replaced block turns into another is found, kept and reported when deep.
+func TestOpenMintBlockReplacedByAnotherMint(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.W.Deposit(user(1), 100*usd, 0)
+	c.finalize()
+	c.mintDirect(t, 0, 0, 1)
+	e := c.Envs[2]
+	e.cycle(t)
+	if e.open(t) != 0 {
+		t.Fatal("a right mint is open")
+	}
+	b := e.shownAs(t, c, [32]byte{7}, true)
+	must(t, witness(t, e, true))
+	if e.open(t) != 1 || !e.alarm("mint-differs") || c.reports(t, 2) != 0 {
+		t.Fatal(e.open(t), e.L.Alarms, c.reports(t, 2))
+	}
+	c.jump(t, time.Minute)
+	e.L.Ten.Mint = b
+	must(t, witness(t, e, true))
+	if c.reports(t, 2) != 1 {
+		t.Fatal("not reported once deep")
+	}
+}
+
+// Once Mint is in mismatch for the id, deep, the evidence is in; nothing more is sent. A mismatch just opened closes
+// nothing, however old the mint.
 func TestOpenMintClosedByMismatch(t *testing.T) {
 	t.Parallel()
 	c := forged(t)
+	c.jump(t, 11*time.Minute)
 	e := c.Envs[2]
 	must(t, e.L.Refresh(ctx))
 	e.faulty(credits.ErrOutcomeUnknown)
@@ -328,9 +469,47 @@ func TestOpenMintClosedByMismatch(t *testing.T) {
 	if _, open, _ := c.W.Mint(0).Mismatch(ctx); !open {
 		t.Fatal("no mismatch")
 	}
+	e.closesAfter(t, c, time.Minute)
+	if c.reports(t, 2) != 0 {
+		t.Fatal("reported into a mismatch")
+	}
+}
+
+// A conflict decision resolves the mismatch: a relayer that comes afterwards closes its entry and sends nothing.
+func TestOpenMintClosedByResolvedConflict(t *testing.T) {
+	t.Parallel()
+	c := forged(t)
+	own := c.W.MintFact(0).StructHash(c.W.Bridge())
+	for _, i := range []int{0, 1} {
+		must(t, witness(t, c.Envs[i], false))
+	}
+	p, err := c.W.Gov(0).Propose(ctx, "conflict", "0", hexutil.Encode(own[:]))
+	must(t, err)
+	for i := range 3 {
+		_, err := c.W.Gov(i).Vote(ctx, p, true)
+		must(t, err)
+	}
+	c.jump(t, 14*24*time.Hour+time.Hour)
+	_, err = c.W.Gov(0).Execute(ctx, p)
+	must(t, err)
+	d, _, err := c.W.Gov(0).Decision(ctx, p)
+	must(t, err)
+	if _, err := c.W.Mint(0).Relay(ctx, c.W.Sign(d.Fact(), 0, 1)); err != nil {
+		t.Fatalf("conflict: %v (%s)", err, c.W.LastRefusal())
+	}
+	c.W.AdvanceCreditsBlocks(2) // the call has its outcome, not yet deep
+	if _, open, _ := c.W.Mint(0).Mismatch(ctx); open {
+		t.Fatal("still in mismatch")
+	}
+	e := c.Envs[2]
 	must(t, witness(t, e, true))
-	if e.open(t) != 0 {
-		t.Fatal("still open")
+	if e.open(t) != 1 || c.reports(t, 2) != 0 {
+		t.Fatal("closed on a resolution that is not deep", e.open(t), c.reports(t, 2))
+	}
+	c.jump(t, time.Minute)
+	must(t, witness(t, e, true))
+	if e.open(t) != 0 || !e.archived(t, 0) || c.reports(t, 2) != 0 {
+		t.Fatal(e.open(t), c.reports(t, 2))
 	}
 }
 
@@ -348,8 +527,12 @@ func TestOpenMintEvictedUnreported(t *testing.T) {
 		c.mintDirect(t, uint64(i), 0, 1)
 	}
 	c.jump(t, time.Minute)
-	e.refresh(t)
-	must(t, loops.ReportMintStep(ctx, e.L))
+	report(t, e)
+	if e.open(t) != 1 {
+		t.Fatal("closed on an eviction that is not deep")
+	}
+	c.jump(t, time.Minute)
+	report(t, e)
 	if !e.alarm("mint-unreported") || e.open(t) != 0 {
 		t.Fatal(e.L.Alarms, e.open(t))
 	}
@@ -383,7 +566,7 @@ func TestReportAfterSetChange(t *testing.T) {
 		if !forged {
 			c.mintDirect(t, 0, first, second)
 		}
-		c.W.AdvanceCreditsBlocks(5)
+		c.W.AdvanceCreditsBlocks(deepBlocks)
 		set := c.W.SignerSetFact(1, []int{second, last}, false)
 		if _, err := c.W.Mint(first).Relay(ctx, c.W.Sign(set, first, second)); err != nil {
 			t.Fatalf("set: %v (%s)", err, c.W.LastRefusal())

@@ -251,7 +251,7 @@ func (e *Env) compare(run *depositRun, d evm.Deposit, rec contracts.MintRecord) 
 	} else if own = f.StructHash(e.bridge()); own == rec.Hash {
 		return nil
 	}
-	held, err := e.differs(d.ID, rec.Hash, own)
+	held, err := e.differs(d.ID, rec.Hash, own, rec.TimeMs)
 	if !held {
 		run.advancing = false
 	}
@@ -259,9 +259,9 @@ func (e *Env) compare(run *depositRun, d evm.Deposit, rec contracts.MintRecord) 
 }
 
 // differs raises the critical alarm of a mint of other data than the deposit's and keeps it in the open list.
-func (e *Env) differs(id uint64, minted, own [32]byte) (held bool, err error) {
+func (e *Env) differs(id uint64, minted, own [32]byte, mintedMs int64) (held bool, err error) {
 	e.alarm(AlarmMintDiffers, "critical", true, "depositId", id, "minted", hexHash(minted), "own", hexHash(own))
-	if held, err = e.addOpenMint(id, minted, own); err != nil {
+	if held, err = e.addOpenMint(id, minted, own, mintedMs); err != nil {
 		return false, fmt.Errorf("loops: open mint %d: %w", id, err)
 	}
 	return held, nil
@@ -340,7 +340,7 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		}
 	}
 	if own != rec.Hash {
-		return e.differs(id, rec.Hash, own)
+		return e.differs(id, rec.Hash, own, rec.TimeMs)
 	}
 	over := e.View.NowMs-rec.TimeMs > reportWindowMs
 	if signed && !over {

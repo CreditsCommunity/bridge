@@ -495,3 +495,23 @@ func TestPaymentFarBelowTheMarkIsSeen(t *testing.T) {
 	e.setsAt(t, head, head) // same mark
 	e.notSigned(t, head, head+50, head+101, head+111)
 }
+
+// A set a later one ends the key of, but cannot follow yet, waits for the same history: it says so too.
+func TestQuietWaivedSetAlarmsAfterTheGrace(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 4)
+	c.rotate(t, 2, newKey(t)) // set 1 needs a history scan
+	c.leave(t, 2)             // set 2 ends that key, and has only one signature
+	e := c.Envs[0]
+	c.lengthen(t, e, 2000)
+	for hour := range 10 {
+		e.sets(t)
+		if e.setSigned(t, 1) {
+			t.Fatal("signed")
+		}
+		if got := e.alarm(loops.AlarmSetUnboundKey); hour < 5 && got || hour > 7 && !got {
+			t.Fatal("alarm", got, "at hour", hour, e.L.Alarms)
+		}
+		c.jump(t, time.Hour)
+	}
+}

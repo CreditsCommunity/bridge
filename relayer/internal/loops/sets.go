@@ -181,6 +181,8 @@ type setsRun struct {
 	older map[uint64]*recordedSet
 	// missing is, of each deep set that may not be signed, a member that keeps it so.
 	missing map[uint64]*cert.Member
+	// first is, of each deep set with unaccounted keys, the first member that has one, signable or not.
+	first map[uint64]*cert.Member
 	// graced are the deep sets with unaccounted keys whose SetUnboundGrace is over.
 	graced map[uint64]bool
 	// waived is, of each deep set that may be signed although keys of it are unaccounted, the set that ends them;
@@ -313,7 +315,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 		default:
 			if m := run.missing[n]; m != nil {
 				if run.quiet[n] {
-					e.alarmQuiet(run, n, s, m)
+					e.alarmQuiet(run, n, s)
 					continue
 				}
 				e.alarm(AlarmSetUnboundKey, "critical", run.atThreshold(s), "nonce", n,
@@ -334,7 +336,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 				e.alarm(AlarmSetGraceKey, "critical", true, "nonce", n)
 			case waived:
 				if run.quiet[n] {
-					e.alarmQuiet(run, n, s, run.missing[n])
+					e.alarmQuiet(run, n, s)
 				} else {
 					e.alarm(AlarmSetUnboundKey, "nonce", n, "endedBy", by, "reason", why)
 				}
@@ -350,7 +352,8 @@ func SetsStep(ctx context.Context, e *Env) error {
 }
 
 // alarmQuiet reports a set that has been waiting for a history to be read for longer than SetUnboundGrace.
-func (e *Env) alarmQuiet(run *setsRun, n uint64, s *recordedSet, m *cert.Member) {
+func (e *Env) alarmQuiet(run *setsRun, n uint64, s *recordedSet) {
+	m := run.first[n] // set whenever quiet is
 	if e.View.NowMs-s.atMs <= SetUnboundGrace.Milliseconds() {
 		return
 	}
@@ -519,7 +522,7 @@ func (e *Env) heldSince(ctx context.Context, run *setsRun, n uint64, m cert.Memb
 // later set that may itself be signed and ends it, or by the end of the grace.
 func (e *Env) judge(ctx context.Context, run *setsRun, low uint64) error {
 	run.missing, run.waived, run.bad = map[uint64]*cert.Member{}, map[uint64]uint64{}, map[common.Address]bool{}
-	run.graced, run.quiet = map[uint64]bool{}, map[uint64]bool{}
+	run.graced, run.quiet, run.first = map[uint64]bool{}, map[uint64]bool{}, map[uint64]*cert.Member{}
 	signable := map[uint64]bool{}
 	for n := run.last; n > low; n-- {
 		s := run.sets[n]
@@ -551,6 +554,7 @@ func (e *Env) judge(ctx context.Context, run *setsRun, low uint64) error {
 			signable[n] = true
 			continue
 		}
+		run.first[n] = &unaccounted[0]
 		run.quiet[n] = !slices.ContainsFunc(unaccounted, func(m cert.Member) bool {
 			return !run.scanning[boundKey{m.Signer, m.NodeWallet}]
 		})

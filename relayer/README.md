@@ -156,3 +156,22 @@ git clone https://github.com/CreditsCommunity/node.git <node>   # then check out
 git -C <node> submodule update --init third-party/thrift-interface-definitions
 python3 scripts/gen_tx_vectors.py <node>
 ```
+
+## Credits node client
+
+`credits.Node` (`internal/credits/node.go`, `chain.go`) talks to the operator's own node: `Dial(addr, timeout)`, then
+the reads of `credits.Chain`, `Read` and `ReadSigned` for getters, and `Send` for transactions. `timeout` bounds each
+socket read, so it must be longer than the time the node takes to run a transaction. The end of the context closes the
+connection of the call in progress.
+
+- **Unknown outcome.** A transaction that was handed to the node and got no clear answer (lost connection, timeout,
+  cancellation, "in progress" for 120 s) is an `*OutcomeUnknownError` (`ErrOutcomeUnknown`): it may have landed. It is
+  never reported as a refusal. `Send` reads the inner id from the node before every attempt, and after "in progress" it
+  resends only while the node still gives the same id, so at most one copy can land.
+- **Max fee.** The node's 16-bit encoding is coarse. A transaction whose max fee decodes below 0.03 CS is refused
+  before it is sent. This includes a configured `9.99999` (encoded as 0) and also exactly `0.03` (encoded as 0.02998);
+  the default `0.1` is accepted.
+- **Getters.** A getter that throws answers with a text value starting `Credits Node error:`; this is
+  `ErrGetterFailed`, never data. `ReadSigned` is paid and is only for the getters that read the block time.
+- **Answers** are bounded (32 MiB, 2^18 elements or bytes per list or string, 64 levels of nesting) and checked;
+  `Blocks` returns the blocks from `from` downwards, `ContractTxs` the newest transactions first, at most 100 each.

@@ -1,0 +1,114 @@
+# Relayer configuration. Copy it, fill in the empty values and keep it readable
+# by the relayer user only if the RPC URLs carry API keys.
+# An unknown key is an error. Durations are written as "2s", "5m", "1h".
+# Paths must be absolute.
+
+[credits]
+# Thrift API of the operator's own Credits node (host:port).
+node_api = "127.0.0.1:9090"
+# The relayer's own 0600 copy of the node wallet key, inside keys.dir.
+node_key_file = "/var/lib/credits-relayer/keys/node.key"
+# Maximum fee of each Credits call, in CS (at least 0.03).
+max_fee_cs = "0.1"
+# Depth at which a Credits record is signed (at least 10).
+confirmations = 10
+# Alarm when the node wallet holds less CS than this.
+min_balance_cs = "20"
+
+[contracts]
+# Contract keys in base58. Registry and Bonds exist from the first wave.
+registry = ""
+bonds = ""
+# The other eight stay empty until the second wave is deployed.
+token = ""
+mint = ""
+custody = ""
+exchange = ""
+attest = ""
+tally = ""
+rewards = ""
+gov = ""
+
+[polygon]
+# Polygon Amoy testnet. Mainnet is chain_id = 137, for example with
+# https://polygon-rpc.com and https://polygon-bor-rpc.publicnode.com.
+# Endpoint availability is TO VERIFY at deployment (spec 13.2 item 12).
+chain_id = 80002
+# Address of the UsdcVault contract; empty before the genesis.
+vault = ""
+# At least two independent RPC sources; they must agree.
+rpc = [
+  "https://rpc-amoy.polygon.technology",
+  "https://polygon-amoy-bor-rpc.publicnode.com",
+]
+# Polygon signing key (evmSigner), inside keys.dir.
+signer_key_file = "/var/lib/credits-relayer/keys/signer.key"
+# Key of the account that pays the vault transactions, inside keys.dir.
+submitter_key_file = "/var/lib/credits-relayer/keys/submitter.key"
+# The operator's Polygon wallet (0x address); not the signing key's address.
+polygon_wallet = ""
+# Blocks per log query.
+log_window = 5000
+# Alarm below this POL balance: the submitter pays vault gas first and is
+# refunded by the gas pool; keep a small POL balance.
+min_submitter_pol = "0.5"
+
+[keys]
+# Key directory: mode 0700, key files 0600, owned by the relayer user.
+dir = "/var/lib/credits-relayer/keys"
+# The node's data directory; keys.dir must be outside it.
+node_data_dir = "/var/lib/credits-node"
+# OS user of the node; the relayer refuses to run as it.
+node_user = "credits"
+# Test networks only (chain_id 31337): allow the node's user.
+insecure_same_user = false
+
+[publish]
+# Directory of the published files (certificates, claims, archive).
+dir = "/var/lib/credits-relayer/public"
+# Listen address of the HTTP server; empty if another server serves dir.
+listen = ":8443"
+# TLS certificate and key of that server (both or neither).
+tls_cert = ""
+tls_key = ""
+# Public URL under which peers and users reach the published files.
+public_url = ""
+# Directory of the claim page; empty to serve none.
+claim_page_dir = ""
+
+[store]
+# The relayer's database.
+path = "/var/lib/credits-relayer/store.db"
+
+[relayer]
+# Pause between two cycles.
+cycle_interval = "2s"
+# Minimum age, in blocks, of the block asked in the full-node check.
+full_node_min_age = 1000000
+# Accept plain http signature URLs of peers (test networks).
+allow_http_peers = false
+# A complete certificate is submitted after a random delay up to this (at most 60s).
+submit_delay_max = "60s"
+# Same for signed vault updates (at most 120s).
+update_delay_max = "120s"
+# Publish through "post" after this long without a peer's signature.
+post_after = "2m"
+# Alarm, then pause, when a relay lags this long.
+relay_lag_alarm = "1h"
+relay_lag_pause = "24h"
+# Alarm, then pause, when a contract's copy lags this long.
+copy_lag_alarm = "1h"
+copy_lag_pause = "24h"
+# Alarm when a channel's counters differ by more records than this.
+channel_lag_alarm = 64
+# Budget of paid reads of block-time getters (at least 50).
+timed_reads_per_day = 500
+# Alarm when a Gov decision is still undelivered after this (below 14 days).
+decision_age_alarm = "240h"
+
+[control]
+# Unix socket of "relayer ctl".
+socket = "/var/lib/credits-relayer/control/ctl.sock"
+# Local web console: loopback address and token file; empty disables it.
+console_listen = ""
+console_token_file = ""

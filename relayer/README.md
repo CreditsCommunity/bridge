@@ -38,3 +38,13 @@ holds blank imports of them so that tasks developed in parallel never edit
 `go.mod`; it is removed when the real imports exist (Task 33).
 
 <!-- Later tasks add their sections below (configuration, keys, operation, claim page, e2e). -->
+
+## Configuration
+
+One TOML file; `config.example.toml` lists every key with its default. An
+unknown key is an error. `registry`, `bonds`, `polygon_wallet`, the node and
+Polygon key files and the directories are required; the other eight contract
+keys and `vault` stay empty until they are deployed. All key files must be
+inside `keys.dir`, which must be outside the node's data directory and outside
+the published directories. `polygon_wallet` must differ from the signing key's
+address.

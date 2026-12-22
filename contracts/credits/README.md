@@ -1171,10 +1171,12 @@ getters in `gen/`; the spec (§5, §7) is the rule when they differ.
   Registry, Tally, Rewards and Gov and text in the other six. A missing record answers `""`.
 - **Numbers.** CS and csUSDC amounts have 6 decimals; in the relay fields of a record a wallet is `0x` hex when it is a key
   (a node wallet or an EVM address) and base58 in the certificate keys; list getters take `count` at most 100.
-- **Block time.** A getter that reads `getBlockchainTimeMills()` (`getTime`, `getMarket`, `getBandDay`, `getCertDone`, the
-  getters that apply lazy work, and others) fails as a plain getter on a real node: the node answers status 0 and the value
-  `Credits Node error: Failure: ` (Task 37, run 50688599645). Send such a call as a signed call (`forgetNewState` false), or
-  use the relayer's own clock; the executor harness does not show this.
+- **Block time.** A getter that reads `getBlockchainTimeMills()` fails as a plain getter on a real node: the node answers
+  status 0 and the value `Credits Node error: Failure: ` (Task 37, run 50688599645). These are `getTime` in every contract;
+  Token `getPause`; Exchange `getMarket`, `getBandDay`, `getCreditWindow`, `getEpoch`, and `getCertDone` for `BandDay` only;
+  Attest `getConditions`, `getTrust`, `getReportDays`; Tally `getApplication`; Gov `getProposal`, `getSlash`. Send such a call
+  as a signed call (`forgetNewState` false; it is a paid transaction), or derive the value from getters that do not read the
+  time and the block time of the node; the executor harness does not show this. Every other getter works as a plain getter.
 - **Errors.** A refused call throws an error whose text starts with the word of [spec §5.13](../../docs/spec.md#513-errors)
   (`state`, `time`, `limit`, `done`, `mismatch`, `signature`, `threshold`, ...); a `relay` that is not an error answers the
   word of the answer set (`applied`, `pending <ms>`, `late`, ...).
@@ -1187,7 +1189,7 @@ getters in `gen/`; the spec (§5, §7) is the rule when they differ.
 
 | Method | Returns | Answer or effect |
 |---|---|---|
-| `relay(String type, String fields, String payload, String sigs)` | `String` | Applies one certificate ([§5.4](../../docs/spec.md#54-certificates)): `type` its name, `fields` the struct fields after `bridge` comma-joined in catalogue order, `payload` the payload or `""`, `sigs` the signatures. Answers the word of its result (`applied`, `pending <ms>`, `done`, `late`, `received`, `stale`, `limit: ...`) or throws. Every call runs the contract's due lazy updates first. |
+| `relay(String type, String fields, String payload, String sigs)` | `String` | Applies one certificate ([§5.4](../../docs/spec.md#54-certificates)): `type` its name, `fields` the struct fields after `bridge` joined with `\|` in catalogue order, `payload` the payload or `""`, `sigs` the signatures. Answers the word of its result (`applied`, `pending <ms>`, `done`, `late`, `received`, `stale`, `limit: ...`) or throws. Every call runs the contract's due lazy updates first. |
 | `payable(BigDecimal amount, byte[] userData)` | `String` | Only Bonds (user data `bond`) and Exchange (user data `ask\|<price>`) take CS; every other contract throws `state` and the node returns the payment. |
 | `getSignerSet(long nonce)` | `String` | The signer set of that nonce as the vault signs it, `""` when not applied (Registry: the recorded set, source of truth). |
 | `getGenesis()` | `String` | The hash of the applied `Genesis` (`""` before it); equal in all ten contracts after the genesis. |

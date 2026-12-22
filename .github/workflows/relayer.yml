@@ -11,6 +11,9 @@ on:
       - 'testvectors/**'
       - 'probes/network/bridge_net.py'
       - 'contracts/credits/tools/deploy_tx.py'
+      - 'contracts/evm/src/**'
+      - 'contracts/evm/foundry.toml'
+      - 'contracts/evm/remappings.txt'
       - '.github/workflows/relayer.yml'
   pull_request:
     paths:
@@ -18,6 +21,9 @@ on:
       - 'testvectors/**'
       - 'probes/network/bridge_net.py'
       - 'contracts/credits/tools/deploy_tx.py'
+      - 'contracts/evm/src/**'
+      - 'contracts/evm/foundry.toml'
+      - 'contracts/evm/remappings.txt'
       - '.github/workflows/relayer.yml'
   workflow_dispatch:
 
@@ -83,3 +89,21 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
           "$RUNNER_TEMP/venv/bin/python" relayer/scripts/gen_tx_vectors.py node
           git diff --exit-code -- relayer/internal/credits/testdata/tx_vectors.json
+
+  vault-abi:
+    name: Vault ABI (regenerate and diff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Install dependencies (pinned, see contracts/evm/README.md)
+        working-directory: contracts/evm
+        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+      - name: Regenerate and diff
+        run: |
+          make -C relayer abi
+          git diff --exit-code -- relayer/internal/evm/vaultabi/vault.json

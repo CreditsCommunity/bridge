@@ -242,3 +242,21 @@ An unknown name, a bad argument or a fault given twice is an error.
 from block time, not from it.
 
 CI runs the tests twice: without the tag and with `-tags faults`.
+## Vault reader and submitter
+
+`evm.VaultReader` reads `UsdcVault` through every source at a finalized block number, as above. `ClaimEvents` rebuilds
+each claim from the calldata of a `claim` sent to the vault, or from `queued(index)`; a kind 0 claim made through
+another contract is rebuilt from its event, a kind 1 one stays unknown.
+
+`evm.Submitter` sends the signed vault updates, and the migration claims, from the submitter account, which pays the
+gas in POL. Before anything is sent it checks the signatures (sorted signers; a majority for a signer set), simulates
+the call and refuses one that reverts. One transaction is bounded: at most 16,000,000 gas (the largest call,
+`updateSigners` with 64 new signers, executes about 12.5M) and at most 500 gwei (the vault's initial
+`maxRefundGasPrice`; while the network asks more, nothing is sent), so at most 8 POL. The price is the network's plus
+a fifth, never below 30 gwei. A send with no clear answer is a `*SendUnknownError`: the transaction may land, so it is
+never reported as a failure. A transaction that stays pending is not replaced by the relayer: later ones queue behind
+its nonce.
+
+The ABI in `internal/evm/vaultabi/vault.json` is generated from `contracts/evm` with `make -C relayer abi` (forge and
+`jq`, with the libraries of [contracts/evm](../contracts/evm/README.md) installed); the CI job `vault-abi` regenerates
+it and fails on any difference.

@@ -156,3 +156,16 @@ git clone https://github.com/CreditsCommunity/node.git <node>   # then check out
 git -C <node> submodule update --init third-party/thrift-interface-definitions
 python3 scripts/gen_tx_vectors.py <node>
 ```
+## Store
+
+`internal/store` is one bbolt file (`store.path`) with everything the relayer signed and sent, its cursors and its
+archive. It is what keeps the relayer from signing two different facts for one key, so:
+
+- Its directory must be `0700` and the file `0600`, both owned by the relayer user; missing ones are created so,
+  and anything looser is refused. The install above makes `/var/lib/credits-relayer` `0755`, so give the store a
+  directory of its own, for example `path = "/var/lib/credits-relayer/db/store.db"`.
+- A record is synced before the relayer signs or sends; a failed write stops the store until a restart.
+- A damaged or empty file is refused at start. Never delete the store, or restore an older copy of it, to get past
+  an error: a relayer that forgot what it signed can sign a second fact for one key and lose its bond.
+- One process at a time (`ErrLocked`). A store recorded for another chain, vault, Registry or node wallet is
+  refused.

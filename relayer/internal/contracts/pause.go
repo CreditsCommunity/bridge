@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -49,11 +50,11 @@ type PauseWatch struct {
 	state *PauseState
 	// pos is how far the history is dealt with; seen are the calls above it that already caused a read; held the calls
 	// without a sure outcome at the last reading
-	scanner credits.Scanner
 	pos     credits.Position
 	seen    map[credits.TxID]bool
 	held    map[credits.TxID]bool
 	members map[[32]byte]bool // of the last reading
+	owed    bool              // a read was called for and has not succeeded
 	// after failed paid reads
 	failures  int
 	retryAtMs int64
@@ -62,7 +63,8 @@ type PauseWatch struct {
 }
 
 // State is the pause as last read, its full level ended by itself when its time has passed. A pause or unpause that
-// succeeded is read for at once, on the node's word and at any depth.
+// succeeded is read for at once, on the node's word and at any depth. Each call reads the history from its newest row,
+// and acts on what it found there even if an older page fails.
 func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -74,18 +76,16 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 	for _, m := range wallets {
 		members[m] = true
 	}
-	w.scanner.History, w.scanner.Contract = src.History, src.Address
-	w.scanner.MaxPages, w.scanner.GiveUp, w.scanner.Recent = maxHistoryPages, giveUpBlocks, true
+	// a fresh scanner each time: never a pass left over from a call that failed, the newest rows come first
+	scanner := credits.Scanner{History: src.History, Contract: src.Address, MaxPages: maxHistoryPages,
+		GiveUp: giveUpBlocks, Recent: true}
 	// only a member of the copy at the time of the call can succeed, whatever it is now
-	w.scanner.Want = func(r credits.ContractTx) bool {
+	scanner.Want = func(r credits.ContractTx) bool {
 		return r.Kind == credits.KindCall && (r.Method == mPauseCall || r.Method == mApproveUnpause) &&
 			(r.Succeeded() || members[r.Source] || w.members[r.Source] || w.held[r.ID])
 	}
 	// The history is read before the state: a call landing in between is found at the next cycle.
-	found, err := w.scanner.Scan(ctx, w.pos, math.MaxInt64)
-	if err != nil {
-		return PauseState{}, err
-	}
+	found, scanErr := scanner.Scan(ctx, w.pos, math.MaxInt64)
 	var triggers []credits.TxID
 	held := map[credits.TxID]bool{}
 	trigger := func(r credits.ContractTx) {
@@ -93,37 +93,49 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 			triggers = append(triggers, r.ID)
 		}
 	}
-	for _, c := range found.Calls {
+	for _, c := range append(found.Early, found.Calls...) {
 		trigger(c.ContractTx)
 	}
 	for _, r := range found.Pending {
 		trigger(r)
 		held[r.ID] = true
 	}
+	if scanErr != nil && len(triggers) == 0 && !w.owed {
+		return PauseState{}, scanErr
+	}
 	now, err := src.Now(ctx)
 	if err != nil {
 		return PauseState{}, err
 	}
 	// a history too long to read through in one go is answered by a read
-	overrun := !found.Complete
-	if w.state == nil || len(triggers) > 0 || overrun {
+	overrun := scanErr == nil && !found.Complete
+	if w.state == nil || len(triggers) > 0 || overrun || w.owed {
+		w.owed = true
 		if err := w.read(ctx, src, triggers, now); err != nil {
 			return PauseState{}, err
 		}
+		w.owed = false
 	}
-	w.members, w.held = members, held
 	if w.seen == nil {
 		w.seen = map[credits.TxID]bool{}
 	}
 	for _, id := range triggers {
 		w.seen[id] = true
 	}
+	if scanErr != nil {
+		// the position stays; what was found open is still to be followed
+		if w.held == nil {
+			w.held = map[credits.TxID]bool{}
+		}
+		maps.Copy(w.held, held)
+		return w.state.at(now), nil
+	}
+	w.members, w.held = members, held
 	switch {
 	case found.Complete:
 		w.pos = found.Position
 	default:
 		// the read covers the rest: go on from the newest row, or from below the oldest call still open
-		w.scanner.Reset()
 		last := found.Newest
 		if len(found.Pending) > 0 {
 			last = credits.TxID{Seq: found.Pending[0].ID.Seq - 1}

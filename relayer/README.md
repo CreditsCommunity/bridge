@@ -317,7 +317,9 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   - An entry closes only on a deep fact: Mint's mismatch for the id was opened, or resolved (the successful
     `conflict` relay in Mint's history); the record holds the own data (a replaced block); or the record was evicted
     (alarm `mint-unreported`). A closing record is archived once its 10 minutes are over.
-  - An accepted report (`ok`, `mismatch`) only stops further ones under the same signer set. It is due again when
+  - An accepted report (`ok`, `mismatch`) only stops further ones under the same signer set. A conflict relay of
+    unknown outcome (anyone can send one) is no end of a conflict: if Mint does not show that conflict, the report may
+    go again, at the pace of the back-off. It is due again when
     a conflict of another id ends (Mint opens one mismatch at a time), and, after the back-off, when the deep record
     lacks this member's bit (a replaced block). A mask bit alone proves nothing. Not a member: it waits. Refused or outcome unknown: again after 10 minutes, 1 hour, then daily. A new
     set: due at once.

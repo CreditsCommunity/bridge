@@ -1,6 +1,7 @@
 package loops
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,36 +24,36 @@ const (
 	historyReport = "mintHistory"
 )
 
-// resolution is a conflict decision relayed to Mint. Known: it succeeded, deep, at block Seq. Otherwise its outcome
-// was never seen: it closes nothing, and counts as an end of the conflict (a report sent again only costs its fee).
-type resolution struct {
-	Seq   int64 `json:"seq"`
-	Known bool  `json:"known"`
-}
+// maxUnsure bounds the stored relays of unknown outcome: anyone can send them, the newest are kept.
+const maxUnsure = 16
 
 // mintHistory is stored as one, so that the position never passes what was not kept.
 type mintHistory struct {
-	Position credits.Position      `json:"position"`
-	Resolved map[uint64]resolution `json:"resolved"`
+	Position credits.Position `json:"position"`
+	// Resolved are the ids whose conflict a successful, deep relay ended, with the block of its state.
+	Resolved map[uint64]int64 `json:"ends"`
+	// Unsure are the ids of relays whose outcome was never seen, with the block of the call. They are no end of a
+	// conflict: they close nothing, and only let a report be sent again if Mint's own state allows.
+	Unsure map[uint64]int64 `json:"unsure"`
 }
 
-// conflicts is what the history says of conflicts: resolved by deposit id, and recent the ids whose resolution has
-// succeeded and is not deep yet. complete is false while there are rows left to read. Whatever the error, resolved
-// holds everything known.
-func (e *Env) scanConflicts(ctx context.Context) (resolved map[uint64]resolution, recent map[uint64]bool,
-	complete bool, err error) {
-	var h mintHistory
+// scanConflicts goes on with the history. recent are the ids whose resolution has succeeded and is not deep yet.
+// complete is false while there are rows left to read. Whatever the error, h holds everything known.
+func (e *Env) scanConflicts(ctx context.Context) (h mintHistory, recent map[uint64]bool, complete bool, err error) {
 	raw, ok, err := e.Store.Report(historyReport)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("loops: %w", err)
+		return h, nil, false, fmt.Errorf("loops: %w", err)
 	}
 	if ok {
 		if err := json.Unmarshal(raw, &h); err != nil {
-			return nil, nil, false, fmt.Errorf("loops: history of Mint: %w", errors.Join(store.ErrCorrupt, err))
+			return mintHistory{}, nil, false, fmt.Errorf("loops: history of Mint: %w", errors.Join(store.ErrCorrupt, err))
 		}
 	}
 	if h.Resolved == nil {
-		h.Resolved = map[uint64]resolution{}
+		h.Resolved = map[uint64]int64{}
+	}
+	if h.Unsure == nil {
+		h.Unsure = map[uint64]int64{}
 	}
 	deep, _ := e.deepSeq()
 	e.history.History, e.history.Contract, e.history.MaxPages = e.Chain, e.mintAddress(), conflictPages
@@ -65,25 +66,35 @@ func (e *Env) scanConflicts(ctx context.Context) (resolved map[uint64]resolution
 		}
 	}
 	if err != nil {
-		return h.Resolved, recent, false, fmt.Errorf("loops: history of Mint: %w", err)
+		return h, recent, false, fmt.Errorf("loops: history of Mint: %w", err)
 	}
 	if !got.Complete {
-		return h.Resolved, recent, false, nil
+		return h, recent, false, nil
 	}
 	for _, c := range got.Calls {
 		id, _ := conflictOf(c.ContractTx)
-		seq := c.ID.Seq
 		if c.Known {
-			seq = c.StateTx.Seq
+			h.Resolved[id] = c.StateTx.Seq
+		} else {
+			h.Unsure[id] = c.ID.Seq
 		}
-		h.Resolved[id] = resolution{seq, c.Known || h.Resolved[id].Known}
+	}
+	for len(h.Unsure) > maxUnsure {
+		var oldest uint64
+		first := true
+		for id, at := range h.Unsure {
+			if first || cmp.Or(cmp.Compare(at, h.Unsure[oldest]), cmp.Compare(id, oldest)) < 0 {
+				oldest, first = id, false
+			}
+		}
+		delete(h.Unsure, oldest)
 	}
 	h.Position = got.Position
 	data, err := json.Marshal(h)
 	if err == nil {
 		err = e.Store.PutReport(historyReport, data)
 	}
-	return h.Resolved, recent, err == nil, err
+	return h, recent, err == nil, err
 }
 
 // conflictOf is the deposit id of a relay of a conflict decision, whatever its outcome.

@@ -3,6 +3,7 @@ package loops_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -777,5 +779,141 @@ func TestResolutionKnownAfterAScanEndingBeforeItsState(t *testing.T) {
 	must(t, err)
 	if !open || m.DepositID != 1 {
 		t.Fatal("the second did not open", open, m.DepositID)
+	}
+}
+
+// strangers is a node whose Mint history holds relays of a conflict decision that never got a state row: anyone can
+// send one that fails and whose outcome the node forgets.
+type strangers struct {
+	credits.Chain
+	rows []credits.ContractTx
+}
+
+func (s *strangers) relay(seq int64, id uint64) {
+	text := func(v string) *general.Variant { return &general.Variant{VString: &v} }
+	s.rows = append(s.rows, credits.ContractTx{ID: credits.TxID{Seq: seq, Index: 1000 + int32(len(s.rows))},
+		Kind: credits.KindCall, Method: "relay", Source: [32]byte{66}, State: credits.StatePending,
+		Params: []*general.Variant{text("Decision"), text("1|11|1"), text(strconv.FormatUint(id, 10) + "|0x00")}})
+}
+
+// later adds a row nobody asked for: a call is given up by the age of the history's newest row.
+func (s *strangers) later(seq int64) {
+	s.rows = append(s.rows, credits.ContractTx{ID: credits.TxID{Seq: seq, Index: 999}, Kind: credits.KindTransfer})
+}
+
+func (s *strangers) ContractTxs(ctx context.Context, c [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	all := slices.Clone(s.rows)
+	for from := int64(0); ; from += 100 {
+		page, err := s.Chain.ContractTxs(ctx, c, from, 100)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+		if len(page) < 100 {
+			break
+		}
+	}
+	slices.SortFunc(all, func(a, b credits.ContractTx) int {
+		if a.ID.Seq != b.ID.Seq {
+			return int(b.ID.Seq - a.ID.Seq)
+		}
+		return int(b.ID.Index - a.ID.Index)
+	})
+	n := int64(len(all))
+	return all[min(offset, n):min(offset+limit, n)], nil
+}
+
+// A relay without outcome is not the end of a conflict: it closes nothing, it resends only what Mint's own state
+// allows, and at the pace of the back-off.
+func TestStrangersFailedRelaysDoNotEndAConflict(t *testing.T) {
+	t.Parallel()
+	c := forged(t)
+	e := c.Envs[2]
+	node := &strangers{}
+	step := func() {
+		t.Helper()
+		must(t, e.L.Refresh(ctx))
+		node.Chain = c.W.Chain()
+		e.L.Chain = node
+		must(t, loops.DepositStep(ctx, e.L))
+		must(t, loops.ReportMintStep(ctx, e.L))
+		c.W.AdvanceCreditsBlocks(2)
+	}
+	step()
+	// a relay keyed by an id, then long enough for it to be given up
+	round := func(id uint64, wait time.Duration) int {
+		t.Helper()
+		c.W.AdvanceCreditsBlocks(2)
+		must(t, e.L.Refresh(ctx))
+		node.relay(e.L.Health.Head, id)
+		c.jump(t, wait)
+		must(t, e.L.Refresh(ctx))
+		node.later(e.L.Health.Head)
+		step()
+		if e.open(t) != 1 {
+			t.Fatal("closed by a failed relay")
+		}
+		return c.reports(t, 2)
+	}
+	// sent again, then not before an hour, then not before a day: the attempts are kept
+	for i, r := range []struct {
+		id   uint64
+		wait time.Duration
+		want int
+	}{{5, 25 * time.Minute, 2}, {6, 25 * time.Minute, 2}, {7, 40 * time.Minute, 3}, {8, 2 * time.Hour, 3},
+		// the day is over: the one owed since the relay of 8 goes
+		{0, 25 * time.Hour, 4},
+		// one keyed by the entry's own id says nothing of another conflict
+		{0, 25 * time.Hour, 4}} {
+		if got := round(r.id, r.wait); got != r.want {
+			t.Fatal("round", i, got, "reports, want", r.want)
+		}
+	}
+	// what strangers make stored stays bounded
+	must(t, e.L.Refresh(ctx))
+	for id := range uint64(60) {
+		node.relay(e.L.Health.Head, 100+id)
+	}
+	c.jump(t, 25*time.Minute)
+	must(t, e.L.Refresh(ctx))
+	node.later(e.L.Health.Head)
+	step()
+	raw, ok, err := e.Store.Report("mintHistory")
+	must(t, err)
+	var h struct {
+		Unsure map[string]int64 `json:"unsure"`
+	}
+	must(t, json.Unmarshal(raw, &h))
+	if !ok || len(h.Unsure) == 0 || len(h.Unsure) > 16 {
+		t.Fatal(len(h.Unsure))
+	}
+}
+
+// While Mint is in the conflict a relay without outcome names, it has not ended: nothing is sent.
+func TestFailedRelayOfTheOpenConflictResendsNothing(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.W.Deposit(user(1), 100*usd, 0)
+	c.W.Deposit(user(2), 100*usd, 0)
+	c.finalize()
+	c.forge(t, 0, 0, 1)
+	c.forge(t, 1, 0, 1)
+	for _, i := range []int{0, 1, 0} {
+		must(t, witness(t, c.Envs[i], false))
+	}
+	e := c.Envs[0]
+	node := &strangers{}
+	c.W.AdvanceCreditsBlocks(2)
+	must(t, e.L.Refresh(ctx))
+	node.relay(e.L.Health.Head, 0)
+	c.jump(t, 25*time.Hour)
+	must(t, e.L.Refresh(ctx))
+	node.later(e.L.Health.Head)
+	node.Chain = c.W.Chain()
+	e.L.Chain = node
+	must(t, loops.ReportMintStep(ctx, e.L))
+	c.W.AdvanceCreditsBlocks(2)
+	if c.reports(t, 0) != 2 {
+		t.Fatal(c.reports(t, 0))
 	}
 }

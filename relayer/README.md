@@ -294,48 +294,54 @@ another contract is rebuilt from its event, a kind 1 one stays unknown.
 
 `evm.Submitter` sends the signed vault updates, and the migration claims, from the submitter account, which pays the
 gas in POL. Before anything is sent it checks the signatures (sorted signers; a majority for a signer set) and
-simulates the call: a `pause` goes out if any source can estimate it, any other kind is stopped by one revert. Every
-source gets the same signed bytes: sent if any takes it. The lowest gas price given is paid first, the highest once a
-transaction is stuck.
+simulates the call: any revert stops an update (a `pause` is simulated per source, see below). Every source gets the
+same signed bytes: sent if any takes it. The lowest gas price given is paid first, the highest once a transaction is
+stuck (a `pause` pays each source's own price).
 
 Cost of one transaction:
 
 | Kind | Gas at most | Price at most | POL at most |
 |---|---|---|---|
-| `pause` | the highest estimate with headroom, at least 400,000 and at most 3,500,000 (a pause is about 270,000; 2.8M when it also applies a pending 64-entry whitelist) | 2,000 gwei | 7 |
+| `pause` | the source's estimate with headroom, at least 400,000 and at most 3,500,000 (a pause is about 270,000; 2.8M when it also applies a pending 64-entry whitelist) | 2,000 gwei | 7 |
 | every other | 16,000,000 (`updateSigners` with 64 new signers executes about 12.5M) | 500 gwei (the vault's initial `maxRefundGasPrice`) | 8 |
 
-While the lowest price given is above the cap of a kind, nothing new of that kind is signed. The price is that one
-plus a fifth, never below 30 gwei. A pause above the gas pool's `maxRefundGasPrice` is refunded only in part.
+While the lowest price given is above the cap of a kind, nothing new of that kind is signed (a `pause`: a source whose
+own price is above it signs nothing). The price is the one given plus a fifth, never below 30 gwei. A pause above the
+gas pool's `maxRefundGasPrice` is refunded only in part.
 
 **Keep POL on the submitter.** A node takes a transaction only if the account holds its gas limit times its price,
 though only the gas used is paid. An ordinary pause (limit 400,000) needs 0.02 POL at 50 gwei and **0.8 POL at 2,000
-gwei**; 3.2 POL cover it at the four candidate nonces at once. Every nonce a source reports as mined gets the whole
-limit, the extras (finalized nonce, earlier pauses) 400,000; while a source says the account cannot cover a pause's
-limit it is offered at 400,000 too.
-
-One pause needs more: when a matured whitelist or cap change is still to be applied (nobody has called the vault since),
-the pause applies it, up to 2.8M gas, so 6.8 POL at 2,000 gwei. With less on the account the 400,000 copy runs out of gas
-on chain (it costs 400,000 times the price) and the vault stays unpaused until the account is funded, the price falls, or
-anyone calls `pokePending()`.
+gwei**. One pause needs more: when a matured whitelist or cap change is still to be applied (nobody has called the vault
+since), the pause applies it, up to 2.8M gas, so 6.8 POL at 2,000 gwei. With less on the account the 400,000 copy runs
+out of gas on chain (it costs 400,000 times the price) and the vault stays unpaused until the account is funded, the
+price falls, or anyone calls `pokePending()`.
 
 **Nonces.** Every kind but `pause` is sent only while all sources give the same mined and the same pending nonce (asked
 3 times, 2 s apart); else nothing is sent, the next cycle tries again, and another relayer can submit the update
 meanwhile. `NonceAlarm()` then says what each source gave, by its position in `polygon.rpc`. A source that stays the
 odd one out, call after call, is wrong: **replace it**; until then only pauses leave this relayer.
 
-A `pause` waits for no other update (one that is not a pause and not signed yet gives up, `ErrPauseFirst`). It is signed
-at each mined nonce any source gives, plus the finalized one and those of earlier pauses (4 in all), replaces what is
-recorded there and is offered at each nonce on its own; it doubles its price while a source answers "underpriced". The
-vault applies it once: it has one pause nonce and a deadline of at most an hour, so a spare copy at a higher nonce, if
-ever mined, reverts and costs about 57,000 gas (37,000 past its deadline). A nonce with a recorded pause is used by no
-other kind.
+**Pause.** A `pause` waits for no other update (one that is not a pause and not signed yet gives up, `ErrPauseFirst`).
+It goes out on one lane per source, and nothing one source answers is merged with another's. A lane signs at its own
+source's mined nonce, with that source's estimate and price, and offers it to that source. "Underpriced" doubles the
+price; "nonce too low" reads the nonce again, once; any other error is followed by one offer at 400,000 gas. What a
+source accepted is then offered to the others. `PauseSubmitter.SubmitPause` says what each source did; no error only
+means that one accepted, so call again every cycle until the vault shows the pause. A repeated call offers the same
+bytes, until the source asks more or 30 s pass; then the price rises by a fifth at least. An update is told apart by its
+calldata, so the same message signed by two signers is two pauses, which compete for the same nonce.
 
-A transaction not mined is offered again with the same bytes; after 3 minutes (30 s for a pause) it is signed again at
+The vault applies one copy of an update: it has one pause nonce per signer and a deadline of at most an hour; a copy
+mined later reverts and costs about 57,000 gas (37,000 past its deadline), 0.11 POL at 2,000 gwei. Only one transaction
+per nonce is mined, each at most 7 POL, and a lane signs for at most two nonces in a call: with sources that all lie,
+the hard bound of a call is 28 POL for 2 sources and 42 POL for 3; with honest ones, which share the nonce, 7 POL. A
+source that names a new future nonce in every call gets one signed pause each time: the daily budget has to count them.
+A nonce with a recorded pause is used by no other kind.
+
+A transaction of another kind not mined is offered again with the same bytes; after 3 minutes it is signed again at
 least a tenth higher, or, at the cap, offered again. A send with no clear answer is a `*SendUnknownError` carrying every
 hash sent, since any of them may be mined: it is never reported as a failure. What was sent is kept by a `SentLog`, in
 memory for now; every signed transaction passes through `Save` before it is sent, and `SentTx.MaxCost` with
-`MaxCost(kind)` serve a daily budget.
+`MaxCost(kind)` serve a daily budget. Records of mined nonces are removed by the next update other than a pause.
 
 The ABI in `internal/evm/vaultabi/vault.json` is generated from `contracts/evm` with `make -C relayer abi` (forge and
 `jq`, with the libraries of [contracts/evm](../contracts/evm/README.md) installed); the CI job `vault-abi` regenerates

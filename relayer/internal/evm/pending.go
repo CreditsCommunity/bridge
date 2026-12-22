@@ -14,9 +14,10 @@ import (
 // SentTx is what the submitter knows about one of its nonces.
 type SentTx struct {
 	Nonce uint64
-	Kind  string   // of the update Tx carries
-	ID    [32]byte // the digest of that update
-	Tx    *types.Transaction
+	Kind  string // of the update Tx carries
+	// ID tells updates apart: the message digest, of a pause the calldata hash
+	ID [32]byte
+	Tx *types.Transaction
 	// Hashes are all the transactions sent for the nonce that may still be
 	// mined, oldest first, whatever they carry.
 	Hashes []common.Hash

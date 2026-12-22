@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 )
@@ -196,5 +197,46 @@ func TestASnapshotTakenBeforeTheRecordDoesNotConfirmIt(t *testing.T) {
 	must(t, err)
 	if len(got) != 3 {
 		t.Errorf("%d records", len(got))
+	}
+}
+
+// A block the node does not answer for holds back its own records only, and one Step reads a bounded number.
+func TestAStuckBlockReadDoesNotStopTheOthersBecomingFinal(t *testing.T) {
+	old := blockReadTimeout
+	blockReadTimeout = 50 * time.Millisecond
+	defer func() { blockReadTimeout = old }()
+	r, open := evicted(t)
+	open()
+	ctx := context.Background()
+	if _, err := r.try(Burns, 0); !errors.Is(err, ErrNotFinal) {
+		t.Fatalf("got %v", err)
+	}
+	_, seq, _, _, err := r.st.Record("burns", 3)
+	must(t, err)
+	r.w.stuck = map[int64]bool{seq: true}
+	finals := func() (n int) {
+		for id := range uint64(88) { // the evicted ones
+			_, _, final, _, err := r.st.Record("burns", id)
+			must(t, err)
+			if final {
+				n++
+			}
+		}
+		return n
+	}
+	_ = r.a.Step(ctx, depth{r.w})
+	if n := finals(); n == 0 || n > blocksPerStep {
+		t.Fatalf("%d final after one Step, want 1 to %d", n, blocksPerStep)
+	}
+	for range 20 {
+		_ = r.a.Step(ctx, depth{r.w})
+	}
+	if n := finals(); n != 87 {
+		t.Errorf("%d final, want all but the one of the stuck block", n)
+	}
+	r.w.stuck = nil
+	must(t, r.a.Step(ctx, depth{r.w}))
+	if n := finals(); n != 88 {
+		t.Errorf("%d final once the node answers", n)
 	}
 }

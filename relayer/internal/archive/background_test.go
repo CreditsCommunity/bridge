@@ -81,7 +81,7 @@ func TestGetStartsAReplayAndDoesNotWaitForIt(t *testing.T) {
 	open()
 	r.a.wg.Wait()
 	// one replay gave every evicted record
-	r.step()
+	r.drain()
 	for _, id := range []uint64{0, 3, 50, 87} {
 		if rec, err := r.a.Get(ctx, Burns, id); err != nil || rec.ID != id || !rec.Final {
 			t.Errorf("burn %d: %+v, %v", id, rec, err)

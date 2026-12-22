@@ -29,11 +29,14 @@ const AlarmReplayLate = "replay-late"
 
 const (
 	relaySLA = time.Hour
-	// hashTimeout bounds the reads of the block hashes of replayed records.
-	hashTimeout = 30 * time.Second
+	// blocksPerStep bounds the block hashes one Step reads; the other due records wait for the next ones.
+	blocksPerStep = 32
 	// retryWait is how long the outcome of a replay stands before the same records are replayed again.
 	retryWait = time.Minute
 )
+
+// blockReadTimeout bounds each read of a block hash.
+var blockReadTimeout = 2 * time.Second
 
 // job is the latest replay of a contract.
 type job struct {
@@ -194,30 +197,42 @@ func seqs(l []replayedRecord) []int64 {
 	return out
 }
 
-// hashes reads the hashes of the blocks now. The node is never asked with a.mu held.
+// hashes reads the hashes of the blocks now, each read bounded. A block that cannot be read is missing from the
+// result and named in the error; the others are there all the same. The node is never asked with a.mu held.
 func (a *Archive) hashes(ctx context.Context, blocks []int64) (map[int64][]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, hashTimeout)
-	defer cancel()
 	out := map[int64][]byte{}
+	var errs []error
 	for _, seq := range blocks {
 		if _, ok := out[seq]; ok {
 			continue
 		}
-		b, err := a.o.Chain.Block(ctx, seq)
+		if ctx.Err() != nil {
+			return out, errors.Join(append(errs, ctx.Err())...)
+		}
+		read, cancel := context.WithTimeout(ctx, blockReadTimeout)
+		b, err := a.o.Chain.Block(read, seq)
+		cancel()
 		if err != nil {
-			return nil, fmt.Errorf("archive: block %d: %w", seq, err)
+			errs = append(errs, fmt.Errorf("archive: block %d: %w", seq, err))
+			continue
 		}
 		out[seq] = b.Hash
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
-// due is the state blocks of the replayed records that e finds deep.
+// due is state blocks of replayed records that e finds deep, at most blocksPerStep. They come in the map's
+// random order, so blocks that cannot be read do not keep the others from their turn.
 func (a *Archive) due(e Depth) (out []int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	taken := map[int64]bool{}
 	for _, p := range a.pending {
-		if e.SafeToSign(p.r.Seq) {
+		if len(out) == blocksPerStep {
+			break
+		}
+		if !taken[p.r.Seq] && e.SafeToSign(p.r.Seq) {
+			taken[p.r.Seq] = true
 			out = append(out, p.r.Seq)
 		}
 	}

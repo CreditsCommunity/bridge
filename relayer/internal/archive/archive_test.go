@@ -195,6 +195,18 @@ func (r *rig) step() {
 	r.a.wg.Wait()
 }
 
+// drain steps until the replayed records that are deep are final: a Step takes a bounded number.
+func (r *rig) drain() {
+	r.t.Helper()
+	for range 40 {
+		r.step()
+		if len(r.a.due(depth{r.w})) == 0 {
+			return
+		}
+	}
+	r.t.Fatal("replayed records stay not final")
+}
+
 // try is Get once no replay is running.
 func (r *rig) try(src Source, id uint64) (Record, error) {
 	rec, err := r.a.Get(context.Background(), src, id)
@@ -234,8 +246,7 @@ func (r *rig) get(src Source, id uint64) Record {
 	r.t.Helper()
 	rec, err := r.try(src, id)
 	if errors.Is(err, ErrNotFinal) { // a replayed record becomes final at the next Step
-		must(r.t, r.a.Step(context.Background(), depth{r.w}))
-		r.a.wg.Wait()
+		r.drain()
 		rec, err = r.try(src, id)
 	}
 	must(r.t, err)

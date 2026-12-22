@@ -343,6 +343,7 @@ type world struct {
 	engineClosed    atomic.Bool    // a replay has ended
 	hang            chan struct{}  // when set, block reads after a replay wait until it is closed
 	hung            chan struct{}  // and say so here
+	stuck           map[int64]bool // blocks whose read is never answered
 	gate            chan struct{}  // when set, an executor starts once it is closed
 }
 
@@ -447,6 +448,10 @@ func (w *world) Block(ctx context.Context, seq int64) (credits.Block, error) {
 		case <-ctx.Done():
 			return credits.Block{}, ctx.Err()
 		}
+	}
+	if w.stuck[seq] {
+		<-ctx.Done()
+		return credits.Block{}, ctx.Err()
 	}
 	w.chainMu.Lock()
 	defer w.chainMu.Unlock()

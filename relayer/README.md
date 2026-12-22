@@ -438,7 +438,7 @@ wrote) is `confirmations` deep and the record is unchanged. Final records go to 
 on: `Get` answers `ErrReplaying`, which is no failure, and a later call finds the records. One replay per contract
 at a time (one executor, so contracts wait their turn); it reads every evicted record from the first one still
 missing. A replayed record is stored as not final and made final by the `Step` that finds its block deep and
-unchanged. The outcome of a failed replay stands for a minute. A source still waiting after the relay SLA (1 h)
+unchanged (a `Step` reads at most 32 block hashes, 2 s each, without the archive lock). The outcome of a failed replay stands for a minute. A source still waiting after the relay SLA (1 h)
 raises `replay-late`. `Progress` lists the running replays (contract, transactions done, since when); `Close` stops
 them.
 

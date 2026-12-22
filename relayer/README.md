@@ -696,6 +696,10 @@ configurable) after Registry recorded it, on the contract clock, a set with fewe
 the critical alarm `set-grace-key`. The 6 h of a pair of node wallet and key count from the first of the unbroken row
 of recorded sets that hold it. A key that Bonds could not be read for is unaccounted but starts no grace; one whose part of
 Bonds' history is longer than a scan reads (10,000 pages, all answered) is unaccounted and the grace runs for it.
+The history is read over the steps: at most 20 pages and about 1 s of them per `SetsStep`, the keys by turns, those of
+the oldest unsigned sets first. A key still being read is unaccounted, starts no grace and raises nothing. After the
+first pass each step reads the newer rows before the key counts as bound. The scans are in memory: a restart begins
+them again.
 
 | Alarm | Meaning |
 |---|---|

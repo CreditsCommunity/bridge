@@ -203,7 +203,7 @@ func TestHistoryBeyondTheLimit(t *testing.T) {
 			e := c.Envs[0]
 			reads := 0
 			e.L.Chain = longHistory{e.L.Chain, c.W.Address(cert.TargetBonds), lost, &reads}
-			e.L.SetMaxScans(2)
+			e.L.SetMaxPages(30)
 			step := func() {
 				e.refresh(t)
 				_ = loops.SetsStep(ctx, e.L)

@@ -3,13 +3,15 @@
 //
 // It is what keeps a relayer from signing two facts for one key. Every record is written and synced before the
 // method returns nil, so a caller acts only after a nil error. The check and the write of a record are one
-// transaction, and a recorded value is never replaced by another one (ErrConflict), but for a pause past its
+// transaction, and a recorded value is never replaced by another one (ErrConflict), but for the vault actions of
+// ReplaceVaultSig and for a pause past its
 // deadline and an archive record that is not final. A missing record reads as "not found"; a damaged one is
 // ErrCorrupt, never "not found".
 package store
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -79,6 +81,7 @@ var (
 	bReports           = []byte("reports")
 	bCheckpoints       = []byte("checkpoints") // not in buckets: added after stores existed, created on open
 	bUnpaid            = []byte("unpaid")      // likewise: the signed withdrawals not marked claimed
+	bCertSeq           = []byte("certSeq")     // likewise: the certificate keys in the order they were recorded
 
 	// buckets are all created with the identity, so one that is missing later is damage. A bucket added after a
 	// release must instead be created when an existing store is opened.
@@ -215,7 +218,7 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 				return err
 			}
 		}
-		for _, name := range [][]byte{bCheckpoints, bUnpaid} {
+		for _, name := range [][]byte{bCheckpoints, bUnpaid, bCertSeq} {
 			if _, err := tx.CreateBucket(name); err != nil {
 				return err
 			}
@@ -229,8 +232,12 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 	if _, err := tx.CreateBucketIfNotExists(bUnpaid); err != nil {
 		return err
 	}
+	index := tx.Bucket(bCertSeq) == nil
+	if _, err := tx.CreateBucketIfNotExists(bCertSeq); err != nil {
+		return err
+	}
 	// Every record is checked now: a damaged key would otherwise read as "not signed".
-	for _, name := range append(slices.Clone(buckets), bCheckpoints, bUnpaid) {
+	for _, name := range append(slices.Clone(buckets), bCheckpoints, bUnpaid, bCertSeq) {
 		b := tx.Bucket(name)
 		if b == nil {
 			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, name)
@@ -241,6 +248,11 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 	}
 	if fill {
 		if err := fillUnpaid(tx); err != nil {
+			return err
+		}
+	}
+	if index {
+		if err := fillCertSeq(tx); err != nil {
 			return err
 		}
 	}
@@ -604,9 +616,7 @@ func (s *Store) RecordCert(t cert.Type, key string, structHash [32]byte, sig [65
 	if err != nil {
 		return err
 	}
-	rec := CertRecord{Type: t, Key: key, Hash: structHash, Sig: sig, AtMs: atMs}
-	_, err = once(s, bSignedCerts, k, rec, func(old CertRecord) bool { return old.Hash == structHash })
-	return err
+	return s.recordCert(k, CertRecord{Type: t, Key: key, Hash: structHash, Sig: sig, AtMs: atMs})
 }
 
 // RecordFact is RecordCert with the whole record and no signature: it is made before anything is signed. The same
@@ -617,8 +627,150 @@ func (s *Store) RecordFact(rec CertRecord) error {
 		return err
 	}
 	rec.Sig = [65]byte{}
-	_, err = once(s, bSignedCerts, k, rec, func(old CertRecord) bool { return old.Hash == rec.Hash })
-	return err
+	return s.recordCert(k, rec)
+}
+
+// recordCert stores a certificate record the first time, with its place in the order of records.
+func (s *Store) recordCert(k []byte, rec CertRecord) error {
+	return s.write(func(tx *bolt.Tx) error {
+		old, found, err := get[CertRecord](tx, bSignedCerts, k)
+		switch {
+		case err != nil:
+			return err
+		case found && old.Hash != rec.Hash:
+			return fmt.Errorf("%w: record %x of %s", ErrConflict, k, bSignedCerts)
+		case found:
+			return nil
+		}
+		if err := put(tx, bSignedCerts, k, rec); err != nil {
+			return err
+		}
+		return indexCert(tx, k)
+	})
+}
+
+func indexCert(tx *bolt.Tx, k []byte) error {
+	b := tx.Bucket(bCertSeq)
+	if b == nil {
+		return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, bCertSeq)
+	}
+	seq, err := b.NextSequence()
+	if err != nil {
+		return err
+	}
+	return put(tx, bCertSeq, u64(seq), k)
+}
+
+// fillCertSeq indexes the certificates of a store made before the index was kept, the oldest first.
+func fillCertSeq(tx *bolt.Tx) error {
+	type old struct {
+		key []byte
+		at  int64
+	}
+	var all []old
+	err := each(tx, bSignedCerts, func(k []byte, rec CertRecord) error {
+		all = append(all, old{slices.Clone(k), rec.AtMs})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	slices.SortStableFunc(all, func(a, b old) int { return cmp.Compare(a.at, b.at) })
+	for _, o := range all {
+		if err := indexCert(tx, o.key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SeqCert is a certificate record and its place in the order of records.
+type SeqCert struct {
+	Seq uint64
+	CertRecord
+}
+
+// certs reads at most n records from the index: after seq going forwards, or before it going back (0: from the newest).
+func (s *Store) certs(seq uint64, n int, back bool) (out []SeqCert, err error) {
+	err = s.view(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bCertSeq)
+		if b == nil {
+			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, bCertSeq)
+		}
+		c := b.Cursor()
+		var k, raw []byte
+		switch {
+		case !back:
+			k, raw = c.Seek(u64(seq + 1))
+		case seq == 0:
+			k, raw = c.Last()
+		default:
+			if k, _ = c.Seek(u64(seq)); k == nil {
+				k, raw = c.Last()
+			} else {
+				k, raw = c.Prev()
+			}
+		}
+		for k != nil && len(out) < n {
+			key, err := decode[[]byte](bCertSeq, k, raw)
+			if err != nil {
+				return err
+			}
+			rec, found, err := get[CertRecord](tx, bSignedCerts, key)
+			if err != nil {
+				return err
+			}
+			if !found || len(k) != 8 {
+				return fmt.Errorf("%w: record %x of %s", ErrCorrupt, k, bCertSeq)
+			}
+			out = append(out, SeqCert{binary.BigEndian.Uint64(k), rec})
+			if back {
+				k, raw = c.Prev()
+			} else {
+				k, raw = c.Next()
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CertsAfter is the next n certificates recorded after seq (0: from the first).
+func (s *Store) CertsAfter(seq uint64, n int) ([]SeqCert, error) { return s.certs(seq, n, false) }
+
+// CertsBefore is the n certificates recorded before seq, the newest first (0: from the newest).
+func (s *Store) CertsBefore(seq uint64, n int) ([]SeqCert, error) { return s.certs(seq, n, true) }
+
+// SignedBefore is the n signed withdrawals of the highest ids below id.
+func (s *Store) SignedBefore(id uint64, n int) (out []Signed, err error) {
+	err = s.view(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bSignedWithdrawals)
+		if b == nil {
+			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, bSignedWithdrawals)
+		}
+		c := b.Cursor()
+		k, raw := c.Seek(u64(id))
+		if k == nil {
+			k, raw = c.Last()
+		} else {
+			k, raw = c.Prev()
+		}
+		for ; k != nil && len(out) < n; k, raw = c.Prev() {
+			w, err := decode[Signed](bSignedWithdrawals, k, raw)
+			if err != nil {
+				return err
+			}
+			out = append(out, w)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // SetCertSig fills in the signature of the recorded fact of hash; one already there stands. Another hash, or no
@@ -699,6 +851,22 @@ func (s *Store) RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig 
 	_, err := once(s, bVaultSigs, named(kind, u64(nonce)), vaultSig{msgHash, sig},
 		func(old vaultSig) bool { return old.Hash == msgHash })
 	return err
+}
+
+// replaceableSigs are the vault actions Gov approves. The vault takes one message per nonce, so a relayer whose
+// signed one can not be applied may sign another approved one at that nonce.
+var replaceableSigs = map[string]bool{"cap": true, "block": true, "migration": true, "gasparams": true,
+	"mindeposit": true}
+
+// ReplaceVaultSig records another message for (kind, nonce), for the kinds of replaceableSigs alone; any other is
+// ErrConflict.
+func (s *Store) ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error {
+	if !replaceableSigs[kind] {
+		return fmt.Errorf("%w: a signed %s is final", ErrConflict, kind)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return put(tx, bVaultSigs, named(kind, u64(nonce)), vaultSig{msgHash, sig})
+	})
 }
 
 func (s *Store) VaultSig(kind string, nonce uint64) (hash [32]byte, sig [65]byte, ok bool, err error) {

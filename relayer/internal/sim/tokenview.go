@@ -242,3 +242,11 @@ func (w *World) ToExchange(from [32]byte, a units.CsUSDC, maxPrice units.Price) 
 	})
 	return id, err
 }
+
+func (v *tokenView) Accounts(context.Context) (out contracts.Accounts, err error) {
+	v.read(func(t *tokenModel) {
+		out = contracts.Accounts{Supply: units.CsUSDC(t.supply), Exchange: units.CsUSDC(max(0, t.of(exchangeAccount))),
+			Dust: units.CsUSDC(t.dust), Fund: units.CsUSDC(t.fund), Residuals: units.CsUSDC(t.residuals)}
+	})
+	return out, nil
+}

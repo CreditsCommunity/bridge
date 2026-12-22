@@ -615,3 +615,8 @@ func (v *bondsView) ReturnSlash(_ context.Context, id uint64) error {
 	return v.call("returnSlash", []*general.Variant{p}, false, false,
 		func(c *callCtx, m *bondsModel) { m.returnSlash(c, id) })
 }
+
+func (v *bondsView) WalletRows(context.Context) (used, bound uint64, err error) {
+	v.read(func(m *bondsModel) { used = uint64(len(m.wallets)) })
+	return used, maxWallets, nil
+}

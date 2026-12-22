@@ -99,13 +99,28 @@ type VaultReader interface {
 	ClaimEvents(ctx context.Context, from, to uint64) ([]ClaimEvent, error)
 	// Queue is the unpaid entries, oldest first.
 	Queue(ctx context.Context, block uint64) ([]QueuedClaim, error)
+	// QueueRange is at most n entries from index from, or from the queue's head when that is higher, paid ones
+	// included; tail is the index after the last entry.
+	QueueRange(ctx context.Context, from uint64, n int, block uint64) (entries []QueuedClaim, tail uint64, err error)
 	Nonce(ctx context.Context, kind uint8, block uint64) (uint64, error)
 	PauseNonce(ctx context.Context, signer common.Address, block uint64) (uint64, error)
 	LastPauseByNodeWallet(ctx context.Context, nodeWallet [32]byte, block uint64) (uint64, error)
 	// Thresholds are threshold() and unpauseThreshold().
 	Thresholds(ctx context.Context, block uint64) (t, u int, err error)
+	// PauseBannedUntil is pauseBannedUntilNodeWallet, 0 if never banned.
+	PauseBannedUntil(ctx context.Context, node [32]byte, block uint64) (uint64, error)
+	// EpisodePausers are the node wallets that paused in the episode under way.
+	EpisodePausers(ctx context.Context, block uint64) ([][32]byte, error)
 	Paused(ctx context.Context, block uint64) (paused, full bool, err error)
 	MigrationTime(ctx context.Context, block uint64) (uint64, error)
+	// Actions are the vault's events of its Gov-approved actions of blocks from to to (inclusive), in chain order.
+	Actions(ctx context.Context, from, to uint64) ([]ActionEvent, error)
+	// Founders are the founders not removed, whether in the set or not.
+	Founders(ctx context.Context, block uint64) ([]common.Address, error)
+	// PendingCaps are the raises that wait for CHANGE_DELAY; an At of 0 is none.
+	PendingCaps(ctx context.Context, block uint64) (p PendingCaps, err error)
+	// HasCode reports whether a holds a contract.
+	HasCode(ctx context.Context, a common.Address, block uint64) (bool, error)
 }
 
 type vaultReader struct {
@@ -325,6 +340,26 @@ func (r *vaultReader) Queue(ctx context.Context, block uint64) ([]QueuedClaim, e
 		}
 	}
 	return out, nil
+}
+
+func (r *vaultReader) QueueRange(ctx context.Context, from uint64, n int, block uint64) ([]QueuedClaim, uint64, error) {
+	s := &reads{ctx: ctx, r: r, block: block}
+	head, tail := read[*big.Int](s, "queueHead"), read[*big.Int](s, "queueTail")
+	if s.err != nil {
+		return nil, 0, s.err
+	}
+	if !head.IsUint64() || !tail.IsUint64() || head.Uint64() > tail.Uint64() {
+		return nil, 0, fmt.Errorf("%w: vault queue from %v to %v", ErrBadData, head, tail)
+	}
+	var out []QueuedClaim
+	for i := max(from, head.Uint64()); i < tail.Uint64() && len(out) < n; i++ {
+		q, err := r.entry(ctx, new(big.Int).SetUint64(i), block)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, q)
+	}
+	return out, tail.Uint64(), nil
 }
 
 // claimTuple is VaultTypes.Claim as the ABI names its fields.
@@ -567,4 +602,12 @@ func (r *vaultReader) claimLog(ctx context.Context, l types.Log, block uint64, o
 	}
 	*out = append(*out, e)
 	return nil
+}
+
+func (r *vaultReader) PauseBannedUntil(ctx context.Context, nodeWallet [32]byte, block uint64) (uint64, error) {
+	return call[uint64](ctx, r, block, "pauseBannedUntilNodeWallet", nodeWallet)
+}
+
+func (r *vaultReader) EpisodePausers(ctx context.Context, block uint64) ([][32]byte, error) {
+	return call[[][32]byte](ctx, r, block, "episodePauserNodeWallets")
 }

@@ -829,6 +829,49 @@ all and only while the period is the previous hour; then it is given up with a w
 
 Claims of kind 1 (`loops.MigrationClaimsStep`) carry every signature found. With a whitelist on the vault they wait up
 to 10 minutes after they are due for a whitelist majority, then go out with the threshold.
+
+## Gov decisions, vault updates and the submitter
+
+`loops.DecisionStep`, `loops.UpdatesStep` and `loops.SubmitterStep` (and `loops.PauseStep` for the watchdog) are run
+every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
+
+- **Decisions.** `getDecision` is read from `CurProposalScan` to Gov's `nextId` (a bounded number a step); `getProposal`
+  (paid) is read once per executed proposal: executed, with the decision's own subject, `seq` and `executedAt`, at
+  depth. Gov checked the bar when it executed, so the votes are counted again only while its signer-set copy is the one
+  that stood then; too few there is the critical alarm `decision-contradiction`. A proposal Gov no longer shows is left
+  unsigned and read again. The per-kind checks of the Certificate duties table follow. A decision
+  signed at 14 days or later raises `decision-expired` with the `relayer ctl propose` command. `bondRelease` refused by
+  Bonds is sent again hourly.
+- **Uphold.** For every appealed slash (Bonds' `getSlash`) whose false-claim record is in Custody or in the archive,
+  the relayer proposes (if no open or passed proposal stands), votes and executes the `uphold`. The slash ids are
+  walked in bounded parts up to the next slash id of Bonds' snapshot; an evicted id is skipped.
+- **Vault actions.** The applied actions are those the vault's own events show (`CapSet`, `GasParamsSet`,
+  `MigrationSet`, `MinDepositSet`, read from `vault_deploy_block` on, matched in order with `getApproved`; an event of
+  an evicted action is passed over). At the vault's next nonce the first approved action after the last applied one, by
+  `seq`, that the vault would take at the finalized block is signed; one it would not take raises the critical alarm
+  `vault-action-unusable`, and with none nothing is signed. A signed message stays while the vault would take it;
+  else another takes its place (these five kinds only). Every signature is an update file
+  (`updates/<kind>-<nonce>.json`), also the one of a signer set; `loops.SignAndPublish` is what the CLI uses.
+- **Submitter.** Sends what reached its signatures after a random 0-120 s, from the next nonce of the vault: the most
+  signed message first, then the others (three a step; a refused one rests 10 minutes). Founder signatures are counted
+  from `founders()`. Below
+  `min_submitter_pol` it raises `pol-low`; below an estimated cost it waits. It refreshes the pause state every cycle
+  and sends `pokePending` as soon as a pending change matures.
+- **Restarts.** Give `evm.NewSubmitterWithLog` the log `loops.NewSentLog(store)`: it keeps the sent transactions and the
+  last agreed pause state.
+
+### Pause interface (for the watchdog)
+
+`loops.PauseStep(ctx, env, wanted)`: call it every cycle, `wanted` true while a reason to pause stands. It signs one
+pause at a time, only when the vault allows this relayer one (member; not paused, or not yet a pauser of the episode;
+cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
+the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
+for the balance. The gas limit of a pause comes from the last agreed reading of the
+vault's pending changes alone (small for 7 days after it), never from what a source answers to a transaction; the alarm
+`pause-state-old` says that reading is over 24 h old (critical from 5 days, or with none after the first hour), and
+`pause-submitter-funds` is raised at once, pause or not, while a pause would take the full limit and the balance does
+not cover its cost. `SubmitterStep` does this also after a failed `Refresh`.
+
 ## Attestations
 
 `internal/attest` holds the rules; `loops.ReportsStep`, `ConditionsStep` and `VotersStep` run them (spec 5.9, 8.5).
@@ -867,6 +910,70 @@ copy attests. A value that cannot be read (a source of ours or a candidate's nod
 A `post` of a signature whose outcome is unknown or refused is made again when Registry's history, read to its end 10
 minutes later, does not show it: three times in all.
 
+## Gov decisions, vault updates and the submitter
+
+`loops.DecisionStep`, `loops.UpdatesStep` and `loops.SubmitterStep` (and `loops.PauseStep` for the watchdog) are run
+every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
+
+- **Decisions.** `getDecision` is read from `CurProposalScan` to Gov's `nextId` (a bounded number a step); `getProposal`
+  (paid) is read once per executed proposal. A proposal whose votes are short for Gov's copy of now, or which Gov no
+  longer shows, is left unsigned and read again. The per-kind checks of the Certificate duties table follow. A decision
+  signed at 14 days or later raises `decision-expired` with the `relayer ctl propose` command. `bondRelease` refused by
+  Bonds is sent again hourly.
+- **Uphold.** For every appealed slash (Bonds' `getSlash`) whose false-claim record is in Custody or in the archive,
+  the relayer proposes (if nobody did), votes and executes the `uphold`.
+- **Vault actions.** `getApproved` in per-kind `seq` order, one vault nonce at a time. Every signature is an update file
+  (`updates/<kind>-<nonce>.json`), also the one of a signer set; `loops.SignAndPublish` is what the CLI uses.
+- **Submitter.** Sends what reached its signatures after a random 0-120 s, from the next nonce of the vault. Below
+  `min_submitter_pol` it raises `pol-low`; below an estimated cost it waits. It refreshes the pause state every cycle
+  and sends `pokePending` as soon as a pending change matures.
+- **Restarts.** Give `evm.NewSubmitterWithLog` the log `loops.NewSentLog(store)`: it keeps the sent transactions and the
+  last agreed pause state.
+
+### Pause interface (for the watchdog)
+
+`loops.PauseStep(ctx, env, wanted)`: call it every cycle, `wanted` true while a reason to pause stands. It signs one
+pause at a time, only when the vault allows this relayer one (member; not paused, or not yet a pauser of the episode;
+cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
+the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
+for the balance.
+
+## Watchdog
+
+`loops.WatchdogStep` runs right after `Env.Refresh` (spec 7.5). `Env.WatchdogOK` is true only after a run in which
+every check completed and none failed; `Env.Invariant` says what it found of I1.
+
+- A check that cannot read is never a failure: it holds `WatchdogOK` false (`watchdog-unreadable`, and after one hour
+  the critical `watchdog-blind`). Checks run one by one, each under its own budget and panic recovery, and a failure
+  is paused for as soon as its check returns.
+- What rests on two readings that are not one view (two contracts, or Credits and Polygon) is a failure only when it
+  still stands one confirmation depth later. The state of one contract (mismatch, shortfalls, `i23`, `unbonded`,
+  `genesis`) is judged at once.
+- A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
+  or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
+  days, no failure. Token applies a `voidShortfall` only while it is not paused: the relayers must lift the pause by
+  hand for it, although `MayUnpauseToken` still says `shortfalls`. After a bug is repaired without a `voidShortfall`,
+  the relayers' pipeline does not send the refused range again: anyone can relay it.
+- Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
+- A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
+  pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
+- Records left unrelayed pause after 24 h for burns, credits, debits, mint orders, false claims, slashes, statuses,
+  vote outcomes and payouts; mints and conditions days only alarm. Time during which the relayers were not signing, or
+  Token was paused, is not counted against a record made in it (burns excepted).
+- Nothing that cannot be read holds a pause back: without the node's head time only the checks of one contract's state
+  run, and a pause is still sent. Token's pause keeps two dates, the last attempt (sent again after 10 minutes, by the
+  process clock if the node's time is not known) and the last pause known to have succeeded (the 7 days); a history
+  that cannot be read, or is too long, is no success.
+- What outsiders can make large is walked in bounded parts: what this relayer signed (the newest every run); the
+  certificates of the channels whose sources cannot be listed, each read once by its place in the store and then
+  watched until it is delivered; the vault's queue, each entry compared once (500 a run) and then only the unpaid bad
+  ones.
+- A walk keeps what it has read when a later read or the check's budget fails. For what was signed, a run is complete
+  once the newest are compared: the older ones go on in the next runs, and one that cannot be read is kept to be read
+  again (at most 100): unread for 10 minutes, or with the list full, the check is incomplete.
+- "Could not read" is no answer: it clears no suspicion that waits for depth, and a record is in a pausing failure only
+  when its target answered `none` in that run (otherwise it keeps its first time, alarms, and the check is incomplete).
+- `mint-unverified`: an evicted mint record with no archived copy cannot be compared.
 ## Rewards
 
 `loops.ParticipationStep`, `PayeesStep`, `CloseStep`, `PayoutStep` and `SliceStep` (spec 5.9.4). All need the genesis time (`CycleView.Genesis`).

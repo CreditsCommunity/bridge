@@ -113,6 +113,7 @@ type World struct {
 	reorgs  []reorg
 	faults  map[int]Fault
 	pol     map[common.Address]*big.Int
+	noCode  map[common.Address]bool // Polygon accounts without a contract (SetCode)
 	vault   vaultModel
 	submits int
 
@@ -619,6 +620,14 @@ func (w *World) ForceShortfall() {
 	defer w.mu.Unlock()
 	t := w.token()
 	t.put(exchangeAccount, max(0, t.of(exchangeAccount)-1))
+}
+
+// RepairShortfall gives EXCHANGE back n units that ForceShortfall took (the bug repaired).
+func (w *World) RepairShortfall(n int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t := w.token()
+	t.put(exchangeAccount, t.of(exchangeAccount)+n)
 }
 
 // ForceMintConflict opens Mint's mismatch on the minted deposit id, with a second hash at T.

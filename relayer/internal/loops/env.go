@@ -29,6 +29,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // The alarms the loops raise in Env.Alarms, beside those of the pipeline.
@@ -63,10 +64,23 @@ type StoreAPI interface {
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error
 	RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
+	ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
+	VaultSig(kind string, nonce uint64) (hash [32]byte, sig [65]byte, ok bool, err error)
+	RecordPauseSig(signer common.Address, nonce, deadline uint64, msgHash [32]byte, sig [65]byte, nowS uint64) error
+	PauseSig(signer common.Address, nonce uint64) (hash [32]byte, deadline uint64, sig [65]byte, ok bool, err error)
 	RecordWithdrawal(w store.Signed) error
 	SignedWithdrawal(id uint64) (store.Signed, bool, error)
 	SetClaimed(id uint64) error
 	Unpaid() ([]uint64, error)
+	// The watchdog's and the status file's.
+	Flag(flag string) (bool, error)
+	SetFlag(flag string, v bool) error
+	CertsAfter(seq uint64, n int) ([]store.SeqCert, error)
+	CertsBefore(seq uint64, n int) ([]store.SeqCert, error)
+	SignedBefore(id uint64, n int) ([]store.Signed, error)
+	RelayState(t cert.Type, key string, target cert.Target) (store.RelayRec, bool, error)
+	TimedReads(day uint64) (int, units.CS, error)
+	FeesSince(ms int64) (units.CS, error)
 }
 
 // Records is the archive of the source records; *archive.Archive is one. It gives final records only.
@@ -136,6 +150,8 @@ type Env struct {
 	// DialRemote is the node API a relayer record names, for the full-node check; nil is DialCandidate (tests set it).
 	// PartBudget bounds one step's share of the reading of the conditions; 0 is 5 s.
 	PartBudget time.Duration
+	// pauseSince is when the submitter step first ran in this process.
+	pauseSince time.Time
 	DialRemote func(addr string) credits.Chain
 
 	// Refreshed each cycle; all zero after a failed Refresh.
@@ -168,6 +184,11 @@ type Env struct {
 	HistoryOutcomes int
 
 	history credits.Scanner // of Mint, for the resolved conflicts; a pass in progress lives here
+
+	// guard is what the last watchdog run found, for MayUnpauseToken.
+	guard guard
+	// signedPerRun is signedPerRun unless a test lowers it.
+	signedPerRun int
 }
 
 func (e *Env) log() *slog.Logger {
@@ -197,6 +218,7 @@ func (e *Env) evmError(err error) error {
 func (e *Env) Refresh(ctx context.Context) error {
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
 	e.Invariant, e.Self.MemberIndex = InvariantUnknown, nil
+	e.guard = guard{}
 	health, err := e.Watch.Update(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)

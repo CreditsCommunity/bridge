@@ -87,28 +87,35 @@ func (e *Env) loadQueue(key string, s *rwState) error {
 	return nil
 }
 
-// keep stores the calls that changed, then the state, and only then drops the calls applied since it was loaded with
-// the calls head to tail: a step cut short leaves the stored state whole.
+// keep stores the state with the calls that changed and drops the calls applied since it was loaded with the calls
+// head to tail, in one transaction: the stored state never holds more than was read up to its place.
 func (e *Env) keep(key string, st rwStored, head, tail uint64) error {
+	set := map[string]any{key: st}
 	for i, o := range st.Now.open {
 		if o.changed {
-			if err := e.saveState(rwOpenKey(key, st.Now.Head+uint64(i)), o.rwCall); err != nil {
-				return err
-			}
+			set[rwOpenKey(key, st.Now.Head+uint64(i))] = o.rwCall
 		}
 	}
-	if err := e.saveState(key, st); err != nil {
-		return err
-	}
-	for n := head; n < min(tail, st.Now.Head); n++ {
-		if err := e.Store.DeleteReport(rwOpenKey(key, n)); err != nil {
+	raw := make(map[string][]byte, len(set))
+	for k, v := range set {
+		b, err := json.Marshal(v)
+		if err != nil {
 			return fmt.Errorf("loops: %w", err)
 		}
+		raw[k] = b
+	}
+	var drop []string
+	for n := head; n < min(tail, st.Now.Head); n++ {
+		drop = append(drop, rwOpenKey(key, n))
+	}
+	if err := e.Store.SetReports(raw, drop); err != nil {
+		return fmt.Errorf("loops: %w", err)
 	}
 	return nil
 }
 
-// checkpoint keeps the state as it is, to go back to.
+// checkpoint keeps the state as it is, to go back to. The history must have shown its place in this step: a state
+// gone back to and then not found there would otherwise be kept again, and gone back to for ever.
 func (e *Env) checkpoint(key string, st *rwStored) {
 	check := rwCheck{State: st.Now}
 	for _, o := range st.Now.open {

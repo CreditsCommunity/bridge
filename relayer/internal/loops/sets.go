@@ -241,6 +241,7 @@ func SetsStep(ctx context.Context, e *Env) error {
 		}
 	}
 	e.scanStep++
+	e.watchScans()
 	if low >= last {
 		e.scans = nil
 		return errors.Join(errs...)

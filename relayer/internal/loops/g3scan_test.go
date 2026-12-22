@@ -47,15 +47,17 @@ func (b *bigHistory) ContractTxs(ctx context.Context, c [32]byte, offset, limit 
 			break
 		}
 	}
-	old := slices.IndexFunc(real, func(r credits.ContractTx) bool { return r.ID.Seq <= b.cut })
-	if old < 0 {
-		old = len(real)
-	}
-	newer := append(slices.Clone(b.added), real[:old]...)
+	newer := append(slices.Clone(b.added), real...)
 	slices.SortStableFunc(newer, func(x, y credits.ContractTx) int {
 		return cmp.Or(cmp.Compare(y.ID.Seq, x.ID.Seq), cmp.Compare(y.ID.Index, x.ID.Index))
 	})
-	total := int64(len(newer)) + b.filler + int64(len(real)-old)
+	old := slices.IndexFunc(newer, func(r credits.ContractTx) bool { return r.ID.Seq <= b.cut })
+	if old < 0 {
+		old = len(newer)
+	}
+	older := newer[old:]
+	newer = newer[:old]
+	total := int64(len(newer)) + b.filler + int64(len(older))
 	var out []credits.ContractTx
 	for i := offset; i < min(offset+limit, total); i++ {
 		switch n := int64(len(newer)); {
@@ -65,7 +67,7 @@ func (b *bigHistory) ContractTxs(ctx context.Context, c [32]byte, offset, limit 
 			out = append(out, credits.ContractTx{ID: credits.TxID{Seq: b.cut, Index: int32(1<<30 - (i - n))},
 				Kind: credits.KindTransfer})
 		default:
-			out = append(out, real[int64(old)+i-n-b.filler])
+			out = append(out, older[i-n-b.filler])
 		}
 	}
 	return out, nil
@@ -190,9 +192,9 @@ func TestOldestSetsReadFirst(t *testing.T) {
 	}
 }
 
-// twoPages are rows newer than the position, which every pass reads again since they are not deep (Seq above cut).
-func twoPages() []credits.ContractTx {
-	rows := make([]credits.ContractTx, 150)
+// newerRows are rows newer than the position, which every pass reads again since they are not deep (Seq above cut).
+func newerRows(n int) []credits.ContractTx {
+	rows := make([]credits.ContractTx, n)
 	for i := range rows {
 		rows[i] = payment([32]byte{}, [32]byte{9}, credits.TxID{Seq: 1000, Index: int32(1000 - i)}, 1)
 	}
@@ -206,7 +208,7 @@ func TestInterruptedCatchUpSeesLaterPayments(t *testing.T) {
 	c.rotate(t, 2, newKey(t))
 	e := c.Envs[0]
 	e.L.SetStepPages(1)
-	h := c.lengthen(t, e, 0, twoPages()...) // the first page of the first pass
+	h := c.lengthen(t, e, 0, newerRows(150)...) // the first page of the first pass
 	filler := slices.Clone(h.added)
 	step := func() {
 		e.refresh(t)
@@ -235,15 +237,18 @@ func TestPaymentDuringASlowSecondPassIsSeen(t *testing.T) {
 	c.rotate(t, 2, newKey(t))
 	e := c.Envs[0]
 	e.L.SetStepPages(1)
-	h := c.lengthen(t, e, 0, twoPages()...) // the first page of the first pass
+	h := c.lengthen(t, e, 0, newerRows(250)...) // the first page of the first pass
 	filler := slices.Clone(h.added)
-	for range 2 { // its second page, and the first page of the next pass
+	for range 3 { // its other pages, and the first page of the next pass
 		e.sets(t)
 	}
 	h.added = append([]credits.ContractTx{payment(h.of, c.W.Identities[2].NodeWallet,
 		credits.TxID{Seq: h.cut + 2000}, 100_000)}, filler...)
-	c.W.AdvanceCreditsBlocks(101)
-	c.jump(t, 0)
+	for range 2 { // the pass lasts 120 blocks
+		c.W.AdvanceCreditsBlocks(60)
+		c.jump(t, 0)
+		e.sets(t)
+	}
 	seen := false
 	for range 10 {
 		e.sets(t)
@@ -280,9 +285,8 @@ func TestPaymentInAReplacedBlockIsSeen(t *testing.T) {
 		t.Fatal("not seen as replaced", e.L.Health.LastUncertain)
 	}
 	c.W.AdvanceCreditsBlocks(1)
-	c.rotate(t, 3, newKey(t))     // set 2 holds member 2's key too
-	c.W.AdvanceCreditsBlocks(110) // nothing is signed for 100 blocks after a replaced one
-	c.jump(t, 0)
+	c.rotate(t, 3, newKey(t)) // set 2 holds member 2's key too
+	c.quiet(t, e)             // nothing is signed for 100 blocks after a replaced one
 	for range 3 {
 		e.sets(t)
 		c.W.AdvanceCreditsBlocks(10)
@@ -322,15 +326,113 @@ func TestReplacedHeadBlocksLetALongScanFinish(t *testing.T) {
 	if e.setSigned(t, 1) {
 		t.Fatal("signed among replaced blocks")
 	}
-	scanStep(t, e, h)
-	c.W.AdvanceCreditsBlocks(110)
-	c.jump(t, 0)
-	// the scan finished meanwhile: the quiet is all that was missing
+	reads := h.reads
+	c.quiet(t, e)
+	// the scan was kept: what is left is short
+	if h.reads-reads > 60 {
+		t.Fatal("read again from the start", h.reads-reads)
+	}
 	for range 3 {
 		scanStep(t, e, h)
 		c.W.AdvanceCreditsBlocks(10)
 	}
 	if !e.setSigned(t, 1) {
 		t.Fatal("the scan did not finish", h.reads, e.L.Alarms)
+	}
+}
+
+// setsAt is one SetsStep with the watch showing head and its mark of the last uncertain block.
+func (e *env) setsAt(t *testing.T, head, mark int64) {
+	t.Helper()
+	e.refresh(t)
+	e.L.Health.Head, e.L.Health.LastUncertain = head, mark
+	must(t, loops.SetsStep(ctx, e.L))
+}
+
+// watchCase is a relayer that has read a first share of member 2's history and signed nothing yet. head is the
+// watch's; the key's own time is more than 100 blocks before it.
+func watchCase(t *testing.T) (c *cluster, e *env, h *bigHistory, head int64,
+	row func(seq int64, wallet [32]byte, cs int32) credits.ContractTx) {
+	c = newCluster(t, 4)
+	c.rotate(t, 2, newKey(t))
+	e = c.Envs[0]
+	e.refresh(t)
+	must(t, loops.BindRelayStep(ctx, e.L))
+	c.W.AdvanceCreditsBlocks(100)
+	h = c.lengthen(t, e, 0)
+	e.refresh(t)
+	row = func(seq int64, wallet [32]byte, cs int32) credits.ContractTx {
+		return payment(h.of, wallet, credits.TxID{Seq: seq}, cs)
+	}
+	return c, e, h, e.L.Health.Head, row
+}
+
+// notSigned runs the steps, the watch at each head with its mark, and wants the set unsigned for the payment.
+func (e *env) notSigned(t *testing.T, mark int64, heads ...int64) {
+	t.Helper()
+	seen := false
+	for _, head := range heads {
+		e.setsAt(t, head, mark)
+		if e.setSigned(t, 1) {
+			t.Fatal("bound despite the payment, at head", head)
+		}
+		seen = seen || e.alarm(loops.AlarmSetUnboundKey)
+	}
+	if !seen {
+		t.Fatal("no verdict", e.L.Alarms)
+	}
+}
+
+// After a rollback the mark stays at the old head: what is replaced below it while the chain grows again does not move
+// it, also below the blocks of the first rollback.
+func TestPaymentReplacedDuringTheRegrowthIsSeen(t *testing.T) {
+	t.Parallel()
+	c, e, h, head, row := watchCase(t)
+	e.setsAt(t, head-20, head) // rolled back
+	h.added = []credits.ContractTx{row(head-59, [32]byte{9}, 1)}
+	e.setsAt(t, head-10, head) // the scan reads past the row
+	h.added = []credits.ContractTx{row(head-60, c.W.Identities[2].NodeWallet, 100_000)}
+	e.setsAt(t, head-45, head) // rolled back again, further, same mark
+	e.notSigned(t, head, head+50, head+101, head+111)
+}
+
+// The step where the mark is first settled reads again what the steps before could not count on.
+func TestPaymentReplacedAsTheMarkSettlesIsSeen(t *testing.T) {
+	t.Parallel()
+	c, e, h, head, row := watchCase(t)
+	e.setsAt(t, head, head)
+	h.added = []credits.ContractTx{row(head-15, [32]byte{9}, 1)}
+	e.setsAt(t, head+50, head)
+	e.setsAt(t, head+99, head)
+	h.added = []credits.ContractTx{row(head-15, c.W.Identities[2].NodeWallet, 100_000)} // same mark
+	e.notSigned(t, head, head+101, head+111)
+}
+
+func TestPaymentAfterADeepRollbackIsSeen(t *testing.T) {
+	t.Parallel()
+	c, e, h, head, row := watchCase(t)
+	h.added = []credits.ContractTx{row(head-65, c.W.Identities[2].NodeWallet, 100_000)}
+	e.setsAt(t, head-60, head) // 60 blocks removed, more than twice the confirmations
+	e.notSigned(t, head, head+20, head+101, head+111)
+}
+
+// Blocks nobody watched can have been replaced anywhere: the scan is dropped.
+func TestPaymentBehindAGapIsSeen(t *testing.T) {
+	t.Parallel()
+	c, e, h, head, row := watchCase(t)
+	h.added = []credits.ContractTx{row(head-15, [32]byte{9}, 1)}
+	e.setsAt(t, head, head) // the scan reads past the block of the payment to come; nothing is signed
+	h.added = append(h.added, row(head-30, c.W.Identities[2].NodeWallet, 100_000))
+	e.setsAt(t, head+150, head+150)
+	e.notSigned(t, head+150, head+200, head+251, head+261)
+}
+
+// quiet advances 110 blocks with a SetsStep every 10, so that the watch misses none.
+func (c *cluster) quiet(t *testing.T, e *env) {
+	t.Helper()
+	for range 11 {
+		c.W.AdvanceCreditsBlocks(10)
+		c.jump(t, 0)
+		e.sets(t)
 	}
 }

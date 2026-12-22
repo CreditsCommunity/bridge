@@ -60,6 +60,22 @@ func (p *manyPeers) Claim(ctx context.Context, url string, id uint64) (publish.C
 	return publish.ClaimFile{}, publish.ErrPeerNotFound
 }
 
+// count is the fetches made of url, total those of all: publish.Ask can return before its last fetches do.
+func (p *manyPeers) count(url string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.asked[url]
+}
+
+func (p *manyPeers) total() (n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, v := range p.asked {
+		n += v
+	}
+	return n
+}
+
 // records counts what would be sent.
 type records struct {
 	evm.Submitter
@@ -164,8 +180,8 @@ func TestHangingPeerCostsOneWaitAStep(t *testing.T) {
 	if took := r.step(t); took > 9*time.Second {
 		t.Fatalf("took %v", took)
 	}
-	if r.peers.asked["peer0"] != 1 || r.peers.asked["peer5"] != 4 || len(r.sent.sent) != 0 {
-		t.Fatalf("%v", r.peers.asked)
+	if r.peers.count("peer0") != 1 || r.peers.count("peer5") != 4 || len(r.sent.sent) != 0 {
+		t.Fatal(r.peers.count("peer0"), r.peers.count("peer5"))
 	}
 }
 
@@ -177,15 +193,9 @@ func TestIncompleteClaimsDoNotStarveACompleteOne(t *testing.T) {
 	}
 	r := newPeerRig(t, 8, 0, ids, func(id uint64) bool { return id == 39 })
 	for range 6 {
-		before := 0
-		for _, n := range r.peers.asked {
-			before += n
-		}
+		before := r.peers.total()
 		r.step(t)
-		after := 0
-		for _, n := range r.peers.asked {
-			after += n
-		}
+		after := r.peers.total()
 		if after-before > 16*8 {
 			t.Fatalf("%d fetches in one step", after-before)
 		}

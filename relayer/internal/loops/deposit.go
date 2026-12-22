@@ -197,9 +197,13 @@ func (e *Env) deposit(ctx context.Context, run *depositRun, d evm.Deposit) (stop
 			return true, err
 		}
 	}
+	evicted, err := e.evictedDeep(ctx, d.ID, rec.Status)
+	if err != nil {
+		return true, err
+	}
 	if rec.Status == 1 || rec.Status == 2 {
-		// an evicted record is 256 mints old
-		if run.advancing = run.advancing && (rec.Status == 2 || rec.TimeMs <= run.deepMs); !run.advancing {
+		// every evicted record is dated, also behind one the cursor stays on
+		if run.advancing = run.advancing && (evicted || rec.Status == 1 && rec.TimeMs <= run.deepMs); !run.advancing {
 			return false, nil
 		}
 		if err := e.Store.SetCursor(store.CurNextDeposit, d.ID+1); err != nil {
@@ -237,6 +241,29 @@ func (e *Env) deposit(ctx context.Context, run *depositRun, d evm.Deposit) (stop
 	case err != nil:
 		return true, fmt.Errorf("loops: mint %d: %w", d.ID, err)
 	}
+	return false, nil
+}
+
+// evictedDeep reports that the record of a mint, read with status, is evicted since a deep block: an eviction read at
+// the head can be of a block that is replaced. No time says when it was, so it counts from the head of its first
+// reading, again after an uncertain block or a restart.
+func (e *Env) evictedDeep(ctx context.Context, id uint64, status uint8) (bool, error) {
+	if status != 2 {
+		delete(e.evictedAt, id)
+		return false, nil
+	}
+	seq, ok := e.evictedAt[id]
+	if ok && seq > e.Health.LastUncertain {
+		return e.Health.SafeToSign(seq), nil
+	}
+	info, err := e.Chain.Sync(ctx)
+	if err != nil {
+		return false, fmt.Errorf("loops: %w", err)
+	}
+	if e.evictedAt == nil {
+		e.evictedAt = map[uint64]int64{}
+	}
+	e.evictedAt[id] = info.LastBlock
 	return false, nil
 }
 
@@ -321,8 +348,11 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		return err == nil, err
 	}
 	rec, err := e.Ten.Mint.MintRecord(ctx, id)
-	if err != nil || rec.Status != 1 {
-		return err == nil && rec.Status == 2, err
+	if err != nil {
+		return false, err
+	}
+	if evicted, err := e.evictedDeep(ctx, id, rec.Status); err != nil || rec.Status != 1 {
+		return evicted, err
 	}
 	mine, signed, err := e.signed(cert.Mint, strconv.FormatUint(id, 10))
 	if err != nil {

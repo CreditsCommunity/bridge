@@ -699,7 +699,9 @@ Bonds' history is longer than a scan reads (10,000 pages, all answered) is unacc
 The history is read over the steps: at most 20 pages and about 1 s of them per `SetsStep`, the keys by turns, those of
 the oldest unsigned sets first. A key still being read is unaccounted, starts no grace and raises nothing. After the
 first pass each step reads the newer rows before the key counts as bound. "Not paid" counts only from a pass begun
-at most 100 blocks before; after an uncertain block the rows from there (less twice the confirmations) are read again.
+at most 100 blocks before. While the head is not more than the proof depth past the last uncertain block, nothing counts
+and the rows from twice the confirmations below it are read again; a head that moved by more than the proof depth
+between two steps drops the scan.
 Histories are read for sets not yet deep too. The scans are in memory: a restart begins
 them again.
 

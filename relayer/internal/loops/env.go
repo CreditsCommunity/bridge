@@ -134,6 +134,8 @@ type Env struct {
 
 	foldBuckets uint64 // bucket roots of a fold; 0 is Custody's 1,024 (set by tests)
 
+	// evictedAt is, of each mint record read as evicted, the head at the first such reading (see evictedDeep).
+	evictedAt map[uint64]int64
 	// scans are the histories of Bonds being read; scanStep counts the SetsStep calls and scanTurn the turns taken.
 	scans              map[historyOf]*keyScan
 	scanStep, scanTurn uint64

@@ -554,3 +554,56 @@ func TestConfirmedEndResetsTheBackOffOnce(t *testing.T) {
 		t.Fatal("reset more than once", n.calls)
 	}
 }
+
+// ---- I-1 in the deposit cursors: an evicted record read at the head is not yet a fact -----------------------------
+
+// shownEvicted is a node that shows Mint's records as evicted while on is set.
+type shownEvicted struct {
+	mintAdapter
+	on *bool
+}
+
+func (s shownEvicted) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	if *s.on {
+		return contracts.MintRecord{Status: 2}, nil
+	}
+	return s.mintAdapter.MintRecord(ctx, id)
+}
+
+func TestEvictedRecordPassesTheCursorsOnlyWhenDeep(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.W.Deposit(user(1), 100*usd, 0)
+	c.finalize()
+	e := c.Envs[0]
+	on := true
+	e.L.Ten.Mint = shownEvicted{e.L.Ten.Mint, &on}
+	cursors := func() (uint64, uint64) {
+		return e.cursor(t, store.CurNextDeposit), e.cursor(t, "nextMintToReport")
+	}
+	e.cycle(t)
+	if d, r := cursors(); d != 0 || r != 0 {
+		t.Fatal("passed on a read at the head", d, r)
+	}
+	// the block is replaced and the record is not there: the id is handled again
+	on = false
+	e.refresh(t)
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	e.refresh(t)
+	c.jump(t, 10*time.Minute)
+	e.cycle(t)
+	if _, ok := e.signed(t, cert.Mint, 0); !ok {
+		t.Fatal("not signed", e.L.Alarms)
+	}
+	// evicted again: the first reading of before the replaced block does not count
+	on = true
+	e.cycle(t)
+	if d, r := cursors(); d != 0 || r != 0 {
+		t.Fatal("passed on an old reading", d, r)
+	}
+	c.W.AdvanceCreditsBlocks(10)
+	e.cycle(t)
+	if d, r := cursors(); d != 1 || r != 1 {
+		t.Fatal("never passed", d, r, e.L.Alarms)
+	}
+}

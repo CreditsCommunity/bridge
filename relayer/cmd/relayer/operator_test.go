@@ -577,6 +577,18 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 	}
 }
 
+// The signing key alone is not the founder: the node wallet of set 0 must be this relayer's too.
+func TestGenesisSignNeedsOwnNodeWallet(t *testing.T) {
+	t.Parallel()
+	w := activated(t, 3, []int{0, 1, 2})
+	r := newRig(t, w, 0)
+	keyFile(t, r.cfg.Credits.NodeKeyFile, base58.Encode(ed25519.NewKeyFromSeed(secret("node", 9))))
+	_, err := r.run("genesis-sign", append(genesisArgs(w), "-yes")...)
+	if err == nil || !strings.Contains(err.Error(), "set 0") {
+		t.Fatal(err)
+	}
+}
+
 func TestLockBondChecksGenesisHash(t *testing.T) {
 	t.Parallel()
 	w := sim.NewWorld(sim.Options{Relayers: 3, Founders: 3})

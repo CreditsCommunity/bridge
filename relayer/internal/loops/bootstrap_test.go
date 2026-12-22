@@ -221,6 +221,74 @@ func TestActivateBootstrapOnceAtThree(t *testing.T) {
 	}
 }
 
+// Three applicants of whom only two are qualified: nothing is sent.
+func TestActivateBootstrapNeedsThreeQualified(t *testing.T) {
+	t.Parallel()
+	c := bootWorld(t, 3)
+	n := 0
+	for _, e := range c.Envs {
+		c.applyBoot(t, e.I)
+		e.L.Ten.Registry = activations{e.L.Ten.Registry, &n}
+		e.L.DialRemote = func(addr string) credits.Chain {
+			if strings.HasPrefix(addr, "r2.") {
+				return deadChain{}
+			}
+			return c.W.Chain()
+		}
+	}
+	c.bootstrap(t, 2, c.Envs...)
+	c.W.Advance(time.Hour)
+	c.bootstrap(t, 7, c.Envs...)
+	got, err := c.W.Registry(0).Bootstrap(ctx, c.day())
+	must(t, err)
+	if len(got) != 3 || got[0].F != cert.True || got[2].F != cert.Unknown {
+		t.Fatalf("%+v", got)
+	}
+	if n != 0 {
+		t.Fatalf("%d activations with two qualified", n)
+	}
+}
+
+// beaten lets another relayer activate while this one is between its reading of the applicants and its sending.
+type beaten struct {
+	contracts.Registry
+	other func()
+}
+
+func (b beaten) Bootstrap(ctx context.Context, day uint64) ([]cert.BootEntry, error) {
+	out, err := b.Registry.Bootstrap(ctx, day)
+	b.other()
+	return out, err
+}
+
+// Another applicant was first: nothing is sent.
+func TestActivateBootstrapNotSentAfterAnother(t *testing.T) {
+	t.Parallel()
+	c := bootWorld(t, 3)
+	n := 0
+	for _, e := range c.Envs {
+		c.applyBoot(t, e.I)
+	}
+	c.bootstrap(t, 1, c.Envs...)
+	e := c.Envs[0]
+	e.L.Ten.Registry = activations{e.L.Ten.Registry, &n}
+	e.refresh(t)
+	must(t, e.L.BootstrapStep(ctx)) // qualified: the delay starts
+	c.W.Advance(2*time.Minute + time.Second)
+	e.refresh(t)
+	first := false
+	e.L.Ten.Registry = beaten{e.L.Ten.Registry, func() {
+		if !first {
+			first = true
+			must(t, c.W.Registry(1).ActivateBootstrap(ctx))
+		}
+	}}
+	must(t, e.L.BootstrapStep(ctx))
+	if n != 0 || !first {
+		t.Fatalf("%d activations after another's (%v)", n, first)
+	}
+}
+
 // The fee is checked before activateBootstrap.
 func TestActivateBootstrapNeedsTheFee(t *testing.T) {
 	t.Parallel()
@@ -528,6 +596,10 @@ func TestGenesisPeerFilesAreUntrusted(t *testing.T) {
 			t.Fatalf("%s has a genesis", target)
 		}
 	}
+	// nothing was even sent: the stranger's signature does not make a majority
+	if len(c.W.Relays(cert.Genesis)) != 0 || slices.Contains(c.Envs[0].L.Alarms, loops.AlarmGenesisRefused) {
+		t.Fatal("relayed", c.Envs[0].L.Alarms)
+	}
 	if !slices.Contains(c.Envs[0].L.Alarms, loops.AlarmGenesisDiffers) {
 		t.Fatal(c.Envs[0].L.Alarms)
 	}
@@ -551,6 +623,15 @@ type fakeVault struct {
 	values  func(*cert.VaultValues)
 	node    func([32]byte) [32]byte
 	signers func([]common.Address) []common.Address
+	wallet  func(common.Address) common.Address
+}
+
+func (v fakeVault) EvmWalletOf(ctx context.Context, n [32]byte, b uint64) (common.Address, error) {
+	out, err := v.VaultMembers.EvmWalletOf(ctx, n, b)
+	if v.wallet != nil {
+		out = v.wallet(out)
+	}
+	return out, err
 }
 
 func (v fakeVault) Values(ctx context.Context, b uint64) (cert.VaultValues, error) {
@@ -611,6 +692,14 @@ func TestGenesisRefused(t *testing.T) {
 		"vault set": {func(s *loops.GenesisSources) {
 			wrap(s, func(v *fakeVault) { v.signers = func(a []common.Address) []common.Address { return a[:2] } })
 		}, "vault"},
+		"vault extra signer": {func(s *loops.GenesisSources) {
+			wrap(s, func(v *fakeVault) {
+				v.signers = func(a []common.Address) []common.Address { return append(a, common.Address{19: 9}) }
+			})
+		}, "vault"},
+		"vault Polygon wallet": {func(s *loops.GenesisSources) {
+			wrap(s, func(v *fakeVault) { v.wallet = func(common.Address) common.Address { return common.Address{19: 7} } })
+		}, "vault"},
 		"vault nonce": {func(s *loops.GenesisSources) {
 			wrap(s, func(v *fakeVault) { v.values = func(x *cert.VaultValues) { x.SignerNonce = 1 } })
 		}, "vault"},
@@ -619,8 +708,10 @@ func TestGenesisRefused(t *testing.T) {
 				v.values = func(x *cert.VaultValues) { x.Cap, x.DailyCap = 20_000_000_001, 1 }
 			})
 		}, "cap"},
-		"no price":       {func(s *loops.GenesisSources) { s.Values.ConservativePrice = 0 }, "price"},
-		"t0 not an hour": {func(s *loops.GenesisSources) { s.Values.T0 = uint64(c.W.NowMs()) | 1 }, "t0"},
+		"no price": {func(s *loops.GenesisSources) { s.Values.ConservativePrice = 0 }, "price"},
+		"t0 not an hour": {func(s *loops.GenesisSources) {
+			s.Values.T0 = uint64(c.W.NowMs()/3_600_000)*3_600_000 - 1
+		}, "t0"},
 		"t0 ahead": {func(s *loops.GenesisSources) {
 			s.Values.T0 = uint64(c.W.NowMs()/3_600_000+2) * 3_600_000
 		}, "t0"},

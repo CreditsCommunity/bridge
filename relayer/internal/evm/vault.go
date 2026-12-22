@@ -99,6 +99,9 @@ type VaultReader interface {
 	ClaimEvents(ctx context.Context, from, to uint64) ([]ClaimEvent, error)
 	// Queue is the unpaid entries, oldest first.
 	Queue(ctx context.Context, block uint64) ([]QueuedClaim, error)
+	// QueueRange is at most n entries from index from, or from the queue's head when that is higher, paid ones
+	// included; tail is the index after the last entry.
+	QueueRange(ctx context.Context, from uint64, n int, block uint64) (entries []QueuedClaim, tail uint64, err error)
 	Nonce(ctx context.Context, kind uint8, block uint64) (uint64, error)
 	PauseNonce(ctx context.Context, signer common.Address, block uint64) (uint64, error)
 	LastPauseByNodeWallet(ctx context.Context, nodeWallet [32]byte, block uint64) (uint64, error)
@@ -337,6 +340,26 @@ func (r *vaultReader) Queue(ctx context.Context, block uint64) ([]QueuedClaim, e
 		}
 	}
 	return out, nil
+}
+
+func (r *vaultReader) QueueRange(ctx context.Context, from uint64, n int, block uint64) ([]QueuedClaim, uint64, error) {
+	s := &reads{ctx: ctx, r: r, block: block}
+	head, tail := read[*big.Int](s, "queueHead"), read[*big.Int](s, "queueTail")
+	if s.err != nil {
+		return nil, 0, s.err
+	}
+	if !head.IsUint64() || !tail.IsUint64() || head.Uint64() > tail.Uint64() {
+		return nil, 0, fmt.Errorf("%w: vault queue from %v to %v", ErrBadData, head, tail)
+	}
+	var out []QueuedClaim
+	for i := max(from, head.Uint64()); i < tail.Uint64() && len(out) < n; i++ {
+		q, err := r.entry(ctx, new(big.Int).SetUint64(i), block)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, q)
+	}
+	return out, tail.Uint64(), nil
 }
 
 // claimTuple is VaultTypes.Claim as the ABI names its fields.

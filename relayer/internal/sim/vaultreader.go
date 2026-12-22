@@ -97,6 +97,17 @@ func (r vaultReader) Queue(_ context.Context, block uint64) (out []evm.QueuedCla
 	return out, err
 }
 
+func (r vaultReader) QueueRange(_ context.Context, from uint64, n int, block uint64) (out []evm.QueuedClaim,
+	tail uint64, err error) {
+	err = r.read(block, func(s *vaultState) {
+		tail = uint64(len(s.queue))
+		for i := max(from, uint64(s.queueHead)); i < tail && len(out) < n; i++ {
+			out = append(out, *clone(&s.queue[i]))
+		}
+	})
+	return out, tail, err
+}
+
 func (r vaultReader) Nonce(_ context.Context, kind uint8, block uint64) (v uint64, err error) {
 	if int(kind) >= len(vaultState{}.nonces) {
 		return 0, fmt.Errorf("sim: message kind %d", kind)

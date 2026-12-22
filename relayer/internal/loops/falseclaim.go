@@ -19,8 +19,6 @@ import (
 // the key, and an appealed slash nobody upheld is returned after 60 days.
 
 const (
-	// alarmSlashWithheld: a false claim is older than relay_lag_alarm and Bonds has not taken it.
-	alarmSlashWithheld = "slash-withheld"
 	// AlarmFalseClaimDiffers: Custody or the archive contradicts a false claim; it is not signed.
 	AlarmFalseClaimDiffers = "false-claim-differs"
 	falseClaimTurn         = "falseclaim-turn"
@@ -36,7 +34,7 @@ type falseTurn struct {
 
 // FalseClaimStep signs the FalseClaim of each record of Custody Bonds has not taken, relaying the key's Bind first
 // where Bonds lacks it (without it Bonds answers state, and the relay is tried again), and calls returnSlash where the
-// appeal ran out. A record Custody evicted comes from the archive, checked by replay. Slashing lowers risk, so no
+// appeal ran out. A certificate the others withhold is the watchdog's to report (slash-withheld). A record Custody evicted comes from the archive, checked by replay. Slashing lowers risk, so no
 // watchdog failure stops it.
 func FalseClaimStep(ctx context.Context, e *Env) error {
 	if e.Ten.Custody == nil || e.Ten.Bonds == nil {
@@ -162,9 +160,6 @@ func (e *Env) certifyFalseClaim(ctx context.Context, id uint64, history []contra
 	if rec.FalseID != id {
 		e.alarm(AlarmFalseClaimDiffers, "critical", true, "falseId", id, "answered", rec.FalseID)
 		return false, nil
-	}
-	if e.View.NowMs-int64(rec.ProvedAt) >= e.Cfg.Relayer.RelayLagAlarm.Duration.Milliseconds() {
-		e.alarm(alarmSlashWithheld, "critical", true, "falseId", id, "signer", rec.Signer)
 	}
 	if _, signed, err := e.signed(cert.FalseClaim, key); err != nil || signed {
 		return false, err

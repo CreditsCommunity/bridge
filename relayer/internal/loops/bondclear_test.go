@@ -485,7 +485,7 @@ func TestWrappedClaimWithTraceAndWithInput(t *testing.T) {
 // fullKeys is Bonds with a full signerKeys table.
 type fullKeys struct{ contracts.Bonds }
 
-func (fullKeys) KeyTable(context.Context) (int, int, error) { return 2048, 2048, nil }
+func (fullKeys) KeyTable(context.Context) (uint64, uint64, error) { return 2048, 2048, nil }
 
 func (c *wcluster) unbound(t *testing.T, e *env) {
 	t.Helper()

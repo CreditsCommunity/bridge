@@ -414,6 +414,29 @@ func TestServerReadOnlyCORS(t *testing.T) {
 	}
 }
 
+// The claim page asks a wallet to send transactions: no browser may show it inside another page.
+func TestServerClaimPageHeaders(t *testing.T) {
+	claim := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(claim, "vendor"), 0o755))
+	for _, f := range []string{"index.html", "claim.js", "vendor/e.js"} {
+		must(t, os.WriteFile(filepath.Join(claim, f), []byte("page"), 0o644))
+	}
+	_, s := server(t, claim)
+	want := map[string]string{"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY",
+		"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
+	for _, path := range []string{"/claim", "/claim/", "/claim/index.html", "/claim/claim.js", "/claim/vendor/e.js",
+		"/claim/none.js"} {
+		for _, m := range []string{"GET", "HEAD"} {
+			_, _, h := get(t, m, s.URL+path)
+			for name, value := range want {
+				if got := h.Values(name); len(got) != 1 || got[0] != value {
+					t.Errorf("%s %s: %s = %q, want %q", m, path, name, got, value)
+				}
+			}
+		}
+	}
+}
+
 func TestServerNoClaimPage(t *testing.T) {
 	_, s := server(t, "")
 	if code, _, _ := get(t, "GET", s.URL+"/claim/"); code != 404 {

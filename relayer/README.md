@@ -351,13 +351,24 @@ relayer's only surface on the network.
 
 `claimpage/` is a static page where a user turns the relayers' signatures into USDC on Polygon (`claim` on
 `UsdcVault`, sent from the user's own wallet). It also offers, on a separate button and at the user's cost, a
-signer set or unpause that has had its signatures for more than an hour and was not submitted.
+signer set or unpause that has had its signatures for more than an hour and was not submitted, and a pause
+published at least 5 minutes ago whose deadline is at least 2 minutes away (one signature of a current signer,
+while the vault is not paused).
 
 To serve it: copy the directory (do not link it), set in the copy's `index.html` the three `<meta>` tags
 `bridge-chain-id`, `bridge-vault` and `bridge-registry`, and point `publish.claim_page_dir` at the copy. It is
 then at `/claim/`; it reads `relayers.json` from the same server, one level up. Another static host must give the
-same layout. If that server can send headers, add `Content-Security-Policy: frame-ancestors 'none'` (a `<meta>`
-tag cannot; the page also refuses to run in a frame).
+same layout.
+
+The relayer's server sends these headers for `/claim/`. If the page is hosted elsewhere, set them there, and keep
+the page's own `<meta>` policy:
+
+```
+Content-Security-Policy: frame-ancestors 'none'
+X-Frame-Options: DENY
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+```
 
 The vault, chain id and Registry key come only from the page's configuration; the signer set, threshold,
 `migrationTime` and `claimed` come from the vault through the wallet. A relayer's files are only data: a claim is

@@ -13,6 +13,9 @@ const MAX_BYTES = 64 << 10; // of a relayer's answer
 const TIMEOUT_MS = 5000; // of a whole request, body included
 const MAX_RELAYERS = 64;
 const URGENT_AFTER = 3600n; // seconds an update waits before the page offers it (spec 4)
+// A pause's deadline is at most an hour ahead, so it is offered sooner, while there is time to send it.
+const PAUSE_AFTER = 300n;
+const PAUSE_MARGIN = 120n;
 const URGENT_KINDS = ['signerset', 'pause', 'unpause'];
 
 export const VAULT_ABI = [
@@ -58,6 +61,8 @@ const REFUSALS = {
   NotEnoughSignatures: 'The vault needs more signatures. Look the withdrawal up again.',
   BadNonce: 'This update has already been applied.',
 };
+
+export const PAUSE_WARNING = 'This button stops the bridge for everyone: new deposits and large withdrawals are refused until the relayers lift the pause (small claims may still be paid). You pay the gas, and the vault does not refund it to you.';
 
 const CLAIM_TYPES = {
   Claim: [
@@ -215,18 +220,21 @@ export function claimableNow(claim, nowSec, migrationTime) {
 // --- urgent updates
 
 /**
- * The update files that are urgent, are the next one the vault would take and were published more than an
- * hour ago. Each file carries `at`, the second its relayer published it. appliedNonces is
+ * The update files that are urgent and are the next one the vault would take: a signer set or an unpause
+ * published more than an hour ago; a pause published 5 minutes ago or more whose deadline is still 2 minutes
+ * away or more. Each file carries `at`, the second its relayer published it. appliedNonces is
  * {signerset, unpause, pause: {signer: nonce}} as the vault has them.
  */
 export function urgentUpdates(updateFiles, nowSec, appliedNonces) {
   const now = BigInt(nowSec);
   return updateFiles.filter((f) => {
     try {
-      if (!URGENT_KINDS.includes(f.kind) || typeof f.at !== 'bigint' || now - f.at <= URGENT_AFTER) return false;
-      const applied = f.kind === 'pause' ? appliedNonces.pause[f.signer.toLowerCase()] : appliedNonces[f.kind];
+      if (!URGENT_KINDS.includes(f.kind) || typeof f.at !== 'bigint') return false;
+      const pause = f.kind === 'pause';
+      if (pause ? now - f.at < PAUSE_AFTER : now - f.at <= URGENT_AFTER) return false;
+      const applied = pause ? appliedNonces.pause[f.signer.toLowerCase()] : appliedNonces[f.kind];
       if (applied === undefined || decimal(f.message.message.nonce, MAX_U64) !== BigInt(applied) + 1n) return false;
-      return f.kind !== 'pause' || decimal(f.message.message.deadline, MAX_U64) >= now;
+      return !pause || decimal(f.message.message.deadline, MAX_U64) - now >= PAUSE_MARGIN;
     } catch {
       return false;
     }
@@ -466,7 +474,10 @@ export async function sendClaim({ config, loaded, request }) {
   return send(config, request, encodeClaimCall(claim, sigs));
 }
 
-/** The urgent updates that have had their signatures for more than an hour and are not applied. */
+/**
+ * The urgent updates to offer (urgentUpdates) that have the signatures they need. A pause needs one signature:
+ * one is returned, the first that the vault takes in a simulation, and none while it is already paused.
+ */
 export async function loadUpdates({ config, request, root, fetch, timeoutMs }) {
   await checkVault(request, config);
   const vault = (...c) => read(request, config, ...c);
@@ -476,8 +487,8 @@ export async function loadUpdates({ config, request, root, fetch, timeoutMs }) {
   ]);
   const pause = {};
   for (const s of signers) pause[s.toLowerCase()] = await vault('pauseNonces', s);
-  const names = [['signerset', signerNonce + 1n], ...(paused ? [['unpause', unpauseNonce + 1n]] : []),
-    ...[...new Set(Object.values(pause))].map((n) => ['pause', n + 1n])];
+  const names = [['signerset', signerNonce + 1n], ...(paused ? [['unpause', unpauseNonce + 1n]]
+    : [...new Set(Object.values(pause))].map((n) => ['pause', n + 1n]))];
   const options = { fetch, timeoutMs };
   const trees = await sources(config, root, options);
   const files = (await Promise.all(trees.map(async (tree) => {
@@ -489,12 +500,31 @@ export async function loadUpdates({ config, request, root, fetch, timeoutMs }) {
   }))).flat();
   const old = urgentUpdates(files, now, { signerset: signerNonce, unpause: unpauseNonce, pause });
   const need = { signerset: Math.floor(signers.length / 2) + 1, unpause: Number(unpauseNeed), pause: 1 };
-  return URGENT_KINDS.flatMap((kind) =>
-    collectUpdate(old.filter((f) => f.kind === kind), config, [...signers], need[kind]));
+  const signed = (kind) => collectUpdate(old.filter((f) => f.kind === kind), config, [...signers], need[kind]);
+  const out = [...signed('signerset'), ...(paused ? signed('unpause') : [])];
+  if (paused) return out;
+  for (const update of signed('pause')) {
+    for (const sig of update.sigs) {
+      const one = { ...update, sigs: [sig] };
+      try {
+        await simulate(request, { to: config.vault, data: encodeUpdateCall(one) });
+        return [one, ...out];
+      } catch {
+        // this signer may not pause now; another may
+      }
+    }
+  }
+  return out;
 }
 
 export async function sendUpdate({ config, update, request }) {
   await checkVault(request, config);
+  if (update.kind === 'pause') {
+    if (await read(request, config, 'paused')) throw new Error('The bridge is already paused.');
+    if (update.message.deadline - await blockTime(request) < PAUSE_MARGIN) {
+      throw new Error('This pause is about to expire: reload the page.');
+    }
+  }
   return send(config, request, encodeUpdateCall(update));
 }
 
@@ -621,9 +651,12 @@ function boot() {
       const box = document.createElement('div');
       const facts = document.createElement('dl');
       rows(facts, [['Update', UPDATES[u.kind].primary],
-        ...Object.entries(u.message).map(([k, v]) => [k, Array.isArray(v) ? v.join(' ') || 'none' : String(v)]),
+        ...Object.entries(u.message).map(([k, v]) => [k, k === 'deadline' ? new Date(Number(v) * 1000).toUTCString()
+          : Array.isArray(v) ? v.join(' ') || 'none' : String(v)]),
         ['Signatures', String(u.sigs.length)]]);
-      const button = el('button', `Submit ${UPDATES[u.kind].primary} at my own cost`);
+      const pause = u.kind === 'pause';
+      const button = el('button', pause ? 'Pause the bridge at my own cost'
+        : `Submit ${UPDATES[u.kind].primary} at my own cost`);
       button.type = 'button';
       const result = el('p', '');
       result.setAttribute('role', 'status');
@@ -637,7 +670,7 @@ function boot() {
           button.disabled = false;
         }
       });
-      box.append(facts, button, result);
+      box.append(facts, ...(pause ? [el('p', PAUSE_WARNING)] : []), button, result);
       return box;
     }));
     $('urgent').hidden = list.length === 0;

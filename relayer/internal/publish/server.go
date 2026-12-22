@@ -201,6 +201,13 @@ func (p *Publisher) handler(claimDir string) (h http.Handler, close func(), err 
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if r.URL.Path == "/claim" || strings.HasPrefix(r.URL.Path, "/claim/") {
+			// The claim page asks a wallet to send transactions: it is never shown inside another page. A <meta>
+			// tag cannot say so.
+			header.Set("Content-Security-Policy", "frame-ancestors 'none'")
+			header.Set("X-Frame-Options", "DENY")
+			header.Set("Referrer-Policy", "no-referrer")
+		}
 		if r.URL.Path == "/claim" && claim >= 0 {
 			header.Set("Location", "claim/") // relative: a reverse proxy may add a prefix
 			w.WriteHeader(http.StatusMovedPermanently)

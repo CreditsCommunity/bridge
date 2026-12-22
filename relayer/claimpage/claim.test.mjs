@@ -13,7 +13,8 @@ const { ethers } = globalThis;
 const page = await import('data:text/javascript;base64,' + Buffer.from(read('./claim.js')).toString('base64'));
 const {
   claimTypedData, collectSignatures, agreeingRecords, encodeClaimCall, claimableNow, urgentUpdates,
-  collectUpdate, encodeUpdateCall, readConfig, fetchJson, loadClaim, sendClaim, VAULT_ABI,
+  collectUpdate, encodeUpdateCall, readConfig, fetchJson, loadClaim, sendClaim, loadUpdates, sendUpdate,
+  PAUSE_WARNING, VAULT_ABI,
 } = page;
 
 const vectors = JSON.parse(read('../../testvectors/eip712.json'));
@@ -192,10 +193,86 @@ test('only the next nonce of an urgent kind is offered, and no expired pause', (
   assert.equal(urgentUpdates([update('signerset', { nonce: '6' })], NOW, applied).length, 0, 'not next');
   assert.equal(urgentUpdates([update('signerset', { nonce: '5' })], NOW, applied).length, 1);
   assert.equal(urgentUpdates([update('cap', { nonce: '1' })], NOW, applied).length, 0, 'not urgent');
-  const pause = (deadline) => update('pause', { nonce: '1', deadline: String(deadline) });
-  assert.equal(urgentUpdates([pause(NOW - 1n)], NOW, applied).length, 0, 'expired');
-  assert.equal(urgentUpdates([pause(NOW + 60n)], NOW, applied).length, 1);
   assert.equal(urgentUpdates([null, {}, update('unpause', { nonce: 'x' })], NOW, applied).length, 0);
+});
+
+test('a pause is offered after 5 minutes and while 2 minutes remain', () => {
+  const pause = (age, left) => update('pause', { nonce: '1', deadline: String(NOW + left) }, { at: NOW - age });
+  const offered = (age, left) => urgentUpdates([pause(age, left)], NOW, applied).length;
+  assert.equal(offered(299n, 3000n), 0, 'published less than 5 minutes ago');
+  assert.equal(offered(300n, 3000n), 1);
+  assert.equal(offered(3000n, 120n), 1);
+  assert.equal(offered(3000n, 119n), 0, 'less than 2 minutes left');
+  assert.equal(offered(3000n, -1n), 0, 'expired');
+});
+
+const PAUSE = { Pause: [{ name: 'nonce', type: 'uint64' }, { name: 'deadline', type: 'uint64' }] };
+
+async function pauseFile(wallet, deadline = NOW + 1800n, nonce = '1') {
+  const message = { nonce, deadline: String(deadline) };
+  return { kind: 'pause', nonce: Number(nonce), signer: wallet.address.toLowerCase(), message: { message },
+    signature: await wallet.signTypedData(domainOf(), PAUSE, message) };
+}
+
+// relayers that publish one pause each, `age` seconds ago
+async function pauseWeb(files, age = 600n) {
+  const w = await web();
+  const modified = new Date(Number(NOW - age) * 1000).toUTCString();
+  const hosts = ['r1.example', 'r2.example', 'r3.example'];
+  files.forEach((f, i) => { w[hosts[i]][tree + 'updates/pause-1.json'] = f; });
+  const fetch = fakeFetch(w);
+  return async (url, options) => {
+    const res = await fetch(url, options);
+    if (String(url).includes('/updates/') && res.ok) res.headers.set('Last-Modified', modified);
+    return res;
+  };
+}
+
+const updates = (wallet, fetch) => loadUpdates({ config, request: wallet.request, root: ROOT, fetch, timeoutMs: 50 });
+
+test('one valid pause of a current signer is offered, simulated first', async () => {
+  const wallet = fakeWallet();
+  const got = await updates(wallet, await pauseWeb([await pauseFile(a), await pauseFile(b, NOW + 1700n)]));
+  assert.equal(got.length, 1, 'one button is enough');
+  assert.equal(got[0].kind, 'pause');
+  assert.equal(got[0].sigs.length, 1);
+  assert.equal(wallet.simulated.length, 1);
+  assert.equal(wallet.sent.length, 0);
+});
+
+test('no pause from an outsider, a wrong nonce, a paused vault, a refused call or too early', async () => {
+  const one = [await pauseFile(a)];
+  assert.equal((await updates(fakeWallet(), await pauseWeb([await pauseFile(outsider)]))).length, 0, 'outsider');
+  assert.equal((await updates(fakeWallet({ pauseNonce: 1n }), await pauseWeb(one))).length, 0, 'nonce used');
+  assert.equal((await updates(fakeWallet({ paused: true }), await pauseWeb(one))).length, 0, 'already paused');
+  assert.equal((await updates(fakeWallet({ revert: 'PauseCooldown' }), await pauseWeb(one))).length, 0, 'refused');
+  assert.equal((await updates(fakeWallet(), await pauseWeb(one, 200n))).length, 0, 'too early');
+});
+
+test('a signer the vault refuses does not hide another signer’s pause', async () => {
+  const files = [await pauseFile(a), await pauseFile(b, NOW + 1700n)];
+  const wallet = fakeWallet({ refusePause: files[0].signature });
+  const got = await updates(wallet, await pauseWeb(files));
+  assert.deepEqual(got.map((u) => u.sigs), [[files[1].signature]]);
+});
+
+test('the pause is checked again when the button is pressed', async () => {
+  const [update] = await updates(fakeWallet(), await pauseWeb([await pauseFile(a)]));
+  for (const [over, error] of [[{ paused: true }, /already paused/], [{ now: NOW + 1700n }, /expire/],
+    [{ revert: 'PauseDeadline' }, /refuses/], [{ chain: '0x1' }, /network/]]) {
+    const wallet = fakeWallet(over);
+    await assert.rejects(sendUpdate({ config, update, request: wallet.request }), error);
+    assert.equal(wallet.sent.length, 0);
+  }
+  const wallet = fakeWallet();
+  await sendUpdate({ config, update, request: wallet.request });
+  assert.deepEqual(wallet.sent, [{ from: d.address, to: config.vault, data: encodeUpdateCall(update) }]);
+});
+
+test('the pause button says what it does', () => {
+  assert.match(PAUSE_WARNING, /stops the bridge for everyone/);
+  assert.match(PAUSE_WARNING, /You pay the gas/);
+  assert.match(PAUSE_WARNING, /does not refund/);
 });
 
 const UNPAUSE = { Unpause: [{ name: 'nonce', type: 'uint64' }, { name: 'unfounded', type: 'bool' }] };
@@ -258,7 +335,7 @@ const vaultIface = () => new ethers.Interface(VAULT_ABI);
 
 function fakeWallet(over = {}) {
   const s = { chain: '0x13882', signers: set(a, b, c), threshold: 2n, migrationTime: 0n, claimed: false, now: NOW,
-    revert: null, sent: [], calls: [], ...over };
+    revert: null, paused: false, pauseNonce: 0n, refusePause: null, simulated: [], sent: [], calls: [], ...over };
   const iface = vaultIface();
   s.request = async ({ method, params }) => {
     s.calls.push(method);
@@ -278,6 +355,17 @@ function fakeWallet(over = {}) {
       case 'migrationTime': return out(s.migrationTime);
       case 'claimed': return out(s.claimed);
       case 'usdc': return out('0x' + '05'.repeat(20));
+      case 'paused': return out(s.paused);
+      case 'signerNonce': return out(0);
+      case 'nonces': return out(0);
+      case 'unpauseThreshold': return out(s.threshold);
+      case 'pauseNonces': return out(s.pauseNonce);
+      case 'pause': {
+        s.simulated.push(params[0]);
+        const error = s.revert ?? (tx.args[1] === s.refusePause ? 'PauseCooldown' : null);
+        if (error) throw Object.assign(new Error('reverted'), { data: iface.encodeErrorResult(error, []) });
+        return '0x';
+      }
       case 'claim':
         if (s.revert) throw Object.assign(new Error('reverted'), { data: iface.encodeErrorResult(s.revert, []) });
         return out(0);

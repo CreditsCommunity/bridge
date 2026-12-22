@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
@@ -18,18 +19,31 @@ const maxRebuild = 100_000
 
 // Rebuild replays the contract of src and returns its records with the ids from..to; of the orders, those that
 // exist. A record that differs from the one the contract still keeps, from the archived one or from a peer's
-// copy is ErrRebuildMismatch: nothing is taken from that replay.
+// copy is ErrRebuildMismatch: nothing is taken from that replay. It waits for the replay (an operator's call);
+// Step and Get go on meanwhile. The records are stored as not final until a Step finds them deep.
 func (a *Archive) Rebuild(ctx context.Context, src Source, from, to uint64) ([]Record, error) {
+	defer a.flush()
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	l, err := a.rebuild(ctx, src, from, to, true)
+	mark := a.mark()
+	a.mu.Unlock()
+	found, err := a.rebuild(ctx, src, from, to, true, nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := a.keepReplayed(l); err != nil {
+	hashes, err := a.hashes(ctx, seqs(found))
+	if err != nil {
 		return nil, err
 	}
-	return l, nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.keepReplayed(found, hashes, mark); err != nil {
+		return nil, err
+	}
+	var out []Record
+	for _, p := range found {
+		out = append(out, p.r)
+	}
+	return out, nil
 }
 
 // harvest collects the records a replay creates, in the order of the ids.
@@ -38,7 +52,27 @@ type harvest struct {
 	from, to uint64
 	next     uint64 // of a source with sequential ids
 	got      map[uint64]Record
+	blocks   map[uint64][]byte // the hash of each record's state block
+	// lastHour is the newest snapshot the state had when the last record was found. A contract takes its
+	// snapshots by its own clock, which no block time gives: only one that was not there yet was surely taken
+	// after the record.
+	lastHour uint64
 	err      error
+}
+
+// full reports that every record asked for has been read. Deposit ids get their orders in any order: all of
+// them are needed.
+func (h *harvest) full() bool {
+	if h.src == Orders {
+		return uint64(len(h.got)) == h.to-h.from+1
+	}
+	return h.next > h.to
+}
+
+// confirmed reports that the replay has gone past the records to a state the contract confirms.
+func (h *harvest) confirmed(s ReplayState) bool {
+	hour, ok := s.Verified()
+	return ok && hour > h.lastHour
 }
 
 // read takes what the last transaction of s created.
@@ -47,12 +81,17 @@ func (h *harvest) read(ctx context.Context, s ReplayState) error {
 	if !ok {
 		return nil
 	}
+	found := false
 	add := func(r Record) {
 		r.Source, r.Seq = h.src, seq
-		h.got[r.ID] = r
+		h.got[r.ID], h.blocks[r.ID] = r, s.StateBlock()
+		found = true
 	}
 	// ids are given one by one, so a first id above next is a record that was dropped before it was read
 	take := func(id uint64, r Record) error {
+		if h.full() {
+			return nil // what lies above to is not asked for
+		}
 		if id != h.next {
 			return fmt.Errorf("%w: the replay gives record %d where %d belongs", ErrRebuildMismatch, id, h.next)
 		}
@@ -61,7 +100,7 @@ func (h *harvest) read(ctx context.Context, s ReplayState) error {
 		h.next++
 		return nil
 	}
-	for more := true; more; {
+	for more := !h.full(); more; {
 		more = false
 		var n int
 		switch h.src {
@@ -128,7 +167,14 @@ func (h *harvest) read(ctx context.Context, s ReplayState) error {
 				id += txPage - 1
 			}
 		}
-		more = n == txPage
+		more = n == txPage && !h.full()
+	}
+	if found {
+		hour, err := s.NewestSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		h.lastHour = max(h.lastHour, hour)
 	}
 	return nil
 }
@@ -156,14 +202,16 @@ func usableFor(src Source, from uint64) func(context.Context, ReplayState) (bool
 
 func (a *Archive) unreadable(src Source, from, to uint64, err error) error {
 	if errors.Is(err, ErrArchiveGap) {
-		a.o.Alarm(AlarmArchiveGap, true, fmt.Sprintf("%s %d to %d: %v", src, from, to, err))
+		a.raise(AlarmArchiveGap, true, fmt.Sprintf("%s %d to %d: %v", src, from, to, err))
 	}
 	return err
 }
 
 // rebuild reads the records from..to of src from a replay. With strict, a peer's differing copy is a mismatch;
-// else it is refused and the replayed record stands.
-func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, strict bool) ([]Record, error) {
+// else it is refused and the replayed record stands. Records are returned only when the replay went on to a
+// state the contract confirms. It does not need a.mu; progress, if not nil, follows the replay.
+func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, strict bool,
+	progress *atomic.Uint64) ([]replayedRecord, error) {
 	if !replayed(src) {
 		return nil, fmt.Errorf("archive: %s are not rebuilt", src)
 	}
@@ -175,10 +223,14 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, stri
 	}
 	contract := a.o.Contracts[targets[src]]
 	// the ids below from are not read, whether the replay starts from the deploy or from a checkpoint
-	h := &harvest{src: src, from: from, to: to, next: from, got: map[uint64]Record{}}
+	h := &harvest{src: src, from: from, to: to, next: from, got: map[uint64]Record{}, blocks: map[uint64][]byte{}}
 	s, err := a.replayer.Replay(ctx, contract, func(s ReplayState) bool {
+		if progress != nil {
+			progress.Store(s.Transactions())
+		}
 		h.err = h.read(ctx, s)
-		return h.err != nil
+		// past the last record wanted nothing is collected: the replay goes on until a snapshot confirms it
+		return h.err != nil || h.full() && h.confirmed(s)
 	}, From(usableFor(src, from)))
 	unresolved := errors.Is(err, ErrUnresolved)
 	if err != nil && !unresolved {
@@ -187,14 +239,21 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, stri
 	defer s.Close()
 	if h.err != nil {
 		if errors.Is(h.err, ErrRebuildMismatch) {
-			a.o.Alarm(AlarmRebuildMismatch, true, h.err.Error())
+			a.raise(AlarmRebuildMismatch, true, h.err.Error())
 		}
 		return nil, h.err
 	}
 	if err := a.crossCheck(ctx, h, strict); err != nil {
 		return nil, err
 	}
-	var out []Record
+	if len(h.got) > 0 && !h.confirmed(s) {
+		if unresolved {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %s %d to %d: no snapshot of an hour after theirs is known", ErrUnverified, src,
+			from, to)
+	}
+	var out []replayedRecord
 	for id := from; id <= to; id++ {
 		r, ok := h.got[id]
 		if !ok {
@@ -206,7 +265,7 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, stri
 			}
 			return nil, fmt.Errorf("%w: %s %d was never made", ErrNotFound, src, id)
 		}
-		out = append(out, r)
+		out = append(out, replayedRecord{r: r, block: h.blocks[id]})
 	}
 	return out, nil
 }
@@ -237,6 +296,10 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 		defer cancel()
 	}
 	for id, r := range h.got {
+		// before any copy of it is looked at
+		if id < h.from || id > h.to {
+			continue
+		}
 		leaf, err := r.Leaf(a.o.Bridge)
 		if err != nil {
 			return err
@@ -267,9 +330,6 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 				return a.mismatch(fmt.Sprintf("%s %d: not the archived record", h.src, id))
 			}
 		}
-		if id < h.from || id > h.to {
-			continue
-		}
 		var found error
 		publish.Ask(peers, a.o.PeerURLs(), down, peerWait, func(ctx context.Context, url string) (publish.ArchiveFile, error) {
 			return a.peers.Archive(ctx, url, string(h.src), id)
@@ -286,7 +346,7 @@ func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error
 				found = a.mismatch(fmt.Sprintf("%s %d: a peer serves another record", h.src, id))
 				return true
 			}
-			a.o.Alarm(AlarmPeerRecord, false, fmt.Sprintf("%s %d: the copy of %s is refused", h.src, id, url))
+			a.raise(AlarmPeerRecord, false, fmt.Sprintf("%s %d: the copy of %s is refused", h.src, id, url))
 			return false
 		})
 		if found != nil {

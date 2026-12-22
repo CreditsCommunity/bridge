@@ -49,6 +49,14 @@ func (s *standIn) ExecuteByteCode(ctx context.Context, id general.AccessID, _ ge
 	}
 	status := &general.APIResponse{}
 	switch name {
+	case "seed": // asked under the call's own access id
+		if _, err := s.node.GetSeed(ctx, id); err != nil {
+			return nil, err
+		}
+	case "stray": // under one that was never given
+		if _, err := s.node.GetSeed(ctx, id+1); err != nil {
+			return nil, err
+		}
 	case "balance":
 		if _, err := s.node.WalletBalanceGet(ctx, c.ContractAddress); err != nil {
 			return nil, err

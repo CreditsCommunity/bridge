@@ -233,3 +233,6 @@ func (w *Watch) blocks(ctx context.Context, head, low int64) ([]Block, error) {
 	}
 	return out, nil
 }
+
+// Uncertain is the last uncertain block seen, 0 when none was.
+func (h Health) Uncertain() int64 { return h.LastUncertain }

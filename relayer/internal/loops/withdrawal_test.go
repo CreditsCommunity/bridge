@@ -620,10 +620,12 @@ func TestRecordWithoutRequestNotSigned(t *testing.T) {
 		err   error
 		alarm string
 	}{
-		"not final": {archive.ErrNotFinal, ""},
-		"not found": {archive.ErrNotFound, "burn-record-differs"},
-		"gap":       {archive.ErrArchiveGap, "archive-gap"},
-		"mismatch":  {archive.ErrRebuildMismatch, "rebuild-mismatch"},
+		"not final":  {archive.ErrNotFinal, ""},
+		"replaying":  {archive.ErrReplaying, ""},
+		"unverified": {archive.ErrUnverified, ""},
+		"not found":  {archive.ErrNotFound, "burn-record-differs"},
+		"gap":        {archive.ErrArchiveGap, "archive-gap"},
+		"mismatch":   {archive.ErrRebuildMismatch, "rebuild-mismatch"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

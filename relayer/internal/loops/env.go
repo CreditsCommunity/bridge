@@ -57,6 +57,7 @@ type StoreAPI interface {
 	Record(src string, id uint64) (rec []byte, seq int64, final, ok bool, err error)
 	PutReport(key string, data []byte) error
 	Report(key string) ([]byte, bool, error)
+	DeleteReport(key string) error
 	Intent(key string, hash [32]byte, atMs int64) (bool, error)
 	IntentState(key string) (store.IntentStatus, bool, error)
 	SetIntentState(key string, state store.IntentStatus) error

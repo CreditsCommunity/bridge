@@ -54,6 +54,7 @@ const (
 	failedDepth    = 200  // blocks after which the node's "failed" of a call without state row is taken (it says so after ~100)
 	checkpointStep = 1000 // transactions between two checkpoints
 	replayTimeout  = time.Hour
+	hourMillis     = 3_600_000 // a snapshot's period is the contract's time in hours
 )
 
 // outcome is what an executor answers to a deploy or a call.
@@ -154,6 +155,12 @@ type ReplayState interface {
 	// Applied is the last one: its method and arguments, whether it changed the state and, then, the block in
 	// which it did.
 	Applied() (method string, params []*general.Variant, ok bool, stateSeq int64)
+	// StateBlock is the hash of the block of its state, as it was when the history was read.
+	StateBlock() []byte
+	// NewestSnapshot is the hour of the newest snapshot in the state, 0 when it has none.
+	NewestSnapshot(ctx context.Context) (hour uint64, err error)
+	// Verified is the newest hour whose snapshot of the replayed state is one the contract confirms.
+	Verified() (hour uint64, ok bool)
 	// Stopped reports that until held before the history ended.
 	Stopped() bool
 	Close()
@@ -183,10 +190,18 @@ type replayState struct {
 	seq     int64
 	stopped bool
 	closed  bool
+	cancel  context.CancelFunc
+
+	block    []byte
+	hour     uint64 // of the last state written
+	verified uint64
+	proven   bool
 }
 
-func (s *replayState) Transactions() uint64 { return s.n }
-func (s *replayState) Stopped() bool        { return s.stopped }
+func (s *replayState) Transactions() uint64     { return s.n }
+func (s *replayState) StateBlock() []byte       { return s.block }
+func (s *replayState) Verified() (uint64, bool) { return s.verified, s.proven }
+func (s *replayState) Stopped() bool            { return s.stopped }
 
 func (s *replayState) Applied() (string, []*general.Variant, bool, int64) {
 	return s.method, s.params, s.ok, s.seq
@@ -196,6 +211,7 @@ func (s *replayState) Close() {
 	if !s.closed {
 		s.closed = true
 		s.engine.Close()
+		s.cancel()
 		<-s.r.busy
 	}
 }
@@ -271,6 +287,26 @@ func (s *replayState) FalseClaim(ctx context.Context, id uint64) (contracts.Fals
 	return replayOne(ctx, s, "getFalseClaim", id, contracts.ParseFalseClaims)
 }
 
+func (s *replayState) NewestSnapshot(ctx context.Context) (uint64, error) {
+	l, err := s.snapshots(ctx)
+	if err != nil || len(l) == 0 {
+		return 0, err
+	}
+	return l[len(l)-1].Period, nil
+}
+
+func (s *replayState) snapshots(ctx context.Context) ([]contracts.Snapshot, error) {
+	text, err := s.text(ctx, "getSnapshot")
+	if err != nil {
+		return nil, err
+	}
+	l, err := contracts.ParseSnapshots(text, s.target)
+	if err != nil {
+		return nil, fmt.Errorf("archive: snapshot of the replayed state: %w", err)
+	}
+	return l, nil
+}
+
 // NextOrderID is the second field of Mint's getMintedBelow: the highest minted deposit id + 1.
 func (s *replayState) NextOrderID(ctx context.Context) (uint64, error) {
 	text, err := s.text(ctx, "getMintedBelow")
@@ -292,6 +328,7 @@ type input struct {
 	tx           credits.ContractTx
 	resolved, ok bool
 	stateTx      credits.TxID
+	block        []byte // the hash of the block of stateTx, taken as the history was read
 }
 
 func before(a, b credits.TxID) int {
@@ -411,6 +448,22 @@ func (r *Replayer) history(ctx context.Context, contract [32]byte, head int64) (
 	for start := range states {
 		return nil, fmt.Errorf("%w: the call %d.%d of a state is not there", ErrHistory, start.Seq, start.Index)
 	}
+	hashes := map[int64][]byte{}
+	for i := range in {
+		if !in[i].ok {
+			continue
+		}
+		seq := in[i].stateTx.Seq
+		h, ok := hashes[seq]
+		if !ok {
+			b, err := r.chain.Block(ctx, seq)
+			if err != nil {
+				return nil, gap(ctx, "PoolInfoGet", err)
+			}
+			h, hashes[seq] = b.Hash, b.Hash
+		}
+		in[i].block = h
+	}
 	return in, nil
 }
 
@@ -470,11 +523,19 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 	if err != nil {
 		return nil, err
 	}
-	if _, bounded := ctx.Deadline(); !bounded {
-		var cancel context.CancelFunc
+	// the context of the executor: it ends when the state is closed, or here when there is none
+	var cancel context.CancelFunc
+	if _, bounded := ctx.Deadline(); bounded {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
 		ctx, cancel = context.WithTimeout(ctx, replayTimeout)
-		defer cancel()
 	}
+	handed := false
+	defer func() {
+		if !handed {
+			cancel()
+		}
+	}()
 	source, ok := r.chain.(codeSource)
 	if !ok {
 		return nil, fmt.Errorf("%w: the node client gives no byte code", ErrArchiveGap)
@@ -506,7 +567,7 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 		<-r.busy
 		return nil, err
 	}
-	s := &replayState{r: r, engine: e, target: target}
+	s := &replayState{r: r, engine: e, target: target, cancel: cancel}
 	err = r.run(ctx, s, contract, sum, in, until, o)
 	if s.n > 0 && (err == nil || errors.Is(err, ErrUnresolved)) {
 		if _, serr := r.compareSnapshots(ctx, s); serr != nil {
@@ -517,6 +578,7 @@ func (r *Replayer) Replay(ctx context.Context, contract [32]byte, until func(sta
 		s.Close()
 		return nil, err
 	}
+	handed = true
 	return s, err
 }
 
@@ -546,12 +608,16 @@ func (r *Replayer) run(ctx context.Context, s *replayState, contract [32]byte, s
 			return r.mismatch(fmt.Sprintf("the deploy fails here: %s", out.Err))
 		}
 		s.state, s.n, s.ok, s.seq = out.State, 1, true, t.stateTx.Seq
+		s.block = t.block
 		if until(s) {
 			s.stopped = true
 			return nil
 		}
 	}
 	for s.n < uint64(len(in)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		t := in[s.n]
 		if !t.resolved {
 			return fmt.Errorf("%w: %d.%d", ErrUnresolved, t.tx.ID.Seq, t.tx.ID.Index)
@@ -574,7 +640,7 @@ func (r *Replayer) run(ctx context.Context, s *replayState, contract [32]byte, s
 
 func (r *Replayer) apply(ctx context.Context, s *replayState, t input) error {
 	s.n++
-	s.method, s.params, s.ok, s.seq = "", nil, false, 0
+	s.method, s.params, s.ok, s.seq, s.block = "", nil, false, 0, nil
 	var method string
 	var params []*general.Variant
 	switch t.tx.Kind {
@@ -609,7 +675,14 @@ func (r *Replayer) apply(ctx context.Context, s *replayState, t input) error {
 	if len(out.State) > 0 {
 		s.state = out.State
 	}
-	s.ok, s.seq = true, t.stateTx.Seq
+	s.ok, s.seq, s.block = true, t.stateTx.Seq, t.block
+	// the first call of an hour takes the contract's snapshot: compare it as it appears
+	if hour := uint64(max(ms, 0)) / hourMillis; hour > s.hour {
+		s.hour = hour
+		if _, err := r.compareSnapshots(ctx, s); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -633,13 +706,9 @@ func (r *Replayer) compareSnapshots(ctx context.Context, s *replayState) (matche
 	if r.snapshots == nil {
 		return false, nil
 	}
-	text, err := s.text(ctx, "getSnapshot")
+	mine, err := s.snapshots(ctx)
 	if err != nil {
 		return false, err
-	}
-	mine, err := contracts.ParseSnapshots(text, s.target)
-	if err != nil {
-		return false, fmt.Errorf("archive: snapshot of the replayed state: %w", err)
 	}
 	for i, m := range mine {
 		known, ok, err := r.snapshots(ctx, s.target, m.Period)
@@ -652,6 +721,7 @@ func (r *Replayer) compareSnapshots(ctx context.Context, s *replayState) (matche
 		if !slices.Equal(known, m.Words) {
 			return false, r.mismatch(fmt.Sprintf("%s: the snapshot of hour %d", contractNames[s.target], m.Period))
 		}
+		s.verified, s.proven = max(s.verified, m.Period), true
 		matched = matched || i == len(mine)-1
 	}
 	return matched, nil

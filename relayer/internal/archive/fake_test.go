@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/mr-tron/base58"
@@ -38,6 +40,8 @@ type fakeState struct {
 	Claims                          []contracts.FalseClaimRec
 	NextBurn, NextCredit, NextDebit uint64
 	NextOrder, NextClaim            uint64
+	Acc                             uint64 // the accumulator of the channels: the records as emitted
+	LastMs                          int64  // the contract's clock: the latest block time it has seen
 	Periods                         []uint64
 	Words                           [][]uint64
 }
@@ -62,10 +66,13 @@ func (s *fakeState) keep() {
 
 // run is one call: an error leaves the state as it was.
 func (s *fakeState) run(caller [32]byte, method string, params []*general.Variant, timeMs int64) error {
+	// the contract's time never goes back, whatever the block time does
+	timeMs = max(timeMs, s.LastMs)
+	s.LastMs = timeMs
 	// the snapshot of an hour is taken at its first call, before the call
 	if p := uint64(timeMs / hourMs); len(s.Periods) == 0 || s.Periods[len(s.Periods)-1] != p {
 		s.Periods = append(s.Periods, p)
-		s.Words = append(s.Words, []uint64{s.NextBurn, s.NextCredit, s.NextDebit, s.NextOrder, s.NextClaim})
+		s.Words = append(s.Words, []uint64{s.NextBurn, s.NextCredit, s.NextDebit, s.NextOrder, s.NextClaim, s.Acc})
 		if len(s.Periods) > 2 {
 			s.Periods, s.Words = s.Periods[1:], s.Words[1:]
 		}
@@ -91,6 +98,7 @@ func (s *fakeState) run(caller [32]byte, method string, params []*general.Varian
 		for range n {
 			s.Burns = append(s.Burns, contracts.BurnRecord{ID: s.NextBurn, From: caller,
 				To: common.Address{19: 7}, Amount: units.CsUSDC(1000 + s.NextBurn), TimeMs: timeMs})
+			s.Acc += 1000 + s.NextBurn
 			s.NextBurn++
 		}
 	case "toExchange", "relayOrder", "slice", "toExchangeMany":
@@ -275,6 +283,9 @@ func (e *fakeEngine) Deploy(_ context.Context, _ [32]byte, _ int64) (outcome, er
 func (e *fakeEngine) Call(_ context.Context, caller [32]byte, state []byte, method string,
 	params []*general.Variant, timeMs int64) (outcome, error) {
 	e.w.executed = append(e.w.executed, method)
+	if e.w.onCall != nil {
+		e.w.onCall()
+	}
 	s := e.w.load(state).clone()
 	if method == e.w.replayOnlyFails {
 		return outcome{Err: "replay differs"}, nil
@@ -292,7 +303,10 @@ func (e *fakeEngine) Get(_ context.Context, state []byte, method string, params 
 	return e.w.load(state).get(e.w.target, method, params)
 }
 
-func (e *fakeEngine) Close() { e.closed = true }
+func (e *fakeEngine) Close() {
+	e.closed = true
+	e.w.engineClosed.Store(true)
+}
 
 // ---- the node ----------------------------------------------------------------------------------------------
 
@@ -321,6 +335,16 @@ type world struct {
 	pruned          int // rows the node no longer has, the oldest
 	onPage          func(page int)
 	pages           int
+	onCall          func()         // run by the executor at each call
+	uncertain       int64          // the last uncertain block the watch saw
+	chainMu         sync.Mutex     // over head, times and forks: a test adds blocks while a replay reads them
+	forks           map[int64]byte // blocks replaced
+	stepBack        int64          // the block time of the next call is this much earlier
+	engineClosed    atomic.Bool    // a replay has ended
+	hang            chan struct{}  // when set, block reads after a replay wait until it is closed
+	hung            chan struct{}  // and say so here
+	stuck           map[int64]bool // blocks whose read is never answered
+	gate            chan struct{}  // when set, an executor starts once it is closed
 }
 
 func newWorld(target cert.Target) *world {
@@ -337,8 +361,16 @@ func newWorld(target cert.Target) *world {
 	return w
 }
 
+// nextHour is a call in a later hour: the contract takes a snapshot, which covers all before it.
+func (w *world) nextHour() {
+	w.hours(1)
+	w.call("tick")
+}
+
 // block adds a block of time ms (never before the last one).
 func (w *world) block(ms int64) int64 {
+	w.chainMu.Lock()
+	defer w.chainMu.Unlock()
 	w.head++
 	ms = max(ms, w.times[w.head-1])
 	w.times[w.head] = ms
@@ -361,6 +393,8 @@ var walletA = [32]byte{2: 2}
 
 func (w *world) callKind(kind credits.TxKind, method string, args []*general.Variant) bool {
 	seq := w.block(w.now() + 1000)
+	w.times[seq] -= w.stepBack
+	w.stepBack = 0
 	next := w.state.clone()
 	ok := next.run(walletA, method, args, w.times[seq]) == nil
 	if ok {
@@ -398,15 +432,34 @@ func (w *world) deepen(n int) {
 }
 
 func (w *world) Sync(context.Context) (credits.SyncInfo, error) {
+	w.chainMu.Lock()
+	defer w.chainMu.Unlock()
 	return credits.SyncInfo{LastBlock: w.head, CurrRound: w.head + 1}, nil
 }
 
-func (w *world) Block(_ context.Context, seq int64) (credits.Block, error) {
+func (w *world) Block(ctx context.Context, seq int64) (credits.Block, error) {
+	if w.hang != nil && w.engineClosed.Load() {
+		select {
+		case w.hung <- struct{}{}:
+		default:
+		}
+		select {
+		case <-w.hang:
+		case <-ctx.Done():
+			return credits.Block{}, ctx.Err()
+		}
+	}
+	if w.stuck[seq] {
+		<-ctx.Done()
+		return credits.Block{}, ctx.Err()
+	}
+	w.chainMu.Lock()
+	defer w.chainMu.Unlock()
 	ms, ok := w.times[seq]
 	if !ok {
 		return credits.Block{}, credits.ErrNotFound
 	}
-	return credits.Block{Seq: seq, TimeMs: ms}, nil
+	return credits.Block{Seq: seq, TimeMs: ms, Hash: []byte{byte(seq), byte(seq >> 8), w.forks[seq]}}, nil
 }
 
 func (w *world) ContractTxs(_ context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
@@ -452,7 +505,14 @@ func (w *world) replayer(opts ...ReplayerOption) *Replayer {
 		cert.TargetExchange: "exchange"}[w.target]
 	r := NewReplayer(config.ReplayCfg{Classes: map[string]string{name: sum}}, w,
 		append([]ReplayerOption{WithTargets(map[cert.Target][32]byte{w.target: w.contract})}, opts...)...)
-	r.start = func(context.Context, [32]byte, []*general.ByteCodeObject) (engine, error) {
+	r.start = func(ctx context.Context, _ [32]byte, _ []*general.ByteCodeObject) (engine, error) {
+		if w.gate != nil {
+			select {
+			case <-w.gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		w.engines++
 		return &fakeEngine{w: w}, nil
 	}

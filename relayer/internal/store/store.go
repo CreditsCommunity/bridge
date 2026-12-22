@@ -78,6 +78,7 @@ var (
 	bFlags             = []byte("flags")
 	bReports           = []byte("reports")
 	bCheckpoints       = []byte("checkpoints") // not in buckets: added after stores existed, created on open
+	bUnpaid            = []byte("unpaid")      // likewise: the signed withdrawals not marked claimed
 
 	// buckets are all created with the identity, so one that is missing later is damage. A bucket added after a
 	// release must instead be created when an existing store is opened.
@@ -214,21 +215,32 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 				return err
 			}
 		}
-		if _, err := tx.CreateBucket(bCheckpoints); err != nil {
-			return err
+		for _, name := range [][]byte{bCheckpoints, bUnpaid} {
+			if _, err := tx.CreateBucket(name); err != nil {
+				return err
+			}
 		}
 		return put(tx, bMeta, identityKey, id)
 	}
 	if _, err := tx.CreateBucketIfNotExists(bCheckpoints); err != nil {
 		return err
 	}
+	fill := tx.Bucket(bUnpaid) == nil
+	if _, err := tx.CreateBucketIfNotExists(bUnpaid); err != nil {
+		return err
+	}
 	// Every record is checked now: a damaged key would otherwise read as "not signed".
-	for _, name := range append(slices.Clone(buckets), bCheckpoints) {
+	for _, name := range append(slices.Clone(buckets), bCheckpoints, bUnpaid) {
 		b := tx.Bucket(name)
 		if b == nil {
 			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, name)
 		}
 		if err := b.ForEach(func(k, v []byte) error { _, err := unseal(name, k, v); return err }); err != nil {
+			return err
+		}
+	}
+	if fill {
+		if err := fillUnpaid(tx); err != nil {
 			return err
 		}
 	}
@@ -476,8 +488,35 @@ type Signed struct {
 // RecordWithdrawal records a claim before it is signed or published. The first record of an id stands;
 // another claim hash for it is ErrConflict.
 func (s *Store) RecordWithdrawal(w Signed) error {
-	_, err := once(s, bSignedWithdrawals, u64(w.ID), w, func(old Signed) bool { return old.ClaimHash == w.ClaimHash })
-	return err
+	key := u64(w.ID)
+	return s.write(func(tx *bolt.Tx) error {
+		old, found, err := get[Signed](tx, bSignedWithdrawals, key)
+		switch {
+		case err != nil:
+			return err
+		case found && old.ClaimHash != w.ClaimHash:
+			return fmt.Errorf("%w: record %x of %s", ErrConflict, key, bSignedWithdrawals)
+		case found:
+			return nil
+		}
+		if err := put(tx, bSignedWithdrawals, key, w); err != nil {
+			return err
+		}
+		if _, claimed, err := get[bool](tx, bClaimed, key); err != nil || claimed {
+			return err
+		}
+		return put(tx, bUnpaid, key, true)
+	})
+}
+
+// fillUnpaid lists the unpaid withdrawals of a store made before the list was kept.
+func fillUnpaid(tx *bolt.Tx) error {
+	return each(tx, bSignedWithdrawals, func(key []byte, _ Signed) error {
+		if claimed, _, err := get[bool](tx, bClaimed, key); err != nil || claimed {
+			return err
+		}
+		return put(tx, bUnpaid, key, true)
+	})
 }
 
 func (s *Store) SignedWithdrawal(id uint64) (Signed, bool, error) {
@@ -501,17 +540,29 @@ func (s *Store) SignedSince(ms int64) (out []Signed, err error) {
 }
 
 // SetClaimed marks a withdrawal as paid on Polygon.
-func (s *Store) SetClaimed(id uint64) error { return s.set(bClaimed, u64(id), true) }
+func (s *Store) SetClaimed(id uint64) error {
+	return s.write(func(tx *bolt.Tx) error {
+		if err := put(tx, bClaimed, u64(id), true); err != nil {
+			return err
+		}
+		return tx.Bucket(bUnpaid).Delete(u64(id))
+	})
+}
 
-// Unpaid is the signed withdrawals not marked claimed, by id.
+// Unpaid is the signed withdrawals not marked claimed, by id. The paid ones are not read.
 func (s *Store) Unpaid() (ids []uint64, err error) {
 	err = s.view(func(tx *bolt.Tx) error {
-		return each(tx, bSignedWithdrawals, func(key []byte, w Signed) error {
-			claimed, _, err := get[bool](tx, bClaimed, key)
-			if err == nil && !claimed {
-				ids = append(ids, w.ID)
+		return each(tx, bUnpaid, func(key []byte, _ bool) error {
+			// a damaged record must not read as a withdrawal never signed
+			_, found, err := get[Signed](tx, bSignedWithdrawals, key)
+			if err != nil {
+				return err
 			}
-			return err
+			if !found {
+				return fmt.Errorf("%w: unpaid %x is not signed", ErrCorrupt, key)
+			}
+			ids = append(ids, binary.BigEndian.Uint64(key))
+			return nil
 		})
 	})
 	if err != nil {
@@ -1052,6 +1103,20 @@ func (s *Store) PutReport(key string, data []byte) error {
 		return err
 	}
 	return s.set(bReports, []byte(key), data)
+}
+
+// DeleteReport forgets a report; one that is not there is none the worse.
+func (s *Store) DeleteReport(key string) error {
+	if err := name(key); err != nil {
+		return err
+	}
+	return s.write(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bReports)
+		if b == nil {
+			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, bReports)
+		}
+		return b.Delete([]byte(key))
+	})
 }
 
 func (s *Store) Report(key string) ([]byte, bool, error) {

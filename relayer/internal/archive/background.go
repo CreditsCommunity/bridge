@@ -1,0 +1,330 @@
+package archive
+
+// Replays run beside the relayer's cycle (a replay takes up to an hour): Get and Step start one and go on, and
+// later calls find its records. A replayed record is stored as not final; the Step that finds its block deep,
+// and still the same block, makes it final.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	// ErrReplaying is a record a replay is reading: not a failure. Ask again later.
+	ErrReplaying = errors.New("archive: the record is being replayed")
+	// ErrUnverified is a replay whose records nothing confirms yet: no snapshot taken after them is known, or a
+	// block was replaced while they waited. Not a mismatch: ask again later.
+	ErrUnverified = errors.New("archive: the replayed records cannot be verified yet")
+	// ErrClosed is a replay asked of a closed Archive.
+	ErrClosed = errors.New("archive: closed")
+)
+
+// AlarmReplayLate is a source that has waited for a replay longer than the relay SLA.
+const AlarmReplayLate = "replay-late"
+
+const (
+	relaySLA = time.Hour
+	// blocksPerStep bounds the block hashes one Step reads; the other due records wait for the next ones.
+	blocksPerStep = 32
+	// retryWait is how long the outcome of a replay stands before the same records are replayed again.
+	retryWait = time.Minute
+)
+
+// blockReadTimeout bounds each read of a block hash.
+var blockReadTimeout = 2 * time.Second
+
+// job is the latest replay of a contract.
+type job struct {
+	src      Source
+	from, to uint64
+	since    time.Time
+	done     atomic.Uint64 // transactions of the history processed
+	over     bool
+	ended    time.Time
+	err      error
+	absent   bool // no record in from..to: a deposit id without an order
+	mark     mark // when it was started
+}
+
+type recordKey struct {
+	src Source
+	id  uint64
+}
+
+// replayedRecord is a record of a replay waiting for its depth, with the hash its state block had when the
+// history was read and the watch's last uncertain block then.
+type replayedRecord struct {
+	r     Record
+	block []byte
+	mark  mark
+}
+
+// mark is the last uncertain block of the watch at some moment; unknown before the first Step.
+type mark struct {
+	seq   int64
+	known bool
+}
+
+// mark is that of now; a.mu is held.
+func (a *Archive) mark() mark {
+	if a.depth == nil {
+		return mark{}
+	}
+	return mark{a.depth.Uncertain(), true}
+}
+
+// uncertainSince reports an uncertain block seen after m was taken.
+func (a *Archive) uncertainSince(m mark) bool {
+	return m.known && a.depth != nil && a.depth.Uncertain() > m.seq
+}
+
+type alarm struct {
+	name     string
+	critical bool
+	details  string
+}
+
+// ReplayProgress is a running replay, for status.json.
+type ReplayProgress struct {
+	Contract     string    `json:"contract"`
+	Source       Source    `json:"source"`
+	Transactions uint64    `json:"transactions"` // of the contract's history
+	Since        time.Time `json:"since"`
+}
+
+// Progress is the replays that are running.
+func (a *Archive) Progress() []ReplayProgress {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []ReplayProgress
+	for t, j := range a.jobs {
+		if !j.over {
+			out = append(out, ReplayProgress{contractNames[t], j.src, j.done.Load(), j.since})
+		}
+	}
+	slices.SortFunc(out, func(x, y ReplayProgress) int { return x.Since.Compare(y.Since) })
+	return out
+}
+
+// Close stops the running replays and waits for them.
+func (a *Archive) Close() {
+	a.mu.Lock()
+	a.closed = true
+	a.stop()
+	a.mu.Unlock()
+	a.wg.Wait()
+}
+
+// raise keeps an alarm for the next flush: replays run on their own, and Options.Alarm is only ever called by
+// the goroutine that calls the Archive.
+func (a *Archive) raise(name string, critical bool, details string) {
+	a.alarmMu.Lock()
+	defer a.alarmMu.Unlock()
+	a.alarms = append(a.alarms, alarm{name, critical, details})
+}
+
+func (a *Archive) flush() {
+	a.alarmMu.Lock()
+	l := a.alarms
+	a.alarms = nil
+	a.alarmMu.Unlock()
+	for _, x := range l {
+		a.o.Alarm(x.name, x.critical, x.details)
+	}
+}
+
+// request wants the record id of src, and those around it from..to, from a replay; a.mu is held. It never
+// waits: it answers ErrReplaying, or what a replay of id found lately.
+func (a *Archive) request(src Source, id, from, to uint64) error {
+	// without a replayer there is nothing to wait for
+	if a.replayer == nil || !a.has(src) {
+		return a.unreadable(src, from, to, fmt.Errorf("%w: no replayer for %s", ErrArchiveGap, src))
+	}
+	if a.closed {
+		return ErrClosed
+	}
+	t := targets[src]
+	j := a.jobs[t]
+	if j != nil && !j.over {
+		return ErrReplaying // one replay of a contract at a time
+	}
+	if j != nil && j.src == src && j.from <= id && id <= j.to && a.o.Now().Sub(j.ended) < retryWait {
+		switch {
+		case j.err != nil:
+			return j.err
+		case j.absent:
+			return ErrNotFound
+		}
+	}
+	j = &job{src: src, from: from, to: to, since: a.o.Now(), mark: a.mark()}
+	a.jobs[t] = j
+	if _, waiting := a.wanted[src]; !waiting {
+		a.wanted[src] = j.since
+	}
+	a.wg.Add(1)
+	go a.replay(j)
+	return ErrReplaying
+}
+
+func (a *Archive) replay(j *job) {
+	defer a.wg.Done()
+	found, err := a.rebuild(a.ctx, j.src, j.from, j.to, false, &j.done)
+	var hashes map[int64][]byte
+	if err == nil {
+		hashes, err = a.hashes(a.ctx, seqs(found))
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err == nil {
+		err = a.keepReplayed(found, hashes, j.mark)
+	}
+	j.over, j.ended, j.err, j.absent = true, a.o.Now(), err, err == nil && len(found) == 0
+	if err == nil {
+		delete(a.wanted, j.src)
+	}
+}
+
+func seqs(l []replayedRecord) []int64 {
+	out := make([]int64, len(l))
+	for i, p := range l {
+		out[i] = p.r.Seq
+	}
+	return out
+}
+
+// hashes reads the hashes of the blocks now, each read bounded. A block that cannot be read is missing from the
+// result and named in the error; the others are there all the same. The node is never asked with a.mu held.
+func (a *Archive) hashes(ctx context.Context, blocks []int64) (map[int64][]byte, error) {
+	out := map[int64][]byte{}
+	var errs []error
+	for _, seq := range blocks {
+		if _, ok := out[seq]; ok {
+			continue
+		}
+		if ctx.Err() != nil {
+			return out, errors.Join(append(errs, ctx.Err())...)
+		}
+		read, cancel := context.WithTimeout(ctx, blockReadTimeout)
+		b, err := a.o.Chain.Block(read, seq)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("archive: block %d: %w", seq, err))
+			continue
+		}
+		out[seq] = b.Hash
+	}
+	return out, errors.Join(errs...)
+}
+
+// due is state blocks of replayed records that e finds deep, at most blocksPerStep. They come in the map's
+// random order, so blocks that cannot be read do not keep the others from their turn.
+func (a *Archive) due(e Depth) (out []int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	taken := map[int64]bool{}
+	for _, p := range a.pending {
+		if len(out) == blocksPerStep {
+			break
+		}
+		if !taken[p.r.Seq] && e.SafeToSign(p.r.Seq) {
+			taken[p.r.Seq] = true
+			out = append(out, p.r.Seq)
+		}
+	}
+	return out
+}
+
+// keepReplayed stores records of a replay as not final, and remembers them until they are deep. None is kept
+// when a block of one was replaced (hashes are those of now), or an uncertain block seen, since the replay
+// began; a.mu is held.
+func (a *Archive) keepReplayed(l []replayedRecord, hashes map[int64][]byte, m mark) error {
+	for _, p := range l {
+		if !bytes.Equal(hashes[p.r.Seq], p.block) || a.uncertainSince(m) {
+			return fmt.Errorf("%w: %s %d: a block was replaced while it was replayed", ErrUnverified, p.r.Source, p.r.ID)
+		}
+	}
+	if !m.known {
+		m = a.mark()
+	}
+	for _, p := range l {
+		old, ok, err := a.stored(p.r.Source, p.r.ID)
+		if err != nil {
+			return err
+		}
+		if ok && old.Final {
+			// the replay compared them, but Step may have written since
+			was, err1 := old.Leaf(a.o.Bridge)
+			now, err2 := p.r.Leaf(a.o.Bridge)
+			if err := errors.Join(err1, err2); err != nil {
+				return err
+			}
+			if was != now {
+				return a.mismatch(fmt.Sprintf("%s %d: not the archived record", p.r.Source, p.r.ID))
+			}
+			continue
+		}
+		if err := a.keep(p.r, false); err != nil {
+			return err
+		}
+		p.mark = m
+		a.pending[recordKey{p.r.Source, p.r.ID}] = p
+	}
+	return nil
+}
+
+// finalize makes the replayed records that are deep final. One whose block was replaced, or that has seen an
+// uncertain block, is forgotten: a later Get replays it again. hashes are those read for this Step; a record
+// whose block is not among them waits for the next. a.mu is held.
+func (a *Archive) finalize(hashes map[int64][]byte) error {
+	drop := func(k recordKey) {
+		delete(a.pending, k)
+		delete(a.jobs, targets[k.src]) // its outcome no longer stands
+	}
+	for k, p := range a.pending {
+		if a.uncertainSince(p.mark) {
+			drop(k)
+			continue
+		}
+		if !p.mark.known {
+			p.mark = a.mark()
+			a.pending[k] = p
+		}
+		if !a.depth.SafeToSign(p.r.Seq) {
+			continue
+		}
+		now, read := hashes[p.r.Seq]
+		if !read {
+			continue
+		}
+		if !bytes.Equal(now, p.block) {
+			drop(k)
+			continue
+		}
+		_, _, final, _, err := a.st.Record(storeName(k.src), k.id)
+		if err != nil {
+			return err
+		}
+		if !final { // else Step read it from its contract and made it final
+			if err := a.keep(p.r, true); err != nil {
+				return err
+			}
+		}
+		delete(a.pending, k)
+	}
+	return nil
+}
+
+// late raises the alarm of the sources that have waited for a replay beyond the relay SLA; a.mu is held.
+func (a *Archive) late() {
+	for src, since := range a.wanted {
+		if waited := a.o.Now().Sub(since); waited > a.o.SLA {
+			a.raise(AlarmReplayLate, false, fmt.Sprintf("%s: waiting for a replay of %s for %s", src,
+				contractNames[targets[src]], waited.Round(time.Second)))
+		}
+	}
+}

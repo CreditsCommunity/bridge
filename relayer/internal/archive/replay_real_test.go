@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -226,16 +227,33 @@ func TestReplayRealContracts(t *testing.T) {
 			live[target](&ten)
 			a := New(openStore(t), nil, nil, func() contracts.Ten { return ten }, Options{Chain: w, Replayer: r,
 				Bridge: bridgeKey, Contracts: map[cert.Target][32]byte{target: w.contract}})
+			r.snapshots = source // the contract's, not those of the stand-in's getters
 			for _, src := range list {
 				ids := expectedIDs(w.state, src)
 				if len(ids) == 0 {
 					t.Fatalf("the scenario made no %s", src)
 				}
-				got, err := a.Rebuild(context.Background(), src, ids[0], ids[len(ids)-1])
-				must(t, err)
-				if len(got) != len(ids) {
-					t.Errorf("%s: %d rebuilt, %d kept by the contract", src, len(got), len(ids))
+				// only a snapshot of a later hour than a record's proves it: the records of the newest snapshot's
+				// own hour wait for the next one
+				newest := snaps[len(snaps)-1].Period
+				n := 0
+				for n < len(ids) && hourOf(t, h, w.state, src, ids[n]) < newest {
+					n++
 				}
+				if n == 0 {
+					t.Fatalf("no %s older than the newest snapshot", src)
+				}
+				got, err := a.Rebuild(context.Background(), src, ids[0], ids[n-1])
+				must(t, err)
+				if len(got) != n {
+					t.Errorf("%s: %d rebuilt, %d kept by the contract", src, len(got), n)
+				}
+				if n < len(ids) {
+					if _, err := a.Rebuild(context.Background(), src, ids[n], ids[n]); !errors.Is(err, ErrUnverified) {
+						t.Errorf("%s %d, with no snapshot after it: %v", src, ids[n], err)
+					}
+				}
+				t.Logf("%s: %d rebuilt, %d in the hour of the newest snapshot", src, n, len(ids)-n)
 			}
 		})
 	}
@@ -250,6 +268,44 @@ func same[T any](t *testing.T, applies bool, got, want []T, err error) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("replayed %+v, the contract %+v", got, want)
 	}
+}
+
+// hourOf is the hour of the record id: its own time, for an order that of the mint of its deposit.
+func hourOf(t *testing.T, h history, s *fakeState, src Source, id uint64) uint64 {
+	t.Helper()
+	var ms int64 = -1
+	switch src {
+	case Burns:
+		v, ok, _ := find(s.Burns, id, burnID)
+		if ok {
+			ms = v.TimeMs
+		}
+	case Credits:
+		v, ok, _ := find(s.Credits, id, creditID)
+		if ok {
+			ms = v.TimeMs
+		}
+	case Debits:
+		v, ok, _ := find(s.Debits, id, debitID)
+		if ok {
+			ms = v.TimeMs
+		}
+	case FalseClaims:
+		v, ok, _ := find(s.Claims, id, claimID)
+		if ok {
+			ms = int64(v.ProvedAt)
+		}
+	case Orders:
+		for _, tx := range h.Txs {
+			if tx.Ok && tx.Method == "mint" && uint64(tx.Params[0]["l"].(float64)) == id {
+				ms = tx.Time
+			}
+		}
+	}
+	if ms < 0 {
+		t.Fatalf("no time for %s %d", src, id)
+	}
+	return uint64(ms) / hourMillis
 }
 
 func expectedIDs(s *fakeState, src Source) (ids []uint64) {

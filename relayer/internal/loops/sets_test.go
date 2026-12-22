@@ -663,7 +663,8 @@ func TestSetNotSignedWithKeyOfAnEndedBondLife(t *testing.T) {
 	}
 }
 
-func TestTwoBadRotationsSignNeither(t *testing.T) {
+// Two bad rotations, fewer than T: no set waives them, the grace does, and the honest sets that follow go through.
+func TestTwoBadRotationsSignAfterTheGrace(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 4)
 	a, b := newKey(t), newKey(t)
@@ -671,11 +672,16 @@ func TestTwoBadRotationsSignNeither(t *testing.T) {
 	c.bindInBondsOnly(t, 3, b)
 	c.rotate(t, 1, a)
 	c.rotate(t, 1, b)
+	c.waivedSets(t)
 	e := c.Envs[0]
-	c.deepSets(t, e)
 	if e.setSigned(t, 1) || e.setSigned(t, 2) || !e.alarm("set-unbound-key") {
 		t.Fatal(e.L.Alarms)
 	}
+	c.wait(t, loops.SetUnboundGrace)
+	c.rotate(t, 0, newKey(t))
+	c.waivedSets(t)
+	c.waivedSets(t)
+	c.signedBy(t, true, 1, 2, 3)
 }
 
 // A later set waives a key only once it is deep itself.

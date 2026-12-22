@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -23,7 +24,8 @@ import (
 const (
 	// AlarmStoredHash is a Custody record whose hash is not that of its claim.
 	AlarmStoredHash = "stored-hash"
-	// AlarmWithdrawalGone is a withdrawal Custody keeps neither the record nor a bucket root of.
+	// AlarmWithdrawalGone is an unclaimed withdrawal Custody keeps neither the record nor a bucket root of, when it is
+	// put aside to be verified against the fold root.
 	AlarmWithdrawalGone = "withdrawal-gone"
 
 	// delayThreshold is the net amount from which a single pause holds a withdrawal back (Token and the vault).
@@ -45,10 +47,15 @@ var falseClaimTo = common.Address{19: 0xfc}
 // errWait ends a step without an error: this id and the later ones wait.
 var errWait = errors.New("loops: wait")
 
-// WithdrawalStep signs the vault Claim of each of Custody's withdrawal records, by id (spec 7.4): only of a record
-// that is Token's own burn request and whose hash is that of the claim, once it is deep, and written to the store
-// first. A mismatch stops at its id; no id is skipped. During a pause by one relayer only withdrawals below
-// delayThreshold are signed; the others are left for after it.
+// WithdrawalStep signs the vault Claim of each of Custody's withdrawal records (spec 7.4): only of a record that is
+// Token's own burn request and whose hash is that of the claim, once it is deep, and written to the store first. One
+// the vault shows claimed at the finalized block is skipped. A mismatch stops at its id. During a pause by one relayer
+// only withdrawals below delayThreshold are signed; the others are left for after it.
+//
+// The cursor is the lowest id not done with. What Custody has compacted above it never holds back the records Custody
+// keeps in full: those are signed from the first kept id on, and the compacted ones after them. A compacted id is
+// verified against its bucket's root; once the bucket is folded, against the fold root, and until that can be done it
+// is kept in a bounded list, which is retried, and the cursor goes past it.
 //
 // The depth of a record counts from the head at which this relayer first saw it, kept in the store. That is not below
 // the block of the relay that made it, so nothing is signed earlier than allowed; unlike a search of Custody's
@@ -74,46 +81,100 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	// Everything is read and dated before anything is signed, so that records do not wait for depth one page after
-	// another. A record that cannot be read stops at its id: those before it are signed all the same.
-	var records []contracts.Withdrawal
-	var seqs []int64
-	var readErr error
 	start := e.Clock.Now()
 	over := func() bool { return e.Clock.Now().Sub(start) > stepBudget }
-	for id := cursor; id < next && id-cursor < withdrawScan && readErr == nil && !over(); {
-		page, err := e.withdrawals(ctx, id, over)
+	kept := cursor
+	page, err := e.Ten.Custody.WithdrawalsFrom(ctx, cursor, 1)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if len(page) > 0 && page[0].ID > cursor {
+		kept = page[0].ID
+	}
+	errs := []error{e.keptWithdrawals(ctx, kept, next, kept == cursor, over)}
+	if kept > cursor {
+		errs = append(errs, e.compactedWithdrawals(ctx, cursor, kept, over))
+	}
+	errs = append(errs, e.oldWithdrawals(ctx, over))
+	return errors.Join(errs...)
+}
+
+// keptWithdrawals signs the records Custody keeps, from id from on; advance moves the cursor along.
+func (e *Env) keptWithdrawals(ctx context.Context, from, next uint64, advance bool, over func() bool) error {
+	// Everything is read and dated before anything is signed, so that records do not wait for depth one page after
+	// another. A record that cannot be read stops at its id: those before it are signed all the same.
+	var items []item
+	var readErr error
+	for id := from; id < next && id-from < withdrawScan && readErr == nil && !over(); {
+		page, err := e.withdrawals(ctx, id)
 		if readErr = err; err != nil || len(page) == 0 {
 			break
 		}
-		dated, err := e.firstSeen(ctx, page)
-		if err != nil {
-			return err
+		for _, w := range page {
+			items = append(items, item{w.ID, &w})
 		}
-		records, seqs = append(records, page...), append(seqs, dated...)
 		id = page[len(page)-1].ID + 1
 	}
-	advancing := true
-	for i, w := range records {
-		// at least one is signed a step, however long the reading took
-		if i > 0 && over() {
-			break
+	if err := e.signWithdrawals(ctx, items, advance, over); err != nil {
+		return err
+	}
+	return ignoreWait(readErr)
+}
+
+// item is one id of a step's work: its verified record, or nil when nothing is to be signed for it now.
+type item struct {
+	id uint64
+	w  *contracts.Withdrawal
+}
+
+// signWithdrawals dates the records and signs them in id order; advance moves the cursor past the ids done with.
+func (e *Env) signWithdrawals(ctx context.Context, items []item, advance bool, over func() bool) error {
+	var records []contracts.Withdrawal
+	for _, it := range items {
+		if it.w != nil {
+			records = append(records, *it.w)
 		}
-		done, err := e.withdrawal(ctx, w, seqs[i])
-		if err != nil {
-			return ignoreWait(err)
+	}
+	seqs, err := e.firstSeen(ctx, records)
+	if err != nil {
+		return err
+	}
+	signed := 0
+	for _, it := range items {
+		done := true
+		if it.w != nil {
+			// at least one is signed a step, however long the reading took
+			if signed > 0 && over() {
+				break
+			}
+			if done, err = e.withdrawal(ctx, *it.w, seqs[signed]); err != nil {
+				return ignoreWait(err)
+			}
+			signed++
 		}
-		if advancing = advancing && done; advancing {
-			if err := e.Store.SetCursor(store.CurNextWithdrawalToSign, w.ID+1); err != nil {
+		if advance = advance && done; advance {
+			if err := e.Store.SetCursor(store.CurNextWithdrawalToSign, it.id+1); err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}
 			// it is not read again
-			if err := e.Store.DeleteReport(seenWithdrawal(w.ID)); err != nil {
+			if err := e.Store.DeleteReport(seenWithdrawal(it.id)); err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}
 		}
 	}
-	return ignoreWait(readErr)
+	return nil
+}
+
+// claimed reports that the vault shows id claimed at the finalized block: it stays so, and nothing is left to sign.
+func (e *Env) claimed(ctx context.Context, id uint64) (bool, error) {
+	if e.Vault == nil || e.Finalized == nil {
+		return false, nil
+	}
+	ok, err := e.Vault.Claimed(ctx, id, e.Finalized.Number.Uint64())
+	if err != nil {
+		return false, e.evmError(err)
+	}
+	return ok, nil
 }
 
 func ignoreWait(err error) error {
@@ -125,15 +186,25 @@ func ignoreWait(err error) error {
 
 func (e *Env) withheldAll() bool { return e.Faults.Arg(faults.Withhold) == "all" }
 
-// withdrawals is the records from id on, without a gap: Custody's kept ones, else, for those it compacted, ones
-// rebuilt from Token's requests and proven by Custody's bucket root.
-func (e *Env) withdrawals(ctx context.Context, id uint64, over func() bool) ([]contracts.Withdrawal, error) {
+// published reports that the claim of id is signed and served.
+func (e *Env) published(id uint64) (bool, error) {
+	_, ok, err := e.Store.SignedWithdrawal(id)
+	if err != nil || !ok {
+		return false, err
+	}
+	_, ok, err = e.Pub.GetClaim(id)
+	return ok, err
+}
+
+// withdrawals is a page of the records Custody keeps from id on, without a gap.
+func (e *Env) withdrawals(ctx context.Context, id uint64) ([]contracts.Withdrawal, error) {
 	page, err := e.Ten.Custody.WithdrawalsFrom(ctx, id, withdrawPage)
 	if err != nil {
 		return nil, fmt.Errorf("loops: %w", err)
 	}
+	// compacted while this step read them: the next step takes them up
 	if len(page) > 0 && page[0].ID > id {
-		return e.compacted(ctx, id, page[0].ID, over)
+		return nil, errWait
 	}
 	for i, w := range page {
 		if w.ID != id+uint64(i) {
@@ -143,47 +214,271 @@ func (e *Env) withdrawals(ctx context.Context, id uint64, over func() bool) ([]c
 	return page, nil
 }
 
-// compacted is the withdrawals from id to the end of its bucket, at most to kept (the first id Custody still keeps).
-func (e *Env) compacted(ctx context.Context, id, kept uint64, over func() bool) ([]contracts.Withdrawal, error) {
-	bucket := id / bucketSize
-	root, ok, err := e.Ten.Custody.WithdrawalRoot(ctx, bucket)
+// compactedWithdrawals signs the ids from cursor to kept (the first id Custody still keeps): each rebuilt from Token's
+// requests and proven by its bucket's root. Those of a folded bucket go to the list of old ones.
+func (e *Env) compactedWithdrawals(ctx context.Context, cursor, kept uint64, over func() bool) error {
+	list, err := e.oldList()
 	if err != nil {
-		return nil, fmt.Errorf("loops: %w", err)
+		return err
 	}
-	if !ok {
-		e.alarm(AlarmWithdrawalGone, "critical", true, "withdrawalId", id)
-		return nil, errWait
+	var items []item
+	var readErr error
+	listed := false
+	for id := cursor; id < kept && id-cursor < withdrawScan && (id == cursor || !over()); {
+		done, err := e.claimed(ctx, id)
+		if readErr = err; err != nil {
+			break
+		}
+		if done {
+			items = append(items, item{id: id})
+			id++
+			continue
+		}
+		bucket := id / bucketSize
+		root, ok, err := e.Ten.Custody.WithdrawalRoot(ctx, bucket)
+		if err != nil {
+			readErr = fmt.Errorf("loops: %w", err)
+			break
+		}
+		if !ok {
+			published, err := e.published(id)
+			if readErr = err; err != nil {
+				break
+			}
+			if !published && !slices.Contains(list, id) {
+				if len(list) >= maxOldWithdrawals {
+					// the cursor stays on it: nothing is dropped
+					e.alarm(AlarmWithdrawalGone, "critical", true, "withdrawalId", id, "error", "no room in the list")
+					break
+				}
+				e.alarm(AlarmWithdrawalGone, "critical", true, "withdrawalId", id)
+				list, listed = append(list, id), true
+			}
+			items = append(items, item{id: id})
+			id++
+			continue
+		}
+		records, err := e.bucketRecords(ctx, bucket, root, over)
+		if readErr = err; err != nil {
+			break
+		}
+		for end := min((bucket+1)*bucketSize, kept); id < end; id++ {
+			done, err := e.claimed(ctx, id)
+			if readErr = err; err != nil {
+				break
+			}
+			it := item{id: id}
+			if !done {
+				it.w = &records[id%bucketSize]
+			}
+			items = append(items, it)
+		}
+		if readErr != nil {
+			break
+		}
 	}
-	var out []contracts.Withdrawal
+	// the list before the cursor passes what is on it
+	if listed {
+		if err := e.saveOldList(list); err != nil {
+			return err
+		}
+	}
+	if err := e.signWithdrawals(ctx, items, true, over); err != nil {
+		return err
+	}
+	return ignoreWait(readErr)
+}
+
+// rebuildBucket is the withdrawals of a complete bucket as Token's requests give them, and their root.
+func (e *Env) rebuildBucket(ctx context.Context, bucket uint64,
+	over func() bool) ([]contracts.Withdrawal, [32]byte, error) {
+	out := make([]contracts.Withdrawal, bucketSize)
 	leaves := make([][32]byte, bucketSize)
 	for i := range leaves {
 		// the records replayed so far are archived, so the next cycle gets further
 		if over() {
-			return nil, errWait
+			return nil, [32]byte{}, errWait
 		}
 		n := bucket*bucketSize + uint64(i)
 		b, err := e.burnRequest(ctx, n)
 		if err != nil {
-			return nil, err
+			return nil, [32]byte{}, err
 		}
 		w := contracts.Withdrawal{ID: n, Kind: b.Kind, From: b.From, To: b.To, CreditsTo: b.CreditsTo,
 			Fallback: b.Fallback, Amount: b.Amount}
 		if w.Amount <= 0 {
 			e.alarm(AlarmBurnDiffers, "critical", true, "withdrawalId", n, "error", "no amount")
-			return nil, errWait
+			return nil, [32]byte{}, errWait
 		}
 		w.Hash = eip712.HashStruct(w.Claim())
-		leaves[i] = w.Hash
-		if n >= id && n < kept {
-			out = append(out, w)
-		}
+		out[i], leaves[i] = w, w.Hash
 	}
-	if merkle.Root(leaves) != root {
+	return out, merkle.Root(leaves), nil
+}
+
+// bucketRecords is rebuildBucket, proven by the bucket's root.
+func (e *Env) bucketRecords(ctx context.Context, bucket uint64, root [32]byte,
+	over func() bool) ([]contracts.Withdrawal, error) {
+	records, got, err := e.rebuildBucket(ctx, bucket, over)
+	if err != nil {
+		return nil, err
+	}
+	if got != root {
 		e.alarm(AlarmBurnDiffers, "critical", true, "bucket", bucket, "error",
 			"Token's requests do not give Custody's bucket root")
 		return nil, errWait
 	}
-	return out, nil
+	return records, nil
+}
+
+// The old withdrawals: unclaimed ids of folded buckets that are not verified or not signed yet.
+const (
+	oldWithdrawalsReport = "oldWithdrawals"
+	maxOldWithdrawals    = 256
+	// oldRetries bounds the ids of the list one step tries, in turn.
+	oldRetries = 16
+	// foldBuckets is the bucket roots of one of Custody's fold roots.
+	foldBuckets = 1024
+)
+
+func (e *Env) oldList() ([]uint64, error) {
+	raw, ok, err := e.Store.Report(oldWithdrawalsReport)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var list []uint64
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("loops: old withdrawals: %w", errors.Join(store.ErrCorrupt, err))
+	}
+	return list, nil
+}
+
+func (e *Env) saveOldList(list []uint64) error {
+	data, err := json.Marshal(list)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return e.Store.PutReport(oldWithdrawalsReport, data)
+}
+
+// oldWithdrawals tries some ids of the list: one claimed or signed leaves it, the others go to its end.
+func (e *Env) oldWithdrawals(ctx context.Context, over func() bool) error {
+	list, err := e.oldList()
+	if err != nil || len(list) == 0 {
+		return err
+	}
+	var errs []error
+	var again []uint64
+	buckets := map[uint64][]contracts.Withdrawal{}
+	n := 0
+	for ; n < min(oldRetries, len(list)) && (n == 0 || !over()); n++ {
+		id := list[n]
+		done, err := e.oldWithdrawal(ctx, id, buckets, over)
+		if err = ignoreWait(err); err != nil {
+			errs = append(errs, err)
+		}
+		if !done || err != nil {
+			again = append(again, id)
+		} else if err := e.Store.DeleteReport(seenWithdrawal(id)); err != nil {
+			errs = append(errs, fmt.Errorf("loops: %w", err))
+		}
+	}
+	if err := e.saveOldList(append(slices.Clone(list[n:]), again...)); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// oldWithdrawal signs id if the vault has not paid it and it can be verified against its fold's root; buckets are
+// those already verified in this step.
+func (e *Env) oldWithdrawal(ctx context.Context, id uint64, buckets map[uint64][]contracts.Withdrawal,
+	over func() bool) (done bool, err error) {
+	if done, err = e.claimed(ctx, id); done || err != nil {
+		return done, err
+	}
+	bucket := id / bucketSize
+	records, ok := buckets[bucket]
+	if !ok {
+		root, found, err := e.provenRoot(ctx, bucket, over)
+		if err != nil || !found {
+			return false, err
+		}
+		if records, err = e.bucketRecords(ctx, bucket, root, over); err != nil {
+			return false, err
+		}
+		buckets[bucket] = records
+	}
+	w := records[id%bucketSize]
+	seqs, err := e.firstSeen(ctx, []contracts.Withdrawal{w})
+	if err != nil {
+		return false, err
+	}
+	return e.withdrawal(ctx, w, seqs[0])
+}
+
+// provenRoot is a bucket's root: Custody's own, should the fold have been undone with its block, else the one under
+// the fold root; not found while that cannot be verified.
+func (e *Env) provenRoot(ctx context.Context, bucket uint64, over func() bool) ([32]byte, bool, error) {
+	root, ok, err := e.Ten.Custody.WithdrawalRoot(ctx, bucket)
+	if err != nil || ok {
+		return root, ok, err
+	}
+	size := uint64(foldBuckets)
+	if e.foldBuckets > 0 {
+		size = e.foldBuckets
+	}
+	roots, err := e.foldRoots(ctx, bucket/size, size, over)
+	if err != nil || roots == nil {
+		return root, false, err
+	}
+	return roots[bucket%size], true, nil
+}
+
+// foldRoots are the bucket roots of a fold, once all of them, rebuilt from Token's requests, give Custody's fold
+// root; nil until then. Those rebuilt are kept, so that each step goes on where the last one stopped.
+func (e *Env) foldRoots(ctx context.Context, fold, size uint64, over func() bool) ([][32]byte, error) {
+	want, ok, err := e.Ten.Custody.WithdrawalFoldRoot(ctx, fold)
+	if err != nil || !ok {
+		return nil, err
+	}
+	name := "custody-fold/" + strconv.FormatUint(fold, 10)
+	raw, ok, err := e.Store.Report(name)
+	if err != nil {
+		return nil, fmt.Errorf("loops: %w", err)
+	}
+	var roots [][32]byte
+	if ok {
+		if err := json.Unmarshal(raw, &roots); err != nil {
+			return nil, fmt.Errorf("loops: %s: %w", name, errors.Join(store.ErrCorrupt, err))
+		}
+	}
+	had := len(roots)
+	var stop error
+	for uint64(len(roots)) < size && stop == nil {
+		var root [32]byte
+		if _, root, stop = e.rebuildBucket(ctx, fold*size+uint64(len(roots)), over); stop == nil {
+			roots = append(roots, root)
+		}
+	}
+	complete := uint64(len(roots)) == size
+	if complete && merkle.Fold(roots) != want {
+		e.alarm(AlarmBurnDiffers, "critical", true, "fold", fold, "error",
+			"Token's requests do not give Custody's fold root")
+		return nil, e.Store.DeleteReport(name)
+	}
+	if len(roots) > had {
+		data, err := json.Marshal(roots)
+		if err != nil {
+			return nil, fmt.Errorf("loops: %w", err)
+		}
+		if err := e.Store.PutReport(name, data); err != nil {
+			return nil, fmt.Errorf("loops: %w", err)
+		}
+	}
+	if !complete {
+		return nil, stop
+	}
+	return roots, nil
 }
 
 // seen is when a record was first read: the node's head then, and the claim it was.
@@ -272,6 +567,11 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 			return published, err
 		}
 	}
+	if !ok {
+		if done, err := e.claimed(ctx, w.ID); done || err != nil {
+			return done, err
+		}
+	}
 	if e.View.TokenPause.Kind == tokenPauseSingle && (w.Kind != 0 || w.Amount >= delayThreshold) {
 		return false, nil
 	}
@@ -309,7 +609,9 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 			return false, fmt.Errorf("loops: withdrawal %d: %w", w.ID, err)
 		}
 	}
-	return true, e.publishClaim(claim, signed.Seq, signed.BlockHash, true)
+	// signed and not published is not done with
+	err = e.publishClaim(claim, signed.Seq, signed.BlockHash, true)
+	return err == nil, err
 }
 
 func (e *Env) claimDigest(c eip712.Claim) [32]byte {

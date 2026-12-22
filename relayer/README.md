@@ -308,7 +308,8 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   Every order is archived, and signed from the archive once Mint has evicted it (1,024 orders).
 - `ReportMintStep` sends `reportMintSigs` once, within 10 minutes of a mint of this relayer's data whose record
   lacks its signature (the record's mask spares it only while the signer set is that of the mint), and archives the
-  mint records.
+  mint records. A relayer that had not signed the mint makes that signature for the report alone, once the mint is
+  deep and matches its finalized deposit: it is no `Mint` certificate and is not published.
 - A minted deposit is compared with the finalized one, also by a relayer that never signed it, while the watchdog
   fails and while Token is paused. One of other data (critical alarm `mint-differs`) enters the list of open
   differing mints in the store (`Env.OpenMints`, read by the watchdog), and the cursors move on. Once that mint is 10
@@ -320,7 +321,7 @@ node's last block. Nothing is signed while the node is out of sync or saw an unc
   - An accepted report (`ok`, `mismatch`) only stops further ones under the same signer set. A conflict relay of
     unknown outcome (anyone can send one) is no end of a conflict: if Mint does not show that conflict, the report may
     go again, at the pace of the back-off. It is due again when
-    a conflict of another id ends (Mint opens one mismatch at a time), and, after the back-off, when the deep record
+    a conflict of another id ends (Mint opens one mismatch at a time; the confirmed end also resets the back-off, once), and, after the back-off, when the deep record
     lacks this member's bit (a replaced block). A mask bit alone proves nothing. Not a member: it waits. Refused or outcome unknown: again after 10 minutes, 1 hour, then daily. A new
     set: due at once.
   - Mint's history is scanned once to its start and then only what is new, at most 20 pages a cycle; until done, or
@@ -373,7 +374,9 @@ cursor where it is.
 `WithdrawalStep` signs the vault `Claim` of Custody's records by id and publishes `claims/<id>.json` with
 `withdrawals/<id>.json`. It signs only a record that equals Token's burn request (read from Token, else the final
 archived one) and whose hash is that of the claim, after writing it to the store. A mismatch stops at its id with a
-critical alarm (`burn-record-differs`, `stored-hash`, `cert-conflict`); no id is skipped. Nothing is signed while the
+critical alarm (`burn-record-differs`, `stored-hash`, `cert-conflict`). An id the vault shows claimed at the
+finalized block is skipped. The records Custody keeps in full are signed from its first kept id on, whatever holds
+the compacted ones below; the cursor stays on the lowest id not done with. Nothing is signed while the
 node is not in sync or saw an uncertain block lately, the watchdog fails, Token is in full pause or Mint in mismatch;
 during a single pause only kind 0 below 1,000 USDC, the rest after it.
 
@@ -381,7 +384,10 @@ during a single pause only kind 0 below 1,000 USDC, the rest after it.
   changed record or one dated before an uncertain block), not from a search of Custody's history: it is never earlier
   than the block of the creating relay, and it also holds for a relay made through another contract.
 - A record Custody has compacted (it keeps 256 to 511) is rebuilt from Token's requests, or the archive, and signed
-  only if the 256 claims of its bucket give Custody's bucket root. A bucket already folded is `withdrawal-gone`.
+  only if the 256 claims of its bucket give Custody's bucket root. An unclaimed id of a bucket already folded is put
+  in a list of at most 256 (critical alarm `withdrawal-gone`, once) and the cursor goes past it; with the list full
+  the cursor stays. Each step tries 16 of the list: one is signed when the bucket roots of its fold, rebuilt a few a
+  step from 262,144 requests, give Custody's fold root.
 - `MigrationClaimsStep` sends the signed kind 1 claims from `migrationTime()` (the finalized Polygon header's time),
   after a random 0 to 120 s, with `threshold()` signatures of current vault signers over exactly the claim this
   relayer signed; only the signatures of peers' files are used. The gas is not refunded: one attempt per claim, and
@@ -685,9 +691,20 @@ key (by block time, and by place within its block), its payments to Bonds do not
 settled counts. This is read from Bonds' transaction history. The pipeline relays it to the copies behind at a
 majority of their set; the signature is also kept for the vault. A failing watchdog or a pause does not stop it.
 
+A key that cannot be accounted for delays a set, it does not stop the sets: 6 h (`SetUnboundGrace`, not
+configurable) after Registry recorded it, on the contract clock, a set with fewer than T such members is signed with
+the critical alarm `set-grace-key`. The 6 h of a pair of node wallet and key count from the first of the unbroken row
+of recorded sets that hold it. A key that Bonds could not be read for is unaccounted but starts no grace; one whose part of
+Bonds' history is longer than a scan reads (10,000 pages, all answered) is unaccounted and the grace runs for it.
+The history is read over the steps: at most 20 pages and about 1 s of them per `SetsStep`, the keys by turns, those of
+the oldest unsigned sets first. A key still being read is unaccounted, starts no grace and raises nothing. After the
+first pass each step reads the newer rows before the key counts as bound. The scans are in memory: a restart begins
+them again.
+
 | Alarm | Meaning |
 |---|---|
-| `set-unbound-key` | a member's key is not bound in Bonds to it and no later signable set with a ready certificate ends it: that set is not signed (the log gives the reason) |
+| `set-unbound-key` | a member's key is not bound in Bonds to it and no later signable set with a ready certificate ends it, nor is its grace over, or T or more members are so (then critical): that set is not signed (the log gives the reason) |
+| `set-grace-key` | critical: a set with such a key was signed because its 6 h grace is over: get the member's key bound, or the member out |
 | `set-waived-key` | a set with such a key was signed, a later one with a ready certificate ending it: check that both reach the copies |
 | `set-lost` | Registry keeps only the hash of a needed set (older than the last 64), or nothing, and the own archive has no final record of it: this relayer does not sign it |
 | `set-differs` | the node gives members that are not those of the recorded set |

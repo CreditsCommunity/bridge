@@ -44,6 +44,9 @@ type OpenMint struct {
 	Attempts      int    `json:"attempts,omitempty"`
 	AttemptNonce  uint64 `json:"attemptNonce,omitempty"`
 	NextAttemptMs int64  `json:"nextAttemptMs,omitempty"`
+	// EndSeq is the newest confirmed end of another conflict the entry has taken into account: a newer one resets the
+	// back-off, once.
+	EndSeq int64 `json:"endSeq,omitempty"`
 	// EvictedMs is when the record was first seen evicted.
 	EvictedMs int64 `json:"evictedMs,omitempty"`
 }
@@ -216,11 +219,14 @@ func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64
 		return false, nil
 	}
 	nonce := e.View.Copies[cert.TargetMint].Nonce
+	// Mint opens one mismatch at a time and looks at this id again only at a new report. Its own field counts the ends:
+	// however far strangers' unknown relays have run the back-off up, a confirmed end resets it.
+	ended := newestEnd(history.Resolved, m.DepositID)
+	if ended > m.EndSeq && (!m.Accepted || ended >= m.AcceptedSeq) {
+		m.Accepted, m.Attempts, m.EndSeq = false, 0, ended
+	}
 	if m.Accepted && m.AcceptedNonce == nonce {
 		switch {
-		case otherEnded(history.Resolved, m.DepositID, m.AcceptedSeq, false, 0):
-			// Mint opens one mismatch at a time and looks at this id again only at a new report
-			m.Accepted, m.Attempts = false, 0
 		case otherEnded(history.Unsure, m.DepositID, m.AcceptedSeq, inConflict, conflictID):
 			// maybe an end: Mint does not show that conflict, so once more, at the pace of the back-off
 			m.Accepted = false
@@ -242,7 +248,7 @@ func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64
 	}
 	before := *m
 	m.Attempts, m.AttemptNonce = m.Attempts+1, nonce
-	m.NextAttemptMs = e.View.NowMs + reportBackOff(m.Attempts)
+	m.NextAttemptMs, m.EndSeq = e.View.NowMs+reportBackOff(m.Attempts), max(m.EndSeq, ended)
 	if err := e.saveMintList(list); err != nil {
 		return false, err
 	}
@@ -256,6 +262,16 @@ func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64
 	}
 	// a refusal or an unknown outcome: again after the back-off
 	return false, err
+}
+
+// newestEnd is the latest block at which a conflict of another id than id ended; 0 for none.
+func newestEnd(ends map[uint64]int64, id uint64) (newest int64) {
+	for other, at := range ends {
+		if other != id {
+			newest = max(newest, at)
+		}
+	}
+	return newest
 }
 
 // otherEnded reports an entry of ends, at or after block since, for another id than id and, while Mint is in a

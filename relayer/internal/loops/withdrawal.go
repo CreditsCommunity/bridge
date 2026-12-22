@@ -108,7 +108,7 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 				return fmt.Errorf("loops: %w", err)
 			}
 			// it is not read again
-			if err := e.Store.DeleteReport(seenReport(w.ID)); err != nil {
+			if err := e.Store.DeleteReport(seenWithdrawal(w.ID)); err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}
 		}
@@ -192,7 +192,7 @@ type seen struct {
 	Hash [32]byte `json:"hash"`
 }
 
-func seenReport(id uint64) string { return "custody-seen/" + strconv.FormatUint(id, 10) }
+func seenWithdrawal(id uint64) string { return "custody-seen/" + strconv.FormatUint(id, 10) }
 
 // firstSeen is, for each record, a block at which Custody already held it: the node's head at the first reading,
 // read after the record. A record that changed, or one dated at or before the last uncertain block, is dated again.
@@ -203,7 +203,7 @@ func (e *Env) firstSeen(ctx context.Context, records []contracts.Withdrawal) ([]
 	}
 	out := make([]int64, len(records))
 	for i, w := range records {
-		key := seenReport(w.ID)
+		key := seenWithdrawal(w.ID)
 		data, ok, err := e.Store.Report(key)
 		if err != nil {
 			return nil, fmt.Errorf("loops: %w", err)

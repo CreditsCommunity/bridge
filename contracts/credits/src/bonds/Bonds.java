@@ -57,7 +57,8 @@
      * - wallets: node32 ‖ statusSeq(8) ‖ nextNonce(8) ‖ lives(4) ‖ slashed(1), at most 2,048, kept after the bond
      *   record is compacted (N7): the last applied RelayerStatus seq, the lowest Bind or Leave nonce not yet
      *   seen (M5), the number of bond lives and whether Bonds ever slashed the wallet (M7). A record is freed with
-     *   the last key of its wallet when every life was inert and never listed and no status arrived (free).
+     *   the last key of its wallet when every life was inert and never listed and no status arrived (free). On a full
+     *   table a row with a statusSeq alone is evicted, its seq kept in statusFloor (evictable, I-1 of the I-4 review).
      */
     static final class Bonds implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
@@ -74,6 +75,17 @@
         byte[] deps = Recs.EMPTY;
         byte[] keys = Recs.EMPTY;
         byte[] wallets = Recs.EMPTY;
+        /**
+         * The highest statusSeq ever evicted from wallets: what a wallet with no row answers and a new row starts at, so
+         * no old status of an evicted wallet applies again, on a new bond either (N7). Two facts bound what that costs.
+         * Only status-only rows are evicted, lowest statusSeq first, so the floor stays about as many statuses behind
+         * the newest one as there are status-only rows (nearly the whole table, unless locked rows fill it: the distance
+         * shrinks as they do). A status at or below the floor of a wallet with no row is counted and not applied, also
+         * once that wallet has bound (its row starts at the floor). So a bonded wallet misses a status only if it is that
+         * late. The bond is not lost then: leaveBond (the Polygon wallet's Leave signature) starts the exit, a newer
+         * status from Registry (a new application, a csReturn change) applies, or the 180-day valve releases it.
+         */
+        long statusFloor;
         /** Node wallet (0x + 64 hex) -> its bond. */
         final java.util.TreeMap<String, Bond> bonds = new java.util.TreeMap<>();
         long bondAmount = BOND_INITIAL * UNIT;
@@ -158,28 +170,57 @@
 
         // ---- wallets ----
 
-        /** The wallet record of node; created (`limit` on a full table) when create is set; -1 otherwise. */
+        /**
+         * The row a full table gives up (I-1): the lowest statusSeq among the rows that hold nothing else (nonce floor,
+         * lives and slashed mark all 0, so the wallet never bound); -1 when every row holds more.
+         */
+        private int evictable() {
+            int pick = -1;
+            long low = Long.MAX_VALUE;
+            for (int o = 0; o < wallets.length; o += WAL) {
+                long seq = Recs.getLong(wallets, o + 32);
+                if (seq < low && Recs.getLong(wallets, o + 40) == 0 && Recs.getInt(wallets, o + 48) == 0
+                        && wallets[o + 52] == 0) {
+                    pick = o / WAL;
+                    low = seq;
+                }
+            }
+            return pick;
+        }
+
+        /**
+         * The wallet record of node; -1 when there is none and create is not set. A new one starts at statusFloor; on a
+         * full table it takes the place of evictable(), else `limit`.
+         */
         int wallet(byte[] node, boolean create) {
             int i = Recs.find(wallets, WAL, node, 32);
             if (i >= 0 || !create) {
                 return i < 0 ? -1 : i;
             }
             walletRoom(node);
-            wallets = Recs.insert(wallets, WAL, -i - 1, Recs.rec(WAL, node));
+            if (wallets.length / WAL >= MAX_WALLETS) {
+                int old = evictable();
+                statusFloor = Math.max(statusFloor, Recs.getLong(wallets, old * WAL + 32));
+                wallets = Recs.remove(wallets, WAL, old);
+                i = Recs.find(wallets, WAL, node, 32);
+            }
+            byte[] r = Recs.rec(WAL, node);
+            Recs.putLong(r, 32, statusFloor);
+            wallets = Recs.insert(wallets, WAL, -i - 1, r);
             return -i - 1;
         }
 
-        /** `limit` when node has no wallet record and the table is full: checked before any change. */
+        /** `limit` when node has no wallet record and the full table has no row to give up: checked before any change. */
         void walletRoom(byte[] node) {
-            if (wallets.length / WAL >= MAX_WALLETS && Recs.find(wallets, WAL, node, 32) < 0) {
+            if (wallets.length / WAL >= MAX_WALLETS && Recs.find(wallets, WAL, node, 32) < 0 && evictable() < 0) {
                 throw Err.err("limit", "wallets");
             }
         }
 
-        /** The last applied RelayerStatus seq of node (0: none). */
+        /** The last applied RelayerStatus seq of node; statusFloor with no record. */
         long statusSeq(byte[] node) {
             int i = wallet(node, false);
-            return i < 0 ? 0 : Recs.getLong(wallets, i * WAL + 32);
+            return i < 0 ? statusFloor : Recs.getLong(wallets, i * WAL + 32);
         }
 
         void setStatusSeq(byte[] node, long seq) {
@@ -360,13 +401,15 @@
          * signature and by the node wallet's own call. Without this a depositor could fill the 2,048 keys for good by
          * binding and withdrawing inert bonds. Keys of a bond that was ever locked stay forever (M1).
          *
-         * The wallet record goes too when no key of that wallet is left and the life was never locked (a locked life
-         * keeps its record: its nonce floor, M5, guards the wallet against a replayed Leave; its keys are freed since
-         * the final review, I-1), no RelayerStatus arrived (statusSeq 0, N7) and it was never
-         * slashed (Task 14, table stuffing 1a). Its nonce floor (M5) is safe to lose: a later life starts only by
-         * the node wallet's own bindBond, which sets the floor above its first nonce, and bindUpdate and leaveBond
-         * refuse nonces below it; an old Bind or Leave reaches a later life only if the node wallet itself binds again
-         * with a nonce not above it, and then touches only that wallet's own bond.
+         * When no key of that wallet is left, the life was never locked (a locked life keeps its record: its nonce floor,
+         * M5, guards the wallet against a replayed Leave; its keys are freed since the final review, I-1) and the wallet
+         * was never slashed, the record keeps nothing but a status (Task 14, table stuffing 1a; revision 9.11): it goes
+         * when its statusSeq says no more than statusFloor, else its nonce floor and lives are cleared so that evictable()
+         * may take it (one refundable bond recycled through 2,048 wallets must not fill the table). The nonce floor
+         * (M5) is safe to lose: a later life starts only by the node wallet's own bindBond, which sets the floor above
+         * its first nonce, and bindUpdate and leaveBond refuse nonces below it; an old Bind or Leave reaches a later
+         * life only if the node wallet itself binds again with a nonce not above it, and then touches only that wallet's
+         * own bond. lives may restart at 0: no key record of the wallet is left to share a life number.
          */
         void free(Bond b) {
             boolean kept = false;
@@ -380,8 +423,12 @@
                 }
             }
             int w = wallet(b.node, false);
-            if (!kept && !b.locked && w >= 0 && Recs.getLong(wallets, w * WAL + 32) == 0 && wallets[w * WAL + 52] == 0) {
-                wallets = Recs.remove(wallets, WAL, w);
+            if (!kept && !b.locked && w >= 0 && wallets[w * WAL + 52] == 0) {
+                if (Recs.getLong(wallets, w * WAL + 32) <= statusFloor) {
+                    wallets = Recs.remove(wallets, WAL, w);
+                } else {
+                    java.util.Arrays.fill(wallets, w * WAL + 40, w * WAL + 52, (byte) 0);     // nonce floor and lives
+                }
             }
         }
 

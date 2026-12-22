@@ -56,6 +56,7 @@ final class StateBudgetTest {
         byte[] w = new byte[CsUsdcBonds.Bonds.MAX_WALLETS * CsUsdcBonds.Bonds.WAL];
         java.util.Arrays.fill(w, (byte) 0x7f);
         s.wallets = w;
+        s.statusFloor = Long.MAX_VALUE;
         for (int i = 0; i < CsUsdcBonds.Bonds.MAX_DEPOSITS; i++) {
             s.pay(Keys.key(5, i), BondsTest.AMOUNT, T0);
         }

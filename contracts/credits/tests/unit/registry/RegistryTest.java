@@ -30,7 +30,7 @@ final class RegistryTest {
     /** A record i with wallet 100+i and key 1000+i, applied and published. */
     static CsUsdcRegistry.Relayer apply(CsUsdcRegistry.Registry g, int i, long now) {
         byte[] n = node(i);
-        g.checkNew(n, evm(100 + i), evm(1000 + i));
+        g.checkNew(n, evm(100 + i), evm(1000 + i), T0);
         return g.add(n, evm(100 + i), evm(1000 + i), cs(i), "https://r" + i, "api", "1.0", sig(1), sig(2), now);
     }
 
@@ -97,18 +97,18 @@ final class RegistryTest {
     static void testApplyRules() {
         CsUsdcRegistry.Registry g = new CsUsdcRegistry.Registry();
         apply(g, 0, T0);
-        Check.throwsPrefix("state", () -> g.checkNew(node(0), evm(150), evm(1500)));           // already a relayer
-        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(100), evm(1500)));         // evmWallet of another
-        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(1000), evm(1500)));        // a registered key as wallet
-        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(150), evm(150)));          // signer = wallet
-        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(150), evm(1000)));         // key registered before (M1)
-        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(150), evm(100)));          // key = a relayer's wallet
-        g.checkNew(node(5), evm(150), evm(1500));
+        Check.throwsPrefix("state", () -> g.checkNew(node(0), evm(150), evm(1500), T0));           // already a relayer
+        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(100), evm(1500), T0));         // evmWallet of another
+        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(1000), evm(1500), T0));        // a registered key as wallet
+        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(150), evm(150), T0));          // signer = wallet
+        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(150), evm(1000), T0));         // key registered before (M1)
+        Check.throwsPrefix("address", () -> g.checkNew(node(5), evm(150), evm(100), T0));          // key = a relayer's wallet
+        g.checkNew(node(5), evm(150), evm(1500), T0);
         for (int i = 1; i < 8; i++) {
             apply(g, i, T0);
         }
         Check.eq(8, g.count(CsUsdcRegistry.Registry.APPLIED));
-        Check.throwsPrefix("limit", () -> g.checkNew(node(9), evm(190), evm(1900)));           // 8 applications at a time
+        Check.throwsPrefix("limit", () -> g.checkNew(node(9), evm(190), evm(1900), T0));           // 8 applications at a time
     }
 
     /** test_status_counter_global_on_every_change: one value per published record, in id order, across calls. */
@@ -207,7 +207,7 @@ final class RegistryTest {
             g.setStatus(r, CsUsdcRegistry.Registry.ACTIVE, T0);
         }
         Check.eq(64, g.relayers.size());
-        Check.throwsPrefix("limit", () -> g.checkNew(node(99), evm(999), evm(9999)));
+        Check.throwsPrefix("limit", () -> g.checkNew(node(99), evm(999), evm(9999), T0));
         Check.eq(null, g.victim(T0 + 365 * DAY));                                  // nothing Rejected
         g.setStatus(g.byId(5), CsUsdcRegistry.Registry.REJECTED, T0);
         g.byId(5).rejectedAt = T0 + 2 * DAY;
@@ -223,7 +223,7 @@ final class RegistryTest {
         CsUsdcRegistry.Relayer v = g.victim(T0 + 8 * DAY);
         g.compact(v);
         Check.eq(63, g.relayers.size());
-        g.checkNew(node(99), evm(999), evm(9999));                                 // room again
+        g.checkNew(node(99), evm(999), evm(9999), T0);                                 // room again
         Check.isTrue(!g.hasSigner(evm(1009)), "a rejected application consumed no cap");
     }
 
@@ -295,7 +295,7 @@ final class RegistryTest {
         Check.isTrue(!g.hasSigner(evm(1000)));
         Check.eq("", g.statusJson(node(7)));
         // reapplying: the floor is the first nonce, the row goes, the next status takes a higher seq
-        g.checkNew(node(0), evm(100), evm(3000));
+        g.checkNew(node(0), evm(100), evm(3000), T0);
         CsUsdcRegistry.Relayer b = g.add(node(0), evm(100), evm(3000), cs(0), "https://x", "api", "1.0", sig(1), sig(2), T0);
         Check.eq(2L, b.nonce);
         Check.isTrue(g.bindJson(b, 0).contains("\"nonce\":1,"), g.bindJson(b, 0));
@@ -343,10 +343,10 @@ final class RegistryTest {
         Check.throwsPrefix("limit", () -> g.checkRotate(a, evm(50_001), T0));
         Check.throwsPrefix("limit", () -> g.enter(evm(50_001)));
         // an application is never refused for the cap
-        g.checkNew(node(1), evm(101), evm(50_001));
+        g.checkNew(node(1), evm(101), evm(50_001), T0);
         // a key already held is `address`, checked first, never counted twice
         Check.throwsPrefix("address", () -> g.checkRotate(a, evm(50_000), T0));
-        Check.throwsPrefix("address", () -> g.checkNew(node(1), evm(101), evm(10_000)));
+        Check.throwsPrefix("address", () -> g.checkNew(node(1), evm(101), evm(10_000), T0));
         g.enter(evm(50_000));
         Check.eq(2048, g.signerCount());
         Check.eq(2, a.keys());
@@ -396,7 +396,7 @@ final class RegistryTest {
         int max = CsUsdcRegistry.Registry.MAX_FLOORS;
         for (int i = 0; i < max + 40; i++) {
             byte[] n = node(i);
-            g.checkNew(n, evm(100_000 + i), evm(200_000 + i));
+            g.checkNew(n, evm(100_000 + i), evm(200_000 + i), T0);
             CsUsdcRegistry.Relayer r = g.add(n, evm(100_000 + i), evm(200_000 + i), cs(i), "https://x", "api", "1.0",
                     sig(1), sig(2), T0 + i);
             if (i % 2 == 0 && i < max) {
@@ -497,8 +497,8 @@ final class RegistryTest {
                 Check.isTrue(g.rowSlash(node(i)), "row");
             }
         }
-        Check.throwsPrefix("state", () -> g.checkNew(node(5), evm(100_005), evm(900_005)));
-        Check.throwsPrefix("state", () -> g.checkNew(node(6), evm(100_006), evm(900_006)));
+        Check.throwsPrefix("state", () -> g.checkNew(node(5), evm(100_005), evm(900_005), T0));
+        Check.throwsPrefix("state", () -> g.checkNew(node(6), evm(100_006), evm(900_006), T0));
         Check.isTrue(!g.rowSlash(node(0)), "an old row was dropped, the Slashed ones stay");
     }
 
@@ -508,7 +508,7 @@ final class RegistryTest {
         CsUsdcRegistry.Chan end = statuses();
         for (int i = 0; i < 3000; i++) {
             byte[] n = node(i);
-            g.checkNew(n, evm(100_000 + i), evm(200_000 + i));
+            g.checkNew(n, evm(100_000 + i), evm(200_000 + i), T0);
             CsUsdcRegistry.Relayer r = g.add(n, evm(100_000 + i), evm(200_000 + i), cs(i), "https://x", "api", "1.0",
                     sig(1), sig(2), T0 + i);
             g.setStatus(r, CsUsdcRegistry.Registry.CANCELLED, T0 + i);
@@ -521,7 +521,7 @@ final class RegistryTest {
         // the oldest rows were dropped, the newest kept
         Check.isTrue(!g.statusJson(node(0)).startsWith("{"));
         Check.isTrue(g.statusJson(node(2999)).startsWith("{"));
-        g.checkNew(node(5000), evm(900_000), evm(900_001));                        // the cap is untouched
+        g.checkNew(node(5000), evm(900_000), evm(900_001), T0);                        // the cap is untouched
     }
 
     /** Applied records lapse (vote window in Normal, 30 days in Bootstrap) and then free their slot; one open application per node wallet. */
@@ -530,8 +530,8 @@ final class RegistryTest {
         for (int i = 0; i < 8; i++) {
             apply(g, i, T0);
         }
-        Check.throwsPrefix("limit", () -> g.checkNew(node(9), evm(190), evm(1900)));
-        Check.throwsPrefix("state", () -> g.checkNew(node(3), evm(190), evm(1900)));   // a second open application
+        Check.throwsPrefix("limit", () -> g.checkNew(node(9), evm(190), evm(1900), T0));
+        Check.throwsPrefix("state", () -> g.checkNew(node(3), evm(190), evm(1900), T0));   // a second open application
         Check.eq(null, g.dueLapse(T0 + 30 * DAY - 1));
         Check.eq(0L, g.dueLapse(T0 + 30 * DAY).id);
         for (CsUsdcRegistry.Relayer r = g.dueLapse(T0 + 30 * DAY); r != null; r = g.dueLapse(T0 + 30 * DAY)) {
@@ -542,7 +542,7 @@ final class RegistryTest {
         Check.eq(8, g.relayers.size());                                            // Rejected records stay until evicted
         Check.eq(0, g.count(CsUsdcRegistry.Registry.APPLIED));
         Check.eq(T0 + 30 * DAY, g.byId(3).rejectedAt);
-        g.checkNew(node(9), evm(190), evm(1900));
+        g.checkNew(node(9), evm(190), evm(1900), T0);
         // in Normal: voteEnd + 90 days with no outcome; a recorded outcome (passed after voteEnd) never lapses
         CsUsdcRegistry.Relayer v = apply(g, 20, T0);
         v.voteEnd = T0 + 14 * DAY;

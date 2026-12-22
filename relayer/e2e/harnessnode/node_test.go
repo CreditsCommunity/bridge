@@ -41,6 +41,9 @@ func (s signer) Sign(m []byte) []byte { return ed25519.Sign(s.key, m) }
 
 const cs = units.CS(1_000_000)
 
+// USDC of the test variant: any address
+const usdc = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+
 // startNode runs server.py with wallet funded and returns its address.
 func startNode(t *testing.T, wallet [32]byte) string {
 	t.Helper()
@@ -101,7 +104,7 @@ func deployWave1(t *testing.T, addr string, key signer) (registry, bonds [32]byt
 	}
 	var stdout bytes.Buffer
 	cmd := exec.Command("python3", "../deploy10.py", "wave1", "--api", addr, "--deployer-key", file,
-		"--consts", "USDC_TOKEN=0x5fbdb2315678afecb367f032d93f642f64180aa3")
+		"--consts", "USDC_TOKEN="+usdc)
 	cmd.Stdout, cmd.Stderr = &stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("deploy10.py: %v", err)
@@ -263,6 +266,65 @@ func TestRelayerClientAgainstHarnessNode(t *testing.T) {
 	if i := slices.IndexFunc(txs, func(t credits.ContractTx) bool { return t.Method == "relay" }); i < 0 ||
 		len(txs[i].Params) != 4 || txs[i].Params[0].GetVString() != "NoSuchType" {
 		t.Errorf("parameters of relay: %+v", txs)
+	}
+
+	// what the relayer dates records from: each row's kind, outcome and the block of its new state (Decision 8)
+	states := map[credits.TxID]credits.ContractTx{}
+	row := func(what string, match func(credits.ContractTx) bool) credits.ContractTx {
+		t.Helper()
+		i := slices.IndexFunc(txs, match)
+		if i < 0 {
+			t.Fatalf("no row: %s in %+v", what, txs)
+		}
+		return txs[i]
+	}
+	for _, tx := range txs {
+		if tx.Kind == credits.KindState {
+			states[tx.StartTx] = tx
+		}
+		if tx.Malformed {
+			t.Errorf("malformed row %+v", tx)
+		}
+	}
+	outcome := func(tx credits.ContractTx, want credits.TxState) {
+		t.Helper()
+		st, ok := states[tx.ID]
+		if !ok || tx.State != want || tx.StateTx != st.ID || st.Success != (want == credits.StateSuccess) ||
+			tx.StateTx.Seq <= tx.ID.Seq {
+			t.Errorf("row %+v: state row %v %+v", tx, ok, st)
+		}
+	}
+	call := func(method string) credits.ContractTx {
+		return row(method, func(t credits.ContractTx) bool { return t.Kind == credits.KindCall && t.Method == method })
+	}
+	deployed := row("deploy", func(t credits.ContractTx) bool { return t.Kind == credits.KindDeploy })
+	outcome(deployed, credits.StateSuccess)
+	withdraw := call("withdrawBondDeposit")
+	outcome(withdraw, credits.StateSuccess)
+	if !withdraw.Succeeded() || withdraw.StateTx != back.StateID || back.StateID == (credits.TxID{}) {
+		t.Errorf("withdrawBondDeposit: row %+v, sent %+v", withdraw, back)
+	}
+	relay := call("relay")
+	outcome(relay, credits.StateFailed)
+	if relay.Succeeded() || failed.StateID != (credits.TxID{}) {
+		t.Errorf("relay: row %+v, sent %+v", relay, failed)
+	}
+	payment := row("payment", func(t credits.ContractTx) bool { return t.Kind == credits.KindTransfer && t.Target == bonds })
+	outcome(payment, credits.StateSuccess)
+	if payment.Source != wallet || payment.Amount.Integral != 1000 || payment.Amount.Fraction != 0 ||
+		string(payment.UserFields) != "bond" || payment.StateTx != paid.StateID {
+		t.Errorf("payment: %+v, sent %+v", payment, paid)
+	}
+	returned := row("returned deposit", func(t credits.ContractTx) bool {
+		return t.Kind == credits.KindTransfer && t.Source == bonds
+	})
+	if returned.Target != wallet || returned.Amount.Integral != 1000 || returned.ID.Seq != withdraw.StateTx.Seq {
+		t.Errorf("returned deposit: %+v", returned)
+	}
+	// pages as the node's: newest first from the offset
+	page, err := node.ContractTxs(ctx, bonds, 2, 3)
+	if err != nil || len(page) != 3 || page[0].ID != txs[2].ID || page[2].ID != txs[4].ID {
+		t.Errorf("page: %+v, %v", page, err)
 	}
 
 	// a one-year delegation, read back with its coefficient

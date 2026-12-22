@@ -418,7 +418,8 @@ For tests only; none of them is part of a relayer build.
         --fund WALLET_B58=1000000 [--block-ms 1260] [--history 200] [--host 127.0.0.1]
 
 It needs a CreditsCommunity/node checkout (`$CREDITS_NODE`, or `node/` at the repository root), `thriftpy2`, `pynacl`
-and `base58`. It checks signatures and inner ids, charges fees, keeps hash-chained blocks and answers as the node does.
+and `base58`. A contract's `TransactionsGet` rows are the node's: deploys, calls and payments with their state
+(pending until the next block) and state transaction, the state transactions and emitted transfers. It checks signatures and inner ids, charges fees, keeps hash-chained blocks and answers as the node does.
 Two answers to remember: a signed call that throws is status 1 `call to contract failed`, without the exception text;
 a getter (`forgetNewState`) that throws is status 0 with the exception's message as its value, and reading the block
 time throws in a getter (`Credits Node error: Failure: `). Why a call failed is in the node's log. Every wallet with at least 500,000 CS of incoming
@@ -442,6 +443,7 @@ Tests (CI job `harness-node`; the executor ones are not run on a shared machine)
     python3 -m pytest e2e/harnessnode                                   # HARNESS_JAR, HARNESS_JDK for the contracts
     go test ./e2e/rpcproxy                                              # anvil on PATH for TestProxyOnAnvil
     HARNESS_JAR=... HARNESS_JDK=... go test -tags e2enode ./e2e/harnessnode
+    HARNESS_JAR=... HARNESS_JDK=... go test -tags 'e2enode replay' -run TestReplay ./e2e/harnessnode
 ## Publishing and peers
 
 `internal/publish` writes the relayer's public files, serves them, and reads those of its peers. This is the

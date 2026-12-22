@@ -202,6 +202,14 @@ jobs:
           HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
             go test -tags e2enode -v -count=1 -timeout 10m ./e2e/harnessnode
 
+      # one history of the harness node through internal/archive, on its confined executor (short: the histories of the
+      # whole scenario are the `replay` job's, on a dispatch)
+      - name: Replay of a contract history of the harness node
+        run: |
+          cd relayer
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK="$PROBE_JDK" \
+            go test -tags 'e2enode replay' -v -count=1 -timeout 10m -run TestReplayHarnessNodeHistory ./e2e/harnessnode
+
   fixtures:
     name: Contract fixtures (real answers of the ten contracts, generated twice)
     if: github.event_name == 'workflow_dispatch' && inputs.fixtures

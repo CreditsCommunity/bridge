@@ -111,10 +111,10 @@ def getter(wallet, contract, method, params=()):
     return transaction(wallet.pk, contract, 0, sci=invocation(method, params, forget=True), kind=2)
 
 
-def deploy(wallet, inner, classes, source="// source"):
+def deploy(wallet, inner, classes, source="// source", token_standard=0):
     api, general = deploy_tx.thrift()
     objs = [general.ByteCodeObject(name=n, byteCode=b) for n, b in classes]
-    d = api.SmartContractDeploy(sourceCode=source, byteCodeObjects=objs, hashState="", tokenStandard=0, lang=0)
+    d = api.SmartContractDeploy(sourceCode=source, byteCodeObjects=objs, hashState="", tokenStandard=token_standard, lang=0)
     address = deploy_tx.contract_address(wallet.pk, inner, classes)
     sci = invocation("", deploy=d)
     t = transaction(wallet.pk, address, inner, sci=sci, kind=1, fee=deploy_tx.encode_max_fee(9000))
@@ -130,7 +130,7 @@ class FakeEngine:
         self.balances, self.seen = {}, []
 
     def methods(self, bco):
-        return {"inc": [0], "fail": [0], "give": [1], "send": [2], "payable": [2], "get": [0], "getTime": [0]}
+        return {"inc": [0], "fail": [0], "transfer": [2], "give": [1], "send": [2], "payable": [2], "get": [0], "getTime": [0]}
 
     def set_balance(self, address, units):
         self.balances[address] = units
@@ -307,7 +307,8 @@ def test_payable_and_emitted_transfers(chain):
     p = run(chain, text_transfer(ALICE, contract, 1, 10 * CS, b"bond"))
     assert p.code == 0 and chain.balance(contract) == 10 * CS
     method, params, _ = chain.engine.seen[-1]
-    assert method == "payable" and params[0].v_big_decimal == "10" and params[1].v_byte_array == b"bond"
+    # the node's amount.to_string(): at least two decimals
+    assert method == "payable" and params[0].v_big_decimal == "10.00" and params[1].v_byte_array == b"bond"
     before = chain.balance(ALICE.pk)
     p = run(chain, text_transfer(ALICE, contract, 2, 10 * CS, b"bad"))
     assert (p.code, p.message) == (1, "call to contract failed") and chain.balance(contract) == 10 * CS
@@ -351,6 +352,82 @@ def test_contract_history_newest_first(chain):
     g = h.SmartContractGet(contract)
     assert g.status.code == 0 and g.smartContract.smartContractDeploy.sourceCode == "// source"
     assert h.SmartContractGet(BOB.pk).status.code == 1
+
+
+# ---- what the node says of a contract's transactions (apihandler.cpp convertTransaction) ------------------------
+TT = blocks
+PENDING, SUCCESS, FAILED = 0, 1, 2
+
+
+def rows(chain, address, offset=0, limit=100):
+    return server.Handler(chain).TransactionsGet(address, offset, limit).transactions
+
+
+def where(tx_id):
+    return tx_id.poolSeq, tx_id.index
+
+
+def test_call_row_is_pending_until_its_state_is_in_a_later_block(chain):
+    contract = make_contract(chain)
+    fund(chain, ALICE)
+    p = chain.submit(call(ALICE, contract, 1, "inc"))
+    chain.produce()
+    info = rows(chain, contract)[0].trxn.smartInfo.v_smartExecution
+    assert (info.method, info.params, info.state, info.stateTransaction) == ("inc", [], PENDING, None)
+    chain.produce()
+    state, execute = rows(chain, contract)[:2]
+    info = execute.trxn.smartInfo.v_smartExecution
+    assert execute.trxn.type == 2 and info.state == SUCCESS and where(info.stateTransaction) == where(state.id)
+    assert state.id.poolSeq > execute.id.poolSeq and where(state.id) == p.state_id
+    st = state.trxn.smartInfo.v_smartState
+    assert state.trxn.type == 3 and state.trxn.source == state.trxn.target == contract
+    assert st.success and where(st.startTransaction) == where(execute.id) and st.returnValue.v_string == "ok"
+    assert st.executionFee.fraction == blocks.EXECUTION_FEE
+    assert [e.comment for e in execute.trxn.extraFee] == ["contract state fee", "contract execution fee"]
+
+
+def test_failed_call_payable_deploy_and_emitted_rows(chain):
+    contract = make_contract(chain)
+    fund(chain, ALICE, amount=100)
+    deployed = rows(chain, contract)[-1]
+    info = deployed.trxn.smartInfo.v_smartDeploy
+    assert deployed.trxn.type == 1 and info.state == SUCCESS and info.stateTransaction.poolSeq > deployed.id.poolSeq
+
+    run(chain, call(ALICE, contract, 1, "fail"))
+    state, failed = rows(chain, contract)[:2]
+    assert failed.trxn.smartInfo.v_smartExecution.state == FAILED
+    assert where(failed.trxn.smartInfo.v_smartExecution.stateTransaction) == where(state.id)
+    assert not state.trxn.smartInfo.v_smartState.success and state.trxn.smartInfo.v_smartState.returnValue is None
+
+    run(chain, text_transfer(ALICE, contract, 2, 10 * CS, b"bond"))
+    state, paid = rows(chain, contract)[:2]
+    info = paid.trxn.smartInfo.v_smartExecution
+    assert paid.trxn.type == 4 and paid.trxn.smartContract is None and paid.trxn.userFields == b"bond"
+    assert (info.method, info.params[0].v_amount.integral, info.state) == ("payable", 10, SUCCESS)
+    assert paid.trxn.amount.integral == 10 and where(info.stateTransaction) == where(state.id)
+
+    run(chain, call(ALICE, contract, 3, "give", [variant(v_long=4)]))
+    emitted, state, execute = rows(chain, contract)[:3]
+    assert emitted.trxn.type == 16 and (emitted.trxn.source, emitted.trxn.target) == (contract, ALICE.pk)
+    assert emitted.trxn.amount.integral == 4 and state.id.poolSeq == emitted.id.poolSeq
+    assert where(emitted.trxn.smartInfo.v_smartState.startTransaction) == where(execute.id)
+    # pages: newest first, the node's limit of 100, a negative offset is 0
+    assert [t.id for t in rows(chain, contract, -5, 2)] == [emitted.id, state.id]
+    assert [t.id for t in rows(chain, contract, 2, 1)] == [execute.id]
+    assert rows(chain, contract, 0, 0) == []
+
+
+def test_token_rows(chain):
+    tx, token = deploy(MASTER, 1, [("T", b"code")], token_standard=3)
+    assert run(chain, tx).code == 0
+    fund(chain, ALICE)
+    assert rows(chain, token)[-1].trxn.type == 5                    # TT_TokenDeploy
+    assert rows(chain, token)[-1].trxn.smartInfo.v_tokenDeploy.state == SUCCESS
+    run(chain, call(ALICE, token, 1, "transfer", [vs(deploy_tx_b58(BOB.pk)), vs("5")]))
+    execute = rows(chain, token)[1]
+    info = execute.trxn.smartInfo.v_tokenTransfer
+    assert execute.trxn.type == 6 and execute.trxn.smartContract.method == "transfer"
+    assert (info.sender, info.receiver, info.amount, info.state) == (ALICE.pk, BOB.pk, "5", SUCCESS)
 
 
 def test_bad_deploy_address(chain):

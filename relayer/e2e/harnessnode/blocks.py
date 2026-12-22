@@ -36,7 +36,9 @@ FEE_LEVELS = ((5 * 1024, 0.087402, 0.008740), (20 * 1024, 0.174805, 0.034961), (
 UF_TEXT, UF_DELEGATED = 1, 5
 UF_INTEGER, UF_STRING, UF_AMOUNT = 1, 2, 3
 DELEGATE, WITHDRAW, DELEGATE_MIN_UTC = 1, 2, 4
-TT_TRANSFER, TT_DEPLOY, TT_CALL, TT_STATE, TT_REPLENISH, TT_EMITTED = 0, 1, 2, 3, 4, 16
+TT_TRANSFER, TT_DEPLOY, TT_CALL, TT_STATE, TT_REPLENISH, TT_TOKEN_DEPLOY, TT_TOKEN_TRANSFER = 0, 1, 2, 3, 4, 5, 6
+TT_DELEGATION, TT_REVOKE_DELEGATION, TT_EMITTED = 7, 8, 16
+SOS_PENDING, SOS_SUCCESS, SOS_FAILED = 0, 1, 2  # api.SmartOperationState
 
 REJECTED = "Failure: transaction is rejected by consensus"
 
@@ -89,7 +91,14 @@ class Sealed:
     time_ms: int
     type: int
     sci: object = None
-    user_fields: bytes = None
+    user_fields: bytes = None                    # as the node gives them: the Text field, or the delegation re-encoded
+    state: int = SOS_PENDING                     # of a deploy, call or payment to a contract
+    state_tx: tuple = None                       # and where its new state is
+    success: bool = False                        # of a state row
+    start: tuple = None                          # the call of a state or emitted row
+    ret: object = None                           # returned, of a successful state row
+    execution_fee: int = 0                       # of a state row
+    extra: list = dataclasses.field(default_factory=list)     # [(comment, units, (seq, index))]
 
 
 @dataclasses.dataclass
@@ -110,6 +119,12 @@ class Contract:
     state: bytes
     deploy: object                               # the invocation that deployed it
     deployer: bytes
+    created_ms: int = 0
+
+    @property
+    def token_standard(self):
+        """Of a token contract, 0 otherwise (the node asks the executor; here the deploy says it)."""
+        return self.deploy.smartContractDeploy.tokenStandard or 0
 
 
 @dataclasses.dataclass
@@ -179,9 +194,25 @@ def signed_payload(tx, fields):
 
 
 def amount_text(units):
-    """csdb::Amount::to_string: no trailing zeros."""
+    """csdb::Amount::to_string: at least two decimals, else no trailing zeros."""
     whole, fraction = divmod(units, UNIT)
-    return f"{whole}.{fraction:018d}".rstrip("0").rstrip(".")
+    decimals = f"{fraction:018d}".rstrip("0")
+    return f"{whole}.{decimals:0<2}"
+
+
+def is_token_transfer(sci):
+    """TokensMaster::isTransfer: transfer(to, amount) or transferFrom(from, to, amount) with the addresses as strings."""
+    params = sci.params or []
+    addresses = {"transfer": 1, "transferFrom": 2}.get(sci.method)
+    return addresses is not None and len(params) == addresses + 1 and all(
+        p.v_string is not None for p in params[:addresses])
+
+
+def row_user_fields(fields):
+    """userFields of a transfer as convertTransaction gives them."""
+    if UF_DELEGATED in fields:
+        return struct.pack("<BBIBQ", 0, 1, UF_DELEGATED, UF_INTEGER, fields[UF_DELEGATED][1])
+    return fields.get(UF_TEXT, (None, None))[1]
 
 
 class Chain:
@@ -243,8 +274,8 @@ class Chain:
     def history(self, address, offset, limit):
         with self.lock:
             txs = self.txs_of.get(address, [])
-            newest = txs[::-1][offset:offset + limit]
-            return newest, len(txs)
+            # copies: the outcome of a row is set when its state is recorded
+            return [dataclasses.replace(t) for t in txs[::-1][offset:offset + limit]], len(txs)
 
     def contract(self, address):
         with self.lock:
@@ -484,8 +515,15 @@ class Chain:
             self.balances[tx.target] = self.balances.get(tx.target, 0) + p.units
         else:
             self._delegate(tx.source, tx.target, p.units, flag, now // 1000)
+        kind, user_fields = p.kind, None
+        if kind == TT_TRANSFER and flag is not None:
+            kind = TT_REVOKE_DELEGATION if flag == WITHDRAW else TT_DELEGATION
+        if p.kind in (TT_TRANSFER, TT_REPLENISH):
+            user_fields = row_user_fields(p.fields)
+        elif p.kind == TT_CALL and self.contracts[tx.target].token_standard and is_token_transfer(tx.smartContract):
+            kind = TT_TOKEN_TRANSFER
         sealed = self._add(txs, seq, now, inner=inner, source=tx.source, target=tx.target, units=p.units,
-                           fee_bits=p.counted, type=p.kind, sci=tx.smartContract, user_fields=tx.userFields)
+                           fee_bits=p.counted, type=kind, sci=tx.smartContract, user_fields=user_fields)
         p.id, p.fee = (seq, sealed.index), fee
         if p.kind == TT_TRANSFER:
             p.message = "Success: " + p.payload.hex()
@@ -503,6 +541,10 @@ class Chain:
         p.state_id = (seq, state.index)
         p.extra = [("contract state fee", fee_units(state_bits), p.state_id),
                    ("contract execution fee", EXECUTION_FEE, p.state_id)]
+        sealed.state = SOS_SUCCESS if outcome.ok else SOS_FAILED
+        sealed.state_tx = p.state_id
+        state.success, state.start, state.execution_fee = outcome.ok, p.id, EXECUTION_FEE
+        sealed.extra = state.extra = list(p.extra)
         self.balances[caller] -= fee_units(state_bits) + EXECUTION_FEE
         self.balances.setdefault(address, 0)
         if not outcome.ok:
@@ -514,18 +556,22 @@ class Chain:
             return
         if p.kind == TT_DEPLOY:
             d = tx.smartContract.smartContractDeploy
-            self.contracts[address] = Contract(d.byteCodeObjects, outcome.state or b"", tx.smartContract, tx.source)
+            self.contracts[address] = Contract(d.byteCodeObjects, outcome.state or b"", tx.smartContract, tx.source,
+                                              sealed.time_ms)
+            if self.contracts[address].token_standard:
+                sealed.type = TT_TOKEN_DEPLOY
         else:
             if outcome.state:
                 self.contracts[address].state = outcome.state
-            p.ret = outcome.ret
+            p.ret = state.ret = outcome.ret
         for _, target, units in outcome.emitted:
             self.balances[address] -= units
             self.balances[target] = self.balances.get(target, 0) + units
             self.balances[caller] -= MIN_FEE
             emitted = self._add(txs, seq, now, inner=sealed.inner, source=address, target=target, units=units,
-                                fee_bits=state_bits, type=TT_EMITTED)
+                                fee_bits=state_bits, type=TT_EMITTED, start=p.id)
             p.extra.append(("emitted trxs fee", MIN_FEE, (seq, emitted.index)))
+            sealed.extra.append(p.extra[-1])
         p.message = "Success: " + p.payload.hex()
 
     def _delegate(self, source, target, units, flag, now_s):

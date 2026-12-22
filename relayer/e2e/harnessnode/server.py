@@ -82,14 +82,16 @@ class Handler:
         if not donors and not recipients:
             return None
 
-        def item(who, d):
-            return api.DelegatedItem(wallet=who, sum=amount(d.units), validUntil=d.expiry, fromTime=d.from_s,
-                                     coeff=d.coeff)
+        def item(who, d, donor):
+            # a recipient has its times only for a timed delegation, a donor always
+            timed = donor or d.expiry > 0
+            return api.DelegatedItem(wallet=who, sum=amount(d.units), validUntil=d.expiry if timed else None,
+                                     fromTime=d.from_s if timed else None, coeff=d.coeff)
 
         return api.Delegated(incoming=amount(sum(d.units for d in donors)),
                              outgoing=amount(sum(d.units for d in recipients)),
-                             donors=[item(d.source, d) for d in donors] or None,
-                             recipients=[item(d.target, d) for d in recipients] or None)
+                             donors=[item(d.source, d, True) for d in donors] or None,
+                             recipients=[item(d.target, d, False) for d in recipients] or None)
 
     def WalletDataGet(self, address):
         api = types()[0]
@@ -131,11 +133,45 @@ class Handler:
             return self._result(4, "Transaction in progress: ")
         if p.code:
             return self._result(p.code, p.message)
-        api = types()[0]
-        extra = [api.ExtraFee(sum=amount(units), comment=comment, transactionId=tx_id(where))
-                 for comment, units, where in p.extra]
         return self._result(0, p.message, id=tx_id(p.id), stateId=tx_id(p.state_id) if p.state_id else None,
-                            fee=amount(p.fee), extraFee=extra or None, smart_contract_result=p.ret)
+                            fee=amount(p.fee), extraFee=self._extra(p.extra) or None, smart_contract_result=p.ret)
+
+    def _smart_info(self, t):
+        """SmartTransInfo of a row (apihandler.cpp convertTransaction), None for a plain transfer."""
+        api, general = types()
+        outcome = {"state": t.state, "stateTransaction": tx_id(t.state_tx) if t.state_tx else None}
+        if t.type == blocks.TT_DEPLOY:
+            return api.SmartTransInfo(v_smartDeploy=api.SmartDeployTransInfo(**outcome))
+        if t.type == blocks.TT_TOKEN_DEPLOY:
+            return api.SmartTransInfo(v_tokenDeploy=api.TokenDeployTransInfo(
+                name="", code="", tokenStandard=t.sci.smartContractDeploy.tokenStandard, **outcome))
+        if t.type == blocks.TT_CALL:
+            return api.SmartTransInfo(v_smartExecution=api.SmartExecutionTransInfo(
+                method=t.sci.method, params=t.sci.params or [], **outcome))
+        if t.type == blocks.TT_TOKEN_TRANSFER:
+            import base58
+            *names, value = t.sci.params
+            keys = [base58.b58decode(p.v_string) for p in names]
+            sender, receiver = keys if len(keys) == 2 else (t.source, keys[0])
+            text = next((v for v in (value.v_string, value.v_big_decimal) if v is not None), "")
+            return api.SmartTransInfo(v_tokenTransfer=api.TokenTransferTransInfo(
+                code="", sender=sender, receiver=receiver, amount=text, **outcome))
+        if t.type == blocks.TT_REPLENISH:
+            return api.SmartTransInfo(v_smartExecution=api.SmartExecutionTransInfo(
+                method="payable", params=[general.Variant(v_amount=amount(t.units))], **outcome))
+        if t.type == blocks.TT_STATE:
+            return api.SmartTransInfo(v_smartState=api.SmartStateTransInfo(
+                success=t.success, executionFee=amount(t.execution_fee), returnValue=t.ret if t.success else None,
+                startTransaction=tx_id(t.start)))
+        if t.type == blocks.TT_EMITTED:
+            return api.SmartTransInfo(v_smartState=api.SmartStateTransInfo(
+                success=False, executionFee=amount(0), startTransaction=tx_id(t.start)))
+        return None
+
+    def _extra(self, extra):
+        api = types()[0]
+        return [api.ExtraFee(sum=amount(units), comment=comment, transactionId=tx_id(where))
+                for comment, units, where in extra]
 
     def _sealed(self, t):
         api, general = types()
@@ -143,13 +179,15 @@ class Handler:
         trxn = api.Transaction(id=t.inner, source=t.source, target=t.target, amount=amount(t.units),
                                balance=general.Amount(integral=0, fraction=0), currency=1, signature=b"",
                                smartContract=t.sci, fee=api.AmountCommission(commission=fee), timeCreation=t.time_ms,
-                               userFields=t.user_fields or None, type=t.type, poolNumber=t.seq)
+                               userFields=t.user_fields or None, type=t.type, smartInfo=self._smart_info(t),
+                               extraFee=self._extra(t.extra) or None, poolNumber=t.seq)
         return api.SealedTransaction(id=tx_id((t.seq, t.index)), trxn=trxn)
 
     def TransactionsGet(self, address, offset, limit):
         api = types()[0]
         txs, total = self.chain.history(address, max(0, offset), clamp(limit))
-        return api.TransactionsGetResult(status=status(0, "Success: "), result=True, total_trxns_count=total,
+        # as the node, `result` is never set
+        return api.TransactionsGetResult(status=status(0, "Success: "), result=False, total_trxns_count=total,
                                          transactions=[self._sealed(t) for t in txs])
 
     def SmartContractGet(self, address):
@@ -160,7 +198,7 @@ class Handler:
                                               smartContract=api.SmartContract(address=b""))
         smart = api.SmartContract(address=address, deployer=c.deployer,
                                   smartContractDeploy=c.deploy.smartContractDeploy, objectState=c.state,
-                                  createTime=0, transactionsCount=self.chain.history(address, 0, 0)[1])
+                                  createTime=c.created_ms, transactionsCount=self.chain.history(address, 0, 0)[1])
         code = (0, "Success: ") if c.state else (3, "Not found: ")
         return api.SmartContractGetResult(status=status(*code), smartContract=smart)
 

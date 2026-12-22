@@ -69,6 +69,21 @@ jobs:
       - name: Vet and test with fault injection
         run: cd relayer && go vet -tags faults ./... && go test -tags faults ./...
 
+  claim-page:
+    name: Claim page (node --test, vendored ethers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Vendored ethers is the committed file
+        working-directory: relayer/claimpage/vendor
+        run: sha256sum -c SHA256SUMS
+      - name: Tests
+        run: node --test relayer/claimpage/
+
   tx-vectors:
     name: Credits transaction vectors (regenerate and diff)
     runs-on: ubuntu-24.04

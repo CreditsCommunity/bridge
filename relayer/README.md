@@ -346,3 +346,25 @@ relayer's only surface on the network.
   private networks only. No proxy is used.
 - **`post`.** `PostScan.Since` reads the signatures posted through Registry's `post`. Its cursor is the position of
   a transaction, not an offset.
+
+## Claim page
+
+`claimpage/` is a static page where a user turns the relayers' signatures into USDC on Polygon (`claim` on
+`UsdcVault`, sent from the user's own wallet). It also offers, on a separate button and at the user's cost, a
+signer set or unpause that has had its signatures for more than an hour and was not submitted.
+
+To serve it: copy the directory (do not link it), set in the copy's `index.html` the three `<meta>` tags
+`bridge-chain-id`, `bridge-vault` and `bridge-registry`, and point `publish.claim_page_dir` at the copy. It is
+then at `/claim/`; it reads `relayers.json` from the same server, one level up. Another static host must give the
+same layout. If that server can send headers, add `Content-Security-Policy: frame-ancestors 'none'` (a `<meta>`
+tag cannot; the page also refuses to run in a frame).
+
+The vault, chain id and Registry key come only from the page's configuration; the signer set, threshold,
+`migrationTime` and `claimed` come from the vault through the wallet. A relayer's files are only data: a claim is
+shown once at least `threshold()` current signers signed that very claim. Each fetch is limited to 5 s and
+64 KiB, over `https` only.
+
+Test with Node 20: `node --test relayer/claimpage/`. `claimpage/vendor/` is `dist/ethers.umd.min.js` and
+`LICENSE.md` of the npm package `ethers` 6.13.4 (`https://registry.npmjs.org/ethers/-/ethers-6.13.4.tgz`,
+integrity `sha512-21YtnZVg4/zKkCQPjrDj38B1r4nQvTZLopUGMLQ1ePU2zV/joCfDC3t3iKQjWRzjjjbzR+mdAIoikeBRNkdllA==`);
+check the committed file with `sha256sum -c SHA256SUMS`.

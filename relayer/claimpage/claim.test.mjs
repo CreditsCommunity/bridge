@@ -1,0 +1,443 @@
+// Tests of the claim page: node --test relayer/claimpage/ (Node 20). No network, no dependency beyond the
+// vendored ethers.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+
+const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
+
+// as in the browser: the UMD build sets the global, claim.js reads it
+new Function(read('./vendor/ethers-6.13.4.umd.min.js'))();
+const { ethers } = globalThis;
+const page = await import('data:text/javascript;base64,' + Buffer.from(read('./claim.js')).toString('base64'));
+const {
+  claimTypedData, collectSignatures, agreeingRecords, encodeClaimCall, claimableNow, urgentUpdates,
+  collectUpdate, encodeUpdateCall, readConfig, fetchJson, loadClaim, sendClaim, VAULT_ABI,
+} = page;
+
+const vectors = JSON.parse(read('../../testvectors/eip712.json'));
+const claims = vectors.vectors.filter((v) => v.primaryType === 'Claim');
+const VCHAIN = vectors.domain.chainId;
+const VVAULT = vectors.domain.verifyingContract;
+
+const ZERO32 = '0x' + '00'.repeat(32);
+const ZERO20 = '0x' + '00'.repeat(20);
+const keys = [1, 2, 3, 4, 5].map((i) => new ethers.Wallet(ethers.id('claimpage-test-' + i)));
+const [a, b, c, d, outsider] = keys;
+const VAULT = '0x000000000000000000000000000000000005a017';
+const CHAIN = '80002';
+const REGISTRY = '4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi'; // any base58 key
+const config = { chainId: 80002n, vault: ethers.getAddress(VAULT), registry: REGISTRY };
+
+const base = (over = {}) => ({
+  chainId: CHAIN, vault: VAULT, withdrawalId: '7', kind: 0, to: '0x' + '0b'.repeat(20), amount: '199950000',
+  creditsTo: ZERO32, fallback: ZERO20, ...over,
+});
+
+const domainOf = (chain = CHAIN, vault = VAULT) =>
+  ({ name: 'CreditsUsdcVault', version: '1', chainId: BigInt(chain), verifyingContract: vault });
+
+async function signed(wallet, over = {}) {
+  const f = base(over);
+  const td = claimTypedData(f.chainId, f.vault, f);
+  const signature = await wallet.signTypedData(td.domain, td.types, td.message);
+  return { ...f, signer: wallet.address.toLowerCase(), signature, claimHash: ZERO32, creditsBlock: 5,
+    creditsBlockHash: ZERO32, version: 'test' };
+}
+
+const sorted = (wallets) => [...wallets].sort((x, y) => (BigInt(x.address) < BigInt(y.address) ? -1 : 1));
+const set = (...w) => w.map((x) => x.address);
+
+// --- typed data
+
+test('the claim digest equals the Claim vectors of eip712.json', () => {
+  assert.ok(claims.length >= 3);
+  for (const v of claims) {
+    const td = claimTypedData(VCHAIN, VVAULT, v.message);
+    assert.equal(ethers.TypedDataEncoder.hash(td.domain, td.types, td.message), v.digest, v.name);
+    assert.equal(ethers.TypedDataEncoder.from(td.types).hash(td.message), v.structHash, v.name);
+    assert.equal(ethers.TypedDataEncoder.from(td.types).encodeType('Claim'), v.typeString);
+  }
+});
+
+const fileOf = (v, s) => ({ ...v.message, kind: Number(v.message.kind), chainId: VCHAIN, vault: VVAULT,
+  signer: s.signer, signature: s.sig });
+
+test('the vector signatures are collected, the high-s twin is not', () => {
+  for (const v of claims) {
+    const files = v.signatures.map((s) => fileOf(v, s));
+    const signers = v.signatures.filter((s) => s.valid).map((s) => s.signer);
+    const got = collectSignatures(files, signers, signers.length);
+    assert.deepEqual(got.sigs, v.signatures.filter((s) => s.valid).map((s) => s.sig), v.name);
+    assert.equal(got.claim.withdrawalId, BigInt(v.message.withdrawalId), v.name); // 2^64-1 stays exact
+    assert.equal(got.claim.amount, BigInt(v.message.amount));
+    for (const bad of v.signatures.filter((s) => !s.valid)) {
+      assert.throws(() => collectSignatures([fileOf(v, bad)], signers, 1), /not enough signatures/);
+    }
+  }
+});
+
+test('signatures are sorted by signer; duplicates and outsiders are dropped', async () => {
+  const order = sorted([a, b, c]);
+  const files = [await signed(order[2]), await signed(outsider), await signed(order[0]), await signed(order[2]),
+    await signed(order[1]), await signed(order[0])];
+  const got = collectSignatures(files, set(a, b, c, d), 3);
+  assert.equal(got.sigs.length, 3);
+  assert.deepEqual(got.sigs, [files[2], files[4], files[0]].map((f) => f.signature));
+  assert.throws(() => collectSignatures([files[1], files[2], files[2]], set(a, b, c), 2), /not enough signatures/);
+});
+
+test('the signer is recovered, never taken from the file', async () => {
+  const forged = { ...(await signed(outsider)), signer: a.address.toLowerCase() };
+  const files = [forged, await signed(b)];
+  assert.throws(() => collectSignatures(files, set(a, b, c), 2), /not enough signatures/);
+});
+
+test('signatures over different claims never add up', async () => {
+  const files = [await signed(a), await signed(b, { amount: '1' }), await signed(c, { to: '0x' + '0c'.repeat(20) })];
+  assert.throws(() => collectSignatures(files, set(a, b, c), 2), /not enough signatures/);
+});
+
+test('two claims of one id that both reach the threshold are refused', async () => {
+  const files = [await signed(a), await signed(b), await signed(c, { amount: '1' }), await signed(d, { amount: '1' })];
+  assert.throws(() => collectSignatures(files, set(a, b, c, d), 2), /conflicting/);
+});
+
+test('rubbish files are skipped', async () => {
+  const good = [await signed(a), await signed(b)];
+  const rubbish = [null, undefined, 7, 'x', [], {}, { ...good[0], signature: '0x12' },
+    { ...good[0], amount: 199950000 }, { ...good[0], amount: '1e3' }, { ...good[0], withdrawalId: '07' },
+    { ...good[0], withdrawalId: '18446744073709551616' }, { ...good[0], kind: 2 }, { ...good[0], to: ZERO20 },
+    { ...good[0], amount: '0' }, { ...good[0], creditsTo: '0x' + '11'.repeat(32) }, // kind 0 with creditsTo
+    { ...good[0], signature: good[0].signature.slice(0, -2) + '00' }];
+  const got = collectSignatures([...rubbish, ...good], set(a, b, c), 2);
+  assert.equal(got.sigs.length, 2);
+  assert.throws(() => collectSignatures(rubbish, set(a, b, c), 1), /not enough signatures/);
+  assert.throws(() => collectSignatures(good, set(a, b, c), 0), /threshold/);
+});
+
+// --- agreement of the published records
+
+const record = (over = {}) => {
+  const { vault, ...rest } = base(over);
+  return { ...rest, claimHash: ZERO32, creditsBlock: 1, creditsBlockHash: ZERO32, version: 'x' };
+};
+
+test('fewer than t agreeing records give null', () => {
+  assert.equal(agreeingRecords([record(), record({ amount: '1' }), record({ amount: '2' }), null, 'x'], 2), null);
+  assert.equal(agreeingRecords([record()], 2), null);
+  assert.equal(agreeingRecords([], 1), null);
+});
+
+test('the record held by t relayers is returned, by its recomputed claim hash', () => {
+  const lie = record({ amount: '1', claimHash: ethers.id('whatever it says') });
+  assert.equal(agreeingRecords([lie, record(), record({ creditsBlock: 9, claimHash: ethers.id('y') })], 2).amount,
+    '199950000');
+  assert.equal(agreeingRecords([record(), record(), lie, lie], 2), null, 'two records reach t: none');
+});
+
+// --- the call
+
+test('the claim call carries fallbackTo and the signatures, as the vault ABI', async () => {
+  const f = [await signed(a, { kind: 1, creditsTo: ethers.id('w'), fallback: '0x' + '0f'.repeat(20),
+    withdrawalId: '18446744073709551615' }), await signed(b, { kind: 1, creditsTo: ethers.id('w'),
+    fallback: '0x' + '0f'.repeat(20), withdrawalId: '18446744073709551615' })];
+  const { claim, sigs } = collectSignatures(f, set(a, b, c), 2);
+  const data = encodeClaimCall(claim, sigs);
+  const full = JSON.parse(read('../internal/evm/vaultabi/vault.json'));
+  const got = new ethers.Interface(full).decodeFunctionData('claim', data);
+  assert.equal(got[0].withdrawalId, 18446744073709551615n);
+  assert.equal(got[0].fallbackTo.toLowerCase(), '0x' + '0f'.repeat(20));
+  assert.equal(got[0].creditsTo, ethers.id('w'));
+  assert.equal(got[0].amount, 199950000n);
+  assert.deepEqual([...got[1]], sigs);
+});
+
+test('every ABI fragment of the page is in the vault ABI, identically', () => {
+  const full = new ethers.Interface(JSON.parse(read('../internal/evm/vaultabi/vault.json')));
+  const mine = new ethers.Interface(VAULT_ABI);
+  const sig = (i) => i.fragments.filter((f) => f.type === 'function' || f.type === 'error').map((f) => f.format('sighash') + (f.outputs ? '>' + f.outputs.map((o) =>
+    o.format('sighash')).join() : '') + ' ' + f.type);
+  const have = new Set(sig(full));
+  assert.ok(mine.fragments.length > 10);
+  for (const s of sig(mine)) assert.ok(have.has(s), s);
+});
+
+test('a kind 1 claim only from migrationTime', () => {
+  assert.equal(claimableNow({ kind: 0 }, 100n, 0n), true);
+  assert.equal(claimableNow({ kind: 1 }, 100n, 0n), false, 'no migration set');
+  assert.equal(claimableNow({ kind: 1 }, 999n, 1000n), false);
+  assert.equal(claimableNow({ kind: 1 }, 1000n, 1000n), true);
+  assert.equal(claimableNow({ kind: 1 }, 1001n, 1000n), true);
+});
+
+// --- urgent updates
+
+const NOW = 1_800_000_000n;
+const update = (kind, message, over = {}) => ({ kind, nonce: Number(message.nonce), signer: a.address.toLowerCase(),
+  message: { message }, at: NOW - 3601n, ...over });
+const applied = { signerset: 4n, unpause: 2n, pause: { [a.address.toLowerCase()]: 0n } };
+
+test('an urgent update only after 1 hour', () => {
+  const u = update('unpause', { nonce: '3', unfounded: false });
+  assert.equal(urgentUpdates([{ ...u, at: NOW - 3599n }], NOW, applied).length, 0);
+  assert.equal(urgentUpdates([{ ...u, at: NOW - 3600n }], NOW, applied).length, 0, 'more than 1 hour');
+  assert.equal(urgentUpdates([u], NOW, applied).length, 1);
+  assert.equal(urgentUpdates([{ ...u, at: null }], NOW, applied).length, 0, 'age unknown');
+});
+
+test('only the next nonce of an urgent kind is offered, and no expired pause', () => {
+  assert.equal(urgentUpdates([update('signerset', { nonce: '4' })], NOW, applied).length, 0, 'applied');
+  assert.equal(urgentUpdates([update('signerset', { nonce: '6' })], NOW, applied).length, 0, 'not next');
+  assert.equal(urgentUpdates([update('signerset', { nonce: '5' })], NOW, applied).length, 1);
+  assert.equal(urgentUpdates([update('cap', { nonce: '1' })], NOW, applied).length, 0, 'not urgent');
+  const pause = (deadline) => update('pause', { nonce: '1', deadline: String(deadline) });
+  assert.equal(urgentUpdates([pause(NOW - 1n)], NOW, applied).length, 0, 'expired');
+  assert.equal(urgentUpdates([pause(NOW + 60n)], NOW, applied).length, 1);
+  assert.equal(urgentUpdates([null, {}, update('unpause', { nonce: 'x' })], NOW, applied).length, 0);
+});
+
+const UNPAUSE = { Unpause: [{ name: 'nonce', type: 'uint64' }, { name: 'unfounded', type: 'bool' }] };
+
+test('an update counts only the signatures of current signers over that message', async () => {
+  const msg = { nonce: '9007199254740993', unfounded: true }; // above 2^53
+  const file = async (w, m = msg) => ({ kind: 'unpause', nonce: 0, signer: w.address.toLowerCase(),
+    message: { message: m, domain: { name: 'something else' }, types: {} },
+    signature: await w.signTypedData(domainOf(), UNPAUSE, m), at: 0n });
+  const files = [await file(a), await file(b), await file(outsider), await file(c, { ...msg, unfounded: false })];
+  const got = collectUpdate(files, config, set(a, b, c), 2);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].message.nonce, 9007199254740993n);
+  assert.equal(got[0].sigs.length, 2);
+  assert.equal(collectUpdate(files.slice(0, 1), config, set(a, b, c), 2).length, 0);
+  const call = new ethers.Interface(VAULT_ABI).decodeFunctionData('unpause', encodeUpdateCall(got[0]));
+  assert.equal(call[0].nonce, 9007199254740993n);
+  assert.equal(call[1].length, 2);
+});
+
+// --- configuration and fetching
+
+test('the configuration is the page’s own and is checked', () => {
+  const meta = (m) => readConfig((name) => m[name]);
+  const good = { 'bridge-chain-id': '137', 'bridge-vault': VAULT, 'bridge-registry': REGISTRY };
+  assert.deepEqual(meta(good), { chainId: 137n, vault: ethers.getAddress(VAULT), registry: REGISTRY });
+  for (const [k, v] of [['bridge-chain-id', ''], ['bridge-chain-id', '1.5'], ['bridge-vault', ''],
+    ['bridge-vault', ZERO20], ['bridge-vault', '0x1234'], ['bridge-registry', '../x']]) {
+    assert.throws(() => meta({ ...good, [k]: v }), /configured/, `${k}=${v}`);
+  }
+});
+
+const respond = (body, init) => new Response(body, init);
+
+test('a fetch is limited in size and time', async () => {
+  const big = 'x'.repeat(70_000);
+  await assert.rejects(fetchJson('https://r/a', { fetch: async () => respond(`"${big}"`) }), /too large/);
+  await assert.rejects(fetchJson('https://r/a', { fetch: async () => respond('{', {}) }));
+  await assert.rejects(fetchJson('https://r/a', { fetch: async () => respond('no', { status: 404 }) }));
+  const hang = (url, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason)));
+  const t0 = Date.now();
+  await assert.rejects(fetchJson('https://r/a', { fetch: hang, timeoutMs: 30 }));
+  // headers arrive, the body never ends
+  const stall = async (url, { signal }) => respond(new ReadableStream({
+    start(s) { signal.addEventListener('abort', () => s.error(signal.reason)); },
+  }));
+  await assert.rejects(fetchJson('https://r/a', { fetch: stall, timeoutMs: 30 }));
+  assert.ok(Date.now() - t0 < 2000);
+  const ok = await fetchJson('https://r/a', { fetch: async (url, opts) => {
+    assert.equal(opts.credentials, 'omit');
+    assert.equal(opts.referrerPolicy, 'no-referrer');
+    return respond('{"a":"1"}', { headers: { 'Last-Modified': 'Wed, 21 Oct 2026 07:28:00 GMT' } });
+  } });
+  assert.deepEqual(ok, { data: { a: '1' }, at: 1792567680n });
+});
+
+// --- the whole page logic against a fake vault and fake relayers
+
+const vaultIface = () => new ethers.Interface(VAULT_ABI);
+
+function fakeWallet(over = {}) {
+  const s = { chain: '0x13882', signers: set(a, b, c), threshold: 2n, migrationTime: 0n, claimed: false, now: NOW,
+    revert: null, sent: [], calls: [], ...over };
+  const iface = vaultIface();
+  s.request = async ({ method, params }) => {
+    s.calls.push(method);
+    if (method === 'eth_chainId') return s.chain;
+    if (method === 'eth_getCode') return '0x60';
+    if (method === 'eth_getBlockByNumber') return { timestamp: '0x' + s.now.toString(16) };
+    if (method === 'eth_requestAccounts') return [d.address];
+    if (method === 'eth_sendTransaction') { s.sent.push(params[0]); return '0x' + 'ab'.repeat(32); }
+    assert.equal(method, 'eth_call');
+    assert.equal(params[0].to, config.vault);
+    const tx = iface.parseTransaction({ data: params[0].data });
+    const out = (...v) => iface.encodeFunctionResult(tx.fragment, v);
+    switch (tx.name) {
+      case 'domainSeparator': return out(s.separator ?? ethers.TypedDataEncoder.hashDomain(domainOf()));
+      case 'signers': return out(s.signers);
+      case 'threshold': return out(s.threshold);
+      case 'migrationTime': return out(s.migrationTime);
+      case 'claimed': return out(s.claimed);
+      case 'usdc': return out('0x' + '05'.repeat(20));
+      case 'claim':
+        if (s.revert) throw Object.assign(new Error('reverted'), { data: iface.encodeErrorResult(s.revert, []) });
+        return out(0);
+      default: throw new Error('unexpected call ' + tx.name);
+    }
+  };
+  return s;
+}
+
+// a web of relayers: host -> {path -> body}
+function fakeFetch(web, seen = []) {
+  return async (url, { signal }) => {
+    seen.push(String(url));
+    const u = new URL(url);
+    const site = web[u.host];
+    if (site === 'hang') return new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason)));
+    const body = site?.[u.pathname];
+    if (body === undefined) return respond('nope', { status: 404 });
+    return respond(typeof body === 'string' ? body : JSON.stringify(body));
+  };
+}
+
+const ROOT = 'https://origin.example/';
+const tree = `/${CHAIN}/${REGISTRY}/`;
+async function web(extra = {}) {
+  const relayers = ['r1', 'r2', 'r3', 'slow', 'junk'].map((h, i) => ({ id: i, signer: '', url: `https://${h}.example` }));
+  const site = async (w, over) => ({ [tree + 'claims/7.json']: await signed(w, over),
+    [tree + 'withdrawals/7.json']: record(over) });
+  return {
+    'origin.example': { [tree + 'relayers.json']: { relayers: [...relayers, { url: 'http://plain.example' },
+      { url: 'javascript:alert(1)' }, { url: 7 }], t: 1, u: 1 } },
+    'r1.example': await site(a), 'r2.example': await site(b), 'r3.example': await site(c),
+    slow: 'hang', 'slow.example': 'hang', 'junk.example': { [tree + 'claims/7.json']: '<script>alert(1)</script>' },
+    ...extra,
+  };
+}
+
+const load = async (wallet, w, seen) => loadClaim({ config, id: 7n, request: wallet.request, root: ROOT,
+  fetch: fakeFetch(w, seen), timeoutMs: 50 });
+
+test('a claim is shown once T current signers agree, whatever the other relayers do', async () => {
+  const seen = [];
+  const got = await load(fakeWallet(), await web(), seen);
+  assert.equal(got.status, 'ready');
+  assert.equal(got.sigs.length, 3);
+  assert.equal(got.need, 2);
+  assert.equal(got.claim.amount, 199950000n);
+  assert.equal(got.outcome, 'paid');
+  assert.ok(seen.every((u) => u.startsWith('https://')), 'no plain http relayer');
+});
+
+test('with fewer than T signatures no record is returned', async () => {
+  const got = await load(fakeWallet({ signers: set(a, d, outsider), threshold: 2n }), await web());
+  assert.equal(got.status, 'waiting');
+  assert.equal(got.have, 1);
+  assert.equal(got.need, 2);
+  assert.equal(got.claim, undefined);
+});
+
+test('the signer set and threshold come from the vault, not from relayers.json', async () => {
+  const got = await load(fakeWallet({ threshold: 4n, signers: set(a, b, c, d) }), await web());
+  assert.equal(got.status, 'waiting');
+});
+
+test('files of another vault, chain or id do not count', async () => {
+  const w = await web();
+  for (const [host, over] of [['r1.example', { vault: '0x' + '22'.repeat(20) }], ['r2.example', { chainId: '1' }],
+    ['r3.example', { withdrawalId: '8' }]]) {
+    w[host][tree + 'claims/7.json'] = await signed(a, over);
+  }
+  const got = await load(fakeWallet(), w);
+  assert.deepEqual([got.status, got.have], ['waiting', 0]);
+});
+
+test('records that contradict the signed claim stop the page', async () => {
+  const w = await web();
+  for (const h of ['r1.example', 'r2.example', 'r3.example']) w[h][tree + 'withdrawals/7.json'] = record({ amount: '1' });
+  await assert.rejects(load(fakeWallet(), w), /disagree/);
+});
+
+test('the chain and the vault are checked before anything', async () => {
+  const seen = [];
+  const wrongChain = fakeWallet({ chain: '0x1' });
+  await assert.rejects(load(wrongChain, await web(), seen), /network/);
+  assert.deepEqual(wrongChain.calls, ['eth_chainId']);
+  await assert.rejects(load(fakeWallet({ separator: ethers.id('other') }), await web(), seen), /vault/);
+  assert.equal(seen.length, 0, 'no fetch before the checks');
+});
+
+test('an already claimed id is said so', async () => {
+  const got = await load(fakeWallet({ claimed: true }), await web());
+  assert.equal(got.status, 'claimed');
+});
+
+test('a kind 1 claim waits for migrationTime, on block time', async () => {
+  const over = { kind: 1, creditsTo: ethers.id('w'), fallback: '0x' + '0f'.repeat(20) };
+  const w = await web();
+  for (const [h, k] of [['r1.example', a], ['r2.example', b]]) {
+    w[h] = { [tree + 'claims/7.json']: await signed(k, over), [tree + 'withdrawals/7.json']: record(over) };
+  }
+  delete w['r3.example'];
+  const held = await load(fakeWallet({ migrationTime: NOW + 10n }), w);
+  assert.equal(held.status, 'held');
+  assert.equal(held.migrationTime, NOW + 10n);
+  const wallet = fakeWallet({ migrationTime: NOW + 10n });
+  await assert.rejects(sendClaim({ config, loaded: held, request: wallet.request }), /not yet/);
+  assert.equal(wallet.sent.length, 0);
+  assert.equal((await load(fakeWallet({ migrationTime: NOW }), w)).status, 'ready');
+});
+
+test('the claim is simulated first and sends exactly what was shown', async () => {
+  const loaded = await load(fakeWallet(), await web());
+  const wallet = fakeWallet();
+  assert.equal(await sendClaim({ config, loaded, request: wallet.request }), '0x' + 'ab'.repeat(32));
+  assert.deepEqual(wallet.sent, [{ from: d.address, to: config.vault,
+    data: encodeClaimCall(loaded.claim, loaded.sigs) }]);
+  assert.ok(wallet.calls.lastIndexOf('eth_call') < wallet.calls.indexOf('eth_sendTransaction'));
+});
+
+test('nothing is sent when the simulation fails, the id is claimed or the network changed', async () => {
+  const loaded = await load(fakeWallet(), await web());
+  for (const [over, error] of [[{ revert: 'FullyPaused' }, /paused/i], [{ claimed: true }, /already/i],
+    [{ chain: '0x1' }, /network/i]]) {
+    const wallet = fakeWallet(over);
+    await assert.rejects(sendClaim({ config, loaded, request: wallet.request }), error);
+    assert.equal(wallet.sent.length, 0);
+  }
+  const got = await load(fakeWallet({ revert: 'PausedClaimRefused' }), await web());
+  assert.match(got.refused, /paused/i);
+});
+
+// --- the page itself
+
+const html = read('./index.html');
+const js = read('./claim.js');
+
+test('strict content security policy, nothing inline, nothing from a third party', () => {
+  const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)[1];
+  const rules = Object.fromEntries(csp.split(';').map((r) => r.trim().split(/\s+/)).map(([k, ...v]) => [k, v]));
+  assert.deepEqual(rules['default-src'], ["'none'"]);
+  assert.deepEqual(rules['script-src'], ["'self'"]);
+  assert.deepEqual(rules['connect-src'], ["'self'", 'https:']);
+  assert.deepEqual(rules['base-uri'], ["'none'"]);
+  assert.deepEqual(rules['form-action'], ["'none'"]);
+  const style = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+  assert.deepEqual(rules['style-src'], [`'sha256-${createHash('sha256').update(style).digest('base64')}'`]);
+  for (const tag of html.match(/<script\b[^>]*>[\s\S]*?<\/script>/g)) {
+    assert.match(tag, /<script[^>]*\ssrc="(vendor\/ethers-6\.13\.4\.umd\.min\.js|claim\.js)"[^>]*><\/script>/);
+  }
+  assert.doesNotMatch(html, /\son[a-z]+=|\sstyle=|javascript:|<link\b|<iframe|<img/i);
+  assert.doesNotMatch(html + js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|localStorage/);
+});
+
+test('the look-alike tokens of spec 14.1 are warned about', () => {
+  assert.ok(html.includes('0xA0275960a6F107A97397D8aDdDa16c779bA491fE'));
+  assert.ok(html.includes('0xf5ba9667ec716e35f5c7dd23d714ae62dc60f276'));
+});
+
+test('the vendored ethers is the file of SHA256SUMS', () => {
+  const [sum, name] = read('./vendor/SHA256SUMS').trim().split(/\s+/);
+  assert.equal(name, 'ethers-6.13.4.umd.min.js');
+  assert.equal(createHash('sha256').update(readFileSync(new URL('./vendor/' + name, import.meta.url))).digest('hex'), sum);
+});

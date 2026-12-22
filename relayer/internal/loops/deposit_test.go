@@ -112,6 +112,7 @@ func (c *cluster) mints(t *testing.T) (applied int) {
 }
 
 func TestRefreshReadsTheView(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	e := c.Envs[1]
 	must(t, e.L.Refresh(ctx))
@@ -129,6 +130,7 @@ func TestRefreshReadsTheView(t *testing.T) {
 
 // A failed Refresh leaves nothing that looks fresh.
 func TestRefreshFailureLeavesNothing(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	e := c.Envs[0]
 	e.refresh(t)
@@ -145,6 +147,7 @@ func TestRefreshFailureLeavesNothing(t *testing.T) {
 }
 
 func TestCanSignWhileWatchdogFails(t *testing.T) {
+	t.Parallel()
 	e := &loops.Env{}
 	for _, ty := range []cert.Type{cert.Mint, cert.MintOrder, cert.Decision, cert.Payout} {
 		if e.CanSign(ty, false) {
@@ -158,6 +161,7 @@ func TestCanSignWhileWatchdogFails(t *testing.T) {
 }
 
 func TestMintSignedAndSubmittedOnce(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	id := c.W.Deposit(user(1), 100*usd, 30_000)
 	c.finalize()
@@ -183,6 +187,7 @@ func TestMintSignedAndSubmittedOnce(t *testing.T) {
 }
 
 func TestMintPriceClamped(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	id := c.W.DepositOld(user(1), 100*usd, 1_000_000_000_001)
 	c.finalize()
@@ -201,6 +206,7 @@ func TestMintPriceClamped(t *testing.T) {
 }
 
 func TestDepositWaitsForFinality(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	id := c.W.Deposit(user(1), 100*usd, 0)
 	e := c.Envs[0]
@@ -228,6 +234,7 @@ func (c *cluster) deposits(n int) {
 func polygonBlock(i int) uint64 { return deployBlock + uint64(i) }
 
 func TestDepositGapStopsWithoutSkipping(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(3)
 	c.W.SourceFault(1, sim.Fault{GapAt: polygonBlock(1)})
@@ -260,6 +267,7 @@ func TestDepositGapStopsWithoutSkipping(t *testing.T) {
 
 // Every source omitting one log (or a deploy block set too high) is a gap, not a skip.
 func TestDepositMissingFromEverySource(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(2)
 	e := c.Envs[0]
@@ -279,6 +287,7 @@ func TestDepositMissingFromEverySource(t *testing.T) {
 }
 
 func TestDepositForkedLogNoSignature(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(1)
 	c.W.SourceFault(1, sim.Fault{ForkLogAt: polygonBlock(0)})
@@ -293,6 +302,7 @@ func TestDepositForkedLogNoSignature(t *testing.T) {
 }
 
 func TestNeverSignsTwoMintsForOneID(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(2)
 	e := c.Envs[0]
@@ -309,6 +319,7 @@ func TestNeverSignsTwoMintsForOneID(t *testing.T) {
 }
 
 func TestDepositWindow(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	for range 260 {
 		c.W.Deposit(user(1), 5*usd, 0)
@@ -333,6 +344,7 @@ func TestDepositWindow(t *testing.T) {
 
 // A deposit no certificate takes does not stop those behind it.
 func TestDepositInvalidAmountSkippedNotBlocking(t *testing.T) {
+	t.Parallel()
 	for _, amount := range []string{"0", "1000000000001", "18446744073709551616"} {
 		c := newCluster(t, 3)
 		c.deposits(2)
@@ -348,6 +360,7 @@ func TestDepositInvalidAmountSkippedNotBlocking(t *testing.T) {
 }
 
 func TestMintSubmittedWhileTokenPaused(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	must(t, c.W.Token(0).PauseCall(ctx, "test"))
 	id := c.W.Deposit(user(1), 100*usd, 0)
@@ -380,6 +393,7 @@ func (c *cluster) unpause(t *testing.T) {
 }
 
 func TestMismatchStopsMintSubmission(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(1)
 	c.run(t, 2)
@@ -422,6 +436,7 @@ func (c *cluster) block(t *testing.T, v cert.VaultValues) {
 }
 
 func TestBlockedOnlyBelowLimit(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(8)
 	c.block(t, cert.VaultValues{WithdrawOnly: true, BlockedDepositID: 5, NextDepositID: 8})
@@ -438,6 +453,7 @@ func TestBlockedOnlyBelowLimit(t *testing.T) {
 }
 
 func TestWatchdogFailingSignsNoMint(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(1)
 	e := c.Envs[0]
@@ -450,6 +466,7 @@ func TestWatchdogFailingSignsNoMint(t *testing.T) {
 
 // An uncertain Credits block stops signing for proofDepth blocks.
 func TestUncertainBlockSignsNoMint(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(1)
 	e := c.Envs[0]
@@ -464,6 +481,7 @@ func TestUncertainBlockSignsNoMint(t *testing.T) {
 
 // A relayer that restarts signs the same mint and is not stuck by what it did before.
 func TestDepositAfterRestart(t *testing.T) {
+	t.Parallel()
 	c := newCluster(t, 3)
 	c.deposits(1)
 	e := c.Envs[0]
@@ -481,6 +499,7 @@ func TestDepositAfterRestart(t *testing.T) {
 // The cursor passes an id only once its mint is deep: a replaced block could take it away again. getMint gives the
 // time of the call, not of its state, so it waits twice the confirmations.
 func TestDepositCursorWaitsForADeepMint(t *testing.T) {
+	t.Parallel()
 	c := minted(t)
 	e := c.Envs[0]
 	e.cycle(t)

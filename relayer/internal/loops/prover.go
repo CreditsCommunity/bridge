@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -401,19 +402,46 @@ type peerState struct {
 	Hour int64 `json:"hour"`
 	// Next is the place in the index, -1 once read through.
 	Next int `json:"next"`
-	// Held are the ids still to read: no place was free for their claim, or they could not be had.
+	// Held are the ids still to read, no place being free for their claim.
 	Held []uint64 `json:"held,omitempty"`
+	// Failed are the ids that could not be had; after fileTries tries they are read no more.
+	Failed []failedFile `json:"failed,omitempty"`
 }
 
-// peerClaims reads claim files of the members into pending: only signatures of open signers, each judged here.
+type failedFile struct {
+	ID    uint64 `json:"id"`
+	Tries int    `json:"tries"`
+	AtMs  int64  `json:"atMs"`
+}
+
+type peersState struct {
+	// Start is the member a step reads first, the next one each step.
+	Start int                          `json:"start"`
+	Peers map[common.Address]peerState `json:"peers"`
+}
+
+// AlarmPeerClaimsUnreadable: claim files a peer lists could not be had, and are given up.
+const AlarmPeerClaimsUnreadable = "peer-claims-unreadable"
+
+const (
+	// peerTime is the longest a step waits for one peer.
+	peerTime  = 5 * time.Second
+	fileTries = 4
+)
+
+// peerClaims reads claim files of the members into pending: only signatures of open signers, each judged here. Each
+// member has its own share of the step's time and reads.
 func (e *Env) peerClaims(ctx context.Context, open map[common.Address]bool,
 	pending map[common.Address][]signedClaim) error {
 	if e.Peers == nil || e.MemberURLs == nil {
 		return nil
 	}
-	peers := map[common.Address]peerState{}
-	if err := e.load(proverPeers, &peers); err != nil {
+	var st peersState
+	if err := e.load(proverPeers, &st); err != nil {
 		return err
+	}
+	if st.Peers == nil {
+		st.Peers = map[common.Address]peerState{}
 	}
 	urls := e.MemberURLs()
 	members := make([]common.Address, 0, len(urls))
@@ -422,22 +450,48 @@ func (e *Env) peerClaims(ctx context.Context, open map[common.Address]bool,
 			members = append(members, m)
 		}
 	}
+	if len(members) == 0 {
+		return nil
+	}
 	slices.SortFunc(members, func(a, b common.Address) int { return a.Cmp(b) })
-	hour, start := e.View.NowMs/peerHour, e.Clock.Now()
-	left := peerFetches
-	over := func() bool { return left == 0 || ctx.Err() != nil || e.Clock.Now().Sub(start) > stepBudget }
-	// take reads one claim; false: its id is to be read again
-	take := func(base string, id uint64) bool {
-		left--
-		f, err := e.Peers.Claim(ctx, base, id)
+	first := st.Start % len(members)
+	st.Start = first + 1
+	if err := e.save(proverPeers, st); err != nil {
+		return err
+	}
+	share, wait := max(peerFetches/len(members), 1), min(peerTime, stepBudget/time.Duration(len(members)))
+	for i := range members {
+		if ctx.Err() != nil {
+			break
+		}
+		m := members[(first+i)%len(members)]
+		mine, cancel := context.WithTimeout(ctx, wait)
+		st.Peers[m] = e.readPeer(ctx, mine, m, urls[m], st.Peers[m], share, open, pending)
+		cancel()
+		if err := e.save(proverPeers, st); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readPeer reads on in one peer's files, at most share of them, its requests bounded by mine.
+func (e *Env) readPeer(ctx, mine context.Context, peer common.Address, base string, st peerState, share int,
+	open map[common.Address]bool, pending map[common.Address][]signedClaim) peerState {
+	over := func() bool { return share == 0 || mine.Err() != nil }
+	now := e.View.NowMs
+	// take reads one claim: had is false when the file could not be, placed when no place was free for it
+	take := func(id uint64) (had, placed bool) {
+		share--
+		f, err := e.Peers.Claim(mine, base, id)
 		if err != nil {
-			e.log().Warn("peer's claim file", "peer", base, "withdrawalId", id, "error", err)
-			return false
+			e.log().Warn("peer's claim file", "peer", peer, "withdrawalId", id, "error", err)
+			return false, false
 		}
 		signer, x, ok := e.parseClaimFile(f)
 		if !ok || !open[signer] ||
 			slices.ContainsFunc(pending[signer], func(y signedClaim) bool { return y.Claim == x.Claim }) {
-			return true
+			return true, true
 		}
 		j, err := e.judgeClaim(ctx, x.Claim.claim())
 		switch {
@@ -445,53 +499,78 @@ func (e *Env) peerClaims(ctx context.Context, open map[common.Address]bool,
 		case err == nil && j.view == claimFalse:
 			pending[signer] = []signedClaim{x} // one false claim is all it takes
 		case len(pending[signer]) >= pendingClaims:
-			return false
+			return true, false
 		default:
 			pending[signer] = append(pending[signer], x)
 		}
-		return true
+		return true, true
 	}
-	for _, m := range members {
+	fail := func(id uint64) {
+		i := slices.IndexFunc(st.Failed, func(f failedFile) bool { return f.ID == id })
+		if i < 0 {
+			if len(st.Failed) >= maxHistory {
+				return
+			}
+			st.Failed, i = append(st.Failed, failedFile{ID: id}), len(st.Failed)
+		}
+		st.Failed[i].Tries++
+		st.Failed[i].AtMs = now + bindBackOff(st.Failed[i].Tries).Milliseconds()
+	}
+	hold := func(id uint64) {
+		if !slices.Contains(st.Held, id) && len(st.Held) < maxHistory {
+			st.Held = append(st.Held, id)
+		}
+	}
+	// read takes one id and notes what is left to do with it
+	read := func(id uint64) {
+		had, placed := take(id)
+		if !had {
+			fail(id)
+			return
+		}
+		st.Failed = slices.DeleteFunc(st.Failed, func(f failedFile) bool { return f.ID == id })
+		if !placed {
+			hold(id)
+		}
+	}
+	if st.Next < 0 && st.Hour != now/peerHour {
+		st.Next, st.Held = 0, nil
+	}
+	for _, f := range slices.Clone(st.Failed) {
+		if f.Tries < fileTries && f.AtMs <= now && !over() {
+			read(f.ID)
+		}
+	}
+	for range min(len(st.Held), heldRetries) {
 		if over() {
 			break
 		}
-		st := peers[m]
-		if st.Next < 0 && st.Hour != hour {
-			st = peerState{}
+		id := st.Held[0]
+		st.Held = st.Held[1:]
+		read(id)
+	}
+	if st.Next >= 0 && !over() {
+		ids, err := e.Peers.ClaimIndex(mine, base)
+		if err != nil {
+			e.log().Warn("peer's claim index", "peer", peer, "error", err)
+			return st
 		}
-		for range min(len(st.Held), heldRetries) {
-			if over() {
-				break
-			}
-			id := st.Held[0]
-			st.Held = st.Held[1:]
-			if !take(urls[m], id) {
-				st.Held = append(st.Held, id)
-			}
-		}
-		if st.Next >= 0 && !over() {
-			ids, err := e.Peers.ClaimIndex(ctx, urls[m])
-			if err != nil {
-				e.log().Warn("peer's claim index", "peer", m, "error", err)
-				continue
-			}
-			at := min(st.Next, len(ids))
-			for ; at < len(ids) && !over(); at++ {
-				if !take(urls[m], ids[at]) && !slices.Contains(st.Held, ids[at]) && len(st.Held) < maxHistory {
-					st.Held = append(st.Held, ids[at])
-				}
-			}
-			st.Next, st.Hour = at, hour
-			if at >= len(ids) {
-				st.Next = -1
+		st.Failed = slices.DeleteFunc(st.Failed, func(f failedFile) bool { return !slices.Contains(ids, f.ID) })
+		at := min(st.Next, len(ids))
+		for ; at < len(ids) && !over(); at++ {
+			if !slices.ContainsFunc(st.Failed, func(f failedFile) bool { return f.ID == ids[at] }) {
+				read(ids[at])
 			}
 		}
-		peers[m] = st
-		if err := e.save(proverPeers, peers); err != nil {
-			return err
+		st.Next, st.Hour = at, now/peerHour
+		if at >= len(ids) {
+			st.Next = -1
 		}
 	}
-	return nil
+	if slices.ContainsFunc(st.Failed, func(f failedFile) bool { return f.Tries >= fileTries }) {
+		e.alarm(AlarmPeerClaimsUnreadable, "peer", peer)
+	}
+	return st
 }
 
 // parseClaimFile is a peer's claim with the key that signed it. The file is untrusted: what it says of its signer is

@@ -1020,8 +1020,10 @@ or cannot be compared with it, is attributed, no member of the vault's set at th
 `false-claim-unattributed` stands. This includes an honest migration claimed through a wrapper while no trace is wired.
 
 A pause counts for `BondClear` from the first pause of its episode to its unpause, on Token and on the vault (a full
-level that runs out leaves the single level), for the relayer that opened it. A relay in Token's history whose outcome
-is not known is waited for, and a set's members are those Registry records for its nonce.
+level that runs out leaves the single level), for the relayer that opened it. Token's sets
+are Registry's records, never the relay calls of its history; a member's `pause` or `approveUnpause` without a state row
+is waited for at most 1,000 blocks. Each peer's claim files get their own share of a step's time and reads, the first
+peer rotating; a file that cannot be had after four tries raises `peer-claims-unreadable`.
 
 Alarms (`slash-withheld` is the watchdog's): `false-claim-differs`, `false-claim-unattributed`, `claim-ledger-full`,
 `bondclear-vault-differs`, `unbound-inert` (only the owner can act, with `lockBond`), `unbound-not-bound`.

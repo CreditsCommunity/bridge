@@ -32,6 +32,8 @@ const (
 	AlarmUnboundNotBound = "unbound-not-bound"
 
 	clearDelayMs = 30 * 86_400_000
+	// pausesPastMs is how far past the exit Token's history is read before a BondClear.
+	pausesPastMs = 86_400_000
 	clearHourMs  = 3_600_000
 	// clearsAStep bounds the leaving wallets one step checks, in turn; each at most once an hour.
 	clearsAStep = 8
@@ -86,7 +88,7 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	if custodySet.Nonce < exit {
 		return waiting("Custody's signer history is behind the exit")
 	}
-	keys, lifeStart, why, err := e.walletKeys(ctx, nodeWallet)
+	keys, members, lifeStart, why, err := e.walletKeys(ctx, nodeWallet)
 	if err != nil || why != "" {
 		return none, false, why, err
 	}
@@ -100,11 +102,12 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	if why, err := e.claimsOf(ctx, walk, keys); err != nil || why != "" {
 		return none, false, why, err
 	}
-	token, done, err := e.tokenPauses(ctx)
+	token, done, err := e.tokenPauses(ctx, members)
 	if err != nil {
 		return none, false, "", err
 	}
-	if !done {
+	// the wallet can open no pause once out of the set: its history is read well past that
+	if !done || token.Through < base-clearDelayMs+pausesPastMs {
 		return waiting("reading Token's history")
 	}
 	vault, done, err := e.vaultPauses(ctx)
@@ -124,8 +127,19 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	switch {
 	case len(token.Closed) >= maxPauses || len(vault.Closed) >= maxPauses:
 		return waiting("too many pauses to count")
-	case token.Open && token.Opener == nodeWallet || slices.Contains(token.pending, nodeWallet):
+	case e.View.TokenPause.Kind != 0 && e.View.TokenPause.HasBy && e.View.TokenPause.By == nodeWallet ||
+		slices.Contains(token.pending, nodeWallet):
 		return waiting("pause open on Token")
+	}
+	for _, x := range token.Open {
+		if x.Opener != nodeWallet {
+			continue
+		}
+		// Token says no pause of it is open: one that may have ended did, by its last approval at the latest
+		if !x.Maybe {
+			return waiting("pause open on Token")
+		}
+		spans = append(spans, pauseSpan{Wallet: nodeWallet, Start: x.Since, End: x.Last})
 	}
 	if vault.Open && slices.Contains(keys, vault.Opener) {
 		return waiting("pause open on the vault")
@@ -172,17 +186,21 @@ func (e *Env) vaultPast(ctx context.Context, exit uint64) (string, error) {
 
 // walletKeys are the keys of a node wallet that Custody's sets held, and when its last life began; why is set when one
 // of them has a false claim.
-func (e *Env) walletKeys(ctx context.Context, wallet [32]byte) (keys []common.Address, lifeStart int64, why string,
-	err error) {
+func (e *Env) walletKeys(ctx context.Context, wallet [32]byte) (keys []common.Address, members map[[32]byte]bool,
+	lifeStart int64, why string, err error) {
 	history, err := e.signerHistory(ctx)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, nil, 0, "", err
+	}
+	members = map[[32]byte]bool{wallet: true}
+	for _, h := range history {
+		members[h.NodeWallet] = true
 	}
 	life := -1
 	for _, h := range history {
 		k, ok, err := e.Ten.Bonds.Key(ctx, h.Signer)
 		if err != nil {
-			return nil, 0, "", fmt.Errorf("loops: %w", err)
+			return nil, nil, 0, "", fmt.Errorf("loops: %w", err)
 		}
 		bound := ok && k.NodeWallet == wallet
 		if h.NodeWallet != wallet && !bound || slices.Contains(keys, h.Signer) {
@@ -194,13 +212,13 @@ func (e *Env) walletKeys(ctx context.Context, wallet [32]byte) (keys []common.Ad
 		}
 		_, proven, err := e.Ten.Custody.FalseClaimOf(ctx, h.Signer)
 		if err != nil {
-			return nil, 0, "", fmt.Errorf("loops: %w", err)
+			return nil, nil, 0, "", fmt.Errorf("loops: %w", err)
 		}
 		if proven {
-			return nil, 0, "a key of it has a false claim", nil
+			return nil, nil, 0, "a key of it has a false claim", nil
 		}
 	}
-	return keys, lifeStart, "", nil
+	return keys, members, lifeStart, "", nil
 }
 
 // claimsOf is why the vault's claims do not clear keys: every one they signed must be Custody's payment.

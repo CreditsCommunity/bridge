@@ -69,6 +69,11 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	if err != nil {
 		return none, false, "", fmt.Errorf("loops: %w", err)
 	}
+	exit := uint64(bond.ExitNonce)
+	// a wallet missing from a set from before the exit may just not have joined it yet
+	if copySet.Nonce < exit {
+		return waiting("Bonds' set is behind the exit")
+	}
 	if slices.ContainsFunc(copySet.Members, func(m cert.Member) bool { return m.NodeWallet == nodeWallet }) {
 		return waiting("still a member of Bonds' set")
 	}
@@ -76,7 +81,6 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	if base > e.View.NowMs {
 		return waiting("not due: 30 days have not passed")
 	}
-	exit := uint64(bond.ExitNonce)
 	if why, err := e.vaultPast(ctx, exit); err != nil || why != "" {
 		return none, false, why, err
 	}
@@ -87,7 +91,7 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	if custodySet.Nonce < exit {
 		return waiting("Custody's signer history is behind the exit")
 	}
-	keys, members, lifeStart, why, err := e.walletKeys(ctx, nodeWallet)
+	keys, lifeStart, why, err := e.walletKeys(ctx, nodeWallet)
 	if err != nil || why != "" {
 		return none, false, why, err
 	}
@@ -101,7 +105,7 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 	if why, err := e.claimsOf(ctx, walk, keys); err != nil || why != "" {
 		return none, false, why, err
 	}
-	token, done, err := e.tokenPauses(ctx, members)
+	token, done, err := e.tokenPauses(ctx)
 	if err != nil {
 		return none, false, "", err
 	}
@@ -109,7 +113,7 @@ func BondClearOf(ctx context.Context, e *Env, nodeWallet [32]byte) (cert.Fact, b
 		return waiting("reading Token's history")
 	}
 	// while Token holds it, it can open a pause: once out, those it opened are all in what was read
-	if token.Members == nil || slices.Contains(token.Members, nodeWallet) {
+	if token.Members == nil || token.Set < exit || slices.Contains(token.Members, nodeWallet) {
 		return waiting("Token's set still holds it")
 	}
 	// what the vault's events say of it is complete only past its removal
@@ -185,21 +189,17 @@ func (e *Env) vaultPast(ctx context.Context, exit uint64) (string, error) {
 
 // walletKeys are the keys of a node wallet that Custody's sets held, and when its last life began; why is set when one
 // of them has a false claim.
-func (e *Env) walletKeys(ctx context.Context, wallet [32]byte) (keys []common.Address, members map[[32]byte]bool,
-	lifeStart int64, why string, err error) {
+func (e *Env) walletKeys(ctx context.Context, wallet [32]byte) (keys []common.Address, lifeStart int64, why string,
+	err error) {
 	history, err := e.signerHistory(ctx)
 	if err != nil {
-		return nil, nil, 0, "", err
-	}
-	members = map[[32]byte]bool{wallet: true}
-	for _, h := range history {
-		members[h.NodeWallet] = true
+		return nil, 0, "", err
 	}
 	life := -1
 	for _, h := range history {
 		k, ok, err := e.Ten.Bonds.Key(ctx, h.Signer)
 		if err != nil {
-			return nil, nil, 0, "", fmt.Errorf("loops: %w", err)
+			return nil, 0, "", fmt.Errorf("loops: %w", err)
 		}
 		bound := ok && k.NodeWallet == wallet
 		if h.NodeWallet != wallet && !bound || slices.Contains(keys, h.Signer) {
@@ -211,13 +211,13 @@ func (e *Env) walletKeys(ctx context.Context, wallet [32]byte) (keys []common.Ad
 		}
 		_, proven, err := e.Ten.Custody.FalseClaimOf(ctx, h.Signer)
 		if err != nil {
-			return nil, nil, 0, "", fmt.Errorf("loops: %w", err)
+			return nil, 0, "", fmt.Errorf("loops: %w", err)
 		}
 		if proven {
-			return nil, nil, 0, "a key of it has a false claim", nil
+			return nil, 0, "a key of it has a false claim", nil
 		}
 	}
-	return keys, members, lifeStart, "", nil
+	return keys, lifeStart, "", nil
 }
 
 // claimsOf is why the vault's claims do not clear keys: every one they signed must be Custody's payment.

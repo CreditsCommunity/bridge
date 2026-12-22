@@ -1023,8 +1023,8 @@ A pause counts for `BondClear` from the first pause of its episode to its unpaus
 level that runs out leaves the single level), for the relayer that opened it. Token's pause is
 replayed from the successful calls of its history (sets applied, pauses, approvals), so the end of an episode is the time
 of one call, whenever it is read; a set's members are Registry's record of it. The replay stops at the first call still
-open, a `relay` or a member's `pause` or approval, and one without a state row is waited for at most 1,000 blocks. No
-`BondClear` is signed while Token's set still holds the wallet, or before the vault is read past its removal.
+open (a `relay`, or a `pause` or approval of a wallet of any set Token may hold), and one without a state row is waited for at most 1,000 blocks. No
+`BondClear` is signed while a copy's set is older than the exit or still holds the wallet, or before the vault is read past its removal.
 
 Each peer's claim files get their own share of a step's time and reads, the first
 peer rotating; a file that cannot be had after four tries raises `peer-claims-unreadable`.

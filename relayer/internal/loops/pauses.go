@@ -27,6 +27,8 @@ const (
 	tokenPausePages                      = 20
 	// maxPauses bounds the closed pauses kept; past it no BondClear is signed.
 	maxPauses = 4096
+	// setsAStep bounds the set records one call reads.
+	setsAStep = 64
 )
 
 // pauseSpan is a closed pause and who opened it: a node wallet on Token, a signer key on the vault. Times are ms.
@@ -192,11 +194,40 @@ func (e *Env) replayPause(ctx context.Context, st *tokenPauses, c credits.Contra
 	return nil
 }
 
+// possibleMembers are the wallets of every set Token may hold: the one it holds in st and Registry's records from that
+// one to the latest. all is false when one of them cannot be read.
+func (e *Env) possibleMembers(ctx context.Context, st *tokenPauses) (wallets [][32]byte, all bool, err error) {
+	latest, ok, err := e.Ten.Registry.SignerSetRecord(ctx, -1)
+	if err != nil {
+		return nil, false, fmt.Errorf("loops: %w", err)
+	}
+	from := uint64(0)
+	if st.Members != nil {
+		from = st.Set
+	}
+	wallets = slices.Clone(st.Members)
+	if !ok || latest.Nonce < from || latest.Nonce-from >= setsAStep {
+		return wallets, false, nil
+	}
+	all = true
+	for n := from; n <= latest.Nonce; n++ {
+		rec, ok, err := e.Ten.Registry.SignerSetRecord(ctx, int64(n))
+		if err != nil {
+			return nil, false, fmt.Errorf("loops: %w", err)
+		}
+		all = all && ok && rec.Kept
+		for _, m := range rec.Members {
+			wallets = append(wallets, m.NodeWallet)
+		}
+	}
+	return wallets, all, nil
+}
+
 // tokenPauses reads on in Token's history; complete once it is read down to the newest row. It replays up to the first
 // call still open that can change the answer and keeps that place: the wait for a call is at most
-// credits.GiveUpBlocks, after which one without a state row changed nothing. members are the wallets whose calls are
-// waited for.
-func (e *Env) tokenPauses(ctx context.Context, members map[[32]byte]bool) (*tokenPauses, bool, error) {
+// credits.GiveUpBlocks, after which one without a state row changed nothing. A pause or approval is waited for unless
+// its wallet is in no set Token may hold.
+func (e *Env) tokenPauses(ctx context.Context) (*tokenPauses, bool, error) {
 	st := &tokenPauses{}
 	if err := e.load(tokenPausesReport, st); err != nil {
 		return nil, false, err
@@ -214,11 +245,15 @@ func (e *Env) tokenPauses(ctx context.Context, members map[[32]byte]bool) (*toke
 	if !scan.Complete {
 		return st, false, nil
 	}
+	members, all, err := e.possibleMembers(ctx, st)
+	if err != nil {
+		return nil, false, err
+	}
 	before := func(a, b credits.TxID) bool { return a.Seq < b.Seq || a.Seq == b.Seq && a.Index < b.Index }
 	var first *credits.TxID
 	for _, p := range scan.Pending {
 		// anyone may relay, only a member may pause or approve
-		if p.Method != "relay" && !members[p.Source] {
+		if all && p.Method != "relay" && !slices.Contains(members, p.Source) {
 			continue
 		}
 		// without a state row GiveUpBlocks after it, it changed nothing; measured against the chain, not the history,

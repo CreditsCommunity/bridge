@@ -2,7 +2,6 @@ package loops_test
 
 import (
 	"context"
-	"math/big"
 	"slices"
 	"strconv"
 	"sync"
@@ -12,7 +11,6 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
-	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 )
 
@@ -28,26 +26,6 @@ func applicantCluster(t *testing.T, spares int) *cluster {
 	return c
 }
 
-// apply makes identity i an applicant of Registry.
-func (c *cluster) apply(t *testing.T, i int) uint64 {
-	t.Helper()
-	id := c.W.Identities[i]
-	chain := new(big.Int).SetUint64(c.W.ChainID())
-	nonce, err := c.W.Registry(i).ApplyNonce(ctx, id.NodeWallet)
-	must(t, err)
-	d := eip712.Digest(eip712.BindDomain(chain), eip712.Bind{NodeWallet: id.NodeWallet, EvmWallet: id.Wallet.Address(),
-		EvmSigner: id.Signer.Address(), CsReturn: id.CsReturn, ChainID: chain, CreditsContract: c.W.Bridge(), Nonce: nonce})
-	ws, err := id.Wallet.SignDigest(d)
-	must(t, err)
-	ss, err := id.Signer.SignDigest(d)
-	must(t, err)
-	out, err := c.W.Registry(i).ApplyRelayer(ctx, contracts.Application{EvmWallet: id.Wallet.Address(),
-		EvmSigner: id.Signer.Address(), CsReturn: id.CsReturn, SignatureURL: "https://r.example/s",
-		NodeAPI: "https://r.example:9090", Version: "0.1.0", WalletSig: ws, SignerSig: ss})
-	must(t, err)
-	return out
-}
-
 // relayStatus carries the RelayerStatus fields to Attest, signed by three members.
 func (c *cluster) relayStatus(t *testing.T, s cert.StatusValues) error {
 	t.Helper()
@@ -55,16 +33,6 @@ func (c *cluster) relayStatus(t *testing.T, s cert.StatusValues) error {
 	must(t, err)
 	_, err = c.W.Attest(0).Relay(ctx, c.W.Sign(f, 0, 1, 2))
 	return err
-}
-
-func (c *cluster) statusOf(t *testing.T, i int) cert.StatusValues {
-	t.Helper()
-	s, ok, err := c.W.Registry(0).RelayerStatus(ctx, c.W.Identities[i].NodeWallet)
-	must(t, err)
-	if !ok {
-		t.Fatal("no status of", i)
-	}
-	return s
 }
 
 func idText(id uint64) string { return strconv.FormatUint(id, 10) }

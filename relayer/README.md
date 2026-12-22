@@ -357,8 +357,10 @@ during a single pause only kind 0 below 1,000 USDC, the rest after it.
 - Peers are asked all at once (`publish.Ask`), until there are enough signatures, 5 s each and 15 s for a whole
   step; one that did not answer is not asked again in that step. A step works on at most 16 claims, oldest first
   from where the last one stopped, so that claims that never complete hold up no other. `BurnStep` and
-  `WithdrawalStep` take on no further record after 30 s; a record that left Token may first be replayed, which the
-  executor bounds at an hour, plus 15 s for the peers' copies.
+  `WithdrawalStep` take on no further record after 30 s; a record that left Token is replayed in the background, and
+  both steps wait at its id while the archive answers `ErrReplaying`.
+- What is no longer needed is dropped: the first sight of a record once it is signed and passed, and, a few each
+  step (`MigrationClaimsStep`), the claims the vault has paid leave the unpaid list; what was signed stays.
 
 ## Vault reader and submitter
 
@@ -432,6 +434,14 @@ also Tally's digests and Registry's signer sets). A record is kept at first sigh
 served, published or signed until the block of first sight (from a replay: the block of the state the creating call
 wrote) is `confirmations` deep and the record is unchanged. Final records go to `archive/<source>/<id>.json`.
 
+**Replays run in the background.** `Get` (and `Step`, for records that left a contract unseen) starts one and goes
+on: `Get` answers `ErrReplaying`, which is no failure, and a later call finds the records. One replay per contract
+at a time (one executor, so contracts wait their turn); it reads every evicted record from the first one still
+missing. A replayed record is stored as not final and made final by the `Step` that finds its block deep and
+unchanged. The outcome of a failed replay stands for a minute. A source still waiting after the relay SLA (1 h)
+raises `replay-late`. `Progress` lists the running replays (contract, transactions done, since when); `Close` stops
+them.
+
 A record that left its contract is accepted only from a **replay**: the deployed byte code, run again on the
 contract's whole history. A peer's copy never replaces it. The replay stops with an error, and nothing is taken
 from it, when
@@ -473,12 +483,18 @@ from a replay, unless `replay.allow_unconfined = true`; then it runs unconfined 
 `replay-unconfined`. With Landlock but no TCP rules (before 6.7) it runs with the files confined and the same
 alarm.
 
-Not covered, and left to the operator: Landlock TCP rules name ports, not addresses, so a host elsewhere could be
-reached on the stub's port number; UDP is not restricted; any local user can connect to
-`replay.port` while a replay runs (the executor has no authentication). An egress firewall rule for the relayer
-user and a relayer host without other users close these. The relayer checks that the listener on the port is its
-own process and bound to the loopback address only, which needs the community executor
-(`contract.executor.host`).
+The node's own executor runs third-party code on the same host, and that code reaches the loopback. So the
+relayer checks in `/proc/net/tcp` and `tcp6` that the listener on `replay.port` is its own child (and bound to the
+loopback only, which needs the community executor's `contract.executor.host`), that the other end of the one
+connection it keeps to it is the child too, and it closes every connection to its stub of the node that is not the
+child's. Access ids are random; a request that names another one is refused and forgotten.
+
+Not covered, and left to the operator: any local process can still connect to `replay.port` while a replay runs and
+have the executor run its own byte code, confined as above (the executor has no authentication; what it does there
+reaches neither the replay's connection nor its access ids, short of a flaw of the JVM or of the executor's
+sandbox); UDP is not restricted; Landlock TCP rules name ports, not addresses, so a host elsewhere could be
+reached on the stub's port number. An egress firewall rule for the relayer user and a rule that lets only that user
+connect to `replay.port` close these.
 
 The wiring gives the replayer the paths to keep away (`archive.WithProtected(archive.ProtectedPaths(cfg))`);
 without `keys.dir` among them it starts no executor.

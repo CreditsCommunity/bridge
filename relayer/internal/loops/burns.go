@@ -59,7 +59,9 @@ func BurnStep(ctx context.Context, e *Env) error {
 	// a record that left Token may have to be replayed: the budget is checked between them
 	for id := cursor; id-cursor < burnScan && e.Clock.Now().Sub(start) <= stepBudget; id++ {
 		rec, err := e.Records.Get(ctx, archive.Burns, id)
-		if errors.Is(err, archive.ErrNotFound) || errors.Is(err, archive.ErrNotFinal) {
+		// one being replayed is waited for at this id
+		if errors.Is(err, archive.ErrNotFound) || errors.Is(err, archive.ErrNotFinal) ||
+			errors.Is(err, archive.ErrReplaying) {
 			return nil
 		}
 		if err != nil {

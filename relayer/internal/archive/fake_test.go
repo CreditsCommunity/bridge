@@ -321,6 +321,8 @@ type world struct {
 	pruned          int // rows the node no longer has, the oldest
 	onPage          func(page int)
 	pages           int
+	forks           map[int64]byte // blocks replaced
+	gate            chan struct{}  // when set, an executor starts once it is closed
 }
 
 func newWorld(target cert.Target) *world {
@@ -406,7 +408,7 @@ func (w *world) Block(_ context.Context, seq int64) (credits.Block, error) {
 	if !ok {
 		return credits.Block{}, credits.ErrNotFound
 	}
-	return credits.Block{Seq: seq, TimeMs: ms}, nil
+	return credits.Block{Seq: seq, TimeMs: ms, Hash: []byte{byte(seq), byte(seq >> 8), w.forks[seq]}}, nil
 }
 
 func (w *world) ContractTxs(_ context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
@@ -452,7 +454,14 @@ func (w *world) replayer(opts ...ReplayerOption) *Replayer {
 		cert.TargetExchange: "exchange"}[w.target]
 	r := NewReplayer(config.ReplayCfg{Classes: map[string]string{name: sum}}, w,
 		append([]ReplayerOption{WithTargets(map[cert.Target][32]byte{w.target: w.contract})}, opts...)...)
-	r.start = func(context.Context, [32]byte, []*general.ByteCodeObject) (engine, error) {
+	r.start = func(ctx context.Context, _ [32]byte, _ []*general.ByteCodeObject) (engine, error) {
+		if w.gate != nil {
+			select {
+			case <-w.gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		w.engines++
 		return &fakeEngine{w: w}, nil
 	}

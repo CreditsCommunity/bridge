@@ -552,6 +552,9 @@ func (r *Replayer) run(ctx context.Context, s *replayState, contract [32]byte, s
 		}
 	}
 	for s.n < uint64(len(in)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		t := in[s.n]
 		if !t.resolved {
 			return fmt.Errorf("%w: %d.%d", ErrUnresolved, t.tx.ID.Seq, t.tx.ID.Index)

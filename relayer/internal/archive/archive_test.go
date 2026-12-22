@@ -187,9 +187,21 @@ func (r *rig) open() {
 		Alarm:    func(name string, _ bool, _ string) { r.alarms = append(r.alarms, name) }})
 }
 
+// step is a Step and the replays it started.
 func (r *rig) step() {
 	r.t.Helper()
 	must(r.t, r.a.Step(context.Background(), depth{r.w}))
+	r.a.wg.Wait()
+}
+
+// try is Get once no replay is running.
+func (r *rig) try(src Source, id uint64) (Record, error) {
+	rec, err := r.a.Get(context.Background(), src, id)
+	if errors.Is(err, ErrReplaying) {
+		r.a.wg.Wait()
+		rec, err = r.a.Get(context.Background(), src, id)
+	}
+	return rec, err
 }
 
 // settle archives everything and lets it become final.
@@ -219,7 +231,12 @@ func (r *rig) leaf(rec Record) [32]byte {
 
 func (r *rig) get(src Source, id uint64) Record {
 	r.t.Helper()
-	rec, err := r.a.Get(context.Background(), src, id)
+	rec, err := r.try(src, id)
+	if errors.Is(err, ErrNotFinal) { // a replayed record becomes final at the next Step
+		must(r.t, r.a.Step(context.Background(), depth{r.w}))
+		r.a.wg.Wait()
+		rec, err = r.try(src, id)
+	}
 	must(r.t, err)
 	if rec.ID != id || rec.Source != src || !rec.Final {
 		r.t.Fatalf("%s %d: %+v", src, id, rec)
@@ -362,7 +379,7 @@ func rebuilt(r *rig, src Source, from, to uint64) []Record {
 	r.t.Helper()
 	want := map[uint64][32]byte{}
 	for id := from; id <= to; id++ {
-		rec, err := r.a.Get(context.Background(), src, id)
+		rec, err := r.try(src, id)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
@@ -460,7 +477,7 @@ func TestRebuildStartsAtACheckpointBeforeTheRecords(t *testing.T) {
 		r.step() // archives the snapshot of the hour
 	}
 	r.settle()
-	_, err := r.a.Rebuild(context.Background(), Burns, 0, 5)
+	_, err := r.a.Rebuild(context.Background(), Burns, 0, 500) // leaves checkpoints on the way
 	must(t, err)
 	r.w.executed = nil
 	got, err := r.a.Rebuild(context.Background(), Burns, 450, 460)
@@ -479,9 +496,31 @@ func TestRebuildOfARecordThatDoesNotExist(t *testing.T) {
 	}
 }
 
+// Nothing above the last id asked is read, compared or stored, and the replay ends there.
+func TestRebuildStopsAtTheLastIDAsked(t *testing.T) {
+	r := newRig(t, cert.TargetToken)
+	archived(r, 6, func(int) { burns(r.w, 100) })
+	// what lies outside the range is not looked at
+	r.w.state.Burns[len(r.w.state.Burns)-1].Amount++
+	r.urls = []string{"https://bad.example"}
+	r.peers.serve(t, r.urls[0], Burns, 200, contracts.BurnRecord{ID: 200, Amount: 1})
+	r.wipe()
+	r.w.executed = nil
+	got, err := r.a.Rebuild(context.Background(), Burns, 0, 10)
+	must(t, err)
+	if len(got) != 11 || len(r.w.executed) != 11 {
+		t.Errorf("%d records, %d transactions executed, want 11 and 11", len(got), len(r.w.executed))
+	}
+	for _, id := range []uint64{11, 99, 599} {
+		if _, _, _, ok, err := r.st.Record("burns", id); err != nil || ok {
+			t.Errorf("burn %d stored (%v)", id, err)
+		}
+	}
+}
+
 func TestRebuildMismatchAlarm(t *testing.T) {
 	cases := map[string]func(r *rig){
-		"a record the source keeps": func(r *rig) { r.w.state.Burns[400].Amount++ },
+		"a record the source keeps": func(r *rig) { r.w.state.Burns[2].Amount++ }, // burn 90: the first kept is 88
 		"a record the contract never made": func(r *rig) {
 			r.w.state.Burns = r.w.state.Burns[:len(r.w.state.Burns)-1]
 		},
@@ -514,7 +553,11 @@ func TestRebuildMismatchAlarm(t *testing.T) {
 			archived(r, 6, func(int) { burns(r.w, 100) })
 			alter(r)
 			r.alarms = nil
-			got, err := r.a.Rebuild(context.Background(), Burns, 0, 10)
+			last := uint64(100)
+			if name == "a record the contract never made" {
+				last = 599
+			}
+			got, err := r.a.Rebuild(context.Background(), Burns, 0, last)
 			if !errors.Is(err, ErrRebuildMismatch) || got != nil {
 				t.Fatalf("got %d records, %v", len(got), err)
 			}
@@ -546,7 +589,7 @@ func TestArchiveGapOnlyWhenHistoryUnreadable(t *testing.T) {
 			// a peer alone is not enough: nothing confirms its copy
 			r.urls = []string{"https://peer.example"}
 			r.peers.serve(t, r.urls[0], Burns, 3, contracts.BurnRecord{ID: 3})
-			_, err := r.a.Get(context.Background(), Burns, 3)
+			_, err := r.try(Burns, 3)
 			if !errors.Is(err, ErrArchiveGap) || !slices.Contains(r.alarms, AlarmArchiveGap) {
 				t.Errorf("got %v, alarms %v", err, r.alarms)
 			}

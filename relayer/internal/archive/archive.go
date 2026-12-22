@@ -13,6 +13,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -201,9 +202,12 @@ type Options struct {
 	Contracts map[cert.Target][32]byte
 	PeerURLs  func() []string
 	Alarm     func(name string, critical bool, details string)
+	SLA       time.Duration    // the relay SLA, after which a replay that is still wanted raises an alarm; 1 h if zero
+	Now       func() time.Time // time.Now if nil
 }
 
-// Archive is the relayer's archive. It is safe for concurrent use; one operation runs at a time.
+// Archive is the relayer's archive. It is safe for concurrent use; one operation runs at a time, and the
+// replays run beside them. Close it to stop them.
 type Archive struct {
 	st       StoreAPI
 	pub      *publish.Publisher
@@ -213,6 +217,17 @@ type Archive struct {
 	replayer *Replayer
 	mu       sync.Mutex
 	depth    Depth // of the last Step; nil makes nothing final
+
+	ctx     context.Context // of the replays
+	stop    context.CancelFunc
+	wg      sync.WaitGroup
+	closed  bool
+	jobs    map[cert.Target]*job
+	pending map[recordKey]replayedRecord
+	wanted  map[Source]time.Time // since when a source waits for a replay that has not given its records
+
+	alarmMu sync.Mutex
+	alarms  []alarm
 }
 
 // New is the archive on st. It gives the replayer its checkpoints, its snapshots and the contracts.
@@ -223,15 +238,23 @@ func New(st StoreAPI, pub *publish.Publisher, peers publish.PeerFetcher, ten fun
 	if o.PeerURLs == nil {
 		o.PeerURLs = func() []string { return nil }
 	}
-	a := &Archive{st: st, pub: pub, peers: peers, ten: ten, o: o, replayer: o.Replayer}
+	if o.SLA <= 0 {
+		o.SLA = relaySLA
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	a := &Archive{st: st, pub: pub, peers: peers, ten: ten, o: o, replayer: o.Replayer, jobs: map[cert.Target]*job{},
+		pending: map[recordKey]replayedRecord{}, wanted: map[Source]time.Time{}}
+	a.ctx, a.stop = context.WithCancel(context.Background())
 	if r := o.Replayer; r != nil {
-		r.store, r.snapshots, r.targets, r.alarm = st, a.snapshot, o.Contracts, o.Alarm
+		r.store, r.snapshots, r.targets, r.alarm = st, a.snapshot, o.Contracts, a.raise
 	}
 	return a
 }
 
 func (a *Archive) mismatch(details string) error {
-	a.o.Alarm(AlarmRebuildMismatch, true, details)
+	a.raise(AlarmRebuildMismatch, true, details)
 	return fmt.Errorf("%w: %s", ErrRebuildMismatch, details)
 }
 
@@ -475,12 +498,14 @@ func (a *Archive) has(src Source) bool {
 }
 
 // Step reads the new records of every source: each is kept at first sight as not final, and again as final,
-// and published, once it is deep. It goes on with the other sources when one fails.
+// and published, once it is deep. It goes on with the other sources when one fails. It never waits for a replay.
 func (a *Archive) Step(ctx context.Context, e Depth) error {
+	defer a.flush()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.depth = e
-	errs := []error{a.keepSnapshots(ctx)}
+	a.late()
+	errs := []error{a.keepSnapshots(ctx), a.finalize(ctx)}
 	for _, src := range []Source{Burns, Credits, Debits, Orders, FalseClaims, Digests, SignerSets} {
 		if !a.has(src) {
 			continue
@@ -550,7 +575,7 @@ func (a *Archive) stepList(ctx context.Context, src Source) error {
 			break
 		}
 		if first := l[0].ID; first > next && gapErr == nil {
-			gapErr = a.fill(ctx, src, next, first-1)
+			gapErr = a.fill(src, next, first-1)
 		}
 		for i, r := range l {
 			if r.ID < next || i > 0 && r.ID != l[i-1].ID+1 {
@@ -569,44 +594,32 @@ func (a *Archive) stepList(ctx context.Context, src Source) error {
 	return errors.Join(gapErr, a.advance(src, cursor))
 }
 
-// fill takes the records from..to, which the store does not hold as final, from the history.
-func (a *Archive) fill(ctx context.Context, src Source, from, to uint64) error {
+// held reports that the store has id as final, or that a replay has given it and it waits for its depth.
+func (a *Archive) held(src Source, id uint64) (bool, error) {
+	if _, ok := a.pending[recordKey{src, id}]; ok {
+		return true, nil
+	}
+	_, _, final, _, err := a.st.Record(storeName(src), id)
+	return final, err
+}
+
+// fill has the records from..to replayed, those the store does not have yet.
+func (a *Archive) fill(src Source, from, to uint64) error {
 	for ; from <= to; from++ {
-		_, _, final, ok, err := a.st.Record(storeName(src), from)
+		ok, err := a.held(src, from)
 		if err != nil {
 			return err
 		}
-		if !ok || !final {
+		if !ok {
 			break
 		}
 	}
 	if from > to {
 		return nil
 	}
-	// a longer gap is filled over the next steps
-	to = min(to, from+maxRebuild-1)
-	l, err := a.rebuild(ctx, src, from, to, false)
-	if err != nil {
+	// a longer gap is filled by the replays after this one
+	if err := a.request(src, from, from, min(to, from+maxRebuild-1)); !errors.Is(err, ErrReplaying) {
 		return err
-	}
-	return a.keepReplayed(l)
-}
-
-// keepReplayed stores records of a replay, which knows their blocks.
-func (a *Archive) keepReplayed(l []Record) error {
-	for i := range l {
-		l[i].Final = a.depth != nil && a.depth.SafeToSign(l[i].Seq)
-		old, ok, err := a.stored(l[i].Source, l[i].ID)
-		if err != nil {
-			return err
-		}
-		if ok && old.Final {
-			l[i].Final = true // the same record (rebuild compared them)
-			continue
-		}
-		if err := a.keep(l[i], l[i].Final); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -669,9 +682,18 @@ func (a *Archive) stepClaims(ctx context.Context) error {
 			} else if !later {
 				break
 			}
-			if err := a.fill(ctx, FalseClaims, next, next); err != nil {
+			first := next + 1
+			for ; first < next+256; first++ {
+				if _, kept, err := a.one(ctx, FalseClaims, first); err != nil {
+					return err
+				} else if kept {
+					break
+				}
+			}
+			if err := a.fill(FalseClaims, next, first-1); err != nil {
 				return err
 			}
+			next = first - 1
 			continue
 		}
 		if r.Seq, err = a.head(ctx); err != nil {
@@ -748,9 +770,11 @@ func (a *Archive) stepSets(ctx context.Context) error {
 // ---- Get ----------------------------------------------------------------------------------------------------
 
 // Get is a final record: from the store, else, once it left its contract, from a replay of the contract's
-// history, which a peer's copy never replaces (a copy that differs is refused). ErrNotFinal is a record that
-// exists and may not be used yet; ErrArchiveGap one that only a history the node does not give could show.
+// history, which a peer's copy never replaces (a copy that differs is refused). The replay runs on its own:
+// ErrReplaying is a record it is reading. ErrNotFinal is a record that exists and may not be used yet;
+// ErrArchiveGap one that only a history the node does not give could show.
 func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error) {
+	defer a.flush()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var none Record
@@ -777,9 +801,11 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 	if err != nil {
 		return none, err
 	}
-	if live {
+	if _, waiting := a.pending[recordKey{src, id}]; live || waiting {
 		return none, ErrNotFinal // Step keeps it, and makes it final once it is deep
 	}
+	// one replay reads all the records that left the contract: from the first the archive still lacks
+	from, to := id, id
 	switch src {
 	case Burns, Credits, Debits:
 		l, err := a.live(ctx, src, id)
@@ -789,19 +815,20 @@ func (a *Archive) Get(ctx context.Context, src Source, id uint64) (Record, error
 		if len(l) == 0 {
 			return none, ErrNotFound
 		}
+		cursor, err := a.st.Cursor(cursorName(src))
+		if err != nil {
+			return none, err
+		}
+		for from = max(min(cursor, id), id-min(id, maxRebuild-1)); from < id; from++ {
+			if held, err := a.held(src, from); err != nil {
+				return none, err
+			} else if !held {
+				break
+			}
+		}
+		if first := l[0].ID; first > id {
+			to = min(first-1, from+maxRebuild-1)
+		}
 	}
-	l, err := a.rebuild(ctx, src, id, id, false)
-	if err != nil {
-		return none, err
-	}
-	if len(l) == 0 {
-		return none, ErrNotFound
-	}
-	if err := a.keepReplayed(l); err != nil {
-		return none, err
-	}
-	if !l[0].Final {
-		return none, ErrNotFinal
-	}
-	return l[0], nil
+	return none, a.request(src, id, from, to)
 }

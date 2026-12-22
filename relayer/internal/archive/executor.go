@@ -5,11 +5,13 @@ package archive
 // directory, limits on time and memory, its own process group and is killed with the relayer.
 
 import (
-	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,55 +44,103 @@ var ErrExecutor = errors.New("archive: the replay executor")
 
 // nodeStub answers what the executor asks its node. The contracts of the bridge ask only the block time and
 // send transactions, which the executor itself returns; anything else would make the replay differ from the
-// chain, and fails it.
+// chain, and fails it. Access ids are random and each request counts against the one it names: what names
+// another is refused and forgotten.
 type nodeStub struct {
 	mu       sync.Mutex
-	times    map[int64]int64 // access id of a call -> its block time
+	current  int64
+	time     *int64 // the block time of the current access id; nil for a getter
 	violated string
 }
 
 func ok() *general.APIResponse { return &general.APIResponse{} }
 
-func (s *nodeStub) refuse(what string) *general.APIResponse {
+func unavailable() *general.APIResponse {
+	return &general.APIResponse{Code: 1, Message: "not available in a replay"}
+}
+
+// refuse records what against the access id, if it is the current one.
+func (s *nodeStub) refuse(id int64, what string) *general.APIResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.violated = what
-	return &general.APIResponse{Code: 1, Message: "not available in a replay"}
+	if id == s.current && id != 0 {
+		s.violated = what
+	}
+	return unavailable()
+}
+
+// refuseCurrent is refuse for the requests that name no access id.
+func (s *nodeStub) refuseCurrent(what string) *general.APIResponse {
+	s.mu.Lock()
+	id := s.current
+	s.mu.Unlock()
+	return s.refuse(id, what)
 }
 
 func (s *nodeStub) GetDateTime(_ context.Context, id general.AccessID) (*apiexec.GetDateTimeResult_, error) {
 	s.mu.Lock()
-	ms, found := s.times[int64(id)]
-	s.mu.Unlock()
-	if !found { // a getter has no block, as on the node
+	defer s.mu.Unlock()
+	if int64(id) != s.current || s.time == nil { // a getter has no block, as on the node
 		return &apiexec.GetDateTimeResult_{Status: &general.APIResponse{Code: 1, Message: "Failure: "}}, nil
 	}
-	return &apiexec.GetDateTimeResult_{Status: ok(), Timestamp: ms}, nil
+	return &apiexec.GetDateTimeResult_{Status: ok(), Timestamp: *s.time}, nil
 }
 
 func (s *nodeStub) SendTransaction(context.Context, general.AccessID, *api.Transaction) (*apiexec.SendTransactionResult_, error) {
 	return &apiexec.SendTransactionResult_{Status: ok()}, nil
 }
 
-func (s *nodeStub) GetSeed(context.Context, general.AccessID) (*apiexec.GetSeedResult_, error) {
-	return &apiexec.GetSeedResult_{Status: s.refuse("a seed")}, nil
+func (s *nodeStub) GetSeed(_ context.Context, id general.AccessID) (*apiexec.GetSeedResult_, error) {
+	return &apiexec.GetSeedResult_{Status: s.refuse(int64(id), "a seed")}, nil
 }
 
-func (s *nodeStub) SmartContractGet(context.Context, general.AccessID, general.Address) (*apiexec.SmartContractGetResult_, error) {
-	return &apiexec.SmartContractGetResult_{Status: s.refuse("another contract")}, nil
+func (s *nodeStub) SmartContractGet(_ context.Context, id general.AccessID, _ general.Address) (*apiexec.SmartContractGetResult_, error) {
+	return &apiexec.SmartContractGetResult_{Status: s.refuse(int64(id), "another contract")}, nil
 }
 
-func (s *nodeStub) WalletIdGet(context.Context, general.AccessID, general.Address) (*api.WalletIdGetResult_, error) {
-	return &api.WalletIdGetResult_{Status: s.refuse("a wallet id")}, nil
+func (s *nodeStub) WalletIdGet(_ context.Context, id general.AccessID, _ general.Address) (*api.WalletIdGetResult_, error) {
+	return &api.WalletIdGetResult_{Status: s.refuse(int64(id), "a wallet id")}, nil
 }
 
 func (s *nodeStub) WalletBalanceGet(context.Context, general.Address) (*api.WalletBalanceGetResult_, error) {
-	return &api.WalletBalanceGetResult_{Status: s.refuse("a balance"), Balance: &general.Amount{}}, nil
+	return &api.WalletBalanceGetResult_{Status: s.refuseCurrent("a balance"), Balance: &general.Amount{}}, nil
 }
 
 func (s *nodeStub) PoolGet(context.Context, int64) (*apiexec.PoolGetResult_, error) {
-	return &apiexec.PoolGetResult_{Status: s.refuse("a block")}, nil
+	return &apiexec.PoolGetResult_{Status: s.refuseCurrent("a block")}, nil
 }
+
+// childOnly is the stub's listener: a connection that is not the executor's is closed before it is read.
+type childOnly struct {
+	*thrift.TServerSocket
+	started <-chan struct{} // closed once pid is set
+	pid     *int
+}
+
+func (c childOnly) Accept() (thrift.TTransport, error) {
+	for {
+		t, err := c.TServerSocket.Accept()
+		if err != nil {
+			return nil, err
+		}
+		<-c.started
+		if sock, is := t.(*thrift.TSocket); is && c.ours(sock.Conn()) {
+			return t, nil
+		}
+		_ = t.Close()
+	}
+}
+
+func (c childOnly) ours(conn net.Conn) bool {
+	peer, err1 := netip.ParseAddrPort(conn.RemoteAddr().String())
+	local, err2 := netip.ParseAddrPort(conn.LocalAddr().String())
+	return *c.pid > 0 && err1 == nil && err2 == nil && ownsSocket(*c.pid, unmap(peer), unmap(local)) == nil
+}
+
+func unmap(a netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(a.Addr().Unmap(), a.Port()) }
+
+// dialExecutor opens the connection to the executor that is kept; a test replaces it.
+var dialExecutor = func(addr string) (net.Conn, error) { return net.DialTimeout("tcp", addr, 5*time.Second) }
 
 type executorEngine struct {
 	work     string
@@ -102,7 +152,11 @@ type executorEngine struct {
 	done     <-chan struct{}
 	trans    thrift.TTransport
 	client   *executor.ContractExecutorClient
-	accessID int64
+	stubPort int
+	// the stub accepts nothing before started is closed, and only from pid
+	pid     int
+	started chan struct{}
+	unwatch func() bool
 }
 
 func freePort() (int, error) {
@@ -154,8 +208,7 @@ func startExecutor(ctx context.Context, cfg config.ReplayCfg, protected Protecte
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
 	}
-	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{times: map[int64]int64{}},
-		accessID: 1000}
+	e := &executorEngine{work: work, contract: contract, code: code, stub: &nodeStub{}, started: make(chan struct{})}
 	if err := e.start(ctx, cfg, protected, alarm, port); err != nil {
 		e.Close()
 		return nil, fmt.Errorf("%w: %w", ErrExecutor, err)
@@ -182,7 +235,12 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 		return err
 	}
 	stubPort := socket.Addr().(*net.TCPAddr).Port
-	e.server = thrift.NewTSimpleServer4(apiexec.NewAPIEXECProcessor(e.stub), socket,
+	e.stubPort = stubPort
+	// whatever happens, an accept that waits for the pid goes on
+	var once sync.Once
+	ready := func() { once.Do(func() { close(e.started) }) }
+	defer ready()
+	e.server = thrift.NewTSimpleServer4(apiexec.NewAPIEXECProcessor(e.stub), childOnly{socket, e.started, &e.pid},
 		thrift.NewTBufferedTransportFactory(8192), thrift.NewTBinaryProtocolFactoryConf(nil))
 	server := e.server
 	go func() { _ = server.AcceptLoop() }()
@@ -218,6 +276,11 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 		alarm(AlarmUnconfined, false, "the kernel does not confine TCP (Linux 6.7): the replay executor's network is open")
 	}
 	e.cmd, e.done = cmd, done
+	e.pid = cmd.Process.Pid
+	ready()
+	// a replay that is given up does not wait for an answer the executor still owes
+	process := cmd.Process
+	e.unwatch = context.AfterFunc(ctx, func() { _ = process.Kill() })
 	for resource, limit := range map[int]uint64{unix.RLIMIT_CORE: 0, unix.RLIMIT_FSIZE: 256 << 20,
 		unix.RLIMIT_NOFILE: 1024, unix.RLIMIT_CPU: cpuSeconds} {
 		if err := unix.Prlimit(cmd.Process.Pid, resource, &unix.Rlimit{Cur: limit, Max: limit}, nil); err != nil {
@@ -225,30 +288,52 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 		}
 	}
 
-	conf := &thrift.TConfiguration{ConnectTimeout: 5 * time.Second, SocketTimeout: rpcTimeout}
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
 	for {
-		trans := thrift.NewTBufferedTransport(thrift.NewTSocketConf(addr, conf), 8192)
-		if err := trans.Open(); err == nil {
-			in := thrift.NewTBinaryProtocolConf(trans, conf)
-			out := thrift.NewTBinaryProtocolConf(trans, conf)
-			client := executor.NewContractExecutorClient(thrift.NewTStandardClient(in, out))
-			if _, err := client.GetExecutorBuildVersion(ctx, executorVersion); err == nil {
-				e.trans, e.client = trans, client
-				return ownsListener(cmd.Process.Pid, port)
-			}
-			_ = trans.Close()
+		// first who listens, then the connection that is kept, then who is at its other end
+		err := ownsListener(cmd.Process.Pid, port)
+		if err == nil {
+			return e.connect(ctx, port)
+		}
+		if !errors.Is(err, errNoListener) {
+			return err
 		}
 		select {
 		case <-done:
 			return fmt.Errorf("it exited: %s", logTail(logPath))
 		case <-ctx.Done():
-			return fmt.Errorf("it did not answer: %w: %s", ctx.Err(), logTail(logPath))
+			return fmt.Errorf("it did not listen: %w: %s", ctx.Err(), logTail(logPath))
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
+
+// connect opens the one connection the replay uses and proves that the executor holds its other end. It is never
+// opened again.
+func (e *executorEngine) connect(ctx context.Context, port int) error {
+	conn, err := dialExecutor(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return err
+	}
+	conf := &thrift.TConfiguration{SocketTimeout: rpcTimeout}
+	e.trans = thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, conf), 8192)
+	client := executor.NewContractExecutorClient(thrift.NewTStandardClient(
+		thrift.NewTBinaryProtocolConf(e.trans, conf), thrift.NewTBinaryProtocolConf(e.trans, conf)))
+	// an answer first: a connection has a socket on the other side only once it is accepted
+	if _, err := client.GetExecutorBuildVersion(ctx, executorVersion); err != nil {
+		return fmt.Errorf("its connection: %w", err)
+	}
+	local, err1 := netip.ParseAddrPort(conn.LocalAddr().String())
+	remote, err2 := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	if err := ownsSocket(e.pid, unmap(remote), unmap(local)); err != nil {
+		return fmt.Errorf("its connection: %w", err)
+	}
+	e.client = client
+	return nil
 }
 
 func logTail(path string) string {
@@ -259,65 +344,11 @@ func logTail(path string) string {
 	return string(data[max(0, len(data)-1000):])
 }
 
-// the loopback address of a listener in /proc/net/tcp and tcp6 (IPv4-mapped and ::1)
-var loopback = map[string]bool{"0100007F": true, "0000000000000000FFFF00000100007F": true,
-	"00000000000000000000000001000000": true}
-
-// ownsListener checks that every socket listening on port is of the process pid and on the loopback address.
-func ownsListener(pid, port int) error {
-	own := map[string]bool{}
-	fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-	if err != nil {
-		return err
-	}
-	for _, fd := range fds {
-		if link, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name())); err == nil {
-			own[link] = true
-		}
-	}
-	found := false
-	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		f, err := os.Open(table)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		lines := bufio.NewScanner(f)
-		for lines.Scan() {
-			fields := strings.Fields(lines.Text())
-			if len(fields) < 10 || fields[3] != "0A" { // LISTEN
-				continue
-			}
-			addr, hexPort, _ := strings.Cut(fields[1], ":")
-			if p, err := strconv.ParseUint(hexPort, 16, 16); err != nil || int(p) != port {
-				continue
-			}
-			if !own["socket:["+fields[9]+"]"] {
-				f.Close()
-				return fmt.Errorf("port %d is served by another process", port)
-			}
-			if !loopback[addr] {
-				f.Close()
-				return fmt.Errorf("the executor listens beyond the loopback address (it must honour "+
-					"contract.executor.host, as the community executor does): %s", addr)
-			}
-			found = true
-		}
-		f.Close()
-		if err := lines.Err(); err != nil {
-			return err
-		}
-	}
-	if !found {
-		return fmt.Errorf("nothing listens on port %d", port)
-	}
-	return nil
-}
-
 // Close kills the executor's process group and removes its working directory.
 func (e *executorEngine) Close() {
+	if e.unwatch != nil {
+		e.unwatch()
+	}
 	if e.trans != nil {
 		_ = e.trans.Close()
 	}
@@ -333,20 +364,29 @@ func (e *executorEngine) Close() {
 	_ = os.RemoveAll(e.work)
 }
 
-// run gives fn an access id, with the block time ms of a call (none for a getter), and reports what the
-// executor asked that a replay cannot answer.
-func (e *executorEngine) run(ms *int64, fn func(general.AccessID) error) error {
-	e.accessID++
-	id := e.accessID
-	e.stub.mu.Lock()
-	if ms != nil {
-		e.stub.times[id] = *ms
+// accessID is a new access id that nobody outside can guess.
+func accessID() (int64, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
 	}
+	return int64(binary.BigEndian.Uint64(b[:])>>2) + 1, nil
+}
+
+// run gives fn an access id, with the block time ms of a call (none for a getter), and reports what the
+// executor asked under it that a replay cannot answer.
+func (e *executorEngine) run(ms *int64, fn func(general.AccessID) error) error {
+	id, err := accessID()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrExecutor, err)
+	}
+	e.stub.mu.Lock()
+	e.stub.current, e.stub.time, e.stub.violated = id, ms, ""
 	e.stub.mu.Unlock()
-	err := fn(general.AccessID(id))
+	err = fn(general.AccessID(id))
 	e.stub.mu.Lock()
 	defer e.stub.mu.Unlock()
-	delete(e.stub.times, id)
+	e.stub.current, e.stub.time = 0, nil
 	switch {
 	case err != nil:
 		return fmt.Errorf("%w: %w", ErrExecutor, err)

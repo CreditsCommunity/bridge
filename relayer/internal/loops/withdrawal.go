@@ -107,6 +107,10 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 			if err := e.Store.SetCursor(store.CurNextWithdrawalToSign, w.ID+1); err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}
+			// it is not read again
+			if err := e.Store.DeleteReport(seenReport(w.ID)); err != nil {
+				return fmt.Errorf("loops: %w", err)
+			}
 		}
 	}
 	return ignoreWait(readErr)
@@ -188,6 +192,8 @@ type seen struct {
 	Hash [32]byte `json:"hash"`
 }
 
+func seenReport(id uint64) string { return "custody-seen/" + strconv.FormatUint(id, 10) }
+
 // firstSeen is, for each record, a block at which Custody already held it: the node's head at the first reading,
 // read after the record. A record that changed, or one dated at or before the last uncertain block, is dated again.
 func (e *Env) firstSeen(ctx context.Context, records []contracts.Withdrawal) ([]int64, error) {
@@ -197,7 +203,7 @@ func (e *Env) firstSeen(ctx context.Context, records []contracts.Withdrawal) ([]
 	}
 	out := make([]int64, len(records))
 	for i, w := range records {
-		key := "custody-seen/" + strconv.FormatUint(w.ID, 10)
+		key := seenReport(w.ID)
 		data, ok, err := e.Store.Report(key)
 		if err != nil {
 			return nil, fmt.Errorf("loops: %w", err)
@@ -239,7 +245,7 @@ func (e *Env) burnRequest(ctx context.Context, id uint64) (contracts.BurnRecord,
 	case errors.Is(err, archive.ErrNotFound):
 		e.alarm(AlarmBurnDiffers, "critical", true, "withdrawalId", id, "error", "Token has no such request")
 		return b, errWait
-	case errors.Is(err, archive.ErrNotFinal):
+	case errors.Is(err, archive.ErrNotFinal), errors.Is(err, archive.ErrReplaying):
 		return b, errWait
 	case err != nil:
 		return b, e.archiveError(err, id)

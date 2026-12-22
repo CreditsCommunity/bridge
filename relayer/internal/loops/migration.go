@@ -30,6 +30,9 @@ const (
 	claimsBudget  = 15 * time.Second
 
 	curNextMigrationClaim = "nextMigrationClaim"
+	// paidPerStep bounds the unpaid claims one step asks the vault about.
+	paidPerStep = 4
+	curNextPaid = "nextPaidClaim"
 )
 
 // claimRun is what one MigrationClaimsStep works with.
@@ -43,7 +46,13 @@ type claimRun struct {
 // MigrationClaimsStep sends to the vault the signed kind 1 claims not yet on it, from migrationTime (spec 8.10): before
 // it the vault pays the fallback at once. The gas is not refunded, so each relayer makes one attempt per claim, and
 // another only if it is certain that nothing was sent.
+//
+// It also takes off the unpaid list the claims the vault has paid, of either kind and whatever else holds the
+// sending back.
 func MigrationClaimsStep(ctx context.Context, e *Env) error {
+	if err := e.forgetPaid(ctx); err != nil {
+		return err
+	}
 	if !e.Health.Synced || !e.WatchdogOK || e.View.TokenPause.Kind == tokenPauseFull || e.View.MintMismatch != nil ||
 		e.Finalized == nil || e.Vault == nil || e.Submitter == nil || e.Cfg.Polygon.ChainID == 0 || e.withheldAll() {
 		return nil
@@ -89,8 +98,8 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 			return e.evmError(err)
 		}
 		if claimed {
-			if err := e.Store.SetClaimed(id); err != nil {
-				return fmt.Errorf("loops: %w", err)
+			if err := e.paid(id); err != nil {
+				return err
 			}
 		} else {
 			if run.signers == nil {
@@ -115,6 +124,52 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 	}
 	return errors.Join(errs...)
 }
+
+// forgetPaid asks the vault about a few unpaid claims, in turn: a user claims a kind 0 withdrawal and nothing
+// else would tell.
+func (e *Env) forgetPaid(ctx context.Context) error {
+	if e.Finalized == nil || e.Vault == nil {
+		return nil
+	}
+	ids, err := e.Store.Unpaid()
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	cursor, err := e.Store.Cursor(curNextPaid)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	start, _ := slices.BinarySearch(ids, cursor)
+	for i := range min(len(ids), paidPerStep) {
+		id := ids[(start+i)%len(ids)]
+		claimed, err := e.Vault.Claimed(ctx, id, e.Finalized.Number.Uint64())
+		if err != nil {
+			return e.evmError(err)
+		}
+		if claimed {
+			if err := e.paid(id); err != nil {
+				return err
+			}
+		}
+		if err := e.Store.SetCursor(curNextPaid, id+1); err != nil {
+			return fmt.Errorf("loops: %w", err)
+		}
+	}
+	return nil
+}
+
+// paid marks a withdrawal paid on the vault and drops what was kept for sending it.
+func (e *Env) paid(id uint64) error {
+	if err := e.Store.SetClaimed(id); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	if err := e.Store.DeleteReport(claimDueReport(id)); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	return nil
+}
+
+func claimDueReport(id uint64) string { return "claim-due/" + strconv.FormatUint(id, 10) }
 
 // ownClaim is the claim this relayer signed for id, from its own file, checked against the store's record.
 func (e *Env) ownClaim(id uint64) (c eip712.Claim, ok bool, err error) {
@@ -172,7 +227,7 @@ func (e *Env) submitClaim(ctx context.Context, run *claimRun, c eip712.Claim) er
 
 // claimDue is the block time from which this relayer sends the claim of id, chosen once.
 func (e *Env) claimDue(id uint64) (int64, error) {
-	key := "claim-due/" + strconv.FormatUint(id, 10)
+	key := claimDueReport(id)
 	data, ok, err := e.Store.Report(key)
 	if err != nil {
 		return 0, err

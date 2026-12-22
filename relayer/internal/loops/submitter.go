@@ -26,6 +26,9 @@ const (
 	AlarmPolLow = "pol-low"
 	// AlarmPauseFunds is a pause that needs the full gas and finds the submitter short of POL: critical.
 	AlarmPauseFunds = "pause-submitter-funds"
+	// AlarmPauseStateOld is a submitter that for long could not read what a pause applies: past 7 days, or with no
+	// reading, a pause takes the full gas. Critical from 5 days, or with no reading after the first hour.
+	AlarmPauseStateOld = "pause-state-old"
 )
 
 const (
@@ -40,6 +43,8 @@ const (
 	// pauseLife is how long a signed pause may be applied (the vault takes at most an hour).
 	pauseLife = 1800
 	pauseWait = 7 * 24 * 3600
+	// the ages of the last reading of the pause state that are alarmed
+	pauseStateOld, pauseStateCritical, pauseStateGrace = 24 * time.Hour, 5 * 24 * time.Hour, time.Hour
 )
 
 // SubmitterStep keeps the pause path ready and submits, after a random 0-120 s, each vault update whose signatures
@@ -83,10 +88,37 @@ func (e *Env) keepPauseReady(ctx context.Context) {
 			e.log().Warn("submitter: pause state", "error", err)
 		}
 	}
+	e.pauseStateAge()
 	if p, ok := e.Submitter.(evm.Poker); ok {
 		if _, err := p.PokeMatured(ctx); err != nil {
 			e.log().Warn("submitter: pokePending", "error", err)
 		}
+	}
+}
+
+// pauseStateAge alarms a reading of the pause state that is old, so that the operator has time to fix the sources or
+// add funds.
+func (e *Env) pauseStateAge() {
+	r, ok := e.Submitter.(evm.PauseReading)
+	if !ok {
+		return
+	}
+	now := e.Clock.Now()
+	if e.pauseSince.IsZero() {
+		e.pauseSince = now
+	}
+	at := r.PauseStateTime()
+	if at == 0 {
+		if now.Sub(e.pauseSince) >= pauseStateGrace {
+			e.alarm(AlarmPauseStateOld, "critical", true, "readAt", at)
+		}
+		return
+	}
+	switch age := now.Sub(time.Unix(int64(at), 0)); {
+	case age >= pauseStateCritical:
+		e.alarm(AlarmPauseStateOld, "critical", true, "readAt", at)
+	case age >= pauseStateOld:
+		e.alarm(AlarmPauseStateOld, "readAt", at)
 	}
 }
 

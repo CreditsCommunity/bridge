@@ -149,6 +149,8 @@ type Env struct {
 	// DialRemote is the node API a relayer record names, for the full-node check; nil is DialCandidate (tests set it).
 	// PartBudget bounds one step's share of the reading of the conditions; 0 is 5 s.
 	PartBudget time.Duration
+	// pauseSince is when the submitter step first ran in this process.
+	pauseSince time.Time
 	DialRemote func(addr string) credits.Chain
 
 	// Refreshed each cycle; all zero after a failed Refresh.

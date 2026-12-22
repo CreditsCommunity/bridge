@@ -47,9 +47,10 @@ const (
 	slashesPerRun = 256
 	// mintIds are the ids on each side of Mint's mintedBelow whose records give the orphan marks.
 	mintIds = 256
-	// markLagMs is how late a mark may be first seen: a longer pause between two reads breaks the watched window.
+	// markLagMs is how late a mark may be first seen: a longer pause between two complete passes breaks the watched
+	// window.
 	markLagMs = 3_600_000
-	// markKeptMs is how long the time of a mark is kept.
+	// markKeptMs is how long the times of a mark are kept.
 	markKeptMs = 8 * dayMillis
 	// episodeKeptMs is how long a pause episode is remembered; unfoundedMs is how long its flag stands.
 	episodeKeptMs = 90 * dayMillis
@@ -109,11 +110,11 @@ type factBook struct {
 	Episodes map[uint64]*episode `json:",omitempty"`
 	// Ons are Token's flags seen on, by node wallet (base58).
 	Ons map[string]seenOn `json:",omitempty"`
-	// Marks are the orphan marks seen, "mintId:nodeWallet" to the block time first seen (0 once older than 8 days); the
-	// records have been read without a break from MarksSince to MarksAt.
-	Marks      map[string]int64 `json:",omitempty"`
-	MarksSince int64            `json:",omitempty"`
-	MarksAt    int64            `json:",omitempty"`
+	// Marks are the orphan marks seen, by "mintId:nodeWallet" (both bounds 0 once older than 8 days); complete passes
+	// over the records have followed one another without a break from MarksSince to MarksAt.
+	Marks      map[string]MarkSpan `json:",omitempty"`
+	MarksSince int64               `json:",omitempty"`
+	MarksAt    int64               `json:",omitempty"`
 
 	name  string
 	fresh []string // added by this step, still without a head
@@ -143,7 +144,7 @@ func (e *Env) book(name string) (*factBook, error) {
 		b.Ons = map[string]seenOn{}
 	}
 	if b.Marks == nil {
-		b.Marks = map[string]int64{}
+		b.Marks = map[string]MarkSpan{}
 	}
 	return b, nil
 }
@@ -513,49 +514,47 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 		for _, node := range MarkedWallets(r, set.Members) {
 			k := strconv.FormatUint(id, 10) + ":" + base58.Encode(node[:])
 			if _, ok := b.Marks[k]; !ok {
-				b.Marks[k] = now
+				b.Marks[k] = MarkSpan{FromMs: r.TimeMs, ToMs: now}
 			}
 		}
 	}
-	for k, at := range b.Marks {
+	for k, m := range b.Marks {
 		id, _, _ := strings.Cut(k, ":")
 		if n, err := strconv.ParseUint(id, 10, 64); err != nil || n < first {
 			delete(b.Marks, k) // not read any more
-		} else if at < now-markKeptMs {
-			b.Marks[k] = 0 // kept so that it is not seen as new
+		} else if m.ToMs < now-markKeptMs {
+			b.Marks[k] = MarkSpan{} // kept so that it is not seen as new
 		}
 	}
-	if b.MarksAt == 0 || now-b.MarksAt > markLagMs {
-		b.MarksSince = now
+	if complete {
+		if b.MarksAt == 0 || now-b.MarksAt > markLagMs {
+			b.MarksSince = now
+		}
+		b.MarksAt = now
 	}
-	b.MarksAt = now
 	return complete, nil
 }
 
-// orphanVerdict judges Mint's flag v of node by the marks seen.
+// orphanVerdict judges Mint's flag v of node by the marks seen. complete is this cycle's pass.
 func orphanVerdict(b *factBook, complete bool, node [32]byte, v contracts.Flag) (verdict, string) {
 	suffix := ":" + base58.Encode(node[:])
-	var seen []int64
-	for k, at := range b.Marks {
+	var marks []MarkSpan
+	for k, m := range b.Marks {
 		if strings.HasSuffix(k, suffix) {
-			seen = append(seen, at)
+			marks = append(marks, m)
 		}
 	}
-	from := v.AtMs - weekDays*dayMillis
-	whole := complete && b.MarksSince > 0 && b.MarksSince <= from
+	certain, possible := OrphanFlag(marks, v.AtMs)
+	whole := complete && b.MarksSince > 0 && b.MarksSince <= v.AtMs-weekDays*dayMillis && b.MarksAt >= v.AtMs
 	switch {
-	case v.On && OrphanFlag(seen, from, math.MaxInt64):
-		return agrees, ""
-	case !v.On && OrphanFlag(seen, from+markLagMs, v.AtMs):
-		return contradicts, ""
+	case certain:
+		return verdictOf(v.On), ""
 	case !whole:
 		return notAtHand, "the mint records of the whole 7 days"
-	case v.On:
-		return contradicts, ""
-	case OrphanFlag(seen, from, v.AtMs):
-		return notAtHand, "the time of a mark at the edge of the 7 days"
+	case !possible:
+		return verdictOf(!v.On), ""
 	}
-	return agrees, ""
+	return notAtHand, "the times of the marks at the edges of the 7 days"
 }
 
 // pauserOf reports an observed episode that made node a pauser and fits a flag raised at atMs; since is its start.

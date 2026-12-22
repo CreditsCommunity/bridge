@@ -2,6 +2,7 @@ package loops_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"slices"
@@ -648,6 +649,58 @@ func TestOrphanFlagNotAtHandWithAnUnreadableRecord(t *testing.T) {
 	if _, ok := e.signedKey(t, cert.RelayerFlag, c.flagFact(t, cert.TargetMint, 4, 8, f).Key()); ok ||
 		e.alarm(loops.AlarmFlagUnderived) {
 		t.Fatal(ok, e.L.Alarms)
+	}
+}
+
+// Marks first seen long after they were made may be weeks old: they prove nothing.
+func TestOrphanFlagAfterARestart(t *testing.T) {
+	t.Parallel()
+	c, f := fourOrphans(t)
+	c.jump(t, 10*24*time.Hour)
+	e := c.Envs[0]
+	c.atDepth(t, []*env{e}, loops.FlagStep)
+	if _, ok := e.signedKey(t, cert.RelayerFlag, c.flagFact(t, cert.TargetMint, 4, 8, f).Key()); ok ||
+		e.alarm(loops.AlarmFlagUnderived) {
+		t.Fatal(ok, e.L.Alarms)
+	}
+}
+
+// watchedSince is where the unbroken watch of Mint's records began, as the flag step keeps it.
+func (e *env) watchedSince(t *testing.T) int64 {
+	t.Helper()
+	raw, ok, err := e.Store.Report("facts/flag")
+	must(t, err)
+	var b struct{ MarksSince int64 }
+	if ok {
+		must(t, json.Unmarshal(raw, &b))
+	}
+	return b.MarksSince
+}
+
+func TestFailedReadsBreakTheWatch(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	mint := e.L.Ten.Mint
+	step := func(d time.Duration) {
+		c.W.Advance(d)
+		must(t, c.W.PrimeStore(e.Store, 200))
+		e.do(t, loops.FlagStep)
+	}
+	step(time.Minute)
+	first := e.watchedSince(t)
+	step(30 * time.Minute)
+	if first == 0 || e.watchedSince(t) != first {
+		t.Fatal("two passes", first, e.watchedSince(t))
+	}
+	e.L.Ten.Mint = unreadableMint{mint}
+	for range 3 {
+		step(30 * time.Minute)
+	}
+	e.L.Ten.Mint = mint
+	step(time.Minute)
+	if got := e.watchedSince(t); got <= first {
+		t.Fatal("the watch did not start again", first, got)
 	}
 }
 

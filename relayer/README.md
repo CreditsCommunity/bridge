@@ -802,7 +802,7 @@ read are enough.
 |---|---|---|
 | Flag 16 (Token) on | the wallet was a pauser of an observed pause that fits | no such pause seen |
 | Flag 16 off | 30 days after the flag seen on | that flag or its pause not seen |
-| Flag 8 (Mint) | more than 3 orphan marks within 7 days, each dated when first seen (kept 8 days, over set changes) | not true and the 7 days not watched without a break (1 h), or a record unreadable or evicted unarchived |
+| Flag 8 (Mint) | more than 3 orphan marks in the 7 days before the flag; a mark lies between its mint and the pass that first showed it, and is kept over set changes | the bounds leave it open, or the 7 days were not watched by complete passes at most 1 h apart |
 | Flag 2 (Attest) | `getConditions`: a failing run of 30 days | budget spent, failed read, no record |
 | Flag 4 (Tally) | nothing more: `getDigests` does not name wallets | |
 | Flag 1 (Rewards) | done below 50 % of expected over the last two closed epochs | no genesis values, or an epoch without facts |

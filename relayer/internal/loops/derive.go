@@ -36,15 +36,24 @@ func MarkedWallets(r contracts.MintRecord, copyMembers []cert.Member) [][32]byte
 	return out
 }
 
-// OrphanFlag reports more than 3 orphan marks of a wallet in (fromMs, toMs], seenMs being when each was first seen.
-func OrphanFlag(seenMs []int64, fromMs, toMs int64) bool {
-	marks := 0
-	for _, at := range seenMs {
-		if at > fromMs && at <= toMs {
-			marks++
+// MarkSpan bounds the time of an orphan mark: a report comes after its mint (FromMs), and before the pass that first
+// showed it (ToMs).
+type MarkSpan struct{ FromMs, ToMs int64 }
+
+// OrphanFlag judges the marks of a wallet against Mint's rule, more than 3 in the 7 days before atMs: certain when
+// more than 3 lie in them whatever their time within the bounds, possible when more than 3 may.
+func OrphanFlag(marks []MarkSpan, atMs int64) (certain, possible bool) {
+	from := atMs - weekDays*dayMillis
+	sure, may := 0, 0
+	for _, m := range marks {
+		if m.FromMs > from && m.FromMs <= atMs && m.ToMs <= atMs+markLagMs {
+			sure++
+		}
+		if m.ToMs > from && m.FromMs <= atMs {
+			may++
 		}
 	}
-	return marks > orphanMarks
+	return sure > orphanMarks, may > orphanMarks
 }
 
 // UnfoundedFlag reports whether nodeWallet is a pauser of the pause episode p.

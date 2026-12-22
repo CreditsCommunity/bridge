@@ -23,11 +23,24 @@ func TestOrphanFlag(t *testing.T) {
 	if got := loops.MarkedWallets(contracts.MintRecord{Status: 1, OtherMask: 3}, members); len(got) != 0 {
 		t.Fatal("no other hash", got)
 	}
-	if loops.OrphanFlag([]int64{11, 12, 13, 10, 21}, 10, 20) {
-		t.Fatal("3 marks in the window")
-	}
-	if !loops.OrphanFlag([]int64{11, 12, 13, 20}, 10, 20) {
-		t.Fatal("4 marks")
+	const at = 100 * dayMs
+	seen := loops.MarkSpan{FromMs: at - dayMs, ToMs: at - 1}
+	for i, c := range []struct {
+		fourth            loops.MarkSpan
+		certain, possible bool
+	}{
+		{seen, true, true},
+		{loops.MarkSpan{FromMs: at - 20*dayMs, ToMs: at - 8*dayMs}, false, false}, // made before
+		{loops.MarkSpan{FromMs: at - 20*dayMs, ToMs: at - 1}, false, true},        // when in them: not known
+		{loops.MarkSpan{FromMs: at - dayMs, ToMs: at + 3_600_000}, true, true},    // first seen within the lag
+		{loops.MarkSpan{FromMs: at - dayMs, ToMs: at + 3_600_001}, false, true},
+		{loops.MarkSpan{FromMs: at + 1, ToMs: at + 2}, false, false}, // made after
+		{loops.MarkSpan{}, false, false},
+	} {
+		certain, possible := loops.OrphanFlag([]loops.MarkSpan{seen, seen, seen, c.fourth}, at)
+		if certain != c.certain || possible != c.possible {
+			t.Fatal(i, certain, possible)
+		}
 	}
 }
 

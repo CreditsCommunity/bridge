@@ -189,3 +189,20 @@ connection of the call in progress.
   `ErrGetterFailed`, never data. `ReadSigned` is paid and is only for the getters that read the block time.
 - **Answers** are bounded (32 MiB, 2^18 elements or bytes per list or string, 64 levels of nesting) and checked;
   `Blocks` returns the blocks from `from` downwards, `ContractTxs` the newest transactions first, at most 100 each.
+
+## Block watch
+
+`credits.Watch` (`internal/credits/blockwatch.go`) decides whether a fact read from Credits may be signed (spec
+§7.4). `Update` runs once per cycle; `Health.SafeToSign(seq)` is true only when
+
+- the node is synced: its last block time is within 60 s of the wall clock, either way, and `currRound` is 0 to 3
+  rounds ahead of its last block;
+- block `seq` is at least `credits.confirmations` deep;
+- the last uncertain block is more than `proofDepth = max(100, 10 x confirmations)` blocks behind.
+
+The API has no uncertain-block signal, so the watch stores the hashes of the newest
+`proofDepth + 2 x confirmations` blocks and re-checks the newest `2 x confirmations` each cycle. A changed hash,
+a broken `prevHash` link or a head that went backwards is an uncertain block. So is every stretch that was not
+watched: the first start, a stop of more than `proofDepth` blocks and a gap in the stored hashes mark the current
+head. **Expect no signature for `proofDepth` blocks (100 blocks, about 2 minutes) after those.** The mark is in
+the store and survives restarts. A failed `Update` gives no usable `Health`, and any earlier one stops being safe.

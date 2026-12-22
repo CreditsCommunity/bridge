@@ -343,6 +343,11 @@ during a single pause only kind 0 below 1,000 USDC, the rest after it.
   relayer signed; only the signatures of peers' files are used. The gas is not refunded: one attempt per claim, and
   another only after an error that is not `ErrSendUnknown` (nothing is then on its way). It waits while the watchdog
   fails, Token is in full pause or Mint in mismatch.
+- Peers are asked all at once (`publish.Ask`), until there are enough signatures, 5 s each and 15 s for a whole
+  step; one that did not answer is not asked again in that step. A step works on at most 16 claims, oldest first
+  from where the last one stopped, so that claims that never complete hold up no other. `BurnStep` and
+  `WithdrawalStep` take on no further record after 30 s; a record that left Token may first be replayed, which the
+  executor bounds at an hour, plus 15 s for the peers' copies.
 
 ## Vault reader and submitter
 

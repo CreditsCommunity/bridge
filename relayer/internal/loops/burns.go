@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -21,6 +22,9 @@ const (
 	AlarmBurnDiffers = "burn-record-differs"
 	// burnScan bounds the ids one BurnStep signs.
 	burnScan = 2048
+	// stepBudget is the time after which BurnStep and WithdrawalStep take on no further record; the rest waits for
+	// the next cycle.
+	stepBudget = 30 * time.Second
 )
 
 // falseBurnTo is the recipient the fault false-cert=Burn signs: the same for all who have it.
@@ -51,7 +55,9 @@ func BurnStep(ctx context.Context, e *Env) error {
 		}
 	}
 	advancing := true
-	for id := cursor; id-cursor < burnScan; id++ {
+	start := e.Clock.Now()
+	// a record that left Token may have to be replayed: the budget is checked between them
+	for id := cursor; id-cursor < burnScan && e.Clock.Now().Sub(start) <= stepBudget; id++ {
 		rec, err := e.Records.Get(ctx, archive.Burns, id)
 		if errors.Is(err, archive.ErrNotFound) || errors.Is(err, archive.ErrNotFinal) {
 			return nil

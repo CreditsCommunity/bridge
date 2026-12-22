@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -19,8 +20,25 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
-// claimDelayMaxMs is the longest random wait before a claim is sent, so that the relayers do not all pay at once.
-const claimDelayMaxMs = 120_000
+const (
+	// claimDelayMaxMs is the longest random wait before a claim is sent, so that the relayers do not all pay at once.
+	claimDelayMaxMs = 120_000
+	// claimsPerStep bounds the claims one MigrationClaimsStep works on; the next one goes on after them.
+	claimsPerStep = 16
+	// claimPeerWait bounds one peer's answer, claimsBudget all the waiting of a step for peers.
+	claimPeerWait = 5 * time.Second
+	claimsBudget  = 15 * time.Second
+
+	curNextMigrationClaim = "nextMigrationClaim"
+)
+
+// claimRun is what one MigrationClaimsStep works with.
+type claimRun struct {
+	signers []common.Address
+	need    int
+	peers   context.Context // ends with the step's budget for peers
+	down    map[string]bool // peers that did not answer in this step
+}
 
 // MigrationClaimsStep sends to the vault the signed kind 1 claims not yet on it, from migrationTime (spec 8.10): before
 // it the vault pays the fallback at once. The gas is not refunded, so each relayer makes one attempt per claim, and
@@ -43,10 +61,20 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	var signers []common.Address
-	var need int
+	// oldest first from where the last step stopped, then round again: a claim that never completes holds up no other
+	cursor, err := e.Store.Cursor(curNextMigrationClaim)
+	if err != nil {
+		return fmt.Errorf("loops: %w", err)
+	}
+	start, _ := slices.BinarySearch(ids, cursor)
+	run := &claimRun{down: map[string]bool{}}
+	var cancel context.CancelFunc
+	run.peers, cancel = context.WithTimeout(ctx, claimsBudget)
+	defer cancel()
 	var errs []error
-	for _, id := range ids {
+	worked := 0
+	for i := 0; i < len(ids) && worked < claimsPerStep && run.peers.Err() == nil; i++ {
+		id := ids[(start+i)%len(ids)]
 		claim, ok, err := e.ownClaim(id)
 		if err != nil {
 			errs = append(errs, err)
@@ -55,6 +83,7 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 		if !ok || claim.Kind != 1 {
 			continue
 		}
+		worked++
 		claimed, err := e.Vault.Claimed(ctx, id, fin)
 		if err != nil {
 			return e.evmError(err)
@@ -63,18 +92,25 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 			if err := e.Store.SetClaimed(id); err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}
-			continue
-		}
-		if signers == nil {
-			if _, signers, err = e.Vault.Signers(ctx, fin); err != nil {
-				return e.evmError(err)
+		} else {
+			if run.signers == nil {
+				if _, run.signers, err = e.Vault.Signers(ctx, fin); err != nil {
+					return e.evmError(err)
+				}
+				if run.need, _, err = e.Vault.Thresholds(ctx, fin); err != nil {
+					return e.evmError(err)
+				}
 			}
-			if need, _, err = e.Vault.Thresholds(ctx, fin); err != nil {
-				return e.evmError(err)
+			if err := e.submitClaim(ctx, run, claim); err != nil {
+				errs = append(errs, fmt.Errorf("loops: claim %d: %w", id, err))
 			}
 		}
-		if err := e.submitClaim(ctx, claim, signers, need); err != nil {
-			errs = append(errs, fmt.Errorf("loops: claim %d: %w", id, err))
+		// one that the budget cut short is the first of the next step; the first of a step had all of it, and is
+		// passed whatever it took
+		if worked == 1 || run.peers.Err() == nil {
+			if err := e.Store.SetCursor(curNextMigrationClaim, id+1); err != nil {
+				return fmt.Errorf("loops: %w", err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -103,8 +139,8 @@ func (e *Env) ownClaim(id uint64) (c eip712.Claim, ok bool, err error) {
 	return c, true, nil
 }
 
-// submitClaim sends c once, after a random delay and with need signatures.
-func (e *Env) submitClaim(ctx context.Context, c eip712.Claim, signers []common.Address, need int) error {
+// submitClaim sends c once, after a random delay and with the vault's threshold of signatures.
+func (e *Env) submitClaim(ctx context.Context, run *claimRun, c eip712.Claim) error {
 	key := "claim/" + strconv.FormatUint(c.WithdrawalID, 10)
 	state, known, err := e.Store.IntentState(key)
 	if err != nil || known && state != store.IntentPending {
@@ -114,7 +150,8 @@ func (e *Env) submitClaim(ctx context.Context, c eip712.Claim, signers []common.
 	if err != nil || e.View.NowMs < due {
 		return err
 	}
-	sigs := e.claimSigs(ctx, c, signers)
+	sigs := e.claimSigs(run, c)
+	need := run.need
 	if need < 1 || len(sigs) < need {
 		return nil
 	}
@@ -155,13 +192,9 @@ func (e *Env) claimDue(id uint64) (int64, error) {
 }
 
 // claimSigs is the signatures over exactly c by current vault signers, in signer order: this relayer's and those in the
-// peers' claim files. Nothing else of a peer's file is used.
-func (e *Env) claimSigs(ctx context.Context, c eip712.Claim, signers []common.Address) [][65]byte {
+// peers' claim files, asked all at once until there are enough. Nothing else of a peer's file is used.
+func (e *Env) claimSigs(run *claimRun, c eip712.Claim) [][65]byte {
 	digest := e.claimDigest(c)
-	var urls map[common.Address]string
-	if e.MemberURLs != nil {
-		urls = e.MemberURLs()
-	}
 	found := map[common.Address][65]byte{}
 	add := func(f publish.ClaimFile) {
 		raw, err := hexutil.Decode(f.Signature)
@@ -169,19 +202,29 @@ func (e *Env) claimSigs(ctx context.Context, c eip712.Claim, signers []common.Ad
 			return
 		}
 		sig := [65]byte(raw)
-		if a, err := eip712.Recover(digest, sig); err == nil && slices.Contains(signers, a) {
+		if a, err := eip712.Recover(digest, sig); err == nil && slices.Contains(run.signers, a) {
 			found[a] = sig
 		}
 	}
 	if f, ok, err := e.Pub.GetClaim(c.WithdrawalID); err == nil && ok {
 		add(f)
 	}
-	for _, s := range signers {
-		if url := urls[s]; url != "" && s != e.Self.Signer && e.Peers != nil {
-			if f, err := e.Peers.Claim(ctx, url, c.WithdrawalID); err == nil {
-				add(f)
+	if e.MemberURLs != nil && e.Peers != nil && len(found) < run.need {
+		members := e.MemberURLs()
+		var urls []string
+		for _, s := range run.signers {
+			if url := members[s]; url != "" && s != e.Self.Signer {
+				urls = append(urls, url)
 			}
 		}
+		publish.Ask(run.peers, urls, run.down, claimPeerWait,
+			func(ctx context.Context, url string) (publish.ClaimFile, error) {
+				return e.Peers.Claim(ctx, url, c.WithdrawalID)
+			},
+			func(_ string, f publish.ClaimFile) bool {
+				add(f)
+				return len(found) >= run.need
+			})
 	}
 	order := make([]common.Address, 0, len(found))
 	for a := range found {

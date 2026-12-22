@@ -79,8 +79,10 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 	var records []contracts.Withdrawal
 	var seqs []int64
 	var readErr error
-	for id := cursor; id < next && id-cursor < withdrawScan && readErr == nil; {
-		page, err := e.withdrawals(ctx, id)
+	start := e.Clock.Now()
+	over := func() bool { return e.Clock.Now().Sub(start) > stepBudget }
+	for id := cursor; id < next && id-cursor < withdrawScan && readErr == nil && !over(); {
+		page, err := e.withdrawals(ctx, id, over)
 		if readErr = err; err != nil || len(page) == 0 {
 			break
 		}
@@ -93,6 +95,10 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 	}
 	advancing := true
 	for i, w := range records {
+		// at least one is signed a step, however long the reading took
+		if i > 0 && over() {
+			break
+		}
 		done, err := e.withdrawal(ctx, w, seqs[i])
 		if err != nil {
 			return ignoreWait(err)
@@ -117,13 +123,13 @@ func (e *Env) withheldAll() bool { return e.Faults.Arg(faults.Withhold) == "all"
 
 // withdrawals is the records from id on, without a gap: Custody's kept ones, else, for those it compacted, ones
 // rebuilt from Token's requests and proven by Custody's bucket root.
-func (e *Env) withdrawals(ctx context.Context, id uint64) ([]contracts.Withdrawal, error) {
+func (e *Env) withdrawals(ctx context.Context, id uint64, over func() bool) ([]contracts.Withdrawal, error) {
 	page, err := e.Ten.Custody.WithdrawalsFrom(ctx, id, withdrawPage)
 	if err != nil {
 		return nil, fmt.Errorf("loops: %w", err)
 	}
 	if len(page) > 0 && page[0].ID > id {
-		return e.compacted(ctx, id, page[0].ID)
+		return e.compacted(ctx, id, page[0].ID, over)
 	}
 	for i, w := range page {
 		if w.ID != id+uint64(i) {
@@ -134,7 +140,7 @@ func (e *Env) withdrawals(ctx context.Context, id uint64) ([]contracts.Withdrawa
 }
 
 // compacted is the withdrawals from id to the end of its bucket, at most to kept (the first id Custody still keeps).
-func (e *Env) compacted(ctx context.Context, id, kept uint64) ([]contracts.Withdrawal, error) {
+func (e *Env) compacted(ctx context.Context, id, kept uint64, over func() bool) ([]contracts.Withdrawal, error) {
 	bucket := id / bucketSize
 	root, ok, err := e.Ten.Custody.WithdrawalRoot(ctx, bucket)
 	if err != nil {
@@ -147,6 +153,10 @@ func (e *Env) compacted(ctx context.Context, id, kept uint64) ([]contracts.Withd
 	var out []contracts.Withdrawal
 	leaves := make([][32]byte, bucketSize)
 	for i := range leaves {
+		// the records replayed so far are archived, so the next cycle gets further
+		if over() {
+			return nil, errWait
+		}
 		n := bucket*bucketSize + uint64(i)
 		b, err := e.burnRequest(ctx, n)
 		if err != nil {

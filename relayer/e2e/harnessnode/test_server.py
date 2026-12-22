@@ -421,12 +421,19 @@ def test_execute_and_getter_on_registry(real, registry):
     assert [p.v_string for p in execute.trxn.smartContract.params] == [deploy_tx_b58(ALICE.pk)]
 
 
-def test_failed_call_message(real, registry):
+def test_failed_call_message(real, registry, capfd):
+    # the exception text is the value of a getter that throws: Registry carries no certificate of this type
+    r = real.TransactionFlow(getter(MASTER, registry, "getCertDone", [vs("NoSuchType"), vs("")]))
+    assert r.status.code == 0 and r.smart_contract_result.v_string.startswith("state"), r.smart_contract_result
+    # relay reads the block time before it looks at the type: as a getter it fails there, as on the node
     params = [vs("NoSuchType"), vs(""), vs(""), vs("")]
     r = real.TransactionFlow(getter(MASTER, registry, "relay", params))
-    assert r.status.code == 0 and r.smart_contract_result.v_string.startswith("state:"), r.smart_contract_result
+    assert r.status.code == 0 and r.smart_contract_result.v_string == "Credits Node error: Failure: "
+    # as a signed call it throws and the node says only that; why is in the harness node's log
+    capfd.readouterr()
     r = signed(real, registry, "relay", params)
     assert (r.status.code, r.status.message) == (1, "call to contract failed")
+    assert "relay failed: java.lang.IllegalStateException: state" in capfd.readouterr().out
 
 
 def test_timed_getter_fails_plain(real):

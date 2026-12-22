@@ -429,6 +429,8 @@ class Chain:
                 spent = sum(u for s, _, u in outcome.emitted if s == address)
                 if any(s != address or u < 0 for s, _, u in outcome.emitted) or spent > balances.get(address, 0):
                     outcome = Outcome(False, error="emitted transaction not allowed")
+            if not outcome.ok:                           # the API does not say why: the log does
+                print(f"harness node: {sci.method if sci else 'payable'} failed: {outcome.error}", flush=True)
             if outcome.ok:
                 states[address] = outcome.state if outcome.state else states.get(address)
                 for source, target, units in outcome.emitted:

@@ -256,7 +256,7 @@ It needs a CreditsCommunity/node checkout (`$CREDITS_NODE`, or `node/` at the re
 and `base58`. It checks signatures and inner ids, charges fees, keeps hash-chained blocks and answers as the node does.
 Two answers to remember: a signed call that throws is status 1 `call to contract failed`, without the exception text;
 a getter (`forgetNewState`) that throws is status 0 with the exception's message as its value, and reading the block
-time throws in a getter (`Credits Node error: Failure: `). Every wallet with at least 500,000 CS of incoming
+time throws in a getter (`Credits Node error: Failure: `). Why a call failed is in the node's log. Every wallet with at least 500,000 CS of incoming
 delegations is real trusted in every block. It is one producer without forks, with a constant execution fee, and it
 records the state of a call of block N in block N+1.
 

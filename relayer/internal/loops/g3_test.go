@@ -6,8 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
+
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -350,6 +355,63 @@ func TestFullOldListHoldsTheCursor(t *testing.T) {
 	c.sign(t, e)
 	if e.cursor(t, store.CurNextWithdrawalToSign) != 10 || !e.claimed(t, 519) || !e.alarm(loops.AlarmWithdrawalGone) {
 		t.Fatal(e.cursor(t, store.CurNextWithdrawalToSign), e.L.Alarms)
+	}
+}
+
+// blockPublish makes publishing the withdrawal file of id fail until the returned function is called.
+func (e *env) blockPublish(t *testing.T, id uint64) func() {
+	t.Helper()
+	bridge := e.W.Bridge()
+	path := filepath.Join(e.PubDir, strconv.FormatUint(e.W.ChainID(), 10), base58.Encode(bridge[:]), "withdrawals",
+		strconv.FormatUint(id, 10)+".json")
+	must(t, os.MkdirAll(filepath.Join(path, "in-the-way"), 0o755))
+	return func() { must(t, os.RemoveAll(path)) }
+}
+
+// failedStep is the two runs of the step that reach the publish of a record seen for the first time.
+func (c *wcluster) failedStep(t *testing.T, e *env) {
+	t.Helper()
+	e.withdraw(t)
+	c.W.AdvanceCreditsBlocks(10)
+	e.refresh(t)
+	if err := loops.WithdrawalStep(ctx, e.L); err == nil {
+		t.Fatal("the publish did not fail")
+	}
+}
+
+func TestFailedPublishIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	c := newWithdrawals(t, 3, 1000*usd)
+	id := c.burn(t, 10*usd)
+	c.record(t, id)
+	e := c.Envs[0]
+	unblock := e.blockPublish(t, id)
+	c.failedStep(t, e)
+	if e.claimed(t, id) || e.cursor(t, store.CurNextWithdrawalToSign) != 0 {
+		t.Fatal("passed an unpublished one")
+	}
+	unblock()
+	e.withdraw(t)
+	if !e.claimed(t, id) || e.cursor(t, store.CurNextWithdrawalToSign) != 1 {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+func TestFailedPublishKeepsAnOldWithdrawal(t *testing.T) {
+	t.Parallel()
+	c := compactedWithdrawals(t)
+	e := c.Envs[0]
+	must(t, e.Store.PutReport("oldWithdrawals", []byte("[0]")))
+	must(t, e.Store.SetCursor(store.CurNextWithdrawalToSign, 520))
+	unblock := e.blockPublish(t, 0)
+	c.failedStep(t, e)
+	if raw, _, err := e.Store.Report("oldWithdrawals"); err != nil || string(raw) != "[0]" {
+		t.Fatal("dropped from the list", string(raw), err)
+	}
+	unblock()
+	e.withdraw(t)
+	if raw, _, err := e.Store.Report("oldWithdrawals"); err != nil || !e.claimed(t, 0) || string(raw) == "[0]" {
+		t.Fatal(string(raw), err, e.L.Alarms)
 	}
 }
 

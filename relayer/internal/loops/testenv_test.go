@@ -42,9 +42,11 @@ type env struct {
 	Ten   contracts.Ten
 	Store *store.Store
 	Pub   *publish.Publisher
-	Peers publish.PeerFetcher
-	Pipe  *pipeline.Pipeline
-	Rand  *rand.Rand
+	// PubDir is the directory Pub writes to.
+	PubDir string
+	Peers  publish.PeerFetcher
+	Pipe   *pipeline.Pipeline
+	Rand   *rand.Rand
 	// L is the loops' environment over the same parts; Faults and Signer go into both.
 	L      *loops.Env
 	Faults faults.Set
@@ -74,7 +76,7 @@ func newCluster(t *testing.T, n int) *cluster {
 		must(t, w.PrimeStore(st, watched))
 		pub, err := publish.New(filepath.Join(dir, "pub"), w.ChainID(), w.Bridge())
 		must(t, err)
-		e := &env{I: i, W: w, Ten: w.Ten(i), Store: st, Pub: pub, Peers: clusterPeers{c: c},
+		e := &env{I: i, W: w, Ten: w.Ten(i), Store: st, Pub: pub, PubDir: filepath.Join(dir, "pub"), Peers: clusterPeers{c: c},
 			Rand: rand.New(rand.NewSource(int64(i))), urls: urls}
 		e.start(t)
 		c.Envs = append(c.Envs, e)

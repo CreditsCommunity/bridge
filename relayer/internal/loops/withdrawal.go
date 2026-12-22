@@ -377,7 +377,7 @@ func (e *Env) oldWithdrawals(ctx context.Context, over func() bool) error {
 		if err = ignoreWait(err); err != nil {
 			errs = append(errs, err)
 		}
-		if !done {
+		if !done || err != nil {
 			again = append(again, id)
 		} else if err := e.Store.DeleteReport(seenWithdrawal(id)); err != nil {
 			errs = append(errs, fmt.Errorf("loops: %w", err))
@@ -609,7 +609,9 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 			return false, fmt.Errorf("loops: withdrawal %d: %w", w.ID, err)
 		}
 	}
-	return true, e.publishClaim(claim, signed.Seq, signed.BlockHash, true)
+	// signed and not published is not done with
+	err = e.publishClaim(claim, signed.Seq, signed.BlockHash, true)
+	return err == nil, err
 }
 
 func (e *Env) claimDigest(c eip712.Claim) [32]byte {

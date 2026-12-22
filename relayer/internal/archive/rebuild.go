@@ -1,0 +1,277 @@
+package archive
+
+// Rebuild (plan Task 20, C1): the records of a source, read from a replay of its contract's history and
+// cross-checked with what the contract, the store and the peers hold.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+)
+
+// the most records one rebuild reads
+const maxRebuild = 100_000
+
+// Rebuild replays the contract of src and returns its records with the ids from..to; of the orders, those that
+// exist. A record that differs from the one the contract still keeps, from the archived one or from a peer's
+// copy is ErrRebuildMismatch: nothing is taken from that replay.
+func (a *Archive) Rebuild(ctx context.Context, src Source, from, to uint64) ([]Record, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	l, err := a.rebuild(ctx, src, from, to, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.keepReplayed(l); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// harvest collects the records a replay creates, in the order of the ids.
+type harvest struct {
+	src      Source
+	from, to uint64
+	next     uint64 // of a source with sequential ids
+	got      map[uint64]Record
+	err      error
+}
+
+// read takes what the last transaction of s created.
+func (h *harvest) read(ctx context.Context, s ReplayState) error {
+	_, _, ok, seq := s.Applied()
+	if !ok {
+		return nil
+	}
+	add := func(r Record) {
+		r.Source, r.Seq = h.src, seq
+		h.got[r.ID] = r
+	}
+	// ids are given one by one, so a first id above next is a record that was dropped before it was read
+	take := func(id uint64, r Record) error {
+		if id != h.next {
+			return fmt.Errorf("%w: the replay gives record %d where %d belongs", ErrRebuildMismatch, id, h.next)
+		}
+		r.ID = id
+		add(r)
+		h.next++
+		return nil
+	}
+	for more := true; more; {
+		more = false
+		var n int
+		switch h.src {
+		case Burns:
+			l, err := s.Burns(ctx, h.next, txPage)
+			if err != nil {
+				return err
+			}
+			n = len(l)
+			for _, v := range l {
+				if err := take(v.ID, Record{Burn: &v}); err != nil {
+					return err
+				}
+			}
+		case Credits:
+			l, err := s.Credits(ctx, h.next, txPage)
+			if err != nil {
+				return err
+			}
+			n = len(l)
+			for _, v := range l {
+				v.Residual = 0
+				if err := take(v.ID, Record{Credit: &v}); err != nil {
+					return err
+				}
+			}
+		case Debits:
+			l, err := s.Debits(ctx, h.next, txPage)
+			if err != nil {
+				return err
+			}
+			n = len(l)
+			for _, v := range l {
+				if err := take(v.ID, Record{Debit: &v}); err != nil {
+					return err
+				}
+			}
+		case FalseClaims:
+			v, found, err := s.FalseClaim(ctx, h.next)
+			if err != nil {
+				return err
+			}
+			if found {
+				n = txPage
+				if err := take(v.FalseID, Record{FalseClaim: &v}); err != nil {
+					return err
+				}
+			}
+		case Orders:
+			// sparse and out of order: look for every id still missing, a window of 100 at a time
+			for id := h.from; id <= h.to; id++ {
+				if _, ok := h.got[id]; ok {
+					continue
+				}
+				l, err := s.Orders(ctx, id, txPage)
+				if err != nil {
+					return err
+				}
+				for _, v := range l {
+					if _, ok := h.got[v.DepositID]; !ok && v.DepositID >= h.from && v.DepositID <= h.to {
+						add(Record{ID: v.DepositID, Order: &v})
+					}
+				}
+				id += txPage - 1
+			}
+		}
+		more = n == txPage
+	}
+	return nil
+}
+
+// usableFor accepts a checkpoint taken before any record from id on existed.
+func usableFor(src Source, from uint64) func(context.Context, ReplayState) (bool, error) {
+	return func(ctx context.Context, s ReplayState) (bool, error) {
+		switch src {
+		case Burns:
+			l, err := s.Burns(ctx, from, 1)
+			return len(l) == 0, err
+		case Credits:
+			l, err := s.Credits(ctx, from, 1)
+			return len(l) == 0, err
+		case Debits:
+			l, err := s.Debits(ctx, from, 1)
+			return len(l) == 0, err
+		case Orders:
+			next, err := s.NextOrderID(ctx)
+			return next <= from, err
+		}
+		return from == 0, nil // false claims are few: from the deploy
+	}
+}
+
+func (a *Archive) unreadable(src Source, from, to uint64, err error) error {
+	if errors.Is(err, ErrArchiveGap) {
+		a.o.Alarm(AlarmArchiveGap, true, fmt.Sprintf("%s %d to %d: %v", src, from, to, err))
+	}
+	return err
+}
+
+// rebuild reads the records from..to of src from a replay. With strict, a peer's differing copy is a mismatch;
+// else it is refused and the replayed record stands.
+func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64, strict bool) ([]Record, error) {
+	if !replayed(src) {
+		return nil, fmt.Errorf("archive: %s are not rebuilt", src)
+	}
+	if from > to || to > math.MaxInt64-1 || to-from >= maxRebuild {
+		return nil, fmt.Errorf("archive: records %d to %d", from, to)
+	}
+	if a.replayer == nil || !a.has(src) {
+		return nil, a.unreadable(src, from, to, fmt.Errorf("%w: no replayer for %s", ErrArchiveGap, src))
+	}
+	contract := a.o.Contracts[targets[src]]
+	// the ids below from are not read, whether the replay starts from the deploy or from a checkpoint
+	h := &harvest{src: src, from: from, to: to, next: from, got: map[uint64]Record{}}
+	s, err := a.replayer.Replay(ctx, contract, func(s ReplayState) bool {
+		h.err = h.read(ctx, s)
+		return h.err != nil
+	}, From(usableFor(src, from)))
+	unresolved := errors.Is(err, ErrUnresolved)
+	if err != nil && !unresolved {
+		return nil, a.unreadable(src, from, to, err)
+	}
+	defer s.Close()
+	if h.err != nil {
+		if errors.Is(h.err, ErrRebuildMismatch) {
+			a.o.Alarm(AlarmRebuildMismatch, true, h.err.Error())
+		}
+		return nil, h.err
+	}
+	if err := a.crossCheck(ctx, h, strict); err != nil {
+		return nil, err
+	}
+	var out []Record
+	for id := from; id <= to; id++ {
+		r, ok := h.got[id]
+		if !ok {
+			switch {
+			case unresolved: // it may be created by the transaction the replay stopped before
+				return nil, err
+			case src == Orders: // a deposit id may have no order
+				continue
+			}
+			return nil, fmt.Errorf("%w: %s %d was never made", ErrNotFound, src, id)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// crossCheck compares what a replay gave with every other copy there is.
+func (a *Archive) crossCheck(ctx context.Context, h *harvest, strict bool) error {
+	// the contract has at least as long a history as was replayed: it has made the newest record
+	if (h.src == Burns || h.src == Credits || h.src == Debits) && h.next > h.from {
+		l, err := a.live(ctx, h.src, h.next-1)
+		if err != nil {
+			return err
+		}
+		if len(l) == 0 {
+			return a.mismatch(fmt.Sprintf("%s %d: the contract has not made it", h.src, h.next-1))
+		}
+	}
+	for id, r := range h.got {
+		leaf, err := r.Leaf(a.o.Bridge)
+		if err != nil {
+			return err
+		}
+		differs := func(other Record) (bool, error) {
+			got, err := other.Leaf(a.o.Bridge)
+			return got != leaf, err
+		}
+		live, ok, err := a.one(ctx, h.src, id)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if d, err := differs(live); err != nil {
+				return err
+			} else if d {
+				return a.mismatch(fmt.Sprintf("%s %d: not the record the contract keeps", h.src, id))
+			}
+		}
+		old, ok, err := a.stored(h.src, id)
+		if err != nil {
+			return err
+		}
+		if ok && old.Final {
+			if d, err := differs(old); err != nil {
+				return err
+			} else if d {
+				return a.mismatch(fmt.Sprintf("%s %d: not the archived record", h.src, id))
+			}
+		}
+		if id < h.from || id > h.to {
+			continue
+		}
+		for _, url := range a.o.PeerURLs() {
+			f, err := a.peers.Archive(ctx, url, string(h.src), id)
+			if err != nil {
+				continue // a peer that has none, or cannot be read, says nothing
+			}
+			peer, err := decode(h.src, id, f.Record)
+			d := true
+			if err == nil {
+				d, err = differs(peer)
+			}
+			if err == nil && !d {
+				continue
+			}
+			if strict {
+				return a.mismatch(fmt.Sprintf("%s %d: a peer serves another record", h.src, id))
+			}
+			a.o.Alarm(AlarmPeerRecord, false, fmt.Sprintf("%s %d: the copy of %s is refused", h.src, id, url))
+		}
+	}
+	return nil
+}

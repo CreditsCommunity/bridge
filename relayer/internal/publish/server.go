@@ -104,17 +104,7 @@ func reaches(dir, p string) bool {
 func CheckServed(cfg config.Config) error { return checkServed(cfg, cfg.Publish.Dir) }
 
 func checkServed(cfg config.Config, dirs ...string) error {
-	secrets := []struct{ name, path string }{
-		{"keys.dir", cfg.Keys.Dir},
-		{"keys.node_data_dir", cfg.Keys.NodeDataDir},
-		{"credits.node_key_file", cfg.Credits.NodeKeyFile},
-		{"polygon.signer_key_file", cfg.Polygon.SignerKeyFile},
-		{"polygon.submitter_key_file", cfg.Polygon.SubmitterKeyFile},
-		{"store.path", cfg.Store.Path},
-		{"publish.tls_key", cfg.Publish.TLSKey},
-		{"control.socket", cfg.Control.Socket},
-		{"control.console_token_file", cfg.Control.ConsoleTokenFile},
-	}
+	secrets := cfg.PrivatePaths()
 	if cfg.Publish.ClaimPageDir != "" {
 		dirs = append(dirs, cfg.Publish.ClaimPageDir)
 	}
@@ -127,15 +117,15 @@ func checkServed(cfg config.Config, dirs ...string) error {
 			return fmt.Errorf("publish: cannot check the served directory %s: %w", dir, err)
 		}
 		for _, s := range secrets {
-			if s.path == "" {
+			if s.Path == "" {
 				continue
 			}
-			secret, err := realPath(s.path)
+			secret, err := realPath(s.Path)
 			if err != nil {
-				return fmt.Errorf("publish: cannot check %s: %w", s.name, err)
+				return fmt.Errorf("publish: cannot check %s: %w", s.Name, err)
 			}
 			if reaches(real, secret) || reaches(secret, real) {
-				return fmt.Errorf("publish: the served directory %s holds, or is inside, %s", dir, s.name)
+				return fmt.Errorf("publish: the served directory %s holds, or is inside, %s", dir, s.Name)
 			}
 		}
 	}

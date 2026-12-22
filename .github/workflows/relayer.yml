@@ -251,3 +251,73 @@ jobs:
             testdata-1/
             fixtures-run-1/executor/executor.log
           if-no-files-found: ignore
+
+  # the replayer of the source archive on the real contracts and a real executor (plan Task 20): the contracts are
+  # driven through the scenario of the fixtures, and each replayed history must answer as the contract does
+  replay:
+    name: Replay of the contracts' history (community executor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NODE_REF: community-v4.2.532-community.16
+      REPLAY_REQUIRE: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node (executor harness)
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages pytest thriftpy2==0.7.3 base58==2.2.0 -r tools/vectors/requirements.txt
+
+      # fails within a minute when the JVM does not run under the Landlock rules and the seccomp filter
+      - name: The executor starts confined
+        run: |
+          make -C relayer gen
+          cd relayer
+          REPLAY_JAR="$COMMUNITY_JAR" REPLAY_JDK="$PROBE_JDK" \
+            go test -tags replay -v -count=1 -timeout 5m -run TestRealExecutorStartsConfined ./internal/archive
+
+      - name: Histories of the real contracts
+        run: |
+          python3 relayer/scripts/gen_replay_history.py --node node --jar "$COMMUNITY_JAR" --jdk "$PROBE_JDK" \
+            --executor community --work "$RUNNER_TEMP/replay-run" --out "$RUNNER_TEMP/replay"
+
+      - name: Replay them
+        run: |
+          cd relayer
+          REPLAY_HISTORY="$RUNNER_TEMP/replay" REPLAY_JAR="$COMMUNITY_JAR" REPLAY_JDK="$PROBE_JDK" \
+            go test -tags replay -v -count=1 -timeout 30m -run TestReplayRealContracts ./internal/archive
+
+      - name: Upload the histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 7
+          name: replay-histories-${{ github.run_id }}
+          path: ${{ runner.temp }}/replay/*.json
+          if-no-files-found: ignore

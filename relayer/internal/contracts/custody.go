@@ -149,10 +149,12 @@ func (c *custody) NextWithdrawalID(ctx context.Context) (uint64, error) {
 }
 
 func (c *custody) FalseClaim(ctx context.Context, id uint64) (FalseClaimRec, bool, error) {
-	return optional(ctx, &c.conn, mFalseClaim, id, 6, func(r *record, v *FalseClaimRec) {
-		v.FalseID, v.Signer, v.WithdrawalID = r.u64(), r.addr(), r.wide()
-		v.ClaimHash, v.Prover, v.ProvedAt = r.word(), r.word(), r.u64()
-	}, func(v FalseClaimRec) uint64 { return v.FalseID })
+	return optional(ctx, &c.conn, mFalseClaim, id, 6, fillFalseClaim, func(v FalseClaimRec) uint64 { return v.FalseID })
+}
+
+func fillFalseClaim(r *record, v *FalseClaimRec) {
+	v.FalseID, v.Signer, v.WithdrawalID = r.u64(), r.addr(), r.wide()
+	v.ClaimHash, v.Prover, v.ProvedAt = r.word(), r.word(), r.u64()
 }
 
 func (c *custody) FalseClaimOf(ctx context.Context, signer common.Address) (uint64, bool, error) {

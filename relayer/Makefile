@@ -3,6 +3,7 @@ THRIFT_VERSION := 0.19.0
 GEN_PKG := github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/
 THRIFT_IMPORT := github.com/apache/thrift/lib/go/thrift
 GEN_DIR := internal/credits/gen
+EXEC_GEN_DIR := internal/archive/gen
 THRIFT_GO := go:package_prefix=$(GEN_PKG),thrift_import=$(THRIFT_IMPORT)
 GO ?= go
 FORGE ?= forge
@@ -20,6 +21,12 @@ gen:
 	mkdir -p $(GEN_DIR)
 	thrift -r --gen $(THRIFT_GO) -out $(GEN_DIR) .idl/api.thrift
 	thrift -r --gen $(THRIFT_GO) -out $(GEN_DIR) .idl/apidiag.thrift
+	mkdir -p $(EXEC_GEN_DIR)
+	# the replayer's executor services; not -r: they import the general and api packages generated above
+	thrift --gen $(THRIFT_GO) -out $(EXEC_GEN_DIR) .idl/executor.thrift
+	thrift --gen $(THRIFT_GO) -out $(EXEC_GEN_DIR) .idl/apiexec.thrift
+	# their command-line clients import the services from under GEN_PKG, where these are not
+	rm -r $(EXEC_GEN_DIR)/*/*-remote
 
 test:
 	$(GO) vet ./...

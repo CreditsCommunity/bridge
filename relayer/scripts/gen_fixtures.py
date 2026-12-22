@@ -15,6 +15,9 @@ testdata/common/answers.json       one relay call per distinct answer word, thro
 The "error" of a thrown call is the executor's text. It is NOT visible through a node, which answers status 1
 `call to contract failed` and nothing else: the entry says "visible_through_node": false.
 testdata/common/pause.json         the pause getter after each step of a pause
+testdata/common/records.json       every record the sources gave the relayer simulator, as the relay texts of the
+                                   certificate that carries it: the channel accumulators are recomputed from them
+testdata/common/digest.json        certs.digest_words over the last getSnapshot answers, for fixed vault values
 """
 import argparse
 import json
@@ -41,6 +44,26 @@ class Capture:
         self.getters = {}          # (contract, getter) -> [line], in first-seen order
         self.relays = []           # dicts
         self.pause = []
+        self.records = set()       # (type, fields text, payload) of every fact the simulator derived
+        self.bridge = b""
+        self.digests = []
+
+    def facts(self, sim):
+        """Records every fact sim derives from the sources; the derived ones without a channel are left out by the test."""
+        import certs
+        facts = sim.facts
+
+        def recorded():
+            out = facts()
+            for f in out:
+                if f.type == "Mint":
+                    continue                # `mints` has no source end
+                values = list(f.values)
+                if f.type != "SignerSet":
+                    values = sim.signer.values(f.type, values, f.payload)[1:]
+                self.records.add((f.type, certs.fields_text(f.type, values), f.payload))
+            return out
+        sim.facts = recorded
 
     def get(self, b, contract, getter, *args):
         import contract as cm
@@ -104,6 +127,9 @@ class Capture:
             dump(f"relay_{typ}.json", e)
         dump("answers.json", {k: answers[k] for k in sorted(answers)})
         dump("pause.json", self.pause)
+        dump("records.json", {"bridge": "0x" + self.bridge.hex(),
+                              "records": [{"type": t, "fields": f, "payload": p} for t, f, p in sorted(self.records)]})
+        dump("digest.json", {"digests": self.digests})
 
 
 def word(e):
@@ -350,6 +376,8 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
     vault = VaultModel(clock)
     sim = RelaySim(b, b.relayers, vault)
     sim.duplicate = True            # every certificate twice: the second answers done, stale, applied or late
+    cap.bridge = bytes(b.reg_key)
+    cap.facts(sim)
     w = World.__new__(World)
     w.b, w.vault, w.sim, w.clock = b, vault, sim, clock
 
@@ -642,6 +670,21 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         done_keys()
 
     stages.run("block", blocked)
+
+    def references():
+        """The records of the last state, the last getChannels and getSnapshot, and the reference digests."""
+        w.sim.facts()
+        common()
+        snapshots = {n: get(n, "getSnapshot") for n in NAMES}
+        newest = max(p for raw in snapshots.values() for p, _ in certs.snapshot_lines(raw))
+        for period, vault_values in ((newest, [123_000_000, 7, 20_000_000_000, 4_000_000_000, 3, True, False]),
+                                     (newest - 1, [5, 4, 3, 2, 1, False, True]),
+                                     (0, [0, 0, 0, 0, 0, False, True])):
+            names = ("userUsdc", "nextDepositId", "cap", "dailyCap", "signerNonce", "withdrawOnly", "invariantOk")
+            cap.digests.append({"period": period, "vault": dict(zip(names, vault_values)),
+                                "words": "0x" + certs.digest_words(snapshots, vault_values, period).hex()})
+
+    stages.run("references", references)
 
 
 def check(cap: Capture):

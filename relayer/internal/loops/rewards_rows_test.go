@@ -1,6 +1,7 @@
 package loops
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -19,6 +20,14 @@ func (r reports) Report(key string) ([]byte, bool, error) {
 
 func (r reports) PutReport(key string, data []byte) error {
 	r.m[key] = data
+	return nil
+}
+
+func (r reports) SetReports(set map[string][]byte, drop []string) error {
+	maps.Copy(r.m, set)
+	for _, key := range drop {
+		delete(r.m, key)
+	}
 	return nil
 }
 

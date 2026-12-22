@@ -246,7 +246,8 @@ type rwReader struct {
 	t0, deep int64
 	reads    int
 	rows     int64
-	err      error // of a read a call needed while it was applied: the pass stops
+	err      error  // of a read a call needed while it was applied: the pass stops
+	found    func() // the history showed the place reached
 }
 
 // readInputs goes on with the history of contract t for one step and stores what it learnt with its place.
@@ -270,9 +271,6 @@ func (e *Env) readInputs(ctx context.Context, key string, t cert.Target, t0 int6
 			return rwState{}, err
 		}
 	}
-	if st.Now.Last != (rwAnchor{}) && st.Now.Last.ID.Seq >= st.CheckSeq+rwCheckpointBlocks {
-		e.checkpoint(key, &st)
-	}
 	r := &rwReader{e: e, ctx: ctx, target: t, t0: t0, deep: deep, reads: rwScanPages, rows: rwScanRows,
 		contract: key32(e.Cfg.Contracts.Rewards)}
 	if t == cert.TargetMint {
@@ -283,6 +281,11 @@ func (e *Env) readInputs(ctx context.Context, key string, t cert.Target, t0 int6
 	}
 	if e.HistoryRows > 1 {
 		r.rows = int64(min(e.HistoryRows, rwScanRows))
+	}
+	r.found = func() {
+		if st.Now.Last.ID.Seq >= st.CheckSeq+rwCheckpointBlocks {
+			e.checkpoint(key, &st)
+		}
 	}
 	lost, err := r.run(&st.Now)
 	if err != nil {
@@ -329,6 +332,9 @@ func (r *rwReader) run(s *rwState) (lost bool, err error) {
 				return false, err
 			}
 			i := slices.IndexFunc(rows, func(x credits.ContractTx) bool { return anchorOf(x) == s.Last })
+			if i >= 0 {
+				r.found()
+			}
 			switch {
 			case i == 0 && from == 0:
 				s.Offset, s.Missed = 0, 0

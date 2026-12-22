@@ -50,3 +50,22 @@ func TestDeleteReport(t *testing.T) {
 		t.Errorf("%v %v", found, err)
 	}
 }
+
+// Several reports are written and dropped in one transaction: a call that is refused leaves all of them as they were.
+func TestSetReports(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "db", "store.db"), ident())
+	ok(t, s.PutReport("a", []byte("x")))
+	if err := s.SetReports(map[string][]byte{"b": []byte("y")}, []string{""}); err == nil {
+		t.Fatal("a bad name was taken")
+	}
+	if _, found, err := s.Report("b"); err != nil || found {
+		t.Fatal(found, err)
+	}
+	ok(t, s.SetReports(map[string][]byte{"b": []byte("y"), "c": []byte("z")}, []string{"a", "absent"}))
+	for key, want := range map[string]string{"a": "", "b": "y", "c": "z"} {
+		got, found, err := s.Report(key)
+		if err != nil || found != (want != "") || string(got) != want {
+			t.Fatalf("%s: %q %v %v", key, got, found, err)
+		}
+	}
+}

@@ -155,6 +155,8 @@ type Evidence struct {
 type Status struct {
 	Alarms   []string `json:"alarms"`
 	Watchdog string   `json:"watchdog"`
+	// Waits are the watchdog's checks that are not complete yet; while there are any, nothing is signed.
+	Waits []StatusWait `json:"waits,omitempty"`
 	// Phase is "first wave" while only Registry and Bonds are configured, and empty otherwise.
 	Phase        string `json:"phase,omitempty"`
 	Version      string `json:"version"`
@@ -167,6 +169,13 @@ type Status struct {
 	TimedFeesCS string `json:"timedFeesCs"`
 	// Replays are the replays running.
 	Replays []StatusReplay `json:"replays,omitempty"`
+}
+
+// StatusWait is a check of the watchdog that is not complete yet.
+type StatusWait struct {
+	Check   string `json:"check"`
+	SinceMs int64  `json:"sinceMs"`
+	Why     string `json:"why"`
 }
 
 // StatusReplay is a replay of a contract's history: how many transactions it has applied.

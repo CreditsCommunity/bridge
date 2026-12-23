@@ -169,6 +169,8 @@ type Env struct {
 	Finalized *types.Header
 	// WatchdogOK is false after Refresh; only the watchdog (spec 7.5) sets it, later in the same cycle.
 	WatchdogOK bool
+	// Waits are the checks of the last run of the watchdog that are not complete yet.
+	Waits []publish.StatusWait
 	// Invariant is InvariantUnknown after Refresh; only the watchdog sets it, later in the same cycle.
 	Invariant InvariantState
 	Alarms    []string
@@ -240,6 +242,7 @@ func (e *Env) evmError(err error) error {
 // Refresh reads the values of a cycle. It empties them first, so that after an error none looks fresh.
 func (e *Env) Refresh(ctx context.Context) error {
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
+	e.Waits = nil
 	e.Invariant, e.Self.MemberIndex, e.openSuspicion = InvariantUnknown, nil, false
 	e.guard = guard{}
 	health, err := e.Watch.Update(ctx)

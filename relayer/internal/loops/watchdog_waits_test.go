@@ -26,12 +26,11 @@ func (m notYetMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRe
 
 func TestWaitingCheckIsNamed(t *testing.T) {
 	t.Parallel()
-	c, e := changed(t, true, func(id uint64, r contracts.MintRecord) contracts.MintRecord {
-		if id == 1 {
-			return contracts.MintRecord{ID: 1, Status: 1, Hash: [32]byte{1}}
-		}
-		return r
-	})
+	c := funded(t, 3)
+	c.W.Deposit(user(1), 10*usd, 0)
+	c.finalize()
+	e := c.Envs[0]
+	e.L.Ten.Mint = notYetMint{e.L.Ten.Mint}
 	var out bytes.Buffer
 	e.L.Log = slog.New(slog.NewTextHandler(&out, nil))
 	lines := func() int {
@@ -40,12 +39,11 @@ func TestWaitingCheckIsNamed(t *testing.T) {
 		return n
 	}
 	c.jump(t, 20*time.Second)
-	watch(t, e) // suspected: not yet at depth
+	watch(t, e)
 	if e.L.WatchdogOK || len(e.L.Waits) != 1 || e.L.Waits[0].Check != "mints" || e.L.Waits[0].SinceMs == 0 ||
 		e.L.Waits[0].Why == "" {
 		t.Fatalf("%v %+v", e.L.WatchdogOK, e.L.Waits)
 	}
-	since := e.L.Waits[0].SinceMs
 	s, ok, err := e.Pub.GetStatus()
 	must(t, err)
 	if !ok || len(s.Waits) != 1 || s.Waits[0] != e.L.Waits[0] {

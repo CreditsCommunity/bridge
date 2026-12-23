@@ -109,6 +109,7 @@ func address(s string) (common.Address, error) {
 // AdoptVerdict takes into e what the watchdog's run left in w.
 func (e *Env) AdoptVerdict(w *Env) {
 	e.WatchdogOK, e.Invariant, e.guard, e.openSuspicion = w.WatchdogOK, w.Invariant, w.guard, w.openSuspicion
+	e.Waits = w.Waits
 }
 
 // NoVerdict is that of a watchdog that did not finish: a failed one, with a suspicion open.

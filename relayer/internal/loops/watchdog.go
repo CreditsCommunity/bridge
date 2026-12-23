@@ -81,6 +81,7 @@ const (
 	// polygonStepBack is how far the watchdog goes back from the finalized block to the node's head; further than
 	// that the node is behind.
 	polygonStepBack = 2 * time.Minute
+	waitingLogEvery = time.Minute
 	watchdogReport  = "watchdog/state"
 	watchdogFlag    = "watchdogFailing"
 )
@@ -98,6 +99,9 @@ type guard struct {
 type wdState struct {
 	// Suspects is, by check, the head at which an unconfirmed failure was first seen.
 	Suspects map[string]int64 `json:"suspects,omitempty"`
+	// Waiting are the checks last logged as waiting, and WaitingLoggedMs when.
+	Waiting         string `json:"waiting,omitempty"`
+	WaitingLoggedMs int64  `json:"waitingLoggedMs,omitempty"`
 	// Blind is, by check, since when it has not completed (node time).
 	Blind map[string]int64 `json:"blind,omitempty"`
 	// SuspectMs is, by check, the node's time when the failure of Suspects was first seen.
@@ -142,10 +146,11 @@ type shortRange struct {
 
 // wdRun is one run.
 type wdRun struct {
-	e *Env
-	s wdState
-	l wdLedger
-	h credits.Health
+	waits []publish.StatusWait
+	e     *Env
+	s     wdState
+	l     wdLedger
+	h     credits.Health
 	// invariant is what the run found about I1; custody and claims say that the ledger is up to date.
 	invariant InvariantState
 	custody   bool
@@ -249,6 +254,7 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Failure, incomplete error) {
 	e := r.e
 	errs := slices.Clone(r.broken)
+	r.waits = nil
 	for _, c := range r.checks() {
 		var found []Failure
 		var err error
@@ -269,6 +275,9 @@ func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Fa
 			if !ok || since == 0 {
 				since = now
 				r.s.Blind[c.name] = now
+			}
+			if errors.Is(err, errNotYet) && !c.alarmOnly {
+				r.waits = append(r.waits, publish.StatusWait{Check: c.name, SinceMs: since, Why: err.Error()})
 			}
 			if !errors.Is(err, errNotYet) {
 				e.alarm(AlarmWatchdogUnreadable, "check", c.name, "error", err)
@@ -474,6 +483,8 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		}
 	}
 	e.WatchdogOK = !failing && incomplete == nil
+	e.Waits = r.waits
+	r.logWaits()
 	e.openSuspicion = r.suspects()
 	if e.openSuspicion {
 		e.alarm(AlarmWithdrawalsHeld, "mints", idList(r.l.Beyond))
@@ -493,6 +504,26 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		e.log().Warn("watchdog: not complete", "error", incomplete)
 	}
 	return errors.Join(errs...)
+}
+
+// logWaits says which checks wait, when their names change and then once a minute.
+func (r *wdRun) logWaits() {
+	names := make([]string, len(r.waits))
+	for i, w := range r.waits {
+		names[i] = w.Check
+	}
+	key := strings.Join(names, ",")
+	now := r.h.HeadTimeMs
+	if key == r.s.Waiting && (key == "" || now-r.s.WaitingLoggedMs < waitingLogEvery.Milliseconds()) {
+		return
+	}
+	if key == "" {
+		r.e.log().Info("watchdog: nothing waits")
+	}
+	for _, w := range r.waits {
+		r.e.log().Info("watchdog: waiting", "check", w.Check, "sinceMs", w.SinceMs, "why", w.Why)
+	}
+	r.s.Waiting, r.s.WaitingLoggedMs = key, now
 }
 
 // suspects says whether a comparison of the money with Polygon is open: read from what is kept, so that a run that
@@ -544,7 +575,7 @@ func (r *wdRun) status(ctx context.Context, failing, complete bool) error {
 	if e.Pub == nil {
 		return nil
 	}
-	s := publish.Status{Watchdog: "ok", Version: e.Version, AtMs: r.h.HeadTimeMs}
+	s := publish.Status{Watchdog: "ok", Version: e.Version, AtMs: r.h.HeadTimeMs, Waits: r.waits}
 	switch {
 	case failing:
 		s.Watchdog = "failing"

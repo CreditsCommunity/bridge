@@ -972,10 +972,11 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   fewer than T of the copy (`slashed-member-in-set` meanwhile); an unmatched one makes the check wait. When `unbonded`
   is the only failure of a complete run, the `Slashed` of a matched slash is signed all the same.
 - `debit-record-differs` (critical) is the part of I23 that needs Exchange: every debit Token applied is what Exchange
-  recorded under its id. The relayer folds Exchange's records as the `debits` channel does and compares at Token's
-  counter; an id Exchange does not have is the same failure, and a wrong accumulator of Token's channel fails it too.
-  It is judged at depth and left as `burn-record-differs` is: nothing but a replaced block makes the two agree again.
-  `U` can still approve an unpause.
+  recorded under its id. The relayer folds Exchange's records as the `debits` channel does and compares at a counter it
+  read at Token; an id Exchange does not have is the same failure, and a wrong accumulator of Token's channel fails it
+  too. An archive behind Token is lag for 10 minutes; after that the run is incomplete (`debits at N of M`). A range
+  that differs is listed by its first id and the comparison goes on from Token's end of it. It is judged at depth and,
+  like `burn-record-differs`, has no way out short of a replaced block; `U` can still approve an unpause.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.

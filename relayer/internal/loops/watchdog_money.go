@@ -96,12 +96,15 @@ type wdLedger struct {
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record
 	BadSlash  map[uint64]string `json:"badSlash,omitempty"`
 
-	// DebitAcc is the fold of Exchange's debits below DebitNext; DebitGood is Token's counter when it last agreed, and
-	// BadDebits says how it does not.
-	DebitNext uint64            `json:"debitNext,omitempty"`
-	DebitAcc  [32]byte          `json:"debitAcc"`
-	DebitGood uint64            `json:"debitGood,omitempty"`
-	BadDebits map[string]string `json:"badDebits,omitempty"`
+	// DebitAcc is the fold of Exchange's debits below DebitNext; it starts from Token's own end at DebitGood, the
+	// counter of the last comparison, whose accumulator was DebitGoodAcc. DebitAim is the end of Token still to be
+	// compared. BadDebits are the ranges that differed, by their first id.
+	DebitNext    uint64            `json:"debitNext,omitempty"`
+	DebitAcc     [32]byte          `json:"debitAcc"`
+	DebitGood    uint64            `json:"debitGood,omitempty"`
+	DebitGoodAcc [32]byte          `json:"debitGoodAcc"`
+	DebitAim     *debitAim         `json:"debitAim,omitempty"`
+	BadDebits    map[uint64]string `json:"badDebits,omitempty"`
 }
 
 type openRec struct {
@@ -161,6 +164,9 @@ func (l *wdLedger) init() {
 	}
 	if l.BadSlash == nil {
 		l.BadSlash = map[uint64]string{}
+	}
+	if l.BadDebits == nil {
+		l.BadDebits = map[uint64]string{}
 	}
 }
 

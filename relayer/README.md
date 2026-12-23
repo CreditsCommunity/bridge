@@ -1425,6 +1425,8 @@ chain yourself first.
   not the remedy.
 - Every finding of these checks is kept, however many, and `incidents` lists them all. The evidence, the log and the
   alarm of a failure name the lowest 16 ids not accepted, and `count` says how many there are.
+- An accepted burn record is never signed: its id is passed and later withdrawals are signed. I1 counts it as what
+  Token's request says (0 without one), so a payment of the false record still breaks I1. Undoing brings all back.
 - It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
 
 ## False claims, BondClear and unbound keys

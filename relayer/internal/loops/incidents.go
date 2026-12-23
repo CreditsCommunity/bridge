@@ -332,6 +332,11 @@ func UnacceptIncident(e *Env, check string, id uint64) error {
 	if _, ok := s.Accepted[k]; !ok {
 		return fmt.Errorf("loops: %s %d was not accepted", check, id)
 	}
+	if check == checkBurnRecord {
+		if err := e.signAgain(id); err != nil {
+			return err
+		}
+	}
 	delete(s.Accepted, k)
 	return e.saveReport(incidentsReport, s)
 }

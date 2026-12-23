@@ -91,6 +91,13 @@ func TestPaymentOfAnAcceptedFalseRecordBreaksI1(t *testing.T) {
 	accept(t, e, "burn-record-differs", first)
 	c.judged(t, e)
 	e.healthyWatch(t)
+	// whatever the store holds, nothing of the id is signed again at a restart
+	must(t, e.Store.RecordWithdrawal(store.Signed{ID: first, ClaimHash: eip712.HashStruct(claim), Seq: 1,
+		BlockHash: []byte{1}}))
+	must(t, e.L.Republish(ctx, first))
+	if e.claimed(t, first) {
+		t.Fatal("the false claim was signed")
+	}
 	c.vaultClaim(t, claim, 0, 1, 2)
 	c.judged(t, e)
 	c.judged(t, e)

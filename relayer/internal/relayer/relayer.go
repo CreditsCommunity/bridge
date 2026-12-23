@@ -939,7 +939,7 @@ func (r *Relayer) publishStatus(v verdict) {
 	done := make(chan struct{})
 	r.status = done
 	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Waits: loops.Published(v.waits), Version: r.d.Version,
-		AtMs: r.now.View.NowMs, WalletHeldUntilMs: r.noteHold()}
+		AtMs: r.now.View.NowMs, WalletHeldUntilMs: r.noteHold(), Incidents: loops.PublishedIncidents(r.d.Store)}
 	if r.firstWave {
 		s.Phase = phaseFirstWave
 	}

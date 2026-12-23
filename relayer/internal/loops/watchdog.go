@@ -569,6 +569,9 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	if err := r.save(); err != nil {
 		errs = append(errs, err)
 	}
+	if err := r.noteIncidents(); err != nil {
+		errs = append(errs, err)
+	}
 	if err := r.status(ctx, failing, incomplete == nil); err != nil {
 		errs = append(errs, err)
 	}
@@ -602,7 +605,11 @@ func (r *wdRun) logWaits() {
 // could not look again clears nothing. No withdrawal is signed meanwhile.
 func (r *wdRun) suspects() bool {
 	_, i1 := r.s.Suspects["i1"]
-	return i1 || len(r.l.Beyond)+len(r.l.BadMints)+len(r.l.BadClaims)+len(r.l.BadQueue) > 0
+	claims := len(unaccepted(r, "unknown-claim", r.l.BadClaims))
+	if i1 {
+		claims = len(r.l.BadClaims)
+	}
+	return i1 || len(r.l.Beyond)+len(unaccepted(r, "mint-hash", r.l.BadMints))+claims+len(r.l.BadQueue) > 0
 }
 
 // evidence publishes each failure once while it stands.
@@ -654,6 +661,7 @@ func (r *wdRun) status(ctx context.Context, failing, complete bool) error {
 	case !complete:
 		s.Watchdog = "unknown"
 	}
+	s.Incidents = PublishedIncidents(e.Store)
 	s.Alarms = slices.Clone(e.Alarms)
 	if e.Pipe != nil {
 		s.Alarms = append(s.Alarms, e.Pipe.Alarms()...)

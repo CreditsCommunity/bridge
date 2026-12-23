@@ -206,6 +206,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		out.OpenMints = append(out.OpenMints, m.DepositID)
 	}
 	s.money(ctx, e, &out, &failed, rec, found)
+	out.Incidents, err = acceptedIncidents(e)
+	failed.note("incidents", err)
 	out.Unread = failed
 	return out, nil
 }

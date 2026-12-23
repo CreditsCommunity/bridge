@@ -1165,6 +1165,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | --- | --- |
 | `watchdog-failure` | An invariant or a record does not hold and a pause was offered. Read `evidence/` and tell the other relayers. |
 | `signed-burn-removed` | A burn you signed is no longer in the chain. Check your node, then tell the other relayers. |
+| `incident-accepted` | You accepted a finding (`relayer ctl incidents`): it stands until `accept-incident <check> <id> --undo`. |
 | `pause-polygon-missing` | Critical: a pause is wanted and no finalized Polygon block is read, so the vault cannot be paused from here. Fix the Polygon RPC that does not answer; meanwhile ask another relayer to check the vault is paused (`relayer ctl status`). |
 | `vault-update-stale` | An approved vault action, or a signed update, has waited more than an hour. `relayer ctl pending` shows it: check the members that have not signed, the submitter's POL (`pol-low`) and `vault-action-held` / `vault-action-unusable`. |
 | `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
@@ -1369,6 +1370,45 @@ Also worth knowing:
   genesis hash shown with the other founders before typing `sign`.
 - For wallet and explorer authors: csUSDC that a wallet received only through relays is not in the node's token
   holder list until that wallet makes a transfer. `balanceOf` is right; `register()` lists the caller.
+
+### Accepting an incident that stays for good
+
+A false record that was once proven stays on chain for ever. The check that found it then fails for ever, and this
+relayer signs nothing but `Burn`, `SignerSet` and risk-lowering decisions, even after the colluders are gone.
+
+```sh
+relayer ctl incidents                                                     # what is listed, with its evidence
+relayer ctl accept-incident burn-record-differs 41 --reason "see report"  # asks for the number; --yes does not skip it
+relayer ctl accept-incident burn-record-differs 41 --undo
+```
+
+Accept only after all of these: the colluders' keys are out of the signer set (`status`, the sets); the loss, if any,
+is covered and published; the other operators have read the same evidence and agree. Read the values shown against the
+chain yourself first.
+
+| Check | Can be accepted |
+|---|---|
+| `burn-record-differs`, `mint-hash`, `fabricated-slash` | yes |
+| `unknown-claim` (a claim the vault took without its record) | only once it is paid, and only while `i1` passes (the loss is covered again) |
+| `unknown-claim` of a queued claim | no: it is not paid yet |
+| `queue` | no: it leaves the check by itself once the claim is paid. The vault has no call that voids a queued claim |
+| `i1`, `shortfalls`, `mint-beyond-deposits`, `mint-mismatch`, `unbonded`, `copies`, `i23`, any other | no: it clears by itself, or money is missing now |
+
+- Exactly one finding is accepted: the check, the number and what was found. If the values change, or another finding
+  appears, the check fails again.
+- It is kept in this relayer's store only. Nothing is sent to a chain, and every operator decides for itself. A lost
+  store loses the acceptances: accept again.
+- While it stands the alarm `incident-accepted` stays on, `status` and `incidents` show it, and `status.json` names the
+  check and the number.
+- A check keeps at most 16 findings, the accepted ones among them. For `mint-hash` and `fabricated-slash` one more
+  is not passed: the watchdog is never complete, nothing is signed, and `incidents` shows
+  "16 findings listed, more not shown: <check>". With that many false records this command is not the remedy.
+- A check lists at most 16 open findings (accepted ones do not count), and what does not fit is not shown. While 16
+  are open nothing of that check can be accepted, so it goes on failing. With that many false records this command is
+  not the remedy.
+- Every finding of these checks is kept, however many, and `incidents` lists them all. The evidence, the log and the
+  alarm of a failure name the lowest 16 ids not accepted, and `count` says how many there are.
+- It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
 
 ## False claims, BondClear and unbound keys
 

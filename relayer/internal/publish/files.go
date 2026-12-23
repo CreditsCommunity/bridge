@@ -169,8 +169,16 @@ type Status struct {
 	// TimedReads and TimedFeesCS are the paid reads of the day (UTC) and what they cost.
 	TimedReads  int    `json:"timedReads"`
 	TimedFeesCS string `json:"timedFeesCs"`
+	// Incidents are the findings of the watchdog this relayer's operator has accepted.
+	Incidents []StatusIncident `json:"incidents,omitempty"`
 	// Replays are the replays running.
 	Replays []StatusReplay `json:"replays,omitempty"`
+}
+
+// StatusIncident is an accepted finding: its check and number, nothing else.
+type StatusIncident struct {
+	Check string `json:"check"`
+	ID    uint64 `json:"id"`
 }
 
 // StatusWait is a check of the watchdog that is not complete yet. Its reason stays in the log and in `relayer ctl

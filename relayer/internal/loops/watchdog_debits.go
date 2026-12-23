@@ -25,10 +25,13 @@ type debitMark struct {
 	Head int64    `json:"head"`
 }
 
-// badRange is a range of debits that differed, to its last id.
+// badRange is a range of debits that differed, to its last id: Token's end after it, and this relayer's fold of
+// Exchange's records up to there, zero where Exchange has no record that far.
 type badRange struct {
-	To  uint64 `json:"to"`
-	Why string `json:"why"`
+	To    uint64   `json:"to"`
+	Why   string   `json:"why"`
+	Token [32]byte `json:"tokenAcc"`
+	Own   [32]byte `json:"exchangeAcc"`
 }
 
 // checkDebits is the part of I23 that Token alone cannot show (spec 7.5: every applied debit matches an Exchange
@@ -44,7 +47,8 @@ type badRange struct {
 //	           DebitSince, the first run that had it to compare, after that not. Only a comparison ends DebitSince
 //	suspected  a range listed, from DebitFrom on: it differed, not yet at depth, or the fold was reset below it. The run
 //	           is not complete; at depth from the first sight it is the failure
-//	listed     a range below DebitFrom: it differed at depth, and the fold went on from Token's end of it. The run fails
+//	listed     a range below DebitFrom: it differed at depth, and the fold went on from Token's end of it. The run fails,
+//	           unless the operator accepted the range (incidents.go): exactly its ids and both accumulators
 //
 // What moves it:
 //
@@ -110,16 +114,14 @@ func (r *wdRun) checkDebits(ctx context.Context) ([]Failure, error) {
 		errs = r.compareDebits(ctx, applied, acc, recorded)
 	}
 	var details map[string]string
-	if len(l.BadDebits) > 0 {
-		shown := map[uint64]badRange{}
-		for _, first := range sortedKeys(l.BadDebits)[:min(wdBad, len(l.BadDebits))] {
-			shown[first] = l.BadDebits[first]
-		}
-		details = map[string]string{"ids": idList(shown), "count": dec(uint64(len(l.BadDebits))),
-			"type": cert.ExchangeDebits.Name()}
-		for first, x := range shown {
-			details[dec(first)] = fmt.Sprintf("to %d: %s", x.To, x.Why)
-		}
+	if bad := unaccepted(r, "debit-record-differs", l.BadDebits); len(bad) > 0 {
+		details = summary(bad, func(ids map[uint64]bool) map[string]string {
+			out := map[string]string{"ids": idList(ids), "type": cert.ExchangeDebits.Name()}
+			for first := range ids {
+				out[dec(first)] = fmt.Sprintf("to %d: %s", l.BadDebits[first].To, l.BadDebits[first].Why)
+			}
+			return out
+		})
 	}
 	out, verr := r.verdictAt("debit-record-differs", true, details)
 	return out, errors.Join(errs, verr)
@@ -180,6 +182,7 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 		aim := *l.DebitAim
 		deep := r.h.Head-aim.Head >= e.Cfg.Credits.Confirmations
 		var why string
+		var own [32]byte
 		if aim.N > recorded {
 			why = "Exchange has no debit from " + dec(recorded)
 		} else {
@@ -187,18 +190,21 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 				return err
 			}
 			if l.DebitNext < aim.N {
-				// no grace while ranges are listed
-				if time.Duration(now-l.DebitSince)*time.Millisecond > debitLag || len(l.BadDebits) > 0 {
+				// no grace while ranges are listed that nobody accepted
+				if time.Duration(now-l.DebitSince)*time.Millisecond > debitLag ||
+					len(unaccepted(r, "debit-record-differs", l.BadDebits)) > 0 {
 					return fmt.Errorf("%w: debits at %d of %d", errNotYet, l.DebitNext, aim.N)
 				}
 				break
 			}
-			if l.DebitAcc != aim.Acc {
+			own = l.DebitAcc
+			if own != aim.Acc {
 				why = "not what Exchange recorded"
 			}
 		}
 		l.DebitSince = 0 // compared
-		bad := badRange{aim.N - 1, why + " (exchangeNext " + dec(recorded) + ", tokenAcc " + hexHash(aim.Acc) + ")"}
+		bad := badRange{To: aim.N - 1, Own: own, Token: aim.Acc,
+			Why: why + " (exchangeNext " + dec(recorded) + ", tokenAcc " + hexHash(aim.Acc) + ")"}
 		switch {
 		case why != "": // listed at first sight; the fold moves only at depth
 			l.BadDebits[l.DebitGood] = bad // every range is kept: what goes out is bounded

@@ -1400,6 +1400,7 @@ chain yourself first.
 | Check | Can be accepted |
 |---|---|
 | `burn-record-differs`, `mint-hash`, `fabricated-slash` | yes |
+| `debit-record-differs` (the number is the first debit of a range) | once the range is at depth; not while it is only suspected, or compared again after a replaced block |
 | `unknown-claim` (a claim the vault took without its record) | only once it is paid, and only while `i1` passes (the loss is covered again) |
 | `unknown-claim` of a queued claim | no: it is not paid yet |
 | `queue` | no: it leaves the check by itself once the claim is paid. The vault has no call that voids a queued claim |

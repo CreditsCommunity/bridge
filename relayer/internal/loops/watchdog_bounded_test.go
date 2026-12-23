@@ -541,8 +541,8 @@ func TestSignedItemUnreadForTenMinutesIsIncomplete(t *testing.T) {
 	}
 }
 
-// A record missing before and not answered in this run is in no pausing failure.
-func TestRecordNotAnsweredDoesNotPause(t *testing.T) {
+// A record not answered keeps its age and alarms; the check only alarms, so signing goes on.
+func TestRecordNotAnsweredKeepsItsAge(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 3)
 	e := c.Envs[0]
@@ -554,17 +554,11 @@ func TestRecordNotAnsweredDoesNotPause(t *testing.T) {
 	watch(t, e) // missing
 	c.jump(t, 25*time.Hour)
 	node.left = 0
-	for range 2 {
-		watch(t, e)
-		if c.pauseKind() != 0 || e.L.WatchdogOK || !slices.Contains(e.L.Alarms, loops.AlarmRelayLag) {
-			t.Fatalf("%d %v %v", c.pauseKind(), e.L.WatchdogOK, e.L.Alarms)
-		}
-		c.jump(t, 20*time.Second)
-	}
-	node.left = 1000
+	log := e.logged()
 	watch(t, e)
-	if c.pauseKind() == 0 || !slices.Contains(checksOf(t, e), "records") {
-		t.Fatalf("%v", e.L.Alarms)
+	if c.pauseKind() != 0 || !e.L.WatchdogOK || !e.alarm(loops.AlarmRelayLag) ||
+		!e.alarm(loops.AlarmWatchdogUnreadable) || !criticalLag(log.String(), "slashes") {
+		t.Fatalf("%d %v %v", c.pauseKind(), e.L.WatchdogOK, e.L.Alarms)
 	}
 }
 

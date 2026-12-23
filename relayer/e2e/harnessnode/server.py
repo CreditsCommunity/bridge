@@ -386,6 +386,14 @@ class Node:
         self.server.close()
 
 
+def offset_clock(path):
+    """The time in ms, ahead by the seconds in the file at path. The harness writes it atomically."""
+    def now():
+        with open(path) as f:
+            return int((time.time() + int(f.read())) * 1000)
+    return now
+
+
 def main(argv):
     import base58
     ap = argparse.ArgumentParser(description="The harness node (tests only)")
@@ -399,6 +407,8 @@ def main(argv):
     ap.add_argument("--trusted", action="append", default=[], metavar="B58",
                     help="a wallet that was real trusted in the history blocks")
     ap.add_argument("--work", help="executor work directory (default: a temporary one)")
+    ap.add_argument("--clock-offset", metavar="FILE",
+                    help="seconds the node's clock runs ahead of the machine's, read at each use")
     a = ap.parse_args(argv)
     if len(a.jar) != 1:
         ap.error("one --jar: a harness node runs one executor")
@@ -418,7 +428,8 @@ def main(argv):
         try:
             engine.start()
             chain = blocks.Chain(engine, funds=funds, history=a.history, block_ms=a.block_ms,
-                                 trusted=[base58.b58decode(w) for w in a.trusted])
+                                 trusted=[base58.b58decode(w) for w in a.trusted],
+                                 clock=offset_clock(a.clock_offset) if a.clock_offset else None)
             node = Node(chain, a.port, a.block_ms, a.host)
             node.start()
             print(f"harness node: executor {name}, listening on {a.host}:{a.port}", flush=True)

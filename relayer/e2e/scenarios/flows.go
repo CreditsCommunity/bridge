@@ -1,0 +1,314 @@
+// The flows suite (plan Task 39): what the smoke does, then the steps of spec 16.1 that need the real contracts, and at
+// the end every certificate type applied.
+
+package scenarios
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+)
+
+func flows(e *harness.Env) []Scenario {
+	list, g := smoke(e), &governance{}
+	var out []Scenario
+	for _, name := range []string{"genesis", "ctl", "deposit-and-conversion", "withdrawal"} {
+		out = append(out, list[slices.IndexFunc(list, func(s Scenario) bool { return s.Name == name })])
+	}
+	return append(out,
+		Scenario{"exchange-buy-and-claim", func(ctx context.Context) (string, error) { return buyAndClaim(ctx, e) }},
+		Scenario{"rotation", func(ctx context.Context) (string, error) { return rotation(ctx, e) }},
+		Scenario{"proposal-and-application", func(ctx context.Context) (string, error) { return g.votes(ctx, e) }},
+		Scenario{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, len(e.Relayers)-1) }},
+		Scenario{"epoch", func(ctx context.Context) (string, error) { return epoch(ctx, e) }},
+		Scenario{"decision-and-outcome", func(ctx context.Context) (string, error) { return g.execute(ctx, e) }},
+		Scenario{"false-claim", func(ctx context.Context) (string, error) {
+			return falseClaim(ctx, e, len(e.Relayers)-2)
+		}},
+		Scenario{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e) }},
+	)
+}
+
+// buyAndClaim has the user of the smoke buy CS with csUSDC, and claim it: it holds CS, so nobody delivers it.
+func buyAndClaim(ctx context.Context, e *harness.Env) (string, error) {
+	user := harness.TestWallet("user")
+	before, err := e.Credits.Node.Balance(ctx, user.Public())
+	if err != nil {
+		return "", err
+	}
+	id, err := e.ToExchange(ctx, user, "5", harness.ConservativePrice)
+	if err != nil {
+		return "", err
+	}
+	var claim units.CS
+	err = e.Wait(ctx, 8*time.Minute, "the CS bought to be claimable", func() (bool, error) {
+		claim, err = e.Ten.Exchange.CsClaimable(ctx, user.Public())
+		return claim > 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := e.Call(ctx, user, e.Contracts.Exchange, "claimCs"); err != nil {
+		return "", err
+	}
+	after, err := e.Credits.Node.Balance(ctx, user.Public())
+	if err != nil || after <= before {
+		return "", fmt.Errorf("claimCs moved the balance from %s to %s: %v", before, after, err)
+	}
+	return fmt.Sprintf("credit %d: %s CS bought with 5 csUSDC and claimed", id, claim), nil
+}
+
+// rotation has the second relayer take a new signing key: Bonds and Registry, then the new set on the nine copies and
+// on the vault.
+func rotation(ctx context.Context, e *harness.Env) (string, error) {
+	const i = 1
+	path, err := e.NewSignerKey(ctx, i)
+	if err != nil {
+		return "", err
+	}
+	if out, err := e.CtlSigned(ctx, i, "rotate-signer", "--new-key", path); err != nil {
+		return "", fmt.Errorf("rotate-signer: %s: %w", out, err)
+	}
+	if err := e.UseSignerKey(i, path); err != nil {
+		return "", err
+	}
+	err = e.Wait(ctx, 8*time.Minute, "set 1 on the nine copies and the vault", func() (bool, error) {
+		for _, t := range cert.Targets(cert.Fact{Type: cert.SignerSet}) {
+			cd, err := e.Ten.Target(t).CertDone(ctx, cert.SignerSet, "1")
+			if err != nil || cd.State == "none" {
+				return false, fmt.Errorf("%s: %s %v", t, cd.State, err)
+			}
+		}
+		n, err := e.VaultNonce(ctx)
+		return n >= 1, err
+	})
+	if err != nil {
+		return "", err
+	}
+	return "relayer 2 signs with its new key; the nine copies and the vault hold the set", nil
+}
+
+// governance is what votes opened and the rest of the suite sees through.
+type governance struct{ proposal, applicant uint64 }
+
+// votes has the founders propose a parameter change in Gov, vote for it, and vote for the application of one more
+// relayer. Both votes run 14 days, which the epoch's scenario lives.
+func (g *governance) votes(ctx context.Context, e *harness.Env) (string, error) {
+	out, err := e.Ctl(ctx, 0, "propose", "param", "minWithdrawal", "2")
+	if err != nil {
+		return "", err
+	}
+	if g.proposal, err = proposalID(out); err != nil {
+		return "", err
+	}
+	if g.applicant, err = e.Apply(ctx); err != nil {
+		return "", err
+	}
+	for i := range e.Relayers {
+		if _, err := e.Ctl(ctx, i, "vote", "proposal", strconv.FormatUint(g.proposal, 10), "yes"); err != nil {
+			return "", err
+		}
+		// the applicant's record reaches Tally by a RelayerStatus: until then a vote is refused
+		err := e.Wait(ctx, 8*time.Minute, "Tally to take a vote for the application", func() (bool, error) {
+			_, err := e.Ctl(ctx, i, "vote", "application", strconv.FormatUint(g.applicant, 10), "yes")
+			return err == nil, err
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("proposal %d and application %d voted by the founders", g.proposal, g.applicant), nil
+}
+
+// execute has the passed proposal executed: its decision and the vote's outcome are then certified and applied.
+func (g *governance) execute(ctx context.Context, e *harness.Env) (string, error) {
+	err := e.Wait(ctx, 8*time.Minute, "the proposal to be passed", func() (bool, error) {
+		p, _, err := e.Ten.Gov.Proposal(ctx, g.proposal)
+		if err != nil {
+			return false, err
+		}
+		return p.Status == "passed" || p.Status == "executed", fmt.Errorf("it is %s", p.Status)
+	})
+	if err != nil {
+		return "", err
+	}
+	if p, _, err := e.Ten.Gov.Proposal(ctx, g.proposal); err != nil || p.Status != "executed" {
+		if _, err := e.Ctl(ctx, 0, "execute", strconv.FormatUint(g.proposal, 10)); err != nil {
+			return "", err
+		}
+	}
+	if err := waitApplied(ctx, e, 8*time.Minute, cert.Decision, cert.VoteOutcome); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("proposal %d passed and applied; the outcome of application %d applied", g.proposal,
+		g.applicant), nil
+}
+
+// falseClaim has relayer i sign a false claim: the others prove it, and it is slashed.
+func falseClaim(ctx context.Context, e *harness.Env, i int) (string, error) {
+	if err := e.StopRelayer(i); err != nil {
+		return "", err
+	}
+	if err := e.StartRelayer(i, "false-claim", ""); err != nil {
+		return "", err
+	}
+	err := e.Wait(ctx, 10*time.Minute, "the false signer to be slashed", func() (bool, error) {
+		b, ok, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
+		return ok && b.SlashID >= 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := waitApplied(ctx, e, 8*time.Minute, cert.FalseClaim, cert.Slashed); err != nil {
+		return "", err
+	}
+	// a slashed relayer signs nothing more that counts
+	if err := e.StopRelayer(i); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("relayer %d's false claim proven: FalseClaim and Slashed applied", i+1), nil
+}
+
+// leave has relayer i leave the set; its bond is cleared later.
+func leave(ctx context.Context, e *harness.Env, i int) (string, error) {
+	if out, err := e.CtlSigned(ctx, i, "leave"); err != nil {
+		return "", fmt.Errorf("leave: %s: %w", out, err)
+	}
+	err := e.Wait(ctx, 8*time.Minute, "Bonds to take the leave", func() (bool, error) {
+		b, ok, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
+		return ok && b.ExitNonce >= 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("relayer %d left", i+1), nil
+}
+
+// epoch lives a whole epoch hour by hour, so that its participation is there, and the two days after it: the close,
+// the payees and the payout. A small buy every other day keeps the band where the asks are.
+func epoch(ctx context.Context, e *harness.Env) (string, error) {
+	const epochMs = 7 * 86_400_000
+	at := func() int64 { return e.Now().UnixMilli() - e.T0Ms }
+	ep := at()/epochMs + 1
+	for at() < ep*epochMs {
+		if err := e.Live(ctx, min(12*time.Hour, time.Duration(ep*epochMs-at())*time.Millisecond+time.Minute),
+			12*time.Hour, 8*time.Second); err != nil {
+			return "", err
+		}
+	}
+	buyer := harness.TestWallet("user")
+	end := (ep+1)*epochMs + 3*86_400_000
+	for hours := 0; at() < end; hours++ {
+		if err := e.Live(ctx, time.Hour, time.Hour, 5*time.Second); err != nil {
+			return "", err
+		}
+		if hours%48 == 0 {
+			if _, err := e.ToExchange(ctx, buyer, "1", "0.03"); err != nil {
+				e.Logf("the buy of hour %d: %v", hours, err)
+			}
+		}
+		if hours%24 == 0 {
+			a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
+			e.Logf("hour %d of epoch %d: accounting %+v %v", hours, ep, a, err)
+		}
+	}
+	if err := waitApplied(ctx, e, 10*time.Minute, cert.Participation, cert.Payees, cert.Payout); err != nil {
+		return "", err
+	}
+	a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("epoch %d lived: %+v", ep, a), nil
+}
+
+// applied counts the certificates of each published type that a contract has applied.
+func applied(ctx context.Context, e *harness.Env) (map[cert.Type]int, map[cert.Type][]string, error) {
+	published, err := e.Published()
+	if err != nil {
+		return nil, nil, err
+	}
+	n := map[cert.Type]int{}
+	if _, ok, err := e.Ten.Registry.Genesis(ctx); err != nil {
+		return nil, nil, err
+	} else if ok {
+		n[cert.Genesis]++
+	}
+	for t, keys := range published {
+		for _, key := range keys {
+			for target := cert.TargetToken; target <= cert.TargetRewards && t != cert.Genesis; target++ {
+				cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
+				if err != nil {
+					return nil, nil, fmt.Errorf("getCertDone %s %s on %s: %w", t.Name(), key, target, err)
+				}
+				if cd.State != "none" {
+					n[t]++
+					break
+				}
+			}
+		}
+	}
+	return n, published, nil
+}
+
+// waitApplied waits until each of types has an applied certificate.
+func waitApplied(ctx context.Context, e *harness.Env, timeout time.Duration, types ...cert.Type) error {
+	return e.Wait(ctx, timeout, fmt.Sprintf("applied certificates of %v", names(types)), func() (bool, error) {
+		n, published, err := applied(ctx, e)
+		if err != nil {
+			return false, err
+		}
+		for _, t := range types {
+			if n[t] == 0 {
+				return false, fmt.Errorf("no %s applied (%d published)", t.Name(), len(published[t]))
+			}
+		}
+		return true, nil
+	})
+}
+
+func names(types []cert.Type) (out []string) {
+	for _, t := range types {
+		out = append(out, t.Name())
+	}
+	return out
+}
+
+// proposalID reads the id from what `ctl propose` printed.
+func proposalID(out []byte) (uint64, error) {
+	m := regexp.MustCompile(`proposal (\d+)`).FindSubmatch(out)
+	if m == nil {
+		return 0, fmt.Errorf("ctl propose printed no proposal id: %s", out)
+	}
+	return strconv.ParseUint(string(m[1]), 10, 64)
+}
+
+// types wants every certificate type applied: read with getCertDone on the contracts, for the keys the relayers
+// published.
+func types(ctx context.Context, e *harness.Env) (string, error) {
+	n, published, err := applied(ctx, e)
+	if err != nil {
+		return "", err
+	}
+	var seen, missing []string
+	for t := cert.SignerSet; t <= cert.MintOrder; t++ {
+		if n[t] == 0 {
+			missing = append(missing, fmt.Sprintf("%s (%d published)", t.Name(), len(published[t])))
+		} else {
+			seen = append(seen, fmt.Sprintf("%s=%d", t.Name(), n[t]))
+		}
+	}
+	if len(missing) > 0 {
+		return "", fmt.Errorf("no applied certificate of %s; applied: %s", strings.Join(missing, ", "),
+			strings.Join(seen, " "))
+	}
+	return "all applied: " + strings.Join(seen, " "), nil
+}

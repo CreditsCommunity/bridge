@@ -1,0 +1,148 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/signer/core/apitypes"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+)
+
+// Call is a signed call of from to method of the contract at address.
+func (e *Env) Call(ctx context.Context, from Wallet, address, method string, params ...*general.Variant) error {
+	to, err := Key(address)
+	if err != nil {
+		return err
+	}
+	_, err = e.Credits.send(ctx, from, method, func(id uint64) (*api.Transaction, error) {
+		return credits.NewCall(from, id, to, method, params, maxFee, time.Now())
+	})
+	return err
+}
+
+// Live moves the test bridge on by total, in jumps of step with settle of real time after each, so that the relayers do
+// the work of the hours they pass.
+func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error {
+	e.log("living %s in jumps of %s", total, step)
+	for total >= time.Second {
+		d := min(step, total)
+		if err := e.Jump(ctx, d); err != nil {
+			return err
+		}
+		total -= d
+		t := time.After(settle)
+		if err := e.wait(ctx, settle+time.Minute, "the relayers to settle", func() (bool, error) {
+			select {
+			case <-t:
+				return true, nil
+			default:
+				return false, nil
+			}
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Published lists, by type, the keys of the certificates the relayers have published.
+func (e *Env) Published() (map[cert.Type][]string, error) {
+	out := map[cert.Type][]string{}
+	for i, f := range e.founders {
+		for t := cert.SignerSet; t <= cert.MintOrder; t++ {
+			files, err := filepath.Glob(filepath.Join(f.dir, "public", "31337", e.Contracts.Registry, "certs", t.Name(), "*.json"))
+			if err != nil {
+				return nil, fmt.Errorf("relayer %d: %w", i+1, err)
+			}
+			for _, path := range files {
+				key := strings.TrimSuffix(filepath.Base(path), ".json")
+				if !slices.Contains(out[t], key) {
+					out[t] = append(out[t], key)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// CtlSigned runs `relayer ctl` against relayer i for an operation that the relayer's Polygon wallet signs: it takes
+// the typed data the first run writes, signs it with the test wallet and runs it again with the signature.
+func (e *Env) CtlSigned(ctx context.Context, i int, args ...string) ([]byte, error) {
+	f := e.founders[i]
+	path := filepath.Join(f.dir, "control", "typed-data.json")
+	first, err := e.Ctl(ctx, i, append(slices.Clone(args), "--typed-data-out", path)...)
+	if err == nil {
+		return first, fmt.Errorf("%s asked for no signature: %s", strings.Join(args, " "), first)
+	}
+	raw, rerr := run(ctx, f.user, nil, nil, "cat", path)
+	if rerr != nil {
+		return nil, fmt.Errorf("%w; %w", err, rerr)
+	}
+	var typed apitypes.TypedData
+	if err := json.Unmarshal(raw, &typed); err != nil {
+		return nil, err
+	}
+	digest, _, err := apitypes.TypedDataAndHash(typed)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := crypto.Sign(digest, f.wallet)
+	if err != nil {
+		return nil, err
+	}
+	sig[64] += 27
+	return e.Ctl(ctx, i, append(slices.Clone(args), "--wallet-sig", hexutil.Encode(sig))...)
+}
+
+// NewSignerKey makes a new signing key of relayer i, in its key directory, and returns its file.
+func (e *Env) NewSignerKey(ctx context.Context, i int) (string, error) {
+	path := filepath.Join(e.founders[i].dir, "keys", "signer2.key")
+	// keygen refuses while the relayer runs
+	if err := e.StopRelayer(i); err != nil {
+		return "", err
+	}
+	_, err := e.Relayer(ctx, i, "keygen", "-out", path)
+	if err != nil {
+		return "", err
+	}
+	return path, e.StartRelayer(i, "", "")
+}
+
+// UseSignerKey restarts relayer i with the signing key of the file.
+func (e *Env) UseSignerKey(i int, path string) error {
+	if err := e.StopRelayer(i); err != nil {
+		return err
+	}
+	f := e.founders[i]
+	raw, err := os.ReadFile(f.conf)
+	if err != nil {
+		return err
+	}
+	old := filepath.Join(f.dir, "keys", "signer.key")
+	if err := os.WriteFile(f.conf, []byte(strings.ReplaceAll(string(raw), old, path)), 0o644); err != nil {
+		return err
+	}
+	return e.StartRelayer(i, "", "")
+}
+
+// VaultNonce is the vault's signer set nonce.
+func (e *Env) VaultNonce(ctx context.Context) (uint64, error) {
+	var n uint64
+	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &n, "signerNonce")
+	return n, err
+}
+
+// Logf writes a line of the harness' log.
+func (e *Env) Logf(format string, a ...any) { e.log(format, a...) }

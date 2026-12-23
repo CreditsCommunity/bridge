@@ -41,6 +41,11 @@ on:
         description: Measure the load suite of the end-to-end harness (plan Task 38c, about 20 minutes)
         type: boolean
         default: false
+      e2e:
+        description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
+        type: choice
+        options: ['', flows]
+        default: ''
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -373,6 +378,92 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: e2e-smoke-logs
+          path: |
+            /tmp/e2e-work/logs
+            /tmp/e2e-work/e2e.json
+          retention-days: 7
+
+  # one suite of the end-to-end harness with seven relayers, on demand, on both executors (plan Task 39)
+  e2e-harness:
+    name: End-to-end ${{ inputs.e2e }} (${{ matrix.executor }} executor)
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        executor: [community, official]
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_USERS: relayer1,relayer2,relayer3,relayer4,relayer5,relayer6,relayer7
+      E2E_RELAYERS: '7'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout CreditsCommunity/node
+        uses: actions/checkout@v4
+        with:
+          repository: CreditsCommunity/node
+          ref: ${{ env.NODE_REF }}
+          path: node
+
+      - name: Thrift interface definitions
+        run: git -C node submodule update --init --depth 1 third-party/thrift-interface-definitions
+
+      - name: Executors
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it
+      - name: Relayer users
+        run: |
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      - name: Suite
+        run: |
+          jar="$COMMUNITY_JAR"
+          [ "${{ matrix.executor }}" = official ] && jar="$OFFICIAL_JAR"
+          HARNESS_JAR="$jar" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "${{ inputs.e2e }}"
+
+      # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ inputs.e2e }}-${{ matrix.executor }}
           path: |
             /tmp/e2e-work/logs
             /tmp/e2e-work/e2e.json

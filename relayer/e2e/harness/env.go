@@ -63,6 +63,8 @@ type Env struct {
 	Relayers  []*Proc
 	Master    *keys.NodeKey
 
+	ahead   time.Duration // of the machine's clock, for the chains and the relayers
+	T0Ms    int64         // the genesis' t0: hours, days and epochs count from it
 	Credits *Credits
 	Ten     contracts.Ten
 
@@ -216,6 +218,11 @@ func Setup(ctx context.Context, work, mode string, relayers int, suite string) (
 			return e, err
 		}
 	}
+	for _, name := range []string{nodeClock, relayerClock} {
+		if err := e.writeClock(name, 0); err != nil {
+			return e, err
+		}
+	}
 	for _, step := range []struct {
 		name string
 		f    func(context.Context) error
@@ -300,13 +307,9 @@ func (e *Env) startNode(ctx context.Context) error {
 	argv := []string{"python3", filepath.Join(e.opts.repo, "relayer", "e2e", "harnessnode", "server.py"),
 		"--port", strconv.Itoa(port), "--jar", "community=" + e.opts.jar, "--jdk", e.opts.jdk,
 		"--block-ms", strconv.Itoa(e.opts.blockMs), "--fund", master.B58() + "=100000000",
-		"--work", filepath.Join(e.Work, "node")}
+		"--work", filepath.Join(e.Work, "node"), "--clock-offset", filepath.Join(e.Work, nodeClock)}
 	for i := range e.Relayers {
-		f := &founder{node: TestWallet(fmt.Sprintf("node %d", i)), ret: TestWallet(fmt.Sprintf("return %d", i)),
-			donors: [2]Wallet{TestWallet(fmt.Sprintf("donor %d a", i)), TestWallet(fmt.Sprintf("donor %d b", i))},
-			wallet: testKey(fmt.Sprintf("polygon wallet %d", i)), binary: "relayer",
-			dir:  filepath.Join(e.Work, fmt.Sprintf("r%d", i+1)),
-			conf: filepath.Join(e.Work, "conf", fmt.Sprintf("r%d.toml", i+1))}
+		f := e.newFounder(i)
 		if e.opts.users != nil {
 			f.user = e.opts.users[i]
 		}
@@ -495,45 +498,93 @@ func (e *Env) foundersSetup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	year := time.Now().Add(366 * 24 * time.Hour)
 	for i, f := range e.founders {
-		if err := e.Credits.Transfer(ctx, e.Master, f.node.Public(), 5000*cs); err != nil {
-			return err
-		}
-		for j, amount := range []units.CS{300_000 * cs, 250_000 * cs} {
-			d := f.donors[j]
-			if err := e.Credits.Transfer(ctx, e.Master, d.Public(), amount+10*cs); err != nil {
-				return err
-			}
-			if err := e.Credits.Delegate(ctx, d, f.node.Public(), amount, year); err != nil {
-				return err
-			}
-		}
-		if err := e.relayerDir(ctx, i); err != nil {
-			return err
-		}
-		port, err := freePort()
-		if err != nil {
-			return err
-		}
-		f.spec = configSpec{Dir: f.dir, NodeAPI: e.Credits.Addr, NodeDataDir: filepath.Join(e.Work, "node-data"),
-			NodeUser: me.Username, SameUser: f.user == "", RPC: e.rpcURLs, Listen: fmt.Sprintf("127.0.0.1:%d", port),
-			PolygonWallet: f.evmWallet().Hex()}
-		if err := e.writeConfig(i); err != nil {
-			return err
-		}
-		for name, at := range map[string]*common.Address{"signer": &f.signer, "submitter": &f.submitter} {
-			out, err := e.Relayer(ctx, i, "keygen", "-out", filepath.Join(f.dir, "keys", name+".key"))
-			if err != nil {
-				return err
-			}
-			*at = common.HexToAddress(strings.TrimSpace(string(out)))
-		}
-		if err := e.join(ctx, i); err != nil {
+		if err := e.enrol(ctx, i, f, me.Username); err != nil {
 			return fmt.Errorf("founder %d: %w", i+1, err)
 		}
 	}
 	return nil
+}
+
+// enrol funds and delegates to the node wallet of f, writes its configuration and keys, and has it bond and apply. i
+// is its index in founders.
+func (e *Env) enrol(ctx context.Context, i int, f *founder, me string) error {
+	year := e.Now().Add(366 * 24 * time.Hour)
+	if err := e.Credits.Transfer(ctx, e.Master, f.node.Public(), 5000*cs); err != nil {
+		return err
+	}
+	for j, amount := range []units.CS{300_000 * cs, 250_000 * cs} {
+		d := f.donors[j]
+		if err := e.Credits.Transfer(ctx, e.Master, d.Public(), amount+10*cs); err != nil {
+			return err
+		}
+		if err := e.Credits.Delegate(ctx, d, f.node.Public(), amount, year); err != nil {
+			return err
+		}
+	}
+	if err := e.relayerDir(ctx, i); err != nil {
+		return err
+	}
+	port, err := freePort()
+	if err != nil {
+		return err
+	}
+	f.spec = configSpec{Dir: f.dir, NodeAPI: e.Credits.Addr, NodeDataDir: filepath.Join(e.Work, "node-data"),
+		NodeUser: me, SameUser: f.user == "", RPC: e.rpcURLs, Listen: fmt.Sprintf("127.0.0.1:%d", port),
+		PolygonWallet: f.evmWallet().Hex()}
+	f.spec.Vault, f.spec.VaultBlock = e.vaultHex(), e.deployAt
+	if err := e.writeConfig(i); err != nil {
+		return err
+	}
+	for name, at := range map[string]*common.Address{"signer": &f.signer, "submitter": &f.submitter} {
+		out, err := e.Relayer(ctx, i, "keygen", "-out", filepath.Join(f.dir, "keys", name+".key"))
+		if err != nil {
+			return err
+		}
+		*at = common.HexToAddress(strings.TrimSpace(string(out)))
+	}
+	return e.join(ctx, i)
+}
+
+func (e *Env) vaultHex() string {
+	if e.Vault == (common.Address{}) {
+		return ""
+	}
+	return e.Vault.Hex()
+}
+
+// Apply makes one more relayer, which runs as the harness' own user and is not started: it bonds and applies, and
+// waits for the vote. It returns its id in Registry.
+func (e *Env) Apply(ctx context.Context) (uint64, error) {
+	me, err := user.Current()
+	if err != nil {
+		return 0, err
+	}
+	i := len(e.founders)
+	f := e.newFounder(i)
+	e.founders = append(e.founders, f)
+	if err := e.enrol(ctx, i, f, me.Username); err != nil {
+		return 0, fmt.Errorf("applicant: %w", err)
+	}
+	list, err := e.Ten.Registry.Relayers(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, r := range list {
+		if r.NodeWallet == f.node.Public() {
+			return r.ID, nil
+		}
+	}
+	return 0, errors.New("Registry holds no record of the applicant")
+}
+
+func (e *Env) newFounder(i int) *founder {
+	f := &founder{node: TestWallet(fmt.Sprintf("node %d", i)), ret: TestWallet(fmt.Sprintf("return %d", i)),
+		donors: [2]Wallet{TestWallet(fmt.Sprintf("donor %d a", i)), TestWallet(fmt.Sprintf("donor %d b", i))},
+		wallet: testKey(fmt.Sprintf("polygon wallet %d", i)), binary: "relayer",
+		dir:  filepath.Join(e.Work, fmt.Sprintf("r%d", i+1)),
+		conf: filepath.Join(e.Work, "conf", fmt.Sprintf("r%d.toml", i+1))}
+	return f
 }
 
 // walletSig is the founder's Polygon wallet's signature of the Bind that bind-typed-data shows.
@@ -600,7 +651,8 @@ func (e *Env) StartRelayer(i int, faults, binary string) error {
 	if binary != "" {
 		f.binary = binary
 	}
-	env := []string{"SSL_CERT_FILE=" + e.caPEM, "RELAYER_FAULTS=" + faults}
+	env := []string{"SSL_CERT_FILE=" + e.caPEM, "RELAYER_FAULTS=" + faults,
+		"RELAYER_CLOCK_OFFSET_FILE=" + filepath.Join(e.Work, relayerClock)}
 	p, err := start(f.user, env, filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)), "relayer running",
 		filepath.Join(e.opts.bin, f.binary), "run", "-config", f.conf)
 	if err != nil {
@@ -779,7 +831,8 @@ func (e *Env) genesis(ctx context.Context) error {
 		return err
 	}
 	// one t0 for all: the founders may sign on two sides of an hour
-	t0 := strconv.FormatInt(head.TimeMs/3_600_000*3_600_000, 10)
+	e.T0Ms = head.TimeMs / 3_600_000 * 3_600_000
+	t0 := strconv.FormatInt(e.T0Ms, 10)
 	c := e.Contracts
 	for i := range e.founders {
 		out, err := e.Relayer(ctx, i, "genesis-sign", "-token", c.Token, "-mint", c.Mint, "-custody", c.Custody,

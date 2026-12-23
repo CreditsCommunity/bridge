@@ -368,11 +368,21 @@ func TestMigrationClaimsHeldThenFallback(t *testing.T) {
 	// Token opens migrate seven days after the decision arrives
 	c.jump(7*24*time.Hour + time.Hour)
 	c.run(5)
+	// the members set the migration on the vault again: its time starts over, so claims are made before it
+	head, _ := c.finalBlock()
+	nonce, err := c.W.VaultReader().Nonce(ctx, 5, head)
+	must(t, err)
+	must(t, c.vaultSend("migration", eip712.Migration{Nonce: nonce + 1, Target: next}, 0, 1, 2, 3, 4, 5, 6))
 	small, err := c.W.Migrate(user(1), 50*usdc, user(1), evmUser(1))
 	must(t, err)
 	large, err := c.W.Migrate(user(2), 3_980*usdc, user(2), evmUser(2))
 	must(t, err)
 	c.until("claims signed", 30, func() bool { return len(c.claimFiles(small)) >= 4 && len(c.claimFiles(large)) >= 4 })
+	c.run(30)
+	if c.W.Paid(small) || c.W.Paid(large) {
+		t.Fatal("sent before migrationTime, which pays the fallback")
+	}
+	c.jump(7*24*time.Hour + time.Hour)
 	c.until("sent to the vault from migrationTime", 60, func() bool { return c.W.Paid(small) })
 	if _, now := c.finalBlock(); now < at() {
 		t.Fatal("paid before migrationTime", now, at())

@@ -358,3 +358,26 @@ func TestPeerHoldsTheOnlyCopyOfOurSignature(t *testing.T) {
 		t.Fatal("alarms", x.r.Alarms())
 	}
 }
+
+// With the mark, what every target shows applied is not signed: the store cannot say what was signed for it, and
+// nobody needs the signature.
+func TestMarkedStoreSignsNothingAlreadyApplied(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	x := g.Nodes[0]
+	d := g.W.Deposit(user(1), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	for range 6 {
+		g.Nodes[1].cycle(t)
+		g.Nodes[2].cycle(t)
+		g.W.Advance(31 * time.Second)
+	}
+	must(t, x.st.SetFlag(relayer.FlagStoreLost, true))
+	x.restart(t)
+	must(t, x.r.Recover(ctx))
+	f := g.W.MintFact(d)
+	err := x.r.Pipeline().Sign(ctx, pipeline.Item{Fact: f, Seq: 1, Targets: cert.Targets(f)})
+	if signedRecords(t, x) != 0 || err == nil {
+		t.Fatal("signed what is applied", err, x.r.Alarms())
+	}
+}

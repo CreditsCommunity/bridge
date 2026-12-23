@@ -50,6 +50,11 @@ on:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
         type: boolean
         default: false
+      attack_suite:
+        description: Run only this attack suite, on both executors
+        type: choice
+        options: ['', attacks, attacks-coalition, attacks-burn, attacks-credit, attacks-debits]
+        default: ''
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -476,13 +481,13 @@ jobs:
   # the attack suites, on demand: one bridge and one job each
   e2e-attacks:
     name: End-to-end ${{ matrix.suite }} (${{ matrix.executor }} executor)
-    if: github.event_name == 'workflow_dispatch' && inputs.attacks
+    if: github.event_name == 'workflow_dispatch' && (inputs.attacks || inputs.attack_suite != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        suite: [attacks, attacks-coalition, attacks-burn, attacks-credit, attacks-debits]
+        suite: ${{ fromJSON(inputs.attack_suite && format('["{0}"]', inputs.attack_suite) || '["attacks","attacks-coalition","attacks-burn","attacks-credit","attacks-debits"]') }}
         executor: [community, official]
     env:
       NODE_REF: community-v4.2.532-community.20.5.2

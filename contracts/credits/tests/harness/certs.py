@@ -429,7 +429,8 @@ def band_day(held, day_sums, last_qualifying, params_at_t0, blocked_at_t0):
 
     held: (day h, ref) of Exchange's held band; day_sums: (day, Σ CS, Σ csUSDC) where day is the certified day
     and the sums are getBandDay(day − 1) at the threshold equal to bandMinTrade; last_qualifying: Exchange's last
-    qualifying day at that threshold (−1: none); params_at_t0: see band_params (bandDown, bandUp as Fractions or
+    qualifying day at that threshold (−1: none); a relayer passes no earlier a day than the genesis' (spec 9.12);
+    params_at_t0: see band_params (bandDown, bandUp as Fractions or
     Decimals of 1, e.g. Decimal("0.05")); blocked_at_t0: Gov's block flag set by T0 (a neutral day: the held ref).
     """
     from fractions import Fraction
@@ -511,13 +512,13 @@ def check_channel(contract, channel: str, role: str, records, *, resend, superse
         assert held() == (want_n, want), f"{end}: a repeat of superseded {k} changed the end"
 
 
-# ---- the digest of the nine snapshots (spec §7.6, M7; plan Task 30) ------------------------------------
+# ---- the digest of the ten snapshots (spec §7.6, M7; plan Task 30) ------------------------------------
 # The contracts in the order of the digest (the contract ids of the plan, revision 9.6) and the number of words of each
 # snapshot (the digest values, then count and acc of every channel end): the zeros a contract without a snapshot gives.
 # Gov (Task 32): 21 = 1 (copy nonce) + 2 x 10 ends (sets, slashes, and decisions.<target> for the eight targets).
 DIGEST_CONTRACTS = ("Token", "Custody", "Exchange", "Registry", "Attest", "Tally", "Gov", "Bonds", "Mint", "Rewards")
 DIGEST_ZERO_WORDS = {"Token": 7 + 2 * 7, "Custody": 4 + 2 * 4, "Exchange": 7 + 2 * 4, "Registry": 2 + 2 * 11,
-                     "Attest": 1 + 2 * 6, "Tally": 1 + 2 * 8, "Gov": 1 + 2 * 10, "Bonds": 5 + 2 * 5, "Mint": 4 + 2 * 6, "Rewards": 1 + 2 * 8}
+                     "Attest": 1 + 2 * 6, "Tally": 1 + 2 * 6, "Gov": 1 + 2 * 10, "Bonds": 5 + 2 * 5, "Mint": 4 + 2 * 6, "Rewards": 1 + 2 * 8}
 
 
 def snapshot_lines(raw) -> list:

@@ -694,7 +694,7 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         common()
         snapshots = {n: get(n, "getSnapshot") for n in NAMES}
         # The zero words of a contract without a snapshot are as many as its snapshot has (spec 7.6). The reference's
-        # table says otherwise for Tally (1 + 2 * 8, it has 6 channel ends); contracts/ is not this script's to edit.
+        # table should say the same; a difference is printed and the snapshot's count is used.
         for n in NAMES:
             words = len(certs.snapshot_lines(snapshots[n])[-1][1])
             if certs.DIGEST_ZERO_WORDS[n] != words:

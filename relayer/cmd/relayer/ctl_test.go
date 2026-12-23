@@ -364,3 +364,44 @@ func TestWalletHoldArgs(t *testing.T) {
 	}
 	has(t, out, "node wallet held", "2030-03-17 17:46 UTC", "wallet-release")
 }
+
+func TestAcceptIncidentAsksForTheID(t *testing.T) {
+	plan := func(op control.Op) (control.Plan, error) {
+		return control.Plan{ID: "p1", Op: op, Summary: "accept incident"}, nil
+	}
+	args := []string{"accept-incident", "burn-record-differs", "41", "--reason", "colluders removed"}
+	for _, c := range []struct {
+		extra []string
+		input string
+		code  int
+	}{{nil, "41\n", 0}, {nil, "y\n", 3}, {[]string{"--yes"}, "", 3}, {[]string{"--yes"}, "4\n", 3},
+		{[]string{"--yes"}, "41\n", 0}} {
+		f := &controltest.Fake{Plan: plan}
+		_, _, code := runCtl(t, f, c.input, append(c.extra, args...)...)
+		if code != c.code || (len(f.Executed) == 1) != (c.code == 0) {
+			t.Fatal(c, code, f.Executed)
+		}
+		op, err := f.LastOp()
+		if err != nil || op.Check != "burn-record-differs" || op.ID != 41 || op.Reason != "colluders removed" {
+			t.Fatal(op, err)
+		}
+	}
+	f := &controltest.Fake{}
+	if _, _, code := runCtl(t, f, "", "accept-incident", "mint-hash", "3"); code != 1 || len(f.Prepared) != 0 {
+		t.Fatal("without a reason", f.Prepared)
+	}
+	if _, _, code := runCtl(t, f, "", "--yes", "accept-incident", "mint-hash", "3", "--undo"); code != 0 ||
+		f.Prepared[0].Kind != "undo-incident" {
+		t.Fatal("undo", f.Prepared)
+	}
+}
+
+func TestIncidentsList(t *testing.T) {
+	f := &controltest.Fake{IncidentsV: []loops.Incident{{Check: "mint-hash", ID: 3, Accepted: true,
+		Reason: "paid\x1b[2Jback", AcceptedAtMs: 1, FirstSeenMs: 1, Values: map[string]string{"minted": "0x01"}}}}
+	out, _, code := runCtl(t, f, "", "incidents")
+	if code != 0 || !strings.Contains(out, "mint-hash 3") || !strings.Contains(out, "0x01") ||
+		strings.Contains(out, "\x1b") {
+		t.Fatal(code, out)
+	}
+}

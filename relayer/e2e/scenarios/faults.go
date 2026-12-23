@@ -90,9 +90,9 @@ func (f *faulty) credit(ctx context.Context, id uint64, user harness.Wallet) err
 		})
 }
 
-// burn burns csUSDC of the smoke's user; it holds what the first deposit left.
+// burn burns csUSDC of the smoke's user, the least Token takes; it holds what the first deposit left.
 func (f *faulty) burn(ctx context.Context) (uint64, error) {
-	return f.e.BurnForEvm(ctx, harness.TestWallet("user"), "2", harness.TestUser("recipient").Address)
+	return f.e.BurnForEvm(ctx, harness.TestWallet("user"), "6", harness.TestUser("recipient").Address)
 }
 
 // holds fails if moved says that something moved within quiet.
@@ -188,8 +188,8 @@ func (f *faulty) withheldBurns(ctx context.Context) (string, error) {
 		return "", err
 	}
 	after, err := f.e.Ten.Token.BalanceOf(ctx, user.Public())
-	if err != nil || before-after != 4*units.CsUSDC(1_000_000) {
-		return "", fmt.Errorf("the balance went from %s to %s with two burns of 2: %v", before, after, err)
+	if err != nil || before-after != 12*units.CsUSDC(1_000_000) {
+		return "", fmt.Errorf("the balance went from %s to %s with two burns of 6: %v", before, after, err)
 	}
 	err = f.e.Wait(ctx, 6*time.Minute, "an honest relayer to show the lag and alarm it", func() (bool, error) {
 		var status control.Status

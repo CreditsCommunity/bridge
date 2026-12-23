@@ -13,6 +13,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 )
@@ -91,8 +92,14 @@ func pendingAndAlignment(ctx context.Context, e *harness.Env) (string, error) {
 			if err := ctlJSON(ctx, e, i, &p, "pending"); err != nil {
 				return false, err
 			}
+			// the founders' payees are signed and wait for the first epoch's close
+			open := slices.DeleteFunc(p.Certificates, func(c control.PendingCert) bool {
+				return c.Type == cert.Payees.Name() &&
+					!slices.ContainsFunc(c.Targets, func(t control.PendingTarget) bool { return t.State != "waiting" })
+			})
+			p.Certificates = open
 			left, _ := json.Marshal(p)
-			return len(p.Certificates)+len(p.Updates)+len(p.Claims)+len(p.Unread) == 0, fmt.Errorf("%s", left)
+			return len(open)+len(p.Updates)+len(p.Claims)+len(p.Unread) == 0, fmt.Errorf("%s", left)
 		})
 		if err != nil {
 			return "", err

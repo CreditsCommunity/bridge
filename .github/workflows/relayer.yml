@@ -83,7 +83,7 @@ jobs:
         run: cd relayer && go vet -tags faults ./... && go test -tags faults ./...
 
   # The acceptance scenarios of plan Task 36: relayers with fault injection on the simulated chains. Their own tag
-  # keeps them out of `unit`. The last group takes whatever the other two do not, so no new test is left out.
+  # keeps them out of `unit`. The last group takes whatever the others do not, so no new test is left out.
   sim-acceptance:
     name: Acceptance on the simulated chains (${{ matrix.group }})
     runs-on: ubuntu-24.04
@@ -96,8 +96,10 @@ jobs:
             tests: -run 'Withheld|NMinus'
           - group: slashing
             tests: -run 'Slash|Coalition|FalseClaim' -skip 'Withheld|NMinus'
+          - group: load
+            tests: -run 'Pause|Spam|Offline|Timed' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim'
           - group: rest
-            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim'
+            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed'
     steps:
       - uses: actions/checkout@v4
 

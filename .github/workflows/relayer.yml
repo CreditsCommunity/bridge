@@ -82,6 +82,43 @@ jobs:
       - name: Vet and test with fault injection
         run: cd relayer && go vet -tags faults ./... && go test -tags faults ./...
 
+  # The acceptance scenarios of plan Task 36: relayers with fault injection on the simulated chains. Their own tag
+  # keeps them out of `unit`. The last group takes whatever the other two do not, so no new test is left out.
+  sim-acceptance:
+    name: Acceptance on the simulated chains (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: withheld
+            tests: -run 'Withheld|NMinus'
+          - group: slashing
+            tests: -run 'Slash|Coalition|FalseClaim' -skip 'Withheld|NMinus'
+          - group: rest
+            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      # Ubuntu 24.04 ships thrift 0.19.0; make gen checks the version
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Scenarios
+        env:
+          TMPDIR: /dev/shm
+        run: |
+          make -C relayer gen
+          cd relayer
+          go vet -tags 'faults acceptance' ./internal/acceptance
+          go test -v -tags 'faults acceptance' -parallel 4 -timeout 9m ${{ matrix.tests }} ./internal/acceptance
+
   claim-page:
     name: Claim page (node --test, vendored ethers)
     runs-on: ubuntu-24.04

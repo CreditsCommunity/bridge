@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
@@ -96,6 +98,12 @@ func TestNothingIsSignedUntilTheRestartChecksPass(t *testing.T) {
 	x.cycle(t)
 	if got := ran(x, append(slices.Clone(signing), "Pipe.Collect", "Pipe.Post", "Pipe.Submit")...); len(got) != 0 {
 		t.Fatal("ran", got)
+	}
+	// nor in a cycle too soon to try the checks again
+	x.forget()
+	x.cycle(t)
+	if got := ran(x, append(slices.Clone(signing), "Pipe.Collect", "Pipe.Post", "Pipe.Submit")...); len(got) != 0 {
+		t.Fatal("ran in the next cycle", got)
 	}
 	if signedRecords(t, x) != 0 || len(ran(x, "Watchdog", "Deliver")) != 2 {
 		t.Fatal(x.steps())
@@ -260,5 +268,32 @@ func TestWatchOnlySignsNothingItIsAsked(t *testing.T) {
 	_ = x.r.Pipeline().Sign(ctx, pipeline.Item{Fact: f, Seq: 1, Targets: cert.Targets(f)})
 	if signedRecords(t, x) != 0 {
 		t.Fatal("signed")
+	}
+}
+
+type countPauses struct {
+	contracts.Token
+	n *atomic.Int32
+}
+
+func (c countPauses) PauseCall(ctx context.Context, reason string) error {
+	c.n.Add(1)
+	return c.Token.PauseCall(ctx, reason)
+}
+
+// A relayer that only watches does not even try to pause: its watchdog is given nothing to send with.
+func TestWatchOnlyWatchdogSendsNoPause(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{Spares: 1}, 4)
+	x, sent := g.Nodes[3], new(atomic.Int32)
+	x.change = func(d *relayer.Deps) {
+		failing(d)
+		d.GuardTen = d.Ten
+		d.GuardTen.Token = countPauses{d.Ten.Token, sent}
+	}
+	x.restart(t)
+	x.cycles(t, 3)
+	if !x.alarm(loops.AlarmWatchdogFailure) || sent.Load() != 0 {
+		t.Fatal("pause calls", sent.Load(), x.r.Alarms())
 	}
 }

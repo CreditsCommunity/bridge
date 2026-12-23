@@ -253,7 +253,7 @@ func TestAcceptancesDoNotHideWhatTheListCannotHold(t *testing.T) {
 	c := funded(t, 5)
 	var ids []uint64
 	for range listed + 1 {
-		ids = append(ids, c.burn(t, usd))
+		ids = append(ids, c.burn(t, 5*usd))
 	}
 	for _, id := range ids[:listed] {
 		c.falseRecord(t, id)

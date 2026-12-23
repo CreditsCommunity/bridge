@@ -573,7 +573,8 @@ func (r *wdRun) suspects() bool {
 	if i1 {
 		claims = len(r.l.BadClaims)
 	}
-	return i1 || len(r.l.Beyond)+len(unaccepted(r, "mint-hash", r.l.BadMints))+claims+len(r.l.BadQueue) > 0
+	_, queue := r.l.Overflow["queue"]
+	return i1 || queue || len(r.l.Beyond)+len(unaccepted(r, "mint-hash", r.l.BadMints))+claims+len(r.l.BadQueue) > 0
 }
 
 // evidence publishes each failure once while it stands.

@@ -144,15 +144,14 @@ func loadIncidents(s StoreAPI) (incidentState, error) {
 // accepted are the ids of check whose acceptance stands: what was found is what was accepted.
 func (r *wdRun) accepted(check string) map[uint64]bool {
 	out := map[uint64]bool{}
-	get, ok := acceptable[check]
-	if !ok {
+	if _, ok := acceptable[check]; !ok {
 		return out
 	}
 	s, err := loadIncidents(r.e.Store)
 	if err != nil {
 		return out
 	}
-	for id, f := range get(&r.l) {
+	for id, f := range r.l.findings(check) {
 		a, ok := s.Accepted[incidentKey(check, id)]
 		if ok && f.blocked == "" && a.Hash == findingHash(check, id, f.values) {
 			out[id] = true
@@ -161,7 +160,20 @@ func (r *wdRun) accepted(check string) map[uint64]bool {
 	return out
 }
 
-// unaccepted is what check fails for of its listed bad records.
+// findings are the listed findings of an acceptable check; none can be accepted once one did not fit the list.
+func (l *wdLedger) findings(check string) map[uint64]finding {
+	out := acceptable[check](l)
+	if why := l.overflowText(check); why != "" {
+		for id, f := range out {
+			f.blocked = why
+			out[id] = f
+		}
+	}
+	return out
+}
+
+// unaccepted is what check fails for: its listed bad records that no acceptance covers, and the first one that did
+// not fit the list.
 func unaccepted[V any](r *wdRun, check string, list map[uint64]V) map[uint64]bool {
 	accepted := r.accepted(check)
 	out := map[uint64]bool{}
@@ -170,23 +182,45 @@ func unaccepted[V any](r *wdRun, check string, list map[uint64]V) map[uint64]boo
 			out[id] = true
 		}
 	}
+	if o, ok := r.l.Overflow[check]; ok {
+		out[o.First] = true
+	}
 	return out
 }
 
-// keep puts a finding in a list of at most wdBad unaccepted ones: what was accepted stays for good and takes no room.
-func keep[V any](list map[uint64]V, id uint64, v V, accepted map[uint64]bool) {
-	if _, ok := list[id]; !ok {
-		n := 0
-		for k := range list {
-			if !accepted[k] {
-				n++
-			}
-		}
-		if n >= wdBad {
-			return
-		}
+// overflow marks a check whose list of bad entries was too short: the first id that did not fit, and all of them (up
+// to wdAged) so that one read again is counted once.
+type overflow struct {
+	First uint64          `json:"first"`
+	IDs   map[uint64]bool `json:"ids"`
+}
+
+// keep is the only way into a list of bad entries. A list holds wdBad; what does not fit is marked and the check
+// fails while the mark stands. Entries accepted by the operator stay in the list. Nothing here clears a mark: only a
+// ledger built again from the start, which finds what fits.
+func keep[K comparable, V any](l *wdLedger, check string, list map[K]V, key K, id uint64, v V) {
+	if _, ok := list[key]; ok || len(list) < wdBad {
+		list[key] = v
+		return
 	}
-	list[id] = v
+	o, ok := l.Overflow[check]
+	if !ok {
+		o = overflow{First: id, IDs: map[uint64]bool{}}
+	}
+	if len(o.IDs) < wdAged {
+		o.IDs[id] = true
+	}
+	l.Overflow[check] = o
+}
+
+// overflowText says what the mark of check says, "" when there is none.
+func (l *wdLedger) overflowText(check string) string {
+	o, ok := l.Overflow[check]
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%d findings did not fit the list of %d, the first %d: only a new scan from the start "+
+		"clears this", len(o.IDs), wdBad, o.First)
 }
 
 // noteIncidents keeps when each finding was first seen and raises the alarm of every acceptance that stands.
@@ -196,8 +230,8 @@ func (r *wdRun) noteIncidents() error {
 		return err
 	}
 	seen := map[string]int64{}
-	for check, get := range acceptable {
-		for id := range get(&r.l) {
+	for check := range acceptable {
+		for id := range r.l.findings(check) {
 			k := incidentKey(check, id)
 			if seen[k] = s.Seen[k]; seen[k] == 0 {
 				seen[k] = r.h.HeadTimeMs
@@ -228,6 +262,8 @@ type Incident struct {
 	AcceptedAtMs int64
 	// Blocked says why it cannot be accepted now, "" when it can.
 	Blocked string
+	// Overflow is how many findings of the check did not fit its list; ID is then the first of them.
+	Overflow int
 }
 
 // Incidents are the findings of the acceptable checks, and the acceptances whose finding is no longer as accepted.
@@ -244,7 +280,7 @@ func Incidents(e *Env) ([]Incident, error) {
 	var out []Incident
 	shown := map[string]bool{}
 	for _, check := range sortedKeys(acceptable) {
-		found := acceptable[check](&l)
+		found := l.findings(check)
 		for _, id := range sortedKeys(found) {
 			f, k := found[id], incidentKey(check, id)
 			i := Incident{Check: check, ID: id, Values: f.values, Hash: findingHash(check, id, f.values),
@@ -259,6 +295,10 @@ func Incidents(e *Env) ([]Incident, error) {
 			}
 			out = append(out, i)
 		}
+	}
+	for _, check := range sortedKeys(l.Overflow) {
+		o := l.Overflow[check]
+		out = append(out, Incident{Check: check, ID: o.First, Overflow: len(o.IDs), Blocked: l.overflowText(check)})
 	}
 	for _, k := range sortedKeys(s.Accepted) {
 		if a := s.Accepted[k]; !shown[k] {
@@ -281,6 +321,11 @@ func FindIncident(e *Env, check string, id uint64) (Incident, error) {
 	for _, i := range list {
 		if i.Check == check && i.ID == id && i.Values != nil {
 			return i, nil
+		}
+	}
+	for _, i := range list {
+		if i.Check == check && i.Overflow != 0 {
+			return Incident{}, fmt.Errorf("loops: %s lists no %d: %s", check, id, i.Blocked)
 		}
 	}
 	return Incident{}, fmt.Errorf("loops: %s lists no %d", check, id)

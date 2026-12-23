@@ -21,7 +21,11 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-const chainID = 31337
+const (
+	chainID = 31337
+	// anvilHistory is how far back the chain starts: the relayers ask for blocks of the hours and days before now
+	anvilHistory = 4 * 24 * time.Hour
+)
 
 // Anvil is the local Polygon.
 type Anvil struct {
@@ -37,7 +41,8 @@ func startAnvil(ctx context.Context, work string) (*Anvil, error) {
 		return nil, err
 	}
 	p, err := start("", nil, filepath.Join(work, "logs", "anvil.log"), "", "anvil", "--port", fmt.Sprint(port),
-		"--chain-id", fmt.Sprint(chainID), "--hardfork", "cancun", "--block-time", "1", "--silent")
+		"--chain-id", fmt.Sprint(chainID), "--hardfork", "cancun", "--block-time", "1", "--silent",
+		"--timestamp", fmt.Sprint(time.Now().Add(-anvilHistory).Unix()))
 	if err != nil {
 		return nil, err
 	}
@@ -54,11 +59,33 @@ func startAnvil(ctx context.Context, work string) (*Anvil, error) {
 		a.dev = accounts[0]
 		return true, nil
 	})
+	if err == nil {
+		err = a.history(ctx)
+	}
 	if err != nil {
 		a.Close()
 		return nil, err
 	}
 	return a, nil
+}
+
+// history mines up to now, a block a minute, and puts the clock of the blocks that follow on time.
+func (a *Anvil) history(ctx context.Context) error {
+	if err := a.call(ctx, nil, "anvil_mine", hexutil.Uint64(anvilHistory/time.Minute), hexutil.Uint64(60)); err != nil {
+		return err
+	}
+	var latest *types.Header
+	if err := a.call(ctx, &latest, "eth_getBlockByNumber", "latest", false); err != nil {
+		return err
+	}
+	// the history may end a little before or after now; a block's time cannot be set back
+	if now := uint64(time.Now().Unix()); now > latest.Time {
+		if err := a.call(ctx, nil, "evm_setNextBlockTimestamp", now); err != nil {
+			return err
+		}
+		return a.call(ctx, nil, "evm_mine")
+	}
+	return nil
 }
 
 // Close stops Anvil.

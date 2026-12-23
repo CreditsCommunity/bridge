@@ -1382,10 +1382,10 @@ chain yourself first.
   store loses the acceptances: accept again.
 - While it stands the alarm `incident-accepted` stays on, `status` and `incidents` show it, and `status.json` names the
   check and the number.
-- A check keeps at most 16 findings, the accepted ones among them. The first that does not fit marks the check: it
-  fails, nothing of it can be accepted, and `status` and `incidents` say so. Only a new scan from the start (a new
-  store) clears the mark, and only if what is found then fits. With that many false records this command is not the
-  remedy.
+- A check that can be accepted keeps at most 16 findings, the accepted ones among them. One more is first held until
+  it is deep (nothing is signed meanwhile), then it marks the check: the check fails, nothing of it can be accepted,
+  and `status` and `incidents` say so. Any newer uncertain block drops the mark, and what did not fit is judged
+  again. With that many false records this command is not the remedy.
 - It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
 
 ## False claims, BondClear and unbound keys

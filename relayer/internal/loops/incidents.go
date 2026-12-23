@@ -188,29 +188,84 @@ func unaccepted[V any](r *wdRun, check string, list map[uint64]V) map[uint64]boo
 	return out
 }
 
-// overflow marks a check whose list of bad entries was too short: the first id that did not fit, and all of them (up
-// to wdAged) so that one read again is counted once.
+// overflow marks an acceptable check whose list of bad entries was too short, for a finding at depth.
 type overflow struct {
-	First uint64          `json:"first"`
-	IDs   map[uint64]bool `json:"ids"`
+	// First is the first id that did not fit; Uncertain is the newest uncertain block known when the mark was made.
+	First     uint64 `json:"first"`
+	Uncertain int64  `json:"uncertain"`
+	// IDs are all that did not fit, and Claims what was seen of those that are claims: both are judged again if the
+	// mark is dropped. Beyond wdAged of them the next one is held, so that none is forgotten.
+	IDs    map[uint64]bool     `json:"ids"`
+	Claims map[uint64]claimBad `json:"claims,omitempty"`
 }
 
-// keep is the only way into a list of bad entries. A list holds wdBad; what does not fit is marked and the check
-// fails while the mark stands. Entries accepted by the operator stay in the list. Nothing here clears a mark: only a
-// ledger built again from the start, which finds what fits.
-func keep[K comparable, V any](l *wdLedger, check string, list map[K]V, key K, id uint64, v V) {
+// recheck is what a dropped mark leaves to judge again.
+type recheck struct {
+	Burns  map[uint64]bool     `json:"burns,omitempty"`
+	Claims map[uint64]claimBad `json:"claims,omitempty"`
+}
+
+// keep is the only way into the list of bad entries of an acceptable check. A list holds wdBad, the accepted ones
+// among them. What does not fit is held until it is at depth: held, and the caller passes it not, so that it is read
+// again. At depth the check is marked, and fails while the mark stands.
+func keep[V any](r *wdRun, check string, list map[uint64]V, key, id uint64, v V) (held bool) {
 	if _, ok := list[key]; ok || len(list) < wdBad {
 		list[key] = v
-		return
+		return false
 	}
-	o, ok := l.Overflow[check]
-	if !ok {
-		o = overflow{First: id, IDs: map[uint64]bool{}}
+	name := "overflow/" + check
+	o, marked := r.l.Overflow[check]
+	if !marked {
+		a, ok := r.sight(name, id)
+		if !ok || r.h.Head-a.Head < r.e.Cfg.Credits.Confirmations {
+			return true
+		}
+		o = overflow{First: id, Uncertain: r.h.LastUncertain, IDs: map[uint64]bool{}}
 	}
-	if len(o.IDs) < wdAged {
-		o.IDs[id] = true
+	if !o.IDs[id] && len(o.IDs) >= wdAged {
+		return true
 	}
-	l.Overflow[check] = o
+	delete(r.s.Aged[name], id)
+	o.IDs[id] = true
+	if c, ok := any(v).(claimBad); ok {
+		if o.Claims == nil {
+			o.Claims = map[uint64]claimBad{}
+		}
+		o.Claims[id] = c
+	}
+	r.l.Overflow[check] = o
+	return false
+}
+
+// dropReplaced drops every mark made before the newest uncertain block, and has what it held judged again. A replaced
+// block changes the ones above it too, so where the newest one is says nothing of how deep the change went.
+func (r *wdRun) dropReplaced() {
+	for _, check := range sortedKeys(r.l.Overflow) {
+		o := r.l.Overflow[check]
+		if r.h.LastUncertain <= o.Uncertain {
+			continue
+		}
+		delete(r.l.Overflow, check)
+		switch check {
+		case "burn-record-differs":
+			for id := range o.IDs {
+				r.l.Recheck.Burns[id] = true
+			}
+		case "unknown-claim":
+			for id, c := range o.Claims {
+				r.l.Recheck.Claims[id] = c
+			}
+		case "mint-hash": // read again from the first of them; the slashes are still watched
+			for id := range o.IDs {
+				r.l.MintCursor = min(r.l.MintCursor, id)
+			}
+		}
+	}
+}
+
+// heldError is the check's answer while a finding waits for depth beyond a full list.
+func heldError(check string, id uint64) error {
+	return fmt.Errorf("%w: %s %d does not fit the list and is not yet at depth", errNotYet, check, id)
 }
 
 // overflowText says what the mark of check says, "" when there is none.
@@ -219,8 +274,7 @@ func (l *wdLedger) overflowText(check string) string {
 	if !ok {
 		return ""
 	}
-	return fmt.Sprintf("%d findings did not fit the list of %d, the first %d: only a new scan from the start "+
-		"clears this", len(o.IDs), wdBad, o.First)
+	return fmt.Sprintf("%d findings did not fit the list of %d, the first %d", len(o.IDs), wdBad, o.First)
 }
 
 // noteIncidents keeps when each finding was first seen and raises the alarm of every acceptance that stands.

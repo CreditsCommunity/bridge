@@ -268,7 +268,8 @@ func TestAcceptancesDoNotHideWhatTheListCannotHold(t *testing.T) {
 	e.healthyWatch(t)
 
 	c.falseRecord(t, ids[listed])
-	c.judged(t, e)
+	c.judged(t, e) // at depth: the check is marked
+	c.judged(t, e) // and then judged
 	overflowed := func() {
 		t.Helper()
 		if !slices.Contains(checksOf(t, e), "burn-record-differs") {
@@ -299,6 +300,7 @@ func TestAcceptancesDoNotHideWhatTheListCannotHold(t *testing.T) {
 	t.Cleanup(func() { st.Close() })
 	e.Store = st
 	e.start(t)
+	c.judged(t, e)
 	c.judged(t, e)
 	overflowed()
 }
@@ -375,6 +377,10 @@ func TestAShallowFindingBeyondAFullListIsNotMarked(t *testing.T) {
 	}
 	// its block is replaced, and what replaces it is the request
 	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	e.refresh(t) // seen as replaced, before the next jump stores the new hashes as watched
+	if e.L.Health.LastUncertain == 0 {
+		t.Fatal("no uncertain block")
+	}
 	e.L.Ten.Custody = asAsked{e.L.Ten.Custody, e.L.Ten.Token, last}
 	c.judged(t, e)
 	c.judged(t, e)
@@ -388,15 +394,16 @@ func TestAReplacedBlockDropsTheMark(t *testing.T) {
 	t.Parallel()
 	c, e, last := full(t)
 	c.falseRecord(t, last)
-	c.jump(t, 20*time.Second)
-	watch(t, e)
-	seen := e.L.Health.Head
+	c.judged(t, e)
 	c.judged(t, e)
 	if !marked(t, e) {
 		t.Fatal("not marked at depth")
 	}
-	c.W.ReplaceCreditsBlock(seen)
-	// the block is one the watch still compares
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	e.refresh(t) // seen as replaced, before the next jump stores the new hashes as watched
+	if e.L.Health.LastUncertain == 0 {
+		t.Fatal("no uncertain block")
+	}
 	e.L.Ten.Custody = asAsked{e.L.Ten.Custody, e.L.Ten.Token, last}
 	c.judged(t, e)
 	c.judged(t, e)

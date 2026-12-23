@@ -32,19 +32,16 @@ func TestAFullListHoldsThenMarks(t *testing.T) {
 		keep(r, "burn-record-differs", r.l.BadBurns, id, id, "new")
 	}
 	m := r.l.Overflow["burn-record-differs"]
-	if len(r.l.BadBurns) != wdBad || r.l.BadBurns[3] != "changed" || m.First != 40 || m.Head != 100 || len(m.IDs) != 2 {
+	if len(r.l.BadBurns) != wdBad || r.l.BadBurns[3] != "changed" || m.First != 40 || len(m.IDs) != 2 {
 		t.Fatalf("%d %+v", len(r.l.BadBurns), m)
 	}
-	// room made later does not clear the mark, nor a replaced block above it
+	// room made later does not clear the mark
 	delete(r.l.BadBurns, 0)
-	r.h.Head, r.h.LastUncertain = 120, 115
 	r.dropReplaced()
 	if _, ok := r.l.Overflow["burn-record-differs"]; !ok {
 		t.Fatal("the mark is gone")
 	}
-	o := r.l.Overflow["burn-record-differs"]
-	o.Uncertain, o.Head = 0, 200
-	r.l.Overflow["burn-record-differs"] = o
+	r.h.Head, r.h.LastUncertain = 120, 115
 	r.dropReplaced()
 	if len(r.l.Overflow) != 0 || !r.l.Recheck.Burns[40] || !r.l.Recheck.Burns[41] {
 		t.Fatal(r.l.Overflow, r.l.Recheck)

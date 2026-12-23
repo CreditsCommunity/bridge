@@ -105,6 +105,11 @@ func (v *mintView) MintedBelow(context.Context) (out uint64, err error) {
 	return out, nil
 }
 
+func (v *mintView) Window(context.Context) (out contracts.Window, err error) {
+	v.read(func(m *mintModel) { out = contracts.Window{MintedBelow: m.done.below, MintedAbove: m.above} })
+	return out, nil
+}
+
 func (v *mintView) Order(_ context.Context, id uint64) (out contracts.OrderRecord, ok bool, err error) {
 	v.read(func(m *mintModel) { out, ok = m.orders[id] })
 	return out, ok, nil

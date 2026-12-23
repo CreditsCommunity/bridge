@@ -1,0 +1,188 @@
+package loops_test
+
+// The mints check reads no id at or past Mint's `above`, the highest one first, and does not read again a record it
+// judged good at a safe depth: on a slow node it still ends.
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+)
+
+// slowMint answers the watchdog's reads of records after delay, and counts them by id. With gap, id 0 is not minted,
+// so that mintedBelow stays 0 and every later mint stays above it. forged, when set, is one more record.
+type slowMint struct {
+	wdMint
+	delay  time.Duration
+	gap    bool
+	forged *uint64
+	change map[uint64][32]byte // records with another hash
+	reads  map[uint64]int
+}
+
+func newSlowMint(m wdMint, delay time.Duration) *slowMint {
+	return &slowMint{wdMint: m, delay: delay, change: map[uint64][32]byte{}, reads: map[uint64]int{}}
+}
+
+func (m *slowMint) Window(ctx context.Context) (contracts.Window, error) {
+	w, err := m.wdMint.Window(ctx)
+	if m.gap {
+		w.MintedBelow = 0
+	}
+	if m.forged != nil {
+		w.MintedAbove = max(w.MintedAbove, *m.forged+1)
+	}
+	return w, err
+}
+
+func (m *slowMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	if !calledBy(".checkMints") {
+		return m.wdMint.MintRecord(ctx, id)
+	}
+	m.reads[id]++
+	time.Sleep(m.delay)
+	switch {
+	case m.gap && id == 0:
+		return contracts.MintRecord{}, nil
+	case m.forged != nil && id == *m.forged:
+		return contracts.MintRecord{ID: id, Status: 1, Hash: [32]byte{9}}, nil
+	}
+	r, err := m.wdMint.MintRecord(ctx, id)
+	if h, ok := m.change[id]; ok {
+		r.Hash = h
+	}
+	return r, err
+}
+
+func (m *slowMint) read() (n int) {
+	for _, k := range m.reads {
+		n += k
+	}
+	clear(m.reads)
+	return n
+}
+
+func (e *env) waitsFor(check string) bool {
+	return slices.ContainsFunc(e.L.Waits, func(w loops.Wait) bool { return w.Check == check })
+}
+
+// slowMints is a funded cluster with n mints after the first, its first relayer reading Mint slowly from a clean ledger.
+func slowMints(t *testing.T, n int, delay time.Duration) (*wdCluster, *env, *slowMint) {
+	t.Helper()
+	c := funded(t, 3)
+	for range n {
+		c.W.Deposit(user(1), 10*usd, 0)
+	}
+	c.finalize()
+	if n > 0 {
+		c.run(t, 8)
+	}
+	w, err := c.W.Ten(0).Mint.Window(ctx)
+	must(t, err)
+	if w.MintedBelow != uint64(n+1) || w.MintedAbove != uint64(n+1) {
+		t.Fatalf("minted %+v, want %d", w, n+1)
+	}
+	c.jump(t, 2*time.Minute) // the records are deep
+	e := c.Envs[0]
+	must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
+	m := newSlowMint(e.L.Ten.Mint, delay)
+	e.L.Ten.Mint = m
+	return c, e, m
+}
+
+func TestMintsCheckEndsWithNothingPending(t *testing.T) {
+	t.Parallel()
+	_, e, _ := slowMints(t, 0, 100*time.Millisecond)
+	watch(t, e)
+	if e.waitsFor("mints") || !e.L.WatchdogOK {
+		t.Fatalf("%+v %v", e.L.Waits, e.L.Alarms)
+	}
+}
+
+func TestMintsCheckEndsAfterSomeRunsOnASlowNode(t *testing.T) {
+	t.Parallel()
+	c, e, m := slowMints(t, 40, 200*time.Millisecond)
+	m.gap = true
+	runs := 0
+	for ; runs == 0 || e.waitsFor("mints"); runs++ {
+		if runs == 5 {
+			t.Fatalf("not complete after %d runs: %+v", runs, e.L.Waits)
+		}
+		c.jump(t, 20*time.Second)
+		watch(t, e)
+	}
+	if runs < 2 {
+		t.Fatal("40 reads of 200 ms in one run", runs)
+	}
+	m.read()
+	for range 2 {
+		c.jump(t, 20*time.Second)
+		watch(t, e)
+		if n := m.read(); e.waitsFor("mints") || !e.L.WatchdogOK || n > 2 {
+			t.Fatalf("%d reads, %+v", n, e.L.Waits)
+		}
+	}
+}
+
+func TestForgedMintFoundInTheFirstRun(t *testing.T) {
+	t.Parallel()
+	c, e, m := slowMints(t, 0, 200*time.Millisecond)
+	forged := uint64(1 + 255)
+	m.forged = &forged
+	watch(t, e)
+	if m.reads[forged] != 1 || !e.alarm(loops.AlarmWithdrawalsHeld) {
+		t.Fatalf("%v %v", m.reads, e.L.Alarms)
+	}
+	c.pausedFor(t, e, "mint-beyond-deposits")
+}
+
+func TestForgedHashAmongTheMintsIsFound(t *testing.T) {
+	t.Parallel()
+	c, e, m := slowMints(t, 6, 0)
+	m.gap = true
+	m.change[3] = [32]byte{1}
+	c.pausedFor(t, e, "mint-hash")
+}
+
+func TestRememberedMintIsReadAgainAfterAReplacedBlock(t *testing.T) {
+	t.Parallel()
+	c, e, m := slowMints(t, 6, 0)
+	m.gap = true
+	c.judged(t, e)
+	m.read()
+	m.change[3] = [32]byte{1}
+	c.judged(t, e)
+	if m.reads[3] != 0 {
+		t.Fatal("a record judged good was read again", m.reads)
+	}
+	c.jump(t, time.Second)
+	seq, err := c.W.Chain().Sync(ctx)
+	must(t, err)
+	c.W.ReplaceCreditsBlock(seq.LastBlock - 1)
+	watch(t, e)
+	if m.reads[3] == 0 {
+		t.Fatal("not read again", m.reads)
+	}
+}
+
+func TestNewMintIsRead(t *testing.T) {
+	t.Parallel()
+	c, e, m := slowMints(t, 2, 0)
+	m.gap = true
+	c.judged(t, e)
+	e.L.Ten.Mint = m.wdMint
+	c.W.Deposit(user(1), 10*usd, 0)
+	c.finalize()
+	c.run(t, 4)
+	e.L.Ten.Mint = m
+	m.read()
+	c.jump(t, 20*time.Second)
+	watch(t, e)
+	if m.reads[3] == 0 || m.reads[1] != 0 {
+		t.Fatal(m.reads)
+	}
+}

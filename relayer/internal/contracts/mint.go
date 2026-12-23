@@ -64,6 +64,8 @@ type Mint interface {
 	ReportMintSigs(ctx context.Context, f cert.Fact, sigs [][65]byte) (string, error)
 	MintRecord(ctx context.Context, id uint64) (MintRecord, error)
 	MintedBelow(ctx context.Context) (uint64, error)
+	// Window is mintedBelow and above, one past the highest id minted: no id from above on has a record.
+	Window(ctx context.Context) (Window, error)
 	Order(ctx context.Context, id uint64) (OrderRecord, bool, error)
 	OrdersFrom(ctx context.Context, id uint64, n int) ([]OrderRecord, error)
 	Mismatch(ctx context.Context) (Mismatch, bool, error)
@@ -195,12 +197,16 @@ func (r *record) maskOrEmpty() uint64 {
 }
 
 func (m *mint) MintedBelow(ctx context.Context) (uint64, error) {
+	w, err := m.Window(ctx)
+	return w.MintedBelow, err
+}
+
+func (m *mint) Window(ctx context.Context) (Window, error) {
 	s, err := m.text(ctx, mMintedBelow)
 	if err != nil {
-		return 0, err
+		return Window{}, err
 	}
-	v, err := parseOne(s, 2, func(r *record, v *[2]uint64) { v[0], v[1] = r.u64(), r.u64() })
-	return v[0], err
+	return parseOne(s, 2, func(r *record, w *Window) { w.MintedBelow, w.MintedAbove = r.u64(), r.u64() })
 }
 
 func fillOrder(r *record, o *OrderRecord) {

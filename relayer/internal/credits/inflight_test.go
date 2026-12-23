@@ -354,10 +354,10 @@ func TestPauseHasItsPlace(t *testing.T) {
 func TestBalanceBoundsTheCallsInFlight(t *testing.T) {
 	h := newChain(t)
 	n := wallet(t, h.stub, 8, testStore(t, storePath(t)), nil)
-	// 3.5 max fees: two calls and the reserved place
+	// 4.5 max fees: two calls and the two places of Token's pause
 	fee := decodeFee(EncodeMaxFee(0.1))
 	h.balance = &api.WalletBalanceGetResult_{Status: ok(),
-		Balance: &general.Amount{Fraction: int64(3.5 * fee * 1e18)}}
+		Balance: &general.Amount{Fraction: int64(4.5 * fee * 1e18)}}
 	wg := places(t, h, n, 2)
 	done := make(chan error, 1)
 	go func() { _, err := n.Send(ctx, key, call("third")); done <- err }()

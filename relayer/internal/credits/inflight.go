@@ -53,7 +53,7 @@ type IDStore interface {
 
 // WalletOptions configure the allocator of a Node.
 type WalletOptions struct {
-	MaxInFlight int     // transactions at once, besides the place of the urgent ones; 0 is 1
+	MaxInFlight int     // transactions at once, besides the place of the urgent ones and the pause's; 0 is 1
 	Store       IDStore // nil: in memory
 	Now         func() time.Time
 }
@@ -65,6 +65,17 @@ type subjectKey struct{}
 func Urgent(ctx context.Context) context.Context { return context.WithValue(ctx, urgentKey{}, true) }
 
 func isUrgent(ctx context.Context) bool { v, _ := ctx.Value(urgentKey{}).(bool); return v }
+
+type pauseKey struct{}
+
+// Pause marks the call that pauses Token in an emergency: urgent, and with a place nothing else can take, so that not
+// even a hanging paid read keeps it waiting.
+func Pause(ctx context.Context) context.Context {
+	return context.WithValue(Urgent(ctx), pauseKey{}, true)
+}
+
+// IsPause reports a context made by Pause.
+func IsPause(ctx context.Context) bool { v, _ := ctx.Value(pauseKey{}).(bool); return v }
 
 // WithSubject names what a call is about. While a call of a subject may still land, the next call of it takes its
 // inner id, so that only one of them can; without a subject it is the content of the call.
@@ -86,6 +97,7 @@ type walletState struct {
 	active   map[uint64]bool // records a Send of this process holds
 	normal   int             // places taken, the reserved one not counted
 	reserved bool
+	pausing  bool    // the place of Token's pause is taken
 	costs    float64 // CS: the max fees and amounts of the calls in the places
 	busy     map[string]bool
 	seeks    map[uint64]seek
@@ -203,12 +215,14 @@ type place struct {
 	explicit bool
 	urgent   bool
 	reserved bool
+	pause    bool // Token's emergency pause
+	own      bool // it holds the pause's place
 	cost     float64
 }
 
 // acquire waits for a place. A call that is not urgent also waits while the balance does not cover the max fees and
-// amounts of the calls in flight, its own and one max fee more for the reserved place; with nothing in flight the
-// node decides.
+// amounts of the calls in flight, its own and a max fee more for each of the two places of the urgent calls; with
+// nothing in flight the node decides.
 func (n *Node) acquire(ctx context.Context, p *place, c content) error {
 	a := n.alloc
 	var balance float64
@@ -228,18 +242,24 @@ func (n *Node) acquire(ctx context.Context, p *place, c content) error {
 			a.mu.Unlock()
 			return errSubjectBusy
 		}
-		slot, reserved := w.normal < a.max, false
-		if !slot && p.urgent && !w.reserved {
+		slot, reserved, own := w.normal < a.max, false, p.pause && !w.pausing
+		switch {
+		case own:
+			slot = true
+		case !slot && p.urgent && !w.reserved:
 			slot, reserved = true, true
 		}
-		alone := w.normal == 0 && !w.reserved
-		if slot && (p.urgent || alone || haveBalance && w.costs+c.cost+c.fee <= balance) {
-			if reserved {
+		alone := w.normal == 0 && !w.reserved && !w.pausing
+		if slot && (p.urgent || alone || haveBalance && w.costs+c.cost+2*c.fee <= balance) {
+			switch {
+			case own:
+				w.pausing = true
+			case reserved:
 				w.reserved = true
-			} else {
+			default:
 				w.normal++
 			}
-			p.reserved, p.cost = reserved, c.cost
+			p.reserved, p.own, p.cost = reserved, own, c.cost
 			w.costs += c.cost
 			if p.explicit {
 				w.busy[p.subject] = true
@@ -271,9 +291,12 @@ func (n *Node) freePlace(p *place) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	w := a.wallets[p.source]
-	if p.reserved {
+	switch {
+	case p.own:
+		w.pausing = false
+	case p.reserved:
 		w.reserved = false
-	} else {
+	default:
 		w.normal--
 	}
 	w.costs -= p.cost
@@ -543,7 +566,7 @@ func (h Holder) Hold(ctx context.Context, d time.Duration) (until time.Time, unk
 	for {
 		a.mu.Lock()
 		w := a.wallets[h.wallet]
-		busy, changed := w.normal > 0 || w.reserved, a.changed
+		busy, changed := w.normal > 0 || w.reserved || w.pausing, a.changed
 		a.mu.Unlock()
 		if !busy {
 			break

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -33,6 +34,16 @@ const (
 	maxPauseLife = 3600
 	// pauseScanPages bounds the reading of Token's history for this wallet's own pause.
 	pauseScanPages = 50
+)
+
+// The limits of the reads before a pause; tests change them.
+var (
+	// pauseLook is for this wallet's own pause in Token's history, before a critical pause and the plan of `ctl pause`.
+	pauseLook = 2 * time.Second
+	// pauseStateWait is how long a critical pause waits for Token's state, a paid read that takes a block or more;
+	// pauseReadEnd is when that read is given up.
+	pauseStateWait = 10 * time.Second
+	pauseReadEnd   = time.Minute
 )
 
 // pauseSubject keeps Token's pause to one inner id while an earlier one may still land.
@@ -106,7 +117,13 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	ctx = credits.Urgent(ctx) // the pause and what it needs have their own place, also during a hold
 	me := e.Self.NodeWallet
-	p, readErr := e.Ten.Token.Pause(ctx)
+	var p contracts.PauseState
+	var readErr error
+	if critical {
+		p, readErr = e.pauseReads().read(ctx, e.Ten.Token, pauseStateWait)
+	} else {
+		p, readErr = e.Ten.Token.Pause(ctx)
+	}
 	if readErr == nil {
 		mine := p.HasBy && p.By == me || p.HasSecond && p.Second == me
 		switch {
@@ -122,6 +139,10 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 		}
 	}
 	var errs []error
+	if critical && readErr != nil {
+		e.log().Error("Token's state is not read: a critical pause does not wait for it", "error", readErr)
+		errs = append(errs, fmt.Errorf("loops: pause: Token's state: %w", readErr))
+	}
 	cursor := func(name string) uint64 {
 		v, err := e.Store.Cursor(name)
 		errs = append(errs, err)
@@ -134,9 +155,16 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	done := cursor(curTokenDone)
 	// one of its own that Token does not show and the history does not hold, long after: its block was replaced
 	// unsure: the history does not say whether the noted one landed, so it holds nothing back and the contract decides
-	unsure := false
+	unsure := critical && readErr != nil && within(done, pauseCooldown) && !within(done, pauseRetry)
+	// a critical pause does not wait for the history either: what has not answered within pauseLook is not known
+	history := func() (int64, error) {
+		if critical {
+			return e.pausedWithin(ctx, now)
+		}
+		return e.pausedSince(ctx, now)
+	}
 	if readErr == nil && p.Kind == 0 && within(done, pauseCooldown) && !within(done, pauseRetry) {
-		switch at, err := e.pausedWithin(ctx, now); {
+		switch at, err := history(); {
 		case err != nil:
 			unsure = true
 			e.log().Error("the noted pause of Token is not confirmed: sent again", "error", err)
@@ -154,17 +182,20 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	if now != 0 && !unsure {
 		// a history that cannot be read, or is too long, is no success known
-		if at, err := e.pausedWithin(ctx, now); err == nil && at != 0 {
+		if at, err := history(); err == nil && at != 0 {
 			// the contract would refuse: the evidence is what is left
 			return errors.Join(append(errs, e.Store.SetCursor(curTokenDone, uint64(at)))...)
 		}
 	}
 	// kept before it is sent, so that a crash sends no second one at once
 	name := "pause/token/" + strconv.FormatInt(now, 10)
-	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)), e.Store.SetCursor(curTokenWall, uint64(wall)))
-	_, err := e.Store.Intent(name, [32]byte{31: 1}, now)
+	undo, err := e.tryPause(now, wall)
 	errs = append(errs, err)
-	switch err = e.Ten.Token.PauseCall(credits.WithSubject(ctx, pauseSubject), reason); {
+	_, err = e.Store.Intent(name, [32]byte{31: 1}, now)
+	errs = append(errs, err)
+	switch err = e.Ten.Token.PauseCall(credits.Pause(credits.WithSubject(ctx, pauseSubject)), reason); {
+	case notSent(err):
+		errs = append(errs, fmt.Errorf("loops: pause of Token: %w", err), undo())
 	case err == nil:
 		errs = append(errs, e.Store.SetCursor(curTokenDone, uint64(now)), e.Store.SetIntentState(name, store.IntentSent))
 	case errors.Is(err, contracts.ErrRefused):
@@ -175,11 +206,105 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	return errors.Join(errs...)
 }
 
+// tryPause notes a pause about to be sent; undo takes the note back, for one that never left.
+func (e *Env) tryPause(now, wall int64) (undo func() error, err error) {
+	try, err1 := e.Store.Cursor(curTokenTry)
+	last, err2 := e.Store.Cursor(curTokenWall)
+	set := func(try, wall uint64) error {
+		return errors.Join(e.Store.SetCursor(curTokenTry, try), e.Store.SetCursor(curTokenWall, wall))
+	}
+	undo = func() error { return set(try, last) }
+	if err := errors.Join(err1, err2); err != nil {
+		return func() error { return nil }, err
+	}
+	return undo, set(uint64(now), uint64(wall))
+}
+
 // errHistoryTooLong: Token's history was not read to the end, which says nothing about this wallet's pauses.
 var errHistoryTooLong = errors.New("loops: pause: Token's history is longer than is read")
 
-// pausedWithin is when this node wallet last paused Token with success, within 7 days; 0 for never.
+// PauseReads are the reads of Token's state that critical pauses wait for. A read goes on after its caller stops
+// waiting, so that a slow one still reaches Token's watch; there is one at a time, and it ends with base.
+type PauseReads struct {
+	base    context.Context
+	mu      sync.Mutex
+	running *pauseRead
+	wg      sync.WaitGroup
+}
+
+type pauseRead struct {
+	done chan struct{}
+	p    contracts.PauseState
+	err  error
+}
+
+// NewPauseReads are reads that end when base does.
+func NewPauseReads(base context.Context) *PauseReads {
+	return &PauseReads{base: base}
+}
+
+// Wait returns when no read runs; base has ended.
+func (r *PauseReads) Wait() {
+	// a read being started is counted before this lock is had, and none starts after it
+	r.mu.Lock()
+	r.mu.Unlock()
+	r.wg.Wait()
+}
+
+// read is Token's pause, waited for at most wait.
+func (r *PauseReads) read(ctx context.Context, token contracts.Token, wait time.Duration) (contracts.PauseState, error) {
+	r.mu.Lock()
+	c := r.running
+	if c == nil {
+		if err := r.base.Err(); err != nil {
+			r.mu.Unlock()
+			return contracts.PauseState{}, err
+		}
+		c = &pauseRead{done: make(chan struct{})}
+		r.running = c
+		own, cancel := context.WithTimeout(context.WithoutCancel(ctx), pauseReadEnd)
+		stop := context.AfterFunc(r.base, cancel)
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			defer cancel()
+			defer stop()
+			c.p, c.err = token.Pause(own)
+			r.mu.Lock()
+			r.running = nil
+			r.mu.Unlock()
+			close(c.done)
+		}()
+	}
+	r.mu.Unlock()
+	late := time.NewTimer(wait)
+	defer late.Stop()
+	select {
+	case <-c.done:
+		return c.p, c.err
+	case <-late.C:
+		return contracts.PauseState{}, context.DeadlineExceeded
+	case <-ctx.Done():
+		return contracts.PauseState{}, ctx.Err()
+	}
+}
+
+func (e *Env) pauseReads() *PauseReads {
+	if e.Reads == nil {
+		e.Reads = NewPauseReads(context.Background())
+	}
+	return e.Reads
+}
+
+// pausedWithin is pausedSince within pauseLook.
 func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, pauseLook)
+	defer cancel()
+	return e.pausedSince(ctx, now)
+}
+
+// pausedSince is when this node wallet last paused Token with success, within 7 days; 0 for never.
+func (e *Env) pausedSince(ctx context.Context, now int64) (int64, error) {
 	token := key32(e.Cfg.Contracts.Token)
 	floor := now - pauseCooldown.Milliseconds()
 	for page := int64(0); page < pauseScanPages; page++ {

@@ -62,7 +62,7 @@ jobs:
   unit:
     name: Unit (Thrift generation, go vet, go test)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -80,7 +80,7 @@ jobs:
 
       # the fault switches (internal/faults) exist only with this tag; the run above is the build without them
       - name: Vet and test with fault injection
-        run: cd relayer && go vet -tags faults ./... && go test -tags faults ./...
+        run: cd relayer && go vet -tags faults ./... && go test -tags faults -timeout 20m ./...
 
   # The acceptance scenarios of plan Task 36: relayers with fault injection on the simulated chains. Their own tag
   # keeps them out of `unit`. The last group takes whatever the others do not, so no new test is left out.

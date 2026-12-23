@@ -355,7 +355,10 @@ which fills `Env.Records`.
   must share: it makes the range the same for all, whenever they look. After `limit: shortfall` the pipeline sends the
   range again when a `voidShortfall` applied, and otherwise once a day by the member
   whose turn it is; the alarm `shortfalls` stands meanwhile.
-- **Band.** Once a UTC day, for yesterday, after today's start is deep: `getMarket` and `getBandDay` are read once and
+- **Band.** Once today's start is deep, the `BandDay` of each day Exchange still takes and does not hold. Yesterday's
+  goes first (its sums are of the day before). Today's, from yesterday's fills, only once Exchange is seen at depth to
+  hold yesterday's or a later one: until then yesterday's can still change the band it is computed from. So a day
+  without a majority keeps the band, and today's waits for it. `getMarket` and `getBandDay` are read once a day and
   kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.

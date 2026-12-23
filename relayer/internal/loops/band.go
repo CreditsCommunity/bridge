@@ -145,8 +145,11 @@ type bandInputs struct {
 	Sums contracts.BandDaySums
 }
 
-// BandStep signs, once a day, the BandDay of yesterday and has it relayed to Exchange (plan Decision 27). It observes
-// Gov's parameters every cycle; the held band and the day before's sums are paid reads, made once and kept.
+// BandStep signs the BandDays Exchange still takes, yesterday's and today's, and has them relayed (spec 5.7.3). It
+// observes Gov's parameters every cycle; the held band and a day's sums are paid reads, made once and kept.
+//
+// Yesterday's goes first: while it can land, the band today's is computed from is not fixed, and two relayers could
+// sign different structs for today. The cursor is the last day whose band Exchange holds, or a later one, at depth.
 func BandStep(ctx context.Context, e *Env) error {
 	if e.Ten.Exchange == nil || e.Ten.Gov == nil || e.Ten.Mint == nil || e.View.NowMs == 0 {
 		return nil
@@ -156,63 +159,80 @@ func BandStep(ctx context.Context, e *Env) error {
 		return err
 	}
 	today := uint64(e.View.NowMs / dayMillis)
-	day := today - 1
 	done, err := e.Store.Cursor(store.CurBandDay)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	if done >= day || !e.CanSign(cert.BandDay, false) {
+	if done >= today || !e.CanSign(cert.BandDay, false) {
 		return nil
 	}
-	// until today's start is deep, a BandDay of the day before may still change the held band
+	// until today's start is deep, a BandDay of the day before yesterday may still change the held band, and the sums
+	// of yesterday are not final
 	deepMs, ok, err := e.deepTimeMs(ctx)
 	if err != nil || !ok || deepMs < int64(today)*dayMillis {
 		return err
 	}
+	for day := max(done+1, today-1); day <= today; day++ {
+		if passed, err := e.bandDay(ctx, history, day, today); err != nil || !passed {
+			return err
+		}
+	}
+	return nil
+}
+
+// bandDay has the BandDay of day, which is yesterday or today, signed if Exchange does not hold it; passed is true when
+// it is held at depth. A day after yesterday is asked only once yesterday is passed.
+func (e *Env) bandDay(ctx context.Context, history *bandHistory, day, today uint64) (passed bool, err error) {
 	key := strconv.FormatUint(day, 10)
 	cd, err := e.Ten.Exchange.CertDone(ctx, cert.BandDay, key)
 	if err != nil {
-		return fmt.Errorf("loops: %w", err)
+		return false, fmt.Errorf("loops: %w", err)
 	}
-	if _, signed, err := e.signed(cert.BandDay, key); err != nil {
-		return err
-	} else if signed {
-		return e.bandDone(day)
-	} else if cd.State != "none" {
-		// a peers' certificate, applied as the head shows it: the day is passed once that is deep
+	if cd.State != "none" {
+		// applied, as the head shows it: the day is passed once that is deep
 		if deep, err := e.deepMark(ctx, store.CurBandDay, day); err != nil || deep < day {
-			return err
+			return false, err
 		}
-		return e.bandDone(day)
+		return true, e.bandDone(day)
+	}
+	if _, signed, err := e.signed(cert.BandDay, key); err != nil || signed {
+		return false, err
 	}
 	// before the genesis Exchange has no band: nothing is read, nothing to compare
 	if _, opened, err := e.Ten.Exchange.Genesis(ctx); err != nil {
-		return fmt.Errorf("loops: %w", err)
+		return false, fmt.Errorf("loops: %w", err)
 	} else if !opened {
-		return nil
+		return false, nil
 	}
-	in, err := e.bandInputsOf(ctx, day)
+	genesis := e.View.Genesis
+	if genesis == nil {
+		return false, nil // the file of the genesis is not at hand yet: its T0 is not known
+	}
+	in, err := e.bandInputsOf(ctx, day, today)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if day == today && in.Held.Day < int64(today-1) {
+		return false, nil // a state behind the one that showed yesterday's: nothing to compute today's from
 	}
 	params, ok := history.at(int64(day) * dayMillis)
 	if !ok {
 		if history, err = e.rebuildBand(ctx, history); err != nil {
-			return err
+			return false, err
 		}
 		params, ok = history.at(int64(day) * dayMillis)
 	}
 	if !ok {
 		e.alarm(AlarmBandParams, "day", day)
-		return nil
+		return false, nil
 	}
 	raw, err := e.Ten.Mint.StateRaw(ctx)
 	if err != nil {
-		return fmt.Errorf("loops: %w", err)
+		return false, fmt.Errorf("loops: %w", err)
 	}
 	mint, err := contracts.ParseMintState(raw)
 	if err != nil {
-		return fmt.Errorf("loops: %w", err)
+		return false, fmt.Errorf("loops: %w", err)
 	}
 	// Mint keeps the time at which Gov executed the block
 	blocked := mint.Blocked && mint.BlockedAtMs <= int64(day)*dayMillis
@@ -220,39 +240,43 @@ func BandStep(ctx context.Context, e *Env) error {
 		// Gov's block counts from its execution, whether or not Mint has it yet
 		approved, err := e.Ten.Gov.Approved(ctx)
 		if err != nil {
-			return fmt.Errorf("loops: %w", err)
+			return false, fmt.Errorf("loops: %w", err)
 		}
 		blocked = slices.ContainsFunc(approved, func(a contracts.VaultAction) bool {
 			return a.Kind == "block" && a.ExecutedAtMs <= int64(day)*dayMillis
 		})
 	}
-	f, ok := BandDayOf(in.Held, in.Sums, params, blocked, day)
+	// A market just opened has its bandIdleDays too (D17): the day of the genesis T0 stands for the last qualifying day
+	// until a trade is later. certs.band_day takes Exchange's value as last_qualifying, -1 with no trade yet; the
+	// difference is here, at the caller. T0 is the certificate's, the same for every relayer.
+	sums := in.Sums
+	for i := range sums.ByThreshold {
+		sums.ByThreshold[i].LastDay = max(sums.ByThreshold[i].LastDay, int64(genesis.T0/dayMillis))
+	}
+	f, ok := BandDayOf(in.Held, sums, params, blocked, day)
 	if !ok {
 		// a peer's BandDay may have landed between the CertDone above and the Market read: ask again
 		if cd, err = e.Ten.Exchange.CertDone(ctx, cert.BandDay, key); err != nil {
-			return fmt.Errorf("loops: %w", err)
+			return false, fmt.Errorf("loops: %w", err)
 		}
 		if cd.State != "none" {
-			return nil // the next cycle passes the day, once it is deep
+			return false, nil // the next cycle passes the day, once it is deep
 		}
 		e.alarm(AlarmBandRatchet, "critical", true, "day", day, "held", in.Held.Ref, "heldDay", in.Held.Day)
-		return nil
+		return false, nil
 	}
 	seq, _ := e.deepSeq()
 	err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: []cert.Target{cert.TargetExchange}})
 	switch {
 	case errors.Is(err, store.ErrConflict):
 		e.alarm(AlarmCertConflict, "day", day, "error", err)
-		return nil
+		return false, nil
 	case errors.Is(err, pipeline.ErrQueueFull):
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("loops: band of day %d: %w", day, err)
+		return false, fmt.Errorf("loops: band of day %d: %w", day, err)
 	}
-	if _, signed, err := e.signed(cert.BandDay, key); err != nil || !signed {
-		return err
-	}
-	return e.bandDone(day)
+	return false, nil
 }
 
 func (e *Env) bandDone(day uint64) error {
@@ -290,8 +314,10 @@ func (e *Env) observeBand(ctx context.Context) (*bandHistory, error) {
 	return h, nil
 }
 
-// bandInputsOf is the held band and the sums of day - 1, read once and kept: each day's accumulator is archived.
-func (e *Env) bandInputsOf(ctx context.Context, day uint64) (in bandInputs, err error) {
+// bandInputsOf is the held band and the sums of day - 1, read once and kept: each day's accumulator is archived. It is
+// kept only if it is of a state the day can be computed from: the held band before the day and, for today's, not before
+// yesterday's.
+func (e *Env) bandInputsOf(ctx context.Context, day, today uint64) (in bandInputs, err error) {
 	name := "band/" + strconv.FormatUint(day, 10)
 	raw, ok, err := e.Store.Report(name)
 	if err != nil {
@@ -308,6 +334,9 @@ func (e *Env) bandInputsOf(ctx context.Context, day uint64) (in bandInputs, err 
 	}
 	if in.Sums, err = e.Ten.Exchange.BandDay(ctx, day-1); err != nil {
 		return in, fmt.Errorf("loops: %w", err)
+	}
+	if in.Held.Day >= int64(day) || day == today && in.Held.Day < int64(today-1) {
+		return in, nil
 	}
 	if raw, err = json.Marshal(in); err == nil {
 		err = e.Store.PutReport(name, raw)

@@ -161,6 +161,12 @@ func (s *rpcSource) FinalizedHeader(ctx context.Context) (*types.Header, error) 
 	return h, s.clean("finalized header", err)
 }
 
+// LatestNumber is the number of the latest block, not yet final.
+func (s *rpcSource) LatestNumber(ctx context.Context) (uint64, error) {
+	n, err := s.eth.BlockNumber(ctx)
+	return n, s.clean("block number", err)
+}
+
 // HeaderByNumber takes a block number only: nil and the negative tags of
 // go-ethereum would read unfinalized blocks.
 func (s *rpcSource) HeaderByNumber(ctx context.Context, n *big.Int) (*types.Header, error) {

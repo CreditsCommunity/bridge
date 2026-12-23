@@ -53,6 +53,14 @@ func (c *cluster) judged(t *testing.T, envs ...*env) {
 	watch(t, envs...)
 }
 
+// turn is another cycle of each relayer two minutes later, when whoever stands late in the pause order has had its
+// turn.
+func (c *cluster) turn(t *testing.T, envs ...*env) {
+	t.Helper()
+	c.jump(t, 2*time.Minute)
+	watch(t, envs...)
+}
+
 // failures are the failure alarms of the last watch of e.
 func failures(e *env) (out []string) {
 	for _, a := range e.L.Alarms {
@@ -318,6 +326,7 @@ func TestBurnRecordDiffers(t *testing.T) {
 	e := c.Envs[4]
 	c.judged(t, e)
 	found, _ := loops.RunWatchdog(ctx, e.L)
+	c.turn(t, e)
 	i := slices.IndexFunc(found, func(f loops.Failure) bool { return f.Check == "burn-record-differs" })
 	if i < 0 || !found[i].Critical || c.pauseKind() == 0 {
 		t.Fatalf("%+v kind %d", found, c.pauseKind())
@@ -545,6 +554,7 @@ func TestEscalateOnlyCritical(t *testing.T) {
 	}
 	c.W.ForceMint(user(2), 1)
 	c.judged(t, b)
+	c.turn(t, b)
 	if c.pauseKind() != 2 {
 		t.Fatalf("%+v %v", c.W.PauseState(), b.L.Alarms)
 	}
@@ -590,6 +600,7 @@ func TestMintMismatchFullPauseAndRenewal(t *testing.T) {
 		t.Fatal(ok, why)
 	}
 	watch(t, r2)
+	c.turn(t, r2)
 	p := c.W.PauseState()
 	if p.Kind != 2 {
 		t.Fatalf("%+v %v", p, r2.L.Alarms)

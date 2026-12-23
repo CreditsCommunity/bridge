@@ -355,7 +355,12 @@ which fills `Env.Records`.
   must share: it makes the range the same for all, whenever they look. After `limit: shortfall` the pipeline sends the
   range again when a `voidShortfall` applied, and otherwise once a day by the member
   whose turn it is; the alarm `shortfalls` stands meanwhile.
-- **Band.** Once a UTC day, for yesterday, after today's start is deep: `getMarket` and `getBandDay` are read once and
+- **Band.** Once today's start is deep, the `BandDay` of each day Exchange still takes and does not hold. Yesterday's
+  goes first (its sums are of the day before). Today's, from yesterday's fills, only once Exchange is seen at depth to
+  hold yesterday's or a later one: until then yesterday's can still change the band it is computed from. So a day
+  without a majority keeps the band, and today's waits for it. A market just opened has its `bandIdleDays` too: the
+  day of the genesis T0 (from the genesis file) counts as the last qualifying day until a trade is later; without the
+  file nothing is signed. `getMarket` and `getBandDay` are read once a day and
   kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
@@ -996,6 +1001,15 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
 - A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
   pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
+- Critical pauses go in turn (spec 8.9, D16; `pauseorder.go`), so that relayers that see a failure in the same cycle do
+  not all spend their one pause in seven days. Per chain, the members that can still pause (not banned, no pause of
+  their own in the last seven days or in this episode) are sorted by keccak256(node wallet, UTC day). As many as bring
+  the chain to the full level pause at once; each later rank waits 30 s more from its own first sight of the need, 2
+  minutes at most, returning from the step meanwhile. A wait is kept in the store: neither a restart nor a further
+  failure starts it again. What cannot be read makes a relayer first. Token's turn goes by the state `Refresh` read, the
+  vault's by the finalized block; after waiting, a pause seen only in the latest block is waited for until the next
+  finalized one. A pause that is not critical, and `ctl pause`, have no order. No vault pause is signed while the vault
+  is paused in full.
 - A source record not relayed only alarms (`relay-lag` with channel, key and age): plain after 1 h, critical after
   24 h. It never pauses and never stops signing: lateness loses no money (I1, `i23` and the mint, order, claim and
   slash checks see money), a pause does not cure it, and outsiders can cause it.

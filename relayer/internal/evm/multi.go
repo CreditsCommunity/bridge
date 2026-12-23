@@ -172,6 +172,27 @@ func (m *Multi) CommonFinalized(ctx context.Context) (*types.Header, error) {
 	return agreed, nil
 }
 
+// latestSource is a Source that also says which block is its latest, final or not.
+type latestSource interface {
+	LatestNumber(ctx context.Context) (uint64, error)
+}
+
+// CommonLatest is the latest block number every source has. Nothing read at it is final: it only says what may be on
+// its way (the order of pauses).
+func (m *Multi) CommonLatest(ctx context.Context) (uint64, error) {
+	all, err := ask(ctx, m, "block number", func(ctx context.Context, s Source) (uint64, error) {
+		l, ok := s.(latestSource)
+		if !ok {
+			return 0, errors.New("evm: the source does not say its latest block")
+		}
+		return l.LatestNumber(ctx)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return slices.Min(all), nil
+}
+
 // HeaderAtOrBefore returns the last block with a time not after tsSec, among
 // those up to the finalized block hi. A time after hi's is ErrNotFinal: a later
 // block could still be the answer. The search starts at hi and goes back, so it

@@ -5,33 +5,266 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 )
 
-func networkSuite(e *harness.Env) []Scenario {
-	m := &measures{e: e}
-	list := userPath(e, "genesis", "ctl", "deposit-and-conversion", "withdrawal")
-	smoked := smoke(e)
-	for _, name := range []string{"history", "relayers"} {
-		list = append(list, smoked[slices.IndexFunc(smoked, func(s Scenario) bool { return s.Name == name })])
+// networkStart is genesis and the named scenarios of the smoke, with the block watch from the first one.
+func networkStart(m *measures, names ...string) (out []Scenario) {
+	smoked := smoke(m.e)
+	for _, name := range append([]string{"genesis"}, names...) {
+		out = append(out, smoked[slices.IndexFunc(smoked, func(s Scenario) bool { return s.Name == name })])
 	}
-	// the watch of the blocks runs from the first scenario on
-	first := list[0].Run
-	list[0].Run = func(ctx context.Context) (string, error) {
+	first := out[0].Run
+	out[0].Run = func(ctx context.Context) (string, error) {
 		m.watch(context.WithoutCancel(ctx))
 		return first(ctx)
 	}
+	return out
+}
+
+func networkEnd(m *measures, list []Scenario) []Scenario {
 	return append(list,
-		Scenario{"refused-calls", m.refused},
-		Scenario{"node-restart", m.restart},
 		Scenario{"facts", m.facts},
 		Scenario{"one-state-on-every-node", m.oneState},
 	)
+}
+
+// networkSuite is the user's path, what real nodes answer to calls, how long each channel takes, a restart of a node
+// and the replay of the contracts' history.
+func networkSuite(e *harness.Env) []Scenario {
+	m := &measures{e: e}
+	list := networkStart(m, "ctl", "deposit-and-conversion", "withdrawal", "history", "relayers")
+	list = append(list,
+		Scenario{"exchange-buy-and-claim", func(ctx context.Context) (string, error) { return buyAndClaim(ctx, e) }},
+		Scenario{"latencies", m.latencies},
+		Scenario{"refused-calls", m.refused},
+		Scenario{"wallet-calls", m.walletCalls},
+		Scenario{"node-restart", m.restart},
+		Scenario{"band-day", m.bandDay},
+		Scenario{"replay", m.replay},
+	)
+	return networkEnd(m, list)
+}
+
+// networkFaults is relayers that are silent, publish by post alone or sign a false claim.
+func networkFaults(e *harness.Env) []Scenario {
+	m := &measures{e: e}
+	f := &faulty{e: e}
+	list := networkStart(m, "deposit-and-conversion")
+	return networkEnd(m, append(list,
+		Scenario{"withheld-relays", f.withheldRelays},
+		Scenario{"https-down", f.httpsDown},
+		Scenario{"post-alone", func(ctx context.Context) (string, error) { return m.postAlone(ctx, f) }},
+		Scenario{"false-claim-of-one", m.falseClaim},
+	))
+}
+
+// networkCoalition is the first part of the coalition of T: the false claim, the pause and the proofs.
+func networkCoalition(e *harness.Env) []Scenario {
+	m := &measures{e: e}
+	return networkEnd(m, append(networkStart(m),
+		Scenario{"false-claims", func(ctx context.Context) (string, error) { return falseClaims(ctx, e) }}))
+}
+
+// walletCalls is several calls of one wallet at once, an inner id out of order, one used twice, and the operator's own
+// transfer from a relayer's wallet while the relayer runs.
+func (m *measures) walletCalls(ctx context.Context) (string, error) {
+	e := m.e
+	user := harness.TestWallet("caller")
+	if err := e.Credits.Transfer(ctx, e.Master, user.Public(), 100*cs); err != nil {
+		return "", err
+	}
+	const n = 8
+	results := make([]string, n)
+	blocks := map[int64]int{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := e.Outcome(ctx, user, e.Contracts.Token, "register")
+			mu.Lock()
+			defer mu.Unlock()
+			results[i] = fmt.Sprintf("%d %s %v", res.Code, res.Message, err)
+			if err == nil && res.Code == 0 {
+				blocks[res.StateID.Seq]++
+			}
+		}()
+	}
+	wg.Wait()
+	together := time.Since(start).Round(time.Millisecond)
+	last, err := e.LastInnerID(ctx, user.Public())
+	if err != nil {
+		return "", err
+	}
+	raw := map[string]string{}
+	for _, c := range []struct {
+		name  string
+		inner uint64
+	}{{"two-ahead", last + 3}, {"then-the-one-before", last + 1}, {"same-again", last + 1}} {
+		code, message, err := e.SendRaw(ctx, user, c.inner, e.Contracts.Token, "register")
+		raw[c.name] = fmt.Sprintf("%d %s", code, message)
+		if err != nil {
+			raw[c.name] = err.Error()
+		}
+	}
+	// the operator sends from the node wallet of a relayer: the relayer goes on
+	if err := e.Credits.Transfer(ctx, harness.TestWallet("node 0"), user.Public(), 1*cs); err != nil {
+		return "", fmt.Errorf("the operator's transfer: %w", err)
+	}
+	f := &faulty{e: e, deposits: 100}
+	id, who, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, who); err != nil {
+		return "", err
+	}
+	got := map[string]any{"together": results, "blocks": blocks, "took": together.String(), "raw": raw}
+	e.Facts["wallet_calls"] = got
+	for _, r := range results {
+		if !strings.HasPrefix(r, "0 ") {
+			return "", fmt.Errorf("of %d calls of one wallet at once: %v", n, results)
+		}
+	}
+	return fmt.Sprintf("%d calls of one wallet at once in %s, blocks %v; %v; deposit %d minted after the operator's "+
+		"transfer", n, together, blocks, raw, id), nil
+}
+
+// bandDay wants a BandDay applied once the UTC day of the genesis is over: a real node's time is not moved, so a run
+// that stays within one day cannot have one.
+func (m *measures) bandDay(ctx context.Context) (string, error) {
+	genesisDay, today := m.e.T0Ms/86_400_000, time.Now().UnixMilli()/86_400_000
+	if today == genesisDay {
+		m.e.Facts["band_day"] = "not exercised: the run stayed within one UTC day"
+		return "not exercised: the run stayed within the genesis' UTC day (e2e-harness epoch covers BandDay)", nil
+	}
+	if err := waitApplied(ctx, m.e, 10*time.Minute, cert.BandDay); err != nil {
+		return "", err
+	}
+	m.e.Facts["band_day"] = "applied"
+	return "a UTC day passed since the genesis and a BandDay is applied", nil
+}
+
+// postAlone has every relayer publish nothing: all signatures of a deposit and of a burn go through Registry's post.
+func (m *measures) postAlone(ctx context.Context, f *faulty) (string, error) {
+	all := []int{0, 1, 2, 3, 4, 5, 6}
+	before := make([]int, len(all))
+	for _, i := range all {
+		n, err := m.e.Posts(ctx, i)
+		if err != nil {
+			return "", err
+		}
+		before[i] = n
+	}
+	if err := f.restart("no-https", all...); err != nil {
+		return "", err
+	}
+	start := time.Now()
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	minted := time.Since(start).Round(time.Second)
+	start = time.Now()
+	burned, err := f.burn(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := m.e.WaitRecorded(ctx, burned); err != nil {
+		return "", err
+	}
+	recorded := time.Since(start).Round(time.Second)
+	posts := 0
+	for _, i := range all {
+		n, err := m.e.Posts(ctx, i)
+		if err != nil {
+			return "", err
+		}
+		posts += n - before[i]
+	}
+	m.e.Facts["post_alone"] = map[string]any{"depositCredited": minted.String(), "burnRecorded": recorded.String(),
+		"postsTaken": posts}
+	if posts == 0 {
+		return "", errors.New("Registry took no post, with nobody publishing")
+	}
+	return fmt.Sprintf("on post alone: deposit %d credited after %s, burn %d recorded after %s, %d posts taken", id, minted,
+		burned, recorded, posts), f.restart("", all...)
+}
+
+// falseClaim is the attack suite's false claim of one, with the times of its channels: FalseClaim from Custody to
+// Bonds, and the set without the slashed key to the nine copies.
+func (m *measures) falseClaim(ctx context.Context) (string, error) {
+	e := m.e
+	const i = 6
+	before, _, err := e.Ten.Registry.SignerSetRecord(ctx, -1)
+	if err != nil {
+		return "", err
+	}
+	watch, stop := context.WithCancel(ctx)
+	var proven, slashed, copied time.Time
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for watch.Err() == nil && copied.IsZero() {
+			switch {
+			case proven.IsZero():
+				if _, ok, err := e.Ten.Custody.FalseClaim(watch, 0); err == nil && ok {
+					proven = time.Now()
+				}
+			case slashed.IsZero():
+				if b, ok, err := e.Ten.Bonds.Bond(watch, e.NodeWallet(i)); err == nil && ok && b.SlashID >= 0 {
+					slashed = time.Now()
+				}
+			default:
+				all := true
+				for _, t := range cert.Targets(cert.Fact{Type: cert.SignerSet}) {
+					c, err := e.Ten.Target(t).CopySet(watch, -1)
+					all = all && err == nil && c.Nonce > before.Nonce
+				}
+				if all {
+					copied = time.Now()
+				}
+			}
+			select {
+			case <-watch.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+	out, err := falseClaimOfOne(ctx, e, i)
+	if err == nil {
+		err = e.Wait(ctx, 8*time.Minute, "the next set on the nine copies", func() (bool, error) {
+			select {
+			case <-done:
+				return true, nil
+			default:
+				return false, nil
+			}
+		})
+	}
+	stop()
+	<-done
+	if err != nil {
+		return "", err
+	}
+	l := map[string]any{"falseClaimToBonds": slashed.Sub(proven).Round(time.Second).String(),
+		"slashToNineCopies": copied.Sub(slashed).Round(time.Second).String()}
+	e.Facts["false_claim_latency"] = l
+	return fmt.Sprintf("%s; %v", out, l), nil
 }
 
 // restartSeen is how long the watched node was away, and whether it came back.

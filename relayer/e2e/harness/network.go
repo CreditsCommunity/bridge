@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -170,16 +171,12 @@ func (e *Env) StateHashes(ctx context.Context, contract string) ([]string, error
 		return nil, err
 	}
 	var out []string
-	for _, addr := range e.net.apis {
-		trans := thrift.NewTBufferedTransport(thrift.NewTSocketConf(addr,
-			&thrift.TConfiguration{ConnectTimeout: 10 * time.Second, SocketTimeout: time.Minute}), 4096)
-		if err := trans.Open(); err != nil {
-			out = append(out, "unreachable")
-			continue
-		}
-		p := thrift.NewTBinaryProtocolConf(trans, &thrift.TConfiguration{})
-		r, err := api.NewAPIClient(thrift.NewTStandardClient(p, p)).SmartContractGet(ctx, address[:])
-		_ = trans.Close()
+	for i := range e.net.apis {
+		var r *api.SmartContractGetResult_
+		err := e.raw(ctx, i, func(c *api.APIClient) (err error) {
+			r, err = c.SmartContractGet(ctx, address[:])
+			return err
+		})
 		switch {
 		case err != nil:
 			out = append(out, "unreachable")
@@ -411,3 +408,78 @@ func (e *Env) WatchBlocks(ctx context.Context) (stop func() BlockWatch) {
 		return out
 	}
 }
+
+// Network says whether the bridge is on real nodes.
+func (e *Env) Network() bool { return e.net != nil }
+
+// ClassHashes are the sha256_classes of the builds of the replayed contracts.
+func (e *Env) ClassHashes() (map[string]string, error) { return classHashes(e.Work) }
+
+// ExecutorJar and JDK are the ones the relayers replay on.
+func (e *Env) ExecutorJar() (jar, jdk string) { return e.opts.jar, e.opts.jdk }
+
+// LogLines are the lines of relayer i's log that hold text.
+func (e *Env) LogLines(i int, text string) ([]string, error) {
+	raw, err := os.ReadFile(filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)))
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, text) {
+			out = append(out, line)
+		}
+	}
+	return out, nil
+}
+
+// SendRaw hands node 1 the call of from with the inner id as given, past the client's own allocator, and returns the
+// node's status.
+func (e *Env) SendRaw(ctx context.Context, from Wallet, inner uint64, contract, method string,
+	params ...*general.Variant) (int8, string, error) {
+	to, err := Key(contract)
+	if err != nil {
+		return 0, "", err
+	}
+	tx, err := credits.NewCall(from, inner, to, method, params, maxFee, time.Now())
+	if err != nil {
+		return 0, "", err
+	}
+	var r *api.TransactionFlowResult_
+	err = e.raw(ctx, 0, func(c *api.APIClient) (err error) {
+		r, err = c.TransactionFlow(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	return r.Status.Code, r.Status.Message, nil
+}
+
+// LastInnerID is the highest inner id node 1 knows of the wallet.
+func (e *Env) LastInnerID(ctx context.Context, wallet [32]byte) (uint64, error) {
+	var last int64
+	err := e.raw(ctx, 0, func(c *api.APIClient) error {
+		r, err := c.WalletTransactionsCountGet(ctx, wallet[:])
+		if err == nil {
+			last = int64(r.LastTransactionInnerId)
+		}
+		return err
+	})
+	return uint64(max(last, 0)), err
+}
+
+// raw is one request to node i on a connection of its own.
+func (e *Env) raw(ctx context.Context, i int, request func(*api.APIClient) error) error {
+	trans := thrift.NewTBufferedTransport(thrift.NewTSocketConf(e.net.apis[i],
+		&thrift.TConfiguration{ConnectTimeout: 10 * time.Second, SocketTimeout: 3 * time.Minute}), 4096)
+	if err := trans.Open(); err != nil {
+		return err
+	}
+	defer trans.Close()
+	p := thrift.NewTBinaryProtocolConf(trans, &thrift.TConfiguration{})
+	return request(api.NewAPIClient(thrift.NewTStandardClient(p, p)))
+}
+
+// Chain is node 1 as a relayer reads it.
+func (e *Env) Chain() *credits.Node { return e.Credits.Node }

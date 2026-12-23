@@ -493,12 +493,25 @@ jobs:
           node-ref: community-v4.2.532-community.20.5.2
           hook: relayer/e2e/credits_hook.py
 
+  # three suites, each with a network of its own: one does not fit 75 minutes
   e2e-network:
-    name: End-to-end on five real nodes (7 relayers, mixed executors, a restart)
+    name: End-to-end ${{ matrix.suite }} on five real nodes
     needs: e2e-network-node
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the restart test stops the last node, once, in this suite
+          - suite: network
+            restart_at: '3000'
+          - suite: network-faults
+            restart_at: '0'
+          - suite: network-coalition
+            restart_at: '0'
     env:
+      E2E_NET_SUITE: ${{ matrix.suite }}
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
       E2E_REPO: ${{ github.workspace }}
@@ -567,7 +580,7 @@ jobs:
           NODES: '5'
           TARGET_SEQ: '6000'
           TIMEOUT_MIN: '55'
-          RESTART_AT: '3000'
+          RESTART_AT: ${{ matrix.restart_at }}
           CONTRACTS: '1'
           TOKENS: '1'
           TOKENS_VIA: '1'
@@ -590,7 +603,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-network
+          name: e2e-${{ matrix.suite }}
           path: |
             /tmp/testnet-run/e2e.json
             /tmp/testnet-run/e2e/logs

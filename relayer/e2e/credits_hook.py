@@ -10,6 +10,7 @@ It runs $RELAYER_E2E_BIN (relayer/e2e/run.sh with E2E_BUILD_ONLY=1 built it, and
 mode on that network and exits with its code; <work_dir>/e2e.json is its report. The environment is run.sh's:
 RELAYER_E2E_BIN, E2E_REPO, CREDITS_NODE, HARNESS_JAR, HARNESS_JDK, E2E_USERS.
 """
+import json
 import os
 import pathlib
 import shutil
@@ -22,14 +23,49 @@ def command(work, nodes, environ):
     work = pathlib.Path(work).resolve()
     binary = environ["RELAYER_E2E_BIN"]
     env = dict(environ, E2E_NET_WORK=str(work), E2E_NET_NODES=str(nodes), E2E_BIN=os.path.dirname(binary))
-    argv = [binary, "-mode", "network", "-work", str(work / "e2e"), "-relayers", "7", "-suite", "network",
+    argv = [binary, "-mode", "network", "-work", str(work / "e2e"), "-relayers", "7", "-suite", environ.get("E2E_NET_SUITE") or "network",
             "-json", str(work / "e2e.json")]
     return argv, env
+
+
+def node_info(node_dir):
+    """What the diagnostic API of node 1 says of itself, and whether its id is its public key (spec 13.2 item 9)."""
+    import thriftpy2
+    from thriftpy2.protocol import TBinaryProtocolFactory
+    from thriftpy2.rpc import make_client
+    from thriftpy2.transport import TBufferedTransportFactory
+    idl = os.path.join(node_dir, "third-party", "thrift-interface-definitions")
+    diag = thriftpy2.load(os.path.join(idl, "apidiag.thrift"), module_name="apidiag_thrift", include_dirs=[idl])
+    client = make_client(diag.API_DIAG, host="127.0.0.1", port=9401, proto_factory=TBinaryProtocolFactory(),
+                         trans_factory=TBufferedTransportFactory(), timeout=30_000)
+    try:
+        return client.GetNodeInfo(diag.NodeInfoRequest(session=False, state=False, grayListContent=False,
+                                                       blackListContent=False)).info
+    finally:
+        client.close()
+
+
+def add_node_info(work, node_dir):
+    """Adds facts.node_info to e2e.json; a failure is recorded there, never a reason to fail the run."""
+    report = pathlib.Path(work) / "e2e.json"
+    if not report.exists():
+        return
+    try:
+        info = node_info(node_dir)
+        public = (pathlib.Path(work) / "n1" / "NodePublic.txt").read_text().strip()
+        got = {"id_is_node_public_key": info.id == public, "version": info.version,
+               "communityVersion": info.communityVersion}
+    except Exception as e:
+        got = {"error": f"{type(e).__name__}: {e}"}
+    data = json.loads(report.read_text())
+    data.setdefault("facts", {})["node_info"] = got
+    report.write_text(json.dumps(data, indent=2) + "\n")
 
 
 def main(args):
     argv, env = command(args[0], int(args[1]), os.environ)
     code = subprocess.run(argv, env=env).returncode
+    add_node_info(args[0], env.get("CREDITS_NODE"))
     out = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--json"), None)
     report = pathlib.Path(args[0]) / "e2e.json"
     if out and report.exists():

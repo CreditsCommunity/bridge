@@ -15,9 +15,12 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/e2e/scenarios"
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 )
 
 func main() {
+	// the network suite replays contract histories: this binary is then the stage of the executor, as the relayer is
+	archive.Stage()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := command(ctx, os.Args[1:], os.Stdout); err != nil {

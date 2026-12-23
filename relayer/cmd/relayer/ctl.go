@@ -500,6 +500,9 @@ func (r *ctlRun) status() (int, error) {
 		p.line("relayer: no record of this node wallet in Registry")
 	}
 	p.line("watchdog %s, last cycle %s", s.Watchdog, at(s.LastCycleMs))
+	for _, w := range s.Waits {
+		p.line("  %s waits since %s: %s", w.Check, at(w.SinceMs), w.Why)
+	}
 	if len(s.Alarms) > 0 {
 		p.line("alarms: %s", strings.Join(s.Alarms, ", "))
 	}

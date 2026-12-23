@@ -1002,15 +1002,17 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
 - A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
   pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
-- Critical pauses go in turn (spec 8.9, D16; `pauseorder.go`), so that relayers that see a failure in the same cycle do
-  not all spend their one pause in seven days. Per chain, the members that can still pause (not banned, no pause of
-  their own in the last seven days or in this episode) are sorted by keccak256(node wallet, UTC day). As many as bring
-  the chain to the full level pause at once; each later rank waits 30 s more from its own first sight of the need, 2
-  minutes at most, returning from the step meanwhile. A wait is kept in the store: neither a restart nor a further
-  failure starts it again. What cannot be read makes a relayer first. Token's turn goes by the state `Refresh` read, the
-  vault's by the finalized block; after waiting, a pause seen only in the latest block is waited for until the next
-  finalized one. A pause that is not critical, and `ctl pause`, have no order. No vault pause is signed while the vault
-  is paused in full.
+- The watchdog's pauses go in turn (spec 8.9, D16; `pauseorder.go`), so that relayers that see a failure in the same
+  cycle do not all spend their one pause in seven days. Per chain, the members that can still pause (not banned, no
+  pause of their own in the last seven days or in this episode) are sorted by keccak256(node wallet, UTC day). As many
+  as bring the chain to the level the failure wants pause at once: full for a critical one, paused for any other. Each
+  later rank waits 30 s more from its own first sight of the need, 2 minutes at most, returning from the step meanwhile,
+  then reads again. A wait is kept in the store: neither a restart nor a further failure starts it again. Token's
+  pausers are kept in the store too, and only the history since the last look is read; a history longer than is read
+  keeps the order with the pausers known. A relayer is first only when the members (on the vault: what says who can
+  pause) cannot be read. Token's turn goes by the state `Refresh` read, the vault's by the finalized block; after
+  waiting, a pause seen only in the latest block is waited for until the next finalized one. `ctl pause` has no order.
+  No vault pause is signed while the vault is paused in full.
 - A source record not relayed only alarms (`relay-lag` with channel, key and age): plain after 1 h, critical after
   24 h. It never pauses and never stops signing: lateness loses no money (I1, `i23` and the mint, order, claim and
   slash checks see money), a pause does not cure it, and outsiders can cause it.
@@ -1201,7 +1203,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
 | `bond-withdrawable` | Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once. If you were expelled (you did not leave yourself), run `relayer ctl leave` then `relayer ctl withdraw-bond`, one right after the other; Registry refuses its half of the leave, Bonds takes its own, so go on. A leaver needs only `withdraw-bond`. An expelled member can run `leave` at once, before the BondClear. |
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
-| `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
+| `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent (`getPause`'s have a count of their own and are never refused). Check the node's history, the executor and `replay.classes`. |
 | `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 ## Several transactions at once, turns and the wallet hold
 

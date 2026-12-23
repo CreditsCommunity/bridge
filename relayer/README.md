@@ -1146,7 +1146,7 @@ Four steps of `internal/loops`, none yet run by a cycle:
 
 | Step | Suggested interval | What it does |
 | --- | --- | --- |
-| `ProverStep` | 1 min | proves in Custody each key of the signer history that signed a false claim; reads the peers' claim files once an hour, 64 a step |
+| `ProverStep` | 1 min | proves in Custody each key of the signer history that signed a false claim, one paid call a key a step: the signatures the vault took first, then those only found in an input, then the peers' claim files, read once an hour, 64 a step. A refused proof waits (10 minutes, 1 hour, then daily) by claim, and the key's next claim is tried. Of the peers' claims of one key, 4 judged false and 4 not judged yet are kept; none replaces one not tried |
 | `FalseClaimStep` | every cycle | signs `FalseClaim` for Custody's records Bonds has not taken (relaying a missing `Bind` first), calls `returnSlash` 60 days after an unanswered appeal |
 | `BondClearStep` | 1 min (each wallet once an hour) | signs `BondClear` at the canonical time of Decision 28 |
 | `SlashUnboundStep` | 10 min | relays a missing `Bind`; 7 days after Bonds applied the set, calls `slashUnbound` for a key that cannot be bound |

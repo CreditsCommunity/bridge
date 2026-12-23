@@ -385,7 +385,7 @@ func TestPeerFileNeverReplacesAPendingClaim(t *testing.T) {
 	}
 	e.prove(t)
 	ids := c.pendingIDs(t, e, 1)
-	if len(ids) != 8 || !slices.Contains(ids, 64) {
+	if len(ids) != 4 || !slices.Contains(ids, 64) {
 		t.Fatalf("kept %v", ids)
 	}
 	// one that was refused gives way to one not tried yet: the ids held are read again and find a place
@@ -393,7 +393,7 @@ func TestPeerFileNeverReplacesAPendingClaim(t *testing.T) {
 		c.jump(t, time.Minute)
 		e.prove(t)
 	}
-	if ids := c.pendingIDs(t, e, 1); len(ids) != 8 || !slices.ContainsFunc(ids, func(id uint64) bool { return id >= 72 }) {
+	if ids := c.pendingIDs(t, e, 1); len(ids) != 4 || !slices.ContainsFunc(ids, func(id uint64) bool { return id >= 68 }) {
 		t.Fatalf("kept %v", ids)
 	}
 }

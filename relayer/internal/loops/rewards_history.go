@@ -120,7 +120,10 @@ type rwState struct {
 	Offset    int64
 	Low, High int64
 	Searching bool
-	Missed    int // reads in a row that did not show Last where the history should
+	Missed    int // times Last's block was read from one side to the other without showing Last
+	// Newer: the rows from a newer block, or the top, down to Offset were read and did not show Last. Up: the newer
+	// side of Last's block is being looked for.
+	Newer, Up bool
 	// Head and Tail number the calls read and not applied yet; open holds them while a step runs.
 	Head, Tail uint64
 	open       []*rwOpen
@@ -333,31 +336,21 @@ func (r *rwReader) run(s *rwState) (lost bool, err error) {
 			}
 			i := slices.IndexFunc(rows, func(x credits.ContractTx) bool { return anchorOf(x) == s.Last })
 			if i >= 0 {
+				s.Missed, s.Newer, s.Up = 0, false, false
 				r.found()
 			}
 			switch {
 			case i == 0 && from == 0:
-				s.Offset, s.Missed = 0, 0
+				s.Offset = 0
 				return false, r.finish(s)
 			case i == 0:
-				s.Offset, s.Missed = from, 0
+				s.Offset = from
 				continue
 			case i > 0:
-				s.Missed = 0
 				fresh, top = rows[:i], from
-			case len(rows) > 0 && oldestSeq(rows) > s.Last.ID.Seq:
-				s.Offset += r.rows - 1 // further down, page by page
-				continue
-			case s.Offset == 0:
-				return true, nil // the history ends below the place reached
 			default:
-				if s.Missed++; s.Missed > 3 {
+				if r.seek(s, rows, from) {
 					return true, nil
-				}
-				if len(rows) == 0 || newestSeq(rows) < s.Last.ID.Seq {
-					s.Offset = max(from-1, 0)
-				} else {
-					s.Offset += r.rows / 2 // rows of the same blocks across two pages
 				}
 				continue
 			}
@@ -377,6 +370,40 @@ func (r *rwReader) run(s *rwState) (lost bool, err error) {
 		}
 	}
 	return false, nil
+}
+
+// seek moves Offset towards Last, which the page of rows at from did not show; lost reports that the history no
+// longer holds it. That is so only when Last's block was read from one side to the other: rows are added at the newer
+// end only, so they move Last down, past any number of rows of its own block.
+func (r *rwReader) seek(s *rwState, rows []credits.ContractTx, from int64) (lost bool) {
+	// the pages overlap, and Offset is the last row of the next one
+	overlap := max(r.rows/10, 1)
+	down := func() { s.Offset = from + int64(len(rows)) - overlap + r.rows - 1 }
+	up := func() { s.Offset = max(from-(r.rows-overlap), 0) + r.rows - 1 }
+	newer := from == 0 || len(rows) > 0 && newestSeq(rows) > s.Last.ID.Seq
+	older := int64(len(rows)) < r.rows || oldestSeq(rows) < s.Last.ID.Seq
+	switch {
+	case from == 0 && (len(rows) == 0 || newestSeq(rows) < s.Last.ID.Seq):
+		return true // the history ends below the place reached
+	case len(rows) > 0 && oldestSeq(rows) > s.Last.ID.Seq:
+		s.Newer, s.Up = true, false
+		down()
+	case s.Up && !newer:
+		up()
+	case newer && older, older && s.Newer: // read from one side to the other
+		if s.Missed++; s.Missed > 3 {
+			return true
+		}
+		s.Newer, s.Up = false, true
+		up()
+	case older:
+		s.Up = true
+		up()
+	default:
+		s.Newer, s.Up = s.Newer || newer, false
+		down()
+	}
+	return false
 }
 
 func oldestSeq(rows []credits.ContractTx) int64 {
@@ -442,23 +469,41 @@ func (r *rwReader) oldest(s *rwState) (rows []credits.ContractTx, from int64, er
 	return rows, from, nil
 }
 
-// finish notes the successful calls that are not applied yet: the open ones and those above the deep rows.
+// finish notes the successful calls that are not applied yet: the open ones and those above the deep rows. It reads
+// from the newest row down to a row at or below the deep block, within the step's reads: not reached, the step is not
+// Complete, and nothing is counted. Rows added while it reads move the others down, so the pages overlap and a call is
+// taken once.
 func (r *rwReader) finish(s *rwState) error {
-	rows, err := r.page(0, r.rows)
-	if err != nil {
-		return err
-	}
 	calls := make([]rwCall, 0, len(s.open))
 	for _, o := range s.open {
 		calls = append(calls, o.rwCall)
 	}
-	for _, x := range rows {
-		if x.ID.Seq > r.deep && x.Succeeded() {
-			if c, ok := parseCall(x, r.target); ok {
-				c.State = credits.StateSuccess
-				calls = append(calls, c)
+	seen := map[credits.TxID]bool{}
+	overlap := max(r.rows/10, 1)
+	for offset := int64(0); ; {
+		rows, err := r.page(offset, r.rows)
+		if err != nil {
+			return err
+		}
+		deep := false
+		for _, x := range rows {
+			if x.ID.Seq <= r.deep {
+				deep = true
+			} else if x.Succeeded() && !seen[x.ID] {
+				seen[x.ID] = true
+				if c, ok := parseCall(x, r.target); ok {
+					c.State = credits.StateSuccess
+					calls = append(calls, c)
+				}
 			}
 		}
+		if deep || int64(len(rows)) < r.rows {
+			break
+		}
+		if r.reads <= 0 {
+			return nil
+		}
+		offset += r.rows - overlap
 	}
 	for _, c := range calls {
 		if c.State != credits.StateSuccess {

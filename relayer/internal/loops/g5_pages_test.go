@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -89,16 +90,24 @@ func TestJunkAboveTheDeepBlockHidesNoMint(t *testing.T) {
 	e := c.Envs[0]
 	h := &mixedHistory{Chain: e.L.Chain, at: c.W.Address(cert.TargetMint)}
 	e.L.Chain = h
-	e.run(t, loops.MintHistoryStep)
+	// the record is seen once before: a participation is signed when it has stood at depth
+	e.run(t, loops.ParticipationStep, loops.MintHistoryStep)
+	// deposits made before, so that a mint takes no time of its own
+	var ids []uint64
+	for range 10 {
+		ids = append(ids, c.W.Deposit([32]byte{31: 1}, 100_000_000, 0))
+	}
+	c.W.Advance(10 * time.Second)
+	// a cycle every block, 2 s: 20 calls in each
 	for i := range 30 {
 		c.W.AdvanceCreditsBlocks(1)
 		h.add(20, c.head(t))
 		if i%3 == 0 {
-			c.mint(t, 100_000_000)
+			signed := c.W.Sign(c.W.MintFact(ids[i/3]), 0, 1, 2)
+			must(t, c.W.Mint(0).Mint(ctx, signed.Fact, signed.Sigs))
 		}
-		e.refresh(t)
+		e.run(t, loops.MintHistoryStep)
 	}
-	e.L.ResetMintPace()
 	e.run(t, participate)
 	if _, ok := c.signed(t, e.I, cert.Participation, "0:9"); !ok {
 		t.Fatalf("not signed at the first tick, alarms %v", e.L.Alarms)
@@ -111,6 +120,7 @@ func TestABlockOfManyPagesIsReadThrough(t *testing.T) {
 	c, _ := mintedEpoch(t)
 	e := c.Envs[0]
 	h := &mixedHistory{Chain: e.L.Chain, at: c.W.Address(cert.TargetMint)}
+	e.run(t, loops.ParticipationStep)
 	h.add(1500, c.head(t))
 	c.W.AdvanceCreditsBlocks(20)
 	e.L.Chain = h
@@ -174,6 +184,39 @@ func TestARowGoneFromABlockOfManyPagesIsLost(t *testing.T) {
 	}
 	for i := 0; !e.mintRead(t).Now.Complete; i++ {
 		if step(); i > 200 {
+			t.Fatal("not read again")
+		}
+	}
+}
+
+// More rows above the deep block than a step reads: the history is not read through, nothing is counted as if it were.
+func TestRowsAboveTheDeepBlockBeyondAStepAreNotComplete(t *testing.T) {
+	t.Parallel()
+	c, _ := mintedEpoch(t)
+	e := c.Envs[0]
+	h := &mixedHistory{Chain: e.L.Chain, at: c.W.Address(cert.TargetMint)}
+	e.L.Chain = h
+	e.L.HistoryRows, e.L.HistoryPages = 10, 20
+	step := func() bool {
+		e.L.ResetMintPace()
+		e.run(t, loops.MintHistoryStep)
+		return e.mintRead(t).Now.Complete
+	}
+	for i := 0; !step(); i++ {
+		if i > 100 {
+			t.Fatal("not read")
+		}
+	}
+	h.add(150, c.head(t))
+	for range 5 {
+		if step() {
+			t.Fatal("complete with 300 rows above the deep block and 20 pages of 10")
+		}
+	}
+	// deep now: read through
+	c.W.AdvanceCreditsBlocks(20)
+	for i := 0; !step(); i++ {
+		if i > 100 {
 			t.Fatal("not read again")
 		}
 	}

@@ -29,6 +29,8 @@ var (
 	ErrGap = errors.New("evm: gap in deposit ids")
 	// ErrNotFinal: the time asked for is past the finalized block given.
 	ErrNotFinal = errors.New("evm: not finalized yet")
+	// ErrNoState: the source no longer serves the state of an old block.
+	ErrNoState = errors.New("evm: the source no longer has that state")
 )
 
 // DepositTopic is topic 0 of

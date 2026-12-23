@@ -45,6 +45,7 @@ type candidate struct {
 	ID         uint64
 	NodeWallet [32]byte
 	EvmSigner  common.Address
+	EvmWallet  common.Address // Registry's
 	NodeAPI    string
 	Status     uint8
 }
@@ -126,8 +127,10 @@ func (e *Env) warnExpiring(ctx context.Context) {
 }
 
 // BondElement is the B condition of the relayer of nodeWallet whose key Registry records as signer (spec 5.9.1):
-// Unknown when Bonds cannot be read. In Bootstrap, before any bond can be locked, "bound" counts (spec 5.14 step 3).
-func (e *Env) BondElement(ctx context.Context, nodeWallet [32]byte, signer common.Address, bootstrap bool) cert.Tri {
+// Unknown when Bonds cannot be read. evmWallet is the one an applicant names in Registry, zero for a member: a bond
+// of another wallet fails B, for no key could be rotated into it. In Bootstrap, before any bond can be locked, "bound" counts (spec 5.14 step 3).
+func (e *Env) BondElement(ctx context.Context, nodeWallet [32]byte, signer, evmWallet common.Address,
+	bootstrap bool) cert.Tri {
 	if e.Ten.Bonds == nil {
 		return cert.Unknown
 	}
@@ -153,6 +156,9 @@ func (e *Env) BondElement(ctx context.Context, nodeWallet [32]byte, signer commo
 	}
 	if !ok {
 		return cert.False // no bond, or the key is bound to none
+	}
+	if evmWallet != (common.Address{}) && bond.EvmWallet != evmWallet {
+		return cert.False
 	}
 	if bootstrap {
 		bond.Locked = true
@@ -285,7 +291,7 @@ func (e *Env) startConditions(ctx context.Context, day uint64) (conditionsState,
 	for _, r := range relayers {
 		if attested(r.Status) {
 			st.Candidates = append(st.Candidates, candidate{ID: r.ID, NodeWallet: r.NodeWallet, EvmSigner: r.EvmSigner,
-				NodeAPI: r.NodeAPI, Status: r.Status})
+				EvmWallet: r.EvmWallet, NodeAPI: r.NodeAPI, Status: r.Status})
 		}
 	}
 	slices.SortFunc(st.Candidates, func(a, b candidate) int {
@@ -340,7 +346,11 @@ func (e *Env) readPart(ctx context.Context, st *conditionsState) error {
 		case trust.Trusted >= 0:
 			out.T = triOf(trust.Trusted == 1)
 		}
-		out.B = e.BondElement(ctx, c.NodeWallet, c.EvmSigner, false)
+		var wallet common.Address
+		if !c.member() {
+			wallet = c.EvmWallet
+		}
+		out.B = e.BondElement(ctx, c.NodeWallet, c.EvmSigner, wallet, false)
 		seqs := attest.ChallengeSeqs(uint32(st.Day), c.ID, first.Hash, st.Head, e.Cfg.Relayer.FullNodeMinAge)
 		if len(seqs) == 0 || c.NodeAPI == "" {
 			continue

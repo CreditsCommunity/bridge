@@ -50,6 +50,11 @@ func (s *Service) acceptIncident(_ context.Context, e *loops.Env, p *prepared) e
 	}
 	p.plan.Summary = fmt.Sprintf("accept incident %s %d: this relayer signs again if nothing else fails", op.Check,
 		op.ID)
+	if op.Check == "fabricated-slash" {
+		p.plan.Summary = fmt.Sprintf("accept incident %s %d", op.Check, op.ID)
+		p.warn("signing does not restart: the slashed member stays in Bonds' copy without a bond, so `unbonded` keeps " +
+			"failing and cannot be accepted; the way out is the member's own leave")
+	}
 	keys := make([]string, 0, len(found.Values))
 	for k := range found.Values {
 		keys = append(keys, k)

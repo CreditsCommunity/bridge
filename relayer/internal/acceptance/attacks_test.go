@@ -436,7 +436,31 @@ func TestTCoalitionCannotBindKeyToHonestNodeWallet(t *testing.T) {
 	}
 	_, err = c.W.Bonds(3).SlashUnbound(ctx, victim.NodeWallet)
 	c.refused(err, "time")
-	c.W.Advance(7*24*time.Hour + time.Hour)
+	// past the 7 days the honest step does not slash: R1 signed no Bind of that key
+	tried := func() (n int) {
+		rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetBonds), 0, 100)
+		must(t, err)
+		for _, r := range rows {
+			if r.Method == "slashUnbound" {
+				n++
+			}
+		}
+		return n
+	}
+	calls := tried()
+	c.jump(7*24*time.Hour + time.Hour)
+	c.run(3)
+	// (R1 itself is no member of that set, so its own step has nothing to judge)
+	for _, i := range []int{1, 2} {
+		if !c.N[i].alarm(loops.AlarmFramedMember) {
+			c.dump()
+			t.Fatal("no framed-member alarm on relayer", i, c.N[i].r.Alarms())
+		}
+	}
+	if tried() != calls {
+		t.Fatal("a relayer called slashUnbound")
+	}
+	unchanged("honest steps")
 	slash, err := c.W.Bonds(3).SlashUnbound(ctx, victim.NodeWallet)
 	must(t, err)
 	unchanged("slashUnbound")

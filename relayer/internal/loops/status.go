@@ -471,11 +471,34 @@ func FlagStep(ctx context.Context, e *Env) error {
 	return errors.Join(err, e.updateStatuses(ctx, w))
 }
 
-// watchPause remembers Token's pause episodes: getPause shows nothing of an ended one.
-func (e *Env) watchPause(b *factBook) {
-	if p := e.View.TokenPause; p.Kind != 0 {
-		b.Episodes[p.Nonce] = &episode{State: p, LastSeenMs: e.View.NowMs}
+const episodesReport = "pause/episodes"
+
+// noteEpisode keeps a pause of Token seen open, in every cycle: getPause shows nothing of an ended one, and the flag
+// step runs only every few minutes.
+func (e *Env) noteEpisode(p contracts.PauseState, now int64) {
+	if p.Kind == 0 || e.Store == nil {
+		return
 	}
+	seen := map[uint64]*episode{}
+	err := e.load(episodesReport, &seen)
+	if err == nil {
+		seen[p.Nonce] = &episode{State: p, LastSeenMs: now}
+		maps.DeleteFunc(seen, func(_ uint64, x *episode) bool { return x.LastSeenMs < now-episodeKeptMs })
+		err = e.save(episodesReport, seen)
+	}
+	if err != nil {
+		e.log().Warn("pause episode not noted", "error", err)
+	}
+}
+
+// watchPause takes the noted episodes into the flag step's book.
+func (e *Env) watchPause(b *factBook) {
+	e.noteEpisode(e.View.TokenPause, e.View.NowMs)
+	seen := map[uint64]*episode{}
+	if err := e.load(episodesReport, &seen); err != nil {
+		e.log().Warn("pause episodes not read", "error", err)
+	}
+	maps.Copy(b.Episodes, seen)
 	old := e.View.NowMs - episodeKeptMs
 	maps.DeleteFunc(b.Episodes, func(_ uint64, x *episode) bool { return x.LastSeenMs < old })
 	maps.DeleteFunc(b.Ons, func(_ string, x seenOn) bool { return x.AtMs < old })

@@ -83,7 +83,7 @@ func TestTwoRotationsNeitherBound(t *testing.T) {
 }
 
 // Spec §12.4 "Unbonded member in Bonds' copy": four colluders certify a set that adds a wallet with no bond. The honest
-// three find it and pause the vault and Token.
+// three find it and pause the vault and Token: not being critical, one pause a chain, not full, the others kept.
 func TestUnbondedMember(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, options{})
@@ -106,9 +106,18 @@ func TestUnbondedMember(t *testing.T) {
 				return false
 			}
 		}
-		paused, full := c.vaultPaused()
-		return paused && full && c.paused()
+		paused, _ := c.vaultPaused()
+		return paused && c.paused()
 	})
+	c.run(20) // past every turn
+	paused, full := c.vaultPaused()
+	n, _ := c.finalBlock()
+	pausers, err := c.W.VaultReader().EpisodePausers(ctx, n)
+	must(t, err)
+	p := c.W.PauseState()
+	if !paused || full || len(pausers) != 1 || p.Kind != 1 || p.HasSecond {
+		t.Fatal("vault", paused, full, len(pausers), "Token", p.Kind, p.HasSecond)
+	}
 }
 
 // ---- a stranger's genesis (spec 9.7 C-1, 9.8 N-1) -----------------------------------------------

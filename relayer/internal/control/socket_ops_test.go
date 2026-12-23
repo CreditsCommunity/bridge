@@ -63,6 +63,7 @@ func socketOps(t *testing.T, newKey string) map[string]func(g *rig) control.Op {
 		"cancel-application":          plain(control.Op{}),
 		"appeal":                      plain(control.Op{ID: 5, Value: "0x" + strings.Repeat("22", 32)}),
 		"return-slash":                plain(control.Op{ID: 5}),
+		"pay-reserve":                 plain(control.Op{ID: 99}),
 		"sign-whitelist":              signers("sign-whitelist", 2),
 		"sign-founder-removal":        signers("sign-founder-removal", 1),
 		"sign-founder-removal-cancel": signers("sign-founder-removal-cancel", 1),

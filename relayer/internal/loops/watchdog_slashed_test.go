@@ -85,6 +85,9 @@ func TestSlashedMemberStillInSetAfterADayPauses(t *testing.T) {
 	c.jump(t, 24*time.Hour+time.Minute)
 	c.finalize()
 	c.judged(t, e)
+	c.jump(t, 2*time.Minute) // not critical: in its turn, at most 2 minutes on
+	c.finalize()
+	c.judged(t, e)
 	if e.L.WatchdogOK || !slices.Contains(checksOf(t, e), "unbonded") || c.pauseKind() == 0 {
 		t.Fatalf("%v %v", checksOf(t, e), e.L.Alarms)
 	}

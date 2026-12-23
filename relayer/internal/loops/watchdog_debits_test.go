@@ -1,10 +1,15 @@
 package loops_test
 
 import (
+	"context"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
@@ -98,5 +103,180 @@ func TestHonestDebitsAreAsRecorded(t *testing.T) {
 	}
 	if x.tokenDebits(t).Next != 70 {
 		t.Fatal(x.tokenDebits(t))
+	}
+}
+
+// servedBelow is an archive that has the debits below *n as final, and no later one yet.
+type servedBelow struct {
+	loops.Records
+	n *uint64
+}
+
+func (s servedBelow) Get(ctx context.Context, src archive.Source, id uint64) (archive.Record, error) {
+	if src == archive.Debits && id >= *s.n {
+		return archive.Record{}, archive.ErrNotFinal
+	}
+	return s.Records.Get(ctx, src, id)
+}
+
+// debitsEnd is a Token whose `debits` end is what end makes of the true one; nil: it names none.
+type debitsEnd struct {
+	contracts.Token
+	end func(contracts.ChannelEnd) *contracts.ChannelEnd
+}
+
+func (d debitsEnd) Channels(ctx context.Context) (out []contracts.ChannelEnd, err error) {
+	ends, err := d.Token.Channels(ctx)
+	for _, x := range ends {
+		if x.Channel != "debits" {
+			out = append(out, x)
+		} else if y := d.end(x); y != nil {
+			out = append(out, *y)
+		}
+	}
+	return out, err
+}
+
+// badDebits are the first ids of the ranges the watchdog of relayer 0 lists as differing.
+func (x *xcluster) badDebits(t *testing.T) string {
+	t.Helper()
+	x.settle(t)
+	e := x.Envs[0]
+	for range 2 {
+		found, _ := loops.RunWatchdog(ctx, e.L) // a run waiting for depth is not complete
+		for _, f := range found {
+			if f.Check == "debit-record-differs" {
+				return f.Details["ids"]
+			}
+		}
+		x.W.AdvanceCreditsBlocks(deepBlocks)
+		x.settle(t)
+	}
+	return ""
+}
+
+// applied is a cluster whose Token has applied three debits.
+func applied(t *testing.T) *xcluster {
+	t.Helper()
+	x := newExchange(t, 3)
+	x.debits(t, 3)
+	x.settle(t)
+	x.rounds(t, 2)
+	x.settle(t)
+	if x.tokenDebits(t).Next != 3 {
+		t.Fatal(x.tokenDebits(t))
+	}
+	return x
+}
+
+// An archive that stays behind does not switch the check off unseen: within ten minutes it is lag, after that the run
+// is not complete and says where it stands.
+func TestDebitsThatCannotBeComparedAreSaid(t *testing.T) {
+	t.Parallel()
+	x := applied(t)
+	e := x.Envs[0]
+	served := uint64(0)
+	e.L.Records = servedBelow{e.L.Records, &served}
+	stuck := func() string {
+		e.refresh(t)
+		if _, err := loops.RunWatchdog(ctx, e.L); err != nil && strings.Contains(err.Error(), "debits at") {
+			return err.Error()
+		}
+		return ""
+	}
+	if said := stuck(); said != "" {
+		t.Fatal("said at once", said)
+	}
+	x.jump(t, 11*time.Minute)
+	if said := stuck(); !strings.Contains(said, "debits at 0 of 3") {
+		t.Fatal("not said", said)
+	}
+	served = 3
+	if said := stuck(); said != "" {
+		t.Fatal("still said", said)
+	}
+}
+
+// Under steady traffic an archive some records behind still compares: at Token's counter of an earlier run.
+func TestDebitsComparedBehindSteadyTraffic(t *testing.T) {
+	t.Parallel()
+	x := newExchange(t, 3)
+	x.debits(t, 1)
+	x.settle(t)
+	x.falseDebit(t, 0, 0)
+	e := x.Envs[0]
+	served := uint64(0)
+	records := e.L.Records
+	e.L.Records = servedBelow{records, &served}
+	checksOf(t, e) // Token is at 1: nothing to compare yet
+
+	e.L.Records = records
+	x.debits(t, 2)
+	x.settle(t)
+	x.rounds(t, 2)
+	if x.tokenDebits(t).Next != 3 {
+		t.Fatal(x.tokenDebits(t))
+	}
+	e.L.Records = servedBelow{records, &served}
+	served = 1
+	if got := x.badDebits(t); got != "0" {
+		t.Fatal("never compared", got)
+	}
+}
+
+// An id beyond Exchange's next is found at once, however far behind the fold is.
+func TestDebitBeyondExchangeNeedsNoArchive(t *testing.T) {
+	t.Parallel()
+	x := newExchange(t, 3)
+	id := x.toExchange(t, wallet(1), 5*usd)
+	x.settle(t)
+	x.falseDebit(t, 0, id)
+	e := x.Envs[0]
+	served := uint64(0)
+	e.L.Records = servedBelow{e.L.Records, &served}
+	if got := x.badDebits(t); got != "0" {
+		t.Fatal("not found", got)
+	}
+}
+
+// The fold goes on from Token's end of a difference, so that a second false debit is a range of its own; a Token that
+// stands below what was compared (a replaced block) makes it all be compared again.
+func TestSecondFalseDebitIsARangeOfItsOwn(t *testing.T) {
+	t.Parallel()
+	x := newExchange(t, 3)
+	x.debits(t, 3)
+	x.settle(t)
+	x.falseDebit(t, 0, 0)
+	if got := x.badDebits(t); got != "0" {
+		t.Fatal(got)
+	}
+	x.rounds(t, 2)
+	if got := x.badDebits(t); got != "0" || x.tokenDebits(t).Next != 3 {
+		t.Fatal("after the honest ones", got, x.tokenDebits(t))
+	}
+	x.debits(t, 2)
+	x.settle(t)
+	x.falseDebit(t, 3, 0)
+	if got := x.badDebits(t); got != "0,3" {
+		t.Fatal(got)
+	}
+	e := x.Envs[0]
+	token := e.L.Ten.Token
+	e.L.Ten.Token = debitsEnd{token, func(end contracts.ChannelEnd) *contracts.ChannelEnd {
+		return &contracts.ChannelEnd{Channel: end.Channel, Role: end.Role}
+	}}
+	if got := x.badDebits(t); got != "" {
+		t.Fatal("kept over a replaced block", got)
+	}
+}
+
+func TestDebitsEndMissingIsAnError(t *testing.T) {
+	t.Parallel()
+	x := applied(t)
+	e := x.Envs[0]
+	e.L.Ten.Token = debitsEnd{e.L.Ten.Token, func(contracts.ChannelEnd) *contracts.ChannelEnd { return nil }}
+	e.refresh(t)
+	if _, err := loops.RunWatchdog(ctx, e.L); err == nil || !strings.Contains(err.Error(), "no channel debits") {
+		t.Fatal(err)
 	}
 }

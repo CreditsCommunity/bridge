@@ -91,6 +91,8 @@ func TestHeldViewThatDiffersFromTheVaultIsSaid(t *testing.T) {
 		if !e.alarm(loops.AlarmHeldViewDiffers) || !l.WatchdogOK || c.pauseKind() != 0 {
 			t.Fatal(of, l.Alarms, checksOf(t, e))
 		}
+		wrap("", false, nil) // the honest view clears it
+		c.judged(t, e)
 		for _, err := range []error{contracts.ErrNoRecord, errors.New("unreachable")} {
 			wrap(of, false, err)
 			c.judged(t, e)

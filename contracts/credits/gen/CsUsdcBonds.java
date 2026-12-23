@@ -2948,7 +2948,8 @@ public class CsUsdcBonds extends SmartContract {
      * - wallets: node32 ‖ statusSeq(8) ‖ nextNonce(8) ‖ lives(4) ‖ slashed(1), at most 2,048, kept after the bond
      *   record is compacted (N7): the last applied RelayerStatus seq, the lowest Bind or Leave nonce not yet
      *   seen (M5), the number of bond lives and whether Bonds ever slashed the wallet (M7). A record is freed with
-     *   the last key of its wallet when every life was inert and never listed and no status arrived (free). On a full
+     *   the last key of its wallet when the life removed was never locked nor listed, the wallet was never slashed and
+     *   its statusSeq is not above statusFloor; with a higher one the record keeps the seq alone (drop, free). On a full
      *   table a row with a statusSeq alone is evicted, its seq kept in statusFloor (evictable, I-1 of the I-4 review).
      */
     static final class Bonds implements java.io.Serializable {
@@ -2973,8 +2974,9 @@ public class CsUsdcBonds extends SmartContract {
          * the newest one as there are status-only rows (nearly the whole table, unless locked rows fill it: the distance
          * shrinks as they do). A status at or below the floor of a wallet with no row is counted and not applied, also
          * once that wallet has bound (its row starts at the floor). So a bonded wallet misses a status only if it is that
-         * late. The bond is not lost then: leaveBond (the Polygon wallet's Leave signature) starts the exit, a newer
-         * status from Registry (a new application, a csReturn change) applies, or the 180-day valve releases it.
+         * late. The bond is not lost then: leaveBond (the Polygon wallet's Leave signature) starts the exit, as does a
+         * newer status from Registry only if it is itself a leaving one, and the 180-day valve releases only a bond that
+         * was never a member's.
          */
         long statusFloor;
         /** Node wallet (0x + 64 hex) -> its bond. */
@@ -3285,12 +3287,12 @@ public class CsUsdcBonds extends SmartContract {
         }
 
         /**
-         * Frees the keys of a bond withdrawn while inert and never listed (security review of Task 12; the caller
-         * checks !listed && slashId < 0). Safe: neither its node wallet nor any of its keys was ever in an applied
-         * copy (locked or not), so no certificate ever counted or reached its keys (FalseClaim and slashUnbound refuse an inert bond
-         * without recording anything, and no done-set holds them); a freed key can be bound again only with its own
+         * Frees the keys of a removed bond that was never listed nor slashed, locked or not (security review of Task 12,
+         * final review I-1; drop checks !listed && slashId < 0). Safe: neither its node wallet nor any of its keys was
+         * ever in an applied copy, so no certificate ever counted its keys (and FalseClaim and slashUnbound refuse an
+         * inert bond without recording anything); a freed key can be bound again only with its own
          * signature and by the node wallet's own call. Without this a depositor could fill the 2,048 keys for good by
-         * binding and withdrawing inert bonds. Keys of a bond that was ever locked stay forever (M1).
+         * binding and withdrawing inert bonds. Keys of a listed or slashed bond stay forever (M1).
          *
          * When no key of that wallet is left, the life was never locked (a locked life keeps its record: its nonce floor,
          * M5, guards the wallet against a replayed Leave; its keys are freed since the final review, I-1) and the wallet

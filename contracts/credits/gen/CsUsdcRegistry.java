@@ -697,15 +697,17 @@ public class CsUsdcRegistry extends SmartContract {
 
     /**
      * post(type, key, sigHex) (§5.8, §7.10): records nothing; the call, read from the chain's transaction history,
-     * carries one certificate signature. The type is one this contract carries (`state`), the key 1-128 printable
-     * characters and the signature 0x + 130 hex (`signature`).
+     * carries one certificate signature. It serves every certificate, also those this contract does not carry, so the
+     * type is any name of 1-32 ASCII letters (`state`): readers skip one that names no certificate. The key is 1-128
+     * printable characters and the signature 0x + 130 hex (`signature`).
      */
     public void post(String type, String key, String sigHex) {
-        boolean known = false;
-        for (String t : Cert.TYPES) {
-            known |= t != null && type != null && t.startsWith(type.concat("("));
+        boolean name = type != null && !type.isEmpty() && type.length() <= 32;
+        for (int i = 0; name && i < type.length(); i++) {
+            char c = type.charAt(i);
+            name = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z';
         }
-        if (!known) {
+        if (!name) {
             throw Err.err("state", "type");
         }
         text(key, 128, "key");

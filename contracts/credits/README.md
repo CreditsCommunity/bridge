@@ -876,7 +876,7 @@ the `creditsContract` of every `Bind` it checks, N3), types `RelayerStatus` emit
     A lapse is a rejection (ruling of Task 25, spec wording): `passedAt` + 90 days, `voteEnd` + 90 days with no outcome, 30 days in
     Bootstrap (SPEC-AMEND T38). A Rejected applicant applies again 7 days later (its record is compacted, the nonce floor kept).
   - `updateStatus(relayerId)` (Active or Inactive: Inactive while a reason is set, Active again once none is; refreshes the record and at most
-    15 others per call, see Flags), `post(type, key, sigHex)` (a type the contract carries, a key of 1-128 printable characters, a signature of 65 bytes;
+    15 others per call, see Flags), `post(type, key, sigHex)` (a type name of 1-32 ASCII letters, a certificate Registry carries or not, a key of 1-128 printable characters, a signature of 65 bytes;
     changes nothing).
   - `setRelayerReturn` keeps the key's `Bind` with both signatures and adds the change (nonce, walletSig) as `update` in `getBind`
     (SPEC-AMEND T38: the signer never signs a csReturn change, so the walletSig alone is the update).
@@ -961,7 +961,7 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
   locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
-  good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14, revision 9.11):** when
+  good. Keys of a bond ever listed or slashed stay forever (M1). **Table stuffing 1a (Task 14, revision 9.11):** when
   no key of the wallet is left, the life was never locked and the wallet was never slashed, the wallet record goes if its
   `statusSeq` says no more than `statusFloor`, else its nonce floor and lives are cleared so a full table may evict it (a
   refundable bond recycled through fresh wallets leaves only evictable rows); the lost nonce floor is safe, since a later life
@@ -1359,7 +1359,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `activateBootstrap()` | `void` | by an applicant, in Bootstrap, with at least 3 applicants whose four conditions are accepted true on today or yesterday. |
 | `activate(long relayerId)` | `String` | , by anyone, in Normal and not blocked: a passed VoteOutcome (passedAt recorded), a ConditionsDay of today or yesterday that lists the application, and fewer than 64 members make it Active (a new. |
 | `updateStatus(long relayerId)` | `String` | an Active or Inactive relayer is Inactive while it has a reason, Active again once none is left. |
-| `post(String type, String key, String sigHex)` | `void` | records nothing; the call, read from the chain's transaction history, carries one certificate signature. |
+| `post(String type, String key, String sigHex)` | `void` | records nothing; the call, read from the chain's transaction history, carries one certificate signature. `type` is any name of 1-32 ASCII letters (`state` otherwise), also of a certificate Registry does not carry. |
 | `getState()` | `String` | {"state","blocked","statusSeq","setNonce","relayers","active","signerKeys"}: state 1 Bootstrap, 2 AwaitingVault, 3 Normal. |
 | `getRelayers()` | `String` | The relayer records by id, at most 100 (the legacy keys that remain, with inactiveSince, and listed 0/1). |
 | `getRelayer(long id)` | `String` | One relayer record, or "" (keys as in getRelayers, listed 0/1 included). |
@@ -1635,10 +1635,6 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   60-day `returnSlash` drain the count. Fail-closed on purpose: capping at N would reopen C-2. Tested in `BondsTest` and `StateBudgetTest`.
   **Gov waits longer** (spec 9.12): it counts departed members for 90 days, so after 4 of 10 leave (N = 10, 7 needed, 6 left) no `bond` or
   `reserve` proposal passes for 90 days; one already executed and refused by Bonds expires 14 days after its execution.
-- **Javadocs in `Bonds.java` that are out of date** (note N-3; comments do not change the deployed bytes). The class comment frees a wallet's
-  record only when "no status arrived": since 9.11 a status keeps it only when its `statusSeq` is above `statusFloor`, and then alone. The
-  comment on `free` keeps the keys of an ever locked bond for good: since 9.10 `drop` frees them too unless the bond was listed or slashed.
-  The comment on `statusFloor` gives too wide ways out: the right ones are above ("Full table").
 
 **Carried from the legacy bridge**
 

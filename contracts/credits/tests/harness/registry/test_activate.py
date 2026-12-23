@@ -202,16 +202,20 @@ def test_update_status_refreshes_active_and_inactive_only(deploy, clock):
 
 
 def test_post_records_nothing(deploy, clock):
-    """`post` accepts the four new type names (and the other types the contract carries), changes nothing and emits nothing;
-    an unknown type is `state`, a bad signature `signature`, a key that is not printable text `address`."""
+    """`post` is the on-chain fallback for the signatures of every certificate (spec §7.10), also of the types Registry
+    does not carry, so it takes any type name of 1-32 ASCII letters, one that names no certificate included
+    ("Nonsense": Registry has no catalogue to know it by, and readers skip it). It changes nothing and emits nothing;
+    another name is `state`, a bad signature `signature`, a key that is not printable text `address`."""
     r = Env(deploy, clock)
     sig = "0x" + "11" * 65
     before = r.c.contract.state
-    for t in ("BootstrapConditions", "Genesis", "ConditionsDay", "VoteOutcome", "RelayerStatus"):
+    assert len(certs.NAMES) == 21
+    for t in (*certs.NAMES, "Nonsense", "x", "A" * 32):
         res = r.c.call(Relayer("p").node, "post", cm.S(t), cm.S("some:key"), cm.S(sig))
-        assert res["ok"] and not res["emitted"], res
+        assert res["ok"] and not res["emitted"], (t, res)
     assert r.c.contract.state == before
-    r.c.fails(Relayer("p").node, "post", cm.S("Nonsense"), cm.S("k"), cm.S(sig), prefix="state")
+    for t in ("", "A" * 33, "Mint1", "Mint ", " Mint", "Mint(", "M\u00efnt"):
+        r.c.fails(Relayer("p").node, "post", cm.S(t), cm.S("k"), cm.S(sig), prefix="state")
     r.c.fails(Relayer("p").node, "post", cm.S("Genesis"), cm.S("k"), cm.S("0x12"), prefix="signature")
     r.c.fails(Relayer("p").node, "post", cm.S("Genesis"), cm.S("k" * 129), cm.S(sig), prefix="address")
     r.c.fails(Relayer("p").node, "post", cm.S("Genesis"), cm.S(""), cm.S(sig), prefix="address")

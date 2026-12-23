@@ -41,6 +41,8 @@ const (
 	AlarmTraceDisagree = "trace-disagree"
 	// AlarmTraceTooLarge: a trace is larger than what is read; the log names the transaction.
 	AlarmTraceTooLarge = "trace-too-large"
+	// AlarmTraceTimeout: a trace does not come in the time of a reading; the log names the transaction.
+	AlarmTraceTimeout = "trace-timeout"
 )
 
 var (
@@ -48,6 +50,8 @@ var (
 	ErrNoTrace = errors.New("evm: the source gives no trace")
 	// ErrTraceTooLarge is a trace over maxTraceBytes.
 	ErrTraceTooLarge = errors.New("evm: the trace is too large")
+	// ErrTraceTimeout is a trace that did not come in the time of a reading.
+	ErrTraceTimeout = fmt.Errorf("evm: the trace did not come in time: %w", context.DeadlineExceeded)
 )
 
 // maxTraceBytes bounds one answer to what can be read in time: a block of ordinary calls traces to a few MB.
@@ -61,9 +65,18 @@ const (
 	maxTraceDepth = 1024 // the EVM's
 	// maxVaultCalls bounds what is kept of a trace: a claim costs over 50,000 gas, so a block has fewer.
 	maxVaultCalls = 1024
-	// traceTries bounds how often the trace of one transaction is read and found too large.
+	// traceTries bounds how often the trace of one transaction is read and found too large, or not come in time,
+	// before it is read only once every traceRetry.
 	traceTries = 3
+	traceRetry = time.Hour
 )
+
+// traceFails are the readings of one transaction's trace that failed.
+type traceFails struct {
+	large, late int
+	next        time.Time // once one of them reached traceTries, the next reading
+	alarm       string    // of the last one
+}
 
 type traceable interface {
 	// TraceTransaction hands read the decoder standing at the result of debug_traceTransaction with callTracer.
@@ -99,7 +112,7 @@ func (s *rpcSource) TraceTransaction(ctx context.Context, tx common.Hash, read f
 	switch {
 	// the body did not come in time
 	case err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)):
-		return ErrTraceTooLarge
+		return ErrTraceTimeout
 	case err == nil || errors.Is(err, ErrNoTrace) || errors.Is(err, ErrBadData) || errors.Is(err, errPassingRPC):
 		return err
 	case errors.Is(err, errTooLarge) || errors.Is(err, ErrTraceTooLarge):
@@ -237,9 +250,11 @@ type Tracer struct {
 	log      *slog.Logger
 	// timeout bounds one reading of a trace.
 	timeout time.Duration
+	// now paces the readings of a trace that failed 3 times.
+	now func() time.Time
 
 	mu     sync.Mutex
-	large  map[common.Hash]int // readings that were too large
+	fails  map[common.Hash]traceFails
 	alarms map[string]bool
 }
 
@@ -249,7 +264,7 @@ func NewTracer(sources []Source, vault common.Address, trustOne bool, log *slog.
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Tracer{sources: slices.Clone(sources), vault: vault, trustOne: trustOne, log: log, timeout: callTimeout,
-		large: map[common.Hash]int{}, alarms: map[string]bool{}}
+		now: time.Now, fails: map[common.Hash]traceFails{}, alarms: map[string]bool{}}
 }
 
 // Alarms are the alarms that stand: each until a later transaction no longer gives its cause.
@@ -287,10 +302,10 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 	}
 
 	x.mu.Lock()
-	tried := x.large[hash]
+	before := x.fails[hash]
 	x.mu.Unlock()
-	if tried >= traceTries {
-		x.set(AlarmTraceTooLarge, true)
+	if (before.large >= traceTries || before.late >= traceTries) && x.now().Before(before.next) {
+		x.set(before.alarm, true)
 		return hint, false, nil
 	}
 	type answer struct {
@@ -318,13 +333,15 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 
 	var found []Frame
 	var given int
-	var malformed, large, failed error
+	var malformed, large, late, failed error
 	differ := false
 	for _, a := range answers {
 		switch {
 		case errors.Is(a.err, ErrNoTrace):
 		case errors.Is(a.err, ErrTraceTooLarge):
 			large = a.err
+		case errors.Is(a.err, ErrTraceTimeout):
+			late = a.err
 		case errors.Is(a.err, ErrBadData):
 			malformed = a.err
 		case a.err != nil:
@@ -345,15 +362,29 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 	case enough:
 		x.set(AlarmTracesUnavailable, false)
 		x.set(AlarmTraceTooLarge, false)
+		x.set(AlarmTraceTimeout, false)
+		x.mu.Lock()
+		delete(x.fails, hash)
+		x.mu.Unlock()
 		return found, true, nil
 	case failed != nil:
 		return nil, false, fmt.Errorf("evm: trace: %w", failed)
-	case large != nil:
+	case large != nil || late != nil:
 		x.mu.Lock()
-		x.large[hash]++
+		f := x.fails[hash]
+		tries := 0
+		if large != nil {
+			f.large, f.alarm = f.large+1, AlarmTraceTooLarge
+			tries = f.large
+		} else {
+			f.late, f.alarm = f.late+1, AlarmTraceTimeout
+			tries = f.late
+		}
+		f.next = x.now().Add(traceRetry)
+		x.fails[hash] = f
 		x.mu.Unlock()
-		x.log.Error("alarm "+AlarmTraceTooLarge, "tx", hash, "try", tried+1)
-		x.set(AlarmTraceTooLarge, true)
+		x.log.Error("alarm "+f.alarm, "tx", hash, "try", tries)
+		x.set(f.alarm, true)
 		return hint, false, nil
 	}
 	x.set(AlarmTracesUnavailable, true)

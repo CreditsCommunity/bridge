@@ -14,3 +14,6 @@ func (e *Env) SetSignedPerRun(n int) { e.signedPerRun = n }
 
 // SetOpenSuspicion is what the watchdog sets while a comparison with Polygon is open.
 func (e *Env) SetOpenSuspicion(on bool) { e.openSuspicion = on }
+
+// ResetMintPace lets MintHistoryStep read at once, as after its 10 minutes.
+func (e *Env) ResetMintPace() { e.mintReadMs = 0 }

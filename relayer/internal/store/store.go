@@ -43,6 +43,15 @@ var (
 	ErrBroken           = errors.New("store: a write failed, restart the relayer")
 )
 
+// The flags the store itself and more than one package read.
+const (
+	// FlagStoreLost marks a store that may lack signatures this relayer made.
+	FlagStoreLost = "store-lost"
+	// FlagGenesisUnchecked marks a store made new, whichever command made it: a genesis may have been signed into one
+	// that was lost. A signed genesis clears it, and so do the restart checks that find no trace of a lost store.
+	FlagGenesisUnchecked = "genesis/own-url-unchecked"
+)
+
 // Cursor names (spec 7.2). A cursor that was never set reads 0.
 const (
 	CurNextDeposit             = "nextDepositToRead"
@@ -222,6 +231,9 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 			if _, err := tx.CreateBucket(name); err != nil {
 				return err
 			}
+		}
+		if err := put(tx, bFlags, []byte(FlagGenesisUnchecked), true); err != nil {
+			return err
 		}
 		return put(tx, bMeta, identityKey, id)
 	}

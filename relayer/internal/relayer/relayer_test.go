@@ -35,7 +35,7 @@ var order = []string{"Refresh", "Watchdog", "EscalateFull", "PausePrepare", "Arc
 	"MintOrder", "ReportMint", "Burns", "Debits", "Credits", "Band", "Withdrawal", "MigrationClaims", "VaultView",
 	"Status", "Flags", "FalseClaim", "Slashed", "BondClear", "Admission", "Decisions", "Bootstrap", "Genesis", "Reports",
 	"Conditions", "Voters",
-	"Participation", "Payees", "Close", "Payout", "Digest", "Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Updates",
+	"Participation", "MintHistory", "Payees", "Close", "Payout", "Digest", "Pipe.Collect", "Pipe.Post", "Pipe.Submit", "Updates",
 	"Submitter", "Prover", "SlashUnbound", "Deliver", "Slice"}
 
 // signing are the steps that may make a signature of this relayer.

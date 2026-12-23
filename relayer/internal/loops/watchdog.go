@@ -676,10 +676,10 @@ func (r *wdRun) wayOut(ctx context.Context, sf contracts.Shortfalls, refused, kn
 		honoured, err = r.honoured(ctx, sf, next)
 	}
 	switch {
-	case g.Closed || now == 0 || gap != nil && *gap < 0:
+	case g.Closed || gap != nil && *gap < 0:
 		g.Relaxed = false
 		return false, err
-	case gap == nil || !known || err != nil:
+	case now == 0 || gap == nil || !known || err != nil: // with the node's head unknown, the last answer
 		if g.Relaxed {
 			r.voidAlarm(sf)
 		}

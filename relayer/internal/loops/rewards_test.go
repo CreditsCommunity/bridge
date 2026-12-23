@@ -175,16 +175,16 @@ func TestParticipationAfterEpochEndRederived(t *testing.T) {
 	report(late)
 	advanceTo(t, c.W, 1, 20*time.Minute)
 	// no call has closed Mint's epoch: the relayer wakes it
-	c.Envs[0].run(t, loops.ParticipationStep)
+	c.Envs[0].run(t, participate)
 	deepen(c.W)
-	c.Envs[0].run(t, loops.ParticipationStep)
+	c.Envs[0].run(t, participate)
 	source, err := c.W.Mint(0).Participation(ctx, 0)
 	must(t, err)
 	if source == "" {
 		t.Fatal("Mint's epoch did not close")
 	}
 	deepen(c.W)
-	c.Envs[0].twice(t, loops.ParticipationStep)
+	c.Envs[0].twice(t, participate)
 	payload, ok := c.signed(t, 0, cert.Participation, "0:9")
 	if !ok || !strings.HasSuffix(source, "|"+payload) {
 		t.Fatalf("signed %v %q of %q, alarms %v", ok, payload, source, c.Envs[0].L.Alarms)
@@ -197,14 +197,14 @@ func TestParticipationAfterEpochEndRederived(t *testing.T) {
 	// an altered entry is never signed
 	e := c.Envs[1]
 	e.L.Ten.Mint = alterMint{e.Ten.Mint, func(s string) string { return bump(s, 2, 1) }}
-	e.twice(t, loops.ParticipationStep)
-	e.twice(t, loops.ParticipationStep)
+	e.twice(t, participate)
+	e.twice(t, participate)
 	if _, ok := c.signed(t, 1, cert.Participation, "0:9"); ok || !alarmed(e, loops.AlarmParticipationDiffers) {
 		t.Fatalf("an altered entry: signed %v, alarms %v", ok, e.L.Alarms)
 	}
 	// with the second relayer honest, a majority of 3 reaches Rewards
 	e.L.Ten.Mint = e.Ten.Mint
-	e.twice(t, loops.ParticipationStep)
+	e.twice(t, participate)
 	c.pipe(t)
 	acc, err := c.W.Rewards(0).Accounting(ctx, 0)
 	must(t, err)
@@ -235,7 +235,7 @@ func digests(t *testing.T, c *cluster, odd int, observe ...*env) {
 		}
 		// read after the next hour's start, when the hour before is final
 		for _, e := range observe {
-			e.run(t, loops.ParticipationStep)
+			e.run(t, participate)
 		}
 	}
 }
@@ -282,24 +282,25 @@ func TestDigestParticipationRederived(t *testing.T) {
 		func(r string) bool { return strings.HasPrefix(r, base58Of(third)+":") })
 	e := c.Envs[1]
 	e.L.Ten.Tally = alterTally{e.Ten.Tally, func(s string) string { return bump(s, i, 1) }}
-	e.twice(t, loops.ParticipationStep)
+	e.twice(t, participate)
 	if _, ok := c.signed(t, 1, cert.Participation, "0:6"); ok || !alarmed(e, loops.AlarmParticipationDiffers) {
 		t.Fatalf("a digest too many: signed %v, alarms %v", ok, e.L.Alarms)
 	}
-	c.Envs[0].twice(t, loops.ParticipationStep)
+	c.Envs[0].twice(t, participate)
 	if _, ok := c.signed(t, 0, cert.Participation, "0:6"); !ok {
 		t.Fatalf("not signed, alarms %v", c.Envs[0].L.Alarms)
 	}
 	// a relayer that did not see the epoch cannot tell: no signature, no alarm
 	late := c.Envs[2]
-	late.twice(t, loops.ParticipationStep)
+	late.twice(t, participate)
 	if _, ok := c.signed(t, 2, cert.Participation, "0:6"); ok || alarmed(late, loops.AlarmParticipationDiffers) {
 		t.Fatalf("a late relayer: signed %v, alarms %v", ok, late.L.Alarms)
 	}
 }
 
 func delegation(from byte, cs int64, until int64) credits.Delegation {
-	return credits.Delegation{From: [32]byte{0: 0xd0, 31: from}, Sum: units.CS(cs * 1_000_000), ValidUntil: until, Coeff: 4}
+	return credits.Delegation{From: [32]byte{0: 0xd0, 31: from}, Sum: units.CS(cs * 1_000_000), ValidUntil: until, FromTime: 1,
+		Coeff: 4}
 }
 
 // donors gives each member 20 donors of different sums, two equal ones and some that do not count.
@@ -311,7 +312,7 @@ func donors(c *cluster) {
 			ds = append(ds, delegation(byte(i), int64(100*(i+1)), year))
 		}
 		ds = append(ds, delegation(40, 1900, year), delegation(41, 9999, 1),
-			credits.Delegation{From: id.NodeWallet, Sum: 5_000_000_000, ValidUntil: year, Coeff: 4},
+			credits.Delegation{From: id.NodeWallet, Sum: 5_000_000_000, ValidUntil: year, FromTime: 1, Coeff: 4},
 			credits.Delegation{From: [32]byte{31: 9}, Sum: 5_000_000_000, ValidUntil: year, Coeff: 1})
 		c.W.SetDelegations(id.NodeWallet, ds)
 	}
@@ -344,9 +345,11 @@ func TestPayeesTop16DuringEpoch(t *testing.T) {
 			last, lastKey = n, w
 		}
 	}
-	got := attest.Payees([]credits.Delegation{delegation(2, 5, 100), delegation(1, 5, 100), delegation(3, 9, 100),
-		{From: [32]byte{31: 7}, Sum: 1_900_000, ValidUntil: 100, Coeff: 4},
-		{From: [32]byte{31: 8}, Sum: 999_999, ValidUntil: 100, Coeff: 4}}, [32]byte{31: 99}, 50, attest.DefaultRule)
+	got, err := attest.Payees([]credits.Delegation{delegation(2, 5, 100), delegation(1, 5, 100), delegation(3, 9, 100),
+		{From: [32]byte{31: 7}, Sum: 1_900_000, ValidUntil: 100, FromTime: 1, Coeff: 4},
+		{From: [32]byte{31: 8}, Sum: 999_999, ValidUntil: 100, FromTime: 1, Coeff: 4}}, [32]byte{31: 99}, 50_000, 99_000,
+		attest.DefaultRule)
+	must(t, err)
 	want := []cert.Payee{{Wallet: delegation(3, 0, 0).From, WholeCS: 9}, {Wallet: delegation(1, 0, 0).From, WholeCS: 5},
 		{Wallet: delegation(2, 0, 0).From, WholeCS: 5}, {Wallet: [32]byte{31: 7}, WholeCS: 1}}
 	if !slices.Equal(got, want) {
@@ -842,7 +845,7 @@ func TestAttestParticipationConditions(t *testing.T) {
 		must(t, e.Store.DeleteReport("rewards/seen/participation/0:5"))
 		e.L.Alarms = nil
 		e.L.Ten.Attest = alterAttest{e.Ten.Attest, payload}
-		e.twice(t, loops.ParticipationStep)
+		e.twice(t, participate)
 		_, ok := c.signed(t, 0, cert.Participation, "0:5")
 		return e, ok
 	}
@@ -994,4 +997,9 @@ func TestAttestReportReadAgainAfterAReplacedBlock(t *testing.T) {
 	if sent() != 2 {
 		t.Fatalf("%d reports after a second one", sent())
 	}
+}
+
+// participate is Mint's history read on and the participations signed from what is kept, as a cycle does both.
+func participate(ctx context.Context, e *loops.Env) error {
+	return errors.Join(loops.MintHistoryStep(ctx, e), loops.ParticipationStep(ctx, e))
 }

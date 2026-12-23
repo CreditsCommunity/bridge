@@ -65,8 +65,14 @@ func SubmitterStep(ctx context.Context, e *Env) error {
 	} else if min, ok := polWei(e.Cfg.Polygon.MinSubmitterPOL); ok && balance.Cmp(min) < 0 {
 		e.alarm(AlarmPolLow, "address", e.Submitter.Address(), "wei", balance)
 	}
-	for _, kind := range updateKinds {
-		if err := e.submitUpdate(ctx, kind, balance); err != nil {
+	// the peers that did not answer are asked once a step, not once a kind; and each step starts at the next kind, so
+	// that a slow one does not starve those after it
+	down := map[string]bool{}
+	from := e.submitFrom % len(updateKinds)
+	e.submitFrom = from + 1
+	for i := range updateKinds {
+		kind := updateKinds[(from+i)%len(updateKinds)]
+		if err := e.submitUpdate(ctx, kind, balance, down); err != nil {
 			errs = append(errs, fmt.Errorf("loops: submit %s: %w", kind, err))
 		}
 	}
@@ -225,7 +231,7 @@ func (e *Env) due(ctx context.Context, kind string) (bool, error) {
 	return true, nil
 }
 
-func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) error {
+func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, down map[string]bool) error {
 	if ok, err := e.due(ctx, kind); !ok || err != nil {
 		return err
 	}
@@ -245,7 +251,7 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int) e
 	if err != nil {
 		return err
 	}
-	found, err := e.updates(ctx, kind, nonce, members)
+	found, err := e.updates(ctx, kind, nonce, members, down)
 	if err != nil {
 		return err
 	}

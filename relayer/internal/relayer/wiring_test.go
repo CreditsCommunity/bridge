@@ -2,6 +2,8 @@ package relayer
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -68,5 +70,35 @@ func TestPeerThatHangsIsLeftAlone(t *testing.T) {
 	r.fromPeers(context.Background(), read)
 	if asked.Load() != 2 {
 		t.Fatal("never asked again", asked.Load())
+	}
+}
+
+// The reading of Mint's history runs in the background; when it held Participation back, it does not start again
+// first, although it has ended meanwhile.
+func TestHistoryGivesWayToParticipation(t *testing.T) {
+	r := &Relayer{d: Deps{Clock: &clock.Fake{T: time.Unix(1_800_000_000, 0)}, After: time.After},
+		base: context.Background(), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	release, ran := make(chan struct{}), map[string]*atomic.Int32{"p": new(atomic.Int32), "h": new(atomic.Int32)}
+	p := &task{name: "Participation", group: "g", wait: time.Second, limit: time.Minute, run: func(context.Context) error {
+		ran["p"].Add(1)
+		return nil
+	}}
+	h := &task{name: "MintHistory", group: "g", yields: p, background: true, wait: time.Millisecond, limit: time.Minute,
+		run: func(context.Context) error {
+			ran["h"].Add(1)
+			<-release
+			return nil
+		}}
+	r.steps = []*task{p, h}
+	r.run(context.Background(), h)
+	r.run(context.Background(), p) // held
+	close(release)
+	for r.collect(h) {
+		time.Sleep(time.Millisecond)
+	}
+	r.run(context.Background(), h)
+	r.run(context.Background(), p)
+	if ran["h"].Load() != 1 || ran["p"].Load() != 1 {
+		t.Fatal("history", ran["h"].Load(), "participation", ran["p"].Load())
 	}
 }

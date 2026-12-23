@@ -34,7 +34,8 @@ const (
 	proverPeers             = "prover-peers"
 	// peerFetches bounds the claim files one step asks of the peers; each peer's index is read once an hour.
 	peerFetches = 64
-	// pendingClaims bounds the claims kept of one signer while they cannot be judged yet; heldRetries the ids of one
+	// pendingClaims bounds the claims of one signer kept from the peers' files: this many of those judged false, and as
+	// many of those that could not be judged when read, so that neither keeps the other out; heldRetries the ids of one
 	// peer, left for want of a place, that a step reads again.
 	pendingClaims, heldRetries = 4, 8
 	// peerHour is how often the peers' indexes are read again.
@@ -148,12 +149,16 @@ func (e *Env) proofDepthMs(ctx context.Context) (int64, error) {
 	return ms, nil
 }
 
-// claimAmount is the amount of a claim Custody can judge; ok is false for one no contract takes.
+// claimAmount is the amount of a claim Custody can judge; ok is false for one no contract takes. It refuses what
+// proveFalseSignature refuses of the fields, so that no signed claim of that sort stands before one it takes.
 func claimAmount(c eip712.Claim) (units.CsUSDC, bool) {
 	if c.Kind > 1 || c.Amount == nil || c.Amount.Sign() <= 0 {
 		return 0, false
 	}
 	if c.Kind == 0 && (c.CreditsTo != [32]byte{} || c.Fallback != common.Address{}) {
+		return 0, false
+	}
+	if c.To == (common.Address{}) || c.Kind == 1 && (c.CreditsTo == [32]byte{} || c.Fallback == common.Address{}) {
 		return 0, false
 	}
 	a, err := units.CsUSDCFromUnits(c.Amount)
@@ -225,6 +230,15 @@ func (s storedClaim) claim() eip712.Claim {
 type signedClaim struct {
 	Claim storedClaim   `json:"claim"`
 	Sig   hexutil.Bytes `json:"sig"`
+	// of a claim kept from the peers' files: judged false when read; its proof refused.
+	False   bool `json:"false,omitempty"`
+	Refused bool `json:"refused,omitempty"`
+}
+
+// proofName names the paid proof of one claim of signer: the back-off is by both.
+func proofName(signer common.Address, c eip712.Claim) string {
+	hash := eip712.HashStruct(c)
+	return "prove/" + hexutil.Encode(signer[:]) + "/" + hexutil.Encode(hash[:])
 }
 
 // load reads report key into v; a report that is not there leaves v as it is.
@@ -325,14 +339,17 @@ func ProverStep(ctx context.Context, e *Env) error {
 	if err := e.peerClaims(ctx, open, pending); err != nil {
 		errs = append(errs, err)
 	}
+	// the signatures the vault took first, then what was only found in an input, then the peers' files
 	candidates := map[common.Address][]signedClaim{}
 	if walk != nil {
 		for _, x := range walk.Entries {
 			for _, s := range x.Sigs {
-				candidates[s.Signer] = append(candidates[s.Signer], signedClaim{x.Claim, s.Sig})
+				candidates[s.Signer] = append(candidates[s.Signer], signedClaim{Claim: x.Claim, Sig: s.Sig})
 			}
+		}
+		for _, x := range walk.Entries {
 			for _, h := range x.Hints {
-				candidates[h.Signer] = append(candidates[h.Signer], signedClaim{h.Claim, h.Sig})
+				candidates[h.Signer] = append(candidates[h.Signer], signedClaim{Claim: h.Claim, Sig: h.Sig})
 			}
 		}
 	}
@@ -359,8 +376,9 @@ func ProverStep(ctx context.Context, e *Env) error {
 	return errors.Join(errs...)
 }
 
-// proveSigner calls proveFalseSignature with the first claim of signer that can be proven now; a claim Custody records
-// is dropped from pending.
+// proveSigner calls proveFalseSignature with the first claim of signer that can be proven now and whose back-off is
+// over, once a step: after a refusal the next step goes on to the next claim. A claim Custody records is dropped from
+// pending.
 func (e *Env) proveSigner(ctx context.Context, signer common.Address, claims []signedClaim,
 	pending map[common.Address][]signedClaim) error {
 	if _, done, err := e.Ten.Custody.FalseClaimOf(ctx, signer); err != nil || done {
@@ -375,6 +393,14 @@ func (e *Env) proveSigner(ctx context.Context, signer common.Address, claims []s
 			continue
 		}
 		c := x.Claim.claim()
+		name := proofName(signer, c)
+		var try bindTry
+		if err := e.load(name, &try); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if e.Clock.Now().UnixMilli() < try.RetryAtMs {
+			continue
+		}
 		proof, why, err := IsFalse(ctx, e, c, [65]byte(x.Sig))
 		switch {
 		case err != nil:
@@ -387,8 +413,15 @@ func (e *Env) proveSigner(ctx context.Context, signer common.Address, claims []s
 				})
 			}
 		default:
-			err := e.attempt("prove/"+hexutil.Encode(signer[:]), func() error {
+			err := e.attempt(name, func() error {
 				_, err := e.Ten.Custody.ProveFalseSignature(ctx, *proof)
+				if errors.Is(err, contracts.ErrRefused) {
+					for i, y := range pending[signer] {
+						if y.Claim == x.Claim {
+							pending[signer][i].Refused = true
+						}
+					}
+				}
 				return err
 			})
 			return errors.Join(append(errs, err)...)
@@ -494,16 +527,16 @@ func (e *Env) readPeer(ctx, mine context.Context, peer common.Address, base stri
 			return true, true
 		}
 		j, err := e.judgeClaim(ctx, x.Claim.claim())
-		switch {
-		case err == nil && j.view == claimMatches:
-		case err == nil && j.view == claimFalse:
-			pending[signer] = []signedClaim{x} // one false claim is all it takes
-		case len(pending[signer]) >= pendingClaims:
-			return true, false
-		default:
-			pending[signer] = append(pending[signer], x)
+		if err == nil && j.view == claimMatches {
+			return true, true
 		}
-		return true, true
+		x.False = err == nil && j.view == claimFalse
+		var try bindTry
+		if err := e.load(proofName(signer, x.Claim.claim()), &try); err != nil {
+			return true, false
+		}
+		x.Refused = try.Tries > 0
+		return true, keepClaim(pending, signer, x)
 	}
 	fail := func(id uint64) {
 		i := slices.IndexFunc(st.Failed, func(f failedFile) bool { return f.ID == id })
@@ -573,6 +606,29 @@ func (e *Env) readPeer(ctx, mine context.Context, peer common.Address, base stri
 	return st
 }
 
+// keepClaim puts x in pending's room of its sort, and says whether it found a place there. A claim never replaces one
+// not tried yet; one whose proof was refused gives way to one not tried.
+func keepClaim(pending map[common.Address][]signedClaim, signer common.Address, x signedClaim) bool {
+	list, held, refused := pending[signer], 0, -1
+	for i, y := range list {
+		if y.False != x.False {
+			continue
+		}
+		held++
+		if y.Refused && refused < 0 {
+			refused = i
+		}
+	}
+	if held >= pendingClaims {
+		if refused < 0 || x.Refused {
+			return false
+		}
+		list = slices.Delete(list, refused, refused+1)
+	}
+	pending[signer] = append(list, x)
+	return true
+}
+
 // parseClaimFile is a peer's claim with the key that signed it. The file is untrusted: what it says of its signer is
 // not read, and nothing of it is kept as it came.
 func (e *Env) parseClaimFile(f publish.ClaimFile) (common.Address, signedClaim, bool) {
@@ -595,5 +651,5 @@ func (e *Env) parseClaimFile(f publish.ClaimFile) (common.Address, signedClaim, 
 	if err != nil {
 		return none, signedClaim{}, false
 	}
-	return signer, signedClaim{stored(c), sig}, true
+	return signer, signedClaim{Claim: stored(c), Sig: sig}, true
 }

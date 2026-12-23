@@ -41,13 +41,15 @@ var ErrNotAtHand = errors.New("loops: an input of the derivation is not at hand"
 func missing(what string) error { return fmt.Errorf("%w: %s", ErrNotAtHand, what) }
 
 const (
-	rwWaitMs      = 2 * 86_400_000 // closeAccounting takes what arrived after it
-	rwPayeesMs    = 24 * 3_600_000 // the payees of an epoch are signed in its first day
-	rwSources     = 7              // getAccounting: all three arrived
-	rwPPB         = 1_000_000_000
-	rwMinPayee    = 1_000_000
-	rwPartWallets = 64
-	rwActive      = 1
+	rwWaitMs   = 2 * 86_400_000 // closeAccounting takes what arrived after it
+	rwPayeesMs = 24 * 3_600_000 // the payees of an epoch are signed in its first day
+	// rwPayeesMarginMs is added to that window: a delegation that ends within it is not of the epoch's list.
+	rwPayeesMarginMs = 3_600_000
+	rwSources        = 7 // getAccounting: all three arrived
+	rwPPB            = 1_000_000_000
+	rwMinPayee       = 1_000_000
+	rwPartWallets    = 64
+	rwActive         = 1
 	// rwClosesPerStep bounds the closeAccounting calls of one step.
 	rwClosesPerStep = 5
 	rwCloseDelayMs  = 60_000
@@ -183,8 +185,9 @@ func (e *Env) rewardsClock() (now, t0 int64, cur uint64, ok bool) {
 
 // ---- participation -----------------------------------------------------------------------------------------
 
-// ParticipationStep signs the Participation of the last ended epoch of Mint, Attest and Tally, and keeps the archives
-// its checks need: the digests of Tally, which keeps two periods only, and the calls of Mint.
+// ParticipationStep signs the Participation of the last ended epoch of Mint, Attest and Tally, and keeps the archive
+// its checks of Tally need: the digests, which Tally keeps for two periods only. Mint's is signed from the history
+// MintHistoryStep keeps.
 func ParticipationStep(ctx context.Context, e *Env) error {
 	now, t0, cur, ok := e.rewardsClock()
 	if !ok || e.Ten.Rewards == nil {
@@ -196,9 +199,6 @@ func ParticipationStep(ctx context.Context, e *Env) error {
 	}
 	if !e.memberOf(cert.TargetRewards) {
 		return errors.Join(errs...)
-	}
-	if e.Ten.Mint != nil {
-		errs = append(errs, e.keepMint(ctx, t0))
 	}
 	if cur == 0 {
 		return errors.Join(errs...)
@@ -244,6 +244,52 @@ func (e *Env) pruneNotes(cur uint64) error {
 		}
 	}
 	return e.saveState(rwPrunedReport, cur-rwKeptEpochs+1)
+}
+
+// mintHistoryEveryMs paces the reading of Mint's history while nothing waits for it.
+const mintHistoryEveryMs = 10 * 60_000
+
+// MintHistoryStep reads on in the history of Mint's calls, within a step's budget. Anybody lengthens that history with
+// failed calls, so it reads every cycle while it is behind: while the history is not read through, and while the Mint
+// participation of the last ended epoch is not signed and Rewards still takes it (until it closes the accounting, at
+// the latest up to the end of the next epoch).
+func MintHistoryStep(ctx context.Context, e *Env) error {
+	now, t0, cur, ok := e.rewardsClock()
+	if !ok || e.Ten.Rewards == nil || e.Ten.Mint == nil || !e.memberOf(cert.TargetRewards) {
+		return nil
+	}
+	behind, err := e.mintHistoryBehind(ctx, cur)
+	if err != nil {
+		return err
+	}
+	if !behind && now >= e.mintReadMs && now-e.mintReadMs < mintHistoryEveryMs {
+		return nil
+	}
+	e.mintReadMs = now
+	return e.keepMint(ctx, t0)
+}
+
+func (e *Env) mintHistoryBehind(ctx context.Context, cur uint64) (bool, error) {
+	st, err := loadStored(e.Store.Report, rwInputsMint)
+	if err != nil {
+		return false, err
+	}
+	// a replaced block puts what was read in doubt
+	if !st.Now.Complete || st.Now.Uncertain != e.Health.Uncertain() {
+		return true, nil
+	}
+	if cur == 0 {
+		return false, nil
+	}
+	key := strconv.FormatUint(cur-1, 10) + ":" + strconv.Itoa(int(cert.TargetMint))
+	if _, signed, err := e.signed(cert.Participation, key); err != nil || signed {
+		return false, err
+	}
+	acc, err := e.Ten.Rewards.Accounting(ctx, cur-1)
+	if err != nil {
+		return false, fmt.Errorf("loops: accounting of %d: %w", cur-1, err)
+	}
+	return !acc.Closed, nil
 }
 
 // keepMint reads on in Mint's history, and drops the payloads built from a history that does not match Mint.
@@ -523,14 +569,16 @@ func (e *Env) checkDigests(ctx context.Context, ep uint64, entries []cert.PartEn
 // ---- payees ------------------------------------------------------------------------------------------------
 
 // PayeesStep signs, in the first day of an epoch and normally in its first hour, the payees of each member of Rewards'
-// copy from its delegations as the node shows them then. The first list signed for a member stands. Rewards takes it
-// only after the epoch has ended.
+// copy from its delegations, as attest.Payees derives them from the start of the epoch: every relayer signs the same
+// list whenever it reads them, once its deep block is past that start. The first list signed for a member stands.
+// Rewards takes it only after the epoch has ended.
 func PayeesStep(ctx context.Context, e *Env) error {
 	now, t0, cur, ok := e.rewardsClock()
 	if !ok || e.Ten.Rewards == nil || !e.memberOf(cert.TargetRewards) || now-rwEpochStart(cur, t0) >= rwPayeesMs {
 		return nil
 	}
-	if _, safe := e.deepSeq(); !safe {
+	seq, safe := e.deepSeq()
+	if !safe {
 		return nil
 	}
 	var tried struct{ Epoch, Hour uint64 }
@@ -540,6 +588,14 @@ func PayeesStep(ctx context.Context, e *Env) error {
 	hour := period.Hour(now)
 	if tried.Epoch == cur && tried.Hour == hour {
 		return nil
+	}
+	start := rwEpochStart(cur, t0)
+	b, err := e.Chain.Block(ctx, seq)
+	if err != nil {
+		return fmt.Errorf("loops: block %d: %w", seq, err)
+	}
+	if b.TimeMs < start {
+		return nil // the node may not show yet all that was delegated before the epoch
 	}
 	var errs []error
 	for _, m := range e.View.Copies[cert.TargetRewards].Members {
@@ -555,7 +611,12 @@ func PayeesStep(ctx context.Context, e *Env) error {
 			errs = append(errs, fmt.Errorf("loops: delegations of %s: %w", key, err))
 			continue
 		}
-		f, err := cert.NewPayees(cur, m.NodeWallet, attest.Payees(ds, m.NodeWallet, now/1000, attest.DefaultRule))
+		list, err := attest.Payees(ds, m.NodeWallet, start, start+rwPayeesMs+rwPayeesMarginMs, attest.DefaultRule)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("loops: payees %s: %w", key, err))
+			continue
+		}
+		f, err := cert.NewPayees(cur, m.NodeWallet, list)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("loops: payees %s: %w", key, err))
 			continue

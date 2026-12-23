@@ -405,7 +405,7 @@ func TestMintHistoryWithMintsInFormsNotRead(t *testing.T) {
 			}
 			e.L.Chain = rowsChain{e.L.Chain, oddAmounts("mint")}
 			for range 5 {
-				e.twice(t, loops.ParticipationStep)
+				e.twice(t, participate)
 				c.W.AdvanceCreditsBlocks(12)
 			}
 			payload, ok := c.signed(t, e.I, cert.Participation, "0:9")
@@ -445,7 +445,7 @@ func TestMintHistoryReplacedUnderAWaitingCall(t *testing.T) {
 		}
 	}}, c.W.Address(cert.TargetMint), junkRows}
 	for i := 0; i < 5 && e.readTo(t, "rewards-inputs/mint") <= third.ID.Seq+1; i++ {
-		e.run(t, loops.ParticipationStep)
+		e.run(t, participate)
 	}
 	if last, open := e.readTo(t, "rewards-inputs/mint"), e.openCalls(t); last <= third.ID.Seq+1 || open < 300 {
 		t.Fatalf("read to %d, %d calls waiting, the mint in %d", last, open, third.ID.Seq)
@@ -454,7 +454,7 @@ func TestMintHistoryReplacedUnderAWaitingCall(t *testing.T) {
 	c.W.ReplaceCreditsBlock(third.ID.Seq + 1)
 	for range 4 {
 		c.W.AdvanceCreditsBlocks(1)
-		e.run(t, loops.ParticipationStep)
+		e.run(t, participate)
 	}
 	if all, epoch := e.mintCounts(t); all != 3 || epoch != 3 {
 		t.Fatalf("%d mints, %d of the epoch: the replaced outcome was kept", all, epoch)
@@ -635,7 +635,7 @@ func TestMintHistoryByTheAnswers(t *testing.T) {
 				e.L.Chain = rowsChain{e.L.Chain, x.rows}
 			}
 			for range 5 {
-				e.twice(t, loops.ParticipationStep)
+				e.twice(t, participate)
 				c.W.AdvanceCreditsBlocks(12)
 			}
 			payload, ok := c.signed(t, e.I, cert.Participation, "0:9")
@@ -664,7 +664,7 @@ func TestMintHistoryWithAnOutcomeAfterTheNodeGaveUp(t *testing.T) {
 	deepen(c.W)
 	e.L.Chain = junkChain{late, c.W.Address(cert.TargetMint), nil}
 	for range 5 {
-		e.twice(t, loops.ParticipationStep)
+		e.twice(t, participate)
 		c.W.AdvanceCreditsBlocks(12)
 	}
 	all, _ := e.mintCounts(t)

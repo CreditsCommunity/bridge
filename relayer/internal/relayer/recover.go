@@ -40,7 +40,7 @@ const (
 	// postPages bounds the calls of one attempt that read Registry's posts; the next goes on.
 	postPages = 100
 	// FlagStoreLost is the mark; flagBorn that the store's first start was judged.
-	FlagStoreLost = "store-lost"
+	FlagStoreLost = store.FlagStoreLost
 	flagBorn      = "restart/born"
 	// ownTimeout and peerTimeout bound one read of a subject; a peer that does not answer is left alone for peerAway.
 	ownTimeout  = 5 * time.Second
@@ -139,6 +139,14 @@ func (r *Relayer) recover(ctx context.Context) error {
 		}
 	}
 	r.recovered = true
+	// the checks of a new store found no trace of a lost one: genesis-sign need not ask the own URL
+	if lost, err := r.d.Store.Flag(FlagStoreLost); err != nil {
+		return fmt.Errorf("relayer: %w", err)
+	} else if !lost && errURL == nil {
+		if err := r.d.Store.SetFlag(store.FlagGenesisUnchecked, false); err != nil {
+			return fmt.Errorf("relayer: %w", err)
+		}
+	}
 	return nil
 }
 

@@ -8,7 +8,6 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
-	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
 
 // The blocks replaced reach below the state kept to go back to: that one is gone from the history too, so the history
@@ -66,14 +65,14 @@ func TestHistoryStepIsStoredWhole(t *testing.T) {
 	waits, _ := junk(0, mintRows(t, c)[0], at, "relay", shortRelay()...) // never gets an outcome, so the next call stays behind it
 	call, outcome := junk(1, mintRows(t, c)[0], at, "relay", shortRelay()...)
 	e.L.Chain = junkChain{e.L.Chain, c.W.Address(cert.TargetMint), []credits.ContractTx{waits, call, outcome}}
-	e.run(t, loops.ParticipationStep)
+	e.run(t, participate)
 	if e.openCalls(t) == 0 || e.readTo(t, "rewards-inputs/mint") >= at {
 		t.Fatalf("%d waiting, read to %d", e.openCalls(t), e.readTo(t, "rewards-inputs/mint"))
 	}
 	c.W.AdvanceCreditsBlocks(300)
 	e.L.Store = fullStore{e.Store, "rewards-inputs/mint"}
-	e.run(t, loops.ParticipationStep, loops.ParticipationStep, loops.ParticipationStep)
-	e.run(t, loops.ParticipationStep)
+	e.run(t, participate, participate, participate)
+	e.run(t, participate)
 	last := e.readTo(t, "rewards-inputs/mint")
 	head, tail := e.queue(t)
 	for n := head; n < tail; n++ {

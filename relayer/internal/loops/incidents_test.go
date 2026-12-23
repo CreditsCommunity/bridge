@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -328,7 +329,13 @@ func TestFortyFalseBurns(t *testing.T) {
 
 	real := e.L.Store
 	e.L.Store = noAcceptances{real}
-	c.judged(t, e)
+	for range 2 {
+		c.jump(t, 20*time.Second)
+		e.refresh(t)
+		if err := loops.WatchdogStep(ctx, e.L); err == nil {
+			t.Fatal("a store that does not read was not reported")
+		}
+	}
 	if _, count := burnFailure(t, e); count != "40" {
 		t.Fatal("unread acceptances stand", count, e.L.Alarms)
 	}

@@ -1388,6 +1388,8 @@ chain yourself first.
 - A check lists at most 16 open findings (accepted ones do not count), and what does not fit is not shown. While 16
   are open nothing of that check can be accepted, so it goes on failing. With that many false records this command is
   not the remedy.
+- Every finding of these checks is kept, however many, and `incidents` lists them all. The evidence, the log and the
+  alarm of a failure name the lowest 16 ids not accepted, and `count` says how many there are.
 - It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
 
 ## False claims, BondClear and unbound keys

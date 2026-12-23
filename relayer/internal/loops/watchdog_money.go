@@ -33,7 +33,8 @@ const (
 	wdWindows = 200
 	// wdPerRun bounds the single getter calls of one walk in one run.
 	wdPerRun = 500
-	// wdBad bounds the bad entries kept of one kind: one is already a failure.
+	// wdBad bounds the ids a failure names, and the entries of the bad lists that clear by themselves. Those that can
+	// be accepted have no limit: each took a certificate to make.
 	wdBad = 16
 	// wdAged bounds the suspicions aged by id, above the mints Mint's window can hold; when full, the oldest stay.
 	wdAged = 1024
@@ -218,10 +219,13 @@ func (r *wdRun) checkCustody(ctx context.Context) ([]Failure, error) {
 	err = errors.Join(err, r.rereadBurns(ctx))
 	var details map[string]string
 	if bad := unaccepted(r, "burn-record-differs", r.l.BadBurns); len(bad) > 0 {
-		details = map[string]string{"ids": idList(bad)}
-		for id := range bad {
-			details[dec(id)] = r.l.BadBurns[id]
-		}
+		details = summary(bad, func(ids map[uint64]bool) map[string]string {
+			out := map[string]string{"ids": idList(ids)}
+			for id := range ids {
+				out[dec(id)] = r.l.BadBurns[id]
+			}
+			return out
+		})
 	}
 	out, verr := r.verdictAt("burn-record-differs", true, details)
 	return out, errors.Join(err, verr)
@@ -316,11 +320,9 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for i, id := range sortedKeys(r.l.BadBurns) {
-		if i == wdPerRun {
-			break
-		}
-		if id >= next { // the record's block was replaced: it is taken up again if it comes back
+	for _, id := range inTurn(r.l.BadBurns, &e.burnsReread) {
+		e.burnsReread = id + 1 // one that cannot be read holds back none
+		if id >= next {        // the record's block was replaced: it is taken up again if it comes back
 			delete(r.l.BadBurns, id)
 			delete(r.l.Open, id)
 			r.l.NextRecord = min(r.l.NextRecord, next)
@@ -359,10 +361,8 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 
 // rereadClaims matches the claims that did not match against the records as they are now.
 func (r *wdRun) rereadClaims(ctx context.Context) error {
-	for i, id := range sortedKeys(r.l.BadClaims) {
-		if i == wdPerRun {
-			break
-		}
+	for _, id := range inTurn(r.l.BadClaims, &r.e.claimsReread) {
+		r.e.claimsReread = id + 1
 		c := r.l.BadClaims[id]
 		if c.Unknown {
 			continue
@@ -385,7 +385,7 @@ func (r *wdRun) rereadClaims(ctx context.Context) error {
 // bad keeps a Custody record that has no matching request; it stays in I1, as the vault would pay it.
 func (r *wdRun) bad(id uint64, why string, w contracts.Withdrawal) {
 	r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
-	keep(r.l.BadBurns, id, why, r.accepted("burn-record-differs"))
+	r.l.BadBurns[id] = why
 }
 
 // claims takes up the vault's claim events up to the finalized block final.
@@ -433,7 +433,7 @@ func (r *wdRun) claim(ev evm.ClaimEvent) {
 }
 
 func (r *wdRun) badClaim(id uint64, c claimBad) {
-	keep(r.l.BadClaims, id, c, r.accepted("unknown-claim"))
+	r.l.BadClaims[id] = c
 }
 
 // checkI1 is I1, and the claims and queued claims of the vault against Custody's records. The readings are taken in
@@ -560,7 +560,9 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 			claims[id] = true
 		}
 	}
-	f, err = r.verdictIDs("unknown-claim", claims, 0, idDetails("ids"))
+	f, err = r.verdictIDs("unknown-claim", claims, 0, func(ids map[uint64]bool) map[string]string {
+		return summary(ids, idDetails("ids"))
+	})
 	out, errs = append(out, f...), append(errs, err)
 	// the queue is read last: it is one call an entry, and I1 does not wait for it
 	behind, err := r.queue(ctx, final)
@@ -752,7 +754,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	}
 	for _, m := range open {
 		if m.Minted != m.Own {
-			keep(r.l.BadMints, m.DepositID, badMint{m.Minted, m.Own}, r.accepted("mint-hash"))
+			r.l.BadMints[m.DepositID] = badMint{m.Minted, m.Own}
 		}
 	}
 	window, err := e.Ten.Mint.Window(ctx)
@@ -818,6 +820,10 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		}
 		if stopped {
 			m := r.l.MintReads[id]
+			// one already listed below the cursor stays listed until its turn comes
+			if _, bad := r.l.BadMints[id]; bad && id < cursor {
+				continue
+			}
 			if !m.covers(r.seenMs()) {
 				errs = append(errs, fmt.Errorf("%w: mint records at %d of %d", errNotYet, id, above))
 				break
@@ -865,7 +871,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		case rec.Status == 1:
 			if rec.Hash != own {
 				delete(r.l.GoodMints, id)
-				keep(r.l.BadMints, id, badMint{rec.Hash, own}, accepted)
+				r.l.BadMints[id] = badMint{rec.Hash, own}
 			} else {
 				delete(r.l.BadMints, id)
 				if judged && fresh[id] && haveDeep && rec.TimeMs <= deep {
@@ -887,7 +893,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 					r.l.Unverified = r.l.Unverified[max(0, len(r.l.Unverified)-wdBad):]
 				}
 			case h != own:
-				keep(r.l.BadMints, id, badMint{h, own}, accepted)
+				r.l.BadMints[id] = badMint{h, own}
 			}
 		}
 		// a record that is not yet deep stays in the walk: a replaced block can still change it
@@ -897,7 +903,9 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	}
 	r.l.MintCursor = next
 	for id := range r.l.MintReads {
-		if _, good := r.l.GoodMints[id]; good || id < next {
+		// a listed one keeps when it was read, so that the longest unread goes first
+		_, bad := r.l.BadMints[id]
+		if _, good := r.l.GoodMints[id]; good || id < next && !bad {
 			delete(r.l.MintReads, id)
 		}
 	}
@@ -938,12 +946,14 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	a, err1 := r.verdictIDs(checkBeyond, r.l.Beyond, polygonWait, func(ids map[uint64]bool) map[string]string {
 		return map[string]string{"depositIds": idList(ids), "nextDepositId": dec(values.NextDepositID)}
 	})
-	b, err2 := r.verdictIDs("mint-hash", bad, 0, func(ids map[uint64]bool) map[string]string {
-		out := map[string]string{"depositIds": idList(ids)}
-		for id := range ids {
-			out[dec(id)] = hexHash(r.l.BadMints[id].Minted) + " own " + hexHash(r.l.BadMints[id].Own)
-		}
-		return out
+	b, err2 := r.verdictIDs("mint-hash", bad, 0, func(failed map[uint64]bool) map[string]string {
+		return summary(failed, func(ids map[uint64]bool) map[string]string {
+			out := map[string]string{"depositIds": idList(ids)}
+			for id := range ids {
+				out[dec(id)] = hexHash(r.l.BadMints[id].Minted) + " own " + hexHash(r.l.BadMints[id].Own)
+			}
+			return out
+		})
 	})
 	return append(a, b...), errors.Join(append(errs, err1, err2)...)
 }
@@ -1097,21 +1107,24 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 			errs = append(errs, err)
 			continue
 		case why != "":
-			keep(r.l.BadSlash, id, why, r.accepted("fabricated-slash"))
+			r.l.BadSlash[id] = why
 		case matched: // only a record read that matches clears it: one not shown stays bad
 			delete(r.l.BadSlash, id)
 		}
-		// one with no record and no room in the list stays under watch
+		// one without a record stays under watch
 		if _, bad := r.l.BadSlash[id]; !bad && why == "" {
 			delete(r.l.Slashes, id)
 		}
 	}
 	var details map[string]string
 	if bad := unaccepted(r, "fabricated-slash", r.l.BadSlash); len(bad) > 0 {
-		details = map[string]string{"slashIds": idList(bad)}
-		for id := range bad {
-			details[dec(id)] = r.l.BadSlash[id]
-		}
+		details = summary(bad, func(ids map[uint64]bool) map[string]string {
+			out := map[string]string{"slashIds": idList(ids)}
+			for id := range ids {
+				out[dec(id)] = r.l.BadSlash[id]
+			}
+			return out
+		})
 	}
 	out, verr := r.verdictAt("fabricated-slash", true, details)
 	return out, errors.Join(append(errs, verr)...)

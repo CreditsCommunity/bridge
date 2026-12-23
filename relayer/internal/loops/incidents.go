@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -173,20 +174,23 @@ func unaccepted[V any](r *wdRun, check string, list map[uint64]V) map[uint64]boo
 	return out
 }
 
-// keep puts a finding in a list of at most wdBad unaccepted ones: what was accepted stays for good and takes no room.
-func keep[V any](list map[uint64]V, id uint64, v V, accepted map[uint64]bool) {
-	if _, ok := list[id]; !ok {
-		n := 0
-		for k := range list {
-			if !accepted[k] {
-				n++
-			}
-		}
-		if n >= wdBad {
-			return
-		}
+// summary is what a failure says of ids: the lowest wdBad of them, and how many there are.
+func summary(ids map[uint64]bool, details func(map[uint64]bool) map[string]string) map[string]string {
+	lowest := map[uint64]bool{}
+	for _, id := range sortedKeys(ids)[:min(len(ids), wdBad)] {
+		lowest[id] = true
 	}
-	list[id] = v
+	out := details(lowest)
+	out["count"] = strconv.Itoa(len(ids))
+	return out
+}
+
+// inTurn is the first wdPerRun keys of list from *from on, then from the start: the next run goes on after them.
+func inTurn[V any](list map[uint64]V, from *uint64) []uint64 {
+	ids := sortedKeys(list)
+	first, _ := slices.BinarySearch(ids, *from)
+	ids = slices.Concat(ids[first:], ids[:first])
+	return ids[:min(len(ids), wdPerRun)]
 }
 
 // noteIncidents keeps when each finding was first seen and raises the alarm of every acceptance that stands.
@@ -245,7 +249,6 @@ func Incidents(e *Env) ([]Incident, error) {
 	shown := map[string]bool{}
 	for _, check := range sortedKeys(acceptable) {
 		found := acceptable[check](&l)
-		full := openCount(check, found, s) >= wdBad
 		for _, id := range sortedKeys(found) {
 			f, k := found[id], incidentKey(check, id)
 			i := Incident{Check: check, ID: id, Values: f.values, Hash: findingHash(check, id, f.values),
@@ -258,9 +261,6 @@ func Incidents(e *Env) ([]Incident, error) {
 				shown[k] = true
 				i.Reason, i.AcceptedAtMs, i.Accepted = a.Reason, a.AtMs, a.Hash == i.Hash && f.blocked == ""
 			}
-			if full && !i.Accepted {
-				i.Blocked = listFull
-			}
 			out = append(out, i)
 		}
 	}
@@ -271,21 +271,6 @@ func Incidents(e *Env) ([]Incident, error) {
 		}
 	}
 	return out, nil
-}
-
-// listFull is why nothing of a check is accepted while its list has wdBad open records: what did not fit is not
-// listed, and a list worked off would pass over it.
-const listFull = "the list is full: more may exist that are not shown"
-
-// openCount is how many findings of check no acceptance covers.
-func openCount(check string, found map[uint64]finding, s incidentState) (n int) {
-	for id, f := range found {
-		a, ok := s.Accepted[incidentKey(check, id)]
-		if !ok || f.blocked != "" || a.Hash != findingHash(check, id, f.values) {
-			n++
-		}
-	}
-	return n
 }
 
 // FindIncident is the listed finding of check and id.
@@ -313,14 +298,6 @@ func AcceptIncident(e *Env, i Incident, reason string) error {
 		return fmt.Errorf("loops: give a reason of at most %d bytes", maxReason)
 	case i.Blocked != "":
 		return errors.New("loops: " + i.Blocked)
-	}
-	// the list may have filled since i was read
-	now, err := FindIncident(e, i.Check, i.ID)
-	if err != nil {
-		return err
-	}
-	if now.Blocked != "" {
-		return errors.New("loops: " + now.Blocked)
 	}
 	s, err := loadIncidents(e.Store)
 	if err != nil {

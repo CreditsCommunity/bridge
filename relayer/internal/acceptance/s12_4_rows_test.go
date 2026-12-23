@@ -18,6 +18,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 // The rows of the revision 8 table that §12.4 keeps.
@@ -444,4 +445,49 @@ func TestFoundersBelowTwoWhitelistFallback(t *testing.T) {
 	if got := whitelist(); !slices.Equal(got, list) {
 		t.Fatal("not in force", got)
 	}
+}
+
+// §7.10 and item 34, BandDay: with a majority keeping it back the band is held, without decay. A majority that
+// certifies a false one moves it as far as the ratchet lets a day go, and no further.
+func TestBandDayWithheldAndMajorityWithinRatchet(t *testing.T) {
+	t.Parallel()
+	bad := span(3, 7)
+	held := map[int]string{}
+	for _, i := range bad {
+		held[i] = "withhold=BandDay"
+	}
+	c := newCluster(t, options{faults: held})
+	ref := func() units.Price {
+		m, err := c.W.Exchange(0).Market(ctx)
+		must(t, err)
+		return m.Ref
+	}
+	c.run(2)
+	start := ref()
+	for range 40 { // past the idle days, after which an honest band decays
+		c.jump(24 * time.Hour)
+		c.run(3)
+	}
+	if ref() != start || c.applied(cert.BandDay) != 0 {
+		t.Fatal("moved while withheld", start, ref(), c.applied(cert.BandDay))
+	}
+	for _, i := range bad {
+		c.N[i].restartWith("false-cert=BandDay")
+	}
+	c.jump(24 * time.Hour)
+	c.until("the colluders' band day", 30, func() bool { return c.applied(cert.BandDay) > 0 })
+	got := ref()
+	if got <= start {
+		t.Fatal("not moved up", start, got)
+	}
+	for _, i := range bad {
+		c.N[i].restartWith("")
+	}
+	day := uint64(c.W.NowMs()/86_400_000) + 1
+	c.jump(24 * time.Hour)
+	// a day lets the reference double at most; two days, four times
+	far, err := cert.NewBandDay(day, got*5, got*4, got*10)
+	must(t, err)
+	_, err = c.W.Exchange(3).Relay(ctx, c.W.Sign(far, bad...))
+	c.refused(err, "cap")
 }

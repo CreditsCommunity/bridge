@@ -1475,7 +1475,8 @@ also when the bond's wallet is another. Without one the critical `framed-member`
 be read makes no call. An applicant whose Registry wallet is not its bond's fails the B condition.
 
 The watchdog also compares the VaultView that Token, Mint and Bonds hold with the own vault at that hour:
-`vault-view-differs` (critical, no pause).
+`vault-view-differs` (critical, no pause). Only views at most 3 hours old are compared; a view or a vault that cannot
+be read raises `watchdog-unreadable`, and `watchdog-blind` after an hour.
 
 ## Drift check against the real contracts and vault (plan Task 37)
 

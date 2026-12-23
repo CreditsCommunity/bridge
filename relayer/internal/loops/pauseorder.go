@@ -123,7 +123,7 @@ func (e *Env) vaultTurn(ctx context.Context) bool {
 	if e.Vault == nil || e.Finalized == nil {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(ctx, turnLook)
+	ctx, cancel := e.bound(ctx, turnLook)
 	defer cancel()
 	block, now := e.Finalized.Number.Uint64(), e.Finalized.Time
 	paused, full, err := e.Vault.Paused(ctx, block)
@@ -229,7 +229,7 @@ func (e *Env) tokenRank(ctx context.Context, p contracts.PauseState, now int64, 
 	if now == 0 || len(members) == 0 {
 		return 0
 	}
-	ctx, cancel := context.WithTimeout(credits.Urgent(ctx), turnLook)
+	ctx, cancel := e.bound(credits.Urgent(ctx), turnLook)
 	defer cancel()
 	recent, err := e.tokenPausers(ctx, now)
 	if err != nil {

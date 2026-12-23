@@ -3,6 +3,7 @@ package relayer_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/mr-tron/base58"
@@ -470,6 +471,25 @@ func TestIndexReadLaterMarksTheStore(t *testing.T) {
 	g.jump(t, time.Minute)
 	x.cycles(t, 2)
 	if !x.alarm("store-lost") {
+		t.Fatal("alarms", x.r.Alarms())
+	}
+}
+
+// A file of ours over another claim than the one stored says that the store is not all this relayer signed.
+func TestOwnClaimFileOverAnotherClaimMarksTheStore(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	id, _ := claimed(t, g)
+	x := g.Nodes[0]
+	other, err := oldOwnURL{x: x}.Claim(ctx, "", id)
+	must(t, err)
+	// written past the publisher, which would refuse it
+	raw, err := json.Marshal(other)
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(x.tree(), "claims", strconv.FormatUint(id, 10)+".json"), raw, 0o644))
+	x.restart(t)
+	x.cycle(t)
+	if !x.alarm("store-lost") || !x.alarm(loops.AlarmCertConflict) {
 		t.Fatal("alarms", x.r.Alarms())
 	}
 }

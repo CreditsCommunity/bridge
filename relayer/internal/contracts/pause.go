@@ -144,6 +144,8 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 		}
 		delete(w.openBehind, id)
 	}
+	// its rows are not read again: the read is owed, whatever fails before it
+	w.owed = w.owed || len(history.landed) > 0
 	if scanErr != nil && len(triggers) == 0 && !w.owed {
 		return PauseState{}, scanErr
 	}

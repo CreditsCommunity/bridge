@@ -961,7 +961,7 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
   locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
-  good. Keys of a bond ever locked or listed stay forever (M1). **Table stuffing 1a (Task 14, revision 9.11):** when
+  good. Keys of a bond ever listed or slashed stay forever (M1). **Table stuffing 1a (Task 14, revision 9.11):** when
   no key of the wallet is left, the life was never locked and the wallet was never slashed, the wallet record goes if its
   `statusSeq` says no more than `statusFloor`, else its nonce floor and lives are cleared so a full table may evict it (a
   refundable bond recycled through fresh wallets leaves only evictable rows); the lost nonce floor is safe, since a later life

@@ -200,3 +200,50 @@ func (c *cluster) slashOf(wallet [32]byte) (uint64, bool) {
 	}
 	return uint64(b.SlashID), true
 }
+
+// Four colluders certify debits that pay a wallet of theirs: they take at most what is in EXCHANGE for the open
+// credits, the honest three find that Token applied what Exchange did not record and pause, and nothing more is paid.
+func TestTFalseDebitsBoundedByExchange(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	c.fund(user(1), 100*usdc)
+	c.run(30)
+	for _, i := range span(3, 7) {
+		c.N[i].restartWith("false-cert=ExchangeDebits")
+	}
+	thief := [32]byte{31: 0xfd} // the fault's
+	trade := func() {
+		c.W.SetBalance(user(3), 10*cs)
+		_, err := c.W.Ask(user(3), 10*cs, price)
+		must(t, err)
+		_, err = c.W.ToExchange(user(1), 5*usdc, price)
+		must(t, err)
+	}
+	trade()
+	open, err := c.W.Token(0).Accounts(ctx)
+	must(t, err)
+	honest := span(0, 3)
+	c.until("found and paused", 60, func() bool {
+		for _, i := range honest {
+			if !c.N[i].failed("debit-record-differs") {
+				return false
+			}
+		}
+		return c.paused()
+	})
+	taken := c.balance(thief)
+	if taken == 0 || taken > open.Residuals {
+		t.Fatal("taken", taken, "of", open.Residuals)
+	}
+	c.run(10)
+	debits, err := c.W.Token(0).Debits(ctx)
+	must(t, err)
+	_, _ = c.W.ToExchange(user(1), 5*usdc, price) // refused while Token is paused in full
+	c.run(30)
+	after, err := c.W.Token(0).Debits(ctx)
+	must(t, err)
+	if c.balance(thief) != taken || after.Next != debits.Next {
+		t.Fatal("more was paid", c.balance(thief), taken, after.Next, debits.Next)
+	}
+}

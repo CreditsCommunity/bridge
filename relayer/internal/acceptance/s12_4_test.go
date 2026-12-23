@@ -10,6 +10,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 )
 
 // "T − 1 relayers offline: nothing minted, recorded or paid; resumes on return."
@@ -416,6 +417,11 @@ func TestWithheldPerType(t *testing.T) {
 		act func(c *cluster) func() bool
 		// time, if set, lets the days pass that the fact needs
 		time func(c *cluster)
+		// spares are identities in no set; setup prepares the cluster before anything is withheld
+		spares int
+		setup  func(c *cluster)
+		// late, if set, is what the fact still needs once those who withheld are honest again
+		late func(c *cluster)
 	}{
 		{ty: cert.SignerSet, by: four, act: func(c *cluster) func() bool {
 			nonce := c.W.CopyNonce(cert.TargetToken)
@@ -462,7 +468,7 @@ func TestWithheldPerType(t *testing.T) {
 			c.publishFirst(6)
 			return done
 		}},
-		{ty: cert.BandDay, by: four, act: func(c *cluster) func() bool { return more(c, cert.BandDay) },
+		{ty: cert.BandDay, by: four, setup: (*cluster).genesisFiles, act: func(c *cluster) func() bool { return more(c, cert.BandDay) },
 			time: func(c *cluster) {
 				for range 3 {
 					c.jump(24 * time.Hour)
@@ -478,11 +484,43 @@ func TestWithheldPerType(t *testing.T) {
 				c.run(6)
 			}
 		}},
+		{ty: cert.Decision, by: four, act: func(c *cluster) func() bool {
+			done := more(c, cert.Decision)
+			c.decideAdmit("9.9.9")
+			return done
+		}},
+		{ty: cert.VoteOutcome, by: four, spares: 1, act: func(c *cluster) func() bool {
+			done := more(c, cert.VoteOutcome)
+			id := c.apply(7)
+			c.run(10)
+			for i := range c.N {
+				if _, decided, err := c.W.Tally(0).VoteOutcome(ctx, id); err == nil && !decided {
+					c.do(i, control.Op{Kind: "vote-application", ID: id, Yes: true})
+				}
+			}
+			return done
+		}, time: func(c *cluster) {
+			c.jump(14*24*time.Hour + time.Hour)
+			c.run(10)
+		}},
+		{ty: cert.RelayerFlag, by: four, act: func(c *cluster) func() bool {
+			done := more(c, cert.RelayerFlag)
+			c.unfoundedPause(1)
+			return done
+		}},
+		// lists are signed in the first day of a week and relayed once it has ended
+		{ty: cert.Payees, by: four, setup: (*cluster).rewardsSetup, act: func(c *cluster) func() bool {
+			c.week() // the lists of the week before were signed by all
+			return more(c, cert.Payees)
+		}, time: (*cluster).week, late: (*cluster).week},
 	}
 	for _, x := range cases {
 		t.Run(x.ty.Name(), func(t *testing.T) {
 			t.Parallel()
-			c := newCluster(t, options{})
+			c := newCluster(t, options{Options: sim.Options{Spares: x.spares}})
+			if x.setup != nil {
+				x.setup(c)
+			}
 			c.run(2)
 			c.fund(user(1), 100*usdc)
 			c.run(30) // the conversion of the deposit has bought or returned
@@ -517,7 +555,11 @@ func TestWithheldPerType(t *testing.T) {
 				c.N[i].restartWith("")
 			}
 			if x.time != nil {
+				c.run(6) // what is signed within a week is signed before it ends
 				x.time(c)
+			}
+			if x.late != nil {
+				x.late(c)
 			}
 			c.until("applied once released", 60, done)
 		})

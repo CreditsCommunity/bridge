@@ -56,12 +56,12 @@ func TestStrangersRowsDoNotHideAMint(t *testing.T) {
 
 type pauseToken struct {
 	contracts.Token
-	sent int
-	err  error
+	sent         int
+	err, readErr error
 }
 
 func (p *pauseToken) Pause(context.Context) (contracts.PauseState, error) {
-	return contracts.PauseState{}, nil
+	return contracts.PauseState{}, p.readErr
 }
 
 func (p *pauseToken) PauseCall(context.Context, string) error { p.sent++; return p.err }

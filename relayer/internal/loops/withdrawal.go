@@ -604,6 +604,10 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 			e.log().Info("withdrawal waits", "withdrawalId", w.ID, "why", err)
 			return false, nil
 		}
+		// Prior may have taken the claim back from a file: it is then stored, without its block
+		if signed, ok, err = e.Store.SignedWithdrawal(w.ID); err != nil {
+			return false, fmt.Errorf("loops: withdrawal %d: %w", w.ID, err)
+		}
 	}
 	if !ok {
 		block, err := e.Chain.Block(ctx, seq)

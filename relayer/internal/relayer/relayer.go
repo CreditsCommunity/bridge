@@ -153,6 +153,8 @@ type Relayer struct {
 	// go on with.
 	attempted time.Time
 	postScan  *publish.PostScan
+	// indexRead says that this process has read the own claim index.
+	indexRead atomic.Bool
 	// posted are the signatures this node wallet posted, by subject; away the peers that did not answer, until when.
 	// Both are under mu.
 	posted map[string][65]byte
@@ -412,6 +414,9 @@ func (r *Relayer) wire() {
 	arch := plain("Archive", nil)
 	arch.run = func(ctx context.Context) error {
 		err := r.arch.Step(ctx, arch.env.Health)
+		if !r.indexRead.Load() && !r.watchOnly.Load() {
+			err = errors.Join(err, r.readIndex(ctx))
+		}
 		p := r.arch.Progress()
 		r.mu.Lock()
 		r.progress = p

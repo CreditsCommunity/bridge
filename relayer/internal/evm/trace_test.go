@@ -349,7 +349,7 @@ func TestTraceValuesAreLimitedAndTheRestSkipped(t *testing.T) {
 		want   error
 	}{
 		"output":      {root(`"output":"`+long+`"`, `"revertReason":"a \" quote `+long+`"`), nil},
-		"other value": {root(`"logs":[{"data":"`+long+`","topics":["0x01"]}]`), nil},
+		"other value": {root(`"logs":[{"data":"` + long + `","topics":["0x01"]}]`), nil},
 		"input":       {root(calls(frame("CALL", traceWrap, traceVault, long))), ErrTraceTooLarge},
 		"a long list": {root(`"logs":["` + long + `"]`), ErrTraceTooLarge},
 	} {

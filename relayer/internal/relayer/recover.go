@@ -9,6 +9,7 @@ package relayer
 //   - the mark store-lost stays in the store for its whole life. It is set by a first start that finds, or cannot
 //     rule out, a trace of this signer, as soon as anything of this relayer is found outside that the store lacks,
 //     and by the operator. The program never clears it;
+//   - until the own claim index has been read once by this process, every first signature goes as with the mark;
 //   - with the mark, a first signature also needs "not there" from the own public URL and from Registry's posts, and
 //     is not made for what its contracts show as applied. Peers are read for what they hold of this relayer only:
 //     they publish their own signatures, so their "not there" says nothing.
@@ -406,7 +407,15 @@ func (r *Relayer) listed(ctx context.Context) ([]uint64, error) {
 	return append(ids, served...), nil
 }
 
-// readIndex marks the store when an index lists a claim it does not hold, with its file or without.
+// marked says that a first signature is asked for outside: the store carries the mark, or what the own claim index
+// lists is not yet known, and so neither is whether it lacks something.
+func (r *Relayer) marked() (bool, error) {
+	lost, err := r.d.Store.Flag(FlagStoreLost)
+	return lost || !r.indexRead.Load(), err
+}
+
+// readIndex marks the store when an index lists a claim it does not hold, with its file or without. Until it has
+// been read, each cycle tries again.
 func (r *Relayer) readIndex(ctx context.Context) error {
 	ids, listErr := r.listed(ctx)
 	for _, id := range ids {
@@ -418,6 +427,9 @@ func (r *Relayer) readIndex(ctx context.Context) error {
 			}
 			break
 		}
+	}
+	if listErr == nil {
+		r.indexRead.Store(true)
 	}
 	return listErr
 }
@@ -524,8 +536,8 @@ func (r *Relayer) outside(ctx context.Context, what string, want [32]byte, read 
 	if found, err := judge(read(ctx, ownDir{r.d.Pub}, "")); found || err != nil {
 		return found, err
 	}
-	lost, err := r.d.Store.Flag(FlagStoreLost)
-	if err != nil || !lost {
+	marked, err := r.marked()
+	if err != nil || !marked {
 		return false, err
 	}
 	url, err := r.ownURL()
@@ -611,7 +623,7 @@ func (r *Relayer) applied(ctx context.Context, f cert.Fact) bool {
 
 // prior is asked before the first signature of a certificate's key.
 func (r *Relayer) prior(ctx context.Context, f cert.Fact) error {
-	lost, err := r.d.Store.Flag(FlagStoreLost)
+	lost, err := r.marked()
 	if err != nil {
 		return err
 	}
@@ -656,8 +668,8 @@ func (r *Relayer) priorClaim(ctx context.Context, c eip712.Claim) error {
 	if found || err != nil {
 		return err
 	}
-	lost, err := r.d.Store.Flag(FlagStoreLost)
-	if err != nil || !lost {
+	marked, err := r.marked()
+	if err != nil || !marked {
 		return err
 	}
 	ids, err := r.listed(ctx)

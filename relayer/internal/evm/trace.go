@@ -4,6 +4,7 @@
 package evm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -48,13 +50,19 @@ var (
 	ErrTraceTooLarge = errors.New("evm: the trace is too large")
 )
 
-// maxTraceBytes bounds one answer: a block's gas buys about 400,000 small calls, some 130 MB.
-var maxTraceBytes int64 = 512 << 20
+// maxTraceBytes bounds one answer to what can be read in time: a block of ordinary calls traces to a few MB.
+// maxTraceValue bounds each value that is held; the others are dropped as they come.
+var (
+	maxTraceBytes int64 = 64 << 20
+	maxTraceValue       = 8 << 20
+)
 
 const (
 	maxTraceDepth = 1024 // the EVM's
 	// maxVaultCalls bounds what is kept of a trace: a claim costs over 50,000 gas, so a block has fewer.
 	maxVaultCalls = 1024
+	// traceTries bounds how often the trace of one transaction is read and found too large.
+	traceTries = 3
 )
 
 type traceable interface {
@@ -86,17 +94,74 @@ func (s *rpcSource) TraceTransaction(ctx context.Context, tx common.Hash, read f
 	case code != http.StatusOK:
 		return fail(resp.Status)
 	}
-	dec := json.NewDecoder(&limitBody{resp.Body, maxTraceBytes})
+	dec := json.NewDecoder(&skimmer{r: bufio.NewReader(&limitBody{resp.Body, maxTraceBytes})})
 	err = readAnswer(dec, read)
 	switch {
+	// the body did not come in time
+	case err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)):
+		return ErrTraceTooLarge
 	case err == nil || errors.Is(err, ErrNoTrace) || errors.Is(err, ErrBadData) || errors.Is(err, errPassingRPC):
 		return err
-	case errors.Is(err, errTooLarge):
+	case errors.Is(err, errTooLarge) || errors.Is(err, ErrTraceTooLarge):
 		return ErrTraceTooLarge
 	case cutShort(err):
 		return fmt.Errorf("%w: trace cut short or not JSON", ErrBadData)
 	}
 	return fail("answer not read")
+}
+
+// skimmer passes a JSON text on, with the string values that are not read left empty, so that they are never held.
+// A value or a name longer than maxTraceValue ends it with ErrTraceTooLarge.
+type skimmer struct {
+	r                 *bufio.Reader
+	in, escaped, skip bool
+	name              bool // the string read is not a value after a colon: it may be a member's name
+	last              byte // the last byte outside a string that is not space
+	key               []byte
+	length            int
+}
+
+func (s *skimmer) Read(p []byte) (n int, err error) {
+	for n < len(p) {
+		if n > 0 && s.r.Buffered() == 0 {
+			return n, nil
+		}
+		c, err := s.r.ReadByte()
+		if err != nil {
+			return n, err
+		}
+		switch {
+		case s.in && !s.escaped && c == '"':
+			s.in, s.skip, s.last = false, false, c
+		case s.in:
+			s.escaped = !s.escaped && c == '\\'
+			if s.skip {
+				continue
+			}
+			if s.length++; s.length > maxTraceValue {
+				return n, ErrTraceTooLarge
+			}
+			if s.name && len(s.key) < 16 {
+				s.key = append(s.key, c)
+			}
+		case c == '"':
+			s.in, s.length, s.name = true, 0, s.last != ':'
+			switch string(s.key) {
+			case "type", "from", "to", "input", "error", "jsonrpc", "message":
+				s.skip = false
+			default:
+				s.skip = !s.name
+			}
+			if s.name {
+				s.key = s.key[:0]
+			}
+		case c != ' ' && c != '\t' && c != '\n' && c != '\r':
+			s.last = c
+		}
+		p[n] = c
+		n++
+	}
+	return n, nil
 }
 
 // cutShort says that the answer ended early or is not JSON.
@@ -170,8 +235,11 @@ type Tracer struct {
 	// trustOne takes one source's trace without a second: a lying one can hide a call, and frame nobody.
 	trustOne bool
 	log      *slog.Logger
+	// timeout bounds one reading of a trace.
+	timeout time.Duration
 
 	mu     sync.Mutex
+	large  map[common.Hash]int // readings that were too large
 	alarms map[string]bool
 }
 
@@ -180,8 +248,8 @@ func NewTracer(sources []Source, vault common.Address, trustOne bool, log *slog.
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Tracer{sources: slices.Clone(sources), vault: vault, trustOne: trustOne, log: log,
-		alarms: map[string]bool{}}
+	return &Tracer{sources: slices.Clone(sources), vault: vault, trustOne: trustOne, log: log, timeout: callTimeout,
+		large: map[common.Hash]int{}, alarms: map[string]bool{}}
 }
 
 // Alarms are the alarms that stand: each until a later transaction no longer gives its cause.
@@ -207,7 +275,7 @@ func (x *Tracer) set(name string, on bool) {
 // them alike. Else the one frame is the transaction itself, whose input only hints at what was called. An error says to
 // ask again later.
 func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, httpTimeout)
+	ctx, cancel := context.WithTimeout(ctx, x.timeout)
 	defer cancel()
 	tx, err := x.transaction(ctx, hash)
 	if err != nil {
@@ -218,6 +286,13 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 		hint[0].Contract = *to
 	}
 
+	x.mu.Lock()
+	tried := x.large[hash]
+	x.mu.Unlock()
+	if tried >= traceTries {
+		x.set(AlarmTraceTooLarge, true)
+		return hint, false, nil
+	}
 	type answer struct {
 		calls []Frame
 		err   error
@@ -274,7 +349,10 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 	case failed != nil:
 		return nil, false, fmt.Errorf("evm: trace: %w", failed)
 	case large != nil:
-		x.log.Error("alarm "+AlarmTraceTooLarge, "tx", hash)
+		x.mu.Lock()
+		x.large[hash]++
+		x.mu.Unlock()
+		x.log.Error("alarm "+AlarmTraceTooLarge, "tx", hash, "try", tried+1)
 		x.set(AlarmTraceTooLarge, true)
 		return hint, false, nil
 	}
@@ -326,7 +404,7 @@ func parseTrace(dec *json.Decoder, tx *types.Transaction, vault common.Address) 
 			if err != nil {
 				return out, err
 			}
-			var into any = new(json.RawMessage)
+			var into any
 			switch key {
 			case "type":
 				into = &f.typ
@@ -363,7 +441,12 @@ func parseTrace(dec *json.Decoder, tx *types.Transaction, vault common.Address) 
 				}
 				continue
 			}
-			if err := dec.Decode(into); err != nil {
+			if into == nil {
+				err = skip(dec)
+			} else {
+				err = dec.Decode(into)
+			}
+			if err != nil {
 				return out, err
 			}
 		}
@@ -425,6 +508,25 @@ func parseTrace(dec *json.Decoder, tx *types.Transaction, vault common.Address) 
 		return nil, fmt.Errorf("%w: trace with too many calls of the vault", ErrBadData)
 	}
 	return root.calls, nil
+}
+
+// skip reads past one value a token at a time.
+func skip(dec *json.Decoder) error {
+	for depth := 0; ; {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch t {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+		if depth <= 0 {
+			return nil
+		}
+	}
 }
 
 // precompile says that a is one of the chain's built-in contracts (0x01 to 0x1ff).

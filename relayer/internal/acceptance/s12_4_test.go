@@ -468,7 +468,7 @@ func TestWithheldPerType(t *testing.T) {
 			c.publishFirst(6)
 			return done
 		}},
-		{ty: cert.BandDay, by: four, setup: (*cluster).genesisFiles, act: func(c *cluster) func() bool { return more(c, cert.BandDay) },
+		{ty: cert.BandDay, by: four, act: func(c *cluster) func() bool { return more(c, cert.BandDay) },
 			time: func(c *cluster) {
 				for range 3 {
 					c.jump(24 * time.Hour)
@@ -509,10 +509,26 @@ func TestWithheldPerType(t *testing.T) {
 			return done
 		}},
 		// lists are signed in the first day of a week and relayed once it has ended
-		{ty: cert.Payees, by: four, setup: (*cluster).rewardsSetup, act: func(c *cluster) func() bool {
+		{ty: cert.Payees, by: four, setup: (*cluster).donors, act: func(c *cluster) func() bool {
 			c.week() // the lists of the week before were signed by all
 			return more(c, cert.Payees)
 		}, time: (*cluster).week, late: (*cluster).week},
+		{ty: cert.ConditionsDay, by: four, setup: (*cluster).backed, act: func(c *cluster) func() bool {
+			done := more(c, cert.ConditionsDay)
+			c.live(50) // Attest lists a day from the second one on
+			return done
+		}, time: func(c *cluster) { c.live(24) }},
+		// a payout needs a week lived: Rewards pays nobody whose hours it did not see
+		{ty: cert.Participation, by: four, setup: (*cluster).donors, act: func(c *cluster) func() bool {
+			done := more(c, cert.Participation)
+			c.closeWeek()
+			return done
+		}},
+		{ty: cert.Payout, by: four, setup: (*cluster).donors, act: func(c *cluster) func() bool {
+			done := more(c, cert.Payout)
+			c.closeWeek()
+			return done
+		}},
 	}
 	for _, x := range cases {
 		t.Run(x.ty.Name(), func(t *testing.T) {

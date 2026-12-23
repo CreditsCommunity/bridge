@@ -92,6 +92,18 @@ func (c *cluster) donors() {
 	}
 }
 
+// backed gives every relayer the delegations the conditions ask of it.
+func (c *cluster) backed() {
+	for _, id := range c.W.Identities {
+		var ds []credits.Delegation
+		for i, sum := range []units.CS{300_000, 200_000} {
+			ds = append(ds, credits.Delegation{From: [32]byte{0: 0xd0, 31: byte(i)}, Sum: sum * 1_000_000,
+				ValidUntil: c.W.NowMs()/1000 + 365*86400, FromTime: 1, Coeff: 4})
+		}
+		c.W.SetDelegations(id.NodeWallet, ds)
+	}
+}
+
 // week lets a week go by, a few cycles at a time.
 func (c *cluster) week() {
 	c.t.Helper()
@@ -99,7 +111,19 @@ func (c *cluster) week() {
 	c.run(10)
 }
 
-func (c *cluster) rewardsSetup() {
-	c.genesisFiles() // a reward step needs the genesis time
-	c.donors()
+// live is n hours lived: every relayer cycles once an hour, so that what is reported by the hour is there.
+func (c *cluster) live(n int) {
+	c.t.Helper()
+	for range n {
+		c.jump(time.Hour - round)
+		c.step()
+	}
+}
+
+// closeWeek lives the week that runs and goes past the two days Rewards waits before it closes it.
+func (c *cluster) closeWeek() {
+	c.t.Helper()
+	c.live(7 * 24)
+	c.jump(2*24*time.Hour + time.Hour)
+	c.run(20)
 }

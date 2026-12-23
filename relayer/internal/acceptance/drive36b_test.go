@@ -6,7 +6,6 @@ package acceptance_test
 
 import (
 	"bytes"
-	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"math/big"
 	"slices"
 	"strings"
@@ -197,20 +196,6 @@ func bindArgs(c *cluster, node [32]byte, evmWallet common.Address, key *keys.ECK
 	must(c.t, err)
 	return contracts.BindArgs{NodeWallet: node, EvmWallet: evmWallet, EvmSigner: key.Address(), CsReturn: ret,
 		Nonce: nonce, WalletSig: ws, SignerSig: ss[:]}
-}
-
-// genesisFiles gives every relayer the file of the genesis, which a real one has of its own signature or from a member:
-// this harness's genesis is relayed by the world. BandStep and the rewards need its T0.
-func (c *cluster) genesisFiles() {
-	c.t.Helper()
-	f := c.W.GenesisFact()
-	hash := f.StructHash(c.W.Bridge())
-	for _, x := range c.N {
-		sig := c.W.Sign(f, x.i).Sigs[0]
-		must(c.t, x.pub.PutCert(publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
-			Fields: f.FieldsText(), Payload: f.Payload, Signer: c.W.Identities[x.i].Signer.Address().Hex(),
-			Signature: hexutil.Encode(sig[:])}))
-	}
 }
 
 // checks are the checks relayer i's watchdog found failed, for a failure's message.

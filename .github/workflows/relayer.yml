@@ -93,7 +93,12 @@ jobs:
       matrix:
         include:
           - group: withheld
-            tests: -run 'Withheld|NMinus'
+            tests: -run 'Withheld|NMinus' -skip 'WithheldPerType'
+          - group: withheld-types
+            tests: -run 'WithheldPerType' -skip 'WithheldPerType/^(Payout|Participation|ConditionsDay)$'
+          # the three types that need a week or two days lived hour by hour
+          - group: withheld-weekly
+            tests: -run 'WithheldPerType/^(Payout|Participation|ConditionsDay)$'
           - group: slashing
             tests: -run 'Slash|Coalition|FalseClaim' -skip 'Withheld|NMinus'
           - group: load

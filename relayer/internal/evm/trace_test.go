@@ -25,8 +25,8 @@ var (
 	traceTx    = types.NewTx(&types.LegacyTx{To: &traceWrap, Data: []byte{0xde, 0xad}})
 )
 
-// frame is one frame of callTracer's answer.
-func frame(typ string, from, to common.Address, input string, more ...string) string {
+// traceFrame is one frame of callTracer's answer.
+func traceFrame(typ string, from, to common.Address, input string, more ...string) string {
 	s := `{"type":"` + typ + `","from":"` + from.Hex() + `","to":"` + to.Hex() + `","gas":"0x1","gasUsed":"0x1",` +
 		`"input":"` + input + `"`
 	for _, m := range more {
@@ -37,7 +37,7 @@ func frame(typ string, from, to common.Address, input string, more ...string) st
 
 func calls(f ...string) string { return `"calls":[` + strings.Join(f, ",") + `]` }
 
-func root(more ...string) string { return frame("CALL", traceOther, traceWrap, "0xdead", more...) }
+func root(more ...string) string { return traceFrame("CALL", traceOther, traceWrap, "0xdead", more...) }
 
 // traceSource answers with a fixed trace; the rest of Source is not asked.
 type traceSource struct {
@@ -117,9 +117,9 @@ func hinted(t *testing.T, f []Frame, ok bool) {
 // Only the calls of the vault that were not undone are kept.
 func TestTraceNestedCall(t *testing.T) {
 	f, ok, alarms := traced(t, root(calls(
-		frame("CALL", traceWrap, traceOther, "0x01", calls(frame("CALL", traceOther, traceVault, "0x03"))),
-		frame("STATICCALL", traceWrap, traceVault, "0x04"),
-		frame("CALL", traceWrap, traceVault, "0x02"))))
+		traceFrame("CALL", traceWrap, traceOther, "0x01", calls(traceFrame("CALL", traceOther, traceVault, "0x03"))),
+		traceFrame("STATICCALL", traceWrap, traceVault, "0x04"),
+		traceFrame("CALL", traceWrap, traceVault, "0x02"))))
 	want(t, f, ok, "CALL aa 03", "CALL aa 02")
 	if len(alarms) != 0 {
 		t.Fatal(alarms)
@@ -129,21 +129,21 @@ func TestTraceNestedCall(t *testing.T) {
 // A DELEGATECALL or CALLCODE to the vault runs as the caller: it is not a call of the vault.
 func TestTraceDelegateCallDecoy(t *testing.T) {
 	f, ok, _ := traced(t, root(calls(
-		frame("DELEGATECALL", traceWrap, traceVault, "0x01",
-			calls(frame("DELEGATECALL", traceWrap, traceOther, "0x02"), frame("CALL", traceWrap, traceVault, "0x03"))),
-		frame("CALLCODE", traceWrap, traceVault, "0x04"))))
+		traceFrame("DELEGATECALL", traceWrap, traceVault, "0x01",
+			calls(traceFrame("DELEGATECALL", traceWrap, traceOther, "0x02"), traceFrame("CALL", traceWrap, traceVault, "0x03"))),
+		traceFrame("CALLCODE", traceWrap, traceVault, "0x04"))))
 	want(t, f, ok, "CALL aa 03")
 }
 
 // Nothing under a frame that failed counts, whatever it looks like.
 func TestTraceRevertedParent(t *testing.T) {
 	f, ok, _ := traced(t, root(calls(
-		frame("CALL", traceWrap, traceOther, "0x01", `"error":"execution reverted"`, calls(
-			frame("CALL", traceOther, traceVault, "0x02"),
-			frame("CALL", traceVault, traceVault, "0x05"),
+		traceFrame("CALL", traceWrap, traceOther, "0x01", `"error":"execution reverted"`, calls(
+			traceFrame("CALL", traceOther, traceVault, "0x02"),
+			traceFrame("CALL", traceVault, traceVault, "0x05"),
 			`{"type":"MAGIC"}`)),
 		`{"type":"CREATE","from":"`+traceWrap.Hex()+`","input":"0x60","error":"out of gas"}`,
-		frame("CALL", traceWrap, traceVault, "0x04"))))
+		traceFrame("CALL", traceWrap, traceVault, "0x04"))))
 	want(t, f, ok, "CALL aa 04")
 }
 
@@ -152,14 +152,14 @@ func TestTraceFramesThatAreIgnored(t *testing.T) {
 	f, ok, _ := traced(t, root(calls(
 		`{"type":"SELFDESTRUCT"}`,
 		`{"type":"STATICCALL","to":"0x0000000000000000000000000000000000000001"}`,
-		frame("CALL", traceWrap, traceVault, "0x02"))))
+		traceFrame("CALL", traceWrap, traceVault, "0x02"))))
 	want(t, f, ok, "CALL aa 02")
 }
 
 // A contract that claims while it is created: the root is a CREATE of the transaction's input.
 func TestTraceOfACreation(t *testing.T) {
 	tx := types.NewTx(&types.LegacyTx{Data: []byte{0x60, 0x80}})
-	raw := frame("CREATE", traceOther, traceWrap, "0x6080", calls(frame("CALL", traceWrap, traceVault, "0x02")))
+	raw := traceFrame("CREATE", traceOther, traceWrap, "0x6080", calls(traceFrame("CALL", traceWrap, traceVault, "0x02")))
 	source := traceSource{raw: raw, tx: tx}
 	x := tracer(false, source, source)
 	f, ok, err := x.Calls(context.Background(), tx.Hash())
@@ -171,35 +171,35 @@ func TestTraceOfACreation(t *testing.T) {
 
 // Padding frames and depth do not make a trace unusable.
 func TestTraceDeepAndWide(t *testing.T) {
-	deep := frame("CALL", traceWrap, traceVault, "0x07")
+	deep := traceFrame("CALL", traceWrap, traceVault, "0x07")
 	for range 1000 {
-		deep = frame("CALL", traceWrap, traceWrap, "0x", calls(deep))
+		deep = traceFrame("CALL", traceWrap, traceWrap, "0x", calls(deep))
 	}
-	pad := strings.Repeat(frame("CALL", traceWrap, traceOther, "0x01")+",", 6000)
+	pad := strings.Repeat(traceFrame("CALL", traceWrap, traceOther, "0x01")+",", 6000)
 	f, ok, _ := traced(t, root(`"calls":[`+pad+deep+`]`))
 	want(t, f, ok, "CALL aa 07")
 }
 
 func TestTraceThatIsNotOne(t *testing.T) {
-	whole := root(calls(frame("CALL", traceWrap, traceVault, "0x01")))
-	deep := frame("CALL", traceWrap, traceWrap, "0x")
+	whole := root(calls(traceFrame("CALL", traceWrap, traceVault, "0x01")))
+	deep := traceFrame("CALL", traceWrap, traceWrap, "0x")
 	for range maxTraceDepth + 1 {
-		deep = frame("CALL", traceWrap, traceWrap, "0x", calls(deep))
+		deep = traceFrame("CALL", traceWrap, traceWrap, "0x", calls(deep))
 	}
 	for name, raw := range map[string]string{
 		"truncated":      whole[:len(whole)-20],
 		"no type":        root(calls(`{"from":"` + traceWrap.Hex() + `","to":"` + traceVault.Hex() + `","input":"0x01"}`)),
-		"unknown type":   root(calls(frame("MAGIC", traceWrap, traceVault, "0x01"))),
+		"unknown type":   root(calls(traceFrame("MAGIC", traceWrap, traceVault, "0x01"))),
 		"no to":          root(calls(`{"type":"CALL","input":"0x01"}`)),
 		"no input":       root(calls(`{"type":"CALL","to":"` + traceVault.Hex() + `"}`)),
 		"null frame":     root(calls(`null`)),
-		"not the tx":     frame("CALL", traceOther, traceWrap, "0xbeef"),
-		"not its callee": frame("CALL", traceOther, traceVault, "0xdead"),
+		"not the tx":     traceFrame("CALL", traceOther, traceWrap, "0xbeef"),
+		"not its callee": traceFrame("CALL", traceOther, traceVault, "0xdead"),
 		"failed root":    root(`"error":"execution reverted"`),
-		"another caller": root(calls(frame("CALL", traceOther, traceVault, "0x01"))),
+		"another caller": root(calls(traceFrame("CALL", traceOther, traceVault, "0x01"))),
 		"null":           "null",
 		"too deep":       root(calls(deep)),
-		"too many":       root(`"calls":[` + strings.Repeat(frame("CALL", traceWrap, traceVault, "0x01")+",", maxVaultCalls) + frame("CALL", traceWrap, traceVault, "0x01") + `]`),
+		"too many":       root(`"calls":[` + strings.Repeat(traceFrame("CALL", traceWrap, traceVault, "0x01")+",", maxVaultCalls) + traceFrame("CALL", traceWrap, traceVault, "0x01") + `]`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, ok, _ := traced(t, raw)
@@ -209,8 +209,8 @@ func TestTraceThatIsNotOne(t *testing.T) {
 }
 
 func TestTraceSourcesThatDiffer(t *testing.T) {
-	a := traceSource{raw: root(calls(frame("CALL", traceWrap, traceVault, "0x01")))}
-	b := traceSource{raw: root(calls(frame("CALL", traceWrap, traceVault, "0x02")))}
+	a := traceSource{raw: root(calls(traceFrame("CALL", traceWrap, traceVault, "0x01")))}
+	b := traceSource{raw: root(calls(traceFrame("CALL", traceWrap, traceVault, "0x02")))}
 	f, ok, alarms := ask2(t, tracer(false, a, b))
 	hinted(t, f, ok)
 	if !slices.Equal(alarms, []string{AlarmTraceDisagree}) {
@@ -225,7 +225,7 @@ func TestTraceSourcesThatDiffer(t *testing.T) {
 }
 
 func TestTraceNeedsTwoSources(t *testing.T) {
-	one := traceSource{raw: root(calls(frame("CALL", traceWrap, traceVault, "0x01")))}
+	one := traceSource{raw: root(calls(traceFrame("CALL", traceWrap, traceVault, "0x01")))}
 	for _, sources := range [][]Source{{noTracer{}, traceSource{err: ErrNoTrace}}, {one, noTracer{}}} {
 		f, ok, alarms := ask2(t, tracer(false, sources...))
 		hinted(t, f, ok)
@@ -352,7 +352,7 @@ func TestTraceValuesAreLimitedAndTheRestSkipped(t *testing.T) {
 	}{
 		"output":      {root(`"output":"`+long+`"`, `"revertReason":"a \" quote `+long+`"`), nil},
 		"other value": {root(`"logs":[{"data":"` + long + `","topics":["0x01"]}]`), nil},
-		"input":       {root(calls(frame("CALL", traceWrap, traceVault, long))), ErrTraceTooLarge},
+		"input":       {root(calls(traceFrame("CALL", traceWrap, traceVault, long))), ErrTraceTooLarge},
 		"a long list": {root(`"logs":["` + long + `"]`), ErrTraceTooLarge},
 	} {
 		t.Run(name, func(t *testing.T) {

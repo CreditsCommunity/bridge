@@ -3,6 +3,7 @@ package relayer
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,9 +48,9 @@ func TestPeerThatHangsIsLeftAlone(t *testing.T) {
 	clk := &clock.Fake{T: time.Unix(1_800_000_000, 0)}
 	r := &Relayer{d: Deps{Clock: clk, Signer: &keys.ECKey{}}, away: map[string]time.Time{},
 		members: map[common.Address]string{{1}: "https://deaf.example"}}
-	asked := 0
+	asked := new(atomic.Int32) // the reader runs on its own goroutine
 	read := func(ctx context.Context, _ files, _ string) (seen, error) {
-		asked++
+		asked.Add(1)
 		<-ctx.Done()
 		return seen{}, ctx.Err()
 	}
@@ -60,12 +61,12 @@ func TestPeerThatHangsIsLeftAlone(t *testing.T) {
 	}
 	start = time.Now()
 	r.fromPeers(context.Background(), read)
-	if time.Since(start) > time.Second || asked != 1 {
-		t.Fatal("asked again", asked)
+	if time.Since(start) > time.Second || asked.Load() != 1 {
+		t.Fatal("asked again", asked.Load())
 	}
 	clk.Advance(peerAway + time.Second)
 	r.fromPeers(context.Background(), read)
-	if asked != 2 {
-		t.Fatal("never asked again", asked)
+	if asked.Load() != 2 {
+		t.Fatal("never asked again", asked.Load())
 	}
 }

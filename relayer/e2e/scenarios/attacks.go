@@ -152,7 +152,7 @@ func appliedOnItsTargets(ctx context.Context, e *harness.Env, t cert.Type) error
 		}
 		for _, target := range cert.Targets(cert.Fact{Type: t}) {
 			done := false
-			for _, key := range published[t] {
+			for key := range published[t] {
 				cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
 				if err != nil {
 					return false, err

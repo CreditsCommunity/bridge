@@ -173,6 +173,7 @@ func churnThreads() {
 					close(done)
 				}()
 				<-done
+				time.Sleep(200 * time.Microsecond) // else the threads pile up faster than the kernel ends them
 			}
 		}()
 	}

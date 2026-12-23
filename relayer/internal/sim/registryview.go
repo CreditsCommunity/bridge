@@ -262,8 +262,17 @@ func (v *registryView) Post(_ context.Context, t cert.Type, key string, sig [65]
 	if t < 0 || int(t) >= len(cert.TypeStrings) {
 		return fmt.Errorf("sim: certificate type %s", strconv.Itoa(int(t)))
 	}
-	params := []*general.Variant{credits.VString(t.Name()), credits.VString(key), sigParam(sig[:])}
+	return v.post(t.Name(), key, sig)
+}
+
+// PostRaw is relayer i's call of Registry's post with any type name, as anybody can make it.
+func (w *World) PostRaw(i int, typ, key string, sig [65]byte) error {
+	return (&registryView{contractView{w, i, cert.TargetRegistry}}).post(typ, key, sig)
+}
+
+func (v *registryView) post(typ, key string, sig [65]byte) error {
+	params := []*general.Variant{credits.VString(typ), credits.VString(key), sigParam(sig[:])}
 	defer v.lock()()
 	// post does no lazy work and records nothing: the call in the history carries the signature
-	return v.send("post", params, func(_ *callCtx, x model) { x.(*registryModel).post(t.Name(), key) })
+	return v.send("post", params, func(_ *callCtx, x model) { x.(*registryModel).post(typ, key) })
 }

@@ -933,34 +933,6 @@ copy attests. A value that cannot be read (a source of ours or a candidate's nod
 A `post` of a signature whose outcome is unknown or refused is made again when Registry's history, read to its end 10
 minutes later, does not show it: three times in all.
 
-## Gov decisions, vault updates and the submitter
-
-`loops.DecisionStep`, `loops.UpdatesStep` and `loops.SubmitterStep` (and `loops.PauseStep` for the watchdog) are run
-every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
-
-- **Decisions.** `getDecision` is read from `CurProposalScan` to Gov's `nextId` (a bounded number a step); `getProposal`
-  (paid) is read once per executed proposal. A proposal whose votes are short for Gov's copy of now, or which Gov no
-  longer shows, is left unsigned and read again. The per-kind checks of the Certificate duties table follow. A decision
-  signed at 14 days or later raises `decision-expired` with the `relayer ctl propose` command. `bondRelease` refused by
-  Bonds is sent again hourly.
-- **Uphold.** For every appealed slash (Bonds' `getSlash`) whose false-claim record is in Custody or in the archive,
-  the relayer proposes (if nobody did), votes and executes the `uphold`.
-- **Vault actions.** `getApproved` in per-kind `seq` order, one vault nonce at a time. Every signature is an update file
-  (`updates/<kind>-<nonce>.json`), also the one of a signer set; `loops.SignAndPublish` is what the CLI uses.
-- **Submitter.** Sends what reached its signatures after a random 0-120 s, from the next nonce of the vault. Below
-  `min_submitter_pol` it raises `pol-low`; below an estimated cost it waits. It refreshes the pause state every cycle
-  and sends `pokePending` as soon as a pending change matures.
-- **Restarts.** Give `evm.NewSubmitterWithLog` the log `loops.NewSentLog(store)`: it keeps the sent transactions and the
-  last agreed pause state.
-
-### Pause interface (for the watchdog)
-
-`loops.PauseStep(ctx, env, wanted)`: call it every cycle, `wanted` true while a reason to pause stands. It signs one
-pause at a time, only when the vault allows this relayer one (member; not paused, or not yet a pauser of the episode;
-cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
-the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
-for the balance.
-
 ## Watchdog
 
 `loops.WatchdogStep` runs right after `Env.Refresh` (spec 7.5). `Env.WatchdogOK` is true only after a run in which
@@ -1205,10 +1177,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
 | `bond-withdrawable` | Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once. If you were expelled (you did not leave yourself), run `relayer ctl leave` then `relayer ctl withdraw-bond`, one right after the other; Registry refuses its half of the leave, Bonds takes its own, so go on. A leaver needs only `withdraw-bond`. An expelled member can run `leave` at once, before the BondClear. |
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
-| `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
 | `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `payees-differ`, `framed-member`, `vault-view-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent (`getPause`'s have a count of their own and are never refused). Check the node's history, the executor and `replay.classes`. |
-| `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 ## Several transactions at once, turns and the wallet hold
 
 **One allocator.** Every transaction of the node wallet (certificates, attestations, digests, votes, CS delivery,
@@ -1340,7 +1310,7 @@ relayer ctl cancel-application
 relayer ctl set-return <base58 wallet>
 relayer ctl rotate-signer --new-key /var/lib/credits-relayer/keys/signer-2.key
 relayer ctl leave
-relayer ctl leave --no-wallet-sig       # only after 90 days of inactivity, when the wallet's key is lost
+relayer ctl leave --no-wallet-sig       # only after 180 days of inactivity, when the wallet's key is lost
 relayer ctl lock-bond
 relayer ctl withdraw-bond
 relayer ctl withdraw-bond-deposit
@@ -1439,7 +1409,7 @@ chain yourself first.
 
 ## False claims, BondClear and unbound keys
 
-Four steps of `internal/loops`, none yet run by a cycle:
+Four steps of `internal/loops`, which the cycle runs:
 
 | Step | Suggested interval | What it does |
 | --- | --- | --- |

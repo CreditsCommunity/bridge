@@ -43,7 +43,7 @@ var goldenVault = cert.VaultValues{UserUsdc: 10 * usd, NextDepositID: 7, Cap: 20
 
 // The expected values are certs.digest_hash of contracts/credits/tests/harness/certs.py over goldenSnaps, period 6,
 // the vault values 10000000, 7, 20000000000, 4000000000, 3, 1 and invariantOk 1, with Tally's 13 words of the built
-// contract (the harness's DIGEST_ZERO_WORDS still counts 17 for a Tally without a snapshot).
+// contract.
 func TestDigestHashGolden(t *testing.T) {
 	t.Parallel()
 	got := loops.DigestHash(6, goldenSnaps(), goldenVault, true)

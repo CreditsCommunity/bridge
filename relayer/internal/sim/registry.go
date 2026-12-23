@@ -923,8 +923,9 @@ func (m *registryModel) updateStatus(c *callCtx, id uint64) string {
 }
 
 func (m *registryModel) post(typ, key string) {
-	known := slices.ContainsFunc(cert.TypeStrings[:], func(s string) bool { return strings.HasPrefix(s, typ+"(") })
-	if !known {
+	// any type name: post serves every certificate, also those Registry does not carry
+	letter := func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' }
+	if typ == "" || len(typ) > 32 || strings.IndexFunc(typ, func(r rune) bool { return !letter(r) }) >= 0 {
 		throw("state", "type")
 	}
 	printable(key, 128, "key")

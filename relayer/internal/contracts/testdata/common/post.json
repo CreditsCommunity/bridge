@@ -1,0 +1,187 @@
+[
+ {
+  "type": "SignerSet",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Genesis",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "VaultView",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Mint",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Burn",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "ExchangeCredit",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "ExchangeDebits",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Slashed",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "RelayerFlag",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "RelayerStatus",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "ConditionsDay",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "VoteOutcome",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "BootstrapConditions",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Participation",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Payees",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Payout",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Decision",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "FalseClaim",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "BondClear",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "BandDay",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "MintOrder",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "Nonsense",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "x",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "key": "7",
+  "ok": true
+ },
+ {
+  "type": "",
+  "key": "7",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: state: type"
+ },
+ {
+  "type": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "key": "7",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: state: type"
+ },
+ {
+  "type": "Mint1",
+  "key": "7",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: state: type"
+ },
+ {
+  "type": "Mint ",
+  "key": "7",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: state: type"
+ },
+ {
+  "type": " Mint",
+  "key": "7",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: state: type"
+ },
+ {
+  "type": "Mint(",
+  "key": "7",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: state: type"
+ },
+ {
+  "type": "M\u00efnt",
+  "key": "7",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: state: type"
+ },
+ {
+  "type": "Mint",
+  "key": "",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: address: key"
+ },
+ {
+  "type": "Mint",
+  "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+  "ok": true
+ },
+ {
+  "type": "Mint",
+  "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: address: key"
+ },
+ {
+  "type": "Mint",
+  "key": "a b",
+  "ok": false,
+  "error": "java.lang.IllegalStateException: address: key"
+ }
+]

@@ -1211,7 +1211,16 @@ the log show it.
 
 **Measurement.** `e2e/run.sh WORK_DIR load` (CI: run `relayer.yml` by hand with `load`) queues 20 deposits with a
 conversion while the three relayers are stopped, starts them and counts to the last `Mint` and the last `MintOrder`;
-`load.json` holds the result.
+`load.json` holds the result. On a CI runner, without and with this section's changes (runs 51302123400 and
+51314819536):
+
+| 20 deposits, three relayers | one call at a time, random delay | several in flight, turns |
+|---|---|---|
+| last `Mint` | 59.3 s, 47 blocks | 3.8 s, 3 blocks |
+| last `MintOrder` | 143.7 s, 114 blocks | 49.3 s, 39 blocks |
+| `mint` calls (refused) | 39 (24) | 20 (0) |
+| `MintOrder` relays (refused) | 29 (16) | 20 (0) |
+| other calls (refused) | 54 (12) | 70 (0) |
 
 ## Operator commands (`relayer ctl`)
 

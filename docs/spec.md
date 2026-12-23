@@ -1650,8 +1650,9 @@ returns the slash unless two thirds uphold it). **Bond-table eviction** (owner, 
 evicts the oldest idle bond, (i) never locked and never listed, at least 7 days old, or (ii) locked, never listed, never
 slashed, once its owner could withdraw (7 days after Rejected or Cancelled, 180 days after the lock), its CS going to the
 node wallet that deposited; members, past members and slashed bonds are never evicted. **Keys of a withdrawn or evicted bond**
-(revision 9.10, review I-1): a bond that was never listed in an applied copy and never slashed frees the keys of its life, and
-its wallet record when no key is left, whenever its record goes (withdrawn, evicted), **locked or not**; before, one free `lockBond`
+(revision 9.10, review I-1): a bond that was never listed in an applied copy and never slashed frees the keys of its life
+whenever its record goes (withdrawn, evicted), **locked or not** (a locked life keeps its wallet record: the nonce floor in it, M5,
+guards against a replayed `Leave`); before, one free `lockBond`
 call made them permanent, and 128 such lives (all CS returned) filled the 2,048-key table for good. The argument of `free` holds
 unchanged: no key of such a life was ever in an applied copy, so no certificate counted it and no real `FalseClaim` can name it. Keys of
 a listed or slashed life stay (M1). Revision 9.11: a wallet record whose last key goes with a never-locked life of a never-slashed

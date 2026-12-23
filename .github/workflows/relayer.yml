@@ -63,7 +63,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}
   cancel-in-progress: true
 
 permissions:

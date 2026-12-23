@@ -1103,10 +1103,15 @@ func (s *Store) AddTimedRead(day uint64, feeCS units.CS) (count int, err error) 
 	return count, nil
 }
 
-// TimedReads is the count and the fees of a day's timed reads.
+// TimedReads is the count and the fees of a day's timed reads; for a day as such, the count is of the reads the budget
+// is for and the fees are of all of them, the essential ones included.
 func (s *Store) TimedReads(day uint64) (count int, feeCS units.CS, err error) {
 	r, _, err := read[timedReads](s, bTimedReads, u64(day))
-	return r.Count, r.FeeCS, err
+	if err != nil || day&units.EssentialReads != 0 {
+		return r.Count, r.FeeCS, err
+	}
+	essential, _, err := read[timedReads](s, bTimedReads, u64(day|units.EssentialReads))
+	return r.Count, r.FeeCS + essential.FeeCS, err
 }
 
 // Intents: an action recorded before it is sent.

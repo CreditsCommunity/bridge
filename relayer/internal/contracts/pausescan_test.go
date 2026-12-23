@@ -79,6 +79,7 @@ func TestAFloodCostsAReadAMinute(t *testing.T) {
 	w := &scanned{flood: 1 << 30, answers: 2}
 	for cycle := range 121 { // ten minutes, a cycle each 5 s
 		w.now = int64(cycle) * 5_000
+		w.flood += 1000 // it goes on: more new rows a cycle than a scan reads
 		if cycle == 67 {
 			w.above, w.state = []credits.ContractTx{pauseRow(1_000_001, credits.StateSuccess)}, PauseState{Kind: 1}
 			before := w.reads

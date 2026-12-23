@@ -5,6 +5,7 @@ package loops_test
 
 import (
 	"context"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -20,9 +21,10 @@ type slowMint struct {
 	delay  time.Duration
 	gap    bool
 	forged *uint64
-	above  uint64 // when set, ids up to it have been opened, with no record
+	above  uint64              // when set, ids up to it have been opened, with no record
 	change map[uint64][32]byte // records with another hash
 	reads  map[uint64]int
+	young  uint64 // this id's record was written just now
 }
 
 func newSlowMint(m wdMint, delay time.Duration) *slowMint {
@@ -56,6 +58,9 @@ func (m *slowMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRec
 	r, err := m.wdMint.MintRecord(ctx, id)
 	if h, ok := m.change[id]; ok {
 		r.Hash = h
+	}
+	if m.young != 0 && id == m.young {
+		r.TimeMs = math.MaxInt64 / 2
 	}
 	return r, err
 }
@@ -230,12 +235,14 @@ func TestMintCursorWaitsForDepth(t *testing.T) {
 	c.finalize()
 	c.run(t, 4)
 	e.L.Ten.Mint = m
+	m.young = 1
 	watch(t, e) // the new record is not deep yet
 	var ledger struct{ MintCursor uint64 }
 	e.report(t, "watchdog/ledger", &ledger)
 	if ledger.MintCursor > 1 {
 		t.Fatal("passed a record that is not deep", ledger.MintCursor)
 	}
+	m.young = 0
 	c.jump(t, 2*time.Minute)
 	watch(t, e)
 	e.report(t, "watchdog/ledger", &ledger)

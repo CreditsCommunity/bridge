@@ -22,7 +22,7 @@ import (
 // alarms. Each step has its own Env, so that a step that outlives its deadline shares nothing with the next ones;
 // neither e nor from may be running.
 func (e *Env) Adopt(from *Env) {
-	e.View, e.Health, e.Finalized = from.View, from.Health, from.Finalized
+	e.View, e.Health, e.Finalized, e.headReadAt = from.View, from.Health, from.Finalized, from.headReadAt
 	e.AdoptVerdict(from)
 	e.Self.MemberIndex, e.Alarms = from.Self.MemberIndex, nil
 }

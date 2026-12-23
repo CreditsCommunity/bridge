@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -90,7 +91,8 @@ func (e *Env) memberOf(t cert.Target) bool {
 
 // mirrorHolds reports whether the copy at t has this relayer's current status in its mirror of Registry's records:
 // being a member is not enough, a copy refuses the calls of a member it has no record of, and the record follows by a
-// RelayerStatus. Asked with plain getters; true when it cannot be told.
+// RelayerStatus. Asked with plain getters; true when it cannot be told, and after mirrorWait for the same status: a
+// contract takes a relayer whose record of any sequence it holds, so it decides.
 func (e *Env) mirrorHolds(ctx context.Context, t cert.Target) bool {
 	if e.Ten.Registry == nil {
 		return true
@@ -104,7 +106,36 @@ func (e *Env) mirrorHolds(ctx context.Context, t cert.Target) bool {
 		return true
 	}
 	cd, err := e.Ten.Target(t).CertDone(ctx, cert.RelayerStatus, f.Key())
-	return err != nil || cd.State != "none"
+	if err != nil || cd.State != "none" {
+		return true
+	}
+	return e.waitedFor(t, f.Key())
+}
+
+// mirrorWait is how long a status is waited for in a mirror before the calls are made anyway.
+const mirrorWait = time.Hour
+
+// waited is since when the status key has been missing from one copy's mirror.
+type waited struct {
+	Key     string `json:"key"`
+	SinceMs int64  `json:"sinceMs"`
+}
+
+// waitedFor says whether the status key has been missing at t for mirrorWait; a store that fails waits on.
+func (e *Env) waitedFor(t cert.Target, key string) bool {
+	name := "mirror/" + t.String()
+	var w waited
+	if err := e.loadReport(name, &w); err != nil {
+		e.log().Warn("mirror wait", "error", err)
+		return false
+	}
+	if w.Key != key {
+		if err := e.saveReport(name, waited{key, e.View.NowMs}); err != nil {
+			e.log().Warn("mirror wait", "error", err)
+		}
+		return false
+	}
+	return e.View.NowMs-w.SinceMs >= mirrorWait.Milliseconds()
 }
 
 // ReportsStep sends Attest the participation reports of the last 30 days, the newest first: every day nobody had

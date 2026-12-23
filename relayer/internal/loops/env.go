@@ -143,11 +143,13 @@ type Env struct {
 	Peers     publish.PeerFetcher
 	Signer    *keys.ECKey
 	Clock     clock.Clock
-	Rand      *rand.Rand
-	Faults    faults.Set
-	Version   string
-	Cfg       config.Config
-	Log       *slog.Logger
+	// headReadAt is when the head of Health was read, by Clock.
+	headReadAt time.Time
+	Rand       *rand.Rand
+	Faults     faults.Set
+	Version    string
+	Cfg        config.Config
+	Log        *slog.Logger
 	// Records is filled by the archive's Step, which the cycle runs before the loops that read it.
 	// Prior, when set, is asked before a signature of a claim that the store does not hold: whether this relayer
 	// signed for the withdrawal outside the store. An error that is store.ErrConflict says it signed another claim;
@@ -252,6 +254,7 @@ func (e *Env) Refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
+	read := e.Clock.Now()
 	finalized, err := e.Polygon.CommonFinalized(ctx)
 	if err != nil {
 		return e.evmError(err)
@@ -267,6 +270,7 @@ func (e *Env) Refresh(ctx context.Context) error {
 	view.NowMs = health.HeadTimeMs
 	view.Genesis = e.genesisValues(ctx)
 	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
+	e.headReadAt = read
 	if len(open) > 0 {
 		e.alarm(AlarmMintDiffers, "critical", true, "open", len(open), "depositId", open[0].DepositID)
 	}

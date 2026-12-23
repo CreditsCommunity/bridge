@@ -127,10 +127,20 @@ type wdState struct {
 	Gov       map[uint64]bool `json:"gov,omitempty"`     // decisions not yet applied everywhere
 }
 
-// aged is the first sight of one suspicion: the node's head, for depth, and its time, for Polygon's finalized block.
+// aged is the first sight of one suspicion: the node's head, for depth, and the node's time, for Polygon's finalized
+// block. Both are of the newest first sight: after an uncertain block they are taken again.
 type aged struct {
-	Head int64 `json:"head"` // counted again after an uncertain block
-	Ms   int64 `json:"ms"`   // of the first sight, and kept
+	Head  int64 `json:"head"`
+	Ms    int64 `json:"ms"`
+	First int64 `json:"first,omitempty"` // of the very first sight, and kept: how long it has waited
+}
+
+// since is when the suspicion was first seen.
+func (a aged) since() int64 {
+	if a.First == 0 {
+		return a.Ms
+	}
+	return a.First
 }
 
 // shortRange is what is kept of one refused range: the gap at the first sight, the first run that saw Token unpaused
@@ -260,7 +270,7 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 		if err != nil {
 			r.broken = append(r.broken, fmt.Errorf("loops: watchdog: %w", err))
 		}
-		r.h = h
+		r.h, e.headReadAt = h, e.Clock.Now()
 	}
 	return r
 }
@@ -333,6 +343,16 @@ func (r *wdRun) save() error {
 	return errors.Join(r.e.saveReport(watchdogReport, r.s), r.e.saveReport(watchdogLedger, r.l))
 }
 
+// seenMs is the node's time of an observation made now: the head's time and what has passed here since the head was
+// read (a monotonic duration). The head alone is older than what was read after it, so a finalized block could be later
+// than it and still older than the observation.
+func (r *wdRun) seenMs() int64 {
+	if r.e.headReadAt.IsZero() {
+		return r.h.HeadTimeMs
+	}
+	return r.h.HeadTimeMs + max(0, r.e.Clock.Now().Sub(r.e.headReadAt).Milliseconds())
+}
+
 // confirmed reports that the failure of name, seen now if bad, has stood for one confirmation depth.
 func (r *wdRun) confirmed(name string, bad bool) bool {
 	if !bad {
@@ -342,7 +362,7 @@ func (r *wdRun) confirmed(name string, bad bool) bool {
 	}
 	first, ok := r.s.Suspects[name]
 	if !ok || first <= r.h.LastUncertain || first > r.h.Head {
-		r.s.Suspects[name], r.s.SuspectMs[name] = r.h.Head, r.h.HeadTimeMs
+		r.s.Suspects[name], r.s.SuspectMs[name] = r.h.Head, r.seenMs()
 		return false
 	}
 	return r.h.Head-first >= r.e.Cfg.Credits.Confirmations
@@ -376,7 +396,7 @@ func (r *wdRun) sight(name string, id uint64) (aged, bool) {
 	a, ok := r.s.Aged[name][id]
 	if ok {
 		if a.Head <= r.h.LastUncertain || a.Head > r.h.Head {
-			a.Head = r.h.Head
+			a.Head, a.First, a.Ms = r.h.Head, a.since(), r.seenMs()
 			r.s.Aged[name][id] = a
 		}
 		return a, true
@@ -387,7 +407,7 @@ func (r *wdRun) sight(name string, id uint64) (aged, bool) {
 	if r.s.Aged[name] == nil {
 		r.s.Aged[name] = map[uint64]aged{}
 	}
-	a = aged{r.h.Head, r.h.HeadTimeMs}
+	a = aged{Head: r.h.Head, Ms: r.seenMs()}
 	r.s.Aged[name][id] = a
 	return a, true
 }
@@ -415,7 +435,7 @@ func (r *wdRun) verdictIDs(name string, ids map[uint64]bool, quiet time.Duration
 		case !ok:
 		case r.overdue(a):
 			failed[id] = true
-		case r.finalAfter(a.Ms) || time.Duration(r.h.HeadTimeMs-a.Ms)*time.Millisecond >= quiet:
+		case r.finalAfter(a.Ms) || time.Duration(r.h.HeadTimeMs-a.since())*time.Millisecond >= quiet:
 			waiting = true
 		}
 	}

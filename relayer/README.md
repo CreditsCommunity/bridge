@@ -1081,3 +1081,16 @@ peer rotating; a file that cannot be had after four tries raises `peer-claims-un
 
 Alarms (`slash-withheld` is the watchdog's): `false-claim-differs`, `false-claim-unattributed`, `claim-ledger-full`,
 `bondclear-vault-differs`, `unbound-inert` (only the owner can act, with `lockBond`), `unbound-not-bound`.
+
+## Drift check against the real contracts and vault (plan Task 37)
+
+- `internal/contracts/channels_real_test.go` recomputes every source end of `getChannels()` from
+  `testdata/common/records.json` with the relayer's certificate keys and record hashes, and the digest of the last
+  snapshots against `certs.digest_words`. Both files come from `scripts/gen_fixtures.py`.
+- A dispatch with `-f fixtures=true` regenerates the fixtures and fails on any difference from the committed ones; the
+  `vault-abi` job does the same for the vault ABI.
+- `internal/evm/anvil_test.go` (tag `anvil`, job `anvil`) runs the relayer against the real `UsdcVault` on a local
+  Anvil: deposits, claim, signer set, caps and refund, pause, the shared vector's digest, the gas of `pause` against
+  `minPauseGas` and `maxPauseGas`, and the `callTracer` answers in `internal/evm/testdata/trace` (`TRACE_UPDATE=1`
+  rewrites them). Locally: `forge build` in `contracts/evm`, then
+  `ANVIL_REQUIRE=1 go test -tags anvil ./internal/evm -run Anvil -v`.

@@ -15,6 +15,9 @@ testdata/common/answers.json       one relay call per distinct answer word, thro
 The "error" of a thrown call is the executor's text. It is NOT visible through a node, which answers status 1
 `call to contract failed` and nothing else: the entry says "visible_through_node": false.
 testdata/common/pause.json         the pause getter after each step of a pause
+testdata/common/records.json       every record the sources gave the relayer simulator, as the relay texts of the
+                                   certificate that carries it: the channel accumulators are recomputed from them
+testdata/common/digest.json        certs.digest_words over the last getSnapshot answers, for fixed vault values
 """
 import argparse
 import json
@@ -41,6 +44,41 @@ class Capture:
         self.getters = {}          # (contract, getter) -> [line], in first-seen order
         self.relays = []           # dicts
         self.pause = []
+        self.records = set()       # (type, fields text, payload) of every fact the simulator derived
+        self.bridge = b""
+        self.digests = []
+        self.ends = {}             # contract -> its last getChannels, to see that a call changed an end
+
+    def facts(self, sim):
+        """Records every fact sim derives from the sources; the derived ones without a channel are left out by the test."""
+        import certs
+        facts = sim.facts
+
+        def recorded():
+            out = facts()
+            for f in out:
+                if f.type == "Mint":
+                    continue                # `mints` has no source end
+                values = list(f.values)
+                if f.type != "SignerSet":
+                    values = sim.signer.values(f.type, values, f.payload)[1:]
+                self.records.add((f.type, certs.fields_text(f.type, values), f.payload))
+            return out
+        sim.facts = recorded
+
+    def participation(self, b, name):
+        """The Participation records of a source. It keeps the 4 latest closed epochs, and the scenario's clock jumps past
+        more than that between two readings of the simulator, so they are read after every call that moved a channel."""
+        import contract as cm
+        ends = b[name].contract.get("getChannels")
+        if not ends["ok"] or ends["ret"] == self.ends.get(name):
+            return
+        self.ends[name] = ends["ret"]
+        for epoch in range(64):             # the scenario stays well below
+            r = b[name].contract.get("getParticipation", cm.L(epoch))
+            if r["ok"] and r["ret"]:
+                e, source, digest, payload = r["ret"].split("|", 3)
+                self.records.add(("Participation", "|".join((e, source, digest)), payload))
 
     def get(self, b, contract, getter, *args):
         import contract as cm
@@ -66,6 +104,8 @@ class Capture:
 
         def hooked(who, method, *args, _call=call):
             r = _call(who, method, *args)
+            if name in ("Attest", "Mint", "Tally"):
+                self.participation(b, name)
             if method in ("relay", "mint"):
                 vals = [cm.h.variant_value(a) for a in args]
                 entry = {"contract": name, "method": method, "params": vals}
@@ -104,6 +144,9 @@ class Capture:
             dump(f"relay_{typ}.json", e)
         dump("answers.json", {k: answers[k] for k in sorted(answers)})
         dump("pause.json", self.pause)
+        dump("records.json", {"bridge": "0x" + self.bridge.hex(),
+                              "records": [{"type": t, "fields": f, "payload": p} for t, f, p in sorted(self.records)]})
+        dump("digest.json", {"digests": self.digests})
 
 
 def word(e):
@@ -350,6 +393,8 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
     vault = VaultModel(clock)
     sim = RelaySim(b, b.relayers, vault)
     sim.duplicate = True            # every certificate twice: the second answers done, stale, applied or late
+    cap.bridge = bytes(b.reg_key)
+    cap.facts(sim)
     w = World.__new__(World)
     w.b, w.vault, w.sim, w.clock = b, vault, sim, clock
 
@@ -642,6 +687,28 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         done_keys()
 
     stages.run("block", blocked)
+
+    def references():
+        """The records of the last state, the last getChannels and getSnapshot, and the reference digests."""
+        w.sim.facts()
+        common()
+        snapshots = {n: get(n, "getSnapshot") for n in NAMES}
+        # The zero words of a contract without a snapshot are as many as its snapshot has (spec 7.6). The reference's
+        # table says otherwise for Tally (1 + 2 * 8, it has 6 channel ends); contracts/ is not this script's to edit.
+        for n in NAMES:
+            words = len(certs.snapshot_lines(snapshots[n])[-1][1])
+            if certs.DIGEST_ZERO_WORDS[n] != words:
+                print(f"certs.DIGEST_ZERO_WORDS[{n!r}] = {certs.DIGEST_ZERO_WORDS[n]}, the snapshot has {words} words")
+                certs.DIGEST_ZERO_WORDS[n] = words
+        newest = max(p for raw in snapshots.values() for p, _ in certs.snapshot_lines(raw))
+        for period, vault_values in ((newest, [123_000_000, 7, 20_000_000_000, 4_000_000_000, 3, True, False]),
+                                     (newest - 1, [5, 4, 3, 2, 1, False, True]),
+                                     (0, [0, 0, 0, 0, 0, False, True])):
+            names = ("userUsdc", "nextDepositId", "cap", "dailyCap", "signerNonce", "withdrawOnly", "invariantOk")
+            cap.digests.append({"period": period, "vault": dict(zip(names, vault_values)),
+                                "words": "0x" + certs.digest_words(snapshots, vault_values, period).hex()})
+
+    stages.run("references", references)
 
 
 def check(cap: Capture):

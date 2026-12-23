@@ -1010,7 +1010,7 @@ A derivation has three answers. It agrees: the certificate is signed. It contrad
 | Participation of Mint | the payload rebuilt from Mint's call history (mints, witness reports, set changes) |
 | Participation of Tally | the conditions that can be read: members, `done <= expected`, the sum of `done` against the agreeing submitters of the hourly `getDigests` readings (the whole epoch must have been seen), hash and format |
 | Participation of Attest | the conditions that can be read: members, `expected <= 14`, `done <= min(expected + 4, 16)`, hash and format (no getter shows its reports and penalties) |
-| Payees | made from the delegations in the first day of the epoch; the first list signed stands |
+| Payees | the delegations of the epoch start, read in the first day of the epoch once the deep block is past that start: of the rule's term, made before the start, ending after the start plus 25 hours; so every relayer signs one list, whenever it reads. A delegation of the term without a start is an error for that member. The first list signed stands |
 | Payout | the split of spec 5.9.4 (`PayoutParts`) over the inputs read from Rewards' call history |
 
 Payees and Participation are relayed from the end of their epoch on and are dropped, with alarm `epoch-expired`, once the following epoch has ended. The alarm ends when a later epoch's certificate of that type is applied, or after one more epoch.

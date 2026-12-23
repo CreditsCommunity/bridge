@@ -345,9 +345,11 @@ func TestPayeesTop16DuringEpoch(t *testing.T) {
 			last, lastKey = n, w
 		}
 	}
-	got := attest.Payees([]credits.Delegation{delegation(2, 5, 100), delegation(1, 5, 100), delegation(3, 9, 100),
-		{From: [32]byte{31: 7}, Sum: 1_900_000, ValidUntil: 100, Coeff: 4},
-		{From: [32]byte{31: 8}, Sum: 999_999, ValidUntil: 100, Coeff: 4}}, [32]byte{31: 99}, 50, attest.DefaultRule)
+	got, err := attest.Payees([]credits.Delegation{delegation(2, 5, 100), delegation(1, 5, 100), delegation(3, 9, 100),
+		{From: [32]byte{31: 7}, Sum: 1_900_000, ValidUntil: 100, FromTime: 1, Coeff: 4},
+		{From: [32]byte{31: 8}, Sum: 999_999, ValidUntil: 100, FromTime: 1, Coeff: 4}}, [32]byte{31: 99}, 50_000, 99_000,
+		attest.DefaultRule)
+	must(t, err)
 	want := []cert.Payee{{Wallet: delegation(3, 0, 0).From, WholeCS: 9}, {Wallet: delegation(1, 0, 0).From, WholeCS: 5},
 		{Wallet: delegation(2, 0, 0).From, WholeCS: 5}, {Wallet: [32]byte{31: 7}, WholeCS: 1}}
 	if !slices.Equal(got, want) {

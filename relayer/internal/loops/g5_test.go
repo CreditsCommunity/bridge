@@ -120,18 +120,27 @@ func TestPayeesReadOnceTheDeepBlockIsPastTheStart(t *testing.T) {
 	c := newCluster(t, 3)
 	donors(c)
 	e := c.Envs[0]
-	advanceTo(t, c.W, 1, -90*time.Second)
+	advanceTo(t, c.W, 1, -20*time.Minute)
 	e.freshEpoch(t)
 	start := genesisT0(t, c.W) + week.Milliseconds()
-	for c.W.NowMs() < start+2000 {
-		c.W.AdvanceCreditsBlocks(1)
+	// block by block, so that the watch misses none and the head stays certain
+	cycle := func(toMs int64) {
+		for c.W.NowMs() < toMs {
+			c.W.AdvanceCreditsBlocks(1)
+			must(t, e.L.Refresh(ctx))
+		}
+		e.L.View.Genesis = &cert.GenesisValues{T0: uint64(genesisT0(t, c.W))}
+		e.L.WatchdogOK = true
+		if !e.L.Health.SafeToSign(e.L.Health.Head - e.L.Cfg.Credits.Confirmations) {
+			t.Fatal("the head is not certain")
+		}
+		must(t, loops.PayeesStep(ctx, e.L))
 	}
-	e.run(t, loops.PayeesStep)
+	cycle(start + 2000)
 	if p, ok := c.signed(t, 0, cert.Payees, payeesKey(c, 1, 0)); ok {
 		t.Fatalf("signed %q with the deep block before the epoch", p)
 	}
-	c.W.AdvanceCreditsBlocks(15)
-	e.run(t, loops.PayeesStep)
+	cycle(start + 40_000)
 	if _, ok := c.signed(t, 0, cert.Payees, payeesKey(c, 1, 0)); !ok {
 		t.Fatal("not signed once the deep block is past the start")
 	}

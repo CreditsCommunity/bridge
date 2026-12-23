@@ -978,7 +978,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   that differs is listed by its first id and the comparison goes on from Token's end of it. It is judged at depth and,
   like `burn-record-differs`, has no way out short of a replaced block; `U` can still approve an unpause. A listed
   range leaves only when a new fold that covers its ids agrees at depth; a counter below one already read, with no
-  uncertain block, is a lagging node and changes nothing.
+  uncertain block, is a lagging node and changes nothing. After a replaced block
+  the comparison starts again from the last end that agreed at depth, and listed ids that Token no longer applies for a
+  confirmation depth are dropped.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.

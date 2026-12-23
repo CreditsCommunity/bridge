@@ -203,6 +203,9 @@ type outcome struct {
 	panicked bool
 }
 
+// ErrFirstWaveAfterGenesis is the refusal of a first-wave configuration on a linked bridge.
+var ErrFirstWaveAfterGenesis = errors.New("relayer: not started")
+
 // signer keeps the pipeline from signing while this relayer must sign nothing.
 type signer struct{ r *Relayer }
 

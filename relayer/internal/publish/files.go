@@ -153,13 +153,15 @@ type Evidence struct {
 
 // Status is status.json.
 type Status struct {
-	Alarms       []string `json:"alarms"`
-	Watchdog     string   `json:"watchdog"`
-	Version      string   `json:"version"`
-	AtMs         int64    `json:"atMs"`
-	FeesCS24h    string   `json:"feesCs24h"`
-	BalanceCS    string   `json:"balanceCs"`
-	SubmitterPOL string   `json:"submitterPol"`
+	Alarms   []string `json:"alarms"`
+	Watchdog string   `json:"watchdog"`
+	// Phase is "first wave" while only Registry and Bonds are configured, and empty otherwise.
+	Phase        string `json:"phase,omitempty"`
+	Version      string `json:"version"`
+	AtMs         int64  `json:"atMs"`
+	FeesCS24h    string `json:"feesCs24h"`
+	BalanceCS    string `json:"balanceCs"`
+	SubmitterPOL string `json:"submitterPol"`
 	// TimedReads and TimedFeesCS are the paid reads of the day (UTC) and what they cost.
 	TimedReads  int    `json:"timedReads"`
 	TimedFeesCS string `json:"timedFeesCs"`

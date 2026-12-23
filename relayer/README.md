@@ -1055,6 +1055,8 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 
 A derivation has three answers. It agrees: the certificate is signed. It contradicts the source: never signed, critical alarm (`participation-differs`, `payout-differs`). An input is not at hand (`loops.ErrNotAtHand`): not signed, a plain warning names the input, tried again. The source's own record, read at depth, is always required.
 
+Before a Payout part is signed, the payees Rewards holds for each member are compared with the list this relayer signed. If they differ it signs no part of that epoch (critical `payees-differ`); with no list of its own it only says so.
+
 | Certificate | What the relayer checks it against |
 |---|---|
 | Participation of Mint | the payload rebuilt from Mint's call history (mints, witness reports, set changes) |
@@ -1203,6 +1205,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
 | `bond-withdrawable` | Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once. If you were expelled (you did not leave yourself), run `relayer ctl leave` then `relayer ctl withdraw-bond`, one right after the other; Registry refuses its half of the leave, Bonds takes its own, so go on. A leaver needs only `withdraw-bond`. An expelled member can run `leave` at once, before the BondClear. |
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
+| `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
+| `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `payees-differ`, `framed-member`, `vault-view-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent (`getPause`'s have a count of their own and are never refused). Check the node's history, the executor and `replay.classes`. |
 | `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 ## Several transactions at once, turns and the wallet hold
@@ -1343,8 +1347,14 @@ relayer ctl withdraw-bond-deposit
 relayer ctl release-excess-bond
 relayer ctl appeal 3 --evidence appeal.txt   # the chain keeps the file's hash: publish the file yourself
 relayer ctl return-slash 3
+relayer ctl pay-reserve 7                    # sends every entry of the reserve list of proposal 7
 relayer ctl deliver-cs                       # or: deliver-cs <base58 wallet>
 ```
+
+`pay-reserve` sends every entry: Bonds says how many are paid, not which, so a paid one answers `already paid`; an
+entry the free reserve cannot cover is named and stays. On a node that gives no reason both show as refused.
+
+`unpause` of the vault shows the checks the watchdog fails for, again when it runs, and is not refused for them.
 
 `set-return`, `rotate-signer` and `leave` send to Bonds first, then to Registry. If Registry's call fails after Bonds
 took it, run the command again. After `rotate-signer`, once `status` shows the new key, set `polygon.signer_key_file`
@@ -1419,14 +1429,12 @@ chain yourself first.
   store loses the acceptances: accept again.
 - While it stands the alarm `incident-accepted` stays on, `status` and `incidents` show it, and `status.json` names the
   check and the number.
-- A check keeps at most 16 findings, the accepted ones among them. For `mint-hash` and `fabricated-slash` one more
-  is not passed: the watchdog is never complete, nothing is signed, and `incidents` shows
-  "16 findings listed, more not shown: <check>". With that many false records this command is not the remedy.
-- A check lists at most 16 open findings (accepted ones do not count), and what does not fit is not shown. While 16
-  are open nothing of that check can be accepted, so it goes on failing. With that many false records this command is
-  not the remedy.
 - Every finding of these checks is kept, however many, and `incidents` lists them all. The evidence, the log and the
   alarm of a failure name the lowest 16 ids not accepted, and `count` says how many there are.
+- An accepted burn record is never signed: its id is passed and later withdrawals are signed. I1 counts it as what
+  Token's request says (0 without one), so a payment of the false record still breaks I1. Undoing brings all back.
+- After `fabricated-slash` is accepted signing does not restart: the slashed member stays in Bonds' copy without a
+  bond, so `unbonded` keeps failing and cannot be accepted. The way out is that member's own `leave`.
 - It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
 
 ## False claims, BondClear and unbound keys
@@ -1466,6 +1474,16 @@ peer rotating; a file that cannot be had after four tries raises `peer-claims-un
 
 Alarms (`slash-withheld` is the watchdog's): `false-claim-differs`, `false-claim-unattributed`, `claim-ledger-full`,
 `bondclear-vault-differs`, `unbound-inert` (only the owner can act, with `lockBond`), `unbound-not-bound`.
+
+`SlashUnboundStep` slashes only when Registry holds a Bind of the member's node wallet for that key, signed by the
+Polygon wallet the record itself names: Registry takes a Bind only from the node wallet, so it is the member's own act,
+also when the bond's wallet is another. Without one the critical `framed-member` is raised instead; a Bind that cannot
+be read makes no call. An applicant whose Registry wallet is not its bond's fails the B condition.
+
+The watchdog also compares the VaultView that Token, Mint and Bonds hold with the own vault at that hour:
+`vault-view-differs` (critical, no pause; also for an hour past the own finalized block). It stays, across restarts,
+until the contract holds another view that agrees. A view or a vault that cannot be read raises `watchdog-unreadable`,
+and `watchdog-blind` after an hour; only a state older than 3 hours that the RPC no longer serves is left unsaid.
 
 ## Drift check against the real contracts and vault (plan Task 37)
 

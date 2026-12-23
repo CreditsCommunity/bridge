@@ -100,6 +100,8 @@ var errNotYet = errors.New("loops: watchdog: not complete yet")
 type guard struct {
 	shortfallRead, shortfall bool
 	mismatchRead, mismatch   bool
+	// failing are the checks that failed, by name.
+	failing []string
 	// slashes are those matched with their record, kept when `unbonded` was the only failure of a complete run.
 	slashes *matchedSlashes
 }
@@ -255,6 +257,7 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "bonds-wallets", alarmOnly: true, run: r.checkBondsWallets},
 		{name: "own-bond", alarmOnly: true, run: r.checkOwnBond},
 		{name: "budgets", alarmOnly: true, run: r.checkBudgets},
+		{name: "held-views", alarmOnly: true, run: r.checkHeldViews},
 		{name: "spurious", atOnce: true, run: r.checkSpurious},
 	}
 }
@@ -526,6 +529,9 @@ func RunWatchdog(ctx context.Context, e *Env) ([]Failure, error) {
 	return all, errors.Join(incomplete, r.save())
 }
 
+// Failing are the checks the cycle's watchdog failed for.
+func Failing(e *Env) []string { return slices.Clone(e.guard.failing) }
+
 // WatchdogStep runs the watchdog, pauses for each failure as it is found, sets WatchdogOK and Invariant, publishes
 // the evidence and the status. The cycle runs it right after Refresh. WatchdogOK is true only after a complete run
 // without a failure.
@@ -555,6 +561,11 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	})
 	e.Invariant = r.invariant
 	failing := len(found) > 0
+	for _, f := range found {
+		e.guard.failing = append(e.guard.failing, f.Check)
+	}
+	slices.Sort(e.guard.failing)
+	e.guard.failing = slices.Compact(e.guard.failing)
 	// a run with a check left out cannot say that nothing critical failed
 	if failing && incomplete == nil {
 		not := !slices.ContainsFunc(found, func(x Failure) bool { return x.Critical })

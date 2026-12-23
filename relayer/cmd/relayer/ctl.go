@@ -51,6 +51,7 @@ const (
   rotate-signer --new-key <file> [--wallet-sig 0x..] [--typed-data-out file]
   set-signature-url <url> | cancel-application
   appeal <slashId> --evidence <file>     return-slash <slashId>
+  pay-reserve <proposalId>
   sign-whitelist <0x..,0x..> | sign-founder-removal <0x..> | sign-founder-removal-cancel <0x..>
   wallet-hold [--for 30m]                wallet-release
   incidents                              accept-incident <check> <id> --reason <text> | --undo
@@ -132,6 +133,7 @@ var ctlCommands = map[string]ctlCommand{
 	"withdraw-bond-deposit": {}, "release-excess-bond": {}, "lock-bond": {}, "set-return": {1, 1, signFlags},
 	"rotate-signer": {0, 0, []string{"wallet-sig", "typed-data-out", "new-key"}}, "set-signature-url": {1, 1, nil},
 	"cancel-application": {}, "appeal": {1, 1, []string{"evidence"}}, "return-slash": {1, 1, nil},
+	"pay-reserve":    {1, 1, nil},
 	"sign-whitelist": {1, 1, nil}, "sign-founder-removal": {1, 1, nil}, "sign-founder-removal-cancel": {1, 1, nil},
 	"wallet-hold": {0, 0, []string{"for"}}, "wallet-release": {},
 	"incidents": {}, "accept-incident": {2, 2, []string{"reason", "undo"}},
@@ -199,7 +201,7 @@ func opOf(name string, a ctlArgs, w []string) (op control.Op, err error) {
 		op.ID, err = number(w[1])
 	case "propose":
 		op.ProposalKind, op.Key, op.Value = w[0], w[1], w[2]
-	case "execute", "return-slash":
+	case "execute", "return-slash", "pay-reserve":
 		op.ID, err = number(w[0])
 	case "attach-reserve-list":
 		if op.ID, err = number(w[0]); err != nil {

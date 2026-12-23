@@ -286,6 +286,37 @@ func TestMajorityFalseBurn(t *testing.T) {
 	if err := c.pay(withdrawal); err == nil || c.W.Paid(withdrawal) {
 		t.Fatal("paid")
 	}
+
+	// the colluders gone and the incident accepted, the bridge opens again and pays a later withdrawal. Their
+	// relayers are installed anew: a store that signed the false record keeps failing (signed-burn-removed).
+	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].stop()
+		c.N[i].dir = t.TempDir()
+		c.N[i].restartWith("")
+	}
+	c.run(3)
+	for i := range c.N {
+		c.do(i, control.Op{Kind: "accept-incident", Check: "burn-record-differs", ID: withdrawal,
+			Reason: "the colluders are gone"})
+	}
+	c.run(5)
+	for i := range c.N {
+		if vault, _ := c.vaultPaused(); vault || c.paused() {
+			c.do(i, control.Op{Kind: "unpause", Contract: "all"})
+			c.run(1)
+		}
+	}
+	c.until("unpaused", 40, func() bool {
+		p, _ := c.vaultPaused()
+		return !p && !c.paused()
+	})
+	later, err := c.W.BurnForEvm(user(1), 10*usdc, evmUser(1))
+	must(t, err)
+	c.until("the later withdrawal paid", 60, func() bool { return c.pay(later) == nil })
+	if !c.W.Paid(later) || c.W.Paid(withdrawal) {
+		c.dump()
+		t.Fatal(c.W.Paid(later), c.W.Paid(withdrawal))
+	}
 }
 
 // "MintOrder withheld by N − T + 1: the deposit waits in Mint; released, the orders apply in any order."

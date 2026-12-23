@@ -39,6 +39,7 @@ const (
 	// the chains and the pipeline, as PlannedCall.Chain names them
 	onCredits, onPolygon, inPipeline = "Credits", "Polygon", "relayer"
 	lockDays                         = "21 days and 1 hour"
+	maxReserveEntries                = 256
 )
 
 // prepared is a plan and how it runs.
@@ -272,7 +273,7 @@ func (s *Service) executeHold(ctx context.Context, planID string) (Result, error
 
 func (p *prepared) intentID(e *loops.Env) string {
 	switch p.plan.Op.Kind {
-	case "vote-application", "vote-proposal", "execute", "attach-reserve-list", "appeal", "return-slash":
+	case "vote-application", "vote-proposal", "execute", "attach-reserve-list", "appeal", "return-slash", "pay-reserve":
 		return strconv.FormatUint(p.plan.Op.ID, 10)
 	}
 	return strconv.FormatInt(e.Clock.Now().UnixMilli(), 10)
@@ -289,6 +290,7 @@ func (s *Service) builders() map[string]builder {
 		"release-excess-bond": s.releaseExcess, "lock-bond": s.lockBond, "set-return": s.setReturn,
 		"rotate-signer": s.rotateSigner, "set-signature-url": s.setSignatureURL,
 		"cancel-application": s.cancelApplication, "appeal": s.appeal, "return-slash": s.returnSlash,
+		"pay-reserve":    s.payReserve,
 		"sign-whitelist": s.signWhitelist, "sign-founder-removal": s.signRemoval,
 		"sign-founder-removal-cancel": s.signRemovalCancel, "resend": s.resend, "why": s.why,
 		"prove-false-claim": s.proveFalseClaim,
@@ -551,8 +553,18 @@ func (s *Service) unpause(ctx context.Context, e *loops.Env, p *prepared) error 
 			if err != nil {
 				return err
 			}
+			// shown, never refused: the founders may have to open the vault with a check still failing
+			if w := watchdogWarning(e); w != "" {
+				p.warn("%s", w)
+			}
 			parts = append(parts, "sign the vault's unpause")
-			steps = append(steps, func(_ context.Context, x *exec) { run(x) })
+			steps = append(steps, func(_ context.Context, x *exec) {
+				w := watchdogWarning(x.e)
+				run(x)
+				if w != "" {
+					x.res.Note = strings.TrimPrefix(x.res.Note+"; "+w, "; ")
+				}
+			})
 		}
 	}
 	if len(steps) == 0 {
@@ -567,6 +579,17 @@ func (s *Service) unpause(ctx context.Context, e *loops.Env, p *prepared) error 
 		return nil
 	}
 	return nil
+}
+
+// watchdogWarning is what the vault's unpause is signed over, "" with a watchdog that passes.
+func watchdogWarning(e *loops.Env) string {
+	switch failing := loops.Failing(e); {
+	case len(failing) > 0:
+		return "the watchdog fails (" + strings.Join(failing, ", ") + "): the unpaused vault pays claims all the same"
+	case !e.WatchdogOK:
+		return "the watchdog did not complete: its checks are not known to pass"
+	}
+	return ""
 }
 
 // ---- votes and proposals ---------------------------------------------------------------------
@@ -924,6 +947,54 @@ func (s *Service) returnSlash(_ context.Context, e *loops.Env, p *prepared) erro
 	p.plain("Bonds", "returnSlash", func(ctx context.Context, x *exec) (string, error) {
 		return "", x.e.Ten.Bonds.ReturnSlash(ctx, id)
 	}, strconv.FormatUint(id, 10))
+	return nil
+}
+
+// payReserve sends every entry of an executed reserve list. getReserve says how many are paid, not which: an entry
+// paid already is refused as such, and the others do not wait for it.
+func (s *Service) payReserve(ctx context.Context, e *loops.Env, p *prepared) error {
+	id := p.plan.Op.ID
+	if e.Ten.Bonds == nil {
+		return errors.New("control: no Bonds")
+	}
+	reserve, err := e.Ten.Bonds.Reserve(ctx)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	i := slices.IndexFunc(reserve.Payouts, func(x contracts.ReservePayout) bool { return x.ProposalID == id })
+	if i < 0 {
+		return fmt.Errorf("control: Bonds lists no unpaid reserve list of proposal %d", id)
+	}
+	list := reserve.Payouts[i]
+	if list.Entries > maxReserveEntries {
+		return fmt.Errorf("control: a reserve list of %d entries", list.Entries)
+	}
+	p.plan.Summary = fmt.Sprintf("pay reserve list %d: %d of %d entries are paid; every entry is sent", id, list.Paid,
+		list.Entries)
+	for n := range int(list.Entries) {
+		p.call(onCredits, "Bonds", "payReserve", strconv.FormatUint(id, 10), strconv.Itoa(n))
+	}
+	calls := slices.Clone(p.plan.Calls)
+	p.run = func(ctx context.Context, x *exec) error {
+		var uncovered []string
+		for n, c := range calls {
+			before := x.res.Refusal
+			if x.send(c, func() (string, error) { return "", x.e.Ten.Bonds.PayReserve(ctx, id, n) }) {
+				continue
+			}
+			out := &x.res.Sent[len(x.res.Sent)-1]
+			switch {
+			case strings.Contains(out.Detail, "state: payout"):
+				out.Detail, x.res.Refusal = "already paid", before
+			case strings.Contains(out.Detail, "state: reserve"):
+				uncovered = append(uncovered, "entry "+strconv.Itoa(n))
+			}
+		}
+		if len(uncovered) > 0 {
+			x.res.Note = "the free reserve does not cover " + strings.Join(uncovered, ", ")
+		}
+		return nil
+	}
 	return nil
 }
 

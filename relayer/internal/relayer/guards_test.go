@@ -297,3 +297,26 @@ func TestWatchOnlyWatchdogSendsNoPause(t *testing.T) {
 		t.Fatal("pause calls", sent.Load(), x.r.Alarms())
 	}
 }
+
+// A post of ours over another fact than the one stored says that the store is not all this relayer signed.
+func TestPostOverAnotherFactMarksTheStore(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	x := g.Nodes[0]
+	d := g.W.Deposit(user(1), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	g.run(t, 2)
+	if rec, ok, err := x.st.Cert(cert.Mint, "0"); err != nil || !ok || rec.Sig == ([65]byte{}) || x.alarm("store-lost") {
+		t.Fatal("not signed", err, x.r.Alarms())
+	}
+	// only Registry's history keeps the other one
+	other := forged(t, x)
+	must(t, os.Remove(filepath.Join(x.tree(), "certs", "Mint", "0.json")))
+	must(t, g.W.Registry(0).Post(ctx, cert.Mint, strconv.FormatUint(d, 10), [65]byte(hexutil.MustDecode(other.Signature))))
+	g.jump(t, time.Minute)
+	x.restart(t)
+	x.cycle(t)
+	if !x.alarm("store-lost") || !x.alarm(loops.AlarmCertConflict) {
+		t.Fatal("alarms", x.r.Alarms())
+	}
+}

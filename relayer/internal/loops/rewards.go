@@ -743,6 +743,8 @@ type RewardMember struct {
 	Active     bool
 	CsReturn   [32]byte
 	Payees     []cert.Payee // the applied list, empty without one
+	// Listed: Rewards held a Payees of this member when the epoch closed, be it empty.
+	Listed bool `json:",omitempty"`
 }
 
 // RewardInputs is what the close of an epoch splits with.
@@ -904,7 +906,7 @@ func (e *Env) payouts(ctx context.Context, ep uint64, t0 int64) error {
 	if len(todo) == 0 {
 		return errors.Join(errs...)
 	}
-	own, unsure, err := e.derivePayout(ctx, acc, t0)
+	own, inputs, unsure, err := e.derivePayout(ctx, acc, t0)
 	switch {
 	case errors.Is(err, ErrNotAtHand):
 		return errors.Join(append(errs, e.warnMissing("Payout "+strconv.FormatUint(ep, 10), err))...)
@@ -916,6 +918,9 @@ func (e *Env) payouts(ctx context.Context, ep uint64, t0 int64) error {
 	case err != nil:
 		e.alarm(AlarmPayoutDiffers, "critical", true, "epoch", ep, "error", err)
 		return errors.Join(errs...)
+	}
+	if ok, err := e.ownPayees(inputs); err != nil || !ok {
+		return errors.Join(append(errs, err)...)
 	}
 	for _, p := range todo {
 		if int(p.n) >= len(own) || own[p.n] != p.payload {
@@ -937,13 +942,45 @@ func (e *Env) payouts(ctx context.Context, ep uint64, t0 int64) error {
 	return errors.Join(errs...)
 }
 
-func (e *Env) derivePayout(ctx context.Context, acc contracts.Accounting, t0 int64) ([]string, bool, error) {
+// ownPayees says whether the payees the epoch is split by are those this relayer signed. Rewards keeps the first list
+// certified, so T relayers can put their own wallets in one before the honest list has its signatures: no honest
+// signature is then given to the split. A member of whom this relayer signed no list cannot be compared: an alarm only.
+func (e *Env) ownPayees(in RewardInputs) (bool, error) {
+	ok := true
+	for _, m := range in.Members {
+		if !m.Listed {
+			continue
+		}
+		key := strconv.FormatUint(in.Epoch, 10) + ":" + base58.Encode(m.NodeWallet[:])
+		rec, signed, err := e.signed(cert.Payees, key)
+		if err != nil {
+			return false, err
+		}
+		if !signed {
+			e.alarm(AlarmPayeesDiffer, "key", key, "why", "no list of this relayer to compare with")
+			continue
+		}
+		list, err := rwPayeeList(rec.Payload)
+		if err != nil {
+			return false, fmt.Errorf("loops: payees %s: %w", key, err)
+		}
+		if !slices.Equal(list, m.Payees) {
+			e.alarm(AlarmPayeesDiffer, "critical", true, "key", key)
+			ok = false
+		}
+	}
+	return ok, nil
+}
+
+func (e *Env) derivePayout(ctx context.Context, acc contracts.Accounting, t0 int64) ([]string, RewardInputs, bool,
+	error) {
+	var none RewardInputs
 	h, err := e.readInputs(ctx, rwInputsRewards, cert.TargetRewards, t0)
 	if err != nil {
-		return nil, false, errors.Join(errRead, err)
+		return nil, none, false, errors.Join(errRead, err)
 	}
 	if !h.Complete {
-		return nil, false, missing("the history of Rewards, read to its end")
+		return nil, none, false, missing("the history of Rewards, read to its end")
 	}
 	match, err := e.channelsMatch(ctx, cert.TargetRewards, h, rwCountStatuses, "participation.attest",
 		"participation.mint", "participation.tally")
@@ -951,29 +988,29 @@ func (e *Env) derivePayout(ctx context.Context, acc contracts.Accounting, t0 int
 		match, err = e.setsCurrent(ctx, cert.TargetRewards, h)
 	}
 	if err != nil {
-		return nil, false, errors.Join(errRead, err)
+		return nil, none, false, errors.Join(errRead, err)
 	}
 	if !match {
-		return nil, false, missing("the whole history of Rewards, as its counters show it")
+		return nil, none, false, missing("the whole history of Rewards, as its counters show it")
 	}
 	x := h.Epochs[acc.Epoch]
 	if x == nil || x.Inputs == nil {
-		return nil, false, missing("the call that closed the epoch")
+		return nil, none, false, missing("the call that closed the epoch")
 	}
 	if x.Unreadable {
-		return nil, false, missing("a successful relay of Rewards after the epoch, which cannot be read")
+		return nil, none, false, missing("a successful relay of Rewards after the epoch, which cannot be read")
 	}
 	// what Rewards shows now confirms the replay of ownerShare
 	params, err := e.Ten.Rewards.Params(ctx)
 	if err != nil {
-		return nil, false, errors.Join(errRead, err)
+		return nil, none, false, errors.Join(errRead, err)
 	}
 	h.runDue(h.LastMs)
 	if shown, err := units.ParseCS(params["ownerShare"]); err != nil || uint64(shown) != h.Owner {
-		return nil, false, missing("the ownerShare in force")
+		return nil, none, false, missing("the ownerShare in force")
 	}
 	parts, err := PayoutParts(acc, *x.Inputs)
-	return parts, x.Unsure, err
+	return parts, *x.Inputs, x.Unsure, err
 }
 
 // payoutFact is the certificate of the payload as Rewards shows it.

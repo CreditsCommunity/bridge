@@ -30,17 +30,15 @@ func TestFalsePayeesStopThePayout(t *testing.T) {
 		t.Fatal(c.Envs[0].L.Alarms)
 	}
 	deepen(c.W)
-	for _, e := range c.Envs {
-		e.twice(t, loops.PayoutStep)
-		e.run(t, loops.PayoutStep)
-	}
 	for _, e := range c.Envs[:2] {
+		e.twice(t, loops.PayoutStep)
 		if _, ok := c.signed(t, e.I, cert.Payout, "0:0"); ok || !alarmed(e, loops.AlarmPayeesDiffer) {
 			t.Fatal(e.I, ok, e.L.Alarms)
 		}
 	}
 	// with no list of its own it has nothing to compare with: it says so and signs
 	e := c.Envs[2]
+	e.twice(t, loops.PayoutStep)
 	if _, ok := c.signed(t, 2, cert.Payout, "0:0"); !ok || !alarmed(e, loops.AlarmPayeesDiffer) {
 		t.Fatal(ok, e.L.Alarms)
 	}

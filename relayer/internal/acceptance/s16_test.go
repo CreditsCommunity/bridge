@@ -63,7 +63,6 @@ func (c *cluster) hour() {
 func TestScenario16_1(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, options{Options: simOptions(3, 3, 20_000)})
-	c.genesisFiles()
 	bob, alice, carol := user(1), user(2), user(3)
 	for i := range 3 {
 		must(t, c.W.SetSubmitter(i))
@@ -273,7 +272,6 @@ func TestScenario16_1(t *testing.T) {
 func seven(t *testing.T) *cluster {
 	t.Helper()
 	c := newCluster(t, options{Options: simOptions(7, 3, 20_000)})
-	c.genesisFiles()
 	c.run(2)
 	grace := user(7)
 	c.W.SetBalance(grace, 100_000*micro)
@@ -534,7 +532,6 @@ func TestScenario16_2_D(t *testing.T) {
 func TestScenario16_2_E(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, options{Options: simOptions(7, 3, 20_000)})
-	c.genesisFiles()
 	c.run(2)
 	grace, heidi, buyer := user(7), user(8), user(9)
 	if ref, floor, ceil := c.W.Band(); ref != 20_000 || floor != 19_000 || ceil != 24_000 {

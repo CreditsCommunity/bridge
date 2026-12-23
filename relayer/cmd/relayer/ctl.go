@@ -53,6 +53,7 @@ const (
   appeal <slashId> --evidence <file>     return-slash <slashId>
   sign-whitelist <0x..,0x..> | sign-founder-removal <0x..> | sign-founder-removal-cancel <0x..>
   wallet-hold [--for 30m]                wallet-release
+  incidents                              accept-incident <check> <id> --reason <text> | --undo
 exit codes: 0 done, 1 error, 2 refused by a contract, 3 not confirmed`
 )
 
@@ -75,9 +76,9 @@ type ctlArgs struct {
 }
 
 // switches take no value.
-var switches = []string{"json", "yes", "unfounded", "no-wallet-sig"}
+var switches = []string{"json", "yes", "unfounded", "no-wallet-sig", "undo"}
 
-var valued = []string{"config", "key", "evidence", "contract", "wallet-sig", "typed-data-out", "new-key", "signatures", "for"}
+var valued = []string{"config", "key", "evidence", "contract", "wallet-sig", "typed-data-out", "new-key", "signatures", "for", "reason"}
 
 func parseCtl(args []string) (ctlArgs, error) {
 	a := ctlArgs{flags: map[string][]string{}}
@@ -133,6 +134,7 @@ var ctlCommands = map[string]ctlCommand{
 	"cancel-application": {}, "appeal": {1, 1, []string{"evidence"}}, "return-slash": {1, 1, nil},
 	"sign-whitelist": {1, 1, nil}, "sign-founder-removal": {1, 1, nil}, "sign-founder-removal-cancel": {1, 1, nil},
 	"wallet-hold": {0, 0, []string{"for"}}, "wallet-release": {},
+	"incidents": {}, "accept-incident": {2, 2, []string{"reason", "undo"}},
 }
 
 func readInput(path string) ([]byte, error) {
@@ -221,6 +223,15 @@ func opOf(name string, a ctlArgs, w []string) (op control.Op, err error) {
 			return op, err
 		}
 		op.Payload, op.Members = string(claim), strings.Fields(string(sigs))
+	case "accept-incident":
+		op.Check, op.Reason = w[0], strings.TrimSpace(a.get("reason"))
+		switch {
+		case a.has("undo"):
+			op.Kind = "undo-incident"
+		case op.Reason == "":
+			return op, errors.New("accept-incident needs --reason <text>")
+		}
+		op.ID, err = number(w[1])
 	case "wallet-hold":
 		op.Value = a.get("for")
 	case "deliver-cs":
@@ -328,7 +339,7 @@ func ctl(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		r.show = printer{errOut}
 	}
 	var op control.Op
-	if !slices.Contains([]string{"status", "pending", "alignment"}, name) {
+	if !slices.Contains([]string{"status", "pending", "alignment", "incidents"}, name) {
 		if op, err = opOf(name, a, words); err != nil {
 			return fail(err)
 		}
@@ -348,6 +359,8 @@ func ctl(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		code, err = r.pending()
 	case "alignment":
 		code, err = r.alignment()
+	case "incidents":
+		code, err = r.incidents()
 	default:
 		code, err = r.operate(op)
 	}
@@ -429,8 +442,14 @@ func (r *ctlRun) operate(op control.Op) (int, error) {
 			return exitNotConfirmed, err
 		}
 	}
-	// a proof that slashes is asked for always
-	if !r.args.has("yes") || op.Kind == "prove-false-claim" {
+	// an accepted incident lets the relayer sign again: the number is typed, always
+	if op.Kind == "accept-incident" {
+		id := strconv.FormatUint(op.ID, 10)
+		if r.ask("type the id "+id+" to accept: ") != id {
+			r.show.line("not confirmed: nothing was accepted")
+			return exitNotConfirmed, nil
+		}
+	} else if !r.args.has("yes") || op.Kind == "prove-false-claim" { // a proof that slashes is asked for always
 		if answer := r.ask("proceed? [y/N] "); answer != "y" && answer != "yes" {
 			r.show.line("not confirmed: nothing was sent")
 			return exitNotConfirmed, nil
@@ -550,6 +569,9 @@ func (r *ctlRun) status() (int, error) {
 	if len(s.OpenMints) > 0 {
 		p.line("open mints (deposits): %v", s.OpenMints)
 	}
+	for _, i := range s.Incidents {
+		r.incident(i)
+	}
 	p.line("node wallet %s CS, submitter %s POL, Polygon wallet %s POL", s.NodeCS, s.SubmitterPOL, s.WalletPOL)
 	p.line("fees: %s CS in 24h, %s CS in 7d; %d timed reads today, %s CS", s.FeesCS24h, s.FeesCS7d, s.TimedReads,
 		s.TimedFeesCS)
@@ -557,6 +579,48 @@ func (r *ctlRun) status() (int, error) {
 		p.line("not read: %s", u)
 	}
 	return exitDone, nil
+}
+
+func (r *ctlRun) incidents() (int, error) {
+	list, err := r.api.Incidents(r.ctx)
+	if err != nil {
+		return 0, err
+	}
+	if r.args.has("json") {
+		return exitDone, r.json(list)
+	}
+	for _, i := range list {
+		r.incident(i)
+	}
+	if len(list) == 0 {
+		r.show.line("no incidents")
+	}
+	return exitDone, nil
+}
+
+func (r *ctlRun) incident(i loops.Incident) {
+	state := "not accepted"
+	switch {
+	case i.Accepted:
+		state = "accepted " + at(i.AcceptedAtMs) + ": " + i.Reason
+	case i.AcceptedAtMs != 0:
+		state = "accepted " + at(i.AcceptedAtMs) + " but the finding differs, so it fails: " + i.Reason
+	}
+	r.show.line("%s %d: %s", i.Check, i.ID, state)
+	if i.FirstSeenMs != 0 {
+		r.show.line("  first seen %s", at(i.FirstSeenMs))
+	}
+	keys := make([]string, 0, len(i.Values))
+	for k := range i.Values {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		r.show.line("  %s: %s", k, i.Values[k])
+	}
+	if i.Blocked != "" {
+		r.show.line("  cannot be accepted now: %s", i.Blocked)
+	}
 }
 
 func (r *ctlRun) pending() (int, error) {

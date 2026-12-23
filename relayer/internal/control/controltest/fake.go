@@ -21,6 +21,7 @@ type Fake struct {
 	StatusV    control.Status
 	PendingV   control.Pending
 	AlignmentV []loops.Alignment
+	IncidentsV []loops.Incident
 	// Plan answers Prepare; nil gives a plan with the op and ID "p1".
 	Plan    func(control.Op) (control.Plan, error)
 	Result  control.Result
@@ -36,6 +37,8 @@ var _ control.API = (*Fake)(nil)
 func (f *Fake) Status(context.Context) (control.Status, error)       { return f.StatusV, nil }
 func (f *Fake) Pending(context.Context) (control.Pending, error)     { return f.PendingV, nil }
 func (f *Fake) Alignment(context.Context) ([]loops.Alignment, error) { return f.AlignmentV, nil }
+
+func (f *Fake) Incidents(context.Context) ([]loops.Incident, error) { return f.IncidentsV, nil }
 
 func (f *Fake) Prepare(_ context.Context, op control.Op) (control.Plan, error) {
 	f.mu.Lock()

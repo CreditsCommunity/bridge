@@ -211,6 +211,8 @@ type Env struct {
 
 	// openSuspicion is set by the watchdog while a suspicion is open: no withdrawal is signed.
 	openSuspicion bool
+	// burnsReread and claimsReread are where the watchdog goes on reading the listed records again.
+	burnsReread, claimsReread uint64
 	// mintReadMs is when MintHistoryStep last read.
 	mintReadMs int64
 	// submitFrom is the update kind the next step of the submitter starts at.

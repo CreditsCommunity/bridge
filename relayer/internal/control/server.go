@@ -192,6 +192,10 @@ func (s *Server) handler() http.Handler {
 		v, err := s.api.Alignment(r.Context())
 		answer(w, v, err)
 	})
+	mux.HandleFunc("GET /v1/incidents", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.api.Incidents(r.Context())
+		answer(w, v, err)
+	})
 	mux.HandleFunc("POST /v1/prepare", func(w http.ResponseWriter, r *http.Request) {
 		var in prepareRequest
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {

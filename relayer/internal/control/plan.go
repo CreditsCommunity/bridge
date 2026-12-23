@@ -292,7 +292,8 @@ func (s *Service) builders() map[string]builder {
 		"sign-whitelist": s.signWhitelist, "sign-founder-removal": s.signRemoval,
 		"sign-founder-removal-cancel": s.signRemovalCancel, "resend": s.resend, "why": s.why,
 		"prove-false-claim": s.proveFalseClaim,
-		kindHold:            s.walletHold, kindRelease: s.walletRelease,
+		"accept-incident":   s.acceptIncident, "undo-incident": s.undoIncident,
+		kindHold: s.walletHold, kindRelease: s.walletRelease,
 	}
 }
 

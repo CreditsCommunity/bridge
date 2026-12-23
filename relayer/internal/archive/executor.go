@@ -154,6 +154,7 @@ type executorEngine struct {
 	server   *thrift.TSimpleServer
 	cmd      *exec.Cmd
 	done     <-chan struct{}
+	log      *os.File // of its output
 	trans    thrift.TTransport
 	client   *executor.ContractExecutorClient
 	stubPort int
@@ -338,7 +339,7 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 	if err != nil {
 		return err
 	}
-	defer log.Close()
+	e.log = log
 	cmd := exec.Command(filepath.Join(cfg.JDK, "bin", "java"), append([]string{"-Xmx768m",
 		"-XX:MaxMetaspaceSize=256m", "-XX:MaxDirectMemorySize=64m", "-XX:-UsePerfData",
 		"-XX:+DisableAttachMechanism", "-Djava.io.tmpdir=" + e.work, "-Duser.home=" + e.work}, modules...)...)
@@ -466,7 +467,7 @@ func (e *executorEngine) inspect() error {
 	// a process that ends loses its sockets: that is no violation, but nothing of it is accepted either
 	select {
 	case <-e.done:
-		return errors.New("it has exited")
+		return fmt.Errorf("it has exited: %s", logTail(e.log))
 	case <-time.After(500 * time.Millisecond):
 	}
 	e.violated = fmt.Errorf("its sockets: %w", err)
@@ -533,6 +534,9 @@ func (e *executorEngine) Close() {
 		_ = syscall.Kill(-e.cmd.Process.Pid, syscall.SIGKILL)
 		<-e.done
 		e.cmd = nil // once reaped, its process id is free for another
+	}
+	if e.log != nil {
+		_ = e.log.Close()
 	}
 	if e.server != nil {
 		_ = e.server.Stop()

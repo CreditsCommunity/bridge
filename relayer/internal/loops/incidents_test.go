@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -248,167 +247,60 @@ func TestWhatCannotBeAccepted(t *testing.T) {
 	}
 }
 
-func TestAcceptancesDoNotHideWhatTheListCannotHold(t *testing.T) {
+// A mint mismatch beyond a full list of accepted ones is not passed: the watchdog is never complete, and judges the
+// rest all the same.
+func TestMintHashBeyondAFullListIsNeverPassed(t *testing.T) {
 	t.Parallel()
-	const listed = 16
-	c := funded(t, 5)
-	var ids []uint64
-	for range listed + 1 {
-		ids = append(ids, c.burn(t, 5*usd))
-	}
-	for _, id := range ids[:listed] {
-		c.falseRecord(t, id)
-	}
-	e := c.Envs[4]
+	const more = "16 findings listed, more not shown: mint-hash"
+	c := funded(t, 3)
+	c.deposits(17)
+	e := c.Envs[0]
+	must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
+	gone := false
+	e.L.Ten.Mint = changedMint{e.L.Ten.Mint, func(id uint64, r contracts.MintRecord) contracts.MintRecord {
+		if id >= 1 && id <= 17 && !(gone && id == 17) {
+			r = contracts.MintRecord{ID: id, Status: 1, Hash: [32]byte{1}}
+		}
+		return r
+	}, true, 18}
 	c.judged(t, e)
-	for _, id := range ids[:listed] {
-		accept(t, e, "burn-record-differs", id)
+	for id := range uint64(16) {
+		accept(t, e, "mint-hash", id+1)
 	}
-	c.judged(t, e)
-	e.healthyWatch(t)
-
-	c.falseRecord(t, ids[listed])
-	c.judged(t, e) // at depth: the check is marked
-	c.judged(t, e) // and then judged
-	overflowed := func() {
+	held := func() {
 		t.Helper()
-		if !slices.Contains(checksOf(t, e), "burn-record-differs") {
-			t.Fatal("a finding that does not fit the list passes", e.L.Alarms)
+		c.judged(t, e)
+		c.judged(t, e)
+		waits := slices.ContainsFunc(e.L.Waits, func(w loops.Wait) bool { return strings.Contains(w.Why, more) })
+		if e.L.WatchdogOK || !waits || len(failures(e)) != 0 || e.L.Invariant != loops.InvariantHolds {
+			t.Fatal(e.L.WatchdogOK, e.L.Waits, e.L.Alarms, e.L.Invariant)
 		}
 		list, err := loops.Incidents(e.L)
 		must(t, err)
-		if !slices.ContainsFunc(list, func(i loops.Incident) bool {
-			return i.Check == "burn-record-differs" && i.Overflow == 1 && i.ID == ids[listed] &&
-				strings.Contains(i.Blocked, "did not fit")
-		}) {
+		if !slices.ContainsFunc(list, func(i loops.Incident) bool { return i.More && strings.Contains(i.Blocked, more) }) {
 			t.Fatalf("%+v", list)
 		}
-		i, err := loops.FindIncident(e.L, "burn-record-differs", ids[0])
-		must(t, err)
-		if i.Accepted || loops.AcceptIncident(e.L, i, "again") == nil {
-			t.Fatalf("%+v", i)
-		}
 	}
-	overflowed()
+	held()
 
 	// and after a restart
 	path := filepath.Join(filepath.Dir(e.PubDir), "db", "store.db")
 	must(t, e.Store.Close())
 	st, err := store.Open(path, store.Identity{ChainID: c.W.ChainID(), Vault: c.W.VaultAddress(),
-		Registry: c.W.Bridge(), NodeWallet: c.W.Identities[4].NodeWallet})
+		Registry: c.W.Bridge(), NodeWallet: c.W.Identities[0].NodeWallet})
 	must(t, err)
 	t.Cleanup(func() { st.Close() })
 	e.Store = st
+	mint := e.L.Ten.Mint
 	e.start(t)
-	c.judged(t, e)
-	c.judged(t, e)
-	overflowed()
-}
+	e.L.Ten.Mint = mint
+	held()
 
-// asAsked is Custody showing record id as Token's burn request has it: the false one's block was replaced.
-type asAsked struct {
-	contracts.Custody
-	token contracts.Token
-	id    uint64
-}
-
-func (a asAsked) right(ctx context.Context, w contracts.Withdrawal) (contracts.Withdrawal, error) {
-	b, _, err := a.token.Burn(ctx, w.ID)
-	w.To = b.To
-	w.Hash = eip712.HashStruct(w.Claim())
-	return w, err
-}
-
-func (a asAsked) Withdrawal(ctx context.Context, id uint64) (contracts.Withdrawal, bool, error) {
-	w, ok, err := a.Custody.Withdrawal(ctx, id)
-	if err != nil || !ok || id != a.id {
-		return w, ok, err
-	}
-	w, err = a.right(ctx, w)
-	return w, ok, err
-}
-
-func (a asAsked) WithdrawalsFrom(ctx context.Context, from uint64, n int) ([]contracts.Withdrawal, error) {
-	list, err := a.Custody.WithdrawalsFrom(ctx, from, n)
-	for i := range list {
-		if err == nil && list[i].ID == a.id {
-			list[i], err = a.right(ctx, list[i])
-		}
-	}
-	return list, err
-}
-
-// full is a watchdog whose list of false burns is full, all accepted, and one more false burn ready.
-func full(t *testing.T) (c *wdCluster, e *env, last uint64) {
-	t.Helper()
-	c = funded(t, 5)
-	var ids []uint64
-	for range 17 {
-		ids = append(ids, c.burn(t, 5*usd))
-	}
-	for _, id := range ids[:16] {
-		c.falseRecord(t, id)
-	}
-	e = c.Envs[4]
-	c.judged(t, e)
-	for _, id := range ids[:16] {
-		accept(t, e, "burn-record-differs", id)
-	}
-	c.judged(t, e)
-	e.healthyWatch(t)
-	return c, e, ids[16]
-}
-
-func marked(t *testing.T, e *env) bool {
-	t.Helper()
-	list, err := loops.Incidents(e.L)
-	must(t, err)
-	return slices.ContainsFunc(list, func(i loops.Incident) bool { return i.Overflow != 0 })
-}
-
-func TestAShallowFindingBeyondAFullListIsNotMarked(t *testing.T) {
-	t.Parallel()
-	c, e, last := full(t)
-	c.falseRecord(t, last)
-	c.jump(t, 20*time.Second)
-	watch(t, e)
-	if marked(t, e) || e.L.WatchdogOK {
-		t.Fatal("a shallow finding was latched, or passed", e.L.Alarms)
-	}
-	// its block is replaced, and what replaces it is the request
+	// the block of the one beyond the list is replaced, and nothing is there
+	gone = true
 	c.W.ReplaceCreditsBlock(e.L.Health.Head)
-	e.refresh(t) // seen as replaced, before the next jump stores the new hashes as watched
-	if e.L.Health.LastUncertain == 0 {
-		t.Fatal("no uncertain block")
-	}
-	e.L.Ten.Custody = asAsked{e.L.Ten.Custody, e.L.Ten.Token, last}
+	e.refresh(t)
 	c.judged(t, e)
 	c.judged(t, e)
-	if marked(t, e) {
-		t.Fatal("marked")
-	}
-	e.healthyWatch(t)
-}
-
-func TestAReplacedBlockDropsTheMark(t *testing.T) {
-	t.Parallel()
-	c, e, last := full(t)
-	c.falseRecord(t, last)
-	c.judged(t, e)
-	c.judged(t, e)
-	if !marked(t, e) {
-		t.Fatal("not marked at depth")
-	}
-	c.W.ReplaceCreditsBlock(e.L.Health.Head)
-	e.refresh(t) // seen as replaced, before the next jump stores the new hashes as watched
-	if e.L.Health.LastUncertain == 0 {
-		t.Fatal("no uncertain block")
-	}
-	e.L.Ten.Custody = asAsked{e.L.Ten.Custody, e.L.Ten.Token, last}
-	c.judged(t, e)
-	c.judged(t, e)
-	if marked(t, e) {
-		t.Fatal("still marked")
-	}
 	e.healthyWatch(t)
 }

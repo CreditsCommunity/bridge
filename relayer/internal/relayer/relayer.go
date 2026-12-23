@@ -184,11 +184,14 @@ type task struct {
 	vault       bool // needs the vault
 	background  bool
 	group       string // steps of one group write the same rows of the store: one runs at a time
+	yields      *task  // of the group: a cycle that held it back for this one does not start this one again first
 
 	// the cycle's own
 	last    time.Time
 	started time.Time
 	done    chan outcome // while the step is alive
+	// held: the last cycle that would have run it found its group busy
+	held bool
 	// of the last run that ended
 	alarms   []string
 	panicked bool
@@ -448,7 +451,13 @@ func (r *Relayer) wire() {
 	signs("Reports", method((*loops.Env).ReportsStep))
 	background(signs("Conditions", method((*loops.Env).ConditionsStep)))
 	background(signs("Voters", method((*loops.Env).VotersStep)))
-	signs("Participation", loops.ParticipationStep).every = participationEvery
+	participation := signs("Participation", loops.ParticipationStep)
+	participation.every, participation.group = participationEvery, "participation"
+	// Mint's history is read every cycle while it is behind; it writes what Participation reads, so one runs at a
+	// time, and the reading gives way when Participation found it running
+	history := plain("MintHistory", loops.MintHistoryStep)
+	background(history)
+	history.group, history.yields = "participation", participation
 	signs("Payees", loops.PayeesStep)
 	signs("Close", loops.CloseStep)
 	signs("Payout", loops.PayoutStep)
@@ -638,14 +647,23 @@ func (r *Relayer) groupBusy(t *task) bool {
 
 // run runs a task with the values of the cycle, unless it is still alive or not yet due.
 func (r *Relayer) run(ctx context.Context, t *task) (ok bool) {
-	if r.collect(t) || r.groupBusy(t) {
+	if r.collect(t) {
 		return false
 	}
 	now := r.d.Clock.Now()
-	if t.every > 0 && !t.last.IsZero() && now.Sub(t.last) < t.every && now.After(t.last) {
+	due := t.every <= 0 || t.last.IsZero() || now.Sub(t.last) >= t.every || !now.After(t.last)
+	if r.groupBusy(t) {
+		t.held = due
+		return false
+	}
+	if !due {
 		return true
 	}
-	t.last = now
+	if t.yields != nil && t.yields.held {
+		t.yields.held = false
+		return true
+	}
+	t.held, t.last = false, now
 	if t.env != nil {
 		t.env.Adopt(r.now)
 	}

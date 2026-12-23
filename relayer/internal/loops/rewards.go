@@ -185,8 +185,9 @@ func (e *Env) rewardsClock() (now, t0 int64, cur uint64, ok bool) {
 
 // ---- participation -----------------------------------------------------------------------------------------
 
-// ParticipationStep signs the Participation of the last ended epoch of Mint, Attest and Tally, and keeps the archives
-// its checks need: the digests of Tally, which keeps two periods only, and the calls of Mint.
+// ParticipationStep signs the Participation of the last ended epoch of Mint, Attest and Tally, and keeps the archive
+// its checks of Tally need: the digests, which Tally keeps for two periods only. Mint's is signed from the history
+// MintHistoryStep keeps.
 func ParticipationStep(ctx context.Context, e *Env) error {
 	now, t0, cur, ok := e.rewardsClock()
 	if !ok || e.Ten.Rewards == nil {
@@ -198,9 +199,6 @@ func ParticipationStep(ctx context.Context, e *Env) error {
 	}
 	if !e.memberOf(cert.TargetRewards) {
 		return errors.Join(errs...)
-	}
-	if e.Ten.Mint != nil {
-		errs = append(errs, e.keepMint(ctx, t0))
 	}
 	if cur == 0 {
 		return errors.Join(errs...)
@@ -246,6 +244,52 @@ func (e *Env) pruneNotes(cur uint64) error {
 		}
 	}
 	return e.saveState(rwPrunedReport, cur-rwKeptEpochs+1)
+}
+
+// mintHistoryEveryMs paces the reading of Mint's history while nothing waits for it.
+const mintHistoryEveryMs = 10 * 60_000
+
+// MintHistoryStep reads on in the history of Mint's calls, within a step's budget. Anybody lengthens that history with
+// failed calls, so it reads every cycle while it is behind: while the history is not read through, and while the Mint
+// participation of the last ended epoch is not signed and Rewards still takes it (until it closes the accounting, at
+// the latest up to the end of the next epoch).
+func MintHistoryStep(ctx context.Context, e *Env) error {
+	now, t0, cur, ok := e.rewardsClock()
+	if !ok || e.Ten.Rewards == nil || e.Ten.Mint == nil || !e.memberOf(cert.TargetRewards) {
+		return nil
+	}
+	behind, err := e.mintHistoryBehind(ctx, cur)
+	if err != nil {
+		return err
+	}
+	if !behind && now >= e.mintReadMs && now-e.mintReadMs < mintHistoryEveryMs {
+		return nil
+	}
+	e.mintReadMs = now
+	return e.keepMint(ctx, t0)
+}
+
+func (e *Env) mintHistoryBehind(ctx context.Context, cur uint64) (bool, error) {
+	st, err := loadStored(e.Store.Report, rwInputsMint)
+	if err != nil {
+		return false, err
+	}
+	// a replaced block puts what was read in doubt
+	if !st.Now.Complete || st.Now.Uncertain != e.Health.Uncertain() {
+		return true, nil
+	}
+	if cur == 0 {
+		return false, nil
+	}
+	key := strconv.FormatUint(cur-1, 10) + ":" + strconv.Itoa(int(cert.TargetMint))
+	if _, signed, err := e.signed(cert.Participation, key); err != nil || signed {
+		return false, err
+	}
+	acc, err := e.Ten.Rewards.Accounting(ctx, cur-1)
+	if err != nil {
+		return false, fmt.Errorf("loops: accounting of %d: %w", cur-1, err)
+	}
+	return !acc.Closed, nil
 }
 
 // keepMint reads on in Mint's history, and drops the payloads built from a history that does not match Mint.

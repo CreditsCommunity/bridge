@@ -204,6 +204,8 @@ type Env struct {
 
 	// openSuspicion is set by the watchdog while a suspicion is open: no withdrawal is signed.
 	openSuspicion bool
+	// mintReadMs is when MintHistoryStep last read.
+	mintReadMs int64
 	// submitFrom is the update kind the next step of the submitter starts at.
 	submitFrom int
 	// guard is what the last watchdog run found, for MayUnpauseToken.

@@ -87,7 +87,7 @@ func mintedEpoch(t *testing.T) (c *cluster, source string) {
 func (c *cluster) signMintInSteps(t *testing.T, e *env, between func(step int)) (payload string, steps int) {
 	t.Helper()
 	for steps = 1; steps < 400; steps++ {
-		e.run(t, loops.ParticipationStep)
+		e.run(t, participate)
 		if p, ok := c.signed(t, e.I, cert.Participation, "0:9"); ok {
 			return p, steps
 		}
@@ -138,7 +138,7 @@ func TestHistoryRewindsAfterAReplacedBlock(t *testing.T) {
 	c.mint(t, 100_000_000)
 	c.mint(t, 100_000_000)
 	e := c.Envs[0]
-	e.run(t, loops.ParticipationStep)
+	e.run(t, participate)
 	if all, epoch := e.mintCounts(t); all != 2 || epoch != 2 {
 		t.Fatal(all, epoch)
 	}
@@ -154,14 +154,15 @@ func TestHistoryRewindsAfterAReplacedBlock(t *testing.T) {
 	// at first the node shows a chain without the third mint
 	chain := e.L.Chain
 	e.L.Chain = shownChain{chain, func(r credits.ContractTx) bool { return r.ID == third.ID || r.StartTx == third.ID }}
-	e.run(t, loops.ParticipationStep)
+	e.L.ResetMintPace()
+	e.run(t, participate)
 	last := e.readTo(t, "rewards-inputs/mint")
 	if all, _ := e.mintCounts(t); all != 2 || last <= third.ID.Seq || kept >= third.ID.Seq {
 		t.Fatal(all, kept, third.ID.Seq, last)
 	}
 	e.L.Chain = chain
 	c.W.ReplaceCreditsBlock(third.ID.Seq)
-	e.run(t, loops.ParticipationStep)
+	e.run(t, participate)
 	if all, epoch := e.mintCounts(t); all != 3 || epoch != 3 {
 		t.Fatalf("%d mints, %d of the epoch: not read again from the replaced block", all, epoch)
 	}
@@ -368,7 +369,7 @@ func TestRewardNotesPruned(t *testing.T) {
 	t.Parallel()
 	c, _ := mintedEpoch(t)
 	e := c.Envs[0]
-	e.twice(t, loops.ParticipationStep)
+	e.twice(t, participate)
 	has := func(key string) bool {
 		_, ok, err := e.Store.Report(key)
 		must(t, err)
@@ -378,7 +379,7 @@ func TestRewardNotesPruned(t *testing.T) {
 		t.Fatal("no note")
 	}
 	advanceTo(t, c.W, 4, time.Hour)
-	e.run(t, loops.ParticipationStep)
+	e.run(t, participate)
 	if has("rewards/seen/participation/0:9") {
 		t.Fatal("kept")
 	}

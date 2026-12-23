@@ -75,16 +75,17 @@ func TestMintHistoryOutrunsNoParticipation(t *testing.T) {
 	var mu sync.Mutex
 	var rows []credits.ContractTx
 	next := 0
-	// junk adds n failed calls, two rows each
+	// junk adds n failed calls, two rows each, five to a block in the blocks before the newest
 	junk := func(n int) {
 		s, err := g.W.Chain().Sync(ctx)
 		must(t, err)
 		mu.Lock()
 		defer mu.Unlock()
-		for range n {
-			call := credits.ContractTx{ID: credits.TxID{Seq: s.LastBlock - 1, Index: int32(1000 + next)},
+		for i := range n {
+			seq := s.LastBlock - 1 - int64((n-1-i)/5)
+			call := credits.ContractTx{ID: credits.TxID{Seq: seq - 1, Index: int32(1000 + next)},
 				Kind: credits.KindCall, Method: "nothing", TimeMs: 1, State: credits.StatePending}
-			rows = append(rows, call, credits.ContractTx{ID: credits.TxID{Seq: s.LastBlock, Index: int32(100_000 + next)},
+			rows = append(rows, call, credits.ContractTx{ID: credits.TxID{Seq: seq, Index: int32(100_000 + next)},
 				Kind: credits.KindState, StartTx: call.ID})
 			next++
 		}

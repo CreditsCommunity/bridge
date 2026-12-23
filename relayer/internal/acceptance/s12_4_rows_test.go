@@ -3,13 +3,19 @@
 package acceptance_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/mr-tron/base58"
+
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 )
 
@@ -199,5 +205,198 @@ func TestKilledBetweenStoreAndSend(t *testing.T) {
 	}
 	if c.applied(cert.Mint) != 1 {
 		t.Fatal("applied", c.applied(cert.Mint))
+	}
+}
+
+// A relayer whose digests differ in three of the last 24 hours goes Inactive; the others stay.
+func TestDigestDivergenceMakesInactive(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{faults: map[int]string{1: "divergent-digest"}})
+	c.backed()
+	c.run(2)
+	c.live(2)
+	if c.status(1) != contracts.RelayerActive {
+		t.Fatal("after two hours", c.status(1))
+	}
+	c.live(8)
+	// Attest raises the flag at its next transaction, and the relayers read flags every five minutes
+	c.until("Inactive", 30, func() bool { return c.status(1) == contracts.RelayerInactive })
+	for _, i := range []int{0, 2, 3, 4, 5, 6} {
+		if c.status(i) != contracts.RelayerActive {
+			t.Fatal("another went too", i, c.status(i))
+		}
+	}
+}
+
+// An application nobody votes on is rejected when its 14 days are over.
+func TestLowTurnoutApplicationRejected(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{Options: sim.Options{Spares: 1}})
+	c.run(2)
+	c.apply(7)
+	c.jump(13 * 24 * time.Hour)
+	c.run(5)
+	if s := c.status(7); s != contracts.RelayerApplied {
+		t.Fatal("decided before its time", s)
+	}
+	c.jump(24*time.Hour + time.Hour)
+	c.until("Rejected", 30, func() bool { return c.status(7) == contracts.RelayerRejected })
+}
+
+// pace is n steps of four hours: enough for a condition to be reported each day.
+func (c *cluster) pace(n int) {
+	c.t.Helper()
+	for range n {
+		c.jump(4*time.Hour - round)
+		c.step()
+	}
+}
+
+// A relayer whose delegations fall short for 30 days goes Inactive, and comes back once they are there again.
+func TestConditionsFailedThirtyDays(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.backed()
+	c.run(2)
+	c.pace(6 * 3)
+	c.W.SetDelegations(c.N[1].wallet(), nil)
+	c.pace(6 * 25)
+	if s := c.status(1); s != contracts.RelayerActive {
+		t.Fatal("before 30 days", s)
+	}
+	c.pace(6 * 10)
+	if s := c.status(1); s != contracts.RelayerInactive {
+		t.Fatal("after 35 days", s, c.W.Flags(c.N[1].wallet()))
+	}
+	for _, i := range []int{0, 2, 3, 4, 5, 6} {
+		if c.status(i) != contracts.RelayerActive {
+			t.Fatal("another went too", i, c.status(i))
+		}
+	}
+	c.backed()
+	for range 6 * 10 {
+		if c.status(1) == contracts.RelayerActive {
+			return
+		}
+		c.pace(1)
+	}
+	t.Fatal("not back after ten days", c.status(1), c.W.Flags(c.N[1].wallet()))
+}
+
+// block has the members decide the end of the vault and waits until the vault takes it.
+func (c *cluster) block() {
+	c.t.Helper()
+	id := c.proposed("block", "")
+	c.do(0, control.Op{Kind: "execute", ID: id})
+}
+
+func (c *cluster) vaultValues() cert.VaultValues {
+	c.t.Helper()
+	n, _ := c.finalBlock()
+	v, err := c.W.VaultReader().Values(ctx, n)
+	must(c.t, err)
+	return v
+}
+
+// A block with deposits still in flight: all of them are below blockedDepositId and are minted, with no fee.
+func TestBlockWithDepositsInFlight(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	// in flight: made before the block and not minted when it arrives
+	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].restartWith("withhold=Mint")
+	}
+	var ids []uint64
+	for i := range byte(5) {
+		ids = append(ids, c.W.Deposit(user(1+i), 100*usdc, 0))
+	}
+	c.block()
+	c.until("blocked", 30, func() bool { return c.vaultValues().WithdrawOnly })
+	if v := c.vaultValues(); v.BlockedDepositID <= ids[4] {
+		t.Fatal("a deposit is at or above the limit", v.BlockedDepositID, ids)
+	}
+	c.hour() // the members certify a view of the blocked vault
+	for _, id := range ids {
+		if c.W.Minted(id) {
+			t.Fatal("not in flight", id)
+		}
+	}
+	for _, x := range c.N {
+		x.restartWith("")
+	}
+	for _, id := range ids {
+		c.until("minted", 30, func() bool { return c.W.Minted(id) })
+	}
+	c.run(10)
+	for i := range byte(5) {
+		if got := c.balance(user(1 + i)); got != 100*usdc {
+			t.Fatal("not the whole deposit", i, got)
+		}
+	}
+	if _, err := c.W.TryDeposit(user(9), 100*usdc, 0); err == nil {
+		t.Fatal("a deposit was taken after the block")
+	}
+}
+
+// After a block and a vote for a new bridge, users move their own funds. Relayers hold the claims until
+// migrationTime, before which the vault pays the fallback at once; a claim the new vault has not had 30 days after
+// the vault first saw it goes to the fallback.
+func TestMigrationClaimsHeldThenFallback(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	c.fund(user(1), 100*usdc)
+	c.fund(user(2), 3_990*usdc) // with the first claim above the daily cap of 4,000: its claim is queued
+	c.block()
+	c.until("blocked", 30, func() bool { return c.vaultValues().WithdrawOnly })
+	c.hour()
+	next := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	c.W.SetCode(next, true)
+	bridge := [32]byte{31: 5}
+	id := c.proposedWith("migration", base58.Encode(bridge[:]), next.Hex())
+	c.do(0, control.Op{Kind: "execute", ID: id})
+	at := func() uint64 {
+		n, _ := c.finalBlock()
+		v, err := c.W.VaultReader().MigrationTime(ctx, n)
+		must(t, err)
+		return v
+	}
+	c.until("the vault has the migration", 30, func() bool { return at() != 0 })
+	// Token opens migrate seven days after the decision arrives
+	c.jump(7*24*time.Hour + time.Hour)
+	c.run(5)
+	small, err := c.W.Migrate(user(1), 50*usdc, user(1), evmUser(1))
+	must(t, err)
+	large, err := c.W.Migrate(user(2), 3_980*usdc, user(2), evmUser(2))
+	must(t, err)
+	c.until("claims signed", 30, func() bool { return len(c.claimFiles(small)) >= 4 && len(c.claimFiles(large)) >= 4 })
+	c.until("sent to the vault from migrationTime", 60, func() bool { return c.W.Paid(small) })
+	if _, now := c.finalBlock(); now < at() {
+		t.Fatal("paid before migrationTime", now, at())
+	}
+	c.until("the large claim is queued", 60, func() bool {
+		n, _ := c.finalBlock()
+		events, err := c.W.VaultReader().ClaimEvents(ctx, 0, n)
+		must(t, err)
+		return slices.ContainsFunc(events, func(e evm.ClaimEvent) bool { return e.ID == large && e.Queued })
+	})
+	c.jump(31 * 24 * time.Hour)
+	c.run(3)
+	must(t, c.W.ExecuteQueued(4))
+	n, _ := c.finalBlock()
+	events, err := c.W.VaultReader().ClaimEvents(ctx, 0, n)
+	must(t, err)
+	to := map[uint64]common.Address{}
+	for _, e := range events {
+		if !e.Queued {
+			to[e.ID] = e.Paid
+		}
+	}
+	if to[small] != next {
+		t.Fatal("the claim sent in time went to", to[small])
+	}
+	if to[large] != evmUser(2) {
+		t.Fatal("the claim left 30 days went to", to[large])
 	}
 }

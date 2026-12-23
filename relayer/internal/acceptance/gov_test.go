@@ -24,7 +24,12 @@ func (c *cluster) decideAdmit(version string) {
 // proposed is a proposal made and voted by every relayer, its voting over: ready to execute.
 func (c *cluster) proposed(kind, key string) uint64 {
 	c.t.Helper()
-	c.do(0, control.Op{Kind: "propose", ProposalKind: kind, Key: key})
+	return c.proposedWith(kind, key, "")
+}
+
+func (c *cluster) proposedWith(kind, key, value string) uint64 {
+	c.t.Helper()
+	c.do(0, control.Op{Kind: "propose", ProposalKind: kind, Key: key, Value: value})
 	c.run(3)
 	id := c.proposal()
 	for i := range c.N {

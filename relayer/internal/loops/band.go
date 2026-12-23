@@ -12,6 +12,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -265,6 +266,11 @@ func (e *Env) bandDay(ctx context.Context, history *bandHistory, day, today uint
 		e.alarm(AlarmBandRatchet, "critical", true, "day", day, "held", in.Held.Ref, "heldDay", in.Held.Day)
 		return false, nil
 	}
+	if e.Faults.Arg(faults.FalseCert) == cert.BandDay.Name() {
+		if f, err = falseBandDay(day, int64(in.Held.Ref)); err != nil {
+			return false, fmt.Errorf("loops: %w", err)
+		}
+	}
 	seq, _ := e.deepSeq()
 	err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: []cert.Target{cert.TargetExchange}})
 	switch {
@@ -277,6 +283,13 @@ func (e *Env) bandDay(ctx context.Context, history *bandHistory, day, today uint
 		return false, fmt.Errorf("loops: band of day %d: %w", day, err)
 	}
 	return false, nil
+}
+
+// falseBandDay is the fault false-cert=BandDay: the held reference up by a half, inside the ratchet, whatever traded.
+func falseBandDay(day uint64, held int64) (cert.Fact, error) {
+	ref := min(held+held/2, maxBandPrice)
+	floor := (ref*(wholeShare-ratchetDown) + wholeShare - 1) / wholeShare
+	return cert.NewBandDay(day, units.Price(ref), units.Price(floor), units.Price(ref*(wholeShare+ratchetUp)/wholeShare))
 }
 
 func (e *Env) bandDone(day uint64) error {

@@ -12,7 +12,8 @@ const (
 	// FalseClaim signs a false claim. Arg "collude": one false claim shared with the other colluders.
 	FalseClaim = "false-claim"
 	// FalseCert signs a false fact of the type named by Arg: e.g. Burn with another `to`, ExchangeCredit with
-	// amount x 10, ExchangeDebits paying its own wallet, Mint of a deposit that does not exist.
+	// amount x 10, ExchangeDebits paying its own wallet, BandDay with the reference up by a half, Mint of a deposit that does
+	// not exist.
 	FalseCert = "false-cert"
 	// Withhold signs nothing and submits nothing of the types in Arg: "all" or a comma list of type names.
 	Withhold = "withhold"

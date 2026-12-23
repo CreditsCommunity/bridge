@@ -47,6 +47,14 @@ var falseClaimTo = common.Address{19: 0xfc}
 // errWait ends a step without an error: this id and the later ones wait.
 var errWait = errors.New("loops: wait")
 
+// mayRelease is what every step that lets USDC leave the vault requires: the node in sync with no uncertain block, the
+// watchdog clean, no suspicion of it open, Token not fully paused, no mint mismatch and the relayer not withheld.
+func (e *Env) mayRelease() bool {
+	_, deep := e.deepSeq()
+	return deep && e.WatchdogOK && !e.openSuspicion && e.View.TokenPause.Kind != tokenPauseFull &&
+		e.View.MintMismatch == nil && !e.withheldAll()
+}
+
 // WithdrawalStep signs the vault Claim of each of Custody's withdrawal records (spec 7.4): only of a record that is
 // Token's own burn request and whose hash is that of the claim, once it is deep, and written to the store first. One
 // the vault shows claimed at the finalized block is skipped. A mismatch stops at its id. During a pause by one relayer
@@ -61,8 +69,7 @@ var errWait = errors.New("loops: wait")
 // the block of the relay that made it, so nothing is signed earlier than allowed; unlike a search of Custody's
 // history it also holds for a relay made through another contract, which Custody's history does not show.
 func WithdrawalStep(ctx context.Context, e *Env) error {
-	if _, ok := e.deepSeq(); !ok || !e.WatchdogOK || e.openSuspicion || e.View.TokenPause.Kind == tokenPauseFull ||
-		e.View.MintMismatch != nil || e.Ten.Custody == nil || e.Ten.Token == nil || e.withheldAll() {
+	if !e.mayRelease() || e.Ten.Custody == nil || e.Ten.Token == nil {
 		return nil
 	}
 	if e.Cfg.Polygon.ChainID == 0 || vaultAddress(e) == (common.Address{}) {

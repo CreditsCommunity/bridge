@@ -977,8 +977,10 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   what it leaves out is watched by `mint-beyond-deposits`. A mint beyond the deposits for 5 minutes from its first
   sight, with the source still behind, leaves the check incomplete; that ends in `watchdog-blind`, never in a pause.
 - While any such suspicion is open (`mint-beyond-deposits`, `mint-hash`, `i1`, `queue`, `unknown-claim`), young ones
-  included, the relayer signs no withdrawal (`withdrawals-held`) and keeps its failure flag: a source that always
-  lags by a round costs that relayer its withdrawal signatures only.
+  included, the relayer signs no withdrawal (`withdrawals-held`), submits no migration claim, signs no raise of the
+  vault's cap and no migration, and keeps its failure flag: a source that always lags by a round costs that relayer
+  what lets USDC leave the vault only. `WithdrawalStep` and `MigrationClaimsStep` share one condition: node deep,
+  watchdog clean, no suspicion open, Token not fully paused, no mint mismatch, relayer not withheld.
 - A bad burn record, a claim that does not match and a bad slash are read again, and cleared only by a record that
   matches; a claim that had no open record (a second payment) is never cleared. A pause of its own that Token and the
   history no longer show (its block was replaced) is sent again.

@@ -60,8 +60,7 @@ func MigrationClaimsStep(ctx context.Context, e *Env) error {
 	if err := e.forgetPaid(ctx); err != nil {
 		return err
 	}
-	if !e.Health.Synced || !e.WatchdogOK || e.View.TokenPause.Kind == tokenPauseFull || e.View.MintMismatch != nil ||
-		e.Finalized == nil || e.Vault == nil || e.Submitter == nil || e.Cfg.Polygon.ChainID == 0 || e.withheldAll() {
+	if !e.mayRelease() || e.Finalized == nil || e.Vault == nil || e.Submitter == nil || e.Cfg.Polygon.ChainID == 0 {
 		return nil
 	}
 	fin := e.Finalized.Number.Uint64()

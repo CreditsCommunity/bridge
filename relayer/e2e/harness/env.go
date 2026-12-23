@@ -345,20 +345,22 @@ func (e *Env) deploy(ctx context.Context, wave string, consts ...string) error {
 func (e *Env) buildTen() error {
 	c := e.Contracts
 	n, m := e.Credits.Node, e.Master
+	// the harness reads timed getters too (Gov's proposals), paid by the master, with a budget that never binds
+	timed := contracts.WithTimed(contracts.NewTimedReader(n, m, maxFee, &timedCount{}, 1<<30, nil))
 	for _, x := range []struct {
 		address string
 		set     func([32]byte)
 	}{
-		{c.Registry, func(a [32]byte) { e.Ten.Registry = contracts.NewRegistry(n, m, a, maxFee) }},
-		{c.Bonds, func(a [32]byte) { e.Ten.Bonds = contracts.NewBonds(n, m, a, maxFee) }},
-		{c.Token, func(a [32]byte) { e.Ten.Token = contracts.NewToken(n, m, a, maxFee) }},
-		{c.Mint, func(a [32]byte) { e.Ten.Mint = contracts.NewMint(n, m, a, maxFee) }},
-		{c.Custody, func(a [32]byte) { e.Ten.Custody = contracts.NewCustody(n, m, a, maxFee) }},
-		{c.Exchange, func(a [32]byte) { e.Ten.Exchange = contracts.NewExchange(n, m, a, maxFee) }},
-		{c.Attest, func(a [32]byte) { e.Ten.Attest = contracts.NewAttest(n, m, a, maxFee) }},
-		{c.Tally, func(a [32]byte) { e.Ten.Tally = contracts.NewTally(n, m, a, maxFee) }},
-		{c.Rewards, func(a [32]byte) { e.Ten.Rewards = contracts.NewRewards(n, m, a, maxFee) }},
-		{c.Gov, func(a [32]byte) { e.Ten.Gov = contracts.NewGov(n, m, a, maxFee) }},
+		{c.Registry, func(a [32]byte) { e.Ten.Registry = contracts.NewRegistry(n, m, a, maxFee, timed) }},
+		{c.Bonds, func(a [32]byte) { e.Ten.Bonds = contracts.NewBonds(n, m, a, maxFee, timed) }},
+		{c.Token, func(a [32]byte) { e.Ten.Token = contracts.NewToken(n, m, a, maxFee, timed) }},
+		{c.Mint, func(a [32]byte) { e.Ten.Mint = contracts.NewMint(n, m, a, maxFee, timed) }},
+		{c.Custody, func(a [32]byte) { e.Ten.Custody = contracts.NewCustody(n, m, a, maxFee, timed) }},
+		{c.Exchange, func(a [32]byte) { e.Ten.Exchange = contracts.NewExchange(n, m, a, maxFee, timed) }},
+		{c.Attest, func(a [32]byte) { e.Ten.Attest = contracts.NewAttest(n, m, a, maxFee, timed) }},
+		{c.Tally, func(a [32]byte) { e.Ten.Tally = contracts.NewTally(n, m, a, maxFee, timed) }},
+		{c.Rewards, func(a [32]byte) { e.Ten.Rewards = contracts.NewRewards(n, m, a, maxFee, timed) }},
+		{c.Gov, func(a [32]byte) { e.Ten.Gov = contracts.NewGov(n, m, a, maxFee, timed) }},
 	} {
 		if x.address == "" {
 			continue
@@ -887,4 +889,13 @@ func (e *Env) submitters(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// timedCount is the harness' contracts.TimedStore.
+type timedCount struct{ n int }
+
+func (c *timedCount) TimedReads(uint64) (int, units.CS, error) { return c.n, 0, nil }
+func (c *timedCount) AddTimedRead(uint64, units.CS) (int, error) {
+	c.n++
+	return c.n, nil
 }

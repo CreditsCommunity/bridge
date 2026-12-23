@@ -3,6 +3,7 @@ package loops_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -391,4 +392,38 @@ func (x *xcluster) ledgerBad(t *testing.T) int {
 		must(t, json.Unmarshal(raw, &l))
 	}
 	return len(l.BadDebits)
+}
+
+// Every range that differed is kept; what goes out names the first of them and how many there are.
+func TestEveryListedRangeIsKept(t *testing.T) {
+	t.Parallel()
+	x := newExchange(t, 3)
+	x.debits(t, 1)
+	x.settle(t)
+	e := x.Envs[0]
+	bad := make([]string, 20)
+	for i := range bad {
+		bad[i] = fmt.Sprintf(`"%d":{"to":0,"why":"seeded"}`, 100+i)
+	}
+	// debitFrom above the ids: no new comparison covers them
+	must(t, e.Store.PutReport("watchdog/ledger",
+		[]byte(`{"debitFrom":1000,"badDebits":{`+strings.Join(bad, ",")+`}}`)))
+	x.falseDebit(t, x.tokenDebits(t).Next, 0)
+	x.badDebits(t)
+	if got := x.ledgerBad(t); got != 21 {
+		t.Fatal("kept", got)
+	}
+	e.refresh(t)
+	found, _ := loops.RunWatchdog(ctx, e.L)
+	for _, f := range found {
+		if f.Check != "debit-record-differs" {
+			continue
+		}
+		if ids := strings.Split(f.Details["ids"], ","); len(ids) != 16 || f.Details["count"] != "21" ||
+			len(f.Details) != 16+3 {
+			t.Fatal(len(ids), f.Details["count"], len(f.Details))
+		}
+		return
+	}
+	t.Fatal("not found")
 }

@@ -207,9 +207,10 @@ func signedAnother(ctx context.Context, e *harness.Env, t cert.Type, key uint64,
 }
 
 // wrongMint: relayer i signs every Mint with one unit more. Mint takes the others'. The faulted relayer's watchdog
-// then differs from the chain and pauses, as any member may: one pause, which holds the mint order for 72 hours and
-// no longer. The held relayers stay stopped until the false Mint is signed, so that it is signed while the true one
-// has no majority; they come back without faults.
+// then differs from the chain and pauses, as any member may. A single pause holds the mint order out of Token until U
+// members approve the unpause: the honest five do, once the faulted relayer runs without its fault. The held relayers
+// stay stopped until the false Mint is signed, so that it is signed while the true one has no majority; they come back
+// without faults.
 func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string, error) {
 	for _, j := range held {
 		if err := e.StopRelayer(j); err != nil {
@@ -266,10 +267,46 @@ func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string,
 			return "", fmt.Errorf("honest relayer %d failed mint-hash: %v", j+1, err)
 		}
 	}
+	// the order, which a single pause holds out of Token, is signed by the honest majority either way
+	err = e.Wait(ctx, 4*time.Minute, "four honest relayers to serve their signature of the mint order", func() (bool, error) {
+		n := 0
+		for _, j := range []int{0, 1, 2, 3, 4} {
+			if _, err := published(ctx, e, j, cert.MintOrder, id); err == nil {
+				n++
+			}
+		}
+		return n >= 4, fmt.Errorf("%d of the honest relayers serve it", n)
+	})
+	if err != nil {
+		return "", fmt.Errorf("%w; %s", err, orderState(ctx, e, id))
+	}
+	before, err := e.Ten.Token.BalanceOf(ctx, user.Public())
+	if err != nil {
+		return "", err
+	}
+	order := fmt.Sprintf("the order was in before the pause and credited %s", credited)
+	if before != credited {
+		if before != 0 {
+			return "", fmt.Errorf("the user holds %s csUSDC, want %s", before, credited)
+		}
+		// half an hour of the relayers' time is past every turn of the relay, and a single pause does not end by itself
+		if err := e.Live(ctx, 30*time.Minute, 10*time.Minute, 10*time.Second); err != nil {
+			return "", err
+		}
+		b, err := e.Ten.Token.BalanceOf(ctx, user.Public())
+		if err != nil || b != 0 {
+			return "", fmt.Errorf("the order went in under the pause: the user holds %s csUSDC: %v", b, err)
+		}
+		if p, err = e.Ten.Token.Pause(ctx); err != nil || p.Kind != 1 {
+			return "", fmt.Errorf("Token's pause is level %d, want the single one still: %v", p.Kind, err)
+		}
+		order = fmt.Sprintf("the pause came first and the order stayed out while it stood, then credited %s", credited)
+	}
 	if err := restart(e, "", i); err != nil {
 		return "", err
 	}
-	if err := e.Live(ctx, 73*time.Hour, 12*time.Hour, 10*time.Second); err != nil {
+	// the operators' five approvals, U: the faulted relayer, the sixth, is not asked
+	if err := unpause(ctx, e); err != nil {
 		return "", err
 	}
 	err = e.Wait(ctx, 8*time.Minute, "the mint order to credit the user", func() (bool, error) {
@@ -283,7 +320,7 @@ func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string,
 		return "", fmt.Errorf("%w; %s", err, orderState(ctx, e, id))
 	}
 	return fmt.Sprintf("deposit %d minted as the honest signed it; relayer %d's other Mint has %d signatures on the "+
-		"contract; it alone paused, once; after 73 hours the order credited %s", id, i+1, others, credited), nil
+		"contract; it alone paused, once; %s; five approvals lifted both pauses", id, i+1, others, order), nil
 }
 
 // orderState says what holds an order back, from what the chain and the relayers show in public: Token's pause, and for
@@ -309,6 +346,14 @@ func orderState(ctx context.Context, e *harness.Env, id uint64) string {
 // watchdogs find a signature of theirs that no record bears out, and they pause, as any two members may; nobody honest
 // does. The held relayer comes back once the false Burn is signed.
 func falseBurnOfTwo(ctx context.Context, e *harness.Env, held int, ids ...int) (string, error) {
+	// the pause asserted below is this scenario's own
+	p, err := e.Ten.Token.Pause(ctx)
+	if err != nil || p.Kind != 0 {
+		return "", fmt.Errorf("Token starts at pause level %d: %v", p.Kind, err)
+	}
+	if paused, err := e.VaultPaused(ctx); err != nil || paused {
+		return "", fmt.Errorf("the vault starts paused (%v): %v", paused, err)
+	}
 	if err := e.StopRelayer(held); err != nil {
 		return "", err
 	}
@@ -340,7 +385,6 @@ func falseBurnOfTwo(ctx context.Context, e *harness.Env, held int, ids ...int) (
 	if w.To != to || w.To != asked.To || w.Amount != asked.Amount {
 		return "", fmt.Errorf("Custody records %s to %s, Token asked %s to %s", w.Amount, w.To, asked.Amount, asked.To)
 	}
-	var p contracts.PauseState
 	faulted := func(wallet [32]byte) bool {
 		return slices.ContainsFunc(ids, func(i int) bool { return e.NodeWallet(i) == wallet })
 	}

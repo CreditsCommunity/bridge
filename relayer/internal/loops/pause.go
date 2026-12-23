@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -35,9 +36,15 @@ const (
 	pauseScanPages = 50
 )
 
-// pauseLook is how long the reads of Token's history may take together before a critical pause, and before the plan of
-// `ctl pause`; tests change it.
-var pauseLook = 2 * time.Second
+// The limits of the reads before a pause; tests change them.
+var (
+	// pauseLook is for this wallet's own pause in Token's history, before a critical pause and the plan of `ctl pause`.
+	pauseLook = 2 * time.Second
+	// pauseStateWait is how long a critical pause waits for Token's state, a paid read that takes a block or more;
+	// pauseReadEnd is when that read is given up.
+	pauseStateWait = 10 * time.Second
+	pauseReadEnd   = time.Minute
+)
 
 // pauseSubject keeps Token's pause to one inner id while an earlier one may still land.
 const pauseSubject = "token pause"
@@ -110,15 +117,13 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	ctx = credits.Urgent(ctx) // the pause and what it needs have their own place, also during a hold
 	me := e.Self.NodeWallet
-	// a critical pause does not wait for the history: what has not answered within pauseLook is not known
-	look := ctx
+	var p contracts.PauseState
+	var readErr error
 	if critical {
-		var cancel context.CancelFunc
-		look, cancel = context.WithTimeout(ctx, pauseLook)
-		defer cancel()
+		p, readErr = e.pauseReads().read(ctx, e.Ten.Token, pauseStateWait)
+	} else {
+		p, readErr = e.Ten.Token.Pause(ctx)
 	}
-	p, readErr := readPause(look, e.Ten.Token)
-	late := readErr != nil && critical && look.Err() != nil
 	if readErr == nil {
 		mine := p.HasBy && p.By == me || p.HasSecond && p.Second == me
 		switch {
@@ -134,6 +139,10 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 		}
 	}
 	var errs []error
+	if critical && readErr != nil {
+		e.log().Error("Token's state is not read: a critical pause does not wait for it", "error", readErr)
+		errs = append(errs, fmt.Errorf("loops: pause: Token's state: %w", readErr))
+	}
 	cursor := func(name string) uint64 {
 		v, err := e.Store.Cursor(name)
 		errs = append(errs, err)
@@ -146,9 +155,16 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	done := cursor(curTokenDone)
 	// one of its own that Token does not show and the history does not hold, long after: its block was replaced
 	// unsure: the history does not say whether the noted one landed, so it holds nothing back and the contract decides
-	unsure := late && within(done, pauseCooldown) && !within(done, pauseRetry)
+	unsure := critical && readErr != nil && within(done, pauseCooldown) && !within(done, pauseRetry)
+	// a critical pause does not wait for the history either: what has not answered within pauseLook is not known
+	history := func() (int64, error) {
+		if critical {
+			return e.pausedWithin(ctx, now)
+		}
+		return e.pausedSince(ctx, now)
+	}
 	if readErr == nil && p.Kind == 0 && within(done, pauseCooldown) && !within(done, pauseRetry) {
-		switch at, err := e.pausedSince(look, now); {
+		switch at, err := history(); {
 		case err != nil:
 			unsure = true
 			e.log().Error("the noted pause of Token is not confirmed: sent again", "error", err)
@@ -166,7 +182,7 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	if now != 0 && !unsure {
 		// a history that cannot be read, or is too long, is no success known
-		if at, err := e.pausedSince(look, now); err == nil && at != 0 {
+		if at, err := history(); err == nil && at != 0 {
 			// the contract would refuse: the evidence is what is left
 			return errors.Join(append(errs, e.Store.SetCursor(curTokenDone, uint64(at)))...)
 		}
@@ -190,23 +206,77 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 // errHistoryTooLong: Token's history was not read to the end, which says nothing about this wallet's pauses.
 var errHistoryTooLong = errors.New("loops: pause: Token's history is longer than is read")
 
-// readPause is Token's pause, or ctx's error: the read may be waiting for another caller's, which ctx does not stop.
-func readPause(ctx context.Context, token contracts.Token) (contracts.PauseState, error) {
-	type answer struct {
-		p   contracts.PauseState
-		err error
+// PauseReads are the reads of Token's state that critical pauses wait for. A read goes on after its caller stops
+// waiting, so that a slow one still reaches Token's watch; there is one at a time, and it ends with base.
+type PauseReads struct {
+	base    context.Context
+	mu      sync.Mutex
+	running *pauseRead
+	wg      sync.WaitGroup
+}
+
+type pauseRead struct {
+	done chan struct{}
+	p    contracts.PauseState
+	err  error
+}
+
+// NewPauseReads are reads that end when base does.
+func NewPauseReads(base context.Context) *PauseReads {
+	return &PauseReads{base: base}
+}
+
+// Wait returns when no read runs; base has ended.
+func (r *PauseReads) Wait() {
+	// a read being started is counted before this lock is had, and none starts after it
+	r.mu.Lock()
+	r.mu.Unlock()
+	r.wg.Wait()
+}
+
+// read is Token's pause, waited for at most wait.
+func (r *PauseReads) read(ctx context.Context, token contracts.Token, wait time.Duration) (contracts.PauseState, error) {
+	r.mu.Lock()
+	c := r.running
+	if c == nil {
+		if err := r.base.Err(); err != nil {
+			r.mu.Unlock()
+			return contracts.PauseState{}, err
+		}
+		c = &pauseRead{done: make(chan struct{})}
+		r.running = c
+		own, cancel := context.WithTimeout(context.WithoutCancel(ctx), pauseReadEnd)
+		stop := context.AfterFunc(r.base, cancel)
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			defer cancel()
+			defer stop()
+			c.p, c.err = token.Pause(own)
+			r.mu.Lock()
+			r.running = nil
+			r.mu.Unlock()
+			close(c.done)
+		}()
 	}
-	got := make(chan answer, 1)
-	go func() {
-		p, err := token.Pause(ctx)
-		got <- answer{p, err}
-	}()
+	r.mu.Unlock()
+	late := time.NewTimer(wait)
+	defer late.Stop()
 	select {
-	case a := <-got:
-		return a.p, a.err
+	case <-c.done:
+		return c.p, c.err
+	case <-late.C:
+		return contracts.PauseState{}, context.DeadlineExceeded
 	case <-ctx.Done():
 		return contracts.PauseState{}, ctx.Err()
 	}
+}
+
+func (e *Env) pauseReads() *PauseReads {
+	if e.Reads == nil {
+		e.Reads = NewPauseReads(context.Background())
+	}
+	return e.Reads
 }
 
 // pausedWithin is pausedSince within pauseLook.

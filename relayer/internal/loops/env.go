@@ -217,6 +217,8 @@ type Env struct {
 	submitFrom int
 	// guard is what the last watchdog run found, for MayUnpauseToken.
 	guard guard
+	// Reads are the slow reads of Token's state, shared by the Envs of a relayer; nil: this Env's own.
+	Reads *PauseReads
 	// mintOffset is where a search of Mint's history that ran out of pages goes on.
 	mintOffset int64
 	// signedPerRun is signedPerRun unless a test lowers it.

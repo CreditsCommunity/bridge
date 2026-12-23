@@ -133,20 +133,26 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	done := cursor(curTokenDone)
 	// one of its own that Token does not show and the history does not hold, long after: its block was replaced
+	// unsure: the history does not say whether the noted one landed, so it holds nothing back and the contract decides
+	unsure := false
 	if readErr == nil && p.Kind == 0 && within(done, pauseCooldown) && !within(done, pauseRetry) {
-		if at, err := e.pausedWithin(ctx, now); err == nil && at == 0 {
+		switch at, err := e.pausedWithin(ctx, now); {
+		case err != nil:
+			unsure = true
+			e.log().Error("the noted pause of Token is not confirmed: sent again", "error", err)
+		case at == 0:
 			done = 0
 			errs = append(errs, e.Store.SetCursor(curTokenDone, 0))
 		}
 	}
-	if within(cursor(curTokenTry), pauseRetry) || within(done, pauseCooldown) {
+	if within(cursor(curTokenTry), pauseRetry) || within(done, pauseCooldown) && !unsure {
 		return errors.Join(errs...)
 	}
 	wall := e.Clock.Now().UnixMilli()
 	if since := wall - int64(cursor(curTokenWall)); now == 0 && since >= 0 && since < pauseRetry.Milliseconds() {
 		return errors.Join(errs...)
 	}
-	if now != 0 {
+	if now != 0 && !unsure {
 		// a history that cannot be read, or is too long, is no success known
 		if at, err := e.pausedWithin(ctx, now); err == nil && at != 0 {
 			// the contract would refuse: the evidence is what is left

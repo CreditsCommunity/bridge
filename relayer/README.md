@@ -1343,8 +1343,14 @@ relayer ctl withdraw-bond-deposit
 relayer ctl release-excess-bond
 relayer ctl appeal 3 --evidence appeal.txt   # the chain keeps the file's hash: publish the file yourself
 relayer ctl return-slash 3
+relayer ctl pay-reserve 7                    # sends every entry of the reserve list of proposal 7
 relayer ctl deliver-cs                       # or: deliver-cs <base58 wallet>
 ```
+
+`pay-reserve` sends every entry: Bonds says how many are paid, not which, so a paid one answers `already paid`; an
+entry the free reserve cannot cover is named and stays. On a node that gives no reason both show as refused.
+
+`unpause` of the vault shows the checks the watchdog fails for, again when it runs, and is not refused for them.
 
 `set-return`, `rotate-signer` and `leave` send to Bonds first, then to Registry. If Registry's call fails after Bonds
 took it, run the command again. After `rotate-signer`, once `status` shows the new key, set `polygon.signer_key_file`
@@ -1419,16 +1425,12 @@ chain yourself first.
   store loses the acceptances: accept again.
 - While it stands the alarm `incident-accepted` stays on, `status` and `incidents` show it, and `status.json` names the
   check and the number.
-- A check keeps at most 16 findings, the accepted ones among them. For `mint-hash` and `fabricated-slash` one more
-  is not passed: the watchdog is never complete, nothing is signed, and `incidents` shows
-  "16 findings listed, more not shown: <check>". With that many false records this command is not the remedy.
-- A check lists at most 16 open findings (accepted ones do not count), and what does not fit is not shown. While 16
-  are open nothing of that check can be accepted, so it goes on failing. With that many false records this command is
-  not the remedy.
 - Every finding of these checks is kept, however many, and `incidents` lists them all. The evidence, the log and the
   alarm of a failure name the lowest 16 ids not accepted, and `count` says how many there are.
 - An accepted burn record is never signed: its id is passed and later withdrawals are signed. I1 counts it as what
   Token's request says (0 without one), so a payment of the false record still breaks I1. Undoing brings all back.
+- After `fabricated-slash` is accepted signing does not restart: the slashed member stays in Bonds' copy without a
+  bond, so `unbonded` keeps failing and cannot be accepted. The way out is that member's own `leave`.
 - It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
 
 ## False claims, BondClear and unbound keys

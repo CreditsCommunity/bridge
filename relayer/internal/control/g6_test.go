@@ -24,16 +24,20 @@ func TestVaultUnpauseShowsTheFailingChecks(t *testing.T) {
 	if p := g.prepare(t, vault); warned(p, "watchdog") {
 		t.Fatal("a warning with a healthy watchdog", p.Warnings)
 	}
-	later := g.prepare(t, vault)
 	g.W.ForceShortfall()
 	g.run(t, 3)
 	if p := g.prepare(t, vault); !warned(p, "shortfalls") {
 		t.Fatal(p.Warnings)
 	}
-	r, err := g.S.Execute(ctx, later.ID, nil)
+	// asked again when it runs: the watchdog of that moment has not completed
+	s, a := g.altered()
+	p, err := s.Prepare(ctx, vault)
+	must(t, err)
+	a.change = func(e *loops.Env) { e.NoVerdict() }
+	r, err := s.Execute(ctx, p.ID, nil)
 	must(t, err)
 	outcome(t, r, 0, "vault", control.Published, "")
-	if !strings.Contains(r.Note, "shortfalls") {
+	if !strings.Contains(r.Note, "did not complete") {
 		t.Fatalf("%+v", r)
 	}
 }

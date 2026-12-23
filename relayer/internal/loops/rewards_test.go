@@ -299,7 +299,8 @@ func TestDigestParticipationRederived(t *testing.T) {
 }
 
 func delegation(from byte, cs int64, until int64) credits.Delegation {
-	return credits.Delegation{From: [32]byte{0: 0xd0, 31: from}, Sum: units.CS(cs * 1_000_000), ValidUntil: until, Coeff: 4}
+	return credits.Delegation{From: [32]byte{0: 0xd0, 31: from}, Sum: units.CS(cs * 1_000_000), ValidUntil: until, FromTime: 1,
+		Coeff: 4}
 }
 
 // donors gives each member 20 donors of different sums, two equal ones and some that do not count.
@@ -311,7 +312,7 @@ func donors(c *cluster) {
 			ds = append(ds, delegation(byte(i), int64(100*(i+1)), year))
 		}
 		ds = append(ds, delegation(40, 1900, year), delegation(41, 9999, 1),
-			credits.Delegation{From: id.NodeWallet, Sum: 5_000_000_000, ValidUntil: year, Coeff: 4},
+			credits.Delegation{From: id.NodeWallet, Sum: 5_000_000_000, ValidUntil: year, FromTime: 1, Coeff: 4},
 			credits.Delegation{From: [32]byte{31: 9}, Sum: 5_000_000_000, ValidUntil: year, Coeff: 1})
 		c.W.SetDelegations(id.NodeWallet, ds)
 	}

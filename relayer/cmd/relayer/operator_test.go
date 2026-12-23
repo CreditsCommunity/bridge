@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io/fs"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -89,6 +91,8 @@ func newRig(t *testing.T, w *sim.World, i int) *rig {
 	c.Keys = config.KeysCfg{Dir: keysDir, NodeDataDir: data, InsecureSameUser: true}
 	c.Store.Path = filepath.Join(dir, "db", "store.db")
 	c.Publish.Dir = filepath.Join(dir, "pub")
+	// the own public URL, as a web server in front of publish.dir serves it
+	c.Publish.PublicURL, c.Relayer.AllowHTTPPeers = serve(t, c.Publish.Dir), true
 	bridge, bonds := w.Bridge(), w.Address(cert.TargetBonds)
 	c.Contracts.Registry, c.Contracts.Bonds = base58.Encode(bridge[:]), base58.Encode(bonds[:])
 	r.op = &operator{
@@ -98,6 +102,13 @@ func newRig(t *testing.T, w *sim.World, i int) *rig {
 		connect: r.connect,
 	}
 	return r
+}
+
+func serve(t *testing.T, dir string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func (r *rig) connect(_ context.Context, cfg config.Config, _ *keys.NodeKey) (link, error) {

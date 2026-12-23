@@ -237,6 +237,8 @@ type Tracer struct {
 	log      *slog.Logger
 	// timeout bounds one reading of a trace.
 	timeout time.Duration
+	// now paces the readings of a trace that failed 3 times.
+	now func() time.Time
 
 	mu     sync.Mutex
 	large  map[common.Hash]int // readings that were too large
@@ -248,7 +250,7 @@ func NewTracer(sources []Source, vault common.Address, trustOne bool, log *slog.
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Tracer{sources: slices.Clone(sources), vault: vault, trustOne: trustOne, log: log, timeout: callTimeout,
+	return &Tracer{sources: slices.Clone(sources), vault: vault, trustOne: trustOne, log: log, timeout: callTimeout, now: time.Now,
 		large: map[common.Hash]int{}, alarms: map[string]bool{}}
 }
 

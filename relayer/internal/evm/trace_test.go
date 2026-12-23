@@ -366,21 +366,14 @@ func TestTraceValuesAreLimitedAndTheRestSkipped(t *testing.T) {
 	}
 }
 
-// A body that does not arrive in time is a trace too large to read, and it is asked for 3 times at most.
+// A body that does not arrive in time is a timeout, not a trace too large, and it is asked for 3 times in a row at most.
 func TestTraceThatDoesNotArriveInTime(t *testing.T) {
 	release := make(chan struct{})
-	s, asked := traceServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"calls":[`))
-		w.(http.Flusher).Flush()
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	})
+	s, asked := traceServer(t, holdBody(release))
 	defer close(release)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := readTrace(ctx, s); !errors.Is(err, ErrTraceTooLarge) {
+	if _, err := readTrace(ctx, s); errors.Is(err, ErrTraceTooLarge) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 	asked.Store(0)
@@ -389,12 +382,24 @@ func TestTraceThatDoesNotArriveInTime(t *testing.T) {
 	for range 5 {
 		f, ok, alarms := ask2(t, x)
 		hinted(t, f, ok)
-		if !slices.Equal(alarms, []string{AlarmTraceTooLarge}) {
+		if !slices.Equal(alarms, []string{"trace-timeout"}) {
 			t.Fatal(alarms)
 		}
 	}
 	if n := asked.Load(); n != 6 { // two sources, three tries
 		t.Fatal("asked", n)
+	}
+}
+
+// holdBody starts an answer and does not end it.
+func holdBody(release chan struct{}) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"calls":[`))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
 	}
 }
 

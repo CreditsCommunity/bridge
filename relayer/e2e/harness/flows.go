@@ -22,6 +22,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 )
 
 // Call is a signed call of from to method of the contract at address.
@@ -61,9 +62,9 @@ func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error
 	return nil
 }
 
-// Published lists, by type, the keys of the certificates the relayers have published.
-func (e *Env) Published() (map[cert.Type][]string, error) {
-	out := map[cert.Type][]string{}
+// Published lists, by type and key, the certificates the relayers have published.
+func (e *Env) Published() (map[cert.Type]map[string]cert.Fact, error) {
+	out := map[cert.Type]map[string]cert.Fact{}
 	for i, f := range e.founders {
 		for t := cert.SignerSet; t <= cert.MintOrder; t++ {
 			files, err := filepath.Glob(filepath.Join(f.dir, "public", "31337", e.Contracts.Registry, "certs", t.Name(), "*.json"))
@@ -72,13 +73,34 @@ func (e *Env) Published() (map[cert.Type][]string, error) {
 			}
 			for _, path := range files {
 				key := strings.TrimSuffix(filepath.Base(path), ".json")
-				if !slices.Contains(out[t], key) {
-					out[t] = append(out[t], key)
+				if _, seen := out[t][key]; seen {
+					continue
 				}
+				fact, err := readFact(t, path)
+				if err != nil {
+					return nil, fmt.Errorf("relayer %d: %s: %w", i+1, path, err)
+				}
+				if out[t] == nil {
+					out[t] = map[string]cert.Fact{}
+				}
+				out[t][key] = fact
 			}
 		}
 	}
 	return out, nil
+}
+
+// readFact is the certificate of a published file.
+func readFact(t cert.Type, path string) (cert.Fact, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return cert.Fact{}, err
+	}
+	var file publish.CertFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return cert.Fact{}, err
+	}
+	return cert.Parse(t, file.Fields, file.Payload)
 }
 
 // CtlSigned runs `relayer ctl` against relayer i for an operation that the relayer's Polygon wallet signs: it takes

@@ -1,0 +1,43 @@
+package scenarios
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+	"testing"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+)
+
+// A contract that does not take a type answers getCertDone with "state: type": only the type's targets are asked, and
+// what one of them answers in error stays an error.
+func TestAppliedAsksTheTargetsOfEachCertificate(t *testing.T) {
+	published := map[cert.Type]map[string]cert.Fact{
+		cert.Mint:           {"7": {Type: cert.Mint}},
+		cert.ExchangeCredit: {"3": {Type: cert.ExchangeCredit}},
+		cert.Participation: {"1:8": {Type: cert.Participation,
+			Fields: []string{"1", strconv.Itoa(int(cert.TargetTally))}}},
+		cert.Decision: {"0": {Type: cert.Decision, Fields: []string{"0", "1"}, Payload: "minWithdrawal|2"}},
+	}
+	var failing error
+	done := func(_ context.Context, target cert.Target, ty cert.Type, key string) (string, error) {
+		if !slices.Contains(cert.Targets(published[ty][key]), target) {
+			return "", errors.New(`getCertDone answered "state: type"`)
+		}
+		return "applied", failing
+	}
+	n, err := appliedOf(context.Background(), published, done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ty := range published {
+		if n[ty] != 1 {
+			t.Errorf("%s: %d applied", ty.Name(), n[ty])
+		}
+	}
+	failing = errors.New(`getCertDone answered "state: genesis"`)
+	if _, err := appliedOf(context.Background(), published, done); !errors.Is(err, failing) {
+		t.Error("an error of a type's own target is not returned:", err)
+	}
+}

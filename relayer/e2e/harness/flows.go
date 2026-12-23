@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 
+	"github.com/CreditsCommunity/bridge/relayer/e2e/rpcproxy"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
@@ -219,6 +220,37 @@ func (e *Env) NextDepositID(ctx context.Context) (uint64, error) {
 	var n uint64
 	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &n, "nextDepositId")
 	return n, err
+}
+
+// Unfinalized holds the finalized block of both sources where it is now and marks the chain: what is sent after is in
+// blocks that are not final. replace takes those blocks away; final lets the finalized block follow again.
+func (e *Env) Unfinalized(ctx context.Context) (replace func() error, final func(), err error) {
+	var latest hexutil.Uint64
+	if err := e.Anvil.call(ctx, &latest, "eth_blockNumber"); err != nil {
+		return nil, nil, err
+	}
+	at := uint64(latest) - min(uint64(latest), finalityLag)
+	for _, p := range e.Proxies {
+		p.SetFault(rpcproxy.HoldFinalized{At: at})
+	}
+	final = func() {
+		for _, p := range e.Proxies {
+			p.ClearFaults()
+		}
+	}
+	var snapshot string
+	if err := e.Anvil.call(ctx, &snapshot, "evm_snapshot"); err != nil {
+		final()
+		return nil, nil, err
+	}
+	replace = func() error {
+		var done bool
+		if err := e.Anvil.call(ctx, &done, "evm_revert", snapshot); err != nil || !done {
+			return fmt.Errorf("evm_revert: %t %w", done, err)
+		}
+		return nil
+	}
+	return replace, final, nil
 }
 
 // VaultPaused is whether the vault is paused, at the latest block.

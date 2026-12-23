@@ -305,3 +305,27 @@ func TestProxyOnAnvil(t *testing.T) {
 		t.Error("block 13 has its real hash")
 	}
 }
+
+// The finalized block can be held where it is while the chain goes on, so that a test can replace what comes after.
+func TestHoldFinalized(t *testing.T) {
+	p, src, _ := serve(t, fake(t, 16))
+	at := func() uint64 {
+		h, err := src.FinalizedHeader(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Number.Uint64()
+	}
+	p.SetFault(rpcproxy.HoldFinalized{At: 5})
+	if got := at(); got != 5 {
+		t.Errorf("held at 5: finalized %d", got)
+	}
+	p.ClearFaults()
+	if got := at(); got != 13 {
+		t.Errorf("released: finalized %d", got)
+	}
+	p.SetFault(rpcproxy.HoldFinalized{At: 100})
+	if got := at(); got != 13 {
+		t.Errorf("held ahead of the chain: finalized %d", got)
+	}
+}

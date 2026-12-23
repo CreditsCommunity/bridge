@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ func faultsSuite(e *harness.Env) []Scenario {
 		Scenario{"kill-between-store-and-send", f.killedAfterStore},
 		Scenario{"unadmitted-version", f.unadmitted},
 		Scenario{"forked-log", f.forkedLog},
+		Scenario{"evm-reorg", f.reorg},
 		Scenario{"lagging-copy", f.laggingCopy},
 		Scenario{"spurious-pause", f.spuriousPause},
 		Scenario{"digest-divergence", f.divergentDigest},
@@ -410,6 +412,65 @@ func (f *faulty) forkedLog(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("deposit %d waited while one source left its log out, and was minted after", id), nil
+}
+
+// A deposit in a block that is not final is replaced by another with the same id: nothing is signed for the first, the
+// second is minted as the finalized chain holds it, and no watchdog is left failing.
+func (f *faulty) reorg(ctx context.Context) (string, error) {
+	replace, final, err := f.e.Unfinalized(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer final()
+	gone, first, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	key := strconv.FormatUint(gone, 10)
+	// shorter than quiet: what the relayers' submitters send meanwhile is taken away too
+	for end := time.Now().Add(45 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Second) {
+		published, err := f.e.Published()
+		if err != nil {
+			return "", err
+		}
+		if _, signed := published[cert.Mint][key]; signed {
+			return "", fmt.Errorf("a Mint of deposit %d is signed while its block is not final", gone)
+		}
+		if ok, err := f.minted(ctx, gone)(); err != nil || ok {
+			return "", fmt.Errorf("deposit %d was minted while its block is not final: %v", gone, err)
+		}
+	}
+	if err := replace(); err != nil {
+		return "", err
+	}
+	id, second, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if id != gone {
+		return "", fmt.Errorf("the deposit after the reorg is %d, not %d again", id, gone)
+	}
+	final()
+	if err := f.credit(ctx, id, second); err != nil {
+		return "", err
+	}
+	if b, err := f.e.Ten.Token.BalanceOf(ctx, first.Public()); err != nil || b != 0 {
+		return "", fmt.Errorf("the recipient of the deposit that is gone holds %s csUSDC: %v", b, err)
+	}
+	for i := range f.e.Relayers {
+		err := f.e.Wait(ctx, 6*time.Minute, fmt.Sprintf("relayer %d's watchdog to be well", i+1), func() (bool, error) {
+			var status control.Status
+			if err := ctlJSON(ctx, f.e, i, &status, "status"); err != nil {
+				return false, err
+			}
+			return status.Watchdog == "ok", fmt.Errorf("watchdog %s, alarms %v", status.Watchdog, status.Alarms)
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("deposit %d was replaced before it was final: nothing was signed for the first recipient, the "+
+		"second was minted and every watchdog is well", id), nil
 }
 
 // Every relayer withholds a new signer set from Tally: the others follow it, Tally is alarmed as lagging and the bridge

@@ -133,7 +133,7 @@ var ctlCommands = map[string]ctlCommand{
 	"withdraw-bond-deposit": {}, "release-excess-bond": {}, "lock-bond": {}, "set-return": {1, 1, signFlags},
 	"rotate-signer": {0, 0, []string{"wallet-sig", "typed-data-out", "new-key"}}, "set-signature-url": {1, 1, nil},
 	"cancel-application": {}, "appeal": {1, 1, []string{"evidence"}}, "return-slash": {1, 1, nil},
-	"pay-reserve": {1, 1, nil},
+	"pay-reserve":    {1, 1, nil},
 	"sign-whitelist": {1, 1, nil}, "sign-founder-removal": {1, 1, nil}, "sign-founder-removal-cancel": {1, 1, nil},
 	"wallet-hold": {0, 0, []string{"for"}}, "wallet-release": {},
 	"incidents": {}, "accept-incident": {2, 2, []string{"reason", "undo"}},

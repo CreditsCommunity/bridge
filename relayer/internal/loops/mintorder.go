@@ -265,7 +265,9 @@ func (e *Env) order(ctx context.Context, id uint64, o contracts.OrderRecord, hav
 	case err != nil:
 		return false, false, fmt.Errorf("loops: mint order %d: %w", id, err)
 	}
-	return true, false, nil
+	// a withheld one is not signed: the cursor stays for it
+	_, done, err = e.signed(cert.MintOrder, f.Key())
+	return done, false, err
 }
 
 // orderDiffers is why the order cannot be that of the deposit, "" if it can: the parts add up to the amount, stay

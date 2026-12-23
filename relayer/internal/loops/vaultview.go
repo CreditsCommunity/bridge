@@ -54,6 +54,10 @@ func VaultViewStep(ctx context.Context, e *Env) error {
 	case err != nil:
 		return fmt.Errorf("loops: vault view %d: %w", hour, err)
 	}
+	// a withheld one is not signed: the hour stays open
+	if _, signed, err := e.signed(cert.VaultView, f.Key()); err != nil || !signed {
+		return err
+	}
 	return e.Store.SetIntentState(key, store.IntentDone)
 }
 

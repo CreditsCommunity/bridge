@@ -295,6 +295,14 @@ func (c *cluster) publishFirst(ids ...int) {
 
 // ---- what a scenario reads ----------------------------------------------------------------------
 
+// failed says that x's watchdog has logged a failure of check.
+func (x *node) failed(check string) bool {
+	return strings.Contains(x.logs.String(), "check="+check+" ")
+}
+
+// paused says whether Token is paused.
+func (c *cluster) paused() bool { return c.W.PauseState().Kind != 0 }
+
 // applied counts the relays (Mint: mint calls) of type ty that a contract applied.
 func (c *cluster) applied(ty cert.Type) (n int) {
 	for _, r := range c.W.Relays(ty) {
@@ -505,6 +513,12 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }
 
 func (b *logBuffer) tail(n int) string {

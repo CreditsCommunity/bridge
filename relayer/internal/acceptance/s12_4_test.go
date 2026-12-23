@@ -4,10 +4,12 @@
 package acceptance_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 )
 
 // "T − 1 relayers offline: nothing minted, recorded or paid; resumes on return."
@@ -46,6 +48,12 @@ func TestTMinus1Offline(t *testing.T) {
 		t.Fatal("not paid", c.W.LastRefusal())
 	}
 }
+
+const (
+	// cs is one CS in its smallest unit; price is a CS price inside the first band (the conservative 0.1 csUSDC).
+	cs    = 1_000_000
+	price = 100_000
+)
 
 // pauseFull is PauseState.Kind of a full pause (two distinct pausers).
 const pauseFull = 2
@@ -171,4 +179,347 @@ func TestSlashedWithheldPausesAfterADay(t *testing.T) {
 	c.until("certified and out of Bonds' copy", 60, func() bool {
 		return c.W.Status(liar) == "Slashed" && c.W.CopyNonce(cert.TargetBonds) > 0
 	})
+}
+
+// "N − T + 1 relayers withhold every relay: mints, Burn records, buys and payouts wait; nothing moves wrongly; users
+// keep their Token balances."
+func TestWithheldRelaysNMinusTPlus1(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	c.fund(user(1), 100*usdc)
+	c.fund(user(2), 100*usdc)
+	c.W.SetBalance(user(3), 1_000*cs)
+	ask, err := c.W.Ask(user(3), 100*cs, price)
+	must(t, err)
+	c.run(30) // the conversions of the two deposits have bought or returned
+	before := c.balance(user(2))
+
+	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].restartWith("withhold=all")
+	}
+	deposit := c.W.Deposit(user(4), 50*usdc, 0)
+	withdrawal, err := c.W.BurnForEvm(user(1), 10*usdc, evmUser(1))
+	must(t, err)
+	credit, err := c.W.ToExchange(user(2), 5*usdc, price)
+	must(t, err)
+	applied := c.applied(cert.ExchangeCredit)
+	left := c.balance(user(1))
+	c.run(40)
+	_, recorded := c.W.Record(withdrawal)
+	if c.W.Minted(deposit) || recorded || c.applied(cert.ExchangeCredit) != applied || c.balance(user(4)) != 0 {
+		t.Fatalf("moved by three: minted %v, recorded %v, credit %d of ask %d", c.W.Minted(deposit), recorded, credit, ask)
+	}
+	if c.balance(user(1)) != left || c.balance(user(2)) != before-5*usdc {
+		t.Fatal("a user's balance changed", c.balance(user(1)), c.balance(user(2)))
+	}
+
+	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].restartWith("")
+	}
+	c.until("resumed", 60, func() bool {
+		_, recorded := c.W.Record(withdrawal)
+		return c.W.Credited(deposit) && recorded && c.applied(cert.ExchangeCredit) > applied &&
+			len(c.claimFiles(withdrawal)) >= 4
+	})
+	must(t, c.pay(withdrawal))
+}
+
+// "Peers' HTTPS unreachable: signatures exchanged through post; mints continue."
+func TestHTTPSDownPostChannel(t *testing.T) {
+	t.Parallel()
+	down := map[int]string{}
+	for i := range 7 {
+		down[i] = "no-https"
+	}
+	c := newCluster(t, options{faults: down})
+	c.run(2)
+	c.fund(user(1), 100*usdc)
+	for _, x := range c.N {
+		if ids, err := x.pub.ClaimIndex(); err != nil || len(ids) != 0 {
+			t.Fatal("published over HTTP", ids, err)
+		}
+	}
+	posts := 0
+	txs, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetRegistry), 0, 100)
+	must(t, err)
+	for _, tx := range txs {
+		if tx.Method == "post" {
+			posts++
+		}
+	}
+	if posts < 4 {
+		t.Fatal("posts in Registry's history:", posts)
+	}
+}
+
+// "A majority certifies a Burn that differs from Token's request: the watchdog pauses; the victim's request is counted
+// for reimbursement."
+func TestMajorityFalseBurn(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	c.fund(user(1), 100*usdc)
+	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].restartWith("false-cert=Burn")
+	}
+	withdrawal, err := c.W.BurnForEvm(user(1), 10*usdc, evmUser(1))
+	must(t, err)
+	c.until("recorded and paused", 40, func() bool {
+		_, recorded := c.W.Record(withdrawal)
+		return recorded && c.paused()
+	})
+	record, _ := c.W.Record(withdrawal)
+	request, ok, err := c.W.Token(0).Burn(ctx, withdrawal)
+	must(t, err)
+	if !ok || record.To == request.To || request.To != evmUser(1) {
+		t.Fatalf("record to %s, request to %s (kept %v)", record.To, request.To, ok)
+	}
+	c.run(5)
+	for _, x := range c.N[:3] {
+		if !x.failed("burn-record-differs") {
+			t.Fatalf("relayer %d: %s", x.i, x.logs.tail(5))
+		}
+	}
+	// the request stays in Token, for the reserve; three honest relayers give no claim of either payment to T
+	if err := c.pay(withdrawal); err == nil || c.W.Paid(withdrawal) {
+		t.Fatal("paid")
+	}
+}
+
+// "MintOrder withheld by N − T + 1: the deposit waits in Mint; released, the orders apply in any order."
+func TestMintOrderWithheld(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	c.fund(user(1), 100*usdc)
+	c.run(30) // what its conversion did not spend returns
+	before := c.balance(user(1))
+	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].restartWith("withhold=MintOrder")
+	}
+	first := c.W.Deposit(user(2), 50*usdc, 0)
+	second := c.W.Deposit(user(3), 60*usdc, 0)
+	c.until("minted", 30, func() bool { return c.W.Minted(first) && c.W.Minted(second) })
+	c.run(20)
+	if c.W.Credited(first) || c.W.Credited(second) || c.balance(user(2)) != 0 || c.balance(user(1)) != before {
+		t.Fatal("credited, or another's funds touched")
+	}
+	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].restartWith("")
+	}
+	c.until("both credited", 40, func() bool { return c.W.Credited(first) && c.W.Credited(second) })
+}
+
+// "A huge maxPrice deposit (from before the vault refused it): minted at the clamped price, the orders behind it flow."
+func TestHugeMaxPriceDeposit(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	huge := c.W.DepositOld(user(1), 100*usdc, 1<<62)
+	next := c.W.Deposit(user(2), 50*usdc, 0)
+	c.until("both credited", 40, func() bool { return c.W.Credited(huge) && c.W.Credited(next) })
+	if got := c.W.MintFact(huge).Fields; !slices.Contains(got, "1000000000000") {
+		t.Fatal("the price is not clamped", got)
+	}
+}
+
+// Decision 25: CorruptChannel("burns") makes every honest relayer alarm channel-mismatch, with no pause and the flows
+// going on; a target that loses two records shows lag 2 and them as missing, and "resend burns" repairs it. Burns are
+// applied in order, so the two lost are the last two.
+func TestChannelMismatchAlarmAndResend(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	c.fund(user(1), 100*usdc)
+	var ids []uint64
+	for range 2 {
+		id, err := c.W.BurnForEvm(user(1), 10*usdc, evmUser(1))
+		must(t, err)
+		ids = append(ids, id)
+	}
+	// several members relay one certificate: the target loses each of them
+	for range 14 {
+		for _, x := range c.N {
+			c.W.DropRelay("burns", "0")
+			c.W.DropRelay("burns", "1")
+			x.cycle()
+		}
+		c.W.Advance(round)
+	}
+	burns := func() (lag uint64, missing []string) {
+		list, err := control.NewService(c.N[0].r, control.Options{}).Alignment(ctx)
+		must(t, err)
+		for _, a := range list {
+			if a.Channel == "burns" {
+				return a.Lag, a.Missing
+			}
+		}
+		t.Fatal("no burns channel", list)
+		return 0, nil
+	}
+	if lag, missing := burns(); lag != 2 || !slices.Equal(missing, []string{"0", "1"}) {
+		t.Fatalf("lag %d, missing %v", lag, missing)
+	}
+	c.do(0, control.Op{Kind: "resend", Channel: "burns"})
+	c.until("received", 30, func() bool { lag, _ := burns(); return lag == 0 })
+	for _, id := range ids {
+		if _, ok := c.W.Record(id); !ok {
+			t.Fatal("not recorded", id)
+		}
+	}
+	if c.paused() {
+		t.Fatal("paused by a channel")
+	}
+
+	c.W.CorruptChannel("burns")
+	c.until("every relayer alarms", 70, func() bool {
+		for _, x := range c.N {
+			if !x.alarm("channel-mismatch") {
+				return false
+			}
+		}
+		return true
+	})
+	if c.paused() {
+		t.Fatal("paused by a channel")
+	}
+	after := c.fund(user(2), 50*usdc)
+	id, err := c.W.BurnForEvm(user(2), 10*usdc, evmUser(2))
+	must(t, err)
+	c.until("flows go on", 40, func() bool { _, ok := c.W.Record(id); return ok && c.W.Credited(after) })
+}
+
+// §7.10 "Effect": N − T + 1 relayers withhold one certificate type. That certificate is not applied, every other flow
+// goes on, and released it is applied, which also shows that the scenario does produce it. BondClear is withheld by 3.
+// Slashed has its own scenario (TestSlashedWithheldPausesAfterADay).
+func TestWithheldPerType(t *testing.T) {
+	t.Parallel()
+	// more says that ty has been applied again since now
+	more := func(c *cluster, ty cert.Type) func() bool {
+		n := c.applied(ty)
+		return func() bool { return c.applied(ty) > n }
+	}
+	trade := func(c *cluster) {
+		c.W.SetBalance(user(3), 1_000*cs)
+		_, err := c.W.Ask(user(3), 100*cs, price)
+		must(c.t, err)
+		_, err = c.W.ToExchange(user(1), 5*usdc, price)
+		must(c.t, err)
+	}
+	four := []int{3, 4, 5, 6}
+	cases := []struct {
+		ty       cert.Type
+		by       []int
+		withhold string // the faults of those who withhold, "" for withhold=<ty>
+		// act makes the fact and says when its certificate has been applied
+		act func(c *cluster) func() bool
+		// time, if set, lets the days pass that the fact needs
+		time func(c *cluster)
+	}{
+		{ty: cert.SignerSet, by: four, act: func(c *cluster) func() bool {
+			nonce := c.W.CopyNonce(cert.TargetToken)
+			c.do(2, control.Op{Kind: "leave"})
+			return func() bool { return c.W.CopyNonce(cert.TargetToken) > nonce }
+		}},
+		{ty: cert.VaultView, by: four, act: func(c *cluster) func() bool {
+			done := more(c, cert.VaultView)
+			c.jump(time.Hour)
+			return done
+		}},
+		{ty: cert.Mint, by: four, act: func(c *cluster) func() bool {
+			id := c.W.Deposit(user(2), 50*usdc, 0)
+			return func() bool { return c.W.Minted(id) }
+		}},
+		{ty: cert.MintOrder, by: four, act: func(c *cluster) func() bool {
+			id := c.W.Deposit(user(2), 50*usdc, 0)
+			return func() bool { return c.W.Credited(id) }
+		}},
+		{ty: cert.Burn, by: four, act: func(c *cluster) func() bool {
+			id, err := c.W.BurnForEvm(user(1), 10*usdc, evmUser(1))
+			must(c.t, err)
+			return func() bool { _, ok := c.W.Record(id); return ok }
+		}},
+		{ty: cert.ExchangeCredit, by: four, act: func(c *cluster) func() bool {
+			done := more(c, cert.ExchangeCredit)
+			trade(c)
+			return done
+		}},
+		{ty: cert.ExchangeDebits, by: four, act: func(c *cluster) func() bool {
+			done := more(c, cert.ExchangeDebits)
+			trade(c)
+			return done
+		}},
+		{ty: cert.RelayerStatus, by: four, act: func(c *cluster) func() bool {
+			done := more(c, cert.RelayerStatus)
+			c.do(2, control.Op{Kind: "leave"})
+			return done
+		}},
+		// the victim never signs its own FalseClaim: of the six others, three withhold it
+		{ty: cert.FalseClaim, by: four, withhold: "withhold=FalseClaim", act: func(c *cluster) func() bool {
+			done := more(c, cert.FalseClaim)
+			c.N[6].restartWith("false-claim=collude,withhold=FalseClaim")
+			c.publishFirst(6)
+			return done
+		}},
+		{ty: cert.BandDay, by: four, act: func(c *cluster) func() bool { return more(c, cert.BandDay) },
+			time: func(c *cluster) {
+				for range 3 {
+					c.jump(24 * time.Hour)
+					c.run(6)
+				}
+			}},
+		{ty: cert.BondClear, by: []int{4, 5, 6}, act: func(c *cluster) func() bool {
+			c.do(2, control.Op{Kind: "leave"})
+			return func() bool { return c.W.BondReleased(c.N[2].wallet()) }
+		}, time: func(c *cluster) {
+			for range 6 {
+				c.jump(8 * 24 * time.Hour)
+				c.run(6)
+			}
+		}},
+	}
+	for _, x := range cases {
+		t.Run(x.ty.Name(), func(t *testing.T) {
+			t.Parallel()
+			c := newCluster(t, options{})
+			c.run(2)
+			c.fund(user(1), 100*usdc)
+			c.run(30) // the conversion of the deposit has bought or returned
+			faulty := x.withhold
+			if faulty == "" {
+				faulty = "withhold=" + x.ty.Name()
+			}
+			for _, i := range x.by {
+				c.N[i].restartWith(faulty)
+			}
+			done := x.act(c)
+			c.run(20)
+			if x.time != nil {
+				x.time(c)
+			}
+			if done() {
+				t.Fatal("applied while withheld", c.W.Relays(x.ty))
+			}
+			switch x.ty {
+			case cert.FalseClaim: // Token is paused: nothing else to see flow
+			case cert.Mint, cert.MintOrder:
+				id, err := c.W.BurnForEvm(user(1), 10*usdc, evmUser(1))
+				must(t, err)
+				c.until("a withdrawal goes on", 40, func() bool { _, ok := c.W.Record(id); return ok })
+			default:
+				c.fund(user(5), 40*usdc)
+			}
+			for _, i := range x.by {
+				if x.ty == cert.FalseClaim && i == 6 {
+					continue // already its own fault
+				}
+				c.N[i].restartWith("")
+			}
+			if x.time != nil {
+				x.time(c)
+			}
+			c.until("applied once released", 60, done)
+		})
+	}
 }

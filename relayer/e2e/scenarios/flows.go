@@ -5,8 +5,8 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +14,8 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -33,6 +35,7 @@ func flows(e *harness.Env) []Scenario {
 		Scenario{"false-claim", func(ctx context.Context) (string, error) {
 			return falseClaim(ctx, e, len(e.Relayers)-2)
 		}},
+		Scenario{"books", func(ctx context.Context) (string, error) { return books(ctx, e, len(e.Relayers)-2) }},
 		Scenario{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e) }},
 	)
 }
@@ -70,6 +73,10 @@ func buyAndClaim(ctx context.Context, e *harness.Env) (string, error) {
 // on the vault.
 func rotation(ctx context.Context, e *harness.Env) (string, error) {
 	const i = 1
+	refunds, err := e.Refunds(ctx)
+	if err != nil {
+		return "", err
+	}
 	path, err := e.NewSignerKey(ctx, i)
 	if err != nil {
 		return "", err
@@ -88,12 +95,16 @@ func rotation(ctx context.Context, e *harness.Env) (string, error) {
 			}
 		}
 		n, err := e.VaultNonce(ctx)
-		return n >= 1, err
+		if err != nil || n < 1 {
+			return false, err
+		}
+		after, err := e.Refunds(ctx)
+		return after > refunds, fmt.Errorf("the vault has refunded %d submissions since the rotation began", after-refunds)
 	})
 	if err != nil {
 		return "", err
 	}
-	return "relayer 2 signs with its new key; the nine copies and the vault hold the set", nil
+	return "relayer 2 signs with its new key; the nine copies and the vault hold the set; the submitter was refunded", nil
 }
 
 // governance is what votes opened and the rest of the suite sees through.
@@ -102,11 +113,11 @@ type governance struct{ proposal, applicant uint64 }
 // votes has the founders propose a parameter change in Gov, vote for it, and vote for the application of one more
 // relayer. Both votes run 14 days, which the epoch's scenario lives.
 func (g *governance) votes(ctx context.Context, e *harness.Env) (string, error) {
-	out, err := e.Ctl(ctx, 0, "propose", "param", "minWithdrawal", "2")
-	if err != nil {
+	if _, err := e.Ctl(ctx, 0, "propose", "param", "minWithdrawal", "2"); err != nil {
 		return "", err
 	}
-	if g.proposal, err = proposalID(out); err != nil {
+	var err error
+	if g.proposal, err = proposalOf(ctx, e, "param", "minWithdrawal"); err != nil {
 		return "", err
 	}
 	if g.applicant, err = e.Apply(ctx); err != nil {
@@ -230,6 +241,84 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	return fmt.Sprintf("epoch %d lived: %+v", ep, a), nil
 }
 
+// timedReadsPerDay is the relayers' budget, the default of their configuration.
+const timedReadsPerDay = 500
+
+// books wants what the suite leaves behind to agree: the nine copies at Registry's set, the csUSDC in circulation and
+// the users' USDC in the vault, both ends of every channel as each running relayer reads them, and their timed reads
+// within budget. The relayer that was stopped is left out.
+func books(ctx context.Context, e *harness.Env, stopped int) (string, error) {
+	var nonce uint64
+	var supply units.CsUSDC
+	err := e.Wait(ctx, 8*time.Minute, "the copies and the vault to agree", func() (bool, error) {
+		set, _, err := e.Ten.Registry.SignerSetRecord(ctx, -1)
+		if err != nil {
+			return false, err
+		}
+		nonce = set.Nonce
+		for _, t := range cert.Targets(cert.Fact{Type: cert.SignerSet}) {
+			c, err := e.Ten.Target(t).CopySet(ctx, -1)
+			if err != nil || c.Nonce != nonce {
+				return false, fmt.Errorf("%s holds set %d, Registry %d: %v", t, c.Nonce, nonce, err)
+			}
+		}
+		if supply, err = e.Ten.Token.TotalSupply(ctx); err != nil {
+			return false, err
+		}
+		held, err := e.VaultUserUsdc(ctx)
+		if err != nil {
+			return false, err
+		}
+		return held.IsUint64() && held.Uint64() == uint64(supply),
+			fmt.Errorf("%s csUSDC in circulation, %s units for users in the vault", supply, held)
+	})
+	if err != nil {
+		return "", err
+	}
+	channels := 0
+	for i := range e.Relayers {
+		if i == stopped {
+			continue
+		}
+		err := e.Wait(ctx, 8*time.Minute, fmt.Sprintf("relayer %d to see every channel aligned", i+1),
+			func() (bool, error) {
+				out, err := e.Ctl(ctx, i, "alignment")
+				if err != nil {
+					return false, err
+				}
+				var list []loops.Alignment
+				if err := json.Unmarshal(out, &list); err != nil {
+					return false, fmt.Errorf("%w: %s", err, out)
+				}
+				for _, a := range list {
+					if a.Lag != 0 || len(a.Missing) > 0 || a.AccMatch != nil && !*a.AccMatch {
+						row, _ := json.Marshal(a)
+						return false, fmt.Errorf("%s", row)
+					}
+				}
+				channels = len(list)
+				return channels > 0, nil
+			})
+		if err != nil {
+			return "", err
+		}
+		out, err := e.Ctl(ctx, i, "status")
+		if err != nil {
+			return "", err
+		}
+		var status control.Status
+		if err := json.Unmarshal(out, &status); err != nil {
+			return "", fmt.Errorf("%w: %s", err, out)
+		}
+		if status.TimedReads > timedReadsPerDay {
+			return "", fmt.Errorf("relayer %d made %d timed reads today, more than %d", i+1, status.TimedReads,
+				timedReadsPerDay)
+		}
+	}
+	return fmt.Sprintf("set %d on the nine copies; %s csUSDC, held for users; %d channel ends aligned on every "+
+		"running relayer; timed reads within %d", nonce, supply, channels, timedReadsPerDay), nil
+}
+
 // applied counts the certificates of each published type that a contract has applied.
 func applied(ctx context.Context, e *harness.Env) (map[cert.Type]int, map[cert.Type][]string, error) {
 	published, err := e.Published()
@@ -282,13 +371,23 @@ func names(types []cert.Type) (out []string) {
 	return out
 }
 
-// proposalID reads the id from what `ctl propose` printed.
-func proposalID(out []byte) (uint64, error) {
-	m := regexp.MustCompile(`proposal (\d+)`).FindSubmatch(out)
-	if m == nil {
-		return 0, fmt.Errorf("ctl propose printed no proposal id: %s", out)
-	}
-	return strconv.ParseUint(string(m[1]), 10, 64)
+// proposalOf waits for Gov's newest proposal of kind and key: ctl does not print the id of the one it made.
+func proposalOf(ctx context.Context, e *harness.Env, kind, key string) (uint64, error) {
+	var id uint64
+	err := e.Wait(ctx, 4*time.Minute, "the proposal to be in Gov", func() (bool, error) {
+		for next := uint64(0); next < 16; next++ {
+			p, ok, err := e.Ten.Gov.Proposal(ctx, next)
+			if err != nil {
+				return false, err
+			}
+			if ok && p.Kind == kind && p.Key == key {
+				id = next
+				return true, nil
+			}
+		}
+		return false, fmt.Errorf("no %s proposal for %s", kind, key)
+	})
+	return id, err
 }
 
 // types wants every certificate type applied: read with getCertDone on the contracts, for the keys the relayers

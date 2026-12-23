@@ -3,14 +3,18 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 
@@ -142,6 +146,40 @@ func (e *Env) VaultNonce(ctx context.Context) (uint64, error) {
 	var n uint64
 	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &n, "signerNonce")
 	return n, err
+}
+
+// VaultUserUsdc is what the vault holds for users, in USDC units.
+func (e *Env) VaultUserUsdc(ctx context.Context) (*big.Int, error) {
+	n := new(big.Int)
+	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &n, "userUsdc")
+	return n, err
+}
+
+// Refunds counts the gas the vault has paid back to the relayers' submitters.
+func (e *Env) Refunds(ctx context.Context) (int, error) {
+	event, ok := e.vaultABI.Events["Refunded"]
+	if !ok {
+		return 0, errors.New("the vault's ABI has no Refunded")
+	}
+	var logs []types.Log
+	if err := e.Anvil.call(ctx, &logs, "eth_getLogs", map[string]any{"address": e.Vault, "fromBlock": "0x0",
+		"topics": []common.Hash{event.ID}}); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, l := range logs {
+		values := map[string]any{}
+		if err := event.Inputs.NonIndexed().UnpackIntoMap(values, l.Data); err != nil {
+			return 0, err
+		}
+		paid, _ := values["ok"].(bool)
+		if paid && len(l.Topics) > 1 && slices.ContainsFunc(e.founders, func(f *founder) bool {
+			return f.submitter == common.BytesToAddress(l.Topics[1].Bytes())
+		}) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // Logf writes a line of the harness' log.

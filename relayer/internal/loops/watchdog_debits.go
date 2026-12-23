@@ -39,11 +39,27 @@ type badRange struct {
 // there, so that an archive some records behind still compares. A void or short debit is compared as it was certified,
 // not as it was paid. An id Token applied that Exchange does not have is the same failure.
 //
-// A difference is listed as the range since the last comparison, and the fold goes on from Token's end of it, so that a
-// later false debit is a range of its own. The check fails while a range is listed. A range leaves only when a new fold
-// that covers its ids was compared at depth and agreed: a replaced block resets where the fold stands, not the list. A
-// counter below one already read, with no uncertain block since, is a node that lags: nothing changes and the run is
-// not complete.
+// The state is in the ledger (BadDebits, DebitAim, DebitFrom):
+//
+//	nothing    no range listed, nothing left to compare
+//	lagging    no range listed; an end of Token (DebitAim) the fold has not reached. Complete for debitLag from the
+//	           first run that did not reach it, after that not
+//	suspected  a range listed at its first sight, from DebitFrom on: it differed, not yet at depth. The run is not
+//	           complete; at depth from the first sight it is the failure
+//	listed     a range below DebitFrom: it differed at depth, and the fold went on from Token's end of it. The run fails
+//
+// What moves it:
+//
+//	nothing, lagging -> suspected  the fold reaches the aim and differs, or Token applied an id Exchange does not have
+//	nothing <-> lagging            the fold does not reach the aim; it reaches it and agrees
+//	suspected -> listed            it still differs at an aim at depth
+//	suspected, listed -> nothing   a comparison at depth that covers the range's ids (the fold is this relayer's own
+//	                               from below its first) agrees. Nothing else removes a range
+//	listed -> suspected            a replaced block resets the fold to 0, so that every range is compared again
+//
+// A replaced block is an uncertain block since Token was last read, or Token holding another end at the counter
+// compared: it resets where the fold stands, never the list. A counter below one already read with no uncertain block is a node that lags: the state stays and the
+// run is not complete. While a range is listed there is no grace: a fold short of its aim is not complete at once.
 //
 // A relayer always has an archive (relayer.New makes it from the configuration it runs with); without one, or without
 // Token or Exchange, there is nothing to compare.
@@ -74,24 +90,21 @@ func (r *wdRun) checkDebits(ctx context.Context) ([]Failure, error) {
 	}
 	l := &r.l
 	replaced := r.h.LastUncertain >= l.DebitSeenHead && l.DebitSeenHead > 0
-	var suspect map[uint64]badRange // differences not yet at depth
 	var errs error
 	if applied < l.DebitSeen && !replaced {
 		errs = fmt.Errorf("%w: Token's debit counter went back from %d to %d", errNotYet, l.DebitSeen, applied)
 	} else {
-		if applied < l.DebitSeen || applied < l.DebitGood || applied == l.DebitGood && acc != l.DebitGoodAcc {
+		if replaced || applied == l.DebitGood && acc != l.DebitGoodAcc {
 			l.DebitNext, l.DebitAcc, l.DebitFrom, l.DebitGood, l.DebitGoodAcc, l.DebitAim = 0, [32]byte{}, 0, 0, [32]byte{},
 				nil
 		}
 		l.DebitSeen, l.DebitSeenHead = applied, r.h.Head
-		suspect, errs = r.compareDebits(ctx, applied, acc, recorded)
+		errs = r.compareDebits(ctx, applied, acc, recorded)
 	}
 	var details map[string]string
-	if len(l.BadDebits)+len(suspect) > 0 {
-		all := maps.Clone(l.BadDebits)
-		maps.Copy(all, suspect)
-		details = map[string]string{"ids": idList(all), "type": cert.ExchangeDebits.Name()}
-		for first, x := range all {
+	if len(l.BadDebits) > 0 {
+		details = map[string]string{"ids": idList(l.BadDebits), "type": cert.ExchangeDebits.Name()}
+		for first, x := range l.BadDebits {
 			details[dec(first)] = fmt.Sprintf("to %d: %s", x.To, x.Why)
 		}
 	}
@@ -100,8 +113,7 @@ func (r *wdRun) checkDebits(ctx context.Context) ([]Failure, error) {
 }
 
 // compareDebits folds towards Token's end as aimed at and compares there, then at the present one.
-func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte, recorded uint64) (
-	suspect map[uint64]badRange, _ error) {
+func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte, recorded uint64) error {
 	e, l := r.e, &r.l
 	now := r.h.HeadTimeMs
 	// two ends at most: the one aimed at, then the present one
@@ -123,12 +135,12 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 			why = "Exchange has no debit from " + dec(recorded)
 		} else {
 			if err := r.foldDebits(ctx, aim.N); err != nil {
-				return nil, err
+				return err
 			}
 			if l.DebitNext < aim.N {
 				// no grace while ranges are listed
 				if time.Duration(now-aim.SinceMs)*time.Millisecond > debitLag || len(l.BadDebits) > 0 {
-					return nil, fmt.Errorf("%w: debits at %d of %d", errNotYet, l.DebitNext, aim.N)
+					return fmt.Errorf("%w: debits at %d of %d", errNotYet, l.DebitNext, aim.N)
 				}
 				break
 			}
@@ -138,24 +150,25 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 		}
 		bad := badRange{aim.N - 1, why + " (exchangeNext " + dec(recorded) + ", tokenAcc " + hexHash(aim.Acc) + ")"}
 		switch {
-		case why != "" && !deep:
-			return map[uint64]badRange{l.DebitGood: bad}, nil
-		case why != "":
-			if len(l.BadDebits) < wdBad {
+		case why != "": // listed at first sight; the fold moves only at depth
+			if _, listed := l.BadDebits[l.DebitGood]; listed || len(l.BadDebits) < wdBad {
 				l.BadDebits[l.DebitGood] = bad
+			}
+			if !deep {
+				return nil
 			}
 			// on from Token's end of the difference
 			l.DebitFrom = aim.N
 		default:
 			covered := func(first uint64, x badRange) bool { return first >= l.DebitFrom && x.To < aim.N }
 			if !deep && anyRange(l.BadDebits, covered) {
-				return nil, nil
+				return nil
 			}
 			maps.DeleteFunc(l.BadDebits, covered)
 		}
 		l.DebitNext, l.DebitAcc, l.DebitGood, l.DebitGoodAcc, l.DebitAim = aim.N, aim.Acc, aim.N, aim.Acc, nil
 	}
-	return nil, nil
+	return nil
 }
 
 func anyRange(m map[uint64]badRange, f func(uint64, badRange) bool) bool {

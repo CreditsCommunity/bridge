@@ -178,7 +178,7 @@ func TestDebitCheckStates(t *testing.T) {
 			toListed(d)
 			d.shorter()
 			d.replaced = true
-			d.run("listed", false, false)
+			d.run("suspected", false, false)
 			d.real()
 			d.run("suspected", false, false)
 			d.deep()

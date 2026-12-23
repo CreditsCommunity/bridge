@@ -452,13 +452,14 @@ func (e *Env) unboundMember(ctx context.Context, m cert.Member, due bool) error 
 	if !due {
 		return nil
 	}
-	// only the member itself can have arranged a key that cannot be bound: without its Bind of the key, signed by its
-	// wallet, another did (spec 5.6.3), and this relayer does not slash
+	// Registry writes a Bind only on a call of the node wallet itself, so a Bind it holds of this key is the member's own
+	// act, whatever Polygon wallet it names. Without one, signed by that wallet, another arranged the key (spec 5.6.3),
+	// and this relayer does not slash
 	b, err := e.findBind(ctx, m.NodeWallet, m.Signer)
 	if err != nil {
 		return err
 	}
-	if b == nil || !e.walletSigned(b.rec, bond) {
+	if b == nil || !e.walletSigned(b.rec, b.rec.EvmWallet) {
 		e.alarm(AlarmFramedMember, "critical", true, "nodeWallet", base58.Encode(m.NodeWallet[:]),
 			"signer", hexutil.Encode(m.Signer[:]))
 		return nil
@@ -480,21 +481,21 @@ func (e *Env) unboundMember(ctx context.Context, m cert.Member, due bool) error 
 // bindFits reports whether bindUpdate would take Registry's Bind for the bond: both signatures, by its wallet and the
 // key.
 func (e *Env) bindFits(b contracts.BindRec, bond contracts.Bond) bool {
-	if !b.HasSignerSig || !e.walletSigned(b, bond) {
+	if !b.HasSignerSig || b.NodeWallet != bond.NodeWallet || !e.walletSigned(b, bond.EvmWallet) {
 		return false
 	}
-	signer, err := eip712.Recover(e.bindDigest(b, bond), b.SignerSig)
+	signer, err := eip712.Recover(e.bindDigest(b, bond.EvmWallet), b.SignerSig)
 	return err == nil && signer == b.EvmSigner
 }
 
-// walletSigned reports whether b is a Bind of the bond's node wallet signed by the bond's own Polygon wallet.
-func (e *Env) walletSigned(b contracts.BindRec, bond contracts.Bond) bool {
-	wallet, err := eip712.Recover(e.bindDigest(b, bond), b.WalletSig)
-	return b.NodeWallet == bond.NodeWallet && err == nil && wallet == bond.EvmWallet
+// walletSigned reports whether b is signed by the Polygon wallet evmWallet.
+func (e *Env) walletSigned(b contracts.BindRec, evmWallet common.Address) bool {
+	wallet, err := eip712.Recover(e.bindDigest(b, evmWallet), b.WalletSig)
+	return err == nil && wallet == evmWallet
 }
 
-func (e *Env) bindDigest(b contracts.BindRec, bond contracts.Bond) [32]byte {
+func (e *Env) bindDigest(b contracts.BindRec, evmWallet common.Address) [32]byte {
 	chain := new(big.Int).SetUint64(e.Cfg.Polygon.ChainID)
-	return eip712.Digest(eip712.BindDomain(chain), eip712.Bind{NodeWallet: b.NodeWallet, EvmWallet: bond.EvmWallet,
+	return eip712.Digest(eip712.BindDomain(chain), eip712.Bind{NodeWallet: b.NodeWallet, EvmWallet: evmWallet,
 		EvmSigner: b.EvmSigner, CsReturn: b.CsReturn, ChainID: chain, CreditsContract: e.bridge(), Nonce: b.Nonce})
 }

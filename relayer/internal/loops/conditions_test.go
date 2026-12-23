@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -173,25 +175,32 @@ func TestBondElement(t *testing.T) {
 	e.refresh(t)
 	ids := c.W.Identities
 	node, key := ids[1].NodeWallet, ids[1].Signer.Address()
-	if got := e.L.BondElement(ctx, node, key, false); got != cert.True {
+	if got := e.L.BondElement(ctx, node, key, common.Address{}, false); got != cert.True {
 		t.Fatal("locked bond", got)
 	}
+	// an applicant's wallet in Registry against the bond's
+	if got := e.L.BondElement(ctx, node, key, ids[1].Wallet.Address(), false); got != cert.True {
+		t.Fatal("same wallet", got)
+	}
+	if got := e.L.BondElement(ctx, node, key, ids[2].Wallet.Address(), false); got != cert.False {
+		t.Fatal("other wallet", got)
+	}
 	// Bonds holds another key for that wallet than Registry's
-	if got := e.L.BondElement(ctx, node, ids[2].Signer.Address(), false); got != cert.False {
+	if got := e.L.BondElement(ctx, node, ids[2].Signer.Address(), common.Address{}, false); got != cert.False {
 		t.Fatal("other key", got)
 	}
 	e.L.Ten.Bonds = failingBonds{e.L.Ten.Bonds}
-	if got := e.L.BondElement(ctx, node, key, false); got != cert.Unknown {
+	if got := e.L.BondElement(ctx, node, key, common.Address{}, false); got != cert.Unknown {
 		t.Fatal("unreachable", got)
 	}
 
 	// before the genesis the bonds are bound and not locked
 	o := newClusterOf(t, sim.Options{Relayers: 3, Founders: 3, NoGenesis: true})
 	l, w := o.Envs[0].L, o.W.Identities[1]
-	if got := l.BondElement(ctx, w.NodeWallet, w.Signer.Address(), false); got != cert.False {
+	if got := l.BondElement(ctx, w.NodeWallet, w.Signer.Address(), common.Address{}, false); got != cert.False {
 		t.Fatal("unlocked", got)
 	}
-	if got := l.BondElement(ctx, w.NodeWallet, w.Signer.Address(), true); got != cert.True {
+	if got := l.BondElement(ctx, w.NodeWallet, w.Signer.Address(), common.Address{}, true); got != cert.True {
 		t.Fatal("bootstrap", got)
 	}
 }

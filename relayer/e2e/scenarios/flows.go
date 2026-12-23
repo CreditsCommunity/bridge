@@ -249,7 +249,7 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	ep := at()/epochMs + 1
 	for at() < ep*epochMs {
 		if err := e.Live(ctx, min(12*time.Hour, time.Duration(ep*epochMs-at())*time.Millisecond+time.Minute),
-			12*time.Hour); err != nil {
+			12*time.Hour, 0); err != nil {
 			return "", err
 		}
 	}
@@ -260,7 +260,7 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 		if at() > (ep+1)*epochMs+86_400_000 {
 			step = 6 * time.Hour
 		}
-		if err := e.Live(ctx, step, step); err != nil {
+		if err := e.Live(ctx, step, step, 0); err != nil {
 			return "", err
 		}
 		if hours%48 < int(step/time.Hour) {

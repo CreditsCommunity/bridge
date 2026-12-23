@@ -40,9 +40,9 @@ func (e *Env) Call(ctx context.Context, from Wallet, address, method string, par
 }
 
 // Live moves the test bridge on by total in jumps of step. After each it waits until every running relayer has run a
-// whole cycle: a jump in the middle of one leaves its watchdog comparing the two chains at different times, and a
+// whole cycle, and then for settle of real time: a jump in the middle of one leaves its watchdog comparing the two chains at different times, and a
 // relayer that never gets through one signs nothing of the hours it passes.
-func (e *Env) Live(ctx context.Context, total, step time.Duration) error {
+func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error {
 	e.log("living %s in jumps of %s", total, step)
 	for total >= time.Second {
 		d := min(step, total)
@@ -52,6 +52,11 @@ func (e *Env) Live(ctx context.Context, total, step time.Duration) error {
 		total -= d
 		if err := e.cycled(ctx); err != nil {
 			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(settle):
 		}
 	}
 	return nil

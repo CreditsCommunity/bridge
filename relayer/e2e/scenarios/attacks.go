@@ -106,38 +106,29 @@ func noPause(ctx context.Context, e *harness.Env) error {
 	return nil
 }
 
+// falseClaimOfOne: relayer i signs a false claim. It is proven, FalseClaim slashes it in Bonds, and Slashed reaches
+// Registry and Gov.
 func falseClaimOfOne(ctx context.Context, e *harness.Env, i int) (string, error) {
-	details, err := falseClaim(ctx, e, i)
-	if err != nil {
+	if err := restart(e, "false-claim", i); err != nil {
 		return "", err
 	}
-	b, _, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
-	if err != nil {
-		return "", err
-	}
-	published, err := e.Published()
-	if err != nil {
-		return "", err
-	}
-	// Slashed reaches Registry and Gov
-	err = e.Wait(ctx, 8*time.Minute, "Slashed on Registry and Gov", func() (bool, error) {
-		for _, t := range []cert.Target{cert.TargetRegistry, cert.TargetGov} {
-			done := false
-			for _, key := range published[cert.Slashed] {
-				cd, err := e.Ten.Target(t).CertDone(ctx, cert.Slashed, key)
-				if err != nil {
-					return false, err
-				}
-				done = done || cd.State != "none"
-			}
-			if !done {
-				published, err = e.Published()
-				return false, fmt.Errorf("%s has no Slashed: %v", t, err)
-			}
-		}
-		return true, nil
+	var bonded units.CS
+	var slash int64
+	err := e.Wait(ctx, 10*time.Minute, "the false signer to be slashed", func() (bool, error) {
+		b, ok, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
+		bonded, slash = b.BondCS, b.SlashID
+		return ok && b.SlashID >= 0, err
 	})
 	if err != nil {
+		return "", err
+	}
+	for _, t := range []cert.Type{cert.FalseClaim, cert.Slashed} {
+		if err := appliedOnItsTargets(ctx, e, t); err != nil {
+			return "", err
+		}
+	}
+	// a slashed relayer signs nothing more that counts
+	if err := e.StopRelayer(i); err != nil {
 		return "", err
 	}
 	prover, err := proverOf(ctx, e, 0)
@@ -147,8 +138,33 @@ func falseClaimOfOne(ctx context.Context, e *harness.Env, i int) (string, error)
 	if prover == e.NodeWallet(i) {
 		return "", errors.New("the false signer proved itself")
 	}
-	return fmt.Sprintf("%s; bond %s CS slashed (slash %d); Slashed on Registry and Gov", details, b.BondCS,
-		b.SlashID), noPause(ctx, e)
+	return fmt.Sprintf("relayer %d proven by another and slashed (slash %d, bond now %s CS); FalseClaim on Bonds, "+
+		"Slashed on Registry and Gov", i+1, slash, bonded), noPause(ctx, e)
+}
+
+// appliedOnItsTargets waits until each contract that takes a certificate of t has applied one of those published. Only
+// for the types whose targets the type alone says.
+func appliedOnItsTargets(ctx context.Context, e *harness.Env, t cert.Type) error {
+	return e.Wait(ctx, 8*time.Minute, "a "+t.Name()+" on each of its contracts", func() (bool, error) {
+		published, err := e.Published()
+		if err != nil {
+			return false, err
+		}
+		for _, target := range cert.Targets(cert.Fact{Type: t}) {
+			done := false
+			for _, key := range published[t] {
+				cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
+				if err != nil {
+					return false, err
+				}
+				done = done || cd.State != "none"
+			}
+			if !done {
+				return false, fmt.Errorf("%s has no %s (%d published)", target, t.Name(), len(published[t]))
+			}
+		}
+		return true, nil
+	})
 }
 
 func proverOf(ctx context.Context, e *harness.Env, falseID uint64) ([32]byte, error) {

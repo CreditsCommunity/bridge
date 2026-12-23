@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 )
 
 func TestReportPassesOnlyWhenEveryScenarioDid(t *testing.T) {
@@ -45,12 +47,15 @@ func TestReportSkipsAfterAFailure(t *testing.T) {
 }
 
 func TestOnlyKnownSuites(t *testing.T) {
-	for _, s := range []string{"attacks", "network", "nope"} {
+	for _, s := range []string{"network", "nope"} {
 		if _, err := Suite(s, nil); err == nil {
 			t.Fatal(s, "has no scenarios yet")
 		}
 	}
-	if list, err := Suite("smoke", nil); err != nil || len(list) == 0 {
-		t.Fatal(err)
+	for _, s := range []string{"smoke", "attacks", "attacks-coalition", "attacks-burn", "attacks-credit",
+		"attacks-debits"} {
+		if list, err := Suite(s, &harness.Env{}); err != nil || len(list) == 0 {
+			t.Fatal(s, err)
+		}
 	}
 }

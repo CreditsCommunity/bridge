@@ -44,6 +44,16 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 		return operatorSuite(env), nil
 	case "load":
 		return load(env), nil
+	case "attacks":
+		return maliciousMinority(env), nil
+	case "attacks-coalition":
+		return coalitionClaims(env), nil
+	case "attacks-burn":
+		return coalitionBurn(env), nil
+	case "attacks-credit":
+		return coalitionCredit(env), nil
+	case "attacks-debits":
+		return coalitionDebits(env), nil
 	}
 	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, epoch, operator, faults and load", name)
 }

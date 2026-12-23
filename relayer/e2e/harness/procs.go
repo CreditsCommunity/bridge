@@ -127,6 +127,10 @@ func (p *Proc) signal(sig syscall.Signal) {
 	}
 	// sudo passes no SIGKILL on: the program is signalled by its own user, found by its whole command line
 	_, _ = run(context.Background(), p.user, nil, nil, "pkill", fmt.Sprintf("-%d", sig), "-f", "-x", pattern(p.argv))
+	// sudo stops itself when its program is stopped, and takes no exit of it until it is continued too
+	if sig == syscall.SIGCONT {
+		_ = p.cmd.Process.Signal(sig)
+	}
 }
 
 // Stop ends the program with SIGTERM, then SIGKILL.

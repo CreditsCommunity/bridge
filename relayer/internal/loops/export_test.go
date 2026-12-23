@@ -26,3 +26,5 @@ func (e *Env) Attempt(name string, call func() error) error { return e.attempt(n
 
 // AbsenceCovers is covers of an absence read at atMs, at the time nowMs.
 func AbsenceCovers(atMs, nowMs int64) bool { return mintRead{atMs, true}.covers(nowMs) }
+
+var FoldChannel = foldChannel

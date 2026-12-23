@@ -1,12 +1,15 @@
 package loops_test
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
@@ -90,6 +93,34 @@ func (d *debitCase) clean() {
 		}
 		return &end
 	}}
+}
+
+// end is Token's true `debits` end now.
+func (d *debitCase) end() contracts.ChannelEnd {
+	ends, err := d.token.Channels(ctx)
+	must(d.t, err)
+	i := slices.IndexFunc(ends, func(e contracts.ChannelEnd) bool { return e.Channel == "debits" && e.Role == "target" })
+	return ends[i]
+}
+
+// answers makes Token answer with this end.
+func (d *debitCase) answers(old contracts.ChannelEnd) {
+	d.x.Envs[0].L.Ten.Token = debitsEnd{d.token, func(contracts.ChannelEnd) *contracts.ChannelEnd { return &old }}
+}
+
+// otherAt makes Token answer its true counter with another accumulator.
+func (d *debitCase) otherAt() {
+	old := d.end()
+	old.Acc[0] ^= 1
+	d.answers(old)
+}
+
+// checked makes the present end the checkpoint: compared, then found at depth.
+func (d *debitCase) checked() {
+	d.honest()
+	d.run("nothing", true, false)
+	d.deep()
+	d.run("nothing", true, false)
 }
 
 // toListed is the way to a listed theft, which other cases start from.
@@ -184,6 +215,69 @@ func TestDebitCheckStates(t *testing.T) {
 			d.deep()
 			d.run("listed", false, true)
 		},
+		"a replaced block goes back to the checkpoint": func(d *debitCase) {
+			d.checked()
+			d.replaced = true
+			d.stuck()
+			d.run("nothing", true, false)
+		},
+		"not to a checkpoint Token differs at": func(d *debitCase) {
+			d.checked()
+			d.otherAt()
+			d.replaced = true
+			d.run("suspected", false, false)
+		},
+		"not to a checkpoint Token is below": func(d *debitCase) {
+			d.checked()
+			d.shorter()
+			d.replaced = true
+			d.stuck()
+			d.run("nothing", true, false)
+			d.real()
+			d.run("lagging", true, false)
+		},
+		"listed below the checkpoint is not compared again": func(d *debitCase) {
+			toListed(d)
+			d.honest()
+			d.run("listed", false, true)
+			d.deep()
+			d.run("listed", false, true)
+			d.replaced = true
+			d.stuck()
+			d.run("listed", false, false)
+			d.deep()
+			d.run("listed", false, true)
+		},
+		"resets do not renew the grace": func(d *debitCase) {
+			d.honest()
+			d.stuck()
+			d.run("lagging", true, false)
+			d.x.jump(d.t, 6*time.Minute)
+			d.replaced = true
+			d.run("lagging", true, false)
+			d.x.jump(d.t, 6*time.Minute)
+			d.replaced = true
+			d.run("lagging", false, false)
+		},
+		"a range above Token's end after a replaced block leaves at depth": func(d *debitCase) {
+			d.checked()
+			before := d.end()
+			toListed(d)
+			d.answers(before)
+			d.replaced = true
+			d.run("suspected", false, false)
+			d.deep()
+			d.run("nothing", true, false)
+		},
+		"a range partly above Token's end leaves at depth": func(d *debitCase) {
+			before := d.end()
+			toListed(d)
+			d.answers(before)
+			d.replaced = true
+			d.run("suspected", false, false)
+			d.deep()
+			d.run("nothing", true, false)
+		},
 		"listed leaves by a clean block, at depth only": func(d *debitCase) {
 			toListed(d)
 			d.clean()
@@ -204,4 +298,50 @@ func TestDebitCheckStates(t *testing.T) {
 			steps(d)
 		})
 	}
+}
+
+// madeDebits is an Exchange and an archive with n debits of the test's own making.
+type madeDebits struct {
+	contracts.Exchange
+	loops.Records
+	n uint64
+}
+
+func (m madeDebits) NextDebitID(context.Context) (uint64, error) { return m.n, nil }
+
+func (m madeDebits) Get(_ context.Context, src archive.Source, id uint64) (archive.Record, error) {
+	if src != archive.Debits || id >= m.n {
+		return archive.Record{}, archive.ErrNotFinal
+	}
+	return archive.Record{Seq: 1, Debit: &contracts.DebitRecord{ID: id}}, nil
+}
+
+// An uncertain block does not make a long history be folded again.
+func TestLongHistoryAfterAReplacedBlock(t *testing.T) {
+	t.Parallel()
+	x := newExchange(t, 3)
+	x.debits(t, 1)
+	x.settle(t)
+	e := x.Envs[0]
+	m := madeDebits{e.L.Ten.Exchange, e.L.Records, 2000}
+	var acc [32]byte
+	for id := range m.n {
+		acc = loops.FoldChannel(acc, "debits", strconv.FormatUint(id, 10), (&contracts.DebitRecord{ID: id}).Leaf())
+	}
+	e.L.Ten.Exchange, e.L.Records = m, m
+	e.L.Ten.Token = debitsEnd{e.L.Ten.Token, func(end contracts.ChannelEnd) *contracts.ChannelEnd {
+		end.Counter, end.Acc = m.n, acc
+		return &end
+	}}
+	d := &debitCase{t: t, x: x}
+	for range 3 {
+		d.run("lagging", true, false)
+	}
+	d.run("nothing", true, false)
+	d.deep()
+	d.run("nothing", true, false)
+	d.replaced = true
+	d.run("nothing", true, false)
+	d.deep()
+	d.run("nothing", true, false)
 }

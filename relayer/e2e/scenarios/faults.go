@@ -556,7 +556,7 @@ func (f *faulty) divergentDigest(ctx context.Context) (string, error) {
 		return "", err
 	}
 	for hours := 0; ; hours++ {
-		if err := f.e.Live(ctx, time.Hour, time.Hour, 30*time.Second); err != nil {
+		if err := f.e.Live(ctx, time.Hour, time.Hour); err != nil {
 			return "", err
 		}
 		r, err := record(ctx, f.e, 3)

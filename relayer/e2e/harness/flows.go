@@ -20,6 +20,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/rpcproxy"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
@@ -38,9 +39,10 @@ func (e *Env) Call(ctx context.Context, from Wallet, address, method string, par
 	return err
 }
 
-// Live moves the test bridge on by total, in jumps of step with settle of real time after each, so that the relayers do
-// the work of the hours they pass.
-func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error {
+// Live moves the test bridge on by total in jumps of step. After each it waits until every running relayer has run a
+// whole cycle: a jump in the middle of one leaves its watchdog comparing the two chains at different times, and a
+// relayer that never gets through one signs nothing of the hours it passes.
+func (e *Env) Live(ctx context.Context, total, step time.Duration) error {
 	e.log("living %s in jumps of %s", total, step)
 	for total >= time.Second {
 		d := min(step, total)
@@ -48,19 +50,48 @@ func (e *Env) Live(ctx context.Context, total, step, settle time.Duration) error
 			return err
 		}
 		total -= d
-		t := time.After(settle)
-		if err := e.wait(ctx, settle+time.Minute, "the relayers to settle", func() (bool, error) {
-			select {
-			case <-t:
-				return true, nil
-			default:
-				return false, nil
-			}
-		}); err != nil {
+		if err := e.cycled(ctx); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// cycled waits, at most 2 minutes, until each running relayer has ended a second cycle of after now. One that does not
+// is logged and left: what the scenario waits for says whether it mattered.
+func (e *Env) cycled(ctx context.Context) error {
+	since := e.Now().UnixMilli()
+	first := map[int]int64{}
+	done := map[int]bool{}
+	err := e.wait(ctx, 2*time.Minute, "the relayers to run a cycle", func() (bool, error) {
+		all := true
+		for i, p := range e.Relayers {
+			if done[i] || p == nil || !p.Running() {
+				continue
+			}
+			var status control.Status
+			out, err := e.Ctl(ctx, i, "status")
+			if err == nil {
+				err = json.Unmarshal(out, &status)
+			}
+			switch {
+			case err != nil || status.LastCycleMs < since:
+				all = false
+			case first[i] == 0:
+				first[i], all = status.LastCycleMs, false
+			case status.LastCycleMs == first[i]:
+				all = false
+			default:
+				done[i] = true
+			}
+		}
+		return all, nil
+	})
+	if err != nil && ctx.Err() == nil {
+		e.log("%v", err)
+		return nil
+	}
+	return err
 }
 
 // Published lists, by type and key, the certificates the relayers have published.

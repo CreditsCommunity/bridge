@@ -241,7 +241,7 @@ func leave(ctx context.Context, e *harness.Env, i int) (string, error) {
 	return fmt.Sprintf("relayer %d left", i+1), nil
 }
 
-// epoch lives a whole epoch hour by hour, so that its participation is there, and the two days after it: the close,
+// epoch lives a whole epoch in steps of 3 hours, so that its participation is there, and the days after it: the close,
 // the payees and the payout. A small buy every other day keeps the band where the asks are.
 func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	const epochMs = 7 * 86_400_000
@@ -249,18 +249,18 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	ep := at()/epochMs + 1
 	for at() < ep*epochMs {
 		if err := e.Live(ctx, min(12*time.Hour, time.Duration(ep*epochMs-at())*time.Millisecond+time.Minute),
-			12*time.Hour, 8*time.Second); err != nil {
+			12*time.Hour); err != nil {
 			return "", err
 		}
 	}
 	buyer := harness.TestWallet("user")
 	end := (ep+1)*epochMs + 3*86_400_000
-	for hours, step := 0, time.Hour; at() < end; hours += int(step / time.Hour) {
-		// hour by hour while the epoch runs and on the day its close is due, then in longer steps: a suite has an hour
+	for hours, step := 0, 3*time.Hour; at() < end; hours += int(step / time.Hour) {
+		// a suite has an hour: longer steps once the day the close is due on is over
 		if at() > (ep+1)*epochMs+86_400_000 {
-			step = 3 * time.Hour
+			step = 6 * time.Hour
 		}
-		if err := e.Live(ctx, step, step, 5*time.Second); err != nil {
+		if err := e.Live(ctx, step, step); err != nil {
 			return "", err
 		}
 		if hours%48 < int(step/time.Hour) {

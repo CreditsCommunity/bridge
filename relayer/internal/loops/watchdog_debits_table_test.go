@@ -225,6 +225,7 @@ func TestDebitCheckStates(t *testing.T) {
 			d.checked()
 			d.otherAt()
 			d.replaced = true
+			d.run("lagging", true, false) // no record is safe to fold in the run that sees the block
 			d.run("suspected", false, false)
 		},
 		"not to a checkpoint Token is below": func(d *debitCase) {

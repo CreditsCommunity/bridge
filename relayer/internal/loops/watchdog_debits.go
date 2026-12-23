@@ -18,13 +18,11 @@ import (
 // debitLag is how long an archive behind Token is lag only; after it the run is not complete.
 const debitLag = 10 * time.Minute
 
-// debitAim is Token's `debits` end as a run read it, at the head of that time; SinceMs is the first run that did not
-// reach a counter it aimed at.
-type debitAim struct {
-	N       uint64   `json:"n"`
-	Acc     [32]byte `json:"acc"`
-	Head    int64    `json:"head"`
-	SinceMs int64    `json:"sinceMs"`
+// debitMark is Token's `debits` end as a run read it, at the head of that time.
+type debitMark struct {
+	N    uint64   `json:"n"`
+	Acc  [32]byte `json:"acc"`
+	Head int64    `json:"head"`
 }
 
 // badRange is a range of debits that differed, to its last id.
@@ -42,10 +40,10 @@ type badRange struct {
 // The state is in the ledger (BadDebits, DebitAim, DebitFrom):
 //
 //	nothing    no range listed, nothing left to compare
-//	lagging    no range listed; an end of Token (DebitAim) the fold has not reached. Complete for debitLag from the
-//	           first run that did not reach it, after that not
-//	suspected  a range listed at its first sight, from DebitFrom on: it differed, not yet at depth. The run is not
-//	           complete; at depth from the first sight it is the failure
+//	lagging    no range listed; an end of Token (DebitAim) the fold has not reached. Complete for debitLag from
+//	           DebitSince, the first run that had it to compare, after that not. Only a comparison ends DebitSince
+//	suspected  a range listed, from DebitFrom on: it differed, not yet at depth, or the fold was reset below it. The run
+//	           is not complete; at depth from the first sight it is the failure
 //	listed     a range below DebitFrom: it differed at depth, and the fold went on from Token's end of it. The run fails
 //
 // What moves it:
@@ -53,13 +51,18 @@ type badRange struct {
 //	nothing, lagging -> suspected  the fold reaches the aim and differs, or Token applied an id Exchange does not have
 //	nothing <-> lagging            the fold does not reach the aim; it reaches it and agrees
 //	suspected -> listed            it still differs at an aim at depth
+//	listed -> suspected            a replaced block resets the fold below the range, so that it is compared again
 //	suspected, listed -> nothing   a comparison at depth that covers the range's ids (the fold is this relayer's own
-//	                               from below its first) agrees. Nothing else removes a range
-//	listed -> suspected            a replaced block resets the fold to 0, so that every range is compared again
+//	                               from below its first) agrees; or, after a replaced block, its ids stay at or above
+//	                               Token's end for a confirmation depth, so that they are not applied. Nothing else
+//	                               removes a range
 //
 // A replaced block is an uncertain block since Token was last read, or Token holding another end at the counter
-// compared: it resets where the fold stands, never the list. A counter below one already read with no uncertain block is a node that lags: the state stays and the
-// run is not complete. While a range is listed there is no grace: a fold short of its aim is not complete at once.
+// compared. It resets where the fold stands, never the list: to the checkpoint (DebitCheck, the last end that agreed at
+// depth) where that is below the uncertain block and Token's end is neither below it nor different at it, to 0
+// otherwise. So ranges below the checkpoint are not compared again. A counter below one already read with no uncertain
+// block is a node that lags: the state stays and the run is not complete. While a range is listed there is no grace: a
+// fold short of its aim is not complete at once.
 //
 // A relayer always has an archive (relayer.New makes it from the configuration it runs with); without one, or without
 // Token or Exchange, there is nothing to compare.
@@ -94,10 +97,15 @@ func (r *wdRun) checkDebits(ctx context.Context) ([]Failure, error) {
 	if applied < l.DebitSeen && !replaced {
 		errs = fmt.Errorf("%w: Token's debit counter went back from %d to %d", errNotYet, l.DebitSeen, applied)
 	} else {
-		if replaced || applied == l.DebitGood && acc != l.DebitGoodAcc {
-			l.DebitNext, l.DebitAcc, l.DebitFrom, l.DebitGood, l.DebitGoodAcc, l.DebitAim = 0, [32]byte{}, 0, 0, [32]byte{},
-				nil
+		if c := l.DebitCand; c != nil && r.h.LastUncertain >= c.Head {
+			l.DebitCand = nil
+		} else if c != nil && r.h.Head-c.Head >= e.Cfg.Credits.Confirmations {
+			l.DebitCheck, l.DebitCand = c, nil
 		}
+		if replaced || applied == l.DebitGood && acc != l.DebitGoodAcc {
+			r.resetDebits(applied, acc, replaced)
+		}
+		r.dropUnapplied(applied)
 		l.DebitSeen, l.DebitSeenHead = applied, r.h.Head
 		errs = r.compareDebits(ctx, applied, acc, recorded)
 	}
@@ -112,6 +120,39 @@ func (r *wdRun) checkDebits(ctx context.Context) ([]Failure, error) {
 	return out, errors.Join(errs, verr)
 }
 
+// resetDebits puts the fold back to the checkpoint, or to 0.
+func (r *wdRun) resetDebits(applied uint64, acc [32]byte, replaced bool) {
+	l := &r.l
+	c := l.DebitCheck
+	if c == nil || replaced && c.Head >= r.h.LastUncertain || applied < c.N || applied == c.N && acc != c.Acc {
+		c, l.DebitCheck = &debitMark{}, nil
+	}
+	l.DebitNext, l.DebitAcc, l.DebitFrom, l.DebitGood, l.DebitGoodAcc, l.DebitCand = c.N, c.Acc, c.N, c.N, c.Acc, nil
+}
+
+// dropUnapplied removes from the listed ranges the ids at or above Token's end, once it has stood below them for a
+// confirmation depth with no uncertain block: they are not applied any more.
+func (r *wdRun) dropUnapplied(applied uint64) {
+	l := &r.l
+	beyond := func(_ uint64, x badRange) bool { return x.To >= applied }
+	switch {
+	case !anyRange(l.BadDebits, beyond):
+		l.DebitShort = 0
+	case l.DebitShort == 0 || r.h.LastUncertain >= l.DebitShort:
+		l.DebitShort = r.h.Head
+	case r.h.Head-l.DebitShort >= r.e.Cfg.Credits.Confirmations:
+		for first, x := range l.BadDebits {
+			if first >= applied {
+				delete(l.BadDebits, first)
+			} else if x.To >= applied {
+				x.To = applied - 1
+				l.BadDebits[first] = x
+			}
+		}
+		l.DebitShort = 0
+	}
+}
+
 // compareDebits folds towards Token's end as aimed at and compares there, then at the present one.
 func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte, recorded uint64) error {
 	e, l := r.e, &r.l
@@ -119,14 +160,17 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 	// two ends at most: the one aimed at, then the present one
 	for range 2 {
 		if applied == l.DebitGood {
-			l.DebitAim = nil
+			l.DebitAim, l.DebitSince = nil, 0
 			break
 		}
 		switch a := l.DebitAim; {
 		case a == nil:
-			l.DebitAim = &debitAim{applied, acc, r.h.Head, now}
+			l.DebitAim = &debitMark{applied, acc, r.h.Head}
 		case r.h.LastUncertain >= a.Head || applied < a.N: // what was read then may be gone
 			a.N, a.Acc, a.Head = applied, acc, r.h.Head
+		}
+		if l.DebitSince == 0 {
+			l.DebitSince = now
 		}
 		aim := *l.DebitAim
 		deep := r.h.Head-aim.Head >= e.Cfg.Credits.Confirmations
@@ -139,7 +183,7 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 			}
 			if l.DebitNext < aim.N {
 				// no grace while ranges are listed
-				if time.Duration(now-aim.SinceMs)*time.Millisecond > debitLag || len(l.BadDebits) > 0 {
+				if time.Duration(now-l.DebitSince)*time.Millisecond > debitLag || len(l.BadDebits) > 0 {
 					return fmt.Errorf("%w: debits at %d of %d", errNotYet, l.DebitNext, aim.N)
 				}
 				break
@@ -148,6 +192,7 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 				why = "not what Exchange recorded"
 			}
 		}
+		l.DebitSince = 0 // compared
 		bad := badRange{aim.N - 1, why + " (exchangeNext " + dec(recorded) + ", tokenAcc " + hexHash(aim.Acc) + ")"}
 		switch {
 		case why != "": // listed at first sight; the fold moves only at depth
@@ -165,6 +210,11 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 				return nil
 			}
 			maps.DeleteFunc(l.BadDebits, covered)
+			if deep {
+				l.DebitCheck, l.DebitCand = &aim, nil
+			} else if l.DebitCand == nil {
+				l.DebitCand = &aim
+			}
 		}
 		l.DebitNext, l.DebitAcc, l.DebitGood, l.DebitGoodAcc, l.DebitAim = aim.N, aim.Acc, aim.N, aim.Acc, nil
 	}

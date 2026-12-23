@@ -100,15 +100,22 @@ type wdLedger struct {
 	// own end below, taken where the two differed. DebitGood is the counter of the last comparison, whose accumulator
 	// was DebitGoodAcc. DebitAim is the end of Token still to be compared, DebitSeen the highest counter read of it, at
 	// head DebitSeenHead. BadDebits are the ranges that differed, by their first id.
-	DebitNext     uint64              `json:"debitNext,omitempty"`
-	DebitAcc      [32]byte            `json:"debitAcc"`
-	DebitFrom     uint64              `json:"debitFrom,omitempty"`
-	DebitGood     uint64              `json:"debitGood,omitempty"`
-	DebitGoodAcc  [32]byte            `json:"debitGoodAcc"`
-	DebitAim      *debitAim           `json:"debitAim,omitempty"`
-	DebitSeen     uint64              `json:"debitSeen,omitempty"`
-	DebitSeenHead int64               `json:"debitSeenHead,omitempty"`
-	BadDebits     map[uint64]badRange `json:"badDebits,omitempty"`
+	DebitNext     uint64     `json:"debitNext,omitempty"`
+	DebitAcc      [32]byte   `json:"debitAcc"`
+	DebitFrom     uint64     `json:"debitFrom,omitempty"`
+	DebitGood     uint64     `json:"debitGood,omitempty"`
+	DebitGoodAcc  [32]byte   `json:"debitGoodAcc"`
+	DebitAim      *debitMark `json:"debitAim,omitempty"`
+	DebitSeen     uint64     `json:"debitSeen,omitempty"`
+	DebitSeenHead int64      `json:"debitSeenHead,omitempty"`
+	// DebitSince is the first run since the last comparison that had an end to compare. DebitCheck is the last end that
+	// agreed at depth, DebitCand one that agreed and is not at depth yet. DebitShort is the head from which ranges have
+	// been listed above Token's end.
+	DebitSince int64               `json:"debitSince,omitempty"`
+	DebitCheck *debitMark          `json:"debitCheck,omitempty"`
+	DebitCand  *debitMark          `json:"debitCand,omitempty"`
+	DebitShort int64               `json:"debitShort,omitempty"`
+	BadDebits  map[uint64]badRange `json:"badDebits,omitempty"`
 }
 
 type openRec struct {

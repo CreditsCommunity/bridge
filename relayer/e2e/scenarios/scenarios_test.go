@@ -45,7 +45,7 @@ func TestReportSkipsAfterAFailure(t *testing.T) {
 }
 
 func TestOnlyKnownSuites(t *testing.T) {
-	for _, s := range []string{"faults", "attacks", "operator", "network", "nope"} {
+	for _, s := range []string{"faults", "attacks", "network", "nope"} {
 		if _, err := Suite(s, nil); err == nil {
 			t.Fatal(s, "has no scenarios yet")
 		}

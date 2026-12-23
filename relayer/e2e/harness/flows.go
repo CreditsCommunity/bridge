@@ -204,5 +204,22 @@ func (e *Env) Refunds(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// WriteAs writes data to a file of relayer i's directory as its own user, and returns the path.
+func (e *Env) WriteAs(ctx context.Context, i int, name string, data []byte) (string, error) {
+	f := e.founders[i]
+	path := filepath.Join(f.dir, "control", name)
+	if _, err := run(ctx, f.user, nil, data, "tee", path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// VaultPaused is whether the vault is paused, at the latest block.
+func (e *Env) VaultPaused(ctx context.Context) (bool, error) {
+	var paused bool
+	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &paused, "paused")
+	return paused, err
+}
+
 // Logf writes a line of the harness' log.
 func (e *Env) Logf(format string, a ...any) { e.log(format, a...) }

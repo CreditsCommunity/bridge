@@ -1,5 +1,5 @@
-// The flows suite (plan Task 39): what the smoke does, then the steps of spec 16.1 that need the real contracts, and at
-// the end every certificate type applied.
+// The flows suites (plan Task 39): what the smoke does, then the steps of spec 16.1 that need the real contracts, in two
+// suites of their own bridges; the second ends with every certificate type applied.
 
 package scenarios
 
@@ -19,15 +19,30 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
-func flows(e *harness.Env) []Scenario {
-	list, g := smoke(e), &governance{}
-	var out []Scenario
-	for _, name := range []string{"genesis", "ctl", "deposit-and-conversion", "withdrawal"} {
+// userPath is the smoke's genesis, ctl, deposit and withdrawal, then the user's buy and claim.
+func userPath(e *harness.Env, names ...string) (out []Scenario) {
+	list := smoke(e)
+	for _, name := range names {
 		out = append(out, list[slices.IndexFunc(list, func(s Scenario) bool { return s.Name == name })])
 	}
-	return append(out,
-		Scenario{"exchange-buy-and-claim", func(ctx context.Context) (string, error) { return buyAndClaim(ctx, e) }},
+	return append(out, Scenario{"exchange-buy-and-claim",
+		func(ctx context.Context) (string, error) { return buyAndClaim(ctx, e) }})
+}
+
+// flows is what a user does, and the rotation of a relayer's key.
+func flows(e *harness.Env) []Scenario {
+	return append(userPath(e, "genesis", "ctl", "deposit-and-conversion", "withdrawal"),
 		Scenario{"rotation", func(ctx context.Context) (string, error) { return rotation(ctx, e) }},
+		Scenario{"books", func(ctx context.Context) (string, error) { return books(ctx, e, -1) }},
+	)
+}
+
+// epochFlows is what takes the votes' days: the applications and proposals, a relayer leaving, a whole epoch, a
+// decision, a false claim. It stands on a user's deposit, withdrawal and buy, and at its end every certificate type has
+// an applied certificate in its own history (the false claim's slash changes the signer set).
+func epochFlows(e *harness.Env) []Scenario {
+	g := &governance{}
+	return append(userPath(e, "genesis", "deposit-and-conversion", "withdrawal"),
 		Scenario{"proposal-and-application", func(ctx context.Context) (string, error) { return g.votes(ctx, e) }},
 		Scenario{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, len(e.Relayers)-1) }},
 		Scenario{"epoch", func(ctx context.Context) (string, error) { return epoch(ctx, e) }},
@@ -307,26 +322,8 @@ func books(ctx context.Context, e *harness.Env, stopped int) (string, error) {
 		if i == stopped {
 			continue
 		}
-		err := e.Wait(ctx, 8*time.Minute, fmt.Sprintf("relayer %d to see every channel aligned", i+1),
-			func() (bool, error) {
-				out, err := e.Ctl(ctx, i, "alignment")
-				if err != nil {
-					return false, err
-				}
-				var list []loops.Alignment
-				if err := json.Unmarshal(out, &list); err != nil {
-					return false, fmt.Errorf("%w: %s", err, out)
-				}
-				for _, a := range list {
-					if a.Lag != 0 || len(a.Missing) > 0 || a.AccMatch != nil && !*a.AccMatch {
-						row, _ := json.Marshal(a)
-						return false, fmt.Errorf("%s", row)
-					}
-				}
-				channels = len(list)
-				return channels > 0, nil
-			})
-		if err != nil {
+		var err error
+		if channels, err = aligned(ctx, e, i); err != nil {
 			return "", err
 		}
 		out, err := e.Ctl(ctx, i, "status")
@@ -344,6 +341,29 @@ func books(ctx context.Context, e *harness.Env, stopped int) (string, error) {
 	}
 	return fmt.Sprintf("set %d on the nine copies; %s csUSDC, held for users; %d channel ends aligned on every "+
 		"running relayer; timed reads within %d", nonce, supply, channels, timedReadsPerDay), nil
+}
+
+// aligned waits until relayer i sees both ends of every channel agree, and returns how many ends there are.
+func aligned(ctx context.Context, e *harness.Env, i int) (channels int, err error) {
+	err = e.Wait(ctx, 8*time.Minute, fmt.Sprintf("relayer %d to see every channel aligned", i+1), func() (bool, error) {
+		out, err := e.Ctl(ctx, i, "alignment")
+		if err != nil {
+			return false, err
+		}
+		var list []loops.Alignment
+		if err := json.Unmarshal(out, &list); err != nil {
+			return false, fmt.Errorf("%w: %s", err, out)
+		}
+		for _, a := range list {
+			if a.Lag != 0 || len(a.Missing) > 0 || a.AccMatch != nil && !*a.AccMatch {
+				row, _ := json.Marshal(a)
+				return false, fmt.Errorf("%s", row)
+			}
+		}
+		channels = len(list)
+		return channels > 0, nil
+	})
+	return channels, err
 }
 
 // certDone is a contract's getCertDone.

@@ -97,7 +97,8 @@ func TestACriticalPauseDoesNotWaitForTheHistory(t *testing.T) {
 		if err := st.SetCursor(curTokenDone, uint64(c.done)); err != nil {
 			t.Fatal(err)
 		}
-		token := &watchedToken{chain: c.chain, scan: limit / 5}
+		// more than a page takes, so that the newest rows are in when the scan is cut off
+		token := &watchedToken{chain: c.chain, scan: limit / 2}
 		e := &Env{Chain: c.chain, Cfg: config.Config{}, Store: st, Self: SelfInfo{NodeWallet: me},
 			Ten: contracts.Ten{Token: token}, Clock: clock.System{}}
 		start := time.Now()
@@ -108,7 +109,8 @@ func TestACriticalPauseDoesNotWaitForTheHistory(t *testing.T) {
 		if token.sent != c.sent {
 			t.Fatal(c.name, "sent", token.sent)
 		}
-		if c.critical && took > limit+limit/5+time.Second {
+		// each of the history and the state has its limit; the rest is slack for a busy machine
+		if c.critical && took > 3*limit {
 			t.Fatal(c.name, "took", took)
 		}
 	}

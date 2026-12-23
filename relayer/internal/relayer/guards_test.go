@@ -15,6 +15,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -234,6 +235,30 @@ func TestWatchOnlyMakesNoRestartCheck(t *testing.T) {
 	x.restart(t)
 	must(t, x.r.Recover(ctx))
 	if signedRecords(t, x) != 0 || len(files(t, x.tree())) != 0 {
+		t.Fatal("signed")
+	}
+}
+
+func TestNoCycleAfterClose(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{}, 1)
+	x := g.Nodes[0]
+	x.r.Close()
+	if err := x.r.Cycle(ctx); err == nil || len(x.steps()) != 0 {
+		t.Fatal("a cycle ran", x.steps())
+	}
+}
+
+// The signer itself refuses a relayer that only watches, whatever asks it.
+func TestWatchOnlySignsNothingItIsAsked(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{Spares: 1}, 4)
+	x := g.Nodes[3]
+	x.cycle(t)
+	w := g.W
+	f := w.MintFact(w.Deposit(user(1), 100_000_000, 0))
+	_ = x.r.Pipeline().Sign(ctx, pipeline.Item{Fact: f, Seq: 1, Targets: cert.Targets(f)})
+	if signedRecords(t, x) != 0 {
 		t.Fatal("signed")
 	}
 }

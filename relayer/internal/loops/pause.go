@@ -36,8 +36,8 @@ const (
 	pauseScanPages = 50
 )
 
-// The limits of the reads before a pause; tests change them.
-var (
+// The limits of the reads before a pause (Env.Limit keeps their time).
+const (
 	// pauseLook is for this wallet's own pause in Token's history, before a critical pause and the plan of `ctl pause`.
 	pauseLook = 2 * time.Second
 	// pauseStateWait is how long a critical pause waits for Token's state, a paid read that takes a block or more;
@@ -120,7 +120,7 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	var p contracts.PauseState
 	var readErr error
 	if critical {
-		p, readErr = e.pauseReads().read(ctx, e.Ten.Token, pauseStateWait)
+		p, readErr = e.pauseReads().read(ctx, e.Ten.Token, e.bound)
 	} else {
 		p, readErr = e.Ten.Token.Pause(ctx)
 	}
@@ -251,8 +251,13 @@ func (r *PauseReads) Wait() {
 	r.wg.Wait()
 }
 
-// read is Token's pause, waited for at most wait.
-func (r *PauseReads) read(ctx context.Context, token contracts.Token, wait time.Duration) (contracts.PauseState, error) {
+// limit is context.WithTimeout or what stands for it.
+type limit func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+
+// read is Token's pause, waited for at most pauseStateWait.
+func (r *PauseReads) read(ctx context.Context, token contracts.Token, bound limit) (contracts.PauseState, error) {
+	waited, done := bound(ctx, pauseStateWait) // before the read starts: it counts from here
+	defer done()
 	r.mu.Lock()
 	c := r.running
 	if c == nil {
@@ -262,7 +267,7 @@ func (r *PauseReads) read(ctx context.Context, token contracts.Token, wait time.
 		}
 		c = &pauseRead{done: make(chan struct{})}
 		r.running = c
-		own, cancel := context.WithTimeout(context.WithoutCancel(ctx), pauseReadEnd)
+		own, cancel := bound(context.WithoutCancel(ctx), pauseReadEnd)
 		stop := context.AfterFunc(r.base, cancel)
 		r.wg.Add(1)
 		go func() {
@@ -277,16 +282,22 @@ func (r *PauseReads) read(ctx context.Context, token contracts.Token, wait time.
 		}()
 	}
 	r.mu.Unlock()
-	late := time.NewTimer(wait)
-	defer late.Stop()
 	select {
 	case <-c.done:
 		return c.p, c.err
-	case <-late.C:
+	case <-waited.Done():
+		if err := ctx.Err(); err != nil {
+			return contracts.PauseState{}, err
+		}
 		return contracts.PauseState{}, context.DeadlineExceeded
-	case <-ctx.Done():
-		return contracts.PauseState{}, ctx.Err()
 	}
+}
+
+func (e *Env) bound(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if e.Limit != nil {
+		return e.Limit(ctx, d)
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 func (e *Env) pauseReads() *PauseReads {
@@ -298,7 +309,7 @@ func (e *Env) pauseReads() *PauseReads {
 
 // pausedWithin is pausedSince within pauseLook.
 func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, pauseLook)
+	ctx, cancel := e.bound(ctx, pauseLook)
 	defer cancel()
 	return e.pausedSince(ctx, now)
 }

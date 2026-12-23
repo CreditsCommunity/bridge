@@ -4,6 +4,8 @@ package relayer_test
 import (
 	"context"
 	"errors"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/mr-tron/base58"
 	"os"
 	"path/filepath"
 	"slices"
@@ -379,5 +381,45 @@ func TestMarkedStoreSignsNothingAlreadyApplied(t *testing.T) {
 	err := x.r.Pipeline().Sign(ctx, pipeline.Item{Fact: f, Seq: 1, Targets: cert.Targets(f)})
 	if signedRecords(t, x) != 0 || err == nil {
 		t.Fatal("signed what is applied", err, x.r.Alarms())
+	}
+}
+
+// noPosts is a node whose history of one contract cannot be read.
+type noPosts struct {
+	credits.Chain
+	of [32]byte
+}
+
+func (n noPosts) ContractTxs(ctx context.Context, c [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if c == n.of {
+		return nil, errors.New("cannot be read")
+	}
+	return n.Chain.ContractTxs(ctx, c, offset, limit)
+}
+
+// Nothing is signed while Registry's posts are not read, on a store that holds signatures too.
+func TestPostsUnreadNothingIsSigned(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	x := g.Nodes[0]
+	g.W.Deposit(user(1), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	g.run(t, 2)
+	n := signedRecords(t, x)
+	if n == 0 {
+		t.Fatal("nothing signed", x.r.Alarms())
+	}
+	x.change = func(d *relayer.Deps) {
+		var key [32]byte
+		b, _ := base58.Decode(d.Cfg.Contracts.Registry)
+		copy(key[:], b)
+		d.Chain = noPosts{d.Chain, key}
+	}
+	x.restart(t)
+	g.W.Deposit(user(2), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	x.cycles(t, 2)
+	if signedRecords(t, x) != n || !x.alarm("restart-unchecked") {
+		t.Fatal("signed with the posts not read", x.r.Alarms())
 	}
 }

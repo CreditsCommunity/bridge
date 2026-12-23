@@ -337,11 +337,11 @@ func TestTheftReplacedByACleanBlockClears(t *testing.T) {
 		return &end
 	}}
 	x.watch(t, true)
-	if got := x.badDebits(t); got != "0" {
-		t.Fatal("cleared before the depth", got)
+	if x.ledgerBad(t) != 1 {
+		t.Fatal("cleared before the depth")
 	}
 	x.W.AdvanceCreditsBlocks(deepBlocks)
-	if got := x.badDebits(t); got != "" {
+	if got := x.badDebits(t); got != "" || x.ledgerBad(t) != 0 {
 		t.Fatal("not cleared", got)
 	}
 	x.Envs[0].healthyDebits(t)

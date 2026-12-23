@@ -976,7 +976,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   read at Token; an id Exchange does not have is the same failure, and a wrong accumulator of Token's channel fails it
   too. An archive behind Token is lag for 10 minutes; after that the run is incomplete (`debits at N of M`). A range
   that differs is listed by its first id and the comparison goes on from Token's end of it. It is judged at depth and,
-  like `burn-record-differs`, has no way out short of a replaced block; `U` can still approve an unpause.
+  like `burn-record-differs`, has no way out short of a replaced block; `U` can still approve an unpause. A listed
+  range leaves only when a new fold that covers its ids agrees at depth; a counter below one already read, with no
+  uncertain block, is a lagging node and changes nothing.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.

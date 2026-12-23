@@ -96,15 +96,19 @@ type wdLedger struct {
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record
 	BadSlash  map[uint64]string `json:"badSlash,omitempty"`
 
-	// DebitAcc is the fold of Exchange's debits below DebitNext; it starts from Token's own end at DebitGood, the
-	// counter of the last comparison, whose accumulator was DebitGoodAcc. DebitAim is the end of Token still to be
-	// compared. BadDebits are the ranges that differed, by their first id.
-	DebitNext    uint64            `json:"debitNext,omitempty"`
-	DebitAcc     [32]byte          `json:"debitAcc"`
-	DebitGood    uint64            `json:"debitGood,omitempty"`
-	DebitGoodAcc [32]byte          `json:"debitGoodAcc"`
-	DebitAim     *debitAim         `json:"debitAim,omitempty"`
-	BadDebits    map[uint64]string `json:"badDebits,omitempty"`
+	// DebitAcc is the fold of Exchange's debits below DebitNext; it is this relayer's own from DebitFrom on, and Token's
+	// own end below, taken where the two differed. DebitGood is the counter of the last comparison, whose accumulator
+	// was DebitGoodAcc. DebitAim is the end of Token still to be compared, DebitSeen the highest counter read of it, at
+	// head DebitSeenHead. BadDebits are the ranges that differed, by their first id.
+	DebitNext     uint64              `json:"debitNext,omitempty"`
+	DebitAcc      [32]byte            `json:"debitAcc"`
+	DebitFrom     uint64              `json:"debitFrom,omitempty"`
+	DebitGood     uint64              `json:"debitGood,omitempty"`
+	DebitGoodAcc  [32]byte            `json:"debitGoodAcc"`
+	DebitAim      *debitAim           `json:"debitAim,omitempty"`
+	DebitSeen     uint64              `json:"debitSeen,omitempty"`
+	DebitSeenHead int64               `json:"debitSeenHead,omitempty"`
+	BadDebits     map[uint64]badRange `json:"badDebits,omitempty"`
 }
 
 type openRec struct {
@@ -166,7 +170,7 @@ func (l *wdLedger) init() {
 		l.BadSlash = map[uint64]string{}
 	}
 	if l.BadDebits == nil {
-		l.BadDebits = map[uint64]string{}
+		l.BadDebits = map[uint64]badRange{}
 	}
 }
 

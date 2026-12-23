@@ -1157,6 +1157,11 @@ Everything an operator does while the relayer runs goes through `relayer ctl`. T
 relayer over a Unix socket (`control.socket`); the relayer is the one sender, so nothing is ever sent twice from two
 processes. Every command that changes something is shown first (the calls, the highest fee, the warnings) and asks
 `proceed? [y/N]`; a plan is good for 10 minutes, runs once, and is refused if what it was built on has changed.
+`unpause` of Token and `prove-false-claim` also ask the watchdog's judgement again right before sending.
+
+`pause` is the exception: nothing that changed since the plan refuses it, and Token and the vault are paused
+separately. One that cannot be read, or cannot be paused now, does not hold back the other; the answer says what went
+out on each chain, and the exit code is 0 only when every pause asked for was sent.
 
 ```sh
 relayer ctl [-config path] [--json] [--yes] <command>    # -config defaults to /etc/credits-relayer/config.toml

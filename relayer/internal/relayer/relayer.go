@@ -488,6 +488,7 @@ func (r *Relayer) wire() {
 	submit := piped("Pipe.Submit", r.pipe.SubmitStep)
 	submit.wait, submit.limit = guardWait, guardWait
 	signs("Updates", loops.UpdatesStep)
+	plain("RelayersFile", r.writeRelayers).every = relayersEvery
 	plain("Submitter", loops.SubmitterStep)
 	prover := plain("Prover", loops.ProverStep)
 	prover.every, prover.group = proverEvery, "claims"

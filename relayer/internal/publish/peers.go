@@ -165,6 +165,24 @@ func (p *Peers) scheme(u *url.URL) bool {
 	return u.Host != "" && u.User == nil && (u.Scheme == "https" || p.allowHTTP && u.Scheme == "http")
 }
 
+// PeerURLAllowed reports whether raw, a relayer's published base URL, is one the rule for peers takes, as far as it
+// can be told without resolving its name: allowHTTP lifts the https and the address rules.
+func PeerURLAllowed(raw string, allowHTTP bool) bool {
+	u, err := url.Parse(raw)
+	if err != nil || !(&Peers{allowHTTP: allowHTTP}).scheme(u) || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+		u.Opaque != "" {
+		return false
+	}
+	if allowHTTP {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if a, err := netip.ParseAddr(host); err == nil {
+		return publicAddr(a)
+	}
+	return host != "" && host != "localhost" && !strings.HasSuffix(host, ".localhost")
+}
+
 func (p *Peers) slot(host string) chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()

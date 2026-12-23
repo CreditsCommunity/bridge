@@ -253,6 +253,7 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "bonds-wallets", alarmOnly: true, run: r.checkBondsWallets},
 		{name: "own-bond", alarmOnly: true, run: r.checkOwnBond},
 		{name: "budgets", alarmOnly: true, run: r.checkBudgets},
+		{name: "held-views", alarmOnly: true, run: r.checkHeldViews},
 		{name: "spurious", atOnce: true, run: r.checkSpurious},
 	}
 }

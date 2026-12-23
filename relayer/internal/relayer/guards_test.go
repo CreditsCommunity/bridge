@@ -320,3 +320,18 @@ func TestPostOverAnotherFactMarksTheStore(t *testing.T) {
 		t.Fatal("alarms", x.r.Alarms())
 	}
 }
+
+// A file of ours that appears in the publish directory while the relayer runs is read before its subject is signed.
+func TestOwnFileThatAppearsWhileRunningIsNotContradicted(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	x := g.Nodes[0]
+	g.run(t, 1)
+	g.W.Deposit(user(1), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	file := forged(t, x)
+	noDifferent(t, g, x, file)
+	if !x.alarm("store-lost") {
+		t.Fatal("alarms", x.r.Alarms())
+	}
+}

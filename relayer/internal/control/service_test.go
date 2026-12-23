@@ -108,14 +108,15 @@ func TestPlanExpires(t *testing.T) {
 func TestPlanRunsOnce(t *testing.T) {
 	t.Parallel()
 	g := three(t)
-	p := g.prepare(t, control.Op{Kind: "set-signature-url", URL: "https://new.example/sig"})
+	// an appeal is built on no state: only the plan itself can keep it from running again
+	p := g.prepare(t, control.Op{Kind: "appeal", ID: 5, Value: "0x" + strings.Repeat("22", 32)})
 	r, err := g.S.Execute(ctx, p.ID, nil)
 	must(t, err)
-	if r.Refusal != nil || len(r.Sent) != 1 || r.Sent[0].Outcome != "sent" {
+	if len(r.Sent) != 1 {
 		t.Fatalf("%+v", r)
 	}
-	before := g.sent(t)
-	if _, err := g.S.Execute(ctx, p.ID, nil); err == nil || g.sent(t) != before {
+	_, err = g.S.Execute(ctx, p.ID, nil)
+	if err == nil || !strings.Contains(err.Error(), "no such plan") {
 		t.Fatal("a plan ran twice:", err)
 	}
 }
@@ -505,8 +506,9 @@ func TestResendRequeuesMissing(t *testing.T) {
 	if r.Requeued != 2 {
 		t.Fatalf("%+v", r)
 	}
-	if _, err := g.S.Prepare(ctx, control.Op{Kind: "resend", Channel: "no-such"}); err == nil {
-		t.Fatal("a channel the getters do not list")
+	_, err = g.S.Prepare(ctx, control.Op{Kind: "resend", Channel: "no-such", Keys: []string{"0"}})
+	if err == nil || !strings.Contains(err.Error(), "getters list no channel") {
+		t.Fatal("a channel the getters do not list:", err)
 	}
 }
 

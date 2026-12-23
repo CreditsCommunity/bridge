@@ -47,13 +47,13 @@ func TestReportSkipsAfterAFailure(t *testing.T) {
 }
 
 func TestOnlyKnownSuites(t *testing.T) {
-	for _, s := range []string{"network", "nope"} {
+	for _, s := range []string{"nope"} {
 		if _, err := Suite(s, nil); err == nil {
 			t.Fatal(s, "has no scenarios yet")
 		}
 	}
 	for _, s := range []string{"smoke", "attacks", "attacks-coalition", "attacks-burn", "attacks-credit",
-		"attacks-debits"} {
+		"attacks-debits", "network"} {
 		if list, err := Suite(s, &harness.Env{}); err != nil || len(list) == 0 {
 			t.Fatal(s, err)
 		}

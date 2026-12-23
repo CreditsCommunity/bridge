@@ -29,6 +29,9 @@ func (e *Env) writeClock(name string, ahead time.Duration) error {
 // Jump moves the time of the whole test bridge on by d: the chains first, then the relayers, which are suspended
 // meanwhile, so that none sees the chains and its own clock apart. Timers stay on the machine's time.
 func (e *Env) Jump(ctx context.Context, d time.Duration) (err error) {
+	if e.net != nil {
+		return errors.New("real nodes keep their own time: no jumps on the network")
+	}
 	if d < time.Second {
 		return errors.New("a jump of less than a second")
 	}

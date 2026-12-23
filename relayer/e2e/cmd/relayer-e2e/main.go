@@ -31,7 +31,7 @@ func command(ctx context.Context, args []string, out io.Writer) error {
 	mode := fl.String("mode", "harness", "harness or network")
 	work := fl.String("work", "", "work directory (new or empty)")
 	relayers := fl.Int("relayers", 3, "founders")
-	suite := fl.String("suite", "smoke", "smoke|flows|faults|attacks|operator|network")
+	suite := fl.String("suite", "smoke", "smoke|flows|epoch|faults|operator|load|attacks*|network")
 	report := fl.String("json", "", "report file")
 	if err := fl.Parse(args); err != nil {
 		return err
@@ -65,6 +65,9 @@ func command(ctx context.Context, args []string, out io.Writer) error {
 		}
 		rest := scenarios.Run(ctx, *suite, list)
 		r.Passed, r.Scenarios = rest.Passed, append(r.Scenarios, rest.Scenarios...)
+	}
+	if env != nil {
+		r.Facts = env.Facts
 	}
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {

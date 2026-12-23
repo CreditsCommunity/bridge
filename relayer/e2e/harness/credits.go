@@ -45,6 +45,8 @@ type Credits struct {
 	Node   *credits.Node
 	Addr   string
 	Master credits.Signer
+	// confirm waits for a transfer to arrive: a real node takes it before the block (network.go)
+	confirm bool
 }
 
 func (c *Credits) send(ctx context.Context, from credits.Signer, what string,
@@ -61,10 +63,21 @@ func (c *Credits) send(ctx context.Context, from credits.Signer, what string,
 
 // Transfer sends amount from from to to.
 func (c *Credits) Transfer(ctx context.Context, from credits.Signer, to [32]byte, amount units.CS) error {
+	var want units.CS
+	if c.confirm {
+		have, err := c.Node.Balance(ctx, to)
+		if err != nil {
+			return err
+		}
+		want = have + amount
+	}
 	_, err := c.send(ctx, from, "transfer of "+amount.String()+" CS", func(id uint64) (*api.Transaction, error) {
 		return credits.NewTransfer(from, id, to, amount, maxFee, time.Now())
 	})
-	return err
+	if err != nil || !c.confirm {
+		return err
+	}
+	return c.received(ctx, to, want)
 }
 
 // Delegate delegates amount from from to to until expiry.

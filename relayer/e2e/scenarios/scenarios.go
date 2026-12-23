@@ -27,6 +27,8 @@ type Report struct {
 	Suite     string   `json:"suite"`
 	Passed    bool     `json:"passed"`
 	Scenarios []Result `json:"scenarios"`
+	// Facts is what the suite measured (network).
+	Facts map[string]any `json:"facts,omitempty"`
 }
 
 // Suite is the scenarios of a suite over env.
@@ -54,6 +56,8 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 		return coalitionCredit(env), nil
 	case "attacks-debits":
 		return coalitionDebits(env), nil
+	case "network":
+		return networkSuite(env), nil
 	}
 	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, epoch, operator, faults and load", name)
 }

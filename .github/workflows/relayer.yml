@@ -44,7 +44,7 @@ on:
       e2e:
         description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
         type: choice
-        options: ['', flows, epoch, operator, faults]
+        options: ['', flows, epoch, operator, faults, network]
         default: ''
       attacks:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
@@ -396,7 +396,7 @@ jobs:
   # one suite of the end-to-end harness with seven relayers, on demand, on both executors (plan Task 39)
   e2e-harness:
     name: End-to-end ${{ inputs.e2e }} (${{ matrix.executor }} executor)
-    if: github.event_name == 'workflow_dispatch' && inputs.e2e != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e != '' && inputs.e2e != 'network'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -478,6 +478,128 @@ jobs:
             /tmp/e2e-work/logs
             /tmp/e2e-work/e2e.json
           retention-days: 7
+
+  # the network suite on five real nodes (plan Task 40). The node is built by a job of its own: the caches it saves
+  # keep the run's job within its time
+  e2e-network-node:
+    name: Node of the private network (build and cache)
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e == 'network'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/credits-testnet
+        with:
+          node-ref: community-v4.2.532-community.20.5.2
+          hook: relayer/e2e/credits_hook.py
+
+  e2e-network:
+    name: End-to-end on five real nodes (7 relayers, mixed executors, a restart)
+    needs: e2e-network-node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      NODE_REF: community-v4.2.532-community.20.5.2
+      CREDITS_NODE: ${{ github.workspace }}/node
+      E2E_REPO: ${{ github.workspace }}
+      E2E_USERS: relayer1,relayer2,relayer3,relayer4,relayer5,relayer6,relayer7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node, executors and the network suite as tokens.py
+        uses: ./.github/actions/credits-testnet
+        with:
+          node-ref: ${{ env.NODE_REF }}
+          hook: relayer/e2e/credits_hook.py
+
+      # the relayers replay, and the odd nodes run, the community executor of the node's own release
+      - name: Executors of the node's release
+        uses: ./.github/actions/credits-executors
+        with:
+          community-release: community-v4.2.532-community.20.5.2
+          community-asset: credits-node-4.2.532-community.20.5.2-linux-x64.tar.gz
+
+      - name: Pinned JDK (contracts/credits/tools/jdk.lock)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/credits-jdk
+          key: credits-jdk-${{ hashFiles('contracts/credits/tools/jdk.lock') }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      # forge and the libraries as in evm-vault.yml
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: v1.10.1
+      - name: Contract libraries
+        working-directory: contracts/evm
+        run: forge install --no-git foundry-rs/forge-std@v1.9.4 OpenZeppelin/openzeppelin-contracts@v5.1.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python packages
+        run: python3 -m pip install --user --quiet --break-system-packages thriftpy2==0.7.3 base58==2.2.0 pynacl==1.6.2
+
+      # the relayers' users cannot read the runner's home: the JDK they replay on is copied out of it, and the run's
+      # directories are under /tmp
+      - name: Relayer users
+        run: |
+          for u in ${E2E_USERS//,/ }; do sudo useradd --system --no-create-home "$u"; done
+          cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
+
+      - name: Relayer binaries
+        run: |
+          HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk E2E_BUILD_ONLY=1 relayer/e2e/run.sh /tmp/e2e-build
+          echo "RELAYER_E2E_BIN=/tmp/e2e-build/bin/relayer-e2e" >> "$GITHUB_ENV"
+
+      - name: Run private network
+        timeout-minutes: 68
+        working-directory: node
+        env:
+          NODES: '5'
+          TARGET_SEQ: '6000'
+          TIMEOUT_MIN: '55'
+          RESTART_AT: '3000'
+          CONTRACTS: '1'
+          TOKENS: '1'
+          TOKENS_VIA: '1'
+          FUND: '1'
+          LOAD_SECONDS: '60'
+          WORK: /tmp/testnet-run
+        run: |
+          export EXECUTOR_JAR="$COMMUNITY_JAR" EXECUTOR_JAR_ALT="$OFFICIAL_JAR" JAVA_HOME="$PROBE_JDK"
+          export HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk
+          ci/testnet/run.sh build/client/node
+
+      - name: Scenario result
+        if: always()
+        run: |
+          tail -150 /tmp/testnet-run/tokens.log 2>/dev/null || echo "no tokens.log"
+          cat /tmp/testnet-run/e2e.json 2>/dev/null || echo "no e2e.json"
+
+      # the logs hold no key: keys are in the relayers' own directories and the nodes' folders, which are not uploaded
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-network
+          path: |
+            /tmp/testnet-run/e2e.json
+            /tmp/testnet-run/e2e/logs
+            /tmp/testnet-run/tokens.log
+            /tmp/testnet-run/fund.log
+            /tmp/testnet-run/n*/node.log
+            /tmp/testnet-run/n*/executor.log
+          retention-days: 7
+          if-no-files-found: ignore
 
   # the attack suites, on demand: one bridge and one job each
   e2e-attacks:

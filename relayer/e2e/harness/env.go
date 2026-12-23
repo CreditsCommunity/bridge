@@ -53,7 +53,7 @@ const (
 // Env is a running test bridge.
 type Env struct {
 	Work      string
-	Mode      string // harness
+	Mode      string // harness or network
 	Nodes     int
 	Anvil     *Anvil
 	Proxies   [2]*rpcproxy.Proxy
@@ -67,6 +67,9 @@ type Env struct {
 	T0Ms    int64         // the genesis' t0: hours, days and epochs count from it
 	Credits *Credits
 	Ten     contracts.Ten
+	// Facts is what a suite measured, for the report.
+	Facts map[string]any
+	net   *network // the network mode (network.go)
 
 	opts      options
 	founders  []*founder
@@ -195,8 +198,8 @@ func freePort() (int, error) {
 // Setup makes a bridge up to its genesis, with relayers founders, all running. suite names what it is set up for. On
 // an error the Env is still returned, to be closed.
 func Setup(ctx context.Context, work, mode string, relayers int, suite string) (*Env, error) {
-	if mode != "harness" {
-		return nil, fmt.Errorf("mode %q is not written yet: only harness", mode)
+	if mode != "harness" && mode != "network" {
+		return nil, fmt.Errorf("mode %q: harness or network", mode)
 	}
 	if relayers < 3 {
 		return nil, errors.New("a bridge needs at least 3 relayers")
@@ -209,7 +212,7 @@ func Setup(ctx context.Context, work, mode string, relayers int, suite string) (
 		return nil, err
 	}
 	e := &Env{Work: work, Mode: mode, Nodes: 1, Relayers: make([]*Proc, relayers), opts: opts,
-		contracts: map[string]string{}}
+		contracts: map[string]string{}, Facts: map[string]any{}}
 	for _, d := range []string{"", "logs", "conf", "node-data", "replay"} {
 		if err := os.MkdirAll(filepath.Join(work, d), 0o755); err != nil {
 			return e, err
@@ -223,10 +226,11 @@ func Setup(ctx context.Context, work, mode string, relayers int, suite string) (
 			return e, err
 		}
 	}
-	for _, step := range []struct {
+	type setupStep = struct {
 		name string
 		f    func(context.Context) error
-	}{
+	}
+	steps := []setupStep{
 		{"Anvil and the Polygon RPC proxies", e.startPolygon},
 		{"the harness node", e.startNode},
 		{"wave 1", e.wave1},
@@ -234,7 +238,12 @@ func Setup(ctx context.Context, work, mode string, relayers int, suite string) (
 		{"the bootstrap", e.bootstrap},
 		{"the genesis", e.genesis},
 		{"the submitters", e.submitters},
-	} {
+	}
+	if mode == "network" {
+		steps[1] = setupStep{"the private network", e.attachNetwork}
+		steps[4] = setupStep{"the bootstrap", e.bootstrapNetwork}
+	}
+	for _, step := range steps {
 		e.log("setup (%s): %s", suite, step.name)
 		if err := step.f(ctx); err != nil {
 			return e, fmt.Errorf("setup: %s: %w", step.name, err)
@@ -383,7 +392,12 @@ func Key(s string) ([32]byte, error) {
 	return [32]byte(b), nil
 }
 
-func (e *Env) wave1(ctx context.Context) error { return e.deploy(ctx, "wave1") }
+func (e *Env) wave1(ctx context.Context) error {
+	if err := e.deploy(ctx, "wave1"); err != nil || e.net == nil {
+		return err
+	}
+	return e.sameStates(ctx, e.Contracts.Registry, e.Contracts.Bonds)
+}
 
 // ---- founders -------------------------------------------------------------------------------------
 
@@ -512,10 +526,14 @@ func (e *Env) foundersSetup(ctx context.Context) error {
 // is its index in founders.
 func (e *Env) enrol(ctx context.Context, i int, f *founder, me string) error {
 	year := e.Now().Add(366 * 24 * time.Hour)
-	if err := e.Credits.Transfer(ctx, e.Master, f.node.Public(), 5000*cs); err != nil {
+	own, donations := 5000*cs, [2]units.CS{300_000 * cs, 250_000 * cs}
+	if e.net != nil {
+		own, donations = netNodeCS, netDonations
+	}
+	if err := e.Credits.Transfer(ctx, e.Master, f.node.Public(), own); err != nil {
 		return err
 	}
-	for j, amount := range []units.CS{300_000 * cs, 250_000 * cs} {
+	for j, amount := range donations {
 		d := f.donors[j]
 		if err := e.Credits.Transfer(ctx, e.Master, d.Public(), amount+10*cs); err != nil {
 			return err
@@ -531,7 +549,7 @@ func (e *Env) enrol(ctx context.Context, i int, f *founder, me string) error {
 	if err != nil {
 		return err
 	}
-	f.spec = configSpec{Dir: f.dir, NodeAPI: e.Credits.Addr, NodeDataDir: filepath.Join(e.Work, "node-data"),
+	f.spec = configSpec{Dir: f.dir, NodeAPI: e.nodeAPI(i), NodeDataDir: filepath.Join(e.Work, "node-data"),
 		NodeUser: me, SameUser: f.user == "", RPC: e.rpcURLs, Listen: fmt.Sprintf("127.0.0.1:%d", port),
 		PolygonWallet: f.evmWallet().Hex()}
 	f.spec.Vault, f.spec.VaultBlock = e.vaultHex(), e.deployAt
@@ -638,7 +656,7 @@ func (e *Env) join(ctx context.Context, i int) error {
 	if sig, err = e.walletSig(ctx, i); err != nil {
 		return err
 	}
-	out, err = e.Relayer(ctx, i, "apply", "-signature-url", "https://"+f.spec.Listen, "-node-api", e.Credits.Addr,
+	out, err = e.Relayer(ctx, i, "apply", "-signature-url", "https://"+f.spec.Listen, "-node-api", e.nodeAPI(i),
 		"-wallet-sig", sig)
 	if err != nil {
 		return err

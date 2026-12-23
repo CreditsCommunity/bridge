@@ -669,6 +669,16 @@ its conversion and one withdrawal recorded and claimed with the claim page's cod
 printed. `E2E_USERS=a,b,c` runs each relayer as its own OS user through `sudo -n` (CI does), so that the key isolation
 check is the real one; without it the relayers run with `insecure_same_user`. The relayers serve their files over
 https with a certificate of a test authority the harness makes. CI job `e2e-smoke` runs it on every push.
+### On a private network of real nodes
+
+`gh workflow run relayer.yml -f e2e=network` runs the bridge on five real nodes (`ci/testnet/run.sh` of
+CreditsCommunity/node, community release 20.5.2, executors mixed, one node stopped and restarted) with seven relayers,
+the vault on Anvil. `e2e/credits_hook.py` is what `run.sh` runs; it starts `relayer-e2e -mode network` (suite
+`network`, `e2e/harness/network.go`), whose report `e2e.json` also records runtime facts. It only goes on when the node's
+last block shows a chain that started from 0. Two things differ from the harness node: time cannot be moved, and no
+block is older than the run, so the harness sends the founders' `BootstrapConditions` with their keys (the relayers
+withhold theirs; `activateBootstrap` is theirs).
+
 ## Publishing and peers
 
 `internal/publish` writes the relayer's public files, serves them, and reads those of its peers. This is the

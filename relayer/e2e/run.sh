@@ -45,6 +45,8 @@ make -C "$repo/relayer" gen
 )
 chmod -R a+rX "$bin"
 forge build --root "$repo/contracts/evm" --skip test --skip script
+# the network job builds here and runs the binaries from credits_hook.py
+[ -z "${E2E_BUILD_ONLY:-}" ] || exit 0
 
 export E2E_REPO=$repo E2E_BIN=$bin
 exec "$bin/relayer-e2e" -mode "$mode" -work "$work" -relayers "$relayers" -suite "$suite" -json "$work/e2e.json"

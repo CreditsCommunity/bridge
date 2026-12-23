@@ -55,10 +55,11 @@ const (
 // wdLedger is what the money checks keep between runs.
 type wdLedger struct {
 	// NextRecord is Custody's next id to take up; Open are its records the vault has not paid.
-	NextRecord uint64             `json:"nextRecord,omitempty"`
-	Open       map[uint64]openRec `json:"open,omitempty"`
-	BadBurns   map[uint64]string  `json:"badBurns,omitempty"`
-	Evicted    map[uint64]int64   `json:"evicted,omitempty"` // amounts of unrecorded requests that have left Token
+	NextRecord uint64              `json:"nextRecord,omitempty"`
+	Open       map[uint64]openRec  `json:"open,omitempty"`
+	BadRecords map[uint64]falseRec `json:"badRecords,omitempty"` // of each of BadBurns
+	BadBurns   map[uint64]string   `json:"badBurns,omitempty"`
+	Evicted    map[uint64]int64    `json:"evicted,omitempty"` // amounts of unrecorded requests that have left Token
 	// ClaimBlock is the next Polygon block of the claim events; BadClaims are claims without their record.
 	ClaimBlock uint64              `json:"claimBlock,omitempty"`
 	BadClaims  map[uint64]claimBad `json:"badClaims,omitempty"`
@@ -157,6 +158,9 @@ func (l *wdLedger) init() {
 	}
 	if l.BadSigned == nil {
 		l.BadSigned = map[string]signedItem{}
+	}
+	if l.BadRecords == nil {
+		l.BadRecords = map[uint64]falseRec{}
 	}
 	if l.BadBurns == nil {
 		l.BadBurns = map[uint64]string{}
@@ -287,7 +291,7 @@ func (r *wdRun) ingest(ctx context.Context) error {
 				if !ok {
 					return fmt.Errorf("loops: watchdog: Custody record %d is not shown", id)
 				}
-				r.bad(id, "no burn request: "+recordText(w), w)
+				r.bad(id, "no burn request: "+recordText(w), w, 0)
 				r.l.NextRecord = id + 1
 				continue
 			}
@@ -303,7 +307,7 @@ func (r *wdRun) ingest(ctx context.Context) error {
 				}
 			}
 			if !asRequested(w, b) {
-				r.bad(id, differs(w, b), w)
+				r.bad(id, differs(w, b), w, int64(b.Amount))
 			} else {
 				r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
 			}
@@ -347,7 +351,11 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 	for _, id := range inTurn(r.l.BadBurns, &e.burnsReread) {
 		e.burnsReread = id + 1 // one that cannot be read holds back none
 		if id >= next {        // the record's block was replaced: it is taken up again if it comes back
+			if err := e.signAgain(id); err != nil {
+				return err
+			}
 			delete(r.l.BadBurns, id)
+			delete(r.l.BadRecords, id)
 			delete(r.l.Open, id)
 			r.l.NextRecord = min(r.l.NextRecord, next)
 			continue
@@ -364,7 +372,7 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 			return err
 		}
 		if id >= burns {
-			r.l.BadBurns[id] = "no burn request: " + recordText(w)
+			r.l.BadBurns[id], r.l.BadRecords[id] = "no burn request: "+recordText(w), falseRec{Leaf: w.Hash}
 			continue
 		}
 		b, err := r.burnOf(ctx, id)
@@ -372,12 +380,16 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 			return err
 		}
 		if asRequested(w, b) {
+			if err := e.signAgain(id); err != nil {
+				return err
+			}
 			delete(r.l.BadBurns, id)
+			delete(r.l.BadRecords, id)
 			if _, open := r.l.Open[id]; open {
 				r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
 			}
 		} else {
-			r.l.BadBurns[id] = differs(w, b)
+			r.l.BadBurns[id], r.l.BadRecords[id] = differs(w, b), falseRec{w.Hash, int64(b.Amount)}
 		}
 	}
 	return nil
@@ -407,9 +419,9 @@ func (r *wdRun) rereadClaims(ctx context.Context) error {
 }
 
 // bad keeps a Custody record that has no matching request; it stays in I1, as the vault would pay it.
-func (r *wdRun) bad(id uint64, why string, w contracts.Withdrawal) {
+func (r *wdRun) bad(id uint64, why string, w contracts.Withdrawal, own int64) {
 	r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
-	r.l.BadBurns[id] = why
+	r.l.BadBurns[id], r.l.BadRecords[id] = why, falseRec{w.Hash, own}
 }
 
 // claims takes up the vault's claim events up to the finalized block final.
@@ -550,8 +562,13 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 	}
 
 	lhs := int64(supply)
+	// an accepted false record is owed as Token's request says, whatever its record is or was paid
+	accepted := r.accepted(checkBurnRecord)
+	for id := range accepted {
+		lhs += r.l.BadRecords[id].Own
+	}
 	for id, rec := range r.l.Open {
-		if id < recorded {
+		if id < recorded && !accepted[id] {
 			lhs += rec.Amount
 		}
 	}

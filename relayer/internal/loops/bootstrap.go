@@ -105,6 +105,7 @@ type bootCandidate struct {
 	NodeWallet [32]byte
 	EvmSigner  common.Address
 	NodeAPI    string
+	EvmWallet  common.Address // Registry's
 }
 
 // bootState is the day's reading of the applicants, what was signed of it, and the activation.
@@ -189,7 +190,7 @@ func (e *Env) conditionsOfApplicants(ctx context.Context, st *bootState, applica
 			ActivateAtMs: st.ActivateAtMs, ActivateRetryMs: st.ActivateRetryMs}
 		for _, r := range applicants {
 			if r.NodeWallet != e.Self.NodeWallet {
-				fresh.Others = append(fresh.Others, bootCandidate{r.ID, r.NodeWallet, r.EvmSigner, r.NodeAPI})
+				fresh.Others = append(fresh.Others, bootCandidate{r.ID, r.NodeWallet, r.EvmSigner, r.NodeAPI, r.EvmWallet})
 			}
 		}
 		fresh.Entries = make([]attest.ConditionEntry, len(fresh.Others))
@@ -243,7 +244,7 @@ func (e *Env) readApplicants(ctx context.Context, st *bootState) (bool, error) {
 			out.D = e.delegationsOf(ctx, c.NodeWallet, rule, ruleOK)
 		}
 		if out.B == cert.Unknown {
-			out.B = e.BondElement(ctx, c.NodeWallet, c.EvmSigner, true)
+			out.B = e.BondElement(ctx, c.NodeWallet, c.EvmSigner, c.EvmWallet, true)
 		}
 		switch {
 		case st.Seen[i]:

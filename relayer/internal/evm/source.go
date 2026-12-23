@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -98,6 +99,13 @@ func (b *limitBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// stateGone says whether a node answers that it keeps an old state no more: no code says it, so its words do.
+func stateGone(text string) bool {
+	text = strings.ToLower(text)
+	return strings.Contains(text, "missing trie node") || strings.Contains(text, "pruned") ||
+		strings.Contains(text, "historical state") || strings.Contains(text, "due to pruning")
+}
+
 // clean replaces err by one that carries nothing the client library or the
 // server wrote, keeping what callers test with errors.Is.
 func (s *rpcSource) clean(op string, err error) error {
@@ -125,6 +133,9 @@ func (s *rpcSource) clean(op string, err error) error {
 		cause = fmt.Errorf("HTTP status %d", status.StatusCode)
 	case errors.As(err, &coded):
 		cause = fmt.Errorf("JSON-RPC error %d", coded.ErrorCode())
+		if stateGone(coded.Error()) {
+			cause = fmt.Errorf("JSON-RPC error %d: %w", coded.ErrorCode(), ErrNoState)
+		}
 	case errors.As(err, &netErr):
 		cause = errors.New("request failed")
 	default:

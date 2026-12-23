@@ -27,10 +27,14 @@ import (
 const (
 	// AlarmVaultViewDiffers: Bonds' view of the vault shows a signer nonce the own node's finalized vault does not.
 	AlarmVaultViewDiffers = "bondclear-vault-differs"
+	// AlarmHeldViewDiffers is critical: a contract's held view is not the own vault at its hour.
+	AlarmHeldViewDiffers = "vault-view-differs"
 	// AlarmUnboundInert: a member's key is not bound in Bonds and its bond is not locked, so nothing can slash it.
 	AlarmUnboundInert = "unbound-inert"
 	// AlarmUnboundNotBound: the Bind of a member's key can be relayed, but Bonds has not taken it in 7 days.
 	AlarmUnboundNotBound = "unbound-not-bound"
+	// AlarmFramedMember is critical: a set names a key for a member that signed no Bind for it.
+	AlarmFramedMember = "framed-member"
 
 	clearDelayMs = 30 * 86_400_000
 	clearHourMs  = 3_600_000
@@ -450,6 +454,18 @@ func (e *Env) unboundMember(ctx context.Context, m cert.Member, due bool) error 
 	if !due {
 		return nil
 	}
+	// Registry writes a Bind only on a call of the node wallet itself, so a Bind it holds of this key is the member's own
+	// act, whatever Polygon wallet it names. Without one, signed by that wallet, another arranged the key (spec 5.6.3),
+	// and this relayer does not slash
+	b, err := e.findBind(ctx, m.NodeWallet, m.Signer)
+	if err != nil {
+		return err
+	}
+	if b == nil || !e.walletSigned(b.rec, b.rec.EvmWallet) {
+		e.alarm(AlarmFramedMember, "critical", true, "nodeWallet", base58.Encode(m.NodeWallet[:]),
+			"signer", hexutil.Encode(m.Signer[:]))
+		return nil
+	}
 	used, limit, err := bonds.KeyTable(ctx)
 	if err != nil {
 		return err
@@ -467,13 +483,21 @@ func (e *Env) unboundMember(ctx context.Context, m cert.Member, due bool) error 
 // bindFits reports whether bindUpdate would take Registry's Bind for the bond: both signatures, by its wallet and the
 // key.
 func (e *Env) bindFits(b contracts.BindRec, bond contracts.Bond) bool {
-	if !b.HasSignerSig || b.NodeWallet != bond.NodeWallet {
+	if !b.HasSignerSig || b.NodeWallet != bond.NodeWallet || !e.walletSigned(b, bond.EvmWallet) {
 		return false
 	}
+	signer, err := eip712.Recover(e.bindDigest(b, bond.EvmWallet), b.SignerSig)
+	return err == nil && signer == b.EvmSigner
+}
+
+// walletSigned reports whether b is signed by the Polygon wallet evmWallet.
+func (e *Env) walletSigned(b contracts.BindRec, evmWallet common.Address) bool {
+	wallet, err := eip712.Recover(e.bindDigest(b, evmWallet), b.WalletSig)
+	return err == nil && wallet == evmWallet
+}
+
+func (e *Env) bindDigest(b contracts.BindRec, evmWallet common.Address) [32]byte {
 	chain := new(big.Int).SetUint64(e.Cfg.Polygon.ChainID)
-	digest := eip712.Digest(eip712.BindDomain(chain), eip712.Bind{NodeWallet: b.NodeWallet, EvmWallet: bond.EvmWallet,
+	return eip712.Digest(eip712.BindDomain(chain), eip712.Bind{NodeWallet: b.NodeWallet, EvmWallet: evmWallet,
 		EvmSigner: b.EvmSigner, CsReturn: b.CsReturn, ChainID: chain, CreditsContract: e.bridge(), Nonce: b.Nonce})
-	wallet, err1 := eip712.Recover(digest, b.WalletSig)
-	signer, err2 := eip712.Recover(digest, b.SignerSig)
-	return err1 == nil && err2 == nil && wallet == bond.EvmWallet && signer == b.EvmSigner
 }

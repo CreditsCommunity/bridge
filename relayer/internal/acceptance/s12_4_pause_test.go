@@ -23,14 +23,7 @@ func TestMintConflictRelayerFullPause(t *testing.T) {
 	c.W.ForceMintConflict(deposit)
 	// made before the watchdogs close the vault to deposits
 	held := c.W.Deposit(user(2), 100*usdc, 0)
-	// a few seconds apart, as processes are: all in one instant would each use its one pause a week at once, and none
-	// would be left to renew
-	for range 3 {
-		for _, x := range c.N {
-			x.cycle()
-			c.W.Advance(10 * time.Second)
-		}
-	}
+	c.run(3)
 	c.until("paused fully", 20, func() bool { return c.W.PauseState().Kind == 2 })
 	orders := c.applied(cert.MintOrder)
 	c.run(20)

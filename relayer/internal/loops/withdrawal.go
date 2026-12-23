@@ -301,12 +301,20 @@ func (e *Env) rebuildBucket(ctx context.Context, bucket uint64,
 	over func() bool) ([]contracts.Withdrawal, [32]byte, error) {
 	out := make([]contracts.Withdrawal, bucketSize)
 	leaves := make([][32]byte, bucketSize)
+	accepted, err := e.acceptedFalse()
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
 	for i := range leaves {
 		// the records replayed so far are archived, so the next cycle gets further
 		if over() {
 			return nil, [32]byte{}, errWait
 		}
 		n := bucket*bucketSize + uint64(i)
+		if leaf, isFalse := accepted[n]; isFalse {
+			out[i], leaves[i] = contracts.Withdrawal{ID: n}, leaf
+			continue
+		}
 		b, err := e.burnRequest(ctx, n)
 		if err != nil {
 			return nil, [32]byte{}, err
@@ -561,6 +569,11 @@ func (e *Env) burnRequest(ctx context.Context, id uint64) (contracts.BurnRecord,
 // withdrawal checks and signs one record, read at seq. done means nothing is left to sign for its id; errWait that
 // this one and the later ones wait.
 func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64) (done bool, err error) {
+	if accepted, err := e.acceptedFalse(); err != nil {
+		return false, err
+	} else if _, isFalse := accepted[w.ID]; isFalse {
+		return true, nil // passed, never signed
+	}
 	signed, ok, err := e.Store.SignedWithdrawal(w.ID)
 	if err != nil {
 		return false, fmt.Errorf("loops: %w", err)
@@ -658,6 +671,11 @@ func (e *Env) claimDigest(c eip712.Claim) [32]byte {
 // publishClaim signs c and publishes the claim file, and with record the withdrawal file beside it. The signature is
 // deterministic: signing again after a crash gives the same one.
 func (e *Env) publishClaim(c eip712.Claim, seq int64, blockHash []byte, record bool) error {
+	if accepted, err := e.acceptedFalse(); err != nil {
+		return err
+	} else if _, isFalse := accepted[c.WithdrawalID]; isFalse {
+		return nil
+	}
 	sig, err := e.Signer.SignDigest(e.claimDigest(c))
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)

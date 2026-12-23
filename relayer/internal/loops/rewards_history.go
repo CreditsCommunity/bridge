@@ -770,6 +770,7 @@ func (s *rwState) closeCall(ep uint64, ms, t0 int64) {
 			member.Active, member.CsReturn = st.Status == rwActive, st.Cs
 		}
 		var err error
+		_, member.Listed = x.Payees[k]
 		if member.Payees, err = rwPayeeList(x.Payees[k]); err != nil {
 			return
 		}

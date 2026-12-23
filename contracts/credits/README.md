@@ -958,8 +958,8 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   `bondAmount`, with its set-0 key bound in its current life (`bond`), and locks only the members whose signature the
   engine recovered (the hook gets the member-index mask). Every other bond is inert until its owner's `lockBond()`:
   membership locks nothing, a `FalseClaim` or `slashUnbound` naming it throws `state: inert` (not recorded), a `RelayerStatus` updates
-  only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond that was never
-  locked and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
+  only the wallet's `statusSeq`, and `withdrawBond` pays it at any time. It frees the keys of a bond, locked or not, that was
+  never slashed and never `listed` (its node wallet or a key of its life in an applied copy, genesis or `SignerSet`): those
   keys were never reachable by any certificate, and without this bind-and-withdraw cycles would fill the 2,048 keys for
   good. Keys of a bond ever listed or slashed stay forever (M1). **Table stuffing 1a (Task 14, revision 9.11):** when
   no key of the wallet is left, the life was never locked and the wallet was never slashed, the wallet record goes if its

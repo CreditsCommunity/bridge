@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -42,6 +43,7 @@ func smoke(e *harness.Env) []Scenario {
 			g, _, err := e.Ten.Registry.Genesis(ctx)
 			return fmt.Sprintf("Registry is Normal; the ten hold the genesis %x", g), err
 		}},
+		{"ctl", func(ctx context.Context) (string, error) { return operator(ctx, e) }},
 		{"deposit-and-conversion", func(ctx context.Context) (string, error) {
 			// The seller's CS is what the conversion buys. The user starts with none, as a newcomer: the relayers deliver
 			// what the conversion bought (deliverCs, only for a wallet with no CS), and it pays the fee of the burn.
@@ -110,6 +112,30 @@ func smoke(e *harness.Env) []Scenario {
 		{"history", func(ctx context.Context) (string, error) { return history(ctx, e) }},
 		{"relayers", func(ctx context.Context) (string, error) { return relayersWell(ctx, e) }},
 	}
+}
+
+// operator asks the first relayer, through its control socket, for its status and for what is pending.
+func operator(ctx context.Context, e *harness.Env) (string, error) {
+	out, err := e.Ctl(ctx, 0, "status")
+	if err != nil {
+		return "", err
+	}
+	var status control.Status
+	if err := json.Unmarshal(out, &status); err != nil {
+		return "", fmt.Errorf("ctl status printed %q: %w", out, err)
+	}
+	if status.Relayer == nil || status.Relayer.Status != "Active" {
+		return "", fmt.Errorf("ctl status shows no Active relayer: %s", out)
+	}
+	if out, err = e.Ctl(ctx, 0, "pending"); err != nil {
+		return "", err
+	}
+	var pending control.Pending
+	if err := json.Unmarshal(out, &pending); err != nil {
+		return "", fmt.Errorf("ctl pending printed %q: %w", out, err)
+	}
+	return fmt.Sprintf("status: relayer %d is Active, watchdog %s; pending: %d certificates", status.Relayer.ID,
+		status.Watchdog, len(pending.Certificates)), nil
 }
 
 // kinds are the argument forms of a call as the history gives them.

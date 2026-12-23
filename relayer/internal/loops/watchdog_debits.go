@@ -111,8 +111,13 @@ func (r *wdRun) checkDebits(ctx context.Context) ([]Failure, error) {
 	}
 	var details map[string]string
 	if len(l.BadDebits) > 0 {
-		details = map[string]string{"ids": idList(l.BadDebits), "type": cert.ExchangeDebits.Name()}
-		for first, x := range l.BadDebits {
+		shown := map[uint64]badRange{}
+		for _, first := range sortedKeys(l.BadDebits)[:min(wdBad, len(l.BadDebits))] {
+			shown[first] = l.BadDebits[first]
+		}
+		details = map[string]string{"ids": idList(shown), "count": dec(uint64(len(l.BadDebits))),
+			"type": cert.ExchangeDebits.Name()}
+		for first, x := range shown {
 			details[dec(first)] = fmt.Sprintf("to %d: %s", x.To, x.Why)
 		}
 	}
@@ -196,9 +201,7 @@ func (r *wdRun) compareDebits(ctx context.Context, applied uint64, acc [32]byte,
 		bad := badRange{aim.N - 1, why + " (exchangeNext " + dec(recorded) + ", tokenAcc " + hexHash(aim.Acc) + ")"}
 		switch {
 		case why != "": // listed at first sight; the fold moves only at depth
-			if _, listed := l.BadDebits[l.DebitGood]; listed || len(l.BadDebits) < wdBad {
-				l.BadDebits[l.DebitGood] = bad
-			}
+			l.BadDebits[l.DebitGood] = bad // every range is kept: what goes out is bounded
 			if !deep {
 				return nil
 			}

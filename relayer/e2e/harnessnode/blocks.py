@@ -216,7 +216,7 @@ def row_user_fields(fields):
 
 
 class Chain:
-    def __init__(self, engine, *, funds=None, history=200, block_ms=1260, clock=None, node_key=None):
+    def __init__(self, engine, *, funds=None, history=200, block_ms=1260, clock=None, node_key=None, trusted=()):
         self.engine = engine
         self.clock = clock or (lambda: int(time.time() * 1000))
         self.node_key = node_key or hashlib.sha256(b"harness node").digest()
@@ -235,7 +235,7 @@ class Chain:
         # empty blocks dated just before today: the full-node check needs old blocks below the first block of the day
         midnight = self.clock() // DAY_MS * DAY_MS
         for i in range(history):
-            self._seal(midnight - (history - i) * block_ms, [])
+            self._seal(midnight - (history - i) * block_ms, [], trusted)
         if not history:
             self._seal(self.clock(), [])
 
@@ -599,13 +599,14 @@ class Chain:
             self.delegations.remove(d)
             self.balances[d.source] += d.units
 
-    def _seal(self, time_ms, txs):
+    def _seal(self, time_ms, txs, trusted=()):
         seq = len(self.blocks)
         prev = self.blocks[-1].hash if self.blocks else b""
         stake = collections.Counter()
         for d in self.delegations:
             stake[d.target] += d.units
-        confidants = [self.node_key] + sorted(w for w, u in stake.items() if u >= NODE_STAKE)[:MAX_CONFIDANTS - 1]
+        nodes = {w for w, u in stake.items() if u >= NODE_STAKE} | set(trusted)
+        confidants = [self.node_key] + sorted(nodes)[:MAX_CONFIDANTS - 1]
         digest = hashlib.blake2s(prev + struct.pack("<QQ", seq, time_ms))
         for t in txs:
             digest.update(t.source + t.target + struct.pack("<QQ", t.inner, t.units % 2 ** 64) + bytes([t.type]))

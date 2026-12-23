@@ -212,6 +212,17 @@ def test_pool_list_starts_at_the_block_newest_first_without_holes(chain):
     assert h.PoolListGetStable(head, 3).status.code == 0
 
 
+def test_trusted_wallets_took_part_in_the_history():
+    """A relayer attests `trusted` from the blocks of the 30 days before today: the harness node's history."""
+    c = blocks.Chain(FakeEngine(), history=3, trusted=[ALICE.pk, BOB.pk])
+    for seq in range(3):
+        b = c.block(seq)
+        assert set(b.confidants[1:]) == {ALICE.pk, BOB.pk}
+        assert b.real_trusted == 2 ** len(b.confidants) - 1
+    c.produce()
+    assert c.block(3).confidants == [c.node_key]               # from then on, by delegation only
+
+
 def test_history_is_dated_before_today(chain):
     midnight = chain.now_ms() // 86_400_000 * 86_400_000
     assert chain.block(2).time_ms < midnight <= chain.produce().time_ms

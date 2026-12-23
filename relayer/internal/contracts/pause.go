@@ -22,6 +22,8 @@ const (
 	giveUpBlocks     = 1000 // a call without a sure outcome this long is passed (as publish.PostScan's posts)
 
 	scanLimit = 2 * time.Second // PauseSource.ScanLimit when it sets none
+	// lateReadEvery is the pace of the paid reads made only because the history is not read in time
+	lateReadEvery = time.Minute
 
 	firstBackoff = time.Minute // after a paid read that failed, doubling
 	maxBackoff   = 15 * time.Minute
@@ -59,6 +61,7 @@ type PauseWatch struct {
 	held    map[credits.TxID]bool
 	members map[[32]byte]bool // of the last reading
 	owed    bool              // a read was called for and has not succeeded
+	readMs  int64             // the node's time at the last paid read
 	// after failed paid reads
 	failures  int
 	retryAtMs int64
@@ -95,8 +98,11 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 	}
 	scanCtx, cancel := context.WithTimeout(ctx, limit)
 	found, scanErr := scanner.Scan(scanCtx, w.pos, math.MaxInt64)
-	if scanErr != nil && scanCtx.Err() != nil && ctx.Err() == nil {
-		scanErr = nil // not read in time is too long to read through: the paid read answers
+	// cut off by its time with the newest rows in: what they call for is acted on, and the position stays. Without
+	// them it is a failed read.
+	late := scanErr != nil && scanCtx.Err() != nil && ctx.Err() == nil && found.Newest != (credits.TxID{})
+	if late {
+		scanErr = nil
 	}
 	cancel()
 	var triggers []credits.TxID
@@ -121,8 +127,10 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 		return PauseState{}, err
 	}
 	// a history too long to read through in one go is answered by a read
-	overrun := scanErr == nil && !found.Complete
-	if w.state == nil || len(triggers) > 0 || overrun || w.owed {
+	overrun := !late && scanErr == nil && !found.Complete
+	// a new pause or unpause is among the newest rows and is read for at once; the rest of a flood can wait
+	slow := late && now-w.readMs >= lateReadEvery.Milliseconds()
+	if w.state == nil || len(triggers) > 0 || overrun || slow || w.owed {
 		w.owed = true
 		if err := w.read(ctx, src, triggers, now); err != nil {
 			return PauseState{}, err
@@ -135,7 +143,7 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 	for _, id := range triggers {
 		w.seen[id] = true
 	}
-	if scanErr != nil {
+	if scanErr != nil || late {
 		// the position stays; what was found open is still to be followed
 		if w.held == nil {
 			w.held = map[credits.TxID]bool{}
@@ -174,6 +182,7 @@ func (w *PauseWatch) read(ctx context.Context, src PauseSource, triggers []credi
 	if w.failures > 0 && !news && now < w.retryAtMs {
 		return fmt.Errorf("%w (next at %d ms): %w", ErrPauseBackoff, w.retryAtMs, w.failure)
 	}
+	w.readMs = now
 	p, err := src.Read(ctx)
 	if err == nil {
 		w.state, w.failures, w.failedFor, w.failure = &p, 0, nil, nil

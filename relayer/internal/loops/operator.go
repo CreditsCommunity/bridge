@@ -111,11 +111,14 @@ func ManualPauseToken(ctx context.Context, e *Env, reason string) error {
 	}
 	now := e.nodeNow()
 	wall := e.Clock.Now().UnixMilli()
-	if err := errors.Join(e.Store.SetCursor(curTokenTry, uint64(now)),
-		e.Store.SetCursor(curTokenWall, uint64(wall))); err != nil {
+	undo, err := e.tryPause(now, wall)
+	if err != nil {
 		return err
 	}
-	if err := e.Ten.Token.PauseCall(credits.WithSubject(credits.Urgent(ctx), pauseSubject), reason); err != nil {
+	if err := e.Ten.Token.PauseCall(credits.Pause(credits.WithSubject(ctx, pauseSubject)), reason); err != nil {
+		if notSent(err) {
+			return errors.Join(err, undo())
+		}
 		return err
 	}
 	return e.Store.SetCursor(curTokenDone, uint64(now))

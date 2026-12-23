@@ -189,10 +189,13 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	// kept before it is sent, so that a crash sends no second one at once
 	name := "pause/token/" + strconv.FormatInt(now, 10)
-	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)), e.Store.SetCursor(curTokenWall, uint64(wall)))
-	_, err := e.Store.Intent(name, [32]byte{31: 1}, now)
+	undo, err := e.tryPause(now, wall)
 	errs = append(errs, err)
-	switch err = e.Ten.Token.PauseCall(credits.WithSubject(ctx, pauseSubject), reason); {
+	_, err = e.Store.Intent(name, [32]byte{31: 1}, now)
+	errs = append(errs, err)
+	switch err = e.Ten.Token.PauseCall(credits.Pause(credits.WithSubject(ctx, pauseSubject)), reason); {
+	case notSent(err):
+		errs = append(errs, fmt.Errorf("loops: pause of Token: %w", err), undo())
 	case err == nil:
 		errs = append(errs, e.Store.SetCursor(curTokenDone, uint64(now)), e.Store.SetIntentState(name, store.IntentSent))
 	case errors.Is(err, contracts.ErrRefused):
@@ -201,6 +204,20 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 		errs = append(errs, fmt.Errorf("loops: pause of Token: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+// tryPause notes a pause about to be sent; undo takes the note back, for one that never left.
+func (e *Env) tryPause(now, wall int64) (undo func() error, err error) {
+	try, err1 := e.Store.Cursor(curTokenTry)
+	last, err2 := e.Store.Cursor(curTokenWall)
+	set := func(try, wall uint64) error {
+		return errors.Join(e.Store.SetCursor(curTokenTry, try), e.Store.SetCursor(curTokenWall, wall))
+	}
+	undo = func() error { return set(try, last) }
+	if err := errors.Join(err1, err2); err != nil {
+		return func() error { return nil }, err
+	}
+	return undo, set(uint64(now), uint64(wall))
 }
 
 // errHistoryTooLong: Token's history was not read to the end, which says nothing about this wallet's pauses.

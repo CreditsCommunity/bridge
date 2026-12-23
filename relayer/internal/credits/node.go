@@ -317,7 +317,7 @@ func (n *Node) Send(ctx context.Context, from Signer, build func(innerID uint64)
 	if err != nil {
 		return SendResult{}, err
 	}
-	p := &place{source: source, urgent: isUrgent(ctx), subject: hex.EncodeToString(what.hash[:])}
+	p := &place{source: source, urgent: isUrgent(ctx), pause: IsPause(ctx), subject: hex.EncodeToString(what.hash[:])}
 	if s, ok := ctx.Value(subjectKey{}).(string); ok && s != "" {
 		p.subject, p.explicit = s, true
 	}

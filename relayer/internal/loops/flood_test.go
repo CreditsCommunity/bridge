@@ -58,13 +58,18 @@ type pauseToken struct {
 	contracts.Token
 	sent         int
 	err, readErr error
+	ctx          context.Context // of the last PauseCall
 }
 
 func (p *pauseToken) Pause(context.Context) (contracts.PauseState, error) {
 	return contracts.PauseState{}, p.readErr
 }
 
-func (p *pauseToken) PauseCall(context.Context, string) error { p.sent++; return p.err }
+func (p *pauseToken) PauseCall(ctx context.Context, _ string) error {
+	p.sent++
+	p.ctx = ctx
+	return p.err
+}
 
 func TestStrangersRowsDoNotStopThePauseSearch(t *testing.T) {
 	now := int64(1) << 40

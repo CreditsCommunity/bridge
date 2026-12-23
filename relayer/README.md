@@ -355,7 +355,12 @@ which fills `Env.Records`.
   must share: it makes the range the same for all, whenever they look. After `limit: shortfall` the pipeline sends the
   range again when a `voidShortfall` applied, and otherwise once a day by the member
   whose turn it is; the alarm `shortfalls` stands meanwhile.
-- **Band.** Once a UTC day, for yesterday, after today's start is deep: `getMarket` and `getBandDay` are read once and
+- **Band.** Once today's start is deep, the `BandDay` of each day Exchange still takes and does not hold. Yesterday's
+  goes first (its sums are of the day before). Today's, from yesterday's fills, only once Exchange is seen at depth to
+  hold yesterday's or a later one: until then yesterday's can still change the band it is computed from. So a day
+  without a majority keeps the band, and today's waits for it. A market just opened has its `bandIdleDays` too: the
+  day of the genesis T0 (from the genesis file) counts as the last qualifying day until a trade is later; without the
+  file nothing is signed. `getMarket` and `getBandDay` are read once a day and
   kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.
@@ -967,6 +972,10 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - What rests on two readings that are not one view (two contracts, or Credits and Polygon) is a failure only when it
   still stands one confirmation depth later. The state of one contract (mismatch, shortfalls, `i23`, `unbonded`,
   `genesis`) is judged at once.
+- A genuinely slashed member stays in Bonds' copy, listed `unbonded`, until Registry applies its `Slashed`. It does
+  not fail the check while its slash is matched with Custody's record, is younger than 24 hours and such members are
+  fewer than T of the copy (`slashed-member-in-set` meanwhile); an unmatched one makes the check wait. When `unbonded`
+  is the only failure of a complete run, the `Slashed` of a matched slash is signed all the same.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.
@@ -982,6 +991,15 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
 - A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
   pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
+- Critical pauses go in turn (spec 8.9, D16; `pauseorder.go`), so that relayers that see a failure in the same cycle do
+  not all spend their one pause in seven days. Per chain, the members that can still pause (not banned, no pause of
+  their own in the last seven days or in this episode) are sorted by keccak256(node wallet, UTC day). As many as bring
+  the chain to the full level pause at once; each later rank waits 30 s more from its own first sight of the need, 2
+  minutes at most, returning from the step meanwhile. A wait is kept in the store: neither a restart nor a further
+  failure starts it again. What cannot be read makes a relayer first. Token's turn goes by the state `Refresh` read, the
+  vault's by the finalized block; after waiting, a pause seen only in the latest block is waited for until the next
+  finalized one. A pause that is not critical, and `ctl pause`, have no order. No vault pause is signed while the vault
+  is paused in full.
 - A source record not relayed only alarms (`relay-lag` with channel, key and age): plain after 1 h, critical after
   24 h. It never pauses and never stops signing: lateness loses no money (I1, `i23` and the mint, order, claim and
   slash checks see money), a pause does not cure it, and outsiders can cause it.
@@ -1167,7 +1185,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
-| `burn-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
+| `burn-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 ## Several transactions at once, turns and the wallet hold
 
 **One allocator.** Every transaction of the node wallet (certificates, attestations, digests, votes, CS delivery,

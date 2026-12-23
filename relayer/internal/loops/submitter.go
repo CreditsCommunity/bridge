@@ -434,12 +434,16 @@ func (e *Env) mayPause(ctx context.Context, block, now uint64) (bool, error) {
 	if last != 0 && now < last+pauseWait || now < banned {
 		return false, nil
 	}
-	paused, _, err := e.Vault.Paused(ctx, block)
+	paused, full, err := e.Vault.Paused(ctx, block)
 	if err != nil {
 		return false, e.evmError(err)
 	}
 	if !paused {
 		return true, nil
+	}
+	// paused in full: one more signature would only move the expiry by the minutes passed and spend this relayer's pause
+	if full {
+		return false, nil
 	}
 	pausers, err := e.Vault.EpisodePausers(ctx, block)
 	if err != nil {

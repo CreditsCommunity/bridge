@@ -734,3 +734,34 @@ func TestLowFundsForTheFullPauseAreCriticalBeforeAnyPause(t *testing.T) {
 		t.Fatal("alarmed with the small limit")
 	}
 }
+
+// A vault already paused in full takes a further pauser's signature, which only moves the expiry by the minutes that
+// have passed and spends that relayer's one pause: none is signed until the full level has ended (spec 8.9, D16).
+func TestPauseKeptWhileTheVaultIsPausedInFull(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 5)
+	c.fund()
+	offered := []evm.SignedUpdate{}
+	drop := 0
+	for _, e := range c.Envs[:3] {
+		e.L.Submitter = pauser{Submitter: e.L.Submitter, drop: &drop, offered: &offered}
+	}
+	first, second, third := c.Envs[0], c.Envs[1], c.Envs[2]
+	first.pause(t)
+	c.jump(t, 20*time.Second)
+	second.pause(t)
+	c.jump(t, 2*time.Hour)
+	third.pause(t)
+	if len(offered) != 2 {
+		t.Fatal("signed while the vault is paused in full:", len(offered))
+	}
+	c.jump(t, 71*time.Hour) // the full level has ended
+	third.pause(t)
+	c.jump(t, 20*time.Second)
+	third.refresh(t)
+	_, full, err := third.L.Vault.Paused(ctx, third.L.Finalized.Number.Uint64())
+	must(t, err)
+	if len(offered) != 3 || !full {
+		t.Fatal("the third relayer did not renew after the expiry", len(offered), full, c.W.LastRefusal())
+	}
+}

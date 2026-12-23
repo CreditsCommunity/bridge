@@ -117,6 +117,11 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	ctx = credits.Urgent(ctx) // the pause and what it needs have their own place, also during a hold
 	me := e.Self.NodeWallet
+	// in the order of the relayers' pauses, decided before anything is read with a limit of its own: a rank that waits
+	// leaves the cycle to go on
+	if critical && !e.tokenTurn(ctx, mismatch, now) {
+		return nil
+	}
 	var p contracts.PauseState
 	var readErr error
 	if critical {
@@ -359,6 +364,9 @@ func (e *Env) pauseVault(ctx context.Context, critical bool) error {
 		if err == nil && paused {
 			return nil
 		}
+	}
+	if critical && !e.vaultTurn(ctx) {
+		return nil // another relayer's turn (pauseorder.go)
 	}
 	return PauseStep(ctx, e, true)
 }

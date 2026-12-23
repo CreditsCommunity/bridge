@@ -341,10 +341,11 @@ func (e *Env) readView(ctx context.Context) (v CycleView, index map[cert.Target]
 	return v, index, nil
 }
 
-// CanSign is the watchdog rule of spec 7.5: while it fails only Burn, SignerSet and the decisions that lower risk are
-// signed.
+// CanSign is the watchdog rule of spec 7.5: while it fails only Burn, SignerSet and what lowers risk are signed: a
+// decision that does, and the Slashed of a matched slash while `unbonded` alone fails (slashMatched).
 func (e *Env) CanSign(t cert.Type, riskLowering bool) bool {
-	return e.WatchdogOK || t == cert.Burn || t == cert.SignerSet || t == cert.Decision && riskLowering
+	return e.WatchdogOK || t == cert.Burn || t == cert.SignerSet ||
+		(t == cert.Decision || t == cert.Slashed) && riskLowering
 }
 
 // deepSeq is the newest Credits block whose facts may be relied on; ok is false while nothing may be signed (the

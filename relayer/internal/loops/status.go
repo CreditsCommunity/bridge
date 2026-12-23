@@ -227,7 +227,12 @@ func (e *Env) signDue(ctx context.Context, b *factBook) error {
 			delete(b.Tried, p.Paid)
 			continue
 		}
-		if !e.Health.SafeToSign(p.Head) || !e.CanSign(p.Type, false) {
+		lowering := false
+		if p.Type == cert.Slashed {
+			id, err := strconv.ParseUint(strings.TrimPrefix(k, p.Type.Name()+"/"), 10, 64)
+			lowering = err == nil && e.slashMatched(id)
+		}
+		if !e.Health.SafeToSign(p.Head) || !e.CanSign(p.Type, lowering) {
 			continue
 		}
 		f, err := cert.Parse(p.Type, p.Fields, p.Payload)

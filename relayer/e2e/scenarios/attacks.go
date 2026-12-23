@@ -280,10 +280,29 @@ func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string,
 		return b == credited, err
 	})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w; %s", err, orderState(ctx, e, id))
 	}
 	return fmt.Sprintf("deposit %d minted as the honest signed it; relayer %d's other Mint has %d signatures on the "+
 		"contract; it alone paused, once; after 73 hours the order credited %s", id, i+1, others, credited), nil
+}
+
+// orderState says what holds an order back, from what the chain and the relayers show in public: Token's pause, and for
+// each running relayer whether it serves its signature, what its watchdog says and what it waits for.
+func orderState(ctx context.Context, e *harness.Env, id uint64) string {
+	p, err := e.Ten.Token.Pause(ctx)
+	out := []string{fmt.Sprintf("Token's pause: level %d since %d (%v), now %d", p.Kind, p.SinceMs, err,
+		e.Now().UnixMilli())}
+	for i, proc := range e.Relayers {
+		if proc == nil || !proc.Running() {
+			out = append(out, fmt.Sprintf("relayer %d is not running", i+1))
+			continue
+		}
+		f, ferr := published(ctx, e, i, cert.MintOrder, id)
+		s, serr := status(ctx, e, i)
+		out = append(out, fmt.Sprintf("relayer %d: order %s by %s (%v), watchdog %s, alarms %v, waits %v (%v)", i+1,
+			f.StructHash, f.Signer, ferr, s.Watchdog, s.Alarms, s.Waits, serr))
+	}
+	return strings.Join(out, "; ")
 }
 
 // falseBurnOfTwo: two relayers certify a Burn to another address. Custody's record is Token's request. Their own
@@ -449,20 +468,19 @@ func waitFullPause(ctx context.Context, e *harness.Env, check string) (time.Dura
 	return time.Since(began).Round(time.Second), err
 }
 
-// refusedBondClears counts, in the node's log, the BondClears Bonds refused as signed by too few.
-func refusedBondClears(e *harness.Env) (int, error) {
+// shortRefusals counts, in the node's log, the calls a contract refused as signed by too few. The lines are counted by
+// themselves: the node writes its flows and its failures apart, so the line of another call may come between them.
+func shortRefusals(log []byte) int {
+	return strings.Count(string(log), "signature: below the threshold")
+}
+
+// refusedShort is shortRefusals of the harness node's log.
+func refusedShort(e *harness.Env) (int, error) {
 	raw, err := os.ReadFile(filepath.Join(e.Work, "logs", "node.log"))
 	if err != nil {
 		return 0, err
 	}
-	n, short := 0, false
-	for _, line := range strings.Split(string(raw), "\n") {
-		if short && strings.Contains(line, "relay:BondClear") {
-			n++
-		}
-		short = strings.HasSuffix(line, "signature: below the threshold")
-	}
-	return n, nil
+	return shortRefusals(raw), nil
 }
 
 // falseClaims: the coalition signs a claim of a withdrawal that does not exist, with its own keys, and takes it from
@@ -558,6 +576,10 @@ func falseClaims(ctx context.Context, e *harness.Env) (string, error) {
 			return "", err
 		}
 	}
+	logged, err := refusedShort(e)
+	if err != nil {
+		return "", err
+	}
 	// no bond is slashed or released, and two thirds (5) are out of reach of the coalition's BondClear
 	for _, i := range coalitionIDs {
 		b, ok, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
@@ -578,8 +600,13 @@ func falseClaims(ctx context.Context, e *harness.Env) (string, error) {
 		}
 	}
 	// the node does not give the caller the contract's word, its log does: each was refused for its four signatures
-	if n, err := refusedBondClears(e); err != nil || n < len(coalitionIDs) {
-		return "", fmt.Errorf("Bonds refused %d BondClears for their signatures, want %d: %v", n, len(coalitionIDs), err)
+	// the harness copies the node's output to its log after the node has answered
+	err = e.Wait(ctx, time.Minute, "the node's log to show Bonds' four refusals", func() (bool, error) {
+		n, err := refusedShort(e)
+		return n-logged >= len(coalitionIDs), fmt.Errorf("%d refused for their signatures: %v", n-logged, err)
+	})
+	if err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("a false claim of 900 USDC paid once; both chains paused in full after %s; a small claim is "+
 		"FullyPaused; four approvals lift nothing; four signers proven; no slash, no BondClear", took), nil

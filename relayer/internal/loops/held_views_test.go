@@ -3,6 +3,7 @@ package loops_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -114,10 +115,31 @@ func (v vaultFailsAt) Values(ctx context.Context, block uint64) (cert.VaultValue
 	return v.VaultReader.Values(ctx, block)
 }
 
-func TestHeldViewWithTheOwnVaultUnreadableIsBlind(t *testing.T) {
+func TestHeldViewCompared(t *testing.T) {
 	t.Parallel()
-	for name, failure := range map[string]error{"unreadable": errors.New("state not served"), "not final": evm.ErrNotFinal} {
-		t.Run(name, func(t *testing.T) {
+	const old = 10 * time.Hour
+	gone := fmt.Errorf("call: %w", evm.ErrNoState)
+	for _, x := range []struct {
+		name                string
+		age                 time.Duration
+		hour                func(uint64) uint64
+		more                bool
+		vault               error
+		differs, unreadable bool
+	}{
+		{name: "no view yet", hour: func(uint64) uint64 { return 0 }, more: true},
+		{name: "hour in the future", hour: func(h uint64) uint64 { return h + 2 }, differs: true},
+		{name: "far future", hour: func(uint64) uint64 { return 1 << 62 }, differs: true},
+		{name: "recent, agrees"},
+		{name: "recent, differs", more: true, differs: true},
+		{name: "old, agrees", age: old},
+		{name: "old, differs", age: old, more: true, differs: true},
+		{name: "old state gone", age: old, more: true, vault: gone},
+		{name: "recent state gone", more: true, vault: gone, unreadable: true},
+		{name: "old, other failure", age: old, vault: errors.New("unreachable"), unreadable: true},
+		{name: "not final", vault: evm.ErrNotFinal},
+	} {
+		t.Run(x.name, func(t *testing.T) {
 			t.Parallel()
 			c := funded(t, 5)
 			hour := c.atOffset(t, time.Minute)
@@ -126,28 +148,59 @@ func TestHeldViewWithTheOwnVaultUnreadableIsBlind(t *testing.T) {
 			}
 			c.pipe(t)
 			c.deep(t)
+			if x.age > 0 {
+				c.jump(t, x.age)
+			}
 			e := c.Envs[4]
 			c.judged(t, e)
 			e.healthyWatch(t)
-			h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
+			token, vault := e.L.Ten.Token, e.L.Vault
+			held, got, err := token.VaultView(ctx)
 			must(t, err)
-			e.L.Vault = vaultFailsAt{e.L.Vault, h.Number.Uint64(), failure}
-			c.judged(t, e)
-			if e.alarm(loops.AlarmWatchdogUnreadable) != (name == "unreadable") || e.alarm(loops.AlarmWatchdogBlind) ||
-				!e.L.WatchdogOK {
-				t.Fatal(e.L.Alarms)
+			if got != hour {
+				t.Fatal("held hour", got, hour)
 			}
-			c.jump(t, time.Hour)
-			c.judged(t, e)
-			if !e.alarm(loops.AlarmWatchdogBlind) || !e.L.WatchdogOK || c.pauseKind() != 0 {
-				t.Fatal(e.L.Alarms, checksOf(t, e))
+			if x.hour != nil {
+				got = x.hour(got)
 			}
-			// a view older than a few hours is no longer compared: an RPC that dropped its state is not blind for ever
-			c.jump(t, 3*time.Hour)
-			c.judged(t, e)
-			if e.alarm(loops.AlarmWatchdogBlind) || e.alarm(loops.AlarmWatchdogUnreadable) || !e.L.WatchdogOK {
-				t.Fatal(e.L.Alarms)
+			if x.more {
+				held.UserUsdc++
 			}
+			e.L.Ten.Token = viewToken{token, func(context.Context) (cert.VaultValues, uint64, error) { return held, got, nil }}
+			if x.vault != nil {
+				h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
+				must(t, err)
+				e.L.Vault = vaultFailsAt{vault, h.Number.Uint64(), x.vault}
+			}
+			check := func(differs, unreadable bool) {
+				t.Helper()
+				c.judged(t, e)
+				if e.alarm(loops.AlarmHeldViewDiffers) != differs || e.alarm(loops.AlarmWatchdogUnreadable) != unreadable ||
+					!e.L.WatchdogOK || c.pauseKind() != 0 {
+					t.Fatal(e.L.Alarms, checksOf(t, e))
+				}
+			}
+			check(x.differs, x.unreadable)
+			if x.unreadable && x.age == 0 {
+				c.jump(t, time.Hour)
+				c.judged(t, e)
+				if !e.alarm(loops.AlarmWatchdogBlind) || !e.L.WatchdogOK {
+					t.Fatal(e.L.Alarms)
+				}
+			}
+			if !x.differs {
+				return
+			}
+			// found once, it stays while the contract's view cannot be read, and until another view agrees
+			differing := e.L.Ten.Token
+			e.L.Ten.Token = viewToken{token, read(token.VaultView, false, contracts.ErrNoRecord)}
+			check(true, false)
+			e.L.Ten.Token = differing
+			check(true, false)
+			e.L.Ten.Token = token
+			check(false, false)
+			e.L.Ten.Token = viewToken{token, read(token.VaultView, false, contracts.ErrNoRecord)}
+			check(false, false)
 		})
 	}
 }

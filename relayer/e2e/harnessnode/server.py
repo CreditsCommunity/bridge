@@ -122,7 +122,7 @@ class Handler:
         method = "transfer" if sci is None else sci.method or "deploy"
         if sci is not None and method == "relay" and sci.params and sci.params[0].v_string:
             method += ":" + sci.params[0].v_string
-        print(f"flow {base58.b58encode(bytes(tx.source)).decode()} {method} {code} {tx.id}", flush=True)
+        print(f"flow {base58.b58encode(bytes(tx.source)).decode()} {method} {code} {tx.id}\n", end="", flush=True)  # one write: the calls come together
 
     def TransactionFlow(self, transaction):
         try:

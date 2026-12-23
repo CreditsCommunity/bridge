@@ -33,6 +33,8 @@ const (
 	historyPages = 20
 	// historySlack is how far before an id was given out the chain's clock may put its transaction.
 	historySlack = time.Hour
+	// urgentLook is how long an urgent call waits to learn what became of an earlier one.
+	urgentLook = 2 * time.Second
 )
 
 // ErrHeld is a send refused because the operator holds the node wallet; nothing was sent.
@@ -86,8 +88,13 @@ type walletState struct {
 	reserved bool
 	costs    float64 // CS: the max fees and amounts of the calls in the places
 	busy     map[string]bool
+	seeks    map[uint64]seek
 	until    int64 // the end of the hold in ms, 0 none
 }
+
+// seek is where a search of the wallet's history for one inner id stopped: the block of the last row read, the offset
+// after it and the number of rows there were.
+type seek struct{ seq, offset, total int64 }
 
 func newAllocator() *allocator {
 	return &allocator{changed: make(chan struct{}), max: 1, store: &memIDs{recs: map[string]store.InFlight{}},
@@ -131,6 +138,7 @@ func (a *allocator) wallet(source [32]byte) (*walletState, error) {
 		return nil, fmt.Errorf("credits: the wallet's hold is not read: %w", err)
 	}
 	w := &walletState{recs: map[uint64]store.InFlight{}, active: map[uint64]bool{}, busy: map[string]bool{},
+		seeks: map[uint64]seek{},
 		until: int64(until)}
 	for _, r := range recs {
 		if r.Source == source {
@@ -307,7 +315,11 @@ const (
 	landedOrGone             // the chain holds it, or can never take it
 )
 
-// lookUp reads the chain: last is the wallet's last inner id there. An error is a chain that does not tell.
+// lookUp reads the chain: last is the wallet's last inner id there. An error is a chain that does not tell yet.
+//
+// The wallet's history holds what others send to it too, as many rows as they like. Only the wallet's own rows end the
+// search, by the inner id or by their time; and a search that reads its pages goes on, the next time, from the block
+// it reached, so that a flood delays it and does not stop it for good.
 func (n *Node) lookUp(ctx context.Context, rec store.InFlight, last uint64) (fate, error) {
 	switch {
 	case rec.ID+idWindow < last:
@@ -316,10 +328,12 @@ func (n *Node) lookUp(ctx context.Context, rec store.InFlight, last uint64) (fat
 		return mayLand, nil
 	}
 	oldest := rec.AtMs - historySlack.Milliseconds()
-	for page := range historyPages {
+	from, resuming := n.seek(rec, nil)
+	offset, moved := from.offset, false
+	for range historyPages {
 		var r *api.TransactionsGetResult_
 		err := n.query(ctx, func(c *api.APIClient) (err error) {
-			r, err = c.TransactionsGet(context.Background(), rec.Source[:], int64(page*historyPage), historyPage)
+			r, err = c.TransactionsGet(context.Background(), rec.Source[:], offset, historyPage)
 			return err
 		})
 		if err != nil {
@@ -329,21 +343,66 @@ func (n *Node) lookUp(ctx context.Context, rec store.InFlight, last uint64) (fat
 			return mayLand, err
 		}
 		for _, row := range r.Transactions {
-			if row == nil || row.Trxn == nil {
+			if row == nil || row.ID == nil || row.Trxn == nil {
 				return mayLand, badResponse("nil transaction")
 			}
-			if string(row.Trxn.Source) == string(rec.Source[:]) && uint64(row.Trxn.ID) == rec.ID {
-				return landedOrGone, nil
+		}
+		total := int64(r.TotalTrxnsCount)
+		if resuming {
+			// new rows push the old ones down: first by their number, then back while the page starts past the block
+			// reached
+			if added := total - from.total; !moved && added > 0 {
+				offset, moved = from.offset+added, true
+				continue
+			}
+			moved = true
+			if offset > 0 && (len(r.Transactions) == 0 || int64(r.Transactions[0].ID.PoolSeq) < from.seq) {
+				offset = max(offset-historyPage, 0)
+				continue
+			}
+			resuming = false
+		}
+		for _, row := range r.Transactions {
+			if string(row.Trxn.Source) != string(rec.Source[:]) {
+				continue // whatever it says
+			}
+			if uint64(row.Trxn.ID) == rec.ID {
+				return n.found(rec, landedOrGone)
 			}
 			if int64(row.Trxn.TimeCreation) < oldest {
-				return mayLand, nil
+				return n.found(rec, mayLand)
 			}
 		}
 		if len(r.Transactions) < historyPage {
-			return mayLand, nil
+			return n.found(rec, mayLand)
 		}
+		offset += int64(len(r.Transactions))
+		n.seek(rec, &seek{int64(r.Transactions[len(r.Transactions)-1].ID.PoolSeq), offset, total})
 	}
-	return mayLand, fmt.Errorf("credits: the wallet's history does not reach inner id %d", rec.ID)
+	return mayLand, fmt.Errorf("credits: the wallet's history is not read down to inner id %d yet: it goes on at the "+
+		"next call", rec.ID)
+}
+
+// seek is where the search for rec stopped; with set, where it stops now.
+func (n *Node) seek(rec store.InFlight, set *seek) (seek, bool) {
+	a := n.alloc
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	w := a.wallets[rec.Source]
+	if set != nil {
+		w.seeks[rec.ID] = *set
+	}
+	s, ok := w.seeks[rec.ID]
+	return s, ok
+}
+
+// found ends a search: the next one starts from the newest row.
+func (n *Node) found(rec store.InFlight, f fate) (fate, error) {
+	a := n.alloc
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.wallets[rec.Source].seeks, rec.ID)
+	return f, nil
 }
 
 // put records rec, in the store first.

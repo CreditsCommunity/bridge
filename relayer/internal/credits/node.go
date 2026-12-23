@@ -81,7 +81,7 @@ type Node struct {
 	alloc *allocator
 	idle  chan *conn
 
-	retryFor, retryDelay time.Duration
+	retryFor, retryDelay, urgentLook time.Duration
 
 	// of every connection: the check of the address dialled (nil: any) and the bytes one answer may hold
 	control   func(network, address string, c syscall.RawConn) error
@@ -100,6 +100,7 @@ func Dial(addr string, timeout time.Duration) *Node {
 		idle:       make(chan *conn, maxIdle),
 		retryFor:   sendRetryFor,
 		retryDelay: sendRetryDelay,
+		urgentLook: urgentLook,
 		maxAnswer:  maxResponseBytes,
 	}
 }
@@ -346,8 +347,19 @@ func (n *Node) Send(ctx context.Context, from Signer, build func(innerID uint64)
 		return notSent(err)
 	}
 	if reused {
-		f, err := n.lookUp(ctx, rec, last)
-		if err != nil {
+		look, stop := ctx, context.CancelFunc(func() {})
+		if p.urgent {
+			look, stop = context.WithTimeout(ctx, n.urgentLook)
+		}
+		f, err := n.lookUp(look, rec, last)
+		stop()
+		switch {
+		case err == nil:
+		case p.urgent && ctx.Err() == nil:
+			// Token's pause does not wait for the history: a second one is refused by the contract, at the cost of
+			// a fee at most
+			f = landedOrGone
+		default:
 			return notSent(err)
 		}
 		if f == landedOrGone {

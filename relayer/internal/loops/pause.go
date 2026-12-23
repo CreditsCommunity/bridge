@@ -190,7 +190,9 @@ func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
 			return 0, nil
 		}
 	}
-	return 0, errors.New("loops: pause: Token's history is longer than is read")
+	// strangers can make it as long as they like: no success known, and the contract refuses a second pause at the
+	// cost of a fee at most
+	return 0, nil
 }
 
 func (e *Env) nodeNow() int64 { return max(e.View.NowMs, e.Health.HeadTimeMs) }

@@ -222,8 +222,13 @@ func TestHungPipelineDoesNotDelayTheWatchdog(t *testing.T) {
 	}
 	x.restart(t)
 	g.W.Deposit(user(1), 100_000_000, 0)
+	// the others sign and, their wallets held, send nothing
+	for _, y := range g.Nodes[1:] {
+		y.change = holdWallet
+		y.restart(t)
+	}
 	g.jump(t, 30*time.Second)
-	// the others sign, x collects and submits after its delay
+	// the others sign, x collects and submits in its turn
 	for _, y := range g.Nodes[1:] {
 		y.cycle(t)
 	}

@@ -1183,6 +1183,11 @@ call of one subject (one certificate at one target; Token's pause) may still lan
 takes its id, after the chain was read: only one of them can land. A new id is given only once the chain shows that
 the first landed or can never. The node accepts gaps and refuses an id more than 1,024 below the highest used.
 
+To learn whether a recorded id landed, the allocator reads the wallet's history (`TransactionsGet`; the node answers no
+question about one inner id). Strangers' transfers are in it too: only the wallet's own rows end the search, by the id
+or by the block time. A search longer than one call reads goes on at the next call from the block it reached. Token's
+pause waits at most 2 seconds for it and then sends with a new id; the contract refuses a second pause.
+
 **What goes together.** `SubmitStep` decides certificate by certificate, then sends the chosen ones at once. Signer
 sets go one per target, and nothing else goes to that target in the same step; `Burn` and `ExchangeDebits` one at a
 time, the next once the chain shows the one before; two certificates of one subject (a relayer's status, a flag, a

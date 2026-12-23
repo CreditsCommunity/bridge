@@ -370,6 +370,16 @@ func (o *operator) bondsLink(ctx context.Context, s *session) (link, error) {
 	return l, nil
 }
 
+// bondsGenesis is the check of loops.BondsGenesis before a command puts CS into Bonds or locks a bond.
+func (o *operator) bondsGenesis(ctx context.Context, s *session, l link, published *[32]byte, lock bool) error {
+	p, err := publish.New(s.cfg.Publish.Dir, s.cfg.Polygon.ChainID, s.bridge)
+	if err != nil {
+		return err
+	}
+	return loops.BondsGenesis{Bonds: l.ten.Bonds, Registry: l.ten.Registry, Store: s.store, Pub: p, Bridge: s.bridge,
+		Published: published}.Check(ctx, lock)
+}
+
 // payment is a payment to Bonds that was sent and not yet seen in getBondDeposit.
 type payment struct{ Before, Amount units.CS }
 
@@ -472,6 +482,9 @@ func (o *operator) bond(ctx context.Context, fl *flag.FlagSet, args []string) er
 		if err := o.spending(ctx, s, l, "paying the bond", missing, "Bonds "+s.cfg.Contracts.Bonds); err != nil {
 			return err
 		}
+		if err := o.bondsGenesis(ctx, s, l, nil, false); err != nil {
+			return err
+		}
 		data, err := json.Marshal(payment{deposit, missing})
 		if err != nil {
 			return err
@@ -502,6 +515,9 @@ func (o *operator) bond(ctx context.Context, fl *flag.FlagSet, args []string) er
 		return err
 	}
 	if err := o.spending(ctx, s, l, "bindBond", 0, "Bonds "+s.cfg.Contracts.Bonds); err != nil {
+		return err
+	}
+	if err := o.bondsGenesis(ctx, s, l, nil, false); err != nil {
 		return err
 	}
 	if err := l.ten.Bonds.BindBond(ctx, contracts.BindArgs{NodeWallet: node, EvmWallet: wallet,
@@ -609,14 +625,9 @@ func (o *operator) lockBond(ctx context.Context, fl *flag.FlagSet, args []string
 	if err != nil {
 		return err
 	}
-	g, has, err := l.ten.Bonds.Genesis(ctx)
-	switch {
-	case err != nil:
-		return fmt.Errorf("Bonds' genesis could not be read: %w", err)
-	case !has:
-		return errors.New("Bonds has no genesis yet")
-	case hexutil.Encode(g[:]) != hexutil.Encode(want):
-		return fmt.Errorf("Bonds' genesis %s is not the published one: do not lock", hexutil.Encode(g[:]))
+	published := [32]byte(want)
+	if err := o.bondsGenesis(ctx, s, l, &published, true); err != nil {
+		return err
 	}
 	node := s.node.Public()
 	b, ok, err := l.ten.Bonds.Bond(ctx, node)
@@ -632,6 +643,10 @@ func (o *operator) lockBond(ctx context.Context, fl *flag.FlagSet, args []string
 	}
 	if err := o.spending(ctx, s, l, "lockBond of the "+b.BondCS.String()+" CS bond", 0,
 		"Bonds "+s.cfg.Contracts.Bonds); err != nil {
+		return err
+	}
+	// asked again right before sending
+	if err := o.bondsGenesis(ctx, s, l, &published, true); err != nil {
 		return err
 	}
 	if err := l.ten.Bonds.LockBond(ctx); err != nil {

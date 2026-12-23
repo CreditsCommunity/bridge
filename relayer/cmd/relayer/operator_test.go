@@ -628,6 +628,30 @@ func TestLockBondChecksGenesisHash(t *testing.T) {
 	}
 }
 
+// linkedByAStranger is Bonds holding a genesis while Registry holds none, or another.
+type linkedByAStranger struct {
+	contracts.Bonds
+	contracts.BondDeposits
+}
+
+func (linkedByAStranger) Genesis(context.Context) ([32]byte, bool, error) {
+	return [32]byte{1}, true, nil
+}
+
+// No CS goes into a Bonds that a stranger linked: neither the bond's payment nor its Bind.
+func TestBondRefusesStrangersGenesis(t *testing.T) {
+	t.Parallel()
+	_, r := unbonded(t)
+	r.bonds = func(b contracts.Bonds) contracts.Bonds { return linkedByAStranger{b, b.(contracts.BondDeposits)} }
+	before := r.balance()
+	if _, err := r.run("bond", r.bondArgs(2)...); err == nil || !strings.Contains(err.Error(), "genesis") {
+		t.Fatal(err)
+	}
+	if _, ok := r.bond(); ok || r.balance() != before {
+		t.Fatal("paid or bound")
+	}
+}
+
 func TestSubmitterCalldata(t *testing.T) {
 	t.Parallel()
 	w := sim.NewWorld(sim.Options{Relayers: 3, Founders: 3})

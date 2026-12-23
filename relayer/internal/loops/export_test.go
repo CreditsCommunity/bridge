@@ -20,3 +20,6 @@ func (e *Env) ResetMintPace() { e.mintReadMs = 0 }
 
 // ErrNotYet is the answer of a check that is not complete.
 var ErrNotYet = errNotYet
+
+// Attempt is a paid call with its wait.
+func (e *Env) Attempt(name string, call func() error) error { return e.attempt(name, call) }

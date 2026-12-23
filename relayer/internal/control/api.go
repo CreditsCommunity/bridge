@@ -1,0 +1,216 @@
+// Package control is the operator's channel to the running relayer (spec 7.11, plan Decision 24): a Unix socket that
+// only the relayer's own user with the secret of the key directory may use. An operation is prepared, shown,
+// confirmed and then executed by the relayer itself, the one sender.
+package control
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+)
+
+// API is what the operator's commands use; *Service and *Client give it.
+type API interface {
+	Status(ctx context.Context) (Status, error)
+	Pending(ctx context.Context) (Pending, error)
+	Alignment(ctx context.Context) ([]loops.Alignment, error)
+	Prepare(ctx context.Context, op Op) (Plan, error)
+	// Execute runs a prepared plan once. walletSig is the Polygon wallet's signature of its TypedData, if it has one.
+	Execute(ctx context.Context, planID string, walletSig []byte) (Result, error)
+}
+
+// Op is one operation and its arguments.
+type Op struct {
+	// Kind is pause, unpause, vote-application, vote-proposal, propose, execute, attach-reserve-list, deliver-cs,
+	// leave, withdraw-bond, withdraw-bond-deposit, release-excess-bond, lock-bond, set-return, rotate-signer,
+	// set-signature-url, cancel-application, appeal, return-slash, sign-whitelist, sign-founder-removal,
+	// sign-founder-removal-cancel, resend, why or prove-false-claim.
+	Kind string
+	// ID is the application, proposal or slash.
+	ID                          uint64
+	Yes, Unfounded, NoWalletSig bool
+	Wallet, CsReturn            string
+	NewSignerKeyFile, Contract  string // Contract is token, vault or all
+	Channel, URL                string
+	ProposalKind, Key, Value    string // of why: the certificate's type, key and target; of appeal: Value the evidence's hash
+	Payload                     string
+	Keys, Members               []string        // resend: channel keys, none for all missing; members: addresses or signatures
+	Evidence                    json.RawMessage // nil: the watchdog runs now
+}
+
+// Plan is what Execute would do.
+type Plan struct {
+	ID       string
+	Op       Op
+	Summary  string
+	Calls    []PlannedCall
+	Warnings []string
+	// TypedData is what the Polygon wallet of ExpectedSigner signs with eth_signTypedData_v4.
+	TypedData      json.RawMessage
+	ExpectedSigner string
+	ExpiresAtMs    int64
+}
+
+// PlannedCall is one transaction or published signature of a plan.
+type PlannedCall struct {
+	Chain, Contract, Method string
+	Args                    []string
+	MaxFee                  string // CS; "" where nothing is paid on Credits
+}
+
+// The outcomes of a SentCall.
+const (
+	Sent      = "sent"
+	Published = "published"
+	Refused   = "refused"
+	// Unknown: the transaction may or may not have run; the chain is read before it is sent again.
+	Unknown = "unknown"
+	Failed  = "failed" // it did not run
+)
+
+// SentCall is what became of one PlannedCall.
+type SentCall struct {
+	Chain, Contract, Method string
+	Outcome, Detail         string
+}
+
+// Result is what Execute did.
+type Result struct {
+	Sent     []SentCall
+	Requeued int
+	Refusal  *contracts.CallError
+	Note     string
+}
+
+// Status is this relayer as it stands.
+type Status struct {
+	// Warnings are what the operator must know first: a store that was lost or not yet checked.
+	Warnings        []string
+	Relayer         *RelayerStatus
+	Bond            *BondStatus
+	Participation   *Participation
+	InactiveSinceMs int64
+	Sets            []SetStatus
+	Pause           *PauseStatus
+	Vault           *VaultStatus
+	Mint            *MintStatus
+	// OpenMints are the deposits Mint holds other data of, that no decision has closed.
+	OpenMints                        []uint64
+	Watchdog                         string // ok, failing or unknown
+	Alarms                           []string
+	NodeCS, SubmitterPOL, WalletPOL  string
+	FeesCS24h, FeesCS7d, TimedFeesCS string
+	TimedReads                       int
+	LastCycleMs                      int64
+	// Unread are the parts that could not be read.
+	Unread []string
+}
+
+// RelayerStatus is Registry's record of this node wallet.
+type RelayerStatus struct {
+	ID                       uint64
+	Status                   string
+	Founder, VersionAdmitted bool
+	Version                  string
+	Flags                    []loops.FlagState
+}
+
+// BondStatus is what Bonds holds of this node wallet.
+type BondStatus struct {
+	BondCS                                       string
+	Locked                                       bool
+	ExitAtMs, RemovedFromVaultAtMs               int64
+	ClearedExitNonce, ExcessReleaseAtMs, SlashID int64
+	// WithdrawFromMs is when withdrawBond opens, 0 while no exit counts.
+	WithdrawFromMs int64
+	// Clear is applied, collecting, blocked or none; ClearWhy says why.
+	Clear, ClearWhy string
+}
+
+// Participation is this relayer's in the last epoch.
+type Participation struct {
+	Epoch    uint64
+	Closed   bool
+	Eligible uint64
+	Flagged  bool // flag 1 of Rewards is on
+}
+
+// SetStatus is the signer set of one copy, or of the vault.
+type SetStatus struct {
+	Contract string
+	Nonce    uint64
+	N, T, U  int
+}
+
+// PauseStatus is Token's pause and when this relayer may pause again (0: now).
+type PauseStatus struct {
+	Level                            string // none, single or full
+	Nonce                            uint64
+	SinceMs, FullUntilMs             int64
+	TokenNextAllowedMs, VaultNextAtS int64
+	VaultBlock                       string // why the vault would take no pause of this relayer now
+}
+
+// VaultStatus is the vault at the finalized block.
+type VaultStatus struct {
+	Paused, WithdrawOnly    bool
+	UserUsdc, Cap, DailyCap string
+	Block                   uint64
+	AgeS                    int64
+}
+
+// MintStatus is Mint's conflict.
+type MintStatus struct {
+	Mismatch bool
+	// Duty says what this relayer owes while it stands.
+	Duty string
+}
+
+// Pending is what waits.
+type Pending struct {
+	Applications []Application
+	Proposals    []Proposal
+	Certificates []PendingCert
+	Updates      []loops.SignedUpdate
+	Claims       []ClaimToDeliver
+	Decisions    []loops.PendingDecision
+	Unread       []string
+}
+
+// Application is one still to be voted.
+type Application struct {
+	ID        uint64
+	VoteEndMs int64
+	Yes, No   uint64
+	Passes    bool
+	OwnVote   string
+}
+
+// Proposal is one open or passed.
+type Proposal struct {
+	ID                       uint64
+	Kind, Key, Value, Status string
+	Yes, No                  uint64
+	VotingEndMs              int64
+	OwnVote                  string
+}
+
+// PendingCert is a certificate not yet settled at all its targets.
+type PendingCert struct {
+	Type, Key string
+	Targets   []PendingTarget
+}
+
+// PendingTarget is one of them.
+type PendingTarget struct {
+	Target        string
+	Signers, Need int
+	State         string
+}
+
+// ClaimToDeliver is CS that Exchange holds for a wallet.
+type ClaimToDeliver struct {
+	Wallet, CS string
+}

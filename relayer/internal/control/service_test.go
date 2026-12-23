@@ -2,7 +2,6 @@ package control_test
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
@@ -27,6 +26,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
 // typedDigest is what a wallet signs of eth_signTypedData_v4, by go-ethereum's own reading of the typed data.
@@ -65,6 +65,7 @@ func allOps(t *testing.T, g *rig) []control.Op {
 }
 
 func TestPrepareDoesNotSend(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	ops := allOps(t, g)
 	before := g.sent(t)
@@ -88,6 +89,7 @@ func TestPrepareDoesNotSend(t *testing.T) {
 }
 
 func TestPlanExpires(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := g.prepare(t, control.Op{Kind: "set-signature-url", URL: "https://new.example/sig"})
 	if want := g.W.NowMs(); p.ExpiresAtMs < want+9*60_000 || p.ExpiresAtMs > want+11*60_000 {
@@ -104,6 +106,7 @@ func TestPlanExpires(t *testing.T) {
 }
 
 func TestPlanRunsOnce(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := g.prepare(t, control.Op{Kind: "set-signature-url", URL: "https://new.example/sig"})
 	r, err := g.S.Execute(ctx, p.ID, nil)
@@ -122,6 +125,7 @@ func setReturn(t *testing.T, g *rig, to [32]byte) control.Plan {
 }
 
 func TestPlanStaleAfterStateChange(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	a, b := setReturn(t, g, user(1)), setReturn(t, g, user(2))
 	_, err := g.S.Execute(ctx, b.ID, g.wallet(t, b, 0))
@@ -134,6 +138,7 @@ func TestPlanStaleAfterStateChange(t *testing.T) {
 }
 
 func TestSetReturnSendsBondsThenRegistry(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := setReturn(t, g, user(1))
 	wants(t, p, "Bonds.bindUpdate", "Registry.setRelayerReturn")
@@ -153,6 +158,7 @@ func TestSetReturnSendsBondsThenRegistry(t *testing.T) {
 }
 
 func TestLeaveTypedDataMatchesVector(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := g.prepare(t, control.Op{Kind: "leave"})
 	id := g.W.Identities[0]
@@ -169,6 +175,7 @@ func TestLeaveTypedDataMatchesVector(t *testing.T) {
 }
 
 func TestLeaveWrongSignerRefused(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := g.prepare(t, control.Op{Kind: "leave"})
 	sig, err := g.W.Identities[1].Wallet.SignDigest(typedDigest(t, p.TypedData))
@@ -185,6 +192,7 @@ func TestLeaveWrongSignerRefused(t *testing.T) {
 }
 
 func TestLeaveWithSignatureLeaves(t *testing.T) {
+	t.Parallel()
 	g := newRig(t, sim.Options{Relayers: 4, Founders: 4}, 4)
 	g.run(t, 2)
 	p := g.prepare(t, control.Op{Kind: "leave"})
@@ -198,12 +206,13 @@ func TestLeaveWithSignatureLeaves(t *testing.T) {
 	g.run(t, 2)
 	st, err := g.S.Status(ctx)
 	must(t, err)
-	if st.Bond == nil || st.Bond.ExitAtMs == 0 || st.Bond.Clear == "" || st.Bond.ClearWhy == "" {
+	if st.Relayer.Status != "Exiting" || st.Bond == nil || st.Bond.Clear == "" || st.Bond.ClearWhy == "" {
 		t.Fatalf("%+v", st.Bond)
 	}
 }
 
 func TestStatusShowsBondClear(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	st, err := g.S.Status(ctx)
 	must(t, err)
@@ -227,6 +236,7 @@ func TestStatusShowsBondClear(t *testing.T) {
 }
 
 func TestStatusShowsStoreLostFirst(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	must(t, g.Nodes[0].st.SetFlag("store-lost", true))
 	st, err := g.S.Status(ctx)
@@ -237,6 +247,7 @@ func TestStatusShowsStoreLostFirst(t *testing.T) {
 }
 
 func TestAppealGoesToBonds(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := g.prepare(t, control.Op{Kind: "appeal", ID: 5, Value: "0x" + strings.Repeat("22", 32)})
 	wants(t, p, "Bonds.appeal")
@@ -262,24 +273,24 @@ func (g *rig) pass(t *testing.T, id uint64, voters ...int) {
 	}
 }
 
-func TestPendingShowsExpiredDecisionCommand(t *testing.T) {
+func TestPendingShowsOpenProposal(t *testing.T) {
+	t.Parallel()
 	g := three(t)
-	id := g.propose(t, "retireVersion", "0.0.1", "")
-	_ = id
-	must(t, nil)
+	id := g.propose(t, "block", "", "")
 	p, err := g.S.Pending(ctx)
 	must(t, err)
 	if len(p.Proposals) == 0 || p.Proposals[0].ID != id || p.Proposals[0].OwnVote != "" {
-		t.Fatalf("%+v", p.Proposals)
+		t.Fatalf("%+v %v", p.Proposals, p.Unread)
 	}
 }
 
-func TestPendingExpiredDecision(t *testing.T) {
+func TestPendingShowsExpiredDecisionCommand(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	// a decision the book holds, 15 days old, that no target has seen
 	now := g.W.NowMs()
 	book := `{"Next":8,"Items":{"7":{"SeenMs":1,"Rec":{"ProposalID":7,"Kind":1,"Seq":1,"ExecutedAt":` +
-		strconv.FormatInt(now-15*86_400_000, 10) + `,"Key":"swapFee","Value":"0.5","Targets":[1,7]}}}}`
+		strconv.FormatInt(now-15*86_400_000, 10) + `,"Key":"swapFee","Value":"0.5","Targets":[1,9]}}}}`
 	must(t, g.Nodes[0].st.PutReport("gov/book", []byte(book)))
 	p, err := g.S.Pending(ctx)
 	must(t, err)
@@ -289,6 +300,7 @@ func TestPendingExpiredDecision(t *testing.T) {
 }
 
 func TestProposeReimburseShowsLock(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	now := g.W.NowMs()
 	book := `{"Next":8,"Items":{"7":{"SeenMs":1,"Done":true,"Rec":{"ProposalID":7,"Kind":12,"Seq":1,"ExecutedAt":` +
@@ -301,22 +313,26 @@ func TestProposeReimburseShowsLock(t *testing.T) {
 }
 
 func TestVaultRuleWarnings(t *testing.T) {
-	g := three(t)
-	p := g.prepare(t, control.Op{Kind: "propose", ProposalKind: "cap", Value: "90000|6000"})
+	t.Parallel()
+	g := newRig(t, sim.Options{Relayers: 3, Founders: 3, Cap: 8_000_000_000}, 3)
+	g.run(t, 2)
+	p := g.prepare(t, control.Op{Kind: "propose", ProposalKind: "cap", Value: "19000|3000"})
 	if !warned(p, "more than twice") {
 		t.Fatal(p.Warnings)
 	}
 	// an approved raise waits: a cut proposed now is told which goes first
-	raise := g.propose(t, "cap", "", "30000|6000")
-	g.pass(t, raise, 0, 1, 2)
+	raise := g.propose(t, "cap", "", "12000|2400")
+	g.pass(t, raise, 0, 1)
 	g.jump(t, 8*24*time.Hour)
-	_, err := g.W.Gov(1).Execute(ctx, raise)
-	must(t, err)
-	g.run(t, 0)
+	if _, err := g.W.Gov(1).Execute(ctx, raise); err != nil {
+		g.jump(t, 6*24*time.Hour+time.Hour)
+		_, err = g.W.Gov(1).Execute(ctx, raise)
+		must(t, err)
+	}
 	for _, x := range g.Nodes {
 		must(t, x.r.Cycle(ctx))
 	}
-	cut := g.propose(t, "cap", "", "10000|2000")
+	cut := g.propose(t, "cap", "", "5000|1000")
 	p = g.prepare(t, control.Op{Kind: "vote-proposal", ID: cut, Yes: true})
 	if !warned(p, "raise and a cut") || !warned(p, "voted again") {
 		t.Fatal(p.Warnings)
@@ -324,9 +340,11 @@ func TestVaultRuleWarnings(t *testing.T) {
 }
 
 func TestPauseManualAllContracts(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := g.prepare(t, control.Op{Kind: "pause", Contract: "all", Evidence: json.RawMessage(`{"why":"test"}`)})
 	wants(t, p, "Token.pause", "vault.pause")
+	first := g.W.NowMs()
 	r, err := g.S.Execute(ctx, p.ID, nil)
 	must(t, err)
 	if r.Refusal != nil || len(r.Sent) != 2 {
@@ -363,13 +381,14 @@ func TestPauseManualAllContracts(t *testing.T) {
 	// a second pause within 7 days is refused with the next date
 	g.run(t, 1)
 	_, err = g.S.Prepare(ctx, control.Op{Kind: "pause", Contract: "all", Evidence: json.RawMessage(`{}`)})
-	next := time.UnixMilli(g.W.NowMs()).Add(6 * 24 * time.Hour).UTC().Format("2006-01-02")
+	next := time.UnixMilli(first).Add(7 * 24 * time.Hour).UTC().Format("2006-01-02")
 	if err == nil || !strings.Contains(err.Error(), "refused") || !strings.Contains(err.Error(), next) {
 		t.Fatal(err, next)
 	}
 }
 
 func TestPauseWithoutEvidenceNeedsAFailingWatchdog(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	if _, err := g.S.Prepare(ctx, control.Op{Kind: "pause", Contract: "all"}); err == nil ||
 		!strings.Contains(err.Error(), "evidence") {
@@ -378,7 +397,9 @@ func TestPauseWithoutEvidenceNeedsAFailingWatchdog(t *testing.T) {
 }
 
 func TestUnpauseTokenRefusedWithShortfallsOrMismatch(t *testing.T) {
+	t.Parallel()
 	g := three(t)
+	exchanged(t, g)
 	g.do(t, control.Op{Kind: "pause", Contract: "token", Evidence: json.RawMessage(`{}`)})
 	g.run(t, 1)
 	p := g.prepare(t, control.Op{Kind: "unpause", Contract: "token"})
@@ -391,9 +412,8 @@ func TestUnpauseTokenRefusedWithShortfallsOrMismatch(t *testing.T) {
 	}
 	g = three(t)
 	g.do(t, control.Op{Kind: "pause", Contract: "token", Evidence: json.RawMessage(`{}`)})
-	d := g.W.Deposit(user(1), 100_000_000, 0)
-	g.jump(t, time.Minute)
-	g.W.ForceMintConflict(d)
+	funded(t, g)
+	g.W.ForceMintConflict(0)
 	g.run(t, 3)
 	if _, err := g.S.Prepare(ctx, control.Op{Kind: "unpause", Contract: "token"}); err == nil ||
 		!strings.Contains(err.Error(), "mismatch") {
@@ -402,17 +422,18 @@ func TestUnpauseTokenRefusedWithShortfallsOrMismatch(t *testing.T) {
 }
 
 func TestUnpauseSendsAndSigns(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	g.do(t, control.Op{Kind: "pause", Contract: "all", Evidence: json.RawMessage(`{}`)})
-	g.run(t, 1)
+	g.run(t, 2)
 	r := g.do(t, control.Op{Kind: "unpause", Contract: "all"})
 	if r.Refusal != nil || len(r.Sent) != 2 || r.Sent[1].Outcome != "published" {
 		t.Fatalf("%+v", r)
 	}
 }
 
-// burns makes two burns whose relays the target loses.
-func burns(t *testing.T, g *rig) {
+// funded is a world where user(1) holds csUSDC.
+func funded(t *testing.T, g *rig) {
 	t.Helper()
 	d := g.W.Deposit(user(1), 100_000_000, 0)
 	g.jump(t, 30*time.Second)
@@ -420,28 +441,64 @@ func burns(t *testing.T, g *rig) {
 	if !g.W.Minted(d) {
 		t.Fatal("not minted")
 	}
+}
+
+// exchanged is a world where EXCHANGE owes something, so that a shortfall can be made.
+func exchanged(t *testing.T, g *rig) {
+	t.Helper()
+	funded(t, g)
+	_, err := g.W.ToExchange(user(1), 10_000_000, 0)
+	must(t, err)
+}
+
+// burns makes two burns of a funded user; with drop, the target loses their relays.
+func burns(t *testing.T, g *rig, drop bool) {
+	t.Helper()
+	funded(t, g)
 	to := common.HexToAddress("0x00000000000000000000000000000000000000a1")
-	for range 2 {
-		_, err := g.W.BurnForEvm(user(1), 10_000_000, to)
-		must(t, err)
+	keys := map[string]bool{}
+	// several members relay one certificate: the target loses each of them
+	lose := func() {
+		if !drop {
+			return
+		}
+		for key := range keys {
+			g.W.DropRelay("burns", key)
+		}
 	}
-	g.W.DropRelay("burns", "0")
-	g.W.DropRelay("burns", "1")
-	for range 20 {
-		g.run(t, 1)
-		if n := len(g.W.Relays(cert.Burn)); n >= 2 {
+	for range 2 {
+		id, err := g.W.BurnForEvm(user(1), 10_000_000, to)
+		must(t, err)
+		keys[strconv.FormatUint(id, 10)] = true
+	}
+	for i := range 20 {
+		for _, x := range g.Nodes {
+			lose()
+			must(t, x.r.Cycle(ctx))
+		}
+		g.W.Advance(61 * time.Second)
+		relayed := map[string]bool{}
+		for _, r := range g.W.Relays(cert.Burn) {
+			relayed[r.Key] = true
+		}
+		if len(relayed) >= len(keys) || drop && i >= 8 && len(relayed) > 0 {
 			return
 		}
 	}
-	t.Fatal("no burn was relayed")
+	t.Fatal("the burns were not relayed")
 }
 
 func TestResendRequeuesMissing(t *testing.T) {
+	t.Parallel()
 	g := three(t)
-	burns(t, g)
+	burns(t, g, true)
 	p := g.prepare(t, control.Op{Kind: "resend", Channel: "burns"})
-	if !slices.Equal(p.Op.Keys, []string{"0", "1"}) || !strings.Contains(p.Summary, "2") {
+	if len(p.Op.Keys) != 2 || !strings.Contains(p.Summary, "2 certificates") {
 		t.Fatalf("%+v", p)
+	}
+	// this relayer holds both as delivered: the target answered and kept nothing
+	for _, key := range p.Op.Keys {
+		must(t, g.Nodes[0].st.SetRelayState(cert.Burn, key, cert.TargetCustody, store.RelayRec{State: store.RelayDone}))
 	}
 	r, err := g.S.Execute(ctx, p.ID, nil)
 	must(t, err)
@@ -454,11 +511,11 @@ func TestResendRequeuesMissing(t *testing.T) {
 }
 
 func TestRotateSignerSwitchesKey(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	file := filepath.Join(g.Nodes[0].keys, "next.key")
-	addr, err := keys.GenerateECKey(file)
+	_, err := keys.GenerateECKey(file)
 	must(t, err)
-	_ = addr
 	k, err := keys.LoadECKey(file)
 	must(t, err)
 	p := g.prepare(t, control.Op{Kind: "rotate-signer", NewSignerKeyFile: file})
@@ -485,6 +542,7 @@ func TestRotateSignerSwitchesKey(t *testing.T) {
 }
 
 func TestSignWhitelistPublishes(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	a, b := "0x2222222222222222222222222222222222222222", "0x1111111111111111111111111111111111111111"
 	r := g.do(t, control.Op{Kind: "sign-whitelist", Members: []string{a, b}})
@@ -509,10 +567,10 @@ func claimFile(c eip712.Claim) string {
 }
 
 func TestProveFalseClaim(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	// an id far above Custody's next: no record can exist
-	c := eip712.Claim{WithdrawalID: 1000, Kind: 1, To: common.HexToAddress("0xaa"), Amount: big.NewInt(5_000_000),
-		Fallback: common.HexToAddress("0xbb")}
+	c := eip712.Claim{WithdrawalID: 1000, To: common.HexToAddress("0xaa"), Amount: big.NewInt(5_000_000)}
 	sig := g.W.SignClaim(c, 1)[0]
 	p := g.prepare(t, control.Op{Kind: "prove-false-claim", Payload: claimFile(c), Members: []string{hexutil.Encode(sig[:])}})
 	wants(t, p, "Custody.proveFalseSignature")
@@ -528,8 +586,9 @@ func TestProveFalseClaim(t *testing.T) {
 }
 
 func TestProveFalseClaimRefusesARecordedOne(t *testing.T) {
+	t.Parallel()
 	g := three(t)
-	burns(t, g)
+	burns(t, g, false)
 	g.run(t, 8)
 	w, ok, err := g.W.Custody(0).Withdrawal(ctx, 0)
 	must(t, err)
@@ -539,7 +598,7 @@ func TestProveFalseClaimRefusesARecordedOne(t *testing.T) {
 	c := w.Claim()
 	sig := g.W.SignClaim(c, 1)[0]
 	g.jump(t, time.Hour)
-	g.run(t, 1)
+	g.run(t, 3)
 	_, err = g.S.Prepare(ctx, control.Op{Kind: "prove-false-claim", Payload: claimFile(c),
 		Members: []string{hexutil.Encode(sig[:])}})
 	if err == nil || !strings.Contains(err.Error(), "records this payment") {
@@ -548,6 +607,7 @@ func TestProveFalseClaimRefusesARecordedOne(t *testing.T) {
 }
 
 func TestStatusListsOpenMints(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	must(t, g.Nodes[0].st.PutReport("openMints", []byte(`[{"depositId":4},{"depositId":9}]`)))
 	st, err := g.S.Status(ctx)
@@ -558,6 +618,7 @@ func TestStatusListsOpenMints(t *testing.T) {
 }
 
 func TestOpsSerializedWithCycle(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	p := g.prepare(t, control.Op{Kind: "set-signature-url", URL: "https://new.example/sig"})
 	hold, held := make(chan struct{}), make(chan struct{})
@@ -590,6 +651,7 @@ func TestOpsSerializedWithCycle(t *testing.T) {
 }
 
 func TestResponsesHoldNoKeys(t *testing.T) {
+	t.Parallel()
 	g := three(t)
 	var all []string
 	st, err := g.S.Status(ctx)
@@ -628,5 +690,4 @@ func TestResponsesHoldNoKeys(t *testing.T) {
 			}
 		}
 	}
-	_ = rand.Reader
 }

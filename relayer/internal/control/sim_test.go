@@ -16,8 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -160,7 +158,7 @@ func (x *node) start(t testing.TB) {
 	cfg.Publish.PublicURL = url(x.i)
 	x.keys = filepath.Join(x.dir, "keys")
 	must(t, os.Mkdir(x.keys, 0o700))
-	cfg.Keys = config.KeysCfg{Dir: x.keys, NodeDataDir: x.dir, InsecureSameUser: true}
+	cfg.Keys = config.KeysCfg{Dir: x.keys, NodeDataDir: t.TempDir(), InsecureSameUser: true}
 	peers := clusterPeers{g: x.rig}
 	x.r, err = relayer.New(relayer.Deps{
 		DialRemote: func(string) credits.Chain { return w.Chain() },
@@ -229,7 +227,7 @@ func (g *rig) jump(t testing.TB, d time.Duration) {
 func (g *rig) sent(t testing.TB) (n int) {
 	t.Helper()
 	for target := cert.TargetToken; target <= cert.TargetRewards; target++ {
-		rows, err := g.W.Chain().ContractTxs(ctx, g.W.Address(target), 0, 1000)
+		rows, err := g.W.Chain().ContractTxs(ctx, g.W.Address(target), 0, 100)
 		must(t, err)
 		for _, r := range rows {
 			if !strings.HasPrefix(r.Method, "get") {
@@ -289,5 +287,3 @@ func marshal(t testing.TB, v any) string {
 	must(t, err)
 	return string(b)
 }
-
-var _ = []any{common.Address{}, hexutil.Encode}

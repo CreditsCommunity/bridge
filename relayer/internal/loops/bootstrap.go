@@ -686,8 +686,9 @@ func (k GenesisKeys) otherGenesis(key string, hash [32]byte) error {
 		return nil
 	}
 	return fmt.Errorf("genesis: this store is new or marked store-lost, so a genesis may have been signed and lost, "+
-		"and the public URL cannot be read: %w. -%s signs all the same, and may make a second, different genesis "+
-		"signature", err, ByHandFlag)
+		"and the public URL cannot be read: %w. Start relayer run once, until its restart checks pass, stop it and "+
+		"sign again (it serves the published files); -%s signs all the same, and may make a second, different "+
+		"genesis signature", err, ByHandFlag)
 }
 
 type signedText struct{ Fields, Payload string }

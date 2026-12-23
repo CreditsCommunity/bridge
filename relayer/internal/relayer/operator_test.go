@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
@@ -65,6 +66,14 @@ func TestVerdictIsThatOfThePresentCycle(t *testing.T) {
 	if !x.r.Verdict() {
 		t.Fatal("no verdict after good cycles")
 	}
+	d := g.W.Deposit(user(1), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	g.run(t, 8)
+	if !g.W.Minted(d) {
+		t.Fatal("not minted")
+	}
+	_, err := g.W.ToExchange(user(1), 10_000_000, 0)
+	must(t, err)
 	g.W.ForceShortfall()
 	g.run(t, 3)
 	if x.r.Verdict() {

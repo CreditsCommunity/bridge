@@ -78,6 +78,7 @@ func TestConditionsAndVotersAskThePresentVerdict(t *testing.T) {
 	t.Parallel()
 	c := attestCluster(t, 4)
 	c.healthy()
+	c.atDayTime(t, 30*time.Minute)
 	sent := func() int { return len(c.W.Relays(cert.ConditionsDay)) + c.sentCalls(t, cert.TargetAttest) }
 	before := sent()
 	for _, e := range c.Envs {
@@ -103,7 +104,7 @@ func TestConditionsAndVotersAskThePresentVerdict(t *testing.T) {
 
 func (c *cluster) sentCalls(t *testing.T, target cert.Target) int {
 	t.Helper()
-	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(target), 0, 1000)
+	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(target), 0, 100)
 	must(t, err)
 	n := 0
 	for _, r := range rows {
@@ -116,7 +117,7 @@ func (c *cluster) sentCalls(t *testing.T, target cert.Target) int {
 
 func TestGenesisRefusalSaysToRunFirst(t *testing.T) {
 	t.Parallel()
-	c := bootWorld(t, 3)
+	c := awaiting(t)
 	e := c.Envs[0]
 	doc, err := loops.BuildGenesis(ctx, c.sources(t, 0))
 	must(t, err)

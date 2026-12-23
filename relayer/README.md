@@ -1130,6 +1130,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | --- | --- |
 | `watchdog-failure` | An invariant or a record does not hold and a pause was offered. Read `evidence/` and tell the other relayers. |
 | `signed-burn-removed` | A burn you signed is no longer in the chain. Check your node, then tell the other relayers. |
+| `pause-polygon-missing` | Critical: a pause is wanted and no finalized Polygon block is read, so the vault cannot be paused from here. Fix the Polygon RPC that does not answer; meanwhile ask another relayer to check the vault is paused (`relayer ctl status`). |
+| `vault-update-stale` | An approved vault action, or a signed update, has waited more than an hour. `relayer ctl pending` shows it: check the members that have not signed, the submitter's POL (`pol-low`) and `vault-action-held` / `vault-action-unusable`. |
 | `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
 | `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
 | `traces-unavailable` | Fewer than two Polygon RPCs give `debug_traceTransaction` (one, with `polygon.trust_one_trace_source`). A claim sent through another contract that matches no record then blocks the bond release of that vault set. Add an RPC that traces. |
@@ -1149,6 +1151,131 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
 | `burn-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
+## Operator commands (`relayer ctl`)
+
+Everything an operator does while the relayer runs goes through `relayer ctl`. The command talks to the running
+relayer over a Unix socket (`control.socket`); the relayer is the one sender, so nothing is ever sent twice from two
+processes. Every command that changes something is shown first (the calls, the highest fee, the warnings) and asks
+`proceed? [y/N]`; a plan is good for 10 minutes, runs once, and is refused if what it was built on has changed.
+
+```sh
+relayer ctl [-config path] [--json] [--yes] <command>    # -config defaults to /etc/credits-relayer/config.toml
+```
+
+Exit codes: 0 done, 1 error (or an outcome that is not known), 2 refused by a contract, 3 not confirmed. With `--json`
+the answer is JSON on standard output and everything meant for a person is on standard error. `--yes` skips the
+question, except for `prove-false-claim`.
+
+### Access
+
+Run the command as the relayer's user (`sudo -u credits-relayer relayer ctl status`). The socket answers only that
+user (`SO_PEERCRED`), its directory is 0700, and every request carries the secret of `<keys.dir>/ctl.secret`: the
+contract executor runs third-party code as the same user, and it is kept out of the key directory. The relayer makes
+the file at start. With the key directory read-only (the systemd unit above), make it once by hand, then restart:
+
+```sh
+sudo -u credits-relayer sh -c 'umask 077; openssl rand -hex 32 > /var/lib/credits-relayer/keys/ctl.secret'
+```
+
+### Looking
+
+```sh
+relayer ctl status       # this relayer: record, bond, sets, pauses, vault, watchdog, alarms, balances, fees
+relayer ctl pending      # votes, certificates and their signers, vault updates, claims, late decisions
+relayer ctl alignment    # one row per channel: counters, lag, accumulator match, missing keys
+```
+
+In `alignment`, `lag` is how far the target is behind the source, and `acc` compares the two accumulators: `yes`,
+`NO` (equal counters, different contents: tell the other relayers and check your node), or `-` while the counters
+differ. A lag that goes away by itself is delivery in progress. Send again when a key stays under `missing` for more
+than an hour, or `channel-lag` or `relay-lag` stands:
+
+```sh
+relayer ctl resend burns                       # all that the channel misses (one call per certificate, may take minutes)
+relayer ctl resend burns --key 120 --key 122   # only these
+relayer ctl why Burn 120 Custody               # why a relay was refused, in the contract's own words
+```
+
+`why` runs the refused call again on a replayed copy of the contract, so it needs `[replay]`.
+
+### Pauses, votes and proposals
+
+```sh
+relayer ctl pause --evidence reason.json                  # Token and the vault; the file is published as evidence
+relayer ctl pause --evidence auto --contract vault        # the watchdog runs now and must find a failure
+relayer ctl unpause                                       # --unfounded if the pause had no ground
+relayer ctl vote application 4 yes
+relayer ctl vote proposal 12 no
+relayer ctl propose cap "" "30000|6000"                   # kind, key, value
+relayer ctl execute 12
+relayer ctl attach-reserve-list 12 reserve-list.txt
+```
+
+One pause per node wallet in 7 days: a second is refused with the date the next is allowed. Quote values that hold
+`|`. `propose`, `vote proposal` and `execute` warn when the vault would not take the action, and when a raise and a cut
+of the cap both wait (the older one is signed first; if the later one is applied first, the older one is voted again).
+
+### Membership and the bond
+
+```sh
+relayer ctl set-signature-url https://relayer.example.org/sig
+relayer ctl cancel-application
+relayer ctl set-return <base58 wallet>
+relayer ctl rotate-signer --new-key /var/lib/credits-relayer/keys/signer-2.key
+relayer ctl leave
+relayer ctl leave --no-wallet-sig       # only after 90 days of inactivity, when the wallet's key is lost
+relayer ctl lock-bond
+relayer ctl withdraw-bond
+relayer ctl withdraw-bond-deposit
+relayer ctl release-excess-bond
+relayer ctl appeal 3 --evidence appeal.txt   # the chain keeps the file's hash: publish the file yourself
+relayer ctl return-slash 3
+relayer ctl deliver-cs                       # or: deliver-cs <base58 wallet>
+```
+
+`set-return`, `rotate-signer` and `leave` send to Bonds first, then to Registry. If Registry's call fails after Bonds
+took it, run the command again. After `rotate-signer`, once `status` shows the new key, set `polygon.signer_key_file`
+to the new file and restart `relayer run`: until then the relayer signs with the old key. The new file must be in
+`keys.dir` (`relayer keygen -out FILE`).
+
+### Signing with the Polygon wallet (cold wallet)
+
+`set-return`, `rotate-signer` and `leave` need a signature of the Polygon wallet, which the relayer never holds:
+
+1. `relayer ctl leave --typed-data-out leave.json` prints the typed data and the address that must sign it.
+2. Sign that JSON with `eth_signTypedData_v4` in the wallet that holds that address (MetaMask: from a page console,
+   `await ethereum.request({method: 'eth_signTypedData_v4', params: [address, json]})`; or a hardware wallet).
+3. Paste the `0x...` signature at the prompt, or run the command again with `--wallet-sig 0x...`.
+
+The signature is checked against the expected address before anything is sent.
+
+### The founders' and the members' signatures for the vault
+
+```sh
+relayer ctl sign-whitelist 0x1111...,0x2222...
+relayer ctl sign-founder-removal 0x3333...
+relayer ctl sign-founder-removal-cancel 0x3333...
+```
+
+Each publishes this relayer's signature at the vault's next nonce; the update is sent once enough members signed.
+
+### A false claim the relayer could not attribute
+
+```sh
+relayer ctl prove-false-claim claim.json --signatures sigs.txt   # one 0x... signature per line
+```
+
+It refuses a claim that Custody records, shows whose key each signature is, and always asks: each call is paid.
+
+Also worth knowing:
+
+- `bond` with a stale nonce is refused by Bonds after the payment was made (the deposit is not lost). Run
+  `relayer bond` again with `-nonce` set to the current one.
+- Before `genesis-sign`, start `relayer run` once until its restart checks pass, stop it, then sign; and compare the
+  genesis hash shown with the other founders before typing `sign`.
+- For wallet and explorer authors: csUSDC that a wallet received only through relays is not in the node's token
+  holder list until that wallet makes a transfer. `balanceOf` is right; `register()` lists the caller.
+
 ## False claims, BondClear and unbound keys
 
 Four steps of `internal/loops`, none yet run by a cycle:

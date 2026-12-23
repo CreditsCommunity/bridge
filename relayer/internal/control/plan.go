@@ -1,0 +1,1232 @@
+package control
+
+// Each operation is built as a plan: what it will send, what it warns of, the state it was built on and how it runs.
+// The contracts stay the authority: a warning names a rule they would refuse on, their refusal is the result.
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/mr-tron/base58"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+)
+
+const (
+	planLife = 10 * time.Minute
+	maxPlans = 64
+	// the chains and the pipeline, as PlannedCall.Chain names them
+	onCredits, onPolygon, inPipeline = "Credits", "Polygon", "relayer"
+	lockDays                         = "21 days and 1 hour"
+)
+
+// prepared is a plan and how it runs.
+type prepared struct {
+	plan Plan
+	// signer signs digest, of a plan with TypedData.
+	signer common.Address
+	digest [32]byte
+	// state is what the plan was built on; a different answer at Execute refuses it. nil: nothing.
+	state func(context.Context, *loops.Env) (string, error)
+	was   string
+	run   func(context.Context, *exec) error
+}
+
+func (p *prepared) call(chain, contract, method string, args ...string) {
+	p.plan.Calls = append(p.plan.Calls, PlannedCall{Chain: chain, Contract: contract, Method: method, Args: args})
+}
+
+func (p *prepared) warn(format string, a ...any) {
+	p.plan.Warnings = append(p.plan.Warnings, fmt.Sprintf(format, a...))
+}
+
+func (p *prepared) typed(domain eip712.Domain, m eip712.Message, signer common.Address) error {
+	data, err := eip712.TypedDataJSON(domain, m)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	p.plan.TypedData, p.plan.ExpectedSigner = data, signer.Hex()
+	p.signer, p.digest = signer, eip712.Digest(domain, m)
+	return nil
+}
+
+// exec is one run of a plan.
+type exec struct {
+	e *loops.Env
+	// name is the intent's: op/<kind>/<id or nonce>.
+	name string
+	sig  [65]byte
+	res  Result
+}
+
+// send records the intent, makes the call of c and notes what became of it. It reports whether it ran.
+func (x *exec) send(c PlannedCall, do func() (string, error)) bool {
+	out := SentCall{Chain: c.Chain, Contract: c.Contract, Method: c.Method, Outcome: Sent}
+	defer func() { x.res.Sent = append(x.res.Sent, out) }()
+	if _, err := x.e.Store.Intent(x.name, [32]byte{31: 1}, x.e.Clock.Now().UnixMilli()); err != nil {
+		out.Outcome, out.Detail = Failed, "the store did not record the intent: "+err.Error()
+		return false
+	}
+	detail, err := do()
+	out.Detail = detail
+	var refusal *contracts.CallError
+	switch {
+	case err == nil:
+		if err := x.e.Store.SetIntentState(x.name, store.IntentSent); err != nil {
+			x.res.Note = "the call was made; the store did not note it: " + err.Error()
+		}
+		return true
+	case errors.Is(err, credits.ErrOutcomeUnknown):
+		out.Outcome, out.Detail = Unknown, err.Error()
+		x.res.Note = "the outcome is not known: read the chain before sending it again"
+	case errors.Is(err, contracts.ErrRefused):
+		out.Outcome, out.Detail = Refused, err.Error()
+		if errors.As(err, &refusal) {
+			x.res.Refusal = refusal
+		} else {
+			x.res.Refusal = &contracts.CallError{Message: err.Error()}
+		}
+	default:
+		out.Outcome, out.Detail = Failed, err.Error()
+	}
+	return false
+}
+
+// plain makes a plan of one call.
+func (p *prepared) plain(contract, method string, do func(context.Context, *exec) (string, error), args ...string) {
+	p.call(onCredits, contract, method, args...)
+	c := p.plan.Calls[len(p.plan.Calls)-1]
+	p.run = func(ctx context.Context, x *exec) error {
+		x.send(c, func() (string, error) { return do(ctx, x) })
+		return nil
+	}
+}
+
+// Prepare implements API.
+func (s *Service) Prepare(ctx context.Context, op Op) (Plan, error) {
+	var out Plan
+	err := s.host.Locked(func() error {
+		e := s.host.ControlEnv()
+		build, ok := s.builders()[op.Kind]
+		if !ok {
+			return fmt.Errorf("control: no operation %q", op.Kind)
+		}
+		p := &prepared{plan: Plan{Op: op}}
+		if err := build(ctx, e, p); err != nil {
+			return err
+		}
+		if p.state != nil {
+			was, err := p.state(ctx, e)
+			if err != nil {
+				return fmt.Errorf("control: %w", err)
+			}
+			p.was = was
+		}
+		for i := range p.plan.Calls {
+			if p.plan.Calls[i].Chain == onCredits {
+				p.plan.Calls[i].MaxFee = e.Cfg.Credits.MaxFeeCS
+			}
+		}
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+		p.plan.ID, p.plan.ExpiresAtMs = hex.EncodeToString(id[:]), e.Clock.Now().Add(planLife).UnixMilli()
+		s.keep(p, e.Clock.Now().UnixMilli())
+		out = p.plan
+		return nil
+	})
+	return out, err
+}
+
+func (s *Service) keep(p *prepared, now int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oldest := ""
+	for id, q := range s.plans {
+		if q.plan.ExpiresAtMs <= now {
+			delete(s.plans, id)
+			continue
+		}
+		if oldest == "" || q.plan.ExpiresAtMs < s.plans[oldest].plan.ExpiresAtMs {
+			oldest = id
+		}
+	}
+	if len(s.plans) >= maxPlans {
+		delete(s.plans, oldest)
+	}
+	s.plans[p.plan.ID] = p
+}
+
+// take removes the plan: it is executed once.
+func (s *Service) take(id string) *prepared {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.plans[id]
+	delete(s.plans, id)
+	return p
+}
+
+// Execute implements API.
+func (s *Service) Execute(ctx context.Context, planID string, walletSig []byte) (Result, error) {
+	var out Result
+	err := s.host.Locked(func() error {
+		p := s.take(planID)
+		if p == nil {
+			return errors.New("control: no such plan, or it was executed already: prepare it again")
+		}
+		e := s.host.ControlEnv()
+		if e.Clock.Now().UnixMilli() >= p.plan.ExpiresAtMs {
+			return errors.New("control: the plan expired: prepare it again")
+		}
+		if p.state != nil {
+			now, err := p.state(ctx, e)
+			if err != nil {
+				return fmt.Errorf("control: %w", err)
+			}
+			if now != p.was {
+				return errors.New("control: the state the plan was built on changed: prepare it again")
+			}
+		}
+		x := &exec{e: e, name: "op/" + p.plan.Op.Kind + "/" + p.intentID(e)}
+		if p.plan.TypedData != nil {
+			if len(walletSig) != 65 {
+				return fmt.Errorf("control: this needs the signature of the Polygon wallet %s", p.signer.Hex())
+			}
+			x.sig = [65]byte(walletSig)
+			got, err := eip712.Recover(p.digest, x.sig)
+			if err != nil || got != p.signer {
+				return fmt.Errorf("control: that is not the signature of the Polygon wallet %s over this typed data",
+					p.signer.Hex())
+			}
+		}
+		if p.run != nil {
+			if err := p.run(ctx, x); err != nil {
+				return err
+			}
+		}
+		out = x.res
+		return nil
+	})
+	return out, err
+}
+
+func (p *prepared) intentID(e *loops.Env) string {
+	switch p.plan.Op.Kind {
+	case "vote-application", "vote-proposal", "execute", "attach-reserve-list", "appeal", "return-slash":
+		return strconv.FormatUint(p.plan.Op.ID, 10)
+	}
+	return strconv.FormatInt(e.Clock.Now().UnixMilli(), 10)
+}
+
+type builder func(context.Context, *loops.Env, *prepared) error
+
+func (s *Service) builders() map[string]builder {
+	return map[string]builder{
+		"pause": s.pause, "unpause": s.unpause, "vote-application": s.voteApplication,
+		"vote-proposal": s.voteProposal, "propose": s.propose, "execute": s.execute,
+		"attach-reserve-list": s.attachReserveList, "deliver-cs": s.deliverCS, "leave": s.leave,
+		"withdraw-bond": s.withdrawBond, "withdraw-bond-deposit": s.withdrawDeposit,
+		"release-excess-bond": s.releaseExcess, "lock-bond": s.lockBond, "set-return": s.setReturn,
+		"rotate-signer": s.rotateSigner, "set-signature-url": s.setSignatureURL,
+		"cancel-application": s.cancelApplication, "appeal": s.appeal, "return-slash": s.returnSlash,
+		"sign-whitelist": s.signWhitelist, "sign-founder-removal": s.signRemoval,
+		"sign-founder-removal-cancel": s.signRemovalCancel, "resend": s.resend, "why": s.why,
+		"prove-false-claim": s.proveFalseClaim,
+	}
+}
+
+// ---- pause -----------------------------------------------------------------------------------
+
+func targetsOf(op Op) (token, vault bool, err error) {
+	switch op.Contract {
+	case "", "all":
+		return true, true, nil
+	case "token":
+		return true, false, nil
+	case "vault":
+		return false, true, nil
+	}
+	return false, false, fmt.Errorf("control: contract %q: token, vault or all", op.Contract)
+}
+
+func vaultState(ctx context.Context, e *loops.Env) (string, error) {
+	if e.Vault == nil || e.Finalized == nil {
+		return "no vault", nil
+	}
+	block := e.Finalized.Number.Uint64()
+	paused, _, err := e.Vault.Paused(ctx, block)
+	if err != nil {
+		return "", err
+	}
+	nonce, err := e.Vault.PauseNonce(ctx, e.Self.Signer, block)
+	return fmt.Sprint(paused, nonce), err
+}
+
+func pauseState(ctx context.Context, e *loops.Env) (string, error) {
+	out := ""
+	if e.Ten.Token != nil {
+		p, err := e.Ten.Token.Pause(ctx)
+		if err != nil {
+			return "", err
+		}
+		out = fmt.Sprint(p.Kind, p.Nonce)
+	}
+	v, err := vaultState(ctx, e)
+	return out + "/" + v, err
+}
+
+func when(ms int64) string { return time.UnixMilli(ms).UTC().Format("2006-01-02 15:04 MST") }
+
+func (s *Service) pause(ctx context.Context, e *loops.Env, p *prepared) error {
+	token, vault, err := targetsOf(p.plan.Op)
+	if err != nil {
+		return err
+	}
+	evidence := publish.Evidence{Check: "operator", Critical: true, Details: map[string]string{}}
+	reason := "operator"
+	if p.plan.Op.Evidence != nil {
+		if !json.Valid(p.plan.Op.Evidence) || len(p.plan.Op.Evidence) > 4096 {
+			return errors.New("control: the evidence is not JSON of at most 4096 bytes")
+		}
+		evidence.Details["evidence"] = string(p.plan.Op.Evidence)
+	} else {
+		failures, err := loops.RunWatchdog(ctx, e)
+		if len(failures) == 0 {
+			return errors.Join(errors.New("control: no evidence: the watchdog finds no failure now; give it with "+
+				"--evidence <file>"), err)
+		}
+		f := failures[0]
+		if i := slices.IndexFunc(failures, func(f loops.Failure) bool { return f.Critical }); i >= 0 {
+			f = failures[i]
+		}
+		evidence.Check, reason = f.Check, "watchdog:"+f.Check
+		for k, v := range f.Details {
+			evidence.Details[k] = v
+		}
+		p.warn("the watchdog finds %q now; it also pauses by itself", f.Check)
+	}
+	var blocked []string
+	var legs []PlannedCall
+	if token && e.Ten.Token != nil {
+		next, err := loops.TokenPauseNext(ctx, e)
+		if err != nil {
+			p.warn("Token's history was not read: %v", err)
+		}
+		if next != 0 {
+			blocked = append(blocked, "Token: one pause in 7 days, the next from "+when(next))
+		} else {
+			p.call(onCredits, "Token", "pause", reason)
+			legs = append(legs, p.plan.Calls[len(p.plan.Calls)-1])
+		}
+	}
+	if vault && e.Vault != nil {
+		why, next, err := loops.VaultPauseBlock(ctx, e)
+		if err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+		if why != "" {
+			if next != 0 {
+				why += ", the next from " + when(int64(next)*1000)
+			}
+			blocked = append(blocked, "vault: "+why)
+		} else {
+			p.call(onPolygon, "vault", "pause")
+			legs = append(legs, p.plan.Calls[len(p.plan.Calls)-1])
+		}
+	}
+	if len(legs) == 0 {
+		return fmt.Errorf("control: refused: %s", join(append(blocked, "nothing to pause")))
+	}
+	for _, b := range blocked {
+		p.warn("not sent: %s", b)
+	}
+	p.plan.Summary = "pause " + strings.Join(names(legs), " and ") + " and publish the evidence"
+	p.state = pauseState
+	p.run = func(ctx context.Context, x *exec) error {
+		ev := evidence
+		ev.AtMs, ev.CreditsHead = x.e.Clock.Now().UnixMilli(), x.e.Health.Head
+		if x.e.Finalized != nil {
+			ev.PolygonBlock = x.e.Finalized.Number.Uint64()
+		}
+		if err := x.e.Pub.PutEvidence(ev); err != nil {
+			x.res.Note = "the evidence was not published: " + err.Error()
+		}
+		// neither leg holds the other back
+		for _, c := range legs {
+			if c.Contract == "Token" {
+				x.send(c, func() (string, error) { return "", loops.ManualPauseToken(ctx, x.e, reason) })
+				continue
+			}
+			x.send(c, func() (string, error) {
+				if x.e.Finalized == nil {
+					return "", errors.New("no finalized Polygon block")
+				}
+				return "signed and sent; the vault shows it once mined", loops.PauseStep(ctx, x.e, true)
+			})
+		}
+		return nil
+	}
+	return nil
+}
+
+func names(calls []PlannedCall) (out []string) {
+	for _, c := range calls {
+		out = append(out, c.Contract)
+	}
+	return out
+}
+
+// publishUpdate signs and publishes the vault update kind at its next nonce, as the last step of run.
+func (p *prepared) publishUpdate(ctx context.Context, e *loops.Env, kind string,
+	message func(nonce uint64) eip712.Message, args ...string) (PlannedCall, func(*exec), error) {
+	nonce, err := loops.NextUpdateNonce(ctx, e, kind)
+	if err != nil {
+		return PlannedCall{}, nil, fmt.Errorf("control: %w", err)
+	}
+	p.call(onPolygon, "vault", kind, append([]string{"nonce " + strconv.FormatUint(nonce, 10)}, args...)...)
+	c := p.plan.Calls[len(p.plan.Calls)-1]
+	return c, func(x *exec) {
+		ok := x.send(c, func() (string, error) {
+			return "signed and published; it is sent once enough members signed",
+				loops.SignAndPublish(x.e, kind, nonce, message(nonce))
+		})
+		if ok {
+			x.res.Sent[len(x.res.Sent)-1].Outcome = Published
+		}
+	}, nil
+}
+
+func (s *Service) unpause(ctx context.Context, e *loops.Env, p *prepared) error {
+	token, vault, err := targetsOf(p.plan.Op)
+	if err != nil {
+		return err
+	}
+	unfounded := p.plan.Op.Unfounded
+	var steps []func(context.Context, *exec)
+	var parts []string
+	if token && e.Ten.Token != nil {
+		state, err := e.Ten.Token.Pause(ctx)
+		if err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+		if state.Kind == 0 {
+			p.warn("Token is not paused")
+		} else {
+			if ok, why := loops.MayUnpauseToken(e); !ok {
+				return fmt.Errorf("control: refused: Token may not be unpaused: %s", why)
+			}
+			p.call(onCredits, "Token", "approveUnpause", strconv.FormatUint(state.Nonce, 10),
+				strconv.FormatBool(unfounded))
+			c := p.plan.Calls[len(p.plan.Calls)-1]
+			parts = append(parts, "approve the unpause of Token")
+			steps = append(steps, func(ctx context.Context, x *exec) {
+				x.send(c, func() (string, error) {
+					return "", x.e.Ten.Token.ApproveUnpause(ctx, state.Nonce, unfounded)
+				})
+			})
+		}
+	}
+	if vault && e.Vault != nil && e.Finalized != nil {
+		paused, _, err := e.Vault.Paused(ctx, e.Finalized.Number.Uint64())
+		if err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+		if !paused {
+			p.warn("the vault is not paused")
+		} else {
+			_, run, err := p.publishUpdate(ctx, e, "unpause",
+				func(n uint64) eip712.Message { return eip712.Unpause{Nonce: n, Unfounded: unfounded} })
+			if err != nil {
+				return err
+			}
+			parts = append(parts, "sign the vault's unpause")
+			steps = append(steps, func(_ context.Context, x *exec) { run(x) })
+		}
+	}
+	if len(steps) == 0 {
+		return errors.New("control: nothing is paused that this asks to unpause")
+	}
+	p.plan.Summary = strings.Join(parts, " and ")
+	p.state = pauseState
+	p.run = func(ctx context.Context, x *exec) error {
+		for _, step := range steps {
+			step(ctx, x)
+		}
+		return nil
+	}
+	return nil
+}
+
+// ---- votes and proposals ---------------------------------------------------------------------
+
+func saveVote(x *exec, what string, id uint64, yes bool) {
+	text, _ := json.Marshal(yesNo(yes))
+	if err := x.e.Store.PutReport(voteReport(what, id), text); err != nil {
+		x.res.Note = "the vote was sent; the store did not note it: " + err.Error()
+	}
+}
+
+func yesNo(yes bool) string {
+	if yes {
+		return "yes"
+	}
+	return "no"
+}
+
+func (s *Service) voteApplication(ctx context.Context, e *loops.Env, p *prepared) error {
+	id, yes := p.plan.Op.ID, p.plan.Op.Yes
+	if e.Ten.Tally == nil {
+		return errors.New("control: no Tally")
+	}
+	a, ok, err := e.Ten.Tally.Application(ctx, id)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	p.plan.Summary = fmt.Sprintf("vote %s on application %d", yesNo(yes), id)
+	if !ok {
+		p.warn("Tally holds no application %d", id)
+	} else {
+		p.plan.Summary += fmt.Sprintf(" (%d yes, %d no so far)", a.YesVoters, a.No)
+	}
+	if rec, found, err := ownRecord(ctx, e); err == nil && found && rec.ID == id {
+		p.warn("this is your own application: the contract refuses the vote")
+	}
+	p.state = func(ctx context.Context, e *loops.Env) (string, error) {
+		a, ok, err := e.Ten.Tally.Application(ctx, id)
+		return fmt.Sprint(ok, a.Status, a.Decided), err
+	}
+	p.plain("Tally", "voteApplication", func(ctx context.Context, x *exec) (string, error) {
+		if err := x.e.Ten.Tally.VoteApplication(ctx, id, yes); err != nil {
+			return "", err
+		}
+		saveVote(x, "application", id, yes)
+		return "", nil
+	}, strconv.FormatUint(id, 10), yesNo(yes))
+	return nil
+}
+
+// proposalOf reads a proposal, sets the plan's state on its status and warns what the vault would say of it.
+func (p *prepared) proposalOf(ctx context.Context, e *loops.Env, id uint64) (contracts.Proposal, error) {
+	if e.Ten.Gov == nil {
+		return contracts.Proposal{}, errors.New("control: no Gov")
+	}
+	prop, ok, err := e.Ten.Gov.Proposal(ctx, id)
+	if err != nil {
+		return prop, fmt.Errorf("control: %w", err)
+	}
+	p.state = func(ctx context.Context, e *loops.Env) (string, error) {
+		prop, ok, err := e.Ten.Gov.Proposal(ctx, id)
+		return fmt.Sprint(ok, prop.Status), err
+	}
+	if !ok {
+		p.warn("Gov holds no proposal %d", id)
+		return prop, nil
+	}
+	p.vaultWarnings(ctx, e, prop.Kind, prop.Value, id)
+	return prop, nil
+}
+
+func (p *prepared) vaultWarnings(ctx context.Context, e *loops.Env, kind, value string, proposal uint64) {
+	warnings, err := loops.VaultWarnings(ctx, e, kind, value, proposal)
+	p.plan.Warnings = append(p.plan.Warnings, warnings...)
+	if err != nil {
+		p.warn("the vault's rules were not all read: %v", err)
+	}
+}
+
+func (s *Service) voteProposal(ctx context.Context, e *loops.Env, p *prepared) error {
+	id, yes := p.plan.Op.ID, p.plan.Op.Yes
+	prop, err := p.proposalOf(ctx, e, id)
+	if err != nil {
+		return err
+	}
+	p.plan.Summary = fmt.Sprintf("vote %s on proposal %d (%s %s %s, %s)", yesNo(yes), id, prop.Kind, prop.Key,
+		prop.Value, prop.Status)
+	p.plain("Gov", "vote", func(ctx context.Context, x *exec) (string, error) {
+		answer, err := x.e.Ten.Gov.Vote(ctx, id, yes)
+		if err == nil {
+			saveVote(x, "proposal", id, yes)
+		}
+		return answer, err
+	}, strconv.FormatUint(id, 10), yesNo(yes))
+	return nil
+}
+
+func (s *Service) propose(ctx context.Context, e *loops.Env, p *prepared) error {
+	kind, key, value := p.plan.Op.ProposalKind, p.plan.Op.Key, p.plan.Op.Value
+	if e.Ten.Gov == nil || kind == "" {
+		return errors.New("control: propose needs Gov and a kind")
+	}
+	p.plan.Summary = fmt.Sprintf("propose %s %q %q", kind, key, value)
+	p.vaultWarnings(ctx, e, kind, value, loops.NoProposal)
+	if kind == "reserve" && strings.HasPrefix(value, "reimburse|") {
+		at, err := loops.ReimbursedLately(e, key)
+		switch {
+		case err != nil:
+			p.warn("whether %s was reimbursed lately was not read: %v", key, err)
+		case at != 0:
+			p.warn("a reimbursement of %s was executed on %s: Gov takes no second one for %s", key, when(at), lockDays)
+		}
+	}
+	p.plain("Gov", "propose", func(ctx context.Context, x *exec) (string, error) {
+		id, err := x.e.Ten.Gov.Propose(ctx, kind, key, value)
+		if err != nil {
+			return "", err
+		}
+		return "proposal " + strconv.FormatUint(id, 10), nil
+	}, kind, key, value)
+	return nil
+}
+
+func (s *Service) execute(ctx context.Context, e *loops.Env, p *prepared) error {
+	id := p.plan.Op.ID
+	prop, err := p.proposalOf(ctx, e, id)
+	if err != nil {
+		return err
+	}
+	p.plan.Summary = fmt.Sprintf("execute proposal %d (%s %s %s, %s)", id, prop.Kind, prop.Key, prop.Value,
+		prop.Status)
+	p.plain("Gov", "execute", func(ctx context.Context, x *exec) (string, error) {
+		return x.e.Ten.Gov.Execute(ctx, id)
+	}, strconv.FormatUint(id, 10))
+	return nil
+}
+
+func (s *Service) attachReserveList(ctx context.Context, e *loops.Env, p *prepared) error {
+	id, payload := p.plan.Op.ID, p.plan.Op.Payload
+	if e.Ten.Gov == nil || payload == "" {
+		return errors.New("control: attach-reserve-list needs Gov and a list")
+	}
+	p.plan.Summary = fmt.Sprintf("attach a list of %d bytes to proposal %d", len(payload), id)
+	p.plain("Gov", "attachReserveList", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Gov.AttachReserveList(ctx, id, payload)
+	}, strconv.FormatUint(id, 10), payload)
+	return nil
+}
+
+// ---- Exchange, Bonds, Registry ---------------------------------------------------------------
+
+func key58(s string) ([32]byte, error) {
+	b, err := base58.Decode(s)
+	if err != nil || len(b) != 32 {
+		return [32]byte{}, fmt.Errorf("control: %q is not a base58 wallet", s)
+	}
+	return [32]byte(b), nil
+}
+
+func (s *Service) deliverCS(ctx context.Context, e *loops.Env, p *prepared) error {
+	wallet := e.Self.NodeWallet
+	if p.plan.Op.Wallet != "" {
+		var err error
+		if wallet, err = key58(p.plan.Op.Wallet); err != nil {
+			return err
+		}
+	}
+	if e.Ten.Exchange == nil {
+		return errors.New("control: no Exchange")
+	}
+	v, err := e.Ten.Exchange.CsClaimable(ctx, wallet)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	p.plan.Summary = fmt.Sprintf("deliver %s CS that Exchange holds for %s", v, b58(wallet))
+	if v == 0 {
+		p.warn("Exchange holds nothing for this wallet")
+	}
+	p.state = func(ctx context.Context, e *loops.Env) (string, error) {
+		v, err := e.Ten.Exchange.CsClaimable(ctx, wallet)
+		return v.String(), err
+	}
+	p.plain("Exchange", "deliverCs", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Exchange.DeliverCs(ctx, wallet)
+	}, b58(wallet))
+	return nil
+}
+
+// bond is this node wallet's bond, and sets the plan's state on it.
+func (p *prepared) bond(ctx context.Context, e *loops.Env) (contracts.Bond, bool, error) {
+	if e.Ten.Bonds == nil {
+		return contracts.Bond{}, false, errors.New("control: no Bonds")
+	}
+	b, ok, err := e.Ten.Bonds.Bond(ctx, e.Self.NodeWallet)
+	if err != nil {
+		return b, ok, fmt.Errorf("control: %w", err)
+	}
+	p.state = bondState
+	return b, ok, nil
+}
+
+func bondState(ctx context.Context, e *loops.Env) (string, error) {
+	b, ok, err := e.Ten.Bonds.Bond(ctx, e.Self.NodeWallet)
+	return fmt.Sprint(ok, b.BindNonce, b.Locked, b.ExitNonce, b.ClearedExitNonce, b.SlashID), err
+}
+
+func (p *prepared) needsClear(b contracts.Bond, ok bool) {
+	switch {
+	case !ok:
+		p.warn("Bonds holds no bond of this node wallet")
+	case b.Locked && (b.ExitNonce < 0 || b.ClearedExitNonce != b.ExitNonce):
+		p.warn("no BondClear of this exit is applied: Bonds refuses until it is")
+	}
+}
+
+func (s *Service) withdrawBond(ctx context.Context, e *loops.Env, p *prepared) error {
+	b, ok, err := p.bond(ctx, e)
+	if err != nil {
+		return err
+	}
+	p.needsClear(b, ok)
+	p.plan.Summary = fmt.Sprintf("withdraw the bond of %s CS", b.BondCS)
+	p.plain("Bonds", "withdrawBond", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Bonds.WithdrawBond(ctx)
+	})
+	return nil
+}
+
+func (s *Service) releaseExcess(ctx context.Context, e *loops.Env, p *prepared) error {
+	b, ok, err := p.bond(ctx, e)
+	if err != nil {
+		return err
+	}
+	p.needsClear(b, ok)
+	p.plan.Summary = "release what the bond holds above what it must"
+	node := e.Self.NodeWallet
+	p.plain("Bonds", "releaseExcessBond", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Bonds.ReleaseExcessBond(ctx, node)
+	}, b58(node))
+	return nil
+}
+
+func (s *Service) withdrawDeposit(_ context.Context, e *loops.Env, p *prepared) error {
+	if e.Ten.Bonds == nil {
+		return errors.New("control: no Bonds")
+	}
+	p.plan.Summary = "withdraw the bond deposit that is not bound"
+	p.plain("Bonds", "withdrawBondDeposit", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Bonds.WithdrawBondDeposit(ctx)
+	})
+	return nil
+}
+
+func (s *Service) lockBond(ctx context.Context, e *loops.Env, p *prepared) error {
+	b, ok, err := p.bond(ctx, e)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		p.warn("Bonds holds no bond of this node wallet")
+	}
+	p.plan.Summary = fmt.Sprintf("lock the bond of %s CS: only an exit frees it", b.BondCS)
+	p.plain("Bonds", "lockBond", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Bonds.LockBond(ctx)
+	})
+	return nil
+}
+
+// record is this node wallet's Registry record, and sets the plan's state on it.
+func (p *prepared) record(ctx context.Context, e *loops.Env) (contracts.Relayer, error) {
+	rec, ok, err := ownRecord(ctx, e)
+	if err != nil {
+		return rec, err
+	}
+	if !ok {
+		return rec, errors.New("control: Registry holds no record of this node wallet")
+	}
+	p.state = func(ctx context.Context, e *loops.Env) (string, error) {
+		rec, _, err := ownRecord(ctx, e)
+		if err != nil || e.Ten.Bonds == nil {
+			return "", err
+		}
+		b, err := bondState(ctx, e)
+		return fmt.Sprint(rec.ID, rec.Status, rec.BindNonce, rec.CsReturn, rec.EvmSigner, rec.SignatureURL, b), err
+	}
+	return rec, nil
+}
+
+func (s *Service) setSignatureURL(ctx context.Context, e *loops.Env, p *prepared) error {
+	url := p.plan.Op.URL
+	rec, err := p.record(ctx, e)
+	if err != nil {
+		return err
+	}
+	if url == "" {
+		return errors.New("control: set-signature-url needs a URL")
+	}
+	p.plan.Summary = fmt.Sprintf("set the signature URL from %s to %s", rec.SignatureURL, url)
+	p.plain("Registry", "setSignatureUrl", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Registry.SetSignatureURL(ctx, url)
+	}, url)
+	return nil
+}
+
+func (s *Service) cancelApplication(ctx context.Context, e *loops.Env, p *prepared) error {
+	rec, err := p.record(ctx, e)
+	if err != nil {
+		return err
+	}
+	if rec.Status != contracts.RelayerApplied {
+		p.warn("the record is %s: only an application, 7 days old, is cancelled", statusName(rec.Status))
+	}
+	p.plan.Summary = fmt.Sprintf("cancel application %d", rec.ID)
+	p.plain("Registry", "cancelApplication", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Registry.CancelApplication(ctx)
+	})
+	return nil
+}
+
+func (s *Service) appeal(_ context.Context, e *loops.Env, p *prepared) error {
+	id := p.plan.Op.ID
+	hash, err := hexutil.Decode(p.plan.Op.Value)
+	if err != nil || len(hash) != 32 || e.Ten.Bonds == nil {
+		return errors.New("control: appeal needs Bonds and the 32-byte hash of the evidence")
+	}
+	p.plan.Summary = fmt.Sprintf("appeal against slash %d with the evidence of hash %s", id, p.plan.Op.Value)
+	p.warn("publish the evidence file itself where the voters can read it: the chain keeps only its hash")
+	p.plain("Bonds", "appeal", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Bonds.Appeal(ctx, id, [32]byte(hash))
+	}, strconv.FormatUint(id, 10), p.plan.Op.Value)
+	return nil
+}
+
+func (s *Service) returnSlash(_ context.Context, e *loops.Env, p *prepared) error {
+	id := p.plan.Op.ID
+	if e.Ten.Bonds == nil {
+		return errors.New("control: no Bonds")
+	}
+	p.plan.Summary = fmt.Sprintf("return what slash %d took, as its appeal was upheld", id)
+	p.plain("Bonds", "returnSlash", func(ctx context.Context, x *exec) (string, error) {
+		return "", x.e.Ten.Bonds.ReturnSlash(ctx, id)
+	}, strconv.FormatUint(id, 10))
+	return nil
+}
+
+// ---- what the Polygon wallet signs -----------------------------------------------------------
+
+func chainID(e *loops.Env) *big.Int { return new(big.Int).SetUint64(e.Cfg.Polygon.ChainID) }
+
+func (s *Service) leave(ctx context.Context, e *loops.Env, p *prepared) error {
+	rec, err := p.record(ctx, e)
+	if err != nil {
+		return err
+	}
+	bridge, err := key58(e.Cfg.Contracts.Registry)
+	if err != nil {
+		return err
+	}
+	noSig := p.plan.Op.NoWalletSig
+	node, nonce := e.Self.NodeWallet, rec.BindNonce
+	bond, bonded, err := e.Ten.Bonds.Bond(ctx, node)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	if !noSig && bonded && bond.BindNonce >= nonce {
+		p.warn("Bonds has taken nonce %d already (a change that did not reach Registry) and refuses a Leave with it: "+
+			"run set-return with your present wallet first", nonce)
+	}
+	p.plan.Summary = fmt.Sprintf("leave: relayer %d stops being a member", rec.ID)
+	if n := len(e.View.Copies[cert.TargetRegistry].Members); n < 3 {
+		p.warn("the set would fall below 2 members: Registry refuses")
+	}
+	if noSig {
+		p.warn("without the wallet's signature Registry takes a leave only after 90 days of inactivity")
+	} else {
+		if err := p.typed(eip712.BindDomain(chainID(e)), eip712.Leave{NodeWallet: node, ChainID: chainID(e),
+			CreditsContract: bridge, Nonce: nonce}, rec.EvmWallet); err != nil {
+			return err
+		}
+	}
+	var bondsCall PlannedCall
+	if !noSig && bonded {
+		p.call(onCredits, "Bonds", "leaveBond", b58(node), strconv.FormatUint(nonce, 10))
+		bondsCall = p.plan.Calls[len(p.plan.Calls)-1]
+	}
+	p.call(onCredits, "Registry", "leave")
+	registryCall := p.plan.Calls[len(p.plan.Calls)-1]
+	p.run = func(ctx context.Context, x *exec) error {
+		if bondsCall.Method != "" {
+			left := func() bool {
+				b, ok, err := x.e.Ten.Bonds.Bond(ctx, node)
+				return err == nil && ok && b.ExitNonce >= 0
+			}
+			ok := x.send(bondsCall, func() (string, error) {
+				err := x.e.Ten.Bonds.LeaveBond(ctx, node, nonce, x.sig)
+				if errors.Is(err, contracts.ErrRefused) && left() {
+					return "Bonds shows the exit already", nil
+				}
+				return "", err
+			})
+			if !ok {
+				return nil
+			}
+		}
+		x.send(registryCall, func() (string, error) {
+			var sig []byte
+			if !noSig {
+				sig = x.sig[:]
+			}
+			return "", x.e.Ten.Registry.Leave(ctx, sig)
+		})
+		return nil
+	}
+	return nil
+}
+
+// bindBoth is the plan of a change the wallet and the signing key sign as a Bind: Bonds first, then Registry.
+func (p *prepared) bindBoth(e *loops.Env, rec contracts.Relayer, csReturn [32]byte, signer common.Address,
+	sign func([32]byte) ([65]byte, error), method string, registry func(context.Context, *exec, [65]byte) error) error {
+	bridge, err := key58(e.Cfg.Contracts.Registry)
+	if err != nil {
+		return err
+	}
+	bind := eip712.Bind{NodeWallet: e.Self.NodeWallet, EvmWallet: rec.EvmWallet, EvmSigner: signer,
+		CsReturn: csReturn, ChainID: chainID(e), CreditsContract: bridge, Nonce: rec.BindNonce}
+	domain := eip712.BindDomain(chainID(e))
+	if err := p.typed(domain, bind, rec.EvmWallet); err != nil {
+		return err
+	}
+	signerSig, err := sign(eip712.Digest(domain, bind))
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	node := e.Self.NodeWallet
+	p.call(onCredits, "Bonds", "bindUpdate", b58(node), signer.Hex(), b58(csReturn),
+		strconv.FormatUint(bind.Nonce, 10))
+	bondsCall := p.plan.Calls[len(p.plan.Calls)-1]
+	p.call(onCredits, "Registry", method)
+	registryCall := p.plan.Calls[len(p.plan.Calls)-1]
+	p.run = func(ctx context.Context, x *exec) error {
+		shows := func() bool {
+			k, ok, err := x.e.Ten.Bonds.Key(ctx, signer)
+			b, has, berr := x.e.Ten.Bonds.Bond(ctx, node)
+			return err == nil && berr == nil && ok && has && k.NodeWallet == node && b.CsReturn == csReturn
+		}
+		ok := x.send(bondsCall, func() (string, error) {
+			err := x.e.Ten.Bonds.BindUpdate(ctx, contracts.BindArgs{NodeWallet: node, EvmWallet: rec.EvmWallet,
+				EvmSigner: signer, CsReturn: csReturn, Nonce: bind.Nonce, WalletSig: x.sig, SignerSig: signerSig[:]})
+			if errors.Is(err, contracts.ErrRefused) && shows() {
+				return "Bonds holds these values already", nil
+			}
+			return "", err
+		})
+		if ok {
+			x.send(registryCall, func() (string, error) { return "", registry(ctx, x, signerSig) })
+		}
+		return nil
+	}
+	return nil
+}
+
+func (s *Service) setReturn(ctx context.Context, e *loops.Env, p *prepared) error {
+	to, err := key58(p.plan.Op.CsReturn)
+	if err != nil {
+		return err
+	}
+	rec, err := p.record(ctx, e)
+	if err != nil {
+		return err
+	}
+	if e.Signer == nil || e.Signer.Address() != rec.EvmSigner {
+		return fmt.Errorf("control: the configured signing key is not the record's signer %s", rec.EvmSigner.Hex())
+	}
+	p.plan.Summary = fmt.Sprintf("set the CS return wallet from %s to %s", b58(rec.CsReturn), b58(to))
+	return p.bindBoth(e, rec, to, rec.EvmSigner, e.Signer.SignDigest, "setRelayerReturn",
+		func(ctx context.Context, x *exec, _ [65]byte) error {
+			return x.e.Ten.Registry.SetRelayerReturn(ctx, to, x.sig)
+		})
+}
+
+func (s *Service) rotateSigner(ctx context.Context, e *loops.Env, p *prepared) error {
+	path := p.plan.Op.NewSignerKeyFile
+	if err := keys.CheckIsolation(e.Cfg.Keys, []string{path}, uid(), s.opts.Lookup); err != nil {
+		return fmt.Errorf("control: the new key: %w", err)
+	}
+	k, err := keys.LoadECKey(path)
+	if err != nil {
+		return fmt.Errorf("control: the new key: %w", err)
+	}
+	rec, err := p.record(ctx, e)
+	if err != nil {
+		return err
+	}
+	signer := k.Address()
+	if signer == rec.EvmSigner {
+		return errors.New("control: that is the signing key the record already holds")
+	}
+	if rec.Status != contracts.RelayerActive && rec.Status != contracts.RelayerInactive {
+		p.warn("the record is %s: only an active or inactive relayer rotates its signer", statusName(rec.Status))
+	}
+	p.warn("once Registry shows the new key, set polygon.signer_key_file to %s and restart relayer run: until then "+
+		"this relayer signs with the old one", path)
+	p.plan.Summary = fmt.Sprintf("rotate the signing key from %s to %s", rec.EvmSigner.Hex(), signer.Hex())
+	return p.bindBoth(e, rec, rec.CsReturn, signer, k.SignDigest, "rotateSigner",
+		func(ctx context.Context, x *exec, signerSig [65]byte) error {
+			return x.e.Ten.Registry.RotateSigner(ctx, signer, x.sig, signerSig)
+		})
+}
+
+// ---- what the signing key publishes ----------------------------------------------------------
+
+// addresses reads the members of a vault message: at least one, none zero, none twice.
+func addresses(list []string) ([]common.Address, error) {
+	var out []common.Address
+	for _, s := range list {
+		if !common.IsHexAddress(s) || common.HexToAddress(s) == (common.Address{}) {
+			return nil, fmt.Errorf("control: %q is not a Polygon address", s)
+		}
+		out = append(out, common.HexToAddress(s))
+	}
+	slices.SortFunc(out, func(a, b common.Address) int { return bytes.Compare(a[:], b[:]) })
+	if len(out) == 0 || len(slices.Compact(slices.Clone(out))) != len(out) {
+		return nil, errors.New("control: give each address once, and at least one")
+	}
+	return out, nil
+}
+
+func (p *prepared) signVault(ctx context.Context, e *loops.Env, kind string, list []common.Address,
+	message func(uint64) eip712.Message) error {
+	var text []string
+	for _, a := range list {
+		text = append(text, a.Hex())
+	}
+	c, run, err := p.publishUpdate(ctx, e, kind, message, text...)
+	if err != nil {
+		return err
+	}
+	p.plan.Summary = fmt.Sprintf("sign %s (%s): %s", kind, c.Args[0], strings.Join(text, ", "))
+	p.state = func(ctx context.Context, e *loops.Env) (string, error) {
+		n, err := loops.NextUpdateNonce(ctx, e, kind)
+		return strconv.FormatUint(n, 10), err
+	}
+	p.run = func(_ context.Context, x *exec) error { run(x); return nil }
+	return nil
+}
+
+func (s *Service) signWhitelist(ctx context.Context, e *loops.Env, p *prepared) error {
+	list, err := addresses(p.plan.Op.Members)
+	if err != nil {
+		return err
+	}
+	return p.signVault(ctx, e, "whitelist", list,
+		func(n uint64) eip712.Message { return eip712.Whitelist{Nonce: n, Whitelist: list} })
+}
+
+func oneAddress(p *prepared) (common.Address, []common.Address, error) {
+	list, err := addresses(p.plan.Op.Members)
+	if err != nil || len(list) != 1 {
+		return common.Address{}, nil, errors.Join(errors.New("control: give one founder's address"), err)
+	}
+	return list[0], list, nil
+}
+
+func (s *Service) signRemoval(ctx context.Context, e *loops.Env, p *prepared) error {
+	founder, list, err := oneAddress(p)
+	if err != nil {
+		return err
+	}
+	return p.signVault(ctx, e, "founderremoval", list,
+		func(n uint64) eip712.Message { return eip712.FounderRemoval{Nonce: n, Founder: founder} })
+}
+
+func (s *Service) signRemovalCancel(ctx context.Context, e *loops.Env, p *prepared) error {
+	founder, list, err := oneAddress(p)
+	if err != nil {
+		return err
+	}
+	return p.signVault(ctx, e, "founderremovalcancel", list,
+		func(n uint64) eip712.Message { return eip712.FounderRemovalCancel{Nonce: n, Founder: founder} })
+}
+
+// ---- certificates ----------------------------------------------------------------------------
+
+func (s *Service) resend(ctx context.Context, e *loops.Env, p *prepared) error {
+	channel := p.plan.Op.Channel
+	if e.Pipe == nil {
+		return errors.New("control: no pipeline")
+	}
+	ctx, cancel := context.WithTimeout(ctx, readingLimit)
+	defer cancel()
+	channels, err := loops.ChannelNames(ctx, e)
+	if !slices.Contains(channels, channel) {
+		return errors.Join(fmt.Errorf("control: the getters list no channel %q; they list %s", channel,
+			strings.Join(channels, ", ")), err)
+	}
+	wanted := p.plan.Op.Keys
+	if len(wanted) == 0 {
+		if wanted, err = loops.MissingKeys(ctx, e, channel); err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+	}
+	if len(wanted) == 0 {
+		return fmt.Errorf("control: channel %s misses nothing", channel)
+	}
+	p.plan.Op.Keys = wanted
+	shown := wanted
+	if len(shown) > 10 {
+		shown = shown[:10]
+	}
+	p.plan.Summary = fmt.Sprintf("send again %d certificates of channel %s: %s", len(wanted), channel,
+		strings.Join(shown, ", "))
+	p.call(inPipeline, "pipeline", "resend", append([]string{channel}, shown...)...)
+	c := p.plan.Calls[0]
+	p.run = func(ctx context.Context, x *exec) error {
+		ctx, cancel := context.WithTimeout(ctx, readingLimit)
+		defer cancel()
+		x.send(c, func() (string, error) {
+			n, err := x.e.Pipe.Resend(ctx, channel, wanted)
+			x.res.Requeued = n
+			return fmt.Sprintf("%d queued again", n), err
+		})
+		return nil
+	}
+	return nil
+}
+
+// why runs a refused relay again on a replayed copy of the target, to show the contract's own words (Decision 36).
+func (s *Service) why(ctx context.Context, e *loops.Env, p *prepared) error {
+	typeName, key, targetName := p.plan.Op.ProposalKind, p.plan.Op.Key, p.plan.Op.Value
+	var ty cert.Type
+	var target cert.Target
+	found := false
+	for t := cert.SignerSet; t <= cert.MintOrder; t++ {
+		if strings.EqualFold(t.Name(), typeName) {
+			ty, found = t, true
+		}
+	}
+	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
+		if strings.EqualFold(t.String(), targetName) {
+			target = t
+		}
+	}
+	if !found || target == 0 || e.Pipe == nil {
+		return fmt.Errorf("control: why needs a certificate type, its key and a target contract, not %q %q", typeName,
+			targetName)
+	}
+	signed, rec, queued, err := e.Pipe.Refused(ty, key, target, e.View.Copies[target].Members)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	if !queued {
+		return fmt.Errorf("control: %s %s is not queued for %s", ty.Name(), key, target)
+	}
+	p.plan.Summary = fmt.Sprintf("%s %s at %s: %d refusals, last answer %q", ty.Name(), key, target, rec.Refusals,
+		rec.Answer)
+	replayer := s.host.Replayer()
+	if replayer == nil {
+		p.warn("this relayer has no replayer (no executor configured): the contract's words cannot be read")
+		return nil
+	}
+	method, params, err := contracts.RelayCall(signed)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	contract, err := targetKey(e, target)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, readingLimit)
+	defer cancel()
+	message, ok, err := replayer.Try(ctx, contract, e.Self.NodeWallet, method, params, e.View.NowMs)
+	switch {
+	case err != nil:
+		p.warn("the replay did not end: %v", err)
+	case ok:
+		p.plan.Summary += "; run again on the replayed contract it is taken now"
+	default:
+		p.plan.Summary += "; the contract says: " + message
+	}
+	return nil
+}
+
+func targetKey(e *loops.Env, t cert.Target) ([32]byte, error) {
+	c := e.Cfg.Contracts
+	return key58(map[cert.Target]string{cert.TargetToken: c.Token, cert.TargetCustody: c.Custody,
+		cert.TargetExchange: c.Exchange, cert.TargetRegistry: c.Registry, cert.TargetAttest: c.Attest,
+		cert.TargetTally: c.Tally, cert.TargetGov: c.Gov, cert.TargetBonds: c.Bonds, cert.TargetMint: c.Mint,
+		cert.TargetRewards: c.Rewards}[t])
+}
+
+// proveFalseClaim proves in Custody, with signatures given by hand, a claim no record matches: one that the relayer
+// could not attribute by itself.
+func (s *Service) proveFalseClaim(ctx context.Context, e *loops.Env, p *prepared) error {
+	var file publish.ClaimFile
+	if err := json.Unmarshal([]byte(p.plan.Op.Payload), &file); err != nil {
+		return errors.New("control: not a claim file")
+	}
+	claim, err := loops.ParseClaim(file)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	if len(p.plan.Op.Members) == 0 || len(p.plan.Op.Members) > 64 || e.Ten.Custody == nil {
+		return errors.New("control: give between 1 and 64 signatures")
+	}
+	records, err := e.Ten.Registry.Relayers(ctx)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	var proofs []contracts.Proof
+	var calls []PlannedCall
+	var whose []string
+	for _, text := range p.plan.Op.Members {
+		raw, err := hexutil.Decode(text)
+		if err != nil || len(raw) != 65 {
+			return errors.New("control: a signature is 65 bytes in 0x hex")
+		}
+		proof, why, err := loops.IsFalse(ctx, e, claim, [65]byte(raw))
+		if err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+		if proof == nil {
+			return fmt.Errorf("control: refused: %s", why)
+		}
+		signer, err := loops.ClaimSigner(e, claim, [65]byte(raw))
+		if err != nil {
+			return fmt.Errorf("control: %w", err)
+		}
+		who := signer.Hex() + " (no relayer's present key)"
+		for _, r := range records {
+			if r.EvmSigner == signer {
+				who = fmt.Sprintf("%s (relayer %d)", signer.Hex(), r.ID)
+			}
+		}
+		whose = append(whose, who)
+		proofs = append(proofs, *proof)
+		p.call(onCredits, "Custody", "proveFalseSignature", strconv.FormatUint(claim.WithdrawalID, 10), signer.Hex())
+		calls = append(calls, p.plan.Calls[len(p.plan.Calls)-1])
+	}
+	p.plan.Summary = fmt.Sprintf("prove that a claim of withdrawal %d for %s is false, signed by %s",
+		claim.WithdrawalID, claim.Amount, strings.Join(whose, ", "))
+	p.warn("each call is paid, whether Custody accepts it or not; a proof slashes the key's relayer")
+	p.run = func(ctx context.Context, x *exec) error {
+		for i, c := range calls {
+			x.send(c, func() (string, error) {
+				id, err := x.e.Ten.Custody.ProveFalseSignature(ctx, proofs[i])
+				if err != nil {
+					return "", err
+				}
+				return "false claim " + strconv.FormatUint(id, 10), nil
+			})
+		}
+		return nil
+	}
+	return nil
+}

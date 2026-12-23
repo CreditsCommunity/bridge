@@ -99,8 +99,8 @@ func TestSocketNeedsTheSecret(t *testing.T) {
 	if err == nil || len(f.Prepared) != 0 {
 		t.Fatal(err)
 	}
-	real, err := os.ReadFile(secret)
-	must(t, err)
+	real, rerr := os.ReadFile(secret)
+	must(t, rerr)
 	if strings.Contains(err.Error(), strings.TrimSpace(string(real))) {
 		t.Fatal("the secret is in the error")
 	}

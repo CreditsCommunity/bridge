@@ -738,7 +738,8 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 		return errors.New("this relayer (its signing key and node wallet) is not in set 0")
 	}
 	if !*yes {
-		fmt.Fprint(o.out, "A genesis is signed once and for ever. Type \"sign\" to sign: ")
+		fmt.Fprint(o.out, "Compare the genesis hash above with the other founders before you sign.\n"+
+			"A genesis is signed once and for ever. Type \"sign\" to sign: ")
 		line, _ := bufio.NewReader(o.in).ReadString('\n')
 		if strings.TrimSpace(line) != "sign" {
 			return errors.New("not confirmed: nothing was signed")

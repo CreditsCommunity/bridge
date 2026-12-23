@@ -117,7 +117,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	out := Status{Watchdog: "unknown", Alarms: s.host.Alarms(), LastCycleMs: e.View.NowMs}
+	out := Status{Watchdog: "unknown", Alarms: s.host.Alarms(), LastCycleMs: e.View.NowMs, Waits: e.Waits}
 	var failed unread
 	switch {
 	case e.WatchdogOK:

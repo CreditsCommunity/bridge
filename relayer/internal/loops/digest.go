@@ -185,6 +185,9 @@ func (e *Env) submitDigest(ctx context.Context, p uint64, file publish.DigestFil
 	if sent.Sends >= digestSends {
 		return true, e.giveUpDigest(p)
 	}
+	if !e.mirrorHolds(ctx, cert.TargetTally) {
+		return false, nil
+	}
 	// counted and marked as sent before it is, so that a restart does not send more
 	sent = digestSent{sent.Sends + 1, e.View.NowMs}
 	if err := e.putDigestSent(p, sent); err != nil {

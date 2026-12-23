@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/attest"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -88,6 +89,55 @@ func (e *Env) memberOf(t cert.Target) bool {
 	})
 }
 
+// mirrorHolds reports whether the copy at t has this relayer's current status in its mirror of Registry's records:
+// being a member is not enough, a copy refuses the calls of a member it has no record of, and the record follows by a
+// RelayerStatus. Asked with plain getters; true when it cannot be told, and after mirrorWait for the same status: a
+// contract takes a relayer whose record of any sequence it holds, so it decides.
+func (e *Env) mirrorHolds(ctx context.Context, t cert.Target) bool {
+	if e.Ten.Registry == nil {
+		return true
+	}
+	s, ok, err := e.Ten.Registry.RelayerStatus(ctx, e.Self.NodeWallet)
+	if err != nil || !ok {
+		return true
+	}
+	f, err := cert.NewRelayerStatus(s)
+	if err != nil {
+		return true
+	}
+	cd, err := e.Ten.Target(t).CertDone(ctx, cert.RelayerStatus, f.Key())
+	if err != nil || cd.State != "none" {
+		return true
+	}
+	return e.waitedFor(t, f.Key())
+}
+
+// mirrorWait is how long a status is waited for in a mirror before the calls are made anyway.
+const mirrorWait = time.Hour
+
+// waited is since when the status key has been missing from one copy's mirror.
+type waited struct {
+	Key     string `json:"key"`
+	SinceMs int64  `json:"sinceMs"`
+}
+
+// waitedFor says whether the status key has been missing at t for mirrorWait; a store that fails waits on.
+func (e *Env) waitedFor(t cert.Target, key string) bool {
+	name := "mirror/" + t.String()
+	var w waited
+	if err := e.loadReport(name, &w); err != nil {
+		e.log().Warn("mirror wait", "error", err)
+		return false
+	}
+	if w.Key != key {
+		if err := e.saveReport(name, waited{key, e.View.NowMs}); err != nil {
+			e.log().Warn("mirror wait", "error", err)
+		}
+		return false
+	}
+	return e.View.NowMs-w.SinceMs >= mirrorWait.Milliseconds()
+}
+
 // ReportsStep sends Attest the participation reports of the last 30 days, the newest first: every day nobody had
 // accepted yet, and yesterday's in any case, whose submission counts for participation. A chunk goes again, at most
 // hourly, while getAttestation does not count this relayer's slot (spec 5.9.1).
@@ -96,7 +146,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 		return nil
 	}
 	deep, ok := e.deepSeq()
-	if !ok {
+	if !ok || !e.mirrorHolds(ctx, cert.TargetAttest) {
 		return nil
 	}
 	now := e.View.NowMs
@@ -173,8 +223,9 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 	if len(st.Sent) != len(chunks) {
 		st.Sent = make([]bool, len(chunks))
 	}
+	before := st.LastMs
 	st.LastMs = now
-	counted := 0
+	counted, reached, lost := 0, 0, 0
 	for i, payload := range chunks {
 		att, err := e.Ten.Attest.Attestation(ctx, kindParticipation, d, i)
 		if err != nil {
@@ -200,12 +251,20 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 		answer, err := e.Ten.Attest.Attest(ctx, d, kindParticipation, payload, e.Version)
 		if err != nil {
 			e.log().Warn("attest: report not taken", "day", d, "chunk", i, "error", err)
+			if notSent(err) {
+				lost++
+			} else {
+				reached++
+			}
 			continue
 		}
+		reached++
 		st.Sent[i] = answer != "evicted"
 	}
 	if st.Done = counted == len(chunks); st.Done {
 		st.DoneHead = e.Health.Head
+	} else if reached == 0 && (lost > 0 || ctx.Err() != nil) {
+		st.LastMs = before // nothing left: no wait
 	}
 	return n, e.saveState(key, st)
 }

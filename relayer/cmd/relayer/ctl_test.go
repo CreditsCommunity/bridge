@@ -331,3 +331,13 @@ func TestTextFromOutsideLosesControlCharacters(t *testing.T) {
 		t.Fatalf("%q", out)
 	}
 }
+
+func TestStatusSaysWhichCheckWaits(t *testing.T) {
+	f := &controltest.Fake{StatusV: control.Status{Watchdog: "unknown",
+		Waits: []loops.Wait{{Check: "mints", SinceMs: 1_700_000_000_000, Why: "mint records at 7 of 9"}}}}
+	out, _, code := runCtl(t, f, "", "status")
+	if code != 0 {
+		t.Fatal(code)
+	}
+	has(t, out, "mints", "mint records at 7 of 9")
+}

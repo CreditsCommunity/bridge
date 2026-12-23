@@ -892,6 +892,9 @@ func (e *Env) GenesisStep(ctx context.Context) error {
 	}
 	signed := cert.Signed{Fact: f, Sigs: sigs}
 	for _, t := range pending {
+		if ctx.Err() != nil {
+			break // the targets left go out at the next step, untried
+		}
 		if t == cert.TargetBonds && len(sigs) < len(set0) && now-st.SinceMs < bondsWaitMs {
 			e.log().Info("genesis: Bonds waits for every founder's signature", "have", len(sigs), "of", len(set0))
 			continue
@@ -908,12 +911,16 @@ func (e *Env) GenesisStep(ctx context.Context) error {
 			continue
 		}
 		delete(st.Due, t)
-		st.Tries[t] = genesisTry{st.Tries[t].N + 1, now}
+		before := st.Tries[t]
+		st.Tries[t] = genesisTry{before.N + 1, now} // saved first: a crash while sending leaves it counted
 		if err := e.saveState(stateGenesisRelay, st); err != nil {
 			return err
 		}
 		r, err := e.Ten.Target(t).Relay(ctx, signed)
 		switch {
+		case notSent(err):
+			e.log().Warn("genesis: relay not sent", "target", t.String(), "error", err)
+			st.Tries[t], st.Due[t] = before, due
 		case errors.Is(err, contracts.ErrRefused):
 			e.alarm(AlarmGenesisRefused, "target", t.String(), "error", err)
 		case err != nil:
@@ -923,6 +930,13 @@ func (e *Env) GenesisStep(ctx context.Context) error {
 		}
 	}
 	return e.saveState(stateGenesisRelay, st)
+}
+
+// notSent says that err came before anything was handed to the node: the step's time had ended, or no connection was
+// made. A transaction that may have landed is credits.ErrOutcomeUnknown, whatever its cause.
+func notSent(err error) bool {
+	return err != nil && !outcomeUnknown(err) && (errors.Is(err, credits.ErrUnreachable) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
 func genesisBackOff(n int) int64 {

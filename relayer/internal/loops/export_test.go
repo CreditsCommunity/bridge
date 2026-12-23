@@ -17,3 +17,12 @@ func (e *Env) SetOpenSuspicion(on bool) { e.openSuspicion = on }
 
 // ResetMintPace lets MintHistoryStep read at once, as after its 10 minutes.
 func (e *Env) ResetMintPace() { e.mintReadMs = 0 }
+
+// ErrNotYet is the answer of a check that is not complete.
+var ErrNotYet = errNotYet
+
+// Attempt is a paid call with its wait.
+func (e *Env) Attempt(name string, call func() error) error { return e.attempt(name, call) }
+
+// AbsenceCovers is covers of an absence read at atMs, at the time nowMs.
+func AbsenceCovers(atMs, nowMs int64) bool { return mintRead{atMs, true}.covers(nowMs) }

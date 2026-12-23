@@ -1,0 +1,66 @@
+// Package scenarios are the suites of the end-to-end tests (plan Task 38).
+package scenarios
+
+import (
+	"context"
+	"fmt"
+	"runtime/debug"
+
+	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
+)
+
+// Scenario is one check of a suite; its text says what it saw.
+type Scenario struct {
+	Name string
+	Run  func(context.Context) (string, error)
+}
+
+// Result is the outcome of a scenario.
+type Result struct {
+	Name    string `json:"name"`
+	Passed  bool   `json:"passed"`
+	Details string `json:"details"`
+}
+
+// Report is what relayer-e2e writes.
+type Report struct {
+	Suite     string   `json:"suite"`
+	Passed    bool     `json:"passed"`
+	Scenarios []Result `json:"scenarios"`
+}
+
+// Suite is the scenarios of a suite over env.
+func Suite(name string, env *harness.Env) ([]Scenario, error) {
+	if name == "smoke" {
+		return smoke(env), nil
+	}
+	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke", name)
+}
+
+// Run runs the scenarios in order; those after a failed one are not run, since they would stand on a state that is not
+// there. A report passes when it has scenarios and all passed.
+func Run(ctx context.Context, suite string, list []Scenario) Report {
+	r := Report{Suite: suite, Passed: len(list) > 0}
+	for _, s := range list {
+		res := Result{Name: s.Name, Details: "not run"}
+		if r.Passed {
+			details, err := one(ctx, s)
+			res.Passed, res.Details = err == nil, details
+			if err != nil {
+				res.Details = err.Error()
+			}
+		}
+		r.Passed = r.Passed && res.Passed
+		r.Scenarios = append(r.Scenarios, res)
+	}
+	return r
+}
+
+func one(ctx context.Context, s Scenario) (details string, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v\n%s", p, debug.Stack())
+		}
+	}()
+	return s.Run(ctx)
+}

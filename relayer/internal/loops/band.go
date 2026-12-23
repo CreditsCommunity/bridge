@@ -185,6 +185,12 @@ func BandStep(ctx context.Context, e *Env) error {
 		}
 		return e.bandDone(day)
 	}
+	// before the genesis Exchange has no band: nothing is read, nothing to compare
+	if _, opened, err := e.Ten.Exchange.Genesis(ctx); err != nil {
+		return fmt.Errorf("loops: %w", err)
+	} else if !opened {
+		return nil
+	}
 	in, err := e.bandInputsOf(ctx, day)
 	if err != nil {
 		return err

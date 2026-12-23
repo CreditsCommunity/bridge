@@ -1253,6 +1253,13 @@ type changedMint struct {
 	wdMint
 	record func(uint64, contracts.MintRecord) contracts.MintRecord
 	orders bool
+	top    uint64 // one past the highest id it makes up a record for: a mint raises Mint's above
+}
+
+func (m changedMint) Window(ctx context.Context) (contracts.Window, error) {
+	w, err := m.wdMint.Window(ctx)
+	w.MintedAbove = max(w.MintedAbove, m.top)
+	return w, err
 }
 
 func (m changedMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
@@ -1274,7 +1281,7 @@ func changed(t *testing.T, orders bool, record func(uint64, contracts.MintRecord
 	c := funded(t, 3)
 	e := c.Envs[0]
 	must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
-	e.L.Ten.Mint = changedMint{e.L.Ten.Mint, record, orders}
+	e.L.Ten.Mint = changedMint{e.L.Ten.Mint, record, orders, 2}
 	return c, e
 }
 

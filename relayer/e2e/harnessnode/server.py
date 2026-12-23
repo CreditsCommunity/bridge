@@ -2,7 +2,7 @@
 """The harness node: the part of a Credits node's API the relayer uses, over the contract executor (plan Task 38).
 
     python3 relayer/e2e/harnessnode/server.py --port P --jar NAME=contract-executor.jar --jdk JDK_DIR \
-        [--block-ms 1260] [--fund B58=CS ...] [--history 200] [--work DIR]
+        [--block-ms 1260] [--fund B58=CS ...] [--history 200] [--trusted B58 ...] [--work DIR]
 
 It needs the Thrift IDL and ci/contracts/executor_harness.py of a CreditsCommunity/node checkout ($CREDITS_NODE, or node/
 at the repository root), thriftpy2, pynacl and base58. It is for tests: it listens on 127.0.0.1 unless told otherwise, has
@@ -383,6 +383,8 @@ def main(argv):
     ap.add_argument("--block-ms", type=int, default=1260)
     ap.add_argument("--fund", action="append", default=[], metavar="B58=CS", help="a wallet funded at the start")
     ap.add_argument("--history", type=int, default=200, help="empty blocks dated before today")
+    ap.add_argument("--trusted", action="append", default=[], metavar="B58",
+                    help="a wallet that was real trusted in the history blocks")
     ap.add_argument("--work", help="executor work directory (default: a temporary one)")
     a = ap.parse_args(argv)
     if len(a.jar) != 1:
@@ -402,7 +404,8 @@ def main(argv):
             signal.signal(sig, lambda *_: done.set())
         try:
             engine.start()
-            chain = blocks.Chain(engine, funds=funds, history=a.history, block_ms=a.block_ms)
+            chain = blocks.Chain(engine, funds=funds, history=a.history, block_ms=a.block_ms,
+                                 trusted=[base58.b58decode(w) for w in a.trusted])
             node = Node(chain, a.port, a.block_ms, a.host)
             node.start()
             print(f"harness node: executor {name}, listening on {a.host}:{a.port}", flush=True)

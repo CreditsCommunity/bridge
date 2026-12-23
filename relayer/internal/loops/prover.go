@@ -297,6 +297,9 @@ func (e *Env) attempt(name string, call func() error) error {
 	case errors.Is(err, contracts.ErrRefused):
 		e.log().Warn("call refused", "intent", name, "error", err)
 		err = nil
+	case notSent(err):
+		// nothing left: no try and no wait
+		return errors.Join(fmt.Errorf("loops: %s: %w", name, err), e.save(name, try))
 	case !outcomeUnknown(err):
 		return fmt.Errorf("loops: %s: %w", name, err)
 	}

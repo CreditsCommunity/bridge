@@ -172,6 +172,8 @@ type Relayer struct {
 	alarms      []string
 	lowCS       bool
 	decisionsBy *loops.Env
+	// firstWave: only Registry and Bonds are configured (firstwave.go).
+	firstWave bool
 }
 
 // task is a step of the cycle.
@@ -264,8 +266,10 @@ func New(d Deps) (*Relayer, error) {
 		return nil, errors.New("relayer: store, publisher, peers, Credits and Polygon are needed")
 	case d.Signer == nil || d.Clock == nil || d.NodeWallet == ([32]byte{}):
 		return nil, errors.New("relayer: the signer, the clock and the node wallet are needed")
-	case d.Ten.Registry == nil || d.Ten.Token == nil:
+	case d.Ten.Registry == nil || d.Ten.Token == nil && !isFirstWave(d.Cfg.Contracts):
 		return nil, errors.New("relayer: the Registry and Token contracts are needed")
+	case d.Ten.Bonds == nil && isFirstWave(d.Cfg.Contracts):
+		return nil, errors.New("relayer: the Registry and Bonds contracts are needed")
 	}
 	if d.After == nil {
 		d.After = time.After
@@ -281,7 +285,7 @@ func New(d Deps) (*Relayer, error) {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	r := &Relayer{d: d, log: log, members: map[common.Address]string{}, raised: map[string]time.Time{},
-		posted: map[string][65]byte{}, away: map[string]time.Time{}}
+		posted: map[string][65]byte{}, away: map[string]time.Time{}, firstWave: isFirstWave(d.Cfg.Contracts)}
 	r.base, r.stop = context.WithCancel(context.Background())
 	r.maySign.Store(true)
 	r.watchOnly.Store(true) // until a record of this node wallet is read
@@ -325,6 +329,11 @@ func New(d Deps) (*Relayer, error) {
 	})
 	r.now = r.newEnv("cycle", d.Ten)
 	r.wire()
+	if r.firstWave {
+		r.keepFirstWaveSteps()
+		log.Info("first wave: Registry and Bonds only; the bootstrap steps run, nothing else is signed or sent, " +
+			"and the watchdog does not run")
+	}
 	return r, nil
 }
 
@@ -481,6 +490,7 @@ func (r *Relayer) wire() {
 	submit := piped("Pipe.Submit", r.pipe.SubmitStep)
 	submit.wait, submit.limit = guardWait, guardWait
 	signs("Updates", loops.UpdatesStep)
+	plain("RelayersFile", r.writeRelayers).every = relayersEvery
 	plain("Submitter", loops.SubmitterStep)
 	prover := plain("Prover", loops.ProverStep)
 	prover.every, prover.group = proverEvery, "claims"
@@ -707,6 +717,15 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 	if err := r.probe(); err != nil {
 		return err
 	}
+	if r.firstWave {
+		read, err := r.refuseGenesis(ctx)
+		if err != nil {
+			return err
+		}
+		if !read {
+			return ctx.Err()
+		}
+	}
 	// the watchdog and the pause first: a restart check that does not end holds neither back
 	verdict := r.guard(ctx)
 	if now := r.d.Clock.Now(); ctx.Err() == nil && !r.recovered && now.Sub(r.attempted).Abs() >= recoverRetry {
@@ -732,6 +751,7 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 type verdict struct {
 	refreshed, watched, signing bool
 	watchdog                    string // ok, failing, unknown
+	waits                       []loops.Wait
 }
 
 // guard is the start of a cycle: the values, the watchdog and the pause.
@@ -752,16 +772,23 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 	r.depth = r.now.Health
 	r.mu.Unlock()
 
+	if r.firstWave {
+		return v // no watchdog and no pause: there is no Token and no vault
+	}
 	watchOnly := r.watchOnly.Load()
 	if !r.collect(r.watchdog) {
 		w := r.watchdog.env
 		w.Signer, w.Submitter, w.Ten.Token = r.d.Signer, r.d.Submitter, r.d.GuardTen.Token
 		if watchOnly {
-			w.Signer, w.Submitter, w.Ten.Token = nil, nil, readOnlyToken{r.d.GuardTen.Token}
+			w.Signer, w.Submitter = nil, nil
+			if r.d.GuardTen.Token != nil { // wrapped, a nil Token would look like one
+				w.Ten.Token = readOnlyToken{r.d.GuardTen.Token}
+			}
 		}
 		if r.run(ctx, r.watchdog) {
 			v.watched = true
 			r.now.AdoptVerdict(w)
+			v.waits = w.Waits
 			switch {
 			case w.WatchdogOK:
 				v.watchdog = "ok"
@@ -789,6 +816,8 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 
 // loops runs the steps, from the one the last cycle's budget left out.
 func (r *Relayer) loops(ctx context.Context, v verdict) {
+	// the first wave has no watchdog: its bootstrap step signs without a verdict, and no other step is scheduled
+	signing := v.signing || r.firstWave && r.recovered
 	start, from := r.d.Clock.Now(), r.resume
 	r.resume = 0
 	for n := range len(r.steps) {
@@ -801,7 +830,7 @@ func (r *Relayer) loops(ctx context.Context, v verdict) {
 		switch {
 		case !archiving && (r.watchOnly.Load() || !v.refreshed):
 			continue
-		case t.signs && !v.signing || t.vault && r.d.Vault == nil || t.queue && !r.recovered:
+		case t.signs && !signing || t.vault && r.d.Vault == nil || t.queue && !r.recovered:
 			continue
 		}
 		if n > 0 && r.d.Clock.Now().Sub(start) > cycleBudget {
@@ -876,7 +905,11 @@ func (r *Relayer) publishStatus(v verdict) {
 	timer := r.d.After(statusWait)
 	done := make(chan struct{})
 	r.status = done
-	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Version: r.d.Version, AtMs: r.now.View.NowMs}
+	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Waits: loops.Published(v.waits), Version: r.d.Version,
+		AtMs: r.now.View.NowMs}
+	if r.firstWave {
+		s.Phase = phaseFirstWave
+	}
 	if s.AtMs == 0 {
 		s.AtMs = r.d.Clock.Now().UnixMilli()
 	}
@@ -941,6 +974,11 @@ func (r *Relayer) Run(ctx context.Context) error {
 		}
 	}
 	defer r.Close()
+	if r.firstWave {
+		if _, err := r.refuseGenesis(ctx); err != nil {
+			return err
+		}
+	}
 	stopControl, err := r.serveControl(ctx)
 	if err != nil {
 		return err

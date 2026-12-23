@@ -4,6 +4,7 @@ package loops
 // slashes and what this relayer signed.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,8 +65,14 @@ type wdLedger struct {
 	DepositBlock uint64              `json:"depositBlock,omitempty"`
 	Deposits     map[uint64][32]byte `json:"deposits,omitempty"`
 	MintCursor   uint64              `json:"mintCursor,omitempty"`
-	BadMints     map[uint64]badMint  `json:"badMints,omitempty"`
-	Unverified   []uint64            `json:"unverified,omitempty"` // evicted mints no archived record shows
+	// GoodMints are the records from MintCursor on that were judged good at a safe depth: they are not read again.
+	// MintUncertain is the newest uncertain block when they were last kept.
+	GoodMints     map[uint64]goodMint `json:"goodMints,omitempty"`
+	MintUncertain int64               `json:"mintUncertain,omitempty"`
+	// MintReads is when each id from MintCursor on that is not in GoodMints was last read, and whether it had no record.
+	MintReads  map[uint64]mintRead `json:"mintReads,omitempty"`
+	BadMints   map[uint64]badMint  `json:"badMints,omitempty"`
+	Unverified []uint64            `json:"unverified,omitempty"` // evicted mints no archived record shows
 
 	// SignedSeq and SignedClaim are where the walks of what was signed go on.
 	SignedSeq   uint64                `json:"signedSeq,omitempty"`
@@ -682,6 +689,32 @@ func (r *wdRun) deposits(ctx context.Context, final uint64) error {
 	return nil
 }
 
+// goodMint is a mint record judged good: its hash, and the node's head at the reading.
+type goodMint struct {
+	Hash [32]byte `json:"hash"`
+	Head int64    `json:"head"`
+}
+
+// mintRead is one reading of a mint id: the node's time of it, and whether there was no record.
+type mintRead struct {
+	Ms     int64 `json:"ms"`
+	Absent bool  `json:"absent,omitempty"`
+}
+
+const (
+	// absenceHolds is for how long an id read without a record counts as covered, when a run's budget does not reach it.
+	// The cost: on a slow node, a forged record in such a gap is seen up to these 2 minutes later.
+	absenceHolds = 2 * time.Minute
+	// mintSpan bounds the ids from the cursor on that one run orders.
+	mintSpan = 1 << 16
+)
+
+// covers says whether the reading stands for one made now: an absence read before now, less than absenceHolds ago.
+func (m mintRead) covers(now int64) bool {
+	age := now - m.Ms
+	return m.Absent && 0 <= age && age < absenceHolds.Milliseconds()
+}
+
 // checkMints compares Mint's records with the finalized deposits: no mint without one (mint-beyond-deposits) and none
 // with other data (mint-hash), the open differing mints and the evicted records included. No mask is compared.
 func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
@@ -699,30 +732,71 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 			r.l.BadMints[m.DepositID] = badMint{m.Minted, m.Own}
 		}
 	}
-	below, err := e.Ten.Mint.MintedBelow(ctx)
+	window, err := e.Ten.Mint.Window(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// no id from above on has a record: Mint raises it at every mint
+	below, above := window.MintedBelow, window.MintedAbove
+	cursor := r.l.MintCursor
+	// a replaced block may have held another record: what was read from there on is read again
+	if u := r.h.LastUncertain; u != r.l.MintUncertain {
+		r.l.GoodMints, r.l.MintReads, r.l.MintUncertain = nil, nil, u
+	}
 	// the ids that may have been minted, read before the deposits they are compared with
 	records := map[uint64]contracts.MintRecord{}
+	fresh := map[uint64]bool{} // read now, not remembered
 	read := func(id uint64) error {
 		rec, err := e.Ten.Mint.MintRecord(ctx, id)
 		if err == nil {
-			records[id] = rec
+			records[id], fresh[id] = rec, true
+			if r.l.MintReads == nil {
+				r.l.MintReads = map[uint64]mintRead{}
+			}
+			r.l.MintReads[id] = mintRead{r.seenMs(), rec.Status == 0}
 		}
 		return err
 	}
-	top := below + mintIds
-	cursor := r.l.MintCursor
+	// the highest first: a mint beyond the deposits shows there, however slow the node is
+	if _, good := r.l.GoodMints[above-1]; above > cursor && !good {
+		if err := read(above - 1); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	// what is read is judged, so that a read that fails later, or the budget, does not lose it
-	end := min(top, cursor+wdPerRun)
 	deadline, bounded := ctx.Deadline()
 	half := time.Until(deadline) / 2
-	for start, id := time.Now(), cursor; id < end; id++ {
-		if bounded && time.Since(start) > half {
-			end, errs = id, append(errs, fmt.Errorf("%w: mint records at %d", errNotYet, id))
-		} else if err := read(id); err != nil {
-			end, errs = id, append(errs, err)
+	end := above
+	if end > cursor && end-cursor > mintSpan {
+		end = cursor + mintSpan
+		errs = append(errs, fmt.Errorf("%w: mint records from %d of %d", errNotYet, end, above))
+	}
+	var due []uint64
+	for id := cursor; id < end; id++ {
+		if g, good := r.l.GoodMints[id]; good {
+			records[id] = contracts.MintRecord{ID: id, Status: 1, Hash: g.Hash}
+		} else if !fresh[id] {
+			due = append(due, id)
+		}
+	}
+	// those never read first, then those read longest ago: a run that the budget stops leaves the latest read
+	slices.SortStableFunc(due, func(a, b uint64) int { return cmp.Compare(r.l.MintReads[a].Ms, r.l.MintReads[b].Ms) })
+	start, stopped := time.Now(), false
+	for i, id := range due {
+		if len(records) >= wdPerRun && i > 0 || bounded && time.Since(start) > half {
+			stopped = true
+		}
+		if stopped {
+			m := r.l.MintReads[id]
+			if !m.covers(r.seenMs()) {
+				errs = append(errs, fmt.Errorf("%w: mint records at %d of %d", errNotYet, id, above))
+				break
+			}
+			continue
+		}
+		if err := read(id); err != nil {
+			errs = append(errs, err)
+			break
 		}
 	}
 	final, err := r.polygon(ctx)
@@ -736,9 +810,13 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	if err := r.deposits(ctx, final); err != nil {
 		return nil, errors.Join(append(errs, err)...)
 	}
+	deep, haveDeep, err := e.deepTimeMs(ctx)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	next := cursor
 	unseen := false
-	for id := cursor; id < end; id++ {
+	for _, id := range sortedKeys(records) {
 		rec := records[id]
 		own, known := r.l.Deposits[id]
 		judged := rec.Status != 0
@@ -756,11 +834,18 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 			errs = append(errs, fmt.Errorf("%w: no deposit event of mint %d", errNotYet, id))
 		case rec.Status == 1:
 			if rec.Hash != own {
+				delete(r.l.GoodMints, id)
 				if len(r.l.BadMints) < wdBad {
 					r.l.BadMints[id] = badMint{rec.Hash, own}
 				}
 			} else {
 				delete(r.l.BadMints, id)
+				if judged && fresh[id] && haveDeep && rec.TimeMs <= deep {
+					if r.l.GoodMints == nil {
+						r.l.GoodMints = map[uint64]goodMint{}
+					}
+					r.l.GoodMints[id] = goodMint{rec.Hash, r.h.Head}
+				}
 			}
 		default: // evicted: only the archived record holds what was minted
 			h, ok, err := r.archivedMint(id)
@@ -779,16 +864,27 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 				}
 			}
 		}
-		if id == next && id < below && judged {
+		// a record that is not yet deep stays in the walk: a replaced block can still change it
+		if _, kept := r.l.GoodMints[id]; id == next && id < below && judged && (rec.Status != 1 || kept) {
 			next = id + 1
 		}
 	}
 	r.l.MintCursor = next
+	for id := range r.l.MintReads {
+		if _, good := r.l.GoodMints[id]; good || id < next {
+			delete(r.l.MintReads, id)
+		}
+	}
+	for id := range r.l.GoodMints {
+		if id < next {
+			delete(r.l.GoodMints, id)
+		}
+	}
 	// one suspected leaves when its record is read again and is absent, or the vault has passed it
 	for _, id := range sortedKeys(r.l.Beyond) {
 		if id < values.NextDepositID {
 			delete(r.l.Beyond, id)
-		} else if _, ok := records[id]; !ok || id >= end {
+		} else if _, ok := records[id]; !ok {
 			if rec, err := e.Ten.Mint.MintRecord(ctx, id); err != nil {
 				errs = append(errs, err)
 			} else if rec.Status == 0 {
@@ -806,9 +902,6 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	}
 	if len(r.l.Unverified) > 0 {
 		e.alarm(AlarmMintUnverified, "depositIds", r.l.Unverified)
-	}
-	if cursor+wdPerRun < below {
-		errs = append(errs, fmt.Errorf("%w: mints at %d of %d", errNotYet, next, below))
 	}
 	for id, m := range r.l.BadMints {
 		if rec, ok := records[id]; ok && rec.Status == 1 && rec.Hash == m.Own {

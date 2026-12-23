@@ -97,8 +97,10 @@ type Status struct {
 	Vault           *VaultStatus
 	Mint            *MintStatus
 	// OpenMints are the deposits Mint holds other data of, that no decision has closed.
-	OpenMints                        []uint64
-	Watchdog                         string // ok, failing or unknown
+	OpenMints []uint64
+	Watchdog  string // ok, failing or unknown
+	// Waits are the watchdog's checks that are not complete yet, with why; nothing is signed while there are any.
+	Waits                            []loops.Wait
 	Alarms                           []string
 	NodeCS, SubmitterPOL, WalletPOL  string
 	FeesCS24h, FeesCS7d, TimedFeesCS string

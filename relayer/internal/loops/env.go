@@ -143,11 +143,13 @@ type Env struct {
 	Peers     publish.PeerFetcher
 	Signer    *keys.ECKey
 	Clock     clock.Clock
-	Rand      *rand.Rand
-	Faults    faults.Set
-	Version   string
-	Cfg       config.Config
-	Log       *slog.Logger
+	// headReadAt is when the head of Health was read, by Clock.
+	headReadAt time.Time
+	Rand       *rand.Rand
+	Faults     faults.Set
+	Version    string
+	Cfg        config.Config
+	Log        *slog.Logger
 	// Records is filled by the archive's Step, which the cycle runs before the loops that read it.
 	// Prior, when set, is asked before a signature of a claim that the store does not hold: whether this relayer
 	// signed for the withdrawal outside the store. An error that is store.ErrConflict says it signed another claim;
@@ -169,6 +171,8 @@ type Env struct {
 	Finalized *types.Header
 	// WatchdogOK is false after Refresh; only the watchdog (spec 7.5) sets it, later in the same cycle.
 	WatchdogOK bool
+	// Waits are the checks of the last run of the watchdog that are not complete yet.
+	Waits []Wait
 	// Verdict, when set, is whether the watchdog of the present cycle passed: for a step that runs on long after
 	// the cycle that started it (review G5 M-4).
 	Verdict func() bool
@@ -243,12 +247,14 @@ func (e *Env) evmError(err error) error {
 // Refresh reads the values of a cycle. It empties them first, so that after an error none looks fresh.
 func (e *Env) Refresh(ctx context.Context) error {
 	e.View, e.Health, e.Finalized, e.WatchdogOK, e.Alarms = CycleView{}, credits.Health{}, nil, false, nil
+	e.Waits = nil
 	e.Invariant, e.Self.MemberIndex, e.openSuspicion = InvariantUnknown, nil, false
 	e.guard = guard{}
 	health, err := e.Watch.Update(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
+	read := e.Clock.Now()
 	finalized, err := e.Polygon.CommonFinalized(ctx)
 	if err != nil {
 		return e.evmError(err)
@@ -264,6 +270,7 @@ func (e *Env) Refresh(ctx context.Context) error {
 	view.NowMs = health.HeadTimeMs
 	view.Genesis = e.genesisValues(ctx)
 	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
+	e.headReadAt = read
 	if len(open) > 0 {
 		e.alarm(AlarmMintDiffers, "critical", true, "open", len(open), "depositId", open[0].DepositID)
 	}

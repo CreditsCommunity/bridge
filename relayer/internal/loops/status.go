@@ -484,7 +484,8 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 		return false, nil
 	}
 	now := e.View.NowMs
-	below, err := e.Ten.Mint.MintedBelow(ctx)
+	window, err := e.Ten.Mint.Window(ctx)
+	below := window.MintedBelow
 	if err != nil {
 		e.unreadable(err, "getter", "mintedBelow")
 		return false, nil
@@ -494,7 +495,8 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 	first := below - min(below, mintIds)
 	// a mark not seen by the last complete pass, on a record it read, was made after it
 	unbroken := b.MarksAt != 0 && now-b.MarksAt <= markLagMs
-	for id := first; id < below+mintIds; id++ {
+	top := min(window.MintedAbove, below+mintIds) // no id from above on has a record
+	for id := first; id < top; id++ {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -538,7 +540,7 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook) (complete bool, err e
 		if !unbroken {
 			b.MarksSince = now
 		}
-		b.MarksAt, b.MarksTop = now, below+mintIds
+		b.MarksAt, b.MarksTop = now, top
 	}
 	return complete, nil
 }
@@ -815,6 +817,12 @@ func (e *Env) updateStatuses(ctx context.Context, w *knownWallets) error {
 		}
 		if _, err := e.Ten.Registry.UpdateStatus(ctx, r.ID); err != nil {
 			e.log().Warn("updateStatus not made", "relayerId", r.ID, "error", err)
+			if notSent(err) {
+				delete(b.Tried, subject) // nothing left: again at the next cycle
+				if err := e.saveBook(b); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

@@ -77,9 +77,13 @@ const (
 	kindVoidShortfall = 13
 	// polygonAhead is how far a finalized Polygon block may be newer than the node's last block for the two to be
 	// compared: a node further behind would not yet show what the vault already paid.
-	polygonAhead   = 10 * time.Second
-	watchdogReport = "watchdog/state"
-	watchdogFlag   = "watchdogFailing"
+	polygonAhead = 10 * time.Second
+	// polygonStepBack is how far the watchdog goes back from the finalized block to the node's head; further than
+	// that the node is behind.
+	polygonStepBack = 2 * time.Minute
+	waitingLogEvery = time.Minute
+	watchdogReport  = "watchdog/state"
+	watchdogFlag    = "watchdogFailing"
 )
 
 // errNotYet is a check that is not complete: catching up, or a suspicion not yet at depth. No alarm, not clean.
@@ -95,6 +99,9 @@ type guard struct {
 type wdState struct {
 	// Suspects is, by check, the head at which an unconfirmed failure was first seen.
 	Suspects map[string]int64 `json:"suspects,omitempty"`
+	// Waiting are the checks last logged as waiting, and WaitingLoggedMs when.
+	Waiting         string `json:"waiting,omitempty"`
+	WaitingLoggedMs int64  `json:"waitingLoggedMs,omitempty"`
 	// Blind is, by check, since when it has not completed (node time).
 	Blind map[string]int64 `json:"blind,omitempty"`
 	// SuspectMs is, by check, the node's time when the failure of Suspects was first seen.
@@ -120,10 +127,20 @@ type wdState struct {
 	Gov       map[uint64]bool `json:"gov,omitempty"`     // decisions not yet applied everywhere
 }
 
-// aged is the first sight of one suspicion: the node's head, for depth, and its time, for Polygon's finalized block.
+// aged is the first sight of one suspicion: the node's head, for depth, and the node's time, for Polygon's finalized
+// block. Both are of the newest first sight: after an uncertain block they are taken again.
 type aged struct {
-	Head int64 `json:"head"` // counted again after an uncertain block
-	Ms   int64 `json:"ms"`   // of the first sight, and kept
+	Head  int64 `json:"head"`
+	Ms    int64 `json:"ms"`
+	First int64 `json:"first,omitempty"` // of the very first sight, and kept: how long it has waited
+}
+
+// since is when the suspicion was first seen.
+func (a aged) since() int64 {
+	if a.First == 0 {
+		return a.Ms
+	}
+	return a.First
 }
 
 // shortRange is what is kept of one refused range: the gap at the first sight, the first run that saw Token unpaused
@@ -137,12 +154,28 @@ type shortRange struct {
 	Relaxed bool  `json:"relaxed,omitempty"`
 }
 
+// Wait is a check of the watchdog that is not complete yet: since when, and why.
+type Wait struct {
+	Check   string
+	SinceMs int64
+	Why     string
+}
+
+// Published is what status.json may say of the checks that wait.
+func Published(waits []Wait) (out []publish.StatusWait) {
+	for _, w := range waits {
+		out = append(out, publish.StatusWait{Check: w.Check, SinceMs: w.SinceMs})
+	}
+	return out
+}
+
 // wdRun is one run.
 type wdRun struct {
-	e *Env
-	s wdState
-	l wdLedger
-	h credits.Health
+	waits []Wait
+	e     *Env
+	s     wdState
+	l     wdLedger
+	h     credits.Health
 	// invariant is what the run found about I1; custody and claims say that the ledger is up to date.
 	invariant InvariantState
 	custody   bool
@@ -237,7 +270,7 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 		if err != nil {
 			r.broken = append(r.broken, fmt.Errorf("loops: watchdog: %w", err))
 		}
-		r.h = h
+		r.h, e.headReadAt = h, e.Clock.Now()
 	}
 	return r
 }
@@ -246,6 +279,7 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Failure, incomplete error) {
 	e := r.e
 	errs := slices.Clone(r.broken)
+	r.waits = nil
 	for _, c := range r.checks() {
 		var found []Failure
 		var err error
@@ -266,6 +300,9 @@ func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Fa
 			if !ok || since == 0 {
 				since = now
 				r.s.Blind[c.name] = now
+			}
+			if errors.Is(err, errNotYet) && !c.alarmOnly {
+				r.waits = append(r.waits, Wait{Check: c.name, SinceMs: since, Why: err.Error()})
 			}
 			if !errors.Is(err, errNotYet) {
 				e.alarm(AlarmWatchdogUnreadable, "check", c.name, "error", err)
@@ -306,6 +343,16 @@ func (r *wdRun) save() error {
 	return errors.Join(r.e.saveReport(watchdogReport, r.s), r.e.saveReport(watchdogLedger, r.l))
 }
 
+// seenMs is the node's time of an observation made now: the head's time and what has passed here since the head was
+// read (a monotonic duration). The head alone is older than what was read after it, so a finalized block could be later
+// than it and still older than the observation.
+func (r *wdRun) seenMs() int64 {
+	if r.e.headReadAt.IsZero() {
+		return r.h.HeadTimeMs
+	}
+	return r.h.HeadTimeMs + max(0, r.e.Clock.Now().Sub(r.e.headReadAt).Milliseconds())
+}
+
 // confirmed reports that the failure of name, seen now if bad, has stood for one confirmation depth.
 func (r *wdRun) confirmed(name string, bad bool) bool {
 	if !bad {
@@ -315,7 +362,7 @@ func (r *wdRun) confirmed(name string, bad bool) bool {
 	}
 	first, ok := r.s.Suspects[name]
 	if !ok || first <= r.h.LastUncertain || first > r.h.Head {
-		r.s.Suspects[name], r.s.SuspectMs[name] = r.h.Head, r.h.HeadTimeMs
+		r.s.Suspects[name], r.s.SuspectMs[name] = r.h.Head, r.seenMs()
 		return false
 	}
 	return r.h.Head-first >= r.e.Cfg.Credits.Confirmations
@@ -349,7 +396,7 @@ func (r *wdRun) sight(name string, id uint64) (aged, bool) {
 	a, ok := r.s.Aged[name][id]
 	if ok {
 		if a.Head <= r.h.LastUncertain || a.Head > r.h.Head {
-			a.Head = r.h.Head
+			a.Head, a.First, a.Ms = r.h.Head, a.since(), r.seenMs()
 			r.s.Aged[name][id] = a
 		}
 		return a, true
@@ -360,7 +407,7 @@ func (r *wdRun) sight(name string, id uint64) (aged, bool) {
 	if r.s.Aged[name] == nil {
 		r.s.Aged[name] = map[uint64]aged{}
 	}
-	a = aged{r.h.Head, r.h.HeadTimeMs}
+	a = aged{Head: r.h.Head, Ms: r.seenMs()}
 	r.s.Aged[name][id] = a
 	return a, true
 }
@@ -388,7 +435,7 @@ func (r *wdRun) verdictIDs(name string, ids map[uint64]bool, quiet time.Duration
 		case !ok:
 		case r.overdue(a):
 			failed[id] = true
-		case r.finalAfter(a.Ms) || time.Duration(r.h.HeadTimeMs-a.Ms)*time.Millisecond >= quiet:
+		case r.finalAfter(a.Ms) || time.Duration(r.h.HeadTimeMs-a.since())*time.Millisecond >= quiet:
 			waiting = true
 		}
 	}
@@ -404,8 +451,10 @@ func (r *wdRun) verdictIDs(name string, ids map[uint64]bool, quiet time.Duration
 // finalAfter says whether the finalized block read in this check is newer than the node time ms.
 func (r *wdRun) finalAfter(ms int64) bool { return r.final != nil && int64(r.final.Time)*1000 > ms }
 
-// polygon reads the finalized block both sources agree on, after the Credits readings it is compared with, and
-// refuses one newer than the node's last block by more than polygonAhead.
+// polygon reads the finalized block both sources agree on, after the Credits readings it is compared with. The
+// comparison is with Polygon as it was at the node's head: of a finalized block newer than the head by more than
+// polygonAhead, its newest ancestor within it is taken (final too, and the same in both sources); what is left out is
+// read by a later run. A finalized block more than polygonStepBack beyond that says the node is behind.
 func (r *wdRun) polygon(ctx context.Context) (uint64, error) {
 	if r.e.Polygon == nil || r.e.Vault == nil {
 		return 0, errors.New("loops: watchdog: no vault")
@@ -414,8 +463,13 @@ func (r *wdRun) polygon(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, r.e.evmError(err)
 	}
-	if int64(h.Time)*1000 > r.h.HeadTimeMs+polygonAhead.Milliseconds() {
+	limit := r.h.HeadTimeMs + polygonAhead.Milliseconds()
+	if over := int64(h.Time)*1000 - limit; over > polygonStepBack.Milliseconds() {
 		return 0, fmt.Errorf("loops: watchdog: the node is behind Polygon's finalized block %s", h.Number)
+	} else if over > 0 {
+		if h, err = r.e.Polygon.HeaderAtOrBefore(ctx, uint64(max(limit, 0)/1000), h); err != nil {
+			return 0, r.e.evmError(err)
+		}
 	}
 	r.final = h
 	return h.Number.Uint64(), nil
@@ -464,6 +518,8 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		}
 	}
 	e.WatchdogOK = !failing && incomplete == nil
+	e.Waits = r.waits
+	r.logWaits()
 	e.openSuspicion = r.suspects()
 	if e.openSuspicion {
 		e.alarm(AlarmWithdrawalsHeld, "mints", idList(r.l.Beyond))
@@ -483,6 +539,26 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		e.log().Warn("watchdog: not complete", "error", incomplete)
 	}
 	return errors.Join(errs...)
+}
+
+// logWaits says which checks wait, when their names change and then once a minute.
+func (r *wdRun) logWaits() {
+	names := make([]string, len(r.waits))
+	for i, w := range r.waits {
+		names[i] = w.Check
+	}
+	key := strings.Join(names, ",")
+	now := r.h.HeadTimeMs
+	if key == r.s.Waiting && (key == "" || now-r.s.WaitingLoggedMs < waitingLogEvery.Milliseconds()) {
+		return
+	}
+	if key == "" {
+		r.e.log().Info("watchdog: nothing waits")
+	}
+	for _, w := range r.waits {
+		r.e.log().Info("watchdog: waiting", "check", w.Check, "sinceMs", w.SinceMs, "why", w.Why)
+	}
+	r.s.Waiting, r.s.WaitingLoggedMs = key, now
 }
 
 // suspects says whether a comparison of the money with Polygon is open: read from what is kept, so that a run that
@@ -534,7 +610,7 @@ func (r *wdRun) status(ctx context.Context, failing, complete bool) error {
 	if e.Pub == nil {
 		return nil
 	}
-	s := publish.Status{Watchdog: "ok", Version: e.Version, AtMs: r.h.HeadTimeMs}
+	s := publish.Status{Watchdog: "ok", Version: e.Version, AtMs: r.h.HeadTimeMs, Waits: Published(r.waits)}
 	switch {
 	case failing:
 		s.Watchdog = "failing"

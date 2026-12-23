@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -202,15 +203,17 @@ func TestUnsettledSubjects(t *testing.T) {
 	}
 }
 
-// paidOnly counts getConditions; hidden has no free evidence.
+// paidOnly counts getConditions; hidden has no free evidence of the candidates (own, the sender's status, stays: a
+// relayer the mirror does not hold sends nothing).
 type paidOnly struct {
 	attestAPI
 	paid   *int
 	hidden bool
+	own    string // the key prefix of the sender's RelayerStatus
 }
 
 func (a paidOnly) CertDone(ctx context.Context, ty cert.Type, key string) (contracts.CertDone, error) {
-	if a.hidden {
+	if a.hidden && !strings.HasPrefix(key, a.own) {
 		return contracts.CertDone{State: "none"}, nil
 	}
 	return a.attestAPI.CertDone(ctx, ty, key)
@@ -230,13 +233,14 @@ func TestPaidReadOnlyWhenNeeded(t *testing.T) {
 		c.atDayTime(t, 10*time.Minute)
 		e := c.Envs[0]
 		paid := new(int)
-		e.L.Ten.Attest = paidOnly{e.L.Ten.Attest, paid, hidden}
+		e.L.Ten.Attest = paidOnly{e.L.Ten.Attest, paid, hidden, base58Of(e.L.Self.NodeWallet) + ":"}
 		payloads, _ := c.record(0, nil)
 		e.conditions(t)
 		if len(*payloads) != 1 || !has(t, (*payloads)[0], id) || len(entries(t, (*payloads)[0])) != 5 {
 			t.Fatal(*payloads)
 		}
-		if want := map[bool]int{false: 0, true: 5}[hidden]; *paid != want {
+		// hidden: one paid read for each of the four others
+		if want := map[bool]int{false: 0, true: 4}[hidden]; *paid != want {
 			t.Fatal(hidden, *paid)
 		}
 	}

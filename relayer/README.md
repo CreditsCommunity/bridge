@@ -618,7 +618,7 @@ For tests only; none of them is part of a relayer build.
 `e2e/harnessnode/server.py` is the part of a Credits node's API the relayer uses, over one contract executor:
 
     python3 e2e/harnessnode/server.py --port 9090 --jar community=contract-executor.jar --jdk JDK_DIR \
-        --fund WALLET_B58=1000000 [--block-ms 1260] [--history 200] [--host 127.0.0.1]
+        --fund WALLET_B58=1000000 [--block-ms 1260] [--history 200] [--trusted WALLET_B58] [--host 127.0.0.1]
 
 It needs a CreditsCommunity/node checkout (`$CREDITS_NODE`, or `node/` at the repository root), `thriftpy2`, `pynacl`
 and `base58`. A contract's `TransactionsGet` rows are the node's: deploys, calls and payments with their state
@@ -626,7 +626,8 @@ and `base58`. A contract's `TransactionsGet` rows are the node's: deploys, calls
 Two answers to remember: a signed call that throws is status 1 `call to contract failed`, without the exception text;
 a getter (`forgetNewState`) that throws is status 0 with the exception's message as its value, and reading the block
 time throws in a getter (`Credits Node error: Failure: `). Why a call failed is in the node's log. Every wallet with at least 500,000 CS of incoming
-delegations is real trusted in every block. It is one producer without forks, with a constant execution fee, and it
+delegations is real trusted in every block. The history blocks, dated before today, list in
+addition the wallets named by `--trusted`. It is one producer without forks, with a constant execution fee, and it
 records the state of a call of block N in block N+1.
 
 `e2e/rpcproxy` is an `http.Handler` in front of Anvil: `New(upstream, finalityLag)` answers the tag `finalized` as
@@ -647,6 +648,22 @@ Tests (CI job `harness-node`; the executor ones are not run on a shared machine)
     go test ./e2e/rpcproxy                                              # anvil on PATH for TestProxyOnAnvil
     HARNESS_JAR=... HARNESS_JDK=... go test -tags e2enode ./e2e/harnessnode
     HARNESS_JAR=... HARNESS_JDK=... go test -tags 'e2enode replay' -run TestReplay ./e2e/harnessnode
+
+### The bridge end to end
+
+`e2e/run.sh WORK_DIR [smoke]` runs real relayer processes (built with `-tags faults`) against the ten contracts in the
+harness node and the vault on Anvil. Everything is local, with fixed test keys:
+
+    HARNESS_JAR=contract-executor.jar HARNESS_JDK=JDK_DIR CREDITS_NODE=node-checkout relayer/e2e/run.sh /tmp/e2e
+
+Use the community executor, started in its module form (executor-community-4 and later). The setup is an operator's:
+wave 1, three founders that fund, delegate, bond and apply with the relayer's commands, the first-wave relayers that
+activate the bootstrap, wave 2, the vault, `genesis-sign`, the submitters. The smoke then has one deposit minted with
+its conversion and one withdrawal recorded and claimed with the claim page's code. `WORK_DIR/e2e.json` says
+`"passed": true` and the exit code is 0 only when every scenario passed; `WORK_DIR/logs` holds what each process
+printed. `E2E_USERS=a,b,c` runs each relayer as its own OS user through `sudo -n` (CI does), so that the key isolation
+check is the real one; without it the relayers run with `insecure_same_user`. The relayers serve their files over
+https with a certificate of a test authority the harness makes. CI job `e2e-smoke` runs it on every push.
 ## Publishing and peers
 
 `internal/publish` writes the relayer's public files, serves them, and reads those of its peers. This is the

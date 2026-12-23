@@ -153,18 +153,29 @@ type Evidence struct {
 
 // Status is status.json.
 type Status struct {
-	Alarms       []string `json:"alarms"`
-	Watchdog     string   `json:"watchdog"`
-	Version      string   `json:"version"`
-	AtMs         int64    `json:"atMs"`
-	FeesCS24h    string   `json:"feesCs24h"`
-	BalanceCS    string   `json:"balanceCs"`
-	SubmitterPOL string   `json:"submitterPol"`
+	Alarms   []string `json:"alarms"`
+	Watchdog string   `json:"watchdog"`
+	// Waits are the watchdog's checks that are not complete yet; while there are any, nothing is signed.
+	Waits []StatusWait `json:"waits,omitempty"`
+	// Phase is "first wave" while only Registry and Bonds are configured, and empty otherwise.
+	Phase        string `json:"phase,omitempty"`
+	Version      string `json:"version"`
+	AtMs         int64  `json:"atMs"`
+	FeesCS24h    string `json:"feesCs24h"`
+	BalanceCS    string `json:"balanceCs"`
+	SubmitterPOL string `json:"submitterPol"`
 	// TimedReads and TimedFeesCS are the paid reads of the day (UTC) and what they cost.
 	TimedReads  int    `json:"timedReads"`
 	TimedFeesCS string `json:"timedFeesCs"`
 	// Replays are the replays running.
 	Replays []StatusReplay `json:"replays,omitempty"`
+}
+
+// StatusWait is a check of the watchdog that is not complete yet. Its reason stays in the log and in `relayer ctl
+// status`: status.json is public and an error may quote a source.
+type StatusWait struct {
+	Check   string `json:"check"`
+	SinceMs int64  `json:"sinceMs"`
 }
 
 // StatusReplay is a replay of a contract's history: how many transactions it has applied.

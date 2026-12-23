@@ -231,6 +231,7 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "mint-mismatch", atOnce: true, run: r.checkMismatch},
 		{name: "ledger", atOnce: true, run: r.checkAccounts},
 		{name: "custody", run: r.checkCustody},
+		{name: "debits", run: r.checkDebits},
 		{name: "i1", run: r.checkI1},
 		{name: "mints", run: r.checkMints},
 		{name: "orders", run: r.checkOrders},

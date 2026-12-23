@@ -95,6 +95,13 @@ type wdLedger struct {
 	NextSlash uint64            `json:"nextSlash,omitempty"`
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record
 	BadSlash  map[uint64]string `json:"badSlash,omitempty"`
+
+	// DebitAcc is the fold of Exchange's debits below DebitNext; DebitGood is Token's counter when it last agreed, and
+	// BadDebits says how it does not.
+	DebitNext uint64            `json:"debitNext,omitempty"`
+	DebitAcc  [32]byte          `json:"debitAcc"`
+	DebitGood uint64            `json:"debitGood,omitempty"`
+	BadDebits map[string]string `json:"badDebits,omitempty"`
 }
 
 type openRec struct {

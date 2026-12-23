@@ -139,3 +139,7 @@ func format(v int64) string {
 	}
 	return fmt.Sprintf("%s%d.%06d", sign, m/scale, m%scale)
 }
+
+// EssentialReads marks, in the number of a day, the count of the essential timed reads (Decision 31): they are counted
+// apart from the others.
+const EssentialReads = uint64(1) << 63

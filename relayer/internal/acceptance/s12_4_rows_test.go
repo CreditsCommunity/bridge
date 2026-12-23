@@ -45,7 +45,7 @@ func TestSpuriousPauseIsUnfounded(t *testing.T) {
 	c.N[1].restartWith("spurious-pause")
 	c.until("paused", 5, c.paused)
 	c.N[1].restartWith("")
-	c.run(10) // the relayers judge the flag by the pause they saw: they read it every five minutes
+	c.run(1) // one cycle of every relayer while the pause stands: each notes the episode
 	p, err := c.W.Token(0).Pause(ctx)
 	must(t, err)
 	if p.By != c.N[1].wallet() {

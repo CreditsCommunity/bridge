@@ -67,8 +67,8 @@ func NewTimedReader(n *credits.Node, key credits.Signer, maxFee uint16, st Timed
 	return &TimedReader{node: n, key: key, maxFee: maxFee, store: st, budget: budget, alarm: alarm}
 }
 
-// read runs a getter as a paid call. An essential read (getPause, which Token's pause needs) goes on above the budget,
-// is an urgent call of the wallet and waits for no other read. A read that was handed to the node counts, whatever it
+// read runs a getter as a paid call. An essential read (getPause, which Token's pause needs) has a count of its own:
+// it takes nothing of the others' budget, and one as large only raises the alarm, never refusing it. It is an urgent call of the wallet and waits for no other read. A read that was handed to the node counts, whatever it
 // answered.
 func (t *TimedReader) read(ctx context.Context, contract [32]byte, method string, essential bool,
 	params ...*general.Variant) (*general.Variant, error) {
@@ -83,6 +83,9 @@ func (t *TimedReader) read(ctx context.Context, contract [32]byte, method string
 		return nil, err
 	}
 	day := uint64(now / dayMs)
+	if essential {
+		day |= units.EssentialReads
+	}
 	count, _, err := t.store.TimedReads(day)
 	if err != nil {
 		return nil, fmt.Errorf("contracts: timed reads: %w", err)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +25,8 @@ const (
 	scanLimit = 2 * time.Second // of a PauseSource without a Limit
 	// lateReadEvery is the pace of the paid reads made only because the history is not read in time
 	lateReadEvery = time.Minute
+	// backlogPages bounds what one call reads of the rows a paid read passed over
+	backlogPages = 20
 
 	firstBackoff = time.Minute // after a paid read that failed, doubling
 	maxBackoff   = 15 * time.Minute
@@ -61,7 +64,13 @@ type PauseWatch struct {
 	held    map[credits.TxID]bool
 	members map[[32]byte]bool // of the last reading
 	owed    bool              // a read was called for and has not succeeded
-	readMs  int64             // the node's time at the last paid read
+	// backlog, if set, is a second range: the pass of a scan cut by its time, from backFrom up to where pos went on
+	// from after the paid read. Later calls finish it, so that the paid reads end with the flood.
+	backlog  *credits.Scanner
+	backFrom credits.Position
+	// openBehind are the calls the second range found without an outcome: their state row, when it comes, is a new row
+	openBehind map[credits.TxID]bool
+	readMs     int64 // the node's time at the last paid read
 	// after failed paid reads
 	failures  int
 	retryAtMs int64
@@ -84,7 +93,8 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 		members[m] = true
 	}
 	// a fresh scanner each time: never a pass left over from a call that failed, the newest rows come first
-	scanner := credits.Scanner{History: src.History, Contract: src.Address, MaxPages: maxHistoryPages,
+	history := &stateRows{History: src.History, of: w.openBehind}
+	scanner := credits.Scanner{History: history, Contract: src.Address, MaxPages: maxHistoryPages,
 		GiveUp: giveUpBlocks, Recent: true}
 	// only a member of the copy at the time of the call can succeed, whatever it is now
 	scanner.Want = func(r credits.ContractTx) bool {
@@ -121,6 +131,19 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 		trigger(r)
 		held[r.ID] = true
 	}
+	behind, back := w.goBack(ctx, bound)
+	for _, c := range append(behind.Early, behind.Calls...) {
+		trigger(c.ContractTx)
+	}
+	for _, r := range behind.Pending {
+		trigger(r)
+	}
+	for _, id := range history.landed {
+		if !w.seen[id] {
+			triggers = append(triggers, id)
+		}
+		delete(w.openBehind, id)
+	}
 	if scanErr != nil && len(triggers) == 0 && !w.owed {
 		return PauseState{}, scanErr
 	}
@@ -140,6 +163,31 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 			return PauseState{}, err
 		}
 		w.owed = false
+		// the read covers what the cut scan did not reach: the next one goes on from the newest row, and the rows
+		// passed over are read on the side
+		if late && w.backlog == nil {
+			scanner.History, scanner.MaxPages, scanner.TrustNode, scanner.Resync = src.History, backlogPages, true, true
+			w.backlog, w.backFrom = &scanner, w.pos
+			w.pos = credits.Position{Last: found.Newest, Approximate: true}
+		}
+	}
+	if back {
+		// a call first found open here has the range read once more: its state row may be above what was read
+		again := false
+		for _, r := range behind.Pending {
+			if !w.openBehind[r.ID] {
+				if w.openBehind == nil {
+					w.openBehind = map[credits.TxID]bool{}
+				}
+				w.openBehind[r.ID], again = true, true
+			}
+		}
+		next := *w.backlog
+		next.Reset()
+		w.backlog = nil
+		if again {
+			w.backlog, w.backFrom = &next, below(behind.Pending[0].ID)
+		}
 	}
 	if w.seen == nil {
 		w.seen = map[credits.TxID]bool{}
@@ -153,6 +201,9 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 			w.held = map[credits.TxID]bool{}
 		}
 		maps.Copy(w.held, held)
+		for _, id := range triggers {
+			w.seen[id] = true
+		}
 		return w.state.at(now), nil
 	}
 	w.members, w.held = members, held
@@ -161,19 +212,56 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 		w.pos = found.Position
 	case found.Newest == (credits.TxID{}): // nothing was read: the position stays
 	default:
-		// the read covers the rest: go on from the newest row, or from below the oldest call still open
-		last := found.Newest
+		// the read covers the rest
 		if len(found.Pending) > 0 {
-			last = credits.TxID{Seq: found.Pending[0].ID.Seq - 1}
+			w.pos = below(found.Pending[0].ID)
+		} else {
+			w.pos = credits.Position{Last: found.Newest, Approximate: true}
 		}
-		w.pos = credits.Position{Last: last, Approximate: true}
 	}
 	for id := range w.seen {
-		if id.Seq < w.pos.Last.Seq || id.Seq == w.pos.Last.Seq && id.Index <= w.pos.Last.Index {
+		// while a second range is open its calls stay known
+		if w.backlog == nil && (id.Seq < w.pos.Last.Seq || id.Seq == w.pos.Last.Seq && id.Index <= w.pos.Last.Index) {
 			delete(w.seen, id)
 		}
 	}
 	return w.state.at(now), nil
+}
+
+// stateRows notes, as a history is read, the calls of `of` whose state row says they succeeded.
+type stateRows struct {
+	History
+	of     map[credits.TxID]bool
+	landed []credits.TxID
+}
+
+func (h *stateRows) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx,
+	error) {
+	rows, err := h.History.ContractTxs(ctx, contract, offset, limit)
+	for _, r := range rows {
+		if r.Kind == credits.KindState && r.Success && h.of[r.StartTx] && !slices.Contains(h.landed, r.StartTx) {
+			h.landed = append(h.landed, r.StartTx)
+		}
+	}
+	return rows, err
+}
+
+// below is the position from which the call id is read again.
+func below(id credits.TxID) credits.Position {
+	return credits.Position{Last: credits.TxID{Seq: id.Seq - 1}, Approximate: true}
+}
+
+// goBack reads a further part of the second range; done when it is read through. A failure leaves it for later: it
+// holds nothing back.
+func (w *PauseWatch) goBack(ctx context.Context, bound func(context.Context) (context.Context,
+	context.CancelFunc)) (found credits.Scan, done bool) {
+	if w.backlog == nil {
+		return credits.Scan{}, false
+	}
+	ctx, cancel := bound(ctx)
+	defer cancel()
+	found, _ = w.backlog.Scan(ctx, w.backFrom, math.MaxInt64)
+	return found, found.Complete
 }
 
 // read makes the paid read, unless a failed one is being waited out: a call that no failed read was made for is news

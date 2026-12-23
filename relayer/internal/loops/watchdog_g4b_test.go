@@ -243,7 +243,8 @@ func TestVoidShortfallOfAnEarlierRangeOpensNothing(t *testing.T) {
 	// ids 0 to 3: the two of this range and two that will be of the next one
 	c.secondVoid(t, "0,1,2,3")
 	e := x.Envs[1]
-	watch(t, e) // pending, for this range
+	watch(t, e)  // pending, for this range
+	c.turn(t, e) // and its pause, in its turn
 	x.unpause(t)
 	x.W.RepairShortfall(1)
 	x.anyoneRelays(t)

@@ -95,8 +95,10 @@ type World struct {
 	depositor common.Address
 	addrs     map[cert.Target][32]byte
 	byWallet  map[[32]byte]int
-	set0      []cert.Member
-	versions  []string
+	// confidants are every block's.
+	confidants [][32]byte
+	set0       []cert.Member
+	versions   []string
 
 	models map[cert.Target]model
 
@@ -229,6 +231,9 @@ func NewWorld(o Options) *World {
 	w.addrs[cert.TargetRegistry] = w.bridge
 	w.Identities = identities(o.Relayers + o.Spares)
 	w.relayFees = make([]int64, len(w.Identities))
+	for i := range min(len(w.Identities), 64) {
+		w.confidants = append(w.confidants, w.Identities[i].NodeWallet)
+	}
 	for i, id := range w.Identities {
 		w.byWallet[id.NodeWallet] = i
 		w.cs[id.NodeWallet] = 1_000_000_000 // 1,000 CS

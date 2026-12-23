@@ -53,6 +53,14 @@ func (c *cluster) judged(t *testing.T, envs ...*env) {
 	watch(t, envs...)
 }
 
+// turn is another cycle of each relayer two minutes later, when whoever stands late in the pause order has had its
+// turn.
+func (c *cluster) turn(t *testing.T, envs ...*env) {
+	t.Helper()
+	c.jump(t, 2*time.Minute)
+	watch(t, envs...)
+}
+
 // failures are the failure alarms of the last watch of e.
 func failures(e *env) (out []string) {
 	for _, a := range e.L.Alarms {
@@ -296,21 +304,29 @@ func TestI1Broken(t *testing.T) {
 	}
 }
 
-func TestBurnRecordDiffers(t *testing.T) {
-	t.Parallel()
-	c := funded(t, 5)
+// falsifiedBurn burns and relays to Custody, signed by signers, a Burn that pays another address.
+func (c *wdCluster) falsifiedBurn(t *testing.T, signers ...int) uint64 {
+	t.Helper()
 	id := c.burn(t, 10*usd)
 	b, _, err := c.W.Token(0).Burn(ctx, id)
 	must(t, err)
 	f, err := cert.NewBurn(id, b.Kind, b.From, common.HexToAddress("0x9999999999999999999999999999999999999999"),
 		b.Amount, b.CreditsTo, b.Fallback)
 	must(t, err)
-	if _, err := c.W.Custody(0).Relay(ctx, c.W.Sign(f, 0, 1, 2)); err != nil {
+	if _, err := c.W.Custody(0).Relay(ctx, c.W.Sign(f, signers...)); err != nil {
 		t.Fatalf("%v (%s)", err, c.W.LastRefusal())
 	}
+	return id
+}
+
+func TestBurnRecordDiffers(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 5)
+	c.falsifiedBurn(t, 0, 1, 2)
 	e := c.Envs[4]
 	c.judged(t, e)
 	found, _ := loops.RunWatchdog(ctx, e.L)
+	c.turn(t, e)
 	i := slices.IndexFunc(found, func(f loops.Failure) bool { return f.Check == "burn-record-differs" })
 	if i < 0 || !found[i].Critical || c.pauseKind() == 0 {
 		t.Fatalf("%+v kind %d", found, c.pauseKind())
@@ -538,6 +554,7 @@ func TestEscalateOnlyCritical(t *testing.T) {
 	}
 	c.W.ForceMint(user(2), 1)
 	c.judged(t, b)
+	c.turn(t, b)
 	if c.pauseKind() != 2 {
 		t.Fatalf("%+v %v", c.W.PauseState(), b.L.Alarms)
 	}
@@ -583,6 +600,7 @@ func TestMintMismatchFullPauseAndRenewal(t *testing.T) {
 		t.Fatal(ok, why)
 	}
 	watch(t, r2)
+	c.turn(t, r2)
 	p := c.W.PauseState()
 	if p.Kind != 2 {
 		t.Fatalf("%+v %v", p, r2.L.Alarms)
@@ -665,7 +683,7 @@ func TestEvictedGenuineSlashNoAlarm(t *testing.T) {
 	real := e.L.Records
 	e.L.Records = replaying{real}
 	c.judged(t, e)
-	// the slashed member is unbonded, which pauses on its own
+	// an unjudged slash is not judged: no verdict, no failure of its own
 	if slices.Contains(checksOf(t, e), "fabricated-slash") || e.L.WatchdogOK || e.alarm(loops.AlarmWatchdogUnreadable) {
 		t.Fatalf("waiting: %v", e.L.Alarms)
 	}

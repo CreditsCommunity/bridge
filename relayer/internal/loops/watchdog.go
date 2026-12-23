@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -59,6 +60,8 @@ const (
 	AlarmWithdrawalsHeld = "withdrawals-held"
 	// AlarmShortfallVoid is critical: a shortfall is open and only alarms, for a voidShortfall to apply.
 	AlarmShortfallVoid = "shortfall-void"
+	// AlarmSlashedMemberInSet is a genuinely slashed member still in Bonds' copy: Registry has to apply its Slashed.
+	AlarmSlashedMemberInSet = "slashed-member-in-set"
 	// AlarmShortfallPast is a shortfall of Token whose range has applied since.
 	AlarmShortfallPast = "shortfall-past"
 )
@@ -89,10 +92,39 @@ const (
 // errNotYet is a check that is not complete: catching up, or a suspicion not yet at depth. No alarm, not clean.
 var errNotYet = errors.New("loops: watchdog: not complete yet")
 
-// guard is what the last run found, kept in Env for MayUnpauseToken.
+// guard is what the last run found, kept in Env for MayUnpauseToken and CanSign.
 type guard struct {
 	shortfallRead, shortfall bool
 	mismatchRead, mismatch   bool
+	// slashes are those matched with their record, kept when `unbonded` was the only failure of a complete run.
+	slashes *matchedSlashes
+}
+
+// matchedSlashes are the slash ids below next but the unmatched ones.
+type matchedSlashes struct {
+	next      uint64
+	unmatched map[uint64]bool
+}
+
+// slashMatched says that the watchdog of this cycle failed for `unbonded` alone and has matched slash id.
+func (e *Env) slashMatched(id uint64) bool {
+	m := e.guard.slashes
+	return m != nil && id < m.next && !m.unmatched[id]
+}
+
+// matched says that checkSlashes is done with slash id: its record matches, or it needs none (slashUnbound).
+func (l *wdLedger) matched(id uint64) bool {
+	_, bad := l.BadSlash[id]
+	return id < l.NextSlash && !l.Slashes[id] && !bad
+}
+
+// matchedNow is what slashMatched reads.
+func (l *wdLedger) matchedNow() *matchedSlashes {
+	m := &matchedSlashes{next: l.NextSlash, unmatched: maps.Clone(l.Slashes)}
+	for id := range l.BadSlash {
+		m.unmatched[id] = true
+	}
+	return m
 }
 
 // wdState is what the watchdog keeps between runs.
@@ -203,8 +235,9 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "mints", run: r.checkMints},
 		{name: "orders", run: r.checkOrders},
 		{name: "genesis", atOnce: true, run: r.checkGenesis},
-		{name: "bonds", atOnce: true, run: r.checkBondsHealth},
+		// fabricated-slash first: bonds reads which slashes it has matched
 		{name: "fabricated-slash", run: r.checkSlashes},
+		{name: "bonds", atOnce: true, run: r.checkBondsHealth},
 		{name: "signed-burn-removed", run: r.checkSigned},
 		{name: "copies", run: r.checkCopies},
 		{name: "records", alarmOnly: true, run: r.checkRecords},
@@ -519,6 +552,9 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		}
 	}
 	e.WatchdogOK = !failing && incomplete == nil
+	if failing && incomplete == nil && !slices.ContainsFunc(found, func(f Failure) bool { return f.Check != "unbonded" }) {
+		e.guard.slashes = r.l.matchedNow()
+	}
 	e.Waits = r.waits
 	r.logWaits()
 	e.openSuspicion = r.suspects()
@@ -894,7 +930,8 @@ func (r *wdRun) checkGenesis(ctx context.Context) ([]Failure, error) {
 }
 
 // checkBondsHealth: a member without a held, locked bond pauses at once; keys Bonds has not bound are a critical alarm,
-// and pause only from T of them on (SPEC-AMEND 7.5).
+// and pause only from T of them on (SPEC-AMEND 7.5). A genuinely slashed member stays in the copy until Registry
+// applies its Slashed: see slashedMembers.
 func (r *wdRun) checkBondsHealth(ctx context.Context) ([]Failure, error) {
 	b := r.e.Ten.Bonds
 	if b == nil {
@@ -905,9 +942,64 @@ func (r *wdRun) checkBondsHealth(ctx context.Context) ([]Failure, error) {
 		return nil, err
 	}
 	var out []Failure
-	if len(h.Unbonded) > 0 {
-		out = append(out, Failure{Check: "unbonded", Details: map[string]string{"nodeWallets": walletList(h.Unbonded)}})
+	unbonded, unjudged := r.slashedMembers(ctx, h.Unbonded)
+	if len(unbonded) > 0 {
+		out = append(out, Failure{Check: "unbonded", Details: map[string]string{"nodeWallets": walletList(unbonded)}})
 	}
+	found, err := r.unboundKeys(ctx, h)
+	return append(out, found...), errors.Join(unjudged, err)
+}
+
+// slashedInSetFor is how long a genuinely slashed member may stay in Bonds' copy before it pauses as unbonded.
+const slashedInSetFor = 24 * time.Hour
+
+// slashedMembers are the unbonded members that fail the check. Left out are those whose slash is matched with
+// Custody's record and younger than slashedInSetFor, while they are fewer than T of the copy: T keys with nothing at
+// stake could sign anything. A slash not judged yet is neither: the error is errNotYet.
+func (r *wdRun) slashedMembers(ctx context.Context, unbonded [][32]byte) (failing [][32]byte, err error) {
+	b := r.e.Ten.Bonds
+	var out [][32]byte // left out
+	var errs []error
+	for _, w := range unbonded {
+		bond, ok, err := b.Bond(ctx, w)
+		if err != nil || !ok || bond.SlashID < 0 {
+			failing, errs = append(failing, w), append(errs, err)
+			continue
+		}
+		id := uint64(bond.SlashID)
+		s, ok, err := b.Slash(ctx, id)
+		_, bad := r.l.BadSlash[id]
+		switch {
+		case err != nil || !ok || bad:
+			failing, errs = append(failing, w), append(errs, err)
+		case r.h.HeadTimeMs == 0 || r.h.HeadTimeMs-int64(s.SlashedAt) >= slashedInSetFor.Milliseconds():
+			failing = append(failing, w)
+		case !r.l.matched(id):
+			errs = append(errs, fmt.Errorf("%w: slash %d is not matched yet", errNotYet, id))
+			continue
+		default:
+			out = append(out, w)
+		}
+		if r.l.matched(id) {
+			r.e.alarm(AlarmSlashedMemberInSet, "nodeWallet", walletList([][32]byte{w}), "slashId", id,
+				"sinceMs", s.SlashedAt)
+		}
+	}
+	if len(out) > 0 {
+		set, err := b.CopySet(ctx, -1)
+		if err == nil && len(set.Members) == 0 {
+			err = errors.New("loops: watchdog: Bonds shows no signer set")
+		}
+		if err != nil || len(out) >= cert.ThresholdsOf(len(set.Members)).T {
+			failing, errs = append(failing, out...), append(errs, err)
+		}
+	}
+	return failing, errors.Join(errs...)
+}
+
+// unboundKeys is the part of checkBondsHealth on keys Bonds has not bound.
+func (r *wdRun) unboundKeys(ctx context.Context, h contracts.BondsHealth) (out []Failure, err error) {
+	b := r.e.Ten.Bonds
 	if len(h.UnboundKeys) == 0 {
 		return out, nil
 	}

@@ -300,15 +300,21 @@ func (e *Env) Posts(ctx context.Context, i int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	rows, err := e.Credits.Node.ContractTxs(ctx, registry, 0, 2000)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, r := range rows {
-		if r.Method == "post" && r.Source == e.NodeWallet(i) && r.Success {
-			n++
+	// pages overlap: a call's outcome is read from the page that holds its state row too
+	const page, step = 100, 50
+	taken := map[credits.TxID]bool{}
+	for offset := int64(0); ; offset += step {
+		rows, err := e.Credits.Node.ContractTxs(ctx, registry, offset, page)
+		if err != nil {
+			return 0, err
+		}
+		for _, r := range rows {
+			if r.Method == "post" && r.Source == e.NodeWallet(i) && r.Success {
+				taken[r.ID] = true
+			}
+		}
+		if len(rows) < page {
+			return len(taken), nil
 		}
 	}
-	return n, nil
 }

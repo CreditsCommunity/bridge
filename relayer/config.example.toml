@@ -10,6 +10,10 @@ node_api = "127.0.0.1:9090"
 node_key_file = "/var/lib/credits-relayer/keys/node.key"
 # Maximum fee of each Credits call, in CS (at least 0.03).
 max_fee_cs = "0.1"
+# transactions of the node wallet at once, besides the one kept for the emergency pause (1 to 32)
+max_in_flight = 8
+# how long each relayer waits for the one before it to send a certificate to Credits (0 to 60s)
+submit_turn = "15s"
 # Depth at which a Credits record is signed (at least 10).
 confirmations = 10
 # Alarm when the node wallet holds less CS than this.

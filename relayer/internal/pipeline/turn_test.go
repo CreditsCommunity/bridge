@@ -37,12 +37,23 @@ type traced struct {
 	want           int
 	full           chan struct{}
 	outcome        func(key string) error
+	// steps has "r" for each read before a mint (Mint's mismatch) and "s" for each mint
+	steps string
 }
 
 func newTraced(want int) *traced { return &traced{want: want, full: make(chan struct{})} }
 
+func (m *traced) Mismatch(ctx context.Context) (contracts.Mismatch, bool, error) {
+	m.mu.Lock()
+	m.steps += "r"
+	inner := m.Mint
+	m.mu.Unlock()
+	return inner.Mismatch(ctx)
+}
+
 func (m *traced) run(ctx context.Context, f cert.Fact, sigs [][65]byte) error {
 	m.mu.Lock()
+	m.steps += "s"
 	m.now++
 	m.all++
 	m.peak = max(m.peak, m.now)
@@ -73,6 +84,10 @@ func (m *traced) run(ctx context.Context, f cert.Fact, sigs [][65]byte) error {
 
 type tracedMint struct{ *traced }
 
+func (m tracedMint) Mismatch(ctx context.Context) (contracts.Mismatch, bool, error) {
+	return m.traced.Mismatch(ctx)
+}
+
 func (m tracedMint) Mint(ctx context.Context, f cert.Fact, sigs [][65]byte) error {
 	return m.traced.run(ctx, f, sigs)
 }
@@ -93,7 +108,6 @@ func TestReadyCertificatesGoTogether(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
-	n.turn = 0
 	m := trace(n, 8)
 	n.build()
 	facts := r.mints(20)
@@ -102,7 +116,7 @@ func TestReadyCertificatesGoTogether(t *testing.T) {
 		t.Fatalf("%d calls, %d together", m.all, m.peak)
 	}
 	for _, f := range facts {
-		if rec := n.state(cert.Mint, f.Key(), cert.TargetMint); rec.State != store.RelayFinal || rec.Answer != "applied" {
+		if rec := n.state(cert.Mint, f.Key(), cert.TargetMint); rec.State != store.RelayDone || rec.Answer != "applied" {
 			t.Fatalf("%s: %+v", f.Key(), rec)
 		}
 	}
@@ -112,7 +126,6 @@ func TestOneFailureDoesNotTouchTheOthers(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
-	n.turn = 0
 	m := trace(n, 8)
 	m.outcome = func(key string) error {
 		switch key {
@@ -142,7 +155,7 @@ func TestOneFailureDoesNotTouchTheOthers(t *testing.T) {
 		case "7":
 			ok = rec.State == store.RelayPending && rec.Refusals == 0
 		default:
-			ok = rec.State == store.RelayFinal && rec.Answer == "applied"
+			ok = rec.State == store.RelayDone && rec.Answer == "applied"
 		}
 		if !ok {
 			t.Fatalf("%s: %+v", f.Key(), rec)
@@ -154,7 +167,6 @@ func TestStrictChannelsGoOneByOne(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
-	n.turn = 0
 	var mu sync.Mutex
 	var keys []string
 	var now, peak int
@@ -201,7 +213,6 @@ func TestNothingGoesWithASignerSet(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
-	n.turn = 0
 	n.build()
 	facts := r.burns(1)
 	set := pipeline.Item{Fact: r.w.SignerSetFact(1, seq(3), true)}
@@ -221,6 +232,10 @@ func TestNothingGoesWithASignerSet(t *testing.T) {
 // turnRig has n relayers, one mint signed and collected by each, and who sends it first.
 func turnRig(t *testing.T, size int) (r *rig, f cert.Fact, order []int) {
 	r = newRig(t, size, 0)
+	for _, x := range r.nodes {
+		x.turn = 15 * time.Second
+		x.build()
+	}
 	f = r.mints(1)[0]
 	for _, x := range r.nodes[1:] {
 		x.collect()
@@ -344,7 +359,7 @@ func TestMaxInFlightOneIsTheOldOrder(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
-	n.turn, n.inFlight = 0, 1
+	n.inFlight = 1
 	m := trace(n, 2)
 	var mu sync.Mutex
 	var keys []string
@@ -364,8 +379,8 @@ func TestMaxInFlightOneIsTheOldOrder(t *testing.T) {
 	n.collect()
 	n.submit()
 	// one at a time, in Order: the burns first and both in the step, then the mints as first seen
-	if m.peak != 1 || r.relays(cert.Burn) != 2 || fmt.Sprint(keys) != "[0 1 2 3 4]" {
-		t.Fatal(m.peak, r.relays(cert.Burn), keys)
+	if m.peak != 1 || r.relays(cert.Burn) != 2 || fmt.Sprint(keys) != "[0 1 2 3 4]" || m.steps != "rsrsrsrsrs" {
+		t.Fatal(m.peak, r.relays(cert.Burn), keys, m.steps)
 	}
 }
 
@@ -379,7 +394,7 @@ func TestAHeldWalletSendsNoCertificate(t *testing.T) {
 	r := newRig(t, 3, 0)
 	n := r.nodes[0]
 	w := &heldWallet{until: time.Now().Add(time.Hour)}
-	n.turn, n.wallet = 0, w
+	n.wallet = w
 	n.build()
 	f := r.mints(1)[0]
 	n.submit()

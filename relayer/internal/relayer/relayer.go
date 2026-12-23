@@ -33,6 +33,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
@@ -107,6 +108,7 @@ type Deps struct {
 	Vault      evm.VaultReader // nil before genesis
 	Submitter  evm.Submitter   // nil: nothing is sent to Polygon
 	NodeWallet [32]byte
+	Wallet     control.Holder // the hold of the node wallet; nil: none
 	Signer     *keys.ECKey
 	Replayer   *archive.Replayer // nil: no record is taken from the history
 	Traces     *evm.Tracer       // of the vault's claims; nil: neither traces nor inputs are read
@@ -142,6 +144,7 @@ type Relayer struct {
 	resume int
 	// now are the values of the running cycle.
 	now       *loops.Env
+	heldUntil int64 // the end of the hold last logged, ms
 	recovered bool
 	closed    bool
 	status    chan struct{} // closed when the status being written is
@@ -325,7 +328,8 @@ func New(d Deps) (*Relayer, error) {
 			s, err := d.Chain.Sync(ctx)
 			return s.LastBlock, err
 		},
-		Prior: r.prior,
+		Prior: r.prior, MaxInFlight: d.Cfg.Credits.MaxInFlight, Turn: d.Cfg.Credits.SubmitTurn.Duration,
+		Wallet: d.Wallet,
 	})
 	r.now = r.newEnv("cycle", d.Ten)
 	r.wire()
@@ -507,6 +511,30 @@ func (r *Relayer) ControlEnv() *loops.Env {
 	return e
 }
 
+// Wallet is the hold of the node wallet, nil when there is none.
+func (r *Relayer) Wallet() control.Holder { return r.d.Wallet }
+
+// noteHold logs the start and the end of a hold and returns its end in ms, 0 when there is none.
+func (r *Relayer) noteHold() int64 {
+	if r.d.Wallet == nil {
+		return 0
+	}
+	var until int64
+	if t, held := r.d.Wallet.Held(); held {
+		until = t.UnixMilli()
+	}
+	switch {
+	case until == r.heldUntil:
+	case until != 0:
+		r.log.Warn("the node wallet is held by the operator: nothing is sent from it but Token's emergency pause",
+			"until", time.UnixMilli(until).UTC().Format(time.RFC3339))
+	default:
+		r.log.Info("the hold of the node wallet is over")
+	}
+	r.heldUntil = until
+	return until
+}
+
 // Replayer replays contracts, nil without an executor.
 func (r *Relayer) Replayer() *archive.Replayer { return r.d.Replayer }
 
@@ -616,6 +644,8 @@ func (r *Relayer) ended(t *task, o outcome) {
 	case o.err == nil:
 	case errors.Is(o.err, archive.ErrReplaying), errors.Is(o.err, archive.ErrUnverified):
 		r.log.Info("waiting for the archive", "step", t.name, "error", o.err)
+	case errors.Is(o.err, credits.ErrHeld):
+		r.log.Info("not sent: the node wallet is held", "step", t.name, "error", o.err)
 	default:
 		r.log.Error("step failed", "step", t.name, "error", o.err)
 	}
@@ -906,7 +936,7 @@ func (r *Relayer) publishStatus(v verdict) {
 	done := make(chan struct{})
 	r.status = done
 	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Waits: loops.Published(v.waits), Version: r.d.Version,
-		AtMs: r.now.View.NowMs}
+		AtMs: r.now.View.NowMs, WalletHeldUntilMs: r.noteHold()}
 	if r.firstWave {
 		s.Phase = phaseFirstWave
 	}

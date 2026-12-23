@@ -66,18 +66,20 @@ func TestSendRereadsInnerIDAfterTransportError(t *testing.T) {
 		t.Fatal(err)
 	}
 	var u *OutcomeUnknownError
-	if !errors.As(err, &u) || u.InnerID != 42 {
+	if !errors.As(err, &u) || u.InnerID != 48 {
 		t.Fatal(err)
 	}
 	if len(h.sent()) != 1 {
 		t.Fatal("a transaction of unknown outcome was resent")
 	}
-	h.setLast(42) // the first transaction landed after all
+	h.setLast(48) // the first transaction landed after all
+	pub := key.Public()
+	h.contracts = &api.TransactionsGetResult_{Status: ok(), Transactions: []*api.SealedTransaction{walletRow(pub, 48)}}
 	if _, err := n.Send(ctx, key, buildApprove); err != nil {
 		t.Fatal(err)
 	}
 	flows := h.sent()
-	if flows[len(flows)-1].ID != 43 || h.countCalls("WalletTransactionsCountGet") != 2 {
+	if flows[len(flows)-1].ID != 64 || h.countCalls("WalletTransactionsCountGet") != 2 {
 		t.Fatal(flows)
 	}
 }
@@ -94,7 +96,7 @@ func TestSendRetriesInProgressWithFreshInnerID(t *testing.T) {
 		t.Fatal("the inner id was not read again")
 	}
 	// nothing landed: the retry takes the same slot, so at most one of the two can
-	if f := h.sent(); len(f) != 2 || f[0].ID != 42 || f[1].ID != 42 {
+	if f := h.sent(); len(f) != 2 || f[0].ID != 48 || f[1].ID != 48 {
 		t.Fatal(f)
 	}
 }
@@ -103,7 +105,7 @@ func TestSendNeverSendsASecondCopyOfALandedTransaction(t *testing.T) {
 	h := newStub(t)
 	h.lastInnerID = 41
 	h.answers = []*api.TransactionFlowResult_{answer(4, "Transaction in progress: ")}
-	h.onFlow = func(int) { h.setLast(42) }
+	h.onFlow = func(int) { h.setLast(48) }
 	_, err := dial(h).Send(ctx, key, buildApprove)
 	wantUnknown(t, err)
 	if len(h.sent()) != 1 {
@@ -381,7 +383,7 @@ func TestReadSignedReturnsValueAndFee(t *testing.T) {
 		t.Fatal(v, r, err)
 	}
 	tx := h.sent()[0]
-	if tx.SmartContract.ForgetNewState || tx.ID != 4 || tx.SmartContract.Method != "getTime" {
+	if tx.SmartContract.ForgetNewState || tx.ID != 16 || tx.SmartContract.Method != "getTime" {
 		t.Fatal(tx)
 	}
 	h.answers = []*api.TransactionFlowResult_{answer(1, "call to contract failed")}

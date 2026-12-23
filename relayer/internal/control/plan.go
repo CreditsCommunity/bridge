@@ -23,6 +23,7 @@ import (
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
@@ -52,6 +53,7 @@ type prepared struct {
 	// verdict is a judgement the plan rests on, asked again when it runs; an error and nothing is sent.
 	verdict func(context.Context, *loops.Env) error
 	run     func(context.Context, *exec) error
+	clock   clock.Clock
 }
 
 func (p *prepared) call(chain, contract, method string, args ...string) {
@@ -137,6 +139,10 @@ func (s *Service) Prepare(ctx context.Context, op Op) (Plan, error) {
 		if err := build(ctx, e, p); err != nil {
 			return err
 		}
+		if err := s.refuseHeld(p); err != nil {
+			return err
+		}
+		p.clock = e.Clock
 		if p.state != nil {
 			was, err := p.state(ctx, e)
 			if err != nil {
@@ -192,6 +198,9 @@ func (s *Service) take(id string) *prepared {
 // Execute implements API.
 func (s *Service) Execute(ctx context.Context, planID string, walletSig []byte) (Result, error) {
 	var out Result
+	if p := s.peek(planID); p != nil && holds(p.plan.Op.Kind) {
+		return s.executeHold(ctx, planID)
+	}
 	err := s.host.Locked(func() error {
 		p := s.take(planID)
 		if p == nil {
@@ -214,6 +223,9 @@ func (s *Service) Execute(ctx context.Context, planID string, walletSig []byte) 
 			if now != p.was {
 				return errors.New("control: the state the plan was built on changed: prepare it again")
 			}
+		}
+		if err := s.refuseHeld(p); err != nil {
+			return err
 		}
 		x := &exec{e: e, name: "op/" + p.plan.Op.Kind + "/" + p.intentID(e)}
 		if p.plan.TypedData != nil {
@@ -238,6 +250,26 @@ func (s *Service) Execute(ctx context.Context, planID string, walletSig []byte) 
 	return out, err
 }
 
+func (s *Service) peek(id string) *prepared {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.plans[id]
+}
+
+// executeHold runs a plan of the hold, without waiting for the cycle.
+func (s *Service) executeHold(ctx context.Context, planID string) (Result, error) {
+	p := s.take(planID)
+	if p == nil {
+		return Result{}, errors.New("control: no such plan, or it was executed already: prepare it again")
+	}
+	if p.clock.Now().UnixMilli() >= p.plan.ExpiresAtMs {
+		return Result{}, errors.New("control: the plan expired: prepare it again")
+	}
+	x := &exec{}
+	err := p.run(ctx, x)
+	return x.res, err
+}
+
 func (p *prepared) intentID(e *loops.Env) string {
 	switch p.plan.Op.Kind {
 	case "vote-application", "vote-proposal", "execute", "attach-reserve-list", "appeal", "return-slash":
@@ -260,6 +292,7 @@ func (s *Service) builders() map[string]builder {
 		"sign-whitelist": s.signWhitelist, "sign-founder-removal": s.signRemoval,
 		"sign-founder-removal-cancel": s.signRemovalCancel, "resend": s.resend, "why": s.why,
 		"prove-false-claim": s.proveFalseClaim,
+		kindHold:            s.walletHold, kindRelease: s.walletRelease,
 	}
 }
 

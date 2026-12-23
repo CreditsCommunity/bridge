@@ -28,6 +28,8 @@ const (
 	minProofDepth    = 100
 	minRPCSources    = 2
 	maxSubmitDelay   = 60 * time.Second
+	maxSubmitTurn    = 60 * time.Second
+	maxInFlight      = 32 // credits.MaxInFlightLimit: the ids in flight span half of the node's window
 	maxUpdateDelay   = 120 * time.Second
 	minTimedReads    = 50
 	decisionAgeLimit = 14 * 24 * time.Hour // a decision is delivered within this (Decision 34)
@@ -86,6 +88,11 @@ type CreditsCfg struct {
 	MaxFeeCS      string `toml:"max_fee_cs"` // CS, decimal
 	Confirmations int64  `toml:"confirmations"`
 	MinBalanceCS  string `toml:"min_balance_cs"` // CS, decimal
+	// MaxInFlight is the transactions of the node wallet at once, besides the place kept for the emergency pause;
+	// 1 sends one after the other.
+	MaxInFlight int `toml:"max_in_flight"`
+	// SubmitTurn is how long each relayer waits for the one before it to send a certificate to Credits.
+	SubmitTurn Duration `toml:"submit_turn"`
 }
 
 // ContractsCfg holds the contract keys in base58. The last eight are empty
@@ -172,7 +179,8 @@ type ControlCfg struct {
 func defaults() Config {
 	d := func(v time.Duration) Duration { return Duration{v} }
 	return Config{
-		Credits: CreditsCfg{MaxFeeCS: "0.1", Confirmations: minConfirmations, MinBalanceCS: "20"},
+		Credits: CreditsCfg{MaxFeeCS: "0.1", Confirmations: minConfirmations, MinBalanceCS: "20", MaxInFlight: 8,
+			SubmitTurn: d(15 * time.Second)},
 		Polygon: PolygonCfg{LogWindow: 5000, MinSubmitterPOL: "2"},
 		Relayer: RelayerCfg{
 			CycleInterval:    d(2 * time.Second),
@@ -253,6 +261,12 @@ func (c Config) Validate() error {
 	}
 	if _, ok := parseDecimal(c.Credits.MinBalanceCS); !ok {
 		bad("credits.min_balance_cs", "not a decimal amount")
+	}
+	if n := c.Credits.MaxInFlight; n < 1 || n > maxInFlight {
+		bad("credits.max_in_flight", "must be from 1 to %d", maxInFlight)
+	}
+	if t := c.Credits.SubmitTurn.Duration; t < 0 || t > maxSubmitTurn {
+		bad("credits.submit_turn", "must be from 0 to %s", maxSubmitTurn)
 	}
 
 	c.validateContracts(bad)

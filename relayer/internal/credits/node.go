@@ -2,6 +2,7 @@ package credits
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -70,14 +72,14 @@ func (e *OutcomeUnknownError) Is(target error) bool { return target == ErrOutcom
 // Unwrap gives the cause.
 func (e *OutcomeUnknownError) Unwrap() error { return e.Err }
 
-// Node is the client of one node's Thrift API. It is safe for concurrent use:
-// sends are serialised, reads are not.
+// Node is the client of one node's Thrift API. It is safe for concurrent use; its
+// allocator bounds the sends in flight and gives each its inner id.
 type Node struct {
 	addr    string
 	timeout time.Duration
 
-	sending chan struct{} // held by the one Send in progress
-	idle    chan *conn
+	alloc *allocator
+	idle  chan *conn
 
 	retryFor, retryDelay time.Duration
 
@@ -94,7 +96,7 @@ func Dial(addr string, timeout time.Duration) *Node {
 	return &Node{
 		addr:       addr,
 		timeout:    timeout,
-		sending:    make(chan struct{}, 1),
+		alloc:      newAllocator(),
 		idle:       make(chan *conn, maxIdle),
 		retryFor:   sendRetryFor,
 		retryDelay: sendRetryDelay,
@@ -282,8 +284,8 @@ func getterValue(v *general.Variant) (*general.Variant, error) {
 	return v, nil
 }
 
-// Send builds a transaction with the next inner id of from's wallet and hands it
-// to the node. Only one Send runs at a time.
+// Send builds a transaction with an inner id of its own and hands it to the node. Up to the allocator's places are
+// in flight at once. build is called first with the id 0, to learn what the call does, and then with its id.
 //
 // It returns, in this order of certainty:
 //   - a SendResult with Code 0: the transaction landed;
@@ -292,54 +294,111 @@ func getterValue(v *general.Variant) (*general.Variant, error) {
 //   - an *OutcomeUnknownError: it may have landed, or may still;
 //   - any other error: it was not handed to the node.
 //
-// "Not synchronized" and "in progress" answers are retried for up to 120 s. The
-// inner id is read again each time; after "in progress" the retry is made only
-// while the node still gives the same id, so that at most one of the copies can
-// land.
+// "Not synchronized" and "in progress" answers are retried for up to 120 s with
+// the same id and content; after "in progress" only while the chain's last id is
+// below it, so that at most one of the copies can land. A call of a subject whose
+// earlier transaction may still land takes that transaction's id.
 func (n *Node) Send(ctx context.Context, from Signer, build func(innerID uint64) (*api.Transaction, error)) (SendResult, error) {
 	if from == nil || build == nil {
 		return SendResult{}, errors.New("credits: send without a signer or a transaction")
 	}
-	select {
-	case n.sending <- struct{}{}:
-		defer func() { <-n.sending }()
-	case <-ctx.Done():
-		return SendResult{}, ctx.Err()
+	source := from.Public()
+	probe, err := build(0)
+	if err == nil && probe != nil {
+		err = checkSend(probe, uint64(probe.ID), source)
+	} else if err == nil {
+		err = errors.New("credits: incomplete transaction")
+	}
+	if err != nil {
+		return SendResult{}, err
+	}
+	what, err := contentOf(probe)
+	if err != nil {
+		return SendResult{}, err
+	}
+	p := &place{source: source, urgent: isUrgent(ctx), subject: hex.EncodeToString(what.hash[:])}
+	if s, ok := ctx.Value(subjectKey{}).(string); ok && s != "" {
+		p.subject, p.explicit = s, true
+	}
+	if err := n.acquire(ctx, p, what); err != nil {
+		return SendResult{}, err
+	}
+	defer n.freePlace(p)
+
+	// reused: the record is of a transaction that may still land
+	rec, reused := n.openRecord(p)
+	giveBack := func() {
+		if reused {
+			n.settle(rec, store.InFlightUnknown)
+		} else if rec.ID != 0 {
+			n.drop(source, rec.ID)
+		}
+	}
+	notSent := func(err error) (SendResult, error) {
+		giveBack()
+		if reused {
+			err = &OutcomeUnknownError{InnerID: rec.ID, Err: err}
+		}
+		return SendResult{}, err
+	}
+	last, err := n.lastID(ctx, source)
+	if err != nil {
+		return notSent(err)
+	}
+	if reused {
+		f, err := n.lookUp(ctx, rec, last)
+		if err != nil {
+			return notSent(err)
+		}
+		if f == landedOrGone {
+			n.settle(rec, store.InFlightDone)
+			rec, reused = store.InFlight{}, false
+		}
+	}
+	if !reused {
+		id, err := n.newID(p, last)
+		if err != nil {
+			return SendResult{}, err
+		}
+		rec = store.InFlight{ID: id, Source: source, Subject: p.subject, AtMs: n.alloc.now().UnixMilli()}
+	}
+	tx, err := build(rec.ID)
+	if err == nil {
+		err = checkSend(tx, rec.ID, source)
+	}
+	if err != nil {
+		return notSent(err)
+	}
+	rec.Contract, rec.Method, rec.Hash, rec.State = what.contract, what.method, what.hash, store.InFlightSending
+	if err := n.put(rec); err != nil {
+		return notSent(err)
 	}
 
 	start := time.Now()
-	var pending uint64 // the inner id of a transaction of unknown outcome, 0 if none
+	handed := false // a copy of this call may be in the node's hands
+	unknown := func(err error) (SendResult, error) {
+		n.settle(rec, store.InFlightUnknown)
+		return SendResult{}, &OutcomeUnknownError{InnerID: rec.ID, Err: err}
+	}
 	// fail keeps an earlier unknown outcome from reading as a plain failure
 	fail := func(err error) (SendResult, error) {
-		if pending != 0 {
-			err = &OutcomeUnknownError{InnerID: pending, Err: err}
+		if handed {
+			return unknown(err)
 		}
-		return SendResult{}, err
+		return notSent(err)
+	}
+	// refused is an answer that says this copy had no effect
+	refused := func(r *api.TransactionFlowResult_) (SendResult, error) {
+		if reused || handed {
+			return unknown(fmt.Errorf("refused: status %d: %s", r.Status.Code, r.Status.Message))
+		}
+		n.settle(rec, store.InFlightDone)
+		return refusal(r), nil
 	}
 	for {
 		c, err := n.connect(ctx)
 		if err != nil {
 			return fail(err)
-		}
-		id, err := n.nextInnerID(ctx, c, from.Public())
-		if err != nil {
-			return fail(err)
-		}
-		if pending != 0 && id != pending {
-			n.release(c)
-			return fail(fmt.Errorf("the node's next inner id is now %d: not resent", id))
-		}
-		tx, err := build(id)
-		if err == nil {
-			err = checkSend(tx, id, from.Public())
-		}
-		if err != nil {
-			n.release(c)
-			return fail(err)
-		}
-
-		unknown := func(err error) (SendResult, error) {
-			return SendResult{}, &OutcomeUnknownError{InnerID: id, Err: err}
 		}
 		var r *api.TransactionFlowResult_
 		if err := n.call(ctx, c, flow(tx, &r)); err != nil {
@@ -356,28 +415,33 @@ func (n *Node) Send(ctx context.Context, from Signer, build func(innerID uint64)
 			if err != nil {
 				return unknown(err)
 			}
+			n.settle(rec, store.InFlightDone)
 			return res, nil
 		case code == statusInProgress || strings.Contains(message, "Transaction in progress"):
-			pending = id
+			handed = true
 		case strings.Contains(message, "not syncronized"): // refused before reaching the network
 		case strings.Contains(message, "seen before"), strings.Contains(message, "wrong Node behaviour"):
 			return unknown(fmt.Errorf("status %d: %s", code, message))
-		case pending != 0:
-			return fail(fmt.Errorf("retry refused: status %d: %s", code, message))
 		default:
-			return refusal(r), nil
+			return refused(r)
 		}
 
 		if time.Since(start)+n.retryDelay >= n.retryFor {
-			if pending != 0 {
-				return fail(fmt.Errorf("status %d: %s", code, message))
-			}
-			return refusal(r), nil
+			return refused(r)
 		}
 		select {
 		case <-time.After(n.retryDelay):
 		case <-ctx.Done():
 			return fail(ctx.Err())
+		}
+		if handed {
+			last, err := n.lastID(ctx, source)
+			if err != nil {
+				return unknown(err)
+			}
+			if last >= rec.ID {
+				return unknown(fmt.Errorf("the chain's last inner id is now %d: not resent", last))
+			}
 		}
 	}
 }

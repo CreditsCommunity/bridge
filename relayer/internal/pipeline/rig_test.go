@@ -73,7 +73,7 @@ type node struct {
 	wrapStore func(*store.Store) pipeline.Store
 	// decisions is what Gov shows (Deps.Decisions).
 	decisions func(context.Context) ([]cert.Fact, error)
-	// inFlight and turn are Deps.MaxInFlight and Deps.Turn; wallet, when not nil, is Deps.Wallet.
+	// inFlight and turn are Deps.MaxInFlight and Deps.Turn (0: the turns are not waited for); wallet, when not nil, is Deps.Wallet.
 	inFlight int
 	turn     time.Duration
 	wallet   pipeline.Wallet
@@ -91,7 +91,7 @@ func newRig(t *testing.T, n, spares int) *rig {
 	}
 	for i := range w.Identities {
 		nd := &node{r: r, i: i, dir: t.TempDir(), urls: urls, signer: &countingSigner{Signer: w.Identities[i].Signer},
-			inFlight: 8, turn: 15 * time.Second}
+			inFlight: 8}
 		nd.peers = &filePeers{r: r, self: i}
 		nd.open()
 		r.nodes = append(r.nodes, nd)

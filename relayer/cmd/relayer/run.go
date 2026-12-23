@@ -230,6 +230,9 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 	}
 
 	node := credits.Dial(cfg.Credits.NodeAPI, nodeTimeout)
+	if err := node.SetWallet(credits.WalletOptions{MaxInFlight: cfg.Credits.MaxInFlight, Store: st}); err != nil {
+		return err
+	}
 	var started atomic.Pointer[relayer.Relayer]
 	reads := mutedReads{Store: st, budget: cfg.Relayer.TimedReadsPerDay, mute: func() bool {
 		r := started.Load()
@@ -267,7 +270,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 		Peers: publish.NewPeers(cfg.Polygon.ChainID, bridge, allowHTTP),
 		Own:   publish.NewSelfPeers(cfg.Polygon.ChainID, bridge, allowHTTP),
 		Ten:   ten, GuardTen: guardTen, Chain: node, Polygon: polygon, Vault: reader, Submitter: submitter,
-		NodeWallet: nodeKey.Public(), Signer: signer, Replayer: replayer, Traces: evm.NewTracer(sources, vault, cfg.Polygon.TrustOneTraceSource, log),
+		NodeWallet: nodeKey.Public(), Wallet: node.Holder(nodeKey.Public()), Signer: signer, Replayer: replayer, Traces: evm.NewTracer(sources, vault, cfg.Polygon.TrustOneTraceSource, log),
 		Clock: clock.System{},
 		Seed:  time.Now().UnixNano(), Faults: set, Version: hash, Log: log, Isolated: isolated})
 	if err != nil {

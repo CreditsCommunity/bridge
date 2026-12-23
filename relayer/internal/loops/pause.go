@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
@@ -33,6 +34,9 @@ const (
 	// pauseScanPages bounds the reading of Token's history for this wallet's own pause.
 	pauseScanPages = 50
 )
+
+// pauseSubject keeps Token's pause to one inner id while an earlier one may still land.
+const pauseSubject = "token pause"
 
 // MayUnpauseToken says whether this relayer may approve an unpause of Token, from what the last watchdog run read.
 func MayUnpauseToken(e *Env) (bool, string) {
@@ -100,6 +104,7 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 			now = h.HeadTimeMs
 		}
 	}
+	ctx = credits.Urgent(ctx) // the pause and what it needs have their own place, also during a hold
 	me := e.Self.NodeWallet
 	p, readErr := e.Ten.Token.Pause(ctx)
 	if readErr == nil {
@@ -153,7 +158,7 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)), e.Store.SetCursor(curTokenWall, uint64(wall)))
 	_, err := e.Store.Intent(name, [32]byte{31: 1}, now)
 	errs = append(errs, err)
-	switch err = e.Ten.Token.PauseCall(ctx, reason); {
+	switch err = e.Ten.Token.PauseCall(credits.WithSubject(ctx, pauseSubject), reason); {
 	case err == nil:
 		errs = append(errs, e.Store.SetCursor(curTokenDone, uint64(now)), e.Store.SetIntentState(name, store.IntentSent))
 	case errors.Is(err, contracts.ErrRefused):

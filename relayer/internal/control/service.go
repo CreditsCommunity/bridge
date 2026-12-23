@@ -32,6 +32,8 @@ type Host interface {
 	ControlEnv() *loops.Env
 	Alarms() []string
 	Replayer() *archive.Replayer // nil: none
+	// Wallet is the hold of the node wallet; nil: none.
+	Wallet() Holder
 }
 
 // Options are what a Service takes besides its Host.
@@ -118,6 +120,11 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 	out := Status{Watchdog: "unknown", Alarms: s.host.Alarms(), LastCycleMs: e.View.NowMs, Waits: e.Waits}
+	if h := s.host.Wallet(); h != nil {
+		if until, held := h.Held(); held {
+			out.WalletHeldUntilMs = until.UnixMilli()
+		}
+	}
 	var failed unread
 	switch {
 	case e.WatchdogOK:
@@ -313,6 +320,10 @@ func (s *Service) Pending(ctx context.Context) (Pending, error) {
 	if err != nil {
 		return Pending{}, err
 	}
+	return s.pendingOf(ctx, e), nil
+}
+
+func (s *Service) pendingOf(ctx context.Context, e *loops.Env) Pending {
 	var out Pending
 	var failed unread
 	if e.Ten.Registry != nil && e.Ten.Tally != nil {
@@ -360,7 +371,7 @@ func (s *Service) Pending(ctx context.Context) (Pending, error) {
 	out.Decisions, err = loops.PendingDecisions(ctx, e)
 	failed.note("decisions", err)
 	out.Unread = failed
-	return out, nil
+	return out
 }
 
 // voteReport keeps the votes this relayer sent by the operator's command.

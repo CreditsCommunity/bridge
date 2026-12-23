@@ -18,6 +18,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -114,7 +115,7 @@ func ManualPauseToken(ctx context.Context, e *Env, reason string) error {
 		e.Store.SetCursor(curTokenWall, uint64(wall))); err != nil {
 		return err
 	}
-	if err := e.Ten.Token.PauseCall(ctx, reason); err != nil {
+	if err := e.Ten.Token.PauseCall(credits.WithSubject(credits.Urgent(ctx), pauseSubject), reason); err != nil {
 		return err
 	}
 	return e.Store.SetCursor(curTokenDone, uint64(now))

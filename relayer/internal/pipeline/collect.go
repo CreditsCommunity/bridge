@@ -492,7 +492,7 @@ func (p *Pipeline) PostStep(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ten := p.d.Ten()
-	if ten.Registry == nil {
+	if ten.Registry == nil || p.held() {
 		return nil
 	}
 	now, after := p.nowMs(), p.d.Cfg.PostAfter.Milliseconds()

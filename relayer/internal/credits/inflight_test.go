@@ -83,10 +83,7 @@ func (c *chainStub) land(id int64) bool {
 	c.stub.mu.Lock()
 	defer c.stub.mu.Unlock()
 	c.lastInnerID = max(c.lastInnerID, id)
-	pub := key.Public()
-	row := &api.SealedTransaction{ID: &api.TransactionId{PoolSeq: 1}, Trxn: &api.Transaction{
-		ID: api.TransactionInnerId(id), Source: pub[:], Target: contract[:], TimeCreation: api.Time(time.Now().UnixMilli())}}
-	c.contracts.Transactions = append([]*api.SealedTransaction{row}, c.contracts.Transactions...)
+	c.contracts.Transactions = append([]*api.SealedTransaction{walletRow(key.Public(), id)}, c.contracts.Transactions...)
 	return true
 }
 
@@ -193,11 +190,13 @@ func TestIDsAreMultiplesOf16(t *testing.T) {
 func TestResendKeepsIDAndContent(t *testing.T) {
 	h := newChain(t)
 	n := wallet(t, h.stub, 8, testStore(t, storePath(t)), nil)
-	h.failNextFlowWithDisconnect = true
-	h.decide = nil // the first is lost on the way
+	h.disconnectNext()
+	h.setDecide(nil) // the first is lost on the way
 	_, err := n.Send(ctx, key, call("approve"))
 	wantUnknown(t, err)
+	h.mu.Lock()
 	h.answers = []*api.TransactionFlowResult_{answer(4, "Transaction in progress: ")}
+	h.mu.Unlock()
 	r, err := n.Send(ctx, key, call("approve"))
 	landed(t, r, err)
 	f := h.sent()
@@ -206,7 +205,7 @@ func TestResendKeepsIDAndContent(t *testing.T) {
 		t.Fatal(f)
 	}
 	// new content of the same subject keeps the id while the first may still land
-	h.failNextFlowWithDisconnect = true
+	h.disconnectNext()
 	subject := WithSubject(ctx, "Mint|7|mint")
 	_, err = n.Send(subject, key, call("first"))
 	wantUnknown(t, err)
@@ -276,12 +275,12 @@ func TestUnknownOutcomeReadsTheChainFirst(t *testing.T) {
 	for _, itLanded := range []bool{true, false} {
 		h := newChain(t)
 		n := wallet(t, h.stub, 8, testStore(t, storePath(t)), nil)
-		inner := h.decide
-		h.decide = nil
-		h.failNextFlowWithDisconnect = true
+		inner := h.decider()
+		h.setDecide(nil)
+		h.disconnectNext()
 		_, err := n.Send(ctx, key, call("approve"))
 		wantUnknown(t, err)
-		h.decide = inner
+		h.setDecide(inner)
 		if itLanded {
 			h.land(16)
 		}
@@ -303,7 +302,7 @@ func TestUnknownOutcomeReadsTheChainFirst(t *testing.T) {
 	// nothing is sent while the chain cannot be read
 	h := newChain(t)
 	n := wallet(t, h.stub, 8, testStore(t, storePath(t)), nil)
-	h.failNextFlowWithDisconnect = true
+	h.disconnectNext()
 	_, err := n.Send(ctx, key, call("approve"))
 	wantUnknown(t, err)
 	h.land(40)
@@ -375,7 +374,7 @@ func TestBalanceBoundsTheCallsInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	// with nothing in flight the node decides
-	h.balance = &api.WalletBalanceGetResult_{Status: ok(), Balance: &general.Amount{}}
+	h.setBalance(&general.Amount{})
 	r, err = n.Send(ctx, key, call("approve"))
 	landed(t, r, err)
 }
@@ -431,8 +430,8 @@ func TestHoldWaitsForTheCallsInFlight(t *testing.T) {
 	if err := n.Holder(key.Public()).Release(); err != nil {
 		t.Fatal(err)
 	}
-	h.decide = nil
-	h.failNextFlowWithDisconnect = true
+	h.setDecide(nil)
+	h.disconnectNext()
 	_, err := n.Send(ctx, key, call("approveUnpause"))
 	wantUnknown(t, err)
 	_, unknown, err := n.Holder(key.Public()).Hold(ctx, time.Minute)
@@ -460,7 +459,7 @@ func TestHoldStopsOnlyTheNodeWallet(t *testing.T) {
 		t.Fatal(h.sent())
 	}
 	// a getter is not sent: it goes on
-	h.decide = func(*api.Transaction) *api.TransactionFlowResult_ { return value(VLong(5)) }
+	h.setDecide(func(*api.Transaction) *api.TransactionFlowResult_ { return value(VLong(5)) })
 	if v, err := n.Read(ctx, key.Public(), contract, "get"); err != nil || *v.VLong != 5 {
 		t.Fatal(v, err)
 	}
@@ -555,4 +554,37 @@ func TestHoldIsBoundedToFourHours(t *testing.T) {
 	if got, _ := w.Held(); got.After(clock.now().Add(4 * time.Hour)) {
 		t.Fatal(got)
 	}
+}
+
+// walletRow is a row of a wallet's history: its transaction with id.
+func walletRow(wallet [32]byte, id int64) *api.SealedTransaction {
+	zero := &general.Amount{}
+	return &api.SealedTransaction{ID: &api.TransactionId{PoolSeq: 1}, Trxn: &api.Transaction{ID: api.TransactionInnerId(id),
+		Source: wallet[:], Target: contract[:], Amount: zero, Balance: zero, Fee: &api.AmountCommission{},
+		TimeCreation: api.Time(time.Now().UnixMilli())}}
+}
+
+func (c *chainStub) setDecide(f func(*api.Transaction) *api.TransactionFlowResult_) {
+	c.stub.mu.Lock()
+	defer c.stub.mu.Unlock()
+	c.decide = f
+}
+
+// decider is the decide in force.
+func (c *chainStub) decider() func(*api.Transaction) *api.TransactionFlowResult_ {
+	c.stub.mu.Lock()
+	defer c.stub.mu.Unlock()
+	return c.decide
+}
+
+func (c *chainStub) disconnectNext() {
+	c.stub.mu.Lock()
+	defer c.stub.mu.Unlock()
+	c.failNextFlowWithDisconnect = true
+}
+
+func (c *chainStub) setBalance(a *general.Amount) {
+	c.stub.mu.Lock()
+	defer c.stub.mu.Unlock()
+	c.balance = &api.WalletBalanceGetResult_{Status: ok(), Balance: a}
 }

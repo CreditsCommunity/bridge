@@ -414,7 +414,8 @@ func TestApplicationSeenAgainIsNotGone(t *testing.T) {
 	gone = false
 	e.refresh(t)
 	must(t, e.Pipe.SubmitStep(ctx))
-	if s := state(); s.Answer == "gone" || s.Seq != 0 {
+	// no longer gone, and the certificate goes at once (the first in turn)
+	if s := state(); s.State != store.RelayDone || s.Answer != "applied" {
 		t.Fatalf("%+v", s)
 	}
 }

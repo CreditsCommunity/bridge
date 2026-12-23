@@ -57,7 +57,7 @@ type TimedReader struct {
 	store  TimedStore
 	budget int
 	alarm  func(name string)
-	mu     sync.Mutex
+	mu     sync.Mutex // the non-essential reads, one at a time for the budget
 }
 
 // NewTimedReader is a reader of budget reads a day; alarm (may be nil) is called with AlarmTimedReads.
@@ -67,12 +67,17 @@ func NewTimedReader(n *credits.Node, key credits.Signer, maxFee uint16, st Timed
 	return &TimedReader{node: n, key: key, maxFee: maxFee, store: st, budget: budget, alarm: alarm}
 }
 
-// read runs a getter as a paid call. An essential read (getPause) goes on above the budget. A read that was handed to
-// the node counts, whatever it answered.
+// read runs a getter as a paid call. An essential read (getPause, which Token's pause needs) goes on above the budget,
+// is an urgent call of the wallet and waits for no other read. A read that was handed to the node counts, whatever it
+// answered.
 func (t *TimedReader) read(ctx context.Context, contract [32]byte, method string, essential bool,
 	params ...*general.Variant) (*general.Variant, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	if essential {
+		ctx = credits.Urgent(ctx)
+	} else {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	}
 	now, err := blockTime(ctx, t.node)
 	if err != nil {
 		return nil, err

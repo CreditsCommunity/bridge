@@ -71,12 +71,15 @@ func maliciousMinority(e *harness.Env) []Scenario {
 		return falseClaimOfOne(ctx, e, 6)
 	})
 	return append(list,
-		Scenario{"false-burn-of-two", func(ctx context.Context) (string, error) { return falseBurnOfTwo(ctx, e, 4, 5) }},
 		Scenario{"false-credit-of-two", func(ctx context.Context) (string, error) {
 			return falseCreditOfTwo(ctx, e, 3, 4, 5)
 		}},
-		// last: the faulted relayer pauses over its own wrong data, and the clock then goes past that pause
+		// the faulted relayer pauses over its own wrong data, and the clock then goes past that pause
 		Scenario{"wrong-mint-of-one", func(ctx context.Context) (string, error) { return wrongMint(ctx, e, 5, 3, 4) }},
+		// last: whoever signed a false Burn differs from the chain for good, pauses and signs no more
+		Scenario{"false-burn-of-two", func(ctx context.Context) (string, error) {
+			return falseBurnOfTwo(ctx, e, 3, 4, 5)
+		}},
 	)
 }
 
@@ -283,8 +286,13 @@ func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string,
 		"contract; it alone paused, once; after 73 hours the order credited %s", id, i+1, others, credited), nil
 }
 
-// falseBurnOfTwo: two relayers certify a Burn to another address. Custody's record is Token's request.
-func falseBurnOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, error) {
+// falseBurnOfTwo: two relayers certify a Burn to another address. Custody's record is Token's request. Their own
+// watchdogs find a signature of theirs that no record bears out, and they pause, as any two members may; nobody honest
+// does. The held relayer comes back once the false Burn is signed.
+func falseBurnOfTwo(ctx context.Context, e *harness.Env, held int, ids ...int) (string, error) {
+	if err := e.StopRelayer(held); err != nil {
+		return "", err
+	}
 	if err := restart(e, "false-cert=Burn", ids...); err != nil {
 		return "", err
 	}
@@ -297,6 +305,12 @@ func falseBurnOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, er
 	if err != nil || !ok {
 		return "", fmt.Errorf("Token has no request %d: %v", id, err)
 	}
+	if err := signedAnother(ctx, e, cert.Burn, id, ids...); err != nil {
+		return "", err
+	}
+	if err := e.StartRelayer(held, "", ""); err != nil {
+		return "", err
+	}
 	if err := e.WaitRecorded(ctx, id); err != nil {
 		return "", err
 	}
@@ -307,10 +321,28 @@ func falseBurnOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, er
 	if w.To != to || w.To != asked.To || w.Amount != asked.Amount {
 		return "", fmt.Errorf("Custody records %s to %s, Token asked %s to %s", w.Amount, w.To, asked.Amount, asked.To)
 	}
-	if err := signedAnother(ctx, e, cert.Burn, id, ids...); err != nil {
+	var p contracts.PauseState
+	faulted := func(wallet [32]byte) bool {
+		return slices.ContainsFunc(ids, func(i int) bool { return e.NodeWallet(i) == wallet })
+	}
+	err = e.Wait(ctx, pauseBound, "the false signers to pause", func() (bool, error) {
+		p, err = e.Ten.Token.Pause(ctx)
+		return err == nil && (p.HasBy && p.By == e.NodeWallet(ids[0]) || p.HasSecond && p.Second == e.NodeWallet(ids[0])),
+			fmt.Errorf("Token level %d: %v", p.Kind, err)
+	})
+	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("withdrawal %d recorded as Token asked: %s to %s", id, w.Amount, w.To), noPause(ctx, e)
+	if p.HasBy && !faulted(p.By) || p.HasSecond && !faulted(p.Second) {
+		return "", fmt.Errorf("an honest relayer paused: by %x, second %x", p.By, p.Second)
+	}
+	for _, i := range []int{0, 1, 2, held} {
+		if line, err := criticalFailure(e, i); err != nil || line != "" {
+			return "", fmt.Errorf("honest relayer %d failed a critical check: %s %v", i+1, line, err)
+		}
+	}
+	return fmt.Sprintf("withdrawal %d recorded as Token asked: %s to %s; Token level %d, paused by the false signers "+
+		"only; no honest relayer failed a critical check", id, w.Amount, w.To, p.Kind), nil
 }
 
 // falseCreditOfTwo: two relayers certify a credit of 500,000. Exchange takes Token's. A relayer signs no credit that
@@ -375,6 +407,21 @@ func watchdogFailed(e *harness.Env, i int, check string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// criticalFailure is the first critical check relayer i's watchdog has failed, "" for none.
+func criticalFailure(e *harness.Env, i int) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, `"msg":"alarm `+loops.AlarmWatchdogFailure+`"`) &&
+			strings.Contains(line, `"critical":true`) {
+			return line, nil
+		}
+	}
+	return "", nil
 }
 
 // waitFullPause waits until Token and the vault are paused in full and each honest relayer has failed the check. It

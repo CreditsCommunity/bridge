@@ -226,7 +226,7 @@ func (e *Env) ConditionsStep(ctx context.Context) error {
 			return nil
 		}
 	}
-	if st.LastMs != 0 && now-st.LastMs < resendAfterMs {
+	if st.LastMs != 0 && now-st.LastMs < resendAfterMs || !e.mirrorHolds(ctx, cert.TargetAttest) {
 		return nil
 	}
 	st.LastMs = now
@@ -440,7 +440,8 @@ func (e *Env) VotersStep(ctx context.Context) error {
 	}
 	chunks := attest.VotersChunks(st.Verdicts)
 	if len(chunks) == 0 || st.Day+1 < today || st.LastMs != 0 && now-st.LastMs < resendAfterMs ||
-		len(st.Done) != len(chunks) || len(st.Answered) != len(chunks) || !slices.Contains(st.Done, false) {
+		len(st.Done) != len(chunks) || len(st.Answered) != len(chunks) || !slices.Contains(st.Done, false) ||
+		!e.mirrorHolds(ctx, cert.TargetTally) {
 		return nil
 	}
 	st.LastMs = now

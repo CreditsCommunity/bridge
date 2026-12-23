@@ -88,6 +88,25 @@ func (e *Env) memberOf(t cert.Target) bool {
 	})
 }
 
+// mirrorHolds reports whether the copy at t has this relayer's current status in its mirror of Registry's records:
+// being a member is not enough, a copy refuses the calls of a member it has no record of, and the record follows by a
+// RelayerStatus. Asked with plain getters; true when it cannot be told.
+func (e *Env) mirrorHolds(ctx context.Context, t cert.Target) bool {
+	if e.Ten.Registry == nil {
+		return true
+	}
+	s, ok, err := e.Ten.Registry.RelayerStatus(ctx, e.Self.NodeWallet)
+	if err != nil || !ok {
+		return true
+	}
+	f, err := cert.NewRelayerStatus(s)
+	if err != nil {
+		return true
+	}
+	cd, err := e.Ten.Target(t).CertDone(ctx, cert.RelayerStatus, f.Key())
+	return err != nil || cd.State != "none"
+}
+
 // ReportsStep sends Attest the participation reports of the last 30 days, the newest first: every day nobody had
 // accepted yet, and yesterday's in any case, whose submission counts for participation. A chunk goes again, at most
 // hourly, while getAttestation does not count this relayer's slot (spec 5.9.1).
@@ -96,7 +115,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 		return nil
 	}
 	deep, ok := e.deepSeq()
-	if !ok {
+	if !ok || !e.mirrorHolds(ctx, cert.TargetAttest) {
 		return nil
 	}
 	now := e.View.NowMs

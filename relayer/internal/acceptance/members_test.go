@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 	"github.com/mr-tron/base58"
@@ -26,6 +27,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -697,6 +699,16 @@ func (c *cluster) leaveBonds(i int) {
 	if err := c.W.Bonds(i).LeaveBond(ctx, id.NodeWallet, b.BindNonce+1, sig); err != nil {
 		c.t.Fatal(err, c.W.LastRefusal())
 	}
+}
+
+// genesisFile gives relayer i the file of the world's genesis.
+func (c *cluster) genesisFile(i int) {
+	c.t.Helper()
+	f := c.W.GenesisFact()
+	hash, sig := f.StructHash(c.W.Bridge()), c.W.Sign(f, i).Sigs[0]
+	must(c.t, c.N[i].pub.PutCert(publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
+		Fields: f.FieldsText(), Payload: f.Payload, Signer: c.W.Identities[i].Signer.Address().Hex(),
+		Signature: hexutil.Encode(sig[:])}))
 }
 
 // ---- keys ---------------------------------------------------------------------------------------

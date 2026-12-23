@@ -175,6 +175,31 @@ func proverOf(ctx context.Context, e *harness.Env, falseID uint64) ([32]byte, er
 	return rec.Prover, nil
 }
 
+// published is the certificate relayer i serves of t and key.
+func published(ctx context.Context, e *harness.Env, i int, t cert.Type, key uint64) (publish.CertFile, error) {
+	var f publish.CertFile
+	url := fmt.Sprintf("https://%s/31337/%s/certs/%s/%d.json", e.ListenAddress(i), e.Contracts.Registry, t.Name(), key)
+	return f, get(ctx, e, url, &f)
+}
+
+// signedAnother waits until one of the relayers ids serves a certificate of t and key that is not the honest first
+// relayer's: without it the scenario would pass with a fault that did nothing.
+func signedAnother(ctx context.Context, e *harness.Env, t cert.Type, key uint64, ids ...int) error {
+	return e.Wait(ctx, 4*time.Minute, "a false "+t.Name()+" to be signed", func() (bool, error) {
+		honest, err := published(ctx, e, 0, t, key)
+		if err != nil {
+			return false, err
+		}
+		for _, i := range ids {
+			f, err := published(ctx, e, i, t, key)
+			if err == nil && f.StructHash != honest.StructHash {
+				return true, nil
+			}
+		}
+		return false, fmt.Errorf("relayers %v serve no other %s %d", ids, t.Name(), key)
+	})
+}
+
 // wrongMint: relayer i signs every Mint with one unit more. The others' certificate is the one that mints.
 func wrongMint(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if err := restart(e, "wrong-mint", i); err != nil {
@@ -198,6 +223,9 @@ func wrongMint(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := signedAnother(ctx, e, cert.Mint, id, i); err != nil {
+		return "", err
+	}
 	r, err := e.Ten.Mint.MintRecord(ctx, id)
 	if err != nil {
 		return "", err
@@ -205,7 +233,8 @@ func wrongMint(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if n := bits.OnesCount64(r.OtherMask); n >= 4 {
 		return "", fmt.Errorf("another Mint of deposit %d has %d signatures", id, n)
 	}
-	return fmt.Sprintf("deposit %d credited with %s; another Mint of it has %d signatures", id, credited,
+	return fmt.Sprintf("deposit %d credited with %s; relayer %d signed another Mint, which has %d signatures on "+
+		"the contract", id, credited, i+1,
 		bits.OnesCount64(r.OtherMask)), noPause(ctx, e)
 }
 
@@ -233,6 +262,9 @@ func falseBurnOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, er
 	if w.To != to || w.To != asked.To || w.Amount != asked.Amount {
 		return "", fmt.Errorf("Custody records %s to %s, Token asked %s to %s", w.Amount, w.To, asked.Amount, asked.To)
 	}
+	if err := signedAnother(ctx, e, cert.Burn, id, ids...); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("withdrawal %d recorded as Token asked: %s to %s", id, w.Amount, w.To), noPause(ctx, e)
 }
 
@@ -255,6 +287,9 @@ func falseCreditOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, 
 	}
 	if applied != asked.Amount {
 		return "", fmt.Errorf("Exchange applied %s for credit %d of %s", applied, id, asked.Amount)
+	}
+	if err := signedAnother(ctx, e, cert.ExchangeCredit, id, ids...); err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("credit %d applied at %s, as Token holds it", id, applied), noPause(ctx, e)
 }
@@ -314,6 +349,22 @@ func waitFullPause(ctx context.Context, e *harness.Env, check string) (time.Dura
 	return time.Since(began).Round(time.Second), err
 }
 
+// refusedBondClears counts, in the node's log, the BondClears Bonds refused as signed by too few.
+func refusedBondClears(e *harness.Env) (int, error) {
+	raw, err := os.ReadFile(filepath.Join(e.Work, "logs", "node.log"))
+	if err != nil {
+		return 0, err
+	}
+	n, short := 0, false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if short && strings.Contains(line, "relay:BondClear") {
+			n++
+		}
+		short = strings.HasSuffix(line, "signature: below the threshold")
+	}
+	return n, nil
+}
+
 // falseClaims: the coalition signs a claim of a withdrawal that does not exist, with its own keys, and takes it from
 // the vault once. The honest three pause, prove every signer and cannot slash.
 func falseClaims(ctx context.Context, e *harness.Env) (string, error) {
@@ -344,15 +395,16 @@ func falseClaims(ctx context.Context, e *harness.Env) (string, error) {
 	if refusal, err := e.VaultClaim(ctx, claim, coalitionIDs...); err != nil || refusal != "" {
 		return "", fmt.Errorf("the vault does not take the false claim: %q %v", refusal, err)
 	}
+	// paid once: sent again at once, before the pause can answer first
+	if refusal, err := e.VaultClaim(ctx, claim, coalitionIDs...); err != nil || refusal != "AlreadyClaimed" {
+		return "", fmt.Errorf("the false claim sent again: %q, want AlreadyClaimed: %v", refusal, err)
+	}
 	took, err := waitFullPause(ctx, e, "unknown-claim")
 	if err != nil {
 		return "", err
 	}
 
-	// paid once, and nothing more: not the same again, not a small one
-	if refusal, err := e.VaultClaim(ctx, claim, coalitionIDs...); err != nil || refusal == "" {
-		return "", fmt.Errorf("the false claim was taken twice: %v", err)
-	}
+	// and nothing more, not even a small one
 	small := eip712.Claim{WithdrawalID: claim.WithdrawalID + 1, To: thief, Amount: big.NewInt(int64(usdc))}
 	if refusal, err := e.VaultClaim(ctx, small, coalitionIDs...); err != nil || refusal != "FullyPaused" {
 		return "", fmt.Errorf("a small claim under the full pause: %q, want FullyPaused: %v", refusal, err)
@@ -425,23 +477,34 @@ func falseClaims(ctx context.Context, e *harness.Env) (string, error) {
 			return "", fmt.Errorf("relayer %d's bond is cleared: %+v %v", i+1, c, err)
 		}
 	}
+	// the node does not give the caller the contract's word, its log does: each was refused for its four signatures
+	if n, err := refusedBondClears(e); err != nil || n < len(coalitionIDs) {
+		return "", fmt.Errorf("Bonds refused %d BondClears for their signatures, want %d: %v", n, len(coalitionIDs), err)
+	}
 	return fmt.Sprintf("a false claim of 900 USDC paid once; both chains paused in full after %s; a small claim is "+
 		"FullyPaused; four approvals lift nothing; four signers proven; no slash, no BondClear", took), nil
 }
 
-func status(ctx context.Context, e *harness.Env, i int) (publish.Status, error) {
-	var s publish.Status
-	url := fmt.Sprintf("https://%s/31337/%s/status.json", e.ListenAddress(i), e.Contracts.Registry)
+// get reads the JSON a relayer serves at url.
+func get(ctx context.Context, e *harness.Env, url string, into any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return s, err
+		return err
 	}
 	res, err := e.HTTPClient().Do(req)
 	if err != nil {
-		return s, err
+		return err
 	}
 	defer res.Body.Close()
-	return s, json.NewDecoder(res.Body).Decode(&s)
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", url, res.Status)
+	}
+	return json.NewDecoder(res.Body).Decode(into)
+}
+
+func status(ctx context.Context, e *harness.Env, i int) (publish.Status, error) {
+	var s publish.Status
+	return s, get(ctx, e, fmt.Sprintf("https://%s/31337/%s/status.json", e.ListenAddress(i), e.Contracts.Registry), &s)
 }
 
 func coalitionBurn(e *harness.Env) []Scenario {
@@ -626,7 +689,10 @@ func falseDebits(ctx context.Context, e *harness.Env) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// nothing more is paid while the pause holds
+	// nothing new enters EXCHANGE under the pause, and nothing more is paid while it holds
+	if _, err := e.ToExchange(ctx, harness.TestWallet("user"), "5", harness.ConservativePrice); err == nil {
+		return "", errors.New("Token took a toExchange under the full pause")
+	}
 	if err := e.Live(ctx, time.Hour, 30*time.Minute, 30*time.Second); err != nil {
 		return "", err
 	}

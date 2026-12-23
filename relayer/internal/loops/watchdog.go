@@ -59,6 +59,8 @@ const (
 	AlarmWithdrawalsHeld = "withdrawals-held"
 	// AlarmShortfallVoid is critical: a shortfall is open and only alarms, for a voidShortfall to apply.
 	AlarmShortfallVoid = "shortfall-void"
+	// AlarmSlashedMemberInSet is a genuinely slashed member still in Bonds' copy: Registry has to apply its Slashed.
+	AlarmSlashedMemberInSet = "slashed-member-in-set"
 	// AlarmShortfallPast is a shortfall of Token whose range has applied since.
 	AlarmShortfallPast = "shortfall-past"
 )

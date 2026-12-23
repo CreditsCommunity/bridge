@@ -296,18 +296,25 @@ func TestI1Broken(t *testing.T) {
 	}
 }
 
-func TestBurnRecordDiffers(t *testing.T) {
-	t.Parallel()
-	c := funded(t, 5)
+// falsifiedBurn burns and relays to Custody, signed by signers, a Burn that pays another address.
+func (c *wdCluster) falsifiedBurn(t *testing.T, signers ...int) uint64 {
+	t.Helper()
 	id := c.burn(t, 10*usd)
 	b, _, err := c.W.Token(0).Burn(ctx, id)
 	must(t, err)
 	f, err := cert.NewBurn(id, b.Kind, b.From, common.HexToAddress("0x9999999999999999999999999999999999999999"),
 		b.Amount, b.CreditsTo, b.Fallback)
 	must(t, err)
-	if _, err := c.W.Custody(0).Relay(ctx, c.W.Sign(f, 0, 1, 2)); err != nil {
+	if _, err := c.W.Custody(0).Relay(ctx, c.W.Sign(f, signers...)); err != nil {
 		t.Fatalf("%v (%s)", err, c.W.LastRefusal())
 	}
+	return id
+}
+
+func TestBurnRecordDiffers(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 5)
+	c.falsifiedBurn(t, 0, 1, 2)
 	e := c.Envs[4]
 	c.judged(t, e)
 	found, _ := loops.RunWatchdog(ctx, e.L)
@@ -665,7 +672,7 @@ func TestEvictedGenuineSlashNoAlarm(t *testing.T) {
 	real := e.L.Records
 	e.L.Records = replaying{real}
 	c.judged(t, e)
-	// the slashed member is unbonded, which pauses on its own
+	// an unjudged slash is not judged: no verdict, no failure of its own
 	if slices.Contains(checksOf(t, e), "fabricated-slash") || e.L.WatchdogOK || e.alarm(loops.AlarmWatchdogUnreadable) {
 		t.Fatalf("waiting: %v", e.L.Alarms)
 	}

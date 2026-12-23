@@ -242,11 +242,11 @@ func TestHijackedBondsGenesis(t *testing.T) {
 	for i := range 3 {
 		c.unreachable(i)
 	}
-	// relayer 0 has the founders' genesis file: it differs from Bonds'. The others have no anchor yet.
+	// relayer 0 has the founders' genesis file, the others the genesis each signed: both differ from Bonds'.
 	c.genesisFile(0)
 	c.run(3)
 	c.refusesLock(0, "genesis")
-	c.refusesLock(1, "lock-bond -genesis-hash")
+	c.refusesLock(1, "the one this relayer signed")
 	for i := range 3 {
 		c.withdraws(i)
 	}

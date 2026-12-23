@@ -100,8 +100,12 @@ jobs:
             tests: -run 'Pause|Spam|Offline|Timed' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim'
           - group: scenario16
             tests: -run 'Scenario16' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed'
+          - group: members
+            tests: -run 'Rotation|Genesis|MajorityShrink|Unbonded'
+          - group: two-lives-and-bar
+            tests: -run 'Rotates16|LeaversRaise'
           - group: rest
-            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed|Scenario16'
+            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed|Scenario16|Rotat|Genesis|MajorityShrink|LeaversRaise|Unbonded'
     steps:
       - uses: actions/checkout@v4
 

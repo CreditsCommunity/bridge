@@ -126,7 +126,15 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 		since := now - int64(at)
 		return now != 0 && at != 0 && since >= 0 && since < d.Milliseconds()
 	}
-	if within(cursor(curTokenTry), pauseRetry) || within(cursor(curTokenDone), pauseCooldown) {
+	done := cursor(curTokenDone)
+	// one of its own that Token does not show and the history does not hold, long after: its block was replaced
+	if readErr == nil && p.Kind == 0 && within(done, pauseCooldown) && !within(done, pauseRetry) {
+		if at, err := e.pausedWithin(ctx, now); err == nil && at == 0 {
+			done = 0
+			errs = append(errs, e.Store.SetCursor(curTokenDone, 0))
+		}
+	}
+	if within(cursor(curTokenTry), pauseRetry) || within(done, pauseCooldown) {
 		return errors.Join(errs...)
 	}
 	wall := e.Clock.Now().UnixMilli()

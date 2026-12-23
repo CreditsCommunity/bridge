@@ -419,7 +419,12 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 	if chosen == nil {
 		return nil
 	}
-	if !e.CanSign(cert.Decision, kind == "block" || kind == "cap" && lowersCap(chosen, values)) {
+	lowering := kind == "block" || kind == "cap" && lowersCap(chosen, values)
+	if !e.CanSign(cert.Decision, lowering) {
+		return nil
+	}
+	// a raise of the cap or a migration lets USDC leave the vault: not while a suspicion is open
+	if e.openSuspicion && !lowering && (kind == "cap" || kind == "migration") {
 		return nil
 	}
 	hash, _, err := e.hashMessage(chosen)

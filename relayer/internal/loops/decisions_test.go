@@ -538,6 +538,7 @@ func TestBandParamsRebuiltFromGov(t *testing.T) {
 	e := x.Envs[0]
 	for range 3 {
 		e.refresh(t)
+		e.L.View.Genesis = &cert.GenesisValues{T0: uint64(genesisT0(t, x.W))}
 		must(t, loops.BandStep(ctx, e.L))
 	}
 	f, ok := e.signed(t, cert.BandDay, d)
@@ -559,6 +560,7 @@ func TestBandNeutralFromGovBlock(t *testing.T) {
 	d := uint64(x.W.NowMs()/dayMs) - 1
 	e := x.Envs[0]
 	e.refresh(t)
+	e.L.View.Genesis = &cert.GenesisValues{T0: uint64(genesisT0(t, x.W))}
 	must(t, loops.BandStep(ctx, e.L))
 	f, ok := e.signed(t, cert.BandDay, d)
 	if !ok || fields(t, f)[1] != 100_000 {

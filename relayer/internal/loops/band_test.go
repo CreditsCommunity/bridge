@@ -30,6 +30,7 @@ type bandCluster struct {
 	*xcluster
 	gov   *bandParams
 	start uint64 // the genesis day
+	t0    uint64 // T0 of the genesis certificate; the relayers' file of it
 }
 
 func initialParams() contracts.BandParams {
@@ -41,7 +42,8 @@ func initialParams() contracts.BandParams {
 func newBand(t *testing.T) *bandCluster {
 	t.Helper()
 	x := newExchange(t, 3)
-	b := &bandCluster{xcluster: x, gov: &bandParams{initialParams()}, start: uint64(x.W.NowMs() / dayMs)}
+	b := &bandCluster{xcluster: x, gov: &bandParams{initialParams()}, start: uint64(x.W.NowMs() / dayMs),
+		t0: uint64(genesisT0(t, x.W))}
 	for _, e := range x.Envs {
 		e.L.Ten.Gov = govParams{e.L.Ten.Gov, b.gov}
 	}
@@ -55,8 +57,12 @@ func (b *bandCluster) step(t *testing.T, i int) {
 	t.Helper()
 	e := b.Envs[i]
 	e.refresh(t)
+	b.genesis(e)
 	must(t, loops.BandStep(ctx, e.L))
 }
+
+// genesis gives e the genesis file, which a relayer has of its own signature or from a member.
+func (b *bandCluster) genesis(e *env) { e.L.View.Genesis = &cert.GenesisValues{T0: b.t0} }
 
 // to moves the time to d days after the genesis day, at into that day.
 func (b *bandCluster) to(t *testing.T, d uint64, at time.Duration) {
@@ -403,14 +409,14 @@ func TestBandDayOutsideRatchetNotSigned(t *testing.T) {
 func TestBandDayMissingDayKeepsBand(t *testing.T) {
 	t.Parallel()
 	b := newBand(t)
-	b.to(t, 3, time.Hour) // nobody signed day 1
+	b.to(t, 6, time.Hour) // nobody signed days 1 to 4
 	if ref, _, _ := b.W.Band(); ref != 100_000 {
 		t.Fatal(ref)
 	}
 	for i := range 3 {
 		b.step(t, i)
 	}
-	f, ok := b.signedBand(t, 0, 2)
+	f, ok := b.signedBand(t, 0, 5)
 	if !ok || fields(t, f)[1] != 90_250 {
 		t.Fatal(ok, f.Fields)
 	}
@@ -455,6 +461,7 @@ func TestBandDayWaitsForTodaysStartDeep(t *testing.T) {
 	b.to(t, 2, 5*time.Second)
 	e := b.Envs[0]
 	e.refresh(t)
+	b.genesis(e)
 	before := b.W.TimedReads(0)
 	must(t, loops.BandStep(ctx, e.L))
 	if _, ok := b.signedBand(t, 0, 1); ok || b.W.TimedReads(0) != before {
@@ -504,6 +511,56 @@ func TestBandRatchetAlarmAsksCertDoneAgain(t *testing.T) {
 		b.step(t, 0)
 		if got := e.alarm(loops.AlarmBandRatchet); got == landed {
 			t.Fatalf("landed %v: alarm %v", landed, got)
+		}
+	}
+}
+
+// certify has the BandDay of day d signed by all and applied, and returns Exchange's reference.
+func (b *bandCluster) certify(t *testing.T, d uint64) units.Price {
+	t.Helper()
+	b.to(t, d, time.Minute)
+	b.cycles(t, 4, 0, 1, 2)
+	b.sameBand(t, d, 0, 1, 2)
+	b.pipe(t)
+	ref, _, _ := b.W.Band()
+	return ref
+}
+
+// TestBandDayNewMarketHasItsIdleDays: with no trade from the genesis on, the opening reference is held for the 3 idle
+// days and then falls by 5 % a day (D17).
+func TestBandDayNewMarketHasItsIdleDays(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	for d, want := range []units.Price{100_000, 100_000, 100_000, 95_000, 90_250} {
+		if ref := b.certify(t, uint64(d+1)); ref != want {
+			t.Fatal("day", d+1, "reference", ref, "want", want)
+		}
+	}
+}
+
+// TestBandDayFirstTradeOnTheSecondDay: its VWAP is the next day's reference.
+func TestBandDayFirstTradeOnTheSecondDay(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	if ref := b.certify(t, 1); ref != 100_000 {
+		t.Fatal(ref)
+	}
+	b.ask(t, 1, 110_000)
+	b.buy(t, 0, 111*usd)
+	if ref := b.certify(t, 2); ref != 110_000 {
+		t.Fatal(ref)
+	}
+}
+
+// TestBandDayIdleDaysCountFromT0: T0 is the certificate's, not the day Exchange received the genesis, so a genesis
+// relayed after midnight gives every relayer the same struct.
+func TestBandDayIdleDaysCountFromT0(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	b.t0 -= dayMs // signed the day before Exchange opened
+	for d, want := range []units.Price{100_000, 100_000, 95_000} {
+		if ref := b.certify(t, uint64(d+1)); ref != want {
+			t.Fatal("day", d+1, "reference", ref, "want", want)
 		}
 	}
 }

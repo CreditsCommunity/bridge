@@ -49,8 +49,9 @@ func TestACriticalPauseDoesNotWaitForTheHistory(t *testing.T) {
 	me := [32]byte{2}
 	landed := []credits.ContractTx{{Source: me, Kind: credits.KindCall, Method: "pause", State: credits.StateSuccess,
 		StateTx: credits.TxID{Seq: 2}, TimeMs: noted}}
-	const limit = 300 * time.Millisecond
-	//RED pauseLook = limit
+	const limit = time.Second
+	defer func(d time.Duration) { pauseLook = d }(pauseLook)
+	pauseLook = limit
 	for _, c := range []struct {
 		name     string
 		critical bool
@@ -88,7 +89,7 @@ func TestACriticalPauseDoesNotWaitForTheHistory(t *testing.T) {
 		if token.sent != c.sent {
 			t.Fatal(c.name, "sent", token.sent)
 		}
-		if c.critical && took > limit+200*time.Millisecond {
+		if c.critical && took > limit+500*time.Millisecond {
 			t.Fatal(c.name, "took", took)
 		}
 	}

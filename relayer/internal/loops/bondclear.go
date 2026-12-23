@@ -27,6 +27,8 @@ import (
 const (
 	// AlarmVaultViewDiffers: Bonds' view of the vault shows a signer nonce the own node's finalized vault does not.
 	AlarmVaultViewDiffers = "bondclear-vault-differs"
+	// AlarmHeldViewDiffers is critical: a contract's held view is not the own vault at its hour.
+	AlarmHeldViewDiffers = "vault-view-differs"
 	// AlarmUnboundInert: a member's key is not bound in Bonds and its bond is not locked, so nothing can slash it.
 	AlarmUnboundInert = "unbound-inert"
 	// AlarmUnboundNotBound: the Bind of a member's key can be relayed, but Bonds has not taken it in 7 days.

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
@@ -65,6 +67,8 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 	var open []uint64
 	var search []uint64
 	signed := map[uint64]bool{}
+	// recovered are the blocks of the orders Mint evicted, as the archive has them
+	recovered := map[uint64]int64{}
 	for id := first; id < end; id++ {
 		if _, ok, err := e.signed(cert.MintOrder, strconv.FormatUint(id, 10)); err != nil {
 			return err
@@ -89,8 +93,17 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 			if err != nil {
 				return fmt.Errorf("loops: %w", err)
 			}
-			if rec.Status != 0 {
-				e.alarm(AlarmOrderMissing, "depositId", id)
+			if rec.Status == 0 {
+				continue
+			}
+			o, seq, err := e.evictedOrder(ctx, id)
+			switch {
+			case errors.Is(err, errWait):
+			case err != nil:
+				return err
+			case o != nil:
+				held[id], recovered[id] = *o, seq
+				open = append(open, id)
 			}
 		}
 	}
@@ -98,6 +111,7 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
+	maps.Copy(blocks, recovered)
 	for _, id := range open {
 		o, have := held[id]
 		done, stop, err := e.order(ctx, id, o, have, blocks[id], deep)
@@ -119,6 +133,27 @@ func MintOrderStep(ctx context.Context, e *Env) error {
 		}
 	}
 	return nil
+}
+
+// evictedOrder is the archived order of a deposit whose order Mint no longer lists (plan Decision 26), and a block at
+// which Mint held it. errWait: the archive is still finding or confirming it. nil with no error: there is none, and
+// order-missing stands.
+func (e *Env) evictedOrder(ctx context.Context, id uint64) (*contracts.OrderRecord, int64, error) {
+	if e.Records != nil {
+		rec, err := e.Records.Get(ctx, archive.Orders, id)
+		switch {
+		case errors.Is(err, archive.ErrReplaying), errors.Is(err, archive.ErrUnverified),
+			errors.Is(err, archive.ErrNotFinal):
+			return nil, 0, errWait
+		case errors.Is(err, archive.ErrNotFound):
+		case err != nil:
+			return nil, 0, fmt.Errorf("loops: archived order %d: %w", id, err)
+		case rec.Order != nil && rec.Order.DepositID == id && rec.Final:
+			return rec.Order, rec.Seq, nil
+		}
+	}
+	e.alarm(AlarmOrderMissing, "depositId", id)
+	return nil, 0, nil
 }
 
 // mintBlocks finds, for each deposit id of ids, the block of the state transaction of its successful mint call (plan

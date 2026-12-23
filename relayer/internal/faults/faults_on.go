@@ -11,6 +11,9 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 )
 
+// Built says whether this build can switch faults on.
+const Built = true
+
 // Set is the faults that are switched on, each with its argument. The zero Set has none.
 type Set struct{ args map[string]string }
 

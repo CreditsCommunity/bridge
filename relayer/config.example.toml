@@ -50,6 +50,9 @@ signer_key_file = "/var/lib/credits-relayer/keys/signer.key"
 submitter_key_file = "/var/lib/credits-relayer/keys/submitter.key"
 # The operator's Polygon wallet (0x address); not the signing key's address.
 polygon_wallet = ""
+# A claim sent through another contract is read from debug_traceTransaction. Two RPCs above must give it and agree;
+# true takes one alone, which could hide a claim from you (it cannot frame anyone).
+trust_one_trace_source = false
 # Blocks per log query.
 log_window = 5000
 # Alarm below this POL balance: the submitter pays vault gas first and is
@@ -108,6 +111,9 @@ channel_lag_alarm = 64
 timed_reads_per_day = 500
 # Alarm when a Gov decision is still undelivered after this (below 14 days).
 decision_age_alarm = "240h"
+# Only for a server that cannot reach its own public URL (NAT without hairpin). The relayer then signs without
+# comparing with what that URL serves: a lost or older store is caught by the local files and Registry's posts alone.
+own_url_unreachable = false
 
 [control]
 # Unix socket of "relayer ctl".

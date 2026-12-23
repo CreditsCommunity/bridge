@@ -5,8 +5,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -834,37 +832,14 @@ func loadConfig(path string) (config.Config, error) {
 
 // connect builds the adapters of the configured contracts, and the vault's reader when a vault is known.
 func connect(_ context.Context, cfg config.Config, node *keys.NodeKey) (link, error) {
-	fee, err := strconv.ParseFloat(cfg.Credits.MaxFeeCS, 64)
+	maxFee, err := maxFeeOf(cfg)
 	if err != nil {
-		return link{}, fmt.Errorf("credits.max_fee_cs: %w", err)
+		return link{}, err
 	}
-	maxFee := credits.EncodeMaxFee(fee)
 	n := credits.Dial(cfg.Credits.NodeAPI, nodeTimeout)
 	l := link{chain: n}
-	c := cfg.Contracts
-	for _, x := range []struct {
-		name, text string
-		set        func([32]byte)
-	}{
-		{"registry", c.Registry, func(a [32]byte) { l.ten.Registry = contracts.NewRegistry(n, node, a, maxFee) }},
-		{"bonds", c.Bonds, func(a [32]byte) { l.ten.Bonds = contracts.NewBonds(n, node, a, maxFee) }},
-		{"token", c.Token, func(a [32]byte) { l.ten.Token = contracts.NewToken(n, node, a, maxFee) }},
-		{"mint", c.Mint, func(a [32]byte) { l.ten.Mint = contracts.NewMint(n, node, a, maxFee) }},
-		{"custody", c.Custody, func(a [32]byte) { l.ten.Custody = contracts.NewCustody(n, node, a, maxFee) }},
-		{"exchange", c.Exchange, func(a [32]byte) { l.ten.Exchange = contracts.NewExchange(n, node, a, maxFee) }},
-		{"attest", c.Attest, func(a [32]byte) { l.ten.Attest = contracts.NewAttest(n, node, a, maxFee) }},
-		{"tally", c.Tally, func(a [32]byte) { l.ten.Tally = contracts.NewTally(n, node, a, maxFee) }},
-		{"rewards", c.Rewards, func(a [32]byte) { l.ten.Rewards = contracts.NewRewards(n, node, a, maxFee) }},
-		{"gov", c.Gov, func(a [32]byte) { l.ten.Gov = contracts.NewGov(n, node, a, maxFee) }},
-	} {
-		if x.text == "" {
-			continue
-		}
-		a, err := contractKey("contracts."+x.name, x.text)
-		if err != nil {
-			return link{}, err
-		}
-		x.set(a)
+	if l.ten, err = buildTen(cfg, n, node, maxFee); err != nil {
+		return link{}, err
 	}
 	if cfg.Polygon.Vault == "" {
 		return l, nil
@@ -893,29 +868,3 @@ func connect(_ context.Context, cfg config.Config, node *keys.NodeKey) (link, er
 }
 
 // executableHash is the running build, as Registry lists versions.
-func executableHash() (string, error) {
-	path, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// main runs the setup commands. Task 33 adds the runner and ctl in main.go and moves this there.
-func main() {
-	o := &operator{in: os.Stdin, out: os.Stdout, now: time.Now, load: loadConfig, connect: connect,
-		version: executableHash}
-	if err := o.run(context.Background(), os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "relayer:", err)
-		os.Exit(1)
-	}
-}

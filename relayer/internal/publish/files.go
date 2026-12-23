@@ -160,6 +160,19 @@ type Status struct {
 	FeesCS24h    string   `json:"feesCs24h"`
 	BalanceCS    string   `json:"balanceCs"`
 	SubmitterPOL string   `json:"submitterPol"`
+	// TimedReads and TimedFeesCS are the paid reads of the day (UTC) and what they cost.
+	TimedReads  int    `json:"timedReads"`
+	TimedFeesCS string `json:"timedFeesCs"`
+	// Replays are the replays running.
+	Replays []StatusReplay `json:"replays,omitempty"`
+}
+
+// StatusReplay is a replay of a contract's history: how many transactions it has applied.
+type StatusReplay struct {
+	Contract     string `json:"contract"`
+	Source       string `json:"source"`
+	Transactions uint64 `json:"transactions"`
+	SinceMs      int64  `json:"sinceMs"`
 }
 
 // RelayerEntry is a relayer of relayers.json.

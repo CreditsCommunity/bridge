@@ -115,6 +115,8 @@ type PolygonCfg struct {
 	PolygonWallet    string   `toml:"polygon_wallet"`
 	LogWindow        uint64   `toml:"log_window"`
 	MinSubmitterPOL  string   `toml:"min_submitter_pol"` // POL, decimal
+	// TrustOneTraceSource takes the trace of a single RPC: two that agree are needed otherwise.
+	TrustOneTraceSource bool `toml:"trust_one_trace_source"`
 }
 
 // KeysCfg describes key isolation.
@@ -155,6 +157,9 @@ type RelayerCfg struct {
 	ChannelLagAlarm  uint64   `toml:"channel_lag_alarm"`
 	TimedReadsPerDay int      `toml:"timed_reads_per_day"`
 	DecisionAgeAlarm Duration `toml:"decision_age_alarm"`
+	// OwnURLUnreachable is for a server that cannot reach its own public URL (NAT without hairpin): a store that was
+	// lost or is older is then not compared with what that URL serves. Alarm own-url-unchecked while on.
+	OwnURLUnreachable bool `toml:"own_url_unreachable"`
 }
 
 // ControlCfg is the operator channel.

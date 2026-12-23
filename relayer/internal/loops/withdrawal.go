@@ -570,7 +570,8 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 			e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", w.ID, "error", "another claim was signed")
 			return false, errWait
 		}
-		if _, published, err := e.Pub.GetClaim(w.ID); err != nil || published {
+		// one taken back from a file has no block yet: it is found here, on this node, and written again
+		if _, published, err := e.Pub.GetClaim(w.ID); err != nil || published && len(signed.BlockHash) != 0 {
 			return published, err
 		}
 	}
@@ -601,6 +602,20 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 		e.alarm(AlarmStoredHash, "critical", true, "withdrawalId", w.ID)
 		return false, errWait
 	}
+	if !ok && e.Prior != nil {
+		// this id waits; the others go on
+		if err := e.Prior(ctx, claim); errors.Is(err, store.ErrConflict) {
+			e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", w.ID, "error", err)
+			return false, nil
+		} else if err != nil {
+			e.log().Info("withdrawal waits", "withdrawalId", w.ID, "why", err)
+			return false, nil
+		}
+		// Prior may have taken the claim back from a file: it is then stored, without its block
+		if signed, ok, err = e.Store.SignedWithdrawal(w.ID); err != nil {
+			return false, fmt.Errorf("loops: withdrawal %d: %w", w.ID, err)
+		}
+	}
 	if !ok {
 		block, err := e.Chain.Block(ctx, seq)
 		if err != nil {
@@ -614,6 +629,20 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 		}
 		if err != nil {
 			return false, fmt.Errorf("loops: withdrawal %d: %w", w.ID, err)
+		}
+	}
+	if len(signed.BlockHash) == 0 {
+		block, err := e.Chain.Block(ctx, seq)
+		if err != nil {
+			return false, fmt.Errorf("loops: block %d: %w", seq, err)
+		}
+		if err := e.Store.SetWithdrawalBlock(w.ID, hash, seq, block.Hash); err != nil {
+			return false, fmt.Errorf("loops: withdrawal %d: %w", w.ID, err)
+		}
+		signed.Seq, signed.BlockHash = seq, block.Hash
+		// a file that is there stays as it is
+		if _, published, err := e.Pub.GetClaim(w.ID); err != nil || published {
+			return published, err
 		}
 	}
 	// signed and not published is not done with

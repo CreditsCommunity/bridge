@@ -32,9 +32,14 @@ test:
 	$(GO) vet ./...
 	$(GO) test ./...
 
+# The released build (plan Decision 19): the same sources and TAG give the same bytes, whose sha256 is the version
+# the relayer sends (`relayer version`).
+TAG ?= dev
+VERSION_PKG := github.com/CreditsCommunity/bridge/relayer/internal/version
+
 build:
 	mkdir -p bin
-	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -o bin/ ./cmd/...
+	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X $(VERSION_PKG).Tag=$(TAG)" -o bin/ ./cmd/...
 
 # Regenerates the vault ABI the relayer embeds; CI fails on any difference.
 abi:

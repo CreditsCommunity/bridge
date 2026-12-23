@@ -23,6 +23,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
@@ -72,6 +73,7 @@ type StoreAPI interface {
 	RecordPauseSig(signer common.Address, nonce, deadline uint64, msgHash [32]byte, sig [65]byte, nowS uint64) error
 	PauseSig(signer common.Address, nonce uint64) (hash [32]byte, deadline uint64, sig [65]byte, ok bool, err error)
 	RecordWithdrawal(w store.Signed) error
+	SetWithdrawalBlock(id uint64, claimHash [32]byte, seq int64, blockHash []byte) error
 	SignedWithdrawal(id uint64) (store.Signed, bool, error)
 	SetClaimed(id uint64) error
 	Unpaid() ([]uint64, error)
@@ -147,6 +149,10 @@ type Env struct {
 	Cfg       config.Config
 	Log       *slog.Logger
 	// Records is filled by the archive's Step, which the cycle runs before the loops that read it.
+	// Prior, when set, is asked before a signature of a claim that the store does not hold: whether this relayer
+	// signed for the withdrawal outside the store. An error that is store.ErrConflict says it signed another claim;
+	// any other, that it is not known yet.
+	Prior   func(ctx context.Context, c eip712.Claim) error
 	Records Records
 	// MemberURLs maps a member's signer to its signatureUrl.
 	MemberURLs func() map[common.Address]string

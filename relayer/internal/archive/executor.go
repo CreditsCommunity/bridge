@@ -402,6 +402,11 @@ func (e *executorEngine) start(ctx context.Context, cfg config.ReplayCfg, protec
 	}
 }
 
+// maxExecutorMessage bounds one answer of the executor, which runs foreign byte code: the library's default is
+// 100 MB. An answer carries a contract's state, its variables and the call's result; the largest state a bridge
+// contract can reach is 600,000 B (spec 7.9, Registry), so 16 MiB leaves more than twenty times that.
+const maxExecutorMessage = 16 << 20
+
 // connect opens the one connection the replay uses and proves that the executor holds its other end. It is never
 // opened again.
 func (e *executorEngine) connect(ctx context.Context, port int) error {
@@ -409,7 +414,7 @@ func (e *executorEngine) connect(ctx context.Context, port int) error {
 	if err != nil {
 		return err
 	}
-	conf := &thrift.TConfiguration{SocketTimeout: rpcTimeout}
+	conf := &thrift.TConfiguration{SocketTimeout: rpcTimeout, MaxMessageSize: maxExecutorMessage}
 	e.trans = thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, conf), 8192)
 	client := executor.NewContractExecutorClient(thrift.NewTStandardClient(
 		thrift.NewTBinaryProtocolConf(e.trans, conf), thrift.NewTBinaryProtocolConf(e.trans, conf)))

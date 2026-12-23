@@ -427,6 +427,10 @@ func checkSend(tx *api.Transaction, innerID uint64, source [32]byte) error {
 	return checkMaxFee(uint16(tx.Fee.Commission))
 }
 
+// CheckMaxFee refuses an encoded max fee the node would read as below what a transaction needs: a process checks
+// its configured fee with it at start.
+func CheckMaxFee(encoded uint16) error { return checkMaxFee(encoded) }
+
 // checkMaxFee decodes what the node will read, which is not always what was
 // configured: EncodeMaxFee gives 0 for 9.99999.
 func checkMaxFee(encoded uint16) error {

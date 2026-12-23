@@ -297,11 +297,11 @@ func (p *Publisher) Serve(ctx context.Context, cfg config.Config) error {
 	srv := p.newServer(h)
 	withTLS := cfg.Publish.TLSCert != ""
 	if withTLS {
-		pair, err := tls.LoadX509KeyPair(cfg.Publish.TLSCert, cfg.Publish.TLSKey)
-		if err != nil {
+		pair := &reloading{cert: cfg.Publish.TLSCert, key: cfg.Publish.TLSKey}
+		if _, err := pair.get(nil); err != nil {
 			return fmt.Errorf("publish: %w", err)
 		}
-		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+		srv.TLSConfig = &tls.Config{GetCertificate: pair.get, MinVersion: tls.VersionTLS12}
 	}
 	l, err := net.Listen("tcp", cfg.Publish.Listen)
 	if err != nil {

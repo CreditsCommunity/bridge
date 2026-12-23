@@ -11,7 +11,7 @@ Go module `github.com/CreditsCommunity/bridge/relayer`, Go 1.22.
 | --- | --- |
 | `make gen` | Fetches the Thrift IDL and generates the Go stubs (below). |
 | `make test` | `go vet ./...` and `go test ./...`. |
-| `make build` | Static binary into `bin/` (`CGO_ENABLED=0 -trimpath -buildvcs=false`). |
+| `make build TAG=<tag>` | Reproducible static binary into `bin/` (see "Running the relayer"). |
 | `make vectors` | Regenerates test vectors (no generators yet). |
 
 CI (`.github/workflows/relayer.yml`) runs `make -C relayer gen test`.
@@ -37,9 +37,7 @@ field ids.
 
 ## Dependencies
 
-`go.mod` pins every library of the plan's Tech Stack. `internal/deps/deps.go`
-holds blank imports of them so that tasks developed in parallel never edit
-`go.mod`; it is removed when the real imports exist (Task 33).
+`go.mod` pins every library of the plan's Tech Stack.
 
 <!-- Later tasks add their sections below (configuration, keys, operation, claim page, e2e). -->
 
@@ -1044,6 +1042,104 @@ Notes:
 - A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
 - While the relayer runs, the genesis is relayed once more than half of set 0 signed it. Bonds gets it when every
   founder signed, or after 24 hours; a founder left out runs `lock-bond`.
+
+## Running the relayer
+
+```sh
+make -C relayer gen build TAG=<tag>
+relayer version                      # the tag, and the sha256 of the binary: the version the relayer sends
+relayer run -config /etc/credits-relayer/config.toml
+```
+
+The build is reproducible: the same sources, Go toolchain and `TAG` give the same bytes (`make build && sha256sum
+bin/relayer > a && make build && sha256sum -c a`). The version the relayer sends to the contracts is the sha256 of
+the executable it runs.
+
+### What it needs
+
+- **A Credits node with the full history** (not pruned): the records that left a contract are rebuilt from it.
+- **Linux 6.7 or later** when `[replay]` is set: the confinement of the replay executor needs Landlock ABI 4.
+  `replay.allow_unconfined = true` runs it on an older kernel, with less protection.
+- **The executor** started in its module form (executor-community-4 and later): beside `replay.executor_jar` stand
+  `contract-executor-core.jar` and `sc-api-support.jar`.
+- **`replay.classes`**: the hashes of your own build of the deployed contracts (see "Source archive and replay").
+- **Keys** in `keys.dir`, isolated as described above; `run` checks it before it reads any key.
+- **A public URL** (`publish.public_url`, HTTPS): the other relayers read your signatures there. A renewed
+  certificate in `publish.tls_cert` is served without a restart. A server that cannot reach its own public URL (NAT
+  without hairpin) takes its files as unreadable and posts every signature on Registry, which costs CS.
+
+### Balances to keep
+
+| Where | What for | How much |
+| --- | --- | --- |
+| Node wallet (CS) | relays and posts; each costs about 0.02 CS and is not refunded; paid reads | above `credits.min_balance_cs` (alarm `cs-low`) |
+| Submitter account (POL) | vault updates and pauses, refunded by the vault's gas pool | 2 POL (`polygon.min_submitter_pol`, alarm `pol-low`) |
+| Polygon wallet (POL) | the one `setSubmitter` call | a few cents |
+
+A pause takes about 400,000 gas, and up to 4,000,000 when it applies a pending whitelist: from about 0.01 POL at 30
+gwei to 8 POL at the highest price the relayer pays (2,000 gwei). The gas pool refunds at most its
+`maxRefundGasPrice`. `pause-submitter-funds` says how much to add.
+
+### The store, its backups and restarts
+
+`store.path` records what was signed. A second, different signature of the same fact costs the bond, so:
+
+- **Keep the store and the publish directory (`publish.dir`) on separate backups, and never restore an old snapshot of
+  the whole machine without the mark `store-lost` (`relayer run -store-lost`).** A signature that was published but
+  never posted or claimed, and that neither your store nor your files hold any more, cannot be found. The facts come
+  from settled records and signatures are deterministic, so signing it again normally gives the same bytes; it is a
+  different one only if the sources changed in between.
+- Before the first signature of a subject the store does not hold, the relayer reads its own file of that subject in
+  the publish directory, takes an own signature found there, and signs nothing else for it.
+- The mark `store-lost` stays in the store for good. It is set on a first start that finds, or cannot rule out, a trace
+  of your signer (files, claim index at `publish.public_url`, posts on Registry), whenever something of yours is found
+  that the store lacks, or by `relayer run -store-lost`. With it, each new signature is first asked for at your public
+  URL and in Registry's posts (and at the peers, for copies of yours); no answer means that subject waits, and what its
+  contracts show as applied is not signed at all. The cost is one request per new signature. Only
+  `relayer run -clear-store-lost` removes it, at the risk above.
+- `publish.public_url` must be reachable from the server itself. `relayer.own_url_unreachable = true` is for one that
+  cannot: the URL is then not asked and alarm `own-url-unchecked` stays on.
+
+At each start, and until it has read all of its posts, nothing is signed (alarm `restart-unchecked`, tried again every
+30 s). The watchdog and the pauses go on.
+
+It also reads again the calls it sent and did not see done, writes again the claim files that are gone, and pauses
+if the block of a burn signed in the last 24 hours is no longer in the chain.
+
+A node wallet with no record in Registry only watches (`watch-only`): it keeps the archive and runs the watchdog,
+and signs and sends nothing.
+
+### The cycle
+
+Every `relayer.cycle_interval` the relayer reads the chains, runs the watchdog, offers a pause if one is needed,
+then runs the loops, each with its own deadline: a loop that fails, hangs or crashes does not hold the others. While
+the watchdog does not finish, nothing is signed. `status.json` carries the alarms, the watchdog's state, the fees of
+24 hours, the paid reads of the day, the balances and the running replays.
+
+### Alarms
+
+| Alarm | What to do |
+| --- | --- |
+| `watchdog-failure` | An invariant or a record does not hold and a pause was offered. Read `evidence/` and tell the other relayers. |
+| `signed-burn-removed` | A burn you signed is no longer in the chain. Check your node, then tell the other relayers. |
+| `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
+| `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
+| `traces-unavailable` | Fewer than two Polygon RPCs give `debug_traceTransaction` (one, with `polygon.trust_one_trace_source`). A claim sent through another contract that matches no record then blocks the bond release of that vault set. Add an RPC that traces. |
+| `trace-disagree` | Two RPCs trace one transaction differently; neither is believed. Check them. |
+| `trace-too-large` | A trace is too large to read; the log names the transaction. |
+| `store-lost` | Expected after a restore or a new machine; it stays. Check that `publish.public_url` answers from the server. |
+| `restart-unchecked` | Nothing is signed yet: Registry's posts are not read. Check the Credits node. |
+| `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears once the claim is paid on the vault. |
+| `withdrawals-held` | The watchdog has an open suspicion: no withdrawal is signed until it is settled. Read the log for what it found. |
+| `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
+| `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
+| `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
+| `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |
+| `cert-conflict` | Two different facts for one key, or something of yours elsewhere differs: that subject is not signed. Check that only one relayer uses these keys, that the store is the newest, and your node. |
+| `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
+| `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
+| `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
+| `burn-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 ## False claims, BondClear and unbound keys
 
 Four steps of `internal/loops`, none yet run by a cycle:

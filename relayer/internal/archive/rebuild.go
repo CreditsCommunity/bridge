@@ -251,8 +251,7 @@ func (a *Archive) rebuild(ctx context.Context, src Source, from, to uint64,
 		if unresolved {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: %s %d to %d: no snapshot of an hour after theirs is known", ErrUnverified, src,
-			from, to)
+		return nil, fmt.Errorf("%w: %s %d to %d", errNoSnapshot, src, from, to)
 	}
 	var out []replayedRecord
 	for id := from; id <= to; id++ {

@@ -28,6 +28,7 @@ func firstWaveDeps(d *relayer.Deps) {
 	d.Cfg.Contracts.Attest, d.Cfg.Contracts.Tally, d.Cfg.Contracts.Rewards, d.Cfg.Contracts.Gov = "", "", "", ""
 	d.Cfg.Contracts.Registry, d.Cfg.Contracts.Bonds = c.Registry, c.Bonds
 	d.Ten = contracts.Ten{Registry: d.Ten.Registry, Bonds: d.Ten.Bonds}
+	d.Cfg.Relayer.FullNodeMinAge = 50
 }
 
 // firstWaveRig is three applicants of Registry's Bootstrap whose relayers know the first wave only.

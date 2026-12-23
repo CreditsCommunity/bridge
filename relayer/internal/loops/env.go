@@ -250,11 +250,12 @@ func (e *Env) Refresh(ctx context.Context) error {
 	e.Waits = nil
 	e.Invariant, e.Self.MemberIndex, e.openSuspicion = InvariantUnknown, nil, false
 	e.guard = guard{}
+	// taken before the node is read: what is first seen now is then never stamped later than it was seen
+	read := e.Clock.Now()
 	health, err := e.Watch.Update(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	read := e.Clock.Now()
 	finalized, err := e.Polygon.CommonFinalized(ctx)
 	if err != nil {
 		return e.evmError(err)

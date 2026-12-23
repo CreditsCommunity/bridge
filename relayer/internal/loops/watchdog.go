@@ -273,7 +273,6 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 		}
 		r.h, e.headReadAt = h, read
 	}
-	r.dropReplaced()
 	return r
 }
 

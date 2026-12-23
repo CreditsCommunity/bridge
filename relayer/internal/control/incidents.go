@@ -20,10 +20,10 @@ func (s *Service) Incidents(context.Context) (out []loops.Incident, err error) {
 	return out, err
 }
 
-// acceptedIncidents are those with an acceptance, standing or not, and the lists that overflowed.
+// acceptedIncidents are those with an acceptance, standing or not.
 func acceptedIncidents(e *loops.Env) ([]loops.Incident, error) {
 	list, err := loops.Incidents(e)
-	return slices.DeleteFunc(list, func(i loops.Incident) bool { return i.AcceptedAtMs == 0 && i.Overflow == 0 }), err
+	return slices.DeleteFunc(list, func(i loops.Incident) bool { return i.AcceptedAtMs == 0 && !i.More }), err
 }
 
 // local is a plan of one change of this relayer's store: nothing is sent to a chain.

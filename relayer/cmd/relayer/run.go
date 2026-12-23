@@ -16,7 +16,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
-	"github.com/CreditsCommunity/bridge/relayer/internal/clock"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -271,7 +270,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 		Own:   publish.NewSelfPeers(cfg.Polygon.ChainID, bridge, allowHTTP),
 		Ten:   ten, GuardTen: guardTen, Chain: node, Polygon: polygon, Vault: reader, Submitter: submitter,
 		NodeWallet: nodeKey.Public(), Wallet: node.Holder(nodeKey.Public()), Signer: signer, Replayer: replayer, Traces: evm.NewTracer(sources, vault, cfg.Polygon.TrustOneTraceSource, log),
-		Clock: clock.System{},
+		Clock: runClock(),
 		Seed:  time.Now().UnixNano(), Faults: set, Version: hash, Log: log, Isolated: isolated})
 	if err != nil {
 		return err

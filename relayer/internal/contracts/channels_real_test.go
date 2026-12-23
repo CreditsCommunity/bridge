@@ -135,26 +135,30 @@ func terms(t *testing.T, f cert.Fact, bridge [32]byte) []term {
 	return nil
 }
 
-// debit is one debit of a range: debitId:creditId:kind:wallet:units.
+// debit is one debit of a range: debitId:creditId:kind:wallet:amount (csUSDC, decimal).
 func debit(t *testing.T, row string) term {
 	t.Helper()
 	p := strings.Split(row, ":")
 	if len(p) != 5 {
 		t.Fatalf("debit %q", row)
 	}
-	var n [4]uint64
-	for i, s := range []string{p[0], p[1], p[2], p[4]} {
+	var n [3]uint64
+	for i, s := range p[:3] {
 		v, err := strconv.ParseUint(s, 10, 63)
 		if err != nil {
 			t.Fatalf("debit %q: %v", row, err)
 		}
 		n[i] = v
 	}
+	amount, err := units.ParseCsUSDC(p[4])
+	if err != nil {
+		t.Fatalf("debit %q: %v", row, err)
+	}
 	wallet, err := base58.Decode(p[3])
 	if err != nil || len(wallet) != 32 {
 		t.Fatalf("debit %q: wallet", row)
 	}
-	d := contracts.DebitRecord{ID: n[0], CreditID: n[1], Kind: uint8(n[2]), Wallet: [32]byte(wallet), Amount: units.CsUSDC(n[3])}
+	d := contracts.DebitRecord{ID: n[0], CreditID: n[1], Kind: uint8(n[2]), Wallet: [32]byte(wallet), Amount: amount}
 	return term{"debits", p[0], d.Leaf()}
 }
 

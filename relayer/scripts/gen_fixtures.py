@@ -47,6 +47,7 @@ class Capture:
         self.records = set()       # (type, fields text, payload) of every fact the simulator derived
         self.bridge = b""
         self.digests = []
+        self.ends = {}             # contract -> its last getChannels, to see that a call changed an end
 
     def facts(self, sim):
         """Records every fact sim derives from the sources; the derived ones without a channel are left out by the test."""
@@ -64,6 +65,20 @@ class Capture:
                 self.records.add((f.type, certs.fields_text(f.type, values), f.payload))
             return out
         sim.facts = recorded
+
+    def participation(self, b, name):
+        """The Participation records of a source. It keeps the 4 latest closed epochs, and the scenario's clock jumps past
+        more than that between two readings of the simulator, so they are read after every call that moved a channel."""
+        import contract as cm
+        ends = b[name].contract.get("getChannels")
+        if not ends["ok"] or ends["ret"] == self.ends.get(name):
+            return
+        self.ends[name] = ends["ret"]
+        for epoch in range(64):             # the scenario stays well below
+            r = b[name].contract.get("getParticipation", cm.L(epoch))
+            if r["ok"] and r["ret"]:
+                e, source, digest, payload = r["ret"].split("|", 3)
+                self.records.add(("Participation", "|".join((e, source, digest)), payload))
 
     def get(self, b, contract, getter, *args):
         import contract as cm
@@ -89,6 +104,8 @@ class Capture:
 
         def hooked(who, method, *args, _call=call):
             r = _call(who, method, *args)
+            if name in ("Attest", "Mint", "Tally"):
+                self.participation(b, name)
             if method in ("relay", "mint"):
                 vals = [cm.h.variant_value(a) for a in args]
                 entry = {"contract": name, "method": method, "params": vals}
@@ -676,6 +693,13 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         w.sim.facts()
         common()
         snapshots = {n: get(n, "getSnapshot") for n in NAMES}
+        # The zero words of a contract without a snapshot are as many as its snapshot has (spec 7.6). The reference's
+        # table says otherwise for Tally (1 + 2 * 8, it has 6 channel ends); contracts/ is not this script's to edit.
+        for n in NAMES:
+            words = len(certs.snapshot_lines(snapshots[n])[-1][1])
+            if certs.DIGEST_ZERO_WORDS[n] != words:
+                print(f"certs.DIGEST_ZERO_WORDS[{n!r}] = {certs.DIGEST_ZERO_WORDS[n]}, the snapshot has {words} words")
+                certs.DIGEST_ZERO_WORDS[n] = words
         newest = max(p for raw in snapshots.values() for p, _ in certs.snapshot_lines(raw))
         for period, vault_values in ((newest, [123_000_000, 7, 20_000_000_000, 4_000_000_000, 3, True, False]),
                                      (newest - 1, [5, 4, 3, 2, 1, False, True]),

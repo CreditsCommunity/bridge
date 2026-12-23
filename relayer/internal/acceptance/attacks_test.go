@@ -450,7 +450,8 @@ func TestTCoalitionCannotBindKeyToHonestNodeWallet(t *testing.T) {
 	calls := tried()
 	c.jump(7*24*time.Hour + time.Hour)
 	c.run(3)
-	for _, i := range []int{0, 1, 2} {
+	// (R1 itself is no member of that set, so its own step has nothing to judge)
+	for _, i := range []int{1, 2} {
 		if !c.N[i].alarm(loops.AlarmFramedMember) {
 			c.dump()
 			t.Fatal("no framed-member alarm on relayer", i, c.N[i].r.Alarms())

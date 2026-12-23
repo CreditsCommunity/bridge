@@ -287,8 +287,11 @@ func TestMajorityFalseBurn(t *testing.T) {
 		t.Fatal("paid")
 	}
 
-	// the colluders gone and the incident accepted, the bridge opens again and pays a later withdrawal
+	// the colluders gone and the incident accepted, the bridge opens again and pays a later withdrawal. Their
+	// relayers are installed anew: a store that signed the false record keeps failing (signed-burn-removed).
 	for _, i := range []int{3, 4, 5, 6} {
+		c.N[i].stop()
+		c.N[i].dir = t.TempDir()
 		c.N[i].restartWith("")
 	}
 	c.run(3)
@@ -298,7 +301,7 @@ func TestMajorityFalseBurn(t *testing.T) {
 	}
 	c.run(5)
 	for i := range c.N {
-		if full, vault := c.W.PauseState().Kind != 0, func() bool { p, _ := c.vaultPaused(); return p }(); full || vault {
+		if vault, _ := c.vaultPaused(); vault || c.paused() {
 			c.do(i, control.Op{Kind: "unpause", Contract: "all"})
 			c.run(1)
 		}

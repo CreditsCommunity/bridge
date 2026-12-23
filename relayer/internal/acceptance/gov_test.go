@@ -41,6 +41,19 @@ func (c *cluster) proposed(kind, key string) uint64 {
 // apply is the application of identity i, which is in no set, to be a relayer.
 func (c *cluster) apply(i int) uint64 {
 	c.t.Helper()
+	n, err := c.tryApply(i, "0.1.0")
+	must(c.t, err)
+	return n
+}
+
+// applyVersion is identity i's application saying it runs version.
+func (c *cluster) applyVersion(i int, version string) error {
+	_, err := c.tryApply(i, version)
+	return err
+}
+
+func (c *cluster) tryApply(i int, version string) (uint64, error) {
+	c.t.Helper()
 	id := c.W.Identities[i]
 	nonce, err := c.W.Registry(i).ApplyNonce(ctx, id.NodeWallet)
 	must(c.t, err)
@@ -55,11 +68,9 @@ func (c *cluster) apply(i int) uint64 {
 		must(c.t, err)
 		return sig
 	}
-	n, err := c.W.Registry(i).ApplyRelayer(ctx, contracts.Application{EvmWallet: id.Wallet.Address(),
+	return c.W.Registry(i).ApplyRelayer(ctx, contracts.Application{EvmWallet: id.Wallet.Address(),
 		EvmSigner: id.Signer.Address(), CsReturn: id.CsReturn, SignatureURL: url(i),
-		NodeAPI: "https://relayer.example:9090", Version: "0.1.0", WalletSig: sign(id.Wallet), SignerSig: sign(id.Signer)})
-	must(c.t, err)
-	return n
+		NodeAPI: "https://relayer.example:9090", Version: version, WalletSig: sign(id.Wallet), SignerSig: sign(id.Signer)})
 }
 
 // unfoundedPause has relayer i pause Token and the others approve the unpause as unfounded.

@@ -170,7 +170,7 @@ type Env struct {
 	// WatchdogOK is false after Refresh; only the watchdog (spec 7.5) sets it, later in the same cycle.
 	WatchdogOK bool
 	// Waits are the checks of the last run of the watchdog that are not complete yet.
-	Waits []publish.StatusWait
+	Waits []Wait
 	// Invariant is InvariantUnknown after Refresh; only the watchdog sets it, later in the same cycle.
 	Invariant InvariantState
 	Alarms    []string

@@ -144,9 +144,24 @@ type shortRange struct {
 	Relaxed bool  `json:"relaxed,omitempty"`
 }
 
+// Wait is a check of the watchdog that is not complete yet: since when, and why.
+type Wait struct {
+	Check   string
+	SinceMs int64
+	Why     string
+}
+
+// Published is what status.json may say of the checks that wait.
+func Published(waits []Wait) (out []publish.StatusWait) {
+	for _, w := range waits {
+		out = append(out, publish.StatusWait{Check: w.Check, SinceMs: w.SinceMs})
+	}
+	return out
+}
+
 // wdRun is one run.
 type wdRun struct {
-	waits []publish.StatusWait
+	waits []Wait
 	e     *Env
 	s     wdState
 	l     wdLedger
@@ -277,7 +292,7 @@ func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Fa
 				r.s.Blind[c.name] = now
 			}
 			if errors.Is(err, errNotYet) && !c.alarmOnly {
-				r.waits = append(r.waits, publish.StatusWait{Check: c.name, SinceMs: since, Why: err.Error()})
+				r.waits = append(r.waits, Wait{Check: c.name, SinceMs: since, Why: err.Error()})
 			}
 			if !errors.Is(err, errNotYet) {
 				e.alarm(AlarmWatchdogUnreadable, "check", c.name, "error", err)
@@ -575,7 +590,7 @@ func (r *wdRun) status(ctx context.Context, failing, complete bool) error {
 	if e.Pub == nil {
 		return nil
 	}
-	s := publish.Status{Watchdog: "ok", Version: e.Version, AtMs: r.h.HeadTimeMs, Waits: r.waits}
+	s := publish.Status{Watchdog: "ok", Version: e.Version, AtMs: r.h.HeadTimeMs, Waits: Published(r.waits)}
 	switch {
 	case failing:
 		s.Watchdog = "failing"

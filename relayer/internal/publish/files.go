@@ -171,11 +171,11 @@ type Status struct {
 	Replays []StatusReplay `json:"replays,omitempty"`
 }
 
-// StatusWait is a check of the watchdog that is not complete yet.
+// StatusWait is a check of the watchdog that is not complete yet. Its reason stays in the log and in `relayer ctl
+// status`: status.json is public and an error may quote a source.
 type StatusWait struct {
 	Check   string `json:"check"`
 	SinceMs int64  `json:"sinceMs"`
-	Why     string `json:"why"`
 }
 
 // StatusReplay is a replay of a contract's history: how many transactions it has applied.

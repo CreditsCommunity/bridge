@@ -46,7 +46,7 @@ func TestWaitingCheckIsNamed(t *testing.T) {
 	}
 	s, ok, err := e.Pub.GetStatus()
 	must(t, err)
-	if !ok || len(s.Waits) != 1 || s.Waits[0] != e.L.Waits[0] {
+	if !ok || len(s.Waits) != 1 || s.Waits[0] != loops.Published(e.L.Waits)[0] {
 		t.Fatal(ok, s.Waits)
 	}
 	if !strings.Contains(out.String(), "check=mints") {

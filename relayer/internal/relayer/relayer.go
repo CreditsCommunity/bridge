@@ -734,7 +734,7 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 type verdict struct {
 	refreshed, watched, signing bool
 	watchdog                    string // ok, failing, unknown
-	waits                       []publish.StatusWait
+	waits                       []loops.Wait
 }
 
 // guard is the start of a cycle: the values, the watchdog and the pause.
@@ -887,7 +887,7 @@ func (r *Relayer) publishStatus(v verdict) {
 	timer := r.d.After(statusWait)
 	done := make(chan struct{})
 	r.status = done
-	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Waits: v.waits, Version: r.d.Version,
+	s := publish.Status{Alarms: alarms, Watchdog: v.watchdog, Waits: loops.Published(v.waits), Version: r.d.Version,
 		AtMs: r.now.View.NowMs}
 	if r.firstWave {
 		s.Phase = phaseFirstWave

@@ -89,6 +89,8 @@ const (
 	waitingLogEvery = time.Minute
 	watchdogReport  = "watchdog/state"
 	watchdogFlag    = "watchdogFailing"
+	// watchdogNotCritical: no failure of the last run that found one was critical (Repause)
+	watchdogNotCritical = "watchdogNotCritical"
 )
 
 // errNotYet is a check that is not complete: catching up, or a suspicion not yet at depth. No alarm, not clean.
@@ -540,6 +542,9 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		// kept first: a crash in the pause must not lose that signing is stopped
 		err := e.Store.SetFlag(watchdogFlag, true)
 		worse := slices.ContainsFunc(f, func(x Failure) bool { return x.Critical })
+		if worse {
+			err = errors.Join(err, e.Store.SetFlag(watchdogNotCritical, false))
+		}
 		if !paused || worse && !critical {
 			paused, critical = true, critical || worse
 			if err := e.pauseFor(ctx, f, r.h.HeadTimeMs); err != nil {
@@ -550,6 +555,13 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	})
 	e.Invariant = r.invariant
 	failing := len(found) > 0
+	// a run with a check left out cannot say that nothing critical failed
+	if failing && incomplete == nil {
+		not := !slices.ContainsFunc(found, func(x Failure) bool { return x.Critical })
+		if err := e.Store.SetFlag(watchdogNotCritical, not); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if incomplete == nil {
 		for check := range r.s.Evidenced {
 			if !slices.ContainsFunc(found, func(f Failure) bool { return f.Check == check }) {

@@ -149,6 +149,9 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		failed.note("flags", err)
 		out.Relayer, out.InactiveSinceMs = st, rec.InactiveSinceMs
 	}
+	if e.Vault != nil && e.Finalized == nil {
+		failed.note("vault", errors.New("no finalized Polygon block: a source does not answer"))
+	}
 	if e.Vault != nil && e.Finalized != nil {
 		block := e.Finalized.Number.Uint64()
 		if founders, err := e.Vault.Founders(ctx, block); failed.note("vault founders", err) && out.Relayer != nil {

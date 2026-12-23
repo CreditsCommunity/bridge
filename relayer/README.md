@@ -358,7 +358,9 @@ which fills `Env.Records`.
 - **Band.** Once today's start is deep, the `BandDay` of each day Exchange still takes and does not hold. Yesterday's
   goes first (its sums are of the day before). Today's, from yesterday's fills, only once Exchange is seen at depth to
   hold yesterday's or a later one: until then yesterday's can still change the band it is computed from. So a day
-  without a majority keeps the band, and today's waits for it. `getMarket` and `getBandDay` are read once a day and
+  without a majority keeps the band, and today's waits for it. A market just opened has its `bandIdleDays` too: the
+  day of the genesis T0 (from the genesis file) counts as the last qualifying day until a trade is later; without the
+  file nothing is signed. `getMarket` and `getBandDay` are read once a day and
   kept (report `band/<day>`). Gov shows only the present band parameters, so the relayer keeps what it saw of them
   (report `bandParams`); if it never saw the value that counted a week before the day, it signs nothing and raises
   `band-params-unknown`. A band outside Exchange's ratchet raises `band-ratchet`.

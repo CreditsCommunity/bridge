@@ -204,6 +204,10 @@ func (e *Env) bandDay(ctx context.Context, history *bandHistory, day, today uint
 	} else if !opened {
 		return false, nil
 	}
+	genesis := e.View.Genesis
+	if genesis == nil {
+		return false, nil // the file of the genesis is not at hand yet: its T0 is not known
+	}
 	in, err := e.bandInputsOf(ctx, day, today)
 	if err != nil {
 		return false, err
@@ -242,7 +246,14 @@ func (e *Env) bandDay(ctx context.Context, history *bandHistory, day, today uint
 			return a.Kind == "block" && a.ExecutedAtMs <= int64(day)*dayMillis
 		})
 	}
-	f, ok := BandDayOf(in.Held, in.Sums, params, blocked, day)
+	// A market just opened has its bandIdleDays too (D17): the day of the genesis T0 stands for the last qualifying day
+	// until a trade is later. certs.band_day takes Exchange's value as last_qualifying, -1 with no trade yet; the
+	// difference is here, at the caller. T0 is the certificate's, the same for every relayer.
+	sums := in.Sums
+	for i := range sums.ByThreshold {
+		sums.ByThreshold[i].LastDay = max(sums.ByThreshold[i].LastDay, int64(genesis.T0/dayMillis))
+	}
+	f, ok := BandDayOf(in.Held, sums, params, blocked, day)
 	if !ok {
 		// a peer's BandDay may have landed between the CertDone above and the Market read: ask again
 		if cd, err = e.Ten.Exchange.CertDone(ctx, cert.BandDay, key); err != nil {

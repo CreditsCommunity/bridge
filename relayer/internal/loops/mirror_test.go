@@ -139,3 +139,24 @@ func TestDigestWaitsForTallysMirror(t *testing.T) {
 	e.L.Ten.Tally = mirrorTally{e.L.Ten.Tally, m}
 	waitsForTheMirror(t, m, func() { e.digest(t) })
 }
+
+// A mirror that never gets this status does not stop the calls for good: the contract takes a relayer whose record of
+// any sequence it holds.
+func TestMirrorIsNotWaitedForMoreThanAnHour(t *testing.T) {
+	c := attestCluster(t, 4)
+	c.atDayTime(t, 10*time.Minute)
+	e := c.Envs[0]
+	m := &mirror{state: "none"}
+	e.L.Ten.Attest = mirrorAttest{e.L.Ten.Attest, m}
+	e.reports(t, 1)
+	c.advance(t, 59*time.Minute)
+	e.reports(t, 1)
+	if m.calls != 0 {
+		t.Fatal(m.calls)
+	}
+	c.advance(t, 2*time.Minute)
+	e.reports(t, 1)
+	if m.calls == 0 {
+		t.Fatal("still waiting after an hour")
+	}
+}

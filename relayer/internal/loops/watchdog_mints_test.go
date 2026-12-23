@@ -20,6 +20,7 @@ type slowMint struct {
 	delay  time.Duration
 	gap    bool
 	forged *uint64
+	above  uint64 // when set, ids up to it have been opened, with no record
 	change map[uint64][32]byte // records with another hash
 	reads  map[uint64]int
 }
@@ -33,6 +34,7 @@ func (m *slowMint) Window(ctx context.Context) (contracts.Window, error) {
 	if m.gap {
 		w.MintedBelow = 0
 	}
+	w.MintedAbove = max(w.MintedAbove, m.above)
 	if m.forged != nil {
 		w.MintedAbove = max(w.MintedAbove, *m.forged+1)
 	}
@@ -184,5 +186,60 @@ func TestNewMintIsRead(t *testing.T) {
 	watch(t, e)
 	if m.reads[3] == 0 || m.reads[1] != 0 {
 		t.Fatal(m.reads)
+	}
+}
+
+// M-2: more ids without a record than a run can read do not keep the check from ending, and none is left unread for
+// more than 2 minutes.
+func TestManyAbsentIDsDoNotKeepTheCheckFromEnding(t *testing.T) {
+	t.Parallel()
+	c, e, m := slowMints(t, 0, 200*time.Millisecond)
+	m.above = 61
+	runs := 0
+	for ; runs == 0 || e.waitsFor("mints"); runs++ {
+		if runs == 5 {
+			t.Fatalf("not complete after %d runs: %+v", runs, e.L.Waits)
+		}
+		c.jump(t, 20*time.Second)
+		watch(t, e)
+	}
+	for range 3 {
+		c.jump(t, 20*time.Second)
+		watch(t, e)
+		if e.waitsFor("mints") || !e.L.WatchdogOK {
+			t.Fatalf("%+v", e.L.Waits)
+		}
+	}
+	forged := uint64(30)
+	m.forged = &forged
+	for i := 0; !e.alarm(loops.AlarmWithdrawalsHeld); i++ {
+		if i == 7 { // 2 minutes and a run
+			t.Fatal("a forged mint among the absent ids is not found", e.L.Alarms)
+		}
+		c.jump(t, 20*time.Second)
+		watch(t, e)
+	}
+}
+
+// M-3 of the mints walk: a record not yet deep is not passed by the cursor: a replaced block can still change it.
+func TestMintCursorWaitsForDepth(t *testing.T) {
+	t.Parallel()
+	c, e, m := slowMints(t, 0, 0)
+	e.L.Ten.Mint = m.wdMint
+	c.W.Deposit(user(1), 10*usd, 0)
+	c.finalize()
+	c.run(t, 4)
+	e.L.Ten.Mint = m
+	watch(t, e) // the new record is not deep yet
+	var ledger struct{ MintCursor uint64 }
+	e.report(t, "watchdog/ledger", &ledger)
+	if ledger.MintCursor > 1 {
+		t.Fatal("passed a record that is not deep", ledger.MintCursor)
+	}
+	c.jump(t, 2*time.Minute)
+	watch(t, e)
+	e.report(t, "watchdog/ledger", &ledger)
+	if ledger.MintCursor != 2 {
+		t.Fatal(ledger.MintCursor)
 	}
 }

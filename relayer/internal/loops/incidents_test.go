@@ -2,9 +2,10 @@ package loops_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -150,6 +151,17 @@ func TestAcceptedMintHash(t *testing.T) {
 	c.pausedFor(t, e, "mint-hash")
 	accept(t, e, "mint-hash", 0)
 	c.judged(t, e)
+	c.judged(t, e)
+	raw, _, err := e.Store.Report("watchdog/ledger")
+	must(t, err)
+	var ledger struct {
+		MintCursor uint64
+		MintReads  map[string]any
+	}
+	must(t, json.Unmarshal(raw, &ledger))
+	if ledger.MintCursor == 0 || ledger.MintReads["0"] == nil {
+		t.Fatal("when the passed one was read is not kept", ledger.MintCursor, ledger.MintReads)
+	}
 	e.healthyWatch(t)
 	other = 2
 	c.judged(t, e)
@@ -248,100 +260,123 @@ func TestWhatCannotBeAccepted(t *testing.T) {
 	}
 }
 
-const listFull = "the list is full: more may exist that are not shown"
-
-// falseBurns is a funded watchdog with n burns of which the first false ones have false records.
-func falseBurns(t *testing.T, n, wrong int) (*wdCluster, *env, []uint64) {
+// forty is a funded watchdog with 40 false burns.
+func forty(t *testing.T) (c *wdCluster, e *env, ids []uint64) {
 	t.Helper()
-	c := funded(t, 5)
-	var ids []uint64
-	for range n {
+	c = newWithdrawals(t, 5, 400*usd)
+	c.credits(t)
+	c.judged(t, c.Envs...)
+	for range 41 {
 		ids = append(ids, c.burn(t, 5*usd))
 	}
-	for _, id := range ids[:wrong] {
+	for _, id := range ids[:40] {
 		c.falseRecord(t, id)
 	}
-	e := c.Envs[4]
+	e = c.Envs[4]
 	c.judged(t, e)
 	return c, e, ids
 }
 
-func failedIDs(t *testing.T, e *env) []string {
+// burnFailure is what the failure of burn-record-differs says: the ids it names and its count.
+func burnFailure(t *testing.T, e *env) (named int, count string) {
 	t.Helper()
 	found, _ := loops.RunWatchdog(ctx, e.L)
 	for _, f := range found {
 		if f.Check == "burn-record-differs" {
-			return strings.Split(f.Details["ids"], ",")
+			if len(f.Details) != len(strings.Split(f.Details["ids"], ","))+2 {
+				t.Fatal(f.Details)
+			}
+			return len(strings.Split(f.Details["ids"], ",")), f.Details["count"]
 		}
 	}
-	return nil
+	return 0, ""
 }
 
-func TestAFullListCannotBeAccepted(t *testing.T) {
-	t.Parallel()
-	c, e, ids := falseBurns(t, 17, 17) // the last does not fit
-	refused := func() {
-		t.Helper()
-		i, err := loops.FindIncident(e.L, "burn-record-differs", ids[0])
-		must(t, err)
-		if i.Blocked != listFull || loops.AcceptIncident(e.L, i, "no") == nil {
-			t.Fatalf("%+v", i)
-		}
-		if len(failedIDs(t, e)) != 16 || c.pauseKind() == 0 {
-			t.Fatal(failedIDs(t, e), e.L.Alarms)
-		}
-	}
-	refused()
-
-	path := filepath.Join(filepath.Dir(e.PubDir), "db", "store.db")
-	must(t, e.Store.Close())
-	st, err := store.Open(path, store.Identity{ChainID: c.W.ChainID(), Vault: c.W.VaultAddress(),
-		Registry: c.W.Bridge(), NodeWallet: c.W.Identities[4].NodeWallet})
+func listed(t *testing.T, e *env) int {
+	t.Helper()
+	list, err := loops.Incidents(e.L)
 	must(t, err)
-	t.Cleanup(func() { st.Close() })
-	e.Store = st
-	e.start(t)
-	c.judged(t, e)
-	refused()
+	return len(list)
 }
 
-func TestAListBelowTheCapIsAcceptedAndStillTakesNewFindings(t *testing.T) {
+// noAcceptances is a store whose acceptances cannot be read.
+type noAcceptances struct{ loops.StoreAPI }
+
+func (s noAcceptances) Report(name string) ([]byte, bool, error) {
+	if name == "incidents" {
+		return nil, false, errors.New("the store does not read")
+	}
+	return s.StoreAPI.Report(name)
+}
+
+func TestFortyFalseBurns(t *testing.T) {
 	t.Parallel()
-	c, e, ids := falseBurns(t, 16, 15)
-	for _, id := range ids[:15] {
+	c, e, ids := forty(t)
+	if named, count := burnFailure(t, e); listed(t, e) != 40 || named != 16 || count != "40" {
+		t.Fatal(listed(t, e), named, count)
+	}
+	for _, id := range ids[:39] {
 		accept(t, e, "burn-record-differs", id)
 	}
 	c.judged(t, e)
-	e.healthyWatch(t)
-	c.falseRecord(t, ids[15])
+	if named, count := burnFailure(t, e); named != 1 || count != "1" {
+		t.Fatal("the last one does not fail alone", named, count)
+	}
+	accept(t, e, "burn-record-differs", ids[39])
 	c.judged(t, e)
-	if got := failedIDs(t, e); len(got) != 1 || got[0] != strconv.FormatUint(ids[15], 10) {
-		t.Fatal(got, e.L.Alarms)
+	e.healthyWatch(t)
+
+	real := e.L.Store
+	e.L.Store = noAcceptances{real}
+	c.judged(t, e)
+	if _, count := burnFailure(t, e); count != "40" {
+		t.Fatal("unread acceptances stand", count, e.L.Alarms)
+	}
+	e.L.Store = real
+	c.judged(t, e)
+	e.healthyWatch(t)
+
+	c.falseRecord(t, ids[40])
+	c.judged(t, e)
+	if named, count := burnFailure(t, e); named != 1 || count != "1" || listed(t, e) != 41 {
+		t.Fatal(named, count, listed(t, e))
 	}
 }
 
-func TestUndoWithAFullListDropsNothing(t *testing.T) {
+func TestOneOfFortyClears(t *testing.T) {
 	t.Parallel()
-	c, e, ids := falseBurns(t, 17, 1)
-	accept(t, e, "burn-record-differs", ids[0])
-	for _, id := range ids[1:] {
-		c.falseRecord(t, id)
-	}
+	c, e, ids := forty(t)
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	e.refresh(t)
+	e.L.Ten.Custody = asAsked{e.L.Ten.Custody, e.L.Ten.Token, ids[7]}
 	c.judged(t, e)
-	// 16 open: the acceptance does not count
-	if got := failedIDs(t, e); len(got) != 16 {
-		t.Fatal(got)
-	}
-	// and refused when it became full after the finding was read
-	i, err := loops.FindIncident(e.L, "burn-record-differs", ids[1])
+	c.judged(t, e)
+	list, err := loops.Incidents(e.L)
 	must(t, err)
-	i.Blocked = ""
-	if err := loops.AcceptIncident(e.L, i, "late"); err == nil || !strings.Contains(err.Error(), listFull) {
-		t.Fatal(err)
+	if len(list) != 39 || slices.ContainsFunc(list, func(i loops.Incident) bool { return i.ID == ids[7] }) {
+		t.Fatal(len(list))
 	}
-	must(t, loops.UnacceptIncident(e.L, "burn-record-differs", ids[0]))
-	c.judged(t, e)
-	if got := failedIDs(t, e); len(got) != 17 {
-		t.Fatal(got)
+}
+
+// asAsked is Custody showing record id as Token's burn request has it: the false one's block was replaced.
+type asAsked struct {
+	contracts.Custody
+	token contracts.Token
+	id    uint64
+}
+
+func (a asAsked) right(ctx context.Context, w contracts.Withdrawal) (contracts.Withdrawal, error) {
+	b, _, err := a.token.Burn(ctx, w.ID)
+	w.To = b.To
+	w.Hash = eip712.HashStruct(w.Claim())
+	return w, err
+}
+
+func (a asAsked) Withdrawal(ctx context.Context, id uint64) (contracts.Withdrawal, bool, error) {
+	w, ok, err := a.Custody.Withdrawal(ctx, id)
+	if err != nil || !ok || id != a.id {
+		return w, ok, err
 	}
+	w, err = a.right(ctx, w)
+	return w, ok, err
 }

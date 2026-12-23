@@ -977,8 +977,8 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   floor, lives and slashed mark 0: the wallet never bound); with none, `limit: wallets`. `statusFloor` keeps the highest
   `statusSeq` ever evicted: a wallet with no row answers it and a new row starts at it, so no old status applies again (N7); a
   status at or below it is counted (`received`) and not applied. So an honest wallet whose first status is delivered below the
-  floor binds and locks as usual, and Registry's next status (a higher `seq`) applies; if none ever follows, a locked bond is
-  released by the 180-day valve instead of 7 days after `Cancelled` or `Rejected`. A locked bond mirrors it and starts
+  floor binds and locks as usual. Its ways out: `leaveBond` with the Polygon wallet's signature; a newer status only if it is
+  itself a leaving one; the 180-day valve only for a bond that was never a member's. A locked bond mirrors it and starts
   leaving on `Exiting`, `Exited`, `Rejected`, `Cancelled`, or `Slashed` without a slash here (H5); `Inactive` keeps the
   bond. An older `seq` is counted on its first receipt and answers `received` (spec §7.11), then `done` (the matrix
   check `superseded_seq` expects this for rows marked `superseding`; Review Focus 2 is read against §7.11); the `statuses`
@@ -1028,8 +1028,8 @@ CS (legacy Decision 5) are in the manifest's table and the pointer, so a variant
   alone (no exit, no BondClear) every held, locked bond: members at the block, members since it (in the copy or dropped
   from it, as BondClear may be unreachable at the end of life) and applicants (fix round 1). `getRelease(key)`:
   `blocked|blockedAt|atBlock|released`.
-- **Decision subjects over the bridge's life** (Task 7 carry): 256 `(kind, key)` subjects, never evicted (the 257th
-  `limit`). Bonds' families: `bond` 1, `block` 1, `bondRelease` at most 65 (the members at the block and `final`),
+- **Decision subjects over the bridge's life** (Task 7 carry; since Task 32 an applied subject idle for 14 days + 1 hour makes
+  room, see "Subjects" under the relayer interface): 256 `(kind, key)` subjects. Bonds' families: `bond` 1, `block` 1, `bondRelease` at most 65 (the members at the block and `final`),
   `reserve` up to two per slash (the node wallet, the `slashId` of an `uphold`) plus `pool`, and one per `cancel` (the
   list's proposalId). So the table can reach 256
   only after about 94 slashes with reserve decisions (each a forfeited bond of 100,000 CS); `bondRelease` alone cannot.
@@ -1618,19 +1618,27 @@ the majority is N/2 + 1 and the two-thirds threshold ceil(2N/3).
   an evicted record is certified from the relayers' archives and checked by re-executing the source from the chain's call history.
 - **Item 38, a fabricated `FalseClaim`.** A colluding majority can slash an honest key; the slashed relayer appeals within 30 days and
   the slash is returned 60 days after the appeal unless a two-thirds `uphold` arrives first. A payout of the reserve (`<id>:r`, `<id>:p`,
-  `pool|<wallet>`) is not possible while a slash is under appeal; at N = 3 two colluders can uphold and reimburse themselves at most the
+  `pool` or a node wallet) is not possible while a slash is under appeal; at N = 3 two colluders can uphold and reimburse themselves at most the
   reserve, at N = 7 four colluders cannot uphold on their own (since revision 9.10 also not through a certificate signed over the shrunk
   copy: Bonds counts the slashed node in N until the slash is settled), except in the bounded variant below.
 - **Residual of the final re-review (accepted by the owner, 2026-12-21).** A majority coalition of `c` can fabricate slashes against `a`
   honest members, shrink the copy to `c` through Registry, apply `BondClear` for the evicted honest members after 30 days, and then
-  `uphold` once `ceil(2(c+a)/3) <= c` (`a <= floor(c/2)`): at N = 7, c = 4, two honest bonds (200,000 CS). It adds nothing beyond the
-  honest-majority assumption, since a majority already reaches `T` and can sign false vault claims. Relayer guidance: a kind-12 decision
+  `uphold` once `ceil(2(c+a)/3) <= c` (`a <= floor(c/2)` at once): at N = 7, c = 4, two honest bonds. **Corrected (spec 9.12):** a bond
+  that is cleared but not yet withdrawn is not counted at stake and can still be slashed, so the third follows if its owner has not
+  withdrawn: up to 300,000 CS, not 200,000. `leaveBond` and then `withdrawBond` right after the `BondClear` lose nothing. It adds
+  nothing beyond the honest-majority assumption, since a majority already reaches `T` and can sign false vault claims. Relayer guidance: a kind-12 decision
   refused `signature` at the raised bar cannot be retried after 14 days (`executedAt`), so Gov must re-propose.
 - **The delayed two-thirds attack: closed in revision 9.10** (final review C-2). It needed the departure to stop counting; Bonds now
   counts every ex-member whose bond it still holds, with no waiting period (see "Revision 9.10" above).
 - **Bond and reserve decisions wait for BondClears.** The bar is two thirds of N + atStake and may exceed N while many leavers are held
   uncleared; then no `bond`/`reserve` decision can pass until their `BondClear`s (plain two thirds of N) or the 30-day appeal window / the
   60-day `returnSlash` drain the count. Fail-closed on purpose: capping at N would reopen C-2. Tested in `BondsTest` and `StateBudgetTest`.
+  **Gov waits longer** (spec 9.12): it counts departed members for 90 days, so after 4 of 10 leave (N = 10, 7 needed, 6 left) no `bond` or
+  `reserve` proposal passes for 90 days; one already executed and refused by Bonds expires 14 days after its execution.
+- **Javadocs in `Bonds.java` that are out of date** (note N-3; comments do not change the deployed bytes). The class comment frees a wallet's
+  record only when "no status arrived": since 9.11 a status keeps it only when its `statusSeq` is above `statusFloor`, and then alone. The
+  comment on `free` keeps the keys of an ever locked bond for good: since 9.10 `drop` frees them too unless the bond was listed or slashed.
+  The comment on `statusFloor` gives too wide ways out: the right ones are above ("Full table").
 
 **Carried from the legacy bridge**
 

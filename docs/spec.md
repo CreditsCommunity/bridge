@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.11 (2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.12 (2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -49,6 +49,10 @@ watchdog check compares against Custody's record or the archive checked by repla
 done-set of `FalseClaim` ids instead of a window (N-3), and §3.3 item 32 states the self-slash and appeal route as
 the bound on a held leaver's bond (M-8, L-c).
 
+**Revision 9.12** (2026-12-23) records what building the relayer changed in its duties: no contract, certificate or
+constant changes. It corrects the accepted residual of a majority (§3.3 items 3 and 38, §5.6.4) and rewrites the
+watchdog (§7.5), the submission of certificates (§7.10) and the order of the pauses (§8.9).
+
 **Revision 9.10** (2026-12-21) records the fixes of the final whole-branch review: **C-3** a `SignerSet` needs a **majority** of the
 current set, in every Credits copy and in the vault (claims, mints and the other facts keep `T`); **C-2** Bonds' two thirds count the
 ex-members whose bond Bonds still holds, so a slash cannot lower the bar of its own appeal (this closes the delayed two-thirds attack);
@@ -66,6 +70,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.12 | 2026-12-23 | What building the relayer changed; no contract change. A majority can admit or reject an applicant, and its accepted residual at N = 7 is 300,000 CS, not 200,000 (§3.3 items 3 and 38). Relayer rules: watchdog (§7.5), signer sets with an unbound key, turns, several transactions at once, `post`, derived facts, first-wave mode (§5.14, §7.9, §7.10), `BandDay` for today (§5.7.3), `Payees` as of the epoch's start (§5.9.4), order of the pauses (§8.9). Corrected: the snapshot values (§7.6), the subject of a `reimburse` (§5.9.3), the ways out of a missed status (§5.6.3), the examples of §16 |
 | 9.11 | 2026-12-22 | **I-4** closed, with a limit (owner, 2026-12-22): in `Normal`, on 8 `Applied` records `applyRelayer` cancels the oldest one that is 3 days past `voteStart`, never listed by an applied `ConditionsDay` and without a passed outcome, else `limit` (§5.8, §14.2 item 4). `getRelayer`/`getRelayers` gain `listed` (0/1). **Rewards** clamps a `Participation` entry's `done` to its `expected` instead of refusing the certificate (§5.9.4). **Bonds** evicts status-only wallet rows on a full table, with a `statusFloor` (§5.6.3). No new method, type or channel |
 | 9.10 | 2026-12-21 | Final-review fixes. **C-3**: `SignerSet` at a majority of the copy's (and the vault's) current set (§5.3, §5.4 table, §6.3 `updateSigners`, §3.3 items 1 and 25). **C-2**: Bonds' two thirds for kind 12 and `bond` count N = copy members + ex-members whose bond Bonds holds at stake, from its own records (§5.6.4, §5.9.3, §3.3 items 32 and 38); the delayed two-thirds attack is closed. **C-1**: vault `deposit` refuses `maxCsPrice` > 10^12; `Mint` carries `min(maxCsPrice, 10^12)` (§5.5b, §6.3, §7.3, vectors `mintPrice`). **I-1**: Bonds frees the keys of a never-listed, never-slashed life on withdrawal, locked or not (§5.6.3). **I-2**: `cancelAsk` emits to the caller; buys and conversions leave the last 256 claim slots to rewards and returned asks (§5.7.3). **I-3**: a `reimburse` entry is paid in full or stays (§5.6.4). **I-4** open (§14.2). Final re-review: the C-2 shrink-and-wait variant by a majority coalition is a documented residual accepted by the owner on 2026-12-21 (§5.6.4, §3.3 item 38, §14.2 item 3), no code change |
 | 9.9 | 2026-12-21 | What the split plan's implementation changed (Tasks 1–38). **Ten contracts**: **Rewards** `CsUsdcRewards` (owner, 2026-12-19) takes the reward accounting from Tally (§5.1, §5.9.2, §5.9.4); `Genesis` names ten addresses, Registry takes the flag pair (10, 1) and the channel `flags.rewards`, `participation.tally` (source 6, only digests that agree with the accepted one) and `decisions.rewards` are new, `payouts` has Rewards as source, 28 channels, 67 ends, the digest of ten contracts (§5.4, §5.8, §7.6, §7.11). **Rewards rules**: epoch current − 1 only, 80 % rule with the hourly digests through source 6, `done` only for agreeing digests, `getPayout` for the epoch closed last, early close only when every eligible member's `Payees` is in (else epoch end + 2 days), member tenure kept in Rewards, `ownerShare` raise after 7 days and cut at once, flag source 10 (§5.9.4). **`Decision` replay rule**: for an absent subject `executedAt ≤ now − 14 days` is `done` and `> now + 1 hour` is `time` (unsigned), an applied subject idle 14 days + 1 hour is evicted (256 subjects, a pending one never), Registry exempts `block` from the age check (§5.4). **Kind 12**: subjects `<slashId>:r`, `<slashId>:p`, `<slashId>` (`uphold`), `pool\|<wallet>`; the pooling date `max(slashedAt, appealAt or the uphold's executedAt) + 90 days`, judged on `executedAt`; `getSlash` `appealAt` shows the `uphold` execution time; the `reimburse` key lock (21 days + 1 hour, passed proposals only); the two-thirds N = members + nodes departed from Gov's copy in the last 90 days (§5.9.3). **Attest** target 95,000 B (owner, 2026-12-19, §5.15). **Runtime facts** (§13): the pruner's saving, ten states on one heap, the ten contracts on a private network; getters that read block time must be signed calls on a real node; csUSDC credited only by relay is absent from the node's holder list. **Open** (§14.2): the delayed two-thirds attack, `stale` vs `none` for a decision refused as not newer, relayer guidance for a first decision older than 14 days. Other amendments recorded in the README's "Relayer interface" and §5.5–§5.14: slice rest as a kind-2 debit, partial write-off by `voidShortfall` limited to the refused range, Mint's mismatch trigger (union of members that disagree, accounting frozen at a set change), bond table eviction (owner, 2026-12-13), Registry application lapses (Bootstrap 30 days, passed `passedAt` + 90 days, one open application per node wallet, key cap on emitted sets), Custody's confirmation lowering waits 7 days and its worst state bound 320,000 B, Registry's worst state 600,000 B, Mint's about 255 KB |
@@ -359,8 +364,8 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 |---|---|---|
 | User | Deposit, withdraw, trade, migrate own funds | Move anyone else's funds |
 | A single relayer | Sign, attest, pause the vault and Token within the pause limits ([§8.9](#89-pause-and-unpause)), propose, vote, prove a false signature | Mint, pay a claim, unpause or change a setting alone |
-| A threshold `T` of relayers | Mint for a deposit (the `Mint` to Mint and the `MintOrder` to Token), sign a claim, update the vault's signer set and the copies, certify positive facts between the Credits contracts (debits of `EXCHANGE`, vault views, payouts), attest values (relayer conditions, participation reports, vault view); a positive outcome (a condition true, a wallet trusted on a day) counts at `T` | Deactivate a relayer or make a voter ineligible: a negative outcome needs more than half of the active relayers (review 2026-12-08, finding 1); change a hard cap; move user USDC other than through claims; change the bond or the vault cap without two thirds of the active relayers (D20); release the bond of a relayer still in the vault's signer set, or of any former member without a `BondClear` at two thirds; admit a relayer after activation without the community vote; unpause alone (needs `U`, [§8.9](#89-pause-and-unpause)) |
-| More than half of active relayers | Certify harmful facts (a false claim to Bonds, a slash, an inactivity flag, a status, a rejected vote), and so also **withhold** a `FalseClaim` (item 25) or fabricate one, which an appeal undoes after 60 days unless two thirds uphold it (item 38); certify a `Burn` that erases a user's withdrawal, unslashably ([§3.3](#33-what-is-not-protected) item 18); certify the credits of `EXCHANGE` (`ExchangeCredit`), which decide whose in-flight csUSDC an id spends (item 17, R2); certify the daily band (`BandDay`) inside Exchange's hard ratchet (item 34); change parameters within hard caps (7-day delay in the target), admit versions, block permanently, register migration targets | Change code; exceed hard caps; use the slash reserve; release a former member's bond; admit or reject an applicant |
+| A threshold `T` of relayers | Mint for a deposit (the `Mint` to Mint and the `MintOrder` to Token), sign a claim, update the vault's signer set and the copies, certify positive facts between the Credits contracts (debits of `EXCHANGE`, vault views, payouts), attest values (relayer conditions, participation reports, vault view); a positive outcome (a condition true, a wallet trusted on a day) counts at `T` | Deactivate a relayer or make a voter ineligible: a negative outcome needs more than half of the active relayers (review 2026-12-08, finding 1); change a hard cap; move user USDC other than through claims; change the bond or the vault cap without two thirds of the active relayers (D20); release the bond of a relayer still in the vault's signer set, or of any former member without a `BondClear` at two thirds; admit a relayer after activation without the community vote, unless `T` is also the majority (N ≤ 13, [§3.3](#33-what-is-not-protected) item 3); unpause alone (needs `U`, [§8.9](#89-pause-and-unpause)) |
+| More than half of active relayers | Certify harmful facts (a false claim to Bonds, a slash, an inactivity flag, a status, a rejected vote), and so also **withhold** a `FalseClaim` (item 25) or fabricate one, which an appeal undoes after 60 days unless two thirds uphold it (item 38); certify a `Burn` that erases a user's withdrawal, unslashably ([§3.3](#33-what-is-not-protected) item 18); certify the credits of `EXCHANGE` (`ExchangeCredit`), which decide whose in-flight csUSDC an id spends (item 17, R2); certify the daily band (`BandDay`) inside Exchange's hard ratchet (item 34); admit or reject an applicant against the community vote (item 3, revision 9.12); change parameters within hard caps (7-day delay in the target), admit versions, block permanently, register migration targets | Change code; exceed hard caps; use the slash reserve; release a former member's bond |
 | Two thirds of active relayers (`yes ≥ ceil(2N/3)`) | Use the slash reserve: return a bond after an appeal, reimburse users, pay the prover (D4); certify a `BondClear` that releases a former member's bond (item 32); `uphold` an appealed slash, including a fabricated one, and so keep any honest bond in the reserve (item 38) | Anything else beyond a majority |
 | Majority of active founders | Change the trusted whitelist on the vault | Anything else beyond a normal relayer |
 | Community nodes (registered node wallets with ≥ 500,000 CS of active one-year delegations from other wallets; active relayers vote too) | Vote on relayer applications after activation: an applicant is admitted with yes votes from one third of the active relayers and one third of all eligible voters within 14 days; only voters registered before the application count (D18, D19) | Anything else; they hold no key of the bridge |
@@ -428,6 +433,9 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 3. **A majority of all relayers** can change parameters within the hard caps, admit a relayer
    version, block the bridge permanently and register a migration target. Users who disagree
    have 7 days to withdraw before a change applies; migration is never forced.
+   A majority can also **admit or reject an applicant whatever the community voted** (revision 9.12): `VoteOutcome` is
+   certified at a majority and Registry does not see Tally's votes. For N ≤ 13 the majority is `T`. An admitted relayer
+   still needs a `ConditionsDay` at `T` that lists it.
 4. **Value of slashed bonds.** CS has no reliable market price; slashed CS may be worth less than
    the loss. Bonds are CS only (D18): there is no USDC bond that a coalition controlling the
    signer set could recover (C2), and csUSDC bonds are not accepted (D6).
@@ -465,8 +473,8 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    500,000 CS each. Measured on mainnet (knowledge base, trusted-seat concentration): 17 of the
    stake-eligible nodes send their rewards to one address and 7 are delegated by one holder, so
    one operator can hold a large share of the eligible voters; it still cannot admit anyone
-   without one third of the relayers, and the relayers cannot admit anyone without one third of
-   all voters. Relayers vote because they were chosen already (owner, D19); from about 15
+   without one third of the relayers, and relayers below a majority cannot admit anyone without one third
+   of all voters (item 3). Relayers vote because they were chosen already (owner, D19); from about 15
    relayers they are a large part of the electorate. Low turnout rejects an applicant. The vote
    decides who joins, not what the threshold signs.
 11. **Full-node check** (D18). The check proves that the operator can serve the full history from
@@ -560,7 +568,9 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    source-level pruner of revision 9.6 runs before compilation and its output is the committed `gen/` file that
    the pointer names, so the deployed bytes stay plain `javac` output of reviewable source ([§5.15](#515-size-budgets-and-deploy)).
 24. **Unbonded member.** If `T` relayers attest a bond condition falsely, a relayer without a bond in Bonds
-   could join the set; Bonds lists it (`unbonded`) and the watchdog pauses the vault and Token.
+   could join the set; Bonds lists it (`unbonded`) and the watchdog pauses the vault and Token. A member that was
+   genuinely slashed is listed too, until the set without it applies: for that it does not pause (revision 9.12,
+   [§7.5](#75-watchdog-every-cycle)).
 25. **Slashing by certificate** (revision 9.6, owner decision 2026-12-12; option (C) of [§5.1](#51-the-ten-contracts);
    replaces "slashed at once" of revisions 8 to 9.5).
    - **What stays trustless.** Anyone can prove a false signature in Custody, at any time and in any state, with
@@ -631,7 +641,11 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    total written off, so I23 can be checked again), and it does extinguish what those users were owed: it should be
    used only after the bug's cause and the owed amounts have been published. While shortfalls
    remain, the watchdog keeps Token paused (I23 is broken); this is relayer policy, not enforced: `U`
-   relayers can lift the pause (P5).
+   relayers can lift the pause (P5). **Way out** (revision 9.12): Token applies the decision only while it is not
+   paused, so the relayers' own rule would have kept the repair from ever applying. Once Token holds a `voidShortfall`
+   that names ids of the refused range and its 7 days have passed, the shortfall only alarms and honest relayers may
+   approve the unpause, for at most 6 hours, once per refused range, and only while the gap does not grow. Without such a
+   decision the refused range is sent again once a day, in case the bug was repaired.
 29. **Undeliverable claims** (N8, P4, R4). Relayers call `deliverCs` for **every** claim untouched for 30 days,
    up to 16 per cycle, oldest first ([§7.6](#76-state-digests)); a claim is **untouched** while nothing was
    credited to it and no delivery succeeded since its last change. `deliverCs` succeeds for any wallet key, so a
@@ -643,7 +657,9 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 30. **Unbound keys** (N5). A relayer whose key in Bonds' copy is not bound to it in Bonds 7 days after
    Bonds applied the set (possible only if the key is bound to another node wallet, which only its holder
    can arrange) is slashed by anyone with `slashUnbound`; so no relayer can hold the set chain or keep an
-   unslashable key.
+   unslashable key. Since `slashUnbound` needs the set applied, such a set is signed 6 hours after Registry recorded it
+   ([§7.10](#710-certificates-and-relays), revision 9.12). **Cost:** fewer than `T` keys of a set can have no bond behind
+   them, for up to 7 days each, longer if the member rotates again; they cannot sign a claim alone.
 31. **End-of-life releases by Gov decision** (Q2 option B, owner decision 2026-12-11, revision 9.5, for size).
    After a block, a bond of a member at the block leaves Bonds only on a `bondRelease` decision passed and
    certified at a **majority** ([§5.6.5](#565-end-of-life)). Bonds refuses any release that breaks a condition
@@ -692,13 +708,17 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
      leaver appeals at once), plus the proof and relay times. The valve is intended (ruling of
      revision 9.8): it moves CS only back to the leaver's own `csReturn`, and only when a two-thirds `uphold` is
      missing, which is exactly what the minority that withholds the `BondClear` causes.
+   - **A claim whose signers cannot be read** (revision 9.12). A claim that reached the vault through another contract, or
+     whose call cannot be decoded, does not show its signers in the transaction's input. If it is not Custody's payment,
+     relayers sign no `BondClear` for **any** member of the vault's set at that block until a trace of the transaction names
+     the signers: evidence that is hidden must not free the bond. Honest leavers of that set wait meanwhile.
    - **Not needed** by unbound deposits, bonds of applicants that never became members, the excess of
      `releaseExcessBond` (already a two-thirds `bond` decision) and the final end-of-life release.
 33. **Two relays per deposit; Token's full stop on a mint conflict is relayer-driven** (revision 9.6).
    - **Mint.** `Mint` at `T` to Mint, then `MintOrder` at `T` to Token. **Trust is unchanged**: a colluding `T`
      could already invent a mint. **Liveness is unchanged**: each hop is blocked by the same `N − T + 1` silent
      relayers, and H1 holds for both (a relayer signing other data never blocks either). **Latency** grows by one
-     relay: the order is signed at `creditsConfirmations` depth (10 blocks, ≈ 13 s) and submitted after 0–60 s.
+     relay: the order is signed at `creditsConfirmations` depth (10 blocks, ≈ 13 s) and submitted in turn ([§7.10](#710-certificates-and-relays)).
    - **Conflict.** A second `Mint` hash reaching `T` members puts **Mint** in `mismatch`: it refuses new mints and
      issues no order until the `conflict` decision, so mints still stop on their own. Token no longer has the
      non-expiring `mint-mismatch` full pause of revisions 9 to 9.5: the watchdog of two distinct honest relayers
@@ -751,7 +771,7 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    `uphold`, passed and certified at `ceil(2N/3)`, arrived first ([§5.6.4](#564-slashing-by-proof-and-slash-reserve)).
    While a slash is under appeal and not upheld, no reserve payout can spend it. Bonds counts the slashed ex-member in the two thirds of its
    own `uphold` until the slash is settled (revision 9.10, C-2, [§5.6.4](#564-slashing-by-proof-and-slash-reserve): `N' = N + atStake`), so the
-   shrinking of the copy by the slash itself, immediately or after any waiting, gives the coalition nothing. **Residual**: a coalition of a **majority** `c` can still do this in bounded form: fabricate slashes against `a` honest members, evict the other honest members through Registry and a `SignerSet` at a majority (the copy becomes `c`), wait the 30-day exit delay and apply `BondClear` for the evictees at two thirds of the plain N (their bonds go back and stop counting), and then `uphold` once `ceil(2(c+a)/3) <= c`, i.e. `a <= floor(c/2)` (N = 7, c = 4: two honest bonds, 200,000 CS; N = 64, c = 33: up to 16). **Accepted by the owner on 2026-12-21**: a majority already reaches `T` and can sign false vault claims, so this adds nothing beyond the honest-majority assumption.
+   shrinking of the copy by the slash itself, immediately or after any waiting, gives the coalition nothing. **Residual**: a coalition of a **majority** `c` can still do this in bounded form: fabricate slashes against `a` honest members, evict the other honest members through Registry and a `SignerSet` at a majority (the copy becomes `c`), wait the 30-day exit delay and apply `BondClear` for the evictees at two thirds of the plain N (their bonds may go back and stop counting), and then `uphold` once `ceil(2(c+a)/3) <= c`, i.e. `a <= floor(c/2)` **at once** (N = 7, c = 4: two honest bonds; N = 64, c = 33: up to 16). **Corrected in revision 9.12:** that is not the total. A bond that is cleared but not yet withdrawn is not at stake and can still be slashed, so once the first slashes are upheld the evicted members that have not withdrawn follow: at N = 7, c = 4 up to **all three honest bonds, 300,000 CS**, not 200,000. A member that calls `leaveBond` and `withdrawBond` right after its `BondClear` loses nothing (alarm `bond-withdrawable`, [§7.5](#75-watchdog-every-cycle)). **Accepted by the owner on 2026-12-21**, at the lower figure: a majority already reaches `T` and can sign false vault claims, so this adds nothing beyond the honest-majority assumption.
    Short of that, a majority below two thirds
    of `N'` freezes an honest bond for at most 30 + 60 days; a coalition of `ceil(2N/3)` can uphold its fabricated slashes and
    then pay the reserve to itself with `reimburse`: at most **every honest bond** (64 × 100,000 CS at the bounds), and
@@ -829,9 +849,11 @@ proposal ([§8.7](#87-governance)) and signed to the vault by `T` relayers ([§6
 - **Claim page**: static HTML/JS. Reads the withdrawal from Custody (through any public node API or a
   relayer's published copy), fetches signatures from the relayers' URLs registered in Registry, orders
   them, and lets the user send `claim` from their own wallet. When an urgent signed update (signer set,
-  pause, unpause) has its signatures but has not been applied for more than 1 hour, the page says so
+  unpause) has its signatures but has not been applied for more than 1 hour, the page says so
   and offers a separate button to submit it at the user's own cost; it is never added to the user's
-  claim or charged automatically, and the gas pool does not refund it (F6). The swap page reads the
+  claim or charged automatically, and the gas pool does not refund it (F6). A `Pause` is offered 5 minutes after it
+  was published, while its deadline is at least 2 minutes away (revision 9.12): it lives at most 1 hour, so the
+  1-hour rule would never offer it. The swap page reads the
   book from Exchange and the user's balance from Token.
 
 ### 4.1 Identities of a relayer
@@ -1142,17 +1164,20 @@ version admissions and retirements, the bond amount and the conflict resolution 
   `getBond` shows them and
   `at = ceilHour(max(exitAt, removedFromVaultAt) + 30 days + Σ pauseMs)`, where `Σ pauseMs` is the total length of the
   closed pauses that node wallet started on Token and on the vault while its bond was bound (from Token's call history
-  and the vault's `PauseApplied`/`Unpaused` events and full-pause expiries), and `ceilHour` rounds up to the next full
+  and the vault's `PauseApplied`/`Unpaused` events). A pause counts for the relayer that opened the episode, from its first pause
+  to its unpause: a full level that expires leaves the single level and ends nothing (revision 9.12). And `ceilHour` rounds up to the next full
   hour. Relayers sign it only when, in their own reading: `at ≤ now` (Credits block time); no pause that node wallet
   started is still open; Custody holds no false-claim record for any key of that node wallet; and every vault claim
   accepted so far (paid or queued, review L-3) that carries a signature of those keys matches Custody's record (a
-  mismatch is proven in Custody first). Bonds' checks are in [§5.6.3](#563-bonds) item 4.
+  mismatch is proven in Custody first; a claim whose signers cannot be read counts against the whole set of its block,
+  [§3.3](#33-what-is-not-protected) item 32). Bonds' checks are in [§5.6.3](#563-bonds) item 4.
 - **`BandDay`** (relayers → Exchange, majority). A derived fact with no channel, and since revision 9.7 (review M-7) a
   **pure function of on-chain values**: Exchange's held band, Exchange's accumulator of `day − 1` and its last
   qualifying day per threshold, and Gov's executed parameters as they stood at 00:00 UTC of `day` (a risk-raising band
   parameter counts only if executed at least 7 days before that instant, the delay Exchange applied until revision
   9.5). The computation is in [§5.7.3](#573-asks-and-band). A missing day keeps the held band; the next certificate
-  continues from the held band, not from the band that would have been certified.
+  continues from the held band, not from the band that would have been certified. Relayers sign it for today as soon as
+  yesterday's is settled ([§5.7.3](#573-asks-and-band), revision 9.12).
 
 **The replay rule of `Decision`** (revision 9.9, Tasks 28, 29 and 32; owner-approved). A target keeps, per
 `(kind, key)` subject, the last applied `seq`; a decision is applied only with a greater `seq`. The table of subjects
@@ -1537,13 +1562,17 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
    and sign a `SignerSet` only when each member's key in it is bound in Bonds to that node wallet **or is
    already replaced by that member's key in a later set Registry recorded** (then it is current on the vault
    only between two back-to-back submissions). Bonds lists in `getState` `unboundKeys` the members of its
-   copy whose current key it has not bound; the watchdog pauses the vault and Token on it. **`slashUnbound(nodeWallet)`** (A;
+   copy whose current key it has not bound; the watchdog raises a critical alarm, and pauses the vault and Token only when
+   they are `T` or more (revision 9.12: otherwise one member could buy a pause with its bond). **`slashUnbound(nodeWallet)`** (A;
    refused `limit` while `signerKeys` is full, since then nothing could be bound, P1):
    if a member of Bonds' copy still has a current key not bound to it in Bonds 7 days after Bonds
    applied the set that made it current, its bond is slashed as by a proof (the caller is the prover). This
    happens only when the key is bound to another node wallet, which only the key's holder can arrange;
    otherwise any relayer binds it within the 7 days. So no single relayer can stall the set chain or keep an
-   unslashable key (N5, [§3.3](#33-what-is-not-protected) item 30). Operators send every `Bind` to both
+   unslashable key (N5, [§3.3](#33-what-is-not-protected) item 30). **Honest software calls it only for the member's own act**
+   (revision 9.12): when Registry holds a `Bind` of that node wallet for that key, which Registry takes only from the node
+   wallet itself. Without one the key was put into the set by others, a majority framing the member: no call is made and
+   the critical alarm `framed-member` is raised. Operators send every `Bind` to both
    contracts, `bindUpdate` first (L6: a `csReturn` changed in Registry only is the operator's own fault, and
    any relayer may still relay it).
 3. **Lock** (revision 9.7, review C-1: no certificate reaches a bond its owner has not locked).
@@ -1556,7 +1585,10 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
      6 and 10); this also settles N7 without any certificate. The genesis locks **only** the signers' bonds (N9).
    - **Every other bond is inert until its owner locks it**, whether bound before or after the genesis: its owner calls
      `lockBond()` (W), and the relayer software calls it only after checking that Bonds' `getGenesis()` equals the
-     published genesis hash ([§5.14](#514-bootstrap-and-genesis) step 10). An **inert** bond is not locked by
+     published genesis hash ([§5.14](#514-bootstrap-and-genesis) step 10). It compares, again right before it sends, Bonds'
+     hash with Registry's, with the one it signed itself and with the published genesis file; a hash that differs or
+     cannot be read refuses the call. The same check stands before every payment to Bonds, which passes only while
+     Bonds has no genesis or the right one (revision 9.12). An **inert** bond is not locked by
      membership in any copy; a `FalseClaim` or `slashUnbound` naming one of its keys is refused (`state`, not
      recorded, so a real one applies once the bond is locked); a `RelayerStatus` updates only its `statusSeq`; it needs
      no `BondClear`; and its owner withdraws it at any time. So a hijacked genesis, whose copy is the stranger's,
@@ -1603,7 +1635,7 @@ id already recorded is not provided: it would only help from N = 14 and costs Cu
 6. **Unbonded members.** A member of Bonds' copy without a bound and locked bond (possible only if `T` relayers
    attested its bond condition falsely, or for a founder whose set-0 key did not sign the genesis until it calls
    `lockBond()`, revision 9.8) is listed by `getState` `unbonded`; the watchdog pauses the vault and
-   Token on it.
+   Token on it. So is a slashed member until its removal arrives, with the exception of [§7.5](#75-watchdog-every-cycle).
 
 CS leave Bonds only by emitted transfers in the call that releases them (as revision 8 §5.6: one
 transfer per call, rounded down to 6 decimals and to at most 10⁸ CS, checked after the `double`
@@ -1618,8 +1650,9 @@ returns the slash unless two thirds uphold it). **Bond-table eviction** (owner, 
 evicts the oldest idle bond, (i) never locked and never listed, at least 7 days old, or (ii) locked, never listed, never
 slashed, once its owner could withdraw (7 days after Rejected or Cancelled, 180 days after the lock), its CS going to the
 node wallet that deposited; members, past members and slashed bonds are never evicted. **Keys of a withdrawn or evicted bond**
-(revision 9.10, review I-1): a bond that was never listed in an applied copy and never slashed frees the keys of its life, and
-its wallet record when no key is left, whenever its record goes (withdrawn, evicted), **locked or not**; before, one free `lockBond`
+(revision 9.10, review I-1): a bond that was never listed in an applied copy and never slashed frees the keys of its life
+whenever its record goes (withdrawn, evicted), **locked or not** (a locked life keeps its wallet record: the nonce floor in it, M5,
+guards against a replayed `Leave`); before, one free `lockBond`
 call made them permanent, and 128 such lives (all CS returned) filled the 2,048-key table for good. The argument of `free` holds
 unchanged: no key of such a life was ever in an applied copy, so no certificate counted it and no real `FalseClaim` can name it. Keys of
 a listed or slashed life stay (M1). Revision 9.11: a wallet record whose last key goes with a never-locked life of a never-slashed
@@ -1632,8 +1665,8 @@ one at or below it is counted and not applied. **What it can cost:** only status
 so the floor stays about as many statuses behind the newest one as there are status-only rows (nearly the whole table; the
 distance **shrinks as locked rows fill the table**). A wallet with a bond has a row from `bindBond` on, which starts at the floor,
 so a status at or below it that is still to be delivered is missed also by a bonded wallet: it must be that late. A missed
-`Exiting`, `Rejected` or `Cancelled` does not lose the bond: the leaver uses `leaveBond` with its Polygon wallet's signature, or a
-newer status from Registry applies (a new application, a `csReturn` change), or the 180-day valve releases it. (A row started at
+`Exiting`, `Rejected` or `Cancelled` does not lose the bond (ways out corrected in revision 9.12): the leaver uses `leaveBond` with its Polygon wallet's
+signature; a newer status helps only if it is itself a leaving one; the 180-day valve is only for a bond that was never a member's. (A row started at
 0 would instead let anyone replay an old `Cancelled` or `Exiting` against a new bond.) A `reserve` `cancel` at two thirds
 keyed by `proposalId` drops the unpaid entries of a list; the final release applies to every held locked never-slashed
 bond still in the copy. Founders must bind within 7 days of the genesis (relayer rule). Custody's
@@ -1725,14 +1758,16 @@ record). Nothing certified or back-datable is used: only Bonds' own records, at 
 `N'` may exceed what the coalition holds. Why: a coalition that certifies a fabricated `FalseClaim` (a majority) shrinks the copy by the
 victim's removal and would then reach two thirds of the smaller N; the victim of a slash now counts until the slash is settled, so a slash
 can be upheld only by two thirds of the set *including the slashed node* (N = 7: 5 of the remaining 6), so the shrinking of the copy by the
-slash itself gives nothing, however long the coalition waits. **Residual (final re-review, New Breakage 1)**: a coalition of a **majority** `c` can still do this in bounded form: fabricate slashes against `a` honest members, evict the other honest members through Registry and a `SignerSet` at a majority (the copy becomes `c`), wait the 30-day exit delay and apply `BondClear` for the evictees at two thirds of the plain N (their bonds go back and stop counting), and then `uphold` once `ceil(2(c+a)/3) <= c`, i.e. `a <= floor(c/2)` (N = 7, c = 4: two honest bonds, 200,000 CS; N = 64, c = 33: up to 16). **Accepted by the owner on 2026-12-21**: a majority already reaches `T` and can sign false vault claims, so this adds nothing beyond the honest-majority assumption. **No deadlock**: every way `atStake` falls avoids the bar: `BondClear` needs two thirds of the plain N, `returnSlash` and the end of
+slash itself gives nothing, however long the coalition waits. **Residual (final re-review, New Breakage 1; corrected in revision 9.12)**: a **majority** `c` can still take honest bonds, `a <= floor(c/2)` at once and then those cleared but not yet withdrawn: at N = 7, c = 4 up to three bonds, 300,000 CS ([§3.3](#33-what-is-not-protected) item 38, accepted). **No deadlock**: every way `atStake` falls avoids the bar: `BondClear` needs two thirds of the plain N, `returnSlash` and the end of
 the appeal window need time only. So even when `atStake` is large enough that `ceil(2N'/3)` exceeds N (no bond or reserve decision can pass),
 the count drains by itself; the bar is deliberately not capped at N (that would reopen C-2 once the colluders are all of N). Liveness of
 bond and reserve decisions depends on `BondClear`s being delivered. Consequences: an honest leaver raises the reserve bar by one until its `BondClear` applies (about 30 days), never the `BondClear`
 bar itself (plain N, so mass exits cannot deadlock); if the bar is unreachable the reserve is frozen and appealed slashes return after 60
 days, the safe direction (the accepted cost of option (b), item 38). **Gov's 90-day rule** (§5.9.3) is kept as Gov's own bookkeeping for
-what it lets pass; it no longer binds anything, since Bonds checks the certificate itself and its count is the stricter one: a decision
-that Gov passes at its N but Bonds' N' refuses is simply not applied (Bonds is the source of truth for what a reserve decision can do).
+what it lets pass. For safety it binds nothing, since Bonds checks the certificate itself. **For liveness it does** (revision 9.12): after
+4 of 10 relayers leave, Gov's N stays 10 for 90 days and its two thirds, 7, are more than the 6 left, so no `bond` or `reserve` proposal
+passes in that time, although Bonds stops counting a leaver at its `BondClear` (about 30 days); a decision already executed, but refused by Bonds'
+raised bar, expires 14 days after its execution and must be proposed again. A decision that Gov passes at its N but Bonds' N' refuses is not applied (Bonds is the source of truth for what a reserve decision can do).
 
 **Per-slash bookkeeping, in Gov** ([§5.9.3](#593-gov)). The automatic pay-prover proposal and the pooling of old
 slashes are Gov's bookkeeping, checked when Gov passes a `reserve` proposal; Bonds holds the CS, the appeals and the
@@ -1863,6 +1898,10 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
     wallet, of a slice the zero wallet), and per threshold the last day that had a qualifying fill
     (`lastQualifying`, revision 9.7): about 330 B of state. Since revision 9.6 `bandMinTrade` takes one of these
     four values ([§11](#11-parameters)), and relayers read the matching sums with `getBandDay(day)`.
+  - **When they sign** (revision 9.12). The oldest day Exchange still takes comes first: today's `BandDay` is
+    signed only once Exchange holds yesterday's at depth. So a day's trades move the band the next day, and every signer
+    starts from the same held band. A relayer without the genesis file signs none, since it cannot
+    tell the genesis day.
   - **What the relayers compute** ([§5.4](#54-certificates); a pure function of on-chain values since revision 9.7,
     review M-7). For `day` (today or yesterday, after the held band's day `h`), with `T0` = 00:00 UTC of `day`:
     - **parameters**: Gov's band parameters as executed by `T0`, a risk-raising change (a larger `bandDown` or
@@ -1870,7 +1909,8 @@ never through a claim, so a full claim table cannot keep a maker from cancelling
       block flag was set by `T0`;
     - **inputs**: Exchange's held `ref`; its sums of `day − 1` at the threshold equal to `bandMinTrade`
       (`getBandDay(day − 1)`); its last qualifying day at that threshold (`lastQualifying`, kept by Exchange per
-      threshold);
+      threshold), taken as **no earlier than the day of the genesis** (revision 9.12: Exchange shows none before the first
+      trade, and the reference would decay from the first day instead of after `bandIdleDays`);
     - **`ref`**: if neutral, the held `ref`; else if `day − 1` has qualifying fills, their VWAP
       `floor6(Σ csUSDC / Σ CS)`; else, with `decayDays = min(day − h, max(0, (day − 1) − lastQualifying − bandIdleDays
       + 1))`, `max(0.000001, floor6(held.ref × (1 − bandDown)^decayDays))` (each factor applied and floored day by
@@ -1986,11 +2026,15 @@ copy (members = who attests in `Normal`); `RelayerStatus` (its mirror: id, node 
 - `conditions` (today or yesterday; `relayerId:DTFB,...`): **D** delegations, **T** trusted in the last
   30 days, **F** full node and **B** (new) a bond of `bondAmount` bound and locked in Bonds for the
   relayer's node wallet **with the key Registry currently records for it** (H1), read from Bonds' getter (in
-  `Bootstrap`, before any bond can be locked, "bound" only: [§5.14](#514-bootstrap-and-genesis) step 3); each `1`/`0`/`u`; every `Applied`/`Active`/`Inactive`
+  `Bootstrap`, before any bond can be locked, "bound" only: [§5.14](#514-bootstrap-and-genesis) step 3); false for an applicant whose
+  Polygon wallet in Registry is not the bond's, since none of its later keys could be bound (revision 9.12); each `1`/`0`/`u`; every `Applied`/`Active`/`Inactive`
   record of the mirror; the submitter's own entry `uuuu`. Tallied per element: positive at `T`, negative
   at a majority, decided once. Runs: a day with the four accepted true continues the ok run; one
   accepted false continues the fail run; an undecided day extends neither. A value that differs from the
-  decided one on two consecutive days is a condition divergence (rewards only, findings 1b and 8);
+  decided one on two consecutive days is a condition divergence (rewards only, findings 1b and 8).
+  Relayers leave out, just before they send, the ids Attest's mirror does not hold: one such id refuses the whole
+  payload, and a second payload of the day is `limit`. They send neither `conditions` nor voters (Tally) while their own
+  watchdog's verdict is not good (revision 9.12);
 - `participation` (any of the 30 days before today, days independent; `day|chunkIndex|chunkCount|listHash|w1,...`,
   ≤ 128 wallets): any report accepted at `T` counts for its day, reports OR-ed; `recentTrusted` ≤ 1,024
   wallets; trusted is false only when at least 20 of the last 30 days have an accepted report and none
@@ -2067,7 +2111,7 @@ bound by hash, so `T` attesters can no longer choose the payees).
 
 **Subjects of kind 12 and the reimburse lock** (revision 9.9, Gov review and fix rounds 2 and 3). Each `reserve`
 decision has its own subject in the targets' decision table: `<slashId>:r` for `return`, `<slashId>:p` for `prover`,
-`<slashId>` for `uphold` (and `cancel`), and `pool|<wallet>` for a `reimburse` (its key is `pool` or the node wallet). Bonds
+`<slashId>` for `uphold` (and `cancel`), and the key itself, `pool` or a node wallet, for a `reimburse` (corrected in revision 9.12). Bonds
 acts on **that slash** (it keys `return` and `prover` per slash, not per node), so a newer decision for one slash never
 replaces a decision still waiting out its 7-day delay for another, and Gov no longer holds a decision back (`HOLD_MS` is
 removed); Bonds is the source of truth for what is paid, and Gov re-arms the automatic pay-prover proposal when its
@@ -2084,7 +2128,7 @@ nodes) and an overflow is folded into an aggregate that never under-counts. A le
 days (accepted). It applies to every two-thirds kind, `uphold` included. **Relation to Bonds** (revision 9.10): Gov's N is advisory,
 because a `Decision` is a relayer-signed certificate that Bonds checks against its own copy; the bar that binds is Bonds' `N' = N +
 atStake` ([§5.6.4](#564-slashing-by-proof-and-slash-reserve)), counted from Bonds' own records with no waiting period. Gov's 90-day departed rule stays
-(it is cheap and keeps Gov from passing what Bonds would refuse) but is no longer load-bearing.
+(it is cheap and keeps Gov from passing what Bonds would refuse) but is no longer load-bearing; what it costs when many leave is in [§5.6.4](#564-slashing-by-proof-and-slash-reserve).
 
 **Per-slash reserve rules** (revision 9.6; appeals back in Bonds since revision 9.7, review H-1). Gov keeps a record
 per `Slashed` it received (`slashId`, node wallet, prover, `reserveCs`, arrival, pooled), bounded at 64 records with the
@@ -2127,6 +2171,12 @@ never refuses the certificate for it. Attest credits `done` to the epoch of the 
 each UTC day, so with `t0` inside a day a member that attests on both boundary days has one day more of `done` than of
 `expected` (16 of 14); a refusal would void that source's epoch for everybody. The recorded `hashStruct` (channel) stays the
 source's; only the accounting uses the clamped value.
+
+**What the relayers sign** (revision 9.12). `Payees(e)` lists the delegations that began before the start of epoch `e` and
+end at least 25 hours after it, read on the first day of `e` from a block past its start: a node deletes ended
+delegations, so any later instant would give relayers different lists. A delegation in its last day earns nothing for
+that epoch. The first list a relayer signs for a member stands. It signs no `Payout` part of an epoch in which Rewards
+holds payees other than a list it signed itself (critical alarm `payees-differ`): `T` relayers can certify any list.
 
 **`closeAccounting(epoch)`** (anyone, `Normal`) decides once all three sources have arrived, or 2 days after the epoch
 end with what arrived (at least one source; the answer `time: not ready` before). Revision 9.9 rules:
@@ -2312,6 +2362,9 @@ One person deploys, nobody holds privileges, and the bridge starts only with at 
      its signer history with it; `Normal`. Exchange opens the band at the conservative price. Token and Mint take
      `cap`, `dailyCap`, the conservative price and `t0` on the founders' word until the first `VaultView` arrives
      (harmless: they only bound what they accept, L7).
+   A relayer configured with Registry and Bonds only, before the second wave exists, runs in **first-wave mode**
+   (revision 9.12): bootstrap, publishing and its restart checks, no watchdog and no other duty. Either all eight other addresses are configured or
+   none, and it refuses to start in this mode once Bonds has a genesis.
 7. **Starting relayer set.** Set 0, the founders (at least 3), in every copy and on the vault. Later
    relayers join through the community vote and Registry's next sets.
 8. **Publication (N6, D10).** The ten addresses are published with the vault address and the founders'
@@ -2679,14 +2732,16 @@ first), so a restart never repeats an action with different data.
 3. For each new id not minted in Mint, sign `Mint(bridge, id, to, amount, maxCsPrice, evmTxHash)` once
    (record first), with **`maxCsPrice = min(the deposit's maxCsPrice, 10^12)`** (revision 9.10, C-1: the vault refuses a higher value now, this guards a deposit
    made before; no ask is priced above 10^12, so the clamp never changes a fill; test vectors `mintPrice` in `testvectors/certs.json`), publish the signature, collect the others' ([§7.10](#710-certificates-and-relays)); with
-   `T` signatures of members of Mint's copy, submit `mint` to **Mint** after a random delay of 0–60 s unless the
+   `T` signatures of members of Mint's copy, submit `mint` to **Mint** in turn ([§7.10](#710-certificates-and-relays)) unless the
    id is minted meanwhile.
 4. **Second hop** (revision 9.6). Once Mint's order record for the id is `creditsConfirmations` deep, sign
    `MintOrder(bridge, id, to, net, fee, conversion, maxCsPrice)` exactly as Mint shows it, and relay it to Token
    when `T` members of Token's copy signed (not while Token is paused: it waits). Never sign an order Mint does not
    hold.
 5. After the mint, submit its own signature to Mint with `reportMintSigs` if it is not in the record's mask
-   within 10 minutes (participation); after the order, certify the conversion credit to Exchange.
+   within 10 minutes (participation). A mint of data other than the finalized deposit is reported too, while the watchdog fails
+   as well: a relayer that had not signed the id signs its own data then, for the report alone and unpublished, since the id is
+   minted and the signature can mint nothing (revision 9.12). After the order, certify the conversion credit to Exchange.
 6. After the conversion, call `deliverCs(to)` on Exchange for the depositor if it has claimable CS and no
    CS of its own, with `max_fee` ≥ 0.03 CS.
 7. Advance the cursor once the id is minted in Mint; the order has its own cursor.
@@ -2718,15 +2773,30 @@ first), so a restart never repeats an action with different data.
   the same order in Mint; Mint not in `mismatch` (a `mismatch` is a failure: two distinct honest relayers then pause
   Token fully and renew the full pause every 72 hours, [§3.3](#33-what-is-not-protected) item 33); no Custody record without the same
   Token burn request (the `Burn` path of [§5.6.2](#562-withdrawal-records)); no claimed withdrawal id
-  without a Custody record with the same hash; queued claims on the vault match Custody records.
+  without a Custody record with the same hash; queued claims on the vault match Custody records. The mints checked reach up to
+  Mint's own highest minted id + 1, the highest first; a record found good at depth is not read again; an id read
+  without a record less than 2 minutes ago counts as read when a run's time budget ends (revision 9.12). So a slow node still
+  completes a run, and sees a forged mint in such a gap at most 2 minutes later. A mint record that has left Mint and is missing from
+  a complete archive is the alarm `mint-unverified` only: else a new relayer could never sign.
 - **`EXCHANGE`** (I23): `EXCHANGE` balance in Token = Σ credits recorded in Token and not yet applied in
   Exchange + Σ credits applied in Exchange still unspent within the call (always 0 between calls) + Σ
-  debits recorded in Exchange and not yet applied in Token; every applied debit matches an Exchange record.
+  debits recorded in Exchange and not yet applied in Token; every applied debit matches an Exchange record. Token keeps
+  no applied debit, so the relayer folds Exchange's records as the `debits` channel does ([§7.11](#711-channel-checksums))
+  and compares with Token's end: a difference is the critical failure `debit-record-differs` (revision 9.12). Without it `T`
+  colluders could pay themselves a user's open credit with a false `ExchangeDebits` and only a checksum alarm would show it.
 - **Copies**: the vault and the nine copies at the same signer-set nonce; alarm after 1 hour of lag, pause
-  after 24 hours (relayer setting); a member of Bonds' copy without a bond (`unbonded`) or whose set key
-  Bonds has not bound (`unboundKeys`, H1) pauses at once.
-- **Records**: Token's shortfall counter at 0; no source record kept beyond the relay SLA unrelayed (false claims and
-  mint orders included); an `off` flag change unrelayed when its entry is about to be evicted (flags off for 30 days
+  after 24 hours (relayer setting); a member of Bonds' copy without a bond (`unbonded`) pauses at once. Keys
+  Bonds has not bound (`unboundKeys`, H1) are a critical alarm, and pause from `T` of them on (revision 9.12).
+- **A slashed member still in the set** (revision 9.12) is listed `unbonded` until Registry applies its `Slashed`. It is an
+  alarm (`slashed-member-in-set`) and no failure while its slash matches Custody's record, is younger than 24 hours
+  and such members are fewer than `T` of the copy; a slash not judged yet leaves the run not complete. When `unbonded` is the only failure of
+  a complete run, the `Slashed` of a matched slash is signed all the same. Else a genuine slash would stop the bridge, and
+  the stop would keep the member in the set for good.
+- **Records**: no refused debit range open in Token (a shortfall; its way out is in [§3.3](#33-what-is-not-protected)
+  item 28; once the range has applied, the counter that stays is an alarm for 7 days). A source record not relayed for the relay SLA (false
+  claims and mint orders included) is an **alarm only**, critical after 24 hours (revision 9.12): lateness loses no money,
+  a pause does not cure it and outsiders can cause it. The cost: when a majority withholds certificates, users go on using a
+  bridge that delivers late until people react. An `off` flag change unrelayed when its entry is about to be evicted (flags off for 30 days
   are evicted, Task 8 ruling) raises an alarm.
 - **Slashes**: every false-claim record in Custody has its `FalseClaim` applied in Bonds within the relay SLA (an
   alarm otherwise, with the evidence: a withheld slash, [§3.3](#33-what-is-not-protected) item 25). **Reverse check**
@@ -2738,13 +2808,38 @@ first), so a restart never repeats an action with different data.
   for that slash. The eviction of a genuine record never fires the check: an evicted `falseId` is read from the
   archive, and a relayer whose archive lacks it replays Custody (or checks a peer's copy by replay) before deciding;
   until the replay answers, the check waits and raises no alarm. The same rule decides the `uphold` vote.
+- **Held vault views** (revision 9.12): the `VaultView` that Token, Mint and Bonds hold, against the own vault at that
+  hour; a difference is the critical alarm `vault-view-differs` and pauses nothing.
+- **Own bond** (revision 9.12): the critical alarm `bond-withdrawable` stands while this relayer's bond has its `BondClear` and is
+  still in Bonds, where a majority can still slash it ([§3.3](#33-what-is-not-protected) item 38).
 - **Unlocked members**: a member of Bonds' copy whose bond is inert is listed `unbonded` (revision 9.7) and pauses.
 - **Genesis**: the ten contracts answer the same `getGenesis()` hash.
 - **Channels** ([§7.11](#711-channel-checksums)): every source end and its target ends aligned. A mismatch or
   lag raises an **alarm only**: it is not a failure that pauses (I29).
 
+**Failed, or not complete** (revision 9.12). A check that cannot read, or does not finish in its time, has not failed: it
+pauses nothing, but the relayer signs only what it signs while the watchdog fails (below), and after 1 hour raises the
+critical alarm `watchdog-blind`. Checks that only alarm do not hold signing back.
+- What rests on two readings that are not one view (two contracts, or Credits and Polygon) fails only if it still
+  stands one confirmation depth later; the state of one contract (Mint's `mismatch`, shortfalls, `unbonded`, the genesis) is
+  judged at once.
+- Credits is compared with Polygon at a finalized block newer than the Credits time of the first sight, since a source that lags shows the
+  vault's past. A finalized block more than 10 seconds newer than the node's last block is replaced by its newest ancestor within that
+  limit, at most 2 minutes back; further than that the run is not complete. A mint beyond the deposits for 5 minutes
+  with the source still behind is not complete either, never a pause.
+- While a suspicion against Polygon is open, no withdrawal is signed and no migration claim submitted, nor is a raise of the vault's cap or a migration signed
+  (`withdrawals-held`); all else is.
+
+**Incidents that stay on chain** (revision 9.12). A false record, once proven, stays for good, and its check would fail for
+ever, even after the colluders are gone. An operator may accept one finding with `relayer ctl accept-incident <check> <id>`:
+exactly that check, id and content, in that relayer's store only; a changed or new finding fails again, and an alarm
+stands meanwhile. Only `burn-record-differs`, `mint-hash`, `fabricated-slash`, `debit-record-differs` and, once the claim is paid and I1
+holds, `unknown-claim` can be accepted: never one that clears by itself or where money is missing now. No pause ends by it, and an
+accepted false burn record is never signed.
+
 On any failure: pause the vault and Token (Custody and Bonds have no pause since revision 9.6), publish the evidence, and stop signing claims above
-the paused rule and every certificate except `Burn`, `SignerSet` and the risk-lowering ones (M8). Until
+the paused rule and every certificate except `Burn`, `SignerSet`, the risk-lowering ones (M8) and the two exceptions above and in
+[§7.3](#73-deposit-loop) step 5. Until
 its `Burn` is certified, a burner holds only Token's burn request, which the watchdog and the reserve's
 reimbursement rule count ([§8.8](#88-slashing-by-proof)).
 
@@ -2752,10 +2847,10 @@ reimbursement rule count ([§8.8](#88-slashing-by-proof)).
 
 (M7) Every hour each contract takes a snapshot of its digest values at its first call of the hour: Token
 (`totalSupply`, `nextWithdrawalId`, `mintedBelow` of the applied orders, `nextCreditId`, next debit to apply,
-`EXCHANGE` balance, copy nonce), Custody (`nextWithdrawalId`, `nextFalseId`, copy nonce), Exchange (`nextDebitId`,
-applied-credit watermark, ask escrow, held band `day`, copy nonce), Registry (signer-set nonce, `Active` count),
-Attest, Tally, Rewards and Gov (copy nonce), Bonds (bond total, reserve, next slash id, copy nonce), Mint (`mintedBelow`,
-`nextOrderId`, `mismatch` 1/0, copy nonce). **Channel words** (owner decision 2026-12-11): after these existing values, each
+`EXCHANGE` balance, copy nonce), Custody (`nextWithdrawalId`, number of folds, `nextFalseId`, copy nonce), Exchange (`nextDebitId`,
+ask escrow, Σ CS claims, CS dust, Σ reward pots, held band `ref`, copy nonce: 7 values, 15 words with its four channel ends), Registry (signer-set nonce, `Active` count),
+Attest, Tally, Rewards and Gov (copy nonce), Bonds (bond total, unbound deposits, reserve, next slash id, copy nonce), Mint (`mintedBelow`,
+`nextOrderId` = highest minted id + 1, `mismatch` 1/0, copy nonce). **Channel words** (owner decision 2026-12-11): after these existing values, each
 snapshot appends, for every channel end the contract holds ([§7.11](#711-channel-checksums)), in the order of
 the channel table, one 32-byte word for its `count` and one for its `acc`. Each relayer submits to Tally, for
 the **previous** period only and only after it has ended (L3), `keccak256` of the 32-byte words: period; then,
@@ -2764,7 +2859,7 @@ the plan, revisions 9.6 and 9.9), the words of each contract's
 latest snapshot with period ≤ the digest period (a contract without one contributes as many zero words as
 its snapshot has); then the vault values at the finalized block with the greatest timestamp ≤ period start
 (`userUsdc` units, `nextDepositId`, `cap` units, `dailyCap` units, vault signer nonce, `withdrawOnly`) and
-`invariantOk`. Every value is one 32-byte big-endian word (amounts in 10⁻⁶ units, booleans 1/0); a channel
+`invariantOk`. (The values of Custody, Exchange and Bonds are corrected in revision 9.12.) Every value is one 32-byte big-endian word (amounts in 10⁻⁶ units, booleans 1/0); a channel
 `acc` is its 256-bit value, big-endian. It publishes the clear values, plus the POL balance of its Polygon wallet and of its
 submitter account (D13). Tally counts the digests ([§5.9.2](#592-tally)).
 
@@ -2773,6 +2868,13 @@ per cycle, oldest first (P4, R4), and submits every signed vault update that has
 applied yet, after a random delay of 0–120 s; the gas pool refunds the first submitter (D13). It also
 triggers Token's hourly buyback slice early in each hour (any call to Token does it) and `closeAccounting`
 after each epoch end.
+
+**Which vault action is signed** (revision 9.12). The vault counts one nonce per kind of action, and not Gov's `seq`: an action it can
+never take, or one Gov has evicted, must not stop the kind. At the vault's next nonce relayers sign the first approved action,
+by `seq`, after the last one the vault's events show applied, that the vault would take now; one it would not take
+raises `vault-action-unusable`. A signed message that is no longer that one gives way to it, so that signatures do not split; the vault
+takes one per nonce. Exception: while that action is withheld because it does not lower risk (the watchdog fails, or a suspicion is open),
+the first later one that lowers risk is signed. The cost: the raise in front of it is then passed over and must be voted again.
 
 ### 7.7 Code verification
 
@@ -2824,12 +2926,22 @@ matches the stored hash and that its Credits block is still in the chain; re-che
 against `getCertDone`. A crash between storing and sending repeats the same data, which the contracts treat
 as a duplicate (`done`).
 
+**A lost or rolled-back store** (revision 9.12) could sign other data for a key already signed. Before a first signature the relayer looks in its
+own publish directory and keeps a signature found there. The mark `store-lost`, set when it finds a trace of its signer that the store lacks, or by
+the operator, stays in the store: with it every first signature also asks the own public URL and Registry's posts, and waits
+while they do not answer.
+
 ### 7.10 Certificates and relays
 
 **Relayer rules of revision 9.10.** A relayer collects a **majority** (not `T`) of signatures of the current set before it submits a
 `SignerSet` to the vault or to a copy (C-3); it signs `Mint` with `maxCsPrice = min(the deposit's, 10^12)` (C-1, §7.3 step 3); it collects
 for a kind-12 or `bond` `Decision` to Bonds every signature it can (Bonds' bar counts the ex-members at stake, C-2) and treats
 `signature` there as "wait for more signers", not as final.
+
+**Rule of revision 9.12: a range of debits.** An `ExchangeDebits` range starts at Token's next debit id and closes at 64 ids, at a payload of
+4,096 B, or at the last debit made within 30 seconds of its first; it is signed once that time is deep. It is a function of
+on-chain ids and times only, and the same constants in every relayer, since two ways to cut a range would split the signatures and stop the
+strict channel for good.
 
 **What a relayer signs.** For each certificate type of [§5.4](#54-certificates) the relayer watches the
 source: Mint's mint records, mint orders, orphan flag and participation; Token's burn requests, credit records
@@ -2846,12 +2958,25 @@ key" needs every fact to be a function of on-chain values; `BondClear` and `Band
 inputs** (M2): before signing a fact that a contract computed from certified inputs (an eligibility, a low
 participation flag, a payout, a band, a bond clearance), the relayer recomputes it from the source records it can
 read (Mint's mint records, Tally's digests, Attest's tallies, Exchange's fills, Custody's records and the vault's
-paid claims), not from the deriving contract's state. A `Slashed` is signed only if Bonds holds that slash record
+paid claims), not from the deriving contract's state. **The re-derivation has three answers** (revision 9.12): it agrees, and the fact is
+signed; it contradicts the source, and the fact is never signed and an alarm is raised; the inputs are not at hand (a failed read, a
+period this relayer did not see), and it is not signed for now. Where no getter can ever show the inputs (a `VoteOutcome` after the
+decision, Tally's divergence flag, whether a pause was declared unfounded, `Participation` of Attest and of the digests), the source record at depth
+and every necessary condition that can be read are enough, else these facts would never be carried; an `off` of the participation or orphan flag is
+signed unless the inputs contradict it. The cost: a bug in that one contract would be certified instead of stopped. A `Slashed` is signed only if Bonds holds that slash record
 (H5); a `FalseClaim` only if Custody holds that false-claim record and a `MintOrder` only if Mint holds that order,
 or, once the source has evicted it, from the relayer's archive checked by replay (below; revision 9.7, reviews H-3 and
 M-2); a
 `SignerSet` only if every member's key in it is bound in Bonds to that node wallet or already replaced by that
 member's key in a later recorded set, after relaying any missing `Bind` from Registry's `getBind` (H1, N5).
+
+**A set with an unbound key** (revision 9.12). Refusing such a set for ever would stop every later one, since the nonces are strict, and
+`slashUnbound` needs the set applied. So it is signed in two cases:
+- a later recorded set, itself signable, ends that key, and the sets up to it already have a majority of signatures each: they
+  then go out back to back;
+- 6 hours have passed since Registry recorded it, on the contract clock, and fewer than `T` of its keys are unbound (critical alarm
+  `set-grace-key`). The time is a constant, below the 24 hours after which a lagging copy pauses. A key Bonds could not be read for starts
+  no such time. The cost is in [§3.3](#33-what-is-not-protected) item 30.
 
 **Archive** (C1). Each relayer stores every burn request, credit record, debit record, mint order, false-claim
 record and band-day accumulator at first sight and serves them to peers. Since revision 9.6 Token and Exchange keep
@@ -2866,7 +2991,9 @@ alone ([§3.3](#33-what-is-not-protected) item 39).
 - **Byte code.** The contract's classes from `SmartContractGet`, accepted only if they equal the reproducible build
   of its pointer source ([§5.15](#515-size-budgets-and-deploy)).
 - **Executor.** The community contract executor at the version the node pins, run as the relayer's own child process
-  with the pinned JDK and executor stubs of §5.15 and no network.
+  with the pinned JDK and executor stubs of §5.15 and no network. It is started in its module form (executor-community-4 and
+  later) and confined; the confinement needs Linux 6.7 (Landlock ABI 4), and on an older kernel no executor starts unless
+  the operator allows it unconfined (revision 9.12).
 - **Inputs.** From the operator's own full node: every transaction to the contract in chain order, failed ones
   included (a failed call fails identically and keeps the state), each with its source, method, arguments, amount,
   user data and block time; `payable` transfers included.
@@ -2874,7 +3001,9 @@ alone ([§3.3](#33-what-is-not-protected) item 39).
   A checkpoint is accepted only if its snapshot words equal the contract's hourly snapshot of that hour
   ([§7.6](#76-state-digests)), which the digest already makes common to the relayers.
 - **Disagreement.** A replayed record that differs from the source's kept records, from a snapshot or from an
-  archived copy is the critical alarm `rebuild-mismatch`; nothing is certified from it. The two executors are kept
+  archived copy of its own is the critical alarm `rebuild-mismatch`; nothing is certified from it. A **peer's** copy that differs
+  is refused with an alarm and the replay stands (revision 9.12): the own node confirms the replay, and a peer could otherwise
+  block it. The two executors are kept
   identical by the parity gates of [§12](#12-test-plan); a relayer does not run both.
 - **Time.** A replay must finish within the relay SLA (1 hour) for a burst; the checkpoints keep it to the
   transactions since the last checkpoint. The API this needs is TO VERIFY ([§13.2](#132-to-verify) item 22).
@@ -2883,14 +3012,31 @@ alone ([§3.3](#33-what-is-not-protected) item 39).
 `<signatureUrl>/<chainId>/<registry>/certs/<type>/<key>.json` and polls the other members' URLs. If a peer is
 unreachable for 2 minutes, the relayer also posts its own signature on chain with Registry's `post(type, key,
 sigHex)`, which stores nothing: peers read it from the transaction history of Registry (TO VERIFY,
-[§13.2](#132-to-verify) item 19). Mints and every other certificate thus never depend on HTTPS alone.
+[§13.2](#132-to-verify) item 19). It posts too while it cannot read its **own** files back through its public URL, for every certificate
+still queued, since then its signatures reach nobody (revision 9.12). Mints and every other certificate thus never depend on HTTPS alone.
 
 **Submission.** With enough signatures of members of the target's copy, a relayer submits `relay` (or
-`mint`) after a random delay of 0–60 s, unless `getCertDone` already shows it applied; a `done` answer is
+`mint`) unless `getCertDone` already shows it applied; a `done` answer is
 success. Order: each new signer set first, to the vault and the nine copies; then the certificates whose key
 is strict (`Burn`, `ExchangeDebits`) in order; then the others (`MintOrder` is window-keyed and `FalseClaim` keyed by a
 done-set; neither needs an order). Credits fees (≈ 0.02 CS per relay) are paid
 by the submitter, not refunded (Q8).
+
+- **Turns** (revision 9.12; replaces the random delay of 0–60 s). The members of the target's copy, in signer order, start at a place given by a
+  hash of the certificate and the target. The first sends at once, the one at distance `d` after `min(d, 4)` × 15 s, from distance 4 on plus a random 0–60 s,
+  each only if `getCertDone` still shows nothing. A refused or lost relay moves the start on by one. It is an order among honest
+  relayers, so that one pays and not all; none relies on another having sent. Vault updates keep their random delay
+  ([§7.6](#76-state-digests)).
+- **Several at once** (revision 9.12). A node wallet has up to 8 transactions in flight (a setting, at most 32) and two places kept free: one for the reads
+  Token's emergency pause needs and one for the pause itself. Signer sets go alone to a target, and the strict channels
+  one certificate at a time.
+- **Inner ids** (revision 9.12). The relayer uses only multiples of 16, stored with the call before it is sent. The node accepts gaps and refuses an id more
+  than 1,024 below the highest used; a wallet program takes the last id plus one and so does not collide.
+- **Wallet hold** (revision 9.12). The operator can take the node wallet for 30 minutes (at most 4 hours): the relayer sends nothing from it
+  meanwhile but Token's emergency pause, with an id at least 64 above the last. Signing, publishing, the watchdog and everything on Polygon go on.
+- **A refused call gives no reason** (measured, [§13.1](#131-verified); revision 9.12). The node answers that the call failed and not why; only returned
+  answers (`applied`, `pending`, `received`, `late`, `limit`) can be read. So the relayer checks beforehand all it can read, and no rule
+  depends on the text of a refusal: "treats `signature` as ..." above means a refused relay of such a decision.
 
 **Liveness.** A certificate at `T` is blocked only by `N − T + 1` silent relayers (a majority for N ≤ 13,
 who could block governance anyway); one at a majority by `N − floor(N/2)`. While a relay is withheld:
@@ -3137,7 +3283,7 @@ operator console, and re-send the certificates a target is missing. No order of 
    walletSig, signerSig)` on Registry with the same signatures.
 3. Each relayer's software checks the relayer conditions every day and attests them in Attest
    (`conditions`): delegations, trusted participation, full node exactly as revision 8 §8.5 step 3, and **the
-   bond**: a bond of `bondAmount` bound and locked in Bonds for the node wallet.
+   bond**: a bond of `bondAmount` bound and locked in Bonds for the node wallet and for the Polygon wallet Registry holds.
 4. **Before activation** (`Bootstrap`): the applicants sign `BootstrapConditions` for each other; an
    applicant meeting the four conditions is a founder automatically, with no vote ([§5.14](#514-bootstrap-and-genesis)).
 5. **After activation**: the community vote in Tally runs for 14 days from `applyRelayer`. Tally and
@@ -3212,7 +3358,8 @@ stays frozen in Bonds, since its release needs a `BondClear` at two thirds.
 3. Without an appeal (or once upheld), Gov creates a "pay prover" proposal 30 days after the `Slashed` arrived; the prover's 10 % is paid
    when it passes by the same two-thirds vote (N10). Until then everything stays in the reserve.
 4. **How the reserve is paid out (N4).** The decision carries its payee list (≤ 16, bound by hash at propose
-   time; more payees need several proposals); `payReserve` emits each entry. The reserve is CS only (D18).
+   time; more payees need several proposals); `payReserve` emits each entry; no relayer does it by itself: an operator sends one
+   call per entry with `relayer ctl pay-reserve <proposalId>` (revision 9.12). The reserve is CS only (D18).
 5. **"Pro rata" for a reimbursement** means pro rata to the unpaid withdrawals at the time of the shortfall,
    counted from **Token's burn requests** not matched by a paid claim (H3): a user whose request lost its id to
    a false `Burn` is included, though Custody holds no record of it; the reserve holds only bonds slashed on
@@ -3249,6 +3396,13 @@ false alarm never locks users out.
   `fullPauseMax` = 72 hours from the second pause, on each chain; then it falls back to the single-level pause
   unless a third distinct relayer renews it (its one pause per 7 days). Since revision 9.6 there is no
   non-expiring full pause.
+- **The order of the watchdogs' pauses** (revision 9.12). All honest relayers see a failure in the same cycle; if all paused at once, each would
+  spend its one pause in 7 days and none could renew the full level after 72 hours. So, on each chain, the members that can still pause are ordered by
+  a hash of their node wallet and the UTC day. As many as the failure needs pause at once: two for a critical failure, which wants the full
+  level, one for any other. Each later one waits 30 seconds more, at most 2 minutes, and reads again before it pauses. A relayer that cannot read who can
+  pause does not wait. While the vault is already in full pause no vault pause is signed. An operator's own pause has no order. The cost: if the first
+  ones are silent or colluding, the full pause comes up to 2 minutes later. The paid reads the pause needs have a daily count of their own
+  and are never refused.
 - Cost of this choice: a pause does not stop a colluding threshold; it is paid small false claims at the normal
   rate (1,000 USDC per 24 h without a whitelist majority, the daily cap with one) until the unpause decision or
   the proofs act. In exchange, an honest pause never locks users out.
@@ -3295,7 +3449,7 @@ false alarm never locks users out.
 | Fewer than 3 signers on the vault | The vault refuses new deposits (L5); claims continue |
 | One relayer malicious | Cannot reach `T`; false claim signature → proven in Custody in any state and slashed in Bonds by the `FalseClaim` the honest majority relays; wrong mint signature → orphan mark, mint unaffected (H1) |
 | One relayer pausing repeatedly | Once per 7 days; an unfounded pause makes it `Inactive` |
-| Nobody submits a signed update to the vault | Every relayer's loop submits it after a random delay and is refunded from the gas pool; a relayer with no POL is visible in the digests; the claim page offers the urgent ones after 1 hour; if the pool is empty the update still applies, at the submitter's cost (D13) |
+| Nobody submits a signed update to the vault | Every relayer's loop submits it after a random delay and is refunded from the gas pool; a relayer with no POL is visible in the digests; the claim page offers a signer set or an unpause after 1 hour and a pause after 5 minutes ([§4](#4-architecture)); if the pool is empty the update still applies, at the submitter's cost (D13) |
 | Gas pool drained by spam submissions | Only state-changing first submissions are refunded, at most `maxRefundPerTx` each and `maxRefundPerHour` in total, at a capped gas price; signed updates cannot be made up without the threshold (D13) |
 | A relayer server is compromised | The attacker gets the node wallet key, the Polygon signing key and the submitter account. **Can:** act as that relayer (approve, sign, attest, submit digests, vote, pause once), spend the little CS and POL on the server, get the relayer slashed; proofs and the threshold apply as for one malicious relayer. **Cannot** (D15): leave, change `csReturn`, rotate the signing key (all need the Polygon wallet's signature), or take the CS bond or the rewards (credited only to `csReturn`); there is no USDC bond (D18). A successful appeal after a slash returns the bond to `csReturn`. The operator rotates the key or leaves with the Polygon wallet |
 | Threshold malicious | Paid false claims at the normal rate (1,000 USDC per 24 h without a whitelist majority, the daily cap with one) up to the vault cap; a single pause does not stop small claims (D2); a second distinct pauser makes a full pause that does (D9), which the coalition cannot lift where `T < U`; proofs slash the signers; [§3.3](#33-what-is-not-protected) |
@@ -3340,20 +3494,22 @@ false alarm never locks users out.
 | A majority certifies a `Burn` that differs from Token's request | Watchdog pause (I1, I3); an invented withdrawal, or one user's withdrawal destroyed, reimbursable from the reserve by its Token request ([§3.3](#33-what-is-not-protected) item 18) |
 | 512 burns, credits or debits in a minute (C1, N2) | Accepted; older records leave the source and stay in the relayers' archives and the call history, certified after a replay; nothing is lost and nobody is refused |
 | Exchange's claim table full (N8, P4, R4) | Relayers have delivered every claim untouched for 30 days (up to 16 per cycle); those untouched at 180 days (contract wallets) go to the CS dust, then to the next pot |
-| A bug leaves a shortfall (N3, P3) | The debit range is refused and the channel stops; Token paused by the watchdog; the channel resumes when the bug is repaired or after a `voidShortfall` decision (at least 21 days), once the bug and the owed amounts are published |
+| A bug leaves a shortfall (N3, P3) | The debit range is refused and the channel stops; Token paused by the watchdog; the channel resumes when the bug is repaired or after a `voidShortfall` decision (at least 21 days; Token must be unpaused for it to apply, item 28), once the bug and the owed amounts are published |
 | A stranger links a first-wave Bonds and relays `FalseClaim`s or a `SignerSet` adding honest node wallets (review C-1) | Refused or without effect: every bond but the bonds of the keys that signed the stranger's genesis is inert until its owner locks it, a founder that its set 0 names included (review N-1); owners withdraw; Bonds is redeployed |
 | `block` reaches Token before Mint with mint orders pending (review C-2) | Each order is credited in full to its `to` when it reaches Token |
 | Token paused while more than 256 deposits arrive (review H-3) | Orders beyond Token's window answer `limit` and are relayed again, from Mint's 1,024 orders or the archives; none is lost |
 | A majority certifies a `FalseClaim` Custody never recorded (review H-1) | Bonds slashes; the watchdog's reverse check pauses; the slashed relayer appeals and gets the bond back 60 days later unless two thirds uphold (item 38) |
-| A relayer binds its new key to another node wallet in Bonds (N5) | The set is still signed when replaced, or the relayer is slashed by `slashUnbound` after 7 days |
-| A relayer rotates its key in Registry only (H1) | Its `Bind` is read from Registry and relayed to Bonds by any relayer before the set is signed; `unboundKeys` pauses otherwise |
+| A relayer binds its new key to another node wallet in Bonds (N5) | The set is signed when a later one replaces the key, or after 6 hours ([§7.10](#710-certificates-and-relays)); the relayer is slashed by `slashUnbound` 7 days after the set applied |
+| A majority certifies to Bonds a set with a key an honest member never bound (revision 9.12) | Honest software does not call `slashUnbound` for it (alarm `framed-member`); others can, and the appeal returns the bond ([§5.6.3](#563-bonds)) |
+| A relayer rotates its key in Registry only (H1) | Its `Bind` is read from Registry and relayed to Bonds by any relayer before the set is signed; otherwise `unboundKeys` alarms, and pauses from `T` keys on |
 | `Slashed` certified for an honest relayer without a slash in Bonds (H5) | Registry expels it; Bonds releases its bond as for `Exiting` (after its `BondClear`) |
 | A majority certifies a false credit (H2, P3) | Asks bought with csUSDC that does not exist, at most `MAX_CREDIT` of applied volume per 24 hours; the makers' debits are void in Token; no other user's csUSDC is touched (item 17) |
-| `T` relayers certify a false debit | Bounded by the `EXCHANGE` balance; watchdog pause on I23 |
+| `T` relayers certify a false debit | Bounded by the `EXCHANGE` balance; watchdog pause (`debit-record-differs`, [§7.5](#75-watchdog-every-cycle)) |
 | A stranger sends its own `Genesis` first | Refused by the eight contracts compiled with `SET0_HASH`; accepted by Bonds only with 200,000 CS of the stranger's bonds; Bonds alone is redeployed (item 21) |
 | A member without a bond in Bonds | Listed as `unbonded`; watchdog pause (item 24) |
 | Token paused while Exchange runs | No credits enter Exchange and debits above the single level wait; asks can still be placed and cancelled |
-| Slashed relayer still in Registry's set | The bond is already in the reserve and its keys stop counting in Bonds; the removal follows the `Slashed` certificate at a majority |
+| Slashed relayer still in Registry's set | The bond is already in the reserve and its keys stop counting in Bonds; the removal follows the `Slashed` certificate at a majority; no pause for it during 24 hours, below `T` such members (§7.5) |
+| A majority certifies a `VoteOutcome` Tally did not give (revision 9.12) | An applicant is admitted or rejected against the vote ([§3.3](#33-what-is-not-protected) item 3) |
 | A signing coalition that is a majority withholds its own `FalseClaim` (N ≤ 14) | The proof stays public in Custody; the bonds are not confiscated but stay frozen in Bonds, since `BondClear` needs two thirds (item 25) |
 | `N − ceil(2N/3) + 1` relayers withhold an honest leaver's `BondClear` | Its bond stays in Bonds; nothing else is affected (item 32) |
 | `BandDay` withheld | The band stays put; no decay; trading continues inside it (item 34) |
@@ -3400,14 +3556,15 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
     leaving (its `Leave` signature in `leaveBond`, a `RelayerStatus` `Exiting`, `Rejected` or `Cancelled`, or a
     `Slashed` status for a slash Bonds never made, which counts as `Exiting`) (C1, C2, F3, M5, H5), or, for a node
     wallet that was ever a member, before a `BondClear` for its last exit applied (I31); while blocked, the
-    end-of-life rule (I30). Every key of a member of Bonds' copy is bound in Bonds, or the watchdog pauses (H1).
+    end-of-life rule (I30). Every key of a member of Bonds' copy is bound in Bonds, or the watchdog alarms, and pauses from `T` such keys on (H1).
 15. **Custody:** `proveFalseSignature` is callable in every state once linked, for every key that was ever a member of
     Custody's copy (C1, M1), and records a public false claim without any certificate; **Bonds** slashes the
     signer's held bond when that `FalseClaim` arrives at a majority (revision 9.6).
 16. Every collection in every contract's state has a bound in code; each contract's serialized state stays
     below 2 MB, gated at 1,638,400 B (C3, D24).
 17. `dailyCap ≤ cap / 5`; increases of `cap` and `dailyCap` take 7 days.
-18. No relayer is activated after `Normal` without a passed community vote: yes votes from at least one
+18. No relayer is activated after `Normal` without a passed community vote (assuming no dishonest majority, which can
+    certify another outcome, [§3.3](#33-what-is-not-protected) item 3): yes votes from at least one
     third of the members and one third of all eligible voters (D18, D19). The vault cap and the bond amount
     change only through a proposal passed by at least two thirds of the members, and the vault never accepts
     `cap > MAX_CAP` (D20).
@@ -3520,7 +3677,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Gas fee on deposits (D13) | 0.01 POL, 0 while the pool ≥ target; a deposit may send between the current fee and `gasFee` (F5); rationale: a fifth of a typical update's gas, so 5,000 deposits fill the target | vote, then `GasParams` | ≤ 0.1 POL |
 | Gas pool target | 50 POL; rationale: about 1,000 vault updates at a typical 0.05 POL each | vote | ≤ 500 POL |
 | Refund caps | 0.5 POL per call (covers 1,000,000 gas at 500 gwei), 2.5 POL per hour (about five worst-case updates), gas price ≤ 500 gwei (Polygon PoS usually runs at tens to a few hundred gwei); only registered submitters; stipend 50,000 gas (F6) | vote | ≤ 5 POL, ≤ 25 POL, ≤ 5,000 gwei |
-| Submit delay of relayers | random 0–120 s | relayer software | — |
+| Submit delay of relayers | vault updates: random 0–120 s; certificates to Credits: turns of 15 s ([§7.10](#710-certificates-and-relays)) | relayer software | — |
 | Price band down / up (D11) | 5 % / 20 % per UTC day around `refPrice`; since revision 9.6 applied by the relayers in `BandDay` | vote | down 1–20 %, up 5–100 % (`BAND_DOWN_MAX` 20 %, `BAND_UP_MAX` 100 %, the ratchet Exchange checks per elapsed day, [§5.7.3](#573-asks-and-band)) |
 | Band qualifying fill | 100 csUSDC, taker and maker wallets different (D17) | vote (amount) / code (wallet rule) | one of 10, 100, 1,000, 10,000 (revision 9.6: Exchange's accumulator thresholds) |
 | Band idle days before decay | 3 | vote | 1–30 |
@@ -3681,7 +3838,7 @@ fork), with faults. Revision 8's scenarios stay, with these added:
 | 1,000 `toExchange(1)` in a minute (P2, R1) | Each pays at least 0.05 csUSDC to the fund; a wallet stops at 8 open credits; from 768 open credits only wallets with none open are served; at 1,024 `toExchange` answers `limit`, mints skip the conversion |
 | A stranger sends its own `Genesis` to a second-wave contract (H6) | Refused (`SET0_HASH`) |
 | One relayer signs a false claim | Anyone proves it in Custody, also while Token is paused; the honest majority relays `FalseClaim`; Bonds slashes; Registry and Gov follow by `Slashed` |
-| Unbonded member in Bonds' copy | Watchdog pauses the vault and Token |
+| Unbonded member in Bonds' copy | Watchdog pauses the vault and Token; a slashed one only after 24 hours, or with `T` or more of them |
 | A coalition of `T` signs a false claim and withholds its `FalseClaim` (N = 7) | The record stays in Custody; the watchdogs alarm; no `BondClear` reaches 5 of 7, so the coalition's bonds stay in Bonds; at N = 15 the 8 honest relayers apply it |
 | A relayer leaves | Its bond leaves Bonds only after its `BondClear` (`ceil(2N/3)`, 30 days after the exit); with `N − ceil(2N/3) + 1` relayers silent it waits; a `BondClear` of an earlier exit releases nothing |
 | A self-proof (the prover is the signer's node wallet or `csReturn`) | Bonds still slashes; no prover share |
@@ -3720,7 +3877,7 @@ end-to-end tests nightly. Heavy jobs never run on the shared server.
 
 | Fact | Evidence |
 |---|---|
-| Contract-to-contract calls fail on mainnet | Node: `Violations::SubsequentCall` for `@UsingContract`; executor 1518: `AccessControlException` on `invokeExternalContract` (analysis of 2026-10-30, harness) |
+| Contract-to-contract calls fail on mainnet | Node: `Violations::SubsequentCall` for `@UsingContract`; executor 1518: `AccessControlException` on `invokeExternalContract` (analysis of 2026-10-30, harness). The relayers rely on it: a call made through another contract would leave no call row in a contract's history, from which rewards and pauses are derived. **Enabling such calls in a future network upgrade needs a review of the bridge first** (revision 9.12) |
 | Contract → contract CS transfers are refused | `solver/src/smartcontracts.cpp` `test_violations` (`SourceIsContract`), `csnode/src/itervalidator.cpp` (`kContractViolation`) |
 | Contract-emitted transfers carry no user data | `solver/src/smartcontracts.cpp` (≈ line 2328): emitted transfers rebuilt as plain transactions without user fields |
 | Emitted transfers are paid by the caller | `prevalidate` requires the start transaction's `max_fee` to cover the new state and every emitted transfer; `walletscache.cpp` charges the initiator (security review, M8) |
@@ -3767,6 +3924,7 @@ end-to-end tests nightly. Heavy jobs never run on the shared server.
 | The ten contracts on a real network | Task 37, CI run 50688599645 (2026-12-20, commit `4a05985`): ten deploys verified by `verify_deploy.py`, `Genesis` equal on all ten and on all 5 nodes, a restarted node resynchronised to equal state hashes, a `BandDay` applied, 28 channels aligned; deploy fee 14.3039 CS each, relay 0.0176 CS, `SignerSet` to nine copies 0.158 CS, relay latency median 6.8 s and maximum 58.0 s |
 | Getters that read block time fail as plain getters | Task 37: a getter that calls `getBlockchainTimeMills()` (`getTime`, `getMarket`, `getBandDay`, `getCertDone`, ...) sent as a plain getter (`forgetNewState`) is answered with status 0 and the value `Credits Node error: Failure: `; sent as a **signed call** it answers with the value. Relayers send such getters as signed calls or use their own clock |
 | csUSDC credited only by relay is not in the node's holder list | Task 37, node `api/src/tokens.cpp` (`initiateHolder` only on `transfer` and `transferFrom`): `TokenBalancesGet` lists a wallet only after a standard transfer; wallets credited only by `MintOrder` or `ExchangeDebits` are absent and `TokenInfoGet` undercounts holders, though `balanceOf` and `totalSupply` are right. Wallets and explorers that read the token cache will not show those balances (`register()` lists the caller) |
+| A refused call gives no reason | Task 37 run 50688599645, six cases, node `apihandler.cpp`: a call whose contract throws answers status 1 and `call to contract failed`; the exception's text never reaches the API. Returned answers are readable ([§7.10](#710-certificates-and-relays)) |
 | Amounts with six decimals through `sendTransaction` | Task 37: `deliverCs` of 2277.700020 CS paid exactly that amount |
 | `TransactionsGet` returns the arguments of `post` | Task 37: found by `smartContract.method == "post"` with its three arguments (type, key, signature) |
 | A syncing node re-executes with the block times of the others | Task 37: a node stopped 44 s at sequence 3200 and restarted had the same state hash of all ten contracts as the other four |
@@ -3779,7 +3937,7 @@ emitted amounts and failed-call reporting are verified in [§13.1](#131-verified
 1. **Verified (Task 37, run 50688599645):** a node that synced re-executed with the others' block times. Block time from `getBlockchainTimeMills()` during re-execution by a node that syncs.
 2. **Verified (Task 37):** a 6-decimal amount (2277.700020 CS) arrives exactly. Amounts with many decimals through the `double` of `sendTransaction` (whole amounts verified).
 3. Why `getBalance` inside a contract differs from `WalletBalanceGet` (not used by the design).
-4. **Answered (Task 37):** a refused `relay` was not observed; a getter that reads block time fails as a plain getter and must be a signed call ([§13.1](#131-verified)). How the API reports failed `relay`, `mint` and `burnForEvm` calls to relayers and users.
+4. **Answered (Task 37, run 50688599645):** a refused call answers status 1, `call to contract failed`, without the reason; a getter that reads block time fails as a plain getter and must be a signed call ([§13.1](#131-verified)). How the API reports failed `relay`, `mint` and `burnForEvm` calls to relayers and users.
 5. Credits reorganisation depths on mainnet over a longer period: the owner set `creditsConfirmations` = 10 from 100 block intervals and logs with no fork event (2026-11-06); a longer observation must confirm it, and `proofDepth` keeps a wider margin for proofs meanwhile (F12).
 6. **Verified per contract and for the ten together (Tasks 8, 19 to 36; run 50634159754).** Performance at the bounds of [§5.11](#511-bounded-state-and-work) on both executors, per contract (measured for the single contract in Task 19, [§13.1](#131-verified)).
 7. **Partly (Task 37):** only wallets that made a `transfer` or `transferFrom` are listed ([§13.1](#131-verified)). The token cache shows csUSDC balances after mints, burns, fills and internal moves.
@@ -3962,8 +4120,8 @@ this revision.
    holds for any outcome in flight, also a failed one at `voteEnd`, one record each: a relayer discounts the outcomes of ids
    Registry no longer holds. **Two further effects:** from about 33 other records, displaced wallets' cancelled records can fill
    the 64-slot mirrors (held 7 days) and keep an applicant from being listed; and each displaced wallet leaves a row in
-   Bonds' 2,048-wallet table, which therefore evicts rows that hold a status alone ([§5.6.3](#563-bonds)); the cost, a status
-   thousands of statuses late being missed, is stated there.
+   Bonds' 2,048-wallet table, which therefore evicts rows that hold a status alone ([§5.6.3](#563-bonds)); the cost, a late
+   status being missed (how late depends on how many such rows the table holds), is stated there.
 5. **Claim slots held by returned asks** (I-2, residual). The last 256 claim slots are for rewards and asks returned by an eviction; a
    maker that is a contract (its CS cannot be delivered) could occupy them at a cost of at least 10 CS per slot, lost to the dust after 180
    days untouched. `cancelAsk` no longer needs a slot. Accepted; relayers deliver claims untouched for 30 days.
@@ -4342,7 +4500,7 @@ Two short stories that follow the money. They use the initial parameters: bridge
 each way, conversion 2 % of a deposit (between 1 and 20 csUSDC), swap fee 0.1 % paid by the taker,
 price band −5 % / +20 %, delay threshold 1,000 USDC, daily cap 2,000 USDC. Amounts are rounded;
 the contract keeps 6 decimals for csUSDC and for CS. Transaction fees in CS and Polygon gas are left
-out: every user pays their own. Since revision 9.6 the Credits side is nine contracts: a step that
+out: every user pays their own. The Credits side is ten contracts: a step that
 crosses two of them takes a relay (one certificate submitted by a relayer, seconds to a minute).
 
 ### 16.1 Three relayers: the basic cycle
@@ -4367,7 +4525,7 @@ must lie between 0.019 and 0.024.
 | 8 | Bob calls `burnForEvm(200, 0xBob)` on Token: burn request id 0; R1 relays it to Custody as withdrawal record 0 | — | 0.05 → fund; 199.95 burned | — |
 | 9 | Once the Custody record is 10 blocks deep (≈ 13 s), R1 and R3 sign `Claim(id 0, 0xBob, 199.95)` and publish the signatures | — | — | — |
 | 10 | Bob opens the claim page, which collects 2 signatures, and sends `claim` on Polygon. 199.95 is below 1,000: paid at once | vault → Bob: 199.95 | — | — |
-| 11 | R2 rotates its Polygon signing key (in Registry and Bonds). The three relayers sign the new signer list; R1's software sends it to the eight copies on Credits and to the vault, first from R1's registered submitter account, paying the gas, and the vault refunds it from the gas pool (≈ 0.0135 POL at 40 gwei, about 340,000 refunded gas as the vault's scenario test measures; on Polygon Amoy on 2026-12-09, at 60 gwei, a signed `pause` was refunded 0.014736 POL and an `unpause` 0.0092412 POL) | gas pool → R1's submitter account: ≈ 0.0135 POL | — | — |
+| 11 | R2 rotates its Polygon signing key (in Registry and Bonds). The three relayers sign the new signer list; R1's software sends it to the nine copies on Credits and to the vault, first from R1's registered submitter account, paying the gas, and the vault refunds it from the gas pool (≈ 0.0135 POL at 40 gwei, about 340,000 refunded gas as the vault's scenario test measures; on Polygon Amoy on 2026-12-09, at 60 gwei, a signed `pause` was refunded 0.014736 POL and an `unpause` 0.0092412 POL) | gas pool → R1's submitter account: ≈ 0.0135 POL | — | — |
 
 **After step 11.**
 
@@ -4383,9 +4541,11 @@ must lie between 0.019 and 0.024.
 
 The main invariant holds: 400.05 csUSDC in circulation = 400.05 USDC of users in the vault. The gas pool is POL kept apart; it only pays refunds for updates sent to the vault.
 
-**Rewards at the end of the epoch.** In every hour slot Token sends 1/168 of the epoch's fund to Exchange as
+**Rewards.** For the epoch of these deposits they are zero: a slice spends what the fund held at the epoch's start, and it was
+empty (revision 9.12). The fund of 0.36 csUSDC is spent in the next epoch, as follows. In every hour slot Token sends 1/168 of the epoch's fund to Exchange as
 a slice, which buys from the lowest asks, here Bob's. With a fund of 0.36
-csUSDC it buys ≈ 18 CS over the week. Tally's accounting gives ≈ 6 CS to each relayer that took part
+csUSDC it buys ≈ 18 CS over the week, as long as Bob's ask stays inside the band: from the third day without a qualifying trade the
+reference falls 5 % a day, and once the ceiling is below 0.020 the slices no longer reach the ask. Rewards' accounting gives ≈ 6 CS to each relayer that took part
 in at least 80 % of the work: R1, R2 and R3 (R3 missed one deposit out of two, but its late
 signature and its hourly digests count); the shares are paid as claims in Exchange. Each share goes 20 % to the relayer's owner and 80 % to
 its delegators in proportion to their delegation. With more traffic the same rule gives
@@ -4415,7 +4575,8 @@ the relayers (D20).
    conversion maximum).
 3. Anyone reports R7's signature with `reportMintSigs`: it does not block anything, it gives R7 an orphan
    mark. More than three
-   marks in 7 days make R7 inactive (no bond lost).
+   marks in 7 days make R7 inactive (no bond lost). If R7's own watchdog is wrong in the same way it may pause once; one
+   pauser never makes a full pause.
 
 **B. A large withdrawal.**
 
@@ -4443,12 +4604,14 @@ the relayers (D20).
    a majority then takes R7 out of Registry's active set and the next signer set. (Had R4–R7 colluded, they would
    be a majority of 7 and could withhold the `FalseClaim`; their bonds would then stay frozen in Bonds, since a
    `BondClear` needs 5 of 7: [§3.3](#33-what-is-not-protected) item 25.)
-3. R7 has 30 days to appeal, in Gov. The reserve moves only by a two-thirds vote: `ceil(2 × 6 / 3) = 4`
-   of the 6 remaining relayers. Now `N = 6`, `T = 4`, `U = 4`.
+3. R7 has 30 days to appeal, in Bonds. The reserve moves only at two thirds, and Bonds counts R7 too while the slash can be
+   contested: `ceil(2 × 7 / 3) = 5` of the 6 remaining relayers. Until R7 has left the set its slash is an alarm, not a pause
+   ([§7.5](#75-watchdog-every-cycle)). Now `N = 6`, `T = 4`, `U = 4`.
 
 **D. A pause.**
 
-1. R1's watchdog sees csUSDC in circulation above the USDC in the vault and pauses the vault and Token.
+1. R1's watchdog sees csUSDC in circulation above the USDC in the vault and pauses the vault and Token. (Here only R1 sees it. When
+   all see such a failure, the first two in the order of [§8.9](#89-pause-and-unpause) pause at once and the pause is full from the start.)
 2. Deposits, mints and large withdrawals stop. Frank can still withdraw 300 csUSDC: small
    withdrawals continue within the daily cap.
 3. R3 also pauses: two distinct relayers, so it becomes a full pause and small withdrawals stop
@@ -4464,4 +4627,4 @@ the relayers (D20).
 2. That day the trades of at least 100 csUSDC between different wallets average 0.0195, so tomorrow's reference is 0.0195
    and the floor 0.0185. The price can fall, but at most 5 % a day.
 3. If for 3 days no such trade happens, the reference starts falling 5 % a day,
-   so a price nobody accepts cannot freeze the market.
+   so a price nobody accepts cannot freeze the market. The day of the genesis counts as a day with trades.

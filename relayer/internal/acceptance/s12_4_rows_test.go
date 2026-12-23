@@ -15,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 )
@@ -398,5 +399,49 @@ func TestMigrationClaimsHeldThenFallback(t *testing.T) {
 	}
 	if to[large] != evmUser(2) {
 		t.Fatal("the claim left 30 days went to", to[large])
+	}
+}
+
+// With fewer than two founders in the set for 30 days, a majority of all signers may set the whitelist, after seven
+// days more.
+func TestFoundersBelowTwoWhitelistFallback(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{Options: sim.Options{Founders: 2}})
+	c.run(2)
+	signers := func() int {
+		n, _ := c.finalBlock()
+		_, set, err := c.W.VaultReader().Signers(ctx, n)
+		must(t, err)
+		return len(set)
+	}
+	c.do(0, control.Op{Kind: "leave"})
+	c.until("the vault has the set without the founder", 60, func() bool { return signers() == 6 })
+	list := []common.Address{c.N[3].signer()}
+	set := func() error {
+		n, _ := c.finalBlock()
+		nonce, err := c.W.VaultReader().Nonce(ctx, 1, n)
+		must(t, err)
+		return c.vaultSend("whitelist", eip712.Whitelist{Nonce: nonce + 1, Whitelist: list}, 2, 3, 4, 5)
+	}
+	whitelist := func() []common.Address {
+		n, _ := c.finalBlock()
+		got, err := c.W.VaultReader().Whitelist(ctx, n)
+		must(t, err)
+		return got
+	}
+	c.jump(29 * 24 * time.Hour)
+	c.refused(set(), "NotEnoughSignatures")
+	c.jump(2 * 24 * time.Hour)
+	if err := set(); err != nil {
+		t.Fatal(err, c.W.LastRefusal())
+	}
+	if slices.Equal(whitelist(), list) {
+		t.Fatal("in force at once")
+	}
+	c.jump(7*24*time.Hour + time.Hour)
+	c.W.Deposit(user(1), 100*usdc, 0) // the vault takes a pending list up at its next transaction
+	c.run(2)
+	if got := whitelist(); !slices.Equal(got, list) {
+		t.Fatal("not in force", got)
 	}
 }

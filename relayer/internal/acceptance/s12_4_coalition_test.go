@@ -3,8 +3,14 @@
 package acceptance_test
 
 import (
+	"fmt"
+	"strconv"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -245,5 +251,71 @@ func TestTFalseDebitsBoundedByExchange(t *testing.T) {
 	must(t, err)
 	if c.balance(thief) != taken || after.Next != debits.Next {
 		t.Fatal("more was paid", c.balance(thief), taken, after.Next, debits.Next)
+	}
+}
+
+// H-1, N = 3, the accepted residual: two colluders are two thirds of those left. They uphold their own fabricated
+// slash and pay the victim's bond to themselves, at most what the reserve holds.
+func TestFabricatedFalseClaimAtNThree(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{Options: sim.Options{Relayers: 3}})
+	c.run(2)
+	victim := c.N[0]
+	bad := span(1, 3)
+	f := contracts.FalseClaimRec{FalseID: 77, Signer: victim.signer(), WithdrawalID: 999, ClaimHash: [32]byte{1},
+		Prover: c.N[1].wallet(), ProvedAt: uint64(c.W.NowMs())}.Fact()
+	_, err := c.W.Bonds(1).Relay(ctx, c.W.Sign(f, bad...))
+	must(t, err)
+	id, ok := c.slashOf(victim.wallet())
+	if !ok {
+		t.Fatal(c.W.LastRefusal())
+	}
+	c.do(0, control.Op{Kind: "appeal", ID: id, Value: "0x" + hex32})
+	s, ok, err := c.W.Bonds(0).Slash(ctx, id)
+	must(t, err)
+	if !ok || s.ReserveCS == 0 {
+		t.Fatal("no reserve", ok, s.ReserveCS)
+	}
+	slashed, err := cert.NewSlashed(cert.SlashValues{SlashID: id, NodeWallet: s.NodeWallet, Signer: s.Signer,
+		SlashedAt: s.SlashedAt, Prover: s.Prover, ReserveCS: s.ReserveCS})
+	must(t, err)
+	_, err = c.W.Registry(1).Relay(ctx, c.W.Sign(slashed, bad...))
+	must(t, err)
+	nonce := c.W.CopyNonce(cert.TargetBonds)
+	c.until("the victim out of Bonds' copy", 40, func() bool { return c.W.CopyNonce(cert.TargetBonds) > nonce })
+	decide := func(seq uint64, key, value string) error {
+		d, err := cert.NewDecision(cert.DecisionValues{ProposalID: seq, Kind: 12, Seq: seq,
+			ExecutedAt: uint64(c.W.NowMs()), Targets: []cert.Target{cert.TargetBonds}}, key, value)
+		must(t, err)
+		_, err = c.W.Bonds(1).Relay(ctx, c.W.Sign(d, bad...))
+		return err
+	}
+	if err := decide(1, strconv.FormatUint(id, 10), "uphold"); err != nil {
+		t.Fatal("two of two cannot uphold", err, c.W.LastRefusal())
+	}
+	thief := [32]byte{31: 0xfd} // a wallet of the two colluders
+	reimburse := func(seq uint64, units int64) error {
+		list := base58.Encode(thief[:]) + ":" + fmt.Sprintf("%d.%06d", units/1_000_000, units%1_000_000)
+		return decide(seq, base58.Encode(thief[:]),
+			"reimburse|"+hexutil.Encode(crypto.Keccak256([]byte(list)))+"|"+list)
+	}
+	// all but the prover's tenth, which stays for who is named in the record
+	most := int64(s.ReserveCS) - int64(s.ReserveCS)/10
+	c.refused(reimburse(2, most+1), "cap")
+	balance := func() int64 {
+		v, err := c.W.Chain().Balance(ctx, thief)
+		must(t, err)
+		return int64(v)
+	}
+	own := balance()
+	if err := reimburse(3, most); err != nil {
+		t.Fatal(err, c.W.LastRefusal())
+	}
+	c.pass(4, 2) // the list can be paid seven days after it arrives, by anyone
+	if err := c.W.Bonds(1).PayReserve(ctx, 3, 0); err != nil {
+		t.Fatal(err, c.W.LastRefusal())
+	}
+	if got := balance() - own; got != most {
+		t.Fatal("paid", got, "of", most, "in a reserve of", s.ReserveCS)
 	}
 }

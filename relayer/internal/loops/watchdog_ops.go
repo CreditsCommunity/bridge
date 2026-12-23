@@ -731,26 +731,34 @@ func (r *wdRun) checkDecisions(ctx context.Context) ([]Failure, error) {
 
 // bondBar names the relayers that have left and whose bond Bonds still holds without a BondClear.
 func (r *wdRun) bondBar(ctx context.Context, proposal uint64) error {
-	e := r.e
+	list, err := r.e.leavers(ctx)
+	if err != nil || r.e.Ten.Registry == nil || r.e.Ten.Bonds == nil {
+		return err
+	}
+	r.e.alarm(AlarmBondBar, "proposalId", proposal, "noBondClear", strings.Join(list, ","))
+	return nil
+}
+
+// leavers are the relayers that have left and whose bond Bonds still holds without a BondClear.
+func (e *Env) leavers(ctx context.Context) ([]string, error) {
 	if e.Ten.Registry == nil || e.Ten.Bonds == nil {
-		return nil
+		return nil, nil
 	}
 	list, err := e.Ten.Registry.Relayers(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var leavers [][32]byte
+	var out []string
 	for _, rel := range list {
 		b, ok, err := e.Ten.Bonds.Bond(ctx, rel.NodeWallet)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if ok && b.BondCS > 0 && b.ExitNonce > 0 && b.ClearedExitNonce < b.ExitNonce {
-			leavers = append(leavers, rel.NodeWallet)
+			out = append(out, base58.Encode(rel.NodeWallet[:]))
 		}
 	}
-	e.alarm(AlarmBondBar, "proposalId", proposal, "noBondClear", walletList(leavers))
-	return nil
+	return out, nil
 }
 
 // checkApplications: every Applied slot of Registry taken for 24 hours, with the applicants and which of them a

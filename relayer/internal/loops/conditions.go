@@ -226,7 +226,7 @@ func (e *Env) ConditionsStep(ctx context.Context) error {
 			return nil
 		}
 	}
-	if st.LastMs != 0 && now-st.LastMs < resendAfterMs {
+	if st.LastMs != 0 && now-st.LastMs < resendAfterMs || !e.verdictOK() {
 		return nil
 	}
 	st.LastMs = now
@@ -237,7 +237,8 @@ func (e *Env) ConditionsStep(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("loops: %w", ctx.Err())
 	}
-	if len(entries) == 0 {
+	// the reading may have taken long
+	if len(entries) == 0 || !e.verdictOK() {
 		return nil
 	}
 	answer, err := e.Ten.Attest.Attest(ctx, st.Day, kindConditions, attest.ConditionsPayload(entries), e.Version)
@@ -439,14 +440,14 @@ func (e *Env) VotersStep(ctx context.Context) error {
 		}
 	}
 	chunks := attest.VotersChunks(st.Verdicts)
-	if len(chunks) == 0 || st.Day+1 < today || st.LastMs != 0 && now-st.LastMs < resendAfterMs ||
+	if !e.verdictOK() || len(chunks) == 0 || st.Day+1 < today || st.LastMs != 0 && now-st.LastMs < resendAfterMs ||
 		len(st.Done) != len(chunks) || len(st.Answered) != len(chunks) || !slices.Contains(st.Done, false) {
 		return nil
 	}
 	st.LastMs = now
 	sends := 0
 	for i, payload := range chunks {
-		if st.Done[i] || sends >= maxVoterSends {
+		if st.Done[i] || sends >= maxVoterSends || !e.verdictOK() {
 			continue
 		}
 		if st.Answered[i] && e.decided(ctx, st.Verdicts, i, len(chunks), st.Day) {

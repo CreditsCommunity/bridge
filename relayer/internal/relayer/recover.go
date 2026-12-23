@@ -142,12 +142,23 @@ func (r *Relayer) recover(ctx context.Context) error {
 	// the checks of a new store found no trace of a lost one: genesis-sign need not ask the own URL
 	if lost, err := r.d.Store.Flag(FlagStoreLost); err != nil {
 		return fmt.Errorf("relayer: %w", err)
-	} else if !lost && errURL == nil {
+	} else if !lost && errURL == nil && r.noOwnGenesis(ctx) {
 		if err := r.d.Store.SetFlag(store.FlagGenesisUnchecked, false); err != nil {
 			return fmt.Errorf("relayer: %w", err)
 		}
 	}
 	return nil
+}
+
+// noOwnGenesis reports that the public URL answered that it serves no genesis (review g5-rereview N-1), or that
+// there is none to ask. Before the genesis the claim index is empty, so nothing else read here shows one.
+func (r *Relayer) noOwnGenesis(ctx context.Context) bool {
+	url, err := r.ownURL()
+	if err != nil || url == "" {
+		return err == nil
+	}
+	_, err = r.d.Own.Cert(ctx, url, cert.Genesis, "0")
+	return errors.Is(err, publish.ErrPeerNotFound)
 }
 
 // onlyFull reports that every error of err is the pipeline's full queue: those certificates are queued later.

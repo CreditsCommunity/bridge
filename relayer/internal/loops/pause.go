@@ -199,6 +199,7 @@ func (e *Env) pauseVault(ctx context.Context, critical bool) error {
 	if e.Finalized == nil {
 		h, err := e.Polygon.CommonFinalized(ctx)
 		if err != nil {
+			e.alarm(AlarmPauseBlind, "critical", true)
 			return fmt.Errorf("loops: %w", e.evmError(err))
 		}
 		e.Finalized = h

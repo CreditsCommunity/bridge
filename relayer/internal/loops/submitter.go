@@ -29,6 +29,12 @@ const (
 	// AlarmPauseStateOld is a submitter that for long could not read what a pause applies: past 7 days, or with no
 	// reading, a pause takes the full gas. Critical from 5 days, or with no reading after the first hour.
 	AlarmPauseStateOld = "pause-state-old"
+	// AlarmPauseBlind is a pause that is wanted while no finalized block is read, so that none can be signed or
+	// sent: a Polygon source does not answer. Critical (review G5 M-5).
+	AlarmPauseBlind = "pause-polygon-missing"
+	// AlarmUpdateStale is an approved vault action or a signed update that the vault has not applied for an hour
+	// (review G5 M-9).
+	AlarmUpdateStale = "vault-update-stale"
 )
 
 const (
@@ -37,6 +43,8 @@ const (
 	// submitTries bounds the messages of one nonce tried in a step; refusedFor is how long a refused one rests.
 	submitTries = 3
 	refusedFor  = 10 * time.Minute
+	// staleAfter is how long an update may wait before it is alarmed.
+	staleAfter = time.Hour
 	// estimated cost of an update, to tell an account that cannot pay it: gas units at estimatePrice.
 	estimateGas, estimateSetGas = 500_000, 1_500_000
 	estimatePriceGwei           = 100
@@ -255,6 +263,21 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 	if err != nil {
 		return err
 	}
+	if len(found) > 0 {
+		var since int64
+		stale := "stale/" + kind + "-" + strconv.FormatUint(nonce, 10)
+		if err := e.loadReport(stale, &since); err != nil {
+			return err
+		}
+		switch now := e.Clock.Now().UnixMilli(); {
+		case since == 0:
+			if err := e.saveReport(stale, now); err != nil {
+				return err
+			}
+		case now-since > staleAfter.Milliseconds():
+			e.alarm(AlarmUpdateStale, "kind", kind, "nonce", nonce)
+		}
+	}
 	var ready [][32]byte
 	send := map[[32]byte][][65]byte{}
 	for hash, c := range found {
@@ -331,7 +354,11 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 // the vault shows it. The balance never holds a pause back and nothing is simulated. The effect is read from the vault,
 // never from a transaction hash.
 func PauseStep(ctx context.Context, e *Env, wanted bool) error {
-	if !wanted || e.Submitter == nil || e.Vault == nil || e.Finalized == nil || e.Signer == nil {
+	if !wanted || e.Submitter == nil || e.Vault == nil || e.Signer == nil {
+		return nil
+	}
+	if e.Finalized == nil {
+		e.alarm(AlarmPauseBlind, "critical", true)
 		return nil
 	}
 	block, now := e.Finalized.Number.Uint64(), e.Finalized.Time

@@ -18,6 +18,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/pipeline"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
@@ -332,6 +333,28 @@ func TestOwnFileThatAppearsWhileRunningIsNotContradicted(t *testing.T) {
 	file := forged(t, x)
 	noDifferent(t, g, x, file)
 	if !x.alarm("store-lost") {
+		t.Fatal("alarms", x.r.Alarms())
+	}
+}
+
+// With the mark, a signature of ours that only a peer still holds is taken back, not contradicted.
+func TestPeerHoldsTheOnlyCopyOfOurSignature(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	g.W.Deposit(user(1), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	x := g.Nodes[0]
+	mirror, err := publish.New(filepath.Join(t.TempDir(), "mirror"), g.W.ChainID(), g.W.Bridge())
+	must(t, err)
+	old := x.pub
+	x.pub = mirror
+	file := forged(t, x)
+	x.pub = old
+	x.change = func(d *relayer.Deps) { d.Peers = ownCopy{d.Peers, mirror} }
+	must(t, x.st.SetFlag(relayer.FlagStoreLost, true))
+	x.restart(t)
+	noDifferent(t, g, x, file)
+	if !x.alarm(loops.AlarmCertConflict) {
 		t.Fatal("alarms", x.r.Alarms())
 	}
 }

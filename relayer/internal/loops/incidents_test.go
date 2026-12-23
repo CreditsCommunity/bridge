@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -247,60 +248,100 @@ func TestWhatCannotBeAccepted(t *testing.T) {
 	}
 }
 
-// A mint mismatch beyond a full list of accepted ones is not passed: the watchdog is never complete, and judges the
-// rest all the same.
-func TestMintHashBeyondAFullListIsNeverPassed(t *testing.T) {
-	t.Parallel()
-	const more = "16 findings listed, more not shown: mint-hash"
-	c := funded(t, 3)
-	c.deposits(17)
-	e := c.Envs[0]
-	must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
-	gone := false
-	e.L.Ten.Mint = changedMint{e.L.Ten.Mint, func(id uint64, r contracts.MintRecord) contracts.MintRecord {
-		if id >= 1 && id <= 17 && !(gone && id == 17) {
-			r = contracts.MintRecord{ID: id, Status: 1, Hash: [32]byte{1}}
-		}
-		return r
-	}, true, 18}
-	c.judged(t, e)
-	for id := range uint64(16) {
-		accept(t, e, "mint-hash", id+1)
-	}
-	held := func() {
-		t.Helper()
-		c.judged(t, e)
-		c.judged(t, e)
-		waits := slices.ContainsFunc(e.L.Waits, func(w loops.Wait) bool { return strings.Contains(w.Why, more) })
-		if e.L.WatchdogOK || !waits || len(failures(e)) != 0 || e.L.Invariant != loops.InvariantHolds {
-			t.Fatal(e.L.WatchdogOK, e.L.Waits, e.L.Alarms, e.L.Invariant)
-		}
-		list, err := loops.Incidents(e.L)
-		must(t, err)
-		if !slices.ContainsFunc(list, func(i loops.Incident) bool { return i.More && strings.Contains(i.Blocked, more) }) {
-			t.Fatalf("%+v", list)
-		}
-	}
-	held()
+const listFull = "the list is full: more may exist that are not shown"
 
-	// and after a restart
+// falseBurns is a funded watchdog with n burns of which the first false ones have false records.
+func falseBurns(t *testing.T, n, wrong int) (*wdCluster, *env, []uint64) {
+	t.Helper()
+	c := funded(t, 5)
+	var ids []uint64
+	for range n {
+		ids = append(ids, c.burn(t, 5*usd))
+	}
+	for _, id := range ids[:wrong] {
+		c.falseRecord(t, id)
+	}
+	e := c.Envs[4]
+	c.judged(t, e)
+	return c, e, ids
+}
+
+func failedIDs(t *testing.T, e *env) []string {
+	t.Helper()
+	found, _ := loops.RunWatchdog(ctx, e.L)
+	for _, f := range found {
+		if f.Check == "burn-record-differs" {
+			return strings.Split(f.Details["ids"], ",")
+		}
+	}
+	return nil
+}
+
+func TestAFullListCannotBeAccepted(t *testing.T) {
+	t.Parallel()
+	c, e, ids := falseBurns(t, 17, 17) // the last does not fit
+	refused := func() {
+		t.Helper()
+		i, err := loops.FindIncident(e.L, "burn-record-differs", ids[0])
+		must(t, err)
+		if i.Blocked != listFull || loops.AcceptIncident(e.L, i, "no") == nil {
+			t.Fatalf("%+v", i)
+		}
+		if len(failedIDs(t, e)) != 16 || c.pauseKind() == 0 {
+			t.Fatal(failedIDs(t, e), e.L.Alarms)
+		}
+	}
+	refused()
+
 	path := filepath.Join(filepath.Dir(e.PubDir), "db", "store.db")
 	must(t, e.Store.Close())
 	st, err := store.Open(path, store.Identity{ChainID: c.W.ChainID(), Vault: c.W.VaultAddress(),
-		Registry: c.W.Bridge(), NodeWallet: c.W.Identities[0].NodeWallet})
+		Registry: c.W.Bridge(), NodeWallet: c.W.Identities[4].NodeWallet})
 	must(t, err)
 	t.Cleanup(func() { st.Close() })
 	e.Store = st
-	mint := e.L.Ten.Mint
 	e.start(t)
-	e.L.Ten.Mint = mint
-	held()
-
-	// the block of the one beyond the list is replaced, and nothing is there
-	gone = true
-	c.W.ReplaceCreditsBlock(e.L.Health.Head)
-	e.refresh(t)
 	c.judged(t, e)
+	refused()
+}
+
+func TestAListBelowTheCapIsAcceptedAndStillTakesNewFindings(t *testing.T) {
+	t.Parallel()
+	c, e, ids := falseBurns(t, 16, 15)
+	for _, id := range ids[:15] {
+		accept(t, e, "burn-record-differs", id)
+	}
 	c.judged(t, e)
 	e.healthyWatch(t)
+	c.falseRecord(t, ids[15])
+	c.judged(t, e)
+	if got := failedIDs(t, e); len(got) != 1 || got[0] != strconv.FormatUint(ids[15], 10) {
+		t.Fatal(got, e.L.Alarms)
+	}
+}
+
+func TestUndoWithAFullListDropsNothing(t *testing.T) {
+	t.Parallel()
+	c, e, ids := falseBurns(t, 17, 1)
+	accept(t, e, "burn-record-differs", ids[0])
+	for _, id := range ids[1:] {
+		c.falseRecord(t, id)
+	}
+	c.judged(t, e)
+	// 16 open: the acceptance does not count
+	if got := failedIDs(t, e); len(got) != 16 {
+		t.Fatal(got)
+	}
+	// and refused when it became full after the finding was read
+	i, err := loops.FindIncident(e.L, "burn-record-differs", ids[1])
+	must(t, err)
+	i.Blocked = ""
+	if err := loops.AcceptIncident(e.L, i, "late"); err == nil || !strings.Contains(err.Error(), listFull) {
+		t.Fatal(err)
+	}
+	must(t, loops.UnacceptIncident(e.L, "burn-record-differs", ids[0]))
+	c.judged(t, e)
+	if got := failedIDs(t, e); len(got) != 17 {
+		t.Fatal(got)
+	}
 }

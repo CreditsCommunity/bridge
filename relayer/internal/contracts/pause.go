@@ -21,7 +21,7 @@ const (
 	maxHistoryPages  = 100  // past this a timed read is made instead of scanning further
 	giveUpBlocks     = 1000 // a call without a sure outcome this long is passed (as publish.PostScan's posts)
 
-	scanLimit = 2 * time.Second // PauseSource.ScanLimit when it sets none
+	scanLimit = 2 * time.Second // of a PauseSource without a Limit
 	// lateReadEvery is the pace of the paid reads made only because the history is not read in time
 	lateReadEvery = time.Minute
 
@@ -40,8 +40,8 @@ type History = credits.History
 type PauseSource struct {
 	Address [32]byte
 	History History
-	// ScanLimit bounds the reading of the history before a paid read is made instead; 0 is 2 s.
-	ScanLimit time.Duration
+	// Limit bounds the reading of the history before a paid read is made instead; nil: 2 s.
+	Limit func(context.Context) (context.Context, context.CancelFunc)
 	// Members are the node wallets of Token's copy.
 	Members func(context.Context) ([][32]byte, error)
 	// Read is the paid getPause.
@@ -92,11 +92,13 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 			(r.Succeeded() || members[r.Source] || w.members[r.Source] || w.held[r.ID])
 	}
 	// The history is read before the state: a call landing in between is found at the next cycle.
-	limit := src.ScanLimit
-	if limit == 0 {
-		limit = scanLimit
+	bound := src.Limit
+	if bound == nil {
+		bound = func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, scanLimit)
+		}
 	}
-	scanCtx, cancel := context.WithTimeout(ctx, limit)
+	scanCtx, cancel := bound(ctx)
 	found, scanErr := scanner.Scan(scanCtx, w.pos, math.MaxInt64)
 	// cut off by its time with the newest rows in: what they call for is acted on, and the position stays. Without
 	// them it is a failed read.

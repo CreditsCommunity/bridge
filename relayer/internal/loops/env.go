@@ -219,6 +219,8 @@ type Env struct {
 	guard guard
 	// Reads are the slow reads of Token's state, shared by the Envs of a relayer; nil: this Env's own.
 	Reads *PauseReads
+	// Limit makes the contexts of the limits before a pause; nil: context.WithTimeout. Tests keep the time with it.
+	Limit func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// mintOffset is where a search of Mint's history that ran out of pages goes on.
 	mintOffset int64
 	// signedPerRun is signedPerRun unless a test lowers it.

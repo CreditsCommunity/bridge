@@ -8,7 +8,9 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/period"
 )
 
 type heldBy func(context.Context) (cert.VaultValues, uint64, error)
@@ -95,5 +97,57 @@ func TestHeldViewThatDiffersFromTheVaultIsSaid(t *testing.T) {
 				t.Fatal(of, err, l.Alarms)
 			}
 		}
+	}
+}
+
+// vaultFailsAt is a vault that cannot be read at one block.
+type vaultFailsAt struct {
+	evm.VaultReader
+	block uint64
+	err   error
+}
+
+func (v vaultFailsAt) Values(ctx context.Context, block uint64) (cert.VaultValues, error) {
+	if block == v.block {
+		return cert.VaultValues{}, v.err
+	}
+	return v.VaultReader.Values(ctx, block)
+}
+
+func TestHeldViewWithTheOwnVaultUnreadableIsBlind(t *testing.T) {
+	t.Parallel()
+	for name, failure := range map[string]error{"unreadable": errors.New("state not served"), "not final": evm.ErrNotFinal} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := funded(t, 5)
+			hour := c.atOffset(t, time.Minute)
+			for _, e := range c.Envs {
+				e.vaultView(t)
+			}
+			c.pipe(t)
+			c.deep(t)
+			e := c.Envs[4]
+			c.judged(t, e)
+			e.healthyWatch(t)
+			h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
+			must(t, err)
+			e.L.Vault = vaultFailsAt{e.L.Vault, h.Number.Uint64(), failure}
+			c.judged(t, e)
+			if e.alarm(loops.AlarmWatchdogUnreadable) != (name == "unreadable") || e.alarm(loops.AlarmWatchdogBlind) ||
+				!e.L.WatchdogOK {
+				t.Fatal(e.L.Alarms)
+			}
+			c.jump(t, time.Hour)
+			c.judged(t, e)
+			if !e.alarm(loops.AlarmWatchdogBlind) || !e.L.WatchdogOK || c.pauseKind() != 0 {
+				t.Fatal(e.L.Alarms, checksOf(t, e))
+			}
+			// a view older than a few hours is no longer compared: an RPC that dropped its state is not blind for ever
+			c.jump(t, 3*time.Hour)
+			c.judged(t, e)
+			if e.alarm(loops.AlarmWatchdogBlind) || e.alarm(loops.AlarmWatchdogUnreadable) || !e.L.WatchdogOK {
+				t.Fatal(e.L.Alarms)
+			}
+		})
 	}
 }

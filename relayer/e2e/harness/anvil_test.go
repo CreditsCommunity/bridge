@@ -40,3 +40,35 @@ func TestAnvilHasHistoryAndIsOnTime(t *testing.T) {
 		t.Fatalf("the latest block is %s off now", off)
 	}
 }
+
+// A jump moves the chain by what was asked and no more: the harness node moves by the same, and a chain that gains a
+// few seconds each time is soon further ahead of the node than a relayer takes.
+func TestAnvilAdvancesByWhatIsAsked(t *testing.T) {
+	if _, err := exec.LookPath("anvil"); err != nil {
+		t.Skip("no anvil on PATH")
+	}
+	ctx := context.Background()
+	work := t.TempDir()
+	if err := os.Mkdir(filepath.Join(work, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a, err := startAnvil(ctx, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	const jumps = 30
+	for range jumps {
+		if err := a.advance(ctx, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(2 * time.Second)
+	var h *types.Header
+	if err := a.call(ctx, &h, "eth_getBlockByNumber", "latest", false); err != nil {
+		t.Fatal(err)
+	}
+	if off := time.Unix(int64(h.Time), 0).Sub(time.Now().Add(jumps * time.Hour)); off.Abs() > 5*time.Second {
+		t.Fatalf("after %d jumps of an hour the latest block is %s off", jumps, off)
+	}
+}

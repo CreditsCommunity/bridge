@@ -69,6 +69,16 @@ func startAnvil(ctx context.Context, work string) (*Anvil, error) {
 	return a, nil
 }
 
+// advance moves the chain's clock by d and mines enough blocks for the finalized one to be of the new time.
+func (a *Anvil) advance(ctx context.Context, d time.Duration) error {
+	// the blocks mined are a second apart: those seconds are part of d, or the chain gains them at every jump
+	const blocks = finalityLag + 1
+	if err := a.call(ctx, nil, "evm_increaseTime", uint64(max(d/time.Second-blocks, 0))); err != nil {
+		return err
+	}
+	return a.call(ctx, nil, "anvil_mine", hexutil.Uint64(blocks), hexutil.Uint64(1))
+}
+
 // history mines up to now, a block a minute, and puts the clock of the blocks that follow on time.
 func (a *Anvil) history(ctx context.Context) error {
 	if err := a.call(ctx, nil, "anvil_mine", hexutil.Uint64(anvilHistory/time.Minute), hexutil.Uint64(60)); err != nil {

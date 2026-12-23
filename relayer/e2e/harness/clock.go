@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"syscall"
 	"time"
-
-	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
 // The files, under the work directory, of the seconds the harness node's and the relayers' clocks are ahead.
@@ -40,11 +38,7 @@ func (e *Env) Jump(ctx context.Context, d time.Duration) (err error) {
 	if err := e.writeClock(nodeClock, e.ahead); err != nil {
 		return err
 	}
-	if err := e.Anvil.call(ctx, nil, "evm_increaseTime", uint64(d/time.Second)); err != nil {
-		return err
-	}
-	// enough blocks for the finalized one to be of the new time
-	if err := e.Anvil.call(ctx, nil, "anvil_mine", hexutil.Uint64(finalityLag+1), hexutil.Uint64(1)); err != nil {
+	if err := e.Anvil.advance(ctx, d); err != nil {
 		return err
 	}
 	want := time.Now().Add(e.ahead).Add(-2 * time.Second).UnixMilli()

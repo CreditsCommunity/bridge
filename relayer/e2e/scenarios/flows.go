@@ -240,16 +240,20 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	}
 	buyer := harness.TestWallet("user")
 	end := (ep+1)*epochMs + 3*86_400_000
-	for hours := 0; at() < end; hours++ {
-		if err := e.Live(ctx, time.Hour, time.Hour, 5*time.Second); err != nil {
+	for hours, step := 0, time.Hour; at() < end; hours += int(step / time.Hour) {
+		// hour by hour while the epoch runs and on the day its close is due, then in longer steps: a suite has an hour
+		if at() > (ep+1)*epochMs+86_400_000 {
+			step = 3 * time.Hour
+		}
+		if err := e.Live(ctx, step, step, 5*time.Second); err != nil {
 			return "", err
 		}
-		if hours%48 == 0 {
+		if hours%48 < int(step/time.Hour) {
 			if _, err := e.ToExchange(ctx, buyer, "1", "0.03"); err != nil {
 				e.Logf("the buy of hour %d: %v", hours, err)
 			}
 		}
-		if hours%24 == 0 {
+		if hours%24 < int(step/time.Hour) {
 			a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
 			e.Logf("hour %d of epoch %d: accounting %+v %v", hours, ep, a, err)
 		}

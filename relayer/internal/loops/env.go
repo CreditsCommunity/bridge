@@ -280,6 +280,7 @@ func (e *Env) Refresh(ctx context.Context) error {
 	view.Genesis = e.genesisValues(ctx)
 	e.View, e.Health, e.Finalized, e.Self.MemberIndex = view, health, finalized, index
 	e.headReadAt = read
+	e.noteEpisode(view.TokenPause, view.NowMs)
 	if len(open) > 0 {
 		e.alarm(AlarmMintDiffers, "critical", true, "open", len(open), "depositId", open[0].DepositID)
 	}

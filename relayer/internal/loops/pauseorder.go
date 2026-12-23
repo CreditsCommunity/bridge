@@ -3,18 +3,20 @@ package loops
 // The order of the relayers' pauses (spec 8.9, D16). Every watchdog sees a critical failure in the same cycle and reads
 // "not paused" in the same block: if all signed at once, the full level would get no renewal. So the members that can
 // still pause on a chain are sorted by a hash of their node wallet and the day, the first ones pause at once, as many as
-// bring the chain to the full level, and each later one waits its turn, then reads again. What cannot be read makes
+// bring the chain to the level the failure wants (full for a critical one, paused for any other), and each later one waits its turn, then reads again. What cannot be read makes
 // this relayer the first: a doubt never holds a pause back.
 
 import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"maps"
 	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -36,6 +38,8 @@ const (
 	// block, plus one, that a pause seen only in the latest block made it wait for
 	turnToken = "pauseTurn.token"
 	turnVault = "pauseTurn.vault"
+	// turnOnce ends the name under which the need of a failure that is not critical is kept: the two are seen apart
+	turnOnce = ".once"
 )
 
 // latestPause reads the vault's pause in the latest block, not yet final; the reader of the vault is one.
@@ -83,8 +87,16 @@ func (e *Env) forgetSight(chain string) {
 	}
 }
 
+// wanted is the level a failure wants a chain at, and the name its need is kept under.
+func wanted(chain string, critical bool) (int, string) {
+	if critical {
+		return tokenPauseFull, chain
+	}
+	return tokenPauseSingle, chain + turnOnce
+}
+
 // turnCome says whether a relayer of rank may pause after seeing the need for since, when needed pauses bring the chain
-// to the full level.
+// to its level.
 func turnCome(rank, needed int, since time.Duration) bool {
 	return rank < needed || since >= time.Duration(min(rank-needed+1, turnSteps))*turnStep
 }
@@ -118,8 +130,8 @@ func pauseRank(members [][32]byte, me [32]byte, nowMs int64, needed int,
 	return rank
 }
 
-// vaultTurn says whether a critical pause of the vault is this relayer's to sign now.
-func (e *Env) vaultTurn(ctx context.Context) bool {
+// vaultTurn says whether a pause of the vault is this relayer's to sign now.
+func (e *Env) vaultTurn(ctx context.Context, critical bool) bool {
 	if e.Vault == nil || e.Finalized == nil {
 		return true
 	}
@@ -130,12 +142,13 @@ func (e *Env) vaultTurn(ctx context.Context) bool {
 	if err != nil {
 		return true
 	}
-	if full {
-		e.forgetSight(turnVault)
-		return true // no pause is signed then (mayPause)
-	}
 	level := pauseLevel(paused, full)
-	needed, since := 2-level, e.sight(turnVault)
+	want, chain := wanted(turnVault, critical)
+	if level >= want {
+		e.forgetSight(chain)
+		return critical // full: no pause is signed then (mayPause)
+	}
+	needed, since := want-level, e.sight(chain)
 	rank := e.vaultRank(ctx, paused, block, now, needed)
 	if rank < needed {
 		return true
@@ -152,12 +165,12 @@ func (e *Env) vaultTurn(ctx context.Context) bool {
 	if err != nil || pauseLevel(p, f) <= level {
 		return true
 	}
-	noted, err := e.Store.Cursor(turnVault + ".defer")
+	noted, err := e.Store.Cursor(chain + ".defer")
 	switch {
 	case err != nil:
 		return true
 	case noted == 0:
-		return e.Store.SetCursor(turnVault+".defer", block+1) != nil
+		return e.Store.SetCursor(chain+".defer", block+1) != nil
 	}
 	return block >= noted
 }
@@ -201,10 +214,10 @@ func (e *Env) vaultRank(ctx context.Context, paused bool, block, now uint64, nee
 	})
 }
 
-// tokenTurn says whether a critical pause of Token is this relayer's to send, at the node's time now. It goes by the
+// tokenTurn says whether a pause of Token is this relayer's to send, at the node's time now. It goes by the
 // state Refresh read this cycle, so that a waiting rank reads nothing that a pause reads. A mint mismatch renews in the
 // last hour of the full level.
-func (e *Env) tokenTurn(ctx context.Context, mismatch bool, now int64) bool {
+func (e *Env) tokenTurn(ctx context.Context, critical, mismatch bool, now int64) bool {
 	if e.View.NowMs == 0 {
 		return true
 	}
@@ -213,11 +226,12 @@ func (e *Env) tokenTurn(ctx context.Context, mismatch bool, now int64) bool {
 	if level == tokenPauseFull && mismatch && (now == 0 || p.FullUntilMs-now <= renewWithin.Milliseconds()) {
 		level = tokenPauseSingle
 	}
-	if level >= tokenPauseFull {
-		e.forgetSight(turnToken)
-		return true
+	want, chain := wanted(turnToken, critical)
+	if level >= want {
+		e.forgetSight(chain)
+		return true // the state is read again, and nothing is sent
 	}
-	needed, since := tokenPauseFull-level, e.sight(turnToken)
+	needed, since := want-level, e.sight(chain)
 	return turnCome(e.tokenRank(ctx, p, now, needed), needed, since)
 }
 
@@ -229,49 +243,105 @@ func (e *Env) tokenRank(ctx context.Context, p contracts.PauseState, now int64, 
 	if now == 0 || len(members) == 0 {
 		return 0
 	}
-	ctx, cancel := e.bound(credits.Urgent(ctx), turnLook)
+	look, cancel := e.bound(credits.Urgent(ctx), turnLook)
+	recent := e.tokenPausers(look, now)
+	cancel()
+	ctx, cancel = e.bound(credits.Urgent(ctx), turnLook)
 	defer cancel()
-	recent, err := e.tokenPausers(ctx, now)
-	if err != nil {
-		return 0
-	}
+	// one not known to be out is counted: it costs a turn of 30 s, and the contract refuses the ineligible
 	return pauseRank(members, e.Self.NodeWallet, now, needed, func(w [32]byte) (bool, error) {
 		if recent[w] || p.HasBy && p.By == w || p.HasSecond && p.Second == w {
 			return false, nil
 		}
 		flag, err := e.Ten.Token.Flag(ctx, w, unfoundedReason)
-		return !flag.On, err
+		return err != nil || !flag.On, nil
 	})
 }
 
-// tokenPausers are the wallets that paused Token with success within 7 days, from its history.
-func (e *Env) tokenPausers(ctx context.Context, now int64) (map[[32]byte]bool, error) {
-	token := key32(e.Cfg.Contracts.Token)
-	floor := now - pauseCooldown.Milliseconds()
-	out := map[[32]byte]bool{}
-	for page := int64(0); page < pauseScanPages; page++ {
-		rows, err := e.Chain.ContractTxs(ctx, token, page*wdPage, wdPage)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			if row.TimeMs != 0 && row.TimeMs < floor {
-				return out, nil
-			}
-			if row.Method == "pause" && row.Succeeded() {
-				out[row.Source] = true
-			}
-		}
-		if len(rows) < wdPage {
-			return out, nil
-		}
-	}
-	return nil, errHistoryTooLong
+// pausersSeen is what is kept of Token's history for the order: its newest block at the last look, and the wallets seen
+// to pause.
+type pausersSeen struct {
+	Top int64                 `json:"top"`
+	By  map[string]pauserSeen `json:"by,omitempty"`
 }
 
-// Repause offers the vault pause again for a failure the last run that ended found, in this relayer's turn.
+type pauserSeen struct {
+	Ms  int64 `json:"ms"`
+	Seq int64 `json:"seq"`
+}
+
+const pausersReport = "pause/pausers"
+
+// tokenPausers are the wallets known to have paused Token with success within 7 days. Only the rows since the last look
+// are read, GiveUpBlocks of them again, so that a call that landed late is seen and one of a replaced block goes. A
+// history longer than is read, or not read in time, adds what it showed.
+func (e *Env) tokenPausers(ctx context.Context, now int64) map[[32]byte]bool {
+	var kept pausersSeen
+	if err := e.load(pausersReport, &kept); err != nil {
+		e.log().Warn("pause order", "error", err)
+		kept = pausersSeen{}
+	}
+	token := key32(e.Cfg.Contracts.Token)
+	week := now - pauseCooldown.Milliseconds()
+	floor := max(kept.Top-credits.GiveUpBlocks, 0)
+	found := map[string]pauserSeen{}
+	top, low, complete := int64(0), int64(-1), false
+	for page := int64(0); page < pauseScanPages && !complete; page++ {
+		rows, err := e.Chain.ContractTxs(ctx, token, page*wdPage, wdPage)
+		if err != nil {
+			break
+		}
+		complete = len(rows) < wdPage
+		for _, row := range rows {
+			top = max(top, row.ID.Seq)
+			if row.TimeMs != 0 && row.TimeMs < week || row.ID.Seq < floor {
+				complete = true
+				break
+			}
+			low = row.ID.Seq
+			who := base58.Encode(row.Source[:])
+			if _, newer := found[who]; !newer && row.Method == "pause" && row.Succeeded() {
+				ms := row.TimeMs
+				if ms == 0 {
+					ms = now
+				}
+				found[who] = pauserSeen{ms, row.ID.Seq}
+			}
+		}
+	}
+	// what was read through replaces what was kept of it
+	from := floor
+	if !complete {
+		from = low + 1
+	}
+	maps.DeleteFunc(kept.By, func(_ string, x pauserSeen) bool {
+		return x.Ms < week || (complete || low >= 0) && x.Seq >= from
+	})
+	if kept.By == nil {
+		kept.By = map[string]pauserSeen{}
+	}
+	maps.Copy(kept.By, found)
+	if top > 0 {
+		kept.Top = top
+	}
+	if err := e.save(pausersReport, kept); err != nil {
+		e.log().Warn("pause order", "error", err)
+	}
+	out := map[[32]byte]bool{}
+	for who, x := range kept.By {
+		if w, err := base58.Decode(who); err == nil && len(w) == 32 && x.Ms >= week {
+			out[[32]byte(w)] = true
+		}
+	}
+	return out
+}
+
+// Repause offers the vault pause again for a failure the last run that ended found, in this relayer's turn and with
+// that failure's class.
 func Repause(ctx context.Context, e *Env) error {
-	if !e.vaultTurn(ctx) {
+	// what is not known to be otherwise is critical
+	not, err := e.Store.Flag(watchdogNotCritical)
+	if !e.vaultTurn(ctx, err != nil || !not) {
 		return nil
 	}
 	return PauseStep(ctx, e, true)

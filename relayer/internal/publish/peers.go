@@ -180,7 +180,18 @@ func PeerURLAllowed(raw string, allowHTTP bool) bool {
 	if a, err := netip.ParseAddr(host); err == nil {
 		return publicAddr(a)
 	}
-	return host != "" && host != "localhost" && !strings.HasSuffix(host, ".localhost")
+	return publicName(host)
+}
+
+// publicName reports whether host is a name a browser can only look up: letters, digits, dots and hyphens, a dot at
+// least, and a last label that is no number, else a browser reads the host as an IPv4 address (127.1, 0x7f.1).
+func publicName(host string) bool {
+	if strings.Trim(host, "abcdefghijklmnopqrstuvwxyz0123456789.-") != "" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	dot := strings.LastIndexByte(host, '.')
+	last := host[dot+1:]
+	return dot > 0 && last != "" && !strings.HasPrefix(last, "0x") && strings.Trim(last, "0123456789") != ""
 }
 
 func (p *Peers) slot(host string) chan struct{} {

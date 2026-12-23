@@ -337,7 +337,7 @@ func (c *cluster) signGenesis(t *testing.T, i int) loops.GenesisDoc {
 	e := c.Envs[i]
 	doc, err := loops.BuildGenesis(ctx, c.sources(t, i))
 	must(t, err)
-	must(t, loops.SignGenesis(loops.GenesisKeys{Store: e.Store, Pub: e.Pub, Signer: c.W.Identities[i].Signer,
+	must(t, loops.SignGenesis(loops.GenesisKeys{ByHand: true, Store: e.Store, Pub: e.Pub, Signer: c.W.Identities[i].Signer,
 		ChainID: c.W.ChainID(), Bridge: c.W.Bridge()}, doc))
 	return doc
 }
@@ -737,7 +737,7 @@ func TestGenesisSignedOnce(t *testing.T) {
 	s.Values.ConservativePrice = 200_000
 	other, err := loops.BuildGenesis(ctx, s)
 	must(t, err)
-	err = loops.SignGenesis(loops.GenesisKeys{Store: e.Store, Pub: e.Pub, Signer: c.W.Identities[0].Signer,
+	err = loops.SignGenesis(loops.GenesisKeys{ByHand: true, Store: e.Store, Pub: e.Pub, Signer: c.W.Identities[0].Signer,
 		ChainID: c.W.ChainID(), Bridge: c.W.Bridge()}, other)
 	if err == nil {
 		t.Fatal("signed two genesis")

@@ -628,6 +628,8 @@ type GenesisStore interface {
 	SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65]byte) error
 	Report(key string) ([]byte, bool, error)
 	PutReport(key string, data []byte) error
+	Flag(flag string) (bool, error)
+	SetFlag(flag string, v bool) error
 }
 
 // GenesisKeys is what SignGenesis signs and publishes with.
@@ -637,6 +639,55 @@ type GenesisKeys struct {
 	Signer  pipelineSigner
 	ChainID uint64
 	Bridge  [32]byte
+	// Own reads the genesis file that the own public URL serves; found is false when it serves none. nil: there is no
+	// URL to ask.
+	Own func() (file publish.CertFile, found bool, err error)
+	// ByHand signs although the own URL must be asked and cannot be read: it may make a second, different genesis
+	// signature.
+	ByHand bool
+}
+
+// ByHandFlag is the flag of genesis-sign that sets GenesisKeys.ByHand.
+const ByHandFlag = "sign-without-own-url"
+
+// otherGenesis refuses a genesis of hash where one of another hash may have been signed (review G5, M-2): the own
+// publish directory holds one, or the store is new or marked store-lost and the own public URL serves one or cannot
+// be read.
+func (k GenesisKeys) otherGenesis(key string, hash [32]byte) error {
+	want := hexutil.Encode(hash[:])
+	file, found, err := k.Pub.GetCert(cert.Genesis, key)
+	if err != nil {
+		return fmt.Errorf("genesis: the genesis file in publish.dir: %w", err)
+	}
+	if found && file.StructHash != want {
+		return fmt.Errorf("genesis: publish.dir holds another genesis, %s: a genesis is signed once: %w",
+			file.StructHash, store.ErrConflict)
+	}
+	ask := false
+	for _, flag := range []string{store.FlagStoreLost, store.FlagGenesisUnchecked} {
+		on, err := k.Store.Flag(flag)
+		if err != nil {
+			return fmt.Errorf("genesis: %w", err)
+		}
+		ask = ask || on
+	}
+	if !ask {
+		return nil
+	}
+	err = errors.New("there is no public URL to ask")
+	if k.Own != nil {
+		file, found, err = k.Own()
+	}
+	switch {
+	case err == nil && found && file.StructHash != want:
+		return fmt.Errorf("genesis: the public URL serves another genesis, %s: a genesis is signed once: %w",
+			file.StructHash, store.ErrConflict)
+	case err == nil || k.ByHand:
+		return nil
+	}
+	return fmt.Errorf("genesis: this store is new or marked store-lost, so a genesis may have been signed and lost, "+
+		"and the public URL cannot be read: %w. -%s signs all the same, and may make a second, different genesis "+
+		"signature", err, ByHandFlag)
 }
 
 type signedText struct{ Fields, Payload string }
@@ -657,6 +708,9 @@ func SignGenesis(k GenesisKeys, doc GenesisDoc) error {
 	if found && rec.Hash != hash {
 		return fmt.Errorf("genesis: already signed another genesis, %s: %w", hexutil.Encode(rec.Hash[:]), store.ErrConflict)
 	}
+	if err := k.otherGenesis(f.Key(), hash); err != nil {
+		return err
+	}
 	// the text first: once the hash is recorded it must be found again
 	text, err := json.Marshal(signedText{f.FieldsText(), f.Payload})
 	if err != nil {
@@ -669,7 +723,13 @@ func SignGenesis(k GenesisKeys, doc GenesisDoc) error {
 	if err != nil {
 		return err
 	}
-	return publishGenesis(k.Pub, f, hash, self, sig)
+	if err := publishGenesis(k.Pub, f, hash, self, sig); err != nil {
+		return err
+	}
+	if err := k.Store.SetFlag(store.FlagGenesisUnchecked, false); err != nil {
+		return fmt.Errorf("genesis: %w", err)
+	}
+	return nil
 }
 
 func publishGenesis(p *publish.Publisher, f cert.Fact, hash [32]byte, self common.Address, sig [65]byte) error {

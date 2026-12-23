@@ -645,6 +645,8 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 	priceText := fl.String("conservative-price", "", "USDC for one CS")
 	t0Text := fl.String("t0", "", "t0 in ms, as another founder's genesis-sign showed it (default: the current hour)")
 	yes := fl.Bool("yes", false, "sign without asking")
+	byHand := fl.Bool(loops.ByHandFlag, false, "with a new or lost store whose public URL cannot be read, sign all "+
+		"the same: this may make a second, different genesis signature")
 	if err := parse(fl, args); err != nil {
 		return err
 	}
@@ -746,13 +748,37 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 	if err != nil {
 		return err
 	}
+	if *byHand {
+		fmt.Fprintf(o.out, "-%s: if a genesis of this relayer was signed and is lost, this makes a second, different "+
+			"genesis signature\n", loops.ByHandFlag)
+	}
 	if err := loops.SignGenesis(loops.GenesisKeys{Store: s.store, Pub: p, Signer: s.signer, ChainID: cfg.Polygon.ChainID,
-		Bridge: s.bridge}, doc); err != nil {
+		Bridge: s.bridge, Own: ownGenesis(ctx, cfg, s.bridge), ByHand: *byHand}, doc); err != nil {
 		return err
 	}
 	fmt.Fprintf(o.out, "signed and published: certs/Genesis/0.json, genesis %s\n", hexutil.Encode(hash[:]))
 	return nil
 }
+
+// ownGenesis reads the genesis file of this relayer's public URL; nil when there is none to ask.
+func ownGenesis(ctx context.Context, cfg config.Config, bridge [32]byte) func() (publish.CertFile, bool, error) {
+	url := cfg.Publish.PublicURL
+	if url == "" || cfg.Relayer.OwnURLUnreachable {
+		return nil
+	}
+	return func() (publish.CertFile, bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, ownGenesisTimeout)
+		defer cancel()
+		peers := publish.NewSelfPeers(cfg.Polygon.ChainID, bridge, cfg.Relayer.AllowHTTPPeers)
+		file, err := peers.Cert(ctx, url, cert.Genesis, "0")
+		if errors.Is(err, publish.ErrPeerNotFound) {
+			return file, false, nil
+		}
+		return file, err == nil, err
+	}
+}
+
+const ownGenesisTimeout = 10 * time.Second
 
 // inSync refuses a node whose last block is not of now: t0 is the chain's hour.
 func (o *operator) inSync(ctx context.Context, c credits.Chain) error {

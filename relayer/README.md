@@ -1034,7 +1034,7 @@ balance, and can be run again after an interruption.
 | `bond -evm-wallet 0x.. -cs-return B58 -wallet-sig 0x.. [-nonce N]` | pays the missing part of the bond, then `bindBond` |
 | `apply -signature-url https://.. -node-api HOST:PORT -wallet-sig 0x..` | `applyRelayer`, with the wallet and return address of the bond |
 | `lock-bond -genesis-hash 0x..` | `lockBond`, only if Bonds answers the published genesis |
-| `genesis-sign -token .. -mint .. -custody .. -bonds .. -exchange .. -attest .. -tally .. -rewards .. -gov .. -vault 0x.. -conservative-price 0.02 [-t0 MS] [-yes]` | shows the genesis, asks for `sign`, signs and publishes `certs/Genesis/0.json` |
+| `genesis-sign -token .. -mint .. -custody .. -bonds .. -exchange .. -attest .. -tally .. -rewards .. -gov .. -vault 0x.. -conservative-price 0.02 [-t0 MS] [-yes] [-sign-without-own-url]` | shows the genesis, asks for `sign`, signs and publishes `certs/Genesis/0.json`. It refuses when `publish.dir` holds another genesis, and see below for a new or lost store |
 | `submitter-calldata [-vault 0x..]` | `{to, data}` of `setSubmitter` for the Polygon wallet to send |
 
 Notes:
@@ -1101,6 +1101,12 @@ gwei to 8 POL at the highest price the relayer pays (2,000 gwei). The gas pool r
   `relayer run -clear-store-lost` removes it, at the risk above.
 - `publish.public_url` must be reachable from the server itself. `relayer.own_url_unreachable = true` is for one that
   cannot: the URL is then not asked and alarm `own-url-unchecked` stays on.
+- A store is marked when it is made new, by whichever command. The mark goes when a genesis is signed, or when
+  `relayer run` has made its restart checks and found no trace of a lost store. While it stands, or with `store-lost`,
+  `genesis-sign` asks `publish.public_url` for `certs/Genesis/0.json`: another genesis there is refused, none is signed
+  over, and when the URL cannot be read it refuses too. `-sign-without-own-url` signs all the same; if a genesis was
+  signed and lost, that makes a second, different genesis signature. Founders who run the relayer before the genesis
+  are asked nothing.
 
 At each start, and until it has read all of its posts, nothing is signed (alarm `restart-unchecked`, tried again every
 30 s). The watchdog and the pauses go on.

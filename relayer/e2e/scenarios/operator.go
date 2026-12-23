@@ -190,6 +190,32 @@ func setReturn(ctx context.Context, e *harness.Env, i int) (string, error) {
 	return fmt.Sprintf("relayer %d returns to %s in Registry and Bonds", i+1, base58.Encode(to[:])), nil
 }
 
+// unpause has every relayer's operator approve the unpause until Token's and the vault's pauses are lifted.
+func unpause(ctx context.Context, e *harness.Env) error {
+	lifted := func() (bool, error) {
+		state, err := e.Ten.Token.Pause(ctx)
+		if err != nil {
+			return false, err
+		}
+		vault, err := e.VaultPaused(ctx)
+		return state.Kind == 0 && !vault, err
+	}
+	// each operator approves once; a refusal (not yet read, or lifted meanwhile) is tried again while either stands
+	for n := range e.Relayers {
+		err := e.Wait(ctx, 8*time.Minute, fmt.Sprintf("relayer %d to approve the unpause", n+1), func() (bool, error) {
+			if done, err := lifted(); err != nil || done {
+				return done, err
+			}
+			_, err := e.Ctl(ctx, n, "unpause", "--contract", "all")
+			return err == nil, err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return e.Wait(ctx, 8*time.Minute, "both pauses to be lifted", lifted)
+}
+
 // pauseAndUnpause has relayer i's operator pause both chains on evidence of its own, and every relayer's operator
 // approve the unpause until both are lifted.
 func pauseAndUnpause(ctx context.Context, e *harness.Env, i int) (string, error) {
@@ -215,25 +241,7 @@ func pauseAndUnpause(ctx context.Context, e *harness.Env, i int) (string, error)
 	if err != nil {
 		return "", err
 	}
-	// each operator approves once; a refusal (not yet read, or lifted meanwhile) is tried again while either stands
-	for n := range e.Relayers {
-		err := e.Wait(ctx, 8*time.Minute, fmt.Sprintf("relayer %d to approve the unpause", n+1), func() (bool, error) {
-			token, vault, err := paused()
-			if err != nil || !token && !vault {
-				return err == nil, err
-			}
-			_, err = e.Ctl(ctx, n, "unpause", "--contract", "all")
-			return err == nil, err
-		})
-		if err != nil {
-			return "", err
-		}
-	}
-	err = e.Wait(ctx, 8*time.Minute, "both pauses to be lifted", func() (bool, error) {
-		token, vault, err := paused()
-		return !token && !vault, err
-	})
-	if err != nil {
+	if err := unpause(ctx, e); err != nil {
 		return "", err
 	}
 	r, err := record(ctx, e, i)

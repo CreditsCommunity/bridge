@@ -214,6 +214,13 @@ func (e *Env) WriteAs(ctx context.Context, i int, name string, data []byte) (str
 	return path, nil
 }
 
+// NextDepositID is the id the vault gives its next deposit.
+func (e *Env) NextDepositID(ctx context.Context) (uint64, error) {
+	var n uint64
+	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &n, "nextDepositId")
+	return n, err
+}
+
 // VaultPaused is whether the vault is paused, at the latest block.
 func (e *Env) VaultPaused(ctx context.Context) (bool, error) {
 	var paused bool
@@ -223,3 +230,22 @@ func (e *Env) VaultPaused(ctx context.Context) (bool, error) {
 
 // Logf writes a line of the harness' log.
 func (e *Env) Logf(format string, a ...any) { e.log(format, a...) }
+
+// Posts counts relayer i's signatures that Registry has taken by `post`.
+func (e *Env) Posts(ctx context.Context, i int) (int, error) {
+	registry, err := Key(e.Contracts.Registry)
+	if err != nil {
+		return 0, err
+	}
+	rows, err := e.Credits.Node.ContractTxs(ctx, registry, 0, 2000)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, r := range rows {
+		if r.Method == "post" && r.Source == e.NodeWallet(i) && r.Success {
+			n++
+		}
+	}
+	return n, nil
+}

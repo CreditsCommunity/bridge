@@ -1,0 +1,518 @@
+// The faults suite (plan Task 39): relayers that are down, silent, cut off or wrong, on the real contracts. What only
+// needs the relayers' own rules is in internal/acceptance on simulated chains; here are the cases that real processes,
+// the real contracts and the two Polygon sources add.
+
+package scenarios
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
+	"github.com/CreditsCommunity/bridge/relayer/e2e/rpcproxy"
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
+)
+
+// quiet is how long something that must not move is watched.
+const quiet = 2 * time.Minute
+
+func faultsSuite(e *harness.Env) []Scenario {
+	f := &faulty{e: e}
+	return append(userPath(e, "genesis", "deposit-and-conversion"),
+		Scenario{"withheld-relays", f.withheldRelays},
+		Scenario{"withheld-per-channel", f.withheldBurns},
+		Scenario{"https-down", f.httpsDown},
+		Scenario{"unreadable-signature-url", f.postsAlone},
+		Scenario{"withheld-mint-order", f.withheldMintOrder},
+		Scenario{"kill-between-store-and-send", f.killedAfterStore},
+		Scenario{"unadmitted-version", f.unadmitted},
+		Scenario{"forked-log", f.forkedLog},
+		Scenario{"lagging-copy", f.laggingCopy},
+		Scenario{"spurious-pause", f.spuriousPause},
+		Scenario{"digest-divergence", f.divergentDigest},
+	)
+}
+
+// faulty is what the scenarios of the suite share: how many deposits have been made.
+type faulty struct {
+	e        *harness.Env
+	deposits int
+}
+
+// restart stops each of the relayers and starts it with the fault.
+func (f *faulty) restart(fault string, relayers ...int) error {
+	for _, i := range relayers {
+		if err := f.e.StopRelayer(i); err != nil {
+			return err
+		}
+		if err := f.e.StartRelayer(i, fault, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *faulty) stop(relayers ...int) error {
+	for _, i := range relayers {
+		if err := f.e.StopRelayer(i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// newcomer deposits for a wallet of its own, and returns the deposit and the wallet.
+func (f *faulty) newcomer(ctx context.Context) (uint64, harness.Wallet, error) {
+	f.deposits++
+	name := fmt.Sprintf("newcomer %d", f.deposits)
+	user := harness.TestWallet(name)
+	id, err := f.e.DepositUSDC(ctx, harness.TestUser(name), deposit, user.Public(), 0)
+	return id, user, err
+}
+
+// credit waits until the deposit is minted and its order has credited the user.
+func (f *faulty) credit(ctx context.Context, id uint64, user harness.Wallet) error {
+	if err := f.e.WaitMinted(ctx, id); err != nil {
+		return err
+	}
+	return f.e.Wait(ctx, 8*time.Minute, fmt.Sprintf("the order of deposit %d to credit the user", id),
+		func() (bool, error) {
+			b, err := f.e.Ten.Token.BalanceOf(ctx, user.Public())
+			return b > 0, err
+		})
+}
+
+// burn burns csUSDC of the smoke's user; it holds what the first deposit left.
+func (f *faulty) burn(ctx context.Context) (uint64, error) {
+	return f.e.BurnForEvm(ctx, harness.TestWallet("user"), "2", harness.TestUser("recipient").Address)
+}
+
+// holds fails if moved says that something moved within quiet.
+func (f *faulty) holds(ctx context.Context, what string, moved func() (bool, error)) error {
+	for end := time.Now().Add(quiet); time.Now().Before(end); {
+		if ok, err := moved(); err != nil {
+			return err
+		} else if ok {
+			return fmt.Errorf("%s, with too few to sign it", what)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return nil
+}
+
+func (f *faulty) minted(ctx context.Context, id uint64) func() (bool, error) {
+	return func() (bool, error) {
+		r, err := f.e.Ten.Mint.MintRecord(ctx, id)
+		return r.Status != 0, err
+	}
+}
+
+func (f *faulty) recorded(ctx context.Context, id uint64) func() (bool, error) {
+	return func() (bool, error) {
+		_, ok, err := f.e.Ten.Custody.Withdrawal(ctx, id)
+		return ok, err
+	}
+}
+
+// Three silent members leave T of seven, and everything moves; with a fourth nothing does, and nothing wrong does.
+func (f *faulty) withheldRelays(ctx context.Context) (string, error) {
+	if err := f.restart("withhold=all", 0, 1, 2); err != nil {
+		return "", err
+	}
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	burned, err := f.burn(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.e.WaitRecorded(ctx, burned); err != nil {
+		return "", err
+	}
+	if err := f.restart("withhold=all", 3); err != nil {
+		return "", err
+	}
+	id, user, err = f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.holds(ctx, "the deposit was minted", f.minted(ctx, id)); err != nil {
+		return "", err
+	}
+	if err := f.restart("", 3); err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("with 3 silent a deposit was minted and burn %d recorded; with 4 a deposit waited %s and was "+
+		"minted when the fourth came back", burned, quiet), f.restart("", 0, 1, 2)
+}
+
+// Four members that sign no Burn hold the requests: the balances stay as the requests left them, the lag shows and is
+// alarmed, and the requests are recorded once they sign.
+func (f *faulty) withheldBurns(ctx context.Context) (string, error) {
+	if err := f.restart("withhold=Burn", 0, 1, 2, 3); err != nil {
+		return "", err
+	}
+	user := harness.TestWallet("user")
+	before, err := f.e.Ten.Token.BalanceOf(ctx, user.Public())
+	if err != nil {
+		return "", err
+	}
+	first, err := f.burn(ctx)
+	if err != nil {
+		return "", err
+	}
+	second, err := f.burn(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.holds(ctx, "a burn was recorded", f.recorded(ctx, first)); err != nil {
+		return "", err
+	}
+	after, err := f.e.Ten.Token.BalanceOf(ctx, user.Public())
+	if err != nil || before-after != 4*units.CsUSDC(1_000_000) {
+		return "", fmt.Errorf("the balance went from %s to %s with two burns of 2: %v", before, after, err)
+	}
+	err = f.e.Wait(ctx, 6*time.Minute, "an honest relayer to show the lag and alarm it", func() (bool, error) {
+		var status control.Status
+		if err := ctlJSON(ctx, f.e, 4, &status, "status"); err != nil {
+			return false, err
+		}
+		out, err := f.e.Ctl(ctx, 4, "alignment")
+		if err != nil {
+			return false, err
+		}
+		var list []struct {
+			Channel string
+			Lag     uint64
+		}
+		if err := json.Unmarshal(out, &list); err != nil {
+			return false, err
+		}
+		lagging := slices.ContainsFunc(list, func(a struct {
+			Channel string
+			Lag     uint64
+		}) bool {
+			return strings.EqualFold(a.Channel, "burns") && a.Lag >= 2
+		})
+		alarmed := slices.ContainsFunc(status.Alarms, func(a string) bool { return strings.HasPrefix(a, "relay-lag") })
+		return lagging && alarmed, fmt.Errorf("alarms %v, alignment %s", status.Alarms, out)
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := f.restart("", 0, 1, 2, 3); err != nil {
+		return "", err
+	}
+	for _, id := range []uint64{first, second} {
+		if err := f.e.WaitRecorded(ctx, id); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("burns %d and %d waited, alarmed, and were recorded once signed", first, second), nil
+}
+
+// Members that publish nothing over HTTPS have their signatures read from Registry's post.
+func (f *faulty) httpsDown(ctx context.Context) (string, error) {
+	if err := f.restart("no-https", 4, 5, 6); err != nil {
+		return "", err
+	}
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	posts := 0
+	err = f.e.Wait(ctx, 6*time.Minute, "Registry to take a post of R5", func() (bool, error) {
+		posts, err = f.e.Posts(ctx, 4)
+		return posts > 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("R5 to R7 publish by post alone (%d of R5 taken); a deposit was minted", posts),
+		f.restart("", 4, 5, 6)
+}
+
+// With R1 to R3 down, every one of the four left is needed, and R7 is read from Registry's post alone: a deposit is
+// minted and ordered, a burn recorded and paid, all with its signature.
+func (f *faulty) postsAlone(ctx context.Context) (string, error) {
+	before, err := f.e.Posts(ctx, 6)
+	if err != nil {
+		return "", err
+	}
+	if err := f.restart("no-https", 6); err != nil {
+		return "", err
+	}
+	if err := f.stop(0, 1, 2); err != nil {
+		return "", err
+	}
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	burned, err := f.burn(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.e.WaitRecorded(ctx, burned); err != nil {
+		return "", err
+	}
+	after, err := f.e.Posts(ctx, 6)
+	if err != nil || after <= before {
+		return "", fmt.Errorf("Registry took no post of R7: %d before, %d after: %v", before, after, err)
+	}
+	for _, i := range []int{0, 1, 2} {
+		if err := f.e.StartRelayer(i, "", ""); err != nil {
+			return "", err
+		}
+	}
+	// the claim page reads the relayers' published files, so that the payment waits for those that publish them
+	outcome, err := f.e.ClaimViaPage(ctx, 0, burned, harness.TestUser("depositor"))
+	if err != nil || outcome != "paid" {
+		return "", fmt.Errorf("the claim of withdrawal %d was %q: %v", burned, outcome, err)
+	}
+	if err := f.e.WaitPaid(ctx, burned); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("with R7 on post alone and R1 to R3 down: deposit %d minted and ordered, burn %d recorded and "+
+		"paid, %d posts of R7 taken", id, burned, after-before), f.restart("", 6)
+}
+
+// Four members that sign no MintOrder leave the deposit minted and not credited.
+func (f *faulty) withheldMintOrder(ctx context.Context) (string, error) {
+	if err := f.restart("withhold=MintOrder", 0, 1, 2, 3); err != nil {
+		return "", err
+	}
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.e.WaitMinted(ctx, id); err != nil {
+		return "", err
+	}
+	err = f.holds(ctx, "the user was credited", func() (bool, error) {
+		b, err := f.e.Ten.Token.BalanceOf(ctx, user.Public())
+		return b > 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := f.restart("", 0, 1, 2, 3); err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("deposit %d waited in Mint for its order, and was credited once it was signed", id), nil
+}
+
+// A relayer killed between storing its signature and sending it takes up where it was.
+func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
+	if err := f.restart("crash-after-store=sign-Burn", 0); err != nil {
+		return "", err
+	}
+	burned, err := f.burn(ctx)
+	if err != nil {
+		return "", err
+	}
+	err = f.e.Wait(ctx, 6*time.Minute, "R1 to die with its signature stored", func() (bool, error) {
+		return !f.e.Relayers[0].Running(), nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := f.e.StartRelayer(0, "", ""); err != nil {
+		return "", err
+	}
+	if err := f.e.WaitRecorded(ctx, burned); err != nil {
+		return "", err
+	}
+	if _, err := aligned(ctx, f.e, 0); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("R1 died after storing its Burn signature, restarted, and burn %d is recorded", burned), nil
+}
+
+// A relayer of a version the bridge has not admitted is told so and is not needed.
+func (f *faulty) unadmitted(ctx context.Context) (string, error) {
+	if err := f.e.StopRelayer(0); err != nil {
+		return "", err
+	}
+	if err := f.e.StartRelayer(0, "", "relayer-unadmitted"); err != nil {
+		return "", err
+	}
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	var status control.Status
+	err = f.e.Wait(ctx, 6*time.Minute, "R1 to see that its version is not admitted", func() (bool, error) {
+		if err := ctlJSON(ctx, f.e, 0, &status, "status"); err != nil {
+			return false, err
+		}
+		return status.Relayer != nil && !status.Relayer.VersionAdmitted, fmt.Errorf("%+v", status.Relayer)
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := f.e.StopRelayer(0); err != nil {
+		return "", err
+	}
+	return "R1 ran a version that is not admitted, saw it, and the others minted", f.e.StartRelayer(0, "", "relayer")
+}
+
+// One Polygon source leaves a deposit's log out: the relayers sign nothing from sources that disagree, and do once
+// they agree again.
+func (f *faulty) forkedLog(ctx context.Context) (string, error) {
+	next, err := f.e.NextDepositID(ctx)
+	if err != nil {
+		return "", err
+	}
+	f.e.Proxies[0].SetFault(rpcproxy.DropDepositLog{ID: next})
+	defer f.e.Proxies[0].ClearFaults()
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if id != next {
+		return "", fmt.Errorf("the deposit is %d, not %d", id, next)
+	}
+	if err := f.holds(ctx, "the deposit was minted", f.minted(ctx, id)); err != nil {
+		return "", err
+	}
+	f.e.Proxies[0].ClearFaults()
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("deposit %d waited while one source left its log out, and was minted after", id), nil
+}
+
+// Every relayer withholds a new signer set from Tally: the others follow it, Tally is alarmed as lagging and the bridge
+// pauses; once the set is relayed the operators lift the pause.
+func (f *faulty) laggingCopy(ctx context.Context) (string, error) {
+	all := []int{0, 1, 2, 3, 4, 5, 6}
+	if err := f.restart("drop-copy=Tally", all...); err != nil {
+		return "", err
+	}
+	const i = 1
+	path, err := f.e.NewSignerKey(ctx, i)
+	if err != nil {
+		return "", err
+	}
+	// NewSignerKey started it again without the fault
+	if err := f.restart("drop-copy=Tally", i); err != nil {
+		return "", err
+	}
+	if out, err := f.e.CtlSigned(ctx, i, "rotate-signer", "--new-key", path); err != nil {
+		return "", fmt.Errorf("rotate-signer: %s: %w", out, err)
+	}
+	if err := f.e.UseSignerKey(i, path); err != nil {
+		return "", err
+	}
+	if err := f.restart("drop-copy=Tally", i); err != nil {
+		return "", err
+	}
+	err = f.e.Wait(ctx, 8*time.Minute, "the other copies to take the new set", func() (bool, error) {
+		c, err := f.e.Ten.Token.CopySet(ctx, -1)
+		return c.Nonce == 1, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if c, err := f.e.Ten.Tally.CopySet(ctx, -1); err != nil || c.Nonce != 0 {
+		return "", fmt.Errorf("Tally holds set %d, want the old one: %v", c.Nonce, err)
+	}
+	err = f.e.Wait(ctx, 12*time.Minute, "Token to be paused for Tally's lag", func() (bool, error) {
+		p, err := f.e.Ten.Token.Pause(ctx)
+		return p.Kind != 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := f.restart("", all...); err != nil {
+		return "", err
+	}
+	err = f.e.Wait(ctx, 8*time.Minute, "Tally to take the new set", func() (bool, error) {
+		c, err := f.e.Ten.Tally.CopySet(ctx, -1)
+		return c.Nonce == 1, err
+	})
+	if err != nil {
+		return "", err
+	}
+	return "Tally kept the old set, the lag paused the bridge, and the set and the unpause followed",
+		unpause(ctx, f.e)
+}
+
+// One relayer that pauses for no reason holds the bridge until the operators lift it.
+func (f *faulty) spuriousPause(ctx context.Context) (string, error) {
+	if err := f.restart("spurious-pause", 2); err != nil {
+		return "", err
+	}
+	err := f.e.Wait(ctx, 6*time.Minute, "R3's pause", func() (bool, error) {
+		p, err := f.e.Ten.Token.Pause(ctx)
+		return p.Kind != 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := f.restart("", 2); err != nil {
+		return "", err
+	}
+	if p, err := f.e.Ten.Token.Pause(ctx); err != nil || p.Kind != 1 {
+		return "", fmt.Errorf("Token's pause is of kind %d, want one member's: %v", p.Kind, err)
+	}
+	return "R3 paused alone, nobody joined, and the operators lifted it", unpause(ctx, f.e)
+}
+
+// A relayer whose digest differs from the others' is marked, and after three periods flagged.
+func (f *faulty) divergentDigest(ctx context.Context) (string, error) {
+	if err := f.restart("divergent-digest", 3); err != nil {
+		return "", err
+	}
+	for hours := 0; ; hours++ {
+		if err := f.e.Live(ctx, time.Hour, time.Hour, 30*time.Second); err != nil {
+			return "", err
+		}
+		r, err := record(ctx, f.e, 3)
+		if err != nil {
+			return "", err
+		}
+		if r.InactiveReasons != 0 {
+			return fmt.Sprintf("R4's digests differed; flagged after %d hours (reasons %d)", hours+1,
+				r.InactiveReasons), f.restart("", 3)
+		}
+		if hours == 12 {
+			published, err := f.e.Published()
+			if err != nil {
+				return "", err
+			}
+			return "", fmt.Errorf("R4 is not flagged after 12 hours; %d flags published",
+				len(published[cert.RelayerFlag]))
+		}
+	}
+}

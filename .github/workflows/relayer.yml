@@ -44,7 +44,7 @@ on:
       e2e:
         description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
         type: choice
-        options: ['', flows, epoch, operator]
+        options: ['', flows, epoch, operator, faults]
         default: ''
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)

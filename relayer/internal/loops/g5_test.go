@@ -468,6 +468,12 @@ func TestCutSignedBehindAWithheldRaise(t *testing.T) {
 func TestWithheldRaiseAlarms(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)
+	c.fund()
+	w := c.vaultValues(t)
+	// below FOUNDER_CAP first, so that the raise is one the vault takes
+	c.govern(t, "cap", "", capValue(w.Cap/2, w.DailyCap/2))
+	c.update(t)
+	c.submitRounds(t)
 	v := c.vaultValues(t)
 	c.govern(t, "cap", "", capValue(v.Cap+v.Cap/10, v.DailyCap))
 	c.W.AdvanceCreditsBlocks(40)

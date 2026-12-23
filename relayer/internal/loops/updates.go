@@ -39,6 +39,10 @@ var updateNonceKind = map[string]uint8{"founderremoval": evm.KindFounderRemoval,
 // AlarmActionUnusable is an approved vault action that the vault can not take now: critical, another is signed.
 const AlarmActionUnusable = "vault-action-unusable"
 
+// AlarmActionHeld is an approved vault action that this relayer does not sign now, because it does not lower risk: a
+// check of the watchdog fails or a suspicion is open. An action after it that lowers risk is signed meanwhile.
+const AlarmActionHeld = "vault-action-held"
+
 // maxUpdateMessage bounds the typed data of a peer's update.
 const maxUpdateMessage = 64 << 10
 
@@ -414,18 +418,23 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 				"reason", reason)
 			continue
 		}
+		lowering := kind == "block" || kind == "cap" && lowersCap(m, values)
+		held := ""
+		if !e.CanSign(cert.Decision, lowering) {
+			held = "a check of the watchdog fails"
+		} else if e.openSuspicion && !lowering && (kind == "cap" || kind == "migration") {
+			// a raise of the cap or a migration lets USDC leave the vault
+			held = "a suspicion of a false signature is open"
+		}
+		if held != "" {
+			// it does not keep back one after it that lowers risk
+			e.alarm(AlarmActionHeld, "kind", kind, "proposalId", a.ProposalID, "seq", a.Seq, "reason", held)
+			continue
+		}
 		chosen = m
 		break
 	}
 	if chosen == nil {
-		return nil
-	}
-	lowering := kind == "block" || kind == "cap" && lowersCap(chosen, values)
-	if !e.CanSign(cert.Decision, lowering) {
-		return nil
-	}
-	// a raise of the cap or a migration lets USDC leave the vault: not while a suspicion is open
-	if e.openSuspicion && !lowering && (kind == "cap" || kind == "migration") {
 		return nil
 	}
 	hash, _, err := e.hashMessage(chosen)

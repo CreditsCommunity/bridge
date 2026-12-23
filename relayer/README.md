@@ -973,8 +973,9 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   still stands one confirmation depth later. The state of one contract (mismatch, shortfalls, `i23`, `unbonded`,
   `genesis`) is judged at once.
 - A genuinely slashed member stays in Bonds' copy, listed `unbonded`, until Registry applies its `Slashed`. It does
-  not fail the check while its slash is matched with Custody's record, is younger than 24 hours and such members are
-  fewer than T of the copy (`slashed-member-in-set` meanwhile); an unmatched one makes the check wait. When `unbonded`
+  not fail the check while its slash is matched with Custody's record (`slashed-member-in-set` meanwhile) or not judged
+  yet (the check waits), is younger than 24 hours and such members, matched and not, are together fewer than T of the
+  copy. When `unbonded`
   is the only failure of a complete run, the `Slashed` of a matched slash is signed all the same.
 - `debit-record-differs` (critical) is the part of I23 that needs Exchange: every debit Token applied is what Exchange
   recorded under its id. The relayer folds Exchange's records as the `debits` channel does and compares at a counter it

@@ -947,11 +947,13 @@ func (r *wdRun) checkBondsHealth(ctx context.Context) ([]Failure, error) {
 const slashedInSetFor = 24 * time.Hour
 
 // slashedMembers are the unbonded members that fail the check. Left out are those whose slash is matched with
-// Custody's record and younger than slashedInSetFor, while they are fewer than T of the copy: T keys with nothing at
-// stake could sign anything. A slash not judged yet is neither: the error is errNotYet.
+// Custody's record and younger than slashedInSetFor, and those younger whose slash is not judged yet (the error is
+// then errNotYet), while the two are together fewer than T of the copy: T keys with nothing at stake could sign
+// anything.
 func (r *wdRun) slashedMembers(ctx context.Context, unbonded [][32]byte) (failing [][32]byte, err error) {
 	b := r.e.Ten.Bonds
 	var out [][32]byte // left out
+	var waiting []error
 	var errs []error
 	for _, w := range unbonded {
 		bond, ok, err := b.Bond(ctx, w)
@@ -968,8 +970,7 @@ func (r *wdRun) slashedMembers(ctx context.Context, unbonded [][32]byte) (failin
 		case r.h.HeadTimeMs == 0 || r.h.HeadTimeMs-int64(s.SlashedAt) >= slashedInSetFor.Milliseconds():
 			failing = append(failing, w)
 		case !r.l.matched(id):
-			errs = append(errs, fmt.Errorf("%w: slash %d is not matched yet", errNotYet, id))
-			continue
+			out, waiting = append(out, w), append(waiting, fmt.Errorf("%w: slash %d is not matched yet", errNotYet, id))
 		default:
 			out = append(out, w)
 		}
@@ -984,10 +985,10 @@ func (r *wdRun) slashedMembers(ctx context.Context, unbonded [][32]byte) (failin
 			err = errors.New("loops: watchdog: Bonds shows no signer set")
 		}
 		if err != nil || len(out) >= cert.ThresholdsOf(len(set.Members)).T {
-			failing, errs = append(failing, out...), append(errs, err)
+			return append(failing, out...), errors.Join(append(errs, err)...)
 		}
 	}
-	return failing, errors.Join(errs...)
+	return failing, errors.Join(append(errs, waiting...)...)
 }
 
 // unboundKeys is the part of checkBondsHealth on keys Bonds has not bound.

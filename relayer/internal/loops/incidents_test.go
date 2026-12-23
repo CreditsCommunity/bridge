@@ -246,3 +246,58 @@ func TestWhatCannotBeAccepted(t *testing.T) {
 		must(t, loops.CheckAcceptable(check))
 	}
 }
+
+func TestAcceptancesDoNotHideWhatTheListCannotHold(t *testing.T) {
+	t.Parallel()
+	const listed = 16
+	c := funded(t, 5)
+	var ids []uint64
+	for range listed + 1 {
+		ids = append(ids, c.burn(t, usd))
+	}
+	for _, id := range ids[:listed] {
+		c.falseRecord(t, id)
+	}
+	e := c.Envs[4]
+	c.judged(t, e)
+	for _, id := range ids[:listed] {
+		accept(t, e, "burn-record-differs", id)
+	}
+	c.judged(t, e)
+	e.healthyWatch(t)
+
+	c.falseRecord(t, ids[listed])
+	c.judged(t, e)
+	overflowed := func() {
+		t.Helper()
+		if !slices.Contains(checksOf(t, e), "burn-record-differs") {
+			t.Fatal("a finding that does not fit the list passes", e.L.Alarms)
+		}
+		list, err := loops.Incidents(e.L)
+		must(t, err)
+		if !slices.ContainsFunc(list, func(i loops.Incident) bool {
+			return i.Check == "burn-record-differs" && i.Overflow == 1 && i.ID == ids[listed] &&
+				strings.Contains(i.Blocked, "did not fit")
+		}) {
+			t.Fatalf("%+v", list)
+		}
+		i, err := loops.FindIncident(e.L, "burn-record-differs", ids[0])
+		must(t, err)
+		if i.Accepted || loops.AcceptIncident(e.L, i, "again") == nil {
+			t.Fatalf("%+v", i)
+		}
+	}
+	overflowed()
+
+	// and after a restart
+	path := filepath.Join(filepath.Dir(e.PubDir), "db", "store.db")
+	must(t, e.Store.Close())
+	st, err := store.Open(path, store.Identity{ChainID: c.W.ChainID(), Vault: c.W.VaultAddress(),
+		Registry: c.W.Bridge(), NodeWallet: c.W.Identities[4].NodeWallet})
+	must(t, err)
+	t.Cleanup(func() { st.Close() })
+	e.Store = st
+	e.start(t)
+	c.judged(t, e)
+	overflowed()
+}

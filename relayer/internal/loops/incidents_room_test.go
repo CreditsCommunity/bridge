@@ -2,25 +2,28 @@ package loops
 
 import "testing"
 
-// Accepted entries stay in the lists for good: they must not take the room of a new one.
-func TestAcceptedEntriesDoNotFillAList(t *testing.T) {
-	list, accepted := map[uint64]string{}, map[uint64]bool{}
+// A finding that does not fit its list is never dropped silently: the check keeps a mark of it.
+func TestAFullListKeepsAMark(t *testing.T) {
+	var l wdLedger
+	l.init()
 	for id := range uint64(wdBad) {
-		keep(list, id, "x", accepted)
-		accepted[id] = true
+		keep(&l, "burn-record-differs", l.BadBurns, id, id, "x")
 	}
-	keep(list, 100, "new", accepted)
-	if list[100] != "new" {
-		t.Fatal("a new finding was lost")
+	if len(l.Overflow) != 0 {
+		t.Fatal(l.Overflow)
 	}
-	for id := range uint64(2 * wdBad) {
-		keep(list, 200+id, "y", accepted)
+	keep(&l, "burn-record-differs", l.BadBurns, 3, 3, "changed")
+	for _, id := range []uint64{40, 41, 40} {
+		keep(&l, "burn-record-differs", l.BadBurns, id, id, "new")
 	}
-	if len(list) != 2*wdBad {
-		t.Fatal(len(list))
+	m := l.Overflow["burn-record-differs"]
+	if len(l.BadBurns) != wdBad || l.BadBurns[3] != "changed" || m.First != 40 || len(m.IDs) != 2 {
+		t.Fatalf("%d %+v", len(l.BadBurns), m)
 	}
-	keep(list, 100, "changed", accepted)
-	if list[100] != "changed" {
-		t.Fatal("a full list kept an old value")
+	// room made later does not clear the mark
+	delete(l.BadBurns, 0)
+	keep(&l, "burn-record-differs", l.BadBurns, 50, 50, "new")
+	if _, ok := l.Overflow["burn-record-differs"]; !ok {
+		t.Fatal("the mark is gone")
 	}
 }

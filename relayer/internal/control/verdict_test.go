@@ -149,7 +149,7 @@ func TestPauseSaysAVaultLegThatIsNotSent(t *testing.T) {
 	g.jump(t, 60e9)
 	r, err := g.S.Execute(ctx, p.ID, nil)
 	must(t, err)
-	outcome(t, r, 1, "vault", control.Failed, "not sent")
+	outcome(t, r, 1, "vault", control.Failed, "not sent: one pause in 7 days")
 }
 
 func TestPauseLegHeldByARuleIsNotDone(t *testing.T) {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -48,7 +49,9 @@ type prepared struct {
 	// state is what the plan was built on; a different answer at Execute refuses it. nil: nothing.
 	state func(context.Context, *loops.Env) (string, error)
 	was   string
-	run   func(context.Context, *exec) error
+	// verdict is a judgement the plan rests on, asked again when it runs; an error and nothing is sent.
+	verdict func(context.Context, *loops.Env) error
+	run     func(context.Context, *exec) error
 }
 
 func (p *prepared) call(chain, contract, method string, args ...string) {
@@ -198,6 +201,11 @@ func (s *Service) Execute(ctx context.Context, planID string, walletSig []byte) 
 		if e.Clock.Now().UnixMilli() >= p.plan.ExpiresAtMs {
 			return errors.New("control: the plan expired: prepare it again")
 		}
+		if p.verdict != nil {
+			if err := p.verdict(ctx, e); err != nil {
+				return err
+			}
+		}
 		if p.state != nil {
 			now, err := p.state(ctx, e)
 			if err != nil {
@@ -325,7 +333,8 @@ func (s *Service) pause(ctx context.Context, e *loops.Env, p *prepared) error {
 		}
 		p.warn("the watchdog finds %q now; it also pauses by itself", f.Check)
 	}
-	var blocked []string
+	// each leg stands alone: what one chain does not answer is a warning, and the contracts refuse a second pause
+	var held []SentCall // legs a rule holds back: asked for and not sent
 	var legs []PlannedCall
 	if token && e.Ten.Token != nil {
 		next, err := loops.TokenPauseNext(ctx, e)
@@ -333,35 +342,42 @@ func (s *Service) pause(ctx context.Context, e *loops.Env, p *prepared) error {
 			p.warn("Token's history was not read: %v", err)
 		}
 		if next != 0 {
-			blocked = append(blocked, "Token: one pause in 7 days, the next from "+when(next))
+			held = append(held, SentCall{Chain: onCredits, Contract: "Token", Method: "pause", Outcome: Failed,
+				Detail: "not sent: one pause in 7 days, the next from " + when(next)})
 		} else {
 			p.call(onCredits, "Token", "pause", reason)
 			legs = append(legs, p.plan.Calls[len(p.plan.Calls)-1])
 		}
 	}
 	if vault && e.Vault != nil {
-		why, next, err := loops.VaultPauseBlock(ctx, e)
+		why, next, err := "", uint64(0), finalized(ctx, e)
 		if err != nil {
-			return fmt.Errorf("control: %w", err)
+			p.warn("the vault's pause cannot be signed now (%v); it is tried again when the plan runs", err)
+		} else if why, next, err = loops.VaultPauseBlock(ctx, e); err != nil {
+			p.warn("the vault was not read: %v", err)
 		}
 		if why != "" {
 			if next != 0 {
 				why += ", the next from " + when(int64(next)*1000)
 			}
-			blocked = append(blocked, "vault: "+why)
+			held = append(held, SentCall{Chain: onPolygon, Contract: "vault", Method: "pause", Outcome: Failed,
+				Detail: "not sent: " + why})
 		} else {
 			p.call(onPolygon, "vault", "pause")
 			legs = append(legs, p.plan.Calls[len(p.plan.Calls)-1])
 		}
 	}
 	if len(legs) == 0 {
-		return fmt.Errorf("control: refused: %s", join(append(blocked, "nothing to pause")))
+		var why []string
+		for _, h := range held {
+			why = append(why, h.Contract+": "+h.Detail)
+		}
+		return fmt.Errorf("control: refused: %s", join(append(why, "nothing to pause")))
 	}
-	for _, b := range blocked {
-		p.warn("not sent: %s", b)
+	for _, h := range held {
+		p.warn("%s: %s", h.Contract, h.Detail)
 	}
 	p.plan.Summary = "pause " + strings.Join(names(legs), " and ") + " and publish the evidence"
-	p.state = pauseState
 	p.run = func(ctx context.Context, x *exec) error {
 		ev := evidence
 		ev.AtMs, ev.CreditsHead = x.e.Clock.Now().UnixMilli(), x.e.Health.Head
@@ -377,16 +393,49 @@ func (s *Service) pause(ctx context.Context, e *loops.Env, p *prepared) error {
 				x.send(c, func() (string, error) { return "", loops.ManualPauseToken(ctx, x.e, reason) })
 				continue
 			}
-			x.send(c, func() (string, error) {
-				if x.e.Finalized == nil {
-					return "", errors.New("no finalized Polygon block")
-				}
-				return "signed and sent; the vault shows it once mined", loops.PauseStep(ctx, x.e, true)
-			})
+			x.send(c, func() (string, error) { return pauseVaultLeg(ctx, x.e) })
 		}
+		x.res.Sent = append(x.res.Sent, held...)
 		return nil
 	}
 	return nil
+}
+
+// pauseVaultLeg signs and sends the vault's pause on the newest finalized block there is.
+func pauseVaultLeg(ctx context.Context, e *loops.Env) (string, error) {
+	if h, err := commonFinalized(ctx, e); err == nil {
+		e.Finalized = h
+	} else if e.Finalized == nil {
+		return "", fmt.Errorf("the vault's pause cannot be signed now: %w", err)
+	}
+	// a read that fails does not stop the try
+	if why, _, err := loops.VaultPauseBlock(ctx, e); err == nil && why != "" {
+		return "", errors.New("not sent: " + why)
+	}
+	return "signed and sent; the vault shows it once mined", loops.PauseStep(ctx, e, true)
+}
+
+func commonFinalized(ctx context.Context, e *loops.Env) (*types.Header, error) {
+	if e.Polygon == nil {
+		return nil, errors.New("no Polygon source")
+	}
+	h, err := e.Polygon.CommonFinalized(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("no finalized Polygon block: %w", err)
+	}
+	return h, nil
+}
+
+// finalized gives e the finalized block when the last cycle got none.
+func finalized(ctx context.Context, e *loops.Env) error {
+	if e.Finalized != nil {
+		return nil
+	}
+	h, err := commonFinalized(ctx, e)
+	if err == nil {
+		e.Finalized = h
+	}
+	return err
 }
 
 func names(calls []PlannedCall) (out []string) {
@@ -399,6 +448,9 @@ func names(calls []PlannedCall) (out []string) {
 // publishUpdate signs and publishes the vault update kind at its next nonce, as the last step of run.
 func (p *prepared) publishUpdate(ctx context.Context, e *loops.Env, kind string,
 	message func(nonce uint64) eip712.Message, args ...string) (PlannedCall, func(*exec), error) {
+	if err := finalized(ctx, e); err != nil && e.Vault != nil {
+		return PlannedCall{}, nil, fmt.Errorf("control: the vault's %s cannot be signed now: %w", kind, err)
+	}
 	nonce, err := loops.NextUpdateNonce(ctx, e, kind)
 	if err != nil {
 		return PlannedCall{}, nil, fmt.Errorf("control: %w", err)
@@ -432,8 +484,14 @@ func (s *Service) unpause(ctx context.Context, e *loops.Env, p *prepared) error 
 		if state.Kind == 0 {
 			p.warn("Token is not paused")
 		} else {
-			if ok, why := loops.MayUnpauseToken(e); !ok {
-				return fmt.Errorf("control: refused: Token may not be unpaused: %s", why)
+			p.verdict = func(_ context.Context, e *loops.Env) error {
+				if ok, why := loops.MayUnpauseToken(e); !ok {
+					return fmt.Errorf("control: refused: Token may not be unpaused: %s", why)
+				}
+				return nil
+			}
+			if err := p.verdict(ctx, e); err != nil {
+				return err
 			}
 			p.call(onCredits, "Token", "approveUnpause", strconv.FormatUint(state.Nonce, 10),
 				strconv.FormatBool(unfounded))
@@ -1014,6 +1072,9 @@ func (p *prepared) signVault(ctx context.Context, e *loops.Env, kind string, lis
 	}
 	p.plan.Summary = fmt.Sprintf("sign %s (%s): %s", kind, c.Args[0], strings.Join(text, ", "))
 	p.state = func(ctx context.Context, e *loops.Env) (string, error) {
+		if err := finalized(ctx, e); err != nil {
+			return "", fmt.Errorf("the vault's %s cannot be signed now: %w", kind, err)
+		}
 		n, err := loops.NextUpdateNonce(ctx, e, kind)
 		return strconv.FormatUint(n, 10), err
 	}
@@ -1191,12 +1252,9 @@ func (s *Service) proveFalseClaim(ctx context.Context, e *loops.Env, p *prepared
 		if err != nil || len(raw) != 65 {
 			return errors.New("control: a signature is 65 bytes in 0x hex")
 		}
-		proof, why, err := loops.IsFalse(ctx, e, claim, [65]byte(raw))
+		proof, err := judgedFalse(ctx, e, claim, [65]byte(raw))
 		if err != nil {
-			return fmt.Errorf("control: %w", err)
-		}
-		if proof == nil {
-			return fmt.Errorf("control: refused: %s", why)
+			return err
 		}
 		signer, err := loops.ClaimSigner(e, claim, [65]byte(raw))
 		if err != nil {
@@ -1216,6 +1274,16 @@ func (s *Service) proveFalseClaim(ctx context.Context, e *loops.Env, p *prepared
 	p.plan.Summary = fmt.Sprintf("prove that a claim of withdrawal %d for %s is false, signed by %s",
 		claim.WithdrawalID, claim.Amount, strings.Join(whose, ", "))
 	p.warn("each call is paid, whether Custody accepts it or not; a proof slashes the key's relayer")
+	p.verdict = func(ctx context.Context, e *loops.Env) error {
+		for i := range proofs {
+			proof, err := judgedFalse(ctx, e, claim, proofs[i].Sig)
+			if err != nil {
+				return err
+			}
+			proofs[i] = *proof // the path as it is now
+		}
+		return nil
+	}
 	p.run = func(ctx context.Context, x *exec) error {
 		for i, c := range calls {
 			x.send(c, func() (string, error) {
@@ -1229,4 +1297,16 @@ func (s *Service) proveFalseClaim(ctx context.Context, e *loops.Env, p *prepared
 		return nil
 	}
 	return nil
+}
+
+// judgedFalse is the proof that sig is a false signature of claim, or why it cannot be shown now.
+func judgedFalse(ctx context.Context, e *loops.Env, claim eip712.Claim, sig [65]byte) (*contracts.Proof, error) {
+	proof, why, err := loops.IsFalse(ctx, e, claim, sig)
+	if err != nil {
+		return nil, fmt.Errorf("control: %w", err)
+	}
+	if proof == nil {
+		return nil, fmt.Errorf("control: refused: %s", why)
+	}
+	return proof, nil
 }

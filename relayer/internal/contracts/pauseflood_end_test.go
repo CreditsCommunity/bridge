@@ -44,6 +44,12 @@ func TestAFloodThatEndedStopsThePaidReads(t *testing.T) {
 		state := credits.ContractTx{ID: credits.TxID{Seq: 1_000_100}, Kind: credits.KindState, StartTx: call.ID,
 			Success: true}
 		w.above, w.state = []credits.ContractTx{state}, PauseState{Kind: 1}
+		// the cycle that first sees it land fails after the history: the pause is not lost with it
+		w.noClock = true
+		if _, err := w.pause(); err == nil {
+			t.Fatal("answered without the node's time")
+		}
+		w.noClock = false
 		cycle++
 		w.want(t, 1)
 	}

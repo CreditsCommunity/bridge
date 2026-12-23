@@ -2,6 +2,7 @@ package contracts
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -21,6 +22,7 @@ type scanned struct {
 	state        PauseState
 	reads        int
 	watch        PauseWatch
+	noClock      bool // the node does not say its time
 }
 
 func (w *scanned) ContractTxs(ctx context.Context, _ [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
@@ -56,7 +58,12 @@ func (w *scanned) pause() (PauseState, error) {
 		},
 		Members: func(context.Context) ([][32]byte, error) { return [][32]byte{pauser}, nil },
 		Read:    func(context.Context) (PauseState, error) { w.reads++; return w.state, nil },
-		Now:     func(context.Context) (int64, error) { return w.now, nil }})
+		Now: func(context.Context) (int64, error) {
+			if w.noClock {
+				return 0, errors.New("no time")
+			}
+			return w.now, nil
+		}})
 }
 
 func pauseRow(seq int64, state credits.TxState) credits.ContractTx {

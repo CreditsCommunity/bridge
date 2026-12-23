@@ -64,11 +64,13 @@ func TestMajorityFalseCredit(t *testing.T) {
 	}
 }
 
-// Plan Decision 31: at N = 7, a cycle an hour: fewer than 50 timed reads per relayer and day. Six days, not the
-// plan's 30: every day is the same 24 cycles, and 30 of them take the job past its time.
+// Plan Decision 31: at N = 7, a cycle an hour: fewer than 50 timed reads per relayer and day. Ten days, not the
+// plan's 30, which take the job past its time: they hold the end of a week, its lists, the close two days later and the
+// payout, after which the days repeat. What only comes after 30 days (conditions, BondClear) is not measured here.
 func TestTimedReadsWithinBudget(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, options{})
+	c.backed() // the conditions hold, so that the daily and weekly steps have their work
 	c.run(2)
 	c.fund(user(1), 100*usdc)
 	last := make([]int, 7)
@@ -76,7 +78,7 @@ func TestTimedReadsWithinBudget(t *testing.T) {
 		last[i] = c.W.TimedReads(i)
 	}
 	worst := 0
-	for day := range 6 {
+	for day := range 10 {
 		for range 24 {
 			c.jump(time.Hour - round)
 			c.step()
@@ -88,6 +90,9 @@ func TestTimedReadsWithinBudget(t *testing.T) {
 			}
 			worst, last[i] = max(worst, n-last[i]), n
 		}
+	}
+	if c.applied(cert.Payout) == 0 {
+		t.Fatal("no week was paid in these days")
 	}
 	t.Log("most timed reads in a day:", worst)
 }

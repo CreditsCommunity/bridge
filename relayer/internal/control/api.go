@@ -39,8 +39,9 @@ type Op struct {
 	Channel, URL                string
 	ProposalKind, Key, Value    string // of why: the certificate's type, key and target; of appeal: Value the evidence's hash; of wallet-hold: Value the duration
 	Payload                     string
-	Keys, Members               []string        // resend: channel keys, none for all missing; members: addresses or signatures
-	Evidence                    json.RawMessage // nil: the watchdog runs now
+	Keys, Members               []string // resend: channel keys, none for all missing; members: addresses or signatures
+	// a nil one is left out: as null it would arrive as the text "null", which is not nil
+	Evidence json.RawMessage `json:",omitempty"` // nil: the watchdog runs now
 	// Check and ID name the incident to accept or take back, Reason why.
 	Check, Reason string
 }
@@ -53,7 +54,7 @@ type Plan struct {
 	Calls    []PlannedCall
 	Warnings []string
 	// TypedData is what the Polygon wallet of ExpectedSigner signs with eth_signTypedData_v4.
-	TypedData      json.RawMessage
+	TypedData      json.RawMessage `json:",omitempty"` // left out when nil, as Op.Evidence
 	ExpectedSigner string
 	ExpiresAtMs    int64
 }

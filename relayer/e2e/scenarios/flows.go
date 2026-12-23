@@ -343,7 +343,9 @@ func books(ctx context.Context, e *harness.Env, stopped int) (string, error) {
 		"running relayer; timed reads within %d", nonce, supply, channels, timedReadsPerDay), nil
 }
 
-// aligned waits until relayer i sees both ends of every channel agree, and returns how many ends there are.
+// aligned waits until relayer i sees nothing missing on any channel and the accumulators equal where the counters are,
+// and returns how many ends there are. A counter behind is not a failure: a record that a later one replaced (a
+// relayer's earlier status) is never delivered, so its target counts fewer.
 func aligned(ctx context.Context, e *harness.Env, i int) (channels int, err error) {
 	err = e.Wait(ctx, 8*time.Minute, fmt.Sprintf("relayer %d to see every channel aligned", i+1), func() (bool, error) {
 		out, err := e.Ctl(ctx, i, "alignment")
@@ -355,7 +357,7 @@ func aligned(ctx context.Context, e *harness.Env, i int) (channels int, err erro
 			return false, fmt.Errorf("%w: %s", err, out)
 		}
 		for _, a := range list {
-			if a.Lag != 0 || len(a.Missing) > 0 || a.AccMatch != nil && !*a.AccMatch {
+			if len(a.Missing) > 0 || a.AccMatch != nil && !*a.AccMatch {
 				row, _ := json.Marshal(a)
 				return false, fmt.Errorf("%s", row)
 			}

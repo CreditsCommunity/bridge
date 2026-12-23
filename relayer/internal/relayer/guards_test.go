@@ -446,3 +446,30 @@ func TestAnotherKeysFileInOurDirectoryIsNotOurs(t *testing.T) {
 		t.Fatal("not signed by itself", ok, x.r.Alarms())
 	}
 }
+
+// The index that was not read at the start is read in a later cycle, and what it lists marks the store.
+func TestIndexReadLaterMarksTheStore(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	claimed(t, g)
+	x := g.Nodes[0]
+	own := x.withOwn()
+	own.down.Store(true)
+	x.restart(t)
+	x.cycle(t)
+	ids, err := x.pub.ClaimIndex()
+	must(t, err)
+	file, ok, err := x.pub.GetClaim(ids[0])
+	must(t, err)
+	if !ok || x.alarm("store-lost") {
+		t.Fatal(ok, x.r.Alarms())
+	}
+	file.WithdrawalID = "77"
+	must(t, x.pub.PutClaim(file))
+	own.down.Store(false)
+	g.jump(t, time.Minute)
+	x.cycles(t, 2)
+	if !x.alarm("store-lost") {
+		t.Fatal("alarms", x.r.Alarms())
+	}
+}

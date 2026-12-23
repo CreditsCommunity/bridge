@@ -3,6 +3,7 @@ package pipeline_test
 import (
 	"context"
 	"math/big"
+	"strconv"
 	"testing"
 	"time"
 
@@ -43,6 +44,46 @@ func TestPostCacheTakesOnlyMembersWellFormed(t *testing.T) {
 	n.collect()
 	if got := n.p.CachedPosts(); got > 1+pipeline.MaxPostKeys*pipeline.MaxPostSigs || got < pipeline.MaxPostKeys {
 		t.Fatalf("%d cached", got)
+	}
+}
+
+// Anybody may post any type name. A post of an unknown type, or of a known type with a key no queued certificate has,
+// is skipped: nothing is kept of it and it takes nothing from the honest posts, from a stranger or from a member.
+func TestUnknownTypeAndForeignKeyPostsAreSkipped(t *testing.T) {
+	r := newRig(t, 5, 1)
+	f := r.burns(1)[0]
+	n := r.nodes[0]
+	for _, j := range []int{1, 2, 3, 4} {
+		r.cut[[2]int{0, j}] = true
+	}
+	r.sign(burnItem(f), 0)
+	for _, i := range []int{1, 2} {
+		r.post(i, cert.Burn, "0", r.w.Sign(f, i).Sigs[0])
+	}
+	// a good signature of member 3 counts under its own type and key only
+	good := r.w.Sign(f, 3).Sigs[0]
+	must(t, r.w.PostRaw(3, "Nonsense", "0", good))
+	must(t, r.w.PostRaw(3, "Burnx", "0", good))
+	for _, from := range []int{5, 4} { // a stranger and a member
+		for i := range 300 {
+			k := strconv.Itoa(1000 + i)
+			must(t, r.w.PostRaw(from, "Nonsense", k, good))
+			must(t, r.w.PostRaw(from, "Burn", "not-a-key-"+k, good))
+		}
+	}
+	must(t, r.w.PostRaw(5, "Burn", "999", good)) // a key of the right form, of a stranger
+	r.w.AdvanceCreditsBlocks(1)
+	n.collect()
+	n.collect()
+	if got := n.p.CachedPosts(); got != 0 {
+		t.Fatalf("%d cached", got)
+	}
+	if p := n.p.Pending(); len(p) != 1 || p[0].Targets[0].Signers != 3 {
+		t.Fatalf("%+v", p)
+	}
+	n.run()
+	if _, ok := r.w.Record(0); !ok {
+		t.Fatal("not submitted")
 	}
 }
 

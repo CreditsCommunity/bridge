@@ -37,6 +37,11 @@ type AlterDepositLog struct{ ID uint64 }
 // block, its logs and its receipts, so that only a second source can tell.
 type AlterBlockHash struct{ N uint64 }
 
+// HoldFinalized keeps the finalized block at At or below, however far the chain goes: what comes after it can still be
+// replaced.
+type HoldFinalized struct{ At uint64 }
+
+func (HoldFinalized) isFault()   {}
 func (DropDepositLog) isFault()  {}
 func (AlterDepositLog) isFault() {}
 func (AlterBlockHash) isFault()  {}
@@ -191,7 +196,13 @@ func (p *Proxy) finalized() (string, error) {
 		return "", err
 	}
 	n := uint64(latest)
-	return hexutil.EncodeUint64(n - min(n, p.lag)), nil
+	n -= min(n, p.lag)
+	for _, f := range p.active() {
+		if hold, ok := f.(HoldFinalized); ok {
+			n = min(n, hold.At)
+		}
+	}
+	return hexutil.EncodeUint64(n), nil
 }
 
 func (p *Proxy) active() []Fault {

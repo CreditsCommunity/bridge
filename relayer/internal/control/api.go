@@ -6,6 +6,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
@@ -195,9 +196,38 @@ type Pending struct {
 type Application struct {
 	ID        uint64
 	VoteEndMs int64
-	Yes, No   uint64
-	Passes    bool
-	OwnVote   string
+	// Yes and No are the votes of the registered voters' yes and of everybody's no.
+	Yes, No uint64
+	Passes  bool
+	OwnVote string
+	// The rule needs NeedRelayers yes of the relayers and NeedTotal of relayers and voters together.
+	YesRelayers, NeedRelayers, YesTotal, NeedTotal uint64
+	// Decided is "passed" or "rejected", "" while the vote is open: a decided application keeps no relayer votes.
+	Decided string
+}
+
+// Counts is where the vote stands, in words.
+func (a Application) Counts() string {
+	switch {
+	case a.Decided != "":
+		return "already " + a.Decided
+	case a.NeedRelayers == 0:
+		return "Tally counts no votes of it yet"
+	}
+	return fmt.Sprintf("relayers %d of %d needed, all together %d of %d needed, %d no", a.YesRelayers, a.NeedRelayers,
+		a.YesTotal, a.NeedTotal, a.No)
+}
+
+// counted takes Tally's count of the application.
+func (a *Application) counted(v contracts.ApplicationVotes) {
+	a.VoteEndMs, a.Yes, a.No, a.Passes = v.VoteEndMs, v.YesVoters, v.No, v.Passes
+	a.YesRelayers, a.NeedRelayers, a.YesTotal, a.NeedTotal = v.YesRelayers, v.NeedRelayers, v.YesTotal, v.NeedTotal
+	switch v.Decided {
+	case 1:
+		a.Decided = "passed"
+	case 2:
+		a.Decided = "rejected"
+	}
 }
 
 // Proposal is one open or passed.

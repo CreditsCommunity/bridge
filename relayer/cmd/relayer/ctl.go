@@ -641,7 +641,7 @@ func (r *ctlRun) pending() (int, error) {
 		return "voted " + v
 	}
 	for _, a := range s.Applications {
-		p.line("application %d: %d yes, %d no, voting ends %s, %s", a.ID, a.Yes, a.No, at(a.VoteEndMs), vote(a.OwnVote))
+		p.line("application %d: %s, voting ends %s, %s", a.ID, a.Counts(), at(a.VoteEndMs), vote(a.OwnVote))
 	}
 	for _, x := range s.Proposals {
 		p.line("proposal %d: %s %s %s, %s, %d yes, %d no, voting ends %s, %s", x.ID, x.Kind, x.Key, x.Value, x.Status,

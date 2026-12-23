@@ -17,6 +17,7 @@ The "error" of a thrown call is the executor's text. It is NOT visible through a
 testdata/common/pause.json         the pause getter after each step of a pause
 testdata/common/records.json       every record the sources gave the relayer simulator, as the relay texts of the
                                    certificate that carries it: the channel accumulators are recomputed from them
+testdata/common/post.json          Registry's answer to post for every certificate type, other names and bad keys
 testdata/common/digest.json        certs.digest_words over the last getSnapshot answers, for fixed vault values
 """
 import argparse
@@ -44,6 +45,7 @@ class Capture:
         self.getters = {}          # (contract, getter) -> [line], in first-seen order
         self.relays = []           # dicts
         self.pause = []
+        self.posts = []
         self.records = set()       # (type, fields text, payload) of every fact the simulator derived
         self.bridge = b""
         self.digests = []
@@ -144,6 +146,7 @@ class Capture:
             dump(f"relay_{typ}.json", e)
         dump("answers.json", {k: answers[k] for k in sorted(answers)})
         dump("pause.json", self.pause)
+        dump("post.json", self.posts)
         dump("records.json", {"bridge": "0x" + self.bridge.hex(),
                               "records": [{"type": t, "fields": f, "payload": p} for t, f, p in sorted(self.records)]})
         dump("digest.json", {"digests": self.digests})
@@ -694,7 +697,7 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
         common()
         snapshots = {n: get(n, "getSnapshot") for n in NAMES}
         # The zero words of a contract without a snapshot are as many as its snapshot has (spec 7.6). The reference's
-        # table says otherwise for Tally (1 + 2 * 8, it has 6 channel ends); contracts/ is not this script's to edit.
+        # table should say the same; a difference is printed and the snapshot's count is used.
         for n in NAMES:
             words = len(certs.snapshot_lines(snapshots[n])[-1][1])
             if certs.DIGEST_ZERO_WORDS[n] != words:
@@ -709,6 +712,18 @@ def scenario(deploy_factory, clock, cap: Capture, stages: Stages):
                                 "words": "0x" + certs.digest_words(snapshots, vault_values, period).hex()})
 
     stages.run("references", references)
+
+    def posting():
+        """post answers for the simulator's drift check: every certificate type, names that are none, bad keys."""
+        sig = "0x" + "11" * 65
+        names = (*certs.NAMES, "Nonsense", "x", "A" * 32, "", "A" * 33, "Mint1", "Mint ", " Mint", "Mint(", "M\u00efnt")
+        calls = [(t, "7") for t in names] + [("Mint", k) for k in ("", "k" * 128, "k" * 129, "a b")]
+        for typ, key in calls:
+            r = b["Registry"].call(nodes[0], "post", cm.S(typ), cm.S(key), cm.S(sig))
+            answer = {"ok": True} if r["ok"] else {"ok": False, "error": r["error"]}
+            cap.posts.append({"type": typ, "key": key, **answer})
+
+    stages.run("posting", posting)
 
 
 def check(cap: Capture):

@@ -337,7 +337,7 @@ func (s *Service) pendingOf(ctx context.Context, e *loops.Env) Pending {
 			}
 			a := Application{ID: r.ID, VoteEndMs: r.VoteEndMs, OwnVote: ownVote(e, "application", r.ID)}
 			if v, ok, err := e.Ten.Tally.Application(ctx, r.ID); failed.note("Tally", err) && ok {
-				a.VoteEndMs, a.Yes, a.No, a.Passes = v.VoteEndMs, v.YesVoters, v.No, v.Passes
+				a.counted(v)
 			}
 			out.Applications = append(out.Applications, a)
 		}

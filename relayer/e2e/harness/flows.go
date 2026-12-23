@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 
+	"github.com/CreditsCommunity/bridge/relayer/e2e/rpcproxy"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
@@ -204,5 +205,79 @@ func (e *Env) Refunds(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// WriteAs writes data to a file of relayer i's directory as its own user, and returns the path.
+func (e *Env) WriteAs(ctx context.Context, i int, name string, data []byte) (string, error) {
+	f := e.founders[i]
+	path := filepath.Join(f.dir, "control", name)
+	if _, err := run(ctx, f.user, nil, data, "tee", path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// NextDepositID is the id the vault gives its next deposit.
+func (e *Env) NextDepositID(ctx context.Context) (uint64, error) {
+	var n uint64
+	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &n, "nextDepositId")
+	return n, err
+}
+
+// Unfinalized holds the finalized block of both sources where it is now and marks the chain: what is sent after is in
+// blocks that are not final. replace takes those blocks away; final lets the finalized block follow again.
+func (e *Env) Unfinalized(ctx context.Context) (replace func() error, final func(), err error) {
+	var latest hexutil.Uint64
+	if err := e.Anvil.call(ctx, &latest, "eth_blockNumber"); err != nil {
+		return nil, nil, err
+	}
+	at := uint64(latest) - min(uint64(latest), finalityLag)
+	for _, p := range e.Proxies {
+		p.SetFault(rpcproxy.HoldFinalized{At: at})
+	}
+	final = func() {
+		for _, p := range e.Proxies {
+			p.ClearFaults()
+		}
+	}
+	var snapshot string
+	if err := e.Anvil.call(ctx, &snapshot, "evm_snapshot"); err != nil {
+		final()
+		return nil, nil, err
+	}
+	replace = func() error {
+		var done bool
+		if err := e.Anvil.call(ctx, &done, "evm_revert", snapshot); err != nil || !done {
+			return fmt.Errorf("evm_revert: %t %w", done, err)
+		}
+		return nil
+	}
+	return replace, final, nil
+}
+
+// VaultPaused is whether the vault is paused, at the latest block.
+func (e *Env) VaultPaused(ctx context.Context) (bool, error) {
+	var paused bool
+	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &paused, "paused")
+	return paused, err
+}
+
 // Logf writes a line of the harness' log.
 func (e *Env) Logf(format string, a ...any) { e.log(format, a...) }
+
+// Posts counts relayer i's signatures that Registry has taken by `post`.
+func (e *Env) Posts(ctx context.Context, i int) (int, error) {
+	registry, err := Key(e.Contracts.Registry)
+	if err != nil {
+		return 0, err
+	}
+	rows, err := e.Credits.Node.ContractTxs(ctx, registry, 0, 2000)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, r := range rows {
+		if r.Method == "post" && r.Source == e.NodeWallet(i) && r.Success {
+			n++
+		}
+	}
+	return n, nil
+}

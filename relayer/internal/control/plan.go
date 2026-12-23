@@ -621,7 +621,12 @@ func (s *Service) voteApplication(ctx context.Context, e *loops.Env, p *prepared
 	if !ok {
 		p.warn("Tally holds no application %d", id)
 	} else {
-		p.plan.Summary += fmt.Sprintf(" (%d yes, %d no so far)", a.YesVoters, a.No)
+		var view Application
+		view.counted(a)
+		p.plan.Summary += " (" + view.Counts() + ")"
+		if view.Decided != "" {
+			p.warn("Tally has decided this application: the contract refuses the vote")
+		}
 	}
 	if rec, found, err := ownRecord(ctx, e); err == nil && found && rec.ID == id {
 		p.warn("this is your own application: the contract refuses the vote")

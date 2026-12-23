@@ -102,7 +102,7 @@ func noPause(ctx context.Context, e *harness.Env) error {
 	if err != nil {
 		return err
 	}
-	paused, _, err := e.VaultPaused(ctx)
+	paused, _, err := e.VaultPauseLevels(ctx)
 	if err != nil {
 		return err
 	}
@@ -433,7 +433,7 @@ func waitFullPause(ctx context.Context, e *harness.Env, check string) (time.Dura
 		if err != nil {
 			return false, err
 		}
-		paused, full, err := e.VaultPaused(ctx)
+		paused, full, err := e.VaultPauseLevels(ctx)
 		if err != nil {
 			return false, err
 		}

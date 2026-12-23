@@ -178,8 +178,8 @@ func revertName(contract abi.ABI, err error) (string, bool) {
 	return "", false
 }
 
-// VaultPaused says whether the vault is paused, and whether in full.
-func (e *Env) VaultPaused(ctx context.Context) (paused, full bool, err error) {
+// VaultPauseLevels says whether the vault is paused, and whether in full.
+func (e *Env) VaultPauseLevels(ctx context.Context) (paused, full bool, err error) {
 	if err = e.Anvil.view(ctx, e.vaultABI, e.Vault, &paused, "paused"); err != nil {
 		return
 	}

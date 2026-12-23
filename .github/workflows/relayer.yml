@@ -44,7 +44,7 @@ on:
       e2e:
         description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
         type: choice
-        options: ['', flows]
+        options: ['', flows, epoch, operator, faults]
         default: ''
       attacks:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
@@ -62,7 +62,8 @@ on:
 
 # one run per ref at a time
 concurrency:
-  group: relayer-${{ github.ref }}
+  # a dispatched suite cancels neither the push's run nor another suite's
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}
   cancel-in-progress: true
 
 permissions:

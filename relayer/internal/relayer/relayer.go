@@ -46,15 +46,15 @@ import (
 
 // The alarms of the process.
 const (
-	AlarmStepHung    = "step-hung"
-	AlarmStepPanic   = "step-panic"
-	AlarmWatchOnly   = "watch-only"
-	AlarmStoreBehind = "store-behind"
-	AlarmCSLow       = "cs-low"
+	AlarmStepHung  = "step-hung"
+	AlarmStepPanic = "step-panic"
+	AlarmWatchOnly = "watch-only"
+	AlarmStoreLost = "store-lost"
+	AlarmCSLow     = "cs-low"
 	// AlarmRestartUnchecked: the store is in doubt, nothing is signed. AlarmOwnURLUnchecked: own_url_unreachable.
 	AlarmRestartUnchecked = "restart-unchecked"
 	AlarmOwnURLUnchecked  = "own-url-unchecked"
-	// AlarmClaimMissing: the claim index lists a withdrawal whose file is gone, and it is not signed.
+	// AlarmClaimMissing: with a lost store, a withdrawal the claim index lists and no file gives is not signed.
 	AlarmClaimMissing = "claim-file-missing"
 )
 
@@ -143,22 +143,20 @@ type Relayer struct {
 	// now are the values of the running cycle.
 	now       *loops.Env
 	recovered bool
-	behind    atomic.Bool
 	closed    bool
 	status    chan struct{} // closed when the status being written is
 
 	// maySign is read by the pipeline's signer.
-	maySign atomic.Bool
-	// young: the store started empty or took signatures back, so the own URL is asked before a key is first
-	// signed, for as long as the store lives.
-	young     atomic.Bool
+	maySign   atomic.Bool
 	watchOnly atomic.Bool
 	// attempted is when the restart checks were last tried; postScan is the reading of Registry's posts that they
 	// go on with.
 	attempted time.Time
 	postScan  *publish.PostScan
-	// lists is held while a list of withdrawal ids kept in the store is changed.
-	lists sync.Mutex
+	// posted are the signatures this node wallet posted, by subject; away the peers that did not answer, until when.
+	// Both are under mu.
+	posted map[string][65]byte
+	away   map[string]time.Time
 
 	// mu guards what the steps and the cycle share.
 	mu          sync.Mutex
@@ -275,7 +273,8 @@ func New(d Deps) (*Relayer, error) {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	r := &Relayer{d: d, log: log, members: map[common.Address]string{}, raised: map[string]time.Time{}}
+	r := &Relayer{d: d, log: log, members: map[common.Address]string{}, raised: map[string]time.Time{},
+		posted: map[string][65]byte{}, away: map[string]time.Time{}}
 	r.base, r.stop = context.WithCancel(context.Background())
 	r.maySign.Store(true)
 	r.watchOnly.Store(true) // until a record of this node wallet is read
@@ -413,7 +412,6 @@ func (r *Relayer) wire() {
 	arch := plain("Archive", nil)
 	arch.run = func(ctx context.Context) error {
 		err := r.arch.Step(ctx, arch.env.Health)
-		err = errors.Join(err, r.verifyImports(ctx, arch.env), r.findMissing(ctx, arch.env))
 		p := r.arch.Progress()
 		r.mu.Lock()
 		r.progress = p
@@ -676,8 +674,8 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 		if err := r.attempt(ctx); err != nil {
 			r.log.Error("restart checks not passed, nothing is signed", "error", err)
 		}
-		r.maySign.Store(verdict.watched && !r.behind.Load())
-		verdict.signing = verdict.watched && r.recovered && !r.behind.Load() && !r.watchOnly.Load()
+		r.maySign.Store(verdict.watched)
+		verdict.signing = verdict.watched && r.recovered && !r.watchOnly.Load()
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -734,8 +732,8 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 		}
 	}
 	// a watchdog that did not finish: nothing is signed until it passes again
-	r.maySign.Store(v.watched && !r.behind.Load())
-	v.signing = v.watched && r.recovered && !r.behind.Load() && !watchOnly
+	r.maySign.Store(v.watched)
+	v.signing = v.watched && r.recovered && !watchOnly
 	if watchOnly {
 		r.recovered = false // to be made again once there is a record
 		return v
@@ -795,13 +793,11 @@ func (r *Relayer) gather() []string {
 	if r.watchOnly.Load() {
 		out = append(out, AlarmWatchOnly)
 	}
-	if r.behind.Load() {
-		out = append(out, AlarmStoreBehind)
-	} else if !r.recovered && !r.watchOnly.Load() {
+	if !r.recovered && !r.watchOnly.Load() {
 		out = append(out, AlarmRestartUnchecked)
 	}
-	if ids, err := r.list(missingList, nil); err == nil && len(ids) > 0 {
-		out = append(out, AlarmClaimMissing)
+	if lost, err := r.d.Store.Flag(FlagStoreLost); err == nil && lost {
+		out = append(out, AlarmStoreLost)
 	}
 	if r.d.Traces != nil {
 		out = append(out, r.d.Traces.Alarms()...)

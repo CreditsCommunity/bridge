@@ -1,5 +1,5 @@
-// A store that was lost or replaced by an older copy never signs a second, different fact: until one complete
-// reconciliation has passed, nothing is signed.
+// A store that was lost or replaced by an older copy never signs a second, different fact: it carries the mark
+// store-lost, and each new subject is then asked outside before it is signed.
 package relayer_test
 
 import (
@@ -85,8 +85,8 @@ func TestFirstStartOfANewRelayerSigns(t *testing.T) {
 	g.W.Deposit(user(1), 100_000_000, 0)
 	g.jump(t, 30*time.Second)
 	x.cycle(t)
-	if signedRecords(t, x) == 0 || x.alarm("restart-unchecked") {
-		t.Fatal("nothing signed", x.r.Alarms())
+	if signedRecords(t, x) == 0 || x.alarm("restart-unchecked") || x.alarm("store-lost") {
+		t.Fatal("nothing signed, or a new relayer taken for a lost one", x.r.Alarms())
 	}
 }
 
@@ -97,14 +97,14 @@ func TestOwnURLDownNothingIsSigned(t *testing.T) {
 	own.down.Store(true)
 	x.restart(t)
 	x.cycles(t, 3)
-	if signedRecords(t, x) != 0 || !x.alarm("restart-unchecked") {
+	if signedRecords(t, x) != 0 || !x.alarm("store-lost") {
 		t.Fatal("signed with the own URL down", x.r.Alarms())
 	}
 	own.down.Store(false)
 	g.jump(t, time.Minute)
 	x.cycles(t, 2)
-	if signedRecords(t, x) == 0 || x.alarm("restart-unchecked") {
-		t.Fatal("not signed once it answers", x.r.Alarms())
+	if signedRecords(t, x) == 0 || !x.alarm("store-lost") {
+		t.Fatal("not signed once it answers, or the mark is gone", x.r.Alarms())
 	}
 }
 
@@ -114,6 +114,7 @@ func TestOwnURLThatErrsOnAKeyDoesNotLetItPass(t *testing.T) {
 	g, x, _ := deposited(t)
 	own := x.withOwn()
 	own.certsDown.Store(true)
+	must(t, x.st.SetFlag(relayer.FlagStoreLost, true))
 	x.restart(t)
 	x.cycles(t, 3)
 	if signedRecords(t, x) != 0 {
@@ -162,7 +163,7 @@ func TestCrashInTheMiddleOfTheImportStaysInDoubt(t *testing.T) {
 	g.W.Deposit(user(2), 100_000_000, 0)
 	g.jump(t, time.Minute)
 	x.cycles(t, 3)
-	if signedRecords(t, x) != before || !x.alarm("restart-unchecked") {
+	if signedRecords(t, x) != before || !x.alarm("store-lost") {
 		t.Fatal("not in doubt after the restart", before, signedRecords(t, x), x.r.Alarms())
 	}
 	own.down.Store(false)

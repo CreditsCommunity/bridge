@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	traceVault = common.HexToAddress("0x00000000000000000000000000000000000000aa")
-	traceWrap  = common.HexToAddress("0x00000000000000000000000000000000000000bb")
-	traceOther = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	traceVault = common.HexToAddress("0xf0000000000000000000000000000000000000aa")
+	traceWrap  = common.HexToAddress("0xf0000000000000000000000000000000000000bb")
+	traceOther = common.HexToAddress("0xf0000000000000000000000000000000000000cc")
 	traceTx    = types.NewTx(&types.LegacyTx{To: &traceWrap, Data: []byte{0xde, 0xad}})
 )
 
@@ -41,13 +41,20 @@ type traceSource struct {
 	raw  string
 	err  error
 	txno error
+	tx   *types.Transaction
 }
 
-func (s traceSource) TraceTransaction(context.Context, common.Hash) (json.RawMessage, error) {
-	return json.RawMessage(s.raw), s.err
+func (s traceSource) TraceTransaction(_ context.Context, _ common.Hash, read func(*json.Decoder) error) error {
+	if s.err != nil {
+		return s.err
+	}
+	return read(json.NewDecoder(strings.NewReader(s.raw)))
 }
 
 func (s traceSource) TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error) {
+	if s.tx != nil {
+		return s.tx, false, s.txno
+	}
 	return traceTx, false, s.txno
 }
 
@@ -58,9 +65,18 @@ func (noTracer) TransactionByHash(context.Context, common.Hash) (*types.Transact
 	return traceTx, false, nil
 }
 
-func traced(t *testing.T, sources ...Source) ([]Frame, bool, []string) {
+func tracer(trustOne bool, sources ...Source) *Tracer {
+	return NewTracer(sources, traceVault, trustOne, nil)
+}
+
+// traced asks two sources that give the same answer.
+func traced(t *testing.T, raw string) ([]Frame, bool, []string) {
 	t.Helper()
-	x := NewTracer(sources)
+	return ask2(t, tracer(false, traceSource{raw: raw}, traceSource{raw: raw}))
+}
+
+func ask2(t *testing.T, x *Tracer) ([]Frame, bool, []string) {
+	t.Helper()
 	f, ok, err := x.Calls(context.Background(), traceTx.Hash())
 	if err != nil {
 		t.Fatal(err)
@@ -94,11 +110,13 @@ func hinted(t *testing.T, f []Frame, ok bool) {
 	}
 }
 
+// Only the calls of the vault that were not undone are kept.
 func TestTraceNestedCall(t *testing.T) {
-	inner := frame("CALL", traceWrap, traceVault, "0x02")
-	f, ok, alarms := traced(t, traceSource{raw: root(calls(
-		frame("CALL", traceWrap, traceOther, "0x01", calls(frame("STATICCALL", traceOther, traceVault, "0x03"))), inner))})
-	want(t, f, ok, "CALL bb dead", "CALL cc 01", "STATICCALL aa 03", "CALL aa 02")
+	f, ok, alarms := traced(t, root(calls(
+		frame("CALL", traceWrap, traceOther, "0x01", calls(frame("CALL", traceOther, traceVault, "0x03"))),
+		frame("STATICCALL", traceWrap, traceVault, "0x04"),
+		frame("CALL", traceWrap, traceVault, "0x02"))))
+	want(t, f, ok, "CALL aa 03", "CALL aa 02")
 	if len(alarms) != 0 {
 		t.Fatal(alarms)
 	}
@@ -106,44 +124,81 @@ func TestTraceNestedCall(t *testing.T) {
 
 // A DELEGATECALL or CALLCODE to the vault runs as the caller: it is not a call of the vault.
 func TestTraceDelegateCallDecoy(t *testing.T) {
-	f, ok, _ := traced(t, traceSource{raw: root(calls(
+	f, ok, _ := traced(t, root(calls(
 		frame("DELEGATECALL", traceWrap, traceVault, "0x01",
 			calls(frame("DELEGATECALL", traceWrap, traceOther, "0x02"), frame("CALL", traceWrap, traceVault, "0x03"))),
-		frame("CALLCODE", traceWrap, traceVault, "0x04")))})
-	want(t, f, ok, "CALL bb dead", "DELEGATECALL bb 01", "DELEGATECALL bb 02", "CALL aa 03", "CALLCODE bb 04")
+		frame("CALLCODE", traceWrap, traceVault, "0x04"))))
+	want(t, f, ok, "CALL aa 03")
 }
 
+// Nothing under a frame that failed counts, whatever it looks like.
 func TestTraceRevertedParent(t *testing.T) {
-	f, ok, _ := traced(t, traceSource{raw: root(calls(
-		frame("CALL", traceWrap, traceOther, "0x01", `"error":"execution reverted"`,
-			calls(frame("CALL", traceOther, traceVault, "0x02", calls(frame("CALL", traceVault, traceOther, "0x03"))))),
-		frame("CALL", traceWrap, traceVault, "0x04")))})
-	want(t, f, ok, "CALL bb dead", "CALL cc 01 reverted", "CALL aa 02 reverted", "CALL cc 03 reverted", "CALL aa 04")
+	f, ok, _ := traced(t, root(calls(
+		frame("CALL", traceWrap, traceOther, "0x01", `"error":"execution reverted"`, calls(
+			frame("CALL", traceOther, traceVault, "0x02"),
+			frame("CALL", traceVault, traceVault, "0x05"),
+			`{"type":"MAGIC"}`)),
+		`{"type":"CREATE","from":"`+traceWrap.Hex()+`","input":"0x60","error":"out of gas"}`,
+		frame("CALL", traceWrap, traceVault, "0x04"))))
+	want(t, f, ok, "CALL aa 04")
+}
+
+// SELFDESTRUCT and precompile frames are nothing to read.
+func TestTraceFramesThatAreIgnored(t *testing.T) {
+	f, ok, _ := traced(t, root(calls(
+		`{"type":"SELFDESTRUCT"}`,
+		`{"type":"STATICCALL","to":"0x0000000000000000000000000000000000000001"}`,
+		frame("CALL", traceWrap, traceVault, "0x02"))))
+	want(t, f, ok, "CALL aa 02")
+}
+
+// A contract that claims while it is created: the root is a CREATE of the transaction's input.
+func TestTraceOfACreation(t *testing.T) {
+	tx := types.NewTx(&types.LegacyTx{Data: []byte{0x60, 0x80}})
+	raw := frame("CREATE", traceOther, traceWrap, "0x6080", calls(frame("CALL", traceWrap, traceVault, "0x02")))
+	source := traceSource{raw: raw, tx: tx}
+	x := tracer(false, source, source)
+	f, ok, err := x.Calls(context.Background(), tx.Hash())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want(t, f, ok, "CALL aa 02")
+}
+
+// Padding frames and depth do not make a trace unusable.
+func TestTraceDeepAndWide(t *testing.T) {
+	deep := frame("CALL", traceWrap, traceVault, "0x07")
+	for range 1000 {
+		deep = frame("CALL", traceWrap, traceWrap, "0x", calls(deep))
+	}
+	pad := strings.Repeat(frame("CALL", traceWrap, traceOther, "0x01")+",", 6000)
+	f, ok, _ := traced(t, root(`"calls":[`+pad+deep+`]`))
+	want(t, f, ok, "CALL aa 07")
 }
 
 func TestTraceThatIsNotOne(t *testing.T) {
 	whole := root(calls(frame("CALL", traceWrap, traceVault, "0x01")))
 	deep := frame("CALL", traceWrap, traceWrap, "0x")
-	for range maxTraceDepth {
+	for range maxTraceDepth + 1 {
 		deep = frame("CALL", traceWrap, traceWrap, "0x", calls(deep))
 	}
 	for name, raw := range map[string]string{
-		"truncated":       whole[:len(whole)-20],
-		"no type":         root(calls(`{"from":"` + traceWrap.Hex() + `","to":"` + traceVault.Hex() + `","input":"0x01"}`)),
-		"unknown type":    root(calls(frame("MAGIC", traceWrap, traceVault, "0x01"))),
-		"no to":           root(calls(`{"type":"CALL","input":"0x01"}`)),
-		"no input":        root(calls(`{"type":"CALL","to":"` + traceVault.Hex() + `"}`)),
-		"null frame":      root(calls(`null`)),
-		"not the tx":      frame("CALL", traceOther, traceWrap, "0xbeef"),
-		"not its callee":  frame("CALL", traceOther, traceVault, "0xdead"),
-		"another caller":  root(calls(frame("CALL", traceOther, traceVault, "0x01"))),
-		"null":            "null",
-		"too deep":        root(calls(deep)),
-		"too large":       root(`"output":"0x` + strings.Repeat("00", maxTraceBytes/2) + `"`),
-		"trailing answer": whole + whole,
+		"truncated":      whole[:len(whole)-20],
+		"no type":        root(calls(`{"from":"` + traceWrap.Hex() + `","to":"` + traceVault.Hex() + `","input":"0x01"}`)),
+		"unknown type":   root(calls(frame("MAGIC", traceWrap, traceVault, "0x01"))),
+		"no to":          root(calls(`{"type":"CALL","input":"0x01"}`)),
+		"no input":       root(calls(`{"type":"CALL","to":"` + traceVault.Hex() + `"}`)),
+		"null frame":     root(calls(`null`)),
+		"not the tx":     frame("CALL", traceOther, traceWrap, "0xbeef"),
+		"not its callee": frame("CALL", traceOther, traceVault, "0xdead"),
+		"failed root":    root(`"error":"execution reverted"`),
+		"another caller": root(calls(frame("CALL", traceOther, traceVault, "0x01"))),
+		"null":           "null",
+		"too deep":       root(calls(deep)),
+		"too many":       root(`"calls":[` + strings.Repeat(frame("CALL", traceWrap, traceVault, "0x01")+",", maxVaultCalls) + frame("CALL", traceWrap, traceVault, "0x01") + `]`),
 	} {
 		t.Run(name, func(t *testing.T) {
-			f, ok, _ := traced(t, traceSource{raw: raw})
+			f, ok, _ := traced(t, raw)
 			hinted(t, f, ok)
 		})
 	}
@@ -152,60 +207,75 @@ func TestTraceThatIsNotOne(t *testing.T) {
 func TestTraceSourcesThatDiffer(t *testing.T) {
 	a := traceSource{raw: root(calls(frame("CALL", traceWrap, traceVault, "0x01")))}
 	b := traceSource{raw: root(calls(frame("CALL", traceWrap, traceVault, "0x02")))}
-	f, ok, alarms := traced(t, a, b)
+	f, ok, alarms := ask2(t, tracer(false, a, b))
 	hinted(t, f, ok)
 	if !slices.Equal(alarms, []string{AlarmTraceDisagree}) {
 		t.Fatal(alarms)
 	}
-	// a second source that says the same, or has none, changes nothing
-	f, ok, alarms = traced(t, a, a, noTracer{}, traceSource{err: ErrNoTrace})
-	want(t, f, ok, "CALL bb dead", "CALL aa 01")
+	// sources without traces change nothing
+	f, ok, alarms = ask2(t, tracer(false, a, a, noTracer{}, traceSource{err: ErrNoTrace}))
+	want(t, f, ok, "CALL aa 01")
 	if len(alarms) != 0 {
 		t.Fatal(alarms)
 	}
 }
 
-func TestTraceNoSourceHasOne(t *testing.T) {
-	x := NewTracer([]Source{noTracer{}, traceSource{err: ErrNoTrace}})
-	f, ok, err := x.Calls(context.Background(), traceTx.Hash())
-	if err != nil {
-		t.Fatal(err)
+func TestTraceNeedsTwoSources(t *testing.T) {
+	one := traceSource{raw: root(calls(frame("CALL", traceWrap, traceVault, "0x01")))}
+	for _, sources := range [][]Source{{noTracer{}, traceSource{err: ErrNoTrace}}, {one, noTracer{}}} {
+		f, ok, alarms := ask2(t, tracer(false, sources...))
+		hinted(t, f, ok)
+		if !slices.Equal(alarms, []string{AlarmTracesUnavailable}) {
+			t.Fatal(alarms)
+		}
 	}
-	hinted(t, f, ok)
-	if !slices.Equal(x.Alarms(), []string{AlarmTracesUnavailable}) {
-		t.Fatal(x.Alarms())
+	// the operator trusts one
+	f, ok, alarms := ask2(t, tracer(true, one, noTracer{}))
+	want(t, f, ok, "CALL aa 01")
+	if len(alarms) != 0 {
+		t.Fatal(alarms)
 	}
 }
 
 // A source that does not answer is asked again later: nothing is concluded.
 func TestTraceSourceThatDoesNotAnswer(t *testing.T) {
 	down := errors.New("request failed")
-	x := NewTracer([]Source{noTracer{}, traceSource{err: down}})
-	if _, _, err := x.Calls(context.Background(), traceTx.Hash()); err == nil || len(x.Alarms()) != 0 {
-		t.Fatal(err, x.Alarms())
+	one := traceSource{raw: root()}
+	for _, x := range []*Tracer{tracer(false, one, traceSource{err: down}), tracer(false, noTracer{}, traceSource{err: down}),
+		tracer(false, traceSource{err: ErrNoTrace, txno: down})} {
+		if _, _, err := x.Calls(context.Background(), traceTx.Hash()); err == nil || len(x.Alarms()) != 0 {
+			t.Fatal(err, x.Alarms())
+		}
 	}
-	x = NewTracer([]Source{traceSource{err: ErrNoTrace, txno: down}})
-	if _, _, err := x.Calls(context.Background(), traceTx.Hash()); err == nil {
-		t.Fatal("no transaction, and no error")
+	// two that agree are enough
+	f, ok, _ := ask2(t, tracer(false, traceSource{err: down}, one, one))
+	if !ok || len(f) != 0 {
+		t.Fatal(ok, got(f))
 	}
-	raw := root()
-	f, ok, _ := traced(t, traceSource{err: down}, traceSource{raw: raw})
-	want(t, f, ok, "CALL bb dead")
 }
 
 func TestRPCSourceTraceAnswers(t *testing.T) {
+	answer := `{"jsonrpc":"2.0","id":1,"result":` + root() + `}`
 	for name, c := range map[string]struct {
-		status  int
-		body    string
-		noTrace bool
+		status int
+		body   string
+		limit  int64
+		want   error
 	}{
-		"method not found": {200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method does not exist"}}`, true},
-		"forbidden":        {403, ``, true},
-		"rate limit":       {429, ``, false},
-		"limit code":       {200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit"}}`, false},
-		"server down":      {502, ``, false},
+		"the trace":        {200, answer, 0, nil},
+		"cut short":        {200, answer[:len(answer)-30], 0, ErrBadData},
+		"too large":        {200, answer, 40, ErrTraceTooLarge},
+		"method not found": {200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such method"}}`, 0, ErrNoTrace},
+		"forbidden":        {403, ``, 0, ErrNoTrace},
+		"rate limit":       {429, ``, 0, errPassing},
+		"limit code":       {200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit"}}`, 0, errPassing},
+		"server down":      {502, ``, 0, errPassing},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if c.limit > 0 {
+				defer func(n int64) { maxTraceBytes = n }(maxTraceBytes)
+				maxTraceBytes = c.limit
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(c.status)
@@ -216,10 +286,28 @@ func TestRPCSourceTraceAnswers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = s.(traceable).TraceTransaction(context.Background(), common.Hash{1})
-			if err == nil || errors.Is(err, ErrNoTrace) != c.noTrace {
-				t.Fatal(err)
+			x := []Frame{}
+			err = s.(traceable).TraceTransaction(context.Background(), common.Hash{1}, func(d *json.Decoder) (err error) {
+				x, err = parseTrace(d, traceTx, traceVault)
+				return err
+			})
+			switch c.want {
+			case nil:
+				if err != nil || len(x) != 0 {
+					t.Fatal(err, x)
+				}
+			case errPassing:
+				if err == nil || errors.Is(err, ErrNoTrace) || errors.Is(err, ErrBadData) {
+					t.Fatal(err)
+				}
+			default:
+				if !errors.Is(err, c.want) {
+					t.Fatal(err)
+				}
 			}
 		})
 	}
 }
+
+// errPassing marks a case of an error that passes: the source is asked again.
+var errPassing = errors.New("passing")

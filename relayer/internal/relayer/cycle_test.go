@@ -454,7 +454,7 @@ func TestEmptyStoreTakesBackItsPublishedSignatures(t *testing.T) {
 	must(t, err)
 	x.dropStore(t, false)
 	must(t, x.r.Recover(ctx))
-	if x.alarm("store-behind") {
+	if !x.alarm("store-lost") || x.alarm(loops.AlarmCertConflict) {
 		t.Fatal(x.r.Alarms(), x.logs.String())
 	}
 	got, ok, err := x.st.Cert(cert.Mint, key)
@@ -528,25 +528,26 @@ func TestOwnPublishedSignatureIsNeverContradicted(t *testing.T) {
 func TestEmptyStoreWithSignaturesOnlyElsewhereSignsNothing(t *testing.T) {
 	t.Parallel()
 	g := three(t)
-	g.W.Deposit(user(1), 100_000_000, 0)
-	g.run(t, 2)
 	x := g.Nodes[0]
-	rec, ok, err := x.st.Cert(cert.Mint, "0")
-	must(t, err)
-	if !ok {
-		t.Fatal("not signed")
-	}
-	// a signature of this relayer that only Registry's history keeps
-	must(t, g.W.Registry(0).Post(ctx, cert.Mint, "0", rec.Sig))
-	x.dropStore(t, true)
+	d := g.W.Deposit(user(1), 100_000_000, 0)
+	// a signature of this relayer over another Mint of that key, which only Registry's history keeps
+	other := forged(t, x)
+	must(t, os.Remove(filepath.Join(x.tree(), "certs", "Mint", "0.json")))
+	sig := [65]byte(hexutil.MustDecode(other.Signature))
+	must(t, g.W.Registry(0).Post(ctx, cert.Mint, strconv.FormatUint(d, 10), sig))
 	g.W.Deposit(user(2), 100_000_000, 0)
 	g.jump(t, 30*time.Second)
-	g.run(t, 3)
-	if !x.alarm("store-behind") {
+	g.run(t, 4)
+	if !x.alarm("store-lost") {
 		t.Fatal("no alarm", x.r.Alarms())
 	}
-	if signedRecords(t, x) != 0 || len(files(t, filepath.Join(x.tree(), "certs"))) != 0 {
-		t.Fatal("signed with a store behind")
+	rec, ok, err := x.st.Cert(cert.Mint, "0")
+	must(t, err)
+	if ok && rec.Sig != ([65]byte{}) {
+		t.Fatal("signed what this relayer posted otherwise")
+	}
+	if rec, ok, err = x.st.Cert(cert.Mint, "1"); err != nil || !ok || rec.Sig == ([65]byte{}) {
+		t.Fatal("the other subjects did not go on", err, x.r.Alarms())
 	}
 }
 
@@ -578,7 +579,9 @@ func TestEmptyStoreAsksItsOwnURLBeforeSigning(t *testing.T) {
 	x.pub = mirror
 	file := forged(t, x)
 	x.pub = old
+	// only the mirror holds it: the operator says the store is not whole
 	x.change = func(d *relayer.Deps) { d.Own = ownCopy{d.Own, mirror} }
+	must(t, x.st.SetFlag(relayer.FlagStoreLost, true))
 	x.restart(t)
 	noDifferent(t, g, x, file)
 	if !x.alarm(loops.AlarmCertConflict) {
@@ -647,7 +650,7 @@ func TestGenesisIsTakenBackAsItWasSigned(t *testing.T) {
 	must(t, x.r.Recover(ctx))
 	got, gotSig, ok, err := loops.SignedGenesis(x.st, w.Bridge())
 	must(t, err)
-	if !ok || gotSig != sig || got.StructHash(w.Bridge()) != hash || x.alarm("store-behind") {
+	if !ok || gotSig != sig || got.StructHash(w.Bridge()) != hash {
 		t.Fatal(ok, x.r.Alarms())
 	}
 	if len(x.r.Pipeline().Pending()) != 0 {

@@ -188,7 +188,7 @@ func TestPublishedSignatureThatDoesNotFitTheStore(t *testing.T) {
 			spoil(t, x, id, mint)
 			x.restart(t)
 			_ = x.r.Recover(ctx)
-			if !x.alarm("store-behind") {
+			if !x.alarm("store-lost") {
 				t.Fatal(x.r.Alarms())
 			}
 		})
@@ -210,7 +210,7 @@ func TestEmptyStoreTakesItsClaimsFromItsOwnURL(t *testing.T) {
 	x.open(t)
 	x.change = func(d *relayer.Deps) { d.Own = ownCopy{d.Own, mirror} }
 	x.start(t)
-	_ = x.r.Recover(ctx)
+	g.run(t, 6)
 	got, ok, err := x.st.SignedWithdrawal(id)
 	must(t, err)
 	if !ok || got.ClaimHash != want.ClaimHash {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,6 +68,7 @@ func TestIndexEntryWithoutFileIsNotSigned(t *testing.T) {
 	}
 	// the file is back
 	must(t, x.pub.PutClaim(file))
+	g.jump(t, 11*time.Minute)
 	g.run(t, 3)
 	if !hasWithdrawal(t, x, id) || x.alarm("claim-file-missing") {
 		t.Fatal("not taken back", x.r.Alarms())
@@ -99,7 +101,7 @@ func TestIndexEntryWithoutFileIsReleasedByItsClaimOnTheVault(t *testing.T) {
 		sigs = append(sigs, [65]byte(hexutil.MustDecode(f.Signature)))
 	}
 	must(t, g.W.Claim(claim, sigs))
-	g.jump(t, time.Minute)
+	g.jump(t, 11*time.Minute) // an alarm stands for 10
 	g.run(t, 4)
 	if x.alarm("claim-file-missing") || hasWithdrawal(t, x, id) {
 		t.Fatal("not released", x.r.Alarms())
@@ -137,12 +139,13 @@ func TestIDOlderThanTheIndexSignedOverAnotherHashIsNeverSigned(t *testing.T) {
 	t.Parallel()
 	g := three(t)
 	x := g.Nodes[0]
-	// a store with a history that begins at id 1000: it is neither new nor in doubt once the checks pass
+	// a store with a history that begins at id 1000, which the operator says is not whole
 	f := g.W.MintFact(g.W.Deposit(user(2), 100_000_000, 0))
 	must(t, x.st.RecordFact(store.CertRecord{Type: cert.Mint, Key: f.Key(), Hash: f.StructHash(g.W.Bridge()),
 		AtMs: g.W.NowMs(), Fields: f.FieldsText(), Payload: f.Payload, Targets: 1 << cert.TargetMint}))
 	must(t, x.st.RecordWithdrawal(store.Signed{ID: 1000, ClaimHash: [32]byte{1}}))
 	must(t, x.st.SetClaimed(1000))
+	must(t, x.st.SetFlag(relayer.FlagStoreLost, true))
 	x.change = func(d *relayer.Deps) { d.Own = oldOwnURL{d.Own, x} }
 	x.restart(t)
 	g.W.Deposit(user(1), 100_000_000, 0)
@@ -152,7 +155,18 @@ func TestIDOlderThanTheIndexSignedOverAnotherHashIsNeverSigned(t *testing.T) {
 	if _, ok, err := g.Nodes[1].pub.GetClaim(id); err != nil || !ok {
 		t.Fatal("the others did not sign", err, g.Nodes[1].r.Alarms())
 	}
-	if hasWithdrawal(t, x, id) || !x.alarm("cert-conflict") {
-		t.Fatal("signed, or no alarm", x.r.Alarms())
+	// what was found signed is taken into the store, and nothing else is signed or published for the id
+	theirs, ok, err := g.Nodes[1].pub.GetClaim(id)
+	must(t, err)
+	if _, published, err := x.pub.GetClaim(id); err != nil || published {
+		t.Fatal("published", err, ok)
+	}
+	got, held, err := x.st.SignedWithdrawal(id)
+	must(t, err)
+	if !held || hexutil.Encode(got.ClaimHash[:]) == theirs.ClaimHash {
+		t.Fatal("signed the chain's claim", held)
+	}
+	if !strings.Contains(x.logs.String(), "alarm cert-conflict") {
+		t.Fatal("no alarm", x.r.Alarms())
 	}
 }

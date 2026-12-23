@@ -50,6 +50,9 @@ signer_key_file = "/var/lib/credits-relayer/keys/signer.key"
 submitter_key_file = "/var/lib/credits-relayer/keys/submitter.key"
 # The operator's Polygon wallet (0x address); not the signing key's address.
 polygon_wallet = ""
+# A claim sent through another contract is read from debug_traceTransaction. Two RPCs above must give it and agree;
+# true takes one alone, which could hide a claim from you (it cannot frame anyone).
+trust_one_trace_source = false
 # Blocks per log query.
 log_window = 5000
 # Alarm below this POL balance: the submitter pays vault gas first and is

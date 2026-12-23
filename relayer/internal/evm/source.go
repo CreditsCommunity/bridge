@@ -44,6 +44,8 @@ var errTooLarge = errors.New("response too large")
 // URL may carry an API key, and the server may echo it.
 type rpcSource struct {
 	host string
+	url  string
+	http *http.Client
 	rpc  *rpc.Client
 	eth  *ethclient.Client
 }
@@ -64,7 +66,9 @@ func DialSource(rawURL string) (Source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("evm: cannot set up the RPC client for %s", u.Host)
 	}
-	return &rpcSource{host: u.Host, rpc: c, eth: ethclient.NewClient(c)}, nil
+	// traces are read as they come, without the limit of the other answers
+	traces := &http.Client{Timeout: httpTimeout, CheckRedirect: hc.CheckRedirect}
+	return &rpcSource{host: u.Host, url: rawURL, http: traces, rpc: c, eth: ethclient.NewClient(c)}, nil
 }
 
 type limitTransport struct{ next http.RoundTripper }

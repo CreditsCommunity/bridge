@@ -1055,21 +1055,26 @@ gwei to 8 POL at the highest price the relayer pays (2,000 gwei). The gas pool r
 
 ### The store, its backups and restarts
 
-`store.path` records what was signed. Back it up, and **restore only the newest copy**: an old or empty store does
-not know what was already signed, and a second, different signature of the same fact is what this check prevents.
+`store.path` records what was signed. A second, different signature of the same fact costs the bond, so:
 
-At each start the store is in doubt and **nothing is signed** until one complete comparison with what this relayer
-published has passed: its files, what `publish.public_url` serves, and its posts on Registry, all read to the end.
-What the store lacks and checks is taken back. A source that does not answer keeps the doubt (alarm
-`restart-unchecked`, tried again every 30 s); an error is never read as "nothing there". The watchdog and the pauses
-go on. A new relayer passes on its first start: no file, its URL answers that there is none, no post. If something
-published cannot be taken back into the store, the relayer raises `store-behind` and signs nothing until it is given
-the right store. The other relayers serve their own signatures only, so they cannot vouch for yours; a signature that
-was neither published nor posted cannot be found.
+- **Keep the store and the publish directory (`publish.dir`) on separate backups, and never restore an old snapshot of
+  the whole machine without the mark `store-lost` (`relayer run -store-lost`).** A signature that was published but
+  never posted or claimed, and that neither your store nor your files hold any more, cannot be found. The facts come
+  from settled records and signatures are deterministic, so signing it again normally gives the same bytes; it is a
+  different one only if the sources changed in between.
+- Before the first signature of a subject the store does not hold, the relayer reads its own file of that subject in
+  the publish directory, takes an own signature found there, and signs nothing else for it.
+- The mark `store-lost` stays in the store for good. It is set on a first start that finds, or cannot rule out, a trace
+  of your signer (files, claim index at `publish.public_url`, posts on Registry), whenever something of yours is found
+  that the store lacks, or by `relayer run -store-lost`. With it, each new signature is first asked for at your public
+  URL and in Registry's posts (and at the peers, for copies of yours); no answer means that subject waits, and what its
+  contracts show as applied is not signed at all. The cost is one request per new signature. Only
+  `relayer run -clear-store-lost` removes it, at the risk above.
+- `publish.public_url` must be reachable from the server itself. `relayer.own_url_unreachable = true` is for one that
+  cannot: the URL is then not asked and alarm `own-url-unchecked` stays on.
 
-`relayer.own_url_unreachable = true` is for a server that cannot reach its own public URL. The URL is then not asked,
-the local files and Registry's posts are all that is compared, and alarm `own-url-unchecked` stays on. With that
-setting, never start on a restored or empty store unless its files are the newest.
+At each start, and until it has read all of its posts, nothing is signed (alarm `restart-unchecked`, tried again every
+30 s). The watchdog and the pauses go on.
 
 It also reads again the calls it sent and did not see done, writes again the claim files that are gone, and pauses
 if the block of a burn signed in the last 24 hours is no longer in the chain.
@@ -1092,16 +1097,17 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `signed-burn-removed` | A burn you signed is no longer in the chain. Check your node, then tell the other relayers. |
 | `watchdog-blind`, `watchdog-unreadable`, `source-unreadable` | Something cannot be read. Check your node and the Polygon RPCs. |
 | `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
-| `store-behind` | Restore the newest copy of the store and restart. |
-| `restart-unchecked` | Nothing is signed yet. Check that this server reaches its own `publish.public_url` and Registry. |
-| `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears by itself once the claim is paid on the vault. |
-| `traces-unavailable` | No Polygon RPC gives `debug_traceTransaction`. A claim sent through another contract that matches no record then blocks the bond release of that vault set. Add an RPC that traces. |
+| `traces-unavailable` | Fewer than two Polygon RPCs give `debug_traceTransaction` (one, with `polygon.trust_one_trace_source`). A claim sent through another contract that matches no record then blocks the bond release of that vault set. Add an RPC that traces. |
 | `trace-disagree` | Two RPCs trace one transaction differently; neither is believed. Check them. |
+| `trace-too-large` | A trace is too large to read; the log names the transaction. |
+| `store-lost` | Expected after a restore or a new machine; it stays. Check that `publish.public_url` answers from the server. |
+| `restart-unchecked` | Nothing is signed yet: Registry's posts are not read. Check the Credits node. |
+| `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears once the claim is paid on the vault. |
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |
-| `cert-conflict` | Two different facts for one key; nothing was signed. Check that only one relayer uses these keys and this store, and your node. |
+| `cert-conflict` | Two different facts for one key, or something of yours elsewhere differs: that subject is not signed. Check that only one relayer uses these keys, that the store is the newest, and your node. |
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |

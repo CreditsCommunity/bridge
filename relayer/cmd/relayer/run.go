@@ -113,6 +113,10 @@ func runCommand(ctx context.Context, args []string, out io.Writer) error {
 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
 	fl.SetOutput(out)
 	path := fl.String("config", "", "configuration file")
+	lost := fl.Bool("store-lost", false, "mark the store as lost or older: every new signature is first compared with "+
+		"what this relayer published")
+	found := fl.Bool("clear-store-lost", false, "remove that mark; if the store does lack a signature, this relayer "+
+		"may then sign a second, different one and lose its bond")
 	if err := parse(fl, args); err != nil {
 		return err
 	}
@@ -123,11 +127,24 @@ func runCommand(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return run(ctx, cfg, slog.New(slog.NewJSONHandler(out, nil)))
+	log := slog.New(slog.NewJSONHandler(out, nil))
+	mark := func(set bool) func(*store.Store) error {
+		return func(st *store.Store) error {
+			log.Warn("the operator changes the mark store-lost", "set", set)
+			return st.SetFlag(relayer.FlagStoreLost, set)
+		}
+	}
+	switch {
+	case *lost && *found:
+		return errors.New("-store-lost and -clear-store-lost exclude each other")
+	case *lost || *found:
+		return run(ctx, cfg, log, mark(*lost))
+	}
+	return run(ctx, cfg, log)
 }
 
 // run wires the relayer of cfg and runs it until ctx ends.
-func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...func(*store.Store) error) error {
 	text := os.Getenv("RELAYER_FAULTS")
 	set, err := faults.Parse(text)
 	if err != nil {
@@ -174,6 +191,11 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		return err
 	}
 	defer st.Close()
+	for _, f := range onStore {
+		if err := f(st); err != nil {
+			return err
+		}
+	}
 	hash, err := version.Hash()
 	if err != nil {
 		return err
@@ -245,7 +267,7 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		Peers: publish.NewPeers(cfg.Polygon.ChainID, bridge, allowHTTP),
 		Own:   publish.NewSelfPeers(cfg.Polygon.ChainID, bridge, allowHTTP),
 		Ten:   ten, GuardTen: guardTen, Chain: node, Polygon: polygon, Vault: reader, Submitter: submitter,
-		NodeWallet: nodeKey.Public(), Signer: signer, Replayer: replayer, Traces: evm.NewTracer(sources),
+		NodeWallet: nodeKey.Public(), Signer: signer, Replayer: replayer, Traces: evm.NewTracer(sources, vault, cfg.Polygon.TrustOneTraceSource, log),
 		Clock: clock.System{},
 		Seed:  time.Now().UnixNano(), Faults: set, Version: hash, Log: log, Isolated: isolated})
 	if err != nil {

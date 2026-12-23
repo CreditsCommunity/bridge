@@ -1,4 +1,5 @@
-// Traced calls (spec 5.6.3): a claim sent through another contract is known only from the trace of its transaction.
+// Traced calls (spec 5.6.3): a claim sent through another contract, or from a constructor, is known only from the trace
+// of its transaction. All that is read from a trace is the calls of the vault that were not undone.
 
 package evm
 
@@ -8,81 +9,179 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/rpc"
 )
 
-// Frame is one call of a transaction: a trace's, or the transaction itself.
+// Frame is one call of a transaction: a traced one of the vault, or the transaction itself.
 type Frame struct {
-	Type string
-	// Contract is the one the frame runs as: of a DELEGATECALL or CALLCODE the caller's own.
+	Type     string
 	Contract common.Address
 	Input    []byte
-	// Reverted: the frame, or one above it, did not succeed.
+	// Reverted: the frame, or one above it, did not succeed. Such frames of a trace are dropped.
 	Reverted bool
 }
 
 // The alarms of a Tracer.
 const (
-	// AlarmTracesUnavailable: no source gives traces. A claim sent through another contract that matches no record
-	// then blocks the bond release of the vault set that signed it.
+	// AlarmTracesUnavailable: fewer than two sources give traces (one, when the operator trusts it). A claim sent
+	// through another contract that matches no record then blocks the bond release of the vault set that signed it.
 	AlarmTracesUnavailable = "traces-unavailable"
 	// AlarmTraceDisagree: two sources trace one transaction differently.
 	AlarmTraceDisagree = "trace-disagree"
+	// AlarmTraceTooLarge: a trace is larger than what is read; the log names the transaction.
+	AlarmTraceTooLarge = "trace-too-large"
 )
 
-// ErrNoTrace is a source's answer that it gives no trace.
-var ErrNoTrace = errors.New("evm: the source gives no trace")
+var (
+	// ErrNoTrace is a source's answer that it gives no trace.
+	ErrNoTrace = errors.New("evm: the source gives no trace")
+	// ErrTraceTooLarge is a trace over maxTraceBytes.
+	ErrTraceTooLarge = errors.New("evm: the trace is too large")
+)
+
+// maxTraceBytes bounds one answer: a block's gas buys about 400,000 small calls, some 130 MB.
+var maxTraceBytes int64 = 512 << 20
 
 const (
-	maxTraceBytes  = 4 << 20
-	maxTraceDepth  = 128
-	maxTraceFrames = 4096
+	maxTraceDepth = 1024 // the EVM's
+	// maxVaultCalls bounds what is kept of a trace: a claim costs over 50,000 gas, so a block has fewer.
+	maxVaultCalls = 1024
 )
 
 type traceable interface {
-	TraceTransaction(ctx context.Context, tx common.Hash) (json.RawMessage, error)
+	// TraceTransaction hands read the decoder standing at the result of debug_traceTransaction with callTracer.
+	TraceTransaction(ctx context.Context, tx common.Hash, read func(*json.Decoder) error) error
 }
 
-// TraceTransaction is the callTracer answer for tx.
-func (s *rpcSource) TraceTransaction(ctx context.Context, tx common.Hash) (json.RawMessage, error) {
-	var raw json.RawMessage
-	err := s.rpc.CallContext(ctx, &raw, "debug_traceTransaction", tx, map[string]string{"tracer": "callTracer"})
-	var (
-		status rpc.HTTPError
-		coded  rpc.Error
-	)
-	switch {
-	case err == nil:
-		return raw, nil
-	case errors.Is(err, errTooLarge):
-		return nil, fmt.Errorf("%w: trace too large", ErrBadData)
-	// a refusal stays one; a limit or a fault of the server passes
-	case errors.As(err, &status) && status.StatusCode/100 == 4 && status.StatusCode != http.StatusTooManyRequests &&
-		status.StatusCode != http.StatusRequestTimeout,
-		errors.As(err, &coded) && coded.ErrorCode() != -32005:
-		return nil, fmt.Errorf("%w: %w", ErrNoTrace, s.clean("trace", err))
+// TraceTransaction reads the answer as it comes, without holding it.
+func (s *rpcSource) TraceTransaction(ctx context.Context, tx common.Hash, read func(*json.Decoder) error) error {
+	fail := func(why string) error { return fmt.Errorf("evm: %s trace: %s", s.host, why) }
+	body := `{"jsonrpc":"2.0","id":1,"method":"debug_traceTransaction","params":["` + tx.Hex() +
+		`",{"tracer":"callTracer"}]}`
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, strings.NewReader(body))
+	if err != nil {
+		return fail("request not made")
 	}
-	return nil, s.clean("trace", err)
+	req.Header.Set("Content-Type", "application/json")
+	// no error of the client is passed on: the URL may carry a key
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return fail("request failed")
+	}
+	defer resp.Body.Close()
+	switch code := resp.StatusCode; {
+	case code == http.StatusTooManyRequests || code == http.StatusRequestTimeout:
+		return fail(resp.Status)
+	case code/100 == 4: // a refusal stays one
+		return fmt.Errorf("%w: %s", ErrNoTrace, resp.Status)
+	case code != http.StatusOK:
+		return fail(resp.Status)
+	}
+	dec := json.NewDecoder(&limitBody{resp.Body, maxTraceBytes})
+	err = readAnswer(dec, read)
+	switch {
+	case err == nil || errors.Is(err, ErrNoTrace) || errors.Is(err, ErrBadData) || errors.Is(err, errPassingRPC):
+		return err
+	case errors.Is(err, errTooLarge):
+		return ErrTraceTooLarge
+	case cutShort(err):
+		return fmt.Errorf("%w: trace cut short or not JSON", ErrBadData)
+	}
+	return fail("answer not read")
 }
 
-// Tracer reads the calls of transactions from whichever sources trace them.
+// cutShort says that the answer ended early or is not JSON.
+func cutShort(err error) bool {
+	var syntax *json.SyntaxError
+	var typed *json.UnmarshalTypeError
+	return errors.As(err, &syntax) || errors.As(err, &typed) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+var errPassingRPC = errors.New("evm: the source cannot answer now")
+
+// readAnswer reads a JSON-RPC answer, giving its result to read.
+func readAnswer(dec *json.Decoder, read func(*json.Decoder) error) error {
+	if err := delim(dec, '{'); err != nil {
+		return err
+	}
+	answered := false
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch key {
+		case "result":
+			if err := read(dec); err != nil {
+				return err
+			}
+			answered = true
+		case "error":
+			var e struct {
+				Code int `json:"code"`
+			}
+			if err := dec.Decode(&e); err != nil {
+				return err
+			}
+			if e.Code == -32005 { // a limit
+				return errPassingRPC
+			}
+			return fmt.Errorf("%w: JSON-RPC error %d", ErrNoTrace, e.Code)
+		default:
+			if err := dec.Decode(new(json.RawMessage)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := delim(dec, '}'); err != nil {
+		return err
+	}
+	if !answered {
+		return fmt.Errorf("%w: no result", ErrBadData)
+	}
+	return nil
+}
+
+func delim(dec *json.Decoder, want json.Delim) error {
+	t, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if t != want {
+		return fmt.Errorf("%w: trace: not what was expected", ErrBadData)
+	}
+	return nil
+}
+
+// Tracer reads the calls of the vault in transactions from the sources that trace them.
 type Tracer struct {
 	sources []Source
+	vault   common.Address
+	// trustOne takes one source's trace without a second: a lying one can hide a call, and frame nobody.
+	trustOne bool
+	log      *slog.Logger
 
 	mu     sync.Mutex
 	alarms map[string]bool
 }
 
-// NewTracer is a Tracer over the RPC sources.
-func NewTracer(sources []Source) *Tracer {
-	return &Tracer{sources: slices.Clone(sources), alarms: map[string]bool{}}
+// NewTracer is a Tracer of vault's calls over the RPC sources.
+func NewTracer(sources []Source, vault common.Address, trustOne bool, log *slog.Logger) *Tracer {
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return &Tracer{sources: slices.Clone(sources), vault: vault, trustOne: trustOne, log: log,
+		alarms: map[string]bool{}}
 }
 
 // Alarms are the alarms that stand: each until a later transaction no longer gives its cause.
@@ -104,11 +203,11 @@ func (x *Tracer) set(name string, on bool) {
 	x.alarms[name] = on
 }
 
-// Calls are the calls of the successful transaction tx. traced: they are those of a trace, which every source that
-// gave one agrees on. Else the one frame is the transaction itself, whose input only hints at what was called. An
-// error says to ask again later.
+// Calls are the calls of the successful transaction tx. traced: they are the vault's, not undone, as two sources give
+// them alike. Else the one frame is the transaction itself, whose input only hints at what was called. An error says to
+// ask again later.
 func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	ctx, cancel := context.WithTimeout(ctx, httpTimeout)
 	defer cancel()
 	tx, err := x.transaction(ctx, hash)
 	if err != nil {
@@ -120,8 +219,8 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 	}
 
 	type answer struct {
-		frames []Frame
-		err    error
+		calls []Frame
+		err   error
 	}
 	answers := make([]answer, len(x.sources))
 	var wg sync.WaitGroup
@@ -134,48 +233,56 @@ func (x *Tracer) Calls(ctx context.Context, hash common.Hash) ([]Frame, bool, er
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			raw, err := t.TraceTransaction(ctx, hash)
-			if err == nil {
-				answers[i].frames, err = parseTrace(raw, tx)
-			}
-			answers[i].err = err
+			answers[i].err = t.TraceTransaction(ctx, hash, func(dec *json.Decoder) (err error) {
+				answers[i].calls, err = parseTrace(dec, tx, x.vault)
+				return err
+			})
 		}()
 	}
 	wg.Wait()
 
 	var found []Frame
-	var malformed, failed error
+	var given int
+	var malformed, large, failed error
 	differ := false
 	for _, a := range answers {
 		switch {
 		case errors.Is(a.err, ErrNoTrace):
+		case errors.Is(a.err, ErrTraceTooLarge):
+			large = a.err
 		case errors.Is(a.err, ErrBadData):
 			malformed = a.err
 		case a.err != nil:
 			failed = a.err
-		case found == nil:
-			found = a.frames
-		case !slices.EqualFunc(found, a.frames, sameFrame):
-			differ = true
+		default:
+			if given > 0 && !slices.EqualFunc(found, a.calls, sameFrame) {
+				differ = true
+			}
+			found = a.calls
+			given++
 		}
 	}
 	x.set(AlarmTraceDisagree, differ)
+	enough := given >= 2 || given == 1 && x.trustOne
 	switch {
 	case differ || malformed != nil: // never a guess
 		return hint, false, nil
-	case found != nil:
+	case enough:
 		x.set(AlarmTracesUnavailable, false)
+		x.set(AlarmTraceTooLarge, false)
 		return found, true, nil
 	case failed != nil:
 		return nil, false, fmt.Errorf("evm: trace: %w", failed)
+	case large != nil:
+		x.log.Error("alarm "+AlarmTraceTooLarge, "tx", hash)
+		x.set(AlarmTraceTooLarge, true)
+		return hint, false, nil
 	}
 	x.set(AlarmTracesUnavailable, true)
 	return hint, false, nil
 }
 
-func sameFrame(a, b Frame) bool {
-	return a.Type == b.Type && a.Contract == b.Contract && a.Reverted == b.Reverted && bytes.Equal(a.Input, b.Input)
-}
+func sameFrame(a, b Frame) bool { return a.Contract == b.Contract && bytes.Equal(a.Input, b.Input) }
 
 func (x *Tracer) transaction(ctx context.Context, hash common.Hash) (*types.Transaction, error) {
 	err := errors.New("no source")
@@ -189,72 +296,138 @@ func (x *Tracer) transaction(ctx context.Context, hash common.Hash) (*types.Tran
 	return nil, fmt.Errorf("evm: transaction of a claim: %w", err)
 }
 
-type rawFrame struct {
-	Type  string            `json:"type"`
-	From  *common.Address   `json:"from"`
-	To    *common.Address   `json:"to"`
-	Input *hexutil.Bytes    `json:"input"`
-	Error string            `json:"error"`
-	Calls []json.RawMessage `json:"calls"`
+// traceNode is what is known of a frame once it is read to its end.
+type traceNode struct {
+	from      *common.Address
+	calls     []Frame // of the vault, in it and under it
+	malformed string  // of it or under it; nothing under a failed frame counts
 }
 
-// parseTrace is the frames of a callTracer answer for tx, the outer call first and each before those it made.
-// Anything it does not understand is ErrBadData.
-func parseTrace(raw json.RawMessage, tx *types.Transaction) ([]Frame, error) {
-	bad := func(why string) ([]Frame, error) { return nil, fmt.Errorf("%w: trace: %s", ErrBadData, why) }
-	if len(raw) > maxTraceBytes {
-		return bad("too large")
-	}
-	if !json.Valid(raw) {
-		return bad("not JSON")
-	}
-	var out []Frame
-	var walk func(raw json.RawMessage, parent *Frame, depth int) error
-	walk = func(raw json.RawMessage, parent *Frame, depth int) error {
-		var f *rawFrame
-		if depth > maxTraceDepth || len(out) >= maxTraceFrames || json.Unmarshal(raw, &f) != nil || f == nil {
-			return errors.New("too deep, too long or not a frame")
+// parseTrace is the calls of vault that were not undone in a callTracer answer for tx, in order. Anything it does not
+// understand, outside a failed frame, is ErrBadData. The answer is read as it comes: a frame's type and error may
+// follow the calls it made.
+func parseTrace(dec *json.Decoder, tx *types.Transaction, vault common.Address) ([]Frame, error) {
+	var frame func(depth int) (traceNode, error)
+	frame = func(depth int) (out traceNode, err error) {
+		var f struct {
+			typ, errText string
+			to           *common.Address
+			input        *hexutil.Bytes
 		}
-		x := Frame{Type: f.Type, Reverted: f.Error != "" || parent != nil && parent.Reverted}
-		switch f.Type {
-		case "CALL", "STATICCALL", "DELEGATECALL", "CALLCODE":
-			if f.To == nil || f.Input == nil {
-				return errors.New("a call without its callee or input")
+		var froms []common.Address
+		if depth > maxTraceDepth {
+			return out, fmt.Errorf("%w: trace too deep", ErrBadData)
+		}
+		if err := delim(dec, '{'); err != nil {
+			return out, err
+		}
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return out, err
 			}
-			x.Contract, x.Input = *f.To, *f.Input
-		case "CREATE", "CREATE2", "SELFDESTRUCT":
-			if f.To != nil {
-				x.Contract = *f.To
+			var into any = new(json.RawMessage)
+			switch key {
+			case "type":
+				into = &f.typ
+			case "error":
+				into = &f.errText
+			case "from":
+				into = &out.from
+			case "to":
+				into = &f.to
+			case "input":
+				into = &f.input
+			case "calls":
+				if err := delim(dec, '['); err != nil {
+					return out, err
+				}
+				for dec.More() {
+					child, err := frame(depth + 1)
+					if err != nil {
+						return out, err
+					}
+					if child.from != nil {
+						froms = append(froms, *child.from)
+					}
+					out.calls = append(out.calls, child.calls...)
+					if child.malformed != "" {
+						out.malformed = child.malformed
+					}
+					if len(out.calls) > maxVaultCalls {
+						return out, fmt.Errorf("%w: trace with too many calls of the vault", ErrBadData)
+					}
+				}
+				if err := delim(dec, ']'); err != nil {
+					return out, err
+				}
+				continue
 			}
-			if f.Input != nil {
-				x.Input = *f.Input
+			if err := dec.Decode(into); err != nil {
+				return out, err
+			}
+		}
+		if err := delim(dec, '}'); err != nil {
+			return out, err
+		}
+		if f.errText != "" { // undone, and all under it
+			if depth == 0 {
+				return out, fmt.Errorf("%w: trace of a failed transaction", ErrBadData)
+			}
+			return traceNode{from: out.from}, nil
+		}
+		if f.to != nil && precompile(*f.to) || f.typ == "SELFDESTRUCT" {
+			return traceNode{}, nil
+		}
+		var callee common.Address
+		var input []byte
+		if f.to != nil {
+			callee = *f.to
+		}
+		if f.input != nil {
+			input = *f.input
+		}
+		switch f.typ {
+		case "CALL", "STATICCALL", "DELEGATECALL", "CALLCODE", "CREATE", "CREATE2":
+			if f.to == nil || f.input == nil {
+				out.malformed = "a frame without its callee or input"
 			}
 		default:
-			return errors.New("a frame of no known type")
+			out.malformed = "a frame of no known type"
 		}
-		if parent == nil {
-			if f.Type != "CALL" || tx.To() == nil || x.Contract != *tx.To() || !bytes.Equal(x.Input, tx.Data()) {
-				return errors.New("not the transaction asked for")
-			}
-		} else {
-			// the caller is the contract the frame above runs as
-			if f.From != nil && *f.From != parent.Contract {
-				return errors.New("a frame called from another contract")
-			}
-			if f.Type == "DELEGATECALL" || f.Type == "CALLCODE" {
-				x.Contract = parent.Contract
+		// the caller of a frame is the contract the one above runs as, which of a delegated call is not its callee
+		if f.typ != "DELEGATECALL" && f.typ != "CALLCODE" && slices.ContainsFunc(froms,
+			func(a common.Address) bool { return a != callee }) {
+			out.malformed = "a frame called from another contract"
+		}
+		if depth == 0 {
+			to, create := tx.To(), f.typ == "CREATE" || f.typ == "CREATE2"
+			if !bytes.Equal(input, tx.Data()) || to == nil && !create || to != nil && (f.typ != "CALL" || callee != *to) {
+				out.malformed = "not the transaction asked for"
 			}
 		}
-		out = append(out, x)
-		for _, child := range f.Calls {
-			if err := walk(child, &x, depth+1); err != nil {
-				return err
-			}
+		if f.typ == "CALL" && callee == vault {
+			out.calls = append([]Frame{{Type: "CALL", Contract: vault, Input: input}}, out.calls...)
 		}
-		return nil
+		return out, nil
 	}
-	if err := walk(raw, nil, 0); err != nil {
-		return bad(err.Error())
+	root, err := frame(0)
+	if err != nil {
+		if cutShort(err) {
+			err = fmt.Errorf("%w: trace cut short or not JSON", ErrBadData)
+		}
+		return nil, err
 	}
-	return out, nil
+	if root.malformed != "" {
+		return nil, fmt.Errorf("%w: trace: %s", ErrBadData, root.malformed)
+	}
+	if len(root.calls) > maxVaultCalls {
+		return nil, fmt.Errorf("%w: trace with too many calls of the vault", ErrBadData)
+	}
+	return root.calls, nil
+}
+
+// precompile says that a is one of the chain's built-in contracts (0x01 to 0x1ff).
+func precompile(a common.Address) bool {
+	return [18]byte(a[:18]) == [18]byte{} && a[18] <= 1 && (a[18] != 0 || a[19] != 0)
 }

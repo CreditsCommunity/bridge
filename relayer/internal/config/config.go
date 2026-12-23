@@ -115,6 +115,8 @@ type PolygonCfg struct {
 	PolygonWallet    string   `toml:"polygon_wallet"`
 	LogWindow        uint64   `toml:"log_window"`
 	MinSubmitterPOL  string   `toml:"min_submitter_pol"` // POL, decimal
+	// TrustOneTraceSource takes the trace of a single RPC: two that agree are needed otherwise.
+	TrustOneTraceSource bool `toml:"trust_one_trace_source"`
 }
 
 // KeysCfg describes key isolation.

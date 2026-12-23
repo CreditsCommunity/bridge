@@ -566,7 +566,7 @@ func (h Holder) Hold(ctx context.Context, d time.Duration) (until time.Time, unk
 	for {
 		a.mu.Lock()
 		w := a.wallets[h.wallet]
-		busy, changed := w.normal > 0 || w.reserved, a.changed
+		busy, changed := w.normal > 0 || w.reserved || w.pausing, a.changed
 		a.mu.Unlock()
 		if !busy {
 			break

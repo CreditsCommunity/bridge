@@ -128,7 +128,9 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 	}
 	// a history too long to read through in one go is answered by a read
 	overrun := !late && scanErr == nil && !found.Complete
-	// a new pause or unpause is among the newest rows and is read for at once; the rest of a flood can wait
+	// A new pause or unpause is among the newest rows and is read for at once; the rest of a flood can wait. So the
+	// state may be up to lateReadEvery old under a flood, by choice: refusing it then would let a cheap flood stop the
+	// bridge, and the contracts themselves refuse what a pause forbids.
 	slow := late && now-w.readMs >= lateReadEvery.Milliseconds()
 	if w.state == nil || len(triggers) > 0 || overrun || slow || w.owed {
 		w.owed = true

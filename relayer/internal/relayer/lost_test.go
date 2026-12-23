@@ -122,3 +122,30 @@ func TestHostilePeerDelaysNeitherTheStartNorTheOtherSubjects(t *testing.T) {
 		t.Fatal("signed", n, x.r.Alarms())
 	}
 }
+
+// A store that is not empty and carries no mark, with its own URL down at the start: what the index lists is unknown,
+// so nothing new is signed until it is read, and the reading is made again in the cycles.
+func TestIndexNotReadYetIsAsTheMark(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	claimed(t, g)
+	x := g.Nodes[0]
+	own := x.withOwn()
+	own.down.Store(true)
+	x.restart(t)
+	d := g.W.Deposit(user(2), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	x.cycles(t, 3)
+	key := strconv.FormatUint(d, 10)
+	if rec, ok, err := x.st.Cert(cert.Mint, key); err != nil || ok && rec.Sig != ([65]byte{}) {
+		t.Fatal("signed with the index not read", err, x.r.Alarms())
+	}
+	own.down.Store(false)
+	g.jump(t, time.Minute)
+	x.cycles(t, 3)
+	rec, ok, err := x.st.Cert(cert.Mint, key)
+	must(t, err)
+	if !ok || rec.Sig == ([65]byte{}) || x.alarm("store-lost") {
+		t.Fatal("not signed once it answers", x.r.Alarms())
+	}
+}

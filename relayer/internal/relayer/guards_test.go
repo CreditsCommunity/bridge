@@ -216,6 +216,11 @@ func TestEmptyStoreTakesItsClaimsFromItsOwnURL(t *testing.T) {
 	if !ok || got.ClaimHash != want.ClaimHash {
 		t.Fatal("not taken", ok, x.r.Alarms())
 	}
+	// its block is this node's, so signed-burn-removed covers it
+	b, err := g.W.Chain().Block(ctx, got.Seq)
+	if err != nil || len(got.BlockHash) == 0 || string(b.Hash) != string(got.BlockHash) {
+		t.Fatal("no block", got.Seq, err)
+	}
 }
 
 func TestWatchOnlyMakesNoRestartCheck(t *testing.T) {

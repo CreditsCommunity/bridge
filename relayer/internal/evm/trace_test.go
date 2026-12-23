@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -311,3 +313,95 @@ func TestRPCSourceTraceAnswers(t *testing.T) {
 
 // errPassing marks a case of an error that passes: the source is asked again.
 var errPassing = errors.New("passing")
+
+// traceServer answers debug_traceTransaction with write, and counts the requests.
+func traceServer(t *testing.T, write func(w http.ResponseWriter, r *http.Request)) (traceable, *atomic.Int32) {
+	t.Helper()
+	asked := new(atomic.Int32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		write(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	s, err := DialSource(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s.(traceable), asked
+}
+
+func readTrace(ctx context.Context, s traceable) ([]Frame, error) {
+	var out []Frame
+	err := s.TraceTransaction(ctx, common.Hash{1}, func(d *json.Decoder) (err error) {
+		out, err = parseTrace(d, traceTx, traceVault)
+		return err
+	})
+	return out, err
+}
+
+// What is not read is dropped as it comes; what is read has its own limit.
+func TestTraceValuesAreLimitedAndTheRestSkipped(t *testing.T) {
+	defer func(n int) { maxTraceValue = n }(maxTraceValue)
+	maxTraceValue = 1000
+	long := "0x" + strings.Repeat("ab", 2000)
+	for name, c := range map[string]struct {
+		result string
+		want   error
+	}{
+		"output":      {root(`"output":"`+long+`"`, `"revertReason":"a \" quote `+long+`"`), nil},
+		"other value": {root(`"logs":[{"data":"`+long+`","topics":["0x01"]}]`), nil},
+		"input":       {root(calls(frame("CALL", traceWrap, traceVault, long))), ErrTraceTooLarge},
+		"a long list": {root(`"logs":["` + long + `"]`), ErrTraceTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := traceServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + c.result + `}`))
+			})
+			if _, err := readTrace(context.Background(), s); !errors.Is(err, c.want) || (err == nil) != (c.want == nil) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A body that does not arrive in time is a trace too large to read, and it is asked for 3 times at most.
+func TestTraceThatDoesNotArriveInTime(t *testing.T) {
+	release := make(chan struct{})
+	s, asked := traceServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"calls":[`))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	defer close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := readTrace(ctx, s); !errors.Is(err, ErrTraceTooLarge) {
+		t.Fatal(err)
+	}
+	asked.Store(0)
+	x := tracer(false, slowSource{traceable: s}, slowSource{traceable: s})
+	x.timeout = 200 * time.Millisecond
+	for range 5 {
+		f, ok, alarms := ask2(t, x)
+		hinted(t, f, ok)
+		if !slices.Equal(alarms, []string{AlarmTraceTooLarge}) {
+			t.Fatal(alarms)
+		}
+	}
+	if n := asked.Load(); n != 6 { // two sources, three tries
+		t.Fatal("asked", n)
+	}
+}
+
+// slowSource is a traceServer's source with the transaction of the tests.
+type slowSource struct {
+	traceable
+	Source
+}
+
+func (slowSource) TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error) {
+	return traceTx, false, nil
+}

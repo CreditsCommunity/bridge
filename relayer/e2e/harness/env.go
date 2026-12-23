@@ -533,6 +533,13 @@ func (e *Env) enrol(ctx context.Context, i int, f *founder, me string) error {
 		NodeUser: me, SameUser: f.user == "", RPC: e.rpcURLs, Listen: fmt.Sprintf("127.0.0.1:%d", port),
 		PolygonWallet: f.evmWallet().Hex()}
 	f.spec.Vault, f.spec.VaultBlock = e.vaultHex(), e.deployAt
+	// after genesis a relayer replays the contracts, and its configuration is refused without the build to replay
+	if first := e.founders[0].spec; first.Jar != "" {
+		if f.spec.ReplayPort, err = freePort(); err != nil {
+			return err
+		}
+		f.spec.Jar, f.spec.JDK, f.spec.Classes = first.Jar, first.JDK, first.Classes
+	}
 	if err := e.writeConfig(i); err != nil {
 		return err
 	}

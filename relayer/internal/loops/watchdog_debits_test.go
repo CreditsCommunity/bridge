@@ -2,6 +2,7 @@ package loops_test
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -239,8 +240,7 @@ func TestDebitBeyondExchangeNeedsNoArchive(t *testing.T) {
 	}
 }
 
-// The fold goes on from Token's end of a difference, so that a second false debit is a range of its own; a Token that
-// stands below what was compared (a replaced block) makes it all be compared again.
+// The fold goes on from Token's end of a difference, so that a second false debit is a range of its own.
 func TestSecondFalseDebitIsARangeOfItsOwn(t *testing.T) {
 	t.Parallel()
 	x := newExchange(t, 3)
@@ -260,14 +260,6 @@ func TestSecondFalseDebitIsARangeOfItsOwn(t *testing.T) {
 	if got := x.badDebits(t); got != "0,3" {
 		t.Fatal(got)
 	}
-	e := x.Envs[0]
-	token := e.L.Ten.Token
-	e.L.Ten.Token = debitsEnd{token, func(end contracts.ChannelEnd) *contracts.ChannelEnd {
-		return &contracts.ChannelEnd{Channel: end.Channel, Role: end.Role}
-	}}
-	if got := x.badDebits(t); got != "" {
-		t.Fatal("kept over a replaced block", got)
-	}
 }
 
 func TestDebitsEndMissingIsAnError(t *testing.T) {
@@ -279,4 +271,124 @@ func TestDebitsEndMissingIsAnError(t *testing.T) {
 	if _, err := loops.RunWatchdog(ctx, e.L); err == nil || !strings.Contains(err.Error(), "no channel debits") {
 		t.Fatal(err)
 	}
+}
+
+// theft is a cluster whose relayer 0 has found a false debit.
+func theft(t *testing.T) *xcluster {
+	t.Helper()
+	x := newExchange(t, 3)
+	x.debits(t, 1)
+	x.settle(t)
+	x.falseDebit(t, 0, 0)
+	if got := x.badDebits(t); got != "0" {
+		t.Fatal("not found", got)
+	}
+	return x
+}
+
+// watch is one run of relayer 0's watchdog, after a replaced block where replaced: whether it lists a difference, and
+// its error.
+func (x *xcluster) watch(t *testing.T, replaced bool) (bool, error) {
+	t.Helper()
+	e := x.Envs[0]
+	e.refresh(t)
+	if replaced {
+		e.L.Health.LastUncertain = e.L.Health.Head
+	}
+	found, err := loops.RunWatchdog(ctx, e.L)
+	return slices.ContainsFunc(found, func(f loops.Failure) bool { return f.Check == "debit-record-differs" }), err
+}
+
+// endBefore is a Token end as it stood before any debit.
+func endBefore(end contracts.ChannelEnd) *contracts.ChannelEnd {
+	return &contracts.ChannelEnd{Channel: end.Channel, Role: end.Role}
+}
+
+// A node that lags, with no replaced block, takes nothing back.
+func TestLaggingAnswerKeepsTheTheft(t *testing.T) {
+	t.Parallel()
+	x := theft(t)
+	e := x.Envs[0]
+	token := e.L.Ten.Token
+	e.L.Ten.Token = debitsEnd{token, endBefore}
+	if found, err := x.watch(t, false); !found || err == nil || !strings.Contains(err.Error(), "went back") {
+		t.Fatal("after the lagging answer", found, err)
+	}
+	e.L.Ten.Token = token
+	if found, _ := x.watch(t, false); !found {
+		t.Fatal("gone")
+	}
+}
+
+// The block of the theft is replaced by an honest one: the range leaves once a new fold of its ids agrees, at depth.
+func TestTheftReplacedByACleanBlockClears(t *testing.T) {
+	t.Parallel()
+	x := theft(t)
+	e := x.Envs[0]
+	token := e.L.Ten.Token
+	ends, err := x.W.Exchange(0).Channels(ctx)
+	must(t, err)
+	e.L.Ten.Token = debitsEnd{token, func(end contracts.ChannelEnd) *contracts.ChannelEnd {
+		for _, s := range ends {
+			if s.Channel == "debits" {
+				end.Counter, end.Acc = s.Counter, s.Acc
+			}
+		}
+		return &end
+	}}
+	x.watch(t, true)
+	if got := x.badDebits(t); got != "0" {
+		t.Fatal("cleared before the depth", got)
+	}
+	x.W.AdvanceCreditsBlocks(deepBlocks)
+	if got := x.badDebits(t); got != "" {
+		t.Fatal("not cleared", got)
+	}
+	x.Envs[0].healthyDebits(t)
+}
+
+// healthyDebits is a run with no error of the debit comparison.
+func (e *env) healthyDebits(t *testing.T) {
+	t.Helper()
+	e.refresh(t)
+	if _, err := loops.RunWatchdog(ctx, e.L); err != nil && strings.Contains(err.Error(), "debit") {
+		t.Fatal(err)
+	}
+}
+
+// The block is replaced, the chain first shorter, by one with the same theft: the range is listed all along.
+func TestTheftReplacedByTheSameNeverClears(t *testing.T) {
+	t.Parallel()
+	x := theft(t)
+	e := x.Envs[0]
+	token := e.L.Ten.Token
+	e.L.Ten.Token = debitsEnd{token, endBefore}
+	if found, _ := x.watch(t, true); !found && x.ledgerBad(t) == 0 {
+		t.Fatal("forgotten when the chain was shorter")
+	}
+	e.L.Ten.Token = token
+	for range 3 {
+		x.watch(t, false)
+		if x.ledgerBad(t) == 0 {
+			t.Fatal("forgotten")
+		}
+		x.W.AdvanceCreditsBlocks(deepBlocks)
+	}
+	if got := x.badDebits(t); got != "0" {
+		t.Fatal(got)
+	}
+}
+
+// ledgerBad is how many ranges relayer 0's ledger lists.
+func (x *xcluster) ledgerBad(t *testing.T) int {
+	t.Helper()
+	raw, ok, err := x.Envs[0].Store.Report("watchdog/ledger")
+	must(t, err)
+	var l struct {
+		BadDebits map[string]json.RawMessage `json:"badDebits"`
+	}
+	if ok {
+		must(t, json.Unmarshal(raw, &l))
+	}
+	return len(l.BadDebits)
 }

@@ -213,3 +213,43 @@ func TestPauseReadsNothingWhileItWaits(t *testing.T) {
 		t.Fatal("no failure seen, or paused out of turn", e.L.Alarms, c.pauseKind())
 	}
 }
+
+// tokenPauses are the pauses of Token that succeeded: the contract accepts every one of an instant and counts each as
+// that wallet's pause for 7 days.
+func (c *wcluster) tokenPauses(t *testing.T) int {
+	t.Helper()
+	rows, err := c.W.Chain().ContractTxs(ctx, c.W.Address(cert.TargetToken), 0, 100)
+	must(t, err)
+	n := 0
+	for _, r := range rows {
+		if r.Method == "pause" && r.Succeeded() {
+			n++
+		}
+	}
+	return n
+}
+
+// A mint mismatch that all seven see in the same cycle, the escalation included: two pause, five keep theirs, and one
+// renews the full level in its last hour for as long as the mismatch lasts.
+func TestPausesOfAMintMismatchGoInOrder(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 7)
+	c.W.ForceMintConflict(0)
+	c.cycles(t, 4, all7...)
+	if n := c.tokenPauses(t); n != 2 || c.pauseKind() != 2 {
+		t.Fatal("after a minute:", n, "Token pauses, level", c.pauseKind())
+	}
+	for round, want := range []int{3, 4} {
+		until := c.W.PauseState().FullUntilMs
+		c.jump(t, time.Duration(until-c.W.NowMs())*time.Millisecond-time.Hour-2*time.Minute)
+		c.cycles(t, 2, all7...)
+		if n := c.tokenPauses(t); n != want-1 {
+			t.Fatal("renewal", round, "before the last hour:", n)
+		}
+		c.jump(t, 3*time.Minute)
+		c.cycles(t, 8, all7...)
+		if n := c.tokenPauses(t); n != want || c.pauseKind() != 2 || c.W.PauseState().FullUntilMs <= until {
+			t.Fatal("renewal", round, "in the last hour:", n, c.W.PauseState())
+		}
+	}
+}

@@ -73,7 +73,7 @@ func maliciousMinority(e *harness.Env) []Scenario {
 	return append(list,
 		Scenario{"false-burn-of-two", func(ctx context.Context) (string, error) { return falseBurnOfTwo(ctx, e, 4, 5) }},
 		Scenario{"false-credit-of-two", func(ctx context.Context) (string, error) {
-			return falseCreditOfTwo(ctx, e, 4, 5)
+			return falseCreditOfTwo(ctx, e, 3, 4, 5)
 		}},
 		// last: the faulted relayer pauses over its own wrong data, and the clock then goes past that pause
 		Scenario{"wrong-mint-of-one", func(ctx context.Context) (string, error) { return wrongMint(ctx, e, 5, 4) }},
@@ -305,8 +305,13 @@ func falseBurnOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, er
 	return fmt.Sprintf("withdrawal %d recorded as Token asked: %s to %s", id, w.Amount, w.To), noPause(ctx, e)
 }
 
-// falseCreditOfTwo: two relayers certify a credit of 500,000. Exchange takes Token's.
-func falseCreditOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, error) {
+// falseCreditOfTwo: two relayers certify a credit of 500,000. Exchange takes Token's. A relayer signs no credit that
+// Exchange has applied, and one just restarted is behind the others: so the honest relayer held stays stopped, three
+// true signatures being no majority, until the false one is there.
+func falseCreditOfTwo(ctx context.Context, e *harness.Env, held int, ids ...int) (string, error) {
+	if err := e.StopRelayer(held); err != nil {
+		return "", err
+	}
 	if err := restart(e, "false-cert=ExchangeCredit", ids...); err != nil {
 		return "", err
 	}
@@ -318,15 +323,18 @@ func falseCreditOfTwo(ctx context.Context, e *harness.Env, ids ...int) (string, 
 	if err != nil || !ok {
 		return "", fmt.Errorf("Token has no credit %d: %v", id, err)
 	}
+	if err := signedAnother(ctx, e, cert.ExchangeCredit, id, ids...); err != nil {
+		return "", err
+	}
+	if err := e.StartRelayer(held, "", ""); err != nil {
+		return "", err
+	}
 	applied, err := creditApplied(ctx, e, id)
 	if err != nil {
 		return "", err
 	}
 	if applied != asked.Amount {
 		return "", fmt.Errorf("Exchange applied %s for credit %d of %s", applied, id, asked.Amount)
-	}
-	if err := signedAnother(ctx, e, cert.ExchangeCredit, id, ids...); err != nil {
-		return "", err
 	}
 	return fmt.Sprintf("credit %d applied at %s, as Token holds it", id, applied), noPause(ctx, e)
 }

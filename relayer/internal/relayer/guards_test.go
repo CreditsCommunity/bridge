@@ -423,3 +423,26 @@ func TestPostsUnreadNothingIsSigned(t *testing.T) {
 		t.Fatal("signed with the posts not read", x.r.Alarms())
 	}
 }
+
+// A file signed by another key in this server's publish directory (a key that was changed) holds nothing up.
+func TestAnotherKeysFileInOurDirectoryIsNotOurs(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	x := g.Nodes[0]
+	g.W.Deposit(user(1), 100_000_000, 0)
+	g.jump(t, 30*time.Second)
+	g.Nodes[1].cycle(t)
+	theirs, ok, err := g.Nodes[1].pub.GetCert(cert.Mint, "0")
+	must(t, err)
+	if !ok {
+		t.Fatal("no file")
+	}
+	must(t, x.pub.PutCert(theirs))
+	x.restart(t)
+	x.cycles(t, 2)
+	mine, ok, err := x.st.Cert(cert.Mint, "0")
+	must(t, err)
+	if !ok || mine.Sig == ([65]byte{}) || x.alarm(loops.AlarmCertConflict) || x.alarm("store-lost") {
+		t.Fatal("not signed by itself", ok, x.r.Alarms())
+	}
+}

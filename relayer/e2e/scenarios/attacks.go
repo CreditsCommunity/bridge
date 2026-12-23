@@ -76,7 +76,7 @@ func maliciousMinority(e *harness.Env) []Scenario {
 			return falseCreditOfTwo(ctx, e, 3, 4, 5)
 		}},
 		// last: the faulted relayer pauses over its own wrong data, and the clock then goes past that pause
-		Scenario{"wrong-mint-of-one", func(ctx context.Context) (string, error) { return wrongMint(ctx, e, 5, 4) }},
+		Scenario{"wrong-mint-of-one", func(ctx context.Context) (string, error) { return wrongMint(ctx, e, 5, 3, 4) }},
 	)
 }
 
@@ -205,10 +205,13 @@ func signedAnother(ctx context.Context, e *harness.Env, t cert.Type, key uint64,
 
 // wrongMint: relayer i signs every Mint with one unit more. Mint takes the others'. The faulted relayer's watchdog
 // then differs from the chain and pauses, as any member may: one pause, which holds the mint order for 72 hours and
-// no longer. clean is a relayer still faulted from before.
-func wrongMint(ctx context.Context, e *harness.Env, i, clean int) (string, error) {
-	if err := restart(e, "", clean); err != nil {
-		return "", err
+// no longer. The held relayers stay stopped until the false Mint is signed, so that it is signed while the true one
+// has no majority; they come back without faults.
+func wrongMint(ctx context.Context, e *harness.Env, i int, held ...int) (string, error) {
+	for _, j := range held {
+		if err := e.StopRelayer(j); err != nil {
+			return "", err
+		}
 	}
 	if err := restart(e, "wrong-mint", i); err != nil {
 		return "", err
@@ -218,10 +221,15 @@ func wrongMint(ctx context.Context, e *harness.Env, i, clean int) (string, error
 	if err != nil {
 		return "", err
 	}
-	if err := e.WaitMinted(ctx, id); err != nil {
+	if err := signedAnother(ctx, e, cert.Mint, id, i); err != nil {
 		return "", err
 	}
-	if err := signedAnother(ctx, e, cert.Mint, id, i); err != nil {
+	for _, j := range held {
+		if err := e.StartRelayer(j, "", ""); err != nil {
+			return "", err
+		}
+	}
+	if err := e.WaitMinted(ctx, id); err != nil {
 		return "", err
 	}
 	honest, err := published(ctx, e, 0, cert.Mint, id)

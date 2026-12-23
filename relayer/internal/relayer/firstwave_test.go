@@ -150,11 +150,15 @@ func TestFirstWaveRefusedOnceBondsHasAGenesis(t *testing.T) {
 	x.change = firstWaveDeps
 	x.restart(t)
 	x.forget()
-	for name, f := range map[string]func() error{
-		"Cycle": func() error { return x.r.Cycle(ctx) },
-		"Run":   func() error { return x.r.Run(ctx) },
+	// in this order: Run closes the relayer when it ends
+	for _, c := range []struct {
+		name string
+		f    func() error
+	}{
+		{"Cycle", func() error { return x.r.Cycle(ctx) }},
+		{"Run", func() error { return x.r.Run(ctx) }},
 	} {
-		err := f()
+		name, err := c.name, c.f()
 		if !errors.Is(err, relayer.ErrFirstWaveAfterGenesis) || !strings.Contains(err.Error(), "contracts.token") ||
 			!strings.Contains(err.Error(), "contracts.gov") {
 			t.Fatal(name, err)

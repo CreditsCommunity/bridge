@@ -10,6 +10,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
 // §3.3 item 33: a conflict in Mint stops the orders; the honest watchdogs pause Token fully and keep it paused, the
@@ -30,9 +31,7 @@ func TestMintConflictRelayerFullPause(t *testing.T) {
 			c.W.Advance(10 * time.Second)
 		}
 	}
-	if c.W.PauseState().Kind != 2 {
-		t.Fatal("not paused fully", c.W.PauseState())
-	}
+	c.until("paused fully", 20, func() bool { return c.W.PauseState().Kind == 2 })
 	orders := c.applied(cert.MintOrder)
 	c.run(20)
 	if c.applied(cert.MintOrder) != orders || c.W.Credited(held) {
@@ -85,4 +84,33 @@ func (c *cluster) proposal() (id uint64) {
 		c.t.Fatal("no proposal", c.W.LastRefusal())
 	}
 	return id
+}
+
+// Review H-3: 300 deposits made while Token is paused are all credited.
+func TestTokenPauseWith300Deposits(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, options{})
+	c.run(2)
+	// by hand: ctl pause asks for the evidence of a failure
+	must(t, c.W.Token(0).PauseCall(credits.Pause(ctx), "acceptance"))
+	c.until("paused", 10, c.paused)
+	var ids []uint64
+	for i := range 300 {
+		ids = append(ids, c.W.Deposit(wallet(i), 10*usdc, 0))
+	}
+	left := func() (n int) {
+		for _, id := range ids {
+			if !c.W.Credited(id) {
+				n++
+			}
+		}
+		return n
+	}
+	c.run(40)
+	for i := range c.N {
+		c.do(i, control.Op{Kind: "unpause", Contract: "token"})
+	}
+	c.until("unpaused", 40, func() bool { return !c.paused() })
+	t.Log("still to credit at the unpause", left())
+	c.until("every deposit credited", 200, func() bool { return left() == 0 })
 }

@@ -123,20 +123,43 @@ func (g *governance) votes(ctx context.Context, e *harness.Env) (string, error) 
 	if g.applicant, err = e.Apply(ctx); err != nil {
 		return "", err
 	}
+	voted, decided := 0, false
 	for i := range e.Relayers {
 		if _, err := e.Ctl(ctx, i, "vote", "proposal", strconv.FormatUint(g.proposal, 10), "yes"); err != nil {
 			return "", err
 		}
-		// the applicant's record reaches Tally by a RelayerStatus: until then a vote is refused
+		// the applicant's record reaches Tally by a RelayerStatus: until then a vote is refused; after the vote that
+		// makes the rule hold, Tally takes no more
 		err := e.Wait(ctx, 8*time.Minute, "Tally to take a vote for the application", func() (bool, error) {
-			_, err := e.Ctl(ctx, i, "vote", "application", strconv.FormatUint(g.applicant, 10), "yes")
+			a, ok, err := e.Ten.Tally.Application(ctx, g.applicant)
+			if err != nil {
+				return false, err
+			}
+			if decided = ok && a.Decided != 0; decided {
+				return true, nil
+			}
+			_, err = e.Ctl(ctx, i, "vote", "application", strconv.FormatUint(g.applicant, 10), "yes")
+			if err == nil {
+				voted++
+			}
 			return err == nil, err
 		})
 		if err != nil {
 			return "", err
 		}
 	}
-	return fmt.Sprintf("proposal %d and application %d voted by the founders", g.proposal, g.applicant), nil
+	if !decided {
+		a, _, err := e.Ten.Tally.Application(ctx, g.applicant)
+		if err != nil {
+			return "", err
+		}
+		decided = a.Decided != 0
+	}
+	if !decided {
+		return "", fmt.Errorf("application %d is not decided after %d yes votes", g.applicant, voted)
+	}
+	return fmt.Sprintf("proposal %d voted by the founders; application %d passed with %d of them", g.proposal,
+		g.applicant, voted), nil
 }
 
 // execute has the passed proposal executed: its decision and the vote's outcome are then certified and applied.
@@ -319,31 +342,52 @@ func books(ctx context.Context, e *harness.Env, stopped int) (string, error) {
 		"running relayer; timed reads within %d", nonce, supply, channels, timedReadsPerDay), nil
 }
 
-// applied counts the certificates of each published type that a contract has applied.
-func applied(ctx context.Context, e *harness.Env) (map[cert.Type]int, map[cert.Type][]string, error) {
-	published, err := e.Published()
-	if err != nil {
-		return nil, nil, err
-	}
+// certDone is a contract's getCertDone.
+type certDone func(ctx context.Context, target cert.Target, t cert.Type, key string) (string, error)
+
+// appliedOf counts, by type, the published certificates that one of their targets has applied.
+func appliedOf(ctx context.Context, published map[cert.Type]map[string]cert.Fact, done certDone) (map[cert.Type]int,
+	error) {
 	n := map[cert.Type]int{}
-	if _, ok, err := e.Ten.Registry.Genesis(ctx); err != nil {
-		return nil, nil, err
-	} else if ok {
-		n[cert.Genesis]++
-	}
-	for t, keys := range published {
-		for _, key := range keys {
-			for target := cert.TargetToken; target <= cert.TargetRewards && t != cert.Genesis; target++ {
-				cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
+	for t, facts := range published {
+		for key, fact := range facts {
+			if t == cert.Genesis {
+				continue
+			}
+			// only the targets of the type: the others refuse its name
+			for _, target := range cert.Targets(fact) {
+				state, err := done(ctx, target, t, key)
 				if err != nil {
-					return nil, nil, fmt.Errorf("getCertDone %s %s on %s: %w", t.Name(), key, target, err)
+					return nil, fmt.Errorf("getCertDone %s %s on %s: %w", t.Name(), key, target, err)
 				}
-				if cd.State != "none" {
+				if state != "none" {
 					n[t]++
 					break
 				}
 			}
 		}
+	}
+	return n, nil
+}
+
+// applied counts the certificates of each published type that a contract has applied.
+func applied(ctx context.Context, e *harness.Env) (map[cert.Type]int, map[cert.Type]map[string]cert.Fact, error) {
+	published, err := e.Published()
+	if err != nil {
+		return nil, nil, err
+	}
+	n, err := appliedOf(ctx, published, func(ctx context.Context, target cert.Target, t cert.Type, key string) (string,
+		error) {
+		cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
+		return cd.State, err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, ok, err := e.Ten.Registry.Genesis(ctx); err != nil {
+		return nil, nil, err
+	} else if ok {
+		n[cert.Genesis]++
 	}
 	return n, published, nil
 }

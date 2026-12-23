@@ -42,13 +42,13 @@ func accept(t *testing.T, e *env, check string, id uint64) loops.Incident {
 	return i
 }
 
-// otherRecord is Custody showing one record with another address.
-type otherRecord struct {
+// alteredRecord is Custody showing one record with another address.
+type alteredRecord struct {
 	contracts.Custody
 	id uint64
 }
 
-func (o otherRecord) Withdrawal(ctx context.Context, id uint64) (contracts.Withdrawal, bool, error) {
+func (o alteredRecord) Withdrawal(ctx context.Context, id uint64) (contracts.Withdrawal, bool, error) {
 	w, ok, err := o.Custody.Withdrawal(ctx, id)
 	if id == o.id {
 		w.To = common.HexToAddress("0x8888888888888888888888888888888888888888")
@@ -68,7 +68,7 @@ func TestAcceptedBurnRecordLetsSigningGoOn(t *testing.T) {
 	}
 	i := accept(t, e, "burn-record-differs", first)
 	seen := strings.Join(values(i), " ")
-	if !strings.Contains(seen, "9999999999999999999999999999999999999999") || !strings.Contains(seen, "10") ||
+	if !strings.Contains(seen, "9999999999999999999999999999999999999999") || !strings.Contains(seen, "amount 9950000") ||
 		i.FirstSeenMs == 0 {
 		t.Fatalf("%+v", i)
 	}
@@ -90,7 +90,8 @@ func TestAcceptedBurnRecordLetsSigningGoOn(t *testing.T) {
 		Registry: c.W.Bridge(), NodeWallet: c.W.Identities[4].NodeWallet})
 	must(t, err)
 	t.Cleanup(func() { st.Close() })
-	e.Store, e.L.Store = st, st
+	e.Store = st
+	e.start(t)
 	list, err := loops.Incidents(e.L)
 	must(t, err)
 	if len(list) != 1 || !list[0].Accepted || list[0].Reason != "colluders removed" || list[0].AcceptedAtMs == 0 {
@@ -101,7 +102,7 @@ func TestAcceptedBurnRecordLetsSigningGoOn(t *testing.T) {
 
 	// the same id with other values fails again
 	real := e.L.Ten.Custody
-	e.L.Ten.Custody = otherRecord{real, first}
+	e.L.Ten.Custody = alteredRecord{real, first}
 	c.judged(t, e)
 	if !slices.Contains(checksOf(t, e), "burn-record-differs") {
 		t.Fatal("other values were accepted", e.L.Alarms)
@@ -217,6 +218,7 @@ func TestQueuedUnknownClaimIsNeverAccepted(t *testing.T) {
 	c := newWithdrawals(t, 3, 3000*usd)
 	c.judged(t, c.Envs...)
 	claim := eip712.Claim{WithdrawalID: 7, To: evmUser, Amount: newBig(1_500_000_000)}
+	c.W.SetVaultCap(100_000_000_000, 1_000_000_000) // above the daily cap: queued
 	must(t, c.W.Claim(claim, c.W.SignClaim(claim, 0, 1, 2)))
 	c.finalize()
 	e := c.Envs[0]

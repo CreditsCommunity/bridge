@@ -16,6 +16,8 @@ type API interface {
 	Status(ctx context.Context) (Status, error)
 	Pending(ctx context.Context) (Pending, error)
 	Alignment(ctx context.Context) ([]loops.Alignment, error)
+	// Incidents are the watchdog's findings that can be accepted, and the acceptances.
+	Incidents(ctx context.Context) ([]loops.Incident, error)
 	Prepare(ctx context.Context, op Op) (Plan, error)
 	// Execute runs a prepared plan once. walletSig is the Polygon wallet's signature of its TypedData, if it has one.
 	Execute(ctx context.Context, planID string, walletSig []byte) (Result, error)
@@ -26,7 +28,8 @@ type Op struct {
 	// Kind is pause, unpause, vote-application, vote-proposal, propose, execute, attach-reserve-list, deliver-cs,
 	// leave, withdraw-bond, withdraw-bond-deposit, release-excess-bond, lock-bond, set-return, rotate-signer,
 	// set-signature-url, cancel-application, appeal, return-slash, sign-whitelist, sign-founder-removal,
-	// sign-founder-removal-cancel, resend, why, prove-false-claim, wallet-hold or wallet-release.
+	// sign-founder-removal-cancel, resend, why, prove-false-claim, wallet-hold, wallet-release,
+	// accept-incident or undo-incident.
 	Kind string
 	// ID is the application, proposal or slash.
 	ID                          uint64
@@ -38,6 +41,8 @@ type Op struct {
 	Payload                     string
 	Keys, Members               []string        // resend: channel keys, none for all missing; members: addresses or signatures
 	Evidence                    json.RawMessage // nil: the watchdog runs now
+	// Check and ID name the incident to accept or take back, Reason why.
+	Check, Reason string
 }
 
 // Plan is what Execute would do.
@@ -108,6 +113,8 @@ type Status struct {
 	LastCycleMs                      int64
 	// WalletHeldUntilMs is the end of the operator's hold of the node wallet, 0 when there is none.
 	WalletHeldUntilMs int64
+	// Incidents are the findings the operator has accepted.
+	Incidents []loops.Incident
 	// Unread are the parts that could not be read.
 	Unread []string
 }

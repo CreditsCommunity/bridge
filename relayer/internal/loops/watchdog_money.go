@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mr-tron/base58"
+
 	"github.com/CreditsCommunity/bridge/relayer/internal/archive"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -215,10 +217,10 @@ func (r *wdRun) checkCustody(ctx context.Context) ([]Failure, error) {
 	r.custody = err == nil
 	err = errors.Join(err, r.rereadBurns(ctx))
 	var details map[string]string
-	if len(r.l.BadBurns) > 0 {
-		details = map[string]string{"ids": idList(r.l.BadBurns)}
-		for id, why := range r.l.BadBurns {
-			details[dec(id)] = why
+	if bad := unaccepted(r, "burn-record-differs", r.l.BadBurns); len(bad) > 0 {
+		details = map[string]string{"ids": idList(bad)}
+		for id := range bad {
+			details[dec(id)] = r.l.BadBurns[id]
 		}
 	}
 	out, verr := r.verdictAt("burn-record-differs", true, details)
@@ -257,7 +259,7 @@ func (r *wdRun) ingest(ctx context.Context) error {
 				if !ok {
 					return fmt.Errorf("loops: watchdog: Custody record %d is not shown", id)
 				}
-				r.bad(id, "no burn request", w)
+				r.bad(id, "no burn request: "+recordText(w), w)
 				r.l.NextRecord = id + 1
 				continue
 			}
@@ -273,7 +275,7 @@ func (r *wdRun) ingest(ctx context.Context) error {
 				}
 			}
 			if !asRequested(w, b) {
-				r.bad(id, "differs from the burn request", w)
+				r.bad(id, differs(w, b), w)
 			} else {
 				r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
 			}
@@ -281,6 +283,19 @@ func (r *wdRun) ingest(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// recordText and requestText are what an operator reads of a false record, and what its acceptance names.
+func recordText(w contracts.Withdrawal) string {
+	return fmt.Sprintf("record kind %d from %s to %s amount %d creditsTo %s fallback %s hash %s", w.Kind,
+		base58.Encode(w.From[:]), w.To.Hex(), int64(w.Amount), base58.Encode(w.CreditsTo[:]), w.Fallback.Hex(),
+		hexHash(w.Hash))
+}
+
+func differs(w contracts.Withdrawal, b contracts.BurnRecord) string {
+	return fmt.Sprintf("differs from the burn request: %s; request kind %d from %s to %s amount %d creditsTo %s "+
+		"fallback %s", recordText(w), b.Kind, base58.Encode(b.From[:]), b.To.Hex(), int64(b.Amount),
+		base58.Encode(b.CreditsTo[:]), b.Fallback.Hex())
 }
 
 // asRequested says whether Custody's record is Token's burn request.
@@ -318,6 +333,14 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 		if !ok {
 			continue
 		}
+		burns, err := e.Ten.Token.NextWithdrawalID(ctx)
+		if err != nil {
+			return err
+		}
+		if id >= burns {
+			r.l.BadBurns[id] = "no burn request: " + recordText(w)
+			continue
+		}
 		b, err := r.burnOf(ctx, id)
 		if err != nil {
 			return err
@@ -327,6 +350,8 @@ func (r *wdRun) rereadBurns(ctx context.Context) error {
 			if _, open := r.l.Open[id]; open {
 				r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
 			}
+		} else {
+			r.l.BadBurns[id] = differs(w, b)
 		}
 	}
 	return nil
@@ -360,9 +385,7 @@ func (r *wdRun) rereadClaims(ctx context.Context) error {
 // bad keeps a Custody record that has no matching request; it stays in I1, as the vault would pay it.
 func (r *wdRun) bad(id uint64, why string, w contracts.Withdrawal) {
 	r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
-	if len(r.l.BadBurns) < wdBad {
-		r.l.BadBurns[id] = why
-	}
+	keep(r.l.BadBurns, id, why, r.accepted("burn-record-differs"))
 }
 
 // claims takes up the vault's claim events up to the finalized block final.
@@ -410,9 +433,7 @@ func (r *wdRun) claim(ev evm.ClaimEvent) {
 }
 
 func (r *wdRun) badClaim(id uint64, c claimBad) {
-	if len(r.l.BadClaims) < wdBad {
-		r.l.BadClaims[id] = c
-	}
+	keep(r.l.BadClaims, id, c, r.accepted("unknown-claim"))
 }
 
 // checkI1 is I1, and the claims and queued claims of the vault against Custody's records. The readings are taken in
@@ -533,9 +554,11 @@ func (r *wdRun) checkI1(ctx context.Context) ([]Failure, error) {
 	case len(out) > 0:
 		r.invariant = InvariantViolated
 	}
-	claims := map[uint64]bool{}
-	for id := range r.l.BadClaims {
-		claims[id] = true
+	claims := unaccepted(r, "unknown-claim", r.l.BadClaims)
+	if r.invariant != InvariantHolds { // an accepted loss holds only while it is covered
+		for id := range r.l.BadClaims {
+			claims[id] = true
+		}
 	}
 	f, err = r.verdictIDs("unknown-claim", claims, 0, idDetails("ids"))
 	out, errs = append(out, f...), append(errs, err)
@@ -728,8 +751,8 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		errs = append(errs, err)
 	}
 	for _, m := range open {
-		if m.Minted != m.Own && len(r.l.BadMints) < wdBad {
-			r.l.BadMints[m.DepositID] = badMint{m.Minted, m.Own}
+		if m.Minted != m.Own {
+			keep(r.l.BadMints, m.DepositID, badMint{m.Minted, m.Own}, r.accepted("mint-hash"))
 		}
 	}
 	window, err := e.Ten.Mint.Window(ctx)
@@ -743,6 +766,8 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	if u := r.h.LastUncertain; u != r.l.MintUncertain {
 		r.l.GoodMints, r.l.MintReads, r.l.MintUncertain = nil, nil, u
 	}
+	// an accepted one is passed by the cursor and still read, so that a change of it is seen
+	accepted := r.accepted("mint-hash")
 	// the ids that may have been minted, read before the deposits they are compared with
 	records := map[uint64]contracts.MintRecord{}
 	fresh := map[uint64]bool{} // read now, not remembered
@@ -776,6 +801,11 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		if g, good := r.l.GoodMints[id]; good {
 			records[id] = contracts.MintRecord{ID: id, Status: 1, Hash: g.Hash}
 		} else if !fresh[id] {
+			due = append(due, id)
+		}
+	}
+	for _, id := range sortedKeys(r.l.BadMints) {
+		if id < cursor {
 			due = append(due, id)
 		}
 	}
@@ -835,9 +865,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		case rec.Status == 1:
 			if rec.Hash != own {
 				delete(r.l.GoodMints, id)
-				if len(r.l.BadMints) < wdBad {
-					r.l.BadMints[id] = badMint{rec.Hash, own}
-				}
+				keep(r.l.BadMints, id, badMint{rec.Hash, own}, accepted)
 			} else {
 				delete(r.l.BadMints, id)
 				if judged && fresh[id] && haveDeep && rec.TimeMs <= deep {
@@ -859,13 +887,11 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 					r.l.Unverified = r.l.Unverified[max(0, len(r.l.Unverified)-wdBad):]
 				}
 			case h != own:
-				if len(r.l.BadMints) < wdBad {
-					r.l.BadMints[id] = badMint{h, own}
-				}
+				keep(r.l.BadMints, id, badMint{h, own}, accepted)
 			}
 		}
 		// a record that is not yet deep stays in the walk: a replaced block can still change it
-		if _, kept := r.l.GoodMints[id]; id == next && id < below && judged && (rec.Status != 1 || kept) {
+		if _, kept := r.l.GoodMints[id]; id == next && id < below && judged && (rec.Status != 1 || kept || accepted[id]) {
 			next = id + 1
 		}
 	}
@@ -893,7 +919,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		}
 	}
 	for id := range r.l.Deposits {
-		if id < next {
+		if _, bad := r.l.BadMints[id]; id < next && !bad {
 			delete(r.l.Deposits, id)
 		}
 	}
@@ -908,10 +934,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 			delete(r.l.BadMints, id) // the block that held the other data was replaced
 		}
 	}
-	bad := map[uint64]bool{}
-	for id := range r.l.BadMints {
-		bad[id] = true
-	}
+	bad := unaccepted(r, "mint-hash", r.l.BadMints)
 	a, err1 := r.verdictIDs(checkBeyond, r.l.Beyond, polygonWait, func(ids map[uint64]bool) map[string]string {
 		return map[string]string{"depositIds": idList(ids), "nextDepositId": dec(values.NextDepositID)}
 	})
@@ -1074,9 +1097,7 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 			errs = append(errs, err)
 			continue
 		case why != "":
-			if len(r.l.BadSlash) < wdBad {
-				r.l.BadSlash[id] = why
-			}
+			keep(r.l.BadSlash, id, why, r.accepted("fabricated-slash"))
 		case matched: // only a record read that matches clears it: one not shown stays bad
 			delete(r.l.BadSlash, id)
 		}
@@ -1086,10 +1107,10 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 		}
 	}
 	var details map[string]string
-	if len(r.l.BadSlash) > 0 {
-		details = map[string]string{"slashIds": idList(r.l.BadSlash)}
-		for id, why := range r.l.BadSlash {
-			details[dec(id)] = why
+	if bad := unaccepted(r, "fabricated-slash", r.l.BadSlash); len(bad) > 0 {
+		details = map[string]string{"slashIds": idList(bad)}
+		for id := range bad {
+			details[dec(id)] = r.l.BadSlash[id]
 		}
 	}
 	out, verr := r.verdictAt("fabricated-slash", true, details)
@@ -1107,7 +1128,8 @@ func (r *wdRun) matchSlash(ctx context.Context, id, recorded uint64) (why string
 	}
 	falseID := uint64(s.FalseID)
 	about := func(what string) string {
-		return "falseId " + dec(falseID) + ", signer " + s.Signer.Hex() + ": " + what
+		return fmt.Sprintf("falseId %d, signer %s, prover %x, slashed at %d: %s", falseID, s.Signer.Hex(), s.Prover,
+			s.SlashedAt, what)
 	}
 	if falseID >= recorded {
 		return about("Custody never recorded it"), false, nil
@@ -1131,7 +1153,8 @@ func (r *wdRun) matchSlash(ctx context.Context, id, recorded uint64) (why string
 		rec = *a.FalseClaim
 	}
 	if rec.Signer != s.Signer || rec.Prover != s.Prover || rec.ProvedAt > s.SlashedAt {
-		return about("another record: signer " + rec.Signer.Hex()), false, nil
+		return about(fmt.Sprintf("another record: signer %s, prover %x, proved at %d", rec.Signer.Hex(), rec.Prover,
+			rec.ProvedAt)), false, nil
 	}
 	return "", true, nil
 }

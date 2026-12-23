@@ -99,6 +99,12 @@ func (c *Client) Alignment(ctx context.Context) (out []loops.Alignment, err erro
 	return out, err
 }
 
+// Incidents implements API.
+func (c *Client) Incidents(ctx context.Context) (out []loops.Incident, err error) {
+	err = c.call(ctx, http.MethodGet, "incidents", nil, &out)
+	return out, err
+}
+
 // Prepare implements API.
 func (c *Client) Prepare(ctx context.Context, op Op) (out Plan, err error) {
 	err = c.call(ctx, http.MethodPost, "prepare", prepareRequest{op}, &out)

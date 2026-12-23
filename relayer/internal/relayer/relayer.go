@@ -412,7 +412,7 @@ func (r *Relayer) wire() {
 		if e.Vault == nil {
 			return nil
 		}
-		return loops.PauseStep(ctx, e, true)
+		return loops.Repause(ctx, e)
 	})
 	// SubmitterStep without a finalized block does only what a pause needs
 	r.prepare = r.guardStep("PausePrepare", func(ctx context.Context, e *loops.Env) error {

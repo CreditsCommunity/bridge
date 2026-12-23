@@ -991,6 +991,15 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - Catching up (records, claim events, deposits, mints, slashes) is resumed at the next run from the store.
 - A pause is Token's `pause("watchdog:<check>")` and the vault's `Pause` signature. A critical failure also makes a
   pause another relayer started a full one; while Mint is in `mismatch` the full level is renewed in its last hour.
+- Critical pauses go in turn (spec 8.9, D16; `pauseorder.go`), so that relayers that see a failure in the same cycle do
+  not all spend their one pause in seven days. Per chain, the members that can still pause (not banned, no pause of
+  their own in the last seven days or in this episode) are sorted by keccak256(node wallet, UTC day). As many as bring
+  the chain to the full level pause at once; each later rank waits 30 s more from its own first sight of the need, 2
+  minutes at most, returning from the step meanwhile. A wait is kept in the store: neither a restart nor a further
+  failure starts it again. What cannot be read makes a relayer first. Token's turn goes by the state `Refresh` read, the
+  vault's by the finalized block; after waiting, a pause seen only in the latest block is waited for until the next
+  finalized one. A pause that is not critical, and `ctl pause`, have no order. No vault pause is signed while the vault
+  is paused in full.
 - A source record not relayed only alarms (`relay-lag` with channel, key and age): plain after 1 h, critical after
   24 h. It never pauses and never stops signing: lateness loses no money (I1, `i23` and the mint, order, claim and
   slash checks see money), a pause does not cure it, and outsiders can cause it.

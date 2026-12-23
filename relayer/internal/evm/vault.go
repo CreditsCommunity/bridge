@@ -277,6 +277,15 @@ func (r *vaultReader) Paused(ctx context.Context, block uint64) (bool, bool, err
 	return paused, full, nil
 }
 
+// PausedLatest is Paused at the latest block every source has: not final, so never a fact to act on alone.
+func (r *vaultReader) PausedLatest(ctx context.Context) (bool, bool, error) {
+	block, err := r.m.CommonLatest(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	return r.Paused(ctx, block)
+}
+
 func (r *vaultReader) MigrationTime(ctx context.Context, block uint64) (uint64, error) {
 	return call[uint64](ctx, r, block, "migrationTime")
 }

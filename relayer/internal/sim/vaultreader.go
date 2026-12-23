@@ -139,6 +139,14 @@ func (r vaultReader) Paused(_ context.Context, block uint64) (paused, full bool,
 	return paused, full, err
 }
 
+// PausedLatest reads the pause in the latest block, not yet final.
+func (r vaultReader) PausedLatest(context.Context) (paused, full bool, err error) {
+	r.w.mu.Lock()
+	defer r.w.mu.Unlock()
+	s := &r.w.vault.state
+	return s.paused, s.paused && int64(r.w.polyTime(r.w.polyHead())) < s.fullUntil, nil
+}
+
 func (r vaultReader) MigrationTime(_ context.Context, block uint64) (v uint64, err error) {
 	err = r.read(block, func(s *vaultState) { v = uint64(s.migrationTime) })
 	return v, err

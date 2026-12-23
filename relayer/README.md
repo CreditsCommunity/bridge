@@ -1184,9 +1184,9 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 
 **One allocator.** Every transaction of the node wallet (certificates, attestations, digests, votes, CS delivery,
 pauses, the paid reads, the setup commands) goes through `credits.Node.Send`. Up to `credits.max_in_flight` (8; 1
-sends one after the other) are in flight at once, plus one place that only Token's emergency pause and the read it
-needs take. A call also waits while the node wallet's balance does not cover the max fees and amounts of those in
-flight and one max fee more.
+sends one after the other) are in flight at once, plus one place for the urgent calls (the reads Token's emergency
+pause needs) and one that only the pause itself takes. A call also waits while the node wallet's balance does not
+cover the max fees and amounts of those in flight and two max fees more.
 
 **Inner ids.** The relayer uses only multiples of 16: the next is the first above the chain's last id and every
 recorded one. A wallet program takes the last id plus one, so it does not collide. Id, contract, method and content

@@ -7,6 +7,7 @@ package acceptance_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"math/big"
@@ -22,10 +23,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
@@ -128,6 +132,9 @@ func (x *node) config() config.Config {
 	c.Polygon.ChainID, c.Polygon.Vault = w.ChainID(), w.VaultAddress().Hex()
 	c.Polygon.VaultDeployBlock = deployBlock
 	c.Publish.Dir, c.Publish.PublicURL = filepath.Join(x.dir, "pub"), url(x.i)
+	keys := filepath.Join(x.dir, "keys")
+	must(t, os.MkdirAll(keys, 0o700))
+	c.Keys = config.KeysCfg{Dir: keys, NodeDataDir: x.dir, InsecureSameUser: true}
 	return c
 }
 
@@ -266,6 +273,26 @@ func (c *cluster) dump() {
 	}
 }
 
+// publishFirst cycles only the relayers ids until each publishes a claim: the others then find the claims when they
+// first read their peers' indexes (they read one once an hour).
+func (c *cluster) publishFirst(ids ...int) {
+	c.t.Helper()
+	for range 4 {
+		for _, i := range ids {
+			c.N[i].cycle()
+		}
+		c.W.Advance(round)
+	}
+	for _, i := range ids {
+		list, err := c.N[i].pub.ClaimIndex()
+		must(c.t, err)
+		if len(list) == 0 {
+			c.dump()
+			c.t.Fatalf("relayer %d published no claim", i)
+		}
+	}
+}
+
 // ---- what a scenario reads ----------------------------------------------------------------------
 
 // applied counts the relays (Mint: mint calls) of type ty that a contract applied.
@@ -349,6 +376,54 @@ func (c *cluster) pay(id uint64) error {
 		sigs = append(sigs, [65]byte(hexutil.MustDecode(x.Signature)))
 	}
 	return c.W.Claim(claim, sigs)
+}
+
+// do is the operator of relayer i: it prepares op on the control service and executes it, signing with the Polygon
+// wallet what the plan asks to be signed.
+func (c *cluster) do(i int, op control.Op) control.Result {
+	c.t.Helper()
+	s := control.NewService(c.N[i].r, control.Options{})
+	p, err := s.Prepare(ctx, op)
+	must(c.t, err)
+	var sig []byte
+	if len(p.TypedData) > 0 {
+		var td apitypes.TypedData
+		must(c.t, json.Unmarshal(p.TypedData, &td))
+		hash, _, err := apitypes.TypedDataAndHash(td)
+		must(c.t, err)
+		signed, err := c.W.Identities[i].Wallet.SignDigest([32]byte(hash))
+		must(c.t, err)
+		sig = signed[:]
+	}
+	r, err := s.Execute(ctx, p.ID, sig)
+	must(c.t, err)
+	if r.Refusal != nil {
+		c.t.Fatalf("relayer %d, %s: refused %+v (%s)", i, op.Kind, r.Refusal, c.W.LastRefusal())
+	}
+	return r
+}
+
+// slashByHand proves a claim that relayer of signed for a payment Custody never recorded and relays its FalseClaim
+// with the signature of every relayer, of's too.
+func (c *cluster) slashByHand(of int) {
+	c.t.Helper()
+	to := c.W.Identities[0].Submitter.Address()
+	id := uint64(1000 + of)
+	claim := eip712.Claim{WithdrawalID: id, To: to, Amount: big.NewInt(1)}
+	falseID, err := c.W.Custody(0).ProveFalseSignature(ctx, contracts.Proof{ID: id, To: to, Amount: 1,
+		Sig: c.W.SignClaim(claim, of)[0]})
+	must(c.t, err)
+	rec, ok, err := c.W.Custody(0).FalseClaim(ctx, falseID)
+	must(c.t, err)
+	if !ok {
+		c.t.Fatal("no false claim", falseID)
+	}
+	all := make([]int, len(c.N))
+	for i := range all {
+		all[i] = i
+	}
+	_, err = c.W.Bonds(0).Relay(ctx, c.W.Sign(rec.Fact(), all...))
+	must(c.t, err)
 }
 
 // ---- peers and logs -----------------------------------------------------------------------------

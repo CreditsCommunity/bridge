@@ -21,6 +21,10 @@ const (
 	maxHistoryPages  = 100  // past this a timed read is made instead of scanning further
 	giveUpBlocks     = 1000 // a call without a sure outcome this long is passed (as publish.PostScan's posts)
 
+	scanLimit = 2 * time.Second // PauseSource.ScanLimit when it sets none
+	// lateReadEvery is the pace of the paid reads made only because the history is not read in time
+	lateReadEvery = time.Minute
+
 	firstBackoff = time.Minute // after a paid read that failed, doubling
 	maxBackoff   = 15 * time.Minute
 )
@@ -36,6 +40,8 @@ type History = credits.History
 type PauseSource struct {
 	Address [32]byte
 	History History
+	// ScanLimit bounds the reading of the history before a paid read is made instead; 0 is 2 s.
+	ScanLimit time.Duration
 	// Members are the node wallets of Token's copy.
 	Members func(context.Context) ([][32]byte, error)
 	// Read is the paid getPause.
@@ -55,6 +61,7 @@ type PauseWatch struct {
 	held    map[credits.TxID]bool
 	members map[[32]byte]bool // of the last reading
 	owed    bool              // a read was called for and has not succeeded
+	readMs  int64             // the node's time at the last paid read
 	// after failed paid reads
 	failures  int
 	retryAtMs int64
@@ -85,7 +92,19 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 			(r.Succeeded() || members[r.Source] || w.members[r.Source] || w.held[r.ID])
 	}
 	// The history is read before the state: a call landing in between is found at the next cycle.
-	found, scanErr := scanner.Scan(ctx, w.pos, math.MaxInt64)
+	limit := src.ScanLimit
+	if limit == 0 {
+		limit = scanLimit
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, limit)
+	found, scanErr := scanner.Scan(scanCtx, w.pos, math.MaxInt64)
+	// cut off by its time with the newest rows in: what they call for is acted on, and the position stays. Without
+	// them it is a failed read.
+	late := scanErr != nil && scanCtx.Err() != nil && ctx.Err() == nil && found.Newest != (credits.TxID{})
+	if late {
+		scanErr = nil
+	}
+	cancel()
 	var triggers []credits.TxID
 	held := map[credits.TxID]bool{}
 	trigger := func(r credits.ContractTx) {
@@ -108,8 +127,12 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 		return PauseState{}, err
 	}
 	// a history too long to read through in one go is answered by a read
-	overrun := scanErr == nil && !found.Complete
-	if w.state == nil || len(triggers) > 0 || overrun || w.owed {
+	overrun := !late && scanErr == nil && !found.Complete
+	// A new pause or unpause is among the newest rows and is read for at once; the rest of a flood can wait. So the
+	// state may be up to lateReadEvery old under a flood, by choice: refusing it then would let a cheap flood stop the
+	// bridge, and the contracts themselves refuse what a pause forbids.
+	slow := late && now-w.readMs >= lateReadEvery.Milliseconds()
+	if w.state == nil || len(triggers) > 0 || overrun || slow || w.owed {
 		w.owed = true
 		if err := w.read(ctx, src, triggers, now); err != nil {
 			return PauseState{}, err
@@ -122,7 +145,7 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 	for _, id := range triggers {
 		w.seen[id] = true
 	}
-	if scanErr != nil {
+	if scanErr != nil || late {
 		// the position stays; what was found open is still to be followed
 		if w.held == nil {
 			w.held = map[credits.TxID]bool{}
@@ -134,6 +157,7 @@ func (w *PauseWatch) State(ctx context.Context, src PauseSource) (PauseState, er
 	switch {
 	case found.Complete:
 		w.pos = found.Position
+	case found.Newest == (credits.TxID{}): // nothing was read: the position stays
 	default:
 		// the read covers the rest: go on from the newest row, or from below the oldest call still open
 		last := found.Newest
@@ -160,10 +184,14 @@ func (w *PauseWatch) read(ctx context.Context, src PauseSource, triggers []credi
 	if w.failures > 0 && !news && now < w.retryAtMs {
 		return fmt.Errorf("%w (next at %d ms): %w", ErrPauseBackoff, w.retryAtMs, w.failure)
 	}
+	w.readMs = now
 	p, err := src.Read(ctx)
 	if err == nil {
 		w.state, w.failures, w.failedFor, w.failure = &p, 0, nil, nil
 		return nil
+	}
+	if ctx.Err() != nil {
+		return err // the caller gave up: that says nothing about the next read
 	}
 	// only what may have cost a fee is waited for
 	for _, paid := range []error{ErrRefused, ErrAnswer, credits.ErrGetterFailed, credits.ErrBadResponse,

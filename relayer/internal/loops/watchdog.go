@@ -51,6 +51,8 @@ const (
 	AlarmBondBar             = "bond-bar"
 	AlarmDecisionUndelivered = "decision-undelivered"
 	AlarmApplicationsFull    = "applications-full"
+	// AlarmBondWithdrawable is critical: this relayer's bond is cleared and still in Bonds, where a majority can slash it.
+	AlarmBondWithdrawable = "bond-withdrawable"
 	// AlarmBondsWallets is Bonds' wallet table at nine tenths of its bound.
 	AlarmBondsWallets = "bonds-wallets"
 	// AlarmMintUnverified is an evicted mint record that no archived record shows: it cannot be compared.
@@ -149,8 +151,10 @@ type wdState struct {
 	Missing   map[string]int64  `json:"missing,omitempty"` // by channel/key, first seen missing
 	Low       map[string]uint64 `json:"low,omitempty"`     // by channel, the lowest id not yet received
 	FullMs    int64             `json:"fullMs,omitempty"`  // since when every Applied slot is taken
-	CertSeq   uint64            `json:"certSeq,omitempty"` // the certificates taken up
-	Tracked   map[string]bool   `json:"tracked,omitempty"` // by channel/key, those not yet seen delivered
+	// FreeSinceMs is when the own bond was first found cleared.
+	FreeSinceMs int64           `json:"freeSinceMs,omitempty"`
+	CertSeq     uint64          `json:"certSeq,omitempty"` // the certificates taken up
+	Tracked     map[string]bool `json:"tracked,omitempty"` // by channel/key, those not yet seen delivered
 	// PastCount and PastMs are the shortfalls seen resolved, and when.
 	PastCount int64           `json:"pastCount,omitempty"`
 	PastMs    int64           `json:"pastMs,omitempty"`
@@ -247,6 +251,7 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "decisions", alarmOnly: true, run: r.checkDecisions},
 		{name: "applications", alarmOnly: true, run: r.checkApplications},
 		{name: "bonds-wallets", alarmOnly: true, run: r.checkBondsWallets},
+		{name: "own-bond", alarmOnly: true, run: r.checkOwnBond},
 		{name: "budgets", alarmOnly: true, run: r.checkBudgets},
 		{name: "spurious", atOnce: true, run: r.checkSpurious},
 	}

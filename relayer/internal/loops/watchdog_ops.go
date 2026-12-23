@@ -830,6 +830,29 @@ func (r *wdRun) checkBondsWallets(ctx context.Context) ([]Failure, error) {
 	return nil, nil
 }
 
+// checkOwnBond: this relayer's bond has the BondClear of its exit and is still in Bonds. Held there, a majority can
+// still slash it; withdrawing is the operator's own act.
+func (r *wdRun) checkOwnBond(ctx context.Context) ([]Failure, error) {
+	e := r.e
+	if e.Ten.Bonds == nil {
+		return nil, nil
+	}
+	b, ok, err := e.Ten.Bonds.Bond(ctx, e.Self.NodeWallet)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || b.BondCS == 0 || b.SlashID >= 0 || b.ExitNonce < 0 || b.ClearedExitNonce != b.ExitNonce {
+		r.s.FreeSinceMs = 0
+		return nil, nil
+	}
+	if r.s.FreeSinceMs == 0 {
+		r.s.FreeSinceMs = r.h.HeadTimeMs
+	}
+	e.alarm(AlarmBondWithdrawable, "critical", true, "sinceMs", r.s.FreeSinceMs, "amountCS", b.BondCS,
+		"do", "relayer ctl withdraw-bond, at once (leave first if Bonds answers member)")
+	return nil, nil
+}
+
 // checkBudgets: the timed reads of the day are used up (Decision 31).
 func (r *wdRun) checkBudgets(context.Context) ([]Failure, error) {
 	e := r.e

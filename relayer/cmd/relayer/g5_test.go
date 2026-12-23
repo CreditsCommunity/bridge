@@ -14,6 +14,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
 const (
@@ -162,6 +163,25 @@ func TestGenesisSignOfAnOrdinaryStoreAsksNothing(t *testing.T) {
 	must(t, s.store.SetFlag(genesisAsked, false)) // as `relayer run` leaves it
 	must(t, s.store.Close())
 	r.cfg.Publish.PublicURL = ""
+	// the mark store-lost asks all the same
+	lost := func(on bool) {
+		s, err := r.op.open(r.cfg)
+		must(t, err)
+		must(t, s.store.SetFlag(store.FlagStoreLost, on))
+		must(t, s.store.Close())
+	}
+	lost(true)
+	refused(t, r, append(genesisArgs(w), "-yes"), "public URL", byHand)
+	lost(false)
 	_, err = r.run("genesis-sign", append(genesisArgs(w), "-yes")...)
+	must(t, err)
+}
+
+// A signed genesis takes the mark of a new store away.
+func TestSignedGenesisClearsTheMarkOfANewStore(t *testing.T) {
+	t.Parallel()
+	_, r, same, _ := signedFounder(t)
+	r.cfg.Publish.PublicURL = ""
+	_, err := r.run("genesis-sign", same...)
 	must(t, err)
 }

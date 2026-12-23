@@ -138,6 +138,12 @@ func TestRunClearsTheMarkOfANewStoreWithNoTrace(t *testing.T) {
 	if marked(x, "genesis/own-url-unchecked") || marked(x, relayer.FlagStoreLost) {
 		t.Fatal("the mark stands after checks that found nothing")
 	}
+	y := g.Nodes[1]
+	must(t, y.st.SetFlag(relayer.FlagStoreLost, true))
+	must(t, y.r.Recover(ctx))
+	if !marked(y, "genesis/own-url-unchecked") {
+		t.Fatal("the mark is cleared although a store was lost")
+	}
 }
 
 func TestStoreMadeAgainByAnotherCommandIsChecked(t *testing.T) {

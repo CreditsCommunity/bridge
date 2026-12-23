@@ -262,13 +262,17 @@ func TestProvePastAClaimCustodyCannotTake(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c := newProver(t, 3)
-			c.serve(t, 1, claimOf(64, 1*int64(usd)))
-			decoy := claimOf(1000, 1)
-			spoil(&decoy)
-			c.serve(t, 1, decoy)
+			c.serve(t, 1, claimOf(200, 1*int64(usd)))
+			// one on each side, whatever order the files are read in
+			for _, id := range []uint64{100, 1000} {
+				decoy := claimOf(id, 1)
+				spoil(&decoy)
+				c.serve(t, 1, decoy)
+			}
+			asked := c.Envs[0].refuse(func(uint64) bool { return false })
 			c.Envs[0].prove(t)
-			if _, ok := c.falseOf(t, 1); !ok {
-				t.Fatal("not proved", c.W.LastRefusal())
+			if _, ok := c.falseOf(t, 1); !ok || !slices.Equal(*asked, []uint64{200}) {
+				t.Fatal("not proved at the first paid call", *asked, c.W.LastRefusal())
 			}
 		})
 	}

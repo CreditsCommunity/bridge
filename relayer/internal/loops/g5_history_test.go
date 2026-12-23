@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
@@ -87,4 +88,50 @@ func TestLongMintHistoryIsFoundWhileItGrows(t *testing.T) {
 	if at := e.readTo(t, "rewards-inputs/mint"); at == 0 {
 		t.Fatalf("the start of %d rows is not found", len(junk))
 	}
+}
+
+// countedReads counts the reads of one contract's history.
+type countedReads struct {
+	credits.Chain
+	at [32]byte
+	n  *int
+}
+
+func (c countedReads) ContractTxs(ctx context.Context, contract [32]byte, offset, limit int64) ([]credits.ContractTx, error) {
+	if contract == c.at {
+		*c.n++
+	}
+	return c.Chain.ContractTxs(ctx, contract, offset, limit)
+}
+
+// Once Rewards has closed the epoch, an unsigned participation keeps the history read at the 10-minute pace only.
+func TestMintHistoryPacedOnceRewardsClosedTheEpoch(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	for range 3 {
+		c.mint(t, 100_000_000)
+	}
+	advanceTo(t, c.W, 1, 49*time.Hour)
+	deepen(c.W)
+	e, reads := c.Envs[0], 0
+	e.L.Ten.Rewards = closedRewards{e.L.Ten.Rewards}
+	e.L.Chain = countedReads{e.L.Chain, c.W.Address(cert.TargetMint), &reads}
+	e.run(t, loops.MintHistoryStep)
+	if reads == 0 {
+		t.Fatal("not read")
+	}
+	reads = 0
+	e.run(t, loops.MintHistoryStep)
+	if reads != 0 {
+		t.Fatal("read again", reads)
+	}
+}
+
+// closedRewards shows every epoch's accounting closed.
+type closedRewards struct{ contracts.Rewards }
+
+func (r closedRewards) Accounting(ctx context.Context, ep uint64) (contracts.Accounting, error) {
+	a, err := r.Rewards.Accounting(ctx, ep)
+	a.Closed = true
+	return a, err
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -307,5 +308,26 @@ func TestExample(t *testing.T) {
 	c.Contracts.Registry, c.Contracts.Bonds, c.Polygon.PolygonWallet = key(1), key(2), wallet
 	if err := c.Validate(); err != nil {
 		t.Errorf("example with addresses filled in: %v", err)
+	}
+}
+
+func TestInFlightAndTurnDefaultsAndBounds(t *testing.T) {
+	c := defaults()
+	if c.Credits.MaxInFlight != 8 || c.Credits.SubmitTurn.Duration != 15*time.Second {
+		t.Fatalf("%+v", c.Credits)
+	}
+	for _, x := range []struct {
+		n    int
+		turn time.Duration
+		ok   bool
+	}{{1, 0, true}, {32, time.Minute, true}, {0, time.Second, false}, {33, time.Second, false},
+		{8, -time.Second, false}, {8, time.Minute + time.Second, false}} {
+		c := defaults()
+		c.Credits.MaxInFlight, c.Credits.SubmitTurn.Duration = x.n, x.turn
+		msg := fmt.Sprint(c.Validate())
+		bad := strings.Contains(msg, "max_in_flight") || strings.Contains(msg, "submit_turn")
+		if bad == x.ok {
+			t.Errorf("%d %s: %s", x.n, x.turn, msg)
+		}
 	}
 }

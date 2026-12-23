@@ -387,6 +387,9 @@ func (e *Env) signAction(ctx context.Context, kind string, approved []contracts.
 		}
 		list = list[from:]
 	}
+	if len(list) > 0 && e.nodeNow()-list[0].ExecutedAtMs > staleAfter.Milliseconds() {
+		e.alarm(AlarmUpdateStale, "kind", kind, "proposalId", list[0].ProposalID, "seq", list[0].Seq)
+	}
 	deepMs, ok, err := e.deepTimeMs(ctx)
 	if err != nil || !ok || len(list) == 0 {
 		return err

@@ -171,6 +171,9 @@ type Env struct {
 	WatchdogOK bool
 	// Waits are the checks of the last run of the watchdog that are not complete yet.
 	Waits []Wait
+	// Verdict, when set, is whether the watchdog of the present cycle passed: for a step that runs on long after
+	// the cycle that started it (review G5 M-4).
+	Verdict func() bool
 	// Invariant is InvariantUnknown after Refresh; only the watchdog sets it, later in the same cycle.
 	Invariant InvariantState
 	Alarms    []string
@@ -335,6 +338,9 @@ func (e *Env) CanSign(t cert.Type, riskLowering bool) bool {
 
 // deepSeq is the newest Credits block whose facts may be relied on; ok is false while nothing may be signed (the
 // node not in sync, or an uncertain block seen lately; spec 7.4).
+// verdictOK is false once a later cycle's watchdog did not pass.
+func (e *Env) verdictOK() bool { return e.Verdict == nil || e.Verdict() }
+
 func (e *Env) deepSeq() (int64, bool) {
 	seq := e.Health.Head - e.Cfg.Credits.Confirmations
 	return seq, e.Health.SafeToSign(seq)

@@ -149,6 +149,8 @@ type Relayer struct {
 	// maySign is read by the pipeline's signer.
 	maySign   atomic.Bool
 	watchOnly atomic.Bool
+	// verdictOK is read by the steps that run on past their cycle.
+	verdictOK atomic.Bool
 	// attempted is when the restart checks were last tried; postScan is the reading of Registry's posts that they
 	// go on with.
 	attempted time.Time
@@ -367,7 +369,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Signer: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
-		Prior: r.priorClaim, ClaimCalls: r.claimCalls(),
+		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict,
 	}
 }
 
@@ -496,6 +498,20 @@ func (r *Relayer) wire() {
 	plain("Deliver", loops.DeliverStep)
 	plain("Slice", loops.SliceStep)
 }
+
+// ControlEnv is an Env of the values and the verdict of the last cycle for one operator's command (package control).
+// Call it under Locked.
+func (r *Relayer) ControlEnv() *loops.Env {
+	e := r.newEnv("ctl", r.d.Ten)
+	e.Adopt(r.now)
+	return e
+}
+
+// Replayer replays contracts, nil without an executor.
+func (r *Relayer) Replayer() *archive.Replayer { return r.d.Replayer }
+
+// Verdict is whether the watchdog of the last cycle passed.
+func (r *Relayer) Verdict() bool { return r.verdictOK.Load() }
 
 // Pipeline is the relayer's signature pipeline.
 func (r *Relayer) Pipeline() *pipeline.Pipeline { return r.pipe }
@@ -781,6 +797,7 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 			}
 		}
 	}
+	r.verdictOK.Store(v.watched && v.watchdog == "ok")
 	// a watchdog that did not finish: nothing is signed until it passes again
 	r.maySign.Store(v.watched)
 	v.signing = v.watched && r.recovered && !watchOnly
@@ -962,6 +979,11 @@ func (r *Relayer) Run(ctx context.Context) error {
 			return err
 		}
 	}
+	stopControl, err := r.serveControl(ctx)
+	if err != nil {
+		return err
+	}
+	defer stopControl()
 	if err := r.Recover(ctx); err != nil {
 		if serr := r.probe(); serr != nil {
 			return serr

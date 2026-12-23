@@ -373,7 +373,7 @@ func (e *Env) expiredDecision(ctx context.Context, f cert.Fact, d contracts.Deci
 		}
 		if done.State == "none" {
 			e.alarm(pipeline.AlarmDecisionExpired, "proposalId", d.ProposalID, "target", t.String(),
-				"command", fmt.Sprintf("relayer ctl propose %s %s %s", decisionKindName(d.Kind), d.Key, d.Value))
+				"command", ProposeCommand(decisionKindName(d.Kind), d.Key, d.Value))
 		}
 	}
 	return nil

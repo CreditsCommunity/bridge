@@ -165,7 +165,8 @@ func (m *bondsModel) lockDirect(node [32]byte, now int64) {
 
 func (m *bondsModel) bindDirect(x cert.Member, ret [32]byte, now int64) {
 	m.deposits[x.NodeWallet] = deposit{m.bondAmount, now}
-	m.bind(x.NodeWallet, x.EvmWallet, x.Signer, ret, 1, now, nil)
+	// the nonce of the Bind that Registry's record was made with (seed.go), as a founder's bond and apply share it
+	m.bind(x.NodeWallet, x.EvmWallet, x.Signer, ret, 0, now, nil)
 }
 
 // ---- wallets and keys ----

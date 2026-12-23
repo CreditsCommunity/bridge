@@ -169,6 +169,9 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	return errors.Join(errs...)
 }
 
+// errHistoryTooLong: Token's history was not read to the end, which says nothing about this wallet's pauses.
+var errHistoryTooLong = errors.New("loops: pause: Token's history is longer than is read")
+
 // pausedWithin is when this node wallet last paused Token with success, within 7 days; 0 for never.
 func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
 	token := key32(e.Cfg.Contracts.Token)
@@ -179,7 +182,7 @@ func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
 			return 0, err
 		}
 		for _, row := range rows {
-			if row.TimeMs != 0 && row.TimeMs < floor {
+			if row.Source == e.Self.NodeWallet && row.TimeMs != 0 && row.TimeMs < floor {
 				return 0, nil
 			}
 			if row.Source == e.Self.NodeWallet && row.Method == "pause" && row.Succeeded() {
@@ -190,9 +193,7 @@ func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
 			return 0, nil
 		}
 	}
-	// strangers can make it as long as they like: no success known, and the contract refuses a second pause at the
-	// cost of a fee at most
-	return 0, nil
+	return 0, errHistoryTooLong
 }
 
 func (e *Env) nodeNow() int64 { return max(e.View.NowMs, e.Health.HeadTimeMs) }

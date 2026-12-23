@@ -8,8 +8,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ethereum/go-ethereum/crypto"
-
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/general"
@@ -35,11 +33,14 @@ func (w *World) blockTimeMs(seq int64) int64 {
 
 func (w *World) headTimeMs() int64 { return w.blockTimeMs(w.headSeq()) }
 
+// blockHash is unique for a block and its replacements. It is not a digest: an acceptance scenario reads millions of
+// blocks (a day of them for every participation report).
 func (w *World) blockHash(seq int64) []byte {
-	var b [16]byte
-	binary.BigEndian.PutUint64(b[:], uint64(seq))
-	binary.BigEndian.PutUint64(b[8:], uint64(w.replaced[seq]))
-	return crypto.Keccak256([]byte("credits block"), b[:])
+	b := make([]byte, 32)
+	copy(b, "credits block")
+	binary.BigEndian.PutUint64(b[16:], uint64(seq))
+	binary.BigEndian.PutUint64(b[24:], uint64(w.replaced[seq]))
+	return b
 }
 
 type chain struct{ w *World }
@@ -63,9 +64,7 @@ func (w *World) block(seq int64) credits.Block {
 	}
 	b := credits.Block{Seq: seq, Hash: w.blockHash(seq), PrevHash: prev, TimeMs: w.blockTimeMs(seq),
 		Writer: w.Identities[int(seq%int64(len(w.Identities)))].NodeWallet}
-	for i := range min(len(w.Identities), 64) {
-		b.Confidants = append(b.Confidants, w.Identities[i].NodeWallet)
-	}
+	b.Confidants = w.confidants                            // no reader changes it
 	b.RealTrusted = ^uint64(0) >> (64 - len(b.Confidants)) // all of them took part
 	return b
 }

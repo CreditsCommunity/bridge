@@ -1130,6 +1130,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `store-lost` | Expected after a restore or a new machine; it stays. Check that `publish.public_url` answers from the server. |
 | `restart-unchecked` | Nothing is signed yet: Registry's posts are not read. Check the Credits node. |
 | `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears once the claim is paid on the vault. |
+| `withdrawals-held` | The watchdog has an open suspicion: no withdrawal is signed until it is settled. Read the log for what it found. |
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |

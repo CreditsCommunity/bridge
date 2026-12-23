@@ -706,7 +706,7 @@ func (r *Relayer) guard(ctx context.Context) verdict {
 	blank := &loops.Env{Self: r.now.Self}
 	blank.Self.MemberIndex = nil
 	r.now.Adopt(blank)
-	r.now.AdoptVerdict(blank)
+	r.now.NoVerdict()
 	if !r.collect(r.refresh) {
 		r.do(ctx, r.refresh)
 		if r.refresh.done == nil && !r.refresh.panicked && r.refresh.env.Health.Head != 0 {

@@ -23,7 +23,7 @@ import (
 // neither e nor from may be running.
 func (e *Env) Adopt(from *Env) {
 	e.View, e.Health, e.Finalized = from.View, from.Health, from.Finalized
-	e.WatchdogOK, e.Invariant, e.guard = from.WatchdogOK, from.Invariant, from.guard
+	e.AdoptVerdict(from)
 	e.Self.MemberIndex, e.Alarms = from.Self.MemberIndex, nil
 }
 
@@ -108,7 +108,12 @@ func address(s string) (common.Address, error) {
 
 // AdoptVerdict takes into e what the watchdog's run left in w.
 func (e *Env) AdoptVerdict(w *Env) {
-	e.WatchdogOK, e.Invariant, e.guard = w.WatchdogOK, w.Invariant, w.guard
+	e.WatchdogOK, e.Invariant, e.guard, e.openSuspicion = w.WatchdogOK, w.Invariant, w.guard, w.openSuspicion
+}
+
+// NoVerdict is that of a watchdog that did not finish: a failed one, with a suspicion open.
+func (e *Env) NoVerdict() {
+	e.AdoptVerdict(&Env{Invariant: InvariantUnknown, openSuspicion: true})
 }
 
 // ImportGenesis takes back into the store a genesis this relayer signed and published, as SignGenesis keeps it:

@@ -19,9 +19,11 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
@@ -69,11 +71,12 @@ func maliciousMinority(e *harness.Env) []Scenario {
 		return falseClaimOfOne(ctx, e, 6)
 	})
 	return append(list,
-		Scenario{"wrong-mint-of-one", func(ctx context.Context) (string, error) { return wrongMint(ctx, e, 5) }},
 		Scenario{"false-burn-of-two", func(ctx context.Context) (string, error) { return falseBurnOfTwo(ctx, e, 4, 5) }},
 		Scenario{"false-credit-of-two", func(ctx context.Context) (string, error) {
 			return falseCreditOfTwo(ctx, e, 4, 5)
 		}},
+		// last: the faulted relayer pauses over its own wrong data, and the clock then goes past that pause
+		Scenario{"wrong-mint-of-one", func(ctx context.Context) (string, error) { return wrongMint(ctx, e, 5, 4) }},
 	)
 }
 
@@ -200,8 +203,13 @@ func signedAnother(ctx context.Context, e *harness.Env, t cert.Type, key uint64,
 	})
 }
 
-// wrongMint: relayer i signs every Mint with one unit more. The others' certificate is the one that mints.
-func wrongMint(ctx context.Context, e *harness.Env, i int) (string, error) {
+// wrongMint: relayer i signs every Mint with one unit more. Mint takes the others'. The faulted relayer's watchdog
+// then differs from the chain and pauses, as any member may: one pause, which holds the mint order for 72 hours and
+// no longer. clean is a relayer still faulted from before.
+func wrongMint(ctx context.Context, e *harness.Env, i, clean int) (string, error) {
+	if err := restart(e, "", clean); err != nil {
+		return "", err
+	}
 	if err := restart(e, "wrong-mint", i); err != nil {
 		return "", err
 	}
@@ -211,6 +219,46 @@ func wrongMint(ctx context.Context, e *harness.Env, i int) (string, error) {
 		return "", err
 	}
 	if err := e.WaitMinted(ctx, id); err != nil {
+		return "", err
+	}
+	if err := signedAnother(ctx, e, cert.Mint, id, i); err != nil {
+		return "", err
+	}
+	honest, err := published(ctx, e, 0, cert.Mint, id)
+	if err != nil {
+		return "", err
+	}
+	r, err := e.Ten.Mint.MintRecord(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !strings.EqualFold(honest.StructHash, hexutil.Encode(r.Hash[:])) {
+		return "", fmt.Errorf("deposit %d is minted as %x, the honest relayers signed %s", id, r.Hash, honest.StructHash)
+	}
+	others := bits.OnesCount64(r.OtherMask)
+	if others >= 4 {
+		return "", fmt.Errorf("another Mint of deposit %d has %d signatures", id, others)
+	}
+	var p contracts.PauseState
+	err = e.Wait(ctx, pauseBound, "the faulted relayer to pause", func() (bool, error) {
+		p, err = e.Ten.Token.Pause(ctx)
+		return err == nil && p.Kind != 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if p.Kind != 1 || p.By != e.NodeWallet(i) {
+		return "", fmt.Errorf("Token's pause is level %d by %x, want one by relayer %d", p.Kind, p.By, i+1)
+	}
+	for _, j := range []int{0, 1, 2, 3, 4} {
+		if failed, err := watchdogFailed(e, j, "mint-hash"); err != nil || failed {
+			return "", fmt.Errorf("honest relayer %d failed mint-hash: %v", j+1, err)
+		}
+	}
+	if err := restart(e, "", i); err != nil {
+		return "", err
+	}
+	if err := e.Live(ctx, 73*time.Hour, 12*time.Hour, 10*time.Second); err != nil {
 		return "", err
 	}
 	err = e.Wait(ctx, 8*time.Minute, "the mint order to credit the user", func() (bool, error) {
@@ -223,19 +271,8 @@ func wrongMint(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := signedAnother(ctx, e, cert.Mint, id, i); err != nil {
-		return "", err
-	}
-	r, err := e.Ten.Mint.MintRecord(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	if n := bits.OnesCount64(r.OtherMask); n >= 4 {
-		return "", fmt.Errorf("another Mint of deposit %d has %d signatures", id, n)
-	}
-	return fmt.Sprintf("deposit %d credited with %s; relayer %d signed another Mint, which has %d signatures on "+
-		"the contract", id, credited, i+1,
-		bits.OnesCount64(r.OtherMask)), noPause(ctx, e)
+	return fmt.Sprintf("deposit %d minted as the honest signed it; relayer %d's other Mint has %d signatures on the "+
+		"contract; it alone paused, once; after 73 hours the order credited %s", id, i+1, others, credited), nil
 }
 
 // falseBurnOfTwo: two relayers certify a Burn to another address. Custody's record is Token's request.

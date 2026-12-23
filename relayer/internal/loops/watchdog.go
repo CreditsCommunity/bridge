@@ -77,9 +77,12 @@ const (
 	kindVoidShortfall = 13
 	// polygonAhead is how far a finalized Polygon block may be newer than the node's last block for the two to be
 	// compared: a node further behind would not yet show what the vault already paid.
-	polygonAhead   = 10 * time.Second
-	watchdogReport = "watchdog/state"
-	watchdogFlag   = "watchdogFailing"
+	polygonAhead = 10 * time.Second
+	// polygonStepBack is how far the watchdog goes back from the finalized block to the node's head; further than
+	// that the node is behind.
+	polygonStepBack = 2 * time.Minute
+	watchdogReport  = "watchdog/state"
+	watchdogFlag    = "watchdogFailing"
 )
 
 // errNotYet is a check that is not complete: catching up, or a suspicion not yet at depth. No alarm, not clean.
@@ -404,8 +407,10 @@ func (r *wdRun) verdictIDs(name string, ids map[uint64]bool, quiet time.Duration
 // finalAfter says whether the finalized block read in this check is newer than the node time ms.
 func (r *wdRun) finalAfter(ms int64) bool { return r.final != nil && int64(r.final.Time)*1000 > ms }
 
-// polygon reads the finalized block both sources agree on, after the Credits readings it is compared with, and
-// refuses one newer than the node's last block by more than polygonAhead.
+// polygon reads the finalized block both sources agree on, after the Credits readings it is compared with. The
+// comparison is with Polygon as it was at the node's head: of a finalized block newer than the head by more than
+// polygonAhead, its newest ancestor within it is taken (final too, and the same in both sources); what is left out is
+// read by a later run. A finalized block more than polygonStepBack beyond that says the node is behind.
 func (r *wdRun) polygon(ctx context.Context) (uint64, error) {
 	if r.e.Polygon == nil || r.e.Vault == nil {
 		return 0, errors.New("loops: watchdog: no vault")
@@ -414,8 +419,13 @@ func (r *wdRun) polygon(ctx context.Context) (uint64, error) {
 	if err != nil {
 		return 0, r.e.evmError(err)
 	}
-	if int64(h.Time)*1000 > r.h.HeadTimeMs+polygonAhead.Milliseconds() {
+	limit := r.h.HeadTimeMs + polygonAhead.Milliseconds()
+	if over := int64(h.Time)*1000 - limit; over > polygonStepBack.Milliseconds() {
 		return 0, fmt.Errorf("loops: watchdog: the node is behind Polygon's finalized block %s", h.Number)
+	} else if over > 0 {
+		if h, err = r.e.Polygon.HeaderAtOrBefore(ctx, uint64(max(limit, 0)/1000), h); err != nil {
+			return 0, r.e.evmError(err)
+		}
 	}
 	r.final = h
 	return h.Number.Uint64(), nil

@@ -40,7 +40,7 @@ func TestStrangersRowsDoNotHideAMint(t *testing.T) {
 	c := &floodedChain{flood: historyPages*orderPage + 500, below: []credits.ContractTx{{Kind: credits.KindCall,
 		Method: "mint", State: credits.StateSuccess, StateTx: credits.TxID{Seq: 55},
 		Params: []*general.Variant{{VLong: &id}}}}}
-	e := &Env{Chain: c, Cfg: config.Config{}}
+	e := &Env{Chain: c, Cfg: config.Config{}, Limit: (&limits{}).limit}
 	for step := 0; step < 3; step++ {
 		got, err := e.mintBlocks(context.Background(), []uint64{7})
 		if err != nil {
@@ -104,7 +104,7 @@ func TestStrangersRowsDoNotStopThePauseSearch(t *testing.T) {
 		}
 		token := &pauseToken{err: contracts.ErrRefused}
 		e := &Env{Chain: c.chain, Cfg: config.Config{}, Store: st, Self: SelfInfo{NodeWallet: me},
-			Ten: contracts.Ten{Token: token}, Clock: clock.System{}}
+			Ten: contracts.Ten{Token: token}, Clock: clock.System{}, Limit: (&limits{}).limit}
 		for i, at := range []int64{now, now + 1000, now + pauseRetry.Milliseconds() + 1000} {
 			err := e.pauseToken(context.Background(), "x", true, false, at)
 			if err != nil && !errors.Is(err, contracts.ErrRefused) {
@@ -128,7 +128,7 @@ func TestStrangersRowsDoNotStopThePauseSearch(t *testing.T) {
 func TestABackdatedForeignRowEndsNoPauseSearch(t *testing.T) {
 	now := int64(1) << 40
 	me := [32]byte{2}
-	e := &Env{Cfg: config.Config{}, Self: SelfInfo{NodeWallet: me}, Chain: &floodedChain{below: []credits.ContractTx{
+	e := &Env{Cfg: config.Config{}, Limit: (&limits{}).limit, Self: SelfInfo{NodeWallet: me}, Chain: &floodedChain{below: []credits.ContractTx{
 		{Source: [32]byte{9: 9}, TimeMs: 1},
 		{Source: me, Kind: credits.KindCall, Method: "pause", State: credits.StateSuccess, StateTx: credits.TxID{Seq: 2}, TimeMs: now - 1000}}}}
 	if at, err := e.pausedWithin(context.Background(), now); err != nil || at != now-1000 {

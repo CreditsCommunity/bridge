@@ -703,10 +703,17 @@ type mintRead struct {
 
 const (
 	// absenceHolds is for how long an id read without a record counts as covered, when a run's budget does not reach it.
+	// The cost: on a slow node, a forged record in such a gap is seen up to these 2 minutes later.
 	absenceHolds = 2 * time.Minute
 	// mintSpan bounds the ids from the cursor on that one run orders.
 	mintSpan = 1 << 16
 )
+
+// covers says whether the reading stands for one made now: an absence read before now, less than absenceHolds ago.
+func (m mintRead) covers(now int64) bool {
+	age := now - m.Ms
+	return m.Absent && 0 <= age && age < absenceHolds.Milliseconds()
+}
 
 // checkMints compares Mint's records with the finalized deposits: no mint without one (mint-beyond-deposits) and none
 // with other data (mint-hash), the open differing mints and the evicted records included. No mask is compared.
@@ -781,7 +788,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		}
 		if stopped {
 			m := r.l.MintReads[id]
-			if !m.Absent || r.seenMs()-m.Ms >= absenceHolds.Milliseconds() {
+			if !m.covers(r.seenMs()) {
 				errs = append(errs, fmt.Errorf("%w: mint records at %d of %d", errNotYet, id, above))
 				break
 			}

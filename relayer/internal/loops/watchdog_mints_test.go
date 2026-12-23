@@ -250,3 +250,13 @@ func TestMintCursorWaitsForDepth(t *testing.T) {
 		t.Fatal(ledger.MintCursor)
 	}
 }
+
+// An absence counts only for an age from 0 up to 2 minutes: not one from a clock or a head that has gone back.
+func TestAbsenceCoversOnlyARecentReading(t *testing.T) {
+	const at = 1_800_000_000_000
+	for age, want := range map[int64]bool{-1: false, -3_600_000: false, 0: true, 119_999: true, 120_000: false} {
+		if got := loops.AbsenceCovers(at, at+age); got != want {
+			t.Errorf("age %d ms: %v, want %v", age, got, want)
+		}
+	}
+}

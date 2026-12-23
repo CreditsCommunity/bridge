@@ -51,6 +51,8 @@ const (
 	AlarmBondBar             = "bond-bar"
 	AlarmDecisionUndelivered = "decision-undelivered"
 	AlarmApplicationsFull    = "applications-full"
+	// AlarmBondWithdrawable is critical: this relayer's bond is cleared and still in Bonds, where a majority can slash it.
+	AlarmBondWithdrawable = "bond-withdrawable"
 	// AlarmBondsWallets is Bonds' wallet table at nine tenths of its bound.
 	AlarmBondsWallets = "bonds-wallets"
 	// AlarmMintUnverified is an evicted mint record that no archived record shows: it cannot be compared.
@@ -149,8 +151,10 @@ type wdState struct {
 	Missing   map[string]int64  `json:"missing,omitempty"` // by channel/key, first seen missing
 	Low       map[string]uint64 `json:"low,omitempty"`     // by channel, the lowest id not yet received
 	FullMs    int64             `json:"fullMs,omitempty"`  // since when every Applied slot is taken
-	CertSeq   uint64            `json:"certSeq,omitempty"` // the certificates taken up
-	Tracked   map[string]bool   `json:"tracked,omitempty"` // by channel/key, those not yet seen delivered
+	// FreeSinceMs is when the own bond was first found cleared.
+	FreeSinceMs int64           `json:"freeSinceMs,omitempty"`
+	CertSeq     uint64          `json:"certSeq,omitempty"` // the certificates taken up
+	Tracked     map[string]bool `json:"tracked,omitempty"` // by channel/key, those not yet seen delivered
 	// PastCount and PastMs are the shortfalls seen resolved, and when.
 	PastCount int64           `json:"pastCount,omitempty"`
 	PastMs    int64           `json:"pastMs,omitempty"`
@@ -231,6 +235,7 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "mint-mismatch", atOnce: true, run: r.checkMismatch},
 		{name: "ledger", atOnce: true, run: r.checkAccounts},
 		{name: "custody", run: r.checkCustody},
+		{name: "debits", run: r.checkDebits},
 		{name: "i1", run: r.checkI1},
 		{name: "mints", run: r.checkMints},
 		{name: "orders", run: r.checkOrders},
@@ -246,6 +251,7 @@ func (r *wdRun) checks() []wdCheck {
 		{name: "decisions", alarmOnly: true, run: r.checkDecisions},
 		{name: "applications", alarmOnly: true, run: r.checkApplications},
 		{name: "bonds-wallets", alarmOnly: true, run: r.checkBondsWallets},
+		{name: "own-bond", alarmOnly: true, run: r.checkOwnBond},
 		{name: "budgets", alarmOnly: true, run: r.checkBudgets},
 		{name: "spurious", atOnce: true, run: r.checkSpurious},
 	}
@@ -954,11 +960,13 @@ func (r *wdRun) checkBondsHealth(ctx context.Context) ([]Failure, error) {
 const slashedInSetFor = 24 * time.Hour
 
 // slashedMembers are the unbonded members that fail the check. Left out are those whose slash is matched with
-// Custody's record and younger than slashedInSetFor, while they are fewer than T of the copy: T keys with nothing at
-// stake could sign anything. A slash not judged yet is neither: the error is errNotYet.
+// Custody's record and younger than slashedInSetFor, and those younger whose slash is not judged yet (the error is
+// then errNotYet), while the two are together fewer than T of the copy: T keys with nothing at stake could sign
+// anything.
 func (r *wdRun) slashedMembers(ctx context.Context, unbonded [][32]byte) (failing [][32]byte, err error) {
 	b := r.e.Ten.Bonds
 	var out [][32]byte // left out
+	var waiting []error
 	var errs []error
 	for _, w := range unbonded {
 		bond, ok, err := b.Bond(ctx, w)
@@ -975,8 +983,7 @@ func (r *wdRun) slashedMembers(ctx context.Context, unbonded [][32]byte) (failin
 		case r.h.HeadTimeMs == 0 || r.h.HeadTimeMs-int64(s.SlashedAt) >= slashedInSetFor.Milliseconds():
 			failing = append(failing, w)
 		case !r.l.matched(id):
-			errs = append(errs, fmt.Errorf("%w: slash %d is not matched yet", errNotYet, id))
-			continue
+			out, waiting = append(out, w), append(waiting, fmt.Errorf("%w: slash %d is not matched yet", errNotYet, id))
 		default:
 			out = append(out, w)
 		}
@@ -991,10 +998,10 @@ func (r *wdRun) slashedMembers(ctx context.Context, unbonded [][32]byte) (failin
 			err = errors.New("loops: watchdog: Bonds shows no signer set")
 		}
 		if err != nil || len(out) >= cert.ThresholdsOf(len(set.Members)).T {
-			failing, errs = append(failing, out...), append(errs, err)
+			return append(failing, out...), errors.Join(append(errs, err)...)
 		}
 	}
-	return failing, errors.Join(errs...)
+	return failing, errors.Join(append(errs, waiting...)...)
 }
 
 // unboundKeys is the part of checkBondsHealth on keys Bonds has not bound.

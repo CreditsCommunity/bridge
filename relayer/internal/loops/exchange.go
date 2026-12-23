@@ -36,6 +36,9 @@ const (
 	falseCreditAmount = units.CsUSDC(500_000_000_000)
 )
 
+// falseDebitWallet is where the fault false-cert=ExchangeDebits pays: the same for all who have it.
+var falseDebitWallet = [32]byte{31: 0xfd}
+
 // CreditStep signs ExchangeCredit for each credit record of Token that Exchange has not applied, once it is deep and
 // within Exchange's window, and queues the depositors of the conversions for delivery.
 func CreditStep(ctx context.Context, e *Env) error {
@@ -237,7 +240,7 @@ func (e *Env) debitRange(ctx context.Context, next uint64) (f cert.Fact, seq int
 			return f, seq, true, nil
 		}
 		if e.Faults.Arg(faults.FalseCert) == cert.ExchangeDebits.Name() {
-			d.Wallet = e.Self.NodeWallet
+			d.Wallet = falseDebitWallet
 		}
 		list = append(list, cert.Debit{ID: d.ID, CreditID: d.CreditID, Kind: d.Kind, Wallet: d.Wallet, Amount: d.Amount})
 		longer, err := cert.NewExchangeDebits(next, id, list)

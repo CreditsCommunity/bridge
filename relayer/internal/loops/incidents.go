@@ -41,6 +41,8 @@ var acceptable = map[string]acceptedCheck{
 	"mint-hash":           func(l *wdLedger) map[uint64]finding { return findingsOf(l.BadMints, mintFinding) },
 	"fabricated-slash":    func(l *wdLedger) map[uint64]finding { return findingsOf(l.BadSlash, slashFinding) },
 	"unknown-claim":       claimFindings,
+	// the id is the first of the range
+	"debit-record-differs": debitFindings,
 }
 
 // refusedChecks say why a check can never be accepted.
@@ -86,6 +88,18 @@ func mintFinding(_ uint64, m badMint) finding {
 
 func slashFinding(_ uint64, why string) finding {
 	return finding{values: map[string]string{"found": why}}
+}
+
+// debitFindings are the listed ranges. Exchange's next id is left out of them: it grows with every debit.
+func debitFindings(l *wdLedger) map[uint64]finding {
+	return findingsOf(l.BadDebits, func(first uint64, x badRange) finding {
+		f := finding{values: map[string]string{"to": dec(x.To), "tokenAcc": hexHash(x.Token),
+			"exchangeAcc": hexHash(x.Own)}}
+		if first >= l.DebitFrom {
+			f.blocked = "the range is only suspected: it is not at depth, or is being compared again"
+		}
+		return f
+	})
 }
 
 func claimFindings(l *wdLedger) map[uint64]finding {

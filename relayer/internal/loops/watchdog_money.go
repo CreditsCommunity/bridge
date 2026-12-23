@@ -98,6 +98,27 @@ type wdLedger struct {
 	NextSlash uint64            `json:"nextSlash,omitempty"`
 	Slashes   map[uint64]bool   `json:"slashes,omitempty"` // still to be matched with a record
 	BadSlash  map[uint64]string `json:"badSlash,omitempty"`
+
+	// DebitAcc is the fold of Exchange's debits below DebitNext; it is this relayer's own from DebitFrom on, and Token's
+	// own end below, taken where the two differed. DebitGood is the counter of the last comparison, whose accumulator
+	// was DebitGoodAcc. DebitAim is the end of Token still to be compared, DebitSeen the highest counter read of it, at
+	// head DebitSeenHead. BadDebits are the ranges that differed, by their first id.
+	DebitNext     uint64     `json:"debitNext,omitempty"`
+	DebitAcc      [32]byte   `json:"debitAcc"`
+	DebitFrom     uint64     `json:"debitFrom,omitempty"`
+	DebitGood     uint64     `json:"debitGood,omitempty"`
+	DebitGoodAcc  [32]byte   `json:"debitGoodAcc"`
+	DebitAim      *debitMark `json:"debitAim,omitempty"`
+	DebitSeen     uint64     `json:"debitSeen,omitempty"`
+	DebitSeenHead int64      `json:"debitSeenHead,omitempty"`
+	// DebitSince is the first run since the last comparison that had an end to compare. DebitCheck is the last end that
+	// agreed at depth, DebitCand one that agreed and is not at depth yet. DebitShort is the head from which ranges have
+	// been listed above Token's end.
+	DebitSince int64               `json:"debitSince,omitempty"`
+	DebitCheck *debitMark          `json:"debitCheck,omitempty"`
+	DebitCand  *debitMark          `json:"debitCand,omitempty"`
+	DebitShort int64               `json:"debitShort,omitempty"`
+	BadDebits  map[uint64]badRange `json:"badDebits,omitempty"`
 }
 
 type openRec struct {
@@ -157,6 +178,9 @@ func (l *wdLedger) init() {
 	}
 	if l.BadSlash == nil {
 		l.BadSlash = map[uint64]string{}
+	}
+	if l.BadDebits == nil {
+		l.BadDebits = map[uint64]badRange{}
 	}
 }
 

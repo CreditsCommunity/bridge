@@ -973,9 +973,20 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
   still stands one confirmation depth later. The state of one contract (mismatch, shortfalls, `i23`, `unbonded`,
   `genesis`) is judged at once.
 - A genuinely slashed member stays in Bonds' copy, listed `unbonded`, until Registry applies its `Slashed`. It does
-  not fail the check while its slash is matched with Custody's record, is younger than 24 hours and such members are
-  fewer than T of the copy (`slashed-member-in-set` meanwhile); an unmatched one makes the check wait. When `unbonded`
+  not fail the check while its slash is matched with Custody's record (`slashed-member-in-set` meanwhile) or not judged
+  yet (the check waits), is younger than 24 hours and such members, matched and not, are together fewer than T of the
+  copy. When `unbonded`
   is the only failure of a complete run, the `Slashed` of a matched slash is signed all the same.
+- `debit-record-differs` (critical) is the part of I23 that needs Exchange: every debit Token applied is what Exchange
+  recorded under its id. The relayer folds Exchange's records as the `debits` channel does and compares at a counter it
+  read at Token; an id Exchange does not have is the same failure, and a wrong accumulator of Token's channel fails it
+  too. An archive behind Token is lag for 10 minutes; after that the run is incomplete (`debits at N of M`). A range
+  that differs is listed by its first id and the comparison goes on from Token's end of it. It is judged at depth and,
+  like `burn-record-differs`, has no way out short of a replaced block; `U` can still approve an unpause. A listed
+  range leaves only when a new fold that covers its ids agrees at depth; a counter below one already read, with no
+  uncertain block, is a lagging node and changes nothing. After a replaced block
+  the comparison starts again from the last end that agreed at depth, and listed ids that Token no longer applies for a
+  confirmation depth are dropped.
 - A shortfall is open while the refused debit range has not applied (Token's next debit id is not past its `fromId`)
   or `EXCHANGE` holds less than the residuals. Once it has applied, only Token's counter stays: `shortfall-past` for 7
   days, no failure.
@@ -1003,7 +1014,7 @@ every check completed and none failed; `Env.Invariant` says what it found of I1.
 - A source record not relayed only alarms (`relay-lag` with channel, key and age): plain after 1 h, critical after
   24 h. It never pauses and never stops signing: lateness loses no money (I1, `i23` and the mint, order, claim and
   slash checks see money), a pause does not cure it, and outsiders can cause it.
-- `channels`, `flags`, `decisions`, `applications`, `bonds-wallets`, `budgets` and `records` only alarm: when one
+- `channels`, `flags`, `decisions`, `applications`, `bonds-wallets`, `own-bond`, `budgets` and `records` only alarm: when one
   cannot be read it raises `watchdog-unreadable` (and `watchdog-blind` after an hour) but leaves `WatchdogOK` alone.
   All the other checks stop signing when they cannot complete.
 - A comparison of Credits with Polygon counts only at a finalized block newer than the node time at which it was
@@ -1068,12 +1079,16 @@ balance, and can be run again after an interruption.
 | `bind-typed-data -evm-wallet 0x.. -cs-return B58 [-nonce N]` | the `Bind` typed data for the Polygon wallet to sign, and the signing key's signature of it |
 | `bond -evm-wallet 0x.. -cs-return B58 -wallet-sig 0x.. [-nonce N]` | pays the missing part of the bond, then `bindBond` |
 | `apply -signature-url https://.. -node-api HOST:PORT -wallet-sig 0x..` | `applyRelayer`, with the wallet and return address of the bond |
-| `lock-bond -genesis-hash 0x..` | `lockBond`, only if Bonds answers the published genesis |
+| `lock-bond -genesis-hash 0x..` | `lockBond`, only if Bonds answers the published genesis (and Registry, the genesis this relayer signed and its genesis file agree, where there) |
 | `genesis-sign -token .. -mint .. -custody .. -bonds .. -exchange .. -attest .. -tally .. -rewards .. -gov .. -vault 0x.. -conservative-price 0.02 [-t0 MS] [-yes] [-sign-without-own-url]` | shows the genesis, asks for `sign`, signs and publishes `certs/Genesis/0.json`. It refuses when `publish.dir` holds another genesis, and see below for a new or lost store |
 | `submitter-calldata [-vault 0x..]` | `{to, data}` of `setSubmitter` for the Polygon wallet to send |
 
 Notes:
 
+- A genesis anyone links on a first-wave Bonds reaches every locked bond (spec 5.6.3 item 3). `bond`, `lock-bond` and
+  `ctl lock-bond` read Bonds' genesis again right before they send and refuse a value that is unread or differs from
+  any this relayer knows. `ctl lock-bond` takes Registry's genesis as the published one: while Registry has none, lock
+  with `relayer lock-bond -genesis-hash`, the relayer stopped.
 - If a bond payment's outcome is unknown, `bond` stops. Check the wallet's history; only if the payment did not
   happen, run it again with `-previous-payment-failed`.
 - A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
@@ -1184,9 +1199,10 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |
 | `cert-conflict` | Two different facts for one key, or something of yours elsewhere differs: that subject is not signed. Check that only one relayer uses these keys, that the store is the newest, and your node. |
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
+| `bond-withdrawable` | Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once. If you were expelled (you did not leave yourself), run `relayer ctl leave` then `relayer ctl withdraw-bond`, one right after the other; Registry refuses its half of the leave, Bonds takes its own, so go on. A leaver needs only `withdraw-bond`. An expelled member can run `leave` at once, before the BondClear. |
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
-| `burn-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
+| `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 ## Several transactions at once, turns and the wallet hold
 
 **One allocator.** Every transaction of the node wallet (certificates, attestations, digests, votes, CS delivery,
@@ -1389,6 +1405,7 @@ chain yourself first.
 | Check | Can be accepted |
 |---|---|
 | `burn-record-differs`, `mint-hash`, `fabricated-slash` | yes |
+| `debit-record-differs` (the number is the first debit of a range) | once the range is at depth; not while it is only suspected, or compared again after a replaced block |
 | `unknown-claim` (a claim the vault took without its record) | only once it is paid, and only while `i1` passes (the loss is covered again) |
 | `unknown-claim` of a queued claim | no: it is not paid yet |
 | `queue` | no: it leaves the check by itself once the claim is paid. The vault has no call that voids a queued claim |

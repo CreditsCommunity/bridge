@@ -34,6 +34,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
@@ -73,12 +74,16 @@ type options struct {
 	sim.Options
 	// faults is the RELAYER_FAULTS text of a relayer, by index.
 	faults map[int]string
+	// noGenesisFile: the relayers start with new stores after the genesis, without its file. By default each relayer
+	// of set 0 has a store from before the genesis, which it signed, as in production.
+	noGenesisFile bool
 }
 
 type cluster struct {
-	t *testing.T
-	W *sim.World
-	N []*node
+	t             *testing.T
+	W             *sim.World
+	N             []*node
+	noGenesisFile bool
 }
 
 type node struct {
@@ -100,7 +105,7 @@ func newCluster(t *testing.T, o options) *cluster {
 	if o.Relayers == 0 {
 		o.Relayers = 7
 	}
-	c := &cluster{t: t, W: sim.NewWorld(o.Options)}
+	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile}
 	for i := range o.Relayers {
 		x := &node{i: i, c: c, dir: t.TempDir(), faults: o.faults[i], logs: &logBuffer{}}
 		c.N = append(c.N, x)
@@ -148,13 +153,19 @@ func (x *node) start() {
 	id := w.Identities[x.i]
 	set, err := faults.Parse(x.faults)
 	must(t, err)
-	st, err := store.Open(filepath.Join(x.dir, "db", "store.db"), store.Identity{ChainID: w.ChainID(),
+	file := filepath.Join(x.dir, "db", "store.db")
+	_, errFile := os.Stat(file)
+	fresh := errors.Is(errFile, os.ErrNotExist)
+	st, err := store.Open(file, store.Identity{ChainID: w.ChainID(),
 		Vault: w.VaultAddress(), Registry: w.Bridge(), NodeWallet: id.NodeWallet})
 	must(t, err)
 	must(t, w.PrimeStore(st, watched))
 	cfg := x.config()
 	pub, err := publish.New(cfg.Publish.Dir, w.ChainID(), w.Bridge())
 	must(t, err)
+	if fresh && !x.c.noGenesisFile {
+		x.genesisSign(st, pub)
+	}
 	polygon, err := evm.NewMulti([]evm.Source{w.Source(0), w.Source(1)})
 	must(t, err)
 	peers := clusterPeers{x.c}
@@ -170,6 +181,23 @@ func (x *node) start() {
 	})
 	must(t, err)
 	x.st, x.pub, x.r, x.up = st, pub, r, true
+}
+
+// genesisSign is what `relayer genesis-sign` does on a new store, before the relayer first runs. A relayer that is in
+// no set of the genesis has nothing to sign: it gets the genesis from a member.
+func (x *node) genesisSign(st *store.Store, pub *publish.Publisher) {
+	t, w := x.c.t, x.c.W
+	t.Helper()
+	f := w.GenesisFact()
+	values, set0, err := loops.DecodeGenesis(f)
+	must(t, err)
+	signer := w.Identities[x.i].Signer
+	if !slices.ContainsFunc(set0, func(m cert.Member) bool { return m.Signer == signer.Address() }) {
+		return
+	}
+	must(t, loops.SignGenesis(loops.GenesisKeys{Store: st, Pub: pub, Signer: signer, ChainID: w.ChainID(),
+		Bridge: w.Bridge(), Own: func() (publish.CertFile, bool, error) { return publish.CertFile{}, false, nil }},
+		loops.GenesisDoc{Fact: f, Values: values, Set0: set0}))
 }
 
 // stop ends x's process; its store and files stay.
@@ -294,6 +322,14 @@ func (c *cluster) publishFirst(ids ...int) {
 }
 
 // ---- what a scenario reads ----------------------------------------------------------------------
+
+// failed says that x's watchdog has logged a failure of check.
+func (x *node) failed(check string) bool {
+	return strings.Contains(x.logs.String(), "check="+check+" ")
+}
+
+// paused says whether Token is paused.
+func (c *cluster) paused() bool { return c.W.PauseState().Kind != 0 }
 
 // applied counts the relays (Mint: mint calls) of type ty that a contract applied.
 func (c *cluster) applied(ty cert.Type) (n int) {
@@ -505,6 +541,12 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }
 
 func (b *logBuffer) tail(n int) string {

@@ -828,6 +828,21 @@ func (s *Service) lockBond(ctx context.Context, e *loops.Env, p *prepared) error
 	if !ok {
 		p.warn("Bonds holds no bond of this node wallet")
 	}
+	// a locked bond is reachable by whoever linked Bonds: checked now and again right before sending
+	p.verdict = func(ctx context.Context, e *loops.Env) error {
+		bridge, err := key58(e.Cfg.Contracts.Registry)
+		if err != nil || e.Ten.Registry == nil {
+			return fmt.Errorf("control: no Registry to check Bonds' genesis against: %v", err)
+		}
+		if err := (loops.BondsGenesis{Bonds: e.Ten.Bonds, Registry: e.Ten.Registry, Store: e.Store, Pub: e.Pub,
+			Bridge: bridge}).Check(ctx, true); err != nil {
+			return fmt.Errorf("control: refused: %w", err)
+		}
+		return nil
+	}
+	if err := p.verdict(ctx, e); err != nil {
+		return err
+	}
 	p.plan.Summary = fmt.Sprintf("lock the bond of %s CS: only an exit frees it", b.BondCS)
 	p.plain("Bonds", "lockBond", func(ctx context.Context, x *exec) (string, error) {
 		return "", x.e.Ten.Bonds.LockBond(ctx)

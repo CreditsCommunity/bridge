@@ -26,6 +26,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
+	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -340,7 +341,7 @@ func (e *Env) signBootstrap(ctx context.Context, st *bootState, applicants []con
 
 func (e *Env) sendBootstrap(ctx context.Context, st *bootState) {
 	now := e.View.NowMs
-	if now < st.RetryMs || len(st.Sig) != 65 {
+	if now < st.RetryMs || len(st.Sig) != 65 || e.withholdsBootstrap() {
 		return
 	}
 	f, err := cert.Parse(cert.BootstrapConditions, st.Fields, st.Payload)
@@ -359,6 +360,12 @@ func (e *Env) sendBootstrap(ctx context.Context, st *bootState) {
 	default:
 		e.log().Warn("bootstrap: conditions not taken", "day", st.SignedDay, "answer", r.Answer)
 	}
+}
+
+// withholdsBootstrap is the fault withhold for BootstrapConditions, which each applicant sends itself, past the pipeline.
+func (e *Env) withholdsBootstrap() bool {
+	arg := e.Faults.Arg(faults.Withhold)
+	return arg == "all" || slices.Contains(strings.Split(arg, ","), cert.BootstrapConditions.Name())
 }
 
 // qualified counts the applicants Registry would make founders: all four true today or yesterday, and unflagged.

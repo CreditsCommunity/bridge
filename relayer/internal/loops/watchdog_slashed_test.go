@@ -1,6 +1,7 @@
 package loops_test
 
 import (
+	"context"
 	"math/big"
 	"slices"
 	"testing"
@@ -163,5 +164,39 @@ func TestUnjudgedSlashWaits(t *testing.T) {
 	c.slashedAtDepth(t, c.Envs[:1])
 	if signedSlashed(t, e, id) {
 		t.Fatal("signed an unjudged slash")
+	}
+}
+
+// oneEvicted is a Custody that no longer has the record of false claim id.
+type oneEvicted struct {
+	contracts.Custody
+	id uint64
+}
+
+func (o oneEvicted) FalseClaim(ctx context.Context, id uint64) (contracts.FalseClaimRec, bool, error) {
+	if id == o.id {
+		return contracts.FalseClaimRec{}, false, nil
+	}
+	return o.Custody.FalseClaim(ctx, id)
+}
+
+// Matched and unmatched slashes count together against T: a slash that cannot be judged yet does not hold the pause
+// back.
+func TestTSlashedPauseWithOneUnmatched(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3) // T 2
+	c.slashed(t, 1)
+	c.slashedByAll(t, 2)
+	s, ok, err := c.W.Bonds(0).Slash(ctx, c.slashIDOf(t, 2))
+	must(t, err)
+	if !ok || s.FalseID < 0 {
+		t.Fatal("no slash", s)
+	}
+	e := c.Envs[0]
+	e.L.Ten.Custody = oneEvicted{e.L.Ten.Custody, uint64(s.FalseID)}
+	e.L.Records = replaying{e.L.Records}
+	c.judged(t, e)
+	if e.L.WatchdogOK || !slices.Contains(checksOf(t, e), "unbonded") || c.pauseKind() == 0 {
+		t.Fatalf("%v %v", checksOf(t, e), e.L.Alarms)
 	}
 }

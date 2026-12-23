@@ -186,19 +186,25 @@ func (b *base) verify(c *callCtx, f cert.Fact, sigs [][65]byte, excluded uint64)
 	return signersOf(c.w.digest(f), sigs, b.copy.members, excluded)
 }
 
-// applyGenesisCert is lib/Genesis.java check: once, the certificate of this bridge, signed by more than half of
-// set 0. It returns the mask of the signers.
+// applyGenesisCert is lib/Genesis.java check (checkBonded for Bonds): once, the certificate of this bridge, signed by
+// more than half of set 0. It returns the mask of the signers.
+//
+// Bonds is wave 1 and has no SET0_HASH: it takes any well-formed genesis of this bridge signed by more than half of
+// that genesis' own set 0; what protects a bond is its hook (opened), which locks only the signers'.
 func (b *base) applyGenesisCert(c *callCtx, f cert.Fact, sigs [][65]byte) uint64 {
 	if b.linked {
 		throw("done", "genesis")
 	}
-	want := c.w.genesisFact()
-	if f.StructHash(c.w.bridge) != want.StructHash(c.w.bridge) || f.Payload != want.Payload {
+	set0, g := c.w.set0, c.w.genesisData()
+	if b.target == cert.TargetBonds {
+		members, _, _ := strings.Cut(f.Payload, "|")
+		set0, g.vault, g.hash = membersOf(members), common.HexToAddress(f.Fields[9]), f.StructHash(c.w.bridge)
+	} else if want := c.w.genesisFact(); f.StructHash(c.w.bridge) != want.StructHash(c.w.bridge) || f.Payload != want.Payload {
 		throw("mismatch", "genesis")
 	}
-	signed := signersOf(c.w.digest(f), sigs, c.w.set0, 0)
-	need(signed, len(c.w.set0)/2+1)
-	b.open(c.w.genesisData(), c.w.set0, c.now)
+	signed := signersOf(c.w.digest(f), sigs, set0, 0)
+	need(signed, len(set0)/2+1)
+	b.open(g, set0, c.now)
 	return signed
 }
 
@@ -211,7 +217,7 @@ func (b *base) applySignerSet(c *callCtx, f cert.Fact, sigs [][65]byte) {
 	if next != b.copy.nonce+1 {
 		throw("state", "signer set nonce ahead")
 	}
-	need(b.verify(c, f, sigs, 0), b.copy.th().Majority)
+	need(signersOf(cert.Digest(c.w.chainID, f, c.w.bridge, b.genesis.vault), sigs, b.copy.members, 0), b.copy.th().Majority)
 	b.copy = copySet{nonce: next, appliedAt: c.now, members: membersOf(f.Payload)}
 	b.end("sets").add(f.Key(), f.StructHash(c.w.bridge))
 }

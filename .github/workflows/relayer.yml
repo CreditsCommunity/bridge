@@ -62,7 +62,7 @@ jobs:
   unit:
     name: Unit (Thrift generation, go vet, go test)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -80,7 +80,57 @@ jobs:
 
       # the fault switches (internal/faults) exist only with this tag; the run above is the build without them
       - name: Vet and test with fault injection
-        run: cd relayer && go vet -tags faults ./... && go test -tags faults ./...
+        run: cd relayer && go vet -tags faults ./... && go test -tags faults -timeout 20m ./...
+
+  # The acceptance scenarios of plan Task 36: relayers with fault injection on the simulated chains. Their own tag
+  # keeps them out of `unit`. The last group takes whatever the others do not, so no new test is left out.
+  sim-acceptance:
+    name: Acceptance on the simulated chains (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: withheld
+            tests: -run 'Withheld|NMinus' -skip 'WithheldPerType'
+          - group: withheld-types
+            tests: -run 'WithheldPerType' -skip 'WithheldPerType/^(Payout|Participation|ConditionsDay)$'
+          # the three types that need a week or two days lived hour by hour
+          - group: withheld-weekly
+            tests: -run 'WithheldPerType/^(Payout|Participation|ConditionsDay)$'
+          - group: slashing
+            tests: -run 'Slash|Coalition|FalseClaim' -skip 'Withheld|NMinus'
+          - group: load
+            tests: -run 'Pause|Spam|Offline|Timed' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim'
+          - group: scenario16
+            tests: -run 'Scenario16' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed'
+          - group: members
+            tests: -run 'Rotation|Genesis|MajorityShrink|Unbonded'
+          - group: two-lives-and-bar
+            tests: -run 'Rotates16|LeaversRaise'
+          - group: rest
+            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed|Scenario16|Rotat|Genesis|MajorityShrink|LeaversRaise|Unbonded'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      # Ubuntu 24.04 ships thrift 0.19.0; make gen checks the version
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Scenarios
+        env:
+          TMPDIR: /dev/shm
+        run: |
+          make -C relayer gen
+          cd relayer
+          go vet -tags 'faults acceptance' ./internal/acceptance
+          go test -v -tags 'faults acceptance' -parallel 4 -timeout 9m ${{ matrix.tests }} ./internal/acceptance
 
   claim-page:
     name: Claim page (node --test, vendored ethers)

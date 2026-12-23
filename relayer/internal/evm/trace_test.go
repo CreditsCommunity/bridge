@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
@@ -404,4 +406,41 @@ type slowSource struct {
 
 func (slowSource) TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error) {
 	return traceTx, false, nil
+}
+
+// The answers of Anvil for a claim that did not go straight to the vault (testdata/trace, anvil_test.go).
+func TestTracesOfAnvil(t *testing.T) {
+	// the vault of anvil_test.go's deployment
+	vault := common.HexToAddress("0x5fc8d32690cc91d4c39d9d3abcbd16989f875707")
+	for _, c := range []struct {
+		name  string
+		calls int
+	}{
+		{"wrapper", 1},      // through a contract: the vault executes it
+		{"delegatecall", 0}, // the vault's code on another contract's storage pays nothing of the vault's
+		{"reverted", 0},     // only the parent carries the error: its whole subtree is undone
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw, err := os.ReadFile("testdata/trace/" + c.name + ".json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var root struct {
+				To    common.Address
+				Input hexutil.Bytes
+			}
+			if err := json.Unmarshal(raw, &root); err != nil {
+				t.Fatal(err)
+			}
+			s := traceSource{raw: string(raw), tx: types.NewTx(&types.LegacyTx{To: &root.To, Data: root.Input})}
+			f, ok, alarms := ask2(t, NewTracer([]Source{s, s}, vault, false, nil))
+			if !ok || len(alarms) != 0 || len(f) != c.calls {
+				t.Fatal("traced", ok, alarms, got(f))
+			}
+			if c.calls == 1 && (f[0].Type != "CALL" || f[0].Contract != vault || f[0].Reverted ||
+				!strings.HasPrefix(hexutil.Encode(f[0].Input), "0x24756277")) {
+				t.Fatal(got(f))
+			}
+		})
+	}
 }

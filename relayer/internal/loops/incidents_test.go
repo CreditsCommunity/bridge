@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -300,4 +301,107 @@ func TestAcceptancesDoNotHideWhatTheListCannotHold(t *testing.T) {
 	e.start(t)
 	c.judged(t, e)
 	overflowed()
+}
+
+// asAsked is Custody showing record id as Token's burn request has it: the false one's block was replaced.
+type asAsked struct {
+	contracts.Custody
+	token contracts.Token
+	id    uint64
+}
+
+func (a asAsked) right(ctx context.Context, w contracts.Withdrawal) (contracts.Withdrawal, error) {
+	b, _, err := a.token.Burn(ctx, w.ID)
+	w.To = b.To
+	w.Hash = eip712.HashStruct(w.Claim())
+	return w, err
+}
+
+func (a asAsked) Withdrawal(ctx context.Context, id uint64) (contracts.Withdrawal, bool, error) {
+	w, ok, err := a.Custody.Withdrawal(ctx, id)
+	if err != nil || !ok || id != a.id {
+		return w, ok, err
+	}
+	w, err = a.right(ctx, w)
+	return w, ok, err
+}
+
+func (a asAsked) WithdrawalsFrom(ctx context.Context, from uint64, n int) ([]contracts.Withdrawal, error) {
+	list, err := a.Custody.WithdrawalsFrom(ctx, from, n)
+	for i := range list {
+		if err == nil && list[i].ID == a.id {
+			list[i], err = a.right(ctx, list[i])
+		}
+	}
+	return list, err
+}
+
+// full is a watchdog whose list of false burns is full, all accepted, and one more false burn ready.
+func full(t *testing.T) (c *wdCluster, e *env, last uint64) {
+	t.Helper()
+	c = funded(t, 5)
+	var ids []uint64
+	for range 17 {
+		ids = append(ids, c.burn(t, 5*usd))
+	}
+	for _, id := range ids[:16] {
+		c.falseRecord(t, id)
+	}
+	e = c.Envs[4]
+	c.judged(t, e)
+	for _, id := range ids[:16] {
+		accept(t, e, "burn-record-differs", id)
+	}
+	c.judged(t, e)
+	e.healthyWatch(t)
+	return c, e, ids[16]
+}
+
+func marked(t *testing.T, e *env) bool {
+	t.Helper()
+	list, err := loops.Incidents(e.L)
+	must(t, err)
+	return slices.ContainsFunc(list, func(i loops.Incident) bool { return i.Overflow != 0 })
+}
+
+func TestAShallowFindingBeyondAFullListIsNotMarked(t *testing.T) {
+	t.Parallel()
+	c, e, last := full(t)
+	c.falseRecord(t, last)
+	c.jump(t, 20*time.Second)
+	watch(t, e)
+	if marked(t, e) || e.L.WatchdogOK {
+		t.Fatal("a shallow finding was latched, or passed", e.L.Alarms)
+	}
+	// its block is replaced, and what replaces it is the request
+	c.W.ReplaceCreditsBlock(e.L.Health.Head)
+	e.L.Ten.Custody = asAsked{e.L.Ten.Custody, e.L.Ten.Token, last}
+	c.judged(t, e)
+	c.judged(t, e)
+	if marked(t, e) {
+		t.Fatal("marked")
+	}
+	e.healthyWatch(t)
+}
+
+func TestAReplacedBlockDropsTheMark(t *testing.T) {
+	t.Parallel()
+	c, e, last := full(t)
+	c.falseRecord(t, last)
+	c.jump(t, 20*time.Second)
+	watch(t, e)
+	seen := e.L.Health.Head
+	c.judged(t, e)
+	if !marked(t, e) {
+		t.Fatal("not marked at depth")
+	}
+	c.W.ReplaceCreditsBlock(seen)
+	// the block is one the watch still compares
+	e.L.Ten.Custody = asAsked{e.L.Ten.Custody, e.L.Ten.Token, last}
+	c.judged(t, e)
+	c.judged(t, e)
+	if marked(t, e) {
+		t.Fatal("still marked")
+	}
+	e.healthyWatch(t)
 }

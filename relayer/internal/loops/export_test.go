@@ -17,3 +17,6 @@ func (e *Env) SetOpenSuspicion(on bool) { e.openSuspicion = on }
 
 // ResetMintPace lets MintHistoryStep read at once, as after its 10 minutes.
 func (e *Env) ResetMintPace() { e.mintReadMs = 0 }
+
+// ErrNotYet is the answer of a check that is not complete.
+var ErrNotYet = errNotYet

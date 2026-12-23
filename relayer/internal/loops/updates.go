@@ -157,8 +157,9 @@ func trim0x(s string) string {
 }
 
 // updates are the messages of (kind, nonce) that this relayer and its peers published, with the members' signatures.
-func (e *Env) updates(ctx context.Context, kind string, nonce uint64,
-	signers map[common.Address]bool) (map[[32]byte]*updateCandidate, error) {
+// The peers in down are not asked; one that does not answer is put there.
+func (e *Env) updates(ctx context.Context, kind string, nonce uint64, signers map[common.Address]bool,
+	down map[string]bool) (map[[32]byte]*updateCandidate, error) {
 	found := map[[32]byte]*updateCandidate{}
 	own, ok, err := e.Pub.GetUpdate(kind, nonce)
 	if err != nil {
@@ -176,7 +177,7 @@ func (e *Env) updates(ctx context.Context, kind string, nonce uint64,
 		}
 	}
 	slices.Sort(urls)
-	publish.Ask(ctx, urls, map[string]bool{}, 10*time.Second,
+	publish.Ask(ctx, urls, down, 10*time.Second,
 		func(ctx context.Context, url string) (publish.UpdateFile, error) {
 			return e.Peers.Update(ctx, url, kind, nonce)
 		},
@@ -204,7 +205,7 @@ func sortedSigs(sigs map[common.Address][65]byte) [][65]byte {
 // peers', in ascending signer order.
 func CollectSignatures(ctx context.Context, e *Env, kind string, nonce uint64, msgHash [32]byte,
 	signers map[common.Address]bool) ([][65]byte, error) {
-	found, err := e.updates(ctx, kind, nonce, signers)
+	found, err := e.updates(ctx, kind, nonce, signers, map[string]bool{})
 	if c := found[msgHash]; c != nil {
 		return sortedSigs(c.sigs), err
 	}

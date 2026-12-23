@@ -98,8 +98,10 @@ jobs:
             tests: -run 'Slash|Coalition|FalseClaim' -skip 'Withheld|NMinus'
           - group: load
             tests: -run 'Pause|Spam|Offline|Timed' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim'
+          - group: scenario16
+            tests: -run 'Scenario16' -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed'
           - group: rest
-            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed'
+            tests: -skip 'Withheld|NMinus|Slash|Coalition|FalseClaim|Pause|Spam|Offline|Timed|Scenario16'
     steps:
       - uses: actions/checkout@v4
 

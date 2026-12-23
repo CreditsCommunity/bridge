@@ -66,6 +66,7 @@ func TestAcceptedBurnRecordLetsSigningGoOn(t *testing.T) {
 	c.falseRecord(t, first)
 	e := c.Envs[4]
 	c.judged(t, e)
+	c.turn(t, e) // the pauses go in turn
 	if !slices.Contains(checksOf(t, e), "burn-record-differs") || c.pauseKind() == 0 {
 		t.Fatal(e.L.Alarms)
 	}

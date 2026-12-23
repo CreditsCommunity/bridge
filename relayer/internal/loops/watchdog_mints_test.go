@@ -152,14 +152,14 @@ func TestRememberedMintIsReadAgainAfterAReplacedBlock(t *testing.T) {
 	t.Parallel()
 	c, e, m := slowMints(t, 6, 0)
 	m.gap = true
-	c.judged(t, e)
+	watch(t, e) // the records are read and remembered at this head
 	m.read()
 	m.change[3] = [32]byte{1}
-	c.judged(t, e)
+	watch(t, e)
 	if m.reads[3] != 0 {
 		t.Fatal("a record judged good was read again", m.reads)
 	}
-	c.jump(t, time.Second)
+	// a block the readings rest on is replaced
 	seq, err := c.W.Chain().Sync(ctx)
 	must(t, err)
 	c.W.ReplaceCreditsBlock(seq.LastBlock - 1)

@@ -26,6 +26,12 @@ type sourceMint struct {
 	err error
 }
 
+func (m sourceMint) Window(ctx context.Context) (contracts.Window, error) {
+	w, err := m.wdMint.Window(ctx)
+	w.MintedAbove++ // one id to read
+	return w, err
+}
+
 func (m sourceMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
 	if calledBy(".checkMints") {
 		return contracts.MintRecord{}, errors.Join(errors.New("other"), fmt.Errorf("%w: %w", loops.ErrNotYet, m.err))

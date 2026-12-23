@@ -17,6 +17,12 @@ import (
 // notYetMint is a Mint whose records the watchdog cannot finish reading.
 type notYetMint struct{ wdMint }
 
+func (m notYetMint) Window(ctx context.Context) (contracts.Window, error) {
+	w, err := m.wdMint.Window(ctx)
+	w.MintedAbove++ // one id to read
+	return w, err
+}
+
 func (m notYetMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
 	if calledBy(".checkMints") {
 		return contracts.MintRecord{}, loops.ErrNotYet

@@ -89,7 +89,7 @@ func falseMint(e *env, id uint64, on *bool) {
 			return contracts.MintRecord{ID: id, Status: 1, Hash: [32]byte{1}}
 		}
 		return r
-	}, true}
+	}, true, id + 1}
 }
 
 // N-1: a source that lags by a round, with a deposit every round, pauses nothing and stops no signing.

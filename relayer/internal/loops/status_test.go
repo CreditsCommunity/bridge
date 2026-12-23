@@ -641,6 +641,13 @@ func TestOrphanFlagAcrossASignerSetChange(t *testing.T) {
 
 type unreadableMint struct{ mintTen }
 
+// there is a record to read: nothing at or past above has one
+func (u unreadableMint) Window(ctx context.Context) (contracts.Window, error) {
+	w, err := u.mintTen.Window(ctx)
+	w.MintedAbove = max(w.MintedAbove, 1)
+	return w, err
+}
+
 func (u unreadableMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
 	if id == 0 {
 		return contracts.MintRecord{}, errors.New("unreadable")

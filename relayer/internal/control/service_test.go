@@ -599,6 +599,10 @@ func TestProveFalseClaimRefusesARecordedOne(t *testing.T) {
 	sig := g.W.SignClaim(c, 1)[0]
 	g.jump(t, time.Hour)
 	g.run(t, 3)
+	// the command comes right after a cycle: the node's head is the present one
+	for _, x := range g.Nodes {
+		must(t, x.r.Cycle(ctx))
+	}
 	_, err = g.S.Prepare(ctx, control.Op{Kind: "prove-false-claim", Payload: claimFile(c),
 		Members: []string{hexutil.Encode(sig[:])}})
 	if err == nil || !strings.Contains(err.Error(), "records this payment") {

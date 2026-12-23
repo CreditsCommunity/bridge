@@ -1385,6 +1385,9 @@ chain yourself first.
 - A check keeps at most 16 findings, the accepted ones among them. For `mint-hash` and `fabricated-slash` one more
   is not passed: the watchdog is never complete, nothing is signed, and `incidents` shows
   "16 findings listed, more not shown: <check>". With that many false records this command is not the remedy.
+- A check lists at most 16 open findings (accepted ones do not count), and what does not fit is not shown. While 16
+  are open nothing of that check can be accepted, so it goes on failing. With that many false records this command is
+  not the remedy.
 - It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
 
 ## False claims, BondClear and unbound keys

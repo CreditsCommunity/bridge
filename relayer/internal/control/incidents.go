@@ -23,7 +23,7 @@ func (s *Service) Incidents(context.Context) (out []loops.Incident, err error) {
 // acceptedIncidents are those with an acceptance, standing or not.
 func acceptedIncidents(e *loops.Env) ([]loops.Incident, error) {
 	list, err := loops.Incidents(e)
-	return slices.DeleteFunc(list, func(i loops.Incident) bool { return i.AcceptedAtMs == 0 && !i.More }), err
+	return slices.DeleteFunc(list, func(i loops.Incident) bool { return i.AcceptedAtMs == 0 }), err
 }
 
 // local is a plan of one change of this relayer's store: nothing is sent to a chain.
@@ -64,7 +64,10 @@ func (s *Service) acceptIncident(_ context.Context, e *loops.Env, p *prepared) e
 	p.warn("no pause ends by this; a change of the finding, or another one, fails the check again")
 	p.verdict = func(_ context.Context, e *loops.Env) error {
 		now, err := loops.FindIncident(e, op.Check, op.ID)
-		if err != nil || now.Blocked != "" || now.Hash != found.Hash {
+		if err == nil && now.Blocked != "" {
+			return fmt.Errorf("control: refused: %s", now.Blocked)
+		}
+		if err != nil || now.Hash != found.Hash {
 			return errors.Join(errors.New("control: refused: the finding changed since the plan: prepare it again"), err)
 		}
 		return nil

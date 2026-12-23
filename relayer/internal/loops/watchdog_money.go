@@ -385,9 +385,7 @@ func (r *wdRun) rereadClaims(ctx context.Context) error {
 // bad keeps a Custody record that has no matching request; it stays in I1, as the vault would pay it.
 func (r *wdRun) bad(id uint64, why string, w contracts.Withdrawal) {
 	r.l.Open[id] = openRec{int64(w.Amount), w.Hash}
-	if len(r.l.BadBurns) < wdBad {
-		r.l.BadBurns[id] = why
-	}
+	keep(r.l.BadBurns, id, why, r.accepted("burn-record-differs"))
 }
 
 // claims takes up the vault's claim events up to the finalized block final.
@@ -435,9 +433,7 @@ func (r *wdRun) claim(ev evm.ClaimEvent) {
 }
 
 func (r *wdRun) badClaim(id uint64, c claimBad) {
-	if len(r.l.BadClaims) < wdBad {
-		r.l.BadClaims[id] = c
-	}
+	keep(r.l.BadClaims, id, c, r.accepted("unknown-claim"))
 }
 
 // checkI1 is I1, and the claims and queued claims of the vault against Custody's records. The readings are taken in
@@ -756,7 +752,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	}
 	for _, m := range open {
 		if m.Minted != m.Own {
-			errs = append(errs, listFinding("mint-hash", r.l.BadMints, m.DepositID, badMint{m.Minted, m.Own}))
+			keep(r.l.BadMints, m.DepositID, badMint{m.Minted, m.Own}, r.accepted("mint-hash"))
 		}
 	}
 	window, err := e.Ten.Mint.Window(ctx)
@@ -869,7 +865,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		case rec.Status == 1:
 			if rec.Hash != own {
 				delete(r.l.GoodMints, id)
-				errs = append(errs, listFinding("mint-hash", r.l.BadMints, id, badMint{rec.Hash, own}))
+				keep(r.l.BadMints, id, badMint{rec.Hash, own}, accepted)
 			} else {
 				delete(r.l.BadMints, id)
 				if judged && fresh[id] && haveDeep && rec.TimeMs <= deep {
@@ -891,8 +887,7 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 					r.l.Unverified = r.l.Unverified[max(0, len(r.l.Unverified)-wdBad):]
 				}
 			case h != own:
-				err := listFinding("mint-hash", r.l.BadMints, id, badMint{h, own})
-				judged, errs = judged && err == nil, append(errs, err)
+				keep(r.l.BadMints, id, badMint{h, own}, accepted)
 			}
 		}
 		// a record that is not yet deep stays in the walk: a replaced block can still change it
@@ -1102,7 +1097,7 @@ func (r *wdRun) checkSlashes(ctx context.Context) ([]Failure, error) {
 			errs = append(errs, err)
 			continue
 		case why != "":
-			errs = append(errs, listFinding("fabricated-slash", r.l.BadSlash, id, why))
+			keep(r.l.BadSlash, id, why, r.accepted("fabricated-slash"))
 		case matched: // only a record read that matches clears it: one not shown stays bad
 			delete(r.l.BadSlash, id)
 		}

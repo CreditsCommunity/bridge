@@ -192,8 +192,9 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 	if len(st.Sent) != len(chunks) {
 		st.Sent = make([]bool, len(chunks))
 	}
+	before := st.LastMs
 	st.LastMs = now
-	counted := 0
+	counted, reached, lost := 0, 0, 0
 	for i, payload := range chunks {
 		att, err := e.Ten.Attest.Attestation(ctx, kindParticipation, d, i)
 		if err != nil {
@@ -219,12 +220,20 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 		answer, err := e.Ten.Attest.Attest(ctx, d, kindParticipation, payload, e.Version)
 		if err != nil {
 			e.log().Warn("attest: report not taken", "day", d, "chunk", i, "error", err)
+			if notSent(err) {
+				lost++
+			} else {
+				reached++
+			}
 			continue
 		}
+		reached++
 		st.Sent[i] = answer != "evicted"
 	}
 	if st.Done = counted == len(chunks); st.Done {
 		st.DoneHead = e.Health.Head
+	} else if reached == 0 && (lost > 0 || ctx.Err() != nil) {
+		st.LastMs = before // nothing left: no wait
 	}
 	return n, e.saveState(key, st)
 }

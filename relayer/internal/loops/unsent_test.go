@@ -84,17 +84,27 @@ func (x wireExchange) DeliverCs(ctx context.Context, to [32]byte) error {
 func TestUnsentDeliveryIsNotDelayed(t *testing.T) {
 	t.Parallel()
 	x := newExchange(t, 3)
-	ws := x.claims(t, 2000, 1)
+	x.sell(t, wallet(1), 1000*cs, 100_000)
+	x.W.Deposit(user(1), 100*usd, 0)
+	x.finalize()
+	x.run(t, 3)
+	x.settle(t)
+	for _, e := range x.Envs {
+		must(t, loops.CreditStep(ctx, e.L))
+	}
+	x.pipe(t)
 	e := x.Envs[0]
 	w := &wire{down: true}
 	e.L.Ten.Exchange = wireExchange{e.L.Ten.Exchange, w}
 	x.deliver(t, 0) // the delay is drawn
 	x.W.Advance(61 * time.Second)
 	e.refresh(t)
-	_ = loops.DeliverStep(ctx, e.L)
+	if err := loops.DeliverStep(ctx, e.L); err == nil {
+		t.Fatal("nothing was tried")
+	}
 	w.down = false
 	x.deliver(t, 0)
-	if w.calls != 1 || x.delivered(t)[ws[0]] != 1 {
+	if w.calls != 1 || x.delivered(t)[user(1)] != 1 {
 		t.Fatal(w.calls, x.delivered(t))
 	}
 }

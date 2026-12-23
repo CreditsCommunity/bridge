@@ -252,6 +252,7 @@ func (e *Env) send(ctx context.Context, run *deliverRun, q Deliveries, k string,
 	}
 	// stored before the call with the wait of one more refusal, so that neither a crash nor a state that is a block
 	// late pays twice
+	before := d
 	d.NotBeforeMs = e.View.NowMs + deliverBackOff(d.Refusals+1).Milliseconds()
 	q[k], run.sent[k], run.book.changed = d, true, true
 	if err := e.saveDeliveries(run.book); err != nil {
@@ -264,6 +265,11 @@ func (e *Env) send(ctx context.Context, run *deliverRun, q Deliveries, k string,
 		q[k], run.book.changed = d, true
 		e.log().Warn("delivery not made", "wallet", k, "refusals", d.Refusals, "error", err)
 		return nil
+	case notSent(err):
+		// nothing left: no wait
+		q[k], run.book.changed = before, true
+		delete(run.sent, k)
+		return errors.Join(fmt.Errorf("loops: deliverCs to %s: %w", k, err), e.saveDeliveries(run.book))
 	case err != nil:
 		return fmt.Errorf("loops: deliverCs to %s: %w", k, err)
 	}

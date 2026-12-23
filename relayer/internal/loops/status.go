@@ -817,6 +817,12 @@ func (e *Env) updateStatuses(ctx context.Context, w *knownWallets) error {
 		}
 		if _, err := e.Ten.Registry.UpdateStatus(ctx, r.ID); err != nil {
 			e.log().Warn("updateStatus not made", "relayerId", r.ID, "error", err)
+			if notSent(err) {
+				delete(b.Tried, subject) // nothing left: again at the next cycle
+				if err := e.saveBook(b); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

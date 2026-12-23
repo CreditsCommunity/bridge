@@ -229,21 +229,33 @@ func (e *Env) ConditionsStep(ctx context.Context) error {
 	if st.LastMs != 0 && now-st.LastMs < resendAfterMs || !e.verdictOK() || !e.mirrorHolds(ctx, cert.TargetAttest) {
 		return nil
 	}
+	before := st.LastMs
 	st.LastMs = now
 	if err := e.saveState(stateConditions, st); err != nil {
 		return err
 	}
 	entries := e.heldEntries(ctx, st)
+	// nothing sent: no wait, unless there was nothing to send, which paid reads found
+	unsent := func() error {
+		st.LastMs = before
+		return e.saveState(stateConditions, st)
+	}
 	if ctx.Err() != nil {
-		return fmt.Errorf("loops: %w", ctx.Err())
+		return errors.Join(fmt.Errorf("loops: %w", ctx.Err()), unsent())
 	}
 	// the reading may have taken long
-	if len(entries) == 0 || !e.verdictOK() {
+	if len(entries) == 0 {
 		return nil
+	}
+	if !e.verdictOK() {
+		return unsent()
 	}
 	answer, err := e.Ten.Attest.Attest(ctx, st.Day, kindConditions, attest.ConditionsPayload(entries), e.Version)
 	if err != nil {
 		e.log().Warn("attest: conditions not taken", "day", st.Day, "error", err)
+		if notSent(err) {
+			return unsent()
+		}
 		st.Refused = st.Refused || errors.Is(err, contracts.ErrRefused)
 	} else {
 		st.Done = answer == "accepted" || strings.HasPrefix(answer, "pending ")
@@ -445,8 +457,9 @@ func (e *Env) VotersStep(ctx context.Context) error {
 		!e.mirrorHolds(ctx, cert.TargetTally) {
 		return nil
 	}
+	before := st.LastMs
 	st.LastMs = now
-	sends := 0
+	sends, lost := 0, 0
 	for i, payload := range chunks {
 		if st.Done[i] || sends >= maxVoterSends || !e.verdictOK() {
 			continue
@@ -462,9 +475,16 @@ func (e *Env) VotersStep(ctx context.Context) error {
 		answer, err := e.Ten.Tally.SubmitVoters(ctx, st.Day, i, payload, e.Version)
 		if err != nil {
 			e.log().Warn("attest: voters not taken", "day", st.Day, "chunk", i, "error", err)
+			if notSent(err) {
+				lost++
+			}
 			continue
 		}
 		st.Done[i], st.Answered[i] = answer == "accepted", true
+	}
+	// nothing sent: no wait
+	if sends == lost && (lost > 0 || ctx.Err() != nil || !e.verdictOK()) {
+		st.LastMs = before
 	}
 	return e.saveState(stateVoters, st)
 }

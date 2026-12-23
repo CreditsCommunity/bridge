@@ -849,7 +849,7 @@ func (r *wdRun) checkOwnBond(ctx context.Context) ([]Failure, error) {
 		r.s.FreeSinceMs = r.h.HeadTimeMs
 	}
 	e.alarm(AlarmBondWithdrawable, "critical", true, "sinceMs", r.s.FreeSinceMs, "amountCS", b.BondCS,
-		"do", "relayer ctl withdraw-bond, at once (leave first if Bonds answers member)")
+		"do", "at once: relayer ctl leave, then relayer ctl withdraw-bond (leave already done: withdraw-bond alone)")
 	return nil, nil
 }
 

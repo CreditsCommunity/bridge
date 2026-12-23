@@ -45,7 +45,7 @@ func TestBondWithdrawableAlarm(t *testing.T) {
 		return x
 	}
 	first := since()
-	for _, want := range []string{"alarm bond-withdrawable", "critical=true", "amountCS=100000", "withdraw-bond"} {
+	for _, want := range []string{"alarm bond-withdrawable", "critical=true", "amountCS=100000", "relayer ctl leave, then relayer ctl withdraw-bond"} {
 		if !strings.Contains(log.String(), want) {
 			t.Fatal(want, "is not in", log.String())
 		}

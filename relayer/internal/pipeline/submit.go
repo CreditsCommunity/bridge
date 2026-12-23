@@ -18,6 +18,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/mr-tron/base58"
 )
 
 const (
@@ -56,12 +57,11 @@ func outcomeUnknown(err error) bool { return errors.Is(err, credits.ErrOutcomeUn
 // shortfallAgain is how often a debit range Token refused for a shortfall is sent again with no voidShortfall.
 const shortfallAgain = 24 * time.Hour
 
-// answerGone is the stored answer of a vote outcome whose application Registry no longer holds, waiting for depth.
+// answerGone is the stored answer of a certificate refused for good, waiting for depth.
 const answerGone = "gone"
 
-// outcomeGone settles as superseded a VoteOutcome whose relayer id Registry no longer holds as Applied with that
-// voteStart, read at depth: Registry would refuse it for ever. gone says it is not to be sent now. A read that fails
-// keeps it as it is.
+// outcomeGone is gone for a VoteOutcome whose relayer id Registry no longer holds as Applied with that voteStart:
+// Registry would refuse it for ever. A read that fails keeps it as it is.
 func (p *Pipeline) outcomeGone(ctx context.Context, c contracts.Common, k id, t cert.Target, rec store.RelayRec,
 	f cert.Fact) (gone bool, err error) {
 	registry, ok := c.(contracts.Registry)
@@ -76,12 +76,43 @@ func (p *Pipeline) outcomeGone(ctx context.Context, c contracts.Common, k id, t 
 	for _, r := range list {
 		if strconv.FormatUint(r.ID, 10) == f.Fields[0] && r.Status == contracts.RelayerApplied &&
 			strconv.FormatInt(r.VoteStartMs, 10) == f.Fields[1] {
-			if rec.Answer == answerGone { // forgotten, so that a later reading counts its depth from itself
-				rec.Answer, rec.Seq = "", 0
-				return false, p.d.Store.SetRelayState(k.t, k.key, t, rec)
-			}
-			return false, nil
+			return p.gone(ctx, k, t, rec, false)
 		}
+	}
+	return p.gone(ctx, k, t, rec, true)
+}
+
+// clearGone is gone for a BondClear of an exit that is not the bond's any more, the copy of nonce copyNonce having
+// reached it: its relayer withdrew or bonded again, and exit nonces only grow, so Bonds would refuse it for ever.
+func (p *Pipeline) clearGone(ctx context.Context, c contracts.Common, k id, t cert.Target, rec store.RelayRec,
+	copyNonce uint64) (gone bool, err error) {
+	bonds, ok := c.(contracts.Bonds)
+	if !ok || p.d.Depth == nil {
+		return false, nil
+	}
+	wallet, exit, _ := strings.Cut(k.key, ":")
+	node, decodeErr := base58.Decode(wallet)
+	n, err := strconv.ParseInt(exit, 10, 64)
+	if err != nil || decodeErr != nil || len(node) != 32 {
+		return false, nil
+	}
+	b, found, err := bonds.Bond(ctx, [32]byte(node))
+	if err != nil {
+		p.log.Warn("pipeline: bond not read", "error", err)
+		return false, nil
+	}
+	return p.gone(ctx, k, t, rec, copyNonce >= uint64(n) && (!found || b.ExitNonce != n))
+}
+
+// gone settles as superseded a certificate seen to be refused for good, once that reading is deep. gone says it is
+// not to be sent now.
+func (p *Pipeline) gone(ctx context.Context, k id, t cert.Target, rec store.RelayRec, is bool) (bool, error) {
+	if !is {
+		if rec.Answer == answerGone { // forgotten, so that a later reading counts its depth from itself
+			rec.Answer, rec.Seq = "", 0
+			return false, p.d.Store.SetRelayState(k.t, k.key, t, rec)
+		}
+		return false, nil
 	}
 	depth := p.d.Depth()
 	switch {
@@ -353,6 +384,11 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 	set, ok := p.newCopies().of(ctx, e, t)
 	if !ok {
 		return nil, nil
+	}
+	if k.t == cert.BondClear {
+		if gone, err := p.clearGone(ctx, c, k, t, rec, set.Nonce); gone || err != nil {
+			return nil, err
+		}
 	}
 	if k.t == cert.SignerSet && e.Fact.Fields[0] != strconv.FormatUint(set.Nonce+1, 10) {
 		return nil, nil // the copy is not at the nonce before

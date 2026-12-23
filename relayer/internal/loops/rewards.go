@@ -33,6 +33,8 @@ import (
 const (
 	AlarmParticipationDiffers = "participation-differs"
 	AlarmPayoutDiffers        = "payout-differs"
+	// AlarmPayeesDiffer: the payees Rewards took for a member are not the list this relayer signed, or it signed none.
+	AlarmPayeesDiffer = "payees-differ"
 )
 
 // ErrNotAtHand is a derivation that lacks an input: not signed, and not a contradiction.

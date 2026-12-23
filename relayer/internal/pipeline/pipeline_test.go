@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -161,10 +162,18 @@ func TestThresholdCountedOnTargetCopy(t *testing.T) {
 	}
 }
 
-func TestSubmitWaitsRandomDelayThenOnce(t *testing.T) {
+func TestSubmitWaitsItsTurnThenOnce(t *testing.T) {
 	r := newRig(t, 5, 0)
 	f := r.burns(1)[0]
-	n := r.nodes[0]
+	// the relayer that is second in turn
+	var members []cert.Member
+	for _, id := range r.w.Identities {
+		members = append(members, cert.Member{Signer: id.Signer.Address()})
+	}
+	n := r.nodes[slices.IndexFunc(members, func(m cert.Member) bool {
+		return pipeline.Distance(members, m.Signer, cert.Burn, f.Key(), cert.TargetCustody, 0) == 1
+	})]
+	n.turn = 15 * time.Second
 	var sent []cert.Signed
 	n.hook = func(ten contracts.Ten) contracts.Ten {
 		real := ten.Custody
@@ -177,15 +186,11 @@ func TestSubmitWaitsRandomDelayThenOnce(t *testing.T) {
 	n.build()
 	r.sign(burnItem(f), seq(5)...)
 	n.collect()
-	delay := time.Duration(randInt63n(1, 60_001)) * time.Millisecond
-	if delay <= 0 {
-		t.Fatal("seed gives no delay")
-	}
 	n.submit()
-	r.w.Advance(delay - time.Millisecond)
+	r.w.Advance(n.turn - time.Millisecond)
 	n.submit()
 	if len(sent) != 0 {
-		t.Fatal("sent before the delay")
+		t.Fatal("sent before its turn")
 	}
 	r.w.Advance(time.Millisecond)
 	n.submit()
@@ -272,7 +277,7 @@ func TestRefusedBacksOff(t *testing.T) {
 	if n.alarm("relay-refused:Burn") {
 		t.Fatal("alarm at the first refusal")
 	}
-	r.w.Advance(9 * time.Minute)
+	r.w.Advance(8 * time.Minute)
 	at(1)
 	r.w.Advance(time.Minute)
 	at(2)
@@ -286,6 +291,8 @@ func TestRefusedBacksOff(t *testing.T) {
 	r.w.Advance(23 * time.Hour)
 	at(3)
 	r.w.Advance(time.Hour)
+	n.submit()
+	r.w.Advance(61 * time.Second) // the last in turn also waits a random part of a minute
 	at(4)
 	r.w.Advance(time.Hour)
 	at(4)
@@ -573,7 +580,7 @@ func TestSubmitAfterUnknownOutcomeChecksCertDone(t *testing.T) {
 	r.sign(burnItem(f), 0, 1, 2)
 	n.collect()
 	r.w.OutcomeUnknown(0, 1)
-	n.run()
+	n.submit()
 	if n.state(cert.Burn, "0", cert.TargetCustody).State != store.RelaySent {
 		t.Fatalf("%+v", n.state(cert.Burn, "0", cert.TargetCustody))
 	}
@@ -602,7 +609,7 @@ func TestUnknownOutcomeNotLandedWaits(t *testing.T) {
 	r.sign(burnItem(f), 0, 1, 2)
 	n.collect()
 	n.run()
-	r.w.Advance(9 * time.Minute)
+	r.w.Advance(8 * time.Minute)
 	n.submit()
 	if count != 1 {
 		t.Fatalf("%d relays", count)
@@ -860,15 +867,16 @@ func TestResendOrderIrrelevant(t *testing.T) {
 		must(t, err)
 		return f
 	}
-	n := r.nodes[0]
 	start := channel(t, w.Bonds(0), "statuses") // the statuses of set 0 are there
 	f7, f9 := status(7), status(9)
+	n := r.atOnce(f7, f9, cert.TargetBonds) // both are sent in the first step
 	for _, f := range []cert.Fact{f7, f9} {
 		r.sign(pipeline.Item{Fact: f, Targets: []cert.Target{cert.TargetBonds}}, 0, 1, 2)
 		w.DropRelay("statuses", f.Key())
 	}
 	n.collect()
-	n.run()
+	n.submit()
+	r.w.Advance(61 * time.Second)
 	if channel(t, w.Bonds(0), "statuses") != start {
 		t.Fatal("not dropped")
 	}
@@ -947,9 +955,6 @@ func TestWaitingPayoutNeedsAFreeSlot(t *testing.T) {
 	}
 	used = 1023
 	n.submit()
-	if *count != 0 {
-		t.Fatal("no random delay")
-	}
 	r.nodes[1].submit()
 	r.w.Advance(61 * time.Second)
 	n.submit()
@@ -964,7 +969,7 @@ func TestWaitingPayoutHourlyWithoutBounds(t *testing.T) {
 	r, _, count := waitingPayout(t, func() (uint64, uint64, error) { return 0, 0, credits.ErrGetterFailed })
 	n := r.nodes[0]
 	n.run()
-	r.w.Advance(58 * time.Minute)
+	r.w.Advance(57 * time.Minute)
 	n.run()
 	if *count != 0 {
 		t.Fatal("sent before an hour")
@@ -1042,8 +1047,6 @@ func TestRefusedFeeRecorded(t *testing.T) {
 	r.sign(burnItem(facts[0]), 0, 1, 2)
 	n.collect()
 	before := r.w.RelayFees(0)
-	n.submit()
-	r.w.Advance(61 * time.Second)
 	if err := n.p.SubmitStep(ctx); !errors.Is(err, credits.ErrGetterFailed) {
 		t.Fatal(err)
 	}
@@ -1130,4 +1133,21 @@ func TestMissedEpochAlarmEnds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// atOnce is a relayer that is not among the last in turn of either certificate, so that it waits no random part.
+func (r *rig) atOnce(a, b cert.Fact, target cert.Target) *node {
+	r.t.Helper()
+	var members []cert.Member
+	for _, id := range r.w.Identities {
+		members = append(members, cert.Member{Signer: id.Signer.Address()})
+	}
+	for i, m := range members {
+		if pipeline.Distance(members, m.Signer, a.Type, a.Key(), target, 0) < 4 &&
+			pipeline.Distance(members, m.Signer, b.Type, b.Key(), target, 0) < 4 {
+			return r.nodes[i]
+		}
+	}
+	r.t.Fatal("no relayer is early for both")
+	return nil
 }

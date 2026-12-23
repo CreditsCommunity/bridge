@@ -26,8 +26,12 @@ type stub struct {
 	answers []*api.TransactionFlowResult_
 	// close the connection instead of answering the next TransactionFlow
 	failNextFlowWithDisconnect bool
+	// pages, when not nil, answers TransactionsGet instead of contracts; it runs without the lock
+	pages func(ctx context.Context, offset, limit int64) *api.TransactionsGetResult_
 	// onFlow runs inside TransactionFlow, after the transaction is recorded
 	onFlow func(n int)
+	// decide, when not nil, gives the answer of every transaction; it runs without the lock
+	decide func(tx *api.Transaction) *api.TransactionFlowResult_
 
 	block     chan struct{} // TransactionFlow waits on it, when not nil
 	count     *api.WalletTransactionsCountGetResult_
@@ -145,7 +149,7 @@ func (s *connStub) TransactionFlow(_ context.Context, tx *api.Transaction) (*api
 	if len(h.answers) > 0 {
 		a, h.answers = h.answers[0], h.answers[1:]
 	}
-	onFlow := h.onFlow
+	onFlow, decide := h.onFlow, h.decide
 	h.mu.Unlock()
 	if onFlow != nil {
 		onFlow(n)
@@ -155,6 +159,9 @@ func (s *connStub) TransactionFlow(_ context.Context, tx *api.Transaction) (*api
 	}
 	if disconnect {
 		s.conn.Close()
+	}
+	if decide != nil {
+		a = decide(tx)
 	}
 	if a == nil {
 		a = answer(0, "Success: ")
@@ -199,8 +206,14 @@ func (h *stub) WalletBalanceGet(context.Context, general.Address) (*api.WalletBa
 	return h.balance, nil
 }
 
-func (h *stub) TransactionsGet(_ context.Context, _ general.Address, offset, limit int64) (*api.TransactionsGetResult_, error) {
+func (h *stub) TransactionsGet(ctx context.Context, _ general.Address, offset, limit int64) (*api.TransactionsGetResult_, error) {
 	h.called("TransactionsGet")
+	h.mu.Lock()
+	pages := h.pages
+	h.mu.Unlock()
+	if pages != nil {
+		return pages(ctx, offset, limit), nil
+	}
 	h.lastArgs = []int64{offset, limit}
 	return h.contracts, nil
 }

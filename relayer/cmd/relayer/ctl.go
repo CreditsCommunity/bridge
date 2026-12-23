@@ -52,6 +52,7 @@ const (
   set-signature-url <url> | cancel-application
   appeal <slashId> --evidence <file>     return-slash <slashId>
   sign-whitelist <0x..,0x..> | sign-founder-removal <0x..> | sign-founder-removal-cancel <0x..>
+  wallet-hold [--for 30m]                wallet-release
 exit codes: 0 done, 1 error, 2 refused by a contract, 3 not confirmed`
 )
 
@@ -76,7 +77,7 @@ type ctlArgs struct {
 // switches take no value.
 var switches = []string{"json", "yes", "unfounded", "no-wallet-sig"}
 
-var valued = []string{"config", "key", "evidence", "contract", "wallet-sig", "typed-data-out", "new-key", "signatures"}
+var valued = []string{"config", "key", "evidence", "contract", "wallet-sig", "typed-data-out", "new-key", "signatures", "for"}
 
 func parseCtl(args []string) (ctlArgs, error) {
 	a := ctlArgs{flags: map[string][]string{}}
@@ -131,6 +132,7 @@ var ctlCommands = map[string]ctlCommand{
 	"rotate-signer": {0, 0, []string{"wallet-sig", "typed-data-out", "new-key"}}, "set-signature-url": {1, 1, nil},
 	"cancel-application": {}, "appeal": {1, 1, []string{"evidence"}}, "return-slash": {1, 1, nil},
 	"sign-whitelist": {1, 1, nil}, "sign-founder-removal": {1, 1, nil}, "sign-founder-removal-cancel": {1, 1, nil},
+	"wallet-hold": {0, 0, []string{"for"}}, "wallet-release": {},
 }
 
 func readInput(path string) ([]byte, error) {
@@ -219,6 +221,8 @@ func opOf(name string, a ctlArgs, w []string) (op control.Op, err error) {
 			return op, err
 		}
 		op.Payload, op.Members = string(claim), strings.Fields(string(sigs))
+	case "wallet-hold":
+		op.Value = a.get("for")
 	case "deliver-cs":
 		if len(w) > 0 {
 			op.Wallet = w[0]
@@ -500,6 +504,10 @@ func (r *ctlRun) status() (int, error) {
 		p.line("relayer: no record of this node wallet in Registry")
 	}
 	p.line("watchdog %s, last cycle %s", s.Watchdog, at(s.LastCycleMs))
+	if s.WalletHeldUntilMs != 0 {
+		p.line("node wallet held until %s: nothing is sent from it (relayer ctl wallet-release ends it)",
+			at(s.WalletHeldUntilMs))
+	}
 	for _, w := range s.Waits {
 		p.line("  %s waits since %s: %s", w.Check, at(w.SinceMs), w.Why)
 	}

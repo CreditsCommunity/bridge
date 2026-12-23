@@ -26,7 +26,7 @@ type Op struct {
 	// Kind is pause, unpause, vote-application, vote-proposal, propose, execute, attach-reserve-list, deliver-cs,
 	// leave, withdraw-bond, withdraw-bond-deposit, release-excess-bond, lock-bond, set-return, rotate-signer,
 	// set-signature-url, cancel-application, appeal, return-slash, sign-whitelist, sign-founder-removal,
-	// sign-founder-removal-cancel, resend, why or prove-false-claim.
+	// sign-founder-removal-cancel, resend, why, prove-false-claim, wallet-hold or wallet-release.
 	Kind string
 	// ID is the application, proposal or slash.
 	ID                          uint64
@@ -34,7 +34,7 @@ type Op struct {
 	Wallet, CsReturn            string
 	NewSignerKeyFile, Contract  string // Contract is token, vault or all
 	Channel, URL                string
-	ProposalKind, Key, Value    string // of why: the certificate's type, key and target; of appeal: Value the evidence's hash
+	ProposalKind, Key, Value    string // of why: the certificate's type, key and target; of appeal: Value the evidence's hash; of wallet-hold: Value the duration
 	Payload                     string
 	Keys, Members               []string        // resend: channel keys, none for all missing; members: addresses or signatures
 	Evidence                    json.RawMessage // nil: the watchdog runs now
@@ -106,6 +106,8 @@ type Status struct {
 	FeesCS24h, FeesCS7d, TimedFeesCS string
 	TimedReads                       int
 	LastCycleMs                      int64
+	// WalletHeldUntilMs is the end of the operator's hold of the node wallet, 0 when there is none.
+	WalletHeldUntilMs int64
 	// Unread are the parts that could not be read.
 	Unread []string
 }

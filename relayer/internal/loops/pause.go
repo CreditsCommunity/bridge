@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
@@ -33,6 +34,9 @@ const (
 	// pauseScanPages bounds the reading of Token's history for this wallet's own pause.
 	pauseScanPages = 50
 )
+
+// pauseSubject keeps Token's pause to one inner id while an earlier one may still land.
+const pauseSubject = "token pause"
 
 // MayUnpauseToken says whether this relayer may approve an unpause of Token, from what the last watchdog run read.
 func MayUnpauseToken(e *Env) (bool, string) {
@@ -100,6 +104,7 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 			now = h.HeadTimeMs
 		}
 	}
+	ctx = credits.Urgent(ctx) // the pause and what it needs have their own place, also during a hold
 	me := e.Self.NodeWallet
 	p, readErr := e.Ten.Token.Pause(ctx)
 	if readErr == nil {
@@ -128,20 +133,26 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	done := cursor(curTokenDone)
 	// one of its own that Token does not show and the history does not hold, long after: its block was replaced
+	// unsure: the history does not say whether the noted one landed, so it holds nothing back and the contract decides
+	unsure := false
 	if readErr == nil && p.Kind == 0 && within(done, pauseCooldown) && !within(done, pauseRetry) {
-		if at, err := e.pausedWithin(ctx, now); err == nil && at == 0 {
+		switch at, err := e.pausedWithin(ctx, now); {
+		case err != nil:
+			unsure = true
+			e.log().Error("the noted pause of Token is not confirmed: sent again", "error", err)
+		case at == 0:
 			done = 0
 			errs = append(errs, e.Store.SetCursor(curTokenDone, 0))
 		}
 	}
-	if within(cursor(curTokenTry), pauseRetry) || within(done, pauseCooldown) {
+	if within(cursor(curTokenTry), pauseRetry) || within(done, pauseCooldown) && !unsure {
 		return errors.Join(errs...)
 	}
 	wall := e.Clock.Now().UnixMilli()
 	if since := wall - int64(cursor(curTokenWall)); now == 0 && since >= 0 && since < pauseRetry.Milliseconds() {
 		return errors.Join(errs...)
 	}
-	if now != 0 {
+	if now != 0 && !unsure {
 		// a history that cannot be read, or is too long, is no success known
 		if at, err := e.pausedWithin(ctx, now); err == nil && at != 0 {
 			// the contract would refuse: the evidence is what is left
@@ -153,7 +164,7 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	errs = append(errs, e.Store.SetCursor(curTokenTry, uint64(now)), e.Store.SetCursor(curTokenWall, uint64(wall)))
 	_, err := e.Store.Intent(name, [32]byte{31: 1}, now)
 	errs = append(errs, err)
-	switch err = e.Ten.Token.PauseCall(ctx, reason); {
+	switch err = e.Ten.Token.PauseCall(credits.WithSubject(ctx, pauseSubject), reason); {
 	case err == nil:
 		errs = append(errs, e.Store.SetCursor(curTokenDone, uint64(now)), e.Store.SetIntentState(name, store.IntentSent))
 	case errors.Is(err, contracts.ErrRefused):
@@ -163,6 +174,9 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	}
 	return errors.Join(errs...)
 }
+
+// errHistoryTooLong: Token's history was not read to the end, which says nothing about this wallet's pauses.
+var errHistoryTooLong = errors.New("loops: pause: Token's history is longer than is read")
 
 // pausedWithin is when this node wallet last paused Token with success, within 7 days; 0 for never.
 func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
@@ -174,7 +188,7 @@ func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
 			return 0, err
 		}
 		for _, row := range rows {
-			if row.TimeMs != 0 && row.TimeMs < floor {
+			if row.Source == e.Self.NodeWallet && row.TimeMs != 0 && row.TimeMs < floor {
 				return 0, nil
 			}
 			if row.Source == e.Self.NodeWallet && row.Method == "pause" && row.Succeeded() {
@@ -185,7 +199,7 @@ func (e *Env) pausedWithin(ctx context.Context, now int64) (int64, error) {
 			return 0, nil
 		}
 	}
-	return 0, errors.New("loops: pause: Token's history is longer than is read")
+	return 0, errHistoryTooLong
 }
 
 func (e *Env) nodeNow() int64 { return max(e.View.NowMs, e.Health.HeadTimeMs) }

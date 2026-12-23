@@ -158,12 +158,14 @@ type Status struct {
 	// Waits are the watchdog's checks that are not complete yet; while there are any, nothing is signed.
 	Waits []StatusWait `json:"waits,omitempty"`
 	// Phase is "first wave" while only Registry and Bonds are configured, and empty otherwise.
-	Phase        string `json:"phase,omitempty"`
-	Version      string `json:"version"`
-	AtMs         int64  `json:"atMs"`
-	FeesCS24h    string `json:"feesCs24h"`
-	BalanceCS    string `json:"balanceCs"`
-	SubmitterPOL string `json:"submitterPol"`
+	Phase string `json:"phase,omitempty"`
+	// WalletHeldUntilMs is the end of the operator's hold of the node wallet: nothing is sent from it until then.
+	WalletHeldUntilMs int64  `json:"walletHeldUntilMs,omitempty"`
+	Version           string `json:"version"`
+	AtMs              int64  `json:"atMs"`
+	FeesCS24h         string `json:"feesCs24h"`
+	BalanceCS         string `json:"balanceCs"`
+	SubmitterPOL      string `json:"submitterPol"`
 	// TimedReads and TimedFeesCS are the paid reads of the day (UTC) and what they cost.
 	TimedReads  int    `json:"timedReads"`
 	TimedFeesCS string `json:"timedFeesCs"`

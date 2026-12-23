@@ -123,7 +123,7 @@ func TestDoneBeforeAnUncertainBlockReadAgain(t *testing.T) {
 	r.uncertain, _ = r.head(ctx)
 	state = ""
 	n.submit()
-	if rec := n.state(cert.Burn, "0", cert.TargetCustody); rec.State != store.RelayPending {
+	if rec := n.state(cert.Burn, "0", cert.TargetCustody); rec.Moves != 1 {
 		t.Fatalf("%+v", rec)
 	}
 	n.run()
@@ -149,7 +149,7 @@ func TestOwnRelayLostIsSentAgain(t *testing.T) {
 	r.sign(burnItem(f), 0, 1, 2)
 	n := r.nodes[0]
 	n.collect()
-	n.run()
+	n.submit()
 	if calls != 1 || n.state(cert.Burn, "0", cert.TargetCustody).State != store.RelayDone {
 		t.Fatalf("%d calls", calls)
 	}

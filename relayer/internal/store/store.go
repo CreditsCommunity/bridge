@@ -91,6 +91,7 @@ var (
 	bCheckpoints       = []byte("checkpoints") // not in buckets: added after stores existed, created on open
 	bUnpaid            = []byte("unpaid")      // likewise: the signed withdrawals not marked claimed
 	bCertSeq           = []byte("certSeq")     // likewise: the certificate keys in the order they were recorded
+	bInFlight          = []byte("inflight")    // likewise: the node wallet's transactions by inner id
 
 	// buckets are all created with the identity, so one that is missing later is damage. A bucket added after a
 	// release must instead be created when an existing store is opened.
@@ -227,7 +228,7 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 				return err
 			}
 		}
-		for _, name := range [][]byte{bCheckpoints, bUnpaid, bCertSeq} {
+		for _, name := range [][]byte{bCheckpoints, bUnpaid, bCertSeq, bInFlight} {
 			if _, err := tx.CreateBucket(name); err != nil {
 				return err
 			}
@@ -248,8 +249,11 @@ func initOrCheck(tx *bolt.Tx, id Identity) error {
 	if _, err := tx.CreateBucketIfNotExists(bCertSeq); err != nil {
 		return err
 	}
+	if _, err := tx.CreateBucketIfNotExists(bInFlight); err != nil {
+		return err
+	}
 	// Every record is checked now: a damaged key would otherwise read as "not signed".
-	for _, name := range append(slices.Clone(buckets), bCheckpoints, bUnpaid, bCertSeq) {
+	for _, name := range append(slices.Clone(buckets), bCheckpoints, bUnpaid, bCertSeq, bInFlight) {
 		b := tx.Bucket(name)
 		if b == nil {
 			return fmt.Errorf("%w: bucket %s is missing", ErrCorrupt, name)
@@ -982,6 +986,8 @@ type RelayRec struct {
 	Seq    int64
 	Unread bool
 	Deep   bool
+	// Moves counts the relays read as done and then found lost: each moves the start of the turns on.
+	Moves int `json:",omitempty"`
 }
 
 type fee struct {

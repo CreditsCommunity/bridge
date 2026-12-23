@@ -142,6 +142,17 @@ type Deps struct {
 	// says that this relayer has already published a signature of another fact for it: nothing is signed. nil:
 	// not asked.
 	Prior func(ctx context.Context, f cert.Fact) error
+	// MaxInFlight is the relays made at once; 0 or 1 sends each before the next is decided.
+	MaxInFlight int
+	// Turn is how long each relayer waits for the one before it to send a certificate.
+	Turn time.Duration
+	// Wallet says whether the operator holds the node wallet: nothing is sent then. nil: never.
+	Wallet Wallet
+}
+
+// Wallet is the hold of the node wallet; credits.Holder is one.
+type Wallet interface {
+	Held() (until time.Time, held bool)
 }
 
 type id struct {

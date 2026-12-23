@@ -31,10 +31,13 @@ type Report struct {
 
 // Suite is the scenarios of a suite over env.
 func Suite(name string, env *harness.Env) ([]Scenario, error) {
-	if name == "smoke" {
+	switch name {
+	case "smoke":
 		return smoke(env), nil
+	case "load":
+		return load(env), nil
 	}
-	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke", name)
+	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke and load", name)
 }
 
 // Run runs the scenarios in order; those after a failed one are not run, since they would stand on a state that is not

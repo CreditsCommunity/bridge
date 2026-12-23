@@ -44,6 +44,7 @@ func (s configSpec) toml() string {
 	line("node_api = %q", s.NodeAPI)
 	line("node_key_file = %q", path("keys", "node.key"))
 	line("max_fee_cs = %q", "1")
+	line("submit_turn = %q", "5s") // as submit_delay_max below
 	line("[contracts]")
 	c := s.Contracts
 	for _, x := range [][2]string{{"registry", c.Registry}, {"bonds", c.Bonds}, {"token", c.Token}, {"mint", c.Mint},

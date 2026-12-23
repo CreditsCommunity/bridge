@@ -60,6 +60,7 @@ type node struct {
 
 	mu     sync.Mutex
 	onStep func(string)
+	holder *fakeHolder
 }
 
 func url(i int) string { return "https://relayer" + strconv.Itoa(i) + ".example/sig" }
@@ -151,6 +152,7 @@ func (x *node) start(t testing.TB) {
 	pub, err := publish.New(filepath.Join(x.dir, "pub"), w.ChainID(), w.Bridge())
 	must(t, err)
 	x.st, x.pub = st, pub
+	x.holder = &fakeHolder{now: w.Clock.Now}
 	polygon, err := evm.NewMulti([]evm.Source{w.Source(0), w.Source(1)})
 	must(t, err)
 	cfg := testConfig(w)
@@ -164,7 +166,7 @@ func (x *node) start(t testing.TB) {
 		DialRemote: func(string) credits.Chain { return w.Chain() },
 		Cfg:        cfg, Store: st, Pub: pub, Peers: peers, Own: peers, Ten: w.Ten(x.i), Chain: w.Chain(),
 		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(x.i), NodeWallet: id.NodeWallet,
-		Signer: id.Signer, Clock: w.Clock, Seed: int64(x.i + 1), Version: "test",
+		Signer: id.Signer, Clock: w.Clock, Seed: int64(x.i + 1), Version: "test", Wallet: x.holder,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		OnStep: func(name string) {
 			x.mu.Lock()

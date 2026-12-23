@@ -149,7 +149,15 @@ func (c *cluster) mint(t *testing.T, amount units.CsUSDC) uint64 {
 	for _, e := range c.Envs {
 		must(t, e.Pipe.Sign(ctx, pipeline.Item{Fact: c.W.MintFact(id)}))
 	}
-	c.pipe(t)
+	// the first in turn sends at once: here the relays go a minute after the signing, in the last block
+	for _, e := range c.Envs {
+		must(t, e.Pipe.Collect(ctx))
+		must(t, e.Pipe.PostStep(ctx))
+	}
+	c.W.Advance(61 * time.Second)
+	for _, e := range c.Envs {
+		must(t, e.Pipe.SubmitStep(ctx))
+	}
 	if !c.W.Minted(id) {
 		t.Fatal("not minted")
 	}

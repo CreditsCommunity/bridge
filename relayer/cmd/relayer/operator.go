@@ -47,6 +47,7 @@ const (
 type link struct {
 	chain     credits.Chain
 	ten       contracts.Ten
+	node      *credits.Node // nil: none to configure
 	vault     evm.VaultReader
 	finalized func(context.Context) (uint64, error) // the finalized Polygon block
 }
@@ -290,7 +291,7 @@ func (o *operator) bindTypedDataCommand(ctx context.Context, fl *flag.FlagSet, a
 			return errors.New("-nonce: not a number")
 		}
 	} else {
-		l, err := o.connect(ctx, s.cfg, s.node)
+		l, err := o.dial(ctx, s.cfg, s)
 		if err != nil {
 			return err
 		}
@@ -342,6 +343,16 @@ func (o *operator) spending(ctx context.Context, s *session, l link, what string
 	return nil
 }
 
+// dial is connect for a command that holds the store: what it sends goes through the wallet's allocator, with its
+// inner ids recorded.
+func (o *operator) dial(ctx context.Context, cfg config.Config, s *session) (link, error) {
+	l, err := o.connect(ctx, cfg, s.node)
+	if err != nil || l.node == nil {
+		return l, err
+	}
+	return l, l.node.SetWallet(credits.WalletOptions{Store: s.store})
+}
+
 func pub(k *keys.NodeKey) []byte { p := k.Public(); return p[:] }
 
 // bondsLink connects and needs Bonds (and Registry) of the first wave.
@@ -349,7 +360,7 @@ func (o *operator) bondsLink(ctx context.Context, s *session) (link, error) {
 	if _, err := contractKey("contracts.bonds", s.cfg.Contracts.Bonds); err != nil {
 		return link{}, err
 	}
-	l, err := o.connect(ctx, s.cfg, s.node)
+	l, err := o.dial(ctx, s.cfg, s)
 	if err != nil {
 		return link{}, err
 	}
@@ -692,7 +703,7 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 		return err
 	}
 	defer s.store.Close()
-	l, err := o.connect(ctx, cfg, s.node)
+	l, err := o.dial(ctx, cfg, s)
 	if err != nil {
 		return err
 	}
@@ -864,7 +875,7 @@ func connect(_ context.Context, cfg config.Config, node *keys.NodeKey) (link, er
 		return link{}, err
 	}
 	n := credits.Dial(cfg.Credits.NodeAPI, nodeTimeout)
-	l := link{chain: n}
+	l := link{chain: n, node: n}
 	if l.ten, err = buildTen(cfg, n, node, maxFee); err != nil {
 		return link{}, err
 	}

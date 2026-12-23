@@ -217,6 +217,8 @@ type Env struct {
 	submitFrom int
 	// guard is what the last watchdog run found, for MayUnpauseToken.
 	guard guard
+	// mintOffset is where a search of Mint's history that ran out of pages goes on.
+	mintOffset int64
 	// signedPerRun is signedPerRun unless a test lowers it.
 	signedPerRun int
 }
@@ -250,11 +252,12 @@ func (e *Env) Refresh(ctx context.Context) error {
 	e.Waits = nil
 	e.Invariant, e.Self.MemberIndex, e.openSuspicion = InvariantUnknown, nil, false
 	e.guard = guard{}
+	// taken before the node is read: what is first seen now is then never stamped later than it was seen
+	read := e.Clock.Now()
 	health, err := e.Watch.Update(ctx)
 	if err != nil {
 		return fmt.Errorf("loops: %w", err)
 	}
-	read := e.Clock.Now()
 	finalized, err := e.Polygon.CommonFinalized(ctx)
 	if err != nil {
 		return e.evmError(err)

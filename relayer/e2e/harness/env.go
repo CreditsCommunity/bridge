@@ -628,6 +628,25 @@ func (e *Env) KillRelayer(i int) {
 	}
 }
 
+// StartAll starts every relayer; StopAll stops them.
+func (e *Env) StartAll() error { return e.startAll() }
+
+// StopAll stops every relayer.
+func (e *Env) StopAll() error { return e.stopAll() }
+
+// WaitFinalized waits until Polygon's finalized block is at or above the latest of now.
+func (e *Env) WaitFinalized(ctx context.Context) error {
+	var at hexutil.Uint64
+	if err := e.Anvil.call(ctx, &at, "eth_blockNumber"); err != nil {
+		return err
+	}
+	return poll(ctx, time.Minute, "the finalized block", func() (bool, error) {
+		var latest hexutil.Uint64
+		err := e.Anvil.call(ctx, &latest, "eth_blockNumber")
+		return uint64(latest) >= uint64(at)+finalityLag, err
+	})
+}
+
 func (e *Env) startAll() error {
 	for i := range e.Relayers {
 		if err := e.StartRelayer(i, "", ""); err != nil {

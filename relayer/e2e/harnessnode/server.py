@@ -115,6 +115,15 @@ class Handler:
         fields.update(kw)
         return api.TransactionFlowResult(**fields)
 
+    def _flow(self, tx, code):
+        """One line for every transaction answered, refused ones included: the load suite counts them."""
+        import base58
+        sci = tx.smartContract
+        method = "transfer" if sci is None else sci.method or "deploy"
+        if sci is not None and method == "relay" and sci.params and sci.params[0].v_string:
+            method += ":" + sci.params[0].v_string
+        print(f"flow {base58.b58encode(bytes(tx.source)).decode()} {method} {code} {tx.id}\n", end="", flush=True)  # one write: the calls come together
+
     def TransactionFlow(self, transaction):
         try:
             sci = transaction.smartContract
@@ -125,12 +134,16 @@ class Handler:
                 return self._result(0, "Success: ", smart_contract_result=ret)
             p = self.chain.submit(transaction)
         except blocks.Refused as e:
+            self._flow(transaction, e.code)
             return self._result(e.code, e.message)
         except Exception as e:
             traceback.print_exc()
+            self._flow(transaction, 1)
             return self._result(1, f"Failure: harness node: {type(e).__name__}: {e}")
         if not p.done.wait(FLOW_TIMEOUT_S):
+            self._flow(transaction, 4)
             return self._result(4, "Transaction in progress: ")
+        self._flow(transaction, p.code)
         if p.code:
             return self._result(p.code, p.message)
         return self._result(0, p.message, id=tx_id(p.id), stateId=tx_id(p.state_id) if p.state_id else None,

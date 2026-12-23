@@ -266,11 +266,12 @@ func (e *Env) newRun(ctx context.Context) *wdRun {
 		r.s.Evidenced = map[string]bool{}
 	}
 	if r.h.Head == 0 && e.Watch != nil { // Refresh failed: the Credits checks run all the same
+		read := e.Clock.Now() // before the node is read, as in Refresh
 		h, err := e.Watch.Update(ctx)
 		if err != nil {
 			r.broken = append(r.broken, fmt.Errorf("loops: watchdog: %w", err))
 		}
-		r.h, e.headReadAt = h, e.Clock.Now()
+		r.h, e.headReadAt = h, read
 	}
 	return r
 }

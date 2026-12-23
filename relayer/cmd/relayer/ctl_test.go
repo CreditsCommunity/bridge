@@ -341,3 +341,26 @@ func TestStatusSaysWhichCheckWaits(t *testing.T) {
 	}
 	has(t, out, "mints", "mint records at 7 of 9")
 }
+
+func TestWalletHoldArgs(t *testing.T) {
+	for _, x := range []struct {
+		args []string
+		want control.Op
+	}{
+		{[]string{"--yes", "wallet-hold"}, control.Op{Kind: "wallet-hold"}},
+		{[]string{"--yes", "wallet-hold", "--for", "45m"}, control.Op{Kind: "wallet-hold", Value: "45m"}},
+		{[]string{"--yes", "wallet-release"}, control.Op{Kind: "wallet-release"}},
+	} {
+		f := &controltest.Fake{}
+		_, errOut, code := runCtl(t, f, "", x.args...)
+		if code != 0 || len(f.Prepared) != 1 || !reflect.DeepEqual(f.Prepared[0], x.want) {
+			t.Fatal(x.args, code, errOut, f.Prepared)
+		}
+	}
+	f := &controltest.Fake{StatusV: control.Status{WalletHeldUntilMs: 1_900_000_000_000}}
+	out, _, code := runCtl(t, f, "", "status")
+	if code != 0 {
+		t.Fatal(code)
+	}
+	has(t, out, "node wallet held", "2030-03-17 17:46 UTC", "wallet-release")
+}

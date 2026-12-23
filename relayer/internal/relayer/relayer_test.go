@@ -19,6 +19,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
@@ -181,6 +182,13 @@ func TestRecoverDetectsRemovedBurnBlock(t *testing.T) {
 	}
 }
 
+// held is a node wallet on hold.
+type held struct{ control.Holder }
+
+func (held) Held() (time.Time, bool) { return time.Time{}, true }
+
+func holdWallet(d *relayer.Deps) { d.Wallet = held{} }
+
 // queued is a relayer that signed the Mints of n deposits and has not sent them.
 func queued(t *testing.T, g *rig, n int) []string {
 	t.Helper()
@@ -189,8 +197,15 @@ func queued(t *testing.T, g *rig, n int) []string {
 		keys = append(keys, strconv.FormatUint(g.W.Deposit(user(byte(i+1)), 100_000_000, 0), 10))
 	}
 	g.W.Advance(30 * time.Second)
+	// the first in turn sends at once: with their wallets held, the three sign and send nothing
 	for _, x := range g.Nodes {
+		x.change = holdWallet
+		x.restart(t)
 		x.cycle(t)
+	}
+	for _, x := range g.Nodes {
+		x.change = nil
+		x.restart(t)
 	}
 	for _, k := range keys {
 		if _, ok, err := g.Nodes[0].st.Cert(cert.Mint, k); err != nil || !ok {

@@ -158,25 +158,42 @@ func (e *Env) evictedOrder(ctx context.Context, id uint64) (*contracts.OrderReco
 
 // mintBlocks finds, for each deposit id of ids, the block of the state transaction of its successful mint call (plan
 // Decision 8). An id without one is left out: it waits.
+//
+// Strangers can put as many rows as they like above a mint. Half of the pages read the newest rows; the others go on,
+// call after call, from where the last one stopped. New rows push the old ones down, so none is passed over.
 func (e *Env) mintBlocks(ctx context.Context, ids []uint64) (map[uint64]int64, error) {
 	out := map[uint64]int64{}
-	for page := 0; page < historyPages && len(out) < len(ids); page++ {
-		rows, err := e.Chain.ContractTxs(ctx, e.mintAddress(), int64(page)*orderPage, orderPage)
-		if err != nil {
-			return nil, fmt.Errorf("loops: history of Mint: %w", err)
-		}
-		for _, r := range rows {
-			if r.Method != "mint" || !r.Succeeded() || len(r.Params) == 0 || r.Params[0] == nil ||
-				r.Params[0].VLong == nil || *r.Params[0].VLong < 0 {
-				continue
+	offset, short := int64(0), false
+	read := func(pages int) error {
+		for ; pages > 0 && !short && len(out) < len(ids); pages-- {
+			rows, err := e.Chain.ContractTxs(ctx, e.mintAddress(), offset, orderPage)
+			if err != nil {
+				return fmt.Errorf("loops: history of Mint: %w", err)
 			}
-			if id := uint64(*r.Params[0].VLong); slices.Contains(ids, id) {
-				out[id] = r.StateTx.Seq
+			for _, r := range rows {
+				if r.Method != "mint" || !r.Succeeded() || len(r.Params) == 0 || r.Params[0] == nil ||
+					r.Params[0].VLong == nil || *r.Params[0].VLong < 0 {
+					continue
+				}
+				if id := uint64(*r.Params[0].VLong); slices.Contains(ids, id) {
+					out[id] = r.StateTx.Seq
+				}
 			}
+			offset += int64(len(rows))
+			short = len(rows) < orderPage
 		}
-		if len(rows) < orderPage {
-			break
-		}
+		return nil
+	}
+	if err := read(historyPages / 2); err != nil {
+		return nil, err
+	}
+	offset = max(offset, e.mintOffset)
+	if err := read(historyPages - historyPages/2); err != nil {
+		return nil, err
+	}
+	e.mintOffset = offset
+	if short || len(out) == len(ids) {
+		e.mintOffset = 0
 	}
 	return out, nil
 }

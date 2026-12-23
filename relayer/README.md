@@ -1168,6 +1168,60 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent. Check the node's history, the executor and `replay.classes`. |
 | `burn-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
+## Several transactions at once, turns and the wallet hold
+
+**One allocator.** Every transaction of the node wallet (certificates, attestations, digests, votes, CS delivery,
+pauses, the paid reads, the setup commands) goes through `credits.Node.Send`. Up to `credits.max_in_flight` (8; 1
+sends one after the other) are in flight at once, plus one place that only Token's emergency pause and the read it
+needs take. A call also waits while the node wallet's balance does not cover the max fees and amounts of those in
+flight and one max fee more.
+
+**Inner ids.** The relayer uses only multiples of 16: the next is the first above the chain's last id and every
+recorded one. A wallet program takes the last id plus one, so it does not collide. Id, contract, method and content
+hash are stored (bucket `inflight`) before the call is handed to the node. A resend keeps id and content. While a
+call of one subject (one certificate at one target; Token's pause) may still land, the next call of that subject
+takes its id, after the chain was read: only one of them can land. A new id is given only once the chain shows that
+the first landed or can never. The node accepts gaps and refuses an id more than 1,024 below the highest used.
+
+To learn whether a recorded id landed, the allocator reads the wallet's history (`TransactionsGet`; the node answers no
+question about one inner id). Strangers' transfers are in it too: only the wallet's own rows end the search, by the id
+or by the block time. A search longer than one call reads goes on at the next call from the block it reached. Token's
+pause waits at most 2 seconds for it and then sends with a new id; the contract refuses a second pause.
+
+**What goes together.** `SubmitStep` decides certificate by certificate, then sends the chosen ones at once. Signer
+sets go one per target, and nothing else goes to that target in the same step; `Burn` and `ExchangeDebits` one at a
+time, the next once the chain shows the one before; two certificates of one subject (a relayer's status, a flag, a
+decision) one after the other.
+
+**Turns.** The members of a target's copy, in signer order, start at a place that depends on the certificate and the
+target. The first sends at once, the one at distance d after min(d,4) x `credits.submit_turn` (15 s), from distance
+4 on plus a random 0 to 60 s, and only if `getCertDone` still shows nothing. A refusal or a lost relay moves the
+start on by one. It is only an order among honest relayers: none relies on another having sent.
+`relayer.submit_delay_max` no longer delays certificates to Credits (it still spreads the genesis relays).
+
+**Wallet hold.** `relayer ctl wallet-hold [--for 30m]` (30 minutes by default, at most 4 hours) frees the node
+wallet for a wallet program. It lists what this relayer alone has to send meanwhile, starts no new transaction,
+waits for those in flight and answers "the wallet is free until HH:MM"; when an outcome stays unknown it names the
+call, and the hold stands. Reading, the watchdog, signing, publishing and everything on Polygon (its own key, the
+vault's pause included) go on; the other relayers submit in turn. Paid reads other than `getPause` wait too. Token's
+emergency pause is still sent, with an inner id at least 64 above the chain's last. The hold ends by itself, also
+after a restart; `relayer ctl wallet-release` ends it at once; a second `wallet-hold` replaces the end. `ctl`
+commands that send from the node wallet are refused meanwhile. `ctl status`, `status.json` (`walletHeldUntilMs`) and
+the log show it.
+
+**Measurement.** `e2e/run.sh WORK_DIR load` (CI: run `relayer.yml` by hand with `load`) queues 20 deposits with a
+conversion while the three relayers are stopped, starts them and counts to the last `Mint` and the last `MintOrder`;
+`load.json` holds the result. On a CI runner, without and with this section's changes (runs 51302123400 and
+51314819536):
+
+| 20 deposits, three relayers | one call at a time, random delay | several in flight, turns |
+|---|---|---|
+| last `Mint` | 59.3 s, 47 blocks | 3.8 s, 3 blocks |
+| last `MintOrder` | 143.7 s, 114 blocks | 49.3 s, 39 blocks |
+| `mint` calls (refused) | 39 (24) | 20 (0) |
+| `MintOrder` relays (refused) | 29 (16) | 20 (0) |
+| other calls (refused) | 54 (12) | 70 (0) |
+
 ## Operator commands (`relayer ctl`)
 
 Everything an operator does while the relayer runs goes through `relayer ctl`. The command talks to the running

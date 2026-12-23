@@ -73,6 +73,10 @@ type node struct {
 	wrapStore func(*store.Store) pipeline.Store
 	// decisions is what Gov shows (Deps.Decisions).
 	decisions func(context.Context) ([]cert.Fact, error)
+	// inFlight and turn are Deps.MaxInFlight and Deps.Turn (0: the turns are not waited for); wallet, when not nil, is Deps.Wallet.
+	inFlight int
+	turn     time.Duration
+	wallet   pipeline.Wallet
 }
 
 func url(i int) string { return "http://r" + strconv.Itoa(i) }
@@ -86,7 +90,8 @@ func newRig(t *testing.T, n, spares int) *rig {
 		urls[id.Signer.Address()] = url(i)
 	}
 	for i := range w.Identities {
-		nd := &node{r: r, i: i, dir: t.TempDir(), urls: urls, signer: &countingSigner{Signer: w.Identities[i].Signer}}
+		nd := &node{r: r, i: i, dir: t.TempDir(), urls: urls, signer: &countingSigner{Signer: w.Identities[i].Signer},
+			inFlight: 8}
 		nd.peers = &filePeers{r: r, self: i}
 		nd.open()
 		r.nodes = append(r.nodes, nd)
@@ -135,10 +140,11 @@ func (n *node) build() {
 		Clock: w.Clock, Rand: rand.New(rand.NewSource(1)), Faults: n.faults,
 		Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
 			PostAfter: config.Duration{Duration: 2 * time.Minute}},
-		MemberURLs: func() map[common.Address]string { return n.urls },
-		Decisions:  n.decisions,
-		Depth:      func() pipeline.Depth { return rigDepth{n.r} },
-		Head:       n.r.head,
+		MemberURLs:  func() map[common.Address]string { return n.urls },
+		Decisions:   n.decisions,
+		Depth:       func() pipeline.Depth { return rigDepth{n.r} },
+		Head:        n.r.head,
+		MaxInFlight: n.inFlight, Turn: n.turn, Wallet: n.wallet,
 	})
 }
 

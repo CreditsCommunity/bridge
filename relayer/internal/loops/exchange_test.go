@@ -331,6 +331,7 @@ func TestDebitsWaitDuringFullPause(t *testing.T) {
 	if k := x.W.PauseState().Kind; k != 2 {
 		t.Fatal("not a full pause", k)
 	}
+	x.W.AdvanceCreditsBlocks(1) // the pauses are in a block, where the relayers' readers find them
 	for i := range 3 {
 		x.debitStep(t, i)
 	}

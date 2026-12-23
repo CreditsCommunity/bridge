@@ -92,48 +92,215 @@ func (b *bandCluster) ask(t *testing.T, seller int, price units.Price) uint64 {
 	return b.sell(t, wallet(seller), 20_000*cs, price)
 }
 
-// TestBandDayOncePerDayForYesterday: the fills of a day are in the BandDay two midnights later, read with two paid
-// reads and signed once; a majority relays it to Exchange.
-func TestBandDayOncePerDayForYesterday(t *testing.T) {
+// cycles is n rounds of the relayers ids, half a minute apart: what each reads becomes deep.
+func (b *bandCluster) cycles(t *testing.T, n int, ids ...int) {
+	t.Helper()
+	for range n {
+		for _, i := range ids {
+			b.step(t, i)
+		}
+		b.jump(t, 30*time.Second)
+	}
+}
+
+// sameBand fails unless every relayer of ids signed the same BandDay of day d, and returns its day, ref, floor, ceil.
+func (b *bandCluster) sameBand(t *testing.T, d uint64, ids ...int) [4]uint64 {
+	t.Helper()
+	want, ok := b.signedBand(t, ids[0], d)
+	if !ok {
+		t.Fatal("not signed: day", d, "relayer", ids[0], b.Envs[ids[0]].L.Alarms)
+	}
+	for _, i := range ids[1:] {
+		f, ok := b.signedBand(t, i, d)
+		if !ok || f.FieldsText() != want.FieldsText() {
+			t.Fatal("day", d, "relayer", i, ok, f.Fields, want.Fields)
+		}
+	}
+	return fields(t, want)
+}
+
+func (b *bandCluster) noBand(t *testing.T, d uint64, ids ...int) {
+	t.Helper()
+	for _, i := range ids {
+		if f, ok := b.signedBand(t, i, d); ok {
+			t.Fatal("signed: day", d, "relayer", i, f.Fields)
+		}
+	}
+}
+
+func (b *bandCluster) noConflict(t *testing.T) {
+	t.Helper()
+	for i, e := range b.Envs {
+		if e.alarm(loops.AlarmCertConflict) || e.alarm(loops.AlarmBandRatchet) {
+			t.Fatal(i, e.L.Alarms)
+		}
+	}
+}
+
+// TestBandDayOfTodayFromYesterdaysFills: with the day before certified, today's band comes from yesterday's fills,
+// signed shortly after 00:00 UTC, with two paid reads, once.
+func TestBandDayOfTodayFromYesterdaysFills(t *testing.T) {
 	t.Parallel()
 	b := newBand(t)
 	b.ask(t, 1, 110_000)
 	b.buy(t, 0, 111*usd)
-	b.to(t, 1, time.Hour)
+	b.to(t, 1, time.Minute)
+	var before [3]int
 	for i := range 3 {
-		b.step(t, i) // yesterday is the genesis day, which the held band is of
+		before[i] = b.W.TimedReads(i)
 	}
-	if _, ok := b.signedBand(t, 0, 0); ok {
-		t.Fatal("signed for the held day")
-	}
-	b.to(t, 2, time.Hour)
-	for i := range 3 {
-		b.Envs[i].refresh(t)
-		before := b.W.TimedReads(i)
-		must(t, loops.BandStep(ctx, b.Envs[i].L))
-		if n := b.W.TimedReads(i) - before; n != 2 {
-			t.Fatal("paid reads", n)
-		}
-		b.step(t, i)
-		b.step(t, i)
-		if n := b.W.TimedReads(i) - before; n > 2 {
-			t.Fatal("paid again", n)
-		}
-		f, ok := b.signedBand(t, i, 1)
-		if !ok {
-			t.Fatal("not signed", i)
-		}
-		if v := fields(t, f); v != [4]uint64{b.start + 1, 110_000, 104_500, 132_000} {
-			t.Fatal(v)
-		}
-		if b.Envs[i].cursor(t, store.CurBandDay) != b.start+1 {
-			t.Fatal("cursor")
-		}
+	b.cycles(t, 4, 0, 1, 2)
+	if v := b.sameBand(t, 1, 0, 1, 2); v != [4]uint64{b.start + 1, 110_000, 104_500, 132_000} {
+		t.Fatal(v)
 	}
 	b.pipe(t)
 	ref, floor, ceil := b.W.Band()
 	if ref != 110_000 || floor != 104_500 || ceil != 132_000 || len(b.W.Relays(cert.BandDay)) != 1 {
 		t.Fatal(ref, floor, ceil, b.W.Relays(cert.BandDay))
+	}
+	if ms := b.W.NowMs() - int64(b.start+1)*dayMs; ms > (10 * time.Minute).Milliseconds() {
+		t.Fatal("applied only after", ms)
+	}
+	b.cycles(t, 4, 0, 1, 2)
+	for i := range 3 {
+		if n := b.W.TimedReads(i) - before[i]; n != 2 {
+			t.Fatal("paid reads", n)
+		}
+		if b.Envs[i].cursor(t, store.CurBandDay) != b.start+1 {
+			t.Fatal("cursor", b.Envs[i].cursor(t, store.CurBandDay))
+		}
+	}
+	b.noConflict(t)
+}
+
+// TestBandDayMissingYesterdayGoesFirst: yesterday's is signed first, today's once that one is applied, both the same
+// struct for all.
+func TestBandDayMissingYesterdayGoesFirst(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	b.ask(t, 1, 110_000)
+	b.buy(t, 0, 111*usd)
+	b.to(t, 2, time.Minute) // nobody signed day 1
+	b.cycles(t, 4, 0, 1, 2)
+	if v := b.sameBand(t, 1, 0, 1, 2); v[1] != 110_000 {
+		t.Fatal(v)
+	}
+	b.noBand(t, 2, 0, 1, 2)
+	b.pipe(t)
+	b.cycles(t, 4, 0, 1, 2)
+	if v := b.sameBand(t, 2, 0, 1, 2); v[1] != 110_000 { // day 1 had no fill: held
+		t.Fatal(v)
+	}
+	b.pipe(t)
+	if len(b.W.Relays(cert.BandDay)) != 2 {
+		t.Fatal(b.W.Relays(cert.BandDay))
+	}
+	b.noConflict(t)
+}
+
+// behindBand is Exchange as read by a relayer whose head is before yesterday's BandDay.
+type behindBand struct {
+	contracts.Exchange
+	held contracts.Market
+}
+
+func (l behindBand) CertDone(ctx context.Context, t cert.Type, key string) (contracts.CertDone, error) {
+	if t != cert.BandDay {
+		return l.Exchange.CertDone(ctx, t, key)
+	}
+	return contracts.CertDone{State: "none"}, nil
+}
+
+func (l behindBand) Market(context.Context) (contracts.Market, error) { return l.held, nil }
+
+// TestBandDayHeadsDiffer: while yesterday's lands, a relayer that does not see it yet signs the same struct for
+// yesterday and nothing for today; one that sees it but not deep signs nothing for today.
+func TestBandDayHeadsDiffer(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	b.ask(t, 1, 110_000)
+	b.buy(t, 0, 111*usd)
+	b.to(t, 2, time.Minute)
+	b.Envs[2].refresh(t)
+	held, err := b.Envs[2].L.Ten.Exchange.Market(ctx)
+	must(t, err)
+	b.cycles(t, 4, 0, 1)
+	b.pipe(t) // day 1 is applied
+	b.step(t, 0)
+	b.noBand(t, 2, 0) // applied, not yet deep
+	real := b.Envs[2].L.Ten.Exchange
+	b.Envs[2].L.Ten.Exchange = behindBand{real, held}
+	b.cycles(t, 4, 0, 1, 2)
+	b.sameBand(t, 1, 0, 1, 2)
+	b.noBand(t, 2, 2)
+	b.sameBand(t, 2, 0, 1)
+	b.Envs[2].L.Ten.Exchange = real
+	b.cycles(t, 4, 2)
+	b.sameBand(t, 2, 0, 1, 2)
+	b.noConflict(t)
+}
+
+// TestBandDayNothingOnGenesisDay: the genesis day's band is held from the genesis.
+func TestBandDayNothingOnGenesisDay(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	before := b.W.TimedReads(0)
+	b.cycles(t, 4, 0)
+	b.to(t, 0, 20*time.Hour)
+	b.cycles(t, 4, 0)
+	if _, ok := b.signedBand(t, 0, 0); ok || b.W.TimedReads(0) != before {
+		t.Fatal("read or signed on the genesis day", ok)
+	}
+	b.noConflict(t)
+}
+
+// TestBandDayThreeDaysWithoutMajority: today's waits for yesterday's; a day later that one is past and the next is
+// yesterday. When the majority is back, both are signed.
+func TestBandDayThreeDaysWithoutMajority(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	b.ask(t, 1, 110_000)
+	b.buy(t, 0, 111*usd)
+	for d := uint64(1); d <= 3; d++ {
+		b.to(t, d, time.Hour)
+		b.cycles(t, 4, 0)
+		b.pipe(t)
+	}
+	if ref, _, _ := b.W.Band(); ref != 100_000 {
+		t.Fatal(ref)
+	}
+	b.to(t, 4, time.Minute)
+	b.cycles(t, 4, 0, 1, 2)
+	b.sameBand(t, 3, 0, 1, 2)
+	b.noBand(t, 4, 0, 1, 2)
+	b.pipe(t)
+	b.cycles(t, 4, 0, 1, 2)
+	b.sameBand(t, 4, 0, 1, 2)
+	b.pipe(t)
+	if len(b.W.Relays(cert.BandDay)) != 2 {
+		t.Fatal(b.W.Relays(cert.BandDay))
+	}
+	b.noConflict(t)
+}
+
+// TestBandDayParametersOfEachDaysT0: a change executed between the two T0 counts for today's and not for yesterday's,
+// though both are computed after it.
+func TestBandDayParametersOfEachDaysT0(t *testing.T) {
+	t.Parallel()
+	b := newBand(t)
+	b.ask(t, 1, 110_000)
+	b.buy(t, 0, 111*usd)
+	b.to(t, 1, 12*time.Hour)
+	b.gov.p.BandUp = contracts.BandParam{Value: 100_000, ExecutedAtMs: b.W.NowMs()} // lowers the risk: at once
+	b.to(t, 2, time.Minute)
+	b.cycles(t, 4, 0, 1, 2)
+	if v := b.sameBand(t, 1, 0, 1, 2); v[3] != 132_000 {
+		t.Fatal(v)
+	}
+	b.pipe(t)
+	b.cycles(t, 4, 0, 1, 2)
+	if v := b.sameBand(t, 2, 0, 1, 2); v[3] != 121_000 {
+		t.Fatal(v)
 	}
 }
 

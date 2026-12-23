@@ -1128,7 +1128,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `step-hung`, `step-panic` | A loop did not end in time, or crashed. Read the log; report a crash. Restart if it does not clear. |
 | `traces-unavailable` | Fewer than two Polygon RPCs give `debug_traceTransaction` (one, with `polygon.trust_one_trace_source`). A claim sent through another contract that matches no record then blocks the bond release of that vault set. Add an RPC that traces. |
 | `trace-disagree` | Two RPCs trace one transaction differently; neither is believed. Check them. |
-| `trace-too-large` | A trace is too large to read; the log names the transaction. |
+| `trace-too-large` | A trace is too large to read; the log names the transaction. After 3 readings it is read once an hour. |
+| `trace-timeout` | A trace does not come in the time of a reading; the log names the transaction. After 3 readings it is read once an hour. |
 | `store-lost` | Expected after a restore or a new machine; it stays. Check that `publish.public_url` answers from the server. |
 | `restart-unchecked` | Nothing is signed yet: Registry's posts are not read. Check the Credits node. |
 | `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears once the claim is paid on the vault. |

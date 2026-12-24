@@ -21,6 +21,11 @@ func isPayment(tx *api.Transaction) bool {
 	return tx.SmartContract == nil && bytes.HasPrefix(tx.UserFields, userField(UFText, ufTypeString, nil))
 }
 
+// errIDTaken is a payment whose inner id another transaction of the wallet has in the chain. It did not land; what
+// guards against a second one is kept all the same, for the outcome is reported as unknown.
+var errIDTaken = errors.New("credits: the payment did not land: its inner id is taken by another transaction of the " +
+	"wallet")
+
 // sendPayment hands the payment tx, recorded as rec, to the node and looks for it in the wallet's history until it
 // is there with the contract's outcome. A status other than "no problem" in the node's answer is kept: the node
 // gives it before the transaction reaches the network, or when the contract threw.
@@ -104,7 +109,10 @@ func (n *Node) sendPayment(ctx context.Context, rec store.InFlight, tx *api.Tran
 				return notSent(err)
 			}
 		case <-look.C:
-			res, done, err := n.paid(ctx, rec)
+			res, done, err := n.paid(ctx, rec, tx)
+			if errors.Is(err, errIDTaken) {
+				return unknown(err)
+			}
 			if done {
 				n.settle(rec, store.InFlightDone)
 				return res, nil
@@ -119,8 +127,9 @@ func (n *Node) sendPayment(ctx context.Context, rec store.InFlight, tx *api.Tran
 	}
 }
 
-// paid looks for the payment rec in the wallet's history: done when it is there and so is its outcome.
-func (n *Node) paid(ctx context.Context, rec store.InFlight) (SendResult, bool, error) {
+// paid looks for the payment tx, recorded as rec, in the wallet's history: done when it is there and so is its
+// outcome. It is known by its inner id, its target and its amount.
+func (n *Node) paid(ctx context.Context, rec store.InFlight, tx *api.Transaction) (SendResult, bool, error) {
 	// nothing to read before the chain's last inner id has reached it
 	if last, err := n.lastID(ctx, rec.Source); err != nil || last < rec.ID {
 		return SendResult{}, false, err
@@ -150,6 +159,9 @@ func (n *Node) paid(ctx context.Context, rec store.InFlight) (SendResult, bool, 
 					return SendResult{}, false, nil
 				}
 				continue
+			}
+			if !bytes.Equal(row.Trxn.Target, tx.Target) || row.Trxn.Amount == nil || *row.Trxn.Amount != *tx.Amount {
+				return SendResult{}, false, errIDTaken
 			}
 			t, err := toContractTx(row)
 			if err != nil {

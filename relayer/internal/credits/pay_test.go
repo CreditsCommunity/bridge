@@ -3,6 +3,7 @@ package credits
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,8 @@ type payee struct {
 	landed bool
 	// noState: the row names no state transaction
 	noState bool
+	// other turns the row into another transaction of the wallet with the same inner id
+	other func(*api.Transaction)
 }
 
 func newPayee(t *testing.T, answerOf func() *api.TransactionFlowResult_) (*payee, *Node) {
@@ -38,6 +41,9 @@ func newPayee(t *testing.T, answerOf func() *api.TransactionFlowResult_) (*payee
 				ID: tx.ID, Source: tx.Source, Target: tx.Target, TimeCreation: tx.TimeCreation,
 				Type: api.TransactionType_TT_ContractReplenish, Amount: tx.Amount, Balance: &general.Amount{},
 				Fee: &api.AmountCommission{Commission: int16(EncodeMaxFee(0.5))}}}
+			if p.other != nil {
+				p.other(p.row.Trxn)
+			}
 			p.setLast(int64(tx.ID))
 		}
 		p.mu.Unlock()
@@ -195,5 +201,27 @@ func TestPaymentFailedWithoutAStateRowEndsUnknown(t *testing.T) {
 	res, err := n.Send(ctx, key, payBond)
 	if !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+// A payment is its inner id, its target and its amount (review G7 M-1).
+func TestPaymentIDTakenByAnotherTransaction(t *testing.T) {
+	for name, other := range map[string]func(*api.Transaction){
+		"a transfer elsewhere": func(tx *api.Transaction) {
+			tx.Type, tx.Target = api.TransactionType_TT_Transfer, make([]byte, 32)
+		},
+		"another target": func(tx *api.Transaction) { tx.Target = make([]byte, 32) },
+		"another amount": func(tx *api.Transaction) { tx.Amount = &general.Amount{Integral: tx.Amount.Integral + 1} },
+		"a fraction more": func(tx *api.Transaction) {
+			tx.Amount = &general.Amount{Integral: tx.Amount.Integral, Fraction: tx.Amount.Fraction + 1}
+		},
+	} {
+		p, n := newPayee(t, payAnswers()["none"])
+		p.other = other
+		res, err := n.Send(ctx, key, payBond)
+		if !errors.Is(err, ErrOutcomeUnknown) || !strings.Contains(err.Error(), "taken by another transaction") ||
+			len(p.sent()) != 1 {
+			t.Fatalf("%s: %+v %v", name, res, err)
+		}
 	}
 }

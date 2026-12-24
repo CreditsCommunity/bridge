@@ -3,6 +3,7 @@ package control_test
 // A rig of relayers wired by relayer.New over one sim.World, with the control service of the first.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/config"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
@@ -61,6 +63,9 @@ type node struct {
 	mu     sync.Mutex
 	onStep func(string)
 	holder *fakeHolder
+	// version is the running build's hash, "test" when empty; ten alters the contracts the relayer reads
+	version string
+	ten     func(contracts.Ten) contracts.Ten
 }
 
 func url(i int) string { return "https://relayer" + strconv.Itoa(i) + ".example/sig" }
@@ -162,11 +167,15 @@ func (x *node) start(t testing.TB) {
 	must(t, os.Mkdir(x.keys, 0o700))
 	cfg.Keys = config.KeysCfg{Dir: x.keys, NodeDataDir: t.TempDir(), InsecureSameUser: true}
 	peers := clusterPeers{g: x.rig}
+	ten := w.Ten(x.i)
+	if x.ten != nil {
+		ten = x.ten(ten)
+	}
 	x.r, err = relayer.New(relayer.Deps{
 		DialRemote: func(string) credits.Chain { return w.Chain() },
-		Cfg:        cfg, Store: st, Pub: pub, Peers: peers, Own: peers, Ten: w.Ten(x.i), Chain: w.Chain(),
+		Cfg:        cfg, Store: st, Pub: pub, Peers: peers, Own: peers, Ten: ten, Chain: w.Chain(),
 		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(x.i), NodeWallet: id.NodeWallet,
-		Signer: id.Signer, Clock: w.Clock, Seed: int64(x.i + 1), Version: "test", Wallet: x.holder,
+		Signer: id.Signer, Clock: w.Clock, Seed: int64(x.i + 1), Version: cmp.Or(x.version, "test"), Wallet: x.holder,
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		OnStep: func(name string) {
 			x.mu.Lock()
@@ -187,11 +196,14 @@ func (x *node) setOnStep(f func(string)) {
 	x.onStep = f
 }
 
-func newRig(t testing.TB, o sim.Options, n int) *rig {
+func newRig(t testing.TB, o sim.Options, n int, alter ...func(*node)) *rig {
 	t.Helper()
 	g := &rig{W: sim.NewWorld(o)}
 	for i := range n {
 		x := &node{i: i, rig: g, dir: t.TempDir()}
+		for _, f := range alter {
+			f(x)
+		}
 		g.Nodes = append(g.Nodes, x)
 		x.start(t)
 	}

@@ -498,6 +498,17 @@ func at(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format("2006-01-02 15:04 MST")
 }
 
+// known is yes or no, unknown while the answer was not read.
+func known(read, yes bool) string {
+	switch {
+	case !read:
+		return "unknown"
+	case yes:
+		return "yes"
+	}
+	return "no"
+}
+
 func (r *ctlRun) status() (int, error) {
 	s, err := r.api.Status(r.ctx)
 	if err != nil {
@@ -511,8 +522,9 @@ func (r *ctlRun) status() (int, error) {
 		p.line("WARNING: %s", w)
 	}
 	if x := s.Relayer; x != nil {
-		p.line("relayer %d: %s, founder %v, version %s (admitted %v)", x.ID, x.Status, x.Founder, x.Version,
-			x.VersionAdmitted)
+		// without the admitted versions, neither is known
+		p.line("relayer %d: %s, founder %v, version %s (admitted %s)", x.ID, x.Status, x.Founder, x.Version,
+			known(s.Build.Admitted != nil, x.VersionAdmitted))
 		for _, f := range x.Flags {
 			if f.On {
 				p.line("  flag %d on, set by %s (seq %d)", f.Reason, f.Source, f.Seq)
@@ -524,6 +536,8 @@ func (r *ctlRun) status() (int, error) {
 	} else {
 		p.line("relayer: no record of this node wallet in Registry")
 	}
+	p.line("running build %s (admitted %s)", s.Build.Version,
+		known(s.Build.Admitted != nil, s.Build.Admitted != nil && *s.Build.Admitted))
 	p.line("watchdog %s, last cycle %s", s.Watchdog, at(s.LastCycleMs))
 	if s.WalletHeldUntilMs != 0 {
 		p.line("node wallet held until %s: nothing is sent from it (relayer ctl wallet-release ends it)",

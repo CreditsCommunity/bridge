@@ -176,6 +176,9 @@ type Env struct {
 	// Verdict, when set, is whether the watchdog of the present cycle passed: for a step that runs on long after
 	// the cycle that started it (review G5 M-4).
 	Verdict func() bool
+	// Stopped, when set, says that the relayer is being stopped: a step running then is cut by that, so what it
+	// finds is not an alarm. A step's own deadline and a source that fails are not that.
+	Stopped func() bool
 	// Invariant is InvariantUnknown after Refresh; only the watchdog sets it, later in the same cycle.
 	Invariant InvariantState
 	Alarms    []string
@@ -238,11 +241,16 @@ func (e *Env) log() *slog.Logger {
 
 // alarm raises name for this cycle.
 func (e *Env) alarm(name string, args ...any) {
+	if e.stopped() {
+		return
+	}
 	e.log().Error("alarm "+name, args...)
 	if !slices.Contains(e.Alarms, name) {
 		e.Alarms = append(e.Alarms, name)
 	}
 }
+
+func (e *Env) stopped() bool { return e.Stopped != nil && e.Stopped() }
 
 // evmError raises evm-disagree for a disagreement of the sources.
 func (e *Env) evmError(err error) error {

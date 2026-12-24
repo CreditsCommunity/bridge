@@ -35,12 +35,14 @@ type Op struct {
 	// ID is the application, proposal or slash.
 	ID                          uint64
 	Yes, Unfounded, NoWalletSig bool
-	Wallet, CsReturn            string
-	NewSignerKeyFile, Contract  string // Contract is token, vault or all
-	Channel, URL                string
-	ProposalKind, Key, Value    string // of why: the certificate's type, key and target; of appeal: Value the evidence's hash; of wallet-hold: Value the duration
-	Payload                     string
-	Keys, Members               []string // resend: channel keys, none for all missing; members: addresses or signatures
+	// GiveUpEpoch lets a leave go on that loses, or may lose, the share of an ended epoch.
+	GiveUpEpoch                bool `json:",omitempty"`
+	Wallet, CsReturn           string
+	NewSignerKeyFile, Contract string // Contract is token, vault or all
+	Channel, URL               string
+	ProposalKind, Key, Value   string // of why: the certificate's type, key and target; of appeal: Value the evidence's hash; of wallet-hold: Value the duration
+	Payload                    string
+	Keys, Members              []string // resend: channel keys, none for all missing; members: addresses or signatures
 	// a nil one is left out: as null it would arrive as the text "null", which is not nil
 	Evidence json.RawMessage `json:",omitempty"` // nil: the watchdog runs now
 	// Check and ID name the incident to accept or take back, Reason why.

@@ -1016,6 +1016,9 @@ func (s *Service) leave(ctx context.Context, e *loops.Env, p *prepared) error {
 	if err != nil {
 		return err
 	}
+	if err := p.keepEpoch(ctx, e); err != nil {
+		return err
+	}
 	noSig := p.plan.Op.NoWalletSig
 	node, nonce := e.Self.NodeWallet, rec.BindNonce
 	bond, bonded, err := e.Ten.Bonds.Bond(ctx, node)
@@ -1031,7 +1034,7 @@ func (s *Service) leave(ctx context.Context, e *loops.Env, p *prepared) error {
 		p.warn("the set would fall below 2 members: Registry refuses")
 	}
 	if noSig {
-		p.warn("without the wallet's signature Registry takes a leave only after 90 days of inactivity")
+		p.warn("without the wallet's signature Registry takes a leave only after 180 days of inactivity")
 	} else {
 		if err := p.typed(eip712.BindDomain(chainID(e)), eip712.Leave{NodeWallet: node, ChainID: chainID(e),
 			CreditsContract: bridge, Nonce: nonce}, rec.EvmWallet); err != nil {
@@ -1071,6 +1074,42 @@ func (s *Service) leave(ctx context.Context, e *loops.Env, p *prepared) error {
 		})
 		return nil
 	}
+	return nil
+}
+
+// midEpoch is what every leave says.
+const midEpoch = "Leaving in the middle of an epoch gives up that epoch: its rewards go to the members at its close."
+
+// keepEpoch refuses a leave that gives up, or may give up, an ended epoch, unless the operator says so: when the
+// plan is made and again when it runs, for an epoch may end in between.
+func (p *prepared) keepEpoch(ctx context.Context, e *loops.Env) error {
+	check := func(ctx context.Context, e *loops.Env) error {
+		ep, atStake, err := e.EpochAtStake(ctx)
+		switch {
+		case err != nil:
+			return fmt.Errorf("control: whether an ended epoch is still unpaid cannot be read (%w). If one is, leaving "+
+				"now gives up your share of its rewards and your delegators' shares. %s Try again, or add "+
+				"--give-up-epoch to leave all the same", err, midEpoch)
+		case atStake:
+			return fmt.Errorf("control: epoch %d has ended and is not closed yet: leaving now gives up your share of its "+
+				"rewards and your delegators' shares of it. The close normally follows shortly after the end (2 days "+
+				"after it when an input is missing): run this command again then; getAccounting(%d) of Rewards "+
+				"shows \"closed\":1. %s To leave all the same, add --give-up-epoch", ep, ep, midEpoch)
+		}
+		return nil
+	}
+	err := check(ctx, e)
+	switch {
+	case p.plan.Op.GiveUpEpoch:
+		if err != nil {
+			p.warn("%s", strings.TrimPrefix(err.Error(), "control: "))
+		}
+	case err != nil:
+		return err
+	default:
+		p.verdict = check
+	}
+	p.warn("%s", midEpoch)
 	return nil
 }
 

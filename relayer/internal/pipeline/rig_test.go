@@ -1,9 +1,11 @@
 package pipeline_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"path/filepath"
 	"slices"
@@ -77,6 +79,7 @@ type node struct {
 	inFlight int
 	turn     time.Duration
 	wallet   pipeline.Wallet
+	logs     bytes.Buffer
 }
 
 func url(i int) string { return "http://r" + strconv.Itoa(i) }
@@ -138,6 +141,7 @@ func (n *node) build() {
 		Balance: func(ctx context.Context) (units.CS, error) { return w.Chain().Balance(ctx, id.NodeWallet) },
 		Vault:   w.VaultAddress(), ChainID: w.ChainID(), Bridge: w.Bridge(), Signer: n.signer, Self: id.NodeWallet,
 		Clock: w.Clock, Rand: rand.New(rand.NewSource(1)), Faults: n.faults,
+		Log: slog.New(slog.NewTextHandler(&n.logs, nil)),
 		Cfg: config.RelayerCfg{SubmitDelayMax: config.Duration{Duration: time.Minute},
 			PostAfter: config.Duration{Duration: 2 * time.Minute}},
 		MemberURLs:  func() map[common.Address]string { return n.urls },

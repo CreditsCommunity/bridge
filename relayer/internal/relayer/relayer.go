@@ -655,8 +655,16 @@ func (r *Relayer) ended(t *task, o outcome) {
 }
 
 // do runs t, which must not be alive, and waits for it at most t.wait. ok says that it ended, in time and without a
-// panic.
+// panic. ctx is the run's: once it is done the relayer is stopping, so no step starts and what a running one finds
+// is not an alarm. A step's own deadline, t.limit, is not that.
 func (r *Relayer) do(ctx context.Context, t *task) (ok bool) {
+	stopped := func() bool { return ctx.Err() != nil || r.base.Err() != nil }
+	if stopped() {
+		return false
+	}
+	if t.env != nil {
+		t.env.Stopped = stopped
+	}
 	// the timer first: it measures the wait, not the step's start
 	timer := r.d.After(t.wait)
 	done := make(chan outcome, 1)
@@ -773,7 +781,10 @@ func (r *Relayer) Cycle(ctx context.Context) error {
 	}
 	r.publishStatus(verdict)
 	r.loops(ctx, verdict)
-	r.publishStatus(verdict)
+	// at a stop the status stays as it was: a step still running is not hung
+	if ctx.Err() == nil {
+		r.publishStatus(verdict)
+	}
 	if err := r.probe(); err != nil {
 		return err
 	}

@@ -91,3 +91,6 @@ func (w *World) VaultSigners() map[common.Address]bool {
 	}
 	return out
 }
+
+// T0 is the time of the genesis, from which the epochs count, ms.
+func (w *World) T0() int64 { return int64(w.genesisValues().T0) }

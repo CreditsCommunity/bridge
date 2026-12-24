@@ -10,8 +10,11 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +27,8 @@ import (
 )
 
 type life struct {
+	ledger ledger
+	churn  float64 // of the operators' acts: 1 as the seeds had them, less for a quieter life
 	*chaos
 	day  int
 	made map[string]int64 // when a deposit or a withdrawal was made, ms
@@ -123,7 +128,7 @@ func (l *life) newDay() {
 		l.back365()
 	}
 	// a member changes its signing key
-	if r.Float64() < 0.1 {
+	if r.Float64() < 0.1*l.churn {
 		if i := l.someone(); i >= 0 && l.keys[i] < 12 && !l.liars[i] {
 			key := l.newKey()
 			_, rec, _ := l.state(i)
@@ -143,7 +148,7 @@ func (l *life) newDay() {
 	small := l.joining < 0 && l.next < len(l.N)
 	switch {
 	// one leaves, or is caught with a false signature, while there is a spare for its place
-	case l.day > 5 && small && r.Float64() < 0.07 && len(active) > 4:
+	case l.day > 5 && small && r.Float64() < 0.07*l.churn && len(active) > 4:
 		i := l.someone()
 		if i < 0 || l.gone[i] {
 			break
@@ -165,10 +170,10 @@ func (l *life) newDay() {
 		l.next++
 		l.acts["applied"]++
 	}
-	if len(l.proposals) < 2 && r.Float64() < 0.12 {
+	if len(l.proposals) < 2 && r.Float64() < 0.12*l.churn {
 		l.propose()
 	}
-	if r.Float64() < 0.03 && !l.paused() {
+	if r.Float64() < 0.03*l.churn && !l.paused() {
 		if i := l.someone(); i >= 0 && l.W.Token(i).PauseCall(credits.Pause(ctx), "look") == nil {
 			l.acts["unfounded pause"]++
 		}
@@ -356,6 +361,7 @@ func (l *life) hour() {
 		}
 	}
 	l.prime()
+	l.book()
 	if l.stopped() {
 		l.unpause(true)
 	}
@@ -365,6 +371,101 @@ func (l *life) report() {
 	l.t.Logf("day %d (%s, set %d of %d): %d deposits, %d withdrawals, payouts %d, bands %d; %s", l.day,
 		time.Since(l.began).Round(time.Second), l.W.CopyNonce(cert.TargetToken), len(l.active()), len(l.deposits),
 		len(l.burns), l.applied(cert.Payout), l.applied(cert.BandDay), l.sizes())
+}
+
+// ledger is what became of the pay of the weeks and of the day's band: a line for each week, once Rewards takes nothing
+// more of it, and for each day whose band Exchange does not hold in time, with what the relayers said about it.
+type ledger struct {
+	week, day   int64
+	stopped, up map[int64]int // hours stopped, by week and by day
+	mark        []int
+	said        map[string]int
+	lines       []string
+	paid, owed  int
+}
+
+var numbers = regexp.MustCompile(`[0-9a-fA-Fx]{6,}|time=[^ ]+ |[0-9]+(\.[0-9]+)?(ms|s) `)
+
+func (l *life) book() {
+	b := &l.ledger
+	if b.stopped == nil {
+		b.stopped, b.up, b.mark, b.said = map[int64]int{}, map[int64]int{}, make([]int, len(l.N)), map[string]int{}
+		b.day = l.W.NowMs() / 86_400_000
+	}
+	now := l.W.NowMs()
+	week, day := (now-l.W.T0())/(7*86_400_000), now/86_400_000
+	if l.stopped() {
+		b.stopped[week]++
+		b.up[day]++
+	}
+	for i, x := range l.N {
+		all := x.logs.String()
+		for _, line := range strings.Split(all[min(b.mark[i], len(all)):], "\n") {
+			for _, w := range []string{"step=Band", "step=Particip", "step=MintHistory", "step=Payees", "step=Close", "step=Payout",
+				"band-", "Participation", "Payout", "BandDay", "closeAccounting"} {
+				if strings.Contains(line, w) {
+					line = numbers.ReplaceAllString(line, "_ ")
+					b.said[fmt.Sprintf("%.260s", line)]++
+					break
+				}
+			}
+		}
+		b.mark[i] = len(all)
+	}
+	say := func() {
+		keys := make([]string, 0, len(b.said))
+		for k := range b.said {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return b.said[keys[i]] > b.said[keys[j]] })
+		for _, k := range keys[:min(len(keys), 12)] {
+			l.t.Logf("  said %d times: %s", b.said[k], k)
+		}
+	}
+	if day > b.day {
+		held := false
+		for _, r := range l.W.Relays(cert.BandDay) {
+			held = held || r.Outcome == "applied" && r.Key == strconv.FormatInt(b.day, 10)
+		}
+		if !held {
+			l.t.Logf("LEDGER life day %d: no band of day %d, %d of 24 hours stopped, %d active", l.day, b.day, b.up[b.day], len(l.active()))
+			say()
+		}
+		b.day, b.said = day, map[string]int{}
+	}
+	if week > b.week {
+		// the week before the one that ended: Rewards took it until now
+		if ep := uint64(b.week - 1); b.week > 0 {
+			acc, err := l.W.Rewards(0).Accounting(ctx, ep)
+			must(l.t, err)
+			pot, err := l.W.Exchange(0).Pot(ctx, ep)
+			must(l.t, err)
+			tok, err := l.W.Token(0).Epoch(ctx)
+			must(l.t, err)
+			parts := 0
+			for _, r := range l.W.Relays(cert.Payout) {
+				if r.Outcome == "applied" && strings.HasPrefix(r.Key, strconv.FormatUint(ep, 10)+":") {
+					parts++
+				}
+			}
+			sources := []string{}
+			for _, r := range l.W.Relays(cert.Participation) {
+				if r.Outcome == "applied" && strings.HasPrefix(r.Key, strconv.FormatUint(ep, 10)+":") {
+					sources = append(sources, r.Key)
+				}
+			}
+			b.owed++
+			if parts > 0 {
+				b.paid++
+			}
+			line := fmt.Sprintf("LEDGER week %d: parts paid %d, closed %v, eligible %d of %d active, sources %v, pot %s CS paid %s, fund %s; "+
+				"stopped %d hours in it, %d in the week after", ep, parts, acc.Closed, acc.Eligible, len(l.active()), sources, pot.Pot, pot.Paid,
+				tok.Fund, b.stopped[b.week-1], b.stopped[b.week])
+			b.lines = append(b.lines, line)
+			l.t.Log(line)
+		}
+		b.week = week
+	}
 }
 
 func TestLife(t *testing.T) {
@@ -379,9 +480,11 @@ func TestLife(t *testing.T) {
 	l := &life{chaos: h, made: map[string]int64{}, late: map[string]bool{}, next: n, joining: -1, gone: map[int]bool{},
 		voted: map[string]bool{}, keys: map[int]int{}, acts: map[string]int{}, refusals: map[string]int{},
 		began: time.Now()}
+	l.churn = float64(envInt("LIFE_CHURN", 100)) / 100
 	l.back365()
 	l.run(2)
-	for l.day = 1; l.day <= days; l.day++ {
+	stop := int(envInt("LIFE_STOP", int64(days))) // the same life, cut short
+	for l.day = 1; l.day <= min(days, stop); l.day++ {
 		l.newDay()
 		for h := range 24 {
 			l.hour()
@@ -404,8 +507,11 @@ func TestLife(t *testing.T) {
 	for ty := range cert.TypeStrings {
 		t.Logf("%s: %d applied", cert.Type(ty).Name(), l.applied(cert.Type(ty)))
 	}
-	if weeks := days/7 - 1; days >= 21 && l.applied(cert.Payout) < weeks-1 {
-		l.fail("%d payouts in %d weeks", l.applied(cert.Payout), weeks)
+	for _, line := range l.ledger.lines {
+		t.Log(line)
+	}
+	if b := l.ledger; b.paid < b.owed {
+		l.fail("%d of %d weeks paid", b.paid, b.owed)
 	}
 	l.finish()
 }

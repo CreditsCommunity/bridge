@@ -78,8 +78,9 @@ type Node struct {
 	addr    string
 	timeout time.Duration
 
-	alloc *allocator
-	idle  chan *conn
+	alloc   *allocator
+	idle    chan *conn
+	idleAge time.Duration // maxIdleAge; a test shortens it
 
 	retryFor, retryDelay, urgentLook time.Duration
 
@@ -98,6 +99,7 @@ func Dial(addr string, timeout time.Duration) *Node {
 		timeout:    timeout,
 		alloc:      newAllocator(),
 		idle:       make(chan *conn, maxIdle),
+		idleAge:    maxIdleAge,
 		retryFor:   sendRetryFor,
 		retryDelay: sendRetryDelay,
 		urgentLook: urgentLook,
@@ -118,7 +120,14 @@ func DialStranger(addr string, timeout time.Duration, control func(string, strin
 type conn struct {
 	raw    *budgetConn
 	client *api.APIClient
+	since  time.Time // when it was last put back
+	reused bool      // it has answered a request before
 }
+
+// maxIdleAge: the node closes a connection that is silent for its server_receive_timeout, 30 s by default,
+// and a request on a closed one is lost: for a send, of unknown outcome. One idle for longer than this, well
+// under the node's limit, is closed and dialled anew before it is used.
+const maxIdleAge = 10 * time.Second
 
 // budgetConn refuses to read more than left bytes.
 type budgetConn struct {
@@ -162,11 +171,22 @@ func (n *Node) connect(ctx context.Context) (*conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	select {
-	case c := <-n.idle:
-		return c, nil
-	default:
+	for {
+		select {
+		case c := <-n.idle:
+			if time.Since(c.since) > n.idleAge {
+				c.raw.Close()
+				continue
+			}
+			c.reused = true
+			return c, nil
+		default:
+			return n.dial(ctx)
+		}
 	}
+}
+
+func (n *Node) dial(ctx context.Context) (*conn, error) {
 	d := net.Dialer{Timeout: n.timeout, Control: n.control}
 	raw, err := d.DialContext(ctx, "tcp", n.addr)
 	if err != nil {
@@ -209,6 +229,7 @@ func (n *Node) release(c *conn) {
 	if c.raw.left < 0 {
 		return
 	}
+	c.since = time.Now()
 	select {
 	case n.idle <- c:
 	default:
@@ -216,17 +237,33 @@ func (n *Node) release(c *conn) {
 	}
 }
 
-// query is one request on a connection of its own.
+// query is one request that has no effect on the node, on a connection of its own.
 func (n *Node) query(ctx context.Context, request func(*api.APIClient) error) error {
-	c, err := n.connect(ctx)
+	c, err := n.read(ctx, func(c *conn) error { return n.call(ctx, c, request) })
 	if err != nil {
-		return err
-	}
-	if err := n.call(ctx, c, request); err != nil {
 		return err
 	}
 	n.release(c)
 	return nil
+}
+
+// read runs a request that may be repeated, and returns the connection it ran on. If a reused connection turns out
+// to be closed, it is repeated once on a new one. A send never goes through here: the node may have taken it.
+func (n *Node) read(ctx context.Context, request func(*conn) error) (*conn, error) {
+	c, err := n.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = request(c)
+	var timeout net.Error
+	if err != nil && c.reused && ctx.Err() == nil && errors.Is(err, ErrUnreachable) &&
+		!(errors.As(err, &timeout) && timeout.Timeout()) {
+		if c, err = n.dial(ctx); err != nil {
+			return nil, err
+		}
+		err = request(c)
+	}
+	return c, err
 }
 
 func flow(tx *api.Transaction, r **api.TransactionFlowResult_) func(*api.APIClient) error {

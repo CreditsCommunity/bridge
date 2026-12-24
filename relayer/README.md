@@ -189,6 +189,10 @@ connection of the call in progress.
   cancellation, "in progress" for 120 s) is an `*OutcomeUnknownError` (`ErrOutcomeUnknown`): it may have landed. It is
   never reported as a refusal. `Send` reads the inner id from the node before every attempt, and after "in progress" it
   resends only while the node still gives the same id, so at most one copy can land.
+- **Idle connections.** Required of the node: its API closes a connection that is silent for
+  `server_receive_timeout` (`[api]` in the node's `config.ini`, 30000 ms by default); leave it above 10 s. The client
+  does not use a connection idle for more than 10 s again, it dials a new one. A read that still finds a reused
+  connection closed is repeated once; a send never is: its outcome is unknown and the inner id decides.
 - **Max fee.** The node's 16-bit encoding is coarse. A transaction whose max fee decodes below 0.03 CS is refused
   before it is sent. This includes a configured `9.99999` (encoded as 0) and also exactly `0.03` (encoded as 0.02998);
   the default `0.1` is accepted.
@@ -669,6 +673,7 @@ its conversion and one withdrawal recorded and claimed with the claim page's cod
 printed. `E2E_USERS=a,b,c` runs each relayer as its own OS user through `sudo -n` (CI does), so that the key isolation
 check is the real one; without it the relayers run with `insecure_same_user`. The relayers serve their files over
 https with a certificate of a test authority the harness makes. CI job `e2e-smoke` runs it on every push.
+
 ### On a private network of real nodes
 
 `gh workflow run relayer.yml -f e2e=network` runs the bridge on five real nodes (`ci/testnet/run.sh` of

@@ -499,11 +499,11 @@ func (n *Node) settle(rec store.InFlight, state int) {
 }
 
 func (n *Node) lastID(ctx context.Context, wallet [32]byte) (uint64, error) {
-	c, err := n.connect(ctx)
-	if err != nil {
-		return 0, err
-	}
-	next, err := n.nextInnerID(ctx, c, wallet)
+	var next uint64
+	c, err := n.read(ctx, func(c *conn) (err error) {
+		next, err = n.nextInnerID(ctx, c, wallet)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}

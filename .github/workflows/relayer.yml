@@ -982,7 +982,8 @@ jobs:
             life-calm) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_GENESIS=1 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-60)  export LIFE_DAYS=180 LIFE_STOP=57 LIFE_SELLERS=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-genesis) export LIFE_DAYS=180 LIFE_GENESIS=1 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
-            life-pause) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_STOP=96 LIFE_SELLERS=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            # without the cycles a real hour has: a signer set then waits for ever for the history of Bonds, and the bridge pauses
+            life-pause) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_STOP=96 LIFE_SELLERS=0 LIFE_CATCHUP=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             faults)   export STRESS_FAULTS=1 run='TestStress.*' ;;
             costs)    export COSTS_N=3,7,16 run=TestCosts ;;

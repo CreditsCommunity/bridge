@@ -29,8 +29,12 @@ func (e *Env) Adopt(from *Env) {
 
 // Republish writes again the claim file of a withdrawal this relayer signed, when it is gone (spec 7.9, restarts).
 // The claim is taken from the published withdrawal, else from Custody, else from Token's request, and must be the
-// one the store holds: nothing else is signed.
+// one the store holds: nothing else is signed. It is only a file written again, under no rule of a first signature: after
+// a change of key, when the claim may be a former key's, it is left to resignClaims.
 func (e *Env) Republish(ctx context.Context, id uint64) error {
+	if e.Rotated {
+		return nil
+	}
 	signed, ok, err := e.Store.SignedWithdrawal(id)
 	// one without its block is published once the block is found
 	if err != nil || !ok || e.Signer == nil || len(signed.BlockHash) == 0 {

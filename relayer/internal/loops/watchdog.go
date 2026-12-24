@@ -340,6 +340,9 @@ func (r *wdRun) run(ctx context.Context, failed func([]Failure) error) (all []Fa
 		switch {
 		case err == nil:
 			delete(r.s.Blind, c.name)
+		case e.stopped():
+			// cut by the stop: the check has not been blind since now
+			errs = append(errs, fmt.Errorf("%s: %w", c.name, err))
 		default:
 			if !c.alarmOnly {
 				errs = append(errs, fmt.Errorf("%s: %w", c.name, err))

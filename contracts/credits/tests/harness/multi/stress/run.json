@@ -1,12 +1,81 @@
-{"harness": [
-  {"name": "token-holders", "executor": "official", "path": "test_token_holders.py", "args": "", "seeds": "0", "steps": "0"},
-  {"name": "token-holders", "executor": "community", "path": "test_token_holders.py", "args": "", "seeds": "0", "steps": "0"},
-  {"name": "exchange-slots", "executor": "official", "path": "test_exchange_slots.py", "args": "", "seeds": "0", "steps": "0"},
-  {"name": "random-a", "executor": "official", "path": "test_random.py", "args": "", "seeds": "0-3", "steps": "80"},
-  {"name": "random-b", "executor": "community", "path": "test_random.py", "args": "", "seeds": "4-7", "steps": "80"}
+{
+ "harness": [
+  {
+   "name": "token-holders",
+   "executor": "official",
+   "path": "test_token_holders.py",
+   "args": "",
+   "seeds": "0",
+   "steps": "0"
+  },
+  {
+   "name": "token-holders",
+   "executor": "community",
+   "path": "test_token_holders.py",
+   "args": "",
+   "seeds": "0",
+   "steps": "0"
+  },
+  {
+   "name": "exchange-slots",
+   "executor": "official",
+   "path": "test_exchange_slots.py",
+   "args": "",
+   "seeds": "0",
+   "steps": "0"
+  },
+  {
+   "name": "random-a",
+   "executor": "official",
+   "path": "test_random.py",
+   "args": "",
+   "seeds": "0-3",
+   "steps": "80"
+  },
+  {
+   "name": "random-b",
+   "executor": "community",
+   "path": "test_random.py",
+   "args": "",
+   "seeds": "4-7",
+   "steps": "80"
+  },
+  {
+   "name": "token-oom",
+   "executor": "official",
+   "path": "test_token_oom.py",
+   "args": "",
+   "seeds": "0",
+   "steps": "0"
+  }
  ],
  "vault": [
-  {"name": "vault-queue", "dir": "stress", "args": "", "seed": "1", "fuzz": 256, "runs": 16, "depth": 16},
-  {"name": "vault-invariants", "dir": "test", "args": "--match-path 'test/invariant/*' --no-match-test test_", "seed": "20261224", "fuzz": 256, "runs": 3000, "depth": 500},
-  {"name": "vault-fuzz", "dir": "test", "args": "--match-test testFuzz", "seed": "20261224", "fuzz": 200000, "runs": 1, "depth": 1}
- ]}
+  {
+   "name": "vault-queue",
+   "dir": "stress",
+   "args": "",
+   "seed": "1",
+   "fuzz": 256,
+   "runs": 16,
+   "depth": 16
+  },
+  {
+   "name": "vault-invariants",
+   "dir": "test",
+   "args": "--match-path 'test/invariant/*' --no-match-test test_",
+   "seed": "20261224",
+   "fuzz": 256,
+   "runs": 3000,
+   "depth": 500
+  },
+  {
+   "name": "vault-fuzz",
+   "dir": "test",
+   "args": "--match-test testFuzz",
+   "seed": "20261224",
+   "fuzz": 200000,
+   "runs": 1,
+   "depth": 1
+  }
+ ]
+}

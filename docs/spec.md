@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.12 (2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.13 (2026-12-24: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -70,6 +70,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.13 | 2026-12-24 | The rule for a rotated signing key, missing so far: the relayer signs again with the present key what its former one signed and is still needed, the same data only (§7.4 step 5, §7.8). No contract, certificate or constant changes |
 | 9.12 | 2026-12-23 | What building the relayer changed. A majority can admit or reject an applicant, and its accepted residual at N = 7 is 300,000 CS, not 200,000 (§3.3 items 3 and 38). Relayer rules: watchdog (§7.5), signer sets with an unbound key, turns, several transactions at once, `post`, derived facts, first-wave mode (§5.14, §7.9, §7.10), `BandDay` for today (§5.7.3), `Payees` as of the epoch's start (§5.9.4), order of the pauses (§8.9). Corrected: the snapshot values (§7.6), the subject of a `reimburse` (§5.9.3), the ways out of a missed status (§5.6.3), the examples of §16. Contract change after all: Registry's `post` takes any type name of 1–32 ASCII letters, not only the types Registry carries (§5.8, §7.10) |
 | 9.11 | 2026-12-22 | **I-4** closed, with a limit (owner, 2026-12-22): in `Normal`, on 8 `Applied` records `applyRelayer` cancels the oldest one that is 3 days past `voteStart`, never listed by an applied `ConditionsDay` and without a passed outcome, else `limit` (§5.8, §14.2 item 4). `getRelayer`/`getRelayers` gain `listed` (0/1). **Rewards** clamps a `Participation` entry's `done` to its `expected` instead of refusing the certificate (§5.9.4). **Bonds** evicts status-only wallet rows on a full table, with a `statusFloor` (§5.6.3). No new method, type or channel |
 | 9.10 | 2026-12-21 | Final-review fixes. **C-3**: `SignerSet` at a majority of the copy's (and the vault's) current set (§5.3, §5.4 table, §6.3 `updateSigners`, §3.3 items 1 and 25). **C-2**: Bonds' two thirds for kind 12 and `bond` count N = copy members + ex-members whose bond Bonds holds at stake, from its own records (§5.6.4, §5.9.3, §3.3 items 32 and 38); the delayed two-thirds attack is closed. **C-1**: vault `deposit` refuses `maxCsPrice` > 10^12; `Mint` carries `min(maxCsPrice, 10^12)` (§5.5b, §6.3, §7.3, vectors `mintPrice`). **I-1**: Bonds frees the keys of a never-listed, never-slashed life on withdrawal, locked or not (§5.6.3). **I-2**: `cancelAsk` emits to the caller; buys and conversions leave the last 256 claim slots to rewards and returned asks (§5.7.3). **I-3**: a `reimburse` entry is paid in full or stays (§5.6.4). **I-4** open (§14.2). Final re-review: the C-2 shrink-and-wait variant by a majority coalition is a documented residual accepted by the owner on 2026-12-21 (§5.6.4, §3.3 item 38, §14.2 item 3), no code change |
@@ -2766,6 +2767,10 @@ first), so a restart never repeats an action with different data.
 4. During a pause of Token started by one relayer (D2), sign only withdrawals with a net amount below
    `delayThreshold`, and only if the own watchdog passes. Sign nothing during a full pause of Token, while Mint is
    in `mismatch`, or while the own watchdog fails.
+5. **After a rotation of the signing key** (revision 9.13): the vault counts only signatures of its current set, so a
+   claim signed with the former key and not yet paid is signed again with the present one and published in its place.
+   It is the **stored** claim, never another: with a file, or a Custody record, of another hash nothing is signed and
+   the relayer alarms. Steps 3 and 4 hold for it as for a first signature.
 
 ### 7.5 Watchdog, every cycle
 
@@ -2917,6 +2922,11 @@ the first later one that lowers risk is signed. The cost: the raise in front of 
   backed up (F15).
 - The node wallet is the node's key and is on the server: a thief of the server can act as the relayer but
   cannot leave, rotate the key, change `csReturn` or take bonds and rewards (D15, [§3.2](#32-what-is-protected)).
+- **Rotating the signing key** (revision 9.13). The relayer signs with one key. It goes on with the former one until the
+  Credits contracts and the vault hold the set with the new key, and only then restarts with that: a contract takes
+  only signatures of its own copy. From then on it signs again, with the present key and over the same recorded data,
+  each certificate not yet settled, each message the vault still waits for (its signer set included) and each unpaid
+  claim (§7.4 step 5). What a former key of its Registry record signed is no trace of a lost store (§7.9).
 - **What an operator needs** (D14, D18): a full node that was a real trusted signer in the last 30 days,
   with a public node API for the full-node check; on Credits, the node wallet with the 100,000 CS bond, a
   little CS for fees and at least 500,000 CS of one-year delegations received; on Polygon, a wallet with a

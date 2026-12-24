@@ -13,14 +13,20 @@ package relayer
 //   - with the mark, a first signature also needs "not there" from the own public URL and from Registry's posts, and
 //     is not made for what its contracts show as applied. Peers are read for what they hold of this relayer only:
 //     they publish their own signatures, so their "not there" says nothing.
+//
+// What a former key of this relayer signed is no trace of a lost store: the store keeps the facts over a change of the
+// key, and the steps sign them again. A first signature for its subject is still made of the same fact only.
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -39,6 +45,12 @@ const (
 	recentSigned = 24 * time.Hour
 	// postPages bounds the calls of one attempt that read Registry's posts; the next goes on.
 	postPages = 100
+	// postsLimit bounds the reading of the posts in one attempt, so that the rest of it has its time.
+	postsLimit = recoverLimit / 2
+	// postsBack are the blocks of posts read again behind the cursor.
+	postsBack = 200
+	// ranKeys is the report of the keys this store was run with.
+	ranKeys = "restart/keys"
 	// FlagStoreLost is the mark; flagBorn that the store's first start was judged.
 	FlagStoreLost = store.FlagStoreLost
 	flagBorn      = "restart/born"
@@ -84,14 +96,18 @@ func (r *Relayer) recover(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
-	errPosts := r.readPosts(ctx)
+	if err := r.readKeys(ctx); err != nil {
+		return fmt.Errorf("relayer: %w", err)
+	}
 	if err := r.readFiles(); err != nil {
 		return fmt.Errorf("relayer: %w", err)
 	}
 	errURL := r.readIndex(ctx)
-	if !born {
-		if err := errors.Join(errPosts, errURL); err != nil && len(certs) == 0 && len(signed) == 0 {
-			if err := r.lose("a new store, and the traces of this signer cannot be read: " + err.Error()); err != nil {
+	errPosts := r.readPosts(ctx)
+	// posts not read yet say nothing: nothing is signed before they are, and the store is judged then
+	if !born && errPosts == nil {
+		if errURL != nil && !r.indexRead.Load() && len(certs) == 0 && len(signed) == 0 {
+			if err := r.lose("a new store, and the traces of this signer cannot be read: " + errURL.Error()); err != nil {
 				return fmt.Errorf("relayer: %w", err)
 			}
 		}
@@ -104,6 +120,10 @@ func (r *Relayer) recover(ctx context.Context) error {
 	e := r.newEnv("recover", r.d.GuardTen)
 	if err := e.Refresh(ctx); err != nil {
 		r.log.Warn("restart: values not read", "error", err)
+	}
+	if missing, unread := loops.WithoutKey(ctx, e, e.Self.Signer); len(missing) > 0 {
+		r.log.Warn(strings.Join(missing, ", ")+" do not hold this signing key yet: they take none of its signatures "+
+			"until the signer set that has it reaches them", "signer", e.Self.Signer, "unread", unread)
 	}
 	recent, err := r.d.Store.SignedSince(r.d.Clock.Now().Add(-recentSigned).UnixMilli())
 	if err != nil {
@@ -218,6 +238,55 @@ func (r *Relayer) misfit(what, why string) error {
 	return r.lose(what + ": " + why)
 }
 
+// readKeys finds the keys this relayer signed with before: those of Registry's record, and those this store was run
+// with, since the record goes when the relayer leaves.
+func (r *Relayer) readKeys(ctx context.Context) error {
+	keys, err := loops.OwnKeys(ctx, r.d.Ten.Registry, r.d.NodeWallet)
+	if err != nil {
+		return err
+	}
+	data, ok, err := r.d.Store.Report(ranKeys)
+	if err != nil {
+		return err
+	}
+	var ran []common.Address
+	if ok {
+		if err := json.Unmarshal(data, &ran); err != nil {
+			return fmt.Errorf("%s: %w", ranKeys, errors.Join(store.ErrCorrupt, err))
+		}
+	}
+	self := r.d.Signer.Address()
+	if !slices.Contains(ran, self) {
+		if data, err = json.Marshal(append(ran, self)); err != nil {
+			return err
+		}
+		if err := r.d.Store.PutReport(ranKeys, data); err != nil {
+			return err
+		}
+	}
+	former := map[common.Address]bool{}
+	for _, k := range append(keys, ran...) {
+		if k != self {
+			former[k] = true
+		}
+	}
+	r.mu.Lock()
+	r.former = former
+	r.mu.Unlock()
+	return nil
+}
+
+// formerKey is the former key of this relayer that made sig over digest.
+func (r *Relayer) formerKey(digest [32]byte, sig []byte) (common.Address, bool) {
+	if len(sig) != 65 {
+		return common.Address{}, false
+	}
+	a, err := eip712.Recover(digest, [65]byte(sig))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return a, err == nil && r.former[a]
+}
+
 // own says whether sig over digest is this relayer's.
 func (r *Relayer) own(digest [32]byte, sig []byte) (out [65]byte, ok bool) {
 	if len(sig) != len(out) {
@@ -226,6 +295,15 @@ func (r *Relayer) own(digest [32]byte, sig []byte) (out [65]byte, ok bool) {
 	copy(out[:], sig)
 	a, err := eip712.Recover(digest, out)
 	return out, err == nil && a == r.d.Signer.Address()
+}
+
+// everOwn says whether sig over digest is by this relayer's key or a former one.
+func (r *Relayer) everOwn(digest [32]byte, sig []byte) bool {
+	_, ok := r.own(digest, sig)
+	if !ok {
+		_, ok = r.formerKey(digest, sig)
+	}
+	return ok
 }
 
 func (r *Relayer) isSigner(s string) bool {
@@ -243,9 +321,10 @@ func (r *Relayer) claimDigest(c eip712.Claim) [32]byte {
 }
 
 // seen is a file of this relayer about one subject: the signer it names, the hash of what it says, and take, which
-// puts it into the store.
+// puts it into the store. With former, a former key signed it: signer is that key, and nothing is taken.
 type seen struct {
 	signer string
+	former bool
 	hash   [32]byte
 	take   func() error
 }
@@ -259,6 +338,10 @@ func (r *Relayer) seenCert(f publish.CertFile, t cert.Type, key string) (seen, e
 	}
 	s.hash = fact.StructHash(key32(r.d.Cfg.Contracts.Registry))
 	raw, _ := hexutil.Decode(f.Signature)
+	if a, ok := r.formerKey(r.certDigest(fact), raw); ok {
+		s.signer, s.former = a.Hex(), true
+		return s, nil
+	}
 	sig, ok := r.own(r.certDigest(fact), raw)
 	if !ok || hexutil.Encode(s.hash[:]) != f.StructHash {
 		return s, errors.New("the signature is not over the file's fact")
@@ -280,6 +363,10 @@ func (r *Relayer) seenClaim(f publish.ClaimFile, id uint64) (seen, error) {
 	copy(c.CreditsTo[:], creditsTo)
 	s.hash = eip712.HashStruct(c)
 	raw, _ := hexutil.Decode(f.Signature)
+	if a, ok := r.formerKey(r.claimDigest(c), raw); ok {
+		s.signer, s.former = a.Hex(), true
+		return s, nil
+	}
 	sig, ok := r.own(r.claimDigest(c), raw)
 	if !ok || hexutil.Encode(s.hash[:]) != f.ClaimHash {
 		return s, errors.New("the signature is not over the file's claim")
@@ -450,16 +537,48 @@ func (r *Relayer) readIndex(ctx context.Context) error {
 	if listErr == nil {
 		r.indexRead.Store(true)
 	}
+	r.mu.Lock()
+	r.indexErr = listErr
+	r.mu.Unlock()
 	return listErr
 }
 
-// readPosts reads the whole of Registry's history for the signatures this node wallet posted, and marks the store
-// when it lacks one. A post carries no fields: it stays in r.posted, and its subject is signed only as it was.
+// indexUnread says that the own claim index is still not read indexGrace after the start, and why; "" when it is, or
+// when there is nothing to sign.
+func (r *Relayer) indexUnread() string {
+	if r.indexRead.Load() || r.watchOnly.Load() || r.d.Clock.Now().Sub(r.started) < indexGrace {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	why := "not tried yet"
+	if r.indexErr != nil {
+		why = r.indexErr.Error()
+	}
+	return "this relayer's own claim index is not read since the start: nothing new is signed until publish.public_url " +
+		"answers from this server (relayer.own_url_unreachable = true is for a server that cannot reach its own URL). " +
+		"Last error: " + why
+}
+
+func postedReport(what string) string { return "posted/" + what }
+
+// readPosts reads in Registry's history the signatures this node wallet posted, and marks the store when it lacks
+// one. A post carries no fields: the store keeps it, and its subject is signed only as it was. A store that has read
+// them to the end goes on from there; one put back from a copy has the older cursor of that copy.
 func (r *Relayer) readPosts(ctx context.Context) error {
 	if r.postScan == nil {
 		r.postScan = &publish.PostScan{Chain: r.d.Chain, Registry: key32(r.d.Cfg.Contracts.Registry)}
 	}
-	var cursor int64
+	ctx, cancel := context.WithTimeout(ctx, postsLimit)
+	defer cancel()
+	stored, err := r.d.Store.Cursor(store.CurOwnPostScan)
+	if err != nil {
+		return err
+	}
+	if stored > math.MaxInt64 {
+		return fmt.Errorf("the cursor of the own posts: %w", store.ErrCorrupt)
+	}
+	cursor := max(0, int64(stored)-postsBack<<24) // see publish.PostScan
 	for page := 0; ; page++ {
 		posts, next, err := r.postScan.Since(ctx, cursor)
 		if err != nil {
@@ -470,14 +589,14 @@ func (r *Relayer) readPosts(ctx context.Context) error {
 				continue
 			}
 			what := p.Type.Name() + " " + p.Key
-			r.mu.Lock()
-			r.posted[what] = p.Sig
-			r.mu.Unlock()
 			rec, found, err := r.d.Store.Cert(p.Type, p.Key)
 			switch {
 			case err != nil:
 				return err
 			case !found:
+				if err := r.d.Store.PutReport(postedReport(what), p.Sig[:]); err != nil {
+					return err
+				}
 				if err := r.misfit(what, "posted, and not stored"); err != nil {
 					return err
 				}
@@ -488,7 +607,7 @@ func (r *Relayer) readPosts(ctx context.Context) error {
 				if err != nil {
 					return fmt.Errorf("stored %s: %w", what, err)
 				}
-				if _, ok := r.own(r.certDigest(fact), p.Sig[:]); !ok {
+				if !r.everOwn(r.certDigest(fact), p.Sig[:]) {
 					if err := r.misfit(what, "the posted signature is over another fact"); err != nil {
 						return err
 					}
@@ -498,7 +617,10 @@ func (r *Relayer) readPosts(ctx context.Context) error {
 		cursor = next
 		if r.postScan.Complete() {
 			r.postScan = nil
-			return nil
+			if uint64(cursor) <= stored {
+				return nil
+			}
+			return r.d.Store.SetCursor(store.CurOwnPostScan, uint64(cursor))
 		}
 		if page >= postPages {
 			return errors.New("Registry's posts are not read to the end")
@@ -534,11 +656,19 @@ type reader func(ctx context.Context, from files, base string) (seen, error)
 
 // outside asks, for a subject the store does not hold, whether this relayer signed something for it elsewhere. found
 // with no error: it signed the same, which is now in the store. An error that is store.ErrConflict: it signed another.
-// Any other: not known yet, for this subject only.
-func (r *Relayer) outside(ctx context.Context, what string, want [32]byte, read reader) (found bool, err error) {
+// Any other: not known yet, for this subject only. What a former key signed is not taken into the store: the same is
+// told to same, if given, and another is store.ErrConflict.
+func (r *Relayer) outside(ctx context.Context, what string, want [32]byte, read reader, same func()) (found bool, err error) {
 	// judge takes one answer: an own file settles the subject
 	judge := func(s seen, err error) (bool, error) {
 		switch {
+		case err == nil && s.former && s.hash != want:
+			return false, fmt.Errorf("%w: this relayer published another %s with a former key", store.ErrConflict, what)
+		case err == nil && s.former:
+			if same != nil {
+				same()
+			}
+			return false, nil
 		case errors.Is(err, publish.ErrPeerNotFound), s.signer != "" && !r.isSigner(s.signer):
 			return false, nil
 		case err != nil:
@@ -657,18 +787,17 @@ func (r *Relayer) prior(ctx context.Context, f cert.Fact) error {
 			return seen{}, err
 		}
 		return r.seenCert(file, t, key)
-	})
+	}, nil)
 	if found || err != nil || !lost {
 		return err
 	}
 	// a post keeps no fields: the signature it carries must be the one of this very fact
-	r.mu.Lock()
-	sig, posted := r.posted[what]
-	r.mu.Unlock()
-	if posted {
-		if _, ok := r.own(r.certDigest(f), sig[:]); !ok {
-			return fmt.Errorf("%w: this relayer posted another %s", store.ErrConflict, what)
-		}
+	sig, posted, err := r.d.Store.Report(postedReport(what))
+	if err != nil {
+		return err
+	}
+	if posted && !r.everOwn(r.certDigest(f), sig) {
+		return fmt.Errorf("%w: this relayer posted another %s", store.ErrConflict, what)
 	}
 	return nil
 }
@@ -677,14 +806,15 @@ func (r *Relayer) prior(ctx context.Context, f cert.Fact) error {
 func (r *Relayer) priorClaim(ctx context.Context, c eip712.Claim) error {
 	id := c.WithdrawalID
 	what := "claim " + strconv.FormatUint(id, 10)
+	formerFile := false // the file is there, with this very claim, by a former key
 	found, err := r.outside(ctx, what, eip712.HashStruct(c), func(ctx context.Context, from files, base string) (seen, error) {
 		file, err := from.Claim(ctx, base, id)
 		if err != nil {
 			return seen{}, err
 		}
 		return r.seenClaim(file, id)
-	})
-	if found || err != nil {
+	}, func() { formerFile = true })
+	if found || err != nil || formerFile {
 		return err
 	}
 	marked, err := r.marked()

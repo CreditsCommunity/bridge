@@ -77,6 +77,7 @@ func signFact(st interface {
 	Cert(t cert.Type, key string) (store.CertRecord, bool, error)
 	RecordFact(rec store.CertRecord) error
 	SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65]byte) error
+	ReplaceCertSigner(t cert.Type, key string, structHash, digest [32]byte, sig [65]byte) error
 }, signer pipelineSigner, chainID uint64, bridge [32]byte, vault common.Address, f cert.Fact, atMs int64) (sig [65]byte, err error) {
 	hash := f.StructHash(bridge)
 	if err := st.RecordFact(store.CertRecord{Type: f.Type, Key: f.Key(), Hash: hash, AtMs: atMs}); err != nil {
@@ -86,13 +87,20 @@ func signFact(st interface {
 	if err != nil {
 		return sig, fmt.Errorf("loops: %w", err)
 	}
-	if ok && rec.Sig != ([65]byte{}) {
+	digest := cert.Digest(chainID, f, bridge, vault)
+	signed := ok && rec.Sig != ([65]byte{})
+	if by, err := eip712.Recover(digest, rec.Sig); signed && err == nil && by == signer.Address() {
 		return rec.Sig, nil
 	}
-	if sig, err = signer.SignDigest(cert.Digest(chainID, f, bridge, vault)); err != nil {
+	if sig, err = signer.SignDigest(digest); err != nil {
 		return sig, fmt.Errorf("loops: %w", err)
 	}
-	if err := st.SetCertSig(f.Type, f.Key(), hash, sig); err != nil {
+	if signed {
+		err = st.ReplaceCertSigner(f.Type, f.Key(), hash, digest, sig) // by a former key
+	} else {
+		err = st.SetCertSig(f.Type, f.Key(), hash, sig)
+	}
+	if err != nil {
 		return sig, fmt.Errorf("loops: %w", err)
 	}
 	return sig, nil
@@ -769,6 +777,7 @@ type GenesisStore interface {
 	Cert(t cert.Type, key string) (store.CertRecord, bool, error)
 	RecordFact(rec store.CertRecord) error
 	SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65]byte) error
+	ReplaceCertSigner(t cert.Type, key string, structHash, digest [32]byte, sig [65]byte) error
 	Report(key string) ([]byte, bool, error)
 	PutReport(key string, data []byte) error
 	Flag(flag string) (bool, error)

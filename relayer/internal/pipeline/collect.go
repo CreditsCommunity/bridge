@@ -548,17 +548,37 @@ func (p *Pipeline) PostStep(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// postName is the intent of the n-th post of k: post/, post2/, post3/. The number is in the prefix, which no key can
+// imitate.
+func postName(k id, n int) string {
+	prefix := "post"
+	if n > 1 {
+		prefix += strconv.Itoa(n)
+	}
+	return prefix + "/" + k.t.Name() + "/" + k.key
+}
+
+// postAgain lets the last post of k be made once more: it carried the signature of a former key.
+func (p *Pipeline) postAgain(k id) error {
+	for n := maxPostTries; n > 0; n-- {
+		_, ok, err := p.d.Store.IntentState(postName(k, n))
+		if err == nil && ok {
+			err = p.d.Store.SetIntentState(postName(k, n), store.IntentPending)
+		}
+		if err != nil {
+			return fmt.Errorf("pipeline: %w", err)
+		}
+		if ok {
+			return nil
+		}
+	}
+	return nil
+}
+
 // postAttempt is the intent of the post to make now for k, send false for none: the first one; one that was not
 // known to be sent; or, repostAfterMs after one that Registry's history does not show, the next.
 func (p *Pipeline) postAttempt(k id, e *entry, now int64) (name string, send bool, err error) {
-	// post/, post2/, post3/: the number is in the prefix, which no key can imitate
-	attempt := func(n int) string {
-		prefix := "post"
-		if n > 1 {
-			prefix += strconv.Itoa(n)
-		}
-		return prefix + "/" + k.t.Name() + "/" + k.key
-	}
+	attempt := func(n int) string { return postName(k, n) }
 	last, state := 0, store.IntentPending
 	for n := 1; n <= maxPostTries; n++ {
 		s, ok, err := p.d.Store.IntentState(attempt(n))

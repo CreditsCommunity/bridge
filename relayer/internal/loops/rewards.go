@@ -428,10 +428,14 @@ func (e *Env) nudgeMint(ctx context.Context, ep uint64, now, t0 int64) error {
 		if err != nil {
 			return fmt.Errorf("loops: %w", err)
 		}
+		sig, err := e.ownSig(mine, f)
+		if err != nil {
+			return err
+		}
 		if err := e.saveState(rwNudgeReport, now); err != nil {
 			return err
 		}
-		if _, err := e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{mine.Sig}); err != nil {
+		if _, err := e.Ten.Mint.ReportMintSigs(ctx, f, [][65]byte{sig}); err != nil {
 			// the record may be gone; another call, ours or another's, closes the epoch
 			e.log().Warn("participation: Mint not woken", "epoch", ep, "error", err)
 		}

@@ -104,6 +104,14 @@ func (e *Env) signAndPublish(kind string, nonce uint64, m eip712.Message,
 		}
 		return fmt.Errorf("loops: %s %d: %w", kind, nonce, err)
 	}
+	// recorded before, by a former key: this one takes its place
+	_, stored, _, err := e.Store.VaultSig(kind, nonce)
+	if err != nil {
+		return fmt.Errorf("loops: %s %d: %w", kind, nonce, err)
+	}
+	if sig, err = e.ownVaultSig(kind, nonce, hash, digest, stored); err != nil {
+		return err
+	}
 	return e.publishUpdate(kind, nonce, data, hash, sig)
 }
 
@@ -316,13 +324,16 @@ func parseUpdate(kind string, nonce uint64, data []byte) (eip712.Message, error)
 // ---- signing ---------------------------------------------------------------------------------
 
 // UpdatesStep signs the vault actions Gov approved, one nonce at a time, and publishes the signature of the next
-// signer set for the vault.
+// signer set for the vault. What a former key signed for the next nonces is signed again.
 func UpdatesStep(ctx context.Context, e *Env) error {
 	if e.Vault == nil || e.Finalized == nil || e.Signer == nil {
 		return nil
 	}
 	var errs []error
 	if err := e.publishSignerSet(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.resignUpdates(ctx); err != nil {
 		errs = append(errs, err)
 	}
 	if e.Ten.Gov == nil {
@@ -473,9 +484,13 @@ func (e *Env) publishSignerSet(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("loops: set %d: %w", nonce, err)
 	}
-	data, err := eip712.TypedDataJSON(e.vaultDomain(), m)
+	domain := e.vaultDomain()
+	data, err := eip712.TypedDataJSON(domain, m)
 	if err != nil {
 		return fmt.Errorf("loops: set %d: %w", nonce, err)
+	}
+	if sig, err = e.ownVaultSig(vaultSignerSet, nonce, hash, eip712.Digest(domain, m), sig); err != nil {
+		return err
 	}
 	return e.publishUpdate(vaultSignerSet, nonce, data, hash, sig)
 }

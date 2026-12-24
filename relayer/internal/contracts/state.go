@@ -31,6 +31,12 @@ var registryStates = map[int]string{0: "Unlinked", 1: "Bootstrap", 2: "AwaitingV
 
 // ParseRegistryState reads the phase of Registry's StateRaw: Unlinked, Bootstrap, AwaitingVault or Normal.
 func ParseRegistryState(s string) (string, error) {
+	name, _, err := ParseRegistryKeys(s)
+	return name, err
+}
+
+// ParseRegistryKeys is ParseRegistryState with the number of keys that were ever in a signer set.
+func ParseRegistryKeys(s string) (state string, signerKeys int, err error) {
 	var v struct {
 		State      *int   `json:"state"`
 		Blocked    bool   `json:"blocked"`
@@ -41,16 +47,16 @@ func ParseRegistryState(s string) (string, error) {
 		SignerKeys int    `json:"signerKeys"`
 	}
 	if err := strictJSON(s, &v); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if v.State == nil {
-		return "", badAnswer("getState without state")
+		return "", 0, badAnswer("getState without state")
 	}
 	name, ok := registryStates[*v.State]
 	if !ok {
-		return "", badAnswer("state %d", *v.State)
+		return "", 0, badAnswer("state %d", *v.State)
 	}
-	return name, nil
+	return name, v.SignerKeys, nil
 }
 
 // GovState is what the loops read of Gov's getState.

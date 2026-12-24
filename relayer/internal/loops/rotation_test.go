@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 )
@@ -75,9 +76,9 @@ func TestClaimIsSignedAgainOnlyWhenItMayBeSigned(t *testing.T) {
 // Claims whose records Custody has compacted are signed again too.
 func TestCompactedClaimIsSignedAgain(t *testing.T) {
 	t.Parallel()
-	c := newWithdrawals(t, 3, 3000*usd)
-	first := c.burn(t, 5*usd)
-	c.record(t, first)
+	c := newWithdrawals(t, 3, 6000*usd)
+	first, large := c.burn(t, 5*usd), c.burn(t, 2000*usd)
+	c.record(t, first, large)
 	e := c.Envs[0]
 	c.sign(t, e)
 	for i := range 520 {
@@ -93,7 +94,19 @@ func TestCompactedClaimIsSignedAgain(t *testing.T) {
 	before, _, err := e.Pub.GetClaim(first)
 	must(t, err)
 	key := c.restartWith(t, 0)
+	// a pause by one relayer holds the large one back, compacted or not
+	e.refresh(t)
+	e.L.View.TokenPause.Kind = 1
+	must(t, loops.WithdrawalStep(ctx, e.L))
+	big, _, err := e.Pub.GetClaim(large)
+	must(t, err)
+	if common.HexToAddress(big.Signer) == key {
+		t.Fatal("the large one is signed in a single pause")
+	}
 	e.withdraw(t)
+	if big, _, err = e.Pub.GetClaim(large); err != nil || common.HexToAddress(big.Signer) != key {
+		t.Fatal("the large one is not signed after the pause", err)
+	}
 	f, _, err := e.Pub.GetClaim(first)
 	must(t, err)
 	if common.HexToAddress(f.Signer) != key || f.ClaimHash != before.ClaimHash || f.Signature == before.Signature {
@@ -123,6 +136,30 @@ func TestOperatorsVaultMessageIsSignedAgain(t *testing.T) {
 	if a != key || common.HexToAddress(f.Signer) != key || f.MessageHash != before.MessageHash ||
 		hexutil.Encode(hash[:]) != f.MessageHash || hexutil.Encode(sig[:]) != f.Signature {
 		t.Fatalf("%+v signed by %s, the key is %s", f, a, key)
+	}
+}
+
+// An own file that is not the message the store holds is not signed again.
+func TestAnotherVaultMessageIsNotSignedAgain(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	e := c.Envs[0]
+	e.refresh(t)
+	must(t, loops.SignAndPublish(e.L, "unpause", 1, eip712.Unpause{Nonce: 1, Unfounded: true}))
+	f, _, err := e.Pub.GetUpdate("unpause", 1)
+	must(t, err)
+	domain := eip712.VaultDomain(new(big.Int).SetUint64(c.W.ChainID()), c.W.VaultAddress())
+	if f.Message, err = eip712.TypedDataJSON(domain, eip712.Unpause{Nonce: 1}); err != nil {
+		t.Fatal(err)
+	}
+	must(t, e.Pub.PutUpdate(f))
+	key := c.restartWith(t, 0)
+	c.update(t, e)
+	if f, _, err = e.Pub.GetUpdate("unpause", 1); err != nil || common.HexToAddress(f.Signer) == key {
+		t.Fatal("signed", err)
+	}
+	if !e.alarm(loops.AlarmCertConflict) {
+		t.Fatal("no alarm", e.L.Alarms)
 	}
 }
 
@@ -164,5 +201,38 @@ func TestReportedMintSignatureIsOfThePresentKey(t *testing.T) {
 	must(t, err)
 	if a != key {
 		t.Fatalf("signed by %s, the key is %s", a, key)
+	}
+}
+
+// custodyWithout is a Custody that has no withdrawal from id on.
+type custodyWithout struct {
+	contracts.Custody
+	id uint64
+}
+
+func (c custodyWithout) Withdrawal(ctx context.Context, id uint64) (contracts.Withdrawal, bool, error) {
+	if id >= c.id {
+		return contracts.Withdrawal{}, false, nil
+	}
+	return c.Custody.Withdrawal(ctx, id)
+}
+
+func (c custodyWithout) NextWithdrawalID(context.Context) (uint64, error) { return c.id, nil }
+
+// A claim whose withdrawal Custody no longer has, with a watchdog that has not seen it, is not signed again.
+func TestClaimOfALostWithdrawalIsNotSignedAgain(t *testing.T) {
+	t.Parallel()
+	c := newWithdrawals(t, 3, 5000*usd)
+	id := c.burn(t, 5*usd)
+	c.record(t, id)
+	e := c.Envs[0]
+	c.sign(t, e)
+	c.sign(t, e)
+	old := e.signerOf(t, id)
+	c.restartWith(t, 0)
+	e.L.Ten.Custody = custodyWithout{e.L.Ten.Custody, id}
+	e.withdraw(t)
+	if e.signerOf(t, id) != old || !e.alarm(loops.AlarmCertConflict) {
+		t.Fatal("signed again, or no alarm", e.L.Alarms)
 	}
 }

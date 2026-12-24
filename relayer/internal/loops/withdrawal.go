@@ -65,6 +65,8 @@ func (e *Env) mayRelease() bool {
 // verified against its bucket's root; once the bucket is folded, against the fold root, and until that can be done it
 // is kept in a bounded list, which is retried, and the cursor goes past it.
 //
+// A claim signed with a former key of this relayer is signed again, the same one (resignClaims).
+//
 // The depth of a record counts from the head at which this relayer first saw it, kept in the store. That is not below
 // the block of the relay that made it, so nothing is signed earlier than allowed; unlike a search of Custody's
 // history it also holds for a relay made through another contract, which Custody's history does not show.
@@ -102,7 +104,7 @@ func WithdrawalStep(ctx context.Context, e *Env) error {
 	if kept > cursor {
 		errs = append(errs, e.compactedWithdrawals(ctx, cursor, kept, over))
 	}
-	errs = append(errs, e.oldWithdrawals(ctx, over))
+	errs = append(errs, e.oldWithdrawals(ctx, over), e.resignClaims(ctx, next, over))
 	return errors.Join(errs...)
 }
 
@@ -583,9 +585,10 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 			e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", w.ID, "error", "another claim was signed")
 			return false, errWait
 		}
-		// one taken back from a file has no block yet: it is found here, on this node, and written again
-		if _, published, err := e.Pub.GetClaim(w.ID); err != nil || published && len(signed.BlockHash) != 0 {
-			return published, err
+		// one taken back from a file has no block yet: it is found here, on this node, and written again; so is one
+		// that a former key signed
+		if mine, err := e.myClaimFile(w.ID); err != nil || mine && len(signed.BlockHash) != 0 {
+			return mine, err
 		}
 	}
 	if !ok {
@@ -653,9 +656,9 @@ func (e *Env) withdrawal(ctx context.Context, w contracts.Withdrawal, seq int64)
 			return false, fmt.Errorf("loops: withdrawal %d: %w", w.ID, err)
 		}
 		signed.Seq, signed.BlockHash = seq, block.Hash
-		// a file that is there stays as it is
-		if _, published, err := e.Pub.GetClaim(w.ID); err != nil || published {
-			return published, err
+		// a file of the present key stays as it is
+		if mine, err := e.myClaimFile(w.ID); err != nil || mine {
+			return mine, err
 		}
 	}
 	// signed and not published is not done with

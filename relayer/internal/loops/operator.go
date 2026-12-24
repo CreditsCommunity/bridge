@@ -461,3 +461,8 @@ func SignedNotApplied(ctx context.Context, e *Env) ([]SignedUpdate, error) {
 	}
 	return out, nil
 }
+
+// SignerHistory is Custody's history of the keys that were in a signer set.
+func SignerHistory(ctx context.Context, e *Env) ([]contracts.HistoryRec, error) {
+	return e.signerHistory(ctx)
+}

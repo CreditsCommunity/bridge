@@ -146,6 +146,11 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		}
 	}
 	slices.Sort(out.Warnings)
+	if e.IndexUnread != nil {
+		if why := e.IndexUnread(); why != "" {
+			out.Warnings = append(out.Warnings, why)
+		}
+	}
 
 	out.Build = BuildStatus{Version: e.Version, Admitted: e.BuildAdmitted(ctx)}
 	if out.Build.Admitted != nil && !*out.Build.Admitted {
@@ -157,6 +162,9 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		if rec.Version != e.Version {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("Registry holds %s as this relayer's version, the "+
 				"running build is %s", rec.Version, e.Version))
+		}
+		if rec.EvmSigner != e.Self.Signer {
+			out.Warnings = append(out.Warnings, keyNote(ctx, e, rec.EvmSigner))
 		}
 		e.Self.RelayerID = rec.ID
 		st := &RelayerStatus{ID: rec.ID, Status: statusName(rec.Status), Version: rec.Version}

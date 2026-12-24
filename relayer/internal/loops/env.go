@@ -58,6 +58,7 @@ type StoreAPI interface {
 	RecordMint(id uint64, hash [32]byte) error
 	RecordFact(rec store.CertRecord) error
 	SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65]byte) error
+	ReplaceCertSigner(t cert.Type, key string, structHash, digest [32]byte, sig [65]byte) error
 	Cert(t cert.Type, key string) (store.CertRecord, bool, error)
 	PutRecord(src string, id uint64, rec []byte, seq int64, final bool) error
 	Record(src string, id uint64) (rec []byte, seq int64, final, ok bool, err error)
@@ -70,6 +71,7 @@ type StoreAPI interface {
 	SetIntentState(key string, state store.IntentStatus) error
 	RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
 	ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig [65]byte) error
+	ReplaceVaultSigner(kind string, nonce uint64, msgHash, digest [32]byte, sig [65]byte) error
 	VaultSig(kind string, nonce uint64) (hash [32]byte, sig [65]byte, ok bool, err error)
 	RecordPauseSig(signer common.Address, nonce, deadline uint64, msgHash [32]byte, sig [65]byte, nowS uint64) error
 	PauseSig(signer common.Address, nonce uint64) (hash [32]byte, deadline uint64, sig [65]byte, ok bool, err error)
@@ -155,8 +157,10 @@ type Env struct {
 	// Prior, when set, is asked before a signature of a claim that the store does not hold: whether this relayer
 	// signed for the withdrawal outside the store. An error that is store.ErrConflict says it signed another claim;
 	// any other, that it is not known yet.
-	Prior   func(ctx context.Context, c eip712.Claim) error
-	Records Records
+	Prior func(ctx context.Context, c eip712.Claim) error
+	// IndexUnread, when set, says why nothing new is signed while the own claim index is not read; "" when it is.
+	IndexUnread func() string
+	Records     Records
 	// MemberURLs maps a member's signer to its signatureUrl.
 	MemberURLs func() map[common.Address]string
 	// DialRemote is the node API a relayer record names, for the full-node check; nil is DialCandidate (tests set it).
@@ -183,6 +187,11 @@ type Env struct {
 	// Invariant is InvariantUnknown after Refresh; only the watchdog sets it, later in the same cycle.
 	Invariant InvariantState
 	Alarms    []string
+
+	// resign are the unpaid claims a former key signed, listed once (resignListed); updatesResigned says the same of the
+	// operator's updates.
+	resign                        []uint64
+	resignListed, updatesResigned bool
 
 	foldBuckets uint64 // bucket roots of a fold; 0 is Custody's 1,024 (set by tests)
 

@@ -31,6 +31,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -66,6 +67,7 @@ const (
 	CurNextSlashToCertify      = "nextSlashToCertify"
 	CurProposalScan            = "proposalScan"
 	CurRegistryPostScan        = "registryPostScan"
+	CurOwnPostScan             = "ownPostScan"
 	CurClaimScanFrom           = "claimScanFrom"
 	CurDigestPeriod            = "digestPeriod"
 )
@@ -825,6 +827,40 @@ func (s *Store) SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65
 	})
 }
 
+// resigned is the signature to keep of old and sig, which is over digest: old, when the two are of one signer.
+func resigned(old, sig [65]byte, digest [32]byte) ([65]byte, error) {
+	signer, err := eip712.Recover(digest, sig)
+	if err != nil {
+		return old, fmt.Errorf("store: signature: %w", err)
+	}
+	if was, err := eip712.Recover(digest, old); err == nil && was == signer {
+		return old, nil
+	}
+	return sig, nil
+}
+
+// ReplaceCertSigner replaces the signature of a signed certificate by one of another signer over the same fact, whose
+// digest is digest: the relayer changed its key. Another hash, or a fact not signed yet, is ErrConflict.
+func (s *Store) ReplaceCertSigner(t cert.Type, key string, structHash, digest [32]byte, sig [65]byte) error {
+	k, err := certKey(t, key)
+	if err != nil {
+		return err
+	}
+	return s.write(func(tx *bolt.Tx) error {
+		rec, found, err := get[CertRecord](tx, bSignedCerts, k)
+		switch {
+		case err != nil:
+			return err
+		case !found || rec.Hash != structHash || rec.Sig == [65]byte{}:
+			return fmt.Errorf("%w: record %x of %s", ErrConflict, k, bSignedCerts)
+		}
+		if rec.Sig, err = resigned(rec.Sig, sig, digest); err != nil {
+			return err
+		}
+		return put(tx, bSignedCerts, k, rec)
+	})
+}
+
 // Cert is the record of a certificate key.
 func (s *Store) Cert(t cert.Type, key string) (CertRecord, bool, error) {
 	k, err := certKey(t, key)
@@ -896,6 +932,27 @@ func (s *Store) ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig
 	}
 	return s.db.Update(func(tx *bolt.Tx) error {
 		return put(tx, bVaultSigs, named(kind, u64(nonce)), vaultSig{msgHash, sig})
+	})
+}
+
+// ReplaceVaultSigner is ReplaceCertSigner for the vault message msgHash of (kind, nonce), of any kind but a pause.
+func (s *Store) ReplaceVaultSigner(kind string, nonce uint64, msgHash, digest [32]byte, sig [65]byte) error {
+	if err := vaultKind(kind); err != nil {
+		return err
+	}
+	k := named(kind, u64(nonce))
+	return s.write(func(tx *bolt.Tx) error {
+		rec, found, err := get[vaultSig](tx, bVaultSigs, k)
+		switch {
+		case err != nil:
+			return err
+		case !found || rec.Hash != msgHash:
+			return fmt.Errorf("%w: record %x of %s", ErrConflict, k, bVaultSigs)
+		}
+		if rec.Sig, err = resigned(rec.Sig, sig, digest); err != nil {
+			return err
+		}
+		return put(tx, bVaultSigs, k, rec)
 	})
 }
 

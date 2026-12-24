@@ -645,7 +645,7 @@ func (e *Env) setMembers(run *setsRun, n uint64) []cert.Member {
 // signSet signs set n for the copies behind it and records the signature for the vault. The pipeline's queue bound
 // does not apply to signer sets.
 func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, signed bool,
-	before []cert.Member) (err error) {
+	before []cert.Member) error {
 	var targets []cert.Target
 	first := cert.Target(0)
 	for t := cert.TargetToken; t <= cert.TargetRewards; t++ {
@@ -662,16 +662,16 @@ func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, sig
 	}
 	published := false
 	if signed {
-		if _, published, err = e.Pub.GetCert(cert.SignerSet, f.Key()); err != nil {
-			published = false // written again
-		}
+		// one that cannot be read, or of a former key, is written again
+		file, ok, err := e.Pub.GetCert(cert.SignerSet, f.Key())
+		published = err == nil && ok && common.HexToAddress(file.Signer) == e.Self.Signer
 	}
 	if len(targets) > 0 || !published {
 		// the vault alone waits: one copy that has it settles the certificate at one read
 		if len(targets) == 0 && first != 0 {
 			targets = []cert.Target{first}
 		}
-		err = e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: targets, Extra: before})
+		err := e.Pipe.Sign(ctx, pipeline.Item{Fact: f, Seq: seq, Targets: targets, Extra: before})
 		switch {
 		case errors.Is(err, store.ErrConflict):
 			e.alarm(AlarmCertConflict, "set", n, "error", err)
@@ -692,7 +692,13 @@ func (e *Env) signSet(ctx context.Context, n uint64, f cert.Fact, seq int64, sig
 	case err != nil:
 		return fmt.Errorf("loops: set %d: %w", n, err)
 	}
-	return nil
+	_, stored, _, err := e.Store.VaultSig(vaultSignerSet, n)
+	if err != nil {
+		return fmt.Errorf("loops: set %d: %w", n, err)
+	}
+	digest := cert.Digest(e.Cfg.Polygon.ChainID, f, e.bridge(), vaultAddress(e))
+	_, err = e.ownVaultSig(vaultSignerSet, n, rec.Hash, digest, stored)
+	return err
 }
 
 // BindRelayStep relays to Bonds each Bind Registry keeps whose key Bonds does not have (H1, N5), so that every member

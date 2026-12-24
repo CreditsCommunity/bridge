@@ -381,7 +381,9 @@ func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done boo
 		var f cert.Fact
 		sig, ok := mine.Sig, true
 		if signed {
-			f, err = cert.Parse(cert.Mint, mine.Fields, mine.Payload)
+			if f, err = cert.Parse(cert.Mint, mine.Fields, mine.Payload); err == nil {
+				sig, err = e.ownSig(mine, f)
+			}
 		} else {
 			// too late to sign it for the mint, not to have verified it: the signature goes to Mint's record only
 			f, sig, ok, err = e.witnessSig(id, own)

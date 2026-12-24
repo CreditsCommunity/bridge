@@ -52,9 +52,11 @@ const (
 	AlarmWatchOnly = "watch-only"
 	AlarmStoreLost = "store-lost"
 	AlarmCSLow     = "cs-low"
-	// AlarmRestartUnchecked: the store is in doubt, nothing is signed. AlarmOwnURLUnchecked: own_url_unreachable.
+	// AlarmRestartUnchecked: Registry's posts are not read yet, nothing is signed; without it the own claim index may
+	// still be unread, which AlarmOwnIndexUnread says. AlarmOwnURLUnchecked: own_url_unreachable.
 	AlarmRestartUnchecked = "restart-unchecked"
 	AlarmOwnURLUnchecked  = "own-url-unchecked"
+	AlarmOwnIndexUnread   = "own-index-unread"
 	// AlarmClaimMissing: with a lost store, a withdrawal the claim index lists and no file gives is not signed.
 	AlarmClaimMissing = "claim-file-missing"
 )
@@ -86,6 +88,8 @@ const (
 	closeWait = 2 * time.Second
 	// recoverLimit bounds one attempt at the restart checks, which the next cycle makes again.
 	recoverLimit = 2 * time.Minute
+	// indexGrace is how long after the start the own claim index may be unread without an alarm.
+	indexGrace = time.Minute
 	// recoverRetry is how often a cycle tries the restart checks again.
 	recoverRetry = 30 * time.Second
 )
@@ -165,9 +169,14 @@ type Relayer struct {
 	postScan  *publish.PostScan
 	// indexRead says that this process has read the own claim index.
 	indexRead atomic.Bool
-	// posted are the signatures this node wallet posted, by subject; away the peers that did not answer, until when.
-	// Both are under mu.
-	posted map[string][65]byte
+	// started is when this process started; indexErr, under mu, why the index was not read last; indexTold that the log
+	// says so.
+	started   time.Time
+	indexErr  error
+	indexTold bool
+	// former are the keys this relayer signed with before its present one; away the peers that did not answer, until
+	// when. Both are under mu.
+	former map[common.Address]bool
 	away   map[string]time.Time
 
 	// mu guards what the steps and the cycle share.
@@ -293,7 +302,8 @@ func New(d Deps) (*Relayer, error) {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	r := &Relayer{d: d, log: log, members: map[common.Address]string{}, raised: map[string]time.Time{},
-		posted: map[string][65]byte{}, away: map[string]time.Time{}, firstWave: isFirstWave(d.Cfg.Contracts)}
+		away: map[string]time.Time{}, firstWave: isFirstWave(d.Cfg.Contracts)}
+	r.started = d.Clock.Now()
 	r.base, r.stop = context.WithCancel(context.Background())
 	r.pauseReads = loops.NewPauseReads(r.base)
 	r.pauseSends = &loops.PauseSends{}
@@ -382,6 +392,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
 		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads, Run: r.base,
 		Sends: r.pauseSends, DeployWarned: &r.deployWarned,
+		IndexUnread: r.indexUnread,
 	}
 }
 
@@ -914,6 +925,14 @@ func (r *Relayer) gather() []string {
 	if !r.recovered && !r.watchOnly.Load() {
 		out = append(out, AlarmRestartUnchecked)
 	}
+	why := r.indexUnread()
+	if why != "" {
+		out = append(out, AlarmOwnIndexUnread)
+		if !r.indexTold {
+			r.log.Error("alarm "+AlarmOwnIndexUnread, "critical", false, "details", why)
+		}
+	}
+	r.indexTold = why != ""
 	if lost, err := r.d.Store.Flag(FlagStoreLost); err == nil && lost {
 		out = append(out, AlarmStoreLost)
 	}

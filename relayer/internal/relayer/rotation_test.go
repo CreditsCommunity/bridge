@@ -4,6 +4,7 @@ package relayer_test
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -218,7 +219,8 @@ func TestRotationNeverSignsAnotherClaim(t *testing.T) {
 			if common.HexToAddress(f.Signer) == key.Address() {
 				t.Fatalf("signed with the new key: %+v", f)
 			}
-			if !x.alarm(loops.AlarmCertConflict) {
+			// what Custody lost is the watchdog's: with it failing nothing is signed at all
+			if !x.alarm(loops.AlarmCertConflict) && !x.alarm(loops.AlarmWatchdogFailure) {
 				t.Fatal("no alarm", x.r.Alarms())
 			}
 		})
@@ -340,6 +342,42 @@ func TestFilesOfAFormerKeyAreNoMisfit(t *testing.T) {
 	}
 }
 
+// What a former key published for a subject the store does not hold is all that may be signed for it.
+func TestAFormerKeysOtherFactIsNotContradicted(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{Relayers: 3, Founders: 3}, 1)
+	x := g.Nodes[0]
+	f := g.W.MintFact(g.W.Deposit(user(1), 100_000_000, 0))
+	forged(t, x)
+	x.use(t, x.rotate(t))
+	must(t, x.r.Recover(ctx))
+	quiet(t, x)
+	err := x.r.Pipeline().Sign(ctx, pipeline.Item{Fact: f, Seq: 1})
+	if _, ok, _ := x.st.Cert(cert.Mint, f.Key()); !errors.Is(err, store.ErrConflict) || ok {
+		t.Fatal("signed another fact than a former key did:", err)
+	}
+}
+
+// A store lost after a rotation: the claim file of the former key stands for the claim, which is signed anew.
+func TestLostStoreAfterARotationSignsTheSameClaim(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	id, _ := claimed(t, g)
+	x := g.Nodes[0]
+	before, _, err := x.pub.GetClaim(id)
+	must(t, err)
+	key := x.rotate(t)
+	g.held(t, 1)
+	x.use(t, key)
+	x.dropStore(t, false)
+	g.run(t, 8)
+	f, _, err := x.pub.GetClaim(id)
+	must(t, err)
+	if common.HexToAddress(f.Signer) != key.Address() || f.ClaimHash != before.ClaimHash || x.alarm(relayer.AlarmClaimMissing) {
+		t.Fatalf("%+v %v", f, x.r.Alarms())
+	}
+}
+
 // The vault's next set, signed before the key changed, is published with a signature of the new key.
 func TestVaultSetIsSignedAgainAfterARotation(t *testing.T) {
 	t.Parallel()
@@ -430,6 +468,10 @@ func TestRestartReadsOnlyTheNewPosts(t *testing.T) {
 	x.change = func(d *relayer.Deps) {
 		d.Chain = countedHistory{junkHistory{d.Chain, g.W.Bridge(), &sync.Mutex{}, &rows}, g.W.Bridge(), mu, &pages}
 	}
+	// the newest row is far above the old ones
+	g.W.AdvanceCreditsBlocks(1000)
+	must(t, g.W.Registry(1).Post(ctx, cert.Burn, "0", [65]byte{64: 27}))
+	g.W.AdvanceCreditsBlocks(10)
 	x.restart(t)
 	must(t, x.r.Recover(ctx))
 	first := pages

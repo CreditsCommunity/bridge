@@ -298,8 +298,10 @@ func (e *Env) witnessSig(id uint64, own [32]byte) (f cert.Fact, sig [65]byte, ok
 		return f, sig, false, err
 	}
 	if signed && mine.Hash == own {
-		f, err = cert.Parse(cert.Mint, mine.Fields, mine.Payload)
-		return f, mine.Sig, err == nil, err
+		if f, err = cert.Parse(cert.Mint, mine.Fields, mine.Payload); err == nil {
+			sig, err = e.ownSig(mine, f)
+		}
+		return f, sig, err == nil, err
 	}
 	f, ok, err = e.ownMint(id)
 	if err != nil || !ok || f.StructHash(e.bridge()) != own {

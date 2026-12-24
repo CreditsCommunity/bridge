@@ -1187,8 +1187,10 @@ gwei to 8 POL at the highest price the relayer pays (2,000 gwei). The gas pool r
   signed and lost, that makes a second, different genesis signature. Founders who run the relayer before the genesis
   are asked nothing.
 
-At each start, and until it has read all of its posts, nothing is signed (alarm `restart-unchecked`, tried again every
-30 s). The watchdog and the pauses go on.
+At each start, and until it has read its posts on Registry, nothing is signed (alarm `restart-unchecked`, tried again
+every 30 s). The first start reads them all, which takes several tries on a long history; the store keeps how far they
+were read, and a later start goes on from there. The watchdog and the pauses go on. When the alarm clears, the claim
+index may still be unread: nothing new is signed then until `publish.public_url` answers (alarm `own-index-unread`).
 
 It also reads again the calls it sent and did not see done, writes again the claim files that are gone, and pauses
 if the block of a burn signed in the last 24 hours is no longer in the chain.
@@ -1219,7 +1221,8 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `trace-too-large` | A trace is too large to read; the log names the transaction. After 3 readings it is read once an hour. |
 | `trace-timeout` | A trace does not come in the time of a reading; the log names the transaction. After 3 readings it is read once an hour. |
 | `store-lost` | Expected after a restore or a new machine; it stays. Check that `publish.public_url` answers from the server. |
-| `restart-unchecked` | Nothing is signed yet: Registry's posts are not read. Check the Credits node. |
+| `restart-unchecked` | Nothing is signed yet: Registry's posts are not read. Check the Credits node. When it clears the posts are read; the own claim index is another matter, see `own-index-unread`. |
+| `own-index-unread` | Your own claim index was not read in the minute after the start: nothing new is signed until `publish.public_url` answers from the server. The log and `relayer ctl status` give the last error. For a server that cannot reach its own URL, set `relayer.own_url_unreachable = true`. |
 | `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears once the claim is paid on the vault. |
 | `withdrawals-held` | The watchdog has an open suspicion: no withdrawal is signed until it is settled. Read the log for what it found. |
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
@@ -1390,9 +1393,20 @@ sent without this command has no such check.
 `unpause` of the vault shows the checks the watchdog fails for, again when it runs, and is not refused for them.
 
 `set-return`, `rotate-signer` and `leave` send to Bonds first, then to Registry. If Registry's call fails after Bonds
-took it, run the command again. After `rotate-signer`, once `status` shows the new key, set `polygon.signer_key_file`
-to the new file and restart `relayer run`: until then the relayer signs with the old key. The new file must be in
-`keys.dir` (`relayer keygen -out FILE`).
+took it, run the command again.
+
+`rotate-signer` first reads all that Registry checks and refuses, with the reason, what Registry would refuse: Bonds
+would keep the new key for good. If Registry's half fails all the same (a lost call, a node that is down), your bond's
+key and your record differ until you run the same command again with the same file: it then sends Registry's half
+alone. The new file must be in `keys.dir` (`relayer keygen -out FILE`).
+
+**When to restart with the new key.** Keep the relayer running with the old key after `rotate-signer`: each contract and
+the vault take the new one only with the next signer set. The answer of the command and `relayer ctl status` name the
+contracts, and the vault, that still miss it. When none does, `status` says "restart now": set
+`polygon.signer_key_file` to the new file and restart `relayer run`. It then signs again, with the new key, the same
+certificates, vault messages and unpaid claims that the old key signed and that are still needed. Restarted too early,
+it logs which contracts do not hold the key yet: they take none of its signatures until they do. Keep the old file
+until then.
 
 ### Signing with the Polygon wallet (cold wallet)
 

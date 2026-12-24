@@ -82,6 +82,7 @@ type Item struct {
 type Store interface {
 	RecordFact(rec store.CertRecord) error
 	SetCertSig(t cert.Type, key string, structHash [32]byte, sig [65]byte) error
+	ReplaceCertSigner(t cert.Type, key string, structHash, digest [32]byte, sig [65]byte) error
 	Cert(t cert.Type, key string) (store.CertRecord, bool, error)
 	CertsSince(ms int64) ([]store.CertRecord, error)
 	RelayState(t cert.Type, key string, target cert.Target) (store.RelayRec, bool, error)
@@ -357,8 +358,19 @@ func (p *Pipeline) sign(ctx context.Context, it Item) error {
 		if err := p.d.Store.SetCertSig(f.Type, k.key, hash, sig); err != nil {
 			return fmt.Errorf("pipeline: %w", err)
 		}
+	} else if a, err := recovered(digest, sig); err != nil || a != p.self {
+		// signed with a former key of this relayer: the same fact is signed again
+		if sig, err = p.d.Signer.SignDigest(digest); err != nil {
+			return fmt.Errorf("pipeline: %w", err)
+		}
+		if err := p.postAgain(k); err != nil {
+			return err
+		}
+		if err := p.d.Store.ReplaceCertSigner(f.Type, k.key, hash, digest, sig); err != nil {
+			return fmt.Errorf("pipeline: %w", err)
+		}
 	}
-	if err := p.publish(f, hash, sig); err != nil {
+	if err := p.publish(f, hash, digest, sig); err != nil {
 		return err
 	}
 	p.note(f)
@@ -415,13 +427,18 @@ func (e *entry) add(sig [65]byte) {
 	}
 }
 
-// publish writes this relayer's file, unless it is there already or the fault no-https is on.
-func (p *Pipeline) publish(f cert.Fact, hash [32]byte, sig [65]byte) error {
+// publish writes this relayer's file, unless it is there already or the fault no-https is on. The file names the key
+// that made sig: a former one, for a certificate that was settled before the key changed.
+func (p *Pipeline) publish(f cert.Fact, hash, digest [32]byte, sig [65]byte) error {
 	if p.d.Faults.Has(faults.NoHTTPS) {
 		return nil
 	}
+	signer, err := recovered(digest, sig)
+	if err != nil {
+		signer = p.self
+	}
 	file := publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
-		Fields: f.FieldsText(), Payload: f.Payload, Signer: p.self.Hex(), Signature: hexutil.Encode(sig[:])}
+		Fields: f.FieldsText(), Payload: f.Payload, Signer: signer.Hex(), Signature: hexutil.Encode(sig[:])}
 	if old, ok, err := p.d.Pub.GetCert(f.Type, f.Key()); err == nil && ok && old == file {
 		p.published = id{f.Type, f.Key()}
 		return nil
@@ -506,7 +523,7 @@ func (p *Pipeline) itemOf(rec store.CertRecord) (Item, error) {
 }
 
 // Restore queues every stored certificate that is not settled at all its targets, in the order first signed. A fact
-// recorded and not yet signed (a crash in between) is signed: it is the same fact.
+// recorded and not yet signed (a crash in between) is signed: it is the same fact. So is one signed with a former key.
 func (p *Pipeline) Restore(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -534,7 +551,9 @@ func (p *Pipeline) Restore(ctx context.Context) error {
 			switch {
 			case err != nil:
 			case settled && rec.Sig != ([65]byte{}):
-				err = p.publish(it.Fact, rec.Hash, rec.Sig) // a deleted file is written again
+				// a deleted file is written again. Nobody needs a signature of the present key: none is made
+				digest := cert.Digest(p.d.ChainID, it.Fact, p.d.Bridge, p.d.Vault)
+				err = p.publish(it.Fact, rec.Hash, digest, rec.Sig)
 			default:
 				err = p.sign(ctx, it)
 			}

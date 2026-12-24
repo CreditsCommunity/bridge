@@ -1167,8 +1167,9 @@ func (p *prepared) keepEpoch(ctx context.Context, e *loops.Env) error {
 	return nil
 }
 
-// bindBoth is the plan of a change the wallet and the signing key sign as a Bind: Bonds first, then Registry.
-func (p *prepared) bindBoth(e *loops.Env, rec contracts.Relayer, csReturn [32]byte, signer common.Address,
+// bindBoth is the plan of a change the wallet and the signing key sign as a Bind: Bonds first, then Registry. With
+// inBonds, Bonds took it before and Registry's call alone is missing.
+func (p *prepared) bindBoth(e *loops.Env, rec contracts.Relayer, csReturn [32]byte, signer common.Address, inBonds bool,
 	sign func([32]byte) ([65]byte, error), method string, registry func(context.Context, *exec, [65]byte) error) error {
 	bridge, err := key58(e.Cfg.Contracts.Registry)
 	if err != nil {
@@ -1185,9 +1186,11 @@ func (p *prepared) bindBoth(e *loops.Env, rec contracts.Relayer, csReturn [32]by
 		return fmt.Errorf("control: %w", err)
 	}
 	node := e.Self.NodeWallet
-	p.call(onCredits, "Bonds", "bindUpdate", b58(node), signer.Hex(), b58(csReturn),
-		strconv.FormatUint(bind.Nonce, 10))
-	bondsCall := p.plan.Calls[len(p.plan.Calls)-1]
+	bondsCall := PlannedCall{Chain: onCredits, Contract: "Bonds", Method: "bindUpdate", Args: []string{b58(node),
+		signer.Hex(), b58(csReturn), strconv.FormatUint(bind.Nonce, 10)}}
+	if !inBonds {
+		p.plan.Calls = append(p.plan.Calls, bondsCall)
+	}
 	p.call(onCredits, "Registry", method)
 	registryCall := p.plan.Calls[len(p.plan.Calls)-1]
 	p.run = func(ctx context.Context, x *exec) error {
@@ -1196,7 +1199,7 @@ func (p *prepared) bindBoth(e *loops.Env, rec contracts.Relayer, csReturn [32]by
 			b, has, berr := x.e.Ten.Bonds.Bond(ctx, node)
 			return err == nil && berr == nil && ok && has && k.NodeWallet == node && b.CsReturn == csReturn
 		}
-		ok := x.send(bondsCall, func() (string, error) {
+		ok := inBonds || x.send(bondsCall, func() (string, error) {
 			err := x.e.Ten.Bonds.BindUpdate(ctx, contracts.BindArgs{NodeWallet: node, EvmWallet: rec.EvmWallet,
 				EvmSigner: signer, CsReturn: csReturn, Nonce: bind.Nonce, WalletSig: x.sig, SignerSig: signerSig[:]})
 			if errors.Is(err, contracts.ErrRefused) && shows() {
@@ -1225,7 +1228,7 @@ func (s *Service) setReturn(ctx context.Context, e *loops.Env, p *prepared) erro
 		return fmt.Errorf("control: the configured signing key is not the record's signer %s", rec.EvmSigner.Hex())
 	}
 	p.plan.Summary = fmt.Sprintf("set the CS return wallet from %s to %s", b58(rec.CsReturn), b58(to))
-	return p.bindBoth(e, rec, to, rec.EvmSigner, e.Signer.SignDigest, "setRelayerReturn",
+	return p.bindBoth(e, rec, to, rec.EvmSigner, false, e.Signer.SignDigest, "setRelayerReturn",
 		func(ctx context.Context, x *exec, _ [65]byte) error {
 			return x.e.Ten.Registry.SetRelayerReturn(ctx, to, x.sig)
 		})
@@ -1248,16 +1251,181 @@ func (s *Service) rotateSigner(ctx context.Context, e *loops.Env, p *prepared) e
 	if signer == rec.EvmSigner {
 		return errors.New("control: that is the signing key the record already holds")
 	}
-	if rec.Status != contracts.RelayerActive && rec.Status != contracts.RelayerInactive {
-		p.warn("the record is %s: only an active or inactive relayer rotates its signer", statusName(rec.Status))
+	// Bonds takes the key first and keeps it for good: what Registry would refuse is refused before
+	p.verdict = func(ctx context.Context, e *loops.Env) error { return mayRotate(ctx, e, signer) }
+	if err := p.verdict(ctx, e); err != nil {
+		return err
 	}
-	p.warn("once Registry shows the new key, set polygon.signer_key_file to %s and restart relayer run: until then "+
-		"this relayer signs with the old one", path)
+	inBonds, err := boundInBonds(ctx, e, rec, signer)
+	if err != nil {
+		return err
+	}
+	if inBonds {
+		p.warn("Bonds holds the new key already: only Registry's half of the rotation is sent")
+	}
+	p.warn("go on with the old key until relayer ctl status says that every contract and the vault hold the new one; "+
+		"then set polygon.signer_key_file to %s and restart relayer run", path)
 	p.plan.Summary = fmt.Sprintf("rotate the signing key from %s to %s", rec.EvmSigner.Hex(), signer.Hex())
-	return p.bindBoth(e, rec, rec.CsReturn, signer, k.SignDigest, "rotateSigner",
+	err = p.bindBoth(e, rec, rec.CsReturn, signer, inBonds, k.SignDigest, "rotateSigner",
 		func(ctx context.Context, x *exec, signerSig [65]byte) error {
 			return x.e.Ten.Registry.RotateSigner(ctx, signer, x.sig, signerSig)
 		})
+	both := p.run
+	p.run = func(ctx context.Context, x *exec) error {
+		if err := both(ctx, x); err != nil {
+			return err
+		}
+		if last := x.res.Sent[len(x.res.Sent)-1]; last.Contract == "Registry" {
+			note := halfRotated
+			if last.Outcome == Sent {
+				note = keyNote(ctx, x.e, signer)
+			}
+			x.res.Note = strings.TrimPrefix(x.res.Note+"; "+note, "; ")
+		}
+		return nil
+	}
+	return err
+}
+
+const halfRotated = "Bonds holds the new key, and Registry's half did not go through: until it does, what this relayer " +
+	"signs is not of its bond's current key. Read relayer ctl status and run the same command again: it sends " +
+	"Registry's half alone"
+
+// keyNote says who holds this relayer with another key than key, its record's, and whether to restart with it now.
+func keyNote(ctx context.Context, e *loops.Env, key common.Address) string {
+	missing, unread := loops.WithoutKey(ctx, e, key)
+	if len(missing)+len(unread) == 0 {
+		return fmt.Sprintf("every contract and the vault hold the signing key %s of the record: set "+
+			"polygon.signer_key_file to its file and restart now", key.Hex())
+	}
+	out := fmt.Sprintf("the signing key %s of the record is not the one in use, which goes on for now", key.Hex())
+	if len(missing) > 0 {
+		out += "; not held yet by " + strings.Join(missing, ", ")
+	}
+	if len(unread) > 0 {
+		out += "; not read: " + strings.Join(unread, ", ")
+	}
+	return out + ". relayer ctl status says when to restart with it"
+}
+
+// The bounds of Registry's rotateSigner.
+const (
+	maxRecordKeys = 16
+	maxSignerKeys = 2048
+	divergentMs   = 7 * 24 * 3_600_000
+	divergesAlone = 4 // the inactiveReasons of a divergence and nothing else
+)
+
+// mayRotate checks, read fresh, what Registry checks of a rotation to signer (Outer.rotateSigner, checkRotate).
+func mayRotate(ctx context.Context, e *loops.Env, signer common.Address) error {
+	refuse := func(format string, a ...any) error {
+		return fmt.Errorf("control: Registry would refuse the rotation, so nothing is sent: "+format, a...)
+	}
+	reg := e.Ten.Registry
+	raw, err := reg.StateRaw(ctx)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	state, used, err := contracts.ParseRegistryKeys(raw)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	if state != "Normal" {
+		return refuse("it is in %s, and rotates a signer only in Normal", state)
+	}
+	list, err := reg.Relayers(ctx)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	var rec contracts.Relayer
+	found, members := false, 0
+	for _, r := range list {
+		if r.NodeWallet == e.Self.NodeWallet {
+			rec, found = r, true
+		}
+		if r.Status == contracts.RelayerActive || r.Status == contracts.RelayerInactive &&
+			r.InactiveReasons == divergesAlone && e.View.NowMs < r.InactiveSinceMs+divergentMs {
+			members++
+		}
+	}
+	switch {
+	case !found:
+		return refuse("it holds no record of this node wallet")
+	case rec.Status != contracts.RelayerActive && rec.Status != contracts.RelayerInactive:
+		return refuse("the record is %s, and only an Active or Inactive relayer rotates its signer", statusName(rec.Status))
+	case rec.Keys >= maxRecordKeys:
+		return refuse("a record takes at most %d keys, and this one has had them", maxRecordKeys)
+	case used >= maxSignerKeys:
+		return refuse("the signer sets have had %d keys, the most it takes", used)
+	}
+	last, err := reg.CopySet(ctx, -1)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	if members < 2 && slices.ContainsFunc(last.Members, func(m cert.Member) bool { return m.NodeWallet == rec.NodeWallet }) {
+		return refuse("no set of 2 members could be recorded with the new key")
+	}
+	// a key serves once: it is not that of a record, or of a set that was, nor a relayer's Polygon wallet
+	const before = "the new key was registered before"
+	for _, r := range list {
+		if r.EvmWallet == signer {
+			return refuse("the new key is the Polygon wallet of a relayer")
+		}
+		if r.EvmSigner == signer {
+			return refuse(before)
+		}
+		for k := range min(r.Keys, maxRecordKeys) {
+			b, ok, err := reg.Bind(ctx, r.ID, k)
+			if err != nil {
+				return fmt.Errorf("control: %w", err)
+			}
+			if ok && b.EvmSigner == signer {
+				return refuse(before)
+			}
+		}
+	}
+	if e.Ten.Custody == nil {
+		return nil
+	}
+	// Custody keeps the keys of every set, those of relayers that left included
+	history, err := loops.SignerHistory(ctx, e)
+	if err != nil {
+		return fmt.Errorf("control: %w", err)
+	}
+	if slices.ContainsFunc(history, func(h contracts.HistoryRec) bool { return h.Signer == signer }) {
+		return refuse(before)
+	}
+	return nil
+}
+
+// boundInBonds reports that Bonds holds signer as the current key of this relayer's bond, from a rotation Registry did
+// not take. An error says that Bonds would not make signer the current key.
+func boundInBonds(ctx context.Context, e *loops.Env, rec contracts.Relayer, signer common.Address) (bool, error) {
+	k, bound, err := e.Ten.Bonds.Key(ctx, signer)
+	if err != nil {
+		return false, fmt.Errorf("control: %w", err)
+	}
+	if bound {
+		if k.NodeWallet != rec.NodeWallet || k.Until != 0 {
+			return false, errors.New("control: Bonds has had the new key before, and takes a key once: make another")
+		}
+		return true, nil
+	}
+	old, held, err := e.Ten.Bonds.Key(ctx, rec.EvmSigner)
+	if err != nil {
+		return false, fmt.Errorf("control: %w", err)
+	}
+	b, has, err := e.Ten.Bonds.Bond(ctx, rec.NodeWallet)
+	if err != nil {
+		return false, fmt.Errorf("control: %w", err)
+	}
+	// Bonds took another key with this nonce: a third one would be recorded there without becoming the current one
+	if held && has && old.Until != 0 && b.BindNonce >= rec.BindNonce {
+		return false, errors.New("control: Bonds holds the key of an earlier rotation that Registry did not take: give " +
+			"that key file again to complete it. If that key is lost, run set-return first, with the present CS return " +
+			"wallet: it moves the nonce on")
+	}
+	return false, nil
 }
 
 // ---- what the signing key publishes ----------------------------------------------------------

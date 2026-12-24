@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -185,6 +186,36 @@ func TestHalfDoneRotationIsCompleted(t *testing.T) {
 	must(t, err)
 	if len(r.Sent) != 1 || r.Refusal != nil || rec.EvmSigner != key || g.bound(t, key3) {
 		t.Fatalf("%+v %s", r, rec.EvmSigner)
+	}
+}
+
+// With the key of a half-done rotation lost, set-return of the same wallet moves the nonce on, and another key goes.
+func TestLostKeyOfAHalfDoneRotation(t *testing.T) {
+	t.Parallel()
+	g, a := refusingRig(t)
+	file, _ := g.newKey(t, "next.key")
+	a.lost = 1
+	p := g.prepare(t, control.Op{Kind: "rotate-signer", NewSignerKeyFile: file})
+	_, err := g.S.Execute(ctx, p.ID, g.wallet(t, p, 0))
+	must(t, err)
+	rec, err := g.W.Registry(0).Relayer(ctx, g.W.Identities[0].RelayerID)
+	must(t, err)
+	file, key := g.newKey(t, "third.key")
+	for _, op := range []control.Op{{Kind: "set-return", CsReturn: base58.Encode(rec.CsReturn[:])},
+		{Kind: "rotate-signer", NewSignerKeyFile: file}} {
+		p = g.prepare(t, op)
+		r, err := g.S.Execute(ctx, p.ID, g.wallet(t, p, 0))
+		must(t, err)
+		if r.Refusal != nil || r.Sent[len(r.Sent)-1].Outcome != control.Sent {
+			t.Fatalf("%s: %+v", op.Kind, r)
+		}
+	}
+	rec, err = g.W.Registry(0).Relayer(ctx, rec.ID)
+	must(t, err)
+	k, ok, err := g.W.Bonds(0).Key(ctx, key)
+	must(t, err)
+	if rec.EvmSigner != key || !ok || k.Until != 0 {
+		t.Fatalf("%s %+v", rec.EvmSigner, k)
 	}
 }
 

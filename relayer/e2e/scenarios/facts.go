@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -216,10 +217,15 @@ func (m *measures) facts(ctx context.Context) (string, error) {
 		reads["16 getMint"] += ": " + err.Error()
 	}
 	e.Facts["read_times"] = reads
+	// only a running relayer answers: the coalition and a slashed one are stopped on purpose
+	running := e.RunningRelayers()
+	if len(running) == 0 {
+		return "", errors.New("no relayer runs")
+	}
 	var cycles []string
 	var cycle control.Status
 	for last := int64(0); len(cycles) < 5; {
-		if err := ctlJSON(ctx, e, 0, &cycle, "status"); err != nil {
+		if err := ctlJSON(ctx, e, running[0], &cycle, "status"); err != nil {
 			return "", err
 		}
 		if last != 0 && cycle.LastCycleMs != last {
@@ -232,7 +238,7 @@ func (m *measures) facts(ctx context.Context) (string, error) {
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	e.Facts["cycles_of_relayer_1"] = cycles
+	e.Facts[fmt.Sprintf("cycles_of_relayer_%d", running[0]+1)] = cycles
 	ds, err := e.Chain().Delegations(ctx, e.NodeWallet(1))
 	if err != nil {
 		return "", err
@@ -286,16 +292,20 @@ func (m *measures) facts(ctx context.Context) (string, error) {
 	e.Facts["history_rows"] = rows
 	var relayers []map[string]any
 	for i := range e.Relayers {
-		var status control.Status
-		if err := ctlJSON(ctx, e, i, &status, "status"); err != nil {
-			return "", err
-		}
 		balance, err := e.Credits.Node.Balance(ctx, e.NodeWallet(i))
 		if err != nil {
 			return "", err
 		}
-		r := map[string]any{"relayer": i + 1, "timedReads": status.TimedReads, "timedFeesCs": status.TimedFeesCS,
-			"nodeCs": balance.String()}
+		r := map[string]any{"relayer": i + 1, "nodeCs": balance.String()}
+		if slices.Contains(running, i) {
+			var status control.Status
+			if err := ctlJSON(ctx, e, i, &status, "status"); err != nil {
+				return "", err
+			}
+			r["timedReads"], r["timedFeesCs"] = status.TimedReads, status.TimedFeesCS
+		} else {
+			r["stopped"] = true
+		}
 		if i < len(m.before) {
 			r["spentCs"] = (m.before[i] - balance).String()
 		}
@@ -317,7 +327,7 @@ func (m *measures) facts(ctx context.Context) (string, error) {
 
 var tenNames = []string{"Registry", "Bonds", "Token", "Mint", "Custody", "Exchange", "Attest", "Tally", "Gov", "Rewards"}
 
-// replay rebuilds the records of Token, Mint and Custody from the real node's history on an executor of each kind
+// replay rebuilds the records of Token, Mint and Custody from the real node's history on the community executor
 // (spec 7.10), and times it.
 func (m *measures) replay(ctx context.Context) (string, error) {
 	e := m.e
@@ -337,11 +347,10 @@ func (m *measures) replay(ctx context.Context) (string, error) {
 	protected.Store.Path = filepath.Join(root, "db", "store.db")
 	protected.Publish.Dir = filepath.Join(root, "public")
 	protected.Control.Socket = filepath.Join(root, "control", "ctl.sock")
-	got := map[string]string{}
-	for _, executor := range []struct{ name, jar string }{{"community", jar}, {"official", os.Getenv("OFFICIAL_JAR")}} {
-		if executor.jar == "" {
-			return "", errors.New("OFFICIAL_JAR is not set")
-		}
+	// only an executor in its module form can replay: the others are not tried
+	got := map[string]string{"official": "skipped: the replay needs the executor in its module form " +
+		"(executor-community-4 and later)"}
+	for _, executor := range []struct{ name, jar string }{{"community", jar}} {
 		for _, c := range []struct {
 			name, address string
 			target        cert.Target

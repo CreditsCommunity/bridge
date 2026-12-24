@@ -418,6 +418,17 @@ func (e *Env) ClassHashes() (map[string]string, error) { return classHashes(e.Wo
 // ExecutorJar and JDK are the ones the relayers replay on.
 func (e *Env) ExecutorJar() (jar, jdk string) { return e.opts.jar, e.opts.jdk }
 
+// RunningRelayers are the indexes of the relayers that run now.
+func (e *Env) RunningRelayers() []int {
+	var out []int
+	for i, p := range e.Relayers {
+		if p != nil && p.Running() {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 // LogLines are the lines of relayer i's log that hold text.
 func (e *Env) LogLines(i int, text string) ([]string, error) {
 	raw, err := os.ReadFile(filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)))

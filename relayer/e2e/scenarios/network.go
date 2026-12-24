@@ -60,7 +60,7 @@ func networkSmoke(e *harness.Env) []Scenario {
 	return networkEnd(m, networkStart(m, "deposit-and-conversion"))
 }
 
-// networkFaults is relayers that are silent, publish by post alone or sign a false claim.
+// networkFaults is relayers that are silent or publish by post alone.
 func networkFaults(e *harness.Env) []Scenario {
 	m := &measures{e: e}
 	f := &faulty{e: e}
@@ -69,8 +69,15 @@ func networkFaults(e *harness.Env) []Scenario {
 		Scenario{"withheld-relays", f.withheldRelays},
 		Scenario{"https-down", f.httpsDown},
 		Scenario{"post-alone", func(ctx context.Context) (string, error) { return m.postAlone(ctx, f) }},
-		Scenario{"false-claim-of-one", m.falseClaim},
 	))
+}
+
+// networkFalseClaim is one relayer that signs a false claim. Its members read a peer's claim index once an hour, so it
+// runs on its own: after a withdrawal they may have read it already, and the proof would wait for the next hour.
+func networkFalseClaim(e *harness.Env) []Scenario {
+	m := &measures{e: e}
+	return networkEnd(m, append(networkStart(m, "deposit-and-conversion"),
+		Scenario{"false-claim-of-one", m.falseClaim}))
 }
 
 // networkCoalition is the first part of the coalition of T: the false claim, the pause and the proofs.

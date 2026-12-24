@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -56,5 +57,23 @@ func TestOnlyATestChain(t *testing.T) {
 		if err := testChain(head); (err == nil) != ok {
 			t.Fatal(head, err)
 		}
+	}
+}
+
+// Scenarios ask only relayers that run: one stopped on purpose, or one that died, has no socket to answer at.
+func TestRunningRelayers(t *testing.T) {
+	proc := func() *Proc {
+		p, err := start("", nil, filepath.Join(t.TempDir(), "p.log"), "", "sleep", "30")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Kill)
+		return p
+	}
+	dead := proc()
+	dead.Kill()
+	e := &Env{Relayers: []*Proc{nil, proc(), dead, proc()}}
+	if got := e.RunningRelayers(); !slices.Equal(got, []int{1, 3}) {
+		t.Fatal(got)
 	}
 }

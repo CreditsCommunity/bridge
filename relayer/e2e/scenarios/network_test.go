@@ -1,6 +1,7 @@
 package scenarios
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -34,5 +35,29 @@ func TestRestartSeen(t *testing.T) {
 		if away != c.away || back != c.back {
 			t.Fatal(name, away, back)
 		}
+	}
+}
+
+// The members read a peer's claim index once an hour. The false claim of one has to be the first claim its signer
+// publishes, or its proof waits for the next hour: nothing that records a withdrawal runs before it.
+func TestFalseClaimOfOneRunsBeforeAnyClaim(t *testing.T) {
+	list, err := Suite("network-false-claim", &harness.Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, s := range list {
+		names = append(names, s.Name)
+	}
+	want := []string{"genesis", "deposit-and-conversion", "false-claim-of-one", "facts", "one-state-on-every-node"}
+	if !slices.Equal(names, want) {
+		t.Fatal(names)
+	}
+	faults, err := Suite("network-faults", &harness.Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(faults, func(s Scenario) bool { return s.Name == "false-claim-of-one" }) {
+		t.Fatal("false-claim-of-one runs after post-alone's withdrawal")
 	}
 }

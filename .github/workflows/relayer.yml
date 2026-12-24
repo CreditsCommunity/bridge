@@ -505,7 +505,7 @@ jobs:
       fail-fast: false
       matrix:
         # the restart test stops the last node, once, in the suite network; network-smoke runs alone, first
-        suite: ${{ fromJSON(inputs.e2e == 'network-smoke' && '["network-smoke"]' || '["network","network-faults","network-coalition"]') }}
+        suite: ${{ fromJSON(inputs.e2e == 'network-smoke' && '["network-smoke"]' || '["network","network-faults","network-false-claim","network-coalition"]') }}
     env:
       E2E_NET_SUITE: ${{ matrix.suite }}
       NODE_REF: community-v4.2.532-community.20.5.2

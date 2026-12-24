@@ -683,10 +683,12 @@ https with a certificate of a test authority the harness makes. CI job `e2e-smok
 
 `gh workflow run relayer.yml -f e2e=network-smoke` runs the smallest suite alone (genesis and one deposit).
 `gh workflow run relayer.yml -f e2e=network` runs the bridge on five real nodes (`ci/testnet/run.sh` of
-CreditsCommunity/node, community release 20.5.2, executors mixed) with seven relayers and the vault on Anvil, in three
+CreditsCommunity/node, community release 20.5.2, executors mixed) with seven relayers and the vault on Anvil, in four
 jobs with a network each: `network` (the user's path, call answers, latencies, a node stopped and restarted, replay of
-the history), `network-faults` (silent relayers, signatures by `post` alone, a false claim) and `network-coalition` (the
-false claim of T, the pause, the proofs). `e2e/credits_hook.py` is what `run.sh` runs; it starts `relayer-e2e -mode
+the history), `network-faults` (silent relayers, signatures by `post` alone), `network-false-claim` (one relayer signs a false
+claim; on its own, because the members read a peer's claim index once an hour) and `network-coalition` (the false claim
+of T, the pause, the proofs). The replay runs on the community executor: start the executor in its module form
+(executor-community-4 and later). `e2e/credits_hook.py` is what `run.sh` runs; it starts `relayer-e2e -mode
 network` (`e2e/harness/network.go`), whose report `e2e.json` also records runtime facts. It only goes on when the node's
 last block shows a chain that started from 0. Two things differ from the harness node: time cannot be moved, and no
 block is older than the run, so the harness sends the founders' `BootstrapConditions` with their keys (the relayers

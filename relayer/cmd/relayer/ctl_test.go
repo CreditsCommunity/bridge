@@ -43,12 +43,15 @@ func TestStatusHumanAndJSON(t *testing.T) {
 		Relayer:   &control.RelayerStatus{ID: 7, Status: "Active"},
 		Watchdog:  "ok",
 		OpenMints: []uint64{12},
+		LeavingBonds: []loops.ClearWait{{NodeWallet: "WaLLet", Why: "not due: 30 days have not passed",
+			SinceMs: 1_700_000_000_000}},
 	}}
 	out, _, code := runCtl(t, f, "", "status")
 	if code != 0 {
 		t.Fatal(code)
 	}
-	has(t, out, "the store is marked lost", "Active", "7", "open mints", "12")
+	has(t, out, "the store is marked lost", "Active", "7", "open mints", "12",
+		"BondClear of WaLLet waits since 2023-11-14", "not due: 30 days have not passed")
 	if strings.Index(out, "marked lost") > strings.Index(out, "Active") {
 		t.Fatalf("the store's warning is not first:\n%s", out)
 	}

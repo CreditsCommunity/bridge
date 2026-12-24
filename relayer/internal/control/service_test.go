@@ -213,6 +213,16 @@ func TestLeaveWithSignatureLeaves(t *testing.T) {
 	if st.Relayer.Status != "Exiting" || st.Bond == nil || st.Bond.Clear == "" || st.Bond.ClearWhy == "" {
 		t.Fatalf("%+v", st.Bond)
 	}
+	// the BondClear step runs less often than a cycle
+	g.jump(t, time.Hour+time.Minute)
+	g.run(t, 2)
+	st, err = g.S.Status(ctx)
+	must(t, err)
+	own := g.W.Identities[0].NodeWallet
+	if len(st.LeavingBonds) != 1 || st.LeavingBonds[0].NodeWallet != base58.Encode(own[:]) ||
+		st.LeavingBonds[0].Why == "" || st.LeavingBonds[0].SinceMs == 0 {
+		t.Fatalf("%+v", st.LeavingBonds)
+	}
 }
 
 func TestStatusShowsBondClear(t *testing.T) {

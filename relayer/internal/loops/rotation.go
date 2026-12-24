@@ -137,24 +137,21 @@ func (e *Env) resignUpdates(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		hash, sig, ok, err := e.Store.VaultSig(kind, nonce)
+		hash, _, ok, err := e.Store.VaultSig(kind, nonce)
 		if err != nil {
 			return fmt.Errorf("loops: %w", err)
 		}
 		f, published, err := e.Pub.GetUpdate(kind, nonce)
-		if err != nil || !ok || !published {
+		if err != nil || !ok || !published || common.HexToAddress(f.Signer) == e.Self.Signer {
 			continue // without the message there is nothing to sign
 		}
 		m, err := parseUpdate(kind, nonce, f.Message)
 		if err != nil {
 			continue
 		}
-		got, digest, err := e.hashMessage(m)
+		got, _, err := e.hashMessage(m)
 		if err != nil || got != hash {
 			e.alarm(AlarmCertConflict, "update", kind, "nonce", nonce, "error", "the own file is not what was signed")
-			continue
-		}
-		if e.signedByMe(digest, sig) && common.HexToAddress(f.Signer) == e.Self.Signer {
 			continue
 		}
 		if err := e.signAndPublish(kind, nonce, m, e.Store.RecordVaultSig); err != nil {

@@ -463,7 +463,9 @@ too low" reads the nonce again, once. `PauseSubmitter.SubmitPause` says what eac
 one accepted, so call again every cycle until the vault shows the pause. A repeated call offers the same bytes, until
 the source asks more, 30 s pass or the limit must be higher; then the price rises by a fifth at least. An update is told
 apart by its calldata, so the same message signed by two signers is two pauses, which compete for the same nonce.
-Nothing is simulated: a pause the vault refuses is sent like any other and costs its gas if mined.
+Nothing is simulated: a pause the vault refuses is sent like any other and costs its gas if mined. A lane whose source
+has the same pause mined and not final yet signs no second one at the next nonce, for at most 5 minutes after the first
+was signed; what the source does not answer holds nothing back.
 
 The vault applies one copy of an update: it has one pause nonce per signer and a deadline of at most an hour; a copy
 mined later reverts and costs about 57,000 gas (37,000 past its deadline), 0.11 POL at 2,000 gwei. Only one transaction
@@ -919,7 +921,8 @@ every cycle. The pipeline's `Deps.Decisions` is `(*loops.Env).Decisions`.
 
 `loops.PauseStep(ctx, env, wanted)`: call it every cycle, `wanted` true while a reason to pause stands. It signs one
 pause at a time, only when the vault allows this relayer one (member; not paused, or not yet a pauser of the episode;
-cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the vault shows it, and raises
+cooldown and ban over; nonce `pauseNonces + 1`), offers the same bytes every cycle until the latest block shows it applied
+(then it waits up to 5 minutes for that block to be final), and raises
 the critical alarm `pause-submitter-funds` when the full limit is refused for lack of POL. It never holds a pause back
 for the balance. The gas limit of a pause comes from the last agreed reading of the
 vault's pending changes alone (small for 7 days after it), never from what a source answers to a transaction; the alarm
@@ -1088,7 +1091,7 @@ balance, and can be run again after an interruption.
 | `bond -evm-wallet 0x.. -cs-return B58 -wallet-sig 0x.. [-nonce N]` | pays the missing part of the bond, then `bindBond` |
 | `apply -signature-url https://.. -node-api HOST:PORT -wallet-sig 0x..` | `applyRelayer`, with the wallet and return address of the bond |
 | `lock-bond -genesis-hash 0x..` | `lockBond`, only if Bonds answers the published genesis (and Registry, the genesis this relayer signed and its genesis file agree, where there) |
-| `genesis-sign -token .. -mint .. -custody .. -bonds .. -exchange .. -attest .. -tally .. -rewards .. -gov .. -vault 0x.. -conservative-price 0.02 [-t0 MS] [-yes] [-sign-without-own-url]` | shows the genesis, asks for `sign`, signs and publishes `certs/Genesis/0.json`. It refuses when `publish.dir` holds another genesis, and see below for a new or lost store |
+| `genesis-sign -token .. -mint .. -custody .. -bonds .. -exchange .. -attest .. -tally .. -rewards .. -gov .. -vault 0x.. -conservative-price 0.02 [-t0 MS] [-yes] [-sign-genesis 0x..] [-sign-without-own-url]` | shows the genesis, compares it with those the other founders published, asks for `sign`, signs and publishes `certs/Genesis/0.json`. It refuses when another founder published another genesis or `publish.dir` holds one, and see below for a new or lost store |
 | `submitter-calldata [-vault 0x..]` | `{to, data}` of `setSubmitter` for the Polygon wallet to send |
 
 Notes:
@@ -1099,7 +1102,17 @@ Notes:
   with `relayer lock-bond -genesis-hash`, the relayer stopped.
 - If a bond payment's outcome is unknown, `bond` stops. Check the wallet's history; only if the payment did not
   happen, run it again with `-previous-payment-failed`.
-- A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
+- **A genesis is signed once, so all must sign the same one.** Before it signs, `genesis-sign` reads
+  `certs/Genesis/0.json` of the other founders (`relayer.founders`, or set 0 without a list) at the URLs of their
+  applications in Registry, and counts a file only with that founder's own signature.
+  - Without `-t0` it takes the `t0` of the genesis found there and says so; the first founder to sign takes the current
+    hour. The others run it once the first one's file can be read at its URL.
+  - If a founder published another genesis it refuses, also with `-yes`, and shows both hashes and the fields that
+    differ. Find out with the other founders which one is right before anybody else signs.
+  - A founder that has published none, or whose file cannot be read, is named and does not stop it: compare the hash
+    with that founder by hand.
+  - `-sign-genesis 0x<hash>` signs the genesis of that hash although another founder published another one, so that one
+    founder cannot hold up the rest. Use it only for the hash agreed with the others: enough of them must sign it.
 - While the relayer runs, the genesis is relayed once more than half of set 0 signed it. Bonds gets it when every
   founder signed, or after 24 hours; a founder left out runs `lock-bond`.
 - **Founders.** Every founder sets `relayer.founders` to the node wallets of all the agreed founders (3 to 8, its
@@ -1163,7 +1176,17 @@ gwei to 8 POL at the highest price the relayer pays (2,000 gwei). The gas pool r
 
 ### The store, its backups and restarts
 
-`store.path` records what was signed. A second, different signature of the same fact costs the bond, so:
+`store.path` records what was signed, so that no fact is signed in two ways. What a second signature does:
+
+- **A claim costs the bond.** The only signature that can be proven false is that of a claim (`Claim`, a withdrawal the
+  vault pays) that Custody contradicts: anyone can show it to Custody, and the
+  bond is slashed.
+- **A second, different certificate costs no bond, but does harm.** It splits the signatures between two versions of a
+  fact: neither may reach the number it needs, and a channel that takes its records in order stops there.
+- The vault's own messages (`unpause`, `whitelist`, founder removals, Gov's actions) cost nothing: the vault takes one
+  for each nonce. See `--replace` in "Operator commands".
+
+So:
 
 - **Keep the store and the publish directory (`publish.dir`) on separate backups, and never restore an old snapshot of
   the whole machine without the mark `store-lost` (`relayer run -store-lost`).** A signature that was published but
@@ -1348,7 +1371,7 @@ relayer ctl why Burn 120 Custody               # why a relay was refused, in the
 ```sh
 relayer ctl pause --evidence reason.json                  # Token and the vault; the file is published as evidence
 relayer ctl pause --evidence auto --contract vault        # the watchdog runs now and must find a failure
-relayer ctl unpause                                       # --unfounded if the pause had no ground
+relayer ctl unpause                                       # --unfounded if the pause had no ground: agree on it first
 relayer ctl vote application 4 yes
 relayer ctl vote proposal 12 no
 relayer ctl propose cap "" "30000|6000"                   # kind, key, value
@@ -1392,6 +1415,12 @@ sent without this command has no such check.
 
 `unpause` of the vault shows the checks the watchdog fails for, again when it runs, and is not refused for them.
 
+The vault counts the signatures of one message only, and `--unfounded` makes another message: it bans the relayers that
+paused from pausing for 30 days. If the members sign different ones, none reaches the number needed and the vault stays
+paused. So `unpause` shows, before the question, what the members have signed for this nonce and who signed it, and warns
+when it differs from yours. To change a message you signed, run the command again with the right flag and `--replace`: it
+shows the signed message and the new one. Without `--replace` another message is refused.
+
 `set-return`, `rotate-signer` and `leave` send to Bonds first, then to Registry. If Registry's call fails after Bonds
 took it, run the command again.
 
@@ -1427,7 +1456,9 @@ relayer ctl sign-founder-removal 0x3333...
 relayer ctl sign-founder-removal-cancel 0x3333...
 ```
 
-Each publishes this relayer's signature at the vault's next nonce; the update is sent once enough members signed.
+Each publishes this relayer's signature at the vault's next nonce; the update is sent once enough members signed. As
+`unpause`, each shows first what the members have signed for that nonce, and signs another message in the place of one
+you signed only with `--replace`.
 
 ### A false claim the relayer could not attribute
 

@@ -3,6 +3,7 @@ package scenarios
 import (
 	"testing"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 )
 
@@ -42,6 +43,34 @@ func TestWholeBond(t *testing.T) {
 	} {
 		if err == nil {
 			t.Error(name, "passes")
+		}
+	}
+}
+
+// The clock moves only when the vault and every copy hold the set without the one that left.
+func TestSetHeld(t *testing.T) {
+	copies := map[cert.Target]uint64{cert.TargetToken: 1, cert.TargetCustody: 1}
+	if err := setHeld(1, 1, copies); err != nil {
+		t.Fatal(err)
+	}
+	if setHeld(1, 0, copies) == nil {
+		t.Error("the vault behind passes")
+	}
+	copies[cert.TargetCustody] = 0
+	if setHeld(1, 1, copies) == nil {
+		t.Error("a copy behind passes")
+	}
+}
+
+// BondClear is due 30 days after the later of the exit and the removal from the vault, on a whole hour.
+func TestClearDue(t *testing.T) {
+	const day, hour = 86_400_000, 3_600_000
+	for _, x := range []struct{ exit, removed, want int64 }{
+		{10 * hour, 12 * hour, 30*day + 12*hour},
+		{12*hour + 1, 10 * hour, 30*day + 13*hour},
+	} {
+		if got := clearDue(contracts.Bond{ExitAtMs: x.exit, RemovedFromVaultAt: x.removed}); got != x.want {
+			t.Errorf("%+v: %d", x, got)
 		}
 	}
 }

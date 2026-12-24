@@ -811,10 +811,11 @@ func TestRecordFactThenSig(t *testing.T) {
 	}
 }
 
-// Only the vault actions Gov approves may take another message at a nonce already signed.
-func TestReplaceVaultSigOnlyForGovActions(t *testing.T) {
+// Only the messages the vault takes one of per nonce, and that no contract can prove false, may be signed anew.
+func TestReplaceVaultSigKinds(t *testing.T) {
 	s := open(t, newPath(t), ident())
-	for i, kind := range []string{"cap", "block", "migration", "gasparams", "mindeposit"} {
+	for i, kind := range []string{"cap", "block", "migration", "gasparams", "mindeposit", "unpause", "whitelist",
+		"founderremoval", "founderremovalcancel"} {
 		n := uint64(i + 1)
 		ok(t, s.RecordVaultSig(kind, n, h(3), sg(1)))
 		ok(t, s.ReplaceVaultSig(kind, n, h(4), sg(2)))
@@ -824,8 +825,7 @@ func TestReplaceVaultSigOnlyForGovActions(t *testing.T) {
 			t.Fatal(kind, got)
 		}
 	}
-	for _, kind := range []string{"signerset", "unpause", "pause", "whitelist", "founderremoval",
-		"founderremovalcancel"} {
+	for _, kind := range []string{"signerset", "pause", "claim"} {
 		want(t, s.ReplaceVaultSig(kind, 1, h(4), sg(2)), ErrConflict)
 	}
 	ok(t, s.RecordVaultSig("signerset", 1, h(3), sg(1)))
@@ -871,4 +871,52 @@ func TestReplaceSignerNeedsTheSameFactAndAnotherSigner(t *testing.T) {
 		t.Fatal("not replaced", err)
 	}
 	fails(t, s.ReplaceVaultSigner("pause", 1, h(3), digest, sign(next, digest)))
+}
+
+// A claim is what the bond answers for: no call puts another in its place.
+func TestAClaimIsNeverReplaced(t *testing.T) {
+	s := open(t, newPath(t), ident())
+	ok(t, s.RecordWithdrawal(Signed{ID: 7, ClaimHash: h(3), Seq: 100, Sig: sg(1), AtMs: 1000}))
+	for _, kind := range []string{"claim", "Claim", "withdrawal"} {
+		want(t, s.ReplaceVaultSig(kind, 7, h(4), sg(2)), ErrConflict)
+		if _, _, found, err := s.VaultSig(kind, 7); err != nil || found {
+			t.Fatal(kind, found, err)
+		}
+	}
+	want(t, s.RecordWithdrawal(Signed{ID: 7, ClaimHash: h(4), Seq: 100, Sig: sg(2), AtMs: 1000}), ErrConflict)
+	got, _, err := s.SignedWithdrawal(7)
+	ok(t, err)
+	if got.ClaimHash != h(3) || got.Sig != sg(1) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// ReplaceVaultSig keeps to the guard of every other write: a failed commit marks the store broken, and a broken store
+// takes nothing.
+func TestReplaceVaultSigKeepsTheGuard(t *testing.T) {
+	disk := errors.New("fdatasync: input/output error")
+	for _, first := range []func(*Store) error{
+		func(s *Store) error { return s.RecordMint(1, h(3)) },
+		func(s *Store) error { return s.ReplaceVaultSig("cap", 1, h(4), sg(2)) },
+	} {
+		p := newPath(t)
+		s := open(t, p, ident())
+		ok(t, s.RecordVaultSig("cap", 1, h(3), sg(1)))
+		commit := s.update
+		s.update = func(fn func(*bolt.Tx) error) error {
+			if err := commit(fn); err != nil {
+				return err
+			}
+			return disk
+		}
+		want(t, first(s), disk)
+		s.update = commit
+		want(t, s.ReplaceVaultSig("cap", 1, h(5), sg(3)), ErrBroken)
+		s = reopen(t, s, p)
+		got, _, _, err := s.VaultSig("cap", 1)
+		ok(t, err)
+		if got == h(5) {
+			t.Fatal("written past the guard")
+		}
+	}
 }

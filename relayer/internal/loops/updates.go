@@ -84,6 +84,11 @@ func SignAndPublish(e *Env, kind string, nonce uint64, m eip712.Message) error {
 	return e.signAndPublish(kind, nonce, m, e.Store.RecordVaultSig)
 }
 
+// ReplaceAndPublish is SignAndPublish for an operator who asked for m in the place of the message signed before.
+func ReplaceAndPublish(e *Env, kind string, nonce uint64, m eip712.Message) error {
+	return e.signAndPublish(kind, nonce, m, e.Store.ReplaceVaultSig)
+}
+
 func (e *Env) signAndPublish(kind string, nonce uint64, m eip712.Message,
 	record func(string, uint64, [32]byte, [65]byte) error) error {
 	hash, digest, err := e.hashMessage(m)

@@ -225,6 +225,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		out.OpenMints = append(out.OpenMints, m.DepositID)
 	}
 	s.money(ctx, e, &out, &failed, rec, found)
+	out.LeavingBonds, err = loops.ClearWaits(e)
+	failed.note("BondClear waits", err)
 	out.Incidents, err = acceptedIncidents(e)
 	failed.note("incidents", err)
 	out.Unread = failed

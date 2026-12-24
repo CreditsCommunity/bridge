@@ -230,6 +230,9 @@ type Env struct {
 	mintReadMs int64
 	// submitFrom is the update kind the next step of the submitter starts at.
 	submitFrom int
+	// why the vault is being paused, and this relayer's place in the order of each chain's pauses, for the log.
+	pauseWhy                     string
+	vaultRankSeen, tokenRankSeen int
 	// guard is what the last watchdog run found, for MayUnpauseToken.
 	guard guard
 	// Reads are the slow reads of Token's state, shared by the Envs of a relayer; nil: this Env's own.

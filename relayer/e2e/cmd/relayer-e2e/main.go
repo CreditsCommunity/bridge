@@ -34,7 +34,7 @@ func command(ctx context.Context, args []string, out io.Writer) error {
 	mode := fl.String("mode", "harness", "harness or network")
 	work := fl.String("work", "", "work directory (new or empty)")
 	relayers := fl.Int("relayers", 3, "founders")
-	suite := fl.String("suite", "smoke", "smoke|flows|epoch|faults|faults-chain|operator|load|attacks*|network*")
+	suite := fl.String("suite", "smoke", "smoke|flows|epoch|payout|faults|faults-chain|operator|load|attacks*|network*")
 	report := fl.String("json", "", "report file")
 	if err := fl.Parse(args); err != nil {
 		return err

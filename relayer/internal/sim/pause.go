@@ -73,7 +73,7 @@ func (w *World) Attested(kind string, period uint64) bool {
 const (
 	gweiPerEther   = int64(1_000_000_000)
 	refundPerCall  = 200_000 * 30
-	initialGasFee  = gweiPerEther / 100
+	initialGasFee  = gweiPerEther / 10 // 0.1 POL, the top a vote can only lower (D13)
 	initialTarget  = 50 * gweiPerEther
 	initialPerTx   = gweiPerEther / 2
 	initialPerHour = 5 * gweiPerEther / 2

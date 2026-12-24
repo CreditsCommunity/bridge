@@ -317,9 +317,32 @@ contract VaultHandler is VaultTestBase {
         }
     }
 
+    /// @notice A walk from the head; then, one time in two, a call from an index somebody names: an entry set aside when
+    ///         there is one, or index 0 with the whole queue to examine, which tries every entry set aside behind the head.
     function executeQueued(uint256 count) external step("executeQueued") {
-        try vault.executeQueued(_bound(count, 1, 32)) returns (uint256) {
+        uint256 n = _bound(count, 1, 32);
+        try vault.executeQueued(n) returns (uint256) {
             _ok("executeQueued");
+        } catch {}
+        uint256 tail = vault.queueTail();
+        if (tail == 0 || (count >> 128) % 2 != 0) return;
+        uint256 from;
+        bool aside;
+        if ((count >> 132) % 2 == 0) {
+            n = tail;
+        } else {
+            from = (count >> 136) % tail;
+            for (uint256 i = 0; i < tail; i++) {
+                IUsdcVault.QueuedClaim memory q = vault.queued((from + i) % tail);
+                if (!q.paid && q.unlockTime == type(uint64).max) {
+                    (from, aside) = ((from + i) % tail, true);
+                    break;
+                }
+            }
+        }
+        try vault.executeQueuedFrom(from, n) returns (uint256) {
+            events_["executeQueuedFrom"]++;
+            if (aside && vault.queued(from).paid) events_["setAsidePaid"]++;
         } catch {}
     }
 

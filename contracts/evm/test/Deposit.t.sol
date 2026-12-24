@@ -30,21 +30,21 @@ contract DepositTest is VaultTestBase {
 
     function test_Deposit_16_1_aliceAndCarol() public {
         usdc.mint(alice, 100 * USDC);
-        vm.deal(alice, 0.01 ether);
+        vm.deal(alice, 0.1 ether);
         vm.startPrank(alice);
         usdc.approve(address(vault), 100 * USDC);
         vm.expectEmit(true, true, false, true, address(vault));
         emit IUsdcVault.Deposit(0, alice, 100 * USDC, aliceCredits, 3_000_000);
-        uint64 id0 = vault.deposit{value: 0.01 ether}(100 * USDC, aliceCredits, 3_000_000);
+        uint64 id0 = vault.deposit{value: 0.1 ether}(100 * USDC, aliceCredits, 3_000_000);
         vm.stopPrank();
-        uint64 id1 = _depositWith(carol, 500 * USDC, carolCredits, 0, 0.01 ether);
+        uint64 id1 = _depositWith(carol, 500 * USDC, carolCredits, 0, 0.1 ether);
         assertEq(id0, 0);
         assertEq(id1, 1);
         assertEq(vault.nextDepositId(), 2);
         assertEq(vault.userUsdc(), 600 * USDC);
         assertEq(usdc.balanceOf(address(vault)), 600 * USDC);
-        assertEq(vault.gasPool(), 0.02 ether);
-        assertEq(address(vault).balance, 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
+        assertEq(address(vault).balance, 0.2 ether);
     }
 
     /// C-1: Credits cannot represent a maxCsPrice above 10^12, and one such deposit would strand every later mint.
@@ -54,26 +54,26 @@ contract DepositTest is VaultTestBase {
         uint64[3] memory bad = [cap + 1, uint64(1) << 63, type(uint64).max];
         for (uint256 i = 0; i < 3; i++) {
             usdc.mint(alice, 5 * USDC);
-            vm.deal(alice, 0.01 ether);
+            vm.deal(alice, 0.1 ether);
             vm.startPrank(alice);
             usdc.approve(address(vault), 5 * USDC);
             vm.expectRevert(IUsdcVault.MaxPriceTooHigh.selector);
-            vault.deposit{value: 0.01 ether}(5 * USDC, aliceCredits, bad[i]);
+            vault.deposit{value: 0.1 ether}(5 * USDC, aliceCredits, bad[i]);
             vm.stopPrank();
         }
         assertEq(vault.nextDepositId(), 0);
-        assertEq(_depositWith(alice, 5 * USDC, aliceCredits, cap, 0.01 ether), 0);
-        assertEq(_depositWith(alice, 5 * USDC, aliceCredits, 0, 0.01 ether), 1);
+        assertEq(_depositWith(alice, 5 * USDC, aliceCredits, cap, 0.1 ether), 0);
+        assertEq(_depositWith(alice, 5 * USDC, aliceCredits, 0, 0.1 ether), 1);
     }
 
     function test_Deposit_gasFeeMustEqualFeeBelowTarget() public {
-        uint256[3] memory bad = [uint256(0), 0.01 ether - 1, 0.01 ether + 1];
+        uint256[3] memory bad = [uint256(0), 0.1 ether - 1, 0.1 ether + 1];
         for (uint256 i = 0; i < 3; i++) {
             vm.expectRevert(IUsdcVault.GasFeeOutOfRange.selector);
             this.dep(alice, 5 * USDC, bad[i]);
         }
-        _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.01 ether);
-        assertEq(vault.gasPool(), 0.01 ether);
+        _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.1 ether);
+        assertEq(vault.gasPool(), 0.1 ether);
     }
 
     function dep(address user, uint256 amount, uint256 fee) external {
@@ -86,51 +86,51 @@ contract DepositTest is VaultTestBase {
         assertEq(vault.currentGasFee(), 0);
         _depositWith(alice, 5 * USDC, aliceCredits, 0, 0);
         _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.005 ether);
-        _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.01 ether);
-        assertEq(vault.gasPool(), 50 ether + 0.005 ether + 0.01 ether);
+        _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.1 ether);
+        assertEq(vault.gasPool(), 50 ether + 0.005 ether + 0.1 ether);
         vm.expectRevert(IUsdcVault.GasFeeOutOfRange.selector);
-        this.dep(alice, 5 * USDC, 0.01 ether + 1);
+        this.dep(alice, 5 * USDC, 0.1 ether + 1);
     }
 
     function test_Deposit_revertsBadAmounts() public {
         vm.expectRevert(IUsdcVault.BadAmount.selector);
-        this.dep(alice, 0, 0.01 ether);
+        this.dep(alice, 0, 0.1 ether);
         vm.expectRevert(IUsdcVault.BelowMinDeposit.selector);
-        this.dep(alice, 5 * USDC - 1, 0.01 ether);
-        _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.01 ether);
+        this.dep(alice, 5 * USDC - 1, 0.1 ether);
+        _depositWith(alice, 5 * USDC, aliceCredits, 0, 0.1 ether);
         vm.expectRevert(IUsdcVault.ZeroCreditsTo.selector);
         this.depZero(alice);
     }
 
     function depZero(address user) external {
-        _depositWith(user, 5 * USDC, bytes32(0), 0, 0.01 ether);
+        _depositWith(user, 5 * USDC, bytes32(0), 0, 0.1 ether);
     }
 
     function test_Deposit_revertsAboveCap() public {
         for (uint256 i = 0; i < 100; i++) {
-            _depositWith(alice, 100 * USDC, aliceCredits, 0, 0.01 ether);
+            _depositWith(alice, 100 * USDC, aliceCredits, 0, 0.1 ether);
         }
         assertEq(vault.userUsdc(), 10_000 * USDC);
         vault.h_setCaps(10_000 * USDC, 2_000 * USDC);
         vm.expectRevert(IUsdcVault.CapExceeded.selector);
-        this.dep(alice, 5 * USDC, 0.01 ether);
+        this.dep(alice, 5 * USDC, 0.1 ether);
     }
 
     function test_Deposit_atCapExactlyAndOneUnitOver() public {
         vault.h_setCaps(10 * USDC, 2 * USDC);
-        _depositWith(alice, 10 * USDC, aliceCredits, 0, 0.01 ether);
+        _depositWith(alice, 10 * USDC, aliceCredits, 0, 0.1 ether);
         vm.expectRevert(IUsdcVault.CapExceeded.selector);
-        this.dep(alice, 5 * USDC, 0.01 ether);
+        this.dep(alice, 5 * USDC, 0.1 ether);
     }
 
     function test_Deposit_revertsWhenPausedOrWithdrawOnly() public {
         vault.h_setPaused(true);
         vm.expectRevert(IUsdcVault.DepositsClosed.selector);
-        this.dep(alice, 5 * USDC, 0.01 ether);
+        this.dep(alice, 5 * USDC, 0.1 ether);
         vault.h_setPaused(false);
         vault.h_setWithdrawOnly();
         vm.expectRevert(IUsdcVault.DepositsClosed.selector);
-        this.dep(alice, 5 * USDC, 0.01 ether);
+        this.dep(alice, 5 * USDC, 0.1 ether);
     }
 
     function test_Deposit_feeOnTransferTokenReverts() public {
@@ -141,13 +141,13 @@ contract DepositTest is VaultTestBase {
         vm.startPrank(alice);
         t.approve(address(v), 100 * USDC);
         vm.expectRevert(IUsdcVault.TransferMismatch.selector);
-        v.deposit{value: 0.01 ether}(100 * USDC, aliceCredits, 0);
+        v.deposit{value: 0.1 ether}(100 * USDC, aliceCredits, 0);
         vm.stopPrank();
     }
 
     function test_Deposit_helperUsesCurrentGasFee() public {
         assertEq(_deposit(alice, 7 * USDC), 0);
-        assertEq(vault.gasPool(), 0.01 ether);
+        assertEq(vault.gasPool(), 0.1 ether);
     }
 
     function test_PlainPolTransferRejected() public {

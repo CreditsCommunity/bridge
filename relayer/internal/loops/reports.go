@@ -249,6 +249,9 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 		if err := e.saveState(key, st); err != nil {
 			return n, err
 		}
+		if !e.verdictOK() { // right before the call: the reads above take time, and this step runs behind the cycle
+			break
+		}
 		n++
 		answer, err := e.Ten.Attest.Attest(ctx, d, kindParticipation, payload, e.Version)
 		if err != nil {
@@ -265,7 +268,7 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 	}
 	if st.Done = counted == len(chunks); st.Done {
 		st.DoneHead = e.Health.Head
-	} else if reached == 0 && (lost > 0 || ctx.Err() != nil) {
+	} else if reached == 0 && (lost > 0 || ctx.Err() != nil || !e.verdictOK()) {
 		st.LastMs = before // nothing left: no wait
 	}
 	return n, e.saveState(key, st)

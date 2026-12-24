@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 )
 
@@ -86,5 +87,44 @@ func TestReportOfADayLongerThanAStep(t *testing.T) {
 	}
 	if n != 1 || !slices.IsSortedFunc(read[:29], func(a, b int64) int { return int(b - a) }) {
 		t.Fatal("read again:", read[:29])
+	}
+}
+
+// readThenFailing is a later cycle's watchdog failing while a day's chunk is read, before it is sent.
+type readThenFailing struct {
+	attestAPI
+	on      *bool
+	verdict *bool
+	calls   *int
+}
+
+func (a readThenFailing) Attestation(c context.Context, kind string, period uint64, chunk int) (contracts.AttestationState, error) {
+	if *a.on {
+		*a.verdict = false
+	}
+	return a.attestAPI.Attestation(c, kind, period, chunk)
+}
+
+func (a readThenFailing) Attest(c context.Context, period uint64, kind, payload, version string) (string, error) {
+	*a.calls++
+	return a.attestAPI.Attest(c, period, kind, payload, version)
+}
+
+// The reports run behind the cycle: the verdict is asked right before each call, and a report held back waits no hour.
+func TestNoReportOnceTheVerdictIsGone(t *testing.T) {
+	c := attestCluster(t, 4)
+	c.atDayTime(t, 10*time.Minute)
+	e := c.Envs[0]
+	on, verdict, calls := true, true, 0
+	e.L.Ten.Attest = readThenFailing{e.L.Ten.Attest, &on, &verdict, &calls}
+	e.L.Verdict = func() bool { return verdict }
+	e.reports(t, 1)
+	if calls != 0 {
+		t.Fatal("sent with the watchdog failing:", calls)
+	}
+	on, verdict = false, true
+	e.reports(t, 1)
+	if calls == 0 {
+		t.Fatal("a report held back waits an hour")
 	}
 }

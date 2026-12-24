@@ -116,6 +116,7 @@ func (r *rig) connect(_ context.Context, cfg config.Config, _ *keys.NodeKey) (li
 	if cfg.Contracts.Token == "" { // the first wave alone
 		ten = contracts.Ten{Registry: ten.Registry, Bonds: ten.Bonds}
 	}
+	ten.Registry = servedRegistry{ten.Registry, r.w}
 	if r.bonds != nil {
 		ten.Bonds = r.bonds(ten.Bonds)
 	}

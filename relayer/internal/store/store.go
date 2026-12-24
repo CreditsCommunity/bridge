@@ -4,9 +4,8 @@
 // It is what keeps a relayer from signing two facts for one key. Every record is written and synced before the
 // method returns nil, so a caller acts only after a nil error. The check and the write of a record are one
 // transaction, and a recorded value is never replaced by another one (ErrConflict), but for the vault actions of
-// ReplaceVaultSig and for a pause past its
-// deadline and an archive record that is not final. A missing record reads as "not found"; a damaged one is
-// ErrCorrupt, never "not found".
+// ReplaceVaultSig, for a pause past its deadline and for an archive record that is not final. A missing record reads
+// as "not found"; a damaged one is ErrCorrupt, never "not found".
 package store
 
 import (
@@ -883,10 +882,12 @@ func (s *Store) RecordVaultSig(kind string, nonce uint64, msgHash [32]byte, sig 
 	return err
 }
 
-// replaceableSigs are the vault actions Gov approves. The vault takes one message per nonce, so a relayer whose
-// signed one can not be applied may sign another approved one at that nonce.
+// replaceableSigs are the messages that may give way to another at their nonce: the vault takes one per nonce, and no
+// contract can prove one false. The loops replace the actions Gov approves; the others, which an operator chooses, are
+// replaced only when the operator says so (ctl --replace), so that members who signed different ones can agree. A
+// claim is never here: the bond answers for it.
 var replaceableSigs = map[string]bool{"cap": true, "block": true, "migration": true, "gasparams": true,
-	"mindeposit": true}
+	"mindeposit": true, "unpause": true, "whitelist": true, "founderremoval": true, "founderremovalcancel": true}
 
 // ReplaceVaultSig records another message for (kind, nonce), for the kinds of replaceableSigs alone; any other is
 // ErrConflict.
@@ -894,7 +895,7 @@ func (s *Store) ReplaceVaultSig(kind string, nonce uint64, msgHash [32]byte, sig
 	if !replaceableSigs[kind] {
 		return fmt.Errorf("%w: a signed %s is final", ErrConflict, kind)
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.write(func(tx *bolt.Tx) error {
 		return put(tx, bVaultSigs, named(kind, u64(nonce)), vaultSig{msgHash, sig})
 	})
 }

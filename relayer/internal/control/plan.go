@@ -535,6 +535,61 @@ func names(calls []PlannedCall) (out []string) {
 	return out
 }
 
+// updateState is what a signature of the vault update kind is built on: its next nonce and what this relayer has signed
+// for it.
+func updateState(ctx context.Context, e *loops.Env, kind string) (string, error) {
+	if err := finalized(ctx, e); err != nil {
+		return "", fmt.Errorf("the vault's %s cannot be signed now: %w", kind, err)
+	}
+	nonce, err := loops.NextUpdateNonce(ctx, e, kind)
+	if err != nil {
+		return "", err
+	}
+	hash, _, ok, err := e.Store.VaultSig(kind, nonce)
+	return fmt.Sprint(nonce, ok, common.Hash(hash)), err
+}
+
+// showSigned puts in the plan what the members have signed for (kind, nonce), and refuses m in the place of another
+// message of this relayer unless the operator asked for that.
+func (p *prepared) showSigned(ctx context.Context, e *loops.Env, kind string, nonce uint64, m eip712.Message) error {
+	v, err := loops.ViewUpdate(ctx, e, kind, nonce, m)
+	switch {
+	case v.Other != "" && !p.plan.Op.Replace:
+		return fmt.Errorf("control: refused: this relayer has signed another %s for nonce %d: %s. This one is: %s. The "+
+			"vault takes one message for a nonce; with --replace this one takes the place of the signed one", kind, nonce,
+			v.Other, v.Text)
+	case v.Other != "":
+		p.warn("this relayer has signed another %s for nonce %d: %s. It is replaced by: %s", kind, nonce, v.Other, v.Text)
+	}
+	if err != nil {
+		p.warn("what the members have signed was not read: %v", err)
+		return nil
+	}
+	differ := false
+	for _, x := range v.Published {
+		var who []string
+		for _, a := range x.Signers {
+			name := a.Hex()
+			if a == e.Self.Signer {
+				name += " (this relayer)"
+			} else if !x.Same {
+				differ = true
+			}
+			who = append(who, name)
+		}
+		p.plan.Published = append(p.plan.Published, fmt.Sprintf("%s %d: %s, signed by %s", kind, nonce, x.Text,
+			strings.Join(who, ", ")))
+	}
+	if differ {
+		p.warn("members have signed messages that differ from this one (%s): the vault counts the signatures of one "+
+			"message only, so agree on one", v.Text)
+	}
+	if v.Silent > 0 {
+		p.warn("the files of %d members could not be read: they may have signed another message", v.Silent)
+	}
+	return nil
+}
+
 // publishUpdate signs and publishes the vault update kind at its next nonce, as the last step of run.
 func (p *prepared) publishUpdate(ctx context.Context, e *loops.Env, kind string,
 	message func(nonce uint64) eip712.Message, args ...string) (PlannedCall, func(*exec), error) {
@@ -545,12 +600,19 @@ func (p *prepared) publishUpdate(ctx context.Context, e *loops.Env, kind string,
 	if err != nil {
 		return PlannedCall{}, nil, fmt.Errorf("control: %w", err)
 	}
+	if err := p.showSigned(ctx, e, kind, nonce, message(nonce)); err != nil {
+		return PlannedCall{}, nil, err
+	}
+	sign := loops.SignAndPublish
+	if p.plan.Op.Replace {
+		sign = loops.ReplaceAndPublish
+	}
 	p.call(onPolygon, "vault", kind, append([]string{"nonce " + strconv.FormatUint(nonce, 10)}, args...)...)
 	c := p.plan.Calls[len(p.plan.Calls)-1]
 	return c, func(x *exec) {
 		ok := x.send(c, func() (string, error) {
 			return "signed and published; it is sent once enough members signed",
-				loops.SignAndPublish(x.e, kind, nonce, message(nonce))
+				sign(x.e, kind, nonce, message(nonce))
 		})
 		if ok {
 			x.res.Sent[len(x.res.Sent)-1].Outcome = Published
@@ -566,6 +628,7 @@ func (s *Service) unpause(ctx context.Context, e *loops.Env, p *prepared) error 
 	unfounded := p.plan.Op.Unfounded
 	var steps []func(context.Context, *exec)
 	var parts []string
+	p.state = pauseState
 	if token && e.Ten.Token != nil {
 		state, err := e.Ten.Token.Pause(ctx)
 		if err != nil {
@@ -605,7 +668,18 @@ func (s *Service) unpause(ctx context.Context, e *loops.Env, p *prepared) error 
 			_, run, err := p.publishUpdate(ctx, e, "unpause",
 				func(n uint64) eip712.Message { return eip712.Unpause{Nonce: n, Unfounded: unfounded} })
 			if err != nil {
+				if len(steps) > 0 {
+					return fmt.Errorf("%w (--contract token approves the unpause of Token alone)", err)
+				}
 				return err
+			}
+			p.state = func(ctx context.Context, e *loops.Env) (string, error) {
+				pause, err := pauseState(ctx, e)
+				if err != nil {
+					return "", err
+				}
+				signed, err := updateState(ctx, e, "unpause")
+				return pause + "/" + signed, err
 			}
 			// shown, never refused: the founders may have to open the vault with a check still failing
 			if w := watchdogWarning(e); w != "" {
@@ -625,7 +699,6 @@ func (s *Service) unpause(ctx context.Context, e *loops.Env, p *prepared) error 
 		return errors.New("control: nothing is paused that this asks to unpause")
 	}
 	p.plan.Summary = strings.Join(parts, " and ")
-	p.state = pauseState
 	p.run = func(ctx context.Context, x *exec) error {
 		for _, step := range steps {
 			step(ctx, x)
@@ -1289,13 +1362,7 @@ func (p *prepared) signVault(ctx context.Context, e *loops.Env, kind string, lis
 		return err
 	}
 	p.plan.Summary = fmt.Sprintf("sign %s (%s): %s", kind, c.Args[0], strings.Join(text, ", "))
-	p.state = func(ctx context.Context, e *loops.Env) (string, error) {
-		if err := finalized(ctx, e); err != nil {
-			return "", fmt.Errorf("the vault's %s cannot be signed now: %w", kind, err)
-		}
-		n, err := loops.NextUpdateNonce(ctx, e, kind)
-		return strconv.FormatUint(n, 10), err
-	}
+	p.state = func(ctx context.Context, e *loops.Env) (string, error) { return updateState(ctx, e, kind) }
 	p.run = func(_ context.Context, x *exec) error { run(x); return nil }
 	return nil
 }

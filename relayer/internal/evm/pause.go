@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,7 @@ import (
 type PauseLane struct {
 	Source int // position in polygon.rpc, from 1
 	Nonce  uint64
-	Hash   common.Hash // the last transaction offered, zero if none
+	Hash   common.Hash // the last transaction offered, or the mined one that is waited for; zero if none
 	// Gas is the limit of that transaction, or the one it would have had. At
 	// maxPauseGas the account needs MaxCost("pause"): with
 	// ErrInsufficientFunds, the submitter needs funds.
@@ -32,7 +33,7 @@ type PauseLane struct {
 	// ShortOfFunds: the source refused the full limit for what it can cost (lack of funds or its fee cap), whatever
 	// became of the lane after.
 	ShortOfFunds bool
-	Err          error // nil: the source accepted it
+	Err          error // nil: the source accepted it, or has it mined
 }
 
 // PauseStateStore is a SentLog that keeps the submitter's last agreed answer on pauses, so that it lasts a restart.
@@ -85,6 +86,10 @@ const (
 	// pauseHorizon is how far ahead a change must not mature for a pause to
 	// take minPauseGas: more than the hour a signed pause can be applied for.
 	pauseHorizon = 2 * time.Hour
+	// minedWait is how long after its signature a mined pause that is not final keeps its lane from signing another,
+	// minedLook how long a lane looks for one.
+	minedWait = 5 * time.Minute
+	minedLook = 5 * time.Second
 )
 
 // RefreshPauseState implements PauseSubmitter.
@@ -152,9 +157,9 @@ type laneTx struct {
 	at time.Time // when it was signed
 }
 
-// PauseSendTime is all the time a lane of SubmitPause takes: the read of its nonce and price, its sends and a second
-// read.
-func (s *submitter) PauseSendTime() time.Duration { return 3 * s.timeout }
+// PauseSendTime is all the time a lane of SubmitPause takes: the read of its nonce and price, its sends, a second
+// read, and after each read the look for a mined pause.
+func (s *submitter) PauseSendTime() time.Duration { return 3*s.timeout + 2*minedLook }
 
 // SubmitPause implements PauseSubmitter. A pause waits for no other update: one
 // that is not a pause and is not signed yet gives up (ErrPauseFirst).
@@ -173,6 +178,9 @@ func (s *submitter) PauseSendTime() time.Duration { return 3 * s.timeout }
 // price rises by a fifth at least, up to the cap (within a tenth of it nothing
 // can replace them). A source that answers "underpriced" to bytes it had
 // accepted holds something better: the price is not raised for that.
+//
+// A pause that the lane's source has mined and not final yet is not signed again
+// at the next nonce, where the vault would refuse it: see minedPause.
 //
 // nil means that a source accepted, not that the pause is mined: call again
 // until the vault shows it. The vault applies an update once. A transaction
@@ -242,6 +250,55 @@ func (s *submitter) pending(q request, cause error) (common.Hash, error) {
 	return unknownOutcome(nonce, hashes, cause)
 }
 
+// minedPause is the transaction of the pause q that src has mined below nonce and not final yet, nil if there is none.
+// Anything src does not answer, a transaction signed more than minedWait ago and one with less gas than the pause takes
+// now are none: a doubt holds no pause back. A first pause asks src nothing.
+func (s *submitter) minedPause(ctx context.Context, q request, src TxSource, nonce uint64) *types.Transaction {
+	s.mu.Lock()
+	sent, err := s.log.Load()
+	s.mu.Unlock()
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(minedLook, s.timeout))
+	defer cancel()
+	for _, t := range sent {
+		if t.ID != q.id || t.Nonce >= nonce || s.now().Sub(t.At) > minedWait {
+			continue
+		}
+		hashes := slices.Clone(t.Hashes)
+		slices.Reverse(hashes) // the newest pays the most
+		for _, h := range hashes {
+			tx, err := within(ctx, minedLook, func(ctx context.Context) (*types.Transaction, error) {
+				tx, pending, err := src.TransactionByHash(ctx, h)
+				if pending {
+					return nil, err
+				}
+				return tx, err
+			})
+			// the hashes of a nonce may carry other updates too
+			if err != nil || tx == nil || tx.Hash() != h || crypto.Keccak256Hash(tx.Data()) != q.id || tx.Gas() < q.gas {
+				continue
+			}
+			final, err := within(ctx, minedLook, func(ctx context.Context) (uint64, error) {
+				b, err := src.FinalizedHeader(ctx)
+				if err == nil {
+					err = checkHeader(b)
+				}
+				if err != nil {
+					return 0, err
+				}
+				return src.NonceAt(ctx, s.key.Address(), b.Number)
+			})
+			if err != nil || final > t.Nonce {
+				return nil
+			}
+			return tx
+		}
+	}
+	return nil
+}
+
 // lane runs the lane of source i and fills out.
 func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) {
 	defer func() {
@@ -274,6 +331,17 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 	reads.Wait()
 	if nonceErr != nil {
 		out.Err = fmt.Errorf("%w: nonce: %w", ErrUnavailable, nonceErr)
+		return
+	}
+	// waits reports a pause mined below nonce that is waited for
+	waits := func() bool {
+		tx := s.minedPause(ctx, q, src, nonce)
+		if tx != nil {
+			out.Nonce, out.Hash, out.Gas, out.Err = tx.Nonce(), tx.Hash(), tx.Gas(), nil
+		}
+		return tx != nil
+	}
+	if waits() {
 		return
 	}
 	var want *big.Int // what the source asks, plus a fifth
@@ -366,7 +434,9 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			if e != nil || n == nonce {
 				return
 			}
-			nonce = n
+			if nonce = n; waits() {
+				return
+			}
 		// no need to outbid what may be our own
 		case errors.Is(err, ErrUnderpriced) && fresh && price.Cmp(maxPauseGasPrice) < 0:
 			price = atMost(new(big.Int).Lsh(price, 1), maxPauseGasPrice)

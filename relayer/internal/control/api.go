@@ -36,7 +36,9 @@ type Op struct {
 	ID                          uint64
 	Yes, Unfounded, NoWalletSig bool
 	// GiveUpEpoch lets a leave go on that loses, or may lose, the share of an ended epoch.
-	GiveUpEpoch                bool `json:",omitempty"`
+	GiveUpEpoch bool `json:",omitempty"`
+	// Replace lets unpause and the sign- operations sign another message at a nonce this relayer has signed.
+	Replace                    bool `json:",omitempty"`
 	Wallet, CsReturn           string
 	NewSignerKeyFile, Contract string // Contract is token, vault or all
 	Channel, URL               string
@@ -56,6 +58,8 @@ type Plan struct {
 	Summary  string
 	Calls    []PlannedCall
 	Warnings []string
+	// Published are the messages of the vault update's nonce that members have signed and published, with who.
+	Published []string `json:",omitempty"`
 	// TypedData is what the Polygon wallet of ExpectedSigner signs with eth_signTypedData_v4.
 	TypedData      json.RawMessage `json:",omitempty"` // left out when nil, as Op.Evidence
 	ExpectedSigner string

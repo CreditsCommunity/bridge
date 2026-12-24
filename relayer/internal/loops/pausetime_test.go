@@ -5,6 +5,7 @@ package loops_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -400,7 +401,9 @@ func TestNoSecondSendOfTheVaultsPause(t *testing.T) {
 	first := make(chan error, 1)
 	go func() { first <- loops.PauseStep(ctx, e.L, true) }()
 	<-under
-	must(t, loops.PauseStep(ctx, &other, true))
+	if err := loops.PauseStep(ctx, &other, true); !errors.Is(err, loops.ErrPauseUnderWay) {
+		t.Fatal(err)
+	}
 	must(t, <-first)
 	if sent.Load() != 1 {
 		t.Fatal("sends:", sent.Load())
@@ -426,5 +429,52 @@ func TestAStopEndsTheSendUnderWay(t *testing.T) {
 	}
 	if c.vaultPaused(t) {
 		t.Fatal("paused")
+	}
+}
+
+// onceFailing is a submitter whose first send takes until release is closed and then fails.
+type onceFailing struct {
+	evm.Submitter
+	sent           *atomic.Int32
+	under, release chan struct{}
+}
+
+func (s onceFailing) SubmitPause(c context.Context, u evm.SignedUpdate) ([]evm.PauseLane, common.Hash, error) {
+	if s.sent.Add(1) == 1 {
+		close(s.under)
+		<-s.release
+		return nil, common.Hash{}, errors.New("no source took it")
+	}
+	h, err := s.Submitter.Submit(c, u)
+	return nil, h, err
+}
+
+func (s onceFailing) RefreshPauseState(context.Context) (bool, error) { return false, nil }
+
+// While a send is under way no second one starts: the watchdog and Repause take that as it is, others are told. Once
+// it is over, a pause that did not land is signed and sent again.
+func TestASendUnderWayIsSaidAndLosesNoPause(t *testing.T) {
+	t.Parallel()
+	c, e, _ := pausable(t)
+	e.L.Limit = nil
+	s := onceFailing{e.L.Submitter, &atomic.Int32{}, make(chan struct{}), make(chan struct{})}
+	e.L.Submitter, e.L.Sends = s, &loops.PauseSends{}
+	other := *e.L
+	first := make(chan error, 1)
+	go func() { first <- loops.PauseStep(ctx, e.L, true) }()
+	<-s.under
+	if err := loops.PauseStep(ctx, &other, true); !errors.Is(err, loops.ErrPauseUnderWay) {
+		t.Fatal(err)
+	}
+	other.Ten.Token = liveToken{other.Ten.Token}
+	must(t, loops.PauseFor(ctx, &other, criticalFailure))
+	must(t, loops.Repause(ctx, &other))
+	close(s.release)
+	if err := <-first; err == nil {
+		t.Fatal("the failed send")
+	}
+	must(t, loops.PauseStep(ctx, e.L, true))
+	if s.sent.Load() != 2 || !c.vaultPaused(t) {
+		t.Fatal("sends:", s.sent.Load())
 	}
 }

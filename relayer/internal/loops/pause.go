@@ -133,7 +133,15 @@ func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
 	done()
 	sent := e.sendPause(ctx, signed)
 	errToken := e.pauseTokenInTime(ctx, "watchdog:"+check, critical, mismatch, now)
-	return errors.Join(errToken, err, sent())
+	return errors.Join(errToken, err, benign(sent()))
+}
+
+// benign takes a pause not sent because one is under way as no failure of a step.
+func benign(err error) error {
+	if errors.Is(err, ErrPauseUnderWay) {
+		return nil
+	}
+	return err
 }
 
 // pauseTokenInTime is pauseToken in a time of its own.

@@ -10,7 +10,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -468,12 +468,56 @@ func sendTime(s evm.Submitter) time.Duration {
 	return minPauseSend
 }
 
+// ErrPauseUnderWay is a pause of the vault not sent because another send of one is under way. For the watchdog and
+// Repause that is as good as sent; a caller that reports to someone waits for it (PauseSends.Wait).
+var ErrPauseUnderWay = errors.New("loops: pause: another send of the vault's pause is under way")
+
 // PauseSends keeps the sends of the vault's pause to one at a time, shared by the Envs of a relayer.
-type PauseSends struct{ busy atomic.Bool }
+type PauseSends struct {
+	mu   sync.Mutex
+	last *pauseSend // the newest one started
+}
+
+type pauseSend struct {
+	over chan struct{}
+	err  error // the submitter's, once over is closed
+}
+
+// start is a new send, false while the last one is not over.
+func (s *PauseSends) start() (*pauseSend, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last != nil {
+		select {
+		case <-s.last.over:
+		default:
+			return nil, false
+		}
+	}
+	s.last = &pauseSend{over: make(chan struct{})}
+	return s.last, true
+}
+
+// Wait waits for the send under way: over is false if ctx ended first, else err is what the submitter answered to the
+// newest send, nil for one it took and for none ever started.
+func (s *PauseSends) Wait(ctx context.Context) (over bool, err error) {
+	s.mu.Lock()
+	last := s.last
+	s.mu.Unlock()
+	if last == nil {
+		return true, nil
+	}
+	select {
+	case <-last.over:
+		return true, last.err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
 
 // sendPause starts the send of p, with a time of its own, on its own goroutine; wait, which the caller runs on its
-// goroutine, returns when it is over and applies what came of it. Nothing is started while another send runs, or for a
-// nil p.
+// goroutine, returns when it is over and applies what came of it. Nothing is started for a nil p, nor while another
+// send runs, which wait answers with ErrPauseUnderWay.
 func (e *Env) sendPause(ctx context.Context, p *signedPause) (wait func() error) {
 	nothing := func() error { return nil }
 	if p == nil {
@@ -482,21 +526,20 @@ func (e *Env) sendPause(ctx context.Context, p *signedPause) (wait func() error)
 	if e.Sends == nil {
 		e.Sends = &PauseSends{}
 	}
-	sends := e.Sends
-	if !sends.busy.CompareAndSwap(false, true) {
+	run, ok := e.Sends.start()
+	if !ok {
 		e.log().Warn("pause: a send of the vault's pause is under way: no second one", "nonce", p.nonce)
-		return nothing
+		return func() error { return ErrPauseUnderWay }
 	}
 	own, done := e.ownTime(ctx, sendTime(p.submitter))
-	over := make(chan struct{})
 	go func() {
-		defer close(over)
+		defer close(run.over)
 		defer done()
-		defer sends.busy.Store(false)
 		p.send(own)
+		run.err = p.err
 	}()
 	return func() error {
-		<-over
+		<-run.over
 		return e.appliedPause(p)
 	}
 }

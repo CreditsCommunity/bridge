@@ -448,7 +448,43 @@ func pauseVaultLeg(ctx context.Context, e *loops.Env) (string, error) {
 	if why, _, err := loops.VaultPauseBlock(ctx, e); err == nil && why != "" {
 		return "", errors.New("not sent: " + why)
 	}
-	return "signed and sent; the vault shows it once mined", loops.PauseStep(ctx, e, true)
+	err := loops.PauseStep(ctx, e, true)
+	if errors.Is(err, loops.ErrPauseUnderWay) {
+		return "", pauseUnderWay(ctx, e)
+	}
+	return "signed and sent; the vault shows it once mined", err
+}
+
+// pauseUnderWay waits, within ctx, for the send of the vault's pause under way and says what it and the vault show.
+// It is an error whatever they show: this command sent nothing.
+func pauseUnderWay(ctx context.Context, e *loops.Env) error {
+	const none = "not sent by this command: "
+	over, err := e.Sends.Wait(ctx)
+	switch {
+	case !over:
+		return errors.New(none + "another send of the vault's pause is still under way; read ctl status")
+	case vaultShowsPause(ctx, e):
+		return errors.New(none + "the send that was under way is over and the vault shows the pause")
+	case err != nil:
+		return fmt.Errorf(none+"the send that was under way failed: %w; run it again if the vault is not paused", err)
+	}
+	return errors.New(none + "the send that was under way was taken; the vault shows it once mined")
+}
+
+// vaultShowsPause says whether the vault reads as paused, in the latest block where the reader gives it.
+func vaultShowsPause(ctx context.Context, e *loops.Env) bool {
+	if latest, ok := e.Vault.(interface {
+		PausedLatest(context.Context) (bool, bool, error)
+	}); ok {
+		paused, _, err := latest.PausedLatest(ctx)
+		return err == nil && paused
+	}
+	h, err := commonFinalized(ctx, e)
+	if err != nil {
+		return false
+	}
+	paused, _, err := e.Vault.Paused(ctx, h.Number.Uint64())
+	return err == nil && paused
 }
 
 func commonFinalized(ctx context.Context, e *loops.Env) (*types.Header, error) {

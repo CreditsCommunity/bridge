@@ -59,7 +59,12 @@ export function resultText(res, plan) {
 
 const SECRET = 'console-secret';
 
-const needToken = (message) => Object.assign(new Error(message), { needToken: true });
+// What an answer that the console did not sign says is never shown or acted on: a program that holds the port must not
+// get a secret dropped or a token asked for. The token is typed on /login only.
+export const NOT_OURS = 'The answer did not come from this console, or the session has ended: ' +
+  'check the SSH tunnel, then open the sign-in page again.';
+const lost = (message = NOT_OURS) => Object.assign(new Error(message), { lost: true });
+const noSecret = () => lost('This tab has not signed in.');
 
 const encoder = new TextEncoder();
 const hex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -76,14 +81,14 @@ async function proof(secret, ...parts) {
 /** A page of this console, as text: it throws unless the console proves that the answer is its own. */
 export async function ownPage(send, storage, path) {
   const secret = storage.getItem(SECRET);
-  if (!secret) throw needToken('this tab has not signed in');
+  if (!secret) throw noSecret();
   const challenge = newNonce();
   const resp = await send(path, { redirect: 'manual', cache: 'no-store', headers: { 'X-Console-Challenge': challenge } });
-  if (!resp.ok) throw new Error(`the console answered ${resp.status}`);
+  if (!resp.ok) throw lost();
   const bytes = await resp.arrayBuffer();
   const want = await proof(secret, 'page', path, challenge, await digest(bytes));
   if (!(resp.headers.get('X-Console-Proof') ?? '').split(',').includes(want)) {
-    throw new Error('the page was not signed by this console');
+    throw lost();
   }
   return new TextDecoder().decode(bytes);
 }
@@ -102,10 +107,10 @@ export async function signIn(send, storage, token) {
   storage.setItem(SECRET, data.Secret);
 }
 
-/** Sends a change signed with the tab's secret. A tab without one, or whose one is refused, has to give the token. */
+/** Sends a change signed with the tab's secret, and takes the answer only if the console signed it. */
 export async function post(send, storage, path, body) {
   const secret = storage.getItem(SECRET);
-  if (!secret) throw needToken('this tab has not signed in');
+  if (!secret) throw noSecret();
   const text = JSON.stringify(body);
   const nonce = newNonce();
   const resp = await send(path, {
@@ -119,19 +124,11 @@ export async function post(send, storage, path, body) {
     body: text,
   });
   const bytes = await resp.arrayBuffer();
-  const signed = resp.headers.get('X-Console-Proof') ===
-    await proof(secret, 'response', nonce, String(resp.status), await digest(bytes));
-  let data = {};
-  try {
-    if (bytes.byteLength) data = JSON.parse(new TextDecoder().decode(bytes));
-  } catch {
-    data = { Error: `the console answered ${resp.status}` };
+  if (resp.headers.get('X-Console-Proof') !==
+      await proof(secret, 'response', nonce, String(resp.status), await digest(bytes))) {
+    throw lost();
   }
-  if (resp.status === 401 || resp.status === 403) {
-    storage.removeItem(SECRET);
-    throw needToken(data.Error || `the console answered ${resp.status}`);
-  }
-  if (!signed) throw new Error(`the answer (status ${resp.status}) was not signed by this console`);
+  const data = bytes.byteLength ? JSON.parse(new TextDecoder().decode(bytes)) : {};
   if (resp.ok) return data;
   throw new Error(data.Error || `the console answered ${resp.status}`);
 }
@@ -154,6 +151,7 @@ function start() {
   let asked = 0; // only the answer to the last question is shown
   let sending = false;
   let edited = false;
+  let timer;
 
   const close = () => {
     asked++;
@@ -172,26 +170,13 @@ function start() {
     return b;
   }
 
-  // a tab without its secret asks for the token and then does what was asked
-  function askToken(why, then) {
+  const signInLink = () => element('a', 'Open the sign-in page', { href: '/login' });
+
+  // no more refreshing, and no token asked for here
+  function stop(e) {
     asked++;
-    const token = element('input', '', { type: 'password', autocomplete: 'off' });
-    const trouble = element('p', '', { class: 'warn' });
-    const label = element('label', 'Console token ');
-    label.append(token);
-    const go = button('Sign in this tab', async () => {
-      go.disabled = true;
-      try {
-        await signIn(send, sessionStorage, token.value.trim());
-        close();
-        await then();
-      } catch (e) {
-        trouble.textContent = clean(e.message);
-        go.disabled = false;
-      }
-    });
-    show('The token again', element('p', clean(why)), label, trouble, go, button('Cancel', close));
-    token.focus();
+    clearInterval(timer);
+    show('Not updated', element('p', e.message, { class: 'warn' }), signInLink(), button('Close', close));
   }
 
   async function base64(file) {
@@ -233,16 +218,20 @@ function start() {
       cancel.disabled = true;
       let title = 'Result';
       let text;
+      let ended = false;
       try {
         text = resultText(await change('/api/execute',
           { PlanID: plan.ID, WalletSig: signature.value.trim(), Typed: typed.value.trim() }), plan);
       } catch (e) {
         title = 'Not done, or not known';
+        ended = e.lost;
+        if (ended) clearInterval(timer);
         text = `${e.message}\nIf the answer did not arrive, the outcome is not known: ` +
           'look at the status before doing this again.';
       }
       sending = false;
-      show(title, element('pre', text), button('Close and update', () => { close(); edited = false; refresh(); }));
+      show(title, element('pre', text), ...(ended ? [signInLink(), button('Close', close)]
+        : [button('Close and update', () => { close(); edited = false; refresh(); })]));
     });
     const cancel = button('Cancel', close);
     const ready = () => {
@@ -291,7 +280,7 @@ function start() {
       const plan = await change('/api/prepare', await request(form));
       if (mine === asked) confirm(plan);
     } catch (e) {
-      if (mine === asked && e.needToken) askToken(e.message, () => prepare(form, pressed));
+      if (mine === asked && e.lost) stop(e);
       else if (mine === asked) show('Refused', element('pre', clean(e.message)), button('Close', close));
     } finally {
       pressed.disabled = false;
@@ -304,7 +293,7 @@ function start() {
       sessionStorage.removeItem(SECRET);
       location.assign('/login');
     } catch (e) {
-      if (e.needToken) askToken('Signing out needs the token in this tab.', signOut);
+      if (e.lost) stop(e);
       else show('Not signed out', element('pre', clean(e.message)), button('Close', close));
     }
   };
@@ -333,19 +322,14 @@ function start() {
   main.addEventListener('input', (event) => { if (event.target.closest('form.op')) edited = true; });
 
   // the page is taken again and put in place of what is shown; it is never loaded again by itself
-  let timer;
   async function refresh() {
     try {
       const html = await ownPage(send, sessionStorage, location.pathname);
       if (!panel.hidden || edited) return;
       main.replaceChildren(...new DOMParser().parseFromString(html, 'text/html').querySelector('main').childNodes);
     } catch (e) {
-      clearInterval(timer);
-      if (e.needToken) askToken('The page is not updated: this tab has no secret.', refresh);
-      else {
-        show('Connection lost', element('p', `${clean(e.message)}. What is shown is old, and nothing is updated any more. ` +
-          'Close this tab, or check the tunnel before reloading it.'), button('Close', close));
-      }
+      // a browser's own message of a failed fetch says nothing more than the page's
+      stop(e.lost ? e : lost());
     }
   }
 
@@ -358,7 +342,7 @@ function start() {
       edited = false;
       await refresh();
     } catch (e) {
-      if (e.needToken) askToken(e.message, () => readPending(pressed));
+      if (e.lost) stop(e);
       else show('Not read', element('pre', clean(e.message)), button('Close', close));
     } finally {
       pressed.disabled = false;

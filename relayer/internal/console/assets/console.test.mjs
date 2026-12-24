@@ -112,7 +112,7 @@ const genuine = (status, body, sign = true) => {
 
 test('a change is signed with the tab\'s secret, which is never sent', async () => {
   const c = genuine(200, '{"ID":"p1"}');
-  await assert.rejects(post(c.send, tab(), '/api/prepare', {}), (e) => e.needToken === true);
+  await assert.rejects(post(c.send, tab(), '/api/prepare', {}), (e) => e.lost === true);
   assert.equal(c.calls.length, 0);
   assert.deepEqual(await post(c.send, tab({ 'console-secret': SECRET }), '/api/prepare', { Kind: 'x' }), { ID: 'p1' });
   const sent = c.calls[0];

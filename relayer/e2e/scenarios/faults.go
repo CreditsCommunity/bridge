@@ -1,5 +1,6 @@
-// The faults suite (plan Task 39): relayers that are down, silent, cut off or wrong, on the real contracts. What only
-// needs the relayers' own rules is in internal/acceptance on simulated chains; here are the cases that real processes,
+// The faults suites (plan Task 39): relayers that are down, silent, cut off or wrong, on the real contracts, in two
+// suites on their own networks since one does not fit a job: `faults` is about signatures that are missing or late,
+// `faults-chain` about what a relayer reads or is being wrong. What only needs the relayers' own rules is in internal/acceptance on simulated chains; here are the cases that real processes,
 // the real contracts and the two Polygon sources add.
 
 package scenarios
@@ -32,6 +33,12 @@ func faultsSuite(e *harness.Env) []Scenario {
 		Scenario{"unreadable-signature-url", f.postsAlone},
 		Scenario{"withheld-mint-order", f.withheldMintOrder},
 		Scenario{"kill-between-store-and-send", f.killedAfterStore},
+	)
+}
+
+func chainFaultsSuite(e *harness.Env) []Scenario {
+	f := &faulty{e: e}
+	return append(userPath(e, "genesis", "deposit-and-conversion"),
 		Scenario{"unadmitted-version", f.unadmitted},
 		Scenario{"forked-log", f.forkedLog},
 		Scenario{"evm-reorg", f.reorg},
@@ -230,9 +237,27 @@ func (f *faulty) withheldBurns(ctx context.Context) (string, error) {
 	return fmt.Sprintf("burns %d and %d waited, alarmed, and were recorded once signed", first, second), nil
 }
 
-// Members that publish nothing over HTTPS have their signatures read from Registry's post.
+// R5 to R7 publish nothing and R1 is down, so that only three signatures can be read over HTTPS and the fourth has to
+// come from a post in Registry: a deposit is still minted and credited.
 func (f *faulty) httpsDown(ctx context.Context) (string, error) {
+	posts := func() (n int, err error) {
+		for _, i := range []int{4, 5, 6} {
+			p, err := f.e.Posts(ctx, i)
+			if err != nil {
+				return 0, err
+			}
+			n += p
+		}
+		return n, nil
+	}
+	before, err := posts()
+	if err != nil {
+		return "", err
+	}
 	if err := f.restart("no-https", 4, 5, 6); err != nil {
+		return "", err
+	}
+	if err := f.stop(0); err != nil {
 		return "", err
 	}
 	id, user, err := f.newcomer(ctx)
@@ -242,16 +267,15 @@ func (f *faulty) httpsDown(ctx context.Context) (string, error) {
 	if err := f.credit(ctx, id, user); err != nil {
 		return "", err
 	}
-	posts := 0
-	err = f.e.Wait(ctx, 6*time.Minute, "Registry to take a post of R5", func() (bool, error) {
-		posts, err = f.e.Posts(ctx, 4)
-		return posts > 0, err
-	})
-	if err != nil {
+	after, err := posts()
+	if err != nil || after <= before {
+		return "", fmt.Errorf("Registry took no post of R5 to R7: %d before, %d after: %v", before, after, err)
+	}
+	if err := f.e.StartRelayer(0, "", ""); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("R5 to R7 publish by post alone (%d of R5 taken); a deposit was minted", posts),
-		f.restart("", 4, 5, 6)
+	return fmt.Sprintf("with R5 to R7 on post alone and R1 down, deposit %d was minted and credited, %d posts taken",
+		id, after-before), f.restart("", 4, 5, 6)
 }
 
 // With R1 to R3 down, every one of the four left is needed, and R7 is read from Registry's post alone: a deposit is

@@ -271,6 +271,27 @@ func TestBondStopsAfterUnknownPayment(t *testing.T) {
 	}
 }
 
+// A payment that landed and whose answer was lost is not made again: the next run reads the deposit.
+func TestBondAfterALandedPaymentWithoutAnswer(t *testing.T) {
+	t.Parallel()
+	for _, extra := range [][]string{nil, {"-previous-payment-failed"}} {
+		w, r := unbonded(t)
+		before := r.balance()
+		w.OutcomeUnknown(r.i, 1)
+		if _, err := r.run("bond", r.bondArgs(2)...); err == nil || !strings.Contains(err.Error(), "unknown") {
+			t.Fatal(err)
+		}
+		_, err := r.run("bond", append(r.bondArgs(2), extra...)...)
+		must(t, err)
+		if paid := before - r.balance(); paid < bondCS || paid > bondCS+1_000_000 {
+			t.Fatalf("%v: paid %s CS", extra, paid)
+		}
+		if b, ok := r.bond(); !ok || b.BondCS != bondCS {
+			t.Fatalf("%v: %v %+v", extra, ok, b)
+		}
+	}
+}
+
 func TestFirstWaveIsRegistryAndBonds(t *testing.T) {
 	t.Parallel()
 	w, r := unbonded(t)

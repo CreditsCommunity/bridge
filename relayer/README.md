@@ -182,7 +182,8 @@ archive. It is what keeps the relayer from signing two different facts for one k
 
 `credits.Node` (`internal/credits/node.go`, `chain.go`) talks to the operator's own node: `Dial(addr, timeout)`, then
 the reads of `credits.Chain`, `Read` and `ReadSigned` for getters, and `Send` for transactions. `timeout` bounds each
-socket read, so it must be longer than the time the node takes to run a transaction. The end of the context closes the
+socket read, so it must be longer than the time the node takes to run a transaction. A transfer is given 4 minutes: the
+node answers one to a contract's payable (the bond) only 30 s after the contract has run. The end of the context closes the
 connection of the call in progress.
 
 - **Unknown outcome.** A transaction that was handed to the node and got no clear answer (lost connection, timeout,

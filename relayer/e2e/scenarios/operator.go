@@ -223,6 +223,23 @@ func unpause(ctx context.Context, e *harness.Env) error {
 	return e.Wait(ctx, 8*time.Minute, "both pauses to be lifted", lifted)
 }
 
+// unfoundedPause is Token's flag reason for a pause declared unfounded.
+const unfoundedPause = 16
+
+// marksDue lets the time pass in which a mark of a lifted pause would come: Token raises its flag at its next calls, so
+// a user makes one, and the certificate is then the operators' to relay, so they are waited for until nothing is left.
+func marksDue(ctx context.Context, e *harness.Env) error {
+	if _, err := e.ToExchange(ctx, harness.TestWallet("user"), "1", harness.ConservativePrice); err != nil {
+		return err
+	}
+	// two cycles of every relayer
+	if err := e.Live(ctx, time.Second, time.Second, 0); err != nil {
+		return err
+	}
+	_, err := pendingAndAlignment(ctx, e)
+	return err
+}
+
 // pauseAndUnpause has relayer i's operator pause both chains on evidence of its own, and every relayer's operator
 // approve the unpause until both are lifted.
 func pauseAndUnpause(ctx context.Context, e *harness.Env, i int) (string, error) {
@@ -250,6 +267,13 @@ func pauseAndUnpause(ctx context.Context, e *harness.Env, i int) (string, error)
 	}
 	if err := unpause(ctx, e); err != nil {
 		return "", err
+	}
+	if err := marksDue(ctx, e); err != nil {
+		return "", err
+	}
+	flag, err := e.Ten.Token.Flag(ctx, e.NodeWallet(i), unfoundedPause)
+	if err != nil || flag.On {
+		return "", fmt.Errorf("Token flags the relayer that paused: %+v %v", flag, err)
 	}
 	r, err := record(ctx, e, i)
 	if err != nil {

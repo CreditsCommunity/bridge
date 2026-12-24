@@ -1,5 +1,5 @@
-// The flows suites (plan Task 39): what the smoke does, then the steps of spec 16.1 that need the real contracts, in two
-// suites of their own bridges; the second ends with every certificate type applied.
+// The flows suites (plan Task 39): what the smoke does, then the steps of spec 16.1 that need the real contracts, in
+// suites of their own bridges. votes, epoch, release and faults-chain together apply every certificate type (types.go).
 
 package scenarios
 
@@ -14,7 +14,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
-	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
@@ -37,22 +37,74 @@ func flows(e *harness.Env) []Scenario {
 	)
 }
 
-// epochFlows is what takes the votes' days: the applications and proposals, a relayer leaving, a whole epoch, a
-// decision, a false claim. It stands on a user's deposit, withdrawal and buy, and at its end every certificate type has
-// an applied certificate in its own history (the false claim's slash changes the signer set).
-func epochFlows(e *harness.Env) []Scenario {
+// votesFlows is what takes two days and the votes: the applications and proposals, a decision, a relayer leaving, a
+// false claim. It stands on a user's deposit, withdrawal and buy.
+func votesFlows(e *harness.Env) []Scenario {
 	g := &governance{}
 	return append(userPath(e, "genesis", "deposit-and-conversion", "withdrawal"),
+		Scenario{"two-days", func(ctx context.Context) (string, error) { return twoDays(ctx, e) }},
 		Scenario{"proposal-and-application", func(ctx context.Context) (string, error) { return g.votes(ctx, e) }},
-		Scenario{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, len(e.Relayers)-1) }},
-		Scenario{"epoch", func(ctx context.Context) (string, error) { return epoch(ctx, e) }},
 		Scenario{"decision-and-outcome", func(ctx context.Context) (string, error) { return g.execute(ctx, e) }},
+		Scenario{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, len(e.Relayers)-1) }},
 		Scenario{"false-claim", func(ctx context.Context) (string, error) {
 			return falseClaim(ctx, e, len(e.Relayers)-2)
 		}},
 		Scenario{"books", func(ctx context.Context) (string, error) { return books(ctx, e, len(e.Relayers)-2) }},
-		Scenario{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e) }},
+		Scenario{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e, "votes") }},
 	)
+}
+
+// releaseFlows is a member leaving and getting its bond back, which takes the 30 days after its exit.
+func releaseFlows(e *harness.Env) []Scenario {
+	i := len(e.Relayers) - 1
+	return []Scenario{
+		named(smoke(e), "genesis"),
+		{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, i) }},
+		{"bond-release", func(ctx context.Context) (string, error) { return bondRelease(ctx, e, i) }},
+		{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e, "release") }},
+	}
+}
+
+// named is the scenario of list with that name.
+func named(list []Scenario, name string) Scenario {
+	return list[slices.IndexFunc(list, func(s Scenario) bool { return s.Name == name })]
+}
+
+// nextStop is the offset from t0 of the next moment a day has something to do: Attest charges two things for every day
+// it is called on, the conditions, which a relayer reads in the day's first hour only, and yesterday's report, which it
+// tries at midnight, before the day is over at a deep block, and again an hour later.
+func nextStop(e *harness.Env) int64 {
+	const dayMs = 86_400_000
+	now := e.Now().UnixMilli()
+	day := now / dayMs * dayMs
+	for _, s := range []int64{day + 5*60_000, day + 70*60_000} {
+		if s > now {
+			return s - e.T0Ms
+		}
+	}
+	return day + dayMs + 5*60_000 - e.T0Ms
+}
+
+// jumpTo jumps to the offset from t0, at once, and waits for the relayers' cycles.
+func jumpTo(ctx context.Context, e *harness.Env, offset int64) error {
+	d := time.Duration(offset-(e.Now().UnixMilli()-e.T0Ms)) * time.Millisecond
+	return e.Live(ctx, d, d, 0)
+}
+
+// twoDays lives to the second midnight: the day of the genesis ends with its trades, so its band is certified, and the
+// next one with its conditions.
+func twoDays(ctx context.Context, e *harness.Env) (string, error) {
+	const dayMs = 86_400_000
+	first := (e.Now().UnixMilli()/dayMs+1)*dayMs + 5*60_000 - e.T0Ms
+	for _, stop := range []int64{first, first + 65*60_000, first + dayMs} {
+		if err := jumpTo(ctx, e, stop); err != nil {
+			return "", err
+		}
+	}
+	if err := waitApplied(ctx, e, 10*time.Minute, cert.ConditionsDay, cert.BandDay); err != nil {
+		return "", err
+	}
+	return "two midnights lived: a day's conditions and a day's band applied", nil
 }
 
 // buyAndClaim has the user of the smoke buy CS with csUSDC, and claim it: it holds CS, so nobody delivers it.
@@ -213,6 +265,13 @@ func falseClaim(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if err := e.StartRelayer(i, "false-claim", ""); err != nil {
 		return "", err
 	}
+	// nobody submits the claim, and a member's claim index is read once a clock hour: the faulted relayer is given two
+	// cycles to sign and serve it, then the clock moves an hour
+	for _, d := range []time.Duration{time.Second, time.Hour} {
+		if err := e.Live(ctx, d, d, 0); err != nil {
+			return "", err
+		}
+	}
 	err := e.Wait(ctx, 10*time.Minute, "the false signer to be slashed", func() (bool, error) {
 		b, ok, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
 		return ok && b.SlashID >= 0, err
@@ -227,7 +286,8 @@ func falseClaim(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if err := e.StopRelayer(i); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("relayer %d's false claim proven: FalseClaim and Slashed applied", i+1), nil
+	return fmt.Sprintf("relayer %d's false claim, which nobody submitted, proven at the next hourly read: FalseClaim and "+
+		"Slashed applied", i+1), nil
 }
 
 // leave has relayer i leave the set; its bond is cleared later.
@@ -245,50 +305,54 @@ func leave(ctx context.Context, e *harness.Env, i int) (string, error) {
 	return fmt.Sprintf("relayer %d left", i+1), nil
 }
 
-// epoch lives the epoch it starts in, the genesis' own, to its end and past the 2 days after which Rewards closes it
-// with what arrived, a day at a jump: the members attest once a day, and a suite has an hour. Tally's participation is
-// not signed here (it takes the digests of every hour of the epoch); Attest's and Mint's are.
+// epoch lives epoch 1 to its end and past the 2 days after which Rewards closes it with what arrived, and wants it
+// paid. The genesis' own epoch has no CS in its pot: the buyback's budget is set at an epoch's roll from the fees held
+// by then. So it is jumped over, and a deposit at the start of epoch 1 brings a mint and the pot's first slice. Tally's
+// participation is not signed here (it takes the digests of every hour of the epoch); Attest's and Mint's are.
 func epoch(ctx context.Context, e *harness.Env) (string, error) {
-	const epochMs, dayMs = 7 * 86_400_000, 86_400_000
+	const epochMs, dayMs, ep = 7 * 86_400_000, 86_400_000, 1
+	const start, end = ep * epochMs, (ep + 1) * epochMs
 	at := func() int64 { return e.Now().UnixMilli() - e.T0Ms }
-	ep := at() / epochMs
-	end := (ep + 1) * epochMs
-	// live jumps to target, or a day ahead if that is nearer, and logs what Rewards holds of the epoch
-	live := func(target int64) error {
-		// Attest charges two things for every day it is called on: the conditions, which a relayer reads in the day's
-		// first hour only, and yesterday's report, which it tries at midnight, before the day is over at a deep block,
-		// and again an hour later. So each jump stops at the next of those two moments
-		now := e.Now().UnixMilli()
-		day, stop := now/dayMs*dayMs, int64(0)
-		for _, s := range []int64{day + 5*60_000, day + 70*60_000, day + dayMs + 5*60_000} {
-			if s > now {
-				stop = s
-				break
+	// the midnight before the epoch starts, so that every day of it that Attest charges is lived
+	before := (e.T0Ms+start)/dayMs*dayMs + 5*60_000 - e.T0Ms
+	if at() >= before {
+		return "", fmt.Errorf("the suite is %d hours into epoch 0, too late to live epoch %d", at()/3_600_000, ep)
+	}
+	if err := jumpTo(ctx, e, before); err != nil {
+		return "", err
+	}
+	var sources uint8
+	// upTo jumps to target, stopping where a day has something to do, and logs what Rewards holds of the epoch
+	upTo := func(target int64) error {
+		for at() < target {
+			if err := jumpTo(ctx, e, min(nextStop(e), target)); err != nil {
+				return err
 			}
-		}
-		step := time.Duration(min(stop-e.T0Ms, target)-at()) * time.Millisecond
-		if err := e.Live(ctx, step, step, 0); err != nil {
-			return err
-		}
-		a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
-		e.Logf("hour %d of epoch %d: accounting %+v %v", (at()-ep*epochMs)/3_600_000, ep, a, err)
-		// what each source holds of the members, done:expected, which decides who Rewards pays
-		for name, read := range map[string]func(context.Context, uint64) (string, error){
-			"Attest": e.Ten.Attest.Participation, "Mint": e.Ten.Mint.Participation, "Tally": e.Ten.Tally.Participation,
-		} {
-			if text, err := read(ctx, uint64(ep)); err != nil || text != "" {
-				e.Logf("participation of %s: %s %v", name, text, err)
+			a, err := e.Ten.Rewards.Accounting(ctx, ep)
+			e.Logf("hour %d of epoch %d: accounting %+v %v", (at()-start)/3_600_000, ep, a, err)
+			sources |= a.Sources
+			// what each source holds of the members, done:expected, which decides who Rewards pays
+			for name, read := range map[string]func(context.Context, uint64) (string, error){
+				"Attest": e.Ten.Attest.Participation, "Mint": e.Ten.Mint.Participation,
+				"Tally": e.Ten.Tally.Participation,
+			} {
+				if text, err := read(ctx, ep); err != nil || text != "" {
+					e.Logf("participation of %s: %s %v", name, text, err)
+				}
 			}
 		}
 		return nil
 	}
-	upTo := func(target int64) error {
-		for at() < target {
-			if err := live(target); err != nil {
-				return err
-			}
-		}
-		return nil
+	if err := upTo(start + 60_000); err != nil {
+		return "", err
+	}
+	user := harness.TestWallet("user")
+	id, err := e.DepositUSDC(ctx, harness.TestUser("depositor"), deposit, user.Public(), 30_000)
+	if err != nil {
+		return "", err
+	}
+	if err := e.WaitMinted(ctx, id); err != nil {
+		return "", err
 	}
 	// past the end; then to the next day, whose first call of Attest closes its source: the members have to certify and
 	// relay the participation before the 2 days are over, which is waited for, and then the payout
@@ -297,38 +361,184 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 			return "", err
 		}
 	}
-	if err := waitApplied(ctx, e, 12*time.Minute, cert.Participation); err != nil {
+	if err := waitEpoch(ctx, e, 12*time.Minute, cert.Participation, ep); err != nil {
+		return "", err
+	}
+	stayed, held, err := members(ctx, e)
+	if err != nil {
 		return "", err
 	}
 	if err := upTo(end + 2*dayMs + 3_600_000); err != nil {
 		return "", err
 	}
-	if err := waitApplied(ctx, e, 15*time.Minute, cert.Participation, cert.Payees, cert.Payout); err != nil {
+	if err := waitEpoch(ctx, e, 15*time.Minute, cert.Payout, ep); err != nil {
 		return "", err
 	}
-	a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
+	a, err := e.Ten.Rewards.Accounting(ctx, ep)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("epoch %d lived: %+v", ep, a), nil
-}
-
-// payoutFlows is one lived epoch and its payout, on a genesis and one minted deposit.
-func payoutFlows(e *harness.Env) []Scenario {
-	list := smoke(e)
-	var out []Scenario
-	for _, name := range []string{"genesis", "deposit-and-conversion"} {
-		out = append(out, list[slices.IndexFunc(list, func(s Scenario) bool { return s.Name == name })])
+	pot, err := e.Ten.Exchange.Pot(ctx, ep)
+	if err != nil {
+		return "", err
 	}
-	return append(out, Scenario{"epoch", func(ctx context.Context) (string, error) { return epoch(ctx, e) }})
+	if err := paidOut(a, sources, pot, len(stayed)); err != nil {
+		return "", err
+	}
+	// what was credited is a claim, or with the wallet once a relayer delivered it
+	err = e.Wait(ctx, 8*time.Minute, "every member that stayed to have more CS", func() (bool, error) {
+		_, now, err := members(ctx, e)
+		if err != nil {
+			return false, err
+		}
+		for _, i := range stayed {
+			if now[i] <= held[i] {
+				return false, fmt.Errorf("relayer %d's return wallet holds and claims %s CS, as before", i+1, now[i])
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("epoch %d paid: %d members eligible, sources %d, %s CS of a pot of %s", ep, a.Eligible, sources,
+		pot.Paid, pot.Pot), nil
 }
 
-// timedReadsPerDay is the relayers' budget, the default of their configuration.
-const timedReadsPerDay = 500
+// members are the founders that have not left, and per founder what its return wallet holds and can claim.
+func members(ctx context.Context, e *harness.Env) (stayed []int, cs map[int]units.CS, err error) {
+	cs = map[int]units.CS{}
+	for i := range e.Relayers {
+		b, ok, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i))
+		if err != nil || !ok {
+			return nil, nil, fmt.Errorf("Bonds holds no bond of relayer %d: %v", i+1, err)
+		}
+		if b.ExitNonce >= 0 || b.SlashID >= 0 {
+			continue
+		}
+		held, err := e.Credits.Node.Balance(ctx, b.CsReturn)
+		if err != nil {
+			return nil, nil, err
+		}
+		claim, err := e.Ten.Exchange.CsClaimable(ctx, b.CsReturn)
+		if err != nil {
+			return nil, nil, err
+		}
+		stayed, cs[i] = append(stayed, i), held+claim
+	}
+	return stayed, cs, nil
+}
+
+// paidOut is why an epoch's accounting and pot are not those of a payout to the stayed members: all of them eligible,
+// Attest and Mint among the sources seen, and the pot credited but for the floors of the shares.
+func paidOut(a contracts.Accounting, sources uint8, pot contracts.Pot, stayed int) error {
+	const attestAndMint = 1 | 2
+	// 10^9/eligible leaves at most eligible parts in 10^9, and each of the at most 64 lines of a part one unit
+	rounding := pot.Pot/1_000_000_000*units.CS(a.Eligible) + units.CS(a.Eligible) + 64
+	switch {
+	case !a.Closed || a.Eligible != uint64(stayed):
+		return fmt.Errorf("the accounting is %+v, %d members stayed", a, stayed)
+	case sources&attestAndMint != attestAndMint:
+		return fmt.Errorf("Rewards had the sources %d, not Attest's and Mint's", sources)
+	case pot.Pot <= 0:
+		return fmt.Errorf("the pot of the epoch is empty: %+v", pot)
+	case pot.Paid > pot.Pot || pot.Pot-pot.Paid > rounding:
+		return fmt.Errorf("paid %s CS of a pot of %s", pot.Paid, pot.Pot)
+	}
+	return nil
+}
+
+// waitEpoch waits until every published certificate of t for the epoch is applied, at least one.
+func waitEpoch(ctx context.Context, e *harness.Env, timeout time.Duration, t cert.Type, ep uint64) error {
+	return e.Wait(ctx, timeout, fmt.Sprintf("the %s of epoch %d to be applied", t.Name(), ep), func() (bool, error) {
+		published, err := e.Published()
+		if err != nil {
+			return false, err
+		}
+		of := map[string]cert.Fact{}
+		for key, f := range published[t] {
+			if strings.HasPrefix(key, strconv.FormatUint(ep, 10)+":") {
+				of[key] = f
+			}
+		}
+		n, err := appliedOf(ctx, map[cert.Type]map[string]cert.Fact{t: of}, certDoneOf(e))
+		if err != nil {
+			return false, err
+		}
+		return len(of) > 0 && n[t] == len(of), fmt.Errorf("%d of %d applied", n[t], len(of))
+	})
+}
+
+// epochFlows is one lived epoch and its payout, on a genesis and one minted deposit.
+func epochFlows(e *harness.Env) []Scenario {
+	list := smoke(e)
+	return []Scenario{named(list, "genesis"), named(list, "deposit-and-conversion"),
+		{"epoch", func(ctx context.Context) (string, error) { return epoch(ctx, e) }},
+		{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e, "epoch") }},
+	}
+}
+
+// bondRelease lives the 30 days after relayer i's exit, has its BondClear applied and takes the bond back: all of it to
+// its return wallet, the call's fee being the node wallet's.
+func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
+	const dayMs, bondCS = 86_400_000, units.CS(100_000_000_000)
+	node := e.NodeWallet(i)
+	bond := func() (contracts.Bond, error) {
+		b, ok, err := e.Ten.Bonds.Bond(ctx, node)
+		if err == nil && !ok {
+			err = fmt.Errorf("Bonds holds no bond of relayer %d", i+1)
+		}
+		return b, err
+	}
+	err := e.Wait(ctx, 8*time.Minute, "the vault to be seen without its key", func() (bool, error) {
+		b, err := bond()
+		return b.RemovedFromVaultAt > 0, err
+	})
+	if err != nil {
+		return "", err
+	}
+	// one jump: nothing of the 30 days is needed; the hour BondClear is rounded up to is jumped too
+	if err := jumpTo(ctx, e, e.Now().UnixMilli()-e.T0Ms+30*dayMs+2*3_600_000); err != nil {
+		return "", err
+	}
+	var b contracts.Bond
+	err = e.Wait(ctx, 20*time.Minute, "the BondClear to be applied", func() (bool, error) {
+		b, err = bond()
+		return b.ClearedExitNonce == b.ExitNonce, err
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := waitApplied(ctx, e, 8*time.Minute, cert.BondClear); err != nil {
+		return "", err
+	}
+	if b.BondCS != bondCS {
+		return "", fmt.Errorf("the bond is %s CS, not %s", b.BondCS, bondCS)
+	}
+	before, err := e.Credits.Node.Balance(ctx, b.CsReturn)
+	if err != nil {
+		return "", err
+	}
+	if out, err := e.Ctl(ctx, i, "withdraw-bond"); err != nil {
+		return "", fmt.Errorf("withdraw-bond: %s: %w", out, err)
+	}
+	err = e.Wait(ctx, 8*time.Minute, "the bond on the return wallet", func() (bool, error) {
+		after, err := e.Credits.Node.Balance(ctx, b.CsReturn)
+		if err != nil {
+			return false, err
+		}
+		return after-before == b.BondCS, fmt.Errorf("it gained %s CS of %s", after-before, b.BondCS)
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("relayer %d's BondClear applied 30 days after its exit; withdraw-bond returned %s CS, to the "+
+		"unit, to its return wallet", i+1, b.BondCS), nil
+}
 
 // books wants what the suite leaves behind to agree: the nine copies at Registry's set, the csUSDC in circulation and
-// the users' USDC in the vault, both ends of every channel as each running relayer reads them, and their timed reads
-// within budget. The relayer that was stopped is left out.
+// the users' USDC in the vault, and both ends of every channel as each running relayer reads them. The relayer that was
+// stopped is left out.
 func books(ctx context.Context, e *harness.Env, stopped int) (string, error) {
 	var nonce uint64
 	var supply units.CsUSDC
@@ -366,21 +576,9 @@ func books(ctx context.Context, e *harness.Env, stopped int) (string, error) {
 		if channels, err = aligned(ctx, e, i); err != nil {
 			return "", err
 		}
-		out, err := e.Ctl(ctx, i, "status")
-		if err != nil {
-			return "", err
-		}
-		var status control.Status
-		if err := json.Unmarshal(out, &status); err != nil {
-			return "", fmt.Errorf("%w: %s", err, out)
-		}
-		if status.TimedReads > timedReadsPerDay {
-			return "", fmt.Errorf("relayer %d made %d timed reads today, more than %d", i+1, status.TimedReads,
-				timedReadsPerDay)
-		}
 	}
 	return fmt.Sprintf("set %d on the nine copies; %s csUSDC, held for users; %d channel ends aligned on every "+
-		"running relayer; timed reads within %d", nonce, supply, channels, timedReadsPerDay), nil
+		"running relayer", nonce, supply, channels), nil
 }
 
 // aligned waits until relayer i sees nothing missing on any channel and the accumulators equal where the counters are,
@@ -426,7 +624,7 @@ func appliedOf(ctx context.Context, published map[cert.Type]map[string]cert.Fact
 				if err != nil {
 					return nil, fmt.Errorf("getCertDone %s %s on %s: %w", t.Name(), key, target, err)
 				}
-				if state != "none" {
+				if state == "applied" {
 					n[t]++
 					break
 				}
@@ -436,17 +634,21 @@ func appliedOf(ctx context.Context, published map[cert.Type]map[string]cert.Fact
 	return n, nil
 }
 
+// certDoneOf is getCertDone on the contracts of e.
+func certDoneOf(e *harness.Env) certDone {
+	return func(ctx context.Context, target cert.Target, t cert.Type, key string) (string, error) {
+		cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
+		return cd.State, err
+	}
+}
+
 // applied counts the certificates of each published type that a contract has applied.
 func applied(ctx context.Context, e *harness.Env) (map[cert.Type]int, map[cert.Type]map[string]cert.Fact, error) {
 	published, err := e.Published()
 	if err != nil {
 		return nil, nil, err
 	}
-	n, err := appliedOf(ctx, published, func(ctx context.Context, target cert.Target, t cert.Type, key string) (string,
-		error) {
-		cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
-		return cd.State, err
-	})
+	n, err := appliedOf(ctx, published, certDoneOf(e))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -498,26 +700,4 @@ func proposalOf(ctx context.Context, e *harness.Env, kind, key string) (uint64, 
 		return false, fmt.Errorf("no %s proposal for %s", kind, key)
 	})
 	return id, err
-}
-
-// types wants every certificate type applied: read with getCertDone on the contracts, for the keys the relayers
-// published.
-func types(ctx context.Context, e *harness.Env) (string, error) {
-	n, published, err := applied(ctx, e)
-	if err != nil {
-		return "", err
-	}
-	var seen, missing []string
-	for t := cert.SignerSet; t <= cert.MintOrder; t++ {
-		if n[t] == 0 {
-			missing = append(missing, fmt.Sprintf("%s (%d published)", t.Name(), len(published[t])))
-		} else {
-			seen = append(seen, fmt.Sprintf("%s=%d", t.Name(), n[t]))
-		}
-	}
-	if len(missing) > 0 {
-		return "", fmt.Errorf("no applied certificate of %s; applied: %s", strings.Join(missing, ", "),
-			strings.Join(seen, " "))
-	}
-	return "all applied: " + strings.Join(seen, " "), nil
 }

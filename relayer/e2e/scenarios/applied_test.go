@@ -41,3 +41,15 @@ func TestAppliedAsksTheTargetsOfEachCertificate(t *testing.T) {
 		t.Error("an error of a type's own target is not returned:", err)
 	}
 }
+
+// An entry that waits, or a certificate a later one replaced, is not applied.
+func TestOnlyAnAppliedCertificateCounts(t *testing.T) {
+	published := map[cert.Type]map[string]cert.Fact{cert.ExchangeCredit: {"3": {Type: cert.ExchangeCredit}}}
+	for _, state := range []string{"none", "pending", "late", "received", "stale"} {
+		n, err := appliedOf(context.Background(), published,
+			func(context.Context, cert.Target, cert.Type, string) (string, error) { return state, nil })
+		if err != nil || n[cert.ExchangeCredit] != 0 {
+			t.Errorf("%s counted as applied: %d %v", state, n[cert.ExchangeCredit], err)
+		}
+	}
+}

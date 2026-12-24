@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -38,6 +39,7 @@ func TestDashboardRendersStatus(t *testing.T) {
 	x.fake.PendingV = control.Pending{Certificates: []control.PendingCert{{Type: "Burn", Key: "120\u202e",
 		Targets: []control.PendingTarget{{Target: "Custody", Signers: 2, Need: 5, State: "collecting"}}}}}
 	c := x.login(t)
+	c.read(t)
 	w := c.get("/")
 	if w.Code != http.StatusOK {
 		t.Fatal(w.Code, w.Body)
@@ -134,6 +136,7 @@ func TestVoteButtonPreparesThenExecutes(t *testing.T) {
 	x := newBox(t)
 	x.fake.PendingV = control.Pending{Applications: []control.Application{{ID: 4}}}
 	c := x.login(t)
+	c.read(t)
 	forms := formsOf(c.get("/governance").Body.String(), "vote-application")
 	if len(forms) != 2 || forms[0]["id"] != "4" || forms[0]["vote"] != "yes" || forms[1]["vote"] != "no" {
 		t.Fatal(forms)
@@ -327,6 +330,7 @@ func TestForms(t *testing.T) {
 	x := newBox(t)
 	full(x)
 	c := x.login(t)
+	c.read(t)
 	seen := map[string]bool{}
 	for _, p := range []string{"/", "/channels", "/governance", "/pause", "/cs", "/exit"} {
 		body := c.get(p).Body.String()
@@ -335,6 +339,10 @@ func TestForms(t *testing.T) {
 		}
 		if strings.Contains(body, "checked") {
 			t.Error("something is on by default on", p)
+		}
+		// nor may a browser fill a form again after a reload
+		if n := strings.Count(body, `class="op"`); n != strings.Count(body, `class="op" method="post" action="#" autocomplete="off"`) {
+			t.Error("a form that a browser may fill on", p)
 		}
 	}
 	for _, kind := range console.Operations() {
@@ -478,6 +486,7 @@ func TestPagesHideAddressesOfErrors(t *testing.T) {
 	x.fake.PendingV.Unread = []string{err}
 	x.fake.PendingV.Certificates = []control.PendingCert{{Type: "Burn", Targets: []control.PendingTarget{{State: err}}}}
 	c := x.login(t)
+	c.read(t)
 	for _, p := range []string{"/", "/channels", "/governance", "/pause", "/cs", "/exit"} {
 		body := c.get(p).Body.String()
 		if strings.Contains(body, "SECRETKEY") {
@@ -486,5 +495,56 @@ func TestPagesHideAddressesOfErrors(t *testing.T) {
 	}
 	if body := c.get("/").Body.String(); !strings.Contains(body, "dial tcp: refused") {
 		t.Fatal("the rest of the error is gone")
+	}
+}
+
+// The number to type goes to the browser as text: JavaScript rounds a number above 2^53.
+func TestTheNumberToTypeIsText(t *testing.T) {
+	x := newBox(t)
+	c := x.login(t)
+	const id = "9223372036854775809"
+	body, _ := json.Marshal(map[string]any{"Kind": "accept-incident",
+		"Fields": map[string]string{"check": "unknown-claim", "id": id, "reason": "read"}})
+	w := c.api("/api/prepare", string(body))
+	var in struct{ Typed string }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &in) != nil || in.Typed != id {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+// Serve ends once the requests under way have ended, so that none starts on a relayer that is closing.
+func TestServeWaitsForRunningRequests(t *testing.T) {
+	x := newBox(t)
+	held, release := make(chan struct{}), make(chan struct{})
+	x.api.onStatus = func(int) {
+		close(held)
+		<-release
+	}
+	c := x.login(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- x.s.Serve(ctx) }()
+	go func() {
+		r, _ := http.NewRequest("GET", "http://"+x.s.Addr()+"/", nil)
+		r.Header.Set("Cookie", strings.Replace(c.cookie, "console_8547", "console_"+x.s.Addr()[strings.LastIndex(x.s.Addr(), ":")+1:], 1))
+		if resp, err := http.DefaultClient.Do(r); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-held
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("ended with a request under way")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not end")
 	}
 }

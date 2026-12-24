@@ -2,9 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash, createHmac } from 'node:crypto';
 
 const source = readFileSync(new URL('./console.js', import.meta.url), 'utf8');
-const { confirmText, requestTypedSignature, resultText, post, signIn } =
+const { confirmText, requestTypedSignature, resultText, post, signIn, ownPage } =
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const SIGNER = '0xAbCd000000000000000000000000000000000001';
@@ -88,22 +89,68 @@ const console_ = (status, body) => {
   return { calls, send };
 };
 
-test('a change carries the secret of the tab, and a tab without one sends nothing', async () => {
-  const c = console_(200, { ID: 'p1' });
+const SECRET = 'ab'.repeat(32);
+const mac = (...parts) => createHmac('sha256', SECRET).update(parts.join('\n')).digest('hex');
+const sha = (data) => createHash('sha256').update(data).digest('hex');
+
+// the console itself, or (sign false) a program that took its port
+const genuine = (status, body, sign = true) => {
+  const calls = [];
+  const send = async (path, init) => {
+    calls.push({ path, ...init });
+    const bytes = new TextEncoder().encode(body);
+    let proof = null;
+    if (sign) {
+      proof = init.method === 'POST'
+        ? mac('response', init.headers['X-Console-Nonce'], String(status), sha(bytes))
+        : `${'0'.repeat(64)},${mac('page', path, init.headers['X-Console-Challenge'], sha(bytes))}`;
+    }
+    return { ok: status < 300, status, headers: { get: () => proof }, arrayBuffer: async () => bytes.buffer };
+  };
+  return { calls, send };
+};
+
+test('a change is signed with the tab\'s secret, which is never sent', async () => {
+  const c = genuine(200, '{"ID":"p1"}');
   await assert.rejects(post(c.send, tab(), '/api/prepare', {}), (e) => e.needToken === true);
   assert.equal(c.calls.length, 0);
-  await post(c.send, tab({ 'console-secret': 'abc' }), '/api/prepare', { Kind: 'x' });
-  assert.equal(c.calls[0].headers['X-Console-Secret'], 'abc');
-  assert.ok(!c.calls[0].path.includes('abc') && !c.calls[0].body.includes('abc'));
+  assert.deepEqual(await post(c.send, tab({ 'console-secret': SECRET }), '/api/prepare', { Kind: 'x' }), { ID: 'p1' });
+  const sent = c.calls[0];
+  assert.equal(sent.headers['X-Console-Proof'],
+    mac('request', '/api/prepare', sent.headers['X-Console-Nonce'], sha(sent.body)));
+  assert.match(sent.headers['X-Console-Nonce'], /^[0-9a-f]{32}$/);
+  assert.ok(!JSON.stringify(sent).includes(SECRET));
+  await post(c.send, tab({ 'console-secret': SECRET }), '/api/prepare', { Kind: 'x' });
+  assert.notEqual(c.calls[1].headers['X-Console-Nonce'], sent.headers['X-Console-Nonce']);
+});
+
+test('an answer that the console did not sign is not believed', async () => {
+  const storage = tab({ 'console-secret': SECRET });
+  await assert.rejects(post(genuine(200, '{"ID":"p1"}', false).send, storage, '/api/prepare', {}), /not signed/);
 });
 
 test('a refused secret is dropped and the token asked for again', async () => {
   for (const status of [401, 403]) {
-    const storage = tab({ 'console-secret': 'old' });
-    await assert.rejects(post(console_(status, { Error: 'no' }).send, storage, '/api/prepare', {}),
+    const storage = tab({ 'console-secret': SECRET });
+    await assert.rejects(post(genuine(status, '{"Error":"no"}', false).send, storage, '/api/prepare', {}),
       (e) => e.needToken === true);
     assert.equal(storage.getItem('console-secret'), null);
   }
+});
+
+test('a page is taken only from the console itself', async () => {
+  const storage = tab({ 'console-secret': SECRET });
+  const c = genuine(200, '<main>x</main>');
+  assert.equal(await ownPage(c.send, storage, '/'), '<main>x</main>');
+  assert.equal(c.calls[0].redirect, 'manual');
+  assert.ok(!JSON.stringify(c.calls[0]).includes(SECRET));
+  for (const other of [genuine(200, '<main>x</main>', false), genuine(303, '')]) {
+    await assert.rejects(ownPage(other.send, storage, '/'));
+  }
+  const none = genuine(200, '<main>x</main>');
+  await assert.rejects(ownPage(none.send, tab(), '/'));
+  assert.equal(none.calls.length, 0);
+  assert.ok(!source.includes('location.reload') && !source.includes('Op.ID'));
 });
 
 test('signing in keeps the secret in the tab\'s storage only', async () => {

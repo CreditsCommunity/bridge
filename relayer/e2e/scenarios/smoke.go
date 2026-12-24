@@ -41,7 +41,16 @@ func smoke(e *harness.Env) []Scenario {
 				return "", fmt.Errorf("Registry is in %q, not Normal: %v", state, err)
 			}
 			g, _, err := e.Ten.Registry.Genesis(ctx)
-			return fmt.Sprintf("Registry is Normal; the ten hold the genesis %x", g), err
+			if err != nil || e.Network() {
+				return fmt.Sprintf("Registry is Normal; the ten hold the genesis %x", g), err
+			}
+			rows, err := e.BootstrapRows(ctx)
+			if err != nil || rows != len(e.Relayers) {
+				return "", fmt.Errorf("Registry took the BootstrapConditions of %d of %d founders: %v", rows,
+					len(e.Relayers), err)
+			}
+			return fmt.Sprintf("Registry is Normal; the ten hold the genesis %x; each of the %d founders' relayers sent "+
+				"its own BootstrapConditions and Registry took it", g, rows), nil
 		}},
 		{"ctl", func(ctx context.Context) (string, error) { return operator(ctx, e) }},
 		{"deposit-and-conversion", func(ctx context.Context) (string, error) {

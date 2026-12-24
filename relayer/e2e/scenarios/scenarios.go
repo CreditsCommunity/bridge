@@ -44,14 +44,18 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 		return smoke(env), nil
 	case "flows":
 		return flows(env), nil
+	case "votes":
+		return votesFlows(env), nil
 	case "epoch":
 		return epochFlows(env), nil
-	case "payout":
-		return payoutFlows(env), nil
+	case "release":
+		return releaseFlows(env), nil
 	case "faults":
 		return faultsSuite(env), nil
 	case "faults-chain":
-		return chainFaultsSuite(env), nil
+		// its digest divergence raises the one RelayerFlag of the suites
+		return append(chainFaultsSuite(env), Scenario{"certificate-types",
+			func(ctx context.Context) (string, error) { return types(ctx, env, "faults-chain") }}), nil
 	case "recovery":
 		return recoverySuite(env), nil
 	case "operator":
@@ -79,7 +83,7 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 	case "network-smoke":
 		return networkSmoke(env), nil
 	}
-	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, epoch, payout, operator, faults, faults-chain, recovery and load", name)
+	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, votes, epoch, release, operator, faults, faults-chain, recovery and load", name)
 }
 
 // Run runs the scenarios in order; those after a failed one are not run, since they would stand on a state that is not

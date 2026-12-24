@@ -302,6 +302,59 @@ func TestWatchOnlyWatchdogSendsNoPause(t *testing.T) {
 	}
 }
 
+// beforeJoin is a Token whose set does not have node until joined.
+type beforeJoin struct {
+	contracts.Token
+	node   [32]byte
+	joined *atomic.Bool
+}
+
+func (c beforeJoin) CopySet(ctx context.Context, i int64) (contracts.CopySet, error) {
+	s, err := c.Token.CopySet(ctx, i)
+	if !c.joined.Load() {
+		s.Members = slices.DeleteFunc(slices.Clone(s.Members), func(m cert.Member) bool { return m.NodeWallet == c.node })
+	}
+	return s, err
+}
+
+// unreadBonds is a Bonds whose set cannot be read once broken: no Refresh ends then.
+type unreadBonds struct {
+	contracts.Bonds
+	broken *atomic.Bool
+}
+
+func (c unreadBonds) CopySet(ctx context.Context, i int64) (contracts.CopySet, error) {
+	if c.broken.Load() {
+		return contracts.CopySet{}, errors.New("no answer")
+	}
+	return c.Bonds.CopySet(ctx, i)
+}
+
+// A relayer that joined Token's set after the last values that could be read sends its critical pause: what an earlier
+// cycle read of the set holds nothing back. One that this cycle's set does not have sends none.
+func TestCriticalPauseDoesNotGoByAnOldSet(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	_, d := claimed(t, g)
+	x, sent, joined := g.Nodes[0], new(atomic.Int32), new(atomic.Bool)
+	x.change = func(d *relayer.Deps) {
+		d.GuardTen = d.Ten
+		d.GuardTen.Token = beforeJoin{countPauses{d.Ten.Token, sent}, d.NodeWallet, joined}
+		d.GuardTen.Bonds = unreadBonds{d.Ten.Bonds, joined}
+	}
+	x.restart(t)
+	g.W.ForceMintConflict(d)
+	x.cycles(t, 6)
+	if sent.Load() != 0 {
+		t.Fatal("a pause Token refuses was sent")
+	}
+	joined.Store(true)
+	x.cycle(t)
+	if sent.Load() == 0 {
+		t.Fatal("no pause after the join", x.r.Alarms(), x.logs.String())
+	}
+}
+
 // A post of ours over another fact than the one stored says that the store is not all this relayer signed.
 func TestPostOverAnotherFactMarksTheStore(t *testing.T) {
 	t.Parallel()

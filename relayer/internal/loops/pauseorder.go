@@ -226,7 +226,8 @@ func (e *Env) vaultRank(ctx context.Context, paused bool, block, now uint64, nee
 // state Refresh read this cycle, so that a waiting rank reads nothing that a pause reads. A mint mismatch renews in the
 // last hour of the full level.
 func (e *Env) tokenTurn(ctx context.Context, critical, mismatch bool, now int64) bool {
-	// Token refuses the pause of one that is not in its set
+	// Token refuses the pause of one that is not in its set. The view is of this cycle or empty: after a Refresh that
+	// failed no set holds a pause back
 	if m := e.View.Copies[cert.TargetToken].Members; len(m) > 0 &&
 		!slices.ContainsFunc(m, func(x cert.Member) bool { return x.NodeWallet == e.Self.NodeWallet }) {
 		return false

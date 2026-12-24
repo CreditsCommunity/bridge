@@ -118,6 +118,7 @@ func (r *Relayer) recover(ctx context.Context) error {
 
 	// the pause for a removed burn does not wait for the posts
 	e := r.newEnv("recover", r.d.GuardTen)
+	e.Rotated = len(r.former) > 0
 	if err := e.Refresh(ctx); err != nil {
 		r.log.Warn("restart: values not read", "error", err)
 	}

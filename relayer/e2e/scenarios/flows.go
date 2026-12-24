@@ -491,6 +491,11 @@ func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
 		}
 		return b, err
 	}
+	// Bonds learns that the vault holds the set without it from a vault view, one an hour: the clock is moved past the
+	// next ones
+	if err := e.Live(ctx, 2*time.Hour, time.Hour, 0); err != nil {
+		return "", err
+	}
 	err := e.Wait(ctx, 8*time.Minute, "the vault to be seen without its key", func() (bool, error) {
 		b, err := bond()
 		return b.RemovedFromVaultAt > 0, err

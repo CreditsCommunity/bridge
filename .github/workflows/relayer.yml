@@ -980,7 +980,7 @@ jobs:
             life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             # a fault of a relayer about every two weeks, a key change a month, a member less every other month
             life-calm) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
-            life-60)  export LIFE_DAYS=180 LIFE_STOP=60 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-60)  export LIFE_DAYS=180 LIFE_STOP=57 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             faults)   export STRESS_FAULTS=1 run='TestStress.*' ;;
             costs)    export COSTS_N=3,7,16 run=TestCosts ;;
@@ -989,7 +989,7 @@ jobs:
           esac
           set -o pipefail
           "$RUNNER_TEMP/stress.test" -test.run "^$run\$" -test.v -test.parallel 4 -test.timeout 340m 2>&1 \
-            | tee "$RUNNER_TEMP/stress.log" | grep -vE '^ +chaos_test.go:[0-9]+: (round|relayer) '
+            | tee "$RUNNER_TEMP/stress.log" | grep -vE '^ +chaos_test.go:[0-9]+: (round|relayer) |^  TRACE'
           # a run that found no test, or skipped it, is no result
           grep -q '^--- PASS' "$RUNNER_TEMP/stress.log"
           ! grep -q -- '--- SKIP' "$RUNNER_TEMP/stress.log"

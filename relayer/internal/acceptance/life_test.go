@@ -23,7 +23,9 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
 type life struct {
@@ -382,9 +384,43 @@ type ledger struct {
 	said        map[string]int
 	lines       []string
 	paid, owed  int
+	traced      int
 }
 
 var numbers = regexp.MustCompile(`[0-9a-fA-Fx]{6,}|time=[^ ]+ |[0-9]+(\.[0-9]+)?(ms|s) `)
+
+// trace says of each relayer what it holds of the band of day and of the payout of epoch ep.
+func (l *life) trace(day int64, ep uint64) {
+	m, err := l.W.Exchange(0).Market(ctx)
+	l.t.Logf("  TRACE held band %+v (%v)", m, err)
+	set, err := l.W.Exchange(0).CopySet(ctx, -1)
+	l.t.Logf("  TRACE Exchange's set: %d members, nonce %d (%v)", len(set.Members), set.Nonce, err)
+	for _, r := range l.W.Relays(cert.BandDay) {
+		if n, _ := strconv.ParseInt(r.Key, 10, 64); n >= day-1 {
+			l.t.Logf("  TRACE relay %+v", r)
+		}
+	}
+	for i, x := range l.N {
+		if !x.up {
+			l.t.Logf("  TRACE relayer %d: down", i)
+			continue
+		}
+		line := fmt.Sprintf("  TRACE relayer %d: watchdog ok %v, watch-only %v", i, x.r.Verdict(), x.alarm(relayer.AlarmWatchOnly))
+		cur, err := x.st.Cursor(store.CurBandDay)
+		line += fmt.Sprintf(", band cursor %d (%v)", cur, err)
+		for _, k := range []struct {
+			t   cert.Type
+			key string
+		}{{cert.BandDay, strconv.FormatInt(day-1, 10)}, {cert.BandDay, strconv.FormatInt(day, 10)}, {cert.Payout, strconv.FormatUint(ep, 10) + ":0"}} {
+			rec, ok, err := x.st.Cert(k.t, k.key)
+			rel, sent, _ := x.st.RelayState(k.t, k.key, cert.TargetExchange)
+			line += fmt.Sprintf("; %s %s signed %v hash %x fields %s relay %v %+v (%v)", k.t.Name(), k.key, ok && rec.Sig != ([65]byte{}),
+				rec.Hash[:3], rec.Fields, sent, rel, err)
+		}
+		l.t.Log(line)
+		l.t.Logf("  TRACE relayer %d alarms %v; last lines: %.1500s", i, x.r.Alarms(), x.logs.tail(6))
+	}
+}
 
 func (l *life) book() {
 	b := &l.ledger
@@ -430,6 +466,9 @@ func (l *life) book() {
 		if !held {
 			l.t.Logf("LEDGER life day %d: no band of day %d, %d of 24 hours stopped, %d active", l.day, b.day, b.up[b.day], len(l.active()))
 			say()
+			if b.traced++; b.traced <= 4 {
+				l.trace(b.day, uint64(max(week-1, 0)))
+			}
 		}
 		b.day, b.said = day, map[string]int{}
 	}

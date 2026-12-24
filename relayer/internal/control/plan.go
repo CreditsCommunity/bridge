@@ -1034,7 +1034,7 @@ func (s *Service) leave(ctx context.Context, e *loops.Env, p *prepared) error {
 		p.warn("the set would fall below 2 members: Registry refuses")
 	}
 	if noSig {
-		p.warn("without the wallet's signature Registry takes a leave only after 90 days of inactivity")
+		p.warn("without the wallet's signature Registry takes a leave only after 180 days of inactivity")
 	} else {
 		if err := p.typed(eip712.BindDomain(chainID(e)), eip712.Leave{NodeWallet: node, ChainID: chainID(e),
 			CreditsContract: bridge, Nonce: nonce}, rec.EvmWallet); err != nil {

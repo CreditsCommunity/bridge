@@ -47,6 +47,14 @@
    "args": "",
    "seeds": "0",
    "steps": "0"
+  },
+  {
+   "name": "spam",
+   "executor": "official",
+   "path": "test_spam.py",
+   "args": "",
+   "seeds": "0",
+   "steps": "0"
   }
  ],
  "vault": [

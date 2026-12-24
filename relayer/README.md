@@ -743,7 +743,8 @@ Referrer-Policy: no-referrer
 
 The vault, chain id and Registry key come only from the page's configuration; the signer set, threshold,
 `migrationTime` and `claimed` come from the vault through the wallet. A relayer's files are only data: a claim is
-shown once at least `threshold()` current signers signed that very claim. Each fetch is limited to 5 s and
+shown once at least `threshold()` current signers signed that very claim. A withdrawal record is unsigned: it
+stops the claim only when `threshold()` current signers publish it beside their claim signatures. Each fetch is limited to 5 s and
 64 KiB, over `https` only.
 
 Test with Node 20: `node --test relayer/claimpage/`. `claimpage/vendor/` is `dist/ethers.umd.min.js` and

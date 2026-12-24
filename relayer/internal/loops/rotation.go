@@ -193,10 +193,11 @@ func (e *Env) resignClaims(ctx context.Context, next uint64, over func() bool) e
 	}
 	var errs []error
 	var again []uint64
+	buckets := map[uint64][]contracts.Withdrawal{}
 	n := 0
 	for ; n < len(e.resign) && (n == 0 || !over()); n++ {
 		id := e.resign[n]
-		done, err := e.resignClaim(ctx, id, next)
+		done, err := e.resignClaim(ctx, id, next, buckets, over)
 		if err = ignoreWait(err); err != nil {
 			errs = append(errs, err)
 		}
@@ -208,7 +209,9 @@ func (e *Env) resignClaims(ctx context.Context, next uint64, over func() bool) e
 	return errors.Join(errs...)
 }
 
-func (e *Env) resignClaim(ctx context.Context, id, next uint64) (done bool, err error) {
+// resignClaim signs the stored claim of id again; buckets are those already proven in this step.
+func (e *Env) resignClaim(ctx context.Context, id, next uint64, buckets map[uint64][]contracts.Withdrawal,
+	over func() bool) (done bool, err error) {
 	if done, err := e.myClaimFile(id); done || err != nil {
 		return done, err
 	}
@@ -219,7 +222,7 @@ func (e *Env) resignClaim(ctx context.Context, id, next uint64) (done bool, err 
 		e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", id, "error", why)
 		return false, nil
 	}
-	c, ok, err := e.ownClaim(id)
+	_, ok, err := e.ownClaim(id)
 	if errors.Is(err, store.ErrCorrupt) {
 		return conflict(err)
 	}
@@ -252,11 +255,13 @@ func (e *Env) resignClaim(ctx context.Context, id, next uint64) (done bool, err 
 		}
 		return done, err
 	}
-	// Custody compacted it after it was signed. One taken back from a file has no block: the scan finds it.
-	if len(signed.BlockHash) == 0 || e.View.TokenPause.Kind == tokenPauseSingle &&
-		(c.Kind != 0 || !c.Amount.IsInt64() || c.Amount.Int64() >= delayThreshold) {
-		return false, nil
+	// compacted: proven by its bucket's root, as a first signature. withdrawal refuses it if the stored claim is another
+	if done, err = e.oldWithdrawal(ctx, id, buckets, over); !done && err == nil {
+		e.log().Info("claim of a former key waits", "withdrawalId", id,
+			"why", "its root is not proven yet, or a pause holds it back")
 	}
-	err = e.publishClaim(c, signed.Seq, signed.BlockHash, true)
-	return err == nil, err
+	if done && err == nil {
+		err = e.Store.DeleteReport(seenWithdrawal(id))
+	}
+	return done, err
 }

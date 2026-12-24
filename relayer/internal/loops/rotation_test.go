@@ -23,7 +23,9 @@ func (c *cluster) restartWith(t *testing.T, i int) common.Address {
 	t.Helper()
 	key := newKey(t)
 	c.W.Identities[i].Signer = key
+	records := c.Envs[i].L.Records
 	c.Envs[i].start(t)
+	c.Envs[i].L.Records = records
 	return key.Address()
 }
 

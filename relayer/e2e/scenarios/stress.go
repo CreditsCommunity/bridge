@@ -143,7 +143,42 @@ func (s *stress) list(rest ...Scenario) []Scenario {
 	return append(list,
 		Scenario{"balanced", s.balanced},
 		Scenario{"relayers", s.well},
+		Scenario{"getters", s.getters},
 	)
+}
+
+// getters stops the relayers and times reads of the contracts as they now are, on a node with nothing else to do: what
+// a relayer's own node spends on each.
+func (s *stress) getters(ctx context.Context) (string, error) {
+	for _, i := range s.e.RunningRelayers() {
+		if err := s.e.StopRelayer(i); err != nil {
+			return "", err
+		}
+	}
+	ten := s.e.Ten
+	ms := map[string]float64{}
+	for _, g := range []struct {
+		name string
+		get  func() error
+	}{
+		{"Mint.MintRecord", func() error { _, err := ten.Mint.MintRecord(ctx, 0); return err }},
+		{"Token.TotalSupply", func() error { _, err := ten.Token.TotalSupply(ctx); return err }},
+		{"Custody.Withdrawal", func() error { _, _, err := ten.Custody.Withdrawal(ctx, 0); return err }},
+		{"Bonds.Bond", func() error { _, _, err := ten.Bonds.Bond(ctx, s.e.NodeWallet(0)); return err }},
+	} {
+		var took []time.Duration
+		for range 21 {
+			begun := time.Now()
+			if err := g.get(); err != nil {
+				return "", fmt.Errorf("%s: %w", g.name, err)
+			}
+			took = append(took, time.Since(begun))
+		}
+		slices.Sort(took)
+		ms[g.name] = float64(took[10].Microseconds()) / 1000
+	}
+	s.e.Facts["quietGetterMs"] = ms
+	return fmt.Sprintf("median ms of a getter on a quiet node: %v", ms), nil
 }
 
 // stressLoad is a wave for each n: n deposits seen together by relayers that start, then n deposits, n withdrawals and

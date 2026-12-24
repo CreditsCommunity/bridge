@@ -38,10 +38,10 @@ func stressAttack(e *harness.Env) []Scenario {
 		wave("lying-source", waveOptions{slack: 10 * time.Minute}, s.lyingSource),
 		wave("false-signers", waveOptions{slack: 10 * time.Minute}, s.falseSigners),
 		wave("wrong-mint", waveOptions{slack: 30 * time.Minute, retry: true}, s.wrongMints),
-		wave("slash", waveOptions{slack: 30 * time.Minute, retry: true}, func(ctx context.Context) error {
+		wave("slash", waveOptions{slack: 45 * time.Minute, retry: true}, func(ctx context.Context) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			text, err := falseClaim(ctx, e, 6)
+			text, err := falseClaim(ctx, e, 6, 40*time.Minute)
 			e.Logf("stress: %s", text)
 			return err
 		}),

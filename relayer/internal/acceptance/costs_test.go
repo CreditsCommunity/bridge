@@ -108,10 +108,16 @@ func (c *costs) print(from, to int64) {
 		c.what, float64(calls)/n, float64(refused)/n, float64(reads)/n, paid/n, least, most, paid, c.vault)
 }
 
-// midnight goes to the first minute of the next UTC day.
+// midnight goes to the start of a UTC day, its last hour before it lived, so that nothing of before is left to do.
 func (c *costs) midnight() int64 {
 	now := c.W.Clock.Now().UTC()
-	c.jump(now.Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(now))
+	day := now.Truncate(24 * time.Hour).Add(24 * time.Hour)
+	if d := day.Add(-65 * time.Minute).Sub(now); d > 0 {
+		c.jump(d)
+	}
+	for c.W.Clock.Now().Before(day) {
+		c.step()
+	}
 	return c.W.NowMs()
 }
 

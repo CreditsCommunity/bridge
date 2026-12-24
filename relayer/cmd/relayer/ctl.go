@@ -694,14 +694,27 @@ func (r *ctlRun) pending() (int, error) {
 	return exitDone, nil
 }
 
-// bootstrapWait says whom activateBootstrap waits for.
+// bootstrapWait says why activateBootstrap is not sent.
 func (r *ctlRun) bootstrapWait(w *loops.BootWaiting) {
 	if w == nil {
 		return
 	}
-	r.show.line("activateBootstrap waits, since %s and until %s at most:", at(w.SinceMs), at(w.SendsAtMs))
+	p := r.show
+	p.line("activateBootstrap is not sent:")
+	if w.NoList {
+		p.line("  relayer.founders is empty: name the node wallets of the agreed founders")
+	}
+	for _, wallet := range w.NotApplied {
+		p.line("  founder %s has not applied", wallet)
+	}
 	for _, a := range w.Applicants {
-		r.show.line("  applicant %d: %s", a.ID, strings.Join(a.Missing, ", "))
+		p.line("  applicant %d: %s", a.ID, strings.Join(a.Missing, ", "))
+	}
+	for _, id := range w.Strangers {
+		p.line("  applicant %d is qualified and not on the list", id)
+	}
+	if w.Unlisted > 0 {
+		p.line("  applications not on the list: %d", w.Unlisted)
 	}
 }
 

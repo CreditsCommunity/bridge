@@ -385,7 +385,8 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 			return "", err
 		}
 	}
-	if err := waitEpoch(ctx, e, 12*time.Minute, cert.Participation, ep); err != nil {
+	// seen now, while the epoch is open: the clock stands for the two days Rewards keeps it so
+	if err := seeOpen(func(t cert.Type) error { return waitEpoch(ctx, e, 12*time.Minute, t, ep) }); err != nil {
 		return "", err
 	}
 	stayed, held, err := members(ctx, e)
@@ -451,6 +452,16 @@ func members(ctx context.Context, e *harness.Env) (stayed []int, cs map[int]unit
 		stayed, cs[i] = append(stayed, i), held+claim
 	}
 	return stayed, cs, nil
+}
+
+// seeOpen waits for the certificates of an epoch that Rewards answers applied for only until it closes (late after).
+func seeOpen(wait func(cert.Type) error) error {
+	for _, t := range []cert.Type{cert.Participation, cert.Payees} {
+		if err := wait(t); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // paidOut is why an epoch's accounting and pot are not those of a payout to the stayed members: all of them eligible,

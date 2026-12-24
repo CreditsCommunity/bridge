@@ -182,14 +182,18 @@ archive. It is what keeps the relayer from signing two different facts for one k
 
 `credits.Node` (`internal/credits/node.go`, `chain.go`) talks to the operator's own node: `Dial(addr, timeout)`, then
 the reads of `credits.Chain`, `Read` and `ReadSigned` for getters, and `Send` for transactions. `timeout` bounds each
-socket read, so it must be longer than the time the node takes to run a transaction. A transfer is given 4 minutes: the
-node answers one to a contract's payable (the bond) only 30 s after the contract has run. The end of the context closes the
+socket read, so it must be longer than the time the node takes to run a transaction. The end of the context closes the
 connection of the call in progress.
 
 - **Unknown outcome.** A transaction that was handed to the node and got no clear answer (lost connection, timeout,
   cancellation, "in progress" for 120 s) is an `*OutcomeUnknownError` (`ErrOutcomeUnknown`): it may have landed. It is
   never reported as a refusal. `Send` reads the inner id from the node before every attempt, and after "in progress" it
   resends only while the node still gives the same id, so at most one copy can land.
+- **Payments to a payable.** A real node answers a transfer into a contract 30 s after the contract has run, with the
+  id of no transaction (-1.0) and no fee (community release 20.5.2, `api/src/apihandler.cpp:1376`). `Send` does not
+  take that answer for anything but a refusal: it reads the outcome, the id and the fee from the wallet's history and
+  returns as soon as the chain shows them. Without them after 120 s the outcome is unknown. `relayer bond` is the only
+  command that sends CS to a contract; the running relayer sends none.
 - **Idle connections.** Required of the node: its API closes a connection that is silent for
   `server_receive_timeout` (`[api]` in the node's `config.ini`, 30000 ms by default); leave it above 10 s. The client
   does not use a connection idle for more than 10 s again, it dials a new one. A read that still finds a reused

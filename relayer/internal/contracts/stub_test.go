@@ -23,9 +23,10 @@ import (
 type stub struct {
 	api.API
 
-	mu   sync.Mutex
-	sent []*api.Transaction // the calls that change state
-	read []*api.Transaction // the plain getters
+	mu     sync.Mutex
+	sent   []*api.Transaction // the calls that change state
+	paidID int64              // the inner id of the last payment
+	read   []*api.Transaction // the plain getters
 	// flow answers a call or a getter; nil is an empty success
 	flow    func(tx *api.Transaction) *api.TransactionFlowResult_
 	nowMs   int64
@@ -99,6 +100,14 @@ func (s *connStub) TransactionFlow(_ context.Context, tx *api.Transaction) (*api
 	} else {
 		h.sent = append(h.sent, tx)
 	}
+	// a payment is found in the wallet's history by its inner id: the node's answer to it says nothing
+	if tx.SmartContract == nil {
+		h.paidID = int64(tx.ID)
+		h.history = append([]*api.SealedTransaction{{ID: &api.TransactionId{PoolSeq: 7}, Trxn: &api.Transaction{
+			ID: tx.ID, Source: tx.Source, Target: tx.Target, TimeCreation: tx.TimeCreation,
+			Type: api.TransactionType_TT_Transfer, Amount: tx.Amount, Balance: &general.Amount{}, Fee: tx.Fee,
+		}}}, h.history...)
+	}
 	drop := h.drop && !getter
 	flow := h.flow
 	h.mu.Unlock()
@@ -119,7 +128,7 @@ func (h *stub) WalletTransactionsCountGet(context.Context, general.Address) (*ap
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return &api.WalletTransactionsCountGetResult_{Status: &general.APIResponse{},
-		LastTransactionInnerId: api.TransactionInnerId(len(h.sent))}, nil
+		LastTransactionInnerId: api.TransactionInnerId(max(int64(len(h.sent)), h.paidID))}, nil
 }
 
 func (h *stub) SyncStateGet(context.Context) (*api.SyncStateResult_, error) {

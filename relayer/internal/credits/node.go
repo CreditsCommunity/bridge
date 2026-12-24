@@ -28,11 +28,13 @@ const (
 )
 
 const (
+	statusFailed     = 1 // the node's ERROR_CODE
 	statusNotFound   = 3
 	statusInProgress = 4
 
 	sendRetryFor   = 120 * time.Second
 	sendRetryDelay = 5 * time.Second
+	settleDelay    = time.Second
 	minSendFee     = 0.03 // CS (Q8)
 	maxIdle        = 4
 	// the value a getter that threw answers, with status 0
@@ -81,10 +83,9 @@ type Node struct {
 	alloc   *allocator
 	idle    chan *conn
 	idleAge time.Duration // maxIdleAge; a test shortens it
-	// transferWait; a test shortens it
-	transferWait time.Duration
 
 	retryFor, retryDelay, urgentLook time.Duration
+	settleEvery                      time.Duration // how often a payment is looked for on the chain
 
 	// of every connection: the check of the address dialled (nil: any) and the bytes one answer may hold
 	control   func(network, address string, c syscall.RawConn) error
@@ -97,16 +98,16 @@ type Node struct {
 // unknown.
 func Dial(addr string, timeout time.Duration) *Node {
 	return &Node{
-		addr:         addr,
-		timeout:      timeout,
-		alloc:        newAllocator(),
-		idle:         make(chan *conn, maxIdle),
-		idleAge:      maxIdleAge,
-		transferWait: transferWait,
-		retryFor:     sendRetryFor,
-		retryDelay:   sendRetryDelay,
-		urgentLook:   urgentLook,
-		maxAnswer:    maxResponseBytes,
+		addr:        addr,
+		timeout:     timeout,
+		alloc:       newAllocator(),
+		idle:        make(chan *conn, maxIdle),
+		idleAge:     maxIdleAge,
+		retryFor:    sendRetryFor,
+		retryDelay:  sendRetryDelay,
+		settleEvery: settleDelay,
+		urgentLook:  urgentLook,
+		maxAnswer:   maxResponseBytes,
 	}
 }
 
@@ -123,20 +124,14 @@ func DialStranger(addr string, timeout time.Duration, control func(string, strin
 type conn struct {
 	raw    *budgetConn
 	client *api.APIClient
-	cfg    *thrift.TConfiguration // the socket timeout of the next request is read from it
-	since  time.Time              // when it was last put back
-	reused bool                   // it has answered a request before
+	since  time.Time // when it was last put back
+	reused bool      // it has answered a request before
 }
 
 // maxIdleAge: the node closes a connection that is silent for its server_receive_timeout, 30 s by default,
 // and a request on a closed one is lost: for a send, of unknown outcome. One idle for longer than this, well
 // under the node's limit, is closed and dialled anew before it is used.
 const maxIdleAge = 10 * time.Second
-
-// transferWait bounds the answer to a transfer. The node answers one to a contract's payable only after it has
-// waited for the contract's new state (up to 180 s) and then 30 s more for a signal it never sends to a
-// transaction without an invocation (community release 20.5.2), and a plain transfer after up to 30 s.
-const transferWait = 4 * time.Minute
 
 // budgetConn refuses to read more than left bytes.
 type budgetConn struct {
@@ -209,7 +204,7 @@ func (n *Node) dial(ctx context.Context) (*conn, error) {
 	trans := thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(b, cfg), 4096)
 	in := &depthProtocol{TProtocol: thrift.NewTBinaryProtocolConf(trans, cfg)}
 	out := thrift.NewTBinaryProtocolConf(trans, cfg)
-	return &conn{raw: b, client: api.NewAPIClient(thrift.NewTStandardClient(in, out)), cfg: cfg}, nil
+	return &conn{raw: b, client: api.NewAPIClient(thrift.NewTStandardClient(in, out))}, nil
 }
 
 // call runs one request on c. The end of ctx closes the connection, which is
@@ -453,19 +448,18 @@ func (n *Node) Send(ctx context.Context, from Signer, build func(innerID uint64)
 		n.settle(rec, store.InFlightDone)
 		return refusal(r), nil
 	}
+	if isPayment(tx) {
+		return n.sendPayment(ctx, rec, tx, reused)
+	}
 	for {
 		c, err := n.connect(ctx)
 		if err != nil {
 			return fail(err)
 		}
 		var r *api.TransactionFlowResult_
-		if tx.SmartContract == nil {
-			c.cfg.SocketTimeout = max(n.timeout, n.transferWait)
-		}
 		if err := n.call(ctx, c, flow(tx, &r)); err != nil {
 			return unknown(err)
 		}
-		c.cfg.SocketTimeout = n.timeout
 		n.release(c)
 		if r.Status == nil {
 			return unknown(badResponse("no status"))

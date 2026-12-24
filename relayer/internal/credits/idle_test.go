@@ -159,27 +159,3 @@ func TestSendIsNotRepeatedWhenTheReusedConnectionCloses(t *testing.T) {
 		t.Fatal("the transaction went out again; dialled", k)
 	}
 }
-
-// The node answers a transfer to a contract's payable only when it has given up waiting for a signal it never
-// sends to such a transaction: 30 s after the contract has run. A send of a transfer waits longer than a read.
-func TestSendOfATransferOutwaitsTheNode(t *testing.T) {
-	// the node's waits: 180 s for the contract's new state, then 30 s
-	if n := Dial("127.0.0.1:1", time.Second); n.transferWait < 210*time.Second {
-		t.Fatal(n.transferWait)
-	}
-	h := newStub(t)
-	h.onFlow = func(int) { time.Sleep(400 * time.Millisecond) }
-	n := Dial(h.addr, 100*time.Millisecond)
-	n.transferWait = 3 * time.Second
-	pay := func(id uint64) (*api.Transaction, error) {
-		return NewTextTransfer(key, id, contract, 1_000_000, []byte("bond"), EncodeMaxFee(1), time.Now())
-	}
-	if _, err := n.Send(ctx, key, pay); err != nil {
-		t.Fatal(err)
-	}
-	// a contract call is still bounded by the client's own timeout, also on the connection a transfer used
-	h.setLast(100)
-	if _, err := n.Send(ctx, key, buildApprove); !errors.Is(err, ErrOutcomeUnknown) {
-		t.Fatal(err)
-	}
-}

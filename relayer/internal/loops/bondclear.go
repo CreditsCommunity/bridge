@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -261,6 +263,59 @@ type clearTry struct {
 	AtMs int64 `json:"atMs"`
 }
 
+// ClearWait is why the BondClear of a leaving node wallet waits, as this relayer last saw it, and since when.
+type ClearWait struct {
+	NodeWallet string
+	Why        string
+	SinceMs    int64
+}
+
+const (
+	clearWaitsReport = "bondclear-waiting"
+	// clearSigned is the wait of one this relayer has done its part of.
+	clearSigned = "signed by this relayer: not applied yet"
+)
+
+// ClearWaits are the BondClears this relayer knows to be waiting, by wallet.
+func ClearWaits(e *Env) ([]ClearWait, error) {
+	var all map[string]ClearWait
+	if err := e.load(clearWaitsReport, &all); err != nil {
+		return nil, err
+	}
+	out := make([]ClearWait, 0, len(all))
+	for _, w := range all {
+		out = append(out, w)
+	}
+	slices.SortFunc(out, func(a, b ClearWait) int { return strings.Compare(a.NodeWallet, b.NodeWallet) })
+	return out, nil
+}
+
+// noteClearWait keeps why the BondClear of wallet waits, and says so when the reason changes.
+func (e *Env) noteClearWait(wallet, why string) error {
+	all := map[string]ClearWait{}
+	if err := e.load(clearWaitsReport, &all); err != nil {
+		return err
+	}
+	if all[wallet].Why == why {
+		return nil
+	}
+	e.log().Info("BondClear waits", "nodeWallet", wallet, "why", why)
+	all[wallet] = ClearWait{wallet, why, e.View.NowMs}
+	return e.save(clearWaitsReport, all)
+}
+
+// keepClearWaits drops the waits of the wallets that are not leaving any more.
+func (e *Env) keepClearWaits(leaving []contracts.Bond) error {
+	var all map[string]ClearWait
+	if err := e.load(clearWaitsReport, &all); err != nil || len(all) == 0 {
+		return err
+	}
+	maps.DeleteFunc(all, func(wallet string, _ ClearWait) bool {
+		return !slices.ContainsFunc(leaving, func(b contracts.Bond) bool { return base58.Encode(b.NodeWallet[:]) == wallet })
+	})
+	return e.save(clearWaitsReport, all)
+}
+
 // BondClearStep signs the BondClear of each leaving node wallet that is due, a wallet checked once an hour.
 func BondClearStep(ctx context.Context, e *Env) error {
 	if e.Ten.Bonds == nil || e.Ten.Custody == nil || e.Vault == nil || e.Finalized == nil ||
@@ -290,8 +345,8 @@ func BondClearStep(ctx context.Context, e *Env) error {
 			leaving = append(leaving, b)
 		}
 	}
-	if len(leaving) == 0 {
-		return nil
+	if err := e.keepClearWaits(leaving); err != nil || len(leaving) == 0 {
+		return err
 	}
 	var turn int
 	if err := e.load("bondclear-turn", &turn); err != nil {
@@ -321,8 +376,10 @@ func BondClearStep(ctx context.Context, e *Env) error {
 func (e *Env) clearBond(ctx context.Context, b contracts.Bond, seq int64) (bool, error) {
 	wallet := base58.Encode(b.NodeWallet[:])
 	nonce := strconv.FormatInt(b.ExitNonce, 10)
-	if _, signed, err := e.signed(cert.BondClear, wallet+":"+nonce); err != nil || signed {
+	if _, signed, err := e.signed(cert.BondClear, wallet+":"+nonce); err != nil {
 		return false, err
+	} else if signed {
+		return false, e.noteClearWait(wallet, clearSigned)
 	}
 	name := "bondclear/" + wallet
 	var try clearTry
@@ -336,15 +393,19 @@ func (e *Env) clearBond(ctx context.Context, b contracts.Bond, seq int64) (bool,
 	if err != nil {
 		return true, err
 	}
+	if !ok {
+		if err := e.noteClearWait(wallet, why); err != nil {
+			return true, err
+		}
+	}
 	// a history still being read is gone on with at the next step
-	if len(why) >= 7 && why[:7] == "reading" {
+	if strings.HasPrefix(why, "reading") {
 		return true, nil
 	}
 	if err := e.save(name, clearTry{e.View.NowMs}); err != nil {
 		return true, err
 	}
 	if !ok {
-		e.log().Debug("BondClear waits", "nodeWallet", wallet, "why", why)
 		return true, nil
 	}
 	intent := name + "/" + nonce
@@ -355,6 +416,9 @@ func (e *Env) clearBond(ctx context.Context, b contracts.Bond, seq int64) (bool,
 	if errors.Is(err, store.ErrConflict) {
 		e.alarm(AlarmCertConflict, "nodeWallet", wallet, "error", err)
 		return true, nil
+	}
+	if err == nil {
+		err = e.noteClearWait(wallet, clearSigned)
 	}
 	return true, err
 }

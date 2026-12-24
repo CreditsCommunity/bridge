@@ -567,6 +567,9 @@ func (r *ctlRun) status() (int, error) {
 			p.line("  excess release %s, slash %d", at(b.ExcessReleaseAtMs), b.SlashID)
 		}
 	}
+	for _, w := range s.LeavingBonds {
+		p.line("BondClear of %s waits since %s: %s", w.NodeWallet, at(w.SinceMs), w.Why)
+	}
 	if x := s.Participation; x != nil {
 		p.line("participation in epoch %d: flagged %v, closed %v, eligible %d", x.Epoch, x.Flagged, x.Closed, x.Eligible)
 	}

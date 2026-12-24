@@ -100,10 +100,12 @@ type Result struct {
 // Status is this relayer as it stands.
 type Status struct {
 	// Warnings are what the operator must know first: a store that was lost or not yet checked.
-	Warnings        []string
-	Relayer         *RelayerStatus
-	Build           BuildStatus
-	Bond            *BondStatus
+	Warnings []string
+	Relayer  *RelayerStatus
+	Build    BuildStatus
+	Bond     *BondStatus
+	// LeavingBonds are the BondClears this relayer knows to be waiting, with why and since when.
+	LeavingBonds    []loops.ClearWait
 	Participation   *Participation
 	InactiveSinceMs int64
 	Sets            []SetStatus

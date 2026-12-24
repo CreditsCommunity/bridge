@@ -21,6 +21,7 @@ func TestDivergentDigestFault(t *testing.T) {
 	bad := c.Envs[2]
 	bad.Faults = f
 	bad.start(t)
+	c.firstHourPast(t)
 	h := c.atOffset(t, time.Minute)
 	for _, e := range c.Envs {
 		e.digest(t)

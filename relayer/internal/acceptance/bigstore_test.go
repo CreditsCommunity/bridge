@@ -161,9 +161,9 @@ func TestLargeStore(t *testing.T) {
 					opened.Round(time.Millisecond), k, time.Since(from).Round(time.Millisecond), heapMB(), maxRSS())
 				return
 			}
-			if k == 5 {
+			if k == 3 {
 				dead = append(dead, what)
-				t.Errorf("%s: the restart checks do not pass in 5 cycles, %s: %s", what, time.Since(from).Round(time.Second),
+				t.Errorf("%s: the restart checks do not pass in 3 cycles, %s: %s", what, time.Since(from).Round(time.Second),
 					x.logs.tail(3))
 				return
 			}

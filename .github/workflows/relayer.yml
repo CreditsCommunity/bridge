@@ -949,7 +949,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        part: ${{ fromJSON(startsWith(inputs.stress, 'chaos') && '[0, 1, 2, 3]' || startsWith(inputs.stress, 'life') && '[0, 1]' || '[0]') }}
+        part: ${{ fromJSON(startsWith(inputs.stress, 'chaos') && '[0, 1, 2, 3]' || startsWith(inputs.stress, 'life') && '[0, 1]' || inputs.stress == 'store' && '[0, 1, 2]' || '[0]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -981,7 +981,7 @@ jobs:
             life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             costs)    export COSTS_N=3,7,16 run=TestCosts ;;
-            store)    export STORE_RECORDS=1000000 run=TestLargeStore ;;
+            store)    sizes=(100000 300000 1000000); export STORE_RECORDS=${sizes[$PART]} run=TestLargeStore ;;
           esac
           set -o pipefail
           "$RUNNER_TEMP/stress.test" -test.run "^$run\$" -test.v -test.parallel 4 -test.timeout 340m 2>&1 \

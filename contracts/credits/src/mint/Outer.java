@@ -245,7 +245,7 @@ public class CsUsdcMint extends SmartContract {
                 + mints.blockLimit + "|" + (mints.mismatch >= 0 ? 1 : 0) + "|" + (l ? core.genesis.t0 : -1);
     }
 
-    /** bridgeFee|minDeposit|conversionRate|conversionMin|conversionMax|swapFee (6-decimal fractions and amounts). */
+    /** bridgeFee|minDeposit|conversionRate|conversionMin|conversionMax|swapFee|bridgeFeeRate (6-decimal fractions and amounts). */
     @Getter
     public String getParams() {
         return params.text();

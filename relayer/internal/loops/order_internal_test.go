@@ -18,7 +18,7 @@ func TestOrderDiffers(t *testing.T) {
 	}
 	for name, change := range map[string]func(o *contracts.OrderRecord){
 		"sum":        func(o *contracts.OrderRecord) { o.Net++ },
-		"fee cap":    func(o *contracts.OrderRecord) { o.Net, o.Fee = o.Net-maxOrderFee, o.Fee+maxOrderFee },
+		"fee cap":    func(o *contracts.OrderRecord) { o.Net, o.Fee = o.Net-3_000_000, o.Fee+3_000_000 },
 		"negative":   func(o *contracts.OrderRecord) { o.Net, o.Fee = o.Net+o.Fee+1, -1 },
 		"recipient":  func(o *contracts.OrderRecord) { o.To = [32]byte{2} },
 		"price":      func(o *contracts.OrderRecord) { o.MaxCsPrice-- },

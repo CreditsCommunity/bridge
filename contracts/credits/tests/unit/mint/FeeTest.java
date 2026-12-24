@@ -32,7 +32,7 @@ final class FeeTest {
         p.bridgeFee = 1_000_000L;
         p.bridgeFeeRate = 10_000L;
         p.minDeposit = 2_000_000L;
-        long[] o = p.split(p.minDeposit, false, false);
-        Check.isTrue(o[0] + o[2] >= 1_000_000L, "1 csUSDC left");
+        long[] o = p.split(p.minDeposit, false, true);            // the bridge fee alone, no conversion
+        Check.eq(1_000_000L, o[0]);
     }
 }

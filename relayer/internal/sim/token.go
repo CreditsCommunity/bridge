@@ -32,6 +32,7 @@ const (
 	sliceMax         = 1_000_000_000
 	debitRange       = 64
 	swapFeeCap       = 10_000
+	bridgeRateCap    = 10_000
 	slotsPerEpoch    = 168
 
 	pauseCooldownMs = 7 * dayMs
@@ -86,6 +87,7 @@ type tokenModel struct {
 	balances                             map[[32]byte]int64
 	supply, dust, fund                   int64
 	bridgeFee, minWithdrawal, swapFeePpm int64
+	bridgeFeeRate                        int64 // parts per million
 	done                                 doneSet
 	above                                uint64
 	blocked                              bool
@@ -117,7 +119,7 @@ func newToken() *tokenModel {
 			">flags.token", "decisions.token")},
 		flags: flagTable{source: cert.TargetToken}, balances: map[[32]byte]int64{},
 		pause:     pauseEpisode{until: map[[32]byte]int64{}, flagged: map[[32]byte]*flagWish{}},
-		bridgeFee: 50_000, minWithdrawal: 5_000_000, swapFeePpm: 1_000, burns: map[uint64]burnRec{},
+		bridgeFee: 50_000, bridgeFeeRate: 5_000, minWithdrawal: 5_000_000, swapFeePpm: 1_000, burns: map[uint64]burnRec{},
 		credits: map[uint64]*creditRec{}, slot: -1, sfFrom: -1, sfDebit: -1, bound: map[string]uint64{},
 	}
 }
@@ -196,6 +198,17 @@ func (t *tokenModel) toFund(u int64) {
 	t.fund += u
 }
 
+// bridgeFee is Amt.bridgeFee: max(minimum, floor(a × ratePpm / 10^6)), never above a; exact, without overflow.
+func bridgeFee(a, minimum, ratePpm int64) int64 {
+	return min(a, max(minimum, a/ppm*ratePpm+a%ppm*ratePpm/ppm))
+}
+
+// orderOverCaps is the cap check of Token.order: the fee at most 2 csUSDC plus 1 % of the order.
+func orderOverCaps(net, fee, conv int64) bool {
+	return fee > maxDeposit || conv > conversionHard || net > maxDeposit || net+fee+conv > maxDeposit ||
+		net+fee+conv == 0 || fee > maxOrderFee+(net+fee+conv)/100
+}
+
 // burn takes u from f, fee of them to the buybackFund, the rest out of the supply.
 func (t *tokenModel) burn(f [32]byte, u, fee int64) {
 	if f == exchangeAccount {
@@ -272,7 +285,7 @@ func (t *tokenModel) full(now int64) bool { return t.pause.on && now < t.pause.f
 
 func (t *tokenModel) burnForEvm(c *callCtx, a int64, to common.Address) uint64 {
 	t.gate(false, false)
-	fee := t.bridgeFee
+	fee := bridgeFee(a, t.bridgeFee, t.bridgeFeeRate)
 	if t.blocked {
 		fee = 0
 	}
@@ -395,7 +408,7 @@ func (t *tokenModel) order(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 	if id-t.done.below >= winSize {
 		throw("limit", "window")
 	}
-	if fee > maxOrderFee || conv > conversionHard || net > maxDeposit || net+fee+conv > maxDeposit || net+fee+conv == 0 {
+	if orderOverCaps(net, fee, conv) {
 		throw("cap", "order")
 	}
 	if to == exchangeAccount {
@@ -559,7 +572,8 @@ func (t *tokenModel) certDone(_ *callCtx, ty cert.Type, key string) string {
 func (t *tokenModel) params() map[string]string {
 	return map[string]string{"bridgeFee": units.CsUSDC(t.bridgeFee).String(),
 		"minWithdrawal": units.CsUSDC(t.minWithdrawal).String(), "swapFee": units.CsUSDC(t.swapFeePpm).String(),
-		"delayThreshold": units.CsUSDC(delayThreshold).String()}
+		"delayThreshold": units.CsUSDC(delayThreshold).String(),
+		"bridgeFeeRate":  units.CsUSDC(t.bridgeFeeRate).String()}
 }
 
 func (t *tokenModel) holders() int {

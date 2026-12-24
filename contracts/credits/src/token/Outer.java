@@ -243,7 +243,8 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
 
     /**
      * burnForEvm(amount, evmAddress) (U; spec §5.5.4, revision 8's checks): the caller first (its key); amount ≥
-     * minWithdrawal and above the fee (`amount`); net = amount − bridgeFee (no fee while blocked) ≤ vaultView.dailyCap
+     * minWithdrawal and above the fee (`amount`); net = amount − max(bridgeFee, floor(amount × bridgeFeeRate)) (no fee
+     * while blocked) ≤ vaultView.dailyCap
      * (`cap`: a larger withdrawal is split); evmAddress lowercase 0x + 40 hex, not zero, not the vault, not USDC_TOKEN
      * (`address`); a balance of amount (`amount`). Every check before any change. The fee to buybackFund, the net
      * burnt; burn request w of kind 0 (from = the caller, creditsTo and fallback zero) recorded and added to the
@@ -254,7 +255,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         long now = begin(0);
         byte[] from = Enc.key(initiator);
         long a = Ledger.units(amount);
-        long fee = ledger.blocked ? 0 : ledger.bridgeFee;
+        long fee = ledger.blocked ? 0 : Amt.bridgeFee(a, ledger.bridgeFee, ledger.bridgeFeeRate);
         if (a < ledger.minWithdrawal || a <= fee) {
             throw Err.err("amount", "minimum");
         }
@@ -593,7 +594,7 @@ public class CsUsdcToken extends SmartContract implements ExtensionTokenStandard
         return bar(ledger.text(), Amt.dec(ledger.residuals));
     }
 
-    /** bridgeFee|minWithdrawal|swapFee|delayThreshold. */
+    /** bridgeFee|minWithdrawal|swapFee|delayThreshold|bridgeFeeRate. */
     @Getter
     public String getParams() {
         return ledger.paramsText();

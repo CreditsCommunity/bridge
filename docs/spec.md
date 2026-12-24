@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.13 (2026-12-24: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.14 (2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.13, 2026-12-24: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -171,7 +171,7 @@ values of [§11](#11-parameters).
 | **EIP-712** | The Ethereum standard for signing structured data; the vault checks relayer signatures with it, bound to the Polygon chain id and the vault address so they cannot be replayed elsewhere. |
 | **Finalized block** | A Polygon PoS block that can no longer be reorganized (measured 1–2 blocks, 1–3 s, behind the tip on 2026-12-09). Relayers read deposits only from finalized blocks. |
 | **Signing depth** | How many Credits blocks must follow a burn before relayers sign it: 10, about 13 seconds on mainnet. |
-| **Bridge fee** | 0.05 csUSDC taken in each direction. |
+| **Bridge fee** | Taken in each direction: 0.5 % of the amount (`bridgeFeeRate`), at least 0.05 csUSDC (`bridgeFee`), no upper limit in money. |
 
 ### Limits on what can go wrong
 
@@ -259,7 +259,7 @@ values of [§11](#11-parameters).
 | Term | Meaning |
 |---|---|
 | **Proposal**, **vote** | Any active relayer proposes a change; votes run 14 days and it passes with more than half of the active relayers (two thirds for the slash reserve); it can be executed from 7 days after the end of the vote (or after it passed, if later) for 21 days. |
-| **Hard cap** | A limit written in the code that no vote can exceed (for example swap fee ≤ 1 %, bridge fee ≤ 1 csUSDC). |
+| **Hard cap** | A limit written in the code that no vote can exceed (for example swap fee ≤ 1 %, bridge fee rate ≤ 1 %, minimum bridge fee ≤ 1 csUSDC). |
 | **Risk-lowering change** | A change that only reduces exposure (lower cap, lower daily cap, lower conservative price); it applies as soon as it has passed, also while paused or blocked. |
 
 ---
@@ -311,7 +311,7 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
 | Governance threshold | more than half of all active relayers, no cap of 7 |
 | Bonds | 100,000 CS for every relayer, founders and later ones; CS only, no USDC bond (D18) |
 | Slashing | By proof of a false withdrawal signature, verified in Custody and callable by anyone in every state; the confiscation reaches the bond in Bonds by a `FalseClaim` certificate at a majority (revision 9.6, [§3.3](#33-what-is-not-protected) item 25) |
-| Fees | Bridge fee 0.05 csUSDC each way; swap fee 0.1 % paid by the taker; both fund a CS buyback for relayers and their delegators |
+| Fees | Bridge fee 0.5 % (at least 0.05 csUSDC) each way; swap fee 0.1 % paid by the taker; both fund a CS buyback for relayers and their delegators |
 | CS for new users | 2 % of each deposit (min 1, max 20 csUSDC) bought as CS from the lowest asks at mint |
 | Prices | Free market inside a daily price band (asks and bids within −5 % / +20 % of the previous day's reference price, D11); no further limit on automated purchases; the depositor MAY set a maximum CS price for their own conversion; the buyback is spread in hourly slices over the epoch ([§8.4](#84-fees-buyback-and-rewards)) |
 | Large claims | Above 1,000 USDC per rolling 24 h (cumulative, not per claim), 24-hour delay unless the signatures include a majority of the whitelist |
@@ -1250,7 +1250,7 @@ with no time. Every `getCertDone` answer set is in the README's "Relayer interfa
 |---|---|---|
 | constants | `EVM_CHAIN_ID`, `USDC_TOKEN`, `REGISTRY_KEY`, `SET0_HASH`, hard caps | fixed |
 | `state`, `genesis` | `Unlinked` until the genesis, then `Normal`; the ten addresses, vault, set-0 hash, `t0` | fixed |
-| `params` | `bridgeFee`, `minWithdrawal`, `swapFee` (R2, for `toExchange`); pending risk-raising decisions (revision 9.6: the deposit parameters live in Mint) | ≤ 16 pending |
+| `params` | `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` (R2, for `toExchange`); pending risk-raising decisions (revision 9.6: the deposit parameters live in Mint) | ≤ 16 pending |
 | `balances` | csUSDC balances, key32 ‖ units (D24); the key of 32 zero bytes is `EXCHANGE` | `MAX_HOLDERS` ([§11](#11-parameters)) |
 | `allowed` | allowances, owner32 ‖ spender32 ‖ units | 512 in all, 20 per owner; only owners with a balance |
 | `totalSupply`, `usdcDust`, `buybackFund` | all csUSDC; balances left below 0.01; bridge and swap fees not yet sent as buyback slices | — |
@@ -1286,7 +1286,7 @@ still belong to that credit's residual and are never moved to `usdcDust`.
   open (P3, R1: the last 256 slots are kept for wallets with no open credit, so a griefer needs at least 1,024
   funded wallets and still cannot shut out a newcomer; a wallet's open credits are those of any kind whose
   `wallet` is the caller). It charges the **swap fee on the whole amount**, `max(swapFee × amount, 0.05)`
-  csUSDC (R1: the bridge fee's value), to `buybackFund` whether or not anything fills (P2: a spammer pays the
+  csUSDC (R1: the minimum bridge fee's value), to `buybackFund` whether or not anything fills (P2: a spammer pays the
   buyback that rewards the relayers); moves the rest from the caller to `EXCHANGE` and records credit `k` of
   kind 0: a buy of CS from the asks for at most that rest (no further swap fee in Exchange), not above
   `maxPrice` (0 = any). Returns `k`.
@@ -1342,7 +1342,7 @@ backing test pays `min(amount, backing)` to its recipient and only the rest is w
 (a partly paid debit counts as paid, one that pays nothing as void), so I5 stays exact. The 64-id value is 1,279
 characters, so the decision value bound `Decisions.MAX_VALUE` is 1,280 and a relayer signs shorter ranges when a range of
 64 debits does not fit its payload. After an unfounded pause episode the flags are raised on the next call; a flag is
-never capped but follows the bans. `slices` stop while paused. A mint order below the bridge fee nets 0 and a mint
+never capped but follows the bans. `slices` stop while paused. A mint order below the minimum bridge fee nets 0 and a mint
 order applied while Token is blocked carries no fee or conversion.
 
 #### 5.5.3 Mint orders
@@ -1358,7 +1358,10 @@ maxCsPrice)` (A; `Normal`, not paused at either level, so mints close on a singl
    relayers archive every order, so no order is ever lost while Token is behind.
 2. Signers: `T` distinct members of Token's copy.
 3. Hard caps (`cap`, [§11](#11-parameters)): `0 < net + fee + conversion ≤ MAX_DEPOSIT` (1,000,000 USDC, the vault's
-   `MAX_CAP`); `fee ≤ MAX_ORDER_FEE` (2 csUSDC: the bridge fee's hard cap of 1 plus 1 % of `CONVERSION_MAX_HARD`);
+   `MAX_CAP`); `fee ≤ MAX_ORDER_FEE` (2 csUSDC) `+ floor(1 % × (net + fee + conversion))`: the minimum bridge
+   fee's hard cap of 1, 1 % of `CONVERSION_MAX_HARD` for the swap fee, and the bridge fee at its highest rate; no
+   parameter is read, so an order made before a change of the fee still applies, and a false order's fee stays
+   bounded by its amount;
    `conversion ≤ CONVERSION_MAX_HARD` (100 csUSDC); `to` not `EXCHANGE`, not zero (`address`). The block is **not** a
    reason to refuse (revision 9.7, review C-2): Mint fixes `fee` and `conversion` from its own block flag, and the
    `block` decision reaches Mint and Token as separate relays.
@@ -1380,9 +1383,10 @@ whole amount. **H1 holds**: a relayer that signs other data never blocks the ord
 `burnForEvm(amount, evmAddress)` (U) and `migrate(amount, newCreditsAddress, fallbackEvmAddress)` (U) keep
 revision 8's checks as built, and burn at once in Token:
 
-- `burnForEvm`: `amount ≥ minWithdrawal`; `amount − bridgeFee ≤ vaultView.dailyCap` (`cap`: a larger
+- `burnForEvm`: the fee is `fee(amount)` of [§11](#11-parameters), taken out of `amount`; `amount ≥ minWithdrawal`;
+  `amount − fee(amount) ≤ vaultView.dailyCap` (`cap`: a larger
   withdrawal is split by the user); `evmAddress` lowercase `0x` + 40 hex, not zero, not the vault, not
-  `USDC_TOKEN` (`address`); a balance of `amount`. `bridgeFee` to the fund (**none while blocked**), the
+  `USDC_TOKEN` (`address`); a balance of `amount`. `fee(amount)` to the fund (**none while blocked**), the
   net burnt; burn request `w` of kind 0 recorded. **Open while paused for net amounts below
   `delayThreshold` (1,000 csUSDC), closed during a full pause** (D2, D9; revision 8 §5.12 is right, its
   §5.4 "Not paused" was wrong: SPEC-AMEND Task 5). Returns `w`, the withdrawal id.
@@ -1415,7 +1419,7 @@ no csUSDC; its only output that moves value is the mint order, which Token appli
 |---|---|---|
 | constants | `EVM_CHAIN_ID`, `USDC_TOKEN`, `REGISTRY_KEY`, `SET0_HASH`, hard caps | fixed |
 | `state`, `genesis`, `copy`, `snapshot` | as in Token | — |
-| `params` | `bridgeFee`, `minDeposit`, `conversionRate`/`Min`/`Max`, `swapFee` (for the conversion's fee, R2); pending risk-raising decisions | ≤ 16 pending |
+| `params` | `bridgeFee`, `bridgeFeeRate`, `minDeposit`, `conversionRate`/`Min`/`Max`, `swapFee` (for the conversion's fee, R2); pending risk-raising decisions | ≤ 16 pending |
 | `mints` | `mintedBelow`, `mintedAbove`; records of the last 256 minted ids (`hashStruct(Mint)`, signer mask, time; one other hash with its mask) | window 256; 256 records |
 | `orders` | the mint order of each recorded id (`net`, `fee`, `conversion`, `maxCsPrice`), the source of `MintOrder`; `nextOrderId` = the deposit id | the last 1,024 orders (revision 9.7, review H-3: four times Token's window; older ones are signed from the relayers' archives) |
 | `orphans`, `participation`, `flags` | orphan marks per node wallet (7 days); mint-signature counts per node wallet and epoch; the orphan flag (reason 8) | per member; 2 × 64 flags |
@@ -1429,7 +1433,7 @@ only ids below `blockDepositLimit` once attested) applies a `Mint` certificate:
    blocked with `blockDepositLimit` set, `depositId < blockDepositLimit` (`blocked`).
 2. Signers: `T` distinct members of Mint's copy. The certificate's `maxCsPrice` is at most 10^12 (`amount` otherwise: above it Mint cannot price it, and
    the deposit id would never be minted); see §7.3 step 3 for what relayers sign.
-3. `bridge = bridgeFee` (none while blocked); conversion budget as revision 8 §5.7.1 step 2 (`budget =
+3. `bridge = fee(A)` of [§11](#11-parameters) (none while blocked); conversion budget as revision 8 §5.7.1 step 2 (`budget =
    floor6(min(conversionRate × (A − bridge), conversionMax))`, raised to `conversionMin` when `A − bridge ≥ 10 ×
    conversionMin`); no budget while blocked, nor when `to` is one of the ten genesis addresses, whose claims could
    never be delivered (N8). The conversion's swap fee `swap = ceil6(swapFee × budget)` is charged on the budget,
@@ -1462,7 +1466,7 @@ table is full the change waits for room (Task 8 ruling).
 certify the epoch's counts to Rewards as `Participation` (source 9, Mint).
 
 **Vault view and block.** `relay` of `VaultView` (`T`) as in Token; of `Decision` kinds `param` (`bridgeFee`,
-`minDeposit`, `conversionRate`, `conversionMin`, `conversionMax`, `swapFee`), `minDeposit`, `conflict` and `block`.
+`minDeposit`, `conversionRate`, `conversionMin`, `conversionMax`, `swapFee`, `bridgeFeeRate`), `minDeposit`, `conflict` and `block`.
 The first `VaultView` with `withdrawOnly` accepted while blocked sets `blockDepositLimit = blockedDepositId`.
 
 Getters (text): `getMint(id)`, `getMintedBelow()`, `getOrder(id)` (the `MintOrder` fields in catalogue order),
@@ -2096,7 +2100,7 @@ so the users' window is unchanged and also holds against a coalition that bypass
 | `price` | conservative price | majority | none on Credits since revision 9.6: an input of the relayers' `BandDay` | relayers apply a lowering at once, a raise from 7 days after execution, ×2 at most, one raise per 7 days |
 | `cap` | `cap\|dailyCap` | two thirds (D20) | none on Credits: `getApproved` for the vault's `Cap` | — |
 | `gasParams` | five values in wei | majority | none: `getApproved` for `GasParams` | — |
-| `minDeposit` | USDC, 2–1,000, above `bridgeFee` | two thirds (D22; ≥ 2 so a mint to a new holder nets ≥ 1 csUSDC) | Mint; `getApproved` for `MinDeposit` | at once |
+| `minDeposit` | USDC, 2–1,000, above `bridgeFee` (the minimum fee) | two thirds (D22; ≥ 2 so a mint to a new holder nets ≥ 1 csUSDC) | Mint; `getApproved` for `MinDeposit` | at once |
 | `bond` | CS | two thirds (D20) | Bonds | at once (later binds; a decrease releases the excess 30 days later, D21) |
 | `block` | — | majority | Token, Mint, Bonds, Registry, Attest, Tally, Rewards (revision 9.6: not Custody, whose records and proofs never stop, nor Exchange, which receives no decision); Gov sets its own flag | at once |
 | `migration` | the new bridge's Token / new vault | majority; only while blocked and the vault view in Token shows `withdrawOnly` (relayers check before signing) | Token; `getApproved` for `Migration` | `migrate` opens 7 days after arrival |
@@ -3235,11 +3239,11 @@ operator console, and re-send the certificates a target is missing. No order of 
    page fills `maxCsPrice` by default from Exchange's band ceiling (`getMarket` `ceil`), not from `lastPrice`
    (N11, Task 13); 0 means no limit and is the user's explicit choice (D1).
 2. Each relayer, after finality (≈ 1 s), signs `Mint(id, to, 100, 0.03, txHash)` and publishes it.
-3. With `T` signatures, one relayer submits `mint` to **Mint**: bridge fee 0.05; conversion budget = 2 % × 99.95 =
-   1.999 csUSDC, of which the swap fee 0.1 % (0.002) goes to the fee; Mint records mint order `id`: `net` 97.951,
-   `fee` 0.052, `conversion` 1.997.
-4. Once the order is 10 blocks deep, relayers sign `MintOrder` and one submits it to **Token**: 0.052 to the fund;
-   1.997 csUSDC to `EXCHANGE` as credit `k` (kind 1); 97.951 csUSDC credited to the user.
+3. With `T` signatures, one relayer submits `mint` to **Mint**: bridge fee 0.5 % × 100 = 0.5; conversion budget = 2 % × 99.5 =
+   1.99 csUSDC, of which the swap fee 0.1 % (0.00199) goes to the fee; Mint records mint order `id`: `net` 97.51,
+   `fee` 0.50199, `conversion` 1.98801.
+4. Once the order is 10 blocks deep, relayers sign `MintOrder` and one submits it to **Token**: 0.50199 to the fund;
+   1.98801 csUSDC to `EXCHANGE` as credit `k` (kind 1); 97.51 csUSDC credited to the user.
 5. Relayers certify credit `k`; Exchange buys CS from the lowest asks for the user's claim and records the
    makers' proceeds and any unspent rest as debits; relayers certify the debits back to Token.
 6. A relayer calls `deliverCs(to)` on Exchange: the CS reach the user's wallet.
@@ -3247,9 +3251,9 @@ operator console, and re-send the certificates a target is missing. No order of 
 
 ### 8.2 Withdrawal (Credits → Polygon)
 
-1. User calls `burnForEvm(100, 0xBob)` on Token: 0.05 to the fund, 99.95 burnt, burn request `id`.
+1. User calls `burnForEvm(100, 0xBob)` on Token: 0.5 to the fund, 99.5 burnt, burn request `id`.
 2. Relayers certify the request to Custody (`Burn`): record `id`.
-3. Relayers sign `Claim(id, 0, 0xBob, 99950000, 0, 0)` once the record is deep enough, and publish.
+3. Relayers sign `Claim(id, 0, 0xBob, 99500000, 0, 0)` once the record is deep enough, and publish.
 4. The claim page fetches `T` signatures and Bob sends `claim`. Without a whitelist majority among the
    signatures and above the rolling 1,000 USDC, it is queued for 24 hours, then `executeQueued`. If the
    rolling daily cap is full it waits in the queue. A single withdrawal never exceeds the daily cap: larger
@@ -3681,11 +3685,13 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Conservative CS price | initial value set by the founders in the `link` attestation (F9) | vote | lowering immediate, raising after 7 days, at most ×2 per 7 days |
 | Daily claim cap (rolling 24 h) | 2,000 USDC | two-thirds vote + `T` (D20) | ≤ cap / 5; increases after 7 days |
 | Large-claim threshold / delay | 1,000 USDC per rolling 24 h without whitelist majority / 24 h | code | — |
-| Minimum deposit / withdrawal | 5 USDC / 5 csUSDC | two-thirds vote; the deposit minimum also reaches the vault by a signed `MinDeposit` (D22) | deposit: 2–1,000 USDC on Credits (Token and the `minDeposit` decision, [§5.9.3](#593-gov); ≥ 2 so a mint to a new holder nets ≥ 1 csUSDC), within the vault's own 1–1,000 USDC, and a proposal is refused unless `minDeposit > bridgeFee`; `minWithdrawal ≥ bridgeFee + 1` (L3) |
+| Minimum deposit / withdrawal | 5 USDC / 5 csUSDC | two-thirds vote; the deposit minimum also reaches the vault by a signed `MinDeposit` (D22) | deposit: 2–1,000 USDC on Credits (Token and the `minDeposit` decision, [§5.9.3](#593-gov); ≥ 2 so a mint to a new holder nets ≥ 1 csUSDC), within the vault's own 1–1,000 USDC, and a proposal is refused unless `minDeposit > bridgeFee`; `minWithdrawal − fee(minWithdrawal) ≥ 1` (L3): at least 1 csUSDC is left of a minimum withdrawal after the fee, checked on a change of `bridgeFee`, `bridgeFeeRate` or `minWithdrawal`; a minimum deposit of at least 2 with `bridgeFee ≤ 1` leaves at least 1 at every legal rate |
 | `proofDepth` as time | `now − record.time ≥ proofDepth × 2,000 ms` | follows `creditsConfirmations` | — |
 | Full-node check `minAge` | 1,000,000 blocks | code (a private test network uses 50) | — |
 | `EVM_CHAIN_ID` | 137 (Polygon PoS mainnet); 80002 for Polygon Amoy; 31337 for Anvil test variants | compile-time constant | — |
-| Bridge fee | 0.05 csUSDC per direction | vote | ≤ 1 csUSDC |
+| Bridge fee, `fee(a)` of an amount `a` deposited or burnt | `max(bridgeFee, floor(a × bridgeFeeRate))` in 10⁻⁶ units, never above `a`, per direction; no upper limit in money; none while blocked | — | — |
+| `bridgeFee` (the minimum) | 0.05 csUSDC | vote | ≤ 1 csUSDC |
+| `bridgeFeeRate` | 0.005 (0.5 %) | vote (majority; a raise waits 7 days, a cut applies at once) | 0 to 0.01, at most 6 decimals |
 | Swap fee | 0.1 % (taker) | vote | ≤ 1 % |
 | Gas fee on deposits (D13) | 0.01 POL, 0 while the pool ≥ target; a deposit may send between the current fee and `gasFee` (F5); rationale: a fifth of a typical update's gas, so 5,000 deposits fill the target | vote, then `GasParams` | ≤ 0.1 POL |
 | Gas pool target | 50 POL; rationale: about 1,000 vault updates at a typical 0.05 POL each | vote | ≤ 500 POL |
@@ -3725,7 +3731,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Certificate windows | 256 ids above each watermark; burn, credit and debit records kept 512 in full, with no roots since revision 9.6 (archives and replay); withdrawal records 256–511 with bucket roots of 256 folded every 1,024 (≤ 256 folds); no throttle (C1, N2, N4) | code | — |
 | `toExchange` | 1 csUSDC to `dailyCap` per credit; swap fee on the whole amount, at least 0.05 csUSDC (P2, R1); ≤ 1,024 open credits (P3), ≤ 8 per wallet, the last 256 only for wallets with no open credit (R1; mints and slices take any free slot) | code | — |
 | Exchange credit caps (H2) | kind 0 and 1: `MAX_CREDIT` = 200,000 csUSDC per credit and per rolling 24 hours; kind 1 ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (revision 9.6); kind 2 ≤ `SLICE_MAX` = 1,000 csUSDC | code | — |
-| Mint order caps (Token, revision 9.6) | `net + fee + conversion ≤ MAX_DEPOSIT` = 1,000,000 USDC; `fee ≤ MAX_ORDER_FEE` = 2 csUSDC; `conversion ≤ CONVERSION_MAX_HARD`; while Token is blocked the whole amount goes to `to` (revision 9.7); beyond the window `limit`, relayed again | code | — |
+| Mint order caps (Token, revision 9.6) | `net + fee + conversion ≤ MAX_DEPOSIT` = 1,000,000 USDC; `fee ≤ MAX_ORDER_FEE` (2 csUSDC) `+ floor(1 % × (net + fee + conversion))`; `conversion ≤ CONVERSION_MAX_HARD`; while Token is blocked the whole amount goes to `to` (revision 9.7); beyond the window `limit`, relayed again | code | — |
 | `BondClear` (Bonds, revision 9.6) | `ceil(2N/3)`; the canonical `at = ceilHour(max(exitAt, removedFromVaultAt) + 30 days + Σ closed pauses the node wallet started)` (revision 9.7; Bonds checks `max(exitAt, removedFromVaultAt) + 30 days ≤ at ≤ now`, the signers the pauses; review L-e of revision 9.8) | code / relayer software | — |
 | False-claim records (Custody, revision 9.6) | one per signer key of the copy's history (2,048); the last 256 in full | code | — |
 | Signatures per `relay` | ≤ 64 (accumulation over calls only if the measurement of §13.2 item 18 fails, M9) | code | — |
@@ -3741,8 +3747,8 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | State per contract | ≤ 2 MB; gate 1,638,400 B; 1 s per call at the maximum state (D24) | code | — |
 
 **Where each governable parameter lives** (the `Decision` of a `param` goes to that contract; Gov keeps the
-master copy; revision 9.6): Token: `bridgeFee`, `minWithdrawal`, `swapFee` (for `toExchange`); Mint: `bridgeFee`,
-`minDeposit`, `conversionRate`/`Min`/`Max`, `swapFee` (for the conversion's fee); `bridgeFee` and `swapFee` live in
+master copy; revision 9.6): Token: `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` (for `toExchange`); Mint: `bridgeFee`,
+`bridgeFeeRate`, `minDeposit`, `conversionRate`/`Min`/`Max`, `swapFee` (for the conversion's fee); `bridgeFee`, `bridgeFeeRate` and `swapFee` live in
 both Token and Mint, and a `param` on either goes to both (R2 as amended); Custody: `creditsConfirmations` (and so
 `proofDepth`); Bonds: none (`bondAmount` comes only from a decision of kind `bond`, D21); Exchange: none, it receives
 no decision; the band parameters (`bandDown`, `bandUp`, `bandMinTrade`, `bandIdleDays`) and `conservativePrice` are
@@ -4509,7 +4515,7 @@ Accepted with no change: none.
 
 ## 16. Worked scenarios
 
-Two short stories that follow the money. They use the initial parameters: bridge fee 0.05 csUSDC
+Two short stories that follow the money. They use the initial parameters: bridge fee 0.5 % (at least 0.05 csUSDC)
 each way, conversion 2 % of a deposit (between 1 and 20 csUSDC), swap fee 0.1 % paid by the taker,
 price band −5 % / +20 %, delay threshold 1,000 USDC, daily cap 2,000 USDC. Amounts are rounded;
 the contract keeps 6 decimals for csUSDC and for CS. Transaction fees in CS and Polygon gas are left
@@ -4529,36 +4535,36 @@ must lie between 0.019 and 0.024.
 |---|---|---|---|---|
 | 1 | Bob sends 50,000 CS to Exchange with the note `ask\|0.020` | — | — | Bob → Exchange escrow: 50,000 |
 | 2 | Alice calls `deposit(100 USDC, her Credits wallet)` on the vault and adds the gas fee of 0.01 POL: deposit id 0 | Alice → vault: 100; Alice → gas pool: 0.01 POL | — | — |
-| 3 | R1 and R2 read deposit 0 in a finalized block and sign `Mint`. R3 is offline. Two signatures = `T`: R1 submits `mint` to Mint, which records mint order 0; 10 blocks later R1 and R2 sign the `MintOrder` and R2 relays it to Token | — | 100 minted: 0.052 fee (bridge fee and the conversion's swap fee) → fund; 1.997 → `EXCHANGE` (conversion credit); 97.951 → Alice | — |
-| 3a | R2 relays the conversion credit; Exchange buys from Bob's ask at 0.020; the debits are relayed back to Token | — | `EXCHANGE` → Bob ≈ 1.997 | escrow → Alice (claimable in Exchange): ≈ 99.85 |
+| 3 | R1 and R2 read deposit 0 in a finalized block and sign `Mint`. R3 is offline. Two signatures = `T`: R1 submits `mint` to Mint, which records mint order 0; 10 blocks later R1 and R2 sign the `MintOrder` and R2 relays it to Token | — | 100 minted: 0.502 fee (bridge fee 0.5 and the conversion's swap fee) → fund; 1.988 → `EXCHANGE` (conversion credit); 97.51 → Alice | — |
+| 3a | R2 relays the conversion credit; Exchange buys from Bob's ask at 0.020; the debits are relayed back to Token | — | `EXCHANGE` → Bob ≈ 1.988 | escrow → Alice (claimable in Exchange): ≈ 99.40 |
 | 4 | R3 comes back and sends its signature to Mint with `reportMintSigs`: it counts for participation, nothing else happens | — | — | — |
-| 5 | Alice calls `claimCs()` on Exchange: she now has CS to pay Credits fees | — | — | Exchange → Alice's wallet: ≈ 99.85 |
-| 6 | Carol deposits 500 USDC (id 1) with the 0.01 POL gas fee; R2 and R3 sign, the mint and the conversion are relayed | Carol → vault: 500; Carol → gas pool: 0.01 POL | 500 minted: 0.05 → fund, ≈ 9.99 → Bob, ≈ 0.01 → fund, ≈ 489.95 → Carol | escrow → Carol: ≈ 499.45 |
+| 5 | Alice calls `claimCs()` on Exchange: she now has CS to pay Credits fees | — | — | Exchange → Alice's wallet: ≈ 99.40 |
+| 6 | Carol deposits 500 USDC (id 1) with the 0.01 POL gas fee; R2 and R3 sign, the mint and the conversion are relayed | Carol → vault: 500; Carol → gas pool: 0.01 POL | 500 minted: 2.5 → fund, ≈ 9.94 → Bob, ≈ 0.01 → fund, 487.55 → Carol | escrow → Carol: ≈ 497.00 |
 | 7 | Carol calls `toExchange(200.20, 0.020)` on Token; the credit is relayed; Exchange takes 10,000 CS of Bob's ask; the debits are relayed | — | Carol → `EXCHANGE`: 200.20; then → Bob: 200; → fund: 0.20 | escrow → Carol (claimable): 10,000 |
-| 8 | Bob calls `burnForEvm(200, 0xBob)` on Token: burn request id 0; R1 relays it to Custody as withdrawal record 0 | — | 0.05 → fund; 199.95 burned | — |
-| 9 | Once the Custody record is 10 blocks deep (≈ 13 s), R1 and R3 sign `Claim(id 0, 0xBob, 199.95)` and publish the signatures | — | — | — |
-| 10 | Bob opens the claim page, which collects 2 signatures, and sends `claim` on Polygon. 199.95 is below 1,000: paid at once | vault → Bob: 199.95 | — | — |
+| 8 | Bob calls `burnForEvm(200, 0xBob)` on Token: burn request id 0; R1 relays it to Custody as withdrawal record 0 | — | 1.00 → fund; 199.00 burned | — |
+| 9 | Once the Custody record is 10 blocks deep (≈ 13 s), R1 and R3 sign `Claim(id 0, 0xBob, 199.00)` and publish the signatures | — | — | — |
+| 10 | Bob opens the claim page, which collects 2 signatures, and sends `claim` on Polygon. 199.00 is below 1,000: paid at once | vault → Bob: 199.00 | — | — |
 | 11 | R2 rotates its Polygon signing key (in Registry and Bonds). The three relayers sign the new signer list; R1's software sends it to the nine copies on Credits and to the vault, first from R1's registered submitter account, paying the gas, and the vault refunds it from the gas pool (≈ 0.0135 POL at 40 gwei, about 340,000 refunded gas as the vault's scenario test measures; on Polygon Amoy on 2026-12-09, at 60 gwei, a signed `pause` was refunded 0.014736 POL and an `unpause` 0.0092412 POL) | gas pool → R1's submitter account: ≈ 0.0135 POL | — | — |
 
 **After step 11.**
 
 | Who | USDC (Polygon) | csUSDC | CS |
 |---|---|---|---|
-| Vault (users' USDC) | 400.05 | — | — |
+| Vault (users' USDC) | 401.00 | — | — |
 | Vault gas pool | ≈ 0.0065 POL | — | — |
-| Alice | — | ≈ 97.95 | ≈ 99.85 |
-| Carol | — | ≈ 289.75 | ≈ 10,499.45 |
-| Bob | +199.95 | ≈ 11.99 | ask left: ≈ 39,400.70 in escrow |
-| Fee fund | — | ≈ 0.36 | — |
-| **csUSDC in circulation** | | **400.05** | |
+| Alice | — | ≈ 97.51 | ≈ 99.40 |
+| Carol | — | ≈ 287.35 | ≈ 10,497.00 |
+| Bob | +199.00 | ≈ 11.93 | ask left: ≈ 39,403.60 in escrow |
+| Fee fund | — | ≈ 4.21 | — |
+| **csUSDC in circulation** | | **401.00** | |
 
-The main invariant holds: 400.05 csUSDC in circulation = 400.05 USDC of users in the vault. The gas pool is POL kept apart; it only pays refunds for updates sent to the vault.
+The main invariant holds: 401.00 csUSDC in circulation = 401.00 USDC of users in the vault. The gas pool is POL kept apart; it only pays refunds for updates sent to the vault.
 
 **Rewards.** For the epoch of these deposits they are zero: a slice spends what the fund held at the epoch's start, and it was
-empty (revision 9.12). The fund of 0.36 csUSDC is spent in the next epoch, as follows. In every hour slot Token sends 1/168 of the epoch's fund to Exchange as
-a slice, which buys from the lowest asks, here Bob's. With a fund of 0.36
-csUSDC it buys ≈ 18 CS over the week, as long as Bob's ask stays inside the band: from the third day without a qualifying trade the
-reference falls 5 % a day, and once the ceiling is below 0.020 the slices no longer reach the ask. Rewards' accounting gives ≈ 6 CS to each relayer that took part
+empty (revision 9.12). The fund of 4.21 csUSDC is spent in the next epoch, as follows. In every hour slot Token sends 1/168 of the epoch's fund to Exchange as
+a slice, which buys from the lowest asks, here Bob's. With a fund of 4.21
+csUSDC it buys ≈ 210 CS over the week, as long as Bob's ask stays inside the band: from the third day without a qualifying trade the
+reference falls 5 % a day, and once the ceiling is below 0.020 the slices no longer reach the ask. Rewards' accounting gives ≈ 70 CS to each relayer that took part
 in at least 80 % of the work: R1, R2 and R3 (R3 missed one deposit out of two, but its late
 signature and its hourly digests count); the shares are paid as claims in Exchange. Each share goes 20 % to the relayer's owner and 80 % to
 its delegators in proportion to their delegation. With more traffic the same rule gives
@@ -4584,7 +4590,7 @@ the relayers (D20).
 1. Erin deposits 1,500 USDC. R5 is offline. R7 signs `Mint` with amount 1,600 (a bug or a lie) and
    publishes it.
 2. R1, R2, R4 and R6 sign the correct data: 4 identical signatures = `T`, so the mint certificate is
-   relayed to Mint, its mint order to Token, and Token credits 1,500 csUSDC. Erin receives ≈ 1,479.95 csUSDC and the CS bought with 20 csUSDC (the
+   relayed to Mint, its mint order to Token, and Token credits 1,500 csUSDC. the bridge fee is 7.5; Erin receives ≈ 1,472.50 csUSDC and the CS bought with 20 csUSDC (the
    conversion maximum).
 3. Anyone reports R7's signature with `reportMintSigs`: it does not block anything, it gives R7 an orphan
    mark. More than three
@@ -4593,7 +4599,7 @@ the relayers (D20).
 
 **B. A large withdrawal.**
 
-1. Erin burns 1,200 csUSDC (≤ the 2,000 daily cap, so allowed as one withdrawal); net 1,199.95.
+1. Erin burns 1,200 csUSDC (≤ the 2,000 daily cap, so allowed as one withdrawal); fee 6, net 1,194.
 2. If the signatures Erin presents include at least 2 founders (say R1, R2, R4, R6), the claim is
    paid at once: the whitelist vouches for it.
 3. If they come only from R4, R5, R6, R7, the claim waits 24 hours in the queue. Every relayer

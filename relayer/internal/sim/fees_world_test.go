@@ -39,7 +39,9 @@ func TestBridgeFeeWaitingOrdersAndRateChanges(t *testing.T) {
 	apply(ids[1])
 	a, err := w.Token(0).Accounts(ctx)
 	must(t, err)
-	if a.Fund != 2*first.Fee || a.Supply != 2000*usd {
+	// a slice may have moved part of the fund to EXCHANGE, beside the two conversions
+	in := 2 * (first.Fee + first.Conversion)
+	if a.Fund+a.Exchange != in || a.Supply != 2000*usd {
 		t.Fatalf("%+v", a)
 	}
 	// cut in force: the minimum alone
@@ -61,7 +63,7 @@ func TestBridgeFeeWaitingOrdersAndRateChanges(t *testing.T) {
 	}
 	a, err = w.Token(0).Accounts(ctx)
 	must(t, err)
-	if a.Supply != 2000*usd-(100*usd-50_000)-99*usd || a.Fund != 2*first.Fee+50_000+usd {
+	if a.Supply != 2000*usd-(100*usd-50_000)-99*usd || a.Fund+a.Exchange != in+50_000+usd {
 		t.Fatalf("%+v", a)
 	}
 }

@@ -23,7 +23,8 @@ const (
 	mParticipation  = "getParticipation"
 )
 
-var mintParams = []string{"bridgeFee", "minDeposit", "conversionRate", "conversionMin", "conversionMax", "swapFee"}
+var mintParams = []string{"bridgeFee", "minDeposit", "conversionRate", "conversionMin", "conversionMax", "swapFee",
+	"bridgeFeeRate"}
 
 // MintRecord is getMint. Status 0 is not minted, 1 minted, 2 minted and evicted.
 type MintRecord struct {

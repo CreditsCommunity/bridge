@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
@@ -95,27 +94,11 @@ func (m *measures) walletCalls(ctx context.Context) (string, error) {
 	if err := e.Credits.Transfer(ctx, e.Master, user.Public(), 100*cs); err != nil {
 		return "", err
 	}
-	const n = 8
-	results := make([]string, n)
-	blocks := map[int64]int{}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	start := time.Now()
-	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			res, err := e.Outcome(ctx, user, e.Contracts.Token, "register")
-			mu.Lock()
-			defer mu.Unlock()
-			results[i] = fmt.Sprintf("%d %s %v", res.Code, res.Message, err)
-			if err == nil && res.Code == 0 {
-				blocks[res.StateID.Seq]++
-			}
-		}()
+	got, said, err := bursts(ctx, e, user)
+	e.Facts["wallet_calls"] = got
+	if err != nil {
+		return "", err
 	}
-	wg.Wait()
-	together := time.Since(start).Round(time.Millisecond)
 	last, err := e.LastInnerID(ctx, user.Public())
 	if err != nil {
 		return "", err
@@ -143,15 +126,8 @@ func (m *measures) walletCalls(ctx context.Context) (string, error) {
 	if err := f.credit(ctx, id, who); err != nil {
 		return "", err
 	}
-	got := map[string]any{"together": results, "blocks": blocks, "took": together.String(), "raw": raw}
-	e.Facts["wallet_calls"] = got
-	for _, r := range results {
-		if !strings.HasPrefix(r, "0 ") {
-			return "", fmt.Errorf("of %d calls of one wallet at once: %v", n, results)
-		}
-	}
-	return fmt.Sprintf("%d calls of one wallet at once in %s, blocks %v; %v; deposit %d minted after the operator's "+
-		"transfer", n, together, blocks, raw, id), nil
+	got["raw"] = raw
+	return fmt.Sprintf("%s%v; deposit %d minted after the operator's transfer", said, raw, id), nil
 }
 
 // bandDay wants a BandDay applied once the UTC day of the genesis is over: a real node's time is not moved, so a run

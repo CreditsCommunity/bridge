@@ -497,6 +497,8 @@ jobs:
   e2e-network:
     name: End-to-end ${{ matrix.suite }} on five real nodes
     needs: e2e-network-node
+    concurrency:
+      group: e2e-network-${{ github.ref }}-${{ matrix.suite }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:

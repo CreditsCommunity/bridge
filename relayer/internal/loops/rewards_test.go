@@ -859,7 +859,7 @@ func TestAttestParticipationConditions(t *testing.T) {
 	}
 	for name, payload := range map[string]string{
 		"not a member":          row([32]byte{31: 9}, 1, 2),
-		"expected above 14":     row(node(0), 1, 15),
+		"expected above 16":     row(node(0), 1, 17),
 		"done far above":        row(node(0), 9, 4),
 		"done above 16 a week":  row(node(0), 17, 14),
 		"not canonical numbers": base58Of(node(0)) + ":01:2",
@@ -872,6 +872,39 @@ func TestAttestParticipationConditions(t *testing.T) {
 	good := row(node(0), 8, 7) + "," + row(node(1), 1, 0) + "," + row(node(2), 14, 14)
 	if e, ok := sign(good); !ok || alarmed(e, loops.AlarmParticipationDiffers) {
 		t.Fatalf("signed %v, alarms %v", ok, e.L.Alarms)
+	}
+}
+
+// An epoch of 7 days from a t0 inside a day touches 8 UTC days, and Attest adds 2 expected at the first call of each:
+// its own record of such an epoch says 16.
+func TestAttestParticipationOfEightUTCDays(t *testing.T) {
+	t.Parallel()
+	c := newClusterOf(t, sim.Options{Relayers: 3, Founders: 3, Start: time.Date(2027, 1, 4, 13, 0, 0, 0, time.UTC)})
+	end := genesisT0(t, c.W) + week.Milliseconds()
+	for c.W.NowMs() < end {
+		day := c.W.NowMs() / 86_400_000
+		yesterday := uint64(day - 1)
+		subject := [32]byte{31: 9}
+		_, err := c.W.Attest(0).Attest(ctx, yesterday, "participation",
+			fmt.Sprintf("%d|0|1|0x%x|%s", yesterday, crypto.Keccak256(subject[:]), base58Of(subject)), "0.1.0")
+		must(t, err)
+		// one hour after the next midnight
+		c.W.Advance(time.Duration((day+1)*86_400_000-c.W.NowMs())*time.Millisecond + time.Hour)
+	}
+	advanceTo(t, c.W, 1, 20*time.Minute)
+	today := uint64(c.W.NowMs() / 86_400_000)
+	_, err := c.W.Attest(0).Attest(ctx, today-1, "participation",
+		fmt.Sprintf("%d|0|1|0x%x|%s", today-1, crypto.Keccak256(make([]byte, 32)), base58Of([32]byte{})), "0.1.0")
+	must(t, err) // the call that closes the epoch
+	record, err := c.W.Attest(0).Participation(ctx, 0)
+	must(t, err)
+	if !strings.Contains(record, ":16") {
+		t.Fatalf("Attest's record of the epoch: %q", record)
+	}
+	e := c.Envs[0]
+	e.twice(t, participate)
+	if _, ok := c.signed(t, 0, cert.Participation, "0:5"); !ok || alarmed(e, loops.AlarmParticipationDiffers) {
+		t.Fatalf("%s: signed %v, alarms %v", record, ok, e.L.Alarms)
 	}
 }
 

@@ -18,8 +18,10 @@ const votesSuite = "votes"
 var provedElsewhere = map[cert.Type]string{
 	cert.BondClear:     "release",
 	cert.Participation: "epoch",
-	cert.Payout:        "epoch",
-	cert.RelayerFlag:   "faults-chain",
+	// signed at genesis, they wait for the first epoch's close to be relayed
+	cert.Payees:      "epoch",
+	cert.Payout:      "epoch",
+	cert.RelayerFlag: "faults-chain",
 }
 
 // provenBy is the suite whose certificate-types scenario wants an applied certificate of t.
@@ -53,6 +55,11 @@ func types(ctx context.Context, e *harness.Env, suite string) (string, error) {
 			others = append(others, fmt.Sprintf("%s (%s)", t.Name(), provenBy(t)))
 		}
 	}
-	return fmt.Sprintf("applied: %s; proven by other suites: %s", strings.Join(names(asked), " "),
-		strings.Join(others, ", ")), nil
+	text := fmt.Sprintf("applied: %s; proven by other suites: %s", strings.Join(names(asked), " "),
+		strings.Join(others, ", "))
+	if slices.Contains(asked, cert.BootstrapConditions) {
+		text += ". BootstrapConditions is never published: taken from the calls Registry took from the founders' own " +
+			"relayers (on a network the harness writes the rows, and this suite does not run there)"
+	}
+	return text, nil
 }

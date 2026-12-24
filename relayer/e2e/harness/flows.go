@@ -330,10 +330,30 @@ func (e *Env) takenCalls(ctx context.Context, contract, method string, i int) (i
 	}
 }
 
-// takenBy adds to taken the calls of method in rows that the contract took from wallet.
+// BootstrapRows counts the founders whose own BootstrapConditions row Registry took: the type is never published, so
+// its call is the proof. In the harness each founder's relayer signs and sends its row; on a network the harness writes
+// them.
+func (e *Env) BootstrapRows(ctx context.Context) (int, error) {
+	n := 0
+	for i := range e.founders {
+		took, err := e.takenCalls(ctx, e.Contracts.Registry, "relay:"+cert.BootstrapConditions.Name(), i)
+		if err != nil {
+			return 0, err
+		}
+		n += min(took, 1)
+	}
+	return n, nil
+}
+
+// takenBy adds to taken the calls of method in rows that the contract took from wallet. "relay:T" is a relay of the
+// type T.
 func takenBy(rows []credits.ContractTx, method string, wallet [32]byte, taken map[credits.TxID]bool) {
 	for _, r := range rows {
-		if r.Method == method && r.Source == wallet && r.Succeeded() {
+		name := r.Method
+		if name == "relay" && len(r.Params) > 0 && r.Params[0].VString != nil && strings.Contains(method, ":") {
+			name += ":" + *r.Params[0].VString
+		}
+		if name == method && r.Source == wallet && r.Succeeded() {
 			taken[r.ID] = true
 		}
 	}

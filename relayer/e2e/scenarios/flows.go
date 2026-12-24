@@ -658,6 +658,10 @@ func applied(ctx context.Context, e *harness.Env) (map[cert.Type]int, map[cert.T
 	} else if ok {
 		n[cert.Genesis]++
 	}
+	// BootstrapConditions is never published: each applicant sends its own to Registry
+	if n[cert.BootstrapConditions], err = e.BootstrapRows(ctx); err != nil {
+		return nil, nil, err
+	}
 	return n, published, nil
 }
 

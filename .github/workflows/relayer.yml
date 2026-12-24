@@ -68,6 +68,10 @@ on:
         description: Its relayers (not for network-stress)
         type: string
         default: '7'
+      e2e_stress_turn:
+        description: Its relayers' submit_turn (15s is the default of operators)
+        type: string
+        default: '5s'
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -76,7 +80,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.e2e_stress }}-${{ inputs.e2e_stress_args }}-${{ inputs.e2e_stress_relayers }}-${{ inputs.e2e_stress_turn }}
   cancel-in-progress: true
 
 permissions:
@@ -542,6 +546,7 @@ jobs:
     env:
       E2E_NET_SUITE: ${{ matrix.suite }}
       E2E_STRESS: ${{ inputs.e2e_stress_args }}
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
       E2E_REPO: ${{ github.workspace }}
@@ -824,6 +829,7 @@ jobs:
       CREDITS_NODE: ${{ github.workspace }}/node
       E2E_RELAYERS: ${{ inputs.e2e_stress_relayers }}
       E2E_STRESS: ${{ inputs.e2e_stress_args }}
+      E2E_SUBMIT_TURN: ${{ inputs.e2e_stress_turn }}
     steps:
       - uses: actions/checkout@v4
 

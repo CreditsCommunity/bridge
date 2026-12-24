@@ -691,7 +691,8 @@ suite adds an `iptables` rule (through `sudo -n`) to make two relayers' URLs unr
 
 `gh workflow run relayer.yml -f e2e_stress=SUITE -f e2e_stress_args=ARGS -f e2e_stress_relayers=N` runs one stress suite
 and nothing else (`E2E_STRESS=ARGS E2E_RELAYERS=N e2e/run.sh WORK_DIR SUITE` elsewhere). What it measured is in the
-report's `facts`, also when it fails; the same `seed` makes the same users, amounts, order and faults, not the same timing.
+report's `facts`, also when it fails; `E2E_SUBMIT_TURN` (input `e2e_stress_turn`) is the relayers' `submit_turn`, 5 s as
+in the other suites or `15s` as operators have it; the same `seed` makes the same users, amounts, order and faults, not the same timing.
 
 | Suite | What it does | Settings |
 |---|---|---|

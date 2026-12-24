@@ -64,7 +64,7 @@ const (
 	// run first in the next one.
 	cycleBudget = time.Minute
 	// stepWait is how long a cycle waits for a step, and the step's deadline.
-	stepWait = 20 * time.Second
+	stepWait = loops.StepLimit
 	// guardWait is that of the watchdog and of the refresh before it.
 	guardWait = time.Minute
 	// backgroundWait is how long a cycle waits for a step that reads much (up to 1,024 delegation lists), and

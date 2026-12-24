@@ -22,9 +22,11 @@ const (
 	AlarmBurnDiffers = "burn-record-differs"
 	// burnScan bounds the ids one BurnStep signs.
 	burnScan = 2048
+	// StepLimit is the deadline of a step of the cycle.
+	StepLimit = 20 * time.Second
 	// stepBudget is the time after which BurnStep and WithdrawalStep take on no further record; the rest waits for
-	// the next cycle.
-	stepBudget = 30 * time.Second
+	// the next cycle. It leaves a quarter of the step for the record under way.
+	stepBudget = StepLimit * 3 / 4
 )
 
 // falseBurnTo is the recipient the fault false-cert=Burn signs: the same for all who have it.

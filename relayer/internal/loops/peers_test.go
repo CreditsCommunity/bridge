@@ -206,7 +206,7 @@ func TestIncompleteClaimsDoNotStarveACompleteOne(t *testing.T) {
 	}
 }
 
-// slowRecords takes 20 s of the relayer's clock for each record.
+// slowRecords takes 10 s of the relayer's clock for each record.
 type slowRecords struct {
 	loops.Records
 	c     *wcluster
@@ -215,7 +215,7 @@ type slowRecords struct {
 
 func (s slowRecords) Get(ctx context.Context, src archive.Source, id uint64) (archive.Record, error) {
 	*s.calls++
-	s.c.W.Advance(20 * time.Second)
+	s.c.W.Advance(10 * time.Second)
 	return s.Records.Get(ctx, src, id)
 }
 

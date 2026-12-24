@@ -52,6 +52,9 @@ func (r *wdRun) checkHeldViews(ctx context.Context) ([]Failure, error) {
 			v, err = e.vaultAt(ctx, held.Hour)
 			cur := period.Hour(e.View.NowMs)
 			switch {
+			case errors.Is(err, errNoVaultYet):
+				// no vault to have shown it, and no honest relayer signs a view of that hour
+				return false, true
 			case errors.Is(err, evm.ErrNotFinal):
 				notYet = fmt.Errorf("%w: own vault at hour %d: %w", errNotYet, held.Hour, err)
 				return false, false

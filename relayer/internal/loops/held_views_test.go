@@ -128,6 +128,7 @@ func TestHeldViewCompared(t *testing.T) {
 		more                bool
 		vault               error
 		differs, unreadable bool
+		preDeploy           bool // the held hour began before the vault was deployed
 	}{
 		{name: "no view yet", hour: func(uint64) uint64 { return 0 }, more: true},
 		{name: "hour in the future", hour: func(h uint64) uint64 { return h + 2 }, differs: true},
@@ -140,6 +141,8 @@ func TestHeldViewCompared(t *testing.T) {
 		{name: "recent state gone", more: true, vault: gone, unreadable: true},
 		{name: "old, other failure", age: old, vault: errors.New("unreachable"), unreadable: true},
 		{name: "not final", vault: evm.ErrNotFinal},
+		// no honest relayer signs a view of such an hour: whatever it holds was certified falsely
+		{name: "hour before the deploy", more: true, preDeploy: true, differs: true},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			t.Parallel()
@@ -174,6 +177,11 @@ func TestHeldViewCompared(t *testing.T) {
 				must(t, err)
 				e.L.Vault = vaultFailsAt{vault, h.Number.Uint64(), x.vault}
 			}
+			if x.preDeploy {
+				h, err := e.L.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.L.Finalized)
+				must(t, err)
+				e.L.Cfg.Polygon.VaultDeployBlock = h.Number.Uint64() + 1
+			}
 			check := func(differs, unreadable bool) {
 				t.Helper()
 				c.judged(t, e)
@@ -190,7 +198,8 @@ func TestHeldViewCompared(t *testing.T) {
 					t.Fatal(e.L.Alarms)
 				}
 			}
-			if !x.differs {
+			if !x.differs || x.preDeploy { // Mint and Bonds hold views of that hour too: none can come to agree
+
 				return
 			}
 			// found once, it stays while the contract's view cannot be read, and until another view agrees

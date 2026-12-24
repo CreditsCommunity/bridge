@@ -69,7 +69,9 @@ type Env struct {
 	Ten     contracts.Ten
 	// Facts is what a suite measured, for the report.
 	Facts map[string]any
-	net   *network // the network mode (network.go)
+	// SeenApplied holds what a suite has seen a contract answer applied (target, type and key).
+	SeenApplied map[string]bool
+	net         *network // the network mode (network.go)
 
 	opts      options
 	founders  []*founder

@@ -681,11 +681,30 @@ func appliedOf(ctx context.Context, published map[cert.Type]map[string]cert.Fact
 	return n, nil
 }
 
-// certDoneOf is getCertDone on the contracts of e.
+// certDoneOf is getCertDone on the contracts of e, with what was already seen applied.
 func certDoneOf(e *harness.Env) certDone {
-	return func(ctx context.Context, target cert.Target, t cert.Type, key string) (string, error) {
+	if e.SeenApplied == nil {
+		e.SeenApplied = map[string]bool{}
+	}
+	return remembered(e.SeenApplied, func(ctx context.Context, target cert.Target, t cert.Type, key string) (string, error) {
 		cd, err := e.Ten.Target(target).CertDone(ctx, t, key)
 		return cd.State, err
+	})
+}
+
+// remembered is done, answering applied for what seen says it has answered applied before: a contract may forget it
+// (Bonds does a BondClear once the bond is withdrawn).
+func remembered(seen map[string]bool, done certDone) certDone {
+	return func(ctx context.Context, target cert.Target, t cert.Type, key string) (string, error) {
+		at := target.String() + " " + t.Name() + " " + key
+		if seen[at] {
+			return "applied", nil
+		}
+		state, err := done(ctx, target, t, key)
+		if err == nil && state == "applied" {
+			seen[at] = true
+		}
+		return state, err
 	}
 }
 

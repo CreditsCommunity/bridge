@@ -53,3 +53,20 @@ func TestOnlyAnAppliedCertificateCounts(t *testing.T) {
 		}
 	}
 }
+
+// What a contract was seen to have applied stays applied for the suite, also when the contract forgets it: Bonds answers
+// none for a BondClear once the bond is withdrawn.
+func TestAppliedOnceSeenStays(t *testing.T) {
+	published := map[cert.Type]map[string]cert.Fact{cert.BondClear: {"w:1": {Type: cert.BondClear}}}
+	state, seen := "none", map[string]bool{}
+	done := remembered(seen, func(context.Context, cert.Target, cert.Type, string) (string, error) { return state, nil })
+	for i, want := range []struct {
+		state string
+		n     int
+	}{{"none", 0}, {"applied", 1}, {"none", 1}} {
+		state = want.state
+		if n, err := appliedOf(context.Background(), published, done); err != nil || n[cert.BondClear] != want.n {
+			t.Errorf("reading %d: %d applied, want %d: %v", i, n[cert.BondClear], want.n, err)
+		}
+	}
+}

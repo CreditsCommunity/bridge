@@ -261,6 +261,14 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 		}
 		a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
 		e.Logf("hour %d of epoch %d: accounting %+v %v", (at()-ep*epochMs)/3_600_000, ep, a, err)
+		// what each source holds of the members, done:expected, which decides who Rewards pays
+		for name, read := range map[string]func(context.Context, uint64) (string, error){
+			"Attest": e.Ten.Attest.Participation, "Mint": e.Ten.Mint.Participation,
+		} {
+			if text, err := read(ctx, uint64(ep)); err != nil || text != "" {
+				e.Logf("participation of %s: %s %v", name, text, err)
+			}
+		}
 		return nil
 	}
 	upTo := func(target int64) error {

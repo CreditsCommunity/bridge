@@ -77,9 +77,15 @@ type options struct {
 	// noGenesisFile: the relayers start with new stores after the genesis, without its file. By default each relayer
 	// of set 0 has a store from before the genesis, which it signed, as in production.
 	noGenesisFile bool
+	// wire changes what a starting process is wired from (the stress tests: chaos_test.go).
+	wire func(*node, *relayer.Deps)
+	// noPrime: a restarted relayer has not seen the blocks made while it was away, as in production.
+	noPrime bool
 }
 
 type cluster struct {
+	wire    func(*node, *relayer.Deps)
+	noPrime bool
 	// founders is how many of the identities the configuration names as founders.
 	founders      int
 	t             *testing.T
@@ -107,7 +113,8 @@ func newCluster(t *testing.T, o options) *cluster {
 	if o.Relayers == 0 {
 		o.Relayers = 7
 	}
-	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, founders: o.Relayers}
+	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, founders: o.Relayers,
+		wire: o.wire, noPrime: o.noPrime}
 	for i := range o.Relayers {
 		x := &node{i: i, c: c, dir: t.TempDir(), faults: o.faults[i], logs: &logBuffer{}}
 		c.N = append(c.N, x)
@@ -164,7 +171,9 @@ func (x *node) start() {
 	st, err := store.Open(file, store.Identity{ChainID: w.ChainID(),
 		Vault: w.VaultAddress(), Registry: w.Bridge(), NodeWallet: id.NodeWallet})
 	must(t, err)
-	must(t, w.PrimeStore(st, watched))
+	if fresh || !x.c.noPrime {
+		must(t, w.PrimeStore(st, watched))
+	}
 	cfg := x.config()
 	pub, err := publish.New(cfg.Publish.Dir, w.ChainID(), w.Bridge())
 	must(t, err)
@@ -175,7 +184,7 @@ func (x *node) start() {
 	must(t, err)
 	peers := clusterPeers{x.c}
 	w.Restart(x.i)
-	r, err := relayer.New(relayer.Deps{
+	deps := relayer.Deps{
 		DialRemote: func(string) credits.Chain { return w.Chain() },
 		Cfg:        cfg, Store: st, Pub: pub, Peers: peers, Own: peers, Ten: w.Ten(x.i), Chain: w.Chain(),
 		Polygon: polygon, Vault: w.VaultReader(), Submitter: w.Submitter(x.i), NodeWallet: id.NodeWallet,
@@ -183,7 +192,11 @@ func (x *node) start() {
 		Log: slog.New(slog.NewTextHandler(x.logs, &slog.HandlerOptions{Level: slog.LevelWarn})),
 		// no deadline of a step fires: a cycle waits for every step, so a run is the same on a loaded machine
 		After: func(time.Duration) <-chan time.Time { return nil },
-	})
+	}
+	if x.c.wire != nil {
+		x.c.wire(x, &deps)
+	}
+	r, err := relayer.New(deps)
 	must(t, err)
 	x.st, x.pub, x.r, x.up = st, pub, r, true
 }

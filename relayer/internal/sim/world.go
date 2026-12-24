@@ -129,6 +129,13 @@ type World struct {
 	refunds     map[common.Address]*big.Int
 	drops       map[dropKey]bool
 	unknown     map[int]int
+
+	// netfaults.go
+	fate   func(i int, method string) Fate
+	lag    map[int]*nodeLag
+	late   []lateTx
+	frozen *time.Time            // the time of the node whose view is shown
+	real   map[cert.Target]model // the network's models, always
 }
 
 func (o Options) withDefaults() Options {
@@ -245,6 +252,7 @@ func NewWorld(o Options) *World {
 	}
 	slices.SortFunc(w.set0, func(a, b cert.Member) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
 
+	w.real = w.models
 	w.newVault()
 	w.models[cert.TargetToken] = newToken()
 	w.models[cert.TargetCustody] = newCustody()
@@ -472,10 +480,14 @@ func (w *World) userCall(t cert.Target, from [32]byte, tx txInfo, fn func(c *cal
 // ---- time ------------------------------------------------------------------------------------
 
 // NowMs is the time of the Credits head block.
-func (w *World) NowMs() int64 { return w.headTimeMs() }
+func (w *World) NowMs() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.headTimeMs()
+}
 
 // Advance moves the time on: both chains produce the blocks of d.
-func (w *World) Advance(d time.Duration) { w.Clock.Advance(d) }
+func (w *World) Advance(d time.Duration) { w.after(d) }
 
 // AdvanceCreditsBlocks produces n Credits blocks (and the Polygon blocks of that time).
 func (w *World) AdvanceCreditsBlocks(n int) { w.Clock.Advance(time.Duration(n) * w.opts.CreditsBlock) }

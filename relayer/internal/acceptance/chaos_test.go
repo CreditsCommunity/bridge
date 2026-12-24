@@ -544,7 +544,10 @@ func (h *chaos) payOne() {
 			continue
 		}
 		if len(h.claimFiles(b.id)) > 0 {
-			_ = h.pay(b.id)
+			// a queued claim waits for its day: the user behind it does not
+			if err := h.pay(b.id); err != nil && strings.Contains(err.Error(), "AlreadyClaimed") {
+				continue
+			}
 		}
 		if h.calm && !h.W.Paid(b.id) {
 			continue

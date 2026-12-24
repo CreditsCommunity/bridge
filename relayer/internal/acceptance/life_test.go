@@ -416,8 +416,8 @@ func (l *life) catchUp() {
 		}
 		return false
 	}
+	defer func(was bool) { l.quiet = was }(l.quiet)
 	l.quiet = true
-	defer func() { l.quiet = false }()
 	for range 20 {
 		if os.Getenv("LIFE_CATCHUP") == "0" || !behind() {
 			return
@@ -432,6 +432,7 @@ func (l *life) hour() {
 	now := l.W.Clock.Now()
 	l.W.Advance(now.Truncate(time.Hour).Add(time.Hour + past).Sub(now))
 	l.prime()
+	_ = l.W.ExecuteQueued(16) // as anyone may, for the claims above the vault's daily sum whose day is over
 	for range 2 {
 		l.step()
 		for range 3 {
@@ -654,6 +655,11 @@ func TestLife(t *testing.T) {
 		if len(l.broken) > 20 {
 			break
 		}
+	}
+	// a day and more with no user and no new fault, for the claims in the vault's queue
+	l.quiet = true
+	for range 26 {
+		l.hour()
 	}
 	l.settle(300)
 	l.report()

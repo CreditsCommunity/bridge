@@ -516,7 +516,6 @@ func epochFlows(e *harness.Env) []Scenario {
 // bondRelease lives the 30 days after relayer i's exit, has its BondClear applied and takes the bond back: all of it to
 // its return wallet, the call's fee being the node wallet's.
 func bondRelease(ctx context.Context, e *harness.Env, i int, had units.CS) (string, error) {
-	const dayMs = 86_400_000
 	node := e.NodeWallet(i)
 	bond := func() (contracts.Bond, error) {
 		b, ok, err := e.Ten.Bonds.Bond(ctx, node)
@@ -524,6 +523,11 @@ func bondRelease(ctx context.Context, e *harness.Env, i int, had units.CS) (stri
 			err = fmt.Errorf("Bonds holds no bond of relayer %d", i+1)
 		}
 		return b, err
+	}
+	// every relayer pauses for a set that is hours behind: the clock moves only once the vault and the copies hold the
+	// one without this member
+	if err := waitSetWithout(ctx, e, node); err != nil {
+		return "", err
 	}
 	// Bonds learns that the vault holds the set without it from a vault view, one an hour: the clock is moved past the
 	// next ones
@@ -537,16 +541,35 @@ func bondRelease(ctx context.Context, e *harness.Env, i int, had units.CS) (stri
 	if err != nil {
 		return "", err
 	}
-	// one jump: nothing of the 30 days is needed; the hour BondClear is rounded up to is jumped too
-	if err := jumpTo(ctx, e, e.Now().UnixMilli()-e.T0Ms+30*dayMs+2*3_600_000); err != nil {
+	// a pause adds its length to the date and nothing lifts one here
+	if err := unpaused(ctx, e); err != nil {
 		return "", err
 	}
-	var b contracts.Bond
-	err = e.Wait(ctx, 20*time.Minute, "the BondClear to be applied", func() (bool, error) {
-		b, err = bond()
-		return b.ClearedExitNonce == b.ExitNonce, err
-	})
+	b, err := bond()
 	if err != nil {
+		return "", err
+	}
+	// one jump, to when Bonds' record makes it due: nothing of the 30 days is needed
+	due := clearDue(b)
+	if err := jumpTo(ctx, e, due+5*60_000-e.T0Ms); err != nil {
+		return "", err
+	}
+	// a relayer looks at a leaving bond once an hour of chain time: what it was not ready for at its first look it sees
+	// again only after the clock has moved an hour
+	for look := 1; ; look++ {
+		err = e.Wait(ctx, 5*time.Minute, "the BondClear to be applied", func() (bool, error) {
+			b, err = bond()
+			return b.ClearedExitNonce == b.ExitNonce, err
+		})
+		if err == nil || look == 4 || ctx.Err() != nil {
+			break
+		}
+		if jumpErr := e.Live(ctx, 61*time.Minute, 61*time.Minute, 0); jumpErr != nil {
+			return "", jumpErr
+		}
+	}
+	if err != nil {
+		err = fmt.Errorf("%w: due at %s, the clock at %s", err, time.UnixMilli(due).UTC(), e.Now().UTC())
 		return "", err
 	}
 	if err := waitApplied(ctx, e, 8*time.Minute, cert.BondClear); err != nil {
@@ -590,6 +613,69 @@ func wholeBond(had, held, amount units.CS) error {
 	if had != amount || held != had {
 		return fmt.Errorf("the member had a bond of %s CS before it left and Bonds holds %s; bondAmount is %s", had,
 			held, amount)
+	}
+	return nil
+}
+
+// waitSetWithout waits until Registry's newest set is without node and the vault and every copy hold it.
+func waitSetWithout(ctx context.Context, e *harness.Env, node [32]byte) error {
+	return e.Wait(ctx, 8*time.Minute, "the vault and the copies to hold the set without it", func() (bool, error) {
+		set, _, err := e.Ten.Registry.SignerSetRecord(ctx, -1)
+		if err != nil {
+			return false, err
+		}
+		if slices.ContainsFunc(set.Members, func(m cert.Member) bool { return m.NodeWallet == node }) {
+			return false, fmt.Errorf("Registry's set %d still holds it", set.Nonce)
+		}
+		copies := map[cert.Target]uint64{}
+		for _, t := range cert.Targets(cert.Fact{Type: cert.SignerSet}) {
+			c, err := e.Ten.Target(t).CopySet(ctx, -1)
+			if err != nil {
+				return false, err
+			}
+			copies[t] = c.Nonce
+		}
+		vault, err := e.VaultNonce(ctx)
+		if err != nil {
+			return false, err
+		}
+		err = setHeld(set.Nonce, vault, copies)
+		return err == nil, err
+	})
+}
+
+// setHeld is why the vault or a copy does not hold the set of nonce.
+func setHeld(nonce, vault uint64, copies map[cert.Target]uint64) error {
+	if vault < nonce {
+		return fmt.Errorf("the vault holds set %d, not %d", vault, nonce)
+	}
+	for t, held := range copies {
+		if held < nonce {
+			return fmt.Errorf("%s holds set %d, not %d", t, held, nonce)
+		}
+	}
+	return nil
+}
+
+// clearDue is when Bonds' record makes the BondClear of an exit due, no pause counted: 30 days after the later of the
+// exit and the removal from the vault, on a whole hour (spec, Decision 28).
+func clearDue(b contracts.Bond) int64 {
+	const hourMs, delayMs = 3_600_000, 30 * 86_400_000
+	return (max(b.ExitAtMs, b.RemovedFromVaultAt) + delayMs + hourMs - 1) / hourMs * hourMs
+}
+
+// unpaused is why Token or the vault is paused.
+func unpaused(ctx context.Context, e *harness.Env) error {
+	p, err := e.Ten.Token.Pause(ctx)
+	if err != nil {
+		return err
+	}
+	vault, err := e.VaultPaused(ctx)
+	if err != nil {
+		return err
+	}
+	if p.Kind != 0 || vault {
+		return fmt.Errorf("something paused: Token at level %d, the vault %v", p.Kind, vault)
 	}
 	return nil
 }

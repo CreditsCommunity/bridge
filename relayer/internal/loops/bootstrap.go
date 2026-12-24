@@ -317,7 +317,7 @@ func (e *Env) readApplicants(ctx context.Context, st *bootState) (bool, error) {
 		return true, nil
 	}
 	if e.View.NowMs-st.StartMs < bootWaitMs || !any {
-		e.log().Warn("bootstrap: conditions not all read yet, trying again", "day", st.Day)
+		e.log().Warn("bootstrap: conditions not all read yet, trying again", "day", st.Day, "row", st.rowText())
 		return false, nil
 	}
 	e.log().Warn("bootstrap: conditions attested with unknown values", "day", st.Day)
@@ -372,8 +372,22 @@ func (e *Env) signBootstrap(ctx context.Context, st *bootState, applicants []con
 	if err := e.saveState(stateBootstrapDay, st); err != nil {
 		return err
 	}
+	e.log().Info("bootstrap: conditions signed", "day", st.Day, "row", st.rowText())
 	e.sendBootstrap(ctx, st)
 	return nil
+}
+
+// rowText is the reading of the other applicants: each id with D, T, F and B as T, F or U (unknown).
+func (st *bootState) rowText() string {
+	var out []string
+	for i, v := range st.Entries {
+		text := fmt.Sprintf("%d:", st.Others[i].ID)
+		for _, x := range []cert.Tri{v.D, v.T, v.F, v.B} {
+			text += string("UFT"[x])
+		}
+		out = append(out, text)
+	}
+	return strings.Join(out, " ")
 }
 
 func (e *Env) sendBootstrap(ctx context.Context, st *bootState) {

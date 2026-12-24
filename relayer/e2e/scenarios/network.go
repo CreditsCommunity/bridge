@@ -270,11 +270,38 @@ func restartSeen(events []harness.NodeEvent) (away time.Duration, back bool) {
 	return 0, false
 }
 
-// restart waits for run.sh to stop its last node and start it again (RESTART_AT), and then has a deposit go through:
-// the relayers that use that node and the others go on.
+// awayAt is whether the node was down at t, by what was seen of it.
+func awayAt(events []harness.NodeEvent, t time.Time) (away bool) {
+	for _, ev := range events {
+		if !ev.At.After(t) {
+			away = !ev.Up
+		}
+	}
+	return away
+}
+
+// restart waits for run.sh to stop its last node (RESTART_AT) and has a deposit go through while it is away: the
+// relayers that use that node and the others go on. Then the node comes back.
 func (m *measures) restart(ctx context.Context) (string, error) {
+	err := m.e.Wait(ctx, 25*time.Minute, "run.sh to stop its last node", func() (bool, error) {
+		return slices.ContainsFunc(m.e.NodeEvents(), func(ev harness.NodeEvent) bool { return !ev.Up }), nil
+	})
+	if err != nil {
+		return "", err
+	}
+	f := &faulty{e: m.e}
+	start := time.Now()
+	id, user, err := f.newcomer(ctx)
+	if err != nil {
+		return "", err
+	}
+	made := awayAt(m.e.NodeEvents(), start)
+	if err := f.credit(ctx, id, user); err != nil {
+		return "", err
+	}
+	credited := time.Now()
 	var away time.Duration
-	err := m.e.Wait(ctx, 25*time.Minute, "the restarted node to be back", func() (bool, error) {
+	err = m.e.Wait(ctx, 25*time.Minute, "the restarted node to be back", func() (bool, error) {
 		var back bool
 		away, back = restartSeen(m.e.NodeEvents())
 		return back, nil
@@ -282,18 +309,12 @@ func (m *measures) restart(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	f := &faulty{e: m.e}
-	id, user, err := f.newcomer(ctx)
-	if err != nil {
-		return "", err
-	}
-	start := time.Now()
-	if err := f.credit(ctx, id, user); err != nil {
-		return "", err
-	}
+	before := awayAt(m.e.NodeEvents(), credited)
 	m.e.Facts["node_events"] = m.e.NodeEvents()
-	return fmt.Sprintf("the node was away %s; deposit %d minted and credited %s after", away.Round(time.Second), id,
-		time.Since(start).Round(time.Second)), nil
+	m.e.Facts["node_restart"] = map[string]any{"away": away.String(), "depositMadeWhileAway": made,
+		"creditedAfter": credited.Sub(start).String(), "creditedWhileAway": before}
+	return fmt.Sprintf("the node was away %s; deposit %d, made while it was away: %t, credited %s after, before it was "+
+		"back: %t", away.Round(time.Second), id, made, credited.Sub(start).Round(time.Second), before), nil
 }
 
 // oneState waits for every node to hold each of the ten contracts with one state.

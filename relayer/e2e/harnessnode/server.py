@@ -123,6 +123,11 @@ class Handler:
         if sci is not None and method == "relay" and sci.params and sci.params[0].v_string:
             method += ":" + sci.params[0].v_string
         print(f"flow {base58.b58encode(bytes(tx.source)).decode()} {method} {code} {tx.id}\n", end="", flush=True)  # one write: the calls come together
+        if method in ("attest", "submitDigest", "reportMintSigs", "mint"):
+            # the first two arguments: a day and a kind, an hour and a digest, a deposit
+            args = " ".join(str(v.v_long if v.v_string is None else v.v_string)[:66] for v in (sci.params or [])[:2])
+            at = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(self.chain.now_ms() / 1000))
+            print(f"called {base58.b58encode(bytes(tx.source)).decode()} {method} {code} at {at} with {args}\n", end="", flush=True)
 
     def TransactionFlow(self, transaction):
         try:

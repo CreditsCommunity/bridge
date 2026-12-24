@@ -255,7 +255,10 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	end := (ep + 1) * epochMs
 	// live jumps to target, or a day ahead if that is nearer, and logs what Rewards holds of the epoch
 	live := func(target int64) error {
-		step := time.Duration(min(dayMs, target-at())) * time.Millisecond
+		// a relayer reads the conditions of a day in its first hour only, and Attest charges them for every day it is
+		// called on: each jump stops just after midnight
+		midnight := (e.Now().UnixMilli()/dayMs+1)*dayMs + 5*60_000 - e.T0Ms
+		step := time.Duration(min(midnight, target)-at()) * time.Millisecond
 		if err := e.Live(ctx, step, step, 0); err != nil {
 			return err
 		}
@@ -263,7 +266,7 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 		e.Logf("hour %d of epoch %d: accounting %+v %v", (at()-ep*epochMs)/3_600_000, ep, a, err)
 		// what each source holds of the members, done:expected, which decides who Rewards pays
 		for name, read := range map[string]func(context.Context, uint64) (string, error){
-			"Attest": e.Ten.Attest.Participation, "Mint": e.Ten.Mint.Participation,
+			"Attest": e.Ten.Attest.Participation, "Mint": e.Ten.Mint.Participation, "Tally": e.Ten.Tally.Participation,
 		} {
 			if text, err := read(ctx, uint64(ep)); err != nil || text != "" {
 				e.Logf("participation of %s: %s %v", name, text, err)
@@ -300,6 +303,16 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("epoch %d lived: %+v", ep, a), nil
+}
+
+// payoutFlows is one lived epoch and its payout, on a genesis and one minted deposit.
+func payoutFlows(e *harness.Env) []Scenario {
+	list := smoke(e)
+	var out []Scenario
+	for _, name := range []string{"genesis", "deposit-and-conversion"} {
+		out = append(out, list[slices.IndexFunc(list, func(s Scenario) bool { return s.Name == name })])
+	}
+	return append(out, Scenario{"epoch", func(ctx context.Context) (string, error) { return epoch(ctx, e) }})
 }
 
 // timedReadsPerDay is the relayers' budget, the default of their configuration.

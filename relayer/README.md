@@ -1250,6 +1250,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `withdrawals-held` | The watchdog has an open suspicion: no withdrawal is signed until it is settled. Read the log for what it found. |
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
 | `version-unadmitted` | The running build's hash is not one Registry admits: Attest, Tally and Registry refuse what it sends with its version (its signatures still count, and nothing is paused). Update the build, or have this version admitted (`admitVersion`). `relayer ctl status` shows the running build beside the version Registry holds of you. |
+| `console-down`, `console-panic` | The web console is configured and does not serve (port taken, token file missing or readable by others), or one of its requests crashed. The relayer goes on; read the log, fix it and restart. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |
@@ -1316,7 +1317,7 @@ conversion while the three relayers are stopped, starts them and counts to the l
 
 ## Operator commands (`relayer ctl`)
 
-Everything an operator does while the relayer runs goes through `relayer ctl`. The command talks to the running
+Everything an operator does while the relayer runs goes through `relayer ctl` (or the [web console](#web-console)). The command talks to the running
 relayer over a Unix socket (`control.socket`); the relayer is the one sender, so nothing is ever sent twice from two
 processes. Every command that changes something is shown first (the calls, the highest fee, the warnings) and asks
 `proceed? [y/N]`; a plan is good for 10 minutes, runs once, and is refused if what it was built on has changed.
@@ -1514,6 +1515,41 @@ chain yourself first.
 - After `fabricated-slash` is accepted signing does not restart: the slashed member stays in Bonds' copy without a
   bond, so `unbonded` keeps failing and cannot be accepted. The way out is that member's own `leave`.
 - It ends no pause: Token and the vault still need their `U` signatures. No other condition for signing changes.
+
+## Web console
+
+The same operations as `relayer ctl`, as pages in a browser, for one person on their own server. It is off unless
+configured, and it listens on a loopback address only.
+
+```sh
+sudo -u credits-relayer relayer console-token -out /var/lib/credits-relayer/keys/console.token
+```
+
+```toml
+[control]
+console_listen = "127.0.0.1:8547"
+console_token_file = "/var/lib/credits-relayer/keys/console.token"
+```
+
+Restart the relayer, then from your own computer:
+
+```sh
+ssh -L 8547:127.0.0.1:8547 server      # and open http://127.0.0.1:8547
+```
+
+Sign in with the content of the token file. **Never expose the console**: no port forwarding on the server, no
+reverse proxy, no `0.0.0.0`. It speaks plain HTTP, which only the SSH tunnel protects.
+
+- Every operation is shown first, with its calls, fees and warnings, and is sent only after you tick the box and
+  confirm. A plan is good for 10 minutes and runs once. Overrides such as `--replace` are off until you turn them on.
+- A session lasts 12 hours. Change the token by removing the file and making it again: all sessions end at once. After
+  5 failed sign-ins in a minute, every sign-in waits.
+- What needs a file or a key on the server (`keygen`, `bond`, `apply`, `lock-bond`, `genesis-sign`) stays on the
+  command line.
+- What the pages show is read at most every 30 seconds (the channels: every 5 minutes), and again after an operation.
+- Cookies are not bound to a port: a program serving another port of `127.0.0.1` on your computer receives the
+  console's cookie. Use a browser profile of its own, and sign out when done.
+- If the console cannot start, the relayer runs all the same, with the alarm `console-down`.
 
 ## False claims, BondClear and unbound keys
 

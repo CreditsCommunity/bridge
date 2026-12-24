@@ -27,7 +27,7 @@ func TestDashboardRendersStatus(t *testing.T) {
 	x := newBox(t)
 	x.fake.StatusV = control.Status{
 		Warnings: []string{"the signing key of the record: set polygon.signer_key_file and restart now", hostile},
-		Relayer: &control.RelayerStatus{ID: 7, Status: "Active", Version: hostile},
+		Relayer:  &control.RelayerStatus{ID: 7, Status: "Active", Version: hostile},
 		Watchdog: "failing", Alarms: []string{"own-index-unread", "relay-refused:Mint"},
 		Waits:             []loops.Wait{{Check: "i1", Why: "no block"}},
 		Bond:              &control.BondStatus{BondCS: "1000000", Clear: "blocked", ClearWhy: "a slash is open", SlashID: -1},
@@ -111,7 +111,13 @@ func TestChannelsPageResend(t *testing.T) {
 			t.Errorf("no %q", want)
 		}
 	}
-	forms := formsOf(body, "resend")
+	// a button by the lagging channel only; the other form of resend names no channel
+	var forms []map[string]string
+	for _, f := range formsOf(body, "resend") {
+		if f["channel"] != "" {
+			forms = append(forms, f)
+		}
+	}
 	if len(forms) != 1 || forms[0]["channel"] != "burns" {
 		t.Fatal(forms)
 	}

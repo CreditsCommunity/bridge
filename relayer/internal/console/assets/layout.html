@@ -1,0 +1,47 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{.CSRF}}">
+<title>{{.Title}} - relayer console</title>
+<link rel="stylesheet" href="console.css">
+<script type="module" src="console.js"></script>
+</head>
+<body data-refresh="{{.Refresh}}">
+{{if .Nav}}<header>
+<nav>{{range .Nav}}<a href="{{.Path}}">{{.Title}}</a> {{end}}</nav>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Sign out</button></form>
+</header>{{end}}
+<main>
+<h1>{{.Title}}</h1>
+<noscript><p class="warn">The pages show the state without JavaScript; the operations need it.</p></noscript>
+{{template "content" .}}
+</main>
+<section id="panel" aria-live="polite" hidden></section>
+</body>
+</html>
+{{end}}
+
+{{define "blocks"}}{{range .Blocks}}<section>
+<h2>{{.Title}}</h2>
+{{range .Lines}}<p{{if .Warn}} class="warn"{{end}}>{{.Text}}</p>
+{{end}}{{with .Table}}<div class="scroll"><table>
+<thead><tr>{{range .Head}}<th>{{.}}</th>{{end}}<th></th></tr></thead>
+<tbody>{{range .Rows}}<tr>{{range .Cells}}<td>{{.}}</td>{{end}}<td>{{range .Forms}}{{template "form" .}}{{end}}</td></tr>
+{{else}}<tr><td>none</td></tr>{{end}}</tbody>
+</table></div>{{end}}
+{{if .Forms}}<div class="forms">{{range .Forms}}{{template "form" .}}{{end}}</div>{{end}}
+</section>
+{{end}}{{end}}
+
+{{define "form"}}<form class="op" method="post" action="#" data-op="{{.Op}}"><h3>{{.Title}}</h3>
+{{with .Note}}<p class="note">{{.}}</p>{{end}}
+{{range .Fields}}{{if eq .Type "hidden"}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+{{else if eq .Type "check"}}<label class="override"><input type="checkbox" name="{{.Name}}"> {{.Label}}</label>
+{{else if eq .Type "select"}}<label>{{.Label}} <select name="{{.Name}}">{{range .Options}}<option value="{{.}}">{{if .}}{{.}}{{else}}choose{{end}}</option>{{end}}</select></label>
+{{else if eq .Type "file"}}<label>{{.Label}} <input type="file" name="{{.Name}}"></label>
+{{else}}<label>{{.Label}} <input type="text" name="{{.Name}}" autocomplete="off" spellcheck="false"></label>
+{{end}}{{end}}<button type="button" class="prepare">{{.Button}}</button>
+</form>
+{{end}}

@@ -430,9 +430,20 @@ func TestOriginAndHostChecked(t *testing.T) {
 	}
 	// through a tunnel, also from another local port or by the name localhost
 	for _, ok := range []string{"localhost:8547", "127.0.0.1:9000", "[::1]:8547"} {
-		w := c.apiWith("/api/prepare", `{"Kind":"wallet-release"}`,
-			map[string]string{"Host": ok, "Origin": "http://" + ok, "Sec-Fetch-Site": "same-origin"})
-		if w.Code != http.StatusOK {
+		h := map[string]string{"Host": ok, "Origin": "http://" + ok, "Sec-Fetch-Site": "same-origin"}
+		w := x.logIn(token, h)
+		if w.Code != http.StatusSeeOther {
+			t.Fatal(ok, w.Code, w.Body)
+		}
+		k := w.Result().Cookies()[0]
+		d := &client{x: x, cookie: k.Name + "=" + k.Value}
+		page := x.do("GET", "/exit", "", map[string]string{"Host": ok, "Cookie": d.cookie})
+		m := csrfRE.FindStringSubmatch(page.Body.String())
+		if m == nil {
+			t.Fatal(ok, page.Code)
+		}
+		d.csrf = m[1]
+		if w := d.apiWith("/api/prepare", `{"Kind":"wallet-release"}`, h); w.Code != http.StatusOK {
 			t.Fatal(ok, w.Code, w.Body)
 		}
 	}
@@ -441,7 +452,8 @@ func TestOriginAndHostChecked(t *testing.T) {
 func TestBodiesAreBounded(t *testing.T) {
 	x := newBox(t)
 	c := x.login(t)
-	w := c.api("/api/prepare", `{"Kind":"wallet-release","Fields":{"for":"`+strings.Repeat("a", 1<<20)+`"}}`)
+	// a request that would be taken but for its size
+	w := c.api("/api/prepare", `{"Kind":"wallet-hold","Fields":{"for":"`+strings.Repeat("a", 1<<20)+`"}}`)
 	if w.Code == http.StatusOK || len(x.fake.Prepared) != 0 {
 		t.Fatal(w.Code)
 	}

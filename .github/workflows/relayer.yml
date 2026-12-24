@@ -161,6 +161,8 @@ jobs:
         run: sha256sum -c SHA256SUMS
       - name: Tests
         run: node --test relayer/claimpage/
+      - name: Console page script
+        run: node --test relayer/internal/console/assets/
 
   tx-vectors:
     name: Credits transaction vectors (regenerate and diff)

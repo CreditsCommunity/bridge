@@ -52,6 +52,10 @@ const (
 	AlarmWatchOnly = "watch-only"
 	AlarmStoreLost = "store-lost"
 	AlarmCSLow     = "cs-low"
+	// AlarmConsoleDown: the web console is configured and does not serve; AlarmConsolePanic: a request of it crashed.
+	// Neither touches the relayer's own work.
+	AlarmConsoleDown  = "console-down"
+	AlarmConsolePanic = "console-panic"
 	// AlarmRestartUnchecked: Registry's posts are not read yet, nothing is signed; without it the own claim index may
 	// still be unread, which AlarmOwnIndexUnread says. AlarmOwnURLUnchecked: own_url_unreachable.
 	AlarmRestartUnchecked = "restart-unchecked"
@@ -167,6 +171,8 @@ type Relayer struct {
 	// go on with.
 	attempted time.Time
 	postScan  *publish.PostScan
+	// consoleDown says that the configured console does not serve.
+	consoleDown atomic.Bool
 	// indexRead says that this process has read the own claim index.
 	indexRead atomic.Bool
 	// started is when this process started; indexErr, under mu, why the index was not read last; indexTold that the log
@@ -955,6 +961,9 @@ func (r *Relayer) gather() []string {
 	if r.lowCS {
 		out = append(out, AlarmCSLow)
 	}
+	if r.consoleDown.Load() {
+		out = append(out, AlarmConsoleDown)
+	}
 	slices.Sort(out)
 	r.alarms = slices.Compact(out)
 	return slices.Clone(r.alarms)
@@ -1052,6 +1061,7 @@ func (r *Relayer) Run(ctx context.Context) error {
 		return err
 	}
 	defer stopControl()
+	defer r.serveConsole(ctx)()
 	if err := r.Recover(ctx); err != nil {
 		if serr := r.probe(); serr != nil {
 			return serr

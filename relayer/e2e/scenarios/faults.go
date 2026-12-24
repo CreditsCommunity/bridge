@@ -33,8 +33,9 @@ func faultsSuite(e *harness.Env) []Scenario {
 	return append(userPath(e, "genesis", "deposit-and-conversion"),
 		Scenario{"withheld-relays", f.withheldRelays},
 		Scenario{"withheld-per-channel", f.withheldBurns},
-		Scenario{"https-down", f.httpsDown},
+		// before https-down, which restarts R6 and R7: see postsAlone
 		Scenario{"unreadable-signature-url", f.postsAlone},
+		Scenario{"https-down", f.httpsDown},
 		Scenario{"withheld-mint-order", f.withheldMintOrder},
 		Scenario{"kill-between-store-and-send", f.killedAfterStore},
 	)
@@ -56,6 +57,8 @@ func chainFaultsSuite(e *harness.Env) []Scenario {
 type faulty struct {
 	e        *harness.Env
 	deposits int
+	// restarted are the relayers a scenario has stopped and started again
+	restarted map[int]bool
 }
 
 // restart stops each of the relayers and starts it with the fault.
@@ -67,6 +70,10 @@ func (f *faulty) restart(fault string, relayers ...int) error {
 		if err := f.e.StartRelayer(i, fault, ""); err != nil {
 			return err
 		}
+		if f.restarted == nil {
+			f.restarted = map[int]bool{}
+		}
+		f.restarted[i] = true
 	}
 	return nil
 }
@@ -293,8 +300,16 @@ func (f *faulty) httpsDown(ctx context.Context) (string, error) {
 // With R1 to R3 down every one of the four left is needed, and the URLs of R6 and R7 answer nobody: their signatures
 // reach the others only if each finds that its own published files cannot be read, and posts them in Registry. A deposit
 // is minted and ordered, a burn recorded and paid.
+//
+// A relayer signs nothing new after a restart until it has read its own claim index through its public URL (spec 7.9),
+// and nothing it logs or serves says when it has: so R6 and R7 must not have been restarted before their URLs break.
 func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 	broken := []int{5, 6}
+	for _, i := range broken {
+		if f.restarted[i] {
+			return "", fmt.Errorf("R%d was restarted: it may not have read its claim index yet", i+1)
+		}
+	}
 	var before [2]int
 	var since [2]int
 	for n, i := range broken {

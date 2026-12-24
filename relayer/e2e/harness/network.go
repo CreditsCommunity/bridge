@@ -243,10 +243,14 @@ func bootEntries(applicants []contracts.Relayer, nodeWallet [32]byte) []cert.Boo
 // bootstrapNetwork takes the place of bootstrap. A chain that starts today has no block of the 30 days before today,
 // so the trusted condition of every applicant is false until tomorrow (and seven relayers have only five nodes): the
 // relayers withhold their BootstrapConditions and the harness sends, with each founder's keys, the rows that say all
-// four are true. They go before the relayers start: a relayer may send activateBootstrap as soon as three applicants
-// are qualified, which after four of the seven rows makes founders of three only, and Registry then refuses the rest.
-// activateBootstrap is the relayers' own.
+// four are true, while the relayers run. activateBootstrap is the relayers' own: they send it once every applicant is
+// qualified, so set 0 is all the founders.
 func (e *Env) bootstrapNetwork(ctx context.Context) error {
+	for i := range e.Relayers {
+		if err := e.StartRelayer(i, "withhold=BootstrapConditions", ""); err != nil {
+			return err
+		}
+	}
 	applicants, err := e.Ten.Registry.Relayers(ctx)
 	if err != nil {
 		return err
@@ -281,17 +285,15 @@ func (e *Env) bootstrapNetwork(ctx context.Context) error {
 		}
 		registry := contracts.NewRegistry(e.Credits.Node, f.node, bridge, maxFee)
 		r, err := registry.Relay(ctx, cert.Signed{Fact: fact, Sigs: sigs})
-		if err != nil {
-			return fmt.Errorf("BootstrapConditions of relayer %d (%s): %w", i+1, crypto.PubkeyToAddress(signers[0].PublicKey), err)
+		if err == nil && (r.Delivered() || r.Final()) {
+			continue
 		}
-		if !r.Delivered() && !r.Final() {
-			return fmt.Errorf("BootstrapConditions of relayer %d: answer %q", i+1, r.Answer)
+		// after the fifth row every applicant is qualified, and a relayer may already have activated the bootstrap
+		if state, serr := e.registryState(ctx); serr != nil || state == "Bootstrap" {
+			return fmt.Errorf("BootstrapConditions of relayer %d (%s): answer %q: %v", i+1,
+				crypto.PubkeyToAddress(signers[0].PublicKey), r.Answer, errors.Join(err, serr))
 		}
-	}
-	for i := range e.Relayers {
-		if err := e.StartRelayer(i, "withhold=BootstrapConditions", ""); err != nil {
-			return err
-		}
+		break
 	}
 	err = e.wait(ctx, 8*time.Minute, "Registry to reach AwaitingVault", func() (bool, error) {
 		state, err := e.registryState(ctx)
@@ -299,6 +301,15 @@ func (e *Env) bootstrapNetwork(ctx context.Context) error {
 	})
 	if err != nil {
 		return err
+	}
+	founders, err := e.Ten.Registry.Relayers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range founders {
+		if r.Status != contracts.RelayerActive {
+			return fmt.Errorf("applicant %d is not a founder: set 0 was recorded without it", r.ID)
+		}
 	}
 	if err := e.deploy(ctx, "wave2", "REGISTRY_KEY="+e.Contracts.Registry); err != nil {
 		return err

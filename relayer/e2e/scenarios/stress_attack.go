@@ -344,12 +344,27 @@ func (s *stress) outage(ctx context.Context) (string, error) {
 	}
 	begun := time.Now()
 	var held uint64
-	err = until(ctx, begun.Add(45*time.Minute), "Custody to record every burn", func() (bool, error) {
-		held, err = e.Ten.Custody.NextWithdrawalID(ctx)
-		return held >= after, err
-	})
+	recorded := func(want uint64) func() (bool, error) {
+		return func() (bool, error) {
+			var err error
+			held, err = e.Ten.Custody.NextWithdrawalID(ctx)
+			return held >= want, err
+		}
+	}
+	// what Token keeps no more is replayed, and a replayed record holds only once an hourly snapshot taken after it
+	// is certified: the clock has to pass the hour
+	hours := 0
+	for err = until(ctx, begun.Add(8*time.Minute), "the first burn", recorded(before+1)); err != nil && hours < 4; hours++ {
+		if err := e.Live(ctx, time.Hour, time.Hour, 0); err != nil {
+			return "", err
+		}
+		err = until(ctx, time.Now().Add(6*time.Minute), "the first burn", recorded(before+1))
+	}
+	if err == nil {
+		err = until(ctx, time.Now().Add(90*time.Minute), "Custody to record every burn", recorded(after))
+	}
 	e.Facts["outage"] = map[string]any{"burns": s.p.Burns, "recorded": int64(held) - int64(before),
-		"seconds": time.Since(begun).Seconds()}
+		"seconds": time.Since(begun).Seconds(), "hoursJumped": hours}
 	if err != nil {
 		return "", fmt.Errorf("%w; Custody stands at %d of %d to %d; %s", err, held, before, after, s.states(ctx))
 	}

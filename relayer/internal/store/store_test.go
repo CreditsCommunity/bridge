@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/ecdsa"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -705,7 +707,7 @@ func TestDurableAcrossReopen(t *testing.T) {
 	}
 	names := []string{CurNextDeposit, CurPolygonScanFrom, CurNextWithdrawalToSign, CurNextBurnToCertify,
 		CurNextCreditToCertify, CurNextDebitToCertify, CurNextOrderToCertify, CurNextFalseClaimToCertify, CurBandDay,
-		CurNextSlashToCertify, CurProposalScan, CurRegistryPostScan, CurClaimScanFrom, CurDigestPeriod}
+		CurNextSlashToCertify, CurProposalScan, CurRegistryPostScan, CurOwnPostScan, CurClaimScanFrom, CurDigestPeriod}
 	for i, n := range names {
 		ok(t, s.SetCursor(n, uint64(i+1)))
 	}
@@ -828,4 +830,45 @@ func TestReplaceVaultSigOnlyForGovActions(t *testing.T) {
 	}
 	ok(t, s.RecordVaultSig("signerset", 1, h(3), sg(1)))
 	want(t, s.ReplaceVaultSig("signerset", 1, h(4), sg(2)), ErrConflict)
+}
+
+// The signature of a recorded fact gives way to one of another signer over the same digest, and to nothing else.
+func TestReplaceSignerNeedsTheSameFactAndAnotherSigner(t *testing.T) {
+	s := open(t, newPath(t), ident())
+	digest := h(9)
+	sign := func(k *ecdsa.PrivateKey, d [32]byte) (out [65]byte) {
+		sig, err := crypto.Sign(d[:], k)
+		ok(t, err)
+		copy(out[:], sig)
+		out[64] += 27
+		return out
+	}
+	old, err := crypto.GenerateKey()
+	ok(t, err)
+	next, err := crypto.GenerateKey()
+	ok(t, err)
+	want(t, s.ReplaceCertSigner(cert.Burn, "5", h(3), digest, sign(next, digest)), ErrConflict)
+	ok(t, s.RecordFact(CertRecord{Type: cert.Burn, Key: "5", Hash: h(3), Fields: "f", AtMs: 7}))
+	want(t, s.ReplaceCertSigner(cert.Burn, "5", h(3), digest, sign(next, digest)), ErrConflict) // not signed yet
+	ok(t, s.SetCertSig(cert.Burn, "5", h(3), sign(old, digest)))
+	want(t, s.ReplaceCertSigner(cert.Burn, "5", h(4), digest, sign(next, digest)), ErrConflict)
+	fails(t, s.ReplaceCertSigner(cert.Burn, "5", h(3), digest, [65]byte{1}))
+	// another signature of the same signer changes nothing
+	same := sign(old, digest)
+	ok(t, s.ReplaceCertSigner(cert.Burn, "5", h(3), digest, same))
+	ok(t, s.ReplaceCertSigner(cert.Burn, "5", h(3), digest, sign(next, digest)))
+	rec, _, err := s.Cert(cert.Burn, "5")
+	ok(t, err)
+	if rec != (CertRecord{Type: cert.Burn, Key: "5", Hash: h(3), Fields: "f", AtMs: 7, Sig: sign(next, digest)}) {
+		t.Fatalf("%+v", rec)
+	}
+
+	want(t, s.ReplaceVaultSigner("signerset", 1, h(3), digest, sign(next, digest)), ErrConflict)
+	ok(t, s.RecordVaultSig("signerset", 1, h(3), sign(old, digest)))
+	want(t, s.ReplaceVaultSigner("signerset", 1, h(4), digest, sign(next, digest)), ErrConflict)
+	ok(t, s.ReplaceVaultSigner("signerset", 1, h(3), digest, sign(next, digest)))
+	if hash, sig, _, err := s.VaultSig("signerset", 1); err != nil || hash != h(3) || sig != sign(next, digest) {
+		t.Fatal("not replaced", err)
+	}
+	fails(t, s.ReplaceVaultSigner("pause", 1, h(3), digest, sign(next, digest)))
 }

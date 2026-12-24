@@ -125,17 +125,39 @@ const record = (over = {}) => {
   return { ...rest, claimHash: ZERO32, creditsBlock: 1, creditsBlockHash: ZERO32, version: 'x' };
 };
 
-test('fewer than t agreeing records give null', () => {
-  assert.equal(agreeingRecords([record(), record({ amount: '1' }), record({ amount: '2' }), null, 'x'], 2), null);
-  assert.equal(agreeingRecords([record()], 2), null);
-  assert.equal(agreeingRecords([], 1), null);
+// what a relayer's tree answered: its record, under the claim file it signed
+const answered = async (w, r = record(), over = {}) => ({ claim: await signed(w, over), record: r });
+const members = set(a, b, c, d);
+
+test('fewer than t agreeing records give null', async () => {
+  const answers = [await answered(a), await answered(b, record({ amount: '1' })),
+    await answered(c, record({ amount: '2' })), await answered(d, 'x'), { claim: await signed(a) }];
+  assert.equal(agreeingRecords(answers, 2, members), null);
+  assert.equal(agreeingRecords([await answered(a)], 2, members), null);
+  assert.equal(agreeingRecords([], 1, members), null);
 });
 
-test('the record held by t relayers is returned, by its recomputed claim hash', () => {
+test('the record held by t relayers is returned, by its recomputed claim hash', async () => {
   const lie = record({ amount: '1', claimHash: ethers.id('whatever it says') });
-  assert.equal(agreeingRecords([lie, record(), record({ creditsBlock: 9, claimHash: ethers.id('y') })], 2).amount,
-    '199950000');
-  assert.equal(agreeingRecords([record(), record(), lie, lie], 2), null, 'two records reach t: none');
+  const answers = [await answered(a, lie), await answered(b),
+    await answered(c, record({ creditsBlock: 9, claimHash: ethers.id('y') }))];
+  assert.equal(agreeingRecords(answers, 2, members).amount, '199950000');
+  assert.equal(agreeingRecords([await answered(a), await answered(b), await answered(c, lie), await answered(d, lie)],
+    2, members), null, 'two records reach t: none');
+});
+
+test('a record counts only under a claim signature of a current signer', async () => {
+  const forged = { ...(await signed(outsider)), signer: b.address.toLowerCase() };
+  const unsigned = [{ record: record() }, { claim: null, record: record() }, await answered(outsider),
+    { claim: forged, record: record() }, { claim: { ...(await signed(b)), signature: '0x12' }, record: record() }];
+  assert.equal(agreeingRecords([await answered(a), ...unsigned], 2, members), null);
+  assert.equal(agreeingRecords([await answered(a), await answered(b)], 2, set(a, c)), null, 'b is not a member');
+});
+
+test('a signer counts once for a record, however many trees serve its claim file', async () => {
+  const one = await answered(a);
+  assert.equal(agreeingRecords([one, one, one], 2, members), null);
+  assert.equal(agreeingRecords([one, one, await answered(b)], 2, members).amount, '199950000');
 });
 
 // --- the call
@@ -444,6 +466,18 @@ test('records that contradict the signed claim stop the page', async () => {
   const w = await web();
   for (const h of ['r1.example', 'r2.example', 'r3.example']) w[h][tree + 'withdrawals/7.json'] = record({ amount: '1' });
   await assert.rejects(load(fakeWallet(), w), /disagree/);
+});
+
+test('records of relayers without a signer’s signature do not stop the page', async () => {
+  const lie = { [tree + 'withdrawals/7.json']: record({ amount: '1' }) };
+  const w = await web({
+    'l1.example': lie, 'l2.example': { ...lie, [tree + 'claims/7.json']: await signed(outsider) },
+    'l3.example': { ...lie, [tree + 'claims/7.json']: await signed(a, { withdrawalId: '8' }) },
+  });
+  w['origin.example'][tree + 'relayers.json'].relayers =
+    ['r1', 'r2', 'r3', 'l1', 'l2', 'l3'].map((h) => ({ url: `https://${h}.example` }));
+  for (const h of ['r1.example', 'r2.example', 'r3.example']) delete w[h][tree + 'withdrawals/7.json'];
+  assert.equal((await load(fakeWallet(), w)).status, 'ready');
 });
 
 test('the chain and the vault are checked before anything', async () => {

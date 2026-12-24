@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/period"
 )
 
@@ -31,20 +33,16 @@ func (e *Env) EpochAtStake(ctx context.Context) (epoch uint64, atStake bool, err
 	if !slices.ContainsFunc(set.Members, func(m cert.Member) bool { return m.NodeWallet == e.Self.NodeWallet }) {
 		return 0, false, nil
 	}
-	// a relayer that did not sign the genesis may hold it in no Env but the one of the step that fetched it
-	if e.View.Genesis == nil {
-		if e.View.Genesis = e.genesisValues(ctx); e.View.Genesis == nil {
-			e.fetchGenesis(ctx)
-		}
+	t0, err := e.leaveT0(ctx)
+	if err != nil {
+		return 0, false, err
 	}
-	now, t0, cur, ok := e.rewardsClock()
-	if !ok {
-		return 0, false, errors.New("loops: the node's time and the genesis are not read")
+	// the last block read may be from before an epoch's end, and a new process has read none
+	now := max(e.Clock.Now().UnixMilli(), e.View.NowMs)
+	if now < t0 {
+		return 0, false, nil
 	}
-	// the last block read may be from before an epoch's end
-	if wall := e.Clock.Now().UnixMilli(); wall > now {
-		cur = period.Epoch(wall, t0)
-	}
+	cur := period.Epoch(now, t0)
 	if cur == 0 {
 		return 0, false, nil
 	}
@@ -62,4 +60,34 @@ func (e *Env) EpochAtStake(ctx context.Context) (epoch uint64, atStake bool, err
 		}
 	}
 	return ep, true, nil
+}
+
+// leaveT0 is the genesis' t0 without a cycle's view: from this relayer's own files, else from a member's.
+func (e *Env) leaveT0(ctx context.Context) (int64, error) {
+	if e.View.Genesis == nil {
+		e.View.Genesis = e.genesisValues(ctx)
+	}
+	if e.View.Genesis == nil && e.Ten.Registry != nil {
+		set, err := e.Ten.Registry.CopySet(ctx, -1)
+		if err != nil {
+			return 0, fmt.Errorf("loops: set of Registry: %w", err)
+		}
+		list, err := e.Ten.Registry.Relayers(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("loops: records of Registry: %w", err)
+		}
+		urls := map[common.Address]string{}
+		for _, x := range list {
+			urls[x.EvmSigner] = x.SignatureURL
+		}
+		// a new map: the one adopted is the cycle's
+		e.View.Copies = map[cert.Target]contracts.CopySet{cert.TargetRegistry: set}
+		e.MemberURLs = func() map[common.Address]string { return urls }
+		e.fetchGenesis(ctx)
+	}
+	t0, ok := e.t0()
+	if !ok {
+		return 0, errors.New("loops: the genesis is not at hand: no file of it here, and none from a member")
+	}
+	return t0, nil
 }

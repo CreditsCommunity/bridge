@@ -274,8 +274,8 @@ def _scenario(env, rec):
     rec.check(any(x.startswith(f"Burn {wid} -> Custody: applied") for x in log), f"Burn {wid} relayed to Custody")
     env.latency(lat["burn"], t_burn, "Burn", "Custody", wid)
     got = b["Custody"].get("getWithdrawal", cm.L(wid)).split("|")
-    rec.check(got[0] == str(wid) and got[1] == "0" and Decimal(got[6]) == Decimal("49.95"),
-              f"Custody's record of withdrawal {wid}: 49.95 net ({got})")
+    rec.check(got[0] == str(wid) and got[1] == "0" and Decimal(got[6]) == Decimal("49.75"),
+              f"Custody's record of withdrawal {wid}: 49.75 net ({got})")
     rec.check(n.balance(alice) == before - 50, "Alice's balance fell by the burn")
     n.vault.claim(wid)
     n.settle()

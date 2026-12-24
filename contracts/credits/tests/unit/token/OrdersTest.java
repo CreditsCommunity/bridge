@@ -32,7 +32,7 @@ final class OrdersTest {
         long max = CsUsdcToken.Ledger.MAX_DEPOSIT;
         o.order(0, TO, max - 102_000_000L, 2_000_000L, 100_000_000L);   // exactly MAX_DEPOSIT: fine
         Check.throwsPrefix("cap", () -> o.order(1, TO, max - 102_000_000L + 1, 2_000_000L, 100_000_000L));
-        Check.throwsPrefix("cap", () -> o.order(1, TO, 1, 2_000_001L, 0));
+        Check.throwsPrefix("cap", () -> o.order(1, TO, 96_999_999L, 3_000_001L, 0));   // above 2 + 1 % of 100
         Check.throwsPrefix("cap", () -> o.order(1, TO, 1, 0, 100_000_001L));
         Check.throwsPrefix("cap", () -> o.order(1, TO, Long.MAX_VALUE, 0, 0));
         Check.throwsPrefix("cap", () -> o.order(1, TO, 0, 0, 0));

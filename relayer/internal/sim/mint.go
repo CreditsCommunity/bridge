@@ -73,7 +73,7 @@ func (o *orphan) live(now int64) (n int) {
 }
 
 type mintParams struct {
-	bridgeFee, minDeposit, rate, convMin, convMax, swapFee int64
+	bridgeFee, minDeposit, rate, convMin, convMax, swapFee, bridgeFeeRate int64
 }
 
 type mintModel struct {
@@ -103,7 +103,7 @@ func newMint() *mintModel {
 			">participation.mint", "decisions.mint")},
 		flags: flagTable{source: cert.TargetMint}, recs: map[uint64]*mintRec{},
 		orders: map[uint64]contracts.OrderRecord{}, mismatch: -1, blockLimit: -1,
-		p:         mintParams{50_000, 5_000_000, 20_000, 1_000_000, 20_000_000, 1_000},
+		p:         mintParams{50_000, 5_000_000, 20_000, 1_000_000, 20_000_000, 1_000, 5_000},
 		orphanMap: map[[32]byte]*orphan{}, openParts: map[uint64]*partOpen{}, closed: map[uint64]string{},
 	}
 }
@@ -136,7 +136,7 @@ func (m *mintModel) epoch(now int64) uint64 {
 
 // split is MintParams.split: the net, fee and conversion of a deposit.
 func (m *mintModel) split(a int64, noConversion bool) (net, fee, conv int64) {
-	bridge := min(m.p.bridgeFee, a)
+	bridge := bridgeFee(a, m.p.bridgeFee, m.p.bridgeFeeRate)
 	if m.blocked {
 		bridge = 0
 	}
@@ -431,11 +431,12 @@ func (m *mintModel) limitBlock() {
 	}
 }
 
-var mintKeys = []string{"bridgeFee", "minDeposit", "conversionRate", "conversionMin", "conversionMax", "swapFee"}
+var mintKeys = []string{"bridgeFee", "minDeposit", "conversionRate", "conversionMin", "conversionMax", "swapFee",
+	"bridgeFeeRate"}
 
 func (m *mintModel) paramAt(i int) *int64 {
 	p := &m.p
-	return []*int64{&p.bridgeFee, &p.minDeposit, &p.rate, &p.convMin, &p.convMax, &p.swapFee}[i]
+	return []*int64{&p.bridgeFee, &p.minDeposit, &p.rate, &p.convMin, &p.convMax, &p.swapFee, &p.bridgeFeeRate}[i]
 }
 
 func (m *mintModel) fits(i int, v int64) bool {
@@ -451,7 +452,7 @@ func (m *mintModel) fits(i int, v int64) bool {
 	case 4:
 		return v >= m.p.convMin && v <= 100_000_000
 	}
-	return v <= 10_000
+	return v <= 10_000 // swapFee and bridgeFeeRate
 }
 
 func paramIndex(kind uint8, key string) int {

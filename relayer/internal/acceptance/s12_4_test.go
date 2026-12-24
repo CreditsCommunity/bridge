@@ -40,8 +40,8 @@ func TestTMinus1Offline(t *testing.T) {
 		_, recorded := c.W.Record(withdrawal)
 		return c.W.Credited(deposit) && recorded && len(c.claimFiles(withdrawal)) >= 4
 	})
-	// 50 less the bridge fee (0.05) and the conversion's budget (2 %, at least 1), of which what bought nothing returns
-	if b := c.balance(user(2)); !c.W.Minted(deposit) || b < 48*usdc+950_000 || b > 50*usdc {
+	// 50 less the bridge fee (0.25) and the conversion's budget (2 %, at least 1), of which what bought nothing returns
+	if b := c.balance(user(2)); !c.W.Minted(deposit) || b < 48*usdc+750_000 || b > 50*usdc {
 		t.Fatal("the deposit is not the user's", c.balance(user(2)))
 	}
 	must(t, c.pay(withdrawal))

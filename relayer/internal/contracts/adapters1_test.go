@@ -775,7 +775,7 @@ func TestCommonGetters(t *testing.T) {
 		contract string
 		common   Common
 		n        int
-	}{{"token", token, 4}, {"mint", NewMint(n, signer, address0, maxFee()), 6},
+	}{{"token", token, 5}, {"mint", NewMint(n, signer, address0, maxFee()), 7},
 		{"custody", NewCustody(n, signer, address0, maxFee()), 2}, {"bonds", NewBonds(n, signer, address0, maxFee()), 2},
 		{"exchange", NewExchange(n, signer, address0, maxFee()), 5}} {
 		for _, l := range answers(t, c.contract, "getParams") {
@@ -785,7 +785,7 @@ func TestCommonGetters(t *testing.T) {
 				t.Fatal(c.contract, p, err)
 			}
 		}
-		answerGetter(h, "1|2|3|4|5|6|7")
+		answerGetter(h, "1|2|3|4|5|6|7|8")
 		if _, err := c.common.Params(ctx); !errors.Is(err, ErrAnswer) {
 			t.Fatal(c.contract, err)
 		}

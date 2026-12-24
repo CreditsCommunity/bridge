@@ -200,12 +200,12 @@ def test_mint_price_vectors_match_reference():
 
 def test_mint_order_reference_hand_computed():
     """Mint's order (spec §5.5b step 3, R2), by hand: net + fee + conversion = amount in every case."""
-    assert certs.mint_order(100_000_000) == (97_951_000, 51_999, 1_997_001)      # 2 % of 99.95, swap 0.001 of it
+    assert certs.mint_order(100_000_000) == (97_510_000, 501_990, 1_988_010)     # fee 0.5; 2 % of 99.5, swap 0.001 of it
     assert certs.mint_order(3_000_000) == (2_891_000, 50_059, 58_941)            # below 10 x conversionMin: the rate alone
-    assert certs.mint_order(1_000_000_000) == (979_951_000, 69_999, 19_979_001)    # 2 % of 999.95 is just below conversionMax
-    assert certs.mint_order(20_050_000) == (19_000_000, 51_000, 999_000)         # raised to conversionMin (n = 20)
+    assert certs.mint_order(1_000_000_000) == (975_100_000, 5_019_900, 19_880_100)  # 2 % of 995 is just below conversionMax
+    assert certs.mint_order(20_050_000) == (18_949_750, 101_250, 999_000)        # raised to conversionMin (n ≥ 10)
     assert certs.mint_order(100_000_000, blocked=True) == (100_000_000, 0, 0)    # no fee, no conversion
-    assert certs.mint_order(100_000_000, to_is_genesis=True) == (99_950_000, 50_000, 0)   # N8
+    assert certs.mint_order(100_000_000, to_is_genesis=True) == (99_500_000, 500_000, 0)  # N8
     assert certs.mint_order(40_000) == (0, 40_000, 0)                            # a deposit below the fee
     for a in (1, 40_000, 3_000_000, 20_050_000, 999_999_999, 1_000_000_000_000):
         for kw in ({}, {"blocked": True}, {"to_is_genesis": True}):

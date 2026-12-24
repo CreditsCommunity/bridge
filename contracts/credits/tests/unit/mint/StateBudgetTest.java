@@ -84,6 +84,7 @@ final class StateBudgetTest {
         x.view.cap = Long.MAX_VALUE;
         x.view.dailyCap = Long.MAX_VALUE;
         x.params.bridgeFee = Long.MAX_VALUE;
+        x.params.bridgeFeeRate = Long.MAX_VALUE;
         x.params.minDeposit = Long.MAX_VALUE;
         x.params.rate = Long.MAX_VALUE;
         x.params.convMin = Long.MAX_VALUE;

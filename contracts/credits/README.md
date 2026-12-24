@@ -559,7 +559,7 @@ for the whole session. `compare_traces.py` ignores only the deploy-time token st
 
 The csUSDC ledger (spec §5.5, §5.14 step 6). Modules: `token/Ledger` (balances key32 ‖ units, allowances owner32 ‖
 spender32 ‖ 9-byte units, supply, dust and buybackFund in 10^-6 units, D24; since Task 16's lever 3 also the
-parameters `bridgeFee`, `minWithdrawal`, `swapFee` and the fixed `delayThreshold`, the mint-order window, the block and
+parameters `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` and the fixed `delayThreshold`, the mint-order window, the block and
 Token's decision target; since Task 17 also the burn requests of Task 16 and the credit records to Exchange, which were
 the modules `token/Burns` and `token/Credits`: folded, −1,793 B), `shared/VaultView` and `lib/Decisions`. The state matrix is two row bits of the outer class
 (`OPEN`, `NOT_BLOCKED`). Task 15's `Orders`, `TokenParams`, `TokenGate` and the inner `Target` were folded in Task 16
@@ -593,10 +593,11 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
   net while 1,024 credits are open; while blocked the whole amount to `to` (C-2). `mintOrders` target end.
 - **Decisions** (Task 18 for all but `block`; §5.4, §5.9.3, §11): `block` (majority, at once; `blockedAt` =
   `executedAt`; `toExchange` then answers `blocked`). `param` (majority; **two thirds** for `minWithdrawal`) for
-  `bridgeFee`, `minWithdrawal`, `swapFee` (the value a decimal of at most 6 decimals, `mismatch`; any other key `state`,
-  L4): the hard caps `bridgeFee ≤ 1`, `minWithdrawal ≥ bridgeFee + 1`, `swapFee ≤ 1 %` (`cap`) at arrival and again at
+  `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` (the value a decimal of at most 6 decimals, `mismatch`; any other key `state`,
+  L4): the hard caps `bridgeFee ≤ 1`, `bridgeFeeRate ≤ 0.01`, `minWithdrawal − fee(minWithdrawal) ≥ 1` (the bridge fee,
+  `Amt.bridgeFee`: `max(bridgeFee, floor(amount × bridgeFeeRate))`, at most the amount), `swapFee ≤ 1 %` (`cap`) at arrival and again at
   application (a pending value no longer within is skipped); a raise 7 days after arrival, a lowering or a **no-op at
-  once**. Gov's targets for `bridgeFee` and `swapFee` are Token and Mint (R2): the same certificate is relayed to both.
+  once**. Gov's targets for `bridgeFee`, `bridgeFeeRate` and `swapFee` are Token and Mint (R2): the same certificate is relayed to both.
   `migration` (majority, at once, once: `state` after; refused `state` unless the held vault view has `withdrawOnly`,
   defence in depth, Task 18 fix round 1): the new Token canonical, not zero, not a contract of this
   bridge, the new vault neither zero, this vault nor `USDC_TOKEN` (`address`); it also blocks (§5.5.5), and `migrate`
@@ -637,7 +638,7 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
 - **Snapshot** (§7.6): `totalSupply|nextWithdrawalId|mintedBelow|nextCreditId|next debit|EXCHANGE|copy nonce`, then the
   seven channel ends' `count|acc` in table order.
 - **Burn requests** (Task 16; §5.5.4): `burnForEvm(amount, evmAddress)`: the caller's key first; `amount ≥
-  minWithdrawal` and above the fee (`amount`); `amount − bridgeFee ≤ dailyCap` of the held vault view (`cap`: split a
+  minWithdrawal` and above the fee (`amount`); `amount − max(bridgeFee, floor(amount × bridgeFeeRate)) ≤ dailyCap` of the held vault view (`cap`: split a
   larger withdrawal); `evmAddress` lowercase `0x` + 40 hex, not zero, not the vault, not `USDC_TOKEN` (`address`); a
   balance of `amount` (`amount`); every check before any change. The bridge fee to `buybackFund` (none while blocked),
   the net burnt (a rest below 0.01 to the dust); request `w` of kind 0 recorded (`from` the caller, `to`, the net,
@@ -688,7 +689,7 @@ manifest's table and the pointer, so a variant changes it (`--const HOLDER_CAP=3
   of the holder count of `getState` and `getBounds`, so users get the whole `MAX_HOLDERS`.
 - Getters (text): the token standard, `getState` (`state|blocked|blockedAt|copyNonce|holders|t0|migrationAt`),
   `getDebits`, `getShortfalls`, `getBounds`,
-  `getAccounts` (`supply|exchange|dust|fund|residuals`), `getParams` (`bridgeFee|minWithdrawal|swapFee|delayThreshold`),
+  `getAccounts` (`supply|exchange|dust|fund|residuals`), `getParams` (`bridgeFee|minWithdrawal|swapFee|delayThreshold|bridgeFeeRate`),
   `getOrdersApplied` (`mintedBelow|mintedAbove`), `getVaultView`, `getCredit`, `getCreditsFrom`, `getOpenCredits`,
   `getEpoch`, `getBurn`, `getBurnsFrom`, `getNextWithdrawalId`, `getCertDone` and the common ones.
   Worst-case state (`unit/token/StateBudgetTest`): 1,100,043 B against 1.2 MB (balances 800 KB, credit records 137 KB
@@ -719,7 +720,7 @@ forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerF
   keeps only the current copy); a resolved `conflict` closes the record's other hashes for good; `mint` is then `paused` until a
   `conflict`; no second conflict opens while one is open. Otherwise `ok <joined> <orphans>`. It never blocks a mint.
 - **Decisions** (`decisions.mint` target end, one `SeqWin` over proposalId; `MintParams` is the `Decisions.Target`): `param`
-  (bridgeFee, minDeposit, conversionRate, conversionMin, conversionMax, swapFee; majority; a raise 7 days, a lowering at once;
+  (bridgeFee, minDeposit, conversionRate, conversionMin, conversionMax, swapFee, bridgeFeeRate; majority; a raise 7 days, a lowering at once;
   the hard caps of §11 `cap`, re-checked on apply), kind 7 `minDeposit` (two thirds, at once), `conflict` (majority, at once:
   key the deposit id, value one of the two hashes of the open `mismatch`), `block` (majority, at once). Other kinds `state`.
   `getCertDone("Decision", id)`: `pending <ms>`, `applied`, `late`, `none`.
@@ -734,7 +735,7 @@ forbids `Json`, types `VaultView Mint Decision` received and `MintOrder RelayerF
 - New getters: `getMismatch()` (`depositId|hashA|hashB|since`, `""` none), `getFlag(nodeWallet, reason)` (`seq|on|at`),
   `getParticipation(epoch)`.
 
-- **Order** (§5.5b step 3, R2): `bridge = min(bridgeFee, amount)` (none while blocked), `budget = min(floor(rate x n),
+- **Order** (§5.5b step 3, R2): `bridge = max(bridgeFee, floor(amount x bridgeFeeRate))`, at most the amount (none while blocked), `budget = min(floor(rate x n),
   conversionMax)` raised to `conversionMin` when `n >= 10 x conversionMin` (none while blocked, nor to one of the nine
   genesis addresses, N8), `swap = ceil(swapFee x budget)` on the budget; `fee = bridge + swap`, `conversion = budget -
   swap`, `net = n - budget`. Reference: `certs.mint_order`. A deposit above `MAX_DEPOSIT` (1,000,000) is `cap` (Token
@@ -1236,7 +1237,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `burn(BigDecimal amount)` | `boolean` | Always refused: csUSDC is burnt only by burnForEvm, which records the withdrawal. |
 | `setFrozen(boolean frozen)` | `boolean` | Always refused: there is no admin. |
 | `register()` | `void` | Registers the caller as a token holder in the node's token cache (no ledger change). |
-| `burnForEvm(BigDecimal amount, String evmAddress)` | `long` | the caller first (its key); amount ≥ minWithdrawal and above the fee (`amount`); net = amount − bridgeFee (no fee while blocked) ≤ vaultView.dailyCap (`cap`: a larger withdrawal is split); |
+| `burnForEvm(BigDecimal amount, String evmAddress)` | `long` | the caller first (its key); amount ≥ minWithdrawal and above the fee (`amount`); net = amount − max(bridgeFee, floor(amount × bridgeFeeRate)) (no fee while blocked) ≤ vaultView.dailyCap (`cap`: a larger withdrawal is split); |
 | `migrate(BigDecimal amount, String newCreditsAddress, String fallbackEvmAddress)` | `long` | only while blocked with a migration target (`state`), from 7 days after the migration decision arrived (`time`); the caller first (its key); |
 | `toExchange(BigDecimal amount, BigDecimal maxPrice)` | `long` | 1 ≤ amount ≤ vaultView.dailyCap and maxPrice 0-10^6 (0 = any), at most 6 decimals (`amount`); the R1 room (`limit`, Decision 11); a balance of amount (`amount`). Every check before any change. |
 | `pause(String reason)` | `String` | the first pauser opens the single level (answer `paused`), which stops mint orders, toExchange, migrate, the buyback slices and burns of net delayThreshold or more; |
@@ -1246,7 +1247,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `getShortfalls()` | `String` | count\|fromId\|debitId\|voided\|writtenOff (spec §5.5.2): the ranges refused for a shortfall (counted once per (fromId, debitId) in a row), the last one's fromId and debit id (-1: none), the debit ids of the refused range a voidShortfall named still at or above the next debit id (comma-joined), the total written off from residuals, the part of the named short debits their backing. |
 | `getBounds()` | `String` | holders\|allowances\|openCredits\|keptCredits\|pending\|subjects, each n/bound. |
 | `getAccounts()` | `String` | Token's ledgers: supply\|exchange\|dust\|fund\|residuals (I5: supply = Σ balances + dust + fund). |
-| `getParams()` | `String` | bridgeFee\|minWithdrawal\|swapFee\|delayThreshold. |
+| `getParams()` | `String` | bridgeFee\|minWithdrawal\|swapFee\|delayThreshold\|bridgeFeeRate. |
 | `getPause()` | `String` | getPause: kind\|nonce\|by\|second\|since\|fullUntil (kind 0 none, 1 single, 2 full; by, second, node wallets 0x hex; -1 for none). |
 | `getFlag(String nodeWallet, int reason)` | `String` | on flags.token: seq\|on\|at, 0\|0\|0 for a flag never set (reason 16: unfounded pause). |
 | `getOrdersApplied()` | `String` | mintedBelow\|mintedAbove. |
@@ -1266,7 +1267,7 @@ Methods that every contract has are in the table above and not repeated. A `|` i
 | `reportMintSigs(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)` | `String` | Members' signatures on Mint data of a minted id whose record is kept (`state` not minted, `done` record gone): on the minted data new signers join the record's mask and, within 10 minutes of the mint, count for participation; on other data each signer gets an orphan mark once per id, and at `T` members Mint enters `mismatch` (answer `mismatch`; `mint` is then `paused` until `conflict`). Otherwise `ok <joined> <orphans>`. Never blocks a mint. |
 | `mint(long depositId, String to, BigDecimal amount, BigDecimal maxCsPrice, String evmTxHash, String sigs)` | `String` | applies the Mint certificate of the deposit at T members of Mint's copy (`signature`), once, in any order. |
 | `getState()` | `String` | state\|blocked\|blockedAt\|copyNonce\|blockDepositLimit (-1 none)\|mismatch 1/0\|t0. |
-| `getParams()` | `String` | bridgeFee\|minDeposit\|conversionRate\|conversionMin\|conversionMax\|swapFee (6-decimal fractions and amounts). |
+| `getParams()` | `String` | bridgeFee\|minDeposit\|conversionRate\|conversionMin\|conversionMax\|swapFee\|bridgeFeeRate (6-decimal fractions and amounts). |
 | `getMint(long id)` | `String` | id\|status\|hash\|mask\|time\|other\|otherMask (status 0 not minted, 1 minted, record kept, 2 minted, record evicted). |
 | `getMintedBelow()` | `String` | mintedBelow\|nextOrderId: the watermark of the minted ids and the highest minted id + 1. |
 | `getOrder(long id)` | `String` | The MintOrder fields in catalogue order, as a relayer signs them: depositId\|to\|net\|fee\|conversion\|maxCsPrice (to 0x hex, amounts in 10^-6 units); "" when not among the last 1,024. |

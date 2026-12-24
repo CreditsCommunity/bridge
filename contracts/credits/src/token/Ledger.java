@@ -19,12 +19,12 @@
      * holder count of getState and getBounds count users only.
      *
      * Lever 3 (Task 16) folds into this class, one serialized object: Token's parameters (spec §5.5.1 `params`, §11;
-     * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause), the applied mint
+     * bridgeFee, minWithdrawal, swapFee in parts per million, the fixed delayThreshold of the pause, bridgeFeeRate in parts per million), the applied mint
      * orders (spec §5.5.3, Decision 24: the Done window of 256 over depositId and mintedAbove), the block (blocked,
      * blockedAt) and Token's decision target (§5.4, §5.5.5, §5.9.3, §11; Decisions 5 and 22, Task 18):
      * - block (majority) and migration (majority; the new Token, canonical and not zero, and the new vault; once; it
      *   blocks too, §5.5.5) at once (RISK_NOW); migrate opens 7 days after the migration arrived;
-     * - param (majority; two thirds for minWithdrawal) for bridgeFee, minWithdrawal and swapFee, a decimal of at most 6
+     * - param (majority; two thirds for minWithdrawal) for bridgeFee, bridgeFeeRate, minWithdrawal and swapFee, a decimal of at most 6
      *   decimals (`mismatch`), within the hard caps (`cap`: bridgeFee ≤ 1 and minWithdrawal ≥ bridgeFee + 1, swapFee ≤
      *   1 %) at arrival and again at application (skipped then if no longer within); a raise 7 days after arrival, a
      *   lowering or a no-op at once; any other key -1 (`state`, L4);
@@ -72,7 +72,11 @@
         static final long DELAY_THRESHOLD = 1_000_000_000L;
         /** 1,000,000 USDC, the vault's MAX_CAP (spec §11). */
         static final long MAX_DEPOSIT = 1_000_000_000_000L;
-        /** 2 csUSDC: the bridge fee's hard cap of 1 plus 1 % of CONVERSION_MAX_HARD. */
+        /**
+         * A mint order's fee is at most this plus 1 % of net + fee + conversion: the minimum bridge fee's hard cap of 1 and
+         * 1 % of CONVERSION_MAX_HARD (the swap fee), plus the bridge fee at the highest rate. No parameter is read: an
+         * order made before a change of them still applies.
+         */
         static final long MAX_ORDER_FEE = 2_000_000L;
         static final long CONVERSION_MAX_HARD = 100_000_000L;
 
@@ -84,6 +88,7 @@
         long bridgeFee = 50_000L;
         long minWithdrawal = 5_000_000L;
         long swapFeePpm = 1_000L;
+        long bridgeFeeRate = 5_000L;
         /** The applied mint orders: mintedBelow is done.below, mintedAbove the highest applied depositId + 1. */
         final Done done = new Done();
         long above;
@@ -306,8 +311,9 @@
             if (id - done.below >= Done.WINDOW) {
                 throw Err.err("limit", "window");
             }
-            if (fee > MAX_ORDER_FEE || conv > CONVERSION_MAX_HARD || net > MAX_DEPOSIT || net + fee + conv > MAX_DEPOSIT
-                    || net + fee + conv == 0) {
+            // each part is bounded before the sum, which then cannot overflow
+            if (fee > MAX_DEPOSIT || conv > CONVERSION_MAX_HARD || net > MAX_DEPOSIT || net + fee + conv > MAX_DEPOSIT
+                    || net + fee + conv == 0 || fee > MAX_ORDER_FEE + (net + fee + conv) / 100) {
                 throw Err.err("cap", "order");
             }
             arg(to);
@@ -364,6 +370,8 @@
                         bridgeFee = v;
                     } else if (key.equals("swapFee")) {
                         swapFeePpm = v;
+                    } else if (key.equals("bridgeFeeRate")) {
+                        bridgeFeeRate = v;
                     } else {
                         minWithdrawal = v;
                     }
@@ -387,13 +395,17 @@
         /** The value of Token's parameter key, -1 for a key Token does not hold. */
         long param(String key) {
             return key.equals("bridgeFee") ? bridgeFee : key.equals("minWithdrawal") ? minWithdrawal
-                    : key.equals("swapFee") ? swapFeePpm : -1;
+                    : key.equals("swapFee") ? swapFeePpm : key.equals("bridgeFeeRate") ? bridgeFeeRate : -1;
         }
 
         /** The hard caps of §11 for v as key's new value, against the other current values. */
         boolean fits(String key, long v) {
+            // a withdrawal of the minimum leaves at least 1 csUSDC after the fee; a larger one leaves no less
             return key.equals("bridgeFee") ? v <= ONE && minWithdrawal - v >= ONE
-                    : key.equals("swapFee") ? v <= SWAP_FEE_CAP : v - bridgeFee >= ONE;
+                    : key.equals("swapFee") ? v <= SWAP_FEE_CAP
+                    : key.equals("bridgeFeeRate")
+                    ? v <= BRIDGE_RATE_CAP && minWithdrawal - Amt.bridgeFee(minWithdrawal, bridgeFee, v) >= ONE
+                    : v - Amt.bridgeFee(v, bridgeFee, bridgeFeeRate) >= ONE;
         }
 
         /** A decision's decimal value with at most 6 decimals, in 10^-6 units (`mismatch`). */
@@ -422,9 +434,9 @@
             return bar(done.below, above);
         }
 
-        /** getParams: bridgeFee|minWithdrawal|swapFee|delayThreshold (swapFee as a fraction, 6 decimals). */
+        /** getParams: bridgeFee|minWithdrawal|swapFee|delayThreshold|bridgeFeeRate (swapFee and the rate as fractions). */
         String paramsText() {
-            return decs(bridgeFee, minWithdrawal, swapFeePpm, DELAY_THRESHOLD);
+            return decs(bridgeFee, minWithdrawal, swapFeePpm, DELAY_THRESHOLD, bridgeFeeRate);
         }
 
         /** getAccounts: supply|exchange|dust|fund. */
@@ -596,6 +608,8 @@
 
         static final int RANGE = 64;
         static final long SWAP_FEE_CAP = 10_000L;
+        /** The highest bridge fee rate a vote can set, 1 % in parts per million. */
+        static final long BRIDGE_RATE_CAP = 10_000L;
         /** The next debit id to apply (strict ExchangeDebits fromId), the void and the paid debits counted. */
         long nextDebit;
         long voids;

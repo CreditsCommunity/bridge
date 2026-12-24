@@ -31,6 +31,7 @@ def test_hard_caps_refused_cap(deploy, clock):
     for pid, (key, value, prefix) in enumerate((("bridgeFee", "1.000001", "cap"),
                                                  ("bridgeFee", "4.000001", "cap"),     # minWithdrawal 5 < fee + 1
                                                  ("swapFee", "0.010001", "cap"),
+                                                 ("bridgeFeeRate", "0.010001", "cap"),
                                                  ("minWithdrawal", "1.049999", "cap"),
                                                  ("bridgeFee", "abc", "mismatch"),
                                                  ("bridgeFee", "0.0000001", "mismatch"),
@@ -40,7 +41,7 @@ def test_hard_caps_refused_cap(deploy, clock):
     assert params(t) == before
     assert t.decide(20, tenv.K_PARAM, "swapFee", "0.01").startswith("pending ")
     assert t.decide(21, tenv.K_PARAM, "minWithdrawal", "1.05") == "applied"
-    assert params(t) == "0.050000|1.050000|0.001000|1000.000000"
+    assert params(t) == "0.050000|1.050000|0.001000|1000.000000|0.005000"
 
 
 def test_raising_param_waits_7_days_lowering_at_once(deploy, clock):
@@ -64,9 +65,9 @@ def test_raising_param_waits_7_days_lowering_at_once(deploy, clock):
     assert params(t).startswith("0.200000|")
     assert t.decide(3, tenv.K_PARAM, "bridgeFee", "0.01", seq=3) == "applied"   # lowering: at once
     assert t.decide(4, tenv.K_PARAM, "swapFee", "0.001") == "applied"        # no-op: at once
-    assert params(t) == "0.010000|5.000000|0.001000|1000.000000"
+    assert params(t) == "0.010000|5.000000|0.001000|1000.000000|0.005000"
     t.c.ok(ALICE, "burnForEvm", cm.D("5"), cm.S(EVM))
-    assert t.accounts()["fund"] == Decimal("0.01")
+    assert t.accounts()["fund"] == Decimal("0.025")                     # 0.5 % of 5, above the new minimum
 
 
 def test_min_withdrawal_needs_two_thirds(deploy, clock):
@@ -76,7 +77,7 @@ def test_min_withdrawal_needs_two_thirds(deploy, clock):
     assert t.decide(1, tenv.K_PARAM, "minWithdrawal", "4", signers=[0, 1, 2, 3]) == "applied"
     t.refused(t.decision(2, tenv.K_PARAM, "bridgeFee", "0.01", signers=[0, 1]), "signature")
     assert t.decide(2, tenv.K_PARAM, "bridgeFee", "0.01", signers=[0, 1, 2]) == "applied"
-    assert params(t) == "0.010000|4.000000|0.001000|1000.000000"
+    assert params(t) == "0.010000|4.000000|0.001000|1000.000000|0.005000"
 
 
 def test_bridge_fee_and_swap_fee_param_also_targets_mint(deploy, clock):
@@ -86,13 +87,14 @@ def test_bridge_fee_and_swap_fee_param_also_targets_mint(deploy, clock):
     t = tenv.setup(deploy, clock)
     t.fund(ALICE, "1000")
     assert t.decide(1, tenv.K_PARAM, "bridgeFee", "0.02") == "applied"
+    assert t.decide(3, tenv.K_PARAM, "bridgeFeeRate", "0") == "applied"          # the minimum alone
     assert t.decide(2, tenv.K_PARAM, "swapFee", "0.005") == "pending " + str(clock.now + tenv.WEEK)
     clock.advance(ms=tenv.WEEK)
     t.c.ok(ALICE, "burnForEvm", cm.D("10"), cm.S(EVM))
     assert t.accounts()["fund"] == Decimal("0.02")
     t.c.ok(ALICE, "toExchange", cm.D("100"), cm.D("0"))
     assert t.accounts()["fund"] == Decimal("0.52")                      # 0.5 % of 100
-    assert params(t) == "0.020000|5.000000|0.005000|1000.000000"
+    assert params(t) == "0.020000|5.000000|0.005000|1000.000000|0.000000"
 
 
 def test_void_shortfall_two_thirds_7_days_named_ids_only(deploy, clock):

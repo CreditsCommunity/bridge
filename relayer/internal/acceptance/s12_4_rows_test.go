@@ -353,7 +353,7 @@ func TestMigrationClaimsHeldThenFallback(t *testing.T) {
 	c := newCluster(t, options{})
 	c.run(2)
 	c.fund(user(1), 100*usdc)
-	c.fund(user(2), 3_990*usdc) // with the first claim above the daily cap of 4,000: its claim is queued
+	c.fund(user(2), 4_010*usdc) // 3,989.95 after the fee: with the first claim above the daily cap of 4,000, its claim is queued
 	c.block()
 	c.until("blocked", 30, func() bool { return c.vaultValues().WithdrawOnly })
 	c.hour()

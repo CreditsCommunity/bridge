@@ -392,7 +392,8 @@ final class GovTest {
 
     static void testTargetsRevision96() {
         String[][] t = {
-            {"param", "bridgeFee", "Token,Mint"}, {"param", "swapFee", "Token,Mint"}, {"param", "minWithdrawal", "Token"},
+            {"param", "bridgeFee", "Token,Mint"}, {"param", "bridgeFeeRate", "Token,Mint"},
+            {"param", "swapFee", "Token,Mint"}, {"param", "minWithdrawal", "Token"},
             {"param", "conversionRate", "Mint"}, {"param", "conversionMin", "Mint"}, {"param", "conversionMax", "Mint"},
             {"param", "creditsConfirmations", "Custody"}, {"param", "ownerShare", "Rewards"},
             {"param", "delegationMin", "Attest"}, {"param", "minDonors", "Attest"}, {"param", "maxDonorShare", "Attest"},

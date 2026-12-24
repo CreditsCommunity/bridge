@@ -427,6 +427,9 @@ func (c *cluster) claimFiles(id uint64) (out []publish.ClaimFile) {
 func (c *cluster) pay(id uint64) error {
 	c.t.Helper()
 	files := c.claimFiles(id)
+	// as the claim page does: only the signatures of the vault's present set
+	set := c.W.VaultSigners()
+	files = slices.DeleteFunc(files, func(f publish.ClaimFile) bool { return !set[common.HexToAddress(f.Signer)] })
 	if len(files) == 0 {
 		return errors.New("no claim is published")
 	}

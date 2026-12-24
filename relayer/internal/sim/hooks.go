@@ -80,3 +80,14 @@ func (w *World) Calls(from, to int64) []map[Call]int {
 	}
 	return out
 }
+
+// VaultSigners are the signing keys of the vault's present set.
+func (w *World) VaultSigners() map[common.Address]bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[common.Address]bool{}
+	for _, m := range w.vault.state.signers {
+		out[m.Signer] = true
+	}
+	return out
+}

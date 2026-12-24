@@ -196,7 +196,7 @@ func (l *life) propose() {
 	case 0:
 		op = control.Op{ProposalKind: "admitVersion", Key: "1." + strconv.Itoa(l.day) + ".0"}
 	case 1:
-		op = control.Op{ProposalKind: "minDeposit", Value: strconv.Itoa(1 + r.Intn(5))}
+		op = control.Op{ProposalKind: "minDeposit", Value: strconv.Itoa(2 + r.Intn(5))}
 	case 2:
 		op = control.Op{ProposalKind: "cap", Value: fmt.Sprintf("%d|%d", 20_000+r.Intn(10)*1000, 4_000+r.Intn(10)*100)}
 	case 3:

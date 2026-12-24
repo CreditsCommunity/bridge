@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
@@ -45,5 +46,21 @@ func TestStressLostStoreRelaysPayeesTooEarly(t *testing.T) {
 	}
 	if n > 0 {
 		t.Fatalf("%d relays of the running epoch's lists, all refused and paid, in %d rounds", n, 200)
+	}
+}
+
+// S2-2: Gov takes a minDeposit of 1 USDC, the vault applies it from 1, and Mint refuses it below 2 for ever: every relayer
+// pays for the refusals and shows decision-undelivered. The operator is told nothing when he prepares it.
+func TestStressMinDepositBelowMintsRangeWarns(t *testing.T) {
+	knownFault(t)
+	c := newCluster(t, options{})
+	c.run(5)
+	p, err := control.NewService(c.N[0].r, control.Options{}).Prepare(ctx,
+		control.Op{Kind: "propose", ProposalKind: "minDeposit", Value: "1"})
+	if err != nil {
+		return // refused: as good as a warning
+	}
+	if len(p.Warnings) == 0 {
+		t.Fatalf("a minDeposit Mint never takes is prepared without a warning: %+v", p)
 	}
 }

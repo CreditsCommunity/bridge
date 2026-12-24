@@ -815,6 +815,24 @@ func (h *chaos) finish() {
 		}
 	}
 	h.t.Log("alarms at the end:", counts(alarms))
+	refused := map[string]int{}
+	for ty := range cert.TypeStrings {
+		for _, r := range h.W.Relays(cert.Type(ty)) {
+			if r.Outcome != "applied" {
+				refused[cert.Type(ty).Name()+" "+r.Outcome]++
+			}
+		}
+	}
+	h.t.Log("relays not applied:", counts(refused))
+	// the lines of what a relayer should never find of its own
+	for i, x := range h.N {
+		for _, l := range strings.Split(x.logs.String(), "\n") {
+			if !h.liars[i] && (strings.Contains(l, "cert-conflict") && !strings.Contains(l, "posted, and not stored") ||
+				strings.Contains(l, "step-panic") || strings.Contains(l, "relay-refused")) {
+				h.t.Logf("relayer %d: %.500s", i, l)
+			}
+		}
+	}
 }
 
 // groups are the relayers of each version of a fact.

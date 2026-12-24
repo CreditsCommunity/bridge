@@ -144,6 +144,13 @@ func (r vaultReader) Paused(_ context.Context, block uint64) (paused, full bool,
 	return paused, full, err
 }
 
+// PauseNonceLatest is PauseNonce in the latest block, not yet final.
+func (r vaultReader) PauseNonceLatest(_ context.Context, signer common.Address) (uint64, error) {
+	r.w.mu.Lock()
+	defer r.w.mu.Unlock()
+	return r.w.vault.state.pauseNonces[signer], nil
+}
+
 // PausedLatest reads the pause in the latest block, not yet final.
 func (r vaultReader) PausedLatest(context.Context) (paused, full bool, err error) {
 	r.w.mu.Lock()

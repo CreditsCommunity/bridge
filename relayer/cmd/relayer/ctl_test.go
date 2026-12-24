@@ -155,6 +155,21 @@ func TestPauseShowsPlanAndAsks(t *testing.T) {
 	}
 }
 
+// What the members signed is on the screen before the question.
+func TestUnpauseShowsThePublishedMessages(t *testing.T) {
+	f := &controltest.Fake{Plan: func(op control.Op) (control.Plan, error) {
+		return control.Plan{ID: "p1", Op: op, Summary: "sign", Published: []string{"unfounded true, signed by 0xaa"}}, nil
+	}}
+	out, _, code := runCtl(t, f, "n\n", "unpause")
+	if code != 3 {
+		t.Fatal(code)
+	}
+	at, ask := strings.Index(out, "unfounded true, signed by 0xaa"), strings.Index(out, "[y/N]")
+	if at < 0 || ask < at {
+		t.Fatal(out)
+	}
+}
+
 func TestYesSkipsPrompt(t *testing.T) {
 	f := &controltest.Fake{}
 	out, _, code := runCtl(t, f, "", "--yes", "lock-bond")
@@ -211,6 +226,7 @@ func TestEveryCommandMakesItsOp(t *testing.T) {
 		want control.Op
 	}{
 		{[]string{"unpause", "--unfounded", "--contract", "token"}, control.Op{Kind: "unpause", Unfounded: true, Contract: "token"}},
+		{[]string{"unpause", "--replace"}, control.Op{Kind: "unpause", Replace: true, Contract: "all"}},
 		{[]string{"attach-reserve-list", "3", file}, control.Op{Kind: "attach-reserve-list", ID: 3, Payload: "abc"}},
 		{[]string{"deliver-cs"}, control.Op{Kind: "deliver-cs"}},
 		{[]string{"deliver-cs", "w"}, control.Op{Kind: "deliver-cs", Wallet: "w"}},
@@ -225,6 +241,11 @@ func TestEveryCommandMakesItsOp(t *testing.T) {
 			Value: hexutil.Encode(crypto.Keccak256([]byte("abc")))}},
 		{[]string{"return-slash", "2"}, control.Op{Kind: "return-slash", ID: 2}},
 		{[]string{"sign-whitelist", a + "," + b}, control.Op{Kind: "sign-whitelist", Members: []string{a, b}}},
+		{[]string{"sign-whitelist", a, "--replace"}, control.Op{Kind: "sign-whitelist", Members: []string{a}, Replace: true}},
+		{[]string{"sign-founder-removal", a, "--replace"}, control.Op{Kind: "sign-founder-removal", Members: []string{a},
+			Replace: true}},
+		{[]string{"sign-founder-removal-cancel", a, "--replace"}, control.Op{Kind: "sign-founder-removal-cancel",
+			Members: []string{a}, Replace: true}},
 		{[]string{"sign-founder-removal", a}, control.Op{Kind: "sign-founder-removal", Members: []string{a}}},
 		{[]string{"sign-founder-removal-cancel", a}, control.Op{Kind: "sign-founder-removal-cancel", Members: []string{a}}},
 		{[]string{"why", "Burn", "3", "Custody"}, control.Op{Kind: "why", ProposalKind: "Burn", Key: "3", Value: "Custody"}},

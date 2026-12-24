@@ -2,7 +2,8 @@
 
 // The stress tests of the relayer on the simulated chains: everything that can go wrong around a relayer, chosen by a
 // seed. A run prints its seed; CHAOS_SEED=<n> repeats it, CHAOS_SEEDS=<n> runs that many from the first, CHAOS_ROUNDS
-// and CHAOS_N change its length and the number of relayers.
+// and CHAOS_N change its length and the number of relayers, CHAOS_STORM the chance of a new fault around each relayer in
+// a round (percent, default 20) and CHAOS_LIARS how many relayers are dishonest throughout.
 //
 // The faults: the process ends at a write of the store (before or after the commit) or at a transaction (before it is
 // sent or after it landed); reads of the node, the vault, the peers and the Polygon sources fail; one source lies; the
@@ -288,7 +289,8 @@ type chaos struct {
 	*cluster
 	seed    int64
 	rng     *rand.Rand
-	calm    bool // no new fault
+	calm    bool    // no new fault
+	storm   float64 // the chance of a new fault around a relayer, each round
 	procs   []*process
 	weather []*weather
 	// until is the round at which a relayer's trouble of a class ends; back that at which a stopped one starts.
@@ -310,6 +312,7 @@ type chaos struct {
 	events  map[string]int
 	refusal map[string]int
 	broken  []string
+	liars   map[int]bool // relayers a scenario has slashed on purpose
 	trace   uint64
 }
 
@@ -317,15 +320,18 @@ func newChaos(t *testing.T, seed int64, o options) *chaos {
 	t.Helper()
 	t.Logf("CHAOS_SEED=%d relayers=%d", seed, o.Relayers)
 	n := o.Relayers
-	h := &chaos{seed: seed, rng: rand.New(rand.NewSource(seed)), procs: make([]*process, n), back: make([]int, n),
+	if o.runSpares {
+		n += o.Spares
+	}
+	h := &chaos{storm: 0.2, seed: seed, rng: rand.New(rand.NewSource(seed)), procs: make([]*process, n), back: make([]int, n),
 		lives: make([]int, n), cursor: make([]uint64, n), signed: map[string][32]byte{},
 		facts: map[string]map[[32]byte][]int{}, claims: map[string][32]byte{}, events: map[string]int{},
-		refusal: map[string]int{}, paid: map[uint64]bool{}}
+		refusal: map[string]int{}, paid: map[uint64]bool{}, liars: map[int]bool{}}
 	for range n {
 		h.weather = append(h.weather, &weather{rate: map[string]float64{}, fate: map[sim.FateKind]float64{}})
 		h.until = append(h.until, map[string]int{})
 	}
-	o.noPrime, o.wire = true, h.wire
+	o.wire = h.wire
 	h.cluster = newCluster(t, o)
 	h.W.SetFate(func(i int, method string) sim.Fate { return h.procs[i].fateOf(method) })
 	return h
@@ -399,7 +405,7 @@ func (h *chaos) trouble() {
 		if !x.up && (h.calm || h.round >= h.back[i]) {
 			x.start()
 		}
-		if h.calm || !x.up || r.Float64() > 0.2 {
+		if h.calm || !x.up || r.Float64() > h.storm {
 			continue
 		}
 		lasts := func(k string, most int) { h.until[i][k] = h.round + 1 + r.Intn(most) }
@@ -453,21 +459,21 @@ func (h *chaos) trouble() {
 	if h.calm {
 		return
 	}
-	if r.Float64() < 0.1 {
+	if r.Float64() < h.storm/2 {
 		must(h.t, h.W.PolygonReorg(1+uint64(r.Intn(3))))
 		h.event("polygon reorg")
 	}
-	if r.Float64() < 0.02 {
+	if r.Float64() < h.storm/10 {
 		head, err := h.W.Chain().Sync(ctx)
 		must(h.t, err)
 		h.W.ReplaceCreditsBlock(head.LastBlock - int64(r.Intn(30)))
 		h.event("credits block replaced")
 	}
-	if r.Float64() < 0.01 {
+	if r.Float64() < h.storm/20 {
 		h.W.Advance(time.Duration(5+r.Intn(300)) * time.Minute)
 		h.event("network stood still")
 	}
-	if i := r.Intn(len(h.N)); r.Float64() < 0.01 {
+	if i := r.Intn(len(h.N)); r.Float64() < h.storm/20 {
 		h.lose(i, r.Intn(2) == 0)
 	}
 }
@@ -574,6 +580,11 @@ func (h *chaos) step() {
 	}
 	h.money()
 	h.W.Advance(time.Duration(20+h.rng.Intn(60)) * time.Second)
+	h.mark()
+}
+
+// mark takes the state of the run into its trace: two runs of a seed have the same.
+func (h *chaos) mark() {
 	h.trace = hash64(h.trace, h.W.NowMs(), len(h.deposits), len(h.burns), h.fees())
 	if h.round%25 == 0 {
 		h.t.Logf("round %d trace %016x", h.round, h.trace)
@@ -589,6 +600,9 @@ func (h *chaos) fees() (sum units.CS) {
 
 // look holds what relayer i has signed against all it ever signed, and its claims against the users' burns.
 func (h *chaos) look(i int) {
+	if h.liars[i] {
+		return
+	}
 	x := h.N[i]
 	if x.alarm(relayer.AlarmStepPanic) {
 		h.fail("relayer %d: a step panicked: %s", i, x.logs.tail(3))
@@ -678,7 +692,7 @@ func (h *chaos) money() {
 	if a.Supply > v.UserUsdc {
 		h.fail("more csUSDC (%s) than USDC (%s)", a.Supply, v.UserUsdc)
 	}
-	if h.W.PauseState().Kind != 0 {
+	if h.stopped() {
 		h.event("rounds paused")
 	}
 }
@@ -702,13 +716,13 @@ func (h *chaos) served() (missing []string) {
 func (h *chaos) settle(rounds int) {
 	h.calm = true
 	storm := h.round
-	for len(h.served()) > 0 || h.round-storm < 20 || h.paused() {
+	for len(h.served()) > 0 || h.round-storm < 20 || h.stopped() {
 		if h.round-storm > rounds {
 			break
 		}
 		h.step()
-		if h.paused() && h.round-storm > 10 {
-			h.unpause()
+		if h.stopped() && h.round-storm > 10 && h.round%3 == 0 {
+			h.unpause(false)
 		}
 	}
 	h.t.Logf("settled %d rounds after the storm", h.round-storm)
@@ -716,20 +730,34 @@ func (h *chaos) settle(rounds int) {
 		h.dump()
 		h.fail("%d not served %d rounds after the last fault: %v", len(m), h.round-storm, m[:min(len(m), 10)])
 	}
-	if h.paused() {
+	if h.stopped() {
 		h.dump()
-		h.fail("the pause does not end: %+v", h.W.PauseState())
+		h.fail("the pause does not end: %+v, vault %v", h.W.PauseState(), h.vaultStopped())
 	}
 }
 
+// vaultStopped says that the vault is paused, in its latest block.
+func (h *chaos) vaultStopped() bool {
+	paused, _, err := h.W.VaultReader().(vaultAll).PausedLatest(ctx)
+	must(h.t, err)
+	return paused
+}
+
+func (h *chaos) stopped() bool { return h.paused() || h.vaultStopped() }
+
 // unpause is every operator approving the end of a pause its own relayer no longer sees a reason for.
-func (h *chaos) unpause() {
+func (h *chaos) unpause(unfounded bool) {
 	for i, x := range h.N {
 		if x.up && x.r.Verdict() {
 			s := control.NewService(x.r, control.Options{})
-			p, err := s.Prepare(ctx, control.Op{Kind: "unpause", Contract: "token"})
+			p, err := s.Prepare(ctx, control.Op{Kind: "unpause", Contract: "all", Unfounded: unfounded})
 			if err == nil {
-				_, err = s.Execute(ctx, p.ID, nil)
+				var sig []byte
+				if len(p.TypedData) > 0 {
+					sig, err = signTyped(h.W.Identities[i].Wallet, p.TypedData)
+					must(h.t, err)
+				}
+				_, err = s.Execute(ctx, p.ID, sig)
 			}
 			if err != nil {
 				h.t.Logf("relayer %d: unpause: %v", i, err)
@@ -755,7 +783,7 @@ func (h *chaos) finish() {
 		h.fail("%d deposits, %d orders applied", len(h.deposits), len(credited))
 	}
 	for i := range h.N {
-		if h.W.Slashed(h.N[i].wallet()) {
+		if h.W.Slashed(h.N[i].wallet()) && !h.liars[i] {
 			h.fail("honest relayer %d was slashed", i)
 		}
 	}
@@ -807,6 +835,11 @@ func counts(m map[string]int) string {
 	return strings.Join(out, ", ")
 }
 
+// dishonest are the faults a relayer may have throughout a run: fewer than T of them sign the same.
+var dishonest = []string{"wrong-mint", "withhold=all", "withhold=Mint,Burn,MintOrder", "no-https", "divergent-digest",
+	"spurious-pause", "false-cert=Burn", "false-cert=ExchangeCredit", "false-cert=ExchangeDebits", "false-cert=BandDay",
+	"false-cert=Mint", "false-claim", "drop-copy=Token"}
+
 // TestChaos is the storm, then the calm in which everyone must be served.
 func TestChaos(t *testing.T) {
 	if os.Getenv("CHAOS_SEED") == "" && os.Getenv("CHAOS_SEEDS") == "" {
@@ -817,7 +850,17 @@ func TestChaos(t *testing.T) {
 	for seed := first; seed < first+seeds; seed++ {
 		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
 			t.Parallel()
-			h := newChaos(t, seed, options{Options: sim.Options{Relayers: n}})
+			o := options{Options: sim.Options{Relayers: n}, noPrime: true, faults: map[int]string{}}
+			r := rand.New(rand.NewSource(seed + 1<<40))
+			for i := range int(envInt("CHAOS_LIARS", 0)) {
+				o.faults[n-1-i] = dishonest[r.Intn(len(dishonest))]
+			}
+			h := newChaos(t, seed, o)
+			t.Log("dishonest:", o.faults)
+			h.storm = float64(envInt("CHAOS_STORM", 20)) / 100
+			for i := range o.faults {
+				h.liars[i] = true
+			}
 			for range rounds {
 				h.step()
 			}

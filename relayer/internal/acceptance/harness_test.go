@@ -34,6 +34,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/faults"
+	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
@@ -81,6 +82,8 @@ type options struct {
 	wire func(*node, *relayer.Deps)
 	// noPrime: a restarted relayer has not seen the blocks made while it was away, as in production.
 	noPrime bool
+	// runSpares: the identities in no set run a relayer too (they apply to be members later).
+	runSpares bool
 }
 
 type cluster struct {
@@ -115,7 +118,11 @@ func newCluster(t *testing.T, o options) *cluster {
 	}
 	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, founders: o.Relayers,
 		wire: o.wire, noPrime: o.noPrime}
-	for i := range o.Relayers {
+	n := o.Relayers
+	if o.runSpares {
+		n += o.Spares
+	}
+	for i := range n {
 		x := &node{i: i, c: c, dir: t.TempDir(), faults: o.faults[i], logs: &logBuffer{}}
 		c.N = append(c.N, x)
 		x.start()
@@ -454,13 +461,8 @@ func (c *cluster) do(i int, op control.Op) control.Result {
 	must(c.t, err)
 	var sig []byte
 	if len(p.TypedData) > 0 {
-		var td apitypes.TypedData
-		must(c.t, json.Unmarshal(p.TypedData, &td))
-		hash, _, err := apitypes.TypedDataAndHash(td)
+		sig, err = signTyped(c.W.Identities[i].Wallet, p.TypedData)
 		must(c.t, err)
-		signed, err := c.W.Identities[i].Wallet.SignDigest([32]byte(hash))
-		must(c.t, err)
-		sig = signed[:]
 	}
 	r, err := s.Execute(ctx, p.ID, sig)
 	must(c.t, err)
@@ -468,6 +470,20 @@ func (c *cluster) do(i int, op control.Op) control.Result {
 		c.t.Fatalf("relayer %d, %s: refused %+v (%s)", i, op.Kind, r.Refusal, c.W.LastRefusal())
 	}
 	return r
+}
+
+// signTyped is the signature of k, as a wallet's, over the typed data.
+func signTyped(k *keys.ECKey, data []byte) ([]byte, error) {
+	var td apitypes.TypedData
+	if err := json.Unmarshal(data, &td); err != nil {
+		return nil, err
+	}
+	hash, _, err := apitypes.TypedDataAndHash(td)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := k.SignDigest([32]byte(hash))
+	return sig[:], err
 }
 
 // slashByHand proves a claim that relayer of signed for a payment Custody never recorded and relays its FalseClaim

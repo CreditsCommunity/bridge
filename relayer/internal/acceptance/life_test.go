@@ -1,0 +1,401 @@
+//go:build faults && acceptance
+
+// Months of the bridge's life with everything on: deposits, withdrawals and trades every hour, weekly payouts, votes,
+// key changes, members that leave, are slashed or join, unfounded pauses, and now and then a fault around a relayer.
+// LIFE_DAYS, LIFE_N and LIFE_SEED; two rounds an hour.
+package acceptance_test
+
+import (
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
+	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
+)
+
+type life struct {
+	*chaos
+	day  int
+	made map[string]int64 // when a deposit or a withdrawal was made, ms
+	late map[string]bool
+	// next is the spare that applies next; joining the one whose application runs, -1 none; gone who left or was slashed.
+	next, joining int
+	gone          map[int]bool
+	voted         map[string]bool
+	proposals     []uint64
+	keys          map[int]int
+	acts          map[string]int
+	refusals      map[string]int
+	pausedSince   int64
+	began         time.Time
+}
+
+// try is an operator's command that may be refused: the refusal is counted, not fatal.
+func (l *life) try(i int, op control.Op) bool {
+	x := l.N[i]
+	if !x.up {
+		return false
+	}
+	name := op.Kind + op.ProposalKind
+	refuse := func(why any) bool {
+		l.refusals[fmt.Sprintf("%s: %.90v", name, why)]++
+		return false
+	}
+	s := control.NewService(x.r, control.Options{})
+	p, err := s.Prepare(ctx, op)
+	if err != nil {
+		return refuse(err)
+	}
+	var sig []byte
+	if len(p.TypedData) > 0 {
+		signed, err := signTyped(l.W.Identities[i].Wallet, p.TypedData)
+		must(l.t, err)
+		sig = signed
+	}
+	r, err := s.Execute(ctx, p.ID, sig)
+	switch {
+	case err != nil:
+		return refuse(err)
+	case r.Refusal != nil:
+		return refuse(fmt.Sprintf("%+v", *r.Refusal))
+	}
+	l.acts[name]++
+	return true
+}
+
+func (l *life) state(i int) (uint8, contracts.Relayer, bool) {
+	all, err := l.W.Registry(0).Relayers(ctx)
+	must(l.t, err)
+	for _, r := range all {
+		if r.NodeWallet == l.W.Identities[i].NodeWallet {
+			return r.Status, r, true
+		}
+	}
+	return 0, contracts.Relayer{}, false
+}
+
+func (l *life) active() (out []int) {
+	for i := range l.N {
+		if s, _, ok := l.state(i); ok && s == contracts.RelayerActive {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// someone is a running active member that is no founder, -1 none.
+func (l *life) someone() int {
+	var out []int
+	for _, i := range l.active() {
+		if l.N[i].up && i >= 3 {
+			out = append(out, i)
+		}
+	}
+	if len(out) == 0 {
+		return -1
+	}
+	return out[l.rng.Intn(len(out))]
+}
+
+func (l *life) back365() {
+	for _, id := range l.W.Identities {
+		l.W.SetDelegations(id.NodeWallet, []credits.Delegation{
+			{From: [32]byte{0: 0xd0, 31: 1}, Sum: 300_000 * cs, ValidUntil: l.W.NowMs()/1000 + 365*86400, FromTime: 1, Coeff: 4},
+			{From: [32]byte{0: 0xd0, 31: 2}, Sum: 200_000 * cs, ValidUntil: l.W.NowMs()/1000 + 365*86400, FromTime: 1, Coeff: 4}})
+		l.W.SetBalance(id.NodeWallet, 1_000*cs)
+	}
+}
+
+// newDay is what operators and members do on a day.
+func (l *life) newDay() {
+	r := l.rng
+	if l.day%30 == 0 {
+		l.back365()
+	}
+	// a member changes its signing key
+	if r.Float64() < 0.1 {
+		if i := l.someone(); i >= 0 && l.keys[i] < 12 && !l.liars[i] {
+			key := l.newKey()
+			_, rec, _ := l.state(i)
+			id := l.W.Identities[i]
+			b := bindArgs(l.cluster, id.NodeWallet, id.Wallet.Address(), key, rec.CsReturn, rec.BindNonce, id.Wallet)
+			if err := l.W.Registry(i).RotateSigner(ctx, key.Address(), b.WalletSig, [65]byte(b.SignerSig)); err == nil {
+				l.look(i)
+				l.keys[i]++
+				l.switchKey(i, key)
+				l.acts["rotated"]++
+			} else {
+				l.refusals["rotate: "+l.W.LastRefusal()]++
+			}
+		}
+	}
+	active := l.active()
+	small := l.joining < 0 && l.next < len(l.N)
+	switch {
+	// one leaves, or is caught with a false signature, while there is a spare for its place
+	case l.day > 5 && small && r.Float64() < 0.07 && len(active) > 4:
+		i := l.someone()
+		if i < 0 || l.gone[i] {
+			break
+		}
+		if r.Intn(2) == 0 {
+			if l.try(i, control.Op{Kind: "leave"}) {
+				l.gone[i] = true
+			}
+			break
+		}
+		l.falseSignature(i)
+	// a spare applies
+	case small && len(active) < l.founders:
+		if _, err := l.tryApply(l.next, "0.1.0"); err != nil {
+			l.refusals["apply: "+l.W.LastRefusal()]++
+			break
+		}
+		l.joining = l.next
+		l.next++
+		l.acts["applied"]++
+	}
+	if len(l.proposals) < 2 && r.Float64() < 0.12 {
+		l.propose()
+	}
+	if r.Float64() < 0.03 && !l.paused() {
+		if i := l.someone(); i >= 0 && l.W.Token(i).PauseCall(credits.Pause(ctx), "look") == nil {
+			l.acts["unfounded pause"]++
+		}
+	}
+}
+
+func (l *life) falseSignature(i int) {
+	to := l.W.Identities[0].Submitter.Address()
+	id := uint64(1_000_000 + l.day)
+	claim := eip712.Claim{WithdrawalID: id, To: to, Amount: big.NewInt(1)}
+	_, err := l.W.Custody(0).ProveFalseSignature(ctx, contracts.Proof{ID: id, To: to, Amount: 1,
+		Sig: l.W.SignClaim(claim, i)[0]})
+	if err != nil {
+		l.refusals["prove: "+l.W.LastRefusal()]++
+		return
+	}
+	l.gone[i], l.liars[i] = true, true
+	l.acts["false signature"]++
+}
+
+func (l *life) propose() {
+	r := l.rng
+	var op control.Op
+	switch r.Intn(4) {
+	case 0:
+		op = control.Op{ProposalKind: "admitVersion", Key: "1." + strconv.Itoa(l.day) + ".0"}
+	case 1:
+		op = control.Op{ProposalKind: "minDeposit", Value: strconv.Itoa(1 + r.Intn(5))}
+	case 2:
+		op = control.Op{ProposalKind: "cap", Value: fmt.Sprintf("%d|%d", 20_000+r.Intn(10)*1000, 4_000+r.Intn(10)*100)}
+	case 3:
+		op = control.Op{ProposalKind: "price", Value: "0.1"}
+	}
+	op.Kind = "propose"
+	i := l.someone()
+	if i < 0 || !l.try(i, op) {
+		return
+	}
+	l.proposals = append(l.proposals, l.newest())
+}
+
+func (l *life) newest() (id uint64) {
+	for i, status := range l.W.Proposals() {
+		if status == "open" {
+			id = max(id, i)
+		}
+	}
+	return id
+}
+
+// vote has every running member vote what is open, and executes what has passed.
+func (l *life) vote() {
+	var open []uint64
+	status := l.W.Proposals()
+	for _, id := range l.proposals {
+		if status[id] == "" { // executed, failed or expired
+			continue
+		}
+		open = append(open, id)
+		for _, i := range l.active() {
+			k := fmt.Sprintf("p%d by %d", id, i)
+			if !l.voted[k] && status[id] == "open" && l.try(i, control.Op{Kind: "vote-proposal", ID: id, Yes: true}) {
+				l.voted[k] = true
+			}
+		}
+		if status[id] != "open" {
+			l.try(0, control.Op{Kind: "execute", ID: id})
+		}
+	}
+	l.proposals = open
+	if l.joining < 0 {
+		return
+	}
+	s, rec, ok := l.state(l.joining)
+	switch {
+	case !ok, s == contracts.RelayerRejected:
+		l.t.Logf("day %d: application of %d ended: %d", l.day, l.joining, s)
+		l.acts["rejected"]++
+		l.joining = -1
+	case s == contracts.RelayerActive:
+		l.acts["joined"]++
+		l.joining = -1
+	default:
+		if _, decided, err := l.W.Tally(0).VoteOutcome(ctx, rec.ID); err != nil || decided {
+			return
+		}
+		for _, i := range l.active() {
+			k := fmt.Sprintf("a%d by %d", rec.ID, i)
+			if !l.voted[k] && l.try(i, control.Op{Kind: "vote-application", ID: rec.ID, Yes: true}) {
+				l.voted[k] = true
+			}
+		}
+	}
+}
+
+// overdue fails for a deposit or a withdrawal that waits two days with nothing in its way.
+func (l *life) overdue() {
+	now := l.W.NowMs()
+	if l.stopped() {
+		if l.pausedSince == 0 {
+			l.pausedSince = now
+		}
+		if now-l.pausedSince > 3*86_400_000 {
+			l.fail("paused for three days from day %d: %+v, vault %v", l.day-3, l.W.PauseState(), l.vaultStopped())
+		}
+		for k := range l.made { // a pause is a reason: the time counts from its end
+			l.made[k] = now
+		}
+		return
+	}
+	l.pausedSince = 0
+	check := func(k string, done bool) {
+		at, known := l.made[k]
+		switch {
+		case done:
+			delete(l.made, k)
+			l.late[k] = true
+		case !known && !l.late[k]:
+			l.made[k] = now
+		case known && now-at > 2*86_400_000:
+			l.fail("%s not served in two days", k)
+		}
+	}
+	for _, id := range l.deposits {
+		if k := "deposit " + strconv.FormatUint(id, 10); !l.late[k] {
+			check(k, l.W.Credited(id))
+		}
+	}
+	for _, b := range l.burns {
+		if k := "withdrawal " + strconv.FormatUint(b.id, 10); !l.late[k] {
+			check(k, l.W.Paid(b.id))
+		}
+	}
+}
+
+func (l *life) sizes() string {
+	var m runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m)
+	var db, pub int64
+	var files int
+	for i, x := range l.N[:3] {
+		if st, err := os.Stat(filepath.Join(x.dir, "db", "store.db")); err == nil {
+			db += st.Size() / 3
+		}
+		if i == 0 {
+			_ = filepath.WalkDir(filepath.Join(x.dir, "pub"), func(_ string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					if s, err := d.Info(); err == nil {
+						files++
+						pub += s.Size()
+					}
+				}
+				return nil
+			})
+		}
+	}
+	return fmt.Sprintf("heap %d MB, %d goroutines, store %d KB, %d published files %d KB", m.HeapAlloc>>20,
+		runtime.NumGoroutine(), db>>10, files, pub>>10)
+}
+
+// hour is an hour with two rounds in it.
+func (l *life) hour() {
+	const past = 5 * time.Minute
+	now := l.W.Clock.Now()
+	l.jump(now.Truncate(time.Hour).Add(time.Hour + past).Sub(now))
+	for range 2 {
+		l.step()
+		for range 3 {
+			l.payOne()
+		}
+	}
+	for _, x := range l.N {
+		if x.up {
+			must(l.t, l.W.PrimeStore(x.st, watched))
+		}
+	}
+	if l.stopped() {
+		l.unpause(true)
+	}
+}
+
+func (l *life) report() {
+	l.t.Logf("day %d (%s, set %d of %d): %d deposits, %d withdrawals, payouts %d, bands %d; %s", l.day,
+		time.Since(l.began).Round(time.Second), l.W.CopyNonce(cert.TargetToken), len(l.active()), len(l.deposits),
+		len(l.burns), l.applied(cert.Payout), l.applied(cert.BandDay), l.sizes())
+}
+
+func TestLife(t *testing.T) {
+	if os.Getenv("LIFE_DAYS") == "" {
+		t.Skip("a stress test: give LIFE_DAYS")
+	}
+	n, days, seed := int(envInt("LIFE_N", 7)), int(envInt("LIFE_DAYS", 7)), envInt("LIFE_SEED", 1)
+	spares := 1 + days/25
+	t.Logf("LIFE_SEED=%d LIFE_N=%d LIFE_DAYS=%d, %d spares", seed, n, days, spares)
+	h := newChaos(t, seed, options{Options: sim.Options{Relayers: n, Founders: 3, Spares: spares}, runSpares: true})
+	h.storm = float64(envInt("LIFE_STORM", 10)) / 1000
+	l := &life{chaos: h, made: map[string]int64{}, late: map[string]bool{}, next: n, joining: -1, gone: map[int]bool{},
+		voted: map[string]bool{}, keys: map[int]int{}, acts: map[string]int{}, refusals: map[string]int{},
+		began: time.Now()}
+	l.back365()
+	l.run(2)
+	for l.day = 1; l.day <= days; l.day++ {
+		l.newDay()
+		for h := range 24 {
+			l.hour()
+			if h%6 == 0 {
+				l.vote()
+			}
+		}
+		l.overdue()
+		if l.day%5 == 0 {
+			l.report()
+		}
+		if len(l.broken) > 20 {
+			break
+		}
+	}
+	l.settle(300)
+	l.report()
+	t.Log("acts:", counts(l.acts))
+	t.Log("refused:", counts(l.refusals))
+	for ty := range cert.TypeStrings {
+		t.Logf("%s: %d applied", cert.Type(ty).Name(), l.applied(cert.Type(ty)))
+	}
+	if weeks := days/7 - 1; days >= 21 && l.applied(cert.Payout) < weeks-1 {
+		l.fail("%d payouts in %d weeks", l.applied(cert.Payout), weeks)
+	}
+	l.finish()
+}

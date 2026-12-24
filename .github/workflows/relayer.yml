@@ -58,7 +58,7 @@ on:
       stress:
         description: Run one stress test of the relayer on the simulated chains, and nothing else
         type: choice
-        options: ['', chaos, chaos-16, life, life-16, store]
+        options: ['', chaos, chaos-hard, chaos-liars, chaos-16, life, life-16, store, costs]
         default: ''
       stress_seed:
         description: The first seed of the stress test
@@ -938,7 +938,7 @@ jobs:
           path: ${{ runner.temp }}/replay/*.json
           if-no-files-found: ignore
 
-  # The stress tests on the simulated chains (relayer/internal/acceptance/chaos_test.go, life_test.go, bigstore_test.go),
+  # The stress tests on the simulated chains (relayer/internal/acceptance/chaos_test.go and those beside it),
   # on a dispatch only. A failure names its seed; CHAOS_SEED repeats it on any machine.
   stress:
     name: Stress (${{ inputs.stress }}, part ${{ matrix.part }})
@@ -975,9 +975,12 @@ jobs:
           cd internal/acceptance
           case "$STRESS" in
             chaos)    export CHAOS_SEEDS=60 CHAOS_SEED=$((SEED + PART * 60)) run=TestChaos ;;
+            chaos-hard)  export CHAOS_STORM=60 CHAOS_ROUNDS=200 CHAOS_SEEDS=30 CHAOS_SEED=$((SEED + PART * 30)) run=TestChaos ;;
+            chaos-liars) export CHAOS_LIARS=2 CHAOS_SEEDS=30 CHAOS_SEED=$((SEED + PART * 30)) run=TestChaos ;;
             chaos-16) export CHAOS_N=16 CHAOS_SEEDS=12 CHAOS_SEED=$((SEED + PART * 12)) run=TestChaos ;;
             life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            costs)    export COSTS_N=3,7,16 run=TestCosts ;;
             store)    export STORE_RECORDS=1000000 run=TestLargeStore ;;
           esac
           set -o pipefail

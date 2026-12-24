@@ -53,6 +53,9 @@ const (
 	AlarmApplicationsFull    = "applications-full"
 	// AlarmBondWithdrawable is critical: this relayer's bond is cleared and still in Bonds, where a majority can slash it.
 	AlarmBondWithdrawable = "bond-withdrawable"
+	// AlarmVersionUnadmitted is a running build whose hash Registry does not admit: its digests, attestations and
+	// applications are refused. Its signatures still count, so it is not critical.
+	AlarmVersionUnadmitted = "version-unadmitted"
 	// AlarmBondsWallets is Bonds' wallet table at nine tenths of its bound.
 	AlarmBondsWallets = "bonds-wallets"
 	// AlarmMintUnverified is an evicted mint record that no archived record shows: it cannot be compared.
@@ -540,6 +543,10 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	r := e.newRun(ctx)
 	for _, err := range r.broken {
 		e.alarm(AlarmWatchdogUnreadable, "error", err)
+	}
+	// no failure of the bridge's: said, not paused for
+	if admitted := e.BuildAdmitted(ctx); admitted != nil && !*admitted {
+		e.alarm(AlarmVersionUnadmitted, "running", e.Version)
 	}
 	var errs []error
 	// one pause a cycle: again only when a later failure is critical and none before it was
@@ -1064,4 +1071,18 @@ func walletList(w [][32]byte) string {
 		s[i] = base58.Encode(w[i][:])
 	}
 	return strings.Join(s, ",")
+}
+
+// BuildAdmitted reports whether Registry admits the running build's hash, nil while that is not known: Registry is not
+// read, or holds no version yet.
+func (e *Env) BuildAdmitted(ctx context.Context) *bool {
+	if e.Ten.Registry == nil || e.Version == "" {
+		return nil
+	}
+	versions, err := e.Ten.Registry.Versions(ctx)
+	if err != nil || len(versions) == 0 {
+		return nil
+	}
+	admitted := slices.Contains(versions, e.Version)
+	return &admitted
 }

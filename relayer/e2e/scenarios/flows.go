@@ -125,14 +125,18 @@ func rotation(ctx context.Context, e *harness.Env) (string, error) {
 // governance is what votes opened and the rest of the suite sees through.
 type governance struct{ proposal, applicant uint64 }
 
-// votes has the founders propose a parameter change in Gov, vote for it, and vote for the application of one more
-// relayer. Both votes run 14 days, which the epoch's scenario lives.
+// nextVersion is the build the suite's proposal admits: Gov takes its execution as soon as it has passed, where a
+// parameter's waits for the 14 days of the vote, which the suite does not live.
+const nextVersion = "e2e-next"
+
+// votes has the founders propose in Gov to admit a version, vote for it, and vote for the application of one more
+// relayer. Both pass with the founders' yes: neither needs the 14 days of its vote.
 func (g *governance) votes(ctx context.Context, e *harness.Env) (string, error) {
-	if _, err := e.Ctl(ctx, 0, "propose", "param", "minWithdrawal", "2"); err != nil {
+	if _, err := e.Ctl(ctx, 0, "propose", "admitVersion", nextVersion, ""); err != nil {
 		return "", err
 	}
 	var err error
-	if g.proposal, err = proposalOf(ctx, e, "param", "minWithdrawal"); err != nil {
+	if g.proposal, err = proposalOf(ctx, e, "admitVersion", nextVersion); err != nil {
 		return "", err
 	}
 	if g.applicant, err = e.Apply(ctx); err != nil {

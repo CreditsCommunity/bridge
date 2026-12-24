@@ -145,8 +145,17 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	}
 	slices.Sort(out.Warnings)
 
+	out.Build = BuildStatus{Version: e.Version, Admitted: e.BuildAdmitted(ctx)}
+	if out.Build.Admitted != nil && !*out.Build.Admitted {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("the running build %s is not admitted: Attest, Tally and "+
+			"Registry refuse what it sends with its version; update the build, or have this one admitted", e.Version))
+	}
 	rec, found, err := ownRecord(ctx, e)
 	if failed.note("Registry", err) && found {
+		if rec.Version != e.Version {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("Registry holds %s as this relayer's version, the "+
+				"running build is %s", rec.Version, e.Version))
+		}
 		e.Self.RelayerID = rec.ID
 		st := &RelayerStatus{ID: rec.ID, Status: statusName(rec.Status), Version: rec.Version}
 		versions, err := e.Ten.Registry.Versions(ctx)

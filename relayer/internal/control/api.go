@@ -96,6 +96,7 @@ type Status struct {
 	// Warnings are what the operator must know first: a store that was lost or not yet checked.
 	Warnings        []string
 	Relayer         *RelayerStatus
+	Build           BuildStatus
 	Bond            *BondStatus
 	Participation   *Participation
 	InactiveSinceMs int64
@@ -128,6 +129,12 @@ type RelayerStatus struct {
 	Founder, VersionAdmitted bool
 	Version                  string
 	Flags                    []loops.FlagState
+}
+
+// BuildStatus is the running build: its own hash, and whether Registry admits it, nil while that is not known.
+type BuildStatus struct {
+	Version  string
+	Admitted *bool
 }
 
 // BondStatus is what Bonds holds of this node wallet.

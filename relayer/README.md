@@ -1193,6 +1193,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `claim-file-missing` | The claim index lists a withdrawal whose file is gone; it is not signed. Restore `claims/<id>.json`. It clears once the claim is paid on the vault. |
 | `withdrawals-held` | The watchdog has an open suspicion: no withdrawal is signed until it is settled. Read the log for what it found. |
 | `own-url-unchecked` | `relayer.own_url_unreachable` is on. Remove it if the server can reach its public URL. |
+| `version-unadmitted` | The running build's hash is not one Registry admits: Attest, Tally and Registry refuse what it sends with its version (its signatures still count, and nothing is paused). Update the build, or have this version admitted (`admitVersion`). `relayer ctl status` shows the running build beside the version Registry holds of you. |
 | `watch-only` | Expected before `apply`. Otherwise check the node wallet and `contracts.registry`. |
 | `cs-low`, `pol-low`, `pause-submitter-funds` | Add CS or POL. |
 | `pause-state-old`, `evm-disagree` | Check the Polygon RPCs: they are unreachable or disagree. |

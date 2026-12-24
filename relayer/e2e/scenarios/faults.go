@@ -19,6 +19,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/e2e/rpcproxy"
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -282,7 +283,8 @@ func (f *faulty) httpsDown(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
-	return fmt.Sprintf("with R5 to R7 on post alone and R1 and R2 down, deposit %d was minted and credited, %d posts taken",
+	return fmt.Sprintf("with R5 to R7 on post alone and R1 and R2 down, so that without posts no relayer holds more "+
+		"than 3 of the 4 signatures, deposit %d was minted and credited, %d posts taken",
 		id, after-before), f.restart("", 4, 5, 6)
 }
 
@@ -330,7 +332,8 @@ func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 	if err := f.e.WaitPaid(ctx, burned); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("with R6 and R7 on post alone and R1 to R3 down: deposit %d minted and ordered, burn %d recorded and "+
+	return fmt.Sprintf("with R6 and R7 on post alone and R1 to R3 down, so that without posts no relayer holds "+
+		"more than 3 of the 4 signatures: deposit %d minted and ordered, burn %d recorded and "+
 		"paid, %d posts taken", id, burned, after-before), f.restart("", 5, 6)
 }
 
@@ -402,6 +405,14 @@ func (f *faulty) unadmitted(ctx context.Context) (string, error) {
 	// the digest is the hourly call that names the version
 	if err := f.e.Live(ctx, 2*time.Hour, time.Hour, 0); err != nil {
 		return "", err
+	}
+	var status control.Status
+	if err := ctlJSON(ctx, f.e, 0, &status, "status"); err != nil {
+		return "", err
+	}
+	if status.Build.Admitted == nil || *status.Build.Admitted || !slices.Contains(status.Alarms, loops.AlarmVersionUnadmitted) {
+		return "", fmt.Errorf("R1's status does not say that its build is not admitted: %+v, alarms %v", status.Build,
+			status.Alarms)
 	}
 	var period uint64
 	err := f.e.Wait(ctx, 8*time.Minute, "R1's digest to be refused and the others' taken", func() (bool, error) {

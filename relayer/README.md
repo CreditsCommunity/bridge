@@ -1540,7 +1540,8 @@ ssh -o ExitOnForwardFailure=yes -L 8547:127.0.0.1:8547 server   # and open http:
 Sign in with the content of the token file. **Never expose the console**: no port forwarding on the server, no
 reverse proxy, no `0.0.0.0`. It speaks plain HTTP, which only the SSH tunnel protects.
 
-Close the console's tabs when the tunnel ends, and do not type the token if `ssh` reported that the port was taken, or
+If the tunnel dropped, do not reload the page: close the tab, restore the tunnel and open a new one (a reload is
+loaded from whatever holds the port, and that can read the tab's secret). Close the console's tabs when the tunnel ends, and do not type the token if `ssh` reported that the port was taken, or
 while the relayer raises `console-down`: another program may be answering on the port. Over plain HTTP it can show a
 false sign-in page, which the console cannot prevent. After a doubt, make a new token file.
 
@@ -1552,8 +1553,8 @@ false sign-in page, which the console cannot prevent. After a doubt, make a new 
 - What needs a file or a key on the server (`keygen`, `bond`, `apply`, `lock-bond`, `genesis-sign`) stays on the
   command line.
 - What the pages show is read at most every 30 seconds (the channels: every 5 minutes), and again after an operation.
-  The dashboard updates itself only while the console proves that it is the one answering; else it stops and links to
-  the sign-in page. The token is typed on that page only.
+  The dashboard updates itself only while the console proves that it is the one answering; on an answer that is not its own the
+  page drops the tab's secret and stops. The token is typed on the sign-in page only.
 - **Pending** (applications, proposals, decisions, claims) is read with paid calls, so no page reads it by itself:
   "Read again (paid)" does, at most once in 10 minutes, and the pages show its age. After an operation it is marked old.
 - The paid reads of the operator, from the console and `ctl` together, are at most 100 of the day's

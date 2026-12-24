@@ -225,12 +225,29 @@ test('page: a failed proof ends the refreshing, with no link or button, also for
 test('page: with no answer it says that the connection is lost and tries again', async () => {
   const storage = tab({ 'console-secret': SECRET });
   const page = await open_(storage, async () => { throw new TypeError('Failed to fetch'); });
-  await page.tick();
-  await page.tick();
+  page.tick();
+  await settle();
+  page.tick();
+  await settle();
   assert.equal(page.requests, 2);
   assert.equal(texts(page.main).split(NO_ANSWER).length, 2);
   assert.ok(page.panel.hidden && !page.header.removed);
   assert.equal(storage.getItem('console-secret'), SECRET);
+});
+
+test('page: once another program answers, nothing says any more that it tries again', async () => {
+  let gone = true;
+  const other = genuine(403, '{}', false).send;
+  const page = await open_(tab({ 'console-secret': SECRET }), async (path, init) => {
+    if (gone) throw new TypeError('Failed to fetch');
+    return other(path, init);
+  });
+  page.tick();
+  await settle();
+  gone = false;
+  page.tick();
+  await settle();
+  assert.ok(!texts(page.main).includes(NO_ANSWER));
 });
 
 test('page: only a tab with no secret is linked to the sign-in page', async () => {

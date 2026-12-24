@@ -59,12 +59,31 @@ export function resultText(res, plan) {
 
 const SECRET = 'console-secret';
 
-// What an answer that the console did not sign says is never shown or acted on: a program that holds the port must not
-// get a secret dropped or a token asked for. The token is typed on /login only.
-export const NOT_OURS = 'The answer did not come from this console, or the session has ended: ' +
-  'check the SSH tunnel, then open the sign-in page again.';
-const lost = (message = NOT_OURS) => Object.assign(new Error(message), { lost: true });
-const noSecret = () => lost('This tab has not signed in.');
+// An answer that fails its proof is another program's, which holds the port: the secret is dropped, and nothing of the
+// answer is shown or acted on. Such a program is the console's own origin, so nothing here may send the tab to it.
+export const NOT_OURS = 'This answer did not come from your console. Close this tab, check the SSH tunnel, ' +
+  'then open the console in a new tab.';
+// No answer at all proves nothing either way: the secret stays.
+export const NO_ANSWER = 'The connection to the console is lost.';
+
+const noSecret = () => Object.assign(new Error('This tab has not signed in.'), { needSignIn: true });
+
+// the answer to a signed request or a challenge: proved(resp, bytes) says whether the console signed it
+async function answered(send, storage, path, init, proved) {
+  let resp;
+  let bytes;
+  try {
+    resp = await send(path, init);
+    bytes = await resp.arrayBuffer();
+  } catch {
+    throw Object.assign(new Error(NO_ANSWER), { offline: true });
+  }
+  if (!(await proved(resp.headers.get('X-Console-Proof') ?? '', resp.status, await digest(bytes)))) {
+    storage.removeItem(SECRET);
+    throw Object.assign(new Error(NOT_OURS), { foreign: true });
+  }
+  return { resp, bytes };
+}
 
 const encoder = new TextEncoder();
 const hex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -83,13 +102,10 @@ export async function ownPage(send, storage, path) {
   const secret = storage.getItem(SECRET);
   if (!secret) throw noSecret();
   const challenge = newNonce();
-  const resp = await send(path, { redirect: 'manual', cache: 'no-store', headers: { 'X-Console-Challenge': challenge } });
-  if (!resp.ok) throw lost();
-  const bytes = await resp.arrayBuffer();
-  const want = await proof(secret, 'page', path, challenge, await digest(bytes));
-  if (!(resp.headers.get('X-Console-Proof') ?? '').split(',').includes(want)) {
-    throw lost();
-  }
+  const { resp, bytes } = await answered(send, storage, path,
+    { redirect: 'manual', cache: 'no-store', headers: { 'X-Console-Challenge': challenge } },
+    async (got, status, sum) => got.split(',').includes(await proof(secret, 'page', path, challenge, sum)));
+  if (!resp.ok) throw new Error(`the console answered ${resp.status}`);
   return new TextDecoder().decode(bytes);
 }
 
@@ -113,7 +129,7 @@ export async function post(send, storage, path, body) {
   if (!secret) throw noSecret();
   const text = JSON.stringify(body);
   const nonce = newNonce();
-  const resp = await send(path, {
+  const { resp, bytes } = await answered(send, storage, path, {
     method: 'POST',
     redirect: 'manual',
     headers: {
@@ -122,12 +138,7 @@ export async function post(send, storage, path, body) {
       'X-Console-Proof': await proof(secret, 'request', path, nonce, await digest(encoder.encode(text))),
     },
     body: text,
-  });
-  const bytes = await resp.arrayBuffer();
-  if (resp.headers.get('X-Console-Proof') !==
-      await proof(secret, 'response', nonce, String(resp.status), await digest(bytes))) {
-    throw lost();
-  }
+  }, async (got, status, sum) => got === await proof(secret, 'response', nonce, String(status), sum));
   const data = bytes.byteLength ? JSON.parse(new TextDecoder().decode(bytes)) : {};
   if (resp.ok) return data;
   throw new Error(data.Error || `the console answered ${resp.status}`);
@@ -172,11 +183,21 @@ function start() {
 
   const signInLink = () => element('a', 'Open the sign-in page', { href: '/login' });
 
-  // no more refreshing, and no token asked for here
+  let foreign = false; // once another program has answered, nothing here leads to it
+
+  function distrust() {
+    foreign = true;
+    clearInterval(timer);
+    document.querySelector('header')?.remove();
+    document.querySelector('main').querySelector('#link-lost')?.remove();
+  }
+
+  // what stops an action: an answer that was not the console's, or a tab with no secret
   function stop(e) {
     asked++;
-    clearInterval(timer);
-    show('Not updated', element('p', e.message, { class: 'warn' }), signInLink(), button('Close', close));
+    if (e.foreign) distrust();
+    if (foreign) show('Stopped', element('p', NOT_OURS, { class: 'warn' }));
+    else show('Not signed in', element('p', e.message, { class: 'warn' }), signInLink(), button('Close', close));
   }
 
   async function base64(file) {
@@ -218,20 +239,22 @@ function start() {
       cancel.disabled = true;
       let title = 'Result';
       let text;
-      let ended = false;
+      let failed = {};
       try {
         text = resultText(await change('/api/execute',
           { PlanID: plan.ID, WalletSig: signature.value.trim(), Typed: typed.value.trim() }), plan);
       } catch (e) {
         title = 'Not done, or not known';
-        ended = e.lost;
-        if (ended) clearInterval(timer);
+        failed = e;
         text = `${e.message}\nIf the answer did not arrive, the outcome is not known: ` +
           'look at the status before doing this again.';
       }
       sending = false;
-      show(title, element('pre', text), ...(ended ? [signInLink(), button('Close', close)]
-        : [button('Close and update', () => { close(); edited = false; refresh(); })]));
+      if (failed.foreign) distrust();
+      let next = [button('Close and update', () => { close(); edited = false; refresh(); })];
+      if (failed.needSignIn) next = [signInLink(), button('Close', close)];
+      if (foreign) next = [];
+      show(title, element('pre', text), ...next);
     });
     const cancel = button('Cancel', close);
     const ready = () => {
@@ -280,7 +303,7 @@ function start() {
       const plan = await change('/api/prepare', await request(form));
       if (mine === asked) confirm(plan);
     } catch (e) {
-      if (mine === asked && e.lost) stop(e);
+      if (e.foreign || (mine === asked && e.needSignIn)) stop(e);
       else if (mine === asked) show('Refused', element('pre', clean(e.message)), button('Close', close));
     } finally {
       pressed.disabled = false;
@@ -293,7 +316,7 @@ function start() {
       sessionStorage.removeItem(SECRET);
       location.assign('/login');
     } catch (e) {
-      if (e.lost) stop(e);
+      if (e.foreign || e.needSignIn) stop(e);
       else show('Not signed out', element('pre', clean(e.message)), button('Close', close));
     }
   };
@@ -325,11 +348,15 @@ function start() {
   async function refresh() {
     try {
       const html = await ownPage(send, sessionStorage, location.pathname);
+      main.querySelector('#link-lost')?.remove();
       if (!panel.hidden || edited) return;
       main.replaceChildren(...new DOMParser().parseFromString(html, 'text/html').querySelector('main').childNodes);
     } catch (e) {
-      // a browser's own message of a failed fetch says nothing more than the page's
-      stop(e.lost ? e : lost());
+      if (e.foreign || e.needSignIn) stop(e);
+      else if (!main.querySelector('#link-lost')) {
+        main.prepend(element('p', `${clean(e.message)} What is shown is old; trying again.`,
+          { class: 'warn', id: 'link-lost' }));
+      }
     }
   }
 
@@ -342,7 +369,7 @@ function start() {
       edited = false;
       await refresh();
     } catch (e) {
-      if (e.lost) stop(e);
+      if (e.foreign || e.needSignIn) stop(e);
       else show('Not read', element('pre', clean(e.message)), button('Close', close));
     } finally {
       pressed.disabled = false;

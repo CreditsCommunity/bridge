@@ -80,7 +80,7 @@ def test_order_arithmetic_matches_certs(deploy, clock):
         net, fee, conv = certs.mint_order(a)
         assert net + fee + conv == a
         assert m.order(did) == (ALICE, net, fee, conv, 70_000), a
-    assert m.order(2)[1:4] == (19_000_000, 51_000, 999_000)                      # the minimum of 1 at n = 20
+    assert m.order(2)[1:4] == (18_949_750, 101_250, 999_000)                     # the minimum of 1 at n ≥ 10
 
 
 def test_conversion_skipped_to_each_genesis_address(deploy, clock):

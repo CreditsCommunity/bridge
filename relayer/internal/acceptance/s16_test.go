@@ -1,6 +1,6 @@
 //go:build faults && acceptance
 
-// The worked scenarios of spec §16 on the simulated chains. Initial parameters: bridge fee 0.05 csUSDC each way,
+// The worked scenarios of spec §16 on the simulated chains. Initial parameters: bridge fee 0.5 % (at least 0.05 csUSDC) each way,
 // conversion 2 % of a deposit (between 1 and 20), swap fee 0.1 % paid by the taker, price 0.020. The amounts are those
 // the spec rounds, to the unit.
 package acceptance_test
@@ -78,11 +78,11 @@ func TestScenario16_1(t *testing.T) {
 	// 2, 3, 3a: R3 is offline; two signatures mint, and the conversion buys from Bob
 	c.stop(2)
 	c.fund(alice, 100*usdc)
-	c.until("the conversion's debits relayed", 30, func() bool { return c.balance(bob) == 1_997_001 })
-	if got := c.balance(alice); got != 97_951_000 {
+	c.until("the conversion's debits relayed", 30, func() bool { return c.balance(bob) == 1_988_010 })
+	if got := c.balance(alice); got != 97_510_000 {
 		t.Fatal("Alice got", got)
 	}
-	if got := c.holds(alice); got != 99_850_050 {
+	if got := c.holds(alice); got != 99_400_500 {
 		t.Fatal("Alice's CS", got)
 	}
 
@@ -95,52 +95,52 @@ func TestScenario16_1(t *testing.T) {
 		must(t, err)
 		return rec.Mask == 0b111
 	})
-	if got := c.balance(alice); got != 97_951_000 {
+	if got := c.balance(alice); got != 97_510_000 {
 		t.Fatal("R3's signature moved money:", got)
 	}
 
 	// 5: Alice has her CS in her wallet, to pay Credits fees with
-	c.until("Alice's CS delivered", 10, func() bool { return c.csBalance(alice) == 99_850_050 })
+	c.until("Alice's CS delivered", 10, func() bool { return c.csBalance(alice) == 99_400_500 })
 	if got := c.claimableCS(alice); got != 0 {
 		t.Fatal("left in Exchange", got)
 	}
 
 	// 6: Carol deposits 500
 	c.fund(carol, 500*usdc)
-	c.until("Carol's conversion", 30, func() bool { return c.balance(bob) == 11_986_002 })
-	if c.balance(carol) != 489_951_000 || c.holds(carol) != 499_450_050 {
+	c.until("Carol's conversion", 30, func() bool { return c.balance(bob) == 11_928_060 })
+	if c.balance(carol) != 487_550_000 || c.holds(carol) != 497_002_500 {
 		t.Fatal("Carol", c.balance(carol), c.holds(carol))
 	}
 
 	// 7: Carol buys with 200.20: 0.2002 of fee, 199.9998 to Bob for 9,999.99 CS
 	_, err = c.W.ToExchange(carol, 200_200_000, 20_000)
 	must(t, err)
-	c.until("Carol's buy", 30, func() bool { return c.balance(bob) == 211_985_802 })
-	if c.balance(carol) != 289_751_000 || c.holds(carol) != 10_499_440_050 {
+	c.until("Carol's buy", 30, func() bool { return c.balance(bob) == 211_927_860 })
+	if c.balance(carol) != 287_350_000 || c.holds(carol) != 10_496_992_500 {
 		t.Fatal("Carol", c.balance(carol), c.holds(carol))
 	}
 
 	// 8, 9, 10: Bob withdraws 200, paid at once
 	claim := c.burn(bob, 200*usdc, evmUser(2), 2)
-	if claim.claim.WithdrawalID != 0 || claim.claim.Amount.Int64() != 199_950_000 {
+	if claim.claim.WithdrawalID != 0 || claim.claim.Amount.Int64() != 199_000_000 {
 		t.Fatalf("%+v", claim.claim)
 	}
-	if got := c.paid(claim, 0, 2); got != 199_950_000 || !c.W.Paid(0) {
+	if got := c.paid(claim, 0, 2); got != 199_000_000 || !c.W.Paid(0) {
 		t.Fatal("Bob got", got)
 	}
 
 	// after step 11's table: the vault holds what csUSDC there is
 	accounts, err := c.W.Token(0).Accounts(ctx)
 	must(t, err)
-	if accounts.Supply != 400_050_000 || c.userUsdc() != 400_050_000 || accounts.Fund != 362_198 ||
+	if accounts.Supply != 401_000_000 || c.userUsdc() != 401_000_000 || accounts.Fund != 4_212_140 ||
 		accounts.Exchange != 0 || accounts.Dust != 0 || accounts.Residuals != 0 {
 		t.Fatalf("%+v, vault %d", accounts, c.userUsdc())
 	}
-	if c.balance(alice) != 97_951_000 || c.balance(carol) != 289_751_000 || c.balance(bob) != 11_985_802 {
+	if c.balance(alice) != 97_510_000 || c.balance(carol) != 287_350_000 || c.balance(bob) != 11_927_860 {
 		t.Fatal(c.balance(alice), c.balance(carol), c.balance(bob))
 	}
 	must(t, c.W.CancelAsk(bob, ask))
-	if got := c.csBalance(bob) + c.claimableCS(bob); got != 39_400_709_900 {
+	if got := c.csBalance(bob) + c.claimableCS(bob); got != 39_403_607_000 {
 		t.Fatal("left of Bob's ask", got)
 	}
 
@@ -290,8 +290,8 @@ func TestScenario16_2_A(t *testing.T) {
 	c.N[r7].restartWith("wrong-mint")
 	c.fund(erin, 1_500*usdc)
 	c.until("the conversion", 30, func() bool { return c.holds(erin) > 0 })
-	// 1,500 less the bridge fee and the conversion's maximum of 20, which buys 999 CS after the swap fee
-	if c.balance(erin) != 1_479_950_000 || c.holds(erin) != 999*micro {
+	// 1,500 less the bridge fee of 7.5 and the conversion's maximum of 20, which buys 999 CS after the swap fee
+	if c.balance(erin) != 1_472_500_000 || c.holds(erin) != 999*micro {
 		t.Fatal("Erin", c.balance(erin), c.holds(erin))
 	}
 
@@ -340,7 +340,7 @@ func TestScenario16_2_A(t *testing.T) {
 		c.dump()
 		t.Fatal(p)
 	}
-	if c.balance(erin) != 1_479_950_000 || c.W.Status(r7) != "Active" {
+	if c.balance(erin) != 1_472_500_000 || c.W.Status(r7) != "Active" {
 		t.Fatal(c.balance(erin), c.W.Status(r7))
 	}
 }
@@ -353,7 +353,7 @@ func TestScenario16_2_B(t *testing.T) {
 	c.fund(erin, 3_000*usdc)
 
 	first := c.burn(erin, 1_200*usdc, evmUser(5), 7)
-	if got := c.paid(first, 0, 1, 3, 5); got != 1_199_950_000 {
+	if got := c.paid(first, 0, 1, 3, 5); got != 1_194_000_000 {
 		t.Fatal("R1, R2, R4, R6:", got)
 	}
 	c.jump(25 * time.Hour)
@@ -373,7 +373,7 @@ func TestScenario16_2_B(t *testing.T) {
 	c.run(2)
 	before := c.userUsdc()
 	must(t, c.W.ExecuteQueued(8))
-	if got := before - c.userUsdc(); got != 1_199_950_000 || !c.W.Paid(id) {
+	if got := before - c.userUsdc(); got != 1_194_000_000 || !c.W.Paid(id) {
 		t.Fatal("after 24 hours:", got)
 	}
 	if c.W.PauseState().Kind != 0 {
@@ -487,7 +487,7 @@ func TestScenario16_2_D(t *testing.T) {
 	if _, err := c.W.TryDeposit(frank, 100*usdc, 0); err == nil {
 		t.Fatal("a deposit during a pause")
 	}
-	if got := c.paid(first, 0, 1, 3, 4); got != 299_950_000 {
+	if got := c.paid(first, 0, 1, 3, 4); got != 298_500_000 {
 		t.Fatal("Frank got", got)
 	}
 
@@ -514,7 +514,7 @@ func TestScenario16_2_D(t *testing.T) {
 	if paused, full := c.vaultPaused(); !paused || full || c.W.PauseState().Kind != 1 {
 		t.Fatal("after 72 hours", paused, full, c.W.PauseState())
 	}
-	if got := c.paid(second, 0, 1, 3, 4); got != 199_950_000 {
+	if got := c.paid(second, 0, 1, 3, 4); got != 199_000_000 {
 		t.Fatal("Frank got", got)
 	}
 	must(t, c.W.Token(4).ApproveUnpause(ctx, nonce, false))

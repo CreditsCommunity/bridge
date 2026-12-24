@@ -581,7 +581,7 @@ def test_small_burn_during_pause(deploy, clock):
     w.vault.deposit(ALICE, 400)
     w.settle()
     assert w["Token"].ok(w.b.relayers[0].node, "pause", cm.S("hold")) == "paused"
-    w["Token"].fails(ALICE, "burnForEvm", cm.D("1001"), cm.S(EVM), prefix="paused")
+    w["Token"].fails(ALICE, "burnForEvm", cm.D("1006"), cm.S(EVM), prefix="paused")
     wid = w["Token"].ok(ALICE, "burnForEvm", cm.D("20"), cm.S(EVM))
     w.settle(settled=False)                                                             # I1: the request in Token counts
     assert w["Custody"].get("getWithdrawal", cm.L(wid)) == "" and lag(w, "burns") == "lag 1"

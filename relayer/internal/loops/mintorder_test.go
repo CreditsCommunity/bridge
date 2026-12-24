@@ -37,7 +37,7 @@ func TestMintOrderSignedAsMintShowsIt(t *testing.T) {
 	c.W.AdvanceCreditsBlocks(20)
 	o, ok, err := c.W.Mint(0).Order(ctx, 0)
 	must(t, err)
-	if !ok || o.Net.String() != "97.951000" || o.Fee.String() != "0.051999" || o.Conversion.String() != "1.997001" {
+	if !ok || o.Net.String() != "97.510000" || o.Fee.String() != "0.501990" || o.Conversion.String() != "1.988010" {
 		t.Fatalf("%+v", o)
 	}
 	c.run(t, 3)
@@ -217,7 +217,7 @@ func TestMintOrderEvictedSignedFromArchive(t *testing.T) {
 	c.jump(t, time.Minute)
 	e.orderStep(t)
 	f, ok := e.signed(t, cert.MintOrder, 0)
-	if !ok || f.Fields[2] != "97951000" {
+	if !ok || f.Fields[2] != "97510000" {
 		t.Fatal("not signed from the archive", e.L.Alarms)
 	}
 }

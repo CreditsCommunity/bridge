@@ -206,7 +206,7 @@ func TestTCoalitionFalseMint(t *testing.T) {
 	}
 	must(t, c.forge(c.W.Token(3), order.Fact(), colluders...))
 	// 1,500 less the bridge fee and the conversion's 20
-	if got := c.balance(thief); got != 1_479_950_000 {
+	if got := c.balance(thief); got != 1_472_500_000 {
 		t.Fatal("the invented mint", got)
 	}
 	credit, err := c.W.ToExchange(thief, 1_000*usdc, 20_000)
@@ -247,8 +247,8 @@ func TestTCoalitionFalseMint(t *testing.T) {
 	if _, err := c.W.ToExchange(thief, 100*usdc, 20_000); err == nil {
 		t.Fatal("the invented csUSDC bought during a full pause")
 	}
-	// more would be the rest of the ask book and no further: 479.95 csUSDC stay in Token
-	if got := c.balance(thief); got != 479_950_000 || c.claimableCS(thief) != 49_950*micro {
+	// more would be the rest of the ask book and no further: 472.50 csUSDC stay in Token
+	if got := c.balance(thief); got != 472_500_000 || c.claimableCS(thief) != 49_950*micro {
 		t.Fatal(got, c.claimableCS(thief))
 	}
 	after, ok := c.W.Record(honest.claim.WithdrawalID)
@@ -260,7 +260,7 @@ func TestTCoalitionFalseMint(t *testing.T) {
 	c.W.Advance(145 * time.Hour)
 	before := c.userUsdc()
 	must(t, c.payWith(honest, 0, 1, 2, 3))
-	if got := before - c.userUsdc(); got != 49_950_000 {
+	if got := before - c.userUsdc(); got != 49_750_000 {
 		t.Fatal("the honest user got", got)
 	}
 }
@@ -301,23 +301,23 @@ func TestTCoalitionPausesSmallClaimsContinue(t *testing.T) {
 		must(t, c.payWith(s, ids...))
 		return before - c.userUsdc()
 	}
-	if got := paidBy(claims[0], colluders...); got != 599_950_000 {
+	if got := paidBy(claims[0], colluders...); got != 597_000_000 {
 		t.Fatal(got)
 	}
 	// without a whitelist majority the next would pass 1,000 in 24 hours
 	c.refused(c.payWith(claims[1], colluders...), "PausedClaimRefused")
 	// with one, the daily cap of 2,000 is the bound
-	if got := paidBy(claims[1], 0, 1, 3, 4); got != 599_950_000 {
+	if got := paidBy(claims[1], 0, 1, 3, 4); got != 597_000_000 {
 		t.Fatal(got)
 	}
-	c.refused(c.payWith(claims[2], 0, 1, 3, 4), "PausedClaimRefused") // 2,099.85 would pass the daily cap
-	if got := paidBy(claims[3], 0, 1, 3, 4); got != 99_950_000 {
+	c.refused(c.payWith(claims[2], 0, 1, 3, 4), "PausedClaimRefused") // 2,089.50 would pass the daily cap
+	if got := paidBy(claims[3], 0, 1, 3, 4); got != 99_500_000 {
 		t.Fatal(got)
 	}
-	if got := paidBy(during, 0, 1, 3, 4); got != 199_950_000 {
+	if got := paidBy(during, 0, 1, 3, 4); got != 199_000_000 {
 		t.Fatal(got)
 	}
-	c.refused(c.payWith(claims[4], 0, 1, 2, 3), "PausedClaimRefused") // 1,099.95 is not small
+	c.refused(c.payWith(claims[4], 0, 1, 2, 3), "PausedClaimRefused") // 1,094.50 is not small
 
 	// the strongest the coalition can do: full, renewed by the third and the fourth
 	began := c.W.Clock.Now()
@@ -345,7 +345,7 @@ func TestTCoalitionPausesSmallClaimsContinue(t *testing.T) {
 		_, at := c.finalBlock()
 		c.refused(c.vaultSend("pause", eip712.Pause{Nonce: 2, Deadline: at + 1800}, i), "AlreadyPausedInEpisode")
 	}
-	if got := paidBy(claims[2], 0, 1, 3, 4); got != 899_950_000 {
+	if got := paidBy(claims[2], 0, 1, 3, 4); got != 895_500_000 {
 		t.Fatal(got)
 	}
 }

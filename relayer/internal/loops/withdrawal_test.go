@@ -74,7 +74,7 @@ func TestSignsAfterTenBlocks(t *testing.T) {
 	e.withdraw(t)
 	f, ok, err := e.Pub.GetClaim(id)
 	must(t, err)
-	if !ok || f.Amount != "199950000" || f.Kind != 0 || f.WithdrawalID != "0" || f.ChainID != "31337" ||
+	if !ok || f.Amount != "199000000" || f.Kind != 0 || f.WithdrawalID != "0" || f.ChainID != "31337" ||
 		f.Vault != c.W.VaultAddress().Hex() || f.To != evmUser.Hex() || f.Signer != e.W.Identities[0].Signer.Address().Hex() {
 		t.Fatalf("%v %+v", ok, f)
 	}
@@ -269,8 +269,8 @@ func TestSinglePauseSignsOnlySmallKind0(t *testing.T) {
 	small := c.burn(t, 300*usd)
 	migration := c.burn(t, 20*usd)
 	// the largest net amount still allowed, and the first one not
-	under := c.burn(t, 1000*usd+50_000-1)
-	at := c.burn(t, 1000*usd+50_000)
+	under := c.burn(t, 1_005_025_125-1) // net 999.999999 after the 0.5 % fee
+	at := c.burn(t, 1_005_025_125)      // net 1,000.000000
 	c.record(t, large, small, migration, under, at)
 	e := c.Envs[0]
 	kind1 := func(kind *uint8, creditsTo *[32]byte, fallback *common.Address) {

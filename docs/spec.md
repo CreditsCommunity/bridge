@@ -4553,8 +4553,8 @@ must lie between 0.019 and 0.024.
 | Vault (users' USDC) | 401.00 | — | — |
 | Vault gas pool | ≈ 0.0065 POL | — | — |
 | Alice | — | ≈ 97.51 | ≈ 99.40 |
-| Carol | — | ≈ 287.35 | ≈ 10,497.00 |
-| Bob | +199.00 | ≈ 11.93 | ask left: ≈ 39,403.60 in escrow |
+| Carol | — | ≈ 287.35 | ≈ 10,496.99 |
+| Bob | +199.00 | ≈ 11.93 | ask left: ≈ 39,403.61 in escrow |
 | Fee fund | — | ≈ 4.21 | — |
 | **csUSDC in circulation** | | **401.00** | |
 

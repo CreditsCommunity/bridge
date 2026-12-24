@@ -220,6 +220,10 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	sampled := s.sample(bctx, fact)
 
+	first, err := s.e.Credits.Node.Sync(ctx)
+	if err != nil {
+		return "", err
+	}
 	begun := time.Now()
 	if err := s.act(ctx, o, fresh, leaving); err != nil {
 		return "", fmt.Errorf("%s: the users: %w", name, err)
@@ -240,6 +244,10 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	served := s.served(ctx, limit, fresh, leaving, fact)
 	stop2 := time.Since(begun)
 	fact["servedSeconds"] = stop2.Seconds()
+	// far above the node's 1,260 ms the executor is what gave, and the delays are the machine's
+	if last, err := s.e.Credits.Node.Sync(ctx); err == nil && last.LastBlock > first.LastBlock {
+		fact["blockMs"] = stop2.Milliseconds() / (last.LastBlock - first.LastBlock)
+	}
 	if served != nil {
 		stop()
 		<-sampled

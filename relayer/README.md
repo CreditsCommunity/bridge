@@ -687,6 +687,23 @@ by T members (the harness signs the second with test keys), the full pause, and 
 end it. A report's scenario with `"skipped": true` was not run or had nothing to check: it has not passed. The `faults`
 suite adds an `iptables` rule (through `sudo -n`) to make two relayers' URLs unreachable.
 
+### Stress suites
+
+`gh workflow run relayer.yml -f e2e_stress=SUITE -f e2e_stress_args=ARGS -f e2e_stress_relayers=N` runs one stress suite
+and nothing else (`E2E_STRESS=ARGS E2E_RELAYERS=N e2e/run.sh WORK_DIR SUITE` elsewhere). What it measured is in the
+report's `facts`, also when it fails; the same `seed` makes the same users, amounts, order and faults, not the same timing.
+
+| Suite | What it does | Settings |
+|---|---|---|
+| `stress-load` | for each n: n deposits seen together by relayers that start; then n deposits while all earlier users buy CS with a part and burn the rest, at once | `n=20+100+300` |
+| `stress-attack` | the same mixed wave under spam, a lying Polygon source, false signers and a silent one, a wrong mint with its pause, a slash; wants 7 relayers | `n`, `spammers` |
+| `stress-soak` | wave after wave with relayers killed and stopped, the node frozen and the Polygon sources away; the clock moves `jump` hours every third wave | `n`, `minutes`, `jump` |
+| `stress-outage` | `burns` withdrawals asked of one user while no relayer runs (Token keeps the last 512 requests) | `n`, `burns` |
+| `network-stress` | `stress-load` on five real nodes, seven relayers | `n` |
+
+After each wave every deposit has to be minted, credited and delivered, every withdrawal recorded and paid, every credit
+settled, each exactly once and with the amounts the contracts themselves record; no fee is a number of the suites.
+
 ### On a private network of real nodes
 
 `gh workflow run relayer.yml -f e2e=network-smoke` runs the smallest suite alone (genesis and one deposit).

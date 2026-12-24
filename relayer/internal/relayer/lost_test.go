@@ -4,11 +4,13 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
+	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
@@ -147,5 +149,50 @@ func TestIndexNotReadYetIsAsTheMark(t *testing.T) {
 	must(t, err)
 	if !ok || rec.Sig == ([65]byte{}) || x.alarm("store-lost") {
 		t.Fatal("not signed once it answers", x.r.Alarms())
+	}
+}
+
+// While its own claim index cannot be read nothing new is signed, and the operator is told so after a minute.
+func TestOwnIndexUnreadIsToldToTheOperator(t *testing.T) {
+	t.Parallel()
+	g := three(t)
+	claimed(t, g)
+	x := g.Nodes[0]
+	own := x.withOwn()
+	own.down.Store(true)
+	x.restart(t)
+	svc := control.NewService(x.r, control.Options{})
+	told := func() (out []string) {
+		t.Helper()
+		s, err := svc.Status(ctx)
+		must(t, err)
+		for _, w := range s.Warnings {
+			if strings.Contains(w, "claim index") {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	x.cycle(t)
+	if x.alarm("own-index-unread") || len(told()) != 0 {
+		t.Fatal("told at once", x.r.Alarms(), told())
+	}
+	g.jump(t, time.Minute)
+	x.cycles(t, 2)
+	w := told()
+	if !x.alarm("own-index-unread") || x.alarm("restart-unchecked") || len(w) != 1 {
+		t.Fatal("not told", x.r.Alarms(), w)
+	}
+	for _, text := range []string{w[0], x.logs.String()} {
+		if !strings.Contains(text, "nothing new is signed") || !strings.Contains(text, "relayer.own_url_unreachable") ||
+			!strings.Contains(text, "own claim index through the public URL") {
+			t.Fatal("the reason is missing:", w)
+		}
+	}
+	own.down.Store(false)
+	g.jump(t, time.Minute)
+	x.cycles(t, 2)
+	if x.alarm("own-index-unread") || len(told()) != 0 {
+		t.Fatal("not cleared", x.r.Alarms(), told())
 	}
 }

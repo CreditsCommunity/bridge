@@ -96,8 +96,8 @@ func VaultPauseBlock(ctx context.Context, e *Env) (why string, next uint64, err 
 	if next = max(next, banned); now < next {
 		return "one pause in 7 days", next, nil
 	}
-	ok, err := e.mayPause(ctx, block, now, false)
-	if err != nil || ok {
+	reason, err := e.mayPause(ctx, block, now, false)
+	if err != nil || reason == "" {
 		return "", 0, err
 	}
 	return "the vault takes no pause of this signer now (not in its set, or the episode is already paused)", 0, nil

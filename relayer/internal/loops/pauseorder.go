@@ -347,7 +347,7 @@ func Repause(ctx context.Context, e *Env) error {
 	}
 	signed, err := preparePause(ctx, e, critical)
 	if err != nil {
-		return err
+		return benign(err)
 	}
 	return benign(e.sendPause(ctx, signed)())
 }

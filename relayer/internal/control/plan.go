@@ -27,6 +27,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/keys"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
@@ -101,7 +102,7 @@ func (x *exec) send(c PlannedCall, do func() (string, error)) bool {
 			x.res.Note = "the call was made; the store did not note it: " + err.Error()
 		}
 		return true
-	case errors.Is(err, credits.ErrOutcomeUnknown):
+	case errors.Is(err, credits.ErrOutcomeUnknown), errors.Is(err, evm.ErrSendUnknown):
 		out.Outcome, out.Detail = Unknown, err.Error()
 		x.res.Note = "the outcome is not known: read the chain before sending it again"
 	case errors.Is(err, contracts.ErrRefused):
@@ -452,7 +453,10 @@ func pauseVaultLeg(ctx context.Context, e *loops.Env) (string, error) {
 	if errors.Is(err, loops.ErrPauseUnderWay) {
 		return "", pauseUnderWay(ctx, e)
 	}
-	return "signed and sent; the vault shows it once mined", err
+	if err != nil {
+		return "", err // nothing signed and why, outcome unknown, or what the send failed with
+	}
+	return "signed and sent; a source accepted it, the vault shows it once mined", nil
 }
 
 // pauseUnderWay waits, within ctx, for the send of the vault's pause under way and says what it and the vault show.

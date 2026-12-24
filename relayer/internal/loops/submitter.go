@@ -354,27 +354,39 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 // second pauser; cooldown and ban over; nonce pauseNonces + 1), and offers the same signed message every cycle until
 // the vault shows it. The balance never holds a pause back and nothing is simulated. The effect is read from the vault,
 // never from a transaction hash.
+//
+// nil says that the pause was signed and sent and that a source accepted it. Otherwise: ErrPauseNotSigned with why;
+// evm.ErrSendUnknown, with the hashes if the submitter has them; ErrPauseUnderWay; or what the send failed with.
 func PauseStep(ctx context.Context, e *Env, wanted bool) error {
 	if !wanted {
 		return nil
 	}
 	p, err := preparePause(ctx, e, false)
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrPauseNotSigned):
 		return err
+	case err != nil:
+		return fmt.Errorf("%w: %w", ErrPauseNotSigned, err)
 	}
 	return e.sendPause(ctx, p)()
 }
 
-// preparePause reads whether the vault would take a pause of this relayer now and signs and records it; nil, nil when
-// there is none to send. For a critical failure a read of the vault's state that does not answer means "go ahead";
+// ErrPauseNotSigned is a pause of the vault of which nothing was signed or sent. It says why. For the watchdog and
+// Repause a rule that leaves nothing to sign is no failure.
+var ErrPauseNotSigned = errors.New("loops: pause: nothing signed or sent")
+
+func notSigned(why string) error { return fmt.Errorf("%w: %s", ErrPauseNotSigned, why) }
+
+// preparePause reads whether the vault would take a pause of this relayer now and signs and records it;
+// ErrPauseNotSigned when there is none to send. For a critical failure a read of the vault's state that does not answer means "go ahead";
 // only the finalized block and the nonce, without which there is nothing to sign, do not.
 func preparePause(ctx context.Context, e *Env, critical bool) (*signedPause, error) {
 	if e.Submitter == nil || e.Vault == nil || e.Signer == nil {
-		return nil, nil
+		return nil, notSigned("no vault, submitter or signer is configured")
 	}
 	if e.Finalized == nil {
 		e.alarm(AlarmPauseBlind, "critical", true)
-		return nil, nil
+		return nil, notSigned("there is no finalized Polygon block")
 	}
 	block, now := e.Finalized.Number.Uint64(), e.Finalized.Time
 	signer := e.Self.Signer
@@ -396,11 +408,14 @@ func preparePause(ctx context.Context, e *Env, critical bool) (*signedPause, err
 	if critical {
 		look, done = e.bound(ctx, pauseStateLook)
 	}
-	ok, err := e.mayPause(look, block, now, critical)
+	why, err := e.mayPause(look, block, now, critical)
 	done()
 	<-read
-	if !ok || err != nil {
+	switch {
+	case err != nil:
 		return nil, err
+	case why != "":
+		return nil, notSigned(why)
 	}
 	if nonceErr != nil {
 		e.alarm(AlarmPauseBlind, "critical", true)
@@ -551,7 +566,6 @@ func (e *Env) appliedPause(p *signedPause) error {
 	}
 	if errors.Is(p.err, evm.ErrSendUnknown) {
 		e.log().Warn("pause", "nonce", p.nonce, "error", p.err)
-		return nil
 	}
 	if p.err != nil {
 		return fmt.Errorf("loops: pause %d: %w", p.nonce, p.err)
@@ -559,9 +573,9 @@ func (e *Env) appliedPause(p *signedPause) error {
 	return nil
 }
 
-// mayPause reads whether the vault would take a pause of this relayer now. With goAhead, a read that fails holds
-// nothing back.
-func (e *Env) mayPause(ctx context.Context, block, now uint64, goAhead bool) (bool, error) {
+// mayPause reads whether the vault would take a pause of this relayer now: why is empty if it would, else why not.
+// With goAhead, a read that fails holds nothing back.
+func (e *Env) mayPause(ctx context.Context, block, now uint64, goAhead bool) (why string, err error) {
 	var failed error
 	// unread says whether the answer of a read is to be left aside
 	unread := func(err error) bool {
@@ -579,44 +593,50 @@ func (e *Env) mayPause(ctx context.Context, block, now uint64, goAhead bool) (bo
 	_, set, err := e.Vault.Signers(ctx, block)
 	if unread(err) {
 		if failed != nil {
-			return false, failed
+			return "", failed
 		}
 	} else if !slices.Contains(set, e.Self.Signer) {
-		return false, nil
+		return "this signer is not in the vault's set", nil
 	}
 	last, err := e.Vault.LastPauseByNodeWallet(ctx, e.Self.NodeWallet, block)
 	if unread(err) {
 		last = 0
 		if failed != nil {
-			return false, failed
+			return "", failed
 		}
 	}
 	banned, err := e.Vault.PauseBannedUntil(ctx, e.Self.NodeWallet, block)
 	if unread(err) {
 		banned = 0
 		if failed != nil {
-			return false, failed
+			return "", failed
 		}
 	}
-	if last != 0 && now < last+pauseWait || now < banned {
-		return false, nil
+	switch {
+	case last != 0 && now < last+pauseWait:
+		return "one pause in 7 days", nil
+	case now < banned:
+		return "this node wallet is banned from pausing", nil
 	}
 	paused, full, err := e.Vault.Paused(ctx, block)
 	if unread(err) {
-		return failed == nil, failed
+		return "", failed
 	}
 	if !paused {
-		return true, nil
+		return "", nil
 	}
 	// paused in full: one more signature would only move the expiry by the minutes passed and spend this relayer's pause
 	if full {
-		return false, nil
+		return "the vault is paused in full already", nil
 	}
 	pausers, err := e.Vault.EpisodePausers(ctx, block)
 	if unread(err) {
-		return failed == nil, failed
+		return "", failed
 	}
-	return !slices.Contains(pausers, e.Self.NodeWallet), nil
+	if slices.Contains(pausers, e.Self.NodeWallet) {
+		return "this node wallet has paused in this episode already", nil
+	}
+	return "", nil
 }
 
 // ---- sent log --------------------------------------------------------------------------------

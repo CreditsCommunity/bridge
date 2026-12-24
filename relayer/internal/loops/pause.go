@@ -15,6 +15,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
+	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
@@ -133,12 +134,13 @@ func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
 	done()
 	sent := e.sendPause(ctx, signed)
 	errToken := e.pauseTokenInTime(ctx, "watchdog:"+check, critical, mismatch, now)
-	return errors.Join(errToken, err, benign(sent()))
+	return errors.Join(errToken, benign(err), benign(sent()))
 }
 
-// benign takes a pause not sent because one is under way as no failure of a step.
+// benign takes what is no failure of a step as nil: a pause not sent because one is under way or because a rule leaves
+// nothing to sign, and one of unknown outcome, which is logged and offered again.
 func benign(err error) error {
-	if errors.Is(err, ErrPauseUnderWay) {
+	if errors.Is(err, ErrPauseUnderWay) || errors.Is(err, ErrPauseNotSigned) || errors.Is(err, evm.ErrSendUnknown) {
 		return nil
 	}
 	return err

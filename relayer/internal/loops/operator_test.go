@@ -28,7 +28,9 @@ func TestPauseWithoutAFinalizedBlockIsAnAlarm(t *testing.T) {
 	if len(e.L.Alarms) != 0 {
 		t.Fatal(e.L.Alarms)
 	}
-	must(t, loops.PauseStep(ctx, e.L, true))
+	if err := loops.PauseStep(ctx, e.L, true); !errors.Is(err, loops.ErrPauseNotSigned) {
+		t.Fatal(err)
+	}
 	if !slices.Contains(e.L.Alarms, loops.AlarmPauseBlind) {
 		t.Fatal("no alarm:", e.L.Alarms)
 	}

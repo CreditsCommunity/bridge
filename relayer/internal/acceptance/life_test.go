@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
@@ -46,6 +48,7 @@ type life struct {
 	refusals      map[string]int
 	pausedSince   int64
 	pausedHours   int
+	told          bool
 	began         time.Time
 }
 
@@ -226,7 +229,7 @@ func (l *life) propose() {
 	case 1:
 		op = control.Op{ProposalKind: "minDeposit", Value: strconv.Itoa(2 + r.Intn(5))}
 	case 2:
-		op = control.Op{ProposalKind: "cap", Value: fmt.Sprintf("%d|%d", 20_000+r.Intn(10)*1000, 4_000+r.Intn(10)*100)}
+		op = control.Op{ProposalKind: "cap", Value: fmt.Sprintf("%d|%d", 25_000+r.Intn(10)*1000, 4_000+r.Intn(10)*100)}
 	case 3:
 		op = control.Op{ProposalKind: "price", Value: "0.1"}
 	}
@@ -330,6 +333,36 @@ func (l *life) overdue() {
 			check(k, l.W.Paid(b.id))
 		}
 	}
+	for _, b := range l.burns {
+		if k := "withdrawal " + strconv.FormatUint(b.id, 10); l.made[k] != 0 && now-l.made[k] > 86_400_000 && !l.told {
+			l.told = true
+			l.whyUnpaid(b.id)
+		}
+	}
+}
+
+// whyUnpaid says what is known of a withdrawal that waits.
+func (l *life) whyUnpaid(id uint64) {
+	set := l.W.VaultSigners()
+	l.t.Logf("  TRACE withdrawal %d waits: the vault has %d signers; paying it answers: %v; last refusal %s", id, len(set), l.pay(id), l.W.LastRefusal())
+	for i, x := range l.N {
+		if !x.up {
+			l.t.Logf("  TRACE relayer %d: down", i)
+			continue
+		}
+		f, published, err := x.pub.GetClaim(id)
+		rec, signed, err2 := x.st.SignedWithdrawal(id)
+		l.t.Logf("  TRACE relayer %d: published %v (%v) by %s, in the vault's set %v, key now %s; signed %v (%v) %+v; watchdog %v", i,
+			published, err, f.Signer, set[common.HexToAddress(f.Signer)], l.W.Identities[i].Signer.Address(), signed, err2, rec, x.r.Verdict())
+		n := 0
+		for _, s := range strings.Split(x.logs.String(), "\n") {
+			if n < 6 && regexp.MustCompile(`\b`+strconv.FormatUint(id, 10)+`\b`).MatchString(s) {
+				l.t.Logf("  TRACE    %.500s", s)
+				n++
+			}
+		}
+	}
+
 }
 
 func (l *life) sizes() string {
@@ -371,6 +404,28 @@ func (l *life) prime() {
 	}
 }
 
+// catchUp is the cycles a real hour has, while a signer set waits. A set may wait for the history of Bonds to be read, 20 pages a
+// step, and a reading is dropped when more blocks than the proof depth went by between two cycles (loops.watchScans):
+// with two rounds an hour a history longer than a step never is read, and after a day the watchdogs pause.
+func (l *life) catchUp() {
+	behind := func() bool {
+		for _, t := range copies() {
+			if l.W.CopyNonce(t) < l.W.CopyNonce(cert.TargetRegistry) {
+				return true
+			}
+		}
+		return false
+	}
+	l.quiet = true
+	defer func() { l.quiet = false }()
+	for range 20 {
+		if os.Getenv("LIFE_CATCHUP") == "0" || !behind() {
+			return
+		}
+		l.step()
+	}
+}
+
 // hour is an hour with two rounds in it.
 func (l *life) hour() {
 	const past = 5 * time.Minute
@@ -383,6 +438,7 @@ func (l *life) hour() {
 			l.payOne()
 		}
 	}
+	l.catchUp()
 	l.prime()
 	l.book()
 	if !l.stopped() {
@@ -414,13 +470,16 @@ func (l *life) whyPaused() {
 			l.t.Logf("  TRACE relayer %d: down", i)
 			continue
 		}
-		var last string
+		var last, waits string
 		for _, s := range strings.Split(x.logs.String(), "\n") {
 			if strings.Contains(s, "step=Watchdog") || strings.Contains(s, "alarm watchdog") {
 				last = s
 			}
+			if strings.Contains(s, "alarm set-unbound-key") {
+				waits = s
+			}
 		}
-		l.t.Logf("  TRACE relayer %d: watchdog ok %v, alarms %v; its last word: %.700s", i, x.r.Verdict(), x.r.Alarms(), last)
+		l.t.Logf("  TRACE relayer %d: watchdog ok %v, alarms %v; its last word: %.500s; %.500s", i, x.r.Verdict(), x.r.Alarms(), last, waits)
 	}
 }
 

@@ -286,6 +286,7 @@ type burnt struct {
 }
 
 type chaos struct {
+	quiet bool // rounds with no new fault and no user
 	*cluster
 	seed    int64
 	rng     *rand.Rand
@@ -555,8 +556,10 @@ func (h *chaos) payOne() {
 // step is one round of the storm.
 func (h *chaos) step() {
 	h.round++
-	h.trouble()
-	h.act()
+	if !h.quiet {
+		h.trouble()
+		h.act()
+	}
 	for i, x := range h.N {
 		if !x.up {
 			continue

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"strings"
 
 	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 )
@@ -17,10 +18,15 @@ type Scenario struct {
 
 // Result is the outcome of a scenario.
 type Result struct {
-	Name    string `json:"name"`
-	Passed  bool   `json:"passed"`
+	Name   string `json:"name"`
+	Passed bool   `json:"passed"`
+	// Skipped: the scenario was not run, or says that what it defends did not happen; it has not passed.
+	Skipped bool   `json:"skipped"`
 	Details string `json:"details"`
 }
+
+// notExercised begins the text of a scenario that ran and had nothing to check.
+const notExercised = "not exercised"
 
 // Report is what relayer-e2e writes.
 type Report struct {
@@ -46,6 +52,8 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 		return faultsSuite(env), nil
 	case "faults-chain":
 		return chainFaultsSuite(env), nil
+	case "recovery":
+		return recoverySuite(env), nil
 	case "operator":
 		return operatorSuite(env), nil
 	case "load":
@@ -71,7 +79,7 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 	case "network-smoke":
 		return networkSmoke(env), nil
 	}
-	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, epoch, payout, operator, faults, faults-chain and load", name)
+	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, epoch, payout, operator, faults, faults-chain, recovery and load", name)
 }
 
 // Run runs the scenarios in order; those after a failed one are not run, since they would stand on a state that is not
@@ -79,15 +87,16 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 func Run(ctx context.Context, suite string, list []Scenario) Report {
 	r := Report{Suite: suite, Passed: len(list) > 0}
 	for _, s := range list {
-		res := Result{Name: s.Name, Details: "not run"}
+		res := Result{Name: s.Name, Skipped: true, Details: "not run"}
 		if r.Passed {
 			details, err := one(ctx, s)
-			res.Passed, res.Details = err == nil, details
+			res.Skipped = err == nil && strings.HasPrefix(details, notExercised)
+			res.Passed, res.Details = err == nil && !res.Skipped, details
 			if err != nil {
 				res.Details = err.Error()
 			}
 		}
-		r.Passed = r.Passed && res.Passed
+		r.Passed = r.Passed && (res.Passed || res.Skipped)
 		r.Scenarios = append(r.Scenarios, res)
 	}
 	return r

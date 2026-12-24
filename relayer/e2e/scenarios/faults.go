@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -289,18 +290,39 @@ func (f *faulty) httpsDown(ctx context.Context) (string, error) {
 		id, after-before), f.restart("", 4, 5, 6)
 }
 
-// With R1 to R3 down every one of the four left is needed, and R6 and R7 are read from Registry's post alone: a
-// deposit is minted and ordered, a burn recorded and paid, all with their signatures.
+// With R1 to R3 down every one of the four left is needed, and the URLs of R6 and R7 answer nobody: their signatures
+// reach the others only if each finds that its own published files cannot be read, and posts them in Registry. A deposit
+// is minted and ordered, a burn recorded and paid.
 func (f *faulty) postsAlone(ctx context.Context) (string, error) {
-	before, err := f.postsOf(ctx, 5, 6)
-	if err != nil {
-		return "", err
-	}
-	if err := f.restart("no-https", 5, 6); err != nil {
-		return "", err
+	broken := []int{5, 6}
+	var before [2]int
+	var since [2]int
+	for n, i := range broken {
+		p, err := f.e.Posts(ctx, i)
+		if err != nil {
+			return "", err
+		}
+		before[n], since[n] = p, len(f.e.RelayerLog(i))
 	}
 	if err := f.stop(0, 1, 2); err != nil {
 		return "", err
+	}
+	var mends []func() error
+	mend := func() (errs error) {
+		for _, m := range mends {
+			errs = errors.Join(errs, m())
+		}
+		return errs
+	}
+	defer func() { _ = mend() }()
+	for _, i := range broken {
+		m, err := f.e.BreakURL(ctx, i)
+		if m != nil {
+			mends = append(mends, m)
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	id, user, err := f.newcomer(ctx)
 	if err != nil {
@@ -316,16 +338,26 @@ func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 	if err := f.e.WaitRecorded(ctx, burned); err != nil {
 		return "", err
 	}
-	after, err := f.postsOf(ctx, 5, 6)
-	if err != nil || after <= before {
-		return "", fmt.Errorf("Registry took no post of R6 and R7: %d before, %d after: %v", before, after, err)
+	posted := 0
+	for n, i := range broken {
+		after, err := f.e.Posts(ctx, i)
+		if err != nil || after <= before[n] {
+			return "", fmt.Errorf("Registry took no post of R%d: %d before, %d after: %v", i+1, before[n], after, err)
+		}
+		posted += after - before[n]
+		if !bytes.Contains(f.e.RelayerLog(i)[since[n]:], []byte("own published file not readable")) {
+			return "", fmt.Errorf("R%d has not noticed that its URL cannot be read", i+1)
+		}
+	}
+	// the claim page reads the relayers' published files
+	if err := mend(); err != nil {
+		return "", err
 	}
 	for _, i := range []int{0, 1, 2} {
 		if err := f.e.StartRelayer(i, "", ""); err != nil {
 			return "", err
 		}
 	}
-	// the claim page reads the relayers' published files, so that the payment waits for those that publish them
 	outcome, err := f.e.ClaimViaPage(ctx, 0, burned, harness.TestUser("depositor"))
 	if err != nil || outcome != "paid" {
 		return "", fmt.Errorf("the claim of withdrawal %d was %q: %v", burned, outcome, err)
@@ -333,9 +365,9 @@ func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 	if err := f.e.WaitPaid(ctx, burned); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("with R6 and R7 on post alone and R1 to R3 down, so that without posts no relayer holds "+
-		"more than 3 of the 4 signatures: deposit %d minted and ordered, burn %d recorded and "+
-		"paid, %d posts taken", id, burned, after-before), f.restart("", 5, 6)
+	return fmt.Sprintf("with the URLs of R6 and R7 answering nobody and R1 to R3 down, so that without posts no "+
+		"relayer holds more than 3 of the 4 signatures: each of the two noticed it and posted, deposit %d was minted "+
+		"and ordered, burn %d recorded and paid, %d posts taken", id, burned, posted), nil
 }
 
 // Four members that sign no MintOrder leave the deposit minted and not credited.
@@ -366,8 +398,13 @@ func (f *faulty) withheldMintOrder(ctx context.Context) (string, error) {
 	return fmt.Sprintf("deposit %d waited in Mint for its order, and was credited once it was signed", id), nil
 }
 
-// A relayer killed between storing its signature and sending it takes up where it was.
+// A relayer killed between storing its signature and sending it takes up where it was. R2 to R4 are down, so that of
+// the other three none can do without its signature: the burn waits while it is dead, and is recorded once it is back.
 func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
+	if err := f.stop(1, 2, 3); err != nil {
+		return "", err
+	}
+	since := len(f.e.RelayerLog(0))
 	if err := f.restart("crash-after-store=sign-Burn", 0); err != nil {
 		return "", err
 	}
@@ -378,22 +415,31 @@ func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
 	// the fault is a panic where a process would die: the step's recovery keeps the process, which is killed once it has
 	// got there, with the burn stored and nothing signed
 	err = f.e.Wait(ctx, 6*time.Minute, "R1 to reach the crash after storing the burn", func() (bool, error) {
-		return bytes.Contains(f.e.RelayerLog(0), []byte("fault: crash-after-store Burn")), nil
+		return bytes.Contains(f.e.RelayerLog(0)[since:], []byte("fault: crash-after-store Burn")), nil
 	})
 	if err != nil {
 		return "", err
 	}
 	f.e.KillRelayer(0)
+	if err := f.holds(ctx, "the burn was recorded", f.recorded(ctx, burned)); err != nil {
+		return "", err
+	}
 	if err := f.e.StartRelayer(0, "", ""); err != nil {
 		return "", err
 	}
 	if err := f.e.WaitRecorded(ctx, burned); err != nil {
 		return "", err
 	}
+	for _, i := range []int{1, 2, 3} {
+		if err := f.e.StartRelayer(i, "", ""); err != nil {
+			return "", err
+		}
+	}
 	if _, err := aligned(ctx, f.e, 0); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("R1 was killed with burn %d stored and not signed, restarted, and the burn is recorded", burned), nil
+	return fmt.Sprintf("R1 was killed with burn %d stored and not signed; with R2 to R4 down the burn waited %s, and "+
+		"was recorded once R1 was back", burned, quiet), nil
 }
 
 // A relayer of a version the bridge has not admitted has its digest refused while the others' is taken. Its
@@ -578,6 +624,22 @@ func (f *faulty) laggingCopy(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// the pause is the lag's: an honest relayer alarmed it, and the watchdog's check of the copies failed
+	err = f.e.Wait(ctx, 4*time.Minute, "the copy lag to be alarmed and checked", func() (bool, error) {
+		var status control.Status
+		if err := ctlJSON(ctx, f.e, 0, &status, "status"); err != nil {
+			return false, err
+		}
+		failed, err := watchdogFailed(f.e, 0, "copies")
+		if err != nil {
+			return false, err
+		}
+		err = lagSeen(status.Alarms, failed)
+		return err == nil, err
+	})
+	if err != nil {
+		return "", err
+	}
 	if err := f.restart("", all...); err != nil {
 		return "", err
 	}
@@ -588,7 +650,8 @@ func (f *faulty) laggingCopy(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "Tally kept the old set, the lag paused the bridge, and the set and the unpause followed",
+	return "Tally kept the old set, the lag was alarmed, failed the check copies and paused the bridge, and the set " +
+			"and the unpause followed",
 		unpause(ctx, f.e)
 }
 
@@ -612,10 +675,18 @@ func (f *faulty) spuriousPause(ctx context.Context) (string, error) {
 	if err := f.restart("", i); err != nil {
 		return "", err
 	}
-	if p, err := f.e.Ten.Token.Pause(ctx); err != nil || p.Kind != 1 {
-		return "", fmt.Errorf("Token's pause is of kind %d, want one member's: %v", p.Kind, err)
+	// watched, since a relayer that joined would do so in one of its next cycles
+	for end := time.Now().Add(quiet); time.Now().Before(end); time.Sleep(5 * time.Second) {
+		p, err := f.e.Ten.Token.Pause(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := lonePause(p, f.e.NodeWallet(i)); err != nil {
+			return "", err
+		}
 	}
-	return fmt.Sprintf("R%d paused alone, nobody joined, and the operators lifted it", i+1), unpause(ctx, f.e)
+	return fmt.Sprintf("R%d paused alone, nobody joined in %s, and the operators lifted it", i+1, quiet),
+		unpause(ctx, f.e)
 }
 
 // neverPaused is a relayer whose pause Token has not taken.
@@ -643,7 +714,18 @@ func (f *faulty) divergentDigest(ctx context.Context) (string, error) {
 			return "", err
 		}
 		if r.InactiveReasons != 0 {
-			return fmt.Sprintf("R4's digests differed; flagged after %d hours (reasons %d)", hours+1,
+			reasons := make([]uint64, len(f.e.Relayers))
+			for i := range reasons {
+				other, err := record(ctx, f.e, i)
+				if err != nil {
+					return "", err
+				}
+				reasons[i] = other.InactiveReasons
+			}
+			if err := onlyDigestFlag(reasons, 3); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("R4's digests differed; flagged after %d hours (reasons %d), nobody else", hours+1,
 				r.InactiveReasons), f.restart("", 3)
 		}
 		if hours == 12 {

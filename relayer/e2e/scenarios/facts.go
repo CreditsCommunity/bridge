@@ -80,11 +80,6 @@ func (m *measures) latencies(ctx context.Context) (string, error) {
 		return "", err
 	}
 	user := harness.TestWallet("user")
-	seller := harness.TestWallet("seller")
-	paid, err := e.Ten.Token.BalanceOf(ctx, seller.Public())
-	if err != nil {
-		return "", err
-	}
 	start = time.Now()
 	credit, err := e.ToExchange(ctx, user, "5", harness.ConservativePrice)
 	if err != nil {
@@ -98,10 +93,12 @@ func (m *measures) latencies(ctx context.Context) (string, error) {
 		return "", err
 	}
 	applied := time.Now()
-	got["debits back to Token"], err = m.since(ctx, applied, "the maker paid", func() (bool, error) {
-		b, err := e.Ten.Token.BalanceOf(ctx, seller.Public())
-		return b > paid, err
-	})
+	// the first debit of this credit, not of an earlier one: Token's residual of it falls
+	got["debits back to Token"], err = m.since(ctx, applied, fmt.Sprintf("a debit of credit %d in Token", credit),
+		func() (bool, error) {
+			c, ok, err := e.Ten.Token.Credit(ctx, credit)
+			return err == nil && ok && c.Residual < c.Amount, nil
+		})
 	if err != nil {
 		return "", err
 	}
@@ -144,6 +141,100 @@ func (m *measures) latencies(ctx context.Context) (string, error) {
 	e.Facts["two_burns"] = map[string]any{"ids": ids, "blocks": seqs}
 	return fmt.Sprintf("%v; burns %v in blocks %v", got, ids, seqs), nil
 }
+
+// records is what a contract, live or replayed, holds of the records compared.
+type records struct {
+	burns   map[uint64]contracts.BurnRecord
+	credits map[uint64]contracts.CreditRecord
+	orders  map[uint64]contracts.OrderRecord
+}
+
+type recordSource struct {
+	burns   func(context.Context, uint64) ([]contracts.BurnRecord, error)
+	credits func(context.Context, uint64) ([]contracts.CreditRecord, error)
+	orders  func(context.Context, uint64) ([]contracts.OrderRecord, error)
+}
+
+// read reads the records of the contract name from s: none of a contract whose records are not compared.
+func (s recordSource) read(ctx context.Context, name string) (r records, err error) {
+	switch name {
+	case "token":
+		if r.burns, err = collect(ctx, s.burns, burnKey.id); err != nil {
+			return r, err
+		}
+		r.credits, err = collect(ctx, s.credits, creditKey.id)
+	case "mint":
+		r.orders, err = collect(ctx, s.orders, orderKey.id)
+	}
+	return r, err
+}
+
+// records reads the contract's own.
+func (m *measures) records(ctx context.Context, name string) (records, error) {
+	t, mint := m.e.Ten.Token, m.e.Ten.Mint
+	return recordSource{
+		func(ctx context.Context, from uint64) ([]contracts.BurnRecord, error) {
+			return t.BurnsFrom(ctx, from, 100)
+		},
+		func(ctx context.Context, from uint64) ([]contracts.CreditRecord, error) {
+			return t.CreditsFrom(ctx, from, 100)
+		},
+		func(ctx context.Context, from uint64) ([]contracts.OrderRecord, error) {
+			return mint.OrdersFrom(ctx, from, 100)
+		},
+	}.read(ctx, name)
+}
+
+// compare compares the replayed records of the contract name with the live ones, before the replay and now. Custody's
+// replay has no record getter and is only counted.
+func (m *measures) compare(ctx context.Context, name string, state archive.ReplayState, before records) (string,
+	error) {
+	if name == "custody" {
+		return ", records not compared", nil
+	}
+	replayed, err := recordSource{
+		func(ctx context.Context, from uint64) ([]contracts.BurnRecord, error) {
+			return state.Burns(ctx, from, 100)
+		},
+		func(ctx context.Context, from uint64) ([]contracts.CreditRecord, error) {
+			return state.Credits(ctx, from, 100)
+		},
+		func(ctx context.Context, from uint64) ([]contracts.OrderRecord, error) {
+			return state.Orders(ctx, from, 100)
+		},
+	}.read(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	after, err := m.records(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if name == "mint" {
+		n, err := sameRecords("mint order", replayed.orders, before.orders, after.orders, orderKey)
+		return fmt.Sprintf(", %d orders as on the contract", n), err
+	}
+	burns, err := sameRecords("burn", replayed.burns, before.burns, after.burns, burnKey)
+	if err != nil {
+		return "", err
+	}
+	credits, err := sameRecords("credit", replayed.credits, before.credits, after.credits, creditKey)
+	if err != nil {
+		return "", err
+	}
+	// the two clocks are not compared, only measured
+	skew := int64(0)
+	for id, r := range replayed.burns {
+		skew = max(skew, abs(r.TimeMs-after.burns[id].TimeMs))
+	}
+	for id, r := range replayed.credits {
+		skew = max(skew, abs(r.TimeMs-after.credits[id].TimeMs))
+	}
+	m.e.Facts["replay_time_skew_ms"] = skew
+	return fmt.Sprintf(", %d burns and %d credits as on the contract (times up to %d ms apart)", burns, credits, skew), nil
+}
+
+func abs(v int64) int64 { return max(v, -v) }
 
 // refused records the status and message of a call the contract refuses (item 4): a relay of a certificate with no
 // signature of the set, a mint by a wallet that is no member and a burn below the minimum.
@@ -328,7 +419,8 @@ func (m *measures) facts(ctx context.Context) (string, error) {
 var tenNames = []string{"Registry", "Bonds", "Token", "Mint", "Custody", "Exchange", "Attest", "Tally", "Gov", "Rewards"}
 
 // replay rebuilds the records of Token, Mint and Custody from the real node's history on the community executor
-// (spec 7.10), and times it.
+// (spec 7.10), and times it. The rebuilt burns and credits of Token and mint orders of Mint are compared with the ones
+// the contracts hold.
 func (m *measures) replay(ctx context.Context) (string, error) {
 	e := m.e
 	classes, err := e.ClassHashes()
@@ -363,6 +455,10 @@ func (m *measures) replay(ctx context.Context) (string, error) {
 			r := archive.NewReplayer(config.ReplayCfg{ExecutorJar: executor.jar, JDK: jdk, Classes: classes}, e.Chain(),
 				archive.WithTargets(map[cert.Target][32]byte{c.target: key}),
 				archive.WithProtected(archive.ProtectedPaths(protected)))
+			before, err := m.records(ctx, c.name)
+			if err != nil {
+				return "", err
+			}
 			bounded, cancel := context.WithTimeout(ctx, 8*time.Minute)
 			start := time.Now()
 			state, err := r.Replay(bounded, key, func(archive.ReplayState) bool { return false })
@@ -371,9 +467,14 @@ func (m *measures) replay(ctx context.Context) (string, error) {
 				return "", fmt.Errorf("replay of %s on the %s executor: %w", c.name, executor.name, err)
 			}
 			took, n := time.Since(start), state.Transactions()
+			compared, err := m.compare(bounded, c.name, state, before)
 			state.Close()
 			cancel()
-			got[executor.name+" "+c.name] = fmt.Sprintf("%d transactions in %s", n, took.Round(time.Millisecond))
+			if err != nil {
+				return "", fmt.Errorf("replay of %s on the %s executor: %w", c.name, executor.name, err)
+			}
+			got[executor.name+" "+c.name] = fmt.Sprintf("%d transactions in %s%s", n, took.Round(time.Millisecond),
+				compared)
 		}
 	}
 	e.Facts["replay"] = got

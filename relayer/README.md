@@ -677,7 +677,13 @@ its conversion and one withdrawal recorded and claimed with the claim page's cod
 `"passed": true` and the exit code is 0 only when every scenario passed; `WORK_DIR/logs` holds what each process
 printed. `E2E_USERS=a,b,c` runs each relayer as its own OS user through `sudo -n` (CI does), so that the key isolation
 check is the real one; without it the relayers run with `insecure_same_user`. The relayers serve their files over
-https with a certificate of a test authority the harness makes. CI job `e2e-smoke` runs it on every push.
+https with a certificate of a test authority the harness makes. CI job `e2e-smoke` runs it on every push, twice: with
+the fault switches and, with `E2E_RELEASE=1`, on relayers built as released (no tags).
+
+`gh workflow run relayer.yml -f e2e=recovery` runs the recovery suite on both executors: two data of one deposit signed
+by T members (the harness signs the second with test keys), the full pause, and the conflict decision and unpause that
+end it. A report's scenario with `"skipped": true` was not run or had nothing to check: it has not passed. The `faults`
+suite adds an `iptables` rule (through `sudo -n`) to make two relayers' URLs unreachable.
 
 ### On a private network of real nodes
 

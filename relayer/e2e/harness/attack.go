@@ -67,20 +67,33 @@ func signAll(keys []*ecdsa.PrivateKey, digest [32]byte) ([][65]byte, error) {
 
 // ForgeCert has the founders ids sign f and relays it to the contract to, as anyone may.
 func (e *Env) ForgeCert(ctx context.Context, to contracts.Common, f cert.Fact, ids ...int) (contracts.RelayResult, error) {
-	var none contracts.RelayResult
+	sigs, err := e.certSigs(ctx, f, ids)
+	if err != nil {
+		return contracts.RelayResult{}, err
+	}
+	return to.Relay(ctx, cert.Signed{Fact: f, Sigs: sigs})
+}
+
+// ReportMint has the founders ids sign f, a Mint, and reports the signatures to Mint, as anyone may.
+func (e *Env) ReportMint(ctx context.Context, f cert.Fact, ids ...int) (string, error) {
+	sigs, err := e.certSigs(ctx, f, ids)
+	if err != nil {
+		return "", err
+	}
+	return e.Ten.Mint.ReportMintSigs(ctx, f, sigs)
+}
+
+// certSigs are the signatures of the founders ids of a certificate.
+func (e *Env) certSigs(ctx context.Context, f cert.Fact, ids []int) ([][65]byte, error) {
 	keys, err := e.signerKeys(ctx, ids)
 	if err != nil {
-		return none, err
+		return nil, err
 	}
 	bridge, err := Key(e.Contracts.Registry)
 	if err != nil {
-		return none, err
+		return nil, err
 	}
-	sigs, err := signAll(keys, cert.Digest(chainID, f, bridge, e.Vault))
-	if err != nil {
-		return none, err
-	}
-	return to.Relay(ctx, cert.Signed{Fact: f, Sigs: sigs})
+	return signAll(keys, cert.Digest(chainID, f, bridge, e.Vault))
 }
 
 // vaultSigs are the signatures of the founders ids of a message of the vault.

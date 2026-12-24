@@ -8,6 +8,8 @@
 # HARNESS_JAR is the community executor (executor-community-4 or later, started in its module form). WORK_DIR must be
 # new or empty; its logs/ holds what each process printed and e2e.json the result. Needs go, thrift 0.19.0, forge and
 # anvil (with contracts/evm's libraries installed), node 20, python3 with thriftpy2, pynacl and base58.
+# E2E_RELEASE=1 runs the relayers as released, built with no tags (no fault switches): for the suites that switch no
+# fault on and jump no clock (smoke).
 # E2E_USERS=a,b,c runs each relayer as its own OS user (sudo -n), so that the key isolation check is the real one.
 set -euo pipefail
 
@@ -36,11 +38,18 @@ make -C "$repo/relayer" gen
 (
   cd "$repo/relayer"
   version=github.com/CreditsCommunity/bridge/relayer/internal/version
+  tags=faults
+  [ -z "${E2E_RELEASE:-}" ] || tags=
   build() {
-    CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X $version.Tag=$2" -tags faults -o "$bin/$1" ./cmd/relayer
+    CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X $version.Tag=$2" -tags "$tags" -o "$bin/$1" ./cmd/relayer
   }
   build relayer e2e
   build relayer-unadmitted e2e-other
+  # a release run that got the faults build would prove nothing about the release
+  if [ -z "$tags" ] && go version -m "$bin/relayer" | grep -q -- '-tags=.*faults'; then
+    echo "run.sh: the release build holds the fault switches" >&2
+    exit 1
+  fi
   CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$bin/relayer-e2e" ./e2e/cmd/relayer-e2e
 )
 chmod -R a+rX "$bin"

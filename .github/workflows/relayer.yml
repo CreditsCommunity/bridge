@@ -44,7 +44,7 @@ on:
       e2e:
         description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
         type: choice
-        options: ['', flows, epoch, payout, operator, faults, faults-chain, network, network-smoke]
+        options: ['', flows, epoch, payout, operator, faults, faults-chain, recovery, network, network-smoke]
         default: ''
       attacks:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
@@ -318,9 +318,14 @@ jobs:
   # the real relayer processes against the ten real contracts (harness node) and the real vault (Anvil), each relayer as
   # an OS user of its own (plan Task 38, relayer/e2e); everything local, fixed test keys
   e2e-smoke:
-    name: End-to-end smoke (3 relayers, one executor)
+    name: End-to-end smoke (3 relayers, one executor, ${{ matrix.build }} build)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # release: built as released, with no tags, so without the fault switches
+        build: [faults, release]
     env:
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node
@@ -380,6 +385,8 @@ jobs:
           cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
 
       - name: Smoke
+        env:
+          E2E_RELEASE: ${{ matrix.build == 'release' && '1' || '' }}
         run: HARNESS_JAR="$COMMUNITY_JAR" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work smoke
 
       # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
@@ -387,7 +394,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-smoke-logs
+          name: e2e-smoke-logs-${{ matrix.build }}
           path: |
             /tmp/e2e-work/logs
             /tmp/e2e-work/e2e.json
@@ -463,10 +470,13 @@ jobs:
           cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
 
       - name: Suite
+        env:
+          SUITE: ${{ inputs.e2e }}
+          EXECUTOR: ${{ matrix.executor }}
         run: |
           jar="$COMMUNITY_JAR"
-          [ "${{ matrix.executor }}" = official ] && jar="$OFFICIAL_JAR"
-          HARNESS_JAR="$jar" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "${{ inputs.e2e }}"
+          [ "$EXECUTOR" = official ] && jar="$OFFICIAL_JAR"
+          HARNESS_JAR="$jar" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "$SUITE"
 
       # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
       - name: Logs
@@ -681,10 +691,13 @@ jobs:
           cp -a "$PROBE_JDK" /tmp/e2e-jdk && chmod -R a+rX /tmp/e2e-jdk
 
       - name: Suite
+        env:
+          SUITE: ${{ matrix.suite }}
+          EXECUTOR: ${{ matrix.executor }}
         run: |
           jar="$COMMUNITY_JAR"
-          [ "${{ matrix.executor }}" = official ] && jar="$OFFICIAL_JAR"
-          HARNESS_JAR="$jar" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "${{ matrix.suite }}"
+          [ "$EXECUTOR" = official ] && jar="$OFFICIAL_JAR"
+          HARNESS_JAR="$jar" HARNESS_JDK=/tmp/e2e-jdk relayer/e2e/run.sh /tmp/e2e-work "$SUITE"
 
       # the logs hold no key: keys are in the relayers' own directories, which are not uploaded
       - name: Logs

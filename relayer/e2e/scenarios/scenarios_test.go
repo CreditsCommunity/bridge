@@ -53,7 +53,7 @@ func TestOnlyKnownSuites(t *testing.T) {
 		}
 	}
 	for _, s := range []string{"smoke", "attacks", "attacks-coalition", "attacks-burn", "attacks-credit",
-		"attacks-debits", "network", "network-faults", "network-coalition", "network-smoke"} {
+		"attacks-debits", "recovery", "network", "network-faults", "network-coalition", "network-smoke"} {
 		if list, err := Suite(s, &harness.Env{}); err != nil || len(list) == 0 {
 			t.Fatal(s, err)
 		}

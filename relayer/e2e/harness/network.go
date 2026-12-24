@@ -243,13 +243,10 @@ func bootEntries(applicants []contracts.Relayer, nodeWallet [32]byte) []cert.Boo
 // bootstrapNetwork takes the place of bootstrap. A chain that starts today has no block of the 30 days before today,
 // so the trusted condition of every applicant is false until tomorrow (and seven relayers have only five nodes): the
 // relayers withhold their BootstrapConditions and the harness sends, with each founder's keys, the rows that say all
-// four are true. activateBootstrap is the relayers' own.
+// four are true. They go before the relayers start: a relayer may send activateBootstrap as soon as three applicants
+// are qualified, which after four of the seven rows makes founders of three only, and Registry then refuses the rest.
+// activateBootstrap is the relayers' own.
 func (e *Env) bootstrapNetwork(ctx context.Context) error {
-	for i := range e.Relayers {
-		if err := e.StartRelayer(i, "withhold=BootstrapConditions", ""); err != nil {
-			return err
-		}
-	}
 	applicants, err := e.Ten.Registry.Relayers(ctx)
 	if err != nil {
 		return err
@@ -287,13 +284,13 @@ func (e *Env) bootstrapNetwork(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("BootstrapConditions of relayer %d (%s): %w", i+1, crypto.PubkeyToAddress(signers[0].PublicKey), err)
 		}
-		// after the third row the values stand, and a relayer may already have activated the bootstrap
 		if !r.Delivered() && !r.Final() {
-			state, serr := e.registryState(ctx)
-			if serr != nil || state == "Bootstrap" {
-				return fmt.Errorf("BootstrapConditions of relayer %d: answer %q %v", i+1, r.Answer, serr)
-			}
-			break
+			return fmt.Errorf("BootstrapConditions of relayer %d: answer %q", i+1, r.Answer)
+		}
+	}
+	for i := range e.Relayers {
+		if err := e.StartRelayer(i, "withhold=BootstrapConditions", ""); err != nil {
+			return err
 		}
 	}
 	err = e.wait(ctx, 8*time.Minute, "Registry to reach AwaitingVault", func() (bool, error) {

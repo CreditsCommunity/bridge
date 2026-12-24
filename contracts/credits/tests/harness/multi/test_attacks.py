@@ -171,7 +171,7 @@ def test_majority_false_burn_records_differ_request_kept(deploy, clock):
     log = w.sim.pump()
     assert f"Burn {wid} -> Custody: error: done" in log or not any(x.startswith(f"Burn {wid} -> Custody: applied") for x in log), log
     rec = w["Custody"].get("getWithdrawal", cm.L(wid)).split("|")
-    assert rec[3] == thief and Decimal(rec[6]) == Decimal("49.95")                      # Custody holds the false record
+    assert rec[3] == thief and Decimal(rec[6]) == Decimal("49.75")                      # Custody holds the false record
     assert w["Token"].get("getBurn", cm.L(wid)) == request and request.split("|")[3] == EVM       # Token's request is kept
     assert lag(w, "burns") == "alarm"
     w.vault.claim(wid)                                                                  # the vault pays Custody's record: the thief
@@ -589,7 +589,7 @@ def test_small_burn_during_pause(deploy, clock):
     log = w.sim.pump()
     assert f"Burn {wid} -> Custody: applied" in log
     rec = w["Custody"].get("getWithdrawal", cm.L(wid)).split("|")
-    assert rec[3] == EVM and Decimal(rec[6]) == Decimal("19.95")
+    assert rec[3] == EVM and Decimal(rec[6]) == Decimal("19.9")
     w.vault.claim(wid)
     w.check(settled=False)
 

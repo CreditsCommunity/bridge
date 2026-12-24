@@ -41,26 +41,26 @@ def test_burn_rules(deploy, clock):
     refused(t, ALICE, "4.999999", EVM, "amount")                               # below minWithdrawal 5
     refused(t, ALICE, "0", EVM, "amount")
     refused(t, ALICE, "5.0000001", EVM, "amount")                              # 7 decimals
-    refused(t, ALICE, "4000.050001", EVM, "cap")                               # net above dailyCap 4,000
+    refused(t, ALICE, "4020.100503", EVM, "cap")                               # net above dailyCap 4,000
     for bad in ("0x" + "11" * 19, "0x" + "AB" * 20, "11" * 21, ZERO20, tenv.VAULT, USDC, ""):
         refused(t, ALICE, "5", bad, "address")
     refused(t, BOB, "5", EVM, "amount")                                        # BOB has nothing
     refused(t, ALICE, "5000.000001", EVM, "cap")
     assert t.c.get("getNextWithdrawalId") == 0
-    assert burn(t, ALICE, "4000.05") == 0                                      # net exactly dailyCap
-    assert t.balance(ALICE) == Decimal("999.95")
+    assert burn(t, ALICE, "4020.100502") == 0                                  # fee 0.5 %, net exactly dailyCap
+    assert t.balance(ALICE) == Decimal("979.899498")
     a = t.accounts()
-    assert a["supply"] == Decimal("1000") and a["fund"] == Decimal("0.05") and a["dust"] == 0
+    assert a["supply"] == Decimal("1000") and a["fund"] == Decimal("20.100502") and a["dust"] == 0
     assert t.c.get("getBurn", cm.L(0)) == "|".join(
         certs.fields_text("Burn", burn_values(0, cm.key("t-alice"), 4_000_000_000)).split("|") + [str(clock.now)])
     assert burn(t, ALICE, "5", "0x" + "ab" * 20) == 1
     assert t.c.get("getNextWithdrawalId") == 2
-    assert t.balance(ALICE) == Decimal("994.95")
-    assert t.accounts()["fund"] == Decimal("0.1")
+    assert t.balance(ALICE) == Decimal("974.899498")
+    assert t.accounts()["fund"] == Decimal("20.150502")
     # blocked: no bridge fee, the whole amount burnt (SPEC-AMEND §8.10)
     assert t.decide(1, tenv.K_BLOCK, executed_at=clock.now) == "applied"
     assert burn(t, ALICE, "5") == 2
-    assert t.accounts()["fund"] == Decimal("0.1") and t.accounts()["supply"] == Decimal("990.05")
+    assert t.accounts()["fund"] == Decimal("20.150502") and t.accounts()["supply"] == Decimal("990.05")
     assert t.c.get("getBurn", cm.L(2)).split("|")[4] == "5000000"
     # a balance left below 0.01 goes to the dust with the entry
     t.fund(BOB, "5.005")
@@ -68,6 +68,23 @@ def test_burn_rules(deploy, clock):
     assert t.balance(BOB) == 0 and t.accounts()["dust"] == Decimal("0.005")
     a = t.accounts()
     assert a["supply"] == a["dust"] + a["fund"] + t.balance(ALICE)            # I5
+
+
+def test_burn_fee_is_half_percent_above_10(deploy, clock):
+    """fee = max(bridgeFee 0.05, floor(amount × 0.005)): the two meet at 10 csUSDC; the fee is rounded down."""
+    t = tenv.setup(deploy, clock)
+    t.fund(ALICE, "1000")
+    fund = 0
+    for amount, fee in (("5", 50_000), ("10", 50_000), ("10.000199", 50_000), ("10.0002", 50_001),
+                        ("123.456789", 617_283), ("200", 1_000_000)):
+        w = burn(t, ALICE, amount)
+        units = int(Decimal(amount) * 10 ** 6)
+        fund += fee
+        assert t.c.get("getBurn", cm.L(w)).split("|")[4] == str(units - fee), amount
+        assert fee == certs.bridge_fee(units)
+        assert t.accounts()["fund"] == Decimal(fund) / 10 ** 6, amount
+    a = t.accounts()
+    assert a["supply"] == a["fund"] + t.balance(ALICE)                         # supply = minted − burnt, I5
 
 
 def test_burn_closed_before_genesis(deploy, clock):
@@ -88,7 +105,7 @@ def test_burn_hash_by_contract_initiator_validated_first(deploy, clock):
     assert t.c.channels()["burns:source"][0] == 0
     assert burn(t, ALICE, "20") == 0
     assert t.balance(ALICE) == 0
-    values = burn_values(0, ALICE, 19_950_000)
+    values = burn_values(0, ALICE, 19_900_000)
     assert t.c.get("getBurn", cm.L(0)).rsplit("|", 1)[0] == certs.fields_text("Burn", values)
     assert t.c.channels()["burns:source"] == (1, "0x" + certs.acc("burns", [("0", leaf(values))])[1].hex())
     # the relayers' Burn for Custody is the record: its digest signs exactly these fields

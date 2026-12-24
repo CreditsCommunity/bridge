@@ -67,7 +67,7 @@ final class MintParamsTest {
         p.apply(1, "conversionMin", "2", 4, 0, 0);
         p.apply(1, "conversionMax", "30", 5, 0, 0);
         p.apply(1, "swapFee", "0.002", 6, 0, 0);
-        Check.eq("0.060000|10.000000|0.030000|2.000000|30.000000|0.002000", p.text());
+        Check.eq("0.060000|10.000000|0.030000|2.000000|30.000000|0.002000|0.005000", p.text());
     }
 
     static void testBlockAndConflict() {

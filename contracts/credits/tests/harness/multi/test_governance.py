@@ -40,9 +40,9 @@ def test_risk_raising_param_takes_effect_in_the_target_after_7_days_and_changes_
     w.vault.deposit(ALICE, 100)
     w.settle()
     n1 = w.balance(ALICE)
-    pid = w.govern("param", "bridgeFee", "0.1")
+    pid = w.govern("param", "bridgeFeeRate", "0.01")
     d = json.loads(w["Gov"].get("getDecision", cm.L(pid)))
-    assert sorted(d["targets"]) == ["Mint", "Token"] and d["key"] == "bridgeFee"
+    assert sorted(d["targets"]) == ["Mint", "Token"] and d["key"] == "bridgeFeeRate"
     t_exec = clock.now
     log = w.settle()
     assert [x for x in log if x.startswith(f"Decision {pid} -> Token: pending")] and [x for x in log if x.startswith(f"Decision {pid} -> Mint: pending")]
@@ -54,7 +54,7 @@ def test_risk_raising_param_takes_effect_in_the_target_after_7_days_and_changes_
     w.vault.deposit(cm.key("m-carol"), 100)                         # Mint's lazy step applies the fee before this order
     w.settle()
     n2 = w.balance(cm.key("m-carol"))
-    assert Decimal("0.049") < n1 - n2 < Decimal("0.051"), (n1, n2)       # the bridge fee went from 0.05 to 0.1
+    assert Decimal("0.48") < n1 - n2 < Decimal("0.5"), (n1, n2)          # the rate went from 0.5 % to 1 %
 
 
 def test_signed_decision_must_carry_the_clock(deploy, clock):

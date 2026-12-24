@@ -31,6 +31,7 @@ def test_hard_caps_refused_cap(deploy, clock):
     for pid, (key, value, prefix) in enumerate((("bridgeFee", "1.000001", "cap"),
                                                  ("bridgeFee", "4.000001", "cap"),     # minWithdrawal 5 < fee + 1
                                                  ("swapFee", "0.010001", "cap"),
+                                                 ("bridgeFeeRate", "0.010001", "cap"),
                                                  ("minWithdrawal", "1.049999", "cap"),
                                                  ("bridgeFee", "abc", "mismatch"),
                                                  ("bridgeFee", "0.0000001", "mismatch"),
@@ -86,13 +87,14 @@ def test_bridge_fee_and_swap_fee_param_also_targets_mint(deploy, clock):
     t = tenv.setup(deploy, clock)
     t.fund(ALICE, "1000")
     assert t.decide(1, tenv.K_PARAM, "bridgeFee", "0.02") == "applied"
+    assert t.decide(3, tenv.K_PARAM, "bridgeFeeRate", "0") == "applied"          # the minimum alone
     assert t.decide(2, tenv.K_PARAM, "swapFee", "0.005") == "pending " + str(clock.now + tenv.WEEK)
     clock.advance(ms=tenv.WEEK)
     t.c.ok(ALICE, "burnForEvm", cm.D("10"), cm.S(EVM))
     assert t.accounts()["fund"] == Decimal("0.02")
     t.c.ok(ALICE, "toExchange", cm.D("100"), cm.D("0"))
     assert t.accounts()["fund"] == Decimal("0.52")                      # 0.5 % of 100
-    assert params(t) == "0.020000|5.000000|0.005000|1000.000000"
+    assert params(t) == "0.020000|5.000000|0.005000|1000.000000|0.000000"
 
 
 def test_void_shortfall_two_thirds_7_days_named_ids_only(deploy, clock):

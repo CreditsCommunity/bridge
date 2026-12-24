@@ -31,6 +31,8 @@ type stressParams struct {
 	Jump     int   // hours the soak's clock moves on every third wave
 	Burns    int   // of the outage
 	Spammers int
+	// Break has as many relayers sign no Burn as leave too few: a wave with withdrawals must then fail
+	Break bool
 }
 
 func parseStress(s string) (p stressParams, err error) {
@@ -64,6 +66,8 @@ func parseStress(s string) (p stressParams, err error) {
 			p.Jump = v
 		case "burns":
 			p.Burns = v
+		case "break":
+			p.Break = v > 0
 		case "spammers":
 			p.Spammers = v
 		default:
@@ -202,6 +206,13 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 	}
 	leaving := s.pool
 	s.pool = nil
+	if s.p.Break && !o.cold {
+		for i := range (len(e.Relayers) + 1) / 2 {
+			if err := restart(e, "withhold=Burn", i); err != nil {
+				return "", err
+			}
+		}
+	}
 	if o.cold {
 		// nobody leaves in a cold wave: its deposits alone are what the relayers find
 		s.pool, leaving = leaving, nil
@@ -241,6 +252,9 @@ func (s *stress) wave(ctx context.Context, o waveOptions) (string, error) {
 		}
 	}
 	limit := 15*time.Minute + time.Duration(o.n)*4*time.Second + o.slack
+	if s.p.Break && len(leaving) > 0 {
+		limit = 4 * time.Minute
+	}
 	served := s.served(ctx, limit, fresh, leaving, fact)
 	stop2 := time.Since(begun)
 	fact["servedSeconds"] = stop2.Seconds()

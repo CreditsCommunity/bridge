@@ -704,6 +704,7 @@ in the other suites or `15s` as operators have it; the same `seed` makes the sam
 
 After each wave every deposit has to be minted, credited and delivered, every withdrawal recorded and paid, every credit
 settled, each exactly once and with the amounts the contracts themselves record; no fee is a number of the suites.
+`break=1` has half the relayers sign no Burn: `stress-load` must then fail with the withdrawals it misses.
 
 ### On a private network of real nodes
 

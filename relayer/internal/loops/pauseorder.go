@@ -102,7 +102,7 @@ func turnCome(rank, needed int, since time.Duration) bool {
 }
 
 // pauseRank is this relayer's place among the members that can still pause, by hash(node wallet, UTC day of nowMs); 0
-// if it cannot be told. eligible is asked only of those ahead, until the place makes no difference any more.
+// if it cannot be told or this relayer is none of them. eligible is asked only of those ahead, until the place makes no difference any more.
 func pauseRank(members [][32]byte, me [32]byte, nowMs int64, needed int,
 	eligible func([32]byte) (bool, error)) int {
 	if !slices.Contains(members, me) {
@@ -150,6 +150,7 @@ func (e *Env) vaultTurn(ctx context.Context, critical bool) bool {
 	}
 	needed, since := want-level, e.sight(chain)
 	rank := e.vaultRank(ctx, paused, block, now, needed)
+	e.vaultRankSeen = rank
 	if rank < needed {
 		return true
 	}
@@ -181,19 +182,26 @@ func (e *Env) vaultRank(ctx context.Context, paused bool, block, now uint64, nee
 		return 0
 	}
 	// whose each signer is: every copy, as the vault's set may be behind the Registry's or ahead of another
-	nodes := map[common.Address][32]byte{}
+	nodes, named := map[common.Address][32]byte{}, false
 	for _, t := range []cert.Target{cert.TargetRegistry, cert.TargetToken, cert.TargetBonds, cert.TargetCustody} {
 		for _, m := range e.View.Copies[t].Members {
 			nodes[m.Signer] = m.NodeWallet
+			named = named || m.NodeWallet == e.Self.NodeWallet
 		}
+	}
+	if len(nodes) == 0 {
+		return 0 // no copy read: there is no order
+	}
+	// one that no copy names, a member that left while the vault is behind, cannot be placed: nobody waits for it, and
+	// it pauses after every turn
+	if !named {
+		return needed + turnSteps - 1
 	}
 	var members [][32]byte
 	for _, s := range signers {
-		w, ok := nodes[s]
-		if !ok {
-			return 0
+		if w, ok := nodes[s]; ok {
+			members = append(members, w)
 		}
-		members = append(members, w)
 	}
 	var pausers [][32]byte
 	if paused {
@@ -218,6 +226,11 @@ func (e *Env) vaultRank(ctx context.Context, paused bool, block, now uint64, nee
 // state Refresh read this cycle, so that a waiting rank reads nothing that a pause reads. A mint mismatch renews in the
 // last hour of the full level.
 func (e *Env) tokenTurn(ctx context.Context, critical, mismatch bool, now int64) bool {
+	// Token refuses the pause of one that is not in its set
+	if m := e.View.Copies[cert.TargetToken].Members; len(m) > 0 &&
+		!slices.ContainsFunc(m, func(x cert.Member) bool { return x.NodeWallet == e.Self.NodeWallet }) {
+		return false
+	}
 	if e.View.NowMs == 0 {
 		return true
 	}
@@ -232,7 +245,8 @@ func (e *Env) tokenTurn(ctx context.Context, critical, mismatch bool, now int64)
 		return true // the state is read again, and nothing is sent
 	}
 	needed, since := want-level, e.sight(chain)
-	return turnCome(e.tokenRank(ctx, p, now, needed), needed, since)
+	e.tokenRankSeen = e.tokenRank(ctx, p, now, needed)
+	return turnCome(e.tokenRankSeen, needed, since)
 }
 
 func (e *Env) tokenRank(ctx context.Context, p contracts.PauseState, now int64, needed int) int {
@@ -342,6 +356,7 @@ func Repause(ctx context.Context, e *Env) error {
 	// what is not known to be otherwise is critical
 	not, err := e.Store.Flag(watchdogNotCritical)
 	critical := err != nil || !not
+	e.pauseWhy = "watchdog:again"
 	if !e.vaultTurn(ctx, critical) {
 		return nil
 	}
@@ -349,5 +364,5 @@ func Repause(ctx context.Context, e *Env) error {
 	if err != nil {
 		return benign(err)
 	}
-	return benign(e.sendPause(ctx, signed)())
+	return benign(e.sendSaying(ctx, signed)())
 }

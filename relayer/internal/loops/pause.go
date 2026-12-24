@@ -130,6 +130,7 @@ func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
 		}
 	}
 	mismatch := slices.ContainsFunc(f, func(x Failure) bool { return x.Check == "mint-mismatch" })
+	e.pauseWhy = "watchdog:" + check
 	// the vault first: it holds the USDC and its pause does not need the Credits node
 	// its signature has a short time; its send goes on beside Token's pause
 	finish := e.vaultBeside(ctx, func(own context.Context) (*signedPause, error) { return e.pauseVault(own, critical) })
@@ -149,7 +150,7 @@ func (e *Env) vaultBeside(ctx context.Context,
 		p, err := sign(own)
 		// a rule that leaves nothing to sign is an answer, not a cut
 		cut = err != nil && own.Err() != nil && !errors.Is(err, ErrPauseNotSigned)
-		return e.sendPause(ctx, p), cut, err
+		return e.sendSaying(ctx, p), cut, err
 	}
 	wait, cut, err := try(vaultPauseTime)
 	return func() (bool, error) {
@@ -168,6 +169,7 @@ func (e *Env) vaultBeside(ctx context.Context,
 // in a time of their own, and wait, to be run after Token's pause, says what came of it, as PauseStep does. check
 // runs before the signature, in the same time: its error leaves the pause unsigned and is what wait answers.
 func StartPause(ctx context.Context, e *Env, check func(context.Context) error) (wait func() error) {
+	e.pauseWhy, e.vaultRankSeen = "operator", -1 // no turn is waited for
 	var held error
 	finish := e.vaultBeside(ctx, func(own context.Context) (*signedPause, error) {
 		if held = check(own); held != nil {
@@ -179,6 +181,21 @@ func StartPause(ctx context.Context, e *Env, check func(context.Context) error) 
 		signing, err := finish()
 		if signing && held == nil && !errors.Is(err, ErrPauseNotSigned) {
 			return fmt.Errorf("%w: %w", ErrPauseNotSigned, err)
+		}
+		return err
+	}
+}
+
+// sendSaying is sendPause, saying that the vault's pause went once it did.
+func (e *Env) sendSaying(ctx context.Context, p *signedPause) (wait func() error) {
+	sent := e.sendPause(ctx, p)
+	if p == nil {
+		return sent
+	}
+	return func() error {
+		err := sent()
+		if err == nil {
+			e.log().Info("pause sent", "chain", "vault", "nonce", p.nonce, "reason", e.pauseWhy, "rank", e.vaultRankSeen)
 		}
 		return err
 	}
@@ -316,6 +333,11 @@ func (e *Env) pauseToken(ctx context.Context, reason string, critical, mismatch 
 	case notSent(err):
 		errs = append(errs, fmt.Errorf("loops: pause of Token: %w", err), undo())
 	case err == nil:
+		kind := 0 // Token's state is not read
+		if readErr == nil {
+			kind = min(int(p.Kind)+1, tokenPauseFull)
+		}
+		e.log().Info("pause sent", "chain", "token", "kind", kind, "reason", reason, "rank", e.tokenRankSeen)
 		errs = append(errs, e.Store.SetCursor(curTokenDone, uint64(now)), e.Store.SetIntentState(name, store.IntentSent))
 	case errors.Is(err, contracts.ErrRefused):
 		errs = append(errs, fmt.Errorf("loops: pause of Token refused: %w", err))

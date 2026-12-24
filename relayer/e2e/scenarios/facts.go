@@ -30,6 +30,8 @@ type measures struct {
 	stop   func() harness.BlockWatch
 	at     time.Time  // the block watch's start
 	before []units.CS // the relayers' node wallets then
+	// burns are Token's as the replay rebuilt them
+	burns map[uint64]contracts.BurnRecord
 }
 
 func (m *measures) watch(ctx context.Context) {
@@ -185,12 +187,23 @@ func (m *measures) records(ctx context.Context, name string) (records, error) {
 	}.read(ctx, name)
 }
 
-// compare compares the replayed records of the contract name with the live ones, before the replay and now. Custody's
-// replay has no record getter and is only counted.
+// compare compares the replayed records of the contract name with the live ones, before the replay and now.
+// Of a replayed Custody the replayer reads only false claims, of which a run without a false signature has none: its
+// withdrawals are not rebuilt (a claim is made of Token's burn), so the live ones are compared with the rebuilt burns,
+// which the replay of Token, done first, left in m.
 func (m *measures) compare(ctx context.Context, name string, state archive.ReplayState, before records) (string,
 	error) {
 	if name == "custody" {
-		return ", records not compared", nil
+		custody := m.e.Ten.Custody
+		live, err := collect(ctx, func(ctx context.Context, from uint64) ([]contracts.Withdrawal, error) {
+			return custody.WithdrawalsFrom(ctx, from, 100)
+		}, func(w contracts.Withdrawal) uint64 { return w.ID })
+		if err != nil {
+			return "", err
+		}
+		n, err := sameWithdrawals(live, m.burns)
+		return fmt.Sprintf(", nothing of its own replayed state to compare (no false claim); %d withdrawals it holds are "+
+			"the burns rebuilt from Token", n), err
 	}
 	replayed, err := recordSource{
 		func(ctx context.Context, from uint64) ([]contracts.BurnRecord, error) {
@@ -222,6 +235,7 @@ func (m *measures) compare(ctx context.Context, name string, state archive.Repla
 	if err != nil {
 		return "", err
 	}
+	m.burns = replayed.burns
 	// the two clocks are not compared, only measured
 	skew := int64(0)
 	for id, r := range replayed.burns {
@@ -420,7 +434,7 @@ var tenNames = []string{"Registry", "Bonds", "Token", "Mint", "Custody", "Exchan
 
 // replay rebuilds the records of Token, Mint and Custody from the real node's history on the community executor
 // (spec 7.10), and times it. The rebuilt burns and credits of Token and mint orders of Mint are compared with the ones
-// the contracts hold.
+// the contracts hold, and Custody's withdrawals with the rebuilt burns.
 func (m *measures) replay(ctx context.Context) (string, error) {
 	e := m.e
 	classes, err := e.ClassHashes()

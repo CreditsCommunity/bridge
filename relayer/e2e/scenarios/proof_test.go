@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -123,5 +124,49 @@ func TestReportShowsSkippedApart(t *testing.T) {
 	})
 	if r.Passed || r.Scenarios[0].Skipped || !r.Scenarios[1].Skipped || !strings.Contains(r.Scenarios[1].Details, "not run") {
 		t.Fatal(r)
+	}
+}
+
+// A passed proposal is executed by the relayers too: that it is executed already is what was wanted, and every other
+// refusal stays one.
+func TestExecutedByAnyone(t *testing.T) {
+	refused := errors.New("refused")
+	for name, c := range map[string]struct {
+		run    error
+		status string
+		read   error
+		ok     bool
+	}{
+		"ours":              {nil, "", nil, true},
+		"the relayers' own": {refused, "executed", nil, true},
+		"still passed":      {refused, "passed", nil, false},
+		"not readable":      {refused, "executed", errors.New("no node"), false},
+	} {
+		err := executed(func() error { return c.run }, func() (string, error) { return c.status, c.read })
+		if (err == nil) != c.ok || !c.ok && !errors.Is(err, refused) {
+			t.Error(name, err)
+		}
+	}
+}
+
+// Every withdrawal Custody holds is a burn as Token's rebuilt records have it.
+func TestSameWithdrawals(t *testing.T) {
+	burns := map[uint64]contracts.BurnRecord{0: {ID: 0, Amount: 40, To: [20]byte{1}}, 1: {ID: 1, Amount: 6}}
+	record := contracts.Withdrawal{ID: 0, Amount: 40, To: [20]byte{1}, TimeMs: 9}
+	other := record
+	other.Amount = 39
+	for name, c := range map[string]struct {
+		records map[uint64]contracts.Withdrawal
+		ok      bool
+	}{
+		"as burnt":       {map[uint64]contracts.Withdrawal{0: record}, true},
+		"another amount": {map[uint64]contracts.Withdrawal{0: other}, false},
+		"never burnt":    {map[uint64]contracts.Withdrawal{7: {ID: 7}}, false},
+		"none":           {nil, false},
+	} {
+		n, err := sameWithdrawals(c.records, burns)
+		if (err == nil) != c.ok || c.ok && n != 1 {
+			t.Error(name, n, err)
+		}
 	}
 }

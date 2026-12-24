@@ -113,10 +113,15 @@ func (f *faulty) mintConflict(ctx context.Context) (string, error) {
 	if err := e.Wait(ctx, 8*time.Minute, "the proposal to be passed", passed); err != nil {
 		return "", err
 	}
-	if p, _, err := e.Ten.Gov.Proposal(ctx, proposal); err != nil || p.Status != "executed" {
-		if _, err := e.Ctl(ctx, 0, "execute", strconv.FormatUint(proposal, 10)); err != nil {
-			return "", err
-		}
+	err = executed(func() error {
+		_, err := e.Ctl(ctx, 0, "execute", strconv.FormatUint(proposal, 10))
+		return err
+	}, func() (string, error) {
+		p, _, err := e.Ten.Gov.Proposal(ctx, proposal)
+		return p.Status, err
+	})
+	if err != nil {
+		return "", err
 	}
 	err = e.Wait(ctx, 8*time.Minute, "Mint to end the mismatch", func() (bool, error) {
 		_, open, err := e.Ten.Mint.Mismatch(ctx)

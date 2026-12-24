@@ -5,6 +5,7 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -106,4 +107,37 @@ func sameRecords[T comparable](kind string, replayed, before, after map[uint64]T
 		return 0, fmt.Errorf("no %s to compare", kind)
 	}
 	return len(replayed), nil
+}
+
+// executed runs an `execute` of a proposal that the relayers execute by themselves too: refused because the proposal is
+// executed already is the wanted state.
+func executed(execute func() error, status func() (string, error)) error {
+	err := execute()
+	if err == nil {
+		return nil
+	}
+	s, unread := status()
+	if unread == nil && s == "executed" {
+		return nil
+	}
+	return errors.Join(err, unread)
+}
+
+// sameWithdrawals compares every withdrawal Custody holds with the rebuilt burn of its id. It returns how many it
+// compared, and comparing none is an error.
+func sameWithdrawals(records map[uint64]contracts.Withdrawal, burns map[uint64]contracts.BurnRecord) (int, error) {
+	for id, w := range records {
+		b, ok := burns[id]
+		if !ok {
+			return 0, fmt.Errorf("withdrawal %d of Custody is no rebuilt burn", id)
+		}
+		if w.Kind != b.Kind || w.From != b.From || w.To != b.To || w.Amount != b.Amount || w.CreditsTo != b.CreditsTo ||
+			w.Fallback != b.Fallback {
+			return 0, fmt.Errorf("Custody holds withdrawal %d as %+v, the rebuilt burn is %+v", id, w, b)
+		}
+	}
+	if len(records) == 0 {
+		return 0, fmt.Errorf("no withdrawal to compare")
+	}
+	return len(records), nil
 }

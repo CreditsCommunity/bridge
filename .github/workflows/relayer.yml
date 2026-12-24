@@ -980,6 +980,7 @@ jobs:
             life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             # a fault of a relayer about every two weeks, a key change a month, a member less every other month
             life-calm) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_GENESIS=1 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-30)  export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_GENESIS=1 LIFE_STOP=30 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-60)  export LIFE_DAYS=180 LIFE_STOP=57 LIFE_SELLERS=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-genesis) export LIFE_DAYS=180 LIFE_GENESIS=1 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             # without the cycles a real hour has: a signer set then waits for ever for the history of Bonds, and the bridge pauses
@@ -988,7 +989,7 @@ jobs:
             faults)   export STRESS_FAULTS=1 run='TestStress.*' ;;
             costs)    export COSTS_N=3,7,16 run=TestCosts ;;
             store)    sizes=(100000 300000 1000000); export STORE_RECORDS=${sizes[$PART]} run=TestLargeStore ;;
-            *)        echo "no stress test $STRESS: chaos, chaos-hard, chaos-liars, chaos-16, life, life-calm, life-60, life-genesis, life-pause, life-16, store, costs, faults"; exit 1 ;;
+            *)        echo "no stress test $STRESS: chaos, chaos-hard, chaos-liars, chaos-16, life, life-calm, life-30, life-60, life-genesis, life-pause, life-16, store, costs, faults"; exit 1 ;;
           esac
           set -o pipefail
           "$RUNNER_TEMP/stress.test" -test.run "^$run\$" -test.v -test.parallel 4 -test.timeout 340m 2>&1 \

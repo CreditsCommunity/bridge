@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -501,6 +502,7 @@ type ledger struct {
 	paid, owed  int
 	cs          units.CS // paid to the relayers and their delegators
 	traced      int
+	down        map[int]int
 }
 
 var numbers = regexp.MustCompile(`[0-9a-fA-Fx]{6,}|time=[^ ]+ |[0-9]+(\.[0-9]+)?(ms|s) `)
@@ -549,7 +551,13 @@ func (l *life) book() {
 		b.stopped[week]++
 		b.up[day]++
 	}
+	if b.down == nil {
+		b.down = map[int]int{}
+	}
 	for i, x := range l.N {
+		if !x.up {
+			b.down[i]++
+		}
 		all := x.logs.String()
 		for _, line := range strings.Split(all[min(b.mark[i], len(all)):], "\n") {
 			for _, w := range []string{"step=Band", "step=Particip", "step=MintHistory", "step=Payees", "step=Close", "step=Payout",
@@ -618,9 +626,37 @@ func (l *life) book() {
 				tok.Fund, b.stopped[b.week-1], b.stopped[b.week])
 			b.lines = append(b.lines, line)
 			l.t.Log(line)
+			for _, key := range sources {
+				l.t.Logf("  TRACE participation %s (relayer=done/expected): %s", key, l.shares(key))
+			}
+			l.t.Logf("  TRACE hours down in week %d or the one after, by relayer: %v", ep, b.down)
 		}
-		b.week = week
+		b.week, b.down = week, map[int]int{}
 	}
+}
+
+// shares is what a source reported of each relayer, from the certificate as the relayers hold it.
+func (l *life) shares(key string) string {
+	for _, x := range l.N {
+		if !x.up {
+			continue
+		}
+		rec, ok, err := x.st.Cert(cert.Participation, key)
+		if err != nil || !ok || rec.Payload == "" {
+			continue
+		}
+		var out []string
+		for _, row := range strings.Split(rec.Payload, ",") {
+			p := strings.Split(row, ":")
+			for i, id := range l.W.Identities {
+				if base58.Encode(id.NodeWallet[:]) == p[0] {
+					out = append(out, fmt.Sprintf("%d=%s/%s", i, p[1], p[2]))
+				}
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	return "no relayer holds it"
 }
 
 func TestLife(t *testing.T) {

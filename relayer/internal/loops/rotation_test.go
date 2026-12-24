@@ -14,6 +14,8 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
+	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
 // restartWith starts relayer i's loops again with a new signing key.
@@ -73,14 +75,14 @@ func TestClaimIsSignedAgainOnlyWhenItMayBeSigned(t *testing.T) {
 	}
 }
 
-// Claims whose records Custody has compacted are signed again too.
-func TestCompactedClaimIsSignedAgain(t *testing.T) {
-	t.Parallel()
-	c := newWithdrawals(t, 3, 6000*usd)
-	first, large := c.burn(t, 5*usd), c.burn(t, 2000*usd)
-	c.record(t, first, large)
-	e := c.Envs[0]
-	c.sign(t, e)
+// compacted is a cluster with a small and a large withdrawal, signed by relayer 0 alone, whose records Custody has
+// compacted.
+func compacted(t *testing.T) (c *wcluster, small, large uint64) {
+	t.Helper()
+	c = newWithdrawals(t, 3, 6000*usd)
+	small, large = c.burn(t, 5*usd), c.burn(t, 2000*usd)
+	c.record(t, small, large)
+	c.sign(t, c.Envs[0])
 	for i := range 520 {
 		c.record(t, c.burn(t, 5*usd+50_000))
 		if i%100 == 99 {
@@ -88,29 +90,100 @@ func TestCompactedClaimIsSignedAgain(t *testing.T) {
 		}
 	}
 	c.deep(t)
-	if _, ok := c.W.Record(first); ok || !e.claimed(t, first) {
+	if _, ok := c.W.Record(large); ok || !c.Envs[0].claimed(t, small) || !c.Envs[0].claimed(t, large) {
 		t.Fatal("not compacted, or not signed")
 	}
-	before, _, err := e.Pub.GetClaim(first)
+	return c, small, large
+}
+
+// adopt gives relayer e a claim signed with its present key, stored and published, that its scan is past.
+func (e *env) adopt(t *testing.T, c eip712.Claim, f publish.ClaimFile, block []byte) {
+	t.Helper()
+	sig, err := e.W.Identities[e.I].Signer.SignDigest(eip712.Digest(
+		eip712.VaultDomain(new(big.Int).SetUint64(e.W.ChainID()), e.W.VaultAddress()), c))
+	must(t, err)
+	hash := eip712.HashStruct(c)
+	f.Amount, f.ClaimHash = c.Amount.String(), hexutil.Encode(hash[:])
+	f.Signer, f.Signature = e.W.Identities[e.I].Signer.Address().Hex(), hexutil.Encode(sig[:])
+	must(t, e.Pub.PutClaim(f))
+	must(t, e.Store.RecordWithdrawal(store.Signed{ID: c.WithdrawalID, ClaimHash: hash, Seq: 1, BlockHash: block, Sig: sig}))
+	must(t, e.Store.SetCursor(store.CurNextWithdrawalToSign, 522))
+}
+
+func (e *env) claimSigner(t *testing.T, id uint64) common.Address {
+	t.Helper()
+	f, _, err := e.Pub.GetClaim(id)
+	must(t, err)
+	return common.HexToAddress(f.Signer)
+}
+
+// Claims whose records Custody has compacted are signed again too, under the rules of a first signature: proven by the
+// bucket's root, deep, and not while a pause or an uncertain block holds them back.
+func TestCompactedClaimIsSignedAgain(t *testing.T) {
+	t.Parallel()
+	c, small, large := compacted(t)
+	e := c.Envs[0]
+	before, _, err := e.Pub.GetClaim(small)
 	must(t, err)
 	key := c.restartWith(t, 0)
-	// a pause by one relayer holds the large one back, compacted or not
-	e.refresh(t)
-	e.L.View.TokenPause.Kind = 1
-	must(t, loops.WithdrawalStep(ctx, e.L))
-	big, _, err := e.Pub.GetClaim(large)
-	must(t, err)
-	if common.HexToAddress(big.Signer) == key {
-		t.Fatal("the large one is signed in a single pause")
+	step := func(kind int, uncertain bool) {
+		t.Helper()
+		e.refresh(t)
+		if kind != 0 {
+			e.L.View.TokenPause.Kind = 1
+		}
+		if uncertain {
+			e.L.Health.LastUncertain = e.L.Health.Head
+		}
+		must(t, loops.WithdrawalStep(ctx, e.L))
 	}
-	e.withdraw(t)
-	if big, _, err = e.Pub.GetClaim(large); err != nil || common.HexToAddress(big.Signer) != key {
-		t.Fatal("the large one is not signed after the pause", err)
+	step(0, false)
+	c.W.AdvanceCreditsBlocks(10)
+	step(0, true)
+	if e.claimSigner(t, small) == key || e.claimSigner(t, large) == key {
+		t.Fatal("signed with an uncertain block")
 	}
-	f, _, err := e.Pub.GetClaim(first)
+	c.W.AdvanceCreditsBlocks(10)
+	step(1, false)
+	if e.claimSigner(t, small) != key || e.claimSigner(t, large) == key {
+		t.Fatal("in a single pause: ", e.claimSigner(t, small), e.claimSigner(t, large), key)
+	}
+	step(0, false)
+	f, _, err := e.Pub.GetClaim(small)
 	must(t, err)
-	if common.HexToAddress(f.Signer) != key || f.ClaimHash != before.ClaimHash || f.Signature == before.Signature {
+	if e.claimSigner(t, large) != key || f.ClaimHash != before.ClaimHash || f.Signature == before.Signature {
 		t.Fatalf("%+v %v", f, e.L.Alarms)
+	}
+}
+
+// A compacted id whose stored claim is not the one under Custody's root is not signed; one taken back from a file, which
+// has no block, is in the end.
+func TestCompactedClaimIsProvenByTheRoot(t *testing.T) {
+	t.Parallel()
+	c, small, _ := compacted(t)
+	f, _, err := c.Envs[0].Pub.GetClaim(small)
+	must(t, err)
+	right, err := loops.ParseClaim(f)
+	must(t, err)
+	wrong := right
+	wrong.Amount = new(big.Int).Add(right.Amount, big.NewInt(1))
+
+	e := c.Envs[1]
+	e.adopt(t, wrong, f, make([]byte, 32))
+	key := c.restartWith(t, 1)
+	c.sign(t, e)
+	c.sign(t, e)
+	if e.claimSigner(t, small) == key || !e.alarm(loops.AlarmCertConflict) {
+		t.Error("another claim than the root's is signed, or no alarm", e.L.Alarms)
+	}
+
+	e = c.Envs[2]
+	e.adopt(t, right, f, nil)
+	key = c.restartWith(t, 2)
+	c.sign(t, e)
+	c.sign(t, e)
+	if s, _, err := e.Store.SignedWithdrawal(small); err != nil || e.claimSigner(t, small) != key || len(s.BlockHash) == 0 {
+		t.Fatal("one without its block is not signed", err, e.L.Alarms)
 	}
 }
 

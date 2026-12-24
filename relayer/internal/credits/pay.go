@@ -160,6 +160,11 @@ func (n *Node) paid(ctx context.Context, rec store.InFlight) (SendResult, bool, 
 			if row.Trxn.Type != api.TransactionType_TT_ContractReplenish {
 				return res, true, nil
 			}
+			// A node calls a contract operation failed once it has been pending for 100 blocks, and a later state row
+			// turns it to success (api/src/apihandler.cpp): without a state row it is pending.
+			if t.State == StateFailed && t.StateTx == (TxID{}) {
+				return res, false, nil
+			}
 			if t.State == StateFailed {
 				res.Code, res.Message = int32(statusFailed), "call to contract failed"
 			}

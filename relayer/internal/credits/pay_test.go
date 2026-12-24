@@ -19,6 +19,8 @@ type payee struct {
 	row    *api.SealedTransaction
 	state  api.SmartOperationState
 	landed bool
+	// noState: the row names no state transaction
+	noState bool
 }
 
 func newPayee(t *testing.T, answerOf func() *api.TransactionFlowResult_) (*payee, *Node) {
@@ -53,6 +55,9 @@ func newPayee(t *testing.T, answerOf func() *api.TransactionFlowResult_) (*payee
 			row, trxn := *p.row, *p.row.Trxn
 			trxn.SmartInfo = &api.SmartTransInfo{VSmartExecution: &api.SmartExecutionTransInfo{
 				Method: "payable", State: p.state, StateTransaction: &api.TransactionId{PoolSeq: 79}}}
+			if p.noState {
+				trxn.SmartInfo.VSmartExecution.StateTransaction = nil
+			}
 			row.Trxn = &trxn
 			r.Transactions, r.TotalTrxnsCount = []*api.SealedTransaction{&row}, 1
 		}
@@ -163,5 +168,32 @@ func TestPaymentTheNodeDidNotTakeIsSentAgain(t *testing.T) {
 	res, err := n.Send(ctx, key, payBond)
 	if err != nil || res.Code != 1 || len(p.sent()) < 2 {
 		t.Fatalf("%+v %v %d", res, err, len(p.sent()))
+	}
+}
+
+// A node marks a call Failed that has been pending for 100 blocks, with no state row; a later one turns it to Success
+// (review G7 I-5). Such a row is pending.
+func TestPaymentFailedWithoutAStateRowIsPending(t *testing.T) {
+	p, n := newPayee(t, payAnswers()["none"])
+	p.noState, p.state = true, api.SmartOperationState_SOS_Failed
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.noState, p.state = false, api.SmartOperationState_SOS_Success
+	}()
+	res, err := n.Send(ctx, key, payBond)
+	if err != nil || res.Code != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+}
+
+func TestPaymentFailedWithoutAStateRowEndsUnknown(t *testing.T) {
+	p, n := newPayee(t, payAnswers()["none"])
+	p.noState, p.state = true, api.SmartOperationState_SOS_Failed
+	n.retryFor = 100 * time.Millisecond
+	res, err := n.Send(ctx, key, payBond)
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("%+v %v", res, err)
 	}
 }

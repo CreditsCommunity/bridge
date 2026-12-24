@@ -421,10 +421,16 @@ func preparePause(ctx context.Context, e *Env, critical bool) (*signedPause, err
 		e.alarm(AlarmPauseBlind, "critical", true)
 		return nil, e.evmError(nonceErr)
 	}
+	if e.pausedInWeek(signer, used, now) {
+		return nil, notSigned("one pause in 7 days")
+	}
 	nonce := used + 1
 	hash, deadline, sig, found, err := e.Store.PauseSig(signer, nonce)
 	if err != nil {
 		return nil, fmt.Errorf("loops: %w", err)
+	}
+	if found && now <= deadline && e.pauseMined(ctx, signer, nonce, hash) {
+		return nil, notSigned("this pause is mined and waits for its block to be final")
 	}
 	if !found || now > deadline {
 		m := eip712.Pause{Nonce: nonce, Deadline: now + pauseLife}
@@ -446,6 +452,62 @@ func preparePause(ctx context.Context, e *Env, critical bool) (*signedPause, err
 	}
 	return &signedPause{nonce: nonce, update: evm.SignedUpdate{Kind: "pause", Message: m, Sigs: [][65]byte{sig}},
 		submitter: e.Submitter}, nil
+}
+
+// pausedInWeek says, from the store alone, that the vault's 7 days since this relayer's last pause are not over: used
+// is the nonce of that pause. It holds where the vault's state could not be read in time.
+func (e *Env) pausedInWeek(signer common.Address, used, now uint64) bool {
+	if used == 0 {
+		return false
+	}
+	_, deadline, _, ok, err := e.Store.PauseSig(signer, used)
+	// it was applied after it was signed, which is at most maxPauseLife before its deadline
+	return err == nil && ok && now+maxPauseLife < deadline+pauseWait
+}
+
+const (
+	// minedReport is the pause last seen applied in a block not final yet, and when it was first seen.
+	minedReport = "pause/mined"
+	// minedWait is how long such a pause is not sent again.
+	minedWait = 5 * time.Minute
+)
+
+type minedPause struct {
+	Hash common.Hash `json:"hash"`
+	Ms   int64       `json:"ms"`
+}
+
+// pauseMined says whether the latest block shows the recorded pause of hash as applied: it is not sent again while it
+// waits to be final, at most minedWait. What cannot be read holds nothing back.
+func (e *Env) pauseMined(ctx context.Context, signer common.Address, nonce uint64, hash [32]byte) bool {
+	latest, ok := e.Vault.(interface {
+		PauseNonceLatest(ctx context.Context, signer common.Address) (uint64, error)
+	})
+	if !ok {
+		return false
+	}
+	now := e.Clock.Now().UnixMilli()
+	var seen minedPause
+	if err := e.loadReport(minedReport, &seen); err != nil {
+		e.log().Warn("pause: the mined one", "error", err)
+		return false
+	}
+	known := seen.Hash == hash
+	if known && now-seen.Ms > minedWait.Milliseconds() {
+		return false
+	}
+	look, done := e.bound(ctx, pauseStateLook)
+	defer done()
+	if used, err := latest.PauseNonceLatest(look, signer); err != nil || used < nonce {
+		return false
+	}
+	if !known {
+		if err := e.saveReport(minedReport, minedPause{hash, now}); err != nil {
+			e.log().Warn("pause: the mined one", "error", err)
+			return false
+		}
+	}
+	return true
 }
 
 // signedPause is a recorded pause to send, and what became of the send.

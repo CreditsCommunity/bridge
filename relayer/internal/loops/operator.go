@@ -32,6 +32,93 @@ func NextUpdateNonce(ctx context.Context, e *Env, kind string) (uint64, error) {
 	return e.nextNonce(ctx, kind)
 }
 
+// PublishedMessage is one message of a vault update that members have signed and published.
+type PublishedMessage struct {
+	Text    string
+	Signers []common.Address // ascending
+	Same    bool             // it is the one about to be signed
+}
+
+// UpdateView is what is known of the vault's update (kind, nonce) before this relayer signs a message for it.
+type UpdateView struct {
+	Text string // of the message about to be signed
+	// Other is the text of another message this relayer has signed for the nonce, "" for none.
+	Other     string
+	Published []PublishedMessage
+	// Silent is how many members' files could not be read.
+	Silent int
+}
+
+// ViewUpdate reads what this relayer and the members of the vault's set have signed for (kind, nonce), m being the
+// message about to be signed. A peer's file counts only with a signature that recovers to a member.
+func ViewUpdate(ctx context.Context, e *Env, kind string, nonce uint64, m eip712.Message) (UpdateView, error) {
+	v := UpdateView{Text: messageText(m)}
+	hash, _, err := e.hashMessage(m)
+	if err != nil {
+		return v, err
+	}
+	signed, _, ok, err := e.Store.VaultSig(kind, nonce)
+	if err != nil {
+		return v, fmt.Errorf("loops: %w", err)
+	}
+	if ok && signed != hash {
+		// the store keeps the hash alone; the message is in the own file
+		v.Other = "the message of hash " + hexutil.Encode(signed[:])
+		if f, found, err := e.Pub.GetUpdate(kind, nonce); err == nil && found {
+			if own, err := parseUpdate(kind, nonce, f.Message); err == nil {
+				if h, _, err := e.hashMessage(own); err == nil && h == signed {
+					v.Other = messageText(own)
+				}
+			}
+		}
+	}
+	_, set, err := e.Vault.Signers(ctx, e.Finalized.Number.Uint64())
+	if err != nil {
+		return v, e.evmError(err)
+	}
+	members := map[common.Address]bool{}
+	for _, s := range set {
+		members[s] = true
+	}
+	down := map[string]bool{}
+	found, err := e.updates(ctx, kind, nonce, members, down)
+	if err != nil {
+		return v, fmt.Errorf("loops: %w", err)
+	}
+	for h, c := range found {
+		p := PublishedMessage{Text: messageText(c.message), Same: h == hash}
+		for s := range c.sigs {
+			p.Signers = append(p.Signers, s)
+		}
+		slices.SortFunc(p.Signers, func(a, b common.Address) int { return a.Cmp(b) })
+		v.Published = append(v.Published, p)
+	}
+	slices.SortFunc(v.Published, func(a, b PublishedMessage) int {
+		return cmp.Or(cmp.Compare(len(b.Signers), len(a.Signers)), cmp.Compare(a.Text, b.Text))
+	})
+	v.Silent = len(down)
+	return v, nil
+}
+
+// messageText is what an operator chooses in a vault message.
+func messageText(m eip712.Message) string {
+	switch m := m.(type) {
+	case eip712.Unpause:
+		return "unfounded " + strconv.FormatBool(m.Unfounded)
+	case eip712.Whitelist:
+		var list []string
+		for _, a := range m.Whitelist {
+			list = append(list, a.Hex())
+		}
+		return "[" + strings.Join(list, ", ") + "]"
+	case eip712.FounderRemoval:
+		return m.Founder.Hex()
+	case eip712.FounderRemovalCancel:
+		return m.Founder.Hex()
+	}
+	return fmt.Sprintf("%+v", m)
+}
+
 // ChannelNames are the channels the source getters list.
 func ChannelNames(ctx context.Context, e *Env) ([]string, error) {
 	ends, err := e.ends(ctx)

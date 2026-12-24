@@ -286,6 +286,15 @@ func (r *vaultReader) PausedLatest(ctx context.Context) (bool, bool, error) {
 	return r.Paused(ctx, block)
 }
 
+// PauseNonceLatest is PauseNonce at the latest block every source has: not final, as PausedLatest.
+func (r *vaultReader) PauseNonceLatest(ctx context.Context, signer common.Address) (uint64, error) {
+	block, err := r.m.CommonLatest(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return r.PauseNonce(ctx, signer, block)
+}
+
 func (r *vaultReader) MigrationTime(ctx context.Context, block uint64) (uint64, error) {
 	return call[uint64](ctx, r, block, "migrationTime")
 }

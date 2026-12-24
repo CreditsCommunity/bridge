@@ -41,7 +41,7 @@ const (
   status | pending | alignment
   resend <channel> [--key <key>]...      why <type> <key> <target>
   pause --evidence <file|auto> [--contract all|token|vault]
-  unpause [--unfounded] [--contract all|token|vault]
+  unpause [--unfounded] [--replace] [--contract all|token|vault]
   vote application|proposal <id> yes|no  propose <kind> <key> <value>
   execute <id>                           attach-reserve-list <id> <file>
   prove-false-claim <claim file> --signatures <file>
@@ -54,6 +54,7 @@ const (
   appeal <slashId> --evidence <file>     return-slash <slashId>
   pay-reserve <proposalId>
   sign-whitelist <0x..,0x..> | sign-founder-removal <0x..> | sign-founder-removal-cancel <0x..>
+                                               each [--replace]: in the place of the message signed before
   wallet-hold [--for 30m]                wallet-release
   incidents                              accept-incident <check> <id> --reason <text> | --undo
 exit codes: 0 done, 1 error, 2 refused by a contract, 3 not confirmed`
@@ -78,7 +79,7 @@ type ctlArgs struct {
 }
 
 // switches take no value.
-var switches = []string{"json", "yes", "unfounded", "no-wallet-sig", "give-up-epoch", "undo"}
+var switches = []string{"json", "yes", "unfounded", "no-wallet-sig", "give-up-epoch", "undo", "replace"}
 
 var valued = []string{"config", "key", "evidence", "contract", "wallet-sig", "typed-data-out", "new-key", "signatures", "for", "reason"}
 
@@ -127,7 +128,7 @@ var signFlags = []string{"wallet-sig", "typed-data-out"}
 
 var ctlCommands = map[string]ctlCommand{
 	"status": {}, "pending": {}, "alignment": {}, "resend": {1, 1, []string{"key"}}, "why": {3, 3, nil},
-	"pause": {0, 0, []string{"evidence", "contract"}}, "unpause": {0, 0, []string{"unfounded", "contract"}},
+	"pause": {0, 0, []string{"evidence", "contract"}}, "unpause": {0, 0, []string{"unfounded", "replace", "contract"}},
 	"vote": {3, 3, nil}, "propose": {3, 3, nil}, "execute": {1, 1, nil}, "attach-reserve-list": {2, 2, nil},
 	"prove-false-claim": {1, 1, []string{"signatures"}}, "deliver-cs": {0, 1, nil},
 	"leave": {0, 0, []string{"wallet-sig", "typed-data-out", "no-wallet-sig", "give-up-epoch"}}, "withdraw-bond": {},
@@ -135,8 +136,9 @@ var ctlCommands = map[string]ctlCommand{
 	"rotate-signer": {0, 0, []string{"wallet-sig", "typed-data-out", "new-key"}}, "set-signature-url": {1, 1, nil},
 	"cancel-application": {}, "appeal": {1, 1, []string{"evidence"}}, "return-slash": {1, 1, nil},
 	"pay-reserve":    {1, 1, nil},
-	"sign-whitelist": {1, 1, nil}, "sign-founder-removal": {1, 1, nil}, "sign-founder-removal-cancel": {1, 1, nil},
-	"wallet-hold": {0, 0, []string{"for"}}, "wallet-release": {},
+	"sign-whitelist": {1, 1, []string{"replace"}}, "sign-founder-removal": {1, 1, []string{"replace"}},
+	"sign-founder-removal-cancel": {1, 1, []string{"replace"}},
+	"wallet-hold":                 {0, 0, []string{"for"}}, "wallet-release": {},
 	"incidents": {}, "accept-incident": {2, 2, []string{"reason", "undo"}},
 }
 
@@ -193,7 +195,7 @@ func opOf(name string, a ctlArgs, w []string) (op control.Op, err error) {
 		if op.Contract = a.get("contract"); op.Contract == "" {
 			op.Contract = "all"
 		}
-		op.Unfounded = a.has("unfounded")
+		op.Unfounded, op.Replace = a.has("unfounded"), a.has("replace")
 	case "vote":
 		if w[0] != "application" && w[0] != "proposal" || w[2] != "yes" && w[2] != "no" {
 			return op, errors.New("vote application|proposal <id> yes|no")
@@ -266,7 +268,7 @@ func opOf(name string, a ctlArgs, w []string) (op control.Op, err error) {
 		}
 		op.Value = hexutil.Encode(crypto.Keccak256(data))
 	case "sign-whitelist", "sign-founder-removal", "sign-founder-removal-cancel":
-		op.Members = strings.Split(w[0], ",")
+		op.Members, op.Replace = strings.Split(w[0], ","), a.has("replace")
 	}
 	return op, err
 }
@@ -429,6 +431,12 @@ func (r *ctlRun) operate(op control.Op) (int, error) {
 			fee = ", max fee " + c.MaxFee + " CS"
 		}
 		r.show.line("  %s %s.%s(%s)%s", c.Chain, c.Contract, c.Method, strings.Join(c.Args, ", "), fee)
+	}
+	if len(plan.Published) > 0 {
+		r.show.line("signed and published so far:")
+	}
+	for _, m := range plan.Published {
+		r.show.line("  %s", m)
 	}
 	for _, w := range plan.Warnings {
 		r.show.line("WARNING: %s", w)

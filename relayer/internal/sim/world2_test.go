@@ -409,7 +409,7 @@ func TestRewardsWaitsForPayees(t *testing.T) {
 		shares = append(shares, cert.Share{Wallet: unb58(k), Ppb: ppb})
 		sum += ppb
 	}
-	// 3 eligible: the owners get 20 % of 333,333,333, the single payee of each the rest
+	// 3 eligible: the owners get 50 % of 333,333,333, the single payee of each the rest
 	if len(shares) != 6 || sum != 999_999_999 {
 		t.Fatalf("%d shares, %d", len(shares), sum)
 	}
@@ -490,4 +490,30 @@ func unb58(s string) (k [32]byte) {
 		panic(err)
 	}
 	return [32]byte(b)
+}
+
+// ownerShare is from 50 % to 80 %, both included (spec 5.9.4); 50 % at the genesis.
+func TestOwnerShareRange(t *testing.T) {
+	w := world(3, 0)
+	rw := w.Rewards(0)
+	if got := param(t, rw, "ownerShare"); got != "0.500000" {
+		t.Fatalf("at the genesis %q", got)
+	}
+	decision := func(seq uint64, value string) cert.Fact {
+		return fact(cert.NewDecision(cert.DecisionValues{ProposalID: seq, Kind: 1, Seq: seq,
+			ExecutedAt: uint64(w.NowMs()), Targets: []cert.Target{cert.TargetRewards}}, "ownerShare", value))
+	}
+	for i, bad := range []string{"0", "0.499999", "0.800001", "1"} {
+		_, err := rw.Relay(ctx, w.Sign(decision(uint64(1+i), bad), 0, 1))
+		refusedWith(t, w, err, "cap")
+	}
+	relay(t, w, rw, decision(5, "0.800000"), seq(2))
+	if got := param(t, rw, "ownerShare"); got != "0.500000" {
+		t.Fatalf("a raise at once: %q", got)
+	}
+	w.Advance(7 * day)
+	relay(t, w, rw, decision(6, "0.500000"), seq(2))
+	if got := param(t, rw, "ownerShare"); got != "0.500000" {
+		t.Fatalf("after the cut %q", got)
+	}
 }

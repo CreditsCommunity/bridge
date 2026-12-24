@@ -7,7 +7,7 @@ The state at the bounds ("max"), through public calls only:
 - the epoch 0 ended: the Participation of Attest (5), Tally (6) and Mint (9) for the 64 wallets, at the majority (33
   signatures); the Payees of every member, 16 payees each (T signatures), the lists all different;
 - `closeAccounting(0)` driven to its end: the plan of 64 csReturns and the payee parts as the money allows (the 10^6 ppb floor
-  keeps it at most 1,024 wallets), the Payout parts on the `payouts` end, the closed epoch; the states "pre-close" (before the
+  keeps it at most 564 wallets), the Payout parts on the `payouts` end, the closed epoch; the states "pre-close" (before the
   first call) and "last" (before the call that completes the close) are saved for timing;
 - 16 versions (15 admitted, one retiring), the ownerShare changed (a cut applied, a raise pending), the channel ends, two
   snapshots.
@@ -108,8 +108,8 @@ def build_max(env):
     for v in range(15):
         assert decide(rwenv.K_ADMIT, f"9.{v}.0", "") == "applied"
     assert decide(rwenv.K_RETIRE, "9.0.0", "") == "applied"
-    assert decide(rwenv.K_PARAM, "ownerShare", "0.1") == "applied"
-    assert decide(rwenv.K_PARAM, "ownerShare", "0.4", seq=2).startswith("pending ")
+    assert decide(rwenv.K_PARAM, "ownerShare", "0.5") == "applied"
+    assert decide(rwenv.K_PARAM, "ownerShare", "0.7", seq=2).startswith("pending ")
     env.save("pre-close")
     answers = []
     while True:
@@ -138,7 +138,7 @@ def calls(env):
     ]
     for label, kind, key, value, seq, want in (
             ("block", rwenv.K_BLOCK, "", "", 1, "applied"),
-            ("param cut", rwenv.K_PARAM, "ownerShare", "0.05", 3, "applied"),
+            ("param cut", rwenv.K_PARAM, "ownerShare", "0.5", 3, "applied"),
             ("retireVersion", rwenv.K_RETIRE, "9.1.0", "", 1, "applied")):
         cert = sg.cert("Decision", [last + 1, kind, seq, certs.payload_hash(key), certs.payload_hash(value), env.clock.now],
                        f"{key}|{value}", signers=list(range(N // 2 + 1)))

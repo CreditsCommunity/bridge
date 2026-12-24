@@ -219,7 +219,7 @@ type otherParams struct{ contracts.Rewards }
 func (p otherParams) Params(ctx context.Context) (map[string]string, error) {
 	out, err := p.Rewards.Params(ctx)
 	if err == nil {
-		out["ownerShare"] = "0.250000"
+		out["ownerShare"] = "0.600000"
 	}
 	return out, err
 }
@@ -313,12 +313,13 @@ func TestOwnerShareRaiseAndCutInThePayout(t *testing.T) {
 	for name, x := range map[string]struct {
 		value   string
 		decided time.Duration // after the genesis
+		cut     string        // decided 90 minutes into epoch 1, when value is in force
 		close   time.Duration // after the start of epoch 1
 		owner   uint64        // of each member's 333,333,333
 	}{
-		"raise fallen due during the epoch after": {"0.300000", time.Hour, 2 * time.Hour, 99_999_999},
-		"raise not yet due":                       {"0.300000", 3 * time.Hour, 2 * time.Hour, 66_666_666},
-		"cut":                                     {"0.100000", time.Hour, 2 * time.Hour, 33_333_333},
+		"raise fallen due during the epoch after": {"0.600000", time.Hour, "", 2 * time.Hour, 199_999_999},
+		"raise not yet due":                       {"0.600000", 3 * time.Hour, "", 2 * time.Hour, 166_666_666},
+		"cut":                                     {"0.700000", time.Hour, "0.550000", 2 * time.Hour, 183_333_333},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -330,6 +331,10 @@ func TestOwnerShareRaiseAndCutInThePayout(t *testing.T) {
 			}
 			advanceTo(t, c.W, 0, x.decided)
 			decide(t, c.W, 1, x.value)
+			if x.cut != "" {
+				advanceTo(t, c.W, 1, 90*time.Minute)
+				decide(t, c.W, 2, x.cut)
+			}
 			got := c.signedPayout(t, x.close)
 			// the one donor of all three gets the three rests, each member its owner share
 			cs, donor := base58Of(c.W.Identities[0].CsReturn), base58Of(delegation(1, 0, 0).From)
@@ -358,8 +363,8 @@ func TestRemovedMemberLosesItsTenure(t *testing.T) {
 	if _, paid := got[base58Of(c.W.Identities[2].CsReturn)]; paid {
 		t.Fatalf("the member taken back is paid: %v", got)
 	}
-	// two eligible, 500,000,000 each, 20 % to each and the rest to the donor
-	if got[base58Of(c.W.Identities[0].CsReturn)] != 100_000_000 || got[base58Of(delegation(1, 0, 0).From)] != 800_000_000 {
+	// two eligible, 500,000,000 each, 50 % to each and the rest to the donor
+	if got[base58Of(c.W.Identities[0].CsReturn)] != 250_000_000 || got[base58Of(delegation(1, 0, 0).From)] != 500_000_000 {
 		t.Fatalf("%v", got)
 	}
 }

@@ -505,8 +505,11 @@ func TestMajorityShrinkWithdrawnThird(t *testing.T) {
 	before := s.csReturn(2)
 	// Bonds answers `member` until the bond has left; Registry, which expelled it already, refuses its half
 	svc := control.NewService(s.N[2].r, control.Options{})
+	// An epoch has ended with no participation (the relayers are paused), so it is not closed, and Rewards' copy still
+	// holds the third: the contract would still split it with the third if an input arrived before the next epoch ends.
+	// The third gives that up: its bond comes first
 	for _, kind := range []string{"leave", "withdraw-bond"} {
-		p, err := svc.Prepare(ctx, control.Op{Kind: kind})
+		p, err := svc.Prepare(ctx, control.Op{Kind: kind, GiveUpEpoch: kind == "leave"})
 		must(t, err)
 		var sig []byte
 		if len(p.TypedData) > 0 {

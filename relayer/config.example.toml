@@ -126,7 +126,8 @@ founders = []
 [control]
 # Unix socket of "relayer ctl".
 socket = "/var/lib/credits-relayer/control/ctl.sock"
-# Local web console: loopback address and token file; empty disables it.
+# Local web console: a loopback address such as "127.0.0.1:8547" and a token file made with
+# relayer console-token -out FILE; empty disables it. Reach it through an SSH tunnel only, never expose it.
 console_listen = ""
 console_token_file = ""
 

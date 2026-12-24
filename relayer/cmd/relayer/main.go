@@ -39,6 +39,8 @@ func command(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	switch name {
 	case "run":
 		return runCommand(ctx, args[1:], out)
+	case "console-token":
+		return consoleToken(args[1:], out)
 	case "version":
 		if len(args) > 1 {
 			return fmt.Errorf("version: unexpected argument %q", args[1])

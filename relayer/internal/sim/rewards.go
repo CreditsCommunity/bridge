@@ -24,7 +24,8 @@ const (
 	lazyBudget     = 50
 	rewardsReason  = 1
 	rewardsActive  = 1
-	maxOwnerShare  = 500_000
+	minOwnerShare  = 500_000
+	maxOwnerShare  = 800_000
 	allSourcesMask = 7
 )
 
@@ -74,7 +75,7 @@ func newRewards() *rewardsModel {
 			"participation.mint", "participation.tally", ">payouts", "decisions.rewards")},
 		flags: flagTable{source: cert.TargetRewards}, eps: map[uint64]*epochIn{}, closed: map[uint64]bool{},
 		joined: map[[32]byte]int64{}, closing: -1, prevEpoch: -1, planEpoch: -1, plan: map[[32]byte]uint64{},
-		versions: versionSet{}, ownerPpm: 200_000,
+		versions: versionSet{}, ownerPpm: minOwnerShare,
 	}
 }
 
@@ -504,7 +505,7 @@ func (m *rewardsModel) risk(_ *callCtx, kind uint8, key, value string) int {
 		return -1
 	}
 	v := shareValue(value)
-	if v > maxOwnerShare {
+	if v < minOwnerShare || v > maxOwnerShare {
 		throw("cap", "%s", key)
 	}
 	if v > m.ownerPpm {
@@ -522,7 +523,7 @@ func (m *rewardsModel) apply(c *callCtx, kind uint8, key, value string, _ uint64
 	case kindBlock:
 		m.blocked = true
 	case kindParam:
-		if v := shareValue(value); v <= maxOwnerShare {
+		if v := shareValue(value); v >= minOwnerShare && v <= maxOwnerShare {
 			m.ownerPpm = v
 		}
 	default:

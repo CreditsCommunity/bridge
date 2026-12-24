@@ -766,7 +766,7 @@ type RewardInputs struct {
 // PayoutParts are the Payout payloads of an epoch by the split of spec 5.9.4, as Rewards' Accounting makes them. A
 // closed accounting whose eligible members or parts differ is an error.
 func PayoutParts(acc contracts.Accounting, in RewardInputs) ([]string, error) {
-	if in.OwnerPpm > rwOwnerMax || len(in.Members) > rwPartWallets || acc.Epoch != in.Epoch {
+	if in.OwnerPpm < rwOwnerMin || in.OwnerPpm > rwOwnerMax || len(in.Members) > rwPartWallets || acc.Epoch != in.Epoch {
 		return nil, fmt.Errorf("loops: payout inputs of epoch %d out of range", in.Epoch)
 	}
 	sum := map[[32]byte][2]uint64{}

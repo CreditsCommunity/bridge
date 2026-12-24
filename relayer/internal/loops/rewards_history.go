@@ -48,8 +48,8 @@ const (
 	rwMaxWallets = 64
 	// rwSeqWindow bounds the status seqs remembered.
 	rwSeqWindow     = 4096
-	rwOwnerDefault  = 200_000
-	rwOwnerMax      = 500_000
+	rwOwnerMin      = 500_000 // also the value at the genesis
+	rwOwnerMax      = 800_000
 	rwRaiseDelayMs  = 7 * 86_400_000
 	rwKindParam     = "1"
 	rwCountParts    = "participation."
@@ -170,7 +170,7 @@ type rwStored struct {
 
 func (s *rwState) init() {
 	if s.Owner == 0 && s.Last == (rwAnchor{}) {
-		s.Owner = rwOwnerDefault
+		s.Owner = rwOwnerMin
 	}
 	if s.Joined == nil {
 		s.Joined = map[string]int64{}
@@ -713,7 +713,7 @@ func (s *rwState) runDue(ms int64) {
 func (s *rwState) decideOwner(value string, ms int64) {
 	s.runDue(ms)
 	v, err := units.ParseCS(value)
-	if err != nil || v < 0 || v > rwOwnerMax {
+	if err != nil || v < rwOwnerMin || v > rwOwnerMax {
 		return
 	}
 	s.Raise = nil

@@ -172,7 +172,7 @@ def test_decision_reaches_rewards_and_the_ends_agree(deploy, clock):
     keys, ms, h = govenv.set0(7)
     y = deploy("CsUsdcRewards", govenv.consts_for(h))
     assert y.relay(g.relayer, govenv.genesis_cert(g.signer, ms, h)) == "applied"
-    pid, _ = pass_and_execute(g, "param", "ownerShare", "0.1")
+    pid, _ = pass_and_execute(g, "param", "ownerShare", "0.6")
     assert g.decision(pid)["targets"] == ["Rewards"]
     cert = cert_of(g, pid)
     assert y.relay(g.relayer, cert) in ("applied", f"pending {clock.now + 7 * DAY}")

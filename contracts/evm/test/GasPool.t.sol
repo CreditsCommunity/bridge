@@ -34,13 +34,13 @@ contract GasPoolTest is VaultTestBase {
 
     // ---------------------------------------------------------------- helpers
 
-    /// @dev `_setupSeven`, two deposits with the 0.01 POL fee (gasPool 0.02), `sub` registered by R1's wallet.
+    /// @dev `_setupSeven`, two deposits with the 0.1 POL fee (gasPool 0.2), `sub` registered by R1's wallet.
     function _setupPool() internal {
         _setupSeven();
         vm.warp(T0);
         _deposit(alice, 100 * USDC);
         _deposit(bob, 100 * USDC);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
         _register(1, sub);
     }
 
@@ -140,7 +140,7 @@ contract GasPoolTest is VaultTestBase {
     }
 
     function _defaultGp() internal view returns (GasParams memory) {
-        return _gp(0.01 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether);
+        return _gp(0.1 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether);
     }
 
     function _minDepositData(uint64 nonce, uint256 amount, uint256[] memory by) internal view returns (bytes memory) {
@@ -173,7 +173,7 @@ contract GasPoolTest is VaultTestBase {
         vm.warp(T0);
         _deposit(alice, 100 * USDC);
         _deposit(bob, 100 * USDC);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
         address r1Submitter = makeAddr("r1Submitter");
         _register(1, r1Submitter);
         vm.txGasPrice(40 gwei);
@@ -192,7 +192,7 @@ contract GasPoolTest is VaultTestBase {
         assertFalse(vault.isSigner(keyOf(2)));
         assertGt(refund, 0);
         assertLe(refund, 0.5 ether);
-        assertEq(vault.gasPool(), 0.02 ether - refund);
+        assertEq(vault.gasPool(), 0.2 ether - refund);
         assertEq(address(vault).balance, vault.gasPool());
         assertEq(vault.refundedWindow(), refund);
         emit log_named_uint("refund wei (16.1 step 11)", refund);
@@ -206,7 +206,7 @@ contract GasPoolTest is VaultTestBase {
         uint256 refund = _refundOf(w2, _pauseData(2));
         assertTrue(vault.paused());
         assertGt(refund, 0);
-        assertEq(vault.gasPool(), 0.02 ether - refund);
+        assertEq(vault.gasPool(), 0.2 ether - refund);
         assertEq(address(vault).balance, vault.gasPool());
     }
 
@@ -218,14 +218,14 @@ contract GasPoolTest is VaultTestBase {
 
         assertEq(_refundOf(stranger, data), 0);
         assertEq(vault.signerNonce(), 2);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
 
         vm.prank(sub);
         (bool ok, bytes memory ret) = address(vault).call(data);
         assertFalse(ok);
         assertEq(bytes4(ret), IUsdcVault.BadNonce.selector);
         assertEq(sub.balance, 0);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
     }
 
     function test_Refund_gasPriceCapped() public {
@@ -247,7 +247,7 @@ contract GasPoolTest is VaultTestBase {
         _setupPool();
         _fundPool(1 ether);
         // submitted by this test contract, which is not eligible: no refund
-        _exec(address(this), _gasParamsData(_gp(0.01 ether, 50 ether, 1e13, 500 gwei, 2e13)));
+        _exec(address(this), _gasParamsData(_gp(0.1 ether, 50 ether, 1e13, 500 gwei, 2e13)));
         assertEq(vault.maxRefundPerTx(), 1e13);
         assertEq(vault.maxRefundPerHour(), 2e13);
         vm.txGasPrice(40 gwei);
@@ -301,7 +301,7 @@ contract GasPoolTest is VaultTestBase {
         assertEq(n, 1);
         assertFalse(ok);
         assertEq(vault.signerNonce(), 2);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
         assertEq(vault.refundedWindow(), 0);
         assertEq(address(burn).balance, 0);
 
@@ -315,7 +315,7 @@ contract GasPoolTest is VaultTestBase {
         assertEq(n, 1);
         assertFalse(ok);
         assertEq(vault.signerNonce(), 2);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
         assertEq(vault.refundedWindow(), 0);
         assertEq(address(rev).balance, 0);
         // the receiver burned the stipend (plus the 2,300 added to a value transfer) and no more
@@ -337,7 +337,7 @@ contract GasPoolTest is VaultTestBase {
         assertEq(_refundOf(sub7, _capData(9_000 * USDC, 1_800 * USDC)), 0);
         assertEq(_refundOf(evmWalletOfR(7), _capData(8_000 * USDC, 1_600 * USDC)), 0);
         assertEq(vault.cap(), 8_000 * USDC);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
     }
 
     function test_Refund_appliesToEveryRefundedCall() public {
@@ -362,9 +362,9 @@ contract GasPoolTest is VaultTestBase {
         _setupPool();
         vm.txGasPrice(40 gwei);
         // deposit: the fee is added to the pool, nothing comes back
-        _depositWithFee(sub, 100 * USDC, 0.01 ether);
+        _depositWithFee(sub, 100 * USDC, 0.1 ether);
         assertEq(sub.balance, 0);
-        assertEq(vault.gasPool(), 0.03 ether);
+        assertEq(vault.gasPool(), 0.3 ether);
         // claim
         Claim memory c = Claim(1, 0, alice, 10 * USDC, bytes32(0), address(0));
         _exec(sub, abi.encodeCall(vault.claim, (c, _sigs(VaultHashes.hash(c), _r(1, 2, 3, 4)))));
@@ -377,8 +377,8 @@ contract GasPoolTest is VaultTestBase {
         uint256 w1Before = w1.balance;
         _exec(w1, abi.encodeCall(vault.setSubmitter, (makeAddr("other"))));
         assertEq(w1.balance, w1Before);
-        assertEq(vault.gasPool(), 0.03 ether);
-        assertEq(address(vault).balance, 0.03 ether);
+        assertEq(vault.gasPool(), 0.3 ether);
+        assertEq(address(vault).balance, 0.3 ether);
     }
 
     // ------------------------------------------------------------- submitters
@@ -428,10 +428,10 @@ contract GasPoolTest is VaultTestBase {
     function test_SetGasParams_hardCaps() public {
         _setupSeven();
         _expectAboveCap(_gp(0.1 ether + 1, 50 ether, 0.5 ether, 500 gwei, 2.5 ether), 1);
-        _expectAboveCap(_gp(0.01 ether, 500 ether + 1, 0.5 ether, 500 gwei, 2.5 ether), 2);
-        _expectAboveCap(_gp(0.01 ether, 50 ether, 5 ether + 1, 500 gwei, 2.5 ether), 3);
-        _expectAboveCap(_gp(0.01 ether, 50 ether, 0.5 ether, 5_000 gwei + 1, 2.5 ether), 4);
-        _expectAboveCap(_gp(0.01 ether, 50 ether, 0.5 ether, 500 gwei, 25 ether + 1), 5);
+        _expectAboveCap(_gp(0.1 ether, 500 ether + 1, 0.5 ether, 500 gwei, 2.5 ether), 2);
+        _expectAboveCap(_gp(0.1 ether, 50 ether, 5 ether + 1, 500 gwei, 2.5 ether), 3);
+        _expectAboveCap(_gp(0.1 ether, 50 ether, 0.5 ether, 5_000 gwei + 1, 2.5 ether), 4);
+        _expectAboveCap(_gp(0.1 ether, 50 ether, 0.5 ether, 500 gwei, 25 ether + 1), 5);
         assertEq(vault.nonces(IUsdcVault.MsgKind.GasParams), 0);
 
         GasParams memory g = _gp(0.1 ether, 500 ether, 5 ether, 5_000 gwei, 25 ether);
@@ -446,7 +446,7 @@ contract GasPoolTest is VaultTestBase {
         assertEq(vault.nonces(IUsdcVault.MsgKind.GasParams), 1);
 
         // replay and too few signatures
-        bytes memory replay = _gasParamsData(GasParams(1, 0.01 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether));
+        bytes memory replay = _gasParamsData(GasParams(1, 0.1 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether));
         (bool ok, bytes memory ret) = address(vault).call(replay);
         assertFalse(ok);
         assertEq(bytes4(ret), IUsdcVault.BadNonce.selector);
@@ -459,8 +459,9 @@ contract GasPoolTest is VaultTestBase {
     function test_SetGasParams_depositFeeRangeFollows() public {
         _setupSeven();
         vm.warp(T0);
-        _exec(address(this), _gasParamsData(_gp(0.02 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether)));
-        assertEq(vault.currentGasFee(), 0.02 ether);
+        assertEq(vault.gasFee(), vault.MAX_GAS_FEE()); // the fee at launch is the top: a vote can only lower it
+        _exec(address(this), _gasParamsData(_gp(0.05 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether)));
+        assertEq(vault.currentGasFee(), 0.05 ether);
 
         usdc.mint(alice, 1_000 * USDC);
         vm.deal(alice, 1 ether);
@@ -469,12 +470,23 @@ contract GasPoolTest is VaultTestBase {
         vm.expectRevert(IUsdcVault.GasFeeOutOfRange.selector);
         vault.deposit{value: 0.0001 ether}(100 * USDC, bytes32(uint256(1)), 0);
         vm.expectRevert(IUsdcVault.GasFeeOutOfRange.selector);
-        vault.deposit{value: 0.01 ether}(100 * USDC, bytes32(uint256(1)), 0); // the old fee
+        vault.deposit{value: 0.1 ether}(100 * USDC, bytes32(uint256(1)), 0); // the old fee
         vm.expectRevert(IUsdcVault.GasFeeOutOfRange.selector);
-        vault.deposit{value: 0.02 ether + 1}(100 * USDC, bytes32(uint256(1)), 0);
-        vault.deposit{value: 0.02 ether}(100 * USDC, bytes32(uint256(1)), 0);
+        vault.deposit{value: 0.05 ether + 1}(100 * USDC, bytes32(uint256(1)), 0);
+        vault.deposit{value: 0.05 ether}(100 * USDC, bytes32(uint256(1)), 0);
         vm.stopPrank();
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.05 ether);
+
+        // back to the top, which is inclusive: a deposit with exactly 0.1 POL passes, one unit more does not
+        GasParams memory g = GasParams(2, 0.1 ether, 50 ether, 0.5 ether, 500 gwei, 2.5 ether);
+        _exec(address(this), _gasParamsData(g));
+        assertEq(vault.gasFee(), 0.1 ether);
+        vm.startPrank(alice);
+        vm.expectRevert(IUsdcVault.GasFeeOutOfRange.selector);
+        vault.deposit{value: 0.1 ether + 1}(100 * USDC, bytes32(uint256(1)), 0);
+        vault.deposit{value: 0.1 ether}(100 * USDC, bytes32(uint256(1)), 0);
+        vm.stopPrank();
+        assertEq(vault.gasPool(), 0.15 ether);
     }
 
     // ------------------------------------------------------------ min deposit
@@ -496,8 +508,8 @@ contract GasPoolTest is VaultTestBase {
         vm.startPrank(alice);
         usdc.approve(address(vault), type(uint256).max);
         vm.expectRevert(IUsdcVault.BelowMinDeposit.selector);
-        vault.deposit{value: 0.01 ether}(9e6, bytes32(uint256(1)), 0);
-        vault.deposit{value: 0.01 ether}(10e6, bytes32(uint256(1)), 0);
+        vault.deposit{value: 0.1 ether}(9e6, bytes32(uint256(1)), 0);
+        vault.deposit{value: 0.1 ether}(10e6, bytes32(uint256(1)), 0);
         vm.stopPrank();
 
         MinDeposit memory lo = MinDeposit(2, 0.5e6);

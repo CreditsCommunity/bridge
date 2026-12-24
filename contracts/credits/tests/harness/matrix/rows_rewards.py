@@ -105,7 +105,7 @@ ROWS = [
     Row("Participation", "Rewards(ended-tally)", participation(rwenv.SRC_TALLY), CHECKS),
     Row("Payees", "Rewards(ended-payees)", payees, CHECKS),
     Row("Decision", "Rewards(block)", decision(rwenv.K_BLOCK, "", ""), CHECKS),
-    Row("Decision", "Rewards(param)", decision(rwenv.K_PARAM, "ownerShare", "0.1"), CHECKS),
+    Row("Decision", "Rewards(param)", decision(rwenv.K_PARAM, "ownerShare", "0.5"), CHECKS),
     Row("Decision", "Rewards(admitVersion)", decision(rwenv.K_ADMIT, "2.0.0", ""), CHECKS),
     Row("Decision", "Rewards(retireVersion)", decision(rwenv.K_RETIRE, "2.0.0", ""), CHECKS),
 ]

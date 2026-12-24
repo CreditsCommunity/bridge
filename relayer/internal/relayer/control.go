@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/console"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
 )
 
@@ -14,7 +15,7 @@ func (r *Relayer) serveControl(ctx context.Context) (stop func(), err error) {
 	if path == "" {
 		return func() {}, nil
 	}
-	server, err := control.NewServer(path, control.NewService(r, control.Options{}), os.Getuid(),
+	server, err := control.NewServer(path, byOperator{control.NewService(r, control.Options{})}, os.Getuid(),
 		filepath.Join(r.d.Cfg.Keys.Dir, control.SecretFile))
 	if err != nil {
 		return nil, err
@@ -28,4 +29,34 @@ func (r *Relayer) serveControl(ctx context.Context) (stop func(), err error) {
 		}
 	}()
 	return func() { cancel(); <-done }, nil
+}
+
+// serveConsole serves the operator's web console on control.console_listen; stop ends it and waits for it. A console
+// that cannot start or stops by itself is an alarm, never the end of the relayer.
+func (r *Relayer) serveConsole(ctx context.Context) (stop func()) {
+	cfg := r.d.Cfg.Control
+	if cfg.ConsoleListen == "" {
+		return func() {}
+	}
+	down := func(err error) {
+		r.consoleDown.Store(true)
+		r.log.Error("alarm "+AlarmConsoleDown, "critical", false, "details", err)
+	}
+	server, err := console.New(byOperator{control.NewService(r, control.Options{})}, cfg.ConsoleListen, cfg.ConsoleTokenFile,
+		r.d.Clock)
+	if err != nil {
+		down(err)
+		return func() {}
+	}
+	server.Log = r.log
+	server.OnPanic = func(what string) { r.raise(AlarmConsolePanic, false, what) }
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := server.Serve(ctx); err != nil {
+			down(err)
+		}
+	}()
+	return func() { cancel(); <-done }
 }

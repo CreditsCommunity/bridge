@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.14 (2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.13, 2026-12-24: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.16 (2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -70,6 +70,9 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.16 | 2026-12-24 | Owner decision: the bridge fee, flat 0.05 csUSDC before, is `max(bridgeFee, floor(amount × bridgeFeeRate))` on every deposit and withdrawal, never above the amount and none while blocked. New parameter `bridgeFeeRate` (0.005; vote 0 to 0.01; Token and Mint); `bridgeFee` stays as the minimum. Token's bound of a mint order's fee becomes 2 csUSDC + 1 % of the order (§5.5, §5.5b, §5.9.3, §8.1, §8.2, §8.4, §11, §16.1) |
+| 9.15 | 2026-12-24 | Vault queue, stress findings S1-2 and S1-3 (§6.3, §6.1, §6.4, §9). A queued claim whose payout fails (a recipient Circle has blacklisted, a failed `kind 1` payout) is **set aside**: it reserves nothing, walks skip it and `queueHead` passes it; it stays claimed and is paid by a call that names it. New `executeQueuedFrom(from, count)` pays any entry without a walk over those before it, under the reservation `claim` uses; `executeQueued(count)` is that call from `queueHead`. A queued payout is tried only with 500,000 gas left (`LowGas`). No change to `claim`, the caps, the delay, the pause or any signed message; the vault must be deployed again. Relayers read the queue behind the head too (§7.5). **Deposit fee** (owner, 2026-12-24): `gasFee` is 0.1 POL at launch, the code's top, instead of 0.01 (§11, D13, §16.1); target and refund caps unchanged |
+| 9.14 | 2026-12-24 | Owner decision (replaces the 20 % of D5): `ownerShare` is 0.5 at the genesis and a decision sets it from 0.5 to 0.8, `cap` outside; the delegators get the rest. A raise waits 7 days, a cut applies at once, as before. No other change to the accounting (§5.9.2, §5.9.4, §8.4, §11) |
 | 9.13 | 2026-12-24 | The rule for a rotated signing key, missing so far: the relayer signs again with the present key what its former one signed and is still needed, the same data only (§7.4 step 5, §7.8). No contract, certificate or constant changes |
 | 9.12 | 2026-12-23 | What building the relayer changed. A majority can admit or reject an applicant, and its accepted residual at N = 7 is 300,000 CS, not 200,000 (§3.3 items 3 and 38). Relayer rules: watchdog (§7.5), signer sets with an unbound key, turns, several transactions at once, `post`, derived facts, first-wave mode (§5.14, §7.9, §7.10), `BandDay` for today (§5.7.3), `Payees` as of the epoch's start (§5.9.4), order of the pauses (§8.9). Corrected: the snapshot values (§7.6), the subject of a `reimburse` (§5.9.3), the ways out of a missed status (§5.6.3), the examples of §16. Contract change after all: Registry's `post` takes any type name of 1–32 ASCII letters, not only the types Registry carries (§5.8, §7.10) |
 | 9.11 | 2026-12-22 | **I-4** closed, with a limit (owner, 2026-12-22): in `Normal`, on 8 `Applied` records `applyRelayer` cancels the oldest one that is 3 days past `voteStart`, never listed by an applied `ConditionsDay` and without a passed outcome, else `limit` (§5.8, §14.2 item 4). `getRelayer`/`getRelayers` gain `listed` (0/1). **Rewards** clamps a `Participation` entry's `done` to its `expected` instead of refusing the certificate (§5.9.4). **Bonds** evicts status-only wallet rows on a full table, with a `statusFloor` (§5.6.3). No new method, type or channel |
@@ -250,7 +253,7 @@ values of [§11](#11-parameters).
 | **Free market**, **price band** | Prices are free inside a daily band (decisions D1, D11): an offer cannot be more than 5 % below or 20 % above the reference price, which is the previous day's average price of trades of at least 100 csUSDC between different wallets (D17; at the opening, the conservative price). If no such trade happens for 3 days, the reference falls 5 % a day so the market cannot freeze. Since revision 9.6 the relayers compute each day's band from Exchange's fills and certify it to Exchange (`BandDay`), which checks it against hard ratchet caps. A depositor may also set a maximum price for their own conversion. |
 | **Buyback** | Fees (bridge and swap) buy CS from the lowest asks; the CS go to relayers and their delegators. |
 | **Epoch**, **slot** | The reward period (7 days) and its hours (168 slots); each slot spends at most 1/168 of the epoch's fund, sent by Token to Exchange as a slice. |
-| **Owner share** | 20 % of a relayer's reward to its CS return address (D15); the rest to its delegators pro rata (the 16 largest, owner decision 2026-12-10). |
+| **Owner share** | At least 50 % of a relayer's reward (`ownerShare`, 50 % to 80 %, [§11](#11-parameters)) to its CS return address (D15); the rest to its delegators pro rata (the 16 largest, owner decision 2026-12-10). |
 | **`csClaimable`** | CS that Exchange owes to a wallet (bought CS, conversions, rewards, cancelled asks); the wallet takes them with `claimCs`. Bonds pays bonds and reserve directly. |
 | **Return address** | Where a contract sends a wallet's CS: Bonds sends bonds and reserve payouts to the relayer's `csReturn`; Exchange delivers claims to the claim's own wallet (no settable return addresses since revision 9.1). Emitted transfers carry no memo. |
 
@@ -2095,7 +2098,7 @@ so the users' window is unchanged and also holds against a coalition that bypass
 
 | Kind | Key / value | Pass | Targets | In the target |
 |---|---|---|---|---|
-| `param` | a parameter key / decimal | majority; two thirds for `minWithdrawal` | the contract that holds the key ([§11](#11-parameters)); `ownerShare` in Rewards | 7 days; Rewards: a raise of `ownerShare` 7 days, a cut at once |
+| `param` | a parameter key / decimal | majority; two thirds for `minWithdrawal` | the contract that holds the key ([§11](#11-parameters)); `ownerShare` in Rewards | 7 days; Rewards: `ownerShare` from 0.5 to 0.8, a raise 7 days, a cut at once |
 | `admitVersion`, `retireVersion` | version | majority | Registry, Attest, Tally, Rewards | at once; a retired version stays valid 14 days |
 | `price` | conservative price | majority | none on Credits since revision 9.6: an input of the relayers' `BandDay` | relayers apply a lowering at once, a raise from 7 days after execution, ×2 at most, one raise per 7 days |
 | `cap` | `cap\|dailyCap` | two thirds (D20) | none on Credits: `getApproved` for the vault's `Cap` | — |
@@ -2202,7 +2205,7 @@ end with what arrived (at least one source; the answer `time: not ready` before)
 - **low participation**: `done` below 50 % of `expected` over this and the previous closed epoch → the participation flag
   (`RelayerFlag` reason 1), level-triggered, never refusing a call; cleared on measured recovery.
 
-**`ownerShare`** (`param`, majority): a **raise waits 7 days**, a cut applies at once; it is a decimal with 6 decimals and
+**`ownerShare`** (`param`, majority): 0.5 at the genesis, from 0.5 to 0.8, both included (`cap` outside); a **raise waits 7 days**, a cut applies at once; it is a decimal with 6 decimals and
 the `block` key and value are not forced empty. Voter and relayer votes use a 16-byte wallet prefix in Tally's state (a collision
 needs a second preimage).
 
@@ -2553,7 +2556,7 @@ refer to).
 | `nextDepositId` | Sequential |
 | `userUsdc` | User funds: deposits − claims − migrations |
 | `claimed[uint64]` | Withdrawal ids paid or queued |
-| `queue` | FIFO of queued claims `(id, to, amount, kind, creditsTo, fallback, unlockTime)` |
+| `queue` | FIFO of queued claims `(id, to, amount, kind, creditsTo, fallback, unlockTime)`, from `queueHead` to `queueTail`. Behind `queueHead` every entry is paid or set aside (`unlockTime` = 2⁶⁴ − 1, not `paid`: its payout failed, §6.3) |
 | `cap`, `pendingCap`, `pendingCapTime` | Vault cap on `userUsdc` |
 | `dailyCap`, `pendingDailyCap`, `pendingDailyCapTime` | Rolling 24-h claim cap |
 | `window` | Claims of the last 24 h, as 24 hourly buckets (L4): an amount counts for 23 to 24 hours, so up to about 2 × `dailyCap` can be paid within 24 h across a boundary ([§3.3](#33-what-is-not-protected)) |
@@ -2617,7 +2620,7 @@ duplicates; every signer MUST be in the current signer set.
 |---|---|---|
 | `deposit(amount, creditsTo, maxCsPrice)` payable | user | `maxCsPrice` is `uint64` in units of 10⁻⁶ csUSDC per CS, 0 = no limit, **at most 10¹²** (`MAX_CS_PRICE`, Credits' `Amt.MAX_PRICE` of 1,000,000 csUSDC per CS; above it `MaxPriceTooHigh`, revision 9.10, C-1: Credits cannot represent it and one such deposit would strand every later mint). `currentGasFee() ≤ msg.value ≤ gasFee` (`currentGasFee()` is `gasFee`, or 0 while `gasPool ≥ gasPoolTarget`), else revert; all of it is added to `gasPool` (D13, F5). The deposit page sends `gasFee` unless the pool is at least 1.5 × the target. Not paused, not `withdrawOnly`; `signers.length ≥ 3` (L5); `amount` > 0 and ≥ `minDeposit`; `creditsTo ≠ 0`; `userUsdc + amount ≤ cap`. Pulls USDC measuring the balance delta. Emits `Deposit(id, from, amount, creditsTo, maxCsPrice)` |
 | `claim(Claim, sigs)` | anyone | **While fully paused** (D9): refused. **While paused** (D2, N2): paid only if `kind = 0`, `amount < delayThreshold`, the H3 test passes (a whitelist majority among the signatures, or `undelayedWindow + amount ≤ delayThreshold`) and the rolling daily cap allows it; otherwise the call reverts, is not queued and does not mark `claimed`; both windows are updated as in normal mode. **Not paused:** not claimed; `threshold()` valid signatures; `kind 1` rules below. If the rolling daily cap would be exceeded, the claim is queued (M4) instead of reverting. A direct claim is paid only if, after it, the window still leaves room for the oldest unlocked queued claim (`window + amount + head ≤ dailyCap`); otherwise it is queued behind it (F10). If the signatures include fewer than `floor(W/2)+1` whitelisted signers (`W` = whitelisted members of the signer set; `W = 0` always counts as fewer) and `undelayedWindow + amount > delayThreshold`, it is queued for 24 h (H3). Else paid. Marks `claimed[id]`. An id already claimed (paid or queued) reverts `AlreadyClaimed` in every mode, paused included (not `PausedClaimRefused`), and changes nothing |
-| `executeQueued(count)` | anyone | Not paused; walks at most `count` entries of the queue from `queueHead` in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap; the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty and nothing is reserved. One entry never makes the call revert: a queued payout uses a non-reverting transfer, and a refused one (for example to a recipient Circle has blacklisted) or a failed `kind 1` payout is undone exactly, emits `QueuedClaimFailed`, reserves nothing, keeps its place and is retried by later calls. An entry above `userUsdc` (reachable only once I1 is broken, when relayers pause) reserves nothing and is skipped, so FIFO is not kept in an insolvent vault. `queueHead` then advances over the leading paid entries. Returns how many it paid |
+| `executeQueued(count)`, `executeQueuedFrom(from, count)` | anyone | Not paused. `executeQueued(count)` is `executeQueuedFrom(queueHead, count)`. Walks at most `count` entries of the queue from index `from` in FIFO order and pays each claim whose unlock time has passed and that fits in the rolling daily cap. Any entry is so paid without a walk over the entries before it, whatever they are (revision 9.15, S1-3): before the walk, the oldest unlocked unpaid claim among the first 16 entries from `queueHead` (`RESERVE_SCAN`) reserves its amount, as it does in `claim`, until the walk reaches it. In the walk the oldest unlocked claim that does not fit yet keeps its place and reserves its amount: later claims are paid only if they leave room for it (F10); a claim above `dailyCap` (only possible if the cap was lowered after the burn) is paid when the rolling window is otherwise empty and nothing is reserved. One entry never makes the call revert: a queued payout uses a non-reverting transfer, and a refused one (for example to a recipient Circle has blacklisted) or a failed `kind 1` payout is undone exactly, emits `QueuedClaimFailed` and **sets the entry aside** (`unlockTime` = 2⁶⁴ − 1, not `paid`; revision 9.15, S1-2 and S1-3). An entry set aside has left the FIFO order: it reserves nothing, in `claim` too, a walk skips it and `queueHead` passes it, so it holds back nobody. It stays claimed and is not lost: a call that names it as `from`, or that starts behind `queueHead` and reaches it, tries it again under the same cap and reservation, and it is paid, once, when the token accepts it. A payout is tried only while at least 500,000 gas is left (`PAYOUT_GAS`), else the call reverts `LowGas`: nobody can have a good entry set aside by sending too little gas for its transfer. An entry above `userUsdc` (reachable only once I1 is broken, when relayers pause) reserves nothing and is skipped, so FIFO is not kept in an insolvent vault. When `from ≤ queueHead`, `queueHead` then advances over the leading paid and set-aside entries among those examined. Returns how many it paid. Limits: a refused entry reserves like any other until its first payout is tried, which needs room in the window (for an entry of `dailyCap`, an empty window: up to 24 hours in which later claims are queued, not refused); the reservation looks at 16 entries, so 16 locked entries at the head switch it off until they unlock, as before |
 | `updateSigners(SignerSet, sigs)` | anyone | a **majority** (`signers.length / 2 + 1`, not `threshold()`: revision 9.10, C-3) of the current signers; `nonce = signerNonce + 1`; new set of at least 2 signers (with 1, every threshold action would be locked for ever, since `threshold()` is at least 2), sorted, ≤ 64, with a node wallet and a Polygon wallet per signer; updates `nodeWalletOf`, `signerOf` and `evmWalletOf`; sets `removedAt[nodeWallet]` only for a node wallet with no key left in the new set and clears it for one that is re-added (F3, F11); `foundersToAdd` only while not `foundersFrozen`, each in the new set (once frozen it must be empty); `freezeFounders` sets `foundersFrozen`, and `true` on an already frozen vault is a no-op (Credits sends it on every set from nonce 1). Founders are signer keys: a founder that rotates its key after the freeze stops counting as a founder, on both chains. Founders leave the founder set only by their own `FounderRemoval` or a matured removal. A key, once bound to a node wallet in `nodeWalletOf`, can never be bound to another |
 | `requestFounderRemoval(FounderRemoval, sigs)` | anyone | Signed by the founder alone: immediate. Signed by `threshold()` instead: effective after 30 days unless cancelled |
 | `cancelFounderRemoval(FounderRemovalCancel, sigs)` | anyone | A majority of `foundersInSet()`; cancels a pending threshold removal |
@@ -2643,9 +2646,9 @@ target pulls nothing (paused, refusing, reverting), it is paid to `fallback` as 
 relayers and the claim page hold `kind 1` claims until `migrationTime()`
 ([§8.10](#810-permanent-block-migration-and-end-of-life)). A payout that fails (a partial pull
 reverts `MigrationPartialPull`, or the fallback transfer is refused) never makes the call revert: a
-direct claim is queued (`firstSeen` = now) and returns `Queued`; a queued one stays queued with
-`QueuedClaimFailed`; `executeQueued` retries it, and it is paid to `fallback` once 30 days have
-passed since it was queued. Every claim's `to`, and a `kind 1` claim's `fallback`, is never zero,
+direct claim is queued (`firstSeen` = now) and returns `Queued`; a queued one is set aside with
+`QueuedClaimFailed` like any failed queued payout; a call of `executeQueuedFrom` that names it retries it, and it is
+paid to `fallback` once 30 days have passed since it was queued. Every claim's `to`, and a `kind 1` claim's `fallback`, is never zero,
 the vault or the USDC token, and a `kind 1` `creditsTo` is never zero: such a claim reverts
 `BadClaim` for ever, so Token refuses these addresses before burning ([§5.5.4](#554-burn-requests-and-migration)). The new vault's `depositFromMigration` MUST
 accept calls only from its registered predecessor and MUST pull the USDC with `transferFrom`
@@ -2655,7 +2658,7 @@ measuring the balance delta (M9).
 uint64 maxCsPrice)`; `Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256
 amount)` when paid (for `kind 1`, `to` is the actual recipient: the target or the fallback); `ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime,
 bool delayed)`; `QueuedClaimPaid(uint256 indexed index, uint64 indexed withdrawalId)`;
-`QueuedClaimFailed(uint256 indexed index, uint64 indexed withdrawalId)` (a queued payout refused, retried later);
+`QueuedClaimFailed(uint256 indexed index, uint64 indexed withdrawalId)` (a queued payout failed: the entry is set aside, or stays so);
 `MigratedToTarget`, `MigrationFallbackPaid`; `SignersUpdated`, `PauseApplied`, `Unpaused`,
 `CapSet`, `VaultBlocked`, `MigrationSet`, `MinDepositSet`, `SubmitterSet`, `Refunded`. A claim's
 `creditsTo` and `fallback` are not in `Claimed`: readers take them from `queued(index)`, from the
@@ -2664,9 +2667,11 @@ call data or from the migration events. Views the relayers read: `signers()`, `s
 `pauseNonces(address)`, `userUsdc()`, `nextDepositId()`, `cap()`, `dailyCap()`, `minDeposit()`,
 `withdrawOnly()`, `blockedDepositId()`, `claimed(uint64)`, `queueHead()`, `queueTail()`,
 `queued(uint256)`, `paused()`, `isFullyPaused()`, `domainSeparator()`, `hashTypedData(bytes32)`,
-`gasPool()`. `claim` returns a `ClaimOutcome`; `executeQueued(count)` returns how many it paid.
+`gasPool()`. `claim` returns a `ClaimOutcome`; `executeQueued(count)` and `executeQueuedFrom(from, count)` return how many
+they paid. A reader of the queue reads behind `queueHead` as well: an entry set aside there is still unpaid (the relayers' watchdog
+compares every entry once, at its index, and a bad one again while it is unpaid, [§7.5](#75-watchdog-every-cycle)).
 
-No function transfers user USDC except `claim`/`executeQueued`. The vault holds no bond and no slash reserve (D18).
+No function transfers user USDC except `claim`/`executeQueued`/`executeQueuedFrom`. The vault holds no bond and no slash reserve (D18).
 
 **Gas pool (D13).** The submitter (`msg.sender`) of a call that applies a signed update is
 refunded from `gasPool` at the end of the call, only if it is a relayer's Polygon wallet or the
@@ -2684,13 +2689,13 @@ is accepted: only an eligible relayer's submitter is refunded, and the excess is
 `maxRefundPerTx` per call and `maxRefundPerHour` per clock hour (`refundedWindow` is one fixed
 hourly bucket, [§6.1](#61-state)). Measured on Polygon Amoy on 2026-12-09 at 60 gwei: a `pause` was
 refunded 0.014736 POL (245,600 gas) and an `unpause` 0.0092412 POL (154,020 gas).
-User calls (`deposit`, `claim`, `executeQueued`) and `setSubmitter` are not refunded. The vault rejects plain POL transfers (`receive` reverts). `gasPool` is an internal counter:
+User calls (`deposit`, `claim`, `executeQueued`, `executeQueuedFrom`) and `setSubmitter` are not refunded. The vault rejects plain POL transfers (`receive` reverts). `gasPool` is an internal counter:
 refunds are paid from it only, and `address(this).balance ≥ gasPool` (POL forced in by
 `selfdestruct` stays unreachable, harmlessly; F14).
 
 ### 6.4 Reentrancy and tokens
 
-Native USDC on Polygon (`0x3c49…3359`) is an upgradeable proxy controlled by Circle, which can blacklist addresses (the vault included) and pause transfers; it has no transfer fee and no callbacks. The vault still uses
+Native USDC on Polygon (`0x3c49…3359`) is an upgradeable proxy controlled by Circle, which can blacklist addresses (the vault included) and pause transfers; it has no transfer fee and no callbacks. A queued claim to a blacklisted recipient is set aside ([§6.3](#63-methods)); so is every queued claim somebody tries while Circle has paused all transfers, and each is then paid by a call that starts behind `queueHead`. The vault still uses
 `nonReentrant` on every external function that moves tokens, and checks balance deltas on
 deposits.
 
@@ -3284,7 +3289,7 @@ operator console, and re-send the certificates a target is missing. No order of 
 6. **Participation** (underspecified 6) = mint signatures within 10 minutes of the mint, digests,
    condition attestations for open applications and active relayers (N5), and participation reports (finding
    2), over the number expected of each; an epoch without deposits counts the others only.
-7. Each share: `ownerShare` (20 %) to `csReturn` (D15), the rest to the payees certified for that epoch pro
+7. Each share: `ownerShare` (50 % at the genesis, at least 50 %) to `csReturn` (D15), the rest to the payees certified for that epoch pro
    rata; parts below 0.001 CS merged into `csReturn`'s. Paid as `Payout` parts to claims in Exchange.
 8. Whatever the slices did not spend stays in the fund for the next epoch.
 
@@ -3501,6 +3506,7 @@ false alarm never locks users out.
 | Exchange addresses | Emitted CS carry no memo; Exchange delivers CS only to the claim's own wallet, so a user never names an exchange deposit address there; `csReturn` warnings in the relayer console |
 | `csReturn` is a contract | Bonds' emitted transfer fails, the call fails and the bond stays; the operator sets another `csReturn` with `bindUpdate` |
 | Daily cap reached | Claims are queued in order, not reverted (M4); the oldest unlocked claim reserves its room, so later or direct claims cannot starve it (F10) |
+| Queued claim to an address USDC refuses | Its payout fails once, it is set aside and holds back nobody; many of them cost whoever walks the queue one failed transfer each, once, and a claim behind them is paid by its index at a fixed cost (`executeQueuedFrom`); the claim stays payable if Circle frees the address (revision 9.15) |
 | Polygon wallet key lost | The relayer can no longer leave or change `csReturn`, so its CS bond stays locked while it remains a relayer; refunds to that wallet are lost (F15) |
 | Two pausers below `T` at `N = 4` or `5` | Full pause for at most 72 hours, then back to the single-level pause where small withdrawals continue (D16); renewing it needs a third distinct relayer |
 | Executor timeout | Bounded state and work ([§5.11](#511-bounded-state-and-work)) |
@@ -3556,7 +3562,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
    throws).
 5. **Token:** `Σ balances (EXCHANGE included) + buybackFund + usdcDust = totalSupply` exactly (D24).
 6. `USDC balance of vault ≥ userUsdc`; the vault holds no bond and no reserve in USDC (D18).
-7. User USDC leaves the vault only through `claim`/`executeQueued`.
+7. User USDC leaves the vault only through `claim`/`executeQueued`/`executeQueuedFrom`.
 8. `T ≥ 2` on the vault and in every copy; every governable parameter is within its hard cap in the
    contract that holds it.
 9. Once `foundersFrozen`, the founder set only shrinks.
@@ -3693,7 +3699,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | `bridgeFee` (the minimum) | 0.05 csUSDC | vote | ≤ 1 csUSDC |
 | `bridgeFeeRate` | 0.005 (0.5 %) | vote (majority; a raise waits 7 days, a cut applies at once) | 0 to 0.01, at most 6 decimals |
 | Swap fee | 0.1 % (taker) | vote | ≤ 1 % |
-| Gas fee on deposits (D13) | 0.01 POL, 0 while the pool ≥ target; a deposit may send between the current fee and `gasFee` (F5); rationale: a fifth of a typical update's gas, so 5,000 deposits fill the target | vote, then `GasParams` | ≤ 0.1 POL |
+| Gas fee on deposits (D13) | 0.1 POL at launch (owner, 2026-12-24; 0.01 POL before), 0 while the pool ≥ target; a deposit may send between the current fee and `gasFee` (F5); rationale: about two typical updates' gas, so 500 deposits fill the target, and the pool, which pays the relayers' gas for the vault, is full early; it is the code's top, which is inclusive, so a vote can only lower it | vote, then `GasParams` | ≤ 0.1 POL |
 | Gas pool target | 50 POL; rationale: about 1,000 vault updates at a typical 0.05 POL each | vote | ≤ 500 POL |
 | Refund caps | 0.5 POL per call (covers 1,000,000 gas at 500 gwei), 2.5 POL per hour (about five worst-case updates), gas price ≤ 500 gwei (Polygon PoS usually runs at tens to a few hundred gwei); only registered submitters; stipend 50,000 gas (F6) | vote | ≤ 5 POL, ≤ 25 POL, ≤ 5,000 gwei |
 | Submit delay of relayers | vault updates: random 0–120 s; certificates to Credits: turns of 15 s ([§7.10](#710-certificates-and-relays)) | relayer software | — |
@@ -3703,7 +3709,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Conversion at mint | 2 %, min 1, max 20 csUSDC (Mint) | vote | rate ≤ 10 %, max ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (also Token's and Exchange's per-credit cap since revision 9.6) |
 | Order limits | asks only (Q1): min 10 CS; ≤ 20 per wallet; ≤ 1,000 open asks, 1,100 records; a better ask evicts the worst of a full book (Task 12) | code | — |
 | Reward epoch / participation | 7 days / 80 % | code | — |
-| Owner share of rewards | 20 % | vote | ≤ 50 % |
+| Owner share of rewards | 50 % | vote | 50 % to 80 % |
 | Paid delegators per relayer | 16 (owner decision 2026-12-10; revision 8 said 100) | code | — |
 | Digest period / divergence rule | 1 hour / 3 in 24 | code | — |
 | Orphan rule | > 3 in 7 days → `Inactive` | code | — |
@@ -4022,7 +4028,7 @@ These need a decision by the project owner. Until then the text follows the curr
 | D10 | Bootstrap protection (N6) | **Decided 2026-11-06: (a).** Operational defence only (publish the Credits address after the link, with the founders' node wallets; `activateBootstrap` callable only by an applicant). Owner's assessment: a takeover needs several strangers with 1M CS (500,000 CS since D18) of one-year delegations each and gains nothing, so it is not expected; if it happens, the project redeploys and no user funds are at risk | — | — |
 | D11 | Price band (owner's proposal, 2026-11-06) | **Decided 2026-11-06.** Asks and bids within −5 % / +20 % of a daily reference price (previous day's VWAP of fills ≥ 100 csUSDC; the conservative price at the opening); anti-freeze decay after 3 idle days; all configurable by vote within hard caps ([§5.9](#573-asks-and-band)). Refines D1: free market inside the band | — | — |
 | D12 | Return of a relayer's USDC bond (owner, 2026-11-06) | **Decided 2026-11-06.** The Polygon return address is fixed when the bond is first paid; after leaving, the bond is released with the relayers' signatures from 30 days, or by the relayer alone with `reclaimBond` from 60 days if no slash reached the vault. *Superseded by D18 (2026-12-08): there is no USDC bond; `depositBond`, `releaseBond`, `reclaimBond` and `slashBond` are removed.* | — | — |
-| D13 | Gas for vault updates (owner, 2026-11-06) | **Decided 2026-11-06.** A small POL fee on deposits (0.01 POL, 0 while the pool holds 50 POL; originally 0.0001 BNB and 0.05 BNB on BSC, converted by D23) fills a gas pool in the vault that refunds whoever submits a signed update; relayers submit automatically after a random delay; no USDC→POL conversion in the vault (a DEX call would add attack surface, sandwich risk and a dependency) ([§6.3](#63-methods)) | — | — |
+| D13 | Gas for vault updates (owner, 2026-11-06) | **Decided 2026-11-06; fee changed 2026-12-24.** A small POL fee on deposits (0.1 POL at launch by the owner's decision of 2026-12-24, the top the code allows, so that a vote can only lower it; 0.01 POL before; 0 while the pool holds 50 POL; originally 0.0001 BNB and 0.05 BNB on BSC, converted by D23) fills a gas pool in the vault that refunds whoever submits a signed update; relayers submit automatically after a random delay; no USDC→POL conversion in the vault (a DEX call would add attack surface, sandwich risk and a dependency) ([§6.3](#63-methods)) | — | — |
 | D14 | Relayer wallets (owner, 2026-11-06) | **Decided 2026-11-06.** Two wallets per relayer: the node wallet on Credits (bond, delegations, Credits transactions, rewards) and a Polygon wallet (POL, USDC bond, refunds, bond return; *the USDC bond is removed by D18*); the software generates a Polygon signing key with no funds; the three are bound by `Bind` signatures the Credits contract verifies; no separate operator or owner wallet ([§4.1](#41-identities-of-a-relayer), [§7.8](#78-keys)) | — | — |
 | D15 | Node wallet is a hot key (F1, third review) | **Decided 2026-11-06: (A).** A Credits `csReturn` address is part of `Bind`, signed by the cold Polygon wallet; the CS bond and the owner share of rewards are credited there; `setRelayerReturn` and `leave` need a Polygon-wallet signature with the next `bindNonce`; a successful appeal returns the bond to `csReturn` ([§4.1](#41-identities-of-a-relayer), [§3.2](#32-what-is-protected)) | — | — |
 | D16 | Expiry of a full pause (F4, third review) | **Decided 2026-11-06: (A).** A full pause started by a second pauser lasts at most 72 hours, then falls back to the single-level pause of D2 unless a third distinct relayer renews it (counting as its one pause per 7 days); the `mint-mismatch` full pause is unchanged ([§8.9](#89-pause-and-unpause)) | — | — |
@@ -4534,12 +4540,12 @@ must lie between 0.019 and 0.024.
 | Step | What happens | USDC (Polygon) | csUSDC (Credits) | CS (Credits) |
 |---|---|---|---|---|
 | 1 | Bob sends 50,000 CS to Exchange with the note `ask\|0.020` | — | — | Bob → Exchange escrow: 50,000 |
-| 2 | Alice calls `deposit(100 USDC, her Credits wallet)` on the vault and adds the gas fee of 0.01 POL: deposit id 0 | Alice → vault: 100; Alice → gas pool: 0.01 POL | — | — |
+| 2 | Alice calls `deposit(100 USDC, her Credits wallet)` on the vault and adds the gas fee of 0.1 POL: deposit id 0 | Alice → vault: 100; Alice → gas pool: 0.1 POL | — | — |
 | 3 | R1 and R2 read deposit 0 in a finalized block and sign `Mint`. R3 is offline. Two signatures = `T`: R1 submits `mint` to Mint, which records mint order 0; 10 blocks later R1 and R2 sign the `MintOrder` and R2 relays it to Token | — | 100 minted: 0.502 fee (bridge fee 0.5 and the conversion's swap fee) → fund; 1.988 → `EXCHANGE` (conversion credit); 97.51 → Alice | — |
 | 3a | R2 relays the conversion credit; Exchange buys from Bob's ask at 0.020; the debits are relayed back to Token | — | `EXCHANGE` → Bob ≈ 1.988 | escrow → Alice (claimable in Exchange): ≈ 99.40 |
 | 4 | R3 comes back and sends its signature to Mint with `reportMintSigs`: it counts for participation, nothing else happens | — | — | — |
 | 5 | Alice calls `claimCs()` on Exchange: she now has CS to pay Credits fees | — | — | Exchange → Alice's wallet: ≈ 99.40 |
-| 6 | Carol deposits 500 USDC (id 1) with the 0.01 POL gas fee; R2 and R3 sign, the mint and the conversion are relayed | Carol → vault: 500; Carol → gas pool: 0.01 POL | 500 minted: 2.5 → fund, ≈ 9.94 → Bob, ≈ 0.01 → fund, 487.55 → Carol | escrow → Carol: ≈ 497.00 |
+| 6 | Carol deposits 500 USDC (id 1) with the 0.1 POL gas fee; R2 and R3 sign, the mint and the conversion are relayed | Carol → vault: 500; Carol → gas pool: 0.1 POL | 500 minted: 2.5 → fund, ≈ 9.94 → Bob, ≈ 0.01 → fund, 487.55 → Carol | escrow → Carol: ≈ 497.00 |
 | 7 | Carol calls `toExchange(200.20, 0.020)` on Token; the credit is relayed; Exchange takes 10,000 CS of Bob's ask; the debits are relayed | — | Carol → `EXCHANGE`: 200.20; then → Bob: 200; → fund: 0.20 | escrow → Carol (claimable): 10,000 |
 | 8 | Bob calls `burnForEvm(200, 0xBob)` on Token: burn request id 0; R1 relays it to Custody as withdrawal record 0 | — | 1.00 → fund; 199.00 burned | — |
 | 9 | Once the Custody record is 10 blocks deep (≈ 13 s), R1 and R3 sign `Claim(id 0, 0xBob, 199.00)` and publish the signatures | — | — | — |
@@ -4551,7 +4557,7 @@ must lie between 0.019 and 0.024.
 | Who | USDC (Polygon) | csUSDC | CS |
 |---|---|---|---|
 | Vault (users' USDC) | 401.00 | — | — |
-| Vault gas pool | ≈ 0.0065 POL | — | — |
+| Vault gas pool | ≈ 0.1865 POL | — | — |
 | Alice | — | ≈ 97.51 | ≈ 99.40 |
 | Carol | — | ≈ 287.35 | ≈ 10,496.99 |
 | Bob | +199.00 | ≈ 11.93 | ask left: ≈ 39,403.61 in escrow |
@@ -4566,11 +4572,11 @@ a slice, which buys from the lowest asks, here Bob's. With a fund of 4.21
 csUSDC it buys ≈ 210 CS over the week, as long as Bob's ask stays inside the band: from the third day without a qualifying trade the
 reference falls 5 % a day, and once the ceiling is below 0.020 the slices no longer reach the ask. Rewards' accounting gives ≈ 70 CS to each relayer that took part
 in at least 80 % of the work: R1, R2 and R3 (R3 missed one deposit out of two, but its late
-signature and its hourly digests count); the shares are paid as claims in Exchange. Each share goes 20 % to the relayer's owner and 80 % to
+signature and its hourly digests count); the shares are paid as claims in Exchange. Each share goes 50 % to the relayer's owner and 50 % to
 its delegators in proportion to their delegation. With more traffic the same rule gives
 proportionally more.
 
-**What each actor needed.** Alice and Carol: POL for the Polygon gas of `deposit` and the 0.01 POL gas fee; no CS beforehand,
+**What each actor needed.** Alice and Carol: POL for the Polygon gas of `deposit` and the 0.1 POL gas fee; no CS beforehand,
 the conversion gave them some. Bob: CS for his ask and his burn, POL for the `claim`. Relayers: a
 little CS for each relay they submit (≈ 0.02 CS), nothing for signatures.
 

@@ -20,7 +20,7 @@ def test_kinds_and_refusals(deploy, clock):
     y.refused_cert(y.decision(4, K_ADMIT, "2.0.0", "x", seq=3), "mismatch")
     y.refused_cert(y.decision(5, K_ADMIT, "bad version"), "version")
     y.refused_cert(y.decision(6, K_ADMIT, "3.0.0", signers=list(range(7))), "signature")        # T, not a majority
-    y.refused_cert(y.decision(7, K_PARAM, "ownerShare", "0.1"), "state")                         # Rewards' kind, not Tally's
+    y.refused_cert(y.decision(7, K_PARAM, "ownerShare", "0.6"), "state")                         # Rewards' kind, not Tally's
     y.refused_cert(y.decision(8, 7, "minDeposit", "6"), "state")
     assert y.decide(9, K_RETIRE, "2.0.0") == "applied"
     y.refused_cert(y.decision(10, K_RETIRE, "2.0.0", seq=2), "state")                           # already retiring

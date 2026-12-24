@@ -127,30 +127,30 @@ def test_eligible_member_whole_epoch_80_percent(deploy, clock):
     assert sum(got.values()) == 12 * (PPB // 12) < PPB                   # the remainder is nobody's
 
 
-def test_owner_share_snapshot_20_percent_to_csreturn_from_status(deploy, clock):
-    """Each share: ownerShare (20 %, the value of the close) to the csReturn of the relayer's RelayerStatus; a decision that
+def test_owner_share_snapshot_50_percent_to_csreturn_from_status(deploy, clock):
+    """Each share: ownerShare (50 %, the value of the close) to the csReturn of the relayer's RelayerStatus; a decision that
     raises it is held 7 days and changes nothing already recorded; the rest pro rata to the payees."""
     y = setup(deploy, clock)
     y.epoch_end(0)
     y.full()
-    assert y.decide(1, K_PARAM, "ownerShare", "0.4").startswith("pending ")         # more to the owners: held 7 days
-    assert y.params()["ownerShare"] == "0.200000"
+    assert y.decide(1, K_PARAM, "ownerShare", "0.6").startswith("pending ")         # more to the owners: held 7 days
+    assert y.params()["ownerShare"] == "0.500000"
     a, b = by_key([wallet(1), wallet(2)])
     assert y.payees(0, 0, [(a, 300), (b, 100)]) == "applied"
     assert y.close(0) == "done"
     got = y.payout_map(0)
     share = PPB // 14                                                    # 71,428,571
-    owner = share * 200_000 // 1_000_000                                 # 14,285,714
+    owner = share * 500_000 // 1_000_000                                 # 35,714,285
     rest = share - owner
     pa, pb = rest * 300 // 400, rest * 100 // 400
     assert got[cm.b58(a)] == pa and got[cm.b58(b)] == pb
     assert got[cs(0)] == share - pa - pb                                 # owner share and the rounding
     assert all(got[cs(i)] == share for i in range(1, 14))
     assert sum(got.values()) == 14 * share
-    # after 7 days the 0.4 is in force; the epoch recorded keeps its 20 %
+    # after 7 days the 0.6 is in force; the epoch recorded keeps its 50 %
     clock.advance(days=7)
     y.tick()
-    assert y.params()["ownerShare"] == "0.400000"
+    assert y.params()["ownerShare"] == "0.600000"
     assert y.payout_map(0)[cs(0)] == got[cs(0)]
 
 
@@ -164,7 +164,7 @@ def test_payees_pro_rata(deploy, clock):
     assert y.close(0) == "done"
     got = y.payout_map(0)
     share = PPB // 14
-    rest = share - share * 200_000 // 1_000_000
+    rest = share - share * 500_000 // 1_000_000
     parts = [rest * 5 // 9, rest * 3 // 9, rest * 1 // 9]
     for w, p in zip(ws, parts):
         assert got[cm.b58(w)] == p
@@ -213,7 +213,7 @@ def test_small_parts_merge_into_csreturn(deploy, clock):
     z = setup(deploy, clock)
     z.epoch_end(0)
     z.full()
-    rest = share - share * 200_000 // 1_000_000                          # 57,142,857
+    rest = share - share * 500_000 // 1_000_000                          # 57,142,857
     a_amt = 1
     b_amt = 57                                                           # rest x 1 / 58 = 985,221: below
     ws = sorted([wallet(3), wallet(4)])
@@ -335,21 +335,27 @@ def test_participation_flag_waits_for_room(deploy, clock):
 
 # ---- decisions: ownerShare, versions, block ----------------------------------------------------------------
 
-def test_owner_share_cap_50(deploy, clock):
-    """ownerShare is at most 50 % (`cap`), a decimal of at most 6 decimals (`mismatch`); a raise is held 7 days, a cut
-    applies at once; another contract's key is `state`."""
+def test_owner_share_from_50_to_80(deploy, clock):
+    """ownerShare is from 50 % to 80 %, both included (`cap` outside), a decimal of at most 6 decimals (`mismatch`); a raise
+    is held 7 days, a cut applies at once; another contract's key is `state`."""
     y = setup(deploy, clock)
-    for bad, prefix in (("0.500001", "cap"), ("0.51", "cap"), ("1", "cap"), ("0,3", "mismatch"), ("0.1234567", "mismatch"), ("", "mismatch")):
+    for bad, prefix in (("0.800001", "cap"), ("0.81", "cap"), ("1", "cap"), ("0.499999", "cap"), ("0", "cap"),
+                        ("0,3", "mismatch"), ("0.1234567", "mismatch"), ("", "mismatch")):
         y.refused_cert(y.decision(10, K_PARAM, "ownerShare", bad), prefix)
     y.refused_cert(y.decision(11, K_PARAM, "delegationMin", "600000"), "state")
-    d = y.decision(12, K_PARAM, "ownerShare", "0.5")
+    d = y.decision(12, K_PARAM, "ownerShare", "0.8")
     assert y.c.relay(y.relayer, d).startswith("pending ")
-    assert y.params()["ownerShare"] == "0.200000"
-    assert y.decide(13, K_PARAM, "ownerShare", "0.1", seq=2) == "applied"     # a cut: at once, and it replaces the pending 0.5
-    assert y.params()["ownerShare"] == "0.100000"
+    assert y.params()["ownerShare"] == "0.500000"
+    assert y.decide(13, K_PARAM, "ownerShare", "0.5", seq=2) == "applied"     # not a raise: at once, replaces the pending 0.8
     clock.advance(days=8)
     y.tick()
-    assert y.params()["ownerShare"] == "0.100000"                        # the replaced raise is gone
+    assert y.params()["ownerShare"] == "0.500000"                        # the replaced raise is gone
+    assert y.decide(14, K_PARAM, "ownerShare", "0.7", seq=3).startswith("pending ")
+    clock.advance(days=7)
+    y.tick()
+    assert y.params()["ownerShare"] == "0.700000"
+    assert y.decide(15, K_PARAM, "ownerShare", "0.6", seq=4) == "applied"     # a cut: at once
+    assert y.params()["ownerShare"] == "0.600000"
 
 
 def test_block_leaves_the_accounting_open(deploy, clock):
@@ -371,9 +377,9 @@ def test_block_target_answers_risk_class(deploy, clock):
     y = setup(deploy, clock)
     assert y.decide(1, K_ADMIT, "2.0.0") == "applied"
     assert y.params()["versions"] == ["1.0.0", "2.0.0"]
-    assert y.decide(2, K_PARAM, "ownerShare", "0.3").startswith("pending ")
+    assert y.decide(2, K_PARAM, "ownerShare", "0.6").startswith("pending ")
     assert y.c.get("getCertDone", cm.S("Decision"), cm.S("2")).startswith("pending ")
-    y.refused_cert(y.decision(2, K_PARAM, "ownerShare", "0.3"), "done")      # the same seq again
+    y.refused_cert(y.decision(2, K_PARAM, "ownerShare", "0.6"), "done")      # the same seq again
     y.refused_cert(y.decision(4, 12, "x", "y"), "state")
     assert y.decide(5, rwenv.K_RETIRE, "2.0.0") == "applied"
     assert y.c.get("getCertDone", cm.S("Decision"), cm.S("5")) == "applied"
@@ -447,22 +453,24 @@ def test_early_close_waits_for_payees(deploy, clock):
     assert z.close(0, early=True) == "done"
 
 
-def test_owner_share_zero_emits_no_zero_line(deploy, clock):
-    """ownerShare 0 (a cut, at once) and one payee per member: no `:0` line in any Payout part (Exchange accepts only
-    [1-9][0-9]{0,9} and would refuse the whole part), and the amounts add up to the shares."""
+def test_dust_payee_emits_no_zero_line(deploy, clock):
+    """A payee below the 10^6 ppb floor gets no `:0` line in any Payout part (Exchange accepts only [1-9][0-9]{0,9} and
+    would refuse the whole part), and the amounts add up to the shares."""
     import re
     y = setup(deploy, clock)
-    assert y.decide(30, K_PARAM, "ownerShare", "0") == "applied"
     y.epoch_end(0)
     y.full()
     for i in range(14):
-        assert y.payees(0, i, [(cm.key(f"w-zero-{i}"), 5)]) == "applied"
+        big, dust = cm.key(f"w-big-{i}"), cm.key(f"w-dust-{i}")
+        assert y.payees(0, i, [(big, 1_000_000_000_000), (dust, 1)]) == "applied"
     assert y.close(0, early=True) == "done"
-    total = 0
+    total = lines = 0
     for j in range(y.accounting(0)["parts"]):
         for e in y.payout(0, j)["payload"].split(","):
             assert re.fullmatch(r"[A-Za-z0-9]+:[1-9][0-9]{0,9}", e), e
             total += int(e.split(":")[1])
+            lines += 1
+    assert lines == 28                                                   # 14 csReturns and the 14 big payees
     assert total == 14 * (PPB // 14)
 
 

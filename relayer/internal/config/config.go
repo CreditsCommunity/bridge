@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"reflect"
@@ -307,6 +308,7 @@ func (c Config) Validate() error {
 	}
 
 	c.validatePaths(bad)
+	c.Control.validateConsole(bad)
 
 	if c.Keys.InsecureSameUser && c.Polygon.ChainID != devChainID {
 		bad("keys.insecure_same_user", "allowed only with chain_id %d", devChainID)
@@ -332,6 +334,30 @@ func (c Config) Validate() error {
 }
 
 type report func(key, format string, a ...any)
+
+// ConsoleAddr checks control.console_listen: a loopback IP literal, never a name, which could resolve to another
+// address, and a port. The zone of an address and an IPv4 address written as IPv6 are refused too.
+func ConsoleAddr(listen string) (netip.AddrPort, error) {
+	a, err := netip.ParseAddrPort(listen)
+	if err != nil || !a.Addr().IsLoopback() || a.Addr().Zone() != "" || a.Addr().Is4In6() {
+		return netip.AddrPort{}, errors.New("must be a loopback IP address and a port, such as 127.0.0.1:8547")
+	}
+	return a, nil
+}
+
+func (c ControlCfg) validateConsole(bad report) {
+	if c.ConsoleListen == "" {
+		return
+	}
+	if a, err := ConsoleAddr(c.ConsoleListen); err != nil {
+		bad("control.console_listen", "%s", err)
+	} else if a.Port() == 0 {
+		bad("control.console_listen", "names no port")
+	}
+	if !filepath.IsAbs(c.ConsoleTokenFile) {
+		bad("control.console_token_file", "must be an absolute path (make it with relayer console-token -out)")
+	}
+}
 
 var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -448,6 +474,9 @@ func (c Config) validatePaths(bad report) {
 		if d.path != "" && absolute(d.key, d.path) && dirOK &&
 			(within(d.path, c.Keys.Dir) || within(c.Keys.Dir, d.path)) {
 			bad(d.key, "must not contain keys.dir or be inside it")
+		}
+		if t := c.Control.ConsoleTokenFile; filepath.IsAbs(d.path) && filepath.IsAbs(t) && within(d.path, t) {
+			bad("control.console_token_file", "must not be inside %s, which is served over HTTP", d.key)
 		}
 	}
 }

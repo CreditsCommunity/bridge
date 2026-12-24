@@ -41,6 +41,10 @@ type AlterBlockHash struct{ N uint64 }
 // replaced.
 type HoldFinalized struct{ At uint64 }
 
+// Down answers every request with an error, as a source that is away does.
+type Down struct{}
+
+func (Down) isFault()            {}
 func (HoldFinalized) isFault()   {}
 func (DropDepositLog) isFault()  {}
 func (AlterDepositLog) isFault() {}
@@ -88,6 +92,10 @@ type request struct {
 
 // ServeHTTP forwards one request or batch.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if slices.Contains(p.active(), Fault(Down{})) {
+		http.Error(w, "the source is down", http.StatusServiceUnavailable)
+		return
+	}
 	out, err := p.forward(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)

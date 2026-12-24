@@ -329,3 +329,24 @@ func TestHoldFinalized(t *testing.T) {
 		t.Errorf("held ahead of the chain: finalized %d", got)
 	}
 }
+
+func TestASourceThatIsDownAnswersNobody(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"0x5"}`)
+	}))
+	defer up.Close()
+	p := rpcproxy.New(up.URL, 3)
+	ask := func() int {
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, httptest.NewRequest("POST", "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`)))
+		return w.Code
+	}
+	p.SetFault(rpcproxy.Down{})
+	if got := ask(); got != http.StatusServiceUnavailable {
+		t.Fatalf("down: %d", got)
+	}
+	p.ClearFaults()
+	if got := ask(); got != http.StatusOK {
+		t.Fatalf("back: %d", got)
+	}
+}

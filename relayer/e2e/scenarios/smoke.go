@@ -247,37 +247,44 @@ func history(ctx context.Context, e *harness.Env) (string, error) {
 // relayersWell checks what the relayers say of themselves: the watchdog passes, and no step panicked.
 func relayersWell(ctx context.Context, e *harness.Env) (string, error) {
 	var out []string
-	bridge := e.Contracts.Registry
-	client := e.HTTPClient()
 	for i := range e.Relayers {
-		url := fmt.Sprintf("https://%s/31337/%s/status.json", e.ListenAddress(i), bridge)
-		var s publish.Status
-		var last error
-		err := e.Wait(ctx, 2*time.Minute, fmt.Sprintf("a good status of relayer %d", i+1), func() (bool, error) {
-			req, err := client.Get(url)
-			if err != nil {
-				return false, err
-			}
-			defer req.Body.Close()
-			if err := json.NewDecoder(req.Body).Decode(&s); err != nil {
-				return false, err
-			}
-			last = fmt.Errorf("watchdog %s, alarms %v", s.Watchdog, s.Alarms)
-			return s.Watchdog == "ok" && s.Phase == "", last
-		})
+		text, err := relayerWell(ctx, e, i)
 		if err != nil {
 			return "", err
 		}
-		panics, errorsSeen, err := logFindings(filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)))
-		if err != nil {
-			return "", err
-		}
-		if panics != "" {
-			return "", fmt.Errorf("relayer %d panicked: %s", i+1, panics)
-		}
-		out = append(out, fmt.Sprintf("r%d: watchdog ok, alarms now %v, ERROR lines seen %v", i+1, s.Alarms, errorsSeen))
+		out = append(out, text)
 	}
 	return strings.Join(out, "; "), nil
+}
+
+func relayerWell(ctx context.Context, e *harness.Env, i int) (string, error) {
+	client := e.HTTPClient()
+	url := fmt.Sprintf("https://%s/31337/%s/status.json", e.ListenAddress(i), e.Contracts.Registry)
+	var s publish.Status
+	var last error
+	err := e.Wait(ctx, 2*time.Minute, fmt.Sprintf("a good status of relayer %d", i+1), func() (bool, error) {
+		req, err := client.Get(url)
+		if err != nil {
+			return false, err
+		}
+		defer req.Body.Close()
+		if err := json.NewDecoder(req.Body).Decode(&s); err != nil {
+			return false, err
+		}
+		last = fmt.Errorf("watchdog %s, alarms %v", s.Watchdog, s.Alarms)
+		return s.Watchdog == "ok" && s.Phase == "", last
+	})
+	if err != nil {
+		return "", err
+	}
+	panics, errorsSeen, err := logFindings(filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)))
+	if err != nil {
+		return "", err
+	}
+	if panics != "" {
+		return "", fmt.Errorf("relayer %d panicked: %s", i+1, panics)
+	}
+	return fmt.Sprintf("r%d: watchdog ok, alarms now %v, ERROR lines seen %v", i+1, s.Alarms, errorsSeen), nil
 }
 
 // logFindings is the first panic of a relayer's log and how often each ERROR message is in it.

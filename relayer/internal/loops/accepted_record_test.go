@@ -1,6 +1,7 @@
 package loops_test
 
 import (
+	"math/big"
 	"slices"
 	"testing"
 
@@ -80,6 +81,25 @@ func TestAcceptedFalseRecordIsPassedNeverSigned(t *testing.T) {
 	}
 }
 
+// One signed as Token has it, before Custody's record was false, is passed too: its missing file is no conflict.
+func TestAcceptedFalseRecordWithAStoredClaimIsPassed(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 5)
+	first := c.burn(t, 10*usd)
+	claim := c.falseAmount(t, first, 10*usd-50_000)
+	claim.Amount = big.NewInt(1)
+	e := c.Envs[4]
+	c.judged(t, e)
+	c.turn(t, e)
+	accept(t, e, "burn-record-differs", first)
+	must(t, e.Store.RecordWithdrawal(store.Signed{ID: first, ClaimHash: eip712.HashStruct(claim), Seq: 1,
+		BlockHash: []byte{1}}))
+	c.withdrawals(t, e)
+	if !e.L.WatchdogOK || e.claimed(t, first) || e.alarm(loops.AlarmCertConflict) {
+		t.Fatal("not passed", e.L.Alarms)
+	}
+}
+
 func TestPaymentOfAnAcceptedFalseRecordBreaksI1(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 5)
@@ -97,6 +117,10 @@ func TestPaymentOfAnAcceptedFalseRecordBreaksI1(t *testing.T) {
 	must(t, e.L.Republish(ctx, first))
 	if e.claimed(t, first) {
 		t.Fatal("the false claim was signed")
+	}
+	c.withdrawals(t, e)
+	if e.claimed(t, first) || e.alarm(loops.AlarmCertConflict) {
+		t.Fatal("signed by the withdrawal step, or a conflict", e.L.Alarms)
 	}
 	c.vaultClaim(t, claim, 0, 1, 2)
 	c.judged(t, e)

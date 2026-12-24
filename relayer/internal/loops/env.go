@@ -158,6 +158,9 @@ type Env struct {
 	// signed for the withdrawal outside the store. An error that is store.ErrConflict says it signed another claim;
 	// any other, that it is not known yet.
 	Prior func(ctx context.Context, c eip712.Claim) error
+	// Rotated says that this relayer had another signing key before Signer's: a stored claim may then be the former
+	// key's, as the store does not say whose a claim's signature is.
+	Rotated bool
 	// IndexUnread, when set, says why nothing new is signed while the own claim index is not read; "" when it is.
 	IndexUnread func() string
 	Records     Records
@@ -188,7 +191,7 @@ type Env struct {
 	Invariant InvariantState
 	Alarms    []string
 
-	// resign are the unpaid claims a former key signed, listed once (resignListed); updatesResigned says the same of the
+	// resign are the unpaid claims without a file of the present key, listed once (resignListed); updatesResigned says the same of the
 	// operator's updates.
 	resign                        []uint64
 	resignListed, updatesResigned bool

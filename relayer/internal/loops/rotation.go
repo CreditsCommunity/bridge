@@ -170,8 +170,8 @@ func (e *Env) myClaimFile(id uint64) (bool, error) {
 	return ok && common.HexToAddress(f.Signer) == e.Self.Signer, err
 }
 
-// resignClaims signs again the claims of the unpaid withdrawals that a former key signed: the stored claim, under the
-// rules of a first signature. The list is made once in a process, since the key does not change in it; an id not done
+// resignClaims signs again the claims of the unpaid withdrawals that have no file, or one of a former key: the stored
+// claim, under the rules of a first signature. The list is made once in a process, since the key does not change in it; an id not done
 // goes to its end.
 func (e *Env) resignClaims(ctx context.Context, next uint64, over func() bool) error {
 	if !e.resignListed {
@@ -180,12 +180,11 @@ func (e *Env) resignClaims(ctx context.Context, next uint64, over func() bool) e
 			return fmt.Errorf("loops: %w", err)
 		}
 		for _, id := range ids {
-			// one without a file is published by the other steps
-			f, ok, err := e.Pub.GetClaim(id)
+			mine, err := e.myClaimFile(id)
 			if err != nil {
 				return fmt.Errorf("loops: claim %d: %w", id, err)
 			}
-			if ok && common.HexToAddress(f.Signer) != e.Self.Signer {
+			if !mine {
 				e.resign = append(e.resign, id)
 			}
 		}
@@ -215,6 +214,11 @@ func (e *Env) resignClaim(ctx context.Context, id, next uint64, buckets map[uint
 	if done, err := e.myClaimFile(id); done || err != nil {
 		return done, err
 	}
+	if accepted, err := e.acceptedFalse(); err != nil {
+		return false, err
+	} else if _, isFalse := accepted[id]; isFalse {
+		return true, nil // passed, never signed
+	}
 	if done, err := e.claimed(ctx, id); done || err != nil {
 		return done, err
 	}
@@ -222,11 +226,10 @@ func (e *Env) resignClaim(ctx context.Context, id, next uint64, buckets map[uint
 		e.alarm(AlarmCertConflict, "critical", true, "withdrawalId", id, "error", why)
 		return false, nil
 	}
-	_, ok, err := e.ownClaim(id)
-	if errors.Is(err, store.ErrCorrupt) {
+	// a file, if there is one, must be over the stored claim
+	if _, _, err := e.ownClaim(id); errors.Is(err, store.ErrCorrupt) {
 		return conflict(err)
-	}
-	if err != nil || !ok {
+	} else if err != nil {
 		return false, err
 	}
 	signed, _, err := e.Store.SignedWithdrawal(id)
@@ -257,7 +260,7 @@ func (e *Env) resignClaim(ctx context.Context, id, next uint64, buckets map[uint
 	}
 	// compacted: proven by its bucket's root, as a first signature. withdrawal refuses it if the stored claim is another
 	if done, err = e.oldWithdrawal(ctx, id, buckets, over); !done && err == nil {
-		e.log().Info("claim of a former key waits", "withdrawalId", id,
+		e.log().Info("signing a stored claim again waits", "withdrawalId", id,
 			"why", "its root is not proven yet, or a pause holds it back")
 	}
 	if done && err == nil {

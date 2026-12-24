@@ -5,10 +5,14 @@ package loops_test
 import (
 	"context"
 	"math/big"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/mr-tron/base58"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
@@ -127,6 +131,9 @@ func TestCompactedClaimIsSignedAgain(t *testing.T) {
 	e := c.Envs[0]
 	before, _, err := e.Pub.GetClaim(small)
 	must(t, err)
+	bridge := e.W.Bridge()
+	must(t, os.Remove(filepath.Join(e.PubDir, strconv.FormatUint(e.W.ChainID(), 10), base58.Encode(bridge[:]), "claims",
+		strconv.FormatUint(large, 10)+".json"))) // one without its file goes the same way
 	key := c.restartWith(t, 0)
 	step := func(kind int, uncertain bool) {
 		t.Helper()

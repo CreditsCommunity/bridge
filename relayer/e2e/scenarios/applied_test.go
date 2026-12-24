@@ -70,3 +70,38 @@ func TestAppliedOnceSeenStays(t *testing.T) {
 		}
 	}
 }
+
+// Rewards answers applied for an epoch's Participation and Payees only while the epoch is open, and late after: the
+// epoch suite sees them before the close. Late on its own is not applied: a certificate that came too late gives it too.
+func TestEpochIsSeenBeforeItCloses(t *testing.T) {
+	published := map[cert.Type]map[string]cert.Fact{
+		cert.Participation: {"1:6": {Type: cert.Participation,
+			Fields: []string{"1", strconv.Itoa(int(cert.TargetTally))}}},
+		cert.Payees: {"1:w": {Type: cert.Payees}},
+	}
+	closed := false
+	rewards := func(context.Context, cert.Target, cert.Type, string) (string, error) {
+		if closed {
+			return "late", nil
+		}
+		return "applied", nil
+	}
+	done := remembered(map[string]bool{}, rewards)
+	err := seeOpen(func(ty cert.Type) error {
+		_, err := appliedOf(context.Background(), map[cert.Type]map[string]cert.Fact{ty: published[ty]}, done)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed = true
+	for name, want := range map[string]struct {
+		done certDone
+		n    int
+	}{"seen while open": {done, 1}, "never seen": {remembered(map[string]bool{}, rewards), 0}} {
+		n, err := appliedOf(context.Background(), published, want.done)
+		if err != nil || n[cert.Participation] != want.n || n[cert.Payees] != want.n {
+			t.Errorf("%s: %v applied, want %d of each: %v", name, n, want.n, err)
+		}
+	}
+}

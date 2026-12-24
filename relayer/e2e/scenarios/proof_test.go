@@ -3,9 +3,11 @@ package scenarios
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/CreditsCommunity/bridge/relayer/e2e/harness"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
@@ -168,5 +170,18 @@ func TestSameWithdrawals(t *testing.T) {
 		if (err == nil) != c.ok || c.ok && n != 1 {
 			t.Error(name, n, err)
 		}
+	}
+}
+
+// A relayer signs nothing new after a restart until it has read its own claim index through its public URL, and
+// nothing says when it has. So the URLs are broken before any scenario restarts R6 or R7.
+func TestURLsBrokenBeforeTheirRelayersAreRestarted(t *testing.T) {
+	var names []string
+	for _, s := range faultsSuite(&harness.Env{}) {
+		names = append(names, s.Name)
+	}
+	broken, restarts := slices.Index(names, "unreadable-signature-url"), slices.Index(names, "https-down")
+	if broken < 0 || restarts < 0 || broken > restarts {
+		t.Fatal(names)
 	}
 }

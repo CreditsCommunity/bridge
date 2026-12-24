@@ -27,8 +27,9 @@ var errIDTaken = errors.New("credits: the payment did not land: its inner id is 
 	"wallet")
 
 // sendPayment hands the payment tx, recorded as rec, to the node and looks for it in the wallet's history until it
-// is there with the contract's outcome. A status other than "no problem" in the node's answer is kept: the node
-// gives it before the transaction reaches the network, or when the contract threw.
+// is there with the contract's outcome. A status other than "no problem" in the node's answer is taken as a refusal:
+// the node gives it before the transaction reaches the network, when the contract threw, and for a transaction it has
+// sent that expired or was rejected by consensus. From the packet's lifetime, none of these can land later.
 func (n *Node) sendPayment(ctx context.Context, rec store.InFlight, tx *api.Transaction, reused bool) (SendResult, error) {
 	// the end of this context closes the connection the node still holds
 	wait, stop := context.WithCancel(ctx)

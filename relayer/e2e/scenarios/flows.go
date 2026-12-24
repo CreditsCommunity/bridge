@@ -56,11 +56,12 @@ func votesFlows(e *harness.Env) []Scenario {
 
 // releaseFlows is a member leaving and getting its bond back, which takes the 30 days after its exit.
 func releaseFlows(e *harness.Env) []Scenario {
-	i := len(e.Relayers) - 1
+	// e is nil while the list is only asked for (relayer-e2e checks the suite's name so)
+	i := func() int { return len(e.Relayers) - 1 }
 	return []Scenario{
 		named(smoke(e), "genesis"),
-		{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, i) }},
-		{"bond-release", func(ctx context.Context) (string, error) { return bondRelease(ctx, e, i) }},
+		{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, i()) }},
+		{"bond-release", func(ctx context.Context) (string, error) { return bondRelease(ctx, e, i()) }},
 		{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e, "release") }},
 	}
 }

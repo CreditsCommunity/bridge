@@ -10,6 +10,10 @@ on:
     paths: ['contracts/credits/tests/harness/multi/stress/run.json']
   workflow_dispatch:
 
+concurrency:
+  group: stress-contracts-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

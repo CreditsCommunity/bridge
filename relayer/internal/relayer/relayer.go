@@ -139,7 +139,9 @@ type Relayer struct {
 	// pauseReads are the reads of Token's state a critical pause left running; they end with base
 	pauseReads *loops.PauseReads
 	pauseSends *loops.PauseSends
-	stop       context.CancelFunc
+	// deployWarned: the warning of polygon.vault_deploy_block is out
+	deployWarned atomic.Bool
+	stop         context.CancelFunc
 
 	refresh, watchdog, escalate, repause, prepare *task
 	steps                                         []*task
@@ -379,7 +381,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
 		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads, Run: r.base,
-		Sends: r.pauseSends,
+		Sends: r.pauseSends, DeployWarned: &r.deployWarned,
 	}
 }
 

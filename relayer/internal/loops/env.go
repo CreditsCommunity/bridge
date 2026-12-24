@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -226,6 +227,9 @@ type Env struct {
 	Run context.Context
 	// Sends keeps the sends of the vault's pause to one at a time, shared by the Envs of a relayer; nil: this Env's.
 	Sends *PauseSends
+	// DeployWarned is set once the warning of polygon.vault_deploy_block is out, shared by the Envs of a relayer;
+	// nil: this Env's.
+	DeployWarned *atomic.Bool
 	// Limit makes the contexts of the limits before a pause; nil: context.WithTimeout. Tests keep the time with it.
 	Limit func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// mintOffset is where a search of Mint's history that ran out of pages goes on.

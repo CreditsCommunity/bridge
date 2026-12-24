@@ -469,7 +469,7 @@ func (r *Relayer) wire() {
 	signs("Decisions", loops.DecisionStep)
 	signs("Bootstrap", method((*loops.Env).BootstrapStep))
 	plain("Genesis", method((*loops.Env).GenesisStep)).every = genesisEvery
-	signs("Reports", method((*loops.Env).ReportsStep))
+	background(signs("Reports", method((*loops.Env).ReportsStep)))
 	background(signs("Conditions", method((*loops.Env).ConditionsStep)))
 	background(signs("Voters", method((*loops.Env).VotersStep)))
 	participation := signs("Participation", loops.ParticipationStep)

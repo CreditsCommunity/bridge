@@ -33,6 +33,7 @@ const (
 // reportState is the report of one day: the wallets once computed, and what was done with its chunks.
 type reportState struct {
 	Computed bool
+	Scan     attest.DayScan // while the day is read
 	Wallets  [][32]byte
 	Sent     []bool // a call for the chunk was answered pending or accepted
 	LastMs   int64  // of the last try, block time
@@ -140,7 +141,8 @@ func (e *Env) waitedFor(t cert.Target, key string) bool {
 
 // ReportsStep sends Attest the participation reports of the last 30 days, the newest first: every day nobody had
 // accepted yet, and yesterday's in any case, whose submission counts for participation. A chunk goes again, at most
-// hourly, while getAttestation does not count this relayer's slot (spec 5.9.1).
+// hourly, while getAttestation does not count this relayer's slot (spec 5.9.1). A day's blocks may take longer than the
+// step: what was read is kept and the next one goes on.
 func (e *Env) ReportsStep(ctx context.Context) error {
 	if e.Ten.Attest == nil || e.Ten.Registry == nil || !e.memberOf(cert.TargetAttest) {
 		return nil
@@ -178,7 +180,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 				continue
 			}
 			computed++
-			r, err := attest.ComputeDay(ctx, e.Chain, uint32(d), deep)
+			r, err := st.Scan.Read(ctx, e.Chain, uint32(d), deep, func() error { return e.saveState(key, st) })
 			if err != nil {
 				if ctx.Err() != nil {
 					return fmt.Errorf("loops: %w", ctx.Err())
@@ -191,7 +193,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 				}
 				continue
 			}
-			st.Computed, st.Wallets = true, r.Wallets
+			st.Computed, st.Wallets, st.Scan = true, r.Wallets, attest.DayScan{}
 			if err := e.saveState(key, st); err != nil {
 				return err
 			}
@@ -205,7 +207,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 			}
 			continue
 		}
-		if sends+len(chunks) > maxReportSends {
+		if sends+len(chunks) > maxReportSends || !e.verdictOK() { // computing may have outlived the cycle
 			break
 		}
 		n, err := e.sendReport(ctx, key, d, today, now, chunks, &st)

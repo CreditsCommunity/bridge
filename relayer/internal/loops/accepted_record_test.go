@@ -98,6 +98,10 @@ func TestPaymentOfAnAcceptedFalseRecordBreaksI1(t *testing.T) {
 	if e.claimed(t, first) {
 		t.Fatal("the false claim was signed")
 	}
+	c.withdrawals(t, e)
+	if e.claimed(t, first) || e.alarm(loops.AlarmCertConflict) {
+		t.Fatal("signed by the withdrawal step, or a conflict", e.L.Alarms)
+	}
 	c.vaultClaim(t, claim, 0, 1, 2)
 	c.judged(t, e)
 	c.judged(t, e)

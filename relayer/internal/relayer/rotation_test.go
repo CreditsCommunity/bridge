@@ -271,6 +271,62 @@ func TestRotationSignsNoClaimWhileTheWatchdogFails(t *testing.T) {
 	}
 }
 
+// After a change of key a claim file that is gone is not written at the start, where no rule of a first signature is
+// asked: the withdrawal step signs it, if it may. Without a change it is written at the start as it was
+// (TestRecoverRepublishesMissingFiles).
+func TestMissingClaimFileAfterARotation(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		change func(id uint64) func(*relayer.Deps)
+		record bool // the withdrawal file is gone too
+		signed bool // in the end
+		alarm  string
+	}{
+		"all well":                 {signed: true},
+		"with the withdrawal file": {record: true, signed: true},
+		"the watchdog fails":       {change: func(uint64) func(*relayer.Deps) { return failing }, alarm: loops.AlarmWatchdogFailure},
+		"Custody has another claim": {change: func(id uint64) func(*relayer.Deps) {
+			return func(d *relayer.Deps) {
+				d.GuardTen = d.Ten // the watchdog does not see it
+				d.Ten.Custody = changedCustody{d.Ten.Custody, id, false}
+			}
+		}, alarm: loops.AlarmCertConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := three(t)
+			id, _ := claimed(t, g)
+			x := g.Nodes[0]
+			was, _, err := x.pub.GetClaim(id)
+			must(t, err)
+			key := x.rotate(t)
+			g.held(t, 1)
+			n := strconv.FormatUint(id, 10) + ".json"
+			must(t, os.Remove(filepath.Join(x.tree(), "claims", n)))
+			if c.record {
+				must(t, os.Remove(filepath.Join(x.tree(), "withdrawals", n)))
+			}
+			if c.change != nil {
+				x.change = c.change(id)
+			}
+			x.use(t, key)
+			must(t, x.r.Recover(ctx))
+			if f, ok, err := x.pub.GetClaim(id); err != nil || ok {
+				t.Error("signed at the start", f.Signer, err)
+			}
+			x.cycles(t, 3)
+			f, ok, err := x.pub.GetClaim(id)
+			must(t, err)
+			if ok != c.signed || ok && (common.HexToAddress(f.Signer) != key.Address() || f.ClaimHash != was.ClaimHash) {
+				t.Errorf("published %t: %+v %v", ok, f, x.r.Alarms())
+			}
+			if c.alarm != "" && !x.alarm(c.alarm) {
+				t.Error("no alarm", c.alarm, x.r.Alarms())
+			}
+		})
+	}
+}
+
 // A certificate that waits when the key changes gets the new key's signature, in the store too, and an own post by the
 // old key is no conflict.
 func TestPendingCertificateIsSignedAgainAfterARotation(t *testing.T) {

@@ -238,6 +238,29 @@ func TestGenesisSignGoesPastAHostileFounder(t *testing.T) {
 	}
 }
 
+// A t0 that no genesis can have is not taken, also from the only founder that signed: the refusal still shows both.
+func TestGenesisSignTakesNoImpossibleT0(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*cert.GenesisValues, *[]cert.Member){
+		"a future hour": func(v *cert.GenesisValues, _ *[]cert.Member) { v.T0 += 48 * hourMs },
+		"no hour":       func(v *cert.GenesisValues, _ *[]cert.Member) { v.T0++ },
+		"too long ago":  func(v *cert.GenesisValues, _ *[]cert.Member) { v.T0 -= 24 * 30 * hourMs },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := activated(t, 3, []int{0, 1, 2})
+			r := newRig(t, w, 0)
+			servedAt(w, 2, serve(t, t.TempDir()))
+			ours := w.GenesisFact()
+			hash := ours.StructHash(w.Bridge())
+			theirs := founderSigns(t, w, 1, nil, change)
+			args := append(genesisArgs(w), "-yes")
+			r.signsNothing(t, args, theirs, hexutil.Encode(hash[:]), "t0")
+			r.signs(t, hexutil.Encode(hash[:]), nameHash, hexutil.Encode(hash[:]))
+		})
+	}
+}
+
 // Once signed there is nothing left to compare: the same genesis is written again, whatever another founder shows.
 func TestGenesisSignWritesTheSignedOneAgain(t *testing.T) {
 	t.Parallel()

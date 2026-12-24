@@ -31,8 +31,9 @@ func TestFirstWaveControlSaysWhomTheActivationWaitsFor(t *testing.T) {
 	t.Parallel()
 	g := firstWaveRigOf(t, 4)
 	x := g.Nodes[0]
+	founded := x.change
 	x.change = func(d *relayer.Deps) {
-		firstWaveDeps(d)
+		founded(d)
 		d.Ten.Registry = threeQualified{d.Ten.Registry}
 	}
 	x.restart(t)
@@ -43,7 +44,7 @@ func TestFirstWaveControlSaysWhomTheActivationWaitsFor(t *testing.T) {
 	must(t, err)
 	p, err := svc.Pending(ctx)
 	must(t, err)
-	if s.Bootstrap == nil || p.Bootstrap == nil || len(p.Bootstrap.Applicants) != 1 || len(s.Alarms) == 0 {
+	if s.Bootstrap == nil || p.Bootstrap == nil || len(p.Bootstrap.Applicants) != 1 || p.Bootstrap.NoList || len(s.Alarms) == 0 {
 		t.Fatalf("status %+v %v, pending %+v\n%s", s.Bootstrap, s.Alarms, p.Bootstrap, x.logs.String())
 	}
 }

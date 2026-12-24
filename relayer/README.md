@@ -1095,16 +1095,21 @@ Notes:
 - A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
 - While the relayer runs, the genesis is relayed once more than half of set 0 signed it. Bonds gets it when every
   founder signed, or after 24 hours; a founder left out runs `lock-bond`.
-- **Founders.** `BootstrapStep` sends `activateBootstrap` (after a random delay of up to two minutes) once every
-  unflagged `Applied` applicant is qualified, and at least three are. If some are not, it waits until 24 h after it
-  first saw three qualified, then sends anyway: an applicant that never gets ready, or a stranger's application, must
-  not hold the genesis for good. The time is kept in the store and starts again if fewer than three are qualified.
-  While it waits, the alarm `bootstrap-waiting` is on, and `ctl status` and `ctl pending` name the applicants and the
-  missing conditions. What to do: have the named applicant fix its condition, or that applicant cancels
-  (`relayer ctl cancel-application`, 7 days after it applied). Any applicant can still call Registry's `activateBootstrap` by hand,
-  from its node wallet, which founds whoever is qualified then. **Before the second wave is deployed, the founders compare the members of set 0
-  (`getRelayers`, the `Active` ones) with the list they agreed on**: an applicant left `Applied` is not a founder and
-  goes through the admission vote that opens at the genesis.
+- **Founders.** Every founder sets `relayer.founders` to the node wallets of all the agreed founders (3 to 8, its
+  own included), the same list at each. `BootstrapStep` sends `activateBootstrap` (after a random delay of up to two
+  minutes) only when every founder of the list has applied and is qualified by Registry's own reading, and no applicant
+  outside the list is qualified. There is no time limit: a smaller or different set 0 comes only from the operators
+  changing their lists. Without a list the relayer attests and never sends. While Registry is in `Bootstrap` and this is
+  not so, the alarm `bootstrap-waiting` is on, and `ctl status` and `ctl pending` say who has not applied, who lacks
+  which condition, which stranger is qualified and how many applications are not on the list.
+  - **Stranger applications.** Registry holds 8 applications (so at most 8 founders), an application costs no bond,
+    only its sender can cancel it, and it lapses after 30 days. With F founders, `9 - F` strangers keep one founder
+    out; and since a condition counts with more than half of the other applicants, `F - 1` strangers that never vote
+    are enough for nobody to qualify. The way out is to deploy Registry and Bonds again, before anything of value
+    exists. Keep the address of Registry private until the activation.
+  - **By hand.** Any applicant can still call Registry's `activateBootstrap` from its node wallet, which founds
+    whoever is qualified then. **Before the second wave is deployed, the founders compare the members of set 0
+    (`getRelayers`, the `Active` ones) with the list they agreed on.**
 - **The first hour.** A vault view is the vault at the start of an hour of block time, so the hour in which the vault
   was deployed has none: until the first full hour after it, no `VaultView` is signed or held, and no digest of that
   hour. Token and Mint take `cap`, `dailyCap`, the conservative price and `t0` from the genesis (spec 5.14), and
@@ -1218,7 +1223,7 @@ the watchdog does not finish, nothing is signed. `status.json` carries the alarm
 | `mint-mismatch`, `mint-differs`, `mint-list-full`, `mint-unreported`, `mint-unverified`, `mint-history-incomplete`, `deposit-gap`, `deposit-invalid`, `order-differs`, `order-missing` | A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers. |
 | `bond-withdrawable` | Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once. If you were expelled (you did not leave yourself), run `relayer ctl leave` then `relayer ctl withdraw-bond`, one right after the other; Registry refuses its half of the leave, Bonds takes its own, so go on. A leaver needs only `withdraw-bond`. An expelled member can run `leave` at once, before the BondClear. |
 | `channel-lag`, `channel-mismatch`, `copy-lag`, `relay-lag`, `relay-refused:<target>`, `decision-undelivered`, `decision-expired`, `epoch-expired`, `unconfigured-target` | Something is not delivered. Check the node wallet's CS, that all contracts are configured, and `relayer ctl` status of the channel. |
-| `bootstrap-waiting` | In `Bootstrap`: three applicants are qualified and others are not; `activateBootstrap` waits for them, 24 h at most. See "Setup commands, bootstrap and genesis". |
+| `bootstrap-waiting` | In `Bootstrap`: the founders of `relayer.founders` are not all applied and qualified, or a stranger is qualified, or the list is empty; `activateBootstrap` is not sent. See "Setup commands, bootstrap and genesis". |
 | `burn-record-differs`, `debit-record-differs`, `exchange-record-differs`, `stored-hash`, `status-differs`, `set-differs`, `set-lost`, `set-unbound-key`, `set-waived-key`, `set-grace-key`, `unbound-keys`, `genesis-differs`, `genesis-refused`, `conditions-day-differs`, `participation-differs`, `payout-differs`, `payees-differ`, `framed-member`, `vault-view-differs`, `band-params-unknown`, `band-ratchet`, `flag-not-rederived`, `flag-off-unrelayed`, `vote-outcome-not-rederived`, `vault-action-unusable`, `vault-action-held`, `bind-invalid`, `bond-bar`, `bonds-wallets`, `applications-full`, `delegation-expiring`, `decision-contradiction`, `shortfalls`, `shortfall-past`, `slashed-member-in-set`, `slash-withheld`, `uphold-without-record`, `withdrawal-gone` | A record does not agree with what the relayer derives, or a duty is close to its limit. The log names the record; the relayer does not sign what differs. Tell the other relayers. |
 | `archive-gap`, `replay-late`, `replay-malformed-row`, `replay-executor-listener`, `replay-unconfined`, `rebuild-mismatch`, `archive-peer-refused`, `timed-reads` | The archive cannot rebuild or confirm records, or the day's paid reads are spent (`getPause`'s have a count of their own and are never refused). Check the node's history, the executor and `replay.classes`. |
 ## Several transactions at once, turns and the wallet hold

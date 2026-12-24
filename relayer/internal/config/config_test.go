@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -86,7 +87,7 @@ func TestLoadDefaults(t *testing.T) {
 		CopyLagAlarm: d(time.Hour), CopyLagPause: d(24 * time.Hour),
 		ChannelLagAlarm: 64, TimedReadsPerDay: 500, DecisionAgeAlarm: d(240 * time.Hour),
 	}
-	if c.Relayer != want {
+	if !reflect.DeepEqual(c.Relayer, want) {
 		t.Errorf("relayer defaults:\n got %+v\nwant %+v", c.Relayer, want)
 	}
 	if err := c.Validate(); err != nil {
@@ -301,7 +302,8 @@ func TestExample(t *testing.T) {
 		t.Errorf("chain_id %d", c.Polygon.ChainID)
 	}
 	d := base(t)
-	if c.Relayer != d.Relayer {
+	d.Relayer.Founders = []string{} // the template names none
+	if !reflect.DeepEqual(c.Relayer, d.Relayer) {
 		t.Errorf("example [relayer] differs from the defaults: %+v", c.Relayer)
 	}
 	// Valid once the operator fills in the three values that have no default.
@@ -329,5 +331,32 @@ func TestInFlightAndTurnDefaultsAndBounds(t *testing.T) {
 		if bad == x.ok {
 			t.Errorf("%d %s: %s", x.n, x.turn, msg)
 		}
+	}
+}
+
+// The founders' list: at least three, keys, no doubles; and the own node wallet is one of them, unless it is empty.
+func TestFoundersList(t *testing.T) {
+	key := func(b byte) string { return base58.Encode(bytes.Repeat([]byte{b}, 32)) }
+	for name, list := range map[string][]string{
+		"two":  {key(1), key(2)},
+		"nine": {key(1), key(2), key(3), key(4), key(5), key(6), key(7), key(8), key(9)}, "double": {key(1), key(2), key(1)}, "not a key": {key(1), key(2), "abc"},
+	} {
+		c := Config{Relayer: RelayerCfg{Founders: list}}
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "relayer.founders") {
+			t.Fatal(name, err)
+		}
+	}
+	for _, list := range [][]string{nil, {key(1), key(2), key(3)}} {
+		c := Config{Relayer: RelayerCfg{Founders: list}}
+		if err := c.Validate(); strings.Contains(fmt.Sprint(err), "relayer.founders") {
+			t.Fatal(err)
+		}
+		if err := c.ValidateFounders([32]byte(bytes.Repeat([]byte{3}, 32))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := Config{Relayer: RelayerCfg{Founders: []string{key(1), key(2), key(3)}}}
+	if err := c.ValidateFounders([32]byte{4}); err == nil {
+		t.Fatal("a list without the own wallet")
 	}
 }

@@ -80,6 +80,8 @@ type options struct {
 }
 
 type cluster struct {
+	// founders is how many of the identities the configuration names as founders.
+	founders      int
 	t             *testing.T
 	W             *sim.World
 	N             []*node
@@ -105,7 +107,7 @@ func newCluster(t *testing.T, o options) *cluster {
 	if o.Relayers == 0 {
 		o.Relayers = 7
 	}
-	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile}
+	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, founders: o.Relayers}
 	for i := range o.Relayers {
 		x := &node{i: i, c: c, dir: t.TempDir(), faults: o.faults[i], logs: &logBuffer{}}
 		c.N = append(c.N, x)
@@ -140,6 +142,9 @@ func (x *node) config() config.Config {
 	keys := filepath.Join(x.dir, "keys")
 	must(t, os.MkdirAll(keys, 0o700))
 	c.Keys = config.KeysCfg{Dir: keys, NodeDataDir: x.dir, InsecureSameUser: true}
+	for _, id := range w.Identities[:x.c.founders] {
+		c.Relayer.Founders = append(c.Relayer.Founders, base58.Encode(id.NodeWallet[:]))
+	}
 	return c
 }
 

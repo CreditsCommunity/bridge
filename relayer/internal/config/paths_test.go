@@ -25,7 +25,7 @@ var textSettings = map[string]string{
 	"contracts.gov": "not a path", "polygon.vault": "not a path", "polygon.rpc": "not a path",
 	"polygon.polygon_wallet": "not a path", "polygon.min_submitter_pol": "not a path",
 	"keys.node_user": "not a path", "publish.listen": "not a path", "publish.public_url": "not a path",
-	"control.console_listen": "not a path", "replay.classes": "not a path",
+	"control.console_listen": "not a path", "replay.classes": "not a path", "relayer.founders": "not a path",
 }
 
 func TestEveryTextSettingHasADecision(t *testing.T) {

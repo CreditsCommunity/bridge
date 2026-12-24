@@ -26,6 +26,7 @@ import (
 	"github.com/CreditsCommunity/bridge/relayer/internal/relayer"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
+	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
 type life struct {
@@ -123,9 +124,28 @@ func (l *life) back365() {
 	}
 }
 
+// sell has people offer CS at the reference price of the day, as a market that follows the band does. Without them the
+// buyback finds nothing to buy: the fund grows and the weeks are paid nothing.
+func (l *life) sell() {
+	m, err := l.W.Exchange(0).Market(ctx)
+	must(l.t, err)
+	for i := range 3 {
+		maker := user(byte(230 + i))
+		l.W.SetBalance(maker, 10_000*cs)
+		if _, err := l.W.Ask(maker, 1_000*cs, m.Ref); err != nil {
+			l.refusals["sell: "+l.W.LastRefusal()]++
+		} else {
+			l.acts["sold"]++
+		}
+	}
+}
+
 // newDay is what operators and members do on a day.
 func (l *life) newDay() {
 	r := l.rng
+	if os.Getenv("LIFE_SELLERS") != "0" {
+		l.sell()
+	}
 	if l.day%30 == 0 {
 		l.back365()
 	}
@@ -384,6 +404,7 @@ type ledger struct {
 	said        map[string]int
 	lines       []string
 	paid, owed  int
+	cs          units.CS // paid to the relayers and their delegators
 	traced      int
 }
 
@@ -494,6 +515,7 @@ func (l *life) book() {
 				}
 			}
 			b.owed++
+			b.cs += pot.Paid
 			if parts > 0 {
 				b.paid++
 			}
@@ -549,6 +571,7 @@ func TestLife(t *testing.T) {
 	for _, line := range l.ledger.lines {
 		t.Log(line)
 	}
+	t.Logf("%d of %d weeks paid, %s CS in all", l.ledger.paid, l.ledger.owed, l.ledger.cs)
 	if b := l.ledger; b.paid < b.owed {
 		l.fail("%d of %d weeks paid", b.paid, b.owed)
 	}

@@ -980,7 +980,7 @@ jobs:
             life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             # a fault of a relayer about every two weeks, a key change a month, a member less every other month
             life-calm) export LIFE_DAYS=180 LIFE_STORM=1 LIFE_CHURN=25 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
-            life-60)  export LIFE_DAYS=180 LIFE_STOP=57 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-60)  export LIFE_DAYS=180 LIFE_STOP=57 LIFE_SELLERS=0 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             faults)   export STRESS_FAULTS=1 run='TestStress.*' ;;
             costs)    export COSTS_N=3,7,16 run=TestCosts ;;

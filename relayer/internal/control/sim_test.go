@@ -164,7 +164,7 @@ func (x *node) start(t testing.TB) {
 	cfg.Publish.Dir = filepath.Join(x.dir, "pub")
 	cfg.Publish.PublicURL = url(x.i)
 	x.keys = filepath.Join(x.dir, "keys")
-	must(t, os.Mkdir(x.keys, 0o700))
+	must(t, os.MkdirAll(x.keys, 0o700))
 	cfg.Keys = config.KeysCfg{Dir: x.keys, NodeDataDir: t.TempDir(), InsecureSameUser: true}
 	peers := clusterPeers{g: x.rig}
 	ten := w.Ten(x.i)

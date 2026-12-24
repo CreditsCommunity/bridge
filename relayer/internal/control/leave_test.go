@@ -6,6 +6,9 @@ package control_test
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -169,4 +172,51 @@ func TestLeaveOfAMemberThatJoinedInTheEpochIsNotRefused(t *testing.T) {
 	must(t, g.Nodes[0].st.PutReport("rewards-inputs/rewards",
 		[]byte(`{"Now":{"Joined":{"`+wallet+`":`+strconv.FormatInt(joined, 10)+`}}}`)))
 	wants(t, g.prepare(t, control.Op{Kind: "leave"}), "Bonds.leaveBond", "Registry.leave")
+}
+
+// A relayer that has just started, or whose last cycle read nothing, has no view: the leave reads what it needs itself.
+func TestLeaveOfARelayerThatHasRunNoCycle(t *testing.T) {
+	t.Parallel()
+	for name, ownFile := range map[string]bool{"with its genesis file": true, "with the file of a member only": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newLeaveRig(t)
+			if !ownFile {
+				dropGenesis(t, g.Nodes[0])
+			}
+			restart := func() {
+				x := g.Nodes[0]
+				x.r.Close()
+				must(t, x.st.Close())
+				x.start(t)
+				g.S = control.NewService(x.r, control.Options{})
+			}
+			restart()
+			p := g.prepare(t, control.Op{Kind: "leave"})
+			if !warned(p, "middle of an epoch gives up that epoch") {
+				t.Fatal(p.Warnings)
+			}
+			g.jump(t, week)
+			restart()
+			g.refused(t, "epoch 0", "not closed", "getAccounting(0)")
+			g.closed.Store(true)
+			wants(t, g.prepare(t, control.Op{Kind: "leave"}), "Bonds.leaveBond", "Registry.leave")
+		})
+	}
+}
+
+// dropGenesis removes x's file of the genesis, as at a relayer that joined later.
+func dropGenesis(t *testing.T, x *node) {
+	t.Helper()
+	found := 0
+	must(t, filepath.WalkDir(filepath.Join(x.dir, "pub"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.Contains(path, "genesis") && !strings.Contains(path, "Genesis") {
+			return err
+		}
+		found++
+		return os.Remove(path)
+	}))
+	if found == 0 {
+		t.Fatal("no genesis file")
+	}
 }

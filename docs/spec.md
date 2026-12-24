@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.13 (2026-12-24: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.14 (2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -70,6 +70,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.14 | 2026-12-24 | Owner decision (replaces the 20 % of D5): `ownerShare` is 0.5 at the genesis and a decision sets it from 0.5 to 0.8, `cap` outside; the delegators get the rest. A raise waits 7 days, a cut applies at once, as before. No other change to the accounting (§5.9.2, §5.9.4, §8.4, §11) |
 | 9.13 | 2026-12-24 | The rule for a rotated signing key, missing so far: the relayer signs again with the present key what its former one signed and is still needed, the same data only (§7.4 step 5, §7.8). No contract, certificate or constant changes |
 | 9.12 | 2026-12-23 | What building the relayer changed. A majority can admit or reject an applicant, and its accepted residual at N = 7 is 300,000 CS, not 200,000 (§3.3 items 3 and 38). Relayer rules: watchdog (§7.5), signer sets with an unbound key, turns, several transactions at once, `post`, derived facts, first-wave mode (§5.14, §7.9, §7.10), `BandDay` for today (§5.7.3), `Payees` as of the epoch's start (§5.9.4), order of the pauses (§8.9). Corrected: the snapshot values (§7.6), the subject of a `reimburse` (§5.9.3), the ways out of a missed status (§5.6.3), the examples of §16. Contract change after all: Registry's `post` takes any type name of 1–32 ASCII letters, not only the types Registry carries (§5.8, §7.10) |
 | 9.11 | 2026-12-22 | **I-4** closed, with a limit (owner, 2026-12-22): in `Normal`, on 8 `Applied` records `applyRelayer` cancels the oldest one that is 3 days past `voteStart`, never listed by an applied `ConditionsDay` and without a passed outcome, else `limit` (§5.8, §14.2 item 4). `getRelayer`/`getRelayers` gain `listed` (0/1). **Rewards** clamps a `Participation` entry's `done` to its `expected` instead of refusing the certificate (§5.9.4). **Bonds** evicts status-only wallet rows on a full table, with a `statusFloor` (§5.6.3). No new method, type or channel |
@@ -250,7 +251,7 @@ values of [§11](#11-parameters).
 | **Free market**, **price band** | Prices are free inside a daily band (decisions D1, D11): an offer cannot be more than 5 % below or 20 % above the reference price, which is the previous day's average price of trades of at least 100 csUSDC between different wallets (D17; at the opening, the conservative price). If no such trade happens for 3 days, the reference falls 5 % a day so the market cannot freeze. Since revision 9.6 the relayers compute each day's band from Exchange's fills and certify it to Exchange (`BandDay`), which checks it against hard ratchet caps. A depositor may also set a maximum price for their own conversion. |
 | **Buyback** | Fees (bridge and swap) buy CS from the lowest asks; the CS go to relayers and their delegators. |
 | **Epoch**, **slot** | The reward period (7 days) and its hours (168 slots); each slot spends at most 1/168 of the epoch's fund, sent by Token to Exchange as a slice. |
-| **Owner share** | 20 % of a relayer's reward to its CS return address (D15); the rest to its delegators pro rata (the 16 largest, owner decision 2026-12-10). |
+| **Owner share** | At least 50 % of a relayer's reward (`ownerShare`, 50 % to 80 %, [§11](#11-parameters)) to its CS return address (D15); the rest to its delegators pro rata (the 16 largest, owner decision 2026-12-10). |
 | **`csClaimable`** | CS that Exchange owes to a wallet (bought CS, conversions, rewards, cancelled asks); the wallet takes them with `claimCs`. Bonds pays bonds and reserve directly. |
 | **Return address** | Where a contract sends a wallet's CS: Bonds sends bonds and reserve payouts to the relayer's `csReturn`; Exchange delivers claims to the claim's own wallet (no settable return addresses since revision 9.1). Emitted transfers carry no memo. |
 
@@ -2091,7 +2092,7 @@ so the users' window is unchanged and also holds against a coalition that bypass
 
 | Kind | Key / value | Pass | Targets | In the target |
 |---|---|---|---|---|
-| `param` | a parameter key / decimal | majority; two thirds for `minWithdrawal` | the contract that holds the key ([§11](#11-parameters)); `ownerShare` in Rewards | 7 days; Rewards: a raise of `ownerShare` 7 days, a cut at once |
+| `param` | a parameter key / decimal | majority; two thirds for `minWithdrawal` | the contract that holds the key ([§11](#11-parameters)); `ownerShare` in Rewards | 7 days; Rewards: `ownerShare` from 0.5 to 0.8, a raise 7 days, a cut at once |
 | `admitVersion`, `retireVersion` | version | majority | Registry, Attest, Tally, Rewards | at once; a retired version stays valid 14 days |
 | `price` | conservative price | majority | none on Credits since revision 9.6: an input of the relayers' `BandDay` | relayers apply a lowering at once, a raise from 7 days after execution, ×2 at most, one raise per 7 days |
 | `cap` | `cap\|dailyCap` | two thirds (D20) | none on Credits: `getApproved` for the vault's `Cap` | — |
@@ -2198,7 +2199,7 @@ end with what arrived (at least one source; the answer `time: not ready` before)
 - **low participation**: `done` below 50 % of `expected` over this and the previous closed epoch → the participation flag
   (`RelayerFlag` reason 1), level-triggered, never refusing a call; cleared on measured recovery.
 
-**`ownerShare`** (`param`, majority): a **raise waits 7 days**, a cut applies at once; it is a decimal with 6 decimals and
+**`ownerShare`** (`param`, majority): 0.5 at the genesis, from 0.5 to 0.8, both included (`cap` outside); a **raise waits 7 days**, a cut applies at once; it is a decimal with 6 decimals and
 the `block` key and value are not forced empty. Voter and relayer votes use a 16-byte wallet prefix in Tally's state (a collision
 needs a second preimage).
 
@@ -3280,7 +3281,7 @@ operator console, and re-send the certificates a target is missing. No order of 
 6. **Participation** (underspecified 6) = mint signatures within 10 minutes of the mint, digests,
    condition attestations for open applications and active relayers (N5), and participation reports (finding
    2), over the number expected of each; an epoch without deposits counts the others only.
-7. Each share: `ownerShare` (20 %) to `csReturn` (D15), the rest to the payees certified for that epoch pro
+7. Each share: `ownerShare` (50 % at the genesis, at least 50 %) to `csReturn` (D15), the rest to the payees certified for that epoch pro
    rata; parts below 0.001 CS merged into `csReturn`'s. Paid as `Payout` parts to claims in Exchange.
 8. Whatever the slices did not spend stays in the fund for the next epoch.
 
@@ -3697,7 +3698,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Conversion at mint | 2 %, min 1, max 20 csUSDC (Mint) | vote | rate ≤ 10 %, max ≤ `CONVERSION_MAX_HARD` = 100 csUSDC (also Token's and Exchange's per-credit cap since revision 9.6) |
 | Order limits | asks only (Q1): min 10 CS; ≤ 20 per wallet; ≤ 1,000 open asks, 1,100 records; a better ask evicts the worst of a full book (Task 12) | code | — |
 | Reward epoch / participation | 7 days / 80 % | code | — |
-| Owner share of rewards | 20 % | vote | ≤ 50 % |
+| Owner share of rewards | 50 % | vote | 50 % to 80 % |
 | Paid delegators per relayer | 16 (owner decision 2026-12-10; revision 8 said 100) | code | — |
 | Digest period / divergence rule | 1 hour / 3 in 24 | code | — |
 | Orphan rule | > 3 in 7 days → `Inactive` | code | — |
@@ -4560,7 +4561,7 @@ a slice, which buys from the lowest asks, here Bob's. With a fund of 0.36
 csUSDC it buys ≈ 18 CS over the week, as long as Bob's ask stays inside the band: from the third day without a qualifying trade the
 reference falls 5 % a day, and once the ceiling is below 0.020 the slices no longer reach the ask. Rewards' accounting gives ≈ 6 CS to each relayer that took part
 in at least 80 % of the work: R1, R2 and R3 (R3 missed one deposit out of two, but its late
-signature and its hourly digests count); the shares are paid as claims in Exchange. Each share goes 20 % to the relayer's owner and 80 % to
+signature and its hourly digests count); the shares are paid as claims in Exchange. Each share goes 50 % to the relayer's owner and 50 % to
 its delegators in proportion to their delegation. With more traffic the same rule gives
 proportionally more.
 

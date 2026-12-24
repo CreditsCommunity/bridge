@@ -507,13 +507,14 @@ func TestOwnerShareRange(t *testing.T) {
 		_, err := rw.Relay(ctx, w.Sign(decision(uint64(1+i), bad), 0, 1))
 		refusedWith(t, w, err, "cap")
 	}
-	relay(t, w, rw, decision(5, "0.800000"), seq(2))
-	if got := param(t, rw, "ownerShare"); got != "0.500000" {
-		t.Fatalf("a raise at once: %q", got)
+	r, err := rw.Relay(ctx, w.Sign(decision(5, "0.800000"), 0, 1))
+	must(t, err)
+	if got := param(t, rw, "ownerShare"); r.Answer != "pending" || got != "0.500000" {
+		t.Fatalf("a raise: %q, %q", r.Answer, got)
 	}
 	w.Advance(7 * day)
-	relay(t, w, rw, decision(6, "0.500000"), seq(2))
-	if got := param(t, rw, "ownerShare"); got != "0.500000" {
+	relay(t, w, rw, decision(6, "0.600000"), seq(2))
+	if got := param(t, rw, "ownerShare"); got != "0.600000" {
 		t.Fatalf("after the cut %q", got)
 	}
 }

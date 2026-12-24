@@ -452,7 +452,9 @@ func (n *Node) Send(ctx context.Context, from Signer, build func(innerID uint64)
 		return n.sendPayment(ctx, rec, tx, reused)
 	}
 	for {
-		c, err := n.connect(ctx)
+		// a connection of its own: a pooled one may be dead, after a restart of the node, and a send on it is of
+		// unknown outcome
+		c, err := n.dial(ctx)
 		if err != nil {
 			return fail(err)
 		}

@@ -1106,7 +1106,8 @@ Notes:
   own included), the same list at each. `BootstrapStep` sends `activateBootstrap` (after a random delay of up to two
   minutes) only when every founder of the list has applied and is qualified by Registry's own reading, and no applicant
   outside the list is qualified. There is no time limit: a smaller or different set 0 comes only from the operators
-  changing their lists. Without a list the relayer attests and never sends. While Registry is in `Bootstrap` and this is
+  changing their lists. In the last 10 minutes before 00:00 UTC it is not sent while a founder is qualified only by
+  the previous day's values, which Registry would no longer count if the call ran the next day. Without a list the relayer attests and never sends. While Registry is in `Bootstrap` and this is
   not so, the alarm `bootstrap-waiting` is on, and `ctl status` and `ctl pending` say who has not applied, who lacks
   which condition, which stranger is qualified and how many applications are not on the list.
   - **Stranger applications.** Registry holds 8 applications (so at most 8 founders), an application costs no bond,

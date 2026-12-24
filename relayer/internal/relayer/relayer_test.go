@@ -412,3 +412,12 @@ func TestKeysNeverLogged(t *testing.T) {
 		}
 	}
 }
+
+// A day's blocks do not fit a step of the cycle: the reports run behind it (review G7 I-4).
+func TestReportsRunInTheBackground(t *testing.T) {
+	t.Parallel()
+	g := newRig(t, sim.Options{}, 1)
+	if !g.Nodes[0].r.Background("Reports") {
+		t.Fatal("Reports is a step of the cycle")
+	}
+}

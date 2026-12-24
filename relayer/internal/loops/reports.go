@@ -19,6 +19,9 @@ const (
 	// Of one ReportsStep: a day is computed from thousands of blocks, and a send waits for consensus.
 	maxDaysComputed = 2
 	maxReportSends  = 8
+	// scanSaveEvery is after how many pages of blocks the progress of a day is written, besides when the step ends:
+	// a write waits for the disk, and a day is some 700 pages.
+	scanSaveEvery = 50
 	// resendAfterMs is how often an attestation may be sent again.
 	resendAfterMs = 3_600_000
 	// kindParticipation and kindConditions are Attest's kinds.
@@ -33,10 +36,13 @@ const (
 // reportState is the report of one day: the wallets once computed, and what was done with its chunks.
 type reportState struct {
 	Computed bool
-	Wallets  [][32]byte
-	Sent     []bool // a call for the chunk was answered pending or accepted
-	LastMs   int64  // of the last try, block time
-	Done     bool   // every chunk is counted
+	Scan     attest.DayScan // while the day is read
+	// Uncertain is the last uncertain block when the scan began.
+	Uncertain int64
+	Wallets   [][32]byte
+	Sent      []bool // a call for the chunk was answered pending or accepted
+	LastMs    int64  // of the last try, block time
+	Done      bool   // every chunk is counted
 	// DoneHead is the head when it was found counted; a block replaced from there on makes it be read once more.
 	DoneHead  int64
 	Rechecked bool
@@ -140,7 +146,8 @@ func (e *Env) waitedFor(t cert.Target, key string) bool {
 
 // ReportsStep sends Attest the participation reports of the last 30 days, the newest first: every day nobody had
 // accepted yet, and yesterday's in any case, whose submission counts for participation. A chunk goes again, at most
-// hourly, while getAttestation does not count this relayer's slot (spec 5.9.1).
+// hourly, while getAttestation does not count this relayer's slot (spec 5.9.1). A day's blocks may take longer than the
+// step: what was read is kept and the next one goes on.
 func (e *Env) ReportsStep(ctx context.Context) error {
 	if e.Ten.Attest == nil || e.Ten.Registry == nil || !e.memberOf(cert.TargetAttest) {
 		return nil
@@ -178,9 +185,27 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 				continue
 			}
 			computed++
-			r, err := attest.ComputeDay(ctx, e.Chain, uint32(d), deep)
+			// blocks already read were replaced: what was read may mix two chains
+			u := e.Health.Uncertain()
+			if st.Scan.First != 0 && u > st.Uncertain && u > st.Scan.Next {
+				e.log().Warn("reports: a block of a day being read was replaced: it is read again", "day", d, "block", u)
+				st.Scan = attest.DayScan{}
+			}
+			if st.Scan.First == 0 {
+				st.Uncertain = u
+			}
+			pages := 0
+			r, err := st.Scan.Read(ctx, e.Chain, uint32(d), deep, func() error {
+				if pages++; pages%scanSaveEvery != 0 {
+					return nil
+				}
+				return e.saveState(key, st)
+			})
 			if err != nil {
 				if ctx.Err() != nil {
+					if err := e.saveState(key, st); err != nil {
+						return err
+					}
 					return fmt.Errorf("loops: %w", ctx.Err())
 				}
 				// that day only: the others are computed
@@ -191,7 +216,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 				}
 				continue
 			}
-			st.Computed, st.Wallets = true, r.Wallets
+			st.Computed, st.Wallets, st.Scan = true, r.Wallets, attest.DayScan{}
 			if err := e.saveState(key, st); err != nil {
 				return err
 			}
@@ -205,7 +230,7 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 			}
 			continue
 		}
-		if sends+len(chunks) > maxReportSends {
+		if sends+len(chunks) > maxReportSends || !e.verdictOK() { // computing may have outlived the cycle
 			break
 		}
 		n, err := e.sendReport(ctx, key, d, today, now, chunks, &st)
@@ -247,6 +272,9 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 		if err := e.saveState(key, st); err != nil {
 			return n, err
 		}
+		if !e.verdictOK() { // right before the call: the reads above take time, and this step runs behind the cycle
+			break
+		}
 		n++
 		answer, err := e.Ten.Attest.Attest(ctx, d, kindParticipation, payload, e.Version)
 		if err != nil {
@@ -263,7 +291,7 @@ func (e *Env) sendReport(ctx context.Context, key string, d, today uint64, now i
 	}
 	if st.Done = counted == len(chunks); st.Done {
 		st.DoneHead = e.Health.Head
-	} else if reached == 0 && (lost > 0 || ctx.Err() != nil) {
+	} else if reached == 0 && (lost > 0 || ctx.Err() != nil || !e.verdictOK()) {
 		st.LastMs = before // nothing left: no wait
 	}
 	return n, e.saveState(key, st)

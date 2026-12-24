@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/evm"
@@ -74,6 +75,7 @@ func (e *Env) vaultAt(ctx context.Context, hour uint64) (cert.VaultValues, error
 		return none, e.evmError(err)
 	}
 	if h.Number.Uint64() < e.Cfg.Polygon.VaultDeployBlock {
+		e.warnOfTheDeployBlock(ctx, h.Number.Uint64())
 		return none, errNoVaultYet
 	}
 	v, err := e.Vault.Values(ctx, h.Number.Uint64())
@@ -81,4 +83,23 @@ func (e *Env) vaultAt(ctx context.Context, hour uint64) (cert.VaultValues, error
 		return none, e.evmError(err)
 	}
 	return v, nil
+}
+
+// warnOfTheDeployBlock warns, once, when the vault answers at a block before polygon.vault_deploy_block: the number is
+// then too high, and nothing is signed of the hours before it.
+func (e *Env) warnOfTheDeployBlock(ctx context.Context, block uint64) {
+	if e.DeployWarned == nil {
+		e.DeployWarned = &atomic.Bool{}
+	}
+	if e.DeployWarned.Load() || e.Vault == nil {
+		return
+	}
+	if _, err := e.Vault.Values(ctx, block); err != nil {
+		return // no vault there yet, as it should be
+	}
+	if e.DeployWarned.CompareAndSwap(false, true) {
+		e.log().Warn("the vault answers at a block before polygon.vault_deploy_block: the number is too high, and no "+
+			"view or digest is signed for the hours before it", "block", block,
+			"vault_deploy_block", e.Cfg.Polygon.VaultDeployBlock)
+	}
 }

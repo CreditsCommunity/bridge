@@ -3,6 +3,7 @@ package loops_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"path/filepath"
 	"strings"
@@ -341,7 +342,11 @@ func (e *env) paused(t *testing.T) bool {
 func (e *env) pause(t *testing.T) {
 	t.Helper()
 	e.refresh(t)
-	must(t, loops.PauseStep(ctx, e.L, true))
+	// offered and not known to have landed, or nothing left to sign, is for the caller to see in what follows
+	err := loops.PauseStep(ctx, e.L, true)
+	if !errors.Is(err, evm.ErrSendUnknown) && !errors.Is(err, loops.ErrPauseNotSigned) {
+		must(t, err)
+	}
 }
 
 func TestPauseOfferedUntilShown(t *testing.T) {

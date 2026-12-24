@@ -1,9 +1,12 @@
 package loops_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,5 +75,35 @@ func TestHourAndTheVaultDeployBlock(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A vault that answers before polygon.vault_deploy_block says that the number is too high: nothing is signed for those
+// hours, and one warning says why (review G7 M-4).
+func TestWarningOfADeployBlockTooHigh(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t, 3)
+	c.atOffset(t, time.Minute)
+	c.atOffset(t, time.Minute)
+	e := c.Envs[0]
+	e.digestEnv(t)
+	var out bytes.Buffer
+	e.L.Log = slog.New(slog.NewTextHandler(&out, nil))
+	warnings := func() int { return strings.Count(out.String(), "level=WARN msg=\"the vault answers") }
+	vault := e.L.Vault
+	e.L.Cfg.Polygon.VaultDeployBlock = e.L.Finalized.Number.Uint64() + 1000
+	// a vault that does not answer there is one not yet deployed
+	e.L.Vault = emptyVault{vault}
+	must(t, loops.VaultViewStep(ctx, e.L))
+	if warnings() != 0 {
+		t.Fatal(out.String())
+	}
+	e.L.Vault = vault
+	for range 2 {
+		must(t, loops.VaultViewStep(ctx, e.L))
+		must(t, loops.DigestStep(ctx, e.L))
+	}
+	if warnings() != 1 {
+		t.Fatal(warnings(), out.String())
 	}
 }

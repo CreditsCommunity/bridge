@@ -64,7 +64,7 @@ const (
 	// run first in the next one.
 	cycleBudget = time.Minute
 	// stepWait is how long a cycle waits for a step, and the step's deadline.
-	stepWait = 20 * time.Second
+	stepWait = loops.StepLimit
 	// guardWait is that of the watchdog and of the refresh before it.
 	guardWait = time.Minute
 	// backgroundWait is how long a cycle waits for a step that reads much (up to 1,024 delegation lists), and
@@ -138,7 +138,10 @@ type Relayer struct {
 	base context.Context
 	// pauseReads are the reads of Token's state a critical pause left running; they end with base
 	pauseReads *loops.PauseReads
-	stop       context.CancelFunc
+	pauseSends *loops.PauseSends
+	// deployWarned: the warning of polygon.vault_deploy_block is out
+	deployWarned atomic.Bool
+	stop         context.CancelFunc
 
 	refresh, watchdog, escalate, repause, prepare *task
 	steps                                         []*task
@@ -293,6 +296,7 @@ func New(d Deps) (*Relayer, error) {
 		posted: map[string][65]byte{}, away: map[string]time.Time{}, firstWave: isFirstWave(d.Cfg.Contracts)}
 	r.base, r.stop = context.WithCancel(context.Background())
 	r.pauseReads = loops.NewPauseReads(r.base)
+	r.pauseSends = &loops.PauseSends{}
 	r.maySign.Store(true)
 	r.watchOnly.Store(true) // until a record of this node wallet is read
 
@@ -376,7 +380,8 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Signer: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
-		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads,
+		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads, Run: r.base,
+		Sends: r.pauseSends, DeployWarned: &r.deployWarned,
 	}
 }
 
@@ -466,7 +471,7 @@ func (r *Relayer) wire() {
 	signs("Decisions", loops.DecisionStep)
 	signs("Bootstrap", method((*loops.Env).BootstrapStep))
 	plain("Genesis", method((*loops.Env).GenesisStep)).every = genesisEvery
-	signs("Reports", method((*loops.Env).ReportsStep))
+	background(signs("Reports", method((*loops.Env).ReportsStep)))
 	background(signs("Conditions", method((*loops.Env).ConditionsStep)))
 	background(signs("Voters", method((*loops.Env).VotersStep)))
 	participation := signs("Participation", loops.ParticipationStep)

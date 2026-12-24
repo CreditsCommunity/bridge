@@ -55,6 +55,8 @@ const (
 	trustedDays   = 30
 	activateDelay = 120 * time.Second
 	bootRetryMs   = 600_000
+	// midnightMarginMs is how long before 00:00 UTC activateBootstrap needs every founder qualified by the day's values.
+	midnightMarginMs = 600_000
 	// bondsWaitMs is how long the genesis waits for every founder's signature before it goes to Bonds (spec 9.8).
 	bondsWaitMs = 24 * 3_600_000
 	// The founders' caps that Token takes (spec 5.14 step 6): every set 0 is founders, who reach T.
@@ -194,7 +196,7 @@ func (e *Env) BootstrapStep(ctx context.Context) error {
 	if !me {
 		return nil
 	}
-	if err := e.activateStep(ctx, &st); err != nil {
+	if err := e.activateStep(ctx, &st, applicants); err != nil {
 		return err
 	}
 	if err := e.conditionsOfApplicants(ctx, &st, applicants); err != nil {
@@ -421,10 +423,10 @@ func (e *Env) withholdsBootstrap() bool {
 
 // lacking is, for each applicant, what keeps Registry from making it a founder: a condition not true on the day it is
 // nearest (today or yesterday), or a flag. Nothing for a qualified one.
-func (e *Env) lacking(ctx context.Context, applicants []contracts.Relayer) (map[uint64][]string, error) {
-	today := uint64(e.View.NowMs / dayMillis)
+func (e *Env) lacking(ctx context.Context, applicants []contracts.Relayer,
+	days ...uint64) (map[uint64][]string, error) {
 	out := map[uint64][]string{}
-	for _, day := range []uint64{today, today - 1} {
+	for _, day := range days {
 		values, err := e.Ten.Registry.Bootstrap(ctx, day)
 		if err != nil {
 			return nil, fmt.Errorf("loops: %w", err)
@@ -471,7 +473,8 @@ func (e *Env) blocked(ctx context.Context, applicants []contracts.Relayer) (*Boo
 	if w.NoList {
 		return w, nil
 	}
-	lacks, err := e.lacking(ctx, applicants)
+	today := uint64(e.View.NowMs / dayMillis)
+	lacks, err := e.lacking(ctx, applicants, today, today-1)
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +520,7 @@ func (e *Env) waitForFounders(ctx context.Context, st *bootState, applicants []c
 	return e.saveState(stateBootstrapDay, st)
 }
 
-func (e *Env) activateStep(ctx context.Context, st *bootState) error {
+func (e *Env) activateStep(ctx context.Context, st *bootState, applicants []contracts.Relayer) error {
 	now := e.View.NowMs
 	if st.Blocked != nil {
 		return nil
@@ -541,6 +544,22 @@ func (e *Env) activateStep(ctx context.Context, st *bootState) error {
 			return fmt.Errorf("loops: %w", err)
 		}
 		return nil
+	}
+	// Registry founds whoever is qualified when the call runs: near 00:00 UTC that may be by the values of the day that
+	// is ending alone, and a founder qualified only by the day before's would be left out
+	if now%dayMillis >= dayMillis-midnightMarginMs {
+		today, err := e.lacking(ctx, applicants, uint64(now/dayMillis))
+		if err != nil {
+			return err
+		}
+		// nothing blocks here, so whoever is not qualified today and was found qualified is a founder
+		for _, r := range applicants {
+			if len(today[r.ID]) > 0 && slices.ContainsFunc(e.Cfg.Relayer.Founders, func(f string) bool {
+				return f == base58.Encode(r.NodeWallet[:])
+			}) {
+				return nil
+			}
+		}
 	}
 	fee := e.Cfg.Credits.MaxFeeCS
 	balance, err := e.Chain.Balance(ctx, e.Self.NodeWallet)

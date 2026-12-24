@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -199,6 +200,13 @@ func TestLargeStore(t *testing.T) {
 	}
 	t.Logf("after 60 cycles: heap %d MB, %d goroutines, peak RSS %d MB, alarms %v", heapMB(), runtime.NumGoroutine(),
 		maxRSS(), x.r.Alarms())
+	seen := map[string]bool{}
+	for _, l := range strings.Split(x.logs.String(), "\n") {
+		if _, m, ok := strings.Cut(l, "level=ERROR "); ok && strings.Contains(m, "watchdog") && !seen[m[:min(len(m), 90)]] {
+			seen[m[:min(len(m), 90)]] = true
+			t.Logf("relayer %d: %.400s", old, m)
+		}
+	}
 	// one transaction in flight at the stop, as there is with any traffic: the restart checks ask the contract about it
 	inFlight := false
 	list, err := x.st.CertsAfter(0, n+10_000)

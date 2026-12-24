@@ -671,6 +671,12 @@ func (e *Env) StartRelayer(i int, faults, binary string) error {
 	return nil
 }
 
+// RelayerLog is what relayer i has logged, over all its runs.
+func (e *Env) RelayerLog(i int) []byte {
+	b, _ := os.ReadFile(filepath.Join(e.Work, "logs", fmt.Sprintf("r%d.log", i+1)))
+	return b
+}
+
 // StopRelayer stops relayer i with SIGTERM.
 func (e *Env) StopRelayer(i int) error {
 	p := e.Relayers[i]

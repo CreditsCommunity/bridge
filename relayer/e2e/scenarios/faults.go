@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -237,27 +238,32 @@ func (f *faulty) withheldBurns(ctx context.Context) (string, error) {
 	return fmt.Sprintf("burns %d and %d waited, alarmed, and were recorded once signed", first, second), nil
 }
 
-// R5 to R7 publish nothing and R1 is down, so that only three signatures can be read over HTTPS and the fourth has to
-// come from a post in Registry: a deposit is still minted and credited.
-func (f *faulty) httpsDown(ctx context.Context) (string, error) {
-	posts := func() (n int, err error) {
-		for _, i := range []int{4, 5, 6} {
-			p, err := f.e.Posts(ctx, i)
-			if err != nil {
-				return 0, err
-			}
-			n += p
+// postsOf counts the posts Registry took of the relayers.
+func (f *faulty) postsOf(ctx context.Context, relayers ...int) (n int, err error) {
+	for _, i := range relayers {
+		p, err := f.e.Posts(ctx, i)
+		if err != nil {
+			return 0, err
 		}
-		return n, nil
+		n += p
 	}
-	before, err := posts()
+	return n, nil
+}
+
+// A relayer that publishes nothing still reads the others' files and completes a certificate with its own signature,
+// so a post is needed only when those that publish are two fewer than the threshold.
+
+// R5 to R7 publish nothing and R1 and R2 are down: two signatures can be read over HTTPS, nobody can gather four
+// without a post in Registry, and a deposit is still minted and credited.
+func (f *faulty) httpsDown(ctx context.Context) (string, error) {
+	before, err := f.postsOf(ctx, 4, 5, 6)
 	if err != nil {
 		return "", err
 	}
 	if err := f.restart("no-https", 4, 5, 6); err != nil {
 		return "", err
 	}
-	if err := f.stop(0); err != nil {
+	if err := f.stop(0, 1); err != nil {
 		return "", err
 	}
 	id, user, err := f.newcomer(ctx)
@@ -267,25 +273,27 @@ func (f *faulty) httpsDown(ctx context.Context) (string, error) {
 	if err := f.credit(ctx, id, user); err != nil {
 		return "", err
 	}
-	after, err := posts()
+	after, err := f.postsOf(ctx, 4, 5, 6)
 	if err != nil || after <= before {
 		return "", fmt.Errorf("Registry took no post of R5 to R7: %d before, %d after: %v", before, after, err)
 	}
-	if err := f.e.StartRelayer(0, "", ""); err != nil {
-		return "", err
+	for _, i := range []int{0, 1} {
+		if err := f.e.StartRelayer(i, "", ""); err != nil {
+			return "", err
+		}
 	}
-	return fmt.Sprintf("with R5 to R7 on post alone and R1 down, deposit %d was minted and credited, %d posts taken",
+	return fmt.Sprintf("with R5 to R7 on post alone and R1 and R2 down, deposit %d was minted and credited, %d posts taken",
 		id, after-before), f.restart("", 4, 5, 6)
 }
 
-// With R1 to R3 down, every one of the four left is needed, and R7 is read from Registry's post alone: a deposit is
-// minted and ordered, a burn recorded and paid, all with its signature.
+// With R1 to R3 down every one of the four left is needed, and R6 and R7 are read from Registry's post alone: a
+// deposit is minted and ordered, a burn recorded and paid, all with their signatures.
 func (f *faulty) postsAlone(ctx context.Context) (string, error) {
-	before, err := f.e.Posts(ctx, 6)
+	before, err := f.postsOf(ctx, 5, 6)
 	if err != nil {
 		return "", err
 	}
-	if err := f.restart("no-https", 6); err != nil {
+	if err := f.restart("no-https", 5, 6); err != nil {
 		return "", err
 	}
 	if err := f.stop(0, 1, 2); err != nil {
@@ -305,9 +313,9 @@ func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 	if err := f.e.WaitRecorded(ctx, burned); err != nil {
 		return "", err
 	}
-	after, err := f.e.Posts(ctx, 6)
+	after, err := f.postsOf(ctx, 5, 6)
 	if err != nil || after <= before {
-		return "", fmt.Errorf("Registry took no post of R7: %d before, %d after: %v", before, after, err)
+		return "", fmt.Errorf("Registry took no post of R6 and R7: %d before, %d after: %v", before, after, err)
 	}
 	for _, i := range []int{0, 1, 2} {
 		if err := f.e.StartRelayer(i, "", ""); err != nil {
@@ -322,8 +330,8 @@ func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 	if err := f.e.WaitPaid(ctx, burned); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("with R7 on post alone and R1 to R3 down: deposit %d minted and ordered, burn %d recorded and "+
-		"paid, %d posts of R7 taken", id, burned, after-before), f.restart("", 6)
+	return fmt.Sprintf("with R6 and R7 on post alone and R1 to R3 down: deposit %d minted and ordered, burn %d recorded and "+
+		"paid, %d posts taken", id, burned, after-before), f.restart("", 5, 6)
 }
 
 // Four members that sign no MintOrder leave the deposit minted and not credited.
@@ -381,27 +389,40 @@ func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
 	return fmt.Sprintf("R1 died after storing its Burn signature, restarted, and burn %d is recorded", burned), nil
 }
 
-// A relayer of a version the bridge has not admitted is told so and is not needed.
+// A relayer of a version the bridge has not admitted has its digest refused while the others' is taken. Its
+// certificates carry no version, so its signatures still count.
 func (f *faulty) unadmitted(ctx context.Context) (string, error) {
 	if err := f.e.StopRelayer(0); err != nil {
 		return "", err
 	}
+	since := len(f.e.RelayerLog(0))
 	if err := f.e.StartRelayer(0, "", "relayer-unadmitted"); err != nil {
 		return "", err
 	}
-	id, user, err := f.newcomer(ctx)
-	if err != nil {
+	// the digest is the hourly call that names the version
+	if err := f.e.Live(ctx, 2*time.Hour, time.Hour, 0); err != nil {
 		return "", err
 	}
-	if err := f.credit(ctx, id, user); err != nil {
-		return "", err
-	}
-	var status control.Status
-	err = f.e.Wait(ctx, 6*time.Minute, "R1 to see that its version is not admitted", func() (bool, error) {
-		if err := ctlJSON(ctx, f.e, 0, &status, "status"); err != nil {
+	var period uint64
+	err := f.e.Wait(ctx, 8*time.Minute, "R1's digest to be refused and the others' taken", func() (bool, error) {
+		m := refusedDigest.FindSubmatch(f.e.RelayerLog(0)[since:])
+		if m == nil {
+			return false, fmt.Errorf("R1 has had no digest refused")
+		}
+		var err error
+		if period, err = strconv.ParseUint(string(m[1]), 10, 64); err != nil {
 			return false, err
 		}
-		return status.Relayer != nil && !status.Relayer.VersionAdmitted, fmt.Errorf("%+v", status.Relayer)
+		d, err := f.e.Ten.Tally.Digests(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, p := range d.Periods {
+			if p.Period == period {
+				return p.HasAccepted, fmt.Errorf("digest %d is not accepted", period)
+			}
+		}
+		return false, fmt.Errorf("Tally holds no digest %d", period)
 	})
 	if err != nil {
 		return "", err
@@ -409,8 +430,11 @@ func (f *faulty) unadmitted(ctx context.Context) (string, error) {
 	if err := f.e.StopRelayer(0); err != nil {
 		return "", err
 	}
-	return "R1 ran a version that is not admitted, saw it, and the others minted", f.e.StartRelayer(0, "", "relayer")
+	return fmt.Sprintf("R1 ran a version that is not admitted: its digest %d was refused, the others' accepted", period),
+		f.e.StartRelayer(0, "", "relayer")
 }
+
+var refusedDigest = regexp.MustCompile(`digest ([0-9]+): contracts: refused`)
 
 // One Polygon source leaves a deposit's log out: the relayers sign nothing from sources that disagree, and do once
 // they agree again.

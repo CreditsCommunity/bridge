@@ -224,7 +224,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">2</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Alice deposits 100 USDC into the vault on Polygon, plus the 0.01 POL gas fee that goes to the vault’s gas pool. It becomes deposit no. 0.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Alice deposits 100 USDC into the vault on Polygon, plus the 0.1 POL gas fee that goes to the vault’s gas pool. It becomes deposit no. 0.</p>
 <p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDC + POL → vault</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
@@ -246,7 +246,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">5</p>
-<p style="flex:1;font-size:30px;line-height:1.35">Carol deposits 500 USDC (+ 0.01 POL to the gas pool). R2 and R3 approve: 500 csUSDC minted, 2 % converted (≈ 499 CS), ≈ 489.95 csUSDC to Carol.</p>
+<p style="flex:1;font-size:30px;line-height:1.35">Carol deposits 500 USDC (+ 0.1 POL to the gas pool). R2 and R3 approve: 500 csUSDC minted, 2 % converted (≈ 499 CS), ≈ 489.95 csUSDC to Carol.</p>
 <p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">USDC: Carol → vault</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
@@ -290,8 +290,8 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <div style="display:flex;flex-direction:column;gap:20px">
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#1F8A70">11</p>
-<p style="flex:1;font-size:30px;line-height:1.35">The pool holds 0.02 POL: the fees of Alice’s and Carol’s deposits.</p>
-<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">Pool: 0.02 POL</p>
+<p style="flex:1;font-size:30px;line-height:1.35">The pool holds 0.2 POL: the fees of Alice’s and Carol’s deposits.</p>
+<p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">Pool: 0.2 POL</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:28px;background:#FFFFFF;border-radius:16px;padding:24px 32px">
 <p style="font-size:32px;font-weight:600;width:56px;color:#14213D">12</p>
@@ -304,7 +304,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <p style="font-size:26px;background:#1F8A70;color:#F7F5EF;padding:8px 20px;border-radius:999px;white-space:nowrap">Pool → R1: ≈ 0.006 POL</p>
 </div>
 </div>
-<p style="font-size:28px;color:#3D4A63">R1 is not out of pocket, and the update reaches the vault within minutes. About 0.014 POL stay in the pool for the next one.</p>
+<p style="font-size:28px;color:#3D4A63">R1 is not out of pocket, and the update reaches the vault within minutes. About 0.194 POL stay in the pool for the next one.</p>
 <aside>The refund amount is an estimate, to be measured on Polygon testnet. Only the first submission that changes something is refunded, with limits per call and per hour, so nobody can empty the pool by sending updates in a loop.</aside>
 </section></div>
 <div class="slide" id="s15"><section id="a-balance" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:40px">
@@ -312,7 +312,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <table style="font-family:Inter, Arial, sans-serif;font-size:30px;color:#14213D">
 <tr><th style="width:28%;text-align:left">Who</th><th style="width:22%;text-align:right">USDC on Polygon</th><th style="width:22%;text-align:right">csUSDC</th><th style="width:28%;text-align:right">CS</th></tr>
 <tr><td style="text-align:left">Vault (users’ USDC)</td><td style="text-align:right">400.05</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
-<tr><td style="text-align:left">Vault gas pool</td><td style="text-align:right">≈ 0.014 POL</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
+<tr><td style="text-align:left">Vault gas pool</td><td style="text-align:right">≈ 0.194 POL</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
 <tr><td style="text-align:left">Alice</td><td style="text-align:right">—</td><td style="text-align:right">97.95</td><td style="text-align:right">99.85</td></tr>
 <tr><td style="text-align:left">Carol</td><td style="text-align:right">—</td><td style="text-align:right">289.75</td><td style="text-align:right">10,499.45</td></tr>
 <tr><td style="text-align:left">Bob</td><td style="text-align:right">+199.95</td><td style="text-align:right">11.99</td><td style="text-align:right">39,400.70 on offer</td></tr>
@@ -320,7 +320,7 @@ x-connector{display:block;align-self:center;border-top:4px solid currentColor;}
 <tr style="background:#E3ECF6"><td style="text-align:left">csUSDC in circulation</td><td style="text-align:right"></td><td style="text-align:right">400.05</td><td style="text-align:right"></td></tr>
 </table>
 <p style="font-size:32px;line-height:1.4;color:#14213D"><b>400.05 csUSDC</b> on Credits are backed by <b>400.05 USDC</b> in the vault. The rule holds.</p>
-<aside>600 USDC came in (100 from Alice, 500 from Carol) and 199.95 went out to Bob. The 0.05 fee of Bob’s withdrawal stays as csUSDC in the fee fund, still backed by the vault. The gas pool received 0.02 POL from the two deposits and paid about 0.006 POL back to R1 for sending a signer-list update (previous slide); it is kept apart from users’ USDC. Amounts are rounded; csUSDC has 6 decimals like USDC, CS amounts are kept to 6 decimals.</aside>
+<aside>600 USDC came in (100 from Alice, 500 from Carol) and 199.95 went out to Bob. The 0.05 fee of Bob’s withdrawal stays as csUSDC in the fee fund, still backed by the vault. The gas pool received 0.2 POL from the two deposits and paid about 0.006 POL back to R1 for sending a signer-list update (previous slide); it is kept apart from users’ USDC. Amounts are rounded; csUSDC has 6 decimals like USDC, CS amounts are kept to 6 decimals.</aside>
 </section></div>
 <div class="slide" id="s16"><section id="a-rewards" data-transition="fade" style="background:#F7F5EF;color:#14213D;font-family:Inter, Arial, sans-serif;padding:128px;display:flex;flex-direction:column;gap:48px">
 <h2 style="font-family:'Space Grotesk', Arial, sans-serif;font-size:72px;font-weight:700">How the relayers are paid</h2>

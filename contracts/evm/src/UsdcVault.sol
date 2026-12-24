@@ -146,7 +146,7 @@ contract UsdcVault is IUsdcVault, EIP712, ReentrancyGuard {
             isWhitelisted[f.signer] = true;
         }
         foundersInSet = n;
-        _gas.gasFee = 0.01 ether;
+        _gas.gasFee = 0.1 ether; // MAX_GAS_FEE: a vote can only lower it (D13, 2026-12-24)
         _gas.gasPoolTarget = 50 ether;
         _gas.maxRefundPerTx = 0.5 ether;
         _gas.maxRefundGasPrice = 500 gwei;

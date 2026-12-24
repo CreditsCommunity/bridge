@@ -52,10 +52,10 @@ contract ScenariosTest is VaultTestBase {
         assertEq(vault.threshold(), 2);
         assertEq(vault.unpauseThreshold(), 2);
 
-        // Step 2: Alice deposits 100 (+0.01 POL): id 0. Step 6: Carol deposits 500 (+0.01 POL): id 1.
+        // Step 2: Alice deposits 100 (+0.1 POL): id 0. Step 6: Carol deposits 500 (+0.1 POL): id 1.
         assertEq(_deposit(alice, 100 * USDC), 0);
         assertEq(_deposit(carol, 500 * USDC), 1);
-        assertEq(vault.gasPool(), 0.02 ether);
+        assertEq(vault.gasPool(), 0.2 ether);
 
         // Steps 8-10: Bob's burn of 200 nets 199.95; R1 and R3 sign; below 1,000: paid at once.
         _paid(_do(0, bob, 199_950_000, _r(1, 3)));
@@ -75,18 +75,18 @@ contract ScenariosTest is VaultTestBase {
         vault.updateSigners(s, sigs);
         uint256 refund = r1Submitter.balance - before;
         assertGt(refund, 0);
-        // DISCREPANCY (spec 16.1 step 11 and the 'After step 11' table: refund ~0.006 POL, pool ~0.014 POL): the
-        // measured refund is ~0.0135 POL (about 340k gas at 40 gwei incl. overhead), so the pool is ~0.0065 POL. The spec
+        // DISCREPANCY (spec 16.1 step 11 and the 'After step 11' table: refund ~0.006 POL, pool ~0.194 POL): the
+        // measured refund is ~0.0135 POL (about 340k gas at 40 gwei incl. overhead), so the pool is ~0.1865 POL. The spec
         // marks 0.006 as an estimate 'to be measured'; the vault rule (refund = gas used * min(gasprice, cap)) is asserted.
         // Spec: "about 150,000 gas at 40 gwei" = 0.006 POL, an estimate. Accept the same order of magnitude.
         assertLt(refund, 0.02 ether, "refund far above the spec estimate");
         emit log_named_uint("refund wei (spec estimate 0.006 POL)", refund);
         assertTrue(vault.isSigner(altKeyOf(2)));
 
-        // "After step 11": vault 400.05 USDC; gas pool about 0.014 POL.
+        // "After step 11": vault 400.05 USDC; gas pool about 0.194 POL.
         assertEq(vault.userUsdc(), 400_050_000); // 400.05
         assertEq(usdc.balanceOf(address(vault)), 400_050_000);
-        assertEq(vault.gasPool(), 0.02 ether - refund); // ~0.014 POL
+        assertEq(vault.gasPool(), 0.2 ether - refund); // ~0.19 POL
         assertEq(address(vault).balance, vault.gasPool());
         assertEq(vault.threshold(), 2);
         assertEq(vault.unpauseThreshold(), 2);

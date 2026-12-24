@@ -348,7 +348,7 @@ func (a *anvil) mintUsdc(to common.Address, n int64) {
 	a.ok(a.send(a.dev, &a.usdc, a.pack(a.mock, "mint", to, big.NewInt(n*usdcUnit)), nil, 0))
 }
 
-var gasFee = big.NewInt(1e16) // the vault's initial gasFee
+var gasFee = big.NewInt(1e17) // the vault's initial gasFee, 0.1 POL
 
 func (a *anvil) depositCall(amount, maxCsPrice uint64) []byte {
 	return a.pack(vaultABI, "deposit", new(big.Int).SetUint64(amount*usdcUnit),

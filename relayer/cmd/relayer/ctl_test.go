@@ -215,6 +215,7 @@ func TestEveryCommandMakesItsOp(t *testing.T) {
 		{[]string{"deliver-cs"}, control.Op{Kind: "deliver-cs"}},
 		{[]string{"deliver-cs", "w"}, control.Op{Kind: "deliver-cs", Wallet: "w"}},
 		{[]string{"leave", "--no-wallet-sig"}, control.Op{Kind: "leave", NoWalletSig: true}},
+		{[]string{"leave", "--give-up-epoch"}, control.Op{Kind: "leave", GiveUpEpoch: true}},
 		{[]string{"withdraw-bond"}, control.Op{Kind: "withdraw-bond"}},
 		{[]string{"withdraw-bond-deposit"}, control.Op{Kind: "withdraw-bond-deposit"}},
 		{[]string{"release-excess-bond"}, control.Op{Kind: "release-excess-bond"}},

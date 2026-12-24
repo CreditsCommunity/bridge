@@ -530,10 +530,10 @@ func TestPayoutSplitVectors(t *testing.T) {
 		}
 	}
 	pay := func(b byte, n int64) cert.Payee { return cert.Payee{Wallet: w(b), WholeCS: n} }
-	// the owner's 20 % and the payees pro rata, floored; the rounding goes to csReturn
+	// the owner's 50 % and the payees pro rata, floored; the rounding goes to csReturn
 	a, ae := member(1, 11, 80, pay(21, 1), pay(22, 2))
-	check("split", in(200_000, a, ae),
-		payload(line(11, 200_000_001), line(21, 266_666_666), line(22, 533_333_333)))
+	check("split", in(500_000, a, ae),
+		payload(line(11, 500_000_001), line(21, 166_666_666), line(22, 333_333_333)))
 	// 80 %: the second is not eligible, nor the inactive, nor the one that joined during the epoch
 	b, be := member(2, 12, 79)
 	x, xe := member(3, 13, 100)
@@ -542,34 +542,40 @@ func TestPayoutSplitVectors(t *testing.T) {
 	y.JoinedMs = 1001
 	z, ze := member(5, 15, 100)
 	z.JoinedMs = 1000
-	check("eligibility", in(200_000, a, ae, b, be, x, xe, y, ye, z, ze),
-		payload(line(11, 100_000_001), line(15, 500_000_000), line(21, 133_333_333), line(22, 266_666_666)))
+	check("eligibility", in(500_000, a, ae, b, be, x, xe, y, ye, z, ze),
+		payload(line(11, 250_000_001), line(15, 500_000_000), line(21, 83_333_333), line(22, 166_666_666)))
 	// a payee part below 10^6 ppb is csReturn's
 	d, de := member(1, 11, 100, pay(21, 999_999), pay(22, 1))
-	check("dust", in(0, d, de), payload(line(11, 1_000), line(21, 999_999_000)))
+	check("dust", in(500_000, d, de), payload(line(11, 500_000_500), line(21, 499_999_500)))
 	// no payees: the whole share to csReturn; a wallet in two lists is summed
 	e1, ee1 := member(1, 11, 100)
 	e2, ee2 := member(2, 12, 100, pay(11, 1))
 	e3, ee3 := member(3, 13, 100)
-	check("no payees", in(200_000, e1, ee1, e2, ee2, e3, ee3),
-		payload(line(11, 333_333_333+266_666_667), line(12, 66_666_666), line(13, 333_333_333)))
+	check("no payees", in(500_000, e1, ee1, e2, ee2, e3, ee3),
+		payload(line(11, 333_333_333+166_666_667), line(12, 166_666_666), line(13, 333_333_333)))
 	// nobody eligible: no part
-	check("nobody", in(200_000, b, be))
+	check("nobody", in(500_000, b, be))
 	// 64 wallets per part
 	var many []any
 	for i := range 40 {
 		m, p := member(byte(i), byte(100+i), 100, pay(byte(200), 1), pay(byte(150+i), 1))
 		many = append(many, m, p)
 	}
-	got, err := loops.PayoutParts(contracts.Accounting{Epoch: 5}, in(200_000, many...))
+	got, err := loops.PayoutParts(contracts.Accounting{Epoch: 5}, in(500_000, many...))
 	must(t, err)
 	if len(got) != 2 || strings.Count(got[0], ":") != 64 || strings.Count(got[1], ":") != 17 {
 		t.Fatalf("%d parts", len(got))
 	}
 	// a closed accounting that counted otherwise is refused
 	if _, err := loops.PayoutParts(contracts.Accounting{Epoch: 5, Closed: true, Eligible: 2, Parts: 1},
-		in(200_000, a, ae)); err == nil {
+		in(500_000, a, ae)); err == nil {
 		t.Fatal("a different count was taken")
+	}
+	// an ownerShare outside 50 % to 80 % is not one Rewards can hold
+	for _, owner := range []uint64{499_999, 800_001} {
+		if _, err := loops.PayoutParts(contracts.Accounting{Epoch: 5}, in(owner, a, ae)); err == nil {
+			t.Fatalf("ownerShare %d was taken", owner)
+		}
 	}
 }
 
@@ -757,7 +763,7 @@ func decide(t *testing.T, w *sim.World, seq uint64, value string) {
 	relayRewards(t, w, d, 0, 1, 2)
 }
 
-// A cut of ownerShare applies at once and a raise after 7 days: the split follows both.
+// A raise of ownerShare applies after 7 days and a cut at once: the split follows both.
 func TestPayoutAfterOwnerShareDecisions(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)
@@ -766,11 +772,11 @@ func TestPayoutAfterOwnerShareDecisions(t *testing.T) {
 	for _, e := range c.Envs {
 		e.run(t, loops.PayeesStep)
 	}
-	decide(t, c.W, 1, "0.100000")
+	decide(t, c.W, 1, "0.600000")
 	// the set changes and the members stay: their tenure is read back through the sets
 	relayRewards(t, c.W, c.W.SignerSetFact(1, []int{0, 1, 2}, false), 0, 1, 2)
 	advanceTo(t, c.W, 1, 20*time.Minute)
-	decide(t, c.W, 2, "0.300000")
+	decide(t, c.W, 2, "0.550000")
 	sourcesIn(t, c.W, []uint64{100, 100, 100}, allSources...)
 	c.pipe(t)
 	c.Envs[0].closeAfterDelay(t)
@@ -929,7 +935,7 @@ func TestPayoutSplitAsTheContractPays(t *testing.T) {
 		"74NM51ZxRLfHPeWnpfDse7GRiDrpuKP58eRzpaYKe7b8", "74NM51aZ27mp9zRWCTCMPGsLwa8vxjUGv6xQVkZhyVS2",
 		"74NM51b9cttLvLLDaFAq8SUGAvR329ZUhZUpAvb6JsGv", "74NM51bkDfzsggEvx39Jsc5BQGh95ZegV21Dr6cUeF7p"}
 	members := func(n int, done func(i int) (uint64, uint64)) loops.RewardInputs {
-		in := loops.RewardInputs{Epoch: 0, EpochStartMs: 1000, OwnerPpm: 200_000}
+		in := loops.RewardInputs{Epoch: 0, EpochStartMs: 1000, OwnerPpm: 500_000}
 		var part []cert.PartEntry
 		for i := range n {
 			node := [32]byte{0: 2, 31: byte(i + 1)}
@@ -959,12 +965,12 @@ func TestPayoutSplitAsTheContractPays(t *testing.T) {
 	// uneven stakes 3:1
 	in := members(3, full)
 	in.Members[0].Payees = []cert.Payee{{Wallet: key(payeeBig), WholeCS: 3}, {Wallet: key(payeeSmall), WholeCS: 1}}
-	check("uneven", in, map[string]uint64{cs[0]: 66_666_667, cs[1]: 333_333_333, cs[2]: 333_333_333,
-		payeeBig: 200_000_000, payeeSmall: 66_666_666})
+	check("uneven", in, map[string]uint64{cs[0]: 166_666_667, cs[1]: 333_333_333, cs[2]: 333_333_333,
+		payeeBig: 125_000_000, payeeSmall: 41_666_666})
 	// dust: a payee of 1 beside 10^12 gets nothing, its part is csReturn's
 	in = members(14, full)
 	in.Members[0].Payees = []cert.Payee{{Wallet: key(payeeSmall), WholeCS: 1_000_000_000_000}, {Wallet: key(payeeBig), WholeCS: 1}}
-	want := map[string]uint64{cs[0]: 14_285_715, payeeSmall: 57_142_856}
+	want := map[string]uint64{cs[0]: 35_714_286, payeeSmall: 35_714_285}
 	for _, w := range cs[1:] {
 		want[w] = 71_428_571
 	}

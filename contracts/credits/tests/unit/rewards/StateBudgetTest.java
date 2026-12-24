@@ -1,8 +1,8 @@
 /**
  * Rewards' whole state at its bounds (plan Task 31a, S16; spec §5.9.2, §5.11, target 400 KB): a copy of 64 members and a full
  * genesis with 16 versions, the mirror of 64 records with 256 tombstones, the 128 flags, the accounting of one epoch (64
- * wallets' participation, 64 lists of 16 payees), the plan of 1,024 payout wallets (the most the 10^6 ppb floor lets exist, with ownerShare 0: 64 members x (15 payee parts of at least 10^6 ppb and a csReturn)); with ownerShare 0.2 it is 864 (64
- * csReturns plus 800 payee parts of 10^6 in a pot of 0.8 x 10^9), 4 closed epochs, the tenure of 64 members, a close in
+ * wallets' participation, 64 lists of 16 payees), the plan of 1,024 payout wallets (64 members x 16, above what the money allows: with the owner's share at least 0.5
+ * the payees' pot is at most 0.5 x 10^9, so at most 500 payee parts of 10^6 ppb and 64 csReturns), 4 closed epochs, the tenure of 64 members, a close in
  * progress, the decisions (16 pending over 256 subjects, the proposal-id window), the eight channel ends, the status window
  * and two snapshots.
  */

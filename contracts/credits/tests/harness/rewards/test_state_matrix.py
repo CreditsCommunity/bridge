@@ -21,7 +21,7 @@ def cells(y):
     y.epoch_end(0)
     relay("participation", y.part_cert(0, SRC_MINT, {i: (10, 10) for i in range(y.n)}))
     relay("payees", y.payees_cert(0, 0, [(cm.key("w-matrix-payee"), 5)]))
-    relay("decision", y.decision(80, rwenv.K_PARAM, "ownerShare", "0.1"))
+    relay("decision", y.decision(80, rwenv.K_PARAM, "ownerShare", "0.5"))
     run("close", y.relayer, "closeAccounting", cm.L(0))
     return out
 

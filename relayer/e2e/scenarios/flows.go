@@ -58,10 +58,19 @@ func votesFlows(e *harness.Env) []Scenario {
 func releaseFlows(e *harness.Env) []Scenario {
 	// e is nil while the list is only asked for (relayer-e2e checks the suite's name so)
 	i := func() int { return len(e.Relayers) - 1 }
+	// the bond as the member had it before it left
+	var had units.CS
 	return []Scenario{
 		named(smoke(e), "genesis"),
-		{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, i()) }},
-		{"bond-release", func(ctx context.Context) (string, error) { return bondRelease(ctx, e, i()) }},
+		{"leave", func(ctx context.Context) (string, error) {
+			b, _, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i()))
+			if err != nil {
+				return "", err
+			}
+			had = b.BondCS
+			return leave(ctx, e, i())
+		}},
+		{"bond-release", func(ctx context.Context) (string, error) { return bondRelease(ctx, e, i(), had) }},
 		{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e, "release") }},
 	}
 }
@@ -495,8 +504,8 @@ func epochFlows(e *harness.Env) []Scenario {
 
 // bondRelease lives the 30 days after relayer i's exit, has its BondClear applied and takes the bond back: all of it to
 // its return wallet, the call's fee being the node wallet's.
-func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
-	const dayMs, bondCS = 86_400_000, units.CS(100_000_000_000)
+func bondRelease(ctx context.Context, e *harness.Env, i int, had units.CS) (string, error) {
+	const dayMs = 86_400_000
 	node := e.NodeWallet(i)
 	bond := func() (contracts.Bond, error) {
 		b, ok, err := e.Ten.Bonds.Bond(ctx, node)
@@ -532,8 +541,16 @@ func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if err := waitApplied(ctx, e, 8*time.Minute, cert.BondClear); err != nil {
 		return "", err
 	}
-	if b.BondCS != bondCS {
-		return "", fmt.Errorf("the bond is %s CS, not %s", b.BondCS, bondCS)
+	params, err := e.Ten.Bonds.Params(ctx)
+	if err != nil {
+		return "", err
+	}
+	amount, err := units.ParseCS(params["bondAmount"])
+	if err != nil {
+		return "", err
+	}
+	if err := wholeBond(had, b.BondCS, amount); err != nil {
+		return "", err
 	}
 	before, err := e.Credits.Node.Balance(ctx, b.CsReturn)
 	if err != nil {
@@ -554,6 +571,16 @@ func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
 	}
 	return fmt.Sprintf("relayer %d's BondClear applied 30 days after its exit; withdraw-bond returned %s CS, to the "+
 		"unit, to its return wallet", i+1, b.BondCS), nil
+}
+
+// wholeBond is why the bond held at BondClear is not the whole one: had is what the member had before it left, which is
+// Bonds' bondAmount.
+func wholeBond(had, held, amount units.CS) error {
+	if had != amount || held != had {
+		return fmt.Errorf("the member had a bond of %s CS before it left and Bonds holds %s; bondAmount is %s", had,
+			held, amount)
+	}
+	return nil
 }
 
 // books wants what the suite leaves behind to agree: the nine copies at Registry's set, the csUSDC in circulation and

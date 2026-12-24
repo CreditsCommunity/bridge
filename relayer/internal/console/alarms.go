@@ -30,7 +30,7 @@ var alarmTexts = func() map[string]string {
 		"Two different facts for one key, or something of yours elsewhere differs: that subject is not signed. Check that only one relayer uses these keys, that the store is the newest, and your node.": "cert-conflict",
 		"A deposit and Mint do not agree, or cannot be followed. Compare the deposit on Polygon with Mint; tell the other relayers.": "mint-mismatch mint-differs " +
 			"mint-list-full mint-unreported mint-unverified mint-history-incomplete deposit-gap deposit-invalid order-differs order-missing",
-		"Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once (page Leaving).": "bond-withdrawable",
+		"Your bond is cleared and still in Bonds, where a majority can still slash it: withdraw at once (page Membership).": "bond-withdrawable",
 		"Something is not delivered. Check the node wallet's CS, that all contracts are configured, and the channel.": "channel-lag " +
 			"channel-mismatch copy-lag relay-lag relay-refused decision-undelivered decision-expired epoch-expired unconfigured-target",
 		"In Bootstrap the founders are not all applied and qualified, or a stranger is, or the list is empty.": "bootstrap-waiting",

@@ -42,6 +42,23 @@ var ErrNoTimedReader = errors.New("contracts: no timed reader")
 // AlarmTimedReads is the alarm raised at the budget.
 const AlarmTimedReads = "timed-reads"
 
+// OperatorShare is the most of a day's budget that the operator's commands (control.API: ctl and the console) may use,
+// so that they never take the relayer's own reads; a smaller budget gives them a fifth.
+const OperatorShare = 100
+
+// operatorReads marks, in the number of a day, the count of the operator's reads, which are in the day's count too.
+const operatorReads = uint64(1) << 62
+
+type operatorKey struct{}
+
+// Operator marks the reads made with ctx as the operator's.
+func Operator(ctx context.Context) context.Context {
+	return context.WithValue(ctx, operatorKey{}, true)
+}
+
+// IsOperator says whether ctx carries that mark.
+func IsOperator(ctx context.Context) bool { return ctx.Value(operatorKey{}) != nil }
+
 // TimedStore keeps the count of a day's timed reads and their fees; store.Store is one.
 type TimedStore interface {
 	TimedReads(day uint64) (count int, feeCS units.CS, err error)
@@ -98,12 +115,29 @@ func (t *TimedReader) read(ctx context.Context, contract [32]byte, method string
 			return nil, fmt.Errorf("%w: %d today, %s not read", ErrTimedBudget, count, method)
 		}
 	}
+	operator := !essential && IsOperator(ctx)
+	if operator {
+		used, _, err := t.store.TimedReads(day | operatorReads)
+		if err != nil {
+			return nil, fmt.Errorf("contracts: timed reads: %w", err)
+		}
+		if share := min(OperatorShare, t.budget/5); used >= share {
+			return nil, fmt.Errorf("%w: the operator's share (%d a day, for ctl and the console) is used up, %s not read",
+				ErrTimedBudget, share, method)
+		}
+	}
 	v, res, err := t.node.ReadSigned(ctx, t.key, contract, method, t.maxFee, params...)
 	handed := err == nil || errors.Is(err, credits.ErrRefused) || errors.Is(err, credits.ErrGetterFailed) ||
 		errors.Is(err, credits.ErrBadResponse) || errors.Is(err, credits.ErrOutcomeUnknown)
 	if handed {
 		if _, e := t.store.AddTimedRead(day, max(res.FeeCS, 0)); e != nil {
 			return nil, fmt.Errorf("contracts: timed reads: %w", errors.Join(e, err))
+		}
+		if operator {
+			// the fee is counted once, above
+			if _, e := t.store.AddTimedRead(day|operatorReads, 0); e != nil {
+				return nil, fmt.Errorf("contracts: timed reads: %w", errors.Join(e, err))
+			}
 		}
 	}
 	if errors.Is(err, credits.ErrRefused) {

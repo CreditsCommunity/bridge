@@ -61,6 +61,8 @@ type block struct {
 	Lines []line
 	Table *table
 	Forms []Form
+	// Paid gives the button that reads what is pending again.
+	Paid bool
 }
 
 type pageData struct {
@@ -133,6 +135,26 @@ func head[T any](b *block, r reading[T]) bool {
 	}
 	b.say("read %s", r.At.UTC().Format("15:04:05 MST"))
 	return true
+}
+
+// pending gives b the last paid read of what is pending, with its age and the button; false: there is nothing of it
+// to show.
+func (s *Server) pendingHead(b *block) (control.Pending, bool) {
+	b.Paid = true
+	r, old := s.pending.last()
+	switch {
+	case r.At.IsZero():
+		b.say("not read yet: a read is paid for, so it is made only with the button")
+		return r.Value, false
+	case r.Err != nil:
+		b.warn("the paid read of %s failed: %v", r.At.UTC().Format("15:04:05 MST"), r.Err)
+		return r.Value, false
+	}
+	b.say("paid read of %s, %s ago", r.At.UTC().Format("15:04:05 MST"), s.clk.Now().Sub(r.At).Truncate(time.Second))
+	if old {
+		b.warn("old: an operation has run since this read")
+	}
+	return r.Value, true
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, d pageData) {
@@ -325,17 +347,16 @@ func (s *Server) dashboard(ctx context.Context, d *pageData) {
 			b.warn("not read: %s", u)
 		}
 	}
-	s.waiting(ctx, d)
+	s.waiting(d)
 }
 
 // waiting is what relayer ctl pending shows.
-func (s *Server) waiting(ctx context.Context, d *pageData) {
+func (s *Server) waiting(d *pageData) {
 	b := d.block("Pending")
-	r := s.readPending(ctx)
-	if !head(b, r) {
+	v, ok := s.pendingHead(b)
+	if !ok {
 		return
 	}
-	v := r.Value
 	for _, a := range v.Applications {
 		b.say("application %d: %s, voting ends %s, %s", a.ID, a.Counts(), at(a.VoteEndMs), voted(a.OwnVote))
 	}
@@ -444,8 +465,7 @@ func votes(op string, id uint64) []Form {
 
 func (s *Server) governance(ctx context.Context, d *pageData) {
 	b := d.block("Open votes")
-	if r := s.readPending(ctx); head(b, r) {
-		v := r.Value
+	if v, ok := s.pendingHead(b); ok {
 		decisionLines(b, v.Decisions)
 		for _, u := range v.Unread {
 			b.warn("not read: %s", u)
@@ -535,9 +555,9 @@ func (s *Server) cs(ctx context.Context, d *pageData) {
 		moneyLines(b, r.Value)
 	}
 	c := d.block("To deliver")
-	if r := s.readPending(ctx); head(c, r) {
+	if v, ok := s.pendingHead(c); ok {
 		c.Table = &table{Head: []string{"wallet", "CS"}}
-		for _, x := range r.Value.Claims {
+		for _, x := range v.Claims {
 			c.row([]Form{form("deliver-cs", "Prepare delivery", "wallet", clean(x.Wallet))}, x.Wallet, x.CS)
 		}
 	}

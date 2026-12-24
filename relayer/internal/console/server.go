@@ -66,9 +66,11 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[[sha256.Size]byte]*session
 	failures []time.Time // of logins
+	logged   time.Time   // when failed ones were last logged
+	unlogged int         // those since
 
 	status    cache[control.Status]
-	pending   cache[control.Pending]
+	pending   paid
 	alignment cache[aligned]
 	incidents cache[incidentList]
 }
@@ -109,15 +111,28 @@ func (s *Server) Serve(ctx context.Context) error {
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: headerWait, ReadTimeout: readWait,
 		WriteTimeout: writeWait, IdleTimeout: idleWait, MaxHeaderBytes: maxHeader,
 		ErrorLog: slog.NewLogLogger(s.Log.Handler(), slog.LevelDebug)}
+	shut := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		defer close(shut)
 		c, cancel := context.WithTimeout(context.Background(), closeWait)
 		defer cancel()
 		if err := srv.Shutdown(c); err != nil {
 			srv.Close()
 		}
 	})
-	defer stop()
-	if err := srv.Serve(s.listener); !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
+	err := srv.Serve(s.listener)
+	if !stop() {
+		<-shut
+		// http.Server.Serve returns as the shutdown begins: the requests under way, an execute among them, end before
+		// this does, so that none goes on with a relayer that is closing
+		for range cap(s.requests) {
+			s.requests <- struct{}{}
+		}
+		for range cap(s.requests) {
+			<-s.requests
+		}
+	}
+	if !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
 		return fmt.Errorf("console: %w", err)
 	}
 	return nil

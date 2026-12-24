@@ -29,12 +29,14 @@ type cache[T any] struct {
 	mu      sync.Mutex
 	value   T
 	err     error
-	at      time.Time // of value; zero: none that still counts
+	at      time.Time // when the read of value began
+	valid   bool      // no operation has run since it began
 	running chan struct{}
-	forgot  int
+	forgot  int // operations that have run
+	seen    int // forgot when the read of value began
 }
 
-// reading is what a page got: the value, when it was read, and why there is none.
+// reading is what a page got: the value, when its read began, and why there is none.
 type reading[T any] struct {
 	Value T
 	At    time.Time
@@ -44,60 +46,114 @@ type reading[T any] struct {
 func (c *cache[T]) forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.at = time.Time{}
+	c.valid = false
 	c.forgot++
 }
 
+// get gives what was read in the last ttl, or reads. A read that began before an operation that had run when this was
+// called is not given: another one is made.
 func get[T any](ctx context.Context, s *Server, c *cache[T], ttl time.Duration, what string,
 	read func(context.Context) (T, error)) reading[T] {
+	timer := time.NewTimer(pageWait)
+	defer timer.Stop()
 	c.mu.Lock()
-	if !c.at.IsZero() && s.clk.Now().Sub(c.at).Abs() < ttl {
+	since := c.forgot
+	if c.valid && s.clk.Now().Sub(c.at).Abs() < ttl {
 		defer c.mu.Unlock()
 		return reading[T]{c.value, c.at, c.err}
 	}
-	done := c.running
-	if done == nil {
-		done = make(chan struct{})
-		c.running = done
-		forgot := c.forgot
-		go func() {
-			var value T
-			err := errors.New("the read crashed: see the relayer's log")
-			defer func() {
-				if p := recover(); p != nil {
-					s.panicked("read of "+what, p)
-				}
-				c.mu.Lock()
-				defer c.mu.Unlock()
-				c.value, c.err, c.at, c.running = value, err, s.clk.Now(), nil
-				// an operation ran meanwhile: the next page reads again
-				if forgot != c.forgot {
-					c.at = time.Time{}
-				}
-				close(done)
+	for {
+		done := c.running
+		if done == nil {
+			done = make(chan struct{})
+			c.running = done
+			forgot, began := c.forgot, s.clk.Now()
+			go func() {
+				var value T
+				err := errors.New("the read crashed: see the relayer's log")
+				defer func() {
+					if p := recover(); p != nil {
+						s.panicked("read of "+what, p)
+					}
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					c.value, c.err, c.at, c.running = value, err, began, nil
+					c.seen, c.valid = forgot, forgot == c.forgot
+					close(done)
+				}()
+				// not the request's: others wait for the same read
+				rctx, cancel := context.WithTimeout(context.Background(), readLimit)
+				defer cancel()
+				v, e := read(rctx)
+				value, err = v, e
 			}()
-			// not the request's: others wait for the same read
-			rctx, cancel := context.WithTimeout(context.Background(), readLimit)
-			defer cancel()
-			v, e := read(rctx)
-			value, err = v, e
-		}()
+		}
+		c.mu.Unlock()
+		select {
+		case <-done:
+			c.mu.Lock()
+			if c.seen >= since {
+				defer c.mu.Unlock()
+				return reading[T]{c.value, c.at, c.err}
+			}
+		case <-timer.C:
+			return reading[T]{Err: errors.New("still being read: reload this page in a while")}
+		case <-ctx.Done():
+			return reading[T]{Err: ctx.Err()}
+		}
 	}
-	c.mu.Unlock()
-	timer := time.NewTimer(pageWait)
-	defer timer.Stop()
-	select {
-	case <-done:
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return reading[T]{c.value, s.clk.Now(), c.err}
-	case <-timer.C:
-	case <-ctx.Done():
-	}
-	return reading[T]{Err: errors.New("still being read: reload this page in a while")}
 }
 
-// forget drops what was read, after an operation that may have changed it.
+// Pending is read with paid calls, so nothing reads it by itself: the pages show the last one, and the button "Read
+// again (paid)" makes the next, at most once in paidEvery.
+const paidEvery = 10 * time.Minute
+
+type paid struct {
+	mu    sync.Mutex
+	value control.Pending
+	err   error
+	at    time.Time // when the read of value began; zero: never read
+	tried time.Time // when the last read began
+	ran   int       // operations that have run
+	seen  int       // ran when the read of value began
+}
+
+func (p *paid) forget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ran++
+}
+
+// last is what was read, and whether an operation has run since.
+func (p *paid) last() (reading[control.Pending], bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return reading[control.Pending]{p.value, p.at, p.err}, p.seen != p.ran
+}
+
+// readPaid reads what is pending, unless the last read began less than paidEvery ago: then it says how long to wait.
+func (s *Server) readPaid(ctx context.Context) (wait time.Duration) {
+	p := &s.pending
+	p.mu.Lock()
+	began := s.clk.Now()
+	if since := began.Sub(p.tried).Abs(); !p.tried.IsZero() && since < paidEvery {
+		p.mu.Unlock()
+		return paidEvery - since
+	}
+	p.tried = began
+	ran := p.ran
+	p.mu.Unlock()
+	// what is paid for is kept although the browser goes away
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readLimit)
+	defer cancel()
+	v, err := s.api.Pending(rctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.value, p.err, p.at, p.seen = v, err, began, ran
+	return 0
+}
+
+// forget drops what was read, after an operation that may have changed it; the paid read stays, marked old.
 func (s *Server) forget() {
 	s.status.forget()
 	s.pending.forget()
@@ -107,10 +163,6 @@ func (s *Server) forget() {
 
 func (s *Server) readStatus(ctx context.Context) reading[control.Status] {
 	return get(ctx, s, &s.status, statusLife, "status", s.api.Status)
-}
-
-func (s *Server) readPending(ctx context.Context) reading[control.Pending] {
-	return get(ctx, s, &s.pending, statusLife, "pending", s.api.Pending)
 }
 
 func (s *Server) readAlignment(ctx context.Context) reading[aligned] {

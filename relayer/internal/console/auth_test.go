@@ -48,12 +48,18 @@ type counting struct {
 	pendings    int
 	// onStatus runs in each read of the status, before it answers
 	onStatus func(n int)
+	// onPending runs in each read of what is pending
+	onPending func()
 }
 
 func (c *counting) Pending(ctx context.Context) (control.Pending, error) {
 	c.mu.Lock()
 	c.pendings++
+	on := c.onPending
 	c.mu.Unlock()
+	if on != nil {
+		on()
+	}
 	return c.Fake.Pending(ctx)
 }
 

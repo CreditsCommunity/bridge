@@ -1,7 +1,8 @@
 // The console's page script. It prepares an operation, shows what it would do, and sends the id of that plan back
 // only once the operator has ticked the box and pressed the button. Text is only ever set as text.
-// The cookie alone changes nothing: every change carries the secret this tab got when it signed in, kept in
-// sessionStorage, which is this tab's and this origin's (port included).
+// The cookie alone changes nothing: every change is signed with the secret this tab got when it signed in, kept in
+// sessionStorage, which is this tab's and this origin's (port included). The secret is never sent again, and nothing
+// is believed that the console has not signed with it: another program may hold the port.
 
 // as the server cleans it: no control or format character, so that no text can pose as a line of its own
 export function clean(s) {
@@ -60,6 +61,33 @@ const SECRET = 'console-secret';
 
 const needToken = (message) => Object.assign(new Error(message), { needToken: true });
 
+const encoder = new TextEncoder();
+const hex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+const digest = async (bytes) => hex(await crypto.subtle.digest('SHA-256', bytes));
+const newNonce = () => hex(crypto.getRandomValues(new Uint8Array(16)));
+
+// as proof() of the server
+async function proof(secret, ...parts) {
+  const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' },
+    false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, encoder.encode(parts.join('\n'))));
+}
+
+/** A page of this console, as text: it throws unless the console proves that the answer is its own. */
+export async function ownPage(send, storage, path) {
+  const secret = storage.getItem(SECRET);
+  if (!secret) throw needToken('this tab has not signed in');
+  const challenge = newNonce();
+  const resp = await send(path, { redirect: 'manual', cache: 'no-store', headers: { 'X-Console-Challenge': challenge } });
+  if (!resp.ok) throw new Error(`the console answered ${resp.status}`);
+  const bytes = await resp.arrayBuffer();
+  const want = await proof(secret, 'page', path, challenge, await digest(bytes));
+  if (!(resp.headers.get('X-Console-Proof') ?? '').split(',').includes(want)) {
+    throw new Error('the page was not signed by this console');
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 const answerOf = async (resp) => resp.json().catch(() => ({ Error: `the console answered ${resp.status}` }));
 
 /** Signs this tab in: the secret of the answer goes into the tab's storage and nowhere else. */
@@ -74,24 +102,38 @@ export async function signIn(send, storage, token) {
   storage.setItem(SECRET, data.Secret);
 }
 
-/** Sends a change with the tab's secret. A tab without one, or whose one is refused, has to give the token. */
+/** Sends a change signed with the tab's secret. A tab without one, or whose one is refused, has to give the token. */
 export async function post(send, storage, path, body) {
   const secret = storage.getItem(SECRET);
   if (!secret) throw needToken('this tab has not signed in');
+  const text = JSON.stringify(body);
+  const nonce = newNonce();
   const resp = await send(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Console-Secret': secret },
-    body: JSON.stringify(body),
+    redirect: 'manual',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Console-Nonce': nonce,
+      'X-Console-Proof': await proof(secret, 'request', path, nonce, await digest(encoder.encode(text))),
+    },
+    body: text,
   });
-  if (resp.status === 204) return {};
-  const data = await answerOf(resp);
-  if (resp.ok) return data;
-  const message = data.Error || `the console answered ${resp.status}`;
+  const bytes = await resp.arrayBuffer();
+  const signed = resp.headers.get('X-Console-Proof') ===
+    await proof(secret, 'response', nonce, String(resp.status), await digest(bytes));
+  let data = {};
+  try {
+    if (bytes.byteLength) data = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    data = { Error: `the console answered ${resp.status}` };
+  }
   if (resp.status === 401 || resp.status === 403) {
     storage.removeItem(SECRET);
-    throw needToken(message);
+    throw needToken(data.Error || `the console answered ${resp.status}`);
   }
-  throw new Error(message);
+  if (!signed) throw new Error(`the answer (status ${resp.status}) was not signed by this console`);
+  if (resp.ok) return data;
+  throw new Error(data.Error || `the console answered ${resp.status}`);
 }
 
 // ---- the page ----------------------------------------------------------------------------------
@@ -200,13 +242,13 @@ function start() {
           'look at the status before doing this again.';
       }
       sending = false;
-      show(title, element('pre', text), button('Close and reload', () => location.reload()));
+      show(title, element('pre', text), button('Close and update', () => { close(); edited = false; refresh(); }));
     });
     const cancel = button('Cancel', close);
     const ready = () => {
       confirmed.disabled = !agreed.checked ||
         (!!plan.TypedData && !/^0x[0-9a-fA-F]{130}$/.test(signature.value.trim())) ||
-        (plan.Op.Kind === 'accept-incident' && typed.value.trim() !== String(plan.Op.ID));
+        (!!plan.Typed && typed.value.trim() !== plan.Typed);
     };
     for (const e of [agreed, signature, typed]) e.addEventListener('input', ready);
     agreed.addEventListener('change', ready);
@@ -227,8 +269,8 @@ function start() {
           ready();
         }), trouble, label);
     }
-    if (plan.Op.Kind === 'accept-incident') {
-      const label = element('label', `Type the number ${plan.Op.ID} to accept:`);
+    if (plan.Typed) {
+      const label = element('label', `Type the number ${plan.Typed} to accept:`);
       label.append(typed);
       nodes.push(label);
     }
@@ -279,18 +321,54 @@ function start() {
     }
   });
 
-  for (const form of document.querySelectorAll('form.op')) {
-    const pressed = form.querySelector('button.prepare');
-    pressed.addEventListener('click', () => prepare(form, pressed));
-    // Enter in a field sends nothing
-    form.addEventListener('submit', (e) => e.preventDefault());
-    form.addEventListener('input', () => { edited = true; });
+  // one listener for all, as the content of the page is replaced
+  const main = document.querySelector('main');
+  main.addEventListener('click', (event) => {
+    const pressed = event.target.closest('button');
+    if (pressed?.classList.contains('prepare')) prepare(pressed.closest('form'), pressed);
+    if (pressed?.classList.contains('read-pending')) readPending(pressed);
+  });
+  // Enter in a field sends nothing
+  main.addEventListener('submit', (event) => { if (event.target.matches('form.op')) event.preventDefault(); });
+  main.addEventListener('input', (event) => { if (event.target.closest('form.op')) edited = true; });
+
+  // the page is taken again and put in place of what is shown; it is never loaded again by itself
+  let timer;
+  async function refresh() {
+    try {
+      const html = await ownPage(send, sessionStorage, location.pathname);
+      if (!panel.hidden || edited) return;
+      main.replaceChildren(...new DOMParser().parseFromString(html, 'text/html').querySelector('main').childNodes);
+    } catch (e) {
+      clearInterval(timer);
+      if (e.needToken) askToken('The page is not updated: this tab has no secret.', refresh);
+      else {
+        show('Connection lost', element('p', `${clean(e.message)}. What is shown is old, and nothing is updated any more. ` +
+          'Close this tab, or check the tunnel before reloading it.'), button('Close', close));
+      }
+    }
+  }
+
+  async function readPending(pressed) {
+    if (sending) return;
+    close();
+    pressed.disabled = true;
+    try {
+      await change('/api/pending', {});
+      edited = false;
+      await refresh();
+    } catch (e) {
+      if (e.needToken) askToken(e.message, () => readPending(pressed));
+      else show('Not read', element('pre', clean(e.message)), button('Close', close));
+    } finally {
+      pressed.disabled = false;
+    }
   }
 
   const every = Number(document.body.dataset.refresh);
-  if (every > 0) {
-    setInterval(() => {
-      if (panel.hidden && !edited) location.reload();
+  if (every > 0 && sessionStorage.getItem(SECRET)) {
+    timer = setInterval(() => {
+      if (panel.hidden && !edited) refresh();
     }, every * 1000);
   }
 }

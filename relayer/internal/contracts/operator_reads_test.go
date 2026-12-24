@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits/gen/api"
 	"github.com/CreditsCommunity/bridge/relayer/internal/units"
 )
 
@@ -21,7 +22,7 @@ func (d days) AddTimedRead(day uint64, _ units.CS) (int, error) {
 // The operator's commands take at most 100 of the day's 500 paid reads: the relayer's own are never starved.
 func TestOperatorsShareOfThePaidReads(t *testing.T) {
 	h, n := newStub(t)
-	_ = h
+	h.setFlow(func(*api.Transaction) *api.TransactionFlowResult_ { return success(str("1|0|0|0|0|0")) })
 	for _, x := range []struct{ budget, share int }{{500, 100}, {5000, 100}, {50, 10}} {
 		st := days{}
 		tr := NewTimedReader(n, signer, maxFee(), st, x.budget, nil)

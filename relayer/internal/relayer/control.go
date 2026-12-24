@@ -15,7 +15,7 @@ func (r *Relayer) serveControl(ctx context.Context) (stop func(), err error) {
 	if path == "" {
 		return func() {}, nil
 	}
-	server, err := control.NewServer(path, control.NewService(r, control.Options{}), os.Getuid(),
+	server, err := control.NewServer(path, byOperator{control.NewService(r, control.Options{})}, os.Getuid(),
 		filepath.Join(r.d.Cfg.Keys.Dir, control.SecretFile))
 	if err != nil {
 		return nil, err
@@ -42,7 +42,7 @@ func (r *Relayer) serveConsole(ctx context.Context) (stop func()) {
 		r.consoleDown.Store(true)
 		r.log.Error("alarm "+AlarmConsoleDown, "critical", false, "details", err)
 	}
-	server, err := console.New(control.NewService(r, control.Options{}), cfg.ConsoleListen, cfg.ConsoleTokenFile,
+	server, err := console.New(byOperator{control.NewService(r, control.Options{})}, cfg.ConsoleListen, cfg.ConsoleTokenFile,
 		r.d.Clock)
 	if err != nil {
 		down(err)

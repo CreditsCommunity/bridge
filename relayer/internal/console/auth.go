@@ -3,8 +3,8 @@ package console
 // Sign-in: one token from a private file, then a session in memory. A cookie is not bound to a port: any other service
 // the operator's browser opens on 127.0.0.1 receives it, and whoever has it may read the pages. So the cookie alone
 // changes nothing. Each sign-in also gives the tab that made it a secret, which console.js keeps in sessionStorage
-// (separate for each origin, port included) and sends as a header with every change. It is in no page, address,
-// cookie or log.
+// (separate for each origin, port included). After the sign-in the secret is never sent again: the tab signs its
+// requests with it and the console its answers (csrf.go). It is in no page, address, cookie or log.
 
 import (
 	"crypto/rand"
@@ -27,15 +27,16 @@ const (
 	maxSessions = 8
 	// maxSecrets are the tabs of one session that can change something; a further one ends the oldest.
 	maxSecrets = 16
-	// maxFailures logins may fail within failureWindow; then every try waits.
+	// maxFailures wrong tokens are answered 401 within failureWindow, then 429; the right one is always taken, so that
+	// no other program can keep the operator out.
 	maxFailures   = 5
 	failureWindow = time.Minute
 	minToken      = 64 // characters
 )
 
 type session struct {
-	secrets [][sha256.Size]byte // the hashes of the tabs' secrets, the oldest first
-	token   [sha256.Size]byte   // of the token that opened it
+	tabs    []*tabSecret      // the oldest first
+	token   [sha256.Size]byte // of the token that opened it
 	created time.Time
 	plans   map[string]planned
 }
@@ -83,6 +84,13 @@ func cookieName(r *http.Request) string {
 	return "console_" + port
 }
 
+// tabSecret is the secret of one tab that signed in.
+type tabSecret struct {
+	key    []byte
+	used   time.Time       // of its sign-in or its last request
+	nonces map[string]bool // of its requests, so that none is taken twice
+}
+
 var errLimited = errors.New("too many failed sign-ins: wait a minute")
 
 // signedIn is what a sign-in gave: id of a new session for the cookie, secret for the tab when it asked for one.
@@ -102,15 +110,15 @@ func (s *Server) signIn(token string, held *session, tab bool) (out signedIn, ok
 		}
 	}
 	s.failures = recent
-	if len(s.failures) >= maxFailures {
-		return out, false, errLimited
-	}
 	want, err := s.currentToken()
 	if err != nil {
 		return out, false, err
 	}
 	got := sha256.Sum256([]byte(token))
 	if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		if len(s.failures) >= maxFailures {
+			return out, false, errLimited
+		}
 		s.failures = append(s.failures, now)
 		return out, false, nil
 	}
@@ -125,10 +133,10 @@ func (s *Server) signIn(token string, held *session, tab bool) (out signedIn, ok
 		if out.secret, err = random(); err != nil {
 			return signedIn{}, false, err
 		}
-		if len(x.secrets) >= maxSecrets {
-			x.secrets = x.secrets[1:]
+		if len(x.tabs) >= maxSecrets {
+			x.tabs = x.tabs[1:]
 		}
-		x.secrets = append(x.secrets, sha256.Sum256([]byte(out.secret)))
+		x.tabs = append(x.tabs, &tabSecret{key: []byte(out.secret), used: now, nonces: map[string]bool{}})
 	}
 	return out, true, nil
 }

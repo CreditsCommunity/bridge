@@ -1534,23 +1534,36 @@ console_token_file = "/var/lib/credits-relayer/keys/console.token"
 Restart the relayer, then from your own computer:
 
 ```sh
-ssh -L 8547:127.0.0.1:8547 server      # and open http://127.0.0.1:8547
+ssh -o ExitOnForwardFailure=yes -L 8547:127.0.0.1:8547 server   # and open http://127.0.0.1:8547
 ```
 
 Sign in with the content of the token file. **Never expose the console**: no port forwarding on the server, no
 reverse proxy, no `0.0.0.0`. It speaks plain HTTP, which only the SSH tunnel protects.
 
+Close the console's tabs when the tunnel ends, and do not type the token if `ssh` reported that the port was taken, or
+while the relayer raises `console-down`: another program may be answering on the port. Over plain HTTP it can show a
+false sign-in page, which the console cannot prevent. After a doubt, make a new token file.
+
 - Every operation is shown first, with its calls, fees and warnings, and is sent only after you tick the box and
   confirm. A plan is good for 10 minutes and runs once. Overrides such as `--replace` are off until you turn them on.
-- A session lasts 12 hours. Change the token by removing the file and making it again: all sessions end at once. After
-  5 failed sign-ins in a minute, every sign-in waits.
+- A session lasts 12 hours, and a tab that changes nothing for 30 minutes asks for the token again. Change the token by
+  removing the file and making it again: all sessions end at once. Wrong tokens are refused and logged (one line a
+  minute, with their number); the right one is always taken.
 - What needs a file or a key on the server (`keygen`, `bond`, `apply`, `lock-bond`, `genesis-sign`) stays on the
   command line.
 - What the pages show is read at most every 30 seconds (the channels: every 5 minutes), and again after an operation.
+  The dashboard updates itself only while the console proves that it is the one answering; else it says "Connection
+  lost" and stops.
+- **Pending** (applications, proposals, decisions, claims) is read with paid calls, so no page reads it by itself:
+  "Read again (paid)" does, at most once in 10 minutes, and the pages show its age. After an operation it is marked old.
+- The paid reads of the operator, from the console and `ctl` together, are at most 100 of the day's
+  `timed_reads_per_day` (a fifth of a smaller budget), so that the relayer's own are never short of them.
+- A web address inside a proposal's value shows as "(address hidden)" on the pages; the confirmation of a vote shows it
+  whole.
 - Cookies are not bound to a port: a program serving another port of `127.0.0.1` on your computer may receive the
-  console's cookie, with which it can read the pages but change nothing. To change something a tab needs the secret it
-  got when you signed in; a new tab, or a reopened browser, shows the pages and asks for the token before it prepares
-  anything.
+  console's cookie, with which it can read the pages but change nothing and cause no paid read. To change something a
+  tab needs the secret it got when you signed in, which it uses to sign its requests and never sends again; a new tab,
+  or a reopened browser, shows the pages and asks for the token before it prepares anything.
 - On a shared computer other local programs can reach the tunnel's port: sign out when done.
 - If the console cannot start, the relayer runs all the same, with the alarm `console-down`.
 

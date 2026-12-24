@@ -512,11 +512,12 @@ func TestTheNumberToTypeIsText(t *testing.T) {
 	}
 }
 
-// Serve ends once the requests under way have ended, so that none starts on a relayer that is closing.
+// Serve ends once the requests under way have ended, so that none goes on with a relayer that is closing: the one here,
+// the paid read, goes on although its connection is closed, as an execute does.
 func TestServeWaitsForRunningRequests(t *testing.T) {
 	x := newBox(t)
 	held, release := make(chan struct{}), make(chan struct{})
-	x.api.onStatus = func(int) {
+	x.api.onPending = func() {
 		close(held)
 		<-release
 	}
@@ -524,9 +525,15 @@ func TestServeWaitsForRunningRequests(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error)
 	go func() { done <- x.s.Serve(ctx) }()
+	addr := x.s.Addr()
 	go func() {
-		r, _ := http.NewRequest("GET", "http://"+x.s.Addr()+"/", nil)
-		r.Header.Set("Cookie", strings.Replace(c.cookie, "console_8547", "console_"+x.s.Addr()[strings.LastIndex(x.s.Addr(), ":")+1:], 1))
+		nonce := strings.Repeat("9a", 16)
+		r, _ := http.NewRequest("POST", "http://"+addr+"/api/pending", strings.NewReader("{}"))
+		r.Header.Set("Cookie", strings.Replace(c.cookie, "console_8547", "console_"+addr[strings.LastIndex(addr, ":")+1:], 1))
+		r.Header.Set("Origin", "http://"+addr)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Console-Nonce", nonce)
+		r.Header.Set("X-Console-Proof", mac(c.secret, "request", "/api/pending", nonce, digest("{}")))
 		if resp, err := http.DefaultClient.Do(r); err == nil {
 			resp.Body.Close()
 		}
@@ -536,7 +543,7 @@ func TestServeWaitsForRunningRequests(t *testing.T) {
 	select {
 	case <-done:
 		t.Fatal("ended with a request under way")
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(6 * time.Second): // longer than the shutdown gives the connections
 	}
 	close(release)
 	select {

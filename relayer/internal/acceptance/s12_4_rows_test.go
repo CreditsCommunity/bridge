@@ -245,11 +245,15 @@ func TestLowTurnoutApplicationRejected(t *testing.T) {
 	c.until("Rejected", 30, func() bool { return c.status(7) == contracts.RelayerRejected })
 }
 
-// pace is n steps of four hours: enough for a condition to be reported each day.
+// pace is n steps of four hours, each five minutes after a fourth hour of the UTC day: so one step a day falls in the
+// first hour, when conditions are read. The genesis is inside a day, so steps counted from it would miss that hour.
 func (c *cluster) pace(n int) {
 	c.t.Helper()
+	const every, past = int64(4 * 3_600_000), int64(5 * 60_000)
 	for range n {
-		c.jump(4*time.Hour - round)
+		now := c.W.NowMs()
+		next := ((now-past)/every+1)*every + past
+		c.jump(time.Duration(next-now) * time.Millisecond)
 		c.step()
 	}
 }

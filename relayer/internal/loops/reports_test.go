@@ -40,14 +40,17 @@ func (c *cluster) advance(t *testing.T, d time.Duration) {
 	}
 }
 
-// atDayTime advances to the next time of day d.
+// atDayTime advances to the next time of day d as the chain shows it: the head block is at d or up to one block (30 s
+// at most here) later. Blocks do not fall on round times, the genesis being inside a day.
 func (c *cluster) atDayTime(t *testing.T, d time.Duration) {
 	t.Helper()
+	const block = 30_000
 	now := c.W.NowMs()
-	to := now - now%dayMs + d.Milliseconds()
-	if to <= now {
-		to += dayMs
+	at := now - now%dayMs + d.Milliseconds()
+	if at <= now {
+		at += dayMs
 	}
+	to := at + block - 1
 	c.advance(t, time.Duration(to-now)*time.Millisecond)
 }
 

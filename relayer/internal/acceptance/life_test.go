@@ -45,6 +45,7 @@ type life struct {
 	acts          map[string]int
 	refusals      map[string]int
 	pausedSince   int64
+	pausedHours   int
 	began         time.Time
 }
 
@@ -384,8 +385,31 @@ func (l *life) hour() {
 	}
 	l.prime()
 	l.book()
-	if l.stopped() {
-		l.unpause(true)
+	if !l.stopped() {
+		l.pausedHours = 0
+		return
+	}
+	if l.pausedHours++; l.pausedHours == 1 || l.pausedHours%24 == 0 {
+		l.whyPaused()
+	}
+	l.unpause(true)
+}
+
+// whyPaused says what each relayer's watchdog holds against the end of the pause.
+func (l *life) whyPaused() {
+	l.t.Logf("  TRACE paused for %d hours, on day %d: token %v, vault %v", l.pausedHours, l.day, l.paused(), l.vaultStopped())
+	for i, x := range l.N {
+		if !x.up {
+			l.t.Logf("  TRACE relayer %d: down", i)
+			continue
+		}
+		var last string
+		for _, s := range strings.Split(x.logs.String(), "\n") {
+			if strings.Contains(s, "step=Watchdog") || strings.Contains(s, "alarm watchdog") {
+				last = s
+			}
+		}
+		l.t.Logf("  TRACE relayer %d: watchdog ok %v, alarms %v; its last word: %.700s", i, x.r.Verdict(), x.r.Alarms(), last)
 	}
 }
 

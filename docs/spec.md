@@ -2168,8 +2168,9 @@ not after a re-created record and not after a prune. `getPayout(epoch, part)` an
 
 **`done` is clamped to `expected`** (revision 9.11): in each `Participation` entry Rewards counts `min(done, expected)` and
 never refuses the certificate for it. Attest credits `done` to the epoch of the call but adds `expected` at the first call of
-each UTC day, so with `t0` inside a day a member that attests on both boundary days has one day more of `done` than of
-`expected` (16 of 14); a refusal would void that source's epoch for everybody. The recorded `hashStruct` (channel) stays the
+each UTC day, so with `t0` inside a day, where an epoch touches 8 UTC days, `expected` reaches 16 when the first calls of
+all 8 fall in it, and a member that attests on both boundary days of an epoch that expects 14 has one day more of `done`
+than of `expected` (16 of 14); a refusal would void that source's epoch for everybody. The recorded `hashStruct` (channel) stays the
 source's; only the accounting uses the clamped value.
 
 **What the relayers sign** (revision 9.12). `Payees(e)` lists the delegations that began before the start of epoch `e` and

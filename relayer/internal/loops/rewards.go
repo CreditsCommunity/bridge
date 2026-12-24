@@ -61,17 +61,19 @@ const (
 	rwNudgeMs       = 3_600_000
 	rwNudgeAfterMs  = 120_000
 	rwSourceEpochs  = 169 // most hours of an epoch
-	// Attest: 2 expected a UTC day, 7 first calls in an epoch; done counts up to 8 calendar days.
-	rwAttestExpected = 14
-	rwAttestExcess   = 4
-	rwAttestDone     = 16
-	rwDigestsReport  = "rewards/digests"
-	rwSliceReport    = "rewards/slice"
-	rwCloseReport    = "rewards/close"
-	rwPayeesReport   = "rewards/payees"
-	rwNudgeReport    = "rewards/nudge"
-	rwMintChecked    = "rewards/mint-checked"
-	rwPrunedReport   = "rewards/pruned"
+	// Attest: 2 expected at the first call of each UTC day, in the epoch of the call, and at most 2 done a day. An
+	// epoch of 7 days from a t0 inside a day touches 8 UTC days, so both can reach 16. done may pass expected by the
+	// day whose first call was before the epoch and by the day a member joins on.
+	rwAttestDays    = 8
+	rwAttestMax     = 2 * rwAttestDays
+	rwAttestExcess  = 4
+	rwDigestsReport = "rewards/digests"
+	rwSliceReport   = "rewards/slice"
+	rwCloseReport   = "rewards/close"
+	rwPayeesReport  = "rewards/payees"
+	rwNudgeReport   = "rewards/nudge"
+	rwMintChecked   = "rewards/mint-checked"
+	rwPrunedReport  = "rewards/pruned"
 	// rwPruneBack bounds the epochs one pruning goes back over.
 	rwPruneBack      = 16
 	rwDigestsKeptHrs = 3 * 168
@@ -526,7 +528,7 @@ func (e *Env) checkAttest(ctx context.Context, ep uint64, entries []cert.PartEnt
 		return err
 	}
 	for _, x := range entries {
-		if x.Expected > rwAttestExpected || x.Done > min(x.Expected+rwAttestExcess, rwAttestDone) {
+		if x.Expected > rwAttestMax || x.Done > min(x.Expected+rwAttestExcess, rwAttestMax) {
 			return fmt.Errorf("done %d of %d expected", x.Done, x.Expected)
 		}
 	}

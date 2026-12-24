@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,11 @@ func toNextDay(w *sim.World) {
 
 // toEpochEnd moves past the end of the current 7-day epoch and its 10-minute close window.
 func toEpochEnd(w *sim.World) uint64 {
-	t0 := time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC).UnixMilli()
+	// the world's genesis: the 14th field of its certificate
+	t0, err := strconv.ParseInt(w.GenesisFact().Fields[14], 10, 64)
+	if err != nil {
+		panic(err)
+	}
 	e := uint64((w.NowMs() - t0) / week.Milliseconds())
 	w.Advance(time.Duration(t0+int64(e+1)*week.Milliseconds()-w.NowMs())*time.Millisecond + 11*time.Minute)
 	return e

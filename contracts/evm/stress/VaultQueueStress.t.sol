@@ -95,6 +95,28 @@ contract VaultQueueStress is VaultTestBase {
         _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
     }
 
+    /// @dev The same at the launch set, where every signature is whitelisted and no claim is delayed: the attacker uses up the day's
+    ///      cap with withdrawals to itself (its money comes back), and the refused one is queued behind them.
+    function test_FAULT_S1_2_refusedHeadWithTheWhitelistToo() public {
+        _start();
+        _is(_wl(mallory, 2_000 * USDC), IUsdcVault.ClaimOutcome.Paid);
+        _is(_wl(refused, 2_000 * USDC), IUsdcVault.ClaimOutcome.Queued);
+        vm.warp(T0 + 400 days);
+        assertEq(vault.executeQueued(10), 0);
+        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
+    }
+
+    /// @dev Control: with the recipient accepted again the same claims are paid.
+    function test_controlTheSameQueueIsPaidWhenNobodyIsRefused() public {
+        _start();
+        _nonWl(refused, 2_000 * USDC);
+        BlacklistUsdc(address(usdc)).setBlacklisted(refused, false);
+        vm.warp(T0 + 400 days);
+        assertEq(vault.executeQueued(10), 1);
+        vm.warp(T0 + 402 days);
+        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
+    }
+
     /// @dev The gas of `executeQueued` over n entries, all behind one refused entry at the head. `queueHead` never passes it, so
     ///      every later call walks all of them again, paid or not.
     function _behindRefusedHead(uint256 n, address to) internal returns (uint256 gasUsed, uint256 paid) {

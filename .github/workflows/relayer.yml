@@ -58,7 +58,7 @@ on:
       stress:
         description: Run one stress test of the relayer on the simulated chains, and nothing else
         type: choice
-        options: ['', chaos, chaos-hard, chaos-liars, chaos-16, life, life-16, store, costs]
+        options: ['', chaos, chaos-hard, chaos-liars, chaos-16, life, life-16, store, costs, faults]
         default: ''
       stress_seed:
         description: The first seed of the stress test
@@ -980,6 +980,7 @@ jobs:
             chaos-16) export CHAOS_N=16 CHAOS_SEEDS=12 CHAOS_SEED=$((SEED + PART * 12)) run=TestChaos ;;
             life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
             life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            faults)   export STRESS_FAULTS=1 run=TestStress ;;
             costs)    export COSTS_N=3,7,16 run=TestCosts ;;
             store)    sizes=(100000 300000 1000000); export STORE_RECORDS=${sizes[$PART]} run=TestLargeStore ;;
           esac

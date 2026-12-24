@@ -6,6 +6,7 @@
 package acceptance_test
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -330,22 +331,32 @@ func (l *life) sizes() string {
 		runtime.NumGoroutine(), db>>10, files, pub>>10)
 }
 
+// prime gives the running relayers the blocks of the hours jumped over. An armed kill may strike in it: such a process
+// is started again by the next round.
+func (l *life) prime() {
+	for _, x := range l.N {
+		if !x.up {
+			continue
+		}
+		if err := l.W.PrimeStore(x.st, watched); err != nil && !errors.Is(err, errDead) {
+			l.t.Fatal(err)
+		}
+	}
+}
+
 // hour is an hour with two rounds in it.
 func (l *life) hour() {
 	const past = 5 * time.Minute
 	now := l.W.Clock.Now()
-	l.jump(now.Truncate(time.Hour).Add(time.Hour + past).Sub(now))
+	l.W.Advance(now.Truncate(time.Hour).Add(time.Hour + past).Sub(now))
+	l.prime()
 	for range 2 {
 		l.step()
 		for range 3 {
 			l.payOne()
 		}
 	}
-	for _, x := range l.N {
-		if x.up {
-			must(l.t, l.W.PrimeStore(x.st, watched))
-		}
-	}
+	l.prime()
 	if l.stopped() {
 		l.unpause(true)
 	}

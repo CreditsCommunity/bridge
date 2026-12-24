@@ -341,7 +341,10 @@ func certDoneAnswer(s string) (contracts.CertDone, error) {
 }
 
 // CertDone implements contracts.Common.
-func (v *contractView) CertDone(_ context.Context, t cert.Type, key string) (out contracts.CertDone, err error) {
+func (v *contractView) CertDone(ctx context.Context, t cert.Type, key string) (out contracts.CertDone, err error) {
+	if err := ctx.Err(); err != nil { // as the client of a node answers
+		return out, err
+	}
 	defer v.lock()()
 	defer func() {
 		if p := recover(); p != nil {

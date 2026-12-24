@@ -199,6 +199,26 @@ func TestLargeStore(t *testing.T) {
 	}
 	t.Logf("after 60 cycles: heap %d MB, %d goroutines, peak RSS %d MB, alarms %v", heapMB(), runtime.NumGoroutine(),
 		maxRSS(), x.r.Alarms())
+	// one transaction in flight at the stop, as there is with any traffic: the restart checks ask the contract about it
+	inFlight := false
+	list, err := x.st.CertsAfter(0, n+10_000)
+	must(t, err)
+	for _, r := range list {
+		if id, err := strconv.ParseUint(r.Key, 10, 64); err != nil || id >= 1<<40 || r.Type != cert.MintOrder {
+			continue
+		}
+		for _, on := range []cert.Target{cert.TargetToken} {
+			rec, ok, err := x.st.RelayState(r.Type, r.Key, on)
+			must(t, err)
+			if ok {
+				rec.State, inFlight = store.RelaySent, true
+				must(t, x.st.SetRelayState(r.Type, r.Key, on, rec))
+			}
+		}
+	}
+	if !inFlight {
+		t.Error("harness: no transaction was made to be in flight")
+	}
 	x.stop()
-	start("second start, files published")
+	start("second start, files published, a transaction in flight")
 }

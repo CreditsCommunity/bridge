@@ -128,3 +128,41 @@ func TestNoReportOnceTheVerdictIsGone(t *testing.T) {
 		t.Fatal("a report held back waits an hour")
 	}
 }
+
+// A block replaced among those already read makes the day's scan start again, once (re-review G7 N-5).
+func TestReportScanStartsAgainAfterABlockReplacement(t *testing.T) {
+	c := attestCluster(t, 4)
+	c.atDayTime(t, 10*time.Minute)
+	e := c.Envs[0]
+	var (
+		left     int
+		end      context.CancelFunc
+		read     []int64
+		replaced int64
+	)
+	slow := slowBlocks{e.L.Chain, 5, &left, &end, &read}
+	e.L.Chain = slow
+	for steps := range 14 {
+		e.refresh(t)
+		if steps == 1 {
+			replaced = read[0] - 100 // among the blocks of the first step, and deep by now
+		}
+		if steps >= 1 {
+			e.L.Health.LastUncertain = replaced
+		}
+		step, stop := context.WithCancel(ctx)
+		left, end = slow.pages, stop
+		_ = e.L.ReportsStep(step)
+		stop()
+		e.W.AdvanceCreditsBlocks(1)
+	}
+	starts := 0
+	for _, from := range read {
+		if from == read[0] {
+			starts++
+		}
+	}
+	if starts != 2 {
+		t.Fatal("the day was begun", starts, "times:", read)
+	}
+}

@@ -37,10 +37,12 @@ const (
 type reportState struct {
 	Computed bool
 	Scan     attest.DayScan // while the day is read
-	Wallets  [][32]byte
-	Sent     []bool // a call for the chunk was answered pending or accepted
-	LastMs   int64  // of the last try, block time
-	Done     bool   // every chunk is counted
+	// Uncertain is the last uncertain block when the scan began.
+	Uncertain int64
+	Wallets   [][32]byte
+	Sent      []bool // a call for the chunk was answered pending or accepted
+	LastMs    int64  // of the last try, block time
+	Done      bool   // every chunk is counted
 	// DoneHead is the head when it was found counted; a block replaced from there on makes it be read once more.
 	DoneHead  int64
 	Rechecked bool
@@ -183,6 +185,15 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 				continue
 			}
 			computed++
+			// blocks already read were replaced: what was read may mix two chains
+			u := e.Health.Uncertain()
+			if st.Scan.First != 0 && u > st.Uncertain && u > st.Scan.Next {
+				e.log().Warn("reports: a block of a day being read was replaced: it is read again", "day", d, "block", u)
+				st.Scan = attest.DayScan{}
+			}
+			if st.Scan.First == 0 {
+				st.Uncertain = u
+			}
 			pages := 0
 			r, err := st.Scan.Read(ctx, e.Chain, uint32(d), deep, func() error {
 				if pages++; pages%scanSaveEvery != 0 {

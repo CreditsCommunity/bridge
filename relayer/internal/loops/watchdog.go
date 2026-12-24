@@ -564,7 +564,7 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	})
 	e.Invariant = r.invariant
 	// no failure of the bridge's: said, not paused for, and read after the checks and their pauses
-	look, done := e.ownTime(ctx, admittedLook)
+	look, done := e.OwnTime(ctx, admittedLook)
 	if admitted := e.BuildAdmitted(look); admitted != nil && !*admitted {
 		e.alarm(AlarmVersionUnadmitted, "running", e.Version)
 	}

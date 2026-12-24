@@ -546,7 +546,7 @@ func (e *Env) sendPause(ctx context.Context, p *signedPause) (wait func() error)
 		e.log().Warn("pause: a send of the vault's pause is under way: no second one", "nonce", p.nonce)
 		return func() error { return ErrPauseUnderWay }
 	}
-	own, done := e.ownTime(ctx, sendTime(p.submitter))
+	own, done := e.OwnTime(ctx, sendTime(p.submitter))
 	go func() {
 		defer close(run.over)
 		defer done()

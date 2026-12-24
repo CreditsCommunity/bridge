@@ -53,6 +53,9 @@ const (
 	// vaultPauseTime bounds the reads and the signature of the vault's pause, which go first: a hanging Polygon RPC
 	// holds Token's pause that long. The send has the submitter's time (sendTime).
 	vaultPauseTime = 15 * time.Second
+	// vaultAgainTime is what those reads and the signature have when they are done once more, after Token's pause, for
+	// having been cut by vaultPauseTime (re-review G7 N-1).
+	vaultAgainTime = time.Minute
 	// pauseStateLook is how long a critical pause of the vault waits for the reads that could say not to sign it.
 	pauseStateLook = 5 * time.Second
 	// tokenPauseTime is as much as the parts of Token's pause need: the turn, its state (pauseReadEnd), the last
@@ -62,9 +65,9 @@ const (
 	admittedLook = 5 * time.Second
 )
 
-// ownTime is a context of d that does not end with ctx's time: it ends with a stop of the relayer, which is the end of
+// OwnTime is a context of d that does not end with ctx's time: it ends with a stop of the relayer, which is the end of
 // e.Run or a cancellation of ctx.
-func (e *Env) ownTime(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+func (e *Env) OwnTime(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 	own, end := context.WithCancel(context.WithoutCancel(ctx))
 	follow := func(c context.Context) (release func() bool) {
 		if c == nil {
@@ -129,12 +132,56 @@ func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
 	mismatch := slices.ContainsFunc(f, func(x Failure) bool { return x.Check == "mint-mismatch" })
 	// the vault first: it holds the USDC and its pause does not need the Credits node
 	// its signature has a short time; its send goes on beside Token's pause
-	vault, done := e.ownTime(ctx, vaultPauseTime)
-	signed, err := e.pauseVault(vault, critical)
-	done()
-	sent := e.sendPause(ctx, signed)
+	finish := e.vaultBeside(ctx, func(own context.Context) (*signedPause, error) { return e.pauseVault(own, critical) })
 	errToken := e.pauseTokenInTime(ctx, "watchdog:"+check, critical, mismatch, now)
-	return errors.Join(errToken, benign(err), benign(sent()))
+	_, err := finish()
+	return errors.Join(errToken, benign(err))
+}
+
+// vaultBeside runs sign, the reads and the signature of the vault's pause, in their short time and starts the send.
+// finish, which the caller runs after Token's pause, does sign once more with a longer time if the short one cut it,
+// waits for the send and says what came of it: signing is true when err is of sign and nothing was sent.
+func (e *Env) vaultBeside(ctx context.Context,
+	sign func(context.Context) (*signedPause, error)) (finish func() (signing bool, err error)) {
+	try := func(d time.Duration) (wait func() error, cut bool, err error) {
+		own, done := e.OwnTime(ctx, d)
+		defer done()
+		p, err := sign(own)
+		// a rule that leaves nothing to sign is an answer, not a cut
+		cut = err != nil && own.Err() != nil && !errors.Is(err, ErrPauseNotSigned)
+		return e.sendPause(ctx, p), cut, err
+	}
+	wait, cut, err := try(vaultPauseTime)
+	return func() (bool, error) {
+		if cut {
+			e.log().Warn("pause: the vault's pause was not signed in its time: once more", "error", err)
+			wait, _, err = try(vaultAgainTime)
+		}
+		if err != nil {
+			return true, err
+		}
+		return false, wait()
+	}
+}
+
+// StartPause is PauseStep for a caller that pauses Token too: it signs the vault's pause and starts its send at once,
+// in a time of their own, and wait, to be run after Token's pause, says what came of it, as PauseStep does. check
+// runs before the signature, in the same time: its error leaves the pause unsigned and is what wait answers.
+func StartPause(ctx context.Context, e *Env, check func(context.Context) error) (wait func() error) {
+	var held error
+	finish := e.vaultBeside(ctx, func(own context.Context) (*signedPause, error) {
+		if held = check(own); held != nil {
+			return nil, held
+		}
+		return preparePause(own, e, false)
+	})
+	return func() error {
+		signing, err := finish()
+		if signing && held == nil && !errors.Is(err, ErrPauseNotSigned) {
+			return fmt.Errorf("%w: %w", ErrPauseNotSigned, err)
+		}
+		return err
+	}
 }
 
 // benign takes what is no failure of a step as nil: a pause not sent because one is under way or because a rule leaves
@@ -148,7 +195,7 @@ func benign(err error) error {
 
 // pauseTokenInTime is pauseToken in a time of its own.
 func (e *Env) pauseTokenInTime(ctx context.Context, reason string, critical, mismatch bool, now int64) error {
-	own, done := e.ownTime(ctx, tokenPauseTime)
+	own, done := e.OwnTime(ctx, tokenPauseTime)
 	defer done()
 	return e.pauseToken(own, reason, critical, mismatch, now)
 }

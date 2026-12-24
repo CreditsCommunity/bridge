@@ -424,13 +424,17 @@ func (s *Service) pause(ctx context.Context, e *loops.Env, p *prepared) error {
 		if err := x.e.Pub.PutEvidence(ev); err != nil {
 			x.res.Note = "the evidence was not published: " + err.Error()
 		}
-		// neither leg holds the other back
+		// neither leg holds the other back: the vault's pause is signed and sent first, and waited for after Token's
+		var vaultLeg func() (string, error)
+		if slices.ContainsFunc(legs, func(c PlannedCall) bool { return c.Contract != "Token" }) {
+			vaultLeg = startVaultLeg(ctx, x.e)
+		}
 		for _, c := range legs {
 			if c.Contract == "Token" {
 				x.send(c, func() (string, error) { return "", loops.ManualPauseToken(ctx, x.e, reason) })
 				continue
 			}
-			x.send(c, func() (string, error) { return pauseVaultLeg(ctx, x.e) })
+			x.send(c, vaultLeg)
 		}
 		x.res.Sent = append(x.res.Sent, held...)
 		return nil
@@ -438,25 +442,33 @@ func (s *Service) pause(ctx context.Context, e *loops.Env, p *prepared) error {
 	return nil
 }
 
-// pauseVaultLeg signs and sends the vault's pause on the newest finalized block there is.
-func pauseVaultLeg(ctx context.Context, e *loops.Env) (string, error) {
-	if h, err := commonFinalized(ctx, e); err == nil {
-		e.Finalized = h
-	} else if e.Finalized == nil {
-		return "", fmt.Errorf("the vault's pause cannot be signed now: %w", err)
+// startVaultLeg signs the vault's pause on the newest finalized block there is and starts its send, in a time of their
+// own; the leg it gives says what came of it.
+func startVaultLeg(ctx context.Context, e *loops.Env) func() (string, error) {
+	wait := loops.StartPause(ctx, e, func(own context.Context) error {
+		if h, err := commonFinalized(own, e); err == nil {
+			e.Finalized = h
+		} else if e.Finalized == nil {
+			return fmt.Errorf("the vault's pause cannot be signed now: %w", err)
+		}
+		// a read that fails does not stop the try
+		if why, _, err := loops.VaultPauseBlock(own, e); err == nil && why != "" {
+			return errors.New("not sent: " + why)
+		}
+		return nil
+	})
+	return func() (string, error) {
+		err := wait()
+		if errors.Is(err, loops.ErrPauseUnderWay) {
+			own, done := e.OwnTime(ctx, time.Minute)
+			defer done()
+			return "", pauseUnderWay(own, e)
+		}
+		if err != nil {
+			return "", err // nothing signed and why, outcome unknown, or what the send failed with
+		}
+		return "signed and sent; a source accepted it, the vault shows it once mined", nil
 	}
-	// a read that fails does not stop the try
-	if why, _, err := loops.VaultPauseBlock(ctx, e); err == nil && why != "" {
-		return "", errors.New("not sent: " + why)
-	}
-	err := loops.PauseStep(ctx, e, true)
-	if errors.Is(err, loops.ErrPauseUnderWay) {
-		return "", pauseUnderWay(ctx, e)
-	}
-	if err != nil {
-		return "", err // nothing signed and why, outcome unknown, or what the send failed with
-	}
-	return "signed and sent; a source accepted it, the vault shows it once mined", nil
 }
 
 // pauseUnderWay waits, within ctx, for the send of the vault's pause under way and says what it and the vault show.
@@ -467,6 +479,8 @@ func pauseUnderWay(ctx context.Context, e *loops.Env) error {
 	switch {
 	case !over:
 		return errors.New(none + "another send of the vault's pause is still under way; read ctl status")
+	case vaultShowsPause(ctx, e) && err != nil:
+		return fmt.Errorf(none+"the vault shows a pause, and the send that was under way failed: %w", err)
 	case vaultShowsPause(ctx, e):
 		return errors.New(none + "the send that was under way is over and the vault shows the pause")
 	case err != nil:

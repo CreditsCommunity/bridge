@@ -142,7 +142,9 @@ func (o Options) withDefaults() Options {
 		o.ChainID = 31337
 	}
 	if o.Start.IsZero() {
-		o.Start = time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC)
+		// a real genesis is inside a day: t0 is the start of its hour (spec 5.14), and epochs, days and bands
+		// do not begin together
+		o.Start = time.Date(2027, 1, 4, 13, 17, 23, 0, time.UTC)
 	}
 	if o.CreditsBlock == 0 {
 		o.CreditsBlock = 1260 * time.Millisecond

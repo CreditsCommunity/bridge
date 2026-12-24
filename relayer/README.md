@@ -676,6 +676,7 @@ https with a certificate of a test authority the harness makes. CI job `e2e-smok
 
 ### On a private network of real nodes
 
+`gh workflow run relayer.yml -f e2e=network-smoke` runs the smallest suite alone (genesis and one deposit).
 `gh workflow run relayer.yml -f e2e=network` runs the bridge on five real nodes (`ci/testnet/run.sh` of
 CreditsCommunity/node, community release 20.5.2, executors mixed) with seven relayers and the vault on Anvil, in three
 jobs with a network each: `network` (the user's path, call answers, latencies, a node stopped and restarted, replay of

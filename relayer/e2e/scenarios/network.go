@@ -54,6 +54,12 @@ func networkSuite(e *harness.Env) []Scenario {
 	return networkEnd(m, list)
 }
 
+// networkSmoke is the smallest thing that can fail: genesis and one deposit, both hops.
+func networkSmoke(e *harness.Env) []Scenario {
+	m := &measures{e: e}
+	return networkEnd(m, networkStart(m, "deposit-and-conversion"))
+}
+
 // networkFaults is relayers that are silent, publish by post alone or sign a false claim.
 func networkFaults(e *harness.Env) []Scenario {
 	m := &measures{e: e}

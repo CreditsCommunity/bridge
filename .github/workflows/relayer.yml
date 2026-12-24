@@ -44,7 +44,7 @@ on:
       e2e:
         description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
         type: choice
-        options: ['', flows, epoch, operator, faults, network]
+        options: ['', flows, epoch, operator, faults, network, network-smoke]
         default: ''
       attacks:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)
@@ -396,7 +396,7 @@ jobs:
   # one suite of the end-to-end harness with seven relayers, on demand, on both executors (plan Task 39)
   e2e-harness:
     name: End-to-end ${{ inputs.e2e }} (${{ matrix.executor }} executor)
-    if: github.event_name == 'workflow_dispatch' && inputs.e2e != '' && inputs.e2e != 'network'
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e != '' && !startsWith(inputs.e2e, 'network')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -483,7 +483,7 @@ jobs:
   # keep the run's job within its time
   e2e-network-node:
     name: Node of the private network (build and cache)
-    if: github.event_name == 'workflow_dispatch' && inputs.e2e == 'network'
+    if: github.event_name == 'workflow_dispatch' && startsWith(inputs.e2e, 'network')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -502,14 +502,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # the restart test stops the last node, once, in this suite
-          - suite: network
-            restart_at: '3000'
-          - suite: network-faults
-            restart_at: '0'
-          - suite: network-coalition
-            restart_at: '0'
+        # the restart test stops the last node, once, in the suite network; network-smoke runs alone, first
+        suite: ${{ fromJSON(inputs.e2e == 'network-smoke' && '["network-smoke"]' || '["network","network-faults","network-coalition"]') }}
     env:
       E2E_NET_SUITE: ${{ matrix.suite }}
       NODE_REF: community-v4.2.532-community.20.5.2
@@ -580,7 +574,7 @@ jobs:
           NODES: '5'
           TARGET_SEQ: '6000'
           TIMEOUT_MIN: '55'
-          RESTART_AT: ${{ matrix.restart_at }}
+          RESTART_AT: ${{ matrix.suite == 'network' && '3000' || '0' }}
           CONTRACTS: '1'
           TOKENS: '1'
           TOKENS_VIA: '1'

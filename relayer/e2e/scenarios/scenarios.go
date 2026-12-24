@@ -62,6 +62,8 @@ func Suite(name string, env *harness.Env) ([]Scenario, error) {
 		return networkFaults(env), nil
 	case "network-coalition":
 		return networkCoalition(env), nil
+	case "network-smoke":
+		return networkSmoke(env), nil
 	}
 	return nil, fmt.Errorf("suite %q has no scenarios yet: only smoke, flows, epoch, operator, faults and load", name)
 }

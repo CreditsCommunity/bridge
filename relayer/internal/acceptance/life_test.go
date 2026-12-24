@@ -6,7 +6,6 @@
 package acceptance_test
 
 import (
-	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -334,11 +333,11 @@ func (l *life) sizes() string {
 // prime gives the running relayers the blocks of the hours jumped over. An armed kill may strike in it: such a process
 // is started again by the next round.
 func (l *life) prime() {
-	for _, x := range l.N {
-		if !x.up {
+	for i, x := range l.N {
+		if !x.up || l.procs[i].dead.Load() {
 			continue
 		}
-		if err := l.W.PrimeStore(x.st, watched); err != nil && !errors.Is(err, errDead) {
+		if err := l.W.PrimeStore(x.st, watched); err != nil && !l.procs[i].dead.Load() {
 			l.t.Fatal(err)
 		}
 	}

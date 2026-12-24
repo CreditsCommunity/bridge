@@ -19,6 +19,9 @@ const (
 	// Of one ReportsStep: a day is computed from thousands of blocks, and a send waits for consensus.
 	maxDaysComputed = 2
 	maxReportSends  = 8
+	// scanSaveEvery is after how many pages of blocks the progress of a day is written, besides when the step ends:
+	// a write waits for the disk, and a day is some 700 pages.
+	scanSaveEvery = 50
 	// resendAfterMs is how often an attestation may be sent again.
 	resendAfterMs = 3_600_000
 	// kindParticipation and kindConditions are Attest's kinds.
@@ -180,9 +183,18 @@ func (e *Env) ReportsStep(ctx context.Context) error {
 				continue
 			}
 			computed++
-			r, err := st.Scan.Read(ctx, e.Chain, uint32(d), deep, func() error { return e.saveState(key, st) })
+			pages := 0
+			r, err := st.Scan.Read(ctx, e.Chain, uint32(d), deep, func() error {
+				if pages++; pages%scanSaveEvery != 0 {
+					return nil
+				}
+				return e.saveState(key, st)
+			})
 			if err != nil {
 				if ctx.Err() != nil {
+					if err := e.saveState(key, st); err != nil {
+						return err
+					}
 					return fmt.Errorf("loops: %w", ctx.Err())
 				}
 				// that day only: the others are computed

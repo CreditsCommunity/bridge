@@ -526,6 +526,7 @@ func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving
 				}
 			}
 			fact["missing"] = missing
+			fact["signed"] = s.signed(ctx)
 			counts := map[string]int{}
 			for k, v := range missing {
 				counts[k] = len(v)
@@ -535,6 +536,31 @@ func (s *stress) served(ctx context.Context, limit time.Duration, fresh, leaving
 		}
 	}
 	return nil
+}
+
+// signed says why a queue stands: how many certificates each relayer has signed, and who signed the withdrawal Custody
+// waits for. With enough signatures there it is the sending that does not happen.
+func (s *stress) signed(ctx context.Context) map[string]any {
+	out := map[string]any{}
+	all, err := s.e.Signed()
+	next, nerr := s.e.Ten.Custody.NextWithdrawalID(ctx)
+	if err = errors.Join(err, nerr); err != nil {
+		out["error"] = err.Error()
+	}
+	var counts []map[string]int
+	var holders []int
+	for i, mine := range all {
+		n := map[string]int{}
+		for t, keys := range mine {
+			n[t.Name()] = len(keys)
+		}
+		counts = append(counts, n)
+		if slices.Contains(mine[cert.Burn], strconv.FormatUint(next, 10)) {
+			holders = append(holders, i+1)
+		}
+	}
+	out["certsOfEachRelayer"], out["nextWithdrawal"], out["itsSigners"] = counts, next, holders
+	return out
 }
 
 // states is what each relayer publishes of itself.

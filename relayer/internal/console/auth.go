@@ -1,7 +1,10 @@
 package console
 
-// Sign-in: one token from a private file, then a session in memory. Cookies are not bound to a port, so the CSRF
-// token and the Origin check, not the cookie, keep another local server's pages out.
+// Sign-in: one token from a private file, then a session in memory. A cookie is not bound to a port: any other service
+// the operator's browser opens on 127.0.0.1 receives it, and whoever has it may read the pages. So the cookie alone
+// changes nothing. Each sign-in also gives the tab that made it a secret, which console.js keeps in sessionStorage
+// (separate for each origin, port included) and sends as a header with every change. It is in no page, address,
+// cookie or log.
 
 import (
 	"crypto/rand"
@@ -22,6 +25,8 @@ import (
 const (
 	sessionLife = 12 * time.Hour
 	maxSessions = 8
+	// maxSecrets are the tabs of one session that can change something; a further one ends the oldest.
+	maxSecrets = 16
 	// maxFailures logins may fail within failureWindow; then every try waits.
 	maxFailures   = 5
 	failureWindow = time.Minute
@@ -29,8 +34,8 @@ const (
 )
 
 type session struct {
-	csrf    string
-	token   [sha256.Size]byte // of the token that opened it
+	secrets [][sha256.Size]byte // the hashes of the tabs' secrets, the oldest first
+	token   [sha256.Size]byte   // of the token that opened it
 	created time.Time
 	plans   map[string]planned
 }
@@ -80,9 +85,13 @@ func cookieName(r *http.Request) string {
 
 var errLimited = errors.New("too many failed sign-ins: wait a minute")
 
-// signIn opens a session for the token, "" when it is not the right one. The tries are one at a time, so that the
+// signedIn is what a sign-in gave: id of a new session for the cookie, secret for the tab when it asked for one.
+type signedIn struct{ id, secret string }
+
+// signIn takes the token. With the right one it opens a session, or keeps the one of held when that still counts, and
+// gives the tab a secret when tab is set; a wrong one gives nothing. The tries are one at a time, so that the
 // limit holds for those that arrive together.
-func (s *Server) signIn(token string) (id string, err error) {
+func (s *Server) signIn(token string, held *session, tab bool) (out signedIn, ok bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.clk.Now()
@@ -94,23 +103,41 @@ func (s *Server) signIn(token string) (id string, err error) {
 	}
 	s.failures = recent
 	if len(s.failures) >= maxFailures {
-		return "", errLimited
+		return out, false, errLimited
 	}
 	want, err := s.currentToken()
 	if err != nil {
-		return "", err
+		return out, false, err
 	}
 	got := sha256.Sum256([]byte(token))
 	if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 		s.failures = append(s.failures, now)
-		return "", nil
+		return out, false, nil
 	}
-	if id, err = random(); err != nil {
-		return "", err
+	x := held
+	// one that the change of the token file has just ended is not kept
+	if !tab || x == nil || x.token != want {
+		if x, out.id, err = s.open(want, now); err != nil {
+			return signedIn{}, false, err
+		}
 	}
-	csrf, err := random()
+	if tab {
+		if out.secret, err = random(); err != nil {
+			return signedIn{}, false, err
+		}
+		if len(x.secrets) >= maxSecrets {
+			x.secrets = x.secrets[1:]
+		}
+		x.secrets = append(x.secrets, sha256.Sum256([]byte(out.secret)))
+	}
+	return out, true, nil
+}
+
+// open adds a session; under mu.
+func (s *Server) open(token [sha256.Size]byte, now time.Time) (*session, string, error) {
+	id, err := random()
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if len(s.sessions) >= maxSessions {
 		var oldest [sha256.Size]byte
@@ -122,8 +149,9 @@ func (s *Server) signIn(token string) (id string, err error) {
 		}
 		delete(s.sessions, oldest)
 	}
-	s.sessions[sha256.Sum256([]byte(id))] = &session{csrf: csrf, token: want, created: now, plans: map[string]planned{}}
-	return id, nil
+	x := &session{token: token, created: now, plans: map[string]planned{}}
+	s.sessions[sha256.Sum256([]byte(id))] = x
+	return x, id, nil
 }
 
 // currentToken reads the token file; under mu. A file that changed, or is no longer private, ends the sessions it

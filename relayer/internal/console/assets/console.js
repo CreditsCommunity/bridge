@@ -1,5 +1,7 @@
 // The console's page script. It prepares an operation, shows what it would do, and sends the id of that plan back
 // only once the operator has ticked the box and pressed the button. Text is only ever set as text.
+// The cookie alone changes nothing: every change carries the secret this tab got when it signed in, kept in
+// sessionStorage, which is this tab's and this origin's (port included).
 
 // as the server cleans it: no control or format character, so that no text can pose as a line of its own
 export function clean(s) {
@@ -54,6 +56,44 @@ export function resultText(res, plan) {
   return lines.join('\n') || 'done';
 }
 
+const SECRET = 'console-secret';
+
+const needToken = (message) => Object.assign(new Error(message), { needToken: true });
+
+const answerOf = async (resp) => resp.json().catch(() => ({ Error: `the console answered ${resp.status}` }));
+
+/** Signs this tab in: the secret of the answer goes into the tab's storage and nowhere else. */
+export async function signIn(send, storage, token) {
+  const resp = await send('/login', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
+  const data = await answerOf(resp);
+  if (!resp.ok || !data.Secret) throw new Error(data.Error || `the console answered ${resp.status}`);
+  storage.setItem(SECRET, data.Secret);
+}
+
+/** Sends a change with the tab's secret. A tab without one, or whose one is refused, has to give the token. */
+export async function post(send, storage, path, body) {
+  const secret = storage.getItem(SECRET);
+  if (!secret) throw needToken('this tab has not signed in');
+  const resp = await send(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Console-Secret': secret },
+    body: JSON.stringify(body),
+  });
+  if (resp.status === 204) return {};
+  const data = await answerOf(resp);
+  if (resp.ok) return data;
+  const message = data.Error || `the console answered ${resp.status}`;
+  if (resp.status === 401 || resp.status === 403) {
+    storage.removeItem(SECRET);
+    throw needToken(message);
+  }
+  throw new Error(message);
+}
+
 // ---- the page ----------------------------------------------------------------------------------
 
 const MAX_FILE = 64 * 1024;
@@ -67,7 +107,8 @@ function element(tag, text, attributes = {}) {
 
 function start() {
   const panel = document.getElementById('panel');
-  const token = document.querySelector('meta[name="csrf-token"]').content;
+  const send = (path, init) => fetch(path, init);
+  const change = (path, body) => post(send, sessionStorage, path, body);
   let asked = 0; // only the answer to the last question is shown
   let sending = false;
   let edited = false;
@@ -89,15 +130,26 @@ function start() {
     return b;
   }
 
-  async function post(path, body) {
-    const resp = await fetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token },
-      body: JSON.stringify(body),
+  // a tab without its secret asks for the token and then does what was asked
+  function askToken(why, then) {
+    asked++;
+    const token = element('input', '', { type: 'password', autocomplete: 'off' });
+    const trouble = element('p', '', { class: 'warn' });
+    const label = element('label', 'Console token ');
+    label.append(token);
+    const go = button('Sign in this tab', async () => {
+      go.disabled = true;
+      try {
+        await signIn(send, sessionStorage, token.value.trim());
+        close();
+        await then();
+      } catch (e) {
+        trouble.textContent = clean(e.message);
+        go.disabled = false;
+      }
     });
-    const data = await resp.json().catch(() => ({ Error: `the console answered ${resp.status}` }));
-    if (!resp.ok) throw new Error(data.Error || `the console answered ${resp.status}`);
-    return data;
+    show('The token again', element('p', clean(why)), label, trouble, go, button('Cancel', close));
+    token.focus();
   }
 
   async function base64(file) {
@@ -132,15 +184,15 @@ function start() {
     const agreed = element('input', '', { type: 'checkbox' });
     const signature = element('input', '', { type: 'text', autocomplete: 'off', spellcheck: 'false' });
     const typed = element('input', '', { type: 'text', autocomplete: 'off' });
-    const send = button('Confirm and send', async () => {
+    const confirmed = button('Confirm and send', async () => {
       if (sending) return;
       sending = true;
-      send.disabled = true;
+      confirmed.disabled = true;
       cancel.disabled = true;
       let title = 'Result';
       let text;
       try {
-        text = resultText(await post('/api/execute',
+        text = resultText(await change('/api/execute',
           { PlanID: plan.ID, WalletSig: signature.value.trim(), Typed: typed.value.trim() }), plan);
       } catch (e) {
         title = 'Not done, or not known';
@@ -152,7 +204,7 @@ function start() {
     });
     const cancel = button('Cancel', close);
     const ready = () => {
-      send.disabled = !agreed.checked ||
+      confirmed.disabled = !agreed.checked ||
         (!!plan.TypedData && !/^0x[0-9a-fA-F]{130}$/.test(signature.value.trim())) ||
         (plan.Op.Kind === 'accept-incident' && typed.value.trim() !== String(plan.Op.ID));
     };
@@ -182,8 +234,8 @@ function start() {
     }
     const label = element('label', ' I have read the calls and the warnings above.');
     label.prepend(agreed);
-    send.disabled = true;
-    show('Confirm', ...nodes, label, send, cancel);
+    confirmed.disabled = true;
+    show('Confirm', ...nodes, label, confirmed, cancel);
     cancel.focus();
   }
 
@@ -194,14 +246,38 @@ function start() {
     pressed.disabled = true;
     show('Preparing', element('p', 'The relayer is building the plan; this may take a while.'), button('Cancel', close));
     try {
-      const plan = await post('/api/prepare', await request(form));
+      const plan = await change('/api/prepare', await request(form));
       if (mine === asked) confirm(plan);
     } catch (e) {
-      if (mine === asked) show('Refused', element('pre', clean(e.message)), button('Close', close));
+      if (mine === asked && e.needToken) askToken(e.message, () => prepare(form, pressed));
+      else if (mine === asked) show('Refused', element('pre', clean(e.message)), button('Close', close));
     } finally {
       pressed.disabled = false;
     }
   }
+
+  const signOut = async () => {
+    try {
+      await change('/logout', {});
+      sessionStorage.removeItem(SECRET);
+      location.assign('/login');
+    } catch (e) {
+      if (e.needToken) askToken('Signing out needs the token in this tab.', signOut);
+      else show('Not signed out', element('pre', clean(e.message)), button('Close', close));
+    }
+  };
+  document.getElementById('sign-out')?.addEventListener('click', signOut);
+
+  const login = document.getElementById('sign-in');
+  login?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    try {
+      await signIn(send, sessionStorage, login.elements.token.value.trim());
+      location.assign('/');
+    } catch (e) {
+      document.getElementById('sign-in-trouble').textContent = clean(e.message);
+    }
+  });
 
   for (const form of document.querySelectorAll('form.op')) {
     const pressed = form.querySelector('button.prepare');

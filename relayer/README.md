@@ -1547,8 +1547,11 @@ reverse proxy, no `0.0.0.0`. It speaks plain HTTP, which only the SSH tunnel pro
 - What needs a file or a key on the server (`keygen`, `bond`, `apply`, `lock-bond`, `genesis-sign`) stays on the
   command line.
 - What the pages show is read at most every 30 seconds (the channels: every 5 minutes), and again after an operation.
-- Cookies are not bound to a port: a program serving another port of `127.0.0.1` on your computer receives the
-  console's cookie. Use a browser profile of its own, and sign out when done.
+- Cookies are not bound to a port: a program serving another port of `127.0.0.1` on your computer may receive the
+  console's cookie, with which it can read the pages but change nothing. To change something a tab needs the secret it
+  got when you signed in; a new tab, or a reopened browser, shows the pages and asks for the token before it prepares
+  anything.
+- On a shared computer other local programs can reach the tunnel's port: sign out when done.
 - If the console cannot start, the relayer runs all the same, with the alarm `console-down`.
 
 ## False claims, BondClear and unbound keys

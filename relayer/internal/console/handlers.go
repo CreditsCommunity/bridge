@@ -46,53 +46,68 @@ func (s *Server) routes(mux *http.ServeMux) {
 	for path, page := range map[string]string{"/{$}": "dashboard", "/channels": "channels",
 		"/governance": "governance", "/pause": "pause", "/cs": "cs", "/exit": "exit"} {
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
-			x := s.sessionOf(r)
-			if x == nil {
+			if s.sessionOf(r) == nil {
 				http.Redirect(w, r, "/login", http.StatusSeeOther)
 				return
 			}
-			s.page(w, r, page, x)
+			s.page(w, r, page)
 		})
 	}
 	mux.HandleFunc("POST /api/prepare", s.guarded(s.prepare))
 	mux.HandleFunc("POST /api/execute", s.guarded(s.execute))
 }
 
+// login takes the token from the form. console.js asks for the answer as JSON and gets the tab's secret in it; a
+// form sent by a browser without script gets the cookie only, and so the pages read-only.
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		http.Error(w, "not from this console", http.StatusForbidden)
 		return
 	}
+	tab := r.Header.Get("Accept") == "application/json"
+	fail := func(status int, why string) {
+		if tab {
+			refuse(w, status, why)
+		} else {
+			s.loginPage(w, status, why)
+		}
+	}
+	held := s.sessionOf(r)
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
-	id, err := s.signIn(r.PostFormValue("token"))
+	in, ok, err := s.signIn(r.PostFormValue("token"), held, tab)
 	switch {
 	case errors.Is(err, errLimited):
 		s.Log.Warn("console: sign-in refused, too many failures")
-		s.loginPage(w, http.StatusTooManyRequests, err.Error())
+		fail(http.StatusTooManyRequests, err.Error())
 	case err != nil:
-		s.loginPage(w, http.StatusInternalServerError, "the token file cannot be read: see the relayer's log")
-	case id == "":
+		fail(http.StatusInternalServerError, "the token file cannot be read: see the relayer's log")
+	case !ok:
 		s.Log.Warn("console: a sign-in failed")
-		s.loginPage(w, http.StatusUnauthorized, "that is not the token")
+		fail(http.StatusUnauthorized, "that is not the token")
 	default:
 		s.Log.Info("console: signed in")
-		http.SetCookie(w, &http.Cookie{Name: cookieName(r), Value: id, Path: "/", HttpOnly: true,
-			SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLife / time.Second)})
+		if in.id != "" {
+			http.SetCookie(w, &http.Cookie{Name: cookieName(r), Value: in.id, Path: "/", HttpOnly: true,
+				SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLife / time.Second)})
+		}
+		if tab {
+			answer(w, http.StatusOK, map[string]string{"Secret": in.secret})
+			return
+		}
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	}
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	x := s.sessionOf(r)
-	r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
-	if !sameOrigin(r) || x == nil || !csrfMatches(x, r.PostFormValue("csrf")) {
-		http.Error(w, "not from this console", http.StatusForbidden)
+	if !sameOrigin(r) || x == nil || !s.hasSecret(x, r) {
+		refuse(w, http.StatusForbidden, "not from a tab of this console that signed in")
 		return
 	}
 	s.signOut(x)
 	http.SetCookie(w, &http.Cookie{Name: cookieName(r), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		MaxAge: -1})
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func answer(w http.ResponseWriter, status int, v any) {
@@ -105,8 +120,7 @@ func refuse(w http.ResponseWriter, status int, why string) {
 	answer(w, status, map[string]string{"Error": why})
 }
 
-// guarded lets a change through only from a page of this console with a session and its CSRF token, a bounded number
-// at once.
+// guarded lets a change through only from a page of this console, with a session and a secret of one of its tabs.
 func (s *Server) guarded(f func(http.ResponseWriter, *http.Request, *session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
@@ -118,8 +132,8 @@ func (s *Server) guarded(f func(http.ResponseWriter, *http.Request, *session)) h
 			refuse(w, http.StatusUnauthorized, "signed out: sign in again")
 			return
 		}
-		if !csrfMatches(x, r.Header.Get("X-CSRF-Token")) {
-			refuse(w, http.StatusForbidden, "this page is out of date: reload it")
+		if !s.hasSecret(x, r) {
+			refuse(w, http.StatusForbidden, "this tab has not signed in: give the token again")
 			return
 		}
 		if t, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || t != "application/json" {

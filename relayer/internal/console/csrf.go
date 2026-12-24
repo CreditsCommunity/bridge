@@ -1,9 +1,10 @@
 package console
 
 // What keeps another site's page from making this relayer do anything: the Origin of every POST is this console's
-// own, and every change carries the token of its session.
+// own, and every change carries a secret of its session that only a tab which signed in has.
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"net/http"
 )
@@ -19,6 +20,17 @@ func sameOrigin(r *http.Request) bool {
 	return site == "" || site == "same-origin"
 }
 
-func csrfMatches(x *session, got string) bool {
-	return subtle.ConstantTimeCompare([]byte(got), []byte(x.csrf)) == 1
+// secretHeader carries the tab's secret.
+const secretHeader = "X-Console-Secret"
+
+// hasSecret says whether the request carries a secret of x.
+func (s *Server) hasSecret(x *session, r *http.Request) bool {
+	got := sha256.Sum256([]byte(r.Header.Get(secretHeader)))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := 0
+	for _, want := range x.secrets {
+		found |= subtle.ConstantTimeCompare(got[:], want[:])
+	}
+	return found == 1
 }

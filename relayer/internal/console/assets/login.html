@@ -1,7 +1,8 @@
 {{define "content"}}{{with .Error}}<p class="warn">{{.}}</p>{{end}}
-<form method="post" action="/login">
+<form id="sign-in" method="post" action="/login">
 <label>Token <input type="password" name="token" autocomplete="off" autofocus></label>
 <button type="submit">Sign in</button>
 </form>
+<p class="warn" id="sign-in-trouble"></p>
 <p class="note">The token is in the file of control.console_token_file, made with relayer console-token.</p>
 {{end}}

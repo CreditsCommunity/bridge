@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -63,12 +64,19 @@ type block struct {
 }
 
 type pageData struct {
-	Title, CSRF, Error string
+	Title, Error string
 	// Refresh is the seconds after which the page is loaded again, 0 for never.
 	Refresh int
 	Nav     []struct{ Name, Path, Title string }
 	Blocks  []*block
 }
+
+// addresses are those in a text, as an error of an RPC carries it: the path of one may hold an API key.
+var addresses = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'<>,]+`)
+
+// shown is a text as a page shows it: cleaned, and without the addresses, for the pages can be read with the cookie
+// alone.
+func shown(s string) string { return addresses.ReplaceAllString(clean(s), "(address hidden)") }
 
 // clean takes the control and format characters out of text that may come from outside, so that it cannot hide what
 // follows or pose as a line of its own.
@@ -82,16 +90,16 @@ func clean(s string) string {
 }
 
 func (b *block) say(format string, a ...any) {
-	b.Lines = append(b.Lines, line{Text: clean(fmt.Sprintf(format, a...))})
+	b.Lines = append(b.Lines, line{Text: shown(fmt.Sprintf(format, a...))})
 }
 
 func (b *block) warn(format string, a ...any) {
-	b.Lines = append(b.Lines, line{Text: clean(fmt.Sprintf(format, a...)), Warn: true})
+	b.Lines = append(b.Lines, line{Text: shown(fmt.Sprintf(format, a...)), Warn: true})
 }
 
 func (b *block) row(forms []Form, cells ...string) {
 	for i, c := range cells {
-		cells[i] = clean(c)
+		cells[i] = shown(c)
 	}
 	b.Table.Rows = append(b.Table.Rows, row{cells, forms})
 }
@@ -143,8 +151,8 @@ func (s *Server) loginPage(w http.ResponseWriter, status int, why string) {
 	s.render(w, status, "login", pageData{Title: "Sign in", Error: why})
 }
 
-func (s *Server) page(w http.ResponseWriter, r *http.Request, name string, x *session) {
-	d := pageData{CSRF: x.csrf, Nav: pageTitles}
+func (s *Server) page(w http.ResponseWriter, r *http.Request, name string) {
+	d := pageData{Nav: pageTitles}
 	for _, p := range pageTitles {
 		if p.Name == name {
 			d.Title = p.Title

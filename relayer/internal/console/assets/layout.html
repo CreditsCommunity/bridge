@@ -3,7 +3,6 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="csrf-token" content="{{.CSRF}}">
 <title>{{.Title}} - relayer console</title>
 <link rel="stylesheet" href="console.css">
 <script type="module" src="console.js"></script>
@@ -11,11 +10,11 @@
 <body data-refresh="{{.Refresh}}">
 {{if .Nav}}<header>
 <nav>{{range .Nav}}<a href="{{.Path}}">{{.Title}}</a> {{end}}</nav>
-<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Sign out</button></form>
+<button type="button" id="sign-out">Sign out</button>
 </header>{{end}}
 <main>
 <h1>{{.Title}}</h1>
-<noscript><p class="warn">The pages show the state without JavaScript; the operations need it.</p></noscript>
+<noscript><p class="warn">The pages show the state without JavaScript; the operations and signing out need it.</p></noscript>
 {{template "content" .}}
 </main>
 <section id="panel" aria-live="polite" hidden></section>

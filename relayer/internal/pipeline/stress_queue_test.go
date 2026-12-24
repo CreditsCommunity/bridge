@@ -29,7 +29,7 @@ func (s slowReads) CertDone(ctx context.Context, t cert.Type, key string) (contr
 }
 
 // Fault S3-3, looked for after stress-load n=300 (7 relayers, seed 1), where every relayer's submit step ran out of its
-// time again and again and no withdrawal was relayed in 41 minutes. That this alone explains that run is not shown.
+// time again and again. It is not what stopped the withdrawals there: none had been signed (fault S3-4).
 // SubmitStep reads the chain for the whole queue before it sends the first certificate, and drops those already chosen
 // when its deadline (60 s) ends the reading: a queue that takes longer to read is not sent, a withdrawal, first in the
 // order, included, and every step begins at the front again. In a strict channel nothing is read past the one chosen.

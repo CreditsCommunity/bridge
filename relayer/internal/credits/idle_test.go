@@ -139,23 +139,35 @@ func TestReadIsRepeatedWhenTheReusedConnectionCloses(t *testing.T) {
 		}
 	}
 	// the last inner id of a send is such a read too
-	_, err := n.Send(ctx, key, buildApprove)
-	if !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := n.Send(ctx, key, buildApprove); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestSendIsNotRepeatedWhenTheReusedConnectionCloses(t *testing.T) {
+// A send is never the request that finds out that a pooled connection is dead: it has a connection of its own
+// (review G7 M-2).
+func TestSendUsesAFreshConnection(t *testing.T) {
 	h := balanceStub(t)
 	p := newCloser(t, h.addr, time.Minute)
-	p.dropSecond.Store(true)
 	n := Dial(p.addr, time.Second)
-	// the last inner id is read first, on a connection the transaction then reuses
-	_, err := n.Send(ctx, key, buildApprove)
-	if !errors.Is(err, ErrOutcomeUnknown) {
+	if _, err := n.Balance(ctx, key.Public()); err != nil {
 		t.Fatal(err)
 	}
-	if k := p.accepted.Load(); k != 1 {
-		t.Fatal("the transaction went out again; dialled", k)
+	p.dropSecond.Store(true) // the pooled connection dies at its next request, as after a restart of the node
+	if _, err := n.Send(ctx, key, buildApprove); err != nil {
+		t.Fatal(err)
+	}
+	if k := len(h.sent()); k != 1 {
+		t.Fatal("handed to the node", k)
+	}
+}
+
+func TestSendWithALostAnswerIsNotRepeated(t *testing.T) {
+	h := balanceStub(t)
+	h.failNextFlowWithDisconnect = true
+	n := Dial(h.addr, time.Second)
+	_, err := n.Send(ctx, key, buildApprove)
+	if !errors.Is(err, ErrOutcomeUnknown) || len(h.sent()) != 1 {
+		t.Fatal(err, len(h.sent()))
 	}
 }

@@ -12,10 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/mr-tron/base58"
 
+	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
+	"github.com/CreditsCommunity/bridge/relayer/internal/publish"
 	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 )
 
@@ -49,8 +53,25 @@ func newLeaveRig(t *testing.T) *leaveRig {
 			return ten
 		}
 	})
+	publishGenesis(t, g.rig)
 	g.run(t, 2)
 	return g
+}
+
+// publishGenesis gives every node the file of the world's genesis, from which a relayer knows t0, signed by another
+// member.
+func publishGenesis(t *testing.T, g *rig) {
+	t.Helper()
+	f, bridge := g.W.GenesisFact(), g.W.Bridge()
+	hash := f.StructHash(bridge)
+	for i, x := range g.Nodes {
+		id := g.W.Identities[(i+1)%len(g.Nodes)]
+		sig, err := id.Signer.SignDigest(cert.Digest(g.W.ChainID(), f, bridge, g.W.VaultAddress()))
+		must(t, err)
+		must(t, x.pub.PutCert(publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
+			Fields: f.FieldsText(), Payload: f.Payload, Signer: id.Signer.Address().Hex(),
+			Signature: hexutil.Encode(sig[:])}))
+	}
 }
 
 // later moves the clock and lets the first relayer read it.
@@ -125,11 +146,14 @@ func TestLeaveRefusedWhenRewardsCannotBeRead(t *testing.T) {
 func TestLeaveJudgedAgainWhenItRuns(t *testing.T) {
 	t.Parallel()
 	g := newLeaveRig(t)
-	g.later(t, week-7*time.Minute)
+	genesis, _, err := loops.DecodeGenesis(g.W.GenesisFact())
+	must(t, err)
+	end := time.UnixMilli(int64(genesis.T0)).Add(week)
+	g.later(t, end.Sub(g.W.Clock.Now())-time.Minute)
 	p := g.prepare(t, control.Op{Kind: "leave"})
-	g.later(t, 6*time.Minute)
+	g.later(t, 2*time.Minute)
 	before := g.sent(t)
-	_, err := g.S.Execute(ctx, p.ID, g.wallet(t, p, 0))
+	_, err = g.S.Execute(ctx, p.ID, g.wallet(t, p, 0))
 	if err == nil || !strings.Contains(err.Error(), "--give-up-epoch") || g.sent(t) != before {
 		t.Fatal(err)
 	}

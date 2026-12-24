@@ -1367,6 +1367,14 @@ relayer ctl deliver-cs                       # or: deliver-cs <base58 wallet>
 `pay-reserve` sends every entry: Bonds says how many are paid, not which, so a paid one answers `already paid`; an
 entry the free reserve cannot cover is named and stays. On a node that gives no reason both show as refused.
 
+**Before you leave.** Rewards splits an epoch's pot among the members it has when the epoch is closed. Leaving in
+the middle of an epoch gives up that epoch. An epoch you served in full is also lost, for you and your delegators,
+if you leave after its end and before its close. The close normally follows shortly after the end, and 2 days after
+it when an input is missing. So `leave` refuses while the last ended epoch is not closed, or when that cannot be
+read, and names the epoch; run it again once `getAccounting(<epoch>)` of Rewards shows `"closed":1`. Once an epoch
+is closed its payouts are fixed, and leaving loses nothing of it. `--give-up-epoch` leaves all the same. A leave
+sent without this command has no such check.
+
 `unpause` of the vault shows the checks the watchdog fails for, again when it runs, and is not refused for them.
 
 `set-return`, `rotate-signer` and `leave` send to Bonds first, then to Registry. If Registry's call fails after Bonds

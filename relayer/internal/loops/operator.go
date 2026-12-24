@@ -96,7 +96,7 @@ func VaultPauseBlock(ctx context.Context, e *Env) (why string, next uint64, err 
 	if next = max(next, banned); now < next {
 		return "one pause in 7 days", next, nil
 	}
-	ok, err := e.mayPause(ctx, block, now)
+	ok, err := e.mayPause(ctx, block, now, false)
 	if err != nil || ok {
 		return "", 0, err
 	}

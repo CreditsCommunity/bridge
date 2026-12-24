@@ -341,8 +341,13 @@ func (e *Env) tokenPausers(ctx context.Context, now int64) map[[32]byte]bool {
 func Repause(ctx context.Context, e *Env) error {
 	// what is not known to be otherwise is critical
 	not, err := e.Store.Flag(watchdogNotCritical)
-	if !e.vaultTurn(ctx, err != nil || !not) {
+	critical := err != nil || !not
+	if !e.vaultTurn(ctx, critical) {
 		return nil
 	}
-	return PauseStep(ctx, e, true)
+	signed, err := preparePause(ctx, e, critical)
+	if err != nil {
+		return err
+	}
+	return e.sendPause(ctx, signed)()
 }

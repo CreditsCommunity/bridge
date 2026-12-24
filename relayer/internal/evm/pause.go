@@ -152,6 +152,10 @@ type laneTx struct {
 	at time.Time // when it was signed
 }
 
+// PauseSendTime is all the time a lane of SubmitPause takes: the read of its nonce and price, its sends and a second
+// read.
+func (s *submitter) PauseSendTime() time.Duration { return 3 * s.timeout }
+
 // SubmitPause implements PauseSubmitter. A pause waits for no other update: one
 // that is not a pause and is not signed yet gives up (ErrPauseFirst).
 //
@@ -245,7 +249,7 @@ func (s *submitter) lane(ctx context.Context, q request, i int, out *PauseLane) 
 			out.Err = fmt.Errorf("%w: lane panicked", ErrSendUnknown)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(ctx, 3*s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, s.PauseSendTime())
 	defer cancel()
 	src := s.sources[i]
 	readNonce := func() (uint64, error) {

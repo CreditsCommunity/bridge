@@ -7,6 +7,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -226,5 +227,204 @@ func TestTheBuildIsReadAfterThePause(t *testing.T) {
 	}
 	if !l.has(5 * time.Second) {
 		t.Fatal(l.asked)
+	}
+}
+
+// ---- the send has its own time, long enough for a slow source ---------------------------------------
+
+// slow answers after d, or not at all once ctx ends; d below 0 is a dead source.
+func slow(ctx context.Context, d time.Duration) error {
+	if d < 0 {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// slowVault answers every read of the vault that a pause makes after d.
+type slowVault struct {
+	evm.VaultReader
+	d time.Duration
+}
+
+func (v slowVault) Paused(c context.Context, block uint64) (bool, bool, error) {
+	if err := slow(c, v.d); err != nil {
+		return false, false, err
+	}
+	return v.VaultReader.Paused(c, block)
+}
+
+func (v slowVault) PauseNonce(c context.Context, s common.Address, block uint64) (uint64, error) {
+	if err := slow(c, v.d); err != nil {
+		return 0, err
+	}
+	return v.VaultReader.PauseNonce(c, s, block)
+}
+
+func (v slowVault) Signers(c context.Context, block uint64) (uint64, []common.Address, error) {
+	if err := slow(c, v.d); err != nil {
+		return 0, nil, err
+	}
+	return v.VaultReader.Signers(c, block)
+}
+
+func (v slowVault) LastPauseByNodeWallet(c context.Context, w [32]byte, block uint64) (uint64, error) {
+	if err := slow(c, v.d); err != nil {
+		return 0, err
+	}
+	return v.VaultReader.LastPauseByNodeWallet(c, w, block)
+}
+
+func (v slowVault) PauseBannedUntil(c context.Context, w [32]byte, block uint64) (uint64, error) {
+	if err := slow(c, v.d); err != nil {
+		return 0, err
+	}
+	return v.VaultReader.PauseBannedUntil(c, w, block)
+}
+
+func (v slowVault) EpisodePausers(c context.Context, block uint64) ([][32]byte, error) {
+	if err := slow(c, v.d); err != nil {
+		return nil, err
+	}
+	return v.VaultReader.EpisodePausers(c, block)
+}
+
+// slowSubmitter's lane needs two answers, each after d: its nonce, then the send.
+type slowSubmitter struct {
+	evm.Submitter
+	d    time.Duration
+	sent *atomic.Int32
+	// under, when not nil, is closed as the first send starts
+	under chan struct{}
+}
+
+func (s slowSubmitter) SubmitPause(c context.Context, u evm.SignedUpdate) ([]evm.PauseLane, common.Hash, error) {
+	if s.sent.Add(1) == 1 && s.under != nil {
+		close(s.under)
+	}
+	for range 2 {
+		if err := slow(c, s.d); err != nil {
+			return nil, common.Hash{}, err
+		}
+	}
+	h, err := s.Submitter.Submit(c, u)
+	return nil, h, err
+}
+
+func (s slowSubmitter) RefreshPauseState(context.Context) (bool, error) { return false, nil }
+
+func TestThePauseLandsThroughASlowSource(t *testing.T) {
+	t.Parallel()
+	c, e, _ := pausable(t)
+	e.L.Limit = nil // the real limits
+	sent := &atomic.Int32{}
+	e.L.Vault = slowVault{e.L.Vault, 8 * time.Second}
+	e.L.Submitter = slowSubmitter{e.L.Submitter, 8 * time.Second, sent, nil}
+	cycle, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	must(t, loops.PauseFor(cycle, e.L, criticalFailure))
+	if sent.Load() != 1 || !c.vaultPaused(t) {
+		t.Fatal("sent:", sent.Load(), e.L.Alarms)
+	}
+}
+
+// timedToken notes when its pause was sent.
+type timedToken struct {
+	contracts.Token
+	at *time.Time
+}
+
+func (s timedToken) PauseCall(c context.Context, reason string) error {
+	*s.at = time.Now()
+	return s.Token.PauseCall(c, reason)
+}
+
+func TestADeadRPCHoldsTokensPauseNoLongerThanTheFirstPart(t *testing.T) {
+	t.Parallel()
+	c, e, _ := pausable(t)
+	e.L.Limit = nil
+	var at time.Time
+	e.L.Ten.Token = timedToken{e.L.Ten.Token, &at}
+	e.L.Vault = slowVault{e.L.Vault, -1}
+	start := time.Now()
+	err := loops.PauseFor(ctx, e.L, criticalFailure)
+	if err == nil || at.IsZero() || at.Sub(start) > 17*time.Second || c.pauseKind() != 1 {
+		t.Fatal("Token after", at.Sub(start), err)
+	}
+	if !slices.Contains(e.L.Alarms, loops.AlarmPauseBlind) {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+func TestADeadNodeAndASlowPolygonStillPauseTheVault(t *testing.T) {
+	t.Parallel()
+	c, e, _ := pausable(t)
+	// Token's time alone is cut, to end the test
+	e.L.Limit = func(c context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+		if d >= 2*time.Minute {
+			d = 30 * time.Second
+		}
+		return context.WithTimeout(c, d)
+	}
+	reached := false
+	e.L.Ten.Token = hungToken{e.L.Ten.Token, &reached}
+	sent := &atomic.Int32{}
+	e.L.Vault = slowVault{e.L.Vault, 4 * time.Second}
+	e.L.Submitter = slowSubmitter{e.L.Submitter, 8 * time.Second, sent, nil}
+	start := time.Now()
+	_ = loops.PauseFor(ctx, e.L, criticalFailure)
+	if !reached || sent.Load() != 1 || !c.vaultPaused(t) {
+		t.Fatal("Token reached:", reached, "sent:", sent.Load(), e.L.Alarms)
+	}
+	// side by side, not one after the other
+	if took := time.Since(start); took > 45*time.Second {
+		t.Fatal("took", took)
+	}
+}
+
+func TestNoSecondSendOfTheVaultsPause(t *testing.T) {
+	t.Parallel()
+	_, e, _ := pausable(t)
+	sent, under := &atomic.Int32{}, make(chan struct{})
+	e.L.Submitter = slowSubmitter{e.L.Submitter, 2 * time.Second, sent, under}
+	e.L.Limit = nil
+	// the second run, of another Env of the same relayer
+	other := *e.L
+	other.Sends = &loops.PauseSends{}
+	e.L.Sends = other.Sends
+	first := make(chan error, 1)
+	go func() { first <- loops.PauseStep(ctx, e.L, true) }()
+	<-under
+	must(t, loops.PauseStep(ctx, &other, true))
+	must(t, <-first)
+	if sent.Load() != 1 {
+		t.Fatal("sends:", sent.Load())
+	}
+}
+
+func TestAStopEndsTheSendUnderWay(t *testing.T) {
+	t.Parallel()
+	c, e, _ := pausable(t)
+	e.L.Limit = nil
+	sent, under := &atomic.Int32{}, make(chan struct{})
+	e.L.Submitter = slowSubmitter{e.L.Submitter, time.Hour, sent, under}
+	run, stop := context.WithCancel(ctx)
+	e.L.Run = run
+	done := make(chan error, 1)
+	go func() { done <- loops.PauseFor(ctx, e.L, criticalFailure) }()
+	<-under
+	stop()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the send goes on after the stop")
+	}
+	if c.vaultPaused(t) {
+		t.Fatal("paused")
 	}
 }

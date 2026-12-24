@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -354,89 +355,212 @@ func (e *Env) submitUpdate(ctx context.Context, kind string, balance *big.Int, d
 // the vault shows it. The balance never holds a pause back and nothing is simulated. The effect is read from the vault,
 // never from a transaction hash.
 func PauseStep(ctx context.Context, e *Env, wanted bool) error {
-	if !wanted || e.Submitter == nil || e.Vault == nil || e.Signer == nil {
+	if !wanted {
 		return nil
+	}
+	p, err := preparePause(ctx, e, false)
+	if err != nil {
+		return err
+	}
+	return e.sendPause(ctx, p)()
+}
+
+// preparePause reads whether the vault would take a pause of this relayer now and signs and records it; nil, nil when
+// there is none to send. For a critical failure a read of the vault's state that does not answer means "go ahead";
+// only the finalized block and the nonce, without which there is nothing to sign, do not.
+func preparePause(ctx context.Context, e *Env, critical bool) (*signedPause, error) {
+	if e.Submitter == nil || e.Vault == nil || e.Signer == nil {
+		return nil, nil
 	}
 	if e.Finalized == nil {
 		e.alarm(AlarmPauseBlind, "critical", true)
-		return nil
+		return nil, nil
 	}
 	block, now := e.Finalized.Number.Uint64(), e.Finalized.Time
 	signer := e.Self.Signer
-	used, err := e.Vault.PauseNonce(ctx, signer, block)
-	if err != nil {
-		return e.evmError(err)
+	// read beside the state, so that a slow source's answer is not waited for twice
+	var used uint64
+	var nonceErr error
+	read := make(chan struct{})
+	vault := e.Vault
+	go func() {
+		defer close(read)
+		defer func() {
+			if p := recover(); p != nil {
+				nonceErr = fmt.Errorf("loops: pause: reading the nonce panicked: %v", p)
+			}
+		}()
+		used, nonceErr = vault.PauseNonce(ctx, signer, block)
+	}()
+	look, done := ctx, context.CancelFunc(func() {})
+	if critical {
+		look, done = e.bound(ctx, pauseStateLook)
+	}
+	ok, err := e.mayPause(look, block, now, critical)
+	done()
+	<-read
+	if !ok || err != nil {
+		return nil, err
+	}
+	if nonceErr != nil {
+		e.alarm(AlarmPauseBlind, "critical", true)
+		return nil, e.evmError(nonceErr)
 	}
 	nonce := used + 1
-	ok, err := e.mayPause(ctx, block, now)
-	if !ok || err != nil {
-		return err
-	}
 	hash, deadline, sig, found, err := e.Store.PauseSig(signer, nonce)
 	if err != nil {
-		return fmt.Errorf("loops: %w", err)
+		return nil, fmt.Errorf("loops: %w", err)
 	}
 	if !found || now > deadline {
 		m := eip712.Pause{Nonce: nonce, Deadline: now + pauseLife}
 		var digest [32]byte
 		if hash, digest, err = e.hashMessage(m); err != nil {
-			return err
+			return nil, err
 		}
 		if sig, err = e.Signer.SignDigest(digest); err != nil {
-			return fmt.Errorf("loops: %w", err)
+			return nil, fmt.Errorf("loops: %w", err)
 		}
 		deadline = m.Deadline
 		if err := e.Store.RecordPauseSig(signer, nonce, deadline, hash, sig, now); err != nil {
-			return fmt.Errorf("loops: pause %d: %w", nonce, err)
+			return nil, fmt.Errorf("loops: pause %d: %w", nonce, err)
 		}
 	}
 	m := eip712.Pause{Nonce: nonce, Deadline: deadline}
 	if h, _, err := e.hashMessage(m); err != nil || h != hash {
-		return errors.Join(errors.New("loops: the recorded pause is not of its hash"), err)
+		return nil, errors.Join(errors.New("loops: the recorded pause is not of its hash"), err)
 	}
-	u := evm.SignedUpdate{Kind: "pause", Message: m, Sigs: [][65]byte{sig}}
-	p, ok := e.Submitter.(evm.PauseSubmitter)
-	if !ok {
-		_, err = e.Submitter.Submit(ctx, u)
-		return err
+	return &signedPause{nonce: nonce, update: evm.SignedUpdate{Kind: "pause", Message: m, Sigs: [][65]byte{sig}},
+		submitter: e.Submitter}, nil
+}
+
+// signedPause is a recorded pause to send, and what became of the send.
+type signedPause struct {
+	nonce     uint64
+	update    evm.SignedUpdate
+	submitter evm.Submitter
+
+	lanes []evm.PauseLane
+	err   error
+}
+
+// send hands the pause to the submitter. It touches nothing of an Env, so that it can run beside Token's pause.
+func (p *signedPause) send(ctx context.Context) {
+	defer func() {
+		if x := recover(); x != nil {
+			p.err = fmt.Errorf("%w: the send panicked: %v", evm.ErrSendUnknown, x)
+		}
+	}()
+	if s, ok := p.submitter.(evm.PauseSubmitter); ok {
+		p.lanes, _, p.err = s.SubmitPause(ctx, p.update)
+		return
 	}
-	lanes, _, err := p.SubmitPause(ctx, u)
-	if slices.ContainsFunc(lanes, func(l evm.PauseLane) bool { return l.ShortOfFunds }) {
-		e.alarm(AlarmPauseFunds, "critical", true, "address", e.Submitter.Address(), "wei", evm.MaxCost("pause"))
+	_, p.err = p.submitter.Submit(ctx, p.update)
+}
+
+// minPauseSend is the least time a send of the pause has.
+const minPauseSend = time.Minute
+
+// sendTime is how long a send of the pause has: all that a lane of the submitter can take.
+func sendTime(s evm.Submitter) time.Duration {
+	if t, ok := s.(interface{ PauseSendTime() time.Duration }); ok {
+		return max(t.PauseSendTime(), minPauseSend)
 	}
-	if errors.Is(err, evm.ErrSendUnknown) {
-		e.log().Warn("pause", "nonce", nonce, "error", err)
+	return minPauseSend
+}
+
+// PauseSends keeps the sends of the vault's pause to one at a time, shared by the Envs of a relayer.
+type PauseSends struct{ busy atomic.Bool }
+
+// sendPause starts the send of p, with a time of its own, on its own goroutine; wait, which the caller runs on its
+// goroutine, returns when it is over and applies what came of it. Nothing is started while another send runs, or for a
+// nil p.
+func (e *Env) sendPause(ctx context.Context, p *signedPause) (wait func() error) {
+	nothing := func() error { return nil }
+	if p == nil {
+		return nothing
+	}
+	if e.Sends == nil {
+		e.Sends = &PauseSends{}
+	}
+	sends := e.Sends
+	if !sends.busy.CompareAndSwap(false, true) {
+		e.log().Warn("pause: a send of the vault's pause is under way: no second one", "nonce", p.nonce)
+		return nothing
+	}
+	own, done := e.ownTime(ctx, sendTime(p.submitter))
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		defer done()
+		defer sends.busy.Store(false)
+		p.send(own)
+	}()
+	return func() error {
+		<-over
+		return e.appliedPause(p)
+	}
+}
+
+// appliedPause raises what the send of p showed.
+func (e *Env) appliedPause(p *signedPause) error {
+	if slices.ContainsFunc(p.lanes, func(l evm.PauseLane) bool { return l.ShortOfFunds }) {
+		e.alarm(AlarmPauseFunds, "critical", true, "address", p.submitter.Address(), "wei", evm.MaxCost("pause"))
+	}
+	if errors.Is(p.err, evm.ErrSendUnknown) {
+		e.log().Warn("pause", "nonce", p.nonce, "error", p.err)
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("loops: pause %d: %w", nonce, err)
+	if p.err != nil {
+		return fmt.Errorf("loops: pause %d: %w", p.nonce, p.err)
 	}
 	return nil
 }
 
-// mayPause reads whether the vault would take a pause of this relayer now.
-func (e *Env) mayPause(ctx context.Context, block, now uint64) (bool, error) {
-	_, set, err := e.Vault.Signers(ctx, block)
-	if err != nil {
-		return false, e.evmError(err)
+// mayPause reads whether the vault would take a pause of this relayer now. With goAhead, a read that fails holds
+// nothing back.
+func (e *Env) mayPause(ctx context.Context, block, now uint64, goAhead bool) (bool, error) {
+	var failed error
+	// unread says whether the answer of a read is to be left aside
+	unread := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		err = e.evmError(err)
+		if !goAhead {
+			failed = err
+		} else {
+			e.log().Warn("pause: the vault's state is not read: a critical pause goes ahead", "error", err)
+		}
+		return true
 	}
-	if !slices.Contains(set, e.Self.Signer) {
+	_, set, err := e.Vault.Signers(ctx, block)
+	if unread(err) {
+		if failed != nil {
+			return false, failed
+		}
+	} else if !slices.Contains(set, e.Self.Signer) {
 		return false, nil
 	}
 	last, err := e.Vault.LastPauseByNodeWallet(ctx, e.Self.NodeWallet, block)
-	if err != nil {
-		return false, e.evmError(err)
+	if unread(err) {
+		last = 0
+		if failed != nil {
+			return false, failed
+		}
 	}
 	banned, err := e.Vault.PauseBannedUntil(ctx, e.Self.NodeWallet, block)
-	if err != nil {
-		return false, e.evmError(err)
+	if unread(err) {
+		banned = 0
+		if failed != nil {
+			return false, failed
+		}
 	}
 	if last != 0 && now < last+pauseWait || now < banned {
 		return false, nil
 	}
 	paused, full, err := e.Vault.Paused(ctx, block)
-	if err != nil {
-		return false, e.evmError(err)
+	if unread(err) {
+		return failed == nil, failed
 	}
 	if !paused {
 		return true, nil
@@ -446,8 +570,8 @@ func (e *Env) mayPause(ctx context.Context, block, now uint64) (bool, error) {
 		return false, nil
 	}
 	pausers, err := e.Vault.EpisodePausers(ctx, block)
-	if err != nil {
-		return false, e.evmError(err)
+	if unread(err) {
+		return failed == nil, failed
 	}
 	return !slices.Contains(pausers, e.Self.NodeWallet), nil
 }

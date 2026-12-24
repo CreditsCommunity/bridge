@@ -49,8 +49,11 @@ const (
 // Each pause, and the read of the admitted versions, has its own time, so that neither the checks before them nor
 // the other one keeps it back (review G7 I-1).
 const (
-	// vaultPauseTime bounds the vault's pause, which goes first: a hanging Polygon RPC holds Token's that long.
+	// vaultPauseTime bounds the reads and the signature of the vault's pause, which go first: a hanging Polygon RPC
+	// holds Token's pause that long. The send has the submitter's time (sendTime).
 	vaultPauseTime = 15 * time.Second
+	// pauseStateLook is how long a critical pause of the vault waits for the reads that could say not to sign it.
+	pauseStateLook = 5 * time.Second
 	// tokenPauseTime is as much as the parts of Token's pause need: the turn, its state (pauseReadEnd), the last
 	// inner id and the call, each up to the socket's 30 s.
 	tokenPauseTime = 2 * time.Minute
@@ -124,10 +127,13 @@ func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
 	}
 	mismatch := slices.ContainsFunc(f, func(x Failure) bool { return x.Check == "mint-mismatch" })
 	// the vault first: it holds the USDC and its pause does not need the Credits node
+	// its signature has a short time; its send goes on beside Token's pause
 	vault, done := e.ownTime(ctx, vaultPauseTime)
-	err := e.pauseVault(vault, critical)
+	signed, err := e.pauseVault(vault, critical)
 	done()
-	return errors.Join(e.pauseTokenInTime(ctx, "watchdog:"+check, critical, mismatch, now), err)
+	sent := e.sendPause(ctx, signed)
+	errToken := e.pauseTokenInTime(ctx, "watchdog:"+check, critical, mismatch, now)
+	return errors.Join(errToken, err, sent())
 }
 
 // pauseTokenInTime is pauseToken in a time of its own.
@@ -396,30 +402,30 @@ func (e *Env) pausedSince(ctx context.Context, now int64) (int64, error) {
 
 func (e *Env) nodeNow() int64 { return max(e.View.NowMs, e.Health.HeadTimeMs) }
 
-// pauseVault signs and sends the vault pause (the submitter's, which also keeps to the 7-day limit and one id at a
-// time). A failure that is not critical signs none for a vault already paused.
-func (e *Env) pauseVault(ctx context.Context, critical bool) error {
+// pauseVault signs the vault pause, which also keeps to the 7-day limit and one id at a time; nil when there is none
+// to send. A failure that is not critical signs none for a vault already paused.
+func (e *Env) pauseVault(ctx context.Context, critical bool) (*signedPause, error) {
 	if e.Vault == nil || e.Polygon == nil {
-		return nil
+		return nil, nil
 	}
 	if e.Finalized == nil {
 		h, err := e.Polygon.CommonFinalized(ctx)
 		if err != nil {
 			e.alarm(AlarmPauseBlind, "critical", true)
-			return fmt.Errorf("loops: %w", e.evmError(err))
+			return nil, fmt.Errorf("loops: %w", e.evmError(err))
 		}
 		e.Finalized = h
 	}
 	if !critical {
 		paused, _, err := e.Vault.Paused(ctx, e.Finalized.Number.Uint64())
 		if err == nil && paused {
-			return nil
+			return nil, nil
 		}
 	}
 	if !e.vaultTurn(ctx, critical) {
-		return nil // another relayer's turn (pauseorder.go)
+		return nil, nil // another relayer's turn (pauseorder.go)
 	}
-	return PauseStep(ctx, e, true)
+	return preparePause(ctx, e, critical)
 }
 
 // SignPause is this relayer's signature of the vault's Pause, recorded before it is returned. The deadline is after the

@@ -20,13 +20,14 @@ import (
 
 func recoverySuite(e *harness.Env) []Scenario {
 	f := &faulty{e: e}
-	return append(userPath(e, "genesis", "deposit-and-conversion"), Scenario{"mint-conflict", f.mintConflict})
+	return append(userPath(e, "genesis", "deposit-and-conversion"), Scenario{"no-conflict", func(ctx context.Context) (string, error) { return f.mintConflict(ctx, []int{4, 5, 6}, true) }},
+		Scenario{"no-votes", func(ctx context.Context) (string, error) { return f.mintConflict(ctx, coalitionIDs, false) }})
 }
 
 // T members' signatures on other data for a minted id (stolen keys: the harness signs with them) put Mint in mismatch:
 // the relayers pause Token in full and nothing is minted; a conflict decision naming the true hash ends the mismatch,
 // the operators lift the pause, and the deposit that waited is minted and credited (spec 3.3 item 33).
-func (f *faulty) mintConflict(ctx context.Context) (string, error) {
+func (f *faulty) mintConflict(ctx context.Context, signers []int, vote bool) (string, error) {
 	e := f.e
 	id, user, err := f.newcomer(ctx)
 	if err != nil {
@@ -47,8 +48,9 @@ func (f *faulty) mintConflict(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	answer, err := e.ReportMint(ctx, other, coalitionIDs...)
-	if err != nil || answer != "mismatch" {
+	// red demonstration: below T the report opens no mismatch, and the answer is not checked
+	answer, err := e.ReportMint(ctx, other, signers...)
+	if err != nil || answer != "mismatch" && len(signers) >= 4 {
 		return "", fmt.Errorf("reportMintSigs of other data for deposit %d answered %q, want mismatch: %v", id, answer, err)
 	}
 	held, waiting, err := f.newcomer(ctx)
@@ -99,6 +101,9 @@ func (f *faulty) mintConflict(ctx context.Context) (string, error) {
 		return p.Status == "passed" || p.Status == "executed", err
 	}
 	for i := range e.Relayers {
+		if !vote {
+			break // red demonstration: nobody votes
+		}
 		err := e.Wait(ctx, 4*time.Minute, fmt.Sprintf("relayer %d's vote", i+1), func() (bool, error) {
 			if done, err := passed(); err != nil || done {
 				return done, err

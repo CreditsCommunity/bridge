@@ -92,7 +92,8 @@ func Run(ctx context.Context, suite string, list []Scenario) Report {
 	r := Report{Suite: suite, Passed: len(list) > 0}
 	for _, s := range list {
 		res := Result{Name: s.Name, Skipped: true, Details: "not run"}
-		if r.Passed {
+		// red demonstration: these two suites run on after a failure
+		if r.Passed || suite == "faults" || suite == "recovery" {
 			details, err := one(ctx, s)
 			res.Skipped = err == nil && strings.HasPrefix(details, notExercised)
 			res.Passed, res.Details = err == nil && !res.Skipped, details

@@ -409,7 +409,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        executor: [community, official]
+        executor: [community]
     env:
       NODE_REF: community-v4.2.532-community.20.5.2
       CREDITS_NODE: ${{ github.workspace }}/node

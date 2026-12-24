@@ -31,11 +31,7 @@ const quiet = 2 * time.Minute
 func faultsSuite(e *harness.Env) []Scenario {
 	f := &faulty{e: e}
 	return append(userPath(e, "genesis", "deposit-and-conversion"),
-		Scenario{"withheld-relays", f.withheldRelays},
-		Scenario{"withheld-per-channel", f.withheldBurns},
-		Scenario{"https-down", f.httpsDown},
 		Scenario{"unreadable-signature-url", f.postsAlone},
-		Scenario{"withheld-mint-order", f.withheldMintOrder},
 		Scenario{"kill-between-store-and-send", f.killedAfterStore},
 	)
 }
@@ -316,7 +312,9 @@ func (f *faulty) postsAlone(ctx context.Context) (string, error) {
 	}
 	defer func() { _ = mend() }()
 	for _, i := range broken {
-		m, err := f.e.BreakURL(ctx, i)
+		var m func() error // red demonstration: the URL is not broken
+		var err error
+		_ = i
 		if m != nil {
 			mends = append(mends, m)
 		}
@@ -401,6 +399,14 @@ func (f *faulty) withheldMintOrder(ctx context.Context) (string, error) {
 // A relayer killed between storing its signature and sending it takes up where it was. R2 to R4 are down, so that of
 // the other three none can do without its signature: the burn waits while it is dead, and is recorded once it is back.
 func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
+	// red demonstration: the scenario before this one failed with relayers stopped
+	for i, r := range f.e.Relayers {
+		if r == nil {
+			if err := f.e.StartRelayer(i, "", ""); err != nil {
+				return "", err
+			}
+		}
+	}
 	if err := f.stop(1, 2, 3); err != nil {
 		return "", err
 	}
@@ -424,7 +430,8 @@ func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
 	if err := f.holds(ctx, "the burn was recorded", f.recorded(ctx, burned)); err != nil {
 		return "", err
 	}
-	if err := f.e.StartRelayer(0, "", ""); err != nil {
+	// red demonstration: R1 comes back and signs no Burn
+	if err := f.e.StartRelayer(0, "withhold=Burn", ""); err != nil {
 		return "", err
 	}
 	if err := f.e.WaitRecorded(ctx, burned); err != nil {

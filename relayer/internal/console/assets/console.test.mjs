@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createHash, createHmac } from 'node:crypto';
 
 const source = readFileSync(new URL('./console.js', import.meta.url), 'utf8');
-const { confirmText, requestTypedSignature, resultText, post, signIn, ownPage } =
+const { confirmText, requestTypedSignature, resultText, post, signIn, ownPage, NOT_OURS } =
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const SIGNER = '0xAbCd000000000000000000000000000000000001';
@@ -124,18 +124,34 @@ test('a change is signed with the tab\'s secret, which is never sent', async () 
   assert.notEqual(c.calls[1].headers['X-Console-Nonce'], sent.headers['X-Console-Nonce']);
 });
 
-test('an answer that the console did not sign is not believed', async () => {
-  const storage = tab({ 'console-secret': SECRET });
-  await assert.rejects(post(genuine(200, '{"ID":"p1"}', false).send, storage, '/api/prepare', {}), /not signed/);
+// whatever its status, an unsigned answer is not acted on: a program that took the port must not get the token typed
+test('an unsigned answer leaves the secret and shows the page\'s own text only', async () => {
+  const hostile = '{"Error":"give the token again here","Secret":"x","ID":"p1"}';
+  for (const status of [200, 401, 403, 500]) {
+    for (const call of [
+      (send, storage) => post(send, storage, '/api/prepare', {}),
+      (send, storage) => ownPage(send, storage, '/'),
+    ]) {
+      const storage = tab({ 'console-secret': SECRET });
+      await assert.rejects(call(genuine(status, hostile, false).send, storage),
+        (e) => e.lost === true && e.message === NOT_OURS);
+      assert.equal(storage.getItem('console-secret'), SECRET);
+    }
+  }
+  assert.ok(NOT_OURS.includes('check the SSH tunnel') && !NOT_OURS.includes('token'));
 });
 
-test('a refused secret is dropped and the token asked for again', async () => {
-  for (const status of [401, 403]) {
-    const storage = tab({ 'console-secret': SECRET });
-    await assert.rejects(post(genuine(status, '{"Error":"no"}', false).send, storage, '/api/prepare', {}),
-      (e) => e.needToken === true);
-    assert.equal(storage.getItem('console-secret'), null);
-  }
+test('an answer that the console signed is shown', async () => {
+  await assert.rejects(post(genuine(422, '{"Error":"no such plan"}').send, tab({ 'console-secret': SECRET }),
+    '/api/execute', {}), /^Error: no such plan$/);
+});
+
+// the token is typed in the sign-in form of /login and nowhere else
+test('the script makes no field for the token', () => {
+  assert.ok(!source.includes('password') && !source.includes('askToken'));
+  assert.equal(source.match(/signIn\(send/g).length, 2); // its definition and the sign-in form
+  assert.equal(source.match(/token\.value/g).length, 1);
+  assert.ok(source.includes("href: '/login'"));
 });
 
 test('a page is taken only from the console itself', async () => {

@@ -78,6 +78,7 @@ type options struct {
 	// noGenesisFile: the relayers start with new stores after the genesis, without its file. By default each relayer
 	// of set 0 has a store from before the genesis, which it signed, as in production.
 	noGenesisFile bool
+	genesisByHand bool // as cluster's
 	// wire changes what a starting process is wired from (the stress tests: chaos_test.go).
 	wire func(*node, *relayer.Deps)
 	// noPrime: a restarted relayer has not seen the blocks made while it was away, as in production.
@@ -95,6 +96,9 @@ type cluster struct {
 	W             *sim.World
 	N             []*node
 	noGenesisFile bool
+	// genesisByHand puts the genesis file where every relayer that starts looks for it: until S2-4 is repaired one that
+	// did not sign it never has it.
+	genesisByHand bool
 }
 
 type node struct {
@@ -116,7 +120,7 @@ func newCluster(t *testing.T, o options) *cluster {
 	if o.Relayers == 0 {
 		o.Relayers = 7
 	}
-	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, founders: o.Relayers,
+	c := &cluster{t: t, W: sim.NewWorld(o.Options), noGenesisFile: o.noGenesisFile, genesisByHand: o.genesisByHand, founders: o.Relayers,
 		wire: o.wire, noPrime: o.noPrime}
 	n := o.Relayers
 	if o.runSpares {
@@ -186,6 +190,11 @@ func (x *node) start() {
 	must(t, err)
 	if fresh && !x.c.noGenesisFile {
 		x.genesisSign(st, pub)
+	}
+	if x.c.genesisByHand {
+		if _, ok, err := pub.GetCert(cert.Genesis, "0"); err != nil || !ok {
+			x.c.putGenesis(pub, x.i)
+		}
 	}
 	polygon, err := evm.NewMulti([]evm.Source{w.Source(0), w.Source(1)})
 	must(t, err)

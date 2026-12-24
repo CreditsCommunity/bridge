@@ -395,6 +395,17 @@ func (l *life) hour() {
 	l.unpause(true)
 }
 
+// withGenesis is how many of the active relayers have the file of the genesis: the others sign no band and nothing of
+// the rewards (S2-4).
+func (l *life) withGenesis() (n int) {
+	for _, i := range l.active() {
+		if _, ok, err := l.N[i].pub.GetCert(cert.Genesis, "0"); err == nil && ok {
+			n++
+		}
+	}
+	return n
+}
+
 // whyPaused says what each relayer's watchdog holds against the end of the pause.
 func (l *life) whyPaused() {
 	l.t.Logf("  TRACE paused for %d hours, on day %d: token %v, vault %v", l.pausedHours, l.day, l.paused(), l.vaultStopped())
@@ -414,8 +425,8 @@ func (l *life) whyPaused() {
 }
 
 func (l *life) report() {
-	l.t.Logf("day %d (%s, set %d of %d): %d deposits, %d withdrawals, payouts %d, bands %d; %s", l.day,
-		time.Since(l.began).Round(time.Second), l.W.CopyNonce(cert.TargetToken), len(l.active()), len(l.deposits),
+	l.t.Logf("day %d (%s, set %d of %d, %d with the genesis): %d deposits, %d withdrawals, payouts %d, bands %d; %s", l.day,
+		time.Since(l.began).Round(time.Second), l.W.CopyNonce(cert.TargetToken), len(l.active()), l.withGenesis(), len(l.deposits),
 		len(l.burns), l.applied(cert.Payout), l.applied(cert.BandDay), l.sizes())
 }
 
@@ -508,7 +519,7 @@ func (l *life) book() {
 			held = held || r.Outcome == "applied" && r.Key == strconv.FormatInt(b.day, 10)
 		}
 		if !held {
-			l.t.Logf("LEDGER life day %d: no band of day %d, %d of 24 hours stopped, %d active", l.day, b.day, b.up[b.day], len(l.active()))
+			l.t.Logf("LEDGER life day %d: no band of day %d, %d of 24 hours stopped, %d active, %d with the genesis", l.day, b.day, b.up[b.day], len(l.active()), l.withGenesis())
 			say()
 			if b.traced++; l.day > 1 && b.traced <= 5 {
 				l.trace(b.day, uint64(max(week-1, 0)))
@@ -559,7 +570,8 @@ func TestLife(t *testing.T) {
 	n, days, seed := int(envInt("LIFE_N", 7)), int(envInt("LIFE_DAYS", 7)), envInt("LIFE_SEED", 1)
 	spares := 1 + days/25
 	t.Logf("LIFE_SEED=%d LIFE_N=%d LIFE_DAYS=%d, %d spares", seed, n, days, spares)
-	h := newChaos(t, seed, options{Options: sim.Options{Relayers: n, Founders: 3, Spares: spares}, runSpares: true})
+	h := newChaos(t, seed, options{Options: sim.Options{Relayers: n, Founders: 3, Spares: spares}, runSpares: true,
+		genesisByHand: os.Getenv("LIFE_GENESIS") == "1"})
 	h.storm = float64(envInt("LIFE_STORM", 10)) / 1000
 	l := &life{chaos: h, made: map[string]int64{}, late: map[string]bool{}, next: n, joining: -1, gone: map[int]bool{},
 		voted: map[string]bool{}, keys: map[int]int{}, acts: map[string]int{}, refusals: map[string]int{},

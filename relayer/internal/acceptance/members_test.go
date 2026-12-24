@@ -716,9 +716,14 @@ func (c *cluster) leaveBonds(i int) {
 // genesisFile gives relayer i the file of the world's genesis.
 func (c *cluster) genesisFile(i int) {
 	c.t.Helper()
+	c.putGenesis(c.N[i].pub, i)
+}
+
+func (c *cluster) putGenesis(pub *publish.Publisher, i int) {
+	c.t.Helper()
 	f := c.W.GenesisFact()
 	hash, sig := f.StructHash(c.W.Bridge()), c.W.Sign(f, i).Sigs[0]
-	must(c.t, c.N[i].pub.PutCert(publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
+	must(c.t, pub.PutCert(publish.CertFile{Type: f.Type.Name(), Key: f.Key(), StructHash: hexutil.Encode(hash[:]),
 		Fields: f.FieldsText(), Payload: f.Payload, Signer: c.W.Identities[i].Signer.Address().Hex(),
 		Signature: hexutil.Encode(sig[:])}))
 }

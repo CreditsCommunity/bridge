@@ -4,14 +4,18 @@
 package acceptance_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/control"
+	"github.com/CreditsCommunity/bridge/relayer/internal/sim"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
 
@@ -62,5 +66,45 @@ func TestStressMinDepositBelowMintsRangeWarns(t *testing.T) {
 	}
 	if len(p.Warnings) == 0 {
 		t.Fatalf("a minDeposit Mint never takes is prepared without a warning: %+v", p)
+	}
+}
+
+// S2-4: a relayer that did not sign the genesis never gets it from a peer: Refresh reads its hash into Refresh's Env, and
+// GenesisStep, which asks the peers, runs in an Env of its own, where the hash stays zero. So a new member, or one that
+// lost its disk, never has T0: it signs no BandDay and nothing of the rewards (Participation, Payees, Close, Payout),
+// without a word in its log. When the members that signed the genesis are no majority, the bridge has no band and pays
+// nobody. With the file put in place by hand, the same relayers sign.
+func TestStressGenesisNeverFetchedFromPeers(t *testing.T) {
+	knownFault(t)
+	for _, byHand := range []bool{true, false} {
+		t.Run(fmt.Sprintf("file put by hand %v", byHand), func(t *testing.T) {
+			c := newCluster(t, options{})
+			c.backed()
+			c.run(10)
+			c.noGenesisFile = true // a new store is not signed into again
+			for i, x := range c.N[:4] {
+				x.stop()
+				must(t, os.RemoveAll(filepath.Join(x.dir, "db")))
+				must(t, os.RemoveAll(filepath.Join(x.dir, "pub")))
+				x.start()
+				if byHand {
+					c.genesisFile(i)
+					x.stop() // the file is looked for once in a process
+					x.start()
+				}
+				c.run(12)
+			}
+			c.jump(24 * time.Hour)
+			c.run(60)
+			day := strconv.FormatInt(c.W.NowMs()/86_400_000, 10)
+			for i, x := range c.N {
+				if _, signed, err := x.st.Cert(cert.BandDay, day); err != nil || !signed {
+					t.Errorf("relayer %d did not sign the band of day %s (%v); alarms %v, log %q", i, day, err, x.r.Alarms(), x.logs.tail(5))
+				}
+			}
+			if !slices.ContainsFunc(c.W.Relays(cert.BandDay), func(r sim.RelayCall) bool { return r.Key == day && r.Outcome == "applied" }) {
+				t.Errorf("no band of day %s, with 3 of 7 members serving the genesis", day)
+			}
+		})
 	}
 }

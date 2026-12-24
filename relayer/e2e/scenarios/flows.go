@@ -241,36 +241,30 @@ func leave(ctx context.Context, e *harness.Env, i int) (string, error) {
 	return fmt.Sprintf("relayer %d left", i+1), nil
 }
 
-// epoch lives a whole epoch in steps of 3 hours, so that its participation is there, and the days after it: the close,
-// the payees and the payout. A small buy every other day keeps the band where the asks are.
+// epoch lives the epoch it starts in, the genesis' own, to its end and past the 2 days after which Rewards closes it
+// with what arrived, a day at a jump: the members attest once a day, and a suite has an hour. Tally's participation is
+// not signed here (it takes the digests of every hour of the epoch); Attest's and Mint's are.
 func epoch(ctx context.Context, e *harness.Env) (string, error) {
-	const epochMs = 7 * 86_400_000
+	const epochMs, dayMs = 7 * 86_400_000, 86_400_000
 	at := func() int64 { return e.Now().UnixMilli() - e.T0Ms }
-	ep := at()/epochMs + 1
-	for at() < ep*epochMs {
-		if err := e.Live(ctx, min(12*time.Hour, time.Duration(ep*epochMs-at())*time.Millisecond+time.Minute),
-			12*time.Hour, 0); err != nil {
-			return "", err
-		}
-	}
-	buyer := harness.TestWallet("user")
-	end := (ep+1)*epochMs + 3*86_400_000
-	for hours, step := 0, 3*time.Hour; at() < end; hours += int(step / time.Hour) {
-		// a suite has an hour: longer steps once the day the close is due on is over
-		if at() > (ep+1)*epochMs+86_400_000 {
-			step = 6 * time.Hour
-		}
+	ep := at() / epochMs
+	end := (ep + 1) * epochMs
+	// live jumps to target, or a day ahead if that is nearer, and logs what Rewards holds of the epoch
+	live := func(target int64) error {
+		step := time.Duration(min(dayMs, target-at())) * time.Millisecond
 		if err := e.Live(ctx, step, step, 0); err != nil {
-			return "", err
+			return err
 		}
-		if hours%48 < int(step/time.Hour) {
-			if _, err := e.ToExchange(ctx, buyer, "1", "0.03"); err != nil {
-				e.Logf("the buy of hour %d: %v", hours, err)
+		a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
+		e.Logf("hour %d of epoch %d: accounting %+v %v", (at()-ep*epochMs)/3_600_000, ep, a, err)
+		return nil
+	}
+	// past the end; then past the 10 minutes after it, when a call closes the sources; then past the 2 days
+	for _, target := range []int64{end + 60_000, end + 3_600_000, end + 2*dayMs + 3_600_000} {
+		for at() < target {
+			if err := live(target); err != nil {
+				return "", err
 			}
-		}
-		if hours%24 < int(step/time.Hour) {
-			a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))
-			e.Logf("hour %d of epoch %d: accounting %+v %v", hours, ep, a, err)
 		}
 	}
 	if err := waitApplied(ctx, e, 10*time.Minute, cert.Participation, cert.Payees, cert.Payout); err != nil {

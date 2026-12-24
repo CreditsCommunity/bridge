@@ -1051,7 +1051,7 @@ Before a Payout part is signed, the payees Rewards holds for each member are com
 |---|---|
 | Participation of Mint | the payload rebuilt from Mint's call history (mints, witness reports, set changes) |
 | Participation of Tally | the conditions that can be read: members, `done <= expected`, the sum of `done` against the agreeing submitters of the hourly `getDigests` readings (the whole epoch must have been seen), hash and format |
-| Participation of Attest | the conditions that can be read: members, `expected <= 14`, `done <= min(expected + 4, 16)`, hash and format (no getter shows its reports and penalties) |
+| Participation of Attest | the conditions that can be read: members, `expected <= 16` (an epoch from a `t0` inside a day touches 8 UTC days), `done <= min(expected + 4, 16)`, hash and format (no getter shows its reports and penalties) |
 | Payees | the delegations of the epoch start, read in the first day of the epoch once the deep block is past that start: of the rule's term, made before the start, ending after the start plus 25 hours; so every relayer signs one list, whenever it reads. A delegation of the term without a start is an error for that member. The first list signed stands |
 | Payout | the split of spec 5.9.4 (`PayoutParts`) over the inputs read from Rewards' call history |
 

@@ -44,7 +44,7 @@ on:
       e2e:
         description: Run one suite of the end-to-end harness with 7 relayers, on both executors (plan Task 39)
         type: choice
-        options: ['', flows, epoch, operator, faults, network, network-smoke]
+        options: ['', flows, epoch, operator, faults, faults-chain, network, network-smoke]
         default: ''
       attacks:
         description: Run the attack suites of the end-to-end harness, 7 relayers, on both executors (plan Task 39)

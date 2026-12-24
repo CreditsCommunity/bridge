@@ -34,7 +34,13 @@ func firstWaveDeps(d *relayer.Deps) {
 // firstWaveRig is three applicants of Registry's Bootstrap whose relayers know the first wave only.
 func firstWaveRig(t *testing.T) *rig {
 	t.Helper()
-	g := newRig(t, sim.Options{Relayers: 3, Founders: 3, NoGenesis: true}, 3)
+	return firstWaveRigOf(t, 3)
+}
+
+// firstWaveRigOf is firstWaveRig with n applicants.
+func firstWaveRigOf(t *testing.T, n int) *rig {
+	t.Helper()
+	g := newRig(t, sim.Options{Relayers: n, Founders: n, NoGenesis: true}, n)
 	for i := range g.Nodes {
 		id := g.W.Identities[i]
 		reg := g.W.Registry(i)

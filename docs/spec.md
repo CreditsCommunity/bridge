@@ -2338,7 +2338,8 @@ One person deploys, nobody holds privileges, and the bridge starts only with at 
    applicant calls `activateBootstrap()`: they become `Active` founders (their current key is their set-0
    key), set 0 is recorded (founders sorted by signer, `freezeFounders = false`), the versions they
    declared (≤ 16) become the admitted ones, state `AwaitingVault`. Then the second wave is deployed with
-   `SET0_HASH` (step 1).
+   `SET0_HASH` (step 1). The relayer software sends the call only once every unflagged `Applied` applicant is qualified
+   (at least 3), or 24 h after it first saw 3 qualified; the founders check set 0 against the agreed list before wave 2.
 5. **Vault deploy.** The vault is deployed with the founders' `(signer, nodeWallet, evmWallet)` triples
    equal to set 0, the initial cap and daily cap, and Custody's key as its informational
    `creditsContract` (the contract whose records its claims refer to; Custody is in the second wave, deployed

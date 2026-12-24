@@ -549,6 +549,7 @@ func (r *ctlRun) status() (int, error) {
 	if len(s.Alarms) > 0 {
 		p.line("alarms: %s", strings.Join(s.Alarms, ", "))
 	}
+	r.bootstrapWait(s.Bootstrap)
 	if b := s.Bond; b != nil {
 		p.line("bond %s CS, locked %v, exit %s, removed from the vault %s", b.BondCS, b.Locked, at(b.ExitAtMs),
 			at(b.RemovedFromVaultAtMs))
@@ -686,10 +687,22 @@ func (r *ctlRun) pending() (int, error) {
 			p.line("  expired: propose it again with: %s", d.Command)
 		}
 	}
+	r.bootstrapWait(s.Bootstrap)
 	for _, u := range s.Unread {
 		p.line("not read: %s", u)
 	}
 	return exitDone, nil
+}
+
+// bootstrapWait says whom activateBootstrap waits for.
+func (r *ctlRun) bootstrapWait(w *loops.BootWaiting) {
+	if w == nil {
+		return
+	}
+	r.show.line("activateBootstrap waits, since %s and until %s at most:", at(w.SinceMs), at(w.SendsAtMs))
+	for _, a := range w.Applicants {
+		r.show.line("  applicant %d: %s", a.ID, strings.Join(a.Missing, ", "))
+	}
 }
 
 // shownKeys is how many missing keys the table names.

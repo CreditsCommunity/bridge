@@ -405,3 +405,17 @@ func TestIncidentsList(t *testing.T) {
 		t.Fatal(code, out)
 	}
 }
+
+// The wait of activateBootstrap is said by status and by pending: whom it waits for, and for what.
+func TestStatusAndPendingSayWhomTheActivationWaitsFor(t *testing.T) {
+	wait := &loops.BootWaiting{SinceMs: 1_900_000_000_000, SendsAtMs: 1_900_086_400_000,
+		Applicants: []loops.BootMissing{{ID: 4, Missing: []string{"trusted", "full node"}}}}
+	for _, command := range []string{"status", "pending"} {
+		f := &controltest.Fake{StatusV: control.Status{Bootstrap: wait}, PendingV: control.Pending{Bootstrap: wait}}
+		out, _, code := runCtl(t, f, "", command)
+		if code != 0 {
+			t.Fatal(command, code)
+		}
+		has(t, out, "activateBootstrap waits", "2030-03-18 17:46 UTC", "applicant 4: trusted, full node")
+	}
+}

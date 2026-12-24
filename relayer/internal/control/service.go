@@ -126,6 +126,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		}
 	}
 	var failed unread
+	out.Bootstrap, err = loops.BootstrapWaiting(e)
+	failed.note("bootstrap", err)
 	switch {
 	case e.WatchdogOK:
 		out.Watchdog = "ok"
@@ -381,6 +383,8 @@ func (s *Service) pendingOf(ctx context.Context, e *loops.Env) Pending {
 	}
 	out.Decisions, err = loops.PendingDecisions(ctx, e)
 	failed.note("decisions", err)
+	out.Bootstrap, err = loops.BootstrapWaiting(e)
+	failed.note("bootstrap", err)
 	out.Unread = failed
 	return out
 }

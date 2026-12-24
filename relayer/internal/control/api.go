@@ -114,6 +114,8 @@ type Status struct {
 	FeesCS24h, FeesCS7d, TimedFeesCS string
 	TimedReads                       int
 	LastCycleMs                      int64
+	// Bootstrap is what activateBootstrap waits for, nil when for nothing.
+	Bootstrap *loops.BootWaiting
 	// WalletHeldUntilMs is the end of the operator's hold of the node wallet, 0 when there is none.
 	WalletHeldUntilMs int64
 	// Incidents are the findings the operator has accepted.
@@ -196,7 +198,9 @@ type Pending struct {
 	Updates      []loops.SignedUpdate
 	Claims       []ClaimToDeliver
 	Decisions    []loops.PendingDecision
-	Unread       []string
+	// Bootstrap is what activateBootstrap waits for, nil when for nothing.
+	Bootstrap *loops.BootWaiting
+	Unread    []string
 }
 
 // Application is one still to be voted.

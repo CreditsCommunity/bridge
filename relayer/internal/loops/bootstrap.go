@@ -36,6 +36,8 @@ const (
 	// AlarmGenesisDiffers is critical: a contract or a member of set 0 holds another genesis than the signed one.
 	AlarmGenesisDiffers = "genesis-differs"
 	AlarmGenesisRefused = "genesis-refused"
+	// AlarmBootstrapWaiting: three applicants are qualified and others are not yet; activateBootstrap waits for them.
+	AlarmBootstrapWaiting = "bootstrap-waiting"
 
 	// MaxGenesisSet is the largest set 0 whose genesis fits one call.
 	MaxGenesisSet = 30
@@ -51,7 +53,10 @@ const (
 	bootScanPages = 100
 	trustedDays   = 30
 	activateDelay = 120 * time.Second
-	bootRetryMs   = 600_000
+	// activateWaitMs is how long activateBootstrap waits, from the first sight of three qualified applicants, for every
+	// other one: an applicant that never gets ready, or a stranger's application, must not hold the genesis for good.
+	activateWaitMs = 24 * 3_600_000
+	bootRetryMs    = 600_000
 	// bondsWaitMs is how long the genesis waits for every founder's signature before it goes to Bonds (spec 9.8).
 	bondsWaitMs = 24 * 3_600_000
 	// The founders' caps that Token takes (spec 5.14 step 6): every set 0 is founders, who reach T.
@@ -127,12 +132,45 @@ type bootState struct {
 	RetryMs         int64
 
 	ActivateAtMs, ActivateRetryMs int64
+	// QualifiedSinceMs is the first sight of three qualified applicants, 0 while there are fewer; Waiting are the
+	// applicants activateBootstrap waits for.
+	QualifiedSinceMs int64
+	Waiting          []BootMissing
+}
+
+// BootMissing is an applicant that is not qualified, and the conditions Registry does not hold true of it.
+type BootMissing struct {
+	ID      uint64
+	Missing []string
+}
+
+// BootWaiting is what activateBootstrap waits for.
+type BootWaiting struct {
+	// SinceMs is the first sight of three qualified applicants; at SendsAtMs it is sent whoever is missing.
+	SinceMs, SendsAtMs int64
+	Applicants         []BootMissing
+}
+
+// BootstrapWaiting is what this relayer's last BootstrapStep waited for, nil when for nothing.
+func BootstrapWaiting(e *Env) (*BootWaiting, error) {
+	if e.View.RegistryState != "Bootstrap" {
+		return nil, nil
+	}
+	var st bootState
+	if err := e.loadState(stateBootstrapDay, &st); err != nil {
+		return nil, err
+	}
+	if len(st.Waiting) == 0 {
+		return nil, nil
+	}
+	return &BootWaiting{st.QualifiedSinceMs, st.QualifiedSinceMs + activateWaitMs, st.Waiting}, nil
 }
 
 // BootstrapStep attests, while Registry is in Bootstrap and this relayer is an applicant, the four conditions of every
 // other applicant: read in the first hour of the UTC day, or when the applicants change, and signed once a day (Registry
 // keeps a signer's first row of a day, and one fact is signed per key: an applicant who comes later is attested the
-// next day). Then it sends activateBootstrap once three applicants are qualified.
+// next day). Then it sends activateBootstrap once every unflagged applicant is qualified, at least three of them, or 24 h
+// after three first were.
 func (e *Env) BootstrapStep(ctx context.Context) error {
 	if e.View.RegistryState != "Bootstrap" || e.Ten.Registry == nil || e.Ten.Bonds == nil {
 		return nil
@@ -187,7 +225,8 @@ func (e *Env) conditionsOfApplicants(ctx context.Context, st *bootState, applica
 		}
 		fresh := bootState{Day: today, Set: set.String(), StartMs: start, SignedDay: st.SignedDay, Sent: st.Sent,
 			Fields: st.Fields, Payload: st.Payload, Sig: st.Sig, RetryMs: st.RetryMs,
-			ActivateAtMs: st.ActivateAtMs, ActivateRetryMs: st.ActivateRetryMs}
+			ActivateAtMs: st.ActivateAtMs, ActivateRetryMs: st.ActivateRetryMs,
+			QualifiedSinceMs: st.QualifiedSinceMs, Waiting: st.Waiting}
 		for _, r := range applicants {
 			if r.NodeWallet != e.Self.NodeWallet {
 				fresh.Others = append(fresh.Others, bootCandidate{r.ID, r.NodeWallet, r.EvmSigner, r.NodeAPI, r.EvmWallet})
@@ -369,42 +408,95 @@ func (e *Env) withholdsBootstrap() bool {
 	return arg == "all" || slices.Contains(strings.Split(arg, ","), cert.BootstrapConditions.Name())
 }
 
-// qualified counts the applicants Registry would make founders: all four true today or yesterday, and unflagged.
-func (e *Env) qualified(ctx context.Context, applicants []contracts.Relayer) (int, error) {
+// qualified counts the applicants Registry would make founders: all four true today or yesterday, and unflagged. The
+// other unflagged ones are missing, each with what is not true of it on the day it is nearest.
+func (e *Env) qualified(ctx context.Context, applicants []contracts.Relayer) (n int, missing []BootMissing, err error) {
 	today := uint64(e.View.NowMs / dayMillis)
-	ok := map[uint64]bool{}
+	lacks := map[uint64][]string{}
 	for _, day := range []uint64{today, today - 1} {
 		values, err := e.Ten.Registry.Bootstrap(ctx, day)
 		if err != nil {
-			return 0, fmt.Errorf("loops: %w", err)
+			return 0, nil, fmt.Errorf("loops: %w", err)
 		}
 		for _, v := range values {
-			ok[v.RelayerID] = ok[v.RelayerID] ||
-				v.D == cert.True && v.T == cert.True && v.F == cert.True && v.B == cert.True
+			not := []string{}
+			for _, c := range []struct {
+				name  string
+				value cert.Tri
+			}{{"delegations", v.D}, {"trusted", v.T}, {"full node", v.F}, {"bond", v.B}} {
+				if c.value != cert.True {
+					not = append(not, c.name)
+				}
+			}
+			if old, seen := lacks[v.RelayerID]; !seen || len(not) < len(old) {
+				lacks[v.RelayerID] = not
+			}
 		}
 	}
-	n := 0
 	for _, r := range applicants {
-		if ok[r.ID] && r.InactiveReasons == 0 {
+		not, seen := lacks[r.ID]
+		switch {
+		case r.InactiveReasons != 0:
+		case seen && len(not) == 0:
 			n++
+		default:
+			if !seen {
+				not = []string{"delegations", "trusted", "full node", "bond"}
+			}
+			missing = append(missing, BootMissing{r.ID, not})
 		}
 	}
-	return n, nil
+	return n, missing, nil
+}
+
+// waitForAll keeps the first sight of three qualified applicants and whom activateBootstrap still waits for.
+func (e *Env) waitForAll(st *bootState, n int, missing []BootMissing) (wait bool, err error) {
+	now := e.View.NowMs
+	since, waiting := st.QualifiedSinceMs, missing
+	switch {
+	case n < minApplicants:
+		since, waiting, wait = 0, nil, true
+	default:
+		if since == 0 {
+			since = now
+		}
+		if len(missing) == 0 || now >= since+activateWaitMs {
+			waiting = nil
+		}
+		wait = len(waiting) > 0
+	}
+	if len(waiting) > 0 {
+		var list []string
+		for _, x := range waiting {
+			list = append(list, fmt.Sprintf("%d: %s", x.ID, strings.Join(x.Missing, ", ")))
+		}
+		e.alarm(AlarmBootstrapWaiting, "waitingFor", strings.Join(list, "; "), "sinceMs", since,
+			"sendsAtMs", since+activateWaitMs)
+	}
+	if since == st.QualifiedSinceMs && slices.EqualFunc(waiting, st.Waiting, func(a, b BootMissing) bool {
+		return a.ID == b.ID && slices.Equal(a.Missing, b.Missing)
+	}) {
+		return wait, nil
+	}
+	st.QualifiedSinceMs, st.Waiting = since, waiting
+	// kept at once: a later failure of this step must not begin the wait again
+	return wait, e.saveState(stateBootstrapDay, st)
 }
 
 func (e *Env) activateStep(ctx context.Context, st *bootState, applicants []contracts.Relayer) error {
 	now := e.View.NowMs
-	if len(applicants) < minApplicants {
-		st.ActivateAtMs = 0
-		return nil
+	var n int
+	var missing []BootMissing
+	if len(applicants) >= minApplicants {
+		var err error
+		if n, missing, err = e.qualified(ctx, applicants); err != nil {
+			return err
+		}
 	}
-	n, err := e.qualified(ctx, applicants)
-	if err != nil {
+	wait, err := e.waitForAll(st, n, missing)
+	if err != nil || wait {
+		st.ActivateAtMs = 0
 		return err
-	}
-	if n < minApplicants {
-		st.ActivateAtMs = 0
-		return nil
 	}
 	if now < st.ActivateRetryMs {
 		return nil

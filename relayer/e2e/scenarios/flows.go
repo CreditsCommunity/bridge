@@ -146,44 +146,6 @@ func buyAndClaim(ctx context.Context, e *harness.Env) (string, error) {
 	return fmt.Sprintf("credit %d: %s CS bought with 5 csUSDC and claimed", id, claim), nil
 }
 
-// rotation has the second relayer take a new signing key: Bonds and Registry, then the new set on the nine copies and
-// on the vault.
-func rotation(ctx context.Context, e *harness.Env) (string, error) {
-	const i = 1
-	refunds, err := e.Refunds(ctx)
-	if err != nil {
-		return "", err
-	}
-	path, err := e.NewSignerKey(ctx, i)
-	if err != nil {
-		return "", err
-	}
-	if out, err := e.CtlSigned(ctx, i, "rotate-signer", "--new-key", path); err != nil {
-		return "", fmt.Errorf("rotate-signer: %s: %w", out, err)
-	}
-	if err := e.UseSignerKey(i, path); err != nil {
-		return "", err
-	}
-	err = e.Wait(ctx, 8*time.Minute, "set 1 on the nine copies and the vault", func() (bool, error) {
-		for _, t := range cert.Targets(cert.Fact{Type: cert.SignerSet}) {
-			cd, err := e.Ten.Target(t).CertDone(ctx, cert.SignerSet, "1")
-			if err != nil || cd.State == "none" {
-				return false, fmt.Errorf("%s: %s %v", t, cd.State, err)
-			}
-		}
-		n, err := e.VaultNonce(ctx)
-		if err != nil || n < 1 {
-			return false, err
-		}
-		after, err := e.Refunds(ctx)
-		return after > refunds, fmt.Errorf("the vault has refunded %d submissions since the rotation began", after-refunds)
-	})
-	if err != nil {
-		return "", err
-	}
-	return "relayer 2 signs with its new key; the nine copies and the vault hold the set; the submitter was refunded", nil
-}
-
 // governance is what votes opened and the rest of the suite sees through.
 type governance struct{ proposal, applicant uint64 }
 

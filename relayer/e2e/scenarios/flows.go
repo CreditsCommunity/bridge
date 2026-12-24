@@ -255,10 +255,18 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	end := (ep + 1) * epochMs
 	// live jumps to target, or a day ahead if that is nearer, and logs what Rewards holds of the epoch
 	live := func(target int64) error {
-		// a relayer reads the conditions of a day in its first hour only, and Attest charges them for every day it is
-		// called on: each jump stops just after midnight
-		midnight := (e.Now().UnixMilli()/dayMs+1)*dayMs + 5*60_000 - e.T0Ms
-		step := time.Duration(min(midnight, target)-at()) * time.Millisecond
+		// Attest charges two things for every day it is called on: the conditions, which a relayer reads in the day's
+		// first hour only, and yesterday's report, which it tries at midnight, before the day is over at a deep block,
+		// and again an hour later. So each jump stops at the next of those two moments
+		now := e.Now().UnixMilli()
+		day, stop := now/dayMs*dayMs, int64(0)
+		for _, s := range []int64{day + 5*60_000, day + 70*60_000, day + dayMs + 5*60_000} {
+			if s > now {
+				stop = s
+				break
+			}
+		}
+		step := time.Duration(min(stop-e.T0Ms, target)-at()) * time.Millisecond
 		if err := e.Live(ctx, step, step, 0); err != nil {
 			return err
 		}

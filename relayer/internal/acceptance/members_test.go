@@ -371,7 +371,7 @@ type shrunk struct {
 func shrink(t *testing.T, early func(shrunk)) shrunk {
 	t.Helper()
 	c := newCluster(t, options{})
-	c.run(2)
+	c.firstVaultView()
 	bad := span(3, 7)
 	bond, ok, err := c.W.Bonds(0).Bond(ctx, c.N[0].wallet())
 	must(t, err)

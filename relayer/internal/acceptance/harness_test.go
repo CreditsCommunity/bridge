@@ -288,6 +288,19 @@ func (c *cluster) jump(d time.Duration) {
 	}
 }
 
+// firstVaultView moves on to the first full hour after the vault's deploy and runs until Bonds holds a view of it. The
+// hour the world starts in began before the vault: it has no view, and what needs one (withdrawing a bond) waits.
+func (c *cluster) firstVaultView() {
+	c.t.Helper()
+	const hour = int64(time.Hour / time.Millisecond)
+	now := c.W.NowMs()
+	c.jump(time.Duration((now/hour+1)*hour-now)*time.Millisecond + time.Minute)
+	c.until("Bonds holds a vault view", 30, func() bool {
+		_, _, err := c.W.Bonds(0).VaultView(ctx)
+		return err == nil
+	})
+}
+
 // dump logs what a failure needs: the alarms, the last refusal of a contract and the last warnings of each relayer.
 func (c *cluster) dump() {
 	c.t.Helper()

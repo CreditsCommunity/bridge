@@ -27,6 +27,7 @@ type retryRig struct {
 func newRetryRig(t *testing.T) *retryRig {
 	t.Helper()
 	c := newCluster(t, 3)
+	c.firstHourPast(t)
 	r := &retryRig{c: c, e: c.Envs[0], h: c.atOffset(t, time.Minute)}
 	r.calls = c.countDigests(r.e)
 	return r

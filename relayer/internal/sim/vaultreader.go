@@ -33,6 +33,11 @@ func (r vaultReader) read(block uint64, fn func(s *vaultState)) error {
 	if block > r.w.polyFinalized() {
 		return fmt.Errorf("sim: block %d is not finalized", block)
 	}
+	// deployed before the world's start: in the block that is finalized then
+	if block < polygonBase-r.w.opts.FinalityLag {
+		// no code yet at the vault's address: the answer is empty, as on a chain
+		return fmt.Errorf("%w: sim: the vault is not deployed at block %d", evm.ErrBadData, block)
+	}
 	s, err := r.w.vault.at(block)
 	if err != nil {
 		return err

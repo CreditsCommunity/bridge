@@ -133,6 +133,7 @@ func TestVotersWaitForTallysMirror(t *testing.T) {
 
 func TestDigestWaitsForTallysMirror(t *testing.T) {
 	c := newCluster(t, 3)
+	c.firstHourPast(t)
 	c.atOffset(t, time.Minute)
 	e := c.Envs[0]
 	m := &mirror{}

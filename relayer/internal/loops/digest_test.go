@@ -126,6 +126,13 @@ func (d *digestCalls) SubmitDigest(ctx context.Context, period uint64, digest [3
 	return d.Tally.SubmitDigest(ctx, period, digest, v)
 }
 
+// firstHourPast moves past the first full hour of the vault: the world starts in the middle of the hour it was deployed
+// in, which has no vault at its start and so no digest; from the hour after the next full one, the previous hour has one.
+func (c *cluster) firstHourPast(t *testing.T) {
+	t.Helper()
+	c.atOffset(t, time.Minute)
+}
+
 func (e *env) digestEnv(t *testing.T) {
 	t.Helper()
 	e.refresh(t)
@@ -160,6 +167,7 @@ func TestDigestPreviousPeriodOnly(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)
 	c.W.SetPOL(evmUser, new(big.Int).SetUint64(1_500_000_000_000_000_000))
+	c.firstHourPast(t)
 	h := c.atOffset(t, time.Minute)
 	e := c.Envs[0]
 	calls := c.countDigests(e)
@@ -245,6 +253,7 @@ func TestDigestUsesLatestSnapshotAtOrBefore(t *testing.T) {
 func TestDigestWithAnUnreadableContract(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)
+	c.firstHourPast(t)
 	h := c.atOffset(t, time.Minute)
 	e := c.Envs[0]
 	e.digestEnv(t)
@@ -291,6 +300,7 @@ func TestDigestAttempts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c := newCluster(t, 3)
+			c.firstHourPast(t)
 			c.atOffset(t, time.Minute)
 			e := c.Envs[0]
 			e.digestEnv(t)
@@ -313,6 +323,7 @@ func TestDigestAttempts(t *testing.T) {
 func TestDigestInvariant(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t, 3)
+	c.firstHourPast(t)
 	h := c.atOffset(t, time.Minute)
 	e := c.Envs[0]
 	e.digestEnv(t)

@@ -1095,6 +1095,16 @@ Notes:
 - A genesis is signed once. Founders who sign in another hour pass the first one's `-t0`, so that all sign the same.
 - While the relayer runs, the genesis is relayed once more than half of set 0 signed it. Bonds gets it when every
   founder signed, or after 24 hours; a founder left out runs `lock-bond`.
+- **Founders.** `BootstrapStep` sends `activateBootstrap` up to two minutes after three applicants are qualified, so
+  set 0 can leave out applicants whose conditions were not yet counted. A row that comes later is refused (the log may
+  say `bootstrap: conditions not taken`; it is not sent again and is not needed). An applicant left `Applied` is not a
+  founder: it goes through the admission vote that opens at the genesis, and its relayer keeps running for that. Check
+  Registry's `getRelayers` after the activation.
+- **The first hour.** A vault view is the vault at the start of an hour of block time, so the hour in which the vault
+  was deployed has none: until the first full hour after it, no `VaultView` is signed or held, and no digest of that
+  hour. Token and Mint take `cap`, `dailyCap`, the conservative price and `t0` from the genesis (spec 5.14), and
+  deposits are minted. What reads the held view waits: withdrawing a bond (`no vault view yet`; a release takes 30
+  days anyway) and a migration.
 
 ## Running the relayer
 

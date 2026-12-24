@@ -4,25 +4,11 @@ pragma solidity 0.8.28;
 import {console} from "forge-std/Test.sol";
 import {VaultTestBase} from "../test/utils/VaultTestBase.sol";
 import {IUsdcVault} from "../src/interfaces/IUsdcVault.sol";
-import {MockUsdc} from "../src/mocks/MockUsdc.sol";
+import {BlacklistUsdc} from "../test/mocks/BlacklistUsdc.sol";
 import {Claim, VaultHashes} from "../src/lib/VaultTypes.sol";
 
-/// @notice Refuses transfers to a blacklisted address, as Circle's USDC does.
-contract BlacklistUsdc is MockUsdc {
-    mapping(address => bool) public blacklisted;
-
-    function setBlacklisted(address a, bool v) external {
-        blacklisted[a] = v;
-    }
-
-    function transfer(address to, uint256 value) public override returns (bool) {
-        require(!blacklisted[to], "Blacklistable: account is blacklisted");
-        return super.transfer(to, value);
-    }
-}
-
-/// @notice Stress of the vault's queue (not part of the green suite: `FOUNDRY_TEST=stress forge test`). The tests named
-///         `test_FAULT_*` assert what the vault should do and FAIL while the fault is open.
+/// @notice Stress of the vault's queue (not part of the ordinary suite: `FOUNDRY_TEST=stress forge test`). The faults
+///         S1-2 and S1-3 it found are closed; their quick tests are test/QueueAside.t.sol.
 contract VaultQueueStress is VaultTestBase {
     address internal alice = makeAddr("alice");
     address internal mallory = makeAddr("mallory");
@@ -74,51 +60,8 @@ contract VaultQueueStress is VaultTestBase {
         assertEq(uint8(o), uint8(want));
     }
 
-    /// @dev One withdrawal of `dailyCap` to an address the token refuses is queued and never paid, yet `claim` reserves
-    ///      its room for ever: no direct claim is paid at once again, and while paused every small claim is refused.
-    function _stuckReserve() internal {
-        _start();
-        _is(_nonWl(refused, 2_000 * USDC), IUsdcVault.ClaimOutcome.Queued);
-        vm.warp(T0 + 400 days);
-        assertEq(vault.executeQueued(10), 0);
-        assertEq(vault.windowTotal(), 0);
-    }
-
-    function test_FAULT_S1_2_refusedHeadReservesTheDailyCapForEver() public {
-        _stuckReserve();
-        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
-    }
-
-    function test_FAULT_S1_2_refusedHeadStopsSmallClaimsWhilePaused() public {
-        _stuckReserve();
-        vault.h_setPaused(true);
-        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
-    }
-
-    /// @dev The same at the launch set, where every signature is whitelisted and no claim is delayed: the attacker uses up the day's
-    ///      cap with withdrawals to itself (its money comes back), and the refused one is queued behind them.
-    function test_FAULT_S1_2_refusedHeadWithTheWhitelistToo() public {
-        _start();
-        _is(_wl(mallory, 2_000 * USDC), IUsdcVault.ClaimOutcome.Paid);
-        _is(_wl(refused, 2_000 * USDC), IUsdcVault.ClaimOutcome.Queued);
-        vm.warp(T0 + 400 days);
-        assertEq(vault.executeQueued(10), 0);
-        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
-    }
-
-    /// @dev Control: with the recipient accepted again the same claims are paid.
-    function test_controlTheSameQueueIsPaidWhenNobodyIsRefused() public {
-        _start();
-        _nonWl(refused, 2_000 * USDC);
-        BlacklistUsdc(address(usdc)).setBlacklisted(refused, false);
-        vm.warp(T0 + 400 days);
-        assertEq(vault.executeQueued(10), 1);
-        vm.warp(T0 + 402 days);
-        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
-    }
-
-    /// @dev The gas of `executeQueued` over n entries, all behind one refused entry at the head. `queueHead` never passes it, so
-    ///      every later call walks all of them again, paid or not.
+    /// @dev The gas of `executeQueued` over n entries behind one refused entry at the head, which was set aside and passed
+    ///      by an earlier call: the later call does not walk the paid entries again.
     function _behindRefusedHead(uint256 n, address to) internal returns (uint256 gasUsed, uint256 paid) {
         _start();
         _nonWl(mallory, 1_000 * USDC); // the undelayed allowance is used up: the next ones are queued
@@ -134,7 +77,7 @@ contract VaultQueueStress is VaultTestBase {
         }
         _day();
         vault.executeQueued(type(uint256).max);
-        assertEq(vault.queueHead(), 0);
+        assertEq(vault.queueHead(), n + 1);
         // the next user's claim: queued, 24 hours pass, somebody executes the queue
         _is(_nonWl(alice, 1_001 * USDC), IUsdcVault.ClaimOutcome.Queued);
         _day();
@@ -144,23 +87,79 @@ contract VaultQueueStress is VaultTestBase {
         gasUsed = g - gasleft();
     }
 
-    function test_gasPerPaidEntryBehindARefusedHead() public {
+    /// @dev The ordinary calls, each as a transaction of its own (cold storage), for a before and after of a change.
+    function test_gasOfTheOrdinaryCalls() public {
+        _start();
+        uint256 g;
+        _cool();
+        g = gasleft();
+        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
+        console.log("claim paid at once, empty queue (with 4 signatures made in the test)", g - gasleft());
+        _wl(mallory, 1_995 * USDC); // the day's cap is used up
+        for (uint256 i = 0; i < 10; i++) {
+            _is(_wl(alice, 100 * USDC), IUsdcVault.ClaimOutcome.Queued);
+        }
+        _cool();
+        g = gasleft();
+        _is(_wl(alice, 100 * USDC), IUsdcVault.ClaimOutcome.Queued);
+        console.log("claim queued behind 10 entries", g - gasleft());
+        _day();
+        _cool();
+        g = gasleft();
+        assertEq(vault.executeQueued(1), 1);
+        console.log("executeQueued(1) paying 1", g - gasleft());
+        _cool();
+        g = gasleft();
+        assertEq(vault.executeQueued(10), 10);
+        console.log("executeQueued(10) paying 10", g - gasleft());
+        _cool();
+        g = gasleft();
+        assertEq(vault.executeQueued(10), 0);
+        console.log("executeQueued(10) on an empty queue", g - gasleft());
+        // 16 locked entries at the head: what `claim` scans for the reserve
+        _day();
+        _is(_nonWl(mallory, 1_000 * USDC), IUsdcVault.ClaimOutcome.Paid);
+        for (uint256 i = 0; i < 16; i++) {
+            _is(_nonWl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Queued);
+        }
+        _cool();
+        g = gasleft();
+        _is(_wl(alice, 5 * USDC), IUsdcVault.ClaimOutcome.Paid);
+        console.log("claim paid at once behind 16 locked entries", g - gasleft());
+    }
+
+    function test_gasBehindPaidEntriesAndARefusedHead() public {
         (uint256 g, uint256 paid) = _behindRefusedHead(400, mallory);
         assertEq(paid, 1);
-        console.log("paid entries 400, executeQueued gas", g);
-        console.log("entries that fill a block of 45M gas", BLOCK_GAS * 400 / g);
+        console.log("400 paid entries and a refused head before the claim, executeQueued gas", g);
     }
 
-    function test_gasPerRefusedEntryAtTheHead() public {
+    function test_gasBehindRefusedEntries() public {
         (uint256 g, uint256 paid) = _behindRefusedHead(140, refused);
         assertEq(paid, 1);
-        console.log("refused entries 141, executeQueued gas", g);
-        console.log("entries that fill a block of 45M gas", BLOCK_GAS * 141 / g);
+        console.log("141 refused entries before the claim, executeQueued gas", g);
     }
 
-    /// @dev A user's queued claim behind many small withdrawals to a refused address is out of reach of any transaction: no call
-    ///      skips or removes an entry, and the withdrawal is already marked claimed.
-    function test_FAULT_S1_3_queuedClaimsStayPayableBehindRefusedOnes() public {
+    /// @dev The first walk over refused entries, which sets them aside: the gas of each, and how many fit a block.
+    function test_gasOfSettingRefusedEntriesAside() public {
+        _start();
+        _nonWl(mallory, 1_000 * USDC);
+        for (uint256 i = 0; i < 140; i++) {
+            _is(_nonWl(refused, 5 * USDC), IUsdcVault.ClaimOutcome.Queued);
+        }
+        _day();
+        _cool();
+        uint256 g = gasleft();
+        assertEq(vault.executeQueued(type(uint256).max), 0);
+        g -= gasleft();
+        assertEq(vault.queueHead(), 140);
+        console.log("140 refused entries set aside, executeQueued gas", g);
+        console.log("entries one call of 45M gas sets aside", BLOCK_GAS * 140 / g);
+    }
+
+    /// @dev S1-3: a user's queued claim behind 2,500 small withdrawals to a refused address is paid by its index within a
+    ///      fixed amount of gas, and calls of one block's gas at most move the head over all of them.
+    function test_S1_3_queuedClaimsStayPayableBehindRefusedOnes() public {
         _start();
         vault.h_setCaps(1_000_000 * USDC, 200_000 * USDC);
         _deposit(alice, 50_000 * USDC);
@@ -173,10 +172,24 @@ contract VaultQueueStress is VaultTestBase {
         vm.warp(T0 + 30 days);
         assertTrue(vault.claimed(victim));
         _cool();
-        try vault.executeQueued{gas: BLOCK_GAS}(type(uint256).max) {} catch {}
-        for (uint256 k = 0; k < 3; k++) {
-            try vault.executeQueued{gas: BLOCK_GAS}(1_000 * (k + 1)) {} catch {}
+        uint256 g = gasleft();
+        assertEq(vault.executeQueuedFrom{gas: 1_000_000}(2_500, 1), 1);
+        console.log("the claim behind 2,500 refused entries, paid by its index, gas", g - gasleft());
+        assertEq(usdc.balanceOf(alice), 1_001 * USDC);
+        assertEq(vault.queueHead(), 0);
+        uint256 calls;
+        while (vault.queueHead() < 2_501) {
+            _cool();
+            vault.executeQueued{gas: BLOCK_GAS}(1_000);
+            calls++;
         }
-        assertEq(usdc.balanceOf(alice), 1_001 * USDC, "the user's claim is out of reach");
+        assertEq(calls, 3);
+        // a later claim from the head: nothing before it is walked again
+        _is(_nonWl(alice, 1_001 * USDC), IUsdcVault.ClaimOutcome.Queued);
+        vm.warp(T0 + 32 days);
+        _cool();
+        g = gasleft();
+        assertEq(vault.executeQueued{gas: 1_000_000}(10), 1);
+        console.log("a later claim, executeQueued from the head, gas", g - gasleft());
     }
 }

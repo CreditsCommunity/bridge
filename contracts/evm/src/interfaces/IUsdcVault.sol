@@ -4,7 +4,8 @@ pragma solidity 0.8.28;
 /// @notice Events and errors of the Credits USDC vault (spec 6). Later tasks add theirs here.
 interface IUsdcVault {
     /// @notice A claim waiting in the FIFO queue (spec 6.1). `delayed`: held 24 h for lack of a whitelist majority
-    ///         (H3); otherwise queued by the rolling daily cap (M4) with `unlockTime` = time queued.
+    ///         (H3); otherwise queued by the rolling daily cap (M4) with `unlockTime` = time queued. `unlockTime` =
+    ///         2^64 - 1 and not `paid`: set aside after a failed payout, paid only by `executeQueuedFrom(index, ..)`.
     struct QueuedClaim {
         uint64 withdrawalId;
         uint8 kind;
@@ -34,6 +35,7 @@ interface IUsdcVault {
     event Claimed(uint64 indexed withdrawalId, uint8 kind, address indexed to, uint256 amount);
     event ClaimQueued(uint64 indexed withdrawalId, uint256 index, uint64 unlockTime, bool delayed);
     event QueuedClaimPaid(uint256 indexed index, uint64 indexed withdrawalId);
+    /// @notice The payout of entry `index` failed: it is set aside, or stays so (spec 6.3).
     event QueuedClaimFailed(uint256 indexed index, uint64 indexed withdrawalId);
     /// @notice `fullLevel`: this pause made or renewed the full level, until `fullPauseUntil` (0 for a single pause).
     event PauseApplied(address indexed signer, bool fullLevel, uint64 fullPauseUntil);
@@ -117,6 +119,8 @@ interface IUsdcVault {
     error MigrationPartialPull();
     /// @dev A function only the vault itself may call (the queued migration payout).
     error OnlyVault();
+    /// @dev Less than PAYOUT_GAS left when a queued payout was to be tried.
+    error LowGas();
 }
 
 /// @notice The new vault registered as migration target (spec 6.3, H7, M9). It MUST accept calls only from its

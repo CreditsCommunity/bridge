@@ -215,15 +215,18 @@ contract MigrationTest is VaultTestBase {
         emit IUsdcVault.QueuedClaimFailed(0, 0);
         assertEq(vault.executeQueued(10), 0);
         assertFalse(vault.queued(0).paid);
+        assertEq(vault.queued(0).unlockTime, type(uint64).max); // set aside
+        assertEq(vault.queueHead(), 1);
         assertEq(vault.userUsdc(), 5_000 * USDC);
         assertEq(usdc.balanceOf(address(t)), 0);
         _assertNoAllowance(address(t));
 
-        // 30 days after it was queued: the fallback is paid
+        // 30 days after it was queued: the fallback is paid, to whoever names the entry
         vm.warp(EFFECTIVE + 30 days);
+        assertEq(vault.executeQueued(10), 0);
         vm.expectEmit(true, true, false, true);
         emit IUsdcVault.MigrationFallbackPaid(0, user, 300 * USDC);
-        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.executeQueuedFrom(0, 1), 1);
         assertEq(usdc.balanceOf(user), 300 * USDC);
         assertEq(usdc.balanceOf(address(t)), 0);
         assertEq(vault.userUsdc(), 4_700 * USDC);
@@ -259,7 +262,7 @@ contract MigrationTest is VaultTestBase {
         vm.warp(EFFECTIVE + 1 hours);
         vm.expectEmit(true, true, false, true);
         emit IUsdcVault.MigrationFallbackPaid(0, user, 300 * USDC);
-        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.executeQueuedFrom(0, 1), 1);
         assertEq(usdc.balanceOf(user), 300 * USDC);
         assertEq(vault.userUsdc(), 4_700 * USDC);
     }
@@ -366,13 +369,14 @@ contract MigrationTest is VaultTestBase {
         assertEq(usdc.balanceOf(address(vault)), 5_000 * USDC);
         assertEq(usdc.balanceOf(address(t)), 0);
         assertEq(vault.windowTotal(), 0);
-        assertEq(vault.queueHead(), 0);
+        assertEq(vault.queued(0).unlockTime, type(uint64).max); // set aside
+        assertEq(vault.queueHead(), 1);
         _assertNoAllowance(address(t));
         // 30 days after it was queued, the fallback is paid
         vm.warp(EFFECTIVE + 30 days);
         vm.expectEmit(true, true, false, true);
         emit IUsdcVault.MigrationFallbackPaid(0, user, 1_100 * USDC);
-        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.executeQueuedFrom(0, 1), 1);
         assertEq(usdc.balanceOf(user), 1_100 * USDC);
         assertEq(vault.queueHead(), 1);
         _assertNoAllowance(address(t));
@@ -391,7 +395,8 @@ contract MigrationTest is VaultTestBase {
         assertEq(vault.userUsdc(), 5_000 * USDC);
         assertEq(vault.windowTotal(), 0);
         vm.clearMockedCalls();
-        assertEq(vault.executeQueued(10), 1);
+        assertEq(vault.executeQueued(10), 0);
+        assertEq(vault.executeQueuedFrom(0, 1), 1);
         assertEq(usdc.balanceOf(user), 1_100 * USDC);
     }
 

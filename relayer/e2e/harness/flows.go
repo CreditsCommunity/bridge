@@ -299,9 +299,19 @@ func (e *Env) VaultPaused(ctx context.Context) (bool, error) {
 // Logf writes a line of the harness' log.
 func (e *Env) Logf(format string, a ...any) { e.log(format, a...) }
 
-// Posts counts relayer i's signatures that Registry has taken by `post`.
+// Posts counts the posts of relayer i that Registry took.
 func (e *Env) Posts(ctx context.Context, i int) (int, error) {
-	registry, err := Key(e.Contracts.Registry)
+	return e.takenCalls(ctx, e.Contracts.Registry, "post", i)
+}
+
+// Pauses counts the pauses of relayer i that Token took.
+func (e *Env) Pauses(ctx context.Context, i int) (int, error) {
+	return e.takenCalls(ctx, e.Contracts.Token, "pause", i)
+}
+
+// takenCalls counts the calls of method that contract took from relayer i.
+func (e *Env) takenCalls(ctx context.Context, contract, method string, i int) (int, error) {
+	target, err := Key(contract)
 	if err != nil {
 		return 0, err
 	}
@@ -309,17 +319,22 @@ func (e *Env) Posts(ctx context.Context, i int) (int, error) {
 	const page, step = 100, 50
 	taken := map[credits.TxID]bool{}
 	for offset := int64(0); ; offset += step {
-		rows, err := e.Credits.Node.ContractTxs(ctx, registry, offset, page)
+		rows, err := e.Credits.Node.ContractTxs(ctx, target, offset, page)
 		if err != nil {
 			return 0, err
 		}
-		for _, r := range rows {
-			if r.Method == "post" && r.Source == e.NodeWallet(i) && r.Success {
-				taken[r.ID] = true
-			}
-		}
+		takenBy(rows, method, e.NodeWallet(i), taken)
 		if len(rows) < page {
 			return len(taken), nil
+		}
+	}
+}
+
+// takenBy adds to taken the calls of method in rows that the contract took from wallet.
+func takenBy(rows []credits.ContractTx, method string, wallet [32]byte, taken map[credits.TxID]bool) {
+	for _, r := range rows {
+		if r.Method == method && r.Source == wallet && r.Succeeded() {
+			taken[r.ID] = true
 		}
 	}
 }

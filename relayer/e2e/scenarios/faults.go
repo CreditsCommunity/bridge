@@ -590,23 +590,39 @@ func (f *faulty) laggingCopy(ctx context.Context) (string, error) {
 
 // One relayer that pauses for no reason holds the bridge until the operators lift it.
 func (f *faulty) spuriousPause(ctx context.Context) (string, error) {
-	if err := f.restart("spurious-pause", 2); err != nil {
+	// Token takes one pause a relayer in 7 days, and the lag before this scenario was paused for by one of them
+	i, err := f.neverPaused(ctx)
+	if err != nil {
 		return "", err
 	}
-	err := f.e.Wait(ctx, 6*time.Minute, "R3's pause", func() (bool, error) {
+	if err := f.restart("spurious-pause", i); err != nil {
+		return "", err
+	}
+	err = f.e.Wait(ctx, 6*time.Minute, fmt.Sprintf("R%d's pause", i+1), func() (bool, error) {
 		p, err := f.e.Ten.Token.Pause(ctx)
 		return p.Kind != 0, err
 	})
 	if err != nil {
 		return "", err
 	}
-	if err := f.restart("", 2); err != nil {
+	if err := f.restart("", i); err != nil {
 		return "", err
 	}
 	if p, err := f.e.Ten.Token.Pause(ctx); err != nil || p.Kind != 1 {
 		return "", fmt.Errorf("Token's pause is of kind %d, want one member's: %v", p.Kind, err)
 	}
-	return "R3 paused alone, nobody joined, and the operators lifted it", unpause(ctx, f.e)
+	return fmt.Sprintf("R%d paused alone, nobody joined, and the operators lifted it", i+1), unpause(ctx, f.e)
+}
+
+// neverPaused is a relayer whose pause Token has not taken.
+func (f *faulty) neverPaused(ctx context.Context) (int, error) {
+	for _, i := range []int{2, 4, 5, 6} {
+		n, err := f.e.Pauses(ctx, i)
+		if err != nil || n == 0 {
+			return i, err
+		}
+	}
+	return 0, fmt.Errorf("every relayer it could be has paused")
 }
 
 // A relayer whose digest differs from the others' is marked, and after three periods flagged.

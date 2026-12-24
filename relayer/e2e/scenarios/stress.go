@@ -114,6 +114,8 @@ type stress struct {
 	acted chan struct{}
 	// owed is what Custody records and the vault has not paid: queued claims and withdrawals nobody claimed
 	owed units.CsUSDC
+	// wronged signed wrong mints: its own records differ from Mint's for good, and its watchdog rightly goes on failing
+	wronged map[int]bool
 }
 
 const (
@@ -894,10 +896,14 @@ func (s *stress) balanced(ctx context.Context) (string, error) {
 		supply, s.owed, len(s.e.RunningRelayers())), noPause(ctx, s.e)
 }
 
-// well wants every running relayer's watchdog well and no panic in its log.
+// well wants the watchdog of every running relayer that signed no wrong mint well and no panic in its log.
 func (s *stress) well(ctx context.Context) (string, error) {
 	var out []string
 	for _, i := range s.e.RunningRelayers() {
+		if s.wronged[i] {
+			out = append(out, fmt.Sprintf("r%d signed wrong mints and is not asked", i+1))
+			continue
+		}
 		text, err := relayerWell(ctx, s.e, i)
 		if err != nil {
 			return "", err

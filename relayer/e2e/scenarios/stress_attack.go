@@ -86,6 +86,7 @@ func (s *stress) wrongMints(ctx context.Context) error {
 	if err := restart(s.e, "wrong-mint", 5); err != nil {
 		return err
 	}
+	s.wronged = map[int]bool{5: true}
 	err := s.e.Wait(ctx, pauseBound+4*time.Minute, "the faulted relayer to pause", func() (bool, error) {
 		p, err := s.e.Ten.Token.Pause(ctx)
 		return err == nil && p.Kind != 0, err

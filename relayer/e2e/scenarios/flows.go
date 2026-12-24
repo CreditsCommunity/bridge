@@ -263,15 +263,28 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 		e.Logf("hour %d of epoch %d: accounting %+v %v", (at()-ep*epochMs)/3_600_000, ep, a, err)
 		return nil
 	}
-	// past the end; then past the 10 minutes after it, when a call closes the sources; then past the 2 days
-	for _, target := range []int64{end + 60_000, end + 3_600_000, end + 2*dayMs + 3_600_000} {
+	upTo := func(target int64) error {
 		for at() < target {
 			if err := live(target); err != nil {
-				return "", err
+				return err
 			}
 		}
+		return nil
 	}
-	if err := waitApplied(ctx, e, 10*time.Minute, cert.Participation, cert.Payees, cert.Payout); err != nil {
+	// past the end; then to the next day, whose first call of Attest closes its source: the members have to certify and
+	// relay the participation before the 2 days are over, which is waited for, and then the payout
+	for _, target := range []int64{end + 60_000, end + dayMs + 3_600_000} {
+		if err := upTo(target); err != nil {
+			return "", err
+		}
+	}
+	if err := waitApplied(ctx, e, 12*time.Minute, cert.Participation); err != nil {
+		return "", err
+	}
+	if err := upTo(end + 2*dayMs + 3_600_000); err != nil {
+		return "", err
+	}
+	if err := waitApplied(ctx, e, 15*time.Minute, cert.Participation, cert.Payees, cert.Payout); err != nil {
 		return "", err
 	}
 	a, err := e.Ten.Rewards.Accounting(ctx, uint64(ep))

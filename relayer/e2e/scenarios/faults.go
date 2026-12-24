@@ -6,6 +6,7 @@
 package scenarios
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -374,12 +375,15 @@ func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	err = f.e.Wait(ctx, 6*time.Minute, "R1 to die with its signature stored", func() (bool, error) {
-		return !f.e.Relayers[0].Running(), nil
+	// the fault is a panic where a process would die: the step's recovery keeps the process, which is killed once it has
+	// got there, with the burn stored and nothing signed
+	err = f.e.Wait(ctx, 6*time.Minute, "R1 to reach the crash after storing the burn", func() (bool, error) {
+		return bytes.Contains(f.e.RelayerLog(0), []byte("fault: crash-after-store Burn")), nil
 	})
 	if err != nil {
 		return "", err
 	}
+	f.e.KillRelayer(0)
 	if err := f.e.StartRelayer(0, "", ""); err != nil {
 		return "", err
 	}
@@ -389,7 +393,7 @@ func (f *faulty) killedAfterStore(ctx context.Context) (string, error) {
 	if _, err := aligned(ctx, f.e, 0); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("R1 died after storing its Burn signature, restarted, and burn %d is recorded", burned), nil
+	return fmt.Sprintf("R1 was killed with burn %d stored and not signed, restarted, and the burn is recorded", burned), nil
 }
 
 // A relayer of a version the bridge has not admitted has its digest refused while the others' is taken. Its

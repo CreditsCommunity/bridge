@@ -398,7 +398,7 @@ jobs:
     name: End-to-end ${{ inputs.e2e }} (${{ matrix.executor }} executor)
     if: github.event_name == 'workflow_dispatch' && inputs.e2e != '' && !startsWith(inputs.e2e, 'network')
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

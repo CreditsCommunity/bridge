@@ -807,23 +807,37 @@ func (e *Env) deployVault(ctx context.Context) error {
 	return err
 }
 
-// jarCopy puts the executor jar where every relayer's user can read it.
+// jarCopy puts the executor jar where every relayer's user can read it, with the jars its module form needs beside it.
 func (e *Env) jarCopy() (string, error) {
-	in, err := os.Open(e.opts.jar)
+	jars, err := filepath.Glob(filepath.Join(filepath.Dir(e.opts.jar), "*.jar"))
 	if err != nil {
 		return "", err
+	}
+	dir := filepath.Join(e.Work, "replay")
+	for _, from := range jars {
+		if from == e.opts.jar {
+			continue
+		}
+		if err := copyFile(from, filepath.Join(dir, filepath.Base(from))); err != nil {
+			return "", err
+		}
+	}
+	path := filepath.Join(dir, "contract-executor.jar")
+	return path, copyFile(e.opts.jar, path)
+}
+
+func copyFile(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
 	}
 	defer in.Close()
-	path := filepath.Join(e.Work, "replay", "contract-executor.jar")
-	out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(to, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return "", err
-	}
-	return path, out.Close()
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Close())
 }
 
 // genesis deploys the vault, gives the relayers the ten contracts, has each founder sign the genesis and waits until

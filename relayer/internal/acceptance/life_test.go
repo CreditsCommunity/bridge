@@ -412,8 +412,7 @@ var numbers = regexp.MustCompile(`[0-9a-fA-Fx]{6,}|time=[^ ]+ |[0-9]+(\.[0-9]+)?
 
 // trace says of each relayer what it holds of the band of day and of the payout of epoch ep.
 func (l *life) trace(day int64, ep uint64) {
-	m, err := l.W.Exchange(0).Market(ctx)
-	l.t.Logf("  TRACE held band %+v (%v)", m, err)
+	// no paid read here: it would be relayer 0's, and change the run
 	set, err := l.W.Exchange(0).CopySet(ctx, -1)
 	l.t.Logf("  TRACE Exchange's set: %d members, nonce %d (%v)", len(set.Members), set.Nonce, err)
 	for _, r := range l.W.Relays(cert.BandDay) {
@@ -487,7 +486,7 @@ func (l *life) book() {
 		if !held {
 			l.t.Logf("LEDGER life day %d: no band of day %d, %d of 24 hours stopped, %d active", l.day, b.day, b.up[b.day], len(l.active()))
 			say()
-			if b.traced++; b.traced <= 4 {
+			if b.traced++; l.day > 1 && b.traced <= 5 {
 				l.trace(b.day, uint64(max(week-1, 0)))
 			}
 		}

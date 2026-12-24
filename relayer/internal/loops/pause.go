@@ -46,6 +46,46 @@ const (
 	pauseReadEnd   = time.Minute
 )
 
+// Each pause, and the read of the admitted versions, has its own time, so that neither the checks before them nor
+// the other one keeps it back (review G7 I-1).
+const (
+	// vaultPauseTime bounds the vault's pause, which goes first: a hanging Polygon RPC holds Token's that long.
+	vaultPauseTime = 15 * time.Second
+	// tokenPauseTime is as much as the parts of Token's pause need: the turn, its state (pauseReadEnd), the last
+	// inner id and the call, each up to the socket's 30 s.
+	tokenPauseTime = 2 * time.Minute
+	// admittedLook bounds the alarm-only read of the versions Registry admits.
+	admittedLook = 5 * time.Second
+)
+
+// ownTime is a context of d that does not end with ctx's time: it ends with a stop of the relayer, which is the end of
+// e.Run or a cancellation of ctx.
+func (e *Env) ownTime(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	own, end := context.WithCancel(context.WithoutCancel(ctx))
+	follow := func(c context.Context) (release func() bool) {
+		if c == nil {
+			return func() bool { return false }
+		}
+		over := func() {
+			if errors.Is(c.Err(), context.Canceled) {
+				end()
+			}
+		}
+		if c.Err() != nil {
+			over() // at once, not when AfterFunc gets to it
+		}
+		return context.AfterFunc(c, over)
+	}
+	step, run := follow(ctx), follow(e.Run)
+	bounded, done := e.bound(own, d)
+	return bounded, func() {
+		done()
+		step()
+		run()
+		end()
+	}
+}
+
 // pauseSubject keeps Token's pause to one inner id while an earlier one may still land.
 const pauseSubject = "token pause"
 
@@ -83,7 +123,18 @@ func (e *Env) pauseFor(ctx context.Context, f []Failure, now int64) error {
 		}
 	}
 	mismatch := slices.ContainsFunc(f, func(x Failure) bool { return x.Check == "mint-mismatch" })
-	return errors.Join(e.pauseToken(ctx, "watchdog:"+check, critical, mismatch, now), e.pauseVault(ctx, critical))
+	// the vault first: it holds the USDC and its pause does not need the Credits node
+	vault, done := e.ownTime(ctx, vaultPauseTime)
+	err := e.pauseVault(vault, critical)
+	done()
+	return errors.Join(e.pauseTokenInTime(ctx, "watchdog:"+check, critical, mismatch, now), err)
+}
+
+// pauseTokenInTime is pauseToken in a time of its own.
+func (e *Env) pauseTokenInTime(ctx context.Context, reason string, critical, mismatch bool, now int64) error {
+	own, done := e.ownTime(ctx, tokenPauseTime)
+	defer done()
+	return e.pauseToken(own, reason, critical, mismatch, now)
 }
 
 // EscalateFull is the full-pause duty while Mint is in mismatch (spec 3.3 item 33): this relayer pauses Token or, as
@@ -99,7 +150,7 @@ func EscalateFull(ctx context.Context, e *Env) error {
 	if !open {
 		return nil
 	}
-	return e.pauseToken(ctx, "watchdog:mint-mismatch", true, true, e.nodeNow())
+	return e.pauseTokenInTime(ctx, "watchdog:mint-mismatch", true, true, e.nodeNow())
 }
 
 // pauseToken pauses Token. Nothing that cannot be read holds the pause back: the contract enforces its limits.

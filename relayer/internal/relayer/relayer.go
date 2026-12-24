@@ -376,7 +376,7 @@ func (r *Relayer) newEnv(name string, ten contracts.Ten) *loops.Env {
 		Store: d.Store, Pub: d.Pub, Peers: d.Peers, Signer: d.Signer, Clock: d.Clock, Rand: r.newRand(name),
 		Faults: d.Faults, Version: d.Version, Cfg: d.Cfg, Log: r.log.With("step", name),
 		Records: records{r.arch, make(chan struct{}, 1)}, MemberURLs: r.memberURLs, DialRemote: d.DialRemote,
-		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads,
+		Prior: r.priorClaim, ClaimCalls: r.claimCalls(), Verdict: r.Verdict, Reads: r.pauseReads, Run: r.base,
 	}
 }
 

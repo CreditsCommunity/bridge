@@ -544,10 +544,6 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 	for _, err := range r.broken {
 		e.alarm(AlarmWatchdogUnreadable, "error", err)
 	}
-	// no failure of the bridge's: said, not paused for
-	if admitted := e.BuildAdmitted(ctx); admitted != nil && !*admitted {
-		e.alarm(AlarmVersionUnadmitted, "running", e.Version)
-	}
 	var errs []error
 	// one pause a cycle: again only when a later failure is critical and none before it was
 	paused, critical := false, false
@@ -567,6 +563,12 @@ func WatchdogStep(ctx context.Context, e *Env) error {
 		return errors.Join(err, r.evidence(f))
 	})
 	e.Invariant = r.invariant
+	// no failure of the bridge's: said, not paused for, and read after the checks and their pauses
+	look, done := e.ownTime(ctx, admittedLook)
+	if admitted := e.BuildAdmitted(look); admitted != nil && !*admitted {
+		e.alarm(AlarmVersionUnadmitted, "running", e.Version)
+	}
+	done()
 	failing := len(found) > 0
 	for _, f := range found {
 		e.guard.failing = append(e.guard.failing, f.Check)

@@ -175,6 +175,9 @@ func run(ctx context.Context, cfg config.Config, log *slog.Logger, onStore ...fu
 	if err := cfg.ValidateSigner(signer.Address()); err != nil {
 		return err
 	}
+	if err := cfg.ValidateFounders(nodeKey.Public()); err != nil {
+		return err
+	}
 	var vault common.Address
 	if cfg.Polygon.Vault != "" {
 		if vault, err = address("polygon.vault", cfg.Polygon.Vault); err != nil {

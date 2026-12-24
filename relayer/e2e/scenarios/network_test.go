@@ -61,3 +61,14 @@ func TestFalseClaimOfOneRunsBeforeAnyClaim(t *testing.T) {
 		t.Fatal("false-claim-of-one runs after post-alone's withdrawal")
 	}
 }
+
+// Whether a deposit was made, or credited, while the node was away.
+func TestAwayAt(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	events := []harness.NodeEvent{{At: t0, Up: false}, {At: t0.Add(40 * time.Second), Up: true}}
+	for after, want := range map[time.Duration]bool{-time.Second: false, time.Second: true, time.Minute: false} {
+		if got := awayAt(events, t0.Add(after)); got != want {
+			t.Fatal(after, got)
+		}
+	}
+}

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mr-tron/base58"
+
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
 	"github.com/CreditsCommunity/bridge/relayer/internal/eip712"
@@ -41,6 +43,10 @@ func firstWaveRig(t *testing.T) *rig {
 func firstWaveRigOf(t *testing.T, n int) *rig {
 	t.Helper()
 	g := newRig(t, sim.Options{Relayers: n, Founders: n, NoGenesis: true}, n)
+	var founders []string
+	for _, id := range g.W.Identities[:n] {
+		founders = append(founders, base58.Encode(id.NodeWallet[:]))
+	}
 	for i := range g.Nodes {
 		id := g.W.Identities[i]
 		reg := g.W.Registry(i)
@@ -61,7 +67,10 @@ func firstWaveRigOf(t *testing.T, n int) *rig {
 	}
 	g.W.Advance(time.Minute) // the day's first block is deep
 	for _, x := range g.Nodes {
-		x.change = firstWaveDeps
+		x.change = func(d *relayer.Deps) {
+			firstWaveDeps(d)
+			d.Cfg.Relayer.Founders = founders
+		}
 		x.restart(t)
 		x.forget()
 	}

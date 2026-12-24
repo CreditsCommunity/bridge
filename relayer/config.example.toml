@@ -118,6 +118,10 @@ decision_age_alarm = "240h"
 # Only for a server that cannot reach its own public URL (NAT without hairpin). The relayer then signs without
 # comparing with what that URL serves: a lost or older store is caught by the local files and Registry's posts alone.
 own_url_unreachable = false
+# Genesis only (read while Registry is in Bootstrap): the node wallets (base58) of the agreed founders, 3 to 8,
+# yours included, the same list at every founder. activateBootstrap is sent only when all of them have applied and are
+# qualified and no other applicant is; empty, this relayer never sends it. See "Setup commands, bootstrap and genesis".
+founders = []
 
 [control]
 # Unix socket of "relayer ctl".

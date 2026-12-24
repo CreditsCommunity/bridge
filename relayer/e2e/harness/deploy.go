@@ -34,6 +34,8 @@ type configSpec struct {
 	Jar, JDK      string
 	ReplayPort    int
 	Classes       map[string]string
+	// Founders is relayer.founders, of a founder; an applicant of later has none.
+	Founders []string
 }
 
 func (s configSpec) toml() string {
@@ -82,6 +84,13 @@ func (s configSpec) toml() string {
 	line("path = %q", path("db", "store.db"))
 	line("[relayer]")
 	line("full_node_min_age = 50")
+	if len(s.Founders) > 0 {
+		founders := make([]string, len(s.Founders))
+		for i, f := range s.Founders {
+			founders[i] = fmt.Sprintf("%q", f)
+		}
+		line("founders = [%s]", strings.Join(founders, ", "))
+	}
 	// the peers are on loopback; the signature URLs are https all the same (`relayer apply` wants it)
 	line("allow_http_peers = true")
 	line("submit_delay_max = %q", "5s")

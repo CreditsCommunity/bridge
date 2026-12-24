@@ -26,6 +26,8 @@ const (
 	minMaxFeeCS      = "0.03003"
 	minConfirmations = 10
 	minProofDepth    = 100
+	minFounders      = 3
+	maxFounders      = 8 // Registry's MAX_APPLIED
 	minRPCSources    = 2
 	maxSubmitDelay   = 60 * time.Second
 	maxSubmitTurn    = 60 * time.Second
@@ -167,6 +169,9 @@ type RelayerCfg struct {
 	// OwnURLUnreachable is for a server that cannot reach its own public URL (NAT without hairpin): a store that was
 	// lost or is older is then not compared with what that URL serves. Alarm own-url-unchecked while on.
 	OwnURLUnreachable bool `toml:"own_url_unreachable"`
+	// Founders are the node wallets (base58) of the agreed founders, the same at each of them: activateBootstrap is
+	// sent only when exactly they can found. Read while Registry is in Bootstrap; empty, it is never sent.
+	Founders []string `toml:"founders"`
 }
 
 // ControlCfg is the operator channel.
@@ -236,6 +241,15 @@ func (c ContractsCfg) Linked() bool {
 func (c Config) ValidateSigner(signer common.Address) error {
 	if common.HexToAddress(c.Polygon.PolygonWallet) == signer {
 		return errors.New("config: polygon.polygon_wallet must not be the address of polygon.signer_key_file")
+	}
+	return nil
+}
+
+// ValidateFounders refuses a list of founders without the node wallet of this relayer: a founder has its own on the
+// list, and one that is not a founder leaves the list empty. Like ValidateSigner it wants a key, so the wiring calls it.
+func (c Config) ValidateFounders(own [32]byte) error {
+	if f := c.Relayer.Founders; len(f) > 0 && !slices.Contains(f, base58.Encode(own[:])) {
+		return errors.New("config: relayer.founders must include the node wallet of credits.node_key_file")
 	}
 	return nil
 }
@@ -463,6 +477,21 @@ func (r RelayerCfg) validate(bad report) {
 	lag("relay_lag", r.RelayLagAlarm, r.RelayLagPause)
 	lag("copy_lag", r.CopyLagAlarm, r.CopyLagPause)
 	positive("channel_lag_alarm", r.ChannelLagAlarm > 0)
+	if n := len(r.Founders); n > 0 && (n < minFounders || n > maxFounders) {
+		bad("relayer.founders", "name %d to %d (Registry holds %d applications), or none", minFounders, maxFounders,
+			maxFounders)
+	}
+	seen := map[string]bool{}
+	for i, f := range r.Founders {
+		b, err := base58.Decode(f)
+		switch {
+		case err != nil || len(b) != 32:
+			bad("relayer.founders", "entry %d is not a base58 key of 32 bytes", i+1)
+		case seen[f]:
+			bad("relayer.founders", "entry %d repeats an earlier one", i+1)
+		}
+		seen[f] = true
+	}
 	if r.TimedReadsPerDay < minTimedReads {
 		bad("relayer.timed_reads_per_day", "must be at least %d", minTimedReads)
 	}

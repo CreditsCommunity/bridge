@@ -51,6 +51,8 @@ type env struct {
 	L      *loops.Env
 	Faults faults.Set
 	urls   map[common.Address]string
+	// founders is how many of the identities the configuration names as founders.
+	founders int
 }
 
 type cluster struct {
@@ -83,7 +85,7 @@ func newClusterOf(t *testing.T, o sim.Options) *cluster {
 		pub, err := publish.New(filepath.Join(dir, "pub"), w.ChainID(), w.Bridge())
 		must(t, err)
 		e := &env{I: i, W: w, Ten: w.Ten(i), Store: st, Pub: pub, PubDir: filepath.Join(dir, "pub"), Peers: clusterPeers{c: c},
-			Rand: rand.New(rand.NewSource(int64(i))), urls: urls}
+			Rand: rand.New(rand.NewSource(int64(i))), urls: urls, founders: o.Relayers}
 		e.start(t)
 		c.Envs = append(c.Envs, e)
 	}
@@ -127,6 +129,9 @@ func (e *env) start(t *testing.T) {
 	cfg.Polygon.Vault = w.VaultAddress().Hex()
 	cfg.Polygon.VaultDeployBlock = deployBlock
 	cfg.Polygon.LogWindow = 5000
+	for _, x := range w.Identities[:e.founders] {
+		cfg.Relayer.Founders = append(cfg.Relayer.Founders, base58.Encode(x.NodeWallet[:]))
+	}
 	e.L = &loops.Env{
 		Self: loops.SelfInfo{NodeWallet: id.NodeWallet, Signer: id.Signer.Address()},
 		Ten:  e.Ten, Chain: w.Chain(), Watch: credits.NewWatch(w.Chain(), e.Store, 10, 100, w.Clock.Now),

@@ -258,6 +258,9 @@ func (e *Env) bootstrapNetwork(ctx context.Context) error {
 	if len(applicants) != len(e.founders) {
 		return fmt.Errorf("Registry holds %d applicants, not %d", len(applicants), len(e.founders))
 	}
+	if err := e.ownBootRows(ctx); err != nil {
+		return err
+	}
 	bridge, err := Key(e.Contracts.Registry)
 	if err != nil {
 		return err

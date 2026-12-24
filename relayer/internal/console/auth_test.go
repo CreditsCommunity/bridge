@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -129,26 +130,39 @@ func (x *box) logIn(tok string, header map[string]string) response {
 }
 
 type client struct {
-	x            *box
-	cookie, csrf string
+	x              *box
+	cookie, secret string
 }
 
-var csrfRE = regexp.MustCompile(`<meta name="csrf-token" content="([0-9a-f]{64})">`)
+var secretRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// signInAs signs in as console.js does: with the answer as JSON, which holds the tab's secret.
+func (x *box) signInAs(t *testing.T, header map[string]string) *client {
+	t.Helper()
+	h := map[string]string{"Accept": "application/json"}
+	for k, v := range header {
+		h[k] = v
+	}
+	w := x.logIn(token, h)
+	var in struct{ Secret string }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &in) != nil || !secretRE.MatchString(in.Secret) {
+		t.Fatal("sign in", w.Code, w.Body)
+	}
+	c := &client{x: x, secret: in.Secret}
+	if k := w.Result().Cookies(); len(k) == 1 {
+		c.cookie = k[0].Name + "=" + k[0].Value
+	} else {
+		c.cookie = h["Cookie"]
+	}
+	if c.cookie == "" {
+		t.Fatal("no session")
+	}
+	return c
+}
 
 func (x *box) login(t *testing.T) *client {
 	t.Helper()
-	w := x.logIn(token, nil)
-	if w.Code != http.StatusSeeOther || len(w.Result().Cookies()) != 1 {
-		t.Fatal("login", w.Code, w.Body)
-	}
-	k := w.Result().Cookies()[0]
-	c := &client{x: x, cookie: k.Name + "=" + k.Value}
-	m := csrfRE.FindStringSubmatch(c.get("/exit").Body.String())
-	if m == nil {
-		t.Fatal("no csrf token")
-	}
-	c.csrf = m[1]
-	return c
+	return x.signInAs(t, nil)
 }
 
 func (c *client) get(path string) response {
@@ -157,7 +171,7 @@ func (c *client) get(path string) response {
 
 // api posts JSON as console.js does; header as in do.
 func (c *client) apiWith(path, body string, header map[string]string) response {
-	h := map[string]string{"Cookie": c.cookie, "X-CSRF-Token": c.csrf, "Content-Type": "application/json"}
+	h := map[string]string{"Cookie": c.cookie, "X-Console-Secret": c.secret, "Content-Type": "application/json"}
 	for k, v := range header {
 		h[k] = v
 	}
@@ -269,7 +283,7 @@ func TestLoginRequired(t *testing.T) {
 	}
 	for _, p := range []string{"/api/prepare", "/api/execute"} {
 		w := x.do("POST", p, `{"Kind":"wallet-release","PlanID":"p1"}`,
-			map[string]string{"Content-Type": "application/json", "X-CSRF-Token": strings.Repeat("0", 64)})
+			map[string]string{"Content-Type": "application/json", "X-Console-Secret": strings.Repeat("0", 64)})
 		if w.Code != http.StatusUnauthorized {
 			t.Fatal(p, w.Code)
 		}
@@ -338,16 +352,21 @@ func TestSessionsAreBounded(t *testing.T) {
 
 func TestLogout(t *testing.T) {
 	x := newBox(t)
-	c := x.login(t)
-	form := map[string]string{"Cookie": c.cookie, "Content-Type": "application/x-www-form-urlencoded"}
-	if w := x.do("POST", "/logout", "", form); w.Code != http.StatusForbidden || c.get("/").Code != http.StatusOK {
-		t.Fatal("logout without the CSRF token", w.Code)
+	c, other := x.login(t), x.login(t)
+	for _, bad := range []string{"", "x", other.secret} {
+		w := c.apiWith("/logout", "", map[string]string{"X-Console-Secret": bad})
+		if w.Code != http.StatusForbidden || c.get("/").Code != http.StatusOK {
+			t.Fatal("logout with secret", bad, w.Code)
+		}
 	}
-	if w := x.do("POST", "/logout", "csrf="+c.csrf, form); w.Code != http.StatusSeeOther {
-		t.Fatal(w.Code)
+	if w := c.api("/logout", ""); w.Code != http.StatusNoContent {
+		t.Fatal(w.Code, w.Body)
 	}
 	if w := c.get("/"); w.Code != http.StatusSeeOther {
 		t.Fatal(w.Code)
+	}
+	if other.get("/").Code != http.StatusOK {
+		t.Fatal("another session ended too")
 	}
 }
 
@@ -371,17 +390,26 @@ func TestAChangedTokenFileEndsAllSessions(t *testing.T) {
 	}
 }
 
-func TestCSRFRequired(t *testing.T) {
+// A cookie is not bound to a port, so another service on 127.0.0.1 gets it: alone it changes nothing.
+func TestTheCookieAloneChangesNothing(t *testing.T) {
 	x := newBox(t)
 	c, other := x.login(t), x.login(t)
 	plan := c.prepare(t, "wallet-release", nil, nil)
 	n := len(x.fake.Prepared)
-	for _, bad := range []string{"", "x", other.csrf} {
-		for _, p := range []string{"/api/prepare", "/api/execute"} {
-			w := c.apiWith(p, `{"Kind":"wallet-release","PlanID":"`+plan.ID+`"}`, map[string]string{"X-CSRF-Token": bad})
+	for _, bad := range []string{"", "x", strings.Repeat("0", 64), other.secret, strings.ToUpper(c.secret)} {
+		for _, p := range []string{"/api/prepare", "/api/execute", "/logout"} {
+			w := c.apiWith(p, `{"Kind":"wallet-release","PlanID":"`+plan.ID+`"}`,
+				map[string]string{"X-Console-Secret": bad})
 			if w.Code != http.StatusForbidden {
 				t.Fatal(p, bad, w.Code)
 			}
+		}
+	}
+	// nor does the secret without its cookie, or with another session's
+	for _, cookie := range []string{"", other.cookie} {
+		w := c.apiWith("/api/execute", `{"PlanID":"`+plan.ID+`"}`, map[string]string{"Cookie": cookie})
+		if w.Code != http.StatusForbidden && w.Code != http.StatusUnauthorized {
+			t.Fatal(cookie, w.Code)
 		}
 	}
 	// a form of another site cannot send JSON
@@ -394,6 +422,53 @@ func TestCSRFRequired(t *testing.T) {
 	}
 	if w := c.get("/api/execute"); w.Code == http.StatusOK {
 		t.Fatal("a GET executes")
+	}
+}
+
+func TestTheSecretIsInNoGetPage(t *testing.T) {
+	x := newBox(t)
+	full(x)
+	c := x.login(t)
+	for _, p := range []string{"/", "/channels", "/governance", "/pause", "/cs", "/exit", "/login", "/console.js",
+		"/console.css", "/nothing"} {
+		w := c.get(p)
+		body := w.Body.String() + fmt.Sprint(w.Header())
+		if strings.Contains(body, c.secret) || strings.Contains(body, `name="csrf`) {
+			t.Fatal("the secret, or a token of the page, is on", p)
+		}
+	}
+	if strings.Contains(x.logs.String(), c.secret) || strings.Contains(c.cookie, c.secret) {
+		t.Fatal("the secret is in the log or in the cookie")
+	}
+	// the form of a browser without script gets the cookie only: the pages, read-only
+	w := x.logIn(token, nil)
+	if w.Code != http.StatusSeeOther || secretRE.MatchString(strings.TrimSpace(w.Body.String())) {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+// A new tab has the cookie and no secret: the token again gives it one, in the same session, and the other tabs keep
+// theirs.
+func TestAnotherTabSignsInAgain(t *testing.T) {
+	x := newBox(t)
+	first := x.login(t)
+	for range 9 { // more than the sessions there may be
+		second := x.signInAs(t, map[string]string{"Cookie": first.cookie})
+		if second.cookie != first.cookie || second.secret == first.secret {
+			t.Fatal("not a secret of the same session")
+		}
+		second.prepare(t, "wallet-release", nil, nil)
+	}
+	h := map[string]string{"Cookie": first.cookie, "Accept": "application/json"}
+	if w := x.logIn("wrong", h); w.Code != http.StatusUnauthorized || strings.Contains(w.Body.String(), "Secret") {
+		t.Fatal("a secret for a wrong token", w.Code, w.Body)
+	}
+	// the secrets of a session are bounded: the oldest tab signs in again
+	for range 16 {
+		x.signInAs(t, map[string]string{"Cookie": first.cookie})
+	}
+	if w := first.api("/api/prepare", `{"Kind":"wallet-release"}`); w.Code != http.StatusForbidden {
+		t.Fatal(w.Code)
 	}
 }
 
@@ -431,18 +506,7 @@ func TestOriginAndHostChecked(t *testing.T) {
 	// through a tunnel, also from another local port or by the name localhost
 	for _, ok := range []string{"localhost:8547", "127.0.0.1:9000", "[::1]:8547"} {
 		h := map[string]string{"Host": ok, "Origin": "http://" + ok, "Sec-Fetch-Site": "same-origin"}
-		w := x.logIn(token, h)
-		if w.Code != http.StatusSeeOther {
-			t.Fatal(ok, w.Code, w.Body)
-		}
-		k := w.Result().Cookies()[0]
-		d := &client{x: x, cookie: k.Name + "=" + k.Value}
-		page := x.do("GET", "/exit", "", map[string]string{"Host": ok, "Cookie": d.cookie})
-		m := csrfRE.FindStringSubmatch(page.Body.String())
-		if m == nil {
-			t.Fatal(ok, page.Code)
-		}
-		d.csrf = m[1]
+		d := x.signInAs(t, h)
 		if w := d.apiWith("/api/prepare", `{"Kind":"wallet-release"}`, h); w.Code != http.StatusOK {
 			t.Fatal(ok, w.Code, w.Body)
 		}

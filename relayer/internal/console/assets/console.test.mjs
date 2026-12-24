@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const source = readFileSync(new URL('./console.js', import.meta.url), 'utf8');
-const { confirmText, requestTypedSignature, resultText } =
+const { confirmText, requestTypedSignature, resultText, post, signIn } =
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const SIGNER = '0xAbCd000000000000000000000000000000000001';
@@ -72,4 +72,48 @@ test('the result says what became of each call', () => {
     '3 certificates queued again', 'read the chain']) {
     assert.ok(text.includes(want), text);
   }
+});
+
+// a tab's storage, and a console that records what it is sent
+const tab = (start = {}) => {
+  const m = new Map(Object.entries(start));
+  return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k), m };
+};
+const console_ = (status, body) => {
+  const calls = [];
+  const send = async (path, init) => {
+    calls.push({ path, ...init });
+    return { ok: status < 300, status, json: async () => body };
+  };
+  return { calls, send };
+};
+
+test('a change carries the secret of the tab, and a tab without one sends nothing', async () => {
+  const c = console_(200, { ID: 'p1' });
+  await assert.rejects(post(c.send, tab(), '/api/prepare', {}), (e) => e.needToken === true);
+  assert.equal(c.calls.length, 0);
+  await post(c.send, tab({ 'console-secret': 'abc' }), '/api/prepare', { Kind: 'x' });
+  assert.equal(c.calls[0].headers['X-Console-Secret'], 'abc');
+  assert.ok(!c.calls[0].path.includes('abc') && !c.calls[0].body.includes('abc'));
+});
+
+test('a refused secret is dropped and the token asked for again', async () => {
+  for (const status of [401, 403]) {
+    const storage = tab({ 'console-secret': 'old' });
+    await assert.rejects(post(console_(status, { Error: 'no' }).send, storage, '/api/prepare', {}),
+      (e) => e.needToken === true);
+    assert.equal(storage.getItem('console-secret'), null);
+  }
+});
+
+test('signing in keeps the secret in the tab\'s storage only', async () => {
+  const c = console_(200, { Secret: 's3cr3t' });
+  const storage = tab();
+  await signIn(c.send, storage, 'the token');
+  assert.equal(storage.getItem('console-secret'), 's3cr3t');
+  assert.equal(c.calls[0].path, '/login');
+  assert.equal(c.calls[0].headers.Accept, 'application/json');
+  assert.ok(String(c.calls[0].body).includes('token=the+token'));
+  await assert.rejects(signIn(console_(401, { Error: 'not the token' }).send, tab(), 'x'), /not the token/);
+  assert.ok(!source.includes('localStorage') && !source.includes('document.cookie'));
 });

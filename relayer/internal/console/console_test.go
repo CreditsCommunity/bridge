@@ -466,3 +466,25 @@ func TestServeStopsWithItsContext(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The pages may be read with the cookie alone: no address of an RPC, which may carry an API key, is on them.
+func TestPagesHideAddressesOfErrors(t *testing.T) {
+	x := newBox(t)
+	full(x)
+	const err = `Post "https://polygon.example/v3/SECRETKEY": dial tcp: refused, wss://user:SECRETKEY@ws.example`
+	x.fake.StatusV.Unread = []string{"vault: " + err}
+	x.fake.StatusV.Warnings = []string{err}
+	x.fake.StatusV.Waits = []loops.Wait{{Check: "i1", Why: err}}
+	x.fake.PendingV.Unread = []string{err}
+	x.fake.PendingV.Certificates = []control.PendingCert{{Type: "Burn", Targets: []control.PendingTarget{{State: err}}}}
+	c := x.login(t)
+	for _, p := range []string{"/", "/channels", "/governance", "/pause", "/cs", "/exit"} {
+		body := c.get(p).Body.String()
+		if strings.Contains(body, "SECRETKEY") {
+			t.Fatal("the key is on", p)
+		}
+	}
+	if body := c.get("/").Body.String(); !strings.Contains(body, "dial tcp: refused") {
+		t.Fatal("the rest of the error is gone")
+	}
+}

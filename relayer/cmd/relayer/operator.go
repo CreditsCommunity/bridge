@@ -669,12 +669,22 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 	}
 	vaultText := fl.String("vault", "", "the Polygon vault")
 	priceText := fl.String("conservative-price", "", "USDC for one CS")
-	t0Text := fl.String("t0", "", "t0 in ms, as another founder's genesis-sign showed it (default: the current hour)")
+	t0Text := fl.String("t0", "", "t0 in ms, as another founder's genesis-sign showed it (default: that of the "+
+		"genesis the other founders published, else the current hour)")
 	yes := fl.Bool("yes", false, "sign without asking")
 	byHand := fl.Bool(loops.ByHandFlag, false, "with a new or lost store whose public URL cannot be read, sign all "+
 		"the same: this may make a second, different genesis signature")
+	namedText := fl.String(namedGenesis, "", "sign the genesis of this hash although another founder published another one")
 	if err := parse(fl, args); err != nil {
 		return err
+	}
+	var named [32]byte
+	if *namedText != "" {
+		h, err := hexutil.Decode(*namedText)
+		if err != nil || len(h) != 32 {
+			return fmt.Errorf("-%s: not a genesis hash in 0x hex", namedGenesis)
+		}
+		named = [32]byte(h)
 	}
 	cfg, err := o.loadConfig(fl)
 	if err != nil {
@@ -744,6 +754,19 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 		}
 		t0 = v.T0
 	}
+	founders := loops.GenesisPeers{Registry: l.ten.Registry, ChainID: cfg.Polygon.ChainID, Bridge: s.bridge,
+		Self: s.node.Public(), Founders: cfg.Relayer.Founders,
+		Peers: publish.NewPeers(cfg.Polygon.ChainID, s.bridge, cfg.Relayer.AllowHTTPPeers)}
+	published, err := loops.ReadGenesisPeers(ctx, founders)
+	if err != nil {
+		return err
+	}
+	if t0 == 0 {
+		if from, ok := loops.PeerT0(published, named, o.now()); ok {
+			t0 = from.Values.T0
+			fmt.Fprintf(o.out, "t0 %d is taken from the genesis of founder %s\n", t0, base58.Encode(from.NodeWallet[:]))
+		}
+	}
 	doc, err := loops.BuildGenesis(ctx, loops.GenesisSources{Ten: l.ten, Chain: l.chain, Vault: l.vault, Block: block,
 		Bridge: s.bridge, Values: cert.GenesisValues{Token: keyOf["token"], Mint: keyOf["mint"],
 			Custody: keyOf["custody"], Bonds: keyOf["bonds"], Exchange: keyOf["exchange"], Attest: keyOf["attest"],
@@ -763,12 +786,29 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 	if !slices.ContainsFunc(doc.Set0, func(m cert.Member) bool { return m.Signer == self && m.NodeWallet == s.node.Public() }) {
 		return errors.New("this relayer (its signing key and node wallet) is not in set 0")
 	}
+	if named != ([32]byte{}) && named != hash {
+		return fmt.Errorf("the genesis %s is not the one named with -%s, %s: nothing was signed", hexutil.Encode(hash[:]),
+			namedGenesis, hexutil.Encode(named[:]))
+	}
+	differing := o.compare(published, doc, hash)
+	if differing != nil && named != hash && !have {
+		return differing
+	}
 	if !*yes {
 		fmt.Fprint(o.out, "Compare the genesis hash above with the other founders before you sign.\n"+
 			"A genesis is signed once and for ever. Type \"sign\" to sign: ")
 		line, _ := bufio.NewReader(o.in).ReadString('\n')
 		if strings.TrimSpace(line) != "sign" {
 			return errors.New("not confirmed: nothing was signed")
+		}
+		// the question may have been open for long
+		if named != hash && !have {
+			if published, err = loops.ReadGenesisPeers(ctx, founders); err != nil {
+				return err
+			}
+			if err := o.compare(published, doc, hash); err != nil {
+				return err
+			}
 		}
 	}
 	p, err := publish.New(cfg.Publish.Dir, cfg.Polygon.ChainID, s.bridge)
@@ -785,6 +825,41 @@ func (o *operator) genesisSign(ctx context.Context, fl *flag.FlagSet, args []str
 	}
 	fmt.Fprintf(o.out, "signed and published: certs/Genesis/0.json, genesis %s\n", hexutil.Encode(hash[:]))
 	return nil
+}
+
+// namedGenesis is the flag that goes past another founder's differing genesis.
+const namedGenesis = "sign-genesis"
+
+// compare prints what each other founder has published beside the genesis doc of hash, and refuses doc when one of them
+// signed another: a genesis is signed once, so two that differ may never be brought together.
+func (o *operator) compare(published []loops.FounderGenesis, doc loops.GenesisDoc, hash [32]byte) error {
+	var differing []string
+	fmt.Fprintln(o.out, "the other founders:")
+	for _, g := range published {
+		said := ""
+		switch {
+		case errors.Is(g.Err, publish.ErrPeerNotFound):
+			said = "has published none yet"
+		case errors.Is(g.Err, loops.ErrNotItsGenesis):
+			said = "not a genesis signed by it, at " + g.URL
+		case g.Err != nil:
+			said = "could not be read: " + g.Err.Error()
+		case g.Hash == hash:
+			said = "signed the same genesis"
+		default:
+			said = fmt.Sprintf("signed another genesis, %s: %s", hexutil.Encode(g.Hash[:]),
+				strings.Join(g.Differences(doc), "; "))
+			differing = append(differing, "founder "+base58.Encode(g.NodeWallet[:])+" "+said)
+		}
+		fmt.Fprintln(o.out, clean("  "+base58.Encode(g.NodeWallet[:])+": "+said))
+	}
+	if differing == nil {
+		return nil
+	}
+	mine := hexutil.Encode(hash[:])
+	return errors.New(clean(fmt.Sprintf("this genesis is %s, and %s. Nothing was signed: a genesis is signed once, so "+
+		"agree on one with the other founders first. -%s <hash> signs the genesis of that hash all the same",
+		mine, strings.Join(differing, "; "), namedGenesis)))
 }
 
 // ownGenesis reads the genesis file of this relayer's public URL; nil when there is none to ask.

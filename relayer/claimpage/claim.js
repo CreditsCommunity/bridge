@@ -188,20 +188,25 @@ export function collectSignatures(files, signerSet, threshold) {
   return { claim: full[0].claim, sigs: bySigner(full[0].sigs) };
 }
 
-/** The withdrawal record that t or more of files hold identically, by its claim hash; else null. */
-export function agreeingRecords(files, t) {
+/**
+ * The withdrawal record that t or more signers of signerSet publish identically, by its claim hash; else null.
+ * answers is {claim, record} of each relayer. A record is unsigned: it counts for the signer whose signature the
+ * relayer's claim file carries, once per record, and not at all without one (review G6 M-7).
+ */
+export function agreeingRecords(answers, t, signerSet) {
   const count = new Map();
-  for (const f of files) {
+  for (const a of answers) {
     try {
-      const hash = claimHash(parseClaim(f));
-      const seen = count.get(hash) ?? { record: f, n: 0 };
-      seen.n++;
+      const hash = claimHash(parseClaim(a.record));
+      const signers = signatureGroups([a.claim], signerSet).flatMap((g) => [...g.sigs.keys()]);
+      const seen = count.get(hash) ?? { record: a.record, signers: new Set() };
+      for (const s of signers) seen.signers.add(s);
       count.set(hash, seen);
     } catch {
       // not a record
     }
   }
-  const full = [...count.values()].filter((s) => s.n >= Number(t));
+  const full = [...count.values()].filter((s) => s.signers.size >= Number(t));
   return full.length === 1 ? full[0].record : null;
 }
 
@@ -420,8 +425,8 @@ export async function loadClaim({ config, id, request, root, fetch, timeoutMs })
     return { claim: claim.value?.data, record: record.value?.data };
   }));
   const ours = (f) => f && typeof f === 'object' && f.chainId === String(config.chainId) && f.withdrawalId === String(id);
-  const files = answers.map((a) => a.claim)
-    .filter((f) => ours(f) && typeof f.vault === 'string' && f.vault.toLowerCase() === config.vault.toLowerCase());
+  const ourClaim = (f) => ours(f) && typeof f.vault === 'string' && f.vault.toLowerCase() === config.vault.toLowerCase();
+  const files = answers.map((a) => a.claim).filter(ourClaim);
 
   const [signers, need, claimed] = await Promise.all(
     [['signers'], ['threshold'], ['claimed', id]].map((c) => read(request, config, ...c)));
@@ -432,7 +437,9 @@ export async function loadClaim({ config, id, request, root, fetch, timeoutMs })
   out.have = Math.max(0, ...signatureGroups(files, [...signers]).map((g) => g.sigs.size));
   if (out.have < out.need) return out;
   const { claim, sigs } = collectSignatures(files, [...signers], need);
-  const record = agreeingRecords(answers.map((a) => a.record).filter(ours), need);
+  const record = agreeingRecords(answers.map((a) => (
+    { claim: ourClaim(a.claim) ? a.claim : undefined, record: ours(a.record) ? a.record : undefined })), need,
+  [...signers]);
   if (record && claimHash(parseClaim(record)) !== claimHash(claim)) {
     throw new Error('The relayers disagree: the published withdrawal records are not the signed claim. Do not claim.');
   }

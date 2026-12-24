@@ -161,6 +161,7 @@ func TestSetReturnSendsBondsThenRegistry(t *testing.T) {
 func TestLeaveTypedDataMatchesVector(t *testing.T) {
 	t.Parallel()
 	g := three(t)
+	publishGenesis(t, g)
 	p := g.prepare(t, control.Op{Kind: "leave"})
 	id := g.W.Identities[0]
 	rec, err := g.W.Registry(0).Relayer(ctx, id.RelayerID)
@@ -178,6 +179,7 @@ func TestLeaveTypedDataMatchesVector(t *testing.T) {
 func TestLeaveWrongSignerRefused(t *testing.T) {
 	t.Parallel()
 	g := three(t)
+	publishGenesis(t, g)
 	p := g.prepare(t, control.Op{Kind: "leave"})
 	sig, err := g.W.Identities[1].Wallet.SignDigest(typedDigest(t, p.TypedData))
 	must(t, err)
@@ -196,6 +198,7 @@ func TestLeaveWithSignatureLeaves(t *testing.T) {
 	t.Parallel()
 	g := newRig(t, sim.Options{Relayers: 4, Founders: 4}, 4)
 	g.run(t, 2)
+	publishGenesis(t, g)
 	p := g.prepare(t, control.Op{Kind: "leave"})
 	r, err := g.S.Execute(ctx, p.ID, g.wallet(t, p, 0))
 	must(t, err)

@@ -385,6 +385,9 @@ func (p *Pipeline) submit(ctx context.Context, k id, e *entry, t cert.Target) (o
 	if !ok {
 		return nil, nil
 	}
+	if k.t == cert.Payees && !holdsNode(set.Members, k.key) {
+		return nil, p.payeesOfNoMember(ctx, c, k, t, rec, e.NotBefore)
+	}
 	if k.t == cert.BondClear {
 		if gone, err := p.clearGone(ctx, c, k, t, rec, set.Nonce); gone || err != nil {
 			return nil, err
@@ -531,6 +534,38 @@ func (p *Pipeline) tooLate(k id, t cert.Target, notBefore int64) error {
 	p.log.Error("alarm "+AlarmEpochExpired, "type", k.t.Name(), "key", k.key, "target", t.String())
 	p.miss(k.t, notBefore)
 	return p.settle(k, t, store.RelayRec{AtMs: p.nowMs()}, store.RelayFinal, answerExpired)
+}
+
+// answerNoMember is the state of a Payees whose member is not in Rewards' copy.
+const answerNoMember = "not a member"
+
+// holdsNode says whether members hold the node wallet of a Payees key, epoch:nodeWallet.
+func holdsNode(members []cert.Member, key string) bool {
+	_, node, _ := strings.Cut(key, ":")
+	return slices.ContainsFunc(members, func(m cert.Member) bool { return base58.Encode(m.NodeWallet[:]) == node })
+}
+
+// payeesOfNoMember holds back a Payees that Rewards refuses (`not relayer`) for as long as its node wallet is no
+// member of its copy, typically one that left before its epoch ended: each try would cost a fee. Nobody's share hangs
+// on it, since the close splits the pot among the members of the copy only. It goes out if the wallet is a member
+// again, and ends without an alarm when its epoch has moved on: nothing was missed.
+func (p *Pipeline) payeesOfNoMember(ctx context.Context, c contracts.Common, k id, t cert.Target, rec store.RelayRec,
+	notBefore int64) error {
+	if notBefore > 0 {
+		at, err := c.Time(ctx)
+		if err != nil {
+			return err
+		}
+		if at >= notBefore+epochMs {
+			return p.settle(k, t, store.RelayRec{AtMs: p.nowMs()}, store.RelayFinal, answerNoMember)
+		}
+	}
+	if rec.Answer == answerNoMember {
+		return nil
+	}
+	p.log.Warn("not relayed: not a member of Rewards' copy", "type", k.t.Name(), "key", k.key, "target", t.String())
+	rec.State, rec.Answer, rec.AtMs, rec.Refusals, rec.RetryAtMs = store.RelayPending, answerNoMember, p.nowMs(), 0, 0
+	return p.d.Store.SetRelayState(k.t, k.key, t, rec)
 }
 
 func (p *Pipeline) miss(t cert.Type, notBefore int64) { p.missed[t] = max(p.missed[t], notBefore) }

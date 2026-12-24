@@ -46,6 +46,7 @@ const (
   execute <id>                           attach-reserve-list <id> <file>
   prove-false-claim <claim file> --signatures <file>
   deliver-cs [wallet]                    leave [--wallet-sig 0x..|--no-wallet-sig] [--typed-data-out file]
+                                               [--give-up-epoch]
   withdraw-bond | withdraw-bond-deposit | release-excess-bond | lock-bond
   set-return <wallet> [--wallet-sig 0x..] [--typed-data-out file]
   rotate-signer --new-key <file> [--wallet-sig 0x..] [--typed-data-out file]
@@ -77,7 +78,7 @@ type ctlArgs struct {
 }
 
 // switches take no value.
-var switches = []string{"json", "yes", "unfounded", "no-wallet-sig", "undo"}
+var switches = []string{"json", "yes", "unfounded", "no-wallet-sig", "give-up-epoch", "undo"}
 
 var valued = []string{"config", "key", "evidence", "contract", "wallet-sig", "typed-data-out", "new-key", "signatures", "for", "reason"}
 
@@ -129,7 +130,7 @@ var ctlCommands = map[string]ctlCommand{
 	"pause": {0, 0, []string{"evidence", "contract"}}, "unpause": {0, 0, []string{"unfounded", "contract"}},
 	"vote": {3, 3, nil}, "propose": {3, 3, nil}, "execute": {1, 1, nil}, "attach-reserve-list": {2, 2, nil},
 	"prove-false-claim": {1, 1, []string{"signatures"}}, "deliver-cs": {0, 1, nil},
-	"leave": {0, 0, []string{"wallet-sig", "typed-data-out", "no-wallet-sig"}}, "withdraw-bond": {},
+	"leave": {0, 0, []string{"wallet-sig", "typed-data-out", "no-wallet-sig", "give-up-epoch"}}, "withdraw-bond": {},
 	"withdraw-bond-deposit": {}, "release-excess-bond": {}, "lock-bond": {}, "set-return": {1, 1, signFlags},
 	"rotate-signer": {0, 0, []string{"wallet-sig", "typed-data-out", "new-key"}}, "set-signature-url": {1, 1, nil},
 	"cancel-application": {}, "appeal": {1, 1, []string{"evidence"}}, "return-slash": {1, 1, nil},
@@ -241,7 +242,7 @@ func opOf(name string, a ctlArgs, w []string) (op control.Op, err error) {
 			op.Wallet = w[0]
 		}
 	case "leave":
-		op.NoWalletSig = a.has("no-wallet-sig")
+		op.NoWalletSig, op.GiveUpEpoch = a.has("no-wallet-sig"), a.has("give-up-epoch")
 	case "set-return":
 		op.CsReturn = w[0]
 	case "rotate-signer":

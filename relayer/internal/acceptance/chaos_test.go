@@ -809,6 +809,9 @@ func counts(m map[string]int) string {
 
 // TestChaos is the storm, then the calm in which everyone must be served.
 func TestChaos(t *testing.T) {
+	if os.Getenv("CHAOS_SEED") == "" && os.Getenv("CHAOS_SEEDS") == "" {
+		t.Skip("a stress test: give CHAOS_SEED or CHAOS_SEEDS")
+	}
 	n, rounds := int(envInt("CHAOS_N", 7)), int(envInt("CHAOS_ROUNDS", 120))
 	first, seeds := envInt("CHAOS_SEED", 1), envInt("CHAOS_SEEDS", 1)
 	for seed := first; seed < first+seeds; seed++ {

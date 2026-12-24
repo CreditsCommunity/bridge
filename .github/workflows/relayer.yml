@@ -55,6 +55,15 @@ on:
         type: choice
         options: ['', attacks, attacks-coalition, attacks-burn, attacks-credit, attacks-debits]
         default: ''
+      stress:
+        description: Run one stress test of the relayer on the simulated chains, and nothing else
+        type: choice
+        options: ['', chaos, chaos-16, life, life-16, store]
+        default: ''
+      stress_seed:
+        description: The first seed of the stress test
+        type: string
+        default: '1'
       fixtures:
         description: Regenerate the contract fixtures (relayer/internal/contracts/testdata)
         type: boolean
@@ -63,7 +72,7 @@ on:
 # one run per ref at a time
 concurrency:
   # a dispatched suite cancels neither the push's run nor another suite's
-  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}
+  group: relayer-${{ github.ref }}-${{ github.event_name }}-${{ inputs.e2e }}-${{ inputs.attack_suite }}-${{ inputs.stress }}-${{ inputs.stress_seed }}
   cancel-in-progress: true
 
 permissions:
@@ -76,6 +85,7 @@ env:
 jobs:
   unit:
     name: Unit (Thrift generation, go vet, go test)
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -101,6 +111,7 @@ jobs:
   # keeps them out of `unit`. The last group takes whatever the others do not, so no new test is left out.
   sim-acceptance:
     name: Acceptance on the simulated chains (${{ matrix.group }})
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -149,6 +160,7 @@ jobs:
 
   claim-page:
     name: Claim page (node --test, vendored ethers)
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -164,6 +176,7 @@ jobs:
 
   tx-vectors:
     name: Credits transaction vectors (regenerate and diff)
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -191,6 +204,7 @@ jobs:
 
   vault-abi:
     name: Vault ABI (regenerate and diff)
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -210,6 +224,7 @@ jobs:
   # the relayer against the real vault on a local Anvil (plan Task 37): no public RPC, fixed test keys
   anvil:
     name: Vault round trips, pause gas and call traces on Anvil
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -244,6 +259,7 @@ jobs:
   # relayer's Credits client against the harness node; one executor (plan Task 38)
   harness-node:
     name: Harness node, RPC proxy (executor, Anvil)
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -319,6 +335,7 @@ jobs:
   # an OS user of its own (plan Task 38, relayer/e2e); everything local, fixed test keys
   e2e-smoke:
     name: End-to-end smoke (3 relayers, one executor, ${{ matrix.build }} build)
+    if: ${{ !inputs.stress }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -920,3 +937,57 @@ jobs:
           name: replay-histories-${{ github.run_id }}
           path: ${{ runner.temp }}/replay/*.json
           if-no-files-found: ignore
+
+  # The stress tests on the simulated chains (relayer/internal/acceptance/chaos_test.go, life_test.go, bigstore_test.go),
+  # on a dispatch only. A failure names its seed; CHAOS_SEED repeats it on any machine.
+  stress:
+    name: Stress (${{ inputs.stress }}, part ${{ matrix.part }})
+    if: github.event_name == 'workflow_dispatch' && inputs.stress != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        part: ${{ fromJSON(startsWith(inputs.stress, 'chaos') && '[0, 1, 2, 3]' || startsWith(inputs.stress, 'life') && '[0, 1]' || '[0]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: relayer/go.sum
+
+      # Ubuntu 24.04 ships thrift 0.19.0; make gen checks the version
+      - name: Thrift compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq thrift-compiler
+
+      - name: Stress
+        env:
+          TMPDIR: ${{ inputs.stress != 'store' && '/dev/shm' || '' }}
+          STRESS: ${{ inputs.stress }}
+          SEED: ${{ inputs.stress_seed }}
+          PART: ${{ matrix.part }}
+        run: |
+          make -C relayer gen
+          cd relayer
+          go test -c -tags 'faults acceptance' -o "$RUNNER_TEMP/stress.test" ./internal/acceptance
+          cd internal/acceptance
+          case "$STRESS" in
+            chaos)    export CHAOS_SEEDS=60 CHAOS_SEED=$((SEED + PART * 60)) run=TestChaos ;;
+            chaos-16) export CHAOS_N=16 CHAOS_SEEDS=12 CHAOS_SEED=$((SEED + PART * 12)) run=TestChaos ;;
+            life)     export LIFE_DAYS=180 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            life-16)  export LIFE_DAYS=60 LIFE_N=16 LIFE_SEED=$((SEED + PART)) run=TestLife ;;
+            store)    export STORE_RECORDS=1000000 run=TestLargeStore ;;
+          esac
+          set -o pipefail
+          "$RUNNER_TEMP/stress.test" -test.run "^$run\$" -test.v -test.parallel 4 -test.timeout 340m 2>&1 \
+            | tee "$RUNNER_TEMP/stress.log" | grep -vE '^ +chaos_test.go:[0-9]+: (round|relayer) '
+
+      - name: Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-${{ inputs.stress }}-${{ inputs.stress_seed }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/stress.log
+          retention-days: 7

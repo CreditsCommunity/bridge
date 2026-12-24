@@ -347,6 +347,20 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	if err := upTo(start + 60_000); err != nil {
 		return "", err
 	}
+	// what is left of the genesis' ask is at its price, and the band has left it behind: after 3 days without a trade of
+	// 100 CS the reference falls 5 % a day, and from the seventh day the ceiling is below that price, so no slice buys. A
+	// seller asks again at the reference, where the conversion below trades too and holds it
+	market, err := e.Ten.Exchange.Market(ctx)
+	if err != nil {
+		return "", err
+	}
+	seller := harness.TestWallet("seller")
+	if err := e.Credits.Transfer(ctx, e.Master, seller.Public(), 600*cs); err != nil {
+		return "", err
+	}
+	if err := e.Ask(ctx, seller, 500*cs, market.Ref.String()); err != nil {
+		return "", err
+	}
 	user := harness.TestWallet("user")
 	id, err := e.DepositUSDC(ctx, harness.TestUser("depositor"), deposit, user.Public(), 30_000)
 	if err != nil {

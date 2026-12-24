@@ -27,3 +27,21 @@ func TestPaidOut(t *testing.T) {
 		}
 	}
 }
+
+// A bond is given back whole: what the member had before it left, which is Bonds' bondAmount, still held at BondClear.
+// The amount is the variant's (1,000 CS here, 100,000 in the release), so no constant is written.
+func TestWholeBond(t *testing.T) {
+	const amount = 1_000_000_000
+	if err := wholeBond(amount, amount, amount); err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{
+		"nothing read before the leave": wholeBond(0, 0, amount),
+		"not bondAmount":                wholeBond(amount/2, amount/2, amount),
+		"less at BondClear":             wholeBond(amount, amount-1, amount),
+	} {
+		if err == nil {
+			t.Error(name, "passes")
+		}
+	}
+}

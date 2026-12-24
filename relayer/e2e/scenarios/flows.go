@@ -58,10 +58,19 @@ func votesFlows(e *harness.Env) []Scenario {
 func releaseFlows(e *harness.Env) []Scenario {
 	// e is nil while the list is only asked for (relayer-e2e checks the suite's name so)
 	i := func() int { return len(e.Relayers) - 1 }
+	// the bond as the member had it before it left
+	var had units.CS
 	return []Scenario{
 		named(smoke(e), "genesis"),
-		{"leave", func(ctx context.Context) (string, error) { return leave(ctx, e, i()) }},
-		{"bond-release", func(ctx context.Context) (string, error) { return bondRelease(ctx, e, i()) }},
+		{"leave", func(ctx context.Context) (string, error) {
+			b, _, err := e.Ten.Bonds.Bond(ctx, e.NodeWallet(i()))
+			if err != nil {
+				return "", err
+			}
+			had = b.BondCS
+			return leave(ctx, e, i())
+		}},
+		{"bond-release", func(ctx context.Context) (string, error) { return bondRelease(ctx, e, i(), had) }},
 		{"certificate-types", func(ctx context.Context) (string, error) { return types(ctx, e, "release") }},
 	}
 }
@@ -347,6 +356,20 @@ func epoch(ctx context.Context, e *harness.Env) (string, error) {
 	if err := upTo(start + 60_000); err != nil {
 		return "", err
 	}
+	// what is left of the genesis' ask is at its price, and the band has left it behind: after 3 days without a trade of
+	// 100 CS the reference falls 5 % a day, and from the seventh day the ceiling is below that price, so no slice buys. A
+	// seller asks again at the reference, where the conversion below trades too and holds it
+	market, err := e.Ten.Exchange.Market(ctx)
+	if err != nil {
+		return "", err
+	}
+	seller := harness.TestWallet("seller")
+	if err := e.Credits.Transfer(ctx, e.Master, seller.Public(), 600*cs); err != nil {
+		return "", err
+	}
+	if err := e.Ask(ctx, seller, 500*cs, market.Ref.String()); err != nil {
+		return "", err
+	}
 	user := harness.TestWallet("user")
 	id, err := e.DepositUSDC(ctx, harness.TestUser("depositor"), deposit, user.Public(), 30_000)
 	if err != nil {
@@ -481,8 +504,8 @@ func epochFlows(e *harness.Env) []Scenario {
 
 // bondRelease lives the 30 days after relayer i's exit, has its BondClear applied and takes the bond back: all of it to
 // its return wallet, the call's fee being the node wallet's.
-func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
-	const dayMs, bondCS = 86_400_000, units.CS(100_000_000_000)
+func bondRelease(ctx context.Context, e *harness.Env, i int, had units.CS) (string, error) {
+	const dayMs = 86_400_000
 	node := e.NodeWallet(i)
 	bond := func() (contracts.Bond, error) {
 		b, ok, err := e.Ten.Bonds.Bond(ctx, node)
@@ -518,8 +541,16 @@ func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
 	if err := waitApplied(ctx, e, 8*time.Minute, cert.BondClear); err != nil {
 		return "", err
 	}
-	if b.BondCS != bondCS {
-		return "", fmt.Errorf("the bond is %s CS, not %s", b.BondCS, bondCS)
+	params, err := e.Ten.Bonds.Params(ctx)
+	if err != nil {
+		return "", err
+	}
+	amount, err := units.ParseCS(params["bondAmount"])
+	if err != nil {
+		return "", err
+	}
+	if err := wholeBond(had, b.BondCS, amount); err != nil {
+		return "", err
 	}
 	before, err := e.Credits.Node.Balance(ctx, b.CsReturn)
 	if err != nil {
@@ -540,6 +571,16 @@ func bondRelease(ctx context.Context, e *harness.Env, i int) (string, error) {
 	}
 	return fmt.Sprintf("relayer %d's BondClear applied 30 days after its exit; withdraw-bond returned %s CS, to the "+
 		"unit, to its return wallet", i+1, b.BondCS), nil
+}
+
+// wholeBond is why the bond held at BondClear is not the whole one: had is what the member had before it left, which is
+// Bonds' bondAmount.
+func wholeBond(had, held, amount units.CS) error {
+	if had != amount || held != had {
+		return fmt.Errorf("the member had a bond of %s CS before it left and Bonds holds %s; bondAmount is %s", had,
+			held, amount)
+	}
+	return nil
 }
 
 // books wants what the suite leaves behind to agree: the nine copies at Registry's set, the csUSDC in circulation and

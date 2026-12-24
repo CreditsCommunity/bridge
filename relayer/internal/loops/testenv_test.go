@@ -125,7 +125,8 @@ func (e *env) start(t *testing.T) {
 	cfg.Contracts.Rewards = base58.Encode(rewards[:])
 	cfg.Polygon.ChainID = w.ChainID()
 	cfg.Polygon.Vault = w.VaultAddress().Hex()
-	cfg.Polygon.VaultDeployBlock = deployBlock
+	// the simulated vault answers for the hours before the world's start too: it was deployed two hours before
+	cfg.Polygon.VaultDeployBlock = deployBlock - 3600
 	cfg.Polygon.LogWindow = 5000
 	e.L = &loops.Env{
 		Self: loops.SelfInfo{NodeWallet: id.NodeWallet, Signer: id.Signer.Address()},

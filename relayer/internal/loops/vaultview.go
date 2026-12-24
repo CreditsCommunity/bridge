@@ -31,7 +31,7 @@ func VaultViewStep(ctx context.Context, e *Env) error {
 		return nil
 	}
 	values, err := e.vaultAt(ctx, hour)
-	if errors.Is(err, evm.ErrNotFinal) {
+	if errors.Is(err, evm.ErrNotFinal) || errors.Is(err, errNoVaultYet) {
 		return nil
 	}
 	if err != nil {
@@ -61,12 +61,20 @@ func VaultViewStep(ctx context.Context, e *Env) error {
 	return e.Store.SetIntentState(key, store.IntentDone)
 }
 
-// vaultAt is the vault at the start of hour; it wraps evm.ErrNotFinal while the finalized block is before it.
+// errNoVaultYet is an hour that began before the block the vault was deployed in (polygon.vault_deploy_block): there
+// is no vault to read, ever, and nothing is signed for it. It is no disagreement of the sources.
+var errNoVaultYet = errors.New("loops: the hour began before the vault was deployed")
+
+// vaultAt is the vault at the start of hour; it wraps evm.ErrNotFinal while the finalized block is before it, and is
+// errNoVaultYet for an hour before the vault.
 func (e *Env) vaultAt(ctx context.Context, hour uint64) (cert.VaultValues, error) {
 	var none cert.VaultValues
 	h, err := e.Polygon.HeaderAtOrBefore(ctx, uint64(period.HourStartMs(hour)/1000), e.Finalized)
 	if err != nil {
 		return none, e.evmError(err)
+	}
+	if h.Number.Uint64() < e.Cfg.Polygon.VaultDeployBlock {
+		return none, errNoVaultYet
 	}
 	v, err := e.Vault.Values(ctx, h.Number.Uint64())
 	if err != nil {

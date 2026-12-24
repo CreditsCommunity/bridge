@@ -207,6 +207,13 @@ func (e *Env) VaultNonce(ctx context.Context) (uint64, error) {
 	return n, err
 }
 
+// VaultSigners is the vault's signer set.
+func (e *Env) VaultSigners(ctx context.Context) ([]common.Address, error) {
+	var out []common.Address
+	err := e.Anvil.view(ctx, e.vaultABI, e.Vault, &out, "signers")
+	return out, err
+}
+
 // VaultUserUsdc is what the vault holds for users, in USDC units.
 func (e *Env) VaultUserUsdc(ctx context.Context) (*big.Int, error) {
 	n := new(big.Int)

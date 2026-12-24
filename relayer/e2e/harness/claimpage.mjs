@@ -48,4 +48,6 @@ for (;;) {
   if (Date.now() > until) throw new Error(`no receipt of ${hash}`);
   await new Promise((done) => setTimeout(done, 500));
 }
-console.log(JSON.stringify({ outcome: got.outcome, signatures: got.have, need: got.need }));
+console.log(JSON.stringify({
+  outcome: got.outcome, signatures: got.sigs.length, need: got.need, answered: got.answered,
+}));

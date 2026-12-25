@@ -661,3 +661,80 @@ func TestAppliedOrderInTheMiddleOfAPageIsFound(t *testing.T) {
 	e.L.Ten.Token = appliedKey{e.L.Ten.Token, "5"}
 	c.pausedFor(t, e, "order-differs")
 }
+
+// countedBurns counts the burn requests WithdrawalStep reads one by one, and the pages it reads.
+type countedBurns struct {
+	contracts.Token
+	pages, singles *int
+}
+
+func (c countedBurns) BurnsFrom(ctx context.Context, id uint64, n int) ([]contracts.BurnRecord, error) {
+	if calledBy(".WithdrawalStep") {
+		*c.pages++
+	}
+	return c.Token.BurnsFrom(ctx, id, n)
+}
+
+func (c countedBurns) Burn(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+	if calledBy(".WithdrawalStep") {
+		*c.singles++
+	}
+	return c.Token.Burn(ctx, id)
+}
+
+func recordedBurns(t *testing.T, n int) (*wcluster, []uint64) {
+	t.Helper()
+	c := newWithdrawals(t, 3, 1000*usd)
+	var ids []uint64
+	for range n {
+		ids = append(ids, c.burn(t, 10*usd))
+		c.record(t, ids[len(ids)-1])
+	}
+	return c, ids
+}
+
+// WithdrawalStep reads the requests of its records by pages.
+func TestWithdrawalRequestsReadByPage(t *testing.T) {
+	t.Parallel()
+	c, ids := recordedBurns(t, 4)
+	e := c.Envs[0]
+	var pages, singles int
+	e.L.Ten.Token = countedBurns{e.L.Ten.Token, &pages, &singles}
+	c.sign(t, e)
+	for _, id := range ids {
+		if !e.claimed(t, id) {
+			t.Fatal("not signed", id, e.L.Alarms)
+		}
+	}
+	if pages == 0 || singles != 0 {
+		t.Fatalf("%d pages, %d single reads", pages, singles)
+	}
+}
+
+func TestWithdrawalDiffersInTheMiddleOfAPage(t *testing.T) {
+	t.Parallel()
+	c, ids := recordedBurns(t, 4)
+	e := c.Envs[0]
+	e.L.Ten.Token = otherAmount{e.L.Ten.Token, ids[2]}
+	c.sign(t, e)
+	if !e.claimed(t, ids[1]) || e.claimed(t, ids[2]) || !e.alarm(loops.AlarmBurnDiffers) {
+		t.Fatal(e.L.Alarms)
+	}
+}
+
+func TestUnreadableBurnHidesNoWithdrawal(t *testing.T) {
+	t.Parallel()
+	c, ids := recordedBurns(t, 4)
+	e := c.Envs[0]
+	e.L.Ten.Token = oneUnreadable{Token: e.L.Ten.Token, burns: map[uint64]bool{ids[3]: true}}
+	for range 2 {
+		e.refresh(t)
+		_ = loops.WithdrawalStep(ctx, e.L)
+		c.W.AdvanceCreditsBlocks(10)
+	}
+	for _, id := range ids[:3] {
+		if !e.claimed(t, id) {
+			t.Fatal("not signed", id, e.L.Alarms)
+		}
+	}
+}

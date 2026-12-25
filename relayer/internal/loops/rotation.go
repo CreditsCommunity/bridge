@@ -193,10 +193,10 @@ func (e *Env) resignClaims(ctx context.Context, next uint64, over func() bool) e
 	var errs []error
 	var again []uint64
 	buckets := map[uint64][]contracts.Withdrawal{}
-	n := 0
+	n, requests := 0, e.burnPages()
 	for ; n < len(e.resign) && (n == 0 || !over()); n++ {
 		id := e.resign[n]
-		done, err := e.resignClaim(ctx, id, next, buckets, over)
+		done, err := e.resignClaim(ctx, requests, id, next, buckets, over)
 		if err = ignoreWait(err); err != nil {
 			errs = append(errs, err)
 		}
@@ -209,7 +209,8 @@ func (e *Env) resignClaims(ctx context.Context, next uint64, over func() bool) e
 }
 
 // resignClaim signs the stored claim of id again; buckets are those already proven in this step.
-func (e *Env) resignClaim(ctx context.Context, id, next uint64, buckets map[uint64][]contracts.Withdrawal,
+func (e *Env) resignClaim(ctx context.Context, requests *paged[contracts.BurnRecord], id, next uint64,
+	buckets map[uint64][]contracts.Withdrawal,
 	over func() bool) (done bool, err error) {
 	if done, err := e.myClaimFile(id); done || err != nil {
 		return done, err
@@ -253,13 +254,13 @@ func (e *Env) resignClaim(ctx context.Context, id, next uint64, buckets map[uint
 			}
 			seq = seqs[0]
 		}
-		if done, err = e.withdrawal(ctx, w, seq); done && err == nil {
+		if done, err = e.withdrawal(ctx, requests, w, seq); done && err == nil {
 			err = e.Store.DeleteReport(seenWithdrawal(id))
 		}
 		return done, err
 	}
 	// compacted: proven by its bucket's root, as a first signature. withdrawal refuses it if the stored claim is another
-	if done, err = e.oldWithdrawal(ctx, id, buckets, over); !done && err == nil {
+	if done, err = e.oldWithdrawal(ctx, requests, id, buckets, over); !done && err == nil {
 		e.log().Info("signing a stored claim again waits", "withdrawalId", id,
 			"why", "its root is not proven yet, or a pause holds it back")
 	}

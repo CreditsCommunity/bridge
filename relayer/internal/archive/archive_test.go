@@ -21,9 +21,11 @@ type liveToken struct {
 	w *world
 }
 
+// pick is a list getter as the contracts answer it: the kept records among the ids id to id+n-1 (n at most 100), not
+// the next n kept ones (Token's from, Exchange's getDebitsFrom).
 func pick[T any](all []T, id uint64, n int, idOf func(T) uint64) (out []T) {
 	for _, r := range all {
-		if idOf(r) >= id && len(out) < n {
+		if idOf(r) >= id && idOf(r)-id < uint64(min(n, 100)) {
 			out = append(out, r)
 		}
 	}

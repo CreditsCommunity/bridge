@@ -285,9 +285,11 @@ def tally(p, b, env):
     # 1,024 fake voters hold the table until the relayers attest them false: then a newcomer takes the slot of one
     env.clock.advance(days=1)
     p.ask("the 1,025th voter a day later, no new list", cm.key("beyond-voter"), "registerVoter", want="limit: voters")
-    for i in range(7):
-        p.ask("64 voters attested false", ms[i].node, "submitVoters", cm.L(today + 1), cm.I(0), cm.S(b.chunk(0, "0")[0]), cm.S(te.VERSION),
-              quiet=i < 6)
+    for i in range(33):                                    # a negative outcome needs more than half of the 64, not T (spec 3.1)
+        p.ask(f"64 voters attested false, relayer {i + 1}", ms[i].node, "submitVoters", cm.L(today + 1), cm.I(0), cm.S(b.chunk(0, "0")[0]),
+              cm.S(te.VERSION), quiet=i not in (6, 31, 32), want="ok accepted" if i == 32 else "ok pending")
+        if i == 31:
+            p.ask("the 1,025th voter after 32 of 64", cm.key("beyond-voter"), "registerVoter", want="limit: voters")
     p.ask("the 1,025th voter after it", cm.key("beyond-voter"), "registerVoter", want="ok")
 
 

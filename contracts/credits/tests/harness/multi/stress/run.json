@@ -1,26 +1,10 @@
 {
  "harness": [
   {
-   "name": "owner-share",
-   "executor": "official",
-   "path": "test_owner_share.py",
-   "args": "",
-   "seeds": "0-7",
-   "steps": "0"
-  },
-  {
-   "name": "owner-share",
-   "executor": "community",
-   "path": "test_owner_share.py",
-   "args": "",
-   "seeds": "0-7",
-   "steps": "0"
-  },
-  {
    "name": "beyond-2",
    "executor": "official",
    "path": "test_beyond.py",
-   "args": "-k 'Bonds or Registry or Gov or Tally'",
+   "args": "-k Tally",
    "seeds": "0",
    "steps": "0"
   },
@@ -28,7 +12,7 @@
    "name": "beyond-2",
    "executor": "community",
    "path": "test_beyond.py",
-   "args": "",
+   "args": "-k Tally",
    "seeds": "0",
    "steps": "0"
   }

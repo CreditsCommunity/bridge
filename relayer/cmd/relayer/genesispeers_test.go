@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,6 +96,9 @@ func hourBefore(v *cert.GenesisValues, _ *[]cert.Member) { v.T0 -= hourMs }
 // signs runs genesis-sign, which must publish the genesis of hash.
 func (r *rig) signs(t *testing.T, hash string, args ...string) string {
 	t.Helper()
+	if !slices.Contains(args, "-t0") {
+		args = append(args, "-t0", thisHour(r.w))
+	}
 	out, err := r.run("genesis-sign", append(append(genesisArgs(r.w), "-yes"), args...)...)
 	must(t, err)
 	if f, ok := r.published(t); !ok || f.StructHash != hash {
@@ -120,7 +124,7 @@ func TestGenesisSignTakesTheT0OfTheFirst(t *testing.T) {
 	t.Parallel()
 	w := activated(t, 3, []int{0, 1, 2})
 	first, second := newRig(t, w, 0), newRig(t, w, 1)
-	_, err := first.run("genesis-sign", append(genesisArgs(w), "-yes")...)
+	_, err := first.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", thisHour(w))...)
 	must(t, err)
 	f, _ := first.published(t)
 	t0 := hourOf(w)
@@ -137,7 +141,13 @@ func TestGenesisSignTakesTheT0OfTheFirst(t *testing.T) {
 	if out := second.out.String(); strings.Count(out, "genesis hash: 0x") != 1 || strings.Contains(out, "Type \"sign\"") {
 		t.Fatal(out)
 	}
-	out := second.signs(t, f.StructHash)
+	// without one, and asked, the t0 of the first is taken
+	second.op.in = strings.NewReader("sign\n")
+	out, err := second.run("genesis-sign", genesisArgs(w)...)
+	must(t, err)
+	if g, ok := second.published(t); !ok || g.StructHash != f.StructHash {
+		t.Fatal("not the genesis of the first", ok, out)
+	}
 	if !strings.Contains(out, "t0 "+strconv.FormatUint(t0, 10)) || !strings.Contains(out, node(w, 0)) {
 		t.Fatal("the t0 taken is not said:", out)
 	}
@@ -162,7 +172,7 @@ func TestGenesisSignRefusesAnotherOfAFounder(t *testing.T) {
 			r := newRig(t, w, 0)
 			theirs := founderSigns(t, w, 1, nil, c.change)
 			ours := founderSigns(t, w, 2, nil, same)
-			r.signsNothing(t, append(genesisArgs(w), "-yes"), theirs, ours, c.field, node(w, 1), nameHash)
+			r.signsNothing(t, append(genesisArgs(w), "-yes", "-t0", thisHour(w)), theirs, ours, c.field, node(w, 1), nameHash)
 		})
 	}
 }
@@ -225,8 +235,8 @@ func TestGenesisSignGoesPastAHostileFounder(t *testing.T) {
 			r := newRig(t, w, 0)
 			theirs := founderSigns(t, w, 1, nil, change)
 			good := founderSigns(t, w, 2, nil, same)
-			args := append(genesisArgs(w), "-yes")
-			r.signsNothing(t, append(args, "-t0", strconv.FormatUint(hourOf(w), 10)), theirs, good)
+			args := append(genesisArgs(w), "-yes", "-t0", strconv.FormatUint(hourOf(w), 10))
+			r.signsNothing(t, args, theirs, good)
 			// the flag names one hash, not any
 			r.signsNothing(t, append(args, nameHash, "0x"+strings.Repeat("11", 32)), "not the one named")
 			r.signsNothing(t, append(args, nameHash, "yes"), nameHash)
@@ -254,8 +264,8 @@ func TestGenesisSignTakesNoImpossibleT0(t *testing.T) {
 			ours := w.GenesisFact()
 			hash := ours.StructHash(w.Bridge())
 			theirs := founderSigns(t, w, 1, nil, change)
-			args := append(genesisArgs(w), "-yes")
-			r.signsNothing(t, args, theirs, hexutil.Encode(hash[:]), "t0")
+			r.op.in = strings.NewReader("sign\n")
+			r.signsNothing(t, genesisArgs(w), theirs, hexutil.Encode(hash[:]), "t0")
 			r.signs(t, hexutil.Encode(hash[:]), nameHash, hexutil.Encode(hash[:]))
 		})
 	}

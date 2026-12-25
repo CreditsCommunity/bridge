@@ -480,6 +480,9 @@ func genesisArgs(w *sim.World) []string {
 	return append(args, "-vault", w.VaultAddress().Hex(), "-conservative-price", "0.1")
 }
 
+// thisHour is the t0 the founders of w agree on.
+func thisHour(w *sim.World) string { return strconv.FormatInt(w.NowMs()/3_600_000*3_600_000, 10) }
+
 // activated is a world where the identities ids applied and activateBootstrap recorded them as set 0.
 func activated(t *testing.T, relayers int, ids []int) *sim.World {
 	t.Helper()
@@ -517,7 +520,7 @@ func TestGenesisSetMustEqualVault(t *testing.T) {
 	// the vault holds four signers, Registry's set 0 three
 	w := activated(t, 4, []int{0, 1, 2})
 	r := newRig(t, w, 0)
-	_, err := r.run("genesis-sign", append(genesisArgs(w), "-yes")...)
+	_, err := r.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", thisHour(w))...)
 	if err == nil || !strings.Contains(err.Error(), "vault") {
 		t.Fatal(err)
 	}
@@ -565,14 +568,14 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 	}
 	// a node behind the clock: t0 would be another hour's
 	r.op.now = func() time.Time { return w.Clock.Now().Add(5 * time.Minute) }
-	if _, err = r.run("genesis-sign", append(genesisArgs(w), "-yes")...); err == nil || !strings.Contains(err.Error(), "sync") {
+	if _, err = r.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", thisHour(w))...); err == nil || !strings.Contains(err.Error(), "sync") {
 		t.Fatal(err)
 	}
 	r.op.now = w.Clock.Now
 	// a flag that differs from the configuration
 	bridge := w.Bridge()
 	r.cfg.Contracts.Gov = base58.Encode(bridge[:])
-	if _, err = r.run("genesis-sign", append(genesisArgs(w), "-yes")...); err == nil || !strings.Contains(err.Error(), "differs") {
+	if _, err = r.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", thisHour(w))...); err == nil || !strings.Contains(err.Error(), "differs") {
 		t.Fatal(err)
 	}
 	r.cfg.Contracts.Gov = ""
@@ -590,7 +593,7 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 	}
 	// later the same day: the signed genesis is kept, with its t0
 	w.Advance(3 * time.Hour)
-	_, err = r.run("genesis-sign", append(genesisArgs(w), "-yes")...)
+	_, err = r.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", t0)...)
 	must(t, err)
 	if again, _ := published(); again != f {
 		t.Fatal("another genesis")
@@ -598,7 +601,7 @@ func TestGenesisSignShowsAllAndAsks(t *testing.T) {
 	// another price is another genesis
 	args := genesisArgs(w)
 	args[len(args)-1] = "0.2"
-	if _, err = r.run("genesis-sign", append(args, "-yes")...); err == nil || !strings.Contains(err.Error(), "already") {
+	if _, err = r.run("genesis-sign", append(args, "-yes", "-t0", t0)...); err == nil || !strings.Contains(err.Error(), "already") {
 		t.Fatal(err)
 	}
 	// the second founder signs the first one's t0
@@ -616,7 +619,7 @@ func TestGenesisSignNeedsOwnNodeWallet(t *testing.T) {
 	w := activated(t, 3, []int{0, 1, 2})
 	r := newRig(t, w, 0)
 	keyFile(t, r.cfg.Credits.NodeKeyFile, base58.Encode(ed25519.NewKeyFromSeed(secret("node", 9))))
-	_, err := r.run("genesis-sign", append(genesisArgs(w), "-yes")...)
+	_, err := r.run("genesis-sign", append(genesisArgs(w), "-yes", "-t0", thisHour(w))...)
 	if err == nil || !strings.Contains(err.Error(), "set 0") {
 		t.Fatal(err)
 	}
@@ -687,4 +690,13 @@ func TestSubmitterCalldata(t *testing.T) {
 		got.Data != hexutil.Encode(evm.SetSubmitterCalldata(r.id().Submitter.Address())) {
 		t.Fatal(out)
 	}
+}
+
+// Review F4-7: two founders who run genesis-sign -yes on the two sides of an hour, neither with -t0, would sign two
+// geneses that differ in t0 alone.
+func TestGenesisSignYesNeedsT0(t *testing.T) {
+	t.Parallel()
+	w := activated(t, 3, []int{0, 1, 2})
+	r := newRig(t, w, 0)
+	r.signsNothing(t, append(genesisArgs(w), "-yes"), "-yes needs -t0", "agree on one t0")
 }

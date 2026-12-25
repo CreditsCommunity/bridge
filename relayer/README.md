@@ -1137,8 +1137,10 @@ Notes:
 - **A genesis is signed once, so all must sign the same one.** Before it signs, `genesis-sign` reads
   `certs/Genesis/0.json` of the other founders (`relayer.founders`, or set 0 without a list) at the URLs of their
   applications in Registry, and counts a file only with that founder's own signature.
-  - Without `-t0` it takes the `t0` of the genesis found there and says so; the first founder to sign takes the current
-    hour. The others run it once the first one's file can be read at its URL.
+  - Agree on one `t0` (a full hour, in ms) before anybody signs, and give it to all with `-t0`: `-yes` is refused
+    without it, because two founders who sign on the two sides of an hour would sign two geneses that differ in `t0`
+    alone. Without `-t0`, and asked for `sign`, it takes the `t0` of the genesis found there and says so; the first
+    founder to sign takes the current hour.
   - If a founder published another genesis it refuses, also with `-yes`, and shows both hashes and the fields that
     differ. Find out with the other founders which one is right before anybody else signs.
   - A founder that has published none, or whose file cannot be read, is named and does not stop it: compare the hash

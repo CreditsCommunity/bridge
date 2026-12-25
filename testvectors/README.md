@@ -7,6 +7,7 @@ Consumed by the Polygon `UsdcVault` tests, the Java Credits contract and the Go 
 | `eip712.json` | USDC vault plan | `cd contracts/evm && forge script script/GenVectors.s.sol` |
 | `bind.json` | Credits contract plan | `python3 contracts/credits/tests/harness/eip712.py bind-vectors > testvectors/bind.json` |
 | `certs.json` | Credits split plan (Task 6) | `python3 tools/vectors/gen_certs.py > testvectors/certs.json` |
+| `parking.json` | Token's parked balances (spec §5.5.2) | `python3 tools/vectors/gen_parking.py > testvectors/parking.json` |
 | `fees.txt` | bridge fee of 0.5 % with a minimum (spec §11) | written once by hand from an independent reference (`certs.mint_order`'s rule); Java `FeeTest` of token and mint, Go `sim/fees_test.go` |
 
 Check any file with `python -I tools/vectors/verify_eip712.py <file>` (needs `tools/vectors/requirements.txt`, eth-account 0.13.4).
@@ -39,3 +40,18 @@ The schema above, with:
 `acc` (`0x` + 64 hex, big-endian: `Σ keccak256(keccak256(channel) ‖ keccak256(key) ‖ recordHash) mod 2^256`) and
 `wraps` (the sum of the terms reached 2^256). Made by `certs.acc` in `gen_certs.py`; the Java `Chan` must match
 (`ChanTest.testAccMatchesPython`).
+
+## `parking.json` (format 1): Token's parked balances
+
+One parking of 256 rows and two balances taken back, one after the other (spec §5.5.2 "Parking"). Integers are decimal
+strings, bytes `0x` lowercase hex. `gen_parking.py` is written from the spec, not from the contract.
+
+- `ledger[]`: Token's rows before the parking, sorted by key: `key` (the 32 raw bytes), `wallet` (base58), `units` (10⁻⁶ csUSDC),
+  `amount` (the same as text). It holds rows that must stay: `EXCHANGE` (the zero key), exactly 1 csUSDC, a small
+  row whose owner gave an allowance (`allowanceOwners[]`), and 24 of 40 equal rows on which the cut falls.
+- `rows[]`: the 256 parked rows, in the order of the leaves (by raw key); the position is the index.
+- `parked`: their sum in units. `root`: the bucket's root. `bucketRows`: 256.
+- `proofs[]`: two take-backs, in this order: `index`, the row, `leaf` = `keccak256(key32 ‖ units8)` (40 bytes, the amount as **8** bytes
+  big-endian), `path` (the 8 siblings, bottom first, as `unpark` takes it), `rootBefore`, `rootAfter` (the leaf is 32 zero
+  bytes). `rootAfter` of the first is `rootBefore` of the second.
+- `stalePath`: the second one's path as it was before the first take-back. It must be refused after it.

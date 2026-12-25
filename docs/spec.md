@@ -1,6 +1,6 @@
 # USDC bridge for Credits: specification
 
-Status: draft, revision 9.18 (2026-12-25, the fixes of the second full review in the contracts and the vault; revision 9.17, 2026-12-25: what the stress tests of the relayer changed: a turn begins when the target can take the certificate, and the payees of an epoch are read on its first day and signed when the relayer may sign, §7.10, §5.9.4; revision 9.16, 2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
+Status: draft, revision 9.19 (2026-12-25, owner: several certificates in one call, the parking of small balances in Token, and the relayer's money lane, §5.4, §5.5.2, §7.5, §7.10; revision 9.18, 2026-12-25: the fixes of the second full review in the contracts and the vault; revision 9.17, 2026-12-25: what the stress tests of the relayer changed: a turn begins when the target can take the certificate, and the payees of an epoch are read on its first day and signed when the relayer may sign, §7.10, §5.9.4; revision 9.16, 2026-12-24, owner: the bridge fee is 0.5 % of the amount with a minimum of 0.05 csUSDC on every deposit and withdrawal, the rate a new parameter `bridgeFeeRate`, and Token's bound of a mint order's fee follows it; revision 9.15, 2026-12-24: a queued claim of the vault whose payout fails is set aside and any entry is paid by its index, §6.3, and the deposit fee at launch is 0.1 POL, §11; revision 9.14, 2026-12-24: the node owner gets at least 50 % of a relayer's reward; revision 9.13: what a relayer signs again after it rotated its key, §7.4 and §7.8; revision 9.12, 2026-12-23: what building the relayer changed, below; revision 9.11, 2026-12-22: the Registry displacement rule that closes final-review I-4, with a stated limit, and the Rewards clamp of `done` to `expected`; revision 9.10, 2026-12-21: the final review's fixes, below; revision 9.9: what the implementation of the split plan changed; nine Credits contracts from revision 9.6, ten since revision 9.9). Revision 9 (2026-12-10) made the Credits
 side seven contracts coordinated by relayer certificates, decision D25, because the node refuses any transaction above 100 KiB and the single contract is
 about 300 KB of byte code; folds in decision D24 and every SPEC-AMEND ruling of the Credits contract build,
 Tasks 1–19), after the security review in
@@ -70,6 +70,7 @@ are for rewards and returned asks; **I-3** a `reimburse` entry is paid in full o
 
 | Rev | Date | Change |
 |---|---|---|
+| 9.19 | 2026-12-25 | Speed and holders (owner, 2026-12-25). **Batches** (§5.4): `relayMany` in Token (`MintOrder`), Custody (`Burn`) and Exchange (`ExchangeCredit`), `mintMany` and `reportMany` in Mint: up to 16 certificates in one call, each signed as before, one answer for each. No certificate, threshold, window or channel changes. New getters `getCertsDone` (Token, Mint, Custody, Exchange) and `getMintsFrom` (Mint). **Parking** (§5.5.2): near `HOLDER_CAP` Token moves the 256 smallest balances below 1 csUSDC into a Merkle root; `unpark` gives them back; `getParked`, `getParkedInfo`; `getAccounts` gains `parked`, and I5 with it. **Relayer** (§7.5, §7.10): the money lane and its gate, turns by groups of 16 ids, every collected signature sent with a mint, fixed turns for `deliverCs`. Limits in §3.3 items 42 to 44 |
 | 9.18 | 2026-12-25 | Second full review, contracts and vault. **Vault** (§6): nothing in the queue is set aside while USDC refuses every transfer of the vault (`TokenRefusesAll`); small claims go on during a pause whatever waits in the queue; a `kind 1` target gets 1,000,000 gas. **Exchange** (§5.7): undeliverable claims give way from 768 on; purchases use at most 150,000 of the daily window of 200,000, the rest is for conversions; `register()`. **Token**: `register()` runs the lazy work; a second migration is skipped. **Rewards** (§5.9.4): an epoch is split with the `ownerShare` in force when it ended; what the payees do not get (below the floor, or no `Payees` list) returns to the pot, not to the operator (to be confirmed by the owner). **Bonds**: every lowering of `bondAmount` starts its 30 days anew; a whole bond paid at once finds a place. **Registry**: a `Slashed` applies in every status. Limits stated in §3.3 items 40 to 42 |
 | 9.17 | 2026-12-25 | What the stress tests of the relayer changed; no contract changes. **Turns** (§7.10): a relayer's turn for a certificate begins when the target can take it (the id before it applied on a strict channel, the window open, no pause), not when the certificate got its signatures: under load the turns ran out while a certificate was queued, every relayer sent it at the same moment, and all but one were refused and paid (56 % of the `Burn` relays measured). On a strict channel the turn order is shared by runs of 16 consecutive ids. **Payees** (§5.9.4): the lists are still read only on the first day of the epoch, and are the same; a relayer that may not sign on that day (its watchdog has not passed) keeps them and signs them when it may, until the end of the next epoch. Before, it signed none, and a member whose list stayed below `T` lost the epoch for all its delegators. Relayer software only: the head of the node is read again in a slow cycle and vouches for no block above the one the cycle began with; a step that is cut keeps its place; the restart checks pass over what an earlier start found settled; a signature made with a former key stays until a target holds the new one. |
 | 9.16 | 2026-12-24 | Owner decision: the bridge fee, flat 0.05 csUSDC before, is `max(bridgeFee, floor(amount × bridgeFeeRate))` on every deposit and withdrawal, never above the amount and none while blocked. New parameter `bridgeFeeRate` (0.005; vote 0 to 0.01; Token and Mint); `bridgeFee` stays as the minimum. Token's bound of a mint order's fee becomes 2 csUSDC + 1 % of the order (§5.5, §5.5b, §5.9.3, §8.1, §8.2, §8.4, §11, §16.1) |
@@ -817,7 +818,21 @@ threshold of relayers unable to steal (see [§3](#3-trust-model)).
    holders; mint orders and Exchange's debits are exempt (N1), so Token's state can grow beyond it, and a contract
    executor needs memory in proportion. **Before Token reaches 50,000 holders, a node should run the community
    executor or give its executor more heap than the 768 MB of the node packages** (measured with margin on the
-   stress runs of S1-4; relayers watch `holders` in Token's `getState`).
+   stress runs of S1-4; relayers watch `holders` in Token's `getState`). Since revision 9.19 the cheap way past the
+   cap is closed by parking ([§5.5.2](#552-ledger-holders-and-the-exchange-account)): a row that parking cannot take
+   holds at least 1 csUSDC, or belongs to one of the at most 512 allowances. The advice to nodes stays.
+43. **A parked balance shows as 0** (revision 9.19). While Token is nearly full, the smallest balances below 1 csUSDC leave
+   the ledger. `balanceOf` then answers 0, in wallets and explorers too; only the bridge's own page shows the parked
+   amount. The owner loses nothing, but needs one call (`unpark`, one Credits fee) and a proof made from the list of
+   that parking. Token shows the last four lists, the relayers store and serve all of them, and anybody can rebuild
+   one from the chain's calls. While nobody serves the list the amount waits. Filling Token to that point costs an
+   attacker little, so small holders can be made to take this step. **The table of roots has a bound**: 8,192 parkings, about
+   two million balances. Filling it means leaving more than 20,000 csUSDC in balances of a cent and paying the fees of
+   making them; once it is full nothing more is parked, nobody's money is touched, and rows grow again as before
+   revision 9.19. Relayers alarm from 6,144 parkings on.
+44. **Batches help large groups less** (revision 9.19). A call reads at most 64 signatures. `Burn` and `ExchangeCredit`
+   need a majority, so a call takes 16 of them with 7 relayers, 7 with 16, 3 with 33 and one with 64: at 64 relayers
+   withdrawals again go one a transaction. `T` never exceeds 7, so a call always takes at least 9 mints or mint orders.
 
 The bound on the loss from (1) is the vault cap itself, spread over time by the daily cap and the
 24-hour delay (item 1). The vault cap is no longer bound to the bonds (D20; the former rule I18
@@ -1029,6 +1044,10 @@ size; the sizes of (A), (B), (D) and (E) are revision 9's estimates, the measure
   `getGenesis()`, `getSnapshot()`, `getParams()`, `getCertDone(type, key)` (whether a certificate
   was applied, or waits for its delay; on a channel target the answer set of [§7.11](#711-channel-checksums): `none`, `pending`, `applied`, `late`, `received`, `stale`) and `getChannels()` (its channel ends, [§7.11](#711-channel-checksums)).
   A change to these names or formats is a change to the relayer.
+- **`getCertsDone(String type, String keys)`** (revision 9.19; Token, Mint, Custody, Exchange): `keys` are 1 to 100
+  certificate keys joined by `,` (`limit` otherwise). It answers what `getCertDone(type, key)` answers for each, in
+  the same order, joined by `\n`. In Exchange `BandDay` is refused (`state`), so that this getter never reads the time and
+  works as a plain getter on a real node.
 - **Channel checksums** (owner decision 2026-12-11, [§7.11](#711-channel-checksums)). For every channel end
   of the channel table that a contract holds, it keeps a counter and an order-independent accumulator `acc =
   (acc + uint256(keccak256(channelId ‖ recordKey ‖ recordHash))) mod 2^256`: a source adds each record when it
@@ -1111,7 +1130,8 @@ never because another relayer or contract says so.
   signer address ascending, no duplicates, at most 64. A signature that does not recover, or recovers to a
   key that is not a member of the target's current copy (for `Genesis` and `BootstrapConditions`: of the
   set the rule names), is **ignored**; the fact applies only when the members' signatures reach the
-  threshold (`signature` otherwise) (L1). The submitter sends just enough signatures.
+  threshold (`signature` otherwise) (L1). The submitter sends just enough signatures (with a mint, every one it has
+  collected: [§7.10](#710-certificates-and-relays)).
 - `relay` answers `applied` or `pending <time>` (accepted, waiting for a delay), or throws `done`
   (already applied or superseded), `signature`, `cap` (a hard cap), `time`, `state` or `limit`.
 
@@ -1253,6 +1273,50 @@ decimals (the `fields` of a certificate carry 10⁻⁶ units; payloads carry dec
 `nodeWallet:done:expected,...` by key (Mint's lists the members of its copy first, then the other counted wallets, at most 64; Rewards accepts any order; final review minor 4); `Payees`: `wallet:amount,...` whole CS, by amount descending then key,
 ≤ 16; `Payout`: `wallet:ppb,...` by key; `Decision`: `key|value` as Gov's proposal text.
 
+**Several certificates in one call** (revision 9.19, owner). Certificates stay as they are, one fact each with its own
+signatures; one transaction carries several. `relay`, `mint` and `reportMintSigs` stay.
+
+| Method | Contract | Entries |
+|---|---|---|
+| `String relayMany(String type, String entries)` (A) | Token: `MintOrder`; Custody: `Burn`; Exchange: `ExchangeCredit`; any other type `state` | certificates of `type` |
+| `String mintMany(String entries)` (A) | Mint | `Mint` certificates to apply |
+| `String reportMany(String entries)` (A) | Mint | `Mint` data with members' signatures, as `reportMintSigs` |
+
+- **Format.** `entries` is 1 to 16 entries joined by `\n`, with none at the end. An entry is `<fields>#<sigs>`: `fields` and
+  `sigs` exactly as in `relay` (in Mint the `Mint` fields `depositId|to|amount|maxCsPrice|evmTxHash`, `to` as `0x` +
+  64 hex, integers in 10⁻⁶ units). None of these types has a payload.
+- **Bounds**, before anything else (`limit`): 16 entries, 20,480 characters, and **64 signatures in the whole call**, counted
+  from the lengths of all `sigs`, the entries that will be skipped included.
+- **Two passes.** First every entry is parsed. A malformed one, a wrong type, or what `relay` refuses for the whole contract
+  (`paused`, `state`; in `mintMany` an open conflict, `paused`) throws and nothing is applied. Then the entries are taken in
+  their order, each seeing the state the one before left.
+- **Answer.** One line for each entry, in order, joined by `\n`:
+
+| Line | When | The entry |
+|---|---|---|
+| `applied` | the checks passed | applied exactly as by `relay` or `mint`, its channel ends included |
+| `done` | its key is already applied; in `reportMany`: minted, record no longer kept | skipped before its signatures are recovered |
+| `order` | Custody only: `withdrawalId` above `nextWithdrawalId` | skipped before its signatures are recovered |
+| `limit` | its id is beyond the window ([§5.5.3](#553-mint-orders), [§5.5b](#55b-mint)) | skipped, not recorded: it can be sent again |
+| `blocked` | `mintMany` only: Mint is blocked and the id is at or above `blockDepositLimit` | skipped |
+| `signature` | fewer members' signatures than the type's threshold (`reportMany`: none) | nothing applied |
+| `later` | Exchange only: 50 fills or more were made in this call before this entry | skipped, and so is every entry after it |
+| `state` | `reportMany` only: the id is not minted | nothing recorded |
+| `ok <joined> <orphans>`, `mismatch` | `reportMany` only: as `reportMintSigs` | recorded |
+
+- **A contract never catches an exception and goes on.** Each line above other than `applied` and `ok` comes from a check made
+  **before** the entry changes anything. Whatever else is refused (`cap`, `address`, unsorted signatures, a bug) throws,
+  and the whole call leaves the state as it was. A caught exception could leave half an entry applied.
+- **Windowed types** (`MintOrder`, `Mint`, `ExchangeCredit`): a skipped entry does not hold the others. **`Burn` stays
+  strict**: after an entry that is not applied, the later ids answer `order`.
+- The same key twice in one call: the second answers `done`. Lazy work runs once, before the entries. A call makes at most
+  99 fills (49, and one more credit of 50).
+- **What does not change:** the digests, the thresholds, the windows, one fact per key, the channels, the participation
+  (`mintMany` counts each entry's signers as `mint` does), and the proof of a false signature: that is about the vault's
+  `Claim`, one per withdrawal, checked against Custody's record, which a batch creates with the same content.
+- A relayer keeps a transaction below 20 KiB, where the node's fee rises, and takes `getCertDone`, not the answer, as the
+  truth about each key ([§7.10](#710-certificates-and-relays)).
+
 **Cost** (M9). Each signature costs one secp256k1 recovery. Measured: 7 recoveries in 12–19 ms in CI
 (Task 2); `recoverMany` of 16 at the single contract's maximum state 115–172 ms median for the whole call,
 234 ms at most (Task 19), so ≈ 5–8 ms per recovery with the JIT; the older probe's 13.6–25 ms medians
@@ -1282,6 +1346,7 @@ with no time. Every `getCertDone` answer set is in the README's "Relayer interfa
 | `params` | `bridgeFee`, `bridgeFeeRate`, `minWithdrawal`, `swapFee` (R2, for `toExchange`); pending risk-raising decisions (revision 9.6: the deposit parameters live in Mint) | ≤ 16 pending |
 | `balances` | csUSDC balances, key32 ‖ units (D24); the key of 32 zero bytes is `EXCHANGE` | `MAX_HOLDERS` ([§11](#11-parameters)) |
 | `allowed` | allowances, owner32 ‖ spender32 ‖ units | 512 in all, 20 per owner; only owners with a balance |
+| `parkRoots`, `parkRows`, `parked` (revision 9.19) | the Merkle roots of the parked balances, one per bucket of 256; the rows of the last 4 buckets; the sum still parked, in 10⁻⁶ units | 8,192 roots of 32 B; 4 × 256 rows of 40 B |
 | `totalSupply`, `usdcDust`, `buybackFund` | all csUSDC; balances left below 0.01; bridge and swap fees not yet sent as buyback slices | — |
 | `orders` | applied mint orders: `mintedBelow`, `mintedAbove` over `depositId` (revision 9.6; the mint records are in Mint) | window 256 |
 | `burns` | burn requests: id (= withdrawal id), kind, from, to, amount, `creditsTo`, `fallback`, time; `nextWithdrawalId` | the last 512 in full, no roots (revision 9.6); never lost (C1: archives and replay) |
@@ -1350,6 +1415,38 @@ still belong to that credit's residual and are never moved to `usdcDust`.
   the proposal, N3, Q9) names debit ids (≤ 64) that Token then treats as void **and writes off from their credits'
   residuals**, recording the total written off (`getShortfalls()`); the range applies and the channel runs again
   ([§3.3](#33-what-is-not-protected) item 28).
+
+**Parking** (revision 9.19, owner 2026-12-25). Mint orders and debits may open rows beyond `HOLDER_CAP`, and any payment can be
+sent on until a cent is left, so rows were cheap. Near the cap Token moves the smallest balances out of its ledger
+into a Merkle root. The amount stays its owner's.
+
+- **When.** At the start of `relay`, `relayMany` and `register`, once linked, in every state, after the other lazy work and before the
+  call's own; once per call, charged as one lazy update. No other method parks, so a user's own call never fails because
+  its balance was just parked. It parks when the ledger holds at least `HOLDER_CAP − 256` rows (21,744), at least 256 of them
+  may be parked, and fewer than 8,192 buckets exist. Otherwise nothing happens and the call goes on: **no mint order, debit or
+  other call is ever refused or delayed for parking**. A call opens at most 64 rows and a parking removes 256.
+- **What.** A row may be parked when it holds less than 1 csUSDC, is not `EXCHANGE`, and its owner has given no allowance that is still open.
+  The 256 smallest go, ordered by amount, then by the raw 32-byte key as unsigned bytes.
+- **Bucket.** They form bucket `b`, the number of buckets made before. Its leaves are in the order of the raw keys (unsigned, ascending),
+  index 0 to 255, **not** in the order of the amounts. `leaf = keccak256(key32 ‖ units8)`: the raw key and the amount in 10⁻⁶ csUSDC as an
+  8-byte big-endian integer, 40 bytes. A node is `keccak256(left ‖ right)`, 64 bytes; the tree is full, with 8 levels. Token keeps the root,
+  and the rows of the last 4 buckets.
+- **`void unpark(String owner, long bucket, int index, BigDecimal amount, String path, String to)`** (A; every state once
+  linked, also at a full pause and while blocked). `path` is `0x` + 512 hex: the 8 siblings, bottom first. In this order:
+  - `amount` as in every Token method (`amount`); `owner` a canonical key (`address`);
+  - `to` empty means the owner. The owner itself may name another recipient, under the rules of `transfer` (`address`); any other
+    caller may only leave it empty or name the owner (`address`);
+  - `bucket` exists, `index` is 0 to 255, and the leaf of (`owner`, `amount`) at `index` gives the bucket's root (`proof`);
+  - the leaf becomes 32 zero bytes and the root is computed anew with the same path, so each balance is taken once;
+  - `parked` falls by the amount and `to` gets it as from a debit: neither the holder cap nor the 1 csUSDC of a new holder
+    applies.
+- After an `unpark` the other proofs of that bucket are out of date (`proof`) and are made again from the list and the leaves taken since.
+- **Getters.** `getParkedInfo()`: `buckets|8192|firstKept|parked` (`firstKept` the lowest bucket whose rows are still shown,
+  `parked` csUSDC with 6 decimals). `getParked(long bucket)`: the root as it is now, then, for the last 4 buckets, 256 lines joined by
+  `\n`, one per index: `wallet|amount`, or `-` for a leaf already taken; `""` for no such bucket. `getAccounts()` gains
+  `parked` as its last field: `supply|exchange|dust|fund|residuals|parked`.
+- `balanceOf` does not count a parked balance; `totalSupply` does ([§10](#10-invariants) I5). A holder takes a parked balance back before
+  `migrate`. Vectors: `testvectors/parking.json`. The limits are in [§3.3](#33-what-is-not-protected) item 43.
 
 **Source records are never lost (C1).** Burn requests and credit records stay in full for the last 512 ids
 (a credit also while it is open, in the open table until it settles). Since revision 9.6 Token keeps **no bucket or
@@ -1503,6 +1600,13 @@ certify the epoch's counts to Rewards as `Participation` (source 9, Mint).
 **Vault view and block.** `relay` of `VaultView` (`T`) as in Token; of `Decision` kinds `param` (`bridgeFee`,
 `minDeposit`, `conversionRate`, `conversionMin`, `conversionMax`, `swapFee`, `bridgeFeeRate`), `minDeposit`, `conflict` and `block`.
 The first `VaultView` with `withdrawOnly` accepted while blocked sets `blockDepositLimit = blockedDepositId`.
+
+**`mintMany` and `reportMany`** (revision 9.19): several deposits in one call, [§5.4](#54-certificates). An entry of `mintMany` is
+applied by the steps above, in the same order; an amount above `MAX_DEPOSIT` throws `cap`.
+
+`getMintsFrom(long id, int n)` (revision 9.19): the `getMint` line of **every** id from `max(id, 0)` on, at most `min(n, 100)`
+of them and none above the highest id minted, joined by `\n`; an id in between that is not minted is shown with status 0. So an id
+at or above the first one not shown, when fewer than `min(n, 100)` came, is not minted.
 
 Getters (text): `getMint(id)`, `getMintedBelow()`, `getOrder(id)` (the `MintOrder` fields in catalogue order),
 `getOrdersFrom(id, n)`, `getMismatch()`, `getFlag(nodeWallet, reason)`, `getParticipation(epoch)`, `getVaultView()`.
@@ -2293,7 +2397,7 @@ The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-
 - Every collection has a bound in code (the tables above and the built `getBounds` of each contract); a
   call that would exceed it throws `limit` before any change, or the collection evicts as stated. Mints
   and applied debits are the exceptions that may create holders beyond `MAX_HOLDERS`.
-- Work per call: at most 50 fills, 50 lazy updates (charged before each change), 16 status refreshes by the
+- Work per call: at most 50 fills (99 in an Exchange `relayMany`, [§5.4](#54-certificates)), one parking in Token, 50 lazy updates (charged before each change), 16 status refreshes by the
   method body, 64 debits or payout entries, one emitted transfer, 64 signatures.
 - Long jobs (a payout part, the accounting close) are resumable.
 - **State budget per contract (D24, D25).** Each contract's serialized state stays **≤ 2 MB**, with a
@@ -2303,7 +2407,7 @@ The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-
   20 ms per MB (D24 measurement), so D24's per-call bound applies to each contract; the node's executor
   heap (`-Xmx768m`) is shared by all contracts (ten states at their bounds on one node: 2.72 MB serialized, measured in Task 36,
   [§13.1](#131-verified)). Design targets, leaving room for fixes (revision 9.6 estimates of the
-  re-partition study in brackets): Token ≤ 1.2 MB (the ledger at `MAX_HOLDERS` dominates: about 20,000 × 40 B ≈ 800 KB;
+  re-partition study in brackets): Token ≤ 1.2 MB, and up to 1.55 MB with every parked bucket (revision 9.19) (the ledger at `MAX_HOLDERS` dominates: about 20,000 × 40 B ≈ 800 KB;
   ≤ 1.2 MB by Q4) [≈ 1.05–1.15 MB without the mint records], Mint ≤ 250 KB [≈ 150–200 KB], Custody ≤ 250 KB
   [≈ 150–200 KB with the signer history and false claims], Bonds ≤ 400 KB [≈ 300–350 KB], Exchange ≤ 500 KB
   [≈ 430–480 KB without the decision table and the band days], Registry ≤ 550 KB (with the `Bind` of every key, N5),
@@ -2322,7 +2426,8 @@ The watchdog pauses the vault and Token (two transactions, [§7.5](#75-watchdog-
 
 Every contract except Registry is `Unlinked` until the genesis certificate, then `Normal`; Registry goes
 `Bootstrap` → `AwaitingVault` → `Normal` ([§5.14](#514-bootstrap-and-genesis)). `blocked` is a flag on top
-of `Normal`. Getters, `relay`, `deliverCs`/`claimCs`, Exchange's `register` and `post` are open in every state.
+of `Normal`. Getters, `relay`, `deliverCs`/`claimCs`, Exchange's `register` and `post` are open in every state; `relayMany` is open where
+`relay` of its type is.
 
 **Before `Normal`.**
 
@@ -2341,12 +2446,13 @@ of `Normal`. Getters, `relay`, `deliverCs`/`claimCs`, Exchange's `register` and 
 |---|---|---|---|---|
 | Token `transfer`, `transferFrom`, `approve` | yes | yes | yes | yes |
 | Token applied `MintOrder` | yes | no | no | yes: the whole amount to `to`, no fee, no conversion |
+| Token `unpark` | yes | yes | yes | yes |
 | Token `burnForEvm` | yes | net < `delayThreshold` | no | yes (no fee) |
 | Token `migrate` | — | no | no | with a target, 7 days after it arrived |
 | Token `toExchange` | yes | no | no | no |
 | Token applied `ExchangeDebits` | yes | yes | no | yes |
-| Mint `mint` | yes (not in `mismatch`) | — | — | ids < `blockDepositLimit` once attested |
-| Mint `reportMintSigs` | yes | — | — | yes |
+| Mint `mint`, `mintMany` | yes (not in `mismatch`) | — | — | ids < `blockDepositLimit` once attested |
+| Mint `reportMintSigs`, `reportMany` | yes | — | — | yes |
 | Custody `proveFalseSignature`, applied `Burn` | yes | — | — | yes |
 | Bonds `payable` `bond`, `bindBond` | yes | — | — | no |
 | Bonds `bindUpdate`, `lockBond`, `leaveBond`, `slashUnbound`, `appeal`, `returnSlash`, applied `FalseClaim`, `BondClear` | yes | — | — | yes |
@@ -2911,6 +3017,36 @@ critical alarm `watchdog-blind`. Checks that only alarm do not hold signing back
 - While a suspicion against Polygon is open, no withdrawal is signed and no migration claim submitted, nor is a raise of the vault's cap or a migration signed
   (`withdrawals-held`); all else is.
 
+**The money lane and its gate** (revision 9.19). Until now one loop did everything: read, run the watchdog, then every step. A
+conversion waits for that loop at each hop. The relayer now runs three loops, and the watchdog stays the gate of
+all signing:
+
+- the **guard**: Refresh, the watchdog, the pauses. It never waits for another loop;
+- the **money lane**: deposits, mint orders, burns, debits, credits, the vault's claims, and the pipeline that collects and sends;
+- the **slow loop**: everything else. It works under the same verdict and the same rules as the lane.
+
+A **verdict** is what one finished run of the guard leaves: the head `H` of the Credits node and the finalized Polygon block it read,
+the values it read there, whether the watchdog passed, and the instant `t` at which its reading **began** (the
+relayer's monotonic clock). It is published whole, once the watchdog has finished, and never changed. A run that did not finish leaves none.
+A signature is made only when all of this holds **at the moment of signing**:
+
+1. there is a verdict, it has not been revoked, and it is at most **60 seconds** old, counted from `t`;
+2. the fact is in a Credits block at most `H − creditsConfirmations`, or at or below the verdict's finalized Polygon block.
+   The lane may read a newer head to learn that the node is still in sync and no block became uncertain; a newer head
+   **never** raises `H`;
+3. the node is in sync and no block is uncertain within `proofDepth` ([§7.4](#74-withdrawal-loop) step 2);
+4. the type may be signed under that verdict: all of them when the watchdog passed, only what this section allows when it failed or was not complete;
+5. every rule of [§7.10](#710-certificates-and-relays) for that type holds.
+
+A verdict is **revoked at once**, before the pause is sent and without waiting for any step, when a running watchdog finds its
+first failure, when a run of the guard fails to read or does not finish within 60 seconds, when any loop reads a
+head below `H` or an uncertain block, and when the relayer stops being a member. Revoking excludes signing: a signature is made either wholly before
+it or not at all. After it nothing is signed until the guard publishes a new verdict. A failed watchdog publishes one
+too, as failed, under which only `Burn`, `SignerSet` and what lowers risk are signed, as before.
+
+So a new run of the watchdog does not stop the lane while it runs, and nothing is signed that the last finished run did not cover. Sending
+a certificate that already has its signatures, collecting and publishing need no verdict, as before.
+
 **Incidents that stay on chain** (revision 9.12). A false record, once proven, stays for good, and its check would fail for
 ever, even after the colluders are gone. An operator may accept one finding with `relayer ctl accept-incident <check> <id>`:
 exactly that check, id and content, in that relayer's store only; a changed or new finding fails again, and an alarm
@@ -3124,9 +3260,26 @@ by the submitter, not refunded (Q8).
   a place of its own for every id the channel moved one id a cycle. A refused or lost relay moves the start on by one. It is an order among honest
   relayers, so that one pays and not all; none relies on another having sent. Vault updates keep their random delay
   ([§7.6](#76-state-digests)).
+- **Groups** (revision 9.19). `Mint`, `MintOrder`, `Burn`, `ExchangeCredit` and `ExchangeDebits` take their place by the group `floor(id / 16)`.
+  For the windowed types (`Mint`, `MintOrder`, `ExchangeCredit`) a group's turn begins with the first of its certificates that the target
+  can take. The relayer whose turn it is sends all that are ready in one call
+  ([§5.4](#54-certificates)), lowest id first, and **never waits to fill a batch**: one ready certificate goes alone. A call may join
+  several groups when it is this relayer's turn for each. It keeps to 16 entries, 64 signatures and 19,000 characters. On a strict channel it holds consecutive
+  ids from the target's next one, and one call is in flight at a time.
+- **After a batch.** `getCertsDone` at depth says which keys are applied, whatever the answer was. `later`, `order`, `limit` and `blocked` are sent again
+  when they can be taken. A batch that fails as a whole is sent again one certificate at a time, so that a single bad one never holds
+  back the others.
+- **Signatures sent.** A certificate goes with exactly its threshold, but **a mint goes with every signature collected**, as far as the
+  call has room after each entry has its `T`: each counts for participation at once and needs no report. The relayer does not wait for more than `T`. A member whose signature was
+  not in the mint reports it with `reportMany`, up to 16 ids a call, within the 10 minutes of [§5.5b](#55b-mint).
+- **`deliverCs`** (revision 9.19; replaces the random delay of up to 60 s): the turns above, by the hash of the wallet and of the claim's credit, at
+  Exchange. It carries one emitted transfer, so it is never batched.
+- **Parked lists** (revision 9.19). At each parking every relayer reads `getParked`, checks the list against the root at depth, stores it and
+  serves it; it follows the later `unpark` calls so that the list, with its taken leaves, always gives the root Token shows. A list it missed comes
+  from a peer, accepted only if it gives that root, or from the replay.
 - **Several at once** (revision 9.12). A node wallet has up to 8 transactions in flight (a setting, at most 32) and two places kept free: one for the reads
   Token's emergency pause needs and one for the pause itself. Signer sets go alone to a target, and the strict channels
-  one certificate at a time.
+  one call at a time (a batch since revision 9.19).
 - **Inner ids** (revision 9.12). The relayer uses only multiples of 16, stored with the call before it is sent. The node accepts gaps and refuses an id more
   than 1,024 below the highest used; a wallet program takes the last id plus one and so does not collide.
 - **Wallet hold** (revision 9.12). The operator can take the node wallet for 30 minutes (at most 4 hours): the relayer sends nothing from it
@@ -3636,7 +3789,8 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 4. **CS per contract:** Bonds' CS balance ≥ bond deposits + bonds + slash reserve; Exchange's ≥ ask escrow +
    claims + reward pots + CS dust; Token, Mint, Custody, Registry, Attest, Tally, Rewards and Gov hold no CS (`payable
    throws).
-5. **Token:** `Σ balances (EXCHANGE included) + buybackFund + usdcDust = totalSupply` exactly (D24).
+5. **Token:** `Σ balances (EXCHANGE included) + buybackFund + usdcDust + parked = totalSupply` exactly (D24; `parked`,
+   the balances moved to a root and not yet taken back, since revision 9.19), and `parked` is the sum of the leaves not yet taken.
 6. `USDC balance of vault ≥ userUsdc`; the vault holds no bond and no reserve in USDC (D18).
 7. User USDC leaves the vault only through `claim`/`executeQueued`/`executeQueuedFrom`.
 8. `T ≥ 2` on the vault and in every copy; every governable parameter is within its hard cap in the
@@ -3808,6 +3962,8 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Slash reserve use | `yes ≥ ceil(2N/3)` of active relayers; CS only | code | — |
 | Buyback slots | 1 hour; 168 slices per 7-day epoch from the genesis `t0`, moved by Token as credits; ≤ 25 fills per slice | code | — |
 | csUSDC holders (D24) | `MAX_HOLDERS` about 20,000, the value that keeps Token's worst-case state ≤ 1.2 MB, fixed by Token's state test (Q4, owner 2026-12-11; 14,000 in the single contract); new holder ≥ 1 csUSDC; balances below 0.01 to dust | code | — |
+| Parking (Token, revision 9.19) | from `HOLDER_CAP − 256` rows on; 256 rows below 1 csUSDC at a time; 8,192 buckets; the last 4 lists shown | code | — |
+| Batches (revision 9.19) | 16 entries, 64 signatures, 20,480 characters a call | code | — |
 | CS claims (Exchange) | 1,024, delivered to the claim's wallet (no return addresses in Exchange); a claim ≥ 0.001 CS is never dropped | code | — |
 | Bond deposits (Bonds) | 64 unbound; stale eviction after 7 days (Task 3) | code | — |
 | Certificate windows | 256 ids above each watermark; burn, credit and debit records kept 512 in full, with no roots since revision 9.6 (archives and replay); withdrawal records 256–511 with bucket roots of 256 folded every 1,024 (≤ 256 folds); no throttle (C1, N2, N4) | code | — |
@@ -3824,6 +3980,7 @@ vault together, checked by the relayers' watchdog ([§7.5](#75-watchdog-every-cy
 | Risk-raising delay in the target | 7 days after the certificate arrives | code | — |
 | Applicant bond safety valve | released 180 days after binding with no membership | code | — |
 | Copy lag | alarm 1 h, pause 24 h | relayer software | — |
+| Age of a watchdog verdict that may still sign | 60 s from the start of its reading ([§7.5](#75-watchdog-every-cycle)) | relayer software | — |
 | `post` fallback | after 2 minutes without a peer's signature | relayer software | — |
 | Byte code per contract | ≤ 90,000 B with `javac --release 11 -g:none`, no shrinker, measured on the pruned committed source (design target, revisions 9.5 and 9.6); deploy ≤ 100,352 B as `to_byte_stream` (CI gate) | build | hard limit 102,400 B per transaction (`to_byte_stream`) |
 | State per contract | ≤ 2 MB; gate 1,638,400 B; 1 s per call at the maximum state (D24) | code | — |

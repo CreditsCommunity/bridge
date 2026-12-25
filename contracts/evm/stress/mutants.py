@@ -12,6 +12,8 @@ MUTANTS = {
     # the head passes an entry that is only locked
     "head-passes-locked": ("(_queue[h].paid || _queue[h].unlockTime == SET_ASIDE)",
                            "(_queue[h].paid || _queue[h].unlockTime > block.timestamp)"),
+    # a claim that has to wait 24 hours is payable at once
+    "no-delay": ("uint64(delayed ? block.timestamp + CLAIM_DELAY : block.timestamp)", "uint64(block.timestamp)"),
     # a direct claim is not counted against the user funds
     "direct-not-counted": ("        userUsdc -= amount;\n        _window.add(block.timestamp, amount);\n    }",
                            "        _window.add(block.timestamp, amount);\n    }"),

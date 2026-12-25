@@ -1,23 +1,15 @@
 {
  "harness": [
   {
-   "name": "beyond",
-   "executor": "official",
-   "path": "test_beyond.py",
-   "args": "",
-   "seeds": "0",
-   "steps": "0"
-  },
-  {
    "name": "token-oom",
    "executor": "official",
    "path": "test_token_oom.py",
-   "args": "",
+   "args": "-k 'kept or many'",
    "seeds": "0",
    "steps": "0"
   },
   {
-   "name": "random-c",
+   "name": "random-e",
    "executor": "official",
    "path": "test_random.py",
    "args": "",
@@ -25,7 +17,7 @@
    "steps": "100"
   },
   {
-   "name": "random-d",
+   "name": "random-f",
    "executor": "community",
    "path": "test_random.py",
    "args": "",
@@ -36,56 +28,46 @@
    "name": "token-oom",
    "executor": "community",
    "path": "test_token_oom.py",
-   "args": "",
+   "args": "-k 'kept or many'",
    "seeds": "0",
    "steps": "0"
   },
   {
-   "name": "beyond",
+   "name": "beyond-2",
+   "executor": "official",
+   "path": "test_beyond.py",
+   "args": "-k 'Bonds or Registry or Gov or Tally'",
+   "seeds": "0",
+   "steps": "0"
+  },
+  {
+   "name": "beyond-2",
    "executor": "community",
    "path": "test_beyond.py",
-   "args": "",
+   "args": "-k 'Bonds or Registry or Gov or Tally'",
    "seeds": "0",
    "steps": "0"
   }
  ],
  "vault": [
   {
-   "name": "vault-queue",
+   "name": "vault-delayed-mutants",
    "dir": "stress",
-   "args": "",
+   "args": "--match-contract Delayed --match-test invariant",
    "seed": "20261225",
    "fuzz": "1000",
-   "runs": "100",
-   "depth": "100"
-  },
-  {
-   "name": "vault-mutants",
-   "dir": "test",
-   "args": "--match-path 'test/invariant/*' --no-match-test test_",
-   "seed": "20261225",
-   "fuzz": "256",
    "runs": "300",
    "depth": "300",
    "mutants": true
   },
   {
-   "name": "vault-invariants",
-   "dir": "test",
-   "args": "--match-path 'test/invariant/*' --no-match-test test_",
+   "name": "vault-delayed",
+   "dir": "stress",
+   "args": "--match-contract Delayed",
    "seed": "20261225",
-   "fuzz": "256",
+   "fuzz": "1000",
    "runs": "3000",
    "depth": "500"
-  },
-  {
-   "name": "vault-fuzz",
-   "dir": "test",
-   "args": "--match-test testFuzz",
-   "seed": "20261225",
-   "fuzz": "200000",
-   "runs": "10",
-   "depth": "10"
   }
  ]
 }

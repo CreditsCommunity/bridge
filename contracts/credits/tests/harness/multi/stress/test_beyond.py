@@ -121,7 +121,8 @@ def bonds(p, b, env):
     everyone = list(range(b.N))
     p.at("lazy16")
     env.clock.advance(days=-1)                             # the 16 decisions are not due yet: the 17th
-    p.relay("the 17th pending decision", x.decision(9_001, b.benv.K_BOND, "", "80000.000000", seq=9, signers=everyone))
+    # a release waits 7 days whatever its key: the founder below has none yet
+    p.relay("the 17th pending decision", x.decision(9_001, b.benv.K_BOND_RELEASE, b._s["founders"][0].b58, "", signers=everyone))
     p.at("max")
     payees = [cm.key(f"beyond-{i}") for i in range(17)]
     p.relay("a list of 17 payees", x.decision(9_002, b.benv.K_RESERVE, "pool", b.reimburse(payees), seq=9, signers=everyone))
@@ -166,6 +167,19 @@ def registry(p, b, env):
         "RelayerFlag", [b.ATTEST, 1, x.live[5].node, 2, True, env.clock.now]), want="ok")
     p.at("max")
     b.back(env, x)
+    # the eight slots of the applications (spec 14.2 item 4): held for 3 days by eight wallets without a bond
+    gone = [x.live[i] for i in range(20, 29)]
+    for r in gone:
+        x.leave(r)
+    env.clock.advance(days=31)
+    for _ in range(8):
+        x.apply(x.new("squat", 1))
+    late = x.new("late", 1)
+    p.ask("the ninth application at once", late.node, "applyRelayer", *b._apply_args_at(env, late), want="limit: applications")
+    env.clock.advance(days=3)
+    p.ask("the ninth application 3 days later", late.node, "applyRelayer", *b._apply_args_at(env, late), want="ok")
+    p.at("max")
+    b.back(env, x)
     p.too_many_signatures(x.sign_with(len(x.live)).cert("RelayerFlag", [b.ATTEST, 1, x.live[5].node, 2, True, env.clock.now]))
     assert sg
 
@@ -180,7 +194,7 @@ def gov(p, b, env):
     propose("a general proposal in the reserved slots", 50, "param", "swapFee", "0.003", want="limit: open proposals")
     text, h = b.listing(77)
     propose("the 32nd open proposal", 60, "block", "", "", want="ok")
-    propose("the 33rd open proposal", 61, "block", "x", "")
+    propose("the 33rd open proposal", 61, "price", "", "0.010000", want="limit: open proposals")
     p.ask("the ordinary work after it", node[2], "vote", cm.L(b._s["opens"][5]), cm.B(True), want="ok")
     env.clock.advance(days=40)                                                # the open ones expire
     propose("40 days later a new proposal", 50, "param", "swapFee", "0.003", want="ok")
@@ -267,6 +281,14 @@ def tally(p, b, env):
     p.ask("the ordinary work after it", b.voter(b.VOTES), "voteApplication", cm.L(904), cm.B(True), want="ok")
     p.too_many_signatures(sg.signer_set(2, ms))
     p.subjects(sg, maj)
+    p.at("max")
+    # 1,024 fake voters hold the table until the relayers attest them false: then a newcomer takes the slot of one
+    env.clock.advance(days=1)
+    p.ask("the 1,025th voter a day later, no new list", cm.key("beyond-voter"), "registerVoter", want="limit: voters")
+    for i in range(7):
+        p.ask("64 voters attested false", ms[i].node, "submitVoters", cm.L(today + 1), cm.I(0), cm.S(b.chunk(0, "0")[0]), cm.S(te.VERSION),
+              quiet=i < 6)
+    p.ask("the 1,025th voter after it", cm.key("beyond-voter"), "registerVoter", want="ok")
 
 
 @pytest.fixture(params=CONTRACTS)

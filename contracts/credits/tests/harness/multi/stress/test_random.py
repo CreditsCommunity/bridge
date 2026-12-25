@@ -148,6 +148,7 @@ class Walk:
         self.unpause()
         self.mint_rates.add(Fraction(v))
         self.w.govern("param", "bridgeFeeRate", v)
+        s.pump()                                           # the decision arrives now: a raise waits its seven days from here
         self.w.advance(days=8)
         for c, i in (("Token", 4), ("Mint", 6)):
             assert Fraction(self.w[c].get("getParams").split("|")[i]) == Fraction(v), f"{c} did not take the rate {v}"

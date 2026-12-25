@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -23,6 +24,10 @@ var (
 	// ErrClosed is a replay asked of a closed Archive.
 	ErrClosed = errors.New("archive: closed")
 )
+
+// AlarmReplayFailed is a replay that ended with an error: its details name the cause, an executor that does not start
+// among them.
+const AlarmReplayFailed = "replay-failed"
 
 // AlarmReplayLate is a source that has waited for a replay longer than the relay SLA.
 const AlarmReplayLate = "replay-late"
@@ -197,6 +202,17 @@ func (a *Archive) replay(j *job) {
 		err = a.keepReplayed(found, hashes, j.mark)
 	}
 	j.over, j.ended, j.err, j.absent = true, a.o.Now(), err, err == nil && len(found) == 0
+	// a replay that fails says why in an alarm of its own: without one the records it was to give are only "not
+	// there" for the steps that wait for them, and nothing names the cause (stress S3, limit L3: an executor that
+	// did not start stopped every withdrawal behind 512, with "step failed" in the log)
+	if err != nil && a.ctx.Err() == nil && !errors.Is(err, ErrUnverified) && !errors.Is(err, ErrReplaying) {
+		what := "the replay failed"
+		if errors.Is(err, ErrExecutor) || strings.Contains(err.Error(), "executor") {
+			what = "the replay executor does not start or does not answer"
+		}
+		a.raise(AlarmReplayFailed, false, fmt.Sprintf("%s of %s, ids %d to %d: %s: %v; the records wait for it and it is "+
+			"tried again", j.src, contractNames[targets[j.src]], j.from, j.to, what, err))
+	}
 	if err == nil {
 		delete(a.wanted, j.src)
 	}

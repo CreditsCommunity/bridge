@@ -171,3 +171,18 @@ func TestReplayedRecordOfAReplacedBlockIsReplayedAgain(t *testing.T) {
 		t.Errorf("%d replays", r.w.engines)
 	}
 }
+
+// Limit L3 of the stress tests: a replay that fails (there, an executor that did not start) left no alarm that named
+// the cause.
+func TestAFailedReplayRaisesAnAlarmOfItsOwn(t *testing.T) {
+	r, open := evicted(t)
+	open()
+	r.w.codeErr = errors.New("down")
+	if _, err := r.try(Burns, 3); err == nil {
+		t.Fatal("the replay did not fail")
+	}
+	_ = r.a.Step(context.Background(), depth{r.w}) // the alarms kept by the replay are given at the next call
+	if !slices.Contains(r.alarms, AlarmReplayFailed) {
+		t.Fatalf("alarms %v", r.alarms)
+	}
+}

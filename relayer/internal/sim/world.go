@@ -51,6 +51,8 @@ type Options struct {
 	NoGenesis bool
 	// TimedReads is the budget of paid reads of each identity per day, default 500 (Decision 31).
 	TimedReads int
+	// HolderCap is Token's HOLDER_CAP, default 22,000: parking starts 256 rows below it (spec 5.5.2).
+	HolderCap int
 }
 
 // Identity is one relayer's keys.
@@ -173,6 +175,9 @@ func (o Options) withDefaults() Options {
 	if o.ConservativePrice == 0 {
 		o.ConservativePrice = 100_000
 	}
+	if o.HolderCap == 0 {
+		o.HolderCap = defaultHolderCap
+	}
 	if o.TimedReads == 0 {
 		o.TimedReads = 500
 	}
@@ -256,7 +261,9 @@ func NewWorld(o Options) *World {
 
 	w.real = w.models
 	w.newVault()
-	w.models[cert.TargetToken] = newToken()
+	token := newToken()
+	token.holderCap = o.HolderCap
+	w.models[cert.TargetToken] = token
 	w.models[cert.TargetCustody] = newCustody()
 	w.models[cert.TargetExchange] = newExchange()
 	w.models[cert.TargetBonds] = newBonds()

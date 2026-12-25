@@ -61,6 +61,15 @@ type txInfo struct {
 	answer string
 }
 
+// isRelay reports the calls that carry certificates to apply.
+func isRelay(method string) bool {
+	switch method {
+	case "relay", "relayMany", "mint", "mintMany":
+		return true
+	}
+	return false
+}
+
 // exec runs one call on the contract t by from, atomically: a throw restores the state and answers a refusal.
 // The caller holds the lock.
 func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx, m model)) (err error) {
@@ -75,7 +84,7 @@ func (w *World) exec(t cert.Target, from [32]byte, tx txInfo, fn func(c *callCtx
 		}
 		fee = callFee
 		w.cs[from] -= fee
-		if tx.method == "relay" || tx.method == "mint" {
+		if isRelay(tx.method) {
 			w.relayFees[i] += fee
 		}
 	}
@@ -146,6 +155,9 @@ func relayOn(c *callCtx, m model, f cert.Fact, sigs [][65]byte) string {
 		return own.relayAll(c, f, sigs)
 	}
 	m.begin(c)
+	if t, ok := m.(*tokenModel); ok {
+		t.park()
+	}
 	// what the contracts' Cert.parse refuses never reaches the rules
 	if _, err := cert.Parse(f.Type, f.FieldsText(), f.Payload); err != nil {
 		throw("mismatch", "not canonical")
@@ -266,7 +278,7 @@ func (v *contractView) sendThen(method string, params []*general.Variant, fn fun
 		return unknown
 	case LandTwice:
 		err := exec()
-		if method == "relay" || method == "mint" {
+		if isRelay(method) {
 			_ = exec()
 		}
 		return err

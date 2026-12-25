@@ -158,30 +158,22 @@ func (m *mintModel) mint(c *callCtx, f cert.Fact, sigs [][65]byte) {
 	if !m.linked {
 		throw("state", "closed")
 	}
-	id, to, a, price := num(f, 0), word(f, 1), amt(f, 2), amt(f, 3)
-	if a <= 0 {
-		throw("amount", "not positive")
-	}
-	if a > maxDeposit {
-		throw("cap", "amount")
-	}
-	if price > vaultMaxCsPrice {
-		throw("amount", "price")
-	}
+	bounds(f)
 	mask := m.verify(c, f, sigs, 0)
 	need(mask, m.copy.th().T)
 	if m.mismatch >= 0 {
 		throw("paused", "mismatch")
 	}
-	if int64(id-m.view.nextDepositID) >= winSize || int64(id-m.done.below) >= winSize {
-		throw("limit", "window")
+	if w := m.refusal(num(f, 0)); w != "" {
+		throw(w, "mint")
 	}
-	if m.done.has(id) {
-		throw("done", "mint")
-	}
-	if m.blocked && m.blockLimit >= 0 && id >= uint64(m.blockLimit) {
-		throw("blocked", "limit")
-	}
+	m.applyMint(c, f, mask)
+}
+
+// applyMint records a Mint certificate that passed every check, its mint order, the participation of its signers and
+// both channel ends: the one way to apply it (mint, mintMany).
+func (m *mintModel) applyMint(c *callCtx, f cert.Fact, mask uint64) {
+	id, to, a, price := num(f, 0), word(f, 1), amt(f, 2), amt(f, 3)
 	own := to == m.genesis.bridge
 	for _, k := range m.genesis.contracts {
 		own = own || k == to
@@ -281,7 +273,7 @@ func (m *mintModel) report(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 	if !m.linked {
 		throw("state", "closed")
 	}
-	id, hash := num(f, 0), f.StructHash(c.w.bridge)
+	id := num(f, 0)
 	mask := m.verify(c, f, sigs, 0)
 	need(mask, 1)
 	r := m.recs[id]
@@ -291,6 +283,13 @@ func (m *mintModel) report(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 		}
 		throw("state", "record")
 	}
+	return m.reportOne(c, f, mask, r)
+}
+
+// reportOne counts the signers of a certificate for a deposit with a record: the one way to report it (report,
+// reportMany).
+func (m *mintModel) reportOne(c *callCtx, f cert.Fact, mask uint64, r *mintRec) string {
+	id, hash := num(f, 0), f.StructHash(c.w.bridge)
 	epoch := m.epoch(r.time)
 	if r.nonce != m.copy.nonce {
 		r.nonce, r.mask, r.otherAll, r.others, r.frozen = m.copy.nonce, 0, 0, nil, true

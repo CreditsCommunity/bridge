@@ -64,6 +64,10 @@ type Mint interface {
 	// Mint applies the Mint certificate f; sigs sorted by signer. A nil error is a landed call.
 	Mint(ctx context.Context, f cert.Fact, sigs [][65]byte) error
 	ReportMintSigs(ctx context.Context, f cert.Fact, sigs [][65]byte) (string, error)
+	// MintMany is Mint of 1 to 16 Mint certificates in one call, ReportMany the same for ReportMintSigs: one answer
+	// an entry, in their order (spec 5.4).
+	MintMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error)
+	ReportMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error)
 	MintRecord(ctx context.Context, id uint64) (MintRecord, error)
 	// MintsFrom is MintRecord of every id from id on, at most n (1 to 100) of them and none above the highest id
 	// minted, in one read: an id at or above the first one not shown, when fewer than n came, is not minted.
@@ -149,6 +153,14 @@ func reportAnswer(s string) bool {
 	j, jok := decimal(joined)
 	o, ook := decimal(orphans)
 	return jok && ook && j <= maxMembers && o <= maxMembers
+}
+
+func (m *mint) MintMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error) {
+	return m.mintBatch(ctx, mMintMany, list)
+}
+
+func (m *mint) ReportMany(ctx context.Context, list []cert.Signed) ([]EntryAnswer, error) {
+	return m.mintBatch(ctx, mReportMany, list)
 }
 
 func (m *mint) MintRecord(ctx context.Context, id uint64) (MintRecord, error) {

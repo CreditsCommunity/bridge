@@ -85,6 +85,8 @@ type Proof struct {
 // Custody is CsUsdcCustody.
 type Custody interface {
 	Common
+	// RelayMany relays 1 to 16 Burn certificates of type t in one call, one answer an entry (spec 5.4).
+	RelayMany(ctx context.Context, t cert.Type, list []cert.Signed) ([]EntryAnswer, error)
 	Withdrawal(ctx context.Context, id uint64) (Withdrawal, bool, error)
 	WithdrawalsFrom(ctx context.Context, id uint64, n int) ([]Withdrawal, error)
 	WithdrawalRoot(ctx context.Context, bucket uint64) ([32]byte, bool, error)
@@ -101,6 +103,11 @@ type custody struct{ conn }
 // NewCustody is Custody at addr, called by key; maxFee below 0.03 CS panics.
 func NewCustody(n *credits.Node, key credits.Signer, addr [32]byte, maxFee uint16, opts ...Option) Custody {
 	return &custody{newConn(n, key, addr, maxFee, cert.TargetCustody, custodyParams, opts)}
+}
+
+// RelayMany implements Custody.
+func (c *custody) RelayMany(ctx context.Context, t cert.Type, list []cert.Signed) ([]EntryAnswer, error) {
+	return c.relayMany(ctx, t, list)
 }
 
 func fillWithdrawal(r *record, w *Withdrawal) {

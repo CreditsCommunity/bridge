@@ -199,7 +199,10 @@ func (v *tokenView) VaultView(context.Context) (out cert.VaultValues, hour uint6
 func (v *tokenView) Register(context.Context) error {
 	defer v.lock()()
 	// as the contract: the lazy work and nothing else, open in every state (begin(OPEN) in token/Outer.java)
-	return v.send("register", nil, func(c *callCtx, m model) { m.begin(c) })
+	return v.send("register", nil, func(c *callCtx, m model) {
+		m.begin(c)
+		m.(*tokenModel).park()
+	})
 }
 
 func (v *tokenView) TotalSupply(context.Context) (out units.CsUSDC, err error) {
@@ -252,7 +255,8 @@ func (w *World) ToExchange(from [32]byte, a units.CsUSDC, maxPrice units.Price) 
 func (v *tokenView) Accounts(context.Context) (out contracts.Accounts, err error) {
 	v.read(func(t *tokenModel) {
 		out = contracts.Accounts{Supply: units.CsUSDC(t.supply), Exchange: units.CsUSDC(max(0, t.of(exchangeAccount))),
-			Dust: units.CsUSDC(t.dust), Fund: units.CsUSDC(t.fund), Residuals: units.CsUSDC(t.residuals)}
+			Dust: units.CsUSDC(t.dust), Fund: units.CsUSDC(t.fund), Residuals: units.CsUSDC(t.residuals),
+			Parked: units.CsUSDC(t.parked)}
 	})
 	return out, nil
 }

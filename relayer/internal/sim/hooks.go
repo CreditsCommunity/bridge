@@ -1,6 +1,8 @@
 package sim
 
 import (
+	"fmt"
+
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
@@ -72,13 +74,30 @@ func (w *World) Calls(from, to int64) []map[Call]int {
 				continue
 			}
 			c := Call{Contract: t.String(), Method: row.Method, Refused: row.State != credits.StateSuccess}
-			if row.Method == "relay" && len(row.Params) > 0 && row.Params[0].VString != nil {
+			if (row.Method == "relay" || row.Method == "relayMany") && len(row.Params) > 0 && row.Params[0].VString != nil {
 				c.Method += " " + *row.Params[0].VString
 			}
 			out[i][c]++
 		}
 	}
 	return out
+}
+
+// CheckI5 is invariant I5 of Token: the balances (EXCHANGE included), the dust, the buyback fund and the parked
+// balances are the supply.
+func (w *World) CheckI5() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t := w.token()
+	sum := t.dust + t.fund + t.parked
+	for _, u := range t.balances {
+		sum += u
+	}
+	if sum != t.supply {
+		return fmt.Errorf("sim: I5: balances, dust, fund and parked %d are not the supply %d (parked %d)", sum,
+			t.supply, t.parked)
+	}
+	return nil
 }
 
 // VaultSigners are the signing keys of the vault's present set.

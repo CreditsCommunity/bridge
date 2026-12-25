@@ -160,14 +160,19 @@ func (m *custodyModel) relay(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 		if num(f, 0) < m.next {
 			throw("done", "burn")
 		}
-		m.add(c, f)
-		m.end("burns").add(f.Key(), f.StructHash(c.w.bridge))
+		m.burn(c, f)
 		return "applied"
 	case cert.Decision:
 		return m.receiveDecision(c, f, mask, false, m)
 	}
 	throw("state", "type")
 	return ""
+}
+
+// burn records the withdrawal of a Burn certificate and its `burns` target end: the one way to apply it.
+func (m *custodyModel) burn(c *callCtx, f cert.Fact) {
+	m.add(c, f)
+	m.end("burns").add(f.Key(), f.StructHash(c.w.bridge))
 }
 
 func depth(value string) int64 {

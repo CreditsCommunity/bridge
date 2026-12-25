@@ -343,6 +343,11 @@ func TestTransfer(t *testing.T) {
 	mustRefuse(t, w, w.Transfer(a, [32]byte{}, usdc), "address")
 	mustRefuse(t, w, w.Transfer(a, b, 0), "amount")
 	mustRefuse(t, w, w.Transfer(a, b, 11*usdc), "amount")
+	// to oneself nothing moves
+	if err := w.Transfer(a, a, usdc); err != nil || w.token().balances[a] != 10_000_000 {
+		t.Fatal(err, w.token().balances[a])
+	}
+	supplied(t, w)
 	if err := w.Transfer(a, b, usdc); err != nil {
 		t.Fatal(w.LastRefusal())
 	}
@@ -355,7 +360,7 @@ func TestTransfer(t *testing.T) {
 	if err := w.Transfer(a, c, 9*usdc-9_999); err != nil {
 		t.Fatal(w.LastRefusal())
 	}
-	if w.token().dust != 9_999 || w.token().approved[a] {
+	if w.token().dust != 9_999 || len(w.token().approved[a]) > 0 {
 		t.Fatal("dust", w.token().dust)
 	}
 	supplied(t, w)
@@ -476,5 +481,34 @@ func TestCheckI5(t *testing.T) {
 	w.token().supply++
 	if w.CheckI5() == nil {
 		t.Fatal("the supply is one more")
+	}
+}
+
+// No parking before the contracts are linked, nor with the 8,192 buckets there can be.
+func TestNoParkingUnlinkedOrFull(t *testing.T) {
+	for name, w := range map[string]*World{
+		"unlinked": NewWorld(Options{HolderCap: 300, NoGenesis: true}),
+		"full":     NewWorld(Options{HolderCap: 300}),
+	} {
+		rows(w, 0, 256, 20_000)
+		want := 0
+		if name == "full" {
+			w.token().parkRoots, want = make([][32]byte, maxBuckets), maxBuckets
+		}
+		register(t, w)
+		if n := len(w.token().parkRoots); n != want || w.token().parked != 0 {
+			t.Fatal(name, n)
+		}
+	}
+}
+
+// EXCHANGE is never parked, however small its row.
+func TestExchangeIsNotParked(t *testing.T) {
+	w := NewWorld(Options{HolderCap: 300})
+	w.ForceMint(exchangeAccount, 10_000)
+	rows(w, 0, 256, 20_000)
+	register(t, w)
+	if w.token().balances[exchangeAccount] != 10_000 || parkedInfo(t, w).Buckets != 1 {
+		t.Fatal(w.token().balances[exchangeAccount])
 	}
 }

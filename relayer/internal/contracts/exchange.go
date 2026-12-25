@@ -96,6 +96,8 @@ type BandDaySums struct {
 // Exchange is CsUsdcExchange.
 type Exchange interface {
 	Common
+	// RelayMany relays 1 to 16 ExchangeCredit certificates of type t in one call, one answer an entry (spec 5.4).
+	RelayMany(ctx context.Context, t cert.Type, list []cert.Signed) ([]EntryAnswer, error)
 	DebitsFrom(ctx context.Context, id uint64, n int) ([]DebitRecord, error)
 	Debit(ctx context.Context, id uint64) (DebitRecord, bool, error)
 	NextDebitID(ctx context.Context) (uint64, error)
@@ -121,6 +123,11 @@ type exchange struct{ conn }
 // NewExchange is Exchange at addr, called by key; maxFee below 0.03 CS panics.
 func NewExchange(n *credits.Node, key credits.Signer, addr [32]byte, maxFee uint16, opts ...Option) Exchange {
 	return &exchange{newConn(n, key, addr, maxFee, cert.TargetExchange, exchangeParams, opts)}
+}
+
+// RelayMany implements Exchange.
+func (e *exchange) RelayMany(ctx context.Context, t cert.Type, list []cert.Signed) ([]EntryAnswer, error) {
+	return e.relayMany(ctx, t, list)
 }
 
 // CertDone answers BandDay from getState (bandDay >= day: applied), so that no timed read is made (Decision 31).

@@ -166,6 +166,20 @@ func (f flakyToken) Params(a0 context.Context) (r0 map[string]string, err error)
 	return f.in.Params(a0)
 }
 
+func (f flakyToken) Parked(a0 context.Context, a1 uint64) (r0 contracts.ParkedList, r1 bool, err error) {
+	if err = f.p.call(f.class, "Token.Parked", ""); err != nil {
+		return r0, r1, err
+	}
+	return f.in.Parked(a0, a1)
+}
+
+func (f flakyToken) ParkedInfo(a0 context.Context) (r0 contracts.ParkedInfo, err error) {
+	if err = f.p.call(f.class, "Token.ParkedInfo", ""); err != nil {
+		return r0, err
+	}
+	return f.in.ParkedInfo(a0)
+}
+
 func (f flakyToken) Pause(a0 context.Context) (r0 contracts.PauseState, err error) {
 	if err = f.p.call(f.class, "Token.Pause", ""); err != nil {
 		return r0, err
@@ -192,6 +206,13 @@ func (f flakyToken) Relay(a0 context.Context, a1 cert.Signed) (r0 contracts.Rela
 		return r0, err
 	}
 	return f.in.Relay(a0, a1)
+}
+
+func (f flakyToken) RelayMany(a0 context.Context, a1 cert.Type, a2 []cert.Signed) (r0 []contracts.EntryAnswer, err error) {
+	if err = f.p.call(f.class, "Token.RelayMany", ""); err != nil {
+		return r0, err
+	}
+	return f.in.RelayMany(a0, a1, a2)
 }
 
 func (f flakyToken) Shortfalls(a0 context.Context) (r0 contracts.Shortfalls, err error) {
@@ -291,6 +312,13 @@ func (f flakyMint) Mint(a0 context.Context, a1 cert.Fact, a2 [][65]uint8) (err e
 	return f.in.Mint(a0, a1, a2)
 }
 
+func (f flakyMint) MintMany(a0 context.Context, a1 []cert.Signed) (r0 []contracts.EntryAnswer, err error) {
+	if err = f.p.call(f.class, "Mint.MintMany", ""); err != nil {
+		return r0, err
+	}
+	return f.in.MintMany(a0, a1)
+}
+
 func (f flakyMint) MintRecord(a0 context.Context, a1 uint64) (r0 contracts.MintRecord, err error) {
 	if err = f.p.call(f.class, "Mint.MintRecord", ""); err != nil {
 		return r0, err
@@ -352,6 +380,13 @@ func (f flakyMint) Relay(a0 context.Context, a1 cert.Signed) (r0 contracts.Relay
 		return r0, err
 	}
 	return f.in.Relay(a0, a1)
+}
+
+func (f flakyMint) ReportMany(a0 context.Context, a1 []cert.Signed) (r0 []contracts.EntryAnswer, err error) {
+	if err = f.p.call(f.class, "Mint.ReportMany", ""); err != nil {
+		return r0, err
+	}
+	return f.in.ReportMany(a0, a1)
 }
 
 func (f flakyMint) ReportMintSigs(a0 context.Context, a1 cert.Fact, a2 [][65]uint8) (r0 string, err error) {
@@ -477,6 +512,13 @@ func (f flakyCustody) Relay(a0 context.Context, a1 cert.Signed) (r0 contracts.Re
 		return r0, err
 	}
 	return f.in.Relay(a0, a1)
+}
+
+func (f flakyCustody) RelayMany(a0 context.Context, a1 cert.Type, a2 []cert.Signed) (r0 []contracts.EntryAnswer, err error) {
+	if err = f.p.call(f.class, "Custody.RelayMany", ""); err != nil {
+		return r0, err
+	}
+	return f.in.RelayMany(a0, a1, a2)
 }
 
 func (f flakyCustody) SignerHistory(a0 context.Context, a1 int, a2 int) (r0 []contracts.HistoryRec, err error) {
@@ -895,6 +937,13 @@ func (f flakyExchange) Relay(a0 context.Context, a1 cert.Signed) (r0 contracts.R
 		return r0, err
 	}
 	return f.in.Relay(a0, a1)
+}
+
+func (f flakyExchange) RelayMany(a0 context.Context, a1 cert.Type, a2 []cert.Signed) (r0 []contracts.EntryAnswer, err error) {
+	if err = f.p.call(f.class, "Exchange.RelayMany", ""); err != nil {
+		return r0, err
+	}
+	return f.in.RelayMany(a0, a1, a2)
 }
 
 func (f flakyExchange) Snapshot(a0 context.Context) (r0 []contracts.Snapshot, err error) {

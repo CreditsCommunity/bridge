@@ -434,3 +434,25 @@ func history(w *World, t cert.Target) ([]txRow, error) {
 	}
 	return out, err
 }
+
+// Contracts that are not linked refuse every batch call as a whole.
+func TestBatchOnUnlinked(t *testing.T) {
+	w := NewWorld(Options{NoGenesis: true})
+	throws(t, w, cert.TargetToken, "state", func() ([]contracts.EntryAnswer, error) {
+		return w.Token(0).RelayMany(bctx, cert.MintOrder, signed(w, both, orderFact(0, wallet(1), usdc)))
+	})
+	throws(t, w, cert.TargetCustody, "state", func() ([]contracts.EntryAnswer, error) {
+		return w.Custody(0).RelayMany(bctx, cert.Burn, signed(w, both, burnFact(0)))
+	})
+	throws(t, w, cert.TargetExchange, "state", func() ([]contracts.EntryAnswer, error) {
+		return w.Exchange(0).RelayMany(bctx, cert.ExchangeCredit, signed(w, both, creditFact(0, 1, wallet(1), usdc)))
+	})
+	for _, call := range []func([]cert.Signed) ([]contracts.EntryAnswer, error){
+		func(l []cert.Signed) ([]contracts.EntryAnswer, error) { return w.Mint(0).MintMany(bctx, l) },
+		func(l []cert.Signed) ([]contracts.EntryAnswer, error) { return w.Mint(0).ReportMany(bctx, l) },
+	} {
+		throws(t, w, cert.TargetMint, "state", func() ([]contracts.EntryAnswer, error) {
+			return call(signed(w, both, mintOf(w, 0, usdc, 0)))
+		})
+	}
+}

@@ -16,7 +16,12 @@ import (
 // batchOf is n entries of the fixture certificate of typ, each with the signatures of the fixture.
 func batchOf(t *testing.T, typ string, n int) []cert.Signed {
 	t.Helper()
-	s := signedOf(t, relayOf(t, typ))
+	var s cert.Signed
+	if typ == "Mint" { // its fixture is of mint, not of relay
+		s = mintFact(t)
+	} else {
+		s = signedOf(t, relayOf(t, typ))
+	}
 	out := make([]cert.Signed, n)
 	for i := range out {
 		out[i] = s

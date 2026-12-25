@@ -328,7 +328,7 @@ func (m *exchangeModel) debit(c *callCtx, credit uint64, kind uint8, wallet [32]
 }
 
 // applyCredit is spec 5.7.2: kind 0 buy, 1 conversion, 2 buyback slice.
-func (m *exchangeModel) applyCredit(c *callCtx, id uint64, kind uint8, wallet [32]byte, amount, price int64) {
+func (m *exchangeModel) applyCredit(c *callCtx, id uint64, kind uint8, wallet [32]byte, amount, price int64) int {
 	limit := int64(maxCredit)
 	switch kind {
 	case 1:
@@ -407,6 +407,17 @@ func (m *exchangeModel) applyCredit(c *callCtx, id uint64, kind uint8, wallet [3
 	for len(m.applied) > winSize {
 		delete(m.applied, sortedIDs(m.applied)[0])
 	}
+	return len(fills)
+}
+
+// exchangeCredit applies an ExchangeCredit certificate and its `credits` target end: the one way to apply it. It
+// returns the fills it made.
+func (m *exchangeModel) exchangeCredit(c *callCtx, f cert.Fact) int {
+	id := num(f, 0)
+	m.done.add(id)
+	fills := m.applyCredit(c, id, uint8(num(f, 1)), word(f, 2), amt(f, 3), amt(f, 4))
+	m.end("credits").add(f.Key(), f.StructHash(c.w.bridge))
+	return fills
 }
 
 // ---- relay ---------------------------------------------------------------------------------
@@ -424,9 +435,7 @@ func (m *exchangeModel) relay(c *callCtx, f cert.Fact, sigs [][65]byte) string {
 		if num(f, 1) > 2 {
 			throw("mismatch", "kind")
 		}
-		m.done.add(id)
-		m.applyCredit(c, id, uint8(num(f, 1)), word(f, 2), amt(f, 3), amt(f, 4))
-		m.end("credits").add(f.Key(), f.StructHash(c.w.bridge))
+		m.exchangeCredit(c, f)
 		return "applied"
 	case cert.BandDay:
 		need(mask, th.Majority)

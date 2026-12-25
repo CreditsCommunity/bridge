@@ -226,6 +226,11 @@ func (r *wdRun) burnOf(ctx context.Context, id uint64) (contracts.BurnRecord, er
 	if err != nil || ok {
 		return b, err
 	}
+	return r.archivedBurn(ctx, id)
+}
+
+// archivedBurn is a burn request that has left Token.
+func (r *wdRun) archivedBurn(ctx context.Context, id uint64) (b contracts.BurnRecord, err error) {
 	rec, err := r.sourceRecord(ctx, archive.Burns, id)
 	if err == nil && rec.Burn == nil {
 		err = fmt.Errorf("loops: watchdog: burn %d: empty archive record", id)
@@ -234,6 +239,16 @@ func (r *wdRun) burnOf(ctx context.Context, id uint64) (contracts.BurnRecord, er
 		return b, err
 	}
 	return *rec.Burn, nil
+}
+
+// burnFrom is burnOf with Token's requests read by pages.
+func (r *wdRun) burnFrom(ctx context.Context, requests *paged[contracts.BurnRecord],
+	id uint64) (contracts.BurnRecord, error) {
+	b, ok, err := requests.get(ctx, id)
+	if err != nil || ok {
+		return b, err
+	}
+	return r.archivedBurn(ctx, id)
 }
 
 // checkCustody takes up Custody's new records and compares each with Token's burn request.
@@ -270,6 +285,7 @@ func (r *wdRun) ingest(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	requests := e.burnPages()
 	for r.l.NextRecord < next {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -295,7 +311,7 @@ func (r *wdRun) ingest(ctx context.Context) error {
 				r.l.NextRecord = id + 1
 				continue
 			}
-			b, err := r.burnOf(ctx, id)
+			b, err := r.burnFrom(ctx, requests, id)
 			if err != nil {
 				return err
 			}
@@ -639,9 +655,10 @@ func (r *wdRun) appliedMints(ctx context.Context) ([]uint64, error) {
 	from := r.l.VaultNext - min(r.l.VaultNext, mintIds)
 	from = max(from, w.MintedAbove-min(w.MintedAbove, wdAged))
 	var out []uint64
+	done := donePagesOf(e.Ten.Token, cert.MintOrder)
 	for id := from; id < w.MintedAbove; id++ {
 		if id >= w.MintedBelow {
-			cd, err := e.Ten.Token.CertDone(ctx, cert.MintOrder, dec(id))
+			cd, err := done.done(ctx, id)
 			if err != nil {
 				return nil, err
 			}
@@ -658,6 +675,7 @@ func (r *wdRun) appliedMints(ctx context.Context) ([]uint64, error) {
 // next, does not have, those overdue (as in mint-beyond-deposits) left out: a source that lags explains them.
 func (r *wdRun) youngMints(ctx context.Context, applied []uint64, next uint64) (sum int64, err error) {
 	r.l.VaultNext = next
+	records := r.e.mintPages()
 	for _, id := range applied {
 		if id < next {
 			continue
@@ -667,7 +685,7 @@ func (r *wdRun) youngMints(ctx context.Context, applied []uint64, next uint64) (
 			continue
 		}
 		// only a mint Mint shows: an absent record would leave the watch
-		rec, err := r.e.Ten.Mint.MintRecord(ctx, id)
+		rec, err := records.record(ctx, id)
 		if err != nil {
 			return 0, err
 		}
@@ -814,8 +832,9 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 	// the ids that may have been minted, read before the deposits they are compared with
 	records := map[uint64]contracts.MintRecord{}
 	fresh := map[uint64]bool{} // read now, not remembered
+	pages := e.mintPages()
 	read := func(id uint64) error {
-		rec, err := e.Ten.Mint.MintRecord(ctx, id)
+		rec, err := pages.record(ctx, id)
 		if err == nil {
 			records[id], fresh[id] = rec, true
 			if r.l.MintReads == nil {
@@ -956,11 +975,13 @@ func (r *wdRun) checkMints(ctx context.Context) ([]Failure, error) {
 		}
 	}
 	// one suspected leaves when its record is read again and is absent, or the vault has passed it
+	// read again, after the vault's reading: not from the pages above
+	later := e.mintPages()
 	for _, id := range sortedKeys(r.l.Beyond) {
 		if id < values.NextDepositID {
 			delete(r.l.Beyond, id)
 		} else if _, ok := records[id]; !ok {
-			if rec, err := e.Ten.Mint.MintRecord(ctx, id); err != nil {
+			if rec, err := later.record(ctx, id); err != nil {
 				errs = append(errs, err)
 			} else if rec.Status == 0 {
 				delete(r.l.Beyond, id)
@@ -1036,11 +1057,12 @@ func (r *wdRun) checkOrders(ctx context.Context) ([]Failure, error) {
 		return nil, err
 	}
 	// held says whether Mint has the order of id or a mint record of it
+	records := e.mintPages()
 	held := func(id uint64) (bool, error) {
 		if _, ok, err := e.Ten.Mint.Order(ctx, id); err != nil || ok {
 			return ok, err
 		}
-		rec, err := e.Ten.Mint.MintRecord(ctx, id)
+		rec, err := records.record(ctx, id)
 		return rec.Status != 0, err
 	}
 	for id, n := r.l.NextOrder, 0; id < done.MintedBelow; id, n = id+1, n+1 {
@@ -1059,8 +1081,9 @@ func (r *wdRun) checkOrders(ctx context.Context) ([]Failure, error) {
 		r.l.NextOrder = id + 1
 	}
 	// above the watermark only some are applied: getCertDone says which
+	applied := donePagesOf(e.Ten.Token, cert.MintOrder)
 	for id := done.MintedBelow; id < min(done.MintedAbove, done.MintedBelow+mintIds); id++ {
-		cd, cerr := e.Ten.Token.CertDone(ctx, cert.MintOrder, dec(id))
+		cd, cerr := applied.done(ctx, id)
 		if cerr != nil {
 			err = errors.Join(err, cerr)
 			continue

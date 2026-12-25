@@ -631,7 +631,7 @@ func (m noRecord) MintRecord(ctx context.Context, id uint64) (contracts.MintReco
 func TestFalseMintOutOfTheMintsWalkIsStillFound(t *testing.T) {
 	t.Parallel()
 	c := funded(t, 3)
-	c.falseMint(t, 7)
+	c.falseMint(t, 107) // in another page than the unreadable id
 	e := c.Envs[0]
 	e.L.Ten.Mint = noRecord{e.L.Ten.Mint, 1} // the walk stops before the id
 	for range 3 {

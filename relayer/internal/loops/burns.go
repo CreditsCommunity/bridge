@@ -56,6 +56,7 @@ func BurnStep(ctx context.Context, e *Env) error {
 	// signing starts at what Custody shows; the cursor passes only what is deep or signed
 	from := max(cursor, next)
 	advancing := true
+	requests := e.burnPages()
 	start := e.Clock.Now()
 	// a record that left Token may have to be replayed: the budget is checked between them
 	for id := from; id-from < burnScan && e.Clock.Now().Sub(start) <= stepBudget; id++ {
@@ -72,7 +73,7 @@ func BurnStep(ctx context.Context, e *Env) error {
 			return nil
 		}
 		b := *rec.Burn
-		live, found, err := e.Ten.Token.Burn(ctx, id)
+		live, found, err := requests.get(ctx, id)
 		if err != nil {
 			return fmt.Errorf("loops: %w", err)
 		}

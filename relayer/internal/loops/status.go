@@ -602,12 +602,13 @@ func (e *Env) watchMarks(ctx context.Context, b *factBook, over func() bool) (co
 	b.MarksBegan, b.MarksNext, b.MarksBroken = 0, 0, false
 	// a mark not seen by the last complete pass, on a record it read, was made after it
 	unbroken := b.MarksAt != 0 && began-b.MarksAt <= markLagMs
+	records := e.mintPages()
 	for id := from; id < top; id++ {
 		if over() {
 			b.MarksBegan, b.MarksNext, b.MarksBroken = began, id, !complete
 			return false, false, nil
 		}
-		r, err := e.Ten.Mint.MintRecord(ctx, id)
+		r, err := records.record(ctx, id)
 		if err != nil {
 			if ctx.Err() != nil {
 				b.MarksBegan, b.MarksNext, b.MarksBroken = began, id, !complete

@@ -90,6 +90,7 @@ type depositRun struct {
 	cursor      uint64
 	advancing   bool // every id from the cursor on is minted deep so far
 	sign        bool // unminted deposits may be signed
+	records     *mintPages
 }
 
 // DepositStep signs the Mint of each finalized deposit not yet minted (spec 7.3): ids in order, none skipped, within
@@ -127,7 +128,8 @@ func DepositStep(ctx context.Context, e *Env) error {
 		return nil
 	}
 	run := &depositRun{vaultNext: values.NextDepositID, deepMs: deepMs, cursor: cursor, advancing: true,
-		sign: e.CanSign(cert.Mint, false) && e.View.RegistryState == "Normal" && e.View.MintMismatch == nil}
+		records: e.mintPages(),
+		sign:    e.CanSign(cert.Mint, false) && e.View.RegistryState == "Normal" && e.View.MintMismatch == nil}
 	// before the first vault view Mint's nextDepositId is 0
 	view, _, err := e.Ten.Mint.VaultView(ctx)
 	if err != nil && !errors.Is(err, contracts.ErrNoRecord) {
@@ -186,7 +188,7 @@ func (e *Env) deposit(ctx context.Context, run *depositRun, d evm.Deposit) (stop
 		run.advancing = false
 		return false, nil
 	}
-	rec, err := e.Ten.Mint.MintRecord(ctx, d.ID)
+	rec, err := run.records.record(ctx, d.ID)
 	if err != nil {
 		return true, fmt.Errorf("loops: %w", err)
 	}
@@ -326,10 +328,11 @@ func (e *Env) scanMints(ctx context.Context, deepMs int64) error {
 	}
 	advancing := true
 	var errs []error
+	records := e.mintPages()
 	for id := cursor; id < min(values.NextDepositID, cursor+reportScan); id++ {
 		done := listed(list, id) // the open list deals with it
 		if !done {
-			if done, err = e.reportMint(ctx, id, deepMs); err != nil {
+			if done, err = e.reportMint(ctx, records, id, deepMs); err != nil {
 				errs = append(errs, fmt.Errorf("loops: report of mint %d: %w", id, err))
 			}
 		}
@@ -343,11 +346,11 @@ func (e *Env) scanMints(ctx context.Context, deepMs int64) error {
 }
 
 // reportMint handles one deposit id; done means the scan has nothing left to do for it.
-func (e *Env) reportMint(ctx context.Context, id uint64, deepMs int64) (done bool, err error) {
+func (e *Env) reportMint(ctx context.Context, records *mintPages, id uint64, deepMs int64) (done bool, err error) {
 	if _, _, final, ok, err := e.Store.Record("mints", id); err != nil || ok && final {
 		return err == nil, err
 	}
-	rec, err := e.Ten.Mint.MintRecord(ctx, id)
+	rec, err := records.record(ctx, id)
 	if err != nil {
 		return false, err
 	}

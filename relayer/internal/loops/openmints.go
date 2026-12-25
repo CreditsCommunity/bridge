@@ -125,9 +125,10 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 	if err != nil || !complete {
 		e.alarm(AlarmHistoryIncomplete)
 	}
+	records := e.mintPages()
 	for i := 0; i < len(list); {
 		before := list[i]
-		closed, err := e.openMint(ctx, list, i, deepMs, history, recent)
+		closed, err := e.openMint(ctx, records, list, i, deepMs, history, recent)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("loops: report of differing mint %d: %w", before.DepositID, err))
 		}
@@ -149,11 +150,11 @@ func (e *Env) reportOpenMints(ctx context.Context, deepMs int64) error {
 // openMint handles entry i. It closes only on a fact that is itself deep: the record was evicted (alarm), it holds
 // this relayer's own data (the block was replaced), or Mint's mismatch for the id was opened or resolved. A bit in a
 // mask or an accepted answer never closes it: they only keep it from being sent again under the same signer set.
-func (e *Env) openMint(ctx context.Context, list []OpenMint, i int, deepMs int64,
+func (e *Env) openMint(ctx context.Context, records *mintPages, list []OpenMint, i int, deepMs int64,
 	history mintHistory,
 	recent map[uint64]bool) (closed bool, err error) {
 	m := &list[i]
-	rec, err := e.Ten.Mint.MintRecord(ctx, m.DepositID)
+	rec, err := records.record(ctx, m.DepositID)
 	if err != nil {
 		return false, err
 	}

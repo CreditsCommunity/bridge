@@ -172,6 +172,43 @@ def build_max(env):
     _s.update(mm=mm, last=last, total=total)
 
 
+def many_text(cs):
+    return "\n".join(f"{c.fields}#{c.sigs}" for c in cs)
+
+
+def lines(word, n):
+    return Answer("\n".join([word] * n))
+
+
+def batch_calls(env, c, out):
+    """mintMany and reportMany (spec §5.4), 64 signatures in one call. 16 entries of 4 signatures apply only on a copy of
+    at most 7 (T = 4): the state "seven" is the state at the bounds after a SignerSet of seven."""
+    sg, nid, T = c.sg, c.next, t_signers(N)
+    last = _s["last"]
+
+    def mints(signer_, n, signers):
+        return env.S(many_text([mint_cert(signer_, nid + i, signers) for i in range(n)]))
+
+    def reports(build, n, signers):
+        return env.S(many_text([build(last - 2 - i, signers) for i in range(n)]))
+
+    out += [
+        Call("mintMany, 1 entry of 64 signatures", RELAYER, "mintMany", (mints(sg, 1, None),), Answer("applied")),
+        Call("mintMany, 9 entries of 7 signatures", RELAYER, "mintMany", (mints(sg, 9, T),), lines("applied", 9)),
+        Call("mintMany, 16 entries of 4 signatures, below T", RELAYER, "mintMany", (mints(sg, 16, list(range(4))),),
+             lines("signature", 16)),
+        Call("reportMany, 16 entries of 4 new signers of the minted data", RELAYER, "reportMany",
+             (reports(lambda d, s: mint_cert(sg, d, s), 16, list(range(20, 24))),), lines("ok 4 0", 16)),
+        Call("reportMany, 1 entry of 64 signatures on other data, opens mismatch", RELAYER, "reportMany",
+             (reports(lambda d, s: other_cert(sg, d, 7, s), 1, None),), Answer("mismatch")),
+    ]
+    ks, ms = group(5000, 7)
+    assert relay(env, sg.signer_set(c.nonce + 1, ms, signers=list(range(33)))) == "applied"
+    env.save("seven")
+    out.append(Call("mintMany, 16 entries of 4 signatures", RELAYER, "mintMany",
+                    (mints(signer(ks), 16, list(range(4))),), lines("applied", 16), state="seven"))
+
+
 def calls(env):
     c = _s["c"]
     sg = c.sg
@@ -210,4 +247,8 @@ def calls(env):
                ("getCertDone", (env.S("Decision"), env.S("2")))]
     for g, a in getters:
         out.append(Call(g, None, g, a, Answer(env.get(g, *a))))
+    hundred = env.S(",".join(str(last - i) for i in range(min(100, last))))
+    for g, a in (("getMintsFrom", (env.L(total - 100), env.I(100))), ("getCertsDone", (env.S("Mint"), hundred))):
+        out.append(Call(g, None, g, a, Answer(env.get(g, *a))))
+    batch_calls(env, c, out)
     return out

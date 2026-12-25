@@ -9,19 +9,11 @@
    "steps": "0"
   },
   {
-   "name": "owner-share",
+   "name": "token-oom",
    "executor": "community",
-   "path": "test_owner_share.py",
-   "args": "",
-   "seeds": "0-7",
-   "steps": "0"
-  },
-  {
-   "name": "owner-share",
-   "executor": "official",
-   "path": "test_owner_share.py",
-   "args": "",
-   "seeds": "0-7",
+   "path": "test_token_oom.py",
+   "args": "-k 'kept or many'",
+   "seeds": "0",
    "steps": "0"
   },
   {
@@ -41,11 +33,19 @@
    "steps": "100"
   },
   {
-   "name": "token-oom",
+   "name": "owner-share",
+   "executor": "official",
+   "path": "test_owner_share.py",
+   "args": "",
+   "seeds": "0-7",
+   "steps": "0"
+  },
+  {
+   "name": "owner-share",
    "executor": "community",
-   "path": "test_token_oom.py",
-   "args": "-k 'kept or many'",
-   "seeds": "0",
+   "path": "test_owner_share.py",
+   "args": "",
+   "seeds": "0-7",
    "steps": "0"
   },
   {
@@ -60,7 +60,7 @@
    "name": "beyond-2",
    "executor": "community",
    "path": "test_beyond.py",
-   "args": "-k 'Bonds or Registry or Gov or Tally'",
+   "args": "",
    "seeds": "0",
    "steps": "0"
   }

@@ -6,6 +6,7 @@ package loops_test
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
@@ -27,8 +28,8 @@ func mintPage(ctx context.Context, inner, wrapper contracts.Mint, id uint64, n i
 	var out []contracts.MintRecord
 	for k := id; k < end; k++ {
 		r, err := wrapper.MintRecord(ctx, k)
-		if err != nil {
-			return nil, err
+		if err != nil { // a page with a record that cannot be read is not decoded
+			return nil, fmt.Errorf("%w: record %d: %w", contracts.ErrAnswer, k, err)
 		}
 		out = append(out, r)
 	}

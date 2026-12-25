@@ -5,7 +5,6 @@ package loops_test
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/CreditsCommunity/bridge/relayer/internal/cert"
 	"github.com/CreditsCommunity/bridge/relayer/internal/contracts"
+	"github.com/CreditsCommunity/bridge/relayer/internal/credits"
 	"github.com/CreditsCommunity/bridge/relayer/internal/loops"
 	"github.com/CreditsCommunity/bridge/relayer/internal/store"
 )
@@ -41,7 +41,7 @@ func faulty[T any](b badNode, getter string, page []T, err error) ([]T, error) {
 	*b.asked++
 	switch {
 	case b.fault == pageFails:
-		return nil, errors.New("unreadable")
+		return nil, credits.ErrUnreachable
 	case b.fault == pageShifted && len(page) > 0:
 		return page[1:], nil
 	case b.fault == pageBackwards:
@@ -86,19 +86,20 @@ func (b badTokenPages) CertsDone(ctx context.Context, t cert.Type, keys []string
 	return faulty(b.badNode, "getCertsDone", list, err)
 }
 
-// A check whose page is not there or not in order is not complete: it finds nothing, clears nothing and pauses nothing.
+// A check whose page the node does not answer is not complete: it finds nothing, clears nothing and pauses nothing. A
+// page that is answered and out of order or short is read one record at a time, and the check ends.
 func TestWatchdogPageThatIsNoAnswer(t *testing.T) {
 	t.Parallel()
 	for name, x := range map[string]struct {
 		getter string
 		fault  pageFault
 	}{
-		"mints unreadable":         {"getMintsFrom", pageFails},
-		"mints shifted":            {"getMintsFrom", pageShifted},
-		"burns unreadable":         {"getBurnsFrom", pageFails},
-		"burns backwards":          {"getBurnsFrom", pageBackwards},
-		"token applied unreadable": {"getCertsDone", pageFails},
-		"token applied short":      {"getCertsDone", pageShifted},
+		"mints unreachable":         {"getMintsFrom", pageFails},
+		"mints shifted":             {"getMintsFrom", pageShifted},
+		"burns unreachable":         {"getBurnsFrom", pageFails},
+		"burns backwards":           {"getBurnsFrom", pageBackwards},
+		"token applied unreachable": {"getCertsDone", pageFails},
+		"token applied short":       {"getCertsDone", pageShifted},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -120,8 +121,271 @@ func TestWatchdogPageThatIsNoAnswer(t *testing.T) {
 			if asked == 0 {
 				t.Fatal("never asked")
 			}
-			if e.L.WatchdogOK || len(failures(e)) != 0 || c.pauseKind() != 0 {
+			if e.L.WatchdogOK != (x.fault != pageFails) || len(failures(e)) != 0 || c.pauseKind() != 0 {
 				t.Fatalf("complete %v, %v, pause %d, %v", e.L.WatchdogOK, failures(e), c.pauseKind(), e.L.Alarms)
+			}
+		})
+	}
+}
+
+// cutShort is a Mint whose page ends after its first two records, as if nothing was minted above.
+type cutShort struct{ mintTen }
+
+func (c cutShort) MintsFrom(ctx context.Context, id uint64, n int) ([]contracts.MintRecord, error) {
+	page, err := c.mintTen.MintsFrom(ctx, id, n)
+	return page[:min(2, len(page))], err
+}
+
+// A page cut short below what the window shows does not say that the ids after it are unminted: they are read.
+func TestShortMintPageHidesNothing(t *testing.T) {
+	t.Parallel()
+	c, e := middleMint(t, true, func(r contracts.MintRecord) contracts.MintRecord {
+		r.Hash = [32]byte{1}
+		return r
+	})
+	e.L.Ten.Mint = cutShort{e.L.Ten.Mint}
+	c.pausedFor(t, e, "mint-hash")
+}
+
+// oneUnreadable is a Token with one burn request, or one credit, that does not decode: it fails that record and every
+// page that would hold it.
+type oneUnreadable struct {
+	contracts.Token
+	burns, credits map[uint64]bool
+}
+
+func holds(bad map[uint64]bool, from uint64, n int) bool {
+	for id := range bad {
+		if id >= from && id-from < uint64(n) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o oneUnreadable) Burn(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+	if o.burns[id] {
+		return contracts.BurnRecord{}, false, contracts.ErrAnswer
+	}
+	return o.Token.Burn(ctx, id)
+}
+
+func (o oneUnreadable) BurnsFrom(ctx context.Context, id uint64, n int) ([]contracts.BurnRecord, error) {
+	if holds(o.burns, id, n) {
+		return nil, contracts.ErrAnswer
+	}
+	return o.Token.BurnsFrom(ctx, id, n)
+}
+
+func (o oneUnreadable) Credit(ctx context.Context, id uint64) (contracts.CreditRecord, bool, error) {
+	if o.credits[id] {
+		return contracts.CreditRecord{}, false, credits.ErrGetterFailed
+	}
+	return o.Token.Credit(ctx, id)
+}
+
+func (o oneUnreadable) CreditsFrom(ctx context.Context, id uint64, n int) ([]contracts.CreditRecord, error) {
+	if holds(o.credits, id, n) {
+		return nil, credits.ErrGetterFailed
+	}
+	return o.Token.CreditsFrom(ctx, id, n)
+}
+
+// One burn request that cannot be read hides only itself: those before it in its page are certified, and compared with
+// Custody's records.
+func TestUnreadableBurnHidesNoNeighbour(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	var ids []uint64
+	for range 3 {
+		ids = append(ids, c.burn(t, 10*usd))
+	}
+	c.deep(t)
+	e := c.Envs[0]
+	e.L.Ten.Token = oneUnreadable{Token: e.L.Ten.Token, burns: map[uint64]bool{ids[2]: true}}
+	e.refresh(t)
+	_ = loops.BurnStep(ctx, e.L)
+	for _, id := range ids[:2] {
+		if _, ok := e.signed(t, cert.Burn, id); !ok {
+			t.Fatal("not certified", id, e.L.Alarms)
+		}
+	}
+}
+
+func TestUnreadableBurnHidesNoRecordThatDiffers(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	var ids []uint64
+	for range 4 {
+		ids = append(ids, c.recorded(t, 10*usd))
+	}
+	e := c.Envs[0]
+	e.L.Ten.Token = oneUnreadable{Token: otherAmount{e.L.Ten.Token, ids[1]}, burns: map[uint64]bool{ids[3]: true}}
+	c.pausedFor(t, e, "burn-record-differs")
+}
+
+func TestUnreadableCreditHidesNoNeighbour(t *testing.T) {
+	t.Parallel()
+	x := newExchange(t, 3)
+	x.toExchange(t, wallet(1), 5*usd)
+	x.toExchange(t, wallet(1), 5*usd)
+	x.settle(t)
+	e := x.Envs[0]
+	e.L.Ten.Token = oneUnreadable{Token: e.L.Ten.Token, credits: map[uint64]bool{1: true}}
+	e.refresh(t)
+	_ = loops.CreditStep(ctx, e.L)
+	if _, ok := e.signed(t, cert.ExchangeCredit, 0); !ok {
+		t.Fatal("never signed", e.L.Alarms)
+	}
+}
+
+// oneUnreadableKey is a Custody with one burn whose getCertDone does not decode: it fails that key and every page that
+// asks it. Of the others it says that key none was never received and all the rest were applied.
+type oneUnreadableKey struct {
+	contracts.Custody
+	bad, none string
+}
+
+func (o oneUnreadableKey) answer(t cert.Type, key string) (contracts.CertDone, error) {
+	switch {
+	case t == cert.Burn && key == o.bad:
+		return contracts.CertDone{}, contracts.ErrAnswer
+	case t == cert.Burn && key == o.none:
+		return contracts.CertDone{State: "none"}, nil
+	}
+	return contracts.CertDone{State: "applied"}, nil
+}
+
+func (o oneUnreadableKey) CertDone(_ context.Context, t cert.Type, key string) (contracts.CertDone, error) {
+	return o.answer(t, key)
+}
+
+func (o oneUnreadableKey) CertsDone(_ context.Context, t cert.Type, keys []string) (out []contracts.CertDone,
+	_ error) {
+	for _, k := range keys {
+		d, err := o.answer(t, k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func TestUnreadableKeyHidesNoMissingRecord(t *testing.T) {
+	t.Parallel()
+	c := funded(t, 3)
+	var ids []string
+	for range 4 {
+		ids = append(ids, strconv.FormatUint(c.burn(t, 10*usd), 10))
+	}
+	e := c.Envs[0]
+	e.L.Ten.Custody = oneUnreadableKey{e.L.Ten.Custody, ids[3], ids[1]}
+	c.judged(t, e)
+	var state struct{ Missing map[string]int64 }
+	e.report(t, "watchdog/state", &state)
+	if _, found := state.Missing["burns/"+ids[1]]; !found {
+		t.Fatalf("%+v %v", state, e.L.Alarms)
+	}
+}
+
+// deadPages is a node that answers no list getter; singles counts the single getters asked in their place.
+type deadPages struct {
+	pages, singles *int
+	of             string
+}
+
+func (d deadPages) page() error {
+	if calledBy(d.of) {
+		*d.pages++
+	}
+	return credits.ErrUnreachable
+}
+
+func (d deadPages) single() {
+	if calledBy(d.of) {
+		*d.singles++
+	}
+}
+
+type deadToken struct {
+	contracts.Token
+	deadPages
+}
+
+func (d deadToken) BurnsFrom(context.Context, uint64, int) ([]contracts.BurnRecord, error) {
+	return nil, d.page()
+}
+
+func (d deadToken) Burn(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+	d.single()
+	return d.Token.Burn(ctx, id)
+}
+
+type deadCustody struct {
+	contracts.Custody
+	deadPages
+}
+
+func (d deadCustody) CertsDone(context.Context, cert.Type, []string) ([]contracts.CertDone, error) {
+	return nil, d.page()
+}
+
+func (d deadCustody) CertDone(ctx context.Context, t cert.Type, key string) (contracts.CertDone, error) {
+	d.single()
+	return d.Custody.CertDone(ctx, t, key)
+}
+
+type deadMint struct {
+	mintTen
+	deadPages
+}
+
+func (d deadMint) MintsFrom(context.Context, uint64, int) ([]contracts.MintRecord, error) {
+	return nil, d.page()
+}
+
+func (d deadMint) MintRecord(ctx context.Context, id uint64) (contracts.MintRecord, error) {
+	d.single()
+	return d.mintTen.MintRecord(ctx, id)
+}
+
+// A node that does not answer costs one read, not one for each id of the page.
+func TestDeadNodeCostsOneReadNotAHundred(t *testing.T) {
+	t.Parallel()
+	for name, x := range map[string]struct {
+		of   string
+		wire func(*env, deadPages)
+		run  func(*testing.T, *env)
+	}{
+		"burns": {".BurnStep", func(e *env, d deadPages) { e.L.Ten.Token = deadToken{e.L.Ten.Token, d} },
+			func(_ *testing.T, e *env) { _ = loops.BurnStep(ctx, e.L) }},
+		"done": {".walk", func(e *env, d deadPages) { e.L.Ten.Custody = deadCustody{e.L.Ten.Custody, d} },
+			func(t *testing.T, e *env) { watch(t, e) }},
+		"mints": {".checkOrders", func(e *env, d deadPages) { e.L.Ten.Mint = deadMint{e.L.Ten.Mint, d} },
+			func(t *testing.T, e *env) {
+				must(t, e.Store.PutReport("watchdog/ledger", []byte(`{}`)))
+				watch(t, e)
+			}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := funded(t, 3)
+			for range 4 {
+				c.W.Deposit(user(1), 10*usd, 0)
+			}
+			c.finalize()
+			c.run(t, 6)
+			for range 4 {
+				c.burn(t, 10*usd)
+			}
+			c.deep(t)
+			e, pages, singles := c.Envs[0], 0, 0
+			e.refresh(t)
+			x.wire(e, deadPages{&pages, &singles, x.of})
+			x.run(t, e)
+			if pages != 1 || singles != 0 {
+				t.Fatalf("%d pages, %d single reads, %v", pages, singles, e.L.Alarms)
 			}
 		})
 	}

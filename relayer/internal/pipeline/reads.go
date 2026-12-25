@@ -27,13 +27,16 @@ func (p *Pipeline) copySet(ctx context.Context, e *entry, target cert.Target) (c
 	return cs.of(ctx, e, target)
 }
 
+// keptDone is the answer of a page for one key, or single: the page could not be used and the key is read by itself.
 type keptDone struct {
-	v   contracts.CertDone
-	err error
+	v      contracts.CertDone
+	err    error
+	single bool
 }
 
 // certDone is getCertDone of k at target t, whose contract is c, read with the certificates of the same type and target
-// that are ahead in the queue. A page that fails fails each of them.
+// that are ahead in the queue. A page the node did not answer fails each of them; one that cannot be used for what is in
+// it leaves each to be read by itself.
 func (p *Pipeline) certDone(ctx context.Context, c contracts.Common, k id, t cert.Target) (contracts.CertDone, error) {
 	switch {
 	case p.reads == nil, t != cert.TargetToken && t != cert.TargetMint && t != cert.TargetCustody &&
@@ -43,6 +46,9 @@ func (p *Pipeline) certDone(ctx context.Context, c contracts.Common, k id, t cer
 	name := func(key string) string { return fmt.Sprintf("done %s %d %s", t, k.t, key) }
 	if r, ok := p.reads[name(k.key)]; ok && time.Since(r.at) < readyFresh {
 		d := r.v.(keptDone)
+		if d.single {
+			return c.CertDone(ctx, k.t, k.key)
+		}
 		return d.v, d.err
 	}
 	keys, asked := []string{k.key}, map[string]bool{k.key: true}
@@ -65,13 +71,16 @@ func (p *Pipeline) certDone(ctx context.Context, c contracts.Common, k id, t cer
 	if err != nil && ctx.Err() != nil {
 		return contracts.CertDone{}, err // cut by the step's time: nothing is known of the keys
 	}
-	at := time.Now()
+	at, single := time.Now(), err != nil && contracts.Unusable(err)
 	for i, key := range keys {
-		d := keptDone{err: err}
+		d := keptDone{err: err, single: single}
 		if err == nil {
 			d.v = list[i]
 		}
 		p.reads[name(key)] = keptRead{d, at}
+	}
+	if single {
+		return c.CertDone(ctx, k.t, k.key)
 	}
 	d := p.reads[name(k.key)].v.(keptDone)
 	return d.v, d.err

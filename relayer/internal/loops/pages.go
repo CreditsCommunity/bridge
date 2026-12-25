@@ -2,8 +2,10 @@ package loops
 
 // The list getters read by blocks of ids (design of the batches, section 2): one read for up to 100 ids, kept within
 // one step and never across steps. A page is one reading of one contract at one moment, held to what the single getter
-// is held to: every record in order and of the block asked, else it is an error of every id of the block. A page that
-// fails is not asked again in that step, and is never an empty list.
+// is held to: every record in order and of the block asked. A page that cannot be used for what is in it (a record that
+// does not decode, one out of place, a wrong count), and an id that a page does not show, is read by the single getter:
+// one bad record does not hide its neighbours. A page the node did not answer is the error of every id of its block, is
+// not asked again in that step, and is never an empty list.
 
 import (
 	"context"
@@ -19,9 +21,16 @@ const pageSpan = contracts.MaxKeys
 
 // paged is one list getter as one step reads it.
 type paged[T any] struct {
-	// read is the records of the block that starts at from, by id; what is not there the contract does not hold.
-	read   func(ctx context.Context, from uint64) (map[uint64]T, error)
+	// read is the records of the block that starts at from, by id.
+	read func(ctx context.Context, from uint64) (map[uint64]T, error)
+	// one is the single getter, for an id the page does not give.
+	one    func(ctx context.Context, id uint64) (T, bool, error)
 	blocks map[uint64]pageBlock[T]
+}
+
+// unusable says that a page failed for what is in it, so that its ids are read one by one.
+func unusable(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && contracts.Unusable(err)
 }
 
 type pageBlock[T any] struct {
@@ -39,36 +48,54 @@ func (p *paged[T]) get(ctx context.Context, id uint64) (v T, ok bool, err error)
 		}
 		p.blocks[from] = b
 	}
-	if b.err != nil {
+	if b.err != nil && !unusable(ctx, b.err) {
 		return v, false, b.err
 	}
-	v, ok = b.records[id]
-	return v, ok, nil
+	if v, ok = b.records[id]; ok {
+		return v, true, nil
+	}
+	return p.one(ctx, id)
 }
 
 // mintPages is getMint of the ids of a step, from getMintsFrom.
 type mintPages struct{ p paged[contracts.MintRecord] }
 
 func (e *Env) mintPages() *mintPages {
-	return &mintPages{paged[contracts.MintRecord]{read: func(ctx context.Context,
-		from uint64) (map[uint64]contracts.MintRecord, error) {
-		page, err := e.Ten.Mint.MintsFrom(ctx, from, pageSpan)
-		if err != nil {
-			return nil, err
+	return &mintPages{paged[contracts.MintRecord]{read: e.mintPage,
+		one: func(ctx context.Context, id uint64) (contracts.MintRecord, bool, error) {
+			r, err := e.Ten.Mint.MintRecord(ctx, id)
+			return r, true, err
+		}}}
+}
+
+func (e *Env) mintPage(ctx context.Context, from uint64) (map[uint64]contracts.MintRecord, error) {
+	page, err := e.Ten.Mint.MintsFrom(ctx, from, pageSpan)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[uint64]contracts.MintRecord, pageSpan)
+	for i, r := range page {
+		if i >= pageSpan || r.ID != from+uint64(i) {
+			return nil, fmt.Errorf("%w: getMintsFrom %d: record %d is of %d", contracts.ErrAnswer, from, i, r.ID)
 		}
-		out := make(map[uint64]contracts.MintRecord, pageSpan)
-		for i, r := range page {
-			if i >= pageSpan || r.ID != from+uint64(i) {
-				return nil, fmt.Errorf("%w: getMintsFrom %d: record %d is of %d", contracts.ErrAnswer, from, i, r.ID)
-			}
-			out[r.ID] = r
-		}
-		// a page shorter than asked ends at the highest id minted: none of the ids after it is
-		for id := from + uint64(len(page)); id < from+pageSpan; id++ {
+		out[r.ID] = r
+	}
+	end := from + uint64(len(page))
+	if end == from+pageSpan {
+		return out, nil
+	}
+	// a shorter page ends at the highest id minted: none of the ids after it is. One that ends below what the window
+	// shows is cut short, and the ids after it are read one by one.
+	w, err := e.Ten.Mint.Window(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if end >= min(w.MintedAbove, from+pageSpan) {
+		for id := end; id < from+pageSpan; id++ {
 			out[id] = contracts.MintRecord{ID: id}
 		}
-		return out, nil
-	}}}
+	}
+	return out, nil
 }
 
 // record is MintRecord of id.
@@ -101,6 +128,8 @@ func (e *Env) burnPages() *paged[contracts.BurnRecord] {
 			return nil, err
 		}
 		return window("getBurnsFrom", from, page, func(b contracts.BurnRecord) uint64 { return b.ID })
+	}, one: func(ctx context.Context, id uint64) (contracts.BurnRecord, bool, error) {
+		return e.Ten.Token.Burn(ctx, id)
 	}}
 }
 
@@ -113,6 +142,8 @@ func (e *Env) creditPages() *paged[contracts.CreditRecord] {
 			return nil, err
 		}
 		return window("getCreditsFrom", from, page, func(c contracts.CreditRecord) uint64 { return c.ID })
+	}, one: func(ctx context.Context, id uint64) (contracts.CreditRecord, bool, error) {
+		return e.Ten.Token.Credit(ctx, id)
 	}}
 }
 
@@ -138,6 +169,9 @@ func donePagesOf(c contracts.Common, ty cert.Type) *donePages {
 			out[from+uint64(i)] = d
 		}
 		return out, nil
+	}, one: func(ctx context.Context, id uint64) (contracts.CertDone, bool, error) {
+		d, err := c.CertDone(ctx, ty, strconv.FormatUint(id, 10))
+		return d, true, err
 	}}}
 }
 
@@ -157,9 +191,11 @@ type keyDone struct {
 	answer map[string]keptDone
 }
 
+// keptDone is the answer of a page for one key, or single: the page could not be used and the key is read by itself.
 type keptDone struct {
-	v   contracts.CertDone
-	err error
+	v      contracts.CertDone
+	err    error
+	single bool
 }
 
 // hasCertsDone says whether the contract of target answers getCertsDone for certificates of type ty.
@@ -183,6 +219,9 @@ func (k *keyDone) of(ctx context.Context, keys []string, i int) (contracts.CertD
 		return k.c.CertDone(ctx, k.ty, keys[i])
 	}
 	if a, ok := k.answer[keys[i]]; ok {
+		if a.single {
+			return k.c.CertDone(ctx, k.ty, keys[i])
+		}
 		return a.v, a.err
 	}
 	ask := keys[i:min(i+pageSpan, len(keys))]
@@ -190,12 +229,19 @@ func (k *keyDone) of(ctx context.Context, keys []string, i int) (contracts.CertD
 	if err == nil && len(list) != len(ask) {
 		err = fmt.Errorf("%w: getCertsDone of %d keys answered %d", contracts.ErrAnswer, len(ask), len(list))
 	}
+	single := err != nil && unusable(ctx, err)
 	for j, key := range ask {
-		if err != nil {
+		switch {
+		case single:
+			k.answer[key] = keptDone{single: true}
+		case err != nil:
 			k.answer[key] = keptDone{err: err}
-		} else {
+		default:
 			k.answer[key] = keptDone{v: list[j]}
 		}
+	}
+	if single {
+		return k.c.CertDone(ctx, k.ty, keys[i])
 	}
 	return k.answer[keys[i]].v, err
 }

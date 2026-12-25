@@ -760,7 +760,7 @@ func (h *chaos) stopped() bool { return h.paused() || h.vaultStopped() }
 func (h *chaos) unpause(unfounded bool) {
 	for i, x := range h.N {
 		if x.up && x.r.Verdict() {
-			s := control.NewService(x.r, control.Options{})
+			s := h.operator(x)
 			p, err := s.Prepare(ctx, control.Op{Kind: "unpause", Contract: "all", Unfounded: unfounded})
 			if err == nil {
 				var sig []byte

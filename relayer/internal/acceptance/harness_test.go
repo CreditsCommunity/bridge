@@ -468,7 +468,7 @@ func (c *cluster) pay(id uint64) error {
 // wallet what the plan asks to be signed.
 func (c *cluster) do(i int, op control.Op) control.Result {
 	c.t.Helper()
-	s := control.NewService(c.N[i].r, control.Options{})
+	s := c.operator(c.N[i])
 	p, err := s.Prepare(ctx, op)
 	must(c.t, err)
 	var sig []byte
@@ -482,6 +482,16 @@ func (c *cluster) do(i int, op control.Op) control.Result {
 		c.t.Fatalf("relayer %d, %s: refused %+v (%s)", i, op.Kind, r.Refusal, c.W.LastRefusal())
 	}
 	return r
+}
+
+// operator is the control service of x as its operator meets it: the guard of a running relayer has run within the
+// last seconds, while the simulated clock jumps by more than a verdict lasts between a cycle and a command.
+func (c *cluster) operator(x *node) *control.Service {
+	c.t.Helper()
+	if err := x.r.GuardRun(ctx); err != nil {
+		c.t.Log("guard before an operator's command:", err)
+	}
+	return control.NewService(x.r, control.Options{})
 }
 
 // signTyped is the signature of k, as a wallet's, over the typed data.

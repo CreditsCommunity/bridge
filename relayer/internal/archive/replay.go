@@ -155,6 +155,8 @@ type ReplayState interface {
 	Orders(ctx context.Context, from uint64, n int) ([]contracts.OrderRecord, error)
 	FalseClaim(ctx context.Context, id uint64) (contracts.FalseClaimRec, bool, error)
 	NextOrderID(ctx context.Context) (uint64, error)
+	// NextID is the id the next burn, credit or debit takes in the state.
+	NextID(ctx context.Context, src Source) (uint64, error)
 	// Transactions is how many transactions of the history, the deploy included, the state has seen.
 	Transactions() uint64
 	// Applied is the last one: its method and arguments, whether it changed the state and, then, the block in
@@ -316,6 +318,28 @@ func (s *replayState) snapshots(ctx context.Context) ([]contracts.Snapshot, erro
 		return nil, fmt.Errorf("archive: snapshot of the replayed state: %w", err)
 	}
 	return l, nil
+}
+
+var nextGetters = map[Source]string{Burns: "getNextWithdrawalId", Credits: "getNextCreditId", Debits: "getNextDebitId"}
+
+func (s *replayState) NextID(ctx context.Context, src Source) (uint64, error) {
+	method, ok := nextGetters[src]
+	if !ok {
+		return 0, fmt.Errorf("archive: %s has no next id", src)
+	}
+	v, err := s.engine.Get(ctx, s.state, method)
+	if err != nil {
+		return 0, fmt.Errorf("archive: %s of the replayed state: %w", method, err)
+	}
+	if v == nil || v.VLong == nil || *v.VLong < 0 {
+		return 0, fmt.Errorf("archive: %s of the replayed state: not an id", method)
+	}
+	if s.handed {
+		if err := s.engine.Check(); err != nil {
+			return 0, err
+		}
+	}
+	return uint64(*v.VLong), nil
 }
 
 // NextOrderID is the second field of Mint's getMintedBelow: the highest minted deposit id + 1.

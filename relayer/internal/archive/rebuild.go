@@ -183,15 +183,10 @@ func (h *harvest) read(ctx context.Context, s ReplayState) error {
 func usableFor(src Source, from uint64) func(context.Context, ReplayState) (bool, error) {
 	return func(ctx context.Context, s ReplayState) (bool, error) {
 		switch src {
-		case Burns:
-			l, err := s.Burns(ctx, from, 1)
-			return len(l) == 0, err
-		case Credits:
-			l, err := s.Credits(ctx, from, 1)
-			return len(l) == 0, err
-		case Debits:
-			l, err := s.Debits(ctx, from, 1)
-			return len(l) == 0, err
+		case Burns, Credits, Debits:
+			// not "the state shows no record from id on": that is also true once the contract has dropped them
+			next, err := s.NextID(ctx, src)
+			return next <= from, err
 		case Orders:
 			next, err := s.NextOrderID(ctx)
 			return next <= from, err
@@ -280,11 +275,12 @@ const (
 func (a *Archive) crossCheck(ctx context.Context, h *harvest) error {
 	// the contract has at least as long a history as was replayed: it has made the newest record
 	if (h.src == Burns || h.src == Credits || h.src == Debits) && h.next > h.from {
-		l, err := a.live(ctx, h.src, h.next-1)
+		// by its next id: it may have dropped the record itself since
+		end, err := a.next(ctx, h.src)
 		if err != nil {
 			return err
 		}
-		if len(l) == 0 {
+		if end < h.next {
 			return a.mismatch(fmt.Sprintf("%s %d: the contract has not made it", h.src, h.next-1))
 		}
 	}

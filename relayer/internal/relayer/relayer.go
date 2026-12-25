@@ -1323,6 +1323,17 @@ func (r *Relayer) Close() {
 			deadline = time.After(0)
 		}
 	}
+	// a status being written ends first: the guard does not wait for it
+	r.gathering.Lock()
+	status := r.status
+	r.gathering.Unlock()
+	if status != nil {
+		select {
+		case <-status:
+		case <-time.After(closeWait):
+			r.log.Error("the status write did not stop")
+		}
+	}
 	closed := make(chan struct{})
 	go func() { r.pauseReads.Wait(); r.arch.Close(); close(closed) }()
 	select {
